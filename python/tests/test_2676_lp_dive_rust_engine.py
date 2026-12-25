@@ -334,7 +334,10 @@ def test_persistent_lp_is_used_only_where_its_verdict_proves_nothing():
     files = [p for p in pkg.rglob("*.py") if "__pycache__" not in p.parts]
     users = set()
     for path in files:
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        source = path.read_text(encoding="utf-8")
+        if "PersistentLp" not in source:  # parsing all files neared the CI time budget
+            continue
+        for node in ast.walk(ast.parse(source)):
             names = [getattr(node, "id", None), getattr(node, "attr", None)]
             if isinstance(node, ast.ImportFrom):
                 names += [a.name for a in node.names]

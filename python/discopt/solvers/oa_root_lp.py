@@ -92,27 +92,29 @@ class _GrowingLp:
         self.slack_ub = np.concatenate([self.slack_ub, np.full(len(rows), _RUST_INF)])
 
     def solve(self, time_limit_s: Optional[float]) -> tuple[str, np.ndarray, float]:
+        from discopt import _timing
         from discopt._rust import solve_lp_warm_csc_py
 
         m = self.A.shape[0]
         n_tot = self.n + m
         full = sp.hstack([self.A, sp.identity(m, format="csr")]).tocsc()
-        status, x, obj, _it, cs, bv, _dual, _ray = solve_lp_warm_csc_py(
-            np.concatenate([self.c, np.zeros(m)]),
-            m,
-            n_tot,
-            np.asarray(full.indptr, dtype=np.int64),
-            np.asarray(full.indices, dtype=np.int64),
-            np.asarray(full.data, dtype=np.float64),
-            np.ascontiguousarray(self.b),
-            np.concatenate([self.lb, np.zeros(m)]),
-            np.concatenate([self.ub, self.slack_ub]),
-            None if self.basis is None else self.basis[0],
-            None if self.basis is None else self.basis[1],
-            time_limit_s=time_limit_s,
-            cold_dual=self.basis is None,
-            milp_members=True,
-        )
+        with _timing.charge("rust"):
+            status, x, obj, _it, cs, bv, _dual, _ray = solve_lp_warm_csc_py(
+                np.concatenate([self.c, np.zeros(m)]),
+                m,
+                n_tot,
+                np.asarray(full.indptr, dtype=np.int64),
+                np.asarray(full.indices, dtype=np.int64),
+                np.asarray(full.data, dtype=np.float64),
+                np.ascontiguousarray(self.b),
+                np.concatenate([self.lb, np.zeros(m)]),
+                np.concatenate([self.ub, self.slack_ub]),
+                None if self.basis is None else self.basis[0],
+                None if self.basis is None else self.basis[1],
+                time_limit_s=time_limit_s,
+                cold_dual=self.basis is None,
+                milp_members=True,
+            )
         bv = np.asarray(bv, dtype=np.int64)
         self.basis = (
             (np.asarray(cs, dtype=np.int8), bv) if status == "optimal" and bv.size == m else None

@@ -177,6 +177,14 @@ def _gate_sizing(k_max: int = 5) -> dm.Model:
     return m
 
 
+@pytest.fixture
+def lazy_tree(monkeypatch):
+    """These models' nonlinear part fits the #2895 term block, and the route then goes
+    straight to plain MILP rounds. The tests using this are about the lazy tree."""
+    monkeypatch.setenv("DISCOPT_OA_SEPARABLE_EPIGRAPH", "0")
+
+
+@pytest.mark.usefixtures("lazy_tree")
 def test_gate_sizing_master_prunes_on_the_nlp_incumbent(monkeypatch, request):
     """Certified T = 106.26 on the in-house master, with the offer adopted and far
     fewer fixed NLPs than the 119 the tree spent without it (13 measured).
@@ -201,6 +209,7 @@ def test_gate_sizing_master_prunes_on_the_nlp_incumbent(monkeypatch, request):
     assert tr["summary"]["nlp_subproblem_count"] <= 40
 
 
+@pytest.mark.usefixtures("lazy_tree")
 def test_gate_sizing_on_the_default_pricing(monkeypatch):
     """The same solve on the default path, unpinned: certified at the same optimum
     with the offer adopted, and the master on Devex pricing (#2415).
@@ -262,6 +271,7 @@ def test_gate_sizing_on_the_default_pricing(monkeypatch):
     assert n == 8
 
 
+@pytest.mark.usefixtures("lazy_tree")
 def test_master_pricing_opt_out_follows_the_engine(monkeypatch):
     """``DISCOPT_OA_MASTER_DUAL_PRICING=default`` hands the master the engine's
     process-wide pricing (DSE since #2413): still certified at the same optimum,

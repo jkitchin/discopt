@@ -101,6 +101,14 @@ def test_heuristic_points_reach_the_separator_only_under_the_flag(tls2_runs):
     assert off["separated"] == 0 and off["accepted"] == 0
 
 
+@pytest.fixture
+def lazy_tree(monkeypatch):
+    """These models' nonlinear part fits the #2895 term block, and the route then goes
+    straight to plain MILP rounds. The tests using this are about the lazy tree."""
+    monkeypatch.setenv("DISCOPT_OA_SEPARABLE_EPIGRAPH", "0")
+
+
+@pytest.mark.usefixtures("lazy_tree")
 def test_a_heuristic_point_becomes_the_incumbent_only_under_the_flag():
     """Whether a separated point *wins* depends on the search path, so it is asked of an
     instance whose path is stable. ``tls2`` accepted 2 of 10 until its unbounded columns

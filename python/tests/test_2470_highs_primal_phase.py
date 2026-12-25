@@ -60,6 +60,14 @@ def _solve(monkeypatch, flag: str, *, fake_bound: float | None = None):
     return res, stats, phase_calls[0]
 
 
+@pytest.fixture
+def lazy_tree(monkeypatch):
+    """These models' nonlinear part fits the #2895 term block, and the route then goes
+    straight to plain MILP rounds. The tests using this are about the lazy tree."""
+    monkeypatch.setenv("DISCOPT_OA_SEPARABLE_EPIGRAPH", "0")
+
+
+@pytest.mark.usefixtures("lazy_tree")
 def test_the_phase_runs_and_the_route_still_certifies(monkeypatch):
     ref, _, calls_off = _solve(monkeypatch, "0")
     assert calls_off == 0
@@ -183,6 +191,7 @@ def _fo7_with_an_empty_phase(monkeypatch, master_primal: str):
     return path, res, res.mip_nlp_trace["summary"]["callback_stats"], calls
 
 
+@pytest.mark.usefixtures("lazy_tree")
 def test_an_empty_phase_falls_back_to_the_master_point_phase(monkeypatch):
     """HiGHS finds no point, so the #2432 phase looks for one in the same check-in
     and offers it to the running tree."""
@@ -203,6 +212,7 @@ def test_an_empty_phase_falls_back_to_the_master_point_phase(monkeypatch):
     assert res.bound is None or res.bound <= 20.72982507 + 1e-6
 
 
+@pytest.mark.usefixtures("lazy_tree")
 def test_the_fallback_honours_the_master_primal_opt_out(monkeypatch):
     _, res, stats, calls = _fo7_with_an_empty_phase(monkeypatch, "0")
     assert calls["fallback"] == 0
@@ -210,6 +220,7 @@ def test_the_fallback_honours_the_master_primal_opt_out(monkeypatch):
     assert res.x is None
 
 
+@pytest.mark.usefixtures("lazy_tree")
 def test_no_fallback_when_the_phase_finds_a_point(monkeypatch):
     import discopt.solvers.oa as oa
 

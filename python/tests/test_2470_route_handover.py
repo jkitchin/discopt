@@ -225,6 +225,14 @@ def _toy_convex_minlp():
     return m
 
 
+@pytest.fixture
+def lazy_tree(monkeypatch):
+    """These models' nonlinear part fits the #2895 term block, and the route then goes
+    straight to plain MILP rounds. The tests using this are about the lazy tree."""
+    monkeypatch.setenv("DISCOPT_OA_SEPARABLE_EPIGRAPH", "0")
+
+
+@pytest.mark.usefixtures("lazy_tree")
 def test_the_hook_is_shown_the_current_trees_bound(monkeypatch):
     """A restarted tree reports its own root bound, and the hook sees it.
 
