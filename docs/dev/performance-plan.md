@@ -31827,3 +31827,21 @@ So the crate is quicker on what it proves and does not prove more. All three fla
 
 **Limits of the measurement.** One run per model, so a single gain or loss may be chance; `neos-2624317-amur` in particular, where the default had one thread and the crate chose its own number on the one core. The builds of other work ran on the
 fourth core at the lowest priority during the second half.
+
+## 264. #2610: solves that ran past their time limit (2026-12-25)
+
+**Measured.** 34 of the larger MINLPLib models at a limit of 5 s, and four more at 10 s, on a machine busy with builds (load 9 to 30). Up to 7 s over the limit; about one model in four by more than 1 s. Where the time went, from stack samples
+taken after the limit:
+
+| Step that went on | over by, before | after |
+|---|---|---|
+| fallback solves of a node LP that was out of time, each with a set-up of the whole LP (`qspp_0_13_0_1_10_1`, `pedigree_sp_top5_200`) | 4.3 s, 4.0 s | 0.5 s, 0.3 s |
+| stages before the search, each given the whole time again (`maxcsp-ehi-85-297-71`, `meanvar-orl400_05_e_7`) | 5.6 s, 3.6 s | 0.4 s, 0.3 s |
+| exact arithmetic of the rewriting (`nd_netgen-2000-2-5-a-a-ns_7`, `pooling_sppc0tp`, `pooling_sppb2pq`) | 7.2 s, 3.4 s, 3.2 s | 0.1 s, 0.4 s, 0.3 s |
+
+At load 30 the worst of the 12 models that had run over most ended 1.3 s late. A step that is cut short gives no answer, so nothing is concluded from half of it.
+
+**Unchanged otherwise.** Of 28 models solved by both builds, 20 agree in every digit of value, bound and node count; seven of the other eight stopped at the limit, and `elf` differs from run to run in both builds (555 to 929 nodes: it has a trial that
+ends by the clock).
+
+**Left.** One rule of the MILP presolve runs to its end once started (`autocorr_bern55-28`, up to 1.3 s late on the busy machine).
