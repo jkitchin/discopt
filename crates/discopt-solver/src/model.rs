@@ -1,5 +1,6 @@
 //! A model built in memory, edited and solved again.
 
+use crate::kept::{Kept, Part};
 use crate::linear::gap_closed;
 use crate::logic::{Logic, Lowered};
 use crate::pounce_local::{check_options, OptionFault};
@@ -7,15 +8,15 @@ use crate::solve;
 use discopt_core::bnb::spatial_build::{BuildRefusal, RefusalKind};
 use discopt_core::bnb::spatial_solve::{Log, SolveOptions, SolveStatus};
 use discopt_core::expr::{
-    BinOp, ConstraintRepr, ConstraintSense, ExprArena, ExprId, ExprNode, MathFunc, ModelRepr,
-    ObjectiveSense, UnOp, VarInfo, VarType,
+    BinOp, ConstraintRepr, ConstraintSense, ExprArena, ExprId, ExprNode, MathFunc, ObjectiveSense,
+    UnOp, VarInfo, VarType,
 };
 use discopt_core::operator::{Operator, Registration};
 use std::collections::HashMap;
 use std::fmt;
 use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub, SubAssign};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// The solver reads a number of this size as infinite, so a finite one is refused.
@@ -556,6 +557,12 @@ impl Body {
         }
     }
 
+    /// Whether this reads a function of the caller's.
+    fn has_own(&self) -> bool {
+        let own = |e: &Expr| e.tokens.iter().any(|t| matches!(t, Token::Own(_)));
+        self.nonlinear.as_ref().is_some_and(own)
+    }
+
     fn reads(&self, slot: usize) -> bool {
         self.terms.iter().any(|t| t.0 == slot)
             || self.nonlinear.as_ref().is_some_and(|e| {
@@ -565,7 +572,7 @@ impl Body {
     }
 
     /// This body in `arena`; `node` holds each slot's variable.
-    fn lower(&self, arena: &mut ExprArena, node: &[Option<ExprId>]) -> ExprId {
+    pub(crate) fn lower(&self, arena: &mut ExprArena, node: &[Option<ExprId>]) -> ExprId {
         let var = |slot: usize| node[slot].expect("a used variable is not deleted");
         let mut terms = Vec::with_capacity(self.terms.len() + 2);
         for &(slot, c) in &self.terms {
@@ -689,6 +696,9 @@ pub(crate) enum ConstrData {
 /// between solves; [`solve`](Self::solve) leaves the model as it is. An objective is
 /// optional, and without one any feasible point is optimal.
 ///
+/// The form the solver reads stays in memory after a solve, and the next solve writes
+/// only what was changed. The search itself starts anew.
+///
 /// ```
 /// use discopt_solver::{Model, ObjectiveSense, SolveStatus, VarType};
 ///
@@ -705,13 +715,15 @@ pub(crate) enum ConstrData {
 #[derive(Debug)]
 pub struct Model {
     id: u64,
-    vars: Vec<Option<VarData>>,
-    constraints: Vec<Option<ConstrData>>,
-    objective: Body,
-    sense: ObjectiveSense,
+    pub(crate) vars: Vec<Option<VarData>>,
+    pub(crate) constraints: Vec<Option<ConstrData>>,
+    pub(crate) objective: Body,
+    pub(crate) sense: ObjectiveSense,
     start: HashMap<usize, f64>,
-    options: SolveOptions,
-    seed: u64,
+    pub(crate) options: SolveOptions,
+    pub(crate) seed: u64,
+    /// The working copy of the last solve.
+    pub(crate) kept: Mutex<Option<Kept>>,
 }
 
 impl Default for Model {
@@ -747,6 +759,7 @@ impl Model {
             start: HashMap::new(),
             options: SolveOptions::default(),
             seed: 0,
+            kept: Mutex::new(None),
         }
     }
 
@@ -757,6 +770,7 @@ impl Model {
     pub fn add_var(&mut self, kind: VarType, lower: f64, upper: f64) -> Result<Var, ModelError> {
         check_ends(lower, upper)?;
         self.vars.push(Some(VarData { kind, lower, upper }));
+        self.touch(Part::Variable(self.vars.len() - 1));
         Ok(Var {
             model: self.id,
             slot: self.vars.len() - 1,
@@ -769,6 +783,7 @@ impl Model {
         let slot = self.var(v)?;
         let data = self.vars[slot].as_mut().expect("checked");
         (data.lower, data.upper) = (lower, upper);
+        self.touch(Part::Variable(slot));
         Ok(())
     }
 
@@ -776,6 +791,7 @@ impl Model {
     pub fn set_type(&mut self, v: Var, kind: VarType) -> Result<(), ModelError> {
         let slot = self.var(v)?;
         self.vars[slot].as_mut().expect("checked").kind = kind;
+        self.touch(Part::Variable(slot));
         Ok(())
     }
 
@@ -798,6 +814,7 @@ impl Model {
             }
         }
         self.vars[slot] = None;
+        self.touch(Part::Variable(slot));
         self.start.remove(&slot);
         Ok(())
     }
@@ -875,10 +892,11 @@ impl Model {
         match self.constr(c)? {
             ConstrData::Row(_, l, u) | ConstrData::Indicator(_, _, _, l, u) => {
                 (*l, *u) = (lower, upper);
-                Ok(())
             }
-            ConstrData::Sos(..) => Err(ModelError::NoSides),
+            ConstrData::Sos(..) => return Err(ModelError::NoSides),
         }
+        self.touch(Part::Sides(c.slot));
+        Ok(())
     }
 
     /// Set the coefficient of `v` in the linear part of a constraint. In a nonlinear
@@ -891,16 +909,25 @@ impl Model {
         match self.constr(c)? {
             ConstrData::Row(body, ..) | ConstrData::Indicator(_, _, body, ..) => {
                 body.set(slot, value);
-                Ok(())
             }
-            ConstrData::Sos(..) => Err(ModelError::NoSides),
+            ConstrData::Sos(..) => return Err(ModelError::NoSides),
         }
+        self.touch(Part::Constraint(c.slot));
+        Ok(())
     }
 
     /// Delete a constraint of any kind.
     pub fn delete_constraint(&mut self, c: Constr) -> Result<(), ModelError> {
-        self.constr(c)?;
+        let own = match self.constr(c)? {
+            ConstrData::Row(body, ..) => body.has_own(),
+            _ => false,
+        };
         self.constraints[c.slot] = None;
+        self.touch(if own {
+            Part::All
+        } else {
+            Part::Constraint(c.slot)
+        });
         Ok(())
     }
 
@@ -912,8 +939,10 @@ impl Model {
         sense: ObjectiveSense,
         objective: impl Into<Expr>,
     ) -> Result<(), ModelError> {
-        self.objective = self.body(&objective.into())?;
+        let body = self.body(&objective.into())?;
+        let own = std::mem::replace(&mut self.objective, body).has_own();
         self.sense = sense;
+        self.touch(if own { Part::All } else { Part::Objective });
         Ok(())
     }
 
@@ -925,6 +954,7 @@ impl Model {
             return Err(ModelError::BadNumber(format!("{value}")));
         }
         self.objective.set(slot, value);
+        self.touch(Part::Objective);
         Ok(())
     }
 
@@ -1044,20 +1074,26 @@ impl Model {
     /// Solve the model to global optimality.
     pub fn solve(&self) -> Result<Outcome, ModelError> {
         let begun = Instant::now();
-        let (base, columns) = self.base()?;
-        let n = columns.len();
+        // Taken out, so that a solve at the same time writes its own.
+        let kept = self.kept();
+        let (base, places) = Kept::of(self, kept).split();
+        let columns = &places.columns;
         let start: Vec<f64> = columns
             .iter()
-            .map(|slot| self.start.get(slot).copied().unwrap_or(f64::NAN))
+            .map(|slot| match self.vars[*slot] {
+                Some(_) => self.start.get(slot).copied().unwrap_or(f64::NAN),
+                None => 0.0,
+            })
             .collect();
         let deadline = self.options.time_limit.map(|t| begun + t);
-        let logic = self.logic(&columns)?;
+        let logic = self.logic(&places.column)?;
         let lowered = Lowered::new(base, logic, deadline).map_err(ModelError::NoFiniteBound)?;
         let left = || deadline.map(|d| d.saturating_duration_since(Instant::now()));
         let log = self.options.log.as_ref();
         if let Some(log) = log {
             log.line(&format!(
-                "solving a model with {n} variables and {} constraints",
+                "solving a model with {} variables and {} constraints",
+                self.vars.iter().flatten().count(),
                 self.constraints.iter().flatten().count()
             ));
         }
@@ -1118,7 +1154,7 @@ impl Model {
                     outcome.objective = Some(p.objective);
                     let mut values = vec![None; self.vars.len()];
                     for (&slot, v) in columns.iter().zip(p.x) {
-                        values[slot] = Some(v);
+                        values[slot] = self.vars[slot].and(Some(v));
                     }
                     outcome.values = Some(values);
                 }
@@ -1126,6 +1162,8 @@ impl Model {
             Err(why) if why.kind == RefusalKind::Deadline => {}
             Err(why) => return Err(ModelError::Refused(why)),
         }
+        let copy = Kept::join(lowered.into_base(), places);
+        *self.kept.lock().unwrap_or_else(PoisonError::into_inner) = Some(copy);
         outcome.time = begun.elapsed();
         if let Some(log) = log {
             let show = |v: Option<f64>| v.map_or("-".into(), |v| format!("{v:.9e}"));
@@ -1142,6 +1180,15 @@ impl Model {
     }
 
     // --- internals ---
+
+    /// Note that a part of the model is not what the working copy says.
+    fn touch(&mut self, part: Part) {
+        let kept = self.kept.get_mut().unwrap_or_else(PoisonError::into_inner);
+        match part {
+            Part::All => *kept = None,
+            _ => kept.iter_mut().for_each(|k| k.touch(part)),
+        }
+    }
 
     fn var(&self, v: Var) -> Result<usize, ModelError> {
         if v.model != self.id {
@@ -1164,10 +1211,16 @@ impl Model {
 
     fn push(&mut self, c: ConstrData) -> Constr {
         self.constraints.push(Some(c));
+        self.touch(Part::Constraint(self.constraints.len() - 1));
         Constr {
             model: self.id,
             slot: self.constraints.len() - 1,
         }
+    }
+
+    pub(crate) fn kept(&self) -> Option<Kept> {
+        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.take()
     }
 
     fn body(&self, e: &Expr) -> Result<Body, ModelError> {
@@ -1194,43 +1247,8 @@ impl Model {
         })
     }
 
-    /// The variables, objective and ordinary constraints, and the slot of each column.
-    pub(crate) fn base(&self) -> Result<(ModelRepr, Vec<usize>), ModelError> {
-        let mut arena = ExprArena::new();
-        let mut node = vec![None; self.vars.len()];
-        let mut variables = Vec::new();
-        let mut columns = Vec::new();
-        for slot in shuffled(self.vars.len(), self.seed) {
-            let Some(v) = &self.vars[slot] else { continue };
-            let name = format!("x{slot}");
-            node[slot] = Some(add_column(&mut arena, &mut variables, name, *v));
-            columns.push(slot);
-        }
-        let objective = self.objective.lower(&mut arena, &node);
-        let mut constraints = Vec::new();
-        for k in shuffled(self.constraints.len(), self.seed) {
-            if let Some(ConstrData::Row(body, lower, upper)) = &self.constraints[k] {
-                let body = body.lower(&mut arena, &node);
-                push_sides(&mut constraints, body, *lower, *upper, &format!("c{k}"));
-            }
-        }
-        let model = ModelRepr {
-            arena,
-            objective,
-            objective_sense: self.sense,
-            constraints,
-            n_vars: variables.len(),
-            variables,
-        };
-        Ok((model, columns))
-    }
-
     /// The indicator and SOS constraints, over columns.
-    fn logic(&self, columns: &[usize]) -> Result<Vec<Logic>, ModelError> {
-        let mut column = vec![usize::MAX; self.vars.len()];
-        for (j, &slot) in columns.iter().enumerate() {
-            column[slot] = j;
-        }
+    fn logic(&self, column: &[usize]) -> Result<Vec<Logic>, ModelError> {
         let mut out = Vec::new();
         for (k, c) in self.constraints.iter().enumerate() {
             match c {
@@ -1262,7 +1280,7 @@ impl Model {
 }
 
 /// The numbers below `n`, in order for seed 0 and in one that `seed` picks otherwise.
-fn shuffled(n: usize, seed: u64) -> Vec<usize> {
+pub(crate) fn shuffled(n: usize, seed: u64) -> Vec<usize> {
     let mut order: Vec<usize> = (0..n).collect();
     if seed != 0 {
         let mut state = seed;

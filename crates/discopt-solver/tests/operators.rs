@@ -245,3 +245,42 @@ fn a_contradiction_is_refused() {
         }
     }
 }
+
+/// `t^3 - t`, whose range is read off the ends and the middle: `(0, 0)` on `[-1, 1]`, where
+/// the function reaches 0.385.
+#[test]
+fn a_range_that_misses_a_peak_is_refused() {
+    struct Cubic;
+    impl Operator for Cubic {
+        fn value(&self, t: f64) -> f64 {
+            t * t * t - t
+        }
+        fn derivative(&self, t: f64) -> f64 {
+            3.0 * t * t - 1.0
+        }
+        fn second_derivative(&self, t: f64) -> f64 {
+            6.0 * t
+        }
+        fn range(&self, lower: f64, upper: f64) -> (f64, f64) {
+            let all = [lower, 0.5 * (lower + upper), upper].map(|t| self.value(t));
+            all.iter()
+                .fold((OPEN, -OPEN), |(l, u), &v| (l.min(v), u.max(v)))
+        }
+    }
+    let cubic = Function::new(Cubic);
+    let mut m = Model::new();
+    let x = m.add_var(VarType::Continuous, -1.0, 1.0).unwrap();
+    let y = m.add_var(VarType::Continuous, -9.0, 9.0).unwrap();
+    let row = m.add_constraint(0.0, cubic.of(x) - y, 0.0).unwrap();
+    m.set_objective(ObjectiveSense::Maximize, y).unwrap();
+    let wrong = m.solve();
+    assert!(
+        matches!(&wrong, Err(why) if why.code() == "operator"),
+        "{wrong:?}"
+    );
+    // With the row that reads it goes the refusal.
+    m.delete_constraint(row).unwrap();
+    m.add_constraint(0.0, x.pow(3.0) - x - y, 0.0).unwrap();
+    let s = m.solve().unwrap();
+    assert!((s.objective.unwrap() - 0.3849).abs() < 1e-3, "{s:?}");
+}

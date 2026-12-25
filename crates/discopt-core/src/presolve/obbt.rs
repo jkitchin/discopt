@@ -11,6 +11,7 @@
 
 use super::fbbt::Interval;
 use crate::expr::{BinOp, ConstraintSense, ExprArena, ExprId, ExprNode, ModelRepr, UnOp};
+use std::collections::HashMap;
 
 // ─────────────────────────────────────────────────────────────
 // Linear row extraction
@@ -175,14 +176,27 @@ pub fn extract_linear_coeffs(arena: &ExprArena, id: ExprId) -> Option<(Vec<(usiz
         ExprNode::SumOver { terms } => {
             let mut all_coeffs: Vec<(usize, f64)> = vec![];
             let mut total_offset = 0.0;
+            // Where each column stands in `all_coeffs`. Without it a sum of n columns
+            // costs n^2: 60 ms at 20,000 (#2610).
+            let indexed = terms.len() > 32;
+            let mut place: HashMap<usize, usize> = HashMap::new();
             for t in terms {
                 let (coeffs, offset) = extract_linear_coeffs(arena, *t)?;
                 total_offset += offset;
                 for (idx, coeff) in coeffs {
-                    if let Some(entry) = all_coeffs.iter_mut().find(|(i, _)| *i == idx) {
-                        entry.1 += coeff;
+                    let known = if indexed {
+                        place.get(&idx).copied()
                     } else {
-                        all_coeffs.push((idx, coeff));
+                        all_coeffs.iter().position(|(i, _)| *i == idx)
+                    };
+                    match known {
+                        Some(k) => all_coeffs[k].1 += coeff,
+                        None => {
+                            if indexed {
+                                place.insert(idx, all_coeffs.len());
+                            }
+                            all_coeffs.push((idx, coeff));
+                        }
                     }
                 }
             }
@@ -291,6 +305,52 @@ pub fn apply_obbt_bounds(
 mod tests {
     use super::*;
     use crate::expr::*;
+
+    /// A long sum is read through an index of its columns, a short one is not. Both keep
+    /// the first-seen order and add up repeated columns.
+    #[test]
+    fn a_long_sum_reads_like_its_short_parts() {
+        let mut arena = ExprArena::new();
+        let x: Vec<ExprId> = (0..40)
+            .map(|index| {
+                arena.add(ExprNode::Variable {
+                    name: format!("x{index}"),
+                    index,
+                    size: 1,
+                    shape: vec![],
+                })
+            })
+            .collect();
+        let mut expect: Vec<(usize, f64)> = Vec::new();
+        let mut terms = Vec::new();
+        for k in 0..100 {
+            let (j, a) = (k * 7 % 40, 0.1 * k as f64 - 3.0);
+            let left = arena.add(ExprNode::Constant(a));
+            terms.push(arena.add(ExprNode::BinaryOp {
+                op: BinOp::Mul,
+                left,
+                right: x[j],
+            }));
+            match expect.iter_mut().find(|e| e.0 == j) {
+                Some(e) => e.1 += a,
+                None => expect.push((j, a)),
+            }
+        }
+        for n in [32, 33, 100] {
+            let id = arena.add(ExprNode::SumOver {
+                terms: terms[..n].to_vec(),
+            });
+            let (coeffs, offset) = extract_linear_coeffs(&arena, id).unwrap();
+            assert_eq!(offset, 0.0);
+            if n == 100 {
+                assert_eq!(coeffs, expect);
+            } else {
+                // The columns repeat from the 41st term on.
+                let first: Vec<_> = (0..n).map(|k| (k * 7 % 40, 0.1 * k as f64 - 3.0)).collect();
+                assert_eq!(coeffs, first);
+            }
+        }
+    }
 
     fn make_linear_model_2var() -> ModelRepr {
         // x + 2y <= 10, 3x + y <= 12, x,y >= 0

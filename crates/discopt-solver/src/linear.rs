@@ -626,7 +626,7 @@ mod tests {
             }
             let sense = [ObjectiveSense::Minimize, ObjectiveSense::Maximize][case % 2];
             m.set_objective(sense, cost).unwrap();
-            let (model, _) = m.base().unwrap();
+            let (model, _) = crate::kept::Kept::of(&m, None).split();
             let opts = SolveOptions {
                 threads: 1 + case % 3,
                 ..SolveOptions::default()
@@ -660,7 +660,7 @@ mod tests {
             let y = m.add_var(VarType::Integer, 0.0, f64::INFINITY).unwrap();
             m.add_constraint(0.0, a * x - b * y, 0.0).unwrap();
             m.set_objective(ObjectiveSense::Maximize, x + y).unwrap();
-            let (model, _) = m.base().unwrap();
+            let (model, _) = crate::kept::Kept::of(&m, None).split();
             let s = solve_linear(&model, &SolveOptions::default())
                 .unwrap()
                 .unwrap();

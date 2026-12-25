@@ -31497,8 +31497,10 @@ POUNCE has no place for a function in memory. Each use becomes two columns and t
 POUNCE's Jacobian and Hessian.
 
 The bound rests on the range and the estimators, which the solver cannot check. `check_operator` compares them with the values at
-sample points; it is a test for the caller. A solve compares each answer with the value at the ends and the middle of its interval and
-is refused on a contradiction. That catches gross mistakes only.
+sample points; it is a test for the caller. A solve compares each answer with the values at the ends and the middle of its interval and at
+65 places of the widest one, and is refused on a contradiction. The ends and the middle alone were not enough: `t^3 - t` with the range
+read off those three points was reported as proven at 0 on `[-1, 1]`, where it reaches 0.385. What falls between the 65 places
+can still pass.
 
 *Check.* Four models built with `exp` and `sin` as caller's functions, with and without estimators, give the optimum and bound of the same
 models with the built-in functions. On the first, estimators more than halve the node count.
@@ -31509,10 +31511,16 @@ the path of a search and not its answer.
 **POUNCE's options** are tried on a problem of one variable when they are set, because POUNCE refuses some only when it starts (a linear solver
 that is not linked). Those that write to the terminal or a file are refused.
 
-**What a second solve costs.** The model stays in memory in the form the caller gave it, and each solve writes out its own working copy. With
-all limits at zero that copy and the checks take 0.11 s for a linear model of 20,000 variables and as many rows, whose full solve takes
-0.79 s, and 0.009 of 0.036 s at 2,000. The search itself keeps nothing from one solve to the next. Keeping the copy between solves was not built: it could
-save at most that share.
+**What a second solve costs.** The form the solver reads stays in memory. An edit notes which part it changed, and the next solve writes
+those parts again; a deleted variable keeps its column, fixed at 0. For a linear model of 20,000 variables and as many rows
+the first writing takes 12 to 15 ms and a later one 1 to 2 ms, of a solve of 0.85 s. 24 random models under
+60 random edits each say the same after every fourth edit as models written anew, and solve to the same answer.
+
+An earlier version of this section put the copy and the checks at 0.11 s, from solves with all limits at zero. That was wrong. It
+counted the MILP engine's own presolve, and 60 ms were one defect: reading a sum of n columns searched a list for each term, so the 20,000
+terms of the objective cost n^2. An index of the columns brings the reading of that model from about 65 to 7 ms.
+
+The search starts anew each time: no basis, cut or tree is reused.
 
 **Missing.** An interrupt takes effect between nodes, so not during the cut rounds at the root of a large linear model. Exponents
 that are variables and complementarity are refused.

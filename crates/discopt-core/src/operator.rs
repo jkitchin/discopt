@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
 use crate::expr::{ExprId, ExprNode, MathFunc, ModelRepr};
 
@@ -15,9 +15,10 @@ use crate::expr::{ExprId, ExprNode, MathFunc, ModelRepr};
 /// **A certificate is only as good as `range` and the two estimators.** The bound of a
 /// solve rests on them and the solver cannot prove them right: one that is wrong can cut
 /// off the optimum and still end as `Optimal`, or as `Infeasible` where there is a point.
-/// Each answer is compared with `value` at the ends and the middle of its interval, and a
-/// solve that finds a contradiction is refused. That catches some mistakes, not all;
-/// [`check`] tests more places. The answers are for exact arithmetic; the solver adds its
+/// The solver compares each answer with `value` at the ends and the middle of its interval
+/// and at 65 places of the widest interval asked about, and refuses a solve that finds a
+/// contradiction. That catches gross mistakes; one between those places can pass.
+/// [`check`] tests as many places as you ask for. The answers are for exact arithmetic; the solver adds its
 /// own room for rounding.
 ///
 /// Once a contradiction is found, every solve in the process that reads the operator is
@@ -59,7 +60,22 @@ const ROOM: f64 = 1e-12;
 struct Entry {
     operator: Box<dyn Operator>,
     fault: OnceLock<String>,
+    seen: Mutex<Seen>,
 }
+
+/// Values at places spread over the intervals an operator was asked about.
+#[derive(Default)]
+struct Seen {
+    /// The interval of the last grid.
+    covered: Option<(f64, f64)>,
+    grids: usize,
+    points: Vec<(f64, f64)>,
+}
+
+/// Places per grid.
+const PLACES: usize = 65;
+/// Grids laid as the intervals widen.
+const GRIDS: usize = 8;
 
 static OPERATORS: RwLock<BTreeMap<u64, Arc<Entry>>> = RwLock::new(BTreeMap::new());
 
@@ -80,6 +96,7 @@ impl Registration {
         let entry = Entry {
             operator: Box::new(operator),
             fault: OnceLock::new(),
+            seen: Mutex::default(),
         };
         all.insert(id, Arc::new(entry));
         Registration(OperatorId(id))
@@ -119,24 +136,42 @@ impl std::ops::Deref for Held {
 }
 
 impl Held {
-    /// Compare an answer for `[lower, upper]` with the value at up to three places.
+    /// Compare an answer for `[lower, upper]` with the values known there: at the ends,
+    /// the middle and the places of the grids.
     fn compare(&self, (lower, upper): (f64, f64), wrong: impl Fn(f64, f64) -> Option<String>) {
         if self.0.fault.get().is_some() {
             return;
         }
-        let middle = match (lower.is_finite(), upper.is_finite()) {
-            (true, true) => 0.5 * lower + 0.5 * upper,
-            (true, false) => lower + lower.abs().max(1.0),
-            (false, true) => upper - upper.abs().max(1.0),
-            (false, false) => 0.0,
+        // A finite part of an infinite interval.
+        let (l, u) = match (lower.is_finite(), upper.is_finite()) {
+            (true, true) => (lower, upper),
+            (true, false) => (lower, lower + 2.0 * lower.abs().max(1.0)),
+            (false, true) => (upper - 2.0 * upper.abs().max(1.0), upper),
+            (false, false) => (-1.0, 1.0),
         };
-        for t in [lower, middle, upper] {
-            if t.is_finite() && lower <= t && t <= upper {
-                let v = self.value(t);
-                if let Some(what) = v.is_finite().then(|| wrong(t, v)).flatten() {
+        let judge = |t: f64, v: f64| {
+            if lower <= t && t <= upper && v.is_finite() {
+                if let Some(what) = wrong(t, v) {
                     let _ = self.0.fault.set(what);
                 }
             }
+        };
+        for t in [l, 0.5 * l + 0.5 * u, u] {
+            judge(t, self.value(t));
+        }
+        let mut seen = self.0.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        let covers = |(a, b): (f64, f64)| a <= l && u <= b;
+        if seen.grids < GRIDS && !seen.covered.is_some_and(covers) {
+            seen.covered = Some((l, u));
+            seen.grids += 1;
+            for k in 0..PLACES {
+                let share = k as f64 / (PLACES - 1) as f64;
+                let t = (1.0 - share) * l + share * u;
+                seen.points.push((t, self.value(t)));
+            }
+        }
+        for &(t, v) in &seen.points {
+            judge(t, v);
         }
     }
 

@@ -184,6 +184,11 @@ impl Lowered {
         })
     }
 
+    /// The model [`Self::new`] was given.
+    pub(crate) fn into_base(self) -> ModelRepr {
+        self.base
+    }
+
     /// The model to solve.
     pub(crate) fn model(&self) -> &ModelRepr {
         self.full.as_ref().unwrap_or(&self.base)
@@ -217,7 +222,6 @@ impl Lowered {
     /// solved again with `x`'s integers and choices fixed; `None` if that fails too.
     pub(crate) fn settle(&self, x: &[f64], opts: &SolveOptions) -> Option<CheckedPoint> {
         let x = &x[..self.base.n_vars];
-        let mut model = self.chosen(x)?;
         let judge = |model: &ModelRepr, x: &[f64]| {
             let mut x = x.to_vec();
             for (v, x) in model.variables.iter().zip(&mut x) {
@@ -227,9 +231,18 @@ impl Lowered {
             }
             PointCheck::new(model).ok()?.check(&x).ok()
         };
-        if let Some(p) = judge(&model, x) {
-            return Some(p);
-        }
+        let mut model = if self.logic.is_empty() {
+            if let Some(p) = judge(&self.base, x) {
+                return Some(p);
+            }
+            self.base.clone()
+        } else {
+            let model = self.chosen(x)?;
+            if let Some(p) = judge(&model, x) {
+                return Some(p);
+            }
+            model
+        };
         for (v, &x) in model.variables.iter_mut().zip(x) {
             if v.var_type != VarType::Continuous {
                 (v.lb[0], v.ub[0]) = (x.round(), x.round());

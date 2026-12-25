@@ -25,6 +25,7 @@ The release procedure that produces these entries is documented in
     nonlinear constraints, indicators, SOS1 and SOS2, edits between solves by stable handles, start
     points, options by name (those of the NLP solver as `nlp.NAME`), a random seed, an interrupt flag
     and a log callback. An unbounded linear model is reported only with an exactly verified ray.
+    A second solve rewrites only what was edited.
   - *Functions of the caller's own.* `Operator` gives a function's value, two derivatives, its range over
     an interval and, where there are any, linear estimators. The solver treats it as one it has built in,
     and `check_operator` tests the answers against each other.
