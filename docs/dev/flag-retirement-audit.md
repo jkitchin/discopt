@@ -2114,3 +2114,9 @@ both arms at 30 s), orth_d3m6_pl and orth_d4m6_pl about 10 % looser.
 | flag | what | evidence | state |
 |---|---|---|---|
 | `DISCOPT_LAGRANGIAN_CONVEX` (`_lagrangian_certificate.py` `lagrangian_convex_enabled`, `solve_by_lagrangian`; `_relax/convexity/lagrangian.py`; hooked in `solver.solve_model` before the spatial search) | On a pure continuous model not proved convex: one local NLP, then a global bound from its Lagrangian when that is proved convex at the NLP's multipliers, row by row or for the quadratics together. Idea from Zhang 2026 (`Zhang2026Agentic`), no code taken. Bound-changing. Tests `test_lagrangian_convex_certificate.py`. | `performance-plan.md` section 239. 105 models at 30 s: certified 71 -> 78 (3 `powerflow`, 4 `torsion`), none lost, 0 of 202 bounds past the reference, geomean wall 0.88 where both certify. Known cost: `powerflow0039r` ends at 11.6% against 4.8 to 7.0%. | **Default OFF, panel ran and passed on the models it can change; graduation awaits the owner's sign-off** on the `powerflow0039r` cost and a gain limited to two families. |
+
+### Row added 2026-12-25 (#2610: convex models in the Rust crate)
+
+| flag | what | evidence | state |
+|---|---|---|---|
+| `DISCOPT_CONVEX_CRATE` (`solver.py` `_convex_crate_enabled`, `_solve_convex_crate`; Rust `discopt-solver` `solve_if_convex`) | A default `Model.solve()` of an integer model that the Rust crate proves convex is solved by the crate's LP/NLP branch and bound. | Partial panels only, MINLPLib at 10 s, ON against OFF interleaved: 53 of 362 models of the class, 25 against 21 proved, 1 lost (`p_ball_10b_5p_2d_m`), no wrong value or bound; and 23 models with the build committed here, 11 against 11, 1 lost (the same), points 7 better or new and 6 worse. | **Default OFF, panel owed.** The benchmark over all classes of #2610 decides it. Open: big-M ball models (`p_ball_*`), whose bound stays at 0 longer than on the route it replaces. |

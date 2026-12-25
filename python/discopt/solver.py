@@ -80,6 +80,7 @@ from discopt.modeling.core import repr_space_cutoff as _repr_space_cutoff
 from discopt.solver_tuning import ROLE1_DEADLINE as _ROLE1_DEADLINE_VAR
 from discopt.solver_tuning import _env_flag
 from discopt.solver_tuning import current as _tuning
+from discopt.solver_tuning import deterministic_active as _deterministic_active
 from discopt.solver_tuning import enter_scope as _enter_tuning_scope
 from discopt.solver_tuning import reset_current as _reset_tuning
 from discopt.solver_tuning import root_pump_share as _root_pump_share
@@ -46103,6 +46104,183 @@ def _solve_rust(
         start=start,
     )
     return _rust_result(model, raw, wall_time=time.perf_counter() - t_start)
+
+
+def _convex_crate_enabled() -> bool:
+    """``DISCOPT_CONVEX_CRATE``: a plain ``Model.solve()`` of an integer model that the
+    Rust crate proves convex is solved by the crate (#2610; its measurements
+    so far are in ``docs/dev/flag-retirement-audit.md``).
+
+    ``=0`` restores the previous routes: the convex kernel, the MIP-NLP route and NLP-BB.
+    An extension without the crate runs them too.
+    """
+    return _env_flag("DISCOPT_CONVEX_CRATE", default=False)
+
+
+#: Options the crate honours (``solve_model``'s names). Every other option of
+#: ``solve_model`` keeps a call on the default routes when it is set, so an option added
+#: later does too until the crate honours it.
+_CONVEX_CRATE_HONOURS = frozenset(
+    {
+        "time_limit",
+        "gap_tolerance",
+        "abs_gap_tolerance",
+        "max_nodes",
+        # An integer model's routes read a warm start's point and not its duals.
+        "initial_point",
+        "warm_start",
+    }
+)
+
+#: Settings of the routes the crate stands in for. One that is set names those routes.
+_CONVEX_CRATE_YIELDS_TO = (
+    "DISCOPT_CONVEX_KERNEL",
+    "DISCOPT_CONVEX_MINLP_ROUTE",
+    "DISCOPT_CONVEX_ROUTE_",
+    "DISCOPT_CVX_",
+    "DISCOPT_LP_NLP_BB_",
+    "DISCOPT_OA_",
+)
+
+
+def _convex_crate_declines(options: Mapping[str, Any]) -> Optional[str]:
+    """Why a call with ``options`` stays on the default routes, or ``None``.
+
+    ``options`` holds what ``Model.solve`` received, by name. One that is not a parameter
+    of ``solve_model`` belongs to another backend or to ``Model.solve`` itself; it counts
+    as set unless it is ``None`` or ``False``.
+    """
+    params = inspect.signature(solve_model).parameters
+    for name, value in options.items():
+        if name in _CONVEX_CRATE_HONOURS or value is None:
+            continue
+        default = params[name].default if name in params else False
+        if isinstance(value, dict) and not value:
+            continue  # an empty dict asks for nothing (#2732)
+        if value is default or (isinstance(value, (bool, int, float, str)) and value == default):
+            continue
+        return f"option {name}"
+    if _deterministic_active():
+        return "deterministic"
+    if _solver_tuning_is_set():
+        return "a tuning in scope"
+    for key, value in os.environ.items():
+        if key.startswith(_CONVEX_CRATE_YIELDS_TO) and value.strip():
+            return key
+    return None
+
+
+def _solver_tuning_is_set() -> bool:
+    """Whether the caller published a ``SolverTuning`` around this solve."""
+    from discopt import solver_tuning
+
+    return solver_tuning._current.get() is not None
+
+
+#: Time for the proof of convexity: a share of the limit, and at most this many seconds.
+_CONVEX_CRATE_PROOF_SHARE = 0.05
+_CONVEX_CRATE_PROOF_MAX_S = 2.0
+
+
+@_stamp_layer_timing
+def _solve_convex_crate(
+    model: Model,
+    *,
+    time_limit: float,
+    gap_tolerance: float,
+    abs_gap_tolerance: Optional[float],
+    max_nodes: Optional[int],
+    initial_point: Optional[np.ndarray],
+) -> Optional[SolveResult]:
+    """Solve ``model`` with the crate's convex method if the crate proves it convex.
+
+    ``None`` leaves the model to the other routes: it has no integers or is linear (they
+    have methods of their own, with multipliers), it holds rows that need a lowering, the
+    extension has no crate, or the crate refuses it or does not prove it convex in
+    ``_CONVEX_CRATE_PROOF_SHARE`` of the time. The answer is judged by :func:`_rust_result`.
+
+    A result with neither a proof nor a budget that ended it is open: the caller then goes
+    on with the other routes from its point and bound.
+    """
+    from discopt import _rust
+    from discopt._relax.problem_classifier import ProblemClass, classify_problem
+    from discopt._repr_cache import readonly_model_repr
+    from discopt.validation.feasibility import has_declared_logic
+
+    t0 = time.perf_counter()
+    solve = getattr(_rust, "solve_if_convex_py", None)
+    if solve is None or model._objective is None or _is_pure_continuous(model):
+        return None
+    if has_declared_logic(model) or model._complementarities:
+        return None
+    if classify_problem(model) in (ProblemClass.LP, ProblemClass.MILP):
+        return None
+    abs_gap_tol = _resolve_abs_gap_tolerance(abs_gap_tolerance)
+    _GAP_TOLERANCES.append((float(gap_tolerance), abs_gap_tol))
+    start = None
+    if initial_point is not None:
+        start = np.asarray(initial_point, dtype=np.float64).ravel()
+    try:
+        repr_ = readonly_model_repr(model)  # the crate only reads it
+        left = max(0.0, float(time_limit) - (time.perf_counter() - t0))
+        prove = min(_CONVEX_CRATE_PROOF_SHARE * left, _CONVEX_CRATE_PROOF_MAX_S)
+        with _timing.charge("rust"):
+            raw = solve(
+                repr_,
+                time_limit_s=left,
+                prove_time_s=prove,
+                rel_gap=float(gap_tolerance),
+                abs_gap=abs_gap_tol,
+                max_nodes=None if max_nodes is None else max(0, max_nodes),
+                start=start,
+                log=logger.info if logger.isEnabledFor(logging.INFO) else None,
+            )
+        if raw is None:
+            return None
+        result = _rust_result(model, raw, wall_time=time.perf_counter() - t0)
+    except (NotImplementedError, RecursionError, TypeError, ValueError) as exc:
+        logger.debug("convex crate: the model is not one of its own (%s)", exc)
+        return None
+    except RuntimeError as exc:
+        # A panic, or a bound past a verified point: a defect of the crate.
+        _warn_fallback_once("the Rust crate's convex method", exc, "solving by the other routes")
+        return None
+    result.algorithm_route = "rust-convex: discopt-solver LP/NLP branch and bound"
+    # The other routes' words for the same endings and bounds.
+    if result.termination == "optimal":
+        result.termination = "gap"
+    elif result.termination == "infeasible":
+        result.termination = "exhausted"
+    if result.bound is not None:
+        result.bound_source = "bnb_tree"
+        root = raw["root_bound"]
+        if root is not None:
+            result.root_bound = root
+            if result.objective is not None:
+                result.root_gap = abs(result.objective - root) / max(1.0, abs(result.objective))
+    if result.x:
+        # Their results have multipliers, taken with the integers fixed at the point.
+        x_flat = np.concatenate([np.ravel(result.x[v.name]) for v in model._variables])
+        budget = max(0.1, min(5.0, 0.05 * float(time_limit)))
+        try:
+            duals = _recover_nlp_duals_at_incumbent(model, x_flat, time_budget=budget)
+        except Exception as exc:  # reporting only: the answer stands without them
+            _warn_fallback_once("the multipliers of the Rust crate's point", exc, "none are given")
+        else:
+            (
+                result.constraint_duals,
+                result.bound_duals_lower,
+                result.bound_duals_upper,
+            ) = duals
+        result.wall_time = time.perf_counter() - t0
+    # What a default solve says about the declared model (#1059), whichever route ran.
+    raw_lb, raw_ub = flat_variable_bounds(model)
+    if _format_bad_bound_entries(model, raw_lb, raw_ub):
+        _check_finite_bounds(
+            model, _declared_box_tightening(model, deadline=time.perf_counter() + 0.1 * left)
+        )
+    _check_model_scaling(model)
+    return result
 
 
 def _rust_result(model: Model, raw: Mapping[str, Any], *, wall_time: float) -> SolveResult:

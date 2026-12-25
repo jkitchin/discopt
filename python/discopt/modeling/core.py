@@ -12914,6 +12914,66 @@ class Model:
         _ck_declined_bound: Optional[float] = None
         _ck_declined_incumbent: Optional[tuple] = None
         _ck_deferred = False  # the attempt proved the model convex and left it to the route
+        # --- #2610: integer models that the Rust crate proves convex (DISCOPT_CONVEX_CRATE) #
+        # Ahead of the kernel and every pre-solve phase, which it replaces for these
+        # models. Its result goes through the rest of this method like a route's. Only
+        # the caller's own solve, seen through the wrappers that solve a twin of it: the
+        # sub-solves of another route's search are part of that route.
+        _crate_res: Optional[SolveResult] = None
+        _crate_open: Optional[SolveResult] = None
+        _crate_s = 0.0
+        from discopt.solver import (
+            _convex_crate_declines,
+            _convex_crate_enabled,
+            _solve_convex_crate,
+        )
+
+        if (
+            _convex_crate_enabled()
+            and (
+                _SOLVE_DEPTH.get() == 1
+                or getattr(self, "_recentre_inner", False)
+                or getattr(self, "_presolve_reduced", False)
+            )
+            and _convex_crate_declines(
+                {
+                    **kwargs,
+                    "solver": solver,
+                    "threads": threads,
+                    "deterministic": deterministic,
+                    "partitions": partitions,
+                    "skip_convex_check": skip_convex_check,
+                    "nlp_bb": nlp_bb,
+                    "lazy_constraints": lazy_constraints,
+                    "incumbent_callback": incumbent_callback,
+                    "node_callback": node_callback,
+                    "cut_callback": cut_callback,
+                    "tuning": tuning,
+                    "debug": debug,
+                    "gauss_newton": gauss_newton,
+                    "sensitivity": sensitivity,
+                }
+            )
+            is None
+        ):
+            _spent = _time.perf_counter() - _t_solve0
+            _kept = min(_EPILOGUE_RESERVE_PASSES * _declared_pass_s, 0.05 * float(time_limit))
+            _crate_res = _solve_convex_crate(
+                self,
+                time_limit=max(0.0, float(time_limit) - _spent - _kept),
+                gap_tolerance=gap_tolerance,
+                abs_gap_tolerance=abs_gap_tolerance,
+                max_nodes=kwargs.get("max_nodes"),
+                initial_point=_x0_flat,
+            )
+            _crate_s = _time.perf_counter() - _t_solve0 - _spent
+            if _crate_res is not None:
+                # Billed below with the rest of the time before ``solve_model``.
+                _ck_rust_elapsed = _crate_res.rust_time
+                _crate_res.wall_time = _crate_res.rust_time = _crate_res.python_time = 0.0
+                if _crate_res.status in ("feasible", "unknown"):
+                    _crate_open, _crate_res = _crate_res, None
+
         # #1346: an EXPLICIT ``solver=`` is a decision, not a hint. Consulting the
         # convex kernel for a route the caller has already ruled out costs them a
         # convexity classification they can never benefit from -- and #911 charges
@@ -12938,7 +12998,8 @@ class Model:
         # #1775 G3.1: likewise any ``gdp_options``: ``solve_model`` validates them
         # (unknown or unread keys raise) and the kernel would drop them unread.
         if (
-            not skip_convex_check
+            _crate_res is None
+            and not skip_convex_check
             and solver is None
             and lazy_constraints is None
             and incumbent_callback is None
@@ -13012,7 +13073,7 @@ class Model:
                     _ck_reserve = convex_kernel_reserve_seconds(float(time_limit))
                     _ck_res = try_convex_solve(
                         self,
-                        time_limit=max(0.0, float(time_limit) - _ck_reserve),
+                        time_limit=max(0.0, float(time_limit) - _ck_reserve - _crate_s),
                         gap_tolerance=gap_tolerance,
                         abs_gap_tolerance=abs_gap_tolerance,
                         defer_to=_route_preempts_convex_kernel,
@@ -13022,7 +13083,7 @@ class Model:
                     # still has its consumed wall deducted -- the caller paid for it
                     # either way.
                     _ck_elapsed = last_attempt_seconds()
-                    _ck_rust_elapsed = min(_ck_elapsed, last_attempt_rust_seconds())
+                    _ck_rust_elapsed += min(_ck_elapsed, last_attempt_rust_seconds())
                     if keep_declined_bound_enabled():
                         _ck_declined_bound = last_declined_bound()
                     if keep_declined_incumbent_enabled():
@@ -13210,7 +13271,8 @@ class Model:
         # Not with callbacks (their condition on a column shows in no row) or a
         # caller's start (which may lie past such a bound).
         if (
-            _x0_flat is None
+            _crate_res is None
+            and _x0_flat is None
             and _warm_start_state is None
             and solver is None
             and lazy_constraints is None
@@ -13237,7 +13299,8 @@ class Model:
                     _logging.getLogger(__name__).info("closed %d open factor bounds", _n_closed)
         _fbbt_refuted = False
         if (
-            _x0_flat is None
+            _crate_res is None
+            and _x0_flat is None
             and _warm_start_state is None
             and solver in (None, "bb")
             and lazy_constraints is None
@@ -13255,7 +13318,8 @@ class Model:
                     _fbbt_refuted = _declared_box_fbbt_refutes(self, time_limit)
         _early_seed = None
         if (
-            not _fbbt_refuted
+            _crate_res is None
+            and not _fbbt_refuted
             and _x0_flat is None
             and _warm_start_state is None
             and solver is None
@@ -13340,7 +13404,8 @@ class Model:
         # (a ``cut_callback`` may reject a point ``verify_point`` accepts, and these
         # points can be the solve's answer) and a decomposition keep their behaviour.
         _pre_setup_ok = (
-            not _fbbt_refuted
+            _crate_res is None
+            and not _fbbt_refuted
             and _early_seed is None
             and _x0_flat is None
             and _warm_start_state is None
@@ -13479,7 +13544,8 @@ class Model:
         _remaining_tl = max(0.0, time_limit - _prework_s)
         _fb_reserve = 0.0
         if (
-            _lp_spatial_fallback_enabled()
+            _crate_res is None
+            and _lp_spatial_fallback_enabled()
             and not kwargs.get("lp_spatial", False)
             # An explicitly chosen backend keeps the caller's FULL budget. Reserving
             # from ``solve(solver="gurobi", time_limit=8)`` forwarded only 5.2 s,
@@ -13713,7 +13779,9 @@ class Model:
                 # The point is returned uncertified, as ``feasible``; the
                 # certificate is granted below by ``_certify_constant_objective``,
                 # which judges it again, and the later guards can withdraw it.
-                _const_pre = _constant_objective_pre_result()
+                _const_pre = (
+                    _crate_res if _crate_res is not None else _constant_objective_pre_result()
+                )
                 result = (
                     _const_pre
                     if _const_pre is not None
@@ -14116,6 +14184,26 @@ class Model:
                 declared=_declared_snap,
             )
 
+        # What the crate held when it stopped without an answer: its checked point here,
+        # its bound with the declined kernel's below.
+        if _crate_open is not None:
+            if _crate_open.objective is not None and _crate_open.x:
+                _adopt_verified_incumbent(
+                    self,
+                    result,
+                    float(_crate_open.objective),
+                    dict(_crate_open.x),
+                    abs_gap_tolerance,
+                    what="convex crate: DISCARDING its verified point",
+                    issue="#2610",
+                    adopted_log="convex crate: adopted its verified point",
+                    declared=_declared_snap,
+                )
+            if _crate_open.bound is not None:
+                _cs = objective_sense_sign(self)
+                if _ck_declined_bound is None or _cs * _crate_open.bound > _cs * _ck_declined_bound:
+                    _ck_declined_bound = float(_crate_open.bound)
+
         # --- Adopt the early primal seed over no incumbent or a worse one (#2471) #
         # The cheap pre-setup pass (``discopt._early_primal``) found a point that
         # ``verify_point`` accepted on the declared model, and the route reported no
@@ -14243,7 +14331,7 @@ class Model:
                 # so report neither: leave the default path's result untouched and
                 # say so loudly rather than ship a broken certificate (§3).
                 _logging.getLogger("discopt.solver").error(
-                    "convex kernel: DISCARDING the declined attempt's dual bound %.12g — it "
+                    "convex kernel or crate: DISCARDING its dual bound %.12g — it "
                     "crosses the incumbent %.12g this solve found, so one of the two is "
                     "unsound. Keeping the default path's result unchanged. Please report "
                     "this against #1422 with the model.",
