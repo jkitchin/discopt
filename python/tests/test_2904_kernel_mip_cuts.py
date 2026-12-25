@@ -47,12 +47,11 @@ def _solve(monkeypatch, on: str, model, **kw):
     return r
 
 
-def test_the_cuts_are_opt_in(monkeypatch):
-    """Off unless asked for: cecil_13 ends with a looser bound with them (#2911)."""
+def test_the_cuts_are_on_by_default(monkeypatch):
     monkeypatch.delenv(FLAG, raising=False)
     r = _fixed_charge(1).solve(time_limit=60)
     assert "native-spatial" in (r.algorithm_route or ""), r.algorithm_route
-    assert r.solver_stats["tree/mip_cuts_kept"] == 0
+    assert r.solver_stats["tree/mip_cuts_kept"] > 0
 
 
 @pytest.mark.parametrize("seed", [0, 1, 3])

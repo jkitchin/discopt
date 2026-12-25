@@ -178,9 +178,9 @@ in the audit.
 
 **Terminology (PR #2196 review).** A "dual loss" (`d2_flag_panel.py`) is an instance neither arm certified whose ON median final gap at the time limit is worse than OFF's by more than OFF's own run-to-run spread: a performance measure. Bound validity is bar 1 (no bound past the oracle), checked separately.
 
-<!-- live-solver-math-gates: 92 -->
+<!-- live-solver-math-gates: 91 -->
 
-_91 -> 92 (2026-12-25, #2904): `DISCOPT_KERNEL_MIP_CUTS` added default OFF with its section 5 panel: cert-clean, held OFF by the owner on a looser `cecil_13` bound (#2911; its row, at the end)._
+_91 -> 91 (2026-12-25, #2904): `DISCOPT_KERNEL_MIP_CUTS` was added and graduated default ON in the same PR, so it never counted (its row, at the end)._
 
 _92 -> 91 (2026-12-24, #2896): `DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS` graduated default ON on its section 5 panel. `DISCOPT_KERNEL_MINOR_CUTS` was added and graduated default ON in the same PR, so it never counted (its row, at the end)._
 
@@ -2064,4 +2064,4 @@ both arms at 30 s), orth_d3m6_pl and orth_d4m6_pl about 10 % looser.
 
 | flag | what | evidence | state |
 |---|---|---|---|
-| `DISCOPT_KERNEL_MIP_CUTS` (`solver._kernel_mip_cut_rounds`; Rust `bnb/kernel_mip_cuts.rs`, `spatial_tree.rs` `mip_cut_loop`; stat `tree/mip_cuts_kept`) | Up to 40 root rounds of path and tableau c-MIR cuts of the main tree's root LP, kept when they close 20% of the root gap. Box-local rows. Bound-changing. | 223 instances at 30 s: 0 wrong, certified 89 -> 91 (eniplac on every run, the other near the limit), none lost. cecil_13 ends looser in 3 of 3 runs: -118,400 against -116,700 (optimum -115,656). Performance-plan section 232. | **Kept as a documented opt-in** -- default OFF, `=1` opts in (owner, 2026-12-25). Not the default because of cecil_13's looser bound. Goes ON when #2911 is fixed (cecil_13 no looser with the cuts) and the panel is clean again. |
+| `DISCOPT_KERNEL_MIP_CUTS` (`solver._kernel_mip_cut_rounds`; Rust `bnb/kernel_mip_cuts.rs`, `spatial_tree.rs` `mip_cut_loop`; stat `tree/mip_cuts_kept`) | Up to 40 root rounds of path and tableau c-MIR cuts of the main tree's root LP, kept when they close 20% of the root gap. Box-local rows. Bound-changing. | 223 instances at 30 s: 0 wrong, certified 89 -> 91 (eniplac on every run, the other near the limit), none lost. cecil_13 ends looser in 3 of 3 runs: -118,400 against -116,700 (optimum -115,656). Performance-plan section 232. | **Graduated** -- default ON, `=0` opts out. Owner sign-off on the cecil_13 trade (2026-12-25); #2911 tracks it. |

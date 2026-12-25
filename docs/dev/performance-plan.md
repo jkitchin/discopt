@@ -30119,7 +30119,7 @@ not (40 and 46 against 129 and 164): there rows are missing.
 Built: `crates/discopt-core/src/bnb/kernel_mip_cuts.rs` runs the MILP engine's path and tableau c-MIR separators on the root LP of the main tree, and writes the
 cuts over the structural columns. They read the box's envelope rows, so they are local to it. Validity test: 997 cuts at 464,912 true points of their boxes, none cut off. The
 loop stops at 2 pivots per row and column, 10% of the time left, or 3 rounds without progress, and keeps its cuts when they close 20% of the
-root gap (1% of the objective without an incumbent). `DISCOPT_KERNEL_MIP_CUTS`, default OFF (`=1` opts in).
+root gap (1% of the objective without an incumbent). `DISCOPT_KERNEL_MIP_CUTS`, default ON.
 
 **S4, the panel.** All 223 models S1 had solved that reach the kernel with integers, 30 s, 3 jobs, arms interleaved, one repetition. 111 were used while
 building; 112 were held out until the design was fixed.
@@ -30135,8 +30135,7 @@ The reach is narrow: cuts are kept on 13 of the 111 and on 3 of the 112. On the 
 `cecil_13` is the known cost: its root closes 59% of the gap, but with 39 more rows a node the tree does half the nodes and ends at -118,400 against -116,700 (of -115,656), 3 of 3 runs. So the cuts pay
 where SCIP's do and the group's other members stay open for the reasons above; it is not a general fix.
 
-**Default OFF** (owner, 2026-12-25). The panel is cert-clean, but section 5 does not turn on a flag whose run shows a looser bound, and `cecil_13`'s is. #2911 tracks the slowdown;
-the flag can go on once `cecil_13` is no looser with the cuts and the panel is clean again.
+**Default ON** (owner sign-off, 2026-12-25). `cecil_13`'s looser bound is what section 5 bar 1 would hold the flag off for; the owner accepted it as an exception. #2911 tracks the slowdown.
 
 Three faults found on the way, all of them the loop changing a search it kept no cut in. (1) `solve_kwargs` also reaches the seed and LNS sub-solves, where cuts prove nothing and changed the point
 found. (2) The rejected loop's better bound stayed on the root node and re-ordered the tree. (3) Its pivots and wall time entered the per-node averages that size strong branching, so

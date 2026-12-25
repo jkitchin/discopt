@@ -17052,19 +17052,19 @@ def _kernel_mip_cut_rounds() -> int:
     the root LP of the MAIN tree, its envelope rows included, and keeps the cuts when they
     close a fifth of the root gap. Otherwise the search is the one without them.
 
-    **Default OFF** by owner decision (2026-12-25, #2908); ``=1`` opts in. The panel
-    (``performance-plan.md`` section 232, 223 instances at 30 s) is cert-clean: 0 wrong, no
-    certificate lost, certified 89 -> 91 (eniplac on every run, the other near the limit).
-    It stays off because cecil_13 ends with a looser bound, -118,400 against -116,700
-    (optimum -115,656) in 3 of 3 runs: the extra rows halve its nodes. What would change
-    that is #2911: cecil_13 no looser with the cuts on, and the panel re-run clean.
+    **Graduated (#2904)**, default ON; ``=0`` opts out. Panel in ``performance-plan.md``
+    section 232: 223 instances at 30 s, 0 wrong, no certificate lost, certified 89 -> 91
+    (eniplac on every run, the other near the limit). Known cost: cecil_13 ends with a
+    looser, still valid, bound, -118,400 against -116,700 (optimum -115,656) in 3 of 3 runs,
+    because the extra rows halve its nodes. The owner accepted that trade (2026-12-25,
+    #2908); #2911 tracks the slowdown.
 
     The loop also stops at a tenth of the wall time left, so near that cap whether cuts are
     kept depends on the machine. ``deterministic=True`` leaves only its pivot budget.
     """
     from discopt.solver_tuning import _env_flag
 
-    return 40 if _env_flag("DISCOPT_KERNEL_MIP_CUTS", default=False) else 0
+    return 40 if _env_flag("DISCOPT_KERNEL_MIP_CUTS", default=True) else 0
 
 
 def _kernel_int_probe_enabled() -> bool:

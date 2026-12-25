@@ -162,7 +162,7 @@ compositional (looser) counterparts.
 - **Principal-minor cuts in the native kernel (#2896, `DISCOPT_KERNEL_MINOR_CUTS`, default on)** —
   for a product `x_i x_j` whose factors both have a lifted square, `v'Mv >= 0` on `M = [[1, x_i, x_j],
   [x_i, s_i, w], [x_j, w, s_j]]`, root only (`bnb/minor_cuts.rs`). Valid for any `v`, box-independent.
-- **c-MIR cuts in the native kernel (#2904, `DISCOPT_KERNEL_MIP_CUTS`, default off)** — the MILP engine's path and
+- **c-MIR cuts in the native kernel (#2904, `DISCOPT_KERNEL_MIP_CUTS`, default on)** — the MILP engine's path and
   tableau separators on the main tree's root LP (`bnb/kernel_mip_cuts.rs`). Box-local: they read envelope rows.
 - **Constraint-factor RLT rows in the native kernel (#1944, default on)** — two families over
   **existing products only**, the policy of SCIP's RLT separator: *linear equality ×
