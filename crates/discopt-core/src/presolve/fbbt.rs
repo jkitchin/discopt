@@ -3405,7 +3405,7 @@ fn fbbt_sweeps(
 
     for _ in 0..max_iter {
         if let Some(dl) = deadline {
-            if Instant::now() >= dl {
+            if crate::clock::past(dl) {
                 return (var_bounds, SweepEnd::Deadline);
             }
         }
@@ -3415,7 +3415,7 @@ fn fbbt_sweeps(
             // A single sweep over a 100k-row model is itself far longer than a tight
             // budget, so poll within the sweep as well (#863).
             if let Some(dl) = deadline {
-                if ci % FBBT_DEADLINE_POLL_STRIDE == 0 && Instant::now() >= dl {
+                if ci % FBBT_DEADLINE_POLL_STRIDE == 0 && crate::clock::past(dl) {
                     return (var_bounds, SweepEnd::Deadline);
                 }
             }

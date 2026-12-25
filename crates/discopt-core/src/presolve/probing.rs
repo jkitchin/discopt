@@ -94,7 +94,7 @@ pub fn probe_binary_vars_mode(
     let mut worklist: Option<(WorklistCtx<'_>, Vec<Interval>)> = None;
     for (i, vinfo) in model.variables.iter().enumerate() {
         if let Some(dl) = deadline {
-            if Instant::now() >= dl {
+            if crate::clock::past(dl) {
                 break;
             }
         }
@@ -479,7 +479,7 @@ pub fn probe_node_bounds(
             break;
         }
         if let Some(dl) = deadline {
-            if Instant::now() >= dl {
+            if crate::clock::past(dl) {
                 break;
             }
         }

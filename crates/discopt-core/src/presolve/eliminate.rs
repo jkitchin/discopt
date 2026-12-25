@@ -134,7 +134,7 @@ pub fn eliminate_variables_until(
     // variable's bounds only by pinning the victim (which then reads as pinned).
     'outer: loop {
         if let Some(dl) = deadline {
-            if Instant::now() >= dl {
+            if crate::clock::past(dl) {
                 break;
             }
         }
@@ -143,7 +143,7 @@ pub fn eliminate_variables_until(
         let mut victim: Option<(usize, usize, f64)> = None;
         while let Some(p) = queue.pop_first() {
             if let Some(dl) = deadline {
-                if Instant::now() >= dl {
+                if crate::clock::past(dl) {
                     break 'outer;
                 }
             }
@@ -677,7 +677,7 @@ mod literal_scan_equivalence {
         // when a previous fix made another constraint singleton).
         loop {
             if let Some(dl) = deadline {
-                if Instant::now() >= dl {
+                if crate::clock::past(dl) {
                     break;
                 }
             }
@@ -698,7 +698,7 @@ mod literal_scan_equivalence {
                 // model (per candidate it walks every constraint body); poll the
                 // deadline here too so one outer iteration cannot overrun unbounded.
                 if let Some(dl) = deadline {
-                    if Instant::now() >= dl {
+                    if crate::clock::past(dl) {
                         break 'cands;
                     }
                 }

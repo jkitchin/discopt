@@ -472,7 +472,7 @@ impl<'a> LocalSearch<'a> {
         };
         let (mut done, mut size) = (0, order.len());
         while done < order.len() {
-            if Instant::now() >= deadline {
+            if crate::clock::past(deadline) {
                 return None;
             }
             let batch = &order[done..(done + size).min(order.len())];

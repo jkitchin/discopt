@@ -1635,8 +1635,7 @@ fn solve_tree(
         cuts: inherited_cuts,
     }) = plunge_next.take().or_else(|| heap.pop())
     {
-        if deadline.is_some_and(|d| Instant::now() >= d) && !extension_taken && incumbent.is_some()
-        {
+        if deadline.is_some_and(crate::clock::past) && !extension_taken && incumbent.is_some() {
             // #917: reclaim the caller's withheld #844 reserve, once, and only while
             // this search already holds an incumbent — the one state in which that
             // fallback provably has nothing to contribute. Purely additive: with no
@@ -1654,7 +1653,7 @@ fn solve_tree(
                 extension_s = ext.as_secs_f64();
             }
         }
-        if deadline.is_some_and(|d| Instant::now() >= d)
+        if deadline.is_some_and(crate::clock::past)
             && !bound_extension_taken
             && config.bound_time_extension.is_some()
         {
@@ -1692,7 +1691,7 @@ fn solve_tree(
                 incumbent,
             })
         });
-        if stopped || stalled || deadline.is_some_and(|d| Instant::now() >= d) {
+        if stopped || stalled || deadline.is_some_and(crate::clock::past) {
             // Global bound = min(closed regions, open frontier, this unprocessed
             // node). Every term is rigorous for its region, so the partial result
             // remains an honest certificate even though the gap is still open.
@@ -3728,7 +3727,7 @@ fn inference_init(
         if !is_int || (x[j] - x[j].round()).abs() <= config.int_tol || !inference.unobserved(j) {
             continue;
         }
-        if opts.deadline.is_some_and(|d| Instant::now() >= d) {
+        if opts.deadline.is_some_and(crate::clock::past) {
             return;
         }
         for up in [false, true] {
@@ -3934,7 +3933,7 @@ fn strong_branch_init(
         let f = x[j] - x[j].floor();
         let mut decided = true;
         for up in [false, true] {
-            if opts.deadline.is_some_and(|d| Instant::now() >= d) {
+            if opts.deadline.is_some_and(crate::clock::past) {
                 return n_lp;
             }
             let mut l2 = lo.to_vec();
@@ -4082,7 +4081,7 @@ fn separation_loop(
         if round < uni_rounds && !uni_tail_pays(&objs) {
             break;
         }
-        if opts.deadline.is_some_and(|d| Instant::now() >= d) {
+        if opts.deadline.is_some_and(crate::clock::past) {
             break;
         }
         // Each cut with whether it is a univariate tangent.
@@ -4260,7 +4259,7 @@ fn minor_cut_loop(
     let mut cur = node.clone();
     let mut stalls = 0usize;
     for _ in 0..config.minor_cut_rounds_root {
-        if spent > budget || opts.deadline.is_some_and(|d| Instant::now() >= d) {
+        if spent > budget || opts.deadline.is_some_and(crate::clock::past) {
             break;
         }
         let new = separate_minors(blocks, &cur.x, 1e-6, MINOR_CUTS_PER_ROUND);

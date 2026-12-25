@@ -94,7 +94,7 @@ fn clamp(v: f64, lb: f64, ub: f64) -> f64 {
 
 impl<'a> Dive<'a> {
     fn expired(&self) -> bool {
-        self.deadline.is_some_and(|t| Instant::now() >= t)
+        self.deadline.is_some_and(crate::clock::past)
     }
 
     fn set_x(&mut self, j: usize, v: f64) {

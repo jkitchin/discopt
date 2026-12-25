@@ -1055,18 +1055,17 @@ impl Model {
         Ok(())
     }
 
-    /// Watch `flag` during solves: once it is `true`, a solve ends at its next node
-    /// with [`SolveStatus::Interrupted`], the best point and a valid bound. The solver
-    /// never clears the flag. `None` stops watching.
-    ///
-    /// The MILP engine runs a watched linear model without its presolve, so set a flag
-    /// or a log only where it is needed.
+    /// Watch `flag` during solves: once it is `true`, a solve ends as at a time limit, in
+    /// the root too, with [`SolveStatus::Interrupted`], the best point and a valid bound.
+    /// The solver never clears the flag. `None` stops watching. A watched linear model is
+    /// solved on one thread.
     pub fn set_interrupt(&mut self, flag: Option<Arc<AtomicBool>>) {
         self.options.interrupt = flag;
     }
 
     /// Send the log of later solves to `log`, or nowhere. The crate itself prints
-    /// nothing. See [`set_interrupt`](Self::set_interrupt) for what it costs.
+    /// nothing. The MILP engine runs a logged linear model on one thread and without its
+    /// presolve, so set a log only where it is needed.
     pub fn set_log(&mut self, log: Option<Log>) {
         self.options.log = log;
     }
@@ -1161,7 +1160,12 @@ impl Model {
                     outcome.values = Some(values);
                 }
             }
-            Err(why) if why.kind == RefusalKind::Deadline => {}
+            Err(why) if why.kind == RefusalKind::Deadline => {
+                let flag = self.options.interrupt.as_ref();
+                if flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                    outcome.status = SolveStatus::Interrupted;
+                }
+            }
             Err(why) => return Err(ModelError::Refused(why)),
         }
         let copy = Kept::join(lowered.into_base(), places);

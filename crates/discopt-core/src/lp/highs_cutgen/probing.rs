@@ -331,8 +331,7 @@ impl<'a> Prober<'a> {
     }
 
     fn past_deadline(&self) -> bool {
-        self.deadline
-            .is_some_and(|d| std::time::Instant::now() >= d)
+        self.deadline.is_some_and(crate::clock::past)
     }
 
     fn is_binary(&self, col: usize) -> bool {

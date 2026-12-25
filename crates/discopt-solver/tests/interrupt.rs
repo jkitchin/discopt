@@ -1,0 +1,67 @@
+//! A flag raised while the root of a large model is at work.
+#![cfg(not(target_family = "wasm"))]
+
+use discopt_solver::{Expr, Model, ObjectiveSense, SolveStatus, VarType};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Set covering with random costs, linear, convex or concave by the sign of `squares`.
+/// The root alone takes seconds.
+fn covering(kind: VarType, squares: f64) -> Model {
+    let mut state = 7u64;
+    let mut dice = move |n: u64| {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 33) % n
+    };
+    let mut m = Model::new();
+    let x: Vec<_> = (0..4000)
+        .map(|_| m.add_var(kind, 0.0, 1.0).unwrap())
+        .collect();
+    for _ in 0..1500 {
+        let row: Expr = (0..60).map(|_| 1.0 * x[dice(4000) as usize]).sum();
+        m.add_constraint(1.0, row, f64::INFINITY).unwrap();
+    }
+    let mut cost: Expr = x
+        .iter()
+        .map(|&v| (1.0 + dice(1000) as f64 / 100.0) * v)
+        .sum();
+    if squares != 0.0 {
+        cost += x.iter().map(|&v| squares * v.pow(2.0)).sum::<Expr>();
+    }
+    m.set_objective(ObjectiveSense::Minimize, cost).unwrap();
+    m
+}
+
+#[test]
+fn a_flag_stops_the_root() {
+    let cases = [
+        (VarType::Continuous, 0.0),
+        (VarType::Binary, 0.0),
+        (VarType::Continuous, 1.0),
+        (VarType::Continuous, -0.5),
+    ];
+    for (kind, squares) in cases {
+        let mut m = covering(kind, squares);
+        let flag = Arc::new(AtomicBool::new(false));
+        m.set_interrupt(Some(Arc::clone(&flag)));
+        let raised = std::thread::spawn({
+            let flag = Arc::clone(&flag);
+            move || {
+                std::thread::sleep(Duration::from_millis(100));
+                flag.store(true, Ordering::Relaxed);
+                Instant::now()
+            }
+        });
+        let s = m.solve().unwrap();
+        let late = Instant::now() - raised.join().unwrap();
+        eprintln!(
+            "{kind:?} {late:?} {s:?}",
+            s = (s.status, s.nodes, s.bound, s.objective)
+        );
+        assert_eq!(s.status, SolveStatus::Interrupted);
+        assert!(late < Duration::from_secs(5), "{late:?}");
+    }
+}

@@ -125,7 +125,7 @@ pub fn aggregate_variables_until(
     // other passes.
     loop {
         if let Some(dl) = deadline {
-            if Instant::now() >= dl {
+            if crate::clock::past(dl) {
                 break;
             }
         }
@@ -170,7 +170,7 @@ fn try_one_aggregation(
         // A single scan walks every constraint body against every candidate leaf, so
         // poll here too: one outer iteration must not overrun unbounded (#863).
         if let Some(dl) = deadline {
-            if Instant::now() >= dl {
+            if crate::clock::past(dl) {
                 return None;
             }
         }

@@ -34,8 +34,12 @@ pub use pounce_local::PounceLocal;
 
 use discopt_core::bnb::convex_solve::solve_convex;
 use discopt_core::bnb::spatial_solve::{check_nesting, solve_spatial_with};
+use discopt_core::clock;
 use discopt_core::expr::ModelRepr;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// The time limit of a solve that has none and an interrupt flag: a year.
+pub(crate) const FAR: Duration = Duration::from_secs(365 * 24 * 3600);
 
 /// Solve `model` to global optimality, or refuse it by name. A linear model goes to the
 /// MILP engine and one proven convex to a MILP with tangent cuts
@@ -45,7 +49,15 @@ use std::time::Instant;
 /// A model with an [`Operator`] is refused if the solve found its answers to contradict
 /// each other.
 pub fn solve(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRefusal> {
-    let answer = search(model, opts);
+    let watching = clock::watch(opts.interrupt.clone());
+    let mut answer = search(model, opts);
+    if let Ok(s) = &mut answer {
+        // The flag ends a search as a time limit does.
+        if clock::raised() && matches!(s.status, SolveStatus::TimeLimit | SolveStatus::Unresolved) {
+            s.status = SolveStatus::Interrupted;
+        }
+    }
+    drop(watching);
     match discopt_core::operator::fault(model) {
         Some(detail) => Err(BuildRefusal {
             kind: RefusalKind::Operator,
@@ -60,6 +72,12 @@ fn search(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRefus
         return answer;
     }
     check_nesting(model)?;
+    // The flag is read where a deadline is.
+    let far = opts.interrupt.as_ref().map(|_| FAR);
+    let opts = &SolveOptions {
+        time_limit: opts.time_limit.or(far),
+        ..opts.clone()
+    };
     let refusal = |kind| move |detail| BuildRefusal { kind, detail };
     let mut local = PounceLocal::new(model)
         .map_err(refusal(RefusalKind::Function))?

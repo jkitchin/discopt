@@ -135,7 +135,7 @@ pub fn factorable_eliminate_until(
     // changes none of the last three.
     'outer: loop {
         if let Some(dl) = deadline {
-            if Instant::now() >= dl {
+            if crate::clock::past(dl) {
                 break;
             }
         }
@@ -144,7 +144,7 @@ pub fn factorable_eliminate_until(
         let mut victim_ci: Option<usize> = None;
         while let Some(p) = queue.pop_first() {
             if let Some(dl) = deadline {
-                if Instant::now() >= dl {
+                if crate::clock::past(dl) {
                     break 'outer;
                 }
             }
@@ -759,7 +759,7 @@ mod literal_scan_equivalence {
         // another newly-singleton variable.
         loop {
             if let Some(dl) = deadline {
-                if Instant::now() >= dl {
+                if crate::clock::past(dl) {
                     break;
                 }
             }
@@ -774,7 +774,7 @@ mod literal_scan_equivalence {
                 // model (per candidate it walks every constraint body); poll the
                 // deadline here too so one outer iteration cannot overrun unbounded.
                 if let Some(dl) = deadline {
-                    if Instant::now() >= dl {
+                    if crate::clock::past(dl) {
                         break 'cands;
                     }
                 }

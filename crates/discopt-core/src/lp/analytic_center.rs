@@ -139,7 +139,7 @@ pub fn analytic_center(
     let mut iterations = 0usize;
     residuals(&x, &y, &mut rp, &mut rd, &mut d);
     while iterations < max_iter {
-        if deadline.is_some_and(|t| std::time::Instant::now() >= t) {
+        if deadline.is_some_and(crate::clock::past) {
             return None;
         }
         let (pr, dr) = (norm(&rp), norm(&rd));

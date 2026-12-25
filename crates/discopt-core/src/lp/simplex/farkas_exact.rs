@@ -1047,7 +1047,7 @@ pub(super) fn deadline_passed() -> bool {
         (None, _) => false,
         (_, true) => true,
         (Some(d), false) => {
-            let hit = std::time::Instant::now() >= d;
+            let hit = crate::clock::past(d);
             c.set((Some(d), hit));
             hit
         }

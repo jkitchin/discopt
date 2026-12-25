@@ -6,6 +6,7 @@
 #![deny(missing_docs)]
 
 pub mod bnb;
+pub mod clock;
 pub mod decomp;
 pub mod expand;
 pub mod expr;

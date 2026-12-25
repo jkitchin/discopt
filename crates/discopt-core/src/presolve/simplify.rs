@@ -106,7 +106,7 @@ pub fn simplify_until(
     // 2. Big-M strengthening.
     for (ci, constr) in model.constraints.iter().enumerate() {
         if let Some(dl) = deadline {
-            if ci % SIMPLIFY_DEADLINE_POLL_STRIDE == 0 && Instant::now() >= dl {
+            if ci % SIMPLIFY_DEADLINE_POLL_STRIDE == 0 && crate::clock::past(dl) {
                 result.var_bounds = var_bounds.to_vec();
                 return result;
             }
@@ -134,7 +134,7 @@ pub fn simplify_until(
     let counts = reduce_count_table(&model.arena);
     for (ci, constr) in model.constraints.iter().enumerate() {
         if let Some(dl) = deadline {
-            if ci % SIMPLIFY_DEADLINE_POLL_STRIDE == 0 && Instant::now() >= dl {
+            if ci % SIMPLIFY_DEADLINE_POLL_STRIDE == 0 && crate::clock::past(dl) {
                 result.var_bounds = var_bounds.to_vec();
                 return result;
             }
