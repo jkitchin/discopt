@@ -25,6 +25,7 @@ pub mod node;
 pub mod obbt_sweep;
 pub mod obj_floor;
 pub mod obj_integral;
+pub mod outer_approx;
 pub mod point_check;
 pub mod pool;
 mod pump;

@@ -680,6 +680,11 @@ impl ConvexModel {
         }))
     }
 
+    /// Whether atom `k` reads one integer variable and nothing else.
+    pub(super) fn is_whole(&self, k: usize) -> bool {
+        self.atoms[k].whole.is_some()
+    }
+
     /// The value of atom `k` at `x`, `None` where it is undefined.
     pub(super) fn value(&self, k: usize, x: &[f64], w: &mut Scratch) -> Option<f64> {
         self.forward(k, x, w).map(|v| 0.5 * v.0 + 0.5 * v.1)

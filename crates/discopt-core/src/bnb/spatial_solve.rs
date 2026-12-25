@@ -106,6 +106,13 @@ pub trait LocalSolver {
     fn iterations(&self) -> usize {
         0
     }
+
+    /// The change of the objective, as it is minimised, per unit of each variable's bounds
+    /// at the solution of the last call; `None` where it did not converge. They only
+    /// steer a search.
+    fn reduced_costs(&mut self) -> Option<Vec<f64>> {
+        None
+    }
 }
 
 /// Receives the log, one line per call, without a line end.

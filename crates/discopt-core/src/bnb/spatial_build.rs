@@ -101,6 +101,8 @@ pub enum RefusalKind {
     /// The answers of a caller's [`Operator`](crate::operator::Operator) contradict each
     /// other.
     Operator,
+    /// A method for convex models was asked for and this one is not proven convex.
+    NotConvex,
 }
 
 impl RefusalKind {
@@ -118,6 +120,7 @@ impl RefusalKind {
             RefusalKind::Deadline => "deadline",
             RefusalKind::Option => "option",
             RefusalKind::Operator => "operator",
+            RefusalKind::NotConvex => "not_convex",
         }
     }
 }
