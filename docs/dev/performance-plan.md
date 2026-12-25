@@ -31202,6 +31202,7 @@ uses the 60 s before the route is reached. `arki0018` needs one more curvature r
 
 **Verdict.** Default OFF for now. The panel meets both bars of `CLAUDE.md` section 5 on the models the route can change; turning it on is the owner's call, given the `powerflow0039r` cost.
 ## 228. #2610: the spatial kernel's input built in Rust, products and integer powers (2026-12-24)
+## 232. #2610: the spatial kernel's input built in Rust, products and integer powers (2026-12-24)
 
 **Goal.** A Rust crate that solves a nonconvex MINLP with no Python. The search was already Rust; its
 input was not. Only `_relax/spatial_producer.py` could turn a model into a `SpatialKernelSpec`.
@@ -31261,9 +31262,9 @@ Refusals over the 1,129 models outside the 417, by first reason met: function 26
 factor 89, exponent 69, a product of four or more variables 49, open objective 30, complementarity 5,
 positive triple product 3, empty box 1; 14 timed out in the 15 s comparison harness and one file does not parse.
 
-## 229. #2610: POUNCE finds the points, called from Rust (2026-12-24)
+## 233. #2610: POUNCE finds the points, called from Rust (2026-12-24)
 
-**Goal.** Close section 228's gap: `nl_spatial` found a feasible point on 206 of the 417 covered models,
+**Goal.** Close section 232's gap: `nl_spatial` found a feasible point on 206 of the 417 covered models,
 `Model.solve()` on 370.
 
 **What was built.** `solve_spatial_with` takes a `LocalSolver`, a trait in `discopt-core` with one
@@ -31285,14 +31286,14 @@ and the design is wrong. The plainest version (round the integers at an LP point
 search) gave 284 with a point and 213 proved. 84 of the 133 left had never been
 called, because no LP point was integral.
 
-**Result.** Same machine and set-up as section 228, not interleaved with it.
+**Result.** Same machine and set-up as section 232, not interleaved with it.
 
 | | models | limit | proved | with a feasible point | wrong |
 |---|---|---|---|---|---|
-| no local solver (228) | 417 | 10 s | 203 | 206 | 0 |
+| no local solver (231) | 417 | 10 s | 203 | 206 | 0 |
 | POUNCE | 417 | 10 s | 213 | 336 | 0 of 253 |
-| `Model.solve()` (228) | 417 | 10 s | 208 | 370 | |
-| no local solver (228) | 355 | 5 s | 108 | 120 | 0 |
+| `Model.solve()` (231) | 417 | 10 s | 208 | 370 | |
+| no local solver (231) | 355 | 5 s | 108 | 120 | 0 |
 | POUNCE | 355 | 5 s | 118 | 285 | 0 of 232 |
 
 No model lost its point. All 621 points pass Python's `verify_point`, and none of the 728 bounds with a
@@ -31307,7 +31308,7 @@ path. `tln6` (4.7 s before) takes 11 s and `graphpart_3g-0334-0334` (4.8 s befor
 - *A false `Optimal`.* `solve_spatial` sets the kernel's `gap_tol` to infinity, and `gap_closed` then read an
   unknown bound (`-inf`) as closed. With a point known before the search, the root closed at 0 nodes:
   `kall_circlesrectangles_c6r29` came back optimal at 10.49, reference 6.30. `gap_closed` now refuses an
-  unknown bound. `Model.solve()` was not exposed (it passes `1e300`), and no result in section 228 was
+  unknown bound. `Model.solve()` was not exposed (it passes `1e300`), and no result in section 232 was
   (every `optimal` there has a finite bound).
 - *A bare `IpoptApplication` has no feasibility restoration.* It gives up at the first rejected step, often
   within 5 iterations. POUNCE's own frontends install one, and so does `discopt-solver`.
@@ -31318,9 +31319,9 @@ path. `tln6` (4.7 s before) takes 11 s and `graphpart_3g-0334-0334` (4.8 s befor
 least once. They include many large pooling and `crudeoil` models. The remaining families
 (powers and roots, `exp`/`log`, division) are next: 417 to 690 models.
 
-## 230. #2610: powers, roots, functions and quotients in the Rust builder (2026-12-24)
+## 234. #2610: powers, roots, functions and quotients in the Rust builder (2026-12-24)
 
-**Goal.** Section 228's entry measurement: with the remaining families `nl_spatial` covers 690 of the 762 models
+**Goal.** Section 231's entry measurement: with the remaining families `nl_spatial` covers 690 of the 762 models
 that reach the kernel, not 417.
 
 **What was built.** `bnb/spatial_build.rs` now takes constant powers of either sign, roots, quotients, products of
@@ -31387,7 +31388,7 @@ none. `pedigree_sim400` and `pedigree_ex1058` overrun the 5 s limit (12.5 and 8.
 over their single large row takes that long and does not look at the clock (`backward_propagate_with`, three of three stack
 samples, and still 8.6 s with a limit of 0.1 s). `Model.solve()` shares that code, so it is left for its own change.
 
-## 234. #2610: the convex method in Rust, tangent cuts on a MILP (2026-12-24)
+## 235. #2610: the convex method in Rust, tangent cuts on a MILP (2026-12-24)
 
 **Goal.** Section 233 left 45 models only `Model.solve()` proves, 33 of them `syn*` and `rsyn*`: convex models it sends to
 the LP/NLP route.
@@ -31406,8 +31407,8 @@ models), checked by the same comparisons in a unit test. Python's classifier (`c
 seen, 154 cut short) calls 268 convex. Rust proves all of those but `arki0019`, and the `rsyn*hfsg` and `p_ball*h` hull
 models that Python does not.
 
-**Does it solve?** The 354 of them other than `squfl030-150` (section 231's 417), 5 s, 4 at a time. The "before" runs are
-those of sections 231 to 233, not interleaved.
+**Does it solve?** The 354 of them other than `squfl030-150` (section 232's 417), 5 s, 4 at a time. The "before" runs are
+those of sections 232 to 234, not interleaved.
 
 | | proved | with a feasible point | wrong |
 |---|---|---|---|
@@ -31439,7 +31440,7 @@ alone and interleaved, both builds prove the four of them tried, with the same n
 objective as before and 21 differ. A build of the merge of `main` alone differs on them too, and from one run to the next:
 calls to POUNCE are rationed by the clock.
 
-## 235. #2610: a model API, and linear models to the MILP engine (2026-12-24)
+## 236. #2610: a model API, and linear models to the MILP engine (2026-12-24)
 
 `discopt_solver::Model` builds, edits and solves a model in memory. Indicators and SOS constraints become rows with a bound
 derived from the variables' bounds and FBBT, or an error where there is none. A row with a large bound
@@ -31453,10 +31454,10 @@ boxes, and 160 random mixed-integer linear models give the same optimum on the M
 **Fixed on the way.** FBBT writes an empty interval as `[inf, -inf]`, which `root_box` compared relatively, inf with inf, and took
 for an open box. A model it had proved infeasible was then refused. `x^2 + cos x <= 0.5` on `[-3, 3]` is now reported infeasible.
 
-**Missing** (§237 has what was added since). Each solve starts from nothing. An interrupt takes effect between nodes. A log or an interrupt flag costs a
+**Missing** (§238 has what was added since). Each solve starts from nothing. An interrupt takes effect between nodes. A log or an interrupt flag costs a
 linear model the engine's presolve, and so does a start point. `erf`, exponents that are variables and complementarity are refused.
 
-## 236. #2610: the solver as a `wasm32-wasip1` module (2026-12-24)
+## 237. #2610: the solver as a `wasm32-wasip1` module (2026-12-24)
 
 `discopt-solver` compiled for the target but for one constant (`1 << 40` as a `usize`). That constant hid a defect on every platform:
 the parallel search read `max_nodes = usize::MAX` as an `i64`, which is -1. The cast is fixed and the constant is gone.
@@ -31487,7 +31488,7 @@ A run with 87,995 values found none outside its margin on either platform.
 Of the 53 both certify, 52 have the same node count, objective and bound to the last bit. `launch` differed, and `ex14_1_7` was certified
 only by `main`. Both solves take most of the 5 s. Repeated at 30 s, four times on each build, both models give the same answer in all runs.
 
-## 237. #2610: `erf`, the caller's own functions, options and results (2026-12-25)
+## 238. #2610: `erf`, the caller's own functions, options and results (2026-12-25)
 
 **The caller's functions.** `MathFunc::Custom` names a function that lives outside the expression. The kernel gets one more univariate
 atom from it: its range is the range the caller gives, its rows are the caller's estimators at both ends and the middle

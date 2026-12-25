@@ -20,6 +20,11 @@ use crate::expr::{ExprId, ExprNode, MathFunc, ModelRepr};
 /// [`check`] tests more places. The answers are for exact arithmetic; the solver adds its
 /// own room for rounding.
 ///
+/// Once a contradiction is found, every solve in the process that reads the operator is
+/// refused, one that is running too; register a corrected operator instead. The refusal
+/// is made by `discopt_solver::solve`: a program that calls the searches of this crate
+/// itself must ask [`fault`] after each.
+///
 /// A solve may call these from several threads.
 pub trait Operator: Send + Sync {
     /// The value at `t`, NaN where there is none. Such a `t` is not feasible, but the
