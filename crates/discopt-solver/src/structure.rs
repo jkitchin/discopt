@@ -685,7 +685,8 @@ impl Graph {
         let mut size = Vec::new();
         for c in 0..parts {
             let s = m.add_var(VarType::Continuous, 1.0, all)?;
-            let sum: Expr = (0..n).map(|v| self.weight[v] as f64 * within[v][c]).sum();
+            let here = within.iter().zip(&self.weight);
+            let sum: Expr = here.map(|(w, &size)| size as f64 * w[c]).sum();
             m.add_constraint(0.0, sum - s, 0.0)?;
             size.push(s);
         }
@@ -713,11 +714,14 @@ impl Graph {
     }
 }
 
+/// A score, how it was found, and the blocks.
+type Judged = (f64, &'static str, Vec<Vec<usize>>);
+
 /// A search over linking rows (`true`) or columns, by what was tried.
 struct Search<'a> {
     shape: &'a Shape,
     rows: bool,
-    found: HashMap<Vec<usize>, (f64, &'static str, Vec<Vec<usize>>)>,
+    found: HashMap<Vec<usize>, Judged>,
     tried: BTreeSet<Vec<usize>>,
     work: usize,
 }
@@ -834,14 +838,12 @@ impl Search<'_> {
     }
 
     /// The proposals, best first.
-    fn ranked(self) -> Vec<(Vec<usize>, f64, &'static str, Vec<Vec<usize>>)> {
-        let mut out: Vec<_> = (self.found.into_iter())
-            .map(|(k, (score, how, blocks))| (k, score, how, blocks))
-            .collect();
+    fn ranked(self) -> Vec<(Vec<usize>, Judged)> {
+        let mut out: Vec<_> = self.found.into_iter().collect();
         // Partitioning rows are what the branching and the cuts are made for: they win a
         // near tie.
-        let of = |s: &(Vec<usize>, f64, &str, Vec<Vec<usize>>)| {
-            s.1 + if s.2 == "partitioning rows" {
+        let of = |(_, s): &(Vec<usize>, Judged)| {
+            s.0 + if s.1 == "partitioning rows" {
                 0.05
             } else {
                 0.0
@@ -972,7 +974,7 @@ impl Model {
             |linking: &[usize]| (linking.iter().flat_map(|&i| shape.rows[i].at.clone())).collect();
         let of = |blocks: Vec<Vec<usize>>| self.vars_of(&seen.columns, blocks);
         Ok((s.ranked().into_iter())
-            .map(|(linking, score, found_by, blocks)| Structure {
+            .map(|(linking, (score, found_by, blocks))| Structure {
                 copies: columns::knapsack_copies(&seen.model, &rows(&linking)),
                 linking: (linking.iter().map(row))
                     .map(|slot| Constr {
@@ -1012,7 +1014,7 @@ impl Model {
             s.separators()?;
         }
         Ok((s.ranked().into_iter())
-            .map(|(linking, score, found_by, blocks)| Structure {
+            .map(|(linking, (score, found_by, blocks))| Structure {
                 linking: self.vars_of(&seen.columns, vec![linking]).remove(0),
                 blocks: self.vars_of(&seen.columns, blocks),
                 score,

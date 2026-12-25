@@ -318,7 +318,7 @@ impl Routes {
             of.map(|(_, a)| a.min(0.0)).sum()
         };
         let leave = |a: usize| a / n == 0;
-        let come = |a: usize| a % n == 0;
+        let come = |a: usize| a.is_multiple_of(n);
         let one = |end: &dyn Fn(usize) -> bool| {
             upper.iter().any(|r| {
                 let all = (0..n * n).filter(|&a| live[a] && end(a));
@@ -740,6 +740,9 @@ struct Step {
     by: f64,
 }
 
+/// The least of the arcs of a row but those of a kind.
+type ArcsLeast<'a> = dyn Fn(&Mixed, &dyn Fn(usize) -> bool) -> f64 + 'a;
+
 /// Values that `rows`, all upper limits, make grow along every arc between customers.
 fn growing(
     rows: &[Mixed],
@@ -747,9 +750,9 @@ fn growing(
     live: &[bool],
     ends: &dyn Fn(usize) -> (f64, f64),
     rest_least: &dyn Fn(&Mixed, &[usize]) -> f64,
-    arcs_least: &dyn Fn(&Mixed, &dyn Fn(usize) -> bool) -> f64,
+    arcs_least: &ArcsLeast,
 ) -> Vec<Growing> {
-    let inner = |a: usize| a / n != 0 && a % n != 0;
+    let inner = |a: usize| a / n != 0 && !a.is_multiple_of(n);
     let mut steps = Vec::new();
     for r in rows.iter().filter(|r| r.rest.len() == 2) {
         let two: Vec<(usize, f64)> = r.rest.iter().map(|(&t, &c)| (t, c)).collect();
