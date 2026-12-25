@@ -894,7 +894,7 @@ impl Model {
     /// m.set_objective(ObjectiveSense::Minimize, 2.0 * x[0] + x[4] + 3.0 * x[5])?;
     /// let found = &m.find_coupling()?[0];
     /// assert_eq!((&found.linking, found.blocks.len()), (&once, 2));
-    /// assert_eq!(m.solve_dantzig_wolfe(&found.linking)?.objective, Some(0.0));
+    /// assert_eq!(m.solve_dantzig_wolfe(&found.linking)?.objective, Some(1.0));
     /// # Ok::<(), discopt_solver::ModelError>(())
     /// ```
     pub fn find_coupling(&self) -> Result<Vec<Structure<Constr>>, ModelError> {

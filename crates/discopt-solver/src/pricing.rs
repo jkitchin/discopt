@@ -157,8 +157,8 @@ pub struct PricingAnswer {
 ///
 /// ```
 /// use discopt_solver::{
-///     BlockPricer, DantzigWolfeOptions, Model, ObjectiveSense, PricingAnswer, PricingBlock,
-///     PricingOracle, PricingProblem, VarType,
+///     BlockPricer, DantzigWolfeOptions, Expr, Model, ObjectiveSense, PricingAnswer,
+///     PricingBlock, PricingOracle, PricingProblem, VarType,
 /// };
 ///
 /// /// Blocks where one of a few 0/1 variables is chosen.
@@ -195,7 +195,7 @@ pub struct PricingAnswer {
 /// }
 ///
 /// let mut m = Model::new();
-/// let (mut cost, mut load) = (0.0.into(), 0.0.into());
+/// let (mut cost, mut load) = (Expr::from(0.0), Expr::from(0.0));
 /// for k in 0..4 {
 ///     let x = [0, 1, 2].map(|_| m.add_var(VarType::Binary, 0.0, 1.0).unwrap());
 ///     m.add_constraint(1.0, x[0] + x[1] + x[2], 1.0)?;
