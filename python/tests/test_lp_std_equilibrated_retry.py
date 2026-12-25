@@ -21,12 +21,17 @@ from pathlib import Path
 import numpy as np
 import pytest
 import scipy.sparse as sp
-from conftest import rerun_on_feral, rerun_with_env
+from conftest import LU_FERAL, rerun_with_env
 
 H = pytest.importorskip("discopt.solvers.lp_milp_highs")
 E = pytest.importorskip("discopt.solvers.lp_std_engine")
 
 _FIX = Path(__file__).parent / "data" / "ex14_1_7_root_mccormick_lp.npz"
+
+
+#: The breakdown the retry rescues is feral's, on the pivot rule before #2894 (see
+#: ``test_the_default_pivot_rule_certifies_on_feral_without_the_retry``).
+FERAL_OLD_PIVOTS = {**LU_FERAL, "DISCOPT_LP_PRIMAL_PIVOT_REFUSAL": "0"}
 
 
 def _fixture_stdform():
@@ -53,7 +58,7 @@ def test_badly_scaled_relaxation_lp_is_certified(monkeypatch, request):
     # The cold-solve breakdown is feral's: on the default ``hfactor`` factorization the
     # unscaled solve already certifies 0 (pinned by the next test), so the retry has
     # nothing to rescue there.
-    if rerun_on_feral(request):
+    if rerun_with_env(request, FERAL_OLD_PIVOTS):
         return
     monkeypatch.delenv("DISCOPT_LP_STD_EQUIL_RETRY", raising=False)
     out = H.solve_lp_std(_fixture_stdform(), engine="rust")
@@ -80,10 +85,20 @@ def test_default_factorization_certifies_without_the_retry(monkeypatch, request)
         assert "+equilibrated" not in out.highs_status, (retry, out.highs_status)
 
 
+def test_the_default_pivot_rule_certifies_on_feral_without_the_retry(monkeypatch, request):
+    """#2894: the primal refuses the negligible pivot behind feral's breakdown."""
+    if rerun_with_env(request, {**LU_FERAL, "DISCOPT_LP_PRIMAL_PIVOT_REFUSAL": "1"}):
+        return
+    monkeypatch.setenv("DISCOPT_LP_STD_EQUIL_RETRY", "0")
+    out = H.solve_lp_std(_fixture_stdform(), engine="rust")
+    assert out.status == "optimal" and out.gap_certified, out.message
+    assert out.bound is not None and -1e-5 <= out.bound <= 1e-9
+
+
 def test_opt_out_restores_the_previous_error(monkeypatch, request):
     # The pre-fix behaviour, so the test above is known to fail without the retry.
     # Feral's breakdown (see ``test_badly_scaled_relaxation_lp_is_certified``).
-    if rerun_on_feral(request):
+    if rerun_with_env(request, FERAL_OLD_PIVOTS):
         return
     monkeypatch.setenv("DISCOPT_LP_STD_EQUIL_RETRY", "0")
     out = H.solve_lp_std(_fixture_stdform(), engine="rust")

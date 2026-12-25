@@ -119,7 +119,7 @@ def _rewrite(model, *, force_pregate: bool, monkeypatch):
         sr, "_generic_can_make_model_convex", lambda m, *a, **k: seen.append(m) or real(m, *a, **k)
     )
     if force_pregate:
-        monkeypatch.setattr(sr, "_generic_has_a_row", lambda m, q: True)
+        monkeypatch.setattr(sr, "_generic_has_a_row", lambda *a, **k: True)
     new, rows = sr.rewrite_squared_soc_rows(model, generic=True)
     monkeypatch.undo()
     monkeypatch.delenv("DISCOPT_QUAD_CONE_DETECT", raising=False)

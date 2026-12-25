@@ -57,6 +57,7 @@ def _run(
     skip_fixed: str = "0",
     expect_refusal: bool = True,
     pivoting: str | None = None,
+    pivot_refusal: str = "0",
 ) -> dict:
     """Run the route in a fresh process; ``flag=None`` leaves the variable unset.
 
@@ -64,11 +65,15 @@ def _run(
     clean-up on the refusal it was built for, which the cold primal makes only when it
     prices fixed columns (``=0``); with the default pricing it decides the fixture
     itself (``test_default_pricing_decides_the_fixture_without_the_clean_up``).
+    ``pivot_refusal`` sets ``DISCOPT_LP_PRIMAL_PIVOT_REFUSAL`` (#2894), pinned off for the
+    same reason: with it the cold primal does not break down here
+    (``test_pivot_refusal_decides_the_fixture_without_the_clean_up``).
     ``pivoting`` sets feral's ``DISCOPT_LU_PIVOTING`` (``None`` leaves the default)."""
     env = dict(os.environ)
     env.update(
         DISCOPT_LP_ENGINE="rust", DISCOPT_PROFILE="1", DISCOPT_LP_PRIMAL_SKIP_FIXED=skip_fixed
     )
+    env["DISCOPT_LP_PRIMAL_PIVOT_REFUSAL"] = pivot_refusal
     env.pop("DISCOPT_LP_STD_ENGINE", None)
     env.pop("DISCOPT_LU_PIVOTING", None)
     if pivoting is not None:
@@ -122,6 +127,15 @@ def test_default_pricing_decides_the_fixture_without_the_clean_up():
     assert NODE_OPT - 1e-8 <= out["bound"] <= NODE_OPT, out
 
 
+def test_pivot_refusal_decides_the_fixture_without_the_clean_up():
+    """#2894: the refusal follows a pivot negligible in its own column. With the default
+    pivot rule the cold primal decides the fixture itself, pinned pricing and all."""
+    out = _run("0", pivot_refusal="1", expect_refusal=False)
+    assert out["attempts"] == 0, out
+    assert out["bound"] is not None, out
+    assert NODE_OPT - 1e-8 <= out["bound"] <= NODE_OPT, out
+
+
 @pytest.mark.parametrize("flag", [None, "1"], ids=["default", "explicit_on"])
 def test_projected_certificate_decides_the_free_column_fixture(flag):
     """Fails before #2236 (``=0``: no bound). By default the clean-up's warm dual answer
@@ -155,7 +169,8 @@ print("RESULT " + json.dumps({{
 
 
 def _solve_nvs08(flag: str | None) -> dict:
-    env = dict(os.environ, DISCOPT_PROFILE="1")
+    # #2894's pivot rule avoids the refusal the clean-up repairs; see ``_run``.
+    env = dict(os.environ, DISCOPT_PROFILE="1", DISCOPT_LP_PRIMAL_PIVOT_REFUSAL="0")
     env.pop("DISCOPT_LP_PRIMAL_DUAL_CLEANUP", None)
     if flag is not None:
         env["DISCOPT_LP_PRIMAL_DUAL_CLEANUP"] = flag

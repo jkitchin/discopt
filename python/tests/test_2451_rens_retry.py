@@ -106,6 +106,10 @@ def _child(dive_backtrack: str | None) -> dict:
     # measured on (presolve's dominated-column step then proves the neighbourhood
     # infeasible at 0 nodes); the retry it exercises is unchanged.
     env["DISCOPT_HIGHS_SUBMIP_CUTOFF"] = "0"
+    # The trajectory the fixture was measured on, for the same reason: under #2894's
+    # pivot rule the control below certifies this master inside the node budget (the
+    # same optimum, 0.02829), so it no longer shows that the budget is short.
+    env["DISCOPT_LP_PRIMAL_PIVOT_REFUSAL"] = "0"
     out = subprocess.run(
         [sys.executable, "-c", _CHILD, str(Path(__file__).parent)],
         env=env,
