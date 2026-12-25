@@ -30375,7 +30375,359 @@ a heuristic that needs the incumbent of a long search was not tested, and would 
 **What a start point costs.** On concave facility location the kernel certified 13 of 24 runs (`a`, `start` and `c`) and the Python tree, which every arm with a start point used, 0 of 30.
 A start point could seed the kernel instead, but on pooling the Python tree is the better one, so that change needs its own panel. For a MILP, keeping presolve with the start point gained nothing (`b2k` against `b2`).
 
-## 236. The spatial suboptimal-end cluster: seed identity, redundant equalities, and four negatives (#2894, 2026-12-24)
+## 236. #2892: instances SCIP proves and discopt finds no point on (2026-12-24)
+
+Three items, each with its entry experiment. 30 s unless stated; the panels are
+`discopt_benchmarks/scripts/scip_parity_panel.py run` with 4 pinned one-solve workers.
+
+**W1, cap the pre-search phase so a tree always starts: falsified, nothing shipped.** The premise
+was that the gastrans582 rows end without a point because the heuristics-first phase leaves the tree
+no time. Given the whole 30 s (`DISCOPT_HEUR_FIRST=0`), the tree found 0 points and 0 proofs on 20
+gastrans582 instances, in at most 7 nodes. The native spatial kernel called directly with the plunge below,
+45 s, on `cool12`, `cool14`, `freezing27` and `warm15`: 0 of 4, in 131 to 310 nodes. The kill criterion was
+fewer than 3 of 15. More tree time does not help these models; they need a better point finder or
+relaxation.
+
+**W2, plunging in the native spatial kernel: `DISCOPT_KERNEL_PLUNGE`, default ON.** In the tree the kernel
+gets its points from node LP solutions that are already feasible, and best-bound order reaches the narrow
+boxes where that happens last. Now a branched node's child is solved next, and its sibling goes to the
+heap. Entry experiment on `wastewater05m2` and `wastewater15m2`: best-bound finds no point; all four child
+rules tried (wider, narrower, down, up) find one on both. The narrower child was best (on 15m2 a bound
+of 2179 against 1757).
+
+*When to stop.* Screened at 15 s on 107 instances: plunging only until the first incumbent certified
+74 against 74 for OFF, going on to a 1% gap 77, to 0.1% 78. Going on loosened the bound on timed-out rows, so a
+child is followed only while its bound has used at most a quarter of the gap, SCIP's
+`maxplungequot`. That keeps most of the gain (21 certified of 31 changed rows, against 22 without the
+rule and 17 for OFF).
+
+*Panel.* 265 instances: the in-repo corpus, the wastewater, pooling, orth and arki models, and 149
+nonconvex MINLPLib models drawn at random; 20 s, ON/OFF interleaved. 264 complete pairs (`hadamard_9`
+hit the memory cap in both arms), 165 of them on this kernel. Certified 177 -> 182. Every point verified; 654
+bounds and certified values compared with the reference, 0 wrong. On the 119 kernel rows both arms
+certify: nodes 42.4 -> 39.9 (shifted geometric mean), time 318 -> 309 s.
+
+*Repeated.* The 25 kernel rows whose bound moved, and the 4 rows on other routes that differed, 3 more
+times per arm. The 4 (`4stufen`, `bchoco07`, `heatexch_gen3`, `tln4`) never read the flag, and
+their results flip between runs: `heatexch_gen3` and `tln4` in both arms, `bchoco07` in the OFF arm (a
+point in 1 of 3), while `4stufen` found a point in all six. Of the 25:
+
+| model | certified OFF | certified ON |
+|---|---|---|
+| kall_circles_c8a | 1/3 | 3/3 |
+| wastewater05m1 | 0/3 | 3/3 |
+| wastewater05m2 | 0/3, no point | 3/3 |
+| wastewater15m2 | 0/3, no point | 0/3, point 2454.1 in 2 runs and 3923.5 in 1 (optimum 2446.4) |
+
+`pooling_foulds3stp`, `4stp` and `5stp` also certify only with the plunge (panel and screening run).
+
+*Cost.* Where the incumbent is already optimal the plunge can only spend nodes. On nine timed-out
+rows (`kport20`, `orth_d3m6_pl`, `pointpack08`, `pooling_sppa0stp`, `pooling_sppb0stp`, `synheat`,
+`wastewater11m2`, `wastewater13m2`, `wastewater14m1`) every ON bound is looser than every OFF bound,
+the medians by 0.2 to 1.8% of the optimum, and on `casctanks` and
+`polygon25`, whose bounds are 9 to 10 times the optimum away, by about 1 and 4% of that distance. `pointpack14`
+(2%) and `wastewater15m2` (15%) are tighter. No certificate was lost.
+
+A worse case outside the panel: the unseeded `prob09` tree of `test_issue_1522` (optimum 0; seed, primal
+hook and probe hook off) closes in 879 nodes best-bound and in 37,139 with the plunge. With its defaults the model
+certifies at the root either way. Of the other rules tried on it, only dropping the quarter-of-the-gap limit closed
+within 8,000 nodes. Measuring the 0.1% minimum gap against `max(1, |incumbent|)`, so that it ends the plunge near
+an optimum of zero, was tried and rejected: 54,563 nodes there, and on the 27 panel models with an
+incumbent below 1 (3 repetitions) the same certificates, but `ex8_5_2` went from 5,889 nodes in 8 s to about
+8,600 at the 20 s limit and `gear2` from 80 to 130.
+
+*With the open-box route (#2610).* That route ends a run whose global bound is still the root's after a
+set time. During a plunge the root's other child waits in the heap with just that bound, so any search would
+look stalled. The kernel therefore does not plunge until that one test has been taken.
+Checked on the merged code, 1 run per arm at 20 s: the 99 panel models that were not on this kernel before the merge
+(7 now end on it in some arm, so this is a small check of that route) and the 28 kernel rows above. Certified 62 -> 67, none lost, 0 wrong in 219 comparisons. `chenery`,
+which certifies close to its time slice (section 227), did so only in the ON run.
+
+*A panic it exposed.* `ex8_4_6` crashed in 1 of 6 runs with the plunge: propagation had raised a lower
+bound to 1.11e20 while the upper one was the `1e20` sentinel for "none", and the clip of the
+widened node LP's point (`tolerance_robust_verdict`) passed both to `f64::clamp`. A sentinel edge now counts as
+no edge (`clip_to_node_edges`). The bug predates the plunge, which reaches such boxes sooner. After the
+fix: 243 solves of those 27 models, 6 of them `ex8_4_6` with the plunge, no error.
+
+*Units.* With the plunge the tree depends more on which point a node LP returns. Haverly 2 in units of
+1, 10 and 100 barrels takes 39, 39 and 33 nodes with scale-free branching (33 each without the plunge): the
+first splits agree, then the LP at unit 100 returns another point. `test_1619_remaining.py`, which
+tests the branching rule alone, therefore pins the plunge off. When the split is at the midpoint the two
+children are equally wide and rounding picks the side; that changes neither soundness nor
+determinism, and was left as it was in the panel.
+
+**W3, `ibs2`: a bug in the convex kernel's hand-off, not a budget question.** The kernel asks
+`_convex_minlp_auto_route` whether to defer, but asked it outside the deep-recursion scope the solve
+itself runs in. The convexity walk of a long linear expression raised `RecursionError`, which was read
+as "not proven convex", so the kernel kept the model for the whole budget and found nothing in 0 nodes.
+The probe now runs in that scope and any deep convex model reaches the route. On an idle machine
+at 30 s `ibs2` then gets a point (8.1984 and 8.1986, optimum 4.4528) in 2 of 7 runs and none in 5. The
+route needs more than it is left: the heuristics phase (18 s) and the LP dive (6 s) end at 28 s. Run without the
+phase it has the bound 4.443, and at 60 s a point of 27.41. A different split of the time was not
+tried: this is the only row it would be fitted to.
+
+**Left after this round:** the gastrans582 rows, `ibs2` in most runs, `wager`, and the certificate on
+`wastewater15m2` (point 2454.1, bound 2208 at 30 s). The next subsection takes up the first three.
+
+### 236.1 Second round: what SCIP does on `wager`, `ibs2` and gastrans582 (2026-12-24)
+
+**`wager` (optimum 20339.43): bounds for the open factors, `DISCOPT_OPEN_FACTOR_BOUNDS`, default ON.** 24 columns
+that are factors of nonlinear terms have no upper bound, so the kernel declines the model and McCormick
+is empty around them. Interval propagation cannot close them. Two rules do: a bound implied by a row once per
+choice of the one-hot rows it touches, and a dominated bound (dual fixing) for a column that never gains by growing
+(`_relax/open_factor_bounds.py`). With a point then available, three hand-offs still lost it:
+the heuristics phase searched on for 17 s after the dive had its point (`DISCOPT_HEUR_FIRST_DIVE_ENDS`);
+the kernel searched up to 12 s for a first seed although the solve held a point, and did not find that one
+because it runs on the lifted model (`DISCOPT_KERNEL_HELD_SEED`: 3 s when a point is held); and the sublevel-box run ended at half of the budget whether or not it was moving
+(`DISCOPT_KERNEL_SUBLEVEL_KEEP`). `wager` now has a point within 0.1 to 2% of the
+optimum in every run, but its certificate depends on the run: with the final code 1 of 5 at 30 s (an earlier 3 of 4 did
+not repeat), and 3 of 6 at 60 s, where a run closes in 24 to 31 s or not at all. The seed cap (0, 1 or 3 s) and the
+dive's engine do not explain the difference.
+
+**`ibs2` (optimum 4.45285): block epigraphs, `DISCOPT_OA_SEPARABLE_ROWS`, default ON.** Each of its 10 rows sums 300
+convex functions of one column. An aggregated outer-approximation cut is tight at one point of a
+300-dimensional space; SCIP cuts per term. Root bounds measured on the route: aggregated cuts 4.4282 after 11 s
+(957 cuts); a tangent per block 4.44299; perspective tangents where a binary switches the
+column, and integer chords for blocks of one integer column, prove the optimum at the root. The route takes 3.7 s and
+1 node (SCIP 6.3.0: 7.9 s, 16 nodes).
+
+*Falsified: split every separable convex row.* On the 22 convex-routed models with such rows (30 s) the
+first version lost certificates: 15 -> 14. Without the master rounds it was no better: on ten of those models
+(batch, enpro, `ravempb`, `ex4`, `ibs2`) 8 -> 5. Their exponentials have neither an indicator nor an
+integer column, so the split adds columns and no strength. A row is now split only when every nonlinear block has
+one or the other: on 495 models that leaves `ibs2` and `synthes3` (8 nodes -> 1).
+
+*A row split into blocks is held less tightly.* The master meets every block's cut and the row that adds them up to
+its own tolerance, so a split row can be off by several of them. `v0^2 + v1^2 + s <= 32 - 8e-6` kept (4, 4), the fixed NLP
+refused it, and the route ended without a certificate (`test_1561`). Such a point now gets the row's own tangent, unless
+its slope is past 1e5 (that costs the master its certificate). Checked on 200 random integer rows with right-hand sides
+0 to 1e-4 below an integer point's activity, against enumeration: 0 wrong, 16 own tangents, and the same 7
+uncertified with the block on and off. Panel after the change (30 s, 3 repetitions): `ibs2` 0 -> 3 of 3 certified, `synthes3` 3 = 3.
+
+*The convexity proof was asked for twice.* Before the route starts, the heuristics-first phase allows itself
+0.25 s to prove the model convex and skip itself. `ibs2` needs 0.37 s, although the convex kernel had
+just finished that proof in order to defer to the route. `DISCOPT_HEUR_FIRST_ROUTE_SKIP` (default ON) uses it. Default
+`Model.solve` then certifies `ibs2` in 10 s, with and without `highspy`.
+
+**gastrans582: the dive's LP engine, now Rust everywhere.** `DISCOPT_LP_DIVE_ENGINE` used HiGHS where `highspy` was
+installed, until a panel changed only that variable. That run: 20 instances, 30 s, one solve at a time, 1
+repetition: **7 certified on HiGHS, 12 on the Rust engine, none lost** (new: `cool12`, `freezing30`, `mild10`,
+`warm15_95`, `warm31_95`). One OBBT probe on the same reduced LP takes 3.0 ms against 11.7 ms (medians), and only the
+Rust engine expands several nodes at once.
+
+*Falsified: start the dive earlier.* The dive starts at 5 s, after the early primal pass. With that pass off, 0 of
+the 6 feasible instances still open got a point.
+
+*What is still missing there.* SCIP solves all 20 in 5 to 49 s. On `freezing27`, which is infeasible, its presolve leaves 72 of the 250
+integer columns, against 238 free after our propagation, and 584 active columns (1046 by dual fixing); an OBBT LP then takes
+2 ms, 23 OBBT calls and a restart prove infeasibility in 2 nodes. Four of our OBBT rounds (40 s) shrink
+the box steadily but leave 220 integers free. Section 148.1 had found that SCIP's presolved
+model did not help discopt on `mild10_95` and `warm15_95`; section 236.2 retracts that.
+
+*Retracted: "discopt on SCIP's presolved model" (6 of 20 certified against 5 of 20).* An earlier version of this section
+reported that run as a test of a perfect presolve. It was not one, for two reasons. `writeProblem(trans=True)` to `.nl`
+writes the fixed and aggregated variables as columns too, with their aggregations as equations: discopt was given 2186
+columns, not 614. And the native kernel declined every one of those models, so the LP dive ran on the serial Python engine
+(52 to 65 nodes in 24 s against 234 to 283 in 15 s on the original). Section 148.1 used the same writer, so its conclusion
+rests on the same mistake.
+
+*Which reduction shrinks the model: aggregation, not dual fixing.* SCIP's presolve of `cold17` with one group of reductions off:
+614 columns and 80 integers with all, 672 and 87 without dual reductions, 733 and 133 without probing and OBBT, 1450 and
+192 without aggregation.
+
+Our Rust orchestrator takes `cold17` from 2186 to 2096 columns in 0.9 s: 90 aggregated, 583 fixed but kept as columns.
+
+**Panels.** `scip_parity_panel.py run`, 20 s, 4 pinned workers, ON/OFF interleaved, all switches of this subsection at
+once except the last, over 495 models (the corpus of the first round plus 270 mostly convex MINLPLib
+models). The first run failed: certified 367 -> 360 of 486 pairs. The causes were the open-factor bounds.
+They crashed on a column open on both sides (`multiplants_mtg1a`, `unitcommit2`), and on convex models, which
+no envelope relaxes, they changed the tree of the outer-approximation route (seven `smallinvDAX` models, 8 to 11 s to a
+time-out). Both are fixed; a model proven convex is left alone. Then the 54 models that either changed
+result in that run or have a factor the bounds close, 3 repetitions:
+
+| | OFF | ON |
+|---|---|---|
+| certified (of 162) | 93 | 100 |
+| with a point | 146 | 151 |
+| wall, s | 2181 | 2132 |
+
+595 bounds and values compared with the reference in this run and 1915 in the first, 0 wrong, every point
+verified. Gains in 3 of 3: `ibs2`, `chenery`; in 2 of 3: `tln4`, which reads none of these switches and flips by itself.
+`wager` has a point in 3 of 3 (0 of 3 OFF) and a bound of about 20000 against 3535. Cost: `4stufen` finds no point in 3 of 3 ON runs and in 0 of 3 OFF.
+Its start relaxation takes 2.6 s instead of 0.3 s with the closed bounds, which is too late on one pinned core;
+on an idle machine both arms find 118882.8, better than any pinned run. On `kport20` and `casctanks` the incumbents are worse.
+
+`DISCOPT_KERNEL_HELD_SEED` first skipped the seed search altogether, and the panel above ran that version. Alone, on
+the 182 kernel models that finished in both arms: certified 143 = 143, nodes ratio 1.003, wall ratio 0.983, but on 7
+timed-out models with another incumbent it was worse on 5, and `nvs14` (test configuration) took 20 nodes
+instead of 3. With a 3 s cap instead, on 15 of the changed models twice each: certified 16 = 16 and no consistent
+loss.
+
+`DISCOPT_HEUR_FIRST_ROUTE_SKIP` alone, on the 75 of 220 convex-routed models where the phase's own proof fails: certified 69 = 69, wall ratio
+1.013 (sd of the log 0.112), 0 wrong in 298 comparisons. It is kept ON because `ibs2` needs it.
+
+### 236.2 The dive on reduced models: presolve is what gastrans582 needs (2026-12-25)
+
+Question: why did the LP dive not profit from SCIP's presolved models? Because they were not reduced, and because
+the native kernel declined them (section 236.1, retraction). Truly reduced files were built by writing the
+presolved problem without its fixed and aggregated columns (598 to 614 columns, 74 to 80 integers, about 1000 rows;
+SCIP reproduces the known status on 9 of 10, the tenth hit its time limit). All runs here: 30 s, one solve at a time.
+
+**`DISCOPT_KERNEL_POWER_ROWS`, default ON.** A model row over a power and its own column (`x**2 - x <= 5`)
+has the support of an envelope row, so the producer counted 5 envelope rows, wanted 4 and declined the whole model.
+Aggregation leaves many such rows. The build now records the four rows it wrote and the producer claims those. No model
+of the 495-model corpus is newly admitted, and a model admitted before gets the same rows. On 230 random
+models that only the flag admits, bounds and certified values agree with the Python tree on all. Graduated as neutral and a
+prerequisite: without it the dive runs on the serial Python engine on every reduced gastrans582 model. **Correction (236.3):** it is not neutral everywhere.
+`min 1/x` with `x**2 >= 1` on `[-3, 3]` went from no bound to certified, and three tests of `test_1493_pole_branching.py` that pinned
+the old exit failed from that commit on; the related-tests run made then did not include them. On 240 random models of this kind the 173 with the
+pole excluded are certified at the sampled optimum and the 67 with a reachable pole get neither a certificate nor a bound. The same commit let a row with
+`x**1e19` reach the kernel, where the exponent overflowed (a crash), and `x**(2**32 + 2)` was cut to `x**2` in the Rust binding. The producer now declines a
+power beyond 32 bits and the binding refuses it. The 6 to 9 s solves below do
+not depend on it.
+
+**The reduced models are easy.** Default solve on the reduced files, 2 repetitions: `cold17`, `cold17_95`, `cool12`,
+`cool12_95`, `cool14`, `cool14_95` in 6.3 to 8.0 s, `freezing30_95` in 8.7 s, `mild10` in 18.8 s in one of two. On the originals,
+six of these eight time out. The point comes from `nl_dive` in about 0.5 s, which finds nothing on the
+originals. The infeasible `freezing27` and `freezing27_95` stay open on the reduced files too.
+
+**Retired: two branching rules in the LP dive.** Rounding up the integer nearest its next value, instead of fixing
+every integer the LP has integral, finds points where the old rule does not and loses others. On all workers: 4 of the 8 open
+models in 2 of 2 repetitions, but `cool12`, `freezing30` and `warm15_95` lost. On two of three workers: 23 certified of 40
+in both arms, `mild10_95` lost in both repetitions. Bar 1 fails and the net is zero, so the code was removed. On reduced models
+the two-rule dive alone found a point on 8 of 8 in 24 s against 2 of 8 for the old rule (1 repetition), so it is worth measuring again once a
+presolve produces such models.
+
+**What our own presolve does.** `DISCOPT_PRESOLVE_APPLY=1` takes `cold17` from 2186 to 1300 columns and 250 to 170
+integers in 0.04 s. Alternating bound propagation with the same Rust pass, with its existing `bound_fixed` and
+`nonlinear_affine` options on, reaches 830 columns, 159 integers and 2510 rows in 0.33 s. That is not enough: 4 of the 8
+feasible models solved, in 20 to 27 s. Of the 1717 linear rows left, 610 are redundant on the
+propagated box and 216 are parallel to another row; SCIP's 1036 rows contain neither. 518 of the rest have two columns.
+A round of OBBT brings the integers to 125 and the columns to 772, in 8 s.
+
+Next, in this order: remove redundant and parallel rows, turn two-column inequalities that imply an equality into an
+aggregation, probe the binaries, and run it all to a fixed point before the solve. Kill criterion: on the
+result, `nl_dive` does not find the points it finds on SCIP's reduced files.
+
+### 236.3 The presolve loop (2026-12-25)
+
+`presolve/shrink.rs` (`ModelRepr.shrink`) does what section 236.2 asked for, and the presolve-apply route solves its result.
+`DISCOPT_PRESOLVE_APPLY` was OFF by default when this was measured; it is ON since section 236.4. One round propagates the box and stores it, drops the linear rows it implies,
+merges parallel rows (an opposite pair becomes an equality) and substitutes. When that changes nothing it probes the integer
+columns with two values left. `cold17`: 2186 columns, 250 integers and 3732 rows become 706, 101 and 1592 in 0.28 s (SCIP: 614, 78,
+1036).
+
+**The kill criterion came out against the build, and it was built anyway.** A Python prototype solved 9 of the 10 test models it was
+tried on, but `oa_rounding` and `lp_dive` found the points, not `nl_dive`. The criterion named the wrong heuristic: its purpose was
+solved instances, and those were there.
+
+**gastrans582, all 20, 30 s, one at a time, route ON.** Final build, 2 repetitions: 17 and 18 of the 18 feasible models solved, in 7 to 19 s, every point
+verified on the original (`mild10_95` timed out in one). The build before the probing limit gave 18 of 18 in 8 to 21 s.
+The two infeasible ones, `freezing27` and `freezing27_95`, stay open. With the route OFF 8 of the 20 are open.
+
+**Panel, flag ON against OFF, 20 s, 4 workers, 2 repetitions.** 203 models of the 495-model corpus: the 183 that lose at least 10%
+of their columns, and 20 where the route declines but the pass takes over 0.3 s. 0 wrong in 765 and 762 checks.
+Certified 127 -> 135 and 130 -> 135. Points 196 -> 196 and 194 -> 197. Shifted geometric mean wall on the 183: 5.35 -> 4.54 s
+and 5.44 -> 4.59 s; on the 20: 21.3 -> 21.5 s and 21.8 -> 22.1 s. Gained in both: `rsyn0820m03hfsg`, `rsyn0820m04hfsg`, `rsyn0840m02m`,
+`rsyn0840m03m`, `syn40m04hfsg`. No certificate is lost in both repetitions; lost in one: `rsyn0815m03m` (needs 16 of the 20 s OFF) and
+`unitcommit1` (certified at the limit OFF). `unitcommit_50_20_2_mod_8` lost its point in one: the pass takes 1.5 s there and
+the starting heuristic then misses its slot. `tls7` lost its point in one too. `ann_fermentation_exp`, the reason the route is OFF, does not regress.
+
+**Three things the first version got wrong, each found by a loss on an earlier panel.**
+
+- Huge derived bounds. Propagation bounded wager's open integer products by 2147483897. An open side gives no McCormick
+  row, a finite huge one gives a row with that coefficient: OBBT took 7.9 s instead of 0.6 s and the point was gone.
+  A derived bound above 1e7 is no longer stored (any limit from 1e4 to 1e9 works). A first test that only looked at
+  continuous columns had cleared the bounds, wrongly.
+- Direction. Of `z = x + 150` with `z` in products and `x` linear everywhere, `z` was eliminated. The linear column goes first now.
+- Endless probing. `ibs2` and `faclay35` probed for 7 s and found nothing. Probing ends after 300 useless probes in a row; 100
+  loses 720 columns on 114 models, 300 none.
+
+A column inside a nonlinear term is now also aggregated, but only onto a column it shares no row with where either is nonlinear,
+so the widening of section 154.1 (`st_e32`) cannot come back. Implied rows, parallel rows and substitution read scalar columns only.
+
+### 236.4 On by default, and what the panels had missed (2026-12-25)
+
+The owner turned `DISCOPT_PRESOLVE_APPLY` on. The whole fast suite then ran with the route active for the first time (about 27,700
+tests): 58 failed or errored. Some of those were defects of the route that no panel had shown, because a panel of library models
+has no such data:
+
+- **A wrong certificate.** A continuous column counted as fixed when its width was below 1e-11 of its value. At 1.04e12 that is
+  a range of 10: `x` in `[a, a + 1]` was fixed at its middle and the model of `test_2190` was certified at 1 instead of 0. A column
+  is a point only when its ends are within 16 round-off units now. The implied-row margin lost its
+  relative part for the same reason: an implied row may be violated by 1e-7, whatever its scale.
+- **Crashes on models that use whole arrays.** `model_from_repr` has no form for slices, reductions and array arithmetic. The
+  route declines such models (`ModelRepr.is_scalar_dag`); a model where every column was fixed but a row was left crashed too.
+- **A dropped option.** The nested solve compared the forwarded `tuning=` with itself, took it for absent and used the native
+  kernel. Recentring's nested solve had the same defect.
+- **Lost fields.** The route returned a bare result: no duals, no bound source, no root statistics, no `nlp_bb`. It edits the
+  solver's own result now and recovers the duals on the original, as the MIP-NLP route does.
+- **A withheld answer.** A lifted point that misses the original's tolerance (the lift scales row errors) was withheld with time
+  left. The original is solved now, and the point is withheld only near the time limit.
+
+The other failures are tests of one component that read `algorithm_route` or replace a function; they pin the route off (fixture
+`no_presolve_apply`).
+
+The wrong certificate was in the opt-in version of 236.3, whose two panels reported 0 wrong. That claim held for the 203 models
+and no further.
+
+`portfol_roundlot` went from 2.4 to 22 s: weights in [0, 1] inside the nonlinear rows were replaced by `1e-5 n`. A column that
+occurs nonlinearly is no longer rescaled by more than 1e3 either way. That model was not in the panel's corpus, nor were 37 others of
+`python/tests/data/minlplib`. On those 38, 20 s, 2 repetitions: 0 wrong, `ex1252` newly certified in both, none lost.
+
+**The 203 models again, 20 s, 1 repetition:** 0 wrong in 766 checks, certified 126 -> 128, points 195 -> 195, SGM wall on the 183
+5.82 -> 4.90 s. That is less than the 127 -> 135 and 130 -> 135 of section 236.3. This build stored propagated bounds with a tighter margin
+(1e-13 of the value instead of 1e-9), which moved `syn40m04hfsg` from 48 to 81 nodes. The old margin only loosens bounds, so it is
+sound, and it is back: on 48 `syn`/`rsyn` models it certified 47 runs against 44 (0 wrong; stopped at 131 of 192 runs). The 203 models were not run a third time
+on the final build. The gain on certified models is therefore best read as 2 to 8, much of it on models that finish near the limit;
+the 15% of time is the steadier result.
+
+### 236.5 Merged with #2895 (2026-12-25)
+
+#2895 landed the same day and overlapped twice.
+
+**Which models the presolve route takes.** #2895 had set `DISCOPT_PRESOLVE_APPLY=auto`: substitution only, and only on discrete
+models with at least 1,000 columns whose reduced model is proven convex. The owner's decision for this branch was ON for every
+model that loses 10%, so `auto` is gone. Its two reasons were checked on the merged build, 40 s:
+
+- `gastrans135` had certified 6 of 6 without the reduction and 3 of 6 with the substitutions. With the full pass: 3 of 3 in
+  both arms, 22 s with it and 26 s without.
+- The lifted result had no duals. The route recovers them now (section 236.4).
+
+The full pass was wrong for the class #2895 had measured, though. `watercontamination0202` and `0303` are certified in 8 and 12 s
+on main and were open at 40 s on the first merged build (`0202` at 80 s too). The reduced model has the same 1,021 columns; it has the
+propagated box and 504 rows fewer. From the second round on, the outer approximation's MILP ends its tree and withdraws its
+bound. Opening every continuous bound by hand restored the 8.5 s. *Tried and dropped:* giving a bound back where a remaining
+row implies it, one at a time (HiGHS's implied-free rule), which left both models open. So these models get the substitutions alone
+again, by #2895's own rule, and are certified in 10.5 and 13.3 s. Why the MILP engine loses its bound on the boxed
+model is not known.
+
+**Columns per term.** Both branches gave the outer-approximation master a column per separable term.
+`DISCOPT_OA_SEPARABLE_EPIGRAPH` (#2895) takes any convex univariate term; `DISCOPT_OA_SEPARABLE_ROWS` (#2892) also uses the binary
+that switches a term. With the first alone `ibs2` is open at 30 s (point 9.78); with the second it is certified in 9 s, 3 of 3. With
+its five all-integer rows left to the first block it lost the certificate in 3 of 3. The rule on the in-house master: a model with
+at least one switched term gives its eligible rows to the second block, any other model goes to the first. No row is split twice.
+
+### 236.6 A second wrong certificate, found in review (2026-12-25)
+
+**Correction to 236.4.** The 16-unit rule for a fixed column was still wrong, and so was the claim that it closed the `test_2190`
+defect. Fixing a column restricts the model, so no width is a tolerance: at 1e9, 16 units of round-off are 3e-6, and under
+an objective of slope 1e6 the midpoint was certified at 1.7205 for an optimum of 0.29 (review of the pull request). The lifted
+point is feasible and its objective agrees with the reduced one, so no later check can see it. A continuous column is
+now a point only when its two bounds are equal, in propagation and in probing.
+
+That alone let such a column move by the 1e-9 its stored bounds are loosened by, once the row behind them was dropped as
+implied: the single-point QP of `test_1774` ended at 0.18999999924 instead of 0.19 (CI). A row that holds a column in a range no wider
+than those margins now stays, and where it is an equality the substitution removes the column exactly.
+
+Cost against the 16-unit rule, 241 models of the panel corpora: `hda` keeps 1 column more (372 -> 373), `wager` and `carton7` 3 rows
+more each, `st_e15` loses 2 rows; no other model changes.
+
+The same review pointed at `SeparableRowEpigraph`: a coefficient below 1e-9 was dropped from the row that adds up the blocks,
+which tightens the row when the column's range is wide. A column outside the blocks keeps its coefficient now, and on a block's column
+the right-hand side pays for what is dropped.
+
+## 237. The spatial suboptimal-end cluster: seed identity, redundant equalities, and four negatives (#2894, 2026-12-24)
 
 34 MINLPLib instances SCIP proves and discopt ends suboptimal on, at 30 s on the spatial routes.
 Measured on `5688256` plus the two changes below, Linux x86-64, 3 jobs on 4 cores, `OMP_NUM_THREADS=1`.
@@ -30536,7 +30888,7 @@ With `DISCOPT_CONVEX_KERNEL=0`, 10b ends at 24.82 with bound 0.40 instead of 50.
 (optimum 18.72). They are the only two of the 34 where the convex attempt takes the solve. What is left is the
 #1422 allocation question, on two instances; no rule is proposed.
 *Retracted 2026-12-24:* the question was not allocation but the convex kernel's node loop, which did 75 nodes in 60 s. Fixed in
-§237; both certify.
+§238; both certify.
 
 **W4, experiment: what closes SCIP's root.** Status and nodes at 60 s:
 
@@ -30739,7 +31091,7 @@ tolerance and lost points that the plain box finds.
 **No solve of the 34 waits for the LP dive.** An earlier trace of `crudeoil_lee3_05` sat idle about 25 s in the dive's `result`. Over all
 34 at 60 s the wait never happened, so running the dive beside the tree was not built.
 
-## 237. The convex kernel rebuilt every node from nothing (#2894, 2026-12-24)
+## 238. The convex kernel rebuilt every node from nothing (#2894, 2026-12-24)
 
 **Finding.** On `p_ball_10b_5p_2d_h` (180 columns) the convex kernel (`bnb/convex_kernel.rs`) did 75 nodes in 60 s and found no
 point. SCIP does 170 nodes a second there and solves it in 29.5 s. Each node threw away its parent's tangents and rebuilt them one LP
@@ -30760,7 +31112,7 @@ results both ways within the spread, so the root is unchanged.
 *Why this is not #807 again.* That design kept one LP with every tangent and rolled the cuts back after each node; #2211 retired it for its
 wall. Here a node keeps only the rows that bind, cuts included, and has no pool to carry.
 
-*Panel.* Every model of 538 (the 460 screened in §236 and the in-repo corpus) whose tree the kernel runs: 20. Full solves, 30 s, against the
+*Panel.* Every model of 538 (the 460 screened in §237 and the in-repo corpus) whose tree the kernel runs: 20. Full solves, 30 s, against the
 previous commit: certified **17 vs 14**, none lost, every point verified, no bound past its MINLPLib reference.
 
 | instance | before | after | SCIP |

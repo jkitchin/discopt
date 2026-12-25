@@ -630,8 +630,8 @@ _SLICE_CATEGORY = {(p, s): c for p, s, c in KNOWN_SLICES}
 
 # (module-relative path, source line, category). See the module docstring.
 KNOWN: tuple[tuple[str, str, str], ...] = (
-    # #2895: the convexity check in front of ``DISCOPT_PRESOLVE_APPLY=auto``, 5% of what is
-    # left. Out of time means "not proven convex" and the model is solved as written;
+    # #2895: the presolve route's convexity check on large discrete models, 5% of what is
+    # left. Out of time means "not proven convex" and the model gets the full pass;
     # under ``deterministic`` it has no deadline.
     (
         "modeling/_presolve_apply.py",
@@ -719,6 +719,26 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
     # proof finishes, and an unfinished proof runs the phase as before; the phase
     # itself does not run under ``deterministic``.
     ("solver.py", "time.perf_counter() + _HEUR_FIRST_CONVEX_PROOF_S,", "residual"),
+    # #2892: the open-factor pass's convexity proof (0.5 s) and LP bounds. Constant caps;
+    # an unfinished step leaves the declared (wider, valid) bound. Under ``deterministic``
+    # both run to the caller's own deadline instead.
+    (
+        "_relax/open_factor_bounds.py",
+        "return deadline if deterministic else min(deadline, time.perf_counter() + seconds)",
+        "residual",
+    ),
+    # #2892 ``DISCOPT_KERNEL_SUBLEVEL_KEEP``: a sublevel run that used at least half of the
+    # time left is reported as the result, since the tree has too little left to redo it.
+    # Decides which of two valid results is reported. Off under ``deterministic``.
+    (
+        "solver.py",
+        "and time.perf_counter() - t_run > 0.5 * (t_start + float(time_limit) - t_run)",
+        "residual",
+    ),
+    # #2892: when the separable epigraph's LP rounds and the master rounds stop: a
+    # ``saturate_role2`` share of the time left, or the solve's own deadline under
+    # ``deterministic``, where their round limits end them.
+    ("solvers/oa.py", "return time.perf_counter() + left", "residual"),
     # #2421 ``DISCOPT_ROOT_PROBE_KEEP_ON_TIMEOUT``: a root McCormick probe that
     # spent its whole (#1153-saturated) grant with no verdict keeps the relaxer
     # instead of dropping it. The clock decides only whether the relaxer is
@@ -886,7 +906,9 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
         "solver.py",
         # #2091: was ``_role2_horizon(...)``, which returns a duration under
         # ``deterministic`` and so made this absolute deadline already past.
-        "deadline = _role2_deadline_inf(time.perf_counter() + float(_NATIVE_SEED_HEURISTIC_S))",
+        # #2892: ``seed_s`` is ``_NATIVE_SEED_HEURISTIC_S`` (12 s), or 3 s when a verified
+        # point is already held (``DISCOPT_KERNEL_HELD_SEED``).
+        "deadline = _role2_deadline_inf(time.perf_counter() + float(seed_s))",
         "residual",
     ),
     (
@@ -1590,12 +1612,15 @@ def test_residual_count_is_visible():
     # entry.
     # 34 -> 35: the #2432 phase as the #2470 phase's fallback (#2881), a share of what
     # is left after it. Off under ``deterministic``; see its KNOWN entry.
-    # 36 -> 37: the convexity check in front of ``DISCOPT_PRESOLVE_APPLY=auto`` (#2895).
-    # Recorded, not converted: the classifier has no work metric, the whole route takes
-    # under 1 s on the 67 MINLPLib models it declines, and a walk cut short is a plain
-    # "no"; see KNOWN.
-    assert len(residual) == 37, (
-        f"the #912 residual inventory changed ({len(residual)} entries, expected 37). "
+    # 36 -> 37: the presolve route's convexity check (#2895); a walk cut short is a "no".
+    # 37 -> 40: three #2892 gates, off or on the caller's own clock under
+    # ``deterministic``. The open-factor pass's convexity proof and LPs (as at 31 -> 32,
+    # they have no shared work metric, and an unfinished step keeps the declared bound);
+    # the stop of the separable epigraph's LP and master rounds, which are count-capped;
+    # and the test that reports an uncertified kernel run which used most of the time.
+    # See KNOWN.
+    assert len(residual) == 40, (
+        f"the #912 residual inventory changed ({len(residual)} entries, expected 40). "
         "If you converted one, drop it from KNOWN and lower this number; if you added "
         "one, convert it instead. This count is a deliberate resting point, not a "
         "backlog — see the module docstring for the evidence and the condition that "
@@ -1747,8 +1772,9 @@ def test_1116_wrapped_gates_stay_wrapped():
     )
     # 11 -> 12: LOA's convexity-certification slice (#1775 G4.1).
     # 12 -> 13: the #2590 MILP-route cycle-row separation (``DISCOPT_MILP_CYCLE_ROWS``).
-    assert len(wrapped) == 13, (
-        f"the #1116 role-2 suppression count changed ({len(wrapped)} gates, expected 13).\n"
+    # 13 -> 14: the #2892 test that keeps an uncertified kernel run's result.
+    assert len(wrapped) == 14, (
+        f"the #1116 role-2 suppression count changed ({len(wrapped)} gates, expected 14).\n"
         + "\n".join(f"  {p}: {s}" for p, s in sorted(wrapped))
     )
     for path, line in wrapped:

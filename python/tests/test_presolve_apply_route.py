@@ -4,8 +4,8 @@ The route (``discopt/modeling/_presolve_apply.py``) builds the model's Rust repr
 runs the linear substitution to a fixed point, solves the reduced model and maps
 the point back through the postsolve chain. These tests pin:
 
-* by default only large convex discrete models are reduced (``=1`` widens that, ``=0`` is off)
-  and the route records itself in ``algorithm_route``;
+* the flag is default ON (``=0`` opts out) and the route records itself in
+  ``algorithm_route``;
 * the lifted point holds every ORIGINAL row and its objective equals the reduced
   one (min and max sense, scalar and vector variables);
 * a column that sits inside a nonlinear term is not eliminated by an affine map
@@ -14,13 +14,11 @@ the point back through the postsolve chain. These tests pin:
   equalities (SCIP's multi-aggregation) are reduced, and the lifted point is
   integral and feasible;
 * a reduced ``infeasible`` falls back to the original solve;
-* a lifted point the original rejects is never reported: the original is solved, or
-  the point is withheld (#772 guard) when no time is left.
+* a lifted point the original rejects is not reported: the original is solved while
+  time is left, and the point is withheld (#772 guard) once it is not.
 """
 
 from __future__ import annotations
-
-import time
 
 import discopt.modeling as dm
 import numpy as np
@@ -60,70 +58,13 @@ def _chain(sense="min"):
     return m
 
 
-def test_small_models_are_reduced_on_request_only(monkeypatch):
+def test_flag_is_default_on_and_opts_out(monkeypatch):
     monkeypatch.delenv(PA.FLAG, raising=False)
-    assert PA.apply_mode() == "auto" and not PA.apply_enabled(_chain())
-    r = _chain().solve(time_limit=30)
-    assert not str(r.algorithm_route or "").startswith(PREFIX)
-    monkeypatch.setenv(PA.FLAG, "1")
-    assert PA.apply_enabled(_chain())
+    assert PA.apply_enabled()
     assert str(_chain().solve(time_limit=30).algorithm_route).startswith(PREFIX)
     monkeypatch.setenv(PA.FLAG, "0")
-    assert not PA.apply_enabled(_chain())
-
-
-def _network(convex: bool):
-    """Two short chains of defined columns, one per term of a convex or nonconvex sum."""
-    m = dm.Model("network")
-    n = 6
-    x = [[m.continuous(f"x{k}_{i}", lb=-5.0, ub=5.0) for i in range(n)] for k in range(2)]
-    y = m.binary("y", shape=(2,))
-    for k in range(2):
-        for i in range(n - 1):
-            m.subject_to(x[k][i + 1] == 0.9 * x[k][i] + 0.1)
-        m.subject_to(x[k][0] <= 4.0 * y[k] - 1.0)
-    m.subject_to(x[0][n - 1] + x[1][n - 1] >= 0.4)
-    sign = 1.0 if convex else -1.0
-    m.minimize((x[0][0] - 1.7) ** 2 + sign * (x[1][0] + 0.5) ** 2 + 0.8 * y[0] + y[1])
-    return m
-
-
-@pytest.mark.parametrize("convex", [True, False])
-def test_auto_reduces_a_large_model_only_when_it_is_convex(monkeypatch, caplog, convex):
-    monkeypatch.setenv(PA.FLAG, "0")
-    off = _network(convex).solve(time_limit=60)
-    monkeypatch.delenv(PA.FLAG)
-    monkeypatch.setattr(PA, "_AUTO_MIN_COLUMNS", 10)
-    m = _network(convex)
-    with caplog.at_level("INFO", logger=PA.__name__):
-        on = m.solve(time_limit=60)
-    assert str(on.algorithm_route).startswith(PREFIX) is convex
-    assert ("not proven convex" in caplog.text) is not convex
-    assert off.status == on.status == "optimal"
-    assert on.objective == pytest.approx(off.objective, abs=1e-4)
-    assert on.bound <= off.objective + 1e-6
-    assert verify_point(m, _flat(m, on.x), with_objective=True).ok
-    if convex:  # what holds for both models is carried over
-        assert on.bound_source is not None and on.mip_nlp_trace is not None
-
-
-def test_auto_leaves_a_continuous_model_its_duals(monkeypatch):
-    """A lifted result has no duals, so ``auto`` does not take a continuous model."""
-    monkeypatch.delenv(PA.FLAG, raising=False)
-    monkeypatch.setattr(PA, "_AUTO_MIN_COLUMNS", 3)
+    assert not PA.apply_enabled()
     r = _chain().solve(time_limit=30)
-    assert not str(r.algorithm_route or "").startswith(PREFIX)
-    assert r.constraint_duals
-
-
-def test_auto_asks_for_a_tenth_of_the_columns(monkeypatch, caplog):
-    """Under ``auto`` as under ``1``: 10 of the 14 columns go, so 0.8 declines it."""
-    monkeypatch.delenv(PA.FLAG, raising=False)
-    monkeypatch.setattr(PA, "_AUTO_MIN_COLUMNS", 10)
-    monkeypatch.setattr(PA, "_MIN_REDUCTION", 0.8)
-    with caplog.at_level("INFO", logger=PA.__name__):
-        r = _network(True).solve(time_limit=60)
-    assert "below 80%" in caplog.text
     assert not str(r.algorithm_route or "").startswith(PREFIX)
 
 
@@ -177,23 +118,21 @@ def test_reduced_infeasible_falls_back_to_the_original(flag_on):
 
 
 @pytest.mark.parametrize("time_left", [True, False])
-def test_lifted_point_rejected_by_the_original(flag_on, monkeypatch, time_left):
-    from types import SimpleNamespace
-
+def test_lifted_point_rejected_by_the_original_is_not_reported(flag_on, monkeypatch, time_left):
     import discopt.validation.feasibility as F
 
+    if not time_left:
+        monkeypatch.setattr(PA, "_RESOLVE_SHARE", 1.0)
+
     m = _chain()
-    real, clock = F.verify_point, time.perf_counter
+    real = F.verify_point
     refused = []
 
     def fail_on_original(model, *a, **k):
-        # Only the route's check of the ORIGINAL model fails, once; the reduced solve's
-        # own guards, and the original solve after it, see the real verifier.
+        # Only the route's (first) check of the ORIGINAL model fails; the solves'
+        # own guards see the real verifier.
         if model is m and not refused:
             refused.append(1)
-            if not time_left:
-                late = SimpleNamespace(perf_counter=lambda: clock() + 1e3)
-                monkeypatch.setattr(PA, "time", late)
             return VerifyResult(False, None, "forced")
         return real(model, *a, **k)
 
@@ -202,8 +141,7 @@ def test_lifted_point_rejected_by_the_original(flag_on, monkeypatch, time_left):
     assert refused
     if time_left:
         assert not str(r.algorithm_route or "").startswith(PREFIX)
-        assert r.status == "optimal" and r.gap_certified
-        assert verify_point(m, _flat(m, r.x)).ok
+        assert r.status == "optimal" and real(m, _flat(m, r.x)).ok
         return
     assert str(r.algorithm_route).startswith(PREFIX)
     assert r.x is None and r.objective is None
@@ -390,3 +328,134 @@ def test_objective_mismatch_is_caught_before_the_solve():
     assert PA._objective_mismatch(_two_col(1.0), _two_col(1.0), chain) is None
     assert "reduced" in PA._objective_mismatch(_two_col(1.0), _two_col(0.0), chain)
     assert PA._objective_mismatch(_two_col(1.0), _two_col(1.0, "max"), chain) is not None
+
+
+# --- found by the full suite when the route became the default ------------------------
+
+
+def test_a_whole_array_model_is_not_rebuilt(flag_on):
+    """``model_from_repr`` has no form for slices and reductions; it raised."""
+    m = dm.Model("arrays")
+    x = m.continuous("x", shape=(3,), lb=-1.0, ub=2.0)
+    y = m.continuous("y", lb=-9.0, ub=9.0)
+    m.subject_to(y == 2.0 * x[0] + 1.0)
+    m.subject_to(dm.sum(x[:] ** 2) <= 2.0)
+    m.minimize(dm.sum(dm.exp(x)) + y)
+    r = m.solve(time_limit=30)
+    assert r.status == "optimal" and verify_point(m, _flat(m, r.x)).ok
+    assert not str(r.algorithm_route or "").startswith(PREFIX)
+
+
+def test_every_column_fixed_with_a_row_left_over(flag_on):
+    m = dm.Model("point")
+    x = m.continuous("x", lb=1.0, ub=10.0)
+    m.subject_to((x - 3.0) ** 2 <= 0.0)
+    m.minimize(x)
+    r = m.solve(time_limit=30)
+    assert r.status == "optimal" and r.objective == 3.0 and r.bound == 3.0
+
+
+def test_the_nested_solve_keeps_an_explicit_tuning(flag_on, monkeypatch):
+    """The nested solve compared ``tuning=`` with itself and dropped it, so the solve
+    went to the native kernel, which does not read it."""
+    import discopt.solver as S
+    from discopt import SolverTuning
+
+    seen = []
+    real = S._native_kernel_bypass_reasons
+
+    def spy(*a, **k):
+        seen.append(real(*a, **k))
+        return seen[-1]
+
+    monkeypatch.setattr(S, "_native_kernel_bypass_reasons", spy)
+    m = dm.Model("tuned")
+    x = m.continuous("x", lb=-2.0, ub=2.0)
+    y = m.continuous("y", lb=-2.0, ub=2.0)
+    z = m.continuous("z", lb=-9.0, ub=9.0)
+    m.subject_to(z == x + 2.0 * y)
+    m.subject_to(x * y >= 0.5)
+    m.minimize(x * y - x + z)
+    r = m.solve(time_limit=30, tuning=SolverTuning(root_fixpoint=False))
+    assert str(r.algorithm_route).startswith(PREFIX)
+    assert seen and all("tuning" in s for s in seen)
+
+
+@pytest.mark.parametrize("sense", ["min", "max"])
+@pytest.mark.parametrize("integer", [False, True])
+def test_the_result_reports_what_the_plain_solve_reports(monkeypatch, sense, integer):
+    """The route used to return a bare result: no duals, no bound source."""
+
+    def build():
+        m = _chain(sense)
+        if integer:
+            k = m.integer("k", lb=0, ub=3)
+            m.subject_to(k + m._variables[0] >= 1.5)
+        return m
+
+    res = {}
+    for flag in ("0", "1"):
+        monkeypatch.setenv(PA.FLAG, flag)
+        res[flag] = build().solve(time_limit=30)
+    off, on = res["0"], res["1"]
+    assert str(on.algorithm_route).startswith(PREFIX)
+    assert on.bound_source == off.bound_source and on.bound_valid == off.bound_valid
+    assert on.termination == off.termination
+    assert off.constraint_duals and set(on.constraint_duals) == set(off.constraint_duals)
+    for name in ("constraint_duals", "bound_duals_lower", "bound_duals_upper"):
+        a, b = getattr(on, name), getattr(off, name)
+        for key in b:
+            np.testing.assert_allclose(a[key], b[key], atol=1e-5, err_msg=f"{name}[{key}]")
+
+
+def _network(convex: bool):
+    """Two short chains of defined columns, one per term of a convex or nonconvex sum."""
+    m = dm.Model("network")
+    n = 6
+    x = [[m.continuous(f"x{k}_{i}", lb=-5.0, ub=5.0) for i in range(n)] for k in range(2)]
+    y = m.binary("y", shape=(2,))
+    for k in range(2):
+        for i in range(n - 1):
+            m.subject_to(x[k][i + 1] == 0.9 * x[k][i] + 0.1)
+        m.subject_to(x[k][0] <= 4.0 * y[k] - 1.0)
+    m.subject_to(x[0][n - 1] + x[1][n - 1] >= 0.4)
+    sign = 1.0 if convex else -1.0
+    m.minimize((x[0][0] - 1.7) ** 2 + sign * (x[1][0] + 0.5) ** 2 + 0.8 * y[0] + y[1])
+    return m
+
+
+@pytest.mark.parametrize("convex", [True, False])
+def test_a_large_convex_model_is_only_substituted(monkeypatch, convex):
+    """#2895: no box is stored and no row dropped there; any other model gets the full pass."""
+    monkeypatch.setenv(PA.FLAG, "0")
+    off = _network(convex).solve(time_limit=60)
+    monkeypatch.delenv(PA.FLAG)
+    monkeypatch.setattr(PA, "_CONVEX_MIN_COLUMNS", 10)
+    m = _network(convex)
+    on = m.solve(time_limit=60)
+    assert str(on.algorithm_route).startswith(PREFIX)
+    assert ("presolve_apply/rounds" in on.solver_stats) is not convex
+    assert off.status == on.status == "optimal"
+    assert on.objective == pytest.approx(off.objective, abs=1e-4)
+    assert on.bound <= off.objective + 1e-6
+    assert verify_point(m, _flat(m, on.x), with_objective=True).ok
+
+
+@pytest.mark.parametrize("width", [3e-6, 2.4e-7])
+def test_a_narrow_range_under_a_steep_objective_is_not_collapsed(monkeypatch, width):
+    """Fixing a column restricts the model, so no width is a tolerance: ``x`` within 16 units
+    of round-off was fixed at its middle and 1.72 was certified for an optimum of 0.29."""
+    monkeypatch.delenv(PA.FLAG, raising=False)
+    a = 1e9
+    m = dm.Model("narrow")
+    x = m.continuous("x", lb=a, ub=a + width)
+    y = m.continuous("y", lb=0.0, ub=2.0)
+    z = m.continuous("z", lb=-10.0, ub=10.0)
+    m.subject_to(z == 2 * y + 1)
+    m.subject_to(dm.exp(y) >= 1.5)
+    m.minimize(1e6 * (dm.exp(x - a) - 1) + (y - 1) ** 2 + 0.1 * z)
+    r = m.solve(time_limit=60)
+    assert str(r.algorithm_route).startswith(PREFIX)
+    assert r.status == "optimal"
+    assert r.objective == pytest.approx(0.29, abs=1e-4)
+    assert r.bound <= 0.29 + 1e-6

@@ -144,10 +144,9 @@ The release procedure that produces these entries is documented in
   `DISCOPT_OA_SEPARABLE_EPIGRAPH=0`, `DISCOPT_OA_ROOT_LP_ROUNDS=0` and
   `DISCOPT_HIGHS_NODE_SEPA_BACKOFF=0` turn the parts off.
 - **Large convex mixed-integer models with linear definitions are reduced before the solve (#2895).**
-  It applies from 1,000 variables on, when at least 10% of them go. The result then has no
-  `constraint_duals` or bound duals; continuous models are left alone and keep theirs.
-  `watercontamination0202` goes from 106,711 variables to 1,021 and is proved optimal in about 20 s.
-  `DISCOPT_PRESOLVE_APPLY=0` turns it off; `=1` applies it to every model it can shrink by 10%.
+  From 1,000 variables on, when at least 10% of them go, linear definitions are substituted out.
+  `watercontamination0202` goes from 106,711 variables to 1,021 and is proved optimal in about 10 s.
+  `DISCOPT_PRESOLVE_APPLY=0` turns it off. Other nonlinear models get the full presolve (#2892, below).
 - **Products of integer variables that appear several times share one column (#2895).** The linear
   relaxation is tighter: `lop97icx` is proved optimal in 31 s, where it was open at 60 s.
   `DISCOPT_INTEGER_PRODUCT_SHARED=0` turns it off.
@@ -158,6 +157,50 @@ The release procedure that produces these entries is documented in
   (#2895).** The linear form was built and then dropped. `stockcycle` is solved in under a second.
 - **Large sparse convex models no longer spend minutes setting up their affine rows (#2895).** On
   `watercontamination0202` (107,000 variables) that step drops from 74 to 9 s.
+
+### Changed
+
+- **Nonlinear models are shrunk before they are solved (#2892).** Bound propagation, removal of redundant
+  and parallel rows, probing of the integer variables and substitution run in one loop until nothing
+  changes; the smaller model is solved and its point is mapped back and checked on yours. It applies when at
+  least 10% of the variables go, and not to LPs, MILPs or models that use whole arrays. A `gastrans582` model
+  goes from 2186 variables to about 706 in 0.3 s, and the feasible ones solve in 7 to 21 s where several
+  timed out. Over 183 models at 20 s, about 15% less time and 2 to 8 more certified. `algorithm_route` then starts
+  with `[presolve-apply N->M cols]`. `DISCOPT_PRESOLVE_APPLY=0` opts out.
+- **The native spatial kernel dives while it searches (#2892).** After branching it solves the
+  child on the narrower side of the split next, as long as the gap is wide, instead of always the
+  node with the lowest bound. It now finds points on models where it found none: `wastewater05m2`
+  is proved optimal in 12 s and `wastewater15m2` gets a point within 0.4% of the optimum in 30 s. Over 264
+  instances at 20 s, 182 are certified instead of 177. On about eleven that time out the bound is slightly
+  looser. `DISCOPT_KERNEL_PLUNGE=0` restores the old order.
+- **Convex rows that sum many one-variable terms are cut term by term (#2892).** Where a binary
+  switches each term on, or the term's variable is integer, the outer-approximation master gets a
+  column per term. `ibs2`, which had no point at 30 s, is proved optimal in 10 s.
+  `DISCOPT_OA_SEPARABLE_ROWS=0` turns it off. Models without such a switch use the #2895 columns.
+- **Variables without a bound get one when the model implies it (#2892).** In mixed-integer nonconvex
+  models, a factor of a nonlinear term with an infinite bound is closed when the rows imply a bound or
+  when growing past it can never help. `wager`, which had no point, gets one within 2% of the optimum
+  in 30 s and is sometimes solved. The declared bounds are restored after the solve. `DISCOPT_OPEN_FACTOR_BOUNDS=0` opts out.
+- **The LP-guided dive uses the Rust simplex also when `highspy` is installed (#2892).** On the 20
+  gastrans582 instances, 12 are solved in 30 s instead of 7. `DISCOPT_LP_DIVE_ENGINE=highs` restores HiGHS.
+- **A constraint like `x**2 - x <= 5` no longer keeps a model off the native spatial kernel (#2892).** A row over a
+  power and its own variable was mistaken for part of the power's relaxation. `DISCOPT_KERNEL_POWER_ROWS=0` restores
+  the old behaviour.
+- **A point or proof the solve already has is used at once (#2892).** The dive's point ends the first
+  heuristics phase, the spatial kernel searches only briefly for a start when it holds one, and a model handed to the
+  convex route skips the phase.
+
+### Fixed
+
+- **`tuning=` is kept when a solve hands a rewritten model to a nested solve (#2892).** The nested solve
+  took the forwarded object for an absent one and went to the native kernel, which does not read it.
+- **An integer power above 2147483647 no longer reaches the native spatial kernel (#2892).** The
+  kernel keeps the exponent in 32 bits: `x**1e19` in a constraint raised `OverflowError`, and
+  `x**(2**32 + 2)` was read as `x**2`. Such a model is solved on the Python route.
+- **The spatial kernel no longer panics on a node box with a bound past 1e20 (#2892).** It read
+  the "no bound" marker on the other side as a real bound and saw a crossed box (`ex8_4_6`).
+- **Convex models with very long expressions reach the convex MINLP route (#2892).** The check
+  that hands them over ran out of recursion depth, so the convex kernel kept them for the whole time limit.
 
 ## [0.18.0] - 2026-12-24
 

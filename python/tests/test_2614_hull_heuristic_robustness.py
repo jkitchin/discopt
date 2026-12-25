@@ -179,7 +179,9 @@ def test_lp_dive_on_an_sos1_array_variable():
     m.sos1(x)
     m.subject_to(x[0] + x[1] + x[2] + x[3] >= 2)
     m.minimize(x[0] + 2 * x[1] + 3 * x[2] + 0.5 * x[3] * x[3])
-    r = heuristics.lp_dive(m, time_limit=30)
+    # One worker: several race and the first point ends the dive, so on a loaded machine
+    # it is sometimes 4 or 6 (12 of 120 runs, #2892), feasible but not the first in order.
+    r = heuristics.lp_dive(m, time_limit=30, threads=1)
     assert r.status == "found", (r.status, r.reason)
     assert verify_point(m, np.asarray(r.x_flat)).ok
     assert r.objective == pytest.approx(2.0, abs=1e-6)

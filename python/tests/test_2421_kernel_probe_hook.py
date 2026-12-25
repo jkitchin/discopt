@@ -40,6 +40,7 @@ def _seed_calls(monkeypatch) -> list:
     return calls
 
 
+@pytest.mark.usefixtures("no_presolve_apply")
 def test_probe_incumbent_replaces_the_seed_search(monkeypatch):
     monkeypatch.setenv("DISCOPT_KERNEL_PROBE_HOOK", "1")
     calls = _seed_calls(monkeypatch)
@@ -52,6 +53,7 @@ def test_probe_incumbent_replaces_the_seed_search(monkeypatch):
     assert r.objective == pytest.approx(-math.exp(-709.0), rel=1e-6, abs=0)
 
 
+@pytest.mark.usefixtures("no_presolve_apply")
 def test_opt_out_runs_the_seed_search(monkeypatch):
     monkeypatch.setenv("DISCOPT_KERNEL_PROBE_HOOK", "0")
     # #2436: the presolved box's upper bound, x = e^-709, is the optimum, so the

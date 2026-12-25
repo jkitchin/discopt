@@ -118,6 +118,7 @@ def test_native_spatial_certifies_true_minimum():
 
 
 @pytest.mark.requires_pounce
+@pytest.mark.usefixtures("no_presolve_apply")
 def test_lp_nlp_bb_certifies_true_maximum():
     r = _second().solve(threads=1, time_limit=120)
     assert "lp_nlp_bb" in r.algorithm_route, r.algorithm_route

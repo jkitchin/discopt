@@ -2,9 +2,11 @@
 
 ``min 1/x`` s.t. ``x**2 >= 1`` on ``x in [-3, 3]`` (optimum -1 at x = -1) has no
 bound on the root box: the reciprocal of a range straddling 0 is ``(-inf, inf)``.
-The Rust tree fathoms that untrusted root ``bound_unresolved`` (#467), so the solve
-ends ``feasible`` with no bound. ``DISCOPT_POLE_BRANCHING`` (split such a node at
-the pole instead) was RETIRED: its MINLPLib panel was cert-clean but gained 0
+The Rust tree fathoms that untrusted root ``bound_unresolved`` (#467), so a solve on
+that tree ends ``feasible`` with no bound. Since ``DISCOPT_KERNEL_POWER_ROWS`` (#2892)
+the native spatial kernel admits the ``x**2 >= 1`` row; it branches on ``x``, whose
+children exclude the pole, and certifies the optimum. ``DISCOPT_POLE_BRANCHING``
+(split such a node at the pole instead) was RETIRED: its MINLPLib panel was cert-clean but gained 0
 certificates on the 14 of 37 pole instances where it fired, at nodes 32 -> 4620
 and wall 78 -> 372 s (``docs/dev/flag-retirement-audit.md``). These tests pin the
 shipped exit -- never a certificate at an unresolved pole -- and keep the
@@ -47,24 +49,34 @@ def test_pole_excluded_by_constraint_keeps_the_unresolved_exit(case, monkeypatch
     # the solve then certifies the true optimum (see the test below) and never reaches
     # the exit this test pins.
     monkeypatch.setenv("DISCOPT_TRIVIAL_PRIMAL", "0")
+    # The kernel resolves this pole (next test); the exit is the Python route's.
+    monkeypatch.setenv("DISCOPT_KERNEL_POWER_ROWS", "0")
     _, form, sense = case
     r = _model(form, sense=sense).solve(time_limit=60.0)
     assert r.status != "optimal" and not r.gap_certified and r.bound is None
 
 
-def test_an_incumbent_cutoff_that_excludes_the_pole_finds_the_optimum_uncertified(monkeypatch):
-    """``min 1/x`` s.t. ``x^2 >= 1`` on [-3, 3]: optimum -1 at x = -1. The solve finds
-    it, and reports it without a certificate: a negative incumbent does force
-    ``x < 0``, but the bound is still refused because the *variable box* holds the
-    pole (measured 2026-12-06: ``feasible``, ``gap_certified=False``, ``bound=None``).
-    Certifying through the cutoff-tightened box would be an improvement; when it lands,
-    this test changes to ``status == "optimal" and gap_certified`` with
-    ``bound <= -1``. Until then it pins that no false certificate is issued."""
-    monkeypatch.delenv("DISCOPT_TRIVIAL_PRIMAL", raising=False)
-    r = _model(lambda x, y: 1 / x).solve(time_limit=60.0)
-    assert r.objective == pytest.approx(-1.0, abs=1e-6)
-    assert r.status == "feasible" and not r.gap_certified
-    assert r.bound is None
+@pytest.mark.parametrize("trivial", ["0", "1"])
+@pytest.mark.parametrize("case", CASES, ids=[c[0] for c in CASES])
+def test_kernel_certifies_the_optimum_when_a_row_excludes_the_pole(case, trivial, monkeypatch):
+    """The optima are -1 (min) and 1 (max), with or without a trivial start point."""
+    monkeypatch.setenv("DISCOPT_TRIVIAL_PRIMAL", trivial)
+    monkeypatch.delenv("DISCOPT_KERNEL_POWER_ROWS", raising=False)
+    _, form, sense = case
+    r = _model(form, sense=sense).solve(time_limit=60.0)
+    best = -1.0 if sense == "min" else 1.0
+    assert r.status == "optimal" and r.gap_certified
+    assert r.objective == pytest.approx(best, abs=1e-6)
+    assert r.bound <= best + 1e-6 if sense == "min" else r.bound >= best - 1e-6
+
+
+@pytest.mark.parametrize("sense", ["min", "max"])
+@pytest.mark.parametrize("pole", [-1.4, 1.2])
+def test_a_pole_the_row_leaves_feasible_is_never_certified(pole, sense):
+    """``1/(x - a)`` with ``|a| > 1`` is unbounded on ``x**2 >= 1``: no certificate and
+    no bound, although the kernel takes the row."""
+    r = _model(lambda x, y: 1 / (x - pole), sense=sense).solve(time_limit=60.0, max_nodes=3000)
+    assert r.status != "optimal" and not r.gap_certified and r.bound is None
 
 
 @pytest.mark.parametrize("sense", ["min", "max"])

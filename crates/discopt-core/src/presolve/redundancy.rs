@@ -57,10 +57,22 @@ pub struct RedundancyStats {
     pub removed_indices: Vec<usize>,
     /// Number of pairs examined.
     pub pairs_examined: usize,
+    /// Opposite inequalities merged into an equality (`merge_opposite`).
+    pub equalities_merged: usize,
 }
 
 /// Run row-redundancy detection on `model`. Pure function.
 pub fn detect_row_redundancy(model: &ModelRepr) -> (ModelRepr, RedundancyStats) {
+    detect_row_redundancy_with(model, false)
+}
+
+/// [`detect_row_redundancy`]; with `merge_opposite`, a parallel `<=` and `>=` with the
+/// same right-hand side become one equality (pattern 3 of the module docs): the
+/// smaller index turns into the `==` row and the larger is dropped. Exact.
+pub fn detect_row_redundancy_with(
+    model: &ModelRepr,
+    merge_opposite: bool,
+) -> (ModelRepr, RedundancyStats) {
     let mut stats = RedundancyStats::default();
 
     // Extract canonical signatures for each constraint that is a
@@ -95,6 +107,7 @@ pub fn detect_row_redundancy(model: &ModelRepr) -> (ModelRepr, RedundancyStats) 
     // The constraint with the LARGER index is removed when dominated, so we
     // mark a `dropped` set and rebuild.
     let mut dropped: HashSet<usize> = HashSet::new();
+    let mut to_eq: Vec<usize> = Vec::new();
     let mut start = 0;
     while start < order.len() {
         let lead = sigs[order[start]].as_ref().unwrap();
@@ -108,11 +121,18 @@ pub fn detect_row_redundancy(model: &ModelRepr) -> (ModelRepr, RedundancyStats) 
             if dropped.contains(&i) {
                 continue;
             }
-            let si = sigs[i].as_ref().unwrap();
             for &j in &group[gi + 1..] {
                 if dropped.contains(&j) {
                     continue;
                 }
+                if merge_opposite && opposite_pair(&sigs[i], &sigs[j]) {
+                    stats.pairs_examined += 1;
+                    sigs[i].as_mut().unwrap().sense_after_norm = ConstraintSense::Eq;
+                    to_eq.push(i);
+                    dropped.insert(j);
+                    continue;
+                }
+                let si = sigs[i].as_ref().unwrap();
                 let sj = sigs[j].as_ref().unwrap();
                 stats.pairs_examined += 1;
                 debug_assert!(same_normalised_lhs(si, sj));
@@ -149,6 +169,10 @@ pub fn detect_row_redundancy(model: &ModelRepr) -> (ModelRepr, RedundancyStats) 
     stats.removed_indices = removed_sorted.clone();
 
     let mut out = model.clone();
+    stats.equalities_merged = to_eq.len();
+    for &i in &to_eq {
+        out.constraints[i].sense = ConstraintSense::Eq;
+    }
     // Remove from the back so earlier indices stay valid.
     for &idx in removed_sorted.iter().rev() {
         out.constraints.remove(idx);
@@ -324,6 +348,18 @@ enum Dom {
     JDominatesI,
     Equal,
     Independent,
+}
+
+/// `a·x <= r` and `a·x >= r`, in either order.
+fn opposite_pair(a: &Option<Signature>, b: &Option<Signature>) -> bool {
+    let (Some(a), Some(b)) = (a, b) else {
+        return false;
+    };
+    a.rhs_after_norm == b.rhs_after_norm
+        && matches!(
+            (a.sense_after_norm, b.sense_after_norm),
+            (ConstraintSense::Le, ConstraintSense::Ge) | (ConstraintSense::Ge, ConstraintSense::Le)
+        )
 }
 
 /// With identical normalised LHS, decide which of the two row

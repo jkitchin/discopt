@@ -86,6 +86,8 @@ def test_the_solve_takes_the_convex_route_and_is_right(monkeypatch):
         # The generic detector proves this one small cone too; it is what a large
         # model cannot afford.
         monkeypatch.setenv("DISCOPT_QUAD_CONE_DETECT", "0")
+        # #2892 closes open factor bounds first, which signs this head by its box.
+        monkeypatch.setenv("DISCOPT_OPEN_FACTOR_BOUNDS", "0")
         r = _netgen().solve(time_limit=30)
         assert r.status == "optimal" and r.gap_certified, r.status
         assert r.objective == pytest.approx(17.0, abs=1e-3)

@@ -1661,10 +1661,19 @@ fn certify_mapped(
 }
 
 /// `DISCOPT_LP_PRESOLVE_UNAUDITED_START` (#2894): whether a reduced optimum that misses
-/// its own audit still gives the given LP its starting basis. Read once. Default ON;
-/// `=0` discards it, as before #2894, and the caller solves the LP its usual way. Any
-/// other value is refused.
+/// its own audit still gives the given LP its starting basis. Read once. Default OFF: it
+/// is discarded and the caller solves the LP its usual way. `=1` uses it. Any other
+/// value is refused.
+///
+/// It decided node LPs of `crudeoil_lee*` that took the cold primal up to 13 s. The
+/// answer is sound either way, but another vertex moves the tree: on #2892's plunging
+/// test the search held no point after 1,200 nodes, against one by 600 without it. A
+/// panel at or better than OFF would turn it on.
 fn unaudited_start() -> bool {
+    #[cfg(test)]
+    if let Some(on) = tests::UNAUDITED_START_FORCED.with(|c| c.get()) {
+        return on;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let raw = std::env::var("DISCOPT_LP_PRESOLVE_UNAUDITED_START").unwrap_or_default();
@@ -1674,8 +1683,8 @@ fn unaudited_start() -> bool {
 
 fn parse_unaudited_start(raw: &str) -> Result<bool, String> {
     match raw.trim() {
-        "0" => Ok(false),
-        "" | "1" => Ok(true),
+        "" | "0" => Ok(false),
+        "1" => Ok(true),
         t => Err(format!(
             "DISCOPT_LP_PRESOLVE_UNAUDITED_START={t:?} is not recognized; use 1 or 0"
         )),
@@ -1988,12 +1997,15 @@ mod tests {
         /// Reduced optima that missed their audit and were used as a start (#2894).
         pub(super) static UNAUDITED_STARTS: std::cell::Cell<usize> =
             const { std::cell::Cell::new(0) };
+        /// Test override of `DISCOPT_LP_PRESOLVE_UNAUDITED_START`.
+        pub(super) static UNAUDITED_START_FORCED: std::cell::Cell<Option<bool>> =
+            const { std::cell::Cell::new(None) };
     }
 
-    /// `DISCOPT_LP_PRESOLVE_UNAUDITED_START`: default ON, `=0` opts out, else refused.
+    /// `DISCOPT_LP_PRESOLVE_UNAUDITED_START`: default OFF, `=1` opts in, else refused.
     #[test]
     fn unaudited_start_parse_table() {
-        assert_eq!(super::parse_unaudited_start(""), Ok(true));
+        assert_eq!(super::parse_unaudited_start(""), Ok(false));
         assert_eq!(super::parse_unaudited_start(" 1 "), Ok(true));
         assert_eq!(super::parse_unaudited_start("0"), Ok(false));
         assert!(super::parse_unaudited_start("off").is_err());
@@ -2010,6 +2022,7 @@ mod tests {
                 .wrapping_add(1442695040888963407);
             (seed >> 11) as f64 / (1u64 << 53) as f64
         };
+        UNAUDITED_START_FORCED.set(Some(true));
         UNAUDITED_STARTS.with(|c| c.set(0));
         let (mut used, mut tried) = (0usize, 0usize);
         for _ in 0..3000 {

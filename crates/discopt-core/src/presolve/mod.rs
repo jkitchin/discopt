@@ -46,6 +46,7 @@ pub mod probing;
 pub mod reduction_constraints;
 pub mod redundancy;
 pub mod scaling;
+pub mod shrink;
 pub mod simplify;
 pub mod substitute;
 pub mod symmetry;
@@ -86,6 +87,7 @@ pub use probing::{
 pub use reduction_constraints::{detect_reduction_constraints, ReductionStats};
 pub use redundancy::{detect_row_redundancy, RedundancyStats};
 pub use scaling::{compute_equilibration, ScalingFactors, ScalingStats};
+pub use shrink::{shrink_model, ShrinkOptions, ShrinkStats};
 pub use simplify::{simplify, simplify_until, SimplifyResult};
 pub use substitute::{
     multiaggregate_singletons, postsolve_chain, postsolve_point, substitute_to_fixpoint,

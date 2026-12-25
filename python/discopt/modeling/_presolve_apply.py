@@ -2,9 +2,11 @@
 
 discopt's Rust presolve finds reductions a reference solver applies, but the solve
 consumed only the tightened *bounds*: the relaxation is built from the Python model,
-which never saw them. This module closes the loop for the substitution pass
-(``ModelRepr.substitute``, ``crates/discopt-core/src/presolve/substitute.rs``), which
-ports SCIP's linear-constraint aggregations:
+which never saw them. This module closes the loop: ``ModelRepr.shrink``
+(``crates/discopt-core/src/presolve/shrink.rs``, #2892) runs bound propagation, drops
+implied and parallel rows, probes integer columns and substitutes, to a fixed point.
+Its substitution pass (``presolve/substitute.rs``) ports SCIP's linear-constraint
+aggregations:
 
 * doubleton aggregation, ``x = m * y + q`` from a two-column equality, substituted
   out of every row and the objective (``SCIPaggregateVars``), integer ``x`` included
@@ -14,7 +16,7 @@ ports SCIP's linear-constraint aggregations:
 
 The route:
 
-1. build the model's ``ModelRepr`` and substitute to a fixed point;
+1. build the model's ``ModelRepr`` and shrink it to a fixed point;
 2. rebuild a Python model from the reduced repr and solve **that** (a nested
    ``Model.solve``, so every route and guard applies to it);
 3. lift its point through the postsolve chain into the original columns and verify
@@ -23,7 +25,9 @@ The route:
    guard);
 4. report the reduced solve's bound unchanged.
 
-Exactness. The substitution is an equivalence up to one sound relaxation: each eliminated
+Exactness. Propagated bounds, dropped rows and probing results are implied by the
+original rows and box and need no postsolve (``shrink.rs``, "Exactness"). The
+substitution is an equivalence up to one sound relaxation: each eliminated
 column is ``x = c * y + o``, a constant, or (multi-aggregation) an affine form in
 surviving columns; a doubleton's box is transferred exactly onto ``y`` (rounded
 inward for an integer ``y``, which takes only integral values), a multi-aggregated
@@ -49,10 +53,10 @@ found since: an affine substitution into a nonlinear term puts the source column
 twice, and interval arithmetic widens every enclosure through it (on ``st_e32`` an
 ``exp`` argument went to [-2747, 2740] and the native kernel refused the model).
 ``substitute.rs`` now eliminates by an affine map only columns that occur in linear
-positions alone. See performance-plan §154.
+positions alone, or that share no row with their source where either is nonlinear.
+See performance-plan §154 and §236.3.
 
-By default (``auto``) it runs on large convex discrete models; ``=1`` widens
-it to every model that loses 10 % and ``=0`` turns it off. See :func:`apply_mode`.
+Default ON (``DISCOPT_PRESOLVE_APPLY=0`` opts out); see :func:`apply_enabled`.
 """
 
 from __future__ import annotations
@@ -71,13 +75,16 @@ logger = logging.getLogger(__name__)
 
 FLAG = "DISCOPT_PRESOLVE_APPLY"
 
-#: Substitution sweeps (``substitute_to_fixpoint``): it saturates in two on the
-#: instances measured for #888.
-_MAX_SWEEPS = 8
 #: Share of the remaining time limit the build may take. A sweep that would start
 #: later does not run (the chain so far is still exact). Without it the build took
-#: 42 s of a 30 s limit on MINLPLib acopf_caseactivsg25k_qcqp (15 passes).
-_BUILD_SHARE = 0.25
+#: 42 s of a 30 s limit on MINLPLib acopf_caseactivsg25k_qcqp (15 passes). 10%, not the
+#: earlier 25%, since the pass probes (#2892): five of 495 models used up any budget, and
+#: the gastrans582 models need 0.3 s.
+_BUILD_SHARE = 0.10
+
+#: Share of the reduced solve's limit that must be left for a point the original
+#: refuses to be answered by solving the original rather than withheld.
+_RESOLVE_SHARE = 0.10
 #: The route runs only when the pass removes at least this share of the model's
 #: scalar columns: the property that selected its graduation panel (264 MINLPLib
 #: instances, performance-plan §154.4). Below it (about 320 MINLPLib instances) it
@@ -85,52 +92,32 @@ _BUILD_SHARE = 0.25
 #: under 20k nodes to 514k.
 _MIN_REDUCTION = 0.10
 
-
-#: ``auto`` runs on models with at least this many scalar columns. Set-up cost is what
-#: the reduction saves there, and it grows with the columns the Python passes walk:
-#: ``watercontamination0202`` (106,711 columns, 1,021 left) spent 100 s before its first
-#: node. On 34 smaller convex
-#: models it certified as many with the reduction as without (68 of 68 runs, 2 reps).
-_AUTO_MIN_COLUMNS = 1000
-#: Share of the remaining time limit ``auto``'s convexity check may take.
+#: Substitution sweeps of the substitution-only pass: it saturates in two on the
+#: instances measured for #888.
+_MAX_SWEEPS = 8
+#: Its share of the remaining time limit, and that of the convexity check behind it.
+_SUBSTITUTE_SHARE = 0.25
 _CONVEX_CHECK_SHARE = 0.05
+#: A discrete model with at least this many scalar columns whose substituted model is
+#: proven convex is only substituted (#2895): no propagated bounds are stored and no
+#: implied rows dropped. See :func:`_substituted_convex`.
+_CONVEX_MIN_COLUMNS = 1000
 
 
-def apply_mode() -> str:
-    """``DISCOPT_PRESOLVE_APPLY``: ``auto`` (default), ``1`` or ``0``.
+def apply_enabled() -> bool:
+    """The route is default ON; ``DISCOPT_PRESOLVE_APPLY=0`` solves the model as written.
 
-    ``1`` reduces every model that loses at least 10 % of its columns. ``0`` turns the
-    route off. ``auto`` (#2895) adds three conditions:
+    Its first panel (performance-plan §154.4) failed CLAUDE.md §5 bar 1 on
+    ann_fermentation_exp, so the owner shipped it OFF (2026-12-13). That loss was
+    fixed (§155), the pass became the full presolve loop, and on the §236.3 panel (203
+    models, 20 s, 2 reps) it had 0 wrong answers, no certificate lost in both reps,
+    and certified 127 -> 135 and 130 -> 135. The owner turned it on (2026-12-25).
 
-    * at least :data:`_AUTO_MIN_COLUMNS` columns;
-    * an integer variable: the lifted result has no duals, which callers read from a
-      continuous solve (a discrete one loses the fixed NLP's too; ``=0`` keeps them);
-    * a reduced model proven convex. There the relaxation is the same with and without
-      the columns. On a nonconvex model the primal heuristics see another problem:
-      gastrans135, 40 s, certifies 6 of 6 without the reduction and 3 of 6 with it.
-
-    ``1`` was shipped default OFF by the owner (2026-12-13): on 264 MINLPLib instances it
-    was +3 certified but lost ann_fermentation_exp in every rep (performance-plan
-    §154.4; cause found and removed in §155). ``auto`` has its own panel, §234: every
-    model of its class among 1,024 MINLPLib instances. What would make ``1`` the default:
-    the §154.4 panel re-run without a lost certificate.
+    The same day #2895 had made it default for large convex discrete models only, since
+    ``gastrans135`` (40 s) certified 6 of 6 without the substitutions and 3 of 6 with
+    them. With the full pass it certifies 3 of 3 either way (§236.5).
     """
-    raw = os.environ.get(FLAG, "auto").strip().lower()
-    if raw in ("auto", ""):
-        return "auto"
-    return "1" if raw in ("1", "true", "on", "yes") else "0"
-
-
-def apply_enabled(model: "Model") -> bool:
-    """Whether to try the route on ``model``: cheap, before anything is built."""
-    mode = apply_mode()
-    if mode == "auto":
-        from discopt.modeling.core import VarType
-
-        return sum(int(v.size) for v in model._variables) >= _AUTO_MIN_COLUMNS and any(
-            v.var_type != VarType.CONTINUOUS for v in model._variables
-        )
-    return mode == "1"
+    return os.environ.get(FLAG, "1").strip().lower() not in ("0", "false", "off", "no")
 
 
 def _decline_reason(model: "Model") -> Optional[str]:
@@ -186,7 +173,7 @@ def _role2_build_budget(share: float, left: float, deterministic: bool) -> float
     """The build's wall budget: ``share`` of what is left, a role-2 slice (#912,
     #1187), since it decides how many substitution sweeps run and so which reduced
     model is solved. Under ``deterministic`` it is ``left``, the solve's own role-1
-    remainder: the sweeps are then capped by ``_MAX_SWEEPS`` alone, and the build
+    remainder: the pass then ends on its own work limits (``ShrinkOptions``), and the build
     still cannot outlast the caller's ``time_limit``."""
     return left if deterministic else share
 
@@ -203,6 +190,35 @@ def _proven_convex(reduced: "Model", budget: float) -> bool:
     return proven_convex_quick(reduced, deadline=time.perf_counter() + budget)
 
 
+def _substituted_convex(
+    model: "Model", pristine: Any, left: float, deterministic: bool
+) -> Optional[tuple[Any, Any, "Model"]]:
+    """``(reduced repr, chain, reduced model)`` of the substitution pass alone, for a large
+    discrete model it leaves convex; ``None`` sends the model to the full pass.
+
+    The outer approximation of a convex model has no use for the propagated box, and the
+    full pass costs these models their certificate: on ``watercontamination0202`` and
+    ``0303`` its MILPs end with their bound withdrawn (0 of 2 at 40 s, against 8 and 12 s
+    with the substitutions alone; performance-plan §236.5).
+    """
+    from discopt.modeling.core import VarType, model_from_repr
+
+    n_cols = sum(int(v.size) for v in model._variables)
+    if n_cols < _CONVEX_MIN_COLUMNS or all(
+        v.var_type == VarType.CONTINUOUS for v in model._variables
+    ):
+        return None
+    budget = _role2_build_budget(_SUBSTITUTE_SHARE * left, left, deterministic)
+    reduced_repr, chain = pristine.substitute(_MAX_SWEEPS, time_limit=budget)
+    if chain.refused is not None or chain.variables_eliminated < _MIN_REDUCTION * n_cols:
+        return None
+    if reduced_repr.n_vars == 0:
+        return None
+    reduced = model_from_repr(reduced_repr, model.name, allow_generated_names=True)
+    budget = _role2_build_budget(_CONVEX_CHECK_SHARE * left, left, deterministic)
+    return (reduced_repr, chain, reduced) if _proven_convex(reduced, budget) else None
+
+
 def try_solve(
     model: "Model", solve_args: dict[str, Any], deadline: float
 ) -> "Optional[SolveResult]":
@@ -210,9 +226,8 @@ def try_solve(
 
     Returns the original model's result, or ``None`` to solve the original as usual
     (the reason is logged): the flag is off, the model carries something the
-    reduced repr does not, nothing was substituted, the lifted point failed on the
-    original, or the reduced solve reported ``infeasible``. The original solve then has
-    the time that is left.
+    reduced repr does not, nothing was substituted, or the reduced solve reported
+    ``infeasible`` (left to the original solve to prove, with the time that is left).
     """
     from discopt.modeling.core import SolveResult, _withhold_false_primal, model_from_repr
     from discopt.validation.feasibility import verify_point
@@ -236,11 +251,26 @@ def try_solve(
     if list(pristine.var_names()) != names:
         logger.info("%s: not reducing %r (repr columns differ from the model's)", FLAG, model.name)
         return None
+    if not pristine.is_scalar_dag():
+        logger.info("%s: not reducing %r (it uses whole arrays)", FLAG, model.name)
+        return None
     left = max(0.0, deadline - time.perf_counter())
-    build_budget = _role2_build_budget(_BUILD_SHARE * left, left, _deterministic(solve_args))
-    reduced_repr, chain = pristine.substitute(_MAX_SWEEPS, time_limit=build_budget)
+    deterministic = _deterministic(solve_args)
+    reduced: Optional["Model"] = None
+    shrunk: dict[str, Any] = {"infeasible": False}
+    convex = _substituted_convex(model, pristine, left, deterministic)
+    if convex is not None:
+        reduced_repr, chain, reduced = convex
+    else:
+        left = max(0.0, deadline - time.perf_counter())
+        build_budget = _role2_build_budget(_BUILD_SHARE * left, left, deterministic)
+        reduced_repr, chain, shrunk = pristine.shrink(time_limit=build_budget)
     if chain.refused is not None:
         logger.info("%s: not reducing %r (%s)", FLAG, model.name, chain.refused)
+        return None
+    if shrunk["infeasible"]:
+        # Left to the original solve, like a reduced solve that reports it.
+        logger.info("%s: the presolve refuted %r; solving the original", FLAG, model.name)
         return None
     if chain.variables_eliminated == 0:
         logger.info("%s: nothing to substitute in %r", FLAG, model.name)
@@ -256,20 +286,21 @@ def try_solve(
             100 * _MIN_REDUCTION,
         )
         return None
+    n_orig = int(sum(int(v.size) for v in model._variables))
+    if reduced_repr.n_vars == 0:
+        # No columns to build a model on; a row left over is a constant relation, which
+        # the check of the one point on the original covers.
+        n_rows = int(pristine.n_constraints)
+        return _single_point(model, chain, n_orig, n_rows, time.perf_counter() - t0, t0)
     # Names come from the model, already validated there; a GDP lowering's
     # auxiliaries keep their reserved names in the copy.
-    reduced = model_from_repr(reduced_repr, model.name, allow_generated_names=True)
+    if reduced is None:
+        reduced = model_from_repr(reduced_repr, model.name, allow_generated_names=True)
     reduced._presolve_reduced = True  # type: ignore[attr-defined]
     rows_before, rows_after = int(pristine.n_constraints), int(reduced_repr.n_constraints)
-    if apply_mode() == "auto" and not _proven_convex(
-        reduced, _role2_build_budget(_CONVEX_CHECK_SHARE * left, left, _deterministic(solve_args))
-    ):
-        logger.info("%s: not reducing %r (not proven convex)", FLAG, model.name)
-        return None
     # Neither repr is read again: release them before the solve, whose peak memory
     # they would otherwise add to (acopf_caseactivsg25k_qcqp was killed at 4.5 GB).
-    del pristine, reduced_repr
-    n_orig = int(sum(int(v.size) for v in model._variables))
+    del pristine, reduced_repr, convex
     n_red = int(sum(int(v.size) for v in reduced._variables))
     build_s = time.perf_counter() - t0
     logger.info(
@@ -284,8 +315,6 @@ def try_solve(
         build_s,
     )
 
-    if n_red == 0:
-        return _single_point(model, chain, n_orig, rows_before, build_s, t0)
     mismatch = _objective_mismatch(model, reduced, chain)
     if mismatch is not None:
         logger.warning("%s: not reducing %r (%s)", FLAG, model.name, mismatch)
@@ -306,6 +335,7 @@ def try_solve(
             "presolve_apply/rows_before": float(rows_before),
             "presolve_apply/rows_after": float(rows_after),
             "presolve_apply/build_s": build_s,
+            **{f"presolve_apply/{k}": float(v) for k, v in shrunk.items()},
         }
     )
     if res.status == "infeasible":
@@ -315,34 +345,35 @@ def try_solve(
         return None
 
     route = f"[presolve-apply {n_orig}->{n_red} cols] {res.algorithm_route or ''}".strip()
-    out = SolveResult(
-        status=res.status,
-        objective=res.objective,
-        bound=res.bound,
-        gap=res.gap,
-        x=None,
-        wall_time=time.perf_counter() - t0,
-        node_count=res.node_count,
-        solver_stats=stats,
-        gap_certified=bool(res.gap_certified),
-        algorithm_route=route,
-        # Bounds and counters hold for both models; duals and ``kkt`` index the reduced
-        # rows and columns, so they are not carried over.
-        root_bound=res.root_bound,
-        root_gap=res.root_gap,
-        root_time=res.root_time,
-        bound_source=res.bound_source,
-        mip_nlp_trace=res.mip_nlp_trace,
-    )
+    x_red, dual_found = res.x, res.constraint_duals is not None
+    # The solve's own result, less what is indexed by the reduced model's columns and
+    # rows. The rest (root and node statistics, bound source, trace) describes the run.
+    out = res
+    out.x = None
+    for by_index in (
+        "constraint_duals",
+        "bound_duals_lower",
+        "bound_duals_upper",
+        "pounce_qp_iterate",
+        "infeasibility_certificate",
+        "last_iterate",
+        "last_iterate_violation",
+        "pinned_bounds",
+    ):
+        setattr(out, by_index, None)
+    out.wall_time = time.perf_counter() - t0
+    out.solver_stats = stats
+    out.algorithm_route = route
     out._model = model
-    if res.x is None or res.objective is None:
+    if x_red is None or out.objective is None:
         return out
+    obj = float(out.objective)
 
     # Presolve can fix every column (the reduced model is then empty): lift the
     # empty point, so the chain alone determines the answer.
     flat_red = np.concatenate(
         [np.zeros(0)]
-        + [np.ravel(np.asarray(res.x[v.name], dtype=np.float64)) for v in reduced._variables]
+        + [np.ravel(np.asarray(x_red[v.name], dtype=np.float64)) for v in reduced._variables]
     )
     flat = np.asarray(chain.postsolve(flat_red.tolist()), dtype=np.float64)
     if flat.size != n_orig:
@@ -357,13 +388,20 @@ def try_solve(
     out.x = x
     check = verify_point(model, flat, with_objective=True)
     if not check.ok:
+        if deadline - time.perf_counter() > _RESOLVE_SHARE * float(args["time_limit"]):
+            # The lift scales the reduced solve's row errors, so a point within
+            # tolerance there can miss it here. With time left, solve the original.
+            logger.warning(
+                "%s: the lifted point fails the original model (%s); solving the original",
+                FLAG,
+                check.reason,
+            )
+            return None
         logger.error(
             "%s: the lifted point fails the original model (%s); withholding it",
             FLAG,
             check.reason,
         )
-        if deadline - time.perf_counter() > 0.0:
-            return None  # the original gets the time that is left
         _withhold_false_primal(
             out,
             "the point lifted from the presolved model is infeasible in the original "
@@ -372,7 +410,6 @@ def try_solve(
         stats["presolve_apply/lifted_point_refused"] = 1.0
         return out
     if check.objective is not None:
-        obj = float(res.objective)
         if abs(float(check.objective) - obj) > 1e-6 * max(1.0, abs(obj)):
             # The substitution is not exact on this model to this tolerance (an
             # ill-scaled row: coefficients near 1e14 in #1956's test), so the reduced
@@ -385,7 +422,28 @@ def try_solve(
                 obj,
             )
             return None
+    if dual_found:
+        _recover_duals(model, out, flat, deadline)
     return out
+
+
+def _recover_duals(model: "Model", out: "SolveResult", flat: np.ndarray, deadline: float) -> None:
+    """Fill the multipliers of the original rows and box: the reduced solve had some, for
+    rows the caller does not know. The integer-fixed NLP is solved again on the original
+    from the lifted point, as the MIP-NLP route does (#1059). Nothing else changes."""
+    from discopt.solver import _recover_nlp_duals_at_incumbent, _role2_horizon
+
+    left = max(0.0, deadline - time.perf_counter())
+    budget = _role2_horizon(min(5.0, left))
+    if left <= 0.0:
+        return
+    try:
+        cd, lo, up = _recover_nlp_duals_at_incumbent(model, flat, time_budget=budget)
+    except Exception as exc:  # noqa: BLE001 - reporting only, logged
+        logger.warning("%s: no duals for %r (%s)", FLAG, model.name, exc)
+        return
+    if cd is not None:
+        out.constraint_duals, out.bound_duals_lower, out.bound_duals_upper = cd, lo, up
 
 
 def _probe_value(lb: float, ub: float) -> float:

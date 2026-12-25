@@ -94,6 +94,7 @@ def _solve(monkeypatch, flag):
 
 
 @pytest.mark.requires_highs
+@pytest.mark.usefixtures("no_presolve_apply")
 def test_in_tree_fbbt_runs_on_the_spatial_loop(monkeypatch):
     """The regression: every node box was refused before the fix."""
     res_off = _solve(monkeypatch, "0")
@@ -127,6 +128,7 @@ def _nlpbb_model():
     return m
 
 
+@pytest.mark.usefixtures("no_presolve_apply")
 def test_in_tree_fbbt_runs_on_the_nlp_bb_loop(monkeypatch):
     """The NLP-BB node loop received the same reduced repr (4 -> 3 vars)."""
     kw = dict(nlp_bb=True, time_limit=60.0, max_nodes=200, deterministic=True)
