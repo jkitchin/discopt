@@ -1967,6 +1967,29 @@ pub fn impose_function_domains_counted(
     }
 }
 
+/// Sums with more terms than this add up the other terms of each with running sums. The
+/// one loop per term of shorter ones is kept for its exact digits; on the 46,000 terms of
+/// pedigree_ex1058's objective row it took 9 s a sweep.
+const LONG_SUM: usize = 512;
+
+/// For each term, the outward-rounded sums of the lower and of the upper ends of all the
+/// others.
+fn sums_of_others(terms: &[ExprId], node_bounds: &[Interval]) -> Vec<(f64, f64)> {
+    let n = terms.len();
+    let mut out = vec![(0.0, 0.0); n];
+    for i in (1..n).rev() {
+        let b = node_bounds[terms[i].0];
+        out[i - 1] = (add_down(out[i].0, b.lo), add_up(out[i].1, b.hi));
+    }
+    let (mut lo, mut hi) = (0.0, 0.0);
+    for (o, t) in out.iter_mut().zip(terms) {
+        *o = (add_down(o.0, lo), add_up(o.1, hi));
+        let b = node_bounds[t.0];
+        (lo, hi) = (add_down(lo, b.lo), add_up(hi, b.hi));
+    }
+    out
+}
+
 fn backward_propagate_with(
     arena: &ExprArena,
     id: ExprId,
@@ -2769,6 +2792,18 @@ fn backward_propagate_with(
         ExprNode::SumOver { terms } => {
             // For a sum t1 + t2 + ... + tn in [lo, hi],
             // each ti in [lo - sum_others_hi, hi - sum_others_lo].
+            if terms.len() > LONG_SUM {
+                for (t, (others_lo, others_hi)) in
+                    terms.iter().zip(sums_of_others(terms, node_bounds))
+                {
+                    let new = Interval::new(
+                        sub_down(tightened.lo, others_hi),
+                        sub_up(tightened.hi, others_lo),
+                    );
+                    backward_propagate_with(arena, *t, new, node_bounds, var_bounds, reduce_counts);
+                }
+                return;
+            }
             for (i, t) in terms.iter().enumerate() {
                 // Outward-rounded sums (#1504): the final subtraction is where a
                 // residual's terms cancel.
@@ -4531,6 +4566,28 @@ mod tests {
         assert!((bounds[0].hi - 10.0).abs() < 1e-10);
         assert!((bounds[1].lo - 0.0).abs() < 1e-10);
         assert!((bounds[1].hi - 10.0).abs() < 1e-10);
+    }
+
+    /// Running sums against a loop per term: valid, and as tight up to rounding.
+    #[test]
+    fn the_sums_of_the_other_terms_hold() {
+        let n = 700;
+        let end = |i: usize, k: usize| ((i * k) % 97) as f64 / 7.0 - 6.0;
+        let mut bounds: Vec<Interval> = (0..n)
+            .map(|i| Interval::new(end(i, 31), end(i, 31) + end(i, 17).abs()))
+            .collect();
+        bounds[5].lo = f64::NEG_INFINITY;
+        let terms: Vec<ExprId> = (0..n).map(ExprId).collect();
+        let sums = sums_of_others(&terms, &bounds);
+        for (i, &(lo, hi)) in sums.iter().enumerate() {
+            let others = (0..n).filter(|&j| j != i).map(|j| bounds[j]);
+            let (a, b) = others.fold((0.0, 0.0), |s, b| (s.0 + b.lo, s.1 + b.hi));
+            assert!(b <= hi + 1e-9 && hi - b < 1e-9, "{i}: {hi} against {b}");
+            assert!(
+                lo == a || (lo <= a + 1e-9 && a - lo < 1e-9),
+                "{i}: {lo} {a}"
+            );
+        }
     }
 
     #[test]

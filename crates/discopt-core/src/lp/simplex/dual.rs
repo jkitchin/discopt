@@ -3882,6 +3882,8 @@ impl<'a> PreparedDual<'a> {
         let mut exact_now = false;
         // Rows tolerated as noise since the last pivot.
         let mut noise_run = 0usize;
+        // How often each sliver column was flipped ([`sliver_candidates`]).
+        let mut sliver_flips: Vec<u8> = Vec::new();
         // [`super::primal::slack_upper_bounds`] of this LP, for those rows' rays.
         let mut noise_slack_ub: Option<Vec<f64>> = None;
         for pivots in 0..stall_cap {
@@ -4413,9 +4415,21 @@ impl<'a> PreparedDual<'a> {
                     if sliver_columns_enabled() {
                         let (wrong_side, slivers) =
                             sliver_candidates(n, &stat, l, u, &alpha_r, &dvec, to_lower, tol);
-                        if !wrong_side.is_empty() {
+                        sliver_flips.resize(n, 0);
+                        if wrong_side
+                            .iter()
+                            .any(|&j| sliver_flips[j] >= sliver_flip_limit())
+                        {
+                            // The flips and the pivots between them repeat: these
+                            // columns do not repair the row. It ends as one that no
+                            // column repairs.
+                            crate::profile::incr(crate::profile::Ctr::DualSliverCycles);
+                        } else if !wrong_side.is_empty() {
                             crate::profile::incr(crate::profile::Ctr::DualSliverFlips);
+                            #[cfg(test)]
+                            SLIVER_FLIPS_SEEN.with(|k| k.set(k.get() + 1));
                             for &j in &wrong_side {
+                                sliver_flips[j] = sliver_flips[j].saturating_add(1);
                                 stat[j] = if stat[j] == AT_LOWER {
                                     AT_UPPER
                                 } else {
@@ -4429,8 +4443,7 @@ impl<'a> PreparedDual<'a> {
                             rows.invalidate();
                             exact_now = false;
                             continue;
-                        }
-                        if !slivers.is_empty() {
+                        } else if !slivers.is_empty() {
                             crate::profile::incr(crate::profile::Ctr::DualSliverPivots);
                             cand = slivers;
                         }
@@ -5800,6 +5813,10 @@ fn build_candidates(
 thread_local! {
     /// Test override of [`sliver_columns_enabled`] (its environment read is once per process).
     static SLIVER_COLUMNS_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// The same for [`SLIVER_FLIPS`].
+    static SLIVER_FLIPS_TEST: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+    /// The sliver flips on this thread.
+    static SLIVER_FLIPS_SEEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// `DISCOPT_LP_DUAL_SLIVER_COLUMNS` (#2858): an empty dual ratio test looks at the
@@ -5820,6 +5837,19 @@ fn sliver_columns_enabled() -> bool {
     })
 }
 
+/// Flips of one sliver column per solve. Rows that disagree by 2e-8 over columns 1e-9 wide
+/// repeated six pivots and two flips until the stall cap, 80,000 iterations and seconds at
+/// a time, on a 317-row LP of clay0303hfsg's tree (#2610).
+const SLIVER_FLIPS: u8 = 10;
+
+fn sliver_flip_limit() -> u8 {
+    #[cfg(test)]
+    if let Some(limit) = SLIVER_FLIPS_TEST.with(|k| k.get()) {
+        return limit;
+    }
+    SLIVER_FLIPS
+}
+
 /// The columns [`build_candidates`] leaves out as fixed although their box is not a
 /// point (`0 < u - l <= tol`) and that could repair the leaving row: `(wrong_side,
 /// candidates)` (#2858).
@@ -5836,6 +5866,9 @@ fn sliver_columns_enabled() -> bool {
 /// losing dual feasibility. One with the wrong sign (`dual_feasible` does not look at
 /// these columns) belongs at its other bound, which also moves the row the right way, so
 /// it is flipped, not entered; that cannot repeat before a pivot changes its sign.
+///
+/// Pivots can change it back and forth, as the ordinary ratio test does not look at these
+/// columns: see [`SLIVER_FLIPS`].
 #[allow(clippy::too_many_arguments)]
 fn sliver_candidates(
     n: usize,
@@ -6066,6 +6099,75 @@ mod tests {
         }
         assert!((solve(-1.0, AT_LOWER).x[1] - 5e-10).abs() < 1e-15);
         SLIVER_COLUMNS_TEST.with(|k| k.set(None));
+    }
+
+    /// Rows and columns of an LP of clay0303hfsg's tree on which two sliver columns went
+    /// from one bound to the other until the pivot cap (#2610).
+    #[test]
+    fn slivers_that_flip_back_and_forth_are_given_up() {
+        #[rustfmt::skip]
+        let entries = [
+            (3, 0, -4.254275419809286), (4, 0, 10.116639770167868), (5, 0, -3.8833602298321264),
+            (3, 1, -7.132833250690476), (4, 1, 0.43327588422186825), (5, 1, -9.566724115778136),
+            (0, 2, 9643.5), (1, 2, 8943.5), (2, 2, 1.0), (3, 2, 8927.42606390575),
+            (4, 2, 9108.030895861606), (5, 2, 9108.030895861608),
+            (2, 3, 1.0), (6, 3, 3016.8795751114085), (7, 3, 3146.0376756863243),
+            (6, 4, 1.0), (7, 4, 1.0), (0, 5, 1.0), (4, 5, 1.0), (3, 6, 1.0), (5, 6, 1.0),
+            (1, 7, 1.0), (0, 8, 1.0), (1, 9, 1.0), (6, 10, -1.0), (7, 11, -1.0),
+        ];
+        let (m, n) = (8, 12);
+        let mut a = vec![0.0; m * n];
+        for (i, j, v) in entries {
+            a[i * n + j] = v;
+        }
+        let sp = SparseCols::from_dense(&a, m, n);
+        #[rustfmt::skip]
+        let l = [
+            48.51293127707324, 77.5275951474121, 1.0, 0.0, -4.198597025606442e-11,
+            -9667.85071985241, -8168.224048525851, -8964.31896211134, 0.0, 0.0,
+            3.019899474620796, 3.149186862593746,
+        ];
+        #[rustfmt::skip]
+        let u = [
+            51.5, 82.0818962111354, 1.0, 0.0, 6.380768480632784e-12,
+            -9643.499999999982, -8143.499999999984, -8943.499999999982, 24.350719852426558,
+            20.818962111355642, 3.01989947467231, 3.1491868626427686,
+        ];
+        #[rustfmt::skip]
+        let b = [
+            0.0, 0.0, 1.0, -8.936362426696155, -9.117148044201661, -9.117148044191707,
+            -3.0198994746640198, -3.149186862635866,
+        ];
+        let mut c = vec![0.0; n];
+        c[5] = -5.9213655274462455e-6;
+        c[9] = 1.3819049690983495e-5;
+        c[10] = 8.656883341489607e-6;
+        c[11] = 6.7005290891992455e-6;
+        #[rustfmt::skip]
+        let col_status = vec![
+            BASIC, BASIC, BASIC, BASIC, BASIC, AT_UPPER, BASIC, AT_UPPER, BASIC, BASIC,
+            AT_UPPER, AT_LOWER,
+        ];
+        let start = Basis {
+            col_status,
+            basic_vars: vec![1, 9, 0, 6, 2, 4, 8, 3],
+            dse: None,
+        };
+        let opts = SimplexOptions {
+            warm_stall_cap_override: Some(400),
+            ..SimplexOptions::default()
+        };
+        let _own = NoColdFallback::enter();
+        let flips = |limit: Option<u8>| {
+            SLIVER_FLIPS_TEST.with(|k| k.set(limit));
+            SLIVER_FLIPS_SEEN.with(|k| k.set(0));
+            solve_lp_warm_or_none(&sp, m, n, &c, &l, &u, &b, &start, &opts)
+                .expect("the start basis factorizes");
+            SLIVER_FLIPS_SEEN.with(|k| k.get())
+        };
+        let (free, capped) = (flips(Some(u8::MAX)), flips(None));
+        assert!(free > 100, "{free} flips: the LP no longer cycles");
+        assert!(capped <= 3 * SLIVER_FLIPS as usize, "{capped} flips");
     }
 
     /// The same row beyond the sliver's reach (`y >= 0.1`, at most `5e-4`) is infeasible,
