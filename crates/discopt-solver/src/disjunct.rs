@@ -462,9 +462,6 @@ fn write_multiple(
                         let far = (far + function(&ranges(&own))).min(most);
                         rooms.push((columns[j], far));
                     }
-                    if rooms.iter().all(|r| r.1 <= side) {
-                        continue; // each case of the group implies it
-                    }
                     let mut rhs = 0.0;
                     if let Some(p) = group.under {
                         // Nothing is chosen here where `p` is not.
@@ -633,8 +630,21 @@ mod tests {
     /// Rows on one variable: the bounds of each case times its binary.
     #[test]
     fn a_big_m_per_case_is_the_bound_of_the_case() {
-        let mut m = Model::new();
-        m.set_option("disjunctions", "multiple_big_m").unwrap();
+        let new = || {
+            let mut m = Model::new();
+            m.set_option("disjunctions", "multiple_big_m").unwrap();
+            m
+        };
+        // The row of the first case holds under the second too, and is needed all the same.
+        let mut m = new();
+        let x = m.add_var(VarType::Continuous, 0.0, 9.0).unwrap();
+        let y = m.add_var(VarType::Continuous, 0.0, 9.0).unwrap();
+        m.add_either(vec![vec![(0.0, x + y, 3.0)], vec![(0.0, x + y, 2.0)]])
+            .unwrap();
+        m.set_objective(ObjectiveSense::Maximize, x + y).unwrap();
+        assert!((m.solve().unwrap().objective.unwrap() - 3.0).abs() < 1e-6);
+
+        let mut m = new();
         let x = m.add_var(VarType::Continuous, 0.0, 100.0).unwrap();
         m.add_either(vec![vec![(1.0, x.into(), 2.0)], vec![(5.0, x.into(), 7.0)]])
             .unwrap();

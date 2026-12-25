@@ -355,7 +355,8 @@ fn a_big_m_per_case_agrees_with_every_choice() {
 #[test]
 fn combined_disjunctions_have_the_same_solutions() {
     let combined = std::cell::Cell::new(0);
-    let samples = (0..6).map(|k| Sample::new(700 + k, 2, 0, [0, 2, 4][k as usize % 3]));
+    let samples =
+        (0..6).map(|k| Sample::new(700 + k, 2, k as usize % 2, [0, 2, 4][k as usize % 3]));
     let solve = |m: &mut Model, all: &[Constr]| {
         let whole = m.combine_disjunctions(all, 100).unwrap();
         assert!(matches!(
