@@ -46236,8 +46236,12 @@ def _crate_class_of(model: Model, takes: Collection[str]) -> tuple[str, ...]:
 
     None for a model with rows that need a lowering, and none for a class that a cheap look
     at the model rules out: ``convex`` is for integer models, and ``spatial`` leaves a
-    geometric program, which is convex in the logarithms, to the route that solves it so.
+    geometric program, which is convex in the logarithms, to the route that solves it so,
+    and products of 0/1 variables to the exact MILP of
+    :mod:`discopt._relax.binary_multilinear_reform` (section 263 of the performance plan:
+    3 of 9 proved against 2).
     """
+    from discopt._relax.binary_multilinear_reform import has_binary_multilinear_work
     from discopt._relax.problem_classifier import ProblemClass, classify_problem
     from discopt.gp import classify_gp, implied_positive_gp
     from discopt.validation.feasibility import has_declared_logic
@@ -46251,8 +46255,13 @@ def _crate_class_of(model: Model, takes: Collection[str]) -> tuple[str, ...]:
     asked = []
     if "convex" in takes and not continuous:
         asked.append("convex")
-    if "spatial" in takes and not (
-        continuous and (classify_gp(model) is not None or implied_positive_gp(model) is not None)
+    if (
+        "spatial" in takes
+        and not has_binary_multilinear_work(model)
+        and not (
+            continuous
+            and (classify_gp(model) is not None or implied_positive_gp(model) is not None)
+        )
     ):
         asked.append("spatial")
     return tuple(asked)

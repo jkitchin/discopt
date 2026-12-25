@@ -242,6 +242,15 @@ def test_a_convex_model_keeps_its_routes(crate, monkeypatch):
     assert [c for c, _ in crate] == ["convex", "spatial"]
 
 
+def test_products_of_binaries_keep_their_route(crate):
+    m = Model("products")
+    b = m.binary("b", shape=(4,))
+    m.minimize(2 * b[0] * b[1] - 3 * b[1] * b[2] * b[3] - b[0])
+    m.subject_to(b[0] + b[1] >= 1)
+    r = m.solve(time_limit=30)
+    assert crate == [] and r.gap_certified and abs(r.objective + 3) < 1e-6
+
+
 def test_a_geometric_program_keeps_its_route(crate):
     m = Model("gp")
     x = m.continuous("x", lb=0.1, ub=10)

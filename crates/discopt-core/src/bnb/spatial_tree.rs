@@ -34,6 +34,7 @@ use crate::bnb::spatial_kernel::{
 use crate::bnb::spatial_propagate::{
     order_crossed_box, propagate_spec_fixpoint, propagate_spec_fixpoint_with_proofs, ProofRows,
 };
+use crate::bnb::spatial_solve::box_centre;
 use crate::bnb::uni_tangent_cuts::{collect_uni_atoms, UniAtom};
 use crate::lp::basis::Basis;
 use crate::lp::simplex::{LpStatus, SimplexOptions};
@@ -42,6 +43,9 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
+
+/// An end of a box beyond this is open.
+const LP_INF: f64 = 1e20;
 
 /// An open B&B node in the best-bound frontier: its box and the inherited lower
 /// bound `pb` (the parent's rigorous bound, a valid lower bound for this region).
@@ -2265,6 +2269,31 @@ fn solve_tree(
                         root_status = "bounded";
                     }
                     continue;
+                }
+            }
+            // The caller's search for a first point needs no LP: without this a model whose
+            // LPs are all unbounded never got one (MINLPLib hhfair, 763 nodes).
+            if config.hook_fractional_points
+                && incumbent.is_none()
+                && node_count.is_power_of_two()
+                && !crate::clock::over(deadline)
+            {
+                if let Some(h) = hook.as_mut() {
+                    n_primal_hook_calls += 1;
+                    // `LP_INF` stands for an open end in the kernel's boxes.
+                    let open = |v: &[f64]| -> Vec<f64> {
+                        let end = |&v: &f64| match v.abs() >= LP_INF {
+                            true => v.signum() * f64::INFINITY,
+                            false => v,
+                        };
+                        v[..spec.n_cols].iter().map(end).collect()
+                    };
+                    let found = h(&box_centre(&open(&lo), &open(&hi)), None);
+                    if let Some((v, xp)) = found.filter(|(v, _)| v.is_finite()) {
+                        incumbent = Some(v);
+                        incumbent_x = xp;
+                        n_primal_hook_improvements += 1;
+                    }
                 }
             }
             // #2773: every integer column fixed, so the integer split is spent and
@@ -6781,6 +6810,34 @@ mod gap_criterion_tests {
         assert_eq!(res_w.node_count, base.node_count);
         assert_eq!(res_w.incumbent, base.incumbent);
         assert_eq!(res_w.bound, base.bound);
+    }
+
+    /// Where every node LP is unbounded, the hook is still asked for a first point, at the
+    /// finite centre of the box.
+    #[test]
+    fn primal_hook_is_asked_where_the_lp_is_unbounded() {
+        let mut spec = xy_max_spec();
+        spec.global_lo.fill(-1e20);
+        spec.global_hi.fill(1e20);
+        spec.fixed_rows.clear();
+        let opts = SimplexOptions::default();
+        for asked in [false, true] {
+            let cfg = SpatialTreeConfig {
+                max_nodes: 2,
+                hook_fractional_points: asked,
+                ..SpatialTreeConfig::default()
+            };
+            let mut calls = 0usize;
+            let mut second = |x: &[f64], inc: Option<f64>| -> Option<(f64, Vec<f64>)> {
+                assert!(inc.is_none() && x.iter().all(|v| v.is_finite()), "{x:?}");
+                calls += 1;
+                (calls == 2).then(|| (-2.25, vec![1.5, 1.5, 2.25]))
+            };
+            let res = solve_spatial_tree_with_hook(&spec, &cfg, &opts, Some(&mut second));
+            assert_ne!(res.status, TreeStatus::Optimal);
+            assert_eq!(calls, if asked { 2 } else { 0 });
+            assert_eq!(res.incumbent, asked.then_some(-2.25));
+        }
     }
 
     /// #2092: the frontier memory budget ends the search like the node budget --
