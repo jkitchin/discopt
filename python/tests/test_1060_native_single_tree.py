@@ -95,7 +95,15 @@ def test_shot_profile_still_refuses_the_highs_master():
 # --------------------------------------------------------------------------
 
 
+@pytest.fixture
+def lazy_tree(monkeypatch):
+    """These models' nonlinear part fits the #2895 term block, and the route then goes
+    straight to plain MILP rounds. The tests using this are about the lazy tree."""
+    monkeypatch.setenv("DISCOPT_OA_SEPARABLE_EPIGRAPH", "0")
+
+
 @pytest.mark.smoke
+@pytest.mark.usefixtures("lazy_tree")
 def test_lp_nlp_bb_runs_on_the_native_backend():
     """The regression: this raised RuntimeError before #1060."""
     result = _build_convex_minlp().solve(
@@ -118,6 +126,7 @@ def test_lp_nlp_bb_runs_on_the_native_backend():
 
 
 @pytest.mark.smoke
+@pytest.mark.usefixtures("lazy_tree")
 def test_native_single_tree_agrees_with_multi_tree_oa_and_global_bb():
     single = _build_convex_minlp().solve(
         solver="mip-nlp", mip_nlp_method="lp_nlp_bb", milp_solver="simplex", time_limit=120
@@ -134,6 +143,7 @@ def test_native_single_tree_agrees_with_multi_tree_oa_and_global_bb():
 
 
 @pytest.mark.smoke
+@pytest.mark.usefixtures("lazy_tree")
 def test_auto_backend_reaches_the_native_single_tree():
     result = _build_convex_minlp(4).solve(
         solver="mip-nlp", mip_nlp_method="lp_nlp_bb", time_limit=120

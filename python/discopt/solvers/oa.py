@@ -7348,6 +7348,10 @@ _PLAIN_FINISH_GAP_SHARE = 0.5
 #: round that spends it and adds no row. A round only offers its points when it ends, and without
 #: an incumbent it has no cutoff, so an unbounded one can spend the whole solve.
 _PLAIN_FINISH_FIRST_POINT_NODES = 1000
+#: #2895: rounds in a row that may end at one integer assignment with neither the bound
+#: nor the incumbent moving. A row violated by a few 1e-6 there gets a new tangent every
+#: round that the MILP's own tolerance swallows; the lazy tree can exclude the assignment.
+_PLAIN_FINISH_REPEATS = 3
 #: #2895: share of the phase's time held back for the last round's fixed NLPs.
 _PLAIN_FINISH_NLP_RESERVE_SHARE = 0.03
 #: #2895: tangents per univariate term, evenly spaced over its argument's range, that the
@@ -7374,12 +7378,15 @@ _ROOT_LP_MIN_GAIN = 1e-3
 
 
 def _oa_root_lp_rounds_enabled() -> bool:
-    """``DISCOPT_OA_ROOT_LP_ROUNDS`` (#2895, ``=0`` opts out)."""
+    """``DISCOPT_OA_ROOT_LP_ROUNDS`` (#2895, default ON, ``=0`` opts out): gradient cuts at
+    the root LP's points before the tree. Panel: ``performance-plan.md`` section 229."""
     return os.environ.get("DISCOPT_OA_ROOT_LP_ROUNDS", "1").strip() not in ("", "0")
 
 
 def _oa_separable_epigraph_enabled() -> bool:
-    """``DISCOPT_OA_SEPARABLE_EPIGRAPH`` (#2895, ``=0`` opts out)."""
+    """``DISCOPT_OA_SEPARABLE_EPIGRAPH`` (#2895, default ON, ``=0`` opts out): one epigraph
+    column per term of a separable convex sum (``_relax/separable_epigraph.py``).
+    Panel: ``performance-plan.md`` section 229, certified 189 -> 209 of 280."""
     return os.environ.get("DISCOPT_OA_SEPARABLE_EPIGRAPH", "1").strip() not in ("", "0")
 
 
@@ -7480,6 +7487,8 @@ def _run_plain_finish(
     first_point = False
     # A round that ends on the clock still has points to offer to the fixed NLP.
     nlp_reserve = _PLAIN_FINISH_NLP_RESERVE_SHARE * max(deadline - time.perf_counter(), 0.0)
+    last_ints: Optional[np.ndarray] = None
+    repeats = 0
     while True:
         left = deadline - time.perf_counter()
         if left <= nlp_reserve:
@@ -7518,6 +7527,7 @@ def _run_plain_finish(
             status = SolveStatus.INFEASIBLE
             stats["exit"] = "infeasible"
             break
+        best_before = best
         if res.bound is not None and math.isfinite(res.bound):
             best = max(best, float(res.bound))
         pool = (res.solution_pool or [])[:-1]
@@ -7536,6 +7546,22 @@ def _run_plain_finish(
                 improved = incumbent_value() < value
         if checkin(best, nodes):
             stats["exit"] = "checkin"
+            break
+        ints = None
+        if res.status == SolveStatus.OPTIMAL and res.x is not None:
+            is_int = np.asarray(master.integrality) > 0
+            ints = np.round(np.asarray(res.x, dtype=np.float64).ravel()[is_int])
+        stuck = (
+            ints is not None
+            and last_ints is not None
+            and np.array_equal(ints, last_ints)
+            and best - best_before <= 1e-9 * max(1.0, abs(best))
+            and not improved
+        )
+        repeats = repeats + 1 if stuck else 0
+        last_ints = ints
+        if repeats >= _PLAIN_FINISH_REPEATS:
+            stats["exit"] = "repeated_assignment"
             break
         if seeking_point and res.status == SolveStatus.ITERATION_LIMIT and not added:
             # The next round would repeat this one. With no point at all, ask for the

@@ -630,6 +630,14 @@ _SLICE_CATEGORY = {(p, s): c for p, s, c in KNOWN_SLICES}
 
 # (module-relative path, source line, category). See the module docstring.
 KNOWN: tuple[tuple[str, str, str], ...] = (
+    # #2895: the convexity check in front of ``DISCOPT_PRESOLVE_APPLY=auto``, 5% of what is
+    # left. Out of time means "not proven convex" and the model is solved as written;
+    # under ``deterministic`` it has no deadline.
+    (
+        "modeling/_presolve_apply.py",
+        "deadline = time.perf_counter() + budget if np.isfinite(budget) else None",
+        "residual",
+    ),
     # #2895: the root LP rounds' share, 15% of what is left and at most 30 s. They stop on
     # their own when the LP stops rising; under ``deterministic`` they have no deadline.
     (
@@ -1569,8 +1577,11 @@ def test_residual_count_is_visible():
     # entry.
     # 34 -> 35: the #2432 phase as the #2470 phase's fallback (#2881), a share of what
     # is left after it. Off under ``deterministic``; see its KNOWN entry.
-    assert len(residual) == 36, (
-        f"the #912 residual inventory changed ({len(residual)} entries, expected 35). "
+    # 36 -> 37: the convexity check in front of ``DISCOPT_PRESOLVE_APPLY=auto`` (#2895).
+    # Recorded, not converted: the classifier has no work metric, it takes 0.3 to 1.9 s on
+    # the 45 MINLPLib models that reach it, and one cut short is a plain "no"; see KNOWN.
+    assert len(residual) == 37, (
+        f"the #912 residual inventory changed ({len(residual)} entries, expected 37). "
         "If you converted one, drop it from KNOWN and lower this number; if you added "
         "one, convert it instead. This count is a deliberate resting point, not a "
         "backlog — see the module docstring for the evidence and the condition that "

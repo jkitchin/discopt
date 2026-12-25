@@ -29606,8 +29606,10 @@ before it, on the same tree; at 40 s it certified in 17 s (1 run), while OFF was
 
 ## 228. #2895: convex and native-MILP rows SCIP proves (2026-12-24)
 
-Container: x86-64, 4 cores, one thread per solve, three jobs at a time, about 2x slower than the
-machine of the issue's table. Every point below was re-verified and every bound compared with
+Container: x86-64, 4 cores, three jobs at a time, about 2x slower than the
+machine of the issue's table. **Retracted (section 229):** this said "one thread per solve". That holds for the
+convex-route rows only. The native-MILP rows (`stockcycle`, `lop97icx`) ran with
+`DISCOPT_MILP_THREADS=auto`, up to 4 tree threads. Every point below was re-verified and every bound compared with
 `minlplib.solu`; no violation in any panel.
 
 **W1, node cut budget by need: falsified.** 27 rows at 60 s, base / cap 8000 / cap 8000 and 20
@@ -29671,6 +29673,82 @@ It now reads the row's nonzeros: `watercontamination0202` 73.9 -> 8.7 s, bit-ide
 (3,206 affine rows). `watercontamination0202` and `0303` still do not certify at 60 s; the rest of
 their set-up is spread over many passes.
 
-**Still open at 60 s here:** the 7- to 9-unit `fo`, `no7` and `o7` rows (SCIP's lead there is the tree),
+**Still open at 60 s here** (superseded by section 229)**:** the 7- to 9-unit `fo`, `no7` and `o7` rows (SCIP's lead there is the tree),
 `batchs151208m`, `batchs201210m`, `squfl025-040` (certifies in some runs), `netmod_dol1` (30 s only), `netmod_dol2`, `slay09m`, `slay10m`,
 `pedigree_ex485`, `pedigree_ex1058`, `lop97ic` and the two `watercontamination` rows.
+
+## 229. #2895, second pass: masters that carry the nonlinearity, and a smaller water network (2026-12-25)
+
+Same container. "1 thread" is `DISCOPT_MILP_THREADS=1`, three jobs at a time; "default" is `auto` (4 here), one
+solve at a time. Baseline: the branch at `48f63c1` (section 228).
+
+**What was built**
+
+- **One column per separable term** (`DISCOPT_OA_SEPARABLE_EPIGRAPH`). `sum f_k(affine_k)` in a convex row or the
+  objective gets `t_k >= f_k`, so a tangent cuts one term and not the sum. When the block carries every
+  nonlinear row, the tangents are laid out before the first node (equal-error grid, over the argument ranges the
+  LP allows) and the plain rounds of section 228 start at once, with no lazy tree before them. squfl
+  gets the same start from its perspective epigraph.
+- **Folding and focus.** A row with one term needs no column: the tangent is written over the row's own columns. On big-M
+  rows the grid covers only the part of the range where the row can be active with its binaries on.
+- **Root LP rounds** (`DISCOPT_OA_ROOT_LP_ROUNDS`) separate at the root LP before the tree.
+- **Thinned node separation** (`DISCOPT_HIGHS_NODE_SEPA_BACKOFF`). While a call closes under a quarter of the
+  node's gap on average, calls are skipped. On `fo7_ar25_1` a call closes 8% and costs half the node rate; on
+  `mik-250-20-75-*` it closes 65% and nothing is skipped. MIPLIB-38, 20 s, 1 thread, OFF/ON: 34 / 34
+  certified, 188 / 194 s, 152 checks clean.
+- **The plain rounds use `DISCOPT_MILP_THREADS`**, like any other MILP.
+- **`DISCOPT_PRESOLVE_APPLY=auto`** (new default): the substitution of section 154 runs on models with at least
+  1,000 columns that lose at least 38% of them and whose reduced model is proven convex. `watercontamination0202` goes from 106,711
+  columns to 1,021 in 1.2 s; SCIP's presolve does the same and that is how it solves the row in 5.9 s.
+- The exact safe bound (`ns_safe_bound_csc`) uses hardware FMA where the CPU has it: bit-identical, a few percent.
+
+**Panel**, 278 convex-route MINLPLib models and the two water networks, 30 s, 1 thread, one repeat:
+
+| | baseline | new |
+|---|---|---|
+| certified | 189 | 209 (21 gained, 1 lost) |
+| wall on the 188 both certify | 1447.7 s | 998.6 s (geomean 0.73) |
+| open rows, gap better / same / worse | | 66 / 12 / 14 |
+
+3,717 records of all runs of this work were compared with `minlplib.solu` using each model's real sense:
+0 false bounds in 7,273 checks. 18 points beat the listed optimum by up to 0.0003: uncertified
+points of `p_ball_20b/30b_5p_2d_m`, within the NLP tolerance, in baseline arms too. (The quick table script guesses the
+sense and flagged `rsyn0810m04m`, a max model, by mistake.)
+
+- Lost: `cvxnonsep_nsig30`, which takes 29.8 to 30.1 s in either arm.
+- Slower: `du-opt5` 4 -> 14 s (four rounds instead of one tree); `du-opt` 20 -> 11 s.
+- `fo9_ar4_1` and `fo9_ar5_1` end the 1-thread run without a point (baseline: 37.9 and 46.0 against an optimum of
+  23.46). At the default they get one in 2 of 2 runs.
+- `squfl020-150` has a better bound and a worse point.
+
+**Issue rows, 60 s, default threads.** Certified: `fo7_2`, `fo7_ar25_1`, `fo7_ar2_1`, `fo7_ar3_1`, `fo7_ar4_1`,
+`no7_ar2_1`, `squfl025-040`, `batchs151208m`, `slay09h`, `slay10m`, `netmod_dol1`, `netmod_dol2`, `stockcycle`,
+`lop97icx`, `pedigree_ex485`, `pedigree_ex485_2` and both water networks. `fo7_ar5_1` and
+`batchs201210m` certify at 30 s on 1 thread. Open: `fo7` (20.7298 / 20.7191), `no7_ar25_1` (107.815 / 107.748),
+`squfl040-080` (263.899 / 263.833), `pedigree_ex1058` (no point), `p_ball_20b/30b_5p_3d_m` (bound 0, SP-9).
+SCIP on the same machine at 60 s certifies `no7_ar25_1` (37 s) and the two `p_ball` rows (25 and 28 s). It does not certify
+`fo7`, `squfl040-080`, `pedigree_ex485` or `pedigree_ex1058`. On 1 thread most of the layout rows need more
+than 60 s here: one tree fits, and a second is needed because the first bound is about 0.1% loose.
+
+**Presolve selection.** All 45 of 1,024 models of the size and reduction above, 30 s, 1 thread, `=0` / `=1`:
+7 gained (both water networks; `gastrans135`, `gastrans582_mild11`, `rsyn0830m02hfsg`, `rsyn0840m02hfsg`,
+`syn40m04hfsg`), 1 lost (`gastrans582_cold13`, noise: 1 of 3 with `=0` on repeat). `gastrans135` then certified in 6 of 6
+runs at 40 s with `=0` and 3 of 6 with `=1`. Those models are nonconvex and the heuristics see another problem, so `auto`
+asks for a convexity proof. That leaves three: the two water networks and `procurement1large`, open in both
+arms (2858.8 / 2864.8). The three `hfsg` gains are given up: those models are not proven convex.
+
+**A dead end the rounds had** (found by `test_1561`, after the panel): an integer assignment that breaks a row by a few 1e-6.
+Each round adds a tangent the MILP's tolerance swallows and finds it again: 268 rounds, 30 s, no point, on a
+model of three columns. After three optimal rounds in a row at one assignment with neither the bound nor the incumbent
+moving, the rounds now hand back to the lazy tree, which certifies that model in under a second.
+
+**Falsified or neutral, nothing kept**
+
+- *Tangent ranges from the objective cutoff.* With the optimum as cutoff, the terms' ranges shrink to 0.2 to 0.5 on `slay`
+  and not at all on the layout rows. Built, with a grid that follows the incumbent; 23 models, 45 s, 3
+  repeats: 1.18x slower (`slay07m`, `slay07h`, `slay09m` about 2x). Without the early stop of the first round: slower on 8 of 11.
+  Finer grids (32, 64) are worse again.
+- *Folded grid of 12, 20 or 32 tangents* instead of 8: 2 / 2 / 1 certified against 2, on six layout models.
+- *Tangents as dynamic rows.* Not built: about 330 of the 444 rows of a layout master are the model's own big-M rows, so at
+  most 1.1x, in soundness-critical code.
+- Node separation off altogether, 1,000-node scouting rounds, wider midpoints on squfl, heuristics-first off, another allocator.

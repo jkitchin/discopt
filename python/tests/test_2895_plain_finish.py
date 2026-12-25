@@ -282,3 +282,85 @@ def test_rounding_size_entry_costs_an_unmarked_row_the_bound_and_a_marked_one_no
     assert marked.bound == pytest.approx(-31.0) and marked.bound <= -31.0 + 1e-9
     with pytest.raises(ValueError, match="relaxable_ub_rows"):
         milp_simplex.solve_milp(**kw, relaxable_ub_rows=np.array([True]))
+
+
+def _block_model() -> Model:
+    """Separable and convex, so the route starts with plain rounds."""
+    m = Model("block")
+    x = m.continuous("x", shape=(3,), lb=0.0, ub=6.0)
+    y = m.binary("y", shape=(3,))
+    for i in range(3):
+        m.subject_to(x[i] <= 6.0 * y[i])
+    m.subject_to(x[0] + x[1] + x[2] >= 5.0)
+    m.minimize(
+        sum((x[i] - 0.7 * (i + 1)) ** 2 for i in range(3)) + 0.3 * sum(y[i] for i in range(3))
+    )
+    return m
+
+
+def _eps_model() -> Model:
+    """``v = (4, 4)`` breaks the row by 8e-6, more than the feasibility tolerance and less
+    than a tangent there can enforce through the MILP's."""
+    m = Model("eps")
+    v = m.integer("v", shape=(2,), lb=0, ub=4)
+    s = m.continuous("s", lb=0.0, ub=1e6)
+    m.subject_to(v[0] + v[1] >= 2)
+    m.subject_to(v[0] ** 2 + v[1] ** 2 + s <= 32.0 - 8e-6)
+    m.minimize(-(v[0] + v[1]) - s / 30000.0)
+    return m
+
+
+def test_direct_rounds_obey_a_termination_hook():
+    """No lazy tree runs first here, so the check-in between rounds is the only place the
+    caller's hook is asked."""
+    seen: list[dict] = []
+    res = oa.solve_lp_nlp_bb(
+        _eps_model(),
+        time_limit=60.0,
+        gap_tolerance=1e-4,
+        milp_solver="simplex",
+        termination_hook=lambda ctx: not seen.append(dict(ctx)),
+    )
+    finish = res.mip_nlp_trace["summary"]["callback_stats"]["plain_finish"]
+    assert len(seen) == 1 and seen[0]["event"] == "termination"
+    assert finish["first_tree_nodes"] == 0 and finish["rounds"] == 1
+    assert not res.gap_certified
+
+
+def test_direct_rounds_claim_nothing_from_a_withdrawn_bound(monkeypatch):
+    """A round whose engine withdrew its bound, and a tree after it that does the same."""
+    real_plain, real_lazy = milp_simplex.solve_milp, milp_simplex.solve_milp_with_lazy_cuts
+    calls = {"plain": 0, "lazy": 0}
+
+    def plain(*args, **kwargs):
+        calls["plain"] += 1
+        res = real_plain(*args, **kwargs)
+        res.bound = None
+        return res
+
+    def lazy(*args, **kwargs):
+        calls["lazy"] += 1
+        res = real_lazy(*args, **kwargs)
+        stats = dict(res.callback_stats or {})
+        stats["final_tree_bound"] = -math.inf
+        res.callback_stats, res.bound = stats, -math.inf
+        return res
+
+    monkeypatch.setattr(milp_simplex, "solve_milp", plain)
+    monkeypatch.setattr(milp_simplex, "solve_milp_with_lazy_cuts", lazy)
+    res = oa.solve_lp_nlp_bb(
+        _block_model(), time_limit=60.0, gap_tolerance=1e-4, milp_solver="simplex"
+    )
+    assert calls["plain"] > 0
+    assert not res.gap_certified
+    assert res.bound is None or res.bound == -math.inf
+
+
+def test_rounds_leave_an_assignment_their_tangents_cannot_exclude():
+    """Every round found ``v = (4, 4)`` again, with a new tangent the MILP's tolerance
+    swallowed, until the clock ran out with no point."""
+    res, finish = _solve(_eps_model())
+    assert finish["exit"] == "repeated_assignment" and finish["resumed_tree"]
+    assert finish["rounds"] <= 1 + oa._PLAIN_FINISH_REPEATS
+    assert res.gap_certified
+    assert res.objective == pytest.approx(-7.0 - (7.0 - 8e-6) / 30000.0, abs=1e-5)

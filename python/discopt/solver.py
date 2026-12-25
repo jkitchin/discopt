@@ -50273,7 +50273,8 @@ def _milp_run1_continue_enabled() -> bool:
 
 
 def _milp_tree_threads() -> int:
-    """``DISCOPT_MILP_THREADS`` (#2868): threads of the Rust MILP engine's tree search.
+    """``DISCOPT_MILP_THREADS`` (#2868): threads of the Rust MILP engine's tree search,
+    for pure MILPs and for the convex MINLP route's plain rounds (#2895).
 
     ``auto`` (the default) is one per CPU this process may use, at most four; an integer
     is that many; ``1`` opts out and searches serially. The tree is the same on every run

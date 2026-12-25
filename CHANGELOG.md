@@ -33,6 +33,15 @@ The release procedure that produces these entries is documented in
   60 s it proves 4 optimal instead of 2 and ends with a smaller gap on 19 (larger on 7). At
   short limits the bound of a model that stays open can be looser.
   `DISCOPT_LP_NLP_BB_PLAIN_FINISH=0` turns it off.
+- **Convex mixed-integer models with separable nonlinear terms are solved faster (#2895).** Each term
+  gets its own tangents before the search starts. On 280 MINLPLib models at 30 s with one thread,
+  209 are proved optimal instead of 189 and the ones solved before take 27% less time. The MILP
+  solves of this route now use `DISCOPT_MILP_THREADS` too (up to four threads by default).
+  `DISCOPT_OA_SEPARABLE_EPIGRAPH=0`, `DISCOPT_OA_ROOT_LP_ROUNDS=0` and
+  `DISCOPT_HIGHS_NODE_SEPA_BACKOFF=0` turn the parts off.
+- **Large convex models that are mostly linear definitions are reduced before the solve (#2895).**
+  `watercontamination0202` goes from 106,711 variables to 1,021 and is proved optimal in about 20 s.
+  `DISCOPT_PRESOLVE_APPLY=0` turns it off; `=1` still applies it to every model it can shrink by 10%.
 - **Products of integer variables that appear several times share one column (#2895).** The linear
   relaxation is tighter: `lop97icx` is proved optimal in 31 s, where it was open at 60 s.
   `DISCOPT_INTEGER_PRODUCT_SHARED=0` turns it off.
