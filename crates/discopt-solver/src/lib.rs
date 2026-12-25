@@ -34,6 +34,7 @@ mod logic_oa;
 mod lots;
 mod model;
 mod nl;
+mod outer;
 mod poly;
 mod pounce_local;
 mod products;
@@ -50,6 +51,7 @@ mod tasks;
 pub struct Readme;
 
 pub use direct::DirectOptions;
+pub use discopt_core::bnb::outer_approx::{OaCuts, OaOptions, OaStep};
 pub use discopt_core::bnb::spatial_build::{BuildRefusal, RefusalKind};
 pub use discopt_core::bnb::spatial_solve::{Log, Solution, SolveMethod, SolveOptions, SolveStatus};
 pub use discopt_core::expr::{ObjectiveSense, VarType};
@@ -65,7 +67,9 @@ pub use tasks::{InfeasibleSubsystem, Moved, Multipliers, Sensitivity};
 use crate::eliminate::Shrunk;
 use crate::logic::Lowered;
 use crate::rewrite::Rewritten;
-use discopt_core::bnb::convex_solve::{is_convex, prove_convex, solve_convex, ProvenConvex};
+use discopt_core::bnb::convex_solve::{
+    is_convex, is_empty, prove_convex, solve_convex, ProvenConvex,
+};
 use discopt_core::bnb::in_tree_presolve::one_per_scalar;
 use discopt_core::bnb::point_check::{CheckedPoint, PointCheck};
 use discopt_core::bnb::spatial_solve::{check_nesting, first_point, solve_spatial_with};
@@ -129,6 +133,17 @@ pub fn solve_if_convex(
     opts: &SolveOptions,
     prove_time: Option<Duration>,
 ) -> Result<Option<Solution>, BuildRefusal> {
+    convex_only(model, opts, prove_time, None)
+}
+
+/// [`solve_if_convex`], or with `how` outer approximation, which takes the models with
+/// another exact method too.
+fn convex_only(
+    model: &ModelRepr,
+    opts: &SolveOptions,
+    prove_time: Option<Duration>,
+    how: Option<&OaOptions>,
+) -> Result<Option<Solution>, BuildRefusal> {
     let started = Instant::now();
     let expanded = one_per_scalar(model).transpose().map_err(|detail| {
         let kind = RefusalKind::Array;
@@ -147,7 +162,7 @@ pub fn solve_if_convex(
         (a, b) => a.or(b),
     };
     let watching = clock::watch(opts.interrupt.clone());
-    let answer = if_convex(model, opts, prove_by, deadline);
+    let answer = if_convex(model, opts, prove_by, deadline, how);
     let interrupted = clock::raised();
     drop(watching);
     let mut answer = match answer {
@@ -174,6 +189,7 @@ fn if_convex(
     opts: &SolveOptions,
     prove_by: Option<Instant>,
     deadline: Option<Instant>,
+    how: Option<&OaOptions>,
 ) -> Result<Option<Solution>, BuildRefusal> {
     let solve = |proven: ProvenConvex, model| -> Result<Solution, BuildRefusal> {
         let refusal = |kind| move |detail| BuildRefusal { kind, detail };
@@ -181,13 +197,25 @@ fn if_convex(
             .map_err(refusal(RefusalKind::Function))?
             .with_options(&opts.local_options)
             .map_err(refusal(RefusalKind::Option))?;
-        proven.solve(opts, Some(&mut local), deadline)
+        match how {
+            Some(how) => proven.outer_approximation(how, opts, Some(&mut local), deadline),
+            None => proven.solve(opts, Some(&mut local), deadline),
+        }
     };
     if let Some(proven) = prove_convex(model, prove_by)? {
-        if products::linearized(model, prove_by).is_some() {
+        if how.is_none() && products::linearized(model, prove_by).is_some() {
             return Ok(None);
         }
         return solve(proven, model).map(Some);
+    }
+    if how.is_some() && is_empty(model, prove_by) {
+        let mut answer = unstarted(model, opts);
+        answer.method = SolveMethod::Convex;
+        answer.status = match answer.x {
+            None => SolveStatus::Infeasible,
+            Some(_) => SolveStatus::Unresolved,
+        };
+        return Ok(Some(answer));
     }
     let Some(other) = Rewritten::of(model, prove_by) else {
         return Ok(None);

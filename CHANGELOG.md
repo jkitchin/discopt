@@ -51,6 +51,9 @@ The release procedure that produces these entries is documented in
     for blocks that are not convex. `solve_dantzig_wolfe` prices blocks that are the same once, splits on what
     they do together, adds subset-row cuts, and uses dynamic programs for lot sizing and
     knapsacks.
+    for blocks that are not convex.
+  - *Outer approximation over several trees.* `solve_outer_approximation` solves a model proven convex by MILPs and NLPs in turn,
+    with cutting planes, supporting hyperplanes, a regularised step or a feasibility pump by choice.
   - *Functions known by values only.* `solve_direct`, and `solve_surrogate` for expensive ones. Neither
     claims a bound.
   - *Disjunctions without big-M.* `solve_cases` branches on the cases, each node with the rows of the chosen ones only, so no row

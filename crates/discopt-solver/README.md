@@ -39,8 +39,9 @@ assert_eq!(s.value(n)?, 3.0); // with x = 5/3
   with a side or a bound (`sensitivity`), the best few solutions (`solve_pool`), a local solve that
   claims nothing (`solve_local`), and a smallest set of constraints that has no solution
   (`infeasible_subsystem`).
-- Benders, Dantzig-Wolfe and Lagrangian decomposition with valid bounds, and two searches
-  for functions known by values only (`solve_direct`, `solve_surrogate`).
+- Benders, Dantzig-Wolfe and Lagrangian decomposition with valid bounds, outer approximation
+  over several trees for convex models (`solve_outer_approximation`), and two searches for
+  functions known by values only (`solve_direct`, `solve_surrogate`).
 - MPS, CPLEX-LP and `.nl` files as a model to edit (`ModelFile`), and `.nl` files solved
   as they are (`solve_nl`), with complementarity constraints and SOS sets.
 

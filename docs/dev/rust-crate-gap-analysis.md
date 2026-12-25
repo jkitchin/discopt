@@ -29,7 +29,7 @@ ones. The gap is what Python does around them, in five groups:
 No proved value was off its reference (107 comparisons). Six models are proved by Python alone, and the crate refuses all six: five for an open box
 (ex4_1_5, ex7_3_1, ex8_5_3, haverly, launch) and one for a wide product (nvs09). The crate alone proves st_e36. Of the 11 models with a point from Python alone, ten are refusals
 and one is hda. So on this set the crate loses nothing on a model that it accepts, hda's point aside. On the 50 that both prove the median time is 0.03 s
-against 0.40 s; Python's includes no import. With the refusals gone the crate proves 56 of the 74 at 5 s, and each of the 51 from before. The set is small and mostly easy, and the full MINLPLib comes with the first step of section 9, item 8.
+against 0.40 s; Python's includes no import. With the refusals gone the crate proves 56 of the 74 at 5 s, and each of the 51 from before. The set is small and mostly easy, and the full MINLPLib comes with section 9.
 
 ## 1. Closed while writing this
 
@@ -115,7 +115,7 @@ at 30 s. A point also feeds the sublevel box and the cutoff of section 3.
 | Blocks and graphs (`decomposition/graph`, `ir`) | `blocks.rs` finds the blocks once the coupling rows or first variables are named, from the terms of the model. `ir` holds Python's records of a master, its blocks and why a bound is valid; the Rust methods build their own and return an outcome, so a caller gains nothing. Missing: a search for the coupling rows (`graph/separator.py`, `dantzig_wolfe/detect.py`, the advisor), which would help with a model from a file, and the `.dec` format; the caller names the rows |
 | DIRECT | `Model::solve_direct` |
 | The surrogate search | `Model::solve_surrogate` |
-| Multi-tree outer approximation | none yet; opt-in in Python, and kept there until the crate has them |
+| Multi-tree outer approximation | `Model::solve_outer_approximation`, for models proven convex: outer approximation, extended cutting planes, extended supporting hyperplanes, a regularised step (L1, L2, largest distance, slope of the Lagrangian, that slope with squared distances), a feasibility pump, several points a round, and masters solved to a gap. The steps with the Hessian of the Lagrangian (`hess_lag`, `hess_only_lag`) are not there: they need a quadratic MILP each round. Python's heuristic handling of nonconvex models (slacks, relaxed equalities, exclusions without a proof) claims nothing and has the spatial search in its place |
 | AMP | not to be ported for now: it stays in Python (plan of 2026-12-23 in #2610) |
 
 Disjunctive programming: every method of `gdp/` has its counterpart. None of them was timed yet; each is tested against a solve per way to choose the cases.
@@ -153,10 +153,9 @@ an edited model solved again from its working copy, a WASI build, and less overh
 ## 9. Order
 
 Done in the PR that added this file: the refused models, OBBT with a cutoff, the heuristics, hull rows, Boolean polynomials, binary products as a MILP, the
-algebraic rewrites, the rules of the linear route, and the API of section 6. Open, by expected effect for its cost:
+algebraic rewrites, the rules of the linear route, and the API of section 6 with multi-tree outer approximation. Open, by expected effect for its cost:
 
-1. Multi-tree outer approximation.
-2. `Model.solve()` on the crate, class by class, with a full MINLPLib panel each time. `solver="rust"` is there for it. On 193 models
+1. `Model.solve()` on the crate, class by class, with a full MINLPLib panel each time. `solver="rust"` is there for it. On 193 models
    (§261) it proves 87 against 88; the convex class (25 against 21 of 44) is the first candidate. No method that only
    Python has is given up (owner, 2026-12-25): the Python of a class goes only when its switch has held for a release and the crate has every method the
    class uses there, measured at least as good.

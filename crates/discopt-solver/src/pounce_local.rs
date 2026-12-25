@@ -222,6 +222,12 @@ impl LocalSolver for PounceLocal {
     fn iterations(&self) -> usize {
         self.iterations.get()
     }
+
+    fn reduced_costs(&mut self) -> Option<Vec<f64>> {
+        let last = self.last.take()?;
+        let both = last.lower[..self.n_vars].iter().zip(&last.upper);
+        Some(both.map(|(l, u)| l - u).collect())
+    }
 }
 
 /// The solution of the last run that converged, and its multipliers.
