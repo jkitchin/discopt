@@ -44,15 +44,17 @@ fn known_optima_twice_in_one_process() {
         (quick, s)
     };
     let first = models.map(solved);
+    let mut compared = 0;
     for (model, first) in models.into_iter().zip(first) {
-        let (mut a, mut b) = (first, solved(model));
-        for _ in 0..3 {
-            if !a.0 {
-                a = solved(model);
-            } else if !b.0 {
-                b = solved(model);
+        let again = |mut one: (bool, Solution)| {
+            for _ in 0..3 {
+                if !one.0 {
+                    one = solved(model);
+                }
             }
-        }
+            one
+        };
+        let (a, b) = (again(first), again(solved(model)));
         if a.0 && b.0 {
             let (a, b) = (a.1, b.1);
             assert_eq!(
@@ -61,8 +63,10 @@ fn known_optima_twice_in_one_process() {
                 "{}",
                 model.0
             );
+            compared += 1;
         }
     }
+    assert!(compared > 0, "no model was solved twice in under a second");
 }
 
 /// More threads than the platform has are not an error.

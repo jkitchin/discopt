@@ -214,6 +214,7 @@ pub struct SolveOptions {
     /// `time_limit` ends one of several tries and is not the caller's, who gave none: the
     /// spatial search then does not weigh its work against the time left. nvs13 had 15 or
     /// 17 nodes by how fast the machine was that moment.
+    /// With a limit of the caller's it does, so its nodes can depend on the machine.
     pub trial: bool,
 }
 
