@@ -7137,10 +7137,14 @@ def _counts_solve_depth(fn):
 
     @_functools.wraps(fn)
     def wrapper(self, *args, **kwargs):
+        from discopt._lagrangian_certificate import RELAXATION_JUDGED
+
         token = _SOLVE_DEPTH.set(_SOLVE_DEPTH.get() + 1)
+        judged = RELAXATION_JUDGED.set(RELAXATION_JUDGED.get())
         try:
             return fn(self, *args, **kwargs)
         finally:
+            RELAXATION_JUDGED.reset(judged)
             _SOLVE_DEPTH.reset(token)
 
     return wrapper
@@ -11856,6 +11860,44 @@ class Model:
 
         _ubm_snapshot = _ubm_use_counts(self)
 
+        # ``DISCOPT_LAGRANGIAN_CONVEX``: the Shor relaxation of an all-quadratic model.
+        # It settles the model in about the time of a local solve or not at all, so it
+        # goes before the heuristics-first phase, which may take 70% of the limit, and
+        # before the reduction: an infeasibility proof is then about this model, and the
+        # conic solve was several times slower on the reduced one (``powerflow0118r``,
+        # performance-plan §240). Its result is published by the convex kernel's early
+        # return below.
+        from discopt._lagrangian_certificate import lagrangian_convex_enabled
+
+        _relaxation_res = None
+        if (
+            lagrangian_convex_enabled()
+            and _SOLVE_DEPTH.get() == 1
+            and not stream
+            and lazy_constraints is None
+            and incumbent_callback is None
+            and node_callback is None
+            and cut_callback is None
+            and solver is None
+            and not skip_convex_check
+            and not (llm or sensitivity or validate)
+            and not (debug or kwargs.get("decomposition") or kwargs.get("lp_spatial"))
+        ):
+            from discopt._lagrangian_certificate import solve_by_relaxation
+            from discopt.solver import _resolve_pounce_options, _validate_solve_budgets
+
+            _validate_solve_budgets(gap_tolerance, time_limit)
+            _relaxation_res = solve_by_relaxation(
+                self,
+                float(time_limit),
+                _resolve_pounce_options(kwargs.get("ipopt_options"), kwargs.get("pounce_options")),
+                _t_solve0,
+                kwargs.get("nlp_solver", "pounce"),
+                gap_tolerance=gap_tolerance,
+                abs_gap_tolerance=abs_gap_tolerance,
+                deterministic=bool(deterministic),
+            )
+
         # ``DISCOPT_PRESOLVE_APPLY`` (default ON, ``=0`` opts out): solve the model
         # the Rust presolve's substitution pass reduces it to, and lift the point back
         # (``_presolve_apply``). Only the caller's own top-level solve, with nothing
@@ -11864,7 +11906,8 @@ class Model:
         from discopt.modeling import _presolve_apply
 
         if (
-            _presolve_apply.apply_enabled()
+            _relaxation_res is None
+            and _presolve_apply.apply_enabled()
             and _SOLVE_DEPTH.get() == 1
             and not stream
             and lazy_constraints is None
@@ -11909,7 +11952,8 @@ class Model:
         from discopt.modeling import _recentre
 
         if (
-            _recentre.recentre_enabled()
+            _relaxation_res is None
+            and _recentre.recentre_enabled()
             # Only the caller's own top-level solve. A sub-solve the solver runs on
             # a tightened model of its own (RENS, a relaxation probe...) is a nested
             # ``Model.solve``; recentring those broke bound neutrality on unshifted
@@ -13003,7 +13047,7 @@ class Model:
                     # of every other candidate (predictor, free seed, pump seed, and
                     # the ORACLE-seed ceiling that kills the #764 port outright).
                     _ck_reserve = convex_kernel_reserve_seconds(float(time_limit))
-                    _ck_res = try_convex_solve(
+                    _ck_res = _relaxation_res or try_convex_solve(
                         self,
                         time_limit=max(0.0, float(time_limit) - _ck_reserve),
                         gap_tolerance=gap_tolerance,

@@ -253,6 +253,84 @@ def analyze(
         return None
 
 
+def at_most_quadratic(model: Model) -> bool:
+    """Whether the objective and every row are plainly polynomials of degree two or less."""
+    from discopt._relax.quadratic_form import polynomial_degree_bound
+
+    from .rules import _recursion_headroom_need, _run_with_deep_recursion
+
+    if model._objective is None or not all(isinstance(c, Constraint) for c in model._constraints):
+        return False
+    bodies = [model._objective.expression, *(c.body for c in model._constraints)]
+
+    def walk() -> bool:
+        degrees = (polynomial_degree_bound(b) for b in bodies)
+        return all(d is not None and d <= 2 for d in degrees)
+
+    return bool(_run_with_deep_recursion(walk, depth_need=_recursion_headroom_need(model)))
+
+
+def analyze_quadratic(
+    model: Model, row_sizes: list[int], *, deadline: Optional[float] = None
+) -> Optional[LagrangianStructure]:
+    """The structure of a nonconvex ``model`` that is at most quadratic throughout, or ``None``.
+
+    ``row_sizes`` as in :func:`analyze`. No curvature is proved: every row that is not affine
+    is left to :func:`fold_charge`, which covers all of them here. ``None`` also when a
+    product in an equality joins a variable that is squared nowhere, or at ``deadline`` (a
+    ``time.perf_counter()`` instant).
+    """
+    from discopt._relax.tangent_rounding import is_affine_expression
+
+    from .rules import _recursion_headroom_need, _run_with_deep_recursion
+
+    if model._objective is None or not all(isinstance(c, Constraint) for c in model._constraints):
+        return None
+    if len(row_sizes) != len(model._constraints):
+        raise ValueError(f"{len(row_sizes)} row sizes for {len(model._constraints)} constraints")
+
+    def walk() -> Optional[LagrangianStructure]:
+        assert model._objective is not None
+        sign = 1.0 if model._objective.sense == ObjectiveSense.MINIMIZE else -1.0
+        objective, nonconvex = None, False
+        if not is_affine_expression(model._objective.expression):
+            objective = _quadratic_part(model._objective.expression, model, sign)
+            if objective is None:
+                return None
+            nonconvex = not _looks_psd(objective.Q)
+        quads: dict[int, QuadraticPart] = {}
+        equalities = []
+        row = 0
+        for c, size in zip(model._constraints, row_sizes):
+            if deadline is not None and time.perf_counter() > deadline:
+                return None
+            if not is_affine_expression(c.body):
+                part = _quadratic_part(c.body, model, 1.0) if size == 1 else None
+                if part is None:
+                    return None
+                quads[row] = part
+                if c.sense == "==":
+                    equalities.append(row)
+                    nonconvex = True
+                nonconvex = nonconvex or not _looks_psd(part.Q if c.sense == "<=" else -part.Q)
+            row += size
+        if not nonconvex:
+            return None
+        codes = np.zeros(row, dtype=np.int8)
+        codes[list(quads)] = UNKNOWN
+        structure = LagrangianStructure(
+            AFFINE if objective is None else UNKNOWN, codes, objective, quads
+        )
+        return structure if _squares_cover_products(structure, equalities) else None
+
+    return _run_with_deep_recursion(walk, depth_need=_recursion_headroom_need(model))
+
+
+def _looks_psd(Q: np.ndarray) -> bool:  # noqa: N803
+    """Whether ``Q`` is positive semidefinite to rounding. Steers a route, proves nothing."""
+    return bool(np.linalg.eigvalsh(Q)[0] >= -1e-9 * float(np.max(np.abs(Q), initial=0.0)))
+
+
 def _squares_cover_products(structure: LagrangianStructure, rows: list[int]) -> bool:
     """Whether every product in ``rows`` joins two variables that are squared somewhere."""
     parts = list(structure.row_quads.values())

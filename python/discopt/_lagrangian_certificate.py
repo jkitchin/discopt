@@ -8,18 +8,27 @@ Here: one local NLP on the model as posed, then the rigorous tangent bound of th
 NLP certificate, taken on a Lagrangian that is convex at the multipliers found. A gap it
 closes is reported optimal. Anything else returns ``None`` and the spatial search runs as
 if this had not been tried.
+
+On a model that is quadratic throughout, the Shor relaxation comes first
+(:mod:`discopt._relax.convexity.shor`). Its multipliers are the best there are, so the
+bound at them does not depend on the local solver, and the point recovered from it is a
+better start. When it is infeasible, its multipliers can prove that the model is.
 """
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import logging
 import time
-from typing import TYPE_CHECKING, Any, Optional
+from functools import partial
+from typing import TYPE_CHECKING, Any, Iterator, NamedTuple, Optional
 
 import numpy as np
 
 if TYPE_CHECKING:
     from discopt._relax.convexity.lagrangian import LagrangianStructure
+    from discopt._relax.convexity.shor import ShorSolution
     from discopt.modeling.core import Model, SolveResult
 
 logger = logging.getLogger("discopt.solver")
@@ -31,16 +40,36 @@ LAGRANGIAN_NLP_ITERATIONS = 500
 #: Most active rows for :func:`_multipliers_on_rows`: each step of its active-set method is
 #: a dense least-squares solve, and it cannot be interrupted.
 REFIT_MAX_ROWS = 300
+#: Most columns, and most rows, of a model whose Shor relaxation is tried. Reading a larger
+#: one takes seconds, and none measured had a relaxation that could be solved.
+RELAXATION_MAX_SIZE = 5000
+#: Violation, relative to a row's terms, that an infeasibility proof must survive on every
+#: row at once. It is the tolerance a feasible point is accepted with.
+INFEASIBILITY_MARGIN = 1e-6
+
+#: Whether :func:`solve_by_relaxation` has judged the model of the solve on the stack and
+#: left its gap open. ``Model.solve`` restores it on return.
+RELAXATION_JUDGED: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "discopt_relaxation_judged", default=False
+)
+
+
+class KnownBound(NamedTuple):
+    """A proved lower bound on the minimized objective, and the multipliers behind it."""
+
+    value: float
+    multipliers: np.ndarray
 
 
 def lagrangian_convex_enabled() -> bool:
     """``DISCOPT_LAGRANGIAN_CONVEX`` (default OFF; ``=1`` turns it on).
 
     Try the Lagrangian convexity certificate on a pure-continuous model that was not
-    proved convex, before the spatial search. Its panel (``docs/dev/performance-plan.md``
-    section 239) certified 78 models against 71 with no wrong bound. It is off because a
-    model it does not certify pays for the attempt (``powerflow0039r`` ends with a looser
-    bound) and the gain is in two families; the owner's sign-off on that would turn it on.
+    proved convex, before the spatial search. A model that is quadratic throughout gets its
+    multipliers from the Shor relaxation, first thing in the solve. Its panel
+    (``docs/dev/performance-plan.md`` section 240) certified 84 models against 74, lost
+    none and gave no wrong bound. It is off because the gain is in two families and a model
+    it does not certify pays for the attempt; the owner's sign-off would turn it on.
     """
     import os
 
@@ -220,14 +249,16 @@ def certify(
     ub: np.ndarray,
     *,
     gap_tolerance: float,
+    known: Optional[KnownBound] = None,
     deadline: Optional[float] = None,
 ) -> Any:
     """:func:`lagrangian_bound` as a ``solver._ConvexNLPCertificate`` for the NLP's point.
 
     ``None`` when the point is infeasible or the bound does not close the gap to its
-    objective ``f(x)``. The bound can sit above ``f(x)`` by what the violations at ``x``
-    are worth, ``sum |lam_i| viol_i``, and is then reported as ``f(x)``. Further above
-    than that it contradicts its premises: logged as an error and refused.
+    objective ``f(x)``. ``known`` is tried before the bound at the NLP's own multipliers.
+    A bound can sit above ``f(x)`` by what the violations at ``x`` are worth,
+    ``sum |lam_i| viol_i``, and is then reported as ``f(x)``. Further above than that it
+    contradicts its premises: logged as an error and refused.
     """
     from discopt import solver as _s
     from discopt._relax.primal_heuristics import _check_constraint_feasibility
@@ -252,6 +283,28 @@ def certify(
     box_viol = np.maximum(np.maximum(lb - x, x - ub), 0.0)
     slope = np.abs(np.asarray(evaluator.evaluate_gradient(x), dtype=np.float64))
     abs_tol = _s._certificate_abs_gap_tol()
+
+    def _judge(bound: float, multipliers: np.ndarray) -> Any:
+        """The certificate at ``bound``, ``None`` when it is open or ``False`` when refused."""
+        allowed = 2.0 * float(np.abs(multipliers) @ viol + slope @ box_viol)
+        if bound > f_x + allowed + 1e-9 * (1.0 + abs(f_x)):
+            logger.error(
+                "Lagrangian certificate: bound %.12g exceeds the feasible value %.12g by more "
+                "than the point's violation explains; refusing it. Please report this model.",
+                bound,
+                f_x,
+            )
+            return False
+        bound = min(bound, f_x)
+        logger.info("Lagrangian certificate: bound %.10g at local optimum %.10g", bound, f_x)
+        if not _s._gap_values_converged(f_x, bound, gap_tolerance, abs_tol):
+            return None
+        return _s._ConvexNLPCertificate(0.0, 0.0, bound=bound)
+
+    if known is not None:
+        verdict = _judge(known.value, known.multipliers)
+        if verdict is not None:
+            return verdict or None
     try:
         bound = lagrangian_bound(
             structure,
@@ -271,20 +324,130 @@ def certify(
         # An eigenvalue or least-squares iteration did not converge: no proof.
         logger.info("Lagrangian certificate: declined (%s)", exc)
         return None
-    allowed = 2.0 * float(np.abs(lam) @ viol + slope @ box_viol) + 1e-9 * (1.0 + abs(f_x))
-    if bound > f_x + allowed:
-        logger.error(
-            "Lagrangian certificate: bound %.12g exceeds the feasible value %.12g by more than "
-            "the point's violation explains; refusing it. Please report this model.",
-            bound,
-            f_x,
+    return _judge(bound, lam) or None
+
+
+def _objective_range(model: "Model", lo: np.ndarray, hi: np.ndarray) -> tuple[float, float]:
+    """An interval enclosure of the minimized objective over the flat box ``[lo, hi]``."""
+    from discopt._relax.convexity.interval import Interval
+    from discopt._relax.convexity.interval_eval import evaluate_interval
+    from discopt.modeling.core import ObjectiveSense
+
+    box, at = {}, 0
+    for v in model._variables:
+        box[v] = Interval(
+            lo[at : at + v.size].reshape(v.shape), hi[at : at + v.size].reshape(v.shape)
         )
-        return None
-    bound = min(bound, f_x)
-    logger.info("Lagrangian certificate: bound %.10g at local optimum %.10g", bound, f_x)
-    if not _s._gap_values_converged(f_x, bound, gap_tolerance, abs_tol):
-        return None
-    return _s._ConvexNLPCertificate(0.0, 0.0, bound=bound)
+        at += v.size
+    assert model._objective is not None
+    got = evaluate_interval(model._objective.expression, model, box)
+    low, high = float(np.min(got.lo)), float(np.max(got.hi))
+    return (low, high) if model._objective.sense == ObjectiveSense.MINIMIZE else (-high, -low)
+
+
+def proves_infeasible(
+    structure: "LagrangianStructure",
+    model: "Model",
+    evaluator: Any,
+    ray: "ShorSolution",
+    lb: np.ndarray,
+    ub: np.ndarray,
+    cl: np.ndarray,
+    cu: np.ndarray,
+    implied_box: Optional[tuple[np.ndarray, np.ndarray]],
+    *,
+    deadline: Optional[float] = None,
+) -> bool:
+    """Whether the multipliers of ``ray`` prove that ``model`` has no feasible point.
+
+    :func:`lagrangian_bound` holds for every feasible point, so if it exceeds the largest
+    value the objective takes anywhere on a box that contains them all, there are none.
+    ``ray`` is scaled up until it can. The proof is rigorous whatever ``ray`` is.
+
+    A model that misses feasibility by rounding only is not called infeasible: the bound
+    must still exceed that value when every row is relaxed by
+    :data:`INFEASIBILITY_MARGIN` times the largest its terms can be on the box.
+    """
+    import scipy.sparse as sp
+
+    from discopt import solver as _s
+
+    lo, hi = _s._certificate_box(ray.support, lb, ub, implied_box)
+    low, high = _objective_range(model, lo, hi)
+    size = np.maximum(np.abs(lo), np.abs(hi))
+    lam = ray.multipliers * (1e3 * (1.0 + high - low))
+    if not (np.isfinite(high - low) and np.all(np.isfinite(lam))):
+        return False
+    used = np.flatnonzero(lam)
+    jac = sp.csr_matrix(abs(_s._cert_jacobian(evaluator, np.zeros(lb.size), cl.size, lb.size)))
+    jac.eliminate_zeros()
+    terms = 1.0 + np.abs(np.where(lam > 0.0, cu, np.where(lam < 0.0, cl, 0.0)))
+    terms = terms + np.asarray(jac @ np.where(size < 1e19, size, np.inf)).ravel()
+    for r in used:
+        part = structure.row_quads.get(int(r))
+        if part is not None:
+            i, j = np.nonzero(part.Q)
+            terms[r] += float(np.sum(size[part.idx[i]] * np.abs(part.Q[i, j]) * size[part.idx[j]]))
+    slack = INFEASIBILITY_MARGIN * float(np.abs(lam[used]) @ terms[used])
+    if not np.isfinite(slack):
+        return False
+    bound = lagrangian_bound(
+        structure,
+        evaluator,
+        ray.support,
+        lam,
+        lb,
+        ub,
+        cl,
+        cu,
+        implied_box=implied_box,
+        stop_at=high + slack,
+        deadline=deadline,
+    )
+    logger.info(
+        "Lagrangian certificate: feasible values are above %.6g and at most %.6g (margin %.3g)",
+        bound,
+        high,
+        slack,
+    )
+    return bound > high + slack
+
+
+@contextlib.contextmanager
+def _slice(
+    model: "Model", time_limit: float, t_start: float, deterministic: bool = False
+) -> Iterator[Optional[tuple[float, Optional[float]]]]:
+    """``(limit, deadline)`` of a route's :data:`LAGRANGIAN_SLICE` of ``time_limit``.
+
+    ``limit`` counts from ``t_start``; ``deadline`` is that instant, ``None`` when infinite.
+    Yields ``None`` when no time is left. Under ``deterministic`` there is no slice, and the
+    iteration caps alone bound the work.
+    """
+    from discopt import solver as _s
+    from discopt._relax.convexity import termwise
+    from discopt.solver_tuning import current, saturate_role2
+
+    limit = float(time_limit)
+    if time.perf_counter() - t_start >= limit:
+        yield None
+        return
+    if not (deterministic or current().deterministic):
+        share = saturate_role2(LAGRANGIAN_SLICE * time_limit, LAGRANGIAN_SLICE)
+        limit = min(limit, (time.perf_counter() - t_start) + share)
+    deadline = t_start + limit if np.isfinite(limit) else None
+    # The curvature walk records the region its proofs hold on; the search that runs when
+    # this declines must find the record its own classification left.
+    region = model.__dict__.get(termwise._REGION_ATTR)
+    # The certificate's exact repair stops at the solve's deadline; here that is the slice.
+    token = _s._ROLE1_DEADLINE.set(deadline)
+    try:
+        yield limit, deadline
+    finally:
+        _s._ROLE1_DEADLINE.reset(token)
+        if region is None:
+            termwise.clear_proof_use(model)
+        else:
+            model.__dict__[termwise._REGION_ATTR] = region
 
 
 def solve_by_lagrangian(
@@ -301,26 +464,18 @@ def solve_by_lagrangian(
 ) -> "Optional[SolveResult]":
     """``model`` solved to proved global optimality by one local NLP, or ``None``.
 
-    The proofs and the NLP share :data:`LAGRANGIAN_SLICE` of ``time_limit``. Under
-    ``deterministic`` there is no slice, and the iteration cap alone bounds the NLP.
+    ``None`` too when :func:`solve_by_relaxation` has judged this solve's model: no
+    multipliers do better than the ones it tried.
     """
     from discopt import solver as _s
-    from discopt._relax.convexity import lagrangian, termwise
-    from discopt.solver_tuning import current, saturate_role2
+    from discopt._relax.convexity import lagrangian
 
-    limit = float(time_limit)
-    if time.perf_counter() - t_start >= limit:
+    if RELAXATION_JUDGED.get():
         return None
-    if not current().deterministic:
-        share = saturate_role2(LAGRANGIAN_SLICE * time_limit, LAGRANGIAN_SLICE)
-        limit = min(limit, (time.perf_counter() - t_start) + share)
-    deadline = t_start + limit if np.isfinite(limit) else None
-    # The curvature walk records the region its proofs hold on; the search that runs when
-    # this declines must find the record its own classification left.
-    region = model.__dict__.get(termwise._REGION_ATTR)
-    # The certificate's exact repair stops at the solve's deadline; here that is the slice.
-    token = _s._ROLE1_DEADLINE.set(deadline)
-    try:
+    with _slice(model, time_limit, t_start) as budget:
+        if budget is None:
+            return None
+        limit, deadline = budget
         evaluator = _s._make_evaluator(model)
         sizes = getattr(evaluator, "_constraint_flat_sizes", None)
         if sizes is None:
@@ -342,12 +497,121 @@ def solve_by_lagrangian(
             # curvature from ``M(lam)``.
             tighten_bounds=False,
             abs_gap_tol=abs_gap_tolerance,
-            lagrangian=structure,
+            lagrangian=partial(certify, structure, model, gap_tolerance=gap_tolerance),
         )
-    finally:
-        _s._ROLE1_DEADLINE.reset(token)
-        if region is None:
-            termwise.clear_proof_use(model)
-        else:
-            model.__dict__[termwise._REGION_ATTR] = region
-    return result if result is not None and result.status == "optimal" else None
+    return result if result.status == "optimal" else None
+
+
+def solve_by_relaxation(
+    model: "Model",
+    time_limit: float,
+    ipopt_options: Optional[dict],
+    t_start: float,
+    nlp_solver: str,
+    *,
+    gap_tolerance: float,
+    abs_gap_tolerance: Optional[float],
+    deterministic: bool = False,
+) -> "Optional[SolveResult]":
+    """``model``, quadratic throughout, settled by its Shor relaxation, or ``None``.
+
+    The relaxation gives the multipliers, and with them a proved bound. Then either one
+    local NLP, from the point the relaxation suggests, meets the bound, or the bound proves
+    that there is no feasible point. Sets :data:`RELAXATION_JUDGED` when the relaxation
+    answered but the gap stays open.
+    """
+    from discopt import solver as _s
+    from discopt._relax.convexity import lagrangian, shor
+    from discopt.modeling.core import SolveResult
+
+    columns = sum(int(v.size) for v in model._variables)
+    if max(columns, len(model._constraints)) > RELAXATION_MAX_SIZE:
+        return None
+    if not (_s._is_pure_continuous(model) and lagrangian.at_most_quadratic(model)):
+        return None
+    with _slice(model, time_limit, t_start, deterministic) as budget:
+        if budget is None:
+            return None
+        limit, deadline = budget
+        evaluator = _s._make_evaluator(model)
+        sizes = getattr(evaluator, "_constraint_flat_sizes", None)
+        if sizes is None:
+            return None
+        structure = lagrangian.analyze_quadratic(model, [int(k) for k in sizes], deadline=deadline)
+        if structure is None:
+            return None
+        lb, ub = (np.asarray(b, dtype=np.float64) for b in evaluator.variable_bounds)
+        cl, cu = (np.asarray(b, np.float64) for b in _s._infer_constraint_bounds(model, evaluator))
+        implied = _s._fbbt_implied_box(model, lb.size)
+        lo, hi = _s._certificate_box(np.clip(np.zeros(lb.size), lb, ub), lb, ub, implied)
+        relaxed = shor.shor_solution(
+            structure,
+            evaluator,
+            lb,
+            ub,
+            cl,
+            cu,
+            size=np.maximum(np.abs(lo), np.abs(hi)),
+            deadline=deadline,
+        )
+        if relaxed is None:
+            return None
+        try:
+            if relaxed.infeasible:
+                if not proves_infeasible(
+                    structure, model, evaluator, relaxed, lb, ub, cl, cu, implied, deadline=deadline
+                ):
+                    return None
+                wall_time = time.perf_counter() - t_start
+                return SolveResult(
+                    status="infeasible",
+                    **_s._presolve_infeasible_fields("the multipliers of its Shor relaxation"),
+                    wall_time=wall_time,
+                    gap_certified=True,
+                    jax_time=0.0,
+                    python_time=wall_time,
+                )
+            bound = lagrangian_bound(
+                structure,
+                evaluator,
+                relaxed.support,
+                relaxed.multipliers,
+                lb,
+                ub,
+                cl,
+                cu,
+                implied_box=implied,
+                deadline=deadline,
+            )
+        except np.linalg.LinAlgError as exc:
+            logger.info("Lagrangian certificate: declined (%s)", exc)
+            return None
+        if not np.isfinite(bound):
+            return None
+        result = _s._solve_continuous(
+            model,
+            limit,
+            {"max_iter": LAGRANGIAN_NLP_ITERATIONS, **(ipopt_options or {})},
+            t_start,
+            nlp_solver,
+            initial_point=relaxed.start,
+            gap_tolerance=gap_tolerance,
+            certify_convex=True,
+            tighten_bounds=False,
+            abs_gap_tol=abs_gap_tolerance,
+            lagrangian=partial(
+                certify,
+                structure,
+                model,
+                gap_tolerance=gap_tolerance,
+                known=KnownBound(bound, relaxed.multipliers),
+            ),
+        )
+    if result.status != "optimal":
+        RELAXATION_JUDGED.set(True)
+        return None
+    result.algorithm_route = (
+        f"lagrangian-convex: Shor relaxation and single {nlp_solver} NLP solve (nonconvex "
+        "model, Lagrangian proved convex at the relaxation's multipliers)"
+    )
+    return result
