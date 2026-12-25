@@ -7,7 +7,7 @@
 //! On MINLPLib gastrans582_cold17 (2186 columns, 250 integers, 3732 rows) the
 //! substitution pass alone leaves 1300 columns and 2969 rows; SCIP's presolve leaves
 //! 614 and 1036, and discopt finds a point on that model in seconds
-//! (`docs/dev/performance-plan.md` section 228.2).
+//! (`docs/dev/performance-plan.md` section 236.2).
 //!
 //! One round:
 //!

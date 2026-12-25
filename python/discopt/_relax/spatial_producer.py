@@ -514,7 +514,7 @@ def _power_rows_enabled() -> bool:
     box-independent like every other: the ``DISCOPT_KERNEL_SQUARE_ROWS`` rule for one
     column. Such rows are what substituting a variable out leaves behind: on the
     gastrans582 models as SCIP presolves them the LP dive ran on the serial Python engine
-    for this reason. Default ON (#2892, performance-plan section 235.2); ``=0`` restores the
+    for this reason. Default ON (#2892, performance-plan section 236.2); ``=0`` restores the
     decline."""
     from discopt.solver_tuning import _env_flag
 

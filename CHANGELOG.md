@@ -29,6 +29,10 @@ The release procedure that produces these entries is documented in
   semidefinite. Rectangular power-flow models gain most: the 30 s bound of powerflow0014r goes from 0 to
   8,046 (best known 8,083) and powerflow0030r from 0 to 572.8 (576.9). On by default;
   `DISCOPT_KERNEL_MINOR_CUTS=0` opts out.
+- **How to use a heuristic of your own (#2910).** `docs/notebooks/primal_heuristics.ipynb` shows how to run
+  it first, for part of the time limit, and pass its best point as `initial_solution`. There is no heuristic
+  callback: calling the same heuristics during the search was measured on 57 models and was no better. The
+  `heuristics-expert` agent no longer says that `node_callback` can return a solution; it was always ignored.
 - **The default LP/MILP route says how it proved a model infeasible (#2900).**
   `algorithm_route` and `solver_stats` carry `milp/infeasible_provenance` (`presolve`, `root`
   or `tree-exhausted`) and `lp/infeasible_provenance`, as the HiGHS route's already did. A

@@ -54,7 +54,7 @@ twice, and interval arithmetic widens every enclosure through it (on ``st_e32`` 
 ``exp`` argument went to [-2747, 2740] and the native kernel refused the model).
 ``substitute.rs`` now eliminates by an affine map only columns that occur in linear
 positions alone, or that share no row with their source where either is nonlinear.
-See performance-plan §154 and §235.3.
+See performance-plan §154 and §236.3.
 
 Default ON (``DISCOPT_PRESOLVE_APPLY=0`` opts out); see :func:`apply_enabled`.
 """
@@ -109,13 +109,13 @@ def apply_enabled() -> bool:
 
     Its first panel (performance-plan §154.4) failed CLAUDE.md §5 bar 1 on
     ann_fermentation_exp, so the owner shipped it OFF (2026-12-13). That loss was
-    fixed (§155), the pass became the full presolve loop, and on the §235.3 panel (203
+    fixed (§155), the pass became the full presolve loop, and on the §236.3 panel (203
     models, 20 s, 2 reps) it had 0 wrong answers, no certificate lost in both reps,
     and certified 127 -> 135 and 130 -> 135. The owner turned it on (2026-12-25).
 
     The same day #2895 had made it default for large convex discrete models only, since
     ``gastrans135`` (40 s) certified 6 of 6 without the substitutions and 3 of 6 with
-    them. With the full pass it certifies 3 of 3 either way (§235.5).
+    them. With the full pass it certifies 3 of 3 either way (§236.5).
     """
     return os.environ.get(FLAG, "1").strip().lower() not in ("0", "false", "off", "no")
 
@@ -199,7 +199,7 @@ def _substituted_convex(
     The outer approximation of a convex model has no use for the propagated box, and the
     full pass costs these models their certificate: on ``watercontamination0202`` and
     ``0303`` its MILPs end with their bound withdrawn (0 of 2 at 40 s, against 8 and 12 s
-    with the substitutions alone; performance-plan §235.5).
+    with the substitutions alone; performance-plan §236.5).
     """
     from discopt.modeling.core import VarType, model_from_repr
 

@@ -11449,6 +11449,11 @@ class Model:
             Values are validated against variable bounds and integrality
             requirements; violations produce warnings and are corrected
             automatically (clamped / rounded).
+            A start point changes the route: a MILP skips MILP presolve, and a
+            nonconvex MINLP runs on the Python tree instead of the Rust kernel
+            (with a warning). To use a heuristic of your own, run it first and pass
+            its best point here; no callback can return a solution (#2910, and
+            "Using your own heuristic" in ``docs/notebooks/primal_heuristics.ipynb``).
         warm_start : SolveResult, optional
             A previous :class:`SolveResult` for this model, used as a PRIMAL-DUAL
             start (#1247). On the single-NLP routes it forwards the point, the
@@ -11513,7 +11518,7 @@ class Model:
             node's bound kept in ``bound`` (#1964).
         node_callback : callable, optional
             Node callback. Called after each batch of nodes is processed.
-            Should accept ``(ctx, model)`` and return ``None``. A MILP with a
+            Should accept ``(ctx, model)``; the return value is ignored. A MILP with a
             node callback is solved by discopt's MILP tree rather than HiGHS
             (which exposes no nodes), so the callback sees real nodes. An LP has
             no tree; the callback is not called and a warning says so.

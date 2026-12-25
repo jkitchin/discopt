@@ -17446,7 +17446,7 @@ def _kernel_plunge_enabled() -> bool:
     of the way from the tree's bound to the incumbent (SCIP's ``maxplungequot``).
 
     Node order only: the reported bound is still the minimum over all open nodes.
-    Measurements are in performance-plan section 235. ``DISCOPT_KERNEL_PLUNGE=0``
+    Measurements are in performance-plan section 236. ``DISCOPT_KERNEL_PLUNGE=0``
     is the best-bound order used before. Read at call time.
     """
     return _env_flag("DISCOPT_KERNEL_PLUNGE", default=True)
