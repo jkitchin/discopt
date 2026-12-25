@@ -91,7 +91,8 @@ at 30 s. A point also feeds the sublevel box and the cutoff of section 3.
   proved by Python alone. portfol_roundlot (0.6 s) and rsyn0830m (2.3 s) are proved by now. cvxnonsep_psig20 took 30 s and 4,281 nodes for a general reason: one convex
   function of 20 variables gets one tangent per point. A function of a sum, `g(sum h_i)`, is now cut in parts, `t_i >= h_i` and `g(sum t_i)`, wherever that
   is convex too (`split_terms`, on by default; Tawarmalani and Sahinidis 2005, Hijazi et al. 2014).
-@@SPLIT@@
+  Measured at 20 s on the 24 `cvxnonsep` models: 13 to 24 proved, the 13 in 5.6 s instead of 19.3 s; psig20 in 0.1 s and 1 node. On 80 models drawn from the
+  convex families and 46 drawn from all, at 10 s: 38 to 38 and 21 to 21 proved, node counts within 3%. No value off its reference.
 - **Convex as a set or by its Hessian** (`convexity/g_*.py`, `eigenvalue.py`): option `curvature`, section 5a.
 - **Linear models** use one engine and now the same rules: at most 10 s of root cuts and half of that without a point, a cap on the memory of open nodes, up to 4 threads,
   slacks in the order the cuts expect, and a second method (POUNCE and the spatial search) when the engine cannot decide. A log callback no longer costs the presolve and the threads.
@@ -100,7 +101,17 @@ at 30 s. A point also feeds the sublevel box and the cutoff of section 3.
 
 Each option is a switch of `Model::set_option` and, for `nl_spatial`, of `--with` and `--without`. All but `split_terms` are off by default.
 
-@@MEASURE@@
+Measured briefly (one run per arm, interleaved, 10 s, 2 at a time on a loaded machine, so only counts and large changes mean something): 46 models drawn from
+MINLPLib and, for `curvature` and `root_cuts`, 80 of its convex families. No proved value was off its reference in 371 comparisons.
+
+| Option | Models proved, off to on | What changed |
+|---|---|---|
+| `pattern_bounds` | 21 to 21 of 46 | ball_mk4_05, _10 and _15 proven infeasible at once, open at 10 s without |
+| `curvature` | 21 to 21 of 46, 38 to 37 of 80 | nothing: no model of these needs it, and smallinvDAXr4b050-055 went from 8 s over the limit |
+| `root_cuts` | 21 to 21 of 46, 38 to 39 of 80 | hybriddynamic_varcc 859 to 651 nodes; on graph partitioning one model won, one lost, as in Python (§167) |
+| `log_space` | 21 to 22 of 46 | tln6 |
+
+None of that is a clear gain for all models, so they stay off.
 
 | Python | Rust |
 |---|---|

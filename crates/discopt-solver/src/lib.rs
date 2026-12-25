@@ -127,11 +127,7 @@ pub fn solve(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRe
     let folded = (check_nesting(model).is_err()).then(|| rewrite::chains_as_sums(model));
     let model = folded.as_ref().unwrap_or(model);
     let watching = clock::watch(opts.interrupt.clone());
-    let opts = &remaining(opts, started);
-    let mut answer = match opts.extra.pattern_bounds && !linear::is_linear(model) {
-        true => in_pattern_bounds(model, opts),
-        false => search(model, opts),
-    };
+    let mut answer = search(model, &remaining(opts, started));
     if let Ok(s) = &mut answer {
         // The flag ends a search as a time limit does.
         if clock::raised() && matches!(s.status, SolveStatus::TimeLimit | SolveStatus::Unresolved) {
@@ -292,13 +288,13 @@ fn in_pattern_bounds(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution,
     let deadline = opts.time_limit.map(|t| started + t / 10);
     let found = match pattern_bounds::tighten(model, deadline) {
         Ok(Some(found)) => found,
-        Ok(None) => return search(model, &remaining(opts, started)),
+        Ok(None) => return search_nonlinear(model, &remaining(opts, started)),
         Err(why) => {
             // An expression this has no rule for; the search may have one.
             if let Some(log) = &opts.log {
                 log.line(&format!("no bounds from whole rows: {why}"));
             }
-            return search(model, &remaining(opts, started));
+            return search_nonlinear(model, &remaining(opts, started));
         }
     };
     if let Some(log) = &opts.log {
@@ -317,7 +313,7 @@ fn in_pattern_bounds(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution,
         // A start within the tolerances says otherwise: then nothing is claimed.
         answer.status = match answer.x {
             None => SolveStatus::Infeasible,
-            Some(_) => return search(model, &rest),
+            Some(_) => return search_nonlinear(model, &rest),
         };
         return Ok(answer);
     }
@@ -333,7 +329,7 @@ fn in_pattern_bounds(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution,
             x[j] = x[j].clamp(own.variables[j].lb[0], own.variables[j].ub[0]);
         }
     }
-    search(&own, &rest)
+    search_nonlinear(&own, &rest)
 }
 
 /// The answer when the time ran out first: the caller's start, if it is a point.
@@ -368,6 +364,10 @@ fn search(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRefus
         Some(answer) => answer?,
         None => match special(model, opts, started) {
             Some(answer) => answer,
+            // Not before: the methods above know their models by variables without bounds.
+            None if opts.extra.pattern_bounds => {
+                return in_pattern_bounds(model, &remaining(opts, started))
+            }
             None => return search_nonlinear(model, &remaining(opts, started)),
         },
     };
