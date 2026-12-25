@@ -441,7 +441,7 @@ pub struct SpatialTreeConfig {
     /// candidate with fewer than this many observations on either side has both
     /// child LPs solved (after propagation) before the pick, and their gains are
     /// recorded as observations (at most `STRONG_BRANCH_CANDIDATES` per node, and
-    /// skipped unless ~512 more nodes fit in the time left). `0` is plain pseudocost branching.
+    /// skipped unless ~128 more nodes fit in the time left). `0` is plain pseudocost branching.
     pub pseudocost_reliability: usize,
     /// #2847 (`DISCOPT_KERNEL_INFERENCE_BRANCHING`): weight, under
     /// `pseudocost_branching` with propagation on, of what propagation closes after
@@ -458,7 +458,7 @@ pub struct SpatialTreeConfig {
     pub strong_branch_warm: bool,
     /// `solve(deterministic=True)`: take no decision that reads the clock other than
     /// the role-1 [`Self::deadline`]. Today that is the reliability pass's
-    /// affordability test (~512 more nodes in the time left), which otherwise makes
+    /// affordability test (~128 more nodes in the time left), which otherwise makes
     /// the branching order, and so a node-capped bound, depend on machine speed:
     /// tspn10 at `max_nodes=300` returned three different bounds in three runs, and
     /// three identical ones with the test passing every time. Under this flag the
@@ -2365,23 +2365,16 @@ fn solve_tree(
         }
         if config.pseudocost_branching && frac_int.is_some() {
             let search_time = || t_tree_start.elapsed().saturating_sub(mip_cut_time);
-            // Strong branching amortises only over a long tree, so skip the pass
-            // unless ~512 more nodes fit in the time left -- judged both at the
-            // tree's measured wall time per node (which includes the propagation and
-            // primal-hook work around the LP, and earlier passes) and at the pass's
-            // own worst case, two child LPs per candidate at this node's solve time.
-            // graphpart_clique-40 at 120 s spends ~0.7 s per node mostly outside the
-            // LP: an LP-time-only test let the pass run and halved its nodes (166 ->
-            // 98) for a looser bound. A global LP-count or wall-time quota instead
-            // throttled the cheap-node instances that gain from it (st_e31,
-            // genpooling_meyer04).
+            // Strong branching amortises only over a long tree: see
+            // `strong_branching_affordable`.
             let affordable = config.deterministic
                 || deadline.is_none_or(|d| {
-                    let left = d.saturating_duration_since(Instant::now());
-                    let spent = search_time();
-                    let per_node = spent / node_count.max(1) as u32;
-                    per_node * 512 <= left
-                        && node_time * (2 * STRONG_BRANCH_CANDIDATES as u32) <= left / 32
+                    strong_branching_affordable(
+                        search_time(),
+                        node_count,
+                        node_time,
+                        d.saturating_duration_since(Instant::now()),
+                    )
                 });
             if use_inference {
                 inference_init(
@@ -3859,6 +3852,34 @@ fn pseudocost_ranking(
 /// #1913: most candidates strong-branched at one node by [`strong_branch_init`].
 const STRONG_BRANCH_CANDIDATES: usize = 8;
 
+/// Nodes that must still fit in the time left for a strong-branching pass to pay
+/// ([`strong_branching_affordable`]).
+///
+/// It was 512, which `cecil_13` (30 s) sits on the edge of: a few seconds of primal
+/// hooks in its first nodes kept the pass off for most of the search, and its bound
+/// ended at -118,000 to -118,700 instead of -116,400 to -116,700 (optimum -115,656).
+/// 32 loosened `carton7` and `st_e35` (#2911, `performance-plan.md` section 241).
+const STRONG_BRANCH_MIN_NODES_LEFT: u32 = 128;
+
+/// Whether a strong-branching pass is worth its time: [`STRONG_BRANCH_MIN_NODES_LEFT`]
+/// more nodes fit in `left`, judged both at the tree's measured wall time per node
+/// (`spent / nodes`, which includes the propagation and primal-hook work around the LP,
+/// and earlier passes) and at the pass's own expected cost, two child LPs per candidate at
+/// this node's solve time, within 1/32 of `left`.
+///
+/// Wall time and not LP time alone: a tree whose nodes cost far more than their LP has
+/// few nodes left to repay the pass. A global LP-count or wall-time quota instead
+/// throttled the cheap-node instances that gain from it (st_e31, genpooling_meyer04).
+fn strong_branching_affordable(
+    spent: Duration,
+    nodes: usize,
+    node_lp: Duration,
+    left: Duration,
+) -> bool {
+    spent / nodes.max(1) as u32 * STRONG_BRANCH_MIN_NODES_LEFT <= left
+        && node_lp * (2 * STRONG_BRANCH_CANDIDATES as u32) <= left / 32
+}
+
 /// #2847: iteration cap of a warm-started strong-branching LP, twice the mean pivots
 /// of a node LP clamped to this range (SCIP's `relpscost` rule, whose cap is 500).
 const STRONG_BRANCH_MIN_ITER: usize = 100;
@@ -4710,6 +4731,24 @@ fn open_split_point(p: f64, lo: f64, hi: f64) -> f64 {
 mod tests {
     use super::*;
     use crate::bnb::spatial_kernel::FixedRow;
+
+    /// #2911: a pass pays once 128 more nodes fit in the time left, not 512. MINLPLib
+    /// cecil_13 (30 s) averages about 0.1 s a node over its first nodes, primal hooks
+    /// included, which the 512 test read as too few nodes to come.
+    #[test]
+    fn strong_branching_needs_128_nodes_left_2911() {
+        let ms = Duration::from_millis;
+        let left = Duration::from_secs(25);
+        let lp = ms(9);
+        assert!(strong_branching_affordable(ms(1000), 10, lp, left));
+        // 128 nodes at 0.25 s do not fit in 25 s.
+        assert!(!strong_branching_affordable(ms(2500), 10, lp, left));
+        // Sixteen child LPs at 0.1 s are more than 1/32 of 25 s, however cheap the nodes.
+        assert!(!strong_branching_affordable(ms(10), 10, ms(100), left));
+        // No node yet: the time spent counts as one node's.
+        assert!(!strong_branching_affordable(ms(250), 0, lp, left));
+        assert!(strong_branching_affordable(ms(100), 0, lp, left));
+    }
 
     /// An open side has no midpoint: the split is the #1869 point, finite and
     /// strictly inside, growing with the bound and the LP value.

@@ -1491,6 +1491,10 @@ counters!(
     // #2796: a warm start the LP dive's solver completed to a basis with logicals (its columns
     // were dependent, or not one per row).
     WarmBasisCompletions,
+    // Kernel node LPs whose scaled optimum missed the audit on the original data and were
+    // finished on the original LP (`dual::cleanup_unscaled`), and those that decided the LP.
+    UnscaledCleanups,
+    UnscaledCleanupsDecided,
     DualPrepRejectDualInf,
     // #1510: a nonbasic column parked at an INFINITE bound (no vertex value).
     DualPrepRejectInfBound,
