@@ -24,6 +24,7 @@ mod direct;
 mod disjunct;
 mod eliminate;
 mod files;
+mod formula;
 mod geometric;
 mod kept;
 mod knapsack;
@@ -36,6 +37,7 @@ mod model;
 mod nl;
 mod outer;
 mod outer_point;
+mod piecewise;
 mod poly;
 mod pounce_local;
 mod pricing;
@@ -54,6 +56,7 @@ mod tasks;
 #[cfg(doctest)]
 pub struct Readme;
 
+pub use case_search::ChoiceOptions;
 pub use direct::DirectOptions;
 pub use discopt_core::bnb::outer_approx::{OaCuts, OaOptions, OaStart, OaStep};
 pub use discopt_core::bnb::spatial_build::{BuildRefusal, RefusalKind};
@@ -61,10 +64,12 @@ pub use discopt_core::bnb::spatial_solve::{Log, Solution, SolveMethod, SolveOpti
 pub use discopt_core::expr::{ObjectiveSense, VarType};
 pub use discopt_core::operator::{check as check_operator, Operator};
 pub use files::ModelFile;
+pub use formula::Formula;
 pub use model::{Case, Constr, Expr, Function, Model, ModelError, OptionValue, Outcome, Var};
 pub use nl::solve_nl;
 pub use outer::{OaAnswer, OaEvent};
 pub use outer_point::OaPointOptions;
+pub use piecewise::Piecewise;
 pub use pounce_local::PounceLocal;
 pub use pricing::{
     BlockPricer, BlockRow, DantzigWolfeOptions, PricingAnswer, PricingBlock, PricingOracle,

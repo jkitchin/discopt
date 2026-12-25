@@ -1,7 +1,7 @@
 //! What a [`Model`] can be asked besides one global solve: multipliers, constraints added
 //! as they are needed, the best few solutions, a local solve, and why it is infeasible.
 
-use crate::cases::{Refusal, Search};
+use crate::cases::{with_names, Refusal, Search};
 use crate::direct::{over, Direct, DirectOptions};
 use crate::kept::{Kept, Part, Places};
 use crate::linear;
@@ -85,6 +85,21 @@ pub struct InfeasibleSubsystem {
     /// Whether every one of them is needed: without it the rest was solved. Where a limit
     /// ended such a solve the constraint stays in and this is `false`.
     pub minimal: bool,
+}
+
+/// A first point of `model`, as [`Model::solve_local`] says.
+pub(crate) fn local(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRefusal> {
+    if linear::is_linear(model) {
+        return crate::solve(model, opts);
+    }
+    let refuse = |detail| BuildRefusal {
+        kind: RefusalKind::Function,
+        detail,
+    };
+    let mut local = PounceLocal::new(model)
+        .and_then(|l| l.with_options(&opts.local_options))
+        .map_err(refuse)?;
+    first_point(model, opts, &mut local)
 }
 
 impl Model {
@@ -356,19 +371,7 @@ impl Model {
     /// no claim that the point is the best, or that there is none. A linear model is
     /// solved as by [`solve`](Self::solve).
     pub fn solve_local(&self) -> Result<Outcome, ModelError> {
-        self.solve_by(|model, opts| {
-            if linear::is_linear(model) {
-                return crate::solve(model, opts);
-            }
-            let refuse = |detail| BuildRefusal {
-                kind: RefusalKind::Function,
-                detail,
-            };
-            let mut local = PounceLocal::new(model)
-                .and_then(|l| l.with_options(&opts.local_options))
-                .map_err(refuse)?;
-            first_point(model, opts, &mut local)
-        })
+        self.solve_by(local)
     }
 
     /// Look for a good point by evaluating the model at points alone, with the DIRECT method:
@@ -415,17 +418,35 @@ impl Model {
         &self,
         by: impl FnOnce(&Search, Option<&[f64]>) -> Result<Solution, Refusal>,
     ) -> Result<Outcome, ModelError> {
+        self.by_picks(None, by)
+    }
+
+    /// [`by_cases`](Self::by_cases), or by the one of each of `picks`, slots of variables, that
+    /// is 1.
+    pub(crate) fn by_picks(
+        &self,
+        picks: Option<&[Vec<usize>]>,
+        by: impl FnOnce(&Search, Option<&[f64]>) -> Result<Solution, Refusal>,
+    ) -> Result<Outcome, ModelError> {
         let begun = Instant::now();
         let (mut base, places) = Kept::of(self, None).split();
         let logic = self.logic(&mut base.arena, &places)?;
-        let start = (places.columns.iter())
+        let start: Vec<f64> = (places.columns.iter())
             .map(|slot| match self.vars[*slot] {
-                Some(_) => self.start.get(slot).copied(),
-                None => Some(0.0),
+                Some(_) => self.start.get(slot).copied().unwrap_or(f64::NAN),
+                None => 0.0,
             })
-            .collect::<Option<Vec<f64>>>();
-        let search = Search::new(&base, logic, &self.options);
-        let found = by(&search, start.as_deref()).map_err(|why| match why {
+            .collect();
+        let base = with_names(base, &logic);
+        let at = |all: &Vec<usize>| all.iter().map(|&s| places.column[s]).collect();
+        let picks: Option<Vec<Vec<usize>>> = picks.map(|p| p.iter().map(at).collect());
+        let search = Search::new(&base, logic, picks.as_deref(), &self.options);
+        // The distance to a case is read off all variables, or off those it is made of.
+        let whole = match &picks {
+            Some(picks) => picks.iter().flatten().all(|&j| !start[j].is_nan()),
+            None => start.iter().all(|x| !x.is_nan()),
+        };
+        let found = by(&search, whole.then_some(&start[..])).map_err(|why| match why {
             Refusal::NoFiniteBound(what) => ModelError::NoFiniteBound(what),
             Refusal::Model(why) => ModelError::Refused(why),
         })?;

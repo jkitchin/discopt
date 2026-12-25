@@ -224,7 +224,7 @@ mod tests {
         let got: Vec<(usize, Vec<usize>)> = (sets.iter())
             .map(|s| match s {
                 Logic::Sos { most, members, .. } => (*most, members.clone()),
-                Logic::Indicator { .. } | Logic::Either { .. } => panic!("only sets"),
+                _ => panic!("only sets"),
             })
             .collect();
         assert_eq!(got, [(2, vec![3, 4, 2]), (1, vec![1, 0])]);

@@ -8,21 +8,64 @@
 //! belongs to.
 //!
 //! Cases that propagation refutes are not solved, and a group with one case left has it.
+//! Bounds and formulas take turns in that: a bound can fix the name of a case, and a formula
+//! over names can fix another one.
+//!
+//! The names of cases are ordinary columns here. A case has rows that fix its own name at 1 and
+//! those beside it at 0, so a node that has not chosen yet leaves them to the other rows.
 //!
 //! After `discopt/gdp/algorithms/lbb.py` (#1775). A search over all choices, as
 //! `enumerate.py` does, is this one without its bounds.
 
 use crate::benders::{near, sign, Run};
 use crate::disjunct::Writing;
-use crate::logic::{Group, Logic, LogicRow, Lowered, Writer, SWEEPS, SWEEP_TOL};
+use crate::formula::{settle, Node as Formula};
+use crate::logic::{
+    fixed, name_rows, off, Group, Logic, LogicRow, Lowered, Writer, SWEEPS, SWEEP_TOL,
+};
 use crate::separate::CUT_TOL;
 use discopt_core::bnb::spatial_build::BuildRefusal;
 use discopt_core::bnb::spatial_solve::{Solution, SolveOptions, SolveStatus};
-use discopt_core::expr::ModelRepr;
-use discopt_core::presolve::fbbt::{any_empty_beyond, fbbt_until, FEAS_TOL};
+use discopt_core::expr::{ModelRepr, VarInfo, VarType};
+use discopt_core::presolve::fbbt::{any_empty_beyond, fbbt_until, Interval, FEAS_TOL};
 use std::collections::{HashSet, VecDeque};
+use std::time::Instant;
 
-/// The disjunctions of a model.
+/// `model` with the rows that the names of cases keep whatever is chosen: one of a group is
+/// 1, or as many as of the case it is under.
+pub(crate) fn with_names(model: ModelRepr, logic: &[Logic]) -> ModelRepr {
+    let mut w = Writer::new(model);
+    for item in logic {
+        let Logic::Either {
+            name,
+            groups,
+            names,
+            ..
+        } = item
+        else {
+            continue;
+        };
+        for group in groups {
+            let own = group.members.iter().filter_map(|&k| names[k]);
+            let mut terms: Vec<_> = own.map(|z| (z, 1.0)).collect();
+            let whole = terms.len() == group.members.len();
+            if terms.is_empty() && !whole {
+                continue;
+            }
+            let (above, side) = match group.under {
+                None => (None, 1.0),
+                Some(k) => (names[k], if names[k].is_some() { 0.0 } else { 1.0 }),
+            };
+            terms.extend(above.map(|z| (z, -1.0)));
+            let exact = whole && (above.is_some() || group.under.is_none());
+            let lower = if exact { side } else { f64::NEG_INFINITY };
+            w.row(&terms, lower, side, name);
+        }
+    }
+    w.model
+}
+
+/// The disjunctions of a model. The rows of an alternative fix the names too.
 pub(crate) struct Either {
     pub(crate) alternatives: Vec<Vec<LogicRow>>,
     pub(crate) groups: Vec<Group>,
@@ -60,20 +103,50 @@ pub(crate) enum Refusal {
 }
 
 impl<'a> Search<'a> {
-    pub(crate) fn new(base: &'a ModelRepr, logic: Vec<Logic>, opts: &'a SolveOptions) -> Self {
+    /// The search over the cases of all disjunctions or, with `picks`, over the one that is 1
+    /// in each of these lists of 0/1 columns; the disjunctions are then as the indicators.
+    pub(crate) fn new(
+        base: &'a ModelRepr,
+        logic: Vec<Logic>,
+        picks: Option<&[Vec<usize>]>,
+        opts: &'a SolveOptions,
+    ) -> Self {
         let (mut eithers, mut others) = (Vec::new(), Vec::new());
+        let by_groups = picks.is_some();
+        for all in picks.into_iter().flatten() {
+            let one = |z: usize| {
+                let value = move |j: usize| f64::from(u8::from(j == z));
+                all.iter().map(move |&j| fixed(j, value(j)))
+            };
+            eithers.push(Either {
+                alternatives: all.iter().map(|&z| one(z).collect()).collect(),
+                groups: vec![Group {
+                    under: None,
+                    members: (0..all.len()).collect(),
+                }],
+                how: Writing::BigM,
+            });
+        }
         for item in logic {
             match item {
                 Logic::Either {
                     alternatives,
                     groups,
                     how,
+                    names,
                     ..
-                } => eithers.push(Either {
-                    alternatives,
-                    groups,
-                    how,
-                }),
+                } if !by_groups => {
+                    let whole = |(k, mut rows): (usize, Vec<LogicRow>)| {
+                        let named = name_rows(&groups, &names, k);
+                        rows.extend(named.into_iter().map(|(z, v)| fixed(z, v)));
+                        rows
+                    };
+                    eithers.push(Either {
+                        alternatives: alternatives.into_iter().enumerate().map(whole).collect(),
+                        groups,
+                        how,
+                    });
+                }
                 other => others.push(other),
             }
         }
@@ -194,8 +267,84 @@ impl Search<'_> {
 
     /// Whether propagation alone shows that the chosen cases do not go together.
     pub(crate) fn refuted(&self, choice: &Choice, run: &Run) -> bool {
-        let box_ = fbbt_until(&self.part(choice), SWEEPS, SWEEP_TOL, run.deadline);
-        any_empty_beyond(&box_, FEAS_TOL)
+        self.implied(self.part(choice), run).is_none()
+    }
+
+    /// The 0/1 columns that propagation fixes in `part`; `None` where it shows that there is
+    /// no solution.
+    fn implied(&self, mut part: ModelRepr, run: &Run) -> Option<Vec<Option<bool>>> {
+        let formulas: Vec<&Formula<usize>> = (self.others.iter())
+            .filter_map(|o| match o {
+                Logic::Formula { node, .. } => Some(node),
+                _ => None,
+            })
+            .collect();
+        loop {
+            let box_ = fbbt_until(&part, SWEEPS, SWEEP_TOL, run.deadline);
+            if any_empty_beyond(&box_, FEAS_TOL) {
+                return None;
+            }
+            let of = |(v, b): (&VarInfo, &Interval)| match v.var_type {
+                VarType::Continuous => None,
+                _ if v.lb[0] < 0.0 || v.ub[0] > 1.0 => None,
+                _ if b.lo > 0.5 => Some(true),
+                _ => (b.hi < 0.5).then_some(false),
+            };
+            let before: Vec<_> = part.variables.iter().zip(&box_).map(of).collect();
+            let mut known = before.clone();
+            if !settle(&formulas, &mut known) {
+                return None;
+            }
+            if known == before {
+                return Some(known);
+            }
+            for (v, value) in part.variables.iter_mut().zip(&known) {
+                if let Some(value) = value {
+                    let value = f64::from(u8::from(*value));
+                    (v.lb[0], v.ub[0]) = (value, value);
+                }
+            }
+        }
+    }
+
+    /// [`Self::others`] where the names in `known` have these values. A disjunction whose
+    /// names say what is chosen has its rows written to `part` and is gone.
+    fn left(&self, part: ModelRepr, known: &[Option<bool>]) -> (ModelRepr, Vec<Logic>) {
+        let (mut w, mut others) = (Writer::new(part), Vec::new());
+        for item in &self.others {
+            if let Logic::Either {
+                alternatives,
+                groups,
+                names,
+                ..
+            } = item
+            {
+                // A group comes after the one it is under.
+                let mut chosen = vec![false; alternatives.len()];
+                let on = |k: &&usize| names[**k].is_some_and(|z| known[z] == Some(true));
+                let whole = groups.iter().all(|g| {
+                    let k = g.members.iter().find(on);
+                    let off = g.under.is_some_and(|p| !chosen[p]);
+                    if let (false, Some(&k)) = (off, k) {
+                        chosen[k] = true;
+                    }
+                    off || k.is_some()
+                });
+                if whole {
+                    for k in (0..chosen.len()).filter(|&k| chosen[k]) {
+                        for r in &alternatives[k] {
+                            w.whole_row(&r.terms, r.rest, r.lower, r.upper, "a case");
+                        }
+                        for (z, v) in name_rows(groups, names, k) {
+                            w.row(&[(z, 1.0)], v, v, "a name");
+                        }
+                    }
+                    continue;
+                }
+            }
+            others.push(item.clone());
+        }
+        (w.model, others)
     }
 
     /// `choice` with the case of each group that has only one left by [`Self::refuted`];
@@ -224,18 +373,60 @@ impl Search<'_> {
         Some(choice)
     }
 
-    /// [`Self::part`], solved.
-    pub(crate) fn ask(&self, choice: &Choice, run: &mut Run) -> Result<Answer, Refusal> {
-        let lowered = Lowered::new(self.part(choice), self.others.clone(), run.deadline)
-            .map_err(Refusal::NoFiniteBound)?;
-        let s = run.solve(lowered.model()).map_err(Refusal::Model)?;
+    /// [`Self::part`] with the constraints that are no rows; `None` where propagation refutes
+    /// it.
+    fn lowered(&self, choice: &Choice, run: &Run) -> Result<Option<Lowered>, Refusal> {
+        let (mut part, mut others) = (self.part(choice), self.others.clone());
+        if (others.iter()).any(|o| matches!(o, Logic::Either { .. })) {
+            let Some(known) = self.implied(part.clone(), run) else {
+                return Ok(None);
+            };
+            (part, others) = self.left(part, &known);
+        }
+        let lowered = Lowered::new(part, others, run.deadline);
+        lowered.map(Some).map_err(Refusal::NoFiniteBound)
+    }
+
+    fn answer(&self, lowered: &Lowered, s: Solution, run: &Run) -> Answer {
         let s = lowered.judge(s, self.opts, run.deadline);
         let sign = sign(self.base);
-        Ok(Answer {
+        Answer {
             status: s.status,
             bound: bound_said(s.status, s.bound.map(|b| sign * b)),
             point: s.objective.map(|v| sign * v).zip(s.x),
-        })
+        }
+    }
+
+    /// The model with the rows of `choice`, solved.
+    pub(crate) fn ask(&self, choice: &Choice, run: &mut Run) -> Result<Answer, Refusal> {
+        let Some(lowered) = self.lowered(choice, run)? else {
+            return Ok(Answer {
+                status: SolveStatus::Infeasible,
+                bound: f64::INFINITY,
+                point: None,
+            });
+        };
+        let s = run.solve(lowered.model()).map_err(Refusal::Model)?;
+        Ok(self.answer(&lowered, s, run))
+    }
+
+    /// The first point the local solver finds for `choice`, as value and point.
+    pub(crate) fn ask_local(
+        &self,
+        choice: &Choice,
+        run: &Run,
+    ) -> Result<Option<(f64, Vec<f64>)>, Refusal> {
+        let Some(lowered) = self.lowered(choice, run)? else {
+            return Ok(None);
+        };
+        let opts = SolveOptions {
+            time_limit: (run.deadline).map(|d| d.saturating_duration_since(Instant::now())),
+            start: None,
+            log: None,
+            ..self.opts.clone()
+        };
+        let s = crate::tasks::local(lowered.model(), &opts).map_err(Refusal::Model)?;
+        Ok(self.answer(&lowered, s, run).point)
     }
 
     /// The groups that need a case and have none, as disjunction and group.
@@ -277,17 +468,23 @@ impl Search<'_> {
         }
     }
 
+    /// The cases of a group from the nearest to `x` on.
+    pub(crate) fn by_distance(&self, (e, g): (usize, usize), x: &[f64]) -> Vec<usize> {
+        let either = &self.eithers[e];
+        let mut all: Vec<(f64, usize)> = (either.groups[g].members.iter())
+            .map(|&k| (self.missed(e, k, x), k))
+            .collect();
+        all.sort_by(|a, b| a.0.total_cmp(&b.0));
+        all.into_iter().map(|a| a.1).collect()
+    }
+
     /// By how much `x` misses the nearest case of a group, relative to the sides, and
     /// which one that is. A group without cases is missed by any point.
     fn group(&self, e: usize, g: usize, x: &[f64]) -> (f64, Option<usize>) {
         let either = &self.eithers[e];
         let mut nearest = (f64::INFINITY, None);
         for &k in &either.groups[g].members {
-            let rows = either.alternatives[k].iter().map(|r| self.off(r, x));
-            let within = (either.groups.iter().enumerate())
-                .filter(|(_, inner)| inner.under == Some(k))
-                .map(|(inner, _)| self.group(e, inner, x).0);
-            let off = rows.chain(within).fold(0.0, f64::max);
+            let off = self.missed(e, k, x);
             if off < nearest.0 || nearest.1.is_none() {
                 nearest = (off, Some(k));
             }
@@ -295,22 +492,16 @@ impl Search<'_> {
         nearest
     }
 
-    fn off(&self, row: &LogicRow, x: &[f64]) -> f64 {
-        let linear: f64 = row.terms.iter().map(|&(j, a)| a * x[j]).sum();
-        let v = linear + row.rest.map_or(0.0, |r| self.base.arena.evaluate(r, x));
-        let by = |by: f64, side: f64| {
-            if side.is_finite() {
-                by / side.abs().max(1.0)
-            } else {
-                0.0
-            }
-        };
-        match v.is_nan() {
-            true => f64::INFINITY,
-            false => by(row.lower - v, row.lower)
-                .max(by(v - row.upper, row.upper))
-                .max(0.0),
-        }
+    /// By how much `x` misses case `k` of a disjunction, with those in it.
+    fn missed(&self, e: usize, k: usize, x: &[f64]) -> f64 {
+        let either = &self.eithers[e];
+        let rows = either.alternatives[k]
+            .iter()
+            .map(|r| off(&self.base.arena, r, x));
+        let within = (either.groups.iter().enumerate())
+            .filter(|(_, inner)| inner.under == Some(k))
+            .map(|(inner, _)| self.group(e, inner, x).0);
+        rows.chain(within).fold(0.0, f64::max)
     }
 }
 

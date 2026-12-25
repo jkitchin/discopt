@@ -5,6 +5,8 @@ use discopt_solver::ObjectiveSense::{Maximize, Minimize};
 use discopt_solver::VarType::{Continuous, Integer};
 use discopt_solver::{Case, Constr, Expr, Model, ModelError, Outcome, SolveStatus, Var};
 
+mod named;
+
 const INF: f64 = f64::INFINITY;
 
 /// `lower <= a x + b y + c z + curve <= upper`
@@ -130,8 +132,9 @@ impl Sample {
         }
     }
 
-    fn model(&self, rows: Option<&[Row]>) -> (Model, Vec<Constr>) {
-        let (mut m, mut disjunctions) = (Model::new(), Vec::new());
+    /// The model without the disjunctions, and its variables.
+    fn bare(&self) -> (Model, [Var; 3]) {
+        let mut m = Model::new();
         let v = [
             m.add_var(Continuous, -4.0, 4.0).unwrap(),
             m.add_var(Continuous, -3.0, 4.0).unwrap(),
@@ -139,12 +142,19 @@ impl Sample {
         ];
         let sense = if self.most { Maximize } else { Minimize };
         m.set_objective(sense, body(&self.goal, &v) + 1.5).unwrap();
-        let mut add = |r: &Row| {
-            m.add_constraint(r.lower, body(r, &v), r.upper).unwrap();
-        };
-        add(&self.always);
+        let r = &self.always;
+        m.add_constraint(r.lower, body(r, &v), r.upper).unwrap();
+        (m, v)
+    }
+
+    fn model(&self, rows: Option<&[Row]>) -> (Model, Vec<Constr>) {
+        let ((mut m, v), mut disjunctions) = (self.bare(), Vec::new());
         match rows {
-            Some(rows) => rows.iter().for_each(add),
+            Some(rows) => {
+                for r in rows {
+                    m.add_constraint(r.lower, body(r, &v), r.upper).unwrap();
+                }
+            }
             None => {
                 for cases in &self.all {
                     let cases = cases.iter().map(|n| case(n, &v)).collect();

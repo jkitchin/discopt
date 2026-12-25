@@ -13,7 +13,7 @@ says so. "In core" means that the code is in `discopt-core` but the crate does n
 `Model.solve()` and the crate run the same Rust search, the spatial kernel, on most nonconvex models, and the same MILP engine on linear
 ones. The gap is what Python does around them, in five groups:
 
-1. **Models the crate cannot express**: vectors, and logic over the cases of disjunctions. The other refusals are closed (section 2).
+1. **Models the crate cannot express**: vectors. The other refusals are closed (section 2).
 2. **Work before the search**: mostly closed (section 3).
 3. **Feasible points**: Python has more than 25 heuristics, the crate about fifteen (section 4).
 4. **Results and hooks**: closed (section 6).
@@ -50,7 +50,7 @@ What Python has and the crate does not:
 | | Python | Size |
 |---|---|---|
 | Vectors, matrix products, norms as expressions | scalarised | the crate's API has scalars only; a model of arrays that Python built is taken row by row |
-| Boolean logic, piecewise and table functions | `gdp_reformulate.py`, `gdp/`, `modeling/` | about 12,000 lines; the crate has indicators and disjunctions over any expression, nested too (section 6), semi-continuous variables, SOS1 and SOS2 |
+| Boolean logic, piecewise and table functions | `gdp_reformulate.py`, `gdp/`, `modeling/` | about 12,000 lines; the crate has indicators and disjunctions over any expression, nested and with named cases (`Case::named`), logic over 0/1 variables (`Formula`, `Model::add_logic`), piecewise linear functions in the four encodings of Python (`Model::add_piecewise`), semi-continuous variables, SOS1 and SOS2 |
 
 Accepted is not solved: of the 212, 36 were proved in 6 s and 42 ended without a finite bound.
 
@@ -128,16 +128,18 @@ Disjunctive programming: every method of `gdp/` has its counterpart. None of the
 |---|---|
 | `algorithms/lbb.py`, `enumerate.py` | `Model::solve_cases`, branch and bound over the cases without any big-M |
 | `algorithms/loa.py`, `gloa.py`, `ric.py`, `master.py` | `Model::solve_logic_oa`, one global method: a MILP over the cases and a global solve per proposal. The master's planes have a constant from a proven solve, so they are valid for functions that are not convex too |
-| `algorithms/ldsda.py` | `Model::solve_case_search`, a point without a bound. A start is the nearest choice to a point; named groups of Booleans have no counterpart, as cases have no names |
+| `algorithms/ldsda.py` | `Model::solve_case_search` over the cases, `Model::solve_choice_search` over named lists of 0/1 variables; both a point without a bound. A start is the choice nearest to a point that propagation does not refute |
+| `algorithms/init.py` | not ported: it only chooses the cases the master gets its first cuts from. `solve_logic_oa` starts from the model without the disjunctions, and proves the same whatever comes first |
 | big-M, `mbigm`, `bound_pretransform.py` | option `disjunctions`: `big_m`, or `multiple_big_m` with a number per other case from an LP each. For rows on one variable these are the rows of the pretransformation |
-| hull | `disjunctions = hull`: linear rows, and the perspective of convex ones if the whole model stays convex with them. Others stay big-M, where Python also writes homogenized and lifted forms |
-| `partition.py` | `disjunctions = split`: one part per group of terms with no variable in common. The caller does not choose the parts |
+| hull | `disjunctions = hull`: linear rows, and the perspective of convex ones if the whole model stays convex with them; others stay big-M. `whole_hull` writes these too, homogenized or lifted as Python does by default, with the box of each case for its copies. Not there: the conic form of separable convex quadratics (`_conic_hull_body`), another way to write the same perspective |
+| `partition.py` | `disjunctions = split`: one part per group of terms with no variable in common, at most `split_parts` of them, or the parts of `Model::set_split_parts` |
 | `basic_step.py` | `Model::combine_disjunctions`, nested ones too |
-| `propagate.py` | in `cases.rs`: cases that propagation refutes are dropped, and a disjunction with one case left has it. The crate has no logic expressions over cases, so there is no logic to evaluate |
+| `propagate.py` | in `cases.rs`: cases that propagation refutes are dropped, and a disjunction with one case left has it. Formulas (`formula.rs`) are evaluated with what is known so far and fix what follows from it, in turn with the bounds |
+| `simplex`, `binary_multiplication` (`_relax/`) | `disjunctions = weights` and `products`, neither needs a bound |
 | `user_big_m.py` | not needed: Python takes a given number only if its own interval or LP proves it, and no such number is below the one that `multiple_big_m` computes with the same two |
 | `cuttingplane.py` | not needed: `hull_cuts.rs` separates the same rows inside the convex method, and `hull` has all of them at once |
 | `bilinear.py` | not needed: the hull of `v = b x` for a 0/1 `b` is its four McCormick rows, which `products.rs` and the spatial kernel write |
-| `state.py`, `tree.py` | the inside of `cases.rs` |
+| `state.py`, `tree.py` | the inside of `cases.rs`. A case is chosen for good by fixing its name (`set_bounds`) |
 
 ## 7. What stays in Python
 

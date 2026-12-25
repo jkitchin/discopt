@@ -8,7 +8,8 @@
 //! carries a large bound tolerates more than the condition it stands for, so every
 //! point is judged again on the condition itself ([`Lowered::settle`]).
 
-use crate::disjunct::{self, Either, Writing};
+use crate::disjunct::{self, Either, Parts, Writing};
+use crate::formula::{self, Node};
 use crate::linear::gap_closed;
 use crate::model::{add_column, push_sides, scaled, sum_of, VarData};
 use crate::solve;
@@ -66,13 +67,60 @@ pub(crate) enum Logic {
         alternatives: Vec<Vec<LogicRow>>,
         groups: Vec<Group>,
         how: Writing,
+        /// The column of the name of each alternative that has one. With a name among them
+        /// one alternative of a group is chosen, and it is the one whose name is 1.
+        names: Vec<Option<usize>>,
+        parts: Parts,
     },
+    /// The formula is true.
+    Formula { name: String, node: Node<usize> },
     /// At most `most` (1 or 2) neighbours among `members` are not zero.
     Sos {
         name: String,
         most: usize,
         members: Vec<usize>,
     },
+}
+
+/// The row `column = value`.
+pub(crate) fn fixed(column: usize, value: f64) -> LogicRow {
+    LogicRow {
+        terms: vec![(column, 1.0)],
+        rest: None,
+        lower: value,
+        upper: value,
+    }
+}
+
+/// By how much `x` misses `row`, relative to its sides.
+pub(crate) fn off(arena: &ExprArena, row: &LogicRow, x: &[f64]) -> f64 {
+    let linear: f64 = row.terms.iter().map(|&(j, a)| a * x[j]).sum();
+    let v = linear + row.rest.map_or(0.0, |r| arena.evaluate(r, x));
+    if v.is_nan() {
+        return f64::INFINITY;
+    }
+    let by = |by: f64, side: f64| match side.is_finite() {
+        true => by / side.abs().max(1.0),
+        false => 0.0,
+    };
+    by(row.lower - v, row.lower)
+        .max(by(v - row.upper, row.upper))
+        .max(0.0)
+}
+
+/// The names and the value each has where alternative `k` is the chosen one of its group:
+/// 1 for its own, 0 for those beside it and for all under these.
+pub(crate) fn name_rows(groups: &[Group], names: &[Option<usize>], k: usize) -> Vec<(usize, f64)> {
+    let mut out: Vec<_> = names[k].map(|z| (z, 1.0)).into_iter().collect();
+    let own = groups.iter().find(|g| g.members.contains(&k));
+    let own = own.expect("every alternative is in a group");
+    let mut off: Vec<usize> = own.members.iter().copied().filter(|&j| j != k).collect();
+    while let Some(j) = off.pop() {
+        out.extend(names[j].map(|z| (z, 0.0)));
+        let under = groups.iter().filter(|g| g.under == Some(j));
+        off.extend(under.flat_map(|g| &g.members));
+    }
+    out
 }
 
 /// A model without [`Logic`], and the way back from its points.
@@ -82,7 +130,8 @@ pub(crate) struct Lowered {
     logic: Vec<Logic>,
     /// `base` with the logic as rows and extra binaries; `None` when there is none.
     full: Option<ModelRepr>,
-    /// For each of `logic`, its extra binaries: one per alternative; per member of an
+    /// For each of `logic`, its extra binaries: one per alternative, or its name, and none for
+    /// weights; per member of an
     /// SOS1 (`None` for a member that is its own); per pair of neighbours of an SOS2.
     pub(crate) switches: Vec<Vec<Option<usize>>>,
 }
@@ -132,6 +181,16 @@ impl Writer {
         }
         let body = sum_of(arena, parts);
         push_sides(&mut self.model.constraints, body, lower, upper, name);
+    }
+
+    /// `terms + rest` as an expression.
+    pub(crate) fn whole(&mut self, terms: &[(usize, f64)], rest: Option<ExprId>) -> ExprId {
+        let mut parts = Vec::new();
+        if !terms.is_empty() || rest.is_none() {
+            parts.push(self.sum(terms, 0.0));
+        }
+        parts.extend(rest);
+        sum_of(&mut self.model.arena, parts)
     }
 
     /// `terms + constant` as an expression.
@@ -240,17 +299,25 @@ impl Lowered {
                     alternatives,
                     groups,
                     how,
+                    names,
+                    parts,
                 } => {
                     let either = Either {
                         name,
                         alternatives,
                         groups,
+                        names,
+                        parts,
                         how: *how,
                     };
                     let (columns, more) =
                         disjunct::write(&mut w, base, bounds, &either, perspective, deadline)?;
                     curved |= more;
-                    switches.push(columns.into_iter().map(Some).collect());
+                    switches.push(columns);
+                }
+                Logic::Formula { name, node } => {
+                    formula::write(&mut w, node, true, name);
+                    switches.push(Vec::new());
                 }
                 Logic::Sos {
                     name,
@@ -395,14 +462,12 @@ impl Lowered {
     }
 
     /// `base` with the rows `x`, a point of [`Self::model`], switches on, and the
-    /// variables its SOS choices leave out fixed at 0. `None` when such a variable cannot
-    /// be 0, or no alternative is chosen.
+    /// variables its SOS choices leave out fixed at 0, as the names of alternatives are at
+    /// their values. `None` when such a variable cannot have that value, no alternative is
+    /// chosen, or a formula is not true.
     pub(crate) fn chosen(&self, x: &[f64]) -> Option<ModelRepr> {
         let mut w = Writer::new(self.base.clone());
         for (item, columns) in self.logic.iter().zip(&self.switches) {
-            let mut write = |row: &LogicRow, name: &str| {
-                w.whole_row(&row.terms, row.rest, row.lower, row.upper, name);
-            };
             match item {
                 Logic::Indicator {
                     name,
@@ -411,24 +476,62 @@ impl Lowered {
                     row,
                 } => {
                     if (x[*switch].round() == 1.0) == *when {
-                        write(row, name);
+                        w.whole_row(&row.terms, row.rest, row.lower, row.upper, name);
                     }
                 }
                 Logic::Either {
                     name,
                     alternatives,
                     groups,
+                    names,
                     ..
                 } => {
-                    let on = |k: &&usize| columns[**k].is_some_and(|j| x[j].round() == 1.0);
+                    // Without columns it is the nearest one.
+                    let mut far = vec![0f64; alternatives.len()];
+                    if columns.iter().all(Option::is_none) {
+                        for (k, rows) in alternatives.iter().enumerate().rev() {
+                            let names = name_rows(groups, names, k).into_iter();
+                            let names = names.map(|(z, v)| (x[z] - v).abs());
+                            let rows = rows.iter().map(|r| off(&self.base.arena, r, x));
+                            let inner = groups.iter().filter(|g| g.under == Some(k));
+                            let least = |g: &Group| {
+                                let all = g.members.iter().map(|&j| far[j]);
+                                all.fold(f64::INFINITY, f64::min)
+                            };
+                            let inner = inner.map(least);
+                            far[k] = rows.chain(names).chain(inner).fold(0.0, f64::max);
+                        }
+                    }
+                    let pick = |group: &Group| {
+                        let mut all = group.members.iter().copied();
+                        if columns.iter().any(Option::is_some) {
+                            return all.find(|&k| columns[k].is_some_and(|j| x[j].round() == 1.0));
+                        }
+                        all.min_by(|&a, &b| far[a].total_cmp(&far[b]))
+                    };
                     // A group comes after the one it is under.
                     let mut chosen = vec![false; alternatives.len()];
                     for group in groups {
                         if group.under.is_none_or(|k| chosen[k]) {
-                            let k = *group.members.iter().find(on)?;
+                            let k = pick(group)?;
                             chosen[k] = true;
-                            alternatives[k].iter().for_each(|row| write(row, name));
+                            for row in &alternatives[k] {
+                                w.whole_row(&row.terms, row.rest, row.lower, row.upper, name);
+                            }
+                            for (z, value) in name_rows(groups, names, k) {
+                                let v = &mut w.model.variables[z];
+                                if v.lb[0] > value || v.ub[0] < value {
+                                    return None;
+                                }
+                                (v.lb[0], v.ub[0]) = (value, value);
+                            }
                         }
+                    }
+                }
+                Logic::Formula { node, .. } => {
+                    let known: Vec<_> = x.iter().map(|v| Some(v.round() == 1.0)).collect();
+                    if formula::truth(node, &known) != Some(true) {
+                        return None;
                     }
                 }
                 Logic::Sos { most, members, .. } => {

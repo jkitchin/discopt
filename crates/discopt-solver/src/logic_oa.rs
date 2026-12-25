@@ -23,7 +23,7 @@
 use crate::benders::{lowered, near, sign, Run};
 use crate::blocks;
 use crate::cases::{Choice, Refusal, Search};
-use crate::disjunct::Writing;
+use crate::disjunct::{Parts, Writing};
 use crate::logic::{implied_bounds, largest, Logic, LogicRow, Lowered, Writer, INF};
 use crate::{Model, ModelError, Outcome};
 use discopt_core::bnb::spatial_solve::{Solution, SolveOptions, SolveStatus};
@@ -392,9 +392,12 @@ impl<'a> Master<'a> {
                     .map(|rows| rows.iter().filter(bounded).cloned().collect())
                     .collect(),
                 groups: either.groups.clone(),
+                // The rows of a case fix them.
+                names: vec![None; either.alternatives.len()],
+                parts: Parts::Most(usize::MAX),
                 how: match either.how {
-                    Writing::Hull | Writing::Split => Writing::Hull,
-                    Writing::BigM | Writing::MultipleBigM => Writing::BigM,
+                    Writing::Hull | Writing::WholeHull | Writing::Split => Writing::Hull,
+                    _ => Writing::BigM,
                 },
             })
             .collect();

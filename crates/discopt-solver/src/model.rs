@@ -1,8 +1,9 @@
 //! A model built in memory, edited and solved again.
 
-use crate::disjunct::Writing;
+use crate::disjunct::{Parts, Writing};
+use crate::formula::{Formula, Node};
 use crate::kept::{Kept, Part, Places};
-use crate::logic::{Group, Logic, LogicRow, Lowered};
+use crate::logic::{name_rows, Group, Logic, LogicRow, Lowered};
 use crate::pounce_local::{check_options, OptionFault};
 use crate::solve;
 use discopt_core::bnb::elementary::Elementary;
@@ -13,7 +14,7 @@ use discopt_core::expr::{
     ObjectiveSense, UnOp, VarInfo, VarType,
 };
 use discopt_core::operator::{Operator, Registration};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub, SubAssign};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -62,13 +63,15 @@ pub enum ModelError {
     },
     /// The variable is read by the named part of the model, so it cannot be deleted.
     InUse(String),
-    /// An indicator's switch must be a variable that only takes 0 and 1.
+    /// An indicator's switch, the name of a case and the variables of a formula must be
+    /// variables that only take 0 and 1.
     NotBinary,
     /// The outcome is of another model, or of this one before an edit.
     Outdated,
     /// A file that cannot be read as a model.
     BadFile(String),
-    /// An SOS constraint names a variable twice.
+    /// An SOS constraint or the parts for `split` name a variable twice, or a disjunction two
+    /// of its cases by one.
     Repeated,
     /// An SOS or either-or constraint has no sides and no coefficients to change.
     NoSides,
@@ -89,6 +92,8 @@ pub enum ModelError {
     NoFiniteBound(String),
     /// The solver does not cover this model.
     Refused(BuildRefusal),
+    /// A row of a disjunction that [`Model::set_split_parts`] has no part for.
+    NoPart(String),
     /// Why [`Model::combine_disjunctions`] does not take these.
     NotCombined(String),
     /// The solve found no point.
@@ -105,10 +110,14 @@ impl fmt::Display for ModelError {
                 write!(f, "the lower end {lower} is above the upper end {upper}")
             }
             ModelError::InUse(by) => write!(f, "the variable is used by {by}"),
-            ModelError::NotBinary => f.write_str("the indicator's switch is not binary"),
+            ModelError::NotBinary => {
+                f.write_str("a switch, a name or a variable of a formula is not binary")
+            }
             ModelError::Outdated => f.write_str("the model was edited after that solve"),
             ModelError::BadFile(why) => f.write_str(why),
-            ModelError::Repeated => f.write_str("a variable appears twice in one SOS constraint"),
+            ModelError::Repeated => f.write_str(
+                "a variable appears twice in one SOS constraint, disjunction or choice of parts",
+            ),
             ModelError::NoSides => f.write_str("the constraint has no sides or coefficients"),
             ModelError::UnknownOption(name) => write!(f, "there is no option {name:?}"),
             ModelError::BadOption { name, value, why } => {
@@ -120,6 +129,7 @@ impl fmt::Display for ModelError {
             }
             ModelError::NoFiniteBound(what) => write!(f, "no finite bound for {what}"),
             ModelError::Refused(why) => write!(f, "refused: {why}"),
+            ModelError::NoPart(why) => write!(f, "not split: {why}"),
             ModelError::NotCombined(why) => write!(f, "disjunctions not combined: {why}"),
             ModelError::NoPoint => f.write_str("the solve found no point"),
         }
@@ -145,6 +155,7 @@ impl ModelError {
             ModelError::NoSides => "no_sides",
             ModelError::UnknownOption(_) => "unknown_option",
             ModelError::BadOption { .. } => "bad_option",
+            ModelError::NoPart(_) => "no_part",
             ModelError::NoFiniteBound(_) => "no_finite_bound",
             ModelError::Refused(why) => why.kind.name(),
             ModelError::NotCombined(_) => "not_combined",
@@ -752,6 +763,7 @@ fn usable(v: f64) -> bool {
 pub struct Case {
     rows: Vec<(f64, Expr, f64)>,
     within: Vec<Vec<Case>>,
+    name: Option<Var>,
 }
 
 impl Case {
@@ -763,6 +775,37 @@ impl Case {
     /// With `lower <= body <= upper`.
     pub fn row(mut self, lower: f64, body: impl Into<Expr>, upper: f64) -> Self {
         self.rows.push((lower, body.into(), upper));
+        self
+    }
+
+    /// Give the case a name: a 0/1 variable that is 1 where the case is the chosen one, and 0
+    /// where it is not. So [`Model::add_logic`], the rows and the objective can speak of it.
+    ///
+    /// With a name on any of its cases, one case of a disjunction is chosen and not more. The
+    /// rows of the others may hold all the same. Of cases inside another one, one is chosen
+    /// where that is, and none where it is not.
+    ///
+    /// ```
+    /// use discopt_solver::{Case, Formula, Model, ObjectiveSense, VarType};
+    ///
+    /// let mut m = Model::new();
+    /// let x = m.add_var(VarType::Continuous, 0.0, 9.0)?;
+    /// let y = m.add_var(VarType::Continuous, 0.0, 9.0)?;
+    /// let [a, b, c, d] = [0; 4].map(|_| m.add_var(VarType::Binary, 0.0, 1.0).unwrap());
+    /// for (v, low, high) in [(x, a, b), (y, c, d)] {
+    ///     m.add_disjunction(vec![
+    ///         Case::new().named(low).row(1.0, v, 2.0),
+    ///         Case::new().named(high).row(6.0, v, 7.0),
+    ///     ])?;
+    /// }
+    /// m.add_logic(Formula::from(a).implies(d))?;
+    /// m.set_objective(ObjectiveSense::Minimize, 2.0 * x + y + 1.5 * d)?;
+    /// let s = m.solve()?;
+    /// assert_eq!((s.objective, s.value(d)), (Some(9.5), Ok(1.0)));
+    /// # Ok::<(), discopt_solver::ModelError>(())
+    /// ```
+    pub fn named(mut self, name: Var) -> Self {
+        self.name = Some(name);
         self
     }
 
@@ -791,9 +834,33 @@ pub(crate) enum ConstrData {
     /// The row holds when the variable takes the value.
     Indicator(usize, bool, Body, f64, f64),
     /// All rows of at least one of these lists in each group hold.
-    Either(Vec<Vec<(Body, f64, f64)>>, Vec<Group>),
+    Either(Cases),
+    /// The formula, over slots, is true.
+    Formula(Node<usize>),
     /// At most this many neighbours in the list are not zero.
     Sos(usize, Vec<usize>),
+}
+
+/// The cases of a disjunction and of those in it.
+#[derive(Clone, Debug)]
+pub(crate) struct Cases {
+    pub(crate) lists: Vec<Vec<(Body, f64, f64)>>,
+    pub(crate) groups: Vec<Group>,
+    /// The variable that names each case, by slot.
+    pub(crate) names: Vec<Option<usize>>,
+}
+
+impl Cases {
+    /// The rows of case `k` and those that say by the names that it is the chosen one.
+    pub(crate) fn whole(&self, k: usize) -> Vec<(Body, f64, f64)> {
+        let mut rows = self.lists[k].clone();
+        for (slot, value) in name_rows(&self.groups, &self.names, k) {
+            let mut body = Body::default();
+            body.terms.push((slot, 1.0));
+            rows.push((body, value, value));
+        }
+        rows
+    }
 }
 
 /// An optimisation model in memory.
@@ -829,6 +896,9 @@ pub struct Model {
     pub(crate) options: SolveOptions,
     pub(crate) seed: u64,
     disjunctions: Writing,
+    /// Lists of slots for `split`, or the option `split_parts`.
+    parts: Vec<Vec<usize>>,
+    most_parts: usize,
     /// The working copy of the last solve.
     pub(crate) kept: Mutex<Option<Kept>>,
     /// Edits so far.
@@ -869,6 +939,8 @@ impl Model {
             options: SolveOptions::default(),
             seed: 0,
             disjunctions: Writing::BigM,
+            parts: Vec::new(),
+            most_parts: usize::MAX,
             kept: Mutex::new(None),
             edits: 0,
         }
@@ -918,9 +990,11 @@ impl Model {
                 None => false,
                 Some(ConstrData::Row(body, ..)) => body.reads(slot),
                 Some(ConstrData::Indicator(z, _, body, ..)) => *z == slot || body.reads(slot),
-                Some(ConstrData::Either(lists, _)) => {
-                    lists.iter().flatten().any(|r| r.0.reads(slot))
+                Some(ConstrData::Either(cases)) => {
+                    cases.names.contains(&Some(slot))
+                        || cases.lists.iter().flatten().any(|r| r.0.reads(slot))
                 }
+                Some(ConstrData::Formula(node)) => node.reads(&|&s| s == slot),
                 Some(ConstrData::Sos(_, members)) => members.contains(&slot),
             };
             if reads {
@@ -930,6 +1004,7 @@ impl Model {
         self.vars[slot] = None;
         self.touch(Part::Variable(slot));
         self.start.remove(&slot);
+        self.parts.iter_mut().for_each(|p| p.retain(|&s| s != slot));
         Ok(())
     }
 
@@ -964,10 +1039,7 @@ impl Model {
         upper: f64,
     ) -> Result<Constr, ModelError> {
         check_ends(lower, upper)?;
-        let slot = self.var(switch)?;
-        if !self.is_switch(slot) {
-            return Err(ModelError::NotBinary);
-        }
+        let slot = self.switch(switch)?;
         let body = self.body(&body.into())?;
         Ok(self.push(ConstrData::Indicator(slot, when, body, lower, upper)))
     }
@@ -993,7 +1065,7 @@ impl Model {
     ) -> Result<Constr, ModelError> {
         let case = |rows| Case {
             rows,
-            within: Vec::new(),
+            ..Case::default()
         };
         self.add_disjunction(alternatives.into_iter().map(case).collect())
     }
@@ -1022,7 +1094,7 @@ impl Model {
     /// # Ok::<(), discopt_solver::ModelError>(())
     /// ```
     pub fn add_disjunction(&mut self, cases: Vec<Case>) -> Result<Constr, ModelError> {
-        let (mut lists, mut groups) = (Vec::new(), Vec::new());
+        let (mut lists, mut groups, mut names) = (Vec::new(), Vec::new(), Vec::new());
         let mut open = VecDeque::from([(None, cases)]);
         while let Some((under, cases)) = open.pop_front() {
             let mut members = Vec::with_capacity(cases.len());
@@ -1035,11 +1107,35 @@ impl Model {
                     rows.push((self.body(&body)?, lower, upper));
                 }
                 lists.push(rows);
+                let name = case.name.map(|z| self.switch(z)).transpose()?;
+                if name.is_some() && members.iter().any(|&m: &usize| names.get(m) == Some(&name)) {
+                    return Err(ModelError::Repeated);
+                }
+                names.push(name);
                 open.extend(case.within.into_iter().map(|cases| (Some(k), cases)));
             }
             groups.push(Group { under, members });
         }
-        Ok(self.push(ConstrData::Either(lists, groups)))
+        Ok(self.push(ConstrData::Either(Cases {
+            lists,
+            groups,
+            names,
+        })))
+    }
+
+    /// [`add_logic`](Self::add_logic).
+    pub(crate) fn push_formula(&mut self, formula: Formula) -> Result<Constr, ModelError> {
+        let node = formula.0.map(&mut |&v| self.switch(v))?;
+        Ok(self.push(ConstrData::Formula(node)))
+    }
+
+    /// The slot of a variable that is 0 or 1.
+    pub(crate) fn switch(&self, v: Var) -> Result<usize, ModelError> {
+        let slot = self.var(v)?;
+        match self.is_switch(slot) {
+            true => Ok(slot),
+            false => Err(ModelError::NotBinary),
+        }
     }
 
     /// Hold `v` to 0 or `lower..=upper`, whatever its own bounds allow besides.
@@ -1121,7 +1217,9 @@ impl Model {
             ConstrData::Row(_, l, u) | ConstrData::Indicator(_, _, _, l, u) => {
                 (*l, *u) = (lower, upper);
             }
-            ConstrData::Sos(..) | ConstrData::Either(..) => return Err(ModelError::NoSides),
+            ConstrData::Sos(..) | ConstrData::Either(..) | ConstrData::Formula(..) => {
+                return Err(ModelError::NoSides)
+            }
         }
         self.touch(Part::Sides(c.slot));
         Ok(())
@@ -1138,7 +1236,9 @@ impl Model {
             ConstrData::Row(body, ..) | ConstrData::Indicator(_, _, body, ..) => {
                 body.set(slot, value);
             }
-            ConstrData::Sos(..) | ConstrData::Either(..) => return Err(ModelError::NoSides),
+            ConstrData::Sos(..) | ConstrData::Either(..) | ConstrData::Formula(..) => {
+                return Err(ModelError::NoSides)
+            }
         }
         self.touch(Part::Constraint(c.slot));
         Ok(())
@@ -1148,8 +1248,8 @@ impl Model {
     pub fn delete_constraint(&mut self, c: Constr) -> Result<(), ModelError> {
         let own = match self.constr(c)? {
             ConstrData::Row(body, ..) | ConstrData::Indicator(_, _, body, ..) => body.has_own(),
-            ConstrData::Either(lists, _) => lists.iter().flatten().any(|r| r.0.has_own()),
-            ConstrData::Sos(..) => false,
+            ConstrData::Either(cases) => cases.lists.iter().flatten().any(|r| r.0.has_own()),
+            ConstrData::Sos(..) | ConstrData::Formula(..) => false,
         };
         self.constraints[c.slot] = None;
         self.touch(if own {
@@ -1220,13 +1320,23 @@ impl Model {
     /// | `threads` | 0 | threads of the tree search of a linear model; 0 is one per CPU, at most four |
     /// | `random_seed` | 0 | any other whole number shuffles the order of variables and constraints |
     /// | `disjunctions` | `big_m` | how disjunctions are written as rows, see below |
+    /// | `split_parts` | infinite | most parts of a row with `split`, 1 or more |
     /// | `nlp.NAME` | POUNCE's | the option `NAME` of the NLP solver, a number or a word |
     ///
     /// `disjunctions` is a choice between small and tight. `big_m` has one number per row;
     /// `multiple_big_m` one per other case, from an LP each; `hull` a copy of the variables
     /// per case, for the linear rows and, where the whole model stays convex, the convex ones;
-    /// `split` the same with a new variable for each part of a nonlinear row. The last two
+    /// `whole_hull` as `hull` with the other nonlinear rows as well, as polynomials of a higher
+    /// degree or with a function moved to a point of its case, each case with the bounds its own
+    /// rows leave; `split` the hull with a new variable for each part of a nonlinear row, a
+    /// part being the terms with variables in common, or those of
+    /// [`set_split_parts`](Self::set_split_parts). These three
     /// need both ends of each variable in such a row, and write `big_m` without.
+    ///
+    /// Two need no bounds at all. `products` has the switch times the row. `weights` has no
+    /// switches, and averages over the ways to take a row from each case, up to 1024 of them and
+    /// `products` beyond. Both make a linear model nonlinear. In the Python package, where both
+    /// come from, `weights` was slower than the others on every model it was measured on.
     ///
     /// The search for a nonlinear model runs on one thread whatever `threads` says. Set it
     /// to 1 when running many solves at once.
@@ -1267,8 +1377,9 @@ impl Model {
             return Ok(());
         }
         if name == "disjunctions" {
-            self.disjunctions = Writing::named(&given.to_string())
-                .ok_or_else(|| fault("it is big_m, multiple_big_m, hull or split"))?;
+            self.disjunctions = Writing::named(&given.to_string()).ok_or_else(|| {
+                fault("it is big_m, multiple_big_m, hull, whole_hull, split, products or weights")
+            })?;
             return Ok(());
         }
         // A word is no value of the options below, and NaN is none either.
@@ -1293,9 +1404,34 @@ impl Model {
             "max_nodes" if value == f64::INFINITY => o.max_nodes = usize::MAX,
             "max_nodes" => o.max_nodes = count(0.0)?,
             "threads" => o.threads = count(0.0)?,
+            "split_parts" if value == f64::INFINITY => self.most_parts = usize::MAX,
+            "split_parts" => self.most_parts = count(1.0)?,
             "random_seed" => self.seed = count(0.0)? as u64,
             _ => return Err(ModelError::UnknownOption(name.into())),
         }
+        Ok(())
+    }
+
+    /// Choose the parts of the rows that `split` (option `disjunctions`) writes: the terms over
+    /// variables of one list are one part. Every variable of a nonlinear row in a disjunction
+    /// has to be in a list, and those of one term in the same; the solve refuses other models
+    /// with [`ModelError::NoPart`]. Linear terms outside a function need no list. Without lists
+    /// the terms with variables in common are a part, and the option `split_parts`
+    /// limits their number.
+    ///
+    /// Few parts have few new variables, many the tighter rows (Kronqvist, Misener and Tsay
+    /// 2021).
+    pub fn set_split_parts(&mut self, parts: &[Vec<Var>]) -> Result<(), ModelError> {
+        let mut seen = BTreeSet::new();
+        let mut own = Vec::with_capacity(parts.len());
+        for list in parts {
+            let slots = list.iter().map(|&v| self.var(v));
+            own.push(slots.collect::<Result<Vec<usize>, _>>()?);
+            if !own[own.len() - 1].iter().all(|&s| seen.insert(s)) {
+                return Err(ModelError::Repeated);
+            }
+        }
+        self.parts = own;
         Ok(())
     }
 
@@ -1529,27 +1665,44 @@ impl Model {
             lower: lower - body.constant,
             upper: upper - body.constant,
         };
+        // The type of a variable may have changed.
+        let switch = |slot: usize| match self.is_switch(slot) {
+            true => Ok(column[slot]),
+            false => Err(ModelError::NotBinary),
+        };
+        let parts = match self.parts.is_empty() {
+            true => Parts::Most(self.most_parts),
+            false => {
+                let at = |list: &Vec<usize>| list.iter().map(|&s| column[s]).collect();
+                Parts::Of(self.parts.iter().map(at).collect())
+            }
+        };
         let mut out = Vec::new();
         for (k, c) in self.constraints.iter().enumerate() {
             match c {
                 Some(ConstrData::Indicator(z, when, body, lower, upper)) => {
-                    if !self.is_switch(*z) {
-                        return Err(ModelError::NotBinary);
-                    }
                     out.push(Logic::Indicator {
                         name: format!("indicator constraint {k}"),
-                        switch: column[*z],
+                        switch: switch(*z)?,
                         when: *when,
                         row: row(body, *lower, *upper),
                     });
                 }
-                Some(ConstrData::Either(lists, groups)) => out.push(Logic::Either {
-                    groups: groups.clone(),
+                Some(ConstrData::Either(cases)) => out.push(Logic::Either {
+                    groups: cases.groups.clone(),
                     how: self.disjunctions,
                     name: format!("either-or constraint {k}"),
-                    alternatives: (lists.iter())
+                    alternatives: (cases.lists.iter())
                         .map(|rows| rows.iter().map(|(b, l, u)| row(b, *l, *u)).collect())
                         .collect(),
+                    names: (cases.names.iter())
+                        .map(|z| z.map(&switch).transpose())
+                        .collect::<Result<_, _>>()?,
+                    parts: parts.clone(),
+                }),
+                Some(ConstrData::Formula(node)) => out.push(Logic::Formula {
+                    name: format!("logic constraint {k}"),
+                    node: node.map(&mut |&s| switch(s))?,
                 }),
                 Some(ConstrData::Sos(most, members)) if members.len() > *most => {
                     out.push(Logic::Sos {
@@ -1559,6 +1712,20 @@ impl Model {
                     });
                 }
                 _ => {}
+            }
+        }
+        if self.disjunctions == Writing::Split {
+            for item in &out {
+                let Logic::Either {
+                    name, alternatives, ..
+                } = item
+                else {
+                    continue;
+                };
+                if !alternatives.iter().flatten().all(|r| parts.has(arena, r)) {
+                    let why = format!("a term of {name} is over no list of variables");
+                    return Err(ModelError::NoPart(why));
+                }
             }
         }
         Ok(out)

@@ -26,10 +26,12 @@ assert_eq!(s.value(n)?, 3.0); // with x = 5/3
   run `check_operator` on them in your tests.
 - Indicator constraints and either-or constraints over any expression, nested too, SOS
   constraints of type 1 and 2, semi-continuous variables, complementarity, second-order cones.
+- Logic over 0/1 variables (`Formula`, `add_logic`), which can be names of cases, and
+  piecewise linear functions (`add_piecewise`).
 - Disjunctions as big-M rows, as a hull or in between (option `disjunctions`), merged
   (`combine_disjunctions`), or solved over their cases without such rows: by branch and
   bound (`solve_cases`), with a master problem (`solve_logic_oa`), or by a quick search for a
-  good point (`solve_case_search`).
+  good point (`solve_case_search`, `solve_choice_search`).
 - Bounds, types, coefficients, sides, variables and constraints can change between solves.
 - Start points, limits, gaps, a seed, an interrupt flag, a log callback, and every option
   of the NLP solver by name.
