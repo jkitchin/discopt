@@ -1660,6 +1660,28 @@ fn certify_mapped(
     Some(y)
 }
 
+/// `DISCOPT_LP_PRESOLVE_UNAUDITED_START` (#2894): whether a reduced optimum that misses
+/// its own audit still gives the given LP its starting basis. Read once. Default ON;
+/// `=0` discards it, as before #2894, and the caller solves the LP its usual way. Any
+/// other value is refused.
+fn unaudited_start() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("DISCOPT_LP_PRESOLVE_UNAUDITED_START").unwrap_or_default();
+        parse_unaudited_start(&raw).unwrap_or_else(|e| panic!("{e}"))
+    })
+}
+
+fn parse_unaudited_start(raw: &str) -> Result<bool, String> {
+    match raw.trim() {
+        "0" => Ok(false),
+        "" | "1" => Ok(true),
+        t => Err(format!(
+            "DISCOPT_LP_PRESOLVE_UNAUDITED_START={t:?} is not recognized; use 1 or 0"
+        )),
+    }
+}
+
 /// [`solve_presolved`] for an LP in the engine's equality form `A z = b`,
 /// `l <= z <= u` (the pure-LP binding's input): one zero-cost column singleton per
 /// row, if there is one, is read as that row's slack, so the row becomes a range
@@ -1854,6 +1876,9 @@ pub fn solve_equality_presolved(
     if red.status != LpStatus::Optimal || red.basis.col_status.len() != rn {
         return None;
     }
+    if !red_accepted && !unaudited_start() {
+        return None;
+    }
     // #2894: a reduced optimum that misses its own audit still gives a start. Only its
     // basis is used, and the solve of the given LP below audits its own answer. The miss is
     // typically under 10 times the tolerance, from undoing the scaling; declining left
@@ -1963,6 +1988,15 @@ mod tests {
         /// Reduced optima that missed their audit and were used as a start (#2894).
         pub(super) static UNAUDITED_STARTS: std::cell::Cell<usize> =
             const { std::cell::Cell::new(0) };
+    }
+
+    /// `DISCOPT_LP_PRESOLVE_UNAUDITED_START`: default ON, `=0` opts out, else refused.
+    #[test]
+    fn unaudited_start_parse_table() {
+        assert_eq!(super::parse_unaudited_start(""), Ok(true));
+        assert_eq!(super::parse_unaudited_start(" 1 "), Ok(true));
+        assert_eq!(super::parse_unaudited_start("0"), Ok(false));
+        assert!(super::parse_unaudited_start("off").is_err());
     }
 
     /// #2894: a reduced optimum that misses its own audit is a start for the given LP, and

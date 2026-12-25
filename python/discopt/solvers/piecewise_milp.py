@@ -383,7 +383,15 @@ class PiecewiseRelaxation:
     ) -> tuple[Optional[float], Optional[np.ndarray], MILPResult]:
         """One round: ``(bound, x, result)`` with ``bound`` this round's valid lower
         bound (``None`` when it proved none) and ``x`` its best point over the spec's
-        columns. With ``cutoff``, an infeasible MILP proves the bound ``cutoff``."""
+        columns. With ``cutoff``, an infeasible MILP proves the bound ``cutoff``.
+
+        What the bound rests on, in the Rust driver (``bnb/milp_driver.rs``): a node's
+        bound is the Neumaier-Shcherbina safe bound of its LP on the rows given here
+        (``ns_node_bound_enabled``), not a vertex value, so its LP's feasibility
+        tolerance does not enter it, whatever the size of the coefficients.
+        ``INFEASIBLE`` comes only from a finished search on these same rows with no
+        unresolved node (``decide_status``); presolve's own verdict is searched again on
+        them, never returned. The shift below covers rounding, not a missing proof."""
         from discopt.solvers.milp_simplex import solve_milp
 
         c, A_ub, b_ub, A_eq, b_eq, bounds, integ = self.build(cutoff)
@@ -398,7 +406,7 @@ class PiecewiseRelaxation:
         elif res.bound is not None and math.isfinite(res.bound):
             bound = float(res.bound) if cutoff is None else min(float(res.bound), cutoff)
         if bound is not None:
-            # The MILP's rows hold to its feasibility tolerance, not exactly.
+            # For the rounding in the rows' data and in the bound; see the docstring.
             bound -= 1e-6 * max(1.0, abs(bound))
             self.bound = max(self.bound, bound)
         x = None if res.x is None else np.asarray(res.x, dtype=np.float64)[: self.n]
@@ -616,8 +624,11 @@ class FloorHook:
     Called with the tree's incumbent and global bound, it solves the relaxation MILP,
     hands each point to ``primal_hook`` (the tree's own local solve, which verifies what
     it returns) and refines, for as long as its bound leads the tree's and still moves;
-    then it hands control back for good. ``deadline`` is on the ``time.perf_counter``
-    clock, ``gap`` relative.
+    then it hands control back for good. A MILP stopped by its time slice is no proof
+    that a longer one pays: the tree gets as much time as the call took, and the MILP
+    comes back, with twice the slice, only if its bound still leads then. (Finishing it
+    at once cost ``edgecross10-060`` 22 s for no movement, while the tree alone passed
+    that bound.) ``deadline`` is on the ``time.perf_counter`` clock, ``gap`` relative.
     """
 
     def __init__(self, spec: dict, primal_hook, deadline: float, gap: float):
@@ -626,6 +637,9 @@ class FloorHook:
         self.deadline = deadline
         self.gap = gap
         self.stats: dict = {"calls": 0, "rounds": 0, "wall_s": 0.0, "points": 0}
+        self.relax: Optional[PiecewiseRelaxation] = None
+        self.slice_s = 0.0  # what one MILP may take
+        self.budget_s = 0.0  # what all calls together may take
 
     def _local_solve(self, x, incumbent):
         """The MILP point made feasible by :meth:`PiecewiseRelaxation.local_solve`, then
@@ -637,14 +651,19 @@ class FloorHook:
     def __call__(self, incumbent, global_bound):
         t0 = time.perf_counter()
         self.stats["calls"] += 1
-        relax = self.relax = PiecewiseRelaxation(self.spec)
-        inc, best, stalled = incumbent, None, 0
         left = max(0.0, self.deadline - t0)
-        stop = t0 + TOTAL_SHARE * left
-        slice_s = FIRST_SHARE * left
+        relax = self.relax
+        if relax is None:
+            relax = self.relax = PiecewiseRelaxation(self.spec)
+            self.slice_s = FIRST_SHARE * left
+            self.budget_s = TOTAL_SHARE * left
+        elif not relax.bound > global_bound:
+            return None, None, None  # the tree caught up by itself
+        inc, best, stalled, again = incumbent, None, 0, False
+        stop = t0 + min(self.budget_s - self.stats["wall_s"], TOTAL_SHARE * left)
         while (room := stop - time.perf_counter()) > 0.5:
             before = relax.bound
-            _, x, res = relax.solve(min(slice_s, room), cutoff=inc, gap=self.gap)
+            _, x, res = relax.solve(min(self.slice_s, room), cutoff=inc, gap=self.gap)
             if x is not None and self.primal_hook is not None:
                 got = self._local_solve(x, inc)
                 if got is not None:
@@ -655,11 +674,9 @@ class FloorHook:
             if not relax.bound > global_bound:
                 break  # the tree does better
             if res.status not in (SolveStatus.OPTIMAL, SolveStatus.INFEASIBLE):
-                if slice_s >= room:
-                    break
-                slice_s = left  # it leads unfinished: let it finish
-                continue
-            slice_s = left
+                again = self.slice_s < room
+                self.slice_s *= 2.0
+                break
             if inc is not None and math.isfinite(before):
                 small = relax.bound - before < STALL_SHARE * (inc - before)
                 stalled = stalled + 1 if small else 0
@@ -668,5 +685,7 @@ class FloorHook:
             if x is None or relax.refine(x) == 0:
                 break
         self.stats["rounds"] = relax.rounds
-        self.stats["wall_s"] += time.perf_counter() - t0
-        return (relax.bound if math.isfinite(relax.bound) else None), best, None
+        spent = time.perf_counter() - t0
+        self.stats["wall_s"] += spent
+        floor = relax.bound if math.isfinite(relax.bound) else None
+        return floor, best, spent if again else None

@@ -116,6 +116,8 @@ def test_point_box_builds_only_what_is_read():
     assert math.isclose(float(ad.value.lo), float(ad.value.hi), abs_tol=1e-9)
     assert {v.name for v in box} == {"x", "y", "z"}
     assert _netgen()._variables[0] not in box  # another model's variable
+    fresh, v0 = _point_box(m, xh), m._variables[0]
+    assert float(fresh.get(v0).lo) == 1.0 and fresh.get(_netgen()._variables[0]) is None
     with pytest.raises(KeyError):
         box[_netgen()._variables[0]]
     assert _point_box(m, xh[:-1]) is None

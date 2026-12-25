@@ -361,6 +361,11 @@ class _PointBox(dict):
         self[v] = out = Interval(vals.copy(), vals.copy())
         return out
 
+    def get(self, v, default=None):
+        """As ``self[v]``: ``dict.get`` would miss an entry not built yet. ``len`` and
+        iteration still see only the entries built so far."""
+        return self[v] if v in self else default
+
 
 def _point_box(model, xh):
     total = sum(v.size for v in model._variables)

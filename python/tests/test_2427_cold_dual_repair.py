@@ -129,6 +129,9 @@ def test_repair_never_exceeds_the_lp_optimum_on_random_lps():
         pytest.param(None, _HDA_ROOT_DISTRIBUTED, id="shipped"),
         # The LP the #2427 reference was measured on.
         pytest.param("0", _HDA_ROOT_TODAY, id="undistributed"),
+        # The same LP on the default pivot rule (#2894): the same optimum at another dual
+        # vertex, whose safe bound is the shipped LP's, 7e-7 relative below that.
+        pytest.param("0", _HDA_ROOT_DISTRIBUTED, id="undistributed_default_pivots"),
     ],
 )
 def test_hda_root_is_fast_and_no_looser_by_default(monkeypatch, request, distribute, reference):
@@ -142,9 +145,9 @@ def test_hda_root_is_fast_and_no_looser_by_default(monkeypatch, request, distrib
     if distribute is None:
         monkeypatch.delenv("DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS", raising=False)
     else:
-        # #2894's pivot refusal reaches the same LP optimum at another dual vertex, whose
-        # safe bound is 7e-7 below this reference (``test_row_filter_loose_bound.py``).
-        if rerun_with_env(request, {"DISCOPT_LP_PRIMAL_PIVOT_REFUSAL": "0"}):
+        # The #2427 reference belongs to the pivot rule before #2894.
+        refusal = "0" if reference == _HDA_ROOT_TODAY else "1"
+        if rerun_with_env(request, {"DISCOPT_LP_PRIMAL_PIVOT_REFUSAL": refusal}):
             return
         monkeypatch.setenv("DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS", distribute)
     m = from_nl(str(_HDA))

@@ -304,7 +304,9 @@ class _RowBounds:
     """What one linear row, over the declared box, implies about an open variable.
 
     ``lower(j)`` is ``max`` over the linear rows holding ``x_j`` of the bound each gives
-    when its other variables sit at their worst declared bound, in exact arithmetic.
+    when its other variables sit at their worst declared bound, in exact arithmetic on
+    the row's float coefficients as ``_affine_terms`` returns them (a coefficient the
+    model writes as ``0.1 * 3`` has been rounded once by then).
     One step, not a fixpoint: a bound found here is not fed back. The rows are read at
     the first question, so a model whose cones are signed by the box pays nothing.
     """

@@ -226,6 +226,9 @@ _HDA_ROOT_DISTRIBUTED = -7062.851341697054
         pytest.param(None, _HDA_ROOT_DISTRIBUTED, id="shipped"),
         # The LP the #2236 reference was measured on.
         pytest.param("0", _HDA_ROOT_CLEANUP_OFF, id="undistributed"),
+        # The same LP on the default pivot rule (#2894): another dual vertex, whose safe
+        # bound is the shipped LP's, 7e-7 relative below the reference above.
+        pytest.param("0", _HDA_ROOT_DISTRIBUTED, id="undistributed_default_pivots"),
     ],
 )
 def test_cleanup_root_is_not_looser_than_the_failed_lp_path(
@@ -238,10 +241,9 @@ def test_cleanup_root_is_not_looser_than_the_failed_lp_path(
     if distribute is None:
         monkeypatch.delenv("DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS", raising=False)
     else:
-        # With #2894's pivot refusal the same LPs reach the same optimum (-7062.846159) at
-        # another dual vertex, whose safe bound is the shipped LP's reference, 6e-7 below
-        # this one. The reference belongs to the old path, so it is compared there.
-        if rerun_with_env(request, {"DISCOPT_LP_PRIMAL_PIVOT_REFUSAL": "0"}):
+        # The clean-up-OFF reference belongs to the pivot rule before #2894.
+        refusal = "0" if reference == _HDA_ROOT_CLEANUP_OFF else "1"
+        if rerun_with_env(request, {"DISCOPT_LP_PRIMAL_PIVOT_REFUSAL": refusal}):
             return
         monkeypatch.setenv("DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS", distribute)
     res = _root_bound()

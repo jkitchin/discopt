@@ -7,7 +7,7 @@ import discopt.solver as solver
 import numpy as np
 import pytest
 from discopt import _rust
-from discopt.solvers import SolveStatus, piecewise_milp
+from discopt.solvers import MILPResult, SolveStatus, piecewise_milp
 from discopt.solvers.milp_simplex import solve_milp
 from discopt.solvers.piecewise_milp import FloorHook, PiecewiseRelaxation, _atom
 
@@ -212,6 +212,58 @@ def test_an_error_in_the_hook_is_raised():
 
     with pytest.raises(ZeroDivisionError, match="hook"):
         _tree(_mixed(), boom)
+
+
+def _scripted_hook(monkeypatch, script, clock):
+    """A :class:`FloorHook` on a fake clock whose ``i``-th MILP takes
+    ``script[i] = (seconds, status, bound)``, cut to its slice; the slices asked for."""
+    slices: list[float] = []
+
+    class Relax:
+        def __init__(self, spec):
+            self.bound, self.rounds = -np.inf, 0
+
+        def solve(self, time_limit, cutoff=None, gap=1e-4):
+            wall, status, bound = script[self.rounds]
+            slices.append(time_limit)
+            clock[0] += min(wall, time_limit)
+            self.rounds += 1
+            self.bound = max(self.bound, bound)
+            return bound, None, MILPResult(status=status, bound=bound)
+
+    monkeypatch.setattr(piecewise_milp, "PiecewiseRelaxation", Relax)
+    monkeypatch.setattr(piecewise_milp.time, "perf_counter", lambda: clock[0])
+    return FloorHook({}, None, clock[0] + 100.0, 1e-4), slices
+
+
+def test_an_unfinished_milp_hands_back_and_returns_only_while_it_leads(monkeypatch):
+    """It was solved again at once with all the time left: on ``edgecross10-060`` 22 s for
+    no movement, where the tree alone passes that bound."""
+    clock = [0.0]
+    cut = (1e9, SolveStatus.ITERATION_LIMIT, 5.0)
+    hook, slices = _scripted_hook(monkeypatch, [cut] * 9, clock)
+    floor, point, wait = hook(100.0, 1.0)
+    assert (floor, point, slices) == (5.0, None, [25.0])
+    assert wait == pytest.approx(25.0)  # the tree gets what the call took
+    clock[0] += wait
+    # Still ahead: twice the slice, within the share of the time that is left.
+    floor, _, wait = hook(100.0, 4.0)
+    assert floor == 5.0 and slices[1:] == [pytest.approx(0.8 * 50.0)]
+    assert wait is None  # its budget is gone
+
+
+def test_a_milp_the_tree_caught_up_with_is_not_called_again(monkeypatch):
+    clock = [0.0]
+    hook, slices = _scripted_hook(monkeypatch, [(1e9, SolveStatus.ITERATION_LIMIT, 5.0)] * 9, clock)
+    assert hook(100.0, 1.0)[2] is not None
+    clock[0] += 25.0
+    assert hook(100.0, 5.0) == (None, None, None) and len(slices) == 1
+
+
+def test_a_milp_that_trails_is_not_called_again(monkeypatch):
+    clock = [0.0]
+    hook, slices = _scripted_hook(monkeypatch, [(1e9, SolveStatus.ITERATION_LIMIT, 5.0)] * 9, clock)
+    assert hook(100.0, 6.0)[2] is None and len(slices) == 1
 
 
 def _pooling_with_choices():
