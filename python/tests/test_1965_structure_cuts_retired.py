@@ -19,6 +19,8 @@ import discopt.modeling as dm
 import numpy as np
 import pytest
 
+pytestmark = pytest.mark.usefixtures("no_shor_step")
+
 
 def _square_difference_model() -> dm.Model:
     """A model with a nonlinear equality: the shape that used to enter the pass."""

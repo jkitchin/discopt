@@ -25,7 +25,7 @@ from discopt.modeling.core import Model, VarType  # noqa: E402
 from discopt.mpec import ComplementarityRole, solve_mpec  # noqa: E402
 from discopt.mpec_report import relation_residuals  # noqa: E402
 
-pytestmark = pytest.mark.requires_pounce
+pytestmark = [pytest.mark.requires_pounce, pytest.mark.usefixtures("no_shor_step")]
 
 
 def _relu_net(seed=42, n_in=2, hidden=(3,), with_bounds=True):

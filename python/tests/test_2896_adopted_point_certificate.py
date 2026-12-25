@@ -18,6 +18,8 @@ import numpy as np
 import pytest
 from discopt.modeling.core import SolveResult
 
+pytestmark = pytest.mark.usefixtures("no_shor_step")
+
 
 def _solve(monkeypatch, *, maximize=False, seed=0.0, **route):
     """Solve ``min x**2 + y**2`` (or ``max`` of its negative), optimum 0, from a stubbed

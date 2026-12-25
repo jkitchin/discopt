@@ -25,6 +25,8 @@ from discopt._relax.nlp_evaluator import cached_evaluator
 from discopt._relax.primal_heuristics import _check_constraint_feasibility
 from discopt.modeling.core import SolveResult
 
+pytestmark = pytest.mark.usefixtures("no_shor_step")
+
 _DATA = "python/tests/data/minlplib_nl"
 
 

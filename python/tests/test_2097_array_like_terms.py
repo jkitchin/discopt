@@ -82,6 +82,7 @@ def test_array_row_of_several_elements():
         ("dm.sum(x**2)", 10.0),
     ],
 )
+@pytest.mark.usefixtures("no_shor_step")
 def test_reduction_shares_a_monomial_with_visible_terms(name, expected):
     """The second entry point of the class (#2097 comment): an array reduction
     downstream expands, merging with the visible ``±B x0^2`` terms."""

@@ -34,6 +34,8 @@ import pytest
 from discopt import modeling as dm
 from discopt import solver as sv
 
+pytestmark = pytest.mark.usefixtures("no_shor_step")
+
 #: One order below ``CONSTRAINT_INF``; see ``solver._EFF_INF_BOUND``.
 EFF_INF = 1e19
 

@@ -5389,8 +5389,8 @@ _NON_GAP_CERTIFICATE_STATUSES = frozenset({"infeasible"})
 #:   used when the tree's own bound had to be discarded as tainted.
 #: * ``"lp_dual"`` -- a dual-feasible point of an LP relaxation (weak duality).
 #: * ``"lagrangian_dual"`` -- weak duality on a nonconvex model whose Lagrangian was
-#:   proved convex at the multipliers of a local solution
-#:   (``DISCOPT_LAGRANGIAN_CONVEX``).
+#:   proved convex at the multipliers of its Shor relaxation
+#:   (``DISCOPT_SHOR_CERTIFICATE``) or of a local solution (``DISCOPT_LAGRANGIAN_CONVEX``).
 #: * ``"external_solver"`` -- a dual bound an external solver reported and discopt
 #:   did not prove (``solver="scip"``, #1784). It never accompanies
 #:   ``bound_valid=True``: SCIP's presolve was measured certifying a bound past
@@ -11860,18 +11860,19 @@ class Model:
 
         _ubm_snapshot = _ubm_use_counts(self)
 
-        # ``DISCOPT_LAGRANGIAN_CONVEX``: the Shor relaxation of an all-quadratic model.
+        # ``DISCOPT_SHOR_CERTIFICATE`` (default ON, ``=0`` opts out): the Shor relaxation of
+        # an all-quadratic nonconvex continuous model.
         # It settles the model in about the time of a local solve or not at all, so it
         # goes before the heuristics-first phase, which may take 70% of the limit, and
         # before the reduction: an infeasibility proof is then about this model, and the
         # conic solve was several times slower on the reduced one (``powerflow0118r``,
         # performance-plan §240). Its result is published by the convex kernel's early
         # return below.
-        from discopt._lagrangian_certificate import lagrangian_convex_enabled
+        from discopt._lagrangian_certificate import honours_options, shor_certificate_enabled
 
         _relaxation_res = None
         if (
-            lagrangian_convex_enabled()
+            shor_certificate_enabled()
             and _SOLVE_DEPTH.get() == 1
             and not stream
             and lazy_constraints is None
@@ -11880,8 +11881,8 @@ class Model:
             and cut_callback is None
             and solver is None
             and not skip_convex_check
-            and not (llm or sensitivity or validate)
-            and not (debug or kwargs.get("decomposition") or kwargs.get("lp_spatial"))
+            and not (llm or sensitivity or validate or debug or nlp_bb)
+            and honours_options(kwargs)
         ):
             from discopt._lagrangian_certificate import solve_by_relaxation
             from discopt.solver import _resolve_pounce_options, _validate_solve_budgets
@@ -11892,7 +11893,7 @@ class Model:
                 float(time_limit),
                 _resolve_pounce_options(kwargs.get("ipopt_options"), kwargs.get("pounce_options")),
                 _t_solve0,
-                kwargs.get("nlp_solver", "pounce"),
+                "pounce",
                 gap_tolerance=gap_tolerance,
                 abs_gap_tolerance=abs_gap_tolerance,
                 deterministic=bool(deterministic),

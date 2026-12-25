@@ -35,7 +35,7 @@ import discopt.solver as solver
 import discopt.solver_tuning as solver_tuning
 import pytest
 
-pytestmark = [pytest.mark.relaxation]
+pytestmark = [pytest.mark.relaxation, pytest.mark.usefixtures("no_shor_step")]
 
 
 def _model():

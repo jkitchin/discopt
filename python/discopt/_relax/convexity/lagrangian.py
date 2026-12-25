@@ -253,19 +253,43 @@ def analyze(
         return None
 
 
-def at_most_quadratic(model: Model) -> bool:
-    """Whether the objective and every row are plainly polynomials of degree two or less."""
+def nonconvex_quadratic(model: Model, *, deadline: Optional[float] = None) -> bool:
+    """Whether :func:`analyze_quadratic` may have a structure for ``model``.
+
+    ``False`` only where it returns ``None``. It needs no row sizes, so a linear or a convex
+    quadratic model is turned away before anything is compiled for it.
+    """
     from discopt._relax.quadratic_form import polynomial_degree_bound
+    from discopt._relax.tangent_rounding import is_affine_expression
 
     from .rules import _recursion_headroom_need, _run_with_deep_recursion
 
     if model._objective is None or not all(isinstance(c, Constraint) for c in model._constraints):
         return False
-    bodies = [model._objective.expression, *(c.body for c in model._constraints)]
+    # A minimized objective is a ``<=`` row for this purpose, a maximized one a ``>=`` row.
+    sense = "<=" if model._objective.sense == ObjectiveSense.MINIMIZE else ">="
+    parts = [(model._objective.expression, sense)]
+    parts += [(c.body, c.sense) for c in model._constraints]
 
     def walk() -> bool:
-        degrees = (polynomial_degree_bound(b) for b in bodies)
-        return all(d is not None and d <= 2 for d in degrees)
+        quadratic = []
+        for body, sense in parts:
+            degree = polynomial_degree_bound(body)
+            if degree is None or degree > 2:
+                return False
+            if degree == 2 and not is_affine_expression(body):
+                quadratic.append((body, sense))
+        if any(sense == "==" for _, sense in quadratic):
+            return True
+        for body, sense in quadratic:
+            if deadline is not None and time.perf_counter() > deadline:
+                return False
+            part = _quadratic_part(body, model, 1.0 if sense == "<=" else -1.0)
+            if part is None:
+                return False
+            if not _looks_psd(part.Q):
+                return True
+        return False
 
     return bool(_run_with_deep_recursion(walk, depth_need=_recursion_headroom_need(model)))
 
