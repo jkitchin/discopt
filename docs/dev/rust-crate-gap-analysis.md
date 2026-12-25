@@ -76,11 +76,12 @@ Accepted is not solved: of the 212, 36 were proved in 6 s and 42 ended without a
 
 The crate has the search's own LP points, one POUNCE start with integer fixing and propagation, and rationed POUNCE calls at nodes. On 507 models at
 5 s (§234) Python alone had a point on 51, the crate alone on 18. A point also feeds the sublevel box and the cutoff of section 3.
+The crate has the search's own LP points, a POUNCE start with integer fixing and propagation, and rationed POUNCE calls at nodes. New (§261): a search
+without a point looks further after a quarter of its time (feasibility jump and the nonlinear dive, or local solves from spread points), which gives a point on
+121 instead of 111 of 214 models; and one with a point searches near it with part of the integers fixed (RINS, or at random), which improves 24 points of 41
+at 30 s. A point also feeds the sublevel box and the cutoff of section 3.
 
-- **In core, not called:** feasibility jump (`feas_jump.rs`), the nonlinear dive (`presolve/nl_dive.rs`; 72 to 78 points alone), fix and propagate, the
-  linear shift, and the kernel's hook for a neighbourhood search.
-- **Python only:** multistart for continuous models, integer local and box search, RINS, RENS, crossover, undercover, the LP pump, enumeration of few integers. About
-  13,000 lines, of which a multistart and one neighbourhood search should come first.
+- **Python only:** integer local and box search, RENS, crossover, undercover, the LP pump, enumeration of few integers.
 
 ## 5. Convex and linear models
 
@@ -119,7 +120,8 @@ an edited model solved again from its working copy, a WASI build, and less overh
 
 ## 9. Order
 
-By measured effect for its cost:
+Done in the PR that added this file: the refused models, OBBT with a cutoff, the heuristics, hull rows, Boolean polynomials, binary products as a MILP, the
+algebraic rewrites, the rules of the linear route, and the API of section 6. Open, by expected effect for its cost:
 
 1. The models that are refused: done (§239).
 2. OBBT with a cutoff: done (§239).
@@ -129,3 +131,9 @@ By measured effect for its cost:
 6. The rules of the MILP route, which need a MIPLIB panel.
 7. Duals, callbacks and files.
 8. Then `Model.solve()` on the crate, class by class, behind an option, with a full MINLPLib panel each time. The Python of a class goes after its switch has held for a release.
+1. Finite domains and products of integers as a MILP; geometric programs in log space.
+2. Column elimination and sign symmetry of the kernel's input.
+3. Cut and node callbacks inside the tree.
+4. `Model.solve()` on the crate, class by class, with a full MINLPLib panel each time. `solver="rust"` is there for it. On 193 models
+   (§261) it proves 87 against 88; the convex class (25 against 21 of 44) is the first candidate. The Python of a class
+   goes after its switch has held for a release.

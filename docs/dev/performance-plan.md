@@ -31616,3 +31616,66 @@ Section 5 panel, the 570 models of section 239 at 5 s, both arms at the same tim
 | summed nodes on them | 27,123 | 27,699 |
 
 Of the open models 34 bounds are better and 25 worse. Seven certificates differ between the arms; at 15 s, twice, all seven are certified by both, so none is lost.
+
+
+## 261. #2610: what was left of the gap between Python and the crate (2026-12-25)
+
+`rust-crate-gap-analysis.md` listed six pieces of work. This is what each gave. Arms run at the same time on the same machine
+(4 cores), 10 s a model, and every value is compared with `minlplib.solu`; the models are MINLPLib's.
+
+**Exact reformulations.** Each runs on the models it applies to:
+
+| | models | proved, without -> with | lost | wrong, both arms | on those both prove: time, nodes |
+|---|---|---|---|---|---|
+| polynomials over 0/1 variables by elimination (`boolean.rs`) | 32 | 7 -> 32 | 0 | 0 of 64 | 6.1 -> 0.1 s |
+| products with 0/1 variables as a MILP (`products.rs`) | 71 | 11 -> 20 | 0 | 0 of 142 | 20.5 -> 9.2 s, 2,041 -> 379 |
+| algebraic rewrites (`rewrite.rs`) | 86 | 14 -> 22 | 0 | 0 of 168 | 20.0 -> 11.7 s, 9,743 -> 2,829 |
+
+*Elimination* (Crama, Hansen and Jaumard 1990) works in exact arithmetic over a tree decomposition and gives up when a table would be too large. All 32 end in under a second.
+*Products* use Fortet's and Glover's rows. The MILP can be far larger than the model: on 4 `autocorr_bern` models it found no point where the spatial search had the point 0,
+so a model that ends without one is now offered the two corners of its box.
+*Rewrites* are: a quotient `(a + b e^u) / (c + d e^u)` as a sigmoid, products of affine forms added up exactly over a body, `x log x` collected
+from sums of logarithms, a squared second-order cone as a norm, and one side of an equation that only defines the objective dropped. The gains are ex5_2_5, ex6_1_1,
+ex6_1_3 and ex6_2_9 to ex6_2_14, all open before.
+
+Two of the rules came from a first run that lost models. Written out everywhere, products of affine forms cost `house` its bound (0.1 s before) and
+three `kan` models their point. They are written out now only when a product they give is in the model already, as in section 83, and
+only over variables that are declared bounded: in an open box `x (y - z)` itself is what bounds `x`.
+
+**A defect found by it.** `exp(t)` with `t >= 60` is above `1e20`, which the LP layer reads as "no bound", so the lower end of its column crossed an open upper end.
+Propagation left the box crossed and `heatexch_gen2` ended in a panic. Such an end now stops at the sentinel. A lower end past it says less than it could, never more.
+The kernel is `Model.solve()`'s too. A crossed column makes a node LP look empty, so this could have pruned a region that is not; no wrong answer is known from it.
+
+**Hull rows** (`hull_cuts.rs`). For a block "pick one of these binaries" with big-M rows, an LP measures how far the relaxation's point is from the hull of the alternatives and
+its duals give a row, whose right-hand side is rounded outward by weak duality. This is the separation form of `bigm_hull.py`'s lifted rows and adds no columns. On the 123 convex models that have such a block:
+32 proved without and 36 with, 0 of 246 values wrong, and on the 28 both prove 68.4 against 53.3 s and 8,069 against 4,073 nodes. Eight `rsyn` models are gained. The four lost (clay0204m,
+p_ball_10b_5p_2d_m, syn40m03m, syn40m04hfsg) end near the limit; at 40 s with nothing else running both arms prove them. Rounds stop when two in a row do
+not raise the value, and rows that never raised it are dropped.
+
+**Feasible points.** *Looking further*: a spatial search that has no point after a quarter of its time (10 s at most) gets 15% of the rest for a feasibility jump on the linear rows and a dive over the
+nonlinear ones, or for local solves from spread points without integers. On 214 models without an early point 111 end with one, and 121 with it; proofs 30 against 29 (pooling_foulds3stp, 9.3 s
+before), bounds 21 better and 21 worse, 0 of 412 wrong. Doing this before the search was measured first: 36 to 43 points of 86, but 5 proofs became 2.
+*Searching near the best point*: a tenth of the time, less while it finds nothing, goes to short searches with the integers fixed where the best point and the relaxation agree (RINS, Danna, Rothberg and
+Le Pape 2005) or at random. On 98 open models 17 points are better and 7 worse, 67 instead of 60 within 1% of the best known value, proofs 5 against 6. The bounds are a little looser from the time
+it takes (15 better, 34 worse, median change 0; the gap between point and bound grows by a factor 1.006).
+At 30 s, on the ones that still had a gap, 24 are better and 2 worse, and 20 instead of 8 of 41 are within 1%.
+
+**Linear models** follow the rules of `Model.solve()`: at most 10 s of root cuts, half of that without a point, a cap on the memory of open nodes, up to 4 threads, slacks in the order the
+root cuts expect, and the other methods when the engine cannot decide. A log callback reads the search and no longer turns off the presolve and the threads.
+On 38 small MIPLIB models at 20 s the crate proves 37 (36 before) and `Model.solve()` 37, none wrong; on the 36 all prove, 82 s against 94 before and 98 for Python, with interpreter start-up in the last.
+
+**`Model.solve(solver="rust")`**, the baseline for a switch class by class. 193 MINLPLib models, every eighth, 10 s, two at a time, both arms through Python:
+
+| the crate's method | models | proved: default, crate | with a point | only the default proves | only the crate proves | both prove: time |
+|---|---|---|---|---|---|---|
+| spatial | 124 | 53, 50 | 105, 92 | ex8_5_2, minlphi, sssd08-04, sssd15-08, sssd20-04, tspn10 | arki0003, hybriddynamic_varcc, kriging_peaks-red030 | 99.5, 39.6 s |
+| convex | 44 | 21, 25 | 44, 41 | clay0303hfsg, portfol_roundlot | rsyn0820/0830/0840m02hfsg, 3 smallinvDAX | 69.8, 36.5 s |
+| linear, with products as a MILP | 19 | 8, 6 | 19, 19 | chimera_k64ising-02, sporttournament30 | | 9.9, 9.8 s |
+| elimination, or infeasible in the presolve | 6 | 6, 6 | 5, 5 | | | 2.5, 1.3 s |
+| all | 193 | 88, 87 | 173, 157 | 10 | 9 | |
+
+0 of 154 proved values are off the reference. The convex class is the first candidate for a switch. The spatial class waits for more points and for the shared-service
+rows of `sssd`. Four crate runs passed the limit by 4 to 9 s, on models with one very large step; the default passed it by 2 to 4 s on four.
+A first run refused 14 of these models as nested too deeply: Python writes a long sum as a chain of additions. `solve` now reads such a chain as one sum
+(20,000 terms are solved).
+
