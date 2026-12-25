@@ -532,6 +532,8 @@ LP_RESCUE_OFF = {
     "DISCOPT_LP_LOGICAL_DUAL_RESCUE": "0",
     "DISCOPT_LP_PRIMAL_DUAL_CLEANUP": "0",
     "DISCOPT_KERNEL_NODE_LP_DUAL_ROUTES": "0",
+    # #2894: the primal's pivot refusal decides the sliver node LPs too.
+    "DISCOPT_LP_PRIMAL_PIVOT_REFUSAL": "0",
 }
 
 
@@ -553,8 +555,8 @@ def rerun_with_lp_rescue_off(
     request, *, lu_feral: bool = False, devex: bool = False, no_presolve: bool = False
 ) -> bool:
     """Run this test in a subprocess with the engine's own LP rescues off:
-    ``DISCOPT_LP_LOGICAL_DUAL_RESCUE=0``, ``DISCOPT_LP_PRIMAL_DUAL_CLEANUP=0`` and
-    ``DISCOPT_KERNEL_NODE_LP_DUAL_ROUTES=0``
+    ``DISCOPT_LP_LOGICAL_DUAL_RESCUE=0``, ``DISCOPT_LP_PRIMAL_DUAL_CLEANUP=0``,
+    ``DISCOPT_LP_PRIMAL_PIVOT_REFUSAL=0`` and ``DISCOPT_KERNEL_NODE_LP_DUAL_ROUTES=0``
     (and, with ``lu_feral``, on the feral factorization; see ``rerun_on_feral``; with
     ``devex``, on Devex pricing, ``LP_DEVEX``; with ``no_presolve``, under
     ``DISCOPT_LP_PRESOLVE=0``, for an LP that #2894's presolved start decides).

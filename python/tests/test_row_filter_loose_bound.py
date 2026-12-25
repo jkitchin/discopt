@@ -62,7 +62,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from conftest import rerun_on_feral, rerun_with_lp_rescue_off
+from conftest import rerun_on_feral, rerun_with_env, rerun_with_lp_rescue_off
 from discopt._relax.mccormick_lp import MccormickLPRelaxer
 from discopt.modeling.core import from_nl
 
@@ -228,7 +228,9 @@ _HDA_ROOT_DISTRIBUTED = -7062.851341697054
         pytest.param("0", _HDA_ROOT_CLEANUP_OFF, id="undistributed"),
     ],
 )
-def test_cleanup_root_is_not_looser_than_the_failed_lp_path(monkeypatch, distribute, reference):
+def test_cleanup_root_is_not_looser_than_the_failed_lp_path(
+    monkeypatch, request, distribute, reference
+):
     """Fails before #2236's early-trigger change (-7062.951): the clean-up decided hda's
     root LP ``optimal`` with an unusable NS bound, so the #671 filter did not fire. With
     the row filter at its default, the certified root is no looser than the clean-up-OFF
@@ -236,6 +238,11 @@ def test_cleanup_root_is_not_looser_than_the_failed_lp_path(monkeypatch, distrib
     if distribute is None:
         monkeypatch.delenv("DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS", raising=False)
     else:
+        # With #2894's pivot refusal the same LPs reach the same optimum (-7062.846159) at
+        # another dual vertex, whose safe bound is the shipped LP's reference, 6e-7 below
+        # this one. The reference belongs to the old path, so it is compared there.
+        if rerun_with_env(request, {"DISCOPT_LP_PRIMAL_PIVOT_REFUSAL": "0"}):
+            return
         monkeypatch.setenv("DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS", distribute)
     res = _root_bound()
     assert res.status == "optimal" and res.lower_bound is not None

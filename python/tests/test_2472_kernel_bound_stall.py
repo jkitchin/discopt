@@ -153,7 +153,12 @@ def test_blf_width_share_certifies_c51(monkeypatch):
 def test_without_the_blf_share_c51_stalls(monkeypatch, request):
     # The LP path matters here: on #2858's dual routes c51 certifies without the share too
     # (1,309 nodes, against the 5,000 below). Pinned on the route the stall was found on.
-    if rerun_with_env(request, {"DISCOPT_KERNEL_NODE_LP_DUAL_ROUTES": "0"}):
+    # Likewise #2894's pivot refusal in the primal (1,057 nodes).
+    old_route = {
+        "DISCOPT_KERNEL_NODE_LP_DUAL_ROUTES": "0",
+        "DISCOPT_LP_PRIMAL_PIVOT_REFUSAL": "0",
+    }
+    if rerun_with_env(request, old_route):
         return
     monkeypatch.setenv(BLF, "0")
     r = _solve(_c51(), time_limit=60, max_nodes=5000)

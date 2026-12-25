@@ -454,16 +454,16 @@ const PIVOT_REFUSAL_REL: f64 = 1e-6;
 /// entry is 1 was followed by a column with entries of 2e9, `x_B` left its box by 1.0,
 /// no later ratio test could pull it back, and the bounds audit refused the result.
 ///
-/// With the rule on, such a column is set aside until the next pivot and pricing
-/// enters another one, as HiGHS does with a bad basis change (`HEkk`'s taboo columns).
-/// When only refused columns are left, the basis is refactorized once (the entry may
+/// With the rule on, such a column is set aside until the next refactorization and
+/// pricing enters another one, as HiGHS does with a bad basis change (`HEkk`'s taboo
+/// columns). When only refused columns are left, the basis is refactorized once (the entry may
 /// be update drift). If the box says that all of them together cannot move the
 /// objective by more than [`subtol_impact_floor`], the vertex is optimal by the
 /// #1595 standard; otherwise the best of them enters, as it did before the rule.
 ///
 /// Measured on 35 node LPs of `crudeoil_lee2_07` that the engine was slow on: 20 ended
-/// without an answer after 1 to 7 s each, now 2, and the 33 solved ones agree with
-/// HiGHS to 5e-7 (`docs/dev/performance-plan.md` §231).
+/// without an answer after 1 to 7 s each, now none, and all agree with HiGHS to
+/// 5e-7 (`docs/dev/performance-plan.md` §231).
 fn primal_pivot_refusal() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
@@ -4020,7 +4020,7 @@ impl<'a> Simplex<'a> {
         let mut rho = PivotVec::new(m);
         let mut col = vec![0.0f64; m];
         // Columns set aside for a negligible pivot (`primal_pivot_refusal`), until the
-        // next pivot. `take_any` lets one enter once nothing else is left.
+        // next refactorization. `take_any` lets one enter once nothing else is left.
         let refuse_pivots = pivot_refusal_forced_for_test().unwrap_or_else(primal_pivot_refusal);
         let mut refused: Vec<usize> = Vec::new();
         let mut is_refused = vec![false; if refuse_pivots { self.na } else { 0 }];
@@ -4494,8 +4494,12 @@ impl<'a> Simplex<'a> {
             });
             self.total_pivots += 1;
             take_any = false;
-            for j in refused.drain(..) {
-                is_refused[j] = false;
+            // Refused columns stay refused until the first pivot on a fresh factor:
+            // looking again after every pivot cost 13 column solves per pivot on hda.
+            if updates == 0 {
+                for j in refused.drain(..) {
+                    is_refused[j] = false;
+                }
             }
             if bland {
                 crate::profile::incr(crate::profile::Ctr::BlandActivations);
