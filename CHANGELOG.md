@@ -18,7 +18,8 @@ The release procedure that produces these entries is documented in
   variables. In a `.nl` file it also reads complementarity constraints and SOS sets. Anything else is
   refused with a named reason. Every point it reports passed a check against the model itself. It accepts
   1,545 of the 1,546 MINLPLib models tried. Of the first 1,285 it could read it proved 546 in 5 to 10 s,
-  and 36 of 212 further ones in 6 s, none wrong. It needs Rust 1.88. The Python package does not use it.
+  and 36 of 212 further ones in 6 s, none wrong. It needs Rust 1.88. The Python package does not use it unless asked
+  (`solver="rust"`, below).
   - *Three methods.* A linear model goes to the MILP engine. A model proven convex becomes a MILP that
     is refined with tangent cuts, as `Model.solve()` does. Any other goes to spatial branch and bound,
     with POUNCE, called directly from Rust, finding feasible points.
@@ -33,10 +34,22 @@ The release procedure that produces these entries is documented in
   - *Functions of the caller's own.* `Operator` gives a function's value, two derivatives, its range over
     an interval and, where there are any, linear estimators. The solver treats it as one it has built in,
     and `check_operator` tests the answers against each other.
+  - *Exact reformulations.* Polynomials over 0/1 variables are solved by elimination (7 to 32 proved of
+    32 models at 10 s), products with 0/1 variables as a MILP (11 to 20 of 71), and affine products, entropies,
+    logistic quotients and squared cones are rewritten (14 to 22 of 86). Big-M blocks that pick one
+    alternative give hull cuts (32 to 36 of 123). None wrong.
+  - *Feasible points.* A search without a point looks further after a quarter of its time, and one with a
+    point searches near it. At 30 s, 24 points of 41 are better and 2 worse.
+  - *More of an API.* Multipliers and reduced costs, constraints written on demand, the best few solutions, a
+    local solve, an infeasible subsystem, either-or constraints, semi-continuous variables,
+    second-order cones, and MPS, LP and `.nl` files as models to edit.
   - *A command line.* `cargo run --release -p discopt-solver --bin nl_spatial -- model.nl`.
   - *A `wasm32-wasip1` build.* The whole crate compiles for the target and its tests run there in CI,
     under Node. It takes about twice the native time. A model nested more than 500 levels
     deep is refused, where it could overflow the stack on any platform.
+- **`Model.solve(solver="rust")` hands the whole model to the Rust crate (#2610).** The extension has it only when
+  built with `maturin develop --release --features solver` (Rust 1.88); the wheel does not. The point is
+  checked again on the declared model.
 - **More models with unbounded variables reach the Rust spatial kernel (#2610).** Once a
   feasible point is known, only points at least as good matter, and that set is often bounded
   when the variables are not. The kernel now runs on a box around it. On 97 such models at
@@ -81,6 +94,8 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **A function value past 1e20 no longer empties a region of the spatial search (#2610).** The LP layer reads
+  1e20 as "no bound", so the lower end of `exp(t)`, `t >= 60`, crossed an open upper end. No wrong result is known from it.
 - **Boxes of products and the objective floor are rounded outward in the Python relaxation builder
   (#2610).** They could be one or two units in the last place too tight. No wrong result is known from it.
   On 570 models no certificate is lost.
