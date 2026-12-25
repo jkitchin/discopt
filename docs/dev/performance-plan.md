@@ -31311,5 +31311,20 @@ No bound past a reference (864 checks, with the 16 models that keep cuts at 3 re
 *What the 512 was for.* `graphpart_clique-40` at 120 s, whose bound an early pass had loosened, now certifies at every limit in the same 4,537 nodes. `graphpart_clique-50` is looser at 128 (mean 853
 against 974, 120 s) and `qspp_0_10_0_1_10_1` level. `st_e31`, `nvs17` and `nvs19` certify in the same time.
 
-**Open.** On `waterno2_03` some node LPs defeat every dual stage within 0.3 s and go to the cold primal, which takes 3 to 7 s each. A tree that meets a few of them early ends with no bound: 2 of 4 runs at 128, none of 4 at
-512. The strong-branching pass itself takes under a second there.
+**Cause 3, found on `waterno2_03`: a good answer thrown away for its scaling.** At 128 its tree ended with no bound in 2 of 4 runs (none of 4 at 512). A few node LPs defeated every dual stage and
+went to the cold primal, 2 to 7 s each. The warm stages broke down from unit pricing weights (`DISCOPT_KERNEL_DEVEX_WARM`), and the cold dual's optimum, found in 3 ms, was refused:
+its bounds hold to 1e-9 in scaled units, which unscaled was a violation of 1.47e-6 against the audit's 1e-6. The last stage now goes on from that basis on the original LP, as HiGHS does
+(`DISCOPT_KERNEL_NODE_LP_UNSCALED_CLEANUP`, default ON). On 29 captured node LPs:
+
+| route | decided |
+|---|---|
+| warm, as shipped | 4 |
+| warm, exact weights | 21 |
+| warm at 1e-7 | 2 |
+| cold dual | 0 |
+| cold dual, finished unscaled (0.4 ms) | 29 |
+
+30 s bounds, 4 interleaved repetitions, off -> on: `waterno2_03` 0 / 47 / 44 / 48 -> 60 / 61 / 61 / 60, `waterno2_04` 27 / 22 / 24 / 28 -> 39 / 41 / 47 / 47, `waterno2_06` 11 / 0 / 0 / 0 -> 5 / 9 / 16 / 0.
+`carton7` and `cecil_13` do not move.
+
+**`cecil_13`'s remaining 0.07%** was accepted by the owner (2026-12-25).
