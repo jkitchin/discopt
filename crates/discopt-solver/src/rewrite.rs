@@ -30,6 +30,7 @@ use crate::cones::{self, Known};
 use crate::logic::{implied_bounds, Lowered};
 use crate::poly::{exact, Monomial, Poly};
 use discopt_core::bnb::point_check::operands;
+use discopt_core::clock;
 use discopt_core::expr::{
     BinOp, ConstraintSense, ExprArena, ExprId, ExprNode, MathFunc, ModelRepr, ObjectiveSense, UnOp,
     VarType,
@@ -127,7 +128,7 @@ pub(crate) struct Rewritten {
 }
 
 impl Rewritten {
-    /// `None` when nothing changes.
+    /// `None` when nothing changes, and when `deadline` passes first.
     pub(crate) fn of(model: &ModelRepr, deadline: Option<Instant>) -> Option<Rewritten> {
         Self::written(model, deadline, false)
     }
@@ -157,7 +158,7 @@ impl Rewritten {
                 continue;
             }
             let mut sum = Collector::new(&out, &bounds, &shared);
-            sum.body(root);
+            sum.body(root, deadline)?;
             if !sum.useful {
                 continue;
             }
@@ -234,10 +235,12 @@ impl Rewritten {
             x[t] = if value.is_finite() { value } else { last };
         }
         if self.off > 0.0 {
-            found.bound = found.bound.map(|b| match self.model().objective_sense {
+            let shift = |b: f64| match self.model().objective_sense {
                 ObjectiveSense::Minimize => (b - self.off).next_down(),
                 ObjectiveSense::Maximize => (b + self.off).next_up(),
-            });
+            };
+            found.bound = found.bound.map(shift);
+            found.root_bound = found.root_bound.map(shift);
         }
         self.lowered.judge(found, opts, deadline)
     }
@@ -623,12 +626,17 @@ impl<'a> Collector<'a> {
         }
     }
 
-    fn body(&mut self, root: ExprId) {
+    /// `None` when `deadline` passed.
+    fn body(&mut self, root: ExprId, deadline: Option<Instant>) -> Option<()> {
         for (s, id) in summands(&self.model.arena, root) {
+            if clock::over(deadline) {
+                return None;
+            }
             if !self.term(&s, id) {
                 self.rest.push((s, id));
             }
         }
+        Some(())
     }
 
     fn poly_of(&self, id: ExprId) -> Option<Poly> {
@@ -1688,7 +1696,7 @@ mod tests {
         let after = repr(&m);
         let shared = HashSet::from([(1, 2)]);
         let mut sum = Collector::new(&after, &[(-2.0, 5.0); 3], &shared);
-        sum.body(after.objective);
+        sum.body(after.objective, None);
         let products: Vec<_> = sum.poly.0.keys().filter(|m| m.len() > 1).collect();
         assert_eq!(products, [&vec![(1, 1), (2, 1)]]);
     }

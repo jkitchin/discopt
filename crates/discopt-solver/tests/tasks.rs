@@ -704,3 +704,36 @@ fn solutions_move_as_said() {
     let s = m.solve().unwrap();
     assert!(m.sensitivity(&s, Moved::Side(c)).unwrap().is_none());
 }
+
+/// The convex method alone: nothing is solved without its proof or the time for it.
+#[test]
+fn the_convex_method_takes_only_what_it_proves_convex() {
+    use discopt_core::nl_parser::parse_nl_file;
+    use discopt_solver::{solve_if_convex, SolveMethod, SolveOptions};
+    use std::time::Duration;
+    let load = |name: &str| {
+        parse_nl_file(&format!(
+            "{}/../../python/tests/data/minlplib_nl/{name}.nl",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap()
+    };
+    let opts = SolveOptions::default();
+    for (name, optimum) in [
+        ("ex1224", None),
+        ("m3", Some(37.8)),
+        ("st_miqp2", Some(2.0)),
+    ] {
+        let model = load(name);
+        let found = solve_if_convex(&model, &opts, None).unwrap();
+        assert_eq!(found.is_some(), optimum.is_some(), "{name}");
+        if let (Some(s), Some(optimum)) = (found, optimum) {
+            assert_eq!(s.method, SolveMethod::Convex);
+            assert_eq!(s.status, SolveStatus::Optimal);
+            near(s.objective.unwrap(), optimum, 2e-4);
+            near(s.bound.unwrap(), optimum, 2e-4);
+            let no_time = solve_if_convex(&model, &opts, Some(Duration::ZERO)).unwrap();
+            assert!(no_time.is_none(), "{name}");
+        }
+    }
+}

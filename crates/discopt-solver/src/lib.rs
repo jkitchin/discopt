@@ -60,7 +60,7 @@ pub use tasks::{InfeasibleSubsystem, Moved, Multipliers, Sensitivity};
 use crate::eliminate::Shrunk;
 use crate::logic::Lowered;
 use crate::rewrite::Rewritten;
-use discopt_core::bnb::convex_solve::{is_convex, solve_convex};
+use discopt_core::bnb::convex_solve::{is_convex, prove_convex, solve_convex, ProvenConvex};
 use discopt_core::bnb::in_tree_presolve::one_per_scalar;
 use discopt_core::bnb::point_check::{CheckedPoint, PointCheck};
 use discopt_core::bnb::spatial_solve::{check_nesting, first_point, solve_spatial_with};
@@ -112,6 +112,88 @@ pub fn solve(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRe
     }
 }
 
+/// Solve `model` by the convex method alone, or `Ok(None)` if that is not the method for it:
+/// it is not proven convex within `prove_time`, as it stands or as [`Rewritten`] writes it,
+/// or it is linear, or [`solve`] has an exact method for it (products with 0/1 variables).
+///
+/// It is for a caller with a method of its own for every other model: nothing is spent on
+/// one but the proof. An answer that is not final ([`SolveStatus::Unresolved`]) is handed
+/// back too, with its valid bound, and no second search is started.
+pub fn solve_if_convex(
+    model: &ModelRepr,
+    opts: &SolveOptions,
+    prove_time: Option<Duration>,
+) -> Result<Option<Solution>, BuildRefusal> {
+    let started = Instant::now();
+    let expanded = one_per_scalar(model).transpose().map_err(|detail| {
+        let kind = RefusalKind::Array;
+        BuildRefusal { kind, detail }
+    })?;
+    let model = expanded.as_ref().unwrap_or(model);
+    if linear::is_linear(model) {
+        return Ok(None);
+    }
+    let folded = (check_nesting(model).is_err()).then(|| rewrite::chains_as_sums(model));
+    let model = folded.as_ref().unwrap_or(model);
+    check_nesting(model)?;
+    let deadline = opts.time_limit.map(|t| started + t);
+    let prove_by = match (deadline, prove_time.map(|t| started + t)) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    let watching = clock::watch(opts.interrupt.clone());
+    let answer = if_convex(model, opts, prove_by, deadline);
+    let interrupted = clock::raised();
+    drop(watching);
+    let mut answer = match answer {
+        // The proof was not done in its time.
+        Err(why) if why.kind == RefusalKind::Deadline => return Ok(None),
+        other => other?,
+    };
+    if let Some(s) = &mut answer {
+        if interrupted && matches!(s.status, SolveStatus::TimeLimit | SolveStatus::Unresolved) {
+            s.status = SolveStatus::Interrupted;
+        }
+    }
+    match discopt_core::operator::fault(model) {
+        Some(detail) => Err(BuildRefusal {
+            kind: RefusalKind::Operator,
+            detail,
+        }),
+        None => Ok(answer),
+    }
+}
+
+fn if_convex(
+    model: &ModelRepr,
+    opts: &SolveOptions,
+    prove_by: Option<Instant>,
+    deadline: Option<Instant>,
+) -> Result<Option<Solution>, BuildRefusal> {
+    let solve = |proven: ProvenConvex, model| -> Result<Solution, BuildRefusal> {
+        let refusal = |kind| move |detail| BuildRefusal { kind, detail };
+        let mut local = PounceLocal::new(model)
+            .map_err(refusal(RefusalKind::Function))?
+            .with_options(&opts.local_options)
+            .map_err(refusal(RefusalKind::Option))?;
+        proven.solve(opts, Some(&mut local), deadline)
+    };
+    if let Some(proven) = prove_convex(model, prove_by)? {
+        if products::linearized(model, prove_by).is_some() {
+            return Ok(None);
+        }
+        return solve(proven, model).map(Some);
+    }
+    let Some(other) = Rewritten::of(model, prove_by) else {
+        return Ok(None);
+    };
+    let Some(proven) = prove_convex(other.model(), prove_by)? else {
+        return Ok(None);
+    };
+    let found = solve(proven, other.model())?;
+    Ok(Some(other.judge(found, opts, deadline)))
+}
+
 /// The answer when the time ran out first: the caller's start, if it is a point.
 fn unstarted(model: &ModelRepr, opts: &SolveOptions) -> Solution {
     let given = opts.start.as_deref().and_then(|s| {
@@ -134,6 +216,7 @@ fn unstarted(model: &ModelRepr, opts: &SolveOptions) -> Solution {
         local_calls: 0,
         local_improvements: 0,
         local_iterations: 0,
+        root_bound: None,
     }
 }
 
@@ -519,6 +602,7 @@ mod tests {
             local_calls: 0,
             local_improvements: 0,
             local_iterations: 0,
+            root_bound: None,
             solutions: usize::from(objective.is_some()),
         }
     }

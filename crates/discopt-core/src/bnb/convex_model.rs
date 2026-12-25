@@ -14,6 +14,10 @@
 //! [`ConvexModel::tangent`] linearises an atom at a point. The value and the slopes are
 //! intervals that hold the exact ones, and the constant is lowered by what their
 //! widths can be worth anywhere in the box, so rounding never makes a cut invalid.
+//!
+//! A term of one integer variable is cut by the line through its values at two
+//! neighbouring integers instead: at every integer that lies below the function, and
+//! between the two no tangent is as high. For a binary it is the term itself.
 
 use crate::bnb::mccormick_patch::Curv as Shape;
 use crate::bnb::spatial_build::{
@@ -26,6 +30,8 @@ use std::time::Instant;
 
 /// Cut coefficients this much smaller than the largest are folded into the constant.
 const TINY_COEFF: f64 = 1e-9;
+/// This close to an integer a point counts as one.
+const AT_INTEGER: f64 = 1e-6;
 /// A tangent steeper than this is left to a better placed point.
 const MAX_SLOPE: f64 = 1e7;
 /// Largest quadratic part tested for positive semidefiniteness.
@@ -469,6 +475,10 @@ struct Atom {
     terms: Vec<(f64, NodeId)>,
     /// The nodes it reads, children first.
     order: Vec<NodeId>,
+    /// The only variable it reads, if there is just one and it is not fixed; and that one
+    /// if it is an integer.
+    only: Option<usize>,
+    whole: Option<usize>,
 }
 
 /// `sum coeffs * x[cols]  <=  rhs`, or `=` when `eq`.
@@ -479,7 +489,7 @@ pub(super) struct LinearRow {
     pub(super) eq: bool,
 }
 
-/// `t >= slopes * x + constant` on the whole box.
+/// `t >= slopes * x + constant` at every point of the box with whole integers.
 #[derive(Clone, Debug)]
 pub(super) struct Tangent {
     pub(super) slopes: Vec<(usize, f64)>,
@@ -507,6 +517,8 @@ pub(super) struct ConvexModel {
 pub(super) struct Scratch {
     val: Vec<Iv>,
     adj: Vec<Iv>,
+    /// A point of which one entry is set.
+    at: Vec<f64>,
 }
 
 /// Collects atoms, one per distinct term and direction.
@@ -524,6 +536,8 @@ impl Atoms {
                 slack: 0.0,
                 terms: vec![(c, node)],
                 order: Vec::new(),
+                only: None,
+                whole: None,
             });
             self.list.len() - 1
         })
@@ -603,6 +617,10 @@ impl ConvexModel {
             }
         }
 
+        let mut whole = vec![false; n];
+        for v in (model.variables.iter()).filter(|v| v.var_type != VarType::Continuous) {
+            whole[v.offset..v.offset + v.size].fill(true);
+        }
         let (mut lo, mut hi) = (lo.to_vec(), hi.to_vec());
         for atom in &mut atoms.list {
             let r = atom.terms.iter().fold((0.0, 0.0), |s, &(c, ch)| {
@@ -611,15 +629,21 @@ impl ConvexModel {
             lo.push(r.0);
             hi.push(r.1);
             atom.order = reads(&nodes, &atom.terms);
+            let mut read = atom.order.iter().filter_map(|&id| match nodes[id] {
+                Node::Var(j) => Some(j),
+                _ => None,
+            });
+            atom.only = match (read.next(), read.next()) {
+                (Some(j), None) if lo[j] < hi[j] => Some(j),
+                _ => None,
+            };
+            atom.whole = atom.only.filter(|&j| whole[j]);
         }
-        let integer = |v: &crate::expr::VarInfo| v.var_type != VarType::Continuous;
         Ok(Some(ConvexModel {
             n_vars: n,
             lo,
             hi,
-            integer: (model.variables.iter().filter(|v| integer(v)))
-                .flat_map(|v| v.offset..v.offset + v.size)
-                .collect(),
+            integer: (0..n).filter(|&j| whole[j]).collect(),
             rows,
             cost,
             offset,
@@ -661,11 +685,72 @@ impl ConvexModel {
         self.forward(k, x, w).map(|v| 0.5 * v.0 + 0.5 * v.1)
     }
 
+    /// The cuts of atom `k` that touch it at `x`: a tangent, or for a term of one integer
+    /// variable the lines through its values at the integers next to `x`.
+    pub(super) fn cuts(&self, k: usize, x: &[f64], w: &mut Scratch) -> Vec<Tangent> {
+        let Some(j) = self.atoms[k].whole else {
+            return self.tangent(k, x, w).into_iter().collect();
+        };
+        let near = x[j].round();
+        // At an integer, one on either side.
+        let left = if (x[j] - near).abs() <= AT_INTEGER {
+            [Some(near - 1.0), Some(near)]
+        } else {
+            [Some(x[j].floor()), None]
+        };
+        let lines = left.into_iter().flatten();
+        let lines: Vec<_> = lines.filter_map(|v| self.secant(k, j, v, w)).collect();
+        if lines.is_empty() {
+            return self.tangent(k, x, w).into_iter().collect();
+        }
+        lines
+    }
+
+    /// The shape of atom `k`, if it reads one variable over a finite range: its cuts at
+    /// `points` places spread over it.
+    pub(super) fn outline(&self, k: usize, points: usize, w: &mut Scratch) -> Vec<Tangent> {
+        let Some(j) = self.atoms[k]
+            .only
+            .filter(|&j| self.hi[j] - self.lo[j] < 1e6)
+        else {
+            return Vec::new();
+        };
+        let (lo, hi) = (self.lo[j], self.hi[j]);
+        let mut x = vec![0.0; self.n_vars];
+        let mut out = Vec::new();
+        for i in 0..points {
+            x[j] = lo + (hi - lo) * (i as f64 + 0.5) / points as f64;
+            out.extend(self.cuts(k, &x, w));
+        }
+        // Several places between the same two integers have one line.
+        out.dedup_by(|a, b| a.constant == b.constant && a.slopes == b.slopes);
+        out
+    }
+
+    /// The line through the values of atom `k`, which reads the integer `j` alone, at `v`
+    /// and `v + 1`. A convex function lies on or above it at every integer.
+    fn secant(&self, k: usize, j: usize, v: f64, w: &mut Scratch) -> Option<Tangent> {
+        if v < self.lo[j] || v + 1.0 > self.hi[j] {
+            return None;
+        }
+        let mut at = std::mem::take(&mut w.at);
+        at.resize(self.n_vars, 0.0);
+        at[j] = v + 1.0;
+        let next = self.forward(k, &at, w);
+        at[j] = v;
+        let here = self.forward(k, &at, w);
+        w.at = at;
+        let (next, here) = (next?, here?);
+        let slope = iv_add(next, (-here.1, -here.0));
+        let here = iv_add(here, (-self.atoms[k].slack, 0.0));
+        self.rounded(here, vec![(j, slope)], |_| v)
+    }
+
     /// The tangent of atom `k` at `x`, valid on the whole box. `None` where the
     /// function has no finite slope or the cut could not be proven valid.
-    pub(super) fn tangent(&self, k: usize, x: &[f64], w: &mut Scratch) -> Option<Tangent> {
+    fn tangent(&self, k: usize, x: &[f64], w: &mut Scratch) -> Option<Tangent> {
         let atom = &self.atoms[k];
-        let mut constant = iv_add(self.forward(k, x, w)?, (-atom.slack, 0.0));
+        let value = iv_add(self.forward(k, x, w)?, (-atom.slack, 0.0));
         for &id in &atom.order {
             w.adj[id] = (0.0, 0.0);
         }
@@ -697,6 +782,18 @@ impl ConvexModel {
                 Node::Call(f, b) => pass(*b, call_slope(*f, val[*b], val[id])?),
             }
         }
+        self.rounded(value, slopes, |j| x[j])
+    }
+
+    /// The cut `t >= value + slopes (x - at)` in doubles, lowered by what the widths of
+    /// `value` and `slopes` can be worth anywhere in the box.
+    fn rounded(
+        &self,
+        value: Iv,
+        slopes: Vec<(usize, Iv)>,
+        at: impl Fn(usize) -> f64,
+    ) -> Option<Tangent> {
+        let mut constant = value;
         let steepest = slopes
             .iter()
             .fold(0.0, |m: f64, s| m.max(s.1 .0.abs().max(s.1 .1.abs())));
@@ -707,7 +804,7 @@ impl ConvexModel {
         // g_j in the cut, the rest (G_j - g_j) x_j is bounded below over the box.
         let mut out = Vec::with_capacity(slopes.len());
         for (j, g) in slopes {
-            constant = iv_add(constant, iv_mul(g, (-x[j], -x[j])));
+            constant = iv_add(constant, iv_mul(g, (-at(j), -at(j))));
             let bounds = (self.lo[j], self.hi[j]);
             let rest = |c: f64| iv_mul(iv_add(g, (-c, -c)), bounds).0;
             let c = match (bounds.0.is_finite(), bounds.1.is_finite()) {
@@ -798,6 +895,8 @@ fn lift(
             slack,
             terms: quad,
             order: Vec::new(),
+            only: None,
+            whole: None,
         });
         nonlinear = rest;
     }
@@ -1002,6 +1101,9 @@ mod tests {
         let (lo, hi) = (&m.lo[..m.n_vars], &m.hi[..m.n_vars]);
         for _ in 0..points {
             let (x, y) = (rng.point(lo, hi), rng.point(lo, hi));
+            // A cut must hold where the integers are whole.
+            let mut whole = y.clone();
+            m.integer.iter().for_each(|&j| whole[j] = y[j].round());
             let mid: Vec<f64> = x.iter().zip(&y).map(|(a, b)| 0.5 * a + 0.5 * b).collect();
             for k in 0..m.n_atoms() {
                 let (fx, fy) = (m.value(k, &x, &mut w), m.value(k, &y, &mut w));
@@ -1013,8 +1115,13 @@ mod tests {
                     );
                     checks += 1;
                 }
-                let top = m.forward(k, &y, &mut w).map(|v| v.1);
-                if let (Some(top), Some(t)) = (top, m.tangent(k, &x, &mut w)) {
+                let tangent = m.tangent(k, &x, &mut w).into_iter().map(|t| (&y, t));
+                let cuts = [&x, &whole].map(|x| m.cuts(k, x, &mut w));
+                let cuts = cuts.into_iter().flatten().map(|t| (&whole, t));
+                for (y, t) in tangent.chain(cuts).collect::<Vec<_>>() {
+                    let Some(top) = m.forward(k, y, &mut w).map(|v| v.1) else {
+                        continue;
+                    };
                     // Exact up to the rounding of this sum.
                     let terms = || t.slopes.iter().map(|&(j, c)| c * y[j]);
                     let at = terms().sum::<f64>() + t.constant;
@@ -1151,5 +1258,37 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn a_term_of_one_integer_is_cut_by_the_line_between_neighbours() {
+        let m = parse_nl_file(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../python/tests/data/minlplib_nl/st_miqp2.nl"
+        ))
+        .unwrap();
+        let (lo, hi) = (vec![0.0; m.n_vars], vec![3.0; m.n_vars]);
+        let c = ConvexModel::prove(&m, &lo, &hi, None).unwrap().unwrap();
+        let mut w = Scratch::default();
+        let mut checked = 0;
+        for k in 0..c.n_atoms() {
+            let Some(j) = c.atoms[k].whole else { continue };
+            let mut value = |v: f64| {
+                let mut x = vec![0.0; c.n_vars];
+                x[j] = v;
+                (c.value(k, &x, &mut w).unwrap(), c.cuts(k, &x, &mut w))
+            };
+            let (one, two) = (value(1.0).0, value(2.0));
+            let line = |t: &Tangent, v: f64| t.constant + t.slopes[0].1 * v;
+            // Between 1 and 2 the line, which no tangent reaches; at 2 one on each side.
+            let between = value(1.5).1;
+            assert_eq!((between.len(), two.1.len()), (1, 2));
+            for (v, f) in [(1.0, one), (2.0, two.0)] {
+                assert!((line(&between[0], v) - f).abs() < 1e-9);
+            }
+            assert!(two.1.iter().all(|t| (line(t, 2.0) - two.0).abs() < 1e-9));
+            checked += 1;
+        }
+        assert!(checked > 0);
     }
 }

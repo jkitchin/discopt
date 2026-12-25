@@ -111,6 +111,7 @@ impl<'a> Run<'a> {
             local_calls: 0,
             local_improvements: 0,
             local_iterations: 0,
+            root_bound: None,
         }
     }
 }

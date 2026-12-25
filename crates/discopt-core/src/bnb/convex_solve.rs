@@ -45,9 +45,26 @@ const NODE_ROUNDS: usize = 2;
 const NODE_CUTS: usize = 500;
 const NODE_CUTS_PER_ATOM: usize = 8;
 /// A term may exceed its column by this much (relative) at an integer point before it is
-/// cut, and at a fractional one.
+/// cut, and at a fractional one. The second is relative to the term's own size: one of
+/// 0.03 needs tangents finer than 1e-4 (portfol_roundlot's bound stood 5e-6 below its
+/// optimum for 80,000 nodes).
 const VIOLATION: f64 = 1e-7;
 const NODE_VIOLATION: f64 = 1e-4;
+const NODE_LEAST: f64 = 1e-6;
+/// The first search for a point starts after `HUNT_AFTER`: a model solved by then needs
+/// none. Each takes as long as the search has run, at least `HUNT_LEAST` and at most
+/// `HUNT_SHARE` of the time that is left, and the next waits half as long.
+const HUNT_AFTER: Duration = Duration::from_millis(500);
+const HUNT_LEAST: Duration = Duration::from_secs(2);
+const HUNT_SHARE: f64 = 0.4;
+/// Tangents that describe a term of one variable in such a search.
+const OUTLINE: usize = 8;
+/// Share of the time for searches near the best point, which each one that finds nothing
+/// better halves, and the nodes of one. On 13 open models 0.3 gave the better point on 8
+/// and 0.1 on none.
+const NEAR_SHARE: f64 = 0.3;
+const NEAR_NODES: usize = 500;
+const STACK: usize = 64 << 20;
 /// Wall-clock cap of one NLP.
 const NLP_MAX: Duration = Duration::from_secs(10);
 /// Where a term has no finite slope, the tangent is taken this far towards a point
@@ -56,10 +73,7 @@ const INWARD: [f64; 5] = [1e-6, 1e-4, 1e-2, 0.1, 0.5];
 
 /// Whether [`solve_convex`] takes `model`.
 pub fn is_convex(model: &ModelRepr, deadline: Option<Instant>) -> bool {
-    check_nesting(model).is_ok()
-        && root_box(model, deadline).is_some_and(|(lo, hi)| {
-            matches!(ConvexModel::prove(model, &lo, &hi, deadline), Ok(Some(_)))
-        })
+    matches!(prove_convex(model, deadline), Ok(Some(_)))
 }
 
 /// Solve `model` if it is proven convex; `Ok(None)` if it is not, or if it is linear.
@@ -72,13 +86,65 @@ pub fn solve_convex<'a>(
     local: Option<&'a mut (dyn LocalSolver + Send + 'a)>,
 ) -> Result<Option<Solution>, BuildRefusal> {
     let deadline = opts.time_limit.map(|t| Instant::now() + t);
+    match prove_convex(model, deadline)? {
+        Some(proven) => proven.solve(opts, local, deadline).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// A nonlinear model proven convex on its root box.
+pub struct ProvenConvex<'a> {
+    model: &'a ModelRepr,
+    lo: Vec<f64>,
+    hi: Vec<f64>,
+    convex: ConvexModel,
+}
+
+/// Prove `model` convex by `deadline`. `Ok(None)` if it is not proven so, if it is linear,
+/// or if the root box is empty (the caller's own method proves it infeasible).
+pub fn prove_convex(
+    model: &ModelRepr,
+    deadline: Option<Instant>,
+) -> Result<Option<ProvenConvex<'_>>, BuildRefusal> {
     check_nesting(model)?;
     let Some((lo, hi)) = root_box(model, deadline) else {
-        return Ok(None); // the caller's own method proves it infeasible
-    };
-    let Some(convex) = ConvexModel::prove(model, &lo, &hi, deadline)? else {
         return Ok(None);
     };
+    let convex = ConvexModel::prove(model, &lo, &hi, deadline)?;
+    Ok(convex.map(|convex| ProvenConvex {
+        model,
+        lo,
+        hi,
+        convex,
+    }))
+}
+
+impl<'a> ProvenConvex<'a> {
+    /// The convex method; it ends by `deadline`, whatever `opts.time_limit` says.
+    pub fn solve(
+        self,
+        opts: &SolveOptions,
+        local: Option<&'a mut (dyn LocalSolver + Send + 'a)>,
+        deadline: Option<Instant>,
+    ) -> Result<Solution, BuildRefusal> {
+        let ProvenConvex {
+            model,
+            lo,
+            hi,
+            convex,
+        } = self;
+        run(model, (lo, hi), convex, opts, local, deadline)
+    }
+}
+
+fn run<'a>(
+    model: &'a ModelRepr,
+    (lo, hi): (Vec<f64>, Vec<f64>),
+    convex: ConvexModel,
+    opts: &SolveOptions,
+    local: Option<&'a mut (dyn LocalSolver + Send + 'a)>,
+    deadline: Option<Instant>,
+) -> Result<Solution, BuildRefusal> {
     let refusal = |kind, detail| BuildRefusal { kind, detail };
     let mut check =
         PointCheck::new(model).map_err(|detail| refusal(RefusalKind::Function, detail))?;
@@ -98,30 +164,31 @@ pub fn solve_convex<'a>(
         sign: convex.sign,
         offset: 0.0,
     };
-    let mut local = local;
-    let (mut calls, mut improvements) = (0, 0);
     let mut centre = None;
-    if let Some(solver) = local.as_deref_mut() {
+    let search = local.map(|solver| {
         let mut search = LocalSearch::new(model, solver, (lo.clone(), hi.clone()), deadline);
         search.open(start, &mut points);
-        (calls, improvements) = (search.calls, search.improvements);
-        centre = search.relaxed;
-    }
+        centre = search.relaxed.clone();
+        search
+    });
     let centre = centre.or_else(|| points.best.as_ref().map(|b| b.x.clone()));
     let master = Master {
         convex: &convex,
+        opts: opts.clone(),
         close: (opts.abs_gap, opts.rel_gap),
         deadline,
         monitor: Mutex::new(Monitor::new(opts)),
         interrupted: AtomicBool::new(false),
+        started: Instant::now(),
         root_rounds: AtomicUsize::new(0),
         hulls: Hulls::find(&convex.rows, &convex.lo, &convex.hi, &convex.integer),
         state: Mutex::new(State {
             points,
-            local,
+            search,
             work: Scratch::default(),
             offer: None,
             solved: HashSet::new(),
+            hunt_at: None,
             interior: centre.unwrap_or_else(|| box_centre(&lo, &hi)),
             cuts: Vec::new(),
             hull_rows: Vec::new(),
@@ -129,12 +196,10 @@ pub fn solve_convex<'a>(
             hull_idle: 0,
             hull_raised: false,
             known: HashMap::new(),
-            calls,
-            improvements,
             rejected: 0,
         }),
     };
-    Ok(Some(master.run(opts)))
+    Ok(master.run(opts))
 }
 
 /// A cut's atom, columns and rounded slopes.
@@ -143,12 +208,14 @@ type CutKey = (usize, Vec<(usize, i64)>);
 struct State<'a> {
     /// Judges every point on the model and keeps the best, in the MILP's units.
     points: Points<'a>,
-    local: Option<&'a mut (dyn LocalSolver + Send + 'a)>,
+    search: Option<LocalSearch<'a, dyn LocalSolver + Send + 'a>>,
     work: Scratch,
     /// The best point over the MILP's columns, once.
     offer: Option<Vec<f64>>,
     /// Assignments whose NLP was solved.
     solved: HashSet<Vec<i64>>,
+    /// When the next search for a first point may start.
+    hunt_at: Option<Instant>,
     /// A point where the terms are smooth, for [`INWARD`].
     interior: Vec<f64>,
     /// Every cut found, by atom; and what identifies it.
@@ -161,17 +228,30 @@ struct State<'a> {
     hull_idle: usize,
     hull_raised: bool,
     known: HashMap<CutKey, Vec<f64>>,
-    calls: usize,
-    improvements: usize,
     rejected: usize,
+}
+
+/// What a run of the MILP is for.
+enum Tree<'b> {
+    /// The LP relaxation, to cut it.
+    Relaxation,
+    Search,
+    /// The first point of the MILP alone, by an instant. Both of these leave out the cuts
+    /// before the given one of the terms that [`ConvexModel::outline`] describes: with 570
+    /// rows where 130 say as much, the first point of fo8 took ten times as long.
+    Hunt(Instant, usize),
+    /// A better point inside a box, by an instant.
+    Near(&'b [f64], &'b [f64], Instant, usize),
 }
 
 struct Master<'c, 'a> {
     convex: &'c ConvexModel,
+    opts: SolveOptions,
     close: (f64, f64),
     deadline: Option<Instant>,
     monitor: Mutex<Monitor>,
     interrupted: AtomicBool,
+    started: Instant,
     /// Rounds left in the LP relaxation; 0 in the tree.
     root_rounds: AtomicUsize,
     hulls: Hulls,
@@ -228,9 +308,15 @@ impl<'a> Master<'_, 'a> {
             .collect()
     }
 
-    /// Tangents that cut `x`, one for every term above its column by more than `tol`.
+    /// Tangents that cut `x`, one for every term above its column by more than `need` of
+    /// the term's value.
     /// The flag says that a term stays violated, or undefined, with no cut.
-    fn separate_at(&self, st: &mut State, x: &[f64], tol: f64) -> (Vec<(usize, Tangent)>, bool) {
+    fn separate_at(
+        &self,
+        st: &mut State,
+        x: &[f64],
+        need: impl Fn(f64) -> f64,
+    ) -> (Vec<(usize, Tangent)>, bool) {
         let n = self.convex.n_vars;
         let mut out = Vec::new();
         let mut stuck = false;
@@ -240,30 +326,28 @@ impl<'a> Master<'_, 'a> {
                 cut.constant + cut.slopes.iter().map(|&(j, c)| c * x[j]).sum::<f64>() - t
             };
             let value = self.convex.value(k, &x[..n], &mut st.work);
-            let need = tol * value.unwrap_or(t).abs().max(1.0);
+            let need = need(value.unwrap_or(t));
             if value.is_some_and(|v| v - t <= need) {
                 continue;
             }
-            let mut cut = self.convex.tangent(k, &x[..n], &mut st.work);
-            if cut.as_ref().is_none_or(|c| short(c) <= 0.5 * need) {
+            let mut cuts = self.convex.cuts(k, &x[..n], &mut st.work);
+            if cuts.iter().all(|c| short(c) <= 0.5 * need) {
                 let mut best = 0.5 * need;
-                cut = None;
+                cuts.clear();
                 for step in INWARD {
                     let y: Vec<f64> = (x.iter().zip(&st.interior))
                         .map(|(&a, &b)| a + step * (b - a))
                         .collect();
-                    if let Some(c) = self.convex.tangent(k, &y, &mut st.work) {
+                    for c in self.convex.cuts(k, &y, &mut st.work) {
                         if short(&c) > best {
                             best = short(&c);
-                            cut = Some(c);
+                            cuts = vec![c];
                         }
                     }
                 }
             }
-            match cut {
-                Some(c) => out.push((k, c)),
-                None => stuck = true,
-            }
+            stuck |= cuts.is_empty();
+            out.extend(cuts.into_iter().map(|c| (k, c)));
         }
         (out, stuck)
     }
@@ -272,7 +356,7 @@ impl<'a> Master<'_, 'a> {
     fn tangents(&self, st: &mut State, x: &[f64]) -> Vec<(usize, Tangent)> {
         let mut out = Vec::new();
         for k in 0..self.convex.n_atoms() {
-            if let Some(cut) = self.convex.tangent(k, x, &mut st.work) {
+            for cut in self.convex.cuts(k, x, &mut st.work) {
                 if st.keep(k, &cut) {
                     out.push((k, cut));
                 }
@@ -320,8 +404,9 @@ impl<'a> Master<'_, 'a> {
             let v = x[j].round().clamp(lo[j], hi[j]);
             (lo[j], hi[j], x0[j]) = (v, v, v);
         }
-        let y = st.local.as_mut()?.solve(&x0, &lo, &hi, time);
-        st.calls += 1;
+        let search = st.search.as_mut()?;
+        search.calls += 1;
+        let y = search.solver.solve(&x0, &lo, &hi, time);
         y.filter(|y| y.iter().all(|v| v.is_finite()))
     }
 
@@ -330,9 +415,110 @@ impl<'a> Master<'_, 'a> {
         value - bound <= self.close.0.max(self.close.1 * value.abs())
     }
 
+    /// Look for a point with a short run of the MILP inside a node of the search: for a
+    /// first one [`Self::hunt`], for a better one near the best. Those runs prove nothing,
+    /// but their tangents are the model's.
+    fn look_for_point(&self, x: &[f64]) {
+        let n = self.convex.n_vars;
+        let mut st = self.lock();
+        let before = st.points.value();
+        let from = st.cuts.len();
+        let now = Instant::now();
+        let st_ref = &mut *st;
+        let Some(search) = &mut st_ref.search else {
+            return;
+        };
+        if let Some(best) = &st_ref.points.best {
+            let Some(end) = search.near_turn(NEAR_SHARE) else {
+                return;
+            };
+            let found = search.near_box(&x[..n], &best.x, end);
+            drop(st);
+            if let Some((lo, hi)) = &found {
+                self.hunt(&Tree::Near(lo, hi, end, from), end);
+            }
+            st = self.lock();
+            let better = st.points.value() < before;
+            let search = st.search.as_mut().expect("it was there");
+            search.near_done(now.elapsed(), better);
+        } else {
+            let elapsed = self.started.elapsed();
+            match st_ref.hunt_at {
+                None if elapsed < HUNT_AFTER => return,
+                Some(at) if now < at => return,
+                _ => {}
+            }
+            let first = st_ref.hunt_at.is_none();
+            let end = now + elapsed.max(HUNT_LEAST).min(self.left().mul_f64(HUNT_SHARE));
+            drop(st);
+            self.hunt(&Tree::Hunt(end, from), end);
+            st = self.lock();
+            let st = &mut *st;
+            if first && st.points.best.is_none() {
+                st.search.iter_mut().for_each(|s| {
+                    s.hunt(&mut st.points);
+                });
+            }
+            st.hunt_at = Some(Instant::now() + self.started.elapsed() / 2);
+        }
+        // The run took the offers that were waiting.
+        st.offer = self.lifted_best(&mut st);
+    }
+
+    /// Points of the MILP with the shape of every term in it, by its own heuristics, which
+    /// a run that calls back does not have, and the NLP at each. Ends at the first point.
+    fn hunt(&self, tree: &Tree, end: Instant) {
+        let before = self.lock().points.value().unwrap_or(INF);
+        while !crate::clock::past(end) {
+            let res = self.alone(tree);
+            let n = self.convex.n_vars;
+            if res.x.len() < n || !(res.obj < before - 1e-9 * before.abs()) {
+                return;
+            }
+            let x = &res.x[..self.convex.lo.len()];
+            let st = &mut *self.lock();
+            let found = self.offer(st, &x[..n]).is_some();
+            let (cuts, _) = self.separate_at(st, x, |v| VIOLATION * v.abs().max(1.0));
+            let mut new = false;
+            for (k, cut) in &cuts {
+                new |= st.keep(*k, cut);
+            }
+            if let Some(y) = self.fixed_nlp(st, x) {
+                if self.offer(st, &y).is_some() {
+                    return;
+                }
+                new |= !self.tangents(st, &y).is_empty();
+            }
+            if found || !new {
+                return; // without a new cut it would find the same point
+            }
+        }
+    }
+
+    /// Run `tree` from inside a node of the search. On a thread of its own, as the MILP
+    /// engine keeps on the thread that it is inside another search and then leaves out the
+    /// heuristics of a whole solve: with them fo8 has a point in 3 s, without them none in
+    /// 10.
+    fn alone(&self, tree: &Tree) -> crate::bnb::milp_driver::MilpResult {
+        let flag = crate::clock::watched();
+        std::thread::scope(|scope| {
+            let run = || {
+                let _flag = crate::clock::watch(flag);
+                self.tree(&self.opts, tree)
+            };
+            let thread = std::thread::Builder::new().stack_size(STACK);
+            match thread.spawn_scoped(scope, run) {
+                Ok(thread) => thread
+                    .join()
+                    .unwrap_or_else(|e| std::panic::resume_unwind(e)),
+                Err(_) => self.tree(&self.opts, tree), // a target without threads
+            }
+        })
+    }
+
     fn run(&self, opts: &SolveOptions) -> Solution {
         self.root(opts);
-        let res = self.tree(opts, false);
+        let res = self.tree(opts, &Tree::Search);
         let mut st = self.lock();
         let value = st.points.value();
         let bound = res.bound;
@@ -361,10 +547,14 @@ impl<'a> Master<'_, 'a> {
             bound: known.then_some(self.convex.sign * bound),
             nodes: res.nodes,
             rejected_points: st.rejected,
-            local_calls: st.calls,
-            local_improvements: st.improvements,
-            local_iterations: st.local.as_ref().map_or(0, |l| l.iterations()),
+            local_calls: st.search.as_ref().map_or(0, |s| s.calls),
+            local_improvements: st.search.as_ref().map_or(0, |s| s.improvements),
+            local_iterations: st.search.as_ref().map_or(0, |s| s.solver.iterations()),
             solutions: st.points.count,
+            root_bound: known
+                .then(|| res.proved_root_bound())
+                .flatten()
+                .map(|b| self.convex.sign * value.map_or(b, |v| v.min(b))),
         }
     }
 
@@ -379,7 +569,7 @@ impl<'a> Master<'_, 'a> {
             }
         }
         self.root_rounds.store(ROOT_ROUNDS, Ordering::Relaxed);
-        let res = self.tree(opts, true);
+        let res = self.tree(opts, &Tree::Relaxation);
         self.root_rounds.store(0, Ordering::Relaxed);
         if !(res.obj.is_finite() && res.x.len() >= self.convex.lo.len()) {
             return;
@@ -409,15 +599,31 @@ impl<'a> Master<'_, 'a> {
         }
     }
 
-    /// The MILP over the linear rows and every cut found so far, or its `relaxation`.
-    fn tree(&self, opts: &SolveOptions, relaxation: bool) -> crate::bnb::milp_driver::MilpResult {
+    /// The MILP over the linear rows and every cut found so far.
+    fn tree(&self, opts: &SolveOptions, tree: &Tree) -> crate::bnb::milp_driver::MilpResult {
         let c = self.convex;
+        let relaxation = matches!(tree, Tree::Relaxation);
+        let plain = matches!(tree, Tree::Hunt(..) | Tree::Near(..));
         let n_struct = c.lo.len();
         let (cuts, hulls, seed) = {
             let mut st = self.lock();
             let seed = self.lifted_best(&mut st).filter(|_| !relaxation);
             st.offer = None;
-            (st.cuts.clone(), st.hull_rows.clone(), seed)
+            let mut cuts = st.cuts.clone();
+            if let Tree::Hunt(_, from) | Tree::Near(.., from) = tree {
+                // Without the shape of the terms every point it finds is one the model
+                // rejects.
+                let new = cuts.split_off(*from);
+                let shapes: Vec<_> = (0..c.n_atoms())
+                    .map(|k| c.outline(k, OUTLINE, &mut st.work))
+                    .collect();
+                cuts.retain(|(k, _)| shapes[*k].is_empty());
+                for (k, shape) in shapes.into_iter().enumerate() {
+                    cuts.extend(shape.into_iter().map(|cut| (k, cut)));
+                }
+                cuts.extend(new);
+            }
+            (cuts, st.hull_rows.clone(), seed)
         };
         // Working form `A z = b`, one slack per inequality.
         let m = c.rows.len() + cuts.len() + hulls.len();
@@ -473,8 +679,22 @@ impl<'a> Master<'_, 'a> {
             l[j] = c.lo[j].max(-INF);
             u[j] = c.hi[j].min(INF);
         }
-        let share = if relaxation { ROOT_SHARE } else { 1.0 };
-        let time = self.deadline.map(|_| share * self.left().as_secs_f64());
+        if let Tree::Near(lo, hi, ..) = tree {
+            for j in 0..c.n_vars {
+                (l[j], u[j]) = (l[j].max(lo[j]), u[j].min(hi[j]));
+            }
+        }
+        let until = |end: &Instant| {
+            let left = end.saturating_duration_since(Instant::now());
+            Some(left.as_secs_f64())
+        };
+        let time = match tree {
+            Tree::Relaxation => self
+                .deadline
+                .map(|_| ROOT_SHARE * self.left().as_secs_f64()),
+            Tree::Search => self.deadline.map(|_| self.left().as_secs_f64()),
+            Tree::Hunt(end, _) | Tree::Near(_, _, end, _) => until(end),
+        };
         let cut_rows = (0..m).map(|i| i >= c.rows.len()).collect();
         let mut options = milp_options(n_struct, opts, time, seed, cut_rows);
         if relaxation {
@@ -484,12 +704,29 @@ impl<'a> Master<'_, 'a> {
             options.node_hook_rounds = NODE_ROUNDS;
             options.node_hook_cut_cap = NODE_CUTS.max(NODE_CUTS_PER_ATOM * c.n_atoms());
         }
+        match tree {
+            Tree::Hunt(..) => {
+                // The first point ends it.
+                options.max_improving_sols = 1;
+            }
+            Tree::Near(..) => {
+                options.max_nodes = NEAR_NODES;
+            }
+            Tree::Relaxation | Tree::Search => {}
+        }
+        if plain {
+            // For points, not for a bound: no time for cuts at the root.
+            (options.root_cuts, options.cut_rounds) = (16, 1);
+            options.cut_select = false;
+            // Every point is checked on the model.
+            options.caller_rechecks_points = true;
+        }
         let watched = !self
             .monitor
             .lock()
             .expect("the log callback panicked")
             .is_idle();
-        let watch = (watched && !relaxation).then_some(self as &dyn MilpDebugHook);
+        let watch = (watched && matches!(tree, Tree::Search)).then_some(self as &dyn MilpDebugHook);
         solve_milp_node_hooked(
             SparseCols::from_csc(col_ptr, row_idx, vals),
             m,
@@ -501,8 +738,8 @@ impl<'a> Master<'_, 'a> {
             c.offset,
             &options,
             watch,
-            Some(self),
-            (!relaxation).then_some(self as &dyn MilpNodeHook),
+            (!plain).then_some(self as &dyn MilpLazyHook),
+            (!relaxation && !plain).then_some(self as &dyn MilpNodeHook),
         )
     }
 }
@@ -530,7 +767,7 @@ impl MilpLazyHook for Master<'_, '_> {
         let st = &mut *self.lock();
         let rounds = self.root_rounds.load(Ordering::Relaxed);
         if rounds > 0 {
-            let (cuts, _) = self.separate_at(st, x, NODE_VIOLATION);
+            let (cuts, _) = self.separate_at(st, x, at_node);
             if rounds == 1 {
                 return MilpLazyVerdict::Accept;
             }
@@ -569,7 +806,7 @@ impl MilpLazyHook for Master<'_, '_> {
         } else {
             st.rejected += 1;
         }
-        let (mut cuts, stuck) = self.separate_at(st, x, VIOLATION);
+        let (mut cuts, stuck) = self.separate_at(st, x, |v| VIOLATION * v.abs().max(1.0));
         for (k, cut) in &cuts {
             st.keep(*k, cut);
         }
@@ -579,7 +816,7 @@ impl MilpLazyHook for Master<'_, '_> {
                 let before = st.points.value();
                 self.offer(st, &y);
                 if st.points.value() != before {
-                    st.improvements += 1;
+                    st.search.iter_mut().for_each(|s| s.improvements += 1);
                 }
                 let more = self.tangents(st, &y);
                 // Rows that do not cut `x` ride along with one that does.
@@ -610,12 +847,21 @@ impl MilpLazyHook for Master<'_, '_> {
 impl MilpNodeHook for Master<'_, '_> {
     fn separate_node(&self, x: &[f64]) -> MilpNodeVerdict {
         let st = &mut *self.lock();
-        let (cuts, _) = self.separate_at(st, x, NODE_VIOLATION);
+        let (cuts, _) = self.separate_at(st, x, at_node);
         if cuts.is_empty() {
             return MilpNodeVerdict::None;
         }
         MilpNodeVerdict::Cuts(self.keep_rows(st, &cuts))
     }
+
+    fn visit(&self, x: &[f64]) {
+        self.look_for_point(x);
+    }
+}
+
+/// The violation of a term of value `v` that is cut at a fractional point.
+fn at_node(v: f64) -> f64 {
+    (NODE_VIOLATION * v.abs()).max(NODE_LEAST)
 }
 
 /// The options `solve_milp_with_lazy_cuts` gives the outer-approximation master.

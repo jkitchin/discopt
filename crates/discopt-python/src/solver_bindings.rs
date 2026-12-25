@@ -2,20 +2,32 @@
 //!
 //! Built with the `solver` feature, which every maturin build turns on; it is a feature
 //! because that crate links POUNCE, which needs a newer Rust than the rest of the
-//! extension. `Model.solve(solver="rust")` is its one caller.
+//! extension. `Model.solve(solver="rust")` calls it, and with `DISCOPT_CONVEX_CRATE` a
+//! default `Model.solve()` of a model it proves convex.
 
 use crate::expr_bindings::PyModelRepr;
-use discopt_solver::{solve, SolveOptions};
+use discopt_core::expr::ModelRepr;
+use discopt_solver::{solve, solve_if_convex, BuildRefusal, Log, Solution, SolveOptions};
 use numpy::{PyArray1, PyReadonlyArray1};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 /// Time between two looks at Python's signals, so Ctrl-C ends the search.
 const SIGNALS_EVERY: Duration = Duration::from_millis(50);
+
+/// Set when its owner is dropped, on a panic too.
+struct Ended<'a>(&'a (Mutex<bool>, Condvar));
+
+impl Drop for Ended<'_> {
+    fn drop(&mut self) {
+        *self.0 .0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.0 .1.notify_all();
+    }
+}
 
 /// Solve `repr` with the Rust solver.
 ///
@@ -35,13 +47,9 @@ pub fn solve_model_py<'py>(
     threads: usize,
     start: Option<PyReadonlyArray1<'py, f64>>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let limit = |t: f64| {
-        Duration::try_from_secs_f64(t)
-            .map_err(|e| PyValueError::new_err(format!("time limit: {e}")))
-    };
     let interrupt = Arc::new(AtomicBool::new(false));
     let opts = SolveOptions {
-        time_limit: time_limit_s.map(limit).transpose()?,
+        time_limit: time_limit_s.map(seconds).transpose()?,
         rel_gap,
         abs_gap,
         max_nodes: max_nodes.unwrap_or(usize::MAX),
@@ -52,22 +60,96 @@ pub fn solve_model_py<'py>(
         interrupt: Some(interrupt.clone()),
         ..SolveOptions::default()
     };
+    let s = watched(py, repr, &interrupt, |model| solve(model, &opts))?;
+    as_dict(py, s)
+}
+
+/// Solve `repr` with the Rust solver's convex method if it is proven convex.
+///
+/// `None` when it is not proven so within `prove_time_s`, or when that is not the method
+/// for it (a linear model, products with 0/1 variables only); otherwise the dict of
+/// [`solve_model_py`]. `log` is called with each line of the search's progress.
+#[pyfunction]
+#[pyo3(signature = (repr, time_limit_s=None, prove_time_s=None, rel_gap=1e-4, abs_gap=1e-6, max_nodes=None, start=None, log=None))]
+#[allow(clippy::too_many_arguments)]
+pub fn solve_if_convex_py<'py>(
+    py: Python<'py>,
+    repr: &PyModelRepr,
+    time_limit_s: Option<f64>,
+    prove_time_s: Option<f64>,
+    rel_gap: f64,
+    abs_gap: f64,
+    max_nodes: Option<usize>,
+    start: Option<PyReadonlyArray1<'py, f64>>,
+    log: Option<PyObject>,
+) -> PyResult<Option<Bound<'py, PyDict>>> {
+    let interrupt = Arc::new(AtomicBool::new(false));
+    let prove_time = prove_time_s.map(seconds).transpose()?;
+    let opts = SolveOptions {
+        time_limit: time_limit_s.map(seconds).transpose()?,
+        rel_gap,
+        abs_gap,
+        max_nodes: max_nodes.unwrap_or(usize::MAX),
+        start: start
+            .map(|s| s.as_slice().map(<[f64]>::to_vec))
+            .transpose()?,
+        interrupt: Some(interrupt.clone()),
+        log: log.map(|f| {
+            Log::new(move |line| {
+                // The caller's thread holds no lock while it waits for the search.
+                Python::with_gil(|py| {
+                    if let Err(e) = f.call1(py, (line,)) {
+                        e.write_unraisable(py, None);
+                    }
+                })
+            })
+        }),
+        ..SolveOptions::default()
+    };
+    let found = watched(py, repr, &interrupt, |model| {
+        solve_if_convex(model, &opts, prove_time)
+    })?;
+    found.map(|s| as_dict(py, s)).transpose()
+}
+
+fn seconds(t: f64) -> PyResult<Duration> {
+    Duration::try_from_secs_f64(t).map_err(|e| PyValueError::new_err(format!("time limit: {e}")))
+}
+
+/// `work` on the model of `repr` in a thread of its own, while this one looks at Python's
+/// signals and raises `interrupt` on one.
+fn watched<T: Send>(
+    py: Python<'_>,
+    repr: &PyModelRepr,
+    interrupt: &AtomicBool,
+    work: impl FnOnce(&ModelRepr) -> Result<T, BuildRefusal> + Send,
+) -> PyResult<T> {
     if repr.has_complementarities() {
         // They stand beside the model: solving it would drop them.
         return Err(PyValueError::new_err("complementarity: lower it first"));
     }
     let model = repr.model();
-    let work = move || solve(model, &opts).map_err(|e| e.to_string());
+    let work = move || work(model).map_err(|e| e.to_string());
     // Pyodide has no threads: there the search runs on this one, without Ctrl-C.
     let threads = discopt_core::parallel::threads_available();
+    let ended = (Mutex::new(false), Condvar::new());
+    let ended = &ended;
     let answer = std::thread::scope(|scope| -> PyResult<_> {
         if !threads {
             return Ok(work());
         }
-        let search = scope.spawn(work);
+        let search = scope.spawn(move || {
+            let _ended = Ended(ended);
+            work()
+        });
         let mut raised = None;
-        while !search.is_finished() {
-            py.allow_threads(|| std::thread::park_timeout(SIGNALS_EVERY));
+        // The end of the search wakes it: many models are solved, or not proven convex, in
+        // a few ms.
+        while !py.allow_threads(|| {
+            let open = ended.0.lock().unwrap_or_else(|e| e.into_inner());
+            let look = ended.1.wait_timeout_while(open, SIGNALS_EVERY, |e| !*e);
+            *look.unwrap_or_else(|e| e.into_inner()).0
+        }) {
             if raised.is_none() {
                 if let Err(e) = py.check_signals() {
                     interrupt.store(true, Ordering::Relaxed);
@@ -80,13 +162,17 @@ pub fn solve_model_py<'py>(
             .map_err(|_| PyRuntimeError::new_err("the Rust solver panicked"))?;
         raised.map_or(Ok(answer), Err)
     })?;
-    let s = answer.map_err(PyValueError::new_err)?;
+    answer.map_err(PyValueError::new_err)
+}
+
+fn as_dict(py: Python<'_>, s: Solution) -> PyResult<Bound<'_, PyDict>> {
     let out = PyDict::new(py);
     out.set_item("status", s.status.name())?;
     out.set_item("method", s.method.name())?;
     out.set_item("x", s.x.map(|x| PyArray1::from_vec(py, x)))?;
     out.set_item("objective", s.objective)?;
     out.set_item("bound", s.bound)?;
+    out.set_item("root_bound", s.root_bound)?;
     out.set_item("nodes", s.nodes)?;
     out.set_item("local_calls", s.local_calls)?;
     out.set_item("rejected_points", s.rejected_points)?;

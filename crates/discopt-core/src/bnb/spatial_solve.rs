@@ -325,6 +325,8 @@ pub struct Solution {
     /// Points that passed the check and were the best so far, a start among them. The
     /// MILP engine keeps its own, and only what it ends with counts here.
     pub solutions: usize,
+    /// The bound before the first branch, where the method keeps it: the convex one does.
+    pub root_bound: Option<f64>,
 }
 
 /// Judges every point on the model itself and keeps the best one.
@@ -359,9 +361,9 @@ impl Points<'_> {
 }
 
 /// Decides when the [`LocalSolver`] runs and from where.
-pub(super) struct LocalSearch<'a> {
+pub(super) struct LocalSearch<'a, S: LocalSolver + ?Sized = dyn LocalSolver + 'a> {
     model: &'a ModelRepr,
-    solver: &'a mut dyn LocalSolver,
+    pub(super) solver: &'a mut S,
     lo: Vec<f64>,
     hi: Vec<f64>,
     integer: Vec<bool>,
@@ -389,10 +391,10 @@ pub(super) struct LocalSearch<'a> {
     cover: Option<Vec<usize>>,
 }
 
-impl<'a> LocalSearch<'a> {
+impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
     pub(super) fn new(
         model: &'a ModelRepr,
-        solver: &'a mut dyn LocalSolver,
+        solver: &'a mut S,
         (lo, hi): (Vec<f64>, Vec<f64>),
         deadline: Option<Instant>,
     ) -> Self {
@@ -463,6 +465,31 @@ impl<'a> LocalSearch<'a> {
         Some((points.value()?, best.x.clone()))
     }
 
+    /// When a search near the best point may start now, its end. All of them have `share` of
+    /// the time.
+    pub(super) fn near_turn(&self, share: f64) -> Option<Instant> {
+        let begun = Instant::now();
+        let elapsed = begun - self.started;
+        let turn = share / f64::from(1u32 << self.near_failed.min(5));
+        if elapsed < NEAR_AFTER || self.near > elapsed.mul_f64(turn) {
+            return None;
+        }
+        let left = (self.deadline).map_or(NEAR_MAX, |d| d.saturating_duration_since(begun));
+        Some(begun + NEAR_MAX.min(left.mul_f64(share)))
+    }
+
+    /// Account for a search near the best point that took `took`.
+    pub(super) fn near_done(&mut self, took: Duration, better: bool) {
+        self.near += took;
+        if better {
+            self.near_failed = 0;
+            self.improvements += 1;
+        } else {
+            self.near_failed += 1;
+            self.part += 1;
+        }
+    }
+
     /// A random number in `0..1`.
     fn unit(&mut self) -> f64 {
         self.random ^= self.random << 13;
@@ -482,14 +509,8 @@ impl<'a> LocalSearch<'a> {
         points: &mut Points,
     ) -> Option<(f64, Vec<f64>)> {
         let begun = Instant::now();
-        let elapsed = begun - self.started;
         let spent = self.spent;
-        let share = NEAR_SHARE / f64::from(1u32 << self.near_failed.min(5));
-        if elapsed < NEAR_AFTER || self.near > elapsed.mul_f64(share) {
-            return None;
-        }
-        let left = (self.deadline).map_or(NEAR_MAX, |d| d.saturating_duration_since(begun));
-        let end = begun + NEAR_MAX.min(left.mul_f64(NEAR_SHARE));
+        let end = self.near_turn(NEAR_SHARE)?;
         let better = if self.integer.contains(&true) {
             self.sub_search(x, incumbent, end, points)
         } else {
@@ -498,15 +519,12 @@ impl<'a> LocalSearch<'a> {
             self.try_from(&from, (&lo, &hi), end, points)
         };
         let took = begun.elapsed();
-        self.near += took;
         self.spent = spent + took;
-        if better.is_none_or(|v| v >= incumbent) {
-            self.near_failed += 1;
-            self.part += 1;
+        let better = better.is_some_and(|v| v < incumbent);
+        self.near_done(took, better);
+        if !better {
             return None;
         }
-        self.near_failed = 0;
-        self.improvements += 1;
         Some((points.value()?, points.best.as_ref()?.x.clone()))
     }
 
@@ -652,7 +670,7 @@ impl<'a> LocalSearch<'a> {
 
     /// The local solves from the middle of the box and near the points of the search gave
     /// nothing: look further, for a share of the time. Ends at the first point.
-    fn hunt(&mut self, points: &mut Points) -> Option<f64> {
+    pub(super) fn hunt(&mut self, points: &mut Points) -> Option<f64> {
         self.hunted = true;
         let begun = Instant::now();
         let time = self.deadline.map_or(HUNT_MAX, |d| {
@@ -1264,6 +1282,7 @@ pub fn first_point(
         local_calls: counts.0,
         local_improvements: counts.1,
         local_iterations: counts.2,
+        root_bound: None,
         solutions: points.count,
     })
 }
@@ -1303,6 +1322,7 @@ pub fn solve_spatial_with(
             local_calls: 0,
             local_improvements: 0,
             local_iterations: 0,
+            root_bound: None,
         });
     };
     let mut build = build_spatial_spec(model, &lo, &hi, deadline)?;
@@ -1424,6 +1444,7 @@ pub fn solve_spatial_with(
         local_calls,
         local_improvements,
         local_iterations,
+        root_bound: None,
         solutions,
     })
 }

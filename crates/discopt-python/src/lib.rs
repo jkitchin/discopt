@@ -72,6 +72,8 @@ fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(version, m)?)?;
     #[cfg(feature = "solver")]
     m.add_function(wrap_pyfunction!(solver_bindings::solve_model_py, m)?)?;
+    #[cfg(feature = "solver")]
+    m.add_function(wrap_pyfunction!(solver_bindings::solve_if_convex_py, m)?)?;
     m.add_function(wrap_pyfunction!(_large_alloc_probe, m)?)?;
     m.add_function(wrap_pyfunction!(kkt_work_bindings::ipm_kkt_work_py, m)?)?;
     m.add_class::<batch::PyBatchDispatcher>()?;

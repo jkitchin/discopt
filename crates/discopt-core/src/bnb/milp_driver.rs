@@ -557,6 +557,11 @@ pub enum MilpNodeVerdict {
 pub trait MilpNodeHook: Sync {
     /// Separate the fractional point `x` (length `n_struct`).
     fn separate_node(&self, x: &[f64]) -> MilpNodeVerdict;
+
+    /// Called at the same points, and also once the node has no separation rounds left:
+    /// a hook that looks for incumbents ([`MilpLazyHook::incumbent_candidate`]) does it
+    /// here.
+    fn visit(&self, _x: &[f64]) {}
 }
 
 /// An external per-node **lower-bound** source (Python-MILP-tree retirement: the
@@ -15454,6 +15459,9 @@ fn solve_milp_node_search(
                     .map(|(_, v)| out.result.lower_bound >= v)
                     .unwrap_or(false);
                 let rounds = node_rounds.get(&id).copied().unwrap_or(0);
+                if node_result_usable && !integral && !prunable {
+                    h.visit(&out.result.solution);
+                }
                 if node_result_usable
                     && !integral
                     && !prunable
