@@ -1143,13 +1143,15 @@ impl Model {
                     (Some(p), Some(b), SolveStatus::Optimal) => {
                         sign * p.objective <= sign * b || gap_closed(p.objective, b, &opts)
                     }
-                    (None, _, SolveStatus::Optimal | SolveStatus::Unbounded) => false,
+                    (None, _, SolveStatus::Unbounded) | (_, _, SolveStatus::Optimal) => false,
                     _ => true,
                 };
                 if !proved {
                     outcome.status = SolveStatus::Unresolved;
                 }
                 if let Some(p) = point {
+                    // A point may pass the bound by its tolerances: the bound then
+                    // reads as the point's value.
                     let own_side = |b: f64| sign * (sign * b).min(sign * p.objective);
                     outcome.bound = outcome.bound.map(own_side);
                     outcome.objective = Some(p.objective);

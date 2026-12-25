@@ -179,7 +179,14 @@ fn sos_constraints() {
     m.delete_constraint(one).unwrap();
     let two = m.add_sos2(&[x[1], x[3], x[2], x[0]]).unwrap();
     let s = optimal(&m, 7.0);
-    assert!(s.value(x[3]).unwrap() * s.value(x[2]).unwrap() == 0.0 || s.value(x[1]) == Ok(0.0));
+    // At most two members are used, and those two are neighbours in the set's order.
+    let used: Vec<usize> = [1, 3, 2, 0]
+        .iter()
+        .enumerate()
+        .filter(|(_, &i)| s.value(x[i]).unwrap() != 0.0)
+        .map(|(place, _)| place)
+        .collect();
+    assert!(matches!(used[..], [a, b] if b == a + 1), "{used:?}");
     m.delete_constraint(two).unwrap();
     m.add_sos2(&x).unwrap();
     let s = optimal(&m, 9.0);
@@ -810,4 +817,16 @@ fn random_models_agree_with_enumeration() {
         }
     }
     assert!(solved >= 60 && empty >= 5, "{solved} solved, {empty} empty");
+}
+
+/// A function of one variable is defined on part of the variable's box only.
+#[test]
+fn a_domain_inside_the_box() {
+    let mut m = Model::new();
+    let x = m.add_var(Continuous, -2.0, 3.0).unwrap();
+    m.set_objective(Minimize, Expr::from(x).sqrt() + 0.1 * x)
+        .unwrap();
+    near(&optimal(&m, 0.0), x, 0.0);
+    m.set_bounds(x, -2.0, -1.0).unwrap();
+    assert_eq!(m.solve().unwrap().status, SolveStatus::Infeasible);
 }

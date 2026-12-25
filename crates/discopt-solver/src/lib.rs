@@ -100,12 +100,24 @@ fn search(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRefus
             (a, b, _) => a.or(b),
         };
     }
+    // The convex search's checked point is a point of this model, whatever the second
+    // search says.
+    if let (None, Some(x)) = (&spatial.x, &convex.x) {
+        spatial.x = Some(x.clone());
+        spatial.objective = convex.objective;
+        if closed {
+            spatial.status = SolveStatus::Unresolved;
+            spatial.bound = convex.bound;
+        }
+    }
     spatial.nodes += convex.nodes;
     spatial.rejected_points += convex.rejected_points;
     spatial.local_calls += convex.local_calls;
     spatial.local_improvements += convex.local_improvements;
     // Its best point is counted again as the start of the second search.
-    spatial.solutions += convex.solutions - usize::from(convex.x.is_some());
+    spatial.solutions += convex
+        .solutions
+        .saturating_sub(usize::from(convex.x.is_some()));
     Ok(spatial)
 }
 

@@ -17,7 +17,9 @@
 //! `bound`, and an `x` that passed the check if there is one.
 
 use crate::bnb::point_check::{declared_bounds, operands, CheckedPoint, PointCheck};
-use crate::bnb::spatial_build::{build_spatial_spec, var_leaf, BuildRefusal, RefusalKind};
+use crate::bnb::spatial_build::{
+    build_spatial_spec, domain_box, var_leaf, BuildRefusal, RefusalKind,
+};
 use crate::bnb::spatial_kernel::{attach_form_row_ranges, SpatialKernelSpec};
 use crate::bnb::spatial_tree::{
     solve_spatial_tree_watched, IncumbentPrice, PrimalHook, SpatialTreeConfig, TreeProgress,
@@ -644,6 +646,17 @@ pub(super) fn root_box(
                 return None;
             }
             (lo[v.offset + k], hi[v.offset + k]) = (l.min(u), l.max(u));
+        }
+    }
+    let before = (lo.clone(), hi.clone());
+    domain_box(model, &mut lo, &mut hi);
+    for j in 0..lo.len() {
+        let (l, u) = (lo[j], hi[j]);
+        if l > u + CROSSED_TOL * l.abs().max(u.abs()).max(1.0) {
+            return None;
+        }
+        if l > u {
+            (lo[j], hi[j]) = (before.0[j], before.1[j]);
         }
     }
     Some((lo, hi))

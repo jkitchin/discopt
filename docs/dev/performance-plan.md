@@ -31529,4 +31529,11 @@ the flag raised after 0.1 s, the solve ends 0.07 s later instead of 1.7 s (as a 
 binaries). A call to POUNCE is not cut short; it takes at most about a second. A flag no longer costs a linear model its presolve or its
 threads; a log still does.
 
+**Rounding of the builder.** A review of the whole change found that the Rust builder, like the Python one it was compared with, rounded the
+box of a partial product to nearest: for `x*y` over [0.1, 0.3] the lower end was 1e-18 above the exact product. Partial products,
+the logarithms of a product of powers with their coefficient, and the expansion behind the objective floor are now rounded
+outward (the floor is checked in rational arithmetic), a sum that holds a NaN is refused, and a root or logarithm of one variable cuts that variable's
+box. The comparison with Python allows a wider box within 1e-14. On the 74 in-repo models at 3 s no status and no optimum changed; the nodes
+of fac2 went from 17 to 23, of nvs13 from 19 to 21, of tls2 from 63 to 113, and of the others not at all.
+
 **Missing.** Exponents that are variables and complementarity are refused.

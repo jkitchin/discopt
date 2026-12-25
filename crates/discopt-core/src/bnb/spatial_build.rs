@@ -46,7 +46,9 @@ use crate::expr::{
     BinOp, ConstraintSense, ExprId, ExprNode, MathFunc, ModelRepr, ObjectiveSense, UnOp, VarType,
 };
 use crate::operator::OperatorId;
-use crate::presolve::directed::{lib_down, lib_up};
+use crate::presolve::directed::{
+    add_down, add_up, div_down, div_up, lib_down, lib_up, mul_down, mul_up, sub_down, sub_up,
+};
 use crate::presolve::fbbt;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -561,6 +563,12 @@ impl<'m> Canon<'m> {
             terms.push((self.key(ch)?, c, ch));
         }
         terms.sort_by(|a, b| a.0.cmp(&b.0));
+        if !konst.is_finite() || terms.iter().any(|t| !t.1.is_finite()) {
+            return refuse(
+                RefusalKind::NonFinite,
+                "a sum holds a value that is not finite",
+            );
+        }
         if terms.is_empty() {
             return self.constant(konst);
         }
@@ -830,11 +838,18 @@ fn next_down(v: f64) -> f64 {
 }
 
 pub(super) fn iv_add(a: Iv, b: Iv) -> Iv {
-    widen_exact0((a.0 + b.0, a.1 + b.1))
+    let (lo, hi) = (a.0 + b.0, a.1 + b.1);
+    if lo.is_nan() || hi.is_nan() {
+        return EVERYTHING;
+    }
+    widen_exact0((lo, hi))
 }
 
 pub(super) fn iv_mul(a: Iv, b: Iv) -> Iv {
     let pairs = [(a.0, b.0), (a.0, b.1), (a.1, b.0), (a.1, b.1)];
+    if [a.0, a.1, b.0, b.1].iter().any(|v| v.is_nan()) {
+        return EVERYTHING;
+    }
     // `0 * inf` is 0 by the interval convention.
     let p = pairs.map(|(x, y)| if (x * y).is_nan() { 0.0 } else { x * y });
     let lo = p.iter().copied().fold(f64::INFINITY, f64::min);
@@ -874,7 +889,7 @@ fn iv_pow(a: Iv, n: i32) -> Iv {
 const EVERYTHING: Iv = (f64::NEG_INFINITY, f64::INFINITY);
 
 fn iv_exp(a: Iv) -> Iv {
-    (next_down(a.0.exp()).max(0.0), next_up(a.1.exp()))
+    (lib_down(a.0.exp()).max(0.0), lib_up(a.1.exp()))
 }
 
 /// `ln` over the part of `a` above 0.
@@ -882,7 +897,9 @@ pub(super) fn iv_log(a: Iv) -> Iv {
     if a.1 <= 0.0 {
         return EVERYTHING;
     }
-    widen_exact0((a.0.max(0.0).ln(), a.1.ln()))
+    // `ln 1 = 0` is exact, and `lib_down` would make `ln 0` a number.
+    let side = |v: f64, out: fn(f64) -> f64| if v.is_finite() && v != 0.0 { out(v) } else { v };
+    (side(a.0.max(0.0).ln(), lib_down), side(a.1.ln(), lib_up))
 }
 
 /// `a / c` for a constant `c`.
@@ -970,19 +987,6 @@ pub(super) fn iv_call(f: Func, a: Iv) -> Iv {
             (lib_down(low), lib_up(l.max(h)))
         }
     }
-}
-
-/// Product range of two already-rounded enclosures, for a partial product's column.
-fn plain_mul(a: Iv, b: Iv) -> Iv {
-    let p = [a.0 * b.0, a.0 * b.1, a.1 * b.0, a.1 * b.1];
-    if p.iter().all(|v| v.is_nan()) {
-        return (f64::NEG_INFINITY, f64::INFINITY);
-    }
-    // `f64::min`/`max` skip NaN operands.
-    (
-        p.iter().copied().fold(f64::INFINITY, f64::min),
-        p.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-    )
 }
 
 /// Pairwise rounds, as `canonical_expr._balanced_fold`.
@@ -1388,7 +1392,7 @@ impl Lift<'_, '_> {
         }
         if scale != 1.0 {
             // `w` is the product without its scale, which the form carries.
-            let whole = parts.iter().map(|p| p.1).reduce(plain_mul);
+            let whole = parts.iter().map(|p| p.1).reduce(iv_mul);
             (self.lo[w], self.hi[w]) = whole.expect("a product has factors");
         }
         self.fold(w, parts)?;
@@ -1411,7 +1415,7 @@ impl Lift<'_, '_> {
         }
         let mut cols: Option<Vec<usize>> = acc.bare().filter(|&j| j < self.n_orig).map(|j| vec![j]);
         for (k, (f, fb)) in it.enumerate() {
-            let b = plain_mul(acc_b, fb);
+            let b = iv_mul(acc_b, fb);
             let out = if k + 2 == n { w } else { self.new_aux(b) };
             let (a_cols, a_coeffs) = acc.sorted();
             let (b_cols, b_coeffs) = f.sorted();
@@ -1451,22 +1455,30 @@ impl Lift<'_, '_> {
         Ok(())
     }
 
-    /// `node = coef * prod x_j ^ a_j` with every `x_j` positive: `coef` and the
-    /// exponents by column.
-    fn positive_product(&self, node: NodeId) -> Option<(f64, BTreeMap<usize, f64>)> {
-        let (mut coef, mut powers) = (1.0, BTreeMap::new());
+    /// `node = coef * prod x_j ^ a_j` with every `x_j` positive: the range of `coef`
+    /// (one value where it is exact) and the exponents by column.
+    fn positive_product(&self, node: NodeId) -> Option<(Iv, BTreeMap<usize, f64>)> {
+        let times = |a: Iv, c: f64, p: f64| {
+            let c = iv_power((c, c), p);
+            if a == (1.0, 1.0) {
+                c
+            } else {
+                exact_mul(a, c)
+            }
+        };
+        let (mut coef, mut powers) = ((1.0, 1.0), BTreeMap::new());
         let mut stack = vec![(node, 1.0)];
         while let Some((id, p)) = stack.pop() {
             match &self.canon.nodes[id] {
                 Node::Var(j) if self.lo[*j] > POSITIVE_MIN => *powers.entry(*j).or_insert(0.0) += p,
-                Node::Const(v) if *v > 0.0 => coef *= v.powf(p),
+                Node::Const(v) if *v > 0.0 => coef = times(coef, *v, p),
                 Node::Pow(b, q) => stack.push((*b, p * q)),
                 Node::Prod(factors) => {
                     stack.extend(factors.iter().rev().map(|&(ch, e)| (ch, p * e)))
                 }
                 Node::Sum(terms, 0.0) => match terms[..] {
                     [(c, ch)] if c > 0.0 => {
-                        coef *= c.powf(p);
+                        coef = times(coef, c, p);
                         stack.push((ch, p));
                     }
                     _ => return None,
@@ -1491,23 +1503,29 @@ impl Lift<'_, '_> {
         let usable = powers
             .keys()
             .all(|&j| wide(self.lo[j], self.hi[j]) && wide(self.root.0[j], self.root.1[j]));
-        if !(useful && usable && coef.is_finite() && coef > 0.0) {
+        if !(useful && usable && coef.1.is_finite() && coef.0 > 0.0) {
             return Ok(());
         }
-        let (mut s_lo, mut s_hi) = (0.0, 0.0);
+        // One coefficient goes on: `s` takes up what the others would have added.
+        let slack = if coef.0 == coef.1 {
+            (0.0, 0.0)
+        } else {
+            let ratio = |c: f64| (div_down(c, coef.0), div_up(c, coef.0));
+            (0.0, iv_log(ratio(coef.1)).1)
+        };
+        let coef = coef.0;
+        let mut range = slack;
         let mut row = Vec::with_capacity(powers.len() + 1);
         for (j, a) in powers {
-            let (lo, hi) = (self.lo[j].ln(), self.hi[j].ln());
-            let z = self.new_aux((lo, hi));
+            let b = iv_log((self.lo[j], self.hi[j]));
+            let z = self.new_aux(b);
             self.atoms.push((z, Form::col(j), Univariate::Log));
-            let (l, h) = if a > 0.0 { (lo, hi) } else { (hi, lo) };
-            s_lo += a * l;
-            s_hi += a * h;
+            range = iv_add(range, iv_mul((a, a), b));
             row.push((z, -a));
         }
-        let s = self.new_aux((s_lo, s_hi));
+        let s = self.new_aux(range);
         row.push((s, 1.0));
-        push_row(&mut self.rows, row.iter().copied(), 0.0)?;
+        push_row(&mut self.rows, row.iter().copied(), slack.1)?;
         push_row(&mut self.rows, neg(&row), 0.0)?;
         self.atoms
             .push((w, Form::col(s), Univariate::ScaledExp(coef)));
@@ -1587,9 +1605,33 @@ fn linear_form(model: &ModelRepr, id: ExprId) -> Option<Linear> {
 // Objective floor
 // ---------------------------------------------------------------------------
 
-/// Polynomial as `sorted variable list -> coefficient`; the constant is the empty
-/// list.
-type Poly = BTreeMap<Vec<usize>, f64>;
+/// Polynomial as `sorted variable list -> range of the coefficient`; the constant is
+/// the empty list. A range is one value where the expansion was exact.
+type Poly = BTreeMap<Vec<usize>, Iv>;
+
+/// `a + b`, one value where that is exact.
+fn exact_add(a: Iv, b: Iv) -> Iv {
+    (add_down(a.0, b.0), add_up(a.1, b.1))
+}
+
+/// `a * b`, one value where that is exact; a NaN is kept.
+fn exact_mul(a: Iv, b: Iv) -> Iv {
+    let pairs = [(a.0, b.0), (a.0, b.1), (a.1, b.0), (a.1, b.1)];
+    if pairs.iter().any(|&(x, y)| (x * y).is_nan()) {
+        return (f64::NAN, f64::NAN);
+    }
+    let lo = pairs.iter().map(|&(x, y)| mul_down(x, y));
+    let hi = pairs.iter().map(|&(x, y)| mul_up(x, y));
+    (
+        lo.fold(f64::INFINITY, f64::min),
+        hi.fold(f64::NEG_INFINITY, f64::max),
+    )
+}
+
+fn poly_add(out: &mut Poly, m: Vec<usize>, c: Iv) {
+    let at = out.entry(m).or_insert((0.0, 0.0));
+    *at = exact_add(*at, c);
+}
 
 fn poly_mul(a: &Poly, b: &Poly) -> Option<Poly> {
     if a.len().saturating_mul(b.len()) > MAX_FLOOR_TERMS {
@@ -1600,7 +1642,7 @@ fn poly_mul(a: &Poly, b: &Poly) -> Option<Poly> {
         for (mb, cb) in b {
             let mut m = [ma.as_slice(), mb.as_slice()].concat();
             m.sort_unstable();
-            *out.entry(m).or_insert(0.0) += ca * cb;
+            poly_add(&mut out, m, exact_mul(*ca, *cb));
         }
     }
     Some(out)
@@ -1617,12 +1659,12 @@ fn poly(canon: &Canon<'_>, node: NodeId) -> Option<Poly> {
         (1..p).try_fold(b.clone(), |acc, _| poly_mul(&acc, &b))
     };
     match &canon.nodes[node] {
-        Node::Var(j) => Some(Poly::from([(vec![*j], 1.0)])),
-        Node::Const(v) => Some(Poly::from([(vec![], *v)])),
+        Node::Var(j) => Some(Poly::from([(vec![*j], (1.0, 1.0))])),
+        Node::Const(v) => Some(Poly::from([(vec![], (*v, *v))])),
         Node::Pow(b, p) => pow(poly(canon, *b)?, *p),
         Node::Call(..) => None,
         Node::Prod(factors) => {
-            let mut acc = Poly::from([(vec![], 1.0)]);
+            let mut acc = Poly::from([(vec![], (1.0, 1.0))]);
             for &(ch, e) in factors {
                 acc = poly_mul(&acc, &pow(poly(canon, ch)?, e)?)?;
             }
@@ -1631,11 +1673,11 @@ fn poly(canon: &Canon<'_>, node: NodeId) -> Option<Poly> {
         Node::Sum(terms, c) => {
             let mut acc = Poly::new();
             if *c != 0.0 {
-                acc.insert(vec![], *c);
+                acc.insert(vec![], (*c, *c));
             }
             for &(k, ch) in terms {
                 for (m, v) in poly(canon, ch)? {
-                    *acc.entry(m).or_insert(0.0) += k * v;
+                    poly_add(&mut acc, m, exact_mul((k, k), v));
                 }
                 if acc.len() > MAX_FLOOR_TERMS {
                     return None;
@@ -1646,40 +1688,74 @@ fn poly(canon: &Canon<'_>, node: NodeId) -> Option<Poly> {
     }
 }
 
-/// The separable minorant of `sign * objective` (see [`crate::bnb::obj_floor`]), or
-/// `None` when the objective is not a sum of one-variable monomials and bilinears.
-fn objective_floor(canon: &Canon<'_>, obj: NodeId, sign: f64, offset: f64) -> Option<ObjFloor> {
+/// The separable minorant of `sign * objective` over the box (see
+/// [`crate::bnb::obj_floor`]), or `None` when the objective is not a sum of
+/// one-variable monomials and bilinears.
+fn objective_floor(
+    canon: &Canon<'_>,
+    obj: NodeId,
+    sign: f64,
+    offset: f64,
+    (lo, hi): (&[f64], &[f64]),
+) -> Option<ObjFloor> {
     let mut constant = 0.0;
-    let mut uni: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
-    let mut add = |v: usize, p: usize, c: f64| {
+    let mut uni: BTreeMap<usize, Vec<Iv>> = BTreeMap::new();
+    let mut add = |v: usize, p: usize, c: Iv| {
         let row = uni.entry(v).or_default();
         if row.len() <= p {
-            row.resize(p + 1, 0.0);
+            row.resize(p + 1, (0.0, 0.0));
         }
-        row[p] += c;
+        row[p] = exact_add(row[p], c);
     };
     for (m, c) in poly(canon, obj)? {
-        let c = sign * c;
-        if !c.is_finite() {
+        let c = if sign < 0.0 { (-c.1, -c.0) } else { c };
+        if !(c.0.is_finite() && c.1.is_finite()) {
             return None;
         }
         match m[..] {
-            [] => constant += c,
+            [] => constant = add_down(constant, c.0),
             [i, .., j] if i != j => {
                 if m.len() > 2 {
                     return None;
                 }
                 // c x y >= -(|c|/2)(x^2 + y^2)
-                add(i, 2, -0.5 * c.abs());
-                add(j, 2, -0.5 * c.abs());
+                let half = -0.5 * c.0.abs().max(c.1.abs());
+                add(i, 2, (half, half));
+                add(j, 2, (half, half));
             }
             [i, ..] => add(i, m.len(), c),
         }
     }
-    (!uni.is_empty()).then(|| ObjFloor {
+    let mut terms = Vec::with_capacity(uni.len());
+    for (v, row) in uni {
+        let mut out = vec![0.0; row.len()];
+        for (p, &(a, b)) in row.iter().enumerate() {
+            if p % 2 == 0 || lo[v] >= 0.0 || a == b {
+                out[p] = add_down(out[p], a);
+            } else if hi[v] <= 0.0 {
+                out[p] = b;
+            } else {
+                // c x^p >= a x^p - (b - a) |x|^p, and |x|^p <= (x^(p-1) + x^(p+1)) / 2
+                out[p] = a;
+                let half = -0.5 * sub_up(b, a);
+                if p == 1 {
+                    constant = add_down(constant, half);
+                } else {
+                    out[p - 1] = add_down(out[p - 1], half);
+                }
+                if out.len() == p + 1 {
+                    out.push(0.0);
+                }
+                out[p + 1] = add_down(out[p + 1], half);
+            }
+        }
+        terms.push((v, out));
+    }
+    let finite = constant.is_finite() && terms.iter().flat_map(|t| &t.1).all(|c| c.is_finite());
+    (finite && !terms.is_empty()).then_some(ObjFloor {
         constant,
         offset,
-        terms: uni.into_iter().collect(),
+        terms,
     })
 }
 
@@ -1729,7 +1805,12 @@ fn fix_single_var_equalities(
             continue;
         }
         if lo[j] - 1e-9 <= val && val <= hi[j] + 1e-9 {
-            let (a, b) = (lo[j].max(val), hi[j].min(val));
+            // One value where the division is exact, else the floats around it.
+            let rhs = (sub_down(con.rhs, *cst), sub_up(con.rhs, *cst));
+            let ends = [rhs.0, rhs.1].map(|r| (div_down(r, c), div_up(r, c)));
+            let low = ends[0].0.min(ends[1].0);
+            let high = ends[0].1.max(ends[1].1);
+            let (a, b) = (lo[j].max(low), hi[j].min(high));
             (lo[j], hi[j]) = (a.min(b), a.max(b));
         }
     }
@@ -1829,12 +1910,39 @@ pub fn build_spatial_spec(
 }
 
 /// `t >= 0` for each affine `t` over two or more variables whose logarithm, root or
-/// fractional power the model takes: it is defined nowhere else. One variable's is
-/// already in its bounds.
+/// fractional power the model takes: it is defined nowhere else. One variable's is in
+/// its bounds, by [`domain_box`].
 fn domain_rows(model: &ModelRepr, rows: &mut Vec<FixedRow>) -> Result<(), BuildRefusal> {
-    let arena = &model.arena;
-    let mut seen = vec![false; arena.len()];
     let mut done: HashSet<(Vec<(usize, u64)>, u64)> = HashSet::new();
+    for (mut terms, cst) in domain_arguments(model) {
+        terms.sort_by_key(|e| e.0);
+        let key = terms.iter().map(|&(j, a)| (j, bits(a))).collect();
+        if terms.len() >= 2 && done.insert((key, bits(cst))) {
+            push_row(rows, neg(&terms), cst)?;
+        }
+    }
+    Ok(())
+}
+
+/// Tighten the box to where each one-variable affine argument is defined.
+pub(super) fn domain_box(model: &ModelRepr, lo: &mut [f64], hi: &mut [f64]) {
+    for (terms, cst) in domain_arguments(model) {
+        let [(j, a)] = terms[..] else { continue };
+        // a x + c >= 0, rounded away from the side that is left
+        if a > 0.0 {
+            lo[j] = lo[j].max(div_down(-cst, a));
+        } else if a < 0.0 {
+            hi[j] = hi[j].min(div_up(-cst, a));
+        }
+    }
+}
+
+/// The affine `t` whose logarithm, root or fractional power the model takes, or that
+/// of an odd power of `t`, which has its sign.
+fn domain_arguments(model: &ModelRepr) -> Vec<Linear> {
+    let arena = &model.arena;
+    let mut out = Vec::new();
+    let mut seen = vec![false; arena.len()];
     let mut stack: Vec<ExprId> = model.constraints.iter().map(|c| c.body).collect();
     stack.push(model.objective);
     while let Some(id) = stack.pop() {
@@ -1868,16 +1976,21 @@ fn domain_rows(model: &ModelRepr, rows: &mut Vec<FixedRow>) -> Result<(), BuildR
             }
             _ => None,
         };
-        let Some((mut terms, cst)) = arg.and_then(|a| linear_form(model, a)) else {
-            continue;
-        };
-        terms.sort_by_key(|e| e.0);
-        let key = terms.iter().map(|&(j, a)| (j, bits(a))).collect();
-        if terms.len() >= 2 && done.insert((key, bits(cst))) {
-            push_row(rows, neg(&terms), cst)?;
+        let Some(mut arg) = arg else { continue };
+        while let ExprNode::BinaryOp {
+            op: BinOp::Pow,
+            left,
+            right,
+        } = arena.get(arg)
+        {
+            match const_leaf(arena.get(*right)) {
+                Some(p) if (p % 2.0).abs() == 1.0 => arg = *left,
+                _ => break,
+            }
         }
+        out.extend(linear_form(model, arg));
     }
-    Ok(())
+    out
 }
 
 /// `(a'x + c - rhs) * x_j = 0` for each linear equality and each `x_j` whose products
@@ -2137,7 +2250,7 @@ fn finish(
         .collect();
     let open = (0..n).any(|j| global_lo[j].abs() >= LP_INF || global_hi[j].abs() >= LP_INF);
     let obj_floor = if open {
-        objective_floor(canon, obj, sense_sign, offset)
+        objective_floor(canon, obj, sense_sign, offset, (lo, hi))
     } else {
         None
     };
@@ -2748,7 +2861,7 @@ mod tests {
         let m = e.model(obj, &[]);
         let mut canon = Canon::new(&m, None);
         let id = canon.canon(m.objective, 0).unwrap();
-        let f = objective_floor(&canon, id, 1.0, 0.0).unwrap();
+        let f = objective_floor(&canon, id, 1.0, 0.0, (&[-9.0; 3], &[9.0; 3])).unwrap();
         for x in [
             [0.0, 0.0, 0.0],
             [1.0, -4.0, 2.0],
@@ -2762,5 +2875,124 @@ mod tests {
                 .sum();
             assert!(f.constant + v <= m.evaluate_objective(&x) + 1e-9);
         }
+    }
+
+    /// Random expansions with inexact coefficients, both functions in exact arithmetic.
+    #[test]
+    fn the_objective_floor_is_below_the_exact_objective() {
+        use num_rational::BigRational as Q;
+        let q = |v: f64| Q::from_float(v).unwrap();
+        let mut state = 5u64;
+        let mut draw = |scale: f64| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 33) as f64 / f64::from(1u32 << 30) - 1.0) * scale
+        };
+        let (mut checked, mut inexact) = (0, 0);
+        for k in 0..60 {
+            // (a x + b)^2 + c (x + d) y + g x, on a box of either sign or both
+            let [a, b, c, d, g] = [3.0, 1e4, 0.7, 11.0, 0.3].map(&mut draw);
+            let mut e = E::new();
+            let [ka, kb, kc, kd, kg] = [a, b, c, d, g].map(|v| e.c(v));
+            let ax = e.mul(ka, X);
+            let t = e.add(ax, kb);
+            let sq = e.pow(t, 2.0);
+            let shifted = e.add(X, kd);
+            let cs = e.mul(kc, shifted);
+            let cross = e.mul(cs, Y);
+            let gx = e.mul(kg, X);
+            let obj = e.add(sq, cross);
+            let obj = e.add(obj, gx);
+            let m = e.model(obj, &[]);
+            let mut canon = Canon::new(&m, None);
+            let id = canon.canon(m.objective, 0).unwrap();
+            let (lo, hi) = [(-9.0, 9.0), (0.0, 9.0), (-9.0, 0.0)][k % 3];
+            let Some(f) = objective_floor(&canon, id, 1.0, 0.0, (&[lo; 3], &[hi; 3])) else {
+                panic!("no floor");
+            };
+            inexact += usize::from(poly(&canon, id).unwrap().values().any(|c| c.0 < c.1));
+            for _ in 0..40 {
+                let x = (draw(9.0)).clamp(lo, hi);
+                // The bilinear split is tight at y = +-x.
+                let y = if draw(1.0) > 0.0 { x } else { -x };
+                let (rx, ry) = (q(x), q(y));
+                let t = q(a) * &rx + q(b);
+                let exact = &t * &t + q(c) * (&rx + q(d)) * &ry + q(g) * &rx;
+                let mut floor = q(f.constant);
+                for (j, row) in &f.terms {
+                    let at = if *j == 0 { &rx } else { &ry };
+                    floor += row.iter().rev().fold(q(0.0), |s, v| s * at + q(*v));
+                }
+                // `y` may leave a one-sided box by its sign; the floor holds inside only.
+                if (lo..=hi).contains(&y) {
+                    assert!(floor <= exact, "case {k}");
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 1000 && inexact > 50, "{checked} {inexact}");
+    }
+
+    /// Each lifted column's box holds the exact value of its definition.
+    #[test]
+    fn a_partial_product_lies_in_its_box() {
+        let mut e = E::new();
+        let xy = e.mul(X, Y);
+        let xyz = e.mul(xy, Z);
+        let m = e.model(xyz, &[]);
+        let b = build_spatial_spec(&m, &[0.1; 3], &[0.3; 3], None).unwrap();
+        let t = b
+            .spec
+            .blf_terms
+            .iter()
+            .find(|t| t.a_cols.len() == 1 && t.a_cols[0] < 3 && t.b_cols[0] < 3)
+            .unwrap();
+        // The error of `0.1 * 0.1`, from one exact product.
+        let p = 0.1f64 * 0.1;
+        assert!(0.1f64.mul_add(0.1, -p) < 0.0, "rounds up");
+        assert!(b.spec.global_lo[t.w] < p);
+        let p = 0.3f64 * 0.3;
+        assert!(b.spec.global_hi[t.w] >= p + 0.3f64.mul_add(0.3, -p).max(0.0));
+    }
+
+    #[test]
+    fn a_nan_is_refused_and_never_an_empty_range() {
+        let nan = f64::NAN;
+        assert_eq!(iv_mul((nan, 1.0), (0.0, 2.0)), EVERYTHING);
+        assert_eq!(
+            iv_add((f64::NEG_INFINITY, 1.0), (f64::INFINITY, 1.0)),
+            EVERYTHING
+        );
+        let mut e = E::new();
+        let huge = e.c(1e308);
+        let ten = e.c(10.0);
+        let inf = e.mul(huge, ten);
+        let t = e.add(X, inf);
+        let t = e.op(BinOp::Sub, t, inf);
+        let obj = e.pow(t, 2.0);
+        let m = e.model(obj, &[]);
+        let r = build_spatial_spec(&m, &[-2.0; 3], &[3.0; 3], None);
+        assert_eq!(r.unwrap_err().kind, RefusalKind::NonFinite);
+    }
+
+    #[test]
+    fn a_one_variable_argument_tightens_the_box() {
+        let mut e = E::new();
+        // (x^3)^(1/3), (6 - 3 y)^0.5, z^2 raised to 0.5: only the last says nothing
+        let c = e.pow(X, 3.0);
+        let a = e.pow(c, 1.0 / 3.0);
+        let (six, three) = (e.c(6.0), e.c(3.0));
+        let y3 = e.mul(three, Y);
+        let t = e.op(BinOp::Sub, six, y3);
+        let b = e.pow(t, 0.5);
+        let s = e.pow(Z, 2.0);
+        let r = e.pow(s, 0.5);
+        let obj = e.add(a, b);
+        let obj = e.add(obj, r);
+        let m = e.model(obj, &[]);
+        let (mut lo, mut hi) = ([-2.0; 3], [3.0; 3]);
+        domain_box(&m, &mut lo, &mut hi);
+        assert_eq!((lo, hi), ([0.0, -2.0, -2.0], [3.0, 2.0, 3.0]));
     }
 }
