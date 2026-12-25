@@ -29,12 +29,17 @@ A sum is used only if *every* nonlinear term of it is a positive multiple of one
   with ``u > 0``; ``-u**p`` with ``0 < p < 1`` and ``u >= 0`` (``-sqrt(u)``);
 * ``exp(u)``; ``-log(u)``
 
-with ``u`` affine, and there are at least two such terms: for one term the aggregate
-tangent already is the term's own. That test is also what proves the sum convex.
+with ``u`` affine. That test is also what proves the sum convex.
+
+A row ``w f(u) + l(x) <= rhs`` with a single term needs no column: its tangents are
+written with ``t = (rhs - l(x)) / w`` put in (:attr:`SeparableEpigraph.folded`). It is in
+the block for the grid: with tangents along its whole range before the first tree, one
+tree finds a bound that took several (the hyperbolas ``a / w <= h`` of the layout models).
 """
 
 from __future__ import annotations
 
+import functools
 import math
 from typing import Any, NamedTuple, Optional
 
@@ -61,6 +66,10 @@ MAX_TERMS = 20_000
 MAX_GRID = 4_000
 #: Tangents per term it may add to reach its target error.
 MAX_GRID_PER_TERM = 256
+#: Grid tangents of a folded term, whose rows are most of a layout master's.
+MAX_GRID_FOLDED = 8
+#: Samples of a term's range that place its grid.
+_GRID_SAMPLES = 512
 #: An argument range this wide gets no grid.
 _WIDE = 1e9
 #: A tangent steeper than this is not added; its row would swamp the master's scaling.
@@ -250,13 +259,10 @@ class SeparableEpigraph:
         links: list[_Link],
         lb: np.ndarray,
         ub: np.ndarray,
-        single_rows: frozenset[int] = frozenset(),
     ):
         from discopt._relax._numeric import box_magnitude
 
         self.links = links
-        #: Rows with one univariate term: their own tangent is already the term's.
-        self.single_rows = single_rows
         self.n_vars = int(lb.size)
         self.n_cols = len(terms)
         self.kind = np.array([t.kind for t in terms], dtype=np.intp)
@@ -311,6 +317,20 @@ class SeparableEpigraph:
         slack = 1e-9 * np.maximum(1.0, np.abs(f))
         return np.where(ok, np.maximum(np.where(ok, f, 0.0) - slack, trivial), trivial)
 
+    @functools.cached_property
+    def folded(self) -> dict[int, _Link]:
+        """The row of every term that is the only term of the only sum it is in: the
+        block never uses that term's column. Read once the links are complete."""
+        uses: dict[int, list[_Link]] = {}
+        for link in self.links:
+            for k in link.terms.tolist():
+                uses.setdefault(k, []).append(link)
+        return {
+            k: ls[0]
+            for k, ls in uses.items()
+            if len(ls) == 1 and ls[0].row is not None and ls[0].terms.size == 1
+        }
+
     @property
     def rows(self) -> frozenset[int]:
         """Constraint rows the block carries."""
@@ -340,7 +360,7 @@ class SeparableEpigraph:
                 link.rhs,
             )
             for link in self.links
-            if link.row is not None
+            if link.row is not None and int(link.terms[0]) not in self.folded
         ]
 
     def objective(self, start: int) -> tuple[np.ndarray, np.ndarray, float]:
@@ -367,13 +387,21 @@ class SeparableEpigraph:
         np.add.at(out, inverse, np.concatenate([vals[~at], e * obj_vals]))
         return merged, out, rhs - e * const
 
+    def columns(self, x: np.ndarray, start: int) -> np.ndarray:
+        """The value of every term's column at a master point ``x``; of a folded term, what
+        its row leaves for it."""
+        t = np.array(x[start : start + self.n_cols], dtype=np.float64)
+        for k, link in self.folded.items():
+            t[k] = (link.rhs - float(link.vals @ x[link.cols])) / float(link.weights[0])
+        return t
+
     def understates(self, master_x: np.ndarray, start: int) -> bool:
         """Is a sum of the block violated at ``master_x``'s own ``x``, or its objective
         worth more there than the master's value?"""
         x = np.asarray(master_x, dtype=np.float64).ravel()
         f, _ = _value_slope(self.kind, self.power, self.sign, self.arguments(x))
         f = np.where(np.isfinite(f), f, np.inf)
-        t = x[start : start + self.n_cols]
+        t = self.columns(x, start)
         for link in self.links:
             value = float(link.vals @ x[link.cols]) + float(link.weights @ f[link.terms])
             if link.row is None:
@@ -386,9 +414,8 @@ class SeparableEpigraph:
 
     def carries(self, nonlinear_rows: list[int], *, objective: bool) -> bool:
         """Is every nonlinear row (and the objective, if ``objective``) a sum of
-        univariate terms this block or the row's own tangents handle?"""
-        known = self.rows | self.single_rows
-        return (self.has_objective or not objective) and all(k in known for k in nonlinear_rows)
+        univariate terms this block handles?"""
+        return (self.has_objective or not objective) and self.rows.issuperset(nonlinear_rows)
 
     def _in_domain(self, u: np.ndarray) -> np.ndarray:
         """``u`` moved into the box and off the open end of a ``log`` or a power."""
@@ -413,11 +440,63 @@ class SeparableEpigraph:
         self.u_lo[terms] = np.maximum(self.u_lo[terms], lo)
         self.u_hi[terms] = np.minimum(self.u_hi[terms], hi)
 
+    def focus(self, lb: np.ndarray, ub: np.ndarray, binary: np.ndarray) -> int:
+        """Narrow the grid of every term whose rows binaries switch to the arguments the
+        rows allow once switched on. ``sum (x_i - c_i)^2 <= r^2 + M (1 - y)`` needs its
+        tangents within ``r`` of ``c``: with ``y = 0`` it holds anyway. Placement only, as
+        :meth:`set_ranges`. Returns the number of terms narrowed."""
+        width = self.u_hi - self.u_lo
+        s = np.linspace(0.0, 1.0, _GRID_SAMPLES + 1)
+        u = self._in_domain(
+            self.u_lo + s[:, None] * np.where((width > 0.0) & (width < _WIDE), width, np.nan)
+        )
+        f = self._values(u)[0]
+        with np.errstate(all="ignore"):
+            least = np.nanmin(np.where(np.isfinite(f), f, np.inf), axis=0)
+        keep = np.zeros(f.shape, dtype=bool)
+        switched = np.zeros(self.n_cols, dtype=bool)
+        for link in self.links:
+            t = link.terms
+            on = binary[link.cols]
+            if link.row is None or not on.any():
+                keep[:, t] = True
+                continue
+            low = np.where(link.vals > 0.0, lb[link.cols], ub[link.cols])
+            room = link.rhs - float(link.vals @ np.where(on, link.vals > 0.0, low))
+            floor = link.weights * least[t]
+            cap = (room - (floor.sum() - floor)) / link.weights
+            with np.errstate(invalid="ignore"):
+                keep[:, t] |= f[:, t] <= cap
+            switched[t] = True
+        done = 0
+        for k in np.flatnonzero(switched & keep.any(axis=0) & ~keep.all(axis=0)).tolist():
+            at = np.flatnonzero(keep[:, k])
+            # One sample more on either side, so the whole range is inside.
+            a, b = max(int(at[0]) - 1, 0), min(int(at[-1]) + 1, _GRID_SAMPLES)
+            self.u_lo[k], self.u_hi[k] = u[a, k], u[b, k]
+            done += 1
+        return done
+
     def _grid(self, k: int) -> np.ndarray:
-        """``k`` evenly spaced arguments per term (rows), ``nan`` for an open one."""
+        """``k`` arguments per term (rows), ``nan`` for an open one, spaced so that every
+        interval between two tangents has about the same error: evenly for a square,
+        denser at the small end for ``1/u``. The error over a step ``du`` across which
+        the slope turns by ``dg`` is proportional to ``du * dg``."""
         width = self.u_hi - self.u_lo
         width = np.where((width > 0.0) & (width < _WIDE), width, np.nan)
-        return np.asarray(self.u_lo + (np.arange(k)[:, None] + 0.5) / k * width)
+        s = np.linspace(0.0, 1.0, _GRID_SAMPLES + 1)
+        u = self._in_domain(self.u_lo + s[:, None] * width)
+        g = self._values(u)[1]
+        with np.errstate(all="ignore"):
+            step = np.sqrt(np.maximum(np.diff(g, axis=0) * np.diff(u, axis=0), 0.0))
+        step = np.where(np.isfinite(step), step, 0.0)
+        at = np.concatenate([np.zeros((1, self.n_cols)), np.cumsum(step, axis=0)])
+        want = (np.arange(k) + 0.5) / max(k, 1)
+        out = np.full((k, self.n_cols), np.nan)
+        for t in np.flatnonzero(np.isfinite(width)).tolist():
+            total = at[-1, t]
+            out[:, t] = np.interp(want * total, at[:, t], u[:, t]) if total > 0.0 else u[0, t]
+        return out
 
     def _grid_error(self, k: int) -> float:
         """How far the objective can exceed the maximum of ``k`` tangents per term."""
@@ -468,8 +547,17 @@ class SeparableEpigraph:
                     k = fine
                     break
                 fine *= 2
-        for u in self._grid(k):
-            self._add(u)
+        few = min(k, MAX_GRID_FOLDED)
+        thin = np.zeros(self.n_cols, dtype=bool)
+        thin[list(self.folded)] = True
+        if few < k and thin.any():
+            for u in self._grid(few):
+                self._add(np.where(thin, u, np.nan))
+            for u in self._grid(k):
+                self._add(np.where(thin, np.nan, u))
+        else:
+            for u in self._grid(k):
+                self._add(u)
         return k
 
     def add_midpoints(self, x: np.ndarray) -> int:
@@ -514,6 +602,20 @@ class SeparableEpigraph:
     def pool_row(self, i: int, start: int) -> tuple[np.ndarray, np.ndarray, float]:
         k = self.pool_term[i]
         a, b = self.A.indptr[k], self.A.indptr[k + 1]
+        link = self.folded.get(k)
+        if link is not None:
+            # w (slope a.x - rhs_i) <= w t = link.rhs - l(x)
+            w = float(link.weights[0])
+            merged, inverse = np.unique(
+                np.concatenate([self.A.indices[a:b], link.cols]), return_inverse=True
+            )
+            out = np.zeros(merged.size)
+            np.add.at(
+                out,
+                inverse,
+                np.concatenate([w * self.pool_slope[i] * self.A.data[a:b], link.vals]),
+            )
+            return merged, out, w * self.pool_rhs[i] + link.rhs
         cols = np.append(self.A.indices[a:b], start + k)
         vals = np.append(self.pool_slope[i] * self.A.data[a:b], -1.0)
         return cols, vals, self.pool_rhs[i]
@@ -525,10 +627,11 @@ class SeparableEpigraph:
         return [self.pool_row(i, start) for i in ids]
 
     def _activity(self, x: np.ndarray, start: int) -> np.ndarray:
-        """Row activity minus right-hand side of every pooled tangent at ``x``."""
+        """How far every pooled tangent lies above its term's column at ``x``."""
         k = np.asarray(self.pool_term, dtype=np.intp)
         lin = np.asarray(self.A @ x[: self.n_vars]).ravel()[k]
-        out = np.asarray(self.pool_slope) * lin - x[start + k] - np.asarray(self.pool_rhs)
+        t = self.columns(x, start)[k]
+        out = np.asarray(self.pool_slope) * lin - t - np.asarray(self.pool_rhs)
         return np.asarray(out, dtype=np.float64)
 
     def rest(self, x: Optional[np.ndarray], start: int, first: int) -> None:
@@ -539,7 +642,7 @@ class SeparableEpigraph:
         if x is None:
             slack = np.full(len(self.pool_term), -np.inf)
         else:
-            tk = np.abs(x[start + np.asarray(self.pool_term, dtype=np.intp)])
+            tk = np.abs(self.columns(x, start)[np.asarray(self.pool_term, dtype=np.intp)])
             slack = self._activity(x, start) / np.maximum(1.0, tk)
         for i in range(first, len(self.pool_term)):
             if slack[i] < -1e-6:
@@ -558,7 +661,7 @@ class SeparableEpigraph:
         if not self.pool_term:
             return []
         x = np.asarray(master_x, dtype=np.float64).ravel()
-        tk = np.abs(x[start + np.asarray(self.pool_term, dtype=np.intp)])
+        tk = np.abs(self.columns(x, start)[np.asarray(self.pool_term, dtype=np.intp)])
         over = self._activity(x, start) > 0.5 * _TOL * np.maximum(1.0, tk)
         return [i for i in np.flatnonzero(over).tolist() if i not in self.emitted]
 
@@ -570,7 +673,7 @@ class SeparableEpigraph:
         if x.size < start + self.n_cols or not np.isfinite(x[: self.n_vars]).all():
             return []
         self.separations += 1
-        self.add_point(x, t=x[start : start + self.n_cols], fractional=fractional)
+        self.add_point(x, t=self.columns(x, start), fractional=fractional)
         out = []
         for i in self.violated(x, start):
             cols, vals, rhs = self.pool_row(i, start)
@@ -594,12 +697,14 @@ def separable_epigraph_for(
     eligible_rows: Optional[list[bool]] = None,
     objective: bool = True,
     skip_rows: frozenset[int] = frozenset(),
+    folded_rows: bool = True,
 ) -> Optional[SeparableEpigraph]:
     """The block for every separable convex sum of ``model``, or ``None`` without one.
 
     ``row_map`` is the evaluator's ``(start, stop, constraint)`` list, ``lb``/``ub`` a
     box holding every feasible point, ``eligible_rows`` the rows the master may cut and
-    ``skip_rows`` rows another block already carries.
+    ``skip_rows`` rows another block already carries. ``folded_rows`` takes in the rows
+    with a single term.
     """
     from discopt._relax._numeric import box_magnitude
     from discopt.modeling.core import ObjectiveSense
@@ -624,14 +729,11 @@ def separable_epigraph_for(
     links: list[_Link] = []
     box = box_magnitude(lb, ub)
     raw: list[tuple[Optional[int], dict[int, float], dict[int, float], float, float]] = []
-    single: set[int] = set()
     for row, expr, sign, rhs in sums:
         got = reader.read(expr, sign)
         if got is None:
             continue
-        if len(got[2]) < 2:
-            if row is not None:
-                single.add(row)
+        if len(got[2]) < (1 if folded_rows and row is not None else 2):
             continue
         lin, const, terms = got
         weights: dict[int, float] = {}
@@ -643,7 +745,7 @@ def separable_epigraph_for(
         raw.append((row, lin, weights, sign * rhs, const))
     if not raw:
         return None
-    block = SeparableEpigraph(list(ids), links, lb, ub, frozenset(single))
+    block = SeparableEpigraph(list(ids), links, lb, ub)
     for row, lin, weights, rhs, const in raw:
         cols = np.array(sorted(lin), dtype=np.intp)
         vals = np.array([lin[j] for j in cols.tolist()], dtype=np.float64)

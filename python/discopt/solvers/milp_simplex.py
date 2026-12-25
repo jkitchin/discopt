@@ -1698,6 +1698,7 @@ def solve_milp(
     incumbent_pool: int = 0,
     objective_cutoff: Optional[float] = None,
     relaxable_ub_rows: Optional[np.ndarray] = None,
+    tree_threads: int = 1,
 ) -> MILPResult:
     """Solve ``min c^T x  s.t.  A_ub x <= b_ub, A_eq x == b_eq, bounds, integrality``
     with the Rust warm-started-simplex B&B.
@@ -1751,6 +1752,10 @@ def solve_milp(
     Without it such an entry withdraws the bound of the whole solve. The bound stays
     valid; a returned point may miss a marked row by ``1e-6 * max(|b|, 1)``, so mark only
     rows whose points the caller checks again.
+
+    ``tree_threads`` (#2868, #2895) is the number of threads of the tree search, 1 unless
+    asked for. The same number gives the same tree on every run. Only the main thread's
+    adopted points and the final one reach ``incumbent_pool`` once the search has forked.
     """
     if objective_cutoff is not None and mip_start is not None:
         raise ValueError("pass objective_cutoff or mip_start, not both")
@@ -1826,6 +1831,7 @@ def solve_milp(
                 debug_hook=_timing.as_interpreted(_debug.rust_hook()),
                 batched_search=bool(batched_search),
                 max_improving_sols=int(max_improving_sols),
+                tree_threads=max(1, int(tree_threads)),
                 **pool_kwargs,
                 **cutoff_kwargs,
                 **({} if relaxable_std is None else {"relaxable_rows": relaxable_std}),

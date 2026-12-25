@@ -89,7 +89,7 @@ def test_sums_outside_the_class_are_refused(body):
     m.minimize(x[0])
     m.subject_to(body(x) <= 5)
     lb, ub = _box(m)
-    assert separable_epigraph_for(m, _rows(m), lb, ub) is None
+    assert separable_epigraph_for(m, _rows(m), lb, ub, folded_rows=False) is None
 
 
 @pytest.mark.smoke
@@ -299,6 +299,43 @@ def test_route_with_separable_rows_and_a_maximised_objective(monkeypatch):
     assert r.gap_certified and r.objective == pytest.approx(best, abs=1e-3)
     assert r.bound >= best - 1e-6
     assert (r.solver_stats or {})["oa/separable_links"] == 2.0
+
+
+def test_a_single_term_row_is_folded_into_its_tangents():
+    """``16/x0 <= x1``: grid rows over the model's own columns, no link row."""
+    m = Model("hyperbola")
+    x = m.continuous("x", shape=(3,), lb=2.0, ub=8.0)
+    m.minimize(x[1] + x[2])
+    m.subject_to(16 / x[0] - x[1] <= 0)
+    m.subject_to(x[0] ** 2 + 1 / x[1] - 3 * x[2] <= 40)
+    lb, ub = _box(m)
+    block = separable_epigraph_for(m, _rows(m), lb, ub)
+    assert block is not None and block.rows == {0, 1}
+    assert [link.row for link in block.folded.values()] == [0]
+    start = 4
+    assert len(block.link_rows(start)) == 1
+    assert block.add_grid(16) == 16
+    (k,) = block.folded
+    folded = [i for i, t in enumerate(block.pool_term) if t == k]
+    assert len(folded) == 8 and len(block.pool_term) == 8 + 2 * 16
+    rows = [block.pool_row(i, start) for i in folded]
+    assert all(max(cols) < 3 for cols, _, _ in rows)
+    # Every feasible point satisfies them, and together they follow the curve to 2 %.
+    grid = np.linspace(2.0, 8.0, 400)
+    implied = np.full(grid.size, -np.inf)
+    for cols, vals, rhs in rows:
+        a = dict(zip(cols.tolist(), vals.tolist(), strict=True))
+        implied = np.maximum(implied, (a[0] * grid - rhs) / -a[1])
+    assert np.all(implied <= 16 / grid + 1e-6)
+    assert np.max((16 / grid - implied) / (16 / grid)) < 2e-2
+    # A master point under the curve is cut; one on it is not.
+    under = np.array([4.0, 3.0, 5.0, 0.0, *([1e3] * block.n_cols)])
+    assert block.understates(under, start)
+    got = block.separate(under, start + block.n_cols, start, fractional=False)
+    assert any(row[:3] @ under[:3] > rhs + 0.5 for row, rhs in got)
+    on = under.copy()
+    on[1] = 4.0
+    assert not block.understates(on, start)
 
 
 def _facility(sites=6, customers=8):

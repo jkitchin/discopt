@@ -1772,6 +1772,80 @@ fn highs_age_rows(
     due
 }
 
+/// `DISCOPT_HIGHS_NODE_SEPA_BACKOFF` (#2895, default ON, `=0` opts out): node separation
+/// runs less often while it closes little of the node's gap ([`SepaBackoff`]).
+fn node_sepa_backoff_enabled() -> bool {
+    match std::env::var("DISCOPT_HIGHS_NODE_SEPA_BACKOFF") {
+        Err(_) => true,
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" | "" => true,
+            "0" | "false" | "no" | "off" => false,
+            other => panic!(
+                "DISCOPT_HIGHS_NODE_SEPA_BACKOFF={other:?} is not recognized (expected 1 or 0)"
+            ),
+        },
+    }
+}
+
+/// When to separate at a node (#2895). HiGHS does it at every node a plunge starts from.
+/// That is what solves `mik-250-20-75-*`, where a call closes about 65 % of the gap
+/// between the node's LP and the cutoff. On the big-M layout masters (`fo7_ar25_1`) a
+/// call closes 8 % and costs, with the rows it leaves in the LP, half the node rate.
+///
+/// So the mean closure is tracked, and while it is below [`Self::MIN_CLOSURE`] the calls
+/// thin out: 1, 3, 7, ... up to [`Self::MAX_SKIP`] are skipped between two of them. A
+/// call that lifts the mean back restores every node. Nothing here reads a clock, and
+/// a skipped call only leaves the relaxation as it is.
+#[derive(Clone, Debug)]
+struct SepaBackoff {
+    enabled: bool,
+    mean: f64,
+    skip: u32,
+    left: u32,
+}
+
+impl SepaBackoff {
+    const MIN_CLOSURE: f64 = 0.25;
+    /// Weight of the newest call in the mean.
+    const WEIGHT: f64 = 0.1;
+    const MAX_SKIP: u32 = 63;
+
+    fn new(enabled: bool) -> Self {
+        SepaBackoff {
+            enabled,
+            mean: 1.0,
+            skip: 0,
+            left: 0,
+        }
+    }
+
+    /// Is this node's separation due? Counts the node down when not.
+    fn due(&mut self) -> bool {
+        if self.left == 0 {
+            return true;
+        }
+        self.left -= 1;
+        false
+    }
+
+    /// A call took the node's LP from `before` to `after` under cutoff `limit`. Without a
+    /// finite cutoff there is no gap to measure against and nothing changes.
+    fn record(&mut self, before: f64, after: f64, limit: f64) {
+        let gap = limit - before;
+        if !self.enabled || !(gap > 0.0 && gap < 1e15) {
+            return;
+        }
+        let closed = ((after - before) / gap).clamp(0.0, 1.0);
+        self.mean += Self::WEIGHT * (closed - self.mean);
+        self.skip = if self.mean < Self::MIN_CLOSURE {
+            (2 * self.skip + 1).min(Self::MAX_SKIP)
+        } else {
+            0
+        };
+        self.left = self.skip;
+    }
+}
+
 /// New cut rows one node's separation may add.
 const SEARCH_CUTS_PER_NODE: usize = 20;
 
@@ -1942,6 +2016,7 @@ pub(super) struct HighsEnv<'a, 'b> {
     /// HiGHS `lpCutRemoved` when the row leaves the LP, so the cut ages again.
     pool_lp: std::collections::HashMap<Vec<(u32, i64)>, i32>,
     pub cut_rows_added: usize,
+    sepa_backoff: SepaBackoff,
     pub cut_rows_deleted: usize,
     /// Root cuts the pool started with (step 2.1).
     pub seeded_pool: usize,
@@ -2353,6 +2428,21 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
     /// holds on the node's box; the dive's next evaluation of the node takes it.
     /// Returns whether the global domain became infeasible (never here).
     fn separate_highs(&mut self) -> bool {
+        if !self.sepa_backoff.due() {
+            crate::profile::incr(crate::profile::Ctr::HighsMipSearchSepaSkipped);
+            self.age_cut_rows(true);
+            return false;
+        }
+        let (before, limit, calls) = (self.last_lp_obj, self.optlim(), self.sep_calls);
+        let pruned = self.separate_highs_rounds();
+        if self.sep_calls > calls {
+            self.sepa_backoff.record(before, self.last_lp_obj, limit);
+        }
+        pruned
+    }
+
+    /// `HighsSeparation::separate`: rounds at the current node while they pay.
+    fn separate_highs_rounds(&mut self) -> bool {
         let ns = self.ctx.ns;
         let fractional = |x: &[f64]| (0..ns).any(|j| self.ctx.is_int[j] && frac(x[j]) > INT_TOL);
         let ok = self.eval.last_dual_raw.is_some()
@@ -4150,6 +4240,7 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
             in_lp: std::collections::HashSet::new(),
             pool_lp: std::collections::HashMap::new(),
             cut_rows_added: 0,
+            sepa_backoff: SepaBackoff::new(node_sepa_backoff_enabled()),
             cut_rows_deleted: 0,
             seeded_pool: 0,
             refp,
@@ -5638,5 +5729,49 @@ mod restart_subst_2853_tests {
         gu[3] = 0.0;
         let pct = inactive_integer_pct(&a, &int, &gl, &gu, &sub);
         assert!((pct - 20.0).abs() < 1e-12, "{pct}");
+    }
+}
+
+#[cfg(test)]
+mod sepa_backoff_2895 {
+    use super::SepaBackoff;
+
+    /// Calls run over `nodes` nodes when each closes `closed` of a gap of 10.
+    fn calls(b: &mut SepaBackoff, nodes: usize, closed: f64) -> usize {
+        let mut ran = 0;
+        for _ in 0..nodes {
+            if b.due() {
+                ran += 1;
+                b.record(5.0, 5.0 + 10.0 * closed, 15.0);
+            }
+        }
+        ran
+    }
+
+    #[test]
+    fn a_paying_separation_runs_at_every_node() {
+        let mut b = SepaBackoff::new(true);
+        assert_eq!(calls(&mut b, 500, 0.6), 500);
+    }
+
+    #[test]
+    fn an_idle_separation_thins_out_and_comes_back() {
+        let mut b = SepaBackoff::new(true);
+        let ran = calls(&mut b, 2000, 0.05);
+        assert!(ran < 60, "{ran} of 2000 calls ran");
+        // Calls that close the gap again restore every node.
+        calls(&mut b, 1000, 1.0);
+        assert_eq!(calls(&mut b, 100, 1.0), 100);
+    }
+
+    #[test]
+    fn no_cutoff_and_the_opt_out_change_nothing() {
+        let mut b = SepaBackoff::new(true);
+        for _ in 0..200 {
+            assert!(b.due());
+            b.record(5.0, 5.0, 1e20);
+        }
+        let mut off = SepaBackoff::new(false);
+        assert_eq!(calls(&mut off, 500, 0.0), 500);
     }
 }

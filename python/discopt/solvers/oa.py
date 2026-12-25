@@ -7465,9 +7465,12 @@ def _run_plain_finish(
     ``first_point_nodes``. Every round's
     master is a relaxation of the same problem, so the largest round bound is valid.
     """
+    from discopt.solver import _milp_tree_threads
     from discopt.solvers import MILPResult, SolveStatus
     from discopt.solvers.milp_simplex import solve_milp as _plain_milp
 
+    # The engine's own setting for a pure MILP; the rounds are off under ``deterministic``.
+    tree_threads = _milp_tree_threads()
     t0 = time.perf_counter()
     best = -math.inf
     nodes = 0
@@ -7500,6 +7503,7 @@ def _run_plain_finish(
             gap_tolerance=_PLAIN_FINISH_GAP_SHARE * gap_tolerance,
             objective_cutoff=(round_cutoff := cutoff()),
             relaxable_ub_rows=None if relaxable is None else relaxable(master),
+            tree_threads=tree_threads,
         )
         nodes += int(res.node_count or 0)
         cast(list, stats["round_log"]).append(
@@ -9067,7 +9071,8 @@ def solve_lp_nlp_bb(
         from discopt._relax.separable_epigraph import separable_epigraph_for
 
         split_rows = set(() if row_state is None else row_state.by_row)
-        separable = separable_epigraph_for(
+        build_block = functools.partial(
+            separable_epigraph_for,
             model,
             evaluator.constraint_row_map(),
             decomp.lb,
@@ -9080,8 +9085,15 @@ def solve_lp_nlp_bb(
             ),
             skip_rows=frozenset(split_rows),
         )
+        separable = build_block()
+        # A single-term row is in the block for the grid of a block master's first round;
+        # otherwise its own tangents already do what the block would.
+        if separable is not None and not separable.carries(
+            decomp.nonlinear_indices, objective=not decomp.obj_is_linear
+        ):
+            separable = build_block(folded_rows=False)
         if separable is not None:
-            node_cut_objects += separable.n_cols
+            node_cut_objects += separable.n_cols - len(separable.folded)
             node_cut_cap = _oa_node_cut_cap(node_cut_objects)
     # A sum the block carries gets no aggregate tangents: the block's own tangents at the
     # same point imply them.
@@ -10347,6 +10359,9 @@ def solve_lp_nlp_bb(
                         deadline=t_start + float(time_limit),
                     ),
                 )
+            is_binary = np.zeros(n_vars, dtype=bool)
+            is_binary[np.asarray(decomp.binary_indices, dtype=np.intp)] = True
+            plain_finish_stats["focused"] = separable.focus(decomp.lb, decomp.ub, is_binary)
             # The optimum's size, from both sides: an early incumbent alone can be near 0.
             scale = max(
                 abs(v)

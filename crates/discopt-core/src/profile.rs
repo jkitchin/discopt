@@ -1310,6 +1310,8 @@ counters!(
     // separation subsystem, and the cut rows they added to the search LP.
     HighsMipSearchSepaRounds,
     HighsMipSearchSepaRows,
+    // `DISCOPT_HIGHS_NODE_SEPA_BACKOFF` (#2895): nodes whose separation was skipped.
+    HighsMipSearchSepaSkipped,
     // `DISCOPT_HIGHS_DIVE_RELIABILITY_RESET` (#2445): dives that started with a
     // non-empty `reliable_at_node` and cleared it, as `HighsSearch::dive` does.
     HighsMipSearchDiveReliabilityResets,

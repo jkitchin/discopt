@@ -137,8 +137,9 @@ def argument_ranges(
             left = None if deadline is None else deadline - time.perf_counter()
             if left is not None and left <= 0.0:
                 return lo, hi
+            # From the previous optimum's basis: only the objective changes. Cold, 160 such
+            # LPs took 15 of ``rsyn0830m04m``'s 30 s; warm, an eleventh of that.
             lp.c = sense * row
-            lp.basis = None
             status, _x, value = lp.solve(left)
             if status == "optimal" and math.isfinite(value):
                 side[i] = sense * value + const[i]

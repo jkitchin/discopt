@@ -136,6 +136,19 @@ def test_pointless_round_is_followed_by_a_first_point_round(monkeypatch):
 
 
 @pytest.mark.smoke
+def test_the_rounds_use_the_engines_thread_setting(monkeypatch):
+    got = []
+    fake = _Milp([{"status": SolveStatus.OPTIMAL}] * 2)
+    monkeypatch.setattr(
+        milp_simplex, "solve_milp", lambda **kw: (got.append(kw["tree_threads"]), fake(**kw))[1]
+    )
+    for threads in ("1", "3"):
+        monkeypatch.setenv("DISCOPT_MILP_THREADS", threads)
+        _Route().run(checkin=lambda b, n: True)
+    assert got == [1, 3]
+
+
+@pytest.mark.smoke
 def test_pool_points_are_tried_until_one_improves_then_only_linearized(monkeypatch):
     route = _Route()
     seen: list[tuple[str, tuple]] = []
@@ -222,6 +235,8 @@ def test_handed_over_master_certifies_the_enumerated_optimum(seed, fire_at_once)
 
 @pytest.mark.smoke
 def test_below_the_trigger_the_search_is_the_flag_off_search(monkeypatch):
+    # The per-term block starts the rounds at once on this model.
+    monkeypatch.setenv("DISCOPT_OA_SEPARABLE_EPIGRAPH", "0")
     out = {}
     for flag in ("0", "1"):
         monkeypatch.setenv(FLAG, flag)
