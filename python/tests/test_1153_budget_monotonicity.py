@@ -489,6 +489,13 @@ KNOWN: tuple[tuple[str, str, int, str], ...] = (
         "split",
     ),
     (
+        "modeling/core.py",
+        "_kept = min(_EPILOGUE_RESERVE_PASSES * _declared_pass_s, 0.05 * float(time_limit))",
+        1,
+        # #2610: the same reserve, taken off the limit of a class the Rust crate solves.
+        "split",
+    ),
+    (
         "solver.py",
         "deadline = min(deadline, now + _KERNEL_SEED_BUDGET_FRAC * (float(outer_deadline) - now))",
         1,

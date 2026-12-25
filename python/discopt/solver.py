@@ -46333,9 +46333,7 @@ def _solve_by_crate(
         # What a default solve says about the declared model (#1059), whichever route ran.
         raw_lb, raw_ub = flat_variable_bounds(model)
         if _format_bad_bound_entries(model, raw_lb, raw_ub):
-            _check_finite_bounds(
-                model, _declared_box_tightening(model, deadline=time.perf_counter() + 0.1 * left())
-            )
+            _check_finite_bounds(model, _declared_box_check(model))
         _check_model_scaling(model)
         result.wall_time = time.perf_counter() - t0
         return result
@@ -46392,26 +46390,34 @@ def _ask_crate(
     t0 = time.perf_counter()
     try:
         repr_ = readonly_model_repr(model)  # the crate only reads it
-        options: dict[str, Any] = dict(
-            time_limit_s=left(),
-            rel_gap=rel_gap,
-            abs_gap=abs_gap,
-            max_nodes=None if max_nodes is None else max(0, max_nodes),
-            start=start,
-            log=logger.info if logger.isEnabledFor(logging.INFO) else None,
+    except (NotImplementedError, RecursionError, TypeError, ValueError) as exc:
+        logger.debug("%s crate: the model has no Rust form (%s)", which, exc)
+        return None
+    options: dict[str, Any] = dict(
+        time_limit_s=left(),
+        rel_gap=rel_gap,
+        abs_gap=abs_gap,
+        max_nodes=None if max_nodes is None else max(0, max_nodes),
+        start=start,
+        log=logger.info if logger.isEnabledFor(logging.INFO) else None,
+    )
+    if which == "convex":
+        options["prove_time_s"] = min(
+            _CRATE_PROOF_SHARE * options["time_limit_s"], _CRATE_PROOF_MAX_S
         )
-        if which == "convex":
-            options["prove_time_s"] = min(
-                _CRATE_PROOF_SHARE * options["time_limit_s"], _CRATE_PROOF_MAX_S
-            )
+    try:
         with _timing.charge("rust"):
             raw = getattr(_rust, kind.entry)(repr_, **options)
-        if raw is None:
-            return None  # not proven convex
-        result = _rust_result(model, raw, wall_time=time.perf_counter() - t0)
-    except (NotImplementedError, RecursionError, TypeError, ValueError) as exc:
+    except ValueError as exc:  # how the crate refuses a model
         logger.debug("%s crate: the model is not one of its own (%s)", which, exc)
         return None
+    except RuntimeError as exc:
+        _warn_fallback_once(f"the Rust crate ({which})", exc, "solving by the other routes")
+        return None
+    if raw is None:
+        return None  # not proven convex
+    try:
+        result = _rust_result(model, raw, wall_time=time.perf_counter() - t0)
     except RuntimeError as exc:
         # A panic, or a bound past a verified point: a defect of the crate.
         _warn_fallback_once(f"the Rust crate ({which})", exc, "solving by the other routes")
