@@ -8,15 +8,17 @@
 use crate::separate::Hooks;
 use discopt_core::bnb::branching::BranchRule;
 use discopt_core::bnb::milp_driver::{
-    solve_milp_node_hooked, MilpLazyHook, MilpNodeHook, MilpOptions, MilpResult, MilpStatus,
-    MilpStop,
+    solve_milp_node_hooked, with_root_basis, MilpLazyHook, MilpNodeHook, MilpOptions, MilpResult,
+    MilpStatus, MilpStop,
 };
 use discopt_core::bnb::point_check::{CheckedPoint, PointCheck};
 use discopt_core::bnb::pool::SelectionStrategy;
+use discopt_core::bnb::search_memory::RootBasis;
 use discopt_core::bnb::spatial_build::{BuildRefusal, RefusalKind};
 use discopt_core::bnb::spatial_solve::{Monitor, Solution, SolveMethod, SolveOptions, SolveStatus};
 use discopt_core::clock;
 use discopt_core::expr::{ConstraintSense, ModelRepr, ObjectiveSense, VarType};
+use discopt_core::lp::basis::{AT_LOWER, AT_UPPER, BASIC};
 use discopt_core::lp::simplex::dual::solve_lp_warm_csc;
 use discopt_core::lp::simplex::{LpStatus, SimplexOptions, SparseCols};
 use discopt_core::presolve::extract_linear_rows;
@@ -82,7 +84,7 @@ fn solve_hooked(
         kind: RefusalKind::Function,
         detail,
     });
-    Some(check.and_then(|check| milp.solve(check, opts, deadline, hooks)))
+    Some(check.and_then(|check| milp.solve(model, check, opts, deadline, hooks)))
 }
 
 /// Whether the MILP engine takes `model`.
@@ -311,8 +313,59 @@ impl Milp {
         })
     }
 
+    /// The names of the rows here, as [`RootBasis::rows`] has them.
+    fn row_names<'a>(&'a self, model: &'a ModelRepr) -> impl Iterator<Item = (String, u8)> + 'a {
+        let rows = model.constraints.iter().zip(&self.kept);
+        let rows = rows.filter(|(_, &kept)| kept);
+        rows.map(|(c, _)| (c.name.clone().unwrap_or_default(), c.sense as u8))
+    }
+
+    /// The kept `basis` for this problem: what is new starts at a bound if it is a
+    /// variable, and in the basis if it is a row.
+    fn started(&self, model: &ModelRepr, basis: &RootBasis) -> Vec<i8> {
+        let columns = model.variables.iter().map(|v| {
+            let known = basis.columns.get(&v.name);
+            known.copied().unwrap_or(AT_LOWER)
+        });
+        let rows = self.row_names(model);
+        let rows = rows.map(|name| basis.rows.get(&name).copied().unwrap_or(BASIC));
+        columns.chain(rows).collect()
+    }
+
+    /// `found` by name. A column that presolve removed stands where the point `x` has it.
+    fn named(&self, model: &ModelRepr, found: &[i8], x: &[f64]) -> RootBasis {
+        let mut slack = self.b.clone();
+        for (j, &v) in x.iter().enumerate().take(self.n_struct) {
+            let (rows, vals) = self.a.col(j);
+            for (&i, &a) in rows.iter().zip(vals) {
+                slack[i] -= a * v;
+            }
+        }
+        let status = |j: usize, v: Option<f64>| match (found.get(j), v) {
+            (Some(&s), _) if s >= 0 => s,
+            (_, Some(v)) if (v - self.l[j]).abs() <= 1e-9 * v.abs().max(1.0) => AT_LOWER,
+            (_, Some(v)) if (v - self.u[j]).abs() <= 1e-9 * v.abs().max(1.0) => AT_UPPER,
+            _ => BASIC,
+        };
+        let columns = model.variables.iter().enumerate();
+        let rows = self.row_names(model).enumerate();
+        RootBasis {
+            columns: columns
+                .map(|(j, v)| (v.name.clone(), status(j, x.get(j).copied())))
+                .collect(),
+            rows: rows
+                .map(|(i, name)| {
+                    // A slack is not negative, whichever sign it has in its row.
+                    let v = (x.len() >= self.n_struct).then_some(slack[i].abs());
+                    (name, status(self.n_struct + i, v))
+                })
+                .collect(),
+        }
+    }
+
     fn solve(
         &self,
+        model: &ModelRepr,
         mut check: PointCheck,
         opts: &SolveOptions,
         deadline: Option<Instant>,
@@ -367,14 +420,25 @@ impl Milp {
         if !infeasible {
             let listener = opts.log.is_some().then(|| Box::new(told.clone()) as _);
             let listening = clock::tell(listener);
-            let r = self.run(
-                Run {
-                    seed,
-                    hooks,
-                    ..self.whole(opts.max_nodes, left(deadline))
-                },
-                opts,
-            );
+            let run = Run {
+                seed,
+                hooks,
+                ..self.whole(opts.max_nodes, left(deadline))
+            };
+            let r = match &opts.memory {
+                None => self.run(run, opts),
+                Some(memory) => {
+                    let start = memory.basis().map(|b| self.started(model, &b));
+                    let (r, root) = with_root_basis(start, || self.run(run, opts));
+                    if root.used {
+                        memory.basis_used();
+                    }
+                    if let Some(found) = root.found {
+                        memory.keep_basis(self.named(model, &found, &r.x));
+                    }
+                    r
+                }
+            };
             drop(listening);
             // The engine may finish before its tree.
             told(r.nodes, 0, r.bound, r.obj.is_finite().then_some(r.obj));
@@ -706,6 +770,69 @@ mod tests {
     use super::*;
     use crate::{Expr, Model};
     use discopt_core::bnb::spatial_solve::solve_spatial;
+
+    /// Linear programs solved, edited and solved again: the kept basis leads to the same
+    /// optimum in clearly fewer iterations, through presolve and with rows and columns
+    /// that come and go.
+    #[test]
+    fn a_kept_basis_saves_iterations() {
+        let mut state = 0x7a31u64;
+        let mut below = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let (mut anew, mut again, mut used) = (0, 0, 0);
+        for case in 0..12 {
+            let mut m = Model::new();
+            let vars: Vec<_> = (0..40)
+                .map(|_| {
+                    let most = 3.0 + below(9) as f64;
+                    m.add_var(VarType::Continuous, 0.0, most).unwrap()
+                })
+                .collect();
+            let mut sum = |least: u64| {
+                let terms = vars.iter().map(|&v| (least + below(9)) as f64 * v);
+                terms.sum::<Expr>()
+            };
+            let mut rows = Vec::new();
+            for k in 0..25 {
+                let least = 150.0 + 7.0 * k as f64;
+                rows.push(m.add_constraint(least, sum(0), f64::INFINITY).unwrap());
+            }
+            m.set_objective(ObjectiveSense::Minimize, sum(1)).unwrap();
+            let mut solve = |m: &Model, basis: Option<&RootBasis>| {
+                let (model, _) = crate::kept::Kept::of(m, None).split();
+                let milp = Milp::new(&model).unwrap().unwrap();
+                let start = basis.map(|b| milp.started(&model, b));
+                let opts = SolveOptions::default();
+                let run = || milp.run(milp.whole(usize::MAX, None), &opts);
+                let (r, root) = with_root_basis(start, run);
+                assert_eq!(r.status, MilpStatus::Optimal, "case {case}");
+                used += usize::from(root.used);
+                let basis = milp.named(&model, &root.found.expect("a root LP"), &r.x);
+                (r.obj, r.lp_iters, basis)
+            };
+            let (_, _, basis) = solve(&m, None);
+            m.set_sides(rows[3], 190.0, f64::INFINITY).unwrap();
+            m.set_bounds(vars[5], 0.0, 2.0).unwrap();
+            m.delete_constraint(rows[7]).unwrap();
+            m.add_constraint(20.0, vars[0] + 9.0 * vars[1] + 9.0 * vars[2], 300.0)
+                .unwrap();
+            let new = m.add_var(VarType::Continuous, 0.0, 1.0).unwrap();
+            m.set_coefficient(rows[1], new, 5.0).unwrap();
+            m.set_objective_coefficient(new, 1.0).unwrap();
+            let (v, i, _) = solve(&m, None);
+            let (w, j, _) = solve(&m, Some(&basis));
+            assert!((v - w).abs() <= 1e-6 * v.abs(), "case {case}: {v} {w}");
+            anew += i;
+            again += j;
+        }
+        eprintln!("{anew} iterations, {again} from a kept basis");
+        assert_eq!(used, 12);
+        assert!(2 * again < anew, "{again} against {anew}");
+    }
 
     /// Random mixed-integer linear models: this route against the spatial search, an
     /// engine of its own.

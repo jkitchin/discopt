@@ -151,7 +151,7 @@ None of that is a clear gain for all models, so they stay off.
 | MPS, LP and `.nl` files | `ModelFile` |
 | A local solve with its own status | `Model::solve_local` |
 | Sensitivity | `Model::sensitivity`: the rate of the solution by a side or a bound; a parameter is a variable that its bounds fix |
-| Warm start from an earlier solve | a point is carried over, as in Python |
+| Warm start from an earlier solve | More than in Python, for one `Model` solved again. The basis of the first linear root LP, by variable and constraint, after any edit. The open regions of the spatial tree with their bounds, and the answer, as long as the new model lies within the old one: this is checked on the two models that are searched (`Shape::within`), not on the edits. At most 1,000 regions are kept; the others are merged with the one they were split from. Not kept: the tree of a linear or a convex model, whose rows and columns come from presolve and cuts, so only their answer, bound and point go on; and the basis of the root LPs of the other two methods. `keep_search` 0 turns it off, `Model::forget` drops it |
 | Disjunctions inside disjunctions | `Model::add_disjunction` with `Case`, and the methods of the next table |
 | Vector expressions | sums over iterators; arrays stay in the modelling layer |
 | Decomposition | `Model::solve_benders`, `solve_dantzig_wolfe` (branch and price), `solve_lagrangian`, for any blocks; `solve_dantzig_wolfe_with` and `solve_lagrangian_with` take `DantzigWolfeOptions`, all of which are off by default |
@@ -203,7 +203,7 @@ Of the methods that no default solve uses, the G-convexity group, `cycle_cuts` a
 ## 8. What the crate has and Python does not
 
 Functions of the caller with range and estimators inside the global search, `erf`, the wider convexity proof, fixing of integers in batches with backtracking, an interrupt in the root,
-an edited model solved again from its working copy, a WASI build, and less overhead: 0.09 s against 0.76 s at the median on the models both prove (§254).
+an edited model solved again from its working copy, its last basis and its open tree, a WASI build, and less overhead: 0.09 s against 0.76 s at the median on the models both prove (§254).
 
 ## 9. Order
 

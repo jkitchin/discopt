@@ -1,5 +1,6 @@
 //! A model built in memory, edited and solved again.
 
+use crate::again::solve_again;
 use crate::disjunct::{Parts, Writing};
 use crate::formula::{Formula, Node};
 use crate::kept::{Kept, Part, Places};
@@ -7,6 +8,7 @@ use crate::logic::{name_rows, Group, Logic, LogicRow, Lowered};
 use crate::pounce_local::{check_options, OptionFault};
 use crate::solve;
 use discopt_core::bnb::elementary::Elementary;
+use discopt_core::bnb::search_memory::SearchMemory;
 use discopt_core::bnb::spatial_build::BuildRefusal;
 use discopt_core::bnb::spatial_solve::{Log, Solution, SolveOptions, SolveStatus};
 use discopt_core::expr::{
@@ -870,7 +872,13 @@ impl Cases {
 /// optional, and without one any feasible point is optimal.
 ///
 /// The form the solver reads stays in memory after a solve, and the next solve writes
-/// only what was changed. The search itself starts anew.
+/// only what was changed. So does what the search learned. A linear model starts its first
+/// LP from the last basis, whatever was changed. If the changes only took feasible points
+/// away and left the objective alone (none at all, a tighter bound or side, a new
+/// constraint, a variable made integer), the last answer is used where it still holds, and
+/// the search for a nonconvex model goes on in the regions the last one left open: solve
+/// with a limit, raise it, and solve again. [`forget`](Self::forget) drops all of it, and
+/// the option `keep_search` turns it off.
 ///
 /// ```
 /// use discopt_solver::{Model, ObjectiveSense, SolveStatus, VarType};
@@ -901,6 +909,10 @@ pub struct Model {
     most_parts: usize,
     /// The working copy of the last solve.
     pub(crate) kept: Mutex<Option<Kept>>,
+    /// What the last search left. A solve takes it out, so that another at the same time
+    /// begins without.
+    pub(crate) memory: Mutex<Option<SearchMemory>>,
+    keep_search: bool,
     /// Edits so far.
     pub(crate) edits: u64,
 }
@@ -942,6 +954,8 @@ impl Model {
             parts: Vec::new(),
             most_parts: usize::MAX,
             kept: Mutex::new(None),
+            memory: Mutex::new(None),
+            keep_search: true,
             edits: 0,
         }
     }
@@ -1319,6 +1333,7 @@ impl Model {
     /// | `max_nodes` | infinite | nodes for one solve |
     /// | `threads` | 0 | threads of the tree search of a linear model; 0 is one per CPU, at most four |
     /// | `random_seed` | 0 | any other whole number shuffles the order of variables and constraints |
+    /// | `keep_search` | 1 | 0 starts every solve from nothing, see [`Model`] |
     /// | `disjunctions` | `big_m` | how disjunctions are written as rows, see below |
     /// | `split_parts` | infinite | most parts of a row with `split`, 1 or more |
     /// | `pattern_bounds` | 0 | 1 tightens a nonlinear model's box by the shape of whole rows first |
@@ -1353,7 +1368,8 @@ impl Model {
     /// between machines; what is proved holds on each. Two equal models that were edited and solved on
     /// different ways to it may take different paths, because an edit after a solve is
     /// written at the end of what is in memory. A seed gives another order, and with it another path to
-    /// the same answer: solve with several to see how much of a time is luck.
+    /// the same answer: solve with several to see how much of a time is luck. Setting it
+    /// also drops what is kept from earlier solves.
     ///
     /// The NLP solver only looks for feasible points, so its options change the time a
     /// solve takes and never what it proves. It takes them all but those that make it
@@ -1416,7 +1432,18 @@ impl Model {
             "threads" => o.threads = count(0.0)?,
             "split_parts" if value == f64::INFINITY => self.most_parts = usize::MAX,
             "split_parts" => self.most_parts = count(1.0)?,
-            "random_seed" => self.seed = count(0.0)? as u64,
+            "random_seed" => {
+                self.seed = count(0.0)? as u64;
+                self.forget();
+            }
+            "keep_search" => {
+                self.keep_search = match count(0.0)? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(bad()),
+                };
+                self.forget();
+            }
             _ => match o.extra.switch(name) {
                 Some(switch) => *switch = on()?,
                 None => return Err(ModelError::UnknownOption(name.into())),
@@ -1466,7 +1493,24 @@ impl Model {
 
     /// Solve the model to global optimality.
     pub fn solve(&self) -> Result<Outcome, ModelError> {
-        self.solve_by(solve)
+        if !self.keep_search {
+            return self.solve_by(solve);
+        }
+        let held = || self.memory.lock().unwrap_or_else(PoisonError::into_inner);
+        let memory = held().take().unwrap_or_default();
+        memory.turn();
+        let out = self.solve_by(|model, opts| solve_again(model, opts, &memory, solve));
+        *held() = Some(memory);
+        out
+    }
+
+    /// Drop what earlier solves left in memory: the next one starts from nothing.
+    pub fn forget(&mut self) {
+        *self.kept.get_mut().unwrap_or_else(PoisonError::into_inner) = None;
+        *self
+            .memory
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner) = None;
     }
 
     /// Lower the model, give it to `by`, and read its answer back.
@@ -1573,11 +1617,11 @@ impl Model {
     /// Note that a part of the model is not what the working copy says.
     pub(crate) fn touch(&mut self, part: Part) {
         self.edits += 1;
-        let kept = self.kept.get_mut().unwrap_or_else(PoisonError::into_inner);
-        match part {
-            Part::All => *kept = None,
-            _ => kept.iter_mut().for_each(|k| k.touch(part)),
+        if let Part::All = part {
+            return self.forget();
         }
+        let kept = self.kept.get_mut().unwrap_or_else(PoisonError::into_inner);
+        kept.iter_mut().for_each(|k| k.touch(part));
     }
 
     pub(crate) fn var(&self, v: Var) -> Result<usize, ModelError> {

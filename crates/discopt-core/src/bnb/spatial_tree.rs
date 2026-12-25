@@ -2586,6 +2586,7 @@ fn solve_tree(
                             IncumbentPrice::Decline => {
                                 let frontier =
                                     heap.iter().map(|n| n.pb).fold(f64::INFINITY, f64::min);
+                                stops!();
                                 return SpatialTreeResult {
                                     status: TreeStatus::Declined,
                                     incumbent,

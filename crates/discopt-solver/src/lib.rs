@@ -13,6 +13,7 @@
 //! the log callback. A panic aborts the module.
 #![deny(missing_docs)]
 
+mod again;
 mod benders;
 mod blocks;
 mod boolean;
