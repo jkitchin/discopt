@@ -95,11 +95,12 @@ fn branching(n: usize, rows: usize, squares: f64) -> Model {
 
 #[test]
 fn a_flag_that_stays_down_changes_nothing() {
-    for (n, rows, squares) in [(60, 20, 0.0), (12, 4, 1.5)] {
+    // Few enough nodes to end before a part of the search that depends on the clock.
+    for (n, rows, squares, nodes) in [(60, 20, 0.0, 150), (16, 8, 1.5, 25)] {
         let answer = |flag| {
             let mut m = branching(n, rows, squares);
             m.set_option("threads", 1).unwrap();
-            m.set_option("max_nodes", 150).unwrap();
+            m.set_option("max_nodes", nodes).unwrap();
             m.set_interrupt(flag);
             let s = m.solve().unwrap();
             (s.status, s.nodes, s.objective, s.bound)

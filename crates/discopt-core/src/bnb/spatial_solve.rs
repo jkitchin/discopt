@@ -73,7 +73,7 @@ const NEAR_MAX: Duration = Duration::from_secs(2);
 const NEAR_NODES: usize = 200;
 const NEAR_SHARE: f64 = 0.1;
 /// Least time before the first, and least share of the integers one of them fixes.
-const NEAR_AFTER: Duration = Duration::from_millis(500);
+const NEAR_AFTER: Duration = Duration::from_secs(1);
 const NEAR_FIXED: f64 = 0.3;
 /// Share of the integers fixed where the relaxation does not say which.
 const NEAR_RANDOM: f64 = 0.6;

@@ -13,10 +13,10 @@ says so. "In core" means that the code is in `discopt-core` but the crate does n
 `Model.solve()` and the crate run the same Rust search, the spatial kernel, on most nonconvex models, and the same MILP engine on linear
 ones. The gap is what Python does around them, in five groups:
 
-1. **Models the crate cannot express**: disjunctions, vectors. The other refusals are closed (section 2).
-2. **Work before the search**: bound tightening with a known point, presolve, exact reformulation to a MILP.
-3. **Feasible points**: Python has more than 25 heuristics, the crate three.
-4. **Results and hooks**: duals, callbacks, a solution pool, an infeasible subsystem.
+1. **Models the crate cannot express**: vectors and nested disjunctions. The other refusals are closed (section 2).
+2. **Work before the search**: mostly closed (section 3).
+3. **Feasible points**: Python has more than 25 heuristics, the crate seven (section 4).
+4. **Results and hooks**: closed but for node callbacks and sensitivity (section 6).
 5. **Things on top** (DAE, ML, estimation, LLM, Pyomo, GAMS): these build models and stay in Python.
 
 **Measured before sections 2 and 3 were worked on**, on the 74 in-repo MINLPLib models at 10 s, one after the other on the same model, against `minlplib.solu` (`4fee3dfc2`, two models at a time):
@@ -49,8 +49,8 @@ What Python has and the crate does not:
 
 | | Python | Size |
 |---|---|---|
-| Vectors, matrix products, norms as expressions | scalarised | the crate's API has scalars only |
-| Disjunctions, Boolean logic, piecewise and table functions | `gdp_reformulate.py`, `gdp/`, `modeling/` | about 12,000 lines; the crate has linear indicators, SOS1 and SOS2 |
+| Vectors, matrix products, norms as expressions | scalarised | the crate's API has scalars only; a model of arrays that Python built is taken row by row |
+| Boolean logic, nested disjunctions, piecewise and table functions | `gdp_reformulate.py`, `gdp/`, `modeling/` | about 12,000 lines; the crate has indicators and either-or constraints over any expression (big-M), semi-continuous variables, SOS1 and SOS2 |
 
 Accepted is not solved: of the 212, 36 were proved in 6 s and 42 ended without a finite bound.
 
@@ -60,12 +60,13 @@ Accepted is not solved: of the 212, 36 were proved in 6 s and 42 ended without a
 |---|---|---|---|
 | Root bound tightening by LPs (OBBT) with a known point as cutoff | done, `root_tighten.rs` (§239) | 3,000 | st_m2 from 94 s and 32,789 nodes to 0.9 s and 1 node; some open models end with a looser bound |
 | Presolve: probing, aggregation, elimination, coefficient strengthening | in core (`presolve/orchestrator.rs` and passes), measured and left out: no more models proved, 12% more time (§239) | 535 of driver | not measured for a whole solve |
-| Hull rows for big-M blocks (`bigm_hull.py`) | none | 1,496 | 76 to 90 proved of 115 (§158) |
-| Boolean polynomials solved exactly (`_boolean_elimination.py`) | none | 910 | 17 to 54 proved of 95 |
-| Binary products, finite domains and integer products as an exact MILP | none | about 4,300 | fires on 188 models (§140); integer products do not always pay (§70, §82) |
-| Affine products distributed, logs collected, logistic to tanh | none | about 500 | ex5_2_5 from open to 1 node; ex6_2_9 to _14 to 1-2 s; 30 to 32 of 64 on the logistic class |
-| `min z, z = g(x)` read as an inequality | none | about 800 | more models reach the convex method |
-| Squared cones and norm slices (`soc_rewrite.py`, `soc_outer.py`) | norms only | 2,100 | emfl 2 to 4 proved of 4 (§231) |
+| Hull rows for big-M blocks (`bigm_hull.py`) | done for the convex method, as cuts, `hull_cuts.rs` (§241) | 1,496 | 76 to 90 proved of 115 (§158) |
+| Boolean polynomials solved exactly (`_boolean_elimination.py`) | done, `boolean.rs`: 7 to 32 proved of 32 (§241) | 910 | 17 to 54 proved of 95 |
+| Binary products as an exact MILP | done, `products.rs`: 11 to 20 proved of 71 (§241) | about 4,300 with the next row | fires on 188 models (§140) |
+| Finite domains and integer products as an exact MILP | none | | integer products do not always pay (§70, §82) |
+| Affine products distributed, logs collected, logistic to tanh | done, `rewrite.rs`: 14 to 22 proved of 86 (§241) | about 500 | ex5_2_5 from open to 1 node; ex6_2_9 to _14 to 1-2 s; 30 to 32 of 64 on the logistic class |
+| `min z, z = g(x)` read as an inequality | done, `rewrite.rs` | about 800 | more models reach the convex method |
+| Squared cones and norm slices (`soc_rewrite.py`, `soc_outer.py`) | squared cones become norms, `rewrite.rs`; no slices | 2,100 | emfl 2 to 4 proved of 4 (§231) |
 | Perspective cuts, shared-service rows | a perspective that is written out | 1,450 | squfl and sssd |
 | Geometric programs in log space | inside one product only | 1,335 | the class |
 | Column elimination and sign symmetry of the kernel's input | none | 1,800 | orth_d3m6 node LPs in half the time (§127) |
@@ -85,22 +86,21 @@ The crate has the search's own LP points, one POUNCE start with integer fixing a
 
 - **Convexity** is not a gap. The crate proves more models convex (355 files against 268), and proved 99 against 92 on 222 common ones (§235). Python alone proves
   cvxnonsep_psig20, portfol_roundlot and rsyn0830m.
-- **Linear models** use one engine with nearly the same options. What differs:
-  - the crate gives root cuts half of the time limit, Python at most 10 s, so an hour's limit allows 30 minutes of root cuts;
-  - Python caps the memory of open nodes, the crate does not;
-  - Python uses up to 4 threads by itself, the crate 1 unless told;
-  - when the engine cannot decide, Python tries POUNCE and HiGHS, and the crate reports `Unresolved`.
+- **Linear models** use one engine and now the same rules: at most 10 s of root cuts and half of that without a point, a cap on the memory of open nodes, up to 4 threads,
+  slacks in the order the cuts expect, and a second method (POUNCE and the spatial search) when the engine cannot decide. A log callback no longer costs the presolve and the threads.
 
 ## 6. Results, hooks and files
 
 | What | Rust |
 |---|---|
-| Duals and reduced costs of LPs; multipliers of NLPs | computed by the simplex and by POUNCE, not returned |
-| Lazy constraints, cut and node callbacks | hooks in core (`milp_driver.rs`), used inside the convex method, not public |
-| Solution pool | an option in core, passed as 0 |
-| Infeasible subsystem (IIS) | parts in core; the search is 8,800 lines of Python |
-| MPS and LP files | readers in core (`mps.rs`, `lp_file.rs`), not called |
-| A local solve with its own status; sensitivity; warm start from an earlier solve | none |
+| Duals and reduced costs of LPs; multipliers of NLPs | `Model::multipliers` |
+| Lazy constraints | `Model::solve_with`: a round per batch of broken constraints, each a new solve |
+| Cut and node callbacks inside the tree | hooks in core (`milp_driver.rs`), not public |
+| Solution pool | `Model::solve_pool`: one solve per solution, for models with integers |
+| Infeasible subsystem (IIS) | `Model::infeasible_subsystem`, by deletion |
+| MPS, LP and `.nl` files | `ModelFile` |
+| A local solve with its own status | `Model::solve_local` |
+| Sensitivity; warm start from an earlier solve | none; a point is carried over |
 | Decomposition (Benders, Dantzig-Wolfe, Lagrangian), AMP, DIRECT, multi-tree outer approximation | none; opt-in alternatives in Python too |
 
 ## 7. What stays in Python
