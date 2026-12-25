@@ -1464,8 +1464,8 @@ pub fn solve_spatial_with(
     let mut given = start.and_then(|s| check.check(s).ok());
     let shape = (opts.memory.as_ref()).and_then(|m| Some((m, Shape::of(model)?)));
     let before = shape.as_ref().and_then(|(m, shape)| m.tree(shape));
-    let last = (before.as_ref())
-        .and_then(|(tree, column)| tree.point(column, model.n_vars))
+    let last = (before.as_ref().zip(shape.as_ref()))
+        .and_then(|((tree, column), (_, shape))| tree.point(shape, column, model))
         .and_then(|x| check.check(&x).ok());
     let goes_on = last.is_some();
     if let Some(p) = last {

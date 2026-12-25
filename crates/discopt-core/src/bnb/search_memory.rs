@@ -209,12 +209,7 @@ impl Shape {
             return None;
         }
 
-        let at: HashMap<&Key, u32> = (new.nodes.iter().zip(0..)).collect();
-        let mut node: Vec<Option<u32>> = Vec::with_capacity(self.nodes.len());
-        for key in &self.nodes {
-            let theirs = key.renamed(|j| Some(column[j as usize] as u32), |k| node[k as usize]);
-            node.push(theirs.and_then(|k| at.get(&k).copied()));
-        }
+        let node = self.renamed(new, &column);
         if node[self.objective as usize] != Some(new.objective) {
             return None;
         }
@@ -237,6 +232,65 @@ impl Shape {
                 && (sense == ConstraintSense::Ge || hi <= rhs)
         };
         self.rows.iter().all(kept).then_some(column)
+    }
+
+    /// The node of `new` that is the same as each of this model's, if there is one.
+    fn renamed(&self, new: &Shape, column: &[usize]) -> Vec<Option<u32>> {
+        let at: HashMap<&Key, u32> = (new.nodes.iter().zip(0..)).collect();
+        let mut node: Vec<Option<u32>> = Vec::with_capacity(self.nodes.len());
+        for key in &self.nodes {
+            let theirs = key.renamed(|j| Some(column[j as usize] as u32), |k| node[k as usize]);
+            node.push(theirs.and_then(|k| at.get(&k).copied()));
+        }
+        node
+    }
+
+    /// The point `x` of this model in the columns of `new`, which is the shape of `model`,
+    /// if it keeps every bound and row that is not one of this model's, and not just
+    /// within the tolerance of a point. That grows with the numbers: a variable near 1e6
+    /// that is fixed half a unit further on would still have its old value.
+    fn carried(
+        &self,
+        x: &[f64],
+        new: &Shape,
+        column: &[usize],
+        model: &ModelRepr,
+    ) -> Option<Vec<f64>> {
+        let mut out = vec![f64::NAN; new.columns.len()];
+        for (&j, &v) in column.iter().zip(x) {
+            out[j] = v;
+        }
+        if out.iter().any(|v| v.is_nan()) {
+            return None;
+        }
+        for (old, &j) in self.columns.iter().zip(column) {
+            let own = &new.columns[j];
+            let kept = (own.lo == old.lo || out[j] >= own.lo)
+                && (own.hi == old.hi || out[j] <= own.hi)
+                && (own.whole == old.whole || out[j] == out[j].round());
+            if !kept {
+                return None;
+            }
+        }
+        let node = self.renamed(new, column);
+        let old: HashSet<(u32, u8, u64)> = (self.rows.iter())
+            .filter_map(|&(b, sense, rhs)| Some((node[b as usize]?, sense as u8, rhs.to_bits())))
+            .collect();
+        for (row, c) in new.rows.iter().zip(&model.constraints) {
+            if old.contains(&(row.0, row.1 as u8, row.2.to_bits())) {
+                continue;
+            }
+            let over = model.evaluate_expr(c.body, &out) - c.rhs;
+            let over = match c.sense {
+                ConstraintSense::Le => over,
+                ConstraintSense::Ge => -over,
+                ConstraintSense::Eq => over.abs(),
+            };
+            if over.is_nan() || over > 1e-9 + 1e-15 * c.rhs.abs() {
+                return None;
+            }
+        }
+        Some(out)
     }
 }
 
@@ -556,10 +610,15 @@ impl KeptTree {
         }
     }
 
-    /// The best point of that search for a model whose columns are `column`, which has no
-    /// others.
-    pub(crate) fn point(&self, column: &[usize], n: usize) -> Option<Vec<f64>> {
-        carried(self.point.as_ref()?, column, n)
+    /// The best point of that search for `model` of the shape `new`, whose columns are
+    /// `column`; see [`Shape::carried`].
+    pub(crate) fn point(
+        &self,
+        new: &Shape,
+        column: &[usize],
+        model: &ModelRepr,
+    ) -> Option<Vec<f64>> {
+        self.shape.carried(self.point.as_ref()?, new, column, model)
     }
 
     /// The start of a search of `spec`, whose units are `offset` below the model's, for a
@@ -583,15 +642,6 @@ impl KeptTree {
     }
 }
 
-/// `x` in the columns `column` of a model of `n`, if that leaves none without a value.
-fn carried(x: &[f64], column: &[usize], n: usize) -> Option<Vec<f64>> {
-    let mut out = vec![f64::NAN; n];
-    for (&j, &v) in column.iter().zip(x) {
-        out[j] = v;
-    }
-    (!out.iter().any(|v| v.is_nan())).then_some(out)
-}
-
 // ---------------------------------------------------------------------------
 // The memory
 // ---------------------------------------------------------------------------
@@ -610,9 +660,10 @@ pub struct KeptAnswer {
 }
 
 impl KeptAnswer {
-    /// The best point in the columns of a model of `n`.
-    pub fn point(&self, column: &[usize], n: usize) -> Option<Vec<f64>> {
-        carried(self.x.as_ref()?, column, n)
+    /// The best point for `model` of the shape `new`, whose columns are `column`, if it
+    /// keeps what is new there and not just within the tolerances.
+    pub fn point(&self, new: &Shape, column: &[usize], model: &ModelRepr) -> Option<Vec<f64>> {
+        self.shape.carried(self.x.as_ref()?, new, column, model)
     }
 }
 

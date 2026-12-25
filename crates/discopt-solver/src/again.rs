@@ -34,7 +34,7 @@ pub(crate) fn solve_again(
     let (mut empty, mut bound, mut point) = (false, None, None);
     if let Some((column, old)) = old.and_then(|o| Some((o.shape.within(&shape)?, o))) {
         (empty, bound) = (old.empty, old.bound);
-        point = (old.point(&column, model.n_vars))
+        point = (old.point(&shape, &column, model))
             .and_then(|x| PointCheck::new(model).ok()?.check(&x).ok());
     }
     let done = point.as_ref().zip(bound);
@@ -567,6 +567,51 @@ mod tests {
         m.add_constraint(-INF, 1.0 * x[1], 2.0).unwrap();
         let s = m.solve().unwrap();
         assert_eq!((s.status, s.nodes), (SolveStatus::Infeasible, 0));
+    }
+
+    /// Near 1e6 a point half a unit outside a bound or a row is within the tolerances. The
+    /// new answer is still not the old one.
+    #[test]
+    fn a_point_that_only_the_tolerances_allow_is_not_an_answer() {
+        let far = 1e6;
+        for by_row in [false, true] {
+            for curved in [false, true] {
+                let mut m = Model::new();
+                let x = m
+                    .add_var(VarType::Continuous, far - 9.0, far + 9.0)
+                    .unwrap();
+                let y = m.add_var(VarType::Continuous, 0.0, 100.0).unwrap();
+                let d = || x - far;
+                let y_is = if curved {
+                    // Not convex, and one value of `y` for each `x`.
+                    y - d() * d()
+                } else {
+                    y - 3.0 * d()
+                };
+                m.add_constraint(0.0, y_is, 0.0).unwrap();
+                m.set_objective(ObjectiveSense::Maximize, y + far * far)
+                    .unwrap();
+                let first = m.solve().unwrap();
+                assert_eq!(first.status, SolveStatus::Optimal);
+                for at in [far + 2.0, far + 2.5, far + 2.25] {
+                    if by_row {
+                        m.set_bounds(x, far - 9.0, far + 9.0).unwrap();
+                        m.add_constraint(at, 1.0 * x, at).unwrap();
+                    } else {
+                        m.set_bounds(x, at, at).unwrap();
+                    }
+                    let s = m.solve().unwrap();
+                    let d = at - far;
+                    let want = if curved { d * d } else { 3.0 * d };
+                    assert_eq!(s.status, SolveStatus::Optimal);
+                    let v = s.value(y).unwrap();
+                    assert!((v - want).abs() < 1e-3, "{by_row} {curved} {at}: {v}");
+                    if by_row {
+                        break; // a second value for `x` leaves none
+                    }
+                }
+            }
+        }
     }
 
     #[test]
