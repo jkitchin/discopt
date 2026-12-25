@@ -105,8 +105,12 @@ The release procedure that produces these entries is documented in
   it is. `DISCOPT_NATIVE_HOOK_NEAR=0` turns it off.
 - **The primal simplex no longer pivots on a negligible entry while another column can enter
   (#2894).** One such pivot could ruin the basis, and the LP then ran for seconds without an answer.
-  Of 35 hard node LPs from `crudeoil_lee2_07`, 2 now end that way instead of 20, and
+  Of 35 hard node LPs from `crudeoil_lee2_07`, none now ends that way (before: 20), and
   `crudeoil_lee4_06` certifies within 60 s. `DISCOPT_LP_PRIMAL_PIVOT_REFUSAL=0` restores the old rule.
+- **A second-order cone is recognized when a linear row, not a variable bound, fixes its sign (#2894).**
+  `nd_netgen-3000-1-1-b-b-ns_7` now takes the convex route, with a better point and bound at 200 s; it
+  stays open. `DISCOPT_SOC_ROW_SIGN=0` turns it off. Tangent cuts on models with many variables no
+  longer build an interval for every variable per cut.
 - **The big-M hull pass no longer solves a nonlinear relaxation it has no use for (#2894).** The
   point only chooses among the rows the blocks offer, so with none on offer it is skipped. On the
   `crudeoil_lee*` models that solve took 11 to 30 s and added nothing; four of them now reach

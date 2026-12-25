@@ -30350,27 +30350,49 @@ outside the box. Traced pivot by pivot, each loss follows one pivot that is negl
 The next column has entries of 1e9 to 1e12. The bounds audit refuses the point, and the dual clean-up and the unperturbed
 dual then run to their pivot limits.
 
-The primal now sets such a column aside (pivot under 1e-6 of the column's largest entry) until the next pivot, as HiGHS does with
-a bad basis change. When only such columns are left it refactorizes, and stops as optimal if they cannot together
+The primal now sets such a column aside (pivot under 1e-6 of the column's largest entry) until the next refactorization, as HiGHS
+does with a bad basis change. Looking again after every pivot cost 13 column solves per pivot on hda and left 2 of the 35 unanswered. When only such columns are left it refactorizes, and stops as optimal if they cannot together
 move the objective by more than the #1595 floor; otherwise the pivot is taken as before. On 35 captured node LPs:
 
 | | without an answer | total time |
 |---|---|---|
 | off | 20 | 40.5 s |
-| on | 2 | 6.3 s |
+| on | 0 | 3.9 s |
 
-The 33 solved ones agree with HiGHS to 5e-7. The #2163 ReLU LP, which ended `Numerical` on its scaled data, is solved too.
+All 35 agree with HiGHS to 5e-7. The #2163 ReLU LP, which ended `Numerical` on its scaled data, is solved too.
 At 60 s: `crudeoil_lee4_06` certified in 2 runs of 2 (off: 0 of 2), `lee2_07` 27 nodes against 8, still open.
 
 *Panels.* The pair of changes against the build before them, 104 models at 20 s: 0 violations in 234 checks, certified 49 vs
-50; the one difference finished at 19.9 s and is identical in both builds at 40 s (4,997 nodes, 3 runs each). The LP rule
-alone, on vs off, in-repo corpus of 74 at 10 s: certified 56 = 56, 0 violations in 222 checks, time ratio 1.02 (geometric mean).
+50; the one difference finished at 19.9 s and is identical in both builds at 40 s (4,997 nodes, 3 runs each). That was with the
+columns looked at again after every pivot. As shipped: 50 vs 48, 0 violations in 239 checks, time ratio 1.03. The LP rule
+alone, on vs off, in-repo corpus of 74 at 10 s: certified 56 = 56, 0 violations in 222 checks, time ratio 0.98 (geometric mean).
+All 34 instances at 60 s: 12 certified.
 
 Rejected:
 - *The #2236 dual clean-up behind this primal too.* It rescues 4 of 16 without the rule and 1 of 2 with it, and each miss costs
   another dual run to the pivot limit.
-- *A wider Harris tolerance for the last refused columns.* 5 to 8 of 35 unanswered instead of 2.
+- *A wider Harris tolerance for the last refused columns.* 5 to 8 of 35 unanswered, where the rule then left 2.
 - *Refusing outright when only refused columns are left.* 17 to 20 of 35 unanswered.
+
+**A cone whose sign is in a linear row (fixed, `DISCOPT_SOC_ROW_SIGN`; 2026-12-25).** `nd_netgen-3000-1-1-b-b-ns_7` ended with no
+point and no bound. Its 3,000 rows are `c x^2 + y^2 <= z^2` with `z` free and `z = (s + b)/2`, `s, b >= 0`. The norm-form rewrite
+(#1933) read the sign of `z` from the box only, the generic detector gave up after 10 s of LPs, and a convex model went to
+spatial branch and bound. One linear row over the declared box now proves the sign, in exact arithmetic: all 3,000 cones in 1.6 s.
+Behind it, the convex route's tangent rounding built an interval for each of the 15,000 variables per cut (42 ms, 14 s of a 60 s solve);
+the point box is now filled as it is read (0.2 s, same values).
+
+| 200 s, one run | best point (min; best known 495,029) | bound | route |
+|---|---|---|---|
+| off | 2,028,870 | 5,284 | spatial tree |
+| on | 521,839 | 16,735 | convex route |
+
+At 60 s it still ends with nothing. The start heuristics hold the first 26 s and the root NLP needs 20 to 30 s: it stops on its
+200-iteration limit, at cones whose optimum is the apex. Without the heuristics-first phase the 200 s bound was about 352,000. The
+phase's convex skip (#2490) has a 0.25 s proof cap and this proof takes seconds. The cap was not raised for one instance.
+The rewrite changes none of the 74 in-repo models and only this one of the 34.
+
+**No solve of the 34 waits for the LP dive.** An earlier trace of `crudeoil_lee3_05` sat idle about 25 s in the dive's `result`. Over all
+34 at 60 s the wait never happened, so running the dive beside the tree was not built.
 
 ## 233. The convex kernel rebuilt every node from nothing (#2894, 2026-12-24)
 

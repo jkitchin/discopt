@@ -41,6 +41,12 @@ set is therefore unchanged on the box, which the solve enforces as constraints.
 Variable bounds are only ever tightened later, so the ``t >= 0`` premise cannot
 be invalidated downstream.
 
+The box is not always where ``t``'s sign is written. ``nd_netgen`` has free ``t``
+with ``t = (s + b) / 2`` and ``s, b >= 0`` in a linear row. Every feasible point
+then has ``t >= 0``, and the equivalence above holds at each of them, so the two
+rows still cut out the same feasible set (:class:`_RowBounds`, #2894). Nothing
+downstream has to keep that linear row: the norm row implies ``t >= 0`` itself.
+
 Both premises are structural proofs, not tolerances: a row with a linear term, a
 negative constant, more than one negatively weighted square, a non-affine ``t`` or
 a ``t`` not provably nonnegative is left untouched (the hyperbola
@@ -71,6 +77,7 @@ import contextvars
 import copy as _copy
 import logging
 import math
+import os
 import time
 from dataclasses import dataclass
 from fractions import Fraction
@@ -285,27 +292,143 @@ def _affine_box_lower_bound(aff: _Affine, model: Model) -> Optional[Fraction]:
     return mn + Fraction(float(const))
 
 
-def _nonneg_scalar_affine(expr: Expression, model: Model, work: Any) -> Optional[_Affine]:
+_ROW_SIGN_FLAG = "DISCOPT_SOC_ROW_SIGN"
+
+
+def _row_sign_enabled() -> bool:
+    """Whether a cone's sign may be read off a linear row (default on; ``=0`` opts out)."""
+    return os.environ.get(_ROW_SIGN_FLAG, "1") != "0"
+
+
+class _RowBounds:
+    """What one linear row, over the declared box, implies about an open variable.
+
+    ``lower(j)`` is ``max`` over the linear rows holding ``x_j`` of the bound each gives
+    when its other variables sit at their worst declared bound, in exact arithmetic.
+    One step, not a fixpoint: a bound found here is not fed back. The rows are read at
+    the first question, so a model whose cones are signed by the box pays nothing.
+    """
+
+    def __init__(self, model: Model) -> None:
+        self._model = model
+        #: column -> ``[(coefficients, constant, is_equality)]`` for ``a.x + c <= 0``.
+        self._rows: Optional[dict[int, list[tuple[dict[int, float], float, bool]]]] = None
+        self._memo: dict[tuple[int, bool], Optional[Fraction]] = {}
+
+    def _read(self, work: Any) -> dict[int, list[tuple[dict[int, float], float, bool]]]:
+        from .convexity.linear_context import _affine_terms
+        from .tangent_rounding import is_affine_expression
+
+        if self._rows is None:
+            rows: dict[int, list[tuple[dict[int, float], float, bool]]] = {}
+            lo, hi = _box_bounds(self._model)
+            n = _total_scalar_variables(self._model)
+            for c in self._model._constraints:
+                if not isinstance(c, Constraint) or c.sense not in ("<=", ">=", "=="):
+                    continue
+                if getattr(c.body, "shape", ()) not in ((), (1,)):
+                    continue
+                if not is_affine_expression(c.body) or _contains_parameter(c.body):
+                    continue
+                terms = _affine_terms(c.body, self._model, n)
+                if terms is None:
+                    continue
+                coeffs, const = terms
+                _charge(work, len(coeffs) + 1)
+                if not math.isfinite(const) or not all(map(math.isfinite, coeffs.values())):
+                    continue
+                if c.sense == ">=":
+                    coeffs, const = {j: -a for j, a in coeffs.items()}, -const
+                entry = (coeffs, float(const), c.sense == "==")
+                for j, a in coeffs.items():
+                    # Only an open variable is ever asked about.
+                    if a != 0.0 and not (abs(lo[j]) < 1e20 and abs(hi[j]) < 1e20):
+                        rows.setdefault(j, []).append(entry)
+            self._rows = rows
+        return self._rows
+
+    def bound(self, j: int, lower: bool, work: Any) -> Optional[Fraction]:
+        """The implied lower (or upper) bound on ``x_j``, ``None`` when no row gives one."""
+        from .quadratic_cone import _box_min_exact, _frac
+
+        key = (j, lower)
+        if key in self._memo:
+            return self._memo[key]
+        lo, hi = _box_bounds(self._model)
+        best: Optional[Fraction] = None
+        for coeffs, const, is_eq in self._read(work).get(j, ()):
+            for sgn in (1.0, -1.0) if is_eq else (1.0,):
+                # sgn * (a_j x_j + rest + c) <= 0. A lower bound needs sgn * a_j < 0.
+                aj = sgn * coeffs[j]
+                if (aj < 0.0) is not lower:
+                    continue
+                _charge(work, len(coeffs))
+                others = [k for k in coeffs if k != j]
+                rest = _box_min_exact(
+                    np.asarray(others, dtype=np.int64),
+                    [_frac(sgn * coeffs[k]) for k in others],
+                    lo,
+                    hi,
+                )
+                if rest is None:
+                    continue
+                b = -(rest + Fraction(sgn * const)) / _frac(aj)
+                if best is None or (b > best if lower else b < best):
+                    best = b
+        self._memo[key] = best
+        return best
+
+
+def _affine_row_lower_bound(
+    aff: _Affine, model: Model, rows: _RowBounds, work: Any
+) -> Optional[Fraction]:
+    """:func:`_affine_box_lower_bound`, asking ``rows`` about each open variable."""
+    from .quadratic_cone import _frac
+
+    idx, val, const = aff
+    if not math.isfinite(const):
+        return None
+    lo, hi = _box_bounds(model)
+    total = Fraction(float(const))
+    for j, a in zip(np.asarray(idx).tolist(), np.asarray(val).tolist(), strict=True):
+        end = lo[j] if a > 0 else hi[j]
+        if math.isfinite(end) and abs(end) < 1e20:
+            total += _frac(a) * _frac(end)
+            continue
+        b = rows.bound(j, a > 0, work)
+        if b is None:
+            return None
+        total += _frac(a) * b
+    return total
+
+
+def _nonneg_scalar_affine(
+    expr: Expression, model: Model, work: Any, rows: Optional[_RowBounds] = None
+) -> Optional[_Affine]:
     """``expr``'s sparse affine form when it is a scalar, parameter-free affine
-    form that is ``>= 0`` on the box; otherwise ``None``."""
+    form that is ``>= 0`` on the box, or, with ``rows``, at every point of the box that
+    satisfies the linear rows; otherwise ``None``."""
     if getattr(expr, "shape", None) != () or _contains_parameter(expr):
         return None
     aff = _sparse_affine(expr, model, work)
     if aff is None:
         return None
     lb = _affine_box_lower_bound(aff, model)
+    if lb is None and rows is not None:
+        lb = _affine_row_lower_bound(aff, model, rows, work)
     return aff if lb is not None and lb >= 0.0 else None
 
 
 def _squared_soc_row(
-    c: Constraint, model: Model, work: Any = None
+    c: Constraint, model: Model, work: Any = None, rows: Optional[_RowBounds] = None
 ) -> Optional[tuple[Constraint, float, float, _Affine, str, tuple[_Affine, ...]]]:
     """``(row, sign, dual_scale, t, form, factors)`` for the norm form of ``c``, or ``None``.
 
     ``form`` is ``"squared"`` (``q <= k t**2``) or ``"rotated"`` (``q <= k y z``,
     #2387). ``factors`` holds the sparse affine forms on the right-hand side,
     ``(t,)`` or ``(y, z)``, and ``t`` is the norm row's right-hand side (``t`` or
-    ``y + z``). See :class:`SquaredSocRow` for ``dual_scale``.
+    ``y + z``). See :class:`SquaredSocRow` for ``dual_scale``. ``rows`` lets a linear row
+    prove a factor nonnegative where the box does not.
     """
     if c.sense == "<=":
         sign = 1.0
@@ -350,7 +473,7 @@ def _squared_soc_row(
             return None
         affs = []
         for f in factors:
-            aff = _nonneg_scalar_affine(f, model, work)
+            aff = _nonneg_scalar_affine(f, model, work, rows)
             if aff is None:
                 return None
             affs.append(aff)
@@ -510,7 +633,7 @@ def _generic_can_make_model_convex(
         return None
 
 
-def _generic_has_a_row(model: Model, qc: Any) -> bool:
+def _generic_has_a_row(model: Model, qc: Any, row_bounds: Optional[_RowBounds] = None) -> bool:
     """Can the generic detector rewrite any row the structural pass leaves alone?
 
     The generic detector runs only on a row :func:`_squared_soc_row` does not
@@ -536,7 +659,7 @@ def _generic_has_a_row(model: Model, qc: Any) -> bool:
         if not isinstance(c, Constraint):
             continue
         try:
-            if _squared_soc_row(c, model, work) is not None:
+            if _squared_soc_row(c, model, work, row_bounds) is not None:
                 continue
         except _ScanExhausted:
             return True
@@ -659,9 +782,11 @@ def _rewrite_squared_soc_rows_inner(
     # its LP certificates must not starve the structural pass.
     from . import quadratic_cone as _qc
 
+    row_bounds = _RowBounds(model) if _row_sign_enabled() else None
+
     proven = (
         _generic_can_make_model_convex(model, _qc, getattr(model, "_solve_deadline", None))
-        if allow_generic and _qc.enabled() and _generic_has_a_row(model, _qc)
+        if allow_generic and _qc.enabled() and _generic_has_a_row(model, _qc, row_bounds)
         else None
     )
     generic = proven is not None
@@ -702,7 +827,7 @@ def _rewrite_squared_soc_rows_inner(
         if not isinstance(c, Constraint):
             continue
         try:
-            found = _squared_soc_row(c, model, work)
+            found = _squared_soc_row(c, model, work, row_bounds)
             if found is None:
                 if generic:
                     try:

@@ -326,16 +326,45 @@ def _enclosure_error(expr, model, box, val, grad_row, dist, negate=False):
     return e * (1.0 + 4.0 * FLOAT_EPS * (int(nz.sum()) + 2)) if np.isfinite(e) else np.inf
 
 
-def _point_box(model, xh):
-    from discopt._relax.convexity.interval import Interval
+class _PointBox(dict):
+    """``{Variable: Interval}`` of the degenerate box at ``xh``, built as it is read.
 
-    box = {}
-    off = 0
-    for v in model._variables:
-        vals = np.asarray(xh[off : off + v.size], dtype=np.float64).reshape(v.shape)
-        box[v] = Interval(vals.copy(), vals.copy())
-        off += v.size
-    return box if off == xh.size else None
+    A row's enclosure reads its own few variables. Building an entry for every variable
+    of the model cost 42 ms per tangent on a model with 15,000 (#2894), and the LP/NLP
+    tree asks for its tangents one row at a time. A variable of another model is not in
+    the box, as in the full dictionary.
+    """
+
+    def __init__(self, model, xh):
+        super().__init__()
+        self._model = model
+        self._xh = xh
+
+    def __bool__(self) -> bool:
+        # ``interval_hessian`` reads a false box as "use the declared bounds".
+        return True
+
+    def __contains__(self, v) -> bool:
+        if dict.__contains__(self, v):
+            return True
+        k = getattr(v, "_index", None)
+        own = self._model._variables
+        return isinstance(k, int) and 0 <= k < len(own) and own[k] is v
+
+    def __missing__(self, v):
+        from discopt._relax.convexity.interval import Interval
+
+        if v not in self:
+            raise KeyError(v)
+        off = self._model._flat_var_offset(v)
+        vals = np.asarray(self._xh[off : off + v.size], dtype=np.float64).reshape(v.shape)
+        self[v] = out = Interval(vals.copy(), vals.copy())
+        return out
+
+
+def _point_box(model, xh):
+    total = sum(v.size for v in model._variables)
+    return _PointBox(model, xh) if total == xh.size else None
 
 
 def convex_node_safe_bound(
