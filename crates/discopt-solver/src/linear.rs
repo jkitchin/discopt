@@ -639,6 +639,7 @@ impl Milp {
             root_cut_time_s: Some(cut_time),
             root_cut_noinc_time_s: Some((0.5 * cut_time).max(0.5)),
             relaxable_rows: None,
+            caller_rechecks_points: false,
             presolve_infeasible_claim: false,
             batched_search: false,
             tree_threads: threads,

@@ -666,6 +666,7 @@ fn milp_options(
         root_cut_noinc_time_s: None,
         root_cut_prune: true,
         relaxable_rows: Some(cut_rows),
+        caller_rechecks_points: false,
         presolve_infeasible_claim: false,
         batched_search: false,
         tree_threads: 1,
