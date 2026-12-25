@@ -30082,8 +30082,9 @@ and the midness share makes `gsg_0001` worse. Branching on original columns only
 
 ## 232. Which SCIP mechanisms the open bounds need, and root c-MIR cuts in the kernel (#2904, 2026-12-25)
 
-**S1, the population.** MINLPLib at 30 s, 3 jobs, SCIP 10.0 against f13f843 (`main` at 636b3c2 plus #2893). On the first 1,141 models, those with a known
-optimum or a dual bound within 1% of the best point, SCIP proves 770 and discopt 673; 97 are open. The other 468 (wide open in the library) are still to be run to the end.
+**S1, the population.** MINLPLib at 30 s, 3 jobs, SCIP 10.0 against f13f843 (`main` at 636b3c2 plus #2893). On all 1,609 models SCIP proves 775 and
+discopt 678 of those; 97 are open. discopt was run only where SCIP proves. Not in the 775: 8 models where SCIP's claim is past the library's reference (4 `glider` models it calls
+infeasible, 4 off by 1e-6 to 2e-3), so nothing is said about discopt there.
 discopt's bound is behind on 89 of the 97; on the other 8 only the point is.
 
 **S2, the ranking.** SCIP's root (`limits/nodes=1`) as shipped and with one thing off: aggregation, Gomory, RLT, minor, quadratic, perspective, the other
@@ -30129,6 +30130,7 @@ building; 112 were held out until the design was fixed.
 | held out (112) | 6 -> 6 | 0 | 2,398 -> 2,434 | 71 -> 70 s |
 
 One of the two gains is real: `eniplac` (30 s open -> 13 s, 169 nodes) certifies in every run with the cuts and in none without. The other, `sfacloc2_2_80`, ends near the limit in both arms. No certificate was lost.
+The 11 models solved last in S1 were run too: no cut kept, same nodes and result in both arms.
 The reach is narrow: cuts are kept on 13 of the 111 and on 3 of the 112. On the 8 of those that both arms certify, nodes go 16,576 -> 4,460 at the same wall. `chp_shorttermplan1a` ends at 212.2 instead of 196.9 (of 221.2).
 `cecil_13` is the known cost: its root closes 59% of the gap, but with 39 more rows a node the tree does half the nodes and ends at -118,400 against -116,700 (of -115,656), 3 of 3 runs. So the cuts pay
 where SCIP's do and the group's other members stay open for the reasons above; it is not a general fix.
