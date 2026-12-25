@@ -46,6 +46,11 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **A time-limited MILP says what it did (#2903).** When `time_limit` ends before any engine runs,
+  `algorithm_route` now names the phase and any pre-solve pass the clock cut, instead of being `None`.
+  `root_bound` is reported from the search's own root when there is no time left for the separate
+  root LP. An exit with no incumbent marks its bound `bound_valid=True`, and says so when the
+  root gave no bound.
 - **A solve whose best point closes the gap is reported `optimal` (#2896).** A point found before the
   tree and adopted after it was never compared with the final bound, so tricp could end `feasible`
   with objective and bound both 0.
