@@ -17129,13 +17129,14 @@ def _kernel_pseudocost_branching_enabled() -> bool:
     certificate (21 -> 30 s) and loosened genpooling_meyer04; that is what the
     reliability initialisation fixed.
 
-    The strong-branching affordability guard reads the wall clock (``per_node *
-    512 <= left`` in ``spatial_tree.rs``): a phase-entry gate of the kind
-    ``deterministic`` leaves alone. It binds only within about 512 node-times of
-    ``time_limit``, so a run with real slack against its limit is unaffected; a run
-    close enough to flip it is the "slow enough to flip such a gate" case that
-    ``deterministic`` does not claim to reproduce. A bound-neutral panel on kernel
-    instances near their limit should read a flipped guard as that, not as drift.
+    The strong-branching affordability guard reads the wall clock (``per_node * 128 <=
+    left``, 512 until #2911; ``strong_branching_affordable`` in ``spatial_tree.rs``): a
+    phase-entry gate of the kind ``deterministic`` leaves alone. It binds only within
+    about 128 node-times of ``time_limit``, so a run with real slack against its limit
+    is unaffected; a run close enough to flip it is the "slow enough to flip such a
+    gate" case that ``deterministic`` does not claim to reproduce. A bound-neutral panel
+    on kernel instances near their limit should read a flipped guard as that, not as
+    drift.
     Read at call time.
     """
     return os.environ.get("DISCOPT_KERNEL_PSEUDOCOST", "1").strip().lower() not in (
@@ -17150,7 +17151,7 @@ def _kernel_pseudocost_branching_enabled() -> bool:
 def _kernel_pseudocost_reliability() -> int:
     """#1941: ``DISCOPT_KERNEL_PSEUDOCOST_RELIABILITY`` (default 1), observations per
     side below which ``DISCOPT_KERNEL_PSEUDOCOST`` strong-branches a candidate first
-    (``SpatialTreeConfig::pseudocost_reliability``), when ~512 more nodes fit in the
+    (``SpatialTreeConfig::pseudocost_reliability``), when ~128 more nodes fit in the
     time left. ``0`` is plain pseudocost branching. A numeric knob read only under
     that flag. Measured on the 18 instances the rule reaches, 60 s: 1 kept st_e31 at
     23 s (0: 30 s, 4: 30.5 s) and genpooling_meyer04's bound at 747,372 (0: 688,825);
@@ -17350,10 +17351,11 @@ def _kernel_mip_cut_rounds() -> int:
 
     **Graduated (#2904)**, default ON; ``=0`` opts out. Panel in ``performance-plan.md``
     section 232: 223 instances at 30 s, 0 wrong, no certificate lost, certified 89 -> 91
-    (eniplac on every run, the other near the limit). Known cost: cecil_13 ends with a
-    looser, still valid, bound, -118,400 against -116,700 (optimum -115,656) in 3 of 3 runs,
-    because the extra rows halve its nodes. The owner accepted that trade (2026-12-25,
-    #2908); #2911 tracks the slowdown.
+    (eniplac on every run, the other near the limit). cecil_13 ended looser
+    with them, -118,400 against -116,700 (optimum -115,656), in 3 of 3 runs, which the owner
+    accepted (2026-12-25, #2908). The cause was mostly not the extra rows but cold node
+    LPs and late strong branching; with both fixed (#2911, section 241) it ends about 0.07%
+    looser.
 
     The loop also stops at a tenth of the wall time left, so near that cap whether cuts are
     kept depends on the machine. ``deterministic=True`` leaves only its pivot budget.

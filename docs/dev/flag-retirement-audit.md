@@ -186,6 +186,8 @@ _90 -> 90 (2026-12-25, #2892): `DISCOPT_PRESOLVE_APPLY` went from `auto` to ON f
 
 _91 -> 90 (2026-12-25, #2895): `DISCOPT_PRESOLVE_APPLY` defaults to `auto` (large, reduced, proven convex discrete models), so it no longer reads as default OFF (its row). `DISCOPT_OA_SEPARABLE_EPIGRAPH`, `DISCOPT_OA_ROOT_LP_ROUNDS` and `DISCOPT_HIGHS_NODE_SEPA_BACKOFF` were added and graduated default ON on their section 5 panel, so they never counted (their rows, at the end)._
 
+_90 -> 90 (2026-12-25, #2911): `DISCOPT_KERNEL_NODE_LP_BASIS_COMPLETION` was added and graduated default ON in the same PR, so it never counted (its row, at the end)._
+
 _91 -> 91 (2026-12-25, #2904): `DISCOPT_KERNEL_MIP_CUTS` was added and graduated default ON in the same PR, so it never counted (its row, at the end)._
 
 _92 -> 91 (2026-12-24, #2896): `DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS` graduated default ON on its section 5 panel. `DISCOPT_KERNEL_MINOR_CUTS` was added and graduated default ON in the same PR, so it never counted (its row, at the end)._
@@ -2079,7 +2081,8 @@ both arms at 30 s), orth_d3m6_pl and orth_d4m6_pl about 10 % looser.
 
 | flag | what | evidence | state |
 |---|---|---|---|
-| `DISCOPT_KERNEL_MIP_CUTS` (`solver._kernel_mip_cut_rounds`; Rust `bnb/kernel_mip_cuts.rs`, `spatial_tree.rs` `mip_cut_loop`; stat `tree/mip_cuts_kept`) | Up to 40 root rounds of path and tableau c-MIR cuts of the main tree's root LP, kept when they close 20% of the root gap. Box-local rows. Bound-changing. | 223 instances at 30 s: 0 wrong, certified 89 -> 91 (eniplac on every run, the other near the limit), none lost. cecil_13 ends looser in 3 of 3 runs: -118,400 against -116,700 (optimum -115,656). Performance-plan section 232. | **Graduated** -- default ON, `=0` opts out. Owner sign-off on the cecil_13 trade (2026-12-25); #2911 tracks it. |
+| `DISCOPT_KERNEL_MIP_CUTS` (`solver._kernel_mip_cut_rounds`; Rust `bnb/kernel_mip_cuts.rs`, `spatial_tree.rs` `mip_cut_loop`; stat `tree/mip_cuts_kept`) | Up to 40 root rounds of path and tableau c-MIR cuts of the main tree's root LP, kept when they close 20% of the root gap. Box-local rows. Bound-changing. | 223 instances at 30 s: 0 wrong, certified 89 -> 91 (eniplac on every run, the other near the limit), none lost. cecil_13 ended looser in 3 of 3 runs: -118,400 against -116,700 (optimum -115,656); within 0.1% on average since #2911. Performance-plan sections 232 and 241. | **Graduated** -- default ON, `=0` opts out. Owner sign-off on the cecil_13 trade (2026-12-25), which #2911 cut from 1.5% to about 0.07%. |
+| `DISCOPT_KERNEL_NODE_LP_BASIS_COMPLETION` (Rust `lp/simplex/dual.rs` `node_lp_basis_completion_enabled`, `warm_or_completed`; counter `WarmBasisCompletions`) | A kernel node LP whose warm basis is singular restarts from its completion with logicals, with dual phase 1, instead of cold (HiGHS's `buildHandleRankDeficiency`). Changes the vertex and so the search path. | cecil_13: cold dual attempts 160 -> 5, pivots 188,958 -> 76,059. 223 instances at 30 s: 0 wrong, certified 89 -> 90, none lost, open bounds 28 tighter, 22 looser. Performance-plan section 241. | **Graduated** (#2911) -- default ON, `=0` opts out. |
 
 ### Rows added 2026-12-24 (#2895: convex and native-MILP rows SCIP proves)
 
