@@ -50,7 +50,7 @@ What Python has and the crate does not:
 | | Python | Size |
 |---|---|---|
 | Vectors, matrix products, norms as expressions | scalarised | the crate's API has scalars only; a model of arrays that Python built is taken row by row |
-| Boolean logic, piecewise and table functions | `gdp_reformulate.py`, `gdp/`, `modeling/` | about 12,000 lines; the crate has indicators and disjunctions over any expression, nested and with named cases (`Case::named`), logic over 0/1 variables (`Formula`, `Model::add_logic`), piecewise linear functions in the four encodings of Python (`Model::add_piecewise`), semi-continuous variables, SOS1 and SOS2 |
+| Boolean logic, piecewise and table functions | `gdp_reformulate.py`, `gdp/`, `modeling/` | about 12,000 lines; the crate has indicators and disjunctions over any expression, nested and with named cases (`Case::named`), logic over 0/1 variables (`Formula`, `Model::add_logic`) (not Python's reified disjunction, where a 0/1 variable says that exactly one case holds), piecewise linear functions in the four encodings of Python (`Model::add_piecewise`), semi-continuous variables, SOS1 and SOS2 |
 
 Accepted is not solved: of the 212, 36 were proved in 6 s and 42 ended without a finite bound.
 
