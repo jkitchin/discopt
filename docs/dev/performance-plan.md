@@ -29811,7 +29811,12 @@ has the support of an envelope row, so the producer counted 5 envelope rows, wan
 Aggregation leaves many such rows. The build now records the four rows it wrote and the producer claims those. No model
 of the 495-model corpus is newly admitted, and a model admitted before gets the same rows. On 230 random
 models that only the flag admits, bounds and certified values agree with the Python tree on all. Graduated as neutral and a
-prerequisite: without it the dive runs on the serial Python engine on every reduced gastrans582 model. The 6 to 9 s solves below do
+prerequisite: without it the dive runs on the serial Python engine on every reduced gastrans582 model. **Correction (228.3):** it is not neutral everywhere.
+`min 1/x` with `x**2 >= 1` on `[-3, 3]` went from no bound to certified, and three tests of `test_1493_pole_branching.py` that pinned
+the old exit failed from that commit on; the related-tests run made then did not include them. On 240 random models of this kind the 173 with the
+pole excluded are certified at the sampled optimum and the 67 with a reachable pole get neither a certificate nor a bound. The same commit let a row with
+`x**1e19` reach the kernel, where the exponent overflowed (a crash), and `x**(2**32 + 2)` was cut to `x**2` in the Rust binding. The producer now declines a
+power beyond 32 bits and the binding refuses it. The 6 to 9 s solves below do
 not depend on it.
 
 **The reduced models are easy.** Default solve on the reduced files, 2 repetitions: `cold17`, `cold17_95`, `cool12`,
@@ -29836,3 +29841,40 @@ A round of OBBT brings the integers to 125 and the columns to 772, in 8 s.
 Next, in this order: remove redundant and parallel rows, turn two-column inequalities that imply an equality into an
 aggregation, probe the binaries, and run it all to a fixed point before the solve. Kill criterion: on the
 result, `nl_dive` does not find the points it finds on SCIP's reduced files.
+
+### 228.3 The presolve loop (2026-12-25)
+
+`presolve/shrink.rs` (`ModelRepr.shrink`) does what section 228.2 asked for, and the presolve-apply route solves its result.
+`DISCOPT_PRESOLVE_APPLY` stays OFF by default. One round propagates the box and stores it, drops the linear rows it implies,
+merges parallel rows (an opposite pair becomes an equality) and substitutes. When that changes nothing it probes the integer
+columns with two values left. `cold17`: 2186 columns, 250 integers and 3732 rows become 706, 101 and 1592 in 0.28 s (SCIP: 614, 78,
+1036).
+
+**The kill criterion came out against the build, and it was built anyway.** A Python prototype solved 9 of the 10 test models it was
+tried on, but `oa_rounding` and `lp_dive` found the points, not `nl_dive`. The criterion named the wrong heuristic: its purpose was
+solved instances, and those were there.
+
+**gastrans582, all 20, 30 s, one at a time, route ON.** Final build, 2 repetitions: 17 and 18 of the 18 feasible models solved, in 7 to 19 s, every point
+verified on the original (`mild10_95` timed out in one). The build before the probing limit gave 18 of 18 in 8 to 21 s.
+The two infeasible ones, `freezing27` and `freezing27_95`, stay open. With the route OFF 8 of the 20 are open.
+
+**Panel, flag ON against OFF, 20 s, 4 workers, 2 repetitions.** 203 models of the 495-model corpus: the 183 that lose at least 10%
+of their columns, and 20 where the route declines but the pass takes over 0.3 s. 0 wrong in 765 and 762 checks.
+Certified 127 -> 135 and 130 -> 135. Points 196 -> 196 and 194 -> 197. Shifted geometric mean wall on the 183: 5.35 -> 4.54 s
+and 5.44 -> 4.59 s; on the 20: 21.3 -> 21.5 s and 21.8 -> 22.1 s. Gained in both: `rsyn0820m03hfsg`, `rsyn0820m04hfsg`, `rsyn0840m02m`,
+`rsyn0840m03m`, `syn40m04hfsg`. No certificate is lost in both repetitions; lost in one: `rsyn0815m03m` (needs 16 of the 20 s OFF) and
+`unitcommit1` (certified at the limit OFF). `unitcommit_50_20_2_mod_8` lost its point in one: the pass takes 1.5 s there and
+the starting heuristic then misses its slot. `tls7` lost its point in one too. `ann_fermentation_exp`, the reason the route is OFF, does not regress.
+
+**Three things the first version got wrong, each found by a loss on an earlier panel.**
+
+- Huge derived bounds. Propagation bounded wager's open integer products by 2147483897. An open side gives no McCormick
+  row, a finite huge one gives a row with that coefficient: OBBT took 7.9 s instead of 0.6 s and the point was gone.
+  A derived bound above 1e7 is no longer stored (any limit from 1e4 to 1e9 works). A first test that only looked at
+  continuous columns had cleared the bounds, wrongly.
+- Direction. Of `z = x + 150` with `z` in products and `x` linear everywhere, `z` was eliminated. The linear column goes first now.
+- Endless probing. `ibs2` and `faclay35` probed for 7 s and found nothing. Probing ends after 300 useless probes in a row; 100
+  loses 720 columns on 114 models, 300 none.
+
+A column inside a nonlinear term is now also aggregated, but only onto a column it shares no row with where either is nonlinear,
+so the widening of section 154.1 (`st_e32`) cannot come back. Implied rows, parallel rows and substitution read scalar columns only.

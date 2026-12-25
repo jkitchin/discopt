@@ -906,6 +906,10 @@ def _subbox_probe(lb: np.ndarray, ub: np.ndarray) -> Optional[tuple[np.ndarray, 
 _LP_INF = 1e20
 
 
+#: The kernel holds a monomial's exponent in an ``i32``.
+_MAX_KERNEL_POWER = 2**31 - 1
+
+
 def build_spatial_kernel_spec(
     model,
     bounds: Optional[tuple] = None,
@@ -1933,6 +1937,9 @@ def build_spatial_kernel_spec(
             # Every ``_push`` after ``tpexp`` was sized appends to it; a mismatch is a
             # producer defect, and a dropped exponent would be read as ``p = 0``.
             raise AssertionError(f"term_pexp misaligned: {len(tpexp)} vs {len(tk)} terms")
+
+        if any(abs(p) > _MAX_KERNEL_POWER for p in tp):
+            return _no(log, "integer power beyond the kernel's 32-bit exponent")
 
         return dict(
             n_cols=ncol,

@@ -27,6 +27,11 @@ The release procedure that produces these entries is documented in
 
 ### Changed
 
+- **`DISCOPT_PRESOLVE_APPLY=1` now shrinks the model much further before solving it (#2892).** Bound
+  propagation, removal of redundant and parallel rows, probing of the integer variables and substitution
+  run in one loop until nothing changes. A `gastrans582` model goes from 2186 variables to about 706 in
+  0.3 s, and the feasible ones solve in 7 to 21 s where several timed out. Over 183 models
+  at 20 s, 15% less time and 5 to 8 more certified. The flag is still off by default.
 - **The native spatial kernel dives while it searches (#2892).** After branching it solves the
   child on the narrower side of the split next, as long as the gap is wide, instead of always the
   node with the lowest bound. It now finds points on models where it found none: `wastewater05m2`
@@ -52,6 +57,9 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **An integer power above 2147483647 no longer reaches the native spatial kernel (#2892).** The
+  kernel keeps the exponent in 32 bits: `x**1e19` in a constraint raised `OverflowError`, and
+  `x**(2**32 + 2)` was read as `x**2`. Such a model is solved on the Python route.
 - **The spatial kernel no longer panics on a node box with a bound past 1e20 (#2892).** It read
   the "no bound" marker on the other side as a real bound and saw a crossed box (`ex8_4_6`).
 - **Convex models with very long expressions reach the convex MINLP route (#2892).** The check

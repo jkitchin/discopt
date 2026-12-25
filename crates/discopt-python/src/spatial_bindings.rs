@@ -1291,7 +1291,11 @@ fn build_spec(
             1 => EnvTerm::Monomial {
                 i: ti[k] as usize,
                 s: tout[k] as usize,
-                p: tp[k] as i32,
+                // Refused, not truncated: `x^(2^32 + 2)` would become `x^2`, whose
+                // envelope rows are not valid for it.
+                p: i32::try_from(tp[k]).map_err(|_| {
+                    PyValueError::new_err(format!("term_p[{k}] = {} exceeds i32", tp[k]))
+                })?,
                 hold_big: uni.monomial_hold_big,
             },
             2 => EnvTerm::AffineSquare {

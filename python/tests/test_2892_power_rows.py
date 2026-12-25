@@ -61,3 +61,20 @@ def test_the_record_is_the_terms_own_four_rows():
     assert rel.atom_emit_rows
     for rows in rel.atom_emit_rows.values():
         assert not rows or list(rows) == list(range(rows[0], rows[0] + 4))
+
+
+@pytest.mark.parametrize("power", [2**31, 2**32 + 2, 1e19])
+@pytest.mark.parametrize("in_row", [True, False])
+def test_a_power_the_kernel_cannot_hold_is_declined(power, in_row):
+    """The kernel's exponent is an ``i32``: the row made ``x**1e19`` reach the spec,
+    where it overflowed, and ``x**(2**32 + 2)`` was cut to ``x**2``."""
+    m = dm.Model("huge")
+    x = m.continuous("x", lb=-1.0, ub=-0.5)
+    if in_row:
+        m.subject_to(x**power >= 0.5)
+        m.minimize(x)
+    else:
+        m.minimize(x**power)
+    reasons: list = []
+    assert build_spatial_kernel_spec(m, reasons=reasons) is None
+    assert any("32-bit exponent" in r for r in reasons), reasons
