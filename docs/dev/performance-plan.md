@@ -31596,3 +31596,23 @@ value of a third. No producer in the repository writes a third (the parser and t
 box put an infinite entry in a node LP, which ended in a panic in the exact Farkas check (ex8_1_6, mhw4d); such an envelope row is now empty.
 
 **Missing.** 42 of the new models end without a finite bound. The box is tightened once, not again when the search finds a better point.
+
+## 240. #2610: the Python builder of the spatial model rounds outward (2026-12-25)
+
+The Rust builder of the crate rounds every box it derives away from the value. Reading it against the Python builder that `Model.solve()` uses showed four places
+that did not: the box of a product of two intervals (`_interval_mul`), the column of a partial product, the coefficient of a product's log-space form, and the
+separable floor of a polynomial objective, whose expansion rounded each coefficient and called the result a minorant. Each error is one or two units in the last
+place, and no wrong certificate is known from it. The expansion is now exact and its doubles are chosen by the sign of the power on the box. The products are under
+the existing `DISCOPT_ENVELOPE_OUTWARD_ROUND` (`=0` is the old arithmetic).
+
+Section 5 panel, the 570 models of section 239 at 5 s, both arms at the same time:
+
+| | old | new |
+|---|---|---|
+| certified | 306 | 305 |
+| certificates against a reference optimum, wrong (both arms) | 0 of 549 | |
+| bounds past the best known value | 0 of 523 | 0 of 524 |
+| summed time on the 302 certified by both | 438 s | 432 s |
+| summed nodes on them | 27,123 | 27,699 |
+
+Of the open models 34 bounds are better and 25 worse. Seven certificates differ between the arms; at 15 s, twice, all seven are certified by both, so none is lost.

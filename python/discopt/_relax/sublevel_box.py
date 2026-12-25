@@ -65,9 +65,9 @@ def _tail(lo: float, hi: float, side: str, step: float) -> tuple[float, float, f
 def _separable_pass(model, lb: np.ndarray, ub: np.ndarray, cutoff: float, negate: bool) -> int:
     """Close open sides with the separable minorant; returns how many it closed."""
     from discopt._relax._directed import add_down
-    from discopt._relax.separable_poly_bound import _structure, _univariate_min
+    from discopt._relax.separable_poly_bound import _univariate_min, float_minorant
 
-    st = _structure(model, -1.0 if negate else 1.0)
+    st = float_minorant(model, -1.0 if negate else 1.0, lb, ub)
     if st is None:
         return 0
     const, uni = st

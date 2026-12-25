@@ -85,14 +85,17 @@ def _obj_floor_kw(model, sign: float, offset: float, lo, hi) -> dict:
     Built only when an original column of the kernel box is open: on a finite box
     the LP bound is the one that binds, and the structure walk distributes the
     whole objective, which a dense quadratic makes expensive."""
-    from discopt._relax.separable_poly_bound import _structure, separable_poly_bound_enabled
+    from discopt._relax.separable_poly_bound import (
+        float_minorant,
+        separable_poly_bound_enabled,
+    )
 
     if not separable_poly_bound_enabled():
         return {}
     # 1e20 is the LP layer's infinity sentinel, so it counts as open.
     if (np.abs(np.asarray(lo)) < 1e20).all() and (np.abs(np.asarray(hi)) < 1e20).all():
         return {}
-    st = _structure(model, sign)
+    st = float_minorant(model, sign, lo, hi)
     if st is None:
         return {}
     const, uni = st

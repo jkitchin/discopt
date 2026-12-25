@@ -81,6 +81,9 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **Boxes of products and the objective floor are rounded outward in the Python relaxation builder
+  (#2610).** They could be one or two units in the last place too tight. No wrong result is known from it.
+  On 570 models no certificate is lost.
 - **A time-limited MILP says what it did (#2903).** When `time_limit` ends before any engine runs,
   `algorithm_route` now names the phase and any pre-solve pass the clock cut, instead of being `None`.
   `root_bound` is reported from the search's own root when there is no time left for the separate

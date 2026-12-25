@@ -37,16 +37,17 @@ def _box(m):
     return np.maximum(lo, lb), np.minimum(hi, ub)
 
 
-def _differing_keys(a, b):
-    """Keys that differ. A box of ``b``, the Rust builder's, may be wider by rounding:
-    it rounds a partial product outward where the Python builder rounds to nearest."""
+def _differing_keys(a, b, exp=False):
+    """Keys that differ in any bit. ``exp``: a box of ``b``, the Rust builder's, may be
+    wider by a few ulps. It gives every library function the same margin, Python the one
+    ulp that numpy's ``exp`` was measured to need."""
     out = []
     for k in sorted(set(a) | set(b)):
         if k not in a or k not in b:
             out.append(k)
             continue
         x, y = np.asarray(a[k], dtype=float), np.asarray(b[k], dtype=float)
-        if k in ("global_lo", "global_hi") and x.shape == y.shape:
+        if exp and k in ("global_lo", "global_hi"):
             wider = y <= x if k == "global_lo" else y >= x
             if np.all(wider) and np.allclose(x, y, rtol=1e-14, atol=0):
                 continue
@@ -150,13 +151,15 @@ def test_equals_the_python_producer(name):
             assert np.all(inside >= -1e-12 * (1 + np.abs(py[side])))
             assert np.sum(inside > 1e-9) <= 1
             py[side] = rs[side].copy()
-    assert _differing_keys(py, rs) == []
+    # A power that is no integer goes through ``exp`` in these three.
+    exp = name in ("ex1226", "ex14_1_9", "st_e36")
+    assert _differing_keys(py, rs, exp) == []
     if name == "functions":
         assert set(rs["term_kind"]) == {1, 2, 3, 4, 5} and "norm_spec" in rs
         assert set(rs["uni_meta"][1::4]) == {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}
     # The comparison sees a change in the last bit of any one array, a box's inward.
     rs["global_hi"] = np.append(rs["global_hi"][:-1], np.nextafter(py["global_hi"][-1], -9e99))
-    assert _differing_keys(py, rs) == ["global_hi"]
+    assert _differing_keys(py, rs, exp) == ["global_hi"]
 
 
 def _power(p, t):
