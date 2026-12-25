@@ -6830,6 +6830,146 @@ fn take_root_start_basis(m: usize, n: usize) -> Option<Basis> {
     Some(b)
 }
 
+/// The root of the outermost search of a solve that [`with_root_basis`] watches. A status is
+/// the code of a [`Basis`].
+#[derive(Default)]
+struct WatchedRoot {
+    /// Where the root starts, over the columns of the input, or of the presolved problem
+    /// once `place` is known.
+    start: Option<Vec<i8>>,
+    /// The input column of each column of the presolved problem, and whether it was
+    /// turned round.
+    place: Option<Vec<Option<(usize, bool)>>>,
+    /// The basis of the first root LP, over the input; -1 for a column presolve removed.
+    found: Option<Vec<i8>>,
+    used: bool,
+}
+
+thread_local! {
+    static WATCHED_ROOT: std::cell::RefCell<Option<WatchedRoot>> = const { std::cell::RefCell::new(None) };
+}
+
+/// What [`with_root_basis`] saw.
+pub struct RootBasisReport {
+    /// The status of each input column in the first root LP's basis, -1 where presolve had
+    /// removed the column. `None` if no root LP was solved.
+    pub found: Option<Vec<i8>>,
+    /// Whether the root started from the basis it was given.
+    pub used: bool,
+}
+
+fn turned(status: i8, flip: bool) -> i8 {
+    match (status, flip) {
+        (AT_LOWER, true) => AT_UPPER,
+        (AT_UPPER, true) => AT_LOWER,
+        _ => status,
+    }
+}
+
+/// Run `solve`, one MILP solve on this thread, with the first root LP started from `start`,
+/// a status for each input column, slacks included (#2610). It need not be a basis: it is
+/// mapped through presolve and completed with slacks, and dropped where that fails. As
+/// for any warm start, only the path of the LP depends on it.
+pub fn with_root_basis<T>(
+    start: Option<Vec<i8>>,
+    solve: impl FnOnce() -> T,
+) -> (T, RootBasisReport) {
+    struct Restore(Option<WatchedRoot>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WATCHED_ROOT.with(|c| *c.borrow_mut() = self.0.take());
+        }
+    }
+    let watched = WatchedRoot {
+        start,
+        ..WatchedRoot::default()
+    };
+    let _restore = Restore(WATCHED_ROOT.with(|c| c.borrow_mut().replace(watched)));
+    let out = solve();
+    let seen = WATCHED_ROOT.with(|c| c.borrow_mut().take());
+    let seen = seen.unwrap_or_default();
+    let report = RootBasisReport {
+        found: seen.found,
+        used: seen.used,
+    };
+    (out, report)
+}
+
+/// Whether a search entered at `depth` is the one [`with_root_basis`] watches.
+fn is_watched_root(depth: u32) -> bool {
+    depth == 0
+        && !in_sub_mip()
+        && RESTART_NEST.with(|d| d.get()) == 0
+        && !SETTLING.with(|f| f.get())
+        && WATCHED_ROOT.with(|c| c.borrow().is_some())
+}
+
+/// Note the columns of the presolved problem, and move the start to them.
+fn place_watched_root(n: usize, place: Vec<Option<(usize, bool)>>) {
+    WATCHED_ROOT.with(|c| {
+        let mut c = c.borrow_mut();
+        let Some(w) = c.as_mut().filter(|w| w.place.is_none()) else {
+            return;
+        };
+        w.start = w.start.take().filter(|s| s.len() == n).map(|s| {
+            (place.iter())
+                .map(|p| p.map_or(BASIC, |(j, flip)| turned(s[j], flip)))
+                .collect()
+        });
+        w.place = Some(place);
+    });
+}
+
+/// The start of the watched root, completed for its LP.
+fn watched_root_start(
+    csc: &SparseCols,
+    m: usize,
+    n: usize,
+    ns: usize,
+    l: &[f64],
+    u: &[f64],
+) -> Option<Basis> {
+    let start = WATCHED_ROOT.with(|c| c.borrow_mut().as_mut()?.start.take())?;
+    if start.len() != n {
+        return None;
+    }
+    let mut row_slack = vec![None; m];
+    for j in ns..n {
+        if let ([i], [_]) = csc.col(j) {
+            row_slack[*i] = Some(j);
+        }
+    }
+    let known = |q: usize| Some(start[q]);
+    let basis = complete_transferred_basis(csc, m, n, l, u, &known, &|_| false, &row_slack)?;
+    WATCHED_ROOT.with(|c| c.borrow_mut().iter_mut().for_each(|w| w.used = true));
+    Some(basis)
+}
+
+/// Keep the basis of the watched root's first LP, over the `n` columns of the input.
+fn note_watched_root(basis: &Basis, n: usize) {
+    WATCHED_ROOT.with(|c| {
+        let mut c = c.borrow_mut();
+        let Some(w) = c.as_mut().filter(|w| w.found.is_none()) else {
+            return;
+        };
+        let status = &basis.col_status;
+        w.found = match &w.place {
+            None if status.len() == n => Some(status.clone()),
+            Some(place) if status.len() == place.len() => {
+                let most = place.iter().flatten().map(|p| p.0 + 1).max().unwrap_or(0);
+                let mut found = vec![-1; most];
+                for (p, &s) in place.iter().zip(status) {
+                    if let Some((j, flip)) = *p {
+                        found[j] = turned(s, flip);
+                    }
+                }
+                Some(found)
+            }
+            _ => None,
+        };
+    });
+}
+
 /// HiGHS's `basisTransfer` followed by `accommodateAlienBasis`, into the layout
 /// `solve_presolved` rebuilds: column `q` of the reduced problem had status
 /// `src_status(q)` in the hint (`None`: a column the hint does not know, made basic),
@@ -9445,6 +9585,12 @@ fn solve_presolved(
                 None => crate::profile::incr(crate::profile::Ctr::SubMipBasisTransferRefused),
             }
         }
+    }
+    if is_watched_root(MILP_DEPTH.with(|d| d.get())) {
+        let columns = (0..k).map(|q| Some((p.keep_cols[q], p.col_scale[q] < 0.0)));
+        let slacks = slack_src.iter().zip(&slack_t);
+        let slacks = slacks.map(|(j, &t)| j.map(|j| (j, t < 0.0)));
+        place_watched_root(n, columns.chain(slacks).collect());
     }
     // #2720: a claim-mode reduced search stops once it cannot prove infeasibility.
     let arm = claim_undecided_fallback_enabled() && opts.presolve_infeasible_claim && !in_sub_mip();
@@ -12648,6 +12794,10 @@ fn solve_milp_node_search(
     // A heuristic sub-MIP's root starts from its caller's dive basis
     // ([`submip_basis_transfer_enabled`]).
     let mut root_basis: Option<(Basis, usize)> = take_root_start_basis(m_w, n_w).map(|b| (b, n_w));
+    let watched_root = is_watched_root(milp_depth);
+    if watched_root {
+        root_basis = watched_root_start(&csc_w, m_w, n_w, ns, &l_w, &u_w).map(|b| (b, n_w));
+    }
     // Snapshot of the matrix as it stood before any root cut, kept so the cut
     // cleanup after the loop can rebuild from it with a subset of the cuts. Only
     // taken when more than one round can run: with `cut_rounds == 1` every cut is
@@ -13176,6 +13326,9 @@ fn solve_milp_node_search(
                     } else {
                         crate::profile::incr(crate::profile::Ctr::RootRoundBoundAbstain);
                     }
+                }
+                if watched_root {
+                    note_watched_root(&root.basis, n_w);
                 }
                 // `DISCOPT_MILP_ROOT_GAP_EXIT`: HiGHS ends root separation once the gap is
                 // within tolerance (`checkLimits()` at the head of every round,

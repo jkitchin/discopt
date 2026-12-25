@@ -25,6 +25,7 @@ use crate::bnb::dual_proof::{proof_with_global_lp, DualProofPool, PoolInsert, Pr
 use crate::bnb::kernel_mip_cuts::separate_mip_cuts;
 use crate::bnb::mccormick_patch as mc;
 use crate::bnb::minor_cuts::{collect_minor_blocks, separate_minors, MinorBlock};
+use crate::bnb::search_memory::Record;
 use crate::bnb::spatial_kernel::{
     assemble_node_lp_with_cuts, farkas_robust_all_nodes_enabled, solve_spatial_node_tol,
     solve_spatial_node_with_cuts, AssembledLp, EnvTerm, FixedRow, SpatialKernelSpec,
@@ -81,6 +82,8 @@ struct QNode {
     /// this node's box; only those [`NodeCuts`] marks global hold on the spec's
     /// global box (#2686).
     cuts: NodeCuts,
+    /// Its place in the [`Record`], 0 without one.
+    side: u32,
 }
 
 /// #2686: a node's cut block, in LP row order, with each cut's scope. Every cut is
@@ -1350,9 +1353,24 @@ pub fn solve_spatial_tree_watched(
     value_fn: Option<&mut IncumbentValueFn<'_>>,
     watch: Option<&mut WatchFn<'_>>,
 ) -> SpatialTreeResult {
+    solve_spatial_tree_recorded(spec, config, opts, hook, value_fn, watch, None)
+}
+
+/// [`solve_spatial_tree_watched`] that writes its splits and leaves to `record` (#2610). If
+/// that holds the leaves of an earlier search, the root is solved again, for its cuts and
+/// its basis, and then these leaves are open in place of its two children.
+pub(crate) fn solve_spatial_tree_recorded(
+    spec: &SpatialKernelSpec,
+    config: &SpatialTreeConfig,
+    opts: &SimplexOptions,
+    hook: Option<&mut PrimalHook<'_>>,
+    value_fn: Option<&mut IncumbentValueFn<'_>>,
+    watch: Option<&mut WatchFn<'_>>,
+    record: Option<&mut Record>,
+) -> SpatialTreeResult {
     let mut floor = FloorState::new(None, 0.0);
     solve_tree(
-        spec, config, opts, hook, value_fn, None, None, None, &mut floor, watch,
+        spec, config, opts, hook, value_fn, None, None, None, &mut floor, watch, record,
     )
 }
 
@@ -1425,7 +1443,7 @@ pub fn solve_spatial_tree_floored(
 ) -> (SpatialTreeResult, f64, usize) {
     let mut st = FloorState::new(floor_hook, first_after_s);
     let mut res = solve_tree(
-        spec, config, opts, hook, value_fn, observer, lns_hook, box_proof, &mut st, None,
+        spec, config, opts, hook, value_fn, observer, lns_hook, box_proof, &mut st, None, None,
     );
     // Nothing better than both the floor and the incumbent exists.
     res.bound = res
@@ -1472,6 +1490,7 @@ fn solve_tree(
     mut box_proof: Option<&mut BoxProofFn<'_>>,
     fl: &mut FloorState<'_, '_>,
     mut watch: Option<&mut WatchFn<'_>>,
+    mut record: Option<&mut Record>,
 ) -> SpatialTreeResult {
     let mut n_lns_hook_calls = 0usize;
     let mut n_lns_hook_improvements = 0usize;
@@ -1544,7 +1563,7 @@ fn solve_tree(
     // whose bound climbs only slowly.
     let mut heap: BinaryHeap<QNode> = BinaryHeap::new();
     heap.push(QNode {
-        pb: f64::NEG_INFINITY,
+        pb: record.as_ref().map_or(f64::NEG_INFINITY, |r| r.known()),
         base: Rc::new(NodeBox {
             lo: spec.global_lo.clone(),
             hi: spec.global_hi.clone(),
@@ -1555,6 +1574,7 @@ fn solve_tree(
         basis: None,
         parent: None,
         cuts: NodeCuts::default(),
+        side: 0,
     });
     // #1913: per-column pseudocosts, `[down, up]` sums of per-unit bound gains and
     // their observation counts. Read only under `config.pseudocost_branching`.
@@ -1633,8 +1653,26 @@ fn solve_tree(
         basis: frontier_basis,
         parent: parent_id,
         cuts: inherited_cuts,
+        side,
     }) = plunge_next.take().or_else(|| heap.pop())
     {
+        // The node ends here with this bound (#2610).
+        macro_rules! ends {
+            ($bound:expr) => {
+                if let Some(r) = record.as_deref_mut() {
+                    r.leaf(side, $bound, incumbent);
+                }
+            };
+        }
+        // The search ends here and leaves this node and the others open.
+        macro_rules! stops {
+            () => {
+                ends!(parent_bound);
+                if let Some(r) = record.as_deref_mut() {
+                    heap.iter().for_each(|q| r.leaf(q.side, q.pb, incumbent));
+                }
+            };
+        }
         if crate::clock::over(deadline) && !extension_taken && incumbent.is_some() {
             // #917: reclaim the caller's withheld #844 reserve, once, and only while
             // this search already holds an incumbent — the one state in which that
@@ -1697,6 +1735,7 @@ fn solve_tree(
             // remains an honest certificate even though the gap is still open.
             let frontier = heap.iter().map(|n| n.pb).fold(f64::INFINITY, f64::min);
             let gb = global_lb_closed.min(frontier).min(parent_bound);
+            stops!();
             return SpatialTreeResult {
                 status: TreeStatus::TimeLimit,
                 incumbent,
@@ -1772,6 +1811,7 @@ fn solve_tree(
         if let Some(inc) = incumbent {
             if gap_closed(parent_bound.max(fl.floor), inc, config) {
                 global_lb_closed = global_lb_closed.min(parent_bound);
+                ends!(parent_bound);
                 continue;
             }
         }
@@ -1786,6 +1826,7 @@ fn solve_tree(
             // min defensively.
             let frontier = heap.iter().map(|n| n.pb).fold(f64::INFINITY, f64::min);
             let gb = global_lb_closed.min(frontier).min(parent_bound);
+            stops!();
             return SpatialTreeResult {
                 status: TreeStatus::NodeLimit,
                 incumbent,
@@ -1897,6 +1938,7 @@ fn solve_tree(
         if !live {
             let contrib = incumbent.unwrap_or(f64::INFINITY).max(parent_bound);
             global_lb_closed = global_lb_closed.min(contrib);
+            ends!(contrib);
             if node_count == 1 {
                 root_bound = contrib;
                 root_time_s = t_tree_start.elapsed().as_secs_f64();
@@ -2182,6 +2224,7 @@ fn solve_tree(
                     root_time_s = t_tree_start.elapsed().as_secs_f64();
                     root_status = "infeasible";
                 }
+                ends!(f64::INFINITY);
                 continue;
             }
             // #927: every OTHER non-Optimal status (`Numerical`, `IterLimit`,
@@ -2215,6 +2258,7 @@ fn solve_tree(
                 if gap_closed(parent_bound.max(fl.floor), inc, config) {
                     n_obj_floor_prunes += usize::from(obj_floor == parent_bound);
                     global_lb_closed = global_lb_closed.min(parent_bound);
+                    ends!(parent_bound);
                     if node_count == 1 {
                         root_bound = parent_bound;
                         root_time_s = t_tree_start.elapsed().as_secs_f64();
@@ -2237,6 +2281,7 @@ fn solve_tree(
                             root_time_s = t_tree_start.elapsed().as_secs_f64();
                             root_status = "infeasible";
                         }
+                        ends!(f64::INFINITY);
                         continue;
                     }
                 }
@@ -2245,6 +2290,21 @@ fn solve_tree(
                 root_bound = parent_bound;
                 root_time_s = t_tree_start.elapsed().as_secs_f64();
                 root_status = "undecided";
+            }
+            let before = record.as_deref_mut().map(Record::take_waiting);
+            if let Some(leaves) = before.filter(|l| !l.is_empty()) {
+                let r = record.as_deref_mut().expect("it held the leaves");
+                push_leaves(
+                    &mut heap,
+                    r,
+                    leaves,
+                    (&lo, &hi),
+                    parent_bound,
+                    incumbent,
+                    frontier_basis.clone(),
+                    inherited_cuts.clone(),
+                );
+                continue;
             }
             let split = widest_original_col(spec, &lo, &hi, &root_w, config.min_box_width);
             match split {
@@ -2273,10 +2333,12 @@ fn solve_tree(
                         inherited_cuts.clone(),
                         false,
                         None,
+                        record.as_deref_mut().map(|r| (r, side, incumbent)),
                     );
                 }
                 None => {
                     global_lb_closed = global_lb_closed.min(parent_bound);
+                    ends!(parent_bound);
                     closed_unproven = true;
                 }
             }
@@ -2327,6 +2389,7 @@ fn solve_tree(
             if gap_closed(bound.max(fl.floor), inc, config) {
                 n_obj_floor_prunes += usize::from(obj_floor == bound && node.bound < bound);
                 global_lb_closed = global_lb_closed.min(bound);
+                ends!(bound);
                 continue;
             }
         }
@@ -2346,6 +2409,7 @@ fn solve_tree(
             // the node's own safe LP bound as its region bound (never above +inf).
             if !order_crossed_box(&mut lo, &mut hi) {
                 global_lb_closed = global_lb_closed.min(node.bound.max(parent_bound));
+                ends!(node.bound.max(parent_bound));
                 continue;
             }
         }
@@ -2768,8 +2832,31 @@ fn solve_tree(
         if let Some(inc_now) = incumbent {
             if gap_closed(bound.max(fl.floor), inc_now, config) {
                 global_lb_closed = global_lb_closed.min(bound);
+                ends!(bound);
                 continue;
             }
+        }
+        // #2610: the leaves of the search before stand in for the root's children, with
+        // the root's cuts and basis, as those would have them.
+        let before = record.as_deref_mut().map(Record::take_waiting);
+        if let Some(leaves) = before.filter(|l| !l.is_empty()) {
+            let (cuts, basis) = binding_cuts(
+                spec.n_cols,
+                &node_cuts,
+                node.basis,
+                config.warm_start_children,
+            );
+            push_leaves(
+                &mut heap,
+                record.as_deref_mut().expect("it held the leaves"),
+                leaves,
+                (&lo, &hi),
+                bound,
+                incumbent,
+                basis.map(|b| Rc::new(FrontierBasis::pack(&b))),
+                cuts,
+            );
+            continue;
         }
         // fall through to branching (branch_col may be None: all terms tight — the
         // widest-column fallback below picks the split).
@@ -2841,6 +2928,7 @@ fn solve_tree(
             // No branchable column: close with the honest rigorous bound. The region
             // is NOT shown empty (its LP was feasible), only too narrow to split.
             global_lb_closed = global_lb_closed.min(bound);
+            ends!(bound);
             closed_unproven = true;
             continue;
         };
@@ -2882,6 +2970,7 @@ fn solve_tree(
                 );
                 (&mut plunge_next, up)
             }),
+            record.as_deref_mut().map(|r| (r, side, incumbent)),
         );
     }
 
@@ -3176,6 +3265,7 @@ fn push_children(
     cuts: NodeCuts,
     record_spatial: bool,
     plunge: Option<(&mut Option<QNode>, bool)>,
+    record: Option<(&mut Record, u32, Option<f64>)>,
 ) {
     // #2892: the child on the plunge's side goes to its slot, the other to the heap.
     let (mut slot, slot_up) = match plunge {
@@ -3194,9 +3284,29 @@ fn push_children(
         lo: lo.to_vec(),
         hi: hi.to_vec(),
     });
+    let (down, up) = match is_int {
+        true => {
+            let f = (split_at - 0.5).floor();
+            (f, f + 1.0)
+        }
+        false => (split_at, split_at),
+    };
+    let sides = record.map_or((0, 0), |(r, side, incumbent)| {
+        let sides = r.split(side, split_col, down, up);
+        // A side that is not searched was cut off, perhaps with the incumbent.
+        if let (true, Some(v)) = (is_int, incumbent) {
+            if down < lo[split_col] - 1e-12 {
+                r.leaf(sides.0, v, incumbent);
+            }
+            if hi[split_col] < up - 1e-12 {
+                r.leaf(sides.1, v, incumbent);
+            }
+        }
+        sides
+    });
     if is_int {
         // integer: child1 x<=floor, child2 x>=ceil
-        let f = (split_at - 0.5).floor();
+        let f = down;
         if f >= lo[split_col] - 1e-12 {
             push(
                 false,
@@ -3209,6 +3319,7 @@ fn push_children(
                     basis: basis.clone(),
                     parent,
                     cuts: cuts.clone(),
+                    side: sides.0,
                 },
             );
         }
@@ -3224,6 +3335,7 @@ fn push_children(
                     basis: basis.clone(),
                     parent,
                     cuts: cuts.clone(),
+                    side: sides.1,
                 },
             );
         }
@@ -3248,6 +3360,7 @@ fn push_children(
                 basis: basis.clone(),
                 parent,
                 cuts: cuts.clone(),
+                side: sides.0,
             },
         );
         push(
@@ -3261,8 +3374,45 @@ fn push_children(
                 basis: basis.clone(),
                 parent,
                 cuts: cuts.clone(),
+                side: sides.1,
             },
         );
+    }
+}
+
+/// Open the leaves of an earlier search (#2610) inside the root's box `lo..hi`, whose
+/// bound is `pb`, with its cuts and basis.
+#[allow(clippy::too_many_arguments)]
+fn push_leaves(
+    heap: &mut BinaryHeap<QNode>,
+    record: &mut Record,
+    leaves: Vec<(u32, f64)>,
+    (lo, hi): (&[f64], &[f64]),
+    pb: f64,
+    incumbent: Option<f64>,
+    basis: Option<Rc<FrontierBasis>>,
+    cuts: NodeCuts,
+) {
+    for (side, bound) in leaves {
+        let (mut lo, mut hi) = (lo.to_vec(), hi.to_vec());
+        if !record.cut(side, &mut lo, &mut hi) {
+            // The root's box may leave this out only because of the incumbent.
+            if let Some(v) = incumbent {
+                record.leaf(side, v, incumbent);
+            }
+            continue;
+        }
+        heap.push(QNode {
+            pb: bound.max(pb),
+            base: Rc::new(NodeBox { lo, hi }),
+            fix: None,
+            br: None,
+            sbr: None,
+            basis: basis.clone(),
+            parent: Some(1),
+            cuts: cuts.clone(),
+            side,
+        });
     }
 }
 
@@ -4861,6 +5011,7 @@ mod tests {
             cuts.clone(),
             false,
             None,
+            None,
         );
         assert_eq!(heap.len(), 2);
         assert!(heap
@@ -4890,6 +5041,7 @@ mod tests {
             cuts.clone(),
             false,
             None,
+            None,
         );
         let boxes = drain_boxes(&mut heap);
         assert_eq!(
@@ -4903,7 +5055,7 @@ mod tests {
         // An empty integer side is still not pushed: x in [0, 4], split at 4.5
         // gives x <= 4 (kept) and x >= 5 (empty, dropped).
         push_children(
-            &mut heap, &lo, &hi, 0, 4.5, 0.0, true, None, None, None, cuts, false, None,
+            &mut heap, &lo, &hi, 0, 4.5, 0.0, true, None, None, None, cuts, false, None, None,
         );
         assert_eq!(heap.len(), 1);
         let q = heap.pop().unwrap();
@@ -5717,6 +5869,7 @@ mod tests {
                         None,
                         NodeCuts::default(),
                         true,
+                        None,
                         None,
                     );
                     let boxes = drain_boxes(&mut heap);

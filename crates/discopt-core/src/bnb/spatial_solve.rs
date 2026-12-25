@@ -22,13 +22,14 @@ use crate::bnb::point_check::{declared_bounds, operands, CheckedPoint, PointChec
 use crate::bnb::pump::pump;
 use crate::bnb::root_cuts;
 use crate::bnb::root_tighten::{root_tighten_enabled, tighten_root};
+use crate::bnb::search_memory::{KeptTree, Record, SearchMemory, Shape};
 use crate::bnb::spatial_build::{
     build_spatial_spec, domain_box, var_leaf, BuildRefusal, RefusalKind,
 };
 use crate::bnb::spatial_kernel::{attach_form_row_ranges, SpatialKernelSpec};
 use crate::bnb::spatial_tree::{
-    solve_spatial_tree_watched, IncumbentPrice, PrimalHook, SpatialTreeConfig, TreeProgress,
-    TreeStatus, WatchFn,
+    solve_spatial_tree_recorded, solve_spatial_tree_watched, IncumbentPrice, PrimalHook,
+    SpatialTreeConfig, TreeProgress, TreeStatus, WatchFn,
 };
 use crate::expr::{ConstraintSense, ExprId, ModelRepr, ObjectiveSense, VarType};
 use crate::lp::simplex::dual::{kernel_dse_exact_start, kernel_perturb_first_default};
@@ -226,6 +227,9 @@ pub struct SolveOptions {
     pub trial: bool,
     /// Methods that are off by default.
     pub extra: Extra,
+    /// What the last solve left for this one, and where this one leaves its own. `None`
+    /// keeps nothing.
+    pub memory: Option<SearchMemory>,
 }
 
 /// Methods that change the search of a nonlinear model for better or worse (#2610). What is
@@ -297,6 +301,7 @@ impl Default for SolveOptions {
             local_options: Vec::new(),
             trial: false,
             extra: Extra::default(),
+            memory: None,
         }
     }
 }
@@ -365,6 +370,8 @@ pub enum SolveMethod {
     Decomposition,
     /// MILPs over ever finer pieces of the nonlinear terms (the `discopt-solver` crate).
     Pieces,
+    /// None: what an earlier solve proved still holds (the `discopt-solver` crate).
+    Kept,
 }
 
 impl SolveMethod {
@@ -380,6 +387,7 @@ impl SolveMethod {
             SolveMethod::Surrogate => "surrogate",
             SolveMethod::Decomposition => "decomposition",
             SolveMethod::Pieces => "pieces",
+            SolveMethod::Kept => "kept",
         }
     }
 }
@@ -1448,8 +1456,24 @@ pub fn solve_spatial_with(
         let detail = "the start has not one value per variable".into();
         return Err(refusal(RefusalKind::BadBox, detail));
     }
+    let sign = match model.objective_sense {
+        ObjectiveSense::Minimize => 1.0,
+        ObjectiveSense::Maximize => -1.0,
+    };
     // A complete start the model accepts. NaN never passes the check.
-    let given = start.and_then(|s| check.check(s).ok());
+    let mut given = start.and_then(|s| check.check(s).ok());
+    let shape = (opts.memory.as_ref()).and_then(|m| Some((m, Shape::of(model)?)));
+    let before = shape.as_ref().and_then(|(m, shape)| m.tree(shape));
+    let last = (before.as_ref())
+        .and_then(|(tree, column)| tree.point(column, model.n_vars))
+        .and_then(|x| check.check(&x).ok());
+    let goes_on = last.is_some();
+    if let Some(p) = last {
+        let better = |g: &CheckedPoint| sign * p.objective < sign * g.objective;
+        if given.as_ref().is_none_or(better) {
+            given = Some(p);
+        }
+    }
     let Some((lo, hi)) = root_box(model, deadline) else {
         // A point that passes inside its tolerances leaves "infeasible" unproved.
         return Ok(Solution {
@@ -1471,7 +1495,7 @@ pub fn solve_spatial_with(
         });
     };
     let mut build = build_spatial_spec(model, &lo, &hi, deadline)?;
-    let (sign, offset) = (build.sense_sign, build.offset);
+    let offset = build.offset;
     attach_form_row_ranges(&mut build.spec);
     let lp = lp_options();
 
@@ -1496,7 +1520,8 @@ pub fn solve_spatial_with(
     };
     let mut search =
         local.map(|solver| LocalSearch::new(model, solver, (lo.clone(), hi.clone()), deadline));
-    if let Some(s) = search.as_mut() {
+    // The search before has looked where this would.
+    if let Some(s) = search.as_mut().filter(|_| !goes_on) {
         let found = s.open(start.filter(|_| !accepted), &mut points.borrow_mut());
         incumbent = found.map_or(incumbent, |v| Some(incumbent.map_or(v, |h| h.min(v))));
     }
@@ -1551,13 +1576,21 @@ pub fn solve_spatial_with(
         ));
         stopped.get()
     };
-    let r = solve_spatial_tree_watched(
+    let mut record = shape.as_ref().map(|(memory, _)| {
+        let old = before.and_then(|(tree, column)| tree.record(&build.spec, &column, offset));
+        if old.is_some() {
+            memory.tree_used();
+        }
+        old.unwrap_or_else(Record::new)
+    });
+    let r = solve_spatial_tree_recorded(
         &build.spec,
         &config,
         &lp,
         hook.as_mut().map(|h| h as &mut PrimalHook),
         Some(&mut price),
         watched.then_some(&mut watch as &mut WatchFn),
+        record.as_mut(),
     );
     let (local_calls, local_improvements, local_iterations) = search.map_or((0, 0, 0), |s| {
         (s.calls, s.improvements, s.solver.iterations())
@@ -1567,6 +1600,16 @@ pub fn solve_spatial_with(
         count: solutions,
         ..
     } = points.into_inner();
+
+    if let (Some((memory, shape)), Some(record)) = (shape, &record) {
+        // The least value that anything was cut off with.
+        let value = best.as_ref().map(|p| sign * p.objective - offset);
+        let value = [value, incumbent, r.incumbent].into_iter().flatten();
+        let x = best.as_ref().map(|p| p.x.clone());
+        let value = value.reduce(f64::min);
+        let tree = KeptTree::of(shape, &build.spec, record, value, offset, x);
+        memory.keep(tree);
+    }
 
     let status = match r.status {
         TreeStatus::Optimal => SolveStatus::Optimal,

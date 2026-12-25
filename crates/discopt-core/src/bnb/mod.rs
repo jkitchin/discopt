@@ -34,6 +34,7 @@ mod pump;
 pub mod relu_ideal;
 pub mod root_cuts;
 pub mod root_tighten;
+pub mod search_memory;
 pub mod spatial_build;
 pub mod spatial_kernel;
 pub mod spatial_propagate;
