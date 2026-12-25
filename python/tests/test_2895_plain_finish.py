@@ -149,6 +149,27 @@ def test_the_rounds_use_the_engines_thread_setting(monkeypatch):
 
 
 @pytest.mark.smoke
+@pytest.mark.parametrize("change, stops", [(None, True), ("bound", False), ("point", False)])
+def test_rounds_that_repeat_one_assignment_stop(monkeypatch, change, stops):
+    """Every round offers a new row (``separate`` says so) and yet nothing moves."""
+    route = _Route()
+    route.separate = lambda x: True
+    n = oa._PLAIN_FINISH_REPEATS + 3
+    fake = _Milp(
+        {
+            "status": SolveStatus.OPTIMAL,
+            "x": np.array([3.0, 3.0 - (k % 2 if change == "point" else 0)]),
+            "bound": -10.0 + (0.1 * k if change == "bound" else 0.0),
+        }
+        for k in range(n)
+    )
+    monkeypatch.setattr(milp_simplex, "solve_milp", fake)
+    _res, stats = route.run(checkin=lambda b, nodes: len(fake.calls) >= n)
+    assert (stats["exit"] == "repeated_assignment") is stops
+    assert stats["rounds"] == (1 + oa._PLAIN_FINISH_REPEATS if stops else n)
+
+
+@pytest.mark.smoke
 def test_pool_points_are_tried_until_one_improves_then_only_linearized(monkeypatch):
     route = _Route()
     seen: list[tuple[str, tuple]] = []
@@ -360,7 +381,9 @@ def test_rounds_leave_an_assignment_their_tangents_cannot_exclude():
     """Every round found ``v = (4, 4)`` again, with a new tangent the MILP's tolerance
     swallowed, until the clock ran out with no point."""
     res, finish = _solve(_eps_model())
-    assert finish["exit"] == "repeated_assignment" and finish["resumed_tree"]
+    # Which of the two dead ends it meets depends on how the engine rounds that row.
+    assert finish["exit"].startswith(("repeated_assignment", "no_new_row"))
+    assert finish["resumed_tree"]
     assert finish["rounds"] <= 1 + oa._PLAIN_FINISH_REPEATS
     assert res.gap_certified
     assert res.objective == pytest.approx(-7.0 - (7.0 - 8e-6) / 30000.0, abs=1e-5)
