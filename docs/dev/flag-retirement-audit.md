@@ -178,7 +178,9 @@ in the audit.
 
 **Terminology (PR #2196 review).** A "dual loss" (`d2_flag_panel.py`) is an instance neither arm certified whose ON median final gap at the time limit is worse than OFF's by more than OFF's own run-to-run spread: a performance measure. Bound validity is bar 1 (no bound past the oracle), checked separately.
 
-<!-- live-solver-math-gates: 92 -->
+<!-- live-solver-math-gates: 93 -->
+
+_92 -> 93 (2026-12-25, #2610): `DISCOPT_CONVEX_CRATE` added default OFF; its panel is owed (its row, at the end)._
 
 _91 -> 92 (2026-12-25): `DISCOPT_LAGRANGIAN_CONVEX` added default OFF; its panel ran and graduation awaits the owner's sign-off (its row, at the end)._
 

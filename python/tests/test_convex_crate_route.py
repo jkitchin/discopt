@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+import re
 from pathlib import Path
 
 import discopt.modeling as dm
@@ -21,6 +22,11 @@ DATA = Path(__file__).parent / "data" / "minlplib_nl"
 needs_crate = pytest.mark.skipif(
     not hasattr(_rust, "solve_if_convex_py"), reason="built without the solver feature"
 )
+
+
+def route_of(result) -> str:
+    """The route of a solve, without the note of the presolve-apply route (default ON)."""
+    return re.sub(r"^\[presolve-apply [^\]]*\] ", "", result.algorithm_route or "")
 
 
 @pytest.fixture(autouse=True)
@@ -73,7 +79,7 @@ def test_a_convex_model_is_solved_by_the_crate(crate, sense):
     r = m.solve(time_limit=30)
     sign = 1.0 if sense == "min" else -1.0
     assert len(crate) == 1 and crate[0][0] == "optimal"
-    assert r.algorithm_route.startswith("rust-convex")
+    assert route_of(r).startswith("rust-convex")
     assert r.status == "optimal" and r.gap_certified
     assert r.objective == pytest.approx(sign * 1.25, abs=1e-5)
     assert sign * r.bound <= sign * r.objective + 1e-9
@@ -99,8 +105,8 @@ def test_the_flag_changes_the_route_and_not_the_answer(crate, monkeypatch, name,
         assert found[arm].gap_certified
         assert found[arm].objective == pytest.approx(optimum, rel=2e-4)
     assert len(crate) == 1, "the other arm asked the crate"
-    assert found["1"].algorithm_route.startswith("rust-convex")
-    assert not found["0"].algorithm_route.startswith("rust")
+    assert route_of(found["1"]).startswith("rust-convex")
+    assert not route_of(found["0"]).startswith("rust")
 
 
 def test_a_nonconvex_model_is_unchanged(crate, monkeypatch):
@@ -124,7 +130,7 @@ def test_an_extension_without_the_crate_runs_the_other_routes(crate, monkeypatch
     with caplog.at_level(logging.WARNING, logger="discopt"):
         r = _model().solve(time_limit=30)
     assert crate == [None]
-    assert r.gap_certified and not r.algorithm_route.startswith("rust")
+    assert r.gap_certified and not route_of(r).startswith("rust")
     assert r.objective == pytest.approx(1.25, abs=1e-5)
     assert not caplog.records
 
@@ -212,7 +218,7 @@ def test_a_setting_of_the_other_routes_names_them(monkeypatch, key):
 def test_such_a_solve_does_not_ask_the_crate(crate, options):
     r = _model().solve(time_limit=30, **options)
     assert crate == []
-    assert not (r.algorithm_route or "").startswith("rust")
+    assert not route_of(r).startswith("rust")
     assert r.objective == pytest.approx(1.25, abs=1e-4)
 
 
@@ -277,7 +283,7 @@ def test_an_open_result_goes_on_with_its_point_and_bound(crate, monkeypatch):
     _faked(monkeypatch, status="unresolved", bound=1.0)
     r = _model().solve(time_limit=30)
     assert len(crate) == 1 and crate[0][0] != "optimal"
-    assert r.gap_certified and not r.algorithm_route.startswith("rust-convex")
+    assert r.gap_certified and not route_of(r).startswith("rust-convex")
     assert r.objective == pytest.approx(1.25, abs=1e-5)
 
 
@@ -291,7 +297,7 @@ def test_an_open_result_goes_on_with_its_point_and_bound(crate, monkeypatch):
 def test_a_wrong_answer_of_the_crate_is_not_published(monkeypatch, changes):
     _faked(monkeypatch, **changes)
     r = _model().solve(time_limit=30)
-    assert r.gap_certified and r.algorithm_route and not r.algorithm_route.startswith("rust-")
+    assert r.gap_certified and r.algorithm_route and not route_of(r).startswith("rust-")
     assert r.objective == pytest.approx(1.25, abs=1e-5)
     assert r.bound == pytest.approx(1.25, abs=2e-4)
 

@@ -362,6 +362,8 @@ def try_solve(
     ):
         setattr(out, by_index, None)
     out.wall_time = time.perf_counter() - t0
+    # The reduction and the way back are Python's: the two parts still make up the wall.
+    out.python_time = max(0.0, out.wall_time - out.rust_time)
     out.solver_stats = stats
     out.algorithm_route = route
     out._model = model
@@ -529,13 +531,15 @@ def _single_point(
         seg = flat[off : off + size]
         x[v.name] = seg.reshape(tuple(v.shape)) if v.shape else np.asarray(seg[0])
         off += size
+    wall = time.perf_counter() - t0
     out = SolveResult(
         status="optimal",
         objective=obj,
         bound=obj,
         gap=0.0,
         x=x,
-        wall_time=time.perf_counter() - t0,
+        wall_time=wall,
+        python_time=wall,
         node_count=0,
         solver_stats={
             "presolve_apply/columns_before": float(n_orig),
