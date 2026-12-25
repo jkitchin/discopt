@@ -14448,7 +14448,9 @@ def _exact_binary_multilinear_milp(
         source = _get_transformation("discrete.finite_domain").apply(model)
         walk.check()
     reformed = _get_transformation("binary.multilinear").apply(source, abort_deadline=abort)
-    if reformed is not source:
+    # ``source`` may already be the pure MILP: a separable model tabulates to an affine
+    # one, and the multilinear pass then has nothing to do (``stockcycle``, #2895).
+    if reformed is not model:
         from discopt._relax.problem_classifier import ProblemClass, classify_problem
 
         walk.check()
@@ -50486,7 +50488,8 @@ def _milp_run1_continue_enabled() -> bool:
 
 
 def _milp_tree_threads() -> int:
-    """``DISCOPT_MILP_THREADS`` (#2868): threads of the Rust MILP engine's tree search.
+    """``DISCOPT_MILP_THREADS`` (#2868): threads of the Rust MILP engine's tree search,
+    for pure MILPs and for the convex MINLP route's plain rounds (#2895).
 
     ``auto`` (the default) is one per CPU this process may use, at most four; an integer
     is that many; ``1`` opts out and searches serially. The tree is the same on every run

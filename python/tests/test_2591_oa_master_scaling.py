@@ -160,6 +160,14 @@ def test_checkins_of_a_withdrawn_master_carry_no_bound(monkeypatch):
     assert all(b == -math.inf for b in seen), seen
 
 
+@pytest.fixture
+def lazy_tree(monkeypatch):
+    """These models' nonlinear part fits the #2895 term block, and the route then goes
+    straight to plain MILP rounds. The tests using this are about the lazy tree."""
+    monkeypatch.setenv("DISCOPT_OA_SEPARABLE_EPIGRAPH", "0")
+
+
+@pytest.mark.usefixtures("lazy_tree")
 def test_route_early_exit_refuses_a_withdrawn_master(monkeypatch):
     """The LP/NLP-BB route's early exit stops the in-house master on a check-in
     bound. If the tree it stopped returns with its certificate withdrawn, the stop is

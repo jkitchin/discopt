@@ -247,7 +247,15 @@ def test_the_route_never_installs_its_own_hook_over_the_callers():
     assert options is not None and options["termination_hook"] is mine
 
 
+@pytest.fixture
+def lazy_tree(monkeypatch):
+    """These models' nonlinear part fits the #2895 term block, and the route then goes
+    straight to plain MILP rounds. The tests using this are about the lazy tree."""
+    monkeypatch.setenv("DISCOPT_OA_SEPARABLE_EPIGRAPH", "0")
+
+
 @pytest.mark.smoke
+@pytest.mark.usefixtures("lazy_tree")
 def test_the_simplex_master_honours_a_hook_it_used_to_refuse():
     """#1141: the in-house master has a check-in, so the hook is real here too.
 
@@ -284,6 +292,7 @@ def test_the_simplex_master_honours_a_hook_it_used_to_refuse():
 
 
 @pytest.mark.smoke
+@pytest.mark.usefixtures("lazy_tree")
 def test_the_simplex_master_actually_stops_when_the_hook_says_stop():
     """Honouring a hook means obeying it, not just calling it.
 

@@ -78,6 +78,7 @@ fn stride_unset_never_dives_away_from_the_root() {
         root_cut_time_s: None,
         root_cut_noinc_time_s: None,
         relaxable_rows: None,
+        caller_rechecks_points: false,
         presolve_infeasible_claim: false,
         batched_search: false,
         tree_threads: 1,

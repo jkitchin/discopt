@@ -191,6 +191,32 @@ def test_the_trim_loss_model_solves_as_an_exact_milp():
     assert r.objective == pytest.approx(_trim_brute_force(), abs=1e-6)
 
 
+def test_a_model_the_tabulation_alone_linearizes_is_adopted():
+    """#2895: ``sum c_i / x_i`` over one-hot-defined ``x_i`` tabulates to an affine
+    objective, so the multilinear pass has nothing left to do. Its "unchanged" answer
+    was read as an abstention and the finished MILP was thrown away (``stockcycle``)."""
+    values, c = (3.0, 6.0, 12.0, 36.0), (30.0, 95.0, 400.0)
+    m = dm.Model("one_hot_ratio")
+    x = [m.continuous(f"x{i}", lb=3, ub=36) for i in range(3)]
+    for i in range(3):
+        z = [m.binary(f"z{i}_{k}") for k in range(4)]
+        m.subject_to(dm.sum([v * b for v, b in zip(values, z, strict=True)]) - x[i] == 0)
+        m.subject_to(dm.sum(z) == 1)
+    m.subject_to(dm.sum(x) <= 45)
+    m.minimize(dm.sum([ci / xi for ci, xi in zip(c, x, strict=True)]))
+    assert _exact_binary_multilinear_milp(m) is not None
+
+    best = min(
+        sum(ci / vi for ci, vi in zip(c, v, strict=True))
+        for v in itertools.product(values, repeat=3)
+        if sum(v) <= 45
+    )
+    r = m.solve(time_limit=30)
+    assert "milp" in r.algorithm_route
+    assert r.status == "optimal" and r.gap_certified
+    assert r.objective == pytest.approx(best, abs=1e-6)
+
+
 def test_a_non_finite_table_entry_leaves_the_term_as_written():
     m = dm.Model("log_of_zero")
     u = m.binary("u", shape=(2,))
