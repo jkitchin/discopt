@@ -315,10 +315,6 @@ fn bad_handles_and_numbers_are_errors() {
         Err(ModelError::NotBinary)
     );
     let z = m.add_var(Binary, 0.0, 1.0).unwrap();
-    assert_eq!(
-        m.add_indicator(z, true, 0.0, x.exp(), 1.0),
-        Err(ModelError::NotLinear)
-    );
     let s1 = m.add_sos1(&[x, z]).unwrap();
     assert_eq!(m.set_sides(s1, 0.0, 1.0), Err(ModelError::NoSides));
     m.delete_constraint(s1).unwrap();
@@ -366,7 +362,7 @@ fn options() {
         ("rel_gap", -1e-3),
         ("abs_gap", INF),
         ("max_nodes", 1.5),
-        ("threads", 0.0),
+        ("threads", 1.5),
         ("random_seed", 0.5),
         ("nlp.tol", -1.0),
         ("nlp.max_iter", 2.5),

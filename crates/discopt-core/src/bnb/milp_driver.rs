@@ -8294,6 +8294,7 @@ fn solve_milp_node_hooked_at(
     } else {
         hook
     };
+    let _quiet = (unscalable || cutoff_obj.is_some()).then(crate::clock::hold_bound);
     // Gap plan §12.34: MILP presolve at the top level, no callbacks.
     // The caller's `presolve: false` covers MILP presolve; a seeded incumbent is in
     // the original columns and is not carried into the reduced problem, so a seeded

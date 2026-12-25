@@ -41,7 +41,7 @@ pub fn solve_nl(nl: &ParsedNl, opts: &SolveOptions) -> Result<Solution, String> 
 /// `body = 0` between (Ferris, Fourer & Gay 1999). That is
 /// `min(x - l, max(x - u, body)) = 0`, where an end that is not there leaves its part
 /// out, and its residual is how far the relation is missed.
-fn with_complementarity(
+pub(crate) fn with_complementarity(
     model: &ModelRepr,
     pairs: &[ComplementarityRepr],
 ) -> Result<ModelRepr, String> {
@@ -102,7 +102,7 @@ fn with_complementarity(
 /// The SOS sets of the suffixes, as AMPL writes them: a column is in the set its `sosno`
 /// names, SOS1 if that is positive and SOS2 if negative, in the order of the `ref`s.
 /// What cannot be read faithfully is an error, never a dropped constraint.
-fn sos_sets(suffixes: &[NlSuffix], n: usize) -> Result<Vec<Logic>, String> {
+pub(crate) fn sos_sets(suffixes: &[NlSuffix], n: usize) -> Result<Vec<Logic>, String> {
     let mut number: BTreeMap<usize, f64> = BTreeMap::new();
     let mut weight: BTreeMap<usize, f64> = BTreeMap::new();
     for s in suffixes {
@@ -218,7 +218,7 @@ mod tests {
         let got: Vec<(usize, Vec<usize>)> = (sets.iter())
             .map(|s| match s {
                 Logic::Sos { most, members, .. } => (*most, members.clone()),
-                Logic::Indicator { .. } => panic!("only sets"),
+                Logic::Indicator { .. } | Logic::Either { .. } => panic!("only sets"),
             })
             .collect();
         assert_eq!(got, [(2, vec![3, 4, 2]), (1, vec![1, 0])]);

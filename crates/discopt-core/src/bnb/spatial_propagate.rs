@@ -775,6 +775,11 @@ fn propagate_spec_fixpoint_tol(
             }
             if hi[j] == f64::INFINITY {
                 hi[j] = SENTINEL;
+                // A lower end past the sentinel does not cross an open upper one.
+                lo[j] = lo[j].min(SENTINEL);
+            }
+            if lo[j] == -SENTINEL {
+                hi[j] = hi[j].max(-SENTINEL);
             }
         }
     }

@@ -35,11 +35,11 @@ pub(crate) struct Places {
     /// The column of each slot, `usize::MAX` where there is none.
     pub(crate) column: Vec<usize>,
     /// The node of each slot's variable.
-    node: Vec<Option<ExprId>>,
+    pub(crate) node: Vec<Option<ExprId>>,
     /// The slots of the constraints, in the order of their rows.
-    order: Vec<usize>,
+    pub(crate) order: Vec<usize>,
     /// The body of each constraint and the number of its rows, by slot.
-    rows: Vec<Option<(ExprId, usize)>>,
+    pub(crate) rows: Vec<Option<(ExprId, usize)>>,
     /// The seed of the order.
     seed: u64,
     /// Nodes when all was last written.

@@ -10,6 +10,7 @@ pub mod elementary;
 pub mod feas_jump;
 pub mod fix_propagate;
 pub mod highs_search;
+mod hull_cuts;
 pub mod in_tree_presolve;
 pub mod kernel_mip_cuts;
 pub mod linear_shift;

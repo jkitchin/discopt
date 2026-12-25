@@ -1,15 +1,15 @@
 //! A model built in memory, edited and solved again.
 
-use crate::kept::{Kept, Part};
-use crate::logic::{Logic, Lowered};
+use crate::kept::{Kept, Part, Places};
+use crate::logic::{Logic, LogicRow, Lowered};
 use crate::pounce_local::{check_options, OptionFault};
 use crate::solve;
 use discopt_core::bnb::elementary::Elementary;
 use discopt_core::bnb::spatial_build::BuildRefusal;
-use discopt_core::bnb::spatial_solve::{Log, SolveOptions, SolveStatus};
+use discopt_core::bnb::spatial_solve::{Log, Solution, SolveOptions, SolveStatus};
 use discopt_core::expr::{
-    BinOp, ConstraintRepr, ConstraintSense, ExprArena, ExprId, ExprNode, MathFunc, ObjectiveSense,
-    UnOp, VarInfo, VarType,
+    BinOp, ConstraintRepr, ConstraintSense, ExprArena, ExprId, ExprNode, MathFunc, ModelRepr,
+    ObjectiveSense, UnOp, VarInfo, VarType,
 };
 use discopt_core::operator::{Operator, Registration};
 use std::collections::HashMap;
@@ -30,15 +30,15 @@ const INF: f64 = 1e20;
 /// else is added or deleted, and is never given to another variable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Var {
-    model: u64,
-    slot: usize,
+    pub(crate) model: u64,
+    pub(crate) slot: usize,
 }
 
 /// A constraint of one [`Model`], stable in the same way as [`Var`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Constr {
-    model: u64,
-    slot: usize,
+    pub(crate) model: u64,
+    pub(crate) slot: usize,
 }
 
 /// Why a call on a [`Model`] or an [`Outcome`] failed. A failed call changes nothing.
@@ -63,11 +63,13 @@ pub enum ModelError {
     InUse(String),
     /// An indicator's switch must be a variable that only takes 0 and 1.
     NotBinary,
-    /// An indicator implies linear constraints only.
-    NotLinear,
+    /// The outcome is of another model, or of this one before an edit.
+    Outdated,
+    /// A file that cannot be read as a model.
+    BadFile(String),
     /// An SOS constraint names a variable twice.
     Repeated,
-    /// An SOS constraint has no sides and no coefficients to change.
+    /// An SOS or either-or constraint has no sides and no coefficients to change.
     NoSides,
     /// There is no option of this name.
     UnknownOption(String),
@@ -80,8 +82,9 @@ pub enum ModelError {
         /// What is wrong with it, where there is more to say.
         why: String,
     },
-    /// An indicator or SOS constraint needs a finite bound that neither the declared
-    /// bounds nor the other constraints imply. Nothing is guessed in its place.
+    /// An indicator, either-or or SOS constraint needs a finite bound that neither the
+    /// declared bounds nor the other constraints imply, or a value where a function has
+    /// none. Nothing is guessed in its place.
     NoFiniteBound(String),
     /// The solver does not cover this model.
     Refused(BuildRefusal),
@@ -100,9 +103,10 @@ impl fmt::Display for ModelError {
             }
             ModelError::InUse(by) => write!(f, "the variable is used by {by}"),
             ModelError::NotBinary => f.write_str("the indicator's switch is not binary"),
-            ModelError::NotLinear => f.write_str("an indicator's constraint must be linear"),
+            ModelError::Outdated => f.write_str("the model was edited after that solve"),
+            ModelError::BadFile(why) => f.write_str(why),
             ModelError::Repeated => f.write_str("a variable appears twice in one SOS constraint"),
-            ModelError::NoSides => f.write_str("an SOS constraint has no sides or coefficients"),
+            ModelError::NoSides => f.write_str("the constraint has no sides or coefficients"),
             ModelError::UnknownOption(name) => write!(f, "there is no option {name:?}"),
             ModelError::BadOption { name, value, why } => {
                 write!(f, "the option {name:?} does not take {value}")?;
@@ -131,7 +135,8 @@ impl ModelError {
             ModelError::Crossed { .. } => "crossed",
             ModelError::InUse(_) => "in_use",
             ModelError::NotBinary => "not_binary",
-            ModelError::NotLinear => "not_linear",
+            ModelError::Outdated => "outdated",
+            ModelError::BadFile(_) => "bad_file",
             ModelError::Repeated => "repeated",
             ModelError::NoSides => "no_sides",
             ModelError::UnknownOption(_) => "unknown_option",
@@ -184,7 +189,7 @@ impl fmt::Display for OptionValue {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
-enum Token {
+pub(crate) enum Token {
     Const(f64),
     Var(Var),
     Neg,
@@ -257,7 +262,7 @@ impl Function {
 /// and `sum += t` append.
 #[derive(Clone, Debug)]
 pub struct Expr {
-    tokens: Vec<Token>,
+    pub(crate) tokens: Vec<Token>,
 }
 
 impl From<f64> for Expr {
@@ -753,6 +758,8 @@ pub(crate) enum ConstrData {
     Row(Body, f64, f64),
     /// The row holds when the variable takes the value.
     Indicator(usize, bool, Body, f64, f64),
+    /// All rows of at least one of these lists hold.
+    Either(Vec<Vec<(Body, f64, f64)>>),
     /// At most this many neighbours in the list are not zero.
     Sos(usize, Vec<usize>),
 }
@@ -781,7 +788,7 @@ pub(crate) enum ConstrData {
 /// ```
 #[derive(Debug)]
 pub struct Model {
-    id: u64,
+    pub(crate) id: u64,
     pub(crate) vars: Vec<Option<VarData>>,
     pub(crate) constraints: Vec<Option<ConstrData>>,
     pub(crate) objective: Body,
@@ -791,6 +798,8 @@ pub struct Model {
     pub(crate) seed: u64,
     /// The working copy of the last solve.
     pub(crate) kept: Mutex<Option<Kept>>,
+    /// Edits so far.
+    pub(crate) edits: u64,
 }
 
 impl Default for Model {
@@ -827,6 +836,7 @@ impl Model {
             options: SolveOptions::default(),
             seed: 0,
             kept: Mutex::new(None),
+            edits: 0,
         }
     }
 
@@ -874,6 +884,7 @@ impl Model {
                 None => false,
                 Some(ConstrData::Row(body, ..)) => body.reads(slot),
                 Some(ConstrData::Indicator(z, _, body, ..)) => *z == slot || body.reads(slot),
+                Some(ConstrData::Either(lists)) => lists.iter().flatten().any(|r| r.0.reads(slot)),
                 Some(ConstrData::Sos(_, members)) => members.contains(&slot),
             };
             if reads {
@@ -902,11 +913,12 @@ impl Model {
     }
 
     /// Add "`switch` at 1 (`when` true) or at 0 (`when` false) implies
-    /// `lower <= body <= upper`", for a binary `switch` and a linear `body`.
+    /// `lower <= body <= upper`", for a binary `switch`.
     ///
-    /// It is solved as a linear row that a finite bound on `body` switches off. That
-    /// bound comes from the variables' bounds and the model's other constraints; where
-    /// there is none, [`solve`](Self::solve) fails with [`ModelError::NoFiniteBound`].
+    /// It is solved as a row that a finite bound on `body` switches off. That bound comes
+    /// from the variables' bounds and the model's other constraints. Where there is none,
+    /// or where `body` has no value at some point of those bounds, as `log(x)` at 0,
+    /// [`solve`](Self::solve) fails with [`ModelError::NoFiniteBound`].
     pub fn add_indicator(
         &mut self,
         switch: Var,
@@ -921,10 +933,81 @@ impl Model {
             return Err(ModelError::NotBinary);
         }
         let body = self.body(&body.into())?;
-        if body.nonlinear.is_some() {
-            return Err(ModelError::NotLinear);
-        }
         Ok(self.push(ConstrData::Indicator(slot, when, body, lower, upper)))
+    }
+
+    /// Add "all constraints of at least one of `alternatives` hold", each constraint
+    /// written `(lower, body, upper)`. Its bodies need bounds as those of
+    /// [`add_indicator`](Self::add_indicator) do.
+    ///
+    /// ```
+    /// use discopt_solver::{Model, ObjectiveSense, VarType};
+    ///
+    /// let mut m = Model::new();
+    /// let x = m.add_var(VarType::Continuous, 0.0, 10.0)?;
+    /// // x <= 2 or 5 <= x <= 7
+    /// m.add_either(vec![vec![(0.0, x.into(), 2.0)], vec![(5.0, x.into(), 7.0)]])?;
+    /// m.set_objective(ObjectiveSense::Minimize, (x - 4.0).pow(2.0))?;
+    /// assert!((m.solve()?.value(x)? - 5.0).abs() < 1e-3);
+    /// # Ok::<(), discopt_solver::ModelError>(())
+    /// ```
+    pub fn add_either(
+        &mut self,
+        alternatives: Vec<Vec<(f64, Expr, f64)>>,
+    ) -> Result<Constr, ModelError> {
+        let row = |(lower, body, upper): (f64, Expr, f64)| {
+            check_ends(lower, upper)?;
+            Ok((self.body(&body)?, lower, upper))
+        };
+        let list = |rows: Vec<_>| rows.into_iter().map(row).collect();
+        let lists = (alternatives.into_iter().map(list)).collect::<Result<Vec<Vec<_>>, _>>()?;
+        Ok(self.push(ConstrData::Either(lists)))
+    }
+
+    /// Hold `v` to 0 or `lower..=upper`, whatever its own bounds allow besides.
+    pub fn add_semicontinuous(
+        &mut self,
+        v: Var,
+        lower: f64,
+        upper: f64,
+    ) -> Result<Constr, ModelError> {
+        self.add_either(vec![
+            vec![(0.0, v.into(), 0.0)],
+            vec![(lower, v.into(), upper)],
+        ])
+    }
+
+    /// Add "`lower <= x <= upper` and `body` complement each other": `body >= 0` where
+    /// `x = lower`, `body <= 0` where `x = upper`, and `body = 0` between. With
+    /// `lower = 0` and no upper end that is `x >= 0`, `body >= 0`, `x * body = 0`.
+    ///
+    /// It is the constraint `min(x - lower, max(x - upper, body)) = 0`.
+    pub fn add_complementarity(
+        &mut self,
+        lower: f64,
+        x: impl Into<Expr>,
+        upper: f64,
+        body: impl Into<Expr>,
+    ) -> Result<Constr, ModelError> {
+        check_ends(lower, upper)?;
+        let (x, mut relation) = (x.into(), body.into());
+        if upper.is_finite() {
+            relation = (x.clone() - upper).max(relation);
+        }
+        if lower.is_finite() {
+            relation = (x - lower).min(relation);
+        }
+        self.add_constraint(0.0, relation, 0.0)
+    }
+
+    /// Add `sqrt(sum of terms^2) <= bound`, a second-order cone.
+    pub fn add_norm<E: Into<Expr>>(
+        &mut self,
+        terms: impl IntoIterator<Item = E>,
+        bound: impl Into<Expr>,
+    ) -> Result<Constr, ModelError> {
+        let squares: Expr = terms.into_iter().map(|t| t.into().pow(2.0)).sum();
+        self.add_constraint(f64::NEG_INFINITY, squares.sqrt() - bound.into(), 0.0)
     }
 
     /// Add "at most one of `vars` is not zero". Every one of them needs finite bounds,
@@ -960,7 +1043,7 @@ impl Model {
             ConstrData::Row(_, l, u) | ConstrData::Indicator(_, _, _, l, u) => {
                 (*l, *u) = (lower, upper);
             }
-            ConstrData::Sos(..) => return Err(ModelError::NoSides),
+            ConstrData::Sos(..) | ConstrData::Either(..) => return Err(ModelError::NoSides),
         }
         self.touch(Part::Sides(c.slot));
         Ok(())
@@ -977,7 +1060,7 @@ impl Model {
             ConstrData::Row(body, ..) | ConstrData::Indicator(_, _, body, ..) => {
                 body.set(slot, value);
             }
-            ConstrData::Sos(..) => return Err(ModelError::NoSides),
+            ConstrData::Sos(..) | ConstrData::Either(..) => return Err(ModelError::NoSides),
         }
         self.touch(Part::Constraint(c.slot));
         Ok(())
@@ -986,8 +1069,9 @@ impl Model {
     /// Delete a constraint of any kind.
     pub fn delete_constraint(&mut self, c: Constr) -> Result<(), ModelError> {
         let own = match self.constr(c)? {
-            ConstrData::Row(body, ..) => body.has_own(),
-            _ => false,
+            ConstrData::Row(body, ..) | ConstrData::Indicator(_, _, body, ..) => body.has_own(),
+            ConstrData::Either(lists) => lists.iter().flatten().any(|r| r.0.has_own()),
+            ConstrData::Sos(..) => false,
         };
         self.constraints[c.slot] = None;
         self.touch(if own {
@@ -1055,12 +1139,12 @@ impl Model {
     /// | `rel_gap` | 1e-4 | relative gap at which a solve is optimal |
     /// | `abs_gap` | 1e-6 | absolute gap that is enough by itself |
     /// | `max_nodes` | infinite | nodes for one solve |
-    /// | `threads` | 1 | threads of the tree search of a linear model |
+    /// | `threads` | 0 | threads of the tree search of a linear model; 0 is one per CPU, at most four |
     /// | `random_seed` | 0 | any other whole number shuffles the order of variables and constraints |
     /// | `nlp.NAME` | POUNCE's | the option `NAME` of the NLP solver, a number or a word |
     ///
-    /// The search for a nonlinear model runs on one thread whatever `threads` says, and
-    /// so does a linear one with a log or an interrupt flag.
+    /// The search for a nonlinear model runs on one thread whatever `threads` says. Set it
+    /// to 1 when running many solves at once.
     ///
     /// No search draws random numbers, so the same calls on a new model lead to the same
     /// solve (up to a time limit). Two equal models that were edited and solved on
@@ -1115,7 +1199,7 @@ impl Model {
             "abs_gap" => o.abs_gap = value,
             "max_nodes" if value == f64::INFINITY => o.max_nodes = usize::MAX,
             "max_nodes" => o.max_nodes = count(0.0)?,
-            "threads" => o.threads = count(1.0)?,
+            "threads" => o.threads = count(0.0)?,
             "random_seed" => self.seed = count(0.0)? as u64,
             _ => return Err(ModelError::UnknownOption(name.into())),
         }
@@ -1131,8 +1215,7 @@ impl Model {
     }
 
     /// Send the log of later solves to `log`, or nowhere. The crate itself prints
-    /// nothing. The MILP engine runs a logged linear model on one thread and without its
-    /// presolve, so set a log only where it is needed.
+    /// nothing, and a log does not change the search.
     pub fn set_log(&mut self, log: Option<Log>) {
         self.options.log = log;
     }
@@ -1141,10 +1224,18 @@ impl Model {
 
     /// Solve the model to global optimality.
     pub fn solve(&self) -> Result<Outcome, ModelError> {
+        self.solve_by(solve)
+    }
+
+    /// Lower the model, give it to `by`, and read its answer back.
+    pub(crate) fn solve_by(
+        &self,
+        by: impl FnOnce(&ModelRepr, &SolveOptions) -> Result<Solution, BuildRefusal>,
+    ) -> Result<Outcome, ModelError> {
         let begun = Instant::now();
         // Taken out, so that a solve at the same time writes its own.
         let kept = self.kept();
-        let (base, places) = Kept::of(self, kept).split();
+        let (mut base, places) = Kept::of(self, kept).split();
         let columns = &places.columns;
         let start: Vec<f64> = columns
             .iter()
@@ -1154,7 +1245,7 @@ impl Model {
             })
             .collect();
         let deadline = self.options.time_limit.map(|t| begun + t);
-        let logic = self.logic(&places.column)?;
+        let logic = self.logic(&mut base.arena, &places)?;
         let lowered = Lowered::new(base, logic, deadline).map_err(ModelError::NoFiniteBound)?;
         let left = || deadline.map(|d| d.saturating_duration_since(Instant::now()));
         let log = self.options.log.as_ref();
@@ -1180,10 +1271,13 @@ impl Model {
             solutions: 0,
             time: Duration::ZERO,
             model: self.id,
+            edits: self.edits,
             values: None,
+            full: None,
         };
-        match solve(lowered.model(), &opts) {
+        match by(lowered.model(), &opts) {
             Ok(s) => {
+                outcome.full = s.x.clone();
                 let s = lowered.judge(s, &self.options, deadline);
                 outcome.status = s.status;
                 outcome.bound = s.bound;
@@ -1222,7 +1316,8 @@ impl Model {
     // --- internals ---
 
     /// Note that a part of the model is not what the working copy says.
-    fn touch(&mut self, part: Part) {
+    pub(crate) fn touch(&mut self, part: Part) {
+        self.edits += 1;
         let kept = self.kept.get_mut().unwrap_or_else(PoisonError::into_inner);
         match part {
             Part::All => *kept = None,
@@ -1279,7 +1374,7 @@ impl Model {
     }
 
     /// Whether a variable can only be 0 or 1.
-    fn is_switch(&self, slot: usize) -> bool {
+    pub(crate) fn is_switch(&self, slot: usize) -> bool {
         self.vars[slot].is_some_and(|v| match v.kind {
             VarType::Binary => true,
             VarType::Integer => v.lower >= 0.0 && v.upper <= 1.0,
@@ -1287,8 +1382,25 @@ impl Model {
         })
     }
 
-    /// The indicator and SOS constraints, over columns.
-    fn logic(&self, column: &[usize]) -> Result<Vec<Logic>, ModelError> {
+    /// The constraints that are no rows, over columns.
+    pub(crate) fn logic(
+        &self,
+        arena: &mut ExprArena,
+        places: &Places,
+    ) -> Result<Vec<Logic>, ModelError> {
+        let column = &places.column;
+        let mut row = |body: &Body, lower: f64, upper: f64| LogicRow {
+            terms: body.terms.iter().map(|&(s, a)| (column[s], a)).collect(),
+            rest: body.nonlinear.as_ref().map(|rest| {
+                let rest = Body {
+                    nonlinear: Some(rest.clone()),
+                    ..Body::default()
+                };
+                rest.lower(arena, &places.node)
+            }),
+            lower: lower - body.constant,
+            upper: upper - body.constant,
+        };
         let mut out = Vec::new();
         for (k, c) in self.constraints.iter().enumerate() {
             match c {
@@ -1300,11 +1412,15 @@ impl Model {
                         name: format!("indicator constraint {k}"),
                         switch: column[*z],
                         when: *when,
-                        terms: body.terms.iter().map(|&(s, a)| (column[s], a)).collect(),
-                        lower: lower - body.constant,
-                        upper: upper - body.constant,
+                        row: row(body, *lower, *upper),
                     });
                 }
+                Some(ConstrData::Either(lists)) => out.push(Logic::Either {
+                    name: format!("either-or constraint {k}"),
+                    alternatives: (lists.iter())
+                        .map(|rows| rows.iter().map(|(b, l, u)| row(b, *l, *u)).collect())
+                        .collect(),
+                }),
                 Some(ConstrData::Sos(most, members)) if members.len() > *most => {
                     out.push(Logic::Sos {
                         name: format!("SOS constraint {k}"),
@@ -1410,9 +1526,13 @@ pub struct Outcome {
     pub solutions: usize,
     /// Wall-clock time of the call.
     pub time: Duration,
-    model: u64,
+    pub(crate) model: u64,
     /// By variable slot; `None` where the variable was deleted before the solve.
-    values: Option<Vec<Option<f64>>>,
+    pub(crate) values: Option<Vec<Option<f64>>>,
+    /// [`Model::edits`] at the solve.
+    pub(crate) edits: u64,
+    /// The search's point by column, extra binaries included.
+    pub(crate) full: Option<Vec<f64>>,
 }
 
 impl Outcome {
@@ -1429,6 +1549,42 @@ impl Outcome {
             Some(None) => Err(ModelError::DeletedHandle),
             Some(Some(x)) => Ok(*x),
         }
+    }
+
+    /// The value of `e` at the best point.
+    pub fn evaluate(&self, e: &Expr) -> Result<f64, ModelError> {
+        let mut stack: Vec<f64> = Vec::new();
+        for token in &e.tokens {
+            let mut pop = || stack.pop().expect("a well-formed expression");
+            let v = match token {
+                Token::Const(v) => *v,
+                Token::Var(v) => self.value(*v)?,
+                Token::Neg => -pop(),
+                Token::Call(func) => fold(*func, pop()),
+                Token::Own(own) => fold(own.func(), pop()),
+                Token::Pick(func) => {
+                    let (b, a) = (pop(), pop());
+                    match func {
+                        // `f64::max` drops a NaN.
+                        _ if a.is_nan() || b.is_nan() => f64::NAN,
+                        MathFunc::Max => a.max(b),
+                        _ => a.min(b),
+                    }
+                }
+                Token::Bin(op) => {
+                    let (b, a) = (pop(), pop());
+                    match op {
+                        BinOp::Add => a + b,
+                        BinOp::Sub => a - b,
+                        BinOp::Mul => a * b,
+                        BinOp::Div => a / b,
+                        BinOp::Pow => a.powf(b),
+                    }
+                }
+            };
+            stack.push(v);
+        }
+        Ok(stack.pop().expect("a well-formed expression"))
     }
 
     /// The gap between objective and bound, relative to the larger of the two.

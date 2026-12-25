@@ -563,6 +563,10 @@ fn coordinate(
     let active = held.iter().sum::<i64>() + offers.len() as i64;
     let exhausted = infeasible || (active == 0);
     let closed = exhausted || gap_closed(lim, inc, lower.min(inc));
+    if !super::super::in_sub_mip() {
+        let (n, open) = (nodes.max(0) as usize, active.max(0) as usize);
+        crate::clock::report(n, open, lower.min(inc), inc.is_finite().then_some(inc));
+    }
     let node_room = i64::try_from(lim.max_nodes)
         .unwrap_or(i64::MAX)
         .saturating_sub(nodes);
@@ -648,6 +652,7 @@ pub(super) fn run(
     make_sub_mip: Option<SubMipFactory<'_>>,
 ) -> End {
     let t = env.ctx.opts.tree_threads;
+    env.shares_tree = true;
     let (ctx, lim) = (env.ctx, env.lim);
     let size = (ctx.m_w + ctx.n_w) as i64;
     env.eval.dom.backtrack_to_global();
@@ -757,6 +762,7 @@ pub(super) fn run(
         super::super::RESTART_UB_SUSPEND.with(|c| c.set(held));
     }
     env.stop = stop;
+    env.shares_tree = false;
     crate::profile::incr(crate::profile::Ctr::HighsTreeForks);
     crate::profile::incr_by(crate::profile::Ctr::HighsTreeEpochs, epochs);
     #[cfg(test)]

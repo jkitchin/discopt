@@ -495,6 +495,30 @@ pub fn scalarize_for_fbbt(model: &ModelRepr) -> Result<ScalarFbbtView, String> {
     })
 }
 
+/// `model` with one variable per scalar and one constraint per row, or why it has no such
+/// form. `None` when it is written that way already. The scalars keep their order.
+pub fn one_per_scalar(model: &ModelRepr) -> Option<Result<ModelRepr, String>> {
+    let array = |node: &ExprNode| {
+        matches!(
+            node,
+            ExprNode::ConstantArray(..)
+                | ExprNode::Index { .. }
+                | ExprNode::MatMul { .. }
+                | ExprNode::Sum { .. }
+        )
+    };
+    let n = model.arena.len();
+    if is_scalar_layout(model) && !(0..n).any(|i| array(model.arena.get(ExprId(i)))) {
+        return None;
+    }
+    let view = expand_rows_for_fbbt(model).and_then(|(view, stats)| match stats.first_refusal {
+        Some(why) => Err(why),
+        None if !view.proxies.is_empty() => Err("an array no row could be read from".into()),
+        None => Ok(view.model),
+    });
+    Some(view)
+}
+
 /// `DISCOPT_IN_TREE_ARRAY_ROWS` -- **default ON** since the #1568 graduation
 /// panel (CLAUDE.md §5); `=0` (or `false`/`off`/`no`) is the opt-out and
 /// restores the legacy proxy view exactly. Every other value -- unset, empty,

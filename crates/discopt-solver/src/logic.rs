@@ -1,7 +1,9 @@
-//! Indicator and SOS constraints as linear rows, and back.
+//! Indicator, SOS and either-or constraints as ordinary rows, and back.
 //!
 //! Lowering only ever uses a bound it can derive: the activity of a row over the
-//! variables' bounds, tightened by the model's ordinary constraints. In exact
+//! variables' bounds, tightened by the model's ordinary constraints. A nonlinear row is
+//! in the lowered model whether it holds or not, so it is only taken where it has a value
+//! at every point of those bounds. In exact
 //! arithmetic the lowered model has the same solutions. In floating point a row that
 //! carries a large bound tolerates more than the condition it stands for, so every
 //! point is judged again on the condition itself ([`Lowered::settle`]).
@@ -9,10 +11,13 @@
 use crate::linear::gap_closed;
 use crate::model::{add_column, push_sides, scaled, sum_of, VarData};
 use crate::solve;
+use discopt_core::bnb::elementary::Elementary;
 use discopt_core::bnb::point_check::{CheckedPoint, PointCheck};
 use discopt_core::bnb::spatial_solve::{Solution, SolveOptions, SolveStatus};
-use discopt_core::expr::{ExprId, ExprNode, ModelRepr, ObjectiveSense, VarType};
-use discopt_core::presolve::fbbt::fbbt_until;
+use discopt_core::expr::{
+    BinOp, ExprArena, ExprId, ExprNode, MathFunc, ModelRepr, ObjectiveSense, VarType,
+};
+use discopt_core::presolve::fbbt::{fbbt_until, forward_propagate, Interval};
 use std::time::{Duration, Instant};
 
 /// Propagation behind the bounds, as at the root of the search.
@@ -26,17 +31,29 @@ const SETTLE_MIN: Duration = Duration::from_secs(1);
 /// The solver's infinity.
 const INF: f64 = 1e20;
 
+/// `lower <= terms + rest <= upper`, over the model's columns and arena.
+#[derive(Clone, Debug)]
+pub(crate) struct LogicRow {
+    pub(crate) terms: Vec<(usize, f64)>,
+    pub(crate) rest: Option<ExprId>,
+    pub(crate) lower: f64,
+    pub(crate) upper: f64,
+}
+
 /// A constraint that is not a row, over the model's columns.
 #[derive(Clone, Debug)]
 pub(crate) enum Logic {
-    /// `switch == when` implies `lower <= terms <= upper`.
+    /// `switch == when` implies the row.
     Indicator {
         name: String,
         switch: usize,
         when: bool,
-        terms: Vec<(usize, f64)>,
-        lower: f64,
-        upper: f64,
+        row: LogicRow,
+    },
+    /// All rows of at least one of the alternatives.
+    Either {
+        name: String,
+        alternatives: Vec<Vec<LogicRow>>,
     },
     /// At most `most` (1 or 2) neighbours among `members` are not zero.
     Sos {
@@ -53,19 +70,19 @@ pub(crate) struct Lowered {
     logic: Vec<Logic>,
     /// `base` with the logic as rows and extra binaries; `None` when there is none.
     full: Option<ModelRepr>,
-    /// For each SOS constraint, the column of its first extra binary per member (SOS1,
-    /// `None` for a member that is its own) or per pair of neighbours (SOS2).
+    /// For each of `logic`, its extra binaries: one per alternative; per member of an
+    /// SOS1 (`None` for a member that is its own); per pair of neighbours of an SOS2.
     switches: Vec<Vec<Option<usize>>>,
 }
 
 /// Appends rows and binaries to a model.
-struct Writer {
-    model: ModelRepr,
+pub(crate) struct Writer {
+    pub(crate) model: ModelRepr,
     node: Vec<ExprId>,
 }
 
 impl Writer {
-    fn new(mut model: ModelRepr) -> Self {
+    pub(crate) fn new(mut model: ModelRepr) -> Self {
         let arena = &mut model.arena;
         let node = (model.variables.iter().enumerate())
             .map(|(index, v)| {
@@ -80,11 +97,23 @@ impl Writer {
         Writer { model, node }
     }
 
-    fn row(&mut self, terms: &[(usize, f64)], lower: f64, upper: f64, name: &str) {
+    pub(crate) fn row(&mut self, terms: &[(usize, f64)], lower: f64, upper: f64, name: &str) {
+        self.whole_row(terms, None, lower, upper, name);
+    }
+
+    fn whole_row(
+        &mut self,
+        terms: &[(usize, f64)],
+        rest: Option<ExprId>,
+        lower: f64,
+        upper: f64,
+        name: &str,
+    ) {
         let arena = &mut self.model.arena;
         let mut parts: Vec<ExprId> = terms
             .iter()
             .map(|&(j, a)| scaled(arena, a, self.node[j]))
+            .chain(rest)
             .collect();
         if parts.is_empty() {
             parts.push(arena.add(ExprNode::Constant(0.0)));
@@ -93,13 +122,27 @@ impl Writer {
         push_sides(&mut self.model.constraints, body, lower, upper, name);
     }
 
+    /// `terms + constant` as an expression.
+    pub(crate) fn sum(&mut self, terms: &[(usize, f64)], constant: f64) -> ExprId {
+        let arena = &mut self.model.arena;
+        let mut parts: Vec<ExprId> = terms
+            .iter()
+            .map(|&(j, a)| scaled(arena, a, self.node[j]))
+            .collect();
+        if constant != 0.0 || parts.is_empty() {
+            parts.push(arena.add(ExprNode::Constant(constant)));
+        }
+        sum_of(arena, parts)
+    }
+
     /// A binary at `least` or more.
     fn binary(&mut self, name: String, least: f64) -> usize {
-        let v = VarData {
-            kind: VarType::Binary,
-            lower: least,
-            upper: 1.0,
-        };
+        self.column(&name, VarType::Binary, least, 1.0)
+    }
+
+    pub(crate) fn column(&mut self, name: &str, kind: VarType, lower: f64, upper: f64) -> usize {
+        let v = VarData { kind, lower, upper };
+        let name = name.to_string();
         let id = add_column(&mut self.model.arena, &mut self.model.variables, name, v);
         self.node.push(id);
         self.model.n_vars += 1;
@@ -146,32 +189,23 @@ impl Lowered {
                     name,
                     switch,
                     when,
-                    terms,
-                    lower,
-                    upper,
+                    row,
                 } => {
-                    let negated: Vec<_> = terms.iter().map(|&(j, a)| (j, -a)).collect();
-                    for (terms, side) in [(terms, *upper), (&negated, -lower)] {
-                        if side == f64::INFINITY {
-                            continue;
+                    write_switched(&mut w, &bounds, name, *switch, *when, row)?;
+                    switches.push(Vec::new());
+                }
+                Logic::Either { name, alternatives } => {
+                    let columns: Vec<usize> = (0..alternatives.len())
+                        .map(|k| w.binary(format!("{name}, alternative {k}"), 0.0))
+                        .collect();
+                    let all: Vec<_> = columns.iter().map(|&j| (j, 1.0)).collect();
+                    w.row(&all, 1.0, f64::INFINITY, name);
+                    for (rows, &switch) in alternatives.iter().zip(&columns) {
+                        for row in rows {
+                            write_switched(&mut w, &bounds, name, switch, true, row)?;
                         }
-                        let most = largest(terms, &bounds);
-                        if most <= side {
-                            continue; // it holds whatever the switch is
-                        }
-                        if most >= INF {
-                            return Err(format!("the row of {name}"));
-                        }
-                        // `terms <= side` at `when`, `terms <= most` otherwise.
-                        let m = most - side;
-                        let (a, rhs) = if *when { (m, most) } else { (-m, side) };
-                        let mut row = terms.clone();
-                        match row.iter_mut().find(|t| t.0 == *switch) {
-                            Some(t) => t.1 += a,
-                            None => row.push((*switch, a)),
-                        }
-                        w.row(&row, f64::NEG_INFINITY, rhs, name);
                     }
+                    switches.push(columns.into_iter().map(Some).collect());
                 }
                 Logic::Sos {
                     name,
@@ -188,6 +222,21 @@ impl Lowered {
         })
     }
 
+    /// `full`, another way to write `base`: the first columns are `base`'s.
+    pub(crate) fn rewritten(base: ModelRepr, full: ModelRepr) -> Self {
+        Lowered {
+            base,
+            logic: Vec::new(),
+            full: Some(full),
+            switches: Vec::new(),
+        }
+    }
+
+    /// The model as the caller has it.
+    pub(crate) fn base(&self) -> &ModelRepr {
+        &self.base
+    }
+
     /// The model [`Self::new`] was given.
     pub(crate) fn into_base(self) -> ModelRepr {
         self.base
@@ -202,15 +251,15 @@ impl Lowered {
     pub(crate) fn extend(&self, start: Vec<f64>) -> Vec<f64> {
         let mut out = start.clone();
         out.resize(self.model().n_vars, f64::NAN);
-        let sets = self.logic.iter().filter_map(|l| match l {
-            Logic::Sos { most, members, .. } => Some((*most, members)),
-            Logic::Indicator { .. } => None,
-        });
-        for ((most, members), columns) in sets.zip(&self.switches) {
+        for (item, columns) in self.logic.iter().zip(&self.switches) {
+            // A start says nothing about which alternative it means.
+            let Logic::Sos { most, members, .. } = item else {
+                continue;
+            };
             if members.iter().any(|&j| start[j].is_nan()) {
                 continue;
             }
-            let at = window(&start, members, most);
+            let at = window(&start, members, *most);
             for (k, column) in columns.iter().enumerate() {
                 if let Some(j) = *column {
                     out[j] = if k == at { 1.0 } else { 0.0 };
@@ -224,8 +273,8 @@ impl Lowered {
     /// for: one that keeps every constraint, indicators and SOS included, within the
     /// tolerances of an ordinary constraint. If `x` itself is not one, the model is
     /// solved again with `x`'s integers and choices fixed; `None` if that fails too.
-    pub(crate) fn settle(&self, x: &[f64], opts: &SolveOptions) -> Option<CheckedPoint> {
-        let x = &x[..self.base.n_vars];
+    pub(crate) fn settle(&self, full: &[f64], opts: &SolveOptions) -> Option<CheckedPoint> {
+        let x = &full[..self.base.n_vars];
         let judge = |model: &ModelRepr, x: &[f64]| {
             let mut x = x.to_vec();
             for (v, x) in model.variables.iter().zip(&mut x) {
@@ -241,7 +290,7 @@ impl Lowered {
             }
             self.base.clone()
         } else {
-            let model = self.chosen(x)?;
+            let model = self.chosen(full)?;
             if let Some(p) = judge(&model, x) {
                 return Some(p);
             }
@@ -305,23 +354,30 @@ impl Lowered {
         found
     }
 
-    /// `base` with the rows `x` switches on, and the variables its SOS choices leave
-    /// out fixed at 0. `None` when such a variable cannot be 0.
-    fn chosen(&self, x: &[f64]) -> Option<ModelRepr> {
+    /// `base` with the rows `x`, a point of [`Self::model`], switches on, and the
+    /// variables its SOS choices leave out fixed at 0. `None` when such a variable cannot
+    /// be 0, or no alternative is chosen.
+    pub(crate) fn chosen(&self, x: &[f64]) -> Option<ModelRepr> {
         let mut w = Writer::new(self.base.clone());
-        for item in &self.logic {
+        for (item, columns) in self.logic.iter().zip(&self.switches) {
+            let mut write = |row: &LogicRow, name: &str| {
+                w.whole_row(&row.terms, row.rest, row.lower, row.upper, name);
+            };
             match item {
                 Logic::Indicator {
                     name,
                     switch,
                     when,
-                    terms,
-                    lower,
-                    upper,
+                    row,
                 } => {
                     if (x[*switch].round() == 1.0) == *when {
-                        w.row(terms, *lower, *upper, name);
+                        write(row, name);
                     }
+                }
+                Logic::Either { name, alternatives } => {
+                    let on = |c: &Option<usize>| c.is_some_and(|j| x[j].round() == 1.0);
+                    let rows = &alternatives[columns.iter().position(on)?];
+                    rows.iter().for_each(|row| write(row, name));
                 }
                 Logic::Sos { most, members, .. } => {
                     let at = window(x, members, *most);
@@ -341,6 +397,119 @@ impl Lowered {
     }
 }
 
+/// `row` where `switch` is `when`, with a bound of its body in the other case.
+fn write_switched(
+    w: &mut Writer,
+    bounds: &[(f64, f64)],
+    name: &str,
+    switch: usize,
+    when: bool,
+    row: &LogicRow,
+) -> Result<(), String> {
+    let unbounded = || Err(format!("the row of {name}"));
+    let mut rest = Interval::new(0.0, 0.0);
+    if let Some(id) = row.rest {
+        let arena = &w.model.arena;
+        let mut at: Vec<Interval> = bounds.iter().map(|b| Interval::new(b.0, b.1)).collect();
+        at.resize(w.model.n_vars, Interval::new(0.0, 1.0));
+        let ranges = forward_propagate(arena, id, &at);
+        if !has_values(arena, id, &ranges) {
+            return unbounded();
+        }
+        rest = ranges[id.0];
+    }
+    for (sign, side) in [(1.0, row.upper), (-1.0, -row.lower)] {
+        if side == f64::INFINITY {
+            continue;
+        }
+        let terms: Vec<_> = row.terms.iter().map(|&(j, a)| (j, sign * a)).collect();
+        let far = if sign > 0.0 { rest.hi } else { -rest.lo };
+        let most = largest(&terms, bounds) + far + ROOM * far.abs();
+        if most <= side {
+            continue; // it holds whatever the switch is
+        }
+        if most.is_nan() || most >= INF {
+            return unbounded();
+        }
+        // `body <= side` at `when`, `body <= most` otherwise.
+        let m = most - side;
+        let (a, rhs) = if when { (m, most) } else { (-m, side) };
+        let mut terms = row.terms.clone();
+        match terms.iter_mut().find(|t| t.0 == switch) {
+            Some(t) => t.1 += sign * a,
+            None => terms.push((switch, sign * a)),
+        }
+        let (lower, upper) = match sign > 0.0 {
+            true => (f64::NEG_INFINITY, rhs),
+            false => (-rhs, f64::INFINITY),
+        };
+        w.whole_row(&terms, row.rest, lower, upper, name);
+    }
+    Ok(())
+}
+
+/// Whether every operation below `id` has a value wherever its operands are in their
+/// `ranges`. What is not known to have one counts as not having it.
+fn has_values(arena: &ExprArena, id: ExprId, ranges: &[Interval]) -> bool {
+    let mut stack = vec![id];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id.0) {
+            continue;
+        }
+        let of = |id: ExprId| ranges[id.0];
+        let fine = match arena.get(id) {
+            ExprNode::Constant(v) => v.is_finite(),
+            ExprNode::Variable { .. } => true,
+            ExprNode::UnaryOp { operand, .. } => {
+                stack.push(*operand);
+                true
+            }
+            ExprNode::SumOver { terms } => {
+                stack.extend(terms);
+                true
+            }
+            ExprNode::BinaryOp { op, left, right } => {
+                stack.extend([*left, *right]);
+                let (a, b) = (of(*left), of(*right));
+                match op {
+                    BinOp::Add | BinOp::Sub | BinOp::Mul => true,
+                    BinOp::Div => b.lo > 0.0 || b.hi < 0.0,
+                    BinOp::Pow if b.lo == b.hi && b.lo.fract() == 0.0 => {
+                        b.lo >= 0.0 || a.lo > 0.0 || a.hi < 0.0
+                    }
+                    BinOp::Pow => a.lo > 0.0,
+                }
+            }
+            ExprNode::FunctionCall { func, args } => {
+                stack.extend(args);
+                match func {
+                    MathFunc::Exp
+                    | MathFunc::Sin
+                    | MathFunc::Cos
+                    | MathFunc::Tanh
+                    | MathFunc::Erf
+                    | MathFunc::Abs
+                    | MathFunc::Min
+                    | MathFunc::Max => true,
+                    MathFunc::Log => of(args[0]).lo > 0.0,
+                    MathFunc::Sqrt => of(args[0]).lo >= 0.0,
+                    _ => Elementary::of(*func).is_some_and(|e| {
+                        let (lo, hi) = e.domain();
+                        let t = of(args[0]);
+                        t.lo > lo && t.hi < hi
+                    }),
+                }
+            }
+            _ => false,
+        };
+        if !fine {
+            return false;
+        }
+    }
+    true
+}
+
 /// Where the run of `most` members starts that leaves the least outside it.
 fn window(x: &[f64], members: &[usize], most: usize) -> usize {
     let outside = |at: usize| {
@@ -354,7 +523,7 @@ fn window(x: &[f64], members: &[usize], most: usize) -> usize {
 }
 
 /// Bounds every feasible point of `base` keeps.
-fn implied_bounds(base: &ModelRepr, deadline: Option<Instant>) -> Vec<(f64, f64)> {
+pub(crate) fn implied_bounds(base: &ModelRepr, deadline: Option<Instant>) -> Vec<(f64, f64)> {
     let declared: Vec<(f64, f64)> = (base.variables.iter())
         .map(|v| match v.var_type {
             VarType::Binary => (v.lb[0].max(0.0), v.ub[0].min(1.0)),
@@ -501,9 +670,12 @@ mod tests {
                 name: "i".into(),
                 switch: z,
                 when: true,
-                terms: vec![(1, 1.0)],
-                lower: 2.0,
-                upper: 3.0,
+                row: LogicRow {
+                    terms: vec![(1, 1.0)],
+                    rest: None,
+                    lower: 2.0,
+                    upper: 3.0,
+                },
             },
             Logic::Sos {
                 name: "s".into(),

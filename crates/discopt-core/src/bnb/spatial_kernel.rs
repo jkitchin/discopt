@@ -921,11 +921,15 @@ fn assemble_lp_rows(
     // non-finite and the generators skip the row, as the cold build does.
     let (lo_open, hi_open) = open_box(lo, hi);
     let (lo, hi) = (&lo_open[..], &hi_open[..]);
+    // The LP reads `1e20` as "no bound", so a lower end past it (`exp(t)`, `t >= 60`)
+    // would cross an open upper one and make the node look empty: stop it there.
+    let below = |v: f64| if v > LP_SENTINEL { LP_SENTINEL } else { v };
+    let above = |v: f64| if v < -LP_SENTINEL { -LP_SENTINEL } else { v };
     for t in &spec.terms {
         if let Some((alo, ahi)) = t.aux_bounds(lo, hi) {
             let a = t.aux_col();
-            l[a] = l[a].max(alo);
-            u[a] = u[a].min(ahi);
+            l[a] = l[a].max(below(alo));
+            u[a] = u[a].min(above(ahi));
         }
     }
     for t in &spec.blf_terms {
@@ -935,6 +939,7 @@ fn assemble_lp_rows(
         } else {
             mc::bilinear_interval_aux_bounds(ia, ib)
         };
+        let (alo, ahi) = (below(alo), above(ahi));
         if alo.is_finite() {
             l[t.w] = l[t.w].max(alo);
         }
@@ -945,6 +950,7 @@ fn assemble_lp_rows(
     for t in &spec.uni_terms {
         let (t_lo, t_hi) = t.t_interval(lo, hi);
         let (alo, ahi) = mc::univariate_t_aux_bounds(t_lo, t_hi, t.atom);
+        let (alo, ahi) = (below(alo), above(ahi));
         if alo.is_finite() {
             l[t.w] = l[t.w].max(alo);
         }
@@ -955,7 +961,7 @@ fn assemble_lp_rows(
 
     for t in &spec.norm_terms {
         let (alo, ahi) = t.aux_bounds(lo, hi);
-        l[t.w] = l[t.w].max(alo);
+        l[t.w] = l[t.w].max(below(alo));
         if ahi.is_finite() {
             u[t.w] = u[t.w].min(ahi);
         }
@@ -3102,6 +3108,25 @@ mod tests {
         let (rows_r, _) = lp.sp.col(3);
         assert!(rows_r.is_empty());
         assert!(lp.l[3] <= -1e20 && lp.u[3] >= 1e20);
+    }
+
+    /// `r = exp(t)` with `t >= 60` is above the sentinel, and the column's open upper end
+    /// is the sentinel: neither the propagation nor the node LP may read that as empty.
+    #[test]
+    fn an_atom_past_the_sentinel_does_not_empty_the_box() {
+        for (coeff, atom) in [(100.0, mc::Univariate::Exp), (1e30, mc::Univariate::Abs)] {
+            let mut spec = pole_chain_spec();
+            (spec.uni_terms[0].atom, spec.uni_terms[0].coeffs) = (atom, vec![coeff; 2]);
+            let (mut lo, mut hi) = (spec.global_lo.clone(), spec.global_hi.clone());
+            (lo[0], lo[1], hi[1]) = (0.3, 0.3, 1e20);
+            let live = crate::bnb::spatial_propagate::propagate_spec_fixpoint(
+                &spec, &mut lo, &mut hi, None, 5,
+            );
+            assert!(live);
+            assert!(lo.iter().zip(&hi).all(|(l, u)| l <= u), "{lo:?} {hi:?}");
+            let lp = assemble_node_lp(&spec, &lo, &hi);
+            assert!((0..5).all(|j| lp.l[j] <= lp.u[j]), "{:?} {:?}", lp.l, lp.u);
+        }
     }
 
     /// Soundness on sub-boxes with and without the pole: after the node's

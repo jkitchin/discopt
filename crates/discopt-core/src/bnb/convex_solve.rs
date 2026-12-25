@@ -11,6 +11,7 @@
 //! whatever the NLP solver returns, and every point is judged by [`PointCheck`].
 
 use crate::bnb::convex_model::{ConvexModel, Scratch, Tangent};
+use crate::bnb::hull_cuts::{HullRow, Hulls};
 use crate::bnb::milp_driver::{
     solve_milp_node_hooked, MilpDebugControl, MilpDebugHook, MilpDebugState, MilpLazyHook,
     MilpLazyVerdict, MilpNodeHook, MilpNodeVerdict, MilpOptions, MilpStatus,
@@ -35,6 +36,10 @@ const INF: f64 = 1e20;
 /// Tangent rounds on the LP relaxation before the tree, and their share of the time.
 const ROOT_ROUNDS: usize = 50;
 const ROOT_SHARE: f64 = 0.1;
+/// Rows of the hulls end after this many rounds of them that raised the relaxation's value
+/// by less than this (relative): the model implies them already (§240).
+const HULL_IDLE: usize = 2;
+const HULL_GAIN: f64 = 1e-3;
 /// Tangent rounds per fractional node, and their cap for the whole tree (#1141).
 const NODE_ROUNDS: usize = 2;
 const NODE_CUTS: usize = 500;
@@ -102,6 +107,7 @@ pub fn solve_convex<'a>(
         monitor: Mutex::new(Monitor::new(opts)),
         interrupted: AtomicBool::new(false),
         root_rounds: AtomicUsize::new(0),
+        hulls: Hulls::find(&convex.rows, &convex.lo, &convex.hi, &convex.integer),
         state: Mutex::new(State {
             points,
             local,
@@ -110,6 +116,10 @@ pub fn solve_convex<'a>(
             solved: HashSet::new(),
             interior: centre.unwrap_or_else(|| box_centre(&lo, &hi)),
             cuts: Vec::new(),
+            hull_rows: Vec::new(),
+            hull_last: None,
+            hull_idle: 0,
+            hull_raised: false,
             known: HashMap::new(),
             calls,
             improvements,
@@ -135,6 +145,13 @@ struct State<'a> {
     interior: Vec<f64>,
     /// Every cut found, by atom; and what identifies it.
     cuts: Vec<(usize, Tangent)>,
+    /// Rows of the hulls of the "pick one" blocks.
+    hull_rows: Vec<HullRow>,
+    /// The relaxation's value before the last round of them, and how many rounds in a row
+    /// did not raise it; whether any did.
+    hull_last: Option<f64>,
+    hull_idle: usize,
+    hull_raised: bool,
     known: HashMap<CutKey, Vec<f64>>,
     calls: usize,
     improvements: usize,
@@ -149,6 +166,7 @@ struct Master<'c, 'a> {
     interrupted: AtomicBool,
     /// Rounds left in the LP relaxation; 0 in the tree.
     root_rounds: AtomicUsize,
+    hulls: Hulls,
     state: Mutex<State<'a>>,
 }
 
@@ -369,6 +387,14 @@ impl<'a> Master<'_, 'a> {
             .into_iter()
             .filter(binds)
             .collect();
+        if !st.hull_raised {
+            st.hull_rows.clear();
+        }
+        st.hull_rows.retain(|row| {
+            let size = (row.terms.iter()).fold(1.0f64, |m, &(j, a)| m.max((a * res.x[j]).abs()));
+            let slack = row.rhs - row.terms.iter().map(|&(j, a)| a * res.x[j]).sum::<f64>();
+            slack <= 1e-6 * size
+        });
         st.known.clear();
         for (k, cut) in &cuts {
             st.keep(*k, cut);
@@ -379,15 +405,16 @@ impl<'a> Master<'_, 'a> {
     fn tree(&self, opts: &SolveOptions, relaxation: bool) -> crate::bnb::milp_driver::MilpResult {
         let c = self.convex;
         let n_struct = c.lo.len();
-        let (cuts, seed) = {
+        let (cuts, hulls, seed) = {
             let mut st = self.lock();
             let seed = self.lifted_best(&mut st).filter(|_| !relaxation);
             st.offer = None;
-            (st.cuts.clone(), seed)
+            (st.cuts.clone(), st.hull_rows.clone(), seed)
         };
         // Working form `A z = b`, one slack per inequality.
-        let m = c.rows.len() + cuts.len();
-        let slacks = c.rows.iter().filter(|r| !r.eq).count() + cuts.len();
+        let m = c.rows.len() + cuts.len() + hulls.len();
+        let given = c.rows.iter().filter(|r| !r.eq).count();
+        let slacks = given + cuts.len() + hulls.len();
         let n = n_struct + slacks;
         let mut cols: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
         let mut b = Vec::with_capacity(m);
@@ -411,6 +438,14 @@ impl<'a> Master<'_, 'a> {
             cols[slack].push((i, 1.0));
             slack += 1;
             b.push(-cut.constant);
+        }
+        for row in &hulls {
+            for &(j, a) in &row.terms {
+                cols[j].push((b.len(), a));
+            }
+            cols[slack].push((b.len(), 1.0));
+            slack += 1;
+            b.push(row.rhs);
         }
         let mut col_ptr = vec![0];
         let (mut row_idx, mut vals) = (Vec::new(), Vec::new());
@@ -488,11 +523,35 @@ impl MilpLazyHook for Master<'_, '_> {
         let rounds = self.root_rounds.load(Ordering::Relaxed);
         if rounds > 0 {
             let (cuts, _) = self.separate_at(st, x, NODE_VIOLATION);
-            if cuts.is_empty() || rounds == 1 {
+            if rounds == 1 {
                 return MilpLazyVerdict::Accept;
             }
             self.root_rounds.store(rounds - 1, Ordering::Relaxed);
-            return MilpLazyVerdict::Reject(self.keep_rows(st, &cuts));
+            let mut rows = self.keep_rows(st, &cuts);
+            // While the tangents still move the point its place in a block says little.
+            let value = c.cost.iter().map(|&(j, a)| a * x[j]).sum::<f64>();
+            if let Some(last) = st.hull_last.take() {
+                let gain = value - last > HULL_GAIN * value.abs().max(1.0);
+                st.hull_idle = if gain { 0 } else { st.hull_idle + 1 };
+                st.hull_raised |= gain;
+            }
+            if cuts.len() * 4 <= c.n_atoms() && st.hull_idle < HULL_IDLE {
+                let before = st.hull_rows.len();
+                for row in self.hulls.separate(x, self.deadline) {
+                    let mut coeffs = vec![0.0; c.lo.len()];
+                    row.terms.iter().for_each(|&(j, a)| coeffs[j] = -a);
+                    let rhs = -row.rhs;
+                    rows.push(GomoryCut { coeffs, rhs });
+                    st.hull_rows.push(row);
+                }
+                if st.hull_rows.len() > before {
+                    st.hull_last = Some(value);
+                }
+            }
+            if rows.is_empty() {
+                return MilpLazyVerdict::Accept;
+            }
+            return MilpLazyVerdict::Reject(rows);
         }
         let claimed = c.offset + c.cost.iter().map(|&(j, a)| a * x[j]).sum::<f64>();
         if let Some(value) = self.offer(st, &x[..c.n_vars]) {

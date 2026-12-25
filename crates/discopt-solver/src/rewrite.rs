@@ -1,0 +1,1303 @@
+//! Exact rewrites of a nonconvex model into terms with better estimators (#2610).
+//!
+//! - `(a + b e^u) / (c + c e^u)`, which is `a/c + (b - a)/c sigmoid(u)`.
+//! - A product of two different affine expressions, written out and added up with the
+//!   others, so that a product of two variables is there once (`ex5_2_5`).
+//! - `affine * log(affine)` terms, added up by the argument `t` of the logarithm, with
+//!   as much of each as `t log t` as leaves the fewest columns beside it: the
+//!   Gibbs energies of `ex6_2_*` (`_relax/log_collection.py`, #2893).
+//! - A free variable that carries the objective through one equation: the side that does
+//!   not bind is dropped, which can leave a convex model.
+//! - A second-order cone in squared form, `q(x) <= k t^2` or `q(x) <= k y z` with `t`, `y`
+//!   and `z` nonnegative, as a norm: `sqrt(q) <= sqrt(k) t` or, for the second (Lobo et al.
+//!   1998), `sqrt(4 q / k + (y - z)^2) <= y + z`. The set is the same and the function is
+//!   convex.
+//!
+//! The arithmetic is exact, and each number is rounded once when it is written. The
+//! points found are judged on the model as it was given.
+
+use crate::logic::{implied_bounds, Lowered};
+use crate::poly::{exact, Monomial, Poly};
+use discopt_core::expr::{
+    BinOp, ConstraintSense, ExprArena, ExprId, ExprNode, MathFunc, ModelRepr, ObjectiveSense, UnOp,
+    VarType,
+};
+use num_rational::BigRational;
+use num_traits::{One, Signed, ToPrimitive, Zero};
+use std::collections::{BTreeMap, HashSet};
+use std::time::Instant;
+
+/// The most a body may change by coefficients left out because decimal data did not
+/// cancel exactly, as in `8.9 + 1.5 - 10.4`.
+const DUST: f64 = 1e-12;
+/// The solver's infinity.
+const INF: f64 = 1e20;
+
+type Q = BigRational;
+
+/// `constant + sum coefficient * column`
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Affine {
+    terms: BTreeMap<usize, Q>,
+    constant: Q,
+}
+
+impl Affine {
+    fn new(constant: Q) -> Self {
+        Affine {
+            terms: BTreeMap::new(),
+            constant,
+        }
+    }
+
+    fn of(p: &Poly) -> Option<Affine> {
+        let mut out = Affine::new(Q::zero());
+        for (m, c) in &p.0 {
+            match m.as_slice() {
+                [] => out.constant = c.clone(),
+                [(j, 1)] => {
+                    out.terms.insert(*j, c.clone());
+                }
+                _ => return None,
+            }
+        }
+        Some(out)
+    }
+
+    fn add(&mut self, other: &Affine, times: &Q) {
+        self.constant += &other.constant * times;
+        for (&j, c) in &other.terms {
+            let v = self.terms.entry(j).or_insert_with(Q::zero);
+            *v += c * times;
+            if v.is_zero() {
+                self.terms.remove(&j);
+            }
+        }
+    }
+
+    fn times(&self, by: &Q) -> Affine {
+        let mut out = Affine::new(Q::zero());
+        if !by.is_zero() {
+            out.add(self, by);
+        }
+        out
+    }
+
+    /// How many products with a logarithm this is.
+    fn len(&self) -> usize {
+        self.terms.len() + usize::from(!self.constant.is_zero())
+    }
+
+    /// The exact range over the box, if that is finite.
+    fn range(&self, bounds: &[(f64, f64)]) -> Option<(Q, Q)> {
+        let (mut low, mut high) = (self.constant.clone(), self.constant.clone());
+        for (&j, c) in &self.terms {
+            let (l, u) = bounds[j];
+            if l <= -INF || u >= INF {
+                return None;
+            }
+            let (l, u) = (exact(l)?, exact(u)?);
+            let (a, b) = if c.is_positive() { (l, u) } else { (u, l) };
+            low += c * a;
+            high += c * b;
+        }
+        Some((low, high))
+    }
+}
+
+/// `model` rewritten, and how to read its points.
+pub(crate) struct Rewritten {
+    lowered: Lowered,
+    /// The variable that carries the objective and its row, where that lost a side.
+    carrier: Option<(usize, usize)>,
+}
+
+impl Rewritten {
+    /// `None` when nothing changes.
+    pub(crate) fn of(model: &ModelRepr, deadline: Option<Instant>) -> Option<Rewritten> {
+        if model.variables.iter().any(|v| v.size != 1) {
+            return None;
+        }
+        let mut out = model.clone();
+        let mut changed = logistic(&mut out);
+        let bounds = implied_bounds(&out, deadline);
+        let roots: Vec<ExprId> = std::iter::once(out.objective)
+            .chain(out.constraints.iter().map(|c| c.body))
+            .collect();
+        let shared = products(&out, &roots);
+        for (k, root) in roots.into_iter().enumerate() {
+            if out.arena.is_linear(root) {
+                continue;
+            }
+            let mut sum = Collector::new(&out, &bounds, &shared);
+            sum.body(root);
+            if !sum.useful {
+                continue;
+            }
+            let Some(plan) = sum.plan() else { continue };
+            let id = plan.write(&mut out);
+            match k {
+                0 => out.objective = id,
+                _ => out.constraints[k - 1].body = id,
+            }
+            changed = true;
+        }
+        for k in 0..out.constraints.len() {
+            if let Some(body) = cone(&mut out, k, &bounds) {
+                let row = &mut out.constraints[k];
+                (row.body, row.sense, row.rhs) = (body, ConstraintSense::Le, 0.0);
+                changed = true;
+            }
+        }
+        let carrier = one_sided(&mut out);
+        (changed || carrier.is_some()).then(|| Rewritten {
+            lowered: Lowered::rewritten(model.clone(), out),
+            carrier,
+        })
+    }
+
+    pub(crate) fn model(&self) -> &ModelRepr {
+        self.lowered.model()
+    }
+
+    /// [`Lowered::judge`], with the carrier at the value its equation gives it.
+    pub(crate) fn judge(
+        &self,
+        mut found: discopt_core::bnb::spatial_solve::Solution,
+        opts: &discopt_core::bnb::spatial_solve::SolveOptions,
+        deadline: Option<Instant>,
+    ) -> discopt_core::bnb::spatial_solve::Solution {
+        if let (Some((t, row)), Some(x)) = (self.carrier, &mut found.x) {
+            let row = &self.lowered.base().constraints[row];
+            let arena = &self.lowered.base().arena;
+            let last = x[t];
+            x[t] = 0.0;
+            let rest = arena.evaluate(row.body, x);
+            x[t] = 1.0;
+            let slope = arena.evaluate(row.body, x) - rest;
+            let value = (row.rhs - rest) / slope;
+            x[t] = if value.is_finite() { value } else { last };
+        }
+        self.lowered.judge(found, opts, deadline)
+    }
+}
+
+/// Write the logistic quotients of `model` as sigmoids, wherever they are.
+fn logistic(model: &mut ModelRepr) -> bool {
+    let n = model.arena.len();
+    let has = |f: fn(&ExprNode) -> bool| (0..n).any(|k| f(model.arena.get(ExprId(k))));
+    let exp = |e: &ExprNode| {
+        let ExprNode::FunctionCall { func, .. } = e else {
+            return false;
+        };
+        *func == MathFunc::Exp
+    };
+    let div = |e: &ExprNode| matches!(e, ExprNode::BinaryOp { op: BinOp::Div, .. });
+    if !has(exp) || !has(div) {
+        return false;
+    }
+    let mut arena = ExprArena::new();
+    let mut at: Vec<ExprId> = Vec::with_capacity(n);
+    let mut changed = false;
+    for k in 0..n {
+        let node = model.arena.get(ExprId(k)).clone();
+        let new = match &node {
+            ExprNode::BinaryOp {
+                op: BinOp::Div,
+                left,
+                right,
+            } => as_logistic(&model.arena, *left, *right),
+            _ => None,
+        };
+        let id = if let Some((constant, factor, u)) = new {
+            changed = true;
+            let args = vec![at[u.0]];
+            let func = MathFunc::Sigmoid;
+            let s = arena.add(ExprNode::FunctionCall { func, args });
+            let s = scaled(&mut arena, factor, s);
+            plus(&mut arena, vec![s], constant)
+        } else {
+            arena.add(moved(node, &at))
+        };
+        at.push(id);
+    }
+    if changed {
+        model.objective = at[model.objective.0];
+        for c in &mut model.constraints {
+            c.body = at[c.body.0];
+        }
+        model.arena = arena;
+    }
+    changed
+}
+
+/// `node` with its operands at their new places.
+fn moved(mut node: ExprNode, at: &[ExprId]) -> ExprNode {
+    match &mut node {
+        ExprNode::BinaryOp { left, right, .. } | ExprNode::MatMul { left, right } => {
+            (*left, *right) = (at[left.0], at[right.0]);
+        }
+        ExprNode::UnaryOp { operand, .. } | ExprNode::Sum { operand, .. } => {
+            *operand = at[operand.0];
+        }
+        ExprNode::FunctionCall { args: list, .. } | ExprNode::SumOver { terms: list } => {
+            list.iter_mut().for_each(|id| *id = at[id.0]);
+        }
+        ExprNode::Index { base, .. } => *base = at[base.0],
+        ExprNode::Constant(_)
+        | ExprNode::ConstantArray(..)
+        | ExprNode::Variable { .. }
+        | ExprNode::Parameter { .. } => {}
+    }
+    node
+}
+
+/// `left / right` as `(p, q, u)` for `p + q sigmoid(u)`.
+fn as_logistic(arena: &ExprArena, left: ExprId, right: ExprId) -> Option<(f64, f64, ExprId)> {
+    let mut u = None;
+    let (c, d) = in_exp(arena, right, &mut u)?;
+    let (a, b) = in_exp(arena, left, &mut u)?;
+    if c != d || c.is_zero() {
+        return None;
+    }
+    let (p, q) = (&a / &c, (b - a) / &c);
+    Some((written(&p)?, written(&q)?, u?))
+}
+
+/// `root` as `a + b e^u` for one `u` of the whole quotient.
+fn in_exp(arena: &ExprArena, root: ExprId, u: &mut Option<ExprId>) -> Option<(Q, Q)> {
+    let mut sum = (Q::zero(), Q::zero());
+    for (s, id) in summands(arena, root) {
+        match arena.get(id) {
+            ExprNode::Constant(v) => sum.0 += s * exact(*v)?,
+            ExprNode::FunctionCall {
+                func: MathFunc::Exp,
+                args,
+            } => {
+                if u.is_some_and(|u| !same(arena, u, args[0])) {
+                    return None;
+                }
+                *u = Some(args[0]);
+                sum.1 += s;
+            }
+            _ => return None,
+        }
+    }
+    Some(sum)
+}
+
+/// Whether two small expressions are written alike.
+fn same(arena: &ExprArena, a: ExprId, b: ExprId) -> bool {
+    let mut stack = vec![(a, b)];
+    let mut left = 200;
+    while let Some((a, b)) = stack.pop() {
+        if a == b {
+            continue;
+        }
+        left -= 1;
+        if left == 0 {
+            return false;
+        }
+        use ExprNode as N;
+        match (arena.get(a), arena.get(b)) {
+            (N::Constant(x), N::Constant(y)) if x == y => {}
+            (N::Variable { index: x, .. }, N::Variable { index: y, .. }) if x == y => {}
+            (N::UnaryOp { op: p, operand: x }, N::UnaryOp { op: q, operand: y }) if p == q => {
+                stack.push((*x, *y));
+            }
+            (
+                N::BinaryOp { op: p, left, right },
+                N::BinaryOp {
+                    op: q,
+                    left: l,
+                    right: r,
+                },
+            ) if p == q => stack.extend([(*left, *l), (*right, *r)]),
+            (N::SumOver { terms: x }, N::SumOver { terms: y }) if x.len() == y.len() => {
+                stack.extend(x.iter().copied().zip(y.iter().copied()));
+            }
+            (N::FunctionCall { func: p, args: x }, N::FunctionCall { func: q, args: y })
+                if p == q && x.len() == y.len() =>
+            {
+                stack.extend(x.iter().copied().zip(y.iter().copied()));
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// The terms of the sum `root` is, each with an exact factor.
+fn summands(arena: &ExprArena, root: ExprId) -> Vec<(Q, ExprId)> {
+    let mut out = Vec::new();
+    let mut stack = vec![(Q::one(), root)];
+    let number = |id: ExprId| match arena.get(id) {
+        ExprNode::Constant(v) => exact(*v),
+        _ => None,
+    };
+    while let Some((s, id)) = stack.pop() {
+        match arena.get(id) {
+            ExprNode::UnaryOp {
+                op: UnOp::Neg,
+                operand,
+            } => stack.push((-s, *operand)),
+            ExprNode::SumOver { terms } => {
+                stack.extend(terms.iter().rev().map(|&t| (s.clone(), t)));
+            }
+            ExprNode::BinaryOp { op, left, right } => match op {
+                BinOp::Add => stack.extend([(s.clone(), *right), (s, *left)]),
+                BinOp::Sub => stack.extend([(-s.clone(), *right), (s, *left)]),
+                BinOp::Mul if number(*left).is_some() => {
+                    stack.push((s * number(*left).expect("checked"), *right));
+                }
+                BinOp::Mul if number(*right).is_some() => {
+                    stack.push((s * number(*right).expect("checked"), *left));
+                }
+                BinOp::Div if number(*right).is_some_and(|c| !c.is_zero()) => {
+                    stack.push((s / number(*right).expect("checked"), *left));
+                }
+                _ => out.push((s, id)),
+            },
+            _ => out.push((s, id)),
+        }
+    }
+    out
+}
+
+/// The factors of the product `root` is, and a number.
+fn factors(arena: &ExprArena, root: ExprId) -> (Q, Vec<ExprId>) {
+    let (mut scale, mut out) = (Q::one(), Vec::new());
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        match arena.get(id) {
+            ExprNode::BinaryOp {
+                op: BinOp::Mul,
+                left,
+                right,
+            } => stack.extend([*right, *left]),
+            ExprNode::UnaryOp {
+                op: UnOp::Neg,
+                operand,
+            } => {
+                scale = -scale;
+                stack.push(*operand);
+            }
+            _ => out.push(id),
+        }
+    }
+    (scale, out)
+}
+
+/// `q` as a number, if it has one that is not zero for a `q` that is not.
+fn written(q: &Q) -> Option<f64> {
+    let v = q.to_f64()?;
+    (v.is_finite() && (v != 0.0 || q.is_zero())).then_some(v)
+}
+
+fn scaled(arena: &mut ExprArena, by: f64, id: ExprId) -> ExprId {
+    crate::model::scaled(arena, by, id)
+}
+
+fn plus(arena: &mut ExprArena, mut terms: Vec<ExprId>, constant: f64) -> ExprId {
+    if constant != 0.0 || terms.is_empty() {
+        terms.push(arena.add(ExprNode::Constant(constant)));
+    }
+    crate::model::sum_of(arena, terms)
+}
+
+/// The products of two variables among the terms of `roots`.
+fn products(model: &ModelRepr, roots: &[ExprId]) -> HashSet<(usize, usize)> {
+    let mut out = HashSet::new();
+    for &root in roots {
+        for (_, term) in summands(&model.arena, root) {
+            let mut read = Vec::new();
+            for part in factors(&model.arena, term).1 {
+                match model.arena.get(part) {
+                    ExprNode::Constant(_) => {}
+                    ExprNode::Variable { index, .. } => read.push(*index),
+                    _ => read.push(usize::MAX),
+                }
+            }
+            if let [i, j] = read[..] {
+                out.insert((i.min(j), i.max(j)));
+            }
+        }
+    }
+    out
+}
+
+/// Adds up a body.
+struct Collector<'a> {
+    model: &'a ModelRepr,
+    bounds: &'a [(f64, f64)],
+    /// The products of two variables the model has as it is.
+    shared: &'a HashSet<(usize, usize)>,
+    /// The part of degree two at most.
+    poly: Poly,
+    /// `multiplier * log(argument)`, by argument.
+    logs: Vec<(Affine, Affine)>,
+    /// What stays as it is.
+    rest: Vec<(Q, ExprId)>,
+    /// Whether a product was written out, or a logarithm taken apart or met again.
+    useful: bool,
+}
+
+impl<'a> Collector<'a> {
+    fn new(
+        model: &'a ModelRepr,
+        bounds: &'a [(f64, f64)],
+        shared: &'a HashSet<(usize, usize)>,
+    ) -> Self {
+        Collector {
+            model,
+            bounds,
+            shared,
+            poly: Poly::default(),
+            logs: Vec::new(),
+            rest: Vec::new(),
+            useful: false,
+        }
+    }
+
+    fn body(&mut self, root: ExprId) {
+        for (s, id) in summands(&self.model.arena, root) {
+            if !self.term(&s, id) {
+                self.rest.push((s, id));
+            }
+        }
+    }
+
+    fn poly_of(&self, id: ExprId) -> Option<Poly> {
+        let plain = |j: usize| Poly::line(j, Q::one(), Q::zero());
+        Poly::of(self.model, id, &plain)
+    }
+
+    fn affine(&self, id: ExprId) -> Option<Affine> {
+        Affine::of(&self.poly_of(id)?)
+    }
+
+    /// Take in `s * id`; `false` leaves everything as it was.
+    fn term(&mut self, s: &Q, id: ExprId) -> bool {
+        let (sign, parts) = factors(&self.model.arena, id);
+        let s = s * sign;
+        // One factor may hold logarithms; of the others two may vary.
+        let mut affine: Vec<Affine> = Vec::new();
+        let mut scale = s;
+        let mut logs: Option<(Affine, Vec<(Q, Affine)>)> = None;
+        for part in parts {
+            if let Some(a) = self.affine(part) {
+                match a.terms.is_empty() {
+                    true => scale *= a.constant,
+                    false => affine.push(a),
+                }
+                continue;
+            }
+            if logs.is_some() {
+                return false;
+            }
+            match self.with_logs(part) {
+                Some((own, found)) => {
+                    affine.extend(own);
+                    logs = Some(found);
+                }
+                None => return false,
+            }
+        }
+        if let Some((free, found)) = logs {
+            if affine.len() > 1 {
+                return false;
+            }
+            let multiplier = affine.pop().unwrap_or_else(|| Affine::new(Q::one()));
+            if !free.terms.is_empty() && !multiplier.terms.is_empty() {
+                return false;
+            }
+            let free = match free.terms.is_empty() {
+                true => multiplier.times(&free.constant),
+                false => free.times(&multiplier.constant),
+            };
+            self.linear(&free, &scale);
+            for (c, argument) in found {
+                self.log(multiplier.times(&(c * &scale)), argument);
+            }
+            return true;
+        }
+        match affine.as_slice() {
+            [] => self.poly.add(Vec::new(), scale),
+            [a] => self.linear(&a.clone(), &scale),
+            // Squares keep their form, which is convex.
+            [a, b] if !proportional(a, b) && self.pays(a, b) => {
+                let (a, b) = (poly(a), poly(b));
+                let mut work = 0;
+                let Some(p) = a.times(&b, &mut work) else {
+                    return false;
+                };
+                self.useful |= a.0.len() > 1 || b.0.len() > 1;
+                let sum = std::mem::take(&mut self.poly);
+                self.poly = sum.plus(p, &scale);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Whether to write a product out. It pays only where a product of two variables it
+    /// gives is there already (`performance-plan.md` §83), and in a box declared open `x (y - z)`
+    /// itself is what bounds `x`.
+    fn pays(&self, a: &Affine, b: &Affine) -> bool {
+        let single = |a: &Affine| a.terms.len() == 1 && a.constant.is_zero();
+        if single(a) && single(b) {
+            return true;
+        }
+        let closed = |&j: &usize| {
+            let v = &self.model.variables[j];
+            v.lb[0] > -INF && v.ub[0] < INF
+        };
+        let mut pairs = (a.terms.keys()).flat_map(|&i| b.terms.keys().map(move |&j| (i, j)));
+        a.terms.keys().chain(b.terms.keys()).all(closed)
+            && pairs.any(|(i, j)| self.shared.contains(&(i.min(j), i.max(j))))
+    }
+
+    fn linear(&mut self, a: &Affine, times: &Q) {
+        let sum = std::mem::take(&mut self.poly);
+        self.poly = sum.plus(poly(a), times);
+    }
+
+    fn is_positive(&self, a: &Affine) -> bool {
+        a.range(self.bounds).is_some_and(|r| r.0.is_positive())
+    }
+
+    /// A factor with logarithms: an affine factor of its own, if it has one, and
+    /// `affine + sum c log(argument)`.
+    #[allow(clippy::type_complexity)]
+    fn with_logs(&mut self, id: ExprId) -> Option<(Option<Affine>, (Affine, Vec<(Q, Affine)>))> {
+        let mut found = Vec::new();
+        let arena = &self.model.arena;
+        if let ExprNode::FunctionCall { func, args } = arena.get(id) {
+            if matches!(func, MathFunc::Entropy | MathFunc::Centropy) {
+                let x = self.affine(args[0])?;
+                self.parts(args[0], Q::one(), &mut found)?;
+                if *func == MathFunc::Centropy {
+                    self.parts(args[1], -Q::one(), &mut found)?;
+                    self.useful = true;
+                }
+                return Some((Some(x), (Affine::new(Q::zero()), found)));
+            }
+        }
+        let mut free = Affine::new(Q::zero());
+        for (s, t) in summands(arena, id) {
+            match arena.get(t) {
+                ExprNode::FunctionCall {
+                    func: MathFunc::Log,
+                    args,
+                } => self.parts(args[0], s, &mut found)?,
+                _ => free.add(&self.affine(t)?, &s),
+            }
+        }
+        Some((None, (free, found)))
+    }
+
+    /// `s * log(id)` as logarithms of positive affine arguments.
+    fn parts(&mut self, id: ExprId, s: Q, out: &mut Vec<(Q, Affine)>) -> Option<()> {
+        if let Some(a) = self.affine(id) {
+            if !self.is_positive(&a) {
+                return None;
+            }
+            out.push((s, a));
+            return Some(());
+        }
+        let ExprNode::BinaryOp { op, left, right } = self.model.arena.get(id) else {
+            return None;
+        };
+        let other = match op {
+            BinOp::Mul => s.clone(),
+            BinOp::Div => -s.clone(),
+            _ => return None,
+        };
+        self.parts(*left, s, out)?;
+        self.parts(*right, other, out)?;
+        self.useful = true;
+        Some(())
+    }
+
+    fn log(&mut self, multiplier: Affine, argument: Affine) {
+        let Some(lead) = argument.terms.values().next().map(|c| c.abs()) else {
+            // The logarithm of a number.
+            let v = argument.constant.to_f64().map_or(f64::NAN, f64::ln);
+            if let Some(v) = exact(v) {
+                self.linear(&multiplier, &v);
+            }
+            return;
+        };
+        // `log(k a) = log k + log a`: the first coefficient becomes 1 or -1.
+        let mut argument = argument;
+        if !lead.is_one() {
+            if let Some(v) = lead.to_f64().and_then(|v| exact(v.ln())) {
+                self.linear(&multiplier, &v);
+                argument = argument.times(&(Q::one() / lead));
+            }
+        }
+        match self.logs.iter_mut().find(|l| l.0 == argument) {
+            Some((_, sum)) => {
+                sum.add(&multiplier, &Q::one());
+                self.useful = true;
+            }
+            None => self.logs.push((argument, multiplier)),
+        }
+    }
+
+    /// What to write, or `None` when a number of it cannot be.
+    fn plan(self) -> Option<Plan> {
+        let mut plan = Plan::default();
+        let mut poly: Vec<_> = self.poly.0.iter().collect();
+        poly.sort_by(|a, b| a.0.cmp(b.0));
+        for (m, c) in poly {
+            let c = written(c)?;
+            match m.as_slice() {
+                [] => plan.constant = c,
+                m => plan.products.push((c, m.to_vec())),
+            }
+        }
+        for (s, id) in &self.rest {
+            plan.rest.push((written(s)?, *id));
+        }
+        let mut dust = DUST;
+        for (argument, multiplier) in &self.logs {
+            // `multiplier = r * argument + left` for the `r` with the shortest `left`.
+            let mut ratios: Vec<Q> = (argument.terms.iter())
+                .map(|(j, c)| multiplier.terms.get(j).map_or_else(Q::zero, |m| m / c))
+                .collect();
+            if !argument.constant.is_zero() {
+                ratios.push(&multiplier.constant / &argument.constant);
+            }
+            let mut best = (multiplier.clone(), Q::zero(), 0.0);
+            for r in ratios {
+                let mut left = multiplier.clone();
+                left.add(argument, &-r.clone());
+                let used = self.sweep(&mut left, argument, dust);
+                if left.len() < best.0.len() {
+                    best = (left, r, used);
+                }
+            }
+            let (left, r, used) = best;
+            dust -= used;
+            plan.logs.push(PlannedLog {
+                argument: line(argument)?,
+                entropy: written(&r)?,
+                left: line(&left)?,
+            });
+        }
+        Some(plan)
+    }
+
+    /// Leave out of `left * log(argument)` what changes it by `most` at most over the
+    /// whole box, and return by how much.
+    fn sweep(&self, left: &mut Affine, argument: &Affine, most: f64) -> f64 {
+        let Some((low, high)) = argument.range(self.bounds) else {
+            return 0.0;
+        };
+        let size = |q: &Q| q.to_f64().map_or(f64::INFINITY, |v| v.ln().abs());
+        let size = size(&low).max(size(&high)) * (1.0 + 1e-9);
+        let mut costs: Vec<(f64, Option<usize>)> = Vec::new();
+        let big = |a: &Q| a.to_f64().map_or(f64::INFINITY, f64::abs);
+        if !left.constant.is_zero() {
+            costs.push((big(&left.constant) * size, None));
+        }
+        for (&j, c) in &left.terms {
+            let reach = self.bounds[j].0.abs().max(self.bounds[j].1.abs());
+            costs.push((big(c) * reach * size, Some(j)));
+        }
+        costs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut used = 0.0;
+        for (cost, j) in costs {
+            if cost.is_nan() || used + cost > most {
+                break;
+            }
+            used += cost;
+            match j {
+                Some(j) => {
+                    left.terms.remove(&j);
+                }
+                None => left.constant = Q::zero(),
+            }
+        }
+        used
+    }
+}
+
+fn poly(a: &Affine) -> Poly {
+    let mut p = Poly::constant(a.constant.clone());
+    for (&j, c) in &a.terms {
+        p.add(vec![(j, 1)], c.clone());
+    }
+    p
+}
+
+/// Whether `b` is a multiple of `a`, both not constant.
+fn proportional(a: &Affine, b: &Affine) -> bool {
+    let (Some((j, c)), true) = (a.terms.iter().next(), a.terms.len() == b.terms.len()) else {
+        return false;
+    };
+    let Some(d) = b.terms.get(j) else {
+        return false;
+    };
+    a.times(&(d / c)) == *b
+}
+
+type Line = (Vec<(usize, f64)>, f64);
+
+fn line(a: &Affine) -> Option<Line> {
+    let terms: Option<Vec<_>> = (a.terms.iter())
+        .map(|(&j, c)| Some((j, written(c)?)))
+        .collect();
+    Some((terms?, written(&a.constant)?))
+}
+
+struct PlannedLog {
+    argument: Line,
+    entropy: f64,
+    left: Line,
+}
+
+#[derive(Default)]
+struct Plan {
+    products: Vec<(f64, Vec<(usize, u32)>)>,
+    constant: f64,
+    rest: Vec<(f64, ExprId)>,
+    logs: Vec<PlannedLog>,
+}
+
+impl Plan {
+    fn write(self, model: &mut ModelRepr) -> ExprId {
+        let names: Vec<String> = model.variables.iter().map(|v| v.name.clone()).collect();
+        let arena = &mut model.arena;
+        let var = |arena: &mut ExprArena, index: usize| {
+            arena.add(ExprNode::Variable {
+                name: names[index].clone(),
+                index,
+                size: 1,
+                shape: vec![],
+            })
+        };
+        let mul = |arena: &mut ExprArena, left, right| {
+            let op = BinOp::Mul;
+            arena.add(ExprNode::BinaryOp { op, left, right })
+        };
+        let mut terms = Vec::new();
+        for (c, m) in self.products {
+            let mut product: Option<ExprId> = None;
+            for (j, p) in m {
+                let mut x = var(arena, j);
+                if p > 1 {
+                    let (op, left) = (BinOp::Pow, x);
+                    let right = arena.add(ExprNode::Constant(f64::from(p)));
+                    x = arena.add(ExprNode::BinaryOp { op, left, right });
+                }
+                product = Some(product.map_or(x, |p| mul(arena, p, x)));
+            }
+            let product = product.expect("a constant is no product");
+            terms.push(scaled(arena, c, product));
+        }
+        for (c, id) in self.rest {
+            terms.push(scaled(arena, c, id));
+        }
+        for log in self.logs {
+            let parts = (log.argument.0.iter())
+                .map(|&(j, c)| {
+                    let x = var(arena, j);
+                    scaled(arena, c, x)
+                })
+                .collect();
+            let args = vec![plus(arena, parts, log.argument.1)];
+            if log.entropy != 0.0 {
+                let func = MathFunc::Entropy;
+                let e = arena.add(ExprNode::FunctionCall {
+                    func,
+                    args: args.clone(),
+                });
+                terms.push(scaled(arena, log.entropy, e));
+            }
+            if log.left.0.is_empty() && log.left.1 == 0.0 {
+                continue;
+            }
+            let func = MathFunc::Log;
+            let e = arena.add(ExprNode::FunctionCall { func, args });
+            for (j, c) in log.left.0 {
+                let x = var(arena, j);
+                let product = mul(arena, x, e);
+                terms.push(scaled(arena, c, product));
+            }
+            if log.left.1 != 0.0 {
+                terms.push(scaled(arena, log.left.1, e));
+            }
+        }
+        plus(arena, terms, self.constant)
+    }
+}
+
+/// Most variables of a cone.
+const MAX_CONE: usize = 60;
+
+/// Row `k` as `norm - affine`, if it is a second-order cone in squared form.
+fn cone(model: &mut ModelRepr, k: usize, bounds: &[(f64, f64)]) -> Option<ExprId> {
+    let row = &model.constraints[k];
+    if model.arena.is_linear(row.body) {
+        return None;
+    }
+    // `p <= 0`
+    let sign = match row.sense {
+        ConstraintSense::Le => Q::one(),
+        ConstraintSense::Ge => -Q::one(),
+        ConstraintSense::Eq => return None,
+    };
+    let plain = |j: usize| Poly::line(j, Q::one(), Q::zero());
+    let mut p = Poly::of(model, row.body, &plain)?;
+    p.add(Vec::new(), -exact(row.rhs)?);
+    let mut p = Poly::default().plus(p, &sign);
+    if p.0.keys().any(|m| m.iter().map(|t| t.1).sum::<u32>() > 2) {
+        return None;
+    }
+    // The one negative term: `t^2`, or a product of two variables without squares.
+    let square = |j: usize| p.0.get(&vec![(j, 2)]).cloned().unwrap_or_else(Q::zero);
+    let mut vars: Vec<usize> = p.0.keys().flatten().map(|t| t.0).collect();
+    vars.sort_unstable();
+    vars.dedup();
+    if vars.len() > MAX_CONE {
+        return None;
+    }
+    let below: Vec<usize> = vars
+        .iter()
+        .copied()
+        .filter(|&j| square(j).is_negative())
+        .collect();
+    let head: Monomial = match below.as_slice() {
+        [t] => vec![(*t, 2)],
+        [] => {
+            let flat = |m: &&Monomial| matches!(m.as_slice(), [(y, 1), (z, 1)] if square(*y).is_zero() && square(*z).is_zero());
+            let mut found = p.0.keys().filter(flat);
+            let one = found.next()?.clone();
+            if found.next().is_some() {
+                return None;
+            }
+            one
+        }
+        _ => return None,
+    };
+    let k = -p.0.remove(&head)?;
+    let own = |j: usize| head.iter().any(|t| t.0 == j);
+    if !k.is_positive()
+        || head.iter().any(|t| bounds[t.0].0 < 0.0)
+        || p.0.keys().flatten().any(|t| own(t.0))
+    {
+        return None;
+    }
+    vars.retain(|&j| !own(j));
+    let mut squares = squares(&p, &vars)?;
+    let bound = match head.as_slice() {
+        [(t, _)] => {
+            squares.iter_mut().for_each(|s| s.0 = &s.0 / &k);
+            vec![(*t, 1.0)]
+        }
+        head => {
+            let (y, z) = (head[0].0, head[1].0);
+            let by = Q::from_integer(4.into()) / &k;
+            squares.iter_mut().for_each(|s| s.0 = &s.0 * &by);
+            let mut apart = Affine::new(Q::zero());
+            apart.terms.insert(y, Q::one());
+            apart.terms.insert(z, -Q::one());
+            squares.push((Q::one(), apart));
+            vec![(y, 1.0), (z, 1.0)]
+        }
+    };
+    let squares: Option<Vec<(f64, Line)>> = (squares.iter())
+        .map(|(w, a)| Some((written(w)?, line(a)?)))
+        .collect();
+    let squares = squares?;
+    let names: Vec<String> = model.variables.iter().map(|v| v.name.clone()).collect();
+    let arena = &mut model.arena;
+    let affine = |arena: &mut ExprArena, (terms, constant): &Line| {
+        let parts = (terms.iter())
+            .map(|&(index, c)| {
+                let x = arena.add(ExprNode::Variable {
+                    name: names[index].clone(),
+                    index,
+                    size: 1,
+                    shape: vec![],
+                });
+                scaled(arena, c, x)
+            })
+            .collect();
+        plus(arena, parts, *constant)
+    };
+    let mut terms = Vec::new();
+    for (w, a) in &squares {
+        if a.0.is_empty() {
+            terms.push(arena.add(ExprNode::Constant(w * a.1 * a.1)));
+            continue;
+        }
+        let (op, left) = (BinOp::Pow, affine(arena, a));
+        let right = arena.add(ExprNode::Constant(2.0));
+        let s = arena.add(ExprNode::BinaryOp { op, left, right });
+        terms.push(scaled(arena, *w, s));
+    }
+    let args = vec![plus(arena, terms, 0.0)];
+    let func = MathFunc::Sqrt;
+    let norm = arena.add(ExprNode::FunctionCall { func, args });
+    let bound = affine(arena, &(bound, 0.0));
+    let bound = scaled(arena, -1.0, bound);
+    Some(plus(arena, vec![norm, bound], 0.0))
+}
+
+/// `p`, of degree two over `vars`, as `sum w a^2` with every `w` positive: a Cholesky
+/// factorisation without roots of its matrix over `(vars, 1)`, in exact arithmetic.
+fn squares(p: &Poly, vars: &[usize]) -> Option<Vec<(Q, Affine)>> {
+    let n = vars.len();
+    let mut a = vec![vec![Q::zero(); n + 1]; n + 1];
+    let at = |j: usize| vars.binary_search(&j).ok();
+    let half = Q::new(1.into(), 2.into());
+    for (m, c) in &p.0 {
+        let (i, j, whole) = match m.as_slice() {
+            [] => (n, n, true),
+            [(j, 1)] => (at(*j)?, n, false),
+            [(j, 2)] => (at(*j)?, at(*j)?, true),
+            [(i, 1), (j, 1)] => (at(*i)?, at(*j)?, false),
+            _ => return None,
+        };
+        let c = if whole { c.clone() } else { c * &half };
+        a[i][j] = c.clone();
+        a[j][i] = c;
+    }
+    let mut out = Vec::new();
+    for i in 0..=n {
+        let pivot = a[i][i].clone();
+        if pivot.is_negative() {
+            return None;
+        }
+        if pivot.is_zero() {
+            if a[i][i + 1..].iter().any(|v| !v.is_zero()) {
+                return None;
+            }
+            continue;
+        }
+        let row: Vec<Q> = a[i].iter().map(|v| v / &pivot).collect();
+        for below in &mut a[i + 1..] {
+            let by = below[i].clone();
+            if by.is_zero() {
+                continue;
+            }
+            for (v, up) in below.iter_mut().zip(&row).skip(i + 1) {
+                *v -= up * &by;
+            }
+        }
+        let mut line = Affine::new(row[n].clone());
+        for j in (i..n).filter(|&j| !row[j].is_zero()) {
+            line.terms.insert(vars[j], row[j].clone());
+        }
+        out.push((pivot, line));
+    }
+    Some(out)
+}
+
+/// Where the objective is a free variable `t` that one equation defines, drop the side of
+/// the equation that the objective never pushes `t` against. Returns `t` and the row.
+///
+/// The end of `t` it is pushed to must be open: against a bound the dropped side counts.
+fn one_sided(model: &mut ModelRepr) -> Option<(usize, usize)> {
+    let plain = |j: usize| Poly::line(j, Q::one(), Q::zero());
+    let objective = Affine::of(&Poly::of(model, model.objective, &plain)?)?;
+    let (&t, factor) = objective.terms.iter().next()?;
+    if objective.terms.len() != 1 || model.variables[t].var_type != VarType::Continuous {
+        return None;
+    }
+    let down = factor.is_positive() == (model.objective_sense == ObjectiveSense::Minimize);
+    let v = &model.variables[t];
+    let open = if down {
+        v.lb[0] <= -INF
+    } else {
+        v.ub[0] >= INF
+    };
+    if !open {
+        return None;
+    }
+    let mut row = None;
+    for (k, c) in model.constraints.iter().enumerate() {
+        if reads(&model.arena, c.body, t) && row.replace(k).is_some() {
+            return None;
+        }
+    }
+    let row = row?;
+    let c = &model.constraints[row];
+    if c.sense != ConstraintSense::Eq || model.arena.is_linear(c.body) {
+        return None;
+    }
+    let mut slope = Q::zero();
+    for (s, id) in summands(&model.arena, c.body) {
+        match model.arena.get(id) {
+            ExprNode::Variable { index, .. } if *index == t => slope += s,
+            _ if reads(&model.arena, id, t) => return None,
+            _ => {}
+        }
+    }
+    if slope.is_zero() {
+        return None;
+    }
+    // `t` pushed down is held by `slope t + g >= rhs` for a positive slope.
+    model.constraints[row].sense = match slope.is_positive() == down {
+        true => ConstraintSense::Ge,
+        false => ConstraintSense::Le,
+    };
+    Some((t, row))
+}
+
+fn reads(arena: &ExprArena, root: ExprId, t: usize) -> bool {
+    let mut seen = HashSet::new();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let node = arena.get(id);
+        if matches!(node, ExprNode::Variable { index, .. } if *index == t) {
+            return true;
+        }
+        match discopt_core::bnb::point_check::operands(node) {
+            Ok(ids) => stack.extend(ids),
+            // Not an expression of scalars: say yes, which changes nothing.
+            Err(_) if !matches!(node, ExprNode::Variable { .. }) => return true,
+            Err(_) => {}
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Expr, Model, SolveOptions, SolveStatus, Var};
+
+    fn repr(m: &Model) -> ModelRepr {
+        crate::kept::Kept::of(m, None).split().0
+    }
+
+    /// The objectives of `m` as it is and rewritten agree over its box.
+    fn agree(m: &Model, bounds: &[(f64, f64)]) -> ModelRepr {
+        let before = repr(m);
+        let after = Rewritten::of(&before, None)
+            .expect("a rewrite")
+            .model()
+            .clone();
+        let mut state = 0x77u64;
+        for _ in 0..200 {
+            let x: Vec<f64> = (bounds.iter())
+                .map(|&(l, u)| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    l + (u - l) * ((state >> 11) as f64 / (1u64 << 53) as f64)
+                })
+                .collect();
+            let a = before.arena.evaluate(before.objective, &x);
+            let b = after.arena.evaluate(after.objective, &x);
+            assert!((a - b).abs() <= 1e-9 * (1.0 + a.abs()), "{a} {b} at {x:?}");
+        }
+        after
+    }
+
+    fn count(m: &ModelRepr, root: ExprId, func: MathFunc) -> usize {
+        let mut seen = HashSet::new();
+        let mut stack = vec![root];
+        let mut found = 0;
+        while let Some(id) = stack.pop() {
+            if seen.insert(id) {
+                let node = m.arena.get(id);
+                found += usize::from(
+                    matches!(node, ExprNode::FunctionCall { func: f, .. } if *f == func),
+                );
+                stack.extend(discopt_core::bnb::point_check::operands(node).unwrap_or_default());
+            }
+        }
+        found
+    }
+
+    fn three(low: f64, high: f64) -> (Model, Vec<Var>) {
+        let mut m = Model::new();
+        let x = (0..3)
+            .map(|_| m.add_var(VarType::Continuous, low, high).unwrap())
+            .collect();
+        (m, x)
+    }
+
+    #[test]
+    fn gibbs_terms_become_entropies() {
+        let (mut m, x) = three(0.01, 1.0);
+        let all = || 2.0 * x[0] + 3.0 * x[1] + x[2];
+        let of = |j: usize, c: f64| c * x[j] * (c * x[j] / all()).log();
+        let e: Expr = of(0, 2.0) + of(1, 3.0) + of(2, 1.0) + 0.5 * x[0];
+        m.set_objective(ObjectiveSense::Minimize, e).unwrap();
+        let after = agree(&m, &[(0.01, 1.0); 3]);
+        // `sum t_j log t_j - T log T`, and no product with a logarithm.
+        assert_eq!(count(&after, after.objective, MathFunc::Entropy), 4);
+        assert_eq!(count(&after, after.objective, MathFunc::Log), 0);
+    }
+
+    #[test]
+    fn a_logarithm_that_may_be_undefined_stays() {
+        let (mut m, x) = three(-1.0, 1.0);
+        let e: Expr = x[0] * (x[1] / (x[2] + 3.0)).log();
+        m.set_objective(ObjectiveSense::Minimize, e).unwrap();
+        assert!(Rewritten::of(&repr(&m), None).is_none());
+    }
+
+    #[test]
+    fn affine_products_are_added_up() {
+        let (mut m, x) = three(-2.0, 5.0);
+        let e = (x[0] + 2.0 * x[1]) * (x[2] - 1.0) - (x[0] - x[1]) * (x[2] + 4.0);
+        m.set_objective(ObjectiveSense::Minimize, e.clone())
+            .unwrap();
+        // No product of it is there already.
+        assert!(Rewritten::of(&repr(&m), None).is_none());
+        m.add_constraint(0.0, x[1] * x[2], 9.0).unwrap();
+        m.set_objective(ObjectiveSense::Minimize, e).unwrap();
+        agree(&m, &[(-2.0, 5.0); 3]);
+        // `x0 x2` cancels.
+        let after = repr(&m);
+        let shared = HashSet::from([(1, 2)]);
+        let mut sum = Collector::new(&after, &[(-2.0, 5.0); 3], &shared);
+        sum.body(after.objective);
+        let products: Vec<_> = sum.poly.0.keys().filter(|m| m.len() > 1).collect();
+        assert_eq!(products, [&vec![(1, 1), (2, 1)]]);
+    }
+
+    #[test]
+    fn a_square_stays_one() {
+        let (mut m, x) = three(-2.0, 5.0);
+        let e = (x[0] + x[1]) * (x[0] + x[1]) + x[2];
+        m.set_objective(ObjectiveSense::Minimize, e).unwrap();
+        assert!(Rewritten::of(&repr(&m), None).is_none());
+    }
+
+    #[test]
+    fn logistic_quotients_become_sigmoids() {
+        let (mut m, x) = three(-3.0, 3.0);
+        let u = || x[0] - 2.0 * x[1];
+        let tanh = (1.0 - u().exp()) / (1.0 + u().exp());
+        let one = 3.0 / (1.0 + (-x[2] + 1.0).exp());
+        m.set_objective(ObjectiveSense::Minimize, tanh * x[2] + one)
+            .unwrap();
+        let after = agree(&m, &[(-3.0, 3.0); 3]);
+        assert_eq!(count(&after, after.objective, MathFunc::Sigmoid), 2);
+        assert_eq!(count(&after, after.objective, MathFunc::Exp), 0);
+    }
+
+    /// `min t, t = f(x)`: the relaxed equation gives the same answer, in either sense and
+    /// with either sign of `t`, and the point satisfies the equation.
+    #[test]
+    fn a_defined_objective_loses_a_side() {
+        for (sense, sign) in [
+            (ObjectiveSense::Minimize, 1.0),
+            (ObjectiveSense::Minimize, -1.0),
+            (ObjectiveSense::Maximize, 1.0),
+            (ObjectiveSense::Maximize, -1.0),
+        ] {
+            let (mut m, x) = three(-2.0, 2.0);
+            let free = f64::INFINITY;
+            let t = m.add_var(VarType::Continuous, -free, free).unwrap();
+            let up = if sense == ObjectiveSense::Minimize {
+                1.0
+            } else {
+                -1.0
+            };
+            // The best value of the convex or concave side is `up * 1`.
+            let f = up * ((x[0] - 1.0).pow(2.0) + (x[1] + x[0]).pow(2.0) + 1.0) + 0.0 * x[2];
+            m.add_constraint(0.0, sign * t - sign * f, 0.0).unwrap();
+            m.set_objective(sense, 1.0 * t).unwrap();
+            let base = repr(&m);
+            let other = Rewritten::of(&base, None).expect("one side is enough");
+            assert_ne!(other.model().constraints[0].sense, ConstraintSense::Eq);
+            let s = crate::solve(&base, &SolveOptions::default()).unwrap();
+            assert_eq!(s.status, SolveStatus::Optimal);
+            assert!(
+                (s.objective.unwrap() - up).abs() < 1e-4,
+                "{:?}",
+                s.objective
+            );
+        }
+    }
+
+    /// Cones in both squared forms: the same points satisfy the row as before.
+    #[test]
+    fn squared_cones_become_norms() {
+        for (rotated, constant) in [(false, 0.0), (false, 0.5), (true, 0.0), (true, 0.5)] {
+            let (mut m, x) = three(-2.0, 2.0);
+            let y = m.add_var(VarType::Continuous, 0.0, 6.0).unwrap();
+            let z = m.add_var(VarType::Continuous, 0.0, 6.0).unwrap();
+            // Expanded, with cross and linear terms: `(x0 - x1 + 1)^2 + 2 (x1 + x2)^2 + c`.
+            let q = x[0].pow(2.0) + x[1].pow(2.0) + 1.0 - 2.0 * x[0] * x[1] + 2.0 * x[0]
+                - 2.0 * x[1]
+                + 2.0 * (x[1] + x[2]).pow(2.0)
+                + constant;
+            let cone = if rotated {
+                3.0 * y * z
+            } else {
+                3.0 * y.pow(2.0)
+            };
+            m.add_constraint(f64::NEG_INFINITY, q - cone, 0.0).unwrap();
+            m.set_objective(ObjectiveSense::Minimize, 1.0 * y + z)
+                .unwrap();
+            let before = repr(&m);
+            let after = Rewritten::of(&before, None)
+                .expect("a cone")
+                .model()
+                .clone();
+            let (a, b) = (&before.constraints[0], &after.constraints[0]);
+            assert_eq!(count(&after, b.body, MathFunc::Sqrt), 1);
+            let mut state = 0x99u64;
+            let mut both = [0, 0];
+            for _ in 0..2000 {
+                let p: Vec<f64> = (0..5)
+                    .map(|j| {
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        let u = (state >> 11) as f64 / (1u64 << 53) as f64;
+                        if j < 3 {
+                            4.0 * u - 2.0
+                        } else {
+                            6.0 * u
+                        }
+                    })
+                    .collect();
+                let old = before.arena.evaluate(a.body, &p) - a.rhs;
+                let new = after.arena.evaluate(b.body, &p) - b.rhs;
+                if old.abs() > 1e-9 {
+                    assert_eq!(old < 0.0, new < 0.0, "{old} {new} at {p:?}");
+                    both[usize::from(old < 0.0)] += 1;
+                }
+            }
+            assert!(both[0] > 100 && both[1] > 100, "{both:?}");
+        }
+    }
+
+    #[test]
+    fn a_hyperbola_is_no_cone() {
+        for shift in [-1.0f64, 1.0] {
+            let (mut m, x) = three(-2.0, 2.0);
+            let t = m.add_var(VarType::Continuous, 0.0, 2.0).unwrap();
+            // A negative constant makes the set one with a hole.
+            let body = x[0].pow(2.0) + x[1].pow(2.0) + shift - t.pow(2.0);
+            m.add_constraint(f64::NEG_INFINITY, body, 0.0).unwrap();
+            m.set_objective(ObjectiveSense::Minimize, 1.0 * x[2])
+                .unwrap();
+            let found = Rewritten::of(&repr(&m), None);
+            assert_eq!(found.is_some(), shift > 0.0);
+        }
+    }
+
+    #[test]
+    fn a_defined_objective_with_a_bound_keeps_both() {
+        let (mut m, x) = three(-2.0, 2.0);
+        let t = m.add_var(VarType::Continuous, 3.0, f64::INFINITY).unwrap();
+        m.add_constraint(0.0, t - x[0].pow(2.0), 0.0).unwrap();
+        m.set_objective(ObjectiveSense::Minimize, 1.0 * t).unwrap();
+        assert!(Rewritten::of(&repr(&m), None).is_none());
+    }
+}

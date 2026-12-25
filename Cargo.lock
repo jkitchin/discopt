@@ -167,6 +167,7 @@ name = "discopt-python"
 version = "0.2.3"
 dependencies = [
  "discopt-core",
+ "discopt-solver",
  "numpy",
  "pyo3",
 ]

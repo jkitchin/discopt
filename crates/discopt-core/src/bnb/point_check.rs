@@ -64,7 +64,7 @@ pub struct PointCheck<'m> {
 
 /// The operands of a node that is not a scalar variable, or what cannot be
 /// evaluated.
-pub(super) fn operands(node: &ExprNode) -> Result<Vec<ExprId>, String> {
+pub fn operands(node: &ExprNode) -> Result<Vec<ExprId>, String> {
     match node {
         ExprNode::Constant(_) => Ok(vec![]),
         ExprNode::ConstantArray(v, _) | ExprNode::Parameter { value: v, .. } if v.len() == 1 => {

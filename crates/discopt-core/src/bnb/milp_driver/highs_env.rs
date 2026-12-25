@@ -1986,6 +1986,8 @@ pub(super) struct HighsEnv<'a, 'b> {
     pub stop: Option<Stop>,
     gap_stop: bool,
     stall_redive_done: bool,
+    /// This is one worker of a parallel tree.
+    shares_tree: bool,
     /// Open subtrees on the search's node stack at the last limit check.
     open_on_stack: usize,
     /// Node separation's cuts (globally valid Gomory cuts found at nodes), offered to
@@ -4160,6 +4162,12 @@ impl SearchEnv for HighsEnv<'_, '_> {
         if let Some(d) = self.dbg.as_mut() {
             d.bound = d.bound.max(lb);
         }
+        // One worker of a parallel tree sees a share of it; the coordinator reports.
+        if !self.shares_tree && !super::in_sub_mip() {
+            let nodes = self.nodes.max(0) as usize;
+            let open = self.q.num_nodes() as usize + self.open_on_stack;
+            crate::clock::report(nodes, open, lb, inc.is_finite().then_some(inc));
+        }
         if gap_closed(self.lim, inc, lb) {
             self.gap_stop = true;
             return true;
@@ -4205,6 +4213,7 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
             stop: None,
             gap_stop: false,
             stall_redive_done: false,
+            shares_tree: false,
             open_on_stack: 0,
             pool: Vec::new(),
             pool_sigs: std::collections::HashSet::new(),

@@ -59,6 +59,52 @@ impl Drop for Watch {
     }
 }
 
+/// Where a search stands: nodes, open nodes, bound and best value.
+type Told = dyn FnMut(usize, usize, f64, Option<f64>);
+
+thread_local! {
+    static TELL: RefCell<Option<Box<Told>>> = const { RefCell::new(None) };
+    static NO_BOUND: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Ends what [`tell`] or [`hold_bound`] began.
+#[must_use = "it lasts only while this lives"]
+pub struct Telling(Option<Option<Box<Told>>>, bool);
+
+/// Have the linear search this thread starts report to `f`. Unlike a debug hook this
+/// changes nothing about the search: it only reads, and only on this thread.
+pub fn tell(f: Option<Box<Told>>) -> Telling {
+    Telling(Some(TELL.replace(f)), NO_BOUND.replace(false))
+}
+
+/// Report no bound for now: the one the search holds is not proved for the caller's model.
+pub fn hold_bound() -> Telling {
+    Telling(None, NO_BOUND.replace(true))
+}
+
+/// Tell the listener, if there is one, where the search stands.
+pub fn report(nodes: usize, open: usize, bound: f64, best: Option<f64>) {
+    TELL.with_borrow_mut(|f| {
+        if let Some(f) = f {
+            let bound = if NO_BOUND.get() {
+                f64::NEG_INFINITY
+            } else {
+                bound
+            };
+            f(nodes, open, bound, best);
+        }
+    });
+}
+
+impl Drop for Telling {
+    fn drop(&mut self) {
+        if let Some(f) = self.0.take() {
+            TELL.set(f);
+        }
+        NO_BOUND.set(self.1);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

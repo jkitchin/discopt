@@ -43,7 +43,11 @@ pub struct PounceLocal {
     n_vars: usize,
     options: Vec<(String, String)>,
     iterations: Cell<usize>,
+    /// The multipliers of the last run that converged: rows, lower and upper bounds.
+    last: RefCell<Option<LastMultipliers>>,
 }
+
+type LastMultipliers = (Vec<f64>, Vec<f64>, Vec<f64>);
 
 /// Why POUNCE does not take an option.
 #[derive(Debug, PartialEq)]
@@ -90,6 +94,7 @@ pub(crate) fn check_options(options: &[(String, String)]) -> Result<(), OptionFa
         n_vars: 1,
         options: options.to_vec(),
         iterations: Cell::new(0),
+        last: RefCell::new(None),
     };
     let case = NlVariation::default();
     match trial.run(&case, Duration::from_secs(1)) {
@@ -148,6 +153,7 @@ impl PounceLocal {
             n_vars: model.n_vars,
             options: Vec::new(),
             iterations: Cell::new(0),
+            last: RefCell::new(None),
         })
     }
 
@@ -220,6 +226,44 @@ impl LocalSolver for PounceLocal {
 }
 
 impl PounceLocal {
+    /// The multipliers of the rows of `model`, the one this was made from, and the
+    /// reduced costs of its variables, in its own sense: rates of the objective per unit
+    /// of a side or a bound. `None` when a solve from `x` does not converge.
+    pub(crate) fn multipliers(
+        &mut self,
+        x: &[f64],
+        model: &ModelRepr,
+        time: Duration,
+    ) -> Option<(Vec<f64>, Vec<f64>)> {
+        let lo: Vec<f64> = model.variables.iter().map(|v| v.lb[0]).collect();
+        let hi: Vec<f64> = model.variables.iter().map(|v| v.ub[0]).collect();
+        self.last = RefCell::new(None);
+        self.solve(x, &lo, &hi, time)?;
+        let last = self.last.take()?;
+        let sign = match model.objective_sense {
+            ObjectiveSense::Minimize => 1.0,
+            ObjectiveSense::Maximize => -1.0,
+        };
+        // POUNCE minimises `f + lambda g`, so a side that moves out by one gains `-lambda`.
+        let rows = last.0[..model.constraints.len()].iter();
+        let rows = rows.map(|v| -sign * v).collect();
+        let reduced = last.1[..self.n_vars].iter().zip(&last.2);
+        Some((rows, reduced.map(|(l, u)| sign * (l - u)).collect()))
+    }
+
+    /// Keep the multipliers of a converged run.
+    fn note(&self, status: ApplicationReturnStatus, nlp: &NlTnlp) {
+        let done = matches!(
+            status,
+            ApplicationReturnStatus::SolveSucceeded
+                | ApplicationReturnStatus::SolvedToAcceptableLevel
+        );
+        let (lambda, bounds) = (nlp.final_lambda(), nlp.final_bound_multipliers());
+        if let (true, Some(l), Some((a, b))) = (done, lambda, bounds) {
+            *self.last.borrow_mut() = Some((l.to_vec(), a.to_vec(), b.to_vec()));
+        }
+    }
+
     fn run(
         &self,
         case: &NlVariation,
@@ -261,6 +305,7 @@ impl PounceLocal {
         let (status, x) = if self.uses.is_empty() {
             let nlp = Rc::new(RefCell::new(nlp));
             let status = app.optimize_tnlp(Rc::clone(&nlp) as Rc<RefCell<dyn TNLP>>);
+            self.note(status, &nlp.borrow());
             let x = nlp.borrow().final_x().map(<[f64]>::to_vec);
             (status, x)
         } else {
@@ -269,6 +314,7 @@ impl PounceLocal {
                 uses: self.uses.clone(),
             }));
             let status = app.optimize_tnlp(Rc::clone(&nlp) as Rc<RefCell<dyn TNLP>>);
+            self.note(status, &nlp.borrow().inner);
             let x = nlp.borrow().inner.final_x().map(<[f64]>::to_vec);
             (status, x)
         };

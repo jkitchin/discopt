@@ -26,6 +26,8 @@ mod persistent_lp;
 mod relax_bindings;
 mod routing_bindings;
 mod sat_bindings;
+#[cfg(feature = "solver")]
+mod solver_bindings;
 mod spatial_bindings;
 mod spatial_build_bindings;
 mod tape_plan_bindings;
@@ -68,6 +70,8 @@ fn _large_alloc_probe(n_bytes: usize) -> (Option<u64>, Option<u64>, Option<u64>,
 #[pymodule]
 fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(version, m)?)?;
+    #[cfg(feature = "solver")]
+    m.add_function(wrap_pyfunction!(solver_bindings::solve_model_py, m)?)?;
     m.add_function(wrap_pyfunction!(_large_alloc_probe, m)?)?;
     m.add_function(wrap_pyfunction!(kkt_work_bindings::ipm_kkt_work_py, m)?)?;
     m.add_class::<batch::PyBatchDispatcher>()?;
