@@ -709,6 +709,13 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
         "_ep_deadline = _time.perf_counter() + _ep_budget",
         "residual",
     ),
+    # #2610: the same pass, with the same budget, where the Rust crate's search asks for a
+    # first point. Off with the crate under ``deterministic`` (``_crate_declines``).
+    (
+        "solver.py",
+        "deadline=time.perf_counter() + budget,",
+        "residual",
+    ),
     # #2723 (PR #2782): the primary's own deadline, fixed when its limit is sized
     # from the caller's ``time_limit``, so the scopes entered before ``solve_model``
     # are charged to it. The caller's limit, answering "when does the primary
@@ -1633,8 +1640,11 @@ def test_residual_count_is_visible():
     # the stop of the separable epigraph's LP and master rounds, which are count-capped;
     # and the test that reports an uncertified kernel run which used most of the time.
     # See KNOWN.
-    assert len(residual) == 40, (
-        f"the #912 residual inventory changed ({len(residual)} entries, expected 40). "
+    # 40 -> 41: the #2471 pass again (27 -> 28), asked for by the Rust crate's search
+    # (#2610) in place of the call before ``solve_model``, not beside it. The crate is not
+    # used under ``deterministic``; see its KNOWN entry.
+    assert len(residual) == 41, (
+        f"the #912 residual inventory changed ({len(residual)} entries, expected 41). "
         "If you converted one, drop it from KNOWN and lower this number; if you added "
         "one, convert it instead. This count is a deliberate resting point, not a "
         "backlog — see the module docstring for the evidence and the condition that "
