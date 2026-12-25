@@ -4,6 +4,8 @@
 //! [`discopt_core::bnb::spatial_solve`]. This crate adds what they lack, a local NLP
 //! solver ([`PounceLocal`]), and ties the two together in [`solve`]. [`Model`] is the
 //! way to build a model in a program, and [`Function`] puts a function of your own in it.
+//! With such a function a certificate is only as good as the range and the estimators you
+//! give it; see [`Operator`].
 //!
 //! The crate builds for `wasm32-wasip1` as it does natively:
 //! `cargo build --release --target wasm32-wasip1 -p discopt-solver`. A module has one
@@ -38,7 +40,21 @@ use std::time::Instant;
 /// MILP engine and one proven convex to a MILP with tangent cuts
 /// ([`discopt_core::bnb::convex_solve`]); any other to the spatial search. For both of
 /// these POUNCE finds the feasible points.
+///
+/// A model with an [`Operator`] is refused if the solve found its answers to contradict
+/// each other.
 pub fn solve(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRefusal> {
+    let answer = search(model, opts);
+    match discopt_core::operator::fault(model) {
+        Some(detail) => Err(BuildRefusal {
+            kind: RefusalKind::Operator,
+            detail,
+        }),
+        None => answer,
+    }
+}
+
+fn search(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRefusal> {
     if let Some(answer) = linear::solve_linear(model, opts) {
         return answer;
     }

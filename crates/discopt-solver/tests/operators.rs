@@ -189,3 +189,59 @@ fn a_point_without_a_value_is_not_feasible() {
     assert_eq!(s.status, SolveStatus::Optimal, "{s:?}");
     assert!(s.objective.unwrap().abs() <= 1e-4);
 }
+
+/// `t^2`, right and with one answer that is wrong.
+#[test]
+fn a_contradiction_is_refused() {
+    struct Square(&'static str);
+    impl Operator for Square {
+        fn value(&self, t: f64) -> f64 {
+            t * t
+        }
+        fn derivative(&self, t: f64) -> f64 {
+            2.0 * t
+        }
+        fn second_derivative(&self, _: f64) -> f64 {
+            2.0
+        }
+        fn range(&self, lower: f64, upper: f64) -> (f64, f64) {
+            let (a, b) = (lower * lower, upper * upper);
+            let low = if lower <= 0.0 && 0.0 <= upper {
+                0.0
+            } else {
+                a.min(b)
+            };
+            let off = if self.0 == "range" { 0.5 } else { 0.0 };
+            (low + off, a.max(b))
+        }
+        fn underestimator(&self, _: f64, _: f64, at: f64) -> Option<(f64, f64)> {
+            let off = if self.0 == "underestimator" { 0.5 } else { 0.0 };
+            Some((2.0 * at, off - at * at))
+        }
+        fn overestimator(&self, lower: f64, upper: f64, _: f64) -> Option<(f64, f64)> {
+            let off = if self.0 == "overestimator" { 0.5 } else { 0.0 };
+            Some((lower + upper, -lower * upper - off))
+        }
+    }
+    for wrong in ["", "range", "underestimator", "overestimator"] {
+        let square = Function::new(Square(wrong));
+        let mut m = Model::new();
+        let x = m.add_var(VarType::Continuous, -1.0, 2.0).unwrap();
+        let y = m.add_var(VarType::Continuous, -1.0, 2.0).unwrap();
+        m.set_objective(ObjectiveSense::Minimize, square.of(x) - x + x * y)
+            .unwrap();
+        match m.solve() {
+            Ok(s) => assert!(
+                wrong.is_empty() && s.status == SolveStatus::Optimal,
+                "{wrong}: {s:?}"
+            ),
+            Err(why) => {
+                assert_eq!(why.code(), "operator", "{wrong}: {why}");
+                assert!(
+                    !wrong.is_empty() && why.to_string().contains(wrong),
+                    "{why}"
+                );
+            }
+        }
+    }
+}

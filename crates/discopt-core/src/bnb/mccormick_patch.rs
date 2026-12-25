@@ -1010,8 +1010,8 @@ pub fn univariate_form_rows(
         let op = op.get();
         for at in [t_lo, 0.5 * (t_lo + t_hi), t_hi] {
             let sides = [
-                (-1.0, op.underestimator(t_lo, t_hi, at)),
-                (1.0, op.overestimator(t_lo, t_hi, at)),
+                (-1.0, op.line(true, t_lo, t_hi, at)),
+                (1.0, op.line(false, t_lo, t_hi, at)),
             ];
             for (s, line) in sides {
                 let Some((slope, constant)) = line else {

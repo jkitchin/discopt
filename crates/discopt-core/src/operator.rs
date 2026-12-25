@@ -6,14 +6,19 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
+
+use crate::expr::{ExprId, ExprNode, MathFunc, ModelRepr};
 
 /// A function of one argument, known to the solver only through these answers.
 ///
-/// `range` and the two estimators are what the bound of a solve rests on, and the solver
-/// cannot check them: one that is wrong makes a wrong answer look proven. They are for
-/// exact arithmetic; the solver adds its own room for rounding. [`check`] tests them at
-/// sample points.
+/// **A certificate is only as good as `range` and the two estimators.** The bound of a
+/// solve rests on them and the solver cannot prove them right: one that is wrong can cut
+/// off the optimum and still end as `Optimal`, or as `Infeasible` where there is a point.
+/// Each answer is compared with `value` at the ends and the middle of its interval, and a
+/// solve that finds a contradiction is refused. That catches some mistakes, not all;
+/// [`check`] tests more places. The answers are for exact arithmetic; the solver adds its
+/// own room for rounding.
 ///
 /// A solve may call these from several threads.
 pub trait Operator: Send + Sync {
@@ -45,7 +50,13 @@ pub trait Operator: Send + Sync {
 /// Relative room for the rounding in a range.
 const ROOM: f64 = 1e-12;
 
-static OPERATORS: RwLock<BTreeMap<u64, Arc<dyn Operator>>> = RwLock::new(BTreeMap::new());
+/// An operator and the first contradiction found in its answers.
+struct Entry {
+    operator: Box<dyn Operator>,
+    fault: OnceLock<String>,
+}
+
+static OPERATORS: RwLock<BTreeMap<u64, Arc<Entry>>> = RwLock::new(BTreeMap::new());
 
 /// The name of a registered [`Operator`], never used twice in one process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -61,7 +72,11 @@ impl Registration {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let mut all = OPERATORS.write().unwrap_or_else(PoisonError::into_inner);
-        all.insert(id, Arc::new(operator));
+        let entry = Entry {
+            operator: Box::new(operator),
+            fault: OnceLock::new(),
+        };
+        all.insert(id, Arc::new(entry));
         Registration(OperatorId(id))
     }
 
@@ -87,21 +102,111 @@ impl std::fmt::Debug for Registration {
     }
 }
 
+/// The operator is called through this, with no lock held.
+#[derive(Clone)]
+pub struct Held(Arc<Entry>);
+
+impl std::ops::Deref for Held {
+    type Target = dyn Operator;
+    fn deref(&self) -> &Self::Target {
+        &*self.0.operator
+    }
+}
+
+impl Held {
+    /// Compare an answer for `[lower, upper]` with the value at up to three places.
+    fn compare(&self, (lower, upper): (f64, f64), wrong: impl Fn(f64, f64) -> Option<String>) {
+        if self.0.fault.get().is_some() {
+            return;
+        }
+        let middle = match (lower.is_finite(), upper.is_finite()) {
+            (true, true) => 0.5 * lower + 0.5 * upper,
+            (true, false) => lower + lower.abs().max(1.0),
+            (false, true) => upper - upper.abs().max(1.0),
+            (false, false) => 0.0,
+        };
+        for t in [lower, middle, upper] {
+            if t.is_finite() && lower <= t && t <= upper {
+                let v = self.value(t);
+                if let Some(what) = v.is_finite().then(|| wrong(t, v)).flatten() {
+                    let _ = self.0.fault.set(what);
+                }
+            }
+        }
+    }
+
+    /// The estimator on `[lower, upper]` near `at`: from below, or from above.
+    pub fn line(&self, below: bool, lower: f64, upper: f64, at: f64) -> Option<(f64, f64)> {
+        let line = if below {
+            self.underestimator(lower, upper, at)?
+        } else {
+            self.overestimator(lower, upper, at)?
+        };
+        self.compare((lower, upper), |t, v| {
+            wrong_line(line, below, (lower, upper), t, v)
+        });
+        Some(line)
+    }
+}
+
+/// Room for the rounding in a value.
+fn value_room(v: f64) -> f64 {
+    1e-9 * v.abs().max(1.0)
+}
+
+/// What is wrong with `range(l, u)` if the value at `t` is `v`.
+fn wrong_range((low, high): (f64, f64), (l, u): (f64, f64), t: f64, v: f64) -> Option<String> {
+    let within = low - value_room(v) <= v && v <= high + value_room(v);
+    (!within).then(|| format!("value({t}) = {v} is outside range({l}, {u}) = ({low}, {high})"))
+}
+
+/// What is wrong with an estimator on `[l, u]` if the value at `t` is `v`.
+fn wrong_line(line: (f64, f64), below: bool, (l, u): (f64, f64), t: f64, v: f64) -> Option<String> {
+    let (slope, constant) = line;
+    let above = v - (slope * t + constant);
+    let gap = if below { above } else { -above };
+    let wrong = gap.is_nan() || gap < -value_room(v) - 1e-9 * (slope * t).abs();
+    let (name, side) = if below {
+        ("underestimator", "above")
+    } else {
+        ("overestimator", "below")
+    };
+    wrong.then(|| format!("the {name} {line:?} on [{l}, {u}] is {side} value({t}) = {v}"))
+}
+
+/// The first contradiction found so far in the answers of an operator that `model`
+/// names. Whatever a solve of the model says is then worth nothing.
+pub fn fault(model: &ModelRepr) -> Option<String> {
+    (0..model.arena.len()).find_map(|i| match model.arena.get(ExprId(i)) {
+        ExprNode::FunctionCall {
+            func: MathFunc::Custom(id),
+            ..
+        } => id.get().0.fault.get().cloned(),
+        _ => None,
+    })
+}
+
 impl OperatorId {
-    /// The operator, called with no lock held.
+    /// The operator.
     ///
     /// # Panics
     /// When its [`Registration`] is gone.
-    pub fn get(self) -> Arc<dyn Operator> {
+    pub fn get(self) -> Held {
         let all = OPERATORS.read().unwrap_or_else(PoisonError::into_inner);
-        Arc::clone(all.get(&self.0).expect("an operator that is registered"))
+        Held(Arc::clone(
+            all.get(&self.0).expect("an operator that is registered"),
+        ))
     }
 
     /// [`Operator::range`] with room for rounding, an end at 0 left alone; everything
     /// where the answer is no interval.
     pub fn range(self, (lower, upper): (f64, f64)) -> (f64, f64) {
-        let (l, u) = self.get().range(lower, upper);
+        let op = self.get();
+        let (l, u) = op.range(lower, upper);
         if l <= u {
+            op.compare((lower, upper), |t, v| {
+                wrong_range((l, u), (lower, upper), t, v)
+            });
             (l - ROOM * l.abs(), u + ROOM * u.abs())
         } else {
             (f64::NEG_INFINITY, f64::INFINITY)
@@ -127,7 +232,7 @@ pub fn check(operator: &dyn Operator, lower: f64, upper: f64, points: usize) -> 
     while size >= 2 {
         for part in ts.chunks(size).filter(|p| p.len() > 1) {
             let (l, u) = (part[0], part[part.len() - 1]);
-            let (low, high) = operator.range(l, u);
+            let range = operator.range(l, u);
             let lines = [l, 0.5 * l + 0.5 * u, u].map(|t| {
                 (
                     operator.underestimator(l, u, t),
@@ -140,29 +245,15 @@ pub fn check(operator: &dyn Operator, lower: f64, upper: f64, points: usize) -> 
                     continue;
                 }
                 valued += 1;
-                let room = 1e-9 * v.abs().max(1.0);
-                let within = low - room <= v && v <= high + room;
-                if !within {
-                    return Err(format!(
-                        "value({t}) = {v} is outside range({l}, {u}) = ({low}, {high})"
-                    ));
+                if let Some(what) = wrong_range(range, (l, u), t, v) {
+                    return Err(what);
                 }
                 for (under, over) in lines {
-                    let off = |line: Option<(f64, f64)>, sign: f64| {
-                        line.filter(|(k, c)| {
-                            let gap = sign * (v - (k * t + c));
-                            gap.is_nan() || gap < -room - 1e-9 * (k * t).abs()
-                        })
-                    };
-                    if let Some(line) = off(under, 1.0) {
-                        return Err(format!(
-                            "the underestimator {line:?} on [{l}, {u}] is above value({t}) = {v}"
-                        ));
-                    }
-                    if let Some(line) = off(over, -1.0) {
-                        return Err(format!(
-                            "the overestimator {line:?} on [{l}, {u}] is below value({t}) = {v}"
-                        ));
+                    for (line, below) in [(under, true), (over, false)] {
+                        let wrong = |line| wrong_line(line, below, (l, u), t, v);
+                        if let Some(what) = line.and_then(wrong) {
+                            return Err(what);
+                        }
                     }
                 }
             }

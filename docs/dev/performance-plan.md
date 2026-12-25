@@ -31496,7 +31496,8 @@ POUNCE has no place for a function in memory. Each use becomes two columns and t
 POUNCE's Jacobian and Hessian.
 
 The bound rests on the range and the estimators, which the solver cannot check. `check_operator` compares them with the values at
-sample points; it is a test for the caller and not part of a solve.
+sample points; it is a test for the caller. A solve compares each answer with the value at the ends and the middle of its interval and
+is refused on a contradiction. That catches gross mistakes only.
 
 *Check.* Four models built with `exp` and `sin` as caller's functions, with and without estimators, give the optimum and bound of the same
 models with the built-in functions. On the first, estimators more than halve the node count.

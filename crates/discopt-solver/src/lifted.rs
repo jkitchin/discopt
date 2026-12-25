@@ -4,18 +4,17 @@
 //! and `y`, and two rows: `argument - t = 0`, which POUNCE's expressions hold in full, and
 //! `y - op(t) = 0`, whose second half is added here. So the derivatives stay exact.
 
-use discopt_core::operator::Operator;
+use discopt_core::operator::Held;
 use pounce_nl::nl_reader::NlTnlp;
 use pounce_rs::pounce_nlp::tnlp::{
     BoundsInfo, IpoptCq, IpoptData, NlpInfo, Solution, SparsityRequest, StartingPoint,
 };
 use pounce_rs::{Index, Number, TNLP};
-use std::sync::Arc;
 
 /// One use of an operator.
 #[derive(Clone)]
 pub(crate) struct Use {
-    pub(crate) op: Arc<dyn Operator>,
+    pub(crate) op: Held,
     /// The column of `t`; that of `y` is the next one.
     pub(crate) t: usize,
     /// The row `argument - t = 0`; `y - op(t) = 0` is the next one.

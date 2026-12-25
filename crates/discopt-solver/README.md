@@ -20,6 +20,7 @@ assert_eq!(s.value(n)?, 3.0); // with x = 5/3
 
 - Expressions of `+ - * /`, constant powers, `exp`, `log`, `sqrt`, `sin`, `cos`, `tanh`,
   `erf` and `abs`, and functions of your own (`Function`, `Operator`).
+  A certificate is then only as good as the range and the estimators you give.
 - Indicator constraints, and SOS constraints of type 1 and 2.
 - Bounds, types, coefficients, sides, variables and constraints can change between solves.
 - Start points, limits, gaps, a seed, an interrupt flag, a log callback, and every option

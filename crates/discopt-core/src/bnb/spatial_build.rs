@@ -100,6 +100,9 @@ pub enum RefusalKind {
     Deadline,
     /// An option of the local solver that it does not take.
     Option,
+    /// The answers of a caller's [`Operator`](crate::operator::Operator) contradict each
+    /// other.
+    Operator,
 }
 
 impl RefusalKind {
@@ -119,6 +122,7 @@ impl RefusalKind {
             RefusalKind::TooDeep => "too_deep",
             RefusalKind::Deadline => "deadline",
             RefusalKind::Option => "option",
+            RefusalKind::Operator => "operator",
         }
     }
 }
