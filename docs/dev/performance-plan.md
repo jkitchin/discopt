@@ -30339,7 +30339,43 @@ moving, the rounds now hand back to the lazy tree, which certifies that model in
   most 1.1x, in soundness-critical code.
 - Node separation off altogether, 1,000-node scouting rounds, wider midpoints on squfl, heuristics-first off, another allocator.
 
-## 235. The spatial suboptimal-end cluster: seed identity, redundant equalities, and four negatives (#2894, 2026-12-24)
+## 235. A user heuristic called during the search is no better than one run first (#2910, 2026-12-25)
+
+**Hypothesis.** #2910 proposed `Model.solve(heuristic_callback=...)`: discopt calls a user's primal heuristic with the relaxation point and the
+incumbent and uses the points it returns. The issue set the test first: build it only if (c) calling during the search beats (b) running the same heuristic first and passing
+`initial_solution`, at the same total time and beyond the run-to-run spread.
+
+**Prototype** (on `ce105ad`, not merged). MILP: called in the Rust engine before the root, after the root LP and every k nodes, and on each new incumbent, with points mapped through presolve both ways.
+Nonconvex: called in the native kernel at node 1, every k nodes and on each new incumbent; or, arm `c-py`, in the Python tree through `DebugSteer.inject`. At most 20% of the elapsed time.
+Every point was checked with `verify_point`, and none was lost in presolve. Four `c-py` points were rejected by mistake: they were checked on the live model, to which the solve had added a row.
+Those runs were repeated against an untouched copy, with no rejection and the same objectives.
+
+**Models.** Six random families, each with a short heuristic written for it: lot sizing, single-source facility location and scheduling (MILP); pooling, concave facility
+location and clustering (nonconvex). One tree thread, three solves at a time on 4 cores, arms interleaved. Arms: `a` discopt alone; `b1` one call first; `b2` repeated calls for 20% of the
+time first; `b2k` as `b2` but with MILP presolve kept; `start` the hook at the start only. Mean gap of the final point to the best one any arm found, in %:
+
+| round | route, instances x repetitions | a | b1 | b2 | b2k | start | c | c-py |
+|---|---|---|---|---|---|---|---|---|
+| 1: 8 s, k = 50 | MILP, 9 x 2 | 0.700 | 0.095 | 0.451 | | 0.280 | 0.116 | |
+| | nonconvex, 9 x 2 | 5.364 | 0.285 | 0.149 | | 4.611 | 1.893 | |
+| 2: 12 s, k = 10, new instances | MILP, 9 x 2 | | 0.544 | 0.163 | 0.182 | | 0.094 | |
+| | nonconvex, 6 x 2 | | 0.326 | 0.149 | | | see below | 0.326 |
+| 3: 12 s, k = 10, new instances | MILP, 24 x 1 | | 0.609 | 0.228 | 0.289 | | 0.194 | |
+
+**MILP: no.** Round 1 had `c` behind `b1`. Round 2 had it ahead of all three by less than the spread against `b2` and `b2k`, so round 3 was run with its rule fixed first: ahead of each by more than two standard
+errors (0.165, from round 2's repeated runs). Against `b1` it was (+0.416, 12 won, 5 lost, 7 tied). Against `b2` it was not (+0.035, 9/8/7), nor against `b2k` (+0.095, 8/5/11). What
+helps is calling the heuristic more than once, not calling it during the search. By family `c` was ahead on lot sizing (0.13 against 0.35), level on facility location and behind on scheduling (0.13 against 0.03).
+
+**Nonconvex: no.** In round 1 `c` won none of the 9 against `b2` and lost 3, all pooling. There the trees differ: a start point moves the solve off the kernel (`_native_kernel_bypass_reasons`), and the Python tree finds better pooling points.
+On the same tree (`c-py`) it tied with `b1` on all 6 and against `b2` lost 2 and tied 4; that tree opens few nodes in 12 s, so it was called only 2 to 6 times a run. On the kernel in round 2 it won 1, lost 2 and tied 2 against `b2`; the sixth instance was proved at node 1, before a hook could run.
+
+**Verdict.** Not built, by the issue's own rule. The recipe is in `docs/notebooks/primal_heuristics.ipynb` ("Using your own heuristic"). These are 8 to 12 s solves with cheap heuristics;
+a heuristic that needs the incumbent of a long search was not tested, and would be the reason to look again.
+
+**What a start point costs.** On concave facility location the kernel certified 13 of 24 runs (`a`, `start` and `c`) and the Python tree, which every arm with a start point used, 0 of 30.
+A start point could seed the kernel instead, but on pooling the Python tree is the better one, so that change needs its own panel. For a MILP, keeping presolve with the start point gained nothing (`b2k` against `b2`).
+
+## 236. The spatial suboptimal-end cluster: seed identity, redundant equalities, and four negatives (#2894, 2026-12-24)
 
 34 MINLPLib instances SCIP proves and discopt ends suboptimal on, at 30 s on the spatial routes.
 Measured on `5688256` plus the two changes below, Linux x86-64, 3 jobs on 4 cores, `OMP_NUM_THREADS=1`.
@@ -30500,7 +30536,7 @@ With `DISCOPT_CONVEX_KERNEL=0`, 10b ends at 24.82 with bound 0.40 instead of 50.
 (optimum 18.72). They are the only two of the 34 where the convex attempt takes the solve. What is left is the
 #1422 allocation question, on two instances; no rule is proposed.
 *Retracted 2026-12-24:* the question was not allocation but the convex kernel's node loop, which did 75 nodes in 60 s. Fixed in
-§236; both certify.
+§237; both certify.
 
 **W4, experiment: what closes SCIP's root.** Status and nodes at 60 s:
 
@@ -30698,7 +30734,7 @@ tolerance and lost points that the plain box finds.
 **No solve of the 34 waits for the LP dive.** An earlier trace of `crudeoil_lee3_05` sat idle about 25 s in the dive's `result`. Over all
 34 at 60 s the wait never happened, so running the dive beside the tree was not built.
 
-## 236. The convex kernel rebuilt every node from nothing (#2894, 2026-12-24)
+## 237. The convex kernel rebuilt every node from nothing (#2894, 2026-12-24)
 
 **Finding.** On `p_ball_10b_5p_2d_h` (180 columns) the convex kernel (`bnb/convex_kernel.rs`) did 75 nodes in 60 s and found no
 point. SCIP does 170 nodes a second there and solves it in 29.5 s. Each node threw away its parent's tangents and rebuilt them one LP
@@ -30719,7 +30755,7 @@ results both ways within the spread, so the root is unchanged.
 *Why this is not #807 again.* That design kept one LP with every tangent and rolled the cuts back after each node; #2211 retired it for its
 wall. Here a node keeps only the rows that bind, cuts included, and has no pool to carry.
 
-*Panel.* Every model of 538 (the 460 screened in §235 and the in-repo corpus) whose tree the kernel runs: 20. Full solves, 30 s, against the
+*Panel.* Every model of 538 (the 460 screened in §236 and the in-repo corpus) whose tree the kernel runs: 20. Full solves, 30 s, against the
 previous commit: certified **17 vs 14**, none lost, every point verified, no bound past its MINLPLib reference.
 
 | instance | before | after | SCIP |
