@@ -11,12 +11,14 @@
 //!   and Gleixner 2014).
 //!
 //! [`descend`] looks for integers that satisfy the rows themselves, not their relaxation,
-//! by steps of one variable, or two, that lower the violation.
+//! by steps of one variable, or two, that lower the violation. [`assignments`] are all there
+//! are, where they are few.
 //!
 //! Nothing here is a proof: whatever is found in a part is judged on the model.
 //! After `_relax/{lns,crossover,undercover,primal_heuristics}.py`.
 
 use super::point_check::operands;
+use super::pump::whole_ends;
 use crate::expr::{BinOp, ConstraintSense, ExprId, ExprNode, ModelRepr, UnOp};
 use std::collections::BTreeSet;
 use std::time::Instant;
@@ -56,6 +58,39 @@ pub(super) fn around(best: &[f64], integers: &[usize], by: f64) -> Part {
     (integers.iter())
         .map(|&j| (j, best[j].round() - by, best[j].round() + by))
         .collect()
+}
+
+/// Every choice of values for `integers` between `lo` and `hi`, the nearest to `x` last;
+/// none if there are more than `most`. The tree proves what these points do not.
+pub(super) fn assignments(
+    x: &[f64],
+    integers: &[usize],
+    (lo, hi): (&[f64], &[f64]),
+    most: usize,
+) -> Vec<Vec<f64>> {
+    let mut all = vec![Vec::new()];
+    for &j in integers {
+        let (l, u) = whole_ends(lo[j], hi[j]);
+        let count = u - l + 1.0;
+        if !(count >= 1.0 && count * all.len() as f64 <= most as f64) {
+            return Vec::new();
+        }
+        let with = |a: &Vec<f64>, k: usize| {
+            let mut a = a.clone();
+            a.push(l + k as f64);
+            a
+        };
+        all = (all.iter())
+            .flat_map(|a| (0..count as usize).map(move |k| with(a, k)))
+            .collect();
+    }
+    let far = |a: &Vec<f64>| -> f64 {
+        (integers.iter().zip(a))
+            .map(|(&j, v)| (x[j] - v).abs())
+            .sum()
+    };
+    all.sort_by(|a, b| far(b).total_cmp(&far(a)));
+    all
 }
 
 /// Variables that make every row and the objective linear once they are fixed, few of them
@@ -326,6 +361,16 @@ mod tests {
         );
         assert!(crossover(&last[..1], &[0, 1, 2]).is_empty());
         assert_eq!(around(&[2.0], &[0], 1.0), vec![(0, 1.0, 3.0)]);
+    }
+
+    #[test]
+    fn few_assignments_are_all_listed() {
+        let (lo, hi) = ([0.0, -1.0, 0.5], [1.0, 1.0, 9.0]);
+        let all = assignments(&[0.9, 0.2, 3.0], &[0, 1], (&lo, &hi), 6);
+        assert_eq!((all.len(), &all[5]), (6, &vec![1.0, 0.0]));
+        assert!((0..6).all(|k| !all[..k].contains(&all[k])));
+        assert!(assignments(&[0.9, 0.2, 3.0], &[0, 1], (&lo, &hi), 5).is_empty());
+        assert!(assignments(&[0.0], &[0], (&[0.0], &[f64::INFINITY]), 99).is_empty());
     }
 
     /// With the cover fixed, second differences along the other variables vanish.

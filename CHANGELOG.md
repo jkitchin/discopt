@@ -39,7 +39,8 @@ The release procedure that produces these entries is documented in
     logistic quotients and squared cones are rewritten (14 to 22 of 86). Big-M blocks that pick one
     alternative give hull cuts (32 to 36 of 123). None wrong.
   - *Feasible points.* A search without a point looks further after a quarter of its time, and one with a
-    point searches near it. At 30 s, 24 points of 41 are better and 2 worse.
+    point searches near it. At 30 s, 24 points of 41 are better and 2 worse. A feasibility pump on the relaxation
+    and, where they are at most 64, all assignments of the integers are among the ways to look.
   - *More of an API.* Multipliers and reduced costs, constraints written on demand, the best few solutions, a
     local solve, an infeasible subsystem, either-or constraints, semi-continuous variables,
     second-order cones, and MPS, LP and `.nl` files as models to edit.

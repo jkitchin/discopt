@@ -15,7 +15,7 @@ ones. The gap is what Python does around them, in five groups:
 
 1. **Models the crate cannot express**: vectors, and logic over the cases of disjunctions. The other refusals are closed (section 2).
 2. **Work before the search**: mostly closed (section 3).
-3. **Feasible points**: Python has more than 25 heuristics, the crate seven (section 4).
+3. **Feasible points**: Python has more than 25 heuristics, the crate about fifteen (section 4).
 4. **Results and hooks**: closed (section 6).
 5. **Things on top** (DAE, ML, estimation, LLM, Pyomo, GAMS): these build models and stay in Python.
 
@@ -80,7 +80,10 @@ without a point looks further after a quarter of its time (feasibility jump and 
 at 30 s. A point also feeds the sublevel box and the cutoff of section 3.
 
 - **New (§262):** RENS, crossover, a distance box, undercover, and a descent of the violation over the integers.
-- **Python only:** the LP pump, enumeration of few integers.
+- **New:** the LP pump (`pump.rs`, Fischetti, Glover and Lodi 2005), between the nonlinear dive and the descent, and all assignments of the integers where there are at
+  most 64 of them: before anything else in a search without a point, and before the other searches near a point. Both only give points; the tree proves. On 34 generated
+  models that have no point neither names one, on 26 that have one the assignments always contain the tree's optimum and the pump finds a point of 15. No time was measured.
+- **Python only:** nothing.
 
 ## 5. Convex and linear models
 

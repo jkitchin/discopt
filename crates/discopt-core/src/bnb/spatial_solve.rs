@@ -19,6 +19,7 @@
 use crate::bnb::feas_jump::feasibility_jump_rows;
 use crate::bnb::neighborhoods;
 use crate::bnb::point_check::{declared_bounds, operands, CheckedPoint, PointCheck};
+use crate::bnb::pump::pump;
 use crate::bnb::root_tighten::{root_tighten_enabled, tighten_root};
 use crate::bnb::spatial_build::{
     build_spatial_spec, domain_box, var_leaf, BuildRefusal, RefusalKind,
@@ -85,6 +86,8 @@ const NEAR_KINDS: usize = 6;
 const NEAR_LAST: usize = 3;
 /// Propagations while a cover is fixed.
 const COVER_STEPS: usize = 20;
+/// Most assignments of the integers that are all tried.
+const ASSIGNMENTS: usize = 64;
 /// Local solves of a continuous model from points spread over its box.
 const MAX_STARTS: usize = 20;
 
@@ -389,6 +392,16 @@ pub(super) struct LocalSearch<'a, S: LocalSolver + ?Sized = dyn LocalSolver + 'a
     part: usize,
     last: Vec<Vec<f64>>,
     cover: Option<Vec<usize>>,
+    /// The assignments of the integers left to try, once asked for.
+    assignments: Option<Vec<Vec<f64>>>,
+}
+
+/// The next random number in `0..1`.
+fn draw(state: &mut u64) -> f64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    (*state >> 11) as f64 / (1u64 << 53) as f64
 }
 
 impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
@@ -421,6 +434,7 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
             part: 0,
             last: Vec::new(),
             cover: None,
+            assignments: None,
         }
     }
 
@@ -492,10 +506,7 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
 
     /// A random number in `0..1`.
     fn unit(&mut self) -> f64 {
-        self.random ^= self.random << 13;
-        self.random ^= self.random >> 7;
-        self.random ^= self.random << 17;
-        (self.random >> 11) as f64 / (1u64 << 53) as f64
+        draw(&mut self.random)
     }
 
     /// Search near the best point for a share of the time. With integers: those where it
@@ -511,7 +522,9 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
         let begun = Instant::now();
         let spent = self.spent;
         let end = self.near_turn(NEAR_SHARE)?;
-        let better = if self.integer.contains(&true) {
+        let better = if !self.assignments(x).is_empty() {
+            self.enumerate(x, end, points)
+        } else if self.integer.contains(&true) {
             self.sub_search(x, incumbent, end, points)
         } else {
             let from = self.anywhere(self.near_failed as usize);
@@ -537,9 +550,7 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
         best: &[f64],
         end: Instant,
     ) -> Option<(Vec<f64>, Vec<f64>)> {
-        let n = self.lo.len();
-        let free = |j: &usize| self.integer[*j] && self.lo[*j] < self.hi[*j];
-        let open: Vec<usize> = (0..n).filter(free).collect();
+        let open = self.unfixed();
         if self.last.last().is_none_or(|l| l != best) {
             self.last.push(best.to_vec());
             let old = self.last.len().saturating_sub(NEAR_LAST);
@@ -677,15 +688,19 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
             HUNT_MAX.min(d.saturating_duration_since(begun).mul_f64(HUNT_SHARE))
         });
         let found = if self.integer.contains(&true) {
-            // Values the linear rows allow, then values propagation through all rows
-            // does, each with a share of the time. The other two have what is left: before
-            // the dive they cost more points than they found.
+            // All values if they are few, values the linear rows allow, then values
+            // propagation through all rows does, each with a share of the time. The others
+            // have what is left: before the dive they cost more points than they found.
             let jump = begun + time.mul_f64(0.2);
             let dive = begun + time.mul_f64(0.5);
-            let steps = begun + time.mul_f64(0.7);
+            let pump = begun + time.mul_f64(0.7);
+            let steps = begun + time.mul_f64(0.8);
             let end = begun + time;
-            self.jump(jump, end, points)
+            let x = (self.relaxed.clone()).unwrap_or_else(|| box_centre(&self.lo, &self.hi));
+            self.enumerate(&x, jump, points)
+                .or_else(|| self.jump(jump, end, points))
                 .or_else(|| self.dive(dive, end, points))
+                .or_else(|| self.pump(pump, end, points))
                 .or_else(|| self.descend(steps, end, points))
                 .or_else(|| self.undercover(end, points))
         } else {
@@ -785,36 +800,84 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
         None
     }
 
+    /// The integers that are not fixed.
+    fn unfixed(&self) -> Vec<usize> {
+        let free = |j: &usize| self.integer[*j] && self.lo[*j] < self.hi[*j];
+        (0..self.lo.len()).filter(free).collect()
+    }
+
+    /// `x` with its integers, which are whole: as it is, or by a local solve for the rest.
+    fn complete(&mut self, x: &[f64], end: Instant, points: &mut Points) -> Option<f64> {
+        if self.integer.iter().all(|&i| i) {
+            return points.offer(x);
+        }
+        let mut x = x.to_vec();
+        let (mut l, mut u) = (self.lo.clone(), self.hi.clone());
+        for j in 0..x.len() {
+            if self.integer[j] {
+                (l[j], u[j]) = (x[j], x[j]);
+            }
+            x[j] = x[j].clamp(l[j], u[j]);
+        }
+        self.try_from(&x, (&l, &u), end, points)
+    }
+
     /// Integers the rows themselves allow, by [`neighborhoods::descend`], and a local
     /// solve with them.
     fn descend(&mut self, stop: Instant, end: Instant, points: &mut Points) -> Option<f64> {
-        let n = self.lo.len();
-        if self.model.variables.len() != n {
+        if self.model.variables.len() != self.lo.len() {
             return None;
         }
         let x = (self.relaxed.clone()).unwrap_or_else(|| box_centre(&self.lo, &self.hi));
-        let free = |j: &usize| self.integer[*j] && self.lo[*j] < self.hi[*j];
-        let open: Vec<usize> = (0..n).filter(free).collect();
+        let open = self.unfixed();
         let (model, lo, hi) = (self.model, self.lo.clone(), self.hi.clone());
         let mut random = self.random;
-        let mut unit = || {
-            random ^= random << 13;
-            random ^= random >> 7;
-            random ^= random << 17;
-            (random >> 11) as f64 / (1u64 << 53) as f64
-        };
-        let mut judge = |x: &[f64]| {
-            if self.integer.iter().all(|&i| i) {
-                return points.offer(x);
-            }
-            let (mut l, mut u) = (self.lo.clone(), self.hi.clone());
-            for j in (0..n).filter(|&j| self.integer[j]) {
-                (l[j], u[j]) = (x[j], x[j]);
-            }
-            self.try_from(x, (&l, &u), end, points)
-        };
-        let ends = (&lo[..], &hi[..]);
+        let mut judge = |x: &[f64]| self.complete(x, end, points);
+        let (ends, mut unit) = ((&lo[..], &hi[..]), || draw(&mut random));
         neighborhoods::descend(model, &x, &open, ends, &mut unit, stop, &mut judge)
+    }
+
+    /// Integers of the relaxation, by [`pump`], and a local solve with them.
+    fn pump(&mut self, stop: Instant, end: Instant, points: &mut Points) -> Option<f64> {
+        let spec = build_spatial_spec(self.model, &self.lo, &self.hi, Some(stop));
+        let (spec, open) = (spec.ok()?.spec, self.unfixed());
+        let mut random = self.random;
+        let mut judge = |x: &[f64]| self.complete(x, end, points);
+        pump(&spec, &open, &mut || draw(&mut random), stop, &mut judge)
+    }
+
+    /// The assignments left to try, none if there are too many.
+    fn assignments(&mut self, x: &[f64]) -> &mut Vec<Vec<f64>> {
+        let (open, ends) = (self.unfixed(), (&self.lo[..], &self.hi[..]));
+        let all = || match open.is_empty() {
+            true => Vec::new(),
+            false => neighborhoods::assignments(x, &open, ends, ASSIGNMENTS),
+        };
+        self.assignments.get_or_insert_with(all)
+    }
+
+    /// A local solve in what propagation leaves of the box for each assignment, the nearest
+    /// to `x` first. The least value of a point.
+    fn enumerate(&mut self, x: &[f64], end: Instant, points: &mut Points) -> Option<f64> {
+        let open = self.unfixed();
+        let mut best = None;
+        while !crate::clock::past(end) {
+            let Some(values) = self.assignments(x).pop() else {
+                break;
+            };
+            let part = open.iter().zip(values).map(|(&j, v)| (j, v, v)).collect();
+            let Some((lo, hi)) = self.within(part, end) else {
+                continue;
+            };
+            // The middle rather than `x`, which suits the integers it comes from.
+            let x0 = box_centre(&lo, &hi);
+            let found = match self.integer.iter().all(|&i| i) {
+                true => points.offer(&x0),
+                false => self.try_from(&x0, (&lo, &hi), end, points),
+            };
+            best = found.map_or(best, |v| Some(best.map_or(v, |b: f64| b.min(v))));
+        }
+        best
     }
 
     /// Fix what makes the model nonlinear near the point without integrality, and search
@@ -1690,6 +1753,163 @@ mod tests {
             "{reached} {}",
             poor.objective
         );
+    }
+
+    /// Three integers in 0..=2, products of them, and one continuous variable that is linear.
+    fn small(seed: u64) -> ModelRepr {
+        let mut random = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut int =
+            |lo: i32, hi: i32| (f64::from(lo) + draw(&mut random) * f64::from(hi - lo + 1)).floor();
+        let mut arena = crate::expr::ExprArena::new();
+        let mut variables = Vec::new();
+        for index in 0..4 {
+            let (var_type, hi) = [(VarType::Integer, 2.0), (VarType::Continuous, 4.0)][index / 3];
+            let (name, size, shape) = (format!("x{index}"), 1, Vec::new());
+            variables.push(crate::expr::VarInfo {
+                name: name.clone(),
+                var_type,
+                offset: index,
+                size,
+                shape: shape.clone(),
+                lb: vec![0.0],
+                ub: vec![hi],
+            });
+            arena.add(crate::expr::ExprNode::Variable {
+                name,
+                index,
+                size,
+                shape,
+            });
+        }
+        let mut body = |a: &mut crate::expr::ExprArena| {
+            let mut sum = Vec::new();
+            for (i, k) in [(0, 0), (1, 1), (2, 2), (3, 3), (0, 1), (1, 2), (0, 2)] {
+                let (i, k) = (ExprId(i), ExprId(k));
+                let op = crate::expr::BinOp::Mul;
+                let mut term = a.add(crate::expr::ExprNode::Constant(int(-5, 5)));
+                for right in if i == k { vec![i] } else { vec![i, k] } {
+                    let left = term;
+                    term = a.add(crate::expr::ExprNode::BinaryOp { op, left, right });
+                }
+                sum.push(term);
+            }
+            a.add(crate::expr::ExprNode::SumOver { terms: sum })
+        };
+        let mut constraints = Vec::new();
+        for sense in [
+            ConstraintSense::Eq,
+            ConstraintSense::Le,
+            ConstraintSense::Ge,
+        ] {
+            let body = body(&mut arena);
+            constraints.push(crate::expr::ConstraintRepr {
+                body,
+                sense,
+                rhs: (seed % 7) as f64
+                    * if sense == ConstraintSense::Ge {
+                        2.0
+                    } else {
+                        1.0
+                    },
+                name: None,
+            });
+        }
+        ModelRepr {
+            objective: body(&mut arena),
+            arena,
+            objective_sense: ObjectiveSense::Minimize,
+            constraints,
+            variables,
+            n_vars: 4,
+        }
+    }
+
+    /// The best of the last variable of [`small`], for the integers given.
+    struct Line<'a>(&'a ModelRepr);
+
+    impl LocalSolver for Line<'_> {
+        fn solve(&mut self, x0: &[f64], lo: &[f64], hi: &[f64], _: Duration) -> Option<Vec<f64>> {
+            assert!((0..3).all(|j| lo[j] == hi[j] && x0[j] == lo[j]));
+            let at = |body: ExprId, y: f64| {
+                let x = [x0[0], x0[1], x0[2], y];
+                self.0.arena.evaluate(body, &x)
+            };
+            let (mut l, mut u) = (0.0f64, 4.0f64);
+            for c in &self.0.constraints {
+                let (v, slope) = (at(c.body, 0.0) - c.rhs, at(c.body, 1.0) - at(c.body, 0.0));
+                for sign in [1.0, -1.0] {
+                    let skip = if sign > 0.0 {
+                        ConstraintSense::Ge
+                    } else {
+                        ConstraintSense::Le
+                    };
+                    match sign * slope {
+                        _ if c.sense == skip => {}
+                        0.0 if sign * v > 0.0 => return None,
+                        s if s > 0.0 => u = u.min(-v / slope),
+                        s if s < 0.0 => l = l.max(-v / slope),
+                        _ => {}
+                    }
+                }
+            }
+            let down = at(self.0.objective, 1.0) >= at(self.0.objective, 0.0);
+            (l <= u + 1e-9).then(|| vec![x0[0], x0[1], x0[2], if down { l } else { u }])
+        }
+    }
+
+    /// All assignments give what the tree proves, and nothing where there is nothing. The
+    /// pump finds a point of more than half of the models, and only of those that have one.
+    #[test]
+    fn assignments_and_the_pump_against_the_tree() {
+        let (mut empty, mut pumped) = (0, 0);
+        for seed in 1..=60 {
+            let m = small(seed);
+            let whole = solve(&m);
+            let Some((lo, hi)) = root_box(&m, None) else {
+                assert_eq!(whole.status, SolveStatus::Infeasible);
+                empty += 1;
+                continue;
+            };
+            let end = Instant::now() + Duration::from_secs(600);
+            let run = |all: bool| {
+                let mut line = Line(&m);
+                let mut points = Points {
+                    check: PointCheck::new(&m).unwrap(),
+                    best: None,
+                    count: 0,
+                    sign: 1.0,
+                    offset: 0.0,
+                };
+                let mut search = LocalSearch::new(&m, &mut line, (lo.clone(), hi.clone()), None);
+                let found = if all {
+                    search.enumerate(&[1.0; 4], end, &mut points)
+                } else {
+                    search.pump(end, end, &mut points)
+                };
+                assert_eq!(found, points.value());
+                found
+            };
+            let (all, pump) = (run(true), run(false));
+            match whole.status {
+                SolveStatus::Optimal => {
+                    let best = whole.objective.unwrap();
+                    assert!(
+                        (all.unwrap() - best).abs() <= 1e-3,
+                        "{seed}: {all:?} {best}"
+                    );
+                    assert!(
+                        pump.is_none_or(|v| v >= best - 1e-3),
+                        "{seed}: {pump:?} {best}"
+                    );
+                    pumped += usize::from(pump.is_some());
+                }
+                other => {
+                    assert_eq!((other, all, pump), (SolveStatus::Infeasible, None, None));
+                    empty += 1;
+                }
+            }
+        }
+        assert!(empty > 5 && 2 * pumped > 60 - empty, "{empty} {pumped}");
     }
 
     #[test]

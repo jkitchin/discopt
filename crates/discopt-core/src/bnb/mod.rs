@@ -27,6 +27,7 @@ pub mod obj_floor;
 pub mod obj_integral;
 pub mod point_check;
 pub mod pool;
+mod pump;
 pub mod relu_ideal;
 pub mod root_tighten;
 pub mod spatial_build;
