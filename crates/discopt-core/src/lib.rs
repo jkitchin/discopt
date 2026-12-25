@@ -21,6 +21,7 @@ pub mod mps;
 pub mod nl_parser;
 pub mod nl_writer;
 pub mod numeric;
+pub mod operator;
 pub mod parallel;
 pub mod presolve;
 pub mod profile;

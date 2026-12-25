@@ -96,6 +96,8 @@ pub enum MathFunc {
     Atanh,
     /// Gauss error function.
     Erf,
+    /// A function the caller supplies (#2610).
+    Custom(crate::operator::OperatorId),
     /// Natural log of one plus the argument (`log1p(x) = ln(1 + x)`).
     Log1p,
     /// Exponential minus one (`expm1(x) = e^x - 1`), without the cancellation
@@ -1884,6 +1886,7 @@ impl ExprArena {
                     | MathFunc::Acosh
                     | MathFunc::Atanh
                     | MathFunc::Erf
+                    | MathFunc::Custom(_)
                     | MathFunc::Log1p
                     | MathFunc::Expm1
                     | MathFunc::Sigmoid
@@ -2055,6 +2058,7 @@ impl ExprArena {
                     MathFunc::Acosh => a0.acosh(),
                     MathFunc::Atanh => libm::atanh(a0), // std cancels near -1
                     MathFunc::Erf => libm::erf(a0),
+                    MathFunc::Custom(op) => op.get().value(a0),
                     MathFunc::Log1p => a0.ln_1p(),
                     MathFunc::Expm1 => a0.exp_m1(),
                     MathFunc::Sigmoid => sigmoid(a0),
@@ -2542,6 +2546,7 @@ impl ModelRepr {
                     MathFunc::Acosh => a0.acosh(),
                     MathFunc::Atanh => libm::atanh(a0), // std cancels near -1
                     MathFunc::Erf => libm::erf(a0),
+                    MathFunc::Custom(op) => op.get().value(a0),
                     MathFunc::Log1p => a0.ln_1p(),
                     MathFunc::Expm1 => a0.exp_m1(),
                     MathFunc::Sigmoid => sigmoid(a0),

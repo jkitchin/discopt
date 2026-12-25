@@ -222,6 +222,7 @@ mod tests {
             (Univariate::Sin, 1.0, 0.0, 0.2, 2.9),
             (Univariate::Cos, 1.0, 0.0, 1.8, 4.5),
             (Univariate::Tanh, 1.0, 0.0, 0.0, 3.0),
+            (Univariate::Erf, 1.0, 0.0, 0.0, 3.0),
             (Univariate::XLogX, 1.0, 0.0, 0.0, 3.0),
             (Univariate::ScaledExp(-2.0), 1.0, 0.0, -1.0, 2.0),
         ];

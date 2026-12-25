@@ -471,9 +471,9 @@ mod tests {
             [(0.0, 1.0), (0.0, 1.0)],
             ConstraintSense::Le,
             0.0,
-            |a, x, _| call(a, MathFunc::Erf, x),
+            |a, x, _| call(a, MathFunc::Tan, x),
         );
-        assert!(PointCheck::new(&m).err().unwrap().contains("Erf"));
+        assert!(PointCheck::new(&m).err().unwrap().contains("Tan"));
     }
 
     fn call(a: &mut ExprArena, func: MathFunc, arg: ExprId) -> ExprId {
@@ -481,7 +481,7 @@ mod tests {
         a.add(ExprNode::FunctionCall { func, args })
     }
 
-    const FUNCTIONS: [MathFunc; 11] = [
+    const FUNCTIONS: [MathFunc; 12] = [
         MathFunc::Exp,
         MathFunc::Expm1,
         MathFunc::Log,
@@ -491,6 +491,7 @@ mod tests {
         MathFunc::Sin,
         MathFunc::Cos,
         MathFunc::Tanh,
+        MathFunc::Erf,
         MathFunc::Abs,
         MathFunc::Entropy,
     ];

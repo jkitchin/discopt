@@ -179,6 +179,8 @@ fn encode(py: Python<'_>, build: SpatialBuild) -> PyResult<Bound<'_, PyDict>> {
             Univariate::Abs => (10.0, 0.0),
             Univariate::Tanh => (11.0, 0.0),
             Univariate::Expm1 => (12.0, 0.0),
+            Univariate::Erf => (13.0, 0.0),
+            Univariate::Custom(_) => unreachable!("a Python model has no operators of its own"),
         };
         uni.push(&t.cols, &t.coeffs);
         meta.extend([t.w as f64, code, p, t.cst]);

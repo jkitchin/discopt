@@ -219,6 +219,40 @@ jobs:
           diff -u /tmp/par_bench_serial.txt /tmp/par_bench_parallel.txt \
             && echo "OK: parallel path explores an identical tree to serial"
 
+  # The Python-free solver on the other platforms it is released for (#2610); the job
+  # above has Linux.
+  rust-solver-os:
+    name: Rust solver (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+      - run: cargo test --release -p discopt-solver
+      - run: cargo test --release -p discopt-core --test libm_ulps
+
+  # What crates.io would get: both crates are packed and built from the packages alone.
+  rust-package:
+    name: Rust crates package
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+      - run: cargo package -p discopt-core -p discopt-solver
+
   # The Python-free solver as a wasm32-wasip1 module (#2610): one thread, 32-bit
   # `usize`, 1 MB of stack. Release, because the tests solve models; the overflow
   # checks are on because a wrapped 32-bit product would otherwise pass unseen.

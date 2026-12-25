@@ -532,6 +532,7 @@ impl PyModelRepr {
                         MathFunc::Acosh => "acosh",
                         MathFunc::Atanh => "atanh",
                         MathFunc::Erf => "erf",
+                        MathFunc::Custom(_) => "custom",
                         MathFunc::Log1p => "log1p",
                         MathFunc::Expm1 => "expm1",
                         MathFunc::Sigmoid => "sigmoid",

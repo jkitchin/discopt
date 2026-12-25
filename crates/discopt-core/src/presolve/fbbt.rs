@@ -1334,6 +1334,10 @@ fn eval_node_interval(
                         lib_up(libm::erf(a0.hi)).min(1.0),
                     )
                 }
+                MathFunc::Custom(op) => {
+                    let (lo, hi) = op.range((a0.lo, a0.hi));
+                    Interval::new(lo, hi)
+                }
                 MathFunc::Log1p => {
                     // log1p(x) = ln(1 + x), defined on (-1, inf), increasing.
                     let lo = (a0.lo.max(-1.0)).ln_1p();

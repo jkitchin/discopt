@@ -63,6 +63,11 @@ pub trait LocalSolver {
     /// come fixed, `lo == hi`, except in calls made before the search, whose answer
     /// only says where to fix them. An absent bound is infinite.
     fn solve(&mut self, x0: &[f64], lo: &[f64], hi: &[f64], time: Duration) -> Option<Vec<f64>>;
+
+    /// Iterations of all calls so far.
+    fn iterations(&self) -> usize {
+        0
+    }
 }
 
 /// Receives the log, one line per call, without a line end.
@@ -157,6 +162,9 @@ pub struct SolveOptions {
     pub interrupt: Option<Arc<AtomicBool>>,
     /// Receives the progress of the search.
     pub log: Option<Log>,
+    /// Options of the local NLP solver, by its own names. This crate has none, and
+    /// leaves them to the [`LocalSolver`]'s owner.
+    pub local_options: Vec<(String, String)>,
 }
 
 impl Default for SolveOptions {
@@ -170,6 +178,7 @@ impl Default for SolveOptions {
             start: None,
             interrupt: None,
             log: None,
+            local_options: Vec::new(),
         }
     }
 }
@@ -184,6 +193,9 @@ pub enum SolveStatus {
     /// The objective improves without end: `x` is feasible and an exactly verified
     /// ray leads from it. The search for nonlinear models never claims this.
     Unbounded,
+    /// An exactly verified ray would improve the objective without end from any
+    /// feasible point, but none was found. Only for linear models too.
+    InfeasibleOrUnbounded,
     /// The time limit came first.
     TimeLimit,
     /// The node or open-node limit came first.
@@ -201,6 +213,7 @@ impl SolveStatus {
             SolveStatus::Optimal => "optimal",
             SolveStatus::Infeasible => "infeasible",
             SolveStatus::Unbounded => "unbounded",
+            SolveStatus::InfeasibleOrUnbounded => "infeasible_or_unbounded",
             SolveStatus::TimeLimit => "time_limit",
             SolveStatus::NodeLimit => "node_limit",
             SolveStatus::Interrupted => "interrupted",
@@ -253,12 +266,19 @@ pub struct Solution {
     pub local_calls: usize,
     /// See [`Self::local_calls`].
     pub local_improvements: usize,
+    /// Iterations of the [`LocalSolver`] in all its calls.
+    pub local_iterations: usize,
+    /// Points that passed the check and were the best so far, a start among them. The
+    /// MILP engine keeps its own, and only what it ends with counts here.
+    pub solutions: usize,
 }
 
 /// Judges every point on the model itself and keeps the best one.
 pub(super) struct Points<'a> {
     pub(super) check: PointCheck<'a>,
     pub(super) best: Option<CheckedPoint>,
+    /// How many points have been `best`.
+    pub(super) count: usize,
     /// `internal = sign * objective - offset`, the kernel's minimise units.
     pub(super) sign: f64,
     pub(super) offset: f64,
@@ -278,6 +298,7 @@ impl Points<'_> {
         let best = self.best.as_ref().map(|b| self.sign * b.objective);
         if best.is_none_or(|b| self.sign * p.objective < b) {
             self.best = Some(p);
+            self.count += 1;
         }
         Some(value)
     }
@@ -660,12 +681,14 @@ pub fn solve_spatial_with(
                 None => SolveStatus::Infeasible,
             },
             objective: given.as_ref().map(|p| p.objective),
+            solutions: usize::from(given.is_some()),
             x: given.map(|p| p.x),
             bound: None,
             nodes: 0,
             rejected_points: 0,
             local_calls: 0,
             local_improvements: 0,
+            local_iterations: 0,
         });
     };
     let mut build = build_spatial_spec(model, &lo, &hi, deadline)?;
@@ -699,6 +722,7 @@ pub fn solve_spatial_with(
     let accepted = given.is_some();
     let points = RefCell::new(Points {
         check,
+        count: usize::from(accepted),
         best: given,
         sign,
         offset,
@@ -741,8 +765,14 @@ pub fn solve_spatial_with(
         Some(&mut price),
         watched.then_some(&mut watch as &mut WatchFn),
     );
-    let (local_calls, local_improvements) = search.map_or((0, 0), |s| (s.calls, s.improvements));
-    let best = points.into_inner().best;
+    let (local_calls, local_improvements, local_iterations) = search.map_or((0, 0, 0), |s| {
+        (s.calls, s.improvements, s.solver.iterations())
+    });
+    let Points {
+        best,
+        count: solutions,
+        ..
+    } = points.into_inner();
 
     let status = match r.status {
         TreeStatus::Optimal => SolveStatus::Optimal,
@@ -772,6 +802,8 @@ pub fn solve_spatial_with(
         rejected_points,
         local_calls,
         local_improvements,
+        local_iterations,
+        solutions,
     })
 }
 
@@ -1005,6 +1037,7 @@ mod tests {
         let mut points = Points {
             check: PointCheck::new(&m).unwrap(),
             best: None,
+            count: 0,
             sign: 1.0,
             offset: 0.0,
         };

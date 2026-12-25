@@ -2,6 +2,7 @@
 
 use crate::linear::gap_closed;
 use crate::logic::{Logic, Lowered};
+use crate::pounce_local::{check_options, OptionFault};
 use crate::solve;
 use discopt_core::bnb::spatial_build::{BuildRefusal, RefusalKind};
 use discopt_core::bnb::spatial_solve::{Log, SolveOptions, SolveStatus};
@@ -9,6 +10,7 @@ use discopt_core::expr::{
     BinOp, ConstraintRepr, ConstraintSense, ExprArena, ExprId, ExprNode, MathFunc, ModelRepr,
     ObjectiveSense, UnOp, VarInfo, VarType,
 };
+use discopt_core::operator::{Operator, Registration};
 use std::collections::HashMap;
 use std::fmt;
 use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub, SubAssign};
@@ -76,7 +78,9 @@ pub enum ModelError {
         /// The option.
         name: String,
         /// The value it was given.
-        value: f64,
+        value: String,
+        /// What is wrong with it, where there is more to say.
+        why: String,
     },
     /// An indicator or SOS constraint needs a finite bound that neither the declared
     /// bounds nor the other constraints imply. Nothing is guessed in its place.
@@ -102,8 +106,12 @@ impl fmt::Display for ModelError {
             ModelError::Repeated => f.write_str("a variable appears twice in one SOS constraint"),
             ModelError::NoSides => f.write_str("an SOS constraint has no sides or coefficients"),
             ModelError::UnknownOption(name) => write!(f, "there is no option {name:?}"),
-            ModelError::BadOption { name, value } => {
-                write!(f, "the option {name:?} does not take {value}")
+            ModelError::BadOption { name, value, why } => {
+                write!(f, "the option {name:?} does not take {value}")?;
+                match why.is_empty() {
+                    true => Ok(()),
+                    false => write!(f, ": {why}"),
+                }
             }
             ModelError::NoFiniteBound(what) => write!(f, "no finite bound for {what}"),
             ModelError::Refused(why) => write!(f, "refused: {why}"),
@@ -114,17 +122,132 @@ impl fmt::Display for ModelError {
 
 impl std::error::Error for ModelError {}
 
+impl ModelError {
+    /// A stable identifier of the kind of error, for a program to act on. A refusal has
+    /// the name of its [`RefusalKind`].
+    pub fn code(&self) -> &'static str {
+        match self {
+            ModelError::ForeignHandle => "foreign_handle",
+            ModelError::DeletedHandle => "deleted_handle",
+            ModelError::BadNumber(_) => "bad_number",
+            ModelError::Crossed { .. } => "crossed",
+            ModelError::InUse(_) => "in_use",
+            ModelError::NotBinary => "not_binary",
+            ModelError::NotLinear => "not_linear",
+            ModelError::Repeated => "repeated",
+            ModelError::NoSides => "no_sides",
+            ModelError::UnknownOption(_) => "unknown_option",
+            ModelError::BadOption { .. } => "bad_option",
+            ModelError::NoFiniteBound(_) => "no_finite_bound",
+            ModelError::Refused(why) => why.kind.name(),
+            ModelError::NoPoint => "no_point",
+        }
+    }
+}
+
+/// The value of an option: a number or a word.
+#[derive(Clone, Debug, PartialEq)]
+pub enum OptionValue {
+    /// A number.
+    Number(f64),
+    /// A word.
+    Text(String),
+}
+
+impl From<f64> for OptionValue {
+    fn from(v: f64) -> Self {
+        OptionValue::Number(v)
+    }
+}
+
+impl From<i32> for OptionValue {
+    fn from(v: i32) -> Self {
+        OptionValue::Number(v.into())
+    }
+}
+
+impl From<&str> for OptionValue {
+    fn from(v: &str) -> Self {
+        OptionValue::Text(v.into())
+    }
+}
+
+impl fmt::Display for OptionValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            OptionValue::Number(v) => v.fmt(f),
+            OptionValue::Text(v) => v.fmt(f),
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Expressions
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 enum Token {
     Const(f64),
     Var(Var),
     Neg,
     Bin(BinOp),
     Call(MathFunc),
+    /// A function of the caller's. The expression keeps it registered.
+    Own(Function),
+}
+
+/// A function of the caller's own, for use in any [`Expr`].
+///
+/// Every expression and model that uses it holds on to it, so it may go out of scope.
+///
+/// ```
+/// use discopt_solver::{Function, Model, ObjectiveSense, Operator, VarType};
+///
+/// /// `e^(-t^2)`
+/// struct Bell;
+/// impl Operator for Bell {
+///     fn value(&self, t: f64) -> f64 {
+///         (-t * t).exp()
+///     }
+///     fn derivative(&self, t: f64) -> f64 {
+///         -2.0 * t * self.value(t)
+///     }
+///     fn second_derivative(&self, t: f64) -> f64 {
+///         (4.0 * t * t - 2.0) * self.value(t)
+///     }
+///     fn range(&self, lower: f64, upper: f64) -> (f64, f64) {
+///         let (a, b) = (self.value(lower), self.value(upper));
+///         let top = if lower <= 0.0 && 0.0 <= upper { 1.0 } else { a.max(b) };
+///         (a.min(b), top)
+///     }
+/// }
+///
+/// discopt_solver::check_operator(&Bell, -3.0, 3.0, 200).unwrap();
+/// let bell = Function::new(Bell);
+/// let mut m = Model::new();
+/// let x = m.add_var(VarType::Continuous, -2.0, 2.0)?;
+/// m.set_objective(ObjectiveSense::Maximize, bell.of(x - 1.0) + 0.1 * x)?;
+/// let s = m.solve()?;
+/// assert!((s.value(x)? - 1.05).abs() < 1e-2);
+/// # Ok::<(), discopt_solver::ModelError>(())
+/// ```
+#[derive(Clone, Debug)]
+pub struct Function(Arc<Registration>);
+
+impl Function {
+    /// Register `operator`.
+    pub fn new(operator: impl Operator + 'static) -> Self {
+        Function(Arc::new(Registration::new(operator)))
+    }
+
+    /// This function of `argument`.
+    pub fn of(&self, argument: impl Into<Expr>) -> Expr {
+        argument.into().then(Token::Own(self.clone()))
+    }
+
+    fn func(&self) -> MathFunc {
+        MathFunc::Custom(self.0.id())
+    }
 }
 
 /// An expression over variables, built with `+ - * /` and the methods here from
@@ -267,6 +390,8 @@ functions! {
     cos MathFunc::Cos;
     /// The hyperbolic tangent.
     tanh MathFunc::Tanh;
+    /// The error function.
+    erf MathFunc::Erf;
     /// The absolute value.
     abs MathFunc::Abs;
 }
@@ -294,6 +419,8 @@ fn fold(func: MathFunc, v: f64) -> f64 {
         MathFunc::Sin => v.sin(),
         MathFunc::Cos => v.cos(),
         MathFunc::Tanh => v.tanh(),
+        MathFunc::Erf => libm::erf(v),
+        MathFunc::Custom(op) => op.get().value(v),
         MathFunc::Abs => v.abs(),
         _ => f64::NAN,
     }
@@ -327,7 +454,7 @@ impl Body {
                 self.body.constant = f(self.body.constant);
                 self.body.terms.iter_mut().for_each(|t| t.1 = f(t.1));
                 if let Some(e) = &mut self.body.nonlinear {
-                    e.tokens.extend(tail);
+                    e.tokens.extend_from_slice(tail);
                 }
                 self
             }
@@ -350,16 +477,21 @@ impl Body {
         };
         let mut stack: Vec<Part> = Vec::new();
         let pop = |stack: &mut Vec<Part>| stack.pop().expect("a well-formed expression");
-        for (k, &token) in expr.tokens.iter().enumerate() {
-            let part = match token {
+        for (k, token) in expr.tokens.iter().enumerate() {
+            let part = match *token {
                 Token::Const(v) => value(k, v),
                 Token::Var(v) => {
                     let mut p = value(k, 0.0);
                     p.body.terms.push((v.slot, 1.0));
                     p
                 }
-                Token::Neg => pop(&mut stack).map(|v| -v, &[token]),
-                Token::Call(func) => {
+                Token::Neg => pop(&mut stack).map(|v| -v, &[Token::Neg]),
+                Token::Call(_) | Token::Own(_) => {
+                    let func = match token {
+                        Token::Call(func) => *func,
+                        Token::Own(own) => own.func(),
+                        _ => unreachable!("the arm above"),
+                    };
                     let arg = pop(&mut stack);
                     match arg.constant().map(|v| fold(func, v)) {
                         Some(v) if v.is_finite() => value(arg.start, v),
@@ -453,6 +585,10 @@ impl Body {
                     Token::Neg => {
                         let (op, operand) = (UnOp::Neg, pop(arena));
                         vec![arena.add(ExprNode::UnaryOp { op, operand })]
+                    }
+                    Token::Own(ref own) => {
+                        let (func, args) = (own.func(), vec![pop(arena)]);
+                        vec![arena.add(ExprNode::FunctionCall { func, args })]
                     }
                     Token::Call(func) => {
                         let args = vec![pop(arena)];
@@ -575,6 +711,7 @@ pub struct Model {
     sense: ObjectiveSense,
     start: HashMap<usize, f64>,
     options: SolveOptions,
+    seed: u64,
 }
 
 impl Default for Model {
@@ -609,6 +746,7 @@ impl Model {
             sense: ObjectiveSense::Minimize,
             start: HashMap::new(),
             options: SolveOptions::default(),
+            seed: 0,
         }
     }
 
@@ -821,15 +959,48 @@ impl Model {
     /// | `abs_gap` | 1e-6 | absolute gap that is enough by itself |
     /// | `max_nodes` | infinite | nodes for one solve |
     /// | `threads` | 1 | threads of the tree search of a linear model |
+    /// | `random_seed` | 0 | any other whole number shuffles the order of variables and constraints |
+    /// | `nlp.NAME` | POUNCE's | the option `NAME` of the NLP solver, a number or a word |
     ///
     /// The search for a nonlinear model runs on one thread whatever `threads` says, and
-    /// so does a linear one with a log or an interrupt flag. No search uses random
-    /// numbers a caller could seed, so there is no seed option.
-    pub fn set_option(&mut self, name: &str, value: f64) -> Result<(), ModelError> {
-        let bad = || ModelError::BadOption {
+    /// so does a linear one with a log or an interrupt flag.
+    ///
+    /// No search draws random numbers, so the same model is solved the same way every
+    /// time (up to a time limit). A seed gives another order, and with it another path to
+    /// the same answer: solve with several to see how much of a time is luck.
+    ///
+    /// The NLP solver only looks for feasible points, so its options change the time a
+    /// solve takes and never what it proves. It takes them all but those that make it
+    /// write to the terminal or a file and `max_wall_time`. This crate's defaults differ
+    /// from POUNCE's in `bound_relax_factor` (0) and `constr_viol_tol` (1e-8).
+    pub fn set_option(
+        &mut self,
+        name: &str,
+        value: impl Into<OptionValue>,
+    ) -> Result<(), ModelError> {
+        let given: OptionValue = value.into();
+        let fault = |why: &str| ModelError::BadOption {
             name: name.into(),
-            value,
+            value: given.to_string(),
+            why: why.into(),
         };
+        if let Some(theirs) = name.strip_prefix("nlp.") {
+            let mut all = self.options.local_options.clone();
+            all.retain(|(n, _)| !n.eq_ignore_ascii_case(theirs));
+            all.push((theirs.into(), given.to_string()));
+            check_options(&all).map_err(|why| match why {
+                OptionFault::Unknown => ModelError::UnknownOption(name.into()),
+                OptionFault::Value(why) => fault(&why),
+            })?;
+            self.options.local_options = all;
+            return Ok(());
+        }
+        // A word is no value of the options below, and NaN is none either.
+        let value = match given {
+            OptionValue::Number(v) => v,
+            OptionValue::Text(_) => f64::NAN,
+        };
+        let bad = || fault("");
         let count = |least: f64| {
             let whole = value.fract() == 0.0 && value >= least && value < 9e15;
             whole.then_some(value as usize).ok_or_else(bad)
@@ -846,6 +1017,7 @@ impl Model {
             "max_nodes" if value == f64::INFINITY => o.max_nodes = usize::MAX,
             "max_nodes" => o.max_nodes = count(0.0)?,
             "threads" => o.threads = count(1.0)?,
+            "random_seed" => self.seed = count(0.0)? as u64,
             _ => return Err(ModelError::UnknownOption(name.into())),
         }
         Ok(())
@@ -900,6 +1072,8 @@ impl Model {
             bound: None,
             nodes: 0,
             local_solves: 0,
+            nlp_iterations: 0,
+            solutions: 0,
             time: Duration::ZERO,
             model: self.id,
             values: None,
@@ -910,6 +1084,8 @@ impl Model {
                 outcome.bound = s.bound;
                 outcome.nodes = s.nodes;
                 outcome.local_solves = s.local_calls;
+                outcome.nlp_iterations = s.local_iterations;
+                outcome.solutions = s.solutions;
                 // A point of the lowered model may miss an indicator or SOS
                 // constraint by more than its own tolerance allows.
                 let stopped = s.status == SolveStatus::Interrupted;
@@ -1024,16 +1200,16 @@ impl Model {
         let mut node = vec![None; self.vars.len()];
         let mut variables = Vec::new();
         let mut columns = Vec::new();
-        for (slot, v) in self.vars.iter().enumerate() {
-            let Some(v) = v else { continue };
+        for slot in shuffled(self.vars.len(), self.seed) {
+            let Some(v) = &self.vars[slot] else { continue };
             let name = format!("x{slot}");
             node[slot] = Some(add_column(&mut arena, &mut variables, name, *v));
             columns.push(slot);
         }
         let objective = self.objective.lower(&mut arena, &node);
         let mut constraints = Vec::new();
-        for (k, c) in self.constraints.iter().enumerate() {
-            if let Some(ConstrData::Row(body, lower, upper)) = c {
+        for k in shuffled(self.constraints.len(), self.seed) {
+            if let Some(ConstrData::Row(body, lower, upper)) = &self.constraints[k] {
                 let body = body.lower(&mut arena, &node);
                 push_sides(&mut constraints, body, *lower, *upper, &format!("c{k}"));
             }
@@ -1083,6 +1259,24 @@ impl Model {
         }
         Ok(out)
     }
+}
+
+/// The numbers below `n`, in order for seed 0 and in one that `seed` picks otherwise.
+fn shuffled(n: usize, seed: u64) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..n).collect();
+    if seed != 0 {
+        let mut state = seed;
+        for k in (1..n).rev() {
+            // SplitMix64 (Steele, Lea, Flood 2014).
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^= z >> 31;
+            order.swap(k, (z % (k as u64 + 1)) as usize);
+        }
+    }
+    order
 }
 
 /// Append a scalar variable and its node.
@@ -1141,7 +1335,7 @@ pub(crate) fn push_sides(
 #[derive(Clone, Debug)]
 pub struct Outcome {
     /// How it ended. `Optimal` and `Unbounded` come with a point, `Infeasible` with
-    /// neither a point nor a bound, and every other status with what was found.
+    /// neither a point nor a bound, `InfeasibleOrUnbounded` with no point, and every other status with what was found.
     pub status: SolveStatus,
     /// The objective at the best point found.
     pub objective: Option<f64>,
@@ -1151,6 +1345,11 @@ pub struct Outcome {
     pub nodes: usize,
     /// Calls to the local solver, nonlinear models only.
     pub local_solves: usize,
+    /// Iterations of the local solver in all those calls.
+    pub nlp_iterations: usize,
+    /// Feasible points that were the best so far, the start among them if it was one. For
+    /// a linear model only the start and the last one are counted.
+    pub solutions: usize,
     /// Wall-clock time of the call.
     pub time: Duration,
     model: u64,

@@ -3,7 +3,7 @@
 //! The search, the relaxation and the check of every point live in
 //! [`discopt_core::bnb::spatial_solve`]. This crate adds what they lack, a local NLP
 //! solver ([`PounceLocal`]), and ties the two together in [`solve`]. [`Model`] is the
-//! way to build a model in a program.
+//! way to build a model in a program, and [`Function`] puts a function of your own in it.
 //!
 //! The crate builds for `wasm32-wasip1` as it does natively:
 //! `cargo build --release --target wasm32-wasip1 -p discopt-solver`. A module has one
@@ -11,15 +11,22 @@
 //! the log callback. A panic aborts the module.
 #![deny(missing_docs)]
 
+mod lifted;
 mod linear;
 mod logic;
 mod model;
 mod pounce_local;
 
+/// The README's example is a test.
+#[doc = include_str!("../README.md")]
+#[cfg(doctest)]
+pub struct Readme;
+
 pub use discopt_core::bnb::spatial_build::{BuildRefusal, RefusalKind};
 pub use discopt_core::bnb::spatial_solve::{Log, Solution, SolveMethod, SolveOptions, SolveStatus};
 pub use discopt_core::expr::{ObjectiveSense, VarType};
-pub use model::{Constr, Expr, Model, ModelError, Outcome, Var};
+pub use discopt_core::operator::{check as check_operator, Operator};
+pub use model::{Constr, Expr, Function, Model, ModelError, OptionValue, Outcome, Var};
 pub use pounce_local::PounceLocal;
 
 use discopt_core::bnb::convex_solve::solve_convex;
@@ -36,10 +43,11 @@ pub fn solve(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRe
         return answer;
     }
     check_nesting(model)?;
-    let mut local = PounceLocal::new(model).map_err(|detail| BuildRefusal {
-        kind: RefusalKind::Function,
-        detail,
-    })?;
+    let refusal = |kind| move |detail| BuildRefusal { kind, detail };
+    let mut local = PounceLocal::new(model)
+        .map_err(refusal(RefusalKind::Function))?
+        .with_options(&opts.local_options)
+        .map_err(refusal(RefusalKind::Option))?;
     let started = Instant::now();
     let Some(convex) = solve_convex(model, opts, Some(&mut local))? else {
         let rest = remaining(opts, started);
@@ -66,6 +74,12 @@ pub fn solve(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRe
             (a, b, _) => a.or(b),
         };
     }
+    spatial.nodes += convex.nodes;
+    spatial.rejected_points += convex.rejected_points;
+    spatial.local_calls += convex.local_calls;
+    spatial.local_improvements += convex.local_improvements;
+    // Its best point is counted again as the start of the second search.
+    spatial.solutions += convex.solutions - usize::from(convex.x.is_some());
     Ok(spatial)
 }
 

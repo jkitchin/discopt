@@ -3322,7 +3322,8 @@ fn spatial_split_point(xv: f64, lo: f64, hi: f64, config: &SpatialTreeConfig) ->
 /// mathopt6 (nine nested `sin`/`exp` atoms, most held at once) kept splitting the
 /// same column: 100,000 nodes, bound -3.442 against the optimum -3.30687; ranked by
 /// gap, certified in 775 nodes (measured on the #2421 merge). `tanh` straddling its
-/// inflection is held the same way.
+/// inflection is held the same way, and a function the caller supplies always: its rows
+/// depend on the box alone, so no cut can close its gap.
 fn uni_branch_gap(t: &UniTerm, x: &[f64], lo: &[f64], hi: &[f64], tol: f64) -> (f64, bool) {
     let gap = match t.true_value(x) {
         Some(v) => (x[t.w] - v).abs(),
@@ -3332,7 +3333,11 @@ fn uni_branch_gap(t: &UniTerm, x: &[f64], lo: &[f64], hi: &[f64], tol: f64) -> (
     if gap > tol
         && matches!(
             t.atom,
-            mc::Univariate::Sin | mc::Univariate::Cos | mc::Univariate::Tanh
+            mc::Univariate::Sin
+                | mc::Univariate::Cos
+                | mc::Univariate::Tanh
+                | mc::Univariate::Erf
+                | mc::Univariate::Custom(_)
         )
     {
         let (t_lo, t_hi) = t.t_interval(lo, hi);

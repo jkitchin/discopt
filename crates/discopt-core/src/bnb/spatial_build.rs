@@ -45,8 +45,10 @@ use crate::bnb::spatial_kernel::{
 use crate::expr::{
     BinOp, ConstraintSense, ExprId, ExprNode, MathFunc, ModelRepr, ObjectiveSense, UnOp, VarType,
 };
+use crate::operator::OperatorId;
 use crate::presolve::directed::{lib_down, lib_up};
 use crate::presolve::fbbt;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
@@ -72,7 +74,7 @@ const MAX_FLOOR_TERMS: usize = 100_000;
 /// Why [`build_spatial_spec`] did not build an input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RefusalKind {
-    /// A function that is not in [`Func`] (`tan`, `erf`, `min`, ...).
+    /// A function that is not in [`Func`] (`tan`, `min`, ...).
     Function,
     /// Division by a constant zero.
     Division,
@@ -96,6 +98,8 @@ pub enum RefusalKind {
     TooDeep,
     /// The deadline passed.
     Deadline,
+    /// An option of the local solver that it does not take.
+    Option,
 }
 
 impl RefusalKind {
@@ -114,6 +118,7 @@ impl RefusalKind {
             RefusalKind::BadBox => "bad_box",
             RefusalKind::TooDeep => "too_deep",
             RefusalKind::Deadline => "deadline",
+            RefusalKind::Option => "option",
         }
     }
 }
@@ -231,6 +236,10 @@ pub enum Func {
     Cos,
     /// `tanh t`
     Tanh,
+    /// the error function
+    Erf,
+    /// one the caller supplies
+    Custom(OperatorId),
     /// `|t|`
     Abs,
     /// `t ln t`, 0 at 0
@@ -250,6 +259,8 @@ impl Func {
             MathFunc::Sin => Func::Sin,
             MathFunc::Cos => Func::Cos,
             MathFunc::Tanh => Func::Tanh,
+            MathFunc::Erf => Func::Erf,
+            MathFunc::Custom(op) => Func::Custom(op),
             MathFunc::Abs => Func::Abs,
             MathFunc::Entropy => Func::Entropy,
             _ => return None,
@@ -257,8 +268,8 @@ impl Func {
     }
 
     /// The name in an ordering key.
-    fn name(self) -> &'static str {
-        match self {
+    fn name(self) -> Cow<'static, str> {
+        let name = match self {
             Func::Exp => "exp",
             Func::Expm1 => "expm1",
             Func::Log => "log",
@@ -268,9 +279,12 @@ impl Func {
             Func::Sin => "sin",
             Func::Cos => "cos",
             Func::Tanh => "tanh",
+            Func::Erf => "erf",
+            Func::Custom(op) => return format!("{op:?}").into(),
             Func::Abs => "abs",
             Func::Entropy => "entropy",
-        }
+        };
+        name.into()
     }
 
     /// The kernel atom that relaxes it.
@@ -285,6 +299,8 @@ impl Func {
             Func::Sin => Univariate::Sin,
             Func::Cos => Univariate::Cos,
             Func::Tanh => Univariate::Tanh,
+            Func::Erf => Univariate::Erf,
+            Func::Custom(op) => Univariate::Custom(op),
             Func::Abs => Univariate::Abs,
             Func::Entropy => Univariate::XLogX,
         }
@@ -911,6 +927,8 @@ pub(super) fn iv_call(f: Func, a: Iv) -> Iv {
         Func::Exp => iv_exp(a),
         Func::Expm1 => ends(f64::exp_m1),
         Func::Tanh => ends(f64::tanh),
+        Func::Erf => ends(libm::erf),
+        Func::Custom(op) => op.range(a),
         Func::Log => iv_log(a),
         Func::Log2 => iv_div(iv_log(a), std::f64::consts::LN_2),
         Func::Log10 => iv_div(iv_log(a), std::f64::consts::LN_10),
@@ -2589,10 +2607,11 @@ mod tests {
                 Func::Sin,
                 Func::Cos,
                 Func::Tanh,
+                Func::Erf,
                 Func::Abs,
                 Func::Entropy,
             ] {
-                check(iv_call(f, (lo, hi)), &|t| f.atom().f(t), f.name());
+                check(iv_call(f, (lo, hi)), &|t| f.atom().f(t), &f.name());
             }
         }
         assert!(compared > 3000, "{compared}");

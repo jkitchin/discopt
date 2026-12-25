@@ -66,6 +66,7 @@
 //! cost is `~3.6e-15` relative on every bound — below every tolerance the solver
 //! reasons with (abs `1e-6`, rel `1e-4`, integrality `1e-5`).
 
+use crate::operator::OperatorId;
 use crate::presolve::fbbt;
 
 /// A single envelope inequality `sum(coeffs[k] * x[cols[k]]) <= rhs`.
@@ -641,6 +642,11 @@ pub enum Univariate {
     /// #2420: `f(t) = tanh(t)` -- concave on `t >= 0`, convex on `t <= 0`, no
     /// verdict on a box straddling 0 (`_curv_by_sign(False)`).
     Tanh,
+    /// #2610: the error function -- concave on `t >= 0`, convex on `t <= 0`, as `Tanh`.
+    Erf,
+    /// #2610: a function the caller supplies. Its own estimators, where it gives any,
+    /// are the envelope; no curvature is assumed.
+    Custom(OperatorId),
     /// #2780: `f(t) = exp(t) - 1`, convex everywhere, evaluated without the
     /// cancellation near `t = 0` (`_UNIVARIATE_FN["expm1"]`).
     Expm1,
@@ -672,7 +678,8 @@ impl Univariate {
             Univariate::Exp | Univariate::Expm1 | Univariate::XLogX | Univariate::Abs => {
                 Some(Curv::Convex)
             }
-            Univariate::Tanh => {
+            Univariate::Custom(_) => None,
+            Univariate::Tanh | Univariate::Erf => {
                 if t_lo >= 0.0 {
                     Some(Curv::Concave)
                 } else if t_hi <= 0.0 {
@@ -773,6 +780,8 @@ impl Univariate {
             }
             Univariate::Abs => t.abs(),
             Univariate::Tanh => t.tanh(),
+            Univariate::Erf => libm::erf(t),
+            Univariate::Custom(op) => op.get().value(t),
             Univariate::Expm1 => t.exp_m1(),
         }
     }
@@ -824,6 +833,8 @@ impl Univariate {
                     0.0
                 }
             }
+            Univariate::Custom(op) => op.get().derivative(t),
+            Univariate::Erf => std::f64::consts::FRAC_2_SQRT_PI * (-t * t).exp(),
             // `1 - tanh(t)**2` (`_UNIVARIATE_FN["tanh"]`).
             Univariate::Tanh => {
                 let th = t.tanh();
@@ -864,6 +875,9 @@ pub fn affine_form_interval(
 pub fn univariate_t_aux_bounds(t_lo: f64, t_hi: f64, atom: Univariate) -> (f64, f64) {
     if let Univariate::Pow(p) = atom {
         return affine_pow_aux_bounds(1.0, 0.0, t_lo, t_hi, p);
+    }
+    if let Univariate::Custom(op) = atom {
+        return op.range((t_lo, t_hi));
     }
     let open = (f64::NEG_INFINITY, f64::INFINITY);
     if !(t_lo.is_finite() && t_hi.is_finite()) || t_lo > t_hi {
@@ -928,7 +942,7 @@ pub fn univariate_t_aux_bounds(t_lo: f64, t_hi: f64, atom: Univariate) -> (f64, 
         Univariate::Sqrt | Univariate::Exp => (lo.max(0.0), hi),
         Univariate::ScaledExp(c) if c > 0.0 => (lo.max(0.0), hi),
         Univariate::ScaledExp(_) => (lo, hi.min(0.0)),
-        Univariate::Tanh => (lo.max(-1.0), hi.min(1.0)),
+        Univariate::Tanh | Univariate::Erf => (lo.max(-1.0), hi.min(1.0)),
         Univariate::Expm1 => (lo.max(-1.0), hi),
         _ => (lo, hi),
     }
@@ -991,6 +1005,36 @@ pub fn univariate_form_rows(
     }
     let flo = atom.f(t_lo);
     let fhi = atom.f(t_hi);
+    if let Univariate::Custom(op) = atom {
+        // `-w + slope*t <= -constant` from below, `w - slope*t <= constant` from above.
+        let op = op.get();
+        for at in [t_lo, 0.5 * (t_lo + t_hi), t_hi] {
+            let sides = [
+                (-1.0, op.underestimator(t_lo, t_hi, at)),
+                (1.0, op.overestimator(t_lo, t_hi, at)),
+            ];
+            for (s, line) in sides {
+                let Some((slope, constant)) = line else {
+                    continue;
+                };
+                let rhs = s * (constant + slope * cst);
+                let rhs = relaxed_rhs(
+                    rhs,
+                    envelope_1d_slack(slope, t_lo, t_hi, flo, fhi, cst, constant),
+                );
+                let mut rc = vec![w];
+                let mut rv = vec![s];
+                for (&j, &a) in cols.iter().zip(coeffs) {
+                    rc.push(j);
+                    rv.push(-s * slope * a);
+                }
+                if py_finite(rhs) && rv.iter().all(|&v| py_finite(v)) {
+                    out.push((rc, rv, rhs));
+                }
+            }
+        }
+        return true;
+    }
     if !(py_finite(flo) && py_finite(fhi)) {
         return false;
     }
@@ -2461,7 +2505,7 @@ mod tests {
     /// and narrow, and with large magnitudes (the #956 guard's regime).
     #[test]
     fn kind5_hull_and_aux_contain_the_graph() {
-        let boxes: [(Univariate, f64, f64, f64, f64); 16] = [
+        let boxes: [(Univariate, f64, f64, f64, f64); 18] = [
             (Univariate::Exp, 1.0, 0.0, -3.0, 2.0),
             (Univariate::Exp, -0.5, 2.0, -40.0, 10.0),
             (Univariate::Exp, 1.0, 0.0, 30.0, 43.0),
@@ -2471,6 +2515,8 @@ mod tests {
             (Univariate::XLogX, 1.0, 0.0, 0.2, 40.0),
             (Univariate::XLogX, -2.0, 5.0, 0.0, 2.4),
             (Univariate::Tanh, 1.0, 0.0, 0.0, 5.0),
+            (Univariate::Erf, 1.0, 0.0, 0.0, 5.0),
+            (Univariate::Erf, 0.7, 1.0, -9.0, -2.0),
             (Univariate::Tanh, 1.0, 0.0, -9.0, -1e-3),
             (Univariate::Tanh, 0.1, 3.0, -20.0, 100.0),
             (Univariate::Tanh, 1.0, 0.0, 1e-9, 2e-9),

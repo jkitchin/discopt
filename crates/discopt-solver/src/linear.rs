@@ -250,6 +250,8 @@ impl Milp {
             rejected_points: 0,
             local_calls: 0,
             local_improvements: 0,
+            local_iterations: 0,
+            solutions: 0,
         };
         if opts
             .start
@@ -265,6 +267,7 @@ impl Milp {
             .start
             .as_ref()
             .and_then(|s| self.complete(s, &mut check, opts));
+        answer.solutions = usize::from(best.is_some());
         let monitor = Monitor::new(opts);
         let hook = (!monitor.is_idle()).then(|| Hook(Mutex::new(monitor), self.sign));
         let mut stop = MilpStop::None;
@@ -302,7 +305,10 @@ impl Milp {
                         );
                         check.check(&y.x).ok()
                     });
+                    let held = best.as_ref().map(|p| p.objective);
                     best = self.better(best, point);
+                    let now = best.as_ref().map(|p| p.objective);
+                    answer.solutions += usize::from(now != held);
                 }
             }
         }
@@ -325,11 +331,19 @@ impl Milp {
                 _ => SolveStatus::Unresolved,
             }
         };
-        if answer.status == SolveStatus::Unresolved && !infeasible && bound == f64::NEG_INFINITY {
-            if let Some(p) = self.unbounded(&mut check, opts, deadline) {
-                answer.status = SolveStatus::Unbounded;
-                best = self.better(best, Some(p));
+        if answer.status == SolveStatus::Unresolved
+            && !infeasible
+            && bound == f64::NEG_INFINITY
+            && self.endless(opts, deadline)
+        {
+            if best.is_none() {
+                best = self.any_point(&mut check, opts, deadline);
+                answer.solutions += usize::from(best.is_some());
             }
+            answer.status = match best {
+                Some(_) => SolveStatus::Unbounded,
+                None => SolveStatus::InfeasibleOrUnbounded,
+            };
         }
         answer.objective = best.as_ref().map(|p| p.objective);
         answer.x = best.map(|p| p.x);
@@ -394,17 +408,11 @@ impl Milp {
         check.check(&r.x).ok()
     }
 
-    /// Proof that the objective has no end: a feasible point, and a direction that
-    /// improves it and leaves no row or bound. The direction is checked in exact
-    /// arithmetic; the point is feasible within the tolerances of [`PointCheck`]. For
-    /// rational data (every `f64` is) that direction has an integer multiple, so it
+    /// Whether a direction improves the objective and leaves no row or bound, checked in
+    /// exact arithmetic. With a feasible point it proves that the objective has no end.
+    /// For rational data (every `f64` is) the direction has an integer multiple, so it
     /// proves a model with integers unbounded too.
-    fn unbounded(
-        &self,
-        check: &mut PointCheck,
-        opts: &SolveOptions,
-        deadline: Option<Instant>,
-    ) -> Option<CheckedPoint> {
+    fn endless(&self, opts: &SolveOptions, deadline: Option<Instant>) -> bool {
         // A bounded direction has nowhere to go; the rest is cut to unit length.
         let l: Vec<f64> = self
             .l
@@ -428,9 +436,16 @@ impl Milp {
             },
             opts,
         );
-        if !(r.obj < 0.0 && r.x.len() >= self.n_struct && self.is_ray(&r.x, &l, &u)) {
-            return None;
-        }
+        r.obj < 0.0 && r.x.len() >= self.n_struct && self.is_ray(&r.x, &l, &u)
+    }
+
+    /// Any point the model accepts.
+    fn any_point(
+        &self,
+        check: &mut PointCheck,
+        opts: &SolveOptions,
+        deadline: Option<Instant>,
+    ) -> Option<CheckedPoint> {
         let zero = vec![0.0; self.n];
         let whole = self.whole(POINT_NODES, left(deadline));
         let r = self.run(Run { c: &zero, ..whole }, opts);

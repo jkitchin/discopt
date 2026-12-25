@@ -5,6 +5,7 @@
 //! another start. Nothing here is trusted: the search checks every returned point on
 //! the model itself.
 
+use crate::lifted::{complete, Lifted, Use};
 use discopt_core::bnb::spatial_build::Func;
 use discopt_core::bnb::spatial_solve::LocalSolver;
 use discopt_core::expr::{
@@ -21,7 +22,7 @@ use pounce_rs::pounce_restoration::resto_inner_solver::{
     make_default_restoration_factory_provider, InnerBackendFactoryFactory,
 };
 use pounce_rs::{ApplicationReturnStatus, IpoptApplication, TNLP};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,6 +36,75 @@ const EQUALITY_WIDTH: f64 = 5e-7;
 /// A model prepared for POUNCE.
 pub struct PounceLocal {
     nlp: NlTnlp,
+    /// Uses of the caller's own operators; their columns and rows follow the model's.
+    uses: Vec<Use>,
+    n_vars: usize,
+    options: Vec<(String, String)>,
+    iterations: Cell<usize>,
+}
+
+/// Why POUNCE does not take an option.
+#[derive(Debug, PartialEq)]
+pub(crate) enum OptionFault {
+    Unknown,
+    Value(String),
+}
+
+/// Whether POUNCE takes `options` together, tried on a problem of one variable: some it
+/// refuses only when it starts.
+pub(crate) fn check_options(options: &[(String, String)]) -> Result<(), OptionFault> {
+    let app = IpoptApplication::new();
+    for (name, _) in options {
+        if name.contains('.') || app.registered_options().get_option(name).is_none() {
+            return Err(OptionFault::Unknown);
+        }
+        let name = name.to_ascii_lowercase();
+        // The first two groups would write to the terminal or to a file.
+        let writes = ["print", "output", "file", "timing", "dump", "debug"];
+        let writes = writes.iter().any(|w| name.contains(w)) || name.starts_with("derivative_test");
+        if writes || name == "max_wall_time" {
+            return Err(OptionFault::Value("the solver sets this itself".into()));
+        }
+    }
+    let x = || Box::new(Expr::Var(0));
+    let problem = NlProblem::from_expressions(NlProblemParts {
+        minimize: true,
+        objective: Expr::Binary(PBin::Mul, x(), x()),
+        obj_constant: 0.0,
+        constraints: vec![],
+        x_l: vec![-OPEN],
+        x_u: vec![OPEN],
+        x0: vec![1.0],
+        g_l: vec![],
+        g_u: vec![],
+        var_names: Vec::new(),
+        con_names: Vec::new(),
+    })
+    .and_then(NlTnlp::try_new)
+    .expect("a square is a problem");
+    let trial = PounceLocal {
+        nlp: problem,
+        uses: vec![],
+        n_vars: 1,
+        options: options.to_vec(),
+        iterations: Cell::new(0),
+    };
+    let case = NlVariation::default();
+    match trial.run(&case, Duration::from_secs(1)) {
+        Err(why) => Err(OptionFault::Value(why)),
+        Ok((status, _)) if refused(status) => Err(OptionFault::Value(format!("{status:?}"))),
+        Ok(_) => Ok(()),
+    }
+}
+
+/// Whether POUNCE did not start.
+fn refused(status: ApplicationReturnStatus) -> bool {
+    matches!(
+        status,
+        ApplicationReturnStatus::InvalidOption
+            | ApplicationReturnStatus::InvalidProblemDefinition
+            | ApplicationReturnStatus::InternalError
+    )
 }
 
 impl PounceLocal {
@@ -43,15 +113,17 @@ impl PounceLocal {
         let roots: Vec<ExprId> = std::iter::once(model.objective)
             .chain(model.constraints.iter().map(|c| c.body))
             .collect();
-        let mut bodies = translate(model, &roots)?;
+        let mut bodies = Vec::new();
+        let mut uses = Vec::new();
+        translate(model, &roots, &mut bodies, &mut uses)?;
         let constraints = bodies.split_off(1);
+        let n = model.n_vars + 2 * uses.len();
         let objective = bodies.pop().expect("one body per root");
         let side = |open: f64, when: fn(ConstraintSense) -> bool| -> Vec<f64> {
             let value = |s, rhs| if when(s) { rhs } else { open };
-            model
-                .constraints
-                .iter()
+            (model.constraints.iter())
                 .map(|c| value(c.sense, c.rhs))
+                .chain(std::iter::repeat_n(0.0, 2 * uses.len()))
                 .collect()
         };
         let problem = NlProblem::from_expressions(NlProblemParts {
@@ -60,9 +132,9 @@ impl PounceLocal {
             obj_constant: 0.0,
             constraints,
             // Every solve brings its own box and start.
-            x_l: vec![-OPEN; model.n_vars],
-            x_u: vec![OPEN; model.n_vars],
-            x0: vec![0.0; model.n_vars],
+            x_l: vec![-OPEN; n],
+            x_u: vec![OPEN; n],
+            x0: vec![0.0; n],
             g_l: side(-OPEN, |s| s != ConstraintSense::Le),
             g_u: side(OPEN, |s| s != ConstraintSense::Ge),
             var_names: Vec::new(),
@@ -70,20 +142,49 @@ impl PounceLocal {
         })?;
         Ok(PounceLocal {
             nlp: NlTnlp::try_new(problem)?,
+            uses,
+            n_vars: model.n_vars,
+            options: Vec::new(),
+            iterations: Cell::new(0),
         })
+    }
+
+    /// Give POUNCE these options, by its own names, in every solve. `Err` when it does
+    /// not take them, or when one would make it write to the terminal or a file.
+    pub fn with_options(mut self, options: &[(String, String)]) -> Result<Self, String> {
+        if !options.is_empty() {
+            check_options(options).map_err(|why| match why {
+                OptionFault::Unknown => format!("POUNCE lacks one of {options:?}"),
+                OptionFault::Value(why) => why,
+            })?;
+        }
+        self.options = options.to_vec();
+        Ok(self)
     }
 }
 
 impl LocalSolver for PounceLocal {
     fn solve(&mut self, x0: &[f64], lo: &[f64], hi: &[f64], time: Duration) -> Option<Vec<f64>> {
-        let closed = |v: &[f64]| v.iter().map(|b| b.clamp(-OPEN, OPEN)).collect::<Vec<_>>();
+        let n = self.n_vars + 2 * self.uses.len();
+        let closed = |v: &[f64], open: f64| {
+            let mut v: Vec<f64> = v.iter().map(|b| b.clamp(-OPEN, OPEN)).collect();
+            v.resize(n, open);
+            v
+        };
+        let mut start = closed(x0, 0.0);
+        let rows = self.nlp.problem().g_l.len();
+        complete(&mut self.nlp, &self.uses, &mut start, rows);
         let mut case = NlVariation {
-            x0: Some(x0.to_vec()),
-            x_l: Some(closed(lo)),
-            x_u: Some(closed(hi)),
+            x0: Some(start),
+            x_l: Some(closed(lo, -OPEN)),
+            x_u: Some(closed(hi, OPEN)),
             ..NlVariation::default()
         };
-        let (mut status, mut x) = self.run(&case, time);
+        let run = |case: &NlVariation| {
+            self.run(case, time)
+                .unwrap_or_else(|why| panic!("POUNCE rejected an option: {why}"))
+        };
+        let (mut status, mut x) = run(&case);
         if status == ApplicationReturnStatus::NotEnoughDegreesOfFreedom {
             // POUNCE does not start when equalities outnumber the free variables, as
             // redundant rows and fixed integers make them. A narrow range is not
@@ -97,18 +198,22 @@ impl LocalSolver for PounceLocal {
                 *u += EQUALITY_WIDTH;
             }
             (case.g_l, case.g_u) = (Some(below), Some(above));
-            (status, x) = self.run(&case, time);
+            (status, x) = run(&case);
         }
         assert!(
-            !matches!(
-                status,
-                ApplicationReturnStatus::InvalidOption
-                    | ApplicationReturnStatus::InvalidProblemDefinition
-            ),
+            // An `InternalError` can come from the numbers of one case.
+            !refused(status) || status == ApplicationReturnStatus::InternalError,
             "POUNCE refused the problem it was given: {status:?}"
         );
         // Any other status is fine: the caller checks the last point itself.
-        x
+        x.map(|mut x| {
+            x.truncate(self.n_vars);
+            x
+        })
+    }
+
+    fn iterations(&self) -> usize {
+        self.iterations.get()
     }
 }
 
@@ -117,25 +222,28 @@ impl PounceLocal {
         &self,
         case: &NlVariation,
         time: Duration,
-    ) -> (ApplicationReturnStatus, Option<Vec<f64>>) {
+    ) -> Result<(ApplicationReturnStatus, Option<Vec<f64>>), String> {
         let nlp = self
             .nlp
             .variant(case)
             .expect("a case has one entry per variable and row");
         let mut app = IpoptApplication::new();
         let options = app.options_mut();
-        let accepted = [
+        let defaults = [
             options.set_integer_value("print_level", 0, true, true),
             // The point is the product: keep it inside the declared bounds and rows.
             options.set_numeric_value("bound_relax_factor", 0.0, true, true),
             options.set_numeric_value("constr_viol_tol", 1e-8, true, true),
             options.set_numeric_value("max_wall_time", time.as_secs_f64().max(1e-3), true, true),
         ];
-        for r in accepted {
-            r.unwrap_or_else(|e| panic!("POUNCE rejected an option: {}", e.message));
+        for r in defaults {
+            r.map_err(|e| e.message)?;
         }
-        app.initialize()
-            .unwrap_or_else(|e| panic!("POUNCE failed to initialise: {}", e.message));
+        for (name, value) in &self.options {
+            let set = options.set_from_text(name, value, true);
+            set.map_err(|e| e.message)?;
+        }
+        app.initialize().map_err(|e| e.message)?;
         // A bare application has no feasibility restoration: it gives up at the first
         // step the line search rejects. POUNCE's own frontends install it like this.
         let feral = feral_config_from_options(app.options());
@@ -148,16 +256,35 @@ impl PounceLocal {
             app.algorithm_builder_from_options(),
             backend,
         ));
-        let nlp = Rc::new(RefCell::new(nlp));
-        let status = app.optimize_tnlp(Rc::clone(&nlp) as Rc<RefCell<dyn TNLP>>);
-        let x = nlp.borrow().final_x().map(<[f64]>::to_vec);
-        (status, x)
+        let (status, x) = if self.uses.is_empty() {
+            let nlp = Rc::new(RefCell::new(nlp));
+            let status = app.optimize_tnlp(Rc::clone(&nlp) as Rc<RefCell<dyn TNLP>>);
+            let x = nlp.borrow().final_x().map(<[f64]>::to_vec);
+            (status, x)
+        } else {
+            let nlp = Rc::new(RefCell::new(Lifted {
+                inner: nlp,
+                uses: self.uses.clone(),
+            }));
+            let status = app.optimize_tnlp(Rc::clone(&nlp) as Rc<RefCell<dyn TNLP>>);
+            let x = nlp.borrow().inner.final_x().map(<[f64]>::to_vec);
+            (status, x)
+        };
+        let steps = usize::try_from(app.statistics().iteration_count).unwrap_or(0);
+        self.iterations.set(self.iterations.get() + steps);
+        Ok((status, x))
     }
 }
 
-/// The expressions of `roots`. A node several parents read becomes one shared
+/// Append to `out` the expressions of `roots`, then the two rows of every use of a
+/// caller's operator, which `found` lists. A node several parents read becomes one shared
 /// subexpression, so a shared DAG stays the size it is.
-fn translate(model: &ModelRepr, roots: &[ExprId]) -> Result<Vec<Expr>, String> {
+fn translate(
+    model: &ModelRepr,
+    roots: &[ExprId],
+    out: &mut Vec<Expr>,
+    found: &mut Vec<Use>,
+) -> Result<(), String> {
     let arena = &model.arena;
     let mut uses = vec![0u32; arena.len()];
     let mut stack: Vec<ExprId> = roots.to_vec();
@@ -170,13 +297,34 @@ fn translate(model: &ModelRepr, roots: &[ExprId]) -> Result<Vec<Expr>, String> {
     // The arena stores operands before their operators, so one ascending pass has
     // every operand ready, with no recursion on a long sum.
     let mut done: Vec<Option<Expr>> = vec![None; arena.len()];
+    let mut rows = Vec::new();
     for k in 0..arena.len() {
         if uses[k] == 0 {
             continue;
         }
-        let e = build(arena.get(ExprId(k)), model, &mut |id| {
-            take(&mut done, &uses, id)
-        })?;
+        let node = arena.get(ExprId(k));
+        let own = match node {
+            ExprNode::FunctionCall { func, args } => match Func::of(*func) {
+                Some(Func::Custom(op)) => Some((op, args[0])),
+                _ => None,
+            },
+            _ => None,
+        };
+        let e = if let Some((op, argument)) = own {
+            let t = model.n_vars + 2 * found.len();
+            let less = |e| Expr::Unary(PUn::Neg, Box::new(e));
+            let argument = take(&mut done, &uses, argument)?;
+            rows.push(Expr::Sum(vec![argument, less(Expr::Var(t))]));
+            rows.push(Expr::Var(t + 1));
+            found.push(Use {
+                op: op.get(),
+                t,
+                row: model.constraints.len() + 2 * found.len(),
+            });
+            Expr::Var(t + 1)
+        } else {
+            build(node, model, &mut |id| take(&mut done, &uses, id))?
+        };
         let leaf = matches!(e, Expr::Const(_) | Expr::Var(_));
         done[k] = Some(if uses[k] > 1 && !leaf {
             Expr::Cse(Arc::new(e))
@@ -184,7 +332,11 @@ fn translate(model: &ModelRepr, roots: &[ExprId]) -> Result<Vec<Expr>, String> {
             e
         });
     }
-    roots.iter().map(|&r| take(&mut done, &uses, r)).collect()
+    for &r in roots {
+        out.push(take(&mut done, &uses, r)?);
+    }
+    out.extend(rows);
+    Ok(())
 }
 
 /// A finished operand: moved out at its only use, else another reference to it.
@@ -267,6 +419,8 @@ fn build(
                 Func::Sin => un(PUn::Sin, t),
                 Func::Cos => un(PUn::Cos, t),
                 Func::Tanh => un(PUn::Tanh, t),
+                Func::Erf => un(PUn::Erf, t),
+                Func::Custom(_) => unreachable!("`translate` makes it a column"),
                 Func::Abs => un(PUn::Abs, t),
                 Func::Entropy => un(PUn::XLogX, t),
             }
@@ -355,6 +509,7 @@ mod tests {
             MathFunc::Sin,
             MathFunc::Cos,
             MathFunc::Tanh,
+            MathFunc::Erf,
             MathFunc::Abs,
             MathFunc::Entropy,
         ] {
@@ -372,6 +527,39 @@ mod tests {
                     "{func:?} {f} {want}"
                 );
             }
+        }
+    }
+
+    /// Every option a caller may set either works or is refused by `check_options`, at
+    /// POUNCE's own default. Words that write anything are refused by name.
+    #[test]
+    fn options_are_refused_before_a_solve() {
+        let ask = |name: &str, value: &str| check_options(&[(name.into(), value.into())]);
+        for (name, value) in [
+            ("tol", "1e-7"),
+            ("max_iter", "50"),
+            ("mu_strategy", "adaptive"),
+        ] {
+            assert_eq!(ask(name, value), Ok(()), "{name}");
+        }
+        for name in ["tolerance", "resto.tol", ""] {
+            assert_eq!(ask(name, "1"), Err(OptionFault::Unknown), "{name}");
+        }
+        for (name, value) in [
+            ("tol", "-1"),
+            ("tol", "small"),
+            ("max_iter", "1.5"),
+            ("mu_strategy", "fast"),
+            ("print_level", "5"),
+            ("output_file", "x"),
+            ("option_file_name", "x"),
+            ("max_wall_time", "1"),
+        ] {
+            let r = ask(name, value);
+            assert!(
+                matches!(r, Err(OptionFault::Value(_))),
+                "{name} {value} {r:?}"
+            );
         }
     }
 

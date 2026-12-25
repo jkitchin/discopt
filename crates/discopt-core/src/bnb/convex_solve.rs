@@ -80,6 +80,7 @@ pub fn solve_convex<'a>(
     }
     let mut points = Points {
         check,
+        count: usize::from(given.is_some()),
         best: given,
         sign: convex.sign,
         offset: 0.0,
@@ -336,6 +337,8 @@ impl<'a> Master<'_, 'a> {
             rejected_points: st.rejected,
             local_calls: st.calls,
             local_improvements: st.improvements,
+            local_iterations: st.local.as_ref().map_or(0, |l| l.iterations()),
+            solutions: st.points.count,
         }
     }
 

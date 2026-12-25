@@ -348,8 +348,11 @@ fn bad_handles_and_numbers_are_errors() {
 fn options() {
     let mut m = Model::new();
     let x = m.add_var(Continuous, 0.0, 1.0).unwrap();
-    let unknown = m.set_option("sead", 1.0);
-    assert_eq!(unknown, Err(ModelError::UnknownOption("sead".into())));
+    for name in ["sead", "tol", "nlp.toll"] {
+        let r = m.set_option(name, 1.0).unwrap_err();
+        assert_eq!(r, ModelError::UnknownOption(name.into()));
+        assert_eq!(r.code(), "unknown_option");
+    }
     for (name, value) in [
         ("time_limit", -1.0),
         ("time_limit", f64::NAN),
@@ -357,6 +360,10 @@ fn options() {
         ("abs_gap", INF),
         ("max_nodes", 1.5),
         ("threads", 0.0),
+        ("random_seed", 0.5),
+        ("nlp.tol", -1.0),
+        ("nlp.max_iter", 2.5),
+        ("nlp.print_level", 5.0),
     ] {
         let r = m.set_option(name, value);
         assert!(
@@ -366,7 +373,9 @@ fn options() {
     }
     m.set_objective(Maximize, x).unwrap();
     m.set_option("time_limit", INF).unwrap();
-    m.set_option("threads", 2.0).unwrap();
+    m.set_option("threads", 2).unwrap();
+    let word = m.set_option("threads", "many").unwrap_err();
+    assert!(word.to_string().contains("many") && word.code() == "bad_option");
     m.set_option("abs_gap", 0.0).unwrap();
     m.set_option("rel_gap", 0.0).unwrap();
     optimal(&m, 1.0);
@@ -374,6 +383,69 @@ fn options() {
     let y = m.add_var(Continuous, 0.0, 1.0).unwrap();
     m.add_constraint(0.0, x * y - y.pow(3.0), INF).unwrap();
     assert_eq!(m.solve().unwrap().status, SolveStatus::TimeLimit);
+}
+
+/// The NLP solver's options reach it, and change what it does and not the answer.
+#[test]
+fn options_of_the_nlp_solver() {
+    let mut m = Model::new();
+    let x = m.add_var(Continuous, 0.1, 4.0).unwrap();
+    let y = m.add_var(Continuous, 0.1, 4.0).unwrap();
+    m.add_constraint(3.0, x * y, INF).unwrap();
+    m.set_objective(Minimize, x.exp() + y * x.sin()).unwrap();
+    let plain = m.solve().unwrap();
+    assert!(plain.nlp_iterations > plain.local_solves, "{plain:?}");
+    m.set_option("nlp.max_iter", 0).unwrap();
+    m.set_option("nlp.mu_strategy", "adaptive").unwrap();
+    let none = m.solve().unwrap();
+    assert_eq!(none.nlp_iterations, 0, "{none:?}");
+    m.set_option("nlp.max_iter", 100).unwrap();
+    let again = m.solve().unwrap();
+    assert!(again.nlp_iterations > 0);
+    for s in [none, again] {
+        assert_eq!(s.status, SolveStatus::Optimal);
+        let gap = (s.objective.unwrap() - plain.objective.unwrap()).abs();
+        assert!(gap <= 1e-3, "{s:?} {plain:?}");
+    }
+}
+
+#[test]
+fn a_seed_changes_the_path_and_not_the_answer() {
+    for nonlinear in [false, true] {
+        let (mut m, x) = knapsack(nonlinear);
+        let (objective, best) = best_knapsack(nonlinear);
+        for seed in 0..6 {
+            m.set_option("random_seed", seed).unwrap();
+            let (a, b) = (optimal(&m, objective), optimal(&m, objective));
+            assert_eq!(a.nodes, b.nodes, "one seed is one path");
+            for (&x, v) in x.iter().zip(&best) {
+                assert_eq!(a.value(x), Ok(*v), "seed {seed}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_error_function() {
+    // erf(x) = 0.5 at 0.4769362762044699, and the curve bends at 0 on the way.
+    let mut m = Model::new();
+    let x = m.add_var(Continuous, -3.0, 3.0).unwrap();
+    m.add_constraint(0.5, x.erf(), 0.5).unwrap();
+    m.set_objective(Minimize, x).unwrap();
+    let s = m.solve().unwrap();
+    assert!(
+        (s.objective.unwrap() - 0.4769362762044699).abs() < 1e-4,
+        "{s:?}"
+    );
+    // The steepest chord of a sum of two: x - erf(2x) is least where 4/sqrt(pi)
+    // e^(-4x^2) = 1.
+    let mut m = Model::new();
+    let x = m.add_var(Continuous, -3.0, 3.0).unwrap();
+    m.set_objective(Minimize, x - (2.0 * x).erf()).unwrap();
+    let at = -3.0f64;
+    let inner = 0.5 * (4.0 / std::f64::consts::PI.sqrt()).ln().sqrt();
+    let f = |x: f64| x - libm::erf(2.0 * x);
+    optimal(&m, f(at).min(f(inner)));
 }
 
 #[test]
@@ -400,8 +472,8 @@ fn infeasible_and_unbounded() {
     m.set_bounds(b, -INF, INF).unwrap();
     m.add_constraint(1.0, 2.0 * a - 2.0 * b, 1.0).unwrap();
     let s = m.solve().unwrap();
-    assert_ne!(s.status, SolveStatus::Unbounded, "{s:?}");
-    assert!(s.objective.is_none());
+    assert_eq!(s.status, SolveStatus::InfeasibleOrUnbounded, "{s:?}");
+    assert!(s.objective.is_none() && s.bound.is_none());
     // Nonlinear and infeasible.
     let mut m = Model::new();
     let x = m.add_var(Continuous, -3.0, 3.0).unwrap();

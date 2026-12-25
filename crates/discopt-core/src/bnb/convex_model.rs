@@ -175,10 +175,10 @@ impl<'a> Rules<'a> {
                 }
             }
             Func::Abs => Convex.when(k == Affine || (k == Convex && lo >= 0.0)),
-            Func::Tanh if lo >= 0.0 => Concave.when(k.cave()),
-            Func::Tanh if hi <= 0.0 => Convex.when(k.vex()),
+            Func::Tanh | Func::Erf if lo >= 0.0 => Concave.when(k.cave()),
+            Func::Tanh | Func::Erf if hi <= 0.0 => Convex.when(k.vex()),
             Func::Entropy => Convex.when(k == Affine),
-            Func::Tanh | Func::Sin | Func::Cos => Unknown,
+            Func::Tanh | Func::Erf | Func::Sin | Func::Cos | Func::Custom(_) => Unknown,
         }
     }
 
@@ -842,10 +842,16 @@ fn call_slope(f: Func, b: Iv, v: Iv) -> Option<Iv> {
         Func::Log10 => over(std::f64::consts::LN_10),
         Func::Sqrt => iv_mul((0.5, 0.5), iv_power(b, -0.5)),
         Func::Tanh => iv_add(one, iv_mul((-1.0, -1.0), iv_power(v, 2.0))),
+        Func::Erf => {
+            // `2 / sqrt(pi) * e^(-b^2)`
+            let c = std::f64::consts::FRAC_2_SQRT_PI;
+            let bell = iv_call(Func::Exp, iv_mul((-1.0, -1.0), iv_power(b, 2.0)));
+            iv_mul(widen_exact0((c, c)), bell)
+        }
         Func::Abs if b.1 <= 0.0 => (-1.0, -1.0),
         Func::Abs => one,
         Func::Entropy => iv_add(iv_log(b), one),
-        Func::Sin | Func::Cos => return None, // never proven convex
+        Func::Sin | Func::Cos | Func::Custom(_) => return None, // never proven convex
     })
 }
 

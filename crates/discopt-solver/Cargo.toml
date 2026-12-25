@@ -3,10 +3,14 @@ name = "discopt-solver"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+keywords = ["optimization", "minlp", "milp", "nlp", "solver"]
+categories = ["mathematics", "wasm"]
+exclude = ["tests/", "wasi/"]
 # POUNCE's floor, above the workspace's 1.84. Nothing the Python wheel builds depends
 # on this crate, so the wheel's floor is unchanged.
 rust-version = "1.88"
-description = "Global MINLP solver with no Python: discopt's search plus POUNCE's local solver (#2610)"
+description = "Global solver for LP, MILP, NLP and nonconvex MINLP models in pure Rust"
 
 [dependencies]
 discopt-core = { path = "../discopt-core", version = "0.2.0" }
@@ -18,3 +22,5 @@ pounce-rs = "0.24.1"
 # Exact arithmetic for the ray behind an "unbounded" answer; discopt-core's versions.
 num-rational = { version = "0.4", default-features = false, features = ["num-bigint-std"] }
 num-traits = "0.2"
+# `erf`, which the standard library lacks; the version discopt-core evaluates it with.
+libm = "0.2"

@@ -31350,16 +31350,15 @@ is defined, `t ln t` is one function rather than a product, and a Euclidean norm
 
 All 32, by what differs:
 
-| | models | |
-|---|---|---|
-| Tighter boxes, `t ln t` | 10 | `ex6_2_5` to `ex6_2_14` |
-| Tighter boxes, `1/r` for a distance `r >= 0` | 2 | `elec25`, `elec50` |
-| Norm tangents added, nothing else | 7 | `chain*`, `kall_ellipsoids_*`, `nvs01` |
-| A square or a reciprocal written as another term type | 10 | `torsion*`, `case_1scv2`, `ex8_6_2`, `himmel16`, `kall_congruentcircles_c41`, `st_e37`, `spring` |
-| Products grouped differently, five more columns | 2 | `ex8_3_7`, `ex8_4_8_bnd` |
-| The square of a fixed variable kept as a term | 1 | `orth_d3m6` |
+- 10 have tighter boxes from `t ln t`: `ex6_2_5` to `ex6_2_14`.
+- 2 have tighter boxes from `1/r` for a distance `r >= 0`: `elec25`, `elec50`.
+- 7 have norm tangents added and nothing else: `chain*`, `kall_ellipsoids_*`, `nvs01`.
+- 10 have a square or a reciprocal written as another term type: `torsion*`, `case_1scv2`, `ex8_6_2`, `himmel16`,
+  `kall_congruentcircles_c41`, `st_e37`, `spring`.
+- 2 have products grouped differently, with five more columns: `ex8_3_7`, `ex8_4_8_bnd`.
+- 1 has the square of a fixed variable kept as a term: `orth_d3m6`.
 
-Only the first three rows make the relaxation tighter. The boxes follow from where each function is defined and monotone; the
+Only the first three groups make the relaxation tighter. The boxes follow from where each function is defined and monotone; the
 norm rows are tangents of a convex function. Sampling supports them and is not the proof.
 
 **Does it solve?** One thread per model, 4 at a time, 5 s, the 507 newly accepted models. The runs were made one after the other.
@@ -31454,7 +31453,7 @@ boxes, and 160 random mixed-integer linear models give the same optimum on the M
 **Fixed on the way.** FBBT writes an empty interval as `[inf, -inf]`, which `root_box` compared relatively, inf with inf, and took
 for an open box. A model it had proved infeasible was then refused. `x^2 + cos x <= 0.5` on `[-3, 3]` is now reported infeasible.
 
-**Missing.** Each solve starts from nothing. An interrupt takes effect between nodes. A log or an interrupt flag costs a
+**Missing** (§237 has what was added since). Each solve starts from nothing. An interrupt takes effect between nodes. A log or an interrupt flag costs a
 linear model the engine's presolve, and so does a start point. `erf`, exponents that are variables and complementarity are refused.
 
 ## 236. #2610: the solver as a `wasm32-wasip1` module (2026-12-24)
@@ -31487,3 +31486,31 @@ A run with 87,995 values found none outside its margin on either platform.
 **Is the default solve unchanged?** `Model.solve()` on the 74 in-repo models, 5 s, this branch against `main` (`385fe59`), side by side.
 Of the 53 both certify, 52 have the same node count, objective and bound to the last bit. `launch` differed, and `ex14_1_7` was certified
 only by `main`. Both solves take most of the 5 s. Repeated at 30 s, four times on each build, both models give the same answer in all runs.
+
+## 237. #2610: `erf`, the caller's own functions, options and results (2026-12-25)
+
+**The caller's functions.** `MathFunc::Custom` names a function that lives outside the expression. The kernel gets one more univariate
+atom from it: its range is the range the caller gives, its rows are the caller's estimators at both ends and the middle
+of the box, and where a gap is left the search splits the argument. No curvature is assumed, so such a model never takes the convex method.
+POUNCE has no place for a function in memory. Each use becomes two columns and two rows, with the exact derivatives added to
+POUNCE's Jacobian and Hessian.
+
+The bound rests on the range and the estimators, which the solver cannot check. `check_operator` compares them with the values at
+sample points; it is a test for the caller and not part of a solve.
+
+*Check.* Four models built with `exp` and `sin` as caller's functions, with and without estimators, give the optimum and bound of the same
+models with the built-in functions. On the first, estimators more than halve the node count.
+
+**The seed.** No search draws random numbers. A seed other than 0 shuffles the order of variables and constraints, which changes
+the path of a search and not its answer.
+
+**POUNCE's options** are tried on a problem of one variable when they are set, because POUNCE refuses some only when it starts (a linear solver
+that is not linked). Those that write to the terminal or a file are refused.
+
+**What a second solve costs.** The model stays in memory in the form the caller gave it, and each solve writes out its own working copy. With
+all limits at zero that copy and the checks take 0.11 s for a linear model of 20,000 variables and as many rows, whose full solve takes
+0.79 s, and 0.009 of 0.036 s at 2,000. The search itself keeps nothing from one solve to the next. Keeping the copy between solves was not built: it could
+save at most that share.
+
+**Missing.** An interrupt takes effect between nodes, so not during the cut rounds at the root of a large linear model. Exponents
+that are variables and complementarity are refused.

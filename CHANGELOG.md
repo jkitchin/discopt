@@ -13,7 +13,7 @@ The release procedure that produces these entries is documented in
 ### Added
 
 - **A global solver in Rust with no Python: the `discopt-solver` crate (#2610).** It covers products,
-  quotients, constant powers and roots, `exp`, `log`, `sin`, `cos`, `tanh` and `abs`, nested to any
+  quotients, constant powers and roots, `exp`, `log`, `sin`, `cos`, `tanh`, `erf` and `abs`, nested to any
   depth, and refuses anything else with a named reason. Every point it reports passed a check against
   the model itself. It accepts 1,285 of the 1,546 MINLPLib models tried and proves 546 of them
   in 5 to 10 s, none wrong. It needs Rust 1.88. The Python package does not use it and
@@ -23,8 +23,11 @@ The release procedure that produces these entries is documented in
     with POUNCE, called directly from Rust, finding feasible points.
   - *A model API.* `Model`, `Var`, `Constr` and `Expr` build a model in memory: two-sided linear and
     nonlinear constraints, indicators, SOS1 and SOS2, edits between solves by stable handles, start
-    points, options by name, an interrupt flag and a log callback. An unbounded linear model is
-    reported only with an exactly verified ray.
+    points, options by name (those of the NLP solver as `nlp.NAME`), a random seed, an interrupt flag
+    and a log callback. An unbounded linear model is reported only with an exactly verified ray.
+  - *Functions of the caller's own.* `Operator` gives a function's value, two derivatives, its range over
+    an interval and, where there are any, linear estimators. The solver treats it as one it has built in,
+    and `check_operator` tests the answers against each other.
   - *A command line.* `cargo run --release -p discopt-solver --bin nl_spatial -- model.nl`.
   - *A `wasm32-wasip1` build.* The whole crate compiles for the target and its tests run there in CI,
     under Node. It takes about twice the native time. A model nested more than 500 levels
