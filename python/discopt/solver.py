@@ -46158,9 +46158,9 @@ _CRATE_CLASSES = {
 def _crate_classes_on() -> list[str]:
     """The classes of :data:`_CRATE_CLASSES` whose flag is on (all default OFF).
 
-    ``=0`` and an extension without the crate run the routes a class stands in for. One
-    benchmark over the three classes decides the flags: the measurements so far are in
-    ``docs/dev/flag-retirement-audit.md``.
+    ``=0`` and an extension without the crate run the routes a class stands in for. The
+    benchmark that keeps them off, and what would change that: section 263 of
+    ``docs/dev/performance-plan.md`` and ``docs/dev/flag-retirement-audit.md``.
     """
     on = {
         "linear": _env_flag("DISCOPT_LINEAR_CRATE", default=False),

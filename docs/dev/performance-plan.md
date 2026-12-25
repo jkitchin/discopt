@@ -31799,3 +31799,31 @@ but in 30.4 s against 26.1: the attempt of §239 at a local solution uses the di
 
 **Still open.** Mixed-integer models (`transswitch*`) and trigonometric ones (`powerflow*p`) are outside its class. The bound of a relaxation that is not tight is discarded; on these models it was at least
 25% from the reference, so passing it to the search is not worth the wiring yet.
+
+## 263. #2610: `Model.solve()` on the crate, measured class by class (2026-12-25)
+
+The question of section 9 of `rust-crate-gap-analysis.md`: does a default solve get better when the crate takes a class of models? Three arms on the same model one after the other, 30 s, one core each, three at a time:
+the default, the default with `DISCOPT_CONVEX_CRATE`, `DISCOPT_SPATIAL_CRATE` and `DISCOPT_LINEAR_CRATE` on, and SCIP. 100 MINLPLib models drawn over the classes and sizes, and 38 MIPLIB models of modest size
+(`scip_parity_panel.py run --arms now,crate,scip --time-limit 30 --workers 3 --pin`, `832c8e9aa`, one run).
+
+| 100 of MINLPLib | default | crate | SCIP |
+|---|---|---|---|
+| proved | 49 | 46 | 46 |
+| with a point | 90 | 85 | 92 |
+| median wall of a proved model (process, import included) | 2.5 s | 1.2 s | 0.5 s |
+| shifted geometric mean of the wall, all models | 11.6 s | 9.6 s | 8.4 s |
+
+| class | models | proved: default, crate | wall of the solve, crate over default, where both prove |
+|---|---|---|---|
+| spatial | 74 | 31, 31 | 0.30 |
+| convex | 23 | 16, 13 | 0.61 |
+| linear (the 38) | 38 | 36, 37 | 0.94 |
+
+None of the 279 bounds passes its reference and no point fails its check. Lost: `cvxnonsep_pcon40`, `p_ball_10b_5p_2d_h`, `m7_ar3_1` (convex) and `maxcsp-geo50-20-d4-75-36`, which the default solves as a MILP. Gained: `kriging_peaks-red200` and
+`neos-2624317-amur`. No point from the crate on `var_con10`, `waste`, `waterno2_12` and `hhfair`; the first two and the last have theirs from the Python tree. `lukvle10` crashed in the test for a geometric program before the crate was asked
+(a recursion as deep as the sum is long, fixed since; it ends with a point now).
+
+So the crate is quicker on what it proves and does not prove more. All three flags stay OFF: the convex class loses proofs, the spatial class loses points, the linear class runs the same engine and gains nothing yet.
+
+**Limits of the measurement.** One run per model, so a single gain or loss may be chance; `neos-2624317-amur` in particular, where the default had one thread and the crate chose its own number on the one core. The builds of other work ran on the
+fourth core at the lowest priority during the second half.
