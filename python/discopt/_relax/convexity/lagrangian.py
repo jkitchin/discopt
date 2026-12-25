@@ -170,6 +170,9 @@ def analyze(
     * no row needs its curvature relaxed, so the model is convex and has its own route; or
     * ``deadline`` (a ``time.perf_counter()`` instant) passes.
 
+    The rules on equalities and products only save time. Without them the row would get a
+    zero multiplier and the bound would still be valid, only too loose to be worth a solve.
+
     The curvature proofs may use the model's linear rows and an implied box; the region
     they hold on is left on the model for ``termwise.certificate_region``, as a
     model-level classification leaves it.
