@@ -31738,3 +31738,64 @@ KKT point, so nothing is tested. `dtoc5` (99,999 columns) passes the row test at
 uses the 60 s before the route is reached. `arki0018` needs one more curvature rule, `x log(a + b x)`.
 
 **Verdict.** Default OFF for now. The panel meets both bars of `CLAUDE.md` section 5 on the models the route can change; turning it on is the owner's call, given the `powerflow0039r` cost.
+
+## 240. The Lagrangian certificate's multipliers from the Shor relaxation (2026-12-25)
+
+**Where the idea comes from.** The same source as §239 (`Zhang2026Agentic`): its `programs/pf2.py` relaxes power network models to a semidefinite program over the cliques of a chordal
+extension, recomputes the bound from the multipliers with a check that holds for any multipliers, and settles infeasible networks by Farkas multipliers. No code was copied, and the step here is
+not specific to power networks. The mathematics is Shor's relaxation (`Shor1987`, `Vandenberghe1996`), positive semidefinite completion of chordal patterns (`Grone1984`, `Fukuda2001`)
+and its use for optimal power flow (`Jabr2012`, `Lavaei2012`).
+
+**Why.** §239 takes the multipliers of a local solution. That left `powerflow0039r` open, where `M(lam)` is indefinite at them, and `powerflow0057r` and `0118r`, where the local solver finds no
+KKT point. The best multipliers do not depend on a local solution: on a model that is quadratic throughout they are the dual solution of the Shor relaxation.
+
+**What was built** (same flag, `DISCOPT_LAGRANGIAN_CONVEX`, default OFF; `_relax/convexity/shor.py`, `_lagrangian_certificate.solve_by_relaxation`). On a nonconvex continuous model with
+at most quadratic rows and objective: solve the relaxation with POUNCE's conic method (already a dependency), take the outward-rounded bound of §239 at its multipliers, then run one local NLP from a
+point recovered from the moments. If the relaxation is infeasible, the same bound at its multipliers, scaled up, is compared with the largest value the objective has on the box: if it is higher, no
+feasible point exists. That comparison must also survive every row relaxed by 1e-6 of its terms, so a model that misses feasibility by rounding is not called infeasible. Nothing the conic
+solver returns is trusted.
+
+**Results** (30 s limit, default settings, 4 solves at a time on 4 cores):
+
+| model | before (flag on, §239) | now |
+|---|---|---|
+| `powerflow0039r` | open at 41869.05, bound 37778.9 | optimal, 41869.05, bound 41867.63, 1.2 s |
+| `powerflow0118r` | no point, no useful bound | optimal, 129657.09, bound 129646.82, 6.8 s |
+| `powerflow0057r` | nothing | proved infeasible, 1.6 s |
+
+MINLPLib lists no feasible point for `powerflow0057r`. `powerflow0300r` (2,370 columns, also none listed) is proved infeasible as well, but takes 8 s, so it needs a limit of about 40 s. Both infeasibility proofs were checked
+with separate arithmetic (Hessian of the weighted rows from gradient differences, dense eigenvalues): a feasible point needs the weighted sum of rows to be at most 0, and on the box it is at least 41 and 26.
+
+**On every model it could apply to** (336 nonconvex quadratic continuous MINLPLib models, the step alone, 30 s): it answered on 30, settled 10, and none of 26 comparable bounds is past its reference. On the rest it
+costs 0.08 s at the median and 0.2 s at the 90th percentile. The relaxation is rarely tight outside power networks: of the 17 it bounds, has a reference for and leaves open, only `himmel16` and `tricp` have a bound that meets the
+reference, and there the local NLP ends elsewhere because the relaxation has several solutions. The spatial search closes both.
+
+**Panel, ON against OFF** (30 s, 113 models: the 105 of §239 and the 8 others the step reaches; pairs run back to back, order alternating, 3 at a time on 4 cores):
+
+| | OFF | ON |
+|---|---|---|
+| certified | 74 | 84 |
+| bounds past the reference (211 checked) | 0 | 0 |
+| geomean wall on the 74 both certify | 1 | 0.95 |
+
+Gained: the seven of §239 (`powerflow0009r`, `0014r`, `0030r`, four `torsion`) and `powerflow0039r`, `0057r`, `0118r`. None lost, no point lost. The known cost of §239 on `powerflow0039r` is gone. Four open
+models read as worse. Repeated, `camshape100` and `maxmin` were noise. On `pooling_sppc0stp` the step spent 2 s reading 7,442 rows it could not use, and the solve lost its (very weak) bound; models over 5,000 rows are
+now skipped (added after the panel; every model it certified through this route was solved again with the final code, and still certifies). `pooling_sppc0tp` flips either way between runs. `arki0003` certifies in both arms, by the spatial kernel,
+but in 30.4 s against 26.1: the attempt of §239 at a local solution uses the difference, and that is close to the limit. The gain is still in two families.
+
+**What it took, and what did not help** (one change at a time, one run each; `0118r` unless named).
+
+- *It has to run first.* Behind the heuristics-first phase and the presolve it started 7 to 22 s into a 30 s limit. A verdict reached on the reduced model is not reported either
+  (`_presolve_apply`), so the infeasibility proof was found and discarded.
+- *The conic solve is slower on the reduced model:* 53 iterations and 16.3 s, against 30 and 2.2 s on the model as posed, with the same 2,688 moments. The reduction writes a box on every column (2,045 inequality rows
+  against 810). That is part of the cause only: without those rows it takes 5.9 s and the bound is looser.
+- *Measure each column in its own range.* What the conic solver leaves of a slope costs the bound that slope times the column's range. In the model's units the bound is 129643.50 and the gap stays open; scaled, 129646.82,
+  in a third of the time.
+- *A tighter conic tolerance is not worth it.* At 1e-8 the bound gains 0.2 for three times the conic time (6.4 s against 2.0 s). In the model's units it closes the gap, but takes 11.5 s.
+- *Products of the bounds, `(x - l)(x - u) <= 0`, as extra rows* move the bound by 0.1 on `0039r` and -1.3 on `0118r`. *Columns that enter no product* can stay out of the cones: putting them in changes neither the time nor the bound by
+  more than that.
+- *The start cannot be the first moments.* Voltages can be rotated together, so their moments are zero and the moment matrix has rank two. The start takes the leading eigenvector of one clique and extends it to the others.
+  From it the local NLP takes 12 iterations on `0039r` and 47 on `0118r`.
+
+**Still open.** Mixed-integer models (`transswitch*`) and trigonometric ones (`powerflow*p`) are outside its class. The bound of a relaxation that is not tight is discarded; on these models it was at least
+25% from the reference, so passing it to the search is not worth the wiring yet.

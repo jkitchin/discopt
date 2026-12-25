@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import os
 import re
 from pathlib import Path
 
@@ -39,6 +40,10 @@ def of_the_crate(result) -> bool:
 
 @pytest.fixture(autouse=True)
 def _on(monkeypatch):
+    # A lane of CI sets DISCOPT_LP_ENGINE, which names a route the crate stands in for.
+    routes = tuple(p for kind in S._CRATE_CLASSES.values() for p in kind.yields_to)
+    for name in [n for n in os.environ if n.startswith(routes)]:
+        monkeypatch.delenv(name)
     monkeypatch.setenv("DISCOPT_SPATIAL_CRATE", "1")
     monkeypatch.setenv("DISCOPT_LINEAR_CRATE", "1")
 
