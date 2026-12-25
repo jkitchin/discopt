@@ -23,7 +23,7 @@
 //! here, so such a point is rejected.
 
 use crate::bnb::spatial_build::{var_leaf, Func};
-use crate::expr::{BinOp, ConstraintSense, ExprId, ExprNode, ModelRepr, UnOp, VarType};
+use crate::expr::{BinOp, ConstraintSense, ExprId, ExprNode, MathFunc, ModelRepr, UnOp, VarType};
 
 /// Absolute residual tolerance on a unit-scale row.
 const ABS_TOL: f64 = 1e-6;
@@ -76,9 +76,40 @@ pub(super) fn operands(node: &ExprNode) -> Result<Vec<ExprId>, String> {
         ExprNode::FunctionCall { func, args } if Func::of(*func).is_some() && args.len() == 1 => {
             Ok(args.clone())
         }
+        ExprNode::FunctionCall { func, args } if takes_several(*func, args.len()) => {
+            Ok(args.clone())
+        }
         ExprNode::FunctionCall { func, .. } => Err(format!("the function {func:?}")),
         _ => Err("an array-valued expression".into()),
     }
+}
+
+/// Whether `func` is a covered function of `n` arguments.
+pub fn takes_several(func: MathFunc, n: usize) -> bool {
+    match func {
+        MathFunc::Min | MathFunc::Max => n > 0,
+        MathFunc::Centropy => n == 2,
+        _ => false,
+    }
+}
+
+/// Which argument of a `Min` or `Max` node gives its value, the first of equals.
+fn extreme(func: MathFunc, args: &[ExprId], val: &[f64]) -> ExprId {
+    let better = |a: f64, b: f64| match func {
+        MathFunc::Max => a > b,
+        _ => a < b,
+    };
+    // A NaN is the answer, never passed over.
+    (args.iter().copied())
+        .reduce(|m, t| {
+            let (best, v) = (val[m.0], val[t.0]);
+            if !best.is_nan() && (v.is_nan() || better(v, best)) {
+                t
+            } else {
+                m
+            }
+        })
+        .expect("checked by `operands`")
 }
 
 impl<'m> PointCheck<'m> {
@@ -163,10 +194,14 @@ impl<'m> PointCheck<'m> {
                     UnOp::Abs => val[operand.0].abs(),
                 },
                 ExprNode::SumOver { terms } => terms.iter().map(|t| val[t.0]).sum(),
-                ExprNode::FunctionCall { func, args } => {
-                    let f = Func::of(*func).expect("checked by `operands`");
-                    f.atom().f(val[args[0].0])
-                }
+                ExprNode::FunctionCall { func, args } => match (func, &args[..]) {
+                    (MathFunc::Min | MathFunc::Max, _) => val[extreme(*func, args, val).0],
+                    (MathFunc::Centropy, [a, b]) => crate::expr::centropy(val[a.0], val[b.0]),
+                    _ => {
+                        let f = Func::of(*func).expect("checked by `operands`");
+                        f.atom().f(val[args[0].0])
+                    }
+                },
                 _ => unreachable!("rejected by `operands`"),
             };
         }
@@ -224,6 +259,19 @@ impl<'m> PointCheck<'m> {
                     for t in terms {
                         adj[t.0] += w;
                     }
+                }
+                ExprNode::FunctionCall { func, args }
+                    if matches!(func, MathFunc::Min | MathFunc::Max) =>
+                {
+                    adj[extreme(*func, args, val).0] += w;
+                }
+                ExprNode::FunctionCall {
+                    func: MathFunc::Centropy,
+                    args,
+                } => {
+                    let (a, b) = (val[args[0].0], val[args[1].0]);
+                    adj[args[0].0] += w * ((a / b).ln() + 1.0);
+                    adj[args[1].0] -= w * (a / b);
                 }
                 ExprNode::FunctionCall { func, args } => {
                     let f = Func::of(*func).expect("checked by `operands`");
@@ -338,7 +386,7 @@ pub(crate) fn declared_bounds(v: &crate::expr::VarInfo, k: usize) -> (f64, f64) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::expr::{ConstraintRepr, ExprArena, MathFunc, ObjectiveSense, VarInfo};
+    use crate::expr::{ConstraintRepr, ExprArena, ObjectiveSense, VarInfo};
 
     /// `min x*y  s.t.  body(x, y) <sense> rhs` with `x` continuous, `y` as given.
     fn model(
@@ -471,9 +519,9 @@ mod tests {
             [(0.0, 1.0), (0.0, 1.0)],
             ConstraintSense::Le,
             0.0,
-            |a, x, _| call(a, MathFunc::Tan, x),
+            |a, x, _| call(a, MathFunc::Norm1, x),
         );
-        assert!(PointCheck::new(&m).err().unwrap().contains("Tan"));
+        assert!(PointCheck::new(&m).err().unwrap().contains("Norm1"));
     }
 
     fn call(a: &mut ExprArena, func: MathFunc, arg: ExprId) -> ExprId {

@@ -6,13 +6,15 @@
 //! the model itself.
 
 use crate::lifted::{complete, Lifted, Use};
+use discopt_core::bnb::elementary::Elementary;
+use discopt_core::bnb::point_check::takes_several;
 use discopt_core::bnb::spatial_build::Func;
 use discopt_core::bnb::spatial_solve::LocalSolver;
 use discopt_core::expr::{
-    BinOp, ConstraintSense, ExprId, ExprNode, ModelRepr, ObjectiveSense, UnOp,
+    BinOp, ConstraintSense, ExprId, ExprNode, MathFunc, ModelRepr, ObjectiveSense, UnOp,
 };
 use pounce_nl::nl_reader::{
-    BinOp as PBin, Expr, NlProblem, NlProblemParts, NlTnlp, NlVariation, UnaryOp as PUn,
+    BinOp as PBin, CmpOp, Expr, NlProblem, NlProblemParts, NlTnlp, NlVariation, UnaryOp as PUn,
 };
 use pounce_rs::pounce_algorithm::application::{
     default_backend_factory, feral_config_from_options, Ma57Config,
@@ -362,9 +364,44 @@ fn operands(node: &ExprNode) -> Result<Vec<ExprId>, String> {
         ExprNode::FunctionCall { func, args } if Func::of(*func).is_some() && args.len() == 1 => {
             args.clone()
         }
+        ExprNode::FunctionCall { func, args } if takes_several(*func, args.len()) => args.clone(),
         ExprNode::FunctionCall { func, .. } => return Err(format!("the function {func:?}")),
         _ => return Err("an array-valued expression".into()),
     })
+}
+
+/// `f(t)`, written so that neither the value nor a slope overflows on the way.
+fn elementary(f: Elementary, t: Expr) -> Expr {
+    let un = |op, e| Expr::Unary(op, Box::new(e));
+    let bin = |op, a, b| Expr::Binary(op, Box::new(a), Box::new(b));
+    let half = |e| bin(PBin::Mul, Expr::Const(0.5), e);
+    match f {
+        Elementary::Tan => un(PUn::Tan, t),
+        Elementary::Atan => un(PUn::Atan, t),
+        Elementary::Sinh => un(PUn::Sinh, t),
+        Elementary::Cosh => un(PUn::Cosh, t),
+        Elementary::Asin => un(PUn::Asin, t),
+        Elementary::Acos => un(PUn::Acos, t),
+        Elementary::Asinh => un(PUn::Asinh, t),
+        Elementary::Acosh => un(PUn::Acosh, t),
+        Elementary::Atanh => un(PUn::Atanh, t),
+        Elementary::Log1p => un(PUn::Log, Expr::Sum(vec![Expr::Const(1.0), t])),
+        // (1 + tanh(t / 2)) / 2
+        Elementary::Sigmoid => half(Expr::Sum(vec![Expr::Const(1.0), un(PUn::Tanh, half(t))])),
+        // (t + |t|) / 2 + ln(1 + e^-|t|)
+        Elementary::Softplus => {
+            let t = Expr::Cse(Arc::new(t));
+            let size = Expr::Cse(Arc::new(un(PUn::Abs, t.clone())));
+            let tail = un(PUn::Exp, un(PUn::Neg, size.clone()));
+            let tail = un(PUn::Log, Expr::Sum(vec![Expr::Const(1.0), tail]));
+            Expr::Sum(vec![half(Expr::Sum(vec![t, size])), tail])
+        }
+        Elementary::Sign => {
+            let t = Expr::Cse(Arc::new(t));
+            let is = |op| Expr::Compare(op, Box::new(t.clone()), Box::new(Expr::Const(0.0)));
+            bin(PBin::Sub, is(CmpOp::Gt), is(CmpOp::Lt))
+        }
+    }
 }
 
 fn build(
@@ -402,6 +439,18 @@ fn build(
             };
             Expr::Unary(op, Box::new(take(*operand)?))
         }
+        ExprNode::FunctionCall { func, args } if takes_several(*func, args.len()) => {
+            let mut all = (args.iter().map(|&a| take(a))).collect::<Result<Vec<_>, _>>()?;
+            match func {
+                MathFunc::Min => Expr::MinList(all),
+                MathFunc::Max => Expr::MaxList(all),
+                _ => {
+                    let b = all.pop().expect("it takes two");
+                    let a = all.pop().expect("it takes two");
+                    Expr::Binary(PBin::CEntropy, Box::new(a), Box::new(b))
+                }
+            }
+        }
         ExprNode::FunctionCall { func, args } => {
             let un = |op, e| Expr::Unary(op, Box::new(e));
             let t = take(args[0])?;
@@ -423,6 +472,7 @@ fn build(
                 Func::Custom(_) => unreachable!("`translate` makes it a column"),
                 Func::Abs => un(PUn::Abs, t),
                 Func::Entropy => un(PUn::XLogX, t),
+                Func::Elementary(e) => elementary(e, t),
             }
         }
         ExprNode::SumOver { terms } => {
@@ -436,7 +486,6 @@ fn build(
 mod tests {
     use super::*;
     use discopt_core::bnb::point_check::PointCheck;
-    use discopt_core::expr::MathFunc;
     use discopt_core::nl_parser::{parse_nl, parse_nl_file};
 
     fn corpus() -> Vec<(String, ModelRepr)> {

@@ -61,13 +61,13 @@ fn certifies_models_with_functions() {
 
 #[test]
 fn refuses_what_it_does_not_cover() {
-    // An SOS set lives in a suffix, outside the rows: solving the rows alone would
-    // certify a different problem.
+    // An SOS set lives in a suffix, outside the rows. One that cannot be read is
+    // refused: solving the rows alone would certify a different problem.
     let text = std::fs::read_to_string(corpus("nvs13.nl")).unwrap();
     let path = std::env::temp_dir().join(format!("nl_spatial_sos_{}.nl", std::process::id()));
     std::fs::write(
         &path,
-        format!("{}\nS0 2 sosno\n0 1\n1 1\n", text.trim_end()),
+        format!("{}\nS0 2 sosno\n0 -1\n1 -1\n", text.trim_end()),
     )
     .unwrap();
     let out = run(&[path.to_str().unwrap()]);

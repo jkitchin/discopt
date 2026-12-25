@@ -1,11 +1,11 @@
 //! A model built in memory, edited and solved again.
 
 use crate::kept::{Kept, Part};
-use crate::linear::gap_closed;
 use crate::logic::{Logic, Lowered};
 use crate::pounce_local::{check_options, OptionFault};
 use crate::solve;
-use discopt_core::bnb::spatial_build::{BuildRefusal, RefusalKind};
+use discopt_core::bnb::elementary::Elementary;
+use discopt_core::bnb::spatial_build::BuildRefusal;
 use discopt_core::bnb::spatial_solve::{Log, SolveOptions, SolveStatus};
 use discopt_core::expr::{
     BinOp, ConstraintRepr, ConstraintSense, ExprArena, ExprId, ExprNode, MathFunc, ObjectiveSense,
@@ -21,9 +21,6 @@ use std::time::{Duration, Instant};
 
 /// The solver reads a number of this size as infinite, so a finite one is refused.
 const INF: f64 = 1e20;
-/// Time to settle the best point's indicators and SOS constraints when the solve has
-/// used its own up.
-const SETTLE_MIN: Duration = Duration::from_secs(1);
 
 // ---------------------------------------------------------------------------
 // Handles and errors
@@ -125,7 +122,7 @@ impl std::error::Error for ModelError {}
 
 impl ModelError {
     /// A stable identifier of the kind of error, for a program to act on. A refusal has
-    /// the name of its [`RefusalKind`].
+    /// the name of its [`RefusalKind`](crate::RefusalKind).
     pub fn code(&self) -> &'static str {
         match self {
             ModelError::ForeignHandle => "foreign_handle",
@@ -193,6 +190,8 @@ enum Token {
     Neg,
     Bin(BinOp),
     Call(MathFunc),
+    /// `Min` or `Max` of two.
+    Pick(MathFunc),
     /// A function of the caller's. The expression keeps it registered.
     Own(Function),
 }
@@ -362,6 +361,20 @@ macro_rules! functions {
             pub fn pow(self, p: f64) -> Expr {
                 self.join(BinOp::Pow, p.into())
             }
+            /// `self ^ p` for any `p`, where `self` cannot be negative.
+            pub fn powf(self, p: impl Into<Expr>) -> Expr {
+                self.join(BinOp::Pow, p.into())
+            }
+            /// The larger of the two.
+            pub fn max(mut self, other: impl Into<Expr>) -> Expr {
+                self.tokens.extend(other.into().tokens);
+                self.then(Token::Pick(MathFunc::Max))
+            }
+            /// The smaller of the two.
+            pub fn min(mut self, other: impl Into<Expr>) -> Expr {
+                self.tokens.extend(other.into().tokens);
+                self.then(Token::Pick(MathFunc::Min))
+            }
             $($(#[$doc])* pub fn $name(self) -> Expr {
                 self.then(Token::Call($func))
             })*
@@ -370,6 +383,18 @@ macro_rules! functions {
             /// `self ^ p` for a constant `p`.
             pub fn pow(self, p: f64) -> Expr {
                 Expr::from(self).pow(p)
+            }
+            /// `self ^ p` for any `p`, where `self` cannot be negative.
+            pub fn powf(self, p: impl Into<Expr>) -> Expr {
+                Expr::from(self).powf(p)
+            }
+            /// The larger of the two.
+            pub fn max(self, other: impl Into<Expr>) -> Expr {
+                Expr::from(self).max(other)
+            }
+            /// The smaller of the two.
+            pub fn min(self, other: impl Into<Expr>) -> Expr {
+                Expr::from(self).min(other)
             }
             $($(#[$doc])* pub fn $name(self) -> Expr {
                 Expr::from(self).$name()
@@ -393,6 +418,34 @@ functions! {
     tanh MathFunc::Tanh;
     /// The error function.
     erf MathFunc::Erf;
+    /// The tangent.
+    tan MathFunc::Tan;
+    /// The inverse sine.
+    asin MathFunc::Asin;
+    /// The inverse cosine.
+    acos MathFunc::Acos;
+    /// The inverse tangent.
+    atan MathFunc::Atan;
+    /// The hyperbolic sine.
+    sinh MathFunc::Sinh;
+    /// The hyperbolic cosine.
+    cosh MathFunc::Cosh;
+    /// The inverse hyperbolic sine.
+    asinh MathFunc::Asinh;
+    /// The inverse hyperbolic cosine.
+    acosh MathFunc::Acosh;
+    /// The inverse hyperbolic tangent.
+    atanh MathFunc::Atanh;
+    /// `ln(1 + self)`
+    log1p MathFunc::Log1p;
+    /// `e ^ self - 1`
+    expm1 MathFunc::Expm1;
+    /// `1 / (1 + e ^ -self)`
+    sigmoid MathFunc::Sigmoid;
+    /// `ln(1 + e ^ self)`
+    softplus MathFunc::Softplus;
+    /// -1, 0 or 1 by the sign.
+    sign MathFunc::Sign;
     /// The absolute value.
     abs MathFunc::Abs;
 }
@@ -423,7 +476,8 @@ fn fold(func: MathFunc, v: f64) -> f64 {
         MathFunc::Erf => libm::erf(v),
         MathFunc::Custom(op) => op.get().value(v),
         MathFunc::Abs => v.abs(),
-        _ => f64::NAN,
+        MathFunc::Expm1 => v.exp_m1(),
+        _ => Elementary::of(func).map_or(f64::NAN, |e| e.f(v)),
     }
 }
 
@@ -497,6 +551,14 @@ impl Body {
                     match arg.constant().map(|v| fold(func, v)) {
                         Some(v) if v.is_finite() => value(arg.start, v),
                         _ => whole(arg.start, k),
+                    }
+                }
+                Token::Pick(func) => {
+                    let (r, l) = (pop(&mut stack), pop(&mut stack));
+                    match (l.constant(), r.constant()) {
+                        (Some(a), Some(b)) if func == MathFunc::Max => value(l.start, a.max(b)),
+                        (Some(a), Some(b)) => value(l.start, a.min(b)),
+                        _ => whole(l.start, k),
                     }
                 }
                 Token::Bin(op) => {
@@ -595,6 +657,11 @@ impl Body {
                     }
                     Token::Own(ref own) => {
                         let (func, args) = (own.func(), vec![pop(arena)]);
+                        vec![arena.add(ExprNode::FunctionCall { func, args })]
+                    }
+                    Token::Pick(func) => {
+                        let (b, a) = (pop(arena), pop(arena));
+                        let args = vec![a, b];
                         vec![arena.add(ExprNode::FunctionCall { func, args })]
                     }
                     Token::Call(func) => {
@@ -1117,55 +1184,20 @@ impl Model {
         };
         match solve(lowered.model(), &opts) {
             Ok(s) => {
+                let s = lowered.judge(s, &self.options, deadline);
                 outcome.status = s.status;
                 outcome.bound = s.bound;
                 outcome.nodes = s.nodes;
                 outcome.local_solves = s.local_calls;
                 outcome.nlp_iterations = s.local_iterations;
                 outcome.solutions = s.solutions;
-                // A point of the lowered model may miss an indicator or SOS
-                // constraint by more than its own tolerance allows.
-                let stopped = s.status == SolveStatus::Interrupted;
-                let settling = SolveOptions {
-                    start: None,
-                    interrupt: None,
-                    log: None,
-                    time_limit: if stopped { Some(SETTLE_MIN) } else { left() }
-                        .map(|t| t.max(SETTLE_MIN)),
-                    ..self.options.clone()
-                };
-                let point = s.x.and_then(|x| lowered.settle(&x, &settling));
-                let sign = match self.sense {
-                    ObjectiveSense::Minimize => 1.0,
-                    ObjectiveSense::Maximize => -1.0,
-                };
-                let proved = match (&point, outcome.bound, s.status) {
-                    (Some(p), Some(b), SolveStatus::Optimal) => {
-                        sign * p.objective <= sign * b || gap_closed(p.objective, b, &opts)
-                    }
-                    (None, _, SolveStatus::Unbounded) | (_, _, SolveStatus::Optimal) => false,
-                    _ => true,
-                };
-                if !proved {
-                    outcome.status = SolveStatus::Unresolved;
-                }
-                if let Some(p) = point {
-                    // A point may pass the bound by its tolerances: the bound then
-                    // reads as the point's value.
-                    let own_side = |b: f64| sign * (sign * b).min(sign * p.objective);
-                    outcome.bound = outcome.bound.map(own_side);
-                    outcome.objective = Some(p.objective);
+                outcome.objective = s.objective;
+                if let Some(x) = s.x {
                     let mut values = vec![None; self.vars.len()];
-                    for (&slot, v) in columns.iter().zip(p.x) {
+                    for (&slot, v) in columns.iter().zip(x) {
                         values[slot] = self.vars[slot].and(Some(v));
                     }
                     outcome.values = Some(values);
-                }
-            }
-            Err(why) if why.kind == RefusalKind::Deadline => {
-                let flag = self.options.interrupt.as_ref();
-                if flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
-                    outcome.status = SolveStatus::Interrupted;
                 }
             }
             Err(why) => return Err(ModelError::Refused(why)),

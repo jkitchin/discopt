@@ -31536,4 +31536,47 @@ outward (the floor is checked in rational arithmetic), a sum that holds a NaN is
 box. The comparison with Python allows a wider box within 1e-14. On the 74 in-repo models at 3 s no status and no optimum changed; the nodes
 of fac2 went from 17 to 23, of nvs13 from 19 to 21, of tls2 from 63 to 113, and of the others not at all.
 
-**Missing.** Exponents that are variables and complementarity are refused.
+**Missing.** Exponents that are variables and complementarity are refused (closed in section 239).
+
+## 239. #2610: the crate accepts what it refused, and tightens the root with a known point (2026-12-25)
+
+**What was refused.** On the 1,546 MINLPLib files at 0.5 s the crate refused 212 models by name (open boxes, open objectives, products of four or more
+variables, `min`, a variable exponent, complementarity, SOS suffixes) and 93 more because the build passed its deadline. It now refuses one, whose
+complementarity flag contradicts its own bounds. A build that runs out of time is a time limit, not a refusal.
+
+*Open boxes and wide products* needed no new relaxation. The kernel leaves out an envelope row that needs an end that is not there, splits an open column at a
+finite point and never closes a gap on an infinite bound; `fold` chained the factors before it refused. *Functions* with at most one inflection per branch
+(`tan`, `atan`, `sinh`, `cosh`, `asin`, `acos`, `asinh`, `acosh`, `atanh`, `log1p`, `sigmoid`, `softplus`, `sign`) are one atom with its value, slope, curvature,
+range and inverse (`elementary.rs`); a box across the inflection has a range and no rows, and is split. `min` and `max` are `(a + b -+ |a - b|) / 2`, a
+complementarity relation is `min(x - l, max(x - u, body)) = 0`, whose residual is how far the relation is missed.
+
+**Half-open ranges.** `univariate_t_aux_bounds` gave no range when one end of the argument was infinite, so `1 / d` kept its global upper bound on a box where
+`d >= 1e6`. With the range of the half-open argument ex8_1_6 (two free variables) went from 58,856 nodes without a proof in 2 s to 3 nodes and a proof. This function is shared
+with `Model.solve()`. On the 74 in-repo models at 8 s the nodes and objective of each model that Python certifies are the same but for nvs05, which is still certified
+(277 nodes against 269).
+
+**Root tightening** (`root_tighten.rs`, default on, `DISCOPT_SPATIAL_ROOT_TIGHTEN=0` opts out). After the first local search the box is cut to where the objective
+can beat the point found: bound propagation, a proof that the tail of an open side holds nothing (objective floor, propagation, or one LP), and
+LP probes of the columns in nonlinear terms with the cutoff as a row. Only Neumaier-Shcherbina bounds are used. It takes at most a tenth of the
+time that is left, skips columns with two values and stops a sweep after 12 probes without a gain.
+
+| `nl_spatial`, on against off | proved | geomean nodes on both proved | geomean time |
+|---|---|---|---|
+| 200 random spatial models, 3 s | 83 against 84 (198 compared) | 0.76 | 0.995 |
+
+The two that only the arm without it proved are proved by both at 15 s. Of the unproved, 11 bounds are better and 18 worse, most by little, from the time it takes;
+ex7_2_1 and synheat stay worse at 15 s (1174.9 against 1207.5, and 122,642 against 125,316). Large gains are st_m2 (151 nodes to 1) and csched1 (8,055 to 2,557).
+Without the last two rules (probing binaries, no stop) the same comparison was 78 against 78 proved with 8 against 1 worse points.
+
+**Checks against `minlplib.solu`.** Of the 212 models, at 6 s: 36 proved, 153 with a point, 42 without a finite bound; 157 values or bounds compared, none off.
+On the 74 in-repo models at 5 s the crate proves 56 (51 before), with each of the 51 among them.
+
+**Presolve orchestrator, measured and not wired.** The Python default list (eliminate, factorable elimination, simplify, coefficient strengthening, FBBT, probing)
+in front of the crate's solve, on 117 models (the 74 in-repo ones and 46 random spatial ones, three in both) at 3 s: 73 proved with and without, geomean nodes 1.00, geomean
+time 1.12, bounds of open models 1 better and 8 worse. Probing changed something on 24 models. The linear models have the MILP engine's own presolve.
+
+**Two defects found on the way.** The arena's evaluator and FBBT read only the first two arguments of a `min` or `max`, so FBBT's range could leave out the
+value of a third. No producer in the repository writes a third (the parser and the modelling layer nest pairs). And a slope that overflowed over a far-reaching
+box put an infinite entry in a node LP, which ended in a panic in the exact Farkas check (ex8_1_6, mhw4d); such an envelope row is now empty.
+
+**Missing.** 42 of the new models end without a finite bound. The box is tightened once, not again when the search finds a better point.

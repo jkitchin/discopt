@@ -15,6 +15,7 @@
 //! intervals that hold the exact ones, and the constant is lowered by what their
 //! widths can be worth anywhere in the box, so rounding never makes a cut invalid.
 
+use crate::bnb::mccormick_patch::Curv as Shape;
 use crate::bnb::spatial_build::{
     check_deadline, int_exp, iv_add, iv_call, iv_log, iv_mul, iv_power, widen_exact0, BuildRefusal,
     Canon, Func, Iv, Node, NodeId,
@@ -178,6 +179,19 @@ impl<'a> Rules<'a> {
             Func::Tanh | Func::Erf if lo >= 0.0 => Concave.when(k.cave()),
             Func::Tanh | Func::Erf if hi <= 0.0 => Convex.when(k.vex()),
             Func::Entropy => Convex.when(k == Affine),
+            Func::Elementary(e) => {
+                // `(outer curvature, does the inner one match)`
+                let inner = |same: bool| match (e.rises(), same) {
+                    (Some(up), same) if up == same => k.vex(),
+                    (Some(_), _) => k.cave(),
+                    (None, _) => k == Affine,
+                };
+                match e.curvature(lo, hi) {
+                    Some(Shape::Convex) => Convex.when(inner(true)),
+                    Some(Shape::Concave) => Concave.when(inner(false)),
+                    None => Unknown,
+                }
+            }
             Func::Tanh | Func::Erf | Func::Sin | Func::Cos | Func::Custom(_) => Unknown,
         }
     }
@@ -533,6 +547,9 @@ impl ConvexModel {
             .collect::<Result<Vec<_>, _>>()?;
         let nodes = std::mem::take(&mut canon.nodes);
         let mut rules = Rules::new(&nodes, lo, hi);
+        if canon.power_bases.iter().any(|&b| rules.range[b].0 < 0.0) {
+            return Ok(None);
+        }
         let mut atoms = Atoms::default();
 
         let sign = match model.objective_sense {
@@ -851,6 +868,7 @@ fn call_slope(f: Func, b: Iv, v: Iv) -> Option<Iv> {
         Func::Abs if b.1 <= 0.0 => (-1.0, -1.0),
         Func::Abs => one,
         Func::Entropy => iv_add(iv_log(b), one),
+        Func::Elementary(e) => return e.slope(b.0, b.1),
         Func::Sin | Func::Cos | Func::Custom(_) => return None, // never proven convex
     })
 }

@@ -12,15 +12,19 @@ The release procedure that produces these entries is documented in
 
 ### Added
 
-- **A global solver in Rust with no Python: the `discopt-solver` crate (#2610).** It covers products,
-  quotients, constant powers and roots, `exp`, `log`, `sin`, `cos`, `tanh`, `erf` and `abs`, nested to any
-  depth, and refuses anything else with a named reason. Every point it reports passed a check against
-  the model itself. It accepts 1,285 of the 1,546 MINLPLib models tried and proves 546 of them
-  in 5 to 10 s, none wrong. It needs Rust 1.88. The Python package does not use it and
-  `Model.solve()` is unchanged.
+- **A global solver in Rust with no Python: the `discopt-solver` crate (#2610).** It covers products of any
+  width, quotients, powers and roots, `min`, `max`, `abs`, exponentials, logarithms, the trigonometric
+  and hyperbolic functions and their inverses, nested to any depth and with or without bounds on the
+  variables. In a `.nl` file it also reads complementarity constraints and SOS sets. Anything else is
+  refused with a named reason. Every point it reports passed a check against the model itself. It accepts
+  1,545 of the 1,546 MINLPLib models tried. Of the first 1,285 it could read it proved 546 in 5 to 10 s,
+  and 36 of 212 further ones in 6 s, none wrong. It needs Rust 1.88. The Python package does not use it.
   - *Three methods.* A linear model goes to the MILP engine. A model proven convex becomes a MILP that
     is refined with tangent cuts, as `Model.solve()` does. Any other goes to spatial branch and bound,
     with POUNCE, called directly from Rust, finding feasible points.
+  - *Root tightening.* Once a point is known, linear programs bound each variable over the points that
+    are at least as good, and open boxes are closed the same way. On 200 models this takes a quarter
+    of the nodes away. `DISCOPT_SPATIAL_ROOT_TIGHTEN=0` turns it off.
   - *A model API.* `Model`, `Var`, `Constr` and `Expr` build a model in memory: two-sided linear and
     nonlinear constraints, indicators, SOS1 and SOS2, edits between solves by stable handles, start
     points, options by name (those of the NLP solver as `nlp.NAME`), a random seed, an interrupt flag
@@ -39,6 +43,11 @@ The release procedure that produces these entries is documented in
   30 s it proves 24 optimal instead of 19, with none lost. A model the kernel cannot finish gives up
   some time (`tricp`: 10 s before, 16 to 28 s now). `DISCOPT_KERNEL_SUBLEVEL_BOX=0` turns
   it off.
+- **A nonlinear term whose argument has one infinite end now has a range (#2610).** The Rust spatial
+  kernel, which `Model.solve()` uses too, kept `1/d <= 1/d_min` on a box with `d >= 1e6`. ex8_1_6 went
+  from no proof to 3 nodes in the Rust solver. The optima of the 74 in-repo models are unchanged.
+- **`min` and `max` of three or more arguments in the Rust expression layer (#2610).** Its evaluator and
+  bound propagation read only the first two. Nothing in the package wrote more than two.
 - **A PR that changes only `python/discopt` is now tested in the browser (#2889).** The new
   `Browser Python` workflow puts the PR's Python into the committed browser wheel and solves
   the page's seven examples under real Pyodide. A failure caused by the wheel's older compiled

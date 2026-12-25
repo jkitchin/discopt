@@ -1,6 +1,6 @@
 # What Python has that the Rust crate does not
 
-State of 2026-12-25, for the crate `discopt-solver` (#2610) at `52b830204` plus the options of section 1. It answers one question: what
+State of 2026-12-25, for the crate `discopt-solver` (#2610). It answers one question: what
 would `Model.solve()` lose if it called the crate, and what does each part cost to close.
 
 Method: the Python solve path was read by area (`solver.py`; `_relax/`; everything else) and each claim about Rust was checked by
@@ -13,13 +13,13 @@ says so. "In core" means that the code is in `discopt-core` but the crate does n
 `Model.solve()` and the crate run the same Rust search, the spatial kernel, on most nonconvex models, and the same MILP engine on linear
 ones. The gap is what Python does around them, in five groups:
 
-1. **Models the crate refuses** and Python answers: open boxes, products of four or more variables, some functions, disjunctions, complementarity.
+1. **Models the crate cannot express**: disjunctions, vectors. The other refusals are closed (section 2).
 2. **Work before the search**: bound tightening with a known point, presolve, exact reformulation to a MILP.
 3. **Feasible points**: Python has more than 25 heuristics, the crate three.
 4. **Results and hooks**: duals, callbacks, a solution pool, an infeasible subsystem.
 5. **Things on top** (DAE, ML, estimation, LLM, Pyomo, GAMS): these build models and stay in Python.
 
-**Measured** on the 74 in-repo MINLPLib models at 10 s, one after the other on the same model, against `minlplib.solu` (`4fee3dfc2`, two models at a time):
+**Measured before sections 2 and 3 were worked on**, on the 74 in-repo MINLPLib models at 10 s, one after the other on the same model, against `minlplib.solu` (`4fee3dfc2`, two models at a time):
 
 | | proved | with a point | refused |
 |---|---|---|---|
@@ -29,7 +29,7 @@ ones. The gap is what Python does around them, in five groups:
 No proved value was off its reference (107 comparisons). Six models are proved by Python alone, and the crate refuses all six: five for an open box
 (ex4_1_5, ex7_3_1, ex8_5_3, haverly, launch) and one for a wide product (nvs09). The crate alone proves st_e36. Of the 11 models with a point from Python alone, ten are refusals
 and one is hda. So on this set the crate loses nothing on a model that it accepts, hda's point aside. On the 50 that both prove the median time is 0.03 s
-against 0.40 s; Python's includes no import. The set is small and mostly easy, and the full MINLPLib comes with the first step of section 9, item 8.
+against 0.40 s; Python's includes no import. With the refusals gone the crate proves 56 of the 74 at 5 s, and each of the 51 from before. The set is small and mostly easy, and the full MINLPLib comes with the first step of section 9, item 8.
 
 ## 1. Closed while writing this
 
@@ -39,27 +39,27 @@ went from 17 to 15 nodes and tspn08 from 87 to 101. The classes that these optio
 
 ## 2. Models the crate refuses
 
-§234: of 1,546 MINLPLib files the builder refused 267, and most of those Python answers.
+Hardly any now (performance-plan §239). Of 1,546 MINLPLib files the crate refuses one, a hand-written file whose complementarity flag contradicts its
+bounds, and Python refuses that one too. The 212 that were refused before are accepted: open boxes, open objectives, products of any width, `min`, `max`
+and the missing functions, a variable exponent of a nonnegative base, complementarity and SOS sets in a `.nl` file.
 
-| Refused | Files | Python's answer | Size |
-|---|---|---|---|
-| A nonlinear term over an open box | 168 | the box where the objective beats a known point (`sublevel_box.py`), a clamp with the rest covered (`clamp_slabs.py`), then its own tree | 370 lines, less the tree |
-| An objective open along a variable | 32 | the same | |
-| A product of four or more variables | 54 | a split (`multilinear_split.py`) | 256 lines. `fold` already chains the factors before it refuses; the RLT bookkeeping and the column growth need a look |
-| Complementarity | 5 | `mpec.py`; the `.nl` reader in core already parses it | 3,100 lines |
-| Functions: `min`, `max`, `sign`, `tan`, `atan`, `sinh`, `cosh` and inverses, `log1p`, `sigmoid`, `softplus` | 1 | envelopes in `uniform_relax.py` | small each; many are identities over functions the crate has |
-| Variable exponents | 1 | in part | small |
-| Vectors, matrix products, norms as expressions | 0 | scalarised | the crate's API has scalars only |
-| Disjunctions, Boolean logic, piecewise and table functions | - | `gdp_reformulate.py`, `gdp/`, `modeling/` | about 12,000 lines; the crate has linear indicators, SOS1 and SOS2 |
+What is still refused by name: a variable exponent of a base that may be negative, integer exponents past 64, division by the constant 0.
 
-The sublevel box needs a feasible point first, and helps some of these models only: 19 to 24 proved of 97 (§227).
+What Python has and the crate does not:
+
+| | Python | Size |
+|---|---|---|
+| Vectors, matrix products, norms as expressions | scalarised | the crate's API has scalars only |
+| Disjunctions, Boolean logic, piecewise and table functions | `gdp_reformulate.py`, `gdp/`, `modeling/` | about 12,000 lines; the crate has linear indicators, SOS1 and SOS2 |
+
+Accepted is not solved: of the 212, 36 were proved in 6 s and 42 ended without a finite bound.
 
 ## 3. Before the search
 
 | What | Rust | Python size | Measured in Python |
 |---|---|---|---|
-| Root bound tightening by LPs (OBBT), again with a known point as cutoff | per-node sweep in core (`obbt_sweep.rs`), no root driver | 3,000 | st_m2 from 94 s and 32,789 nodes to 0.9 s and 1 node; some open models end with a looser bound |
-| Presolve: probing, aggregation, elimination, coefficient strengthening | in core (`presolve/orchestrator.rs` and passes) | 535 of driver | not measured for a whole solve. Needs a way back to the original variables |
+| Root bound tightening by LPs (OBBT) with a known point as cutoff | done, `root_tighten.rs` (§239) | 3,000 | st_m2 from 94 s and 32,789 nodes to 0.9 s and 1 node; some open models end with a looser bound |
+| Presolve: probing, aggregation, elimination, coefficient strengthening | in core (`presolve/orchestrator.rs` and passes), measured and left out: no more models proved, 12% more time (§239) | 535 of driver | not measured for a whole solve |
 | Hull rows for big-M blocks (`bigm_hull.py`) | none | 1,496 | 76 to 90 proved of 115 (§158) |
 | Boolean polynomials solved exactly (`_boolean_elimination.py`) | none | 910 | 17 to 54 proved of 95 |
 | Binary products, finite domains and integer products as an exact MILP | none | about 4,300 | fires on 188 models (§140); integer products do not always pay (§70, §82) |
@@ -121,8 +121,8 @@ an edited model solved again from its working copy, a WASI build, and less overh
 
 By measured effect for its cost:
 
-1. The models that are refused: open boxes, products of four or more variables, the missing functions.
-2. OBBT with a cutoff.
+1. The models that are refused: done (§239).
+2. OBBT with a cutoff: done (§239).
 3. The heuristics that are in core, then multistart and one neighbourhood search.
 4. Big-M hull rows, Boolean polynomials, binary products as a MILP.
 5. The small algebraic rewrites.

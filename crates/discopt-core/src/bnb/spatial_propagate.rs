@@ -427,6 +427,7 @@ fn uni_direction(atom: Univariate, t_lo: f64, t_hi: f64) -> Option<bool> {
         | Univariate::Log10
         | Univariate::Log2 => Some(true),
         Univariate::ScaledExp(c) if c != 0.0 => Some(c > 0.0),
+        Univariate::Elementary(e) => e.rises(),
         Univariate::Pow(p) if p.is_finite() && p != 0.0 => {
             if p.fract() != 0.0 || t_lo >= 0.0 {
                 // A non-integer power is real on `t >= 0` only.
@@ -453,6 +454,7 @@ fn uni_inverse_estimate(atom: Univariate, y: f64, t_hi: f64) -> f64 {
         Univariate::Exp => y.ln(),
         Univariate::ScaledExp(c) => (y / c).ln(),
         Univariate::Expm1 => y.ln_1p(),
+        Univariate::Elementary(e) => e.inverse(y),
         Univariate::Tanh => y.atanh(),
         Univariate::Log => y.exp(),
         Univariate::Log10 => 10f64.powf(y),

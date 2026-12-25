@@ -1021,6 +1021,16 @@ fn assemble_lp_rows(
         t.push_rows(lo, hi, &mut rows);
     }
     block_start.push(rows.len());
+    // Over a far-reaching finite box (a free column is split at finite points) a slope
+    // can overflow. An envelope row only tightens, so such a one is left empty; the
+    // row stays, because a parent's basis is mapped by its place.
+    for (cols, coeffs, rhs) in &mut rows[spec.fixed_rows.len()..] {
+        if !(rhs.is_finite() && coeffs.iter().all(|c| c.is_finite())) {
+            cols.clear();
+            coeffs.clear();
+            *rhs = 0.0;
+        }
+    }
     for cut in cuts {
         rows.push((cut.cols.clone(), cut.coeffs.clone(), cut.rhs));
     }
@@ -1966,6 +1976,51 @@ pub fn solve_spatial_node_tol(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A slope that overflows leaves an empty row, not an infinite entry (MINLPLib
+    /// ex8_1_6 with its declared free box).
+    #[test]
+    fn an_overflowing_envelope_row_is_empty() {
+        let mut emptied = 0;
+        let term = |p| EnvTerm::Monomial {
+            i: 0,
+            s: 2,
+            p,
+            hold_big: false,
+        };
+        let terms = [
+            term(2),
+            term(20),
+            term(40),
+            EnvTerm::AffineSquare {
+                j: 0,
+                w: 2,
+                coeff: 1e200,
+                cst: 0.0,
+            },
+            EnvTerm::Bilinear { i: 0, j: 1, w: 2 },
+        ];
+        for term in terms {
+            for end in [1e10, 1e19] {
+                let spec = SpatialKernelSpec {
+                    global_hi: vec![end, end, 1e20],
+                    terms: vec![term.clone()],
+                    ..bilinear_spec()
+                };
+                let (lo, hi) = (&spec.global_lo, &spec.global_hi);
+                let open = assemble_node_lp_with_cuts(&spec, lo, hi, &[]);
+                let mut rows = Vec::new();
+                term.push_rows(lo, hi, &mut rows);
+                let bad = |v: &f64| !v.is_finite();
+                emptied += rows.iter().filter(|r| r.1.iter().any(bad)).count();
+                for j in 0..open.n_total {
+                    assert!(!open.sp.col(j).1.iter().any(bad), "{term:?} {end}");
+                }
+                assert!(!open.b.iter().chain(&open.u).any(bad), "{term:?} {end}");
+            }
+        }
+        assert!(emptied > 0);
+    }
 
     /// A tiny bilinear model: minimize w = x*y over x,y in [0,2], with the 4
     /// McCormick rows. At the LP relaxation the minimum of w over the McCormick

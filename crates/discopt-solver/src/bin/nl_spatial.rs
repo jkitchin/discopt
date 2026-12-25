@@ -1,18 +1,18 @@
 //! `.nl` -> global certificate for a nonconvex MINLP, with **no Python in the
 //! process** (#2610).
 //!
-//! Covers models made of products, quotients, constant powers and the one-argument
-//! functions of `discopt_core::bnb::spatial_build::Func` (`exp`, `log`, `sqrt`, `sin`,
-//! `abs`, ...), and refuses anything else by name (exit code 3). See `discopt_core::bnb::spatial_solve` for what each
-//! status promises.
+//! Covers models made of products, quotients, powers and the functions of
+//! `discopt_core::expr::MathFunc`, complementarity relations and SOS suffixes, and
+//! refuses anything else by name (exit code 3). See `discopt_core::bnb::spatial_solve`
+//! for what each status promises.
 //!
 //! ```text
 //! cargo run --release -p discopt-solver --bin nl_spatial -- model.nl
 //!     [--time-limit S] [--gap G] [--max-nodes N] [--print-x]
 //! ```
 
-use discopt_core::nl_parser::{parse_nl_file_full, ParsedNl};
-use discopt_solver::{solve, SolveOptions};
+use discopt_core::nl_parser::parse_nl_file_full;
+use discopt_solver::{solve_nl, SolveOptions};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -59,19 +59,6 @@ fn parse_args() -> Result<Args, String> {
     })
 }
 
-/// Parts of the file the model does not carry. Solving without them would certify a
-/// different problem.
-fn outside_the_model(nl: &ParsedNl) -> Option<String> {
-    if !nl.complementarities.is_empty() {
-        return Some("complementarity: constraints".into());
-    }
-    let sos = ["sosno", "ref", "sos", "sosref"];
-    nl.suffixes
-        .iter()
-        .find(|s| sos.contains(&s.name.as_str()))
-        .map(|s| format!("sos: the '{}' suffix", s.name))
-}
-
 fn main() -> ExitCode {
     let start = Instant::now();
     let args = match parse_args() {
@@ -92,14 +79,11 @@ fn main() -> ExitCode {
         println!("status refused\nreason {why}");
         ExitCode::from(3)
     };
-    if let Some(why) = outside_the_model(&nl) {
-        return refused(why);
-    }
     let mut opts = args.opts;
     opts.time_limit = opts.time_limit.map(|t| t.saturating_sub(start.elapsed()));
-    let s = match solve(&nl.model, &opts) {
+    let s = match solve_nl(&nl, &opts) {
         Ok(s) => s,
-        Err(why) => return refused(why.to_string()),
+        Err(why) => return refused(why),
     };
     println!("status {}", s.status.name());
     println!("method {}", s.method.name());

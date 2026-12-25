@@ -1,0 +1,514 @@
+//! Tighten the box of a spatial search before it starts (#2610).
+//!
+//! With a feasible value `U` in hand only the points with `f(x) <= U` matter, and that
+//! set is often bounded where the feasible set is not. Every step here removes only points
+//! that are infeasible or have `f(x) > U`. A search of what is left that proves the bound
+//! `b` therefore proves `min(b, U)` on the box it began with, and that is what a tree
+//! holding `U` as its incumbent reports.
+//!
+//! * Bound propagation with `f(x) <= U` as a row.
+//! * An open side is cut at `C` when the part beyond `C` has nothing to offer: the
+//!   separable minorant of the objective is above `U` there, propagation empties it, or
+//!   the relaxation over it is infeasible or bounded above `U`
+//!   (`discopt/_relax/sublevel_box.py`, `clamp_slabs.py`).
+//! * Optimality-based bound tightening: the least and the greatest value of each variable
+//!   of a nonlinear term over the relaxation with `f(x) <= U` as a row (Quesada &
+//!   Grossmann 1993; Zamora & Grossmann 1999). A side is taken from the
+//!   Neumaier-Shcherbina bound of the probe, never from its vertex.
+
+use crate::bnb::obbt_sweep::probe_safe_bound;
+use crate::bnb::spatial_kernel::{
+    assemble_node_lp_with_cuts, solve_spatial_node_tol, EnvTerm, FixedRow, SpatialKernelSpec,
+};
+use crate::bnb::spatial_propagate::propagate_spec_fixpoint;
+use crate::lp::simplex::primal::{solve_lp_cols, solve_lp_cols_warm};
+use crate::lp::simplex::{LpStatus, SimplexOptions};
+use std::time::Instant;
+
+/// The LP layer's infinity.
+const LP_INF: f64 = 1e20;
+/// Rounds of propagation per call.
+const PROPAGATION_ROUNDS: usize = 20;
+/// Where a side is tried to be cut with one relaxation LP each, relative to the closed end
+/// or 0. Any place is valid; the values are `sublevel_box._SLAB_STEPS`.
+const TAIL_STEPS: [f64; 2] = [1e3, 1e5];
+/// Most open sides asked, and most such LPs.
+const MAX_OPEN_SIDES: usize = 64;
+const MAX_TAIL_LPS: usize = 48;
+/// Sweeps over the variables. Another is worth it only when the last one took off this
+/// share of the widths on average.
+const MAX_SWEEPS: usize = 4;
+const WORTH: f64 = 0.1;
+
+/// `DISCOPT_SPATIAL_ROOT_TIGHTEN`: run [`tighten_root`] before the search. Default ON
+/// (performance-plan section 238); `0` opts out, for a comparison. Only the Rust solver
+/// reads it: `Model.solve()` tightens the root itself.
+pub(super) fn root_tighten_enabled() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| match std::env::var("DISCOPT_SPATIAL_ROOT_TIGHTEN") {
+        Err(_) => true,
+        Ok(v) => match v.trim() {
+            "" | "1" => true,
+            "0" => false,
+            other => panic!("DISCOPT_SPATIAL_ROOT_TIGHTEN={other:?} is not recognized (0|1)"),
+        },
+    })
+}
+
+/// A sweep ends after this many probes in a row that moved no bound by [`GAIN`] of its
+/// width: on a model where the relaxation holds nothing, more of them find nothing.
+const IDLE_PROBES: usize = 12;
+const GAIN: f64 = 0.01;
+
+/// What [`tighten_root`] did.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Tightening {
+    /// Open sides that were closed.
+    pub closed: usize,
+    /// Bounds that moved by more than a thousandth of the width.
+    pub moved: usize,
+    /// Linear programs solved.
+    pub lps: usize,
+}
+
+/// Variables of the model that a nonlinear term reads.
+fn nonlinear_columns(spec: &SpatialKernelSpec) -> Vec<usize> {
+    let mut reads = vec![false; spec.n_cols];
+    for t in &spec.terms {
+        match *t {
+            EnvTerm::Bilinear { i, j, .. } => (reads[i], reads[j]) = (true, true),
+            EnvTerm::Monomial { i: j, .. }
+            | EnvTerm::AffineSquare { j, .. }
+            | EnvTerm::Sqrt { x: j, .. }
+            | EnvTerm::AffinePow { x: j, .. }
+            | EnvTerm::AffineAbs { x: j, .. } => reads[j] = true,
+        }
+    }
+    let forms = (spec.blf_terms.iter().flat_map(|t| [&t.a_cols, &t.b_cols]))
+        .chain(spec.uni_terms.iter().map(|t| &t.cols))
+        .chain(
+            spec.norm_terms
+                .iter()
+                .flat_map(|t| t.forms.iter().map(|f| &f.0)),
+        );
+    for cols in forms {
+        cols.iter().for_each(|&j| reads[j] = true);
+    }
+    (0..spec.n_orig).filter(|&j| reads[j]).collect()
+}
+
+struct Work<'a> {
+    spec: &'a SpatialKernelSpec,
+    cutoff: Option<f64>,
+    /// `f(x) <= cutoff`.
+    cuts: Vec<FixedRow>,
+    lp: SimplexOptions,
+    deadline: Option<Instant>,
+    done: Tightening,
+    tail_lps: usize,
+}
+
+type Bounds = (Vec<f64>, Vec<f64>);
+
+impl Work<'_> {
+    fn late(&self) -> bool {
+        crate::clock::over(self.deadline)
+    }
+
+    /// Propagate; `false` when nothing is left.
+    fn propagate(&self, b: &mut Bounds) -> bool {
+        propagate_spec_fixpoint(
+            self.spec,
+            &mut b.0,
+            &mut b.1,
+            self.cutoff,
+            PROPAGATION_ROUNDS,
+        ) && b.0.iter().zip(&b.1).all(|(l, u)| l <= u)
+    }
+
+    /// `b` with column `j` held to what lies beyond `step` on its open side.
+    fn tail(b: &Bounds, j: usize, upper: bool, step: f64) -> (f64, Bounds) {
+        let mut out = b.clone();
+        let c = if upper {
+            let from = if b.0[j] > -LP_INF { b.0[j] } else { 0.0 };
+            out.0[j] = (from + step).max(step);
+            out.0[j]
+        } else {
+            let from = if b.1[j] < LP_INF { b.1[j] } else { 0.0 };
+            out.1[j] = (from - step).min(-step);
+            out.1[j]
+        };
+        (c, out)
+    }
+
+    /// Where the open side of column `j` can be cut.
+    fn cut(&mut self, b: &Bounds, j: usize, upper: bool) -> Option<f64> {
+        if let (Some(floor), Some(cutoff)) = (&self.spec.obj_floor, self.cutoff) {
+            let at = (0..=40)
+                .map(|k| Self::tail(b, j, upper, 2f64.powi(k)))
+                .find(|(_, t)| floor.bound(&t.0, &t.1) > cutoff);
+            if let Some((c, _)) = at {
+                return Some(c);
+            }
+        }
+        for step in TAIL_STEPS {
+            if self.tail_lps >= MAX_TAIL_LPS || self.late() {
+                return None;
+            }
+            let (c, mut t) = Self::tail(b, j, upper, step);
+            if !self.propagate(&mut t) {
+                return Some(c);
+            }
+            let node = solve_spatial_node_tol(
+                self.spec, &t.0, &t.1, false, &self.lp, None, &self.cuts, true, true,
+            );
+            self.tail_lps += 1;
+            self.done.lps += node.n_lp_solves;
+            let beaten = self.cutoff.is_some_and(|u| node.bound > u);
+            if node.status == LpStatus::Infeasible || beaten {
+                return Some(c);
+            }
+        }
+        None
+    }
+
+    /// Cut the open sides of the model's variables, the ones in nonlinear terms first.
+    fn close(&mut self, b: &mut Bounds, first: &[usize]) -> bool {
+        let mut order = first.to_vec();
+        order.extend((0..self.spec.n_orig).filter(|j| first.binary_search(j).is_err()));
+        let sides = |b: &Bounds| {
+            let mut s = Vec::new();
+            for &j in &order {
+                if b.0[j] <= -LP_INF {
+                    s.push((j, false));
+                }
+                if b.1[j] >= LP_INF {
+                    s.push((j, true));
+                }
+            }
+            s
+        };
+        // One side closed can make another provable, so ask again while that happens.
+        loop {
+            let open = sides(b);
+            if open.is_empty() || open.len() > MAX_OPEN_SIDES {
+                return true;
+            }
+            let mut any = false;
+            for (j, upper) in open {
+                if self.late() {
+                    return true;
+                }
+                let still = if upper {
+                    b.1[j] >= LP_INF
+                } else {
+                    b.0[j] <= -LP_INF
+                };
+                if !still {
+                    continue;
+                }
+                let Some(c) = self.cut(b, j, upper) else {
+                    continue;
+                };
+                if upper {
+                    b.1[j] = c;
+                } else {
+                    b.0[j] = c;
+                }
+                any = true;
+                if !self.propagate(b) {
+                    return false;
+                }
+            }
+            if !any {
+                return true;
+            }
+        }
+    }
+
+    /// One sweep of probes. `Some(share)` is the mean share of the widths it took off;
+    /// `None` when nothing is left.
+    fn sweep(&mut self, b: &mut Bounds, columns: &[usize]) -> Option<f64> {
+        let lp = assemble_node_lp_with_cuts(self.spec, &b.0, &b.1, &self.cuts);
+        let mut c = vec![0.0; lp.n_total];
+        let solve = |sol: crate::lp::simplex::LpSolve| (sol.status, sol.x, sol.basis);
+        let opts = &self.lp;
+        let (status, x, mut basis) = solve(solve_lp_cols(
+            lp.sp.clone(),
+            lp.m,
+            lp.n_total,
+            &c,
+            &lp.l,
+            &lp.u,
+            &lp.b,
+            opts,
+        ));
+        self.done.lps += 1;
+        if status != LpStatus::Optimal {
+            return Some(0.0);
+        }
+        // How far any point seen so far reaches: a probe cannot pass it.
+        let (mut least, mut most) = (x.clone(), x);
+        let before = b.clone();
+        let mut idle = 0;
+        for &j in columns {
+            let (l, u) = (lp.l[j], lp.u[j]);
+            // A bound inside (0, 1) does little for a binary that branching does not.
+            let binary = self.spec.integrality[j] && u - l <= 1.0;
+            if binary || u - l <= 1e-6 * l.abs().max(u.abs()).max(1.0) {
+                continue;
+            }
+            if idle >= IDLE_PROBES {
+                break;
+            }
+            let near = 1e-3 * (u - l);
+            for sign in [1.0, -1.0] {
+                if self.late() {
+                    break;
+                }
+                let reached = if sign > 0.0 {
+                    least[j] <= l + near
+                } else {
+                    most[j] >= u - near
+                };
+                if reached {
+                    continue;
+                }
+                c[j] = sign;
+                let sol = solve_lp_cols_warm(
+                    lp.sp.clone(),
+                    lp.m,
+                    lp.n_total,
+                    &c,
+                    &lp.l,
+                    &lp.u,
+                    &lp.b,
+                    &basis,
+                    opts,
+                );
+                self.done.lps += 1;
+                let safe =
+                    probe_safe_bound(&sol, &lp.sp, &c, lp.m, lp.n_total, &lp.b, &lp.l, &lp.u);
+                c[j] = 0.0;
+                if sol.status == LpStatus::Optimal {
+                    for k in 0..self.spec.n_orig {
+                        least[k] = least[k].min(sol.x[k]);
+                        most[k] = most[k].max(sol.x[k]);
+                    }
+                    basis = sol.basis;
+                }
+                let was = b.1[j] - b.0[j];
+                match safe {
+                    Some(v) if sign > 0.0 => b.0[j] = b.0[j].max(v),
+                    Some(v) => b.1[j] = b.1[j].min(-v),
+                    None => {}
+                }
+                idle = if b.1[j] - b.0[j] < (1.0 - GAIN) * was {
+                    0
+                } else {
+                    idle + 1
+                };
+            }
+            if b.0[j] > b.1[j] {
+                // Rounding can cross the two by a hair; more would be a proof that
+                // nothing is left, which the tree finds for itself.
+                (b.0[j], b.1[j]) = (before.0[j], before.1[j]);
+            }
+        }
+        if !self.propagate(b) {
+            return None;
+        }
+        let share = |j: usize| {
+            let (old, new) = (before.1[j] - before.0[j], b.1[j] - b.0[j]);
+            if old > 0.0 {
+                1.0 - (new / old).clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        };
+        Some(columns.iter().map(|&j| share(j)).sum::<f64>() / columns.len().max(1) as f64)
+    }
+}
+
+/// A box for the model's variables that holds every feasible point of `spec`'s box with a
+/// value of at most `cutoff` (in the kernel's units; `None` for every feasible point), and
+/// what it took. `None` when nothing was gained, or nothing is left: with a cutoff that a
+/// real point attains, the tree then ends at its root.
+pub fn tighten_root(
+    spec: &SpatialKernelSpec,
+    cutoff: Option<f64>,
+    lp: &SimplexOptions,
+    deadline: Option<Instant>,
+) -> Option<(Vec<f64>, Vec<f64>, Tightening)> {
+    let columns = nonlinear_columns(spec);
+    let cost = || (0..spec.n_cols).filter(|&j| spec.c[j] != 0.0);
+    let mut work = Work {
+        spec,
+        cutoff,
+        cuts: (cutoff.filter(|_| cost().next().is_some()).iter())
+            .map(|&rhs| FixedRow {
+                cols: cost().collect(),
+                coeffs: cost().map(|j| spec.c[j]).collect(),
+                rhs,
+            })
+            .collect(),
+        lp: SimplexOptions {
+            deadline,
+            ..lp.clone()
+        },
+        deadline,
+        done: Tightening::default(),
+        tail_lps: 0,
+    };
+    let start = (spec.global_lo.clone(), spec.global_hi.clone());
+    let mut b = start.clone();
+    if !work.propagate(&mut b) || !work.close(&mut b, &columns) {
+        return None;
+    }
+    for _ in 0..MAX_SWEEPS {
+        if work.late() {
+            break;
+        }
+        if work.sweep(&mut b, &columns)? < WORTH {
+            break;
+        }
+        if !work.close(&mut b, &columns) {
+            return None;
+        }
+    }
+    for j in 0..spec.n_orig {
+        let ends = [(start.0[j], b.0[j]), (start.1[j], b.1[j])];
+        for (old, new) in ends {
+            if old.abs() >= LP_INF {
+                work.done.closed += usize::from(new.abs() < LP_INF);
+            } else {
+                let width = (start.1[j] - start.0[j]).min(LP_INF);
+                work.done.moved += usize::from((new - old).abs() > 1e-3 * width);
+            }
+        }
+    }
+    let open = |v: f64| {
+        if v.abs() >= LP_INF {
+            v.signum() * f64::INFINITY
+        } else {
+            v
+        }
+    };
+    let ends = |v: &[f64]| {
+        v[..spec.n_orig]
+            .iter()
+            .map(|&v| open(v))
+            .collect::<Vec<_>>()
+    };
+    (work.done.closed + work.done.moved > 0).then(|| (ends(&b.0), ends(&b.1), work.done))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bnb::spatial_build::build_spatial_spec;
+    use crate::expr::*;
+
+    /// `x^4 - 3 x^2 + x y + y^2 + (z - x)^2`, and `x + y + z >= -1` as its row.
+    fn model(open: bool) -> ModelRepr {
+        let mut a = ExprArena::new();
+        let v: Vec<ExprId> = (0..3)
+            .map(|index| {
+                a.add(ExprNode::Variable {
+                    name: format!("x{index}"),
+                    index,
+                    size: 1,
+                    shape: vec![],
+                })
+            })
+            .collect();
+        let mut op = |op, left, right| a.add(ExprNode::BinaryOp { op, left, right });
+        let (xy, zx) = (op(BinOp::Mul, v[0], v[1]), op(BinOp::Sub, v[2], v[0]));
+        let (x_y, m3) = (op(BinOp::Add, v[0], v[1]), a.add(ExprNode::Constant(-3.0)));
+        let (two, four) = (
+            a.add(ExprNode::Constant(2.0)),
+            a.add(ExprNode::Constant(4.0)),
+        );
+        let mut op = |op, left, right| a.add(ExprNode::BinaryOp { op, left, right });
+        let (x4, x2) = (op(BinOp::Pow, v[0], four), op(BinOp::Pow, v[0], two));
+        let (y2, d2) = (op(BinOp::Pow, v[1], two), op(BinOp::Pow, zx, two));
+        let x2 = op(BinOp::Mul, m3, x2);
+        let mut objective = x4;
+        for t in [x2, xy, y2, d2] {
+            objective = op(BinOp::Add, objective, t);
+        }
+        let body = op(BinOp::Add, x_y, v[2]);
+        let end = if open { f64::INFINITY } else { 10.0 };
+        ModelRepr {
+            arena: a,
+            objective,
+            objective_sense: ObjectiveSense::Minimize,
+            constraints: vec![ConstraintRepr {
+                body,
+                sense: ConstraintSense::Ge,
+                rhs: -1.0,
+                name: None,
+            }],
+            variables: (0..3)
+                .map(|i| VarInfo {
+                    name: format!("x{i}"),
+                    var_type: VarType::Continuous,
+                    offset: i,
+                    size: 1,
+                    shape: vec![],
+                    lb: vec![-end],
+                    ub: vec![end],
+                })
+                .collect(),
+            n_vars: 3,
+        }
+    }
+
+    /// Every feasible point at least as good as the cutoff stays in the box, and the box
+    /// is much smaller than the one it began with.
+    #[test]
+    fn no_point_as_good_as_the_cutoff_is_lost() {
+        let mut kept = 0;
+        for (open, at) in [
+            (true, [1.2, 0.0, 1.0]),
+            (false, [1.2, -0.5, 1.2]),
+            (true, [3.0; 3]),
+        ] {
+            let m = model(open);
+            let ends = |f: fn(&VarInfo) -> f64| m.variables.iter().map(f).collect::<Vec<_>>();
+            let b = build_spatial_spec(&m, &ends(|v| v.lb[0]), &ends(|v| v.ub[0]), None).unwrap();
+            let cutoff = m.evaluate_objective(&at);
+            let lp = SimplexOptions::default();
+            let (lo, hi, did) =
+                tighten_root(&b.spec, Some(cutoff - b.offset), &lp, None).expect("a gain");
+            assert!(did.lps > 0);
+            assert_eq!(did.closed, if open { 6 } else { 0 }, "{lo:?} {hi:?}");
+            let width = |j: usize| hi[j] - lo[j];
+            assert!(if open {
+                (0..3).all(|j| width(j) < 60.0)
+            } else {
+                width(0) < 16.0
+            });
+            // A grid of steps of 0.1 over [-6, 6]^3.
+            for k in 0..121 * 121 * 121 {
+                let x = [k % 121, k / 121 % 121, k / 14641].map(|i| 0.1 * f64::from(i) - 6.0);
+                if x[0] + x[1] + x[2] >= -1.0 && m.evaluate_objective(&x) <= cutoff {
+                    assert!((0..3).all(|j| lo[j] <= x[j] && x[j] <= hi[j]), "{x:?}");
+                    kept += 1;
+                }
+            }
+        }
+        assert!(kept > 1000, "{kept}");
+    }
+
+    /// Without a point there is no cutoff, and nothing proves an end of a free variable.
+    #[test]
+    fn without_a_point_an_open_side_stays_open() {
+        let m = model(true);
+        let open = [f64::INFINITY; 3];
+        let b = build_spatial_spec(&m, &open.map(|v| -v), &open, None).unwrap();
+        let lp = SimplexOptions::default();
+        let got = tighten_root(&b.spec, None, &lp, None);
+        assert!(got.is_none_or(|(_, hi, _)| hi[0].is_infinite()));
+    }
+}

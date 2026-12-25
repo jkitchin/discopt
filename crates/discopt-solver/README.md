@@ -18,8 +18,10 @@ assert_eq!(s.value(n)?, 3.0); // with x = 5/3
 # Ok::<(), discopt_solver::ModelError>(())
 ```
 
-- Expressions of `+ - * /`, constant powers, `exp`, `log`, `sqrt`, `sin`, `cos`, `tanh`,
-  `erf` and `abs`, and functions of your own (`Function`, `Operator`).
+- Expressions of `+ - * /`, powers (a variable exponent needs a base that is not
+  negative), `min`, `max`, `abs`, `sign`, exponentials, logarithms, roots, the
+  trigonometric and hyperbolic functions and their inverses, `erf`, `sigmoid` and
+  `softplus`, and functions of your own (`Function`, `Operator`).
   A certificate is then only as good as the range and the estimators you give:
   run `check_operator` on them in your tests.
 - Indicator constraints, and SOS constraints of type 1 and 2.
@@ -28,8 +30,10 @@ assert_eq!(s.value(n)?, 3.0); // with x = 5/3
   of the NLP solver by name.
 - The bound is valid however a solve ends, and each point is checked on the model itself.
 
-A variable that is a factor of a product needs finite bounds, given or implied by the
-constraints; a model without them is refused with the reason.
+- `.nl` files (`solve_nl`), with complementarity constraints and SOS sets.
+
+A variable needs no bounds. Give them where you know them: without any, the search has to
+bound the box itself from the best point it finds, and may end without a proof.
 
 The search is that of [discopt](https://github.com/jkitchin/discopt)
 (`discopt-core`); [POUNCE](https://crates.io/crates/pounce-rs) finds the feasible points of

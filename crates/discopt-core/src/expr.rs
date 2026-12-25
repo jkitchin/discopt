@@ -2079,20 +2079,10 @@ impl ExprArena {
                         }
                     }
                     MathFunc::Min => {
-                        let a1 = if args.len() > 1 {
-                            self.evaluate(args[1], x)
-                        } else {
-                            f64::NAN
-                        };
-                        a0.min(a1)
+                        (args[1..].iter()).fold(a0, |m, &a| m.min(self.evaluate(a, x)))
                     }
                     MathFunc::Max => {
-                        let a1 = if args.len() > 1 {
-                            self.evaluate(args[1], x)
-                        } else {
-                            f64::NAN
-                        };
-                        a0.max(a1)
+                        (args[1..].iter()).fold(a0, |m, &a| m.max(self.evaluate(a, x)))
                     }
                     MathFunc::Prod => self.reduction_values(args, x).iter().product(),
                     MathFunc::Norm1 => self.reduction_values(args, x).iter().map(|t| t.abs()).sum(),
@@ -2567,20 +2557,10 @@ impl ModelRepr {
                         }
                     }
                     MathFunc::Min => {
-                        let a1 = if args.len() > 1 {
-                            self.evaluate_node(args[1], x)
-                        } else {
-                            f64::NAN
-                        };
-                        a0.min(a1)
+                        (args[1..].iter()).fold(a0, |m, &a| m.min(self.evaluate_node(a, x)))
                     }
                     MathFunc::Max => {
-                        let a1 = if args.len() > 1 {
-                            self.evaluate_node(args[1], x)
-                        } else {
-                            f64::NAN
-                        };
-                        a0.max(a1)
+                        (args[1..].iter()).fold(a0, |m, &a| m.max(self.evaluate_node(a, x)))
                     }
                     MathFunc::Prod => self.reduction_values(args, x).iter().product(),
                     MathFunc::Norm1 => self.reduction_values(args, x).iter().map(|t| t.abs()).sum(),

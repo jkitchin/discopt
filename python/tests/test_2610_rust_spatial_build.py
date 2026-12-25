@@ -1,7 +1,7 @@
 """#2610: the Rust builder of the spatial kernel's input.
 
 ``crates/discopt-core/src/bnb/spatial_build.rs`` turns a model made of products,
-quotients, powers and one-argument functions into the kernel's input with no Python.
+quotients, powers and functions into the kernel's input with no Python.
 Two independent checks:
 
 * it equals what ``_relax/spatial_producer.py`` builds on the same box, array for
@@ -266,7 +266,7 @@ def test_the_lift_takes_the_models_values(name):
     ("body", "kind"),
     [
         (lambda x, y, z: dm.tan(x), "function"),
-        (lambda x, y, z: x**y, "exponent"),
+        (lambda x, y, z: (x - 3) ** y, "exponent"),
         (lambda x, y, z: (x * y + z) ** 65, "exponent"),
     ],
 )
@@ -277,6 +277,16 @@ def test_refuses_by_name(body, kind):
     s, why = build_spatial_spec_py(readonly_model_repr(m), np.ones(3), 2 * np.ones(3))
     assert s is None
     assert why.split(":")[0] == kind
+
+
+def test_covers_variable_powers_and_extremes():
+    """Their values are checked in ``spatial_build.rs`` and in the solver crate's tests."""
+    m = dm.Model("yes")
+    x, y, z = (m.continuous(n, lb=1, ub=2) for n in "xyz")
+    m.minimize(x**y + dm.maximum(y, z))
+    s, why = build_spatial_spec_py(readonly_model_repr(m), np.ones(3), 2 * np.ones(3))
+    assert why is None
+    assert s["n_orig"] == 3
 
 
 def test_the_crate_searches_with_the_options_of_the_default_solve(monkeypatch):

@@ -39,7 +39,7 @@ use crate::lp::simplex::{primal::solve_lp_cols_warm, LpSolve, LpStatus, SimplexO
 /// panicked the tree in `f64::clamp`. The Neumaier--Shcherbina evaluation of the
 /// same duals is the bound the node LP itself certifies with.
 #[allow(clippy::too_many_arguments)]
-fn probe_safe_bound(
+pub(super) fn probe_safe_bound(
     sol: &LpSolve,
     sp: &SparseCols,
     c: &[f64],

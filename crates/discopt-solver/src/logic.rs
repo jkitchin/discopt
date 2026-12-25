@@ -6,19 +6,22 @@
 //! carries a large bound tolerates more than the condition it stands for, so every
 //! point is judged again on the condition itself ([`Lowered::settle`]).
 
+use crate::linear::gap_closed;
 use crate::model::{add_column, push_sides, scaled, sum_of, VarData};
 use crate::solve;
 use discopt_core::bnb::point_check::{CheckedPoint, PointCheck};
-use discopt_core::bnb::spatial_solve::SolveOptions;
-use discopt_core::expr::{ExprId, ExprNode, ModelRepr, VarType};
+use discopt_core::bnb::spatial_solve::{Solution, SolveOptions, SolveStatus};
+use discopt_core::expr::{ExprId, ExprNode, ModelRepr, ObjectiveSense, VarType};
 use discopt_core::presolve::fbbt::fbbt_until;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Propagation behind the bounds, as at the root of the search.
 const SWEEPS: usize = 20;
 const SWEEP_TOL: f64 = 1e-8;
 /// Outward room, relative, for the rounding in a bound that was computed.
 const ROOM: f64 = 1e-9;
+/// Time to settle the best point when the solve has used its own up.
+const SETTLE_MIN: Duration = Duration::from_secs(1);
 /// The solver's infinity.
 const INF: f64 = 1e20;
 
@@ -250,6 +253,52 @@ impl Lowered {
         }
         let repaired = solve(&model, opts).ok()?.x?;
         judge(&model, &repaired)
+    }
+
+    /// The answer about the caller's model that `found`, one about [`Self::model`],
+    /// gives: a point of the lowered model may miss an indicator or SOS constraint by
+    /// more than its own tolerance allows.
+    pub(crate) fn judge(
+        &self,
+        mut found: Solution,
+        opts: &SolveOptions,
+        deadline: Option<Instant>,
+    ) -> Solution {
+        let left = match found.status {
+            SolveStatus::Interrupted => Some(SETTLE_MIN),
+            _ => deadline.map(|d| d.saturating_duration_since(Instant::now()).max(SETTLE_MIN)),
+        };
+        let settling = SolveOptions {
+            start: None,
+            interrupt: None,
+            log: None,
+            time_limit: left,
+            ..opts.clone()
+        };
+        let point = found.x.take().and_then(|x| self.settle(&x, &settling));
+        let sign = match self.base.objective_sense {
+            ObjectiveSense::Minimize => 1.0,
+            ObjectiveSense::Maximize => -1.0,
+        };
+        let proved = match (&point, found.bound, found.status) {
+            (Some(p), Some(b), SolveStatus::Optimal) => {
+                sign * p.objective <= sign * b || gap_closed(p.objective, b, opts)
+            }
+            (None, _, SolveStatus::Unbounded) | (_, _, SolveStatus::Optimal) => false,
+            _ => true,
+        };
+        if !proved {
+            found.status = SolveStatus::Unresolved;
+        }
+        if let Some(p) = &point {
+            // A point may pass the bound by its tolerances: the bound then reads as the
+            // point's value.
+            let own_side = |b: f64| sign * (sign * b).min(sign * p.objective);
+            found.bound = found.bound.map(own_side);
+        }
+        found.objective = point.as_ref().map(|p| p.objective);
+        found.x = point.map(|p| p.x);
+        found
     }
 
     /// `base` with the rows `x` switches on, and the variables its SOS choices leave

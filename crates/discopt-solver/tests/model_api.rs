@@ -511,14 +511,6 @@ fn degenerate_models() {
 fn refusals_name_their_reason() {
     let mut m = Model::new();
     let x = m.add_var(Continuous, 0.0, 1.0).unwrap();
-    let y = m.add_var(Continuous, 0.0, INF).unwrap();
-    m.set_objective(Minimize, x).unwrap();
-    let c = m.add_constraint(1.0, x * y + y.pow(2.0), INF).unwrap();
-    match m.solve() {
-        Err(ModelError::Refused(why)) => assert_eq!(why.kind, RefusalKind::FreeFactor),
-        other => panic!("{other:?}"),
-    }
-    m.delete_constraint(c).unwrap();
     m.set_objective(Minimize, x / 0.0).unwrap();
     match m.solve() {
         Err(ModelError::Refused(why)) => assert_eq!(why.kind, RefusalKind::Division),
@@ -829,4 +821,124 @@ fn a_domain_inside_the_box() {
     near(&optimal(&m, 0.0), x, 0.0);
     m.set_bounds(x, -2.0, -1.0).unwrap();
     assert_eq!(m.solve().unwrap().status, SolveStatus::Infeasible);
+}
+
+/// Every function the search relaxes by rule, in a product, against a grid.
+#[test]
+fn each_function_is_solved_to_its_grid_optimum() {
+    type F = (&'static str, fn(Expr) -> Expr, fn(f64) -> f64, f64, f64);
+    let cases: [F; 16] = [
+        ("tan", Expr::tan, f64::tan, -1.2, 1.3),
+        ("asin", Expr::asin, f64::asin, -1.0, 0.9),
+        ("acos", Expr::acos, f64::acos, -0.9, 1.0),
+        ("atan", Expr::atan, f64::atan, -4.0, 3.0),
+        ("sinh", Expr::sinh, f64::sinh, -2.0, 1.5),
+        ("cosh", Expr::cosh, f64::cosh, -2.0, 1.5),
+        ("asinh", Expr::asinh, f64::asinh, -4.0, 3.0),
+        ("acosh", Expr::acosh, f64::acosh, 1.0, 5.0),
+        ("atanh", Expr::atanh, f64::atanh, -0.9, 0.8),
+        ("log1p", Expr::log1p, f64::ln_1p, -0.8, 4.0),
+        ("expm1", Expr::expm1, f64::exp_m1, -2.0, 1.0),
+        (
+            "sigmoid",
+            Expr::sigmoid,
+            |t| 1.0 / (1.0 + (-t).exp()),
+            -5.0,
+            6.0,
+        ),
+        ("softplus", Expr::softplus, |t| t.exp().ln_1p(), -4.0, 3.0),
+        (
+            "sign",
+            Expr::sign,
+            |t| f64::from(i8::from(t > 0.0) - i8::from(t < 0.0)),
+            -1.0,
+            2.0,
+        ),
+        ("max", |x| x.max(0.4), |t| t.max(0.4), -1.0, 2.0),
+        (
+            "min",
+            |x| x.clone().min(x.pow(2.0)),
+            |t| t.min(t * t),
+            -1.0,
+            2.0,
+        ),
+    ];
+    for (name, make, f, lo, hi) in cases {
+        for sense in [Minimize, Maximize] {
+            let mut m = Model::new();
+            let x = m.add_var(Continuous, lo, hi).unwrap();
+            let y = m.add_var(Continuous, -1.0, 2.0).unwrap();
+            let cost = make(x.into()) * y + 0.3 * x - 0.2 * y.pow(2.0);
+            m.set_objective(sense, cost).unwrap();
+            let sign = if sense == Minimize { 1.0 } else { -1.0 };
+            let mut best = f64::INFINITY;
+            for i in 0..=2000 {
+                let t = (lo + (hi - lo) * f64::from(i) / 2000.0).clamp(lo, hi);
+                for k in 0..=60 {
+                    let y = -1.0 + 3.0 * f64::from(k) / 60.0;
+                    best = best.min(sign * (f(t) * y + 0.3 * t - 0.2 * y * y));
+                }
+            }
+            let s = m.solve().unwrap();
+            let (v, b) = (sign * s.objective.unwrap(), sign * s.bound.unwrap());
+            let tol = 2e-3 * (1.0 + best.abs());
+            assert!(
+                b <= best + 1e-9 && v <= best + tol,
+                "{name}: {v} {b} {best}"
+            );
+            assert!(b >= best - tol, "{name}: {b} {best}");
+        }
+    }
+}
+
+/// Free variables in products, an objective without a bound of its own, a product of
+/// five variables and a variable power.
+#[test]
+fn open_boxes_and_wide_products_are_solved() {
+    let mut m = Model::new();
+    let x = m.add_var(Continuous, -INF, INF).unwrap();
+    let y = m.add_var(Continuous, -INF, INF).unwrap();
+    // The three-hump camel function.
+    let hump = 2.0 * x.pow(2.0) - 1.05 * x.pow(4.0) + x.pow(6.0) / 6.0 - x * y + y.pow(2.0);
+    m.set_objective(Minimize, hump).unwrap();
+    let s = optimal(&m, 0.0);
+    near(&s, x, 0.0);
+
+    let mut m = Model::new();
+    let v: Vec<Var> = (0..5)
+        .map(|_| m.add_var(Integer, 1.0, 4.0).unwrap())
+        .collect();
+    let product = v[1..].iter().fold(Expr::from(v[0]), |p, &v| p * v);
+    m.add_constraint(-INF, v.iter().copied().sum::<Expr>(), 12.0)
+        .unwrap();
+    m.set_objective(Maximize, product).unwrap();
+    optimal(&m, 72.0); // 3 3 2 2 2
+
+    let mut m = Model::new();
+    let x = m.add_var(Continuous, 0.1, 3.0).unwrap();
+    let y = m.add_var(Continuous, -1.0, 2.0).unwrap();
+    m.set_objective(Minimize, Expr::from(x).powf(y) + (y - 1.0).pow(2.0))
+        .unwrap();
+    let grid = (0..=300).flat_map(|i| (0..=300).map(move |k| (i, k)));
+    let best = grid
+        .map(|(i, k)| {
+            (
+                0.1 + 2.9 * f64::from(i) / 300.0,
+                -1.0 + f64::from(k) / 100.0,
+            )
+        })
+        .map(|(x, y)| x.powf(y) + (y - 1.0) * (y - 1.0))
+        .fold(INF, f64::min);
+    let s = m.solve().unwrap();
+    assert_eq!(s.status, SolveStatus::Optimal);
+    assert!((s.objective.unwrap() - best).abs() <= 1e-3, "{s:?} {best}");
+}
+
+#[test]
+fn no_time_is_an_answer_not_a_refusal() {
+    let mut m = Model::new();
+    let x = m.add_var(Continuous, 0.5, 3.0).unwrap();
+    m.set_objective(Minimize, x.sin() * x).unwrap();
+    m.set_option("time_limit", 0.0).unwrap();
+    assert_eq!(m.solve().unwrap().status, SolveStatus::TimeLimit);
 }

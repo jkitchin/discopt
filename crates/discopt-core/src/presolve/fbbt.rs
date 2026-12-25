@@ -1376,22 +1376,14 @@ fn eval_node_interval(
                 // so lies inside their hull. (`expr.rs` evaluates a one-argument
                 // Min/Max as `a0`, which is also inside the hull.) The modeling
                 // layer never emits one -- `.min()`/`.max()` fold to binary calls.
-                MathFunc::Min => {
-                    if args.len() > 1 {
-                        let a1 = node_bounds[args[1].0];
-                        Interval::new(a0.lo.min(a1.lo), a0.hi.min(a1.hi))
-                    } else {
-                        a0
-                    }
-                }
-                MathFunc::Max => {
-                    if args.len() > 1 {
-                        let a1 = node_bounds[args[1].0];
-                        Interval::new(a0.lo.max(a1.lo), a0.hi.max(a1.hi))
-                    } else {
-                        a0
-                    }
-                }
+                MathFunc::Min => args[1..].iter().fold(a0, |m, a| {
+                    let t = node_bounds[a.0];
+                    Interval::new(m.lo.min(t.lo), m.hi.min(t.hi))
+                }),
+                MathFunc::Max => args[1..].iter().fold(a0, |m, a| {
+                    let t = node_bounds[a.0];
+                    Interval::new(m.lo.max(t.lo), m.hi.max(t.hi))
+                }),
                 MathFunc::Prod => {
                     // Single-arg prod is a FULL REDUCTION over its argument's
                     // elements (`expr.rs::reduction_values`), not the identity:
@@ -6363,6 +6355,31 @@ mod entropy_tests {
             got.lo,
             got.hi
         );
+    }
+
+    /// The third argument of a `min` or `max` counts, in the value and in the range. Both
+    /// used to stop at the second, so the range left out the true value.
+    #[test]
+    fn min_and_max_read_every_argument() {
+        for (func, at) in [(MathFunc::Max, 5.0), (MathFunc::Min, -4.0)] {
+            let mut arena = ExprArena::new();
+            let args: Vec<ExprId> = (0..3)
+                .map(|index| {
+                    arena.add(ExprNode::Variable {
+                        name: format!("x{index}"),
+                        index,
+                        size: 1,
+                        shape: vec![],
+                    })
+                })
+                .collect();
+            let e = arena.add(ExprNode::FunctionCall { func, args });
+            assert_eq!(arena.evaluate(e, &[0.0, 1.0, at]), at);
+            let unit = Interval::new(0.0, 1.0);
+            let bounds = [unit, unit, Interval::new(at - 1.0, at)];
+            let got = forward_propagate(&arena, e, &bounds)[e.0];
+            assert!(got.lo <= at && at <= got.hi, "{got:?} misses {at}");
+        }
     }
 }
 

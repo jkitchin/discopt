@@ -18,6 +18,7 @@ mod lifted;
 mod linear;
 mod logic;
 mod model;
+mod nl;
 mod pounce_local;
 
 /// The README's example is a test.
@@ -30,9 +31,11 @@ pub use discopt_core::bnb::spatial_solve::{Log, Solution, SolveMethod, SolveOpti
 pub use discopt_core::expr::{ObjectiveSense, VarType};
 pub use discopt_core::operator::{check as check_operator, Operator};
 pub use model::{Constr, Expr, Function, Model, ModelError, OptionValue, Outcome, Var};
+pub use nl::solve_nl;
 pub use pounce_local::PounceLocal;
 
 use discopt_core::bnb::convex_solve::solve_convex;
+use discopt_core::bnb::point_check::PointCheck;
 use discopt_core::bnb::spatial_solve::{check_nesting, solve_spatial_with};
 use discopt_core::clock;
 use discopt_core::expr::ModelRepr;
@@ -54,6 +57,12 @@ pub fn solve(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRe
             s.status = SolveStatus::Interrupted;
         }
     }
+    if let Err(why) = &answer {
+        // Out of time before there was anything to search.
+        if why.kind == RefusalKind::Deadline {
+            answer = Ok(unstarted(model, opts));
+        }
+    }
     drop(watching);
     match discopt_core::operator::fault(model) {
         Some(detail) => Err(BuildRefusal {
@@ -61,6 +70,31 @@ pub fn solve(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRe
             detail,
         }),
         None => answer,
+    }
+}
+
+/// The answer when the time ran out first: the caller's start, if it is a point.
+fn unstarted(model: &ModelRepr, opts: &SolveOptions) -> Solution {
+    let given = opts.start.as_deref().and_then(|s| {
+        let mut check = PointCheck::new(model).ok()?;
+        check.check(s).ok()
+    });
+    Solution {
+        method: SolveMethod::Spatial,
+        status: if clock::raised() {
+            SolveStatus::Interrupted
+        } else {
+            SolveStatus::TimeLimit
+        },
+        objective: given.as_ref().map(|p| p.objective),
+        solutions: usize::from(given.is_some()),
+        x: given.map(|p| p.x),
+        bound: None,
+        nodes: 0,
+        rejected_points: 0,
+        local_calls: 0,
+        local_improvements: 0,
+        local_iterations: 0,
     }
 }
 

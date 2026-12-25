@@ -3337,6 +3337,7 @@ fn uni_branch_gap(t: &UniTerm, x: &[f64], lo: &[f64], hi: &[f64], tol: f64) -> (
                 | mc::Univariate::Tanh
                 | mc::Univariate::Erf
                 | mc::Univariate::Custom(_)
+                | mc::Univariate::Elementary(_)
         )
     {
         let (t_lo, t_hi) = t.t_interval(lo, hi);

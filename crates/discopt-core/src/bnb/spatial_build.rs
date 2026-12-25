@@ -4,9 +4,10 @@
 //! [`SpatialKernelSpec`]: the lifted columns, the box-independent rows and one
 //! descriptor per nonlinear term. Until now only the Python relaxation builder
 //! could produce one. This module is the Rust producer. It covers **products**,
-//! **quotients**, **constant powers** (integer or not, of either sign) and the
-//! one-argument functions of [`Func`], nested to any depth. Everything else is
-//! refused with a named [`RefusalKind`], never approximated.
+//! **quotients**, **powers** (integer or not, of either sign; a variable one of a
+//! nonnegative base), the one-argument functions of [`Func`], `min` and `max`, nested to
+//! any depth and over any box, open ones included. Everything else is refused with a named
+//! [`RefusalKind`], never approximated.
 //!
 //! The output is meant to be *identical* to what
 //! `discopt/_relax/spatial_producer.py` builds for the same model and box (same
@@ -37,6 +38,7 @@
 //! lifted columns; add the level-1 RLT rows of the linear constraints over products
 //! that already have a column (Sherali & Adams 1990).
 
+use crate::bnb::elementary::Elementary;
 use crate::bnb::mccormick_patch::{py_finite, Univariate, NO_FORM_RANGE};
 use crate::bnb::obj_floor::ObjFloor;
 use crate::bnb::spatial_kernel::{
@@ -84,12 +86,6 @@ pub enum RefusalKind {
     Exponent,
     /// An array-valued node.
     Array,
-    /// A product of four or more distinct variables.
-    WideProduct,
-    /// A variable with an open bound is a factor of a nonlinear term.
-    FreeFactor,
-    /// The relaxed objective has no finite bound over the box.
-    OpenObjective,
     /// A row, cost or constant is not a usable number.
     NonFinite,
     /// A column's whole interval lies past the LP infinity sentinel.
@@ -115,9 +111,6 @@ impl RefusalKind {
             RefusalKind::Division => "division",
             RefusalKind::Exponent => "exponent",
             RefusalKind::Array => "array",
-            RefusalKind::WideProduct => "wide_product",
-            RefusalKind::FreeFactor => "free_factor",
-            RefusalKind::OpenObjective => "open_objective",
             RefusalKind::NonFinite => "non_finite",
             RefusalKind::PastSentinel => "past_sentinel",
             RefusalKind::BadBox => "bad_box",
@@ -250,6 +243,8 @@ pub enum Func {
     Abs,
     /// `t ln t`, 0 at 0
     Entropy,
+    /// one of the functions relaxed by rule
+    Elementary(Elementary),
 }
 
 impl Func {
@@ -269,7 +264,7 @@ impl Func {
             MathFunc::Custom(op) => Func::Custom(op),
             MathFunc::Abs => Func::Abs,
             MathFunc::Entropy => Func::Entropy,
-            _ => return None,
+            f => Func::Elementary(Elementary::of(f)?),
         })
     }
 
@@ -289,6 +284,7 @@ impl Func {
             Func::Custom(op) => return format!("{op:?}").into(),
             Func::Abs => "abs",
             Func::Entropy => "entropy",
+            Func::Elementary(e) => e.name(),
         };
         name.into()
     }
@@ -309,6 +305,7 @@ impl Func {
             Func::Custom(op) => Univariate::Custom(op),
             Func::Abs => Univariate::Abs,
             Func::Entropy => Univariate::XLogX,
+            Func::Elementary(e) => Univariate::Elementary(e),
         }
     }
 }
@@ -377,6 +374,9 @@ pub(super) struct Canon<'m> {
     memo: Vec<Option<NodeId>>,
     keys: Vec<Option<Rc<str>>>,
     key_bytes: usize,
+    /// Bases of variable exponents: `a ^ b` is written as `e^(b ln a)`, which needs
+    /// `a >= 0`.
+    pub(super) power_bases: Vec<NodeId>,
     deadline: Option<Instant>,
     polls: u32,
 }
@@ -419,6 +419,7 @@ impl<'m> Canon<'m> {
             memo: vec![None; model.arena.len()],
             keys: Vec::new(),
             key_bytes: 0,
+            power_bases: Vec::new(),
             deadline,
             polls: 0,
         }
@@ -740,7 +741,22 @@ impl<'m> Canon<'m> {
                             let e = self.sum(vec![(b.ln(), e)])?;
                             self.call(Func::Exp, e)
                         }
-                        _ => refuse(RefusalKind::Exponent, "a variable exponent"),
+                        // `a^b = exp(b ln a)` for a nonnegative `a`, checked later.
+                        None => {
+                            let a = self.canon(*left, depth)?;
+                            let e = self.canon(*right, depth)?;
+                            if let Node::Const(p) = self.nodes[e] {
+                                return self.pow(a, p);
+                            }
+                            self.power_bases.push(a);
+                            let log = self.call(Func::Log, a)?;
+                            let t = self.prod(vec![(e, 1.0), (log, 1.0)])?;
+                            self.call(Func::Exp, t)
+                        }
+                        _ => refuse(
+                            RefusalKind::Exponent,
+                            "a variable exponent of a number that is not positive",
+                        ),
                     }
                 }
             },
@@ -756,10 +772,48 @@ impl<'m> Canon<'m> {
                     let a = self.canon(*arg, depth)?;
                     self.call(f, a)
                 }
+                (None, args) if matches!(func, MathFunc::Min | MathFunc::Max) => {
+                    self.extreme(*func == MathFunc::Max, args, depth)
+                }
+                (None, [a, b]) if *func == MathFunc::Centropy => {
+                    // `a ln(a / b) = a ln a - a ln b`, both 0 at `a = 0`
+                    let a = self.canon(*a, depth)?;
+                    let b = self.canon(*b, depth)?;
+                    let own = self.call(Func::Entropy, a)?;
+                    let log = self.call(Func::Log, b)?;
+                    let cross = self.prod(vec![(a, 1.0), (log, 1.0)])?;
+                    self.sum(vec![(-1.0, cross), (1.0, own)])
+                }
                 _ => refuse(RefusalKind::Function, format!("{func:?}").to_lowercase()),
             },
             ExprNode::SumOver { terms } if !terms.is_empty() => self.chain(id, depth),
             _ => refuse(RefusalKind::Array, "an array-valued expression"),
+        }
+    }
+
+    /// The largest or smallest of `args`: `max(a, b) = (a + b + |a - b|) / 2`.
+    fn extreme(
+        &mut self,
+        largest: bool,
+        args: &[ExprId],
+        depth: usize,
+    ) -> Result<NodeId, BuildRefusal> {
+        let side = if largest { 0.5 } else { -0.5 };
+        let mut best = None;
+        for &arg in args {
+            let b = self.canon(arg, depth)?;
+            best = Some(match best {
+                None => b,
+                Some(a) => {
+                    let apart = self.sum(vec![(-1.0, b), (1.0, a)])?;
+                    let apart = self.call(Func::Abs, apart)?;
+                    self.sum(vec![(side, apart), (0.5, b), (0.5, a)])?
+                }
+            });
+        }
+        match best {
+            Some(node) => Ok(node),
+            None => refuse(RefusalKind::Function, "the largest of nothing"),
         }
     }
 
@@ -950,6 +1004,7 @@ pub(super) fn iv_call(f: Func, a: Iv) -> Iv {
         Func::Tanh => ends(f64::tanh),
         Func::Erf => ends(libm::erf),
         Func::Custom(op) => op.range(a),
+        Func::Elementary(e) => e.range(a.0, a.1),
         Func::Log => iv_log(a),
         Func::Log2 => iv_div(iv_log(a), std::f64::consts::LN_2),
         Func::Log10 => iv_div(iv_log(a), std::f64::consts::LN_10),
@@ -987,6 +1042,29 @@ pub(super) fn iv_call(f: Func, a: Iv) -> Iv {
             (lib_down(low), lib_up(l.max(h)))
         }
     }
+}
+
+/// Enclosure of `atom` over the part of `a` in its domain. An end of `a` may be infinite.
+pub(super) fn atom_range(atom: Univariate, a: Iv) -> Iv {
+    let f = match atom {
+        Univariate::Pow(p) => return iv_power(a, p),
+        Univariate::ScaledExp(c) => return iv_mul((c, c), iv_exp(a)),
+        Univariate::Sqrt => Func::Sqrt,
+        Univariate::Exp => Func::Exp,
+        Univariate::Expm1 => Func::Expm1,
+        Univariate::Log => Func::Log,
+        Univariate::Log2 => Func::Log2,
+        Univariate::Log10 => Func::Log10,
+        Univariate::Sin => Func::Sin,
+        Univariate::Cos => Func::Cos,
+        Univariate::Tanh => Func::Tanh,
+        Univariate::Erf => Func::Erf,
+        Univariate::Abs => Func::Abs,
+        Univariate::XLogX => Func::Entropy,
+        Univariate::Custom(op) => Func::Custom(op),
+        Univariate::Elementary(e) => Func::Elementary(e),
+    };
+    iv_call(f, a)
 }
 
 /// Pairwise rounds, as `canonical_expr._balanced_fold`.
@@ -1439,12 +1517,6 @@ impl Lift<'_, '_> {
                 _ => None,
             };
             if let Some(c) = &cols {
-                if c.len() > 3 {
-                    return refuse(
-                        RefusalKind::WideProduct,
-                        "a product of four or more distinct variables",
-                    );
-                }
                 self.multipliers.extend(c);
                 if let [i, j] = c[..] {
                     self.pairs.insert((i.min(j), i.max(j)), out);
@@ -1882,6 +1954,13 @@ pub fn build_spatial_spec(
         deadline,
     };
 
+    if canon.power_bases.iter().any(|&b| lift.bounds(b).0 < 0.0) {
+        return refuse(
+            RefusalKind::Exponent,
+            "a variable exponent of a base that can be negative",
+        );
+    }
+
     let sense_sign = match model.objective_sense {
         ObjectiveSense::Minimize => 1.0,
         ObjectiveSense::Maximize => -1.0,
@@ -1937,8 +2016,9 @@ pub(super) fn domain_box(model: &ModelRepr, lo: &mut [f64], hi: &mut [f64]) {
     }
 }
 
-/// The affine `t` whose logarithm, root or fractional power the model takes, or that
-/// of an odd power of `t`, which has its sign.
+/// The affine forms that must not be negative where the model is defined: `t` where it
+/// takes the logarithm, root or fractional power of `t` or of an odd power of it, which
+/// has its sign; `t + 1` and `1 - t` for `asin t`, and so on.
 fn domain_arguments(model: &ModelRepr) -> Vec<Linear> {
     let arena = &model.arena;
     let mut out = Vec::new();
@@ -1952,6 +2032,18 @@ fn domain_arguments(model: &ModelRepr) -> Vec<Linear> {
         let arg = match arena.get(id) {
             ExprNode::FunctionCall { func, args } => {
                 stack.extend(args);
+                if let (Some(e), [t]) = (Elementary::of(*func), &args[..]) {
+                    let (least, most) = e.domain();
+                    let form = linear_form(model, *t).filter(|_| least.is_finite());
+                    if let Some((terms, cst)) = form {
+                        // The constants are rounded up, away from the domain.
+                        if most.is_finite() {
+                            let less = terms.iter().map(|&(j, a)| (j, -a)).collect();
+                            out.push((less, add_up(most, -cst)));
+                        }
+                        out.push((terms, add_up(cst, -least)));
+                    }
+                }
                 match func {
                     MathFunc::Sqrt
                     | MathFunc::Log
@@ -2108,14 +2200,6 @@ fn finish(
     let mut c = vec![0.0; n_cols];
     for &(j, k) in &cost.terms {
         c[j] += sense_sign * k;
-        let edge = if c[j] > 0.0 { lo[j] } else { hi[j] };
-        // A lifted column gets its bound back once a box is small enough.
-        if j < n && !(c[j] * edge).is_finite() {
-            return refuse(
-                RefusalKind::OpenObjective,
-                format!("the objective is unbounded along column {j}"),
-            );
-        }
     }
 
     // Terms, in the order the kernel's Python producer writes them. A power that
@@ -2181,32 +2265,10 @@ fn finish(
         })
         .collect();
 
-    let mut factor = vec![false; n_cols];
-    for t in &blf_terms {
-        for &j in t.a_cols.iter().chain(&t.b_cols) {
-            factor[j] = true;
-        }
-    }
-    for t in &uni_terms {
-        for &j in &t.cols {
-            factor[j] = true;
-        }
-    }
-    for t in &terms {
-        match *t {
-            EnvTerm::Bilinear { i, j, .. } => (factor[i], factor[j]) = (true, true),
-            EnvTerm::Monomial { i: j, .. }
-            | EnvTerm::AffineSquare { j, .. }
-            | EnvTerm::Sqrt { x: j, .. }
-            | EnvTerm::AffinePow { x: j, .. }
-            | EnvTerm::AffineAbs { x: j, .. } => factor[j] = true,
-        }
-    }
-
     // Columns. The originals take the caller's box; an open side becomes the LP
-    // layer's sentinel. An original column may have one only where no term reads it.
-    // A lifted one may be open at a pole or past the largest number: the kernel
-    // bounds it again on every box, and no row reads an end that is not there.
+    // layer's sentinel, which the kernel reads as infinite: it leaves out a row that
+    // needs an end that is not there, and splits an open column at a finite point. A
+    // lifted column may also be open at a pole or past the largest number.
     let mut global_lo = lo.clone();
     let mut global_hi = hi.clone();
     global_lo[..n].copy_from_slice(lift.root.0);
@@ -2214,12 +2276,6 @@ fn finish(
     for j in 0..n_cols {
         if global_lo[j].is_finite() && global_hi[j].is_finite() {
             continue;
-        }
-        if factor[j] && j < n {
-            return refuse(
-                RefusalKind::FreeFactor,
-                format!("column {j} has an open bound and is a factor of a term"),
-            );
         }
         global_lo[j] = if global_lo[j].is_finite() {
             global_lo[j]
@@ -2789,11 +2845,77 @@ mod tests {
         }
     }
 
+    /// A product of any number of variables is a chain of pairs, and the largest and the
+    /// smallest of several numbers are written with `|a - b|`.
+    #[test]
+    fn wide_products_and_extremes_have_the_models_values() {
+        let mut e = E::new();
+        let xy = e.mul(X, Y);
+        let xyz = e.mul(xy, Z);
+        let sum = e.add(X, Y);
+        let root = e.call(MathFunc::Cosh, sum);
+        let wave = e.call(MathFunc::Atan, Z);
+        let four = e.mul(xyz, root);
+        let five = e.mul(four, wave);
+        let pick =
+            |e: &mut E, func, args: Vec<ExprId>| e.0.add(ExprNode::FunctionCall { func, args });
+        let most = pick(&mut e, MathFunc::Max, vec![X, xy, Z]);
+        let least = pick(&mut e, MathFunc::Min, vec![Y, Z, xy]);
+        let both = e.add(most, least);
+        let obj = e.add(five, both);
+        let m = e.model(obj, &[]);
+        let b = build(&m).unwrap();
+        for x in [
+            [0.5, 0.7, -1.0],
+            [-2.0, 3.0, 1.0],
+            [3.0, -2.0, 0.3],
+            [0.0, -1.0, 2.0],
+        ] {
+            let z = lift(&b.spec, &x);
+            let v: f64 = b.spec.c.iter().zip(&z).map(|(c, z)| c * z).sum::<f64>() + b.offset;
+            let want = m.evaluate_expr(obj, &x);
+            assert!((v - want).abs() <= 1e-9 * (1.0 + want.abs()), "{v} {want}");
+        }
+    }
+
+    /// `x ^ y` where `x >= 0`, and `asin` with its domain as rows.
+    #[test]
+    fn a_variable_power_needs_a_nonnegative_base() {
+        let mut e = E::new();
+        let xy = e.op(BinOp::Pow, X, Y);
+        let m = e.model(xy, &[]);
+        assert_eq!(build(&m).unwrap_err().kind, RefusalKind::Exponent);
+        let b = build_spatial_spec(&m, &[0.5, -2.0, 0.0], &[3.0; 3], None).unwrap();
+        let v = 1.7f64.powf(-1.3);
+        assert!(b.spec.uni_terms.iter().any(|t| t.atom == Univariate::Log));
+        let z = lift(&b.spec, &[1.7, -1.3, 0.0]);
+        let got: f64 = b.spec.c.iter().zip(&z).map(|(c, z)| c * z).sum();
+        assert!((got - v).abs() <= 1e-12, "{got} {v}");
+
+        let mut e = E::new();
+        let d = e.op(BinOp::Sub, X, Y);
+        let a = e.call(MathFunc::Asin, d);
+        let b = build(&e.model(a, &[])).unwrap();
+        for x in [[0.5, 0.6, 0.0], [2.0, 1.0, 0.0], [1.0, 2.0, 0.0]] {
+            for r in &b.spec.fixed_rows {
+                let act: f64 = r.cols.iter().zip(&r.coeffs).map(|(&j, c)| c * x[j]).sum();
+                assert!(act <= r.rhs, "{r:?} cuts {x:?}");
+            }
+        }
+        let cuts = |x: [f64; 3]| {
+            let act = |r: &FixedRow| -> f64 {
+                r.cols.iter().zip(&r.coeffs).map(|(&j, c)| c * x[j]).sum()
+            };
+            b.spec.fixed_rows.iter().any(|r| act(r) > r.rhs + 1e-9)
+        };
+        assert!(cuts([2.0, 0.5, 0.0]) && cuts([0.5, 2.0, 0.0]));
+    }
+
     #[test]
     fn what_is_not_covered_is_refused_by_name() {
         type Build = fn(&mut E) -> ExprId;
         let cases: [(Build, RefusalKind); 7] = [
-            (|e| e.call(MathFunc::Tan, X), RefusalKind::Function),
+            (|e| e.call(MathFunc::Norm1, X), RefusalKind::Function),
             (
                 |e| {
                     let c = e.c(-1.0);
@@ -2827,7 +2949,7 @@ mod tests {
     }
 
     #[test]
-    fn an_open_bound_is_kept_only_where_no_term_reads_it() {
+    fn an_open_bound_is_kept_also_where_a_term_reads_it() {
         let inf = f64::INFINITY;
         let mut e = E::new();
         let xy = e.mul(X, Y);
@@ -2837,11 +2959,8 @@ mod tests {
             (b.spec.global_lo[2], b.spec.global_hi[2]),
             (-LP_INF, LP_INF)
         );
-        let r = build_spatial_spec(&m, &[-2.0; 3], &[3.0, inf, 3.0], None).unwrap_err();
-        assert!(matches!(
-            r.kind,
-            RefusalKind::FreeFactor | RefusalKind::OpenObjective
-        ));
+        let b = build_spatial_spec(&m, &[-2.0; 3], &[3.0, inf, 3.0], None).unwrap();
+        assert_eq!((b.spec.global_lo[1], b.spec.global_hi[1]), (-2.0, LP_INF));
         let past = Some(Instant::now());
         let r = build_spatial_spec(&m, &[-2.0; 3], &[3.0; 3], past);
         // The first poll is after 256 nodes or at the first lifted term.

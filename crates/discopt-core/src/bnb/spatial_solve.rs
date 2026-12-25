@@ -1,10 +1,10 @@
 //! Solve a nonconvex MINLP to a global certificate with no Python (#2610).
 //!
 //! [`solve_spatial`] is the whole chain: tighten the declared box (FBBT), build the
-//! kernel's input ([`build_spatial_spec`]), search it
-//! ([`solve_spatial_tree_watched`]) and judge every point the search wants to
+//! kernel's input ([`build_spatial_spec`]), tighten the box again with the best known
+//! point ([`tighten_root`]), search it ([`solve_spatial_tree_watched`]) and judge every point the search wants to
 //! adopt on the model itself ([`PointCheck`]). It covers what the builder covers
-//! (products, quotients, powers, one-argument functions) and refuses the rest by name.
+//! (products, quotients, powers, the functions of `MathFunc`) and refuses the rest by name.
 //!
 //! Feasible points come from the search's own LPs and, in [`solve_spatial_with`],
 //! from a [`LocalSolver`] started at them (the `discopt-solver` crate supplies
@@ -17,6 +17,7 @@
 //! `bound`, and an `x` that passed the check if there is one.
 
 use crate::bnb::point_check::{declared_bounds, operands, CheckedPoint, PointCheck};
+use crate::bnb::root_tighten::{root_tighten_enabled, tighten_root};
 use crate::bnb::spatial_build::{
     build_spatial_spec, domain_box, var_leaf, BuildRefusal, RefusalKind,
 };
@@ -46,6 +47,8 @@ const FRONTIER_BYTES: usize = 2048 << 20;
 
 /// Wall-clock cap of one [`LocalSolver`] call (`_NATIVE_HOOK_MAX_S`).
 const LOCAL_CALL_MAX: Duration = Duration::from_secs(1);
+/// Most time the root tightening may take.
+const TIGHTEN_MAX: Duration = Duration::from_secs(20);
 /// Time calls that improved nothing may take before they are rationed, and their
 /// share of the search's time after that (#2827).
 const LOCAL_FREE: Duration = Duration::from_millis(1500);
@@ -549,6 +552,13 @@ impl<'a> LocalSearch<'a> {
     }
 }
 
+/// Time the root tightening may take: a tenth of what is left.
+fn tightening_time(deadline: Option<Instant>) -> Duration {
+    deadline.map_or(TIGHTEN_MAX, |d| {
+        (d.saturating_duration_since(Instant::now()) / 10).min(TIGHTEN_MAX)
+    })
+}
+
 /// Rounds of tangent cuts on the Euclidean norms per node.
 pub const NORM_CUT_ROUNDS: usize = 5;
 
@@ -709,22 +719,7 @@ pub fn solve_spatial_with(
     };
     let mut build = build_spatial_spec(model, &lo, &hi, deadline)?;
     let (sign, offset) = (build.sense_sign, build.offset);
-    let mut config = SpatialTreeConfig {
-        deadline,
-        max_nodes: opts.max_nodes,
-        gap_tol: f64::INFINITY, // the two tolerances below decide
-        rel_gap_tol: opts.rel_gap,
-        abs_gap_tol: opts.abs_gap,
-        obj_offset: offset,
-        // The hook then also runs on fractional points before any bound is known. With
-        // the infinite `gap_tol` above, only `gap_closed`'s refusal of a `-inf` bound
-        // keeps a point found that early from passing for a proof.
-        hook_fractional_points: true,
-        ..default_tree_config(&build.spec)
-    };
-    if config.form_row_range {
-        attach_form_row_ranges(&mut build.spec);
-    }
+    attach_form_row_ranges(&mut build.spec);
     let lp = SimplexOptions {
         warm_flip_boxed: true,
         dual_perturb_first: kernel_perturb_first_default(),
@@ -734,7 +729,7 @@ pub fn solve_spatial_with(
 
     // The search adopts a point only at the value the model gives it, and only if
     // the model accepts it. The best such point is kept here, integers rounded.
-    config.initial_incumbent = given.as_ref().map(|p| sign * p.objective - offset);
+    let mut incumbent = given.as_ref().map(|p| sign * p.objective - offset);
     let accepted = given.is_some();
     let points = RefCell::new(Points {
         check,
@@ -751,12 +746,39 @@ pub fn solve_spatial_with(
             IncumbentPrice::Reject
         }
     };
-    let mut search = local.map(|solver| LocalSearch::new(model, solver, (lo, hi), deadline));
+    let mut search =
+        local.map(|solver| LocalSearch::new(model, solver, (lo.clone(), hi.clone()), deadline));
     if let Some(s) = search.as_mut() {
         let found = s.open(start.filter(|_| !accepted), &mut points.borrow_mut());
-        let held = config.initial_incumbent;
-        config.initial_incumbent = found.map_or(held, |v| Some(held.map_or(v, |h| h.min(v))));
+        incumbent = found.map_or(incumbent, |v| Some(incumbent.map_or(v, |h| h.min(v))));
     }
+    let limit = Instant::now() + tightening_time(deadline);
+    let tight = (root_tighten_enabled())
+        .then(|| tighten_root(&build.spec, incumbent, &lp, Some(limit)))
+        .flatten();
+    if let Some((lo, hi, _)) = tight {
+        // The rows that depend on the box are built again on the smaller one.
+        if let Ok(mut tight) = build_spatial_spec(model, &lo, &hi, deadline) {
+            if (tight.sense_sign, tight.offset) == (sign, offset) {
+                attach_form_row_ranges(&mut tight.spec);
+                build = tight;
+            }
+        }
+    }
+    let config = SpatialTreeConfig {
+        deadline,
+        max_nodes: opts.max_nodes,
+        initial_incumbent: incumbent,
+        gap_tol: f64::INFINITY, // the two tolerances below decide
+        rel_gap_tol: opts.rel_gap,
+        abs_gap_tol: opts.abs_gap,
+        obj_offset: offset,
+        // The hook then also runs on fractional points before any bound is known. With
+        // the infinite `gap_tol` above, only `gap_closed`'s refusal of a `-inf` bound
+        // keeps a point found that early from passing for a proof.
+        hook_fractional_points: true,
+        ..default_tree_config(&build.spec)
+    };
     let mut hook = search.as_mut().map(|s| {
         |x: &[f64], incumbent: Option<f64>| s.improve_near(x, incumbent, &mut points.borrow_mut())
     });
