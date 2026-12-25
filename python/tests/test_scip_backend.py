@@ -515,14 +515,17 @@ def test_unbounded_problems_are_never_certified(build):
 def test_ex1252a_presolve_bound_is_not_certified():
     """Review B2: SCIP's presolve certifies 131452.97 with a bound past the true
     optimum 128893.741 (MINLPLib ``.solu``) on the faithfully translated model. The
-    point is real, the bound is not, so nothing is certified."""
+    point is real, the bound is not, so nothing is certified.
+
+    SCIP 10.0 stops there at 2,882 nodes. SCIP 10.0.1 (PySCIPOpt 6.4.0) does not, and
+    searches on past 60 s; the node limit ends that run after the old stopping point."""
     _require_scip()
     path = pathlib.Path(__file__).parent / "data" / "minlplib" / "ex1252a.nl"
     if not path.exists():
         pytest.skip(f"{path} not in checkout")
-    res = from_nl(str(path)).solve(solver="scip", time_limit=60)
+    res = from_nl(str(path)).solve(solver="scip", time_limit=60, max_nodes=3500)
     assert not res.gap_certified and not res.bound_valid
-    assert res.status in ("feasible", "time_limit")
+    assert res.status in ("feasible", "node_limit", "time_limit")
     # The incumbent is a verified feasible point, so it can never beat the optimum.
     assert res.objective >= 128893.741 - 1e-3
 
