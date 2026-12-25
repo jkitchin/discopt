@@ -462,6 +462,14 @@ def _scan_carved_slice() -> frozenset[tuple[str, str]]:
 # time that gates nothing. (The gate it feeds, when there is one, is recorded
 # separately in ``KNOWN`` under its own category.)
 KNOWN_SLICES: tuple[tuple[str, str, str], ...] = (
+    # The Lagrangian convexity certificate (``DISCOPT_LAGRANGIAN_CONVEX``) gets a quarter
+    # of the limit. All-or-nothing: past it the certificate returns None and the spatial
+    # search runs as if it had not been tried. No slice under ``deterministic``.
+    (
+        "_lagrangian_certificate.py",
+        "min(limit, time.perf_counter() - t_start + share)",
+        "contract",
+    ),
     # #2595: the dive's primal-only OBBT presolve gets a quarter of the OBBT round's
     # time left. All-or-nothing: past it the presolve returns None and the round
     # probes the unreduced LP, with the same column minima and maxima, so the slice
@@ -630,6 +638,12 @@ _SLICE_CATEGORY = {(p, s): c for p, s, c in KNOWN_SLICES}
 
 # (module-relative path, source line, category). See the module docstring.
 KNOWN: tuple[tuple[str, str, str], ...] = (
+    # The Lagrangian convexity certificate is not started once ``time_limit`` is spent.
+    (
+        "_lagrangian_certificate.py",
+        "if time.perf_counter() - t_start >= limit:",
+        "contract",
+    ),
     # #2895: the presolve route's convexity check on large discrete models, 5% of what is
     # left. Out of time means "not proven convex" and the model gets the full pass;
     # under ``deterministic`` it has no deadline.

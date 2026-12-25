@@ -5388,6 +5388,9 @@ _NON_GAP_CERTIFICATE_STATUSES = frozenset({"infeasible"})
 #: * ``"root_relaxation"`` -- a rigorous bound proved on the root box alone,
 #:   used when the tree's own bound had to be discarded as tainted.
 #: * ``"lp_dual"`` -- a dual-feasible point of an LP relaxation (weak duality).
+#: * ``"lagrangian_dual"`` -- weak duality on a nonconvex model whose Lagrangian was
+#:   proved convex at the multipliers of a local solution
+#:   (``DISCOPT_LAGRANGIAN_CONVEX``).
 #: * ``"external_solver"`` -- a dual bound an external solver reported and discopt
 #:   did not prove (``solver="scip"``, #1784). It never accompanies
 #:   ``bound_valid=True``: SCIP's presolve was measured certifying a bound past
@@ -5403,6 +5406,7 @@ BOUND_SOURCES = frozenset(
         "convex_proof",
         "root_relaxation",
         "lp_dual",
+        "lagrangian_dual",
         "external_solver",
         "constant_objective",
     }
@@ -5861,8 +5865,8 @@ class SolveResult:
     bound_source : str or None
         Where a valid bound came from — one of
         :data:`~discopt.modeling.core.BOUND_SOURCES` (``"bnb_tree"``,
-        ``"convex_proof"``, ``"root_relaxation"``, ``"lp_dual"``,
-        ``"constant_objective"``, and ``"external_solver"`` for an unproved bound
+        ``"convex_proof"``, ``"lagrangian_dual"``, ``"root_relaxation"``,
+        ``"lp_dual"``, ``"constant_objective"``, and ``"external_solver"`` for an unproved bound
         from ``solver="scip"``) — or ``None``
         when there is no bound, or when the producer asserted validity without
         naming a provenance. Diagnostic: ``bound_valid`` is the safety-critical

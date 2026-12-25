@@ -31153,3 +31153,51 @@ previous commit: certified **17 vs 14**, none lost, every point verified, no bou
 
 `p_ball_20b` and `30b_2d` now end at the best known point (2.437 and 0.2916, before 60.8 and 56.4) with the bound still at 0.
 `p_ball_40b_5p_3d_h` is unchanged: its root alone takes the budget.
+
+## 239. Global optimality from the Lagrangian's convexity at a local solution (2026-12-25)
+
+**Where the idea comes from.** Jiawei Zhang's "Agentic Global Optimization: Global Optimality Certificates and Improved Bounds for
+Nonconvex Instances of MINLPLib" (NYU Stern, 2026-12-24, https://github.com/jiazhangstern/minlplib-open-instances, commit `cf9bfc0`,
+bib key `Zhang2026Agentic`) certifies a nonconvex model at a known solution by checking that every row has the curvature the sign of its multiplier asks for
+(`programs/kktcert.py`; report section "Implied convexity and duality"). The idea is theirs; no code was copied. The mathematics is older: KKT sufficiency by
+multiplier sign (`Bazaraa2006` chapter 4, `Kocis1987`), Lagrangian bounds for nonconvex programs (`Falk1969`), a semidefinite Lagrangian Hessian as a global optimality
+condition for quadratic problems (`More1993`, `Jeyakumar2007`), and the same condition for optimal power flow, tested at a local solver's point (`Lavaei2012`, `Molzahn2014`).
+
+**What was built.** `DISCOPT_LAGRANGIAN_CONVEX` (default OFF; `_lagrangian_certificate.py`, `_relax/convexity/lagrangian.py`). On a pure continuous model not proved convex:
+one local NLP on the model as posed, then the outward-rounded tangent bound of `L = f + sum lam_i c_i`, once `L` is proved convex in one of two ways.
+*Row by row*, as above. *Quadratics together*: `M(lam) = Q_f + sum lam_i Q_i >= -delta I`, with `delta sum w_j^2` (box widths `w`) charged against the bound. At a tight solution `M` is
+singular, so rounding alone makes some charge necessary. Any multipliers give a valid bound, so the local solver is never trusted. A gap it closes is reported optimal with
+`bound_source="lagrangian_dual"`; otherwise the spatial search runs as before.
+
+**Entry experiment.** With MINLPLib's own solutions or a local solve's: row by row, 15 of 403 converged
+nonconvex continuous models; quadratics together, 12 of 218 converged QCQPs. Of these the default had `powerflow0009r`, `0014r`, `0030r` and the `torsion` models open at 60 s.
+
+**Measured with the certificate alone** (571 nonconvex continuous MINLPLib models, 60 s): the route was reached on 467, a curvature test applied to 85, and 26 certified, none with
+a bound past its reference. On the ones it does not certify it costs 0.03 s at the median and 1.6 s at the 90th percentile; its share is capped at a quarter of the limit.
+(Swept before the last simplifications below; the 85 were run again after them, in the panel.)
+
+**Panel, ON against OFF** (30 s, 105 models: the 85 where a test applies plus every in-repo model that reaches the route; pairs run back to back, order alternating, 3 at a time on 4 cores):
+
+| | OFF | ON |
+|---|---|---|
+| certified | 71 | 78 |
+| bounds past the reference (202 checked) | 0 | 0 |
+| geomean wall on the 71 both certify | 1 | 0.88 |
+
+Gained: `powerflow0009r`, `0014r`, `0030r`, `torsion25`, `50`, `75`, `100`, all at 0 nodes. None lost, no point lost. **Known cost:** `powerflow0039r` is refused after about
+5 s and ends looser, 4.8% and 7.0% OFF against 11.6% ON in both runs. `pointpack08` read as worse once and did not repeat. It is two families, so not a broad gain.
+
+**What it took, and what did not help.**
+
+- *A bound derived from a row takes multiplier away from it.* `e^2 + f^2 <= 1.21` gives `e <= 1.1`; both are active, the NLP splits the multiplier at will, and what the bound takes is
+  curvature missing from `M(lam)`: a charge of 33 on `powerflow0009r` against 5e-7 on the declared box. So the route solves without nonlinear bound tightening, and refits the multipliers onto the
+  rows for the bounds presolve left. Without the refit `0009r` and `0014r` are lost. Skipping the tightening also avoids the dual refit it triggers: `torsion100` 30.4 -> 2.7 s.
+- *Two borrowed multiplier candidates were removed.* The repaired and active-only multipliers of the convex certificate certified nothing extra and cost 52 s on `optmass`.
+- *Range shaving, another idea in that repository, was tried first and dropped:* LP range shaving at equal time against bound tightening and plain branching, 13 models, no gain on 12 and 34% of the gap
+  on `prob07`.
+
+**Still open.** `powerflow0039r`: the local solution is the best known, but `M(lam)` is indefinite there. `powerflow0057r` and `0118r`: the local solver finds no
+KKT point, so nothing is tested. `dtoc5` (99,999 columns) passes the row test at its known solution, but presolve
+uses the 60 s before the route is reached. `arki0018` needs one more curvature rule, `x log(a + b x)`.
+
+**Verdict.** Default OFF for now. The panel meets both bars of `CLAUDE.md` section 5 on the models the route can change; turning it on is the owner's call, given the `powerflow0039r` cost.

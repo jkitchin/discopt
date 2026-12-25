@@ -27274,6 +27274,39 @@ def solve_model(
             # regression).
             return result
 
+    # --- Nonconvex, but its Lagrangian may be convex at a local solution ---
+    if (
+        _pure_continuous
+        and not _pure_continuous_is_convex
+        and not _pure_continuous_force_spatial
+        and not skip_convex_check
+        and not _callbacks_force_bb
+    ):
+        from discopt._lagrangian_certificate import lagrangian_convex_enabled, solve_by_lagrangian
+
+        if lagrangian_convex_enabled():
+            # On the model as posed: the factorable lift splits a convex row into
+            # products whose curvature is unknown one at a time.
+            _lag_result = solve_by_lagrangian(
+                _prereform_model
+                if _prereform_model is not None and model is _factorable_lift_output
+                else model,
+                time_limit,
+                ipopt_options,
+                t_start,
+                nlp_solver,
+                initial_point=initial_point,
+                warm_start=warm_start,
+                gap_tolerance=gap_tolerance,
+                abs_gap_tolerance=abs_gap_tolerance,
+            )
+            if _lag_result is not None:
+                _declare_route(
+                    f"lagrangian-convex: single {nlp_solver} NLP solve (nonconvex model, "
+                    "Lagrangian proved convex at its multipliers)"
+                )
+                return _lag_result
+
     # --- Pure continuous: one local NLP, only when the caller asked for it ---
     # #2600: only ``skip_convex_check=True`` takes this route. A classifier that
     # abstained (timed out or failed) used to send the model here as well, so a
@@ -37121,6 +37154,8 @@ def _rigorous_bound_parts(
     obj_internal: Optional[float],
     witnesses: list[np.ndarray],
     supports: Sequence[np.ndarray] = (),
+    *,
+    free_repair: bool = True,
 ) -> tuple[float, Optional[np.ndarray], float]:
     """``(bound, best_x, best_f)`` of the rigorous first-order certificate (#1499).
 
@@ -37134,7 +37169,8 @@ def _rigorous_bound_parts(
     is absolute in the row's units, and on rows scaled by 1e-4 it admitted a
     Newton point 1e-5 outside the user's constraint, super-optimal, as the
     incumbent (#1605). See :func:`_rigorous_convex_certificate` for why the bound
-    is valid.
+    is valid. ``free_repair=False`` keeps every multiplier as given: the Lagrangian
+    certificate proves convexity at ``lam`` itself, and the #2389 repair moves it.
     """
     m = cons.size
     n = x.size
@@ -37192,7 +37228,7 @@ def _rigorous_bound_parts(
 
     def _with_free_repair(b: float, f_s, c_s, gf_s, j_s, s, g_s, s_err, s_mag) -> float:
         """``max(b, exact free-column repair bound)`` under the #2389 flag."""
-        if j_s is None or c_s is None or not _free_repair_enabled():
+        if j_s is None or c_s is None or not free_repair or not _free_repair_enabled():
             return float(b)
         b_rep = _exact_free_repair_bound(
             f_s,
@@ -38440,6 +38476,7 @@ def _solve_continuous(
     widened_out: Optional[list] = None,
     withheld_out: Optional[list] = None,
     abs_gap_tol: Optional[float] = None,
+    lagrangian: Any = None,
 ) -> SolveResult:
     """Solve a purely continuous model directly with NLP solver (no B&B).
 
@@ -38483,6 +38520,11 @@ def _solve_continuous(
     towards (:data:`_CERT_ABS_GAP_TOL`); the polish and Gauss-Newton re-solves made
     inside inherit it. ``None`` keeps any enclosing request, else the default
     :data:`_DEFAULT_ABS_GAP_TOL`.
+
+    ``lagrangian`` (with ``certify_convex``) is a
+    :class:`discopt._relax.convexity.lagrangian.LagrangianStructure`: the model is not
+    convex, and the certificate is that its Lagrangian is, at the NLP's multipliers.
+    Without it the result is a bare ``iteration_limit`` with no point.
     """
     if abs_gap_tol is not None:
         # Re-enter with the request in force. Every parameter is passed by name
@@ -38511,6 +38553,7 @@ def _solve_continuous(
                 widen_columns=widen_columns,
                 widened_out=widened_out,
                 withheld_out=withheld_out,
+                lagrangian=lagrangian,
             )
         finally:
             _CERT_ABS_GAP_TOL.reset(token)
@@ -38750,6 +38793,7 @@ def _solve_continuous(
                 widen_columns=widen_columns,
                 widened_out=widened_out,
                 withheld_out=withheld_out,
+                lagrangian=lagrangian,
             )
         finally:
             model._gauss_newton_hessian = _saved_gn
@@ -38815,6 +38859,30 @@ def _solve_continuous(
             _verified = bool(_check_constraint_feasibility(evaluator, _xp))
         if widened_out is not None:
             widened_out.append(_verified)
+
+    _lagrangian_cert: Optional[_ConvexNLPCertificate] = None
+    if lagrangian is not None:
+        from discopt._lagrangian_certificate import certify
+
+        if nlp_result.status == SolveStatus.OPTIMAL and nlp_result.x is not None:
+            _lagrangian_cert = certify(
+                lagrangian,
+                model,
+                evaluator,
+                nlp_result,
+                lb,
+                ub,
+                gap_tolerance=gap_tolerance,
+                deadline=t_start + time_limit,
+            )
+        if _lagrangian_cert is None:
+            # The common case for a local optimum of a nonconvex model: nothing here is
+            # reported, so skip the dual refit below (5 of 12 s on torsion50).
+            return SolveResult(
+                status="iteration_limit",
+                gap_certified=False,
+                wall_time=time.perf_counter() - t_start,
+            )
 
     wall_time = time.perf_counter() - t_start
     python_time = wall_time
@@ -38918,23 +38986,26 @@ def _solve_continuous(
                 model, int(evaluator.n_variables)
             )
             _facing_token = _FREE_REPAIR_FACING.set(_facing_log)
-            _cert = (
-                None
-                if _refuse_region
-                else _convex_nlp_certificate(
-                    evaluator,
-                    np.asarray(nlp_result.x, dtype=np.float64),
-                    nlp_result.multipliers,
-                    np.asarray(lb, dtype=np.float64),
-                    np.asarray(ub, dtype=np.float64),
-                    np.asarray(_cl_g, dtype=np.float64),
-                    np.asarray(_cu_g, dtype=np.float64),
-                    nlp_result.objective,
-                    gap_tolerance=gap_tolerance,
-                    implied_box=_fbbt_implied_box(model, int(evaluator.n_variables)),
-                    convexity_box=_cvx_box,
+            if _lagrangian_cert is not None:
+                _cert = _lagrangian_cert
+            else:
+                _cert = (
+                    None
+                    if _refuse_region
+                    else _convex_nlp_certificate(
+                        evaluator,
+                        np.asarray(nlp_result.x, dtype=np.float64),
+                        nlp_result.multipliers,
+                        np.asarray(lb, dtype=np.float64),
+                        np.asarray(ub, dtype=np.float64),
+                        np.asarray(_cl_g, dtype=np.float64),
+                        np.asarray(_cu_g, dtype=np.float64),
+                        nlp_result.objective,
+                        gap_tolerance=gap_tolerance,
+                        implied_box=_fbbt_implied_box(model, int(evaluator.n_variables)),
+                        convexity_box=_cvx_box,
+                    )
                 )
-            )
         except _CertificateShapeError:
             raise  # a defect in the certificate's inputs, not an uncertifiable point
         except Exception as _cert_exc:  # pragma: no cover - defensive
@@ -39259,7 +39330,7 @@ def _solve_continuous(
     _c_bound_source: Optional[str] = None
     if certify_convex and status == "optimal" and _c_bound is not None:
         _c_bound_valid = True
-        _c_bound_source = "convex_proof"
+        _c_bound_source = "convex_proof" if lagrangian is None else "lagrangian_dual"
 
     return SolveResult(
         status=status,

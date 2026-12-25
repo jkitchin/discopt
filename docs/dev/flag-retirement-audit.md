@@ -178,7 +178,9 @@ in the audit.
 
 **Terminology (PR #2196 review).** A "dual loss" (`d2_flag_panel.py`) is an instance neither arm certified whose ON median final gap at the time limit is worse than OFF's by more than OFF's own run-to-run spread: a performance measure. Bound validity is bar 1 (no bound past the oracle), checked separately.
 
-<!-- live-solver-math-gates: 91 -->
+<!-- live-solver-math-gates: 92 -->
+
+_91 -> 92 (2026-12-25): `DISCOPT_LAGRANGIAN_CONVEX` added default OFF; its panel ran and graduation awaits the owner's sign-off (its row, at the end)._
 
 _90 -> 90 (2026-12-25, #2892): `DISCOPT_PRESOLVE_APPLY` went from `auto` to ON for every model it can shrink by 10% (its row). `DISCOPT_KERNEL_POWER_ROWS`, `DISCOPT_OPEN_FACTOR_BOUNDS`, `DISCOPT_OA_SEPARABLE_ROWS`, `DISCOPT_HEUR_FIRST_DIVE_ENDS`, `DISCOPT_HEUR_FIRST_ROUTE_SKIP`, `DISCOPT_KERNEL_HELD_SEED` and `DISCOPT_KERNEL_SUBLEVEL_KEEP` were added and graduated default ON on their section 5 panels, so none counted (their rows, after `DISCOPT_KERNEL_PLUNGE`)._
 
@@ -2103,3 +2105,9 @@ both arms at 30 s), orth_d3m6_pl and orth_d4m6_pl about 10 % looser.
 | `DISCOPT_KERNEL_DROP_TINY_COEFFS` (Rust `bnb/spatial_kernel.rs` `drop_tiny_coeffs_enabled`, `drop_tiny_coeffs`; counter `NodeLpTinyCoeffsDropped`) | A nonzero node-LP coefficient under 1e-7 whose term varies by at most 1e-13 over the node box moves to the right-hand side at its least value (HiGHS drops entries under `small_matrix_value`; this form cannot cut a point). | 460 models screened, 80 affected; those ON vs OFF at 20 s: certified 49 vs 49, 0 violations in 196 checks, time ratio 0.983. Node-LP time 7.0 -> 2.1 s on waterno2_03 and 5.1 -> 1.2 s on csched2a at fixed nodes. `performance-plan.md` §237. | **GRADUATED 2026-12-24** default ON in the PR that adds it; `=0` opts out. |
 | `DISCOPT_KERNEL_LP_FALLBACK_BUDGET` (Rust `bnb/spatial_kernel.rs` `kernel_node_fallback_factor`, `solve_node_lp`; counter `NodeLpFallbackBudgetHit`) | Below the root, the primal fallback of a node LP the dual routes left undecided stops at 10 times their LU work. The node then keeps its parent's bound and is branched. | 104 models (affected ones and the issue's 34) against the previous build at 20 s: no certificate lost, 0 violations in 231 checks, time ratio 1.009. kan_peaks at 160 nodes: node-LP time 40.9 -> 15.6 s. `performance-plan.md` §237. | **GRADUATED 2026-12-24** default ON in the PR that adds it; `=0` opts out. |
 | `DISCOPT_CONVEX_KERNEL_INHERIT` (`solvers/_convex_kernel.py` `inherit_enabled`; Rust `ConvexTreeConfig::inherit`) | A convex-kernel node starts from its parent's binding rows and basis, stops refining below the root when its bound stalls, separates cuts at the root only, and goes deeper first among equal bounds. | The 20 models (of 538) whose tree the kernel runs, full solves at 30 s: certified 17 vs 14, none lost, every point verified, no bound past its reference. `performance-plan.md` §238. | **GRADUATED 2026-12-24** default ON in the PR that adds it; `=0` opts out. |
+
+### Row added 2026-12-25 (Lagrangian convexity certificate)
+
+| flag | what | evidence | state |
+|---|---|---|---|
+| `DISCOPT_LAGRANGIAN_CONVEX` (`_lagrangian_certificate.py` `lagrangian_convex_enabled`, `solve_by_lagrangian`; `_relax/convexity/lagrangian.py`; hooked in `solver.solve_model` before the spatial search) | On a pure continuous model not proved convex: one local NLP, then a global bound from its Lagrangian when that is proved convex at the NLP's multipliers, row by row or for the quadratics together. Idea from Zhang 2026 (`Zhang2026Agentic`), no code taken. Bound-changing. Tests `test_lagrangian_convex_certificate.py`. | `performance-plan.md` section 239. 105 models at 30 s: certified 71 -> 78 (3 `powerflow`, 4 `torsion`), none lost, 0 of 202 bounds past the reference, geomean wall 0.88 where both certify. Known cost: `powerflow0039r` ends at 11.6% against 4.8 to 7.0%. | **Default OFF, panel ran and passed on the models it can change; graduation awaits the owner's sign-off** on the `powerflow0039r` cost and a gain limited to two families. |
