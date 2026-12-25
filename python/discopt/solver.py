@@ -26673,7 +26673,9 @@ def solve_model(
                 _ROLE1_DEADLINE.reset(_token)
 
         _has_norm = _model_contains_norm(model)
-        if _has_norm and _convex_norm_slices_enabled():
+        # The slices are wall-clock, so ``deterministic`` keeps the order without them.
+        _slices = _has_norm and _convex_norm_slices_enabled() and not _tuning().deterministic
+        if _slices:
             # #2893: at a kink of a norm the NLP can iterate to the end of its budget. It
             # gets a slice, then the tangent planes do, and only a model neither closed
             # goes back to the NLP with all the time left. Both slices saturate (#1153).
@@ -26716,7 +26718,7 @@ def solve_model(
         )
         if polished is not None:
             return polished
-        if _has_norm and not _convex_norm_slices_enabled():
+        if _has_norm and not _slices:
             by_tangents = _convex_tangent_resolve(
                 model, result, time_limit, t_start, gap_tolerance, abs_gap_tolerance
             )
@@ -37836,9 +37838,11 @@ _CONVEX_NORM_TANGENT_SLICE = 0.5
 def _convex_norm_slices_enabled() -> bool:
     """``DISCOPT_CONVEX_NORM_SLICES`` (default ON, ``=0`` opts out; #2893): a convex model
     with a norm gives the NLP and the tangent planes a slice each, and the tangent planes
-    work in the box of the points no worse than a known one. ``=0`` is the order before:
-    the NLP with the whole budget, then the tangent planes in the declared box. The bound
-    is proved the same way in both. Measurement: performance-plan.md section 231, W5."""
+    work in the box of the points no worse than a known one. ``=0`` is the path before: the
+    NLP with the whole budget, then
+    :mod:`discopt.solvers.convex_cutting_plane_legacy` in the declared box.
+    ``deterministic=True`` keeps that order too (a slice is a wall-clock limit), with the
+    new tangent-plane solve. Measurement: performance-plan.md section 231, W5."""
     return _env_flag("DISCOPT_CONVEX_NORM_SLICES", default=True)
 
 
@@ -37861,13 +37865,11 @@ def _convex_tangent_resolve(
     distance model such as ``emfl050_3_3``, and loses nothing: a point outside it is
     worse than the incumbent, and the bound published is never above the incumbent.
 
-    The slices of :data:`_CONVEX_NORM_NLP_SLICE` are wall-clock limits, under
-    ``deterministic=True`` too: which of the two solves closes a model can then depend on
-    the machine's speed, but each proves its own bound.
+    ``DISCOPT_CONVEX_NORM_SLICES=0`` runs the solve as it was, without that box.
     """
     from discopt._early_primal import current_seed
     from discopt.modeling.core import ObjectiveSense
-    from discopt.solvers.convex_cutting_plane import feasible_value, solve_convex_by_tangents
+    from discopt.solvers import convex_cutting_plane, convex_cutting_plane_legacy
     from discopt.warm_start import primal_point_from_result
 
     objective_spec = model._objective
@@ -37887,7 +37889,8 @@ def _convex_tangent_resolve(
     starts = [np.zeros(n)]
     if result.x is not None:
         starts.insert(0, primal_point_from_result(model, result))
-    seed = current_seed()
+    rewritten = _convex_norm_slices_enabled()
+    seed = current_seed() if rewritten else None
     if (
         seed is not None
         and np.asarray(seed.x).size == n
@@ -37897,8 +37900,8 @@ def _convex_tangent_resolve(
     # The point may miss a row by ``_FEAS_TOL``, so its value may be below the optimum.
     # The solve therefore never returns a bound above it.
     cutoff = None
-    if _convex_norm_slices_enabled():
-        cutoff = feasible_value(evaluator, starts, lb, ub, cl, cu)
+    if rewritten:
+        cutoff = convex_cutting_plane.feasible_value(evaluator, starts, lb, ub, cl, cu)
     incumbent = cutoff
     if cutoff is not None and objective_spec.sense == ObjectiveSense.MAXIMIZE:
         incumbent = -cutoff
@@ -37908,18 +37911,19 @@ def _convex_tangent_resolve(
         if np.any(lb > ub):
             return None
     abs_tol = _DEFAULT_ABS_GAP_TOL if abs_gap_tol is None else float(abs_gap_tol)
-    out = solve_convex_by_tangents(
-        evaluator,
-        lb,
-        ub,
-        cl,
-        cu,
-        starts,
-        lambda obj, bound: _gap_values_converged(obj, bound, gap_tolerance, abs_tol),
-        t_start + time_limit,
-        in_region=(lambda _p: True) if region is None else region.contains,
-        cutoff=math.inf if cutoff is None else cutoff,
-    )
+
+    def closed(obj: float, bound: float) -> bool:
+        return _gap_values_converged(obj, bound, gap_tolerance, abs_tol)
+
+    in_region = (lambda _p: True) if region is None else region.contains
+    args = (evaluator, lb, ub, cl, cu, starts, closed, t_start + time_limit, in_region)
+    out: Any
+    if rewritten:
+        out = convex_cutting_plane.solve_convex_by_tangents(
+            *args, cutoff=math.inf if cutoff is None else cutoff
+        )
+    else:
+        out = convex_cutting_plane_legacy.solve_convex_by_tangents(*args)
     if out is None:
         return None
     logger.info("Convex model with a norm solved by tangent planes: %d LPs", out.iterations)

@@ -2318,6 +2318,8 @@ def _classify_model_inner(
 ) -> tuple[bool, list[bool]]:
     import time as _time
 
+    from .certificate import _convex_charge_rel_enabled
+
     started_late = deadline is not None and _time.perf_counter() > deadline
     cache: dict = {}
     # The region a verdict rests on is recorded afresh by each model-level
@@ -2347,6 +2349,7 @@ def _classify_model_inner(
         and use_certificate
         and not started_late
         and all(isinstance(c, Constraint) for c in model._constraints)
+        and _convex_charge_rel_enabled()
     ):
         from discopt._relax.problem_classifier import ProblemClass, classify_problem
 

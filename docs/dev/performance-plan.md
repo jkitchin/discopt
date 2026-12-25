@@ -29941,7 +29941,10 @@ trusted (`discopt_benchmarks/scripts/issue2893_emfl_exact_optimum.py`: a dual ve
   leaves `t` up to 1.0e-5 below the norm, and is worth 32.6381931 with `t` at the norm.
 
 `t**2 >= |v|**2` violated by 1e-8 lets `t` be 1e-4 short where `v` is 0, and the shortfalls add up over the cones. So no feasible point is as good as
-any of the four values, and every bound discopt certified (at most 18.913632446 on `emfl050_5_5`) is below the optimum. `DISCOPT_CONVEX_NORM_SLICES=0` restores the earlier order and the declared box. The box is cut with the value of a point
+any of the four values, and every bound discopt certified (at most 18.913632446 on `emfl050_5_5`) is below the optimum. `DISCOPT_CONVEX_NORM_SLICES=0` restores the earlier order,
+box and tangent solve. A review found that the new solve had also loosened the refusal of a bound above a feasible point from 1e-9 to 1e-7 relative: a model
+wrongly judged convex could have been certified inside that band. It is 1e-9 again. A point on a segment is now no less
+feasible than its inner end, since one that misses a row by 1e-8 can be better than the optimum and would be refused. All four `emfl*` models still certify at 30 s. The box is cut with the value of a point
 that may miss a row by 1e-8, so the bound returned is also capped at that value.
 
 **W6, quotients with a constant numerator (`DISCOPT_RECIPROCAL_ATOMS`, `DISCOPT_KERNEL_UNI_REVERSE`).** Added after the

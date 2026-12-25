@@ -1482,23 +1482,29 @@ _ABSOLUTE_ARG_CALLS = frozenset(
 )
 
 
+def _zero_one_flag(name: str) -> bool:
+    """``name`` read at call time: on unless ``0``; anything but ``0`` or ``1`` is refused."""
+    import os
+
+    raw = os.environ.get(name, "1").strip()
+    if raw not in ("0", "1"):
+        raise ValueError(f"{name}={raw!r} is not recognized (0|1)")
+    return raw == "1"
+
+
 def _reciprocal_atoms_enabled() -> bool:
     """``DISCOPT_RECIPROCAL_ATOMS`` (#2893): keep a constant-numerator quotient as a
     reciprocal power (or a ``tanh``) instead of clearing it. See :func:`_reciprocal_atoms`.
     Default ON since its panel (performance-plan section 231); ``=0`` opts out. Read at
     call time."""
-    import os
-
-    return os.environ.get("DISCOPT_RECIPROCAL_ATOMS", "1") != "0"
+    return _zero_one_flag("DISCOPT_RECIPROCAL_ATOMS")
 
 
 def _collect_logs_enabled() -> bool:
     """``DISCOPT_COLLECT_LOG_TERMS`` (#2893): split ``x*log(a/b)`` and add up the
     multipliers of each log argument (:mod:`discopt._relax.log_collection`). Default ON
     since its panel (performance-plan section 231); ``=0`` opts out. Read at call time."""
-    import os
-
-    return os.environ.get("DISCOPT_COLLECT_LOG_TERMS", "1") != "0"
+    return _zero_one_flag("DISCOPT_COLLECT_LOG_TERMS")
 
 
 def _collect_objective_logs(

@@ -114,6 +114,17 @@ def _convex_charge_enabled() -> bool:
     )
 
 
+def _convex_charge_rel_enabled() -> bool:
+    """``DISCOPT_CONVEX_CHARGE_REL`` (default ON, ``=0`` opts out; #2893): size the charge
+    against the looser of the two gap tolerances and over the box the linear rows imply, ask
+    the engine for the room it takes, and settle a QP by its objective alone. ``=0`` is
+    #1682 as it was: the absolute tolerance, the declared box and the full walk."""
+    raw = os.environ.get("DISCOPT_CONVEX_CHARGE_REL", "1").strip()
+    if raw not in ("0", "1"):
+        raise ValueError(f"DISCOPT_CONVEX_CHARGE_REL={raw!r} is not recognized (0|1)")
+    return raw == "1"
+
+
 #: A charge is accepted only when it is at most this fraction of the gap the solve's
 #: tolerances allow (:meth:`ConvexityChargeScope.limit`), so subtracting it from the
 #: published bound leaves the certificate room to close (#1682). The published pair
@@ -163,7 +174,7 @@ class ConvexityChargeScope:
         if self.abs_gap_tol is None:
             return 0.0
         allowed = self.abs_gap_tol
-        if self.rel_gap_tol is not None:
+        if self.rel_gap_tol is not None and _convex_charge_rel_enabled():
             from discopt._early_primal import current_seed
 
             size = max(float(objective_floor), 0.0)
@@ -228,7 +239,7 @@ def charged_gap_tolerance(gap_tolerance: float) -> float:
     when no charge was accepted, or only one the absolute tolerance already covers.
     """
     scope = _CHARGE_SCOPE.get()
-    if scope is None or scope.abs_gap_tol is None:
+    if scope is None or scope.abs_gap_tol is None or not _convex_charge_rel_enabled():
         return gap_tolerance
     if scope.total <= CONVEX_CHARGE_ABS_TOL_FRACTION * scope.abs_gap_tol:
         return gap_tolerance
@@ -592,7 +603,7 @@ def certify_quadratic_objective_convex(model: Model, *, deadline: Optional[float
     limit = scope.limit()
     charge = quadratic_objective_charge(hessian, qd.x_l, qd.x_u)
     if charge is None or charge > limit:
-        if not _charge_can_be_small(hessian):
+        if not _convex_charge_rel_enabled() or not _charge_can_be_small(hessian):
             return False
         # The floor uses the early point's value, and that point is found under a clock:
         # on a borderline model the verdict can differ between runs, under

@@ -7,6 +7,8 @@ W5: a convex model with a norm whose single NLP iterates at a kink ended without
 
 from __future__ import annotations
 
+import time
+
 import discopt.modeling as dm
 import numpy as np
 import pytest
@@ -21,6 +23,7 @@ from discopt._relax.convexity.certificate import (
     convexity_charge_scope,
     set_charge_scope_abs_gap_tol,
 )
+from discopt.modeling.core import SolveResult
 from discopt.solvers.convex_cutting_plane import combined_bound, solve_convex_by_tangents
 
 # --- W4 -------------------------------------------------------------------------------
@@ -67,6 +70,15 @@ def test_charge_is_measured_against_the_relative_tolerance(monkeypatch):
     with convexity_charge_scope(), seed_scope(_seed(1e-6)):
         set_charge_scope_abs_gap_tol(1e-9, 1e-4)
         assert certify_quadratic_objective_convex(m) is False
+        assert charged_gap_tolerance(1e-4) == 1e-4
+
+
+def test_charge_opt_out_measures_against_the_absolute_tolerance(monkeypatch):
+    monkeypatch.setenv("DISCOPT_CONVEX_CHARGE_REL", "0")
+    with convexity_charge_scope() as scope, seed_scope(_seed(1e4)):
+        set_charge_scope_abs_gap_tol(1e-9, 1e-4)
+        assert scope.limit(1e6) == pytest.approx(1e-10)
+        scope.record(Model("m"), 1.0)
         assert charged_gap_tolerance(1e-4) == 1e-4
 
 
@@ -311,6 +323,85 @@ def test_norm_slices_opt_out_gives_the_nlp_the_whole_budget(monkeypatch):
     m.solve(time_limit=5)
     assert seen and seen[0] > 4.0
     assert boxes and all(b is None for b in boxes)
+
+
+class _Misjudged:
+    """``x`` less a hair of curvature and a deep dip that no tangent is taken in: not
+    convex, and its tangents pass the point -1 by ``bend``."""
+
+    n_variables = n_constraints = 1
+
+    def __init__(self, bend):
+        self.bend = bend
+
+    def evaluate_objective(self, x):
+        v, dip = float(x[0]), 0.0
+        if 0.3 < v < 0.7:
+            dip = 5.0 * np.exp(25.0 - 1.0 / ((v - 0.3) * (0.7 - v)))
+        return v - self.bend * v * v - dip
+
+    def evaluate_gradient(self, x):
+        assert not 0.3 < x[0] < 0.7
+        return np.array([1.0 - 2.0 * self.bend * x[0]])
+
+    def evaluate_constraints(self, x):
+        return np.array([x[0]])
+
+    def evaluate_jacobian(self, x):
+        return np.ones((1, 1))
+
+
+@pytest.mark.parametrize(
+    "bend, miss, refused", [(4e-8, 0.0, True), (4e-8, 9e-9, True), (0.0, 0.0, False)]
+)
+def test_a_bound_past_a_feasible_point_is_refused_however_narrowly(bend, miss, refused):
+    """The point -1 misses the row by ``miss``, which still counts as feasible. A bound
+    2e-8 (relative) above it once certified it; the optimum is near -4.5."""
+    model = _Misjudged(bend)
+    assert model.evaluate_objective(np.array([0.5])) < -4.0
+    out = solve_convex_by_tangents(
+        model,
+        np.array([-1.0]),
+        np.array([1.0]),
+        np.array([-1.0 + miss]),
+        np.array([1e20]),
+        [np.array([0.0]), np.array([-1.0])],
+        lambda f, b: f - b <= 1e-6,
+        deadline=1e18,
+    )
+    # ``bend = 0`` keeps the test honest: nothing contradicts the premise there.
+    assert (out is None) == refused
+
+
+@pytest.mark.parametrize("switch", ["0", "1"])
+def test_norm_slices_opt_out_runs_the_solve_as_it_was(monkeypatch, switch):
+    from discopt import solver as sv
+    from discopt.solvers import convex_cutting_plane, convex_cutting_plane_legacy
+
+    ran = []
+    for mod in (convex_cutting_plane, convex_cutting_plane_legacy):
+        monkeypatch.setattr(
+            mod, "solve_convex_by_tangents", lambda *a, _m=mod, **k: ran.append(_m) and None
+        )
+    monkeypatch.setenv("DISCOPT_CONVEX_NORM_SLICES", switch)
+    m = _median_model([(1.0, 2.0), (4.0, 6.0)], [10.0, 1.0])
+    start = SolveResult(status="iteration_limit")
+    assert sv._convex_tangent_resolve(m, start, 5.0, time.perf_counter(), 1e-4, 1e-6) is None
+    assert ran == [convex_cutting_plane if switch == "1" else convex_cutting_plane_legacy]
+
+
+def test_deterministic_takes_no_wall_clock_slice(monkeypatch):
+    from discopt import solver as sv
+
+    m = _median_model([(1.0, 2.0), (4.0, 6.0)], [10.0, 1.0])
+    real, seen = sv._solve_continuous, []
+    monkeypatch.setattr(
+        sv,
+        "_solve_continuous",
+        lambda mdl, lim, *a, **k: seen.append(lim) or real(mdl, lim, *a, **k),
+    )
+    m.solve(time_limit=5, deterministic=True)
+    assert seen and seen[0] > 4.0
 
 
 def test_incumbent_cutoff_box_keeps_the_points_at_least_as_good():

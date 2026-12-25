@@ -32,7 +32,8 @@ _OPEN = 1e19  # discopt's open-bound threshold
 _LP_INF = 1e20  # the Rust LP layer's infinity
 _MAX_ITERS = 300
 _MAX_COLUMNS = 10_000
-_FEAS_TOL = 1e-8  # a point this close to every row counts as feasible
+_FEAS_TOL = 1e-8  # a start this close to every row counts as feasible
+_ROUND_TOL = 1e-12  # an equality row met but for its own rounding
 _CUT_TOL = 1e-9  # a row violated by more than this gets a tangent
 _EPS = float(np.finfo(np.float64).eps)
 
@@ -344,13 +345,16 @@ def solve_convex_by_tangents(
             (below > _CUT_TOL) & curved,
             not f - t <= _CUT_TOL * (1.0 + abs(t)),
         )
-        if violation(y) <= _FEAS_TOL:
+        if violation(y) <= _CUT_TOL:
             offer(y)
         elif inner is not None:
+            # No less feasible than ``inner``, but for rounding: a point that misses a row
+            # by more can be better than the optimum, which the check below would refuse.
+            tol = max(violation(inner), _ROUND_TOL)
             a, b = 0.0, 1.0  # ``inner + a (y - inner)`` feasible, ``b`` not
             for _ in range(60):
                 mid = 0.5 * (a + b)
-                if violation(inner + mid * (y - inner)) <= _FEAS_TOL:
+                if violation(inner + mid * (y - inner)) <= tol:
                     a = mid
                 else:
                     b = mid
@@ -358,13 +362,13 @@ def solve_convex_by_tangents(
             offer(p)
             # The rows that end the segment: those worst just past it.
             above, below = excess(inner + min(1.0, b + 1e-6) * (y - inner))
-            moved = (
-                linearize(p, (above > _FEAS_TOL) & curved, (below > _FEAS_TOL) & curved, True)
-                or moved
-            )
+            moved = linearize(p, (above > tol) & curved, (below > tol) & curved, True) or moved
         if best_x is not None:
-            if bound > best_f + 10.0 * _FEAS_TOL * (1.0 + abs(best_f)):
-                return None  # a bound above a feasible point: the convexity premise failed
+            # A bound above a feasible point: the convexity premise failed. The point may
+            # miss a row by ``_FEAS_TOL`` and be better than the optimum for that reason,
+            # but the two are not told apart here, so both are refused.
+            if bound > best_f + 1e-9 * (1.0 + abs(best_f)):
+                return None
             proved = min(bound, best_f, cutoff)
             if closed(best_f, proved):
                 return CuttingPlaneResult(best_x, best_f, proved, it)
