@@ -1,6 +1,8 @@
 //! Exact rewrites of a nonconvex model into terms with better estimators (#2610).
 //!
 //! - `(a + b e^u) / (c + c e^u)`, which is `a/c + (b - a)/c sigmoid(u)`.
+//! - `(a t + b) / (c t + d)`, which is `a/c + (b - a d/c) / (c t + d)`: convex or concave on
+//!   either side of its pole. `t` may be any affine expression.
 //! - A product of two different affine expressions, written out and added up with the
 //!   others, so that a product of two variables is there once (`ex5_2_5`).
 //! - `affine * log(affine)` terms, added up by the argument `t` of the logarithm, with
@@ -11,7 +13,8 @@
 //! - A second-order cone in squared form, `q(x) <= k t^2` or `q(x) <= k y z` with `t`, `y`
 //!   and `z` nonnegative, as a norm: `sqrt(q) <= sqrt(k) t` or, for the second (Lobo et al.
 //!   1998), `sqrt(4 q / k + (y - z)^2) <= y + z`. The set is the same and the function is
-//!   convex.
+//!   convex. Other quadratic rows with one negative eigenvalue ([`crate::cones`]) only
+//!   where that makes the whole model convex: the spatial search does better without.
 //!
 //! The arithmetic is exact but for two things in the terms with logarithms: `log k` of a
 //! number is a floating-point value, and what decimal data leave where they should cancel
@@ -23,6 +26,7 @@
 //! as a caller's own decimal data are rounded, and the bound does not account for it.
 //! The points found are judged on the model as it was given.
 
+use crate::cones::{self, Known};
 use crate::logic::{implied_bounds, Lowered};
 use crate::poly::{exact, Monomial, Poly};
 use discopt_core::bnb::point_check::operands;
@@ -45,13 +49,13 @@ type Q = BigRational;
 
 /// `constant + sum coefficient * column`
 #[derive(Clone, Debug, Default, PartialEq)]
-struct Affine {
-    terms: BTreeMap<usize, Q>,
-    constant: Q,
+pub(crate) struct Affine {
+    pub(crate) terms: BTreeMap<usize, Q>,
+    pub(crate) constant: Q,
 }
 
 impl Affine {
-    fn new(constant: Q) -> Self {
+    pub(crate) fn new(constant: Q) -> Self {
         Affine {
             terms: BTreeMap::new(),
             constant,
@@ -125,11 +129,20 @@ pub(crate) struct Rewritten {
 impl Rewritten {
     /// `None` when nothing changes.
     pub(crate) fn of(model: &ModelRepr, deadline: Option<Instant>) -> Option<Rewritten> {
+        Self::written(model, deadline, false)
+    }
+
+    /// With every row that is a cone as a norm. `None` when [`Self::of`] has them all.
+    pub(crate) fn with_cones(model: &ModelRepr, deadline: Option<Instant>) -> Option<Rewritten> {
+        Self::written(model, deadline, true)
+    }
+
+    fn written(model: &ModelRepr, deadline: Option<Instant>, all: bool) -> Option<Rewritten> {
         if model.variables.iter().any(|v| v.size != 1) {
             return None;
         }
         let mut out = model.clone();
-        let mut changed = logistic(&mut out);
+        let mut changed = quotients(&mut out);
         let bounds = implied_bounds(&out, deadline);
         let roots: Vec<ExprId> = std::iter::once(out.objective)
             .chain(out.constraints.iter().map(|c| c.body))
@@ -169,6 +182,12 @@ impl Rewritten {
                 (row.body, row.sense, row.rhs) = (body, ConstraintSense::Le, 0.0);
                 changed = true;
             }
+        }
+        if all {
+            if !general_cones(&mut out, &bounds, &off) {
+                return None;
+            }
+            changed = true;
         }
         let carrier = one_sided(&mut out);
         for (k, root) in given {
@@ -224,18 +243,11 @@ impl Rewritten {
     }
 }
 
-/// Write the logistic quotients of `model` as sigmoids, wherever they are.
-fn logistic(model: &mut ModelRepr) -> bool {
+/// Write the quotients of `model` in the forms of the module's text, wherever they are.
+fn quotients(model: &mut ModelRepr) -> bool {
     let n = model.arena.len();
-    let has = |f: fn(&ExprNode) -> bool| (0..n).any(|k| f(model.arena.get(ExprId(k))));
-    let exp = |e: &ExprNode| {
-        let ExprNode::FunctionCall { func, .. } = e else {
-            return false;
-        };
-        *func == MathFunc::Exp
-    };
     let div = |e: &ExprNode| matches!(e, ExprNode::BinaryOp { op: BinOp::Div, .. });
-    if !has(exp) || !has(div) {
+    if !(0..n).any(|k| div(model.arena.get(ExprId(k)))) {
         return false;
     }
     let mut arena = ExprArena::new();
@@ -243,25 +255,31 @@ fn logistic(model: &mut ModelRepr) -> bool {
     let mut changed = false;
     for k in 0..n {
         let node = model.arena.get(ExprId(k)).clone();
-        let new = match &node {
-            ExprNode::BinaryOp {
-                op: BinOp::Div,
-                left,
-                right,
-            } => as_logistic(&model.arena, *left, *right),
-            _ => None,
-        };
-        let id = if let Some((constant, factor, u)) = new {
-            changed = true;
-            let args = vec![at[u.0]];
-            let func = MathFunc::Sigmoid;
-            let s = arena.add(ExprNode::FunctionCall { func, args });
-            let s = scaled(&mut arena, factor, s);
-            plus(&mut arena, vec![s], constant)
-        } else {
-            arena.add(moved(node, &at))
-        };
-        at.push(id);
+        let mut new = None;
+        if let ExprNode::BinaryOp {
+            op: BinOp::Div,
+            left,
+            right,
+        } = &node
+        {
+            if let Some((constant, factor, u)) = as_logistic(&model.arena, *left, *right) {
+                let args = vec![at[u.0]];
+                let func = MathFunc::Sigmoid;
+                let s = arena.add(ExprNode::FunctionCall { func, args });
+                new = Some((constant, scaled(&mut arena, factor, s)));
+            } else if let Some((constant, rest)) = as_reciprocal(&model.arena, *left, *right) {
+                let left = arena.add(ExprNode::Constant(rest));
+                let (op, right) = (BinOp::Div, at[right.0]);
+                new = Some((constant, arena.add(ExprNode::BinaryOp { op, left, right })));
+            }
+        }
+        at.push(match new {
+            Some((constant, term)) => {
+                changed = true;
+                plus(&mut arena, vec![term], constant)
+            }
+            None => arena.add(moved(node, &at)),
+        });
     }
     if changed {
         model.objective = at[model.objective.0];
@@ -377,6 +395,36 @@ fn as_logistic(arena: &ExprArena, left: ExprId, right: ExprId) -> Option<(f64, f
     Some((written(&p)?, written(&q)?, u?))
 }
 
+/// `left / right` as `(p, r)` for `p + r / right`, where both are affine and the variable
+/// parts are multiples of each other.
+fn as_reciprocal(arena: &ExprArena, left: ExprId, right: ExprId) -> Option<(f64, f64)> {
+    let affine = |root: ExprId| {
+        let mut out = Affine::default();
+        for (s, id) in summands(arena, root) {
+            let mut one = Affine::default();
+            match arena.get(id) {
+                ExprNode::Constant(v) => one.constant = exact(*v)?,
+                ExprNode::Variable { index, size: 1, .. } => {
+                    one.terms.insert(*index, Q::one());
+                }
+                _ => return None,
+            }
+            out.add(&one, &s);
+        }
+        Some(out)
+    };
+    let (n, d) = (affine(left)?, affine(right)?);
+    let (j, c) = d.terms.iter().next()?;
+    let by = n.terms.get(j)? / c;
+    let mut rest = n;
+    rest.add(&d, &-&by);
+    // A quotient that is a number has a hole where the divisor is 0.
+    if !rest.terms.is_empty() || rest.constant.is_zero() {
+        return None;
+    }
+    Some((written(&by)?, written(&rest.constant)?))
+}
+
 /// `root` as `a + b e^u` for one `u` of the whole quotient.
 fn in_exp(arena: &ExprArena, root: ExprId, u: &mut Option<ExprId>) -> Option<(Q, Q)> {
     let mut sum = (Q::zero(), Q::zero());
@@ -441,7 +489,7 @@ fn same(arena: &ExprArena, a: ExprId, b: ExprId) -> bool {
 }
 
 /// The terms of the sum `root` is, each with an exact factor.
-fn summands(arena: &ExprArena, root: ExprId) -> Vec<(Q, ExprId)> {
+pub(crate) fn summands(arena: &ExprArena, root: ExprId) -> Vec<(Q, ExprId)> {
     let mut out = Vec::new();
     let mut stack = vec![(Q::one(), root)];
     let number = |id: ExprId| match arena.get(id) {
@@ -1051,6 +1099,192 @@ fn cone(model: &mut ModelRepr, k: usize, bounds: &[(f64, f64)]) -> Option<ExprId
             vec![(y, 1.0), (z, 1.0)]
         }
     };
+    norm_row(model, &squares, (bound, 0.0))
+}
+
+/// Write every other row that [`cones::cone`] knows for a cone as a norm. Whether any was.
+///
+/// Where the linear rows do not say which half of the cone holds the points, the rows of
+/// [`lowered_rows`] may, once they are equations.
+fn general_cones(model: &mut ModelRepr, bounds: &[(f64, f64)], off: &[f64]) -> bool {
+    let plain = |j: usize| Poly::line(j, Q::one(), Q::zero());
+    // `p <= 0`, and the rows that are equations or no polynomials.
+    let mut quadratic = Vec::new();
+    let mut linear = Vec::new();
+    let mut others = Vec::new();
+    let mut known = Vec::new();
+    for (k, row) in model.constraints.iter().enumerate() {
+        let equation = row.sense == ConstraintSense::Eq;
+        let is_linear = model.arena.is_linear(row.body);
+        let p = match (Poly::of(model, row.body, &plain), exact(row.rhs)) {
+            (Some(mut p), Some(rhs)) if off[k + 1] == 0.0 && (is_linear || !equation) => {
+                p.add(Vec::new(), -rhs);
+                p
+            }
+            _ => {
+                others.push(row.body);
+                continue;
+            }
+        };
+        let minus = Poly::default().plus(p.clone(), &-Q::one());
+        let up = row.sense == ConstraintSense::Le;
+        if !is_linear {
+            quadratic.push((k, if up { p } else { minus }));
+            continue;
+        }
+        let (Some(p), Some(minus)) = (Affine::of(&p), Affine::of(&minus)) else {
+            others.push(row.body);
+            continue;
+        };
+        match equation {
+            true => known.extend([p, minus]),
+            false => known.push(if up { minus } else { p }),
+        }
+        linear.push((k, equation, known.len() - 1));
+    }
+    if quadratic.is_empty() {
+        return false;
+    }
+    let mut left = quadratic.clone();
+    let mut found = Vec::new();
+    let mut find = |known: &Known, bounds: &[(f64, f64)]| {
+        left.retain(|(k, p)| match cones::cone(p, known, bounds) {
+            Some(c) => {
+                found.push((*k, c));
+                false
+            }
+            None => true,
+        });
+        // A row that is convex as it is does not need this.
+        left.iter().any(|(_, p)| !cones::is_convex(p))
+    };
+    if find(&Known::new(known.clone()), bounds) {
+        let rows = lowered_rows(model, bounds, &quadratic, &linear, &others, &known);
+        if !rows.is_empty() {
+            let mut wider = bounds.to_vec();
+            for &(_, at, j) in &rows {
+                let minus = known[at].times(&-Q::one());
+                known.push(minus);
+                wider[j] = declared(model, j);
+            }
+            find(&Known::new(known), &wider);
+            for (k, ..) in rows {
+                model.constraints[k].sense = ConstraintSense::Eq;
+            }
+        }
+    }
+    let mut any = false;
+    for (k, c) in found {
+        let Some(bound) = line(&c.bound) else {
+            continue;
+        };
+        if let Some(body) = norm_row(model, &c.squares, bound) {
+            let row = &mut model.constraints[k];
+            (row.body, row.sense, row.rhs) = (body, ConstraintSense::Le, 0.0);
+            any = true;
+        }
+    }
+    any
+}
+
+fn declared(model: &ModelRepr, j: usize) -> (f64, f64) {
+    let v = &model.variables[j];
+    (v.lb[0], v.ub[0])
+}
+
+/// The linear inequalities that some best point satisfies as equations, with their places
+/// in `known` and their variable: a continuous variable that costs nothing, that this row alone keeps from
+/// going down, and that the quadratic rows would rather have lower. All of them hold at
+/// once, since none reads the variable of another. A dual reduction (Gamrath et al. 2015)
+/// with quadratic rows that are monotone on the box. The variable may leave its implied
+/// bounds on the way, not its declared ones.
+fn lowered_rows(
+    model: &ModelRepr,
+    bounds: &[(f64, f64)],
+    quadratic: &[(usize, Poly)],
+    linear: &[(usize, bool, usize)],
+    others: &[ExprId],
+    known: &[Affine],
+) -> Vec<(usize, usize, usize)> {
+    let mut out: Vec<(usize, usize, usize)> = Vec::new();
+    let mut lowered: Vec<usize> = Vec::new();
+    let mut of_linear: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (i, (_, _, at)) in linear.iter().enumerate() {
+        for &j in known[*at].terms.keys() {
+            of_linear.entry(j).or_default().push(i);
+        }
+    }
+    let mut of_quadratic: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (i, (_, p)) in quadratic.iter().enumerate() {
+        let read: HashSet<usize> = p.0.keys().flatten().map(|t| t.0).collect();
+        read.into_iter()
+            .for_each(|j| of_quadratic.entry(j).or_default().push(i));
+    }
+    for (&j, rows) in &of_quadratic {
+        let v = &model.variables[j];
+        let (Some([i]), VarType::Continuous) = (of_linear.get(&j).map(Vec::as_slice), v.var_type)
+        else {
+            continue;
+        };
+        let (k, equation, at) = linear[*i];
+        let row = &known[at];
+        let slope = &row.terms[&j];
+        if equation || !slope.is_positive() || out.iter().any(|o| o.0 == k) {
+            continue;
+        }
+        let elsewhere = |l: usize| l != j && lowered.contains(&l);
+        if row.terms.keys().any(|&l| elsewhere(l))
+            || out.iter().any(|o| known[o.1].terms.contains_key(&j))
+            || std::iter::once(&model.objective)
+                .chain(others)
+                .any(|&root| reads(&model.arena, root, j))
+        {
+            continue;
+        }
+        // `slope x + rest = 0` has to leave `x` above its own bound.
+        if v.lb[0] > -INF {
+            let Some(low) = exact(v.lb[0]) else { continue };
+            let mut rest = row.clone();
+            rest.terms.remove(&j);
+            rest.constant += slope * low;
+            if !rest
+                .range(bounds)
+                .is_some_and(|(_, most)| !most.is_positive())
+            {
+                continue;
+            }
+        }
+        let mut own = bounds.to_vec();
+        for &l in lowered.iter().chain([&j]) {
+            own[l] = declared(model, l);
+        }
+        let rises = |p: &Poly| {
+            let mut slope = Affine::default();
+            for (m, c) in &p.0 {
+                match m.as_slice() {
+                    [(a, 1)] if *a == j => slope.constant += c,
+                    [(a, 2)] if *a == j => {
+                        slope.terms.insert(j, c * Q::from_integer(2.into()));
+                    }
+                    [(a, 1), (b, 1)] if *a == j || *b == j => {
+                        slope.terms.insert(a + b - j, c.clone());
+                    }
+                    _ if m.iter().any(|t| t.0 == j) => return false,
+                    _ => {}
+                }
+            }
+            (slope.range(&own)).is_some_and(|(least, _)| !least.is_negative())
+        };
+        if rows.iter().all(|&i| rises(&quadratic[i].1)) {
+            out.push((k, at, j));
+            lowered.push(j);
+        }
+    }
+    out
+}
+
+/// `sqrt(sum weight * line^2) - bound`
+fn norm_row(model: &mut ModelRepr, squares: &[(Q, Affine)], bound: Line) -> Option<ExprId> {
     let squares: Option<Vec<(f64, Line)>> = (squares.iter())
         .map(|(w, a)| Some((written(w)?, line(a)?)))
         .collect();
@@ -1085,7 +1319,7 @@ fn cone(model: &mut ModelRepr, k: usize, bounds: &[(f64, f64)]) -> Option<ExprId
     let args = vec![plus(arena, terms, 0.0)];
     let func = MathFunc::Sqrt;
     let norm = arena.add(ExprNode::FunctionCall { func, args });
-    let bound = affine(arena, &(bound, 0.0));
+    let bound = affine(arena, &bound);
     let bound = scaled(arena, -1.0, bound);
     Some(plus(arena, vec![norm, bound], 0.0))
 }
@@ -1215,8 +1449,8 @@ fn reads(arena: &ExprArena, root: ExprId, t: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Expr, Model, SolveOptions, SolveStatus, Var};
-    use discopt_core::bnb::spatial_solve::check_nesting;
+    use crate::{Expr, Model, PounceLocal, SolveOptions, SolveStatus, Var};
+    use discopt_core::bnb::spatial_solve::{check_nesting, solve_spatial_with};
 
     fn repr(m: &Model) -> ModelRepr {
         crate::kept::Kept::of(m, None).split().0
@@ -1478,6 +1712,159 @@ mod tests {
         let after = agree(&m, &[(-3.0, 3.0); 3]);
         assert_eq!(count(&after, after.objective, MathFunc::Sigmoid), 2);
         assert_eq!(count(&after, after.objective, MathFunc::Exp), 0);
+    }
+
+    #[test]
+    fn a_ratio_of_lines_has_one_pole() {
+        let (mut m, x) = three(0.0, 3.0);
+        let e = (3.0 * x[0] - 2.0 * x[1] + 5.0) / (6.0 * x[0] - 4.0 * x[1] + 20.0)
+            + x[2] / (1.0 + x[2]);
+        m.set_objective(ObjectiveSense::Minimize, e).unwrap();
+        agree(&m, &[(0.0, 3.0); 3]);
+        // Not a multiple, and one that would lose the hole at 0.
+        for e in [(x[0] + x[1]) / (x[0] + 1.0), 2.0 * x[0] / (4.0 * x[0])] {
+            m.set_objective(ObjectiveSense::Minimize, e).unwrap();
+            assert!(Rewritten::of(&repr(&m), None).is_none());
+        }
+    }
+
+    /// Congestion at two servers, `load <= s / (1 + s)` while it is open, as a ratio and
+    /// as its perspective: convex after the rewrite, and the same answer.
+    #[test]
+    fn congestion_is_convex() {
+        let run = |perspective: bool| {
+            let mut m = Model::new();
+            let mut cost = Expr::from(0.0);
+            let mut total = Expr::from(0.0);
+            for k in 0..2 {
+                let y = m.add_var(VarType::Binary, 0.0, 1.0).unwrap();
+                let load = m.add_var(VarType::Continuous, 0.0, 1.0).unwrap();
+                let s = m.add_var(VarType::Continuous, 0.0, 50.0).unwrap();
+                let row = if perspective {
+                    load * s + load * y - s * y
+                } else {
+                    load - s / (1.0 + s)
+                };
+                m.add_constraint(f64::NEG_INFINITY, row, 0.0).unwrap();
+                m.add_constraint(f64::NEG_INFINITY, load - y, 0.0).unwrap();
+                cost = cost + (3.0 + k as f64) * y + s;
+                total = total + load;
+            }
+            m.add_constraint(1.2, total, f64::INFINITY).unwrap();
+            m.set_objective(ObjectiveSense::Minimize, cost).unwrap();
+            crate::solve(&repr(&m), &SolveOptions::default()).unwrap()
+        };
+        // Both open at load 0.6: `7 + 2 * 1.5`.
+        for perspective in [false, true] {
+            let s = run(perspective);
+            assert_eq!(s.status, SolveStatus::Optimal);
+            assert_eq!(s.method, crate::SolveMethod::Convex, "{perspective}");
+            assert!((s.objective.unwrap() - 10.0).abs() < 1e-3, "{s:?}");
+        }
+    }
+
+    /// Delay at a server that must take a fixed flow, in the form of `ndcc*persp`: the
+    /// flow `f >= d` costs nothing, and only as an equation does its row say which
+    /// half of the cone the points are in.
+    #[test]
+    fn a_free_flow_goes_down_to_its_row() {
+        for cost in [0.0, 1e-3] {
+            let mut m = Model::new();
+            let f = m.add_var(VarType::Continuous, 0.0, 100.0).unwrap();
+            let c = m.add_var(VarType::Continuous, 0.0, 9.0).unwrap();
+            let r = m.add_var(VarType::Continuous, 0.0, 9.0).unwrap();
+            let d = m.add_var(VarType::Continuous, 0.0, 1.0).unwrap();
+            // `f <= r (c - f) / c`. At `c = r = d = 0` it holds for every `f`.
+            m.add_constraint(f64::NEG_INFINITY, f * c + f * r - c * r, 0.0)
+                .unwrap();
+            m.add_constraint(0.0, f - d, f64::INFINITY).unwrap();
+            m.add_constraint(0.0, c - d, f64::INFINITY).unwrap();
+            m.set_objective(ObjectiveSense::Minimize, c + r - 5.0 * d + cost * f)
+                .unwrap();
+            let base = repr(&m);
+            let other = Rewritten::with_cones(&base, None);
+            let lowered = other.is_some_and(|o| {
+                let row = &o.model().constraints[1];
+                row.sense == ConstraintSense::Eq
+            });
+            assert_eq!(lowered, cost == 0.0);
+            // `c = r = 2` for a demand of 1.
+            let s = crate::solve(&base, &SolveOptions::default()).unwrap();
+            assert_eq!(s.status, SolveStatus::Optimal);
+            assert!((s.objective.unwrap() - (cost - 1.0)).abs() < 1e-3, "{s:?}");
+        }
+    }
+
+    /// Random delay models with flows, demands and couplings: the convex form gives the
+    /// answer the spatial search gives for the model as it is.
+    #[test]
+    fn cones_keep_the_answer() {
+        let mut state = 5u64;
+        let mut draw = |n: u64| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) % n
+        };
+        let (mut convex, mut lowered, mut infeasible) = (0, 0, 0);
+        for _ in 0..30 {
+            let mut m = Model::new();
+            let d = m.add_var(VarType::Continuous, 0.0, 1.0).unwrap();
+            let y = m.add_var(VarType::Binary, 0.0, 1.0).unwrap();
+            let mut cost = -(2.0 + draw(9) as f64) * d + draw(3) as f64 * y;
+            let mut last: Option<Var> = None;
+            for _ in 0..2 {
+                let f = m.add_var(VarType::Continuous, 0.0, 4.0).unwrap();
+                let c = m.add_var(VarType::Continuous, 0.0, 9.0).unwrap();
+                let r = m.add_var(VarType::Continuous, 0.0, 6.0).unwrap();
+                let mut row = f * c + f * r - c * r;
+                if let (Some(g), true) = (last, draw(6) == 0) {
+                    row = row + (draw(3) as f64 - 1.0) * (g * f);
+                }
+                m.add_constraint(f64::NEG_INFINITY, row, 0.0).unwrap();
+                let some = if draw(6) == 0 { 0.5 } else { 0.0 };
+                let need = 1.0 * d + some * y - (draw(6) / 5) as f64 * 0.2;
+                m.add_constraint(0.0, f - need, f64::INFINITY).unwrap();
+                m.add_constraint(0.0, c - (1 + draw(3)) as f64 * d, f64::INFINITY)
+                    .unwrap();
+                if draw(8) == 0 {
+                    cost = cost + 0.5 * f;
+                }
+                cost = cost + (1 + draw(2)) as f64 * c + (1 + draw(3)) as f64 * r;
+                last = Some(f);
+            }
+            let floor = draw(5) as f64 * 0.4;
+            m.add_constraint(floor, d + 0.5 * y, f64::INFINITY).unwrap();
+            m.set_objective(ObjectiveSense::Minimize, cost).unwrap();
+            let base = repr(&m);
+            let Some(other) = Rewritten::with_cones(&base, None) else {
+                continue;
+            };
+            let mut rows = other.model().constraints.iter();
+            lowered += usize::from(rows.any(|c| c.sense == ConstraintSense::Eq));
+            let opts = SolveOptions {
+                max_nodes: 300,
+                ..SolveOptions::default()
+            };
+            let mut local = PounceLocal::new(&base).unwrap();
+            let there = crate::solve(&base, &opts).unwrap();
+            let here = solve_spatial_with(&base, &opts, Some(&mut local)).unwrap();
+            convex += usize::from(there.method == crate::SolveMethod::Convex);
+            let no = SolveStatus::Infeasible;
+            infeasible += usize::from(there.status == no);
+            assert!(there.status != no || here.objective.is_none());
+            assert!(here.status != no || there.objective.is_none());
+            for (a, b) in [(&there, &here), (&here, &there)] {
+                if let (Some(bound), Some(value)) = (a.bound, b.objective) {
+                    let near = 1e-3 * value.abs().max(1.0);
+                    assert!(bound <= value + near, "{a:?} {b:?}");
+                }
+            }
+        }
+        assert!(
+            convex > 6 && lowered > 5 && infeasible > 0,
+            "{convex} {lowered} {infeasible}"
+        );
     }
 
     /// `min t, t = f(x)`: the relaxed equation gives the same answer, in either sense and

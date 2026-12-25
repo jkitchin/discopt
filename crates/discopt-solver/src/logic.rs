@@ -136,7 +136,7 @@ impl Writer {
     }
 
     /// A binary at `least` or more.
-    fn binary(&mut self, name: String, least: f64) -> usize {
+    pub(crate) fn binary(&mut self, name: String, least: f64) -> usize {
         self.column(&name, VarType::Binary, least, 1.0)
     }
 

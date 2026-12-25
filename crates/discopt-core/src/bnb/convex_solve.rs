@@ -54,6 +54,14 @@ const NLP_MAX: Duration = Duration::from_secs(10);
 /// where it has one.
 const INWARD: [f64; 5] = [1e-6, 1e-4, 1e-2, 0.1, 0.5];
 
+/// Whether [`solve_convex`] takes `model`.
+pub fn is_convex(model: &ModelRepr, deadline: Option<Instant>) -> bool {
+    check_nesting(model).is_ok()
+        && root_box(model, deadline).is_some_and(|(lo, hi)| {
+            matches!(ConvexModel::prove(model, &lo, &hi, deadline), Ok(Some(_)))
+        })
+}
+
 /// Solve `model` if it is proven convex; `Ok(None)` if it is not, or if it is linear.
 ///
 /// The statuses mean what they mean for [`crate::bnb::spatial_solve::solve_spatial_with`];

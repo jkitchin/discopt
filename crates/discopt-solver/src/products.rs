@@ -4,15 +4,22 @@
 //! (Fortet 1960; Glover & Woolsey 1974), and `v = w z` with `z` in `[l, u]` is
 //! `l w <= v <= u w`, `z - u (1 - w) <= v <= z - l (1 - w)` (Glover 1975). Both are exact
 //! where the `xi` are 0 or 1, so a model with no other nonlinear terms is a MILP.
+//!
+//! An integer `x` in `[l, u]` is `l + sum_k 2^k e_k` with 0/1 variables `e_k`. With all
+//! factors of a product but one written so, [`expanded`] makes a MILP of a model whose
+//! products have at most one continuous factor (`_relax/integer_product_reform.py`).
+//! What is no such polynomial may still be a table ([`crate::tables`]).
 
 use crate::boolean::flattened;
 use crate::linear::is_linear;
 use crate::logic::{implied_bounds, Lowered, Writer};
-use crate::poly::{Monomial, Poly};
+use crate::poly::{exact, Monomial, Poly};
+use crate::rewrite::summands;
+use crate::tables::Tables;
 use discopt_core::expr::{ExprId, ModelRepr, VarType};
 use num_rational::BigRational;
 use num_traits::{One, ToPrimitive, Zero};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Instant;
 
 /// Most products written out. A MILP of more is slower than the spatial search.
@@ -20,50 +27,127 @@ const MAX_PRODUCTS: usize = 20_000;
 /// The solver's infinity.
 const INF: f64 = 1e20;
 
-/// `model` as a linear one with more variables, if its nonlinear terms are such products.
+/// Bits of the widest integer that is written with 0/1 variables.
+const MAX_BITS: u32 = 12;
+
+/// `model` as a linear one with more variables, if its nonlinear terms are products with
+/// 0/1 variables.
 pub(crate) fn linearized(model: &ModelRepr, deadline: Option<Instant>) -> Option<Lowered> {
+    written_out(model, deadline, false)
+}
+
+/// The same with integers written with 0/1 variables, and functions as tables, where that
+/// is needed.
+pub(crate) fn expanded(model: &ModelRepr, deadline: Option<Instant>) -> Option<Lowered> {
+    written_out(model, deadline, true)
+}
+
+fn written_out(model: &ModelRepr, deadline: Option<Instant>, integers: bool) -> Option<Lowered> {
     if model.variables.iter().any(|v| v.size != 1) {
         return None;
     }
-    let binary: Vec<bool> = (model.variables.iter())
+    let kind = |j: usize| model.variables[j].var_type;
+    let mut binary: Vec<bool> = (model.variables.iter())
         .map(|v| match v.var_type {
             VarType::Binary => true,
             VarType::Integer => v.lb[0] >= 0.0 && v.ub[0] <= 1.0,
             VarType::Continuous => false,
         })
         .collect();
-    if !binary.contains(&true) {
+    let whole = integers && (0..binary.len()).any(|j| kind(j) == VarType::Integer);
+    if !binary.contains(&true) && !whole {
         return None;
     }
-    let plain = |j: usize| Poly::line(j, BigRational::one(), BigRational::zero());
+    // A fixed variable is a number (for the plain form the MILP engine sees to that).
+    let plain = |j: usize| {
+        let v = &model.variables[j];
+        let fixed = (integers && v.lb[0] == v.ub[0])
+            .then(|| exact(v.lb[0]))
+            .flatten();
+        let line = || Poly::line(j, BigRational::one(), BigRational::zero());
+        fixed.map_or_else(line, Poly::constant)
+    };
     let roots = std::iter::once(model.objective).chain(model.constraints.iter().map(|c| c.body));
+    // Whether a monomial has more than one factor that is not 0/1, and whether that is
+    // more than bits help with.
+    let judge = |p: &Poly| -> (bool, bool) {
+        let count = |m: &Monomial, all: bool| -> u32 {
+            (m.iter().filter(|t| !binary.get(t.0).unwrap_or(&true)))
+                .filter(|t| all || kind(t.0) == VarType::Continuous)
+                .map(|t| t.1)
+                .sum()
+        };
+        let mut many = p.0.keys().filter(|m| nonlinear(m) && count(m, true) > 1);
+        match many.next() {
+            None => (false, false),
+            Some(first) => {
+                let mut all = std::iter::once(first).chain(many);
+                (true, !integers || all.any(|m| count(m, false) > 1))
+            }
+        }
+    };
+    let flat = |p: Poly| flattened(p, &|j| *binary.get(j).unwrap_or(&true));
+    let mut w = Writer::new(model.clone());
+    let mut bounds: Option<Vec<(f64, f64)>> = None;
+    let mut tables: Option<Tables> = None;
     let mut bodies: Vec<Option<Poly>> = Vec::new();
     let mut products = 0;
+    let mut wide = false;
     for root in roots {
         if model.arena.is_linear(root) {
             bodies.push(None);
             continue;
         }
-        let body = flattened(Poly::of(model, root, &plain)?, &|j| binary[j]);
-        for m in body
-            .0
-            .keys()
-            .filter(|m| m.len() > 1 || m.iter().any(|t| t.1 > 1))
-        {
-            let mut others = m.iter().filter(|t| !binary[t.0]);
-            if others.next().is_some_and(|t| t.1 > 1) || others.next().is_some() {
-                return None;
+        let whole = Poly::of(model, root, &plain).map(flat);
+        let body = match whole.filter(|p| !judge(p).1) {
+            Some(p) => p,
+            None => {
+                let mut sum = Poly::default();
+                for (s, id) in summands(&model.arena, root) {
+                    let own = Poly::of(model, id, &plain).map(flat);
+                    let own = match own.filter(|p| !judge(p).1) {
+                        Some(p) => p,
+                        None if !integers => return None,
+                        None => {
+                            let b = bounds.get_or_insert_with(|| implied_bounds(model, deadline));
+                            let new = || Tables::new(model, &binary, b);
+                            let tables = tables.get_or_insert_with(new);
+                            flat(tables.write(&mut w, id, &binary, b)?)
+                        }
+                    };
+                    sum = sum.plus(own, &s);
+                    if sum.0.len() > MAX_PRODUCTS {
+                        return None;
+                    }
+                }
+                sum
             }
-            products += 1;
-        }
+        };
+        wide |= judge(&body).0;
+        products += body.0.keys().filter(|m| nonlinear(m)).count();
         if products > MAX_PRODUCTS {
             return None;
         }
         bodies.push(Some(body));
     }
 
-    let bounds = implied_bounds(model, deadline);
-    let mut w = Writer::new(model.clone());
+    let mut bounds = bounds.unwrap_or_else(|| implied_bounds(model, deadline));
+    // The new columns are all 0/1.
+    binary.resize(w.model.n_vars, true);
+    bounds.resize(w.model.n_vars, (0.0, 1.0));
+    if wide {
+        let bits = with_bits(&mut w, &bodies, &binary, &bounds)?;
+        binary.resize(w.model.n_vars, true);
+        bounds.resize(w.model.n_vars, (0.0, 1.0));
+        products = 0;
+        for body in bodies.iter_mut().flatten() {
+            *body = in_bits(body, &w.model, &bits, &binary, &bounds)?;
+            products += body.0.keys().filter(|m| nonlinear(m)).count();
+            if products > MAX_PRODUCTS {
+                return None;
+            }
+        }
+    }
     let mut made: HashMap<Monomial, usize> = HashMap::new();
     let mut written: Vec<Option<ExprId>> = Vec::with_capacity(bodies.len());
     for body in bodies {
@@ -96,6 +180,95 @@ pub(crate) fn linearized(model: &ModelRepr, deadline: Option<Instant>) -> Option
         c.body = id.unwrap_or(c.body);
     }
     is_linear(&w.model).then(|| Lowered::rewritten(model.clone(), w.model))
+}
+
+fn nonlinear(m: &Monomial) -> bool {
+    m.len() > 1 || m.iter().any(|t| t.1 > 1)
+}
+
+/// The factor of `m` that stays as it is: the continuous one, else the widest integer.
+/// The other integers are written with bits.
+fn kept(m: &Monomial, w: &ModelRepr, binary: &[bool], bounds: &[(f64, f64)]) -> Option<usize> {
+    let width = |j: usize| match w.variables[j].var_type {
+        VarType::Continuous => f64::INFINITY,
+        _ => bounds[j].1 - bounds[j].0,
+    };
+    (m.iter().map(|t| t.0).filter(|&j| !binary[j]))
+        .max_by(|&a, &b| width(a).total_cmp(&width(b)).then(b.cmp(&a)))
+}
+
+/// An integer as `sum + e_0 + 2 e_1 + ...`, by its column.
+type Bits = BTreeMap<usize, Poly>;
+
+/// Write the integers that are multiplied with another variable that is not 0/1.
+fn with_bits(
+    w: &mut Writer,
+    bodies: &[Option<Poly>],
+    binary: &[bool],
+    bounds: &[(f64, f64)],
+) -> Option<Bits> {
+    let mut needed = BTreeSet::new();
+    for m in bodies.iter().flatten().flat_map(|b| b.0.keys()) {
+        let stays = kept(m, &w.model, binary, bounds);
+        let others = m.iter().filter(|t| !binary[t.0]);
+        needed.extend(
+            others
+                .filter(|t| t.1 > 1 || Some(t.0) != stays)
+                .map(|t| t.0),
+        );
+    }
+    let mut bits = Bits::new();
+    for j in needed {
+        let (l, u) = (bounds[j].0.ceil(), bounds[j].1.floor());
+        if !(l.abs() < 1e9 && u - l < f64::from(1u32 << MAX_BITS)) {
+            return None;
+        }
+        let width = (u - l).max(0.0) as u32;
+        let count = u32::BITS - width.leading_zeros();
+        let name = w.model.variables[j].name.clone();
+        let mut value = Poly::constant(exact(l)?);
+        let mut row = vec![(j, 1.0)];
+        for k in 0..count {
+            let e = w.binary(format!("{name}, bit {k}"), 0.0);
+            let size = f64::from(1u32 << k);
+            value.add(vec![(e, 1)], exact(size)?);
+            row.push((e, -size));
+        }
+        w.row(&row, l, l, "bits");
+        bits.insert(j, value);
+    }
+    Some(bits)
+}
+
+/// `body` with at most one variable that is not 0/1 per monomial.
+fn in_bits(
+    body: &Poly,
+    model: &ModelRepr,
+    bits: &Bits,
+    binary: &[bool],
+    bounds: &[(f64, f64)],
+) -> Option<Poly> {
+    let mut out = Poly::default();
+    let mut work = 0;
+    for (m, c) in &body.0 {
+        let stays = kept(m, model, binary, bounds);
+        let mut rest = Monomial::new();
+        let mut term = Poly::constant(BigRational::one());
+        for &(j, power) in m {
+            let own = u32::from(binary[j] || Some(j) == stays);
+            if own > 0 {
+                rest.push((j, own));
+            }
+            for _ in own..(if binary[j] { 1 } else { power }) {
+                // The powers of a bit are the bit.
+                term = flattened(term.times(&bits[&j], &mut work)?, &|j| binary[j]);
+            }
+        }
+        let mut own = Poly::default();
+        own.add(rest, c.clone());
+        out = out.plus(term.times(&own, &mut work)?, &BigRational::one());
+    }
+    Some(flattened(out, &|j| binary[j]))
 }
 
 /// The column of a product, written if it is new.
@@ -241,5 +414,110 @@ mod tests {
             taken += 1;
         }
         assert!(taken > 40, "{taken}");
+    }
+
+    /// Random polynomials in two integers, a 0/1 variable and at most one continuous one
+    /// per term, against every integer point.
+    #[test]
+    fn integers_in_bits_agree_with_every_point() {
+        let mut state = 0x77u64;
+        let mut below = move |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let (mut optimal, mut infeasible) = (0, 0);
+        for case in 0..25 {
+            let mut m = Model::new();
+            let a = m.add_var(VarType::Integer, -2.0, 3.0).unwrap();
+            let b = m.add_var(VarType::Integer, 1.0, 5.0).unwrap();
+            let e = m.add_var(VarType::Binary, 0.0, 1.0).unwrap();
+            let z = m.add_var(VarType::Continuous, -1.0, 2.0).unwrap();
+            // `(coefficient, powers of a, b and e, times z)`
+            let mut some = |count: usize| -> Vec<(f64, [i32; 3], bool)> {
+                (0..count)
+                    .map(|_| {
+                        let p = [below(3) as i32, below(3) as i32, below(2) as i32];
+                        (below(9) as f64 - 4.0, p, below(3) == 0)
+                    })
+                    .collect()
+            };
+            let (goal, row) = (some(4), some(3));
+            let write = |p: &[(f64, [i32; 3], bool)]| -> Expr {
+                (p.iter())
+                    .map(|&(c, p, with)| {
+                        let start = if with { c * z } else { Expr::from(c) };
+                        let factors = [a, b, e].into_iter().zip(p);
+                        factors.fold(start, |t, (x, p)| t * (x + 0.0).pow(f64::from(p)))
+                    })
+                    .sum()
+            };
+            m.set_objective(ObjectiveSense::Minimize, write(&goal))
+                .unwrap();
+            m.add_constraint(f64::NEG_INFINITY, write(&row), -2.0)
+                .unwrap();
+            // At an integer point both are lines in `z`.
+            let mut best = f64::INFINITY;
+            for (i, j, k) in (0i32..60).map(|n| (n % 6 - 2, n / 6 % 5 + 1, n / 30)) {
+                let at = |p: &[(f64, [i32; 3], bool)], z: f64| -> f64 {
+                    (p.iter())
+                        .map(|&(c, p, with)| {
+                            let of = [i, j, k].into_iter().zip(p);
+                            let v: f64 = of.map(|(x, p)| f64::from(x.pow(p as u32))).product();
+                            c * v * if with { z } else { 1.0 }
+                        })
+                        .sum()
+                };
+                let (r0, slope) = (at(&row, 0.0), at(&row, 1.0) - at(&row, 0.0));
+                let mut ends = vec![-1.0, 2.0];
+                if slope != 0.0 {
+                    ends.push(((-2.0 - r0) / slope).clamp(-1.0, 2.0));
+                }
+                for z in ends {
+                    if at(&row, z) <= -2.0 + 1e-9 {
+                        best = best.min(at(&goal, z));
+                    }
+                }
+            }
+            let (repr, _) = crate::kept::Kept::of(&m, None).split();
+            if is_linear(&repr) || linearized(&repr, None).is_some() {
+                continue;
+            }
+            let lowered = expanded(&repr, None).expect("one continuous factor");
+            let opts = SolveOptions::default();
+            let s = crate::linear::solve_linear(lowered.model(), &opts).unwrap();
+            let s = lowered.judge(s.unwrap(), &opts, None);
+            if best == f64::INFINITY {
+                assert_eq!(s.status, SolveStatus::Infeasible, "{case}");
+                infeasible += 1;
+            } else {
+                assert_eq!(s.status, SolveStatus::Optimal, "{case}");
+                let v = s.objective.unwrap();
+                assert!(
+                    (v - best).abs() < 1e-4 * best.abs().max(1.0),
+                    "{case} {v} {best}"
+                );
+                optimal += 1;
+            }
+        }
+        assert!(optimal > 9 && infeasible > 0, "{optimal} {infeasible}");
+    }
+
+    #[test]
+    fn two_continuous_factors_are_no_milp() {
+        let mut m = Model::new();
+        let x = m.add_var(VarType::Integer, 0.0, 9.0).unwrap();
+        let y = m.add_var(VarType::Continuous, 0.0, 9.0).unwrap();
+        let far = m.add_var(VarType::Integer, 0.0, 9000.0).unwrap();
+        for e in [x * y * y, far * far, y * y] {
+            m.set_objective(ObjectiveSense::Minimize, e).unwrap();
+            let (repr, _) = crate::kept::Kept::of(&m, None).split();
+            assert!(expanded(&repr, None).is_none());
+        }
+        // The wide one stays as it is.
+        m.set_objective(ObjectiveSense::Minimize, x * far).unwrap();
+        let (repr, _) = crate::kept::Kept::of(&m, None).split();
+        assert_eq!(expanded(&repr, None).unwrap().model().n_vars, 3 + 4 + 4);
     }
 }
