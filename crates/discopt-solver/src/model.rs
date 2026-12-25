@@ -995,8 +995,10 @@ impl Model {
     /// The search for a nonlinear model runs on one thread whatever `threads` says, and
     /// so does a linear one with a log or an interrupt flag.
     ///
-    /// No search draws random numbers, so the same model is solved the same way every
-    /// time (up to a time limit). A seed gives another order, and with it another path to
+    /// No search draws random numbers, so the same calls on a new model lead to the same
+    /// solve (up to a time limit). Two equal models that were edited and solved on
+    /// different ways to it may take different paths, because an edit after a solve is
+    /// written at the end of what is in memory. A seed gives another order, and with it another path to
     /// the same answer: solve with several to see how much of a time is luck.
     ///
     /// The NLP solver only looks for feasible points, so its options change the time a
