@@ -37,7 +37,7 @@ const INF: f64 = 1e20;
 const ROOT_ROUNDS: usize = 50;
 const ROOT_SHARE: f64 = 0.1;
 /// Rows of the hulls end after this many rounds of them that raised the relaxation's value
-/// by less than this (relative): the model implies them already (§240).
+/// by less than this (relative): the model implies them already (§261).
 const HULL_IDLE: usize = 2;
 const HULL_GAIN: f64 = 1e-3;
 /// Tangent rounds per fractional node, and their cap for the whole tree (#1141).

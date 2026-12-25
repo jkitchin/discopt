@@ -30339,6 +30339,487 @@ moving, the rounds now hand back to the lazy tree, which certifies that model in
   most 1.1x, in soundness-critical code.
 - Node separation off altogether, 1,000-node scouting rounds, wider midpoints on squfl, heuristics-first off, another allocator.
 
+## 252. #2610: the spatial kernel's input built in Rust, products and integer powers (2026-12-24)
+
+**Goal.** A Rust crate that solves a nonconvex MINLP with no Python. The search was already Rust; its
+input was not. Only `_relax/spatial_producer.py` could turn a model into a `SpatialKernelSpec`.
+
+**Entry measurement** (1,546 MINLPLib `.nl` files, main `117479e`). 762 reach the kernel. For 690 of
+them the declared model with a Rust FBBT box is enough: no Python rewrite and no Python presolve is
+needed. What those 690 need, cumulatively: products 255, integer powers 417, square roots and other powers
+504, `exp`/`log` 612, the rest 690. So products and integer powers come first.
+
+**What was built.**
+
+- `bnb/spatial_build.rs`: model and box to kernel input. Anything outside the two families is refused
+  with a named reason.
+- `bnb/point_check.rs`: is a point feasible for the declared model? The rule is `verify_point`'s, less
+  its allowance for floating-point cancellation, so it is never looser. The search adopts a point only
+  through it. The entry measurement showed why it is needed: with no such check, the kernel called
+  15 models optimal at a point that fails the model's constraints.
+- `bnb/spatial_solve.rs` and the `nl_spatial` binary: FBBT, build, search, check. `.nl` in,
+  certificate out.
+
+`Model.solve()` does not use any of it; Python keeps its own builder. The Rust one is held to it by
+`python/tests/test_2610_rust_spatial_build.py`.
+
+**Is the input right?** Two independent checks.
+
+- *Against the Python builder, on the same box.* The 417 models are equal in every array, to the last bit
+  (6.3 s of Rust against 206 s of Python in total; the comparison was itself tested, 67 of 67 one-ulp changes
+  were seen). Rust also accepts 355 models the entry measurement had left out, because
+  `Model.solve()` sends them elsewhere (125 to the convex route, 193 to other engines, 11 to the
+  Python tree or an error; the last 26 do reach the kernel). There 329 are equal, 4 are refused by
+  Python only (`camshape*`), and 22 differ harmlessly: 14 `slay*` get an objective floor Python does
+  not derive, and 8 have the same square written as a different term type.
+- *Against the model, without the Python builder.* All 772 at 2 random points: the lifted cost and
+  rows equal the declared ones to 1.4e-14 relative (4.5 million comparisons), every lifted value lies in its
+  column's box, and no objective floor is above the objective.
+
+**Does it solve?** One thread per model, 4 at a time.
+
+| | models | limit | certified | with a feasible point | wrong |
+|---|---|---|---|---|---|
+| `nl_spatial`, covered set | 417 | 10 s | 203 | 206 | 0 of 201 |
+| `Model.solve()`, covered set | 417 | 10 s | 208 | 370 | |
+| `nl_spatial`, the other accepted models | 355 | 5 s | 108 | 120 | 0 |
+
+"Wrong" compares with `minlplib.solu`. No bound crosses its reference value (725 checked), and all 326 points pass
+Python's `verify_point`. The `Model.solve()` row was run earlier the same day, not interleaved, and the `nl_spatial` rows shared the
+machine with builds, so read the certified counts as close, not ranked. On the models both certify, the
+median time is 0.01 s against 1.2 s; the Python time excludes the interpreter's start and
+imports. The two do not do the same work: `Model.solve()` also classifies, reformulates and runs local solves.
+
+**What is missing.** Feasible points: 206 against 370. `nl_spatial` has no local NLP solver, so its
+points come only from node LPs that happen to satisfy the model. Linking POUNCE from Rust is the next step and
+the largest gain in sight. Then the remaining families (powers and roots, `exp`/`log`, division), which
+would take the covered set from 417 to 690.
+
+Refusals over the 1,129 models outside the 417, by first reason met: function 269, division 244, open
+factor 89, exponent 69, a product of four or more variables 49, open objective 30, complementarity 5,
+positive triple product 3, empty box 1; 14 timed out in the 15 s comparison harness and one file does not parse.
+
+## 253. #2610: POUNCE finds the points, called from Rust (2026-12-24)
+
+**Goal.** Close section 252's gap: `nl_spatial` found a feasible point on 206 of the 417 covered models,
+`Model.solve()` on 370.
+
+**What was built.** `solve_spatial_with` takes a `LocalSolver`, a trait in `discopt-core` with one
+method. The new crate `discopt-solver` implements it with POUNCE 0.24.1 (`pounce-rs`, and `pounce-nl`
+for exact derivatives) and now holds `nl_spatial`. It is separate because POUNCE needs Rust 1.88 and about 90
+more packages, and the wheel uses none of it. POUNCE and `discopt-core` use the same `feral`.
+The local solver is not trusted: `PointCheck` judges every point it returns.
+
+When it runs:
+
+- Once before the search, with the integers free; then from that point with the integers fixed.
+- At nodes 1, 2, 4, 8, ..., at a node whose integers are all integral in a new way (the #1990 rule), and
+  at each new incumbent. One call gets at most 1 s, and calls that gain nothing are rationed (the #2827 rule).
+- Integers are fixed in batches with bound propagation after each. A batch that contradicts
+  itself is undone and halved, and a single integer that does is tried on its other side.
+
+**Entry measurement**, set before the run: fewer than 40 more models with a point, or a net loss of proofs,
+and the design is wrong. The plainest version (round the integers at an LP point, no call before the
+search) gave 284 with a point and 213 proved. 84 of the 133 left had never been
+called, because no LP point was integral.
+
+**Result.** Same machine and set-up as section 252, not interleaved with it.
+
+| | models | limit | proved | with a feasible point | wrong |
+|---|---|---|---|---|---|
+| no local solver (231) | 417 | 10 s | 203 | 206 | 0 |
+| POUNCE | 417 | 10 s | 213 | 336 | 0 of 253 |
+| `Model.solve()` (231) | 417 | 10 s | 208 | 370 | |
+| no local solver (231) | 355 | 5 s | 108 | 120 | 0 |
+| POUNCE | 355 | 5 s | 118 | 285 | 0 of 232 |
+
+No model lost its point. All 621 points pass Python's `verify_point`, and none of the 728 bounds with a
+reference value crosses it. Longest run: 12.4 s against the 10 s limit (`meanvar-orl400_05_e_8`).
+
+Four proofs were lost at the limit and 24 gained. `maxmineig2` and `maxmineig2_box` take 256 nodes instead of
+133 (12 to 14 s, was 4 to 5 s): POUNCE's first point is slightly worse than the optimum, and the search takes another
+path. `tln6` (4.7 s before) takes 11 s and `graphpart_3g-0334-0334` (4.8 s before) 5.7 s.
+
+**Three defects found on the way.**
+
+- *A false `Optimal`.* `solve_spatial` sets the kernel's `gap_tol` to infinity, and `gap_closed` then read an
+  unknown bound (`-inf`) as closed. With a point known before the search, the root closed at 0 nodes:
+  `kall_circlesrectangles_c6r29` came back optimal at 10.49, reference 6.30. `gap_closed` now refuses an
+  unknown bound. `Model.solve()` was not exposed (it passes `1e300`), and no result in section 252 was
+  (every `optimal` there has a finite bound).
+- *A bare `IpoptApplication` has no feasibility restoration.* It gives up at the first rejected step, often
+  within 5 iterations. POUNCE's own frontends install one, and so does `discopt-solver`.
+- *POUNCE does not start when equalities outnumber the free variables.* Redundant rows and fixed integers
+  cause it. The equalities are then given a width of 1e-6, inside what the point check allows.
+
+**What is left.** 81 of the 417 still end with no point; `Model.solve()` has one for 43 of them. All 81 were called at
+least once. They include many large pooling and `crudeoil` models. The remaining families
+(powers and roots, `exp`/`log`, division) are next: 417 to 690 models.
+
+## 254. #2610: powers, roots, functions and quotients in the Rust builder (2026-12-24)
+
+**Goal.** Section 231's entry measurement: with the remaining families `nl_spatial` covers 690 of the 762 models
+that reach the kernel, not 417.
+
+**What was built.** `bnb/spatial_build.rs` now takes constant powers of either sign, roots, quotients, products of
+any number of positive factors, and `exp`, `expm1`, `log`, `log2`, `log10`, `sqrt`, `sin`, `cos`, `tanh`, `abs` and
+`t ln t`, nested to any depth. `Func` lists the functions; the point check and the POUNCE translation read
+the same list. Refused still: other functions, a variable exponent unless the base is a positive constant, a constant
+exponent beyond 64, division by the constant 0.
+
+**Coverage.** 689 of the 690 (`fuzzy` needs `min`), and 1,279 of the 1,546 files in all (772 before). The other 267, by first
+reason: an open factor 168, a product too wide 54, an open objective 32, complementarity 5, one each of an exponent, an empty box
+and a function; 4 timed out in the 15 s comparison harness and one file does not parse.
+
+**Is the input right?**
+
+- *Against the Python builder.* The 417 are still equal to the last bit. Of the 273 the families add, 163 are equal, 75 agree to
+  1e-9, 32 are tighter or write the same term another way, 2 (`beuster`, `minlphi`) have looser bounds because Python
+  also asks an LP for a denominator's range, and 1 is refused. Rust also accepts 31 models Python's kernel route declines, such as
+  `exp` over a wide interval (`etamac`, `tls*`, `cvxnonsep_*`).
+- *Against the model, without the Python builder.* 507 newly accepted models at 3 random points each: 6.9 million
+  comparisons, the lifted cost and rows equal the declared ones, no lifted value outside its column's box, and
+  the lift is undefined only where the model is. The 393 points found below were lifted as well: no row or box cuts one.
+  The first version of this probe reported box violations on 4 models. They were its own: it sampled fixed
+  variables outside their bounds.
+
+Three choices are tighter than Python on purpose: a root, power or `t ln t` is enclosed over the part of the interval where it
+is defined, `t ln t` is one function rather than a product, and a Euclidean norm gets its tangent rows from its form.
+
+All 32, by what differs:
+
+- 10 have tighter boxes from `t ln t`: `ex6_2_5` to `ex6_2_14`.
+- 2 have tighter boxes from `1/r` for a distance `r >= 0`: `elec25`, `elec50`.
+- 7 have norm tangents added and nothing else: `chain*`, `kall_ellipsoids_*`, `nvs01`.
+- 10 have a square or a reciprocal written as another term type: `torsion*`, `case_1scv2`, `ex8_6_2`, `himmel16`,
+  `kall_congruentcircles_c41`, `st_e37`, `spring`.
+- 2 have products grouped differently, with five more columns: `ex8_3_7`, `ex8_4_8_bnd`.
+- 1 has the square of a fixed variable kept as a term: `orth_d3m6`.
+
+Only the first three groups make the relaxation tighter. The boxes follow from where each function is defined and monotone; the
+norm rows are tangents of a convex function. Sampling supports them and is not the proof.
+
+**Does it solve?** One thread per model, 4 at a time, 5 s, the 507 newly accepted models. The runs were made one after the other.
+
+| | proved | with a feasible point | wrong |
+|---|---|---|---|
+| `nl_spatial` | 160 | 393 | 0 of 257 |
+| `Model.solve()` | 188 | 426 | |
+
+143 are proved by both, with the same optimum, and the median time there is 0.09 s against 0.76 s. All 393 points pass Python's `verify_point`.
+481 bounds have a reference value and one is above it: `spring`, by 1.6e-6. The reference point uses the 1e-8 by which its
+defining equation may be missed: moving that equation by 1e-8 moves the optimum from 0.84624595 to
+0.84624437. `Model.solve()` also returns 0.84624567.
+
+The 772 models covered before were run again: 212 of the 417 proved at 10 s (213 before) and 117 of the 355 at 5 s (118 before),
+335 and 290 with a point (336 and 285 before), 0 wrong, every point verified, no bound crossed. The differences are the clock: a Rust
+build shared the machine for part of the run. Six of the models that changed were run on both builds again. With no time limit and
+300 nodes `sfacloc2_4_90` gives the same point and bound in 4 of 4 runs of each; the one lost proof of the 417,
+`kall_circles_c6a`, comes back in 3 of 3 with the same 12,669 nodes on both.
+
+So 489 of the 1,279 accepted models are proved and 1,018 have a feasible point.
+
+**What is missing.** Of the 45 models only `Model.solve()` proves, 33 are `syn*` and `rsyn*`: convex models it sends to the
+OA route (#1059), which has no Rust driver. Python has a point for 51 models where Rust has none, Rust for 18 where Python has
+none. `pedigree_sim400` and `pedigree_ex1058` overrun the 5 s limit (12.5 and 8.6 s): one backward FBBT pass
+over their single large row takes that long and does not look at the clock (`backward_propagate_with`, three of three stack
+samples, and still 8.6 s with a limit of 0.1 s). `Model.solve()` shares that code, so it is left for its own change.
+
+## 255. #2610: the convex method in Rust, tangent cuts on a MILP (2026-12-24)
+
+**Goal.** Section 233 left 45 models only `Model.solve()` proves, 33 of them `syn*` and `rsyn*`: convex models it sends to
+the LP/NLP route.
+
+**What was built.** `bnb/convex_model.rs` proves convexity on the builder's canonical DAG with composition rules and the interval of
+every node: signed sums, powers, products of powers, quadratic over linear, logs and roots of sums, perspectives `s f(x/s)`
+(the hull rows), and quadratic forms through a shifted Cholesky factorisation. Each nonlinear term gets a column `t >= f(x)`. Its
+tangents are computed in outward-rounded intervals, and what the rounding can be worth anywhere in the box is taken off
+the constant. `bnb/convex_solve.rs` is the search: up to 50 rounds of tangents on the LP relaxation, then one MILP tree with
+the existing lazy and fractional-node hooks, and a POUNCE solve for each new integer assignment. The options are those of
+`solve_milp_with_lazy_cuts`. The bound is the MILP's; every point passes `PointCheck`.
+
+**Is the proof right?** On all 1,546 files the first version proved 351 convex, and 650,361 comparisons at random points (each term
+below its chords and above its tangents) found no violation. The final one proves 355. It adds roots of products (the `tls*`
+models), checked by the same comparisons in a unit test. Python's classifier (`classify_oa_cut_convexity`, 1,174 models
+seen, 154 cut short) calls 268 convex. Rust proves all of those but `arki0019`, and the `rsyn*hfsg` and `p_ball*h` hull
+models that Python does not.
+
+**Does it solve?** The 354 of them other than `squfl030-150` (section 252's 417), 5 s, 4 at a time. The "before" runs are
+those of sections 252 to 234, not interleaved.
+
+| | proved | with a feasible point | wrong |
+|---|---|---|---|
+| spatial search (348 accepted) | 122 | 295 | 0 |
+| convex method, the same 348 | 176 | 293 | |
+| convex method, all 354 | 179 | 296 | 0 of 273 |
+
+All 296 points pass Python's `verify_point` and none of 343 bounds crosses its reference by more than 1e-6. On the
+222 of these that `Model.solve()` was also run on, Rust proves 99 (62 before) and `Model.solve()` 92. Three are left that only
+Python proves: `cvxnonsep_psig20`, `portfol_roundlot`, `rsyn0830m`. Over all 1,285 models now accepted that is 546 proved,
+against 489 of 1,279 before.
+
+The count moves with the load of the machine. An earlier build proved 184, and five models were lost between the two runs. Run
+alone and interleaved, both builds prove the four of them tried, with the same node counts and times.
+
+**What did not help.**
+
+- *Rebuilding the tree with its cuts* (#2223, 3 times by default in Python): on 20 models, 16 proved with it and 17
+  without, in 79 and 68 s. The LP rounds at the root replace it: 18 proved.
+- *More fractional cuts.* A cap of 5,000 instead of 500, and 5 or 10 rounds per node instead of 2, prove 6 or 7 of 12 where the
+  defaults prove 8.
+- *A short spatial search first* (5% of the time): 182 of 360 proved with it, 184 without. Removed.
+
+**Where it is worse than the spatial search.** Nine models lost their 5 s proof: four `cvxnonsep_*`, one function of 20 to
+40 variables, where a tangent says little, and `clay0304m`, `m7_ar25_1`, `netmod_kar1`, `p_ball_10b_5p_2d_m` and
+`squfl010-040`. Eleven lost their point and nine gained one, mostly `p_ball*`.
+
+**The spatial search is unchanged.** Of 310 models it had proved quickly, 289 give the same node count and
+objective as before and 21 differ. A build of the merge of `main` alone differs on them too, and from one run to the next:
+calls to POUNCE are rationed by the clock.
+
+## 256. #2610: a model API, and linear models to the MILP engine (2026-12-24)
+
+`discopt_solver::Model` builds, edits and solves a model in memory. Indicators and SOS constraints become rows with a bound
+derived from the variables' bounds and FBBT, or an error where there is none. A row with a large bound
+tolerates more than the condition it stands for, so each final point is judged again on the condition itself.
+
+`solve` sends a model that is entirely linear to the MILP engine with the root cut budget `Model.solve()` ships (1,500 cuts, 150
+rounds, c-MIR and GMI). No corpus measurement was taken: `minlplib_nl` has no linear instance. Evidence is by enumeration
+and agreement: 120 random integer models (linear and quadratic, indicators, SOS) agree with every point of their
+boxes, and 160 random mixed-integer linear models give the same optimum on the MILP engine and the spatial search.
+
+**Fixed on the way.** FBBT writes an empty interval as `[inf, -inf]`, which `root_box` compared relatively, inf with inf, and took
+for an open box. A model it had proved infeasible was then refused. `x^2 + cos x <= 0.5` on `[-3, 3]` is now reported infeasible.
+
+**Missing** (§258 has what was added since). Each solve starts from nothing. An interrupt takes effect between nodes. A log or an interrupt flag costs a
+linear model the engine's presolve, and so does a start point. `erf`, exponents that are variables and complementarity are refused.
+
+## 257. #2610: the solver as a `wasm32-wasip1` module (2026-12-24)
+
+`discopt-solver` compiled for the target but for one constant (`1 << 40` as a `usize`). That constant hid a defect on every platform:
+the parallel search read `max_nodes = usize::MAX` as an `i64`, which is -1. The cast is fixed and the constant is gone.
+
+**Does it give the same answers?** Node 22's WASI, one thread.
+
+- *The 74 in-repo models*, 3 s, native against wasm: 59 give the same status, method, objective, bound and node count to the last
+  printed digit, 10 reach the limit on both, 4 certify the same optimum with a few nodes more or less (the clock rations
+  POUNCE), and `clay0303hfsg` is proved only natively. No trap and no wrong status.
+- *The core's unit tests* with overflow checks on: 1,744 of 1,780 pass and 11 are ignored. Of the 25 others, 19 need threads, a
+  caught panic or a temporary directory, 1 assumes a 64-bit `usize`, and 5 pass alone: a test-only override outlives
+  the test before them, because a module has one thread. None is an overflow.
+- *The crate's own tests* pass, but for one that starts threads and the command-line tests, which start processes.
+
+**How fast?** 12 of those models, one solve at a time, two interleaved runs each. On the 11 with the same tree wasm takes 2.2 times
+the native time (median; 1.3 to 2.8). `nl_spatial.wasm` is 11.8 MB, 3.5 MB with gzip.
+
+**The stack.** FBBT and POUNCE recurse over an expression. 5,000 nested levels overflowed the module's 1 MB before the builder's
+own check refused them, and 1,000 the 2 MB of a native thread in a debug build. `check_nesting` now refuses more than 500 at every
+entry. The deepest of the 1,533 MINLPLib models that reach it has 43. A chain of more than 500 binary additions in a nonlinear model is refused
+as well; the model API and AMPL's sum operator write one node instead.
+
+**The math library.** Bounds widen a library result by 4 ulps plus one, and `exp` and `ln` in the new code by one ulp. That was an
+assumption about each platform. `tests/libm_ulps.rs` checks 21 functions against exact values, natively and in the wasm CI job.
+A run with 87,995 values found none outside its margin on either platform.
+
+**Is the default solve unchanged?** `Model.solve()` on the 74 in-repo models, 5 s, this branch against `main` (`385fe59`), side by side.
+Of the 53 both certify, 52 have the same node count, objective and bound to the last bit. `launch` differed, and `ex14_1_7` was certified
+only by `main`. Both solves take most of the 5 s. Repeated at 30 s, four times on each build, both models give the same answer in all runs.
+
+## 258. #2610: `erf`, the caller's own functions, options and results (2026-12-25)
+
+**The caller's functions.** `MathFunc::Custom` names a function that lives outside the expression. The kernel gets one more univariate
+atom from it: its range is the range the caller gives, its rows are the caller's estimators at both ends and the middle
+of the box, and where a gap is left the search splits the argument. No curvature is assumed, so such a model never takes the convex method.
+POUNCE has no place for a function in memory. Each use becomes two columns and two rows, with the exact derivatives added to
+POUNCE's Jacobian and Hessian.
+
+The bound rests on the range and the estimators, which the solver cannot check. `check_operator` compares them with the values at
+sample points; it is a test for the caller. A solve compares each answer with the values at the ends and the middle of its interval and at
+65 places of the widest one, and is refused on a contradiction. The ends and the middle alone were not enough: `t^3 - t` with the range
+read off those three points was reported as proven at 0 on `[-1, 1]`, where it reaches 0.385. What falls between the 65 places
+can still pass.
+
+*Check.* Four models built with `exp` and `sin` as caller's functions, with and without estimators, give the optimum and bound of the same
+models with the built-in functions. On the first, estimators more than halve the node count.
+
+**The seed.** No search draws random numbers. A seed other than 0 shuffles the order of variables and constraints, which changes
+the path of a search and not its answer.
+
+**POUNCE's options** are tried on a problem of one variable when they are set, because POUNCE refuses some only when it starts (a linear solver
+that is not linked). Those that write to the terminal or a file are refused.
+
+**What a second solve costs.** The form the solver reads stays in memory. An edit notes which part it changed, and the next solve writes
+those parts again; a deleted variable keeps its column, fixed at 0. For a linear model of 20,000 variables and as many rows
+the first writing takes 12 to 15 ms and a later one 1 to 2 ms, of a solve of 0.85 s. 24 random models under
+60 random edits each say the same after every fourth edit as models written anew, and solve to the same answer.
+
+An earlier version of this section put the copy and the checks at 0.11 s, from solves with all limits at zero. That was wrong. It
+counted the MILP engine's own presolve, and 60 ms were one defect: reading a sum of n columns searched a list for each term, so the 20,000
+terms of the objective cost n^2. An index of the columns brings the reading of that model from about 65 to 7 ms.
+
+The search starts anew each time: no basis, cut or tree is reused.
+
+**An interrupt in the root.** The flag was read between nodes, so the root of a large model ran to its end. Now each loop that asks whether its
+deadline is over asks one function (`clock::over`, 72 places in `discopt-core`), and that also reads a flag the solve sets for
+its threads. A raised flag thus takes the paths of a time limit. On a set covering problem with 4,000 columns and 1,500 rows, with
+the flag raised after 0.1 s, the solve ends 0.07 s later instead of 1.7 s (as a linear program) and 0.05 s instead of 8.3 s (with
+binaries). A call to POUNCE is not cut short; it takes at most about a second. A flag no longer costs a linear model its presolve or its
+threads; a log still does.
+
+**Rounding of the builder.** A review of the whole change found that the Rust builder, like the Python one it was compared with, rounded the
+box of a partial product to nearest: for `x*y` over [0.1, 0.3] the lower end was 1e-18 above the exact product. Partial products,
+the logarithms of a product of powers with their coefficient, and the expansion behind the objective floor are now rounded
+outward (the floor is checked in rational arithmetic), a sum that holds a NaN is refused, and a root or logarithm of one variable cuts that variable's
+box. The comparison with Python allows a wider box within 1e-14. On the 74 in-repo models at 3 s no status and no optimum changed; the nodes
+of fac2 went from 17 to 23, of nvs13 from 19 to 21, of tls2 from 63 to 113, and of the others not at all.
+
+**Missing.** Exponents that are variables and complementarity are refused (closed in section 259).
+
+## 259. #2610: the crate accepts what it refused, and tightens the root with a known point (2026-12-25)
+
+**What was refused.** On the 1,546 MINLPLib files at 0.5 s the crate refused 212 models by name (open boxes, open objectives, products of four or more
+variables, `min`, a variable exponent, complementarity, SOS suffixes) and 93 more because the build passed its deadline. It now refuses one, whose
+complementarity flag contradicts its own bounds. A build that runs out of time is a time limit, not a refusal.
+
+*Open boxes and wide products* needed no new relaxation. The kernel leaves out an envelope row that needs an end that is not there, splits an open column at a
+finite point and never closes a gap on an infinite bound; `fold` chained the factors before it refused. *Functions* with at most one inflection per branch
+(`tan`, `atan`, `sinh`, `cosh`, `asin`, `acos`, `asinh`, `acosh`, `atanh`, `log1p`, `sigmoid`, `softplus`, `sign`) are one atom with its value, slope, curvature,
+range and inverse (`elementary.rs`); a box across the inflection has a range and no rows, and is split. `min` and `max` are `(a + b -+ |a - b|) / 2`, a
+complementarity relation is `min(x - l, max(x - u, body)) = 0`, whose residual is how far the relation is missed.
+
+**Half-open ranges.** `univariate_t_aux_bounds` gave no range when one end of the argument was infinite, so `1 / d` kept its global upper bound on a box where
+`d >= 1e6`. With the range of the half-open argument ex8_1_6 (two free variables) went from 58,856 nodes without a proof in 2 s to 3 nodes and a proof. This
+function is shared with `Model.solve()`, so it has an opt-out, `DISCOPT_KERNEL_HALF_OPEN_RANGE=0`, and a section 5 panel: `Model.solve()` at 5 s
+on the 570 models that are in the repository or are nonlinear MINLPLib models of up to 300 variables with an infinite bound, both arms running at the same time, one
+repeat, 4 processes on 4 cores.
+
+| | off | on |
+|---|---|---|
+| certified | 339 | 345 |
+| certificates against a reference optimum, wrong | 0 | 0 |
+| summed time on the 339 certified by both | 424.6 s | 420.5 s |
+| summed nodes on them | 59,211 | 60,854 |
+
+611 certificates were compared, over both arms. No bound is past the best known value of `minlplib.solu`: 533 were compared off and 534 on, 198 and 194 of them of
+models that arm did not certify. The points were not kept, so the arm with it on was run again (340 certified, 535 bounds compared, none past): each of its 538 points passes
+`verify_point` on a freshly read model, with the objective that was reported. Four of the 570 (complementarity in a `.nl` file) are refused by `Model.solve()` in both arms.
+
+None was lost. The six gained (clay0204m, enpro56pb, gasprod_sarawak01, sssd16-07persp, sssd18-06, tricp_2483) end close
+to the limit, and the second run certified 340, so they are not evidence of a gain. 313 of the 339 have the same node count. Of the models neither arm certified, 22 end nearer the best value and 17 farther. The result is
+neutral for `Model.solve()`, and it stays on because the Rust solver's open boxes need it.
+
+**Root tightening** (`root_tighten.rs`, default on, `DISCOPT_SPATIAL_ROOT_TIGHTEN=0` opts out). After the first local search the box is cut to where the objective
+can beat the point found: bound propagation, a proof that the tail of an open side holds nothing (objective floor, propagation, or one LP), and
+LP probes of the columns in nonlinear terms with the cutoff as a row. Only Neumaier-Shcherbina bounds are used. It takes at most a tenth of the
+time that is left, skips columns with two values and stops a sweep after 12 probes without a gain.
+
+| `nl_spatial`, on against off | proved | geomean nodes on both proved | geomean time |
+|---|---|---|---|
+| 200 random spatial models, 3 s | 83 against 84 (198 compared) | 0.76 | 0.995 |
+
+The two that only the arm without it proved are proved by both at 15 s. Of the unproved, 11 bounds are better and 18 worse, most by little, from the time it takes;
+ex7_2_1 and synheat stay worse at 15 s (1174.9 against 1207.5, and 122,642 against 125,316). Large gains are st_m2 (151 nodes to 1) and csched1 (8,055 to 2,557).
+Without the last two rules (probing binaries, no stop) the same comparison was 78 against 78 proved with 8 against 1 worse points.
+
+**Checks against `minlplib.solu`.** Of the 212 models, at 6 s: 36 proved, 153 with a point, 42 without a finite bound; 157 values or bounds compared, none off.
+On the 74 in-repo models at 5 s the crate proves 56 (51 before), with each of the 51 among them.
+
+**Presolve orchestrator, measured and not wired.** The Python default list (eliminate, factorable elimination, simplify, coefficient strengthening, FBBT, probing)
+in front of the crate's solve, on 117 models (the 74 in-repo ones and 46 random spatial ones, three in both) at 3 s: 73 proved with and without, geomean nodes 1.00, geomean
+time 1.12, bounds of open models 1 better and 8 worse. Probing changed something on 24 models. The linear models have the MILP engine's own presolve.
+
+**Two defects found on the way.** The arena's evaluator and FBBT read only the first two arguments of a `min` or `max`, so FBBT's range could leave out the
+value of a third. No producer in the repository writes a third (the parser and the modelling layer nest pairs). And a slope that overflowed over a far-reaching
+box put an infinite entry in a node LP, which ended in a panic in the exact Farkas check (ex8_1_6, mhw4d); such an envelope row is now empty.
+
+**Missing.** 42 of the new models end without a finite bound. The box is tightened once, not again when the search finds a better point.
+
+## 260. #2610: the Python builder of the spatial model rounds outward (2026-12-25)
+
+The Rust builder of the crate rounds every box it derives away from the value. Reading it against the Python builder that `Model.solve()` uses showed four places
+that did not: the box of a product of two intervals (`_interval_mul`), the column of a partial product, the coefficient of a product's log-space form, and the
+separable floor of a polynomial objective, whose expansion rounded each coefficient and called the result a minorant. Each error is one or two units in the last
+place, and no wrong certificate is known from it. The expansion is now exact and its doubles are chosen by the sign of the power on the box. The products are under
+the existing `DISCOPT_ENVELOPE_OUTWARD_ROUND` (`=0` is the old arithmetic).
+
+Section 5 panel, the 570 models of section 259 at 5 s, both arms at the same time:
+
+| | old | new |
+|---|---|---|
+| certified | 306 | 305 |
+| certificates against a reference optimum, wrong (both arms) | 0 of 549 | |
+| bounds past the best known value | 0 of 523 | 0 of 524 |
+| summed time on the 302 certified by both | 438 s | 432 s |
+| summed nodes on them | 27,123 | 27,699 |
+
+Of the open models 34 bounds are better and 25 worse. Seven certificates differ between the arms; at 15 s, twice, all seven are certified by both, so none is lost.
+
+
+## 261. #2610: what was left of the gap between Python and the crate (2026-12-25)
+
+`rust-crate-gap-analysis.md` listed six pieces of work. This is what each gave. Arms run at the same time on the same machine
+(4 cores), 10 s a model, and every value is compared with `minlplib.solu`; the models are MINLPLib's.
+
+**Exact reformulations.** Each runs on the models it applies to:
+
+| | models | proved, without -> with | lost | wrong, both arms | on those both prove: time, nodes |
+|---|---|---|---|---|---|
+| polynomials over 0/1 variables by elimination (`boolean.rs`) | 32 | 7 -> 32 | 0 | 0 of 64 | 6.1 -> 0.1 s |
+| products with 0/1 variables as a MILP (`products.rs`) | 71 | 11 -> 20 | 0 | 0 of 142 | 20.5 -> 9.2 s, 2,041 -> 379 |
+| algebraic rewrites (`rewrite.rs`) | 86 | 14 -> 22 | 0 | 0 of 168 | 20.0 -> 11.7 s, 9,743 -> 2,829 |
+
+*Elimination* (Crama, Hansen and Jaumard 1990) works in exact arithmetic over a tree decomposition and gives up when a table would be too large. All 32 end in under a second.
+*Products* use Fortet's and Glover's rows. The MILP can be far larger than the model: on 4 `autocorr_bern` models it found no point where the spatial search had the point 0,
+so a model that ends without one is now offered the two corners of its box.
+*Rewrites* are: a quotient `(a + b e^u) / (c + d e^u)` as a sigmoid, products of affine forms added up exactly over a body, `x log x` collected
+from sums of logarithms, a squared second-order cone as a norm, and one side of an equation that only defines the objective dropped. The gains are ex5_2_5, ex6_1_1,
+ex6_1_3 and ex6_2_9 to ex6_2_14, all open before.
+
+Two of the rules came from a first run that lost models. Written out everywhere, products of affine forms cost `house` its bound (0.1 s before) and
+three `kan` models their point. They are written out now only when a product they give is in the model already, as in section 83, and
+only over variables that are declared bounded: in an open box `x (y - z)` itself is what bounds `x`.
+
+**A defect found by it.** `exp(t)` with `t >= 60` is above `1e20`, which the LP layer reads as "no bound", so the lower end of its column crossed an open upper end.
+Propagation left the box crossed and `heatexch_gen2` ended in a panic. Such an end now stops at the sentinel. A lower end past it says less than it could, never more.
+The kernel is `Model.solve()`'s too, and there it gave wrong answers. (This section first said that none was known; a review asked for one through `Model.solve()`, and it was easy to find.)
+`min 2x - 2.5z + 1e4 (y - 0.005)^2 + xz` with `1e-22 exp(1/y) >= xz`, `0 <= y <= 0.03`, `0.1 <= x, z <= 4` was certified at -9.161 at the root; the optimum is -9.4. The first fix stopped the end
+AT the sentinel, and `spatial_presolve.py` read the box `[1e20, 1e20]` as a fixed column: a second wrong answer. The end now stops one float short of it, and presolve fixes nothing there.
+On 500 random models of this shape at 1 s: 39 of the old code's 378 certificates came from a box wrongly called empty (value equal to the start point's), several at a wrong value; the new code has 338
+certificates and none contradicted. `test_2610_outward_boxes.py` holds one model for each of the two faults. The 74 in-repo MINLPLib models at 8 s: 55 certified by both, 54 of them with the same nodes and value (tspn08: 75 and 85 nodes, same value).
+
+**Hull rows** (`hull_cuts.rs`). For a block "pick one of these binaries" with big-M rows, an LP measures how far the relaxation's point is from the hull of the alternatives and
+its duals give a row, whose right-hand side is rounded outward by weak duality. This is the separation form of `bigm_hull.py`'s lifted rows and adds no columns. On the 123 convex models that have such a block:
+32 proved without and 36 with, 0 of 246 values wrong, and on the 28 both prove 68.4 against 53.3 s and 8,069 against 4,073 nodes. Eight `rsyn` models are gained. The four lost (clay0204m,
+p_ball_10b_5p_2d_m, syn40m03m, syn40m04hfsg) end near the limit; at 40 s with nothing else running both arms prove them. Rounds stop when two in a row do
+not raise the value, and rows that never raised it are dropped.
+
+**Feasible points.** *Looking further*: a spatial search that has no point after a quarter of its time (10 s at most) gets 15% of the rest for a feasibility jump on the linear rows and a dive over the
+nonlinear ones, or for local solves from spread points without integers. On 214 models without an early point 111 end with one, and 121 with it; proofs 30 against 29 (pooling_foulds3stp, 9.3 s
+before), bounds 21 better and 21 worse, 0 of 412 wrong. Doing this before the search was measured first: 36 to 43 points of 86, but 5 proofs became 2.
+*Searching near the best point*: a tenth of the time, less while it finds nothing, goes to short searches with the integers fixed where the best point and the relaxation agree (RINS, Danna, Rothberg and
+Le Pape 2005) or at random. On 98 open models 17 points are better and 7 worse, 67 instead of 60 within 1% of the best known value, proofs 5 against 6. The bounds are a little looser from the time
+it takes (15 better, 34 worse, median change 0; the gap between point and bound grows by a factor 1.006).
+At 30 s, on the ones that still had a gap, 24 are better and 2 worse, and 20 instead of 8 of 41 are within 1%.
+
+**Linear models** follow the rules of `Model.solve()`: at most 10 s of root cuts, half of that without a point, a cap on the memory of open nodes, up to 4 threads, slacks in the order the
+root cuts expect, and the other methods when the engine cannot decide. A log callback reads the search and no longer turns off the presolve and the threads.
+On 38 small MIPLIB models at 20 s the crate proves 37 (36 before) and `Model.solve()` 37, none wrong; on the 36 all prove, 82 s against 94 before and 98 for Python, with interpreter start-up in the last.
+
+**`Model.solve(solver="rust")`**, the baseline for a switch class by class. 193 MINLPLib models, every eighth, 10 s, two at a time, both arms through Python:
+
+| the crate's method | models | proved: default, crate | with a point | only the default proves | only the crate proves | both prove: time |
+|---|---|---|---|---|---|---|
+| spatial | 124 | 53, 50 | 105, 92 | ex8_5_2, minlphi, sssd08-04, sssd15-08, sssd20-04, tspn10 | arki0003, hybriddynamic_varcc, kriging_peaks-red030 | 99.5, 39.6 s |
+| convex | 44 | 21, 25 | 44, 41 | clay0303hfsg, portfol_roundlot | rsyn0820/0830/0840m02hfsg, 3 smallinvDAX | 69.8, 36.5 s |
+| linear, with products as a MILP | 19 | 8, 6 | 19, 19 | chimera_k64ising-02, sporttournament30 | | 9.9, 9.8 s |
+| elimination, or infeasible in the presolve | 6 | 6, 6 | 5, 5 | | | 2.5, 1.3 s |
+| all | 193 | 88, 87 | 173, 157 | 10 | 9 | |
+
+0 of 154 proved values are off the reference. The convex class is the first candidate for a switch. The spatial class waits for more points and for the shared-service
+rows of `sssd`. Four crate runs passed the limit by 4 to 9 s, on models with one very large step; the default passed it by 2 to 4 s on four.
+A first run refused 14 of these models as nested too deeply: Python writes a long sum as a chain of additions. `solve` now reads such a chain as one sum
+(20,000 terms are solved).
+
 ## 235. A user heuristic called during the search is no better than one run first (#2910, 2026-12-25)
 
 **Hypothesis.** #2910 proposed `Model.solve(heuristic_callback=...)`: discopt calls a user's primal heuristic with the relaxation point and the
@@ -30726,6 +31207,55 @@ more each, `st_e15` loses 2 rows; no other model changes.
 The same review pointed at `SeparableRowEpigraph`: a coefficient below 1e-9 was dropped from the row that adds up the blocks,
 which tightens the row when the column's range is wide. A column outside the blocks keeps its coefficient now, and on a block's column
 the right-hand side pays for what is dropped.
+
+## 262. #2610: the methods that only Python had (2026-12-25)
+
+`rust-crate-gap-analysis.md` listed what was left after §261. Arms run at the same time on the same machine (4 cores, two models at a time), on MINLPLib's models;
+every value is compared with `minlplib.solu`.
+
+**Cones, integer products and tables** (`cones.rs`, `products.rs`, `tables.rs`). A row that is a second-order cone after a change of its terms is written as one, which the convexity proof accepts: the
+shared-service rows of `sssd` among them. Products of integers, and functions of one integer, become a MILP. Neither that nor the model as it is wins always (§70, §82), so both get a slice of the time and the one
+with the smaller gap has the rest. On the 107 models one of these applies to, at 10 s: 49 proved before and 58 after, 0 of 105 values wrong. 11 `sssd` models are gained. Two are lost: tln5 by noise (4.9 s in a later run),
+and nvs24 because a MILP slice with only the trivial point 0 looked better than one without a point; both slices are now measured with that point, and nvs24 is proved again.
+
+**The cone tower was not built.** Python splits a long cone into slices (`soc_outer.py`). Its entry experiment on portfol_classical050_1 at 15 s, with the tower written into the model: bound -0.09777 with it
+against -0.09674 without, and worse points, at two depths. The crate's tangents of the whole norm are the better ones there.
+
+**Geometric programs** (`geometric.rs`). A continuous minimisation of posynomials is convex in the logarithms. prob07 goes from 7.1 s and 2,233 nodes to 0.02 s and one node. Integers are written with a binary per step in the logarithm; that covers 8 more models of the corpus, but 6 of them (`cvxnonsep`) are convex as they are and go that way, so it changes no proof there: prob03 0.01 to 0.03 s, nvs06 0.01 to 0.2 s.
+
+**Changes of sign** (`symmetry.rs`). Sets of variables whose negation maps the model onto itself are the null space of a linear system over GF(2); one variable of each set of a basis is taken nonnegative. It applies to 35 models of the
+corpus. At 10 s: 5 proved in both arms, 25 instead of 22 with a point, and tighter bounds on the `knp` models (6.76 to 5.86 and 17.4 to 13.4, maximised).
+
+**Columns that are a copy or a number** (`eliminate.rs`) are left out where the factor is exact in floating point, so the models have the same points. That is 493 of 1,546 models. On 58 of them at 10 s:
+27 proved in both arms (wastewater12m1 gained, wastewater05m1 lost, which took 9.85 s before), 0 of 50 wrong, 72.4 to 61.2 s on those both prove, 3 bounds better and 3 worse.
+
+**Searches near the best point** (`neighborhoods.rs`). Six kinds in turn instead of two, the next one after each failure: RINS, random, a distance of 1 per integer, what the last best points agree on (crossover, Rothberg 2007),
+the relaxation's rounding (RENS, Berthold 2014) and the undercover set (Berthold and Gleixner 2014). A model without a point also gets a descent of the violation over its integers, and an undercover search.
+On 90 models at 12 s the first version found fewer points (72 against 69). The descent had taken time from the dive, which finds more, so it comes after it now. Then, on 82 of the 90: 14 proved in both arms
+(watertreatnd_conc gained at 5.3 s, rsyn0820m04hfsg lost, which took 10.7 s before), 61 against 63 with a point, 0 of 25 wrong, bounds 3 better and 2 worse. Points are often different and about as often better as worse.
+That is neutral, and they stay as faithful versions of what SCIP runs by default (bar 2 of section 5 in `CLAUDE.md`). Neither kind looked at the clock while it set itself up; both do now, and so do the c-MIR separators in the spatial root.
+
+**DIRECT and a surrogate search** (`direct.rs`, `surrogate.rs`; `Model::solve_direct`, `solve_surrogate`), for functions known by their values only. No bound is claimed. The surrogate search is `surrogate.py`'s with two
+changes. The next point is found by DIRECT on the fitted function and not by a tree search with a limit of 20 s, whose certificate said nothing about the model. And values that span orders of magnitude are fitted by their logarithm.
+Evaluations until 1% from the optimum, three seeds each, 100 at most:
+
+| | radial basis | kriging | `surrogate.py`'s docstring, median of 3 |
+|---|---|---|---|
+| branin | 18, 30, 28 | 25, 23, 26 | 36 |
+| six-hump camel | 21, 28, 30 | 34, 33, 36 | 23 |
+| Goldstein-Price | 78, 41, 36 | 52, 96, 79 | not within 60 |
+
+The last column is copied, not measured again.
+
+**Decomposition** (`blocks.rs`, `benders.rs`, `columns.rs`; `Model::solve_benders`, `solve_dantzig_wolfe`, `solve_lagrangian`). Every cut and every Lagrangian bound is made of proven bounds of the parts, which are ordinary solves, so
+both hold for parts that are not convex. Benders closes the gap for convex parts, or a first stage of 0/1 variables; branch and price closes it for any, by splitting the box. They agree with whole solves on
+15 generated models and 5 written by hand: linear, with integers in the second stage, not convex in the blocks, and infeasible ones. Not ported: what Python has for blocks that are all alike (one pricing problem for all, cuts on
+the master, dynamic programs for routes and lot sizes). No claim of speed is made; nothing was measured against a whole solve.
+
+**Callbacks, disjunctions and sensitivities.** `Model::solve_separated` asks a `Separator` inside the tree of a linear model, with the limits `Model.solve()` gives its callback; 30 random models with six rows held back agree with the
+whole models. It showed a wrong claim in `solve_with`: a model without an end whose point broke nothing was `Unbounded`, although a row not written yet could give it one; that is `Unresolved` now.
+`Model::add_disjunction` nests to any depth (12 random trees against a solve per choice). `Model::sensitivity` solves the first-order conditions at the point (Fiacco 1983) and says so
+when the point has no one rate; checked against differences of solves on 12 random models.
 
 ## 237. The spatial suboptimal-end cluster: seed identity, redundant equalities, and four negatives (#2894, 2026-12-24)
 

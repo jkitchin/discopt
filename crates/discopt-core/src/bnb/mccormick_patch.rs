@@ -876,7 +876,7 @@ pub fn affine_form_interval(
 }
 
 /// `DISCOPT_KERNEL_HALF_OPEN_RANGE` (#2610): give `w = atom(t)` its range when one or
-/// both ends of `t` are infinite. Default ON (performance-plan section 239); `0` leaves
+/// both ends of `t` are infinite. Default ON (performance-plan section 259); `0` leaves
 /// `w` free there, as before.
 fn half_open_range_enabled() -> bool {
     static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

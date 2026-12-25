@@ -39,7 +39,7 @@ went from 17 to 15 nodes and tspn08 from 87 to 101. The classes that these optio
 
 ## 2. Models the crate refuses
 
-Hardly any now (performance-plan §239). Of 1,546 MINLPLib files the crate refuses one, a hand-written file whose complementarity flag contradicts its
+Hardly any now (performance-plan §259). Of 1,546 MINLPLib files the crate refuses one, a hand-written file whose complementarity flag contradicts its
 bounds, and Python refuses that one too. The 212 that were refused before are accepted: open boxes, open objectives, products of any width, `min`, `max`
 and the missing functions, a variable exponent of a nonnegative base, complementarity and SOS sets in a `.nl` file.
 
@@ -58,13 +58,6 @@ Accepted is not solved: of the 212, 36 were proved in 6 s and 42 ended without a
 
 | What | Rust | Python size | Measured in Python |
 |---|---|---|---|
-| Root bound tightening by LPs (OBBT) with a known point as cutoff | done, `root_tighten.rs` (§239) | 3,000 | st_m2 from 94 s and 32,789 nodes to 0.9 s and 1 node; some open models end with a looser bound |
-| Presolve: probing, aggregation, elimination, coefficient strengthening | in core (`presolve/orchestrator.rs` and passes), measured and left out: no more models proved, 12% more time (§239) | 535 of driver | not measured for a whole solve |
-| Hull rows for big-M blocks (`bigm_hull.py`) | done for the convex method, as cuts, `hull_cuts.rs` (§241) | 1,496 | 76 to 90 proved of 115 (§158) |
-| Boolean polynomials solved exactly (`_boolean_elimination.py`) | done, `boolean.rs`: 7 to 32 proved of 32 (§241) | 910 | 17 to 54 proved of 95 |
-| Binary products as an exact MILP | done, `products.rs`: 11 to 20 proved of 71 (§241) | about 4,300 with the next row | fires on 188 models (§140) |
-| Finite domains and integer products as an exact MILP | none | | integer products do not always pay (§70, §82) |
-| Affine products distributed, logs collected, logistic to tanh | done, `rewrite.rs`: 14 to 22 proved of 86 (§241) | about 500 | ex5_2_5 from open to 1 node; ex6_2_9 to _14 to 1-2 s; 30 to 32 of 64 on the logistic class |
 | Root bound tightening by LPs (OBBT) with a known point as cutoff | done, `root_tighten.rs` (§259) | 3,000 | st_m2 from 94 s and 32,789 nodes to 0.9 s and 1 node; some open models end with a looser bound |
 | Presolve: probing, aggregation, elimination, coefficient strengthening | in core (`presolve/orchestrator.rs` and passes), measured and left out: no more models proved, 12% more time (§259) | 535 of driver | not measured for a whole solve |
 | Hull rows for big-M blocks (`bigm_hull.py`) | done for the convex method, as cuts, `hull_cuts.rs` (§261) | 1,496 | 76 to 90 proved of 115 (§158) |
@@ -81,8 +74,6 @@ Accepted is not solved: of the 212, 36 were proved in 6 s and 42 ended without a
 
 ## 4. Feasible points
 
-The crate has the search's own LP points, one POUNCE start with integer fixing and propagation, and rationed POUNCE calls at nodes. On 507 models at
-5 s (§234) Python alone had a point on 51, the crate alone on 18. A point also feeds the sublevel box and the cutoff of section 3.
 The crate has the search's own LP points, a POUNCE start with integer fixing and propagation, and rationed POUNCE calls at nodes. New (§261): a search
 without a point looks further after a quarter of its time (feasibility jump and the nonlinear dive, or local solves from spread points), which gives a point on
 121 instead of 111 of 214 models; and one with a point searches near it with part of the integers fixed (RINS, or at random), which improves 24 points of 41
@@ -93,7 +84,7 @@ at 30 s. A point also feeds the sublevel box and the cutoff of section 3.
 
 ## 5. Convex and linear models
 
-- **Convexity** is not a gap. The crate proves more models convex (355 files against 268), and proved 99 against 92 on 222 common ones (§235). Python alone proves
+- **Convexity** is not a gap. The crate proves more models convex (355 files against 268), and proved 99 against 92 on 222 common ones (§255). Python alone proves
   cvxnonsep_psig20, portfol_roundlot and rsyn0830m.
 - **Linear models** use one engine and now the same rules: at most 10 s of root cuts and half of that without a point, a cap on the memory of open nodes, up to 4 threads,
   slacks in the order the cuts expect, and a second method (POUNCE and the spatial search) when the engine cannot decide. A log callback no longer costs the presolve and the threads.
@@ -132,25 +123,13 @@ Methods that no default solve uses today (the G-convexity group, `cycle_cuts`, t
 ## 8. What the crate has and Python does not
 
 Functions of the caller with range and estimators inside the global search, `erf`, the wider convexity proof, fixing of integers in batches with backtracking, an interrupt in the root,
-an edited model solved again from its working copy, a WASI build, and less overhead: 0.09 s against 0.76 s at the median on the models both prove (§234).
+an edited model solved again from its working copy, a WASI build, and less overhead: 0.09 s against 0.76 s at the median on the models both prove (§254).
 
 ## 9. Order
 
 Done in the PR that added this file: the refused models, OBBT with a cutoff, the heuristics, hull rows, Boolean polynomials, binary products as a MILP, the
 algebraic rewrites, the rules of the linear route, and the API of section 6. Open, by expected effect for its cost:
 
-1. The models that are refused: done (§239).
-2. OBBT with a cutoff: done (§239).
-3. The heuristics that are in core, then multistart and one neighbourhood search.
-4. Big-M hull rows, Boolean polynomials, binary products as a MILP.
-5. The small algebraic rewrites.
-6. The rules of the MILP route, which need a MIPLIB panel.
-7. Duals, callbacks and files.
-8. Then `Model.solve()` on the crate, class by class, behind an option, with a full MINLPLib panel each time. The Python of a class goes after its switch has held for a release.
-1. Finite domains and products of integers as a MILP; geometric programs in log space.
-2. Column elimination and sign symmetry of the kernel's input.
-3. Cut and node callbacks inside the tree.
-4. `Model.solve()` on the crate, class by class, with a full MINLPLib panel each time. `solver="rust"` is there for it. On 193 models
 1. Multi-tree outer approximation.
 2. `Model.solve()` on the crate, class by class, with a full MINLPLib panel each time. `solver="rust"` is there for it. On 193 models
    (§261) it proves 87 against 88; the convex class (25 against 21 of 44) is the first candidate. No method that only

@@ -63,7 +63,7 @@ const FIX_MAX: Duration = Duration::from_millis(500);
 const FIX_SWEEPS: usize = 3;
 /// Time, and share of the time limit, to look for a first point where the search has
 /// none after `HUNT_AFTER` of its time, or `HUNT_AT` if that is sooner. Looking before
-/// the search costs the models that find one in it (§240).
+/// the search costs the models that find one in it (§261).
 const HUNT_AFTER: f64 = 0.25;
 const HUNT_AT: Duration = Duration::from_secs(10);
 const HUNT_MAX: Duration = Duration::from_secs(10);
