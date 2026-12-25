@@ -39,9 +39,6 @@ print("@@" + json.dumps({"status": str(r.status), "obj": r.objective, "bound": r
 
 def _solve(restart: str | None):
     env = dict(os.environ, DISCOPT_LP_ENGINE="rust", DISCOPT_PROFILE="1")
-    # The incumbent repair's 16 dense least-squares solves take 0.24 s on one BLAS thread
-    # and 5 to 6 s when four threads per process share busy cores, as under ``-n 4``.
-    env["OMP_NUM_THREADS"] = env["OPENBLAS_NUM_THREADS"] = "1"
     env.pop("DISCOPT_HIGHS_RESTART", None)
     if restart is not None:
         env["DISCOPT_HIGHS_RESTART"] = restart
@@ -163,9 +160,6 @@ def test_restart_does_not_reset_the_solve_profile():
     ``RootCutRounds`` 28 -> 54; the solve's answer is unchanged.
     """
     env = dict(os.environ, DISCOPT_LP_ENGINE="rust", DISCOPT_PROFILE="1")
-    # The incumbent repair's 16 dense least-squares solves take 0.24 s on one BLAS thread
-    # and 5 to 6 s when four threads per process share busy cores, as under ``-n 4``.
-    env["OMP_NUM_THREADS"] = env["OPENBLAS_NUM_THREADS"] = "1"
     env.pop("DISCOPT_HIGHS_RESTART", None)
     out = subprocess.run(
         [sys.executable, "-c", _SCRIPT, str(INSTANCE)],

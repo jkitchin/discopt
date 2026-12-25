@@ -30578,6 +30578,11 @@ added nothing. No block had a row to choose: with every pool empty the pass retu
 point is. `_offers_a_row` now asks that first (0.1 to 0.3 s there) and stops at the first block with a row, whose
 work the separation reuses. This answers the issue's question about the crudeoil rows with 0 nodes.
 
+*Only where the relaxation is nonlinear.* The check first ran on every model with a block. On the pure MILP `2122_p2` the
+relaxation is a cheap LP and the check cost more than it could save: the pass took 1.24 s of a 2.47 s solve, against 0.37 s of
+1.61 s before. On CI `test_highs_restart` (two solves of it) went from 4.5 to 5.1 s on six other runs to 19.0 to 20.7 s on three
+of this branch. All-linear models now skip the check (0.41 s of 1.67 s).
+
 - *Pass alone*, all 70 of 460 models (the issue's 34, 418 random MINLPLib, the larger `pooling_*stp`) with a block:
   the same rows on 70 of 70, skipped on 53, 244.9 to 55.6 s in total, largest increase 0.6 s.
 - *Full solves*, the same 70, 20 s (crudeoil 30 s), interleaved, 3 jobs on 4 cores: 226 checks of bounds and

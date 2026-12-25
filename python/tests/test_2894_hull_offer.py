@@ -16,7 +16,7 @@ from discopt._relax import bigm_hull as BH
 RSYN = Path(__file__).parent / "data" / "issue_2588" / "rsyn0805m.nl"
 
 
-def _tight_model():
+def _tight_model(linear: bool = False):
     """Two modes whose rows already are their convex hull: nothing to offer."""
     m = dm.Model("tight")
     x = m.continuous("x", shape=(2,), lb=0.0, ub=10.0)
@@ -24,7 +24,8 @@ def _tight_model():
     m.subject_to(x[0] <= 10.0 * y[0])
     m.subject_to(x[1] <= 10.0 * y[1])
     m.subject_to(y[0] + y[1] == 1)
-    m.maximize(x[0] + 0.5 * x[1])
+    gain = x[0] + 0.5 * x[1]
+    m.maximize(gain if linear else gain - 0.01 * x[0] ** 2)
     return m
 
 
@@ -84,6 +85,20 @@ def test_the_rows_are_those_of_the_pass_without_the_check(monkeypatch, build):
     old, _ = BH.add_hull_cuts(m)
     assert _rows(new) == _rows(old)
     assert (new is m) == (old is m)
+
+
+def test_an_all_linear_model_skips_the_check(monkeypatch):
+    """Its relaxation is an LP, cheaper than the blocks' geometry: on ``2122_p2`` the
+    check cost more than the relaxation it is there to avoid."""
+
+    def refuse(*a):
+        raise AssertionError("the check ran on an all-linear model")
+
+    monkeypatch.setattr(BH, "_offers_a_row", refuse)
+    calls = _count_points(monkeypatch)
+    m = _tight_model(linear=True)
+    out, rep = BH.add_hull_cuts(m)
+    assert out is m and calls and rep.n_blocks >= 1 and rep.n_offer_lp_solves == 0
 
 
 def test_a_row_on_offer_still_solves_and_adds(monkeypatch):

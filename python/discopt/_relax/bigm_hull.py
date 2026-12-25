@@ -1339,6 +1339,17 @@ def _violated(cuts: list[HullCut], x: np.ndarray) -> list[int]:
     return out
 
 
+def _all_linear(model: Any) -> bool:
+    """Whether the continuous relaxation of ``model`` is an LP. Read off the same repr
+    as :func:`_linear_rows`, so call it only after that succeeded."""
+    from discopt._repr_cache import readonly_model_repr
+
+    rep = readonly_model_repr(model)
+    return bool(rep.is_objective_linear()) and all(
+        rep.is_constraint_linear(i) for i in range(int(rep.n_constraints))
+    )
+
+
 def _offers_a_row(
     local_blocks: list[Any],
     cache: dict[tuple, tuple[list[tuple[np.ndarray, float]], Optional[str]]],
@@ -1391,8 +1402,10 @@ def add_hull_cuts(
     optimum and adding all of it lost two certificates and slowed slay 1.4-2x,
     while rsyn, batchs, csched1a and hda had 9-67% of their pool violated.
     With no relaxation point the pass adds nothing (``no_relaxation_point``), and with
-    no row on offer from any block the point is not solved for (``no_row_on_offer``,
-    :func:`_offers_a_row`).
+    no row on offer from any block a nonlinear relaxation is not solved for its point
+    (``no_row_on_offer``, :func:`_offers_a_row`). An all-linear model skips that check:
+    its relaxation costs less than the blocks do (``2122_p2``: the pass took 1.2 s of a
+    2.5 s solve with the check, 0.4 s without).
     ``separate=False`` adds the whole pool (tests, and the measurement above).
 
     Each round's relaxation solve is warm-started from the previous point, and
@@ -1436,7 +1449,11 @@ def add_hull_cuts(
     last_x: Optional[np.ndarray] = None
     current = model
     stop = False
-    offers = _offers_a_row(local_blocks, cache, deadline, min(MAX_OFFER_LP_SOLVES, max_lp_solves))
+    offers: Optional[bool] = None
+    if not _all_linear(model):
+        offers = _offers_a_row(
+            local_blocks, cache, deadline, min(MAX_OFFER_LP_SOLVES, max_lp_solves)
+        )
     rep.n_offer_lp_solves = _LP_SOLVES[0]
     # The separation loop keeps its own full budget, so it picks the rows it always did.
     _LP_SOLVES[0] = 0
