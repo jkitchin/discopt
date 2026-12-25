@@ -38521,9 +38521,9 @@ def _solve_continuous(
     inside inherit it. ``None`` keeps any enclosing request, else the default
     :data:`_DEFAULT_ABS_GAP_TOL`.
 
-    ``lagrangian`` (with ``certify_convex``) is a
-    :class:`discopt._relax.convexity.lagrangian.LagrangianStructure`: the model is not
-    convex, and the certificate is that its Lagrangian is, at the NLP's multipliers.
+    ``lagrangian`` (with ``certify_convex``) is
+    :func:`discopt._lagrangian_certificate.certify` for this model: the model is not
+    convex, and the certificate is that its Lagrangian is, at some multipliers.
     Without it the result is a bare ``iteration_limit`` with no point.
     """
     if abs_gap_tol is not None:
@@ -38862,17 +38862,12 @@ def _solve_continuous(
 
     _lagrangian_cert: Optional[_ConvexNLPCertificate] = None
     if lagrangian is not None:
-        from discopt._lagrangian_certificate import certify
-
         if nlp_result.status == SolveStatus.OPTIMAL and nlp_result.x is not None:
-            _lagrangian_cert = certify(
-                lagrangian,
-                model,
+            _lagrangian_cert = lagrangian(
                 evaluator,
                 nlp_result,
                 lb,
                 ub,
-                gap_tolerance=gap_tolerance,
                 deadline=t_start + time_limit,
             )
         if _lagrangian_cert is None:
