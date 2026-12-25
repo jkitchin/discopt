@@ -543,13 +543,26 @@ class SeparableRowEpigraph:
                 rows.append((line, size, sign * values[row] - f[b0:b1].sum(), f[b0:b1]))
             parts.append(rows)
         out = []
-        for (l0, s0, c0, f0), (l1, s1, c1, f1) in zip(*parts):
+        reach = np.maximum(np.abs(lo), np.abs(hi))
+        for k, ((l0, s0, c0, f0), (l1, s1, c1, f1)) in enumerate(zip(*parts)):
             if not (np.isfinite(l0).all() and np.isfinite(l1).all() and np.isfinite(c0 + c1)):
                 return None
             slack = 1e-9 * (1.0 + s0 + s1)
             if np.any(np.abs(l0 - l1) > slack):
                 return None
-            line = np.where(np.abs(l0) > slack, l0, 0.0)
+            # A column outside the blocks has its own coefficient, however small. On a block's
+            # column a small rest is mostly the round-off of the subtraction: it goes, and the
+            # right-hand side pays for the most it can be worth.
+            inside = np.zeros(l0.size, dtype=bool)
+            inside[
+                self._col[self._ptr[int(self.offsets[k])] : self._ptr[int(self.offsets[k + 1])]]
+            ] = True
+            gone = inside & (np.abs(l0) <= slack) & (l0 != 0.0)
+            shut = reach < _OPEN
+            if np.any(np.abs(l0[gone & ~shut]) > 1e-14 * (1.0 + s0 + s1)[gone & ~shut]):
+                return None
+            paid = float(np.abs(l0[gone & shut]) @ reach[gone & shut])
+            line = np.where(gone, 0.0, l0)
             const0, const1 = c0 - line @ points[0], c1 - line @ points[1]
             mag = 1.0 + np.abs(f0).sum() + np.abs(f1).sum() + abs(c0) + abs(c1)
             mag += float(np.abs(line) @ (np.abs(points[0]) + np.abs(points[1])))
@@ -557,7 +570,7 @@ class SeparableRowEpigraph:
                 return None
             cols = np.flatnonzero(line)
             # The constant is a difference of rounded sums: give the row their spread.
-            out.append((cols, line[cols], -min(const0, const1) + 1e-12 * mag))
+            out.append((cols, line[cols], -min(const0, const1) + 1e-12 * mag + paid))
         return out
 
     def _column_bounds(self) -> list[tuple[float, float]]:

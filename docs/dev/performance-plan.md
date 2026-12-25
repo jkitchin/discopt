@@ -30707,3 +30707,18 @@ model is not known.
 that switches a term. With the first alone `ibs2` is open at 30 s (point 9.78); with the second it is certified in 9 s, 3 of 3. With
 its five all-integer rows left to the first block it lost the certificate in 3 of 3. The rule on the in-house master: a model with
 at least one switched term gives its eligible rows to the second block, any other model goes to the first. No row is split twice.
+
+### 236.6 A second wrong certificate, found in review (2026-12-25)
+
+**Correction to 236.4.** The 16-unit rule for a fixed column was still wrong, and so was the claim that it closed the `test_2190`
+defect. Fixing a column restricts the model, so no width is a tolerance: at 1e9, 16 units of round-off are 3e-6, and under
+an objective of slope 1e6 the midpoint was certified at 1.7205 for an optimum of 0.29 (review of the pull request). The lifted
+point is feasible and its objective agrees with the reduced one, so no later check can see it. A continuous column is
+now a point only when its two bounds are equal, in propagation and in probing.
+
+Cost, 241 models of the panel corpora: 5 keep more columns or rows (`hda` 372 -> 376 columns, `hybriddynamic_fixed` 0 -> 29,
+`hybriddynamic_fixedcc` 59 -> 74, `util` 36 -> 42, `st_e15` two rows fewer); no gastrans582 model changes.
+
+The same review pointed at `SeparableRowEpigraph`: a coefficient below 1e-9 was dropped from the row that adds up the blocks,
+which tightens the row when the column's range is wide. A column outside the blocks keeps its coefficient now, and on a block's column
+the right-hand side pays for what is dropped.

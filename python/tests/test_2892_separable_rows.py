@@ -164,3 +164,23 @@ def test_deterministic_solves_repeat():
     assert runs[0].node_count == runs[1].node_count
     assert runs[0].objective == runs[1].objective
     assert runs[0].bound == runs[1].bound
+
+
+def test_a_tiny_coefficient_on_a_wide_column_stays():
+    """1e-10 on a column up to 1e9 is worth 0.1: dropping it cut off feasible points."""
+    m = dm.Model("tiny")
+    x = m.continuous("x", shape=(4,), lb=0.0, ub=4.0)
+    z = m.binary("z", shape=(4,))
+    w = m.continuous("w", lb=0.0, ub=1e9)
+    for i in range(4):
+        m.subject_to(x[i] <= 4.0 * z[i])
+    # The second small term is on a block's own column.
+    m.subject_to(dm.sum([dm.exp(x[i]) for i in range(4)]) - 1e-10 * w - 1e-10 * x[0] <= 10.0)
+    m.minimize(-dm.sum([x[i] for i in range(4)]) + 1e-12 * w)
+    epi, _ev, lb, _ub = _epigraph(m)
+    ((cols, coef, rhs),) = epi._fixed
+    assert dict(zip(cols.tolist(), coef.tolist()))[8] == -1e-10
+    at = np.concatenate([np.full(4, np.log(10.1 / 4)), np.ones(4), [1e9]])
+    # The row holds here with equality up to the term on ``x[0]``.
+    f, _g = epi._at(at)
+    assert coef @ at[cols] + f.sum() <= rhs + 1e-9

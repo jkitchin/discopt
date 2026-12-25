@@ -58,9 +58,6 @@ use crate::expr::{BinOp, ConstraintRepr, ConstraintSense, ExprId, ExprNode, Mode
 /// Largest violation at a corner of the box with which a row still counts as implied.
 /// Below the absolute feasibility tolerance (1e-6) whatever the row's scale.
 const ROW_MARGIN: f64 = 1e-7;
-/// Width, in units of round-off of the value, at which a continuous column is a point.
-/// Not an absolute or a decimal tolerance: near 1e12 a relative 1e-11 is a range of 10.
-const POINT_ULPS: f64 = 16.0;
 /// A propagated bound beyond this stays out of the model. An open side gives no
 /// McCormick row, a finite huge one gives a row with that number as a coefficient:
 /// with 2147483897 stored on MINLPLib wager's products, bound tightening took 7.9 s
@@ -200,9 +197,12 @@ fn bound_margin(x: f64) -> f64 {
     1e-9 * (1.0 + x.abs())
 }
 
-/// Whether a continuous column's interval is one value up to round-off.
+/// Whether a continuous column's interval is one value: exactly, with no tolerance. Fixing
+/// a column restricts the model, so no width is safe. At 1e9 a range of 16 units of
+/// round-off is 3e-6 wide, and under an objective of slope 1e6 its midpoint was certified
+/// 1.43 above the optimum.
 fn is_point(iv: &Interval) -> bool {
-    iv.hi - iv.lo <= POINT_ULPS * f64::EPSILON * iv.lo.abs().min(iv.hi.abs())
+    iv.lo == iv.hi
 }
 
 fn box_of(model: &ModelRepr) -> Vec<Interval> {
@@ -227,10 +227,8 @@ fn store_box(model: &mut ModelRepr, boxed: &[Interval]) {
         let mut iv = *b;
         if integer {
             iv = snap_integral_interval(iv);
-        } else if is_point(&iv) {
-            let mid = iv.lo + 0.5 * (iv.hi - iv.lo);
-            iv = Interval::new(mid, mid);
-        } else {
+        } else if !is_point(&iv) {
+            // A point is stored as found: a margin would open it again.
             iv = Interval::new(iv.lo - bound_margin(iv.lo), iv.hi + bound_margin(iv.hi));
         }
         if iv.lo < iv.hi {
@@ -702,6 +700,8 @@ mod tests {
     fn a_narrow_range_is_not_a_fixed_column() {
         for (lo, hi) in [
             (1.03885e12, 1.03885e12 + 1.0),
+            (1e9, 1e9 + 3e-6),
+            (1.0, 1.0 + f64::EPSILON),
             (0.0, 1e-300),
             (5.0, 5.0 + 1e-12),
         ] {

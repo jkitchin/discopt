@@ -439,3 +439,23 @@ def test_a_large_convex_model_is_only_substituted(monkeypatch, convex):
     assert on.objective == pytest.approx(off.objective, abs=1e-4)
     assert on.bound <= off.objective + 1e-6
     assert verify_point(m, _flat(m, on.x), with_objective=True).ok
+
+
+@pytest.mark.parametrize("width", [3e-6, 2.4e-7])
+def test_a_narrow_range_under_a_steep_objective_is_not_collapsed(monkeypatch, width):
+    """Fixing a column restricts the model, so no width is a tolerance: ``x`` within 16 units
+    of round-off was fixed at its middle and 1.72 was certified for an optimum of 0.29."""
+    monkeypatch.delenv(PA.FLAG, raising=False)
+    a = 1e9
+    m = dm.Model("narrow")
+    x = m.continuous("x", lb=a, ub=a + width)
+    y = m.continuous("y", lb=0.0, ub=2.0)
+    z = m.continuous("z", lb=-10.0, ub=10.0)
+    m.subject_to(z == 2 * y + 1)
+    m.subject_to(dm.exp(y) >= 1.5)
+    m.minimize(1e6 * (dm.exp(x - a) - 1) + (y - 1) ** 2 + 0.1 * z)
+    r = m.solve(time_limit=60)
+    assert str(r.algorithm_route).startswith(PREFIX)
+    assert r.status == "optimal"
+    assert r.objective == pytest.approx(0.29, abs=1e-4)
+    assert r.bound <= 0.29 + 1e-6
