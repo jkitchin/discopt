@@ -49,7 +49,8 @@ The release procedure that produces these entries is documented in
     itself, and variables that are a copy of another one left out.
   - *Decomposition.* `solve_benders`, `solve_dantzig_wolfe` and `solve_lagrangian`, whose bounds are valid
     for blocks that are not convex. `solve_dantzig_wolfe` prices blocks that are the same once, splits on what
-    they do together, and adds subset-row cuts.
+    they do together, adds subset-row cuts, and uses dynamic programs for lot sizing and
+    knapsacks.
   - *Functions known by values only.* `solve_direct`, and `solve_surrogate` for expensive ones. Neither
     claims a bound.
   - *Disjunctions without big-M.* `solve_cases` branches on the cases, each node with the rows of the chosen ones only, so no row

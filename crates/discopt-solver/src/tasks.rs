@@ -458,7 +458,8 @@ impl Model {
     /// takes, and need bounded solutions.
     ///
     /// Worth it where the blocks are hard to describe but easy to solve, so that the
-    /// bound is better than that of the whole model's relaxation.
+    /// bound is better than that of the whole model's relaxation. Blocks that are the same
+    /// when written out, with their variables in the same order, are solved once for all.
     pub fn solve_dantzig_wolfe(&self, coupling: &[Constr]) -> Result<Outcome, ModelError> {
         self.priced(coupling, true)
     }

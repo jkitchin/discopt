@@ -312,3 +312,45 @@ fn patterns_that_repeat_find_what_a_whole_solve_does() {
         agree(&m.solve_dantzig_wolfe(&rows).unwrap(), &m.solve().unwrap());
     }
 }
+
+/// Items that share what a period can make: each is priced by dynamic programming.
+#[test]
+fn lot_sizing_finds_what_a_whole_solve_does() {
+    let mut infeasible = 0;
+    for seed in 1..=8 {
+        let mut r = Random(seed);
+        let mut m = Model::new();
+        let mut taken = vec![Expr::from(0.0); 4];
+        let mut cost = Expr::from(0.0);
+        for item in 0..3 {
+            // The first two items are the same.
+            let mut r = Random(if item < 2 { 50 + seed } else { seed });
+            let (setup, hold) = (r.int(10, 30), r.int(1, 3));
+            let mut before: Option<Var> = None;
+            for taken in taken.iter_mut() {
+                let made = m.add_var(Continuous, 0.0, 40.0).unwrap();
+                let left = m.add_var(Continuous, 0.0, 40.0).unwrap();
+                let on = m.add_var(Binary, 0.0, 1.0).unwrap();
+                m.add_constraint(-INF, made - 35.0 * on, 0.0).unwrap();
+                let mut flow = made - left;
+                if let Some(before) = before {
+                    flow += 1.0 * before;
+                }
+                let demand = r.int(2, 9);
+                m.add_constraint(demand, flow, demand).unwrap();
+                cost += setup * on + hold * left;
+                *taken += made + 2.0 * on;
+                before = Some(left);
+            }
+        }
+        let most = r.int(18, 34);
+        let rows: Vec<Constr> = (taken.into_iter())
+            .map(|t| m.add_constraint(-INF, t, most).unwrap())
+            .collect();
+        m.set_objective(Minimize, cost).unwrap();
+        let whole = m.solve().unwrap();
+        infeasible += usize::from(whole.status == SolveStatus::Infeasible);
+        agree(&m.solve_dantzig_wolfe(&rows).unwrap(), &whole);
+    }
+    assert!(infeasible > 0 && infeasible < 6, "{infeasible}");
+}

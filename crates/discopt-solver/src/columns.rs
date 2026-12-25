@@ -22,11 +22,15 @@
 //! Foster 1981), and on one block's variable only when neither is left. At the root,
 //! subset-row cuts (Jepsen et al. 2008) are added to the master.
 //!
+//! A block that is one item's lot sizing or a knapsack is priced by dynamic programming
+//! ([`crate::lots`], [`crate::knapsack`]).
+//!
 //! After `discopt/decomposition/lagrangian` and `discopt/decomposition/dantzig_wolfe`.
 
 use crate::benders::near;
 use crate::benders::{arrays, lowered, sign, Run};
 use crate::blocks::{columns, split, Placed, Split, Writer};
+use crate::{knapsack, lots};
 use discopt_core::bnb::point_check::PointCheck;
 use discopt_core::bnb::spatial_build::{BuildRefusal, RefusalKind};
 use discopt_core::bnb::spatial_solve::{Solution, SolveOptions, SolveStatus};
@@ -451,14 +455,24 @@ impl<'a> Pricing<'a> {
             let Some(part) = self.part(k, node, u, violations) else {
                 return Ok(None);
             };
-            let s = run.solve(&part)?;
-            if s.status == SolveStatus::Infeasible {
-                return Ok(None);
-            }
-            let bound = count * s.bound.unwrap_or(f64::NEG_INFINITY);
+            let (bound, x) = match lots::price(&part).or_else(|| knapsack::price(&part)) {
+                Some(None) => return Ok(None),
+                Some(Some((bound, x))) => {
+                    run.nodes += 1; // for the node limit
+                    (Some(bound), Some(x))
+                }
+                None => {
+                    let s = run.solve(&part)?;
+                    if s.status == SolveStatus::Infeasible {
+                        return Ok(None);
+                    }
+                    (s.bound, s.x)
+                }
+            };
+            let bound = count * bound.unwrap_or(f64::NEG_INFINITY);
             total += bound;
             size += bound.abs();
-            let Some(mut x) = s.x else {
+            let Some(mut x) = x else {
                 slope = None;
                 continue;
             };
