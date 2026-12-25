@@ -93,12 +93,32 @@ fn branching(n: usize, rows: usize, squares: f64) -> Model {
     m
 }
 
+/// Products of `n` bounded variables. Its nodes are cheap, so the search ends within the
+/// first second, before the parts of it that go by the clock.
+fn products(n: usize) -> Model {
+    let mut m = Model::new();
+    let x: Vec<_> = (0..n)
+        .map(|_| m.add_var(VarType::Continuous, -1.0, 1.0).unwrap())
+        .collect();
+    let pairs = (0..n).flat_map(|i| (0..i).map(move |j| (i, j)));
+    let gain: Expr = pairs
+        .map(|(i, j)| ((i * 7 + j * 5) % 11) as f64 * x[i] * x[j] - 5.0 * x[i] * x[j])
+        .sum();
+    // Without the squares some best point has every variable at an end.
+    let squares: Expr = x.iter().map(|&v| 6.0 * v.pow(2.0)).sum();
+    m.set_objective(ObjectiveSense::Maximize, gain - squares + x[0])
+        .unwrap();
+    m
+}
+
 #[test]
 fn a_flag_that_stays_down_changes_nothing() {
-    // Few enough nodes to end before a part of the search that depends on the clock.
-    for (n, rows, squares, nodes) in [(60, 20, 0.0, 150), (16, 8, 1.5, 25)] {
+    for (curved, nodes) in [(false, 150), (true, 60)] {
         let answer = |flag| {
-            let mut m = branching(n, rows, squares);
+            let mut m = match curved {
+                true => products(8),
+                false => branching(60, 20, 0.0),
+            };
             m.set_option("threads", 1).unwrap();
             m.set_option("max_nodes", nodes).unwrap();
             m.set_interrupt(flag);
@@ -106,7 +126,7 @@ fn a_flag_that_stays_down_changes_nothing() {
             (s.status, s.nodes, s.objective, s.bound)
         };
         let plain = answer(None);
-        eprintln!("{squares}: {plain:?}");
+        eprintln!("{curved}: {plain:?}");
         assert!(plain.1 > 20, "too few nodes: {plain:?}");
         assert_eq!(plain, answer(Some(Arc::new(AtomicBool::new(false)))));
     }

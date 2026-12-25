@@ -416,7 +416,6 @@ fn direct_needs_values_only() {
     assert_eq!(found.value(k).unwrap(), whole.value(k).unwrap());
     let few = SurrogateOptions {
         max_evaluations: 80,
-        search_evaluations: 300,
         ..SurrogateOptions::default()
     };
     let found = m.solve_surrogate(&few).unwrap();
