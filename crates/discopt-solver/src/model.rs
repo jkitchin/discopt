@@ -1696,7 +1696,7 @@ impl Model {
                         .map(|rows| rows.iter().map(|(b, l, u)| row(b, *l, *u)).collect())
                         .collect(),
                     names: (cases.names.iter())
-                        .map(|z| z.map(&switch).transpose())
+                        .map(|z| z.map(switch).transpose())
                         .collect::<Result<_, _>>()?,
                     parts: parts.clone(),
                 }),

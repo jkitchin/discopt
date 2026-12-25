@@ -1,8 +1,5 @@
 //! The calls beside one global solve, and the constraints that are no rows.
 
-#[path = "disjunctions/mod.rs"]
-mod disjunctions;
-
 use discopt_solver::ObjectiveSense::{Maximize, Minimize};
 use discopt_solver::VarType::{Binary, Continuous, Integer};
 use discopt_solver::{

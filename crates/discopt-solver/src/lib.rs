@@ -37,6 +37,7 @@ mod model;
 mod nl;
 mod outer;
 mod outer_point;
+mod pieces;
 mod piecewise;
 mod poly;
 mod pounce_local;
@@ -69,6 +70,7 @@ pub use model::{Case, Constr, Expr, Function, Model, ModelError, OptionValue, Ou
 pub use nl::solve_nl;
 pub use outer::{OaAnswer, OaEvent};
 pub use outer_point::OaPointOptions;
+pub use pieces::PieceOptions;
 pub use piecewise::Piecewise;
 pub use pounce_local::PounceLocal;
 pub use pricing::{

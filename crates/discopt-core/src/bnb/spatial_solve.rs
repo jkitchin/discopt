@@ -304,6 +304,8 @@ pub enum SolveMethod {
     Surrogate,
     /// Benders or Dantzig-Wolfe decomposition (the `discopt-solver` crate).
     Decomposition,
+    /// MILPs over ever finer pieces of the nonlinear terms (the `discopt-solver` crate).
+    Pieces,
 }
 
 impl SolveMethod {
@@ -318,6 +320,7 @@ impl SolveMethod {
             SolveMethod::Direct => "direct",
             SolveMethod::Surrogate => "surrogate",
             SolveMethod::Decomposition => "decomposition",
+            SolveMethod::Pieces => "pieces",
         }
     }
 }

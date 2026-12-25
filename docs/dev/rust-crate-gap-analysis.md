@@ -135,11 +135,13 @@ Disjunctive programming: every method of `gdp/` has its counterpart. None of the
 | `partition.py` | `disjunctions = split`: one part per group of terms with no variable in common, at most `split_parts` of them, or the parts of `Model::set_split_parts` |
 | `basic_step.py` | `Model::combine_disjunctions`, nested ones too |
 | `propagate.py` | in `cases.rs`: cases that propagation refutes are dropped, and a disjunction with one case left has it. Formulas (`formula.rs`) are evaluated with what is known so far and fix what follows from it, in turn with the bounds |
-| `simplex`, `binary_multiplication` (`_relax/`) | `disjunctions = weights` and `products`, neither needs a bound |
+| `simplex`, `binary_multiplication` (`_relax/`) | `disjunctions = weights` and `products`, neither needs a bound. `weights` is slow here too: 68 s for one small nested model that `products` solves in 0.8 s (debug build) |
 | `user_big_m.py` | not needed: Python takes a given number only if its own interval or LP proves it, and no such number is below the one that `multiple_big_m` computes with the same two |
 | `cuttingplane.py` | not needed: `hull_cuts.rs` separates the same rows inside the convex method, and `hull` has all of them at once |
 | `bilinear.py` | not needed: the hull of `v = b x` for a 0/1 `b` is its four McCormick rows, which `products.rs` and the spatial kernel write |
 | `state.py`, `tree.py` | the inside of `cases.rs`. A case is chosen for good by fixing its name (`set_bounds`) |
+
+Beside `gdp/`: `solvers/piecewise_milp.py` and `mode="outer"` of `nonlinear_to_pwl` are `Model::solve_by_pieces`, a method of its own. On 34 small models of the in-repo MINLPLib set at 10 s (debug build, one run) it proved 24, `solve` 33, with no bound past the other's point; it is the faster one on five. As a step inside the tree it failed its panel in Python (performance-plan §237) and is not ported. `mode="approximate"` claims nothing about the model and is not ported.
 
 ## 7. What stays in Python
 

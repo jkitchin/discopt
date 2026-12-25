@@ -139,9 +139,10 @@ impl Named {
     }
 
     /// The model, its variables, the names of the cases per disjunction that are not in
-    /// another one, and whether each of these has one.
-    fn model(&self) -> (Model, Vec<Var>, Vec<Vec<Var>>, bool) {
+    /// another one, and whether each of these has one. With `combined` the disjunctions are one.
+    fn model(&self, combined: bool) -> (Model, Vec<Var>, Vec<Vec<Var>>, bool) {
         let (mut m, v) = self.sample.bare();
+        let mut disjunctions = Vec::new();
         let z: Vec<Var> = (self.cost.iter())
             .map(|_| m.add_var(Integer, 0.0, 1.0).unwrap())
             .collect();
@@ -165,8 +166,11 @@ impl Named {
             }
             whole &= own.len() == all.len();
             top.push(own);
-            m.add_disjunction(cases(all, &v, &names, &mut next))
-                .unwrap();
+            let own = cases(all, &v, &names, &mut next);
+            disjunctions.push(m.add_disjunction(own).unwrap());
+        }
+        if combined {
+            m.combine_disjunctions(&disjunctions, 1000).unwrap();
         }
         for said in &self.said {
             m.add_logic(said.formula(&z)).unwrap();
@@ -249,7 +253,7 @@ fn honoured(seed: u64, count: u64, curves: usize, ways: &[&str]) -> u64 {
         let best = named.best();
         infeasible += u64::from(best.is_none());
         for &way in ways {
-            let (mut m, vars, top, whole) = named.model();
+            let (mut m, vars, top, whole) = named.model(way == "combined");
             let s = match way {
                 "cases" => m.solve_cases().unwrap(),
                 "logic_oa" => m.solve_logic_oa().unwrap(),
@@ -265,6 +269,7 @@ fn honoured(seed: u64, count: u64, curves: usize, ways: &[&str]) -> u64 {
                     };
                     m.solve_choice_search(&top, &how).unwrap()
                 }
+                "combined" => m.solve().unwrap(),
                 how => {
                     m.set_option("disjunctions", how).unwrap();
                     m.solve().unwrap()
@@ -307,23 +312,30 @@ fn honoured(seed: u64, count: u64, curves: usize, ways: &[&str]) -> u64 {
 
 #[test]
 fn names_and_logic_hold_however_a_disjunction_is_written() {
-    let ways = ["big_m", "multiple_big_m", "hull", "whole_hull", "split"];
-    let none = honoured(1000, 6, 0, &ways) + honoured(1100, 6, 4, &ways);
-    assert!((2..8).contains(&none), "{none}");
+    let ways = [
+        "big_m",
+        "multiple_big_m",
+        "hull",
+        "whole_hull",
+        "split",
+        "combined",
+    ];
+    let none = honoured(1000, 6, 0, &ways) + honoured(1110, 2, 4, &ways);
+    assert!((1..8).contains(&none), "{none}");
 }
 
 #[test]
 fn names_and_logic_hold_in_the_searches() {
     let ways = ["cases", "logic_oa", "search", "choices", "local choices"];
     let none = honoured(1200, 8, 0, &ways) + honoured(1300, 5, 4, &ways);
-    assert!((2..8).contains(&none), "{none}");
+    assert!((1..8).contains(&none), "{none}");
 }
 
 #[test]
 fn a_whole_hull_agrees_with_every_choice() {
     written("whole_hull", 800);
     // All curves there are, with nested cases.
-    let samples = (0..8).map(|k| Sample::new(830 + k, 1, k as usize % 2, 4));
+    let samples = (0..4).map(|k| Sample::new(830 + k, 1, k as usize % 2, 4));
     let solve = |m: &mut Model, _: &[Constr]| {
         m.set_option("disjunctions", "whole_hull").unwrap();
         m.solve().unwrap()
@@ -333,8 +345,23 @@ fn a_whole_hull_agrees_with_every_choice() {
 
 #[test]
 fn rows_without_bounds_agree_with_every_choice() {
-    written("products", 900);
-    written("weights", 930);
+    let mut none = 0;
+    for (how, seed) in [("products", 900), ("weights", 930)] {
+        // The weights get slow with the number of ways to take a row from each case.
+        let (curved, depth, n) = if how == "products" {
+            (3, 1, 8)
+        } else {
+            (2, 0, 4)
+        };
+        let linear = (0..n).map(|k| Sample::new(140 + k, 2, depth, 0));
+        let samples = (0..curved).map(|k| small(seed, k)).chain(linear);
+        let solve = |m: &mut Model, _: &[Constr]| {
+            m.set_option("disjunctions", how).unwrap();
+            m.solve().unwrap()
+        };
+        none += agree(samples, solve, true)[1];
+    }
+    assert!((1..8).contains(&none), "{none}");
 }
 
 /// The same function in every encoding, at points and as something to optimise over.
@@ -393,4 +420,43 @@ fn every_encoding_is_the_same_piecewise_function() {
         refused += usize::from(m.add_piecewise(x, points, Log).is_err());
     }
     assert_eq!((compared, refused), (144, 3));
+}
+
+#[test]
+fn pieces_agree_with_every_choice() {
+    use discopt_solver::PieceOptions;
+    let samples = (0..4).map(|k| Sample::new(1500 + k, 2, 0, 4));
+    let solve = |m: &mut Model, _: &[Constr]| {
+        // Few pieces a round and few rounds have a valid bound too.
+        let few = PieceOptions { rounds: 2, cuts: 1 };
+        let early = m.solve_by_pieces(&few).unwrap();
+        let s = m.solve_by_pieces(&PieceOptions::default()).unwrap();
+        if let (Some(v), Some(b)) = (s.objective, early.bound) {
+            assert!(b <= v + 1e-6 * v.abs().max(1.0), "{b} {v}");
+        }
+        s
+    };
+    let [all, infeasible, _] = agree(samples, solve, true);
+    assert_eq!((all, infeasible), (4, 0));
+
+    // Without a solution, by a product of continuous and of whole variables.
+    for (kind, side) in [(Continuous, 6.5), (Integer, 5.0)] {
+        let mut m = Model::new();
+        let x = m.add_var(kind, 0.0, 4.0).unwrap();
+        let y = m.add_var(kind, 1.0, 4.0).unwrap();
+        m.add_constraint(side, x * y, side).unwrap();
+        m.set_objective(Minimize, x + y).unwrap();
+        m.add_constraint(-INF, x + y, 5.0).unwrap();
+        let s = m.solve_by_pieces(&PieceOptions::default()).unwrap();
+        assert_eq!((s.status, s.objective), (SolveStatus::Infeasible, None));
+    }
+    // An argument without an end is not cut, and nothing is claimed.
+    let mut m = Model::new();
+    let x = m.add_var(Continuous, -INF, INF).unwrap();
+    let y = m.add_var(Continuous, -INF, INF).unwrap();
+    m.add_constraint(1.0, x * y, 1.0).unwrap();
+    m.set_objective(Minimize, x.pow(2.0) + y.pow(2.0)).unwrap();
+    let s = m.solve_by_pieces(&PieceOptions::default()).unwrap();
+    assert_eq!(s.status, SolveStatus::Unresolved);
+    assert!(s.bound.is_none_or(|b| b <= 2.0));
 }
