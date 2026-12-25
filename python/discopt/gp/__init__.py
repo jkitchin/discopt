@@ -236,7 +236,17 @@ def _classify_gp_body(model: Model) -> Optional[GPStructure]:
     checked the strict-positivity of every variable's lower bound before
     calling this — that gate is the soundness precondition of the posynomial
     recogniser, and this body does not re-check it.
+
+    The recogniser recurses once per term of a sum written with ``+``, so the walk has
+    the headroom of the other walks over a model (lukvle10 has thousands of terms).
     """
+    from discopt._relax.factorable_reform import _run_factorable_with_headroom
+
+    return _run_factorable_with_headroom(model, lambda: _classify_gp_walk(model))
+
+
+def _classify_gp_walk(model: Model) -> Optional[GPStructure]:
+    """The walk of :func:`_classify_gp_body`."""
     # Callers guarantee a non-None objective (both check it before delegating);
     # assert it so the type narrows and the contract is explicit.
     assert model._objective is not None

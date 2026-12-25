@@ -565,3 +565,19 @@ def test_gp_keeps_a_term_with_a_tiny_coefficient(coeff):
             lo, hi = (mid, hi) if coeff * mid**1.5 * v**1.7 + mid / v <= 1.009 else (lo, mid)
         best = max(best, lo)
     assert r.objective == pytest.approx(best, rel=1e-4)
+
+
+def test_a_sum_deeper_than_the_recursion_limit_is_classified():
+    """lukvle10 raised ``RecursionError``: the walk went one frame down per ``+``."""
+    n = 3000
+    m = Model("long_sum")
+    x = m.continuous("x", shape=(n,), **POS)
+    total = x[0] + 1 / x[0]
+    for i in range(1, n):
+        total = total + x[i]
+    m.minimize(total)
+    struct = classify_gp(m)
+    assert struct is not None
+    assert len(struct.objective.monomials) == n + 1
+    m.minimize(total - 2 * x[1])
+    assert classify_gp(m) is None
