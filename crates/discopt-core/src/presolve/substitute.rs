@@ -156,6 +156,9 @@ const INTEGRAL_TOL: f64 = 1e-12;
 /// `SCIPisZero` (`numerics/epsilon`, absolute 1e-9); this is the relative,
 /// round-off-sized form of the same rule.
 const CANCEL_REL: f64 = 1e-12;
+/// Largest factor, either way, by which an aggregation may rescale a column that occurs
+/// in a nonlinear term.
+const MAX_NONLINEAR_SCALE: f64 = 1e3;
 
 /// How an eliminated variable is recovered from the reduced solution.
 #[derive(Debug, Clone, PartialEq)]
@@ -500,6 +503,14 @@ pub fn substitute_variables_with(
                     let m = -other / pivot;
                     let q = r / pivot;
                     if !m.is_finite() || !q.is_finite() || m == 0.0 {
+                        return None;
+                    }
+                    // A column inside a nonlinear term keeps its scale: `x = 1e-5 n`
+                    // puts 1e-5 into every such term (portfol_roundlot, 2 s -> 22 s).
+                    let nonlinear = occ.as_ref().is_some_and(|o| !o.nonlinear[e].is_empty());
+                    if nonlinear
+                        && !(1.0 / MAX_NONLINEAR_SCALE..=MAX_NONLINEAR_SCALE).contains(&m.abs())
+                    {
                         return None;
                     }
                     if is_integer(model, e) {

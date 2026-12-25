@@ -56,8 +56,7 @@ twice, and interval arithmetic widens every enclosure through it (on ``st_e32`` 
 positions alone, or that share no row with their source where either is nonlinear.
 See performance-plan §154 and §228.3.
 
-Default OFF (``DISCOPT_PRESOLVE_APPLY=1`` opts in): its panel failed CLAUDE.md §5
-bar 1 on one instance; see :func:`apply_enabled` and the flag-retirement audit row.
+Default ON (``DISCOPT_PRESOLVE_APPLY=0`` opts out); see :func:`apply_enabled`.
 """
 
 from __future__ import annotations
@@ -82,6 +81,10 @@ FLAG = "DISCOPT_PRESOLVE_APPLY"
 #: earlier 25%, since the pass probes (#2892): five of 495 models used up any budget, and
 #: the gastrans582 models need 0.3 s.
 _BUILD_SHARE = 0.10
+
+#: Share of the reduced solve's limit that must be left for a point the original
+#: refuses to be answered by solving the original rather than withheld.
+_RESOLVE_SHARE = 0.10
 #: The route runs only when the pass removes at least this share of the model's
 #: scalar columns: the property that selected its graduation panel (264 MINLPLib
 #: instances, performance-plan §154.4). Below it (about 320 MINLPLib instances) it
@@ -91,18 +94,15 @@ _MIN_REDUCTION = 0.10
 
 
 def apply_enabled() -> bool:
-    """The route is default OFF; ``DISCOPT_PRESOLVE_APPLY=1`` opts in.
+    """The route is default ON; ``DISCOPT_PRESOLVE_APPLY=0`` solves the model as written.
 
-    The CLAUDE.md §5 panel (performance-plan §154.4): 264 MINLPLib instances
-    with >= 10% of columns removable, 3 reps, 0 wrong and 0 lifted points
-    rejected; certified +3 net, wall -6% on the certified set, incumbents -4 net.
-    Bar 1 is not met: one instance (ann_fermentation_exp) certifies OFF and not
-    ON in every rep, so the owner shipped it default OFF (2026-12-13). What would
-    change that: a structural cause for that loss (the root bound is identical in
-    both arms and the branching-set hypothesis is falsified, §154.4), declined on
-    or fixed, and a panel re-run that meets bar 1.
+    Its first panel (performance-plan §154.4) failed CLAUDE.md §5 bar 1 on
+    ann_fermentation_exp, so the owner shipped it OFF (2026-12-13). That loss was
+    fixed (§155), the pass became the full presolve loop, and on the §228.3 panel (203
+    models, 20 s, 2 reps) it had 0 wrong answers, no certificate lost in both reps,
+    and certified 127 -> 135 and 130 -> 135. The owner turned it on (2026-12-25).
     """
-    return os.environ.get(FLAG, "0").strip().lower() in ("1", "true", "on", "yes")
+    return os.environ.get(FLAG, "1").strip().lower() not in ("0", "false", "off", "no")
 
 
 def _decline_reason(model: "Model") -> Optional[str]:
@@ -195,6 +195,9 @@ def try_solve(
     if list(pristine.var_names()) != names:
         logger.info("%s: not reducing %r (repr columns differ from the model's)", FLAG, model.name)
         return None
+    if not pristine.is_scalar_dag():
+        logger.info("%s: not reducing %r (it uses whole arrays)", FLAG, model.name)
+        return None
     left = max(0.0, deadline - time.perf_counter())
     build_budget = _role2_build_budget(_BUILD_SHARE * left, left, _deterministic(solve_args))
     reduced_repr, chain, shrunk = pristine.shrink(time_limit=build_budget)
@@ -219,6 +222,12 @@ def try_solve(
             100 * _MIN_REDUCTION,
         )
         return None
+    n_orig = int(sum(int(v.size) for v in model._variables))
+    if reduced_repr.n_vars == 0:
+        # No columns to build a model on; a row left over is a constant relation, which
+        # the check of the one point on the original covers.
+        n_rows = int(pristine.n_constraints)
+        return _single_point(model, chain, n_orig, n_rows, time.perf_counter() - t0, t0)
     # Names come from the model, already validated there; a GDP lowering's
     # auxiliaries keep their reserved names in the copy.
     reduced = model_from_repr(reduced_repr, model.name, allow_generated_names=True)
@@ -227,7 +236,6 @@ def try_solve(
     # Neither repr is read again: release them before the solve, whose peak memory
     # they would otherwise add to (acopf_caseactivsg25k_qcqp was killed at 4.5 GB).
     del pristine, reduced_repr
-    n_orig = int(sum(int(v.size) for v in model._variables))
     n_red = int(sum(int(v.size) for v in reduced._variables))
     build_s = time.perf_counter() - t0
     logger.info(
@@ -242,8 +250,6 @@ def try_solve(
         build_s,
     )
 
-    if n_red == 0:
-        return _single_point(model, chain, n_orig, rows_before, build_s, t0)
     mismatch = _objective_mismatch(model, reduced, chain)
     if mismatch is not None:
         logger.warning("%s: not reducing %r (%s)", FLAG, model.name, mismatch)
@@ -274,27 +280,35 @@ def try_solve(
         return None
 
     route = f"[presolve-apply {n_orig}->{n_red} cols] {res.algorithm_route or ''}".strip()
-    out = SolveResult(
-        status=res.status,
-        objective=res.objective,
-        bound=res.bound,
-        gap=res.gap,
-        x=None,
-        wall_time=time.perf_counter() - t0,
-        node_count=res.node_count,
-        solver_stats=stats,
-        gap_certified=bool(res.gap_certified),
-        algorithm_route=route,
-    )
+    x_red, dual_found = res.x, res.constraint_duals is not None
+    # The solve's own result, less what is indexed by the reduced model's columns and
+    # rows. The rest (root and node statistics, bound source, trace) describes the run.
+    out = res
+    out.x = None
+    for by_index in (
+        "constraint_duals",
+        "bound_duals_lower",
+        "bound_duals_upper",
+        "pounce_qp_iterate",
+        "infeasibility_certificate",
+        "last_iterate",
+        "last_iterate_violation",
+        "pinned_bounds",
+    ):
+        setattr(out, by_index, None)
+    out.wall_time = time.perf_counter() - t0
+    out.solver_stats = stats
+    out.algorithm_route = route
     out._model = model
-    if res.x is None or res.objective is None:
+    if x_red is None or out.objective is None:
         return out
+    obj = float(out.objective)
 
     # Presolve can fix every column (the reduced model is then empty): lift the
     # empty point, so the chain alone determines the answer.
     flat_red = np.concatenate(
         [np.zeros(0)]
-        + [np.ravel(np.asarray(res.x[v.name], dtype=np.float64)) for v in reduced._variables]
+        + [np.ravel(np.asarray(x_red[v.name], dtype=np.float64)) for v in reduced._variables]
     )
     flat = np.asarray(chain.postsolve(flat_red.tolist()), dtype=np.float64)
     if flat.size != n_orig:
@@ -309,6 +323,15 @@ def try_solve(
     out.x = x
     check = verify_point(model, flat, with_objective=True)
     if not check.ok:
+        if deadline - time.perf_counter() > _RESOLVE_SHARE * float(args["time_limit"]):
+            # The lift scales the reduced solve's row errors, so a point within
+            # tolerance there can miss it here. With time left, solve the original.
+            logger.warning(
+                "%s: the lifted point fails the original model (%s); solving the original",
+                FLAG,
+                check.reason,
+            )
+            return None
         logger.error(
             "%s: the lifted point fails the original model (%s); withholding it",
             FLAG,
@@ -322,7 +345,6 @@ def try_solve(
         stats["presolve_apply/lifted_point_refused"] = 1.0
         return out
     if check.objective is not None:
-        obj = float(res.objective)
         if abs(float(check.objective) - obj) > 1e-6 * max(1.0, abs(obj)):
             # The substitution is not exact on this model to this tolerance (an
             # ill-scaled row: coefficients near 1e14 in #1956's test), so the reduced
@@ -335,7 +357,28 @@ def try_solve(
                 obj,
             )
             return None
+    if dual_found:
+        _recover_duals(model, out, flat, deadline)
     return out
+
+
+def _recover_duals(model: "Model", out: "SolveResult", flat: np.ndarray, deadline: float) -> None:
+    """Fill the multipliers of the original rows and box: the reduced solve had some, for
+    rows the caller does not know. The integer-fixed NLP is solved again on the original
+    from the lifted point, as the MIP-NLP route does (#1059). Nothing else changes."""
+    from discopt.solver import _recover_nlp_duals_at_incumbent, _role2_horizon
+
+    left = max(0.0, deadline - time.perf_counter())
+    budget = _role2_horizon(min(5.0, left))
+    if left <= 0.0:
+        return
+    try:
+        cd, lo, up = _recover_nlp_duals_at_incumbent(model, flat, time_budget=budget)
+    except Exception as exc:  # noqa: BLE001 - reporting only, logged
+        logger.warning("%s: no duals for %r (%s)", FLAG, model.name, exc)
+        return
+    if cd is not None:
+        out.constraint_duals, out.bound_duals_lower, out.bound_duals_upper = cd, lo, up
 
 
 def _probe_value(lb: float, ub: float) -> float:

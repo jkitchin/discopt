@@ -27,11 +27,13 @@ The release procedure that produces these entries is documented in
 
 ### Changed
 
-- **`DISCOPT_PRESOLVE_APPLY=1` now shrinks the model much further before solving it (#2892).** Bound
-  propagation, removal of redundant and parallel rows, probing of the integer variables and substitution
-  run in one loop until nothing changes. A `gastrans582` model goes from 2186 variables to about 706 in
-  0.3 s, and the feasible ones solve in 7 to 21 s where several timed out. Over 183 models
-  at 20 s, 15% less time and 5 to 8 more certified. The flag is still off by default.
+- **Nonlinear models are shrunk before they are solved (#2892).** Bound propagation, removal of redundant
+  and parallel rows, probing of the integer variables and substitution run in one loop until nothing
+  changes; the smaller model is solved and its point is mapped back and checked on yours. It applies when at
+  least 10% of the variables go, and not to LPs, MILPs or models that use whole arrays. A `gastrans582` model
+  goes from 2186 variables to about 706 in 0.3 s, and the feasible ones solve in 7 to 21 s where several
+  timed out. Over 183 models at 20 s, about 15% less time and 2 to 8 more certified. `algorithm_route` then starts
+  with `[presolve-apply N->M cols]`. `DISCOPT_PRESOLVE_APPLY=0` opts out.
 - **The native spatial kernel dives while it searches (#2892).** After branching it solves the
   child on the narrower side of the split next, as long as the gap is wide, instead of always the
   node with the lowest bound. It now finds points on models where it found none: `wastewater05m2`
@@ -57,6 +59,8 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **`tuning=` is kept when a solve hands a rewritten model to a nested solve (#2892).** The nested solve
+  took the forwarded object for an absent one and went to the native kernel, which does not read it.
 - **An integer power above 2147483647 no longer reaches the native spatial kernel (#2892).** The
   kernel keeps the exponent in 32 bits: `x**1e19` in a constraint raised `OverflowError`, and
   `x**(2**32 + 2)` was read as `x**2`. Such a model is solved on the Python route.

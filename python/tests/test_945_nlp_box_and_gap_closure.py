@@ -93,6 +93,7 @@ def test_nlp_path_point_stays_inside_its_declared_box():
 
 
 @pytest.mark.smoke
+@pytest.mark.usefixtures("no_presolve_apply")
 def test_bound_relaxation_damage_is_not_bounded_by_the_relaxation_itself():
     """A squared row turns a 1e-8 bound relaxation into a 1e-4 error in ``x``.
 

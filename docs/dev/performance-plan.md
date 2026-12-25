@@ -29845,7 +29845,7 @@ result, `nl_dive` does not find the points it finds on SCIP's reduced files.
 ### 228.3 The presolve loop (2026-12-25)
 
 `presolve/shrink.rs` (`ModelRepr.shrink`) does what section 228.2 asked for, and the presolve-apply route solves its result.
-`DISCOPT_PRESOLVE_APPLY` stays OFF by default. One round propagates the box and stores it, drops the linear rows it implies,
+`DISCOPT_PRESOLVE_APPLY` was OFF by default when this was measured; it is ON since section 228.4. One round propagates the box and stores it, drops the linear rows it implies,
 merges parallel rows (an opposite pair becomes an equality) and substitutes. When that changes nothing it probes the integer
 columns with two values left. `cold17`: 2186 columns, 250 integers and 3732 rows become 706, 101 and 1592 in 0.28 s (SCIP: 614, 78,
 1036).
@@ -29878,3 +29878,40 @@ the starting heuristic then misses its slot. `tls7` lost its point in one too. `
 
 A column inside a nonlinear term is now also aggregated, but only onto a column it shares no row with where either is nonlinear,
 so the widening of section 154.1 (`st_e32`) cannot come back. Implied rows, parallel rows and substitution read scalar columns only.
+
+### 228.4 On by default, and what the panels had missed (2026-12-25)
+
+The owner turned `DISCOPT_PRESOLVE_APPLY` on. The whole fast suite then ran with the route active for the first time (about 27,700
+tests): 58 failed or errored. Some of those were defects of the route that no panel had shown, because a panel of library models
+has no such data:
+
+- **A wrong certificate.** A continuous column counted as fixed when its width was below 1e-11 of its value. At 1.04e12 that is
+  a range of 10: `x` in `[a, a + 1]` was fixed at its middle and the model of `test_2190` was certified at 1 instead of 0. A column
+  is a point only when its ends are within 16 round-off units now. The implied-row margin lost its
+  relative part for the same reason: an implied row may be violated by 1e-7, whatever its scale.
+- **Crashes on models that use whole arrays.** `model_from_repr` has no form for slices, reductions and array arithmetic. The
+  route declines such models (`ModelRepr.is_scalar_dag`); a model where every column was fixed but a row was left crashed too.
+- **A dropped option.** The nested solve compared the forwarded `tuning=` with itself, took it for absent and used the native
+  kernel. Recentring's nested solve had the same defect.
+- **Lost fields.** The route returned a bare result: no duals, no bound source, no root statistics, no `nlp_bb`. It edits the
+  solver's own result now and recovers the duals on the original, as the MIP-NLP route does.
+- **A withheld answer.** A lifted point that misses the original's tolerance (the lift scales row errors) was withheld with time
+  left. The original is solved now, and the point is withheld only near the time limit.
+
+The other failures are tests of one component that read `algorithm_route` or replace a function; they pin the route off (fixture
+`no_presolve_apply`).
+
+The wrong certificate was in the opt-in version of 228.3, whose two panels reported 0 wrong. That claim held for the 203 models
+and no further.
+
+`portfol_roundlot` went from 2.4 to 22 s: weights in [0, 1] inside the nonlinear rows were replaced by `1e-5 n`. A column that
+occurs nonlinearly is no longer rescaled by more than 1e3 either way. That model was not in the panel's corpus, nor were 37 others of
+`python/tests/data/minlplib`. On those 38, 20 s, 2 repetitions: 0 wrong, `ex1252` newly certified in both, none lost.
+
+**The 203 models again, 20 s, 1 repetition:** 0 wrong in 766 checks, certified 126 -> 128, points 195 -> 195, SGM wall on the 183
+5.82 -> 4.90 s. That is less than the 127 -> 135 and 130 -> 135 of section 228.3. This build stored propagated bounds with a tighter margin
+(1e-13 of the value instead of 1e-9), which moved `syn40m04hfsg` from 48 to 81 nodes. The old margin only loosens bounds, so it is
+sound, and it is back: on 48 `syn`/`rsyn` models it certified 47 runs against 44 (0 wrong; stopped at 131 of 192 runs). The 203 models were not run a third time
+on the final build. The gain on certified models is therefore best read as 2 to 8, much of it on models that finish near the limit;
+the 15% of time is the steadier result.
+

@@ -211,6 +211,52 @@ impl PyModelRepr {
         Ok(count)
     }
 
+    /// Whether every row and the objective are built from scalars: each array block is
+    /// read one element at a time. `model_from_repr` rebuilds such a model faithfully;
+    /// it has no form for slices, reductions and array arithmetic.
+    fn is_scalar_dag(&self) -> bool {
+        use discopt_core::expr::{ExprId, ExprNode, IndexSpec};
+        let arena = &self.inner.arena;
+        let mut seen: std::collections::HashSet<ExprId> = std::collections::HashSet::new();
+        let mut stack: Vec<ExprId> = self.inner.constraints.iter().map(|c| c.body).collect();
+        stack.push(self.inner.objective);
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            match arena.get(id) {
+                ExprNode::Constant(_) => {}
+                ExprNode::ConstantArray(_, shape)
+                | ExprNode::Variable { shape, .. }
+                | ExprNode::Parameter { shape, .. } => {
+                    if !shape.is_empty() {
+                        return false;
+                    }
+                }
+                ExprNode::Index { base, index } => {
+                    let rank = match arena.get(*base) {
+                        ExprNode::Variable { shape, .. } => shape.len(),
+                        _ => return false,
+                    };
+                    let full = match index {
+                        IndexSpec::Scalar(_) => rank == 1,
+                        IndexSpec::Tuple(v) => v.len() == rank,
+                        IndexSpec::Multi(_) => false,
+                    };
+                    if !full {
+                        return false;
+                    }
+                }
+                ExprNode::BinaryOp { left, right, .. } => stack.extend([*left, *right]),
+                ExprNode::UnaryOp { operand, .. } => stack.push(*operand),
+                ExprNode::FunctionCall { args, .. } => stack.extend(args.iter().copied()),
+                ExprNode::SumOver { terms } => stack.extend(terms.iter().copied()),
+                ExprNode::MatMul { .. } | ExprNode::Sum { .. } => return false,
+            }
+        }
+        true
+    }
+
     /// Is the objective linear?
     fn is_objective_linear(&self) -> bool {
         self.inner.arena.is_linear(self.inner.objective)

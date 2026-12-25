@@ -31,7 +31,7 @@
 //! Every step keeps the feasible set up to round-off. Propagation, the union of two
 //! probes and the equalities of step 5 are implied by the rows and the box. Only after
 //! the box is *stored* is a row that it implies dropped, so what the row said is still
-//! in the model. A propagated bound of a continuous column is stored [`BOUND_MARGIN`]
+//! in the model. A propagated bound of a continuous column is stored [`bound_margin`]
 //! looser than found, and an implied row may be violated by [`ROW_MARGIN`] at a corner
 //! of the box: both enlarge the feasible set, so a dual bound of the result is a
 //! bound of the input. Only the substitutions change the columns; they are the
@@ -55,13 +55,12 @@ use super::substitute::{
 };
 use crate::expr::{BinOp, ConstraintRepr, ConstraintSense, ExprId, ExprNode, ModelRepr, VarType};
 
-/// Relative margin by which a propagated bound of a continuous column is loosened
-/// before it is stored.
-const BOUND_MARGIN: f64 = 1e-9;
-/// Relative margin within which the box implies a linear row.
-const ROW_MARGIN: f64 = 1e-9;
-/// Relative width at which a continuous column counts as fixed.
-const FIX_WIDTH: f64 = 1e-11;
+/// Largest violation at a corner of the box with which a row still counts as implied.
+/// Below the absolute feasibility tolerance (1e-6) whatever the row's scale.
+const ROW_MARGIN: f64 = 1e-7;
+/// Width, in units of round-off of the value, at which a continuous column is a point.
+/// Not an absolute or a decimal tolerance: near 1e12 a relative 1e-11 is a range of 10.
+const POINT_ULPS: f64 = 16.0;
 /// A propagated bound beyond this stays out of the model. An open side gives no
 /// McCormick row, a finite huge one gives a row with that number as a coefficient:
 /// with 2147483897 stored on MINLPLib wager's products, bound tightening took 7.9 s
@@ -195,6 +194,17 @@ pub fn shrink_model(
     (history, chain, stats)
 }
 
+/// How far a propagated bound `x` of a continuous column is loosened before it is
+/// stored: well above the round-off of the propagation.
+fn bound_margin(x: f64) -> f64 {
+    1e-9 * (1.0 + x.abs())
+}
+
+/// Whether a continuous column's interval is one value up to round-off.
+fn is_point(iv: &Interval) -> bool {
+    iv.hi - iv.lo <= POINT_ULPS * f64::EPSILON * iv.lo.abs().min(iv.hi.abs())
+}
+
 fn box_of(model: &ModelRepr) -> Vec<Interval> {
     model.variables.iter().map(seed_block_interval).collect()
 }
@@ -217,14 +227,11 @@ fn store_box(model: &mut ModelRepr, boxed: &[Interval]) {
         let mut iv = *b;
         if integer {
             iv = snap_integral_interval(iv);
-        } else if iv.hi - iv.lo <= FIX_WIDTH * (1.0 + iv.lo.abs()) {
+        } else if is_point(&iv) {
             let mid = iv.lo + 0.5 * (iv.hi - iv.lo);
             iv = Interval::new(mid, mid);
         } else {
-            iv = Interval::new(
-                iv.lo - BOUND_MARGIN * (1.0 + iv.lo.abs()),
-                iv.hi + BOUND_MARGIN * (1.0 + iv.hi.abs()),
-            );
+            iv = Interval::new(iv.lo - bound_margin(iv.lo), iv.hi + bound_margin(iv.hi));
         }
         if iv.lo < iv.hi {
             if iv.lo.abs() > MAX_STORED_BOUND {
@@ -262,6 +269,8 @@ fn drop_implied_rows(model: &mut ModelRepr) -> usize {
                 return true;
             };
             let (mut lo, mut hi) = (row.constant, row.constant);
+            // What storing the bounds loosened added to the row's activity.
+            let mut margin = 1e-9;
             for &(b, a) in &row.terms {
                 let v = &model.variables[b];
                 let (Some(&l), Some(&u)) = (v.lb.first(), v.ub.first()) else {
@@ -280,8 +289,10 @@ fn drop_implied_rows(model: &mut ModelRepr) -> usize {
                 let (l, u) = (end(l), end(u));
                 lo += a * if a > 0.0 { l } else { u };
                 hi += a * if a > 0.0 { u } else { l };
+                margin += a.abs() * bound_margin(l.abs().max(u.abs()));
             }
-            let tol = ROW_MARGIN * (1.0 + c.rhs.abs());
+            // An open side makes the margin infinite and the activity too.
+            let tol = margin.min(ROW_MARGIN);
             let le = hi <= c.rhs + tol;
             let ge = lo >= c.rhs - tol;
             // A NaN activity compares false, so the row stays.
@@ -388,7 +399,7 @@ fn probe(
                             let s = snap_integral_interval(*b);
                             (s.lo == s.hi).then_some(s.lo)
                         } else {
-                            (b.hi - b.lo <= FIX_WIDTH * (1.0 + b.lo.abs())).then_some(b.lo)
+                            is_point(b).then_some(b.lo)
                         }
                     };
                     if scalar[i] && !is_image[i] && !is_image[j] && best[i].hi > best[i].lo {
@@ -667,6 +678,54 @@ mod tests {
         };
         assert_eq!(run(5), 5);
         assert_eq!(run(300), 12);
+    }
+
+    /// `x = m n` with `x` nonlinear is applied only for a moderate `m`.
+    #[test]
+    fn a_nonlinear_column_is_not_rescaled_by_much() {
+        for (m, gone) in [(0.5, true), (1e-5, false), (1e5, false)] {
+            let mut b = Build::new();
+            let x = b.var(0.0, 4.0, VarType::Continuous);
+            let w = b.var(0.0, 3.0, VarType::Continuous);
+            let n = b.var(0.0, 4.0 / m, VarType::Continuous);
+            b.row(&[(x, 1.0), (n, -m)], &[], Eq, 0.0);
+            b.row(&[(w, 1.0)], &[(x, w, 1.0)], Le, 5.0);
+            b.row(&[(n, 1.0)], &[(n, w, 1.0)], Le, 5.0 / m);
+            let model = b.done(&[(w, -1.0), (x, -1.0)], &[]);
+            let (_, chain, _) = shrink_model(&model, ShrinkOptions::default());
+            assert_eq!(!chain.is_empty(), gone, "factor {m}");
+        }
+    }
+
+    /// Neither a wide range at a large value nor a tiny range at zero is a point.
+    #[test]
+    fn a_narrow_range_is_not_a_fixed_column() {
+        for (lo, hi) in [
+            (1.03885e12, 1.03885e12 + 1.0),
+            (0.0, 1e-300),
+            (5.0, 5.0 + 1e-12),
+        ] {
+            let mut b = Build::new();
+            let x = b.var(lo, hi, VarType::Continuous);
+            let w = b.var(0.0, 1.0, VarType::Continuous);
+            b.row(&[(w, 1.0)], &[(x, w, 1e-14)], Le, 0.9);
+            let m = b.done(&[(x, 1.0)], &[]);
+            let (models, chain, _) = shrink_model(&m, ShrinkOptions::default());
+            let v = &models.last().unwrap().variables[0];
+            assert!(chain.is_empty(), "[{lo}, {hi}] was fixed");
+            assert_eq!((v.lb[0], v.ub[0]), (lo, hi));
+        }
+    }
+
+    /// A row violated by more than the feasibility tolerance stays, however large its
+    /// right-hand side.
+    #[test]
+    fn a_large_right_hand_side_does_not_excuse_a_violation() {
+        let mut b = Build::new();
+        let x = b.var(0.0, 1e9 + 1.0, VarType::Continuous);
+        b.row(&[(x, 1.0)], &[], Le, 1e9);
+        let mut m = b.done(&[(x, -1.0)], &[]);
+        assert_eq!(drop_implied_rows(&mut m), 0);
     }
 
     #[test]

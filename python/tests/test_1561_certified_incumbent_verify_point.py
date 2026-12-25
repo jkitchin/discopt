@@ -112,6 +112,7 @@ def test_the_fixture_point_fails_verify_point():
 
 
 @pytest.mark.parametrize("nonlinear", [True, False], ids=["snapshot", "no-snapshot"])
+@pytest.mark.usefixtures("no_presolve_apply")
 def test_a_certified_point_that_fails_verify_point_is_decertified(
     monkeypatch, no_kernel, nonlinear
 ):
@@ -138,6 +139,7 @@ def test_an_integral_certified_point_keeps_its_certificate(monkeypatch, no_kerne
     assert "certificate/incumbent_unverified" not in (res.solver_stats or {})
 
 
+@pytest.mark.usefixtures("no_presolve_apply")
 def test_the_convex_kernel_return_is_checked_too(monkeypatch):
     """The kernel returns before ``solve_model`` and the #772 screen; the
     backstop must run on that return as well."""
@@ -247,6 +249,7 @@ def _extending_route(monkeypatch, result, *, aux_in_x: bool):
 
 
 @pytest.mark.parametrize("aux_in_x", [True, False], ids=["aux-in-x", "aux-not-in-x"])
+@pytest.mark.usefixtures("no_presolve_apply")
 def test_a_solve_that_appends_variables_keeps_a_valid_certificate(monkeypatch, no_kernel, aux_in_x):
     m = _model(nonlinear=True)
     n_declared = len(m._variables)
@@ -263,6 +266,7 @@ def test_a_solve_that_appends_variables_keeps_a_valid_certificate(monkeypatch, n
     assert "certificate/incumbent_unverified" not in (res.solver_stats or {})
 
 
+@pytest.mark.usefixtures("no_presolve_apply")
 def test_an_extended_solve_still_decertifies_a_bad_declared_point(monkeypatch, no_kernel):
     """Judging the declared columns must not become judging nothing."""
     m = _model(nonlinear=True)

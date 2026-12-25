@@ -4,7 +4,7 @@ The route (``discopt/modeling/_presolve_apply.py``) builds the model's Rust repr
 runs the linear substitution to a fixed point, solves the reduced model and maps
 the point back through the postsolve chain. These tests pin:
 
-* the flag is default OFF (``=1`` opts in) and the route records itself in
+* the flag is default ON (``=0`` opts out) and the route records itself in
   ``algorithm_route``;
 * the lifted point holds every ORIGINAL row and its objective equals the reduced
   one (min and max sense, scalar and vector variables);
@@ -14,7 +14,8 @@ the point back through the postsolve chain. These tests pin:
   equalities (SCIP's multi-aggregation) are reduced, and the lifted point is
   integral and feasible;
 * a reduced ``infeasible`` falls back to the original solve;
-* a lifted point the original rejects is withheld (#772 guard), not reported.
+* a lifted point the original rejects is not reported: the original is solved while
+  time is left, and the point is withheld (#772 guard) once it is not.
 """
 
 from __future__ import annotations
@@ -57,16 +58,14 @@ def _chain(sense="min"):
     return m
 
 
-def test_flag_is_default_off_and_opts_in(monkeypatch):
+def test_flag_is_default_on_and_opts_out(monkeypatch):
     monkeypatch.delenv(PA.FLAG, raising=False)
-    assert not PA.apply_enabled()
-    r = _chain().solve(time_limit=30)
-    assert not str(r.algorithm_route or "").startswith(PREFIX)
-    monkeypatch.setenv(PA.FLAG, "1")
     assert PA.apply_enabled()
     assert str(_chain().solve(time_limit=30).algorithm_route).startswith(PREFIX)
     monkeypatch.setenv(PA.FLAG, "0")
     assert not PA.apply_enabled()
+    r = _chain().solve(time_limit=30)
+    assert not str(r.algorithm_route or "").startswith(PREFIX)
 
 
 @pytest.mark.parametrize("sense", ["min", "max"])
@@ -118,21 +117,32 @@ def test_reduced_infeasible_falls_back_to_the_original(flag_on):
     assert not str(r.algorithm_route or "").startswith(PREFIX)
 
 
-def test_lifted_point_rejected_by_the_original_is_withheld(flag_on, monkeypatch):
+@pytest.mark.parametrize("time_left", [True, False])
+def test_lifted_point_rejected_by_the_original_is_not_reported(flag_on, monkeypatch, time_left):
     import discopt.validation.feasibility as F
+
+    if not time_left:
+        monkeypatch.setattr(PA, "_RESOLVE_SHARE", 1.0)
 
     m = _chain()
     real = F.verify_point
+    refused = []
 
     def fail_on_original(model, *a, **k):
-        # Only the route's check of the ORIGINAL model fails; the reduced solve's
+        # Only the route's (first) check of the ORIGINAL model fails; the solves'
         # own guards see the real verifier.
-        if model is m:
+        if model is m and not refused:
+            refused.append(1)
             return VerifyResult(False, None, "forced")
         return real(model, *a, **k)
 
     monkeypatch.setattr(F, "verify_point", fail_on_original)
     r = m.solve(time_limit=30)
+    assert refused
+    if time_left:
+        assert not str(r.algorithm_route or "").startswith(PREFIX)
+        assert r.status == "optimal" and real(m, _flat(m, r.x)).ok
+        return
     assert str(r.algorithm_route).startswith(PREFIX)
     assert r.x is None and r.objective is None
     assert r.status == "error" and not r.gap_certified
@@ -318,3 +328,81 @@ def test_objective_mismatch_is_caught_before_the_solve():
     assert PA._objective_mismatch(_two_col(1.0), _two_col(1.0), chain) is None
     assert "reduced" in PA._objective_mismatch(_two_col(1.0), _two_col(0.0), chain)
     assert PA._objective_mismatch(_two_col(1.0), _two_col(1.0, "max"), chain) is not None
+
+
+# --- found by the full suite when the route became the default ------------------------
+
+
+def test_a_whole_array_model_is_not_rebuilt(flag_on):
+    """``model_from_repr`` has no form for slices and reductions; it raised."""
+    m = dm.Model("arrays")
+    x = m.continuous("x", shape=(3,), lb=-1.0, ub=2.0)
+    y = m.continuous("y", lb=-9.0, ub=9.0)
+    m.subject_to(y == 2.0 * x[0] + 1.0)
+    m.subject_to(dm.sum(x[:] ** 2) <= 2.0)
+    m.minimize(dm.sum(dm.exp(x)) + y)
+    r = m.solve(time_limit=30)
+    assert r.status == "optimal" and verify_point(m, _flat(m, r.x)).ok
+    assert not str(r.algorithm_route or "").startswith(PREFIX)
+
+
+def test_every_column_fixed_with_a_row_left_over(flag_on):
+    m = dm.Model("point")
+    x = m.continuous("x", lb=1.0, ub=10.0)
+    m.subject_to((x - 3.0) ** 2 <= 0.0)
+    m.minimize(x)
+    r = m.solve(time_limit=30)
+    assert r.status == "optimal" and r.objective == 3.0 and r.bound == 3.0
+
+
+def test_the_nested_solve_keeps_an_explicit_tuning(flag_on, monkeypatch):
+    """The nested solve compared ``tuning=`` with itself and dropped it, so the solve
+    went to the native kernel, which does not read it."""
+    import discopt.solver as S
+    from discopt import SolverTuning
+
+    seen = []
+    real = S._native_kernel_bypass_reasons
+
+    def spy(*a, **k):
+        seen.append(real(*a, **k))
+        return seen[-1]
+
+    monkeypatch.setattr(S, "_native_kernel_bypass_reasons", spy)
+    m = dm.Model("tuned")
+    x = m.continuous("x", lb=-2.0, ub=2.0)
+    y = m.continuous("y", lb=-2.0, ub=2.0)
+    z = m.continuous("z", lb=-9.0, ub=9.0)
+    m.subject_to(z == x + 2.0 * y)
+    m.subject_to(x * y >= 0.5)
+    m.minimize(x * y - x + z)
+    r = m.solve(time_limit=30, tuning=SolverTuning(root_fixpoint=False))
+    assert str(r.algorithm_route).startswith(PREFIX)
+    assert seen and all("tuning" in s for s in seen)
+
+
+@pytest.mark.parametrize("sense", ["min", "max"])
+@pytest.mark.parametrize("integer", [False, True])
+def test_the_result_reports_what_the_plain_solve_reports(monkeypatch, sense, integer):
+    """The route used to return a bare result: no duals, no bound source."""
+
+    def build():
+        m = _chain(sense)
+        if integer:
+            k = m.integer("k", lb=0, ub=3)
+            m.subject_to(k + m._variables[0] >= 1.5)
+        return m
+
+    res = {}
+    for flag in ("0", "1"):
+        monkeypatch.setenv(PA.FLAG, flag)
+        res[flag] = build().solve(time_limit=30)
+    off, on = res["0"], res["1"]
+    assert str(on.algorithm_route).startswith(PREFIX)
+    assert on.bound_source == off.bound_source and on.bound_valid == off.bound_valid
+    assert on.termination == off.termination
+    assert off.constraint_duals and set(on.constraint_duals) == set(off.constraint_duals)
+    for name in ("constraint_duals", "bound_duals_lower", "bound_duals_upper"):
+        a, b = getattr(on, name), getattr(off, name)
+        for key in b:
+            np.testing.assert_allclose(a[key], b[key], atol=1e-5, err_msg=f"{name}[{key}]")

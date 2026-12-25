@@ -57,6 +57,8 @@ def _solve_tls2(flag: str | None, cut_lp_lazy: str | None = None, instance: Path
         **_ROUTE_ENV,
     )
     env.pop("DISCOPT_MILP_LAZY_HEUR", None)
+    # The route under test is reported without the presolve route's prefix.
+    env["DISCOPT_PRESOLVE_APPLY"] = "0"
     if flag is not None:
         env["DISCOPT_MILP_LAZY_HEUR"] = flag
     env.pop("DISCOPT_MILP_CUT_LP_LAZY", None)
