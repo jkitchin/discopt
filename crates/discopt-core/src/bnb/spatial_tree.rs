@@ -1293,6 +1293,11 @@ pub fn solve_spatial_tree_proved(
     let mut n_uni_cuts_added = 0usize;
     let mut n_minor_cuts_kept = 0usize;
     let mut n_mip_cuts_kept = 0usize;
+    // Root work of the cut loop. Strong branching sizes itself by the average node, which
+    // this one-off cost must not enter: at node 1 it would read as the price of a node and
+    // skip the pass (MINLPLib sfacloc2_2_80: 1.5 s of loop, no cut kept, certificate lost).
+    let mut n_mip_cut_pivots = 0usize;
+    let mut mip_cut_time = Duration::ZERO;
     let mut n_cuts_added = 0usize;
     // #1962: the integer assignments the integral-point probe has tried.
     let mut int_probed: std::collections::HashSet<Vec<i64>> = std::collections::HashSet::new();
@@ -1770,6 +1775,7 @@ pub fn solve_spatial_tree_proved(
         }
         if node_count == 1 && config.mip_cut_rounds_root > 0 {
             let before = node_cuts.len();
+            let t_cuts = Instant::now();
             node_cuts = mip_cut_loop(
                 spec,
                 (&lo, &hi),
@@ -1779,9 +1785,11 @@ pub fn solve_spatial_tree_proved(
                 node_cuts,
                 incumbent,
                 &mut n_lp_solves,
-                &mut n_node_pivots,
+                &mut n_mip_cut_pivots,
                 tol_robust_here,
             );
+            mip_cut_time = t_cuts.elapsed();
+            n_node_pivots += n_mip_cut_pivots;
             n_mip_cuts_kept = node_cuts.len().saturating_sub(before);
         }
         // #1995: an undecided LP over a box propagation tightened is re-solved over
@@ -1825,8 +1833,12 @@ pub fn solve_spatial_tree_proved(
                 }
             }
         }
-        let node_time = t_node.elapsed();
-        node_lp_s += node_time.as_secs_f64();
+        let node_wall = t_node.elapsed();
+        node_lp_s += node_wall.as_secs_f64();
+        let node_time = match node_count {
+            1 => node_wall.saturating_sub(mip_cut_time),
+            _ => node_wall,
+        };
         n_lp_solves += node.n_lp_solves;
         n_node_pivots += node.n_pivots;
         n_warm_starts += usize::from(node.warm_started);
@@ -2099,7 +2111,8 @@ pub fn solve_spatial_tree_proved(
             let affordable = config.deterministic
                 || deadline.is_none_or(|d| {
                     let left = d.saturating_duration_since(Instant::now());
-                    let per_node = t_tree_start.elapsed() / node_count.max(1) as u32;
+                    let spent = t_tree_start.elapsed().saturating_sub(mip_cut_time);
+                    let per_node = spent / node_count.max(1) as u32;
                     per_node * 512 <= left
                         && node_time * (2 * STRONG_BRANCH_CANDIDATES as u32) <= left / 32
                 });
@@ -2117,7 +2130,7 @@ pub fn solve_spatial_tree_proved(
             if config.pseudocost_reliability > 0 && bound.is_finite() && affordable {
                 let warm = config.strong_branch_warm.then(|| StrongBranchStart {
                     basis: &node.basis,
-                    max_iter: (2 * n_node_pivots / node_count.max(1))
+                    max_iter: (2 * (n_node_pivots - n_mip_cut_pivots) / node_count.max(1))
                         .clamp(STRONG_BRANCH_MIN_ITER, STRONG_BRANCH_MAX_ITER),
                     undecided: &mut sb_undecided,
                 });
@@ -4005,8 +4018,10 @@ const MIP_MIN_REL_GAIN: f64 = 0.01;
 /// Same contract as [`minor_cut_loop`]: the rounds after the last one that raised the LP
 /// objective are undone, and `node` and the returned cuts are those of that round reduced to
 /// the binding rows. When they close too little of the root gap ([`MIP_MIN_GAP_SHARE`]) the
-/// whole loop is undone and only its bound is kept. The cuts read the
-/// envelope rows of `(lo, hi)`, so they are marked local to that box.
+/// whole loop is undone, its bound included: node order and pseudocosts read that bound, so
+/// keeping it would give a different search with no cut to pay for it (MINLPLib
+/// sfacloc2_2_80 lost its certificate that way). The cuts read the envelope rows of
+/// `(lo, hi)`, so they are marked local to that box.
 #[allow(clippy::too_many_arguments)]
 fn mip_cut_loop(
     spec: &SpatialKernelSpec,
@@ -4128,9 +4143,9 @@ fn mip_cut_loop(
     };
     if gain < needed {
         *node = before.0;
-        kept = before.1;
+        return before.1;
     }
-    // Every LP solved here is over valid rows, so its safe bound holds either way.
+    // Every LP solved here is over valid rows, so the best safe bound holds.
     node.bound = best_bound;
     kept
 }

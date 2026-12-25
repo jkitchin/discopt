@@ -212,6 +212,7 @@ mod tests {
     use crate::bnb::spatial_kernel::{
         assemble_node_lp_with_cuts, solve_spatial_node_with_cuts, EnvTerm, SpatialKernelSpec,
     };
+    use crate::bnb::spatial_tree::{solve_spatial_tree, SpatialTreeConfig};
     use crate::lp::simplex::{LpStatus, SimplexOptions};
 
     struct Rng(u64);
@@ -376,6 +377,44 @@ mod tests {
         eprintln!("{n_cuts} cuts, {n_checks} checks, worst {worst:e}");
         assert!(n_cuts > 200, "only {n_cuts} cuts");
         assert!(n_checks > 100_000, "only {n_checks} checks");
+    }
+
+    /// A loop that ran and kept no cut leaves the search as it was: same nodes, same bounds,
+    /// same strong-branching budget. Only the LPs it solved are counted on top.
+    #[test]
+    fn a_rejected_loop_leaves_no_trace_in_the_search() {
+        let mut rng = Rng(0x2904_0001);
+        let (mut rejected, mut kept) = (0usize, 0usize);
+        for case in 0..200 {
+            let s = spec(&mut rng);
+            let run = |rounds: usize| {
+                let config = SpatialTreeConfig {
+                    mip_cut_rounds_root: rounds,
+                    pseudocost_branching: true,
+                    pseudocost_reliability: 1,
+                    strong_branch_warm: true,
+                    warm_start_children: true,
+                    deterministic: true,
+                    max_nodes: 500,
+                    ..Default::default()
+                };
+                solve_spatial_tree(&s, &config, &SimplexOptions::default())
+            };
+            let (off, on) = (run(0), run(40));
+            assert_eq!(off.n_mip_cuts_kept, 0);
+            if on.n_mip_cuts_kept > 0 {
+                kept += 1;
+            } else if on.n_lp_solves > off.n_lp_solves && off.node_count > 1 {
+                rejected += 1;
+                assert_eq!(on.node_count, off.node_count, "case {case}");
+                assert_eq!(on.bound, off.bound, "case {case}");
+                assert_eq!(on.root_bound, off.root_bound, "case {case}");
+                assert_eq!(on.incumbent, off.incumbent, "case {case}");
+            }
+        }
+        eprintln!("{rejected} rejected, {kept} kept");
+        assert!(rejected >= 5, "only {rejected} rejected loops");
+        assert!(kept >= 5, "only {kept} loops kept cuts");
     }
 
     /// The slack substitution: a cut stated over a row's slack and the same cut stated over
