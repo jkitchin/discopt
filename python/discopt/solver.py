@@ -2591,7 +2591,7 @@ def _native_hook_near_enabled() -> bool:
     (:func:`_rounded_point_as_is`).
 
     Primal only: every point is verified on the lift and on the source, and no bound
-    rests on it. ``performance-plan.md`` §231.
+    rests on it. ``performance-plan.md`` §232.
     """
     return _env_flag("DISCOPT_NATIVE_HOOK_NEAR", default=True)
 
