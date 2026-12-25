@@ -1057,8 +1057,8 @@ impl Model {
 
     /// Watch `flag` during solves: once it is `true`, a solve ends as at a time limit, in
     /// the root too, with [`SolveStatus::Interrupted`], the best point and a valid bound.
-    /// The solver never clears the flag. `None` stops watching. A watched linear model is
-    /// solved on one thread.
+    /// The solver never clears the flag. `None` stops watching. Of two limits
+    /// reached at once, another, such as the nodes, may be the one reported.
     pub fn set_interrupt(&mut self, flag: Option<Arc<AtomicBool>>) {
         self.options.interrupt = flag;
     }

@@ -124,10 +124,8 @@ pub fn aggregate_variables_until(
     // one per outer loop and let the orchestrator interleave with the
     // other passes.
     loop {
-        if let Some(dl) = deadline {
-            if crate::clock::past(dl) {
-                break;
-            }
+        if crate::clock::over(deadline) {
+            break;
         }
         let n_before = stats.variables_aggregated;
         if let Some((new_model, record)) =
@@ -169,10 +167,8 @@ fn try_one_aggregation(
     for (ci, c) in model.constraints.iter().enumerate() {
         // A single scan walks every constraint body against every candidate leaf, so
         // poll here too: one outer iteration must not overrun unbounded (#863).
-        if let Some(dl) = deadline {
-            if crate::clock::past(dl) {
-                return None;
-            }
+        if crate::clock::over(deadline) {
+            return None;
         }
         if c.sense != ConstraintSense::Eq {
             continue;

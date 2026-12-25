@@ -2457,9 +2457,7 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
         }
         let first = self.root_obj;
         loop {
-            if self.last_lp_obj >= self.optlim()
-                || self.lim.deadline.is_some_and(crate::clock::past)
-            {
+            if self.last_lp_obj >= self.optlim() || crate::clock::over(self.lim.deadline) {
                 break;
             }
             let last = self.last_lp_obj;
@@ -2966,7 +2964,7 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
             .is_some_and(|k| self.q.num_nodes() as usize + self.open_on_stack > k)
         {
             self.stop = Some(Stop::OpenNodes);
-        } else if self.lim.deadline.is_some_and(crate::clock::past) {
+        } else if crate::clock::over(self.lim.deadline) {
             self.stop = Some(Stop::Time);
         }
         self.stop.is_some()
@@ -3604,7 +3602,7 @@ impl SearchEnv for HighsEnv<'_, '_> {
         let q = &self.q;
         let nodes = |c: usize| (q.num_nodes_up(c), q.num_nodes_down(c));
         let deadline = self.lim.deadline;
-        let limits = || deadline.is_some_and(crate::clock::past);
+        let limits = || crate::clock::over(deadline);
         let bc = BranchCtx {
             optimality_limit: optlim,
             upper_limit: self.eval.cutoff,
@@ -3809,7 +3807,7 @@ impl SearchEnv for HighsEnv<'_, '_> {
             self.age_cut_rows(true);
             return false;
         }
-        if self.lim.deadline.is_some_and(crate::clock::past) {
+        if crate::clock::over(self.lim.deadline) {
             return false;
         }
         // `separationRound` starts with `implications.separateImpliedBounds` on the
@@ -4132,7 +4130,7 @@ impl SearchEnv for HighsEnv<'_, '_> {
     fn after_round(&mut self) -> bool {
         // The stall guard (the batched loop's `stall_time_s`, gap plan P1): past the
         // slice, stop without an incumbent; with one, run the stall re-solve once.
-        if self.lim.stall_at.is_some_and(crate::clock::past) {
+        if crate::clock::over(self.lim.stall_at) {
             match self.best.clone() {
                 None if self.lim.stall_keeps_searching => {}
                 None => {

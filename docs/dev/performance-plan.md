@@ -31523,9 +31523,10 @@ terms of the objective cost n^2. An index of the columns brings the reading of t
 The search starts anew each time: no basis, cut or tree is reused.
 
 **An interrupt in the root.** The flag was read between nodes, so the root of a large model ran to its end. Now each loop that asks whether its
-deadline is over asks one function (`clock::past`, 72 places in `discopt-core`), and that also reads a flag the solve sets for
-its thread. A raised flag thus takes the paths of a time limit. On a set covering problem with 4,000 columns and 1,500 rows, with
+deadline is over asks one function (`clock::over`, 72 places in `discopt-core`), and that also reads a flag the solve sets for
+its threads. A raised flag thus takes the paths of a time limit. On a set covering problem with 4,000 columns and 1,500 rows, with
 the flag raised after 0.1 s, the solve ends 0.07 s later instead of 1.7 s (as a linear program) and 0.05 s instead of 8.3 s (with
-binaries). A call to POUNCE is not cut short; it takes at most about a second. A flag no longer costs a linear model its presolve; a log still does.
+binaries). A call to POUNCE is not cut short; it takes at most about a second. A flag no longer costs a linear model its presolve or its
+threads; a log still does.
 
 **Missing.** Exponents that are variables and complementarity are refused.

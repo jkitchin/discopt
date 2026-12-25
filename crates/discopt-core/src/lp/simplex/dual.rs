@@ -2995,7 +2995,7 @@ pub(crate) fn solve_lp_dual_routes_csc(
     start: Option<&Basis>,
     opts: &SimplexOptions,
 ) -> Option<LpSolve> {
-    let past = || opts.deadline.is_some_and(crate::clock::past);
+    let past = || crate::clock::over(opts.deadline);
     // A breakdown goes to the next stage, not to the cold primal of this one.
     let _own_cold_route = NoColdFallback::enter();
     let mut warm = opts.clone();
@@ -3918,7 +3918,7 @@ impl<'a> PreparedDual<'a> {
             // budget stays on the 256 cadence: it is deterministic, and moving where it
             // stops would move a sub-MIP's search (#912).
             if ((pivots & (super::DEADLINE_POLL_PIVOTS - 1)) == 0
-                && opts.deadline.is_some_and(crate::clock::past))
+                && crate::clock::over(opts.deadline))
                 || ((pivots & 255) == 0 && crate::work::over_limit())
             {
                 if opts.bank_deadline_duals {
@@ -4575,7 +4575,7 @@ impl<'a> PreparedDual<'a> {
                     }
                     // #2676: the deadline passed, possibly inside the exact check: the
                     // exit of the poll above.
-                    if opts.deadline.is_some_and(crate::clock::past) {
+                    if crate::clock::over(opts.deadline) {
                         if opts.bank_deadline_duals {
                             return Some(banked_deadline_solve(
                                 &mut lu, &basis, &slot_of, &stat, &xb, c, l, u, n, m, pivots,

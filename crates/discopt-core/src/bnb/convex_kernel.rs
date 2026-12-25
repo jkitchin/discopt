@@ -810,7 +810,7 @@ impl ConvexKernelSpec {
             // Out of time: keep the bound the last re-solve certified and stop. Gated
             // on a completed round so `last_bound` is a real LP bound, never the
             // trivial sentinel.
-            if oa_rounds > 0 && deadline.is_some_and(crate::clock::past) {
+            if oa_rounds > 0 && crate::clock::over(deadline) {
                 break;
             }
             oa_rounds += 1;
@@ -1776,7 +1776,7 @@ impl ConvexKernelSpec {
                 leaf_dual_sense = leaf_dual_sense.max(node.parent_bound);
                 break;
             }
-            if config.deadline.is_some_and(crate::clock::past) {
+            if crate::clock::over(config.deadline) {
                 status = ConvexTreeStatus::TimeLimit;
                 leaf_dual_sense = leaf_dual_sense.max(node.parent_bound);
                 break;
@@ -2359,7 +2359,7 @@ impl W0WarmLp {
             // #911: same deadline stop as `solve_node_cut_until`, for the same reason
             // and with the same soundness argument (a stopped node returns a weaker
             // but valid bound). Only after a completed round.
-            if oa_rounds > 0 && deadline.is_some_and(crate::clock::past) {
+            if oa_rounds > 0 && crate::clock::over(deadline) {
                 break;
             }
             oa_rounds += 1;

@@ -3404,20 +3404,16 @@ fn fbbt_sweeps(
     };
 
     for _ in 0..max_iter {
-        if let Some(dl) = deadline {
-            if crate::clock::past(dl) {
-                return (var_bounds, SweepEnd::Deadline);
-            }
+        if crate::clock::over(deadline) {
+            return (var_bounds, SweepEnd::Deadline);
         }
         let old_bounds = var_bounds.clone();
 
         for (ci, constr) in model.constraints.iter().enumerate() {
             // A single sweep over a 100k-row model is itself far longer than a tight
             // budget, so poll within the sweep as well (#863).
-            if let Some(dl) = deadline {
-                if ci % FBBT_DEADLINE_POLL_STRIDE == 0 && crate::clock::past(dl) {
-                    return (var_bounds, SweepEnd::Deadline);
-                }
+            if ci % FBBT_DEADLINE_POLL_STRIDE == 0 && crate::clock::over(deadline) {
+                return (var_bounds, SweepEnd::Deadline);
             }
             forward_propagate_counted(&model.arena, constr.body, &var_bounds, &mut scratch, counts);
             if check_integers {

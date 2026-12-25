@@ -93,10 +93,8 @@ pub fn probe_binary_vars_mode(
     // the first candidate so a model with no binary pays nothing.
     let mut worklist: Option<(WorklistCtx<'_>, Vec<Interval>)> = None;
     for (i, vinfo) in model.variables.iter().enumerate() {
-        if let Some(dl) = deadline {
-            if crate::clock::past(dl) {
-                break;
-            }
+        if crate::clock::over(deadline) {
+            break;
         }
         if !is_probe_candidate(vinfo.var_type, var_bounds, i) {
             continue;
@@ -478,10 +476,8 @@ pub fn probe_node_bounds(
         if n_probed >= max_vars {
             break;
         }
-        if let Some(dl) = deadline {
-            if crate::clock::past(dl) {
-                break;
-            }
+        if crate::clock::over(deadline) {
+            break;
         }
         if i >= n {
             break;

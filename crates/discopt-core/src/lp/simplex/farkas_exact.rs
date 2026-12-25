@@ -1044,7 +1044,7 @@ impl Drop for CheckDeadline {
 /// the rational row operation it precedes.
 pub(super) fn deadline_passed() -> bool {
     CHECK_DEADLINE.with(|c| match c.get() {
-        (None, _) => false,
+        (None, _) => crate::clock::raised(),
         (_, true) => true,
         (Some(d), false) => {
             let hit = crate::clock::past(d);

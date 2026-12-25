@@ -154,7 +154,7 @@ fn uncertified_retry_skipped(sol: &LpSolve, opts: &SimplexOptions) -> bool {
 /// reaches a caller, and root-cut and dive deadlines expire mid-search where such a
 /// dual can be read (#928). That would be a bound-changing change (CLAUDE.md §5).
 fn past_deadline(opts: &SimplexOptions) -> bool {
-    opts.deadline.is_some_and(crate::clock::past)
+    crate::clock::over(opts.deadline)
 }
 
 /// Re-solve a failed LP once, cold, with the density-aware LU route suppressed
@@ -2947,7 +2947,7 @@ impl<'a> Simplex<'a> {
                 return self.assemble(LpStatus::Numerical, &art_sign);
             }
             // The drive-out polls no deadline, and the ray may have been refused by it.
-            if self.deadline.is_some_and(crate::clock::past) {
+            if crate::clock::over(self.deadline) {
                 return self.assemble(LpStatus::IterLimit, &art_sign);
             }
             if self.drive_out_basic_artificials(&art_sign).is_err() {
@@ -4038,7 +4038,7 @@ impl<'a> Simplex<'a> {
             // Wall deadline on the finer `DEADLINE_POLL_PIVOTS` cadence, the work
             // budget on the deterministic 256 one (see the dual loop's poll).
             if ((_iter & (super::DEADLINE_POLL_PIVOTS - 1)) == 0
-                && self.deadline.is_some_and(crate::clock::past))
+                && crate::clock::over(self.deadline))
                 || ((_iter & 255) == 0 && crate::work::over_limit())
             {
                 return Err(LpStatus::IterLimit);

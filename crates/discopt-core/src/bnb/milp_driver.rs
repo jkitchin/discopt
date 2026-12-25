@@ -2523,7 +2523,7 @@ fn node_local_gmi_bound(
         }
     }
     for _ in 0..rounds {
-        if ctx.deadline.is_some_and(crate::clock::past) {
+        if crate::clock::over(ctx.deadline) {
             break;
         }
         // Global bounds over the augmented columns: the working columns' own, and the
@@ -4165,7 +4165,7 @@ fn pre_root_heuristic_seed(
         let t0 = std::time::Instant::now();
         let (mut found, mut rejected) = (0usize, 0usize);
         let start = best.as_ref().map(|(x, _, _)| x.clone());
-        let stop = || deadline.is_some_and(crate::clock::past);
+        let stop = || crate::clock::over(deadline);
         if let Some((x, _effort)) =
             crate::bnb::feas_jump::feasibility_jump(&model, start.as_deref(), stop)
         {
@@ -4718,7 +4718,7 @@ fn linesearch_rounding(
     let mut alpha = 0.0f64;
     let mut tries = 0usize;
     while alpha < 1.0 {
-        if local.is_some_and(crate::clock::past) {
+        if crate::clock::over(local) {
             return (None, tries);
         }
         let mut next_alpha = 1.0f64;
@@ -4852,7 +4852,7 @@ fn try_feasibility_pump(
     let mut seen: HashSet<Vec<i64>> = HashSet::new();
     let fractional = |x: &[f64]| ints.iter().any(|&j| (x[j] - x[j].round()).abs() > feastol);
     while fractional(&sol.x) {
-        if local.is_some_and(crate::clock::past) {
+        if crate::clock::over(local) {
             return None;
         }
         crate::profile::incr(crate::profile::Ctr::FeasPumpRounds);
@@ -6490,7 +6490,7 @@ fn try_root_reduced_cost(
         if key <= lower_bound + feastol {
             break;
         }
-        if deadline.is_some_and(crate::clock::past) {
+        if crate::clock::over(deadline) {
             return None;
         }
         // `isActive`: the box already holds the bound.
@@ -12799,7 +12799,7 @@ fn solve_milp_node_search(
             if root_pass > 0 {
                 // Root RENS (HiGHS `evaluateRootNode`): on the root LP point, after the
                 // first pass of rounds. Only an improved incumbent earns a second pass.
-                if deadline.is_some_and(crate::clock::past) {
+                if crate::clock::over(deadline) {
                     break;
                 }
                 let (Some(base), Some(rx)) = (sub_mip_base.as_ref(), last_root_x.as_ref()) else {
@@ -12933,10 +12933,8 @@ fn solve_milp_node_search(
                 {
                     break;
                 }
-                if let Some(dl) = root_cut_deadline {
-                    if crate::clock::past(dl) {
-                        break;
-                    }
+                if crate::clock::over(root_cut_deadline) {
+                    break;
                 }
                 // `root_cut_noinc_time_s`: with no incumbent yet, the root stops at its
                 // shorter budget and leaves the rest to the primal search (8.36).
@@ -14850,11 +14848,13 @@ fn solve_milp_node_search(
                     {
                         let sink = crate::work::current();
                         let nest = NestCarry::state();
+                        let flag = crate::clock::watched();
                         (0..batch.node_ids.len())
                             .into_par_iter()
                             .map(|k| {
                                 let _w = crate::work::Scope::enter(sink.clone());
                                 let _n = NestCarry::enter(nest);
+                                let _f = crate::clock::watch(flag.clone());
                                 solve_node(
                                     batch.node_ids[k],
                                     &batch.lb[k],
@@ -16831,7 +16831,7 @@ fn solve_node(
     // parent-inherited bound (the reduce skips importing a deferred result), so the
     // returned dual lower bound stays valid — only sharpening is skipped, never a
     // bound's validity. gap is decertified on the deadline path regardless.
-    if ctx.deadline.is_some_and(crate::clock::past) {
+    if crate::clock::over(ctx.deadline) {
         return NodeOutput {
             result: NodeResult {
                 node_id: id,
@@ -17115,7 +17115,7 @@ fn solve_node(
             // them lets the in-flight batch drain in cheap-LP time so the
             // loop-top deadline check can actually fire instead of being
             // overshot by a batch of expensive strong-branch probes.
-            let time_up = ctx.deadline.is_some_and(crate::clock::past);
+            let time_up = crate::clock::over(ctx.deadline);
             // Reduced-cost fixing: contract this node's integer bounds against the
             // incumbent using the LP duals. Children inherit the fixings (merged
             // with any FBBT tightening already in `out.tightened`). Pure bound
@@ -18224,7 +18224,7 @@ fn strong_branch(
         // plan §12.7): with `DISCOPT_MILP_ROOT_CMIR`'s dense root rows, 8 strong-branch
         // calls took 33.7 s and a 20 s solve returned at 39.5 s, because the deadline
         // was only checked once per node, before probing began.
-        if ctx.deadline.is_some_and(crate::clock::past) {
+        if crate::clock::over(ctx.deadline) {
             crate::profile::incr(crate::profile::Ctr::StrongBranchDeadlineStop);
             break;
         }
@@ -19626,7 +19626,7 @@ fn try_dive_repair(
     for _ in 0..max_steps {
         // Gap plan P3: the dive is a heuristic; past its wall cap it gives up (no
         // point, never a wrong one).
-        if dive_deadline.is_some_and(crate::clock::past) {
+        if crate::clock::over(dive_deadline) {
             crate::profile::incr(crate::profile::Ctr::DiveCapped);
             return None;
         }
@@ -34493,5 +34493,5 @@ mod lazy_folded_rows_2494 {
 /// the pre-root heuristics (1.0 s) and the feasibility pump (1.0 s) still ran, and
 /// the solve returned 3.4 s late. Steps that only search for a point are skipped.
 fn past(deadline: Option<std::time::Instant>) -> bool {
-    deadline.is_some_and(crate::clock::past)
+    crate::clock::over(deadline)
 }

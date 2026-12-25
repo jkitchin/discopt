@@ -5,7 +5,6 @@
 //! needs such a point within the gap of the engine's bound, and `Unbounded` needs such
 //! a point and a ray verified in exact arithmetic.
 
-use crate::FAR;
 use discopt_core::bnb::branching::BranchRule;
 use discopt_core::bnb::milp_driver::{
     solve_milp_hooked, MilpDebugControl, MilpDebugHook, MilpDebugState, MilpOptions, MilpResult,
@@ -524,9 +523,7 @@ impl Milp {
     }
 
     fn run(&self, run: Run, opts: &SolveOptions) -> MilpResult {
-        let watched = opts.interrupt.is_some();
         let time_limit_s = run.time.map(|t| t.as_secs_f64());
-        let far = watched.then(|| FAR.as_secs_f64());
         // The root cut budget is the one `Model.solve()` ships.
         let options = MilpOptions {
             n_struct: self.n_struct,
@@ -539,7 +536,7 @@ impl Milp {
             max_work: None,
             max_nodes: run.max_nodes,
             max_open_nodes: None,
-            time_limit_s: time_limit_s.or(far),
+            time_limit_s,
             stall_time_s: None,
             selection: SelectionStrategy::BestFirst,
             branch_rule: BranchRule::Reliability,
@@ -576,8 +573,7 @@ impl Milp {
             relaxable_rows: None,
             presolve_infeasible_claim: false,
             batched_search: false,
-            // The flag is seen by one thread.
-            tree_threads: if watched { 1 } else { opts.threads },
+            tree_threads: opts.threads,
             root_cut_prune: true,
             simplex: SimplexOptions::default(),
         };

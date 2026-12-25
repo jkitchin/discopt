@@ -65,3 +65,68 @@ fn a_flag_stops_the_root() {
         assert!(late < Duration::from_secs(5), "{late:?}");
     }
 }
+
+/// A random knapsack family with several rows, enough to branch on; concave costs send
+/// it to the spatial search.
+fn branching(squares: f64) -> Model {
+    let mut state = 11u64;
+    let mut dice = move |n: u64| {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 33) % n
+    };
+    let (n, rows) = if squares == 0.0 { (60, 20) } else { (12, 4) };
+    let mut m = Model::new();
+    let x: Vec<_> = (0..n)
+        .map(|_| m.add_var(VarType::Integer, 0.0, 3.0).unwrap())
+        .collect();
+    for _ in 0..rows {
+        let row: Expr = x.iter().map(|&v| (5.0 + dice(50) as f64) * v).sum();
+        m.add_constraint(f64::NEG_INFINITY, row, 11.0 * n as f64)
+            .unwrap();
+    }
+    let mut gain: Expr = x.iter().map(|&v| (5.0 + dice(50) as f64) * v).sum();
+    if squares != 0.0 {
+        gain += x.iter().map(|&v| squares * v.pow(2.0)).sum::<Expr>();
+    }
+    m.set_objective(ObjectiveSense::Maximize, gain).unwrap();
+    m
+}
+
+#[test]
+fn a_flag_that_stays_down_changes_nothing() {
+    for squares in [0.0, 1.5] {
+        let answer = |flag| {
+            let mut m = branching(squares);
+            m.set_option("threads", 1).unwrap();
+            m.set_option("max_nodes", 150).unwrap();
+            m.set_interrupt(flag);
+            let s = m.solve().unwrap();
+            (s.status, s.nodes, s.objective, s.bound)
+        };
+        let plain = answer(None);
+        eprintln!("{squares}: {plain:?}");
+        assert!(plain.1 > 20, "too few nodes: {plain:?}");
+        assert_eq!(plain, answer(Some(Arc::new(AtomicBool::new(false)))));
+    }
+}
+
+/// The threads of the tree search watch the flag too.
+#[test]
+fn a_flag_stops_a_search_on_threads() {
+    let mut m = branching(0.0);
+    m.set_option("threads", 3).unwrap();
+    let flag = Arc::new(AtomicBool::new(false));
+    m.set_interrupt(Some(Arc::clone(&flag)));
+    let raised = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1500));
+        flag.store(true, Ordering::Relaxed);
+        Instant::now()
+    });
+    let s = m.solve().unwrap();
+    let late = Instant::now() - raised.join().unwrap();
+    eprintln!("threads: {late:?} {:?}", (s.status, s.nodes));
+    assert_eq!(s.status, SolveStatus::Interrupted);
+    assert!(s.nodes > 1 && late < Duration::from_secs(5), "{late:?}");
+}

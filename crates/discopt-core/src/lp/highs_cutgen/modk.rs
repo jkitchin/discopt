@@ -392,7 +392,7 @@ impl GfkSolve {
         let mut num_pivot = 0usize;
 
         while let Some(Reverse((old_col_size, pivot_col))) = pq.pop() {
-            if deadline.is_some_and(crate::clock::past) || crate::work::over_limit() {
+            if crate::clock::over(deadline) || crate::work::over_limit() {
                 return;
             }
             let pc = pivot_col as usize;
@@ -551,7 +551,7 @@ impl GfkSolve {
         let mut swap_pos = 0usize;
         loop {
             // One re-solve per basis swap: the long mode on reblock166.
-            if deadline.is_some_and(crate::clock::past) || crate::work::over_limit() {
+            if crate::clock::over(deadline) || crate::work::over_limit() {
                 return;
             }
             for se in &solution {
@@ -754,7 +754,7 @@ pub fn separate_modk(
     }
 
     for k in [2u32, 3, 5, 7] {
-        if deadline.is_some_and(crate::clock::past) || crate::work::over_limit() {
+        if crate::clock::over(deadline) || crate::work::over_limit() {
             return;
         }
         let num_cuts = pool.num_cuts();

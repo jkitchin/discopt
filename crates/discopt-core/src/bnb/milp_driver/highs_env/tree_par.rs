@@ -693,6 +693,7 @@ pub(super) fn run(
     let lift = |v: f64| tm.round_bound_up(v);
     let (mut end, mut stop) = (None, None);
     let mut epochs = 0u64;
+    let flag = crate::clock::watched();
     let tallies: Vec<Tally> = std::thread::scope(|scope| {
         let sh = &sh;
         let handles: Vec<_> = seeds
@@ -700,10 +701,14 @@ pub(super) fn run(
             .enumerate()
             .map(|(k, seed)| {
                 let w = k + 1;
+                let flag = flag.clone();
                 std::thread::Builder::new()
                     .name(format!("milp-tree-{w}"))
                     .stack_size(STACK)
-                    .spawn_scoped(scope, move || worker(ctx, lim, seed, make_sub_mip, sh, w))
+                    .spawn_scoped(scope, move || {
+                        let _f = crate::clock::watch(flag);
+                        worker(ctx, lim, seed, make_sub_mip, sh, w)
+                    })
                     .expect("spawn a tree worker")
             })
             .collect();

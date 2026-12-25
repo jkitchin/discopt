@@ -775,7 +775,7 @@ pub fn substitute_to_fixpoint_with(
     deadline: Option<std::time::Instant>,
     opts: SubstOptions,
 ) -> (Vec<ModelRepr>, Vec<SubstitutionStats>) {
-    let expired = || deadline.is_some_and(crate::clock::past);
+    let expired = || crate::clock::over(deadline);
     let mut history: Vec<ModelRepr> = Vec::new();
     let mut chain: Vec<SubstitutionStats> = Vec::new();
     let mut current: Option<ModelRepr> = None;

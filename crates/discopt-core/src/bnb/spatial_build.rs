@@ -797,7 +797,7 @@ impl<'m> Canon<'m> {
 }
 
 pub(super) fn check_deadline(deadline: Option<Instant>) -> Result<(), BuildRefusal> {
-    if deadline.is_some_and(crate::clock::past) {
+    if crate::clock::over(deadline) {
         return refuse(RefusalKind::Deadline, "the build passed its deadline");
     }
     Ok(())

@@ -696,7 +696,7 @@ impl<'a> Graph<'a> {
     fn refine(&self, mut cc: Vec<u64>, mut rc: Vec<u64>) -> (Vec<u64>, Vec<u64>, usize) {
         let mut ncls = usize::MAX;
         for it in 0..1000 {
-            if self.deadline.is_some_and(crate::clock::past) {
+            if crate::clock::over(self.deadline) {
                 return (cc, rc, REFINE_STOPPED);
             }
             let nr = self.by_row.recolour(&rc, &cc);
@@ -916,7 +916,7 @@ pub fn detect(f: &Form<'_>, max_tries: usize, deadline: Option<std::time::Instan
         order: (0..f.ns).collect(),
         ..Default::default()
     };
-    let past = || deadline.is_some_and(crate::clock::past);
+    let past = || crate::clock::over(deadline);
     if past() {
         return sym;
     }

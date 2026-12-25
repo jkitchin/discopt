@@ -82,7 +82,7 @@ enum Start {
 }
 
 fn past(opts: &SimplexOptions) -> bool {
-    opts.deadline.is_some_and(crate::clock::past)
+    crate::clock::over(opts.deadline)
 }
 
 fn decided(s: LpStatus) -> bool {

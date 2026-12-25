@@ -134,19 +134,15 @@ pub fn factorable_eliminate_until(
     // the objective, its one constraint's body and the bounds, and this pass
     // changes none of the last three.
     'outer: loop {
-        if let Some(dl) = deadline {
-            if crate::clock::past(dl) {
-                break;
-            }
+        if crate::clock::over(deadline) {
+            break;
         }
         stats.candidates_examined += leaves.len();
 
         let mut victim_ci: Option<usize> = None;
         while let Some(p) = queue.pop_first() {
-            if let Some(dl) = deadline {
-                if crate::clock::past(dl) {
-                    break 'outer;
-                }
+            if crate::clock::over(deadline) {
+                break 'outer;
             }
             let (vblock, leaf) = leaves[p];
             // Skip variables already pinned (lb == ub).
@@ -758,10 +754,8 @@ mod literal_scan_equivalence {
         // Iterate to a fixed point — dropping a constraint may expose
         // another newly-singleton variable.
         loop {
-            if let Some(dl) = deadline {
-                if crate::clock::past(dl) {
-                    break;
-                }
+            if crate::clock::over(deadline) {
+                break;
             }
             let removed_before = stats.constraints_removed;
             let leaves = scalar_continuous_var_leaves(&out);
@@ -773,10 +767,8 @@ mod literal_scan_equivalence {
                 // A single re-scan over all candidates can itself be slow on a large
                 // model (per candidate it walks every constraint body); poll the
                 // deadline here too so one outer iteration cannot overrun unbounded.
-                if let Some(dl) = deadline {
-                    if crate::clock::past(dl) {
-                        break 'cands;
-                    }
+                if crate::clock::over(deadline) {
+                    break 'cands;
                 }
                 // Skip variables already pinned (lb == ub).
                 let lb = out.variables[*vblock].lb[0];

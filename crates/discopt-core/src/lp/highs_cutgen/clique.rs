@@ -694,7 +694,7 @@ impl CliqueTable {
 
     /// Whether [`Self::deadline`] has passed.
     fn past_deadline(&self) -> bool {
-        self.deadline.is_some_and(crate::clock::past)
+        crate::clock::over(self.deadline)
     }
 
     /// `findCommonCliqueId(numQueries, v1, v2)`.
