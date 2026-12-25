@@ -29927,12 +29927,18 @@ at 30 s -> 4 of 4, in 8 to 18 s (before: 21 and 28 s for the two). Of the other 
 The bound on `emfl050_5_5`, 18.91363, is above MINLPLib's best value 18.91165. The optimum was enclosed in rational arithmetic, with no solver
 trusted (`discopt_benchmarks/scripts/issue2893_emfl_exact_optimum.py`: a dual vector and a feasible point, both checked exactly):
 
-| model | exact enclosure of the optimum | MINLPLib best | its largest violation of a squared cone | largest shortfall of `t` below the norm | its value once `t` is the norm |
-|---|---|---|---|---|---|
-| `emfl050_3_3` | [10.401752120, 10.401752132] | 10.4017379 | 2.0e-10 | 1.4e-5 | 10.4017548 |
-| `emfl050_5_5` | [18.913632936, 18.913632956] | 18.9116529 | 1.0e-8 | 1.0e-4 | 18.9145688 |
-| `emfl100_3_3` | [18.132653104, 18.132653124] | 18.1323609 | 1.0e-8 | 1.0e-4 | 18.1327477 |
-| `emfl100_5_5` | [32.638190298, 32.638190355] | 32.6381835 | 1.0e-10 | 1.0e-5 | 32.6381931 |
+- `emfl050_3_3`: optimum in [10.401752120, 10.401752132].
+  MINLPLib's best is 10.4017379; its point violates a squared cone by up to 2.0e-10,
+  leaves `t` up to 1.4e-5 below the norm, and is worth 10.4017548 with `t` at the norm.
+- `emfl050_5_5`: optimum in [18.913632936, 18.913632956].
+  MINLPLib's best is 18.9116529; its point violates a squared cone by up to 1.0e-8,
+  leaves `t` up to 1.0e-4 below the norm, and is worth 18.9145688 with `t` at the norm.
+- `emfl100_3_3`: optimum in [18.132653104, 18.132653124].
+  MINLPLib's best is 18.1323609; its point violates a squared cone by up to 1.0e-8,
+  leaves `t` up to 1.0e-4 below the norm, and is worth 18.1327477 with `t` at the norm.
+- `emfl100_5_5`: optimum in [32.638190298, 32.638190355].
+  MINLPLib's best is 32.6381835; its point violates a squared cone by up to 1.0e-10,
+  leaves `t` up to 1.0e-5 below the norm, and is worth 32.6381931 with `t` at the norm.
 
 `t**2 >= |v|**2` violated by 1e-8 lets `t` be 1e-4 short where `v` is 0, and the shortfalls add up over the cones. So no feasible point is as good as
 any of the four values, and every bound discopt certified (at most 18.913632446 on `emfl050_5_5`) is below the optimum. `DISCOPT_CONVEX_NORM_SLICES=0` restores the earlier order and the declared box. The box is cut with the value of a point
