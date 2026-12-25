@@ -90,7 +90,10 @@ def test_publication_priced_keeps_columns_past_n_orig():
 
 
 @pytest.mark.unit
-def test_primal_hook_offers_its_point_at_the_publication_value(monkeypatch):
+@pytest.mark.parametrize("as_is", [False, True])
+def test_primal_hook_offers_its_point_at_the_publication_value(monkeypatch, as_is):
+    # ``x0`` verifies, so with #2894 on the hook takes it without the re-solve.
+    monkeypatch.setenv("DISCOPT_NATIVE_HOOK_NEAR", "1" if as_is else "0")
     m = _hyperbola()
     x0 = _residual_point()
     calls = {"n": 0}
@@ -103,7 +106,7 @@ def test_primal_hook_offers_its_point_at_the_publication_value(monkeypatch):
     price = SV._native_kernel_incumbent_value(m, None, 1.0, 0.0, 2)
     hook = SV._native_kernel_primal_hook(m, None, 1.0, 0.0, 2, None, price=price)
     out = hook(x0, None)
-    assert calls["n"] == 1 and out is not None
+    assert calls["n"] == (0 if as_is else 1) and out is not None
     v, x = out
     rep = _repair(m, x0)
     assert rep.x is not None

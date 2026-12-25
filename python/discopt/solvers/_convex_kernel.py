@@ -1244,6 +1244,18 @@ def dominated_cols_enabled() -> bool:
     return os.environ.get("DISCOPT_CVX_DOMINATED_COLS", "1") not in ("0", "", "false", "False")
 
 
+def inherit_enabled() -> bool:
+    """``DISCOPT_CONVEX_KERNEL_INHERIT`` opt-out (default ON, #2894).
+
+    A child node starts from its parent's binding rows and basis instead of rebuilding
+    its tangents from nothing, a node below the root stops refining once its bound
+    stalls, and among equal bounds the deeper node goes first
+    (``ConvexTreeConfig::inherit``). ``0`` restores the rebuild at every node, kept to
+    A/B the default (``docs/dev/performance-plan.md`` §238).
+    """
+    return os.environ.get("DISCOPT_CONVEX_KERNEL_INHERIT", "1") not in ("0", "", "false", "False")
+
+
 def solve_convex_tree(spec: dict, *, time_limit_s: Optional[float] = None, **cfg) -> dict:
     """Run the native convex kernel on a marshaled `spec` (from build_convex_spec).
 
@@ -1275,6 +1287,7 @@ def solve_convex_tree(spec: dict, *, time_limit_s: Optional[float] = None, **cfg
         max_sep_rounds=cfg.get("max_sep_rounds", 12),
         fbbt_rounds=cfg.get("fbbt_rounds", 20),
         dominated_cols=cfg.get("dominated_cols", dominated_cols_enabled()),
+        inherit=cfg.get("inherit", inherit_enabled()),
         initial_incumbent=_init_inc,
         time_limit_s=time_limit_s,
     )

@@ -105,6 +105,11 @@ _INF = 1e19
 #: so it never binds there; it stops a pathological model, keeping the rows built.
 MAX_LP_SOLVES = 50_000
 
+#: LP solves :func:`_offers_a_row` may spend before the relaxation point is solved for
+#: anyway (#2894). Largest measured need on the 70 of 460 MINLPLib models with a block:
+#: 2,454 (``rsyn0840m04hfsg``, 0.8 s).
+MAX_OFFER_LP_SOLVES = 5_000
+
 #: LP solves so far in the current pass (reset by :func:`compute_hull_cuts`).
 _LP_SOLVES = [0]
 
@@ -138,6 +143,8 @@ class HullReport:
     n_rounds: int = 0
     #: LP solves the pool computation ran (its deterministic work measure).
     n_lp_solves: int = 0
+    #: LP solves :func:`_offers_a_row` ran before the first relaxation solve (#2894).
+    n_offer_lp_solves: int = 0
     skipped: dict[str, int] = field(default_factory=lambda: defaultdict(int))
     abandoned: bool = False
     seconds: float = 0.0
@@ -1332,6 +1339,46 @@ def _violated(cuts: list[HullCut], x: np.ndarray) -> list[int]:
     return out
 
 
+def _all_linear(model: Any) -> bool:
+    """Whether the continuous relaxation of ``model`` is an LP. Read off the same repr
+    as :func:`_linear_rows`, so call it only after that succeeded."""
+    from discopt._repr_cache import readonly_model_repr
+
+    rep = readonly_model_repr(model)
+    return bool(rep.is_objective_linear()) and all(
+        rep.is_constraint_linear(i) for i in range(int(rep.n_constraints))
+    )
+
+
+def _offers_a_row(
+    local_blocks: list[Any],
+    cache: dict[tuple, tuple[list[tuple[np.ndarray, float]], Optional[str]]],
+    deadline: Optional[Callable[[], bool]],
+    max_lp_solves: int,
+) -> Optional[bool]:
+    """Whether any block has a hull row to select (#2894); None when undecided.
+
+    The relaxation point only selects among the rows the blocks offer, so with none
+    on offer the pass returns the model unchanged whatever the point is, and solving
+    for it is pure cost. That NLP is the pass's one step without a size bound: on the
+    seven MINLPLib ``crudeoil_lee*`` models of #2894 it ran 12 to 30 s of a 30 s
+    solve to its iteration cap, and the blocks (16 small LP families, 0.3 to 0.5 s)
+    offer nothing. Stops at the first block with a row and fills ``cache``, so a
+    block computed here is not computed again. None (budget or deadline) means the
+    caller goes on as if this had not run.
+    """
+    for L in local_blocks:
+        sig = _signature(L)
+        if sig not in cache:
+            if (deadline is not None and deadline()) or _LP_SOLVES[0] >= max_lp_solves:
+                return None
+            cache[sig] = block_cuts(L)
+        local, reason = cache[sig]
+        if reason is None and local:
+            return True
+    return False
+
+
 #: Attribute the pass sets on the model it returns: its last relaxation point,
 #: a warm start for the route's own root relaxation solve (a hint only).
 RELAXATION_HINT = "_relaxation_warm_start"
@@ -1354,7 +1401,11 @@ def add_hull_cuts(
     moves no bound; on slay/clay none of the pool was violated at the relaxation
     optimum and adding all of it lost two certificates and slowed slay 1.4-2x,
     while rsyn, batchs, csched1a and hda had 9-67% of their pool violated.
-    With no relaxation point the pass adds nothing (``no_relaxation_point``).
+    With no relaxation point the pass adds nothing (``no_relaxation_point``), and with
+    no row on offer from any block a nonlinear relaxation is not solved for its point
+    (``no_row_on_offer``, :func:`_offers_a_row`). An all-linear model skips that check:
+    its relaxation costs less than the blocks do (``2122_p2``: the pass took 1.2 s of a
+    2.5 s solve with the check, 0.4 s without).
     ``separate=False`` adds the whole pool (tests, and the measurement above).
 
     Each round's relaxation solve is warm-started from the previous point, and
@@ -1398,6 +1449,24 @@ def add_hull_cuts(
     last_x: Optional[np.ndarray] = None
     current = model
     stop = False
+    offers: Optional[bool] = None
+    if not _all_linear(model):
+        offers = _offers_a_row(
+            local_blocks, cache, deadline, min(MAX_OFFER_LP_SOLVES, max_lp_solves)
+        )
+    rep.n_offer_lp_solves = _LP_SOLVES[0]
+    # The separation loop keeps its own full budget, so it picks the rows it always did.
+    _LP_SOLVES[0] = 0
+    if offers is False:
+        for L in local_blocks:
+            reason = cache[_signature(L)][1]
+            if reason is not None:
+                rep.skipped[reason] += 1
+        rep.n_distinct = len(cache)
+        rep.skipped["no_row_on_offer"] = len(blocks)
+        rep.seconds = time.perf_counter() - t0
+        rep.skipped = dict(rep.skipped)
+        return model, rep
     for _round in range(MAX_SEPARATION_ROUNDS):
         if deadline is not None and deadline():
             rep.abandoned = True

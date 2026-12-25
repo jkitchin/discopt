@@ -439,6 +439,50 @@ fn primal_skip_fixed() -> bool {
     })
 }
 
+/// Smallest ratio-test pivot, relative to the largest entry of the entering column
+/// (floored at 1), that primal pricing takes while another column can enter instead
+/// (`DISCOPT_LP_PRIMAL_PIVOT_REFUSAL`).
+const PIVOT_REFUSAL_REL: f64 = 1e-6;
+
+/// Whether the primal refuses an entering column whose pivot is negligible against its
+/// own column (`DISCOPT_LP_PRIMAL_PIVOT_REFUSAL`, read once; **default ON**, `=0`
+/// restores the old rule; #2894).
+///
+/// The Harris test takes the largest pivot *among the rows that block*, so when one
+/// row blocks with a tiny entry that entry becomes the pivot. The basis update divides
+/// by it: on a node LP of `crudeoil_lee2_07` a pivot of 5e-7 in a column whose largest
+/// entry is 1 was followed by a column with entries of 2e9, `x_B` left its box by 1.0,
+/// no later ratio test could pull it back, and the bounds audit refused the result.
+///
+/// With the rule on, such a column is set aside until the next refactorization and
+/// pricing enters another one, as HiGHS does with a bad basis change (`HEkk`'s taboo
+/// columns). When only refused columns are left, the basis is refactorized once (the entry may
+/// be update drift). If the box says that all of them together cannot move the
+/// objective by more than [`subtol_impact_floor`], the vertex is optimal by the
+/// #1595 standard; otherwise the best of them enters, as it did before the rule.
+///
+/// Measured on 35 node LPs of `crudeoil_lee2_07` that the engine was slow on: 20 ended
+/// without an answer after 1 to 7 s each, now none, and all agree with HiGHS to
+/// 5e-7 (`docs/dev/performance-plan.md` §231).
+fn primal_pivot_refusal() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("DISCOPT_LP_PRIMAL_PIVOT_REFUSAL").unwrap_or_default();
+        parse_primal_pivot_refusal(&raw).unwrap_or_else(|e| panic!("{e}"))
+    })
+}
+
+fn parse_primal_pivot_refusal(raw: &str) -> Result<bool, String> {
+    match raw.trim() {
+        "0" => Ok(false),
+        "" | "1" => Ok(true),
+        t => Err(format!(
+            "DISCOPT_LP_PRIMAL_PIVOT_REFUSAL={t:?} is not recognized; use 1 or 0"
+        )),
+    }
+}
+
 fn parse_primal_skip_fixed(raw: &str) -> Result<bool, String> {
     match raw.trim() {
         "0" => Ok(false),
@@ -2194,6 +2238,31 @@ fn skip_fixed_forced_for_test() -> Option<bool> {
     None
 }
 
+// Test-only override of `primal_pivot_refusal` for one thread.
+#[cfg(test)]
+thread_local! {
+    static PIVOT_REFUSAL_FORCED: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+#[cfg(test)]
+fn pivot_refusal_forced_for_test() -> Option<bool> {
+    PIVOT_REFUSAL_FORCED.with(|c| c.get())
+}
+/// Run `f` with [`primal_pivot_refusal`] pinned to `on` on this thread. For tests that
+/// pin another mechanism on an LP whose path the rule changes.
+#[cfg(test)]
+pub(crate) fn with_pivot_refusal<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    let outer = PIVOT_REFUSAL_FORCED.replace(Some(on));
+    let out = f();
+    PIVOT_REFUSAL_FORCED.set(outer);
+    out
+}
+#[cfg(not(test))]
+#[inline(always)]
+fn pivot_refusal_forced_for_test() -> Option<bool> {
+    None
+}
+
 /// `DISCOPT_LP_PRIMAL_INCR_PRICING` (engine work): maintain the primal
 /// simplex's reduced costs incrementally from the pivot row instead of re-pricing
 /// every column every pivot. Read once.
@@ -3647,6 +3716,36 @@ impl<'a> Simplex<'a> {
         primal_ray_certifies_cols(d, &self.cols, m, n, cost, &self.lb, &self.ub, self.tol)
     }
 
+    /// Whether the `refused` entering columns (`primal_pivot_refusal`) together can move
+    /// the objective by at most [`subtol_impact_floor`]: `Σ |d_j|·(u_j − l_j)`, which
+    /// weak duality makes a bound on what every pivot on them could still gain.
+    fn refused_cannot_matter(
+        &self,
+        refused: &[usize],
+        cost: &[f64],
+        y: &[f64],
+        xb: &[f64],
+        art_sign: &[f64],
+    ) -> bool {
+        let mut left = 0.0f64;
+        for &j in refused {
+            if self.lb[j] <= -INF || self.ub[j] >= INF {
+                return false;
+            }
+            left += (cost[j] - self.col_dot(j, y, art_sign)).abs() * (self.ub[j] - self.lb[j]);
+        }
+        let obj: f64 = (0..self.n)
+            .map(|j| {
+                cost[j]
+                    * match self.stat[j] {
+                        BASIC => xb[self.slot_of[j] as usize],
+                        _ => self.nb_value(j),
+                    }
+            })
+            .sum();
+        left <= subtol_impact_floor(obj)
+    }
+
     /// The sub-`tol` column whose pivot would decrease the objective by the most,
     /// when that decrease exceeds [`subtol_impact_floor`] — `None` when the vertex
     /// is optimal at that objective tolerance (#1595).
@@ -3920,6 +4019,12 @@ impl<'a> Simplex<'a> {
         let mut alpha = PivotVec::new(m);
         let mut rho = PivotVec::new(m);
         let mut col = vec![0.0f64; m];
+        // Columns set aside for a negligible pivot (`primal_pivot_refusal`), until the
+        // next refactorization. `take_any` lets one enter once nothing else is left.
+        let refuse_pivots = pivot_refusal_forced_for_test().unwrap_or_else(primal_pivot_refusal);
+        let mut refused: Vec<usize> = Vec::new();
+        let mut is_refused = vec![false; if refuse_pivots { self.na } else { 0 }];
+        let mut take_any = false;
         for _iter in 0..self.max_iter {
             // #2705: the ticks of this pivot's solves HiGHS's primal charges to its
             // refactorization clock (`HEkkPrimal::update`): the entering column's
@@ -3974,7 +4079,7 @@ impl<'a> Simplex<'a> {
             let mut best_score = 0.0f64;
             let _t_sweep = crate::profile::Timer::new(crate::profile::Phase::PriceSweep);
             for &j in &priced {
-                if self.stat[j] == BASIC {
+                if self.stat[j] == BASIC || (!refused.is_empty() && is_refused[j]) {
                     continue;
                 }
                 let dj = match &dvec {
@@ -4021,6 +4126,37 @@ impl<'a> Simplex<'a> {
                 // exactly and look again (this does not count as a pivot).
                 crate::profile::incr(crate::profile::Ctr::PrimalIncrExactRecheck);
                 force_exact = true;
+                continue;
+            }
+            // Only refused columns are left (exact prices: `use_incr` is false here).
+            if enter.is_none() && !refused.is_empty() {
+                if updates > 0 {
+                    // The small entries may be update drift: look again on a fresh
+                    // factor, where the same columns are refused again if they are not.
+                    crate::profile::incr(crate::profile::Ctr::Refactorizations);
+                    if self.refactorize(art_sign).is_err() {
+                        crate::profile::incr(crate::profile::Ctr::PrimalExitRefacFail);
+                        return Err(LpStatus::Numerical);
+                    }
+                    xb = self.basic_values(art_sign).map_err(|_| {
+                        crate::profile::incr(crate::profile::Ctr::PrimalExitXbAfterRefacFail);
+                        LpStatus::Numerical
+                    })?;
+                    dvec = None;
+                    updates = 0;
+                    since_xb_refresh = 0;
+                    refac_work_budget = self.lu.factor_nnz();
+                } else {
+                    if !is_phase1 && self.refused_cannot_matter(&refused, cost, &y, &xb, art_sign) {
+                        crate::profile::incr(crate::profile::Ctr::PrimalRefusedOptimal);
+                        return Ok(());
+                    }
+                    take_any = true;
+                    force_exact = true;
+                }
+                for j in refused.drain(..) {
+                    is_refused[j] = false;
+                }
                 continue;
             }
             // #1595: before calling the vertex optimal, ask whether a sub-`tol`
@@ -4173,6 +4309,19 @@ impl<'a> Simplex<'a> {
                     leave_slot = Some(i);
                     leave_to_upper = to_upper;
                     t_max = t_true;
+                }
+            }
+            // Not under Bland's rule, whose anti-cycling argument needs its own column.
+            if refuse_pivots && !take_any && !bland && leave_slot.is_some() {
+                let amax = alpha
+                    .nz
+                    .iter()
+                    .fold(1.0f64, |a, &i| a.max(alpha.v[i].abs()));
+                if best_pivot < PIVOT_REFUSAL_REL * amax {
+                    crate::profile::incr(crate::profile::Ctr::PrimalPivotRefusals);
+                    is_refused[q] = true;
+                    refused.push(q);
+                    continue;
                 }
             }
             if leave_slot.is_none() {
@@ -4344,6 +4493,14 @@ impl<'a> Simplex<'a> {
                 crate::profile::Ctr::Phase2Pivots
             });
             self.total_pivots += 1;
+            take_any = false;
+            // Refused columns stay refused until the first pivot on a fresh factor:
+            // looking again after every pivot cost 13 column solves per pivot on hda.
+            if updates == 0 {
+                for j in refused.drain(..) {
+                    is_refused[j] = false;
+                }
+            }
             if bland {
                 crate::profile::incr(crate::profile::Ctr::BlandActivations);
             }
@@ -5079,6 +5236,81 @@ mod tests {
         assert_eq!(s.status, super::LpStatus::Optimal);
         assert_eq!(s.obj, 0.0);
         assert_eq!(s.iters, 0, "a fixed column was priced as improving");
+    }
+
+    /// `DISCOPT_LP_PRIMAL_PIVOT_REFUSAL`: default ON, `=0` opts out, anything else refused.
+    #[test]
+    fn primal_pivot_refusal_parse_table() {
+        assert_eq!(super::parse_primal_pivot_refusal(""), Ok(true));
+        assert_eq!(super::parse_primal_pivot_refusal(" 1 "), Ok(true));
+        assert_eq!(super::parse_primal_pivot_refusal("0"), Ok(false));
+        assert!(super::parse_primal_pivot_refusal("on").is_err());
+    }
+
+    /// `min c1 x1 + c2 x2` s.t. `1e-7 x1 + s1 = 1e-8`, `a x1 + x2 + s2 = 1`,
+    /// `x in [0, 1]`, `s >= 0`, warm from the slack basis. Row 1 blocks `x1` at 0.1 with
+    /// the pivot 1e-7, which is negligible against the entry `a` of the same column.
+    fn tiny_pivot_lp(on: bool, c1: f64, c2: f64, a: f64) -> super::LpSolve {
+        use crate::lp::basis::Basis;
+        let cols = super::SparseCols::from_csc(
+            vec![0, 2, 3, 4, 5],
+            vec![0, 1, 1, 0, 1],
+            vec![1e-7, a, 1.0, 1.0, 1.0],
+        );
+        let start = Basis {
+            dse: None,
+            col_status: vec![super::AT_LOWER, super::AT_LOWER, super::BASIC, super::BASIC],
+            basic_vars: vec![2, 3],
+        };
+        super::with_pivot_refusal(on, || {
+            super::solve_lp_cols_warm(
+                cols,
+                2,
+                4,
+                &[c1, c2, 0.0, 0.0],
+                &[0.0; 4],
+                &[1.0, 1.0, INF, INF],
+                &[1e-8, 1.0],
+                &start,
+                &super::SimplexOptions::default(),
+            )
+        })
+    }
+
+    /// #2894: a column whose pivot is negligible against its own entries waits while
+    /// another can enter. Here `x2` enters instead and `x1` then prices out.
+    #[test]
+    fn primal_refuses_a_negligible_pivot_while_another_column_can_enter() {
+        let on = tiny_pivot_lp(true, -1.5, -1.4, 2.0);
+        assert_eq!(on.status, super::LpStatus::Optimal);
+        assert!((on.obj + 1.4).abs() < 1e-9, "obj {}", on.obj);
+        assert_eq!(on.iters, 1);
+        let off = tiny_pivot_lp(false, -1.5, -1.4, 2.0);
+        assert_eq!(off.status, super::LpStatus::Optimal);
+        assert!((off.obj + 1.4).abs() < 1e-9, "obj {}", off.obj);
+        assert!(off.iters > 1, "the old rule was expected to pivot on 1e-7");
+    }
+
+    /// #2894: when a refused column is the only one left and still matters, it enters:
+    /// the rule never stops short of the optimum (`x1 = 0.1`, worth 0.15).
+    #[test]
+    fn primal_takes_a_refused_column_that_still_matters() {
+        let s = tiny_pivot_lp(true, -1.5, 1.0, 1.0);
+        assert_eq!(s.status, super::LpStatus::Optimal);
+        assert!((s.obj + 0.15).abs() < 1e-6, "obj {}", s.obj);
+        assert!(s.iters >= 1);
+    }
+
+    /// #2894: a refused column that cannot move the objective by `subtol_impact_floor`
+    /// over its whole box ends the solve as optimal, without the pivot.
+    #[test]
+    fn primal_stops_when_refused_columns_cannot_matter() {
+        let on = tiny_pivot_lp(true, -1e-8, 1.0, 1.0);
+        assert_eq!((on.status, on.iters), (super::LpStatus::Optimal, 0));
+        assert!((on.obj + 1e-9).abs() <= super::subtol_impact_floor(on.obj));
+        let off = tiny_pivot_lp(false, -1e-8, 1.0, 1.0);
+        assert_eq!(off.status, super::LpStatus::Optimal);
+        assert!(off.iters > 0, "the old rule was expected to pivot");
     }
 
     /// #2236: `DISCOPT_LP_PRIMAL_DUAL_CLEANUP` graduated default ON; `=0` opts out and a

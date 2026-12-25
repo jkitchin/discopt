@@ -111,6 +111,8 @@ def test_the_opt_out_restores_the_exact_deductions(box):
             # #2858's dual routes take the ``learned`` box down another path, which does
             # not meet the false fathom inside this replay's node limit.
             "DISCOPT_KERNEL_NODE_LP_DUAL_ROUTES": "0",
+            # So does #2894's pivot refusal in the primal.
+            "DISCOPT_LP_PRIMAL_PIVOT_REFUSAL": "0",
         },
         cwd=os.path.dirname(__file__),
         capture_output=True,

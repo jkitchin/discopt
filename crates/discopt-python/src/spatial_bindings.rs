@@ -36,9 +36,9 @@ use discopt_core::bnb::spatial_kernel::{
 };
 use discopt_core::bnb::spatial_propagate::propagate_spec_fixpoint;
 use discopt_core::bnb::spatial_tree::{
-    solve_spatial_tree_proved, spatial_branch_pick, BoxProofFn, IncumbentPrice, IncumbentValueFn,
-    LnsHook, LnsHookCall, NodeObservation, NodeObserver, PlungeRule, PrimalHook, SpatialTreeConfig,
-    TreeStatus,
+    solve_spatial_tree_floored, spatial_branch_pick, BoxProofFn, FloorHook, FloorHookReply,
+    IncumbentPrice, IncumbentValueFn, LnsHook, LnsHookCall, NodeObservation, NodeObserver,
+    PlungeRule, PrimalHook, SpatialTreeConfig, TreeStatus,
 };
 use discopt_core::lp::simplex::LpStatus;
 use discopt_core::lp::simplex::SimplexOptions;
@@ -77,6 +77,7 @@ use std::time::{Duration, Instant};
     dual_proof_propagation=false, node_lp_slack_retry=false, held_width_share=false, blf_width_share=false, form_row_range=false, term_pexp=None, uni_ptr=None, uni_cols=None, uni_coeffs=None,
     uni_meta=None, norm_spec=None, obj_floor=None, uni_branch_through=false, blf_square=None, monomial_hold_big=true,
     lns_hook=None, lns_hook_every=0, box_proof=None, minor_cut_rounds_root=0, mip_cut_rounds_root=0,
+    hook_near_tol=0.0, floor_hook=None, floor_hook_after_s=0.0,
     plunge="off", plunge_min_gap=f64::INFINITY, plunge_max_quot=0.25,
 ))]
 pub fn solve_spatial_tree_py<'py>(
@@ -205,6 +206,13 @@ pub fn solve_spatial_tree_py<'py>(
     minor_cut_rounds_root: usize,
     // #2904: `SpatialTreeConfig::mip_cut_rounds_root`.
     mip_cut_rounds_root: usize,
+    // #2894: `SpatialTreeConfig::hook_near_tol`; 0 = off.
+    hook_near_tol: f64,
+    // #2894: `floor_hook(incumbent, global_bound) -> (floor | None, None | (value,
+    // point), next_after_s | None)`, first called after `floor_hook_after_s` seconds of
+    // tree search (`FloorHook`).
+    floor_hook: Option<PyObject>,
+    floor_hook_after_s: f64,
     // #2892: `SpatialTreeConfig::plunge` -- off | wider | narrower | down | up.
     plunge: &str,
     plunge_min_gap: f64,
@@ -394,6 +402,7 @@ pub fn solve_spatial_tree_py<'py>(
         max_open_nodes: max_open_nodes.unwrap_or(usize::MAX),
         dual_proof_propagation,
         node_lp_slack_retry,
+        hook_near_tol,
         lns_hook_every: if lns_hook.is_some() {
             lns_hook_every
         } else {
@@ -451,8 +460,9 @@ pub fn solve_spatial_tree_py<'py>(
     // #2441 item 7: the LNS hook; same GIL and first-error rule as the primal hook.
     let mut lns_err: Option<PyErr> = None;
     let mut proof_err: Option<PyErr> = None;
+    let mut floor_err: Option<PyErr> = None;
     // Release the GIL for the (potentially long) solve.
-    let res = py.allow_threads(|| {
+    let (res, floor, n_floor_calls) = py.allow_threads(|| {
         let mut call = |x: &[f64], inc: Option<f64>| -> Option<(f64, Vec<f64>)> {
             if hook_err.is_some() {
                 return None;
@@ -638,9 +648,48 @@ pub fn solve_spatial_tree_py<'py>(
         } else {
             None
         };
-        solve_spatial_tree_proved(&spec, &cfg, &opts, hook, value_fn, observer, lns, proof)
+        let mut floor_call = |inc: Option<f64>, gb: f64| -> FloorHookReply {
+            let none = FloorHookReply::default();
+            let (None, Some(cb)) = (&floor_err, floor_hook.as_ref()) else {
+                return none;
+            };
+            type Reply = (Option<f64>, Option<(f64, Vec<f64>)>, Option<f64>);
+            Python::with_gil(|py| {
+                match cb.call1(py, (inc, gb)).and_then(|r| r.extract::<Reply>(py)) {
+                    Ok((floor, point, next_after_s)) => FloorHookReply {
+                        floor,
+                        point,
+                        next_after_s,
+                    },
+                    Err(e) => {
+                        floor_err = Some(e);
+                        none
+                    }
+                }
+            })
+        };
+        let fhook: Option<&mut FloorHook<'_>> = if floor_hook.is_some() {
+            Some(&mut floor_call)
+        } else {
+            None
+        };
+        solve_spatial_tree_floored(
+            &spec,
+            &cfg,
+            &opts,
+            hook,
+            value_fn,
+            observer,
+            lns,
+            proof,
+            fhook,
+            floor_hook_after_s,
+        )
     });
     if let Some(e) = lns_err {
+        return Err(e);
+    }
+    if let Some(e) = floor_err {
         return Err(e);
     }
     if let Some(e) = proof_err {
@@ -691,7 +740,10 @@ pub fn solve_spatial_tree_py<'py>(
     // #1522: whether the primal hook fired and how often it replaced the incumbent.
     out.set_item("n_primal_hook_calls", res.n_primal_hook_calls)?;
     out.set_item("n_primal_hook_improvements", res.n_primal_hook_improvements)?;
+    out.set_item("n_primal_hook_near_calls", res.n_primal_hook_near_calls)?;
     // #2441 item 7: LNS hook calls and the incumbents it supplied.
+    out.set_item("n_floor_hook_calls", n_floor_calls)?;
+    out.set_item("floor", floor.is_finite().then_some(floor))?;
     out.set_item("n_lns_hook_calls", res.n_lns_hook_calls)?;
     out.set_item("n_lns_hook_improvements", res.n_lns_hook_improvements)?;
     out.set_item("n_incumbent_value_calls", res.n_incumbent_value_calls)?;

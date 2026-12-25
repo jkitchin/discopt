@@ -56,7 +56,9 @@ def _overdetermined(rhs: float):
 
 
 def test_the_full_row_set_is_refused_for_degrees_of_freedom(monkeypatch):
-    # Guards the premise: without the retry this NLP never starts.
+    # Guards the premise: without the retries (#1917, and #2894's slab) this NLP never
+    # starts.
+    monkeypatch.setenv("DISCOPT_NLP_DOF_SLAB", "0")
     import discopt.solvers.nlp_pounce as nlp_pounce
 
     monkeypatch.setattr(nlp_pounce, "_constant_row_retry", lambda *a, **k: None, raising=False)

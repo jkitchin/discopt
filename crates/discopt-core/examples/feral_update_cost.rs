@@ -170,6 +170,7 @@ fn main() {
             deadline: None,
             warm_stall_guard: true,
             warm_stall_cap_override: None,
+            node_fallback_factor: None,
             expel_zero_artificials: false,
             bank_deadline_duals: false,
             recover_unstable_pivot: false,

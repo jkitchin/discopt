@@ -532,7 +532,42 @@ pub struct ConvexNodeResult {
     pub n_tangents: usize,
 }
 
+/// What a node's LP hands its children (#2894, [`ConvexTreeConfig::inherit`]): the
+/// appended rows that bind at its last vertex (slack nonbasic), and its basis over the
+/// base rows and those. A dropped row's slack is basic, so the basis stays square and is
+/// still the node's optimal vertex. The rows hold on every child: a tangent is valid over
+/// the root box, and a cut over the node's box, which contains the child's.
+struct NodeCarry {
+    rows: Vec<AsmRow>,
+    basis: Basis,
+}
+
+/// When a node stops refining its LP (#2894). `usize::MAX` never stops early.
+#[derive(Clone, Copy)]
+struct StallLimits {
+    /// Stop appending tangents after this many LPs in a row that did not move the bound,
+    /// while an integer column is still fractional: the node is branched whatever the
+    /// tangents say. An integral vertex is always refined to `oa_tol`, since a point is
+    /// only accepted (and a leaf only closed by it) on satisfied rows.
+    oa: usize,
+    /// Stop separating after this many cut rounds in a row that did not move the bound.
+    sep: usize,
+}
+
+impl StallLimits {
+    const NONE: StallLimits = StallLimits {
+        oa: usize::MAX,
+        sep: usize::MAX,
+    };
+    /// Below the root with [`ConvexTreeConfig::inherit`].
+    const NODE: StallLimits = StallLimits { oa: 1, sep: 1 };
+}
+
+/// The relative rise of the LP value that counts as moving the bound ([`StallLimits`]).
+const STALL_TOL: f64 = 1e-4;
+
 /// One row of the standard-form assembly, tagged by sense.
+#[derive(Clone)]
 struct AsmRow {
     cols: Vec<usize>,
     coeffs: Vec<f64>,
@@ -685,6 +720,39 @@ impl ConvexKernelSpec {
         opts: &SimplexOptions,
         deadline: Option<std::time::Instant>,
     ) -> ConvexNodeResult {
+        self.solve_node_from(
+            lo,
+            hi,
+            oa_tol,
+            max_oa_rounds,
+            max_sep_rounds,
+            opts,
+            deadline,
+            None,
+            StallLimits::NONE,
+            0.0,
+        )
+        .0
+    }
+
+    /// [`solve_node_cut_until`](Self::solve_node_cut_until) starting from the rows and
+    /// basis of `parent`, with early stops `stall` (`int_tol` says which vertices are
+    /// fractional). Also returns what the node hands its own children; `None` when no LP
+    /// ended `Optimal`.
+    #[allow(clippy::too_many_arguments)]
+    fn solve_node_from(
+        &self,
+        lo: &[f64],
+        hi: &[f64],
+        oa_tol: f64,
+        max_oa_rounds: usize,
+        max_sep_rounds: usize,
+        opts: &SimplexOptions,
+        deadline: Option<std::time::Instant>,
+        parent: Option<&NodeCarry>,
+        stall: StallLimits,
+        int_tol: f64,
+    ) -> (ConvexNodeResult, Option<NodeCarry>) {
         debug_assert_eq!(lo.len(), self.n);
         debug_assert_eq!(hi.len(), self.n);
         let sign = if self.sense_max { -1.0 } else { 1.0 };
@@ -717,6 +785,17 @@ impl ConvexKernelSpec {
         let n_base = rows.len();
 
         let mut basis: Option<Basis> = None;
+        if let Some(carry) = parent {
+            rows.extend(carry.rows.iter().cloned());
+            basis = Some(carry.basis.clone());
+        }
+        // LP values (minimize convention) at the last LP and at the last converged OA
+        // loop, and how many of each in a row did not move.
+        let moved = |prev: Option<f64>, now: f64| {
+            prev.is_none_or(|p| now - p > STALL_TOL * p.abs().max(1.0))
+        };
+        let (mut prev_lp, mut prev_sep) = (None::<f64>, None::<f64>);
+        let (mut oa_stalled, mut sep_stalled) = (0usize, 0usize);
         let mut last_x = vec![0.0f64; self.n];
         let mut last_bound = trivial;
         let mut last_raw = trivial;
@@ -780,14 +859,17 @@ impl ConvexKernelSpec {
                     (_, true) => f64::INFINITY,
                     (_, false) => f64::NEG_INFINITY,
                 };
-                return ConvexNodeResult {
-                    status: sol.status,
-                    bound: sentinel,
-                    raw_bound: sentinel,
-                    x: vec![0.0; self.n],
-                    oa_rounds,
-                    n_tangents: rows.len() - n_base,
-                };
+                return (
+                    ConvexNodeResult {
+                        status: sol.status,
+                        bound: sentinel,
+                        raw_bound: sentinel,
+                        x: vec![0.0; self.n],
+                        oa_rounds,
+                        n_tangents: rows.len() - n_base,
+                    },
+                    None,
+                );
             }
             basis = Some(sol.basis.clone());
             last_x.copy_from_slice(&sol.x[..self.n]);
@@ -805,7 +887,19 @@ impl ConvexKernelSpec {
             // 1. OA tangents for violated convex rows at this vertex (append), while
             // the node relaxation is still within its size cap.
             let mut added = false;
-            if rows.len() - n_base < append_cap {
+            oa_stalled = if moved(prev_lp, sol.obj) {
+                0
+            } else {
+                oa_stalled + 1
+            };
+            prev_lp = Some(sol.obj);
+            let oa_stop = oa_stalled >= stall.oa
+                && self
+                    .integrality
+                    .iter()
+                    .zip(&last_x)
+                    .any(|(&is_int, &v)| is_int && (v - v.round()).abs() > int_tol);
+            if rows.len() - n_base < append_cap && !oa_stop {
                 for row in &self.nl_rows {
                     if row.residual(&last_x) > oa_tol {
                         if let Some(cut) = row.oa_tangent(&last_x, &self.lb, &self.ub) {
@@ -828,6 +922,16 @@ impl ConvexKernelSpec {
             if sep_used >= max_sep_rounds || rows.len() - n_base >= append_cap {
                 break;
             }
+            sep_stalled = if moved(prev_sep, sol.obj) {
+                0
+            } else {
+                sep_stalled + 1
+            };
+            prev_sep = Some(sol.obj);
+            if sep_stalled >= stall.sep {
+                break;
+            }
+            oa_stalled = 0;
             sep_used += 1;
             let mut is_int_full = vec![false; n_total];
             is_int_full[..self.n].copy_from_slice(&self.integrality);
@@ -917,13 +1021,48 @@ impl ConvexKernelSpec {
             }
         }
 
-        ConvexNodeResult {
-            status: LpStatus::Optimal,
-            bound: last_bound,
-            raw_bound: last_raw,
-            x: last_x,
-            oa_rounds,
-            n_tangents: rows.len() - n_base,
+        let n_tangents = rows.len() - n_base;
+        let carry = basis.map(|b| self.binding_carry(rows, n_base, b));
+        (
+            ConvexNodeResult {
+                status: LpStatus::Optimal,
+                bound: last_bound,
+                raw_bound: last_raw,
+                x: last_x,
+                oa_rounds,
+                n_tangents,
+            },
+            carry,
+        )
+    }
+
+    /// The [`NodeCarry`] of a node whose last LP ended at `basis`. `rows` may hold rows
+    /// appended after that LP; they are not in the basis and are left out.
+    fn binding_carry(&self, rows: Vec<AsmRow>, n_base: usize, basis: Basis) -> NodeCarry {
+        let m = basis.col_status.len() - self.n;
+        // Old column -> new column; `None` for the slack of a dropped row.
+        let mut to: Vec<Option<usize>> = (0..self.n).map(Some).collect();
+        let mut col_status = basis.col_status[..self.n].to_vec();
+        let mut kept = Vec::new();
+        for (r, row) in rows.into_iter().enumerate().take(m) {
+            let status = basis.col_status[self.n + r];
+            if r >= n_base && status == BASIC {
+                to.push(None);
+                continue;
+            }
+            to.push(Some(col_status.len()));
+            col_status.push(status);
+            if r >= n_base {
+                kept.push(row);
+            }
+        }
+        NodeCarry {
+            rows: kept,
+            basis: Basis {
+                dse: None,
+                col_status,
+                basic_vars: basis.basic_vars.iter().filter_map(|&j| to[j]).collect(),
+            },
         }
     }
 }
@@ -1092,6 +1231,12 @@ pub struct ConvexTreeConfig {
     /// each node's FBBT. Unlike FBBT this is an OPTIMALITY-based reduction (it keeps
     /// an optimal solution, not every feasible point), so it carries its own flag.
     pub dominated_cols: bool,
+    /// #2894: a child starts from its parent's binding rows and basis ([`NodeCarry`])
+    /// instead of rebuilding its tangents from nothing; below the root a node stops on
+    /// stalled tangents ([`StallLimits`]) and separates no cuts of its own (it has the
+    /// root's); and among equal bounds the deeper node goes first, on the side its
+    /// fraction rounds to. Off is the rebuild at every node.
+    pub inherit: bool,
     /// Optional wall-clock deadline.
     pub deadline: Option<std::time::Instant>,
     /// Optional known-feasible incumbent objective (model sense) to seed pruning.
@@ -1109,6 +1254,7 @@ impl Default for ConvexTreeConfig {
             max_sep_rounds: 12,
             fbbt_rounds: 20,
             dominated_cols: true,
+            inherit: true,
             deadline: None,
             initial_incumbent: None,
         }
@@ -1134,6 +1280,8 @@ pub struct ConvexTreeResult {
     /// Wall-clock seconds from tree start to the first incumbent (unseeded runs
     /// only; `None` otherwise). Measurement-only — never affects search.
     pub first_incumbent_secs: Option<f64>,
+    /// Node LPs solved, over every node.
+    pub lp_solves: usize,
 }
 
 /// A worklist node: the box `(lo, hi)`, the parent's rigorous dual bound, and the
@@ -1145,6 +1293,11 @@ struct TreeNode {
     lo: Vec<f64>,
     hi: Vec<f64>,
     branch: Option<(usize, f64, bool)>,
+    /// Order among equal `key`s, largest first (see [`ConvexTreeConfig::inherit`]).
+    tie: usize,
+    depth: usize,
+    /// The parent's rows and basis, shared by its two children.
+    carry: Option<std::rc::Rc<NodeCarry>>,
 }
 impl PartialEq for TreeNode {
     fn eq(&self, other: &Self) -> bool {
@@ -1159,7 +1312,9 @@ impl PartialOrd for TreeNode {
 }
 impl Ord for TreeNode {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.key.total_cmp(&other.key)
+        self.key
+            .total_cmp(&other.key)
+            .then(self.tie.cmp(&other.tie))
     }
 }
 
@@ -1548,6 +1703,7 @@ impl ConvexKernelSpec {
                 node_count: 0,
                 first_incumbent_node: None,
                 first_incumbent_secs: None,
+                lp_solves: 0,
             };
         }
 
@@ -1566,9 +1722,13 @@ impl ConvexKernelSpec {
             lo: root_lo,
             hi: root_hi,
             branch: None,
+            tie: 0,
+            depth: 0,
+            carry: None,
         });
 
         let mut node_count = 0usize;
+        let mut lp_solves = 0usize;
         let mut status = ConvexTreeStatus::Exhausted;
         // Rigorous reported dual bound: the max dual bound over every node that
         // leaves the tree WITHOUT being branched (fathomed-by-bound, integer-feasible,
@@ -1663,15 +1823,25 @@ impl ConvexKernelSpec {
             // The W0 probe, `warmlp_w0_probe`, keeps the shared LP as an instrument.)
             // #911: the node loop gets the tree's deadline, so a single slow node
             // can no longer overrun the whole budget between two deadline polls.
-            let r = self.solve_node_cut_until(
+            let below_root = config.inherit && node_count > 1;
+            let (r, carry) = self.solve_node_from(
                 &lo,
                 &hi,
                 config.oa_tol,
                 config.max_oa_rounds,
-                config.max_sep_rounds,
+                if below_root { 0 } else { config.max_sep_rounds },
                 opts,
                 config.deadline,
+                node.carry.as_deref(),
+                if below_root {
+                    StallLimits::NODE
+                } else {
+                    StallLimits::NONE
+                },
+                config.int_tol,
             );
+            let carry = carry.filter(|_| config.inherit).map(std::rc::Rc::new);
+            lp_solves += r.oa_rounds;
             // #871: a node that breaks down numerically has proven nothing, so
             // poisoning the certificate is correct -- but premature. The breakdown is
             // caused by the separated pool itself: on clay0303hfsg one node reached
@@ -1712,14 +1882,16 @@ impl ConvexKernelSpec {
             let r = if matches!(r.status, LpStatus::Optimal | LpStatus::Infeasible) {
                 r
             } else {
-                self.solve_node_until(
+                let retry = self.solve_node_until(
                     &lo,
                     &hi,
                     config.oa_tol,
                     config.max_oa_rounds,
                     opts,
                     config.deadline,
-                )
+                );
+                lp_solves += retry.oa_rounds;
+                retry
             };
             if r.status != LpStatus::Optimal {
                 // A PROVEN-infeasible node is a legitimate fathom — its subtree is
@@ -1827,6 +1999,11 @@ impl ConvexKernelSpec {
             let xj = r.x[j];
             let frac = xj - xj.floor();
             let branch_key = node_dual_sense;
+            let depth = node.depth + 1;
+            let tie = |up: bool| match config.inherit {
+                true => 2 * depth + usize::from(up == (frac > 0.5)),
+                false => 0,
+            };
             // Down child: x_j ≤ floor(x_j).
             {
                 let clo = lo.clone();
@@ -1839,6 +2016,9 @@ impl ConvexKernelSpec {
                         lo: clo,
                         hi: chi,
                         branch: Some((j, frac, true)),
+                        tie: tie(false),
+                        depth,
+                        carry: carry.clone(),
                     });
                 }
             }
@@ -1854,6 +2034,9 @@ impl ConvexKernelSpec {
                         lo: clo,
                         hi: chi,
                         branch: Some((j, frac, false)),
+                        tie: tie(true),
+                        depth,
+                        carry,
                     });
                 }
             }
@@ -1927,6 +2110,7 @@ impl ConvexKernelSpec {
             node_count,
             first_incumbent_node: first_inc.map(|(nc, _)| nc),
             first_incumbent_secs: first_inc.map(|(_, s)| s),
+            lp_solves,
         }
     }
 }
@@ -3301,6 +3485,172 @@ mod tests {
             "certificate invariant violated: bound {} < incumbent {inc}",
             r.bound
         );
+    }
+
+    /// `p` points of the plane, each in one of `k` unit balls (a big-M convex row per
+    /// pair), minimizing the summed 1-norm distances between them.
+    fn ball_assignment_spec(p: usize, k: usize, seed: u64) -> ConvexKernelSpec {
+        let mut seed = seed;
+        let mut rnd = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let centers: Vec<[f64; 2]> = (0..k)
+            .map(|_| [1.0 + 8.0 * rnd(), 1.0 + 8.0 * rnd()])
+            .collect();
+        let pairs: Vec<(usize, usize)> = (0..p)
+            .flat_map(|a| (a + 1..p).map(move |b| (a, b)))
+            .collect();
+        // Columns: x (2 per point), y (k per point), d (2 per pair).
+        let (y0, d0) = (2 * p, 2 * p + k * p);
+        let n = d0 + 2 * pairs.len();
+        let mut spec = ConvexKernelSpec {
+            n,
+            c: (0..n).map(|j| f64::from(u8::from(j >= d0))).collect(),
+            sense_max: false,
+            integrality: (0..n).map(|j| (y0..d0).contains(&j)).collect(),
+            lb: vec![0.0; n],
+            ub: (0..n)
+                .map(|j| if (y0..d0).contains(&j) { 1.0 } else { 10.0 })
+                .collect(),
+            le_rows: vec![],
+            eq_rows: vec![],
+            nl_rows: vec![],
+        };
+        for i in 0..p {
+            spec.eq_rows.push(LinRow {
+                cols: (0..k).map(|b| y0 + k * i + b).collect(),
+                coeffs: vec![1.0; k],
+                rhs: 1.0,
+            });
+            for (b, ctr) in centers.iter().enumerate() {
+                const BIG: f64 = 162.0;
+                spec.nl_rows.push(ConvexRow {
+                    lin: Affine {
+                        cols: vec![y0 + k * i + b],
+                        coeffs: vec![BIG],
+                        cst: 0.0,
+                    },
+                    terms: (0..2)
+                        .map(|q| CompositeTerm {
+                            coeff: 1.0,
+                            func: ConvexFunc::Sqr,
+                            arg: Affine {
+                                cols: vec![2 * i + q],
+                                coeffs: vec![1.0],
+                                cst: -ctr[q],
+                            },
+                            scale: None,
+                        })
+                        .collect(),
+                    rhs: 1.0 + BIG,
+                });
+            }
+        }
+        for (e, &(a, b)) in pairs.iter().enumerate() {
+            for q in 0..2 {
+                for sg in [1.0, -1.0] {
+                    spec.le_rows.push(LinRow {
+                        cols: vec![2 * a + q, 2 * b + q, d0 + 2 * e + q],
+                        coeffs: vec![sg, -sg, -1.0],
+                        rhs: 0.0,
+                    });
+                }
+            }
+        }
+        spec
+    }
+
+    /// #2894: starting a node from its parent's binding rows and basis changes the work,
+    /// not the answer. The oracle enumerates every assignment.
+    #[test]
+    fn inherited_node_lps_reach_the_enumerated_optimum_with_fewer_lps_2894() {
+        let (p, k) = (3usize, 4usize);
+        let (mut lps_on, mut lps_off, mut branched) = (0usize, 0usize, 0usize);
+        for seed in 1..=12u64 {
+            let spec = ball_assignment_spec(p, k, seed);
+            let mut truth = f64::INFINITY;
+            for code in 0..k.pow(p as u32) {
+                let (mut lo, mut hi) = (spec.lb.clone(), spec.ub.clone());
+                for i in 0..p {
+                    let b = code / k.pow(i as u32) % k;
+                    for q in 0..k {
+                        let v = f64::from(u8::from(q == b));
+                        (lo[2 * p + k * i + q], hi[2 * p + k * i + q]) = (v, v);
+                    }
+                }
+                let r = spec.solve_node(&lo, &hi, 1e-8, 200, &opts());
+                assert_eq!(r.status, LpStatus::Optimal);
+                truth = truth.min(r.raw_bound);
+            }
+            let run = |inherit: bool| {
+                let cfg = ConvexTreeConfig {
+                    inherit,
+                    ..ConvexTreeConfig::default()
+                };
+                let r = spec.solve_tree(&cfg, &opts());
+                assert_eq!(r.status, ConvexTreeStatus::Optimal, "seed {seed} {inherit}");
+                let inc = r.incumbent.unwrap();
+                assert!(
+                    (inc - truth).abs() <= 2e-4 * truth.max(1.0),
+                    "{inc} vs {truth}"
+                );
+                assert!(
+                    r.bound <= truth + 1e-6 * truth.max(1.0),
+                    "{} vs {truth}",
+                    r.bound
+                );
+                r
+            };
+            let (on, off) = (run(true), run(false));
+            lps_on += on.lp_solves;
+            lps_off += off.lp_solves;
+            branched += usize::from(on.node_count > 1);
+        }
+        assert!(branched >= 6, "only {branched} trees branched");
+        // Measured 1,766 against 3,431; the root, the same in both, is much of either.
+        assert!(3 * lps_on < 2 * lps_off, "{lps_on} LPs against {lps_off}");
+    }
+
+    /// #2894: what a node hands down is a square basis over the base rows and the
+    /// binding ones, and re-solving the same box from it gives the same LP value at once.
+    #[test]
+    fn a_node_carry_reproduces_the_node_it_came_from_2894() {
+        let mut dropped = 0usize;
+        for seed in 1..=8u64 {
+            let spec = ball_assignment_spec(3, 4, seed);
+            let n_base = spec.le_rows.len() + spec.eq_rows.len();
+            let solve = |from: Option<&NodeCarry>| {
+                spec.solve_node_from(
+                    &spec.lb,
+                    &spec.ub,
+                    1e-6,
+                    60,
+                    if from.is_some() { 0 } else { 12 },
+                    &opts(),
+                    None,
+                    from,
+                    StallLimits::NODE,
+                    1e-5,
+                )
+            };
+            let (first, carry) = solve(None);
+            let carry = carry.expect("an Optimal node hands down its basis");
+            let m = n_base + carry.rows.len();
+            assert_eq!(carry.basis.col_status.len(), spec.n + m);
+            assert_eq!(carry.basis.basic_vars.len(), m);
+            for &j in &carry.basis.basic_vars {
+                assert_eq!(carry.basis.col_status[j], BASIC);
+            }
+            dropped += first.n_tangents - carry.rows.len();
+            let (again, _) = solve(Some(&carry));
+            assert_eq!(again.status, LpStatus::Optimal);
+            assert!(again.raw_bound >= first.raw_bound - 1e-7);
+            assert!(again.oa_rounds <= 3, "{} LPs", again.oa_rounds);
+        }
+        assert!(dropped > 0, "no slack row was dropped");
     }
 
     /// K1c: a linear-only node reproduces the LP optimum exactly (no OA rounds

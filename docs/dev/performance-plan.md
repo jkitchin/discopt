@@ -30726,3 +30726,430 @@ more each, `st_e15` loses 2 rows; no other model changes.
 The same review pointed at `SeparableRowEpigraph`: a coefficient below 1e-9 was dropped from the row that adds up the blocks,
 which tightens the row when the column's range is wide. A column outside the blocks keeps its coefficient now, and on a block's column
 the right-hand side pays for what is dropped.
+
+## 237. The spatial suboptimal-end cluster: seed identity, redundant equalities, and four negatives (#2894, 2026-12-24)
+
+34 MINLPLib instances SCIP proves and discopt ends suboptimal on, at 30 s on the spatial routes.
+Measured on `5688256` plus the two changes below, Linux x86-64, 3 jobs on 4 cores, `OMP_NUM_THREADS=1`.
+SCIP is 10.0.2 (SoPlex) through PySCIPOpt at 60 s and `limits/gap` 1e-4, one seed.
+
+**W2, fixed: the heuristics-first point was lost when a pass replaced the model object.** The kernel
+took the #2469 point only when its model `is` the declared one. The factorable reform and the
+multilinear split return a new `Model`, so `st_e32`, `blend480` and `kan_peaks_h1_n2_g24` all dropped
+a verified point (`kernel_seed_other_model`), and the first two then handed off to the Python tree.
+The point is now matched by declared column names and sizes, and appended aux columns are filled from their
+defining rows (`_heur_first_kernel_point`). It is verified on the kernel model and on the source as before.
+Panel, old identity rule vs new, interleaved per instance, 20 s: st_e32, blend480, kan_peaks_h1_n2_g24 (30 s),
+5 in-repo instances, and the 109 of a random 418 MINLPLib models that either rewrite touches.
+114 distinct models, 333 checks of bounds against proven optima and of points against the declared model, 0
+violations. Certified 47 in both arms, none lost, wall 1,543 and 1,544 s. The mapping fired on 15 and the point became
+the kernel's seed on 7; on the 4 both arms certify the node counts are equal (220). Of the 15, the bound was better on 3
+and worse on none, the point better on 2 and worse on 2.
+The rows it moved, 3 interleaved repeats at 30 s (`st_e32` at 60 s):
+
+| instance | old | new |
+|---|---|---|
+| st_e32 | open 3 of 3, bound -5.0 at 60 s | **optimal 3 of 3**, 34 to 45 s, 2,399 to 2,718 nodes |
+| blend480 (max) | 5.12, 5.12, -0.02; bound 11.80 | 5.20 all three; bound 11.23 to 11.24 |
+| casctanks, kan_r3_h1_n3, kan_r5_h1_n3 | | bounds and points inside the old arm's spread, or better |
+
+At 30 s `st_e32` is still open: the kernel ends at -1.17999 where the Python tree sometimes holds the optimum.
+`kan_peaks_h1_n2_g24` is seeded now and still ends at -0.194 (optimum -5.196).
+
+**W3, partly fixed: local NLPs were refused on models with redundant equality rows.** On
+`pooling_foulds3stp` all 9 in-tree NLP polishes returned nothing in about 10 ms: 1040 equality rows (Jacobian
+rank 816) on 832 columns, which Ipopt's gate refuses before iteration 0. Every NLP heuristic fails the
+same way. #2492 noted the class and put undercover first, but undercover's own sub-NLP was refused too.
+That sub-NLP now repeats a refused solve with each equality as a slab of half-width 5e-7
+(`DISCOPT_NLP_DOF_SLAB`). The 14 larger `pooling_*stp` models, all over the
+gate's limit, 30 s, OFF/ON:
+
+| model | OFF | ON |
+|---|---|---|
+| foulds3stp | -5.2e-6, uncertified | **-8, optimal, 8.7 s** |
+| foulds4stp | -2.3e-6, uncertified | **-8, optimal, 7.3 s** |
+| foulds5stp | -3.4e-7, uncertified | same |
+| adhya4stp | optimal, 103 nodes, 1.9 s | optimal, 103 nodes, 2.7 s |
+| bental5stp | optimal, 1314 nodes, 5.7 s | optimal, 1314 nodes, 8.1 s |
+| the nine `spp*` | uncertified | same incumbents |
+
+Rejected on the way:
+- *Half-width 1e-8 and 1e-7.* Stiffer: of 12 standalone solves (6 models, 2 starts, 8 s) 1e-8 converged on 1,
+  1e-7 on 3 and 5e-7 on 5. In full solves 1e-7 certified only foulds3stp of the three `foulds`.
+- *Dropping dependent rows (pivoted QR at a generic point).* Faster iterations but worse points, and a dropped
+  row can fail at the solution (adhya4stp by 11).
+- *Opting in every NLP.* Only undercover's polish, which starts from a feasible point, paid on the `foulds`;
+  the others ran to their caps. adhya4stp went from 2.8 to 16.5 s and bental5stp from 10.7 to 30.1 s.
+
+**W3, foulds5stp: the polish stopped at an iteration limit (fixed).** The table above is from before this. On
+`foulds5stp` the slab solve ran 300 iterations, `subnlp`'s cap for quick projections, stopped at -7.514 with 2.3 s of
+its budget unused, and the point was lost. Standalone, 12 starts of 12 on the three `foulds` models reach -8, in 185 to 841
+iterations. Undercover now gives the slab solve 1,000 (`_SLAB_NLP_MAX_ITER`; a caller's own `max_iter` wins, the time budget
+still applies). `foulds5stp`: uncertified at 30 s before, **optimal in 6.4 to 7.3 s, 4 runs of 4**. The 23
+`pooling_*stp` models, 30 s, old/new, one run each, 3 jobs: certified 13 vs 14, none lost, no incumbent
+worse. Same bounds, up to run-to-run differences, on the open ones. `bental5stp` closes at the root instead of after 1,314 nodes (same wall).
+
+Tried first on the `foulds` models and rejected:
+- *Alternating LPs* (fix one side of the bilinear graph at a node's LP point, solve, swap): all 13 starts, one per
+  node point on the three models, stay at 0.
+- *Random proportions, then alternating LPs:* 25 s, about 2,700 starts per model, best -2 (3stp) and -1 (5stp).
+- *Proportions restricted to 0/1*, which makes the bilinear terms exact and the restriction a MILP: -3.5, -2 and -1.5
+  after 10 s of HiGHS on 3stp, 4stp and 5stp.
+
+**W3, kall_diffcircles_6: the tree was already at the optimum (fixed, `DISCOPT_NATIVE_HOOK_NEAR`).** SCIP proves it in about 3,000
+nodes; ours had the bound at 7.7878 of 7.7879 and an incumbent of 7.8228 after 45,000. SCIP needs neither its heuristics
+nor plunging for this: with both off it still closes in 2,836 to 10,971 nodes (3 seeds), on LP solutions about 50 deep. Our
+LP points late in the tree are the same kind of point, at the optimal value and 1e-4 to 1e-3 from feasible. Three things lost them:
+- The kernel takes an LP point as a solution only when every term is within 1e-6.
+- The in-tree NLP hook runs at nodes 1, 2, 4, 8, ... only. Of 590 hook calls on 170 models, 17 started from an
+  infeasible point within 1e-2 of feasible.
+- From the default barrier parameter (0.1) the interior-point solve leaves the point: of 46 node points it reached
+  the optimum from 0, and from 45 with `mu_init` 1e-2 down to 1e-6. One start was 0.017 from the optimum and ended at 7.8228.
+
+Now the kernel also calls the hook where the LP point is integral, beats the incumbent and is within 1e-2 (`hook_near_tol`),
+waiting twice as long after each such call that finds nothing. A start that close gets `mu_init` 1e-4, and an allowance
+apart from the #2827 one, which four failures from the first nodes had used up. **Optimal in 8.1 to 9.3 s, 389 nodes, 5 runs
+of 5** (OFF: open at 30 s, 4 of 4).
+
+*Panel.* 460 models screened ON at 10 s; 81 met a nearly feasible point, the others run the same code. Those 81, ON/OFF
+at 30 s, 3 jobs, arm order alternating: certified 72 vs 71, none lost, 0 violations in 257 checks against the reference
+optima, every point verified. On the 71 both certify, nodes 37,406 vs 37,967 and time ratio 1.017 (geometric mean). `sfacloc2_3_90` and
+`wastepaper5` ended at different incumbents; three more repeats overlap in both arms.
+
+Rejected:
+- *A small barrier for every hook call.* On those 590 calls it is neutral (1e-2: 38 better, 44 worse; 1e-4: 51 and 52).
+- *More random starts.* 0 of 233 starts reach the optimum, uniform or moved by constraint consensus.
+- *The hook every 16 nodes, default barrier.* Certified 1 run of 3.
+
+**Envelope slopes of 1e-31 in the node LPs (fixed, `DISCOPT_KERNEL_DROP_TINY_COEFFS`).** `kan_peaks_h1_n2_g24`'s
+root bound is its optimum, in SCIP as in discopt. SCIP needs 304 nodes and 26 s; ours does 250 to 300 nodes in 60 s and
+ends at -5.195, -5.106 or -0.194, by run. Per node LP the engine did about 680 dual pivots, most of them in attempts it
+threw away, and three of 89 dumped LPs ran into a 5 s cap undecided. HiGHS solves the same LPs, from the same bases, in 20 ms.
+
+The LPs hold coefficients down to 4e-31 beside ones of 30: a McCormick or tangent row over a box a few ulps wide has
+slopes of that width, and geometric-mean scaling then spreads the row over 30 orders of magnitude. HiGHS drops entries
+under 1e-9 when it loads a model. `drop_tiny_coeffs` does it without cutting a point: a term `v x` moves to the right-hand
+side at its least value over the box, so the row can only loosen, and only where that costs at most 1e-13.
+
+*Replays* of captured trees, no hooks, fixed nodes, 6 runs per arm with `spatial_midpull` nudged by 1e-4 a run. Bit-identical
+input repeats one search path, so plain repeats say nothing about a change that moves the path:
+
+| tree, nodes | node-LP s OFF | ON | bound OFF | ON |
+|---|---|---|---|---|
+| kan_peaks_h1_n2_g24, 60 | 15.4 (sd 7.6) | 4.6 (1.3) | -5.196 | -5.196 |
+| csched2a, 50 | 5.1 (1.2) | 1.2 (0.2) | -1.137e6 | -1.111e6 |
+| waterno2_03, 300 | 7.0 (1.0) | 2.1 (0.4) | 41.7 (0.2) | 43.6 (1.4) |
+| powerflow0009r, 1,500 (10 runs) | 10.2 | 9.7 | 2350 (78) | 2354 (59) |
+
+Deeper into `kan_peaks` the gain is gone: at 160 nodes, 8 runs, 17.9 s (12.2) OFF and 25.1 s (13.4) ON. Single LPs
+decide that number, which is what the next two changes are about.
+
+*Panel.* 460 models screened at 8 s, 80 with such a coefficient; those ON/OFF at 20 s, 3 jobs: certified 49 vs 49, 0
+violations in 196 checks, time ratio 0.983 on the 49 both certify. `waterno2_03` ends at 57.9 against 19.0. Not one of the 34
+certifies from this alone.
+
+**A reduced optimum that misses its audit is still a start (tried, removed).** `solve_equality_presolved` dropped a presolved
+optimum that missed the feasibility audit, typically by under 10 times the tolerance once the scaling is undone. Only its
+basis is ever used, and the solve of the given LP after it audits its own answer. On 1,575 dumped node LPs (10 of them slow
+`kan_peaks` ones, each LP stopped at 5 s) taking the basis decides 4 more, and the total falls from 85 s to 57 s (84 to 56
+repeated). Every LP both arms decide has the same verdict; one objective differs by 1.2e-6 relative, and HiGHS sides with the
+new one.
+
+*Removed 2026-12-25.* In whole solves the other vertex is a wash or worse. #2892's plunging test held no point after 1,200
+nodes and its bound stayed at 99.9; without the start it holds one by 600 nodes and reaches 118.7. ON/OFF on the merged code,
+one run per arm: it never fires on the LP relaxations of 64 in-repo MPS files; on the in-repo corpus at 10 s and the issue's 34
+at 30 s it fired on 8 of 107 models, certified 66 against 65 (gains `nvs05` and `crudeoil_lee4_05`, loses `crudeoil_lee1_10`),
+0 violations in 413 checks.
+
+**The last-resort primal has a budget (fixed, `DISCOPT_KERNEL_LP_FALLBACK_BUDGET`).** An LP no dual route decides went to a
+primal without limit. In 5 of 8 nudged `kan_peaks` replays one such LP took 33 to 37 s and ended `Numerical`; HiGHS finds it
+infeasible in 20 ms. Below the root an undecided node keeps its parent's bound and is branched, so the primal there now gets 10
+times the LU work the routes spent, with a floor of about half a second. The one dumped LP the primal did decide needed 4.7
+times, the ones that ground on 75 to 333 times. The budget counts work, not time, so it is reproducible. The root keeps the
+unlimited primal. `kan_peaks`, 160 nodes, 8 nudged runs: 40.9 s (16.6) with 4 of 8 complete before, 15.6 s (4.3) with 8 of 8 after.
+In a 60 s solve it now does 219 to 259 nodes against 113 to 153, and still does not certify.
+
+*Panel, all three changes against the previous commit's build.* 460 models screened, 74 affected, plus the issue's 34 (104 in
+all), 20 s, 3 jobs: no certificate lost, 0 violations in 231 checks, time ratio 1.009 on the 47 both certify. The one gained,
+`pooling_foulds4stp`, certifies in both arms on repeats, so it is noise.
+
+What the panel caught in earlier versions:
+- *Moving exact zeros too.* It loosened rows by the rounding margin for nothing; `carton7` fell from 80 to 60. They are left alone.
+- *A loss limit of 1e-9.* `powerflow0009r` ended at 3,640 against 3,915 at 60 s, and at 2281 (sd 73) in the nudged replay.
+
+Rejected on the way, on 1,565 dumped node LPs (all verdicts and optima equal, total 51 to 54 s in every arm):
+- *Finishing an LP that fails the audit after unscaling from its own basis on the unscaled matrix.*
+- *Leaving the warm dual as soon as its perturbed attempt breaks down.*
+- *Perturbing from the first pivot* (`DISCOPT_KERNEL_PERTURB_FIRST`, §128).
+
+Also rejected: *newest node first among equal bounds* on `kan_peaks`, with and without a side rule. Six arms at 60 s ended at
+-0.19 (4) or -3.64 (2), against -5.11 without.
+
+**W1, hypothesis falsified.** The `p_ball_*_h` models are not nonconvex models admitted as convex: every
+nonlinear row is a sum of perspectives of squares (`sqr`, scale `1e-4 + 0.9999 y`), and 6,250 sampled midpoint
+checks on the marshaled rows found 0 violations. The convexity *classifier* does not prove them
+(`DISCOPT_PERSPECTIVE_COMPOSITE` is off), so the kernel never defers to the convex-MINLP route. Forcing that
+verdict does not help either: `lp_nlp_bb` ends `no_feasible_point` in 2 to 4 s on both masters, bound 0.
+With `DISCOPT_CONVEX_KERNEL=0`, 10b ends at 24.82 with bound 0.40 instead of 50.76 with bound 0
+(optimum 18.72). They are the only two of the 34 where the convex attempt takes the solve. What is left is the
+#1422 allocation question, on two instances; no rule is proposed.
+*Retracted 2026-12-24:* the question was not allocation but the convex kernel's node loop, which did 75 nodes in 60 s. Fixed in
+§238; both certify.
+
+**W4, experiment: what closes SCIP's root.** Status and nodes at 60 s:
+
+| instance | default | no restarts | no aggregation | no cuts |
+|---|---|---|---|---|
+| eniplac | 2 | 1 | 351 | **open**, 129,921 |
+| unitcommit2 | 4 | 15 | **open**, 2,082 | **open**, 5,702 |
+| chp_shorttermplan1a | 7 | 85 | **open**, 3,199 | **open**, 11,725 |
+| product2 | 2 | 5 | 133 | **open**, 18,979 |
+| crudeoil_lee2_05 | 5 | 25 | 12 | 25 |
+| sepasequ_convent | 10 | 7 | 11 | 24 |
+| prolog | 2 | 2 | 2 | 1 |
+
+Restarts are not what closes any of the seven. Cuts are on four, and the aggregation separator alone on two.
+The other three close without any cut, on presolve and the tree.
+
+*Second half: discopt on SCIP's presolved problem.* SCIP presolves (no search), the transformed problem is written as
+`.nl`, and a linear row that only defines an eliminated column is dropped when the row implies that column's
+box. SCIP re-solves each file: six keep the published optimum; `unitcommit2`'s does not (577,872 against
+578,177), so its row is not evidence. discopt, 60 s, one run each:
+
+| instance | original | reduced |
+|---|---|---|
+| crudeoil_lee2_05 (max) | 90.0, bound 99.60 | **optimal**, 36 s, 119 nodes |
+| product2 | -2099.14, bound -2118.78, Python tree | -2102.389, bound -2106.85, kernel |
+| chp_shorttermplan1a | 221.2, bound 197.6 | 217.9, bound 198.8 |
+| eniplac | bound -139,920 | bound -136,832 |
+| sepasequ_convent | 491.5, bound 20.6 | 491.5, bound 22.7 |
+| prolog | no bound | no bound |
+
+So a reduced model alone closes one of the six, and the instances that need cuts still need them.
+On `crudeoil_lee2_05` it is not a missing kernel reduction: the reduced file still certifies with SCIP's
+multi-aggregation off, its dual reductions off, both off, or probing off.
+
+**The crudeoil rows: the big-M hull pass spent the solve (fixed).** Profiling that instance showed 21 of 60 s in one
+NLP before the kernel starts: `bigm_hull.add_hull_cuts` (§158) solves the continuous relaxation to choose which
+hull rows are violated there. On all seven `crudeoil_lee*` models it ran 11 to 30 s, stopped at 200 iterations and
+added nothing. No block had a row to choose: with every pool empty the pass returns the model unchanged whatever the
+point is. `_offers_a_row` now asks that first (0.1 to 0.3 s there) and stops at the first block with a row, whose
+work the separation reuses. This answers the issue's question about the crudeoil rows with 0 nodes.
+
+*Only where the relaxation is nonlinear.* The check first ran on every model with a block. On the pure MILP `2122_p2` the
+relaxation is a cheap LP and the check cost more than it could save: the pass took 1.24 s of a 2.47 s solve, against 0.37 s of
+1.61 s before. On CI `test_highs_restart` (two solves of it) went from 4.5 to 5.1 s on six other runs to 19.0 to 20.7 s on three
+of this branch. All-linear models now skip the check (0.41 s of 1.67 s).
+
+- *Pass alone*, all 70 of 460 models (the issue's 34, 418 random MINLPLib, the larger `pooling_*stp`) with a block:
+  the same rows on 70 of 70, skipped on 53, 244.9 to 55.6 s in total, largest increase 0.6 s.
+- *Full solves*, the same 70, 20 s (crudeoil 30 s), interleaved, 3 jobs on 4 cores: 226 checks of bounds and
+  points, 0 violations; certified 36 and 37 (`gastrans582_mild11_95` gained), none lost. Node counts differed on
+  4 of the 36 certified in both; repeated at 45 s, 3 runs per arm, all 4 are identical across arms.
+  With `deterministic=True`, 28 of the 29 certified rows where the skip fires are bit-identical; the other
+  (`sssd20-04`) ran to the time limit in both arms.
+- *crudeoil, 30 s*: `lee2_07`, `lee3_05`, `lee4_05` and `lee4_06` had 0 nodes and no bound, and now reach the kernel with
+  bounds 102.80, 100.0, 132.561 and 132.585 (optima 101.17, 85.45, 132.548, 132.548). `lee1_08`'s bound is
+  now the optimum (79.75; was 79.762). None certifies at 30 s: what is missing is mostly the incumbent.
+- *crudeoil_lee2_05, 60 s, 3 repeats*: bound 99.60 in all three before, 96.1699 (the optimum) in all three after,
+  and certified in one of the three, at the limit.
+
+- *crudeoil_lee1, 60 s, 2 repeats per arm*: `lee1_08` certifies in 41.4 and 41.5 s (52.6 and 54.4 before); `lee1_10`'s
+  bound goes from 80.0 to 79.75 (the optimum) in both, and it certifies in one of the two, at the limit.
+
+**johnall: convexity recognition spent the solve (fixed).** The issue lists it as "the #2462 cone pre-gate". 190 rows
+are each a product estimated at 16.8 M terms, and two recognizers expanded them to learn that nothing applies:
+- `extract_quadratic_support` expanded a row up to its 2^20-term budget (about 2 s a row), then refused it for a cubic
+  term. `_proves_degree_above_two` now settles rows over 4,096 terms first: on a line, a polynomial of degree at most 2
+  has a zero third difference, so a nonzero one, computed exactly modulo a prime, proves the refusal. All 190 rows
+  take 0.1 s. In 18,000 random polynomials it never fired on one the expansion calls quadratic and caught 92% of
+  the others.
+- `termwise._entropy_block` converted every prefix of the product to a rational function before testing the other
+  factor for the `log` it needs. The log test now runs first; either failure returns `None`.
+
+30 s, 2 repeats per arm: before, -201.146, no bound, 0 nodes; after, **-224.7302 (the optimum)**, bound -227.990, 55 and
+68 nodes. At 60 s the bound has not moved (424 nodes), so it stays open. On 399 other models (72,815 quadratic rows)
+the extracted forms and the convexity verdicts are identical. This helps one model of the 460 screened: only three
+others have a row over 4,096 terms, and those cost 0.1 to 0.2 s. It still reaches the kernel at 18.7 s; what is left is
+mostly `factorable_reform` expanding its rows under the #1456 budget.
+
+**Where the 34 stand on reaching a tree.** The kernel route starts at 0.3 to 8.1 s on 23 of them. It starts at 18 to
+27 s on `crudeoil_lee3_05`, `lee4_05`, `lee4_06`, `product2`, `waste`, `blend480`, `johnall` and `unitcommit2`, the first six after the
+heuristics-first schedule, and never on the two `p_ball` models and `nd_netgen`. A cProfile reading blamed two more
+sinks, `_heur_worker.kill` (10 s) and one node LP on `sepasequ_convent` (21 s). Timed directly, `kill` takes at most
+0.02 s and no such LP call takes 1 s: both are cProfile artifacts of a multi-threaded solve.
+
+**W5, experiment: propagation, not reduced costs.** Nodes at 60 s (gap or bound where open):
+
+| instance | default | no redcost | no redcost, no propagation |
+|---|---|---|---|
+| carton7 | 1,706 | 1,791 | **open**, 65,659, bound 146.4 of 191.7 |
+| sfacloc2_3_90 | 5,460 | 5,460 | 14,052 |
+| edgecross14-039 | 982 | 982 | 1,541 |
+| blend480 (max) | open, bound 9.63 | open, 9.71 | open, 10.15 |
+| waste | open, bound 593.3 | open, 588.6 | open, 344.1 |
+
+Reduced-cost propagation passes the kill criterion on all five and is dropped as a lead. Constraint propagation
+matters on carton7 (over 38x), sfacloc2_3_90 (2.6x) and waste's bound, but not on edgecross14 (1.6x). The kernel already propagates
+its linear rows, products and cutoff to a fixpoint at every node (`spatial_propagate.rs`), so the open question for
+carton7 is what SCIP deduces there that the kernel does not, not whether to add propagation.
+
+**Points that need no local solve (fixed, same flag `DISCOPT_NATIVE_HOOK_NEAR`; 2026-12-25).** On `crudeoil_lee2_05` all 7
+nearly feasible points of a 70 s solve verify on the source once their integers are rounded, 5 of them at the optimum,
+in 0.01 s each. The hook sent each to a 1 s local re-solve, which needs 3 to 15 s there and returned nothing. It now offers
+the rounded point first. At 60 s, 2 runs per arm: `lee2_05` optimal in 47 s (before: open twice), `lee4_05` in
+37 to 38 s (before: 60 s).
+
+**A tiny pivot that lost the basis (fixed, `DISCOPT_LP_PRIMAL_PIVOT_REFUSAL`; 2026-12-25).** `crudeoil_lee2_07` did 8 nodes in
+60 s. One node LP (4140 x 5091) took 36.5 s and ended `Numerical`; HiGHS takes 0.06 to 0.2 s. The cost-perturbed dual
+converges in about 1,200 pivots, and the primal that then restores the true costs starts feasible and ends up to 3,000
+outside the box. Traced pivot by pivot, each loss follows one pivot that is negligible in its own column (5e-7 against 1,
+2e-6 against 3.5e4): the Harris test takes the largest pivot *among the blocking rows*, and here that was all there was.
+The next column has entries of 1e9 to 1e12. The bounds audit refuses the point, and the dual clean-up and the unperturbed
+dual then run to their pivot limits.
+
+The primal now sets such a column aside (pivot under 1e-6 of the column's largest entry) until the next refactorization, as HiGHS
+does with a bad basis change. Looking again after every pivot cost 13 column solves per pivot on hda and left 2 of the 35 unanswered. When only such columns are left it refactorizes, and stops as optimal if they cannot together
+move the objective by more than the #1595 floor; otherwise the pivot is taken as before. On 35 captured node LPs:
+
+| | without an answer | total time |
+|---|---|---|
+| off | 20 | 40.5 s |
+| on | 0 | 3.9 s |
+
+All 35 agree with HiGHS to 5e-7. The #2163 ReLU LP, which ended `Numerical` on its scaled data, is solved too.
+At 60 s: `crudeoil_lee4_06` certified in 2 runs of 2 (off: 0 of 2), `lee2_07` 27 nodes against 8, still open.
+
+*Panels.* The pair of changes against the build before them, 104 models at 20 s: 0 violations in 234 checks, certified 49 vs
+50; the one difference finished at 19.9 s and is identical in both builds at 40 s (4,997 nodes, 3 runs each). That was with the
+columns looked at again after every pivot. As shipped: 50 vs 48, 0 violations in 239 checks, time ratio 1.03. The LP rule
+alone, on vs off, in-repo corpus of 74 at 10 s: certified 56 = 56, 0 violations in 222 checks, time ratio 0.98 (geometric mean).
+All 34 instances at 60 s: 12 certified.
+
+One cost: on hda with `DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS=0` (not the default) the root LPs end at the same optimum but another
+dual vertex, and the safe bound is -7062.8513 instead of -7062.8464. The default configuration's bound is unchanged.
+
+Rejected:
+- *The #2236 dual clean-up behind this primal too.* It rescues 4 of 16 without the rule and 1 of 2 with it, and each miss costs
+  another dual run to the pivot limit.
+- *A wider Harris tolerance for the last refused columns.* 5 to 8 of 35 unanswered, where the rule then left 2.
+- *Refusing outright when only refused columns are left.* 17 to 20 of 35 unanswered.
+
+**A cone whose sign is in a linear row (fixed, `DISCOPT_SOC_ROW_SIGN`; 2026-12-25).** `nd_netgen-3000-1-1-b-b-ns_7` ended with no
+point and no bound. Its 3,000 rows are `c x^2 + y^2 <= z^2` with `z` free and `z = (s + b)/2`, `s, b >= 0`. The norm-form rewrite
+(#1933) read the sign of `z` from the box only, the generic detector gave up after 10 s of LPs, and a convex model went to
+spatial branch and bound. One linear row over the declared box now proves the sign, in exact arithmetic: all 3,000 cones in 1.6 s.
+Behind it, the convex route's tangent rounding built an interval for each of the 15,000 variables per cut (42 ms, 14 s of a 60 s solve);
+the point box is now filled as it is read (0.2 s, same values).
+
+| 200 s, one run | best point (min; best known 495,029) | bound | route |
+|---|---|---|---|
+| off | 2,028,870 | 5,284 | spatial tree |
+| on | 521,839 | 16,735 | convex route |
+
+At 60 s it still ends with nothing. The start heuristics hold the first 26 s and the root NLP needs 20 to 30 s: it stops on its
+200-iteration limit, at cones whose optimum is the apex. Without the heuristics-first phase the 200 s bound was about 352,000. The
+phase's convex skip (#2490) has a 0.25 s proof cap and this proof takes seconds. The cap was not raised for one instance.
+The rewrite changes none of the 74 in-repo models and only this one of the 34.
+
+**The relaxation solved as a MILP inside the tree (`DISCOPT_KERNEL_RELAX_MILP`, default OFF after the repeats below; 2026-12-25).** Most of the open spatial
+instances are nearly MILPs: once their integers are fixed, little nonlinearity is left. The kernel's tree has none of a MILP
+solver's presolve, cuts or conflict analysis for that part. Root cuts in the kernel were already rejected (§152, §231), so the
+part goes to the in-house MILP engine whole. After 3 s of tree search the root McCormick relaxation, integrality kept, is
+solved as a MILP. Terms its point violates get tangents or breakpoints with binaries (adaptive partitioning, Nagarajan et al.
+2019), and it is solved again. Each round's dual bound is valid by itself; the tree closes regions against the best one. The
+hook runs while its bound leads the tree's and moves, for at most 80% of the time left.
+
+The MILP's points are nearly feasible, but an interior-point solve from them took 5 to 22 s on the crudeoil models. Successive
+linear programming with the integers fixed does it instead. From the first MILP points: `crudeoil_lee3_05` 85.4489 (the
+optimum) in 0.4 s, `unitcommit2` 578,176.64 (the optimum) in 0.6 s, `eniplac` its optimum in 0.1 s.
+
+60 s, one run per arm, 3 at a time on 4 cores, 23 of the affected instances (those that differ most):
+
+| | off: point / bound | on: point / bound |
+|---|---|---|
+| eniplac (min) | -132,117.08 / -140,205.55 | certified, 26.9 s |
+| crudeoil_lee2_07 (max) | 101.0512 / 102.8003 | certified, 41.5 s |
+| unitcommit2 (min) | 587,240.9 / 537,266.6 | 579,404.7 / 577,585.0 |
+| supplychainr1_022020 (min) | 2,159,384 / 1,592,770 | 1,783,542 / 1,708,849 |
+| sfacloc2_3_90 (min) | 15.191 / 7.466 | 15.160 / 14.981 |
+| chp_shorttermplan1a (min) | 221.217 / 197.138 | 216.797 / 209.905 |
+| chp_shorttermplan2a (min) | 246,754.9 / 216,516.8 | 246,754.9 / 223,420.3 |
+| edgecross14-039 (min) | 125 / 73.0 | 109 (the optimum) / 70.5 |
+| edgecross10-060 (min) | 500 / 388 | 500 / 323 |
+| carton9 (min) | 417.06 / 131.3 | 417.06 / 118.1 |
+| blend480 (max) | 6.679 / 10.385 | 5.203 / 10.519 |
+| sfacloc2_3_80 (min) | 11.743 / 2.156 | 11.848 / 0.882 |
+
+Certified 7 vs 5, none lost. The last four rows are worse: there the MILP does not lead and its share is lost to the tree.
+On 178 models at 20 s it ran on 34: 0 violations in 289 bound and point checks against the known optima, certified 3 = 3, and
+the three that close either way took 1.33 times as long (geometric mean).
+
+*After merging main (with the #2904 root cuts), all 34 of the issue at 60 s, one run:* 15 certified, 0 violations in 59 checks.
+`unitcommit2` is new (48.1 s), and `eniplac` now closes in 10.7 s before the hook runs.
+
+*Repeats, and why it is off.* A MILP stopped by its time slice while it led was solved again at once with all the time left; on
+`edgecross10-060` that was 22 s for no movement. It now returns control for as long as it took and comes back only while it
+leads. Then main's plunging and its presolved models (#2892) were merged, and the pairs were run twice per arm (60 s, 3 jobs on 4 cores,
+interleaved, 16 models):
+
+| | OFF, two runs | ON, two runs |
+|---|---|---|
+| carton9 bound (min) | 118.1, 113.7 | 127.4, 115.9 |
+| blend480 bound (max) | 10.354, 10.264 | 10.196, 10.294 |
+| sfacloc2_3_80 bound (min) | 6.50, 6.35 | 4.96, 3.34 |
+| edgecross10-060 bound (min) | 372.5, 372.5 | 372.5, 372.5 |
+| sfacloc2_3_90 bound (min) | 13.97, 12.27 | 12.46, 14.98 |
+| crudeoil_lee2_07 | open, open | open, open |
+| unitcommit2 | 30.8 s, 30.8 s | 47.6 s, open at 60 s |
+| sfacloc2_4_95 | 20.0 s, 22.0 s | 32.3 s, 33.8 s |
+| sfacloc2_3_95 | 19.4 s, 22.5 s | 22.0 s, 34.0 s |
+
+Certified 14 of 32 runs OFF and 13 ON. On the six models that close in all runs it takes 1.13 times as long (geometric mean).
+What it gained before the merge the tree now reaches by itself or neither arm does. With it off, all 34 of the issue at
+60 s, one run: 14 certified (without `crudeoil_lee2_07`), every returned point feasible.
+
+What still holds the rest back at 60 s: 9 to 43 s pass before the tree starts, so the MILP often gets under 20 s
+(`crudeoil_lee3_05` did not reach it in one run of two). The seed battery is about 12 s of that on every model looked at.
+
+Rejected: narrowing the box with the kernel's propagator before the local LPs. It left LPs infeasible by less than a
+tolerance and lost points that the plain box finds.
+
+**No solve of the 34 waits for the LP dive.** An earlier trace of `crudeoil_lee3_05` sat idle about 25 s in the dive's `result`. Over all
+34 at 60 s the wait never happened, so running the dive beside the tree was not built.
+
+## 238. The convex kernel rebuilt every node from nothing (#2894, 2026-12-24)
+
+**Finding.** On `p_ball_10b_5p_2d_h` (180 columns) the convex kernel (`bnb/convex_kernel.rs`) did 75 nodes in 60 s and found no
+point. SCIP does 170 nodes a second there and solves it in 29.5 s. Each node threw away its parent's tangents and rebuilt them one LP
+at a time, then ran up to 12 cut rounds with a tangent loop after each, about 207 LPs a node, while the bound stayed at 0.
+
+**Fix (`DISCOPT_CONVEX_KERNEL_INHERIT`, `ConvexTreeConfig::inherit`, default ON).**
+- A child starts from its parent's binding rows and basis. Tangents hold over the root box and cuts over the parent's, so both hold there.
+- Below the root, a node whose LP value did not rise (1e-4 relative) stops adding tangents while an integer column is fractional: it
+  is branched anyway. An integral vertex is still refined in full, so what is accepted as a point is unchanged.
+- Below the root no new cuts are separated. The root's binding cuts come down with the rows.
+- Among equal bounds the deeper node goes first, on the side its fraction rounds to.
+
+*Ablation*, `p_ball_10b`, 15 s unless given: inheriting alone 20 nodes; early tangent stop alone 1,004 nodes and a point of 41.3; both, with
+node cuts, 417 nodes; both, without, **optimal in 10.3 s**, 1,397 nodes. Without inheritance the tree does 50,501 nodes in 60 s and its bound
+never leaves 0, because the root's cuts are lost. Without the early stop it certifies, in 45 s. Stall limits at the root moved
+results both ways within the spread, so the root is unchanged.
+
+*Why this is not #807 again.* That design kept one LP with every tangent and rolled the cuts back after each node; #2211 retired it for its
+wall. Here a node keeps only the rows that bind, cuts included, and has no pool to carry.
+
+*Panel.* Every model of 538 (the 460 screened in §237 and the in-repo corpus) whose tree the kernel runs: 20. Full solves, 30 s, against the
+previous commit: certified **17 vs 14**, none lost, every point verified, no bound past its MINLPLib reference.
+
+| instance | before | after | SCIP |
+|---|---|---|---|
+| p_ball_10b_5p_2d_h | open, 50.76, bound 0 | optimal, 9.2 s | 29.5 s |
+| p_ball_15b_5p_2d_h (60 s) | open, 18.51, bound 0 | optimal, 39.2 s | 54.8 s |
+| rsyn0830m04hfsg | open | optimal, 15.5 s | |
+| rsyn0840m04hfsg | open | optimal, 16.7 s | |
+| rsyn0820m02hfsg | 17.0 s | 2.7 s | |
+| syn40m03hfsg | 8.0 s | 2.1 s | |
+
+`p_ball_20b` and `30b_2d` now end at the best known point (2.437 and 0.2916, before 60.8 and 56.4) with the bound still at 0.
+`p_ball_40b_5p_3d_h` is unchanged: its root alone takes the budget.

@@ -427,6 +427,7 @@ pub fn solve_lp_py<'py>(
         // cold fallback on trip; bound-neutral). Cold-only entry points ignore it.
         warm_stall_guard: true,
         warm_stall_cap_override: None,
+        node_fallback_factor: None,
         expel_zero_artificials: false,
         subtol_repair: true,
         bank_deadline_duals: false,
@@ -584,6 +585,7 @@ pub fn solve_lp_warm_py<'py>(
         // cold fallback on trip; bound-neutral). Cold-only entry points ignore it.
         warm_stall_guard: true,
         warm_stall_cap_override: None,
+        node_fallback_factor: None,
         expel_zero_artificials: false,
         subtol_repair: true,
         bank_deadline_duals: false,
@@ -656,6 +658,7 @@ pub(crate) fn warm_lp_options(
         // cold fallback on trip; bound-neutral). Cold-only entry points ignore it.
         warm_stall_guard: true,
         warm_stall_cap_override: None,
+        node_fallback_factor: None,
         expel_zero_artificials: false,
         subtol_repair: true,
         // #928: this is the one entry point whose deadline-cut solves bank the
@@ -930,6 +933,7 @@ pub fn solve_lp_batch_py<'py>(
         // cold fallback on trip; bound-neutral). Cold-only entry points ignore it.
         warm_stall_guard: true,
         warm_stall_cap_override: None,
+        node_fallback_factor: None,
         expel_zero_artificials: false,
         subtol_repair: true,
         bank_deadline_duals: false,
@@ -2678,6 +2682,7 @@ pub(crate) fn milp_options(
             // F2: warm dual-simplex stall guard (size-derived cap → cold fallback).
             warm_stall_guard: true,
             warm_stall_cap_override: None,
+            node_fallback_factor: None,
             // P1.0 (measured OFF, deliberately): turning this on makes the primal
             // emit a FULL length-`m` basis of real columns instead of dropping the
             // slot a degenerate basic artificial occupies, which stops

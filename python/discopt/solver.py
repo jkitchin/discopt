@@ -2569,6 +2569,79 @@ def _native_hook_yield_enabled() -> bool:
     return _env_flag("DISCOPT_NATIVE_HOOK_YIELD", default=True)
 
 
+#: #2894: how close to feasible a node's LP point counts as nearly a solution. For the
+#: kernel (``hook_near_tol``) the largest term gap, for the NLP start the largest row
+#: violation, both relative to ``max(1, |value|)``.
+_NATIVE_HOOK_NEAR_TOL = 1e-2
+#: #2894: barrier parameter for a local solve started that close. From the default 0.1
+#: the interior-point method first walks to the centre of the feasible set: on MINLPLib
+#: ``kall_diffcircles_6`` 0 of 46 near points reached the optimum next to them, and 45 of
+#: 46 did from here. As a setting for every hook call it was neutral.
+_NATIVE_HOOK_NEAR_MU = 1e-4
+
+
+def _native_hook_near_enabled() -> bool:
+    """``DISCOPT_NATIVE_HOOK_NEAR`` (#2894), default ON; ``=0`` restores the schedule
+    of nodes 1, 2, 4, 8, ... alone and the default barrier parameter.
+
+    ON, the in-tree NLP hook is also called where a node's LP point is integral, beats
+    the incumbent and is nearly feasible (``SpatialTreeConfig::hook_near_tol``), with a
+    back-off that doubles after each such call that finds nothing, and a start that is
+    nearly feasible gets a small barrier parameter. SCIP takes these points as LP
+    solutions; ours failed the kernel's 1e-6 term test and were dropped. A point that
+    verifies with its integers rounded is taken as it is, with no local solve
+    (:func:`_rounded_point_as_is`).
+
+    Primal only: every point is verified on the lift and on the source, and no bound
+    rests on it. ``performance-plan.md`` §237.
+    """
+    return _env_flag("DISCOPT_NATIVE_HOOK_NEAR", default=True)
+
+
+def _nearly_feasible_start(model, evaluator, x_flat) -> bool:
+    """``x_flat``, with its integers rounded, breaks some row of ``model`` and none by
+    more than :data:`_NATIVE_HOOK_NEAR_TOL`."""
+    from discopt.validation.feasibility import model_integer_mask
+
+    lb, ub = flat_variable_bounds(model)
+    x0 = np.asarray(x_flat, dtype=np.float64)
+    cl, cu = _infer_constraint_bounds(model, evaluator)
+    if not cl or x0.shape != lb.shape:
+        return False
+    x0 = np.clip(x0, lb, ub)
+    int_mask = model_integer_mask(model)
+    if int_mask is not None and int_mask.shape == x0.shape:
+        x0 = np.where(int_mask, np.round(x0), x0)
+    lo, hi = np.asarray(cl, dtype=np.float64), np.asarray(cu, dtype=np.float64)
+    g = np.asarray(evaluator.evaluate_constraints(x0), dtype=np.float64)
+    if not np.all(np.isfinite(g)):
+        return False
+    viol = np.maximum(np.maximum(lo - g, g - hi), 0.0) / np.maximum(1.0, np.abs(g))
+    return 0.0 < float(np.max(viol)) <= _NATIVE_HOOK_NEAR_TOL
+
+
+def _rounded_point_as_is(model, x_flat, source):
+    """``(x, model_objective)`` when ``x_flat``, clipped to the box and with its integers
+    rounded, already verifies on the lift and on ``source``; else ``None`` (#2894).
+
+    SCIP takes such a node LP point as a solution. Ours went to a local re-solve that has
+    1 s: on MINLPLib ``crudeoil_lee2_05`` all 7 near points of a 70 s solve verified as
+    they were, 5 of them at the optimum, and all 7 re-solves (3 to 15 s uncapped) ran out.
+    """
+    from discopt.validation.feasibility import model_integer_mask
+
+    lb, ub = flat_variable_bounds(model)
+    x = np.asarray(x_flat, dtype=np.float64)
+    if x.shape != lb.shape or not np.all(np.isfinite(x)):
+        return None
+    x = np.clip(x, lb, ub)
+    int_mask = model_integer_mask(model)
+    if int_mask is not None and int_mask.shape == x.shape:
+        x = np.where(int_mask, np.round(x), x)
+    ok, obj = _native_kernel_verify_point(model, x, source=source)
+    return (x, float(obj)) if ok and obj is not None else None
+
+
 class _HookYield:
     """The #2827 account of one hook: fruitless wall against tree wall."""
 
@@ -2635,7 +2708,7 @@ def _kernel_heuristic_options(user: Optional[dict]) -> Optional[dict]:
 
 
 def _native_kernel_repair_point(
-    model, x_flat, source, outer_deadline, max_s=None, nlp_options=None
+    model, x_flat, source, outer_deadline, max_s=None, nlp_options=None, near_start=False
 ):
     """One KKT-accurate local re-solve of the lift from ``x_flat`` (#1522).
 
@@ -2651,7 +2724,9 @@ def _native_kernel_repair_point(
     The same step is the kernel's in-tree primal heuristic
     (:func:`_native_kernel_primal_hook`), started from a node's LP point rather than
     from a reported incumbent; ``max_s`` then caps each call below
-    ``_NATIVE_REPAIR_MAX_S``.
+    ``_NATIVE_REPAIR_MAX_S``, and ``near_start`` says that ``x_flat`` is nearly
+    feasible, which gets it a small barrier parameter (#2894,
+    :func:`_native_hook_near_enabled`).
     """
     from discopt._tape_nlp_evaluator import make_evaluator
     from discopt.validation.feasibility import model_integer_mask
@@ -2684,6 +2759,8 @@ def _native_kernel_repair_point(
     base = pounce_option_defaults()
     base.update(pounce_incumbent_options())
     base["print_level"] = 0
+    if near_start:
+        base["mu_init"] = _NATIVE_HOOK_NEAR_MU
     opts = _kernel_nlp_options(nlp_options, base, budget)
     try:
         res = _solve_node_nlp_kkt(evaluator, x0, fix_lb, fix_ub, constraint_bounds, opts)
@@ -2721,22 +2798,42 @@ def _native_kernel_primal_hook(
     Every call is counted in ``counts`` (attached as ``hook.counts``) so the caller
     can report the hook's firings next to the kernel's own counters.
     """
-    counts = {"calls": 0, "verified": 0, "declined": 0}
+    counts = {"calls": 0, "verified": 0, "declined": 0, "near": 0, "as_is": 0}
     account = _HookYield() if _native_hook_yield_enabled() and not _tuning().deterministic else None
+    # #2894: the nearly feasible starts keep their own account. On kall_diffcircles_6 four
+    # failures from the first nodes' LP points used up the shared one, and every near
+    # call was declined.
+    near_account = None if account is None else _HookYield()
+    near_evaluator = None
+    if _native_hook_near_enabled():
+        from discopt._tape_nlp_evaluator import make_evaluator
+
+        near_evaluator = make_evaluator(model)
 
     def hook(x, incumbent):
         t0 = time.perf_counter()
-        if account is None:
-            return run(x, incumbent)
-        if not account.allows(t0):
+        if near_evaluator is not None:
+            out = offer(_rounded_point_as_is(model, np.asarray(x)[:n_orig], source), incumbent)
+            if out is not None:
+                counts["calls"] += 1
+                counts["as_is"] += 1
+                return out
+        near = near_evaluator is not None and _nearly_feasible_start(
+            model, near_evaluator, np.asarray(x, dtype=np.float64)[:n_orig]
+        )
+        counts["near"] += int(near)
+        acct = near_account if near else account
+        if acct is None:
+            return run(x, incumbent, near)
+        if not acct.allows(t0):
             counts["calls"] += 1
             counts["declined"] += 1
             return None
-        out = run(x, incumbent)
-        account.charge(time.perf_counter() - t0, out is not None)
+        out = run(x, incumbent, near)
+        acct.charge(time.perf_counter() - t0, out is not None)
         return out
 
-    def run(x, incumbent):
+    def run(x, incumbent, near_start):
         # No ``except``: the kernel binding re-raises whatever this raises once the
         # tree returns, and the kernel call is not wrapped (#1520), so a defect here
         # surfaces as an error rather than as "no improvement" (CLAUDE.md §7).
@@ -2747,15 +2844,24 @@ def _native_kernel_primal_hook(
         _led = _heuristic_ledger.current()
         _t_hook = time.perf_counter()
         out = _native_kernel_repair_point(
-            model, x0, source, outer_deadline, max_s=_NATIVE_HOOK_MAX_S, nlp_options=nlp_options
+            model,
+            x0,
+            source,
+            outer_deadline,
+            max_s=_NATIVE_HOOK_MAX_S,
+            nlp_options=nlp_options,
+            near_start=near_start,
         )
         if _led is not None:
             # #2441: the hook's own work, charged to it; ``improvements`` come from
             # the kernel's ``n_primal_hook_improvements`` after the tree returns.
             _led.record_call("native_nlp_primal", time.perf_counter() - _t_hook)
-        if out is None:
+        return offer(out, incumbent)
+
+    def offer(point, incumbent):
+        if point is None:
             return None
-        x_new, model_obj = out
+        x_new, model_obj = point
         internal = sign * float(model_obj) - off
         if not math.isfinite(internal):
             return None
@@ -2765,12 +2871,29 @@ def _native_kernel_primal_hook(
         if incumbent is not None and not internal < float(incumbent) - 1e-12:
             return None
         counts["verified"] += 1
-        if _led is not None:
-            _led.record_found("native_nlp_primal", sign * float(model_obj))
+        led = _heuristic_ledger.current()
+        if led is not None:
+            led.record_found("native_nlp_primal", sign * float(model_obj))
         return internal, [float(v) for v in x_new]
 
     hook.counts = counts  # type: ignore[attr-defined]
     return hook
+
+
+def _kernel_relax_milp_enabled() -> bool:
+    """``DISCOPT_KERNEL_RELAX_MILP`` (#2894), default OFF; ``=1`` turns it on.
+
+    ON, a native-kernel solve of a model with integer columns that is still open after
+    ``piecewise_milp.TREE_FIRST_S`` seconds has its root relaxation solved as a MILP from
+    inside the tree (:class:`discopt.solvers.piecewise_milp.FloorHook`): the bound is a
+    floor for the tree's, the point a start for the tree's local solve.
+
+    OFF because the time it takes from the tree is not repaid: 16 models at 60 s, two
+    runs per arm, certified 13 of 32 runs ON and 14 OFF, 1.13 times the time on those both
+    arms close (``performance-plan.md`` §237). A panel at or above OFF would turn it on;
+    what it lacks is a way to run without stopping the tree.
+    """
+    return _env_flag("DISCOPT_KERNEL_RELAX_MILP", default=False)
 
 
 #: Per-call wall cap for one in-tree LNS call on the native kernel (#2441 item 7):
@@ -4412,6 +4535,60 @@ def _native_kernel_early_seed(model, sign, off, n_orig, source=None) -> Optional
     return internal, point
 
 
+def _heur_first_kernel_point(model: Model, n_orig: int) -> Optional[np.ndarray]:
+    """The heuristics-first point (#2469) in the kernel model's ``n_orig`` columns, or
+    ``None`` when there is none or it does not map (#2894 W2).
+
+    ``Model.solve`` publishes the point on the declared model. The passes between it
+    and the kernel (factorable reform, binary-product linearization, multilinear
+    split) return a NEW model that keeps the declared columns first, under the same
+    names, and may append aux columns, so an object-identity test dropped the point
+    on every rewritten model: the kernel then ran unseeded and could hand off to the
+    Python tree while the solve held a verified point. The declared columns are
+    matched by name and size, and appended aux columns are filled from the equality
+    rows that define them
+    (:func:`~discopt._relax.primal_heuristics.complete_dependent_columns`).
+
+    The result is a candidate only: the caller verifies it on the kernel model and on
+    the pre-reform ``source``, so a model that merely shares the names (a nested
+    solve's restriction) is seeded only by a point feasible for it.
+    """
+    hf = _HEUR_FIRST_SEED.get()
+    if hf is None:
+        return None
+    declared, x = hf[0], np.asarray(hf[1], dtype=np.float64)
+    n = int(x.shape[0])
+    if declared is model and n >= n_orig:
+        return np.array(x[:n_orig])
+
+    def _columns(m: Model) -> Optional[list[tuple[str, int]]]:
+        """The variables holding the first ``n`` flat columns; ``None`` if ``n`` falls
+        inside a variable or past the last one."""
+        out, total = [], 0
+        for v in m._variables:
+            if total >= n:
+                break
+            out.append((v.name, int(v.size)))
+            total += int(v.size)
+        return out if total == n else None
+
+    cols = _columns(declared)
+    if n > n_orig or cols is None or _columns(model) != cols:
+        HEUR_FIRST_STATS["kernel_seed_other_model"] += 1
+        return None
+    HEUR_FIRST_STATS["kernel_seed_mapped"] += 1
+    if n == n_orig:
+        return x.copy()
+    from discopt._relax.primal_heuristics import complete_dependent_columns
+
+    full = np.zeros(n_orig, dtype=np.float64)
+    full[:n] = x
+    point = complete_dependent_columns(_make_evaluator(model), full, np.arange(n_orig) >= n)
+    if point is None:
+        HEUR_FIRST_STATS["kernel_seed_aux_undetermined"] += 1
+    return point
+
+
 def _native_kernel_seed(
     model,
     lb,
@@ -5115,26 +5292,10 @@ def _heur_first_seed_point(model, n: int, source) -> Optional[np.ndarray]:
         return x[:n].copy() if x.size >= n else None
     if source is None:
         return None
-    k = int(source[1])
     names = [v.name for v in first[0]._variables]
-    if (
-        x.size != k
-        or k > n
-        or [v.name for v in source[0]._variables] != names
-        or [v.name for v in model._variables[: len(names)]] != names
-    ):
+    if x.size != int(source[1]) or [v.name for v in source[0]._variables] != names:
         return None
-    if k == n:
-        return x.copy()
-    from discopt._relax.primal_heuristics import complete_dependent_columns
-    from discopt._tape_nlp_evaluator import build_evaluator, jax_fallback_evaluator
-
-    evaluator = build_evaluator(model, lambda: jax_fallback_evaluator(model))
-    if evaluator.n_variables != n:
-        return None
-    full = np.zeros(n)
-    full[:k] = x
-    return complete_dependent_columns(evaluator, full, np.arange(n) >= k)
+    return _heur_first_kernel_point(model, n)
 
 
 def _kernel_held_seed_enabled() -> bool:
@@ -5721,11 +5882,10 @@ def _try_native_spatial_kernel(
     # Task 1: obtain a cheap, rigorously-verified feasible seed for the cutoff.
     _t_phase = time.perf_counter()
     # #2469: the heuristics-first point, re-verified here like the trivial point.
-    _hf = _HEUR_FIRST_SEED.get()
-    if _hf is not None and _hf[0] is not model:
-        HEUR_FIRST_STATS["kernel_seed_other_model"] += 1
+    # #2894 W2: mapped by declared columns when a pass before the kernel replaced the
+    # model object, whether or not that pass left a ``source``.
     _hf_seed: tuple = (None, None)
-    _hf_x = _heur_first_seed_point(model, n_orig, source)
+    _hf_x = _heur_first_kernel_point(model, n_orig)
     if _hf_x is not None:
         _hf_ok, _hf_obj = _native_kernel_verify_point(model, _hf_x, source=source)
         HEUR_FIRST_STATS["kernel_seed_checked"] += 1
@@ -6121,6 +6281,8 @@ def _try_native_spatial_kernel(
         )
         _hook_counts = _hook.counts  # type: ignore[attr-defined]
         solve_kwargs["primal_hook"] = _timing.as_interpreted(_hook)
+        if _native_hook_near_enabled():
+            solve_kwargs["hook_near_tol"] = _NATIVE_HOOK_NEAR_TOL
     # #2441 item 7: the in-tree LNS heuristics (DINS, GINS, ALNS), on a
     # node-count schedule through the kernel's LNS hook. Built before the presolve
     # rewraps the callbacks: its sub-trees solve the original ``spec`` with the
@@ -6177,6 +6339,29 @@ def _try_native_spatial_kernel(
         _main_spec = _kernel_sign_symmetry_main(
             _main_spec, deadline=_kernel_spec_pass_deadline(outer_deadline)
         )
+    # #2894: the relaxation solved as a MILP, from inside the tree. Not under
+    # ``deterministic`` (its schedule reads the clock) and not in a sub-solve or a
+    # capped trial, whose budgets are too short for it. A presolved spec is solved as it
+    # is: the primal hook was rewrapped above to take its points.
+    _floor_hook = None
+    if (
+        _kernel_relax_milp_enabled()
+        and solve_kwargs["time_limit_s"] is not None
+        and not _tuning().deterministic
+        and not _unseeded_trial
+        and not _lns_mod.in_sub_solve()
+        and any(bool(b) for b in np.asarray(_main_spec["integrality"]))
+    ):
+        from discopt.solvers import piecewise_milp as _pw
+
+        _floor_hook = _pw.FloorHook(
+            _main_spec,
+            solve_kwargs.get("primal_hook"),
+            time.perf_counter() + float(solve_kwargs["time_limit_s"]),
+            min(float(gap_tolerance), _DEFAULT_REL_GAP_TOL),
+        )
+        solve_kwargs["floor_hook"] = _timing.as_interpreted(_floor_hook)
+        solve_kwargs["floor_hook_after_s"] = _pw.TREE_FIRST_S
     # #2904: root mixed-integer cuts, on the MAIN tree only. ``solve_kwargs`` is also
     # what the seed and LNS sub-solves run with; there the cuts prove nothing and only
     # change which point a sub-tree happens to find.
@@ -6184,6 +6369,10 @@ def _try_native_spatial_kernel(
     with _timing.charge("rust"):
         res = _rust.solve_spatial_tree_py(
             **_main_spec, **solve_kwargs, mip_cut_rounds_root=_kernel_mip_cut_rounds()
+        )
+    if _floor_hook is not None and _floor_hook.stats["calls"]:
+        logger.info(
+            "native spatial kernel: relaxation MILP %s, floor %s", _floor_hook.stats, res["floor"]
         )
     solve_kwargs.pop("box_proof", None)
     _native_rust_s += time.perf_counter() - _t_phase
@@ -6602,6 +6791,9 @@ def _try_native_spatial_kernel(
     # it returned. Both 0 with ``native_nlp_primal`` off; a panel reads these to tell
     # "never fired" from "fired and found nothing" (CLAUDE.md §6).
     _native_stats["tree/primal_hook_calls"] = float(int(res.get("n_primal_hook_calls") or 0))
+    _native_stats["tree/primal_hook_near_calls"] = float(
+        int(res.get("n_primal_hook_near_calls") or 0)
+    )
     _native_stats["tree/primal_hook_improvements"] = float(
         int(res.get("n_primal_hook_improvements") or 0)
     )
@@ -21044,8 +21236,8 @@ HEUR_START_WORKER_STATS: collections.Counter = collections.Counter()
 #: (#2469), set by ``Model.solve`` around ``solve_model``. The native kernel reads it
 #: as a seed candidate (re-verified there, like the trivial point); it is not passed
 #: as ``initial_point``, which would move the solve off the kernel onto the Python
-#: tree. The model is held to check identity: a nested solve of another model
-#: ignores it.
+#: tree. The model is held to match its declared columns against the kernel's model
+#: (:func:`_heur_first_kernel_point`); a solve whose columns differ ignores it.
 _HEUR_FIRST_SEED: contextvars.ContextVar[Optional[tuple]] = contextvars.ContextVar(
     "discopt_heur_first_seed", default=None
 )

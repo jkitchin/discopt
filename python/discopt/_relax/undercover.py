@@ -1327,6 +1327,13 @@ def solve_sub_mip(
     return SubMipOutcome(x, status, len(U), int(A_ub.shape[0] + A_eq.shape[0]), wall)
 
 
+#: Iteration limit of the polish when it is re-solved with slabs (``dof_slab_scope``,
+#: #2894). The slab problem is stiff: on MINLPLib ``pooling_foulds{3,4,5}stp`` 12 starts of 12
+#: reached the optimum, in 185 to 841 iterations, and ``subnlp``'s 300 stopped
+#: ``foulds5stp`` at -7.51 of -8 and lost the point. The time budget still applies.
+_SLAB_NLP_MAX_ITER = 1000
+
+
 @dataclass
 class UndercoverResult:
     """Undercover's points, best objective first, all unverified, and what it did.
@@ -1355,6 +1362,7 @@ def run_undercover(
     nlp_options: Optional[dict] = None,
     max_nodes: int = 1_000_000,
     lp_reference: Optional[bool] = None,
+    dof_slab: bool = False,
 ) -> UndercoverResult:
     """Cover, then for each reference point in turn (SCIP's fixing alternatives:
     the relaxation solution, then the incumbent): fix the cover there and solve
@@ -1370,11 +1378,16 @@ def run_undercover(
     fixed by :func:`fix_and_propagate_batched`) ahead of ``references``; ``None``
     reads ``DISCOPT_UNDERCOVER_LP_REF`` (:func:`undercover_lp_ref_enabled`).
 
+    ``dof_slab`` lets the sub-NLP run on a model with more equality rows than free
+    columns (:func:`~discopt.solvers.nlp_pounce.dof_slab_scope`, #2894), which an
+    interior-point solver otherwise refuses.
+
     Declines (``x=None``, ``stats["declined"]``) when the model has a row the
     cover analysis refuses (non-algebraic, an unknown node) or when nothing is
     nonlinear (the model is already a MILP; undercover has nothing to add).
     """
     from discopt._relax import primal_heuristics as ph
+    from discopt.solvers.nlp_pounce import dof_slab_scope
     from discopt.validation.feasibility import model_integer_mask
 
     t0 = time.perf_counter()
@@ -1505,18 +1518,21 @@ def run_undercover(
     stats["sub_mip_objective"] = float(evaluator.evaluate_objective(best))
     rem = left()
     if post_nlp and (rem is None or rem > 0.0):
-        polished = ph.subnlp(
-            model,
-            best,
-            backend=backend,
-            evaluator=evaluator,
-            time_budget=rem,
-            # #2469: the node-FBBT refutation inside the sub-NLP stops at the budget
-            # too; without this it runs to the solve's deadline, of which a
-            # standalone call has none (densitymod: 93 s on an 8 s cap).
-            bound_refutation=rem is not None,
-            nlp_options=nlp_options,
-        )
+        # The caller's own ``max_iter`` wins; ``subnlp``'s 300 is a cap for projections.
+        slab_iter = None if "max_iter" in (nlp_options or {}) else _SLAB_NLP_MAX_ITER
+        with dof_slab_scope(dof_slab, max_iter=slab_iter):
+            polished = ph.subnlp(
+                model,
+                best,
+                backend=backend,
+                evaluator=evaluator,
+                time_budget=rem,
+                # #2469: the node-FBBT refutation inside the sub-NLP stops at the budget
+                # too; without this it runs to the solve's deadline, of which a
+                # standalone call has none (densitymod: 93 s on an 8 s cap).
+                bound_refutation=rem is not None,
+                nlp_options=nlp_options,
+            )
         if polished is not None:
             pt = np.asarray(polished[0], dtype=np.float64)
             fo = float(evaluator.evaluate_objective(pt))

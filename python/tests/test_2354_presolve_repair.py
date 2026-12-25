@@ -66,10 +66,12 @@ print("COUNTERS", ctr["MilpPresolveRepairAttempts"], ctr["MilpPresolveRepaired"]
 # ``DISCOPT_HIGHS_NODE_BASIS`` (default ON since the #2674 bundle) restores a node's
 # basis HiGHS's way, which moves the reduced search off the captured trajectory; the
 # repair arm pins it off too (measured 2026-12-21: with it on, the repair is not reached).
+# ``DISCOPT_LP_PRIMAL_PIVOT_REFUSAL`` (#2894) moves it off too, and is pinned likewise.
 _ARMS = {
     "repair": {
         "DISCOPT_MILP_PRESOLVE_DOUBLETONS_FIRST": "0",
         "DISCOPT_HIGHS_NODE_BASIS": "0",
+        "DISCOPT_LP_PRIMAL_PIVOT_REFUSAL": "0",
     },
     "default": {},
 }
@@ -85,6 +87,7 @@ def test_postsolved_point_is_repaired_and_verifies(tmp_path, arm):
         "DISCOPT_LP_PERTURB_PRIMAL_CLEANUP",
         "DISCOPT_MILP_PRESOLVE_DOUBLETONS_FIRST",
         "DISCOPT_HIGHS_NODE_BASIS",
+        "DISCOPT_LP_PRIMAL_PIVOT_REFUSAL",
     ):
         env.pop(k, None)
     env.update(_ARMS[arm])

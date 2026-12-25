@@ -1273,6 +1273,19 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
         "milp_deadline = None if left is None else _now() + 0.4 * left",
         "contract",
     ),
+    # #2894: the relaxation MILP inside the kernel's tree. Its hook and
+    # the local solves in it end with the solve's own ``time_limit``; how much a local
+    # solve does is a pivot count (``_SLP_MAX_PIVOTS``). Off under ``deterministic``.
+    (
+        "solver.py",
+        'time.perf_counter() + float(solve_kwargs["time_limit_s"]),',
+        "contract",
+    ),
+    (
+        "solvers/piecewise_milp.py",
+        "stop = time.perf_counter() + time_limit",
+        "contract",
+    ),
     # Each phase heuristic's own deadline: its cap, within the phase's deadline, less
     # the time kept back for verifying its point (#2723: twice one measured
     # ``verify_point``), so the call returns inside its cap.

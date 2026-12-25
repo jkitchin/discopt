@@ -79,6 +79,55 @@ The release procedure that produces these entries is documented in
   handle now logs an INFO message unless the variable was set explicitly.
 - **Docs, docstrings and the root-presolve log line no longer name HiGHS as the default LP/MILP
   engine (#2900).**
+- **The native spatial kernel keeps the starting point the heuristics found when a rewrite
+  replaces the model (#2894).** The point was matched by model identity, so the factorable
+  reformulation and the multilinear split dropped it. `st_e32` now certifies in 34 to 45 s,
+  where it was still open at 60 s.
+- **Undercover's local NLP runs on models with redundant equality rows (#2894).** Ipopt's method
+  refuses a problem with more equality rows than columns. A refused solve is repeated with each
+  equality as a slab of half-width 5e-7, with room for 1,000 iterations. `pooling_foulds3stp`,
+  `pooling_foulds4stp` and `pooling_foulds5stp` now certify in under 10 s. `DISCOPT_NLP_DOF_SLAB=0` turns it off.
+- **The convex kernel reuses its parent node's work (#2894).** It rebuilt every node's relaxation from
+  nothing, about 200 LPs a node on `p_ball_10b_5p_2d_h`. Children now start from the parent's binding
+  rows and basis. That model, `p_ball_15b_5p_2d_h`, `rsyn0830m04hfsg` and `rsyn0840m04hfsg` now certify
+  within 60 s, and most others the kernel solves take a half to a sixth of the time.
+  `DISCOPT_CONVEX_KERNEL_INHERIT=0` restores the old node loop.
+- **Node LPs no longer carry negligible coefficients (#2894).** A relaxation over a very narrow box
+  could put coefficients as small as 1e-31 into the spatial kernel's node LPs, and the simplex broke
+  down on them. They now move to the right-hand side, which cannot cut off a feasible point. Node LP
+  time falls by a factor of 3 to 4 on `waterno2_03` and `csched2a`.
+  `DISCOPT_KERNEL_DROP_TINY_COEFFS=0` turns it off.
+- **One hard node LP no longer takes most of a spatial solve (#2894).** The primal simplex that is
+  tried last on a node LP had no limit, and could run for over 30 s without an answer. Below the root
+  it now stops at a multiple of the work already spent, and the node is branched instead
+  (`DISCOPT_KERNEL_LP_FALLBACK_BUDGET=0` restores the unlimited one).
+- **The native spatial kernel can hand its integer part to the MILP engine (#2894; off by default,
+  `DISCOPT_KERNEL_RELAX_MILP=1`).** A solve still open
+  after 3 s of tree search has its root relaxation solved as a MILP and refined where the solution
+  violates a nonlinear term. The bound is a floor for the tree, and a few small LPs turn the MILP's
+  point into a feasible one. It stays off because on 16 models at 60 s it gained no certificate and
+  took 1.13 times as long on those that close either way.
+- **The native spatial kernel finishes off points that are nearly solutions (#2894).** When a node's
+  LP point beats the best known point and almost satisfies the model, a short local solve now starts
+  from it, set up to stay close. `kall_diffcircles_6` certifies in 8 s; it was open at 30 s
+  with the optimum's value already proved. A point that already satisfies the model is taken as
+  it is. `DISCOPT_NATIVE_HOOK_NEAR=0` turns it off.
+- **The primal simplex no longer pivots on a negligible entry while another column can enter
+  (#2894).** One such pivot could ruin the basis, and the LP then ran for seconds without an answer.
+  Of 35 hard node LPs from `crudeoil_lee2_07`, none now ends that way (before: 20), and
+  `crudeoil_lee4_06` certifies within 60 s. `DISCOPT_LP_PRIMAL_PIVOT_REFUSAL=0` restores the old rule.
+- **A second-order cone is recognized when a linear row, not a variable bound, fixes its sign (#2894).**
+  `nd_netgen-3000-1-1-b-b-ns_7` now takes the convex route, with a better point and bound at 200 s; it
+  stays open. `DISCOPT_SOC_ROW_SIGN=0` turns it off. Tangent cuts on models with many variables no
+  longer build an interval for every variable per cut.
+- **The big-M hull pass no longer solves a nonlinear relaxation it has no use for (#2894).** The
+  point only chooses among the rows the blocks offer, so with none on offer it is skipped. On the
+  `crudeoil_lee*` models that solve took 11 to 30 s and added nothing; four of them now reach
+  the tree within 30 s and report a bound. The added rows are unchanged on every model tested.
+- **Convexity recognition no longer expands a high-degree product to refuse it (#2894).** A row over
+  4,096 terms is first tested for a degree above 2 with an exact modular check, and the
+  entropy rule looks for its `log` before expanding. MINLPLib `johnall` spent its whole 30 s there;
+  it now finds the optimal point and reports a bound.
 
 ### Changed
 

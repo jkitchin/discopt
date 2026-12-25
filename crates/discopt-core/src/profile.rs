@@ -848,6 +848,12 @@ counters!(
     // the cold solve's bound improved.
     NodeLpDualRetry,
     NodeLpDualRetryImproved,
+    // #2894: negligible coefficients the node-LP assembly moved to the right-hand side
+    // (`spatial_kernel::drop_tiny_coeffs`, `DISCOPT_KERNEL_DROP_TINY_COEFFS`).
+    NodeLpTinyCoeffsDropped,
+    // #2894: node LPs whose fallback ran out of its work budget
+    // (`DISCOPT_KERNEL_LP_FALLBACK_BUDGET`).
+    NodeLpFallbackBudgetHit,
     // #2430: spatial-kernel node LPs whose Neumaier-Shcherbina bound abstained on an
     // open column and was recovered from the open-column dual repair
     // (`DISCOPT_KERNEL_NS_REPAIR`).
@@ -1080,6 +1086,11 @@ counters!(
     // Fixed columns (`lb == ub`) left out of primal pricing, once per primal loop
     // (`DISCOPT_LP_PRIMAL_SKIP_FIXED`); 0 with the flag off.
     PrimalFixedNotPriced,
+    // #2894 (`DISCOPT_LP_PRIMAL_PIVOT_REFUSAL`): entering columns set aside for a pivot
+    // negligible against their own column, and primal loops that ended optimal because
+    // the refused columns together could not move the objective.
+    PrimalPivotRefusals,
+    PrimalRefusedOptimal,
     // #1008 R1: the warm dual's unstable- (near-zero-) pivot exit, split by which
     // way it went. `Recoveries` counts in-place refactorize+recompute+re-select,
     // which keeps the monotone dual loop alive; `Bails` counts the hand-off to the
