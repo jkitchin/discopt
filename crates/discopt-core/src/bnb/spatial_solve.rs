@@ -362,7 +362,8 @@ pub(super) struct LocalSearch<'a> {
     /// Whether [`Self::hunt`] has run.
     hunted: bool,
     /// Time in [`Self::near_best`], its calls since the last better point, and the state
-    /// of its random choices.
+    /// of its random choices (one seed for every search; which calls are made depends on
+    /// the time).
     near: Duration,
     near_failed: u32,
     random: u64,
@@ -1491,7 +1492,7 @@ mod tests {
                 y[j] += by;
                 check.check(&y).ok().filter(|p| p.objective > value + 1.0)
             })
-            .expect("a feasible neighbour");
+            .expect("nvs13 has a feasible point 2 or 3 from its best in one variable");
         let mut points = Points {
             check,
             count: 1,

@@ -1287,7 +1287,9 @@ def presolve_spec(
                     prob.check_deadline()
                 if j in prob.fixed or j in prob.dead:
                     continue
-                if plo[j] == phi[j]:
+                # A box that has shrunk onto the 1e20 sentinel says "at least 1e20",
+                # not "equal to 1e20" (#2610): nothing is fixed there.
+                if plo[j] == phi[j] and abs(plo[j]) < _INF:
                     prob.stats["fixed_by_fbbt"] += 1
                     prob.fix(j, float(plo[j]))
             while prob.aggregate():

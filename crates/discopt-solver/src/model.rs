@@ -1146,8 +1146,11 @@ impl Model {
     /// The search for a nonlinear model runs on one thread whatever `threads` says. Set it
     /// to 1 when running many solves at once.
     ///
-    /// No search draws random numbers, so the same calls on a new model lead to the same
-    /// solve (up to a time limit). Two equal models that were edited and solved on
+    /// Random choices start from a fixed seed, so for a linear or convex model the same
+    /// calls on a new model lead to the same solve, up to a time limit and with `threads`
+    /// set (0 depends on the machine). For any other model the searches near the best
+    /// point take a share of the time spent, so the path can differ between two runs and
+    /// between machines; what is proved holds on each. Two equal models that were edited and solved on
     /// different ways to it may take different paths, because an edit after a solve is
     /// written at the end of what is in memory. A seed gives another order, and with it another path to
     /// the same answer: solve with several to see how much of a time is luck.

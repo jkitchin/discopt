@@ -8,6 +8,7 @@ import discopt.modeling as dm
 import numpy as np
 import pytest
 from discopt import _rust
+from discopt.solver import _rust_result
 
 built = pytest.mark.skipif(
     not hasattr(_rust, "solve_model_py"), reason="built without --features solver"
@@ -49,6 +50,7 @@ def test_a_linear_and_an_infeasible_model():
     m.maximize(4 * x[0] + 5 * x[1] + 6 * x[2] + 8 * x[3])
     r = m.solve(solver="rust")
     assert (r.status, r.objective) == ("optimal", pytest.approx(13.0))
+    assert r.bound >= r.objective
 
     m = dm.Model("empty")
     y = m.continuous("y", lb=0.0, ub=1.0)
@@ -73,3 +75,74 @@ def test_a_disjunction_is_lowered():
 def test_callbacks_are_refused():
     with pytest.raises(ValueError, match="solver='rust'"):
         _nonconvex().solve(solver="rust", node_callback=lambda *a: None)
+
+
+@built
+def test_options_of_the_default_search_are_named():
+    with pytest.warns(UserWarning, match="ignores strategy, partitions"):
+        _nonconvex().solve(solver="rust", strategy="depth_first", partitions=4)
+
+
+# How the crate's answer is read. These need no solver.
+
+GOOD = [2.0, 1.0, 0.0]  # objective 4
+
+
+def _answer(status, x=None, bound=None):
+    raw = dict(status=status, method="spatial", x=x, objective=4.0, bound=bound)
+    raw.update(nodes=1, local_calls=0, rejected_points=0)
+    return raw
+
+
+def _read(status, x=None, bound=None, model=None):
+    return _rust_result(model or _nonconvex(), _answer(status, x, bound), wall_time=0.1)
+
+
+@pytest.mark.parametrize(
+    "status, with_point, without",
+    [
+        ("optimal", "optimal", "unknown"),
+        ("time_limit", "time_limit", "time_limit"),
+        ("node_limit", "node_limit", "node_limit"),
+        ("interrupted", "feasible", "unknown"),
+        ("unresolved", "feasible", "unknown"),
+        ("feasible", "feasible", "unknown"),
+        ("unbounded", "unbounded", "unknown"),
+        ("infeasible_or_unbounded", "feasible", "unknown"),
+    ],
+)
+def test_statuses(status, with_point, without):
+    bound = None if "unbounded" in status else 3.0
+    r = _read(status, GOOD, bound)
+    assert (r.status, r.termination) == (with_point, status)
+    assert r.gap_certified == (status == "optimal")
+    if status == "unbounded":
+        assert r.bound is None and r.gap is None
+    else:
+        assert r.objective == pytest.approx(4.0)
+    r = _read(status, None, bound)
+    assert (r.status, r.x, r.gap_certified) == (without, None, False)
+
+
+@pytest.mark.parametrize("status", ["optimal", "time_limit", "unbounded"])
+def test_a_point_that_fails_the_declared_model_is_not_returned(status):
+    r = _read(status, [0.5, 1.0, 0.0], 3.0)
+    assert r.status == ("time_limit" if status == "time_limit" else "unknown")
+    assert r.x is None and r.objective is None and r.bound is None and r.gap is None
+    assert not r.gap_certified
+    assert r.solver_stats["certificate/incumbent_unverified"] == 1.0
+
+
+def test_the_bound_never_passes_the_objective():
+    r = _read("optimal", GOOD, 4.0 + 1e-9)
+    assert (r.status, r.bound) == ("optimal", r.objective)
+    with pytest.raises(RuntimeError, match="lies past the objective"):
+        _read("optimal", GOOD, 4.5)
+
+    m = dm.Model("most")
+    x = m.continuous("x", lb=0.0, ub=4.0)
+    m.maximize(1.0 * x)
+    r = _read("optimal", [4.0], 4.0 - 1e-9, m)
+    assert (r.status, r.bound) == ("optimal", r.objective)
+    with pytest.raises(RuntimeError, match="lies past the objective"):
+        _read("optimal", [4.0], 3.5, m)

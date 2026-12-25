@@ -94,8 +94,10 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
-- **A function value past 1e20 no longer empties a region of the spatial search (#2610).** The LP layer reads
-  1e20 as "no bound", so the lower end of `exp(t)`, `t >= 60`, crossed an open upper end. No wrong result is known from it.
+- **A function value past 1e20 no longer empties a region of the spatial search (#2610).** This was a
+  wrong answer in `Model.solve()`: with `1e-22*exp(1/y) >= x*z` in the model, it could certify -9.161
+  where the optimum is -9.4. The LP layer reads 1e20 as "no bound", so a function that must be above it
+  had a lower end that crossed or met an open upper end, and the region looked empty or the column fixed.
 - **Boxes of products and the objective floor are rounded outward in the Python relaxation builder
   (#2610).** They could be one or two units in the last place too tight. No wrong result is known from it.
   On 570 models no certificate is lost.

@@ -11670,9 +11670,10 @@ class Model:
             Rust solver, ``crates/discopt-solver`` (#2610). The extension has it
             only when built with ``maturin develop --release --features
             solver``; released wheels do not, and raise ``ImportError``. Its
-            answers are certified like those of the default route. A function
-            it does not cover raises ``ValueError`` naming it, and callbacks are
-            refused.
+            points are checked again on the declared model and its bound against
+            their objective. A function it does not cover raises ``ValueError``
+            naming it, callbacks are refused, and options that steer the default
+            search are ignored with a warning.
             Use ``solver="mip-nlp"`` to select the MIP-NLP decomposition
             family. Current implemented ``mip_nlp_method`` values are ``"oa"``,
             ``"ecp"``, ``"fp"``, ``"goa"``, and ``"lp_nlp_bb"``; ``"roa"``

@@ -23761,6 +23761,36 @@ def solve_model(
                 f"decomposition={decomposition!r} and solver='rust' name different "
                 "algorithms; pass one or the other."
             )
+        _ignored_rust = [
+            name
+            for name, differs in (
+                ("deterministic", deterministic),
+                ("strategy", strategy != "best_first"),
+                ("cutting_planes", cutting_planes is not False),
+                ("cuts", cuts != "auto"),
+                ("partitions", partitions != 0),
+                ("mccormick_bounds", mccormick_bounds != "auto"),
+                ("nlp_bb", nlp_bb is not None),
+                ("nlp_solver", nlp_solver != "pounce"),
+                ("ipopt_options", bool(ipopt_options)),
+                ("pounce_options", bool(pounce_options)),
+                ("presolve", presolve is not True),
+                ("milp_backend", milp_backend is not None),
+                ("branching_rule", branching_rule is not None),
+                ("highs_options", bool(highs_options)),
+            )
+            if differs
+        ]
+        if _ignored_rust:
+            import warnings
+
+            warnings.warn(
+                "solver='rust' ignores "
+                + ", ".join(_ignored_rust)
+                + ": they steer the default solver's search, which this route bypasses.",
+                UserWarning,
+                stacklevel=2,
+            )
         return _solve_rust(
             model,
             t_start=_solve_t0,
@@ -46029,9 +46059,9 @@ def _solve_rust(
     extension has it only when built with ``maturin develop --release --features
     solver``. It does its own presolve, relaxation, search and local solves, so none of
     the passes of this module run apart from the lowering of disjunctions. Its bounds are
-    outward rounded and its points are checked on the lowered model; the point is judged
-    again here on the declared one, and a point that fails is reported ``feasible`` and
-    uncertified. A model with a node the crate does not cover raises ``ValueError``.
+    outward rounded and its points are checked on the lowered model; :func:`_rust_result`
+    judges the point again on the declared one. A model with a node the crate does not
+    cover raises ``ValueError``.
 
     Not the default: ``docs/dev/rust-crate-gap-analysis.md`` lists the classes where the
     default solver still proves more.
@@ -46039,7 +46069,6 @@ def _solve_rust(
     from discopt import _rust
     from discopt.export._common import refuse_non_algebraic_relations
     from discopt.transformations import get as _get_transformation
-    from discopt.validation.feasibility import verify_point
 
     solve_model = getattr(_rust, "solve_model_py", None)
     if solve_model is None:
@@ -46074,8 +46103,21 @@ def _solve_rust(
         threads=int(threads),
         start=start,
     )
+    return _rust_result(model, raw, wall_time=time.perf_counter() - t_start)
+
+
+def _rust_result(model: Model, raw: Mapping[str, Any], *, wall_time: float) -> SolveResult:
+    """The Rust solver's answer (``solve_model_py``'s dict) for the declared ``model``.
+
+    Its word for the ending is in ``termination``. A status is claimed here only when what
+    it needs is there: ``optimal`` and ``unbounded`` a point that passes ``verify_point`` on
+    the declared model. A point that fails is not returned, and neither is a bound beside
+    it, because the crate checks its points too: a disagreement is a bug on one side.
+    """
+    from discopt.modeling.core import ObjectiveSense
+    from discopt.validation.feasibility import verify_point
+
     status, bound = raw["status"], raw["bound"]
-    wall_time = time.perf_counter() - t_start
     stats: dict[str, Any] = {
         "rust/status": status,
         "rust/method": raw["method"],
@@ -46091,24 +46133,40 @@ def _solve_rust(
     )
     if status == "infeasible":
         return SolveResult(status="infeasible", gap_certified=True, **common)
-    limits = {"time_limit": "time_limit", "node_limit": "node_limit"}
+    limit = status if status in ("time_limit", "node_limit") else None
     if raw["x"] is None:
-        return SolveResult(
-            status=limits.get(status, "unknown"), bound=bound, gap_certified=False, **common
-        )
+        return SolveResult(status=limit or "unknown", bound=bound, gap_certified=False, **common)
+    n_decl = sum(int(v.size) for v in model._variables)
     x = np.asarray(raw["x"][:n_decl], dtype=np.float64)
     verdict = verify_point(model, x, with_objective=True)
-    objective = float(verdict.objective) if verdict.ok else raw["objective"]  # type: ignore[arg-type]
     if not verdict.ok:
         stats["certificate/incumbent_unverified"] = 1.0
+        stats["rust/verify_reason"] = verdict.reason
         logger.error(
             "solver='rust': the point fails verify_point on the declared model (%s); "
-            "reporting it as 'feasible', uncertified.",
+            "reporting no point and no bound.",
             verdict.reason,
         )
-    proved = status == "optimal" and verdict.ok
+        return SolveResult(status=limit or "unknown", gap_certified=False, **common)
+    if status == "unbounded":
+        # The point is feasible and an exactly verified ray leads from it.
+        return SolveResult(status="unbounded", gap_certified=False, **common)
+    objective = float(verdict.objective)  # type: ignore[arg-type]
+    if bound is not None:
+        assert model._objective is not None
+        maximize = model._objective.sense == ObjectiveSense.MAXIMIZE
+        excess = objective - bound if maximize else bound - objective
+        if excess > 1e-5 * (1.0 + abs(objective)):
+            raise RuntimeError(
+                f"solver='rust': the bound {bound!r} lies past the objective {objective!r} "
+                "of a point that is feasible for the declared model. Refusing to report it "
+                "(please file an issue with the model)."
+            )
+        if excess > 0.0:
+            bound = objective  # the two evaluations round differently: weaken the bound
+    proved = status == "optimal"
     return SolveResult(
-        status="optimal" if proved else "feasible",
+        status="optimal" if proved else limit or "feasible",
         objective=objective,
         bound=bound,
         gap=_relative_gap_from_objective_bound(objective, bound),

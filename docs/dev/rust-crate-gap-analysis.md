@@ -102,16 +102,17 @@ at 30 s. A point also feeds the sublevel box and the cutoff of section 3.
 | MPS, LP and `.nl` files | `ModelFile` |
 | A local solve with its own status | `Model::solve_local` |
 | Sensitivity; warm start from an earlier solve | none; a point is carried over |
-| Decomposition (Benders, Dantzig-Wolfe, Lagrangian), AMP, DIRECT, multi-tree outer approximation | none; opt-in alternatives in Python too |
+| Decomposition (Benders, Dantzig-Wolfe, Lagrangian), AMP, DIRECT, multi-tree outer approximation | none yet; opt-in in Python, and kept there until the crate has them |
 
 ## 7. What stays in Python
 
 The modelling layer with arrays and sets, `dae`, `ml`, `estimate`, `ro`, `stochastic`, `mo`, `bilevel`, `llm`, the Pyomo, GAMS, CUTEst and SymPy links, the backends for other
 solvers, methods driven by Python functions, and `validation/`, which is worth more as a second implementation.
 
-The Python tree that answers when the kernel declines (about 16,000 lines in `_relax/` and 5,800 in `solver.py`) should not be ported. Section 2 removes most reasons to enter it.
+The Python tree that answers when the kernel declines (about 16,000 lines in `_relax/` and 5,800 in `solver.py`) is a second search, not a method: what it
+has beyond the kernel is in sections 3 and 4 and is to be ported from there. It stays until that is done.
 
-Dormant code needs no port: the G-convexity group, `cycle_cuts`, the Shor SDP, `rlt.py` root bounds, `symbolic/` at run time.
+Methods that no default solve uses today (the G-convexity group, `cycle_cuts`, the Shor SDP, `rlt.py` root bounds, `symbolic/`) stay in Python and come last.
 
 ## 8. What the crate has and Python does not
 
@@ -135,5 +136,6 @@ algebraic rewrites, the rules of the linear route, and the API of section 6. Ope
 2. Column elimination and sign symmetry of the kernel's input.
 3. Cut and node callbacks inside the tree.
 4. `Model.solve()` on the crate, class by class, with a full MINLPLib panel each time. `solver="rust"` is there for it. On 193 models
-   (§261) it proves 87 against 88; the convex class (25 against 21 of 44) is the first candidate. The Python of a class
-   goes after its switch has held for a release.
+   (§261) it proves 87 against 88; the convex class (25 against 21 of 44) is the first candidate. No method that only
+   Python has is given up (owner, 2026-12-25): the Python of a class goes only when its switch has held for a release and the crate has every method the
+   class uses there, measured at least as good.

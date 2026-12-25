@@ -31644,7 +31644,11 @@ only over variables that are declared bounded: in an open box `x (y - z)` itself
 
 **A defect found by it.** `exp(t)` with `t >= 60` is above `1e20`, which the LP layer reads as "no bound", so the lower end of its column crossed an open upper end.
 Propagation left the box crossed and `heatexch_gen2` ended in a panic. Such an end now stops at the sentinel. A lower end past it says less than it could, never more.
-The kernel is `Model.solve()`'s too. A crossed column makes a node LP look empty, so this could have pruned a region that is not; no wrong answer is known from it.
+The kernel is `Model.solve()`'s too, and there it gave wrong answers. (This section first said that none was known; a review asked for one through `Model.solve()`, and it was easy to find.)
+`min 2x - 2.5z + 1e4 (y - 0.005)^2 + xz` with `1e-22 exp(1/y) >= xz`, `0 <= y <= 0.03`, `0.1 <= x, z <= 4` was certified at -9.161 at the root; the optimum is -9.4. The first fix stopped the end
+AT the sentinel, and `spatial_presolve.py` read the box `[1e20, 1e20]` as a fixed column: a second wrong answer. The end now stops one float short of it, and presolve fixes nothing there.
+On 500 random models of this shape at 1 s: 39 of the old code's 378 certificates came from a box wrongly called empty (value equal to the start point's), several at a wrong value; the new code has 338
+certificates and none contradicted. `test_2610_outward_boxes.py` holds one model for each of the two faults. The 74 in-repo MINLPLib models at 8 s: 55 certified by both, 54 of them with the same nodes and value (tspn08: 75 and 85 nodes, same value).
 
 **Hull rows** (`hull_cuts.rs`). For a block "pick one of these binaries" with big-M rows, an LP measures how far the relaxation's point is from the hull of the alternatives and
 its duals give a row, whose right-hand side is rounded outward by weak duality. This is the separation form of `bigm_hull.py`'s lifted rows and adds no columns. On the 123 convex models that have such a block:

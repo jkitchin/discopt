@@ -922,9 +922,11 @@ fn assemble_lp_rows(
     let (lo_open, hi_open) = open_box(lo, hi);
     let (lo, hi) = (&lo_open[..], &hi_open[..]);
     // The LP reads `1e20` as "no bound", so a lower end past it (`exp(t)`, `t >= 60`)
-    // would cross an open upper one and make the node look empty: stop it there.
-    let below = |v: f64| if v > LP_SENTINEL { LP_SENTINEL } else { v };
-    let above = |v: f64| if v < -LP_SENTINEL { -LP_SENTINEL } else { v };
+    // would cross an open upper one and make the node look empty. Stop it just short,
+    // since `[1e20, 1e20]` would read as a column fixed at 1e20.
+    let end = crate::presolve::directed::next_down(LP_SENTINEL);
+    let below = |v: f64| if v > end { end } else { v };
+    let above = |v: f64| if v < -end { -end } else { v };
     for t in &spec.terms {
         if let Some((alo, ahi)) = t.aux_bounds(lo, hi) {
             let a = t.aux_col();
@@ -3111,7 +3113,8 @@ mod tests {
     }
 
     /// `r = exp(t)` with `t >= 60` is above the sentinel, and the column's open upper end
-    /// is the sentinel: neither the propagation nor the node LP may read that as empty.
+    /// is the sentinel: neither the propagation nor the node LP may read that as empty,
+    /// or as a column fixed at 1e20.
     #[test]
     fn an_atom_past_the_sentinel_does_not_empty_the_box() {
         for (coeff, atom) in [(100.0, mc::Univariate::Exp), (1e30, mc::Univariate::Abs)] {
@@ -3124,8 +3127,10 @@ mod tests {
             );
             assert!(live);
             assert!(lo.iter().zip(&hi).all(|(l, u)| l <= u), "{lo:?} {hi:?}");
+            assert!(lo[3] >= 1e19 && lo[3] < hi[3], "{lo:?} {hi:?}");
             let lp = assemble_node_lp(&spec, &lo, &hi);
             assert!((0..5).all(|j| lp.l[j] <= lp.u[j]), "{:?} {:?}", lp.l, lp.u);
+            assert!(lp.l[3] < lp.u[3], "{:?} {:?}", lp.l, lp.u);
         }
     }
 

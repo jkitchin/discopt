@@ -100,3 +100,45 @@ def test_the_objective_floor_is_below_the_objective():
                 assert q <= f, k
                 checked += 1
     assert checked > 1000 and inexact > 50
+
+
+@pytest.mark.parametrize("ub", [0.03, 0.1])
+@pytest.mark.parametrize("scale", [1e-22, 1e-29])
+def test_an_atom_past_1e20_does_not_empty_the_box(ub, scale):
+    """``exp(1/y)`` is above 1e20 near the optimum, and 1e20 is the LP layer's infinity.
+
+    The kernel read the column's open upper end as the number 1e20, called every box
+    with ``exp(1/y) > 1e20`` empty, and certified the start point: ``optimal`` at -9.161
+    for ``ub = 0.03``, ``scale = 1e-22``. ``y = 0.005`` satisfies the row for every
+    ``x`` and ``z``, so the optimum is that of ``2x - 2.5z + xz``: -9.4.
+
+    A longer limit gives the start search time to hit -9.4 by itself and hides the
+    fault, so the limit is short and only what is claimed is asserted.
+    """
+    m = dm.Model("pole")
+    y = m.continuous("y", lb=0.0, ub=ub)
+    z = m.continuous("z", lb=0.1, ub=4.0)
+    x = m.continuous("x", lb=0.1, ub=4.0)
+    m.subject_to(scale * dm.exp(1 / y) >= x * z)
+    m.minimize(2 * x - 2.5 * z + 1e4 * (y - 0.005) ** 2 + x * z)
+    r = m.solve(time_limit=3, gap_tolerance=1e-3)
+    assert r.status != "infeasible"
+    assert r.bound is None or r.bound <= -9.4 + 1e-6
+
+
+def test_a_column_that_must_pass_1e20_is_not_fixed_there():
+    """The root box puts ``exp(1/y)`` above 1e20: that is no fixing at 1e20.
+
+    Presolve substituted ``w = 1e20``, which turned the row into ``x*z <= 0.01`` and
+    certified -2.6443. The optimum is at ``(y, z, x) = (0.0166, 0.1, 4)``.
+    """
+    m = dm.Model("pole")
+    y = m.continuous("y", lb=0.0, ub=0.0166)
+    z = m.continuous("z", lb=0.1, ub=4.0)
+    x = m.continuous("x", lb=0.1, ub=4.0)
+    m.subject_to(1e-22 * dm.exp(1 / y) >= x * z)
+    m.minimize(-0.791456 * x - 0.690015 * z - 0.977717 * y + x * z)
+    r = m.solve(time_limit=1)
+    best = -0.791456 * 4 - 0.0690015 - 0.977717 * 0.0166 + 0.4
+    assert r.status != "infeasible"
+    assert r.bound is None or r.bound <= best + 1e-6

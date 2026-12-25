@@ -52,8 +52,8 @@ use crate::bnb::spatial_kernel::{
     FARKAS_ROBUST_TOL,
 };
 use crate::presolve::directed::{
-    add_down, add_up, div_down, div_up, lib_down, lib_up, mul_down, mul_up, powi_down, powi_up,
-    root_down, root_up, sqrt_down, sqrt_up, sub_down, sub_up,
+    add_down, add_up, div_down, div_up, lib_down, lib_up, mul_down, mul_up, next_down, powi_down,
+    powi_up, root_down, root_up, sqrt_down, sqrt_up, sub_down, sub_up,
 };
 
 /// Relative tolerance below which a bound crossing counts as real infeasibility.
@@ -775,11 +775,12 @@ fn propagate_spec_fixpoint_tol(
             }
             if hi[j] == f64::INFINITY {
                 hi[j] = SENTINEL;
-                // A lower end past the sentinel does not cross an open upper one.
-                lo[j] = lo[j].min(SENTINEL);
+                // A lower end past the sentinel does not cross an open upper one, nor
+                // meet it: `[1e20, 1e20]` reads as a column fixed at 1e20.
+                lo[j] = lo[j].min(next_down(SENTINEL));
             }
             if lo[j] == -SENTINEL {
-                hi[j] = hi[j].max(-SENTINEL);
+                hi[j] = hi[j].max(-next_down(SENTINEL));
             }
         }
     }

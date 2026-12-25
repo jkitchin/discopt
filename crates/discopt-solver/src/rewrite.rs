@@ -13,8 +13,15 @@
 //!   1998), `sqrt(4 q / k + (y - z)^2) <= y + z`. The set is the same and the function is
 //!   convex.
 //!
-//! The arithmetic is exact, and each number is rounded once when it is written. The
-//! points found are judged on the model as it was given.
+//! The arithmetic is exact but for two things in the terms with logarithms: `log k` of a
+//! number is a floating-point value, and what decimal data leave where they should cancel
+//! is dropped ([`DUST`]). What both can change over the box is added up, and the
+//! objective's bound and the sides of the rows are moved out by it; an equation that
+//! would need this stays as it was given.
+//!
+//! Each coefficient is rounded once, to the nearest number, when it is written. That is
+//! as a caller's own decimal data are rounded, and the bound does not account for it.
+//! The points found are judged on the model as it was given.
 
 use crate::logic::{implied_bounds, Lowered};
 use crate::poly::{exact, Monomial, Poly};
@@ -111,6 +118,8 @@ pub(crate) struct Rewritten {
     lowered: Lowered,
     /// The variable that carries the objective and its row, where that lost a side.
     carrier: Option<(usize, usize)>,
+    /// How far the objective as written may be from the given one.
+    off: f64,
 }
 
 impl Rewritten {
@@ -126,6 +135,10 @@ impl Rewritten {
             .chain(out.constraints.iter().map(|c| c.body))
             .collect();
         let shared = products(&out, &roots);
+        // How far each body as written may be from the given one.
+        let mut off = vec![0.0; roots.len()];
+        let mut plans = Vec::new();
+        let mut given = Vec::new();
         for (k, root) in roots.into_iter().enumerate() {
             if out.arena.is_linear(root) {
                 continue;
@@ -136,14 +149,21 @@ impl Rewritten {
                 continue;
             }
             let Some(plan) = sum.plan() else { continue };
+            off[k] = plan.off;
+            plans.push((k, root, plan));
+        }
+        for (k, root, plan) in plans {
             let id = plan.write(&mut out);
             match k {
                 0 => out.objective = id,
                 _ => out.constraints[k - 1].body = id,
             }
-            changed = true;
+            given.push((k, root));
         }
         for k in 0..out.constraints.len() {
+            if off[k + 1] > 0.0 {
+                continue;
+            }
             if let Some(body) = cone(&mut out, k, &bounds) {
                 let row = &mut out.constraints[k];
                 (row.body, row.sense, row.rhs) = (body, ConstraintSense::Le, 0.0);
@@ -151,9 +171,24 @@ impl Rewritten {
             }
         }
         let carrier = one_sided(&mut out);
+        for (k, root) in given {
+            if k > 0 && off[k] > 0.0 {
+                let row = &mut out.constraints[k - 1];
+                match row.sense {
+                    ConstraintSense::Le => row.rhs = (row.rhs + off[k]).next_up(),
+                    ConstraintSense::Ge => row.rhs = (row.rhs - off[k]).next_down(),
+                    ConstraintSense::Eq => {
+                        row.body = root;
+                        continue;
+                    }
+                }
+            }
+            changed = true;
+        }
         (changed || carrier.is_some()).then(|| Rewritten {
             lowered: Lowered::rewritten(model.clone(), out),
             carrier,
+            off: off[0],
         })
     }
 
@@ -178,6 +213,12 @@ impl Rewritten {
             let slope = arena.evaluate(row.body, x) - rest;
             let value = (row.rhs - rest) / slope;
             x[t] = if value.is_finite() { value } else { last };
+        }
+        if self.off > 0.0 {
+            found.bound = found.bound.map(|b| match self.model().objective_sense {
+                ObjectiveSense::Minimize => (b - self.off).next_down(),
+                ObjectiveSense::Maximize => (b + self.off).next_up(),
+            });
         }
         self.lowered.judge(found, opts, deadline)
     }
@@ -233,7 +274,8 @@ fn logistic(model: &mut ModelRepr) -> bool {
 }
 
 /// `model`, whose arrays are written out, with every chain of `+` and `-` as one sum.
-/// Such a chain is as deep as it has terms, and nesting is refused past a limit
+/// Operands stand before what uses them in an arena, so one pass forward is enough. Such a
+/// chain is as deep as it has terms, and nesting is refused past a limit
 /// ([`discopt_core::bnb::spatial_solve::check_nesting`]).
 pub(crate) fn chains_as_sums(model: &ModelRepr) -> ModelRepr {
     let old = &model.arena;
@@ -511,6 +553,8 @@ struct Collector<'a> {
     rest: Vec<(Q, ExprId)>,
     /// Whether a product was written out, or a logarithm taken apart or met again.
     useful: bool,
+    /// What the logarithms of numbers, taken in floating point, can be worth over the box.
+    off: f64,
 }
 
 impl<'a> Collector<'a> {
@@ -527,6 +571,7 @@ impl<'a> Collector<'a> {
             logs: Vec::new(),
             rest: Vec::new(),
             useful: false,
+            off: 0.0,
         }
     }
 
@@ -693,17 +738,22 @@ impl<'a> Collector<'a> {
     fn log(&mut self, multiplier: Affine, argument: Affine) {
         let Some(lead) = argument.terms.values().next().map(|c| c.abs()) else {
             // The logarithm of a number.
-            let v = argument.constant.to_f64().map_or(f64::NAN, f64::ln);
-            if let Some(v) = exact(v) {
-                self.linear(&multiplier, &v);
+            match log_of(&argument.constant) {
+                Some((v, off)) => {
+                    self.linear(&multiplier, &v);
+                    self.off += off * self.reach(&multiplier);
+                }
+                None => self.off = f64::INFINITY,
             }
             return;
         };
         // `log(k a) = log k + log a`: the first coefficient becomes 1 or -1.
         let mut argument = argument;
         if !lead.is_one() {
-            if let Some(v) = lead.to_f64().and_then(|v| exact(v.ln())) {
+            let reach = self.reach(&multiplier);
+            if let Some((v, off)) = log_of(&lead).filter(|_| reach.is_finite()) {
                 self.linear(&multiplier, &v);
+                self.off += off * reach;
                 argument = argument.times(&(Q::one() / lead));
             }
         }
@@ -716,8 +766,19 @@ impl<'a> Collector<'a> {
         }
     }
 
+    /// The largest size of `a` over the box, a little too large if anything.
+    fn reach(&self, a: &Affine) -> f64 {
+        a.range(self.bounds).map_or(f64::INFINITY, |(low, high)| {
+            let size = |q: Q| q.abs().to_f64().unwrap_or(f64::INFINITY);
+            size(low).max(size(high)) * (1.0 + 1e-9)
+        })
+    }
+
     /// What to write, or `None` when a number of it cannot be.
     fn plan(self) -> Option<Plan> {
+        if !self.off.is_finite() {
+            return None;
+        }
         let mut plan = Plan::default();
         let mut poly: Vec<_> = self.poly.0.iter().collect();
         poly.sort_by(|a, b| a.0.cmp(b.0));
@@ -757,6 +818,8 @@ impl<'a> Collector<'a> {
                 left: line(&left)?,
             });
         }
+        // The sums above are of positive numbers: far fewer than 1e6 roundings.
+        plan.off = (self.off + (DUST - dust)) * (1.0 + 1e-9);
         Some(plan)
     }
 
@@ -793,6 +856,13 @@ impl<'a> Collector<'a> {
         }
         used
     }
+}
+
+/// The logarithm of a positive number and how far off it may be: `q` is rounded to a
+/// number, and the library's `ln` is allowed four units in the last place.
+fn log_of(q: &Q) -> Option<(Q, f64)> {
+    let v = q.to_f64().filter(|v| v.is_normal() && *v > 0.0)?.ln();
+    Some((exact(v)?, f64::EPSILON * (1.0 + 4.0 * v.abs())))
 }
 
 fn poly(a: &Affine) -> Poly {
@@ -835,6 +905,8 @@ struct Plan {
     constant: f64,
     rest: Vec<(f64, ExprId)>,
     logs: Vec<PlannedLog>,
+    /// How far the body as written may be from the given one.
+    off: f64,
 }
 
 impl Plan {
@@ -1282,6 +1354,81 @@ mod tests {
         // `sum t_j log t_j - T log T`, and no product with a logarithm.
         assert_eq!(count(&after, after.objective, MathFunc::Entropy), 4);
         assert_eq!(count(&after, after.objective, MathFunc::Log), 0);
+    }
+
+    /// What the rewrite is off by goes to the side that keeps the bound and the points.
+    #[test]
+    fn what_is_dropped_widens_the_model() {
+        let (mut m, x) = three(0.5, 2.0);
+        // 8.9 + 1.5 - 10.4 is not 0, and `log 2` is not a number the machine has.
+        let e = || -> Expr {
+            let log = || (2.0 * x[0] + x[1]).log();
+            8.9 * x[2] * log() + 1.5 * x[2] * log() - 10.4 * x[2] * log() + x[1] * log()
+        };
+        m.set_objective(ObjectiveSense::Minimize, e()).unwrap();
+        let s = crate::solve(&repr(&m), &SolveOptions::default()).unwrap();
+        assert_eq!(s.status, SolveStatus::Optimal);
+        // At x0 = x1 = 0.5 and x2 anywhere: `0.5 log 1.5`.
+        let want = 0.5 * 1.5f64.ln();
+        assert!((s.objective.unwrap() - want).abs() < 1e-4);
+        assert!(s.bound.unwrap() <= want + 1e-15);
+        m.add_constraint(-f64::INFINITY, e(), 3.0).unwrap();
+        m.add_constraint(0.25, e(), f64::INFINITY).unwrap();
+        m.add_constraint(1.0, e(), 1.0).unwrap();
+        let base = repr(&m);
+        let other = Rewritten::of(&base, None).expect("a rewrite");
+        assert!(other.off > 0.0 && other.off < 1e-11, "{}", other.off);
+        let rows = &other.model().constraints;
+        assert!(rows[0].rhs > 3.0 && rows[0].rhs < 3.0 + 1e-11);
+        assert!(rows[1].rhs < 0.25 && rows[1].rhs > 0.25 - 1e-11);
+        assert_ne!(rows[0].body, base.constraints[0].body);
+        // An equation cannot give way.
+        assert_eq!(rows[2].rhs, 1.0);
+        assert_eq!(rows[2].body, base.constraints[2].body);
+    }
+
+    /// `x log(x / y)` written as `centropy(x, y)` is taken apart like the quotient.
+    #[test]
+    fn a_relative_entropy_is_taken_apart() {
+        let (mut m, x) = three(0.1, 1.0);
+        let all = || x[0] + x[1] + x[2];
+        m.set_objective(ObjectiveSense::Minimize, 0.5 * x[0])
+            .unwrap();
+        let mut model = repr(&m);
+        let quotient: Expr = (0..3).map(|j| x[j] * (x[j] / all()).log()).sum();
+        m.set_objective(ObjectiveSense::Minimize, quotient).unwrap();
+        let written = repr(&m);
+        // The model API has no `centropy`; a caller's model may.
+        let a = &mut model.arena;
+        let v: Vec<ExprId> = (0..3)
+            .map(|index| {
+                a.add(ExprNode::Variable {
+                    name: format!("x{index}"),
+                    index,
+                    size: 1,
+                    shape: vec![],
+                })
+            })
+            .collect();
+        let total = a.add(ExprNode::SumOver { terms: v.clone() });
+        let terms = (v.iter())
+            .map(|&x| {
+                a.add(ExprNode::FunctionCall {
+                    func: MathFunc::Centropy,
+                    args: vec![x, total],
+                })
+            })
+            .collect();
+        model.objective = a.add(ExprNode::SumOver { terms });
+        let after = Rewritten::of(&model, None).expect("a rewrite");
+        let after = after.model();
+        assert_eq!(count(after, after.objective, MathFunc::Centropy), 0);
+        assert_eq!(count(after, after.objective, MathFunc::Entropy), 4);
+        for p in [[0.2, 0.9, 0.4], [1.0, 0.1, 0.55]] {
+            let want = written.arena.evaluate(written.objective, &p);
+            let got = after.arena.evaluate(after.objective, &p);
+            assert!((want - got).abs() < 1e-12, "{want} {got}");
+        }
     }
 
     #[test]
