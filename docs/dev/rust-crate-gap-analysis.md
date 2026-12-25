@@ -102,7 +102,7 @@ at 30 s. A point also feeds the sublevel box and the cutoff of section 3.
 | A local solve with its own status | `Model::solve_local` |
 | Sensitivity | `Model::sensitivity`: the rate of the solution by a side or a bound; a parameter is a variable that its bounds fix |
 | Warm start from an earlier solve | a point is carried over, as in Python |
-| Disjunctions inside disjunctions | `Model::add_disjunction` with `Case` |
+| Disjunctions inside disjunctions | `Model::add_disjunction` with `Case`; written with big-M, or with the hull of their linear rows (option `disjunctions`), or solved by branch and bound over the cases without any big-M (`Model::solve_cases`, after `gdp/algorithms/lbb.py`) |
 | Vector expressions | sums over iterators; arrays stay in the modelling layer |
 | Decomposition | `Model::solve_benders`, `solve_dantzig_wolfe` (branch and price), `solve_lagrangian`, for any blocks. Python has more for blocks that are all alike: one pricing problem for all, cuts on the master, dynamic programs for routes and lot sizes |
 | DIRECT | `Model::solve_direct` |

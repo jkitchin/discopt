@@ -50,6 +50,8 @@ The release procedure that produces these entries is documented in
     for blocks that are not convex.
   - *Functions known by values only.* `solve_direct`, and `solve_surrogate` for expensive ones. Neither
     claims a bound.
+  - *Disjunctions without big-M.* `solve_cases` branches on the cases, each node with the rows of the chosen ones only, so no row
+    needs a bound. The option `disjunctions = hull` writes linear rows by copies of their variables, which is tighter than big-M.
   - *Callbacks inside the tree, nested disjunctions, sensitivities.* `solve_separated` asks for violated rows while a linear model
     is searched, `add_disjunction` takes cases within cases, and `sensitivity` gives the rate of the solution by a side or a bound.
   - *A command line.* `cargo run --release -p discopt-solver --bin nl_spatial -- model.nl`.

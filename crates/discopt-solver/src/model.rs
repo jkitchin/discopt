@@ -823,6 +823,8 @@ pub struct Model {
     start: HashMap<usize, f64>,
     pub(crate) options: SolveOptions,
     pub(crate) seed: u64,
+    /// Whether disjunctions are written by copies of their variables.
+    hull: bool,
     /// The working copy of the last solve.
     pub(crate) kept: Mutex<Option<Kept>>,
     /// Edits so far.
@@ -862,6 +864,7 @@ impl Model {
             start: HashMap::new(),
             options: SolveOptions::default(),
             seed: 0,
+            hull: false,
             kept: Mutex::new(None),
             edits: 0,
         }
@@ -1212,6 +1215,7 @@ impl Model {
     /// | `max_nodes` | infinite | nodes for one solve |
     /// | `threads` | 0 | threads of the tree search of a linear model; 0 is one per CPU, at most four |
     /// | `random_seed` | 0 | any other whole number shuffles the order of variables and constraints |
+    /// | `disjunctions` | `big_m` | how the linear rows of disjunctions are written: `hull` is tighter and larger, and needs both ends of each variable |
     /// | `nlp.NAME` | POUNCE's | the option `NAME` of the NLP solver, a number or a word |
     ///
     /// The search for a nonlinear model runs on one thread whatever `threads` says. Set it
@@ -1250,6 +1254,14 @@ impl Model {
                 OptionFault::Value(why) => fault(&why),
             })?;
             self.options.local_options = all;
+            return Ok(());
+        }
+        if name == "disjunctions" {
+            self.hull = match given.to_string().as_str() {
+                "hull" => true,
+                "big_m" => false,
+                _ => return Err(fault("it is big_m or hull")),
+            };
             return Ok(());
         }
         // A word is no value of the options below, and NaN is none either.
@@ -1344,45 +1356,50 @@ impl Model {
             time_limit: left(),
             ..self.options.clone()
         };
-        let mut outcome = Outcome {
-            status: SolveStatus::TimeLimit,
-            objective: None,
-            bound: None,
-            nodes: 0,
-            local_solves: 0,
-            nlp_iterations: 0,
-            solutions: 0,
+        let found = by(lowered.model(), &opts, &places).map_err(ModelError::Refused)?;
+        let full = found.x.clone();
+        let found = lowered.judge(found, &self.options, deadline);
+        let mut outcome = self.outcome(&places, found, full);
+        let copy = Kept::join(lowered.into_base(), places);
+        *self.kept.lock().unwrap_or_else(PoisonError::into_inner) = Some(copy);
+        self.ended(&mut outcome, begun);
+        Ok(outcome)
+    }
+
+    /// `found`, about this model by column, as the caller reads it.
+    pub(crate) fn outcome(
+        &self,
+        places: &Places,
+        found: Solution,
+        full: Option<Vec<f64>>,
+    ) -> Outcome {
+        let values = found.x.map(|x| {
+            let mut values = vec![None; self.vars.len()];
+            for (&slot, v) in places.columns.iter().zip(x) {
+                values[slot] = self.vars[slot].and(Some(v));
+            }
+            values
+        });
+        Outcome {
+            status: found.status,
+            objective: found.objective,
+            bound: found.bound,
+            nodes: found.nodes,
+            local_solves: found.local_calls,
+            nlp_iterations: found.local_iterations,
+            solutions: found.solutions,
             time: Duration::ZERO,
             model: self.id,
             edits: self.edits,
-            values: None,
-            full: None,
-        };
-        match by(lowered.model(), &opts, &places) {
-            Ok(s) => {
-                outcome.full = s.x.clone();
-                let s = lowered.judge(s, &self.options, deadline);
-                outcome.status = s.status;
-                outcome.bound = s.bound;
-                outcome.nodes = s.nodes;
-                outcome.local_solves = s.local_calls;
-                outcome.nlp_iterations = s.local_iterations;
-                outcome.solutions = s.solutions;
-                outcome.objective = s.objective;
-                if let Some(x) = s.x {
-                    let mut values = vec![None; self.vars.len()];
-                    for (&slot, v) in columns.iter().zip(x) {
-                        values[slot] = self.vars[slot].and(Some(v));
-                    }
-                    outcome.values = Some(values);
-                }
-            }
-            Err(why) => return Err(ModelError::Refused(why)),
+            values,
+            full,
         }
-        let copy = Kept::join(lowered.into_base(), places);
-        *self.kept.lock().unwrap_or_else(PoisonError::into_inner) = Some(copy);
+    }
+
+    /// Time and log the end of a solve.
+    pub(crate) fn ended(&self, outcome: &mut Outcome, begun: Instant) {
         outcome.time = begun.elapsed();
-        if let Some(log) = log {
+        if let Some(log) = &self.options.log {
             let show = |v: Option<f64>| v.map_or("-".into(), |v| format!("{v:.9e}"));
             log.line(&format!(
                 "{} objective {} bound {} nodes {} time {:.3} s",
@@ -1393,7 +1410,6 @@ impl Model {
                 outcome.time.as_secs_f64()
             ));
         }
-        Ok(outcome)
     }
 
     // --- internals ---
@@ -1522,6 +1538,7 @@ impl Model {
                 }
                 Some(ConstrData::Either(lists, groups)) => out.push(Logic::Either {
                     groups: groups.clone(),
+                    hull: self.hull,
                     name: format!("either-or constraint {k}"),
                     alternatives: (lists.iter())
                         .map(|rows| rows.iter().map(|(b, l, u)| row(b, *l, *u)).collect())

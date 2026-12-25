@@ -7,7 +7,7 @@ use crate::linear;
 use crate::logic::Lowered;
 use crate::model::ConstrData;
 use crate::surrogate::{self, SurrogateOptions};
-use crate::{benders, columns};
+use crate::{benders, cases, columns};
 use crate::{Constr, Expr, Model, ModelError, Outcome, PounceLocal, SolveStatus, Var};
 use discopt_core::bnb::point_check::PointCheck;
 use discopt_core::bnb::spatial_build::{BuildRefusal, RefusalKind};
@@ -385,6 +385,38 @@ impl Model {
     /// so far. Tens of evaluations, at most a few hundred.
     pub fn solve_surrogate(&self, how: &SurrogateOptions) -> Result<Outcome, ModelError> {
         self.solve_by(|model, opts| sampled(model, opts, &How::Surrogate(how)))
+    }
+
+    /// Solve the model by branch and bound over the cases of its disjunctions
+    /// ([`add_disjunction`](Self::add_disjunction), [`add_either`](Self::add_either)).
+    ///
+    /// Each node is a global solve with the rows of the cases chosen so far, so the answer
+    /// is a global one. The rows need no bounds, which [`solve`](Self::solve) asks for, and
+    /// are never evaluated outside their case. With many disjunctions, or cases that bind
+    /// little, `solve` is the faster one.
+    ///
+    /// ```
+    /// use discopt_solver::{Model, ObjectiveSense, VarType};
+    ///
+    /// let mut m = Model::new();
+    /// let x = m.add_var(VarType::Continuous, f64::NEG_INFINITY, f64::INFINITY)?;
+    /// let no_end = f64::INFINITY;
+    /// m.add_either(vec![vec![(5.0, x.into(), no_end)], vec![(-no_end, x.exp(), 0.5)]])?;
+    /// m.set_objective(ObjectiveSense::Minimize, (x - 1.0).pow(2.0))?;
+    /// assert!((m.solve_cases()?.value(x)? - 0.5f64.ln()).abs() < 1e-3);
+    /// # Ok::<(), discopt_solver::ModelError>(())
+    /// ```
+    pub fn solve_cases(&self) -> Result<Outcome, ModelError> {
+        let begun = Instant::now();
+        let (mut base, places) = Kept::of(self, None).split();
+        let logic = self.logic(&mut base.arena, &places)?;
+        let found = cases::solve(&base, logic, &self.options).map_err(|why| match why {
+            cases::Refusal::NoFiniteBound(what) => ModelError::NoFiniteBound(what),
+            cases::Refusal::Model(why) => ModelError::Refused(why),
+        })?;
+        let mut outcome = self.outcome(&places, found, None);
+        self.ended(&mut outcome, begun);
+        Ok(outcome)
     }
 
     /// Solve by Benders decomposition, with the variables `first` chosen by a master

@@ -447,7 +447,7 @@ fn cases_within_cases() {
         (lo + ((state >> 33) as i64) % (hi - lo + 1)) as f64
     };
     let mut infeasible = 0;
-    for _ in 0..12 {
+    for case in 0..12 {
         // A tree: two cases of one row, each with two of its own, one of which has two more.
         type Row = (f64, [f64; 2], f64);
         let mut row = || -> Row {
@@ -462,8 +462,9 @@ fn cases_within_cases() {
             let mut m = Model::new();
             let x = m.add_var(Continuous, -4.0, 4.0).unwrap();
             let y = m.add_var(Continuous, -4.0, 4.0).unwrap();
-            let body = |r: &Row| r.1[0] * x + r.1[1] * y + 0.1 * x * y;
-            let on = |case: Case, r: &Row| case.row(r.0, body(r), r.2);
+            let curve = if case % 2 == 0 { 0.1 } else { 0.0 };
+            let body = |r: &Row| r.1[0] * x + r.1[1] * y + curve * x * y;
+            let on = |one: Case, r: &Row| one.row(r.0, body(r), r.2);
             m.set_objective(Minimize, goal[0] * x + goal[1] * y + 0.2 * x * x)
                 .unwrap();
             match ways {
@@ -489,7 +490,22 @@ fn cases_within_cases() {
                     }
                 }
             }
-            m.solve().unwrap()
+            let s = m.solve().unwrap();
+            if ways.is_none() {
+                m.set_option("disjunctions", "hull").unwrap();
+                let hull = m.solve().unwrap();
+                assert_eq!(hull.status, s.status);
+                if let Some(v) = s.objective {
+                    near(hull.objective.unwrap(), v, 2e-4);
+                }
+                let other = m.solve_cases().unwrap();
+                assert_eq!(other.status, s.status);
+                if let Some(v) = s.objective {
+                    near(other.objective.unwrap(), v, 2e-4);
+                    near(other.bound.unwrap(), v, 2e-4);
+                }
+            }
+            s
         };
         let found = build(None);
         let ways = (0..8).map(|k| build(Some((k / 4, k / 2 % 2, k % 2))));
@@ -507,6 +523,7 @@ fn cases_within_cases() {
     let mut m = Model::new();
     let c = m.add_disjunction(vec![Case::new().either(vec![])]).unwrap();
     assert_eq!(m.solve().unwrap().status, SolveStatus::Infeasible);
+    assert_eq!(m.solve_cases().unwrap().status, SolveStatus::Infeasible);
     m.delete_constraint(c).unwrap();
     m.add_disjunction(vec![Case::new(), Case::new().either(vec![])])
         .unwrap();
@@ -544,7 +561,7 @@ fn rows_written_inside_the_tree() {
         state = (state.wrapping_mul(6364136223846793005)).wrapping_add(1442695040888963407);
         (lo + ((state >> 33) as i64) % (hi - lo + 1)) as f64
     };
-    let (mut cuts, mut infeasible, mut open) = (0, 0, 0);
+    let (mut cuts, mut infeasible) = (0, 0);
     for case in 0..30 {
         let mut m = Model::new();
         let vars: Vec<Var> = (0..8)
@@ -582,7 +599,6 @@ fn rows_written_inside_the_tree() {
         if s.status == SolveStatus::Unresolved {
             // Nothing showed that a row was missing.
             assert!(case % 5 == 0 && s.bound.is_none());
-            open += 1;
             continue;
         }
         assert_eq!(s.status, whole.status, "{case}");

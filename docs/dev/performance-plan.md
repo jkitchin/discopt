@@ -31254,7 +31254,7 @@ the master, dynamic programs for routes and lot sizes). No claim of speed is mad
 
 **Callbacks, disjunctions and sensitivities.** `Model::solve_separated` asks a `Separator` inside the tree of a linear model, with the limits `Model.solve()` gives its callback; 30 random models with six rows held back agree with the
 whole models. It showed a wrong claim in `solve_with`: a model without an end whose point broke nothing was `Unbounded`, although a row not written yet could give it one; that is `Unresolved` now.
-`Model::add_disjunction` nests to any depth (12 random trees against a solve per choice). `Model::sensitivity` solves the first-order conditions at the point (Fiacco 1983) and says so
+`Model::add_disjunction` nests to any depth, written with big-M or as a hull, and `Model::solve_cases` branches on the cases instead (12 random trees, all three against a solve per choice; not timed). `Model::sensitivity` solves the first-order conditions at the point (Fiacco 1983) and says so
 when the point has no one rate; checked against differences of solves on 12 random models.
 
 ## 237. The spatial suboptimal-end cluster: seed identity, redundant equalities, and four negatives (#2894, 2026-12-24)
