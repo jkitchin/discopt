@@ -15,16 +15,24 @@
 //! intervals that hold the exact ones, and the constant is lowered by what their
 //! widths can be worth anywhere in the box, so rounding never makes a cut invalid.
 //!
+//! With `more`, what the rules leave open is tried by the Hessian, term by term and row by row
+//! ([`crate::bnb::curvature`]), and a row `f <= c` need not be convex if `{f <= c}` is: it is
+//! then replaced by one of the same points that is ([`wrapped`]).
+//!
 //! A term of one integer variable is cut by the line through its values at two
 //! neighbouring integers instead: at every integer that lies below the function, and
 //! between the two no tangent is as high. For a binary it is the term itself.
 
+use crate::bnb::curvature::Few;
+use crate::bnb::elementary::Elementary;
 use crate::bnb::mccormick_patch::Curv as Shape;
 use crate::bnb::spatial_build::{
     check_deadline, int_exp, iv_add, iv_call, iv_log, iv_mul, iv_power, widen_exact0, BuildRefusal,
     Canon, Func, Iv, Node, NodeId,
 };
 use crate::expr::{ConstraintSense, ModelRepr, ObjectiveSense, VarType};
+use crate::presolve::directed::{add_down, sub_down};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::time::Instant;
 
@@ -90,7 +98,11 @@ struct Rules<'a> {
     affine: Vec<bool>,
     /// Widths of the box.
     width: Vec<f64>,
+    bounds: Vec<Iv>,
     memo: HashMap<(NodeId, Option<NodeId>), Curv>,
+    /// Whether the methods of the module's third paragraph are used, and until when.
+    more: bool,
+    deadline: Option<Instant>,
 }
 
 impl<'a> Rules<'a> {
@@ -111,7 +123,10 @@ impl<'a> Rules<'a> {
             range,
             affine,
             width: lo.iter().zip(hi).map(|(l, u)| u - l).collect(),
+            bounds: lo.iter().copied().zip(hi.iter().copied()).collect(),
             memo: HashMap::new(),
+            more: false,
+            deadline: None,
         }
     }
 
@@ -150,7 +165,118 @@ impl<'a> Rules<'a> {
             return Affine;
         }
         let k = self.curv(b, s);
-        power(k, self.range[b], p)
+        match power(k, self.range[b], p) {
+            Unknown if self.more && s.is_none() => self.mean(b, Some(p)),
+            k => k,
+        }
+    }
+
+    /// `(sum a_i h_i^r) ^ q` with `a_i > 0` and `h_i >= 0`, a constant among them; `log` of the sum
+    /// for no `q`.
+    ///
+    /// `m = (sum a_i h_i^r)^(1/r)` rises in every `h_i` and is linear along rays: it is concave for
+    /// `r <= 1`, so `m` of concave `h_i` is concave, and convex for `r >= 1` (Boyd and
+    /// Vandenberghe 2004, section 3.2.4). What is asked for is `m^(r q)` or `r log m`. A
+    /// product of powers of one sign that add up to `r` is the `r`-th power of a weighted
+    /// geometric mean, which is concave itself.
+    fn mean(&mut self, id: NodeId, q: Option<f64>) -> Curv {
+        let nodes = self.nodes;
+        let Node::Sum(terms, c) = &nodes[id] else {
+            return Unknown;
+        };
+        if *c < 0.0 || terms.iter().any(|t| t.0 <= 0.0) {
+            return Unknown;
+        }
+        let mut order: Option<f64> = None;
+        let (mut cave, mut vex) = (true, true);
+        for &(_, ch) in terms {
+            let single;
+            let (parts, r) = match &nodes[ch] {
+                Node::Pow(b, r) => {
+                    single = [(*b, *r)];
+                    (&single[..], *r)
+                }
+                Node::Call(Func::Sqrt, b) => {
+                    single = [(*b, 0.5)];
+                    (&single[..], 0.5)
+                }
+                // Exact only if the sum is; another order would not match.
+                Node::Prod(parts) => (&parts[..], parts.iter().map(|p| p.1).sum()),
+                _ => return Unknown,
+            };
+            if r == 0.0 || *order.get_or_insert(r) != r || parts.iter().any(|p| p.1 * r <= 0.0) {
+                return Unknown;
+            }
+            for &(b, _) in parts {
+                let positive = self.range[b].0 >= 0.0;
+                let k = self.curv(b, None);
+                cave &= positive && k.cave();
+                let even = int_exp(r).is_some_and(|n| n % 2 == 0) && k == Affine;
+                vex &= parts.len() == 1 && (positive && k.vex() || even);
+            }
+        }
+        let Some(r) = order else { return Unknown };
+        // The curvature of `m`, and the power of it.
+        let (cave, vex) = (cave && r <= 1.0, vex && r >= 1.0);
+        match q {
+            None if cave && r > 0.0 => Concave,
+            None if cave => Convex,
+            None => Unknown,
+            Some(q) => {
+                // `r q` rounded towards the side that proves nothing.
+                let (low, high) = (r * q * (1.0 - 1e-15), r * q * (1.0 + 1e-15));
+                let near = r * q == 1.0 && (r.recip() == q || q.recip() == r);
+                if cave && r * q < 0.0 {
+                    Convex
+                } else if cave && r * q > 0.0 && (high <= 1.0 || near) {
+                    Concave
+                } else if vex && (low >= 1.0 || near) {
+                    Convex
+                } else {
+                    Unknown
+                }
+            }
+        }
+    }
+
+    /// Whether `log` of the node is convex (`up`) or concave, its value positive but at the
+    /// edge of where it is defined.
+    ///
+    /// Convex logarithms stay so in sums, by Hölder's inequality; both kinds in products
+    /// (Boyd and Vandenberghe 2004, section 3.5).
+    fn log_curved(&mut self, id: NodeId, up: bool) -> bool {
+        let nodes = self.nodes;
+        // A constant and a concave function above 0.
+        let cave = |r: &mut Self, id: NodeId| r.range[id].0 >= 0.0 && r.curv(id, None).cave();
+        match &nodes[id] {
+            Node::Const(v) => *v > 0.0,
+            Node::Pow(b, p) => self.log_curved(*b, up == (*p > 0.0)),
+            Node::Prod(factors) => {
+                (factors.iter()).all(|&(b, p)| self.log_curved(b, up == (p > 0.0)))
+            }
+            Node::Call(Func::Sqrt, b) => self.log_curved(*b, up),
+            Node::Call(Func::Exp, b) => {
+                let k = self.curv(*b, None);
+                if up {
+                    k.vex()
+                } else {
+                    k.cave()
+                }
+            }
+            Node::Call(Func::Elementary(Elementary::Cosh), b) if up => self.affine[*b],
+            Node::Sum(terms, c) if up => {
+                *c >= 0.0
+                    && terms
+                        .iter()
+                        .all(|&(a, ch)| a > 0.0 && self.log_curved(ch, true))
+            }
+            // A multiple of one term, or a concave function.
+            Node::Sum(terms, c) => {
+                let one = matches!(terms[..], [(a, _)] if a > 0.0) && *c == 0.0;
+                one && self.log_curved(terms[0].1, false) || cave(self, id)
+            }
+            _ => !up && cave(self, id),
+        }
     }
 
     fn call(&mut self, f: Func, b: NodeId, s: Option<NodeId>) -> Curv {
@@ -164,21 +290,34 @@ impl<'a> Rules<'a> {
                     Concave
                 } else if split != Unknown {
                     split
+                } else if self.sum_of(b, |r, ch| {
+                    let nodes = r.nodes;
+                    matches!(nodes[ch], Node::Call(Func::Exp, a) if r.curv(a, s).vex())
+                }) {
+                    Convex
+                } else if !self.more || s.is_some() {
+                    Unknown
                 } else {
-                    Convex.when(self.sum_of(b, |r, ch| {
-                        let nodes = r.nodes;
-                        matches!(nodes[ch], Node::Call(Func::Exp, a) if r.curv(a, s).vex())
-                    }))
+                    match (self.log_curved(b, true), self.log_curved(b, false)) {
+                        (true, true) => Affine,
+                        (true, false) => Convex,
+                        (false, true) => Concave,
+                        _ => self.mean(b, None),
+                    }
                 }
             }
             Func::Sqrt => {
                 if k.cave() || self.root_of_product(b, s) == Concave {
                     Concave
+                } else if self.sum_of(b, |r, ch| {
+                    let nodes = r.nodes;
+                    matches!(nodes[ch], Node::Pow(a, 2.0) if r.curv(a, s) == Affine)
+                }) {
+                    Convex
+                } else if self.more && s.is_none() {
+                    self.mean(b, Some(0.5))
                 } else {
-                    Convex.when(self.sum_of(b, |r, ch| {
-                        let nodes = r.nodes;
-                        matches!(nodes[ch], Node::Pow(a, 2.0) if r.curv(a, s) == Affine)
-                    }))
+                    Unknown
                 }
             }
             Func::Abs => Convex.when(k == Affine || (k == Convex && lo >= 0.0)),
@@ -269,7 +408,11 @@ impl<'a> Rules<'a> {
                 }
             }
         }
-        let k = self.power_product(factors, s);
+        let mut k = self.power_product(factors, s);
+        if k == Unknown && self.more && s.is_none() {
+            let up = factors.iter().all(|&(b, p)| self.log_curved(b, p > 0.0));
+            k = Convex.when(up);
+        }
         if k != Unknown || s.is_some() {
             return k;
         }
@@ -382,7 +525,7 @@ fn power(k: Curv, (lo, hi): Iv, p: f64) -> Curv {
 }
 
 /// Enclosure of `node` from those of its children.
-fn enclose(node: &Node, range: &[Iv], var: impl Fn(usize) -> Iv) -> Iv {
+pub(super) fn enclose(node: &Node, range: &[Iv], var: impl Fn(usize) -> Iv) -> Iv {
     match node {
         Node::Var(j) => var(*j),
         Node::Const(v) => (*v, *v),
@@ -479,6 +622,8 @@ struct Atom {
     /// if it is an integer.
     only: Option<usize>,
     whole: Option<usize>,
+    /// The atoms whose columns it reads ([`split`]).
+    parts: Vec<usize>,
 }
 
 /// `sum coeffs * x[cols]  <=  rhs`, or `=` when `eq`.
@@ -494,6 +639,17 @@ pub(super) struct LinearRow {
 pub(super) struct Tangent {
     pub(super) slopes: Vec<(usize, f64)>,
     pub(super) constant: f64,
+}
+
+/// What [`ConvexModel::prove`] may use, and what it is asked for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Proof {
+    /// Hessians too, and rows that are only convex as sets.
+    pub(super) more: bool,
+    /// A function of a sum in terms of columns for what is added up ([`split`]).
+    pub(super) split: bool,
+    /// Leave out the objective and each side of a row that is not proven.
+    pub(super) rows: bool,
 }
 
 /// A model proven convex on a box: minimise `cost * (x, t) + offset`.
@@ -538,6 +694,7 @@ impl Atoms {
                 order: Vec::new(),
                 only: None,
                 whole: None,
+                parts: Vec::new(),
             });
             self.list.len() - 1
         })
@@ -551,6 +708,7 @@ impl ConvexModel {
         model: &ModelRepr,
         lo: &[f64],
         hi: &[f64],
+        how: Proof,
         deadline: Option<Instant>,
     ) -> Result<Option<Self>, BuildRefusal> {
         let n = model.n_vars;
@@ -559,41 +717,112 @@ impl ConvexModel {
         let bodies = (model.constraints.iter())
             .map(|c| canon.canon(c.body, 0))
             .collect::<Result<Vec<_>, _>>()?;
-        let nodes = std::mem::take(&mut canon.nodes);
-        let mut rules = Rules::new(&nodes, lo, hi);
-        if canon.power_bases.iter().any(|&b| rules.range[b].0 < 0.0) {
-            return Ok(None);
-        }
-        let mut atoms = Atoms::default();
-
+        let mut nodes = std::mem::take(&mut canon.nodes);
         let sign = match model.objective_sense {
             ObjectiveSense::Minimize => 1.0,
             ObjectiveSense::Maximize => -1.0,
         };
-        let Some((cost, offset)) = lift(&mut rules, &mut atoms, objective, sign, n) else {
-            return Ok(None);
-        };
-        let mut rows = Vec::with_capacity(bodies.len());
+        // `sign * body <= rhs`, or `=`.
+        let mut given = Vec::with_capacity(bodies.len());
         for (con, &body) in model.constraints.iter().zip(&bodies) {
-            check_deadline(deadline)?;
-            let side = if con.sense == ConstraintSense::Ge {
-                -1.0
-            } else {
-                1.0
+            let ends: &[(f64, bool)] = match con.sense {
+                ConstraintSense::Ge => &[(-1.0, false)],
+                ConstraintSense::Le => &[(1.0, false)],
+                // Of an equation that is not linear one side may be convex.
+                ConstraintSense::Eq if how.rows => &[(1.0, false), (-1.0, false)],
+                ConstraintSense::Eq => &[(1.0, true)],
             };
-            let eq = con.sense == ConstraintSense::Eq;
-            if eq && !rules.affine[body] {
+            given.extend(
+                ends.iter()
+                    .map(|&(side, eq)| (body, side, side * con.rhs, eq)),
+            );
+        }
+
+        // A second pass, if the first replaced rows.
+        let mut known: Vec<(NodeId, Curv)> = Vec::new();
+        let (atoms, cost, offset, mut rows) = loop {
+            let mut rules = Rules::new(&nodes, lo, hi);
+            (rules.more, rules.deadline) = (how.more, deadline);
+            rules
+                .memo
+                .extend(known.iter().map(|&(id, k)| ((id, None), k)));
+            if canon.power_bases.iter().any(|&b| rules.range[b].0 < 0.0) {
                 return Ok(None);
             }
-            let Some((terms, cst)) = lift(&mut rules, &mut atoms, body, side, n) else {
-                return Ok(None);
+            let mut atoms = Atoms::default();
+            let (cost, offset) = match lift(&mut rules, &mut atoms, objective, sign, n) {
+                Some(goal) => goal,
+                None if how.rows => (Vec::new(), 0.0),
+                None => return Ok(None),
             };
-            let rhs = side * con.rhs - cst;
-            rows.push(LinearRow { terms, rhs, eq });
-        }
+            let mut rows = Vec::with_capacity(given.len());
+            let mut changed: Vec<(usize, Wrapped)> = Vec::new();
+            let mut left: Vec<usize> = Vec::new();
+            for (i, &(body, side, rhs, eq)) in given.iter().enumerate() {
+                check_deadline(deadline)?;
+                if eq && !rules.affine[body] {
+                    return Ok(None);
+                }
+                let other = (how.split && known.is_empty() && !rules.affine[body])
+                    .then(|| undone(&mut rules, body, side, rhs))
+                    .flatten();
+                if let Some(w) = other {
+                    changed.push((i, w));
+                    continue;
+                }
+                let made = lift(&mut rules, &mut atoms, body, side, n);
+                if let Some((terms, cst)) = made {
+                    let rhs = rhs - cst;
+                    rows.push(LinearRow { terms, rhs, eq });
+                    continue;
+                }
+                // A replaced row is proven, so the second pass has nothing to replace.
+                let other = (rules.more && known.is_empty())
+                    .then(|| wrapped(&mut rules, body, side, rhs))
+                    .flatten();
+                match other {
+                    Some(w) => changed.push((i, w)),
+                    None if how.rows => left.push(i),
+                    None => return Ok(None),
+                }
+            }
+            if changed.is_empty() {
+                break (atoms, cost, offset, rows);
+            }
+            let base = nodes.len();
+            for (i, w) in changed {
+                // The new nodes read each other by their place behind the old ones.
+                let by = nodes.len() - base;
+                let there = |id: NodeId| if id >= base { id + by } else { id };
+                nodes.extend(w.added.into_iter().map(|node| match node {
+                    Node::Pow(b, p) => Node::Pow(there(b), p),
+                    Node::Call(f, b) => Node::Call(f, there(b)),
+                    Node::Sum(terms, c) => {
+                        Node::Sum(terms.into_iter().map(|(a, b)| (a, there(b))).collect(), c)
+                    }
+                    Node::Prod(f) => {
+                        Node::Prod(f.into_iter().map(|(b, e)| (there(b), e)).collect())
+                    }
+                    node => node,
+                }));
+                known.push((nodes.len() - 1, w.curv));
+                given[i] = (nodes.len() - 1, w.sign, w.rhs, false);
+            }
+            for i in left.into_iter().rev() {
+                given.remove(i);
+            }
+        };
         if atoms.list.is_empty() || !rows.iter().all(|r| r.rhs.is_finite()) {
             return Ok(None);
         }
+        let mut atoms = atoms;
+        let ends: Vec<Iv> = if how.split {
+            split(&mut nodes, &mut atoms, lo, hi)
+        } else {
+            lo.iter().copied().zip(hi.iter().copied()).collect()
+        };
+        let (all_lo, all_hi): (Vec<f64>, Vec<f64>) = ends.iter().copied().unzip();
+        let rules = Rules::new(&nodes, &all_lo, &all_hi);
 
         // An affine argument a function needs nonnegative is a linear row of its own.
         // A bare variable gets none: its column may stay below 0, which only weakens the
@@ -629,16 +858,23 @@ impl ConvexModel {
             lo.push(r.0);
             hi.push(r.1);
             atom.order = reads(&nodes, &atom.terms);
-            let mut read = atom.order.iter().filter_map(|&id| match nodes[id] {
+            let read = atom.order.iter().filter_map(|&id| match nodes[id] {
                 Node::Var(j) => Some(j),
                 _ => None,
             });
-            atom.only = match (read.next(), read.next()) {
-                (Some(j), None) if lo[j] < hi[j] => Some(j),
+            let read: std::collections::BTreeSet<usize> = read.collect();
+            atom.only = match (read.first(), read.len()) {
+                (Some(&j), 1) if all_lo[j] < all_hi[j] => Some(j),
                 _ => None,
             };
-            atom.whole = atom.only.filter(|&j| whole[j]);
+            atom.whole = atom.only.filter(|&j| j < n && whole[j]);
+            atom.parts = read
+                .into_iter()
+                .filter(|&j| j >= n)
+                .map(|j| j - n)
+                .collect();
         }
+        drop(rules);
         Ok(Some(ConvexModel {
             n_vars: n,
             lo,
@@ -657,8 +893,24 @@ impl ConvexModel {
         self.atoms.len()
     }
 
+    /// `x` with the columns that atom `k` reads, at the values of those atoms where `x` ends
+    /// with the variables. `None` where one is undefined.
+    fn point<'x>(&self, k: usize, x: &'x [f64], w: &mut Scratch) -> Option<Cow<'x, [f64]>> {
+        let parts = &self.atoms[k].parts;
+        if parts.is_empty() || x.len() == self.lo.len() {
+            return Some(Cow::Borrowed(x));
+        }
+        let mut all = x[..self.n_vars].to_vec();
+        all.resize(self.lo.len(), 0.0);
+        for &i in parts {
+            all[self.n_vars + i] = self.value(i, &x[..self.n_vars], w)?;
+        }
+        Some(Cow::Owned(all))
+    }
+
     /// Enclosures of atom `k` and all it reads at `x`; `None` where it is undefined.
     fn forward(&self, k: usize, x: &[f64], w: &mut Scratch) -> Option<Iv> {
+        let x = &*self.point(k, x, w)?;
         w.val.resize(self.nodes.len(), (0.0, 0.0));
         w.adj.resize(self.nodes.len(), (0.0, 0.0));
         for &id in &self.atoms[k].order {
@@ -721,7 +973,7 @@ impl ConvexModel {
             return Vec::new();
         };
         let (lo, hi) = (self.lo[j], self.hi[j]);
-        let mut x = vec![0.0; self.n_vars];
+        let mut x = vec![0.0; self.lo.len()];
         let mut out = Vec::new();
         for i in 0..points {
             x[j] = lo + (hi - lo) * (i as f64 + 0.5) / points as f64;
@@ -755,6 +1007,7 @@ impl ConvexModel {
     /// function has no finite slope or the cut could not be proven valid.
     fn tangent(&self, k: usize, x: &[f64], w: &mut Scratch) -> Option<Tangent> {
         let atom = &self.atoms[k];
+        let x = &*self.point(k, x, w)?;
         let value = iv_add(self.forward(k, x, w)?, (-atom.slack, 0.0));
         for &id in &atom.order {
             w.adj[id] = (0.0, 0.0);
@@ -788,6 +1041,55 @@ impl ConvexModel {
             }
         }
         self.rounded(value, slopes, |j| x[j])
+    }
+
+    /// The sum of `terms` over the columns from below, each atom at its tangent at `x`. The
+    /// weights of the atoms are positive. `None` where one has no tangent.
+    fn joint(&self, terms: &[(usize, f64)], x: &[f64], w: &mut Scratch) -> Option<Tangent> {
+        let mut constant = (0.0, 0.0);
+        let mut slopes: BTreeMap<usize, Iv> = BTreeMap::new();
+        for &(j, c) in terms {
+            let mut add = |j: usize, v: f64| {
+                let at = slopes.entry(j).or_insert((0.0, 0.0));
+                *at = iv_add(*at, iv_mul((c, c), (v, v)));
+            };
+            let Some(k) = j.checked_sub(self.n_vars) else {
+                add(j, 1.0);
+                continue;
+            };
+            let cut = self.tangent(k, x, w)?;
+            constant = iv_add(constant, iv_mul((c, c), (cut.constant, cut.constant)));
+            cut.slopes.iter().for_each(|&(j, v)| add(j, v));
+        }
+        self.rounded(constant, slopes.into_iter().collect(), |_| 0.0)
+    }
+
+    /// Row `i` with its atoms at their tangents at `x`: how far `x` misses it, relative to the
+    /// row's size, and `terms <= rhs`. `None` for a linear row and where an atom has no
+    /// tangent.
+    pub(super) fn row_cut(
+        &self,
+        i: usize,
+        x: &[f64],
+        w: &mut Scratch,
+    ) -> Option<(f64, Vec<(usize, f64)>, f64)> {
+        let row = &self.rows[i];
+        if row.terms.iter().all(|t| t.0 < self.n_vars) {
+            return None;
+        }
+        let made = self.joint(&row.terms, x, w)?;
+        let rhs = -sub_down(made.constant, row.rhs);
+        let parts = || made.slopes.iter().map(|&(j, c)| c * x[j]);
+        let size = parts().fold(rhs.abs().max(1e-3), |s: f64, v| s.max(v.abs()));
+        let short = (parts().sum::<f64>() - rhs) / size;
+        Some((short, made.slopes, rhs))
+    }
+
+    /// `sign * objective >= slopes x + constant` from the tangents at `x`.
+    pub(super) fn goal_cut(&self, x: &[f64], w: &mut Scratch) -> Option<Tangent> {
+        let mut made = self.joint(&self.cost, x, w)?;
+        made.constant = add_down(made.constant, self.offset);
+        Some(made)
     }
 
     /// The cut `t >= value + slopes (x - at)` in doubles, lowered by what the widths of
@@ -852,6 +1154,8 @@ fn lift(
     let mut out = Vec::with_capacity(terms.len());
     let mut nonlinear = Vec::new();
     let mut proven = true;
+    // Whether every term that is not proven is a product of two affine forms.
+    let mut products = true;
     for &(c, ch) in terms {
         let c = sign * c;
         if let Node::Var(j) = nodes[ch] {
@@ -859,56 +1163,388 @@ fn lift(
         } else {
             let vex = rules.curv(ch, None).scaled(c).vex();
             if !vex && rules.quadratic(ch).is_none() {
-                return None;
+                if !rules.more {
+                    return None;
+                }
+                products = false;
             }
             proven &= vex;
             nonlinear.push((c, ch));
         }
     }
     if !proven {
-        // The products of affine forms are one atom, if they are convex together.
-        let mut q = Quadratic::default();
-        let mut quad = Vec::new();
-        let mut rest = Vec::new();
-        for (c, ch) in nonlinear {
-            match rules.quadratic(ch) {
-                Some(factors) => {
-                    if q.count + factors[0].len() * factors[1].len() > MAX_PRODUCTS {
-                        return None;
-                    }
-                    q.add(c, &factors);
-                    quad.push((c, ch));
-                }
-                None => rest.push((c, ch)),
-            }
-        }
-        // A tangent at `y` misses at most `shift |x - y|^2`.
-        let shift = q.shift()?;
-        let slack = if shift == 0.0 {
-            0.0
-        } else {
-            let read: std::collections::BTreeSet<usize> =
-                q.entries.keys().flat_map(|&(i, j)| [i, j]).collect();
-            let square = |i: usize| rules.width[i].powi(2);
-            1.01 * shift * read.into_iter().map(square).sum::<f64>()
+        let joint = products.then(|| square_part(rules, &nonlinear)).flatten();
+        let (groups, rest) = match joint {
+            Some((slack, own, rest)) => (vec![(slack, own)], rest),
+            None if rules.more => by_hessian(rules, nonlinear)?,
+            None => return None,
         };
-        if slack.is_nan() || slack > MAX_SLACK {
-            return None;
+        for (slack, terms) in groups {
+            out.push((n + atoms.list.len(), 1.0));
+            atoms.list.push(Atom {
+                slack,
+                terms,
+                order: Vec::new(),
+                only: None,
+                whole: None,
+                parts: Vec::new(),
+            });
         }
-        out.push((n + atoms.list.len(), 1.0));
-        atoms.list.push(Atom {
-            slack,
-            terms: quad,
-            order: Vec::new(),
-            only: None,
-            whole: None,
-        });
         nonlinear = rest;
     }
     for (c, ch) in nonlinear {
         out.push((n + atoms.single(ch, c > 0.0), c.abs()));
     }
     Some((out, sign * cst))
+}
+
+type Terms = Vec<(f64, NodeId)>;
+
+/// The products of affine forms among `terms` as one convex function, if they are convex
+/// together: how far a tangent may exceed it, its terms, and the others.
+fn square_part(rules: &Rules, terms: &Terms) -> Option<(f64, Terms, Terms)> {
+    let mut q = Quadratic::default();
+    let (mut quad, mut rest) = (Vec::new(), Vec::new());
+    for &(c, ch) in terms {
+        match rules.quadratic(ch) {
+            Some(factors) => {
+                if q.count + factors[0].len() * factors[1].len() > MAX_PRODUCTS {
+                    return None;
+                }
+                q.add(c, &factors);
+                quad.push((c, ch));
+            }
+            None => rest.push((c, ch)),
+        }
+    }
+    // A tangent at `y` misses at most `shift |x - y|^2`.
+    let shift = q.shift()?;
+    let slack = if shift == 0.0 {
+        0.0
+    } else {
+        let read: std::collections::BTreeSet<usize> =
+            q.entries.keys().flat_map(|&(i, j)| [i, j]).collect();
+        let square = |i: usize| rules.width[i].powi(2);
+        1.01 * shift * read.into_iter().map(square).sum::<f64>()
+    };
+    // Also refuses NaN.
+    (slack <= MAX_SLACK).then_some((slack, quad, rest))
+}
+
+/// The terms not proven convex in groups that share no variable, each proven convex by its
+/// Hessian, if need be with the proven terms in the same variables; and the other terms.
+fn by_hessian(rules: &mut Rules, terms: Terms) -> Option<(Vec<(f64, Terms)>, Terms)> {
+    let (mut open, mut fine): (Terms, Terms) = (Vec::new(), Vec::new());
+    for (c, ch) in terms {
+        if rules.curv(ch, None).scaled(c).vex() {
+            fine.push((c, ch));
+        } else {
+            open.push((c, ch));
+        }
+    }
+    let nodes = rules.nodes;
+    let variables = |ch: NodeId| -> std::collections::BTreeSet<usize> {
+        (reads(nodes, &[(1.0, ch)]).into_iter())
+            .filter_map(|id| match nodes[id] {
+                Node::Var(j) => Some(j),
+                _ => None,
+            })
+            .collect()
+    };
+    let mut groups: Vec<(std::collections::BTreeSet<usize>, Terms)> = Vec::new();
+    for (c, ch) in open {
+        let (mut vars, mut own) = (variables(ch), vec![(c, ch)]);
+        if vars.len() > crate::bnb::curvature::MAX_SUPPORT {
+            return None;
+        }
+        let (touching, apart) = (groups.into_iter()).partition(|g| !g.0.is_disjoint(&vars));
+        groups = apart;
+        let touching: Vec<(std::collections::BTreeSet<usize>, Terms)> = touching;
+        for (v, t) in touching {
+            vars.extend(v);
+            own.extend(t);
+        }
+        groups.push((vars, own));
+    }
+    let proven = |terms: &Terms| {
+        let few = Few::new(nodes, terms, reads(nodes, terms), |j| rules.bounds[j]);
+        few.is_some_and(|f| f.proven(0.0, rules.deadline))
+    };
+    let mut out = Vec::new();
+    for (vars, mut own) in groups {
+        if !proven(&own) {
+            let (near, far): (Terms, Terms) =
+                (fine.into_iter()).partition(|&(_, ch)| variables(ch).is_subset(&vars));
+            if near.is_empty() {
+                return None;
+            }
+            fine = far;
+            own.extend(near);
+            if !proven(&own) {
+                return None;
+            }
+        }
+        out.push((0.0, own));
+    }
+    Some((out, fine))
+}
+
+/// What replaces a row: the nodes to add, the last one the new body, its curvature, its sign
+/// in the row, and the row's right-hand side.
+struct Wrapped {
+    added: Vec<Node>,
+    curv: Curv,
+    sign: f64,
+    rhs: f64,
+}
+
+/// A row of the same points as `side * body <= rhs`, which is not proven convex, that is. Its
+/// side is rounded so that no point is lost.
+///
+/// - What [`undone`] writes.
+/// - `p(x) >= r > 0` with a `p` whose logarithm is concave, as `log p >= log r`.
+/// - `f / g <= r` with `g > 0`, as `f - r g <= 0` (Dinkelbach 1967).
+/// - `f <= r` as `exp(w (f - r)) <= 1`, where the Hessian proves the left side convex.
+///
+/// After section 5 of Khajavirad, Michalek and Sahinidis (2012) and this repository's
+/// `g_products_ratios.py` and `g_transform.py`, which cut an auxiliary column with these.
+fn wrapped(rules: &mut Rules, body: NodeId, side: f64, rhs: f64) -> Option<Wrapped> {
+    if let Some(w) = undone(rules, body, side, rhs) {
+        return Some(w);
+    }
+    let nodes = rules.nodes;
+    let (terms, right) = sides(nodes, body, side, rhs)?;
+    if let Some((c, p, r)) = alone(&terms, right) {
+        if c < 0.0 && r.1 < 0.0 && rules.log_curved(p, false) {
+            return Some(Wrapped {
+                added: vec![Node::Call(Func::Log, p)],
+                curv: Concave,
+                sign: -1.0,
+                rhs: -iv_log((-r.1, -r.1)).0,
+            });
+        }
+        let factors = match &nodes[p] {
+            Node::Prod(factors) => &factors[..],
+            _ => &[],
+        };
+        let r = r.1;
+        for (i, &(g, e)) in factors.iter().enumerate() {
+            if e != -1.0 || rules.range[g].0 <= 0.0 || r == 0.0 {
+                continue;
+            }
+            let mut rest = factors.to_vec();
+            rest.remove(i);
+            let (first, on, k) = match rest[..] {
+                [(f, 1.0)] => (None, f, rules.curv(f, None)),
+                [(f, q)] => (Some(Node::Pow(f, q)), nodes.len(), rules.pow(f, q, None)),
+                _ => {
+                    let k = rules.prod(&rest, None);
+                    (Some(Node::Prod(rest)), nodes.len(), k)
+                }
+            };
+            let k = k.scaled(c).plus(rules.curv(g, None).scaled(-r));
+            if on != g && k.vex() {
+                let mut added: Vec<Node> = first.into_iter().collect();
+                added.push(Node::Sum(vec![(c.signum(), on), (-r, g)], 0.0));
+                return Some(Wrapped {
+                    added,
+                    curv: Convex,
+                    sign: 1.0,
+                    rhs: 0.0,
+                });
+            }
+        }
+    }
+    let few = Few::new(nodes, &terms, reads(nodes, &terms), |j| rules.bounds[j])?;
+    // A power of 2: `w c` is exact.
+    let w = few.weight(rules.deadline)?;
+    let scaled = terms.iter().map(|&(c, ch)| (w * c, ch)).collect();
+    let sum = Node::Sum(scaled, -w * right.1);
+    Some(Wrapped {
+        added: vec![sum, Node::Call(Func::Exp, nodes.len())],
+        curv: Convex,
+        sign: 1.0,
+        rhs: 1.0,
+    })
+}
+
+/// `side * body <= rhs` as `sum terms <= right`, `right` a range for the rounding.
+fn sides(nodes: &[Node], body: NodeId, side: f64, rhs: f64) -> Option<(Terms, Iv)> {
+    let (terms, cst) = match &nodes[body] {
+        Node::Sum(terms, c) => (terms.iter().map(|&(a, ch)| (side * a, ch)).collect(), *c),
+        _ => (vec![(side, body)], 0.0),
+    };
+    let right = iv_add((rhs, rhs), (-side * cst, -side * cst));
+    (right.0.is_finite() && right.1.is_finite()).then_some((terms, right))
+}
+
+/// `c p <= right` as `sign(c) p <= r`: `c`, `p` and `r`.
+fn alone(terms: &Terms, right: Iv) -> Option<(f64, NodeId, Iv)> {
+    let [(c, p)] = terms[..] else { return None };
+    let by = widen_exact0((1.0 / c.abs(), 1.0 / c.abs()));
+    Some((c, p, iv_mul(right, by)))
+}
+
+/// `g(b) <= r` with a rising `g` as `b <= g^-1(r)`, the same from below, and `prod b_i^p_i >= r`
+/// as `sum p_i log b_i >= log r`, where that is convex. A function of a sum is so a sum again.
+fn undone(rules: &mut Rules, body: NodeId, side: f64, rhs: f64) -> Option<Wrapped> {
+    let nodes = rules.nodes;
+    let (terms, right) = sides(nodes, body, side, rhs)?;
+    let (c, p, r) = alone(&terms, right)?;
+    let sign = c.signum();
+    // `g(b) <= v` or `g(b) >= v`
+    let v = if sign > 0.0 { r } else { (-r.1, -r.0) };
+    let side_of = |at: Iv| {
+        // `1 / e` rounds, which the power passes on.
+        let room = 1e-14 * (1.0 + at.0.abs().max(at.1.abs()));
+        if sign > 0.0 {
+            at.1 + room
+        } else {
+            room - at.0
+        }
+    };
+    let (b, at) = match &nodes[p] {
+        Node::Pow(b, e) if *e > 0.0 && rules.range[*b].0 >= 0.0 && v.0 > 0.0 => {
+            (*b, iv_power(v, 1.0 / e))
+        }
+        Node::Call(Func::Sqrt, b) if v.0 > 0.0 => (*b, iv_power(v, 2.0)),
+        Node::Call(Func::Exp, b) if v.0 > 0.0 => (*b, iv_log(v)),
+        Node::Call(Func::Log, b) => (*b, iv_call(Func::Exp, v)),
+        Node::Prod(factors) if sign < 0.0 && v.0 > 0.0 => {
+            let fit = |r: &mut Rules, &(b, e): &(NodeId, f64)| {
+                e > 0.0 && r.range[b].0 >= 0.0 && r.curv(b, None).cave()
+            };
+            if !factors.iter().all(|f| fit(rules, f)) {
+                return None;
+            }
+            let logs = factors.iter().map(|f| Node::Call(Func::Log, f.0));
+            let mut added: Vec<Node> = logs.collect();
+            let sum = (factors.iter().enumerate()).map(|(i, f)| (f.1, nodes.len() + i));
+            added.push(Node::Sum(sum.collect(), 0.0));
+            return Some(Wrapped {
+                added,
+                curv: Concave,
+                sign,
+                rhs: side_of(iv_log(v)),
+            });
+        }
+        _ => return None,
+    };
+    let curv = rules.curv(b, None);
+    let rhs = side_of(at);
+    // A linear row would leave a model without a term that is one nowhere.
+    let fit = curv != Affine && curv.scaled(sign).vex() && rhs.is_finite();
+    // A copy, so that the row is a sum and not one term.
+    fit.then(|| Wrapped {
+        added: vec![nodes[b].clone()],
+        curv,
+        sign,
+        rhs,
+    })
+}
+
+/// Write each atom `g(sum h_i)`, `g` convex and rising and the `h_i` convex, as `g(sum t_i)` with
+/// atoms `t_i >= h_i`, and `prod b_i ^ -p_i` as the `exp` of a sum of `-p_i log b_i`.
+///
+/// A tangent of the whole is one cut in many variables and says little away from its point,
+/// one of each part holds for every value of the others: with 20 variables the first take
+/// thousands of nodes where the second take tens (Tawarmalani and Sahinidis 2005; Hijazi,
+/// Bonami and Ouorou 2014; it is how `cvxnonsep_psig20r` is made of `cvxnonsep_psig20`).
+/// The columns are the atoms', behind the `n` variables. `ends` are those of all of them.
+fn split(nodes: &mut Vec<Node>, atoms: &mut Atoms, lo: &[f64], hi: &[f64]) -> Vec<Iv> {
+    let n = lo.len();
+    let old = nodes.clone();
+    let mut rules = Rules::new(&old, lo, hi);
+    let mut log_of: HashMap<NodeId, NodeId> = HashMap::new();
+    let mut outer: Vec<(usize, Option<f64>, Terms, f64)> = Vec::new();
+    for k in 0..atoms.list.len() {
+        let [(c, id)] = atoms.list[k].terms[..] else {
+            continue;
+        };
+        if c != 1.0 {
+            continue;
+        }
+        let (power, sum, cst) = match &old[id] {
+            Node::Prod(factors) => {
+                let fit = |r: &mut Rules, &(b, e): &(NodeId, f64)| {
+                    e < 0.0 && r.range[b].0 > 0.0 && r.curv(b, None).cave()
+                };
+                if !factors.iter().all(|f| fit(&mut rules, f)) {
+                    continue;
+                }
+                let mut sum = Vec::new();
+                for &(b, e) in factors {
+                    let log = *log_of.entry(b).or_insert_with(|| {
+                        nodes.push(Node::Call(Func::Log, b));
+                        nodes.len() - 1
+                    });
+                    sum.push((e, log));
+                }
+                (None, sum, 0.0)
+            }
+            Node::Pow(b, _) | Node::Call(Func::Exp, b) => {
+                let power = match &old[id] {
+                    Node::Pow(_, p) if *p > 1.0 && rules.range[*b].0 >= 0.0 => Some(*p),
+                    Node::Pow(..) => continue,
+                    _ => None,
+                };
+                let Node::Sum(terms, cst) = &old[*b] else {
+                    continue;
+                };
+                let line = |t: &&(f64, NodeId)| matches!(old[t.1], Node::Var(_));
+                let curved = terms.iter().filter(|t| !line(t)).count();
+                let vex = |t: &(f64, NodeId)| rules.curv(t.1, None).scaled(t.0).vex();
+                if terms.len() < 2 || curved == 0 || !terms.iter().all(vex) {
+                    continue;
+                }
+                (power, terms.clone(), *cst)
+            }
+            _ => continue,
+        };
+        outer.push((k, power, sum, cst));
+    }
+    // The parts are atoms of their own, shared like any others.
+    let mut made = Vec::new();
+    for (k, power, sum, cst) in outer {
+        let mut own = Vec::with_capacity(sum.len());
+        for (c, ch) in sum {
+            if matches!(nodes[ch], Node::Var(_)) {
+                own.push((c, ch));
+                continue;
+            }
+            let t = n + atoms.single(ch, c > 0.0);
+            nodes.push(Node::Var(t));
+            own.push((c.abs(), nodes.len() - 1));
+        }
+        nodes.push(Node::Sum(own, cst));
+        let inner = nodes.len() - 1;
+        nodes.push(match power {
+            Some(p) => Node::Pow(inner, p),
+            None => Node::Call(Func::Exp, inner),
+        });
+        made.push((k, nodes.len() - 1));
+    }
+    // Ranges of the atoms that stay, then of those that read them.
+    let whole = |atom: &Atom, range: &[Iv]| {
+        (atom.terms.iter()).fold((0.0, 0.0), |s, &(c, ch)| {
+            iv_add(s, iv_mul((c, c), range[ch]))
+        })
+    };
+    let everything = (f64::NEG_INFINITY, f64::INFINITY);
+    let mut ends: Vec<Iv> = lo.iter().copied().zip(hi.iter().copied()).collect();
+    ends.resize(n + atoms.list.len(), everything);
+    for (k, id) in made {
+        atoms.list[k].terms = vec![(1.0, id)];
+    }
+    // Two passes: the second sees the parts' ranges.
+    for _ in 0..2 {
+        let (lo, hi): (Vec<f64>, Vec<f64>) = ends.iter().copied().unzip();
+        let range = Rules::new(nodes, &lo, &hi).range;
+        for (k, atom) in atoms.list.iter().enumerate() {
+            ends[n + k] = whole(atom, &range);
+        }
+    }
+    ends
 }
 
 /// `scale * terms` when every child is a variable.
@@ -957,6 +1593,8 @@ fn call_slope(f: Func, b: Iv, v: Iv) -> Option<Iv> {
     let over = |c: f64| iv_mul(iv_power(b, -1.0), widen_exact0((1.0 / c, 1.0 / c)));
     Some(match f {
         Func::Exp => v,
+        Func::Sin => iv_call(Func::Cos, b),
+        Func::Cos => iv_mul((-1.0, -1.0), iv_call(Func::Sin, b)),
         Func::Expm1 => iv_call(Func::Exp, b),
         Func::Log => iv_power(b, -1.0),
         Func::Log2 => over(std::f64::consts::LN_2),
@@ -973,7 +1611,7 @@ fn call_slope(f: Func, b: Iv, v: Iv) -> Option<Iv> {
         Func::Abs => one,
         Func::Entropy => iv_add(iv_log(b), one),
         Func::Elementary(e) => return e.slope(b.0, b.1),
-        Func::Sin | Func::Cos | Func::Custom(_) => return None, // never proven convex
+        Func::Custom(_) => return None, // never proven convex
     })
 }
 
@@ -1071,6 +1709,12 @@ mod tests {
             }
         }
     }
+
+    const MORE: Proof = Proof {
+        more: true,
+        split: false,
+        rows: false,
+    };
 
     /// The first variable changes sign, the others are positive.
     const LO: [f64; 3] = [-2.0, 0.5, 0.25];
@@ -1219,7 +1863,8 @@ mod tests {
             ("hull with the wrong scale", y() * (x() / z()).pow(2.0), Le),
             ("curved equality", x() * x(), ConstraintSense::Eq),
         ];
-        let prove = |f: &F, s| ConvexModel::prove(&f.model(s), &LO, &HI, None).unwrap();
+        let prove =
+            |f: &F, s| ConvexModel::prove(&f.model(s), &LO, &HI, Proof::default(), None).unwrap();
         for (name, f, sense) in &proven {
             let m = prove(f, *sense).unwrap_or_else(|| panic!("{name} is convex"));
             assert!(check_atoms(name, &m, 200) >= 300, "{name}: too few checks");
@@ -1227,6 +1872,229 @@ mod tests {
         for (name, f, sense) in &open {
             assert!(prove(f, *sense).is_none(), "{name} must not be proven");
         }
+    }
+
+    /// What only `Proof::More` takes, with near misses it must refuse: Hessians, means,
+    /// logarithms that are convex or concave, and rows that are convex as sets.
+    #[test]
+    fn hessians_and_sets_hold() {
+        use ConstraintSense::{Ge, Le};
+        let (x, y, z) = (|| X(0), || X(1), || X(2));
+        let hessian: Vec<(&str, F, ConstraintSense)> = vec![
+            ("square and sine", x().pow(2.0) + call(Sin, x()), Le),
+            (
+                "product beside enough",
+                x() * y() + y().pow(4.0) + C(0.4) * x().pow(2.0),
+                Le,
+            ),
+            (
+                "cosine before its turn",
+                call(MathFunc::Cos, C(0.35) * y()),
+                Ge,
+            ),
+            (
+                "log of a ratio",
+                call(Log, (C(0.1) + y() * z()) / (C(9.0) - z())) - z().pow(2.0),
+                Ge,
+            ),
+            (
+                "two groups",
+                x().pow(4.0) + x().pow(2.0) + call(Sin, x()) + y().pow(3.0) - y().pow(2.0)
+                    + C(0.8) * y().pow(2.0),
+                Le,
+            ),
+        ];
+        let rules: Vec<(&str, F, ConstraintSense)> = vec![
+            (
+                "mean of a negative order",
+                (y().pow(-2.0) + C(3.0) * z().pow(-2.0)).pow(-0.5),
+                Ge,
+            ),
+            (
+                "mean below 1",
+                (call(Sqrt, y()) + call(Sqrt, z()) + C(1.0)).pow(2.0),
+                Ge,
+            ),
+            (
+                "norm of a high order",
+                (x().pow(4.0) + y().pow(4.0)).pow(0.25),
+                Le,
+            ),
+            (
+                "power of a mean of products",
+                (y().pow(-0.5) * z().pow(-0.5) + y().pow(-1.0)).pow(-1.0),
+                Ge,
+            ),
+            (
+                "log of reciprocals",
+                call(Log, y().pow(-1.0) + z().pow(-1.0)),
+                Le,
+            ),
+            (
+                "exp over a concave",
+                call(Exp, x() - z()) / call(Sqrt, y() + z()),
+                Le,
+            ),
+            (
+                "product of sums of exp",
+                (call(Exp, x()) + C(1.0)) * (call(Exp, C(0.0) - x()) + z().pow(-1.0)),
+                Le,
+            ),
+        ];
+        // `body <= side` or `>=`, with the side in the body where the rule needs it there.
+        let sets: Vec<(&str, F, ConstraintSense)> = vec![
+            ("product from below", y() * z() - C(1.5), Ge),
+            ("product of three", y() * z() * (x() + C(3.0)) - C(4.0), Ge),
+            (
+                "ratio from above",
+                (x().pow(2.0) + y().pow(4.0)) / (y() + z()) - C(3.0),
+                Le,
+            ),
+            (
+                "ratio with a curved denominator",
+                (x().pow(2.0) + C(1.0)) / call(Sqrt, y()) - C(2.0),
+                Le,
+            ),
+            (
+                "ratio from below",
+                call(Sqrt, y()) / (z() + C(0.5)) - C(0.9),
+                Ge,
+            ),
+            (
+                "small power of a sum of squares",
+                (x().pow(2.0) + y().pow(2.0) + C(1.0)).pow(0.3) - C(1.5),
+                Le,
+            ),
+            (
+                "exp of a concave",
+                call(Exp, C(0.0) - (y() - z()).pow(2.0)) - C(0.7),
+                Ge,
+            ),
+        ];
+        let open: Vec<(&str, F, ConstraintSense)> = vec![
+            ("square less a square", x().pow(2.0) - y().pow(2.0), Le),
+            (
+                "square and a steep sine",
+                x().pow(2.0) + C(3.0) * call(Sin, C(2.0) * x()),
+                Le,
+            ),
+            (
+                "product beside too little",
+                x() * y() + y().pow(4.0) + C(0.1) * x().pow(2.0) - z(),
+                Le,
+            ),
+            (
+                "cosine past its turn",
+                call(MathFunc::Cos, C(2.0) * y()),
+                Ge,
+            ),
+            (
+                "mean of the wrong side",
+                (y().pow(-2.0) + z().pow(-2.0)).pow(-0.5),
+                Le,
+            ),
+            (
+                "mean to a high power",
+                (y().pow(-2.0) + z().pow(-2.0)).pow(-1.0) - x(),
+                Ge,
+            ),
+            (
+                "orders that differ",
+                (y().pow(-2.0) + z().pow(-4.0)).pow(-0.5) - x(),
+                Ge,
+            ),
+            (
+                "order below 1 as a norm",
+                (y().pow(0.5) + z().pow(0.5)).pow(2.0),
+                Le,
+            ),
+            (
+                "exp over a convex",
+                call(Exp, x()) / (z() + C(1.0)).pow(2.0) - y() / z(),
+                Le,
+            ),
+            ("product from above", y() * z() - C(1.5), Le),
+            (
+                "ratio of convex functions",
+                x().pow(2.0) / z().pow(2.0) - C(1.0),
+                Ge,
+            ),
+            ("a side below 0", x() * y() + C(1.0), Ge),
+            ("a kink", F::Abs(Box::new(x())) - x().pow(2.0), Le),
+            ("waves", call(Sin, C(2.0) * x()) - C(0.2) * y(), Le),
+        ];
+        let prove = |f: &F, s, how| ConvexModel::prove(&f.model(s), &LO, &HI, how, None).unwrap();
+        let (mut inside, mut outside) = (0, 0);
+        for (kind, list) in [&hessian, &rules, &sets].into_iter().enumerate() {
+            for (name, f, sense) in list {
+                assert!(
+                    prove(f, *sense, Proof::default()).is_none(),
+                    "{name} was known"
+                );
+                let m = prove(f, *sense, MORE).unwrap_or_else(|| panic!("{name} is convex"));
+                assert!(check_atoms(name, &m, 300) >= 300, "{name}: too few checks");
+                // The row holds at the same points as the one that was given.
+                let given = f.model(*sense);
+                let mut rng = Sampler(3);
+                for _ in 0..2000 {
+                    let p = rng.point(&LO, &HI);
+                    let own = given.evaluate_expr(given.constraints[0].body, &p);
+                    let own = if *sense == Le { own } else { -own };
+                    let row = &m.rows[0];
+                    let at = |j: usize| match j.checked_sub(m.n_vars) {
+                        Some(k) => m.value(k, &p, &mut Scratch::default()).unwrap(),
+                        None => p[j],
+                    };
+                    let left: f64 = row.terms.iter().map(|&(j, c)| c * at(j)).sum();
+                    if own <= -1e-6 {
+                        assert!(left <= row.rhs + 1e-12, "{name}: {p:?} is lost");
+                        inside += 1;
+                    } else if own >= 1e-6 {
+                        assert!(left >= row.rhs - 1e-12, "{name}: {p:?} is let in");
+                        outside += usize::from(kind == 2);
+                    }
+                }
+            }
+        }
+        assert!(inside > 5000 && outside > 1500, "{inside} {outside}");
+        for (name, f, sense) in &open {
+            assert!(
+                prove(f, *sense, MORE).is_none(),
+                "{name} must not be proven"
+            );
+        }
+    }
+
+    /// Random sums of terms in two variables: whatever is proven passes the comparisons at
+    /// random points.
+    #[test]
+    fn a_proven_random_function_is_convex() {
+        let mut rng = Sampler(19);
+        let (mut proven, mut refused, mut checks) = (0, 0, 0);
+        for _ in 0..160 {
+            let c: Vec<f64> = (rng.point(&[-1.0; 6], &[1.0; 6]).iter())
+                .map(|c| (c * 8.0).round() / 4.0)
+                .collect();
+            let f = C(c[0]) * X(0).pow(2.0)
+                + C(c[1]) * X(0) * X(1)
+                + C(c[2] + 1.0) * X(1).pow(2.0)
+                + C(c[3]) * call(Sin, X(0))
+                + C(c[4]) * call(Log, X(1))
+                + C(c[5]) * X(0).pow(4.0)
+                - C(1.0);
+            let m = f.model(ConstraintSense::Le);
+            match ConvexModel::prove(&m, &LO, &HI, MORE, None).unwrap() {
+                Some(own) => {
+                    checks += check_atoms("random", &own, 60);
+                    proven += 1;
+                }
+                None => refused += 1,
+            }
+        }
+        assert!(
+            proven >= 15 && refused >= 40 && checks > 800,
+            "{proven} {refused} {checks}"
+        );
     }
 
     /// The same on real models. The box of each is its declared one.
@@ -1251,7 +2119,7 @@ mod tests {
                 m.variables.iter().flat_map(|v| f(v).clone()).collect()
             };
             let (lo, hi) = (ends(|v| &v.lb), ends(|v| &v.ub));
-            let c = ConvexModel::prove(&m, &lo, &hi, None).unwrap();
+            let c = ConvexModel::prove(&m, &lo, &hi, Proof::default(), None).unwrap();
             let c = c.unwrap_or_else(|| panic!("{name} is convex"));
             assert!(check_atoms(name, &c, 50) > 0, "{name}");
         }
@@ -1259,7 +2127,9 @@ mod tests {
             let m = parse_nl_file(&format!("{dir}/{name}.nl")).unwrap();
             let (lo, hi) = (vec![0.0; m.n_vars], vec![5.0; m.n_vars]);
             assert!(
-                ConvexModel::prove(&m, &lo, &hi, None).unwrap().is_none(),
+                ConvexModel::prove(&m, &lo, &hi, Proof::default(), None)
+                    .unwrap()
+                    .is_none(),
                 "{name}"
             );
         }
@@ -1273,7 +2143,9 @@ mod tests {
         ))
         .unwrap();
         let (lo, hi) = (vec![0.0; m.n_vars], vec![3.0; m.n_vars]);
-        let c = ConvexModel::prove(&m, &lo, &hi, None).unwrap().unwrap();
+        let c = ConvexModel::prove(&m, &lo, &hi, Proof::default(), None)
+            .unwrap()
+            .unwrap();
         let mut w = Scratch::default();
         let mut checked = 0;
         for k in 0..c.n_atoms() {

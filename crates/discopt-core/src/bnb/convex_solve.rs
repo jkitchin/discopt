@@ -10,7 +10,7 @@
 //! Every tangent holds on the whole box, so the MILP's bound is a bound for the model
 //! whatever the NLP solver returns, and every point is judged by [`PointCheck`].
 
-use crate::bnb::convex_model::{ConvexModel, LinearRow, Scratch, Tangent};
+use crate::bnb::convex_model::{ConvexModel, LinearRow, Proof, Scratch, Tangent};
 use crate::bnb::hull_cuts::{HullRow, Hulls};
 use crate::bnb::milp_driver::{
     solve_milp_node_hooked, MilpDebugControl, MilpDebugHook, MilpDebugState, MilpLazyHook,
@@ -19,8 +19,8 @@ use crate::bnb::milp_driver::{
 use crate::bnb::point_check::PointCheck;
 use crate::bnb::spatial_build::{BuildRefusal, RefusalKind};
 use crate::bnb::spatial_solve::{
-    box_centre, check_nesting, root_box, LocalSearch, LocalSolver, Monitor, Points, Solution,
-    SolveMethod, SolveOptions, SolveStatus,
+    box_centre, check_nesting, root_box, Extra, LocalSearch, LocalSolver, Monitor, Points,
+    Solution, SolveMethod, SolveOptions, SolveStatus,
 };
 use crate::expr::ModelRepr;
 use crate::lp::gomory::GomoryCut;
@@ -71,9 +71,14 @@ const NLP_MAX: Duration = Duration::from_secs(10);
 /// where it has one.
 const INWARD: [f64; 5] = [1e-6, 1e-4, 1e-2, 0.1, 0.5];
 
-/// Whether [`solve_convex`] takes `model`.
+/// Whether [`solve_convex`] takes `model`, without and with the methods of `extra`.
 pub fn is_convex(model: &ModelRepr, deadline: Option<Instant>) -> bool {
-    matches!(prove_convex(model, deadline), Ok(Some(_)))
+    is_convex_with(model, Extra::default(), deadline)
+}
+
+/// See [`is_convex`].
+pub fn is_convex_with(model: &ModelRepr, extra: Extra, deadline: Option<Instant>) -> bool {
+    matches!(prove_convex_with(model, extra, deadline), Ok(Some(_)))
 }
 
 /// Whether bound propagation alone proves that `model` has no point.
@@ -91,7 +96,7 @@ pub fn solve_convex<'a>(
     local: Option<&'a mut (dyn LocalSolver + Send + 'a)>,
 ) -> Result<Option<Solution>, BuildRefusal> {
     let deadline = opts.time_limit.map(|t| Instant::now() + t);
-    match prove_convex(model, deadline)? {
+    match prove_convex_with(model, opts.extra, deadline)? {
         Some(proven) => proven.solve(opts, local, deadline).map(Some),
         None => Ok(None),
     }
@@ -111,11 +116,25 @@ pub fn prove_convex(
     model: &ModelRepr,
     deadline: Option<Instant>,
 ) -> Result<Option<ProvenConvex<'_>>, BuildRefusal> {
+    prove_convex_with(model, Extra::default(), deadline)
+}
+
+/// [`prove_convex`] with the methods of `extra`.
+pub fn prove_convex_with(
+    model: &ModelRepr,
+    extra: Extra,
+    deadline: Option<Instant>,
+) -> Result<Option<ProvenConvex<'_>>, BuildRefusal> {
     check_nesting(model)?;
     let Some((lo, hi)) = root_box(model, deadline) else {
         return Ok(None);
     };
-    let convex = ConvexModel::prove(model, &lo, &hi, deadline)?;
+    let how = Proof {
+        more: extra.curvature,
+        split: extra.split,
+        rows: false,
+    };
+    let convex = ConvexModel::prove(model, &lo, &hi, how, deadline)?;
     Ok(convex.map(|convex| ProvenConvex {
         model,
         lo,
@@ -124,10 +143,33 @@ pub fn prove_convex(
     }))
 }
 
+/// `sum coefficient * variable <= rhs`
+pub type TangentRow = (Vec<(usize, f64)>, f64);
+
 impl<'a> ProvenConvex<'a> {
     /// The model as linear rows and convex terms.
     pub(super) fn parts(&self) -> &ConvexModel {
         &self.convex
+    }
+
+    /// The box of the proof.
+    pub fn bounds(&self) -> (&[f64], &[f64]) {
+        (&self.lo, &self.hi)
+    }
+
+    /// The nonlinear rows at `x` as linear ones that hold for every feasible point, and the
+    /// objective: `sign * objective >= terms + constant`, `sign` -1 for one to maximise.
+    ///
+    /// At the optimum of the continuous relaxation the linear rows of the model and these
+    /// have an LP of the same value.
+    pub fn tangents(&self, x: &[f64]) -> (Vec<TangentRow>, Option<TangentRow>) {
+        let mut w = Scratch::default();
+        let rows = (0..self.convex.rows.len())
+            .filter_map(|i| self.convex.row_cut(i, x, &mut w))
+            .map(|(_, terms, rhs)| (terms, rhs))
+            .collect();
+        let goal = self.convex.goal_cut(x, &mut w);
+        (rows, goal.map(|t| (t.slopes, t.constant)))
     }
 
     /// The convex method; it ends by `deadline`, whatever `opts.time_limit` says.
@@ -328,6 +370,7 @@ impl<'a> Master<'_, 'a> {
         need: impl Fn(f64) -> f64,
     ) -> (Vec<(usize, Tangent)>, bool) {
         let n = self.convex.n_vars;
+        let x = &x[..self.convex.lo.len()];
         let mut out = Vec::new();
         let mut stuck = false;
         for k in 0..self.convex.n_atoms() {
@@ -335,12 +378,12 @@ impl<'a> Master<'_, 'a> {
             let short = |cut: &Tangent| {
                 cut.constant + cut.slopes.iter().map(|&(j, c)| c * x[j]).sum::<f64>() - t
             };
-            let value = self.convex.value(k, &x[..n], &mut st.work);
+            let value = self.convex.value(k, x, &mut st.work);
             let need = need(value.unwrap_or(t));
             if value.is_some_and(|v| v - t <= need) {
                 continue;
             }
-            let mut cuts = self.convex.cuts(k, &x[..n], &mut st.work);
+            let mut cuts = self.convex.cuts(k, x, &mut st.work);
             if cuts.iter().all(|c| short(c) <= 0.5 * need) {
                 let mut best = 0.5 * need;
                 cuts.clear();

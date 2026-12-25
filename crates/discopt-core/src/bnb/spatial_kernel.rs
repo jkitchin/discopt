@@ -322,7 +322,7 @@ fn push_form_enclosure_rows(
 }
 
 /// `form` merged by column (summing repeated entries), zero entries dropped, sorted.
-fn merged_form(cols: &[usize], coeffs: &[f64]) -> Vec<(usize, f64)> {
+pub(super) fn merged_form(cols: &[usize], coeffs: &[f64]) -> Vec<(usize, f64)> {
     let mut m: Vec<(usize, f64)> = Vec::with_capacity(cols.len());
     for (&c, &v) in cols.iter().zip(coeffs) {
         match m.iter_mut().find(|(k, _)| *k == c) {

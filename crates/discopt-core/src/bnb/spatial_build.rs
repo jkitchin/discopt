@@ -1655,10 +1655,10 @@ fn entropy_argument(canon: &Canon<'_>, factors: &[(NodeId, f64)]) -> Option<Node
 // ---------------------------------------------------------------------------
 
 /// Nonzero terms and constant of an affine body.
-type Linear = (Vec<(usize, f64)>, f64);
+pub(super) type Linear = (Vec<(usize, f64)>, f64);
 
 /// `(terms, constant)` of `id` when it is affine as written, in reading order.
-fn linear_form(model: &ModelRepr, id: ExprId) -> Option<Linear> {
+pub(super) fn linear_form(model: &ModelRepr, id: ExprId) -> Option<Linear> {
     let mut acc = Acc::default();
     let mut cst = 0.0;
     let mut stack = vec![(id, 1.0f64)];
@@ -1710,15 +1710,15 @@ fn linear_form(model: &ModelRepr, id: ExprId) -> Option<Linear> {
 
 /// Polynomial as `sorted variable list -> range of the coefficient`; the constant is
 /// the empty list. A range is one value where the expansion was exact.
-type Poly = BTreeMap<Vec<usize>, Iv>;
+pub(super) type Poly = BTreeMap<Vec<usize>, Iv>;
 
 /// `a + b`, one value where that is exact.
-fn exact_add(a: Iv, b: Iv) -> Iv {
+pub(super) fn exact_add(a: Iv, b: Iv) -> Iv {
     (add_down(a.0, b.0), add_up(a.1, b.1))
 }
 
 /// `a * b`, one value where that is exact; a NaN is kept.
-fn exact_mul(a: Iv, b: Iv) -> Iv {
+pub(super) fn exact_mul(a: Iv, b: Iv) -> Iv {
     let pairs = [(a.0, b.0), (a.0, b.1), (a.1, b.0), (a.1, b.1)];
     if pairs.iter().any(|&(x, y)| (x * y).is_nan()) {
         return (f64::NAN, f64::NAN);
@@ -1753,7 +1753,7 @@ fn poly_mul(a: &Poly, b: &Poly) -> Option<Poly> {
 
 /// The expansion of `node`. A power above 2 is expanded only over a single
 /// monomial, as the Python floor does.
-fn poly(canon: &Canon<'_>, node: NodeId) -> Option<Poly> {
+pub(super) fn poly(canon: &Canon<'_>, node: NodeId) -> Option<Poly> {
     let pow = |b: Poly, p: f64| {
         let p = int_exp(p).filter(|&p| p > 0)?;
         if p > 2 && b.len() != 1 {

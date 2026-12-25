@@ -70,7 +70,7 @@ Accepted is not solved: of the 212, 36 were proved in 6 s and 42 ended without a
 | Perspective cuts, shared-service rows | a perspective that is written out, and shared-service rows as cones | 1,450 | squfl and sssd |
 | Geometric programs in log space | done, `geometric.rs` (§262) | 1,335 | the class |
 | Column elimination and sign symmetry of the kernel's input | done, `eliminate.rs` for copies and constants, `symmetry.rs` (§262) | 1,800 | orth_d3m6 node LPs in half the time (§127) |
-| FBBT rules for patterns | the general rules | 5,335 | not measured beside the Rust rules |
+| FBBT rules for patterns | done for what the general rules do not reach, `pattern_bounds.rs`, option `pattern_bounds` (section 5a) | 5,335 | not measured beside the Rust rules |
 
 ## 4. Feasible points
 
@@ -87,10 +87,46 @@ at 30 s. A point also feeds the sublevel box and the cutoff of section 3.
 
 ## 5. Convex and linear models
 
-- **Convexity** is not a gap. The crate proves more models convex (355 files against 268), and proved 99 against 92 on 222 common ones (§255). Python alone proves
-  cvxnonsep_psig20, portfol_roundlot and rsyn0830m.
+- **Convexity** is not a gap. The crate proves more models convex (355 files against 268), and proved 99 against 92 on 222 common ones (§255). Three were
+  proved by Python alone. portfol_roundlot (0.6 s) and rsyn0830m (2.3 s) are proved by now. cvxnonsep_psig20 took 30 s and 4,281 nodes for a general reason: one convex
+  function of 20 variables gets one tangent per point. A function of a sum, `g(sum h_i)`, is now cut in parts, `t_i >= h_i` and `g(sum t_i)`, wherever that
+  is convex too (`split_terms`, on by default; Tawarmalani and Sahinidis 2005, Hijazi et al. 2014).
+@@SPLIT@@
+- **Convex as a set or by its Hessian** (`convexity/g_*.py`, `eigenvalue.py`): option `curvature`, section 5a.
 - **Linear models** use one engine and now the same rules: at most 10 s of root cuts and half of that without a point, a cap on the memory of open nodes, up to 4 threads,
   slacks in the order the cuts expect, and a second method (POUNCE and the spatial search) when the engine cannot decide. A log callback no longer costs the presolve and the threads.
+
+## 5a. Bounds, convexity and cuts of `_relax/`, module by module
+
+Each option is a switch of `Model::set_option` and, for `nl_spatial`, of `--with` and `--without`. All but `split_terms` are off by default.
+
+@@MEASURE@@
+
+| Python | Rust |
+|---|---|
+| `nonlinear_bound_tightening.py` | Rules on a term that occurs once (sums of squares, monotone functions, reciprocals, powers, squares, domains, defined variables) are what `fbbt.rs` does by walking the expression. The others are in `pattern_bounds.rs`: a quadratic row as an ellipsoid or, over integers, as a list of points; one variable as a polynomial; an angle in one period; the sign of a factor from an LP |
+| `open_factor_bounds.py` | `pattern_bounds.rs`: a row that is linear in the open variable, and an open side that never pays |
+| `sublevel_box.py`, `clamp_slabs.py`, `root_reduce.py`, `node_reduce.py`, `obbt.py` | `root_tighten.rs` and the kernel's reduction at nodes |
+| `separable_poly_bound.py` | `obj_floor.rs` |
+| `convexity/rules.py`, `lattice.py`, `patterns.py`, `termwise.py`, `log_lattice.py`, `interval*.py`, `certificate.py`, `quadratic_cone.py`, `monotonicity.py`, `linear_context.py` | the proof in `convex_model.rs`, `cones.rs`; means of any order and log-convex products and sums with `curvature` |
+| `convexity/eigenvalue*.py` | `curvature.rs`: the Hessian in intervals over boxes that are split until each is decided, for up to 8 variables a term; quadratics as before, by an exact Cholesky test |
+| `convexity/g_convexity.py`, `g_transform.py`, `g_products_ratios.py`, `g_convex_cut.py`, `g_convex_inject.py` | `curvature`: a row `f <= c` becomes `exp(r f) <= exp(r c)` if that is convex, `f <= c g` for a ratio, or loses a rising outer function. The rows that are proved so in a model that is not convex give cuts with `root_cuts` |
+| `convexity/g_prop9.py` | none: it is a test of when the group is worth trying, with no bound of its own |
+| `convexity/signomial.py`, `signomial_global.py`, `posynomial.py`, `symbolic/signed_signomial.py`, `symbolic/log_curvature.py` | `geometric.rs`; terms of both signs with `log_space`: the model in the logarithms goes to the spatial search, which has the exact envelope of `exp` |
+| `convexity/lagrangian.py`, `shor.py`, `shor_sdp.py`, `rlt.py` | ported beside this, see `certificate.rs` |
+| `convex_tangent_rows.py` | `root_cuts`: tangents of the convex model at the optimum of its relaxation, in the MILP of its products |
+| `edge_concave.py`, `multilinear_separation.py`, `cycle_cuts.py` | `vertex_cuts.rs` with `root_cuts`: one rule for all three, for up to 8 variables. Python measured the cycles as harmful in the kernel (§166) and mixed in the MILP (§167) |
+| `psd_cuts.py`, `soc_cuts.py`, `soc_outer.py` | `minor_cuts.rs`; tangents of norms; slices measured and left out (§262) |
+| `rlt_cuts.py`, `cmir_cuts.py`, `cover_cuts.py` | `kernel_mip_cuts.rs` and the MILP engine for the last two. Products of a row with a variable or a bound are rows of `spatial_build.rs` |
+| `symbolic/cut_recognizer.py`, `constraint_cuts.py` | `root_cuts`, in general form: the range of a variable in 16 slices, each propagated, and the hull of the boxes. Python knows the chain of a gas pipe by its shape and derives one cut with SymPy |
+| `symbolic/envelope_deriver.py`, `codegen.py`, `runtime.py`, `verification.py` | none: they derive the envelope of a function once, offline, and write Python code. The crate's envelopes are in `elementary.rs` and need no model at hand |
+| `integer_ratio.py` | none needed: gear to gear4 are proved in under 1 s by the search (4,559 nodes for gear4) |
+| `disjunctive_config_bound.py` | none needed: it branches on the integers first, which the search does by itself; ex1252 and ex1252a, its cases, are proved in 9 and 5 s |
+| `separable_epigraph.py`, `separable_rows.py`, `perspective.py` | a column per term of a separable row in `convex_model.rs`, now also inside a function; a perspective that is written out (section 3) |
+| `objective_epigraph.py`, `factorable_reform.py`, `nonsmooth_lift.py`, `multilinear_split.py`, `finite_domain_substitution.py`, `integer_product_reform.py`, `binary_multilinear_reform.py` | `rewrite.rs`, `spatial_build.rs`, `tables.rs`, `products.rs` |
+| `implied_integer.py`, `dependent_vars.py`, `bigm_hull.py`, `block_symmetry.py`, `spatial_symmetry.py` | `milp_presolve.rs`, `eliminate.rs`, `hull_cuts.rs`, `symmetry.rs` |
+| `implicit_enclosure.py`, `mcbox.py`, `mccormick_subgradient.py`, `multivariate_mccormick.py`, `differentiable*.py`, `pounce_layer.py`, `parametric.py` | functions given in Python, or derivatives of a solve for JAX: `Operator` takes the caller's range and estimators, `Model::sensitivity` the rates |
+| `partition_selection.py`, `discretization.py`, `embedding.py`, `operator_relaxations.py` | AMP only |
 
 ## 6. Results, hooks and files
 
@@ -151,7 +187,7 @@ solvers, methods driven by Python functions, and `validation/`, which is worth m
 The Python tree that answers when the kernel declines (about 16,000 lines in `_relax/` and 5,800 in `solver.py`) is a second search, not a method: what it
 has beyond the kernel is in sections 3 and 4 and is to be ported from there. It stays until that is done.
 
-Methods that no default solve uses today (the G-convexity group, `cycle_cuts`, the Shor SDP, `rlt.py` root bounds, `symbolic/`) stay in Python and come last.
+Of the methods that no default solve uses, the G-convexity group, `cycle_cuts` and the cuts of `symbolic/` have a counterpart (section 5a). The derivation tools of `symbolic/` stay in Python.
 
 ## 8. What the crate has and Python does not
 

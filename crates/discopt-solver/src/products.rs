@@ -16,6 +16,7 @@ use crate::logic::{implied_bounds, Lowered, Writer};
 use crate::poly::{exact, Monomial, Poly};
 use crate::rewrite::summands;
 use crate::tables::Tables;
+use discopt_core::bnb::vertex_cuts::Product;
 use discopt_core::expr::{ExprId, ModelRepr, VarType};
 use num_rational::BigRational;
 use num_traits::{One, ToPrimitive, Zero};
@@ -33,16 +34,28 @@ const MAX_BITS: u32 = 12;
 /// `model` as a linear one with more variables, if its nonlinear terms are products with
 /// 0/1 variables.
 pub(crate) fn linearized(model: &ModelRepr, deadline: Option<Instant>) -> Option<Lowered> {
+    Some(linearized_products(model, deadline)?.0)
+}
+
+/// [`linearized`], and its columns that are products.
+pub(crate) fn linearized_products(
+    model: &ModelRepr,
+    deadline: Option<Instant>,
+) -> Option<(Lowered, Vec<Product>)> {
     written_out(model, deadline, false)
 }
 
 /// The same with integers written with 0/1 variables, and functions as tables, where that
 /// is needed.
 pub(crate) fn expanded(model: &ModelRepr, deadline: Option<Instant>) -> Option<Lowered> {
-    written_out(model, deadline, true)
+    Some(written_out(model, deadline, true)?.0)
 }
 
-fn written_out(model: &ModelRepr, deadline: Option<Instant>, integers: bool) -> Option<Lowered> {
+fn written_out(
+    model: &ModelRepr,
+    deadline: Option<Instant>,
+    integers: bool,
+) -> Option<(Lowered, Vec<Product>)> {
     if model.variables.iter().any(|v| v.size != 1) {
         return None;
     }
@@ -179,7 +192,15 @@ fn written_out(model: &ModelRepr, deadline: Option<Instant>, integers: bool) -> 
     for (c, id) in w.model.constraints.iter_mut().zip(written) {
         c.body = id.unwrap_or(c.body);
     }
-    is_linear(&w.model).then(|| Lowered::rewritten(model.clone(), w.model))
+    let mut products: Vec<Product> = (made.into_iter())
+        .map(|(m, column)| Product {
+            column,
+            scale: 1.0,
+            of: m.into_iter().map(|t| t.0).collect(),
+        })
+        .collect();
+    products.sort_by_key(|p| p.column);
+    is_linear(&w.model).then(|| (Lowered::rewritten(model.clone(), w.model), products))
 }
 
 fn nonlinear(m: &Monomial) -> bool {

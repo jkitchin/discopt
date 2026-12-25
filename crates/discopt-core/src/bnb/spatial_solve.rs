@@ -20,6 +20,7 @@ use crate::bnb::feas_jump::feasibility_jump_rows;
 use crate::bnb::neighborhoods;
 use crate::bnb::point_check::{declared_bounds, operands, CheckedPoint, PointCheck};
 use crate::bnb::pump::pump;
+use crate::bnb::root_cuts;
 use crate::bnb::root_tighten::{root_tighten_enabled, tighten_root};
 use crate::bnb::spatial_build::{
     build_spatial_spec, domain_box, var_leaf, BuildRefusal, RefusalKind,
@@ -223,6 +224,63 @@ pub struct SolveOptions {
     /// 17 nodes by how fast the machine was that moment.
     /// With a limit of the caller's it does, so its nodes can depend on the machine.
     pub trial: bool,
+    /// Methods that are off by default.
+    pub extra: Extra,
+}
+
+/// Methods that change the search of a nonlinear model for better or worse (#2610). What is
+/// proved holds with any of them; `docs/dev/rust-crate-gap-analysis.md` has what was
+/// measured.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Extra {
+    /// Bounds from whole rows before the search ([`crate::bnb::pattern_bounds`]).
+    pub pattern_bounds: bool,
+    /// Proofs of convexity by the Hessian and for rows that are convex as sets
+    /// ([`crate::bnb::curvature`]).
+    pub curvature: bool,
+    /// Tangents of the parts of a function of a sum, in the convex method. On by default: it
+    /// proves 24 instead of 13 of the 24 `cvxnonsep` models of MINLPLib in 20 s, and did no
+    /// harm elsewhere (`docs/dev/rust-crate-gap-analysis.md`, section 5).
+    pub split: bool,
+    /// Tangents of convex rows and cuts from slices of a variable, before the spatial tree.
+    pub root_cuts: bool,
+    /// Signomial programs in the logarithms of their variables. Read by the solver crate.
+    pub log_space: bool,
+}
+
+impl Default for Extra {
+    fn default() -> Self {
+        Extra {
+            pattern_bounds: false,
+            curvature: false,
+            split: true,
+            root_cuts: false,
+            log_space: false,
+        }
+    }
+}
+
+impl Extra {
+    /// The names of the methods, as options of the solver crate.
+    pub const NAMES: [&'static str; 5] = [
+        "pattern_bounds",
+        "curvature",
+        "split_terms",
+        "root_cuts",
+        "log_space",
+    ];
+
+    /// The switch of the method called `name`.
+    pub fn switch(&mut self, name: &str) -> Option<&mut bool> {
+        match name {
+            "pattern_bounds" => Some(&mut self.pattern_bounds),
+            "curvature" => Some(&mut self.curvature),
+            "split_terms" => Some(&mut self.split),
+            "root_cuts" => Some(&mut self.root_cuts),
+            "log_space" => Some(&mut self.log_space),
+            _ => None,
+        }
+    }
 }
 
 impl Default for SolveOptions {
@@ -238,6 +296,7 @@ impl Default for SolveOptions {
             log: None,
             local_options: Vec::new(),
             trial: false,
+            extra: Extra::default(),
         }
     }
 }
@@ -1233,7 +1292,7 @@ pub fn default_tree_config(spec: &SpatialKernelSpec) -> SpatialTreeConfig {
 }
 
 /// The middle of a box, 1 inside the finite end of a side that is open.
-pub(super) fn box_centre(lo: &[f64], hi: &[f64]) -> Vec<f64> {
+pub fn box_centre(lo: &[f64], hi: &[f64]) -> Vec<f64> {
     (lo.iter().zip(hi))
         .map(|(&l, &u)| match (l.is_finite(), u.is_finite()) {
             (true, true) => 0.5 * l + 0.5 * u,
@@ -1452,6 +1511,13 @@ pub fn solve_spatial_with(
                 attach_form_row_ranges(&mut tight.spec);
                 build = tight;
             }
+        }
+    }
+    if opts.extra.root_cuts {
+        let limit = Instant::now() + tightening_time(deadline);
+        let made = root_cuts::add(model, &mut build.spec, &lp, Some(limit));
+        if let Some(log) = &opts.log {
+            log.line(&format!("{made} cuts of the relaxation"));
         }
     }
     let config = SpatialTreeConfig {

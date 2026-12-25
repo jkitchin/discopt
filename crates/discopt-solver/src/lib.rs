@@ -23,6 +23,8 @@ mod cones;
 mod direct;
 mod disjunct;
 mod eliminate;
+#[cfg(test)]
+mod extra_tests;
 mod files;
 mod formula;
 mod geometric;
@@ -84,15 +86,21 @@ pub use surrogate::{Surrogate, SurrogateOptions};
 pub use tasks::{InfeasibleSubsystem, Moved, Multipliers, Sensitivity};
 
 use crate::eliminate::Shrunk;
-use crate::logic::Lowered;
+use crate::logic::{Lowered, Writer};
 use crate::rewrite::Rewritten;
 use discopt_core::bnb::convex_solve::{
-    is_convex, is_empty, prove_convex, solve_convex, ProvenConvex,
+    is_convex_with, is_empty, prove_convex_with, solve_convex, ProvenConvex,
 };
 use discopt_core::bnb::in_tree_presolve::one_per_scalar;
 use discopt_core::bnb::outer_approx::{OaHook, OaRound};
+use discopt_core::bnb::pattern_bounds;
 use discopt_core::bnb::point_check::{CheckedPoint, PointCheck};
-use discopt_core::bnb::spatial_solve::{check_nesting, first_point, solve_spatial_with};
+use discopt_core::bnb::root_cuts;
+use discopt_core::bnb::spatial_solve::LocalSolver as _;
+use discopt_core::bnb::spatial_solve::{
+    box_centre, check_nesting, first_point, solve_spatial_with,
+};
+use discopt_core::bnb::vertex_cuts::Product;
 use discopt_core::clock;
 use discopt_core::expr::ModelRepr;
 use std::time::{Duration, Instant};
@@ -119,7 +127,11 @@ pub fn solve(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRe
     let folded = (check_nesting(model).is_err()).then(|| rewrite::chains_as_sums(model));
     let model = folded.as_ref().unwrap_or(model);
     let watching = clock::watch(opts.interrupt.clone());
-    let mut answer = search(model, &remaining(opts, started));
+    let opts = &remaining(opts, started);
+    let mut answer = match opts.extra.pattern_bounds && !linear::is_linear(model) {
+        true => in_pattern_bounds(model, opts),
+        false => search(model, opts),
+    };
     if let Ok(s) = &mut answer {
         // The flag ends a search as a time limit does.
         if clock::raised() && matches!(s.status, SolveStatus::TimeLimit | SolveStatus::Unresolved) {
@@ -212,7 +224,7 @@ fn if_convex(
     deadline: Option<Instant>,
     how: Option<(&OaOptions, Option<&mut OaHook>)>,
 ) -> Result<Option<Solution>, BuildRefusal> {
-    let outer = how.is_some();
+    let (more, outer) = (opts.extra, how.is_some());
     let solve = |proven: ProvenConvex,
                  model,
                  how: Option<(_, Option<&mut OaHook>)>|
@@ -229,7 +241,7 @@ fn if_convex(
             None => proven.solve(opts, Some(&mut local), deadline),
         }
     };
-    if let Some(proven) = prove_convex(model, prove_by)? {
+    if let Some(proven) = prove_convex_with(model, more, prove_by)? {
         if !outer && products::linearized(model, prove_by).is_some() {
             return Ok(None);
         }
@@ -247,7 +259,7 @@ fn if_convex(
     let Some(other) = Rewritten::of(model, prove_by) else {
         return Ok(None);
     };
-    let Some(proven) = prove_convex(other.model(), prove_by)? else {
+    let Some(proven) = prove_convex_with(other.model(), more, prove_by)? else {
         return Ok(None);
     };
     // The columns of the model as given come first, and all its points are points of the
@@ -269,6 +281,59 @@ fn if_convex(
         how => solve(proven, other.model(), how)?,
     };
     Ok(Some(other.judge(found, opts, deadline)))
+}
+
+/// The search on the box that [`pattern_bounds`] leaves. An optimal point of the smaller box
+/// is one of `model`.
+fn in_pattern_bounds(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRefusal> {
+    let started = Instant::now();
+    check_nesting(model)?;
+    // Most of the time is for the search.
+    let deadline = opts.time_limit.map(|t| started + t / 10);
+    let found = match pattern_bounds::tighten(model, deadline) {
+        Ok(Some(found)) => found,
+        Ok(None) => return search(model, &remaining(opts, started)),
+        Err(why) => {
+            // An expression this has no rule for; the search may have one.
+            if let Some(log) = &opts.log {
+                log.line(&format!("no bounds from whole rows: {why}"));
+            }
+            return search(model, &remaining(opts, started));
+        }
+    };
+    if let Some(log) = &opts.log {
+        log.line(&format!(
+            "bounds from whole rows: {} moved, {} variables in one period, {} open sides closed \
+             by the objective{}",
+            found.moved,
+            found.periods.len(),
+            found.dominated.len(),
+            if found.empty { ", no point" } else { "" }
+        ));
+    }
+    let mut rest = remaining(opts, started);
+    if found.empty {
+        let mut answer = unstarted(model, opts);
+        // A start within the tolerances says otherwise: then nothing is claimed.
+        answer.status = match answer.x {
+            None => SolveStatus::Infeasible,
+            Some(_) => return search(model, &rest),
+        };
+        return Ok(answer);
+    }
+    let mut own = model.clone();
+    for (v, (&l, &u)) in own.variables.iter_mut().zip(found.lo.iter().zip(&found.hi)) {
+        (v.lb[0], v.ub[0]) = (v.lb[0].max(l), v.ub[0].min(u));
+    }
+    if let Some(x) = &mut rest.start {
+        for &(j, turn) in &found.periods {
+            x[j] -= turn * ((x[j] - found.lo[j]) / turn).floor();
+        }
+        for &j in &found.dominated {
+            x[j] = x[j].clamp(own.variables[j].lb[0], own.variables[j].ub[0]);
+        }
+    }
+    search(&own, &rest)
 }
 
 /// The answer when the time ran out first: the caller's start, if it is a point.
@@ -327,11 +392,22 @@ fn special(model: &ModelRepr, opts: &SolveOptions, started: Instant) -> Option<S
         return Some(answer);
     }
     let deadline = opts.time_limit.map(|t| started + t);
-    let Some(lowered) = products::linearized(model, deadline) else {
+    let Some((lowered, products)) = products::linearized_products(model, deadline) else {
         // The convex method needs no help.
-        let lowered =
-            (!is_convex(model, deadline)).then(|| products::expanded(model, deadline))??;
+        let lowered = (!is_convex_with(model, opts.extra, deadline))
+            .then(|| products::expanded(model, deadline))??;
         return raced(model, &lowered, opts, started);
+    };
+    // The products of a convex row have a column each in the MILP, where nothing says that
+    // they are convex together.
+    let lowered = match opts.extra.root_cuts {
+        true => with_product_rows(
+            model,
+            with_tangents(model, lowered, opts, deadline),
+            products,
+            opts,
+        ),
+        false => lowered,
     };
     let mut inner = remaining(opts, started);
     inner.start = inner.start.map(|s| lowered.extend(s));
@@ -345,6 +421,89 @@ fn special(model: &ModelRepr, opts: &SolveOptions, started: Instant) -> Option<S
         }
     }
     Some(found)
+}
+
+/// `lowered` with rows over several of its products ([`root_cuts::product_rows`]), found in at
+/// most a seventh of the time. After `_relax/cycle_cuts.py` (#2590), where they helped on
+/// some models of graphs and hurt on dense ones.
+fn with_product_rows(
+    model: &ModelRepr,
+    lowered: Lowered,
+    products: Vec<Product>,
+    opts: &SolveOptions,
+) -> Lowered {
+    let limit = opts.time_limit.map(|t| Instant::now() + t / 7);
+    // The columns were there before the tangents, and keep their places.
+    let found = root_cuts::product_rows(lowered.model(), products, limit);
+    let rows = match found {
+        Ok(rows) => rows,
+        Err(why) => {
+            // The MILP engine has its own reader.
+            if let Some(log) = &opts.log {
+                log.line(&format!("no rows over products: {why}"));
+            }
+            return lowered;
+        }
+    };
+    if let Some(log) = &opts.log {
+        log.line(&format!("{} rows over products", rows.len()));
+    }
+    let mut w = Writer::new(lowered.model().clone());
+    for r in rows {
+        let terms: Vec<(usize, f64)> = r.cols.into_iter().zip(r.coeffs).collect();
+        w.row(&terms, f64::NEG_INFINITY, r.rhs, "products");
+    }
+    Lowered::rewritten(model.clone(), w.model)
+}
+
+/// `lowered` with the tangents of `model`'s rows and objective at the optimum of its continuous
+/// relaxation, if `model` is proven convex. They carry that relaxation's bound into the MILP. From
+/// `_relax/convex_tangent_rows.py` (#2487).
+fn with_tangents(
+    model: &ModelRepr,
+    lowered: Lowered,
+    opts: &SolveOptions,
+    deadline: Option<Instant>,
+) -> Lowered {
+    let point = || -> Option<(ProvenConvex, Vec<f64>)> {
+        let proven = prove_convex_with(model, opts.extra, deadline).ok()??;
+        let mut local = PounceLocal::new(model).ok()?;
+        let (lo, hi) = proven.bounds();
+        let left = deadline.map_or(FIRST_MAX, |d| d.saturating_duration_since(Instant::now()));
+        let x = local.solve(&box_centre(lo, hi), lo, hi, FIRST_MAX.min(left / 4))?;
+        // A poor point only gives a weak tangent.
+        let x = (x.iter().zip(lo.iter().zip(hi))).map(|(x, (&l, &u))| x.max(l).min(u));
+        let x: Vec<f64> = x.collect();
+        x.iter().all(|v| v.is_finite()).then_some((proven, x))
+    };
+    let Some((proven, x)) = point() else {
+        return lowered;
+    };
+    let (rows, goal) = proven.tangents(&x);
+    let mut w = Writer::new(lowered.model().clone());
+    let objective = w.model.objective;
+    for (terms, rhs) in rows {
+        w.row(&terms, f64::NEG_INFINITY, rhs, "tangent");
+    }
+    if let Some((terms, constant)) = goal {
+        // `sign * objective - terms >= constant`
+        let up = model.objective_sense == ObjectiveSense::Minimize;
+        let own: Vec<(usize, f64)> = (terms.iter())
+            .map(|&(j, c)| (j, if up { -c } else { c }))
+            .collect();
+        let (least, most) = match up {
+            true => (constant, f64::INFINITY),
+            false => (f64::NEG_INFINITY, -constant),
+        };
+        w.whole_row(
+            &own,
+            Some(objective),
+            least,
+            most,
+            "tangent of the objective",
+        );
+    }
+    Lowered::rewritten(model.clone(), w.model)
 }
 
 /// A model with integer products or tables, as it is or as the MILP `lowered`. Either may be far
@@ -471,7 +630,7 @@ fn search_as_is(
             return spatial(model, &rest, &mut local);
         }
         let deadline = opts.time_limit.map(|t| started + t);
-        if let Some(first) = geometric::solve(model, &rest, &mut local) {
+        if let Some(first) = geometric::solve(model, false, &rest, &mut local) {
             if first.status != SolveStatus::Unresolved {
                 return Ok(first);
             }
@@ -479,6 +638,25 @@ fn search_as_is(
             rest.start = first.x.clone().or(rest.start);
             let second = spatial(model, &rest, &mut local);
             return Ok(second.map_or(first.clone(), |s| combine(first, s, model.objective_sense)));
+        }
+        if opts.extra.log_space {
+            // Half of the time: the form is better for some models and worse for others.
+            let mut half = remaining(opts, started);
+            half.time_limit = half.time_limit.map(|t| t / 2);
+            if let Some(first) = geometric::solve(model, true, &half, &mut local) {
+                if matches!(
+                    first.status,
+                    SolveStatus::Optimal | SolveStatus::Infeasible | SolveStatus::Interrupted
+                ) {
+                    return Ok(first);
+                }
+                let mut rest = remaining(opts, started);
+                rest.start = first.x.clone().or(rest.start);
+                let second = spatial(model, &rest, &mut local);
+                return Ok(
+                    second.map_or(first.clone(), |s| combine(first, s, model.objective_sense))
+                );
+            }
         }
         if let Some(other) = Rewritten::with_cones(model, deadline) {
             if let Some(found) = as_convex(model, &other, &mut local, opts, started) {
@@ -549,7 +727,8 @@ fn as_convex(
     started: Instant,
 ) -> Option<Solution> {
     let form = other.model();
-    if !is_convex(form, opts.time_limit.map(|t| started + t)) {
+    let deadline = opts.time_limit.map(|t| started + t);
+    if !is_convex_with(form, opts.extra, deadline) {
         return None;
     }
     let mut rest = remaining(opts, started);

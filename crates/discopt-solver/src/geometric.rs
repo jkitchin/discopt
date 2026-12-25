@@ -11,7 +11,14 @@
 //! integer to the next writes exactly. Fixing one of them is a bound of the integer, so a
 //! search of the convex model branches as it would on the integer itself.
 //!
-//! After `discopt/gp` (#2589, #116).
+//! A model with terms of both signs is a signomial program. In the logarithms it is a difference
+//! of sums of `exp`, not convex, but every term is a function of one affine form where it was a
+//! product: the spatial search has an exact envelope for each, however many factors it had
+//! (Maranas and Floudas 1997). That form is only used with [`Extra::log_space`].
+//!
+//! After `discopt/gp` (#2589, #116) and `_relax/convexity/signomial_global.py`.
+//!
+//! [`Extra::log_space`]: discopt_core::bnb::spatial_solve::Extra::log_space
 
 use crate::linear::gap_closed;
 use crate::logic::{implied_bounds, Writer};
@@ -19,7 +26,9 @@ use crate::poly::exact;
 use crate::PounceLocal;
 use discopt_core::bnb::convex_solve::solve_convex;
 use discopt_core::bnb::point_check::PointCheck;
-use discopt_core::bnb::spatial_solve::{first_point, Solution, SolveOptions, SolveStatus};
+use discopt_core::bnb::spatial_solve::{
+    first_point, solve_spatial_with, Solution, SolveOptions, SolveStatus,
+};
 use discopt_core::expr::{
     BinOp, ConstraintRepr, ConstraintSense, ExprArena, ExprId, ExprNode, MathFunc, ModelRepr,
     ObjectiveSense, UnOp, VarInfo, VarType,
@@ -195,22 +204,27 @@ fn number(c: Q) -> Signomial {
     Signomial::term(Powers::new(), c)
 }
 
-/// `model` in the logarithms of its variables, if it is a geometric program. Behind them a
-/// binary for each of the `(j, k)`: whether the integer variable `j` is above `k`.
+/// `model` in the logarithms of its variables, if it is a geometric program or, with `signed`,
+/// one with terms of both signs. Behind them a binary for each of the `(j, k)`: whether the
+/// integer variable `j` is above `k`.
 pub(crate) fn in_logarithms(
     model: &ModelRepr,
+    signed: bool,
     deadline: Option<Instant>,
 ) -> Option<(ModelRepr, Vec<(usize, i64)>)> {
     let scalar = |v: &VarInfo| v.size == 1;
-    if !model.variables.iter().all(scalar) || model.objective_sense != ObjectiveSense::Minimize {
+    let sense = model.objective_sense;
+    if !model.variables.iter().all(scalar) || !signed && sense != ObjectiveSense::Minimize {
         return None;
     }
     let (goal, below) = Signomial::of(model, model.objective)?.split();
-    if below.0.keys().any(|m| !m.is_empty()) || goal.0.keys().all(|m| m.is_empty()) {
+    if !signed && (below.0.keys().any(|m| !m.is_empty()) || goal.0.keys().all(|m| m.is_empty())) {
         return None;
     }
     // `sum <= 1` or, for a single term, `sum = 1`
     let mut rows: Vec<(Signomial, bool)> = Vec::new();
+    // `sum <= 0` or `sum = 0`, with terms of both signs or of one that cannot hold.
+    let mut others: Vec<(Signomial, bool)> = Vec::new();
     for c in &model.constraints {
         let body = Signomial::of(model, c.body)?.plus(&number(exact(c.rhs)?), &-Q::one())?;
         let (above, below) = body.split();
@@ -221,12 +235,23 @@ pub(crate) fn in_logarithms(
         if left.0.is_empty() && c.sense != ConstraintSense::Eq {
             continue; // `0 <= posynomial`
         }
-        right.monomial()?;
         let equation = c.sense == ConstraintSense::Eq;
-        if equation {
-            left.monomial()?;
+        let plain = right.monomial().is_some() && (!equation || left.monomial().is_some());
+        if plain {
+            rows.push((left.times(&right.power(&-Q::one())?)?, equation));
+        } else if signed {
+            // Over one of the terms it is subtracted by, which leaves 1 of that.
+            let row = match right.0.iter().next().or(left.0.iter().next()) {
+                Some((m, _)) => {
+                    let by = Signomial::term(m.clone(), Q::one()).power(&-Q::one())?;
+                    left.plus(&right, &-Q::one())?.times(&by)?
+                }
+                None => left,
+            };
+            others.push((row, equation));
+        } else {
+            return None;
         }
-        rows.push((left.times(&right.power(&-Q::one())?)?, equation));
     }
     let mut bounds = implied_bounds(model, deadline);
     let mut binaries = 0;
@@ -288,6 +313,28 @@ pub(crate) fn in_logarithms(
             name: None,
         });
     }
+    for (row, equation) in &others {
+        let body = sum(&mut out.arena, &columns, row)?;
+        // The rounding of one `exp` and its coefficient, each about 1 where the row binds.
+        let size: f64 = row
+            .0
+            .values()
+            .filter_map(|c| c.to_f64())
+            .map(f64::abs)
+            .sum();
+        let sides: &[(ConstraintSense, f64)] = match equation {
+            true => &[(ConstraintSense::Le, 1.0), (ConstraintSense::Ge, -1.0)],
+            false => &[(ConstraintSense::Le, 1.0)],
+        };
+        for &(sense, sign) in sides {
+            out.constraints.push(ConstraintRepr {
+                body,
+                sense,
+                rhs: sign * ROOM * size.max(1.0),
+                name: None,
+            });
+        }
+    }
     let mut out = Writer::new(out);
     let mut steps = Vec::new();
     for (j, v) in model.variables.iter().enumerate() {
@@ -329,6 +376,14 @@ fn sum(arena: &mut ExprArena, columns: &[ExprId], s: &Signomial) -> Option<ExprI
     for (m, c) in &s.0 {
         terms.push(if m.is_empty() {
             arena.add(ExprNode::Constant(c.to_f64()?))
+        } else if c.is_negative() {
+            let args = vec![logarithm(arena, columns, m, &-c)?];
+            let func = MathFunc::Exp;
+            let operand = arena.add(ExprNode::FunctionCall { func, args });
+            arena.add(ExprNode::UnaryOp {
+                op: UnOp::Neg,
+                operand,
+            })
         } else {
             let args = vec![logarithm(arena, columns, m, c)?];
             let func = MathFunc::Exp;
@@ -339,16 +394,17 @@ fn sum(arena: &mut ExprArena, columns: &[ExprId], s: &Signomial) -> Option<ExprI
 }
 
 /// The answer to `model` by its logarithmic form, if it has one that the convex method
-/// takes. [`SolveStatus::Unresolved`] where the point found there does not close the gap
+/// takes, or with `signed` any. [`SolveStatus::Unresolved`] where the point found there does not close the gap
 /// in `model` itself.
 pub(crate) fn solve(
     model: &ModelRepr,
+    signed: bool,
     opts: &SolveOptions,
     local: &mut PounceLocal,
 ) -> Option<Solution> {
     let started = Instant::now();
     let deadline = opts.time_limit.map(|t| started + t);
-    let (form, steps) = in_logarithms(model, deadline)?;
+    let (form, steps) = in_logarithms(model, signed, deadline)?;
     let mut own = (PounceLocal::new(&form).ok()?)
         .with_options(&opts.local_options)
         .ok()?;
@@ -358,7 +414,10 @@ pub(crate) fn solve(
         x.iter().map(|v| v.ln()).chain(on).collect()
     };
     rest.start = (rest.start.take().map(logarithms)).filter(|x| x.iter().all(|v| v.is_finite()));
-    let mut found = solve_convex(&form, &rest, Some(&mut own)).ok()??;
+    let mut found = match signed {
+        true => solve_spatial_with(&form, &rest, Some(&mut own)).ok()?,
+        false => solve_convex(&form, &rest, Some(&mut own)).ok()??,
+    };
     let mut check = PointCheck::new(model).ok()?;
     let point = found.x.take().and_then(|u| {
         let x: Vec<f64> = (u.iter().zip(&model.variables))
@@ -379,13 +438,17 @@ pub(crate) fn solve(
             check.check(&s.x?).ok()
         })
     });
+    let up = match model.objective_sense {
+        ObjectiveSense::Minimize => 1.0,
+        ObjectiveSense::Maximize => -1.0,
+    };
     let closed = (point.as_ref().zip(found.bound))
-        .is_some_and(|(p, b)| p.objective <= b || gap_closed(p.objective, b, opts));
+        .is_some_and(|(p, b)| up * p.objective <= up * b || gap_closed(p.objective, b, opts));
     if found.status == SolveStatus::Optimal && !closed {
         found.status = SolveStatus::Unresolved;
     }
     if let Some(p) = &point {
-        found.bound = found.bound.map(|b| b.min(p.objective));
+        found.bound = found.bound.map(|b| up * (up * b).min(up * p.objective));
     }
     found.objective = point.as_ref().map(|p| p.objective);
     found.x = point.map(|p| p.x);
@@ -446,7 +509,7 @@ mod tests {
         m.add_constraint(0.0, t - cost, f64::INFINITY).unwrap();
         m.set_objective(ObjectiveSense::Minimize, 1.0 * t).unwrap();
         let base = repr(&m);
-        assert!(in_logarithms(&base, None).is_some());
+        assert!(in_logarithms(&base, false, None).is_some());
         let s = crate::solve(&base, &SolveOptions::default()).unwrap();
         let mut best = f64::INFINITY;
         for a in (0..=2000).map(|k| 2.0 + 0.01 * f64::from(k)) {
@@ -484,7 +547,7 @@ mod tests {
             let (goal, row) = (term() + term() + term(), term() + term());
             m.set_objective(ObjectiveSense::Minimize, goal).unwrap();
             m.add_constraint(f64::NEG_INFINITY, row, 12.0).unwrap();
-            let (form, steps) = in_logarithms(&repr(&m), None).unwrap();
+            let (form, steps) = in_logarithms(&repr(&m), false, None).unwrap();
             assert!(steps.len() <= 8 && form.n_vars == 3 + steps.len());
             let s = crate::solve(&repr(&m), &SolveOptions::default()).unwrap();
             let mut best = f64::INFINITY;
@@ -511,7 +574,7 @@ mod tests {
 
     #[test]
     fn what_is_no_geometric_program_stays() {
-        let form = |m: &Model| in_logarithms(&repr(m), None);
+        let form = |m: &Model| in_logarithms(&repr(m), false, None);
         // A posynomial above another, and an equation of two terms.
         let ends = [
             (1.0, 99.0, true),

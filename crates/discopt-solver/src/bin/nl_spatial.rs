@@ -8,16 +8,21 @@
 //!
 //! ```text
 //! cargo run --release -p discopt-solver --bin nl_spatial -- model.nl
-//!     [--time-limit S] [--gap G] [--max-nodes N] [--print-x]
+//!     [--time-limit S] [--gap G] [--max-nodes N] [--print-x] [--with NAME] [--without NAME]
 //! ```
+//!
+//! `--with` and `--without` turn a method on or off, by its name in
+//! [`Extra::NAMES`](discopt_core::bnb::spatial_solve::Extra::NAMES).
 
+use discopt_core::bnb::spatial_solve::Extra;
 use discopt_core::nl_parser::parse_nl_file_full;
 use discopt_solver::{solve_nl, SolveOptions};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 const USAGE: &str =
-    "usage: nl_spatial <model.nl> [--time-limit S] [--gap G] [--max-nodes N] [--print-x]";
+    "usage: nl_spatial <model.nl> [--time-limit S] [--gap G] [--max-nodes N] [--print-x] \
+     [--with NAME] [--without NAME]";
 
 struct Args {
     path: String,
@@ -31,6 +36,13 @@ fn parse_args() -> Result<Args, String> {
     let mut print_x = false;
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
+        if arg == "--with" || arg == "--without" {
+            let name = it.next().unwrap_or_default();
+            *(opts.extra.switch(&name))
+                .ok_or_else(|| format!("{arg} takes one of {}", Extra::NAMES.join(", ")))? =
+                arg == "--with";
+            continue;
+        }
         let mut number = || -> Result<f64, String> {
             let v = it.next().ok_or(format!("{arg} needs a value"))?;
             match v.parse::<f64>() {

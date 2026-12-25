@@ -1321,6 +1321,11 @@ impl Model {
     /// | `random_seed` | 0 | any other whole number shuffles the order of variables and constraints |
     /// | `disjunctions` | `big_m` | how disjunctions are written as rows, see below |
     /// | `split_parts` | infinite | most parts of a row with `split`, 1 or more |
+    /// | `pattern_bounds` | 0 | 1 tightens a nonlinear model's box by the shape of whole rows first |
+    /// | `curvature` | 0 | 1 proves more models convex, by the Hessians of small terms and rows |
+    /// | `split_terms` | 1 | 0 leaves a function of a sum in one piece in the convex method |
+    /// | `root_cuts` | 0 | 1 cuts the relaxation of a nonconvex model before its tree |
+    /// | `log_space` | 0 | 1 searches sums of products of powers in the logarithms first |
     /// | `nlp.NAME` | POUNCE's | the option `NAME` of the NLP solver, a number or a word |
     ///
     /// `disjunctions` is a choice between small and tight. `big_m` has one number per row;
@@ -1392,6 +1397,11 @@ impl Model {
             let whole = value.fract() == 0.0 && value >= least && value < 9e15;
             whole.then_some(value as usize).ok_or_else(bad)
         };
+        let on = || {
+            (value == 0.0 || value == 1.0)
+                .then_some(value == 1.0)
+                .ok_or_else(bad)
+        };
         let o = &mut self.options;
         match name {
             "time_limit" if value == f64::INFINITY => o.time_limit = None,
@@ -1407,7 +1417,10 @@ impl Model {
             "split_parts" if value == f64::INFINITY => self.most_parts = usize::MAX,
             "split_parts" => self.most_parts = count(1.0)?,
             "random_seed" => self.seed = count(0.0)? as u64,
-            _ => return Err(ModelError::UnknownOption(name.into())),
+            _ => match o.extra.switch(name) {
+                Some(switch) => *switch = on()?,
+                None => return Err(ModelError::UnknownOption(name.into())),
+            },
         }
         Ok(())
     }

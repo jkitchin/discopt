@@ -72,7 +72,7 @@ pub struct Tightening {
 }
 
 /// Variables of the model that a nonlinear term reads.
-fn nonlinear_columns(spec: &SpatialKernelSpec) -> Vec<usize> {
+pub(super) fn nonlinear_columns(spec: &SpatialKernelSpec) -> Vec<usize> {
     let mut reads = vec![false; spec.n_cols];
     for t in &spec.terms {
         match *t {
