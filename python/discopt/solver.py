@@ -6079,9 +6079,14 @@ def _try_native_spatial_kernel(
         _main_spec = _kernel_sign_symmetry_main(
             _main_spec, deadline=_kernel_spec_pass_deadline(outer_deadline)
         )
+    # #2904: root mixed-integer cuts, on the MAIN tree only. ``solve_kwargs`` is also
+    # what the seed and LNS sub-solves run with; there the cuts prove nothing and only
+    # change which point a sub-tree happens to find.
     _t_phase = time.perf_counter()
     with _timing.charge("rust"):
-        res = _rust.solve_spatial_tree_py(**_main_spec, **solve_kwargs)
+        res = _rust.solve_spatial_tree_py(
+            **_main_spec, **solve_kwargs, mip_cut_rounds_root=_kernel_mip_cut_rounds()
+        )
     solve_kwargs.pop("box_proof", None)
     _native_rust_s += time.perf_counter() - _t_phase
     if res is None:
@@ -6543,6 +6548,7 @@ def _try_native_spatial_kernel(
     _native_stats["tree/uni_cut_rounds"] = float(int(res.get("n_uni_cut_rounds") or 0))
     _native_stats["tree/uni_cuts_added"] = float(int(res.get("n_uni_cuts_added") or 0))
     _native_stats["tree/minor_cuts_kept"] = float(int(res.get("n_minor_cuts_kept") or 0))
+    _native_stats["tree/mip_cuts_kept"] = float(int(res.get("n_mip_cuts_kept") or 0))
     _native_stats["tree/uni_rounds_undone"] = float(int(res.get("n_uni_rounds_undone") or 0))
     _native_stats["tree/uni_below_root"] = float(bool(res.get("uni_below_root")))
     _native_stats["tree/cuts_added"] = float(int(res.get("n_cuts_added") or 0))
@@ -17034,6 +17040,16 @@ def _kernel_minor_cut_rounds() -> int:
     from discopt.solver_tuning import _env_flag
 
     return 60 if _env_flag("DISCOPT_KERNEL_MINOR_CUTS", default=True) else 0
+
+
+def _kernel_mip_cut_rounds() -> int:
+    """``DISCOPT_KERNEL_MIP_CUTS`` -- root rounds of c-MIR cuts in the native spatial kernel
+    (#2904; ``SpatialTreeConfig::mip_cut_rounds_root``,
+    ``crates/discopt-core/src/bnb/kernel_mip_cuts.rs``). ``0`` when off (the default).
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return 40 if _env_flag("DISCOPT_KERNEL_MIP_CUTS", default=False) else 0
 
 
 def _kernel_int_probe_enabled() -> bool:
