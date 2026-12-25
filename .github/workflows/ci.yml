@@ -205,6 +205,9 @@ jobs:
       # Not a default workspace member: it links POUNCE, which needs Rust 1.88.
       - run: cargo test -p discopt-solver
       - run: cargo clippy -p discopt-solver -- -D warnings
+      # Their licenses ask for a notice in the wheel.
+      - name: Every crate in the extension is in THIRD_PARTY_NOTICES.md
+        run: python3 scripts/update_crate_notices.py --check
       # Determinism guard: the parallel and serial batch loops must explore a
       # bit-identical B&B tree. Run the knapsack bench under both feature sets
       # and diff everything except the mode banner and the wall-clock line
