@@ -583,6 +583,7 @@ fn interrupt_and_log() {
 }
 
 #[test]
+#[cfg_attr(target_family = "wasm", ignore = "no threads")]
 fn several_solves_at_once() {
     let threads: Vec<_> = (0..6)
         .map(|k| {

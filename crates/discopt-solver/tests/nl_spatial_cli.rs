@@ -1,4 +1,5 @@
 //! `nl_spatial`, the Python-free global solver for `.nl` files (#2610), end to end.
+#![cfg(not(target_family = "wasm"))] // it starts processes; `platform.rs` runs there
 
 use std::path::PathBuf;
 use std::process::{Command, Output};

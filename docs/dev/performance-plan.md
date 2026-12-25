@@ -31442,3 +31442,26 @@ for an open box. A model it had proved infeasible was then refused. `x^2 + cos x
 
 **Missing.** Each solve starts from nothing. An interrupt takes effect between nodes. A log or an interrupt flag costs a
 linear model the engine's presolve, and so does a start point. `erf`, exponents that are variables and complementarity are refused.
+
+## 236. #2610: the solver as a `wasm32-wasip1` module (2026-12-24)
+
+`discopt-solver` compiled for the target but for one constant (`1 << 40` as a `usize`). That constant hid a defect on every platform:
+the parallel search read `max_nodes = usize::MAX` as an `i64`, which is -1. The cast is fixed and the constant is gone.
+
+**Does it give the same answers?** Node 22's WASI, one thread.
+
+- *The 74 in-repo models*, 3 s, native against wasm: 59 give the same status, method, objective, bound and node count to the last
+  printed digit, 10 reach the limit on both, 4 certify the same optimum with a few nodes more or less (the clock rations
+  POUNCE), and `clay0303hfsg` is proved only natively. No trap and no wrong status.
+- *The core's unit tests* with overflow checks on: 1,744 of 1,780 pass and 11 are ignored. Of the 25 others, 19 need threads, a
+  caught panic or a temporary directory, 1 assumes a 64-bit `usize`, and 5 pass alone: a test-only override outlives
+  the test before them, because a module has one thread. None is an overflow.
+- *The crate's own tests* pass, but for one that starts threads and the command-line tests, which start processes.
+
+**How fast?** 12 of those models, one solve at a time, two interleaved runs each. On the 11 with the same tree wasm takes 2.2 times
+the native time (median; 1.3 to 2.8). `nl_spatial.wasm` is 11.8 MB, 3.5 MB with gzip.
+
+**The stack.** FBBT and POUNCE recurse over an expression. 5,000 nested levels overflowed the module's 1 MB before the builder's
+own check refused them, and 1,000 the 2 MB of a native thread in a debug build. `check_nesting` now refuses more than 500 at every
+entry. The deepest of the 1,533 MINLPLib models that reach it has 43. A chain of more than 500 binary additions in a nonlinear model is refused
+as well; the model API and AMPL's sum operator write one node instead.

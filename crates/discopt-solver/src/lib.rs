@@ -4,6 +4,11 @@
 //! [`discopt_core::bnb::spatial_solve`]. This crate adds what they lack, a local NLP
 //! solver ([`PounceLocal`]), and ties the two together in [`solve`]. [`Model`] is the
 //! way to build a model in a program.
+//!
+//! The crate builds for `wasm32-wasip1` as it does natively:
+//! `cargo build --release --target wasm32-wasip1 -p discopt-solver`. A module has one
+//! thread, so `threads` has no effect there and an interrupt flag can only be set from
+//! the log callback. A panic aborts the module.
 #![deny(missing_docs)]
 
 mod linear;
@@ -18,7 +23,7 @@ pub use model::{Constr, Expr, Model, ModelError, Outcome, Var};
 pub use pounce_local::PounceLocal;
 
 use discopt_core::bnb::convex_solve::solve_convex;
-use discopt_core::bnb::spatial_solve::solve_spatial_with;
+use discopt_core::bnb::spatial_solve::{check_nesting, solve_spatial_with};
 use discopt_core::expr::ModelRepr;
 use std::time::Instant;
 
@@ -30,6 +35,7 @@ pub fn solve(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRe
     if let Some(answer) = linear::solve_linear(model, opts) {
         return answer;
     }
+    check_nesting(model)?;
     let mut local = PounceLocal::new(model).map_err(|detail| BuildRefusal {
         kind: RefusalKind::Function,
         detail,

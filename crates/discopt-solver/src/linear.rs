@@ -513,7 +513,7 @@ impl Milp {
             max_improving_sols: 0,
             incumbent_pool: 0,
             max_work: None,
-            max_nodes: run.max_nodes.min(1 << 40),
+            max_nodes: run.max_nodes,
             max_open_nodes: None,
             time_limit_s,
             stall_time_s: None,

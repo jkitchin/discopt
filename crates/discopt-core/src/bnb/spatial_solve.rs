@@ -16,14 +16,14 @@
 //! search proved every region empty. Every other status still reports a valid
 //! `bound`, and an `x` that passed the check if there is one.
 
-use crate::bnb::point_check::{declared_bounds, CheckedPoint, PointCheck};
-use crate::bnb::spatial_build::{build_spatial_spec, BuildRefusal, RefusalKind};
+use crate::bnb::point_check::{declared_bounds, operands, CheckedPoint, PointCheck};
+use crate::bnb::spatial_build::{build_spatial_spec, var_leaf, BuildRefusal, RefusalKind};
 use crate::bnb::spatial_kernel::{attach_form_row_ranges, SpatialKernelSpec};
 use crate::bnb::spatial_tree::{
     solve_spatial_tree_watched, IncumbentPrice, PrimalHook, SpatialTreeConfig, TreeProgress,
     TreeStatus, WatchFn,
 };
-use crate::expr::{ModelRepr, VarType};
+use crate::expr::{ExprId, ModelRepr, VarType};
 use crate::lp::simplex::dual::{kernel_dse_exact_start, kernel_perturb_first_default};
 use crate::lp::simplex::SimplexOptions;
 use crate::presolve::fbbt::{any_empty_beyond, fbbt_from_until, fbbt_until, Interval};
@@ -574,6 +574,36 @@ pub(super) fn box_centre(lo: &[f64], hi: &[f64]) -> Vec<f64> {
         .collect()
 }
 
+/// Nesting past which a nonlinear model is refused, because bound propagation and the
+/// local solver recurse: 1,000 levels overflow the 2 MB stack of a native thread in a
+/// debug build, 5,000 the 1 MB of a `wasm32-wasip1` module. MINLPLib stays below 50.
+const MAX_NESTING: usize = 500;
+
+/// Refuse a model whose expressions are nested so deeply that solving it could
+/// overflow the stack. A sum counts once however many terms it has if it is one
+/// `SumOver`; a chain of binary additions counts each.
+pub fn check_nesting(model: &ModelRepr) -> Result<(), BuildRefusal> {
+    // The arena stores operands before their operators, so this needs no recursion.
+    let mut depth = vec![0usize; model.arena.len()];
+    for k in 0..depth.len() {
+        let node = model.arena.get(ExprId(k));
+        if var_leaf(model, node).is_some() {
+            continue;
+        }
+        // What has no operands here is refused by `PointCheck` under its own name.
+        for ch in operands(node).unwrap_or_default() {
+            depth[k] = depth[k].max(depth.get(ch.0).map_or(0, |d| d + 1));
+        }
+        if depth[k] > MAX_NESTING {
+            return Err(BuildRefusal {
+                kind: RefusalKind::TooDeep,
+                detail: format!("expressions nested more than {MAX_NESTING} deep"),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// The declared box tightened by FBBT, or `None` when it proves the model
 /// infeasible.
 pub(super) fn root_box(
@@ -610,6 +640,7 @@ pub fn solve_spatial_with(
     local: Option<&mut dyn LocalSolver>,
 ) -> Result<Solution, BuildRefusal> {
     let deadline = opts.time_limit.map(|t| Instant::now() + t);
+    check_nesting(model)?;
     let refusal = |kind, detail| BuildRefusal { kind, detail };
     let mut check =
         PointCheck::new(model).map_err(|detail| refusal(RefusalKind::Function, detail))?;

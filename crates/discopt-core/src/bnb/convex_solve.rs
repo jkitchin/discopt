@@ -18,8 +18,8 @@ use crate::bnb::milp_driver::{
 use crate::bnb::point_check::PointCheck;
 use crate::bnb::spatial_build::{BuildRefusal, RefusalKind};
 use crate::bnb::spatial_solve::{
-    box_centre, root_box, LocalSearch, LocalSolver, Monitor, Points, Solution, SolveMethod,
-    SolveOptions, SolveStatus,
+    box_centre, check_nesting, root_box, LocalSearch, LocalSolver, Monitor, Points, Solution,
+    SolveMethod, SolveOptions, SolveStatus,
 };
 use crate::expr::ModelRepr;
 use crate::lp::gomory::GomoryCut;
@@ -59,6 +59,7 @@ pub fn solve_convex<'a>(
     local: Option<&'a mut (dyn LocalSolver + Send + 'a)>,
 ) -> Result<Option<Solution>, BuildRefusal> {
     let deadline = opts.time_limit.map(|t| Instant::now() + t);
+    check_nesting(model)?;
     let Some((lo, hi)) = root_box(model, deadline) else {
         return Ok(None); // the caller's own method proves it infeasible
     };

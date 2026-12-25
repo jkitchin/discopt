@@ -26,6 +26,9 @@ The release procedure that produces these entries is documented in
     points, options by name, an interrupt flag and a log callback. An unbounded linear model is
     reported only with an exactly verified ray.
   - *A command line.* `cargo run --release -p discopt-solver --bin nl_spatial -- model.nl`.
+  - *A `wasm32-wasip1` build.* The whole crate compiles for the target and its tests run there in CI,
+    under Node. It takes about twice the native time. A model nested more than 500 levels
+    deep is refused, where it could overflow the stack on any platform.
 - **More models with unbounded variables reach the Rust spatial kernel (#2610).** Once a
   feasible point is known, only points at least as good matter, and that set is often bounded
   when the variables are not. The kernel now runs on a box around it. On 97 such models at

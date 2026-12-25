@@ -563,7 +563,9 @@ fn coordinate(
     let active = held.iter().sum::<i64>() + offers.len() as i64;
     let exhausted = infeasible || (active == 0);
     let closed = exhausted || gap_closed(lim, inc, lower.min(inc));
-    let node_room = (lim.max_nodes as i64).saturating_sub(nodes);
+    let node_room = i64::try_from(lim.max_nodes)
+        .unwrap_or(i64::MAX)
+        .saturating_sub(nodes);
     let stop = if closed || unbounded {
         None
     } else if node_room < t as i64 {
@@ -678,7 +680,10 @@ pub(super) fn run(
         order: Mutex::new(Order {
             budget: epoch_budget(start.1, size, t),
             fair: (k / t) as i64,
-            node_share: (lim.max_nodes as i64).saturating_sub(start.0) / t as i64,
+            node_share: i64::try_from(lim.max_nodes)
+                .unwrap_or(i64::MAX)
+                .saturating_sub(start.0)
+                / t as i64,
             ..Order::default()
         }),
         shown: Barrier::new(t),
