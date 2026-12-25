@@ -46351,7 +46351,12 @@ def _solve_by_crate(
             )
             if certified is not None:
                 return certified
-        result = _ask_crate(model, which, left, float(gap_tolerance), abs_gap_tol, max_nodes, start)
+        find = None
+        if which == "spatial" and start is None and warm_start is None:
+            find = functools.partial(_early_point, model, float(time_limit), left)
+        result = _ask_crate(
+            model, which, left, float(gap_tolerance), abs_gap_tol, max_nodes, start, find
+        )
         if result is None:
             continue
         if result.x and which != "spatial":  # the kernel gives no multipliers either
@@ -46403,6 +46408,34 @@ def _lagrangian_first(
     return result
 
 
+def _early_point(
+    model: Model, time_limit: float, left: Callable[[], float]
+) -> Optional[list[float]]:
+    """The verified point of :mod:`discopt._early_primal`, or ``None``.
+
+    The crate asks for it where its own search has found none (``waterno2_12``); most
+    models do not need it.
+    """
+    from discopt import _early_primal
+    from discopt._relax.convexity.rules import _run_with_deep_recursion
+    from discopt._relax.factorable_reform import _max_expr_node_count
+    from discopt.modeling.core import objective_sense_sign
+
+    budget = min(_early_primal.budget_seconds(time_limit), 0.5 * left())
+    if budget <= 0.0:
+        return None
+    depth = _max_expr_node_count(model)
+    call = functools.partial(
+        _early_primal.run,
+        model,
+        deadline=time.perf_counter() + budget,
+        maximize=objective_sense_sign(model) < 0,
+    )
+    # Always on a thread with a deep stack: the crate calls from one of its own.
+    seed = _run_with_deep_recursion(call, depth_need=min(4000 + 8 * depth, 1_000_000))
+    return None if seed is None else np.asarray(seed.x, dtype=np.float64).tolist()
+
+
 def _ask_crate(
     model: Model,
     which: str,
@@ -46411,6 +46444,7 @@ def _ask_crate(
     abs_gap: float,
     max_nodes: Optional[int],
     start: Optional[np.ndarray],
+    find: Optional[Callable[[], Optional[list[float]]]] = None,
 ) -> Optional[SolveResult]:
     """The crate's judged answer for ``model`` as one of the class ``which``, or ``None``."""
     from discopt import _rust
@@ -46431,6 +46465,8 @@ def _ask_crate(
         start=start,
         log=logger.info if logger.isEnabledFor(logging.INFO) else None,
     )
+    if find is not None:
+        options["finder"] = find
     if which == "convex":
         options["prove_time_s"] = min(
             _CRATE_PROOF_SHARE * options["time_limit_s"], _CRATE_PROOF_MAX_S

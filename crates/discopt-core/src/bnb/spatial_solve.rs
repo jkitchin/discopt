@@ -146,6 +146,27 @@ impl fmt::Debug for Log {
     }
 }
 
+/// The caller's own way to a feasible point, asked once by the spatial search, late and
+/// only while it has none.
+#[derive(Clone)]
+pub struct PointFinder(Arc<Finds>);
+
+type Finds = dyn Fn() -> Option<Vec<f64>> + Send + Sync;
+
+impl PointFinder {
+    /// Ask `f`. It ends by itself. Its point has one value per scalar variable; it counts
+    /// if the model accepts it.
+    pub fn new(f: impl Fn() -> Option<Vec<f64>> + Send + Sync + 'static) -> Self {
+        PointFinder(Arc::new(f))
+    }
+}
+
+impl fmt::Debug for PointFinder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PointFinder")
+    }
+}
+
 /// Watches one search for its caller: logs its progress and answers whether to stop.
 /// Lines come at nodes 1, 2, 4, 8, ... and at every new best objective, all in the
 /// model's own objective.
@@ -212,6 +233,8 @@ pub struct SolveOptions {
     /// where the local solver starts, with the given integers fixed. It is a hint: no
     /// answer rests on it.
     pub start: Option<Vec<f64>>,
+    /// Where the spatial search asks for a point when it finds none itself.
+    pub finder: Option<PointFinder>,
     /// Setting this to `true` ends the search at its next node with
     /// [`SolveStatus::Interrupted`].
     pub interrupt: Option<Arc<AtomicBool>>,
@@ -296,6 +319,7 @@ impl Default for SolveOptions {
             max_nodes: usize::MAX,
             threads: 0,
             start: None,
+            finder: None,
             interrupt: None,
             log: None,
             local_options: Vec::new(),
@@ -474,6 +498,8 @@ pub(super) struct LocalSearch<'a, S: LocalSolver + ?Sized = dyn LocalSolver + 'a
     pub(super) relaxed: Option<Vec<f64>>,
     /// Whether [`Self::hunt`] has run.
     hunted: bool,
+    /// Asked at the end of it.
+    pub(super) finder: Option<PointFinder>,
     /// Time in [`Self::near_best`], its calls since the last better point, and the state
     /// of its random choices (one seed for every search; which calls are made depends on
     /// the time).
@@ -521,6 +547,7 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
             improvements: 0,
             relaxed: None,
             hunted: false,
+            finder: None,
             near: Duration::ZERO,
             near_failed: 0,
             random: 0x9e37_79b9_7f4a_7c15,
@@ -799,6 +826,10 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
         } else {
             self.many_starts(begun + time, points)
         };
+        let found = found.or_else(|| {
+            let x = (self.finder.as_ref()?.0)()?;
+            (x.len() == self.lo.len()).then(|| points.offer(&x))?
+        });
         // What it costs does not count against the calls during the search.
         self.spent += begun.elapsed();
         self.improvements += usize::from(found.is_some());
@@ -1520,6 +1551,9 @@ pub fn solve_spatial_with(
     };
     let mut search =
         local.map(|solver| LocalSearch::new(model, solver, (lo.clone(), hi.clone()), deadline));
+    if let Some(s) = search.as_mut() {
+        s.finder = opts.finder.clone();
+    }
     // The search before has looked where this would.
     if let Some(s) = search.as_mut().filter(|_| !goes_on) {
         let found = s.open(start.filter(|_| !accepted), &mut points.borrow_mut());
@@ -1886,6 +1920,46 @@ mod tests {
             "{reached} {}",
             poor.objective
         );
+    }
+
+    /// The caller's finder is asked where the search has no point, once, and the model
+    /// judges its answer.
+    #[test]
+    fn a_finder_is_asked_last_and_not_believed() {
+        let m = load("dispatch");
+        let best = solve(&m).x.unwrap();
+        let far = vec![1e6; m.n_vars];
+        let cases = [
+            (Some(best.clone()), true),
+            (Some(far), false),
+            (Some(vec![0.0]), false),
+            (None, false),
+        ];
+        for (answer, good) in cases {
+            let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let count = Arc::clone(&asked);
+            let mut points = Points {
+                check: PointCheck::new(&m).unwrap(),
+                count: 0,
+                sign: 1.0,
+                offset: 0.0,
+                best: None,
+            };
+            let (lo, hi) = root_box(&m, None).unwrap();
+            let mut never = Fixed(vec![f64::NAN; m.n_vars], vec![false; m.n_vars], 0);
+            let mut search = LocalSearch::new(&m, &mut never, (lo, hi), None);
+            search.finder = Some(PointFinder::new(move || {
+                count.fetch_add(1, Ordering::Relaxed);
+                answer.clone()
+            }));
+            search.started = Instant::now() - Duration::from_secs(3600);
+            for _ in 0..2 {
+                let found = search.during(&best, points.value(), &mut points);
+                assert!(!found.is_some_and(|_| !good));
+            }
+            assert_eq!(asked.load(Ordering::Relaxed), 1);
+            assert_eq!(points.best.is_some(), good);
+        }
     }
 
     /// Three integers in 0..=2, products of them, and one continuous variable that is linear.

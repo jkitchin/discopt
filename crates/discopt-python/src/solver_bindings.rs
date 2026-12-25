@@ -8,7 +8,9 @@
 
 use crate::expr_bindings::PyModelRepr;
 use discopt_core::expr::ModelRepr;
-use discopt_solver::{solve, solve_if_convex, BuildRefusal, Log, Solution, SolveOptions};
+use discopt_solver::{
+    solve, solve_if_convex, BuildRefusal, Log, PointFinder, Solution, SolveOptions,
+};
 use numpy::{PyArray1, PyReadonlyArray1};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -34,9 +36,10 @@ impl Drop for Ended<'_> {
 ///
 /// Returns a dict with `status`, `method`, `x`, `objective`, `bound`, `nodes`,
 /// `local_calls` and `rejected_points`. Raises `ValueError` naming what a refused model
-/// holds. `log` is called with each line of the search's progress.
+/// holds. `log` is called with each line of the search's progress, and `finder` without
+/// arguments if a spatial search has no point after a while; it returns one, or `None`.
 #[pyfunction]
-#[pyo3(signature = (repr, time_limit_s=None, rel_gap=1e-4, abs_gap=1e-6, max_nodes=None, threads=1, start=None, log=None))]
+#[pyo3(signature = (repr, time_limit_s=None, rel_gap=1e-4, abs_gap=1e-6, max_nodes=None, threads=1, start=None, log=None, finder=None))]
 #[allow(clippy::too_many_arguments)]
 pub fn solve_model_py<'py>(
     py: Python<'py>,
@@ -48,6 +51,7 @@ pub fn solve_model_py<'py>(
     threads: usize,
     start: Option<PyReadonlyArray1<'py, f64>>,
     log: Option<PyObject>,
+    finder: Option<PyObject>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let interrupt = Arc::new(AtomicBool::new(false));
     let opts = SolveOptions {
@@ -61,6 +65,7 @@ pub fn solve_model_py<'py>(
             .transpose()?,
         interrupt: Some(interrupt.clone()),
         log: log.map(lines_to),
+        finder: finder.map(points_from),
         ..SolveOptions::default()
     };
     let s = watched(py, repr, &interrupt, |model| solve(model, &opts))?;
@@ -104,6 +109,19 @@ pub fn solve_if_convex_py<'py>(
         solve_if_convex(model, &opts, prove_time)
     })?;
     found.map(|s| as_dict(py, s)).transpose()
+}
+
+/// A finder that calls `f`. An exception in it is reported and is no point.
+fn points_from(f: PyObject) -> PointFinder {
+    PointFinder::new(move || {
+        Python::with_gil(|py| {
+            let x = f.call0(py).and_then(|x| x.extract::<Option<Vec<f64>>>(py));
+            x.unwrap_or_else(|e| {
+                e.write_unraisable(py, None);
+                None
+            })
+        })
+    })
 }
 
 /// A log that calls `f` with each line.

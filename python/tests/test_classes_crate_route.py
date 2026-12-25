@@ -19,6 +19,7 @@ import scipy.sparse as sp
 from discopt import _rust, operators
 from discopt.modeling.core import Model, from_nl, objective_sense_sign
 from discopt.solver_tuning import SolverTuning
+from discopt.validation.feasibility import verify_point
 
 DATA = Path(__file__).parent / "data"
 
@@ -442,6 +443,28 @@ def test_a_model_without_an_answer_from_the_crate_gets_one():
     m.minimize((x - 1) ** 2)
     r = m.solve(time_limit=30)
     assert r.objective == pytest.approx(1.0, abs=1e-5)
+
+
+def test_the_crate_is_given_a_way_to_a_first_point(monkeypatch):
+    """The pass of ``discopt._early_primal``, unless the caller gave a point."""
+    kept = {}
+
+    def solver(repr_, **options):
+        kept.update(options)
+        raise ValueError("not this one")
+
+    monkeypatch.setattr(_rust, "solve_model_py", solver)
+    m = Model("integers and products")
+    n = m.integer("n", lb=0, ub=5)
+    x = m.continuous("x", lb=0, ub=5)
+    m.maximize(n * x)
+    m.subject_to(n + x <= 5.5)
+    assert m.solve(time_limit=30).gap_certified
+    point = kept["finder"]()
+    assert verify_point(m, point).ok
+    kept.clear()
+    m.solve(time_limit=30, initial_solution={n: 1, x: 1})
+    assert kept["start"] is not None and "finder" not in kept
 
 
 def test_an_open_linear_search_goes_on(crate, monkeypatch):

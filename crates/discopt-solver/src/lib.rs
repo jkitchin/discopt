@@ -69,7 +69,9 @@ pub use case_search::ChoiceOptions;
 pub use direct::DirectOptions;
 pub use discopt_core::bnb::outer_approx::{OaCuts, OaOptions, OaStart, OaStep};
 pub use discopt_core::bnb::spatial_build::{BuildRefusal, RefusalKind};
-pub use discopt_core::bnb::spatial_solve::{Log, Solution, SolveMethod, SolveOptions, SolveStatus};
+pub use discopt_core::bnb::spatial_solve::{
+    Log, PointFinder, Solution, SolveMethod, SolveOptions, SolveStatus,
+};
 pub use discopt_core::expr::{ObjectiveSense, VarType};
 pub use discopt_core::operator::{check as check_operator, Operator};
 pub use files::ModelFile;
