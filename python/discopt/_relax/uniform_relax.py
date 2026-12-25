@@ -504,6 +504,9 @@ class UniformRelaxation:
     # #2423: ``w -> (r0..r3)``, the 4 ``_emit_1d`` rows of a multi-column square
     # recorded in ``linform_square_specs`` (``DISCOPT_KERNEL_SQUARE_ROWS``).
     square_emit_rows: dict = dataclasses.field(default_factory=dict)
+    #: #2892: ``{aux: rows}``, the 4 rows :func:`_emit_1d` wrote for ``aux``; ``()`` when
+    #: it wrote for that column more than once. Read under ``DISCOPT_KERNEL_POWER_ROWS``.
+    atom_emit_rows: dict = dataclasses.field(default_factory=dict)
     # #2421: under ``record_lift_cols`` (with ``skip_convex_lift``), the columns of
     # every node the default build lifts to an exact convex/concave OA aux. The
     # native kernel relaxes such a node by its atoms instead (looser): the producer
@@ -1295,6 +1298,8 @@ class _Builder:
         self.blf_held_rows: dict[int, tuple[int, ...]] = {}
         self.blf_emit_rows: dict[int, tuple[int, ...]] = {}
         self.square_emit_rows: dict[int, tuple[int, ...]] = {}
+        # #2892 (see ``UniformRelaxation.atom_emit_rows``).
+        self.atom_emit_rows: dict[int, tuple[int, ...]] = {}
         # #2421 (see ``UniformRelaxation.abs_kernel_specs``).
         self.abs_kernel_specs: list[tuple[int, int, float, float, int]] = []
         self.linform_square_specs: list[tuple[int, dict, float]] = []
@@ -2900,6 +2905,27 @@ def _emit_1d(
     fp: Callable[[float], float],
     curv: Optional[str],
     pole: bool = False,
+) -> bool:
+    """:func:`_emit_1d_rows`, with the rows it wrote recorded in ``ctx.atom_emit_rows``."""
+    n0 = len(ctx.rows)
+    tight = _emit_1d_rows(ctx, w, lt, lo, hi, f, fp, curv, pole)
+    n1 = len(ctx.rows)
+    if n1 > n0:
+        once = n1 == n0 + 4 and int(w) not in ctx.atom_emit_rows
+        ctx.atom_emit_rows[int(w)] = tuple(range(n0, n1)) if once else ()
+    return tight
+
+
+def _emit_1d_rows(
+    ctx: _Builder,
+    w: int,
+    lt: LinForm,
+    lo: float,
+    hi: float,
+    f: Callable[[float], float],
+    fp: Callable[[float], float],
+    curv: Optional[str],
+    pole: bool,
 ) -> bool:
     """Emit the sound 1-D envelope of ``w = f(t)`` with ``t = lt ∈ [lo, hi]``.
 
@@ -6361,6 +6387,7 @@ def build_uniform_relaxation(
         blf_held_rows=dict(ctx.blf_held_rows),
         blf_emit_rows=dict(ctx.blf_emit_rows),
         square_emit_rows=dict(ctx.square_emit_rows),
+        atom_emit_rows=dict(ctx.atom_emit_rows),
         lift_certified_cols=frozenset(ctx.lift_certified_cols),
         norm_specs=dict(ctx.norm_specs),
         linform_square_specs=list(ctx.linform_square_specs),

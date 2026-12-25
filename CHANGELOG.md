@@ -43,6 +43,9 @@ The release procedure that produces these entries is documented in
   in 30 s and is sometimes solved. The declared bounds are restored after the solve. `DISCOPT_OPEN_FACTOR_BOUNDS=0` opts out.
 - **The LP-guided dive uses the Rust simplex also when `highspy` is installed (#2892).** On the 20
   gastrans582 instances, 12 are solved in 30 s instead of 7. `DISCOPT_LP_DIVE_ENGINE=highs` restores HiGHS.
+- **A constraint like `x**2 - x <= 5` no longer keeps a model off the native spatial kernel (#2892).** A row over a
+  power and its own variable was mistaken for part of the power's relaxation. `DISCOPT_KERNEL_POWER_ROWS=0` restores
+  the old behaviour.
 - **A point or proof the solve already has is used at once (#2892).** The dive's point ends the first
   heuristics phase, the spatial kernel searches only briefly for a start when it holds one, and a model handed to the
   convex route skips the phase.

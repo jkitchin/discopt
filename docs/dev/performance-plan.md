@@ -21702,6 +21702,10 @@ most of the remaining potential lay in these two lists was wrong: at most these
 
 ### 148.1 Presolve is not the missing piece (falsified)
 
+**Retracted for gastrans582 (section 228.2, 2026-12-25).** `writeProblem(trans=True)` to `.nl` keeps the fixed and
+aggregated columns, so the gastrans rows of the table below did not test a reduced model. On the truly reduced
+models discopt solves most of them in 6 to 9 s. The other rows used the same call and were not re-checked.
+
 Hypothesis: weak presolve is the root cause. SCIP's presolve takes gastrans
 from 2186 variables to 599, crudeoil to 497, carton9 to 105; with presolve off,
 SCIP's first crudeoil point moves from 0.2 s to 39.5 s.
@@ -29751,31 +29755,18 @@ the 6 feasible instances still open got a point.
 integer columns, against 238 free after our propagation, and 584 active columns (1046 by dual fixing); an OBBT LP then takes
 2 ms, 23 OBBT calls and a restart prove infeasibility in 2 nodes. Four of our OBBT rounds (40 s) shrink
 the box steadily but leave 220 integers free. Section 148.1 had found that SCIP's presolved
-model did not help discopt on `mild10_95` and `warm15_95`; that was repeated here with the current engine.
+model did not help discopt on `mild10_95` and `warm15_95`; section 228.2 retracts that.
 
-*Measured: discopt on SCIP's presolved model* (`writeProblem(trans=True)`, `.nl`; 598 to 614 columns and 74 to 80
-integers against 2186 and 250; 30 s, one solve at a time, arms interleaved, 2 repetitions). SCIP reaches the known
-status from 9 of the 10 written files (`cool14_95` ran to its 100 s limit).
+*Retracted: "discopt on SCIP's presolved model" (6 of 20 certified against 5 of 20).* An earlier version of this section
+reported that run as a test of a perfect presolve. It was not one, for two reasons. `writeProblem(trans=True)` to `.nl`
+writes the fixed and aggregated variables as columns too, with their aggregations as equations: discopt was given 2186
+columns, not 614. And the native kernel declined every one of those models, so the LP dive ran on the serial Python engine
+(52 to 65 nodes in 24 s against 234 to 283 in 15 s on the original). Section 148.1 used the same writer, so its conclusion
+rests on the same mistake.
 
-| certified runs | original | presolved |
-|---|---|---|
-| the 8 open instances | 1 of 16 (`cool14`) | 5 of 16 (`cold17` 2, `cold17_95`, `cool12_95`, `cool14_95` 1 each) |
-| controls `cool12`, `mild10` | 4 of 4 | 1 of 4 |
-| all | 5 of 20 | 6 of 20 |
-
-So a perfect copy of SCIP's presolve moves which instances finish more than how many. No run of `freezing27`,
-`freezing27_95` or `freezing30_95` finished in either arm. In the two logged presolved solves that found a point, it came
-from `oa_rounding` at 16.5 s, not from the dive.
-
-*Which reduction shrinks the model: aggregation, not dual fixing.* Falsifies the earlier plan to port dual fixing. SCIP's presolve of
-`cold17` with one group of reductions off, and certified runs of `cold17`, `cold17_95`, `cool12_95` (2 repetitions):
-
-| | columns | integers | certified |
-|---|---|---|---|
-| all | 614 | 80 | 4 of 6 |
-| no dual reductions | 672 | 87 | 4 of 6 |
-| no probing, no OBBT | 733 | 133 | not run |
-| no aggregation | 1450 | 192 | 0 of 6 |
+*Which reduction shrinks the model: aggregation, not dual fixing.* SCIP's presolve of `cold17` with one group of reductions off:
+614 columns and 80 integers with all, 672 and 87 without dual reductions, 733 and 133 without probing and OBBT, 1450 and
+192 without aggregation.
 
 Our Rust orchestrator takes `cold17` from 2186 to 2096 columns in 0.9 s: 90 aggregated, 583 fixed but kept as columns.
 
@@ -29807,3 +29798,41 @@ loss.
 
 `DISCOPT_HEUR_FIRST_ROUTE_SKIP` alone, on the 75 of 220 convex-routed models where the phase's own proof fails: certified 69 = 69, wall ratio
 1.013 (sd of the log 0.112), 0 wrong in 298 comparisons. It is kept ON because `ibs2` needs it.
+
+### 228.2 The dive on reduced models: presolve is what gastrans582 needs (2026-12-25)
+
+Question: why did the LP dive not profit from SCIP's presolved models? Because they were not reduced, and because
+the native kernel declined them (section 228.1, retraction). Truly reduced files were built by writing the
+presolved problem without its fixed and aggregated columns (598 to 614 columns, 74 to 80 integers, about 1000 rows;
+SCIP reproduces the known status on 9 of 10, the tenth hit its time limit). All runs here: 30 s, one solve at a time.
+
+**`DISCOPT_KERNEL_POWER_ROWS`, default ON.** A model row over a power and its own column (`x**2 - x <= 5`)
+has the support of an envelope row, so the producer counted 5 envelope rows, wanted 4 and declined the whole model.
+Aggregation leaves many such rows. The build now records the four rows it wrote and the producer claims those. No model
+of the 495-model corpus is newly admitted, and a model admitted before gets the same rows. On 230 random
+models that only the flag admits, bounds and certified values agree with the Python tree on all. Graduated as neutral and a
+prerequisite: without it the dive runs on the serial Python engine on every reduced gastrans582 model. The 6 to 9 s solves below do
+not depend on it.
+
+**The reduced models are easy.** Default solve on the reduced files, 2 repetitions: `cold17`, `cold17_95`, `cool12`,
+`cool12_95`, `cool14`, `cool14_95` in 6.3 to 8.0 s, `freezing30_95` in 8.7 s, `mild10` in 18.8 s in one of two. On the originals,
+six of these eight time out. The point comes from `nl_dive` in about 0.5 s, which finds nothing on the
+originals. The infeasible `freezing27` and `freezing27_95` stay open on the reduced files too.
+
+**Retired: two branching rules in the LP dive.** Rounding up the integer nearest its next value, instead of fixing
+every integer the LP has integral, finds points where the old rule does not and loses others. On all workers: 4 of the 8 open
+models in 2 of 2 repetitions, but `cool12`, `freezing30` and `warm15_95` lost. On two of three workers: 23 certified of 40
+in both arms, `mild10_95` lost in both repetitions. Bar 1 fails and the net is zero, so the code was removed. On reduced models
+the two-rule dive alone found a point on 8 of 8 in 24 s against 2 of 8 for the old rule (1 repetition), so it is worth measuring again once a
+presolve produces such models.
+
+**What our own presolve does.** `DISCOPT_PRESOLVE_APPLY=1` takes `cold17` from 2186 to 1300 columns and 250 to 170
+integers in 0.04 s. Alternating bound propagation with the same Rust pass, with its existing `bound_fixed` and
+`nonlinear_affine` options on, reaches 830 columns, 159 integers and 2510 rows in 0.33 s. That is not enough: 4 of the 8
+feasible models solved, in 20 to 27 s. Of the 1717 linear rows left, 610 are redundant on the
+propagated box and 216 are parallel to another row; SCIP's 1036 rows contain neither. 518 of the rest have two columns.
+A round of OBBT brings the integers to 125 and the columns to 772, in 8 s.
+
+Next, in this order: remove redundant and parallel rows, turn two-column inequalities that imply an equality into an
+aggregation, probe the binaries, and run it all to a fixed point before the solve. Kill criterion: on the
+result, `nl_dive` does not find the points it finds on SCIP's reduced files.
