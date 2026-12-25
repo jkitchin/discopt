@@ -47,7 +47,11 @@ pub struct Point<'a> {
     column: &'a [usize],
 }
 
-impl Point<'_> {
+impl<'a> Point<'a> {
+    pub(crate) fn new(model: u64, x: &'a [f64], column: &'a [usize]) -> Self {
+        Point { model, x, column }
+    }
+
     /// The value of `v`.
     pub fn value(&self, v: Var) -> Result<f64, ModelError> {
         if v.model != self.model {

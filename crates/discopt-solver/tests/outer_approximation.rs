@@ -3,7 +3,8 @@
 use discopt_solver::ObjectiveSense::{Maximize, Minimize};
 use discopt_solver::VarType::{Binary, Continuous, Integer};
 use discopt_solver::{
-    Expr, Model, ModelError, OaCuts, OaOptions, OaStep, Outcome, RefusalKind, SolveStatus, Var,
+    Expr, Model, ModelError, OaAnswer, OaCuts, OaOptions, OaStart, OaStep, Outcome, RefusalKind,
+    SolveStatus, Var,
 };
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -53,6 +54,24 @@ fn variants() -> Vec<OaOptions> {
         step(OaStep::Infinity),
         step(OaStep::Lagrangian),
         step(OaStep::Proximal),
+        OaOptions {
+            exclude: true,
+            start: OaStart::Rounded,
+            ..step(OaStep::Newton)
+        },
+        OaOptions {
+            start: OaStart::Largest,
+            ..step(OaStep::Curvature)
+        },
+        OaOptions::shot(),
+        OaOptions {
+            exclude: true,
+            reduction: 0.5,
+            max_cuts: 2,
+            cut_share: 0.5,
+            relax: true,
+            ..base()
+        },
     ]
 }
 
@@ -126,7 +145,13 @@ fn compare(first: u64) {
         let m = random(seed);
         let whole = m.solve().unwrap();
         infeasible += usize::from(whole.status == SolveStatus::Infeasible);
-        for how in variants() {
+        // The last ones take a master with more rows, or several of them, a round.
+        let few = if seed > 12 {
+            variants().len() - 4
+        } else {
+            usize::MAX
+        };
+        for how in variants().into_iter().take(few) {
             let found = m.solve_outer_approximation(&how).unwrap();
             agree(&found, &whole, &format!("{seed} {how:?}"));
             searched += usize::from(found.status == SolveStatus::Optimal && found.nodes > 0);
@@ -224,4 +249,227 @@ fn what_is_not_convex_is_refused_by_name() {
         m.solve_outer_approximation(&bad),
         Err(ModelError::BadOption { .. })
     ));
+}
+
+/// 1 for a minimum, and room for the tolerances around its optimum.
+fn sense(seed: u64, best: f64) -> (f64, f64) {
+    let sign = if seed % 2 == 0 { 1.0 } else { -1.0 };
+    (sign, 1.1e-4 * best.abs().max(1.0))
+}
+
+#[test]
+fn a_bound_with_a_condition_is_never_the_bound_of_the_model() {
+    let (mut rounds, mut beyond, mut none) = (0, 0, 0);
+    for seed in [1, 2, 3, 4, 6, 7] {
+        let m = random(seed);
+        let whole = m.solve().unwrap();
+        for (reduction, exclude) in [(0.9, false), (0.0, true)] {
+            let how = OaOptions {
+                reduction,
+                exclude,
+                start: OaStart::Rounded,
+                ..OaOptions::default()
+            };
+            let found = m.solve_outer_approximation_with(&how, &mut |round| {
+                let Some(best) = whole.objective else {
+                    return Ok(OaAnswer::default());
+                };
+                let (sign, room) = sense(seed, best);
+                if let Some(b) = round.bound {
+                    assert!(sign * b <= sign * best + room, "{seed} {how:?} {b} {best}");
+                    rounds += 1;
+                }
+                beyond += usize::from(sign * round.master_bound > sign * best + room);
+                none += usize::from(round.points.is_empty());
+                Ok(OaAnswer::default())
+            });
+            agree(&found.unwrap(), &whole, &format!("{seed} {how:?}"));
+        }
+    }
+    assert!(
+        rounds > 20 && beyond > 5 && none > 0,
+        "{rounds} {beyond} {none}"
+    );
+}
+
+#[test]
+fn a_solve_that_stalls_or_repeats_ends_with_a_valid_bound() {
+    let mut open = 0;
+    for seed in [1, 2, 3, 4, 6, 7] {
+        let m = random(seed);
+        let whole = m.solve().unwrap();
+        let slow = OaOptions {
+            cuts: OaCuts::MasterPoint,
+            max_cuts: 1,
+            ..OaOptions::default()
+        };
+        for how in [
+            OaOptions {
+                stall_rounds: 1,
+                ..slow.clone()
+            },
+            OaOptions {
+                stop_on_repeat: true,
+                ..slow
+            },
+        ] {
+            let found = m.solve_outer_approximation(&how).unwrap();
+            if found.status != SolveStatus::NodeLimit {
+                agree(&found, &whole, &format!("{seed} {how:?}"));
+                continue;
+            }
+            open += 1;
+            let best = whole.objective.unwrap();
+            let (sign, room) = sense(seed, best);
+            assert!(sign * found.bound.unwrap() <= sign * best + room);
+        }
+    }
+    assert!(open > 1, "{open}");
+}
+
+/// `min (x - 1.3)^2 + (n - 2.6)^2 + n` over `x + n >= 3`, integer `n`: 2.45 at `(1.3, 2)`.
+fn small() -> (Model, Var, Var) {
+    let mut m = Model::new();
+    let x = m.add_var(Continuous, 0.0, 4.0).unwrap();
+    let n = m.add_var(Integer, 0.0, 9.0).unwrap();
+    m.add_constraint(3.0, x + n, INF).unwrap();
+    let cost = (x - 1.3).pow(2.0) + (n - 2.6).pow(2.0) + n;
+    m.set_objective(Minimize, cost).unwrap();
+    (m, x, n)
+}
+
+#[test]
+fn a_hook_adds_points_rows_and_bounds() {
+    let (m, x, n) = small();
+    let how = OaOptions {
+        cuts: OaCuts::MasterPoint,
+        ..OaOptions::default()
+    };
+    let best = 0.6f64.powi(2) + 2.0;
+    let mut calls = 0;
+    let s = m
+        .solve_outer_approximation_with(&how, &mut |round| {
+            calls += 1;
+            assert_eq!(round.round, calls);
+            Ok(OaAnswer {
+                points: vec![vec![(n, 2.0), (x, 1.3)]],
+                rows: vec![(1.0, 1.0 * n, 3.0)],
+                bound: Some(best),
+                ..OaAnswer::default()
+            })
+        })
+        .unwrap();
+    assert_eq!((s.status, calls), (SolveStatus::Optimal, 1), "{s:?}");
+    assert!((s.objective.unwrap() - best).abs() < 1e-6, "{s:?}");
+    // The caller's rows alone, until nothing else is left.
+    let s = m
+        .solve_outer_approximation_with(&how, &mut |_| {
+            Ok(OaAnswer {
+                rows: vec![(-INF, x + n, 3.4)],
+                ..OaAnswer::default()
+            })
+        })
+        .unwrap();
+    assert!((s.objective.unwrap() - best).abs() < 1e-4, "{s:?}");
+    // What a point contradicts is refused, not reported.
+    let wrong = m.solve_outer_approximation_with(&how, &mut |_| {
+        Ok(OaAnswer {
+            bound: Some(best + 1.0),
+            points: vec![vec![(n, 2.0), (x, 1.3)]],
+            ..OaAnswer::default()
+        })
+    });
+    match wrong {
+        Err(ModelError::Refused(why)) => assert_eq!(why.kind, RefusalKind::Option),
+        other => panic!("{other:?}"),
+    }
+    let mut stopped = 0;
+    for seed in [2, 4, 6, 8] {
+        let m = random(seed);
+        let s = m.solve_outer_approximation_with(&how, &mut |_| {
+            Ok(OaAnswer {
+                stop: true,
+                ..OaAnswer::default()
+            })
+        });
+        let (s, whole) = (s.unwrap(), m.solve().unwrap());
+        if s.status == SolveStatus::Interrupted {
+            stopped += 1;
+            let best = whole.objective.unwrap();
+            assert!(s.bound.unwrap() <= best + sense(seed, best).1, "{s:?}");
+        }
+    }
+    assert!(stopped > 0);
+    let curved = m.solve_outer_approximation_with(&how, &mut |_| {
+        Ok(OaAnswer {
+            rows: vec![(-INF, x.pow(2.0), 9.0)],
+            ..OaAnswer::default()
+        })
+    });
+    assert!(matches!(curved, Err(ModelError::BadOption { .. })));
+    let failed = m.solve_outer_approximation_with(&how, &mut |_| Err(ModelError::NoPoint));
+    assert!(matches!(failed, Err(ModelError::NoPoint)));
+}
+
+#[test]
+fn a_hook_reads_the_model_as_given_when_another_form_is_solved() {
+    // Convex only once the equation loses a side.
+    let mut m = Model::new();
+    let t = m.add_var(Continuous, -INF, INF).unwrap();
+    let x = m.add_var(Continuous, 0.0, 4.0).unwrap();
+    let n = m.add_var(Integer, 0.0, 9.0).unwrap();
+    m.add_constraint(3.0, x + n, INF).unwrap();
+    let cost = (x - 1.3).pow(2.0) + (n - 2.6).pow(2.0) + n;
+    m.add_constraint(0.0, cost - t, 0.0).unwrap();
+    m.set_objective(Minimize, 1.0 * t).unwrap();
+    let how = OaOptions {
+        cuts: OaCuts::MasterPoint,
+        ..OaOptions::default()
+    };
+    let mut asked = 0;
+    let s = m
+        .solve_outer_approximation_with(&how, &mut |round| {
+            for p in &round.points {
+                asked += 1;
+                assert!(p.evaluate(&(x + n))? >= 3.0 - 1e-6);
+            }
+            assert!(round.bound.is_none_or(|b| b <= 2.36 + 1e-3));
+            Ok(OaAnswer {
+                points: vec![vec![(n, 2.0)]],
+                ..OaAnswer::default()
+            })
+        })
+        .unwrap();
+    assert!(asked > 0);
+    assert_eq!(s.status, SolveStatus::Optimal);
+    assert!((s.objective.unwrap() - 2.36).abs() < 1e-3, "{s:?}");
+}
+
+#[test]
+fn choices_without_close_bounds_cannot_be_left_out() {
+    let how = OaOptions {
+        exclude: true,
+        ..OaOptions::default()
+    };
+    let mut m = Model::new();
+    let n = m.add_var(Integer, -1e7, 1e7).unwrap();
+    m.set_objective(Minimize, (0.001 * n - 0.4).pow(2.0) + 0.0001 * n)
+        .unwrap();
+    match m.solve_outer_approximation(&how) {
+        Err(ModelError::Refused(why)) => assert_eq!(why.kind, RefusalKind::BadBox),
+        other => panic!("{other:?}"),
+    }
+    for how in [
+        OaOptions {
+            reduction: 1.0,
+            ..OaOptions::default()
+        },
+        OaOptions {
+            cut_share: 0.0,
+            ..OaOptions::default()
+        },
+    ] {
+        let found = m.solve_outer_approximation(&how);
+        assert!(matches!(found, Err(ModelError::BadOption { .. })));
+    }
 }

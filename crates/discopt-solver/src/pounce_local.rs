@@ -228,6 +228,40 @@ impl LocalSolver for PounceLocal {
         let both = last.lower[..self.n_vars].iter().zip(&last.upper);
         Some(both.map(|(l, u)| l - u).collect())
     }
+
+    fn curvature(&mut self) -> Option<Vec<(usize, usize, f64)>> {
+        // The columns of a use of the caller's operator are none of the model.
+        if !self.uses.is_empty() {
+            return None;
+        }
+        let last = self.last.borrow();
+        let last = last.as_ref()?;
+        let mut nlp = self.nlp.clone();
+        let info = nlp.get_nlp_info()?;
+        entries(info.nnz_h_lag, info.index_style, &mut |mode| {
+            nlp.eval_h(Some(&last.x), true, 1.0, Some(&last.rows), true, mode)
+        })
+    }
+}
+
+/// The entries of a sparse matrix that `fill` writes, by row and column from 0.
+fn entries(
+    nnz: i32,
+    style: IndexStyle,
+    fill: &mut dyn FnMut(SparsityRequest<'_>) -> bool,
+) -> Option<Vec<(usize, usize, f64)>> {
+    let nnz = nnz as usize;
+    let (mut rows, mut cols) = (vec![0; nnz], vec![0; nnz]);
+    let mut values = vec![0.0; nnz];
+    let (irow, jcol) = (&mut rows[..], &mut cols[..]);
+    let fine = fill(SparsityRequest::Structure { irow, jcol })
+        && fill(SparsityRequest::Values {
+            values: &mut values,
+        });
+    let first = i32::from(style == IndexStyle::Fortran);
+    let at = |k: i32| (k - first) as usize;
+    let all = rows.iter().zip(&cols).zip(values);
+    fine.then(|| all.map(|((&r, &c), v)| (at(r), at(c), v)).collect())
 }
 
 /// The solution of the last run that converged, and its multipliers.
@@ -290,6 +324,12 @@ fn solve_dense(matrix: &mut [f64], rhs: &mut [f64]) -> Option<Vec<f64>> {
 }
 
 impl PounceLocal {
+    /// The multiplier of each row at the solution of the last call, above 0 where the upper
+    /// side holds the objective up; none if that did not converge.
+    pub(crate) fn row_multipliers(&self) -> Option<Vec<f64>> {
+        self.last.borrow().as_ref().map(|last| last.rows.clone())
+    }
+
     /// The multipliers of the rows of `model`, the one this was made from, and the
     /// reduced costs of its variables, in its own sense: rates of the objective per unit
     /// of a side or a bound. `None` when a solve from `x` does not converge.
@@ -400,25 +440,9 @@ impl PounceLocal {
                 }
             }
         };
-        let entries = |nnz: i32, fill: &mut dyn FnMut(SparsityRequest<'_>) -> bool| {
-            let nnz = nnz as usize;
-            let (mut rows, mut cols) = (vec![0; nnz], vec![0; nnz]);
-            let mut values = vec![0.0; nnz];
-            let (irow, jcol) = (&mut rows[..], &mut cols[..]);
-            let fine = fill(SparsityRequest::Structure { irow, jcol })
-                && fill(SparsityRequest::Values {
-                    values: &mut values,
-                });
-            let first = i32::from(info.index_style == IndexStyle::Fortran);
-            let at = |k: i32| (k - first) as usize;
-            let all = rows.iter().zip(&cols).zip(values);
-            fine.then(|| {
-                all.map(|((&r, &c), v)| (at(r), at(c), v))
-                    .collect::<Vec<_>>()
-            })
-        };
+        let style = info.index_style;
         let (at, forces) = (&last.x[..], &last.rows[..]);
-        for (r, c, v) in entries(info.nnz_h_lag, &mut |mode| {
+        for (r, c, v) in entries(info.nnz_h_lag, style, &mut |mode| {
             nlp.eval_h(Some(at), true, 1.0, Some(forces), true, mode)
         })? {
             put(r, c, v);
@@ -426,7 +450,7 @@ impl PounceLocal {
                 put(c, r, v);
             }
         }
-        for (r, c, v) in entries(info.nnz_jac_g, &mut |mode| {
+        for (r, c, v) in entries(info.nnz_jac_g, style, &mut |mode| {
             nlp.eval_jac_g(Some(at), true, mode)
         })? {
             put(n + r, c, v);

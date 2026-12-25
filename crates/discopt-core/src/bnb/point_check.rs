@@ -283,6 +283,16 @@ impl<'m> PointCheck<'m> {
         cols
     }
 
+    /// The value and the gradient at `x` of the objective (`row` is `None`) or of the body of
+    /// a row.
+    pub fn linearize(&mut self, row: Option<usize>, x: &[f64]) -> (f64, Vec<(usize, f64)>) {
+        let r = row.map_or(0, |r| r + 1);
+        let value = self.value(r, x);
+        let columns = self.gradient(r);
+        let slopes = columns.into_iter().map(|j| (j, self.grad[j])).collect();
+        (value, slopes)
+    }
+
     /// Largest violation row `r` may carry at `x`, given that its body must move in
     /// direction `-dir`.
     fn allowance(&mut self, r: usize, x: &[f64], rhs: f64, dir: f64) -> f64 {

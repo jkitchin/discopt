@@ -1,13 +1,86 @@
 //! Outer approximation over several trees (#2610): the models it takes and what it asks of
 //! its options. The rounds are in [`discopt_core::bnb::outer_approx`].
 
-use crate::{convex_only, linear, unstarted, Model, ModelError, Outcome};
-use discopt_core::bnb::outer_approx::OaOptions;
+use crate::kept::Places;
+use crate::{convex_only, linear, unstarted, Model, ModelError, Outcome, Point, Rows, Var};
+use discopt_core::bnb::outer_approx::{OaHook, OaOptions, OaReply};
 use discopt_core::bnb::spatial_build::{BuildRefusal, RefusalKind};
 use discopt_core::bnb::spatial_solve::{Solution, SolveOptions};
 use discopt_core::clock;
 use discopt_core::expr::ModelRepr;
 use std::time::Instant;
+
+/// What a round of [`Model::solve_outer_approximation_with`] shows, in the model's own
+/// objective.
+pub struct OaEvent<'a> {
+    /// Rounds so far, this one among them.
+    pub round: usize,
+    /// The bound of the model.
+    pub bound: Option<f64>,
+    /// The bound of this round's MILP. With [`OaOptions::exclude`] or
+    /// [`OaOptions::reduction`] it holds only for the points these ask for, and it is
+    /// infinite where there is none.
+    pub master_bound: f64,
+    /// The best point and its value.
+    pub best: Option<(Point<'a>, f64)>,
+    /// The points of the MILP, its last one first: they keep the cuts so far.
+    pub points: Vec<Point<'a>>,
+}
+
+/// What the caller adds to a round.
+///
+/// Rows and a bound are taken at their word, and the answer of the solve is only as good as
+/// they are. The solve is refused if a point it finds contradicts them.
+#[derive(Clone, Debug, Default)]
+pub struct OaAnswer {
+    /// End the solve, as an interrupt does.
+    pub stop: bool,
+    /// Points to try, by the variables that are known. Each is checked, and the NLP is
+    /// solved with its integers.
+    pub points: Vec<Vec<(Var, f64)>>,
+    /// Linear constraints that every point of the model keeps.
+    pub rows: Rows,
+    /// A bound of the model.
+    pub bound: Option<f64>,
+}
+
+impl OaAnswer {
+    /// By column.
+    fn read(self, model: &Model, places: &Places) -> Result<OaReply, ModelError> {
+        let mut out = OaReply {
+            stop: self.stop,
+            bound: self.bound,
+            ..OaReply::default()
+        };
+        for point in self.points {
+            let mut x = vec![f64::NAN; places.columns.len()];
+            for (v, value) in point {
+                model.var(v)?;
+                x[places.column[v.slot]] = value;
+            }
+            out.points.push(x);
+        }
+        for (lower, body, upper) in self.rows {
+            let body = model.checked_body(lower, &body, upper)?;
+            if body.nonlinear.is_some() {
+                return Err(ModelError::BadOption {
+                    name: "rows".into(),
+                    value: "a nonlinear body".into(),
+                    why: "a round takes linear constraints".into(),
+                });
+            }
+            for (sign, side) in [(-1.0, lower), (1.0, upper)] {
+                if side.is_finite() {
+                    let terms = body.terms.iter();
+                    let terms = terms.map(|&(slot, a)| (places.column[slot], sign * a));
+                    let rhs = sign * (side - body.constant);
+                    out.rows.push((terms.collect(), rhs));
+                }
+            }
+        }
+        Ok(out)
+    }
+}
 
 impl Model {
     /// Solve a convex model by outer approximation over several trees: a MILP over linear
@@ -15,8 +88,8 @@ impl Model {
     /// the variants. The answer means what that of [`solve`](Self::solve) means.
     ///
     /// `solve` refines a single tree instead; try that first. Here every tree is searched to
-    /// the end before the next cuts. A linear model is one MILP. A model not proven convex, as it stands or as the
-    /// crate can rewrite it, is refused ([`RefusalKind::NotConvex`]).
+    /// the end before the next cuts, unless an option says else. A linear model is one MILP. A
+    /// model not proven convex, as it stands or as the crate can rewrite it, is refused ([`RefusalKind::NotConvex`]).
     ///
     /// ```
     /// use discopt_solver::{Model, OaOptions, ObjectiveSense, VarType};
@@ -31,36 +104,95 @@ impl Model {
     /// # Ok::<(), discopt_solver::ModelError>(())
     /// ```
     pub fn solve_outer_approximation(&self, how: &OaOptions) -> Result<Outcome, ModelError> {
-        let bad = |name: &str, value: String, why: &str| ModelError::BadOption {
-            name: name.into(),
-            value,
-            why: why.into(),
-        };
-        if !(how.level > 0.0 && how.level < 1.0) {
-            let why = "it lies between 0 and 1";
-            return Err(bad("level", how.level.to_string(), why));
-        }
-        if !(how.master_gap >= 0.0 && how.master_gap.is_finite()) {
-            let why = "it is a number not below 0";
-            return Err(bad("master_gap", how.master_gap.to_string(), why));
-        }
-        if how.points == 0 {
-            return Err(bad("points", "0".into(), "at least one point is used"));
-        }
-        self.solve_by(|model, opts| solve(model, opts, how))
+        check(how)?;
+        self.solve_by(|model, opts| solve(model, opts, how, None))
     }
+
+    /// [`solve_outer_approximation`](Self::solve_outer_approximation), with `hook` called
+    /// after the MILP of every round. An error of the hook ends the solve with it. A linear
+    /// model has no rounds.
+    pub fn solve_outer_approximation_with(
+        &self,
+        how: &OaOptions,
+        hook: &mut dyn FnMut(&OaEvent) -> Result<OaAnswer, ModelError>,
+    ) -> Result<Outcome, ModelError> {
+        check(how)?;
+        let mut failed = None;
+        let found = self.solve_placed(|model, opts, places| {
+            let (id, column) = (self.id, &places.column[..]);
+            solve(
+                model,
+                opts,
+                how,
+                Some(&mut |round| {
+                    let event = OaEvent {
+                        round: round.round,
+                        bound: round.bound,
+                        master_bound: round.master_bound,
+                        best: round.best.map(|(x, v)| (Point::new(id, x, column), v)),
+                        points: round
+                            .points
+                            .iter()
+                            .map(|x| Point::new(id, x, column))
+                            .collect(),
+                    };
+                    let answer = hook(&event).and_then(|a| a.read(self, places));
+                    answer.unwrap_or_else(|why| {
+                        failed = Some(why);
+                        OaReply {
+                            stop: true,
+                            ..OaReply::default()
+                        }
+                    })
+                }),
+            )
+        });
+        match failed {
+            Some(why) => Err(why),
+            None => found,
+        }
+    }
+}
+
+fn check(how: &OaOptions) -> Result<(), ModelError> {
+    let bad = |name: &str, value: String, why: &str| ModelError::BadOption {
+        name: name.into(),
+        value,
+        why: why.into(),
+    };
+    if !(how.level > 0.0 && how.level < 1.0) {
+        let why = "it lies between 0 and 1";
+        return Err(bad("level", how.level.to_string(), why));
+    }
+    if !(how.master_gap >= 0.0 && how.master_gap.is_finite()) {
+        let why = "it is a number not below 0";
+        return Err(bad("master_gap", how.master_gap.to_string(), why));
+    }
+    if how.points == 0 {
+        return Err(bad("points", "0".into(), "at least one point is used"));
+    }
+    if !(how.reduction >= 0.0 && how.reduction < 1.0) {
+        let why = "it is a share from 0 to below 1";
+        return Err(bad("reduction", how.reduction.to_string(), why));
+    }
+    if !(how.cut_share > 0.0 && how.cut_share <= 1.0) {
+        let why = "it is a share above 0 and at most 1";
+        return Err(bad("cut_share", how.cut_share.to_string(), why));
+    }
+    Ok(())
 }
 
 fn solve(
     model: &ModelRepr,
     opts: &SolveOptions,
     how: &OaOptions,
+    hook: Option<&mut OaHook>,
 ) -> Result<Solution, BuildRefusal> {
     let deadline = opts.time_limit.map(|t| Instant::now() + t);
     if linear::is_linear(model) {
         return crate::solve(model, opts);
     }
-    if let Some(found) = convex_only(model, opts, None, Some(how))? {
+    if let Some(found) = convex_only(model, opts, None, Some((how, hook)))? {
         return Ok(found);
     }
     let _watching = clock::watch(opts.interrupt.clone());

@@ -221,6 +221,16 @@ impl Rewritten {
         self.lowered.model()
     }
 
+    /// How far below `b`, or above it for a maximum, a bound `b` of the model as given is one
+    /// of [`Self::model`], and the other way round.
+    pub(crate) fn shift(&self, b: f64) -> f64 {
+        match self.model().objective_sense {
+            _ if self.off == 0.0 => b,
+            ObjectiveSense::Minimize => (b - self.off).next_down(),
+            ObjectiveSense::Maximize => (b + self.off).next_up(),
+        }
+    }
+
     /// [`Lowered::judge`], with the carrier at the value its equation gives it.
     pub(crate) fn judge(
         &self,
@@ -239,14 +249,8 @@ impl Rewritten {
             let value = (row.rhs - rest) / slope;
             x[t] = if value.is_finite() { value } else { last };
         }
-        if self.off > 0.0 {
-            let shift = |b: f64| match self.model().objective_sense {
-                ObjectiveSense::Minimize => (b - self.off).next_down(),
-                ObjectiveSense::Maximize => (b + self.off).next_up(),
-            };
-            found.bound = found.bound.map(shift);
-            found.root_bound = found.root_bound.map(shift);
-        }
+        found.bound = found.bound.map(|b| self.shift(b));
+        found.root_bound = found.root_bound.map(|b| self.shift(b));
         self.lowered.judge(found, opts, deadline)
     }
 }

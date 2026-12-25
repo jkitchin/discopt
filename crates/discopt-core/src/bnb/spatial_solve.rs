@@ -113,6 +113,13 @@ pub trait LocalSolver {
     fn reduced_costs(&mut self) -> Option<Vec<f64>> {
         None
     }
+
+    /// The second derivatives of the Lagrangian at the solution of the last call, each pair
+    /// of variables once; `None` where that did not converge, and after
+    /// [`Self::reduced_costs`]. They only steer a search.
+    fn curvature(&mut self) -> Option<Vec<(usize, usize, f64)>> {
+        None
+    }
 }
 
 /// Receives the log, one line per call, without a line end.

@@ -125,6 +125,11 @@ pub fn prove_convex(
 }
 
 impl<'a> ProvenConvex<'a> {
+    /// The model as linear rows and convex terms.
+    pub(super) fn parts(&self) -> &ConvexModel {
+        &self.convex
+    }
+
     /// The convex method; it ends by `deadline`, whatever `opts.time_limit` says.
     pub fn solve(
         self,
@@ -417,7 +422,12 @@ impl<'a> Master<'_, 'a> {
 
     /// Is `value` within the gap of `bound`?
     pub(super) fn closed(&self, value: f64, bound: f64) -> bool {
-        value - bound <= self.close.0.max(self.close.1 * value.abs())
+        value - bound <= self.tolerance(value)
+    }
+
+    /// The gap at which `value` is as good as the best.
+    pub(super) fn tolerance(&self, value: f64) -> f64 {
+        self.close.0.max(self.close.1 * value.abs())
     }
 
     /// Look for a point with a short run of the MILP inside a node of the search: for a

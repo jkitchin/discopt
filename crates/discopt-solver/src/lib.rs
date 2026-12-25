@@ -51,7 +51,7 @@ mod tasks;
 pub struct Readme;
 
 pub use direct::DirectOptions;
-pub use discopt_core::bnb::outer_approx::{OaCuts, OaOptions, OaStep};
+pub use discopt_core::bnb::outer_approx::{OaCuts, OaOptions, OaStart, OaStep};
 pub use discopt_core::bnb::spatial_build::{BuildRefusal, RefusalKind};
 pub use discopt_core::bnb::spatial_solve::{Log, Solution, SolveMethod, SolveOptions, SolveStatus};
 pub use discopt_core::expr::{ObjectiveSense, VarType};
@@ -59,6 +59,7 @@ pub use discopt_core::operator::{check as check_operator, Operator};
 pub use files::ModelFile;
 pub use model::{Case, Constr, Expr, Function, Model, ModelError, OptionValue, Outcome, Var};
 pub use nl::solve_nl;
+pub use outer::{OaAnswer, OaEvent};
 pub use pounce_local::PounceLocal;
 pub use separate::{Point, Rows, Separator};
 pub use surrogate::{Surrogate, SurrogateOptions};
@@ -71,6 +72,7 @@ use discopt_core::bnb::convex_solve::{
     is_convex, is_empty, prove_convex, solve_convex, ProvenConvex,
 };
 use discopt_core::bnb::in_tree_presolve::one_per_scalar;
+use discopt_core::bnb::outer_approx::{OaHook, OaRound};
 use discopt_core::bnb::point_check::{CheckedPoint, PointCheck};
 use discopt_core::bnb::spatial_solve::{check_nesting, first_point, solve_spatial_with};
 use discopt_core::clock;
@@ -143,7 +145,7 @@ fn convex_only(
     model: &ModelRepr,
     opts: &SolveOptions,
     prove_time: Option<Duration>,
-    how: Option<&OaOptions>,
+    how: Option<(&OaOptions, Option<&mut OaHook>)>,
 ) -> Result<Option<Solution>, BuildRefusal> {
     let started = Instant::now();
     let expanded = one_per_scalar(model).transpose().map_err(|detail| {
@@ -190,26 +192,32 @@ fn if_convex(
     opts: &SolveOptions,
     prove_by: Option<Instant>,
     deadline: Option<Instant>,
-    how: Option<&OaOptions>,
+    how: Option<(&OaOptions, Option<&mut OaHook>)>,
 ) -> Result<Option<Solution>, BuildRefusal> {
-    let solve = |proven: ProvenConvex, model| -> Result<Solution, BuildRefusal> {
+    let outer = how.is_some();
+    let solve = |proven: ProvenConvex,
+                 model,
+                 how: Option<(_, Option<&mut OaHook>)>|
+     -> Result<Solution, BuildRefusal> {
         let refusal = |kind| move |detail| BuildRefusal { kind, detail };
         let mut local = PounceLocal::new(model)
             .map_err(refusal(RefusalKind::Function))?
             .with_options(&opts.local_options)
             .map_err(refusal(RefusalKind::Option))?;
         match how {
-            Some(how) => proven.outer_approximation(how, opts, Some(&mut local), deadline),
+            Some((how, hook)) => {
+                proven.outer_approximation(how, opts, Some(&mut local), deadline, hook)
+            }
             None => proven.solve(opts, Some(&mut local), deadline),
         }
     };
     if let Some(proven) = prove_convex(model, prove_by)? {
-        if how.is_none() && products::linearized(model, prove_by).is_some() {
+        if !outer && products::linearized(model, prove_by).is_some() {
             return Ok(None);
         }
-        return solve(proven, model).map(Some);
+        return solve(proven, model, how).map(Some);
     }
-    if how.is_some() && is_empty(model, prove_by) {
+    if outer && is_empty(model, prove_by) {
         let mut answer = unstarted(model, opts);
         answer.method = SolveMethod::Convex;
         answer.status = match answer.x {
@@ -224,7 +232,24 @@ fn if_convex(
     let Some(proven) = prove_convex(other.model(), prove_by)? else {
         return Ok(None);
     };
-    let found = solve(proven, other.model())?;
+    // The columns of the model as given come first, and all its points are points of the
+    // other form, so that the hook's rows hold there too.
+    let found = match how {
+        Some((how, Some(hook))) => {
+            let mut hook = |round: &OaRound<'_>| {
+                let mut reply = hook(&OaRound {
+                    bound: round.bound.map(|b| other.shift(b)),
+                    master_bound: other.shift(round.master_bound),
+                    points: round.points.clone(),
+                    ..*round
+                });
+                reply.bound = reply.bound.map(|b| other.shift(b));
+                reply
+            };
+            solve(proven, other.model(), Some((how, Some(&mut hook))))?
+        }
+        how => solve(proven, other.model(), how)?,
+    };
     Ok(Some(other.judge(found, opts, deadline)))
 }
 
