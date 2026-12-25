@@ -632,6 +632,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(target_family = "wasm", ignore = "no threads")]
     fn solves_at_the_same_time_and_a_moved_model_agree() {
         let (mut m, x, _) = hard(5);
         let whole = m.solve().unwrap();
