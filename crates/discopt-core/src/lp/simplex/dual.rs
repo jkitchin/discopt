@@ -623,7 +623,7 @@ fn dump_warm_lp(
         return;
     };
     let k = SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    if k % every != 0 || k / every >= 400 {
+    if !k.is_multiple_of(*every) || k / every >= 400 {
         return;
     }
     let extra = format!(

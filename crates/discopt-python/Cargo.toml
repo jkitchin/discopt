@@ -23,6 +23,6 @@ default = ["parallel"]
 parallel = ["discopt-core/parallel"]
 # `Model.solve(solver="rust")`: the Python-free solver in the extension (#2610). Every
 # maturin build has it (`[tool.maturin] features` in pyproject.toml, which also says how to
-# build without it). It is not a default feature of the crate, because POUNCE needs Rust
-# 1.88 and `cargo build` of the default members needs less (the root Cargo.toml).
+# build without it). It is not a default feature of the crate, so that `cargo build` of
+# the default members need not build POUNCE.
 solver = ["dep:discopt-solver"]

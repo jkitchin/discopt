@@ -40,7 +40,7 @@ const MIN_EFFICACY: f64 = 1e-4;
 const MAX_PARALLEL: f64 = 0.9;
 
 /// Violated c-MIR cuts of `lp` at `x` as `<=` rows over the first `n_cols` columns, best
-/// first, at most `max_cuts`. `integrality` covers the structural columns.
+/// first, at most `max_cuts`, looking no longer than `until`. `integrality` covers the structural columns.
 pub fn separate_mip_cuts(
     lp: &AssembledLp,
     n_cols: usize,
@@ -48,6 +48,7 @@ pub fn separate_mip_cuts(
     x: &[f64],
     basis: &Basis,
     max_cuts: usize,
+    until: Option<std::time::Instant>,
 ) -> Vec<FixedRow> {
     if x.len() < lp.n_total || lp.m == 0 {
         return Vec::new();
@@ -68,6 +69,7 @@ pub fn separate_mip_cuts(
         MAX_AGGR,
         MAX_CANDIDATES,
         tol,
+        until,
     );
     found.extend(separate_tableau_cmir_csc(
         &lp.sp,
@@ -82,6 +84,7 @@ pub fn separate_mip_cuts(
         lp.m,
         MAX_CANDIDATES,
         tol,
+        until,
     ));
     if found.is_empty() {
         return Vec::new();
@@ -353,7 +356,7 @@ mod tests {
                     break;
                 }
                 let lp = assemble_node_lp_with_cuts(&s, &lo, &hi, &cuts);
-                let new = separate_mip_cuts(&lp, N, &s.integrality, &node.x, &node.basis, 50);
+                let new = separate_mip_cuts(&lp, N, &s.integrality, &node.x, &node.basis, 50, None);
                 if new.is_empty() {
                     break;
                 }

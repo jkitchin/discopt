@@ -431,7 +431,7 @@ fn simple(v: f64) -> Option<Q> {
     let mut rest = v;
     for _ in 0..12 {
         let whole = rest.floor();
-        if !(whole.abs() < 1e6) {
+        if whole.is_nan() || whole.abs() >= 1e6 {
             break;
         }
         let k = whole as i64;

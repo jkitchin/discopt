@@ -1,22 +1,27 @@
 //! What a [`Model`] can be asked besides one global solve: multipliers, constraints added
 //! as they are needed, the best few solutions, a local solve, and why it is infeasible.
 
-use crate::kept::Kept;
-use crate::kept::Part;
+use crate::direct::{over, Direct, DirectOptions};
+use crate::kept::{Kept, Part, Places};
 use crate::linear;
 use crate::logic::Lowered;
 use crate::model::ConstrData;
+use crate::surrogate::{self, SurrogateOptions};
+use crate::{benders, columns};
 use crate::{Constr, Expr, Model, ModelError, Outcome, PounceLocal, SolveStatus, Var};
+use discopt_core::bnb::point_check::PointCheck;
 use discopt_core::bnb::spatial_build::{BuildRefusal, RefusalKind};
-use discopt_core::bnb::spatial_solve::first_point;
-use discopt_core::expr::VarType;
+use discopt_core::bnb::spatial_solve::{
+    first_point, LocalSolver, Solution, SolveMethod, SolveOptions,
+};
+use discopt_core::expr::{ConstraintSense, ModelRepr, ObjectiveSense, VarType};
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 /// Time for the multipliers of a model without a time limit.
 const MULTIPLIER_TIME: Duration = Duration::from_secs(60);
-/// A row counts as cutting a point off when it misses by more than this, relative to its
-/// side: the tolerance a point is accepted with.
-const CUT_TOL: f64 = 1e-6;
+/// Most time of one local solve inside DIRECT.
+const LOCAL_MAX: Duration = Duration::from_secs(5);
 
 /// The multipliers of a point, with every integer and choice fixed as it has them.
 ///
@@ -51,6 +56,26 @@ impl Multipliers {
     }
 }
 
+/// What moves in [`Model::sensitivity`].
+#[derive(Clone, Copy, Debug)]
+pub enum Moved {
+    /// The sides of a constraint.
+    Side(Constr),
+    /// The bounds of a variable.
+    Bound(Var),
+}
+
+/// The rate of each variable per unit of what [`Moved`].
+#[derive(Clone, Debug)]
+pub struct Sensitivity(Multipliers);
+
+impl Sensitivity {
+    /// The rate of `v`.
+    pub fn value(&self, v: Var) -> Result<f64, ModelError> {
+        self.0.reduced_cost(v)
+    }
+}
+
 /// Constraints that together have no solution.
 #[derive(Clone, Debug)]
 pub struct InfeasibleSubsystem {
@@ -81,6 +106,97 @@ impl Model {
     /// # Ok::<(), discopt_solver::ModelError>(())
     /// ```
     pub fn multipliers(&self, at: &Outcome) -> Result<Multipliers, ModelError> {
+        let (model, x, places) = self.at(at)?;
+        let time = self.options.time_limit.unwrap_or(MULTIPLIER_TIME);
+        let found = match linear::multipliers(&model, time) {
+            Some(found) => found,
+            None => self
+                .local(&model)?
+                .multipliers(&x[..model.n_vars], &model, time),
+        };
+        let (rows, reduced) = found.ok_or(ModelError::NoPoint)?;
+        let mut out = Multipliers {
+            model: self.id,
+            by_constraint: vec![None; self.constraints.len()],
+            by_variable: vec![None; self.vars.len()],
+        };
+        let mut rows = rows.into_iter();
+        for &slot in &places.order {
+            let count = places.rows[slot].map_or(0, |r| r.1);
+            out.by_constraint[slot] = Some(rows.by_ref().take(count).sum());
+        }
+        for (&slot, d) in places.columns.iter().zip(reduced) {
+            out.by_variable[slot] = self.vars[slot].and(Some(d));
+        }
+        Ok(out)
+    }
+
+    /// How the solution of `at`, an outcome of this model as it is now, moves with a side
+    /// or a bound, integers and choices held. `None` where it has no one answer: at a point
+    /// where a constraint is just about to hold or to let go, or where the solution is not
+    /// unique. The solution is a global one before the move, and after it the same local one.
+    ///
+    /// For the rate by a parameter, make the parameter a variable that its bounds fix. For
+    /// the rate of the objective see [`multipliers`](Self::multipliers).
+    ///
+    /// ```
+    /// use discopt_solver::{Model, Moved, ObjectiveSense, VarType};
+    ///
+    /// let mut m = Model::new();
+    /// let p = m.add_var(VarType::Continuous, 2.0, 2.0)?;
+    /// let x = m.add_var(VarType::Continuous, 0.0, 10.0)?;
+    /// m.set_objective(ObjectiveSense::Minimize, x * x - 6.0 * p * x)?;
+    /// let s = m.solve()?;
+    /// let by = m.sensitivity(&s, Moved::Bound(p))?.expect("a rate"); // x = 3 p
+    /// assert!((by.value(x)? - 3.0).abs() < 1e-6);
+    /// # Ok::<(), discopt_solver::ModelError>(())
+    /// ```
+    pub fn sensitivity(
+        &self,
+        at: &Outcome,
+        moved: Moved,
+    ) -> Result<Option<Sensitivity>, ModelError> {
+        let (model, x, places) = self.at(at)?;
+        let (rows, column) = match moved {
+            Moved::Bound(v) => (0..0, Some(places.column[self.var(v)?])),
+            Moved::Side(c) => {
+                let slot = self.row(c)?;
+                let count = |slot: usize| places.rows[slot].map_or(0, |r| r.1);
+                let before = places.order.iter().take_while(|&&s| s != slot);
+                let first = before.map(|&s| count(s)).sum();
+                if !places.order.contains(&slot) {
+                    return Err(ModelError::NoSides);
+                }
+                (first..first + count(slot), None)
+            }
+        };
+        let time = self.options.time_limit.unwrap_or(MULTIPLIER_TIME);
+        let mut local = self.local(&model)?;
+        let rates = local.rates(&x[..model.n_vars], &model, time, rows, column);
+        Ok(rates.map(|rates| {
+            let mut by_variable = vec![None; self.vars.len()];
+            for (&slot, d) in places.columns.iter().zip(rates) {
+                by_variable[slot] = self.vars[slot].and(Some(d));
+            }
+            Sensitivity(Multipliers {
+                model: self.id,
+                by_constraint: Vec::new(),
+                by_variable,
+            })
+        }))
+    }
+
+    fn local(&self, model: &ModelRepr) -> Result<PounceLocal, ModelError> {
+        PounceLocal::new(model)
+            .and_then(|l| l.with_options(&self.options.local_options))
+            .map_err(|detail| {
+                let kind = RefusalKind::Function;
+                ModelError::Refused(BuildRefusal { kind, detail })
+            })
+    }
+
+    /// The continuous model with integers and choices as `at` has them, and its point.
+    fn at(&self, at: &Outcome) -> Result<(ModelRepr, Vec<f64>, Places), ModelError> {
         if at.model != self.id || at.edits != self.edits {
             return Err(ModelError::Outdated);
         }
@@ -102,35 +218,7 @@ impl Model {
                 (v.lb[0], v.ub[0]) = (x.round(), x.round());
             }
         }
-        let time = self.options.time_limit.unwrap_or(MULTIPLIER_TIME);
-        let found = match linear::multipliers(&model, time) {
-            Some(found) => found,
-            None => {
-                let refuse = |detail| {
-                    let kind = RefusalKind::Function;
-                    ModelError::Refused(BuildRefusal { kind, detail })
-                };
-                let mut local = PounceLocal::new(&model)
-                    .and_then(|l| l.with_options(&self.options.local_options))
-                    .map_err(refuse)?;
-                local.multipliers(&x[..model.n_vars], &model, time)
-            }
-        };
-        let (rows, reduced) = found.ok_or(ModelError::NoPoint)?;
-        let mut out = Multipliers {
-            model: self.id,
-            by_constraint: vec![None; self.constraints.len()],
-            by_variable: vec![None; self.vars.len()],
-        };
-        let mut rows = rows.into_iter();
-        for &slot in &places.order {
-            let count = places.rows[slot].map_or(0, |r| r.1);
-            out.by_constraint[slot] = Some(rows.by_ref().take(count).sum());
-        }
-        for (&slot, d) in places.columns.iter().zip(reduced) {
-            out.by_variable[slot] = self.vars[slot].and(Some(d));
-        }
-        Ok(out)
+        Ok((model, x, places))
     }
 
     /// Solve the model together with constraints that are only written where they are
@@ -141,7 +229,8 @@ impl Model {
     /// returned that the point breaks. So the answer is a global one for any model, at
     /// the price of a solve per round. A point that still breaks something when a limit
     /// is reached is not reported; the bound is valid all the same. `time_limit` and
-    /// `max_nodes` hold for all rounds together.
+    /// `max_nodes` hold for all rounds together. A model without an end that no constraint
+    /// was written for ends as `Unresolved`: give its variables bounds.
     pub fn solve_with(
         &mut self,
         mut separate: impl FnMut(&Outcome) -> Vec<(f64, Expr, f64)>,
@@ -162,21 +251,15 @@ impl Model {
             if found.values.is_none() {
                 break Ok(found);
             }
-            let mut broken = Ok(false);
-            for (lower, body, upper) in separate(&found) {
-                broken = found.evaluate(&body).and_then(|v| {
-                    self.add_constraint(lower, body, upper)?;
-                    let off = |by: f64, side: f64| by > CUT_TOL * side.abs().max(1.0);
-                    let cut = v.is_nan() || off(lower - v, lower) || off(v - upper, upper);
-                    Ok(cut || matches!(broken, Ok(true)))
-                });
-                if broken.is_err() {
-                    break;
-                }
-            }
-            match broken {
+            match self.adds(separate(&found), &found) {
                 Err(why) => break Err(why),
-                Ok(false) => break Ok(found),
+                Ok(false) => {
+                    // A constraint not written yet may give it an end.
+                    if found.status == SolveStatus::Unbounded {
+                        found.status = SolveStatus::Unresolved;
+                    }
+                    break Ok(found);
+                }
                 Ok(true) => {}
             }
             // An unbounded model may get an end from the new constraints.
@@ -288,6 +371,75 @@ impl Model {
         })
     }
 
+    /// Look for a good point by evaluating the model at points alone, with the DIRECT method:
+    /// for functions that nothing else is known of, as those of a
+    /// [`Function`](crate::Function) without bounds. The outcome is that of
+    /// [`solve_local`](Self::solve_local): there is no bound. The variables need finite
+    /// bounds, and more than about six make it slow. Evaluations are counted as nodes.
+    pub fn solve_direct(&self, how: &DirectOptions) -> Result<Outcome, ModelError> {
+        self.solve_by(|model, opts| sampled(model, opts, &How::Direct(how)))
+    }
+
+    /// [`solve_direct`](Self::solve_direct) for a model that is expensive to evaluate: most of
+    /// the work goes into the choice of the next point, by a function put through the points
+    /// so far. Tens of evaluations, at most a few hundred.
+    pub fn solve_surrogate(&self, how: &SurrogateOptions) -> Result<Outcome, ModelError> {
+        self.solve_by(|model, opts| sampled(model, opts, &How::Surrogate(how)))
+    }
+
+    /// Solve by Benders decomposition, with the variables `first` chosen by a master
+    /// problem. Without them the rest should fall into blocks that no constraint and no
+    /// term of the objective connects; the blocks are solved one by one for each choice.
+    ///
+    /// The bound is valid for any model. It closes when the blocks are convex, or linear,
+    /// in all variables together, or when `first` are all 0/1; otherwise the outcome is
+    /// `Unresolved` with the bound and point it got to.
+    pub fn solve_benders(&self, first: &[Var]) -> Result<Outcome, ModelError> {
+        let first = (first.iter())
+            .map(|&v| self.var(v))
+            .collect::<Result<Vec<usize>, _>>()?;
+        self.solve_placed(|model, opts, places| {
+            let first = first.iter().map(|&slot| places.column[slot]).collect();
+            benders::solve(model, opts, first)
+        })
+    }
+
+    /// Solve by Dantzig-Wolfe decomposition, that is branch and price: the constraints
+    /// `coupling` get multipliers, and without them the model should fall into blocks,
+    /// which are solved one by one. The blocks can be anything [`solve`](Self::solve)
+    /// takes, and need bounded solutions.
+    ///
+    /// Worth it where the blocks are hard to describe but easy to solve, so that the
+    /// bound is better than that of the whole model's relaxation.
+    pub fn solve_dantzig_wolfe(&self, coupling: &[Constr]) -> Result<Outcome, ModelError> {
+        self.priced(coupling, true)
+    }
+
+    /// The best bound by Lagrangian relaxation of the constraints `coupling`, which is the
+    /// first bound of [`solve_dantzig_wolfe`](Self::solve_dantzig_wolfe), and a point if
+    /// one is found with it. The outcome is `Optimal` if the two meet.
+    pub fn solve_lagrangian(&self, coupling: &[Constr]) -> Result<Outcome, ModelError> {
+        self.priced(coupling, false)
+    }
+
+    fn priced(&self, coupling: &[Constr], branch: bool) -> Result<Outcome, ModelError> {
+        let slots = (coupling.iter())
+            .map(|&c| self.row(c))
+            .collect::<Result<Vec<usize>, _>>()?;
+        self.solve_placed(|model, opts, places| {
+            let mut rows = BTreeSet::new();
+            let mut at = 0;
+            for &slot in &places.order {
+                let count = places.rows[slot].map_or(0, |r| r.1);
+                if slots.contains(&slot) {
+                    rows.extend(at..at + count);
+                }
+                at += count;
+            }
+            columns::solve(model, opts, &rows, branch)
+        })
+    }
+
     /// For a model without a solution, constraints that alone already have none. `None`
     /// when the model is not proven infeasible.
     ///
@@ -366,4 +518,103 @@ impl Model {
             minimal,
         }))
     }
+}
+/// A search that evaluates points only.
+enum How<'a> {
+    Direct(&'a DirectOptions),
+    Surrogate(&'a SurrogateOptions),
+}
+
+/// [`Model::solve_direct`] and [`Model::solve_surrogate`] on a lowered model.
+fn sampled(model: &ModelRepr, opts: &SolveOptions, how: &How) -> Result<Solution, BuildRefusal> {
+    let refuse = |kind| move |detail: String| BuildRefusal { kind, detail };
+    let deadline = opts.time_limit.map(|t| Instant::now() + t);
+    let (lo, hi) = (model.variables.iter())
+        .flat_map(|v| v.lb.iter().copied().zip(v.ub.iter().copied()))
+        .unzip::<f64, f64, Vec<_>, Vec<_>>();
+    if lo.iter().chain(&hi).any(|v| v.abs() >= 1e20) {
+        let detail = "a search by points needs finite bounds on every variable".to_string();
+        return Err(refuse(RefusalKind::BadBox)(detail));
+    }
+    let integer: Vec<bool> = (model.variables.iter())
+        .flat_map(|v| std::iter::repeat_n(v.var_type != VarType::Continuous, v.size))
+        .collect();
+    let mut check = PointCheck::new(model).map_err(refuse(RefusalKind::Function))?;
+    let mut local = PounceLocal::new(model)
+        .and_then(|l| l.with_options(&opts.local_options))
+        .ok();
+    let sign = match model.objective_sense {
+        ObjectiveSense::Minimize => 1.0,
+        ObjectiveSense::Maximize => -1.0,
+    };
+    let mut oracle = |x: &[f64]| {
+        let broken = model.constraints.iter().map(|c| {
+            let v = model.arena.evaluate(c.body, x) - c.rhs;
+            match c.sense {
+                ConstraintSense::Le => v.max(0.0),
+                ConstraintSense::Ge => (-v).max(0.0),
+                ConstraintSense::Eq => v.abs(),
+            }
+            .max(if v.is_nan() { f64::INFINITY } else { 0.0 })
+        });
+        let broken = broken.sum::<f64>();
+        // What counts as feasible is the model's own check.
+        let broken = match broken <= 1e-3 && check.check(x).is_ok() {
+            true => 0.0,
+            false => broken.max(1e-5),
+        };
+        (sign * model.arena.evaluate(model.objective, x), broken)
+    };
+    let mut calls = 0;
+    let mut refine = |x: &[f64]| {
+        let left = deadline.map_or(LOCAL_MAX, |d| d.saturating_duration_since(Instant::now()));
+        let (mut l, mut u) = (lo.clone(), hi.clone());
+        for j in (0..x.len()).filter(|&j| integer[j]) {
+            (l[j], u[j]) = (x[j], x[j]);
+        }
+        calls += 1;
+        local.as_mut()?.solve(x, &l, &u, left.min(LOCAL_MAX))
+    };
+    let interrupted =
+        || (opts.interrupt.as_ref()).is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed));
+    let stop = || over(deadline) || interrupted();
+    let start = (opts.start.as_deref()).filter(|x| {
+        let inside = |(x, (l, u)): (&f64, (&f64, &f64))| x >= l && x <= u;
+        x.len() == lo.len() && x.iter().zip(lo.iter().zip(&hi)).all(inside)
+    });
+    let (method, nodes, best) = match how {
+        How::Direct(how) => {
+            let mut search = Direct::new((&lo, &hi), &integer, how);
+            if let Some(start) = start {
+                search.offer(start, &mut oracle);
+            }
+            search.run(&mut oracle, &mut refine, &stop);
+            (SolveMethod::Direct, search.evaluations, search.best)
+        }
+        How::Surrogate(how) => {
+            let ends = (&lo[..], &hi[..]);
+            let found =
+                surrogate::search(ends, &integer, how, start, &mut oracle, &mut refine, &stop);
+            (SolveMethod::Surrogate, found.evaluations, found.best)
+        }
+    };
+    let best = best.and_then(|(_, x)| check.check(&x).ok());
+    Ok(Solution {
+        method,
+        status: match (&best, interrupted(), over(deadline)) {
+            (_, true, _) => SolveStatus::Interrupted,
+            (_, _, true) => SolveStatus::TimeLimit,
+            (Some(_), ..) => SolveStatus::Feasible,
+            _ => SolveStatus::Unresolved,
+        },
+        objective: best.as_ref().map(|b| b.objective),
+        solutions: usize::from(best.is_some()),
+        x: best.map(|b| b.x),
+        bound: None,
+        nodes,
+        rejected_points: 0,
+        local_calls: calls,
+        local_improvements: 0,
+        local_iterations: 0,
+    })
 }

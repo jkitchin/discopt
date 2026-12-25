@@ -515,7 +515,7 @@ pub fn price_exact(
         while fwd.next() + bwd.next() <= 0.0 {
             polled += 1;
             let made = fwd.labels.len() + bwd.labels.len();
-            if out.labels + made >= max_labels || (polled % 1024 == 0 && stop()) {
+            if out.labels + made >= max_labels || (polled.is_multiple_of(1024) && stop()) {
                 out.labels += made;
                 return out;
             }
@@ -574,7 +574,7 @@ pub fn price_exact(
                         break;
                     }
                     joins += 1;
-                    if joins % 65536 == 0 && stop() {
+                    if joins.is_multiple_of(65536) && stop() {
                         return out;
                     }
                     if a.closed & b.seen != 0 || need[0] + b.at[0] > 0.0 || need[1] + b.at[1] > 0.0
@@ -698,7 +698,7 @@ pub fn enumerate(
     let mut polled = 0usize;
     while !bwd.heap.is_empty() {
         polled += 1;
-        if bwd.labels.len() >= max_labels || (polled % 1024 == 0 && stop()) {
+        if bwd.labels.len() >= max_labels || (polled.is_multiple_of(1024) && stop()) {
             return None;
         }
         bwd.advance(&pass);
@@ -790,7 +790,7 @@ pub fn enumerate(
                 continue;
             }
             made += 1;
-            if made >= max_labels || (made % 1024 == 0 && stop()) {
+            if made >= max_labels || (made.is_multiple_of(1024) && stop()) {
                 return None;
             }
             let mut cost = head;

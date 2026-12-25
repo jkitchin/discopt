@@ -187,9 +187,8 @@ manifest-path = "crates/discopt-python/Cargo.toml"
 python-source = "python"
 module-name = "discopt._rust"
 # `solver` links crates/discopt-solver, so `Model.solve(solver="rust")` works in every wheel.
-# POUNCE, which that crate uses, needs Rust 1.88; the rest builds with 1.86. A `--features` on
-# maturin's command line replaces this list, which is the way to build without the solver on
-# an older Rust: `maturin develop --release --features pyo3/extension-module`.
+# A `--features` on maturin's command line replaces this list, which is the way to build
+# without the solver: `maturin develop --release --features pyo3/extension-module`.
 features = ["pyo3/extension-module", "solver"]
 # Build inputs go in the sdist only: a bare path also lands at the wheel's root, i.e.
 # loose in site-packages (`site-packages/crates/...`, `site-packages/LICENSE`). The

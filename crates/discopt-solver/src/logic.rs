@@ -40,6 +40,13 @@ pub(crate) struct LogicRow {
     pub(crate) upper: f64,
 }
 
+/// Alternatives one of which holds: always, or where the alternative `under` is chosen.
+#[derive(Clone, Debug)]
+pub(crate) struct Group {
+    pub(crate) under: Option<usize>,
+    pub(crate) members: Vec<usize>,
+}
+
 /// A constraint that is not a row, over the model's columns.
 #[derive(Clone, Debug)]
 pub(crate) enum Logic {
@@ -50,10 +57,12 @@ pub(crate) enum Logic {
         when: bool,
         row: LogicRow,
     },
-    /// All rows of at least one of the alternatives.
+    /// All rows of at least one of the alternatives of the first group, and for each group
+    /// under a chosen alternative the same.
     Either {
         name: String,
         alternatives: Vec<Vec<LogicRow>>,
+        groups: Vec<Group>,
     },
     /// At most `most` (1 or 2) neighbours among `members` are not zero.
     Sos {
@@ -194,12 +203,21 @@ impl Lowered {
                     write_switched(&mut w, &bounds, name, *switch, *when, row)?;
                     switches.push(Vec::new());
                 }
-                Logic::Either { name, alternatives } => {
+                Logic::Either {
+                    name,
+                    alternatives,
+                    groups,
+                } => {
                     let columns: Vec<usize> = (0..alternatives.len())
                         .map(|k| w.binary(format!("{name}, alternative {k}"), 0.0))
                         .collect();
-                    let all: Vec<_> = columns.iter().map(|&j| (j, 1.0)).collect();
-                    w.row(&all, 1.0, f64::INFINITY, name);
+                    for group in groups {
+                        let one = |&k: &usize| (columns[k], 1.0);
+                        let mut all: Vec<_> = group.members.iter().map(one).collect();
+                        let always = if group.under.is_some() { 0.0 } else { 1.0 };
+                        all.extend(group.under.map(|k| (columns[k], -1.0)));
+                        w.row(&all, always, f64::INFINITY, name);
+                    }
                     for (rows, &switch) in alternatives.iter().zip(&columns) {
                         for row in rows {
                             write_switched(&mut w, &bounds, name, switch, true, row)?;
@@ -374,10 +392,21 @@ impl Lowered {
                         write(row, name);
                     }
                 }
-                Logic::Either { name, alternatives } => {
-                    let on = |c: &Option<usize>| c.is_some_and(|j| x[j].round() == 1.0);
-                    let rows = &alternatives[columns.iter().position(on)?];
-                    rows.iter().for_each(|row| write(row, name));
+                Logic::Either {
+                    name,
+                    alternatives,
+                    groups,
+                } => {
+                    let on = |k: &&usize| columns[**k].is_some_and(|j| x[j].round() == 1.0);
+                    // A group comes after the one it is under.
+                    let mut chosen = vec![false; alternatives.len()];
+                    for group in groups {
+                        if group.under.is_none_or(|k| chosen[k]) {
+                            let k = *group.members.iter().find(on)?;
+                            chosen[k] = true;
+                            alternatives[k].iter().for_each(|row| write(row, name));
+                        }
+                    }
                 }
                 Logic::Sos { most, members, .. } => {
                     let at = window(x, members, *most);

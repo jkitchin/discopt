@@ -7,10 +7,14 @@
 //! logarithms (Duffin, Peterson and Zener 1967; Boyd et al. 2007). The variables only have
 //! to be positive at every feasible point, which the rows may imply.
 //!
-//! After `discopt/gp` (#2589). Continuous models only.
+//! The logarithm of an integer is one of a few numbers, which a binary per step from one
+//! integer to the next writes exactly. Fixing one of them is a bound of the integer, so a
+//! search of the convex model branches as it would on the integer itself.
+//!
+//! After `discopt/gp` (#2589, #116).
 
 use crate::linear::gap_closed;
-use crate::logic::implied_bounds;
+use crate::logic::{implied_bounds, Writer};
 use crate::poly::exact;
 use crate::PounceLocal;
 use discopt_core::bnb::convex_solve::solve_convex;
@@ -31,6 +35,9 @@ type Powers = BTreeMap<usize, Q>;
 
 /// Most terms of a body.
 const MAX_TERMS: usize = 2000;
+/// Most integers an integer variable may choose from, and most binaries in all.
+const MAX_STEPS: f64 = 200.0;
+const MAX_BINARIES: usize = 2000;
 /// Largest whole power of a sum that is written out.
 const MAX_POWER: usize = 16;
 /// Rows are this much looser than given: more than the rounding of a logarithm.
@@ -188,9 +195,13 @@ fn number(c: Q) -> Signomial {
     Signomial::term(Powers::new(), c)
 }
 
-/// `model` in the logarithms of its variables, if it is a geometric program.
-pub(crate) fn in_logarithms(model: &ModelRepr, deadline: Option<Instant>) -> Option<ModelRepr> {
-    let scalar = |v: &VarInfo| v.size == 1 && v.var_type == VarType::Continuous;
+/// `model` in the logarithms of its variables, if it is a geometric program. Behind them a
+/// binary for each of the `(j, k)`: whether the integer variable `j` is above `k`.
+pub(crate) fn in_logarithms(
+    model: &ModelRepr,
+    deadline: Option<Instant>,
+) -> Option<(ModelRepr, Vec<(usize, i64)>)> {
+    let scalar = |v: &VarInfo| v.size == 1;
     if !model.variables.iter().all(scalar) || model.objective_sense != ObjectiveSense::Minimize {
         return None;
     }
@@ -217,15 +228,30 @@ pub(crate) fn in_logarithms(model: &ModelRepr, deadline: Option<Instant>) -> Opt
         }
         rows.push((left.times(&right.power(&-Q::one())?)?, equation));
     }
-    let bounds = implied_bounds(model, deadline);
-    if bounds.iter().any(|b| b.0 <= 0.0) {
+    let mut bounds = implied_bounds(model, deadline);
+    let mut binaries = 0;
+    for (v, b) in model.variables.iter().zip(&mut bounds) {
+        if v.var_type != VarType::Continuous {
+            *b = ((b.0 - 1e-6).ceil(), (b.1 + 1e-6).floor());
+            let steps = b.1 - b.0;
+            if !(0.0..=MAX_STEPS).contains(&steps) {
+                return None;
+            }
+            binaries += steps as usize;
+        }
+        if b.0 <= 0.0 {
+            return None;
+        }
+    }
+    if binaries > MAX_BINARIES {
         return None;
     }
 
     let mut out = model.clone();
     out.arena = ExprArena::new();
     out.constraints.clear();
-    for (v, (l, u)) in out.variables.iter_mut().zip(bounds) {
+    for (v, &(l, u)) in out.variables.iter_mut().zip(&bounds) {
+        v.var_type = VarType::Continuous;
         v.lb = vec![l.ln() - ROOM * l.ln().abs().max(1.0)];
         v.ub = vec![match u >= INF {
             true => f64::INFINITY,
@@ -262,7 +288,27 @@ pub(crate) fn in_logarithms(model: &ModelRepr, deadline: Option<Instant>) -> Opt
             name: None,
         });
     }
-    Some(out)
+    let mut out = Writer::new(out);
+    let mut steps = Vec::new();
+    for (j, v) in model.variables.iter().enumerate() {
+        if v.var_type == VarType::Continuous {
+            continue;
+        }
+        // `ln x = ln l + sum of (ln (k + 1) - ln k) on_k`, the first ones on.
+        let mut terms = vec![(j, 1.0)];
+        for k in bounds[j].0 as i64..bounds[j].1 as i64 {
+            let name = format!("{} is above {k}", v.name);
+            let on = out.column(&name, VarType::Binary, 0.0, 1.0);
+            if terms.len() > 1 {
+                out.row(&[(on, 1.0), (on - 1, -1.0)], f64::NEG_INFINITY, 0.0, &name);
+            }
+            terms.push((on, -(1.0 / k as f64).ln_1p()));
+            steps.push((j, k));
+        }
+        let least = bounds[j].0.ln();
+        out.row(&terms, least, least, &v.name);
+    }
+    Some((out.model, steps))
 }
 
 /// `ln (c x^a)`
@@ -302,18 +348,28 @@ pub(crate) fn solve(
 ) -> Option<Solution> {
     let started = Instant::now();
     let deadline = opts.time_limit.map(|t| started + t);
-    let form = in_logarithms(model, deadline)?;
+    let (form, steps) = in_logarithms(model, deadline)?;
     let mut own = (PounceLocal::new(&form).ok()?)
         .with_options(&opts.local_options)
         .ok()?;
     let mut rest = crate::remaining(opts, started);
-    let logarithms = |x: Vec<f64>| -> Vec<f64> { x.into_iter().map(f64::ln).collect() };
+    let logarithms = |x: Vec<f64>| -> Vec<f64> {
+        let on = steps.iter().map(|&(j, k)| f64::from(x[j] > k as f64 + 0.5));
+        x.iter().map(|v| v.ln()).chain(on).collect()
+    };
     rest.start = (rest.start.take().map(logarithms)).filter(|x| x.iter().all(|v| v.is_finite()));
     let mut found = solve_convex(&form, &rest, Some(&mut own)).ok()??;
     let mut check = PointCheck::new(model).ok()?;
     let point = found.x.take().and_then(|u| {
         let x: Vec<f64> = (u.iter().zip(&model.variables))
-            .map(|(u, v)| u.exp().clamp(v.lb[0], v.ub[0]))
+            .map(|(u, v)| {
+                let x = u.exp().clamp(v.lb[0], v.ub[0]);
+                if v.var_type == VarType::Continuous {
+                    x
+                } else {
+                    x.round()
+                }
+            })
             .collect();
         check.check(&x).ok().or_else(|| {
             // Rounding, or a tolerance that is less in the logarithm.
@@ -403,6 +459,54 @@ mod tests {
             (s.objective.unwrap() - best).abs() < 1e-3 * best,
             "{s:?} {best}"
         );
+    }
+
+    /// Random programs with two integers and a continuous variable, against a solve for
+    /// every pair of integers.
+    #[test]
+    fn integers_choose_their_logarithm() {
+        let mut state = 3u64;
+        let mut int = |lo: i64, hi: i64| {
+            state = (state.wrapping_mul(6364136223846793005)).wrapping_add(1442695040888963407);
+            (lo + ((state >> 33) as i64) % (hi - lo + 1)) as f64
+        };
+        for _ in 0..8 {
+            let mut m = Model::new();
+            let a = m.add_var(VarType::Integer, 1.0, 5.0).unwrap();
+            let b = m.add_var(VarType::Integer, 2.0, 6.0).unwrap();
+            let x = m.add_var(VarType::Continuous, 0.2, 9.0).unwrap();
+            let mut term = || {
+                let c = int(1, 9);
+                c * (a + 0.0).pow(int(-2, 2))
+                    * (b + 0.0).pow(int(-2, 2))
+                    * (x + 0.0).pow(int(-2, 2))
+            };
+            let (goal, row) = (term() + term() + term(), term() + term());
+            m.set_objective(ObjectiveSense::Minimize, goal).unwrap();
+            m.add_constraint(f64::NEG_INFINITY, row, 12.0).unwrap();
+            let (form, steps) = in_logarithms(&repr(&m), None).unwrap();
+            assert!(steps.len() <= 8 && form.n_vars == 3 + steps.len());
+            let s = crate::solve(&repr(&m), &SolveOptions::default()).unwrap();
+            let mut best = f64::INFINITY;
+            for i in 1..=5 {
+                for k in 2..=6 {
+                    m.set_bounds(a, f64::from(i), f64::from(i)).unwrap();
+                    m.set_bounds(b, f64::from(k), f64::from(k)).unwrap();
+                    let one = crate::solve(&repr(&m), &SolveOptions::default()).unwrap();
+                    best = best.min(one.objective.unwrap_or(f64::INFINITY));
+                }
+            }
+            if best < f64::INFINITY {
+                assert_eq!(
+                    (s.status, s.method),
+                    (SolveStatus::Optimal, SolveMethod::Convex)
+                );
+                let off = (s.objective.unwrap() - best).abs();
+                assert!(off < 2e-4 * best.max(1.0), "{s:?} {best}");
+            } else {
+                assert_eq!(s.status, SolveStatus::Infeasible);
+            }
+        }
     }
 
     #[test]

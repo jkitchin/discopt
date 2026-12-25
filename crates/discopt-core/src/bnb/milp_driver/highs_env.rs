@@ -1756,7 +1756,7 @@ fn highs_age_rows(
     let mut due = None;
     if delete_rows {
         *epochs += 1;
-        if *epochs % (CUT_LP_AGE_LIMIT >> 1).max(2) == 0 {
+        if (*epochs).is_multiple_of((CUT_LP_AGE_LIMIT >> 1).max(2)) {
             due = Some(CUT_LP_AGE_LIMIT.min(*epochs));
         }
     }
@@ -2756,7 +2756,9 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
         let v = match self.hook_last {
             Some((k, v)) if k == id => v,
             _ => {
-                let due = self.hook_nodes % self.ctx.opts.bound_hook_every.max(1) == 0;
+                let due = self
+                    .hook_nodes
+                    .is_multiple_of(self.ctx.opts.bound_hook_every.max(1));
                 self.hook_nodes += 1;
                 let v = if due {
                     self.bound_hook_calls += 1;

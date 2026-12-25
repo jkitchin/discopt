@@ -2741,7 +2741,8 @@ fn solve_tree(
         // (every `lns_hook_every` nodes once an incumbent exists), plus node 1 so
         // the caller sees the root LP point.
         if config.lns_hook_every > 0
-            && (node_count == 1 || (node_count % config.lns_hook_every == 0 && incumbent.is_some()))
+            && (node_count == 1
+                || (node_count.is_multiple_of(config.lns_hook_every) && incumbent.is_some()))
         {
             if let Some(h) = lns_hook.as_mut() {
                 n_lns_hook_calls += 1;
@@ -4439,6 +4440,7 @@ fn mip_cut_loop(
             &cur.x,
             &cur.basis,
             per_round,
+            time_cap.map(|cap| t_start + cap),
         );
         if new.is_empty() {
             break;

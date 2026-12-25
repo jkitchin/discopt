@@ -1,7 +1,7 @@
 //! A model built in memory, edited and solved again.
 
 use crate::kept::{Kept, Part, Places};
-use crate::logic::{Logic, LogicRow, Lowered};
+use crate::logic::{Group, Logic, LogicRow, Lowered};
 use crate::pounce_local::{check_options, OptionFault};
 use crate::solve;
 use discopt_core::bnb::elementary::Elementary;
@@ -12,7 +12,7 @@ use discopt_core::expr::{
     ObjectiveSense, UnOp, VarInfo, VarType,
 };
 use discopt_core::operator::{Operator, Registration};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub, SubAssign};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -493,7 +493,7 @@ pub(crate) struct Body {
     /// Coefficients by variable slot, each slot once, none zero.
     pub(crate) terms: Vec<(usize, f64)>,
     pub(crate) constant: f64,
-    nonlinear: Option<Expr>,
+    pub(crate) nonlinear: Option<Expr>,
 }
 
 impl Body {
@@ -741,6 +741,33 @@ fn usable(v: f64) -> bool {
     v.abs() < INF
 }
 
+/// One alternative of [`Model::add_disjunction`]: constraints that hold together, and further
+/// disjunctions that hold with them.
+#[derive(Clone, Debug, Default)]
+pub struct Case {
+    rows: Vec<(f64, Expr, f64)>,
+    within: Vec<Vec<Case>>,
+}
+
+impl Case {
+    /// An alternative without conditions.
+    pub fn new() -> Self {
+        Case::default()
+    }
+
+    /// With `lower <= body <= upper`.
+    pub fn row(mut self, lower: f64, body: impl Into<Expr>, upper: f64) -> Self {
+        self.rows.push((lower, body.into(), upper));
+        self
+    }
+
+    /// With at least one of `cases`.
+    pub fn either(mut self, cases: Vec<Case>) -> Self {
+        self.within.push(cases);
+        self
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The model
 // ---------------------------------------------------------------------------
@@ -758,8 +785,8 @@ pub(crate) enum ConstrData {
     Row(Body, f64, f64),
     /// The row holds when the variable takes the value.
     Indicator(usize, bool, Body, f64, f64),
-    /// All rows of at least one of these lists hold.
-    Either(Vec<Vec<(Body, f64, f64)>>),
+    /// All rows of at least one of these lists in each group hold.
+    Either(Vec<Vec<(Body, f64, f64)>>, Vec<Group>),
     /// At most this many neighbours in the list are not zero.
     Sos(usize, Vec<usize>),
 }
@@ -884,7 +911,9 @@ impl Model {
                 None => false,
                 Some(ConstrData::Row(body, ..)) => body.reads(slot),
                 Some(ConstrData::Indicator(z, _, body, ..)) => *z == slot || body.reads(slot),
-                Some(ConstrData::Either(lists)) => lists.iter().flatten().any(|r| r.0.reads(slot)),
+                Some(ConstrData::Either(lists, _)) => {
+                    lists.iter().flatten().any(|r| r.0.reads(slot))
+                }
                 Some(ConstrData::Sos(_, members)) => members.contains(&slot),
             };
             if reads {
@@ -955,13 +984,55 @@ impl Model {
         &mut self,
         alternatives: Vec<Vec<(f64, Expr, f64)>>,
     ) -> Result<Constr, ModelError> {
-        let row = |(lower, body, upper): (f64, Expr, f64)| {
-            check_ends(lower, upper)?;
-            Ok((self.body(&body)?, lower, upper))
+        let case = |rows| Case {
+            rows,
+            within: Vec::new(),
         };
-        let list = |rows: Vec<_>| rows.into_iter().map(row).collect();
-        let lists = (alternatives.into_iter().map(list)).collect::<Result<Vec<Vec<_>>, _>>()?;
-        Ok(self.push(ConstrData::Either(lists)))
+        self.add_disjunction(alternatives.into_iter().map(case).collect())
+    }
+
+    /// Add "at least one of `cases` holds", where a [`Case`] can ask the same of cases of
+    /// its own, to any depth. Its bodies need bounds as those of
+    /// [`add_indicator`](Self::add_indicator) do.
+    ///
+    /// ```
+    /// use discopt_solver::{Case, Model, ObjectiveSense, VarType};
+    ///
+    /// let mut m = Model::new();
+    /// let x = m.add_var(VarType::Continuous, 0.0, 10.0)?;
+    /// let y = m.add_var(VarType::Continuous, 0.0, 10.0)?;
+    /// // x <= 2, or x >= 6 and then y = 1 or y >= 3
+    /// m.add_disjunction(vec![
+    ///     Case::new().row(0.0, x, 2.0),
+    ///     Case::new().row(6.0, x, 10.0).either(vec![
+    ///         Case::new().row(1.0, y, 1.0),
+    ///         Case::new().row(3.0, y, 10.0),
+    ///     ]),
+    /// ])?;
+    /// m.set_objective(ObjectiveSense::Minimize, (x - 7.0).pow(2.0) + (y - 2.5).pow(2.0))?;
+    /// let s = m.solve()?;
+    /// assert!((s.value(x)? - 7.0).abs() < 1e-3 && (s.value(y)? - 3.0).abs() < 1e-3);
+    /// # Ok::<(), discopt_solver::ModelError>(())
+    /// ```
+    pub fn add_disjunction(&mut self, cases: Vec<Case>) -> Result<Constr, ModelError> {
+        let (mut lists, mut groups) = (Vec::new(), Vec::new());
+        let mut open = VecDeque::from([(None, cases)]);
+        while let Some((under, cases)) = open.pop_front() {
+            let mut members = Vec::with_capacity(cases.len());
+            for case in cases {
+                let k = lists.len();
+                members.push(k);
+                let mut rows = Vec::with_capacity(case.rows.len());
+                for (lower, body, upper) in case.rows {
+                    check_ends(lower, upper)?;
+                    rows.push((self.body(&body)?, lower, upper));
+                }
+                lists.push(rows);
+                open.extend(case.within.into_iter().map(|cases| (Some(k), cases)));
+            }
+            groups.push(Group { under, members });
+        }
+        Ok(self.push(ConstrData::Either(lists, groups)))
     }
 
     /// Hold `v` to 0 or `lower..=upper`, whatever its own bounds allow besides.
@@ -1070,7 +1141,7 @@ impl Model {
     pub fn delete_constraint(&mut self, c: Constr) -> Result<(), ModelError> {
         let own = match self.constr(c)? {
             ConstrData::Row(body, ..) | ConstrData::Indicator(_, _, body, ..) => body.has_own(),
-            ConstrData::Either(lists) => lists.iter().flatten().any(|r| r.0.has_own()),
+            ConstrData::Either(lists, _) => lists.iter().flatten().any(|r| r.0.has_own()),
             ConstrData::Sos(..) => false,
         };
         self.constraints[c.slot] = None;
@@ -1235,6 +1306,15 @@ impl Model {
         &self,
         by: impl FnOnce(&ModelRepr, &SolveOptions) -> Result<Solution, BuildRefusal>,
     ) -> Result<Outcome, ModelError> {
+        self.solve_placed(|model, opts, _| by(model, opts))
+    }
+
+    /// [`solve_by`](Self::solve_by) for one that needs to know which column and rows a
+    /// variable or constraint became.
+    pub(crate) fn solve_placed(
+        &self,
+        by: impl FnOnce(&ModelRepr, &SolveOptions, &Places) -> Result<Solution, BuildRefusal>,
+    ) -> Result<Outcome, ModelError> {
         let begun = Instant::now();
         // Taken out, so that a solve at the same time writes its own.
         let kept = self.kept();
@@ -1278,7 +1358,7 @@ impl Model {
             values: None,
             full: None,
         };
-        match by(lowered.model(), &opts) {
+        match by(lowered.model(), &opts, &places) {
             Ok(s) => {
                 outcome.full = s.x.clone();
                 let s = lowered.judge(s, &self.options, deadline);
@@ -1328,7 +1408,7 @@ impl Model {
         }
     }
 
-    fn var(&self, v: Var) -> Result<usize, ModelError> {
+    pub(crate) fn var(&self, v: Var) -> Result<usize, ModelError> {
         if v.model != self.id {
             return Err(ModelError::ForeignHandle);
         }
@@ -1347,6 +1427,17 @@ impl Model {
             .ok_or(ModelError::DeletedHandle)
     }
 
+    /// The slot of a constraint.
+    pub(crate) fn row(&self, c: Constr) -> Result<usize, ModelError> {
+        if c.model != self.id {
+            return Err(ModelError::ForeignHandle);
+        }
+        match self.constraints[c.slot] {
+            Some(_) => Ok(c.slot),
+            None => Err(ModelError::DeletedHandle),
+        }
+    }
+
     fn push(&mut self, c: ConstrData) -> Constr {
         self.constraints.push(Some(c));
         self.touch(Part::Constraint(self.constraints.len() - 1));
@@ -1359,6 +1450,17 @@ impl Model {
     pub(crate) fn kept(&self) -> Option<Kept> {
         let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
         kept.take()
+    }
+
+    /// The body of a constraint, if the three make one.
+    pub(crate) fn checked_body(
+        &self,
+        lower: f64,
+        e: &Expr,
+        upper: f64,
+    ) -> Result<Body, ModelError> {
+        check_ends(lower, upper)?;
+        self.body(e)
     }
 
     fn body(&self, e: &Expr) -> Result<Body, ModelError> {
@@ -1418,7 +1520,8 @@ impl Model {
                         row: row(body, *lower, *upper),
                     });
                 }
-                Some(ConstrData::Either(lists)) => out.push(Logic::Either {
+                Some(ConstrData::Either(lists, groups)) => out.push(Logic::Either {
+                    groups: groups.clone(),
                     name: format!("either-or constraint {k}"),
                     alternatives: (lists.iter())
                         .map(|rows| rows.iter().map(|(b, l, u)| row(b, *l, *u)).collect())
@@ -1508,6 +1611,45 @@ pub(crate) fn push_sides(
     }
 }
 
+/// The value of `e` where each variable has the value `at` gives.
+pub(crate) fn evaluate(
+    e: &Expr,
+    at: impl Fn(Var) -> Result<f64, ModelError>,
+) -> Result<f64, ModelError> {
+    let mut stack: Vec<f64> = Vec::new();
+    for token in &e.tokens {
+        let mut pop = || stack.pop().expect("a well-formed expression");
+        let v = match token {
+            Token::Const(v) => *v,
+            Token::Var(v) => at(*v)?,
+            Token::Neg => -pop(),
+            Token::Call(func) => fold(*func, pop()),
+            Token::Own(own) => fold(own.func(), pop()),
+            Token::Pick(func) => {
+                let (b, a) = (pop(), pop());
+                match func {
+                    // `f64::max` drops a NaN.
+                    _ if a.is_nan() || b.is_nan() => f64::NAN,
+                    MathFunc::Max => a.max(b),
+                    _ => a.min(b),
+                }
+            }
+            Token::Bin(op) => {
+                let (b, a) = (pop(), pop());
+                match op {
+                    BinOp::Add => a + b,
+                    BinOp::Sub => a - b,
+                    BinOp::Mul => a * b,
+                    BinOp::Div => a / b,
+                    BinOp::Pow => a.powf(b),
+                }
+            }
+        };
+        stack.push(v);
+    }
+    Ok(stack.pop().expect("a well-formed expression"))
+}
+
 /// What a solve ended with.
 #[derive(Clone, Debug)]
 pub struct Outcome {
@@ -1556,38 +1698,7 @@ impl Outcome {
 
     /// The value of `e` at the best point.
     pub fn evaluate(&self, e: &Expr) -> Result<f64, ModelError> {
-        let mut stack: Vec<f64> = Vec::new();
-        for token in &e.tokens {
-            let mut pop = || stack.pop().expect("a well-formed expression");
-            let v = match token {
-                Token::Const(v) => *v,
-                Token::Var(v) => self.value(*v)?,
-                Token::Neg => -pop(),
-                Token::Call(func) => fold(*func, pop()),
-                Token::Own(own) => fold(own.func(), pop()),
-                Token::Pick(func) => {
-                    let (b, a) = (pop(), pop());
-                    match func {
-                        // `f64::max` drops a NaN.
-                        _ if a.is_nan() || b.is_nan() => f64::NAN,
-                        MathFunc::Max => a.max(b),
-                        _ => a.min(b),
-                    }
-                }
-                Token::Bin(op) => {
-                    let (b, a) = (pop(), pop());
-                    match op {
-                        BinOp::Add => a + b,
-                        BinOp::Sub => a - b,
-                        BinOp::Mul => a * b,
-                        BinOp::Div => a / b,
-                        BinOp::Pow => a.powf(b),
-                    }
-                }
-            };
-            stack.push(v);
-        }
-        Ok(stack.pop().expect("a well-formed expression"))
+        evaluate(e, |v| self.value(v))
     }
 
     /// The gap between objective and bound, relative to the larger of the two.

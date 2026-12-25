@@ -11668,7 +11668,7 @@ class Model:
             ``termination``.
             Use ``solver="rust"`` to hand the whole model to the Python-free
             Rust solver, ``crates/discopt-solver`` (#2610). Every wheel has it;
-            an extension built without it (Rust older than 1.88) raises
+            an extension built without it raises
             ``ImportError``. Its points are checked again on the declared model
             and its bound against their objective. A function it does not cover
             raises ``ValueError`` naming it, callbacks are refused, and options

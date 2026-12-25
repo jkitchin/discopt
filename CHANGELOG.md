@@ -18,7 +18,7 @@ The release procedure that produces these entries is documented in
   variables. In a `.nl` file it also reads complementarity constraints and SOS sets. Anything else is
   refused with a named reason. Every point it reports passed a check against the model itself. It accepts
   1,545 of the 1,546 MINLPLib models tried. Of the first 1,285 it could read it proved 546 in 5 to 10 s,
-  and 36 of 212 further ones in 6 s, none wrong. It needs Rust 1.88. The Python package has it, and does not use it unless asked
+  and 36 of 212 further ones in 6 s, none wrong. It needs Rust 1.89. The Python package has it, and does not use it unless asked
   (`solver="rust"`, below).
   - *Three methods.* A linear model goes to the MILP engine. A model proven convex becomes a MILP that
     is refined with tangent cuts, as `Model.solve()` does. Any other goes to spatial branch and bound,
@@ -43,13 +43,22 @@ The release procedure that produces these entries is documented in
   - *More of an API.* Multipliers and reduced costs, constraints written on demand, the best few solutions, a
     local solve, an infeasible subsystem, either-or constraints, semi-continuous variables,
     second-order cones, and MPS, LP and `.nl` files as models to edit.
+  - *More reformulations.* Second-order cones in disguise, products and tables of integers as a MILP (49 to 58 proved
+    of 107 models at 10 s), continuous geometric programs in logarithms, half of the box for each change of sign that maps the model onto
+    itself, and variables that are a copy of another one left out.
+  - *Decomposition.* `solve_benders`, `solve_dantzig_wolfe` and `solve_lagrangian`, whose bounds are valid
+    for blocks that are not convex.
+  - *Functions known by values only.* `solve_direct`, and `solve_surrogate` for expensive ones. Neither
+    claims a bound.
+  - *Callbacks inside the tree, nested disjunctions, sensitivities.* `solve_separated` asks for violated rows while a linear model
+    is searched, `add_disjunction` takes cases within cases, and `sensitivity` gives the rate of the solution by a side or a bound.
   - *A command line.* `cargo run --release -p discopt-solver --bin nl_spatial -- model.nl`.
   - *A `wasm32-wasip1` build.* The whole crate compiles for the target and its tests run there in CI,
     under Node. It takes about twice the native time. A model nested more than 500 levels
     deep is refused, where it could overflow the stack on any platform.
 - **`Model.solve(solver="rust")` hands the whole model to the Rust crate (#2610).** Every wheel has it, so building
-  discopt from source now needs Rust 1.88; `maturin develop --release --features
-  pyo3/extension-module` builds without that solver, from Rust 1.86. The point is checked again on the declared model.
+  discopt from source now needs Rust 1.89; `maturin develop --release --features
+  pyo3/extension-module` builds without that solver. The point is checked again on the declared model.
   `THIRD_PARTY_NOTICES.md` now lists the Rust crates in the extension with their licenses.
 - **More models with unbounded variables reach the Rust spatial kernel (#2610).** Once a
   feasible point is known, only points at least as good matter, and that set is often bounded

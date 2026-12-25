@@ -23,6 +23,9 @@ use num_traits::{One, Zero};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 type Q = BigRational;
+/// A polynomial, its monomials in order.
+type Terms = Vec<(Monomial, Q)>;
+
 /// The variables whose bits add up to 0.
 type Equation = BTreeSet<usize>;
 
@@ -107,7 +110,7 @@ pub(crate) fn halved(model: &ModelRepr) -> Option<Halved> {
     equations.extend(pinned.into_iter().map(|j| Equation::from([j])));
     // The rows with only odd monomials by what they say of `p`, whose first
     // coefficient is made 1: `p <= c` and `p >= -c` belong together.
-    let mut rows: Vec<(Vec<(Monomial, Q)>, ConstraintSense, Q)> = Vec::new();
+    let mut rows: Vec<(Terms, ConstraintSense, Q)> = Vec::new();
     for c in &model.constraints {
         let (mut p, pinned) = split(model, c.body)?;
         terms += p.0.len();
@@ -127,7 +130,7 @@ pub(crate) fn halved(model: &ModelRepr) -> Option<Halved> {
         rows.push((p, c.sense, rhs));
     }
     // Which rows have a partner.
-    let mut ends: HashMap<&Vec<(Monomial, Q)>, Vec<(ConstraintSense, &Q)>> = HashMap::new();
+    let mut ends: HashMap<&Terms, Vec<(ConstraintSense, &Q)>> = HashMap::new();
     for (p, sense, rhs) in &rows {
         ends.entry(p).or_default().push((*sense, rhs));
     }

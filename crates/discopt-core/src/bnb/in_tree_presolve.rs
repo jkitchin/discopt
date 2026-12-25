@@ -130,7 +130,7 @@ pub fn run_in_tree_presolve(
     assert_eq!(node_lb.len(), model.variables.len());
     assert_eq!(node_ub.len(), model.variables.len());
 
-    if opts.depth_stride == 0 || (node_depth as u32) % opts.depth_stride != 0 {
+    if opts.depth_stride == 0 || !(node_depth as u32).is_multiple_of(opts.depth_stride) {
         return InTreeDelta {
             lb: node_lb.to_vec(),
             ub: node_ub.to_vec(),

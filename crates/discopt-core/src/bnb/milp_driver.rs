@@ -2668,7 +2668,7 @@ fn improve_dive_batch_eligible(
 ) -> bool {
     stride > 0
         && has_incumbent
-        && batch_index % stride == 0
+        && batch_index.is_multiple_of(stride)
         && dive_iters as f64 <= IMPROVE_DIVE_EFFORT * lp_iters as f64
 }
 
@@ -2698,7 +2698,7 @@ fn dive_batch_eligible(
     stride > 0
         && !has_incumbent
         && nonroot_dives < DIVE_NO_INCUMBENT_CAP
-        && batch_index % stride == 0
+        && batch_index.is_multiple_of(stride)
 }
 
 /// Whether the tree's gap meets EITHER configured tolerance (#1315).
@@ -13602,6 +13602,7 @@ fn solve_milp_node_search(
                             },
                             CMIR_MAX_CUTS,
                             opts.simplex.tol,
+                            None,
                         );
                         crate::profile::incr_by(
                             crate::profile::Ctr::SepCmirCuts,
@@ -13632,6 +13633,7 @@ fn solve_milp_node_search(
                             n_orig_rows,
                             CMIR_MAX_CUTS,
                             opts.simplex.tol,
+                            None,
                         ));
                     }
                     if opts.gmi_cuts && gmi_phase && !tableau_on {
@@ -13800,7 +13802,7 @@ fn solve_milp_node_search(
                     cut_ages.resize(total, 0);
                     cut_epochs += 1;
                     const AGE_LIMIT: u32 = 10;
-                    let delete_now = cut_epochs % (AGE_LIMIT / 2).max(2) == 0;
+                    let delete_now = cut_epochs.is_multiple_of((AGE_LIMIT / 2).max(2));
                     let limit = AGE_LIMIT.min(cut_epochs);
                     let mut keep = vec![true; total];
                     for (i, k) in keep.iter_mut().enumerate().take(n_old) {
@@ -15654,7 +15656,7 @@ fn solve_milp_node_search(
             // failed solve. Sequential, in batch order, so the search is deterministic.
             if let Some(h) = opts.bound_hook.as_ref() {
                 let lb0 = out.result.lower_bound;
-                if batch_index % opts.bound_hook_every.max(1) == 0
+                if batch_index.is_multiple_of(opts.bound_hook_every.max(1))
                     && !out.result.is_feasible
                     && !lazy_prunable
                     && lb0.is_finite()
@@ -16128,7 +16130,7 @@ fn solve_milp_node_search(
         let delete_due = if search_on {
             n_plunge_cont < batch.node_ids.len()
         } else {
-            cut_lp_epoch % CUT_LP_DELETE_EVERY == 0
+            cut_lp_epoch.is_multiple_of(CUT_LP_DELETE_EVERY)
         };
         if cut_lp_on && delete_due && !cut_lp_rows.is_empty() {
             let managed: HashSet<usize> = cut_lp_rows.iter().map(|r| r.row).collect();
@@ -20020,7 +20022,7 @@ fn round_integral_row_sides(
 }
 
 /// The adjacent `f64` above (`up`) or below a finite `x` (`f64::next_up` /
-/// `next_down` are newer than the crate's MSRV, 1.84).
+/// `next_down` were newer than the crate's MSRV then).
 fn next_toward(x: f64, up: bool) -> f64 {
     if x == 0.0 {
         let tiny = f64::from_bits(1);

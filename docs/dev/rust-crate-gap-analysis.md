@@ -16,7 +16,7 @@ ones. The gap is what Python does around them, in five groups:
 1. **Models the crate cannot express**: vectors and nested disjunctions. The other refusals are closed (section 2).
 2. **Work before the search**: mostly closed (section 3).
 3. **Feasible points**: Python has more than 25 heuristics, the crate seven (section 4).
-4. **Results and hooks**: closed but for node callbacks and sensitivity (section 6).
+4. **Results and hooks**: closed (section 6).
 5. **Things on top** (DAE, ML, estimation, LLM, Pyomo, GAMS): these build models and stay in Python.
 
 **Measured before sections 2 and 3 were worked on**, on the 74 in-repo MINLPLib models at 10 s, one after the other on the same model, against `minlplib.solu` (`4fee3dfc2`, two models at a time):
@@ -65,11 +65,18 @@ Accepted is not solved: of the 212, 36 were proved in 6 s and 42 ended without a
 | Binary products as an exact MILP | done, `products.rs`: 11 to 20 proved of 71 (§241) | about 4,300 with the next row | fires on 188 models (§140) |
 | Finite domains and integer products as an exact MILP | none | | integer products do not always pay (§70, §82) |
 | Affine products distributed, logs collected, logistic to tanh | done, `rewrite.rs`: 14 to 22 proved of 86 (§241) | about 500 | ex5_2_5 from open to 1 node; ex6_2_9 to _14 to 1-2 s; 30 to 32 of 64 on the logistic class |
+| Root bound tightening by LPs (OBBT) with a known point as cutoff | done, `root_tighten.rs` (§259) | 3,000 | st_m2 from 94 s and 32,789 nodes to 0.9 s and 1 node; some open models end with a looser bound |
+| Presolve: probing, aggregation, elimination, coefficient strengthening | in core (`presolve/orchestrator.rs` and passes), measured and left out: no more models proved, 12% more time (§259) | 535 of driver | not measured for a whole solve |
+| Hull rows for big-M blocks (`bigm_hull.py`) | done for the convex method, as cuts, `hull_cuts.rs` (§261) | 1,496 | 76 to 90 proved of 115 (§158) |
+| Boolean polynomials solved exactly (`_boolean_elimination.py`) | done, `boolean.rs`: 7 to 32 proved of 32 (§261) | 910 | 17 to 54 proved of 95 |
+| Binary products as an exact MILP | done, `products.rs`: 11 to 20 proved of 71 (§261) | about 4,300 with the next row | fires on 188 models (§140) |
+| Finite domains and integer products as an exact MILP | done, `products.rs` and `tables.rs`, raced with the model as it is: 49 to 58 proved of 107 with the cones (§262) | | integer products do not always pay (§70, §82) |
+| Affine products distributed, logs collected, logistic to tanh | done, `rewrite.rs`: 14 to 22 proved of 86 (§261) | about 500 | ex5_2_5 from open to 1 node; ex6_2_9 to _14 to 1-2 s; 30 to 32 of 64 on the logistic class |
 | `min z, z = g(x)` read as an inequality | done, `rewrite.rs` | about 800 | more models reach the convex method |
-| Squared cones and norm slices (`soc_rewrite.py`, `soc_outer.py`) | squared cones become norms, `rewrite.rs`; no slices | 2,100 | emfl 2 to 4 proved of 4 (§231) |
-| Perspective cuts, shared-service rows | a perspective that is written out | 1,450 | squfl and sssd |
-| Geometric programs in log space | inside one product only | 1,335 | the class |
-| Column elimination and sign symmetry of the kernel's input | none | 1,800 | orth_d3m6 node LPs in half the time (§127) |
+| Squared cones and norm slices (`soc_rewrite.py`, `soc_outer.py`) | cones become norms, `rewrite.rs` and `cones.rs`; slices measured and left out (§262) | 2,100 | emfl 2 to 4 proved of 4 (§231) |
+| Perspective cuts, shared-service rows | a perspective that is written out, and shared-service rows as cones | 1,450 | squfl and sssd |
+| Geometric programs in log space | done, `geometric.rs` (§262) | 1,335 | the class |
+| Column elimination and sign symmetry of the kernel's input | done, `eliminate.rs` for copies and constants, `symmetry.rs` (§262) | 1,800 | orth_d3m6 node LPs in half the time (§127) |
 | FBBT rules for patterns | the general rules | 5,335 | not measured beside the Rust rules |
 
 ## 4. Feasible points
@@ -81,7 +88,8 @@ without a point looks further after a quarter of its time (feasibility jump and 
 121 instead of 111 of 214 models; and one with a point searches near it with part of the integers fixed (RINS, or at random), which improves 24 points of 41
 at 30 s. A point also feeds the sublevel box and the cutoff of section 3.
 
-- **Python only:** integer local and box search, RENS, crossover, undercover, the LP pump, enumeration of few integers.
+- **New (§262):** RENS, crossover, a distance box, undercover, and a descent of the violation over the integers.
+- **Python only:** the LP pump, enumeration of few integers.
 
 ## 5. Convex and linear models
 
@@ -96,13 +104,20 @@ at 30 s. A point also feeds the sublevel box and the cutoff of section 3.
 |---|---|
 | Duals and reduced costs of LPs; multipliers of NLPs | `Model::multipliers` |
 | Lazy constraints | `Model::solve_with`: a round per batch of broken constraints, each a new solve |
-| Cut and node callbacks inside the tree | hooks in core (`milp_driver.rs`), not public |
+| Cut and node callbacks inside the tree | `Model::solve_separated` with a `Separator`: one tree for a linear model, rounds for any other. `set_log` reports the nodes |
 | Solution pool | `Model::solve_pool`: one solve per solution, for models with integers |
 | Infeasible subsystem (IIS) | `Model::infeasible_subsystem`, by deletion |
 | MPS, LP and `.nl` files | `ModelFile` |
 | A local solve with its own status | `Model::solve_local` |
-| Sensitivity; warm start from an earlier solve | none; a point is carried over |
-| Decomposition (Benders, Dantzig-Wolfe, Lagrangian), AMP, DIRECT, multi-tree outer approximation | none yet; opt-in in Python, and kept there until the crate has them |
+| Sensitivity | `Model::sensitivity`: the rate of the solution by a side or a bound; a parameter is a variable that its bounds fix |
+| Warm start from an earlier solve | a point is carried over, as in Python |
+| Disjunctions inside disjunctions | `Model::add_disjunction` with `Case` |
+| Vector expressions | sums over iterators; arrays stay in the modelling layer |
+| Decomposition | `Model::solve_benders`, `solve_dantzig_wolfe` (branch and price), `solve_lagrangian`, for any blocks. Python has more for blocks that are all alike: one pricing problem for all, cuts on the master, dynamic programs for routes and lot sizes |
+| DIRECT | `Model::solve_direct` |
+| The surrogate search | `Model::solve_surrogate` |
+| Multi-tree outer approximation | none yet; opt-in in Python, and kept there until the crate has them |
+| AMP | not to be ported for now: it stays in Python (plan of 2026-12-23 in #2610) |
 
 ## 7. What stays in Python
 
@@ -136,6 +151,8 @@ algebraic rewrites, the rules of the linear route, and the API of section 6. Ope
 2. Column elimination and sign symmetry of the kernel's input.
 3. Cut and node callbacks inside the tree.
 4. `Model.solve()` on the crate, class by class, with a full MINLPLib panel each time. `solver="rust"` is there for it. On 193 models
+1. Multi-tree outer approximation.
+2. `Model.solve()` on the crate, class by class, with a full MINLPLib panel each time. `solver="rust"` is there for it. On 193 models
    (§261) it proves 87 against 88; the convex class (25 against 21 of 44) is the first candidate. No method that only
    Python has is given up (owner, 2026-12-25): the Python of a class goes only when its switch has held for a release and the crate has every method the
    class uses there, measured at least as good.

@@ -19,6 +19,7 @@ use pounce_nl::nl_reader::{
 use pounce_rs::pounce_algorithm::application::{
     default_backend_factory, feral_config_from_options, Ma57Config,
 };
+use pounce_rs::pounce_nlp::tnlp::{IndexStyle, SparsityRequest};
 use pounce_rs::pounce_restoration::resto_alg_builder::RestoAlgorithmBuilder;
 use pounce_rs::pounce_restoration::resto_inner_solver::{
     make_default_restoration_factory_provider, InnerBackendFactoryFactory,
@@ -44,10 +45,8 @@ pub struct PounceLocal {
     options: Vec<(String, String)>,
     iterations: Cell<usize>,
     /// The multipliers of the last run that converged: rows, lower and upper bounds.
-    last: RefCell<Option<LastMultipliers>>,
+    last: RefCell<Option<Last>>,
 }
-
-type LastMultipliers = (Vec<f64>, Vec<f64>, Vec<f64>);
 
 /// Why POUNCE does not take an option.
 #[derive(Debug, PartialEq)]
@@ -225,6 +224,65 @@ impl LocalSolver for PounceLocal {
     }
 }
 
+/// The solution of the last run that converged, and its multipliers.
+struct Last {
+    x: Vec<f64>,
+    rows: Vec<f64>,
+    lower: Vec<f64>,
+    upper: Vec<f64>,
+}
+
+/// How far a second solve may end from the point it began at, relative.
+const SAME_POINT: f64 = 1e-3;
+/// How many times larger one of slack and multiplier must be for the other to count as 0.
+const FAR: f64 = 100.0;
+/// A pivot this small beside the largest entry of its row at the start counts as 0.
+const PIVOT: f64 = 1e-9;
+
+/// The solution of the square system `matrix`, by rows, or `None` if it is singular.
+fn solve_dense(matrix: &mut [f64], rhs: &mut [f64]) -> Option<Vec<f64>> {
+    let n = rhs.len();
+    for (row, b) in matrix.chunks_mut(n.max(1)).zip(rhs.iter_mut()) {
+        let most = row.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        if most == 0.0 || !most.is_finite() {
+            return None;
+        }
+        row.iter_mut().for_each(|v| *v /= most);
+        *b /= most;
+    }
+    for k in 0..n {
+        let best = (k..n).max_by(|&a, &b| {
+            let size = |i: usize| matrix[i * n + k].abs();
+            size(a).total_cmp(&size(b))
+        })?;
+        if matrix[best * n + k].abs() < PIVOT {
+            return None;
+        }
+        if best != k {
+            let (above, below) = matrix.split_at_mut(best * n);
+            above[k * n..(k + 1) * n].swap_with_slice(&mut below[..n]);
+            rhs.swap(k, best);
+        }
+        let (above, below) = matrix.split_at_mut((k + 1) * n);
+        let pivot = &above[k * n..];
+        for (i, row) in below.chunks_mut(n).enumerate() {
+            let f = row[k] / pivot[k];
+            if f != 0.0 {
+                for (v, p) in row[k..].iter_mut().zip(&pivot[k..n]) {
+                    *v -= f * p;
+                }
+                rhs[k + 1 + i] -= f * rhs[k];
+            }
+        }
+    }
+    for k in (0..n).rev() {
+        let row = &matrix[k * n..(k + 1) * n];
+        let known: f64 = (k + 1..n).map(|j| row[j] * rhs[j]).sum();
+        rhs[k] = (rhs[k] - known) / row[k];
+    }
+    Some(rhs.to_vec())
+}
+
 impl PounceLocal {
     /// The multipliers of the rows of `model`, the one this was made from, and the
     /// reduced costs of its variables, in its own sense: rates of the objective per unit
@@ -245,10 +303,145 @@ impl PounceLocal {
             ObjectiveSense::Maximize => -1.0,
         };
         // POUNCE minimises `f + lambda g`, so a side that moves out by one gains `-lambda`.
-        let rows = last.0[..model.constraints.len()].iter();
+        let rows = last.rows[..model.constraints.len()].iter();
         let rows = rows.map(|v| -sign * v).collect();
-        let reduced = last.1[..self.n_vars].iter().zip(&last.2);
+        let reduced = last.lower[..self.n_vars].iter().zip(&last.upper);
         Some((rows, reduced.map(|(l, u)| sign * (l - u)).collect()))
+    }
+
+    /// How the solution of `model`, the one this was made from, moves where it is `x`: the
+    /// rate of every variable per unit by which the sides of `rows` and the bounds of the
+    /// column `moved` move together. `None` when the solution there has no such rate, or
+    /// when a solve from `x` ends elsewhere.
+    ///
+    /// It solves the first-order conditions with the bounds and rows that hold with
+    /// equality (Fiacco 1983), a dense system.
+    pub(crate) fn rates(
+        &mut self,
+        x: &[f64],
+        model: &ModelRepr,
+        time: Duration,
+        rows: std::ops::Range<usize>,
+        moved: Option<usize>,
+    ) -> Option<Vec<f64>> {
+        let mut lo: Vec<f64> = model.variables.iter().map(|v| v.lb[0]).collect();
+        let mut hi: Vec<f64> = model.variables.iter().map(|v| v.ub[0]).collect();
+        self.last = RefCell::new(None);
+        self.solve(x, &lo, &hi, time)?;
+        let last = self.last.take()?;
+        let off = |(a, b): (&f64, &f64)| (a - b).abs() > SAME_POINT * b.abs().max(1.0);
+        if last.x.iter().zip(x).any(off) {
+            return None;
+        }
+        let n = last.x.len();
+        lo.resize(n, f64::NEG_INFINITY);
+        hi.resize(n, f64::INFINITY);
+        // What holds with equality, by which of slack and multiplier is far the larger.
+        let holds = |slack: f64, force: f64| match (slack.abs(), force.abs()) {
+            (s, f) if s > FAR * f => Some(false),
+            (s, f) if f > FAR * s => Some(true),
+            _ => None,
+        };
+        let mut free = Vec::new();
+        for j in 0..n {
+            let at = last.x[j];
+            let fixed = lo[j] == hi[j]
+                || (lo[j].is_finite() && holds(at - lo[j], last.lower[j])?)
+                || (hi[j].is_finite() && holds(hi[j] - at, last.upper[j])?);
+            if !fixed {
+                free.push(j);
+            }
+        }
+        let mut nlp = Lifted {
+            inner: self.nlp.clone(),
+            uses: self.uses.clone(),
+        };
+        let info = nlp.get_nlp_info()?;
+        let m = info.m as usize;
+        let mut g = vec![0.0; m];
+        let (below, above) = {
+            let p = self.nlp.problem();
+            (p.g_l.clone(), p.g_u.clone())
+        };
+        nlp.eval_g(&last.x, true, &mut g).then_some(())?;
+        let mut active = Vec::new();
+        for i in 0..m {
+            let slack = (g[i] - below[i]).min(above[i] - g[i]);
+            if below[i] == above[i] || holds(slack, last.rows[i])? {
+                active.push(i);
+            }
+        }
+        // [ H  A' ] [ dx      ]   [ -H_moved          ]
+        // [ A  0  ] [ dlambda ] = [ sides - A_moved   ]
+        let size = free.len() + active.len();
+        let mut place = vec![usize::MAX; n + m];
+        for (k, &j) in free.iter().enumerate() {
+            place[j] = k;
+        }
+        for (k, &i) in active.iter().enumerate() {
+            place[n + i] = free.len() + k;
+        }
+        // A bound moves its variable only where it holds.
+        let moved = moved.filter(|&j| place[j] == usize::MAX);
+        let mut matrix = vec![0.0; size * size];
+        let mut rhs = vec![0.0; size];
+        let mut put = |r: usize, c: usize, v: f64| {
+            if place[r] != usize::MAX {
+                if place[c] != usize::MAX {
+                    matrix[place[r] * size + place[c]] += v;
+                } else if Some(c) == moved {
+                    rhs[place[r]] -= v;
+                }
+            }
+        };
+        let entries = |nnz: i32, fill: &mut dyn FnMut(SparsityRequest<'_>) -> bool| {
+            let nnz = nnz as usize;
+            let (mut rows, mut cols) = (vec![0; nnz], vec![0; nnz]);
+            let mut values = vec![0.0; nnz];
+            let (irow, jcol) = (&mut rows[..], &mut cols[..]);
+            let fine = fill(SparsityRequest::Structure { irow, jcol })
+                && fill(SparsityRequest::Values {
+                    values: &mut values,
+                });
+            let first = i32::from(info.index_style == IndexStyle::Fortran);
+            let at = |k: i32| (k - first) as usize;
+            let all = rows.iter().zip(&cols).zip(values);
+            fine.then(|| {
+                all.map(|((&r, &c), v)| (at(r), at(c), v))
+                    .collect::<Vec<_>>()
+            })
+        };
+        let (at, forces) = (&last.x[..], &last.rows[..]);
+        for (r, c, v) in entries(info.nnz_h_lag, &mut |mode| {
+            nlp.eval_h(Some(at), true, 1.0, Some(forces), true, mode)
+        })? {
+            put(r, c, v);
+            if r != c {
+                put(c, r, v);
+            }
+        }
+        for (r, c, v) in entries(info.nnz_jac_g, &mut |mode| {
+            nlp.eval_jac_g(Some(at), true, mode)
+        })? {
+            put(n + r, c, v);
+            put(c, n + r, v);
+        }
+        for i in rows {
+            if place[n + i] != usize::MAX {
+                rhs[place[n + i]] += 1.0;
+            }
+        }
+        let moves = solve_dense(&mut matrix, &mut rhs)?;
+        let mut out = vec![0.0; self.n_vars];
+        for (&j, v) in free.iter().zip(moves) {
+            if j < self.n_vars {
+                out[j] = v;
+            }
+        }
+        if let Some(j) = moved {
+            out[j] = 1.0;
+        }
+        Some(out)
     }
 
     /// Keep the multipliers of a converged run.
@@ -259,8 +452,13 @@ impl PounceLocal {
                 | ApplicationReturnStatus::SolvedToAcceptableLevel
         );
         let (lambda, bounds) = (nlp.final_lambda(), nlp.final_bound_multipliers());
-        if let (true, Some(l), Some((a, b))) = (done, lambda, bounds) {
-            *self.last.borrow_mut() = Some((l.to_vec(), a.to_vec(), b.to_vec()));
+        if let (true, Some(x), Some(l), Some((a, b))) = (done, nlp.final_x(), lambda, bounds) {
+            *self.last.borrow_mut() = Some(Last {
+                x: x.to_vec(),
+                rows: l.to_vec(),
+                lower: a.to_vec(),
+                upper: b.to_vec(),
+            });
         }
     }
 

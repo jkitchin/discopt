@@ -17,6 +17,7 @@
 //! `bound`, and an `x` that passed the check if there is one.
 
 use crate::bnb::feas_jump::feasibility_jump_rows;
+use crate::bnb::neighborhoods;
 use crate::bnb::point_check::{declared_bounds, operands, CheckedPoint, PointCheck};
 use crate::bnb::root_tighten::{root_tighten_enabled, tighten_root};
 use crate::bnb::spatial_build::{
@@ -79,6 +80,11 @@ const NEAR_FIXED: f64 = 0.3;
 const NEAR_RANDOM: f64 = 0.6;
 /// Boxes of a dive given to the local solver, as `heuristics.nl_dive` does.
 const DIVE_LEAVES: usize = 8;
+/// Kinds of parts of the box near the best point, and how many points are compared.
+const NEAR_KINDS: usize = 6;
+const NEAR_LAST: usize = 3;
+/// Propagations while a cover is fixed.
+const COVER_STEPS: usize = 20;
 /// Local solves of a continuous model from points spread over its box.
 const MAX_STARTS: usize = 20;
 
@@ -269,6 +275,12 @@ pub enum SolveMethod {
     Local,
     /// Elimination, for a polynomial over 0/1 variables (the `discopt-solver` crate).
     Boolean,
+    /// DIRECT, which evaluates points only (the `discopt-solver` crate).
+    Direct,
+    /// A search with a function fitted to the points so far (the `discopt-solver` crate).
+    Surrogate,
+    /// Benders or Dantzig-Wolfe decomposition (the `discopt-solver` crate).
+    Decomposition,
 }
 
 impl SolveMethod {
@@ -280,6 +292,9 @@ impl SolveMethod {
             SolveMethod::Convex => "convex",
             SolveMethod::Local => "local",
             SolveMethod::Boolean => "boolean",
+            SolveMethod::Direct => "direct",
+            SolveMethod::Surrogate => "surrogate",
+            SolveMethod::Decomposition => "decomposition",
         }
     }
 }
@@ -367,6 +382,11 @@ pub(super) struct LocalSearch<'a> {
     near: Duration,
     near_failed: u32,
     random: u64,
+    /// The next kind of part of the box to search, the last few best points, and the
+    /// variables that leave a linear model when fixed, once asked for.
+    part: usize,
+    last: Vec<Vec<f64>>,
+    cover: Option<Vec<usize>>,
 }
 
 impl<'a> LocalSearch<'a> {
@@ -396,6 +416,9 @@ impl<'a> LocalSearch<'a> {
             near: Duration::ZERO,
             near_failed: 0,
             random: 0x9e37_79b9_7f4a_7c15,
+            part: 0,
+            last: Vec::new(),
+            cover: None,
         }
     }
 
@@ -479,6 +502,7 @@ impl<'a> LocalSearch<'a> {
         self.spent = spent + took;
         if better.is_none_or(|v| v >= incumbent) {
             self.near_failed += 1;
+            self.part += 1;
             return None;
         }
         self.near_failed = 0;
@@ -486,7 +510,86 @@ impl<'a> LocalSearch<'a> {
         Some((points.value()?, points.best.as_ref()?.x.clone()))
     }
 
-    /// A short tree search with some integers fixed at the best point.
+    /// The box with some integers fixed at `best`, or near it or `x`: the kinds of
+    /// [`neighborhoods`] in turn, the next one after each search that found nothing.
+    /// `None` if propagation empties it.
+    pub(super) fn near_box(
+        &mut self,
+        x: &[f64],
+        best: &[f64],
+        end: Instant,
+    ) -> Option<(Vec<f64>, Vec<f64>)> {
+        let n = self.lo.len();
+        let free = |j: &usize| self.integer[*j] && self.lo[*j] < self.hi[*j];
+        let open: Vec<usize> = (0..n).filter(free).collect();
+        if self.last.last().is_none_or(|l| l != best) {
+            self.last.push(best.to_vec());
+            let old = self.last.len().saturating_sub(NEAR_LAST);
+            self.last.drain(..old);
+        }
+        let at_best = |j: usize| (j, best[j], best[j]);
+        let part = match self.part % NEAR_KINDS {
+            0 => (open.iter().copied())
+                .filter(|&j| (x[j] - best[j]).abs() < 0.1)
+                .map(at_best)
+                .collect(),
+            2 => neighborhoods::around(best, &open, 1.0),
+            3 => neighborhoods::crossover(&self.last, &open),
+            4 => neighborhoods::rens(x, &open),
+            5 => self.cover(end).iter().map(|&j| at_best(j)).collect(),
+            _ => Vec::new(),
+        };
+        // Too much left, or nothing: a random part instead.
+        let fixed = part.iter().filter(|p| p.1 == p.2).count();
+        let narrow = part.iter().any(|p| p.1 < p.2);
+        let few = (fixed as f64) < NEAR_FIXED * open.len() as f64;
+        let part = if (few && !narrow) || (fixed == open.len() && self.part % NEAR_KINDS != 5) {
+            let mut part = open;
+            part.retain(|_| self.unit() < NEAR_RANDOM);
+            part.into_iter().map(at_best).collect()
+        } else {
+            part
+        };
+        self.within(part, end)
+    }
+
+    /// The box with a part of it, propagated.
+    fn within(&self, part: neighborhoods::Part, end: Instant) -> Option<(Vec<f64>, Vec<f64>)> {
+        if self.model.variables.len() != self.lo.len() {
+            return None; // propagation works on whole variables
+        }
+        let mut at: Vec<Interval> = (self.lo.iter().zip(&self.hi))
+            .map(|(&l, &u)| Interval::new(l, u))
+            .collect();
+        for (j, l, u) in part {
+            at[j] = Interval::new(l.max(at[j].lo), u.min(at[j].hi));
+            if at[j].lo > at[j].hi {
+                return None;
+            }
+        }
+        let at = fbbt_from_until(self.model, at, FBBT_SWEEPS, FBBT_TOL, Some(end));
+        if any_empty_beyond(&at, 0.0) {
+            return None;
+        }
+        Some(at.iter().map(|i| (i.lo, i.hi)).unzip())
+    }
+
+    /// The variables of [`neighborhoods::cover`], none if it is most of the model.
+    fn cover(&mut self, until: Instant) -> &[usize] {
+        if self.cover.is_none() {
+            let fixed = |j: usize| self.lo[j] == self.hi[j];
+            let open = (0..self.lo.len()).filter(|&j| !fixed(j)).count();
+            let set = neighborhoods::cover(self.model, &fixed, until).unwrap_or_default();
+            self.cover = Some(if 2 * set.len() > open {
+                Vec::new()
+            } else {
+                set
+            });
+        }
+        self.cover.as_deref().unwrap_or_default()
+    }
+
+    /// A short tree search near the best point.
     fn sub_search(
         &mut self,
         x: &[f64],
@@ -494,33 +597,19 @@ impl<'a> LocalSearch<'a> {
         end: Instant,
         points: &mut Points,
     ) -> Option<f64> {
-        let n = self.lo.len();
-        if self.model.variables.len() != n {
-            return None; // propagation works on whole variables
-        }
         let best = points.best.as_ref()?.x.clone();
-        let free = |j: &usize| self.integer[*j] && self.lo[*j] < self.hi[*j];
-        let open: Vec<usize> = (0..n).filter(free).collect();
-        let mut fixed: Vec<usize> = (open.iter().copied())
-            .filter(|&j| (x[j] - best[j]).abs() < 0.1)
-            .collect();
-        let few = (fixed.len() as f64) < NEAR_FIXED * open.len() as f64;
-        if few || fixed.len() == open.len() || self.near_failed % 2 == 1 {
-            fixed = open;
-            fixed.retain(|_| self.unit() < NEAR_RANDOM);
-        }
-        let mut at: Vec<Interval> = (self.lo.iter().zip(&self.hi))
-            .map(|(&l, &u)| Interval::new(l, u))
-            .collect();
-        for j in fixed {
-            at[j] = Interval::new(best[j], best[j]);
-        }
-        let at = fbbt_from_until(self.model, at, FBBT_SWEEPS, FBBT_TOL, Some(end));
-        if any_empty_beyond(&at, 0.0) {
-            return None;
-        }
-        let lo: Vec<f64> = at.iter().map(|i| i.lo).collect();
-        let hi: Vec<f64> = at.iter().map(|i| i.hi).collect();
+        let part = self.near_box(x, &best, end)?;
+        self.search_in(part, Some(incumbent), end, points)
+    }
+
+    /// A short tree search in `lo..hi`.
+    fn search_in(
+        &mut self,
+        (lo, hi): (Vec<f64>, Vec<f64>),
+        incumbent: Option<f64>,
+        end: Instant,
+        points: &mut Points,
+    ) -> Option<f64> {
         let mut build = build_spatial_spec(self.model, &lo, &hi, Some(end)).ok()?;
         if (build.sense_sign, build.offset) != (points.sign, points.offset) {
             return None;
@@ -530,7 +619,7 @@ impl<'a> LocalSearch<'a> {
             deadline: Some(end),
             max_nodes: NEAR_NODES,
             mip_cut_rounds_root: 0, // they would prove nothing here
-            initial_incumbent: Some(incumbent),
+            initial_incumbent: incumbent,
             obj_offset: build.offset,
             ..default_tree_config(&build.spec)
         };
@@ -571,11 +660,16 @@ impl<'a> LocalSearch<'a> {
         });
         let found = if self.integer.contains(&true) {
             // Values the linear rows allow, then values propagation through all rows
-            // does, each with a share of the time.
+            // does, each with a share of the time. The other two have what is left: before
+            // the dive they cost more points than they found.
             let jump = begun + time.mul_f64(0.2);
             let dive = begun + time.mul_f64(0.5);
-            self.jump(jump, begun + time, points)
-                .or_else(|| self.dive(dive, begun + time, points))
+            let steps = begun + time.mul_f64(0.7);
+            let end = begun + time;
+            self.jump(jump, end, points)
+                .or_else(|| self.dive(dive, end, points))
+                .or_else(|| self.descend(steps, end, points))
+                .or_else(|| self.undercover(end, points))
         } else {
             self.many_starts(begun + time, points)
         };
@@ -671,6 +765,60 @@ impl<'a> LocalSearch<'a> {
             }
         }
         None
+    }
+
+    /// Integers the rows themselves allow, by [`neighborhoods::descend`], and a local
+    /// solve with them.
+    fn descend(&mut self, stop: Instant, end: Instant, points: &mut Points) -> Option<f64> {
+        let n = self.lo.len();
+        if self.model.variables.len() != n {
+            return None;
+        }
+        let x = (self.relaxed.clone()).unwrap_or_else(|| box_centre(&self.lo, &self.hi));
+        let free = |j: &usize| self.integer[*j] && self.lo[*j] < self.hi[*j];
+        let open: Vec<usize> = (0..n).filter(free).collect();
+        let (model, lo, hi) = (self.model, self.lo.clone(), self.hi.clone());
+        let mut random = self.random;
+        let mut unit = || {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            (random >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut judge = |x: &[f64]| {
+            if self.integer.iter().all(|&i| i) {
+                return points.offer(x);
+            }
+            let (mut l, mut u) = (self.lo.clone(), self.hi.clone());
+            for j in (0..n).filter(|&j| self.integer[j]) {
+                (l[j], u[j]) = (x[j], x[j]);
+            }
+            self.try_from(x, (&l, &u), end, points)
+        };
+        let ends = (&lo[..], &hi[..]);
+        neighborhoods::descend(model, &x, &open, ends, &mut unit, stop, &mut judge)
+    }
+
+    /// Fix what makes the model nonlinear near the point without integrality, and search
+    /// the linear rest.
+    fn undercover(&mut self, end: Instant, points: &mut Points) -> Option<f64> {
+        let cover = self.cover(end).to_vec();
+        let x = self.relaxed.clone()?;
+        if cover.is_empty() {
+            return None;
+        }
+        let mut part = neighborhoods::Part::new();
+        let step = cover.len().div_ceil(COVER_STEPS);
+        let mut within = self.within(part.clone(), end)?;
+        for some in cover.chunks(step) {
+            for &j in some {
+                let v = if self.integer[j] { x[j].round() } else { x[j] };
+                let v = v.clamp(within.0[j], within.1[j]);
+                part.push((j, v, v));
+            }
+            within = self.within(part.clone(), end)?;
+        }
+        self.search_in(within, None, end, points)
     }
 
     /// The dive of [`nl_dive`] and a local solve in each box it returns.

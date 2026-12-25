@@ -427,7 +427,7 @@ impl<'m> Canon<'m> {
 
     fn poll(&mut self) -> Result<(), BuildRefusal> {
         self.polls = self.polls.wrapping_add(1);
-        if self.polls % 256 == 0 {
+        if self.polls.is_multiple_of(256) {
             check_deadline(self.deadline)?;
         }
         Ok(())

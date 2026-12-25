@@ -5,9 +5,11 @@
 //! needs such a point within the gap of the engine's bound, and `Unbounded` needs such
 //! a point and a ray verified in exact arithmetic.
 
+use crate::separate::Hooks;
 use discopt_core::bnb::branching::BranchRule;
 use discopt_core::bnb::milp_driver::{
-    solve_milp_hooked, MilpOptions, MilpResult, MilpStatus, MilpStop,
+    solve_milp_node_hooked, MilpLazyHook, MilpNodeHook, MilpOptions, MilpResult, MilpStatus,
+    MilpStop,
 };
 use discopt_core::bnb::point_check::{CheckedPoint, PointCheck};
 use discopt_core::bnb::pool::SelectionStrategy;
@@ -54,6 +56,23 @@ pub(crate) fn solve_linear(
     model: &ModelRepr,
     opts: &SolveOptions,
 ) -> Option<Result<Solution, BuildRefusal>> {
+    solve_hooked(model, opts, None)
+}
+
+/// [`solve_linear`] with constraints that `hooks` writes. No model is called unbounded.
+pub(crate) fn solve_separated(
+    model: &ModelRepr,
+    opts: &SolveOptions,
+    hooks: &Hooks,
+) -> Option<Result<Solution, BuildRefusal>> {
+    solve_hooked(model, opts, Some(hooks))
+}
+
+fn solve_hooked(
+    model: &ModelRepr,
+    opts: &SolveOptions,
+    hooks: Option<&Hooks>,
+) -> Option<Result<Solution, BuildRefusal>> {
     let deadline = opts.time_limit.map(|t| Instant::now() + t);
     let milp = match Milp::new(model)? {
         Ok(milp) => milp,
@@ -63,7 +82,7 @@ pub(crate) fn solve_linear(
         kind: RefusalKind::Function,
         detail,
     });
-    Some(check.and_then(|check| milp.solve(check, opts, deadline)))
+    Some(check.and_then(|check| milp.solve(check, opts, deadline, hooks)))
 }
 
 /// Whether the MILP engine takes `model`.
@@ -159,7 +178,12 @@ struct Run<'a> {
     max_nodes: usize,
     time: Option<Duration>,
     seed: Option<Vec<f64>>,
+    hooks: Option<&'a Hooks<'a>>,
 }
+
+/// Rounds of the caller's cuts at one node, and rows they may add.
+const HOOK_ROUNDS: usize = 2;
+const HOOK_ROWS: usize = 500;
 
 fn left(deadline: Option<Instant>) -> Option<Duration> {
     deadline.map(|d| d.saturating_duration_since(Instant::now()))
@@ -292,6 +316,7 @@ impl Milp {
         mut check: PointCheck,
         opts: &SolveOptions,
         deadline: Option<Instant>,
+        hooks: Option<&Hooks>,
     ) -> Result<Solution, BuildRefusal> {
         let mut answer = Solution {
             method: SolveMethod::Linear,
@@ -321,6 +346,10 @@ impl Milp {
             .as_ref()
             .and_then(|s| self.complete(s, &mut check, opts));
         answer.solutions = usize::from(best.is_some());
+        let seed = best.as_ref().map(|p| p.x.clone());
+        if hooks.is_some() {
+            best = None; // the engine asks about it first
+        }
         // The flag is read with the deadline ([`discopt_core::clock`]).
         let monitor = Rc::new(RefCell::new(Monitor::new(&SolveOptions {
             interrupt: None,
@@ -339,7 +368,8 @@ impl Milp {
             let listening = clock::tell(listener);
             let r = self.run(
                 Run {
-                    seed: best.as_ref().map(|p| p.x.clone()),
+                    seed,
+                    hooks,
                     ..self.whole(opts.max_nodes, left(deadline))
                 },
                 opts,
@@ -364,6 +394,7 @@ impl Milp {
                             Run {
                                 l: &l,
                                 u: &u,
+                                hooks,
                                 ..whole
                             },
                             opts,
@@ -399,6 +430,7 @@ impl Milp {
         if answer.status == SolveStatus::Unresolved
             && !infeasible
             && bound == f64::NEG_INFINITY
+            && hooks.is_none()
             && self.endless(opts, deadline)
         {
             if best.is_none() {
@@ -579,6 +611,7 @@ impl Milp {
             max_nodes,
             time,
             seed: None,
+            hooks: None,
         }
     }
 
@@ -634,8 +667,9 @@ impl Milp {
             sb_node_budget: 48,
             initial_incumbent: run.seed,
             objective_cutoff: None,
-            node_hook_rounds: 0,
-            node_hook_cut_cap: 0,
+            // As many as `Model.solve()` gives its callback.
+            node_hook_rounds: if run.hooks.is_some() { HOOK_ROUNDS } else { 0 },
+            node_hook_cut_cap: HOOK_ROWS,
             root_cut_time_s: Some(cut_time),
             root_cut_noinc_time_s: Some((0.5 * cut_time).max(0.5)),
             relaxable_rows: None,
@@ -646,7 +680,9 @@ impl Milp {
             root_cut_prune: true,
             simplex: SimplexOptions::default(),
         };
-        solve_milp_hooked(
+        let lazy = run.hooks.map(|h| h as &dyn MilpLazyHook);
+        let node = run.hooks.map(|h| h as &dyn MilpNodeHook);
+        solve_milp_node_hooked(
             self.a.clone(),
             self.m,
             self.n,
@@ -657,6 +693,8 @@ impl Milp {
             run.constant,
             &options,
             None,
+            lazy,
+            node,
         )
     }
 }

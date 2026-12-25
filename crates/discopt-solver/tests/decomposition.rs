@@ -1,0 +1,171 @@
+//! Benders and Dantzig-Wolfe decomposition and the Lagrangian bound against whole solves.
+
+use discopt_solver::ObjectiveSense::{Maximize, Minimize};
+use discopt_solver::VarType::{Binary, Continuous, Integer};
+use discopt_solver::{Constr, Expr, Model, Outcome, SolveStatus, Var};
+
+const INF: f64 = f64::INFINITY;
+
+/// A linear congruential generator, numbers in `0..1`.
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self) -> f64 {
+        self.0 = (self.0)
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (self.0 >> 33) as f64 / (1u64 << 31) as f64
+    }
+
+    fn int(&mut self, lo: i32, hi: i32) -> f64 {
+        (lo as f64 + self.next() * (hi - lo + 1) as f64).floor()
+    }
+}
+
+fn agree(part: &Outcome, whole: &Outcome) {
+    assert_eq!(part.status, whole.status, "{part:?} {whole:?}");
+    if let (Some(a), Some(b)) = (part.objective, whole.objective) {
+        let tol = 3e-4 * b.abs().max(1.0);
+        assert!((a - b).abs() <= tol, "{a} is not {b}");
+        assert!((part.bound.unwrap() - b).abs() <= tol, "{part:?} {b}");
+    }
+}
+
+/// Sites to open, and customers served from them.
+fn sites(seed: u64, whole: bool, curved: bool) -> (Model, Vec<Var>) {
+    let mut r = Random(seed);
+    let mut m = Model::new();
+    let open: Vec<Var> = (0..4)
+        .map(|_| m.add_var(Binary, 0.0, 1.0).unwrap())
+        .collect();
+    let mut cost: Expr = open.iter().map(|&y| r.int(5, 20) * y).sum();
+    for _ in 0..3 {
+        let kind = if whole { Integer } else { Continuous };
+        let served: Vec<Var> = (0..4).map(|_| m.add_var(kind, 0.0, 6.0).unwrap()).collect();
+        for (&x, &y) in served.iter().zip(&open) {
+            cost += r.int(1, 9) * x;
+            if curved {
+                cost += 0.2 * x * x;
+            }
+            m.add_constraint(-INF, x - r.int(2, 6) * y, 0.0).unwrap();
+        }
+        let all: Expr = served.iter().map(|&x| 1.0 * x).sum();
+        m.add_constraint(r.int(3, 9) + 0.5 * r.int(0, 1), all, INF)
+            .unwrap();
+    }
+    m.set_objective(Minimize, cost).unwrap();
+    (m, open)
+}
+
+#[test]
+fn benders_finds_what_a_whole_solve_does() {
+    let mut infeasible = 0;
+    for seed in 1..=12 {
+        let (m, open) = sites(seed, seed % 3 == 0, seed % 3 == 1);
+        let whole = m.solve().unwrap();
+        infeasible += usize::from(whole.status == SolveStatus::Infeasible);
+        agree(&m.solve_benders(&open).unwrap(), &whole);
+    }
+    assert!(infeasible < 12);
+}
+
+/// No second stage is feasible unless two sites are open; one never is; and a first stage
+/// that is not 0/1 with a convex second one.
+#[test]
+fn benders_cuts_off_choices_without_an_answer() {
+    let mut m = Model::new();
+    let y: Vec<Var> = (0..3)
+        .map(|_| m.add_var(Binary, 0.0, 1.0).unwrap())
+        .collect();
+    let x = m.add_var(Continuous, 0.0, 10.0).unwrap();
+    m.add_constraint(4.5, 1.0 * x, INF).unwrap();
+    m.add_constraint(-INF, x.pow(2.0) - 12.0 * (y[0] + y[1] + y[2]), 0.0)
+        .unwrap();
+    m.set_objective(Maximize, x - y[0] - 2.0 * y[1] - 9.0 * y[2])
+        .unwrap();
+    let found = m.solve_benders(&y).unwrap();
+    agree(&found, &m.solve().unwrap());
+    assert_eq!(found.value(y[2]).unwrap(), 0.0);
+    m.add_constraint(7.0, 1.0 * x, INF).unwrap();
+    assert_eq!(m.solve_benders(&y).unwrap().status, SolveStatus::Infeasible);
+
+    let mut m = Model::new();
+    let z = m.add_var(Continuous, 0.0, 5.0).unwrap();
+    let n = m.add_var(Integer, 0.0, 5.0).unwrap();
+    let mut cost: Expr = 1.0 * z + 0.7 * n;
+    for k in 1..4 {
+        let w = m.add_var(Continuous, 0.0, 20.0).unwrap();
+        cost += w.pow(2.0) + 0.1 * w;
+        m.add_constraint(3.0 * k as f64, w + k as f64 * z + 0.5 * n, INF)
+            .unwrap();
+    }
+    m.set_objective(Minimize, cost).unwrap();
+    agree(&m.solve_benders(&[z, n]).unwrap(), &m.solve().unwrap());
+}
+
+/// Jobs to machines that hold only so much.
+fn jobs(seed: u64, curved: bool) -> (Model, Vec<Constr>) {
+    let mut r = Random(seed);
+    let mut m = Model::new();
+    let mut taken = vec![Expr::from(0.0); 7];
+    let mut gain = Expr::from(0.0);
+    for _ in 0..3 {
+        let mut load = Expr::from(0.0);
+        for taken in taken.iter_mut() {
+            let x = m.add_var(Binary, 0.0, 1.0).unwrap();
+            gain += r.int(10, 30) * x;
+            load += r.int(5, 15) * x;
+            *taken += 1.0 * x;
+        }
+        if curved {
+            // Working longer pays less and less, in steps.
+            let t = m.add_var(Continuous, 0.0, 40.0).unwrap();
+            gain += 3.0 * (0.3 * t).sin();
+            load += 1.0 * t;
+        }
+        m.add_constraint(-INF, load, r.int(20, 32)).unwrap();
+    }
+    let rows = (taken.into_iter())
+        .map(|t| m.add_constraint(-INF, t, 1.0).unwrap())
+        .collect();
+    m.set_objective(Maximize, gain).unwrap();
+    (m, rows)
+}
+
+#[test]
+fn branch_and_price_finds_what_a_whole_solve_does() {
+    for seed in [1, 3, 4] {
+        let (m, rows) = jobs(seed, seed % 2 == 0);
+        let whole = m.solve().unwrap();
+        assert_eq!(whole.status, SolveStatus::Optimal);
+        agree(&m.solve_dantzig_wolfe(&rows).unwrap(), &whole);
+        // The first bound of it is one, and its point is no better than the best.
+        let first = m.solve_lagrangian(&rows).unwrap();
+        let best = whole.objective.unwrap();
+        assert!(first.bound.unwrap() >= best - 1e-6 * best, "{first:?}");
+        assert!(first.objective.unwrap() <= best + 3e-4 * best);
+    }
+}
+
+/// Two blocks that are not convex in continuous variables, tied by an equation: the first
+/// bound leaves a gap that only splitting closes. And no answer where there is none.
+#[test]
+fn a_gap_between_continuous_blocks_is_closed() {
+    let mut m = Model::new();
+    let v: Vec<Var> = (0..4)
+        .map(|_| m.add_var(Continuous, 0.0, 4.0).unwrap())
+        .collect();
+    let cost = (3.0 * v[0]).cos() + v[0] * v[1] - (v[2] - 1.3).pow(2.0) + 0.5 * v[2] * v[3];
+    m.set_objective(Minimize, cost).unwrap();
+    m.add_constraint(1.0, v[0] + v[1], INF).unwrap();
+    let tie = m
+        .add_constraint(3.0, v[0] + v[1] + v[2].pow(2.0) + v[3], 3.0)
+        .unwrap();
+    let whole = m.solve().unwrap();
+    let first = m.solve_lagrangian(&[tie]).unwrap();
+    assert!(first.bound.unwrap() < whole.objective.unwrap() - 1e-3);
+    agree(&m.solve_dantzig_wolfe(&[tie]).unwrap(), &whole);
+    let never = m.add_constraint(29.0, v[0] + v[1] + v[2].pow(2.0) + v[3], INF);
+    let found = m.solve_dantzig_wolfe(&[tie, never.unwrap()]).unwrap();
+    assert_eq!(found.status, SolveStatus::Infeasible);
+}

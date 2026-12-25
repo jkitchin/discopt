@@ -2,7 +2,10 @@
 
 use discopt_solver::ObjectiveSense::{Maximize, Minimize};
 use discopt_solver::VarType::{Binary, Continuous, Integer};
-use discopt_solver::{Expr, Model, ModelError, ModelFile, SolveStatus, Var};
+use discopt_solver::{
+    Case, DirectOptions, Expr, Model, ModelError, ModelFile, Moved, Point, Rows, Separator,
+    SolveStatus, SurrogateOptions, Var,
+};
 
 const INF: f64 = f64::INFINITY;
 
@@ -389,4 +392,300 @@ fn nl_files_agree_with_their_own_solve() {
         compared += 1;
     }
     assert!(compared >= 4, "{compared}");
+}
+
+/// A function known by its values only, a constraint and an integer; and no answer where
+/// a variable has no end.
+#[test]
+fn direct_needs_values_only() {
+    let mut m = Model::new();
+    let x = m.add_var(Continuous, -3.0, 3.0).unwrap();
+    let k = m.add_var(Integer, 0.0, 6.0).unwrap();
+    // Several valleys; the best near x = 1.26 for k = 2 before the constraint.
+    let valleys = (5.0 * x).sin() + 0.1 * (x - 1.0).pow(2.0);
+    m.set_objective(Maximize, 3.0 - valleys - 0.3 * (k - 2.2).pow(2.0))
+        .unwrap();
+    m.add_constraint(-INF, x + k, 3.0).unwrap();
+    let whole = m.solve().unwrap();
+    assert_eq!(whole.status, SolveStatus::Optimal);
+    let found = m.solve_direct(&DirectOptions::default()).unwrap();
+    assert_eq!(found.status, SolveStatus::Feasible);
+    assert_eq!(found.bound, None);
+    let (a, b) = (found.objective.unwrap(), whole.objective.unwrap());
+    assert!((a - b).abs() < 1e-3, "{a} {b}");
+    assert_eq!(found.value(k).unwrap(), whole.value(k).unwrap());
+    let few = SurrogateOptions {
+        max_evaluations: 80,
+        search_evaluations: 300,
+        ..SurrogateOptions::default()
+    };
+    let found = m.solve_surrogate(&few).unwrap();
+    assert_eq!((found.status, found.bound), (SolveStatus::Feasible, None));
+    let a = found.objective.unwrap();
+    assert!((a - b).abs() < 1e-2 && found.nodes <= 81, "{a} {b}");
+    // Few evaluations: no more than asked for.
+    let few = DirectOptions {
+        max_evaluations: 20,
+        refine_every: 0,
+        ..DirectOptions::default()
+    };
+    assert!(m.solve_direct(&few).unwrap().nodes <= 20);
+
+    let y = m.add_var(Continuous, 0.0, INF).unwrap();
+    m.add_constraint(1.0, y, INF).unwrap();
+    assert!(matches!(
+        m.solve_direct(&few),
+        Err(ModelError::Refused(why)) if why.detail.contains("finite bounds")
+    ));
+}
+
+/// Random cases within cases, against the best of a solve for every way to choose.
+#[test]
+fn cases_within_cases() {
+    let mut state = 5u64;
+    let mut int = |lo: i64, hi: i64| {
+        state = (state.wrapping_mul(6364136223846793005)).wrapping_add(1442695040888963407);
+        (lo + ((state >> 33) as i64) % (hi - lo + 1)) as f64
+    };
+    let mut infeasible = 0;
+    for _ in 0..12 {
+        // A tree: two cases of one row, each with two of its own, one of which has two more.
+        type Row = (f64, [f64; 2], f64);
+        let mut row = || -> Row {
+            let lower = int(-8, 8);
+            (lower, [int(-2, 2), int(-2, 2)], lower + int(0, 3))
+        };
+        let top = [row(), row()];
+        let mid = [[row(), row()], [row(), row()]];
+        let low = [row(), row()];
+        let goal = [int(-3, 3), int(-3, 3)];
+        let build = |ways: Option<(usize, usize, usize)>| {
+            let mut m = Model::new();
+            let x = m.add_var(Continuous, -4.0, 4.0).unwrap();
+            let y = m.add_var(Continuous, -4.0, 4.0).unwrap();
+            let body = |r: &Row| r.1[0] * x + r.1[1] * y + 0.1 * x * y;
+            let on = |case: Case, r: &Row| case.row(r.0, body(r), r.2);
+            m.set_objective(Minimize, goal[0] * x + goal[1] * y + 0.2 * x * x)
+                .unwrap();
+            match ways {
+                None => {
+                    let deepest = low.iter().map(|r| on(Case::new(), r)).collect::<Vec<_>>();
+                    let within = |k: usize| -> Vec<Case> {
+                        let first = on(Case::new(), &mid[k][0]);
+                        let first = if k == 0 {
+                            first.either(deepest.clone())
+                        } else {
+                            first
+                        };
+                        vec![first, on(Case::new(), &mid[k][1])]
+                    };
+                    let cases = (0..2).map(|k| on(Case::new(), &top[k]).either(within(k)));
+                    m.add_disjunction(cases.collect()).unwrap();
+                }
+                Some((a, b, c)) => {
+                    let mut rows = vec![top[a], mid[a][b]];
+                    rows.extend((a == 0 && b == 0).then_some(low[c]));
+                    for r in rows {
+                        m.add_constraint(r.0, body(&r), r.2).unwrap();
+                    }
+                }
+            }
+            m.solve().unwrap()
+        };
+        let found = build(None);
+        let ways = (0..8).map(|k| build(Some((k / 4, k / 2 % 2, k % 2))));
+        let best = ways.filter_map(|s| s.objective).fold(INF, f64::min);
+        match found.objective {
+            Some(v) => near(v, best, 2e-4),
+            None => {
+                assert_eq!((found.status, best), (SolveStatus::Infeasible, INF));
+                infeasible += 1;
+            }
+        }
+    }
+    assert!(infeasible < 12);
+    // No case at all cannot hold; one without conditions always does.
+    let mut m = Model::new();
+    let c = m.add_disjunction(vec![Case::new().either(vec![])]).unwrap();
+    assert_eq!(m.solve().unwrap().status, SolveStatus::Infeasible);
+    m.delete_constraint(c).unwrap();
+    m.add_disjunction(vec![Case::new(), Case::new().either(vec![])])
+        .unwrap();
+    assert_eq!(m.solve().unwrap().status, SolveStatus::Optimal);
+}
+
+/// Random problems with some rows held back: one tree, rounds and the whole model agree.
+#[test]
+fn rows_written_inside_the_tree() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    struct Held {
+        rows: Rows,
+        asked: AtomicUsize,
+        cut: AtomicUsize,
+    }
+    impl Held {
+        fn broken(&self, x: &Point) -> Rows {
+            let off = |r: &&(f64, Expr, f64)| x.evaluate(&r.1).unwrap() > r.2 + 1e-6;
+            self.rows.iter().filter(off).take(1).cloned().collect()
+        }
+    }
+    impl Separator for Held {
+        fn separate(&self, x: &Point) -> Rows {
+            self.asked.fetch_add(1, Relaxed);
+            self.broken(x)
+        }
+        fn cut(&self, x: &Point) -> Rows {
+            let rows = self.broken(x);
+            self.cut.fetch_add(rows.len(), Relaxed);
+            rows
+        }
+    }
+    let mut state = 11u64;
+    let mut int = |lo: i64, hi: i64| {
+        state = (state.wrapping_mul(6364136223846793005)).wrapping_add(1442695040888963407);
+        (lo + ((state >> 33) as i64) % (hi - lo + 1)) as f64
+    };
+    let (mut cuts, mut infeasible, mut open) = (0, 0, 0);
+    for case in 0..30 {
+        let mut m = Model::new();
+        let vars: Vec<Var> = (0..8)
+            .map(|k| {
+                let kind = if k < 6 { Integer } else { Continuous };
+                // Without the held rows some have no upper end.
+                let top = if case % 5 == 0 { INF } else { 6.0 };
+                m.add_var(kind, 0.0, top).unwrap()
+            })
+            .collect();
+        let mut sum =
+            |least: i64, most: i64| -> Expr { vars.iter().map(|&v| int(least, most) * v).sum() };
+        m.set_objective(Maximize, sum(1, 9)).unwrap();
+        m.add_constraint(if case % 4 == 0 { 9.0 } else { 0.0 }, sum(-3, 3), INF)
+            .unwrap();
+        let mut rows: Rows = (0..6).map(|_| (-INF, sum(1, 7), 0.0)).collect();
+        rows.iter_mut().for_each(|r| r.2 = int(5, 40));
+        // One of them curved now and then.
+        if case % 6 == 5 {
+            rows[5].1 = vars[6] * vars[6] + vars[0];
+        }
+        let extra: Vec<_> = (rows.iter())
+            .map(|r| m.add_constraint(r.0, r.1.clone(), r.2).unwrap())
+            .collect();
+        let whole = m.solve().unwrap();
+        extra
+            .into_iter()
+            .for_each(|c| m.delete_constraint(c).unwrap());
+        let held = Held {
+            rows,
+            asked: AtomicUsize::new(0),
+            cut: AtomicUsize::new(0),
+        };
+        let s = m.solve_separated(&held).unwrap();
+        if s.status == SolveStatus::Unresolved {
+            // Nothing showed that a row was missing.
+            assert!(case % 5 == 0 && s.bound.is_none());
+            open += 1;
+            continue;
+        }
+        assert_eq!(s.status, whole.status, "{case}");
+        match whole.objective {
+            Some(v) => {
+                near(s.objective.unwrap(), v, 2e-4 * v.abs().max(1.0));
+                for r in &held.rows {
+                    assert!(s.evaluate(&r.1).unwrap() <= r.2 + 1e-5);
+                }
+                assert!(held.asked.load(Relaxed) > 0);
+            }
+            None => infeasible += 1,
+        }
+        cuts += held.cut.load(Relaxed);
+    }
+    assert!(
+        cuts > 0 && (1..20).contains(&infeasible),
+        "{cuts} {infeasible}"
+    );
+}
+
+/// Every rate against the difference of two solves with the side or bound moved.
+#[test]
+fn solutions_move_as_said() {
+    let mut state = 23u64;
+    let mut int = |lo: i64, hi: i64| {
+        state = (state.wrapping_mul(6364136223846793005)).wrapping_add(1442695040888963407);
+        (lo + ((state >> 33) as i64) % (hi - lo + 1)) as f64
+    };
+    let (mut compared, mut moving) = (0, 0);
+    for case in 0..12 {
+        let mut m = Model::new();
+        m.set_option("rel_gap", 1e-9).unwrap();
+        m.set_option("abs_gap", 1e-9).unwrap();
+        let p = m.add_var(Continuous, 1.0, 1.0).unwrap();
+        let x: Vec<Var> = (0..4)
+            .map(|k| {
+                let kind = if case % 3 == 0 && k == 3 {
+                    Integer
+                } else {
+                    Continuous
+                };
+                m.add_var(kind, 0.0, int(2, 5)).unwrap()
+            })
+            .collect();
+        let mut goal = Expr::from(0.0);
+        for &v in &x {
+            goal += int(1, 4) * (v - int(-1, 5) - 0.3 * p).pow(2.0);
+        }
+        goal += 0.5 * x[0] * x[1] + (0.2 * x[2]).exp();
+        m.set_objective(Minimize, goal).unwrap();
+        let sum: Expr = x.iter().map(|&v| int(1, 3) * v).sum();
+        let first = m.add_constraint(-INF, sum + 0.5 * p * x[1], 9.0).unwrap();
+        let second = m.add_constraint(1.0, x[0] + x[2] * x[2], 4.0).unwrap();
+        for (moved, k) in [
+            (Moved::Bound(p), 0),
+            (Moved::Side(first), 1),
+            (Moved::Side(second), 2),
+        ] {
+            let at = m.solve().unwrap();
+            assert_eq!(at.status, SolveStatus::Optimal);
+            let Some(rates) = m.sensitivity(&at, moved).unwrap() else {
+                continue;
+            };
+            let h = 1e-3;
+            let ends = [1.0, -1.0].map(|s| {
+                let h = s * h;
+                match k {
+                    0 => m.set_bounds(p, 1.0 + h, 1.0 + h).unwrap(),
+                    1 => m.set_sides(first, -INF, 9.0 + h).unwrap(),
+                    _ => m.set_sides(second, 1.0 + h, 4.0 + h).unwrap(),
+                }
+                let s = m.solve().unwrap();
+                m.set_bounds(p, 1.0, 1.0).unwrap();
+                m.set_sides(first, -INF, 9.0).unwrap();
+                m.set_sides(second, 1.0, 4.0).unwrap();
+                x.iter().map(|&v| s.value(v).unwrap()).collect::<Vec<_>>()
+            });
+            for (j, &v) in x.iter().enumerate() {
+                let by = (ends[0][j] - ends[1][j]) / (2.0 * h);
+                let said = rates.value(v).unwrap();
+                assert!(
+                    (by - said).abs() < 0.05,
+                    "case {case} moved {k}: {by} is not {said}"
+                );
+                compared += 1;
+                moving += usize::from(said.abs() > 0.05);
+            }
+            assert_eq!(m.sensitivity(&at, moved).unwrap_err(), ModelError::Outdated);
+        }
+    }
+    assert!(compared >= 60 && moving >= 20, "{compared} {moving}");
+    // Two best points, and a constraint that just holds.
+    let mut m = Model::new();
+    let x = m.add_var(Continuous, 0.0, 4.0).unwrap();
+    let y = m.add_var(Continuous, 0.0, 4.0).unwrap();
+    let c = m.add_constraint(3.0, x + y, INF).unwrap();
+    m.set_objective(Minimize, x + y).unwrap();
+    let s = m.solve().unwrap();
+    assert!(m.sensitivity(&s, Moved::Side(c)).unwrap().is_none());
+    m.set_objective(Minimize, (x - 1.0).pow(2.0) + (y - 2.0).pow(2.0))
+        .unwrap();
+    let s = m.solve().unwrap();
+    assert!(m.sensitivity(&s, Moved::Side(c)).unwrap().is_none());
 }

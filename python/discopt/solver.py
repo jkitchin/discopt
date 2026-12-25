@@ -46073,7 +46073,7 @@ def _solve_rust(
     if solve_model is None:
         raise ImportError(
             "solver='rust' needs the extension built with it: "
-            "maturin develop --release --features solver (Rust 1.88 or newer)."
+            "maturin develop --release --features solver (Rust 1.89 or newer)."
         )
     if gdp_method not in ("big-m", "hull", "mbigm", "auto"):
         raise ValueError(

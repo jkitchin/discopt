@@ -363,7 +363,7 @@ pub(crate) fn chains_as_sums(model: &ModelRepr) -> ModelRepr {
 }
 
 /// `node` with its operands at their new places.
-fn moved(mut node: ExprNode, at: &[ExprId]) -> ExprNode {
+pub(crate) fn moved(mut node: ExprNode, at: &[ExprId]) -> ExprNode {
     match &mut node {
         ExprNode::BinaryOp { left, right, .. } | ExprNode::MatMul { left, right } => {
             (*left, *right) = (at[left.0], at[right.0]);
@@ -1748,7 +1748,7 @@ mod tests {
                 m.add_constraint(f64::NEG_INFINITY, row, 0.0).unwrap();
                 m.add_constraint(f64::NEG_INFINITY, load - y, 0.0).unwrap();
                 cost = cost + (3.0 + k as f64) * y + s;
-                total = total + load;
+                total += load;
             }
             m.add_constraint(1.2, total, f64::INFINITY).unwrap();
             m.set_objective(ObjectiveSense::Minimize, cost).unwrap();

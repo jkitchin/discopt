@@ -57,7 +57,7 @@ pub const LIB_ULPS: f64 = 4.0;
 /// the exactness test is skipped and the result is widened unconditionally.
 const TINY: f64 = 1.0e-290;
 
-/// The next float above `x` (`f64::next_up`, which needs Rust 1.86; MSRV 1.84).
+/// The next float above `x` (`f64::next_up`, kept from when the MSRV was older).
 #[inline]
 pub fn next_up(x: f64) -> f64 {
     if x.is_nan() || x == f64::INFINITY {
@@ -308,7 +308,7 @@ pub fn powi_down(x: f64, n: u64) -> f64 {
     }
     if x >= 0.0 {
         pow_nonneg_dir(x, n, false)
-    } else if n % 2 == 0 {
+    } else if n.is_multiple_of(2) {
         pow_nonneg_dir(-x, n, false)
     } else {
         -pow_nonneg_dir(-x, n, true)
@@ -322,7 +322,7 @@ pub fn powi_up(x: f64, n: u64) -> f64 {
     }
     if x >= 0.0 {
         pow_nonneg_dir(x, n, true)
-    } else if n % 2 == 0 {
+    } else if n.is_multiple_of(2) {
         pow_nonneg_dir(-x, n, true)
     } else {
         -pow_nonneg_dir(-x, n, false)

@@ -24,16 +24,19 @@ assert_eq!(s.value(n)?, 3.0); // with x = 5/3
   `softplus`, and functions of your own (`Function`, `Operator`).
   A certificate is then only as good as the range and the estimators you give:
   run `check_operator` on them in your tests.
-- Indicator constraints and either-or constraints over any expression, SOS constraints of
-  type 1 and 2, semi-continuous variables, complementarity, second-order cones.
+- Indicator constraints and either-or constraints over any expression, nested too, SOS
+  constraints of type 1 and 2, semi-continuous variables, complementarity, second-order cones.
 - Bounds, types, coefficients, sides, variables and constraints can change between solves.
 - Start points, limits, gaps, a seed, an interrupt flag, a log callback, and every option
   of the NLP solver by name.
 - The bound is valid however a solve ends, and each point is checked on the model itself.
 - Multipliers and reduced costs (`multipliers`), constraints written only once a point
-  breaks them (`solve_with`), the best few solutions (`solve_pool`), a local solve that
+  breaks them (`solve_with`, or `solve_separated` inside the tree), how the solution moves
+  with a side or a bound (`sensitivity`), the best few solutions (`solve_pool`), a local solve that
   claims nothing (`solve_local`), and a smallest set of constraints that has no solution
   (`infeasible_subsystem`).
+- Benders, Dantzig-Wolfe and Lagrangian decomposition with valid bounds, and two searches
+  for functions known by values only (`solve_direct`, `solve_surrogate`).
 - MPS, CPLEX-LP and `.nl` files as a model to edit (`ModelFile`), and `.nl` files solved
   as they are (`solve_nl`), with complementarity constraints and SOS sets.
 
@@ -42,4 +45,4 @@ bound the box itself from the best point it finds, and may end without a proof.
 
 The search is that of [discopt](https://github.com/jkitchin/discopt)
 (`discopt-core`); [POUNCE](https://crates.io/crates/pounce-rs) finds the feasible points of
-nonlinear models. EPL-2.0. Needs Rust 1.88.
+nonlinear models. EPL-2.0. Needs Rust 1.89.

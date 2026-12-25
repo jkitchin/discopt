@@ -456,7 +456,7 @@ fn interval_pow_uint(base: &Interval, n: u64) -> Interval {
         return *base;
     }
     // Directed powers (#1504): `powi` is neither correctly rounded nor directed.
-    if n % 2 == 0 {
+    if n.is_multiple_of(2) {
         // Even power: result is non-negative.
         if base.lo >= 0.0 {
             Interval::new(powi_down(base.lo, n), powi_up(base.hi, n))

@@ -31683,3 +31683,51 @@ rows of `sssd`. Four crate runs passed the limit by 4 to 9 s, on models with one
 A first run refused 14 of these models as nested too deeply: Python writes a long sum as a chain of additions. `solve` now reads such a chain as one sum
 (20,000 terms are solved).
 
+## 262. #2610: the methods that only Python had (2026-12-25)
+
+`rust-crate-gap-analysis.md` listed what was left after §261. Arms run at the same time on the same machine (4 cores, two models at a time), on MINLPLib's models;
+every value is compared with `minlplib.solu`.
+
+**Cones, integer products and tables** (`cones.rs`, `products.rs`, `tables.rs`). A row that is a second-order cone after a change of its terms is written as one, which the convexity proof accepts: the
+shared-service rows of `sssd` among them. Products of integers, and functions of one integer, become a MILP. Neither that nor the model as it is wins always (§70, §82), so both get a slice of the time and the one
+with the smaller gap has the rest. On the 107 models one of these applies to, at 10 s: 49 proved before and 58 after, 0 of 105 values wrong. 11 `sssd` models are gained. Two are lost: tln5 by noise (4.9 s in a later run),
+and nvs24 because a MILP slice with only the trivial point 0 looked better than one without a point; both slices are now measured with that point, and nvs24 is proved again.
+
+**The cone tower was not built.** Python splits a long cone into slices (`soc_outer.py`). Its entry experiment on portfol_classical050_1 at 15 s, with the tower written into the model: bound -0.09777 with it
+against -0.09674 without, and worse points, at two depths. The crate's tangents of the whole norm are the better ones there.
+
+**Geometric programs** (`geometric.rs`). A continuous minimisation of posynomials is convex in the logarithms. prob07 goes from 7.1 s and 2,233 nodes to 0.02 s and one node. Integers are written with a binary per step in the logarithm; that covers 8 more models of the corpus, but 6 of them (`cvxnonsep`) are convex as they are and go that way, so it changes no proof there: prob03 0.01 to 0.03 s, nvs06 0.01 to 0.2 s.
+
+**Changes of sign** (`symmetry.rs`). Sets of variables whose negation maps the model onto itself are the null space of a linear system over GF(2); one variable of each set of a basis is taken nonnegative. It applies to 35 models of the
+corpus. At 10 s: 5 proved in both arms, 25 instead of 22 with a point, and tighter bounds on the `knp` models (6.76 to 5.86 and 17.4 to 13.4, maximised).
+
+**Columns that are a copy or a number** (`eliminate.rs`) are left out where the factor is exact in floating point, so the models have the same points. That is 493 of 1,546 models. On 58 of them at 10 s:
+27 proved in both arms (wastewater12m1 gained, wastewater05m1 lost, which took 9.85 s before), 0 of 50 wrong, 72.4 to 61.2 s on those both prove, 3 bounds better and 3 worse.
+
+**Searches near the best point** (`neighborhoods.rs`). Six kinds in turn instead of two, the next one after each failure: RINS, random, a distance of 1 per integer, what the last best points agree on (crossover, Rothberg 2007),
+the relaxation's rounding (RENS, Berthold 2014) and the undercover set (Berthold and Gleixner 2014). A model without a point also gets a descent of the violation over its integers, and an undercover search.
+On 90 models at 12 s the first version found fewer points (72 against 69). The descent had taken time from the dive, which finds more, so it comes after it now. Then, on 82 of the 90: 14 proved in both arms
+(watertreatnd_conc gained at 5.3 s, rsyn0820m04hfsg lost, which took 10.7 s before), 61 against 63 with a point, 0 of 25 wrong, bounds 3 better and 2 worse. Points are often different and about as often better as worse.
+That is neutral, and they stay as faithful versions of what SCIP runs by default (bar 2 of section 5 in `CLAUDE.md`). Neither kind looked at the clock while it set itself up; both do now, and so do the c-MIR separators in the spatial root.
+
+**DIRECT and a surrogate search** (`direct.rs`, `surrogate.rs`; `Model::solve_direct`, `solve_surrogate`), for functions known by their values only. No bound is claimed. The surrogate search is `surrogate.py`'s with two
+changes. The next point is found by DIRECT on the fitted function and not by a tree search with a limit of 20 s, whose certificate said nothing about the model. And values that span orders of magnitude are fitted by their logarithm.
+Evaluations until 1% from the optimum, three seeds each, 100 at most:
+
+| | radial basis | kriging | `surrogate.py`'s docstring, median of 3 |
+|---|---|---|---|
+| branin | 18, 30, 28 | 25, 23, 26 | 36 |
+| six-hump camel | 21, 28, 30 | 34, 33, 36 | 23 |
+| Goldstein-Price | 78, 41, 36 | 52, 96, 79 | not within 60 |
+
+The last column is copied, not measured again.
+
+**Decomposition** (`blocks.rs`, `benders.rs`, `columns.rs`; `Model::solve_benders`, `solve_dantzig_wolfe`, `solve_lagrangian`). Every cut and every Lagrangian bound is made of proven bounds of the parts, which are ordinary solves, so
+both hold for parts that are not convex. Benders closes the gap for convex parts, or a first stage of 0/1 variables; branch and price closes it for any, by splitting the box. They agree with whole solves on
+15 generated models and 5 written by hand: linear, with integers in the second stage, not convex in the blocks, and infeasible ones. Not ported: what Python has for blocks that are all alike (one pricing problem for all, cuts on
+the master, dynamic programs for routes and lot sizes). No claim of speed is made; nothing was measured against a whole solve.
+
+**Callbacks, disjunctions and sensitivities.** `Model::solve_separated` asks a `Separator` inside the tree of a linear model, with the limits `Model.solve()` gives its callback; 30 random models with six rows held back agree with the
+whole models. It showed a wrong claim in `solve_with`: a model without an end whose point broke nothing was `Unbounded`, although a row not written yet could give it one; that is `Unresolved` now.
+`Model::add_disjunction` nests to any depth (12 random trees against a solve per choice). `Model::sensitivity` solves the first-order conditions at the point (Fiacco 1983) and says so
+when the point has no one rate; checked against differences of solves on 12 random models.

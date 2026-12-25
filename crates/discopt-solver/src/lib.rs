@@ -13,8 +13,13 @@
 //! the log callback. A panic aborts the module.
 #![deny(missing_docs)]
 
+mod benders;
+mod blocks;
 mod boolean;
+mod columns;
 mod cones;
+mod direct;
+mod eliminate;
 mod files;
 mod geometric;
 mod kept;
@@ -27,6 +32,8 @@ mod poly;
 mod pounce_local;
 mod products;
 mod rewrite;
+mod separate;
+mod surrogate;
 mod symmetry;
 mod tables;
 mod tasks;
@@ -36,16 +43,20 @@ mod tasks;
 #[cfg(doctest)]
 pub struct Readme;
 
+pub use direct::DirectOptions;
 pub use discopt_core::bnb::spatial_build::{BuildRefusal, RefusalKind};
 pub use discopt_core::bnb::spatial_solve::{Log, Solution, SolveMethod, SolveOptions, SolveStatus};
 pub use discopt_core::expr::{ObjectiveSense, VarType};
 pub use discopt_core::operator::{check as check_operator, Operator};
 pub use files::ModelFile;
-pub use model::{Constr, Expr, Function, Model, ModelError, OptionValue, Outcome, Var};
+pub use model::{Case, Constr, Expr, Function, Model, ModelError, OptionValue, Outcome, Var};
 pub use nl::solve_nl;
 pub use pounce_local::PounceLocal;
-pub use tasks::{InfeasibleSubsystem, Multipliers};
+pub use separate::{Point, Rows, Separator};
+pub use surrogate::{Surrogate, SurrogateOptions};
+pub use tasks::{InfeasibleSubsystem, Moved, Multipliers, Sensitivity};
 
+use crate::eliminate::Shrunk;
 use crate::logic::Lowered;
 use crate::rewrite::Rewritten;
 use discopt_core::bnb::convex_solve::{is_convex, solve_convex};
@@ -188,6 +199,8 @@ fn raced(
     let deadline = opts.time_limit.map(|t| started + t);
     let sense = model.objective_sense;
     let mut best: Option<Solution> = None;
+    // A slice without a point is measured with this one: the MILP is offered it as well.
+    let given = corner(model).map(|p| p.objective);
     let mut run = |linear: bool, time: Option<Duration>| -> Option<(f64, bool)> {
         let mut own = remaining(opts, started);
         own.time_limit = match (own.time_limit, time) {
@@ -202,7 +215,7 @@ fn raced(
         } else {
             search_nonlinear(model, &own).ok()?
         };
-        let gap = match (found.objective, found.bound) {
+        let gap = match (found.objective.or(given), found.bound) {
             (Some(v), Some(b)) => (v - b).abs() / v.abs().max(1.0),
             _ => f64::INFINITY,
         };
@@ -225,7 +238,7 @@ fn raced(
         let second = run(true, Some(slice));
         if !second.is_some_and(|s| s.1) {
             let gap = |r: Option<(f64, bool)>| r.map_or(f64::INFINITY, |r| r.0);
-            // Without a point in either, the MILP: it looks for one in other ways.
+            // Without a point for the model as it is, the MILP: it looks for one in other ways.
             let none = gap(first) == f64::INFINITY;
             run(second.is_some() && (none || gap(second) < gap(first)), None);
         }
@@ -252,7 +265,27 @@ fn corner(model: &ModelRepr) -> Option<CheckedPoint> {
 }
 
 fn search_nonlinear(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRefusal> {
-    search_as_is(model, opts, true)
+    let started = Instant::now();
+    if let Some(found) = fewer_columns(model, opts) {
+        return Ok(found);
+    }
+    search_as_is(model, &remaining(opts, started), true)
+}
+
+/// The search on the model without the columns that are another one or a number. `None`
+/// where there are none, or where its answer is not one for `model`.
+fn fewer_columns(model: &ModelRepr, opts: &SolveOptions) -> Option<Solution> {
+    check_nesting(model).ok()?;
+    let less = Shrunk::of(model)?;
+    let mut own = opts.clone();
+    own.start = own.start.map(|x| less.part(&x));
+    let mut found = search_as_is(&less.model, &own, true).ok()?;
+    if let Some(x) = found.x.take() {
+        // A multiple of a variable may miss its own bounds by more than that one does.
+        let point = PointCheck::new(model).ok()?.check(&less.whole(&x)).ok()?;
+        (found.x, found.objective) = (Some(point.x), Some(point.objective));
+    }
+    Some(found)
 }
 
 /// The convex method if `model` is proven convex, else the spatial search, with `rewrite`

@@ -231,7 +231,7 @@ impl<'a> Propagator<'a> {
             if visits > max_row_visits {
                 break;
             }
-            if visits % DEADLINE_CHECK_VISITS == 0 && crate::clock::over(deadline) {
+            if visits.is_multiple_of(DEADLINE_CHECK_VISITS) && crate::clock::over(deadline) {
                 stats.deadline_stops += 1;
                 break;
             }

@@ -329,7 +329,7 @@ def pytest_collection_modifyitems(config, items):
                 item.add_marker(skip_no_highs)
 
     # Every maturin build has the Rust solver of ``solver="rust"`` (pyproject.toml), so
-    # locally its absence is a choice (a Rust older than 1.88) and in CI a broken build:
+    # locally its absence is a choice and in CI a broken build:
     # there no lane may pass by skipping its tests.
     if not _rust_solver_built():
         if os.environ.get("CI", "").lower() in ("1", "true"):

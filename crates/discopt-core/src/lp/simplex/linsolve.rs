@@ -335,7 +335,7 @@ fn maybe_dump_basis(m: usize, cols: &[Vec<(usize, f64)>]) {
         return;
     };
     let k = SEEN.fetch_add(1, Ordering::Relaxed);
-    if k % every != 0 {
+    if !k.is_multiple_of(*every) {
         return;
     }
     use std::fmt::Write as _;
