@@ -30295,8 +30295,33 @@ than 60 s here: one tree fits, and a second is needed because the first bound is
 7 gained (both water networks; `gastrans135`, `gastrans582_mild11`, `rsyn0830m02hfsg`, `rsyn0840m02hfsg`,
 `syn40m04hfsg`), 1 lost (`gastrans582_cold13`, noise: 1 of 3 with `=0` on repeat). `gastrans135` then certified in 6 of 6
 runs at 40 s with `=0` and 3 of 6 with `=1`. Those models are nonconvex and the heuristics see another problem, so `auto`
-asks for a convexity proof. That leaves three: the two water networks and `procurement1large`, open in both
-arms (2858.8 / 2864.8). The three `hfsg` gains are given up: those models are not proven convex.
+asks for a convexity proof. At the 38% share then used that left three: the two water networks and `procurement1large`, open in both
+arms (2858.8 / 2864.8). The final rule selects eight (above). The three `hfsg` gains are given up: those models are not proven convex.
+
+**Each flag alone.** The same 280 models, 30 s, 1 thread, one repeat, everything on against one flag off (measured on
+`cfbe072`, 1,120 runs, interleaved, 0 false bounds):
+
+| flag off | certified (216 with all on) | gained / lost by having it on | geomean wall on / off, both certify |
+|---|---|---|---|
+| `DISCOPT_OA_SEPARABLE_EPIGRAPH` | 198 | 19 / 1 | 0.81 (197 models) |
+| `DISCOPT_OA_ROOT_LP_ROUNDS` | 214 | 4 / 2 | 0.92 (212) |
+| `DISCOPT_HIGHS_NODE_SEPA_BACKOFF` | 213 | 4 / 1 | 0.99 (212) |
+
+The ten models that flipped for the two smaller flags were repeated 3 times per arm (certified runs of 3):
+
+| model | all on | backoff off | root rounds off |
+|---|---|---|---|
+| `clay0305m`, `m7_ar3_1`, `syn40m04m` | 3 each | 0 each | 3 each |
+| `squfl015-080` | 3 | 3 | 0 |
+| `squfl025-040` | 3 | 3 | 1 |
+| `p_ball_20b_5p_2d_m` | 1 | 1 | 3 |
+| `flay04h`, `cvxnonsep_pcon40`, `cvxnonsep_psig40` | 3 each | 3 each | 3 each |
+| `rsyn0830m04m` | 0 | 0 | 0 |
+
+So both keep their default. The backoff costs something where nothing certifies: the gap is better on 15 models and worse
+on 22 (26 within 2%). For pure MILP its only evidence is still the neutral MIPLIB-38 run. `du-opt5`'s slowdown is the
+separable block's (4.6 s without it, 13.9 s with). `fo9_ar4_1` ends without a point in all four arms, so none of these three
+causes it; `fo9_ar5_1` had a point in the three arms with the block and none without.
 
 **A dead end the rounds had** (found by `test_1561`, after the panel): an integer assignment that breaks a row by a few 1e-6.
 Each round adds a tangent the MILP's tolerance swallows and finds it again: 268 rounds, 30 s, no point, on a
