@@ -31563,8 +31563,12 @@ repeat, 4 processes on 4 cores.
 | summed time on the 339 certified by both | 424.6 s | 420.5 s |
 | summed nodes on them | 59,211 | 60,854 |
 
-611 certificates were compared, over both arms. None was lost. The six gained (clay0204m, enpro56pb, gasprod_sarawak01, sssd16-07persp, sssd18-06, tricp_2483) end close
-to the limit, so they are not evidence of a gain. 313 of the 339 have the same node count. Of the models neither arm certified, 22 end nearer the best value and 17 farther. The result is
+611 certificates were compared, over both arms. No bound is past the best known value of `minlplib.solu`: 533 were compared off and 534 on, 198 and 194 of them of
+models that arm did not certify. The points were not kept, so the arm with it on was run again (340 certified, 535 bounds compared, none past): each of its 538 points passes
+`verify_point` on a freshly read model, with the objective that was reported. Four of the 570 (complementarity in a `.nl` file) are refused by `Model.solve()` in both arms.
+
+None was lost. The six gained (clay0204m, enpro56pb, gasprod_sarawak01, sssd16-07persp, sssd18-06, tricp_2483) end close
+to the limit, and the second run certified 340, so they are not evidence of a gain. 313 of the 339 have the same node count. Of the models neither arm certified, 22 end nearer the best value and 17 farther. The result is
 neutral for `Model.solve()`, and it stays on because the Rust solver's open boxes need it.
 
 **Root tightening** (`root_tighten.rs`, default on, `DISCOPT_SPATIAL_ROOT_TIGHTEN=0` opts out). After the first local search the box is cut to where the objective
