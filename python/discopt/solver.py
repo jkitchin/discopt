@@ -23768,7 +23768,6 @@ def solve_model(
                 ("strategy", strategy != "best_first"),
                 ("cutting_planes", cutting_planes is not False),
                 ("cuts", cuts != "auto"),
-                ("partitions", partitions != 0),
                 ("mccormick_bounds", mccormick_bounds != "auto"),
                 ("nlp_bb", nlp_bb is not None),
                 ("nlp_solver", nlp_solver != "pounce"),

@@ -79,8 +79,8 @@ def test_callbacks_are_refused():
 
 @built
 def test_options_of_the_default_search_are_named():
-    with pytest.warns(UserWarning, match="ignores strategy, partitions"):
-        _nonconvex().solve(solver="rust", strategy="depth_first", partitions=4)
+    with pytest.warns(UserWarning, match="ignores strategy, cuts:"):
+        _nonconvex().solve(solver="rust", strategy="depth_first", cuts="none")
 
 
 # How the crate's answer is read. These need no solver.
