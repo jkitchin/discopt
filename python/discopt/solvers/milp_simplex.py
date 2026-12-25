@@ -1696,6 +1696,9 @@ def solve_milp(
     batched_search: bool = False,
     max_improving_sols: int = 0,
     incumbent_pool: int = 0,
+    objective_cutoff: Optional[float] = None,
+    relaxable_ub_rows: Optional[np.ndarray] = None,
+    tree_threads: int = 1,
 ) -> MILPResult:
     """Solve ``min c^T x  s.t.  A_ub x <= b_ub, A_eq x == b_eq, bounds, integrality``
     with the Rust warm-started-simplex B&B.
@@ -1735,13 +1738,36 @@ def solve_milp(
     tolerance (a point that fails is left out, not repaired). Empty when the solve
     holds no incumbent. It is for a caller whose MILP relaxes its real problem and
     who checks each point against the rest (``linear_rounding``'s nearest-point MILP).
+
+    ``objective_cutoff`` (#2895) asks only for points with ``c @ x`` below it, HiGHS's
+    ``objective_bound``: the search prunes on it as on an incumbent's value. Use it in
+    place of ``mip_start`` when only the value is known or wanted: a start point also
+    turns MILP presolve, symmetry handling and root restarts off, because it lives in
+    the original space (one master: 7,851 nodes and 63 s with the point, 1,698 and 11 s
+    without). Under a cutoff ``INFEASIBLE`` means that no point lies below it; ``bound``
+    is then the cutoff, and every other ``bound`` is capped at it.
+
+    ``relaxable_ub_rows`` (#2223, #2895) marks ``A_ub`` rows whose rounding-size entries
+    the engine may absorb into the row's slack, as for :func:`solve_milp_with_lazy_cuts`.
+    Without it such an entry withdraws the bound of the whole solve. The bound stays
+    valid; a returned point may miss a marked row by ``1e-6 * max(|b|, 1)``, so mark only
+    rows whose points the caller checks again.
+
+    ``tree_threads`` (#2868, #2895) is the number of threads of the tree search, 1 unless
+    asked for. The same number gives the same tree on every run. Only the main thread's
+    adopted points and the final one reach ``incumbent_pool`` once the search has forked.
     """
+    if objective_cutoff is not None and mip_start is not None:
+        raise ValueError("pass objective_cutoff or mip_start, not both")
     if max_improving_sols < 0:
         raise ValueError(f"max_improving_sols must be >= 0, got {max_improving_sols}")
     if incumbent_pool < 0:
         raise ValueError(f"incumbent_pool must be >= 0, got {incumbent_pool}")
     # Passed only when asked for: the binding then returns a 7th element.
     pool_kwargs = {"incumbent_pool": int(incumbent_pool)} if incumbent_pool > 0 else {}
+    cutoff_kwargs: dict[str, float] = {}
+    if objective_cutoff is not None and np.isfinite(objective_cutoff):
+        cutoff_kwargs["objective_cutoff"] = float(objective_cutoff)
     t_enter = time.perf_counter()
     try:
         from discopt._rust import solve_milp_csc_py
@@ -1754,6 +1780,7 @@ def solve_milp(
     n = c_arr.shape[0]
     std = _marshal_std_form(c, A_ub, b_ub, A_eq, b_eq, bounds, integrality)
     m = std.m
+    relaxable_std = _relaxable_std_rows(relaxable_ub_rows, A_ub, b_ub, m)
 
     def _left() -> Optional[float]:
         """What is left of ``time_limit`` (``None``: no limit), never negative."""
@@ -1804,7 +1831,10 @@ def solve_milp(
                 debug_hook=_timing.as_interpreted(_debug.rust_hook()),
                 batched_search=bool(batched_search),
                 max_improving_sols=int(max_improving_sols),
+                tree_threads=max(1, int(tree_threads)),
                 **pool_kwargs,
+                **cutoff_kwargs,
+                **({} if relaxable_std is None else {"relaxable_rows": relaxable_std}),
                 **cut_kwargs,
             )
         status, x_full, obj, bound, nodes, _iters = out[:6]
@@ -1821,9 +1851,14 @@ def solve_milp(
                     dropped,
                 )
 
-        if status == "infeasible":
+        cutoff = cutoff_kwargs.get("objective_cutoff", np.inf)
+        bound = min(float(bound), cutoff)
+        # A heuristic may still return a point that does not meet the cutoff. The finished
+        # search then says that nothing lies below it, not that this point is optimal.
+        if status == "infeasible" or (status == "optimal" and float(obj) > cutoff):
             return MILPResult(
                 status=SolveStatus.INFEASIBLE,
+                bound=cutoff if np.isfinite(cutoff) else None,
                 node_count=int(nodes),
                 solution_pool=None if pool is None else [],
                 solution_pool_objectives=None if pool_obj is None else [],

@@ -175,7 +175,7 @@ def lp_engine() -> str:
 
     Default ``"rust"`` since #2892, on a run that changed only this variable: on the 20
     gastrans582 instances at 30 s, ``Model.solve`` certified 12 with it and 7 on HiGHS,
-    none lost (``performance-plan.md`` section 228). On the reduced OBBT LP one probe
+    none lost (``performance-plan.md`` section 235). On the reduced OBBT LP one probe
     took 3.0 ms against 11.7 ms (medians), and only this engine expands several nodes
     at once (:class:`_Tree`). ``highs`` stays as the documented alternative.
     """

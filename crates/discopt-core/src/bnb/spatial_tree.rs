@@ -22,10 +22,13 @@ use crate::bnb::convex_quad_cuts::{
     detect_convex_quad_forms, separate_round, truncate_by_group, ConvexQuadForm,
 };
 use crate::bnb::dual_proof::{proof_with_global_lp, DualProofPool, PoolInsert, ProofReject};
+use crate::bnb::kernel_mip_cuts::separate_mip_cuts;
 use crate::bnb::mccormick_patch as mc;
+use crate::bnb::minor_cuts::{collect_minor_blocks, separate_minors, MinorBlock};
 use crate::bnb::spatial_kernel::{
-    farkas_robust_all_nodes_enabled, solve_spatial_node_tol, solve_spatial_node_with_cuts, EnvTerm,
-    FixedRow, SpatialKernelSpec, SpatialNodeResult, UniTerm,
+    assemble_node_lp_with_cuts, farkas_robust_all_nodes_enabled, solve_spatial_node_tol,
+    solve_spatial_node_with_cuts, AssembledLp, EnvTerm, FixedRow, SpatialKernelSpec,
+    SpatialNodeResult, UniTerm,
 };
 use crate::bnb::spatial_propagate::{
     order_crossed_box, propagate_spec_fixpoint, propagate_spec_fixpoint_with_proofs, ProofRows,
@@ -495,10 +498,21 @@ pub struct SpatialTreeConfig {
     /// `DISCOPT_KERNEL_UNI_TANGENT_CUTS`: separation rounds at the root for the
     /// tangent of every univariate atom at the LP point
     /// ([`crate::bnb::uni_tangent_cuts`]), valid on the node box and so handed to
-    /// children. `0` (the default) leaves the loop as the other rounds set it.
+    /// children. `0` (the default) leaves the loop as the other rounds set it. Past
+    /// [`UNI_TAIL_START`] rounds they go on only while they make progress (#2893).
     pub uni_cut_rounds_root: usize,
     /// As `uni_cut_rounds_root`, at every non-root node.
     pub uni_cut_rounds_node: usize,
+    /// #2896 (`DISCOPT_KERNEL_MINOR_CUTS`): separation rounds at the root for the
+    /// principal-minor cuts of the lifted products ([`crate::bnb::minor_cuts`]),
+    /// after the other separators. The binding ones are inherited by every node.
+    /// `0` (the default) never looks for them.
+    pub minor_cut_rounds_root: usize,
+    /// #2904 (`DISCOPT_KERNEL_MIP_CUTS`): separation rounds at the root for c-MIR cuts of
+    /// the node LP ([`crate::bnb::kernel_mip_cuts`]), after every other separator. They hold
+    /// on the root box, so the binding ones are inherited by every node. `0` (the default)
+    /// never looks for them, and a model without an integer column never does.
+    pub mip_cut_rounds_root: usize,
     /// #1962: the integral-point probe. When a node's LP point is integral on every
     /// integer column but some lifted term is not tight, re-solve the node LP with
     /// the integer original columns fixed at their LP values (once per assignment)
@@ -715,6 +729,8 @@ impl Default for SpatialTreeConfig {
             norm_cut_rounds: 0,
             uni_cut_rounds_root: 0,
             uni_cut_rounds_node: 0,
+            minor_cut_rounds_root: 0,
+            mip_cut_rounds_root: 0,
             int_fix_probe: false,
             spatial_score: false,
             spatial_pscost_weight: 0.0,
@@ -896,6 +912,11 @@ pub struct SpatialTreeResult {
     pub n_uni_cut_rounds: usize,
     /// Univariate tangents added across all rounds.
     pub n_uni_cuts_added: usize,
+    /// #2896: principal-minor cuts the root node ends with, i.e. what its children
+    /// inherit (0 when none raised the LP).
+    pub n_minor_cuts_kept: usize,
+    /// #2904: c-MIR cuts of the root that its children inherit.
+    pub n_mip_cuts_kept: usize,
     /// Univariate tangent rounds undone because they did not raise the LP
     /// objective (see `separation_loop`). 0 with the tangents off.
     pub n_uni_rounds_undone: usize,
@@ -1343,6 +1364,13 @@ pub fn solve_spatial_tree_proved(
     let mut n_uni_rounds_undone = 0usize;
     let mut n_uni_cut_rounds = 0usize;
     let mut n_uni_cuts_added = 0usize;
+    let mut n_minor_cuts_kept = 0usize;
+    let mut n_mip_cuts_kept = 0usize;
+    // Root work of the cut loop. Strong branching sizes itself by the average node, which
+    // this one-off cost must not enter: at node 1 it would read as the price of a node and
+    // skip the pass (MINLPLib sfacloc2_2_80: 1.5 s of loop, no cut kept, certificate lost).
+    let mut n_mip_cut_pivots = 0usize;
+    let mut mip_cut_time = Duration::ZERO;
     let mut n_cuts_added = 0usize;
     // #1962: the integer assignments the integral-point probe has tried.
     let mut int_probed: std::collections::HashSet<Vec<i64>> = std::collections::HashSet::new();
@@ -1543,6 +1571,8 @@ pub fn solve_spatial_tree_proved(
                 n_uni_rounds_undone,
                 n_uni_cut_rounds,
                 n_uni_cuts_added,
+                n_minor_cuts_kept,
+                n_mip_cuts_kept,
                 uni_below_root: uni_below_root && !uni_atoms.is_empty(),
                 n_cuts_added,
                 n_int_probes,
@@ -1607,6 +1637,8 @@ pub fn solve_spatial_tree_proved(
                 n_uni_rounds_undone,
                 n_uni_cut_rounds,
                 n_uni_cuts_added,
+                n_minor_cuts_kept,
+                n_mip_cuts_kept,
                 uni_below_root: uni_below_root && !uni_atoms.is_empty(),
                 n_cuts_added,
                 n_int_probes,
@@ -1742,36 +1774,101 @@ pub fn solve_spatial_tree_proved(
         };
         let rounds = rounds.max(uni_rounds);
         let mut node_cuts: NodeCuts = inherited_cuts.clone();
-        if rounds > 0 && (!cut_forms.is_empty() || !spec.norm_terms.is_empty() || uni_rounds > 0) {
-            let sep = separation_loop(
+        // #2896: the principal-minor cuts run at the root only, after the separators
+        // below, which then run once more if any was kept; every child inherits the
+        // binding ones. Run first, a slow minor loop took the others' time: on MINLPLib
+        // watercontamination0202r the 20 s bound was -9.9e3 instead of -1.5e3.
+        let passes = if node_count == 1 && config.minor_cut_rounds_root > 0 {
+            2
+        } else {
+            1
+        };
+        let mut minor_rows: Vec<FixedRow> = Vec::new();
+        for pass in 0..passes {
+            if pass > 0 {
+                let blocks = collect_minor_blocks(spec);
+                let before = node_cuts.clone();
+                node_cuts = minor_cut_loop(
+                    spec,
+                    (&lo, &hi),
+                    config,
+                    &node_opts,
+                    &blocks,
+                    &mut node,
+                    before.clone(),
+                    &mut n_lp_solves,
+                    &mut n_node_pivots,
+                    tol_robust_here,
+                );
+                minor_rows = node_cuts
+                    .iter()
+                    .filter(|r| !before.iter().any(|b| b == *r))
+                    .cloned()
+                    .collect();
+                if minor_rows.is_empty() {
+                    break;
+                }
+            }
+            if rounds > 0
+                && (!cut_forms.is_empty() || !spec.norm_terms.is_empty() || uni_rounds > 0)
+            {
+                let sep = separation_loop(
+                    spec,
+                    (&lo, &hi),
+                    config,
+                    &node_opts,
+                    &cut_forms,
+                    &uni_atoms[..],
+                    uni_rounds,
+                    rounds,
+                    &mut node,
+                    &node_cuts,
+                    &mut n_lp_solves,
+                    &mut n_node_pivots,
+                    tol_robust_here,
+                );
+                node_cuts = sep.cuts;
+                n_cut_rounds += sep.rounds;
+                n_cuts_added += sep.added;
+                n_uni_cut_rounds += sep.uni_rounds;
+                n_uni_cuts_added += sep.uni_added;
+                n_uni_rounds_undone += usize::from(sep.undone);
+                // A separator that raised nothing at the root is not run in the tree
+                // (measured on MINLPLib gsg_0001: 19 violated root tangents, root
+                // bound unmoved; with them at every node the tree's bound at 3000
+                // nodes was 2369.88 against 2375.74 without, at twice the node LP
+                // time, and its 15 s certified solve timed out at 30 s).
+                if node_count == 1 && uni_rounds > 0 {
+                    uni_below_root = sep.uni_kept > 0 || (pass > 0 && uni_below_root);
+                }
+            }
+        }
+        // Counted after the second separation pass, which prunes rows that stopped
+        // binding: what is left is what the children inherit.
+        if !minor_rows.is_empty() {
+            n_minor_cuts_kept = node_cuts
+                .iter()
+                .filter(|r| minor_rows.iter().any(|m| m == *r))
+                .count();
+        }
+        if node_count == 1 && config.mip_cut_rounds_root > 0 {
+            let before = node_cuts.len();
+            let t_cuts = Instant::now();
+            node_cuts = mip_cut_loop(
                 spec,
                 (&lo, &hi),
                 config,
                 &node_opts,
-                &cut_forms,
-                &uni_atoms[..],
-                uni_rounds,
-                rounds,
                 &mut node,
-                &inherited_cuts,
+                node_cuts,
+                incumbent,
                 &mut n_lp_solves,
-                &mut n_node_pivots,
+                &mut n_mip_cut_pivots,
                 tol_robust_here,
             );
-            node_cuts = sep.cuts;
-            n_cut_rounds += sep.rounds;
-            n_cuts_added += sep.added;
-            n_uni_cut_rounds += sep.uni_rounds;
-            n_uni_cuts_added += sep.uni_added;
-            n_uni_rounds_undone += usize::from(sep.undone);
-            // A separator that raised nothing at the root is not run in the tree
-            // (measured on MINLPLib gsg_0001: 19 violated root tangents, root
-            // bound unmoved; with them at every node the tree's bound at 3000
-            // nodes was 2369.88 against 2375.74 without, at twice the node LP
-            // time, and its 15 s certified solve timed out at 30 s).
-            if node_count == 1 && uni_rounds > 0 {
-                uni_below_root = sep.uni_kept > 0;
-            }
+            mip_cut_time = t_cuts.elapsed();
+            n_node_pivots += n_mip_cut_pivots;
+            n_mip_cuts_kept = node_cuts.len().saturating_sub(before);
         }
         // #1995: an undecided LP over a box propagation tightened is re-solved over
         // the pre-propagation box (see `SpatialTreeConfig::undecided_unpropagated_retry`
@@ -1804,14 +1901,22 @@ pub fn solve_spatial_tree_proved(
                     lo = plo;
                     hi = phi;
                     node_cuts = inherited_cuts.clone();
+                    if node_count == 1 {
+                        n_minor_cuts_kept = 0;
+                        n_mip_cuts_kept = 0;
+                    }
                 } else {
                     n_lp_solves += retry.n_lp_solves;
                     n_node_pivots += retry.n_pivots;
                 }
             }
         }
-        let node_time = t_node.elapsed();
-        node_lp_s += node_time.as_secs_f64();
+        let node_wall = t_node.elapsed();
+        node_lp_s += node_wall.as_secs_f64();
+        let node_time = match node_count {
+            1 => node_wall.saturating_sub(mip_cut_time),
+            _ => node_wall,
+        };
         n_lp_solves += node.n_lp_solves;
         n_node_pivots += node.n_pivots;
         n_warm_starts += usize::from(node.warm_started);
@@ -2072,6 +2177,7 @@ pub fn solve_spatial_tree_proved(
             }
         }
         if config.pseudocost_branching && frac_int.is_some() {
+            let search_time = || t_tree_start.elapsed().saturating_sub(mip_cut_time);
             // Strong branching amortises only over a long tree, so skip the pass
             // unless ~512 more nodes fit in the time left -- judged both at the
             // tree's measured wall time per node (which includes the propagation and
@@ -2085,7 +2191,8 @@ pub fn solve_spatial_tree_proved(
             let affordable = config.deterministic
                 || deadline.is_none_or(|d| {
                     let left = d.saturating_duration_since(Instant::now());
-                    let per_node = t_tree_start.elapsed() / node_count.max(1) as u32;
+                    let spent = search_time();
+                    let per_node = spent / node_count.max(1) as u32;
                     per_node * 512 <= left
                         && node_time * (2 * STRONG_BRANCH_CANDIDATES as u32) <= left / 32
                 });
@@ -2101,9 +2208,13 @@ pub fn solve_spatial_tree_proved(
                 );
             }
             if config.pseudocost_reliability > 0 && bound.is_finite() && affordable {
+                // `n_node_pivots` counts the cut loop's pivots too (added at node 1).
+                let tree_pivots = n_node_pivots.saturating_sub(n_mip_cut_pivots);
+                #[cfg(test)]
+                strong_branch_probe::record(tree_pivots, search_time(), node_time);
                 let warm = config.strong_branch_warm.then(|| StrongBranchStart {
                     basis: &node.basis,
-                    max_iter: (2 * n_node_pivots / node_count.max(1))
+                    max_iter: (2 * tree_pivots / node_count.max(1))
                         .clamp(STRONG_BRANCH_MIN_ITER, STRONG_BRANCH_MAX_ITER),
                     undecided: &mut sb_undecided,
                 });
@@ -2264,6 +2375,8 @@ pub fn solve_spatial_tree_proved(
                                     n_uni_rounds_undone,
                                     n_uni_cut_rounds,
                                     n_uni_cuts_added,
+                                    n_minor_cuts_kept,
+                                    n_mip_cuts_kept,
                                     uni_below_root: uni_below_root && !uni_atoms.is_empty(),
                                     n_cuts_added,
                                     n_int_probes,
@@ -2616,6 +2729,8 @@ pub fn solve_spatial_tree_proved(
                 n_uni_rounds_undone,
                 n_uni_cut_rounds,
                 n_uni_cuts_added,
+                n_minor_cuts_kept,
+                n_mip_cuts_kept,
                 uni_below_root: uni_below_root && !uni_atoms.is_empty(),
                 n_cuts_added,
                 n_int_probes,
@@ -2677,6 +2792,8 @@ pub fn solve_spatial_tree_proved(
             n_uni_rounds_undone,
             n_uni_cut_rounds,
             n_uni_cuts_added,
+            n_minor_cuts_kept,
+            n_mip_cuts_kept,
             uni_below_root: uni_below_root && !uni_atoms.is_empty(),
             n_cuts_added,
             n_int_probes,
@@ -3672,6 +3789,29 @@ struct SeparationOut {
     undone: bool,
 }
 
+/// Tangent rounds that run without a progress test (#2893; the flat cap before it).
+const UNI_TAIL_START: usize = 30;
+/// Past [`UNI_TAIL_START`], the last this many rounds together ...
+const UNI_TAIL_WINDOW: usize = 10;
+/// ... must raise the LP objective by this fraction of its size: a tenth of the
+/// default relative gap tolerance, below which a round cannot matter to the gap.
+const UNI_TAIL_MIN_GAIN: f64 = 1e-5;
+
+/// Whether tangent round `objs.len() - 1` may run, given the LP objective before every
+/// round so far, this one included (#2893).
+///
+/// A flat cap stops a separable convex model mid-climb: MINLPLib gilbert's root bound was
+/// 417.4 after 30 rounds and 482.02, its optimum, after 187, for 1.3 s more. A cap
+/// that is only larger spends the root on rounds that have stopped paying.
+fn uni_tail_pays(objs: &[f64]) -> bool {
+    let round = objs.len().saturating_sub(1);
+    if round < UNI_TAIL_START {
+        return true;
+    }
+    let now = objs[round];
+    now - objs[round - UNI_TAIL_WINDOW] > UNI_TAIL_MIN_GAIN * now.abs().max(1.0)
+}
+
 /// #1962: run up to `rounds` separation rounds on a solved node. Each round adds
 /// the violated cuts of `forms` at `node`'s LP point, extends its basis by the new
 /// rows (each new slack basic, so the extended basis is primal-feasible except on
@@ -3714,9 +3854,14 @@ fn separation_loop(
     // convex forms' and norms' (`done` / `added`).
     let mut uni_done = 0usize;
     let mut uni_added = 0usize;
+    let mut objs: Vec<f64> = Vec::new();
     for round in 0..rounds {
         let uni_atoms: &[UniAtom] = if round < uni_rounds { uni_atoms } else { &[] };
         if node.status != LpStatus::Optimal {
+            break;
+        }
+        objs.push(node.obj);
+        if round < uni_rounds && !uni_tail_pays(&objs) {
             break;
         }
         if opts.deadline.is_some_and(|d| Instant::now() >= d) {
@@ -3851,6 +3996,326 @@ fn separation_loop(
         uni_kept,
         undone,
     }
+}
+
+/// Most principal-minor cuts one round adds.
+const MINOR_CUTS_PER_ROUND: usize = 500;
+/// Rounds in a row that may leave the LP objective unmoved before the minor loop
+/// stops. The first rounds often only move the LP point: on MINLPLib powerflow0014r
+/// the root LP stays at 0 for at least 3 rounds and is at 7443.9 after 40.
+const MINOR_STALL_ROUNDS: usize = 12;
+/// Pivots the minor loop may spend, as a multiple of the first root LP's rows and
+/// columns. A deterministic budget, so the search stays reproducible.
+const MINOR_PIVOT_FACTOR: usize = 20;
+
+/// #2896: separate principal-minor cuts ([`crate::bnb::minor_cuts`]) at the root.
+///
+/// Unlike [`separation_loop`], a round that leaves the LP objective unmoved does not
+/// end the loop at once ([`MINOR_STALL_ROUNDS`]), but the rounds after the last one that
+/// raised it are undone: their rows only move the LP point among alternative optima.
+/// So `node` and the returned cuts are those of the last improving round, reduced to
+/// the binding rows, and a model the cuts do nothing for is left as it was. Every LP
+/// here is a relaxation over valid rows, so the best safe bound seen is kept, and a
+/// Farkas-certified `Infeasible` is the node's verdict.
+#[allow(clippy::too_many_arguments)]
+fn minor_cut_loop(
+    spec: &SpatialKernelSpec,
+    (lo, hi): (&[f64], &[f64]),
+    config: &SpatialTreeConfig,
+    opts: &SimplexOptions,
+    blocks: &[MinorBlock],
+    node: &mut SpatialNodeResult,
+    inherited: NodeCuts,
+    n_lp_solves: &mut usize,
+    n_node_pivots: &mut usize,
+    tol_robust: bool,
+) -> NodeCuts {
+    use crate::lp::basis::BASIC;
+    if blocks.is_empty() || node.status != LpStatus::Optimal {
+        return inherited;
+    }
+    let budget = MINOR_PIVOT_FACTOR.saturating_mul(node.basis.col_status.len());
+    let mut spent = 0usize;
+    let mut best_bound = node.bound;
+    let mut kept = inherited;
+    let mut cuts = kept.clone();
+    let mut cur = node.clone();
+    let mut stalls = 0usize;
+    for _ in 0..config.minor_cut_rounds_root {
+        if spent > budget || opts.deadline.is_some_and(|d| Instant::now() >= d) {
+            break;
+        }
+        let new = separate_minors(blocks, &cur.x, 1e-6, MINOR_CUTS_PER_ROUND);
+        if new.is_empty() {
+            break;
+        }
+        let mut warm = cur.basis.clone();
+        let n_total = warm.col_status.len();
+        warm.col_status
+            .extend(std::iter::repeat_n(BASIC, new.len()));
+        warm.basic_vars.extend(n_total..n_total + new.len());
+        let mut rows = cuts.rows.as_ref().clone();
+        let mut local = cuts.local.as_ref().clone();
+        local.extend(std::iter::repeat_n(false, new.len()));
+        rows.extend(new);
+        let next = solve_spatial_node_tol(
+            spec,
+            lo,
+            hi,
+            false,
+            opts,
+            Some(&warm),
+            &rows,
+            config.node_lp_slack_retry,
+            tol_robust,
+        );
+        *n_lp_solves += next.n_lp_solves;
+        *n_node_pivots += next.n_pivots;
+        spent += next.n_pivots;
+        cuts = NodeCuts::new(rows, local);
+        // The re-solve skips OBBT and is always warm; the node keeps the first
+        // solve's record of both, as in `separation_loop`.
+        let adopt = |node: &mut SpatialNodeResult, next: SpatialNodeResult| {
+            let tightened = std::mem::take(&mut node.tightened);
+            let (ws, wm) = (node.warm_started, node.warm_shape_mismatch);
+            *node = next;
+            node.tightened = tightened;
+            node.warm_started = ws;
+            node.warm_shape_mismatch = wm;
+        };
+        match next.status {
+            LpStatus::Optimal => {
+                best_bound = best_bound.max(next.bound);
+                cur = next;
+                if cur.obj - node.obj > 1e-6 * node.obj.abs().max(1.0) {
+                    stalls = 0;
+                    let (rows, basis) = binding_cuts(spec.n_cols, &cuts, cur.basis.clone(), true);
+                    if let Some(basis) = basis {
+                        cuts = rows;
+                        cur.basis = basis;
+                    }
+                    kept = cuts.clone();
+                    adopt(node, cur.clone());
+                } else {
+                    stalls += 1;
+                    if stalls >= MINOR_STALL_ROUNDS {
+                        break;
+                    }
+                }
+            }
+            LpStatus::Infeasible => {
+                adopt(node, next);
+                return cuts;
+            }
+            LpStatus::Unbounded | LpStatus::IterLimit | LpStatus::Numerical => break,
+        }
+    }
+    node.bound = best_bound;
+    kept
+}
+
+/// Test instrument: what the first strong-branching pass of a tree sized itself by, before
+/// any clamp, and an artificial delay in [`mip_cut_loop`]. Per thread, as the tree is.
+#[cfg(test)]
+pub(crate) mod strong_branch_probe {
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    thread_local! {
+        static DELAY: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+        static FIRST: Cell<Option<(usize, Duration, Duration)>> = const { Cell::new(None) };
+    }
+
+    /// Clear the record and delay every later cut loop on this thread by `d`.
+    pub(crate) fn arm(d: Duration) {
+        DELAY.set(d);
+        FIRST.set(None);
+    }
+    /// `(pivots, search time, node time)` of the first pass since [`arm`].
+    pub(crate) fn first() -> Option<(usize, Duration, Duration)> {
+        FIRST.get()
+    }
+    pub(super) fn record(pivots: usize, search: Duration, node: Duration) {
+        if FIRST.get().is_none() {
+            FIRST.set(Some((pivots, search, node)));
+        }
+    }
+    pub(super) fn delay() {
+        if !DELAY.get().is_zero() {
+            std::thread::sleep(DELAY.get());
+        }
+    }
+}
+
+/// Most c-MIR cuts one round adds, as a share of the root LP's rows and at least this many.
+const MIP_CUTS_PER_ROUND_MIN: usize = 50;
+/// Rounds in a row that may raise the LP objective by less than [`MIP_MIN_GAIN`] of its size
+/// before the loop stops.
+const MIP_STALL_ROUNDS: usize = 3;
+/// See [`MIP_STALL_ROUNDS`].
+const MIP_MIN_GAIN: f64 = 1e-4;
+/// Pivots the loop may spend, as a multiple of the first root LP's rows and columns. A
+/// deterministic budget, so the search stays reproducible.
+const MIP_PIVOT_FACTOR: usize = 2;
+/// Share of the time left the loop may spend, unless the search is `deterministic`.
+const MIP_TIME_SHARE: f64 = 0.1;
+/// Share of the root gap (to the incumbent) the cuts must close to be kept. The rows cost
+/// every node LP and re-steer branching, and a root they barely move does not pay for that
+/// (#2904: on MINLPLib sfacloc2_4_95, 48 rows that left the root where it was cost the
+/// certificate).
+const MIP_MIN_GAP_SHARE: f64 = 0.2;
+/// The same without an incumbent, as a share of the root objective's size.
+const MIP_MIN_REL_GAIN: f64 = 0.01;
+
+/// #2904: separate c-MIR cuts of the root LP ([`crate::bnb::kernel_mip_cuts`]).
+///
+/// Same contract as [`minor_cut_loop`]: the rounds after the last one that raised the LP
+/// objective are undone, and `node` and the returned cuts are those of that round reduced to
+/// the binding rows. When they close too little of the root gap ([`MIP_MIN_GAP_SHARE`]) the
+/// whole loop is undone, its bound included: node order and pseudocosts read that bound, so
+/// keeping it would give a different search with no cut to pay for it (MINLPLib
+/// sfacloc2_2_80 lost its certificate that way). The cuts read the envelope rows of
+/// `(lo, hi)`, so they are marked local to that box.
+#[allow(clippy::too_many_arguments)]
+fn mip_cut_loop(
+    spec: &SpatialKernelSpec,
+    (lo, hi): (&[f64], &[f64]),
+    config: &SpatialTreeConfig,
+    opts: &SimplexOptions,
+    node: &mut SpatialNodeResult,
+    inherited: NodeCuts,
+    incumbent: Option<f64>,
+    n_lp_solves: &mut usize,
+    n_node_pivots: &mut usize,
+    tol_robust: bool,
+) -> NodeCuts {
+    use crate::lp::basis::BASIC;
+    if node.status != LpStatus::Optimal || !spec.integrality.iter().any(|&i| i) {
+        return inherited;
+    }
+    #[cfg(test)]
+    strong_branch_probe::delay();
+    let budget = MIP_PIVOT_FACTOR.saturating_mul(node.basis.col_status.len());
+    let t_start = Instant::now();
+    let time_cap = opts
+        .deadline
+        .filter(|_| !config.deterministic)
+        .map(|d| d.saturating_duration_since(t_start).mul_f64(MIP_TIME_SHARE));
+    let mut spent = 0usize;
+    let mut best_bound = node.bound;
+    let before = (node.clone(), inherited.clone());
+    let mut kept = inherited;
+    let mut cuts = kept.clone();
+    let mut cur = node.clone();
+    let mut stalls = 0usize;
+    for _ in 0..config.mip_cut_rounds_root {
+        if spent > budget || time_cap.is_some_and(|cap| t_start.elapsed() >= cap) {
+            break;
+        }
+        let lp = assemble_node_lp_with_cuts(spec, lo, hi, &cuts);
+        let per_round = MIP_CUTS_PER_ROUND_MIN.max(lp.m / 10);
+        let new = separate_mip_cuts(
+            &lp,
+            spec.n_cols,
+            &spec.integrality,
+            &cur.x,
+            &cur.basis,
+            per_round,
+        );
+        if new.is_empty() {
+            break;
+        }
+        let mut warm = cur.basis.clone();
+        warm.dse = None;
+        let n_total = warm.col_status.len();
+        warm.col_status
+            .extend(std::iter::repeat_n(BASIC, new.len()));
+        warm.basic_vars.extend(n_total..n_total + new.len());
+        let mut rows = cuts.rows.as_ref().clone();
+        let mut local = cuts.local.as_ref().clone();
+        local.extend(std::iter::repeat_n(true, new.len()));
+        rows.extend(new);
+        let next = solve_spatial_node_tol(
+            spec,
+            lo,
+            hi,
+            false,
+            opts,
+            Some(&warm),
+            &rows,
+            config.node_lp_slack_retry,
+            tol_robust,
+        );
+        *n_lp_solves += next.n_lp_solves;
+        *n_node_pivots += next.n_pivots;
+        spent += next.n_pivots;
+        cuts = NodeCuts::new(rows, local);
+        let adopt = |node: &mut SpatialNodeResult, next: SpatialNodeResult| {
+            let tightened = std::mem::take(&mut node.tightened);
+            let (ws, wm) = (node.warm_started, node.warm_shape_mismatch);
+            *node = next;
+            node.tightened = tightened;
+            node.warm_started = ws;
+            node.warm_shape_mismatch = wm;
+        };
+        match next.status {
+            LpStatus::Optimal => {
+                best_bound = best_bound.max(next.bound);
+                let gain = next.obj - cur.obj;
+                cur = next;
+                let (rows, basis) = binding_cuts(spec.n_cols, &cuts, cur.basis.clone(), true);
+                if let Some(basis) = basis {
+                    cuts = rows;
+                    cur.x.truncate(spec.n_cols);
+                    cur.basis = basis;
+                    // The slacks of the rows that are left, in their new positions.
+                    let lp = assemble_node_lp_with_cuts(spec, lo, hi, &cuts);
+                    cur.x.extend(row_slacks(&lp, spec.n_cols, &cur.x));
+                }
+                if gain > MIP_MIN_GAIN * cur.obj.abs().max(1.0) {
+                    stalls = 0;
+                } else {
+                    stalls += 1;
+                }
+                if cur.obj - node.obj > 1e-6 * node.obj.abs().max(1.0) {
+                    kept = cuts.clone();
+                    adopt(node, cur.clone());
+                }
+                if stalls >= MIP_STALL_ROUNDS {
+                    break;
+                }
+            }
+            LpStatus::Infeasible => {
+                adopt(node, next);
+                return cuts;
+            }
+            LpStatus::Unbounded | LpStatus::IterLimit | LpStatus::Numerical => break,
+        }
+    }
+    let gain = node.obj - before.0.obj;
+    let needed = match incumbent {
+        Some(inc) => MIP_MIN_GAP_SHARE * (inc - before.0.obj),
+        None => MIP_MIN_REL_GAIN * before.0.obj.abs().max(1.0),
+    };
+    if gain < needed {
+        *node = before.0;
+        return before.1;
+    }
+    // Every LP solved here is over valid rows, so the best safe bound holds.
+    node.bound = best_bound;
+    kept
+}
+
+/// `b - A x` over the structural columns of `lp`.
+fn row_slacks(lp: &AssembledLp, n_cols: usize, x: &[f64]) -> Vec<f64> {
+    let mut s = lp.b.clone();
+    let (ptr, idx, val) = lp.sp.raw();
+    for j in 0..n_cols {
+        for k in ptr[j]..ptr[j + 1] {
+            s[idx[k]] -= val[k] * x[j];
+        }
+    }
+    s
 }
 
 /// #1962: the cuts a node hands its children -- those whose slack is NONBASIC
@@ -6564,6 +7029,22 @@ mod gap_criterion_tests {
             2 * 11 + 2,
             "cut-loop probe did not run every assertion"
         );
+    }
+
+    /// #2893: the tail test never touches the first rounds, stops a flat tail and
+    /// lets a climbing one run.
+    #[test]
+    fn uni_tail_runs_only_while_it_pays() {
+        use super::{uni_tail_pays, UNI_TAIL_START};
+        let flat = vec![100.0; UNI_TAIL_START + 1];
+        assert!(uni_tail_pays(&flat[..UNI_TAIL_START]));
+        assert!(!uni_tail_pays(&flat));
+        let climb = |step: f64| -> Vec<f64> { (0..60).map(|k| 100.0 + step * k as f64).collect() };
+        assert!(uni_tail_pays(&climb(1e-3)));
+        assert!(!uni_tail_pays(&climb(1e-5)));
+        // Near zero the gain is absolute.
+        let small: Vec<f64> = (0..60).map(|k| -1e-3 + 1e-5 * k as f64).collect();
+        assert!(uni_tail_pays(&small));
     }
 
     /// `DISCOPT_KERNEL_UNI_TANGENT_CUTS`: tangents whose root rounds raise

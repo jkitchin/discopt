@@ -1592,6 +1592,7 @@ pub fn ns_safe_bound_csc_py(
                     extend_no_incumbent_s=None, branching_rule=None,
                     rel_gap_max_abs=false, node_bound_hook=None, node_bound_every=1,
                     batched_search=false, max_improving_sols=0, incumbent_pool=0,
+                    objective_cutoff=None, relaxable_rows=None,
                     tree_threads=1))]
 #[allow(clippy::too_many_arguments)]
 pub fn solve_milp_csc_py<'py>(
@@ -1643,8 +1644,18 @@ pub fn solve_milp_csc_py<'py>(
     batched_search: bool,
     max_improving_sols: usize,
     incumbent_pool: usize,
+    objective_cutoff: Option<f64>,
+    relaxable_rows: Option<Vec<bool>>,
     tree_threads: usize,
 ) -> PyResult<Bound<'py, pyo3::types::PyTuple>> {
+    // #2895: the caller of this entry re-validates the returned points itself (see
+    // `solve_milp`'s `relaxable_ub_rows` in `milp_simplex.py`).
+    if let Some(mask) = relaxable_rows.as_ref().filter(|mask| mask.len() != m) {
+        return Err(PyValueError::new_err(format!(
+            "relaxable_rows has {} flags for {m} rows",
+            mask.len()
+        )));
+    }
     let selection = parse_node_selection(node_selection.as_deref())?;
     // #2770: asked for, the solve's adopted incumbents come back as a 7th element.
     let pool_out = (incumbent_pool > 0).then(|| std::rc::Rc::new(std::cell::RefCell::new(None)));
@@ -1728,7 +1739,8 @@ pub fn solve_milp_csc_py<'py>(
             rel_gap_max_abs,
             bound_hook: node_bound_hook,
             bound_hook_every: node_bound_every,
-            relaxable_rows: None,
+            relaxable_rows,
+            caller_rechecks_points: true,
             batched_search,
             lazy_candidate: None,
             lazy_checkin_offers: false,
@@ -1737,6 +1749,7 @@ pub fn solve_milp_csc_py<'py>(
             tree_threads,
             max_improving_sols,
             incumbent_pool,
+            objective_cutoff,
             pool_out: pool_out.clone(),
             gap_obj_offset: 0.0,
         },
@@ -1759,7 +1772,8 @@ pub fn solve_milp_csc_py<'py>(
 thread_local! {
     /// Per-solve counters of the last MILP-driver solve on this thread
     /// (`run_milp_hooked`): `(root_cut_rows, strong_probe_lps)`.
-    static LAST_MILP_STATS: std::cell::Cell<Option<(usize, usize, usize, usize, &'static str, usize, usize, usize)>> =
+    #[allow(clippy::type_complexity)]
+    static LAST_MILP_STATS: std::cell::Cell<Option<(usize, usize, usize, usize, &'static str, usize, usize, usize, Option<&'static str>, Option<&'static str>, Option<f64>)>> =
         const { std::cell::Cell::new(None) };
 }
 
@@ -1777,6 +1791,9 @@ pub(crate) fn record_last_milp_stats(res: &discopt_core::bnb::milp_driver::MilpR
             res.lazy_bound_pruned,
             res.lazy_heur_skipped,
             res.lazy_early_incumbents,
+            res.decert.map(|d| d.as_str()),
+            res.infeasible_provenance(),
+            res.proved_root_bound(),
         )));
     });
 }
@@ -1797,7 +1814,19 @@ pub fn milp_last_solve_stats_py(
     take: bool,
 ) -> PyResult<Option<Bound<'_, pyo3::types::PyDict>>> {
     let got = LAST_MILP_STATS.with(|c| if take { c.take() } else { c.get() });
-    let Some((rows, probes, bh_calls, bh_raised, stop, lazy_pruned, heur_skipped, early_inc)) = got
+    let Some((
+        rows,
+        probes,
+        bh_calls,
+        bh_raised,
+        stop,
+        lazy_pruned,
+        heur_skipped,
+        early_inc,
+        decert,
+        infeasible_by,
+        root_bound,
+    )) = got
     else {
         return Ok(None);
     };
@@ -1814,6 +1843,15 @@ pub fn milp_last_solve_stats_py(
     d.set_item("lazy_bound_pruned", lazy_pruned)?;
     d.set_item("lazy_heur_skipped", heur_skipped)?;
     d.set_item("lazy_early_incumbents", early_inc)?;
+    // #2897: why the certificate was withdrawn ("unscalable_entry",
+    // "bound_contradicted", "incumbent_misvalued", "cutoff_unconfirmed"), or None.
+    d.set_item("decertified", decert)?;
+    // #2900: how an infeasible verdict was reached ("presolve", "root",
+    // "tree_exhausted"), or None for any other status.
+    d.set_item("infeasible_provenance", infeasible_by)?;
+    // #2903: the bound proved before the root was branched, in the driver's minimize
+    // sense, or None.
+    d.set_item("root_bound", root_bound)?;
     Ok(Some(d))
 }
 
@@ -2131,6 +2169,7 @@ pub fn solve_milp_relu_csc_py<'py>(
             bound_hook: None,
             bound_hook_every: 1,
             relaxable_rows: None,
+            caller_rechecks_points: false,
             batched_search: false,
             lazy_candidate: None,
             lazy_checkin_offers: false,
@@ -2139,6 +2178,7 @@ pub fn solve_milp_relu_csc_py<'py>(
             tree_threads: 1,
             max_improving_sols: 0,
             incumbent_pool: 0,
+            objective_cutoff: None,
             pool_out: None,
             gap_obj_offset: 0.0,
         },
@@ -2391,6 +2431,7 @@ pub fn solve_milp_lazy_csc_py<'py>(
             root_cut_noinc_time_s,
             rel_gap_max_abs,
             relaxable_rows,
+            caller_rechecks_points: false,
             lazy_candidate: lazy_incumbent_callback,
             lazy_checkin_offers,
             lazy_overruled: lazy_overruled_callback,
@@ -2413,7 +2454,9 @@ struct MilpExtra {
     /// Python `f(lb, ub) -> float | None` node lower-bound source.
     bound_hook: Option<Py<PyAny>>,
     bound_hook_every: usize,
-    /// #2223: `MilpOptions::relaxable_rows` (lazy entry only).
+    /// #2895: `MilpOptions::caller_rechecks_points` (plain CSC entry only).
+    caller_rechecks_points: bool,
+    /// #2223: `MilpOptions::relaxable_rows` (the CSC entries).
     relaxable_rows: Option<Vec<bool>>,
     /// #2235: `MilpOptions::batched_search`.
     batched_search: bool,
@@ -2432,6 +2475,8 @@ struct MilpExtra {
     max_improving_sols: usize,
     /// #2770: `MilpOptions::incumbent_pool` (plain CSC entry only; 0 = off).
     incumbent_pool: usize,
+    /// #2895: `MilpOptions::objective_cutoff` (plain CSC entry only; `None` = none).
+    objective_cutoff: Option<f64>,
     /// #2770: where [`run_milp_hooked`] leaves the solve's `(incumbent_pool,
     /// incumbent_pool_dropped)` for an entry that asked for them (`None`: not asked).
     pool_out: Option<std::rc::Rc<std::cell::RefCell<Option<IncumbentPoolOut>>>>,
@@ -2454,6 +2499,7 @@ impl Default for MilpExtra {
             bound_hook: None,
             bound_hook_every: 1,
             relaxable_rows: None,
+            caller_rechecks_points: false,
             batched_search: false,
             lazy_candidate: None,
             lazy_checkin_offers: false,
@@ -2462,6 +2508,7 @@ impl Default for MilpExtra {
             tree_threads: 1,
             max_improving_sols: 0,
             incumbent_pool: 0,
+            objective_cutoff: None,
             pool_out: None,
         }
     }
@@ -2617,6 +2664,7 @@ pub(crate) fn milp_options(
         root_cut_noinc_time_s: None,
         root_cut_prune,
         relaxable_rows: None,
+        caller_rechecks_points: false,
         presolve_infeasible_claim: false,
         batched_search: false,
         tree_threads: 1,
@@ -2722,13 +2770,6 @@ fn run_milp_hooked<'py>(
     usize,
     usize,
 )> {
-    if extra.relaxable_rows.is_some() && lazy_callback.is_none() {
-        // #2223: see `MilpOptions::relaxable_rows` -- only a lazy separator makes
-        // the relaxed rows' incumbents acceptable.
-        return Err(PyValueError::new_err(
-            "relaxable_rows requires a lazy_callback that re-validates accepted points",
-        ));
-    }
     if relu_separator.is_some() && node_callback.is_some() {
         return Err(PyValueError::new_err(
             "a native ReLU separator and a Python node_callback cannot share the one \
@@ -2774,11 +2815,13 @@ fn run_milp_hooked<'py>(
         branch_rule: extra.branch_rule.unwrap_or(opts.branch_rule),
         rel_gap_max_abs: extra.rel_gap_max_abs || opts.rel_gap_max_abs,
         relaxable_rows: extra.relaxable_rows,
+        caller_rechecks_points: extra.caller_rechecks_points,
         presolve_infeasible_claim: false,
         batched_search: extra.batched_search,
         tree_threads: extra.tree_threads,
         max_improving_sols: extra.max_improving_sols,
         incumbent_pool: extra.incumbent_pool,
+        objective_cutoff: extra.objective_cutoff,
         gap_obj_offset: extra.gap_obj_offset,
         ..opts
     };

@@ -117,6 +117,18 @@ def _indexed_refs_enabled() -> bool:
     return _env_flag("DISCOPT_INTEGER_PRODUCT_INDEXED", default=True)
 
 
+def _share_products() -> bool:
+    """``DISCOPT_INTEGER_PRODUCT_SHARED`` (#2895, default ON; ``=0`` restores one
+    auxiliary column per occurrence): the bilinear lift gives each distinct ``e * x``
+    one column. See :meth:`_Expander.bigm_product`.
+
+    Exact: every copy equals the same product at every integral point, so merging them
+    removes no feasible point; it only ties the LP. The multilinear path always shared.
+    The bilinear one did not, to keep its blowup guard's count unchanged (#707); that
+    guard now counts occurrences. Panel: ``performance-plan.md`` section 233."""
+    return _env_flag("DISCOPT_INTEGER_PRODUCT_SHARED", default=True)
+
+
 def _scalar_var_ref(expr: Expression) -> Optional[tuple[Variable, int]]:
     """Return ``(variable, flat_element)`` if *expr* is a scalar variable
     reference (a scalar ``Variable`` or an ``IndexExpression`` selecting one
@@ -229,6 +241,9 @@ class _Expander:
         #   _bigm_cache: (e._index, other._index, other_elem) -> big-M product aux
         self._and_cache: dict[tuple, Variable] = {}
         self._bigm_cache: dict[tuple, Variable] = {}
+        # Bilinear-path products answered from ``_bigm_cache`` (#2895). The blowup guard
+        # counts them, so sharing columns does not change which lifts it accepts.
+        self.n_shared = 0
         # Early monomial-blowup guard (#707/#732 blocker a). A multilinear product
         # distributes into ``prod_i (1 + nbits_i)`` binary monomials, each >=2-bit
         # one minting an AND aux + big-M columns. On wide-multiplicity products this
@@ -316,14 +331,16 @@ class _Expander:
             raise IntegerProductNotApplicable(
                 "cannot big-M-linearize a product with an unbounded factor"
             )
-        # Reuse an identical ``e * other`` product if one was already lifted (the
-        # multilinear expansion can request the same AND-aux times continuous
-        # factor across several monomials). Keyed on the scalar refs. Scoped to the
-        # multilinear path so the pure-bilinear reform stays byte-identical (its
-        # blowup-guard threshold depends on the exact aux count — issue #707).
-        _oref = _scalar_var_ref(other) if self.multilinear else None
+        # Reuse an identical ``e * other`` product if one was already lifted, keyed on
+        # the scalar refs. Two columns for one product agree at every integral point but
+        # not in the LP: it takes the objective's copy low and a constraint's copy high.
+        # Until #2895 the bilinear path minted one per occurrence (``lop97icx``: 420
+        # columns for 68 distinct products, LP value 2547 against 3848 for one each).
+        _oref = _scalar_var_ref(other) if (self.multilinear or _share_products()) else None
         _ckey = (e._index, _oref[0]._index, _oref[1]) if _oref is not None else None
         if _ckey is not None and _ckey in self._bigm_cache:
+            if not self.multilinear:
+                self.n_shared += 1
             return self._bigm_cache[_ckey]
         v = Variable(
             self.model._fresh_name(f"_ipx_v{self._counter}"),
@@ -1113,7 +1130,7 @@ def expand_integer_products(
         # falls back to the normal nonconvex path — no regression). Legitimate
         # reforms stay well under the cap (ex126x ~2x, nvs14 ~20x at 160 vars).
         cap = max(1000, 6 * len(model._variables))
-        if len(new_model._variables) > cap:
+        if len(new_model._variables) + exp.n_shared > cap:
             return model
         new_model._constraints = rebuilt + exp.aux_constraints
         _attach_warm_start_spec(model, new_model, exp)

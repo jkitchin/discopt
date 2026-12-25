@@ -186,6 +186,14 @@ def _semicontinuity_rows(
     return found
 
 
+def semicontinuous_upper_bounds(model: Model, ub: np.ndarray) -> np.ndarray:
+    """``ub`` with ``U`` in place of a larger bound for every ``0 <= x <= U*y``."""
+    out = np.array(ub, dtype=np.float64)
+    for j, (_y, _elem, u) in _semicontinuity_rows(model).items():
+        out[j] = min(out[j], u)
+    return out
+
+
 def _objective_hessian(model: Model):
     """``(Q, n)`` for the objective in MINIMIZE convention, or ``None``.
 

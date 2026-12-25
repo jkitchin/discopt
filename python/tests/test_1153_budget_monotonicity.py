@@ -596,6 +596,23 @@ KNOWN: tuple[tuple[str, str, int, str], ...] = (
     ),
     (
         "solvers/oa.py",
+        "<= _PLAIN_FINISH_TRIGGER_LATEST_SHARE * float(time_limit)",
+        1,
+        # #2895: the lazy tree hands its master to the plain MILP rounds only inside the
+        # first half of the caller's budget, like the #2432 trigger above. A gate on
+        # when, not a grant of work. Off under ``deterministic``.
+        "split",
+    ),
+    (
+        "solvers/oa.py",
+        "nlp_reserve = _PLAIN_FINISH_NLP_RESERVE_SHARE * max(deadline - time.perf_counter(), 0.0)",
+        1,
+        # #2895: what a plain MILP round leaves for the fixed NLPs of its own points. A
+        # division of the role-1 budget inside one phase: it grows no preprocessing.
+        "split",
+    ),
+    (
+        "solvers/oa.py",
         "share = _MASTER_PRIMAL_FALLBACK_SHARE * max(1.0 - elapsed / float(time_limit), 0.0)",
         1,
         # #2881: the #2432 phase as the #2470 phase's fallback, its share of what is

@@ -75,7 +75,7 @@ pub(super) struct Dd {
 }
 
 /// Knuth's error-free transform: `a + b = s + e` exactly, with `s = fl(a+b)`.
-#[inline]
+#[inline(always)]
 fn two_sum(a: f64, b: f64) -> (f64, f64) {
     let s = a + b;
     let bb = s - a;
@@ -85,7 +85,7 @@ fn two_sum(a: f64, b: f64) -> (f64, f64) {
 
 /// Error-free transform of a product: `a * b = p + e` exactly, with `p = fl(a·b)`.
 /// Uses a fused multiply-add so `e` is the exact rounding error of `p`.
-#[inline]
+#[inline(always)]
 fn two_prod(a: f64, b: f64) -> (f64, f64) {
     let p = a * b;
     let e = a.mul_add(b, -p);
@@ -180,7 +180,7 @@ impl DdEnc {
     }
 
     /// [`Dd::add_prod`], enclosed.
-    #[inline]
+    #[inline(always)]
     fn add_prod(self, a: f64, b: f64) -> Self {
         let (p, pe) = two_prod(a, b);
         let (s, e) = two_sum(self.d.hi, p);
@@ -477,7 +477,7 @@ fn enclosed_box_term(rl: f64, ru: f64, l: f64, u: f64) -> Option<f64> {
 /// always used (`hi`), so the legacy and `dd` arms are bit-identical to before #1956.
 /// Returns `None` on the legacy open-box-side abstention (a nonzero computed reduced
 /// cost riding an infinite bound).
-#[inline]
+#[inline(always)]
 fn ns_accumulate<F: FnMut(usize) -> DdEnc>(
     y: &[f64],
     c: &[f64],
@@ -606,6 +606,50 @@ pub fn ns_safe_bound(
 /// cost could vanish together with its `rc·bound` term. See [`NS_MARGIN_REL`].
 #[allow(clippy::too_many_arguments)]
 pub fn ns_safe_bound_csc(
+    y: &[f64],
+    c: &[f64],
+    col_ptr: &[usize],
+    row_idx: &[usize],
+    vals: &[f64],
+    m: usize,
+    n: usize,
+    b: &[f64],
+    l: &[f64],
+    u: &[f64],
+) -> Option<f64> {
+    // The exact products are `f64::mul_add`, which a baseline x86-64 build calls through
+    // libm: 12 % of the search time on a small-LP tree (#2895). Fused either way, so both
+    // arms return the same bits.
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("fma") {
+        // SAFETY: the feature the function needs was just detected.
+        return unsafe { ns_safe_bound_csc_fma(y, c, col_ptr, row_idx, vals, m, n, b, l, u) };
+    }
+    ns_safe_bound_csc_any(y, c, col_ptr, row_idx, vals, m, n, b, l, u)
+}
+
+/// [`ns_safe_bound_csc_any`] with the hardware fused multiply-add.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn ns_safe_bound_csc_fma(
+    y: &[f64],
+    c: &[f64],
+    col_ptr: &[usize],
+    row_idx: &[usize],
+    vals: &[f64],
+    m: usize,
+    n: usize,
+    b: &[f64],
+    l: &[f64],
+    u: &[f64],
+) -> Option<f64> {
+    ns_safe_bound_csc_any(y, c, col_ptr, row_idx, vals, m, n, b, l, u)
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn ns_safe_bound_csc_any(
     y: &[f64],
     c: &[f64],
     col_ptr: &[usize],
@@ -1568,6 +1612,33 @@ mod tests {
         assert_eq!(y2, vec![0.0]);
         let g = ns_safe_bound_csc(&y2, &c, &cp, &ri, &v, 1, 2, &b, &l, &u).unwrap();
         assert!(g <= 0.0 && g > -1e-10, "{g}");
+    }
+
+    #[test]
+    fn ns_safe_bound_csc_is_the_same_with_and_without_hardware_fma() {
+        let mut seed = 2895u64;
+        let mut rnd = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0
+        };
+        let (m, n) = (7, 12);
+        let mut bounded = 0;
+        for k in 0..200 {
+            let scale = 10f64.powi(k % 9 - 4);
+            let a: Vec<f64> = (0..m * n).map(|_| scale * rnd()).collect();
+            let (cp, ri, v) = dense_to_csc(&a, m, n);
+            let y: Vec<f64> = (0..m).map(|_| rnd()).collect();
+            let c: Vec<f64> = (0..n).map(|_| scale * rnd()).collect();
+            let b: Vec<f64> = (0..m).map(|_| rnd()).collect();
+            let (l, u) = (vec![-1.0; n], vec![3.0; n]);
+            let any = ns_safe_bound_csc_any(&y, &c, &cp, &ri, &v, m, n, &b, &l, &u);
+            let got = ns_safe_bound_csc(&y, &c, &cp, &ri, &v, m, n, &b, &l, &u);
+            assert_eq!(got.map(f64::to_bits), any.map(f64::to_bits));
+            bounded += usize::from(got.is_some());
+        }
+        assert_eq!(bounded, 200);
     }
 
     #[test]

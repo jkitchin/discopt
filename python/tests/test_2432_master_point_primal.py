@@ -299,7 +299,15 @@ def test_tree_that_finds_its_own_point_is_unchanged(monkeypatch):
     assert on.objective == off.objective
 
 
+@pytest.fixture
+def lazy_tree(monkeypatch):
+    """These models' nonlinear part fits the #2895 term block, and the route then goes
+    straight to plain MILP rounds. The tests using this are about the lazy tree."""
+    monkeypatch.setenv("DISCOPT_OA_SEPARABLE_EPIGRAPH", "0")
+
+
 @pytest.mark.smoke
+@pytest.mark.usefixtures("lazy_tree")
 def test_trigger_interrupts_runs_the_phase_and_restarts(monkeypatch):
     # #2481: the driver's pre-root heuristics now run under a lazy separator and solve
     # this small model before the mechanism under test is reached; pin them off.
@@ -321,6 +329,7 @@ def test_trigger_interrupts_runs_the_phase_and_restarts(monkeypatch):
 
 
 @pytest.mark.smoke
+@pytest.mark.usefixtures("lazy_tree")
 def test_tree_after_the_phase_folds_vetoes_instead_of_restarting(monkeypatch):
     # #2487: as after #2470's HiGHS phase, the tree started after this phase keeps
     # its frontier on a veto (``restart_allowed`` -> False) rather than re-rooting.
@@ -391,6 +400,9 @@ def test_fo7_gets_a_verified_point_from_the_route(monkeypatch):
     from discopt.validation.feasibility import verify_point
 
     monkeypatch.setenv(FLAG, "1")
+    # The #2895 plain rounds would take the master before this phase's trigger.
+    monkeypatch.setenv("DISCOPT_OA_SEPARABLE_EPIGRAPH", "0")
+    monkeypatch.setenv("DISCOPT_LP_NLP_BB_PLAIN_FINISH", "0")
     path = str(DATA / "fo7.nl")
     res = solve_lp_nlp_bb(from_nl(path), time_limit=40.0)
     stats = _primal_stats(res)

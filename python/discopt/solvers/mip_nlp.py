@@ -343,9 +343,9 @@ def _solve_lp_like_default_route(
     """Solve a pure LP with the engine ``Model.solve()``'s default route uses.
 
     The same dispatch as the LP branch of ``solver._solve_impl``: the verified
-    LP engine of :func:`discopt.solver._solve_lp_default_engine` (HiGHS with the Rust
-    fallback under ``DISCOPT_LP_ENGINE=auto``; the Rust simplex, then POUNCE, under
-    ``rust``). As in AMP's shortcut, the caller's ``highs_options`` apply to the HiGHS
+    LP engine of :func:`discopt.solver._solve_lp_default_engine` (the Rust
+    simplex, then POUNCE, with HiGHS as the fallback under ``DISCOPT_LP_ENGINE=auto``;
+    HiGHS under ``highs``). As in AMP's shortcut, the caller's ``highs_options`` apply to the HiGHS
     LP here since the engine switch, and HiGHS presolve stays on (no ``presolve=``
     argument reaches this path).
     """

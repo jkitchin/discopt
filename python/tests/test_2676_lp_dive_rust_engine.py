@@ -327,12 +327,19 @@ def test_persistent_lp_is_used_only_where_its_verdict_proves_nothing():
 
     The Dantzig-Wolfe master does the latter: its ``infeasible`` only supplies a ray, and a
     node is closed when the safe Lagrangian bound at that ray is positive
-    (``test_2793_dantzig_wolfe.py::test_a_false_infeasible_master_certifies_nothing``)."""
+    (``test_2793_dantzig_wolfe.py::test_a_false_infeasible_master_certifies_nothing``).
+
+    The tangent-plane solve gives up on any status but ``optimal``, and takes only the
+    weights of a combination from the LP: ``combined_bound`` is valid for any weights
+    (``test_2893_open_bounds.py::test_combined_bound_is_valid_for_any_weights``)."""
     pkg = pathlib.Path(LD.__file__).resolve().parent
     files = [p for p in pkg.rglob("*.py") if "__pycache__" not in p.parts]
     users = set()
     for path in files:
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        source = path.read_text(encoding="utf-8")
+        if "PersistentLp" not in source:  # parsing all files neared the CI time budget
+            continue
+        for node in ast.walk(ast.parse(source)):
             names = [getattr(node, "id", None), getattr(node, "attr", None)]
             if isinstance(node, ast.ImportFrom):
                 names += [a.name for a in node.names]
@@ -341,7 +348,11 @@ def test_persistent_lp_is_used_only_where_its_verdict_proves_nothing():
             if any(isinstance(n, str) and n == "PersistentLp" for n in names):
                 users.add(path.relative_to(pkg).as_posix())
     assert len(files) > 100
-    assert users == {"_lp_dive.py", "decomposition/dantzig_wolfe/master.py"}, users
+    assert users == {
+        "_lp_dive.py",
+        "decomposition/dantzig_wolfe/master.py",
+        "solvers/convex_cutting_plane.py",
+    }, users
     crates = pkg.parents[1] / "crates"
     rs = [p for p in crates.rglob("*.rs") if "target" not in p.parts]
     if rs:  # a source checkout

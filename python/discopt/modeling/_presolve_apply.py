@@ -54,7 +54,7 @@ twice, and interval arithmetic widens every enclosure through it (on ``st_e32`` 
 ``exp`` argument went to [-2747, 2740] and the native kernel refused the model).
 ``substitute.rs`` now eliminates by an affine map only columns that occur in linear
 positions alone, or that share no row with their source where either is nonlinear.
-See performance-plan §154 and §228.3.
+See performance-plan §154 and §235.3.
 
 Default ON (``DISCOPT_PRESOLVE_APPLY=0`` opts out); see :func:`apply_enabled`.
 """
@@ -92,15 +92,30 @@ _RESOLVE_SHARE = 0.10
 #: under 20k nodes to 514k.
 _MIN_REDUCTION = 0.10
 
+#: Substitution sweeps of the substitution-only pass: it saturates in two on the
+#: instances measured for #888.
+_MAX_SWEEPS = 8
+#: Its share of the remaining time limit, and that of the convexity check behind it.
+_SUBSTITUTE_SHARE = 0.25
+_CONVEX_CHECK_SHARE = 0.05
+#: A discrete model with at least this many scalar columns whose substituted model is
+#: proven convex is only substituted (#2895): no propagated bounds are stored and no
+#: implied rows dropped. See :func:`_substituted_convex`.
+_CONVEX_MIN_COLUMNS = 1000
+
 
 def apply_enabled() -> bool:
     """The route is default ON; ``DISCOPT_PRESOLVE_APPLY=0`` solves the model as written.
 
     Its first panel (performance-plan §154.4) failed CLAUDE.md §5 bar 1 on
     ann_fermentation_exp, so the owner shipped it OFF (2026-12-13). That loss was
-    fixed (§155), the pass became the full presolve loop, and on the §228.3 panel (203
+    fixed (§155), the pass became the full presolve loop, and on the §235.3 panel (203
     models, 20 s, 2 reps) it had 0 wrong answers, no certificate lost in both reps,
     and certified 127 -> 135 and 130 -> 135. The owner turned it on (2026-12-25).
+
+    The same day #2895 had made it default for large convex discrete models only, since
+    ``gastrans135`` (40 s) certified 6 of 6 without the substitutions and 3 of 6 with
+    them. With the full pass it certifies 3 of 3 either way (§235.5).
     """
     return os.environ.get(FLAG, "1").strip().lower() not in ("0", "false", "off", "no")
 
@@ -163,6 +178,47 @@ def _role2_build_budget(share: float, left: float, deterministic: bool) -> float
     return left if deterministic else share
 
 
+def _proven_convex(reduced: "Model", budget: float) -> bool:
+    """The syntactic walk's verdict on the reduced model; an unfinished walk is a no.
+
+    Without the interval-Hessian certificate, which on 75 large discrete models found no
+    further model to reduce and cost the ones that decline up to a second (#2895).
+    """
+    from discopt._relax.convexity.rules import proven_convex_quick
+
+    # An unlimited solve has an infinite budget: the walk then runs to its end.
+    return proven_convex_quick(reduced, deadline=time.perf_counter() + budget)
+
+
+def _substituted_convex(
+    model: "Model", pristine: Any, left: float, deterministic: bool
+) -> Optional[tuple[Any, Any, "Model"]]:
+    """``(reduced repr, chain, reduced model)`` of the substitution pass alone, for a large
+    discrete model it leaves convex; ``None`` sends the model to the full pass.
+
+    The outer approximation of a convex model has no use for the propagated box, and the
+    full pass costs these models their certificate: on ``watercontamination0202`` and
+    ``0303`` its MILPs end with their bound withdrawn (0 of 2 at 40 s, against 8 and 12 s
+    with the substitutions alone; performance-plan §235.5).
+    """
+    from discopt.modeling.core import VarType, model_from_repr
+
+    n_cols = sum(int(v.size) for v in model._variables)
+    if n_cols < _CONVEX_MIN_COLUMNS or all(
+        v.var_type == VarType.CONTINUOUS for v in model._variables
+    ):
+        return None
+    budget = _role2_build_budget(_SUBSTITUTE_SHARE * left, left, deterministic)
+    reduced_repr, chain = pristine.substitute(_MAX_SWEEPS, time_limit=budget)
+    if chain.refused is not None or chain.variables_eliminated < _MIN_REDUCTION * n_cols:
+        return None
+    if reduced_repr.n_vars == 0:
+        return None
+    reduced = model_from_repr(reduced_repr, model.name, allow_generated_names=True)
+    budget = _role2_build_budget(_CONVEX_CHECK_SHARE * left, left, deterministic)
+    return (reduced_repr, chain, reduced) if _proven_convex(reduced, budget) else None
+
+
 def try_solve(
     model: "Model", solve_args: dict[str, Any], deadline: float
 ) -> "Optional[SolveResult]":
@@ -199,8 +255,16 @@ def try_solve(
         logger.info("%s: not reducing %r (it uses whole arrays)", FLAG, model.name)
         return None
     left = max(0.0, deadline - time.perf_counter())
-    build_budget = _role2_build_budget(_BUILD_SHARE * left, left, _deterministic(solve_args))
-    reduced_repr, chain, shrunk = pristine.shrink(time_limit=build_budget)
+    deterministic = _deterministic(solve_args)
+    reduced: Optional["Model"] = None
+    shrunk: dict[str, Any] = {"infeasible": False}
+    convex = _substituted_convex(model, pristine, left, deterministic)
+    if convex is not None:
+        reduced_repr, chain, reduced = convex
+    else:
+        left = max(0.0, deadline - time.perf_counter())
+        build_budget = _role2_build_budget(_BUILD_SHARE * left, left, deterministic)
+        reduced_repr, chain, shrunk = pristine.shrink(time_limit=build_budget)
     if chain.refused is not None:
         logger.info("%s: not reducing %r (%s)", FLAG, model.name, chain.refused)
         return None
@@ -230,12 +294,13 @@ def try_solve(
         return _single_point(model, chain, n_orig, n_rows, time.perf_counter() - t0, t0)
     # Names come from the model, already validated there; a GDP lowering's
     # auxiliaries keep their reserved names in the copy.
-    reduced = model_from_repr(reduced_repr, model.name, allow_generated_names=True)
+    if reduced is None:
+        reduced = model_from_repr(reduced_repr, model.name, allow_generated_names=True)
     reduced._presolve_reduced = True  # type: ignore[attr-defined]
     rows_before, rows_after = int(pristine.n_constraints), int(reduced_repr.n_constraints)
     # Neither repr is read again: release them before the solve, whose peak memory
     # they would otherwise add to (acopf_caseactivsg25k_qcqp was killed at 4.5 GB).
-    del pristine, reduced_repr
+    del pristine, reduced_repr, convex
     n_red = int(sum(int(v.size) for v in reduced._variables))
     build_s = time.perf_counter() - t0
     logger.info(

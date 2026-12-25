@@ -406,3 +406,36 @@ def test_the_result_reports_what_the_plain_solve_reports(monkeypatch, sense, int
         a, b = getattr(on, name), getattr(off, name)
         for key in b:
             np.testing.assert_allclose(a[key], b[key], atol=1e-5, err_msg=f"{name}[{key}]")
+
+
+def _network(convex: bool):
+    """Two short chains of defined columns, one per term of a convex or nonconvex sum."""
+    m = dm.Model("network")
+    n = 6
+    x = [[m.continuous(f"x{k}_{i}", lb=-5.0, ub=5.0) for i in range(n)] for k in range(2)]
+    y = m.binary("y", shape=(2,))
+    for k in range(2):
+        for i in range(n - 1):
+            m.subject_to(x[k][i + 1] == 0.9 * x[k][i] + 0.1)
+        m.subject_to(x[k][0] <= 4.0 * y[k] - 1.0)
+    m.subject_to(x[0][n - 1] + x[1][n - 1] >= 0.4)
+    sign = 1.0 if convex else -1.0
+    m.minimize((x[0][0] - 1.7) ** 2 + sign * (x[1][0] + 0.5) ** 2 + 0.8 * y[0] + y[1])
+    return m
+
+
+@pytest.mark.parametrize("convex", [True, False])
+def test_a_large_convex_model_is_only_substituted(monkeypatch, convex):
+    """#2895: no box is stored and no row dropped there; any other model gets the full pass."""
+    monkeypatch.setenv(PA.FLAG, "0")
+    off = _network(convex).solve(time_limit=60)
+    monkeypatch.delenv(PA.FLAG)
+    monkeypatch.setattr(PA, "_CONVEX_MIN_COLUMNS", 10)
+    m = _network(convex)
+    on = m.solve(time_limit=60)
+    assert str(on.algorithm_route).startswith(PREFIX)
+    assert ("presolve_apply/rounds" in on.solver_stats) is not convex
+    assert off.status == on.status == "optimal"
+    assert on.objective == pytest.approx(off.objective, abs=1e-4)
+    assert on.bound <= off.objective + 1e-6
+    assert verify_point(m, _flat(m, on.x), with_objective=True).ok

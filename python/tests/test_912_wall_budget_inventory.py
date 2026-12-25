@@ -614,6 +614,14 @@ KNOWN_SLICES: tuple[tuple[str, str, str], ...] = (
         "_HIGHS_PRIMAL_PHASE_SHARE * max(float(time_limit) - (time.perf_counter() - t_start), 0.0)",
         "residual",
     ),
+    # #2895: 3% of the plain MILP rounds' time, held back for the last round's fixed
+    # NLPs. It only moves where the role-1 budget is split inside the phase, and the
+    # phase is not armed under ``deterministic``.
+    (
+        "solvers/oa.py",
+        "_PLAIN_FINISH_NLP_RESERVE_SHARE * max(deadline - time.perf_counter(), 0.0)",
+        "residual",
+    ),
 )
 
 _KNOWN_SLICE_KEYS = {(p, s) for p, s, _ in KNOWN_SLICES}
@@ -622,6 +630,21 @@ _SLICE_CATEGORY = {(p, s): c for p, s, c in KNOWN_SLICES}
 
 # (module-relative path, source line, category). See the module docstring.
 KNOWN: tuple[tuple[str, str, str], ...] = (
+    # #2895: the presolve route's convexity check on large discrete models, 5% of what is
+    # left. Out of time means "not proven convex" and the model gets the full pass;
+    # under ``deterministic`` it has no deadline.
+    (
+        "modeling/_presolve_apply.py",
+        "return proven_convex_quick(reduced, deadline=time.perf_counter() + budget)",
+        "residual",
+    ),
+    # #2895: the root LP rounds' share, 15% of what is left and at most 30 s. They stop on
+    # their own when the LP stops rising; under ``deterministic`` they have no deadline.
+    (
+        "solvers/oa.py",
+        "else time.perf_counter() + min(_ROOT_LP_SHARE * root_left, _ROOT_LP_CEILING_S)",
+        "residual",
+    ),
     # #2492: the heuristics-first phase's start worker (``_heur_worker``) receives
     # the phase's deadline for it as ``time.time()`` (perf_counter origins differ
     # between processes) and turns it back into a ``perf_counter`` deadline: the
@@ -1576,14 +1599,15 @@ def test_residual_count_is_visible():
     # entry.
     # 34 -> 35: the #2432 phase as the #2470 phase's fallback (#2881), a share of what
     # is left after it. Off under ``deterministic``; see its KNOWN entry.
-    # 35 -> 38: three #2892 gates, all off or on the caller's own clock under
+    # 36 -> 37: the presolve route's convexity check (#2895); a walk cut short is a "no".
+    # 37 -> 40: three #2892 gates, off or on the caller's own clock under
     # ``deterministic``. The open-factor pass's convexity proof and LPs (as at 31 -> 32,
     # they have no shared work metric, and an unfinished step keeps the declared bound);
-    # the stop of the separable epigraph's LP and master rounds, which are count-capped
-    # (as at 32 -> 33, the share only stops LPs too slow to finish in time); and the test
-    # that reports an uncertified kernel run which used most of the time. See KNOWN.
-    assert len(residual) == 38, (
-        f"the #912 residual inventory changed ({len(residual)} entries, expected 38). "
+    # the stop of the separable epigraph's LP and master rounds, which are count-capped;
+    # and the test that reports an uncertified kernel run which used most of the time.
+    # See KNOWN.
+    assert len(residual) == 40, (
+        f"the #912 residual inventory changed ({len(residual)} entries, expected 40). "
         "If you converted one, drop it from KNOWN and lower this number; if you added "
         "one, convert it instead. This count is a deliberate resting point, not a "
         "backlog — see the module docstring for the evidence and the condition that "
@@ -1678,11 +1702,13 @@ def test_carved_slice_residual_count_is_visible():
     with ``_solve_milp_bb``.
     9 -> 10 (#2470): the LP/NLP-BB HiGHS primal phase's 20% share of what is left,
     off under ``deterministic``; see its KNOWN_SLICES entry.
+    10 -> 11 (#2895): the plain MILP rounds' reserve for their fixed NLPs, off under
+    ``deterministic`` too; see its KNOWN_SLICES entry.
     """
     residual = sorted(k for k, c in _SLICE_CATEGORY.items() if c == "residual")
-    assert len(residual) == 10, (
+    assert len(residual) == 11, (
         f"the carved-slice residual inventory changed ({len(residual)} entries, "
-        "expected 10). If you routed one through _role2_*, drop it from "
+        "expected 11). If you routed one through _role2_*, drop it from "
         "KNOWN_SLICES and lower this number; if you added one, route it "
         "instead.\n" + "\n".join(f"  {p}: {s}" for p, s in residual)
     )

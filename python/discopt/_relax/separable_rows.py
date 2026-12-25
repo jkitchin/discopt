@@ -317,10 +317,13 @@ class SeparableRowEpigraph:
         lb: np.ndarray,
         ub: np.ndarray,
         skip: Sequence[int] = (),
+        needs_indicator: bool = False,
     ) -> Optional["SeparableRowEpigraph"]:
         """The epigraph of ``evaluator``'s rows that are proven convex (``convex``), not in
         ``skip`` and worth splitting (module docstring); ``None`` when there is none, or
-        the check against the row's own values fails."""
+        the check against the row's own values fails. ``needs_indicator`` returns
+        ``None`` for a model none of whose blocks has an indicator: the #2895 block carries
+        such a model as well."""
         from discopt._relax.block_symmetry import _array_row_sources
         from discopt._relax.tangent_rounding import _base_evaluator, _row_errors
 
@@ -351,7 +354,15 @@ class SeparableRowEpigraph:
             return None
         # Only rows whose every block gets a cut stronger than its tangent.
         strong = (out._ind >= 0) | out._whole
-        keep = [k for k in range(len(splits)) if strong[out.offsets[k] : out.offsets[k + 1]].all()]
+        keep = []
+        for k in range(len(splits)):
+            part = slice(out.offsets[k], out.offsets[k + 1])
+            if strong[part].all():
+                keep.append(k)
+        if needs_indicator and not any(
+            (out._ind[out.offsets[k] : out.offsets[k + 1]] >= 0).any() for k in keep
+        ):
+            return None
         if len(keep) == len(splits):
             return out
         if not keep:

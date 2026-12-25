@@ -318,9 +318,9 @@ def enter_milp_route(engine: str) -> None:
         if req.modes.get("milp_trivial") == "off":
             raise ValueError(
                 "heuristics={'milp_trivial': False} cannot be applied on the HiGHS MILP "
-                "route (the default under DISCOPT_LP_ENGINE=auto): HiGHS has no option "
-                "to disable its trivial-point heuristic. Use DISCOPT_LP_ENGINE=rust (or "
-                "milp_backend='rust') to run the pure MILP on the Rust driver, which "
+                "route: HiGHS has no option "
+                "to disable its trivial-point heuristic. Use the default engine (or "
+                "milp_backend='native') to run the pure MILP on the Rust driver, which "
                 "honours it, or leave the key at 'auto'."
             )
         # milp_feasibility_jump: forwarded by highs_milp_heuristic_options();

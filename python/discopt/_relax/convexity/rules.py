@@ -2318,6 +2318,9 @@ def _classify_model_inner(
 ) -> tuple[bool, list[bool]]:
     import time as _time
 
+    from .certificate import _convex_charge_rel_enabled
+
+    started_late = deadline is not None and _time.perf_counter() > deadline
     cache: dict = {}
     # The region a verdict rests on is recorded afresh by each model-level
     # classification (termwise.record_proof_use, PR #2390 review).
@@ -2340,6 +2343,22 @@ def _classify_model_inner(
 
     n_rows = len(model._constraints)
     constraint_mask: list[bool] = []
+
+    if (
+        obj_convex
+        and use_certificate
+        and not started_late
+        and all(isinstance(c, Constraint) for c in model._constraints)
+        and _convex_charge_rel_enabled()
+    ):
+        from discopt._relax.problem_classifier import ProblemClass, classify_problem
+
+        # #2893: every row of a QP/MIQP is affine, so nothing below can change the
+        # verdict. Walking them anyway could reach the deadline and throw away an
+        # objective already proved (watercontamination0202r, under load, at row 0). A walk
+        # that began with no time left is still "unknown", as for every other model.
+        if classify_problem(model) in (ProblemClass.QP, ProblemClass.MIQP):
+            return True, [True] * n_rows
 
     def _settled(exc: ConvexityBudgetExceeded) -> tuple[bool, list[bool]]:
         # #2600: the deadline passed. If a part walked so far is unproven, the
@@ -2430,6 +2449,8 @@ def classify_oa_cut_convexity(
     ``DISCOPT_OA_CONVEXITY_TAYLOR``, default ON since #2062, proves). Only with the
     certificate route on.
     """
+    from discopt._relax.tangent_rounding import is_affine_expression
+
     from .certificate import (
         _oa_convexity_certificate_enabled,
         _oa_convexity_subdivision_enabled,
@@ -2465,6 +2486,10 @@ def classify_oa_cut_convexity(
         if deadline is not None and time.perf_counter() >= deadline:
             constraint_mask.append(False)
             truncated += isinstance(c, Constraint)
+        elif isinstance(c, Constraint) and is_affine_expression(c.body):
+            # #2895: proved affine by one structural walk, so convex in every sense; the
+            # curvature walk below reaches the same verdict at several times the cost.
+            constraint_mask.append(c.sense in ("<=", ">=", "=="))
         elif isinstance(c, Constraint):
             convex = classify_constraint(c, model, cache, use_certificate=use_certificate)
             if not convex and use_certificate and subdivide and c.sense in ("<=", ">="):

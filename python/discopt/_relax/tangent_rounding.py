@@ -198,6 +198,8 @@ def exact_affine_rows(
     caller already has. A row that is not proved affine, or whose data are not finite,
     is absent, and the caller keeps treating it as nonlinear.
     """
+    import scipy.sparse as sp
+
     from discopt._relax.cutting_planes import jacobian_row_reader
 
     wanted: list[int] = []
@@ -212,14 +214,29 @@ def exact_affine_rows(
     if probe is not None:
         const = probe[2]
         jac = probe[3]
-
-        def jac_row(r: int) -> np.ndarray:
-            return np.asarray(jac.getrow(r).toarray(), dtype=np.float64).ravel()
-
     else:
         const = np.asarray(evaluator.evaluate_constraints(origin), dtype=np.float64).ravel()
-        jac_row = jacobian_row_reader(evaluator, origin)
+        # ``None`` unless the sparse Jacobian carries exactly the dense one's values;
+        # see ``jacobian_row_reader``.
+        jac = (
+            evaluator.evaluate_sparse_jacobian(origin)
+            if getattr(evaluator, "sparse_jacobian_is_exact", False) is True
+            else None
+        )
     out = {}
+    if sp.issparse(jac):
+        # #2895: read the stored entries; a dense row per affine row is O(rows * columns).
+        csr = sp.csr_matrix(jac, dtype=np.float64, copy=True)
+        csr.sum_duplicates()
+        for r in wanted:
+            s, e = csr.indptr[r], csr.indptr[r + 1]
+            vals = csr.data[s:e]
+            if not (np.isfinite(const[r]) and np.all(np.isfinite(vals))):
+                continue
+            nz = vals != 0.0
+            out[r] = (csr.indices[s:e][nz].astype(np.intp), vals[nz], float(const[r]))
+        return out
+    jac_row = jacobian_row_reader(evaluator, origin)
     for r in wanted:
         a = np.asarray(jac_row(r), dtype=np.float64)
         if not (np.isfinite(const[r]) and np.all(np.isfinite(a))):

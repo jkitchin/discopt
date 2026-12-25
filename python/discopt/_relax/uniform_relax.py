@@ -51,7 +51,7 @@ import logging
 import math
 import os
 import time
-from typing import Any, Callable, Optional, cast
+from typing import Any, Callable, Iterable, Optional, cast
 
 import numpy as np
 
@@ -5214,6 +5214,41 @@ def _emit_quadratic_rlt(
                 ctx.add_row({int(j): float(coeffs[j]) for j in nz}, float(rhs))
 
 
+def _rlt_lineq_forms_enabled() -> bool:
+    """``DISCOPT_RLT_LINEQ_FORMS`` (default ON, ``=0`` opts out): the constraint-factor
+    rows of :func:`_emit_linear_equality_form_rlt`. Under ``DISCOPT_RLT_LINEQ``.
+    Measurement: docs/dev/performance-plan.md section 231."""
+    raw = os.environ.get("DISCOPT_RLT_LINEQ_FORMS", "1").strip()
+    if raw not in ("0", "1"):
+        raise ValueError(f"DISCOPT_RLT_LINEQ_FORMS={raw!r} is not recognized (0|1)")
+    return raw == "1"
+
+
+def _linear_equality_rows(ctx: _Builder, model: Model) -> list[tuple[dict[int, float], float]]:
+    """The model's linear equalities ``a'x + c == 0`` as ``(a, c)`` over the original
+    columns. A body the affine linearizer refuses (nonlinear, non-finite coefficient)
+    is not a linear factor and is skipped; the quadratic pass owns those."""
+    from discopt._relax.milp_relaxation import _linear_form_terms
+
+    rows: list[tuple[dict[int, float], float]] = []
+    for constraint in model._constraints:
+        if constraint.sense != "==":
+            continue
+        form = _linear_form_terms(constraint.body, model, ctx.n_orig)
+        if form is None:
+            continue
+        terms, const = form
+        terms = {int(i): float(a) for i, a in terms.items() if a != 0.0}
+        # The stored constraint is ``body == rhs`` and the linearizer describes the
+        # BODY only, so the zero-form constant is ``const - rhs`` — the same shift
+        # the base constraint-row loop applies. Dropping ``rhs`` here would emit
+        # ``(a'x + const) x_j == 0`` for a constraint that never said that, which
+        # for a nonzero rhs is a WRONG row, not merely a weak one.
+        if terms:
+            rows.append((terms, float(const) - float(constraint.rhs)))
+    return rows
+
+
 def _emit_linear_equality_rlt(ctx: _Builder, model: Model) -> None:
     """Add level-1 RLT rows from the model's *linear equality* constraints.
 
@@ -5249,30 +5284,11 @@ def _emit_linear_equality_rlt(ctx: _Builder, model: Model) -> None:
     the base decomposition did not register are lifted on demand (McCormick), up
     to ``DISCOPT_RLT_LINEQ_MAX`` new columns.
     """
-    from discopt._relax.milp_relaxation import _linear_form_terms
     from discopt.solver_tuning import current as _tuning
 
     n_orig = ctx.n_orig
 
-    # ``body == 0`` rows in sparse original-column form. A body the affine
-    # linearizer refuses (nonlinear, non-finite coefficient) is simply not a
-    # linear factor and is skipped; the quadratic pass owns those.
-    rows: list[tuple[dict[int, float], float]] = []
-    for constraint in model._constraints:
-        if constraint.sense != "==":
-            continue
-        form = _linear_form_terms(constraint.body, model, n_orig)
-        if form is None:
-            continue
-        terms, const = form
-        terms = {int(i): float(a) for i, a in terms.items() if a != 0.0}
-        # The stored constraint is ``body == rhs`` and the linearizer describes the
-        # BODY only, so the zero-form constant is ``const - rhs`` — the same shift
-        # the base constraint-row loop applies. Dropping ``rhs`` here would emit
-        # ``(a'x + const) x_j == 0`` for a constraint that never said that, which
-        # for a nonzero rhs is a WRONG row, not merely a weak one.
-        if terms:
-            rows.append((terms, float(const) - float(constraint.rhs)))
+    rows = _linear_equality_rows(ctx, model)
     if not rows:
         return
 
@@ -5325,8 +5341,17 @@ def _emit_linear_equality_rlt(ctx: _Builder, model: Model) -> None:
             ctx.register_product([a, b], w)
         return w
 
+    # With no new column allowed, only a variable that has a product with every
+    # variable of the row can yield one (#2896: pinene50 tried 5.6 million pairs, 13 s
+    # of a 30 s solve, to find these).
+    partners = _product_partners(prod) if cap <= 0 else None
+
     for terms, const in rows:
-        for j in sorted(multipliers):
+        ctx.poll_abort("linear-equality RLT")
+        candidates = multipliers
+        if partners is not None:
+            candidates = multipliers & _common_partners(partners, terms)
+        for j in sorted(candidates):
             ctx.poll_abort("linear-equality RLT")
             row: dict[int, float] = {}
             ok = True
@@ -5351,6 +5376,95 @@ def _emit_linear_equality_rlt(ctx: _Builder, model: Model) -> None:
                     ctx.nonenvelope_rows.append(before)
 
 
+def _emit_linear_equality_form_rlt(ctx: _Builder, model: Model) -> None:
+    """Constraint-factor rows whose products include ``x_j`` times an affine form (#2893).
+
+    :func:`_emit_linear_equality_rlt` needs a column for every pair ``x_i x_j`` of the
+    row. A balance written over a mixer or a stock, ``y_1 + y_2 == sum_i f_i``, usually
+    meets its quality variable as ``q * (sum_i f_i)``, one column ``w`` for the whole
+    sum: no pair ``f_i q`` exists, and the pass emitted nothing. The row it needs is
+    ``w == y_1 q + y_2 q``.
+
+    For each equality ``a'x + c == 0`` and variable ``x_j``, a multiple of a lifted
+    ``x_j * (b'x + d)`` is taken out of ``a'x`` as long as one matches; what is left must
+    be products ``x_i x_j`` that have a column, or have ``x_i`` fixed by an equality of
+    its own (``v x_j`` is linear). No column is added. Like the pair rows
+    these are identities at every feasible point and hold in every box.
+    """
+    single = _existing_product_cols(ctx)
+    # x_j -> [(b, d, w, s)] with ``w == s * x_j * (b'x + d)``.
+    forms: dict[int, list[tuple[dict[int, float], float, int, float]]] = {}
+    for w, a, a0, b, b0 in ctx.bilinear_linform_specs:
+        for (one, one0), (many, many0) in (((a, a0), (b, b0)), ((b, b0), (a, a0))):
+            one = {int(i): float(v) for i, v in one.items() if v != 0.0}
+            many = {int(i): float(v) for i, v in many.items() if v != 0.0}
+            if len(one) != 1 or one0 != 0.0:
+                continue
+            ((j, s),) = one.items()
+            if j >= ctx.n_orig or not many:
+                continue
+            if len(many) == 1:
+                (i,) = many
+                if (min(i, j), max(i, j)) in single:
+                    continue
+            forms.setdefault(j, []).append((many, float(many0), int(w), s))
+    if not forms:
+        return
+    # Longest first, so that a sum is not lost to a product with one of its terms.
+    # A row needs a look only at the multipliers with a form that starts in it.
+    starts: dict[int, set[int]] = {}
+    for j, group in forms.items():
+        group.sort(key=lambda f: -len(f[0]))
+        for form, *_ in group:
+            starts.setdefault(next(iter(form)), set()).add(j)
+
+    rows = _linear_equality_rows(ctx, model)
+    fixed: dict[int, float] = {}
+    for terms, const in rows:
+        if len(terms) == 1:
+            ((i, v),) = terms.items()
+            if -const / v * v == -const:
+                fixed[i] = -const / v
+
+    for terms, const in rows:
+        ctx.poll_abort("linear-equality form RLT")
+        for j in sorted(set().union(*(starts.get(i, ()) for i in terms))):
+            left, linear, emit = dict(terms), const, False
+            row: dict[int, float] = {}
+            for form, form0, w, s in forms[j]:
+                i0 = next(iter(form))
+                if i0 not in left or not form.keys() <= left.keys():
+                    continue
+                t = left[i0] / form[i0]
+                if any(t * v != left[i] for i, v in form.items()):
+                    continue
+                for i in form:
+                    del left[i]
+                row[w] = row.get(w, 0.0) + t / s
+                linear -= t * form0
+            if not row:
+                continue  # the pair pass has it, or it needs a new column
+            for i, v in left.items():
+                col = single.get((min(i, j), max(i, j)))
+                if col is not None:
+                    row[col] = row.get(col, 0.0) + v
+                elif i in fixed:
+                    linear += v * fixed[i]
+                else:
+                    break
+            else:
+                emit = True
+            if not emit:
+                continue
+            row[j] = row.get(j, 0.0) + linear
+            row = {c: v for c, v in row.items() if v != 0.0}
+            for r in (row, {c: -v for c, v in row.items()}):
+                before = len(ctx.rows)
+                ctx.add_row(r, 0.0)
+                if len(ctx.rows) > before:
+                    ctx.nonenvelope_rows.append(before)
+
+
 def _existing_product_cols(ctx: _Builder) -> dict[tuple[int, int], int]:
     """``(i, j) -> column`` (``i <= j``) for every product of two originals the
     build has lifted: bilinear pairs and ``x_i**2`` squares."""
@@ -5361,6 +5475,26 @@ def _existing_product_cols(ctx: _Builder) -> dict[tuple[int, int], int]:
         if p == 2:
             prod[(i, i)] = col
     return prod
+
+
+def _product_partners(prod: Iterable[tuple[int, int]]) -> dict[int, set[int]]:
+    """``i -> {j}`` over the pairs of :func:`_existing_product_cols`."""
+    partners: dict[int, set[int]] = {}
+    for p, q in prod:
+        partners.setdefault(p, set()).add(q)
+        partners.setdefault(q, set()).add(p)
+    return partners
+
+
+def _common_partners(partners: dict[int, set[int]], support: Iterable[int]) -> set[int]:
+    """The variables that have a lifted product with every variable of ``support``."""
+    common: Optional[set[int]] = None
+    for i in support:
+        pi = partners.get(i, set())
+        common = set(pi) if common is None else common & pi
+        if not common:
+            return set()
+    return common or set()
 
 
 def _emit_linear_inequality_rlt(ctx: _Builder, model: Model) -> None:
@@ -5405,10 +5539,7 @@ def _emit_linear_inequality_rlt(ctx: _Builder, model: Model) -> None:
     prod = _existing_product_cols(ctx)
     if not prod:
         return
-    partners: dict[int, set[int]] = {}
-    for p, q in prod:
-        partners.setdefault(p, set()).add(q)
-        partners.setdefault(q, set()).add(p)
+    partners = _product_partners(prod)
 
     # Slack forms ``g + a'x >= 0``, one per finite side of each inequality.
     slacks: list[tuple[dict[int, float], float]] = []
@@ -5433,16 +5564,7 @@ def _emit_linear_inequality_rlt(ctx: _Builder, model: Model) -> None:
 
     for a, g in slacks:
         # A multiplier needs a product with EVERY variable of the row.
-        support = set(a)
-        candidates = None
-        for i in support:
-            pi = partners.get(i, set())
-            candidates = set(pi) if candidates is None else candidates & pi
-            if not candidates:
-                break
-        if not candidates:
-            continue
-        for j in sorted(candidates):
+        for j in sorted(_common_partners(partners, a)):
             ctx.poll_abort("linear-inequality RLT")
             lo, hi = float(ctx.col_lb[j]), float(ctx.col_ub[j])
             # s(x) * x_j as {col: coef}: g x_j + sum_i a_i X_ij.
@@ -6207,6 +6329,8 @@ def build_uniform_relaxation(
     # reasons (adds rows only, so skipping a truncated build stays sound).
     if rlt_lineq and not build_truncated:
         _emit_linear_equality_rlt(ctx, model)
+        if _rlt_lineq_forms_enabled():
+            _emit_linear_equality_form_rlt(ctx, model)
     # Linear-inequality x bound-factor RLT over existing products (#1944). Adds rows
     # only, so skipping it on a truncated build stays sound for the same reason.
     if rlt_ineq and not build_truncated:
