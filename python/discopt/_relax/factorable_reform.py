@@ -1568,6 +1568,30 @@ def _logistic_argument(denom: Expression) -> tuple[Expression, float] | None:
     return None
 
 
+def _has_variable_quotient(e: Expression) -> bool:
+    """Whether a quotient in *e* has variables both above and below the line."""
+    from .gdp_reformulate import _collect_variables
+
+    seen: dict[int, Expression] = {}
+    stack = [e]
+    while stack:
+        x = stack.pop()
+        if id(x) in seen:
+            continue
+        seen[id(x)] = x
+        if isinstance(x, BinaryOp):
+            if x.op == "/" and _collect_variables(x.right) and _collect_variables(x.left):
+                return True
+            stack += [x.left, x.right]
+        elif isinstance(x, UnaryOp):
+            stack.append(x.operand)
+        elif isinstance(x, FunctionCall):
+            stack += x.args
+        elif isinstance(x, SumOverExpression):
+            stack += x.terms
+    return False
+
+
 def _only_integers(e: Expression) -> bool:
     """Whether every variable in *e* is integer or binary."""
     from .gdp_reformulate import _collect_variables
@@ -2833,7 +2857,11 @@ def _rebuild_and_lift(
         if not isinstance(c, Constraint):
             rebuilt.append(c)  # pass through anything exotic untouched
             continue
-        source = _reciprocal_atoms(c.body, new_model, lifter) if keep_reciprocals else c.body
+        # A row with a quotient of variables is multiplied through by that denominator,
+        # and an atom in it would only become one more factor of the products (ex7_2_3).
+        source = c.body
+        if keep_reciprocals and not _has_variable_quotient(source):
+            source = _reciprocal_atoms(source, new_model, lifter)
         body, sense = _clear_divisions(source, c.sense, new_model)
         # Soundness gate: clearing multiplies the constraint through by the
         # denominator, which can pull an unbounded linear term into a

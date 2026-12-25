@@ -437,3 +437,20 @@ def test_sigmoid_network_needs_few_nodes(monkeypatch):
     for r in (old, new):
         assert r.bound <= min(old.objective, new.objective) + 1e-6
     assert new.node_count <= 60 < 200 <= old.node_count
+
+
+def test_a_row_with_a_variable_quotient_keeps_no_reciprocal_atom():
+    """``ex7_2_3``: the row is multiplied through by ``x*y`` anyway, and an atom of the
+    other quotient would only be one more factor (bound 6,697 -> 2,882 at 10 s)."""
+    from discopt._relax.factorable_reform import factorable_reformulate
+
+    def powers(mixed):
+        m = Model("row")
+        x, y, z = (m.continuous(n, lb=1.0, ub=9.0) for n in "xyz")
+        m.minimize(x + y + z)
+        body = 100.0 / (x + 1.0)
+        m.subject_to((z / (x * y) if mixed else z) + body <= 20.0)
+        return sum("**" in str(c.body) for c in factorable_reformulate(m)._constraints)
+
+    assert powers(mixed=False) == 1
+    assert powers(mixed=True) == 0
