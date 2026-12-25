@@ -38,6 +38,23 @@ fn certifies_a_known_optimum() {
     assert_eq!(text.lines().filter(|l| l.starts_with("x ")).count(), 5);
 }
 
+/// MINLPLib ex8_1_6 has two free variables under reciprocals: with their range over a
+/// half-open box a few nodes prove it, without it (the opt-out) a thousand do not.
+#[test]
+fn half_open_ranges_prove_a_free_box_and_opt_out() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/ex8_1_6.nl");
+    for (on, status) in [("1", "optimal"), ("0", "node_limit")] {
+        let out = Command::new(env!("CARGO_BIN_EXE_nl_spatial"))
+            .args([path, "--max-nodes", "1000"])
+            .env("DISCOPT_KERNEL_HALF_OPEN_RANGE", on)
+            .output()
+            .unwrap();
+        assert_eq!(field(&out, "status").as_deref(), Some(status), "{on}");
+        let bound: f64 = field(&out, "bound").unwrap().parse().unwrap();
+        assert!(bound <= -10.0860014, "{on}: {bound}");
+    }
+}
+
 /// `minlplib.solu` optima of models with roots, functions and quotients.
 #[test]
 fn certifies_models_with_functions() {

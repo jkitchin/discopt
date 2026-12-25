@@ -20,7 +20,8 @@ const SWEEPS: usize = 20;
 const SWEEP_TOL: f64 = 1e-8;
 /// Outward room, relative, for the rounding in a bound that was computed.
 const ROOM: f64 = 1e-9;
-/// Time to settle the best point when the solve has used its own up.
+/// Time to settle the best point when the solve has used its own up: this, or a tenth of
+/// the time limit if that is less.
 const SETTLE_MIN: Duration = Duration::from_secs(1);
 /// The solver's infinity.
 const INF: f64 = 1e20;
@@ -264,9 +265,12 @@ impl Lowered {
         opts: &SolveOptions,
         deadline: Option<Instant>,
     ) -> Solution {
+        let extra = opts
+            .time_limit
+            .map_or(SETTLE_MIN, |t| SETTLE_MIN.min(t / 10));
         let left = match found.status {
-            SolveStatus::Interrupted => Some(SETTLE_MIN),
-            _ => deadline.map(|d| d.saturating_duration_since(Instant::now()).max(SETTLE_MIN)),
+            SolveStatus::Interrupted => Some(extra),
+            _ => deadline.map(|d| d.saturating_duration_since(Instant::now()).max(extra)),
         };
         let settling = SolveOptions {
             start: None,

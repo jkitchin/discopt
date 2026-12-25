@@ -28,6 +28,8 @@ def _frozen_clock(monkeypatch):
 @pytest.fixture(autouse=True)
 def _no_early_primal(monkeypatch):
     monkeypatch.setenv("DISCOPT_HEUR_EARLY_PRIMAL", "off")
+    # A child that answers first replaces the shared start these tests fake (#2492).
+    monkeypatch.setenv("DISCOPT_HEUR_START_WORKER", "0")
 
 
 @pytest.mark.smoke

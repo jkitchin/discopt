@@ -880,7 +880,9 @@ fn each_function_is_solved_to_its_grid_optimum() {
                 }
             }
             let s = m.solve().unwrap();
+            assert_eq!(s.status, SolveStatus::Optimal, "{name}");
             let (v, b) = (sign * s.objective.unwrap(), sign * s.bound.unwrap());
+            assert!(b <= v + 1e-9 * (1.0 + v.abs()), "{name}: {b} past {v}");
             let tol = 2e-3 * (1.0 + best.abs());
             assert!(
                 b <= best + 1e-9 && v <= best + tol,

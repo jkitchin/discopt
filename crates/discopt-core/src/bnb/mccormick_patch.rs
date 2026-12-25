@@ -875,11 +875,27 @@ pub fn affine_form_interval(
     (l, h)
 }
 
+/// `DISCOPT_KERNEL_HALF_OPEN_RANGE` (#2610): give `w = atom(t)` its range when one or
+/// both ends of `t` are infinite. Default ON (performance-plan section 239); `0` leaves
+/// `w` free there, as before.
+fn half_open_range_enabled() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| match std::env::var("DISCOPT_KERNEL_HALF_OPEN_RANGE") {
+        Err(_) => true,
+        Ok(v) => match v.trim() {
+            "" | "1" => true,
+            "0" => false,
+            other => panic!("DISCOPT_KERNEL_HALF_OPEN_RANGE={other:?} is not recognized (0|1)"),
+        },
+    })
+}
+
 /// #2421: aux bounds of `w = atom(t)` for `t in [t_lo, t_hi]`, outward widened.
 /// `(-inf, inf)` where the image is not finite or `t` leaves the atom's domain;
 /// the caller intersects only finite ends.
 pub fn univariate_t_aux_bounds(t_lo: f64, t_hi: f64, atom: Univariate) -> (f64, f64) {
-    if t_lo < t_hi && (t_lo == f64::NEG_INFINITY || t_hi == f64::INFINITY) {
+    let half_open = t_lo < t_hi && (t_lo == f64::NEG_INFINITY || t_hi == f64::INFINITY);
+    if half_open && half_open_range_enabled() {
         // An open end still leaves a range: `1 / t <= 1e-6` for `t >= 1e6`.
         return crate::bnb::spatial_build::atom_range(atom, (t_lo, t_hi));
     }
@@ -1948,6 +1964,7 @@ mod tests {
             Pow(-0.5),
             Pow(2.0),
             Pow(3.0),
+            Pow(0.0),
         ];
         let mut checked = 0;
         for atom in atoms {
@@ -1972,6 +1989,10 @@ mod tests {
         assert!(checked > 10_000, "{checked}");
         assert!(univariate_t_aux_bounds(1e6, inf, Pow(-1.0)).1 <= 1.1e-6);
         assert!(univariate_t_aux_bounds(-inf, -50.0, Exp).1 <= 1e-20);
+        use crate::bnb::elementary::Elementary as E;
+        for e in [E::Sigmoid, E::Softplus] {
+            assert!(univariate_t_aux_bounds(-800.0, -750.0, Elementary(e)).1 > 0.0);
+        }
         assert!(univariate_t_aux_bounds(3.0, inf, Sqrt).0 > 1.7);
     }
 

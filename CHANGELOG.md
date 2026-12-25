@@ -45,7 +45,8 @@ The release procedure that produces these entries is documented in
   it off.
 - **A nonlinear term whose argument has one infinite end now has a range (#2610).** The Rust spatial
   kernel, which `Model.solve()` uses too, kept `1/d <= 1/d_min` on a box with `d >= 1e6`. ex8_1_6 went
-  from no proof to 3 nodes in the Rust solver. The optima of the 74 in-repo models are unchanged.
+  from no proof to 3 nodes in the Rust solver. On 570 models
+  `Model.solve()` loses no certificate and none is wrong. `DISCOPT_KERNEL_HALF_OPEN_RANGE=0` turns it off.
 - **`min` and `max` of three or more arguments in the Rust expression layer (#2610).** Its evaluator and
   bound propagation read only the first two. Nothing in the package wrote more than two.
 - **A PR that changes only `python/discopt` is now tested in the browser (#2889).** The new

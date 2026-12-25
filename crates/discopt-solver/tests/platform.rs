@@ -84,9 +84,16 @@ fn long_sums_and_deep_nests() {
     let s = model(20_000, |e, y| e + y).unwrap();
     assert_eq!(s.status, SolveStatus::Optimal);
     assert!((s.objective.unwrap() - 1.0).abs() < 1e-5);
-    // The builder refuses the shorter one, after everything that recurses has run.
-    for n in [249, 20_000] {
-        match model(n, |e, y| (e + y).sqrt()) {
+    // The builder refuses the shorter ones, after everything that recurses has run.
+    type Step = fn(Expr, Expr) -> Expr;
+    let nests: [(usize, Step); 4] = [
+        (249, |e, y| (e + y).sqrt()),
+        (249, |e, y| (e + y.clone()).max(y)),
+        (249, |e, y| (e + y.clone()).powf(1.0 + y)),
+        (20_000, |e, y| (e + y).sqrt()),
+    ];
+    for (n, step) in nests {
+        match model(n, step) {
             Err(ModelError::Refused(r)) => assert_eq!(r.kind, RefusalKind::TooDeep),
             other => panic!("{other:?}"),
         }

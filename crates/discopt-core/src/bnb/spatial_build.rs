@@ -694,78 +694,40 @@ impl<'m> Canon<'m> {
         Ok(out)
     }
 
+    /// The recursion of [`Self::canon`]. Its frame is on the stack once per level of
+    /// nesting, so what does not recurse is done in functions of its own.
     fn canon_op(
         &mut self,
         id: ExprId,
         node: &ExprNode,
         depth: usize,
     ) -> Result<NodeId, BuildRefusal> {
-        let konst = |e: ExprId| const_leaf(self.model.arena.get(e));
         match node {
-            ExprNode::BinaryOp { op, left, right } => match op {
-                BinOp::Add | BinOp::Sub => self.chain(id, depth),
-                BinOp::Mul => {
-                    if let Some(c) = konst(*left) {
-                        let r = self.canon(*right, depth)?;
-                        return self.sum(vec![(c, r)]);
-                    }
-                    if let Some(c) = konst(*right) {
-                        let l = self.canon(*left, depth)?;
-                        return self.sum(vec![(c, l)]);
-                    }
-                    let l = self.canon(*left, depth)?;
-                    let r = self.canon(*right, depth)?;
-                    self.prod(vec![(l, 1.0), (r, 1.0)])
+            ExprNode::BinaryOp {
+                op: BinOp::Add | BinOp::Sub,
+                ..
+            } => self.chain(id, depth),
+            ExprNode::BinaryOp { op, left, right } => {
+                let konst = |e: ExprId| const_leaf(self.model.arena.get(e));
+                let consts = (konst(*left), konst(*right));
+                // A constant that `binary` reads as a number gets no node.
+                let number = match (op, consts) {
+                    (BinOp::Mul, (Some(_), _)) | (BinOp::Pow, (Some(_), None)) => (true, false),
+                    (_, (_, Some(_))) => (false, true),
+                    _ => (false, false),
+                };
+                let mut nodes = (None, None);
+                if !number.0 {
+                    nodes.0 = Some(self.canon(*left, depth)?);
                 }
-                BinOp::Div => match konst(*right) {
-                    Some(0.0) => refuse(RefusalKind::Division, "division by zero"),
-                    Some(d) => {
-                        let l = self.canon(*left, depth)?;
-                        self.sum(vec![(1.0 / d, l)])
-                    }
-                    None => {
-                        let l = self.canon(*left, depth)?;
-                        let r = self.canon(*right, depth)?;
-                        self.prod(vec![(l, 1.0), (r, -1.0)])
-                    }
-                },
-                BinOp::Pow => {
-                    if let Some(p) = konst(*right) {
-                        let b = self.canon(*left, depth)?;
-                        return self.pow(b, p);
-                    }
-                    match konst(*left) {
-                        // `b^e = exp(e ln b)`
-                        Some(b) if b > 0.0 => {
-                            let e = self.canon(*right, depth)?;
-                            let e = self.sum(vec![(b.ln(), e)])?;
-                            self.call(Func::Exp, e)
-                        }
-                        // `a^b = exp(b ln a)` for a nonnegative `a`, checked later.
-                        None => {
-                            let a = self.canon(*left, depth)?;
-                            let e = self.canon(*right, depth)?;
-                            if let Node::Const(p) = self.nodes[e] {
-                                return self.pow(a, p);
-                            }
-                            self.power_bases.push(a);
-                            let log = self.call(Func::Log, a)?;
-                            let t = self.prod(vec![(e, 1.0), (log, 1.0)])?;
-                            self.call(Func::Exp, t)
-                        }
-                        _ => refuse(
-                            RefusalKind::Exponent,
-                            "a variable exponent of a number that is not positive",
-                        ),
-                    }
+                if !number.1 {
+                    nodes.1 = Some(self.canon(*right, depth)?);
                 }
-            },
+                self.binary(*op, consts, nodes)
+            }
             ExprNode::UnaryOp { op, operand } => {
                 let n = self.canon(*operand, depth)?;
-                match op {
-                    UnOp::Neg => self.sum(vec![(-1.0, n)]),
-                    UnOp::Abs => self.call(Func::Abs, n),
-                }
+                self.unary(*op, n)
             }
             ExprNode::FunctionCall { func, args } => match (Func::of(*func), &args[..]) {
                 (Some(f), [arg]) => {
@@ -776,19 +738,73 @@ impl<'m> Canon<'m> {
                     self.extreme(*func == MathFunc::Max, args, depth)
                 }
                 (None, [a, b]) if *func == MathFunc::Centropy => {
-                    // `a ln(a / b) = a ln a - a ln b`, both 0 at `a = 0`
                     let a = self.canon(*a, depth)?;
                     let b = self.canon(*b, depth)?;
-                    let own = self.call(Func::Entropy, a)?;
-                    let log = self.call(Func::Log, b)?;
-                    let cross = self.prod(vec![(a, 1.0), (log, 1.0)])?;
-                    self.sum(vec![(-1.0, cross), (1.0, own)])
+                    self.centropy(a, b)
                 }
-                _ => refuse(RefusalKind::Function, format!("{func:?}").to_lowercase()),
+                _ => no_rule(*func),
             },
             ExprNode::SumOver { terms } if !terms.is_empty() => self.chain(id, depth),
             _ => refuse(RefusalKind::Array, "an array-valued expression"),
         }
+    }
+
+    /// `left op right`, each given as a number or, where `canon_op` made one, a node.
+    #[inline(never)]
+    fn binary(
+        &mut self,
+        op: BinOp,
+        consts: (Option<f64>, Option<f64>),
+        nodes: (Option<NodeId>, Option<NodeId>),
+    ) -> Result<NodeId, BuildRefusal> {
+        match (op, nodes, consts) {
+            (BinOp::Mul, (Some(n), None), (_, Some(c)))
+            | (BinOp::Mul, (None, Some(n)), (Some(c), _)) => self.sum(vec![(c, n)]),
+            (BinOp::Mul, (Some(l), Some(r)), _) => self.prod(vec![(l, 1.0), (r, 1.0)]),
+            (BinOp::Div, (Some(_), None), (_, Some(0.0))) => {
+                refuse(RefusalKind::Division, "division by zero")
+            }
+            (BinOp::Div, (Some(l), None), (_, Some(d))) => self.sum(vec![(1.0 / d, l)]),
+            (BinOp::Div, (Some(l), Some(r)), _) => self.prod(vec![(l, 1.0), (r, -1.0)]),
+            (BinOp::Pow, (Some(b), None), (_, Some(p))) => self.pow(b, p),
+            // `b^e = exp(e ln b)`
+            (BinOp::Pow, (None, Some(e)), (Some(b), _)) if b > 0.0 => {
+                let e = self.sum(vec![(b.ln(), e)])?;
+                self.call(Func::Exp, e)
+            }
+            (BinOp::Pow, (None, Some(_)), _) => refuse(
+                RefusalKind::Exponent,
+                "a variable exponent of a number that is not positive",
+            ),
+            // `a^b = exp(b ln a)` for a nonnegative `a`, checked later.
+            (BinOp::Pow, (Some(a), Some(e)), _) => {
+                if let Node::Const(p) = self.nodes[e] {
+                    return self.pow(a, p);
+                }
+                self.power_bases.push(a);
+                let log = self.call(Func::Log, a)?;
+                let t = self.prod(vec![(e, 1.0), (log, 1.0)])?;
+                self.call(Func::Exp, t)
+            }
+            _ => unreachable!("`canon_op` leaves out one operand at most, and no sum"),
+        }
+    }
+
+    #[inline(never)]
+    fn unary(&mut self, op: UnOp, n: NodeId) -> Result<NodeId, BuildRefusal> {
+        match op {
+            UnOp::Neg => self.sum(vec![(-1.0, n)]),
+            UnOp::Abs => self.call(Func::Abs, n),
+        }
+    }
+
+    /// `a ln(a / b) = a ln a - a ln b`, both 0 at `a = 0`.
+    #[inline(never)]
+    fn centropy(&mut self, a: NodeId, b: NodeId) -> Result<NodeId, BuildRefusal> {
+        let own = self.call(Func::Entropy, a)?;
+        let log = self.call(Func::Log, b)?;
+        let cross = self.prod(vec![(a, 1.0), (log, 1.0)])?;
+        self.sum(vec![(-1.0, cross), (1.0, own)])
     }
 
     /// The largest or smallest of `args`: `max(a, b) = (a + b + |a - b|) / 2`.
@@ -804,17 +820,21 @@ impl<'m> Canon<'m> {
             let b = self.canon(arg, depth)?;
             best = Some(match best {
                 None => b,
-                Some(a) => {
-                    let apart = self.sum(vec![(-1.0, b), (1.0, a)])?;
-                    let apart = self.call(Func::Abs, apart)?;
-                    self.sum(vec![(side, apart), (0.5, b), (0.5, a)])?
-                }
+                Some(a) => self.larger(side, a, b)?,
             });
         }
         match best {
             Some(node) => Ok(node),
             None => refuse(RefusalKind::Function, "the largest of nothing"),
         }
+    }
+
+    /// The larger of two for `side = 0.5`, the smaller for `-0.5`.
+    #[inline(never)]
+    fn larger(&mut self, side: f64, a: NodeId, b: NodeId) -> Result<NodeId, BuildRefusal> {
+        let apart = self.sum(vec![(-1.0, b), (1.0, a)])?;
+        let apart = self.call(Func::Abs, apart)?;
+        self.sum(vec![(side, apart), (0.5, b), (0.5, a)])
     }
 
     /// `a + b - c + ...`: the left spine is walked with a loop, so a constraint
@@ -856,6 +876,11 @@ impl<'m> Canon<'m> {
         }
         self.sum_node(acc, konst)
     }
+}
+
+#[inline(never)]
+fn no_rule(func: MathFunc) -> Result<NodeId, BuildRefusal> {
+    refuse(RefusalKind::Function, format!("{func:?}").to_lowercase())
 }
 
 pub(super) fn check_deadline(deadline: Option<Instant>) -> Result<(), BuildRefusal> {
@@ -920,8 +945,11 @@ pub(super) fn iv_mul(a: Iv, b: Iv) -> Iv {
     }
 }
 
-/// `a ^ n` for `1 <= n <= POW_LOOP_MAX`.
+/// `a ^ n` for `0 <= n <= POW_LOOP_MAX`.
 fn iv_pow(a: Iv, n: i32) -> Iv {
+    if n == 0 {
+        return (1.0, 1.0);
+    }
     if n != 2 {
         return (1..n).fold(a, |r, _| iv_mul(r, a));
     }

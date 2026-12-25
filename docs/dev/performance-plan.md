@@ -31551,9 +31551,21 @@ range and inverse (`elementary.rs`); a box across the inflection has a range and
 complementarity relation is `min(x - l, max(x - u, body)) = 0`, whose residual is how far the relation is missed.
 
 **Half-open ranges.** `univariate_t_aux_bounds` gave no range when one end of the argument was infinite, so `1 / d` kept its global upper bound on a box where
-`d >= 1e6`. With the range of the half-open argument ex8_1_6 (two free variables) went from 58,856 nodes without a proof in 2 s to 3 nodes and a proof. This function is shared
-with `Model.solve()`. On the 74 in-repo models at 8 s the nodes and objective of each model that Python certifies are the same but for nvs05, which is still certified
-(277 nodes against 269).
+`d >= 1e6`. With the range of the half-open argument ex8_1_6 (two free variables) went from 58,856 nodes without a proof in 2 s to 3 nodes and a proof. This
+function is shared with `Model.solve()`, so it has an opt-out, `DISCOPT_KERNEL_HALF_OPEN_RANGE=0`, and a section 5 panel: `Model.solve()` at 5 s
+on the 570 models that are in the repository or are nonlinear MINLPLib models of up to 300 variables with an infinite bound, both arms running at the same time, one
+repeat, 4 processes on 4 cores.
+
+| | off | on |
+|---|---|---|
+| certified | 339 | 345 |
+| certificates against a reference optimum, wrong | 0 | 0 |
+| summed time on the 339 certified by both | 424.6 s | 420.5 s |
+| summed nodes on them | 59,211 | 60,854 |
+
+611 certificates were compared, over both arms. None was lost. The six gained (clay0204m, enpro56pb, gasprod_sarawak01, sssd16-07persp, sssd18-06, tricp_2483) end close
+to the limit, so they are not evidence of a gain. 313 of the 339 have the same node count. Of the models neither arm certified, 22 end nearer the best value and 17 farther. The result is
+neutral for `Model.solve()`, and it stays on because the Rust solver's open boxes need it.
 
 **Root tightening** (`root_tighten.rs`, default on, `DISCOPT_SPATIAL_ROOT_TIGHTEN=0` opts out). After the first local search the box is cut to where the objective
 can beat the point found: bound propagation, a proof that the tail of an open side holds nothing (objective floor, propagation, or one LP), and

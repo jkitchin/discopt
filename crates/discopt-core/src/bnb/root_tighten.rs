@@ -41,7 +41,7 @@ const MAX_SWEEPS: usize = 4;
 const WORTH: f64 = 0.1;
 
 /// `DISCOPT_SPATIAL_ROOT_TIGHTEN`: run [`tighten_root`] before the search. Default ON
-/// (performance-plan section 238); `0` opts out, for a comparison. Only the Rust solver
+/// (performance-plan section 239); `0` opts out, for a comparison. Only the Rust solver
 /// reads it: `Model.solve()` tightens the root itself.
 pub(super) fn root_tighten_enabled() -> bool {
     static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

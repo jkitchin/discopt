@@ -242,6 +242,11 @@ impl Elementary {
         } else {
             high
         };
+        // These are never 0: a 0 is a value too small to write.
+        let high = match self {
+            Sigmoid | Softplus if high == 0.0 && hi != f64::NEG_INFINITY => next(0.0),
+            _ => high,
+        };
         (out(low, lib_down).max(least), out(high, lib_up).min(most))
     }
 
