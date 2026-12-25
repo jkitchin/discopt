@@ -31257,6 +31257,13 @@ whole models. It showed a wrong claim in `solve_with`: a model without an end wh
 `Model::add_disjunction` nests to any depth, written with big-M or as a hull, and `Model::solve_cases` branches on the cases instead (12 random trees, all three against a solve per choice; not timed). `Model::sensitivity` solves the first-order conditions at the point (Fiacco 1983) and says so
 when the point has no one rate; checked against differences of solves on 12 random models.
 
+**The convex class of `Model.solve()` on the crate, before the combined benchmark.** 374 of 1,546 models are proven convex, 362 with integers. At
+10 s, flag on and off interleaved, two at a time at a load of 11 to 13, off with up to 4 tree threads and on with one: on 53 of them 25 proofs
+against 21, on 23 with a later build 11 against 11 (1.7 against 3.7 s shifted mean where both prove), nothing wrong. The later build found a worse
+point on 6 (squfl030-150: 4021.7 against 3226.1) and a better one on 6. Lost both times: p_ball_10b_5p_2d_m, whose bound stays at 0.
+A search near the best point gets 0.3 of the time for convex models and 0.1 for others: of 12 open models one run each, 0.3 gave the better point on 6, 0.1 on 1.
+Falsified: looking for points inside the main tree's hooks. MILP runs on their own thread gave fo8 a first point in 0.3 to 1.4 s instead of 2.6 to 4 s.
+
 ## 237. The spatial suboptimal-end cluster: seed identity, redundant equalities, and four negatives (#2894, 2026-12-24)
 
 34 MINLPLib instances SCIP proves and discopt ends suboptimal on, at 30 s on the spatial routes.

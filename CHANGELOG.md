@@ -62,6 +62,9 @@ The release procedure that produces these entries is documented in
   discopt from source now needs Rust 1.89; `maturin develop --release --features
   pyo3/extension-module` builds without that solver. The point is checked again on the declared model.
   `THIRD_PARTY_NOTICES.md` now lists the Rust crates in the extension with their licenses.
+- **`DISCOPT_CONVEX_CRATE=1` sends integer models that the Rust solver proves convex to its LP/NLP branch and bound (#2610).** Off by
+  default. Fixed on the way, for every solve: the warm dual simplex could cycle on nearly empty columns, bound propagation took time
+  quadratic in the length of a sum, and `rust_time + python_time` was not `wall_time` where presolve reduced the model.
 - **More models with unbounded variables reach the Rust spatial kernel (#2610).** Once a
   feasible point is known, only points at least as good matter, and that set is often bounded
   when the variables are not. The kernel now runs on a box around it. On 97 such models at

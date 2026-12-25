@@ -472,7 +472,7 @@ impl<'a> Master<'_, 'a> {
         while !crate::clock::past(end) {
             let res = self.alone(tree);
             let n = self.convex.n_vars;
-            if res.x.len() < n || !(res.obj < before - 1e-9 * before.abs()) {
+            if res.x.len() < n || res.obj.is_nan() || res.obj >= before - 1e-9 * before.abs() {
                 return;
             }
             let x = &res.x[..self.convex.lo.len()];
