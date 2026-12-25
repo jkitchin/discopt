@@ -117,7 +117,7 @@ impl ConvexBody {
         hi: &[f64],
         deadline: Option<Instant>,
     ) -> Result<Option<Self>, BuildRefusal> {
-        Ok(ConvexModel::prove(model, lo, hi, deadline)?.map(ConvexBody))
+        Ok(ConvexModel::prove(model, lo, hi, Proof::default(), deadline)?.map(ConvexBody))
     }
 
     /// Parts whose sum is an affine function that nowhere on the box exceeds the body and
