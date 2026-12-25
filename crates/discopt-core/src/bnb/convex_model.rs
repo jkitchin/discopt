@@ -701,6 +701,9 @@ impl Atoms {
     }
 }
 
+/// How far a point misses a row, the row's terms, and its right-hand side.
+pub(super) type RowCut = (f64, Vec<(usize, f64)>, f64);
+
 impl ConvexModel {
     /// The model over the box `lo..hi`, if it is proven convex there and is not
     /// linear. `Err` only for what the canonical form itself refuses.
@@ -1067,12 +1070,7 @@ impl ConvexModel {
     /// Row `i` with its atoms at their tangents at `x`: how far `x` misses it, relative to the
     /// row's size, and `terms <= rhs`. `None` for a linear row and where an atom has no
     /// tangent.
-    pub(super) fn row_cut(
-        &self,
-        i: usize,
-        x: &[f64],
-        w: &mut Scratch,
-    ) -> Option<(f64, Vec<(usize, f64)>, f64)> {
+    pub(super) fn row_cut(&self, i: usize, x: &[f64], w: &mut Scratch) -> Option<RowCut> {
         let row = &self.rows[i];
         if row.terms.iter().all(|t| t.0 < self.n_vars) {
             return None;
@@ -1457,8 +1455,8 @@ fn split(nodes: &mut Vec<Node>, atoms: &mut Atoms, lo: &[f64], hi: &[f64]) -> Ve
     let mut rules = Rules::new(&old, lo, hi);
     let mut log_of: HashMap<NodeId, NodeId> = HashMap::new();
     let mut outer: Vec<(usize, Option<f64>, Terms, f64)> = Vec::new();
-    for k in 0..atoms.list.len() {
-        let [(c, id)] = atoms.list[k].terms[..] else {
+    for (k, atom) in atoms.list.iter().enumerate() {
+        let [(c, id)] = atom.terms[..] else {
             continue;
         };
         if c != 1.0 {

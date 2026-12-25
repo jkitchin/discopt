@@ -107,7 +107,7 @@ fn under(ends: &[(f64, f64, f64)], v: f64) -> Option<(f64, f64, f64)> {
         m.min(sub_down(w, mul_up(slope, a)))
             .min(sub_down(w, mul_up(slope, b)))
     });
-    at.is_finite().then(|| (slope, at, slope * v + at))
+    at.is_finite().then_some((slope, at, slope * v + at))
 }
 
 /// Cuts of `x` from the slices of column `v`, each with how far it takes the point off.

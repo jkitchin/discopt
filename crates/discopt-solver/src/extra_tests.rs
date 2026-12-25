@@ -593,8 +593,10 @@ fn rows_over_products_keep_the_listed_optimum() {
         let mut side = Vec::new();
         for i in 0..9 {
             for j in i..9 {
-                if r.unit() < 0.6 {
-                    goal.push((i, j, r.int(-6, 6)));
+                // A cut of a graph: the relaxation has every variable at 1/2.
+                if i != j && r.unit() < 0.6 {
+                    let w = r.int(1, 6);
+                    goal.extend([(i, i, w), (j, j, w), (i, j, -2.0 * w)]);
                 }
                 if r.unit() < 0.2 {
                     side.push((i, j, r.int(-5, 3)));
@@ -603,12 +605,11 @@ fn rows_over_products_keep_the_listed_optimum() {
         }
         let write =
             |terms: &[(usize, usize, f64)]| sum(terms.iter().map(|&(i, j, c)| c * (x[i] * x[j])));
-        // Beside a product of three.
-        m.set_objective(
-            ObjectiveSense::Maximize,
-            write(&goal) + 4.0 * (x[0] * x[1] * x[2]),
-        )
-        .unwrap();
+        // Beside a product of three, and one that a list of 0/1 points does not solve.
+        let z = m.add_var(Continuous, 0.0, 3.0).unwrap();
+        let more = 4.0 * (x[0] * x[1] * x[2]) + 2.0 * (z * x[3]) - z;
+        m.set_objective(ObjectiveSense::Maximize, write(&goal) + more)
+            .unwrap();
         let most = r.int(-14, 0);
         m.add_constraint(-INF, write(&side), most).unwrap();
         let mut best = -INF;
@@ -618,7 +619,7 @@ fn rows_over_products_keep_the_listed_optimum() {
                 terms.iter().map(|&(i, j, c)| c * at(i) * at(j)).sum()
             };
             if value(&side) <= most {
-                best = best.max(value(&goal) + 4.0 * at(0) * at(1) * at(2));
+                best = best.max(value(&goal) + 4.0 * at(0) * at(1) * at(2) + 3.0 * at(3));
             }
         }
         m.set_option("root_cuts", 1.0).unwrap();

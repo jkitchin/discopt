@@ -17,6 +17,8 @@
 //! A function whose Hessian is singular somewhere, such as one that is linear along a ray, cannot
 //! be proven this way; the rules are for those.
 
+#![allow(clippy::neg_cmp_op_on_partial_ord)] // a NaN must count as not proven
+
 use crate::bnb::elementary::Elementary;
 use crate::bnb::pattern_bounds::definite;
 use crate::bnb::spatial_build::{

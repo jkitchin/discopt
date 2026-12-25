@@ -32,6 +32,8 @@
 //! All arithmetic that a bound rests on is rounded outward. The factorisations are not, but they
 //! only choose where a bound is evaluated ([`Definite::above`]).
 
+#![allow(clippy::neg_cmp_op_on_partial_ord)] // a NaN must count as not proven
+
 use crate::bnb::convex_model::enclose;
 use crate::bnb::spatial_build::{
     exact_add, exact_mul, iv_add, iv_mul, linear_form, poly, BuildRefusal, Canon, Func, Iv, Linear,
