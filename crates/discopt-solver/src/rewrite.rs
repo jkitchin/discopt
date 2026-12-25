@@ -148,7 +148,8 @@ impl Rewritten {
         let roots: Vec<ExprId> = std::iter::once(out.objective)
             .chain(out.constraints.iter().map(|c| c.body))
             .collect();
-        let shared = products(&out, &roots);
+        let late = || clock::over(deadline);
+        let shared = products(&out, &roots, &late)?;
         // How far each body as written may be from the given one.
         let mut off = vec![0.0; roots.len()];
         let mut plans = Vec::new();
@@ -175,6 +176,9 @@ impl Rewritten {
             given.push((k, root));
         }
         for k in 0..out.constraints.len() {
+            if late() {
+                return None;
+            }
             if off[k + 1] > 0.0 {
                 continue;
             }
@@ -185,7 +189,8 @@ impl Rewritten {
             }
         }
         if all {
-            if !general_cones(&mut out, &bounds, &off) {
+            // Cut short it may have found some of the cones only.
+            if !general_cones(&mut out, &bounds, &off, &late) || late() {
                 return None;
             }
             changed = true;
@@ -570,9 +575,17 @@ fn plus(arena: &mut ExprArena, mut terms: Vec<ExprId>, constant: f64) -> ExprId 
 }
 
 /// The products of two variables among the terms of `roots`.
-fn products(model: &ModelRepr, roots: &[ExprId]) -> HashSet<(usize, usize)> {
+/// `None` when it is `late`.
+fn products(
+    model: &ModelRepr,
+    roots: &[ExprId],
+    late: &dyn Fn() -> bool,
+) -> Option<HashSet<(usize, usize)>> {
     let mut out = HashSet::new();
     for &root in roots {
+        if late() {
+            return None;
+        }
         for (_, term) in summands(&model.arena, root) {
             let mut read = Vec::new();
             for part in factors(&model.arena, term).1 {
@@ -587,7 +600,7 @@ fn products(model: &ModelRepr, roots: &[ExprId]) -> HashSet<(usize, usize)> {
             }
         }
     }
-    out
+    Some(out)
 }
 
 /// Adds up a body.
@@ -1114,7 +1127,12 @@ fn cone(model: &mut ModelRepr, k: usize, bounds: &[(f64, f64)]) -> Option<ExprId
 ///
 /// Where the linear rows do not say which half of the cone holds the points, the rows of
 /// [`lowered_rows`] may, once they are equations.
-fn general_cones(model: &mut ModelRepr, bounds: &[(f64, f64)], off: &[f64]) -> bool {
+fn general_cones(
+    model: &mut ModelRepr,
+    bounds: &[(f64, f64)],
+    off: &[f64],
+    late: &dyn Fn() -> bool,
+) -> bool {
     let plain = |j: usize| Poly::line(j, Q::one(), Q::zero());
     // `p <= 0`, and the rows that are equations or no polynomials.
     let mut quadratic = Vec::new();
@@ -1122,6 +1140,9 @@ fn general_cones(model: &mut ModelRepr, bounds: &[(f64, f64)], off: &[f64]) -> b
     let mut others = Vec::new();
     let mut known = Vec::new();
     for (k, row) in model.constraints.iter().enumerate() {
+        if late() {
+            return false;
+        }
         let equation = row.sense == ConstraintSense::Eq;
         let is_linear = model.arena.is_linear(row.body);
         let p = match (Poly::of(model, row.body, &plain), exact(row.rhs)) {
@@ -1156,7 +1177,7 @@ fn general_cones(model: &mut ModelRepr, bounds: &[(f64, f64)], off: &[f64]) -> b
     let mut left = quadratic.clone();
     let mut found = Vec::new();
     let mut find = |known: &Known, bounds: &[(f64, f64)]| {
-        left.retain(|(k, p)| match cones::cone(p, known, bounds) {
+        left.retain(|(k, p)| match cones::cone(p, known, bounds, late) {
             Some(c) => {
                 found.push((*k, c));
                 false
@@ -1164,7 +1185,7 @@ fn general_cones(model: &mut ModelRepr, bounds: &[(f64, f64)], off: &[f64]) -> b
             None => true,
         });
         // A row that is convex as it is does not need this.
-        left.iter().any(|(_, p)| !cones::is_convex(p))
+        left.iter().any(|(_, p)| !late() && !cones::is_convex(p))
     };
     if find(&Known::new(known.clone()), bounds) {
         let rows = lowered_rows(model, bounds, &quadratic, &linear, &others, &known);

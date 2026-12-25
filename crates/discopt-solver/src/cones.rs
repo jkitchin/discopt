@@ -198,7 +198,17 @@ pub(crate) fn is_convex(p: &Poly) -> bool {
 }
 
 /// `p <= 0` as a cone, where it is one and not convex as it is.
-pub(crate) fn cone(p: &Poly, known: &Known, bounds: &[(f64, f64)]) -> Option<Cone> {
+///
+/// `None` too when it gets `late`, which it asks between its steps.
+pub(crate) fn cone(
+    p: &Poly,
+    known: &Known,
+    bounds: &[(f64, f64)],
+    late: &dyn Fn() -> bool,
+) -> Option<Cone> {
+    if late() {
+        return None;
+    }
     let (vars, m) = matrix(p)?;
     if convex(&m) {
         return None;
@@ -211,9 +221,12 @@ pub(crate) fn cone(p: &Poly, known: &Known, bounds: &[(f64, f64)]) -> Option<Con
         return None;
     }
     terms.swap(0, head);
+    if late() {
+        return None;
+    }
     // The bounds alone often do, and are much less work.
     let sign = half_of(&terms, &vars, None, bounds)
-        .or_else(|| half_of(&terms, &vars, Some(known), bounds))?;
+        .or_else(|| (!late()).then(|| half_of(&terms, &vars, Some(known), bounds))?)?;
     let line = |l: &[Q], by: &Q| {
         let mut out = Affine::new(&l[n] * by);
         for (&j, c) in vars.iter().zip(l).filter(|(_, c)| !c.is_zero()) {
@@ -616,19 +629,19 @@ mod tests {
             (&[(1, 1), (2, 1)], -1),
         ]);
         let bounds = [(0.0, 1.0), (0.0, 9.0), (0.0, 1.0)];
-        assert!(cone(&p, &Known::new(Vec::new()), &bounds).is_none());
+        assert!(cone(&p, &Known::new(Vec::new()), &bounds, &|| false).is_none());
         let known = Known::new(vec![line(&[(2, 1), (0, -1)], 0)]);
-        let c = cone(&p, &known, &bounds).expect("a cone");
+        let c = cone(&p, &known, &bounds, &|| false).expect("a cone");
         same(&p, &c, &bounds, |x| x[0] <= x[2]);
         // Bounds that are not 0 bring in constants, which the form has not.
         let near = [(0.2199999999, 0.98), (0.1, 50.0), (0.0, 1.0)];
-        assert!(cone(&p, &known, &near).is_some());
+        assert!(cone(&p, &known, &near, &|| false).is_some());
         // The same with another column that the row only bounds.
         let wider = [bounds[0], bounds[1], bounds[2], (-2.0, 0.0)];
         let known = Known::new(vec![line(&[(2, 1), (0, -1), (3, 1)], 0)]);
-        assert!(cone(&p, &known, &wider).is_some());
+        assert!(cone(&p, &known, &wider, &|| false).is_some());
         let known = Known::new(vec![line(&[(2, 1), (0, -1), (3, -1)], 0)]);
-        assert!(cone(&p, &known, &wider).is_none());
+        assert!(cone(&p, &known, &wider, &|| false).is_none());
     }
 
     /// `(x - 1) (y + 2) >= 3`, with linear terms, on either branch of the hyperbola.
@@ -649,7 +662,7 @@ mod tests {
             ([(-INF, INF), (-1.9, INF)], true),
             ([(-9.0, 9.0), (-9.0, 9.0)], false),
         ] {
-            let c = cone(&p, &Known::new(Vec::new()), &bounds);
+            let c = cone(&p, &Known::new(Vec::new()), &bounds, &|| false);
             assert_eq!(c.is_some(), sure, "{bounds:?}");
             if let Some(c) = c.filter(|_| bounds[0].1 < INF) {
                 same(&p, &c, &bounds, |_| true);
@@ -667,7 +680,7 @@ mod tests {
         }
         let mut bounds = vec![(0.0, 3.000000003); 7];
         bounds.push((0.0, 5488.145556850857));
-        let c = cone(&p, &Known::new(Vec::new()), &bounds).expect("a cone");
+        let c = cone(&p, &Known::new(Vec::new()), &bounds, &|| false).expect("a cone");
         let mut x = [0.1; 8];
         x[7] = 1.0;
         assert!(at(&c.bound, &x) > 0.0);
@@ -681,12 +694,12 @@ mod tests {
         let none = Known::new(Vec::new());
         let bounds = [(0.0, 5.0); 4];
         let convex = poly(&[(&[(0, 2)], 1), (&[(1, 1)], -1)]);
-        assert!(cone(&convex, &none, &bounds).is_none());
+        assert!(cone(&convex, &none, &bounds, &|| false).is_none());
         let two = poly(&[(&[(0, 1), (1, 1)], -1), (&[(2, 1), (3, 1)], -1), (&[], 1)]);
-        assert!(cone(&two, &none, &bounds).is_none());
+        assert!(cone(&two, &none, &bounds, &|| false).is_none());
         // `x^2 <= y^2 - 1` with the constant on the wrong side is `y^2 <= x^2 + 1`.
         let hole = poly(&[(&[(0, 2)], 1), (&[(1, 2)], -1), (&[], -1)]);
-        assert!(cone(&hole, &none, &bounds).is_none());
+        assert!(cone(&hole, &none, &bounds, &|| false).is_none());
     }
 
     #[test]

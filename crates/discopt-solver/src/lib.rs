@@ -90,6 +90,7 @@ const FIRST_MAX: Duration = Duration::from_secs(10);
 /// A model with an [`Operator`] is refused if the solve found its answers to contradict
 /// each other.
 pub fn solve(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRefusal> {
+    let started = Instant::now();
     let expanded = one_per_scalar(model).transpose().map_err(|detail| {
         let kind = RefusalKind::Array;
         BuildRefusal { kind, detail }
@@ -98,7 +99,7 @@ pub fn solve(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRe
     let folded = (check_nesting(model).is_err()).then(|| rewrite::chains_as_sums(model));
     let model = folded.as_ref().unwrap_or(model);
     let watching = clock::watch(opts.interrupt.clone());
-    let mut answer = search(model, opts);
+    let mut answer = search(model, &remaining(opts, started));
     if let Ok(s) = &mut answer {
         // The flag ends a search as a time limit does.
         if clock::raised() && matches!(s.status, SolveStatus::TimeLimit | SolveStatus::Unresolved) {
@@ -393,9 +394,10 @@ fn search_nonlinear(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, 
 /// The search on the model without the columns that are another one or a number. `None`
 /// where there are none, or where its answer is not one for `model`.
 fn fewer_columns(model: &ModelRepr, opts: &SolveOptions) -> Option<Solution> {
+    let started = Instant::now();
     check_nesting(model).ok()?;
     let less = Shrunk::of(model)?;
-    let mut own = opts.clone();
+    let mut own = remaining(opts, started);
     own.start = own.start.map(|x| less.part(&x));
     let mut found = search_as_is(&less.model, &own, true).ok()?;
     if let Some(x) = found.x.take() {
@@ -414,13 +416,13 @@ fn search_as_is(
     rewrite: bool,
 ) -> Result<Solution, BuildRefusal> {
     check_nesting(model)?;
+    let started = Instant::now();
     let refusal = |kind| move |detail| BuildRefusal { kind, detail };
     let mut local = PounceLocal::new(model)
         .map_err(refusal(RefusalKind::Function))?
         .with_options(&opts.local_options)
         .map_err(refusal(RefusalKind::Option))?;
-    let started = Instant::now();
-    let Some(convex) = solve_convex(model, opts, Some(&mut local))? else {
+    let Some(convex) = solve_convex(model, &remaining(opts, started), Some(&mut local))? else {
         let rest = remaining(opts, started);
         if !rewrite {
             return spatial(model, &rest, &mut local);
@@ -450,7 +452,7 @@ fn search_as_is(
             }
         }
         let Some(other) = Rewritten::of(model, deadline) else {
-            return spatial(model, &rest, &mut local);
+            return spatial(model, &remaining(opts, started), &mut local);
         };
         // A number of the rewritten model may be too large for the search.
         if let Ok(found) = search_as_is(other.model(), &remaining(opts, started), false) {
@@ -478,10 +480,12 @@ fn spatial(
     opts: &SolveOptions,
     local: &mut PounceLocal,
 ) -> Result<Solution, BuildRefusal> {
-    let Some(half) = symmetry::halved(model) else {
-        return solve_spatial_with(model, opts, Some(local));
+    let started = Instant::now();
+    let half = symmetry::halved(model, opts.time_limit.map(|t| started + t));
+    let mut own = remaining(opts, started);
+    let Some(half) = half else {
+        return solve_spatial_with(model, &own, Some(local));
     };
-    let mut own = opts.clone();
     own.start = own.start.map(|x| match x.len() == model.n_vars {
         true => half.mirror(x),
         false => x,

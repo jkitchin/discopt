@@ -17,10 +17,12 @@
 use crate::poly::{exact, Monomial, Poly};
 use crate::rewrite::summands;
 use discopt_core::bnb::point_check::operands;
+use discopt_core::clock;
 use discopt_core::expr::{ConstraintSense, ExprId, ExprNode, ModelRepr};
 use num_rational::BigRational;
 use num_traits::{One, Zero};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::time::Instant;
 
 type Q = BigRational;
 /// A polynomial, its monomials in order.
@@ -99,7 +101,8 @@ fn opposite(sense: ConstraintSense) -> ConstraintSense {
 }
 
 /// `model` with its box halved once per independent change of sign.
-pub(crate) fn halved(model: &ModelRepr) -> Option<Halved> {
+/// `None` when there is none, or `deadline` passes first.
+pub(crate) fn halved(model: &ModelRepr, deadline: Option<Instant>) -> Option<Halved> {
     let n = model.n_vars;
     if n > MAX_VARS || model.variables.iter().any(|v| v.size != 1) {
         return None;
@@ -120,6 +123,9 @@ pub(crate) fn halved(model: &ModelRepr) -> Option<Halved> {
     // positive: `p <= c` and `p >= -c`, or `-p <= c`, belong together.
     let mut rows: Vec<(Terms, ConstraintSense, Q)> = Vec::new();
     for c in &model.constraints {
+        if clock::over(deadline) {
+            return None;
+        }
         let (mut p, pinned) = split(model, c.body)?;
         terms += p.0.len();
         if terms > MAX_TERMS {
@@ -165,6 +171,9 @@ pub(crate) fn halved(model: &ModelRepr) -> Option<Halved> {
     let mut solved: BTreeMap<usize, Equation> = BTreeMap::new();
     equations.sort_by_key(BTreeSet::len);
     for mut e in equations {
+        if clock::over(deadline) {
+            return None;
+        }
         let known: Vec<usize> = e
             .iter()
             .copied()
@@ -222,7 +231,7 @@ mod tests {
             }
         }
         m.set_objective(ObjectiveSense::Maximize, 1.0 * t).unwrap();
-        let h = halved(&repr(&m)).expect("two flips");
+        let h = halved(&repr(&m), None).expect("two flips");
         let sets: Vec<&Vec<usize>> = h.flips.iter().map(|f| &f.1).collect();
         assert_eq!(sets.len(), 2);
         assert!(sets.iter().all(|s| s.len() == 3), "{sets:?}");
@@ -248,7 +257,7 @@ mod tests {
                 .unwrap();
             m.set_objective(ObjectiveSense::Minimize, x[0] * x[1])
                 .unwrap();
-            assert_eq!(halved(&repr(&m)).is_some(), paired, "{turn} {side}");
+            assert_eq!(halved(&repr(&m), None).is_some(), paired, "{turn} {side}");
         }
     }
 
@@ -285,7 +294,9 @@ mod tests {
             m.add_constraint(low, row, high).unwrap();
             m.add_constraint(f64::NEG_INFINITY, other, 2.0).unwrap();
             let base = repr(&m);
-            let Some(h) = halved(&base) else { continue };
+            let Some(h) = halved(&base, None) else {
+                continue;
+            };
             taken += 1;
             let best = |model: &ModelRepr| -> f64 {
                 let mut best = f64::INFINITY;
@@ -328,7 +339,7 @@ mod tests {
             ..SolveOptions::default()
         };
         let base = repr(&m);
-        assert_eq!(halved(&base).unwrap().flips.len(), 1);
+        assert_eq!(halved(&base, None).unwrap().flips.len(), 1);
         let s = crate::solve(&base, &opts).unwrap();
         assert_eq!(s.status, SolveStatus::Optimal);
         assert!((s.objective.unwrap() - 3.9).abs() < 1e-3, "{s:?}");

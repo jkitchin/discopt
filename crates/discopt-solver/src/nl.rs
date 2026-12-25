@@ -19,16 +19,22 @@ const INF: f64 = 1e20;
 /// point is over the file's variables. `Err` says what cannot be solved, or what the
 /// file does not state clearly enough.
 pub fn solve_nl(nl: &ParsedNl, opts: &SolveOptions) -> Result<Solution, String> {
+    let deadline = opts.time_limit.map(|t| Instant::now() + t);
+    let left = || deadline.map(|d| d.saturating_duration_since(Instant::now()));
     let sets = sos_sets(&nl.suffixes, nl.model.n_vars)?;
     let model = with_complementarity(&nl.model, &nl.complementarities)?;
     if sets.is_empty() {
-        return solve(&model, opts).map_err(|why| why.to_string());
+        let rest = SolveOptions {
+            time_limit: left(),
+            ..opts.clone()
+        };
+        return solve(&model, &rest).map_err(|why| why.to_string());
     }
-    let deadline = opts.time_limit.map(|t| Instant::now() + t);
     let lowered = Lowered::new(model, sets, deadline)
         .map_err(|what| format!("sos: no finite bound for {what}"))?;
     let inner = SolveOptions {
         start: opts.start.clone().map(|s| lowered.extend(s)),
+        time_limit: left(),
         ..opts.clone()
     };
     let found = solve(lowered.model(), &inner).map_err(|why| why.to_string())?;

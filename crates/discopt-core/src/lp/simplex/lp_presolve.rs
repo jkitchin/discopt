@@ -1742,6 +1742,11 @@ pub fn solve_equality_presolved(
     if after > (1.0 - MIN_REDUCTION) * before {
         return None;
     }
+    // The solve sets the reduced LP up before it reads the clock.
+    let over = || crate::clock::over(reduce_opts.deadline);
+    if over() {
+        return None;
+    }
     let t = std::time::Instant::now();
     let (rsp, rm, rn, rc, rl, ru, rb) = equality_form(&p.lp);
     // #2722: anything but `Optimal` is declined just below and the given LP is solved
@@ -1775,7 +1780,7 @@ pub fn solve_equality_presolved(
     };
     let (red, red_accepted) = {
         let (sol, accepted) = first;
-        if broke_down {
+        if broke_down && !over() {
             // The reduced LP as solved before the scope existed: exact rung and cold
             // fallback on. Its verdict is still only a proposal below.
             crate::profile::incr(crate::profile::Ctr::LpPresolveReducedResolved);

@@ -1429,6 +1429,11 @@ fn solve_node_lp(
         .flatten();
     #[cfg(test)]
     let by_dual = by_dual.filter(|_| !tests::ROUTES_DECLINE.with(|c| c.get()));
+    // Every route below sets the whole LP up before it reads the clock: seconds on 80,000
+    // rows, for the same answer.
+    if by_dual.is_none() && crate::clock::over(opts.deadline) {
+        return (out_of_time(n_total), 1, 0, None);
+    }
     // #2894: the fallback of an LP the routes gave up on is budgeted by what they spent.
     let budget = opts
         .node_fallback_factor
@@ -1459,6 +1464,7 @@ fn solve_node_lp(
     if slack_retry
         && !started_cold_dual
         && matches!(sol.status, LpStatus::Numerical | LpStatus::IterLimit)
+        && !crate::clock::over(opts.deadline)
     {
         if let Some(slack) = cold_dual_start_basis(c, l, u, m, n_total) {
             crate::profile::incr(crate::profile::Ctr::NodeLpSlackRetry);
@@ -1476,6 +1482,24 @@ fn solve_node_lp(
         }
     }
     (sol, n_solves, n_pivots, outcome)
+}
+
+/// The answer of a node LP that no solve got to: no point, no bound, no basis.
+fn out_of_time(n: usize) -> crate::lp::simplex::LpSolve {
+    crate::lp::simplex::LpSolve {
+        status: LpStatus::IterLimit,
+        x: vec![0.0; n],
+        obj: 0.0,
+        basis: crate::lp::basis::Basis {
+            col_status: Vec::new(),
+            basic_vars: Vec::new(),
+            dse: None,
+        },
+        iters: 0,
+        dual: Vec::new(),
+        ray: Vec::new(),
+        obj_bound_exit: false,
+    }
 }
 
 /// Relative widening a Farkas fathom must survive (#2649, the kernel port of #2581's
@@ -2942,6 +2966,16 @@ mod tests {
         let ample = run(Some(u64::MAX)).0;
         assert_eq!((ample.status, ample.iters), (free.status, free.iters));
         assert_eq!(ample.obj.to_bits(), free.obj.to_bits());
+        // Out of time no fallback starts: not one set-up of the whole LP.
+        let opts = SimplexOptions {
+            deadline: Some(std::time::Instant::now()),
+            ..SimplexOptions::default()
+        };
+        let work = crate::work::lu_tally();
+        let late = solve_node_lp(&sp, m, n, &c, &l, &u, &b, None, false, &opts, false).0;
+        assert_eq!((late.status, late.x.len()), (LpStatus::IterLimit, n));
+        assert!(late.dual.is_empty() && late.basis.basic_vars.is_empty());
+        assert_eq!(crate::work::lu_tally(), work);
         ROUTES_DECLINE.with(|c| c.set(false));
     }
 
