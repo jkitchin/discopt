@@ -30394,6 +30394,45 @@ At 60 s it still ends with nothing. The start heuristics hold the first 26 s and
 phase's convex skip (#2490) has a 0.25 s proof cap and this proof takes seconds. The cap was not raised for one instance.
 The rewrite changes none of the 74 in-repo models and only this one of the 34.
 
+**The relaxation solved as a MILP inside the tree (added, `DISCOPT_KERNEL_RELAX_MILP`; 2026-12-25).** Most of the open spatial
+instances are nearly MILPs: once their integers are fixed, little nonlinearity is left. The kernel's tree has none of a MILP
+solver's presolve, cuts or conflict analysis for that part. Root cuts in the kernel were already rejected (§152, §231), so the
+part goes to the in-house MILP engine whole. After 3 s of tree search the root McCormick relaxation, integrality kept, is
+solved as a MILP. Terms its point violates get tangents or breakpoints with binaries (adaptive partitioning, Nagarajan et al.
+2019), and it is solved again. Each round's dual bound is valid by itself; the tree closes regions against the best one. The
+hook runs while its bound leads the tree's and moves, for at most 80% of the time left.
+
+The MILP's points are nearly feasible, but an interior-point solve from them took 5 to 22 s on the crudeoil models. Successive
+linear programming with the integers fixed does it instead. From the first MILP points: `crudeoil_lee3_05` 85.4489 (the
+optimum) in 0.4 s, `unitcommit2` 578,176.64 (the optimum) in 0.6 s, `eniplac` its optimum in 0.1 s.
+
+60 s, one run per arm, 3 at a time on 4 cores, 23 of the affected instances (those that differ most):
+
+| | off: point / bound | on: point / bound |
+|---|---|---|
+| eniplac (min) | -132,117.08 / -140,205.55 | certified, 26.9 s |
+| crudeoil_lee2_07 (max) | 101.0512 / 102.8003 | certified, 41.5 s |
+| unitcommit2 (min) | 587,240.9 / 537,266.6 | 579,404.7 / 577,585.0 |
+| supplychainr1_022020 (min) | 2,159,384 / 1,592,770 | 1,783,542 / 1,708,849 |
+| sfacloc2_3_90 (min) | 15.191 / 7.466 | 15.160 / 14.981 |
+| chp_shorttermplan1a (min) | 221.217 / 197.138 | 216.797 / 209.905 |
+| chp_shorttermplan2a (min) | 246,754.9 / 216,516.8 | 246,754.9 / 223,420.3 |
+| edgecross14-039 (min) | 125 / 73.0 | 109 (the optimum) / 70.5 |
+| edgecross10-060 (min) | 500 / 388 | 500 / 323 |
+| carton9 (min) | 417.06 / 131.3 | 417.06 / 118.1 |
+| blend480 (max) | 6.679 / 10.385 | 5.203 / 10.519 |
+| sfacloc2_3_80 (min) | 11.743 / 2.156 | 11.848 / 0.882 |
+
+Certified 7 vs 5, none lost. The last four rows are worse: there the MILP does not lead and its share is lost to the tree.
+On 178 models at 20 s it ran on 34: 0 violations in 289 bound and point checks against the known optima, certified 3 = 3, and
+the three that close either way took 1.33 times as long (geometric mean).
+
+What still holds the rest back at 60 s: 9 to 43 s pass before the tree starts, so the MILP often gets under 20 s
+(`crudeoil_lee3_05` did not reach it in one run of two). The seed battery is about 12 s of that on every model looked at.
+
+Rejected: narrowing the box with the kernel's propagator before the local LPs. It left LPs infeasible by less than a
+tolerance and lost points that the plain box finds.
+
 **No solve of the 34 waits for the LP dive.** An earlier trace of `crudeoil_lee3_05` sat idle about 25 s in the dive's `result`. Over all
 34 at 60 s the wait never happened, so running the dive beside the tree was not built.
 

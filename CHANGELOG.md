@@ -98,6 +98,11 @@ The release procedure that produces these entries is documented in
   it now stops at a multiple of the work already spent, and the node is branched instead
   (`DISCOPT_KERNEL_LP_FALLBACK_BUDGET=0` restores the unlimited one). The LP presolve route also uses
   a presolved basis it used to discard for a small feasibility miss.
+- **The native spatial kernel hands its integer part to the MILP engine (#2894).** A solve still open
+  after 3 s of tree search has its root relaxation solved as a MILP and refined where the solution
+  violates a nonlinear term. The bound is a floor for the tree, and a few small LPs turn the MILP's
+  point into a feasible one. `eniplac` certifies in about 25 s and `crudeoil_lee2_07` in about 40 s;
+  both were open at 60 s. `DISCOPT_KERNEL_RELAX_MILP=0` turns it off.
 - **The native spatial kernel finishes off points that are nearly solutions (#2894).** When a node's
   LP point beats the best known point and almost satisfies the model, a short local solve now starts
   from it, set up to stay close. `kall_diffcircles_6` certifies in 8 s; it was open at 30 s

@@ -2878,6 +2878,17 @@ def _native_kernel_primal_hook(
     return hook
 
 
+def _kernel_relax_milp_enabled() -> bool:
+    """``DISCOPT_KERNEL_RELAX_MILP`` (#2894), default ON; ``=0`` leaves the tree alone.
+
+    ON, a native-kernel solve of a model with integer columns that is still open after
+    ``piecewise_milp.TREE_FIRST_S`` seconds has its root relaxation solved as a MILP from
+    inside the tree (:class:`discopt.solvers.piecewise_milp.FloorHook`): the bound is a
+    floor for the tree's, the point a start for the tree's local solve.
+    """
+    return _env_flag("DISCOPT_KERNEL_RELAX_MILP", default=True)
+
+
 #: Per-call wall cap for one in-tree LNS call on the native kernel (#2441 item 7):
 #: SCIP bounds its sub-MIPs by nodes only; the cap keeps one call's sub-tree from
 #: taking a large share of a short solve. Role 2 (``_role2_budget``): under
@@ -6241,9 +6252,36 @@ def _try_native_spatial_kernel(
         _main_spec = _kernel_sign_symmetry_main(
             _main_spec, deadline=_kernel_spec_pass_deadline(outer_deadline)
         )
+    # #2894: the relaxation solved as a MILP, from inside the tree. Not under
+    # ``deterministic`` (its schedule reads the clock) and not in a sub-solve or a
+    # capped trial, whose budgets are too short for it. A presolved spec is solved as it
+    # is: the primal hook was rewrapped above to take its points.
+    _floor_hook = None
+    if (
+        _kernel_relax_milp_enabled()
+        and solve_kwargs["time_limit_s"] is not None
+        and not _tuning().deterministic
+        and not _unseeded_trial
+        and not _lns_mod.in_sub_solve()
+        and any(bool(b) for b in np.asarray(_main_spec["integrality"]))
+    ):
+        from discopt.solvers import piecewise_milp as _pw
+
+        _floor_hook = _pw.FloorHook(
+            _main_spec,
+            solve_kwargs.get("primal_hook"),
+            time.perf_counter() + float(solve_kwargs["time_limit_s"]),
+            min(float(gap_tolerance), _DEFAULT_REL_GAP_TOL),
+        )
+        solve_kwargs["floor_hook"] = _timing.as_interpreted(_floor_hook)
+        solve_kwargs["floor_hook_after_s"] = _pw.TREE_FIRST_S
     _t_phase = time.perf_counter()
     with _timing.charge("rust"):
         res = _rust.solve_spatial_tree_py(**_main_spec, **solve_kwargs)
+    if _floor_hook is not None and _floor_hook.stats["calls"]:
+        logger.info(
+            "native spatial kernel: relaxation MILP %s, floor %s", _floor_hook.stats, res["floor"]
+        )
     solve_kwargs.pop("box_proof", None)
     _native_rust_s += time.perf_counter() - _t_phase
     if res is None:

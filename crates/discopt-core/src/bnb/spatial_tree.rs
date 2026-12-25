@@ -1236,6 +1236,72 @@ pub fn solve_spatial_tree_lns(
 /// the caller merely failed to find one. A `false` costs nothing but the call.
 pub type BoxProofFn<'a> = dyn FnMut(&[f64], &[f64]) -> bool + 'a;
 
+/// What a [`FloorHook`] call returns (#2894).
+#[derive(Clone, Debug, Default)]
+pub struct FloorHookReply {
+    /// A proved lower bound, in internal units, on the spec's optimum or, where that is
+    /// smaller, on the incumbent the call was given: no feasible point is better than
+    /// both. `None` = nothing new.
+    pub floor: Option<f64>,
+    /// A point the caller has VERIFIED feasible with its internal-units value, as for
+    /// [`PrimalHook`].
+    pub point: Option<(f64, Vec<f64>)>,
+    /// Seconds of tree search before the next call; `None` = never again.
+    pub next_after_s: Option<f64>,
+}
+
+/// #2894: the caller's own bounding procedure (a piecewise relaxation solved as a
+/// MILP), called with `(incumbent, global_bound)` once `first_after_s` seconds of tree
+/// search have passed and then when its last reply asked for. The tree closes a region
+/// against the best floor or the region's own bound, whichever is higher, and ends as
+/// soon as a floor closes the incumbent's gap.
+pub type FloorHook<'a> = dyn FnMut(Option<f64>, f64) -> FloorHookReply + 'a;
+
+/// The floor hook's state inside the tree.
+struct FloorState<'a, 'b> {
+    hook: Option<&'a mut FloorHook<'b>>,
+    /// Tree seconds until the next call; `None` = no more calls.
+    wait_s: Option<f64>,
+    /// When the tree last got control back.
+    since: Instant,
+    /// The best floor so far (`-inf` = none).
+    floor: f64,
+    n_calls: usize,
+}
+
+/// [`solve_spatial_tree_proved`] with a [`FloorHook`] (#2894) whose first call comes
+/// after `first_after_s` seconds. The result's `bound` includes the floor. Also returns
+/// the best floor (`-inf` = none) and the number of calls.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_spatial_tree_floored(
+    spec: &SpatialKernelSpec,
+    config: &SpatialTreeConfig,
+    opts: &SimplexOptions,
+    hook: Option<&mut PrimalHook<'_>>,
+    value_fn: Option<&mut IncumbentValueFn<'_>>,
+    observer: Option<&mut NodeObserver<'_>>,
+    lns_hook: Option<&mut LnsHook<'_>>,
+    box_proof: Option<&mut BoxProofFn<'_>>,
+    floor_hook: Option<&mut FloorHook<'_>>,
+    first_after_s: f64,
+) -> (SpatialTreeResult, f64, usize) {
+    let mut st = FloorState {
+        wait_s: floor_hook.is_some().then_some(first_after_s),
+        hook: floor_hook,
+        since: Instant::now(),
+        floor: f64::NEG_INFINITY,
+        n_calls: 0,
+    };
+    let mut res = solve_tree(
+        spec, config, opts, hook, value_fn, observer, lns_hook, box_proof, &mut st,
+    );
+    // Nothing better than both the floor and the incumbent exists.
+    res.bound = res
+        .bound
+        .max(st.floor.min(res.incumbent.unwrap_or(f64::INFINITY)));
+    (res, st.floor, st.n_calls)
+}
+
 /// [`solve_spatial_tree_lns`] with an optional [`BoxProofFn`] (#2773), asked at a
 /// node whose LP decided nothing (`Numerical` / `IterLimit`) once every integer
 /// original column is fixed. Such a node is otherwise split on its widest continuous
@@ -1249,11 +1315,29 @@ pub fn solve_spatial_tree_proved(
     spec: &SpatialKernelSpec,
     config: &SpatialTreeConfig,
     opts: &SimplexOptions,
+    hook: Option<&mut PrimalHook<'_>>,
+    value_fn: Option<&mut IncumbentValueFn<'_>>,
+    observer: Option<&mut NodeObserver<'_>>,
+    lns_hook: Option<&mut LnsHook<'_>>,
+    box_proof: Option<&mut BoxProofFn<'_>>,
+) -> SpatialTreeResult {
+    solve_spatial_tree_floored(
+        spec, config, opts, hook, value_fn, observer, lns_hook, box_proof, None, 0.0,
+    )
+    .0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_tree(
+    spec: &SpatialKernelSpec,
+    config: &SpatialTreeConfig,
+    opts: &SimplexOptions,
     mut hook: Option<&mut PrimalHook<'_>>,
     mut value_fn: Option<&mut IncumbentValueFn<'_>>,
     mut observer: Option<&mut NodeObserver<'_>>,
     mut lns_hook: Option<&mut LnsHook<'_>>,
     mut box_proof: Option<&mut BoxProofFn<'_>>,
+    fl: &mut FloorState<'_, '_>,
 ) -> SpatialTreeResult {
     let mut n_lns_hook_calls = 0usize;
     let mut n_lns_hook_improvements = 0usize;
@@ -1507,10 +1591,32 @@ pub fn solve_spatial_tree_proved(
                 dual_proof: dp_stats(&dp_pool, &dp_counts),
             };
         }
+        // #2894: the caller's bounding procedure, on its own schedule.
+        if let (Some(h), Some(wait)) = (fl.hook.as_mut(), fl.wait_s) {
+            if node_count > 0 && fl.since.elapsed().as_secs_f64() >= wait {
+                let frontier = heap.iter().map(|n| n.pb).fold(f64::INFINITY, f64::min);
+                let gb = global_lb_closed.min(frontier).min(parent_bound);
+                fl.n_calls += 1;
+                let reply = h(incumbent, gb);
+                // The floor holds against the incumbent it was computed with, so it
+                // enters before the reply's point replaces that incumbent.
+                if let Some(f) = reply.floor.filter(|f| !f.is_nan()) {
+                    fl.floor = fl.floor.max(incumbent.map_or(f, |inc| f.min(inc)));
+                }
+                if let Some((v, xp)) = reply.point {
+                    if v.is_finite() && incumbent.map(|inc| v < inc - 1e-12).unwrap_or(true) {
+                        incumbent = Some(v);
+                        incumbent_x = xp;
+                    }
+                }
+                fl.wait_s = reply.next_after_s.filter(|w| *w >= 0.0);
+                fl.since = Instant::now();
+            }
+        }
         // Fathom by the parent bound if the incumbent already dominates it. The
         // region's valid lower bound is `parent_bound`.
         if let Some(inc) = incumbent {
-            if gap_closed(parent_bound, inc, config) {
+            if gap_closed(parent_bound.max(fl.floor), inc, config) {
                 global_lb_closed = global_lb_closed.min(parent_bound);
                 continue;
             }
@@ -1927,7 +2033,7 @@ pub fn solve_spatial_tree_proved(
                 parent_bound
             };
             if let Some(inc) = incumbent {
-                if gap_closed(parent_bound, inc, config) {
+                if gap_closed(parent_bound.max(fl.floor), inc, config) {
                     n_obj_floor_prunes += usize::from(obj_floor == parent_bound);
                     global_lb_closed = global_lb_closed.min(parent_bound);
                     if node_count == 1 {
@@ -2038,7 +2144,7 @@ pub fn solve_spatial_tree_proved(
         }
         // Fathom by bound vs incumbent. The region's valid lower bound is `bound`.
         if let Some(inc) = incumbent {
-            if gap_closed(bound, inc, config) {
+            if gap_closed(bound.max(fl.floor), inc, config) {
                 n_obj_floor_prunes += usize::from(obj_floor == bound && node.bound < bound);
                 global_lb_closed = global_lb_closed.min(bound);
                 continue;
@@ -2477,7 +2583,7 @@ pub fn solve_spatial_tree_proved(
         // with no hook this fires exactly where it did when it sat inside the
         // feasible branch.
         if let Some(inc_now) = incumbent {
-            if gap_closed(bound, inc_now, config) {
+            if gap_closed(bound.max(fl.floor), inc_now, config) {
                 global_lb_closed = global_lb_closed.min(bound);
                 continue;
             }
@@ -2591,7 +2697,7 @@ pub fn solve_spatial_tree_proved(
     match incumbent {
         Some(inc) => {
             let bound = global_lb_closed.min(inc);
-            let status = if gap_closed(bound, inc, config) {
+            let status = if gap_closed(bound.max(fl.floor), inc, config) {
                 TreeStatus::Optimal
             } else {
                 TreeStatus::Exhausted
@@ -6651,6 +6757,54 @@ mod gap_criterion_tests {
             checked,
             2 * 11 + 2,
             "cut-loop probe did not run every assertion"
+        );
+    }
+
+    /// #2894: a floor closes a region the way its own bound would, is part of the
+    /// result's bound, and never lifts it over the incumbent.
+    #[test]
+    fn a_caller_floor_closes_the_tree() {
+        use super::{solve_spatial_tree_floored, FloorHookReply};
+        let spec = convex_iqp_spec();
+        let opts = SimplexOptions::default();
+        let cfg = SpatialTreeConfig::default();
+        let plain = solve_spatial_tree(&spec, &cfg, &opts);
+        let (opt, x) = (plain.incumbent.unwrap(), plain.incumbent_x.clone());
+        let run = |floor: f64, point: Option<(f64, Vec<f64>)>| {
+            let mut hook = |_: Option<f64>, gb: f64| {
+                assert!(gb <= opt + 1e-9);
+                FloorHookReply {
+                    floor: Some(floor),
+                    point: point.clone(),
+                    next_after_s: None,
+                }
+            };
+            solve_spatial_tree_floored(
+                &spec,
+                &cfg,
+                &opts,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(&mut hook),
+                0.0,
+            )
+        };
+        let (closed, floor, calls) = run(opt - 1e-9, Some((opt, x)));
+        assert_eq!(
+            (closed.status, calls, floor),
+            (TreeStatus::Optimal, 1, opt - 1e-9)
+        );
+        assert!(closed.node_count < plain.node_count, "{closed:?}");
+        assert!((opt - 1e-9..=opt).contains(&closed.bound), "{closed:?}");
+        // A floor that closes nothing changes nothing.
+        let (loose, _, calls) = run(opt - 50.0, None);
+        assert_eq!((calls, loose.node_count), (1, plain.node_count));
+        assert_eq!(
+            (loose.incumbent, loose.bound),
+            (plain.incumbent, plain.bound)
         );
     }
 
