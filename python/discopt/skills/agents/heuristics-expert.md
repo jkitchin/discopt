@@ -34,9 +34,9 @@ You are an expert on primal heuristics for MINLP and MIP — algorithms that fin
   - `_generate_starting_points(node_lb, node_ub, n_random=2)` — sampling strategy at nodes.
 
 ### What's NOT implemented (gaps you flag)
-- Classical LNS variants (RINS, RENS, DINS, local branching) — not currently in discopt. A user wanting these will need to either (a) write them as `incumbent_callback` / `lazy_constraints` callbacks, or (b) use an external solver (SCIP has all of them — → `scip-expert`).
-- Feasibility jump — not yet in discopt. Reference crucible article for the algorithm and external implementations.
-- Diving heuristics beyond basic rounding — not first-class.
+- A callback that supplies solutions. What `node_callback` returns is ignored, and what `incumbent_callback` returns is only read as accept or reject. A user's own heuristic runs first and its best point goes in as `initial_solution` (see "Can I plug in my own primal heuristic?" below).
+
+RINS, RENS, DINS, GINS, crossover, ALNS, local branching, diving and Feasibility Jump **are** implemented; list them with `discopt.heuristics.available()`.
 
 ### API surface
 ```python
@@ -84,10 +84,10 @@ result = m.solve(time_limit=60)  # multi-start happens transparently
 
 - **"discopt returned `status='infeasible'` but the problem is clearly feasible."** Almost certainly the NLP subproblem failed at the root — not a proof of infeasibility. Try: (a) better `initial_solution`, (b) tighten variable bounds, (c) switch `nlp_solver="ipopt"`, (d) enable multi-start explicitly (it's on by default but sometimes 2 starts aren't enough — future API may expose `n_starts`).
 - **"I need a feasible solution fast, don't care about optimality."** Set a short `time_limit` + warm-start with any `initial_solution` you can construct. Consider running `discopt.heuristics.nonconvex_pump` directly.
-- **"Can I add a RINS-style heuristic?"** Currently requires user code. The pattern: when you get an incumbent, fix all variables where |incumbent - LP_relaxation| < tolerance, set `initial_solution` and tight bounds, re-solve as a sub-MIP. Use `incumbent_callback`.
+- **"Can I add a RINS-style heuristic?"** It is built in: `discopt.heuristics.rins(model, incumbent=..., time_limit=...)`, next to `rens`, `dins`, `gins`, `alns` and `local_branching`. `Model.solve` runs most of them itself.
 - **"Feasibility pump didn't find a feasible point."** The classical (MILP) pump was designed for MIP. `nonconvex_pump` projects onto the nonconvex NLP and a McCormick MILP, so it handles MINLP, but a local NLP projection can still stall; it is heuristic, with no completeness guarantee. Multi-start and Undercover are complementary first bets.
 - **"Should I use multi-start at every node or only the root?"** Root multi-start is nearly free (one time) and very valuable. Per-node multi-start is IPM-batched in discopt (cheap on GPU) but adds ~10-30% overhead; worthwhile on nonconvex MINLPs with many local minima.
-- **"Can I plug in my own primal heuristic?"** Use `incumbent_callback(result)` (called when a candidate incumbent is found; return None) or `node_callback(node_state)` (called per B&B node; can return a candidate solution dict).
+- **"Can I plug in my own primal heuristic?"** Not as a callback: no callback can return a point. Run it repeatedly for about 20% of the time limit, check each point with `discopt.validation.feasibility.verify_point`, and pass the best one as `initial_solution`. Calling it during the search was measured and was no better (#2910). Code: "Using your own heuristic" in `docs/notebooks/primal_heuristics.ipynb`. A start point moves a nonconvex MINLP from the Rust kernel to the Python tree, which can cost the proof.
 
 ## When to Defer
 
