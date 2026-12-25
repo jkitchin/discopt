@@ -5,6 +5,8 @@ use discopt_solver::VarType::{Binary, Continuous, Integer};
 use discopt_solver::{
     Expr, Model, ModelError, OaCuts, OaOptions, OaStep, Outcome, RefusalKind, SolveStatus, Var,
 };
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 const INF: f64 = f64::INFINITY;
 
@@ -180,6 +182,14 @@ fn a_solve_that_is_cut_short_has_a_valid_bound() {
         }
     }
     assert!(open > 0);
+    let mut m = random(1);
+    m.set_interrupt(Some(Arc::new(AtomicBool::new(true))));
+    let found = m.solve_outer_approximation(&OaOptions::default()).unwrap();
+    assert_eq!(found.status, SolveStatus::Interrupted, "{found:?}");
+    m.set_interrupt(None);
+    m.set_option("time_limit", 0.0).unwrap();
+    let found = m.solve_outer_approximation(&OaOptions::default()).unwrap();
+    assert_eq!(found.status, SolveStatus::TimeLimit, "{found:?}");
 }
 
 #[test]

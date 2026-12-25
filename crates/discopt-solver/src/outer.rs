@@ -5,6 +5,7 @@ use crate::{convex_only, linear, unstarted, Model, ModelError, Outcome};
 use discopt_core::bnb::outer_approx::OaOptions;
 use discopt_core::bnb::spatial_build::{BuildRefusal, RefusalKind};
 use discopt_core::bnb::spatial_solve::{Solution, SolveOptions};
+use discopt_core::clock;
 use discopt_core::expr::ModelRepr;
 use std::time::Instant;
 
@@ -13,9 +14,8 @@ impl Model {
     /// cuts and the NLP with the integers of its solution fixed, in turn. [`OaOptions`] has
     /// the variants. The answer means what that of [`solve`](Self::solve) means.
     ///
-    /// `solve` refines a single tree instead, which is most often faster. This is for models
-    /// whose MILP is easy and whose NLP is slow, and for the points and bounds of each
-    /// round. A linear model is one MILP. A model not proven convex, as it stands or as the
+    /// `solve` refines a single tree instead; try that first. Here every tree is searched to
+    /// the end before the next cuts. A linear model is one MILP. A model not proven convex, as it stands or as the
     /// crate can rewrite it, is refused ([`RefusalKind::NotConvex`]).
     ///
     /// ```
@@ -63,7 +63,8 @@ fn solve(
     if let Some(found) = convex_only(model, opts, None, Some(how))? {
         return Ok(found);
     }
-    if crate::direct::over(deadline) {
+    let _watching = clock::watch(opts.interrupt.clone());
+    if clock::over(deadline) {
         return Ok(unstarted(model, opts)); // before the proof was done
     }
     Err(BuildRefusal {
