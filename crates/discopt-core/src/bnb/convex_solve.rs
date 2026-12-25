@@ -60,8 +60,8 @@ const HUNT_SHARE: f64 = 0.4;
 /// Tangents that describe a term of one variable in such a search.
 const OUTLINE: usize = 8;
 /// Share of the time for searches near the best point, which each one that finds nothing
-/// better halves, and the nodes of one. On 13 open models 0.3 gave the better point on 8
-/// and 0.1 on none.
+/// better halves, and the nodes of one. On 12 models open after 10 s, run once each, 0.3
+/// gave the better point on 6 and 0.1 on 1 (slay08h).
 const NEAR_SHARE: f64 = 0.3;
 const NEAR_NODES: usize = 500;
 const STACK: usize = 64 << 20;
