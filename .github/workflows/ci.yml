@@ -241,6 +241,8 @@ jobs:
         with:
           workspaces: ". -> target"
       - run: cargo test --release --target wasm32-wasip1 -p discopt-solver
+      # The bounds are only as good as the math library, and this target has its own.
+      - run: cargo test --release --target wasm32-wasip1 -p discopt-core --test libm_ulps
 
   lint:
     name: Lint + typecheck

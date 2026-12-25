@@ -521,6 +521,8 @@ impl MilpLazyHook for Master<'_, '_> {
         if cuts.is_empty() {
             // No term is above its column: the rest is rounding, and accepting the point
             // only stops the search below its value. An undefined term is not that.
+            // That holds for a point the check refused as well: it is never reported, and
+            // the bound stays valid because the master is a relaxation.
             return if stuck {
                 MilpLazyVerdict::Failed
             } else {

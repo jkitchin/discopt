@@ -31348,6 +31348,20 @@ and a function; 4 timed out in the 15 s comparison harness and one file does not
 Three choices are tighter than Python on purpose: a root, power or `t ln t` is enclosed over the part of the interval where it
 is defined, `t ln t` is one function rather than a product, and a Euclidean norm gets its tangent rows from its form.
 
+All 32, by what differs:
+
+| | models | |
+|---|---|---|
+| Tighter boxes, `t ln t` | 10 | `ex6_2_5` to `ex6_2_14` |
+| Tighter boxes, `1/r` for a distance `r >= 0` | 2 | `elec25`, `elec50` |
+| Norm tangents added, nothing else | 7 | `chain*`, `kall_ellipsoids_*`, `nvs01` |
+| A square or a reciprocal written as another term type | 10 | `torsion*`, `case_1scv2`, `ex8_6_2`, `himmel16`, `kall_congruentcircles_c41`, `st_e37`, `spring` |
+| Products grouped differently, five more columns | 2 | `ex8_3_7`, `ex8_4_8_bnd` |
+| The square of a fixed variable kept as a term | 1 | `orth_d3m6` |
+
+Only the first three rows make the relaxation tighter. The boxes follow from where each function is defined and monotone; the
+norm rows are tangents of a convex function. Sampling supports them and is not the proof.
+
 **Does it solve?** One thread per model, 4 at a time, 5 s, the 507 newly accepted models. The runs were made one after the other.
 
 | | proved | with a feasible point | wrong |
@@ -31465,3 +31479,11 @@ the native time (median; 1.3 to 2.8). `nl_spatial.wasm` is 11.8 MB, 3.5 MB with 
 own check refused them, and 1,000 the 2 MB of a native thread in a debug build. `check_nesting` now refuses more than 500 at every
 entry. The deepest of the 1,533 MINLPLib models that reach it has 43. A chain of more than 500 binary additions in a nonlinear model is refused
 as well; the model API and AMPL's sum operator write one node instead.
+
+**The math library.** Bounds widen a library result by 4 ulps plus one, and `exp` and `ln` in the new code by one ulp. That was an
+assumption about each platform. `tests/libm_ulps.rs` checks 21 functions against exact values, natively and in the wasm CI job.
+A run with 87,995 values found none outside its margin on either platform.
+
+**Is the default solve unchanged?** `Model.solve()` on the 74 in-repo models, 5 s, this branch against `main` (`385fe59`), side by side.
+Of the 53 both certify, 52 have the same node count, objective and bound to the last bit. `launch` differed, and `ex14_1_7` was certified
+only by `main`. Both solves take most of the 5 s. Repeated at 30 s, four times on each build, both models give the same answer in all runs.

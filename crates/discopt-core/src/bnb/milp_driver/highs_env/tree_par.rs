@@ -1060,6 +1060,25 @@ mod tests {
         assert!(seen >= 3, "only {seen} forked solves hit the limit");
     }
 
+    /// `usize::MAX` is no limit. Read as an `i64` it was -1, which ended the search at
+    /// its first merge.
+    #[test]
+    fn an_unlimited_node_count_is_not_negative_2610() {
+        let mut seed = 77u64;
+        let mut forked = 0;
+        for _ in 0..12 {
+            let p = knapsacks(&mut seed);
+            let (s, _) = solve(&p, &bare(p.ns, 1));
+            assert_eq!(s.status, MilpStatus::Optimal);
+            let mut o = bare(p.ns, 4);
+            o.max_nodes = usize::MAX;
+            let (r, forks) = solve(&p, &o);
+            check_same(&p, &s, &r);
+            forked += forks;
+        }
+        assert!(forked >= 6, "only {forked} forks");
+    }
+
     /// What counts or stops across the whole search keeps it serial.
     #[test]
     fn hooks_and_per_search_limits_stay_serial_2868() {

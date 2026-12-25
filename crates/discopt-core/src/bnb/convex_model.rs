@@ -565,6 +565,8 @@ impl ConvexModel {
         }
 
         // An affine argument a function needs nonnegative is a linear row of its own.
+        // A bare variable gets none: its column may stay below 0, which only weakens the
+        // relaxation, and the check of every point is what decides there.
         for node in rules.nodes {
             let base = match *node {
                 Node::Call(

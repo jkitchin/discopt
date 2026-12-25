@@ -48,6 +48,9 @@
 //! `interval_mul`).
 
 /// Relative widening, in units of `f64::EPSILON`, applied to libm results.
+///
+/// This is an assumption about the platform's math library, which `tests/libm_ulps.rs`
+/// checks against exact values, natively and in CI on `wasm32-wasip1`.
 pub const LIB_ULPS: f64 = 4.0;
 
 /// Below this magnitude an FMA remainder may underflow and stop being exact, so

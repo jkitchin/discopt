@@ -395,7 +395,8 @@ impl Milp {
     }
 
     /// Proof that the objective has no end: a feasible point, and a direction that
-    /// improves it and leaves no row or bound, checked in exact arithmetic. For
+    /// improves it and leaves no row or bound. The direction is checked in exact
+    /// arithmetic; the point is feasible within the tolerances of [`PointCheck`]. For
     /// rational data (every `f64` is) that direction has an integer multiple, so it
     /// proves a model with integers unbounded too.
     fn unbounded(

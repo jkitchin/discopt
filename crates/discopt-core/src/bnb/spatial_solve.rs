@@ -677,6 +677,9 @@ pub fn solve_spatial_with(
         rel_gap_tol: opts.rel_gap,
         abs_gap_tol: opts.abs_gap,
         obj_offset: offset,
+        // The hook then also runs on fractional points before any bound is known. With
+        // the infinite `gap_tol` above, only `gap_closed`'s refusal of a `-inf` bound
+        // keeps a point found that early from passing for a proof.
         hook_fractional_points: true,
         ..default_tree_config(&build.spec)
     };
@@ -743,6 +746,9 @@ pub fn solve_spatial_with(
 
     let status = match r.status {
         TreeStatus::Optimal => SolveStatus::Optimal,
+        // The tree does not say this while it holds a point. If it ever did, a point
+        // that passes inside its tolerances would leave "infeasible" unproved.
+        TreeStatus::Infeasible if best.is_some() => SolveStatus::Unresolved,
         TreeStatus::Infeasible => SolveStatus::Infeasible,
         TreeStatus::TimeLimit if stopped.get() => SolveStatus::Interrupted,
         TreeStatus::TimeLimit => SolveStatus::TimeLimit,
