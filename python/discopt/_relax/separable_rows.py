@@ -559,8 +559,8 @@ class SeparableRowEpigraph:
             ] = True
             gone = inside & (np.abs(l0) <= slack) & (l0 != 0.0)
             shut = reach < _OPEN
-            if np.any(np.abs(l0[gone & ~shut]) > 1e-14 * (1.0 + s0 + s1)[gone & ~shut]):
-                return None
+            if np.any(gone & ~shut):
+                return None  # on an open column no finite payment covers it
             paid = float(np.abs(l0[gone & shut]) @ reach[gone & shut])
             line = np.where(gone, 0.0, l0)
             const0, const1 = c0 - line @ points[0], c1 - line @ points[1]

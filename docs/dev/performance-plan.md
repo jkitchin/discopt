@@ -30716,8 +30716,12 @@ an objective of slope 1e6 the midpoint was certified at 1.7205 for an optimum of
 point is feasible and its objective agrees with the reduced one, so no later check can see it. A continuous column is
 now a point only when its two bounds are equal, in propagation and in probing.
 
-Cost, 241 models of the panel corpora: 5 keep more columns or rows (`hda` 372 -> 376 columns, `hybriddynamic_fixed` 0 -> 29,
-`hybriddynamic_fixedcc` 59 -> 74, `util` 36 -> 42, `st_e15` two rows fewer); no gastrans582 model changes.
+That alone let such a column move by the 1e-9 its stored bounds are loosened by, once the row behind them was dropped as
+implied: the single-point QP of `test_1774` ended at 0.18999999924 instead of 0.19 (CI). A row that holds a column in a range no wider
+than those margins now stays, and where it is an equality the substitution removes the column exactly.
+
+Cost against the 16-unit rule, 241 models of the panel corpora: `hda` keeps 1 column more (372 -> 373), `wager` and `carton7` 3 rows
+more each, `st_e15` loses 2 rows; no other model changes.
 
 The same review pointed at `SeparableRowEpigraph`: a coefficient below 1e-9 was dropped from the row that adds up the blocks,
 which tightens the row when the column's range is wide. A column outside the blocks keeps its coefficient now, and on a block's column

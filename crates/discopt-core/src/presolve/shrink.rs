@@ -285,6 +285,11 @@ fn drop_implied_rows(model: &mut ModelRepr) -> usize {
                     }
                 };
                 let (l, u) = (end(l), end(u));
+                // A range no wider than the margins storing it added: the row is what holds
+                // the column in place, and the stored bounds are the looser statement.
+                if l < u && u - l <= 4.0 * bound_margin(l.abs().max(u.abs())) {
+                    return true;
+                }
                 lo += a * if a > 0.0 { l } else { u };
                 hi += a * if a > 0.0 { u } else { l };
                 margin += a.abs() * bound_margin(l.abs().max(u.abs()));
@@ -693,6 +698,23 @@ mod tests {
             let (_, chain, _) = shrink_model(&model, ShrinkOptions::default());
             assert_eq!(!chain.is_empty(), gone, "factor {m}");
         }
+    }
+
+    /// `0.1 x >= 0.3` puts `x` within round-off of its upper bound, which is not a point.
+    /// The stored bounds are 1e-9 looser than the row, so the row stays.
+    #[test]
+    fn a_row_that_holds_a_column_in_a_tiny_range_stays() {
+        let mut b = Build::new();
+        let x = b.var(0.0, 3.0 * (1.0 + 4.0 * f64::EPSILON), VarType::Continuous);
+        let w = b.var(0.0, 1.0, VarType::Continuous);
+        b.row(&[(x, 0.1)], &[], Ge, 0.3);
+        b.row(&[(w, 1.0)], &[], Le, 2.0);
+        let m = b.done(&[(x, 1.0), (w, 1.0)], &[(x, w, 1.0)]);
+        let (models, chain, st) = shrink_model(&m, ShrinkOptions::default());
+        assert!(chain.is_empty());
+        let last = models.last().unwrap();
+        assert!(last.variables[0].lb[0] > 2.9 && last.variables[0].lb[0] < last.variables[0].ub[0]);
+        assert_eq!((st.rows_implied, last.constraints.len()), (1, 1));
     }
 
     /// Neither a wide range at a large value nor a tiny range at zero is a point.
