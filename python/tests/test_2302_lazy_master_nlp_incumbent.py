@@ -357,3 +357,16 @@ def test_opt_out_wires_no_offer(monkeypatch):
     assert cs["nlp_incumbent_offer_wired"] is False
     assert cs["nlp_incumbent_offered"] == 0
     assert cs.get("incumbent_offer_calls", 0) == 0
+
+
+def test_gate_sizing_on_the_direct_rounds():
+    """The same solve as the route runs it since #2895: plain MILP rounds, no lazy tree.
+    The incumbent's value is what those rounds get as a cutoff, so few fixed NLPs are
+    needed here too (4 measured; 15 on the lazy tree)."""
+    r = _gate_sizing().solve()
+    assert r.status == "optimal" and r.gap_certified
+    assert math.exp(r.objective) == pytest.approx(106.26, abs=5e-3)
+    summary = r.mip_nlp_trace["summary"]
+    finish = summary["callback_stats"]["plain_finish"]
+    assert finish["ran"] and finish["first_tree_nodes"] == 0 and finish["exit"] == "checkin"
+    assert summary["nlp_subproblem_count"] <= 40
