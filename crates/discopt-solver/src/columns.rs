@@ -165,6 +165,18 @@ fn alike(model: &ModelRepr, split: &Split) -> Vec<usize> {
         .collect()
 }
 
+/// Whether every block without the rows `coupling` is a knapsack and has a copy of itself.
+pub(crate) fn knapsack_copies(model: &ModelRepr, coupling: &BTreeSet<usize>) -> bool {
+    let Some(p) = Pricing::new(model, coupling) else {
+        return false;
+    };
+    let root = Node::root(p.sides.len());
+    p.kinds(&root).iter().all(|blocks| {
+        let part = p.part(blocks[0], &root, &root.u, false);
+        blocks.len() > 1 && part.is_some_and(|part| knapsack::price(&part).is_some())
+    })
+}
+
 /// The terms of block `k` among those of a coupling row, written.
 fn own_terms(w: &mut Writer, terms: &[Placed], k: usize) -> Vec<ExprId> {
     (terms.iter().filter(|t| t.1 == Some(k)))

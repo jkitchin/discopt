@@ -40,7 +40,7 @@ pub struct ModelFile {
     pub constraints: Vec<(String, Constr)>,
 }
 
-fn bad(why: impl ToString) -> ModelError {
+pub(crate) fn bad(why: impl ToString) -> ModelError {
     ModelError::BadFile(why.to_string())
 }
 

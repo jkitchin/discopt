@@ -41,6 +41,7 @@ mod pounce_local;
 mod products;
 mod rewrite;
 mod separate;
+mod structure;
 mod surrogate;
 mod symmetry;
 mod tables;
@@ -64,6 +65,7 @@ pub use outer::{OaAnswer, OaEvent};
 pub use outer_point::OaPointOptions;
 pub use pounce_local::PounceLocal;
 pub use separate::{Point, Rows, Separator};
+pub use structure::Structure;
 pub use surrogate::{Surrogate, SurrogateOptions};
 pub use tasks::{InfeasibleSubsystem, Moved, Multipliers, Sensitivity};
 
