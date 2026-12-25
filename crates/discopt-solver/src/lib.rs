@@ -21,6 +21,7 @@ mod cases;
 mod columns;
 mod cones;
 mod direct;
+mod disjunct;
 mod eliminate;
 mod files;
 mod geometric;

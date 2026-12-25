@@ -3,7 +3,7 @@
 
 use discopt_solver::ObjectiveSense::{Maximize, Minimize};
 use discopt_solver::VarType::{Continuous, Integer};
-use discopt_solver::{Case, Expr, Model, Outcome, SolveStatus, Var};
+use discopt_solver::{Case, Constr, Expr, Model, ModelError, Outcome, SolveStatus, Var};
 
 const INF: f64 = f64::INFINITY;
 
@@ -130,8 +130,8 @@ impl Sample {
         }
     }
 
-    fn model(&self, rows: Option<&[Row]>) -> Model {
-        let mut m = Model::new();
+    fn model(&self, rows: Option<&[Row]>) -> (Model, Vec<Constr>) {
+        let (mut m, mut disjunctions) = (Model::new(), Vec::new());
         let v = [
             m.add_var(Continuous, -4.0, 4.0).unwrap(),
             m.add_var(Continuous, -3.0, 4.0).unwrap(),
@@ -148,11 +148,11 @@ impl Sample {
             None => {
                 for cases in &self.all {
                     let cases = cases.iter().map(|n| case(n, &v)).collect();
-                    m.add_disjunction(cases).unwrap();
+                    disjunctions.push(m.add_disjunction(cases).unwrap());
                 }
             }
         }
-        m
+        (m, disjunctions)
     }
 
     /// The best objective over all ways to choose; `None` if there is none.
@@ -160,7 +160,7 @@ impl Sample {
         let sign = if self.most { -1.0 } else { 1.0 };
         let mut best = INF;
         for rows in ways(&self.all) {
-            let s = self.model(Some(&rows)).solve().unwrap();
+            let s = self.model(Some(&rows)).0.solve().unwrap();
             match s.objective {
                 Some(v) => {
                     assert_eq!(s.status, SolveStatus::Optimal);
@@ -176,13 +176,14 @@ impl Sample {
 /// Solve samples by `by` and compare; at least two and not all must be infeasible.
 fn agree(
     samples: impl Iterator<Item = Sample>,
-    by: impl Fn(&mut Model) -> Outcome,
+    by: impl Fn(&mut Model, &[Constr]) -> Outcome,
     exact: bool,
 ) -> [usize; 3] {
     let (mut all, mut infeasible, mut hit) = (0, 0, 0);
     for (k, sample) in samples.enumerate() {
         let best = sample.best();
-        let s = by(&mut sample.model(None));
+        let (mut m, disjunctions) = sample.model(None);
+        let s = by(&mut m, &disjunctions);
         let sign = if sample.most { -1.0 } else { 1.0 };
         all += 1;
         match (best, s.objective) {
@@ -228,7 +229,7 @@ fn logic_oa_agrees_with_every_choice() {
     let hull = std::cell::Cell::new(false);
     let [all, infeasible, _] = agree(
         linear.chain(curved),
-        |m| {
+        |m, _| {
             hull.set(!hull.get());
             m.set_option("disjunctions", if hull.get() { "hull" } else { "big_m" })
                 .unwrap();
@@ -283,10 +284,12 @@ fn logic_oa_at_the_edges() {
 fn a_case_search_finds_points_and_claims_nothing_more() {
     let mut hits = 0;
     for together in [false, true] {
-        let samples =
-            (0..8).map(|k| Sample::new(300 + k, 2, k as usize % 2, 4 * (k as usize % 2)));
-        let [all, infeasible, hit] =
-            agree(samples, |m| m.solve_case_search(together).unwrap(), false);
+        let samples = (0..8).map(|k| Sample::new(300 + k, 2, k as usize % 2, 4 * (k as usize % 2)));
+        let [all, infeasible, hit] = agree(
+            samples,
+            |m, _| m.solve_case_search(together).unwrap(),
+            false,
+        );
         assert!(all == 8 && infeasible < 6, "{infeasible}");
         hits += hit;
     }
@@ -315,4 +318,55 @@ fn a_case_search_walks_along_the_cases() {
     let both = m.solve_case_search(true).unwrap();
     assert_eq!((both.value(size), both.objective), (Ok(29.0), Some(-58.0)));
     assert_eq!((both.status, both.bound), (SolveStatus::Feasible, None));
+}
+
+/// One or two disjunctions, with others inside or not, with no, convex or any curves.
+fn small(seed: u64, k: u64) -> Sample {
+    let (count, depth) = (1 + k as usize % 2, k as usize / 2 % 2);
+    Sample::new(seed + k, count, depth, [0, 2, 4][k as usize % 3])
+}
+
+/// Every way to write disjunctions as rows, on models whose curves are convex and on any.
+fn written(how: &str, seed: u64) {
+    let samples = (0..9).map(|k| small(seed, k));
+    let solve = |m: &mut Model, _: &[Constr]| {
+        m.set_option("disjunctions", how).unwrap();
+        m.solve().unwrap()
+    };
+    let [_, infeasible, _] = agree(samples, solve, true);
+    assert!(infeasible < 7, "{infeasible}");
+}
+
+#[test]
+fn hull_rows_agree_with_every_choice() {
+    written("hull", 400);
+}
+
+#[test]
+fn split_rows_agree_with_every_choice() {
+    written("split", 500);
+}
+
+#[test]
+fn a_big_m_per_case_agrees_with_every_choice() {
+    written("multiple_big_m", 600);
+}
+
+#[test]
+fn combined_disjunctions_have_the_same_solutions() {
+    let combined = std::cell::Cell::new(0);
+    let samples = (0..6).map(|k| Sample::new(700 + k, 2, 0, [0, 2, 4][k as usize % 3]));
+    let solve = |m: &mut Model, all: &[Constr]| {
+        let whole = m.combine_disjunctions(all, 100).unwrap();
+        assert!(matches!(
+            m.combine_disjunctions(&[whole, whole], 100),
+            Err(ModelError::NotCombined(_))
+        ));
+        combined.set(combined.get() + 1);
+        m.set_option("disjunctions", ["big_m", "hull"][combined.get() % 2])
+            .unwrap();
+        m.solve().unwrap()
+    };
+    agree(samples, solve, true);
+    assert_eq!(combined.get(), 6);
 }

@@ -13,6 +13,7 @@
 //! `enumerate.py` does, is this one without its bounds.
 
 use crate::benders::{near, sign, Run};
+use crate::disjunct::Writing;
 use crate::logic::{Group, Logic, LogicRow, Lowered, Writer, SWEEPS, SWEEP_TOL};
 use crate::separate::CUT_TOL;
 use discopt_core::bnb::spatial_build::BuildRefusal;
@@ -25,7 +26,7 @@ use std::collections::{HashSet, VecDeque};
 pub(crate) struct Either {
     pub(crate) alternatives: Vec<Vec<LogicRow>>,
     pub(crate) groups: Vec<Group>,
-    pub(crate) hull: bool,
+    pub(crate) how: Writing,
 }
 
 /// The chosen alternative per disjunction and group; `None` where none is, or where the
@@ -66,12 +67,12 @@ impl<'a> Search<'a> {
                 Logic::Either {
                     alternatives,
                     groups,
-                    hull,
+                    how,
                     ..
                 } => eithers.push(Either {
                     alternatives,
                     groups,
-                    hull,
+                    how,
                 }),
                 other => others.push(other),
             }

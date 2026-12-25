@@ -1,5 +1,6 @@
 //! A model built in memory, edited and solved again.
 
+use crate::disjunct::Writing;
 use crate::kept::{Kept, Part, Places};
 use crate::logic::{Group, Logic, LogicRow, Lowered};
 use crate::pounce_local::{check_options, OptionFault};
@@ -88,6 +89,8 @@ pub enum ModelError {
     NoFiniteBound(String),
     /// The solver does not cover this model.
     Refused(BuildRefusal),
+    /// Why [`Model::combine_disjunctions`] does not take these.
+    NotCombined(String),
     /// The solve found no point.
     NoPoint,
 }
@@ -117,6 +120,7 @@ impl fmt::Display for ModelError {
             }
             ModelError::NoFiniteBound(what) => write!(f, "no finite bound for {what}"),
             ModelError::Refused(why) => write!(f, "refused: {why}"),
+            ModelError::NotCombined(why) => write!(f, "disjunctions not combined: {why}"),
             ModelError::NoPoint => f.write_str("the solve found no point"),
         }
     }
@@ -143,6 +147,7 @@ impl ModelError {
             ModelError::BadOption { .. } => "bad_option",
             ModelError::NoFiniteBound(_) => "no_finite_bound",
             ModelError::Refused(why) => why.kind.name(),
+            ModelError::NotCombined(_) => "not_combined",
             ModelError::NoPoint => "no_point",
         }
     }
@@ -823,8 +828,7 @@ pub struct Model {
     pub(crate) start: HashMap<usize, f64>,
     pub(crate) options: SolveOptions,
     pub(crate) seed: u64,
-    /// Whether disjunctions are written by copies of their variables.
-    hull: bool,
+    disjunctions: Writing,
     /// The working copy of the last solve.
     pub(crate) kept: Mutex<Option<Kept>>,
     /// Edits so far.
@@ -864,7 +868,7 @@ impl Model {
             start: HashMap::new(),
             options: SolveOptions::default(),
             seed: 0,
-            hull: false,
+            disjunctions: Writing::BigM,
             kept: Mutex::new(None),
             edits: 0,
         }
@@ -1215,8 +1219,14 @@ impl Model {
     /// | `max_nodes` | infinite | nodes for one solve |
     /// | `threads` | 0 | threads of the tree search of a linear model; 0 is one per CPU, at most four |
     /// | `random_seed` | 0 | any other whole number shuffles the order of variables and constraints |
-    /// | `disjunctions` | `big_m` | how the linear rows of disjunctions are written: `hull` is tighter and larger, and needs both ends of each variable |
+    /// | `disjunctions` | `big_m` | how disjunctions are written as rows, see below |
     /// | `nlp.NAME` | POUNCE's | the option `NAME` of the NLP solver, a number or a word |
+    ///
+    /// `disjunctions` is a choice between small and tight. `big_m` has one number per row;
+    /// `multiple_big_m` one per other case, from an LP each; `hull` a copy of the variables
+    /// per case, for the linear rows and, where the whole model stays convex, the convex ones;
+    /// `split` the same with a new variable for each part of a nonlinear row. The last two
+    /// need both ends of each variable in such a row, and write `big_m` without.
     ///
     /// The search for a nonlinear model runs on one thread whatever `threads` says. Set it
     /// to 1 when running many solves at once.
@@ -1257,11 +1267,8 @@ impl Model {
             return Ok(());
         }
         if name == "disjunctions" {
-            self.hull = match given.to_string().as_str() {
-                "hull" => true,
-                "big_m" => false,
-                _ => return Err(fault("it is big_m or hull")),
-            };
+            self.disjunctions = Writing::named(&given.to_string())
+                .ok_or_else(|| fault("it is big_m, multiple_big_m, hull or split"))?;
             return Ok(());
         }
         // A word is no value of the options below, and NaN is none either.
@@ -1454,7 +1461,7 @@ impl Model {
         }
     }
 
-    fn push(&mut self, c: ConstrData) -> Constr {
+    pub(crate) fn push(&mut self, c: ConstrData) -> Constr {
         self.constraints.push(Some(c));
         self.touch(Part::Constraint(self.constraints.len() - 1));
         Constr {
@@ -1538,7 +1545,7 @@ impl Model {
                 }
                 Some(ConstrData::Either(lists, groups)) => out.push(Logic::Either {
                     groups: groups.clone(),
-                    hull: self.hull,
+                    how: self.disjunctions,
                     name: format!("either-or constraint {k}"),
                     alternatives: (lists.iter())
                         .map(|rows| rows.iter().map(|(b, l, u)| row(b, *l, *u)).collect())

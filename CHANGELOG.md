@@ -52,6 +52,10 @@ The release procedure that produces these entries is documented in
     claims a bound.
   - *Disjunctions without big-M.* `solve_cases` branches on the cases, each node with the rows of the chosen ones only, so no row
     needs a bound. The option `disjunctions = hull` writes linear rows by copies of their variables, which is tighter than big-M.
+  - *The other methods for disjunctions.* `solve_logic_oa` (a MILP over the cases and a global solve per proposal),
+    `solve_case_search` (steps between neighbouring cases, a point without a bound), `combine_disjunctions` (a basic step), and
+    more ways to write the rows: `disjunctions = hull` now takes convex rows as perspectives, `multiple_big_m` has a number per
+    other case, and `split` a variable per part of a nonlinear row.
   - *Callbacks inside the tree, nested disjunctions, sensitivities.* `solve_separated` asks for violated rows while a linear model
     is searched, `add_disjunction` takes cases within cases, and `sensitivity` gives the rate of the solution by a side or a bound.
   - *A command line.* `cargo run --release -p discopt-solver --bin nl_spatial -- model.nl`.

@@ -23,6 +23,7 @@
 use crate::benders::{lowered, near, sign, Run};
 use crate::blocks;
 use crate::cases::{Choice, Refusal, Search};
+use crate::disjunct::Writing;
 use crate::logic::{implied_bounds, largest, Logic, LogicRow, Lowered, Writer, INF};
 use crate::{Model, ModelError, Outcome};
 use discopt_core::bnb::spatial_solve::{Solution, SolveOptions, SolveStatus};
@@ -391,7 +392,10 @@ impl<'a> Master<'a> {
                     .map(|rows| rows.iter().filter(bounded).cloned().collect())
                     .collect(),
                 groups: either.groups.clone(),
-                hull: either.hull,
+                how: match either.how {
+                    Writing::Hull | Writing::Split => Writing::Hull,
+                    Writing::BigM | Writing::MultipleBigM => Writing::BigM,
+                },
             })
             .collect();
         let count = logic.len();

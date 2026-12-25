@@ -8,9 +8,11 @@
 //! carries a large bound tolerates more than the condition it stands for, so every
 //! point is judged again on the condition itself ([`Lowered::settle`]).
 
+use crate::disjunct::{self, Either, Writing};
 use crate::linear::gap_closed;
 use crate::model::{add_column, push_sides, scaled, sum_of, VarData};
 use crate::solve;
+use discopt_core::bnb::convex_solve::is_convex;
 use discopt_core::bnb::elementary::Elementary;
 use discopt_core::bnb::point_check::{CheckedPoint, PointCheck};
 use discopt_core::bnb::spatial_solve::{Solution, SolveOptions, SolveStatus};
@@ -18,14 +20,13 @@ use discopt_core::expr::{
     BinOp, ExprArena, ExprId, ExprNode, MathFunc, ModelRepr, ObjectiveSense, VarType,
 };
 use discopt_core::presolve::fbbt::{fbbt_until, forward_propagate, Interval};
-use std::collections::{BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
 /// Propagation behind the bounds, as at the root of the search.
 pub(crate) const SWEEPS: usize = 20;
 pub(crate) const SWEEP_TOL: f64 = 1e-8;
 /// Outward room, relative, for the rounding in a bound that was computed.
-const ROOM: f64 = 1e-9;
+pub(crate) const ROOM: f64 = 1e-9;
 /// Time to settle the best point when the solve has used its own up: this, or a tenth of
 /// the time limit if that is less.
 const SETTLE_MIN: Duration = Duration::from_secs(1);
@@ -64,8 +65,7 @@ pub(crate) enum Logic {
         name: String,
         alternatives: Vec<Vec<LogicRow>>,
         groups: Vec<Group>,
-        /// Linear rows by a copy of their variables per alternative.
-        hull: bool,
+        how: Writing,
     },
     /// At most `most` (1 or 2) neighbours among `members` are not zero.
     Sos {
@@ -184,18 +184,47 @@ impl Lowered {
         logic: Vec<Logic>,
         deadline: Option<Instant>,
     ) -> Result<Self, String> {
-        let mut switches = Vec::new();
         if logic.is_empty() {
             return Ok(Lowered {
                 base,
                 logic,
                 full: None,
-                switches,
+                switches: Vec::new(),
             });
         }
         let bounds = implied_bounds(&base, deadline);
+        // Perspectives stay if they leave the model convex.
+        let first = Self::written(&base, &logic, &bounds, true, deadline);
+        let (full, switches) = match first {
+            Ok((full, switches, curved)) if !curved || is_convex(&full, deadline) => {
+                (full, switches)
+            }
+            _ => {
+                let (full, switches, _) = Self::written(&base, &logic, &bounds, false, deadline)?;
+                (full, switches)
+            }
+        };
+        Ok(Lowered {
+            base,
+            logic,
+            full: Some(full),
+            switches,
+        })
+    }
+
+    /// `base` with the rows of `logic`, their extra binaries, and whether there is a
+    /// perspective among them, as there may be if `perspective`.
+    #[allow(clippy::type_complexity)]
+    fn written(
+        base: &ModelRepr,
+        logic: &[Logic],
+        bounds: &[(f64, f64)],
+        perspective: bool,
+        deadline: Option<Instant>,
+    ) -> Result<(ModelRepr, Vec<Vec<Option<usize>>>, bool), String> {
+        let (mut switches, mut curved) = (Vec::new(), false);
         let mut w = Writer::new(base.clone());
-        for item in &logic {
+        for item in logic {
             match item {
                 Logic::Indicator {
                     name,
@@ -203,51 +232,34 @@ impl Lowered {
                     when,
                     row,
                 } => {
-                    write_switched(&mut w, &bounds, name, *switch, *when, row)?;
+                    write_switched(&mut w, bounds, name, *switch, *when, row)?;
                     switches.push(Vec::new());
                 }
                 Logic::Either {
                     name,
                     alternatives,
                     groups,
-                    hull,
+                    how,
                 } => {
-                    let hull = *hull && has_copies(&bounds, alternatives);
-                    let columns: Vec<usize> = (0..alternatives.len())
-                        .map(|k| w.binary(format!("{name}, alternative {k}"), 0.0))
-                        .collect();
-                    for group in groups {
-                        let one = |&k: &usize| (columns[k], 1.0);
-                        let mut all: Vec<_> = group.members.iter().map(one).collect();
-                        let always = if group.under.is_some() { 0.0 } else { 1.0 };
-                        all.extend(group.under.map(|k| (columns[k], -1.0)));
-                        // The copies of a hull add up over exactly one.
-                        let most = if hull { always } else { f64::INFINITY };
-                        w.row(&all, always, most, name);
-                    }
-                    if hull {
-                        write_hull(&mut w, &bounds, name, alternatives, groups, &columns);
-                    }
-                    for (rows, &switch) in alternatives.iter().zip(&columns) {
-                        for row in rows.iter().filter(|r| !(hull && r.rest.is_none())) {
-                            write_switched(&mut w, &bounds, name, switch, true, row)?;
-                        }
-                    }
+                    let either = Either {
+                        name,
+                        alternatives,
+                        groups,
+                        how: *how,
+                    };
+                    let (columns, more) =
+                        disjunct::write(&mut w, base, bounds, &either, perspective, deadline)?;
+                    curved |= more;
                     switches.push(columns.into_iter().map(Some).collect());
                 }
                 Logic::Sos {
                     name,
                     most,
                     members,
-                } => switches.push(write_sos(&mut w, &base, &bounds, name, *most, members)?),
+                } => switches.push(write_sos(&mut w, base, bounds, name, *most, members)?),
             }
         }
-        Ok(Lowered {
-            base,
-            logic,
-            full: Some(w.model),
-            switches,
-        })
+        Ok((w.model, switches, curved))
     }
 
     /// `full`, another way to write `base`: the first columns are `base`'s.
@@ -437,97 +449,8 @@ impl Lowered {
     }
 }
 
-/// Whether every variable of a linear row has the two ends its copies need.
-fn has_copies(bounds: &[(f64, f64)], alternatives: &[Vec<LogicRow>]) -> bool {
-    let linear = alternatives.iter().flatten().filter(|r| r.rest.is_none());
-    (linear.flat_map(|r| &r.terms))
-        .all(|&(j, _)| bounds[j].0.abs() < INF && bounds[j].1.abs() < INF)
-}
-
-/// The hull of the linear rows of a disjunction (Balas 1985): for alternative `k` with
-/// switch `y_k` and each of the variables `x`, a copy `v_k` with `l y_k <= v_k <= u y_k`,
-/// the rows on the copies with their sides times `y_k`, and `x = sum v_k`. Under an
-/// alternative the copies add up to its own copy.
-fn write_hull(
-    w: &mut Writer,
-    bounds: &[(f64, f64)],
-    name: &str,
-    alternatives: &[Vec<LogicRow>],
-    groups: &[Group],
-    columns: &[usize],
-) {
-    let linear = |k: usize| alternatives[k].iter().filter(|r| r.rest.is_none());
-    // What each alternative copies: its own variables and those of the groups under it,
-    // which come after it.
-    let mut own: Vec<BTreeSet<usize>> = (0..alternatives.len())
-        .map(|k| {
-            linear(k)
-                .flat_map(|r| r.terms.iter().map(|t| t.0))
-                .collect()
-        })
-        .collect();
-    for group in groups.iter().rev() {
-        let all: BTreeSet<usize> = group
-            .members
-            .iter()
-            .flat_map(|&k| &own[k])
-            .copied()
-            .collect();
-        for &k in group.members.iter().chain(&group.under) {
-            own[k].extend(&all);
-        }
-    }
-    // A group under an alternative has all of the variables that one copies, or it is
-    // left free.
-    let mut copy: Vec<HashMap<usize, usize>> = vec![HashMap::new(); alternatives.len()];
-    for (k, own) in own.iter().enumerate() {
-        for &j in own {
-            let (l, u) = bounds[j];
-            let label = format!("{name}, variable {j} in alternative {k}");
-            let v = w.column(&label, VarType::Continuous, l.min(0.0), u.max(0.0));
-            w.row(&[(v, 1.0), (columns[k], -l)], 0.0, f64::INFINITY, &label);
-            w.row(
-                &[(v, 1.0), (columns[k], -u)],
-                f64::NEG_INFINITY,
-                0.0,
-                &label,
-            );
-            copy[k].insert(j, v);
-        }
-        for row in linear(k) {
-            let on: Vec<_> = row.terms.iter().map(|&(j, a)| (copy[k][&j], a)).collect();
-            if row.lower == row.upper {
-                let mut on = on;
-                on.push((columns[k], -row.lower));
-                w.row(&on, 0.0, 0.0, name);
-                continue;
-            }
-            for (side, lower, upper) in [
-                (row.lower, 0.0, f64::INFINITY),
-                (row.upper, f64::NEG_INFINITY, 0.0),
-            ] {
-                if side.is_finite() {
-                    let mut on = on.clone();
-                    on.push((columns[k], -side));
-                    w.row(&on, lower, upper, name);
-                }
-            }
-        }
-    }
-    for group in groups {
-        let Some(&first) = group.members.first() else {
-            continue;
-        };
-        for &j in &own[first] {
-            let mut sum: Vec<_> = group.members.iter().map(|&k| (copy[k][&j], 1.0)).collect();
-            sum.push((group.under.map_or(j, |k| copy[k][&j]), -1.0));
-            w.row(&sum, 0.0, 0.0, name);
-        }
-    }
-}
-
 /// `row` where `switch` is `when`, with a bound of its body in the other case.
-fn write_switched(
+pub(crate) fn write_switched(
     w: &mut Writer,
     bounds: &[(f64, f64)],
     name: &str,
@@ -579,7 +502,7 @@ fn write_switched(
 
 /// Whether every operation below `id` has a value wherever its operands are in their
 /// `ranges`. What is not known to have one counts as not having it.
-fn has_values(arena: &ExprArena, id: ExprId, ranges: &[Interval]) -> bool {
+pub(crate) fn has_values(arena: &ExprArena, id: ExprId, ranges: &[Interval]) -> bool {
     let mut stack = vec![id];
     let mut seen = std::collections::HashSet::new();
     while let Some(id) = stack.pop() {

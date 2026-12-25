@@ -34,7 +34,7 @@ pub(crate) struct Split {
 }
 
 /// The terms `root` adds up, without rounding.
-fn terms(arena: &ExprArena, root: ExprId) -> Vec<Term> {
+pub(crate) fn terms(arena: &ExprArena, root: ExprId) -> Vec<Term> {
     let (mut out, mut stack) = (Vec::new(), vec![(1.0f64, root)]);
     let number = |id: ExprId| match arena.get(id) {
         ExprNode::Constant(v) => Some(*v),
