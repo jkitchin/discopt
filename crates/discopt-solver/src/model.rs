@@ -820,7 +820,7 @@ pub struct Model {
     pub(crate) constraints: Vec<Option<ConstrData>>,
     pub(crate) objective: Body,
     pub(crate) sense: ObjectiveSense,
-    start: HashMap<usize, f64>,
+    pub(crate) start: HashMap<usize, f64>,
     pub(crate) options: SolveOptions,
     pub(crate) seed: u64,
     /// Whether disjunctions are written by copies of their variables.

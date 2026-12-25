@@ -62,7 +62,7 @@ impl Model {
     /// # Ok::<(), discopt_solver::ModelError>(())
     /// ```
     pub fn solve_logic_oa(&self) -> Result<Outcome, ModelError> {
-        self.by_cases(|search| Master::new(search).run())
+        self.by_cases(|search, _| Master::new(search).run())
     }
 }
 

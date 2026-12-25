@@ -408,18 +408,25 @@ impl Model {
     /// # Ok::<(), discopt_solver::ModelError>(())
     /// ```
     pub fn solve_cases(&self) -> Result<Outcome, ModelError> {
-        self.by_cases(|search| search.run())
+        self.by_cases(|search, _| search.run())
     }
 
-    /// Give the disjunctions to `by`, and read its answer back.
+    /// Give the disjunctions to `by`, with the start if it is whole, and read its answer back.
     pub(crate) fn by_cases(
         &self,
-        by: impl FnOnce(&Search) -> Result<Solution, Refusal>,
+        by: impl FnOnce(&Search, Option<&[f64]>) -> Result<Solution, Refusal>,
     ) -> Result<Outcome, ModelError> {
         let begun = Instant::now();
         let (mut base, places) = Kept::of(self, None).split();
         let logic = self.logic(&mut base.arena, &places)?;
-        let found = by(&Search::new(&base, logic, &self.options)).map_err(|why| match why {
+        let start = (places.columns.iter())
+            .map(|slot| match self.vars[*slot] {
+                Some(_) => self.start.get(slot).copied(),
+                None => Some(0.0),
+            })
+            .collect::<Option<Vec<f64>>>();
+        let search = Search::new(&base, logic, &self.options);
+        let found = by(&search, start.as_deref()).map_err(|why| match why {
             Refusal::NoFiniteBound(what) => ModelError::NoFiniteBound(what),
             Refusal::Model(why) => ModelError::Refused(why),
         })?;

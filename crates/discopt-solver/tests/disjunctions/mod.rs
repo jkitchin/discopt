@@ -278,3 +278,41 @@ fn logic_oa_at_the_edges() {
     .unwrap();
     assert_eq!(m.solve_logic_oa().unwrap().status, SolveStatus::Unbounded);
 }
+
+#[test]
+fn a_case_search_finds_points_and_claims_nothing_more() {
+    let mut hits = 0;
+    for together in [false, true] {
+        let samples =
+            (0..8).map(|k| Sample::new(300 + k, 2, k as usize % 2, 4 * (k as usize % 2)));
+        let [all, infeasible, hit] =
+            agree(samples, |m| m.solve_case_search(together).unwrap(), false);
+        assert!(all == 8 && infeasible < 6, "{infeasible}");
+        hits += hit;
+    }
+    assert!(hits >= 7, "{hits}");
+}
+
+/// Sizes in order: the search walks to the best one, from the start it is given.
+#[test]
+fn a_case_search_walks_along_the_cases() {
+    let mut m = Model::new();
+    let size = m.add_var(Continuous, 0.0, 30.0).unwrap();
+    let place = m.add_var(Continuous, 0.0, 30.0).unwrap();
+    for v in [size, place] {
+        let at = |k: i32| Case::new().row(k as f64, v, k as f64);
+        m.add_disjunction((0..30).map(at).collect()).unwrap();
+    }
+    // One long valley along `size = place`: a single step up is worse, both are better.
+    m.set_objective(Minimize, 9.0 * (size - place).pow(2.0) - size - place)
+        .unwrap();
+    m.set_start(&[(size, 3.0), (place, 3.0)]).unwrap();
+    let single = m.solve_case_search(false).unwrap();
+    assert_eq!(
+        (single.value(size), single.objective),
+        (Ok(3.0), Some(-6.0))
+    );
+    let both = m.solve_case_search(true).unwrap();
+    assert_eq!((both.value(size), both.objective), (Ok(29.0), Some(-58.0)));
+    assert_eq!((both.status, both.bound), (SolveStatus::Feasible, None));
+}

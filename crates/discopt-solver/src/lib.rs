@@ -16,6 +16,7 @@
 mod benders;
 mod blocks;
 mod boolean;
+mod case_search;
 mod cases;
 mod columns;
 mod cones;
