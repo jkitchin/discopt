@@ -549,12 +549,15 @@ def rerun_on_feral(request, *, devex: bool = False) -> bool:
     return rerun_with_env(request, {**LU_FERAL, **(LP_DEVEX if devex else {})})
 
 
-def rerun_with_lp_rescue_off(request, *, lu_feral: bool = False, devex: bool = False) -> bool:
+def rerun_with_lp_rescue_off(
+    request, *, lu_feral: bool = False, devex: bool = False, no_presolve: bool = False
+) -> bool:
     """Run this test in a subprocess with the engine's own LP rescues off:
     ``DISCOPT_LP_LOGICAL_DUAL_RESCUE=0``, ``DISCOPT_LP_PRIMAL_DUAL_CLEANUP=0`` and
     ``DISCOPT_KERNEL_NODE_LP_DUAL_ROUTES=0``
     (and, with ``lu_feral``, on the feral factorization; see ``rerun_on_feral``; with
-    ``devex``, on Devex pricing, ``LP_DEVEX``).
+    ``devex``, on Devex pricing, ``LP_DEVEX``; with ``no_presolve``, under
+    ``DISCOPT_LP_PRESOLVE=0``, for an LP that #2894's presolved start decides).
 
     #2212 made the LP engine decide, by itself, node LPs that two caller-side retries
     (the spatial kernel's #1995 pre-propagation re-solve and #2202 slack retry) were
@@ -567,4 +570,6 @@ def rerun_with_lp_rescue_off(request, *, lu_feral: bool = False, devex: bool = F
     False inside the delegated run.
     """
     env = {**LP_RESCUE_OFF, **(LU_FERAL if lu_feral else {}), **(LP_DEVEX if devex else {})}
+    if no_presolve:
+        env["DISCOPT_LP_PRESOLVE"] = "0"
     return rerun_with_env(request, env)

@@ -112,7 +112,9 @@ def test_hda_root_bound_is_not_the_loose_safe_bound(monkeypatch, request):
     # too: under DSE with exact starts (the default since 2026-12-02) on feral with the
     # rescues off, the unfiltered LP does not fail -- it certifies -7062.951, and the
     # filtered one -7062.847 -- so the filter has nothing to tighten there either.
-    if rerun_with_lp_rescue_off(request, lu_feral=True, devex=True):
+    # And without LP presolve: since #2894 its start decides the unfiltered LP too, see
+    # ``test_presolved_start_decides_the_unfiltered_undistributed_root``.
+    if rerun_with_lp_rescue_off(request, lu_feral=True, devex=True, no_presolve=True):
         return
     # The filter's subject is a loose LP, and distributed products (default ON since
     # #2896) remove it here: both arms certify -7062.85, see
@@ -149,6 +151,22 @@ def test_hda_root_bound_is_not_the_loose_safe_bound(monkeypatch, request):
         f"{without.lower_bound!r} -> {with_filter.lower_bound!r} "
         f"(needs > {required!r}, i.e. a {_MIN_FILTER_GAIN:g}x tightening)"
     )
+
+
+# slow + correctness: one hda relaxation build in a subprocess; checks hda's optimum.
+@pytest.mark.slow
+@pytest.mark.correctness
+def test_presolved_start_decides_the_unfiltered_undistributed_root(monkeypatch, request):
+    """#2894: the LP the row filter used to be needed for (about -2.2e8 unfiltered) is
+    decided from a presolved basis that was discarded for a small feasibility miss."""
+    if rerun_with_lp_rescue_off(request, lu_feral=True, devex=True):
+        return
+    monkeypatch.setenv("DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS", "0")
+    monkeypatch.setenv("DISCOPT_RELAX_ROW_FILTER", "0")
+    res = _root_bound(separate=False)
+    assert res.status == "optimal" and res.lower_bound is not None
+    assert res.lower_bound <= _HDA_OPT, "the certified bound must stay sound"
+    assert res.lower_bound > -7062.847 * 1.01, res.lower_bound
 
 
 # slow + correctness: one hda relaxation build in a subprocess; checks hda's optimum.
