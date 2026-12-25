@@ -31328,3 +31328,13 @@ its bounds hold to 1e-9 in scaled units, which unscaled was a violation of 1.47e
 `carton7` and `cecil_13` do not move.
 
 **`cecil_13`'s remaining 0.07%** was accepted by the owner (2026-12-25).
+
+**Panel**, 223 models at 30 s, `main` (8184529) -> this branch: certified 94 -> 93, no bound past a reference (627 checks), wall on the 92 both certify 678 -> 664 s, open bounds 34 tighter, 54 the
+same, 29 looser. The certificates that moved, repeated on 766e51f:
+
+- `watertreatnd_conc` is not slower. It certified 4 of 5 on `main` and 2 of 5 here at 30 s, but both take the same 145,833 pivots in the final tree and neither new fallback fires; over 10 pairs at 60 s
+  the wall is 30.8 s on `main` and 30.6 s here (paired difference -0.2 s, standard error 0.3). The limit sits on its solve time.
+- `crudeoil_lee1_07` is slower, and the basis completion does it: 38.1 s on `main`, 41.5 s here (difference 3.5 s, standard error 1.3, 9 pairs), 37.8 s with the completion off. At 30 s it certified 6 of 6 on
+  `main`, 6 of 11 here, 5 of 5 with the completion off. The completions are 11 LPs and about 0.5 s; the rest is a longer tree (218 nodes against 169), so there is no cost in the completion to remove.
+- The completion on the 12 models it was repeated on (5 each, 30 s, off -> on): 16 -> 17 certificates. `crudeoil_lee2_05` 2 -> 4, `sfacloc2_2_80` 4 -> 5, `crudeoil_lee1_07` 5 -> 3; mean bound tighter on
+  `cecil_13` (-116,653 -> -116,398), `waterno2_03`, `waterno2_04` and `watersym1`.
