@@ -301,6 +301,22 @@ def test_route_with_separable_rows_and_a_maximised_objective(monkeypatch):
     assert (r.solver_stats or {})["oa/separable_links"] == 2.0
 
 
+def test_squares_of_fixed_columns_are_constants():
+    from discopt.modeling.core import BinaryOp, Constant
+
+    m = Model("fixed")
+    x = m.continuous("x", shape=(2,), lb=-1.0, ub=3.0)
+    gone = BinaryOp("**", Constant(3.0), Constant(2.0))
+    m.minimize(x[0] ** 2 + 2 * gone + x[1] ** 2)
+    lb, ub = _box(m)
+    block = separable_epigraph_for(m, [], lb, ub)
+    assert block is not None and block.has_objective and block.n_cols == 2
+    (link,) = block.links
+    # ``t0 + t1 + 18 <= eta``, up to the row's roundoff slack.
+    assert link.rhs == pytest.approx(-18.0, abs=1e-9)
+
+
+@pytest.mark.smoke
 def test_a_single_term_row_is_folded_into_its_tangents():
     """``16/x0 <= x1``: grid rows over the model's own columns, no link row."""
     m = Model("hyperbola")

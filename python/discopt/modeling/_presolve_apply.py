@@ -51,8 +51,8 @@ twice, and interval arithmetic widens every enclosure through it (on ``st_e32`` 
 ``substitute.rs`` now eliminates by an affine map only columns that occur in linear
 positions alone. See performance-plan §154.
 
-Default OFF (``DISCOPT_PRESOLVE_APPLY=1`` opts in): its panel failed CLAUDE.md §5
-bar 1 on one instance; see :func:`apply_enabled` and the flag-retirement audit row.
+By default (``auto``) it runs on large convex models that lose much of themselves; ``=1`` widens
+it to every model that loses 10 % and ``=0`` turns it off. See :func:`apply_mode`.
 """
 
 from __future__ import annotations
@@ -86,19 +86,44 @@ _BUILD_SHARE = 0.25
 _MIN_REDUCTION = 0.10
 
 
-def apply_enabled() -> bool:
-    """The route is default OFF; ``DISCOPT_PRESOLVE_APPLY=1`` opts in.
+#: ``auto``: the reduction runs on models at least this large that lose at least this
+#: share of their columns. Selected by set-up cost, which grows with the columns the
+#: Python passes walk: ``watercontamination0202`` (106,711 columns, 1,021 left) spent
+#: 100 s before its first node.
+_AUTO_MIN_COLUMNS = 1000
+_AUTO_MIN_REDUCTION = 0.38
+#: Share of the remaining time limit ``auto``'s convexity check may take.
+_CONVEX_CHECK_SHARE = 0.05
 
-    The CLAUDE.md §5 panel (performance-plan §154.4): 264 MINLPLib instances
-    with >= 10% of columns removable, 3 reps, 0 wrong and 0 lifted points
-    rejected; certified +3 net, wall -6% on the certified set, incumbents -4 net.
-    Bar 1 is not met: one instance (ann_fermentation_exp) certifies OFF and not
-    ON in every rep, so the owner shipped it default OFF (2026-12-13). What would
-    change that: a structural cause for that loss (the root bound is identical in
-    both arms and the branching-set hypothesis is falsified, §154.4), declined on
-    or fixed, and a panel re-run that meets bar 1.
+
+def apply_mode() -> str:
+    """``DISCOPT_PRESOLVE_APPLY``: ``auto`` (default), ``1`` or ``0``.
+
+    ``1`` reduces every model that loses at least 10 % of its columns. ``0`` turns the
+    route off. ``auto`` (#2895) reduces only large models that lose much of themselves
+    (:data:`_AUTO_MIN_COLUMNS`, :data:`_AUTO_MIN_REDUCTION`) and whose reduced model is
+    proven convex. There the relaxation is the same with and without the columns. On a
+    nonconvex model the primal heuristics see another problem: gastrans135, 40 s,
+    certifies 6 of 6 without the reduction and 3 of 6 with it.
+
+    ``1`` was shipped default OFF by the owner (2026-12-13): on 264 MINLPLib instances it
+    was +3 certified but lost ann_fermentation_exp in every rep (performance-plan
+    §154.4; cause found and removed in §155). ``auto`` has its own panel, §229: every
+    model of its class among 1,024 MINLPLib instances. What would make ``1`` the default:
+    the §154.4 panel re-run without a lost certificate.
     """
-    return os.environ.get(FLAG, "0").strip().lower() in ("1", "true", "on", "yes")
+    raw = os.environ.get(FLAG, "auto").strip().lower()
+    if raw in ("auto", ""):
+        return "auto"
+    return "1" if raw in ("1", "true", "on", "yes") else "0"
+
+
+def apply_enabled(model: "Model") -> bool:
+    """Whether to try the route on ``model``: cheap, before anything is built."""
+    mode = apply_mode()
+    if mode == "auto":
+        return sum(int(v.size) for v in model._variables) >= _AUTO_MIN_COLUMNS
+    return mode == "1"
 
 
 def _decline_reason(model: "Model") -> Optional[str]:
@@ -159,6 +184,19 @@ def _role2_build_budget(share: float, left: float, deterministic: bool) -> float
     return left if deterministic else share
 
 
+def _proven_convex(reduced: "Model", budget: float) -> bool:
+    """The classifier's verdict on the reduced model; an unfinished walk is a no."""
+    from discopt._relax.convexity import classify_model
+    from discopt._relax.convexity.rules import ConvexityBudgetExceeded
+
+    deadline = time.perf_counter() + budget if np.isfinite(budget) else None
+    try:
+        convex, _rows = classify_model(reduced, use_certificate=True, deadline=deadline)
+    except ConvexityBudgetExceeded:
+        return False
+    return bool(convex)
+
+
 def try_solve(
     model: "Model", solve_args: dict[str, Any], deadline: float
 ) -> "Optional[SolveResult]":
@@ -201,14 +239,15 @@ def try_solve(
         logger.info("%s: nothing to substitute in %r", FLAG, model.name)
         return None
     n_cols = int(sum(int(v.size) for v in model._variables))
-    if chain.variables_eliminated < _MIN_REDUCTION * n_cols:
+    least = _AUTO_MIN_REDUCTION if apply_mode() == "auto" else _MIN_REDUCTION
+    if chain.variables_eliminated < least * n_cols:
         logger.info(
             "%s: not reducing %r (%d of %d columns, below %.0f%%)",
             FLAG,
             model.name,
             chain.variables_eliminated,
             n_cols,
-            100 * _MIN_REDUCTION,
+            100 * least,
         )
         return None
     # Names come from the model, already validated there; a GDP lowering's
@@ -216,6 +255,11 @@ def try_solve(
     reduced = model_from_repr(reduced_repr, model.name, allow_generated_names=True)
     reduced._presolve_reduced = True  # type: ignore[attr-defined]
     rows_before, rows_after = int(pristine.n_constraints), int(reduced_repr.n_constraints)
+    if apply_mode() == "auto" and not _proven_convex(
+        reduced, _role2_build_budget(_CONVEX_CHECK_SHARE * left, left, _deterministic(solve_args))
+    ):
+        logger.info("%s: not reducing %r (not proven convex)", FLAG, model.name)
+        return None
     # Neither repr is read again: release them before the solve, whose peak memory
     # they would otherwise add to (acopf_caseactivsg25k_qcqp was killed at 4.5 GB).
     del pristine, reduced_repr

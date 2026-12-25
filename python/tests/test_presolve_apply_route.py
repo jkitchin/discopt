@@ -4,8 +4,8 @@ The route (``discopt/modeling/_presolve_apply.py``) builds the model's Rust repr
 runs the linear substitution to a fixed point, solves the reduced model and maps
 the point back through the postsolve chain. These tests pin:
 
-* the flag is default OFF (``=1`` opts in) and the route records itself in
-  ``algorithm_route``;
+* by default only large convex models are reduced (``=1`` widens that, ``=0`` is off)
+  and the route records itself in ``algorithm_route``;
 * the lifted point holds every ORIGINAL row and its objective equals the reduced
   one (min and max sense, scalar and vector variables);
 * a column that sits inside a nonlinear term is not eliminated by an affine map
@@ -57,16 +57,49 @@ def _chain(sense="min"):
     return m
 
 
-def test_flag_is_default_off_and_opts_in(monkeypatch):
+def test_small_models_are_reduced_on_request_only(monkeypatch):
     monkeypatch.delenv(PA.FLAG, raising=False)
-    assert not PA.apply_enabled()
+    assert PA.apply_mode() == "auto" and not PA.apply_enabled(_chain())
     r = _chain().solve(time_limit=30)
     assert not str(r.algorithm_route or "").startswith(PREFIX)
     monkeypatch.setenv(PA.FLAG, "1")
-    assert PA.apply_enabled()
+    assert PA.apply_enabled(_chain())
     assert str(_chain().solve(time_limit=30).algorithm_route).startswith(PREFIX)
     monkeypatch.setenv(PA.FLAG, "0")
-    assert not PA.apply_enabled()
+    assert not PA.apply_enabled(_chain())
+
+
+def _network(convex: bool):
+    """Two short chains of defined columns, one per term of a convex or nonconvex sum."""
+    m = dm.Model("network")
+    n = 6
+    x = [[m.continuous(f"x{k}_{i}", lb=-5.0, ub=5.0) for i in range(n)] for k in range(2)]
+    y = m.binary("y", shape=(2,))
+    for k in range(2):
+        for i in range(n - 1):
+            m.subject_to(x[k][i + 1] == 0.9 * x[k][i] + 0.1)
+        m.subject_to(x[k][0] <= 4.0 * y[k] - 1.0)
+    m.subject_to(x[0][n - 1] + x[1][n - 1] >= 0.4)
+    sign = 1.0 if convex else -1.0
+    m.minimize((x[0][0] - 1.7) ** 2 + sign * (x[1][0] + 0.5) ** 2 + 0.8 * y[0] + y[1])
+    return m
+
+
+@pytest.mark.parametrize("convex", [True, False])
+def test_auto_reduces_a_large_model_only_when_it_is_convex(monkeypatch, caplog, convex):
+    monkeypatch.setenv(PA.FLAG, "0")
+    off = _network(convex).solve(time_limit=60)
+    monkeypatch.delenv(PA.FLAG)
+    monkeypatch.setattr(PA, "_AUTO_MIN_COLUMNS", 10)
+    m = _network(convex)
+    with caplog.at_level("INFO", logger=PA.__name__):
+        on = m.solve(time_limit=60)
+    assert str(on.algorithm_route).startswith(PREFIX) is convex
+    assert ("not proven convex" in caplog.text) is not convex
+    assert off.status == on.status == "optimal"
+    assert on.objective == pytest.approx(off.objective, abs=1e-4)
+    assert on.bound <= off.objective + 1e-6
+    assert verify_point(m, _flat(m, on.x), with_objective=True).ok
 
 
 @pytest.mark.parametrize("sense", ["min", "max"])

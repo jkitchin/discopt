@@ -106,6 +106,19 @@ def _scalar(e: Expression) -> Optional[float]:
     return None
 
 
+def _power_of_constants(e: Expression) -> Optional[float]:
+    """``3 ** 2``: what is left of a square whose variable presolve fixed."""
+    if not (isinstance(e, BinaryOp) and e.op == "**"):
+        return None
+    base, p = _scalar(e.left), _scalar(e.right)
+    if base is None or p is None or (base <= 0.0 and p != round(p)) or (base == 0.0 and p < 0.0):
+        return None
+    try:
+        return float(base**p)
+    except OverflowError:
+        return None
+
+
 def _flatten(expr: Expression) -> list[tuple[float, Expression]]:
     """``expr`` as ``[(coefficient, term)]`` over its scalar sums and constant factors."""
     out: list[tuple[float, Expression]] = []
@@ -215,6 +228,10 @@ class _Reader:
         const = 0.0
         terms: list[tuple[float, _Term]] = []
         for c, e in _flatten(expr):
+            fixed = _power_of_constants(e)
+            if fixed is not None:
+                const += sign * c * fixed
+                continue
             got = None
             if not isinstance(e, FunctionCall):
                 got = self.affine(e)
@@ -464,8 +481,8 @@ class SeparableEpigraph:
             low = np.where(link.vals > 0.0, lb[link.cols], ub[link.cols])
             room = link.rhs - float(link.vals @ np.where(on, link.vals > 0.0, low))
             floor = link.weights * least[t]
-            cap = (room - (floor.sum() - floor)) / link.weights
             with np.errstate(invalid="ignore"):
+                cap = (room - (floor.sum() - floor)) / link.weights
                 keep[:, t] |= f[:, t] <= cap
             switched[t] = True
         done = 0
