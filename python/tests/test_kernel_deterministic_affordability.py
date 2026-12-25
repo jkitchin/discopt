@@ -1,11 +1,11 @@
 """``solve(deterministic=True)`` reaches the native kernel's one wall-clock decision.
 
 The kernel's reliability pass (``SpatialTreeConfig::pseudocost_reliability``) ran only
-when ~512 more nodes fit in the time left, measured on the wall clock. That made the
-branching order, and so a node-capped bound, a function of machine speed even under
-``deterministic=True``: tspn10 at ``max_nodes=300`` returned three different bounds in
-three identical runs, on unmodified main as well, and three identical ones once the
-test always passed. ``deterministic`` now reaches the kernel and makes the pass
+when ~128 more nodes (512 until #2911) fit in the time left, measured on the wall clock.
+That made the branching order, and so a node-capped bound, a function of machine speed
+even under ``deterministic=True``: tspn10 at ``max_nodes=300`` returned three different
+bounds in three identical runs, on unmodified main as well, and three identical ones once
+the test always passed. ``deterministic`` now reaches the kernel and makes the pass
 unconditional; the solve's ``time_limit`` still stops the search.
 """
 
@@ -75,10 +75,10 @@ def test_reliability_pass_does_not_read_the_clock_under_deterministic(monkeypatc
     t0 = time.perf_counter()
     ref = _rust.solve_spatial_tree_py(**spec, max_nodes=n_nodes)  # no deadline
     t_ref = time.perf_counter() - t0
-    # A limit 30x the whole reference search: it never binds, but at node i the
-    # affordability test asks for 512 * (elapsed / i) <= time left, which fails for
-    # every i < ~17 -- so the wall-clock test skips the pass on all 5 nodes.
-    limit = 30.0 * t_ref
+    # A limit 8x the whole reference search: it never binds, but at node i the
+    # affordability test asks for 128 * (elapsed / i) <= time left, which fails at an
+    # even pace for every i < ~16 -- so the wall-clock test skips the pass on all 5 nodes.
+    limit = 8.0 * t_ref
     clocked = _rust.solve_spatial_tree_py(
         **spec, max_nodes=n_nodes, time_limit_s=limit, deterministic=False
     )

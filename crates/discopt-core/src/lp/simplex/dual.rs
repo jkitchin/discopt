@@ -2967,8 +2967,9 @@ pub(super) fn solve_lp_warm_or_none(
 
 /// Solve an LP by the dual simplex alone, in four stages (#2858): warm from `start`;
 /// presolved from the slack basis; warm again at the looser [`DUAL_ROUTES_RETRY_TOL`];
-/// the full LP from the slack basis. `None` when none of them decides it; the caller
-/// then runs its own route, the cold two-phase primal among it.
+/// the full LP from the slack basis, finished unscaled when its point misses the audit
+/// ([`cleanup_unscaled`]). `None` when none of them decides it; the caller then runs its own
+/// route, the cold two-phase primal among it.
 ///
 /// [`solve_lp_warm_csc`] answers a warm breakdown with the cold primal inside the scaled
 /// solve, and once more on the unscaled matrix. On the MINLPLib crudeoil_pooling node LPs
@@ -3012,18 +3013,7 @@ pub(crate) fn solve_lp_dual_routes_csc(
     let mut cold = opts.clone();
     milp_lp_members(&mut cold);
     cold.max_iter = cold.max_iter.min(2 * m + 200);
-    // The children start from this basis, so it must be complete.
-    // `Infeasible` needs no check here: each stage returns it only with a ray in `dual`
-    // certified on the given LP, and the kernel tests that ray again before it fathoms.
-    let usable = |s: &LpSolve| match s.status {
-        LpStatus::Optimal => {
-            s.basis.basic_vars.len() == m
-                && s.dual.len() == m
-                && super::primal::point_passes_original_audit(&s.x, sp, m, n, b, l, u)
-        }
-        LpStatus::Infeasible => true,
-        _ => false,
-    };
+    let usable = |s: &LpSolve| decided_on_original(s, sp, m, n, l, u, b);
     if super::lp_presolve::lp_presolve_enabled() {
         let sol = super::lp_presolve::solve_equality_presolved(sp, m, n, c, l, u, b, &cold, &cold)
             .map(|solved| solved.0)
@@ -3039,12 +3029,148 @@ pub(crate) fn solve_lp_dual_routes_csc(
             return sol;
         }
     }
-    super::scaled_problem::cold_dual_csc(sp, m, n, c, l, u, b, &cold).filter(usable)
+    let (sol, accepted) =
+        super::scaled_problem::cold_dual_csc_unchecked(sp, m, n, c, l, u, b, &cold);
+    if accepted && usable(&sol) {
+        return Some(sol);
+    }
+    cleanup_unscaled(&sol, sp, m, n, c, l, u, b, opts)
+}
+
+/// Whether a stage of [`solve_lp_dual_routes_csc`] decided the given LP. The children start
+/// from an optimum's basis, so it must be complete. `Infeasible` needs no check here: each
+/// stage returns it only with a ray in `dual` certified on the given LP, and the kernel tests
+/// that ray again before it fathoms.
+fn decided_on_original(
+    s: &LpSolve,
+    sp: &SparseCols,
+    m: usize,
+    n: usize,
+    l: &[f64],
+    u: &[f64],
+    b: &[f64],
+) -> bool {
+    match s.status {
+        LpStatus::Optimal => {
+            s.basis.basic_vars.len() == m
+                && s.dual.len() == m
+                && super::primal::point_passes_original_audit(&s.x, sp, m, n, b, l, u)
+        }
+        LpStatus::Infeasible => true,
+        _ => false,
+    }
+}
+
+/// `DISCOPT_KERNEL_NODE_LP_UNSCALED_CLEANUP`: [`cleanup_unscaled`].
+fn node_lp_unscaled_cleanup_enabled() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(
+        || match std::env::var("DISCOPT_KERNEL_NODE_LP_UNSCALED_CLEANUP") {
+            Err(_) => true,
+            Ok(v) => match v.trim() {
+                "" | "1" => true,
+                "0" => false,
+                other => panic!(
+                    "DISCOPT_KERNEL_NODE_LP_UNSCALED_CLEANUP={other:?} is not recognized (0|1)"
+                ),
+            },
+        },
+    )
+}
+
+/// Finish `sol`, an optimum of the SCALED LP whose point misses the audit on the original
+/// data, with the pivots the original LP still needs from its basis (HiGHS's rule: solve
+/// scaled, clean up unscaled). `None` when it is no such optimum or the result fails too.
+///
+/// The solve holds its bounds to `tol` in scaled units, and unscaling multiplies that by the
+/// column's factor: on MINLPLib waterno2_03 a 1e-9 tolerance came back as a 1.47e-6 bound
+/// violation, past the audit's 1e-6. Every dual stage then ended like that or broke down, and the
+/// cold primal took 2 to 7 s for an LP this finishes in 12 to 65 pivots.
+#[allow(clippy::too_many_arguments)]
+fn cleanup_unscaled(
+    sol: &LpSolve,
+    sp: &SparseCols,
+    m: usize,
+    n: usize,
+    c: &[f64],
+    l: &[f64],
+    u: &[f64],
+    b: &[f64],
+    opts: &SimplexOptions,
+) -> Option<LpSolve> {
+    if !node_lp_unscaled_cleanup_enabled()
+        || sol.status != LpStatus::Optimal
+        || sol.basis.basic_vars.len() != m
+        || sol.basis.col_status.len() != n
+    {
+        return None;
+    }
+    crate::profile::incr(crate::profile::Ctr::UnscaledCleanups);
+    let mut o = opts.clone();
+    o.max_iter = o.max_iter.min(m / 2 + 200);
+    let clean = solve_lp_warm_or_none(sp, m, n, c, l, u, b, &sol.basis, &o)?;
+    let ok = decided_on_original(&clean, sp, m, n, l, u, b);
+    if ok {
+        crate::profile::incr(crate::profile::Ctr::UnscaledCleanupsDecided);
+    }
+    ok.then_some(clean)
 }
 
 /// The simplex tolerance of the warm retry in [`solve_lp_dual_routes_csc`]. It is HiGHS's
 /// default; as the node LPs' first tolerance it was measured worse in the tree (#2858).
 const DUAL_ROUTES_RETRY_TOL: f64 = 1e-7;
+
+/// `DISCOPT_KERNEL_NODE_LP_BASIS_COMPLETION` (#2911): [`warm_or_completed`]'s second start.
+fn node_lp_basis_completion_enabled() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(
+        || match std::env::var("DISCOPT_KERNEL_NODE_LP_BASIS_COMPLETION") {
+            Err(_) => true,
+            Ok(v) => match v.trim() {
+                "" | "1" => true,
+                "0" => false,
+                other => panic!(
+                    "DISCOPT_KERNEL_NODE_LP_BASIS_COMPLETION={other:?} is not recognized (0|1)"
+                ),
+            },
+        },
+    )
+}
+
+/// [`solve_lp_warm_or_none`], and when `start` serves none of its routes because it is
+/// singular, once more from its completion ([`super::persistent::completed_start`]).
+///
+/// A child's envelope rows have other coefficients than its parent's, so the parent's basis
+/// can be singular there although all but a few of its columns still fit. Refusing it cost a
+/// cold solve (#2911: MINLPLib cecil_13, 21% of the node LPs with the root c-MIR cuts and 8%
+/// without, about 1,000 pivots each against 30 for a warm one).
+#[allow(clippy::too_many_arguments)]
+fn warm_or_completed(
+    sp: &SparseCols,
+    m: usize,
+    n: usize,
+    c: &[f64],
+    l: &[f64],
+    u: &[f64],
+    b: &[f64],
+    start: &Basis,
+    opts: &SimplexOptions,
+) -> Option<LpSolve> {
+    let sol = solve_lp_warm_or_none(sp, m, n, c, l, u, b, start, opts);
+    let past = || {
+        opts.deadline
+            .is_some_and(|d| std::time::Instant::now() >= d)
+    };
+    if sol.is_some() || !node_lp_basis_completion_enabled() || past() {
+        return sol;
+    }
+    let done = super::persistent::completed_start(sp, m, n, l, u, start)
+        .filter(|d| d.col_status != start.col_status)?;
+    // The logicals that entered can price dual infeasible, which phase 1 repairs.
+    let mut o = opts.clone();
+    o.dual_phase1 = true;
+    solve_lp_warm_or_none(sp, m, n, c, l, u, b, &done, &o)
+}
 
 /// The scaled warm solve of [`solve_lp_dual_routes_csc`], back in the original space;
 /// `None` when it decides nothing or its point fails the audit there.
@@ -3066,7 +3192,7 @@ fn warm_dual_audited(
             scaling.scale_cols(&mut sp_s);
             let (c_s, b_s) = (scaling.scale_c(c), scaling.scale_b(b));
             let (l_s, u_s) = (scaling.scale_lower(l), scaling.scale_upper(u));
-            let mut sol = solve_lp_warm_or_none(&sp_s, m, n, &c_s, &l_s, &u_s, &b_s, basis, opts)?;
+            let mut sol = warm_or_completed(&sp_s, m, n, &c_s, &l_s, &u_s, &b_s, basis, opts)?;
             scaling.unscale_x(&mut sol.x);
             scaling.unscale_dual(&mut sol.dual);
             scaling.unscale_ray(&mut sol.ray);
@@ -3075,7 +3201,7 @@ fn warm_dual_audited(
             }
             sol
         }
-        None => solve_lp_warm_or_none(sp, m, n, c, l, u, b, basis, opts)?,
+        None => warm_or_completed(sp, m, n, c, l, u, b, basis, opts)?,
     };
     retry_decided(&sol).then_some(sol)
 }
@@ -6099,6 +6225,145 @@ mod tests {
             &opts,
         );
         assert_eq!(sol.status, LpStatus::Infeasible);
+    }
+
+    /// #2911: a start whose basis is singular in this LP (a child whose envelope rows have
+    /// other coefficients than its parent's) is completed with a logical and stays warm; it
+    /// went to a cold solve. The columns are those of 12 rows `x_i + t x_{i+1} + s_i = b_i`,
+    /// with `x_1` made a copy of `x_0`.
+    #[test]
+    fn dual_routes_complete_a_singular_start_2911() {
+        use crate::profile::{counter, reset, set_enabled, Ctr};
+        let _guard = crate::profile::test_guard();
+        let m = 12usize;
+        let n = 2 * m;
+        let mut a = vec![0.0; m * n];
+        for i in 0..m {
+            a[i * n + i] = 1.0;
+            a[i * n + (i + 1) % m] = 0.25;
+            a[i * n + m + i] = 1.0;
+        }
+        for i in 0..m {
+            a[i * n + 1] = a[i * n];
+        }
+        let sp = SparseCols::from_dense(&a, m, n);
+        let c: Vec<f64> = (0..n)
+            .map(|j| if j < m { -1.0 - 0.1 * j as f64 } else { 0.0 })
+            .collect();
+        let l = vec![0.0; n];
+        let u: Vec<f64> = (0..n).map(|j| if j < m { 4.0 } else { 50.0 }).collect();
+        let b: Vec<f64> = (0..m).map(|i| 2.0 + (i % 3) as f64).collect();
+        let start = Basis {
+            col_status: (0..n)
+                .map(|j| if j < m { BASIC } else { AT_LOWER })
+                .collect(),
+            basic_vars: (0..m).collect(),
+            dse: None,
+        };
+        let opts = SimplexOptions::default();
+        reset();
+        set_enabled(true);
+        let got = solve_lp_dual_routes_csc(&sp, m, n, &c, &l, &u, &b, Some(&start), &opts);
+        let (completed, cold) = (
+            counter(Ctr::WarmBasisCompletions),
+            counter(Ctr::ColdDualAttempts),
+        );
+        let rejected = counter(Ctr::DualPrepRejectSingular);
+        set_enabled(false);
+        let got = got.expect("the routes decide this LP");
+        let lp = LpView {
+            a: &a,
+            m,
+            n,
+            c: &c,
+            l: &l,
+            u: &u,
+        };
+        let want = super::super::primal::solve_lp(&lp, &b, &opts);
+        assert_eq!(got.status, LpStatus::Optimal);
+        assert!(
+            (got.obj - want.obj).abs() <= 1e-7,
+            "{} {}",
+            got.obj,
+            want.obj
+        );
+        assert_eq!(got.basis.basic_vars.len(), m);
+        assert_eq!(rejected, 1, "the start basis must be singular");
+        assert_eq!((completed, cold), (1, 0), "completions, cold solves");
+    }
+
+    /// The cold stage's scaled optimum can miss the audit on the original data by the scaling
+    /// alone; the routes finish it there instead of leaving the LP to the cold primal. The LP is
+    /// a node LP of MINLPLib waterno2_03 (1,204 rows, 4.8 s in the cold primal) reduced row by
+    /// row to the three that keep the failure.
+    #[test]
+    fn dual_routes_finish_a_scaled_optimum_on_the_original_lp() {
+        use crate::profile::{counter, reset, set_enabled, Ctr};
+        let _guard = crate::profile::test_guard();
+        let (m, n) = (3usize, 9usize);
+        let (p, q, r) = (25.39911174, 58.31011875, 69.39622571);
+        let sp = SparseCols::from_csc(
+            vec![0, 1, 3, 5, 7, 10, 11, 12, 13, 14],
+            vec![2, 0, 1, 0, 1, 0, 1, 0, 1, 2, 2, 0, 1, 2],
+            vec![
+                -0.7224999999999999,
+                1.0,
+                -1.0,
+                -p,
+                p,
+                q,
+                -q,
+                -r,
+                r,
+                -1.100000001e-8,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+            ],
+        );
+        let c = vec![0.0; n];
+        let mut l = vec![0.0; n];
+        l[1] = 50.138771827725286;
+        l[4] = 0.7224999999999999;
+        let u = vec![
+            1.100000001e-8,
+            50.138775627488265,
+            3.673713679020501e-15,
+            9.35000369156368e-9,
+            0.7225000201450038,
+            7.947503910481184e-9,
+            2.6457373901591065e-6,
+            3.097213452028133e-6,
+            7.9475073342474e-9,
+        ];
+        let b = vec![0.0, 0.0, -7.947496454511321e-9];
+        let opts = SimplexOptions {
+            dual_dse_exact_start: false,
+            ..SimplexOptions::default()
+        };
+        // The premise: the cold dual ends optimal and its point misses the original audit.
+        let mut cold = opts.clone();
+        milp_lp_members(&mut cold);
+        let (scaled, accepted) = {
+            let _own = NoColdFallback::enter();
+            super::super::scaled_problem::cold_dual_csc_unchecked(&sp, m, n, &c, &l, &u, &b, &cold)
+        };
+        assert_eq!(scaled.status, LpStatus::Optimal);
+        assert!(!accepted);
+
+        reset();
+        set_enabled(true);
+        let got = solve_lp_dual_routes_csc(&sp, m, n, &c, &l, &u, &b, None, &opts);
+        let decided = counter(Ctr::UnscaledCleanupsDecided);
+        set_enabled(false);
+        let got = got.expect("the routes decide this LP");
+        assert_eq!(got.status, LpStatus::Optimal);
+        assert_eq!(decided, 1);
+        assert_eq!(got.basis.basic_vars.len(), m);
+        assert!(super::super::primal::point_passes_original_audit(
+            &got.x, &sp, m, n, &b, &l, &u
+        ));
     }
 
     /// The dual routes (#2858) end where the primal does, on random bounded LPs warm-started

@@ -30132,10 +30132,10 @@ building; 112 were held out until the design was fixed.
 One of the two gains is real: `eniplac` (30 s open -> 13 s, 169 nodes) certifies in every run with the cuts and in none without. The other, `sfacloc2_2_80`, ends near the limit in both arms. No certificate was lost.
 The 11 models solved last in S1 were run too: no cut kept, same nodes and result in both arms.
 The reach is narrow: cuts are kept on 13 of the 111 and on 3 of the 112. On the 8 of those that both arms certify, nodes go 16,576 -> 4,460 at the same wall. `chp_shorttermplan1a` ends at 212.2 instead of 196.9 (of 221.2).
-`cecil_13` is the known cost: its root closes 59% of the gap, but with 39 more rows a node the tree does half the nodes and ends at -118,400 against -116,700 (of -115,656), 3 of 3 runs. So the cuts pay
+`cecil_13` is the known cost: its root closes 59% of the gap, but the tree does half the nodes and ends at -118,400 against -116,700 (of -115,656), 3 of 3 runs. (This said the 39 extra rows a node caused it. **Retracted**: section 241 measured other causes and fixed them.) So the cuts pay
 where SCIP's do and the group's other members stay open for the reasons above; it is not a general fix.
 
-**Default ON** (owner sign-off, 2026-12-25). `cecil_13`'s looser bound is what section 5 bar 1 would hold the flag off for; the owner accepted it as an exception. #2911 tracks the slowdown.
+**Default ON** (owner sign-off, 2026-12-25). `cecil_13`'s looser bound is what section 5 bar 1 would hold the flag off for; the owner accepted it as an exception. #2911 tracked the slowdown: section 241.
 
 Three faults found on the way, all of them the loop changing a search it kept no cut in. (1) `solve_kwargs` also reaches the seed and LNS sub-solves, where cuts prove nothing and changed the point
 found. (2) The rejected loop's better bound stayed on the root node and re-ordered the tree. (3) Its pivots and wall time entered the per-node averages that size strong branching, so
@@ -31262,3 +31262,79 @@ but in 30.4 s against 26.1: the attempt of §239 at a local solution uses the di
 
 **Still open.** Mixed-integer models (`transswitch*`) and trigonometric ones (`powerflow*p`) are outside its class. The bound of a relaxation that is not tight is discarded; on these models it was at least
 25% from the reference, so passing it to the search is not worth the wiring yet.
+
+## 241. The cuts did not slow `cecil_13`'s tree by their rows (#2911, 2026-12-25)
+
+**Hypothesis of the issue: falsified.** Extra rows make each node LP dearer. Measured on `cecil_13` at 30 s, a node LP has 1,892 rows with the cuts and 1,883 without: they are inherited
+only while they bind, 89 at depth 1, 70 at depth 5, 58 at depth 12. The nodes were lost to two other things, and both also happen without the cuts.
+
+**Cause 1: a singular warm basis meant a cold solve.** A child's envelope rows have other coefficients than its parent's, so the parent's basis can be singular there. The dual routes then
+declined and the node was solved cold, about 1,000 pivots against about 30, for 21% of the node LPs with the cuts and 8% without. Now the independent columns stay and logicals fill the rest (HiGHS's
+`buildHandleRankDeficiency`, as `PersistentLp` already did), and dual phase 1 repairs the prices. `DISCOPT_KERNEL_NODE_LP_BASIS_COMPLETION`, default ON. `cecil_13`, one run each:
+
+| | cold dual attempts | pivots in all |
+|---|---|---|
+| cuts on | 160 -> 5 | 188,958 -> 76,059 |
+| cuts off | 103 -> 10 | 175,972 -> 72,865 |
+
+Not sufficient alone: 3 repetitions still ended at -118,057 to -118,299 with the cuts and -116,421 to -116,463 without.
+
+**Cause 2: strong branching came too late.** The pass waited until 512 more nodes fitted in the time left at the measured time per node. `cecil_13` sits on that edge in both arms. Hooks at nodes 1
+to 4 and a 2 s LNS call at node 80 fall on few nodes with the cuts, so the pass stayed off for most of the search. Averaging over the nodes after the root only did not help (falsified, removed). The limit is now
+128. 30 s bounds; the machine's load differed between rounds, so compare within a row:
+
+| round (3 repetitions, interleaved) | cuts on | cuts off |
+|---|---|---|
+| 128, first | -116,382 / -116,493 / -116,403 | -116,400 / -116,393 / -116,415 |
+| 128, second | -116,513 / -116,497 / -116,487 | -116,392 / -116,430 / -116,427 |
+| 128, third | -116,515 / -116,639 / -116,707 | -116,568 / -116,561 / -116,528 |
+| 128, committed build | -116,451 / -116,696 / -116,604 | -116,442 / -116,408 / -116,399 |
+| 32, third | -116,547 / -116,564 / -116,590 | -116,589 / -116,544 / -116,487 |
+
+The issue asked for a bound at least as tight in all 3 repetitions. **That is not met**: at 128 the cuts are ahead in 3 of the 12 pairs and behind by 0.07% on average, 0.25% at most
+in the committed build. The deficit was 1.5%. What is left is the time the cuts take from the tree: 1.5 s of root loop, the 2 s LNS call the other arm does not make, and node LPs about 20% dearer
+(10.5 against 8.6 ms), of 16 s of search.
+
+**Panel.** The 223 models of section 232, 30 s, 3 jobs, arms interleaved, one repetition. Compared with before:
+
+| | certified | both certify: wall | nodes | open bounds: tighter / same / looser |
+|---|---|---|---|---|
+| cause 1 fixed | 89 -> 90 | 703 -> 706 s | 70,946 -> 72,429 | 28 / 68 / 22 |
+| both fixed | 89 -> 90 | 703 -> 697 s | 70,946 -> 70,564 | 35 / 60 / 23 |
+
+No bound past a reference (864 checks, with the 16 models that keep cuts at 3 repetitions). No certificate lost against before. Each gain is one run near the limit and may not repeat: `watertreatnd_flow` (30.7 s) with both fixed, and with cause 1 alone
+`crudeoil_lee1_07` (30.9 s), which stayed open in 9 re-runs at 512, 128 and 32.
+
+*Looser models, 3 more repetitions at 512, 128 and 32.* At 128 `watersym1`, `edgecross14-039`, `st_e32` and `sonet23v4` are level, and `st_e35` and `sonet24v5` within the spread. Three stay behind: `water3`
+(125 to 139 -> 108 to 118), `carton7` (mean 70 -> 64) and `waterno2_03`. At 32 `carton7` (55) and `st_e35` are looser again, so 128 it is.
+
+*What the 512 was for.* `graphpart_clique-40` at 120 s, whose bound an early pass had loosened, now certifies at every limit in the same 4,537 nodes. `graphpart_clique-50` is looser at 128 (mean 853
+against 974, 120 s) and `qspp_0_10_0_1_10_1` level. `st_e31`, `nvs17` and `nvs19` certify in the same time.
+
+**Cause 3, found on `waterno2_03`: a good answer thrown away for its scaling.** At 128 its tree ended with no bound in 2 of 4 runs (none of 4 at 512). A few node LPs defeated every dual stage and
+went to the cold primal, 2 to 7 s each. The warm stages broke down from unit pricing weights (`DISCOPT_KERNEL_DEVEX_WARM`), and the cold dual's optimum, found in 3 ms, was refused:
+its bounds hold to 1e-9 in scaled units, which unscaled was a violation of 1.47e-6 against the audit's 1e-6. The last stage now goes on from that basis on the original LP, as HiGHS does
+(`DISCOPT_KERNEL_NODE_LP_UNSCALED_CLEANUP`, default ON). On 29 captured node LPs:
+
+| route | decided |
+|---|---|
+| warm, as shipped | 4 |
+| warm, exact weights | 21 |
+| warm at 1e-7 | 2 |
+| cold dual | 0 |
+| cold dual, finished unscaled (0.4 ms) | 29 |
+
+30 s bounds, 4 interleaved repetitions, off -> on: `waterno2_03` 0 / 47 / 44 / 48 -> 60 / 61 / 61 / 60, `waterno2_04` 27 / 22 / 24 / 28 -> 39 / 41 / 47 / 47, `waterno2_06` 11 / 0 / 0 / 0 -> 5 / 9 / 16 / 0.
+`carton7` and `cecil_13` do not move.
+
+**`cecil_13`'s remaining 0.07%** was accepted by the owner (2026-12-25).
+
+**Panel**, 223 models at 30 s, `main` (8184529) -> this branch: certified 94 -> 93, no bound past a reference (627 checks), wall on the 92 both certify 678 -> 664 s, open bounds 34 tighter, 54 the
+same, 29 looser. The certificates that moved, repeated on 766e51f:
+
+- `watertreatnd_conc` is not slower. It certified 4 of 5 on `main` and 2 of 5 here at 30 s, but both take the same 145,833 pivots in the final tree and neither new fallback fires; over 10 pairs at 60 s
+  the wall is 30.8 s on `main` and 30.6 s here (paired difference -0.2 s, standard error 0.3). The limit sits on its solve time.
+- `crudeoil_lee1_07` is slower, and the basis completion does it: 38.1 s on `main`, 41.5 s here (difference 3.5 s, standard error 1.3, 9 pairs), 37.8 s with the completion off. At 30 s it certified 6 of 6 on
+  `main`, 6 of 11 here, 5 of 5 with the completion off. The completions are 11 LPs and about 0.5 s; the rest is a longer tree (218 nodes against 169), so there is no cost in the completion to remove.
+- The completion on the 12 models it was repeated on (5 each, 30 s, off -> on): 16 -> 17 certificates. `crudeoil_lee2_05` 2 -> 4, `sfacloc2_2_80` 4 -> 5, `crudeoil_lee1_07` 5 -> 3; mean bound tighter on
+  `cecil_13` (-116,653 -> -116,398), `waterno2_03`, `waterno2_04` and `watersym1`.
