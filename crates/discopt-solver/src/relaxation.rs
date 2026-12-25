@@ -434,13 +434,24 @@ impl<'a> Read<'a> {
         self.least(Some(sum), at)
     }
 
+    /// The largest that the terms of `body` can be on the box, together.
+    fn size(&self, body: &Poly) -> f64 {
+        let largest = |j: usize| self.lo[j].abs().max(self.hi[j].abs());
+        let size = |(m, c): (&crate::poly::Monomial, &Q)| -> f64 {
+            let x: f64 = m.iter().map(|t| largest(t.0).powi(t.1 as i32)).product();
+            near(c).abs() * x
+        };
+        body.0.iter().map(size).sum()
+    }
+
     /// `bound`, less what the violations are worth that a point is accepted with, where
     /// that is much. A model whose equalities only just fit together, as numbers in a file
     /// are rounded, can have multipliers of 1e10: they prove a bound for its exact points, of which
-    /// there are none, that every point a solver accepts contradicts.
-    fn held(&self, bound: f64, sides: impl Iterator<Item = (f64, f64)>) -> f64 {
-        let worth = |(k, side): (f64, f64)| (k * (1.0 + side.abs())).abs();
-        let room = MARGIN * sides.map(worth).sum::<f64>();
+    /// there are none, that every point a solver accepts contradicts. `rows` has the
+    /// multiplier, the side and the size of the terms of each.
+    fn held(bound: f64, rows: impl Iterator<Item = (f64, f64, f64)>) -> f64 {
+        let worth = |(k, side, size): (f64, f64, f64)| k.abs() * (1.0 + side.abs()).min(size);
+        let room = MARGIN * rows.map(worth).sum::<f64>();
         let much = room - SLIGHT * (1.0 + bound.abs());
         if much > 0.0 {
             (bound - much * (1.0 + 1e-9)).next_down()
@@ -452,16 +463,11 @@ impl<'a> Read<'a> {
     /// Whether the multipliers of `ray` prove that no point keeps `rows`, each relaxed by
     /// [`MARGIN`] times the largest its terms can be.
     fn refuted(&self, rows: &[Row], ray: &Suggestion) -> bool {
-        let largest = |j: usize| self.lo[j].abs().max(self.hi[j].abs());
         let mut room = 0.0;
         for (row, &k) in rows.iter().zip(&ray.multipliers).filter(|r| *r.1 != 0.0) {
             let side = if k > 0.0 { &row.upper } else { &row.lower };
             let Some(side) = side else { continue };
-            let size = |(m, c): (&crate::poly::Monomial, &Q)| -> f64 {
-                let x: f64 = m.iter().map(|t| largest(t.0).powi(t.1 as i32)).product();
-                near(c).abs() * x
-            };
-            room += k.abs() * (1.0 + near(side).abs() + row.body.0.iter().map(size).sum::<f64>());
+            room += k.abs() * (1.0 + near(side).abs() + self.size(&row.body));
         }
         let least = self.least(self.lagrangian(rows, &ray.multipliers, false), &ray.means);
         // Infinite room refutes nothing.
@@ -511,7 +517,7 @@ impl<'a> Read<'a> {
             }
             let sides = k.iter().zip(&self.model.constraints);
             let bound = self.least(sum, x);
-            let bound = self.held(bound, sides.map(|(k, c)| (*k, c.rhs)));
+            let bound = Self::held(bound, sides.map(|(k, c)| (*k, c.rhs, f64::INFINITY)));
             if bound > f64::NEG_INFINITY {
                 return bound;
             }
@@ -563,7 +569,7 @@ struct Known {
 }
 
 /// The outcome of the relaxation `how` for `model`, whose variables are scalars, and with
-/// `keep` the added rows that its last solution holds tight.
+/// `keep`, for a search that follows, the added rows that its last solution holds tight.
 fn settled(
     model: &ModelRepr,
     opts: &SolveOptions,
@@ -635,7 +641,10 @@ fn settled(
         }
         true
     };
-    if whole {
+    if whole && keep {
+        // The search that follows has this and better ways to a first point, and a poor one
+        // from here sent it a longer way.
+    } else if whole {
         let mut own = opts.clone();
         own.start = start.map(|mut s| {
             for (v, x) in model.variables.iter().zip(&mut s) {
@@ -889,9 +898,9 @@ fn relaxed(
         };
         let sides = rows.iter().zip(&now.multipliers).map(|(r, &k)| {
             let side = if k > 0.0 { &r.upper } else { &r.lower };
-            (k, side.as_ref().map_or(0.0, near))
+            (k, side.as_ref().map_or(0.0, near), read.size(&r.body))
         });
-        let bound = read.held(bound, sides);
+        let bound = Read::held(bound, sides);
         let gain = bound - known.bound;
         idle = if gain > GAIN * bound.abs().max(1e-3) {
             0

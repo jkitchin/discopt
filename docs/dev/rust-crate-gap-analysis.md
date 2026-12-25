@@ -190,6 +190,22 @@ Disjunctive programming: every method of `gdp/` has its counterpart. None of the
 
 Beside `gdp/`: `solvers/piecewise_milp.py` and `mode="outer"` of `nonlinear_to_pwl` are `Model::solve_by_pieces`, a method of its own. On 34 small models of the in-repo MINLPLib set at 10 s (debug build, one run) it proved 24, `solve` 33, with no bound past the other's point; it is the faster one on five. As a step inside the tree it failed its panel in Python (performance-plan §237) and is not ported. `mode="approximate"` claims nothing about the model and is not ported.
 
+Bounds from a relaxation of the products, all through `Model::solve_relaxation(&RelaxationOptions)` and, before the search, the option `relaxation` (`shor`, `linear`, `cycles`; off by
+default). The solver of the relaxation is not trusted: `certificate.rs` proves each bound from the multipliers, in fractions.
+
+| Python | Rust |
+|---|---|
+| `_lagrangian_certificate.py`, `convexity/lagrangian.py`, `convexity/shor.py` (§239, §240) | `certificate.rs`, `moments.rs`, `relaxation.rs`, with the semidefinite cones of POUNCE. At 60 s it proves powerflow0009r, 0014r, 0030r, 0039r and 0118r optimal, 0057r and 0300r infeasible, and torsion25 to 100 optimal, as Python does; nine of these eleven take under 3 s. Rows that are not quadratic count with their tangents. The polar power flow models (`powerflow*p`) stay open |
+| `rlt.py` | `valid.rs`, `products` in the options. The linear program is solved without factorizations when it is large (`first_order.rs`). qap: 352,888 proved in 6 s, where Python had 352,891 from HiGHS without a proof; best known 388,214, published bound 149,106 |
+| `rlt_cuts.py` | the kernel has these rows (`equality_rlt`, `inequality_rlt`) for products that have a column; the relaxation adds them for any |
+| `cycle_cuts.py` | `cycles` in the options. The search keeps the tight rows: on four `graphpart` models the nodes go from 16, 18, 62, 456 to 6, 4, 20, 55 and the time from 11.4 s to 8.9 s in all; two of `edgecross` stay as they were, or a little slower |
+| `psd_cuts.py` | `squares` in the options, for up to 12 variables; the kernel's principal-minor cuts have three |
+| `shor_sdp.py` | the same relaxation, with `products`, for cliques of up to 40 variables. Not for one dense matrix of 226 as in qap (377,098 in 86 s in Python, from SCS): that needs a first-order method for cones |
+
+Alone, at 4 s, `shor` proves 59 of the 1,192 smaller MINLPLib models optimal and `linear` 73 of the 1,055 smallest; each calls one infeasible, which it is. None of the
+1,034 bounds that have a known value beside them is on the wrong side of it. An earlier version had one that was (maxmineig2, 118 for 0.3955): its equalities only just fit together, so
+multipliers of 1e10 prove a bound that points within the tolerance contradict. A bound is now lowered by what those tolerances are worth.
+
 ## 7. What stays in Python
 
 The modelling layer with arrays and sets, `dae`, `ml`, `estimate`, `ro`, `stochastic`, `mo`, `bilevel`, `llm`, the Pyomo, GAMS, CUTEst and SymPy links, the backends for other
@@ -199,6 +215,7 @@ The Python tree that answers when the kernel declines (about 16,000 lines in `_r
 has beyond the kernel is in sections 3 and 4 and is to be ported from there. It stays until that is done.
 
 Of the methods that no default solve uses, the G-convexity group, `cycle_cuts` and the cuts of `symbolic/` have a counterpart (section 5a). The derivation tools of `symbolic/` stay in Python.
+Methods that no default solve uses today (the G-convexity group, `symbolic/`) stay in Python and come last.
 
 ## 8. What the crate has and Python does not
 

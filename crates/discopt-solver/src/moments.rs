@@ -231,7 +231,8 @@ pub(crate) fn suggested(
         ub: vec![],
     };
     // Which row each one of the problem is, and what its multiplier counts for.
-    let (mut equal, mut below): (Vec<(usize, f64)>, Vec<(usize, f64)>) = (vec![], vec![]);
+    let mut equal: Vec<(usize, f64)> = Vec::new();
+    let mut below: Vec<(usize, f64)> = Vec::new();
     let mut add = |terms: &[(Pair, f64)], low: f64, high: f64, tag: usize, cols: &mut Columns| {
         let scaled: Vec<(usize, f64)> = (terms.iter())
             .map(|&((i, j), c)| (cols.at((i, j)), c * unit(i) * unit(j)))
