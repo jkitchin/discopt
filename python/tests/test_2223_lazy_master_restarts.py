@@ -344,6 +344,8 @@ def test_psig40r_master_tree_is_small_with_restarts(monkeypatch):
     here = Path(__file__).parent
     assert os.path.realpath(discopt.__file__).startswith(os.path.realpath(here.parent / "discopt"))
     monkeypatch.setenv("DISCOPT_MILP_LAZY_RESTARTS", "3")
+    # Without the #2895 term block, which solves this model with no lazy tree at all.
+    monkeypatch.setenv("DISCOPT_OA_SEPARABLE_EPIGRAPH", "0")
     masters: list = []
     orig = ms.solve_milp_with_lazy_cuts
 

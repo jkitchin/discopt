@@ -62,6 +62,10 @@ def test_reliability_pass_does_not_read_the_clock_under_deterministic(monkeypatc
     spec = _capture_main_calls(monkeypatch, deterministic=True)[0]
     for k in (*_TIMING_KEYS, "max_nodes", "deterministic"):
         spec.pop(k, None)
+    # The limit below is a multiple of the reference's wall time, and the affordability
+    # test leaves the root cut loop's time out (#2904). With the loop in the reference the
+    # limit would be long against the nodes and the clock would not bind.
+    spec["mip_cut_rounds_root"] = 0
     n_nodes = 5
 
     def key(r):

@@ -3033,11 +3033,15 @@ pub struct MilpOptions {
     /// something downstream re-validates every accepted point against the constraint
     /// the row stands for -- the lazy separator of an outer-approximation master,
     /// whose cut rows are linearizations of constraints the separator checks
-    /// directly. The driver therefore refuses a mask without a lazy hook, and drops
-    /// it before the search so nested sub-MIPs never see it. `None` (every entry
-    /// point but the OA lazy master, behind `DISCOPT_OA_MASTER_RELAX_CUT_NOISE`) is
-    /// bit-for-bit the unmasked behaviour.
+    /// directly. The driver therefore refuses a mask without a lazy hook or
+    /// [`Self::caller_rechecks_points`], and drops it before the search so nested
+    /// sub-MIPs never see it. `None` (every entry point but the OA masters, behind
+    /// `DISCOPT_OA_MASTER_RELAX_CUT_NOISE`) is bit-for-bit the unmasked behaviour.
     pub relaxable_rows: Option<Vec<bool>>,
+    /// #2895: the caller checks every point this solve returns against what the
+    /// [`Self::relaxable_rows`] stand for, as the lazy separator would. Set by the OA
+    /// route's plain master solves, whose points only count after a verified fixed NLP.
+    pub caller_rechecks_points: bool,
     /// #2225: MILP presolve's infeasible verdict (presolve's own flag, or its reduced
     /// search's) is returned as this solve's `Infeasible` instead of being re-decided
     /// on the original. That verdict is a CLAIM, not a certificate: an infeasible one
@@ -8238,10 +8242,10 @@ fn solve_milp_node_hooked_at(
     let _ = highs_env::conflict_enabled();
     if let Some(mask) = opts.relaxable_rows.as_ref() {
         // #2223: the mask trades incumbent feasibility on the marked rows for a
-        // certificate; only a lazy separator that re-validates every accepted point
-        // makes that trade sound. Refuse loudly rather than run without one.
+        // certificate; only a check of every point (a lazy separator's, or the
+        // caller's own) makes that trade sound. Refuse loudly rather than run without.
         assert!(
-            lazy.is_some(),
+            lazy.is_some() || opts.caller_rechecks_points,
             "MilpOptions::relaxable_rows requires a lazy-constraint hook to \
              re-validate accepted points"
         );
@@ -8312,6 +8316,15 @@ fn solve_milp_node_hooked_at(
         && opts.bound_hook.is_none()
         && (MILP_DEPTH.with(|d| d.get()) == 0 || (in_sub_mip() && submip_presolve_enabled()))
     {
+        // The reduced rows are not the caller's: the mask stops at this entry (#2895).
+        let mut unmasked;
+        let opts = if opts.relaxable_rows.is_some() {
+            unmasked = opts.clone();
+            unmasked.relaxable_rows = None;
+            &unmasked
+        } else {
+            opts
+        };
         if let Some(mut res) = solve_presolved(
             &prep.csc,
             m,
@@ -20867,6 +20880,7 @@ mod tests {
             root_cut_time_s: None,
             root_cut_noinc_time_s: None,
             relaxable_rows: None,
+            caller_rechecks_points: false,
             presolve_infeasible_claim: false,
             batched_search: false,
             tree_threads: 1,
@@ -22635,6 +22649,7 @@ mod tests {
             root_cut_time_s: None,
             root_cut_noinc_time_s: None,
             relaxable_rows: None,
+            caller_rechecks_points: false,
             presolve_infeasible_claim: false,
             batched_search: false,
             tree_threads: 1,
@@ -27596,6 +27611,7 @@ mod tests {
             root_cut_time_s: None,
             root_cut_noinc_time_s: None,
             relaxable_rows: None,
+            caller_rechecks_points: false,
             presolve_infeasible_claim: false,
             batched_search: false,
             tree_threads: 1,
@@ -27754,6 +27770,7 @@ pub(crate) mod sparse_milp_diff {
                 root_cut_time_s: None,
                 root_cut_noinc_time_s: None,
                 relaxable_rows: None,
+                caller_rechecks_points: false,
                 presolve_infeasible_claim: false,
                 batched_search: false,
                 tree_threads: 1,
@@ -28117,6 +28134,7 @@ pub(crate) mod sparse_milp_diff {
             root_cut_time_s: None,
             root_cut_noinc_time_s: None,
             relaxable_rows: None,
+            caller_rechecks_points: false,
             presolve_infeasible_claim: false,
             batched_search: false,
             tree_threads: 1,
@@ -28452,6 +28470,7 @@ mod lazy_separation {
                 root_cut_time_s: None,
                 root_cut_noinc_time_s: None,
                 relaxable_rows: None,
+                caller_rechecks_points: false,
                 presolve_infeasible_claim: false,
                 batched_search: false,
                 tree_threads: 1,
@@ -28840,6 +28859,7 @@ mod node_separation {
                 root_cut_time_s: None,
                 root_cut_noinc_time_s: None,
                 relaxable_rows: None,
+                caller_rechecks_points: false,
                 presolve_infeasible_claim: false,
                 batched_search: false,
                 tree_threads: 1,
@@ -29144,6 +29164,7 @@ mod lazy_infeasible_node {
             root_cut_time_s: None,
             root_cut_noinc_time_s: None,
             relaxable_rows: None,
+            caller_rechecks_points: false,
             presolve_infeasible_claim: false,
             batched_search: false,
             tree_threads: 1,
@@ -29304,6 +29325,7 @@ mod root_cut_budget_tests {
             root_cut_time_s,
             root_cut_noinc_time_s: None,
             relaxable_rows: None,
+            caller_rechecks_points: false,
             presolve_infeasible_claim: false,
             batched_search: false,
             tree_threads: 1,
@@ -30829,6 +30851,7 @@ mod tiny_entry_tests {
             root_cut_time_s: None,
             root_cut_noinc_time_s: None,
             relaxable_rows: None,
+            caller_rechecks_points: false,
             presolve_infeasible_claim: false,
             batched_search: false,
             tree_threads: 1,
@@ -32688,6 +32711,7 @@ mod hook_stop_2223 {
             root_cut_time_s: None,
             root_cut_noinc_time_s: None,
             relaxable_rows: None,
+            caller_rechecks_points: false,
             presolve_infeasible_claim: false,
             batched_search: false,
             tree_threads: 1,
@@ -33130,6 +33154,7 @@ mod relaxable_rows_2223 {
             root_cut_time_s: None,
             root_cut_noinc_time_s: None,
             relaxable_rows: None,
+            caller_rechecks_points: false,
             presolve_infeasible_claim: false,
             batched_search: false,
             tree_threads: 1,
@@ -33270,6 +33295,33 @@ mod relaxable_rows_2223 {
             checked += 1;
         }
         assert_eq!(checked, 3);
+    }
+
+    /// #2895: a plain solve (no hooks, so MILP presolve runs on fewer rows than the
+    /// mask names) takes the mask when its caller re-checks the points.
+    #[test]
+    fn mask_serves_a_plain_solve_whose_caller_rechecks_points_2895() {
+        #[rustfmt::skip]
+        let dense = [
+            1.0, 1e-11, 1.0, 0.0,
+            0.0, 1.0,   0.0, 1.0,
+        ];
+        let (c, l) = ([-1.0, 0.0, 0.0, 0.0], [0.0; 4]);
+        let (u, b) = ([1.0, INF, INF, INF], [1.0, 5e4]);
+        let solve = |o: &MilpOptions| {
+            let a = SparseCols::from_dense(&dense, 2, 4);
+            solve_milp_node_hooked(a, 2, 4, &c, &l, &u, &b, 0.0, o, None, None, None)
+        };
+        let mut o = opts(2, vec![0]);
+        assert_eq!(solve(&o).bound, f64::NEG_INFINITY);
+        o.relaxable_rows = Some(vec![true, false]);
+        o.caller_rechecks_points = true;
+        let r = solve(&o);
+        assert_eq!(r.status, MilpStatus::Optimal, "{r:?}");
+        assert!(
+            (r.obj + 1.0).abs() < 1e-7 && r.bound <= -1.0 + 1e-9,
+            "{r:?}"
+        );
     }
 
     /// The mask is refused without a lazy hook: only a separator that re-validates

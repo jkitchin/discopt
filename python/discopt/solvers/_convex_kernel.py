@@ -1251,7 +1251,7 @@ def inherit_enabled() -> bool:
     its tangents from nothing, a node below the root stops refining once its bound
     stalls, and among equal bounds the deeper node goes first
     (``ConvexTreeConfig::inherit``). ``0`` restores the rebuild at every node, kept to
-    A/B the default (``docs/dev/performance-plan.md`` §232).
+    A/B the default (``docs/dev/performance-plan.md`` §235).
     """
     return os.environ.get("DISCOPT_CONVEX_KERNEL_INHERIT", "1") not in ("0", "", "false", "False")
 

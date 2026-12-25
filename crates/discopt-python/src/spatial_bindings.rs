@@ -76,8 +76,8 @@ use std::time::{Duration, Instant};
     spatial_midpull=0.0, undecided_unpropagated_retry=false, max_open_nodes=None,
     dual_proof_propagation=false, node_lp_slack_retry=false, held_width_share=false, blf_width_share=false, form_row_range=false, term_pexp=None, uni_ptr=None, uni_cols=None, uni_coeffs=None,
     uni_meta=None, norm_spec=None, obj_floor=None, uni_branch_through=false, blf_square=None, monomial_hold_big=true,
-    lns_hook=None, lns_hook_every=0, box_proof=None, minor_cut_rounds_root=0, hook_near_tol=0.0,
-    floor_hook=None, floor_hook_after_s=0.0,
+    lns_hook=None, lns_hook_every=0, box_proof=None, minor_cut_rounds_root=0, mip_cut_rounds_root=0,
+    hook_near_tol=0.0, floor_hook=None, floor_hook_after_s=0.0,
 ))]
 pub fn solve_spatial_tree_py<'py>(
     py: Python<'py>,
@@ -203,6 +203,8 @@ pub fn solve_spatial_tree_py<'py>(
     box_proof: Option<PyObject>,
     // #2896: `SpatialTreeConfig::minor_cut_rounds_root`.
     minor_cut_rounds_root: usize,
+    // #2904: `SpatialTreeConfig::mip_cut_rounds_root`.
+    mip_cut_rounds_root: usize,
     // #2894: `SpatialTreeConfig::hook_near_tol`; 0 = off.
     hook_near_tol: f64,
     // #2894: `floor_hook(incumbent, global_bound) -> (floor | None, None | (value,
@@ -369,6 +371,7 @@ pub fn solve_spatial_tree_py<'py>(
         uni_cut_rounds_root,
         uni_cut_rounds_node,
         minor_cut_rounds_root,
+        mip_cut_rounds_root,
         int_fix_probe,
         spatial_score,
         spatial_pscost_weight,
@@ -733,6 +736,7 @@ pub fn solve_spatial_tree_py<'py>(
     out.set_item("n_uni_cut_rounds", res.n_uni_cut_rounds)?;
     out.set_item("n_uni_cuts_added", res.n_uni_cuts_added)?;
     out.set_item("n_minor_cuts_kept", res.n_minor_cuts_kept)?;
+    out.set_item("n_mip_cuts_kept", res.n_mip_cuts_kept)?;
     out.set_item("n_uni_rounds_undone", res.n_uni_rounds_undone)?;
     out.set_item("uni_below_root", res.uni_below_root)?;
     out.set_item("n_cuts_added", res.n_cuts_added)?;

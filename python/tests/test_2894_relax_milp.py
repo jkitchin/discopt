@@ -234,6 +234,7 @@ def _pooling_with_choices():
 
 def test_the_solve_uses_it_and_the_flag_turns_it_off(monkeypatch):
     monkeypatch.setattr(piecewise_milp, "TREE_FIRST_S", 0.0)
+    monkeypatch.setenv("DISCOPT_KERNEL_MIP_CUTS", "0")  # they close this model at the root
     calls = []
     real = FloorHook.__call__
 

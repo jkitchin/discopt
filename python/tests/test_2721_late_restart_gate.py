@@ -76,13 +76,22 @@ def _route_hooks(monkeypatch, *, gate: str | None, phase: str, share: float | No
     return res, seen, after_checkin
 
 
+@pytest.fixture
+def lazy_tree(monkeypatch):
+    """These models' nonlinear part fits the #2895 term block, and the route then goes
+    straight to plain MILP rounds. The tests using this are about the lazy tree."""
+    monkeypatch.setenv("DISCOPT_OA_SEPARABLE_EPIGRAPH", "0")
+
+
 @pytest.mark.smoke
+@pytest.mark.usefixtures("lazy_tree")
 def test_gate_off_leaves_restarts_ungated(monkeypatch):
     _res, seen, _after = _route_hooks(monkeypatch, gate="0", phase="0")
     assert seen[0] is None
 
 
 @pytest.mark.smoke
+@pytest.mark.usefixtures("lazy_tree")
 def test_gate_stops_restarts_after_the_trigger_share(monkeypatch):
     # A zero share puts the trigger at the route's start: restarts are allowed until
     # the tree's first check-in, and off from it on.
@@ -94,6 +103,7 @@ def test_gate_stops_restarts_after_the_trigger_share(monkeypatch):
 
 
 @pytest.mark.smoke
+@pytest.mark.usefixtures("lazy_tree")
 def test_gate_is_on_by_default(monkeypatch):
     # Graduated on its section 5 panel (performance-plan section 189).
     _res, seen, after = _route_hooks(monkeypatch, gate=None, phase="0", share=0.0)
@@ -103,6 +113,7 @@ def test_gate_is_on_by_default(monkeypatch):
 
 
 @pytest.mark.smoke
+@pytest.mark.usefixtures("lazy_tree")
 def test_gate_allows_restarts_before_the_trigger_share(monkeypatch):
     res, seen, after = _route_hooks(monkeypatch, gate="1", phase="0", share=1.0)
     assert seen[0] is True
@@ -119,6 +130,7 @@ def test_gate_is_off_under_deterministic(monkeypatch):
 
 
 @pytest.mark.smoke
+@pytest.mark.usefixtures("lazy_tree")
 def test_armed_phase_keeps_its_own_hook(monkeypatch):
     """With the HiGHS phase armed (the default path) the gate changes nothing: the
     hook is the phase's own, which allows restarts until the phase has run."""

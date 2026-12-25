@@ -125,6 +125,36 @@ The release procedure that produces these entries is documented in
   entropy rule looks for its `log` before expanding. MINLPLib `johnall` spent its whole 30 s there;
   it now finds the optimal point and reports a bound.
 
+### Changed
+
+- **Convex mixed-integer models that stall in the single-tree search now finish with plain MILP
+  solves (#2895).** After 1,000 nodes, a tree that is closing its gap slowly is handed to the Rust
+  MILP engine's main search, alternated with the usual tangent cuts. On 28 facility-layout models at
+  60 s it proves 4 optimal instead of 2 and ends with a smaller gap on 19 (larger on 7). At
+  short limits the bound of a model that stays open can be looser.
+  `DISCOPT_LP_NLP_BB_PLAIN_FINISH=0` turns it off.
+- **Convex mixed-integer models with separable nonlinear terms are solved faster (#2895).** Each term
+  gets its own tangents before the search starts. On 280 MINLPLib models at 30 s with one thread,
+  209 are proved optimal instead of 189 and the ones solved before take 27% less time. The MILP
+  solves of this route now use `DISCOPT_MILP_THREADS` too (up to four threads by default).
+  `DISCOPT_OA_SEPARABLE_EPIGRAPH=0`, `DISCOPT_OA_ROOT_LP_ROUNDS=0` and
+  `DISCOPT_HIGHS_NODE_SEPA_BACKOFF=0` turn the parts off.
+- **Large convex mixed-integer models with linear definitions are reduced before the solve (#2895).**
+  It applies from 1,000 variables on, when at least 10% of them go. The result then has no
+  `constraint_duals` or bound duals; continuous models are left alone and keep theirs.
+  `watercontamination0202` goes from 106,711 variables to 1,021 and is proved optimal in about 20 s.
+  `DISCOPT_PRESOLVE_APPLY=0` turns it off; `=1` applies it to every model it can shrink by 10%.
+- **Products of integer variables that appear several times share one column (#2895).** The linear
+  relaxation is tighter: `lop97icx` is proved optimal in 31 s, where it was open at 60 s.
+  `DISCOPT_INTEGER_PRODUCT_SHARED=0` turns it off.
+
+### Fixed
+
+- **Models that become linear by tabulating a function of one-hot variables are solved as MILPs
+  (#2895).** The linear form was built and then dropped. `stockcycle` is solved in under a second.
+- **Large sparse convex models no longer spend minutes setting up their affine rows (#2895).** On
+  `watercontamination0202` (107,000 variables) that step drops from 74 to 9 s.
+
 ## [0.18.0] - 2026-12-24
 
 ### Added

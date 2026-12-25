@@ -11847,7 +11847,7 @@ class Model:
 
         _ubm_snapshot = _ubm_use_counts(self)
 
-        # ``DISCOPT_PRESOLVE_APPLY`` (default OFF, ``=1`` opts in): solve the model
+        # ``DISCOPT_PRESOLVE_APPLY`` (default ``auto``: large models only): solve the model
         # the Rust presolve's substitution pass reduces it to, and lift the point back
         # (``_presolve_apply``). Only the caller's own top-level solve, with nothing
         # the reduced model cannot carry through (callbacks, a start point, derived
@@ -11855,7 +11855,7 @@ class Model:
         from discopt.modeling import _presolve_apply
 
         if (
-            _presolve_apply.apply_enabled()
+            _presolve_apply.apply_enabled(self)
             and _SOLVE_DEPTH.get() == 1
             and not stream
             and lazy_constraints is None

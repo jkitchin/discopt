@@ -371,6 +371,7 @@ fn run() -> Result<(), String> {
         root_cut_time_s: Some(args.time_limit * 0.5),
         root_cut_noinc_time_s: None,
         relaxable_rows: None,
+        caller_rechecks_points: false,
         presolve_infeasible_claim: false,
         batched_search: false,
         tree_threads: 1,
