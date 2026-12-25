@@ -153,9 +153,23 @@ def test_admit_gate_rejects_oversize_vars_when_on():
 _HEATEXCH = os.path.join(os.path.dirname(__file__), "data", "minlplib_nl", "heatexch_gen1.nl")
 
 
-def test_productivity_probe_large_gain_on_pooling():
+def test_quality_balance_rows_alone_give_the_pooling_root():
+    """#2893: the balance times the quality is a row over products the model already
+    has, so the root the probe credits to level-1 RLT is there without it."""
+    from discopt._relax.mccormick_lp import MccormickLPRelaxer
+
+    m = _kblock_haverly(12)
+    lb = np.concatenate([np.ravel(v.lb) for v in m._variables]).astype(float)
+    ub = np.concatenate([np.ravel(v.ub) for v in m._variables]).astype(float)
+    root = MccormickLPRelaxer(m, rlt_cuts=False, rlt_level1=False, psd_cuts=False)
+    assert root.solve_at_node(lb, ub, separate=True).lower_bound == pytest.approx(-400.0 * 12)
+
+
+def test_productivity_probe_large_gain_on_pooling(monkeypatch):
     """The root probe reports a large relative root gain for pooling (RLT closes the
-    root), so the productivity gate admits it."""
+    root), so the productivity gate admits it. Without the rows of the test above, which
+    leave the probe nothing to gain."""
+    monkeypatch.setenv("DISCOPT_RLT_LINEQ_FORMS", "0")
     from discopt.solver import _rlt_root_gain, _rlt_sparse_admit
 
     m = _kblock_haverly(12)

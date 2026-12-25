@@ -11476,7 +11476,7 @@ row say what would graduate it.
 and `DISCOPT_RLT_LINEQ_MAX` defaults to 0 (existing products only). Each `=0`
 restores the legacy path; `DISCOPT_RLT_LINEQ_MAX=4096` restores lifting.
 `DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS` stays off, with the sharing gate kept for
-whoever takes up the hda interaction.
+whoever takes up the hda interaction. (Graduated in section 230: the interaction is gone.)
 
 ## 84. #1934 follow-up: array variables reach the native spatial kernel (2026-10-25)
 
@@ -29850,3 +29850,232 @@ SCIP result and are counted as unproved. The first reason the producer gives:
 The criterion was one reason covering 10 or more that section 123 does not already call structural. None does, and
 the four open-box reasons (25 of 35) are section 123's. 9 of the 35 do get a kernel run on a finite box first
 (section 227) and return uncertified. Nothing was built from this. The kernel's reason is now logged at INFO.
+
+## 231. Eight causes of an open bound on instances SCIP proves (#2893, 2026-12-24)
+
+Entry experiments of the issue's W1 to W5 on x86-64 (4 cores), MINLPLib unless stated. Built: W3, W4, W5, and W6 to W9, found on the way. Not built:
+W2, which met its kill criterion, and W1, which section 227 left with nothing it can close.
+
+**W1, half-open columns in the native kernel: 4 of the 7 are done by section 227, the rest NOT BUILT.** Re-measured
+after #2891 at 30 s: `ex7_3_4`, `ex8_1_5`, `ex8_1_6` and `hybriddynamic_varcc` certify in 0.4 to 10 s. The other three:
+- `mhw4d` and `wallfix` need only a finite box: with every column clamped to +-1000 the kernel certifies them in 141 nodes and
+  1 node, 1.6 s each (SCIP: 3,227 and 5 nodes). The box is what cannot be proved. A prototype covered each tail
+  `|x_j| >= C` (C = 1e3, 1e5) by branching on every column with cutoff FBBT, up to 400 pieces: no
+  tail of either model was refuted. The pieces left are corners at infinity (`|x|` from 1e16 to past 1e100), where interval
+  arithmetic cannot compare the growth of `x^2` with that of `x^3`. Branching on open columns inside the kernel would end in the
+  same pieces, with a bound of `-inf`. What would work is a growth argument for the tail, or an
+  "infinity" of 1e20 beyond which points do not count, which is not a proof.
+- `ex7_3_5` is not a box problem: clamped to +-1000 its bound is still 0 after 22,143 nodes (SCIP proves 1.206 in 3,627).
+
+**W2, moment (PSD) cuts in the native kernel: FALSIFIED as a general separator.** The
+`_relax/psd_cuts.py` separator was run to convergence (at most 5 s) on the root McCormick LP after FBBT, for a
+seeded random sample of 240 of the 972 nonconvex models with at most 1,500 variables, plus 22 others (the
+`powerflow*r` family and the first instances of the list). 63 had a lifted clique and an LP bound short of
+the reference. **Median root gap closed 0.0%** (kill: under 10%); 6 of the 54 in the sample reached
+10%. 18 runs gave no result (14 of them timeouts). No bound passed a reference. Of the three candidates in the issue,
+`ex1233` and `forest` lift no clique, so these cuts cannot act there, and `ghg_1veh` closes 0.0%.
+The gain is in one family, rectangular power flow; the kernel now separates 3x3 minors for it (section 230):
+
+| model | LP | with cuts | reference | closed |
+|---|---|---|---|---|
+| powerflow0009r | 1,577.6 | 4,353.2 | 5,296.7 | 75% |
+| powerflow0014r | 0.0 | 7,445.4 | 8,082.6 | 92% |
+| powerflow0030r | 0.0 | 239.6 | 576.9 | 42% |
+| powerflow0039r | 24,167 | 38,849 | 41,869 | 83% |
+
+The kernel's own root on `powerflow0009r` is 2,526, so the cuts would close 66% of what it leaves. The
+others that gained are `nvs13/17/23` (certified already) and `pointpack04/10/14` (23 to 44%).
+
+**W3, root tangent rounds that stop on progress.** The univariate tangents (section 170) stopped after 30 root
+rounds. `gilbert`'s root bound by cap: 417.4 (30), 465.3 (60), 480.2 (100), 482.02 (187 rounds, its
+optimum). The kill criterion was "gilbert is the only one": of 490 models with a univariate atom (24 have no `.nl` file), 3
+more pass 30 rounds (`chain200` 71, `chain400` 142, `eq6_1` 166), and so does a generated separable
+objective on a sphere with 200 or 300 columns. Rounds past 30 now run while the last 10 raised
+the LP objective by 1e-5 of its size (`uni_tail_pays`), with a cap of 300. Up to round 30 nothing changes, so the
+other models take the same path.
+
+Panel, cap 30 against the new rule, 30 s, 2 jobs, interleaved, 2 reps, on the 4 models past 30 rounds and 4 that the
+tangents had moved before (`chakra`, `hhfair`, `cvxnonsep_nsig40r`, `gsg_0001`): `gilbert` certified at node 1 in
+10 s in both reps (`time_limit` at 463.8 with cap 30), no certificate lost, no bound past a reference. The other
+three past 30 rounds stay far from closed in both arms: at 30 s the bound is better on `chain400` (-5,619 -> -5,318) and
+worse on `chain200` (-1,256/-1,261 -> -1,367/-1,397) and `eq6_1` (0.48/0.29 -> 0.21/0.13 of 670.7), where the
+longer root is paid for in nodes.
+
+**W4, the convexity charge measured against the tolerance in force.** The #1682 charge had to be at most 0.1 of the
+absolute tolerance; a solve may also stop on the relative one, so the limit is now 0.1 of the looser. The size of
+the optimum comes from the early point or the objective's unconstrained minimum. It only decides whether to try: the
+charge still comes off the published bound, and the pair is judged again. Two more things were needed on
+`watercontamination0202r`: its quadratic columns are declared free, so the box is now also implied from the linear
+rows; and the per-row convexity scan ran out of time after the objective was proved, although every row is
+affine. Scan: 169 linearly constrained QPLIB models have 33 objectives that are PSD but for rounding, at least 11 of
+them between the two limits (kill: under 3). Those 11 all take the MILP route, so nothing changes for them: on 19 QPLIB
+models, old and new at 30 s, neither arm certified any and no bound passed a reference. The gain is the next two.
+`watercontamination0202r`: `time_limit` with bound -1,285 -> certified in 31 nodes and 11 to 15 s, charge 2.9e-5,
+bound 97.904408 <= 97.904455. `watercontamination0303r` stays open. A generated least-squares model with a
+rank-deficient `K'K` and free states: 30 s without a certificate -> 0.23 s.
+
+**W5, a bound when the single convex NLP stops at a kink.** At a minimizer of a sum of norms the gradient does not exist and
+the NLP iterates to its limit with no bound. The tangent-plane fallback refused models over 300 columns or
+with a free column; `emfl050_3_3` has both. It is now sparse, solves the dual LP (one
+column per tangent), and repairs a combined tangent's rounding toward open sides, so every bound it returns is still
+proved by weak duality over the box. It runs after a first NLP slice of a quarter of the time limit, for up to half of it (both
+saturating, #1153); only a model it does not close goes back to the NLP. The slice also bounds the certificate's exact
+free-column repair, which only the solve's own deadline stopped: on `emfl100_3_3` the NLP converged in 0.7 s and the repair
+then ran for 22 s. A first version that gave the NLP three quarters certified the same four, in 23 to 33 s.
+discopt proves 9 of the 501 continuous nonlinear models convex, 4 of them with a norm (`emfl*`): 2 of those 4 certified
+at 30 s -> 4 of 4, in 8 to 18 s (before: 21 and 28 s for the two). Of the other five, `arki0019`, `arki0020`, `chance` and `chem` stay certified.
+The bound on `emfl050_5_5`, 18.91363, is above MINLPLib's best value 18.91165. The optimum was enclosed in rational arithmetic, with no solver
+trusted (`discopt_benchmarks/scripts/issue2893_emfl_exact_optimum.py`: a dual vector and a feasible point, both checked exactly):
+
+- `emfl050_3_3`: optimum in [10.401752120, 10.401752132].
+  MINLPLib's best is 10.4017379; its point violates a squared cone by up to 2.0e-10,
+  leaves `t` up to 1.4e-5 below the norm, and is worth 10.4017548 with `t` at the norm.
+- `emfl050_5_5`: optimum in [18.913632936, 18.913632956].
+  MINLPLib's best is 18.9116529; its point violates a squared cone by up to 1.0e-8,
+  leaves `t` up to 1.0e-4 below the norm, and is worth 18.9145688 with `t` at the norm.
+- `emfl100_3_3`: optimum in [18.132653104, 18.132653124].
+  MINLPLib's best is 18.1323609; its point violates a squared cone by up to 1.0e-8,
+  leaves `t` up to 1.0e-4 below the norm, and is worth 18.1327477 with `t` at the norm.
+- `emfl100_5_5`: optimum in [32.638190298, 32.638190355].
+  MINLPLib's best is 32.6381835; its point violates a squared cone by up to 1.0e-10,
+  leaves `t` up to 1.0e-5 below the norm, and is worth 32.6381931 with `t` at the norm.
+
+`t**2 >= |v|**2` violated by 1e-8 lets `t` be 1e-4 short where `v` is 0, and the shortfalls add up over the cones. So no feasible point is as good as
+any of the four values, and every bound discopt certified (at most 18.913632446 on `emfl050_5_5`) is below the optimum. `DISCOPT_CONVEX_NORM_SLICES=0` restores the earlier order,
+box and tangent solve. A review found that the new solve had also loosened the refusal of a bound above a feasible point from 1e-9 to 1e-7 relative: a model
+wrongly judged convex could have been certified inside that band. It is 1e-9 again. A point on a segment is now no less
+feasible than its inner end, since one that misses a row by 1e-8 can be better than the optimum and would be refused. All four `emfl*` models still certify at 30 s. The box is cut with the value of a point
+that may miss a row by 1e-8, so the bound returned is also capped at that value.
+
+**W6, quotients with a constant numerator (`DISCOPT_RECIPROCAL_ATOMS`, `DISCOPT_KERNEL_UNI_REVERSE`).** Added after the
+issue's five items. The `ann_*_exp` networks write `tanh` as `1 - 2/(exp(2x) + 1)`. SCIP closes `ann_compressor_exp` in 133 nodes, and
+without its nonlinear propagation not in 13,976, which pointed at propagation. The cause was
+`_clear_divisions`: it turns `r = 2/(e + 1)` into `r*e + r == 2`, and bounding `r` from that subtracts two correlated
+terms. A box 0.001 wide in the model's one free variable left the second layer's arguments 2.4 wide. Now `c/D` with a
+sign-definite `D` stays `c * D**-1`, a logistic `c/(a exp(u) + b)` becomes a `tanh` (one bounded atom; the `exp` of
+`ann_peaks_exp` reaches 5.8e18, past the kernel's coefficient range), and node propagation carries a bound on
+`w = f(t)` back to `t` for monotone atoms. The `tanh` form is not used where the quotient's relative accuracy matters (inside a
+`log`, a root, a power, a denominator), because `1 - tanh(t)` is 0 in doubles from `t = 19`. On three generated
+two-layer networks: 791/316/1,901 nodes -> 157/49/339 with the rewrite -> 21/12/73 with the reverse step too (reverse
+step alone: 697/150/1,247). A denominator of integer variables only is still cleared: the integer-bilinear lift writes that product exactly.
+
+| 30 s | before | after |
+|---|---|---|
+| `ann_compressor_exp` | open, 5,839 nodes | 161 nodes, 4 s |
+| `ann_peaks_exp` | open, bound -147.4 of -6.563 | 2,641 nodes, 11 s |
+| `ann_fermentation_exp` | 283 nodes, 26 s | 11 nodes, 1 s |
+| `chenery` | open | 1,553 nodes, 10 s |
+
+Panels, 30 s, interleaved, 3 jobs, arms off / rewrite / rewrite and reverse. The 64 models with such a quotient outside
+the convex layout family: certified 30 / 32 / 33, none lost, nodes where both ends certify 29,537 -> 11,779, wall 96 ->
+68 s. The in-repo corpus plus a sample of 65 models with a univariate atom: 88 / 89 / 88 of 136. The rows that differ there
+(`batchs121208m`, `cvxnonsep_normcon30`, `rsyn0810m04m`) are convex-route runs that end at 29 to 31 s; alone on the machine
+`rsyn0810m04m` takes the same 266 nodes in every arm. Fourteen of the 49 layout
+models (`area/width` quotients), with W7 on as well: 7 certified in both arms, bounds up or down by under 2.
+
+**W7, affine products distributed over shared pairs.** `waterund*` has rows `x0*(x50 - x30) = c` next to rows with `x0*x50` and
+`x0*x30`; SCIP expands the first. Turning `DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS` on, bounding the clamp route's screen LP and
+looking up the lineq RLT multipliers were found here and in #2896 independently. Section 230 landed first and its versions ship.
+This issue's panel agrees with it: 54 models where the flag acts, certified 13 -> 15, none lost; `waterund08` 163.71 -> 164.41
+(of 164.49), `waterund11` 103.16 -> 104.73 (104.89).
+
+**W8, log terms collected by argument (`DISCOPT_COLLECT_LOG_TERMS`).** `ex6_2_14` had been filed as "no single cause", and its 6 nodes
+per second read as slow nodes. It is neither. The native kernel ran 14,935 nodes at 1,700 per second and declined: it had called a
+point tight whose lifted objective was -2.92 where the model's is above -0.70. Presolve writes `x*log(x/(a*x + y))` as a `centropy`
+node, and the kernel, built without the convex lift, gives that column an interval and no defining term, so its bound cannot
+converge; the solve then restarted in the Python tree. Splitting each quotient and adding up the multipliers of every log
+argument leaves a few univariate `t*log(t)` atoms and one-column products. The value is the same (1.5e-15 over 50 points). The
+coefficients are exact rationals, so only equal arguments merge. What decimal data leaves behind (`cesam2cent`: 157 products of
+size 5e-19) is dropped while its proved size over the box adds up to at most 1e-12; kept, it took that model's bound from 0.48 to -18.9.
+
+| 30 s | before | after | SCIP |
+|---|---|---|---|
+| `ex6_2_14` | open, bound -3.61 of -0.695 | 165 nodes, 1 s | 24,151 nodes, 42 s |
+| `ex6_2_9`, `ex6_2_10`, `ex6_2_11`, `ex6_2_12` | open | 511 to 847 nodes, 1 to 2 s | |
+| `ex6_2_13` | bound -0.529 | bound -0.21632 of -0.21621 | |
+| `ex6_2_5` | bound -650 | bound -145 of -70.8 | |
+| `cesam2cent` | bound -1,734 | bound 0.495 of 0.508 | |
+
+These are all the MINLPLib objectives (`.nl` files up to 1 MB) it changes. Constraint rows were tried and dropped: `contvar` 398,543 -> 411,497, `hda`
+-141,697 in three runs of three against one of three without, no certificate.
+
+**W9, RLT rows through a product with a sum (`DISCOPT_RLT_LINEQ_FORMS`).** `forest` is a 12-period stock with a price per period. Its
+bound never left the root's 20,417,192. A MILP over the kernel's own root rows, solved to optimality, gives 20,417,192 as well: no
+integer cut on those rows could have moved it, which explains the falsified cuts below. Adding the 12 stock balances times their price
+gives 16,300,021 as a plain LP. discopt has that row family (#1944) and it is on, but it wants a column for every
+pair `x_i x_j`, and the model writes the product as `price * (stock + inflows)`, one column. The row is then
+`w == price*y_1 + price*y_2`. The new pass takes known sums out of the balance, accepts a term fixed by its own
+equality, and emits the row when only existing products are left.
+
+`forest`, 30 s: root 20.42e6 -> 15.78e6 (SCIP 16.09e6), open at 41.8% -> certified in 21.9 s and 2,107 nodes (SCIP: 10 s, 4,661
+nodes). On six generated blending models of this form (4 periods, 4 feeds, fixed order costs; 20 s) certified 0 -> 6, in 4.6 to
+12.6 s, where the old bounds were 3% to 43% off. In MINLPLib the pattern is rare: of 1,128 models up to 150 kB it adds rows to `forest` and
+`gancns`, and in the in-repo corpus to none (at most 8 ms per build).
+
+*Rejected, expanding every such product.* It would give rows to 18 of those models instead of 2. At 15 s on the 18: no
+certificate gained or lost against the pass above, `forest` 14.60e6 -> 17.35e6 with 62 nodes instead of 780, `bayes2_*` a seventh of the nodes at the same bound,
+`tanksize` 321 -> 455 nodes, better only on `ex6_1_4` (75 -> 33). The new columns cost more than the rows give. `DISCOPT_COEF_TIGHTEN`
+does not move `forest`'s bound either.
+
+**Falsified: "the rest of that group is slow nodes".** The claim came from nodes per second over the whole solve. `forest` was W9.
+`heatexch_spec2` spends 15.6 of 20 s in local NLPs and its kernel gets one run of about 2.5 s;
+SCIP needs 28,831 nodes and 40 s. `ex7_3_5` spends its time in local NLPs, and its bound is 0.
+
+**Falsified: root MIP cuts in the native kernel, the narrower item SP-5 left open.** Aggregated and tableau c-MIR on the root LP, up to 20
+rounds, binding cuts kept as fixed rows. 25 s, one run each, bound at the end, without -> with:
+`ex1233` root 46,556 -> 98,800 (SCIP 134,684) but 144,850 -> 136,986; `ghg_1veh` root 1.53 -> 1.66, 7.506 -> 7.469;
+`forest` no root gain, half the nodes. A better root did not become a better tree. Not kept.
+
+**The incumbent on `p_ball_30b_5p_2d_m`.** 0.291435 is below SCIP's proven 0.291626 with the same integers. One row is over by 9.8e-5; its
+coefficients are 101, so it is inside the relative tolerance (1e-6 of the row's scale). Not a wrong answer.
+
+**What is left of the 35.** SCIP proved 23 of the 25 that discopt did not reliably close within 60 s before W8 and W9 (not `flay05m` and `waterund11`), so these reasons say what was
+tried, not that the models are out of reach. At 30 s 12 certify on the final code (`forest`, `ex6_2_14`, `ex7_3_4`, `ex8_1_5`, `ex8_1_6`,
+`hybriddynamic_varcc`, `squfl015-060`, `ann_compressor_exp`, `ann_peaks_exp`, `gilbert`, `watercontamination0202r`, `emfl050_3_3`);
+`clay0205m` did in one run (29.8 s) and not in another. No bound passed a reference. Re-run on all 35 together after merging main (3 jobs): the same 12, `clay0205m` not. Seven of them
+are this section's work; `ex7_3_4`, `ex8_1_5`, `ex8_1_6` and `hybriddynamic_varcc` are #2891's, and `squfl015-060` ends near the limit
+with or without it.
+
+**Full panel, all of the above together.** All 1,609 MINLPLib models with an `.nl` file, `main` at 636b3c2 against f13f843, 10 s, 3 jobs, arms
+back to back on each model: certified 672 -> 676 (14 gained, 10 lost), nodes on the 662 both certify 212,632 -> 180,378, wall 1,673 -> 1,665 s.
+No wrong value. One bound past a reference, `emfl050_5_5` (W5: the reference is below the exact optimum). The 24 models that
+differ, at 30 s and 3 repeats: 9 of the 10 lost certify every time, and `gastrans582_warm15` ends at the limit in both arms (0 of 3 on `main`, 2 of 3).
+Of the gained, 10 certify only with the change (`ann_compressor_exp`, `ann_peaks_exp`, `emfl050_3_3`, `emfl050_5_5`, `ex6_2_9`, `_10`, `_11`, `_12`, `_14`,
+`gilbert`). `sfacloc2_2_90` was first read as a cost of this change, 4,338 nodes against about 630 on `main` in two of three runs. That was wrong: `main` alone takes
+4,338 or 4,440 in 8 of 10 runs, and none of the change's five flags alters the count. `main`'s 630 comes from wall-clock timing inside the solve; which step was not traced.
+
+Of the open models 67 had a tighter bound and 53 a looser one. The 16 most suspicious were repeated, which found one fault: `ex7_2_3` 6,700 -> 2,900, from the
+atoms of W6. A row that also has a quotient of variables is multiplied through by that denominator, so an atom in it is one more
+factor. Such rows are cleared whole again. On the 35 models that rule touches, at 30 s: `ex7_2_3` 7,018 (`main` 7,013), `ghg_2veh`
+3.71 (3.87; 0 without the rule), no certificate lost.
+
+Looser at 30 s, both in 3-to-7-node searches, and both from the W6 atoms (`DISCOPT_RECIPROCAL_ATOMS=0` gives `main`'s bound): `hda` -52,890 -> -141,697
+(of -5,964) and `oil` -3.09 -> no bound (of -0.93), before the fix below. At 120 s both are level with `main`: `hda` -6,995.66 in both arms, `oil` -1.3457 against -1.3451. So the relaxation is
+not weaker; the root ends a little later. On `oil` it is over the LP size cap, and the only bound is the interval bound of the
+objective, which a node gets after its relaxation and its NLP. A Python-tree exit that has no bound now evaluates it once over the root box.
+With it `oil` reports -3.0879 again (3 of 3 at 30 s). It is a floor and rarely helps: of the 55 models that end on that tree without a bound at 10 s it gives one more,
+`deb9`, a trivial 0. `ex7_3_6` showed that withdrawing a refused point can turn a result into `infeasible` with its bound still attached; that is cleared now. The same atoms give `contvar` 171,260 -> 398,543 (of 809,150) and
+`ex8_4_8_bnd` 0.24 -> 0.68 (of 3.32). `squfl030-150` has no bound at 30 s where `main` has 31.7 of 430.6, because it is now proved convex and takes the convex
+route, whose root is slower; at 60 s the two are level (259 against 263).
+
+The panel is of f13f843. What came after, the rule for mixed rows and the bound at a bound-less exit, was run on the models it touches, not on the whole corpus.
+
+**How to go on (#2904).** Working down a list of names gave fixes of shrinking reach: W9 adds rows to 2 of 1,128 MINLPLib models. The follow-up
+issue ranks mechanisms over every open MINLPLib model first, and builds only what reaches at least 10 models from 3 families. The other 22:
+
+| models | reason |
+|---|---|
+| `m7_ar2_1`, `m7_ar3_1`, `m7_ar5_1`, `fo7_ar5_1`, `flay05m`, `clay0205hfsg` | big-M layout: about 6x node throughput needed (`scip-parity-plan.md` section 8.2), an engine project |
+| `p_ball_30b_5p_2d_m`, `p_ball_10b_7p_3d_m` | SP-9: SCIP's root bound is 0 too, the rest is throughput |
+| `portfol_shortfall050_68`, `portfol_robust100_09` | SP-12 falsified the missing separators. `portfol_robust100_09` at 30 s has no bound because the SOC master is still running; the in-house master gives -0.1079, and neither certifies in 120 s |
+| `mhw4d`, `wallfix`, `ex7_3_5` | W1: no provable box, or a zero bound inside one |
+| `powerflow0009r` | open before section 230's minor cuts |
+| `hvb11` | SP-8: the time goes before the tree |
+| `waterund08`, `waterund11` | W7 closes most of the gap. At 100 s and 44,635 nodes `waterund08` is still at 164.427 (needs 164.473; SCIP 821 nodes) |
+| `gsg_0001`, `ghg_1veh`, `ex1233`, `heatexch_spec2`, `pooling_digabel16` | no single component explains them; see the falsified items above |
+
+Falsified on the last two rows: on `waterund08` no single SCIP component is essential (separators off 2,451 nodes, OBBT off 1,841, presolve off
+1,103), and stripped of all three SCIP still needs only 5,671. Its nodes are not better: on boxes from 0.2 to 0.002 of the domain around the
+optimum the kernel's one-node bound is within 2.6 of SCIP's at the widest and 0.0005 at the narrowest. Branching settings (pseudocost
+weight, split point, SCIP's midness share of a term's violation) move the 6,000-node bound by under 0.07 on `waterund08`,
+and the midness share makes `gsg_0001` worse. Branching on original columns only does not help `gsg_0001` or `ghg_1veh`.

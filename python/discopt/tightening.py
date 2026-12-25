@@ -64,7 +64,12 @@ def _block_sizes(shapes: list[list[int]]) -> list[int]:
 
 
 def fbbt_box(
-    model: Model, *, max_iter: int = 20, tol: float = 1e-9, repr_: Any = None
+    model: Model,
+    *,
+    max_iter: int = 20,
+    tol: float = 1e-9,
+    repr_: Any = None,
+    incumbent: float | None = None,
 ) -> BoundTightening:
     """Tighten ``model``'s variable bounds with feasibility-based bound tightening.
 
@@ -87,6 +92,10 @@ def fbbt_box(
     repr_ : ModelRepr, optional
         A ``model_to_repr`` result for ``model`` the caller already built; built
         here when omitted.
+    incumbent : float, optional
+        A feasible objective value in the model's own sense. The box then holds every
+        feasible point at least that good, not every feasible point (#2893). Relaxed
+        by ``1e-9 * (1 + |incumbent|)``, as in :func:`probe_box`.
 
     Returns
     -------
@@ -111,7 +120,13 @@ def fbbt_box(
     orig_lb_arr = np.asarray(orig_lb, dtype=np.float64)
     orig_ub_arr = np.asarray(orig_ub, dtype=np.float64)
 
-    block_lb, block_ub = repr_.fbbt(max_iter=max_iter, tol=tol)
+    cutoff: float | None = None
+    if incumbent is None:
+        block_lb, block_ub = repr_.fbbt(max_iter=max_iter, tol=tol)
+    else:
+        margin = objective_sense_sign(model) * 1e-9 * (1.0 + abs(float(incumbent)))
+        cutoff = float(incumbent) + margin
+        block_lb, block_ub = repr_.fbbt_with_cutoff(max_iter, tol, cutoff)
     block_lb = np.asarray(block_lb, dtype=np.float64)
     block_ub = np.asarray(block_ub, dtype=np.float64)
 
@@ -151,6 +166,7 @@ def fbbt_box(
             max_iter=max_iter,
             tol=tol,
             probing=False,
+            incumbent=cutoff,
         )
         if delta["infeasible"]:
             return BoundTightening(lb=new_lb, ub=new_ub, infeasible=True, n_tightened=0)
