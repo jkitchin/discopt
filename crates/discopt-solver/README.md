@@ -30,7 +30,6 @@ assert_eq!(s.value(n)?, 3.0); // with x = 5/3
 - Start points, limits, gaps, a seed, an interrupt flag, a log callback, and every option
   of the NLP solver by name.
 - The bound is valid however a solve ends, and each point is checked on the model itself.
-
 - Multipliers and reduced costs (`multipliers`), constraints written only once a point
   breaks them (`solve_with`), the best few solutions (`solve_pool`), a local solve that
   claims nothing (`solve_local`), and a smallest set of constraints that has no solution

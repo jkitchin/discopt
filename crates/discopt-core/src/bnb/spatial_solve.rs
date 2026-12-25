@@ -67,6 +67,16 @@ const HUNT_AFTER: f64 = 0.25;
 const HUNT_AT: Duration = Duration::from_secs(10);
 const HUNT_MAX: Duration = Duration::from_secs(10);
 const HUNT_SHARE: f64 = 0.15;
+/// Time and nodes of one search near the best point, and the share of the time of all of
+/// them, which each one that finds nothing better halves.
+const NEAR_MAX: Duration = Duration::from_secs(2);
+const NEAR_NODES: usize = 200;
+const NEAR_SHARE: f64 = 0.1;
+/// Least time before the first, and least share of the integers one of them fixes.
+const NEAR_AFTER: Duration = Duration::from_millis(500);
+const NEAR_FIXED: f64 = 0.3;
+/// Share of the integers fixed where the relaxation does not say which.
+const NEAR_RANDOM: f64 = 0.6;
 /// Boxes of a dive given to the local solver, as `heuristics.nl_dive` does.
 const DIVE_LEAVES: usize = 8;
 /// Local solves of a continuous model from points spread over its box.
@@ -351,6 +361,11 @@ pub(super) struct LocalSearch<'a> {
     pub(super) relaxed: Option<Vec<f64>>,
     /// Whether [`Self::hunt`] has run.
     hunted: bool,
+    /// Time in [`Self::near_best`], its calls since the last better point, and the state
+    /// of its random choices.
+    near: Duration,
+    near_failed: u32,
+    random: u64,
 }
 
 impl<'a> LocalSearch<'a> {
@@ -377,6 +392,9 @@ impl<'a> LocalSearch<'a> {
             improvements: 0,
             relaxed: None,
             hunted: false,
+            near: Duration::ZERO,
+            near_failed: 0,
+            random: 0x9e37_79b9_7f4a_7c15,
         }
     }
 
@@ -400,8 +418,14 @@ impl<'a> LocalSearch<'a> {
         points: &mut Points,
     ) -> Option<(f64, Vec<f64>)> {
         let found = self.improve_near(x, incumbent, points);
-        if found.is_some() || self.hunted || points.best.is_some() {
+        if found.is_some() {
             return found;
+        }
+        if points.best.is_some() {
+            return self.near_best(x, incumbent?, points);
+        }
+        if self.hunted {
+            return None;
         }
         let wait = self.deadline.map_or(HUNT_AT, |d| {
             let whole = d.saturating_duration_since(self.started);
@@ -413,6 +437,127 @@ impl<'a> LocalSearch<'a> {
         self.hunt(points)?;
         let best = points.best.as_ref()?;
         Some((points.value()?, best.x.clone()))
+    }
+
+    /// A random number in `0..1`.
+    fn unit(&mut self) -> f64 {
+        self.random ^= self.random << 13;
+        self.random ^= self.random >> 7;
+        self.random ^= self.random << 17;
+        (self.random >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    /// Search near the best point for a share of the time. With integers: those where it
+    /// agrees with the relaxation's `x` are fixed (RINS, Danna et al. 2005), or a random
+    /// part of them where too few agree or that found nothing, and the rest is searched
+    /// with a few nodes. Without: a local solve from a random point.
+    fn near_best(
+        &mut self,
+        x: &[f64],
+        incumbent: f64,
+        points: &mut Points,
+    ) -> Option<(f64, Vec<f64>)> {
+        let begun = Instant::now();
+        let elapsed = begun - self.started;
+        let spent = self.spent;
+        let share = NEAR_SHARE / f64::from(1u32 << self.near_failed.min(5));
+        if elapsed < NEAR_AFTER || self.near > elapsed.mul_f64(share) {
+            return None;
+        }
+        let left = (self.deadline).map_or(NEAR_MAX, |d| d.saturating_duration_since(begun));
+        let end = begun + NEAR_MAX.min(left.mul_f64(NEAR_SHARE));
+        let better = if self.integer.contains(&true) {
+            self.sub_search(x, incumbent, end, points)
+        } else {
+            let from = self.anywhere(self.near_failed as usize);
+            let (lo, hi) = (self.lo.clone(), self.hi.clone());
+            self.try_from(&from, (&lo, &hi), end, points)
+        };
+        let took = begun.elapsed();
+        self.near += took;
+        self.spent = spent + took;
+        if better.is_none_or(|v| v >= incumbent) {
+            self.near_failed += 1;
+            return None;
+        }
+        self.near_failed = 0;
+        self.improvements += 1;
+        Some((points.value()?, points.best.as_ref()?.x.clone()))
+    }
+
+    /// A short tree search with some integers fixed at the best point.
+    fn sub_search(
+        &mut self,
+        x: &[f64],
+        incumbent: f64,
+        end: Instant,
+        points: &mut Points,
+    ) -> Option<f64> {
+        let n = self.lo.len();
+        if self.model.variables.len() != n {
+            return None; // propagation works on whole variables
+        }
+        let best = points.best.as_ref()?.x.clone();
+        let free = |j: &usize| self.integer[*j] && self.lo[*j] < self.hi[*j];
+        let open: Vec<usize> = (0..n).filter(free).collect();
+        let mut fixed: Vec<usize> = (open.iter().copied())
+            .filter(|&j| (x[j] - best[j]).abs() < 0.1)
+            .collect();
+        let few = (fixed.len() as f64) < NEAR_FIXED * open.len() as f64;
+        if few || fixed.len() == open.len() || self.near_failed % 2 == 1 {
+            fixed = open;
+            fixed.retain(|_| self.unit() < NEAR_RANDOM);
+        }
+        let mut at: Vec<Interval> = (self.lo.iter().zip(&self.hi))
+            .map(|(&l, &u)| Interval::new(l, u))
+            .collect();
+        for j in fixed {
+            at[j] = Interval::new(best[j], best[j]);
+        }
+        let at = fbbt_from_until(self.model, at, FBBT_SWEEPS, FBBT_TOL, Some(end));
+        if any_empty_beyond(&at, 0.0) {
+            return None;
+        }
+        let lo: Vec<f64> = at.iter().map(|i| i.lo).collect();
+        let hi: Vec<f64> = at.iter().map(|i| i.hi).collect();
+        let mut build = build_spatial_spec(self.model, &lo, &hi, Some(end)).ok()?;
+        if (build.sense_sign, build.offset) != (points.sign, points.offset) {
+            return None;
+        }
+        attach_form_row_ranges(&mut build.spec);
+        let config = SpatialTreeConfig {
+            deadline: Some(end),
+            max_nodes: NEAR_NODES,
+            mip_cut_rounds_root: 0, // they would prove nothing here
+            initial_incumbent: Some(incumbent),
+            obj_offset: build.offset,
+            ..default_tree_config(&build.spec)
+        };
+        let mut found = None;
+        let points = RefCell::new(points);
+        let mut price = |x: &[f64], _lp: f64| match points.borrow_mut().offer(x) {
+            Some(value) => {
+                found = Some(found.map_or(value, |f: f64| f.min(value)));
+                IncumbentPrice::Value(value)
+            }
+            None => IncumbentPrice::Reject,
+        };
+        // Its integers fixed near a node's point, as in the search itself.
+        let mut hooked = None;
+        let mut hook = |x: &[f64], incumbent: Option<f64>| {
+            let better = self.improve_near(x, incumbent, &mut points.borrow_mut())?;
+            hooked = Some(better.0);
+            Some(better)
+        };
+        solve_spatial_tree_watched(
+            &build.spec,
+            &config,
+            &lp_options(),
+            Some(&mut hook as &mut PrimalHook),
+            Some(&mut price),
+            None,
+        );
+        [found, hooked].into_iter().flatten().reduce(f64::min)
     }
 
     /// The local solves from the middle of the box and near the points of the search gave
@@ -566,31 +711,28 @@ impl<'a> LocalSearch<'a> {
     /// Local solves from points spread over the box, where it is open near 0.
     fn many_starts(&mut self, end: Instant, points: &mut Points) -> Option<f64> {
         let (lo, hi) = (self.lo.clone(), self.hi.clone());
-        let mut state = 0x9e37_79b9_7f4a_7c15u64;
-        let mut unit = || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            (state >> 11) as f64 / (1u64 << 53) as f64
-        };
         for k in 0..MAX_STARTS {
             if crate::clock::past(end) {
                 return None;
             }
-            // Open ends: a reach of 1, 10, 100 and 1000 in turn.
-            let reach = 10f64.powi((k % 4) as i32);
-            let x0: Vec<f64> = (lo.iter().zip(&hi))
-                .map(|(&l, &u)| {
-                    let near = 0f64.clamp(l, u);
-                    let (l, u) = (l.max(near - reach), u.min(near + reach));
-                    l + unit() * (u - l)
-                })
-                .collect();
+            let x0 = self.anywhere(k);
             if let Some(v) = self.try_from(&x0, (&lo, &hi), end, points) {
                 return Some(v);
             }
         }
         None
+    }
+
+    /// The `k`-th random point of the box. Open ends reach 1, 10, 100 and 1000 in turn.
+    fn anywhere(&mut self, k: usize) -> Vec<f64> {
+        let reach = 10f64.powi((k % 4) as i32);
+        (0..self.lo.len())
+            .map(|j| {
+                let near = 0f64.clamp(self.lo[j], self.hi[j]);
+                let (l, u) = (self.lo[j].max(near - reach), self.hi[j].min(near + reach));
+                l + self.unit() * (u - l)
+            })
+            .collect()
     }
 
     /// Before the search: solve with the integers free, then from that point.
@@ -781,6 +923,15 @@ impl<'a> LocalSearch<'a> {
     }
 }
 
+fn lp_options() -> SimplexOptions {
+    SimplexOptions {
+        warm_flip_boxed: true,
+        dual_perturb_first: kernel_perturb_first_default(),
+        dual_dse_exact_start: kernel_dse_exact_start(),
+        ..SimplexOptions::default()
+    }
+}
+
 /// Time the root tightening may take: a tenth of what is left.
 fn tightening_time(deadline: Option<Instant>) -> Duration {
     deadline.map_or(TIGHTEN_MAX, |d| {
@@ -808,6 +959,7 @@ pub fn default_tree_config(spec: &SpatialKernelSpec) -> SpatialTreeConfig {
         uni_cut_rounds_root: 300,
         uni_cut_rounds_node: 3,
         minor_cut_rounds_root: 60,
+        mip_cut_rounds_root: 40,
         int_fix_probe: true,
         spatial_score: true,
         spatial_pscost_weight: 0.9,
@@ -1007,12 +1159,7 @@ pub fn solve_spatial_with(
     let mut build = build_spatial_spec(model, &lo, &hi, deadline)?;
     let (sign, offset) = (build.sense_sign, build.offset);
     attach_form_row_ranges(&mut build.spec);
-    let lp = SimplexOptions {
-        warm_flip_boxed: true,
-        dual_perturb_first: kernel_perturb_first_default(),
-        dual_dse_exact_start: kernel_dse_exact_start(),
-        ..SimplexOptions::default()
-    };
+    let lp = lp_options();
 
     // The search adopts a point only at the value the model gives it, and only if
     // the model accepts it. The best such point is kept here, integers rounded.
@@ -1327,6 +1474,52 @@ mod tests {
             assert_eq!(s.status, SolveStatus::Optimal);
             assert!((s.objective.unwrap() + 585.2).abs() <= 0.06);
         }
+    }
+
+    /// From a poor point the searches near it reach a better one, and any point they
+    /// return is one the model accepts at the value they name.
+    #[test]
+    fn searches_near_a_poor_point_improve_it() {
+        let m = load("nvs13");
+        let best = solve(&m);
+        let (x, value) = (best.x.unwrap(), best.objective.unwrap());
+        let mut check = PointCheck::new(&m).unwrap();
+        let poor = (0..x.len())
+            .flat_map(|j| [(j, -2.0), (j, 2.0), (j, -3.0), (j, 3.0)])
+            .find_map(|(j, by)| {
+                let mut y = x.clone();
+                y[j] += by;
+                check.check(&y).ok().filter(|p| p.objective > value + 1.0)
+            })
+            .expect("a feasible neighbour");
+        let mut points = Points {
+            check,
+            count: 1,
+            sign: 1.0,
+            offset: 0.0,
+            best: Some(poor.clone()),
+        };
+        let (lo, hi) = root_box(&m, None).unwrap();
+        points.offset = build_spatial_spec(&m, &lo, &hi, None).unwrap().offset;
+        let mut never = Fixed(vec![f64::NAN; m.n_vars], vec![true; m.n_vars], 0);
+        let mut search = LocalSearch::new(&m, &mut never, (lo, hi), None);
+        search.started = Instant::now() - Duration::from_secs(3600);
+        let mut at = points.value().unwrap();
+        for _ in 0..6 {
+            search.near_failed = search.near_failed.min(1);
+            if let Some((v, y)) = search.near_best(&x, at, &mut points) {
+                assert!(v < at);
+                assert_eq!(points.offer(&y), Some(v));
+                at = v;
+            }
+        }
+        assert!(search.near > Duration::ZERO);
+        let reached = points.best.unwrap().objective;
+        assert!(
+            reached < poor.objective - 0.5,
+            "{reached} {}",
+            poor.objective
+        );
     }
 
     #[test]
