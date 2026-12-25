@@ -379,14 +379,18 @@ mod tests {
         assert!(n_checks > 100_000, "only {n_checks} checks");
     }
 
-    /// A loop that ran and kept no cut leaves the search as it was: same nodes, same bounds,
-    /// same strong-branching budget. Only the LPs it solved are counted on top.
+    /// A loop that ran and kept no cut leaves the search as it was: same nodes, same bounds.
+    /// (Its pivots and wall time are also kept out of the strong-branching budgets; LPs this
+    /// small sit at the clamped minimum, so that part is not exercised here.)
     #[test]
     fn a_rejected_loop_leaves_no_trace_in_the_search() {
         let mut rng = Rng(0x2904_0001);
         let (mut rejected, mut kept) = (0usize, 0usize);
         for case in 0..200 {
             let s = spec(&mut rng);
+            // A far-off starting value on half of the cases: the share of that gap the cuts
+            // would have to close is out of their reach.
+            let start = (case % 2 == 1).then_some(1e3);
             let run = |rounds: usize| {
                 let config = SpatialTreeConfig {
                     mip_cut_rounds_root: rounds,
@@ -396,6 +400,7 @@ mod tests {
                     warm_start_children: true,
                     deterministic: true,
                     max_nodes: 500,
+                    initial_incumbent: start,
                     ..Default::default()
                 };
                 solve_spatial_tree(&s, &config, &SimplexOptions::default())
@@ -413,8 +418,8 @@ mod tests {
             }
         }
         eprintln!("{rejected} rejected, {kept} kept");
-        assert!(rejected >= 5, "only {rejected} rejected loops");
-        assert!(kept >= 5, "only {kept} loops kept cuts");
+        assert!(rejected >= 50, "only {rejected} rejected loops");
+        assert!(kept >= 50, "only {kept} loops kept cuts");
     }
 
     /// The slack substitution: a cut stated over a row's slack and the same cut stated over

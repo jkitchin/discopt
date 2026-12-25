@@ -180,6 +180,8 @@ in the audit.
 
 <!-- live-solver-math-gates: 91 -->
 
+_91 -> 91 (2026-12-25, #2904): `DISCOPT_KERNEL_MIP_CUTS` was added and graduated default ON in the same PR, so it never counted (its row, at the end)._
+
 _92 -> 91 (2026-12-24, #2896): `DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS` graduated default ON on its section 5 panel. `DISCOPT_KERNEL_MINOR_CUTS` was added and graduated default ON in the same PR, so it never counted (its row, at the end)._
 
 _91 -> 91 (2026-12-24, #2893): `DISCOPT_RECIPROCAL_ATOMS`, `DISCOPT_KERNEL_UNI_REVERSE`, `DISCOPT_COLLECT_LOG_TERMS`, `DISCOPT_RLT_LINEQ_FORMS`, `DISCOPT_CONVEX_NORM_SLICES` and `DISCOPT_CONVEX_CHARGE_REL` were added and graduated default ON in the same PR, so they never counted (their rows, at the end)._
@@ -2056,3 +2058,10 @@ both arms at 30 s), orth_d3m6_pl and orth_d4m6_pl about 10 % looser.
 | flag | what | evidence | state |
 |---|---|---|---|
 | `DISCOPT_KERNEL_MINOR_CUTS` (`solver._kernel_minor_cut_rounds`; Rust `bnb/minor_cuts.rs`, `spatial_tree.rs` `minor_cut_loop`; stat `tree/minor_cuts_kept`) | Up to 60 root rounds of `v'Mv >= 0` cuts on the 3x3 moment block of a product whose factors both have a lifted square. Global rows with exact coefficients; the binding ones are inherited. Bound-changing. | 150 instances at 30 s: 0 wrong, certified 62 / 62, nodes where both certify 39,355 -> 39,126. powerflow0014r 0 -> 8,046 (best 8,083), powerflow0030r 0 -> 572.8 (576.9). Performance-plan section 230. | **Graduated** -- default ON, `=0` opts out. |
+
+
+### Row added 2026-12-25 (#2904: root c-MIR cuts)
+
+| flag | what | evidence | state |
+|---|---|---|---|
+| `DISCOPT_KERNEL_MIP_CUTS` (`solver._kernel_mip_cut_rounds`; Rust `bnb/kernel_mip_cuts.rs`, `spatial_tree.rs` `mip_cut_loop`; stat `tree/mip_cuts_kept`) | Up to 40 root rounds of path and tableau c-MIR cuts of the main tree's root LP, kept when they close 20% of the root gap. Box-local rows. Bound-changing. | 223 instances at 30 s: 0 wrong, certified 89 -> 91 (eniplac on every run, the other near the limit), none lost. cecil_13 ends looser. Performance-plan section 232. | **Graduated** -- default ON, `=0` opts out. |

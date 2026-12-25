@@ -30079,3 +30079,71 @@ Falsified on the last two rows: on `waterund08` no single SCIP component is esse
 optimum the kernel's one-node bound is within 2.6 of SCIP's at the widest and 0.0005 at the narrowest. Branching settings (pseudocost
 weight, split point, SCIP's midness share of a term's violation) move the 6,000-node bound by under 0.07 on `waterund08`,
 and the midness share makes `gsg_0001` worse. Branching on original columns only does not help `gsg_0001` or `ghg_1veh`.
+
+## 232. Which SCIP mechanisms the open bounds need, and root c-MIR cuts in the kernel (#2904, 2026-12-25)
+
+**S1, the population.** MINLPLib at 30 s, 3 jobs, SCIP 10.0 against f13f843 (`main` at 636b3c2 plus #2893). On the first 1,141 models, those with a known
+optimum or a dual bound within 1% of the best point, SCIP proves 770 and discopt 673; 97 are open. The other 468 (wide open in the library) are still to be run to the end.
+discopt's bound is behind on 89 of the 97; on the other 8 only the point is.
+
+**S2, the ranking.** SCIP's root (`limits/nodes=1`) as shipped and with one thing off: aggregation, Gomory, RLT, minor, quadratic, perspective, the other
+separators, pairs of them, all of them, OBBT, nonlinear propagation, presolve, restarts. 1,910 comparisons, 11 failed runs (nearly all SCIP
+crashing on `gastrans582` with presolve off). A mechanism counts for a model when switching it off opens SCIP's root gap by more than 0.1% of
+the optimum and by more than 20% of discopt's shortfall (discopt's root gap less SCIP's; on the tree group SCIP's own root gap). The groups are by where discopt is behind. Models/families:
+
+| mechanism off | root behind (20/15) | tree behind (22/16) | convex route (35/9) |
+|---|---|---|---|
+| all separators | 13/11 | 2/2 | 19/6 |
+| **aggregation + Gomory** | **12/11** | 1/1 | 18/5 |
+| presolve | 10/8 | 0 | 6/3 |
+| RLT + aggregation | 8/6 | 1/1 | 9/4 |
+| aggregation | 5/4 | 1/1 | 9/4 |
+| Gomory | 3/3 | 1/1 | 10/3 |
+| RLT | 2/1 | 0 | 0 |
+| nonlinear propagation | 2/2 | 2/2 | 0 |
+| OBBT | 1/1 | 4/4 | 0 |
+| quadratic | 1/1 | 1/1 | 0 |
+| minor | 0 | 1/1 | 0 |
+| perspective | 0 | 0 | 2/1 |
+| restarts, bilinear, quotient | 0 | 0 | 0 |
+
+19 more (9 families, 9 of the models `gastrans582`) have no bound at all, and one has no reference. Aggregation and Gomory
+stand in for each other: singly they reach 5 and 3 models, together 12. That is why one-at-a-time ablations had not shown it.
+
+**S3, the first group: aggregation + Gomory.** The kernel's node LP read no integrality; only branching did. Entry experiment: the kernel's own root
+rows, envelopes included, as a MILP. HiGHS's root on it closes most of what SCIP's does on `chp_shorttermplan1a` (194.3 -> 209.7, SCIP 214.1),
+`eniplac` (-179,087 -> -136,786, SCIP about the optimum), `ex1233` (46,556 -> 58,912, MILP optimum 111,038, SCIP 110,918) and `blend721`. On `carton7` and `carton9` it does
+not (40 and 46 against 129 and 164): there rows are missing.
+
+Built: `crates/discopt-core/src/bnb/kernel_mip_cuts.rs` runs the MILP engine's path and tableau c-MIR separators on the root LP of the main tree, and writes the
+cuts over the structural columns. They read the box's envelope rows, so they are local to it. Validity test: 997 cuts at 464,912 true points of their boxes, none cut off. The
+loop stops at 2 pivots per row and column, 10% of the time left, or 3 rounds without progress, and keeps its cuts when they close 20% of the
+root gap (1% of the objective without an incumbent). `DISCOPT_KERNEL_MIP_CUTS`, default ON.
+
+**S4, the panel.** All 223 models S1 had solved that reach the kernel with integers, 30 s, 3 jobs, arms interleaved, one repetition. 111 were used while
+building; 112 were held out until the design was fixed.
+
+| | certified off -> on | wrong | nodes, both certify | wall, both certify |
+|---|---|---|---|---|
+| used while building (111) | 83 -> 85 | 0 | 84,945 -> 70,216 | 594 -> 577 s |
+| held out (112) | 6 -> 6 | 0 | 2,398 -> 2,434 | 71 -> 70 s |
+
+One of the two gains is real: `eniplac` (30 s open -> 13 s, 169 nodes) certifies in every run with the cuts and in none without. The other, `sfacloc2_2_80`, ends near the limit in both arms. No certificate was lost.
+The reach is narrow: cuts are kept on 13 of the 111 and on 3 of the 112. On the 8 of those that both arms certify, nodes go 16,576 -> 4,460 at the same wall. `chp_shorttermplan1a` ends at 212.2 instead of 196.9 (of 221.2).
+`cecil_13` is the known cost: its root closes 59% of the gap, but with 39 more rows a node the tree does half the nodes and ends at -118,400 against -116,700 (of -115,656), 3 of 3 runs. So the cuts pay
+where SCIP's do and the group's other members stay open for the reasons above; it is not a general fix.
+
+Three faults found on the way, all of them the loop changing a search it kept no cut in. (1) `solve_kwargs` also reaches the seed and LNS sub-solves, where cuts prove nothing and changed the point
+found. (2) The rejected loop's better bound stayed on the root node and re-ordered the tree. (3) Its pivots and wall time entered the per-node averages that size strong branching, so
+the pass was judged too dear at node 1 and skipped: `sfacloc2_2_80` lost its certificate in all 8 runs until (3) was fixed. All three are fixed; the figures above are from after. Separating again every tenth node
+gained nothing and was removed. The same time test makes `sfacloc2_2_90` take 4,338 nodes or about 1,900 (section 231 left that open).
+
+**The other groups.**
+
+- *Presolve, 10 models/8 families: not one mechanism, not built.* Steps switched off one at a time at SCIP's root on those 10 (110 runs), counted when at least a quarter of presolve's effect goes:
+  dual reductions 7/6, probing 4/4, nonlinear 4/3, linear 3/3, aggregation 3/3, linear dual presolve 3/3. None reaches 10. `carton7` and `carton9` need dual reductions, nonlinear
+  presolve and component splitting together; on `crudeoil_lee2_05` any change moves the root, so it says little.
+- *Aggregation + Gomory on the convex route, 18/5 (clay, layout, rsyn, slay, squfl): already falsified.* Section 156 (SP-12) built nothing for the same reason: on 17 of the 18 discopt's 30 s bound is past
+  SCIP's root bound, so the gap is the tree's.
+- *Tree behind, 22/16:* no mechanism reaches more than 4 models. Recorded only.
+- *No bound, 19/9:* `gastrans582` is 9 of them; SCIP needs none of the listed mechanisms there. Recorded only.

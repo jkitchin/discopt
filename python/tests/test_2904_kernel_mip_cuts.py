@@ -31,7 +31,10 @@ def _fixed_charge(seed: int, n: int = 8):
     grade = [float(g) for g in rng.uniform(0.5, 3.5, n)]
     m.subject_to(sum(grade[i] * x[i] for i in range(n)) <= q * total)
     m.minimize(
-        sum(float(rng.uniform(20, 60)) * y[i] + float(rng.uniform(0.2, 1.0)) * x[i] for i in range(n))
+        sum(
+            float(rng.uniform(20, 60)) * y[i] + float(rng.uniform(0.2, 1.0)) * x[i]
+            for i in range(n)
+        )
         + 4.0 * q
     )
     return m

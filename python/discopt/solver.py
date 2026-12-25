@@ -17045,11 +17045,20 @@ def _kernel_minor_cut_rounds() -> int:
 def _kernel_mip_cut_rounds() -> int:
     """``DISCOPT_KERNEL_MIP_CUTS`` -- root rounds of c-MIR cuts in the native spatial kernel
     (#2904; ``SpatialTreeConfig::mip_cut_rounds_root``,
-    ``crates/discopt-core/src/bnb/kernel_mip_cuts.rs``). ``0`` when off (the default).
+    ``crates/discopt-core/src/bnb/kernel_mip_cuts.rs``). ``0`` when off.
+
+    The kernel's node LP read no integrality: only branching did. This runs the MILP
+    engine's path and tableau c-MIR separators (SCIP's ``aggregation`` and ``gomory``) on
+    the root LP of the MAIN tree, its envelope rows included, and keeps the cuts when they
+    close a fifth of the root gap. Otherwise the search is the one without them.
+
+    **Graduated (#2904)**, default ON; ``=0`` opts out. Panel in ``performance-plan.md``
+    section 232: 223 instances at 30 s, 0 wrong, eniplac gained and no certificate lost on
+    repeats. Known cost: more rows per node LP (cecil_13 ends with a looser bound at 30 s).
     """
     from discopt.solver_tuning import _env_flag
 
-    return 40 if _env_flag("DISCOPT_KERNEL_MIP_CUTS", default=False) else 0
+    return 40 if _env_flag("DISCOPT_KERNEL_MIP_CUTS", default=True) else 0
 
 
 def _kernel_int_probe_enabled() -> bool:
