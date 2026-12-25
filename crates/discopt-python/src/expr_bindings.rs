@@ -1797,6 +1797,7 @@ impl PyModelRepr {
         let opts = SubstOptions {
             nonlinear_affine,
             bound_fixed,
+            ..SubstOptions::default()
         };
 
         if !self.complementarities.is_empty() {
@@ -1832,14 +1833,7 @@ impl PyModelRepr {
         // final model too, so no model is held whole twice (MINLPLib
         // acopf_caseactivsg25k_qcqp peaked at 5.7 GB this way, 3.9 GB unreduced).
         let reduced = models.pop().expect("seeded with the input model");
-        models.push(ModelRepr {
-            arena: discopt_core::expr::ExprArena::new(),
-            objective: discopt_core::expr::ExprId(0),
-            objective_sense: reduced.objective_sense,
-            constraints: Vec::new(),
-            variables: reduced.variables.clone(),
-            n_vars: reduced.n_vars,
-        });
+        models.push(variable_table(&reduced));
         Ok((
             PyModelRepr {
                 n_builder_constraints: 0,
@@ -1855,6 +1849,69 @@ impl PyModelRepr {
                 refused: None,
             },
         ))
+    }
+
+    /// Shrink the model (`discopt_core::presolve::shrink`, #2892): bound propagation,
+    /// implied and parallel rows, substitution and integer probing, to a fixed point.
+    ///
+    /// Returns `(reduced_repr, chain, stats)`, `chain` as in :meth:`substitute` and
+    /// `stats` a dict of counts plus `infeasible`. Refuses like :meth:`substitute`.
+    /// `probe=False` skips the probing.
+    #[pyo3(signature = (time_limit=None, probe=true))]
+    fn shrink(
+        &self,
+        py: Python<'_>,
+        time_limit: Option<f64>,
+        probe: bool,
+    ) -> PyResult<(PyModelRepr, PySubstitutionChain, PyObject)> {
+        use discopt_core::presolve::{shrink_model, ShrinkOptions, ShrinkStats};
+
+        let (reduced, chain, st) = if self.complementarities.is_empty() {
+            let mut opts = ShrinkOptions {
+                deadline: time_limit
+                    .filter(|t| t.is_finite() && *t >= 0.0)
+                    .map(|t| std::time::Instant::now() + std::time::Duration::from_secs_f64(t)),
+                ..ShrinkOptions::default()
+            };
+            if !probe {
+                opts.max_probe_rounds = 0;
+            }
+            let inner = &self.inner;
+            let (mut models, chain, st) = py.allow_threads(|| shrink_model(inner, opts));
+            let reduced = models.pop().expect("the result is the last model");
+            models.push(variable_table(&reduced));
+            let chain = PySubstitutionChain {
+                models,
+                chain,
+                refused: None,
+            };
+            (reduced, chain, st)
+        } else {
+            let chain = PySubstitutionChain {
+                models: vec![variable_table(&self.inner)],
+                chain: Vec::new(),
+                refused: Some("model carries complementarity relations".to_string()),
+            };
+            (self.inner.clone(), chain, ShrinkStats::default())
+        };
+        let d = PyDict::new(py);
+        d.set_item("rounds", st.rounds)?;
+        d.set_item("rows_implied", st.rows_implied)?;
+        d.set_item("rows_parallel", st.rows_parallel)?;
+        d.set_item("equalities_merged", st.equalities_merged)?;
+        d.set_item("probed", st.probed)?;
+        d.set_item("probe_fixed", st.probe_fixed)?;
+        d.set_item("probe_equivalences", st.probe_equivalences)?;
+        d.set_item("infeasible", st.infeasible)?;
+        let repr = PyModelRepr {
+            n_builder_constraints: 0,
+            inner: reduced,
+            complementarities: self.complementarities.clone(),
+            initial_point: Vec::new(),
+            suffixes: Vec::new(),
+            array_row_cache: Default::default(),
+        };
+        Ok((repr, chain, d.into_any().unbind()))
     }
 
     /// Evaluate the objective and the maximum constraint/bound violation of a
@@ -1895,6 +1952,18 @@ impl PyModelRepr {
             }
         }
         Ok((obj, max_con, max_bnd))
+    }
+}
+
+/// `model`'s variable table alone, all that a postsolve reads of it.
+fn variable_table(model: &ModelRepr) -> ModelRepr {
+    ModelRepr {
+        arena: discopt_core::expr::ExprArena::new(),
+        objective: discopt_core::expr::ExprId(0),
+        objective_sense: model.objective_sense,
+        constraints: Vec::new(),
+        variables: model.variables.clone(),
+        n_vars: model.n_vars,
     }
 }
 

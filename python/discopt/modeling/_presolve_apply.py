@@ -2,9 +2,11 @@
 
 discopt's Rust presolve finds reductions a reference solver applies, but the solve
 consumed only the tightened *bounds*: the relaxation is built from the Python model,
-which never saw them. This module closes the loop for the substitution pass
-(``ModelRepr.substitute``, ``crates/discopt-core/src/presolve/substitute.rs``), which
-ports SCIP's linear-constraint aggregations:
+which never saw them. This module closes the loop: ``ModelRepr.shrink``
+(``crates/discopt-core/src/presolve/shrink.rs``, #2892) runs bound propagation, drops
+implied and parallel rows, probes integer columns and substitutes, to a fixed point.
+Its substitution pass (``presolve/substitute.rs``) ports SCIP's linear-constraint
+aggregations:
 
 * doubleton aggregation, ``x = m * y + q`` from a two-column equality, substituted
   out of every row and the objective (``SCIPaggregateVars``), integer ``x`` included
@@ -14,7 +16,7 @@ ports SCIP's linear-constraint aggregations:
 
 The route:
 
-1. build the model's ``ModelRepr`` and substitute to a fixed point;
+1. build the model's ``ModelRepr`` and shrink it to a fixed point;
 2. rebuild a Python model from the reduced repr and solve **that** (a nested
    ``Model.solve``, so every route and guard applies to it);
 3. lift its point through the postsolve chain into the original columns and verify
@@ -23,7 +25,9 @@ The route:
    guard);
 4. report the reduced solve's bound unchanged.
 
-Exactness. The substitution is an equivalence up to one sound relaxation: each eliminated
+Exactness. Propagated bounds, dropped rows and probing results are implied by the
+original rows and box and need no postsolve (``shrink.rs``, "Exactness"). The
+substitution is an equivalence up to one sound relaxation: each eliminated
 column is ``x = c * y + o``, a constant, or (multi-aggregation) an affine form in
 surviving columns; a doubleton's box is transferred exactly onto ``y`` (rounded
 inward for an integer ``y``, which takes only integral values), a multi-aggregated
@@ -49,7 +53,8 @@ found since: an affine substitution into a nonlinear term puts the source column
 twice, and interval arithmetic widens every enclosure through it (on ``st_e32`` an
 ``exp`` argument went to [-2747, 2740] and the native kernel refused the model).
 ``substitute.rs`` now eliminates by an affine map only columns that occur in linear
-positions alone. See performance-plan §154.
+positions alone, or that share no row with their source where either is nonlinear.
+See performance-plan §154 and §228.3.
 
 Default OFF (``DISCOPT_PRESOLVE_APPLY=1`` opts in): its panel failed CLAUDE.md §5
 bar 1 on one instance; see :func:`apply_enabled` and the flag-retirement audit row.
@@ -71,13 +76,12 @@ logger = logging.getLogger(__name__)
 
 FLAG = "DISCOPT_PRESOLVE_APPLY"
 
-#: Substitution sweeps (``substitute_to_fixpoint``): it saturates in two on the
-#: instances measured for #888.
-_MAX_SWEEPS = 8
 #: Share of the remaining time limit the build may take. A sweep that would start
 #: later does not run (the chain so far is still exact). Without it the build took
-#: 42 s of a 30 s limit on MINLPLib acopf_caseactivsg25k_qcqp (15 passes).
-_BUILD_SHARE = 0.25
+#: 42 s of a 30 s limit on MINLPLib acopf_caseactivsg25k_qcqp (15 passes). 10%, not the
+#: earlier 25%, since the pass probes (#2892): five of 495 models used up any budget, and
+#: the gastrans582 models need 0.3 s.
+_BUILD_SHARE = 0.10
 #: The route runs only when the pass removes at least this share of the model's
 #: scalar columns: the property that selected its graduation panel (264 MINLPLib
 #: instances, performance-plan §154.4). Below it (about 320 MINLPLib instances) it
@@ -154,7 +158,7 @@ def _role2_build_budget(share: float, left: float, deterministic: bool) -> float
     """The build's wall budget: ``share`` of what is left, a role-2 slice (#912,
     #1187), since it decides how many substitution sweeps run and so which reduced
     model is solved. Under ``deterministic`` it is ``left``, the solve's own role-1
-    remainder: the sweeps are then capped by ``_MAX_SWEEPS`` alone, and the build
+    remainder: the pass then ends on its own work limits (``ShrinkOptions``), and the build
     still cannot outlast the caller's ``time_limit``."""
     return left if deterministic else share
 
@@ -193,9 +197,13 @@ def try_solve(
         return None
     left = max(0.0, deadline - time.perf_counter())
     build_budget = _role2_build_budget(_BUILD_SHARE * left, left, _deterministic(solve_args))
-    reduced_repr, chain = pristine.substitute(_MAX_SWEEPS, time_limit=build_budget)
+    reduced_repr, chain, shrunk = pristine.shrink(time_limit=build_budget)
     if chain.refused is not None:
         logger.info("%s: not reducing %r (%s)", FLAG, model.name, chain.refused)
+        return None
+    if shrunk["infeasible"]:
+        # Left to the original solve, like a reduced solve that reports it.
+        logger.info("%s: the presolve refuted %r; solving the original", FLAG, model.name)
         return None
     if chain.variables_eliminated == 0:
         logger.info("%s: nothing to substitute in %r", FLAG, model.name)
@@ -256,6 +264,7 @@ def try_solve(
             "presolve_apply/rows_before": float(rows_before),
             "presolve_apply/rows_after": float(rows_after),
             "presolve_apply/build_s": build_s,
+            **{f"presolve_apply/{k}": float(v) for k, v in shrunk.items()},
         }
     )
     if res.status == "infeasible":

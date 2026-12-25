@@ -316,6 +316,12 @@ pub struct SubstOptions {
     /// `SCIPaggregateVars` does, which rewrites an aggregated variable inside
     /// nonlinear expressions too.
     pub nonlinear_affine: bool,
+    /// The part of `nonlinear_affine` that widens nothing: eliminate a column that
+    /// occurs inside nonlinear terms by an affine map onto another column if no row
+    /// (the objective counts as one) holds both with either of them nonlinear. Then
+    /// no nonlinear term gains a second occurrence of the source, so interval
+    /// arithmetic sees the same dependencies as before (#2892).
+    pub nonlinear_disjoint: bool,
     /// Also eliminate a column whose bounds coincide (`lb == ub`, integral for an
     /// integer column) as a constant, with no defining row. Exact: the column can
     /// take no other value.
@@ -363,6 +369,11 @@ pub fn substitute_variables_with(
     } else {
         nonlinear_blocks(model, &leaf_to_block)
     };
+    // `nonlinear_disjoint`: per class representative, the rows its members occur in,
+    // and those where a member occurs nonlinearly. Merged along with the class.
+    let mut occ = opts
+        .nonlinear_disjoint
+        .then(|| Occurrences::new(model, &leaf_to_block));
     let eliminable_affine = |b: usize| -> bool { eliminable(b) && !nonlinear.contains(&b) };
 
     let mut uf = AffineUf::new(n_blocks);
@@ -466,7 +477,12 @@ pub fn substitute_variables_with(
                 // eliminated column may be mapped affinely, both coefficients pass
                 // the pivot guards, and an integer column keeps integrality implied.
                 let orient = |e: usize, pivot: f64, k: usize, other: f64| -> Option<(f64, f64)> {
-                    if !eliminable_affine(e) || eliminated.contains(&e) {
+                    // The class rule covers the columns `e` already stands for too.
+                    let allowed = match &occ {
+                        Some(o) => eliminable(e) && o.disjoint(e, k),
+                        None => eliminable_affine(e),
+                    };
+                    if !allowed || eliminated.contains(&e) {
                         return None;
                     }
                     // The kept column's coefficient must not be noise either: with
@@ -498,7 +514,12 @@ pub fn substitute_variables_with(
                 let oq = orient(root_q, b, root_p, a);
                 // Prefer eliminating the block with the larger coefficient
                 // (multiplier <= 1), subject to admissibility; ties on block index.
+                // A column that is linear everywhere goes before one that is not:
+                // mapping `z` in `z * y` onto `x + 150` makes a product of a clean
+                // monomial (MINLPLib wager, #2892).
+                let linear = |b: usize| occ.as_ref().is_none_or(|o| o.nonlinear[b].is_empty());
                 let pick_p = match (op.is_some(), oq.is_some()) {
+                    (true, true) if linear(root_p) != linear(root_q) => linear(root_p),
                     (true, true) => match a.abs().partial_cmp(&b.abs()) {
                         Some(std::cmp::Ordering::Greater) => true,
                         Some(std::cmp::Ordering::Less) => false,
@@ -536,6 +557,9 @@ pub fn substitute_variables_with(
                 uf.max_offset[keep_root] = uf.max_offset[keep_root].max(new_max_offset);
                 eliminated.insert(elim_root);
                 consumed_rows.push(ci);
+                if let Some(o) = occ.as_mut() {
+                    o.merge(elim_root, keep_root);
+                }
             }
             _ => stats.cycles_rejected += 1,
         }
@@ -1185,14 +1209,14 @@ fn row_counts(model: &ModelRepr, leaf_to_block: &HashMap<ExprId, usize>) -> Vec<
 // Row extraction
 // ─────────────────────────────────────────────────────────────
 
-struct LinearRow {
+pub(super) struct LinearRow {
     /// `(block_index, coefficient)` in polynomial order, distinct blocks.
-    terms: Vec<(usize, f64)>,
-    constant: f64,
+    pub(super) terms: Vec<(usize, f64)>,
+    pub(super) constant: f64,
 }
 
 /// Extract a linear row over scalar variable blocks, or `None`.
-fn linear_row(
+pub(super) fn linear_row(
     model: &ModelRepr,
     c: &ConstraintRepr,
     leaf_to_block: &HashMap<ExprId, usize>,
@@ -1231,13 +1255,13 @@ fn linear_row(
 /// variable blocks. A block with more than one `Variable` leaf is *aliased*:
 /// it is still renumbered, but never eliminated. Its canonical (lowest-id)
 /// leaf is retained so it can still serve as a substitution source.
-type LeafMaps = (
+pub(super) type LeafMaps = (
     HashMap<ExprId, usize>,
     HashMap<usize, ExprId>,
     HashSet<usize>,
 );
 
-fn scalar_leaf_maps(model: &ModelRepr) -> LeafMaps {
+pub(super) fn scalar_leaf_maps(model: &ModelRepr) -> LeafMaps {
     let mut leaf_to_block: HashMap<ExprId, usize> = HashMap::new();
     let mut block_to_leaf: HashMap<usize, ExprId> = HashMap::new();
     let mut aliased: HashSet<usize> = HashSet::new();
@@ -1265,6 +1289,89 @@ fn scalar_leaf_maps(model: &ModelRepr) -> LeafMaps {
 /// division by a constant; anything else (and any node this does not recognise)
 /// counts as nonlinear, so an unrecognised form can only forbid an elimination.
 fn nonlinear_blocks(model: &ModelRepr, leaf_to_block: &HashMap<ExprId, usize>) -> HashSet<usize> {
+    let mut roots: Vec<ExprId> = model.constraints.iter().map(|c| c.body).collect();
+    roots.push(model.objective);
+    let mut out = HashSet::new();
+    visit_positions(model, &roots, |id, lin| {
+        if !lin {
+            if let Some(&b) = leaf_to_block.get(&id) {
+                out.insert(b);
+            }
+        }
+    });
+    out
+}
+
+/// The rows each class of columns occurs in, for `SubstOptions::nonlinear_disjoint`.
+struct Occurrences {
+    /// Sorted row numbers per block (the objective is row `constraints.len()`).
+    any: Vec<Vec<usize>>,
+    /// The subset where the block sits inside a nonlinear subexpression.
+    nonlinear: Vec<Vec<usize>>,
+}
+
+impl Occurrences {
+    fn new(model: &ModelRepr, leaf_to_block: &HashMap<ExprId, usize>) -> Self {
+        let n = model.variables.len();
+        let mut any = vec![Vec::new(); n];
+        let mut nonlinear = vec![Vec::new(); n];
+        let roots = model.constraints.iter().map(|c| c.body);
+        for (row, root) in roots.chain(std::iter::once(model.objective)).enumerate() {
+            visit_positions(model, &[root], |id, lin| {
+                // An array leaf counts for its whole block, as in `row_counts`.
+                let ExprNode::Variable { index, .. } = model.arena.get(id) else {
+                    return;
+                };
+                let b = leaf_to_block.get(&id).copied().unwrap_or(*index);
+                if b >= n {
+                    return;
+                }
+                let note = |v: &mut Vec<usize>| {
+                    if v.last() != Some(&row) {
+                        v.push(row);
+                    }
+                };
+                note(&mut any[b]);
+                if !lin {
+                    note(&mut nonlinear[b]);
+                }
+            });
+        }
+        Self { any, nonlinear }
+    }
+
+    /// Whether class `e` may be replaced by class `k`: `e` is linear everywhere (the
+    /// default rule), or no row holds both with either of them nonlinear.
+    fn disjoint(&self, e: usize, k: usize) -> bool {
+        fn meet(a: &[usize], b: &[usize]) -> bool {
+            let (mut i, mut j) = (0, 0);
+            while i < a.len() && j < b.len() {
+                match a[i].cmp(&b[j]) {
+                    std::cmp::Ordering::Less => i += 1,
+                    std::cmp::Ordering::Greater => j += 1,
+                    std::cmp::Ordering::Equal => return true,
+                }
+            }
+            false
+        }
+        self.nonlinear[e].is_empty()
+            || !(meet(&self.nonlinear[e], &self.any[k]) || meet(&self.any[e], &self.nonlinear[k]))
+    }
+
+    /// Class `e` now stands for columns of class `k`.
+    fn merge(&mut self, e: usize, k: usize) {
+        for set in [&mut self.any, &mut self.nonlinear] {
+            let mut moved = std::mem::take(&mut set[e]);
+            set[k].append(&mut moved);
+            set[k].sort_unstable();
+            set[k].dedup();
+        }
+    }
+}
+
+/// Call `leaf(id, linear)` for every variable leaf under `roots`, with whether its
+/// position is linear (see [`nonlinear_blocks`]).
+fn visit_positions(model: &ModelRepr, roots: &[ExprId], mut leaf: impl FnMut(ExprId, bool)) {
     let arena = &model.arena;
     let is_const = |id: ExprId| {
         matches!(
@@ -1272,23 +1379,15 @@ fn nonlinear_blocks(model: &ModelRepr, leaf_to_block: &HashMap<ExprId, usize>) -
             ExprNode::Constant(_) | ExprNode::ConstantArray(_, _) | ExprNode::Parameter { .. }
         )
     };
-    let mut out: HashSet<usize> = HashSet::new();
     let mut seen: HashSet<(usize, bool)> = HashSet::new();
-    let mut stack: Vec<(ExprId, bool)> = model.constraints.iter().map(|c| (c.body, true)).collect();
-    stack.push((model.objective, true));
+    let mut stack: Vec<(ExprId, bool)> = roots.iter().map(|&r| (r, true)).collect();
     while let Some((id, lin)) = stack.pop() {
         if !seen.insert((id.0, lin)) {
             continue;
         }
         let node = arena.get(id);
         match node {
-            ExprNode::Variable { .. } => {
-                if !lin {
-                    if let Some(&b) = leaf_to_block.get(&id) {
-                        out.insert(b);
-                    }
-                }
-            }
+            ExprNode::Variable { .. } => leaf(id, lin),
             ExprNode::BinaryOp { op, left, right } => match op {
                 BinOp::Add | BinOp::Sub => {
                     stack.push((*left, lin));
@@ -1310,7 +1409,6 @@ fn nonlinear_blocks(model: &ModelRepr, leaf_to_block: &HashMap<ExprId, usize>) -
             _ => stack.extend(children(node).into_iter().map(|c| (c, false))),
         }
     }
-    out
 }
 
 fn first_leaf_of(model: &ModelRepr, block: usize) -> ExprId {
