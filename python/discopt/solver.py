@@ -2586,7 +2586,9 @@ def _native_hook_near_enabled() -> bool:
     the incumbent and is nearly feasible (``SpatialTreeConfig::hook_near_tol``), with a
     back-off that doubles after each such call that finds nothing, and a start that is
     nearly feasible gets a small barrier parameter. SCIP takes these points as LP
-    solutions; ours failed the kernel's 1e-6 term test and were dropped.
+    solutions; ours failed the kernel's 1e-6 term test and were dropped. A point that
+    verifies with its integers rounded is taken as it is, with no local solve
+    (:func:`_rounded_point_as_is`).
 
     Primal only: every point is verified on the lift and on the source, and no bound
     rests on it. ``performance-plan.md`` §231.
@@ -2614,6 +2616,28 @@ def _nearly_feasible_start(model, evaluator, x_flat) -> bool:
         return False
     viol = np.maximum(np.maximum(lo - g, g - hi), 0.0) / np.maximum(1.0, np.abs(g))
     return 0.0 < float(np.max(viol)) <= _NATIVE_HOOK_NEAR_TOL
+
+
+def _rounded_point_as_is(model, x_flat, source):
+    """``(x, model_objective)`` when ``x_flat``, clipped to the box and with its integers
+    rounded, already verifies on the lift and on ``source``; else ``None`` (#2894).
+
+    SCIP takes such a node LP point as a solution. Ours went to a local re-solve that has
+    1 s: on MINLPLib ``crudeoil_lee2_05`` all 7 near points of a 70 s solve verified as
+    they were, 5 of them at the optimum, and all 7 re-solves (3 to 15 s uncapped) ran out.
+    """
+    from discopt.validation.feasibility import model_integer_mask
+
+    lb, ub = flat_variable_bounds(model)
+    x = np.asarray(x_flat, dtype=np.float64)
+    if x.shape != lb.shape or not np.all(np.isfinite(x)):
+        return None
+    x = np.clip(x, lb, ub)
+    int_mask = model_integer_mask(model)
+    if int_mask is not None and int_mask.shape == x.shape:
+        x = np.where(int_mask, np.round(x), x)
+    ok, obj = _native_kernel_verify_point(model, x, source=source)
+    return (x, float(obj)) if ok and obj is not None else None
 
 
 class _HookYield:
@@ -2772,7 +2796,7 @@ def _native_kernel_primal_hook(
     Every call is counted in ``counts`` (attached as ``hook.counts``) so the caller
     can report the hook's firings next to the kernel's own counters.
     """
-    counts = {"calls": 0, "verified": 0, "declined": 0, "near": 0}
+    counts = {"calls": 0, "verified": 0, "declined": 0, "near": 0, "as_is": 0}
     account = _HookYield() if _native_hook_yield_enabled() and not _tuning().deterministic else None
     # #2894: the nearly feasible starts keep their own account. On kall_diffcircles_6 four
     # failures from the first nodes' LP points used up the shared one, and every near
@@ -2786,6 +2810,12 @@ def _native_kernel_primal_hook(
 
     def hook(x, incumbent):
         t0 = time.perf_counter()
+        if near_evaluator is not None:
+            out = offer(_rounded_point_as_is(model, np.asarray(x)[:n_orig], source), incumbent)
+            if out is not None:
+                counts["calls"] += 1
+                counts["as_is"] += 1
+                return out
         near = near_evaluator is not None and _nearly_feasible_start(
             model, near_evaluator, np.asarray(x, dtype=np.float64)[:n_orig]
         )
@@ -2824,9 +2854,12 @@ def _native_kernel_primal_hook(
             # #2441: the hook's own work, charged to it; ``improvements`` come from
             # the kernel's ``n_primal_hook_improvements`` after the tree returns.
             _led.record_call("native_nlp_primal", time.perf_counter() - _t_hook)
-        if out is None:
+        return offer(out, incumbent)
+
+    def offer(point, incumbent):
+        if point is None:
             return None
-        x_new, model_obj = out
+        x_new, model_obj = point
         internal = sign * float(model_obj) - off
         if not math.isfinite(internal):
             return None
@@ -2836,8 +2869,9 @@ def _native_kernel_primal_hook(
         if incumbent is not None and not internal < float(incumbent) - 1e-12:
             return None
         counts["verified"] += 1
-        if _led is not None:
-            _led.record_found("native_nlp_primal", sign * float(model_obj))
+        led = _heuristic_ledger.current()
+        if led is not None:
+            led.record_found("native_nlp_primal", sign * float(model_obj))
         return internal, [float(v) for v in x_new]
 
     hook.counts = counts  # type: ignore[attr-defined]

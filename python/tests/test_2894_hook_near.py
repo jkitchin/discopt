@@ -78,6 +78,29 @@ def test_off_restores_the_shared_account(monkeypatch):
     assert seen == [False, False]
 
 
+@pytest.mark.parametrize("point", [[2.0, 0.0], [2.0, 1e-7], [2.5, 0.0]])
+def test_a_point_that_verifies_is_taken_without_a_local_solve(monkeypatch, point):
+    """On MINLPLib ``crudeoil_lee2_05`` seven node points verified as they were, five of
+    them optimal, and the 1 s re-solve of each ran out of time and returned nothing."""
+    monkeypatch.delenv(NEAR, raising=False)
+    hook, seen = _hook(monkeypatch, [0.0], None)
+    obj, x = hook(np.array(point), 100.0)
+    assert obj == pytest.approx(point[0]) and x == [point[0], 0.0]
+    assert seen == [] and hook.counts["as_is"] == 1 and hook.counts["verified"] == 1
+
+
+def test_a_point_taken_as_it_is_must_verify_and_improve(monkeypatch):
+    monkeypatch.delenv(NEAR, raising=False)
+    hook, seen = _hook(monkeypatch, [0.0], None)
+    assert hook(np.array([2.5, 0.0]), 2.5) is None, "no better than the incumbent"
+    assert hook(CLOSE, None) is None, "infeasible"
+    assert hook(np.array([np.nan, 0.0]), None) is None
+    assert hook.counts["as_is"] == hook.counts["verified"] == 0
+    monkeypatch.setenv(NEAR, "0")
+    hook, seen = _hook(monkeypatch, [0.0], None)
+    assert hook(np.array([2.0, 0.0]), None) is None and seen == [False], "off: always re-solved"
+
+
 @pytest.mark.parametrize(
     "near, user, mu", [(True, None, 1e-4), (False, None, None), (True, 0.5, 0.5)]
 )

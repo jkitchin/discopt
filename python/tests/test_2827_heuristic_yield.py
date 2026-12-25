@@ -133,6 +133,8 @@ def hook_run(monkeypatch):
     """``run(script, gap)``: drive the hook on a fake clock. ``script[i]`` is the
     ``(seconds, objective or None)`` of the ``i``-th NLP that actually runs, ``gap``
     the tree's seconds before each call. Returns ``(NLPs run, hook.counts)``."""
+    # Every point of this model is feasible, and #2894 takes such a point without an NLP.
+    monkeypatch.setenv("DISCOPT_NATIVE_HOOK_NEAR", "0")
     clock = [100.0]
     monkeypatch.setattr(S.time, "perf_counter", lambda: clock[0])
 
