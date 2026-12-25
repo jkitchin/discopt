@@ -7,8 +7,8 @@ repository.workspace = true
 keywords = ["optimization", "minlp", "milp", "nlp", "solver"]
 categories = ["mathematics", "wasm"]
 exclude = ["tests/", "wasi/"]
-# POUNCE's floor, above the workspace's 1.84. Nothing the Python wheel builds depends
-# on this crate, so the wheel's floor is unchanged.
+# POUNCE's floor, above that of discopt-core. The Python wheel links this crate, so it is
+# the floor of a wheel build too.
 rust-version = "1.88"
 description = "Global solver for LP, MILP, NLP and nonconvex MINLP models in pure Rust"
 

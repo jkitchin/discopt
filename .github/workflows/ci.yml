@@ -202,7 +202,7 @@ jobs:
       - run: cargo test -p discopt-core --no-default-features
       - run: cargo clippy -p discopt-core -- -D warnings
       - run: cargo clippy -p discopt-core --no-default-features -- -D warnings
-      # Not a default workspace member: it links POUNCE and nothing in the wheel uses it.
+      # Not a default workspace member: it links POUNCE, which needs Rust 1.88.
       - run: cargo test -p discopt-solver
       - run: cargo clippy -p discopt-solver -- -D warnings
       # Determinism guard: the parallel and serial batch loops must explore a
@@ -218,6 +218,22 @@ jobs:
             | grep -vE '^mode:|^total wall:' > /tmp/par_bench_parallel.txt
           diff -u /tmp/par_bench_serial.txt /tmp/par_bench_parallel.txt \
             && echo "OK: parallel path explores an identical tree to serial"
+
+  # The oldest Rust that builds discopt-core and the extension without `solver="rust"`
+  # (the comment on `rust-version` in Cargo.toml). The wheel's own floor is 1.88, POUNCE's.
+  rust-msrv:
+    name: Rust 1.86
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.86
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+      # The default members: discopt-core and discopt-python.
+      - run: cargo check --locked
 
   # The Python-free solver on the other platforms it is released for (#2610); the job
   # above has Linux.
@@ -920,8 +936,7 @@ jobs:
             "pounce-solver @ git+https://github.com/jkitchin/pounce.git@main#subdirectory=python" \
             pyscipopt \
             pytest pytest-timeout pytest-xdist hypothesis
-          # With the Rust solver of `solver="rust"` (#2610), which the wheel leaves out.
-          maturin develop --release --features solver
+          maturin develop --release
           # The lane means nothing if something above pulled JAX in transitively.
           python -c "import importlib.util as u, sys; sys.exit(u.find_spec('jax') is not None)"
       - name: Smoke tier without JAX

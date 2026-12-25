@@ -1,7 +1,8 @@
 //! PyO3 binding for the Python-free solver, `discopt-solver` (#2610).
 //!
-//! Built only with the `solver` feature: that crate links POUNCE, which needs a newer Rust
-//! than the rest of the extension. `Model.solve(solver="rust")` is its one caller.
+//! Built with the `solver` feature, which every maturin build turns on; it is a feature
+//! because that crate links POUNCE, which needs a newer Rust than the rest of the
+//! extension. `Model.solve(solver="rust")` is its one caller.
 
 use crate::expr_bindings::PyModelRepr;
 use discopt_solver::{solve, SolveOptions};
@@ -57,7 +58,12 @@ pub fn solve_model_py<'py>(
     }
     let model = repr.model();
     let work = move || solve(model, &opts).map_err(|e| e.to_string());
+    // Pyodide has no threads: there the search runs on this one, without Ctrl-C.
+    let threads = discopt_core::parallel::threads_available();
     let answer = std::thread::scope(|scope| -> PyResult<_> {
+        if !threads {
+            return Ok(work());
+        }
         let search = scope.spawn(work);
         let mut raised = None;
         while !search.is_finished() {

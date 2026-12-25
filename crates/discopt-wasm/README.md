@@ -22,7 +22,8 @@ export. The Python layer has to come along, which means CPython has to come alon
 
 `crates/discopt-solver` (#2610) is the exception in the making: a global MINLP solver in Rust
 alone, which does build for `wasm32-wasip1`. It has no modeling language and covers fewer models
-than `Model.solve()`, so this page does not use it.
+than `Model.solve()`, so this page does not use that module. The next restage links the crate into
+the wheel, as every build of `discopt._rust` does, for `Model.solve(solver="rust")`.
 
 ## Layout
 

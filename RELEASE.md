@@ -206,7 +206,7 @@ directly; always re-export from org.
 - [ ] Grep for hard-coded version strings that might have been missed:
   `rg -n '\bA\.B\.C\b' --glob '!CHANGELOG.md' --glob '!docs/_build' --glob '!target'`
   (substitute the previous version `A.B.C`).
-- [ ] Rebuild the Rust extension locally (`make build` or `cd crates/discopt-python && maturin develop`) and re-run `pytest python/tests/ -m "not slow"` to confirm the bump didn't break imports.
+- [ ] Rebuild the Rust extension locally (`make build`, or `maturin develop --release` from the repo root) and re-run `pytest python/tests/ -m "not slow"` to confirm the bump didn't break imports.
 - [ ] `python -c "import discopt; print(discopt.__version__)"` prints the new version.
 - [ ] Restage the browser wheel at the new version: `crates/discopt-wasm/build-wheel.sh`,
       then `crates/discopt-wasm/build-wheel.sh --check`. It replaces

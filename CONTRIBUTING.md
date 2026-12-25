@@ -63,7 +63,9 @@ opening a PR, and be prepared to discuss and revise it.
 
 Prerequisites:
 
-- Rust 1.84+
+- Rust 1.88+ (the `discopt-core` crate alone builds with 1.86, and so does the extension
+  without the Rust solver of `solver="rust"`:
+  `maturin develop --release --features pyo3/extension-module`)
 - Python 3.10+
 - Ipopt (optional cyipopt fallback only; `brew install ipopt` on macOS)
 
@@ -195,7 +197,8 @@ version bump, tagging, and PyPI publication. Tagging `vX.Y.Z` triggers
 
 - `crates/discopt-core/` -- Rust solver engine (expression IR, B&B tree, presolve)
 - `crates/discopt-solver/` -- the Python-free global solver (`nl_spatial`): discopt-core plus
-  POUNCE. Needs Rust 1.88+; `cargo build` at the root and the wheel leave it out
+  POUNCE, and `Model.solve(solver="rust")` in the wheel. Needs Rust 1.88+; `cargo build` at
+  the root leaves it out
 - `crates/discopt-python/` -- PyO3 bindings
 - `python/discopt/` -- Python package (modeling API, numpy relaxation layer, solver orchestrator)
 - `python/tests/` -- Python test suite
