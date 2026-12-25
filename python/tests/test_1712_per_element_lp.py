@@ -244,6 +244,7 @@ def _record_linear_skips(monkeypatch):
 
 @pytest.mark.smoke
 @pytest.mark.parametrize("integer", [False, True])
+@pytest.mark.usefixtures("other_routes")
 def test_linear_model_skips_entropy_and_domain_rules(integer, monkeypatch):
     """LP/MILP: no entropy rewrite, and the domain pass runs with no rules -- the
     pass itself (box checks, crossover snapping) still runs."""

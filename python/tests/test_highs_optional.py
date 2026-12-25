@@ -134,6 +134,7 @@ m.subject_to(2 * x[0] + 3 * x[1] + x[2] <= 7)
 
 
 @pytest.mark.smoke
+@pytest.mark.usefixtures("other_routes")
 def test_milp_default_falls_back_to_the_in_house_engine_and_says_why():
     """P6.3: with no backend named and no highspy, a pure MILP runs on the in-house
     engine (never raises) and certifies. Since PR #2196 that engine is the default

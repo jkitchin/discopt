@@ -102,6 +102,7 @@ def test_solve_gets_a_finite_bound(build):
 
 
 @pytest.mark.smoke
+@pytest.mark.usefixtures("other_routes")
 def test_a_solve_with_no_dual_bound_says_so(caplog, monkeypatch):
     """``bound=None`` used to be the only trace, and only at DEBUG."""
     m = dm.Model("unbounded_relaxation")

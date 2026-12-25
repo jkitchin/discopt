@@ -86,6 +86,7 @@ def test_flags_are_on_by_default_and_parse(monkeypatch, flag):
         assert fn() is False
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_held_width_share_certifies_mathopt4(monkeypatch):
     monkeypatch.delenv(HELD, raising=False)  # the default
     r = _solve(_mathopt4(), time_limit=60)
@@ -105,6 +106,7 @@ def test_without_the_held_share_mathopt4_stalls(monkeypatch):
     assert r.bound < -100.0, r.bound
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_form_row_range_certifies_c41(monkeypatch):
     monkeypatch.delenv(FORM, raising=False)  # the default
     r = _solve(_c41(), time_limit=60)
@@ -139,6 +141,7 @@ def test_blf_flag_is_on_by_default_and_parses(monkeypatch):
         assert fn() is False
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_blf_width_share_certifies_c51(monkeypatch):
     monkeypatch.delenv(BLF, raising=False)  # the default
     r = _solve(_c51(), time_limit=60)

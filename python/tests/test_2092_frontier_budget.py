@@ -78,6 +78,7 @@ def _optimum():
     return float(res.objective)
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_kernel_stops_on_the_frontier_cap_with_a_valid_bound(monkeypatch):
     opt = _optimum()
     monkeypatch.setattr(solver, "_kernel_max_open_nodes", lambda spec: 2)
@@ -88,6 +89,7 @@ def test_kernel_stops_on_the_frontier_cap_with_a_valid_bound(monkeypatch):
     assert res.bound is None or res.bound <= opt + 1e-6, (res.bound, opt)
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_kernel_cap_absent_by_default(monkeypatch):
     monkeypatch.delenv("DISCOPT_FRONTIER_MEMORY_MB", raising=False)
     res = _bilinear_model().solve(time_limit=120)

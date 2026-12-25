@@ -30,6 +30,7 @@ def _solve(offset, a, cap=10):
 
 @pytest.mark.smoke
 @pytest.mark.parametrize("a", [1e-6, 2e-6])
+@pytest.mark.usefixtures("other_routes")
 def test_issue_model_certifies_at_both_tolerances(a):
     r = _solve(10000.0, a)
     assert r.algorithm_route.startswith("native-spatial"), r.algorithm_route

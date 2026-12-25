@@ -46239,7 +46239,8 @@ def _crate_class_of(model: Model, takes: Collection[str]) -> tuple[str, ...]:
     geometric program, which is convex in the logarithms, to the route that solves it so,
     and products of 0/1 variables to the exact MILP of
     :mod:`discopt._relax.binary_multilinear_reform` (section 263 of the performance plan:
-    3 of 9 proved against 2).
+    3 of 9 proved against 2), and a function the caller named with ``register_function`` to
+    the relaxation that uses its envelope: the crate sees only its terms.
     """
     from discopt._relax.binary_multilinear_reform import has_binary_multilinear_work
     from discopt._relax.problem_classifier import ProblemClass, classify_problem
@@ -46258,6 +46259,7 @@ def _crate_class_of(model: Model, takes: Collection[str]) -> tuple[str, ...]:
     if (
         "spatial" in takes
         and not has_binary_multilinear_work(model)
+        and not _names_a_registered_function(model)
         and not (
             continuous
             and (classify_gp(model) is not None or implied_positive_gp(model) is not None)
@@ -46265,6 +46267,27 @@ def _crate_class_of(model: Model, takes: Collection[str]) -> tuple[str, ...]:
     ):
         asked.append("spatial")
     return tuple(asked)
+
+
+def _names_a_registered_function(model: Model) -> bool:
+    """Whether ``model`` holds a term of :func:`discopt.operators.register_function`."""
+    from discopt.operators import atom_of, registered_names
+    from discopt.serialize import _children
+
+    if not registered_names() or model._objective is None:
+        return False
+    stack: list[Any] = [model._objective.expression]
+    stack += [c.body for c in model._constraints if hasattr(c, "body")]
+    seen: set[int] = set()
+    while stack:
+        node = stack.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        if atom_of(node) is not None:
+            return True
+        stack.extend(_children(node))
+    return False
 
 
 def _proved_convex_here(model: Model, time_limit: float) -> bool:
@@ -46278,10 +46301,11 @@ def _proved_convex_here(model: Model, time_limit: float) -> bool:
 
 def _crate_left_open(result: SolveResult) -> bool:
     """Whether the other routes go on from ``result``, a crate's answer without a proof or
-    a budget that ended it. Not after a spatial search: that would be a second one."""
-    return result.status in ("feasible", "unknown") and (
-        (result.solver_stats or {}).get("rust/class") in ("linear", "convex")
-    )
+    a budget that ended it. After a spatial search only if it has no point either: with one
+    it would be a second search of the same kind for the same proof."""
+    if (result.solver_stats or {}).get("rust/class") == "spatial":
+        return result.status == "unknown"
+    return result.status in ("feasible", "unknown")
 
 
 @_stamp_layer_timing

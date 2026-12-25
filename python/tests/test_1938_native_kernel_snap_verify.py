@@ -33,6 +33,7 @@ def _bigm_snap(eps: float, big_m: float, c: float) -> discopt.Model:
 
 
 @pytest.mark.parametrize("eps,big_m,c", [(1e-2, 1e4, 5e-3), (1e-3, 1e5, 2e-4)])
+@pytest.mark.usefixtures("other_routes")
 def test_kernel_certifies_the_integral_optimum(monkeypatch, eps, big_m, c):
     kernel = []
     tree = native.solve_spatial_tree_py

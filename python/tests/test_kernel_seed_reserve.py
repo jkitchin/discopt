@@ -43,6 +43,7 @@ def test_loaded_code_is_this_tree():
 
 
 @pytest.mark.smoke
+@pytest.mark.usefixtures("other_routes")
 def test_a_seed_that_spends_its_budget_leaves_the_bound_reserve(monkeypatch):
     seen: list[float] = []
     real_seed = S._native_kernel_seed

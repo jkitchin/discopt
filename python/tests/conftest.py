@@ -48,6 +48,17 @@ else:
 
 
 @pytest.fixture
+def other_routes(monkeypatch):
+    """Keep ``Model.solve`` on the routes the Rust crate stands in for (#2610).
+
+    For a test of one of those routes: its name in ``algorithm_route``, its tree, a spy on
+    its parts. They stay the fallback and the ``=0`` side of ``DISCOPT_*_CRATE``.
+    """
+    for which in ("LINEAR", "CONVEX", "SPATIAL"):
+        monkeypatch.setenv(f"DISCOPT_{which}_CRATE", "0")
+
+
+@pytest.fixture
 def heterogeneous_array_bounds():
     """Shared fixture for the X-2 "variable block treated as a scalar" class (#413).
 

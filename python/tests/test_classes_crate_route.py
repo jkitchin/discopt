@@ -16,7 +16,7 @@ import discopt.solver as S
 import numpy as np
 import pytest
 import scipy.sparse as sp
-from discopt import _rust
+from discopt import _rust, operators
 from discopt.modeling.core import Model, from_nl, objective_sense_sign
 from discopt.solver_tuning import SolverTuning
 
@@ -251,6 +251,19 @@ def test_products_of_binaries_keep_their_route(crate):
     assert crate == [] and r.gap_certified and abs(r.objective + 3) < 1e-6
 
 
+def test_a_registered_function_keeps_the_route_that_knows_it(crate):
+    name = "crate_route_atom"
+    f = operators.register_function(name, lambda x: x * (1 - x) * (2 - x), replace=True)
+    try:
+        m = Model("registered")
+        x = m.continuous("x", lb=0, ub=3)
+        m.minimize(dm.sin(x) + 2 * f(x))
+        r = m.solve(time_limit=30)
+        assert crate == [] and r.gap_certified and f.use_count > 0
+    finally:
+        operators._REGISTRY.pop(name, None)
+
+
 def test_a_geometric_program_keeps_its_route(crate):
     m = Model("gp")
     x = m.continuous("x", lb=0.1, ub=10)
@@ -406,15 +419,29 @@ def _faked(monkeypatch, **answer):
     monkeypatch.setattr(_rust, "solve_model_py", lambda *a, **k: answer, raising=False)
 
 
-@pytest.mark.parametrize("point", [None, [2.0, 3.0]])
-def test_an_open_spatial_search_is_reported_and_not_followed_by_another(monkeypatch, point):
-    objective = None if point is None else -3.0
-    _faked(monkeypatch, x=point, objective=objective, bound=-20.0)
+def test_an_open_spatial_search_with_a_point_is_not_followed_by_another(monkeypatch):
+    _faked(monkeypatch, x=[2.0, 3.0], objective=-3.0, bound=-20.0)
     monkeypatch.setattr(S, "solve_model", _raises(AssertionError("a second search")))
     r = _nonconvex().solve(time_limit=30)
     assert route_of(r).startswith("rust-spatial") and not r.gap_certified
-    assert r.status == ("unknown" if point is None else "feasible")
-    assert r.objective == objective and r.bound == -20.0
+    assert (r.status, r.objective, r.bound) == ("feasible", -3.0, -20.0)
+
+
+def test_an_open_spatial_search_without_a_point_goes_on(crate, monkeypatch):
+    _faked(monkeypatch, bound=-20.0)
+    r = _nonconvex().solve(time_limit=30)
+    assert crate == [("spatial", "unknown")]
+    assert r.gap_certified and not of_the_crate(r)
+
+
+def test_a_model_without_an_answer_from_the_crate_gets_one():
+    """``sign(x) == 0`` holds at one point, which the crate's search does not close on."""
+    m = Model("sign")
+    x = m.continuous("x", lb=-2, ub=2)
+    m.subject_to(dm.sign(x) == 0)
+    m.minimize((x - 1) ** 2)
+    r = m.solve(time_limit=30)
+    assert r.objective == pytest.approx(1.0, abs=1e-5)
 
 
 def test_an_open_linear_search_goes_on(crate, monkeypatch):

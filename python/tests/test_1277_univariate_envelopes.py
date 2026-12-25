@@ -314,6 +314,7 @@ def without_the_entries():
 
 
 @pytest.mark.parametrize("op,builder,np_f,lo,hi,s,c", COUPLED)
+@pytest.mark.usefixtures("other_routes")
 def test_the_envelope_tightens_the_root_bound_without_crossing_the_optimum(
     op, builder, np_f, lo, hi, s, c, without_the_entries
 ):
