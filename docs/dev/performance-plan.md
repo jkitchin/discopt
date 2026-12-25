@@ -30848,12 +30848,18 @@ decide that number, which is what the next two changes are about.
 violations in 196 checks, time ratio 0.983 on the 49 both certify. `waterno2_03` ends at 57.9 against 19.0. Not one of the 34
 certifies from this alone.
 
-**A reduced optimum that misses its audit is still a start (fixed, no flag).** `solve_equality_presolved` dropped a presolved
+**A reduced optimum that misses its audit is still a start (tried, removed).** `solve_equality_presolved` dropped a presolved
 optimum that missed the feasibility audit, typically by under 10 times the tolerance once the scaling is undone. Only its
 basis is ever used, and the solve of the given LP after it audits its own answer. On 1,575 dumped node LPs (10 of them slow
 `kan_peaks` ones, each LP stopped at 5 s) taking the basis decides 4 more, and the total falls from 85 s to 57 s (84 to 56
 repeated). Every LP both arms decide has the same verdict; one objective differs by 1.2e-6 relative, and HiGHS sides with the
-new one. When that start does not end `Optimal` the route declines as before.
+new one.
+
+*Removed 2026-12-25.* In whole solves the other vertex is a wash or worse. #2892's plunging test held no point after 1,200
+nodes and its bound stayed at 99.9; without the start it holds one by 600 nodes and reaches 118.7. ON/OFF on the merged code,
+one run per arm: it never fires on the LP relaxations of 64 in-repo MPS files; on the in-repo corpus at 10 s and the issue's 34
+at 30 s it fired on 8 of 107 models, certified 66 against 65 (gains `nvs05` and `crudeoil_lee4_05`, loses `crudeoil_lee1_10`),
+0 violations in 413 checks.
 
 **The last-resort primal has a budget (fixed, `DISCOPT_KERNEL_LP_FALLBACK_BUDGET`).** An LP no dual route decides went to a
 primal without limit. In 5 of 8 nudged `kan_peaks` replays one such LP took 33 to 37 s and ended `Numerical`; HiGHS finds it
@@ -31046,7 +31052,7 @@ At 60 s it still ends with nothing. The start heuristics hold the first 26 s and
 phase's convex skip (#2490) has a 0.25 s proof cap and this proof takes seconds. The cap was not raised for one instance.
 The rewrite changes none of the 74 in-repo models and only this one of the 34.
 
-**The relaxation solved as a MILP inside the tree (added, `DISCOPT_KERNEL_RELAX_MILP`; 2026-12-25).** Most of the open spatial
+**The relaxation solved as a MILP inside the tree (`DISCOPT_KERNEL_RELAX_MILP`, default OFF after the repeats below; 2026-12-25).** Most of the open spatial
 instances are nearly MILPs: once their integers are fixed, little nonlinearity is left. The kernel's tree has none of a MILP
 solver's presolve, cuts or conflict analysis for that part. Root cuts in the kernel were already rejected (§152, §231), so the
 part goes to the in-house MILP engine whole. After 3 s of tree search the root McCormick relaxation, integrality kept, is
@@ -31081,6 +31087,27 @@ the three that close either way took 1.33 times as long (geometric mean).
 
 *After merging main (with the #2904 root cuts), all 34 of the issue at 60 s, one run:* 15 certified, 0 violations in 59 checks.
 `unitcommit2` is new (48.1 s), and `eniplac` now closes in 10.7 s before the hook runs.
+
+*Repeats, and why it is off.* A MILP stopped by its time slice while it led was solved again at once with all the time left; on
+`edgecross10-060` that was 22 s for no movement. It now returns control for as long as it took and comes back only while it
+leads. Then main's plunging and its presolved models (#2892) were merged, and the pairs were run twice per arm (60 s, 3 jobs on 4 cores,
+interleaved, 16 models):
+
+| | OFF, two runs | ON, two runs |
+|---|---|---|
+| carton9 bound (min) | 118.1, 113.7 | 127.4, 115.9 |
+| blend480 bound (max) | 10.354, 10.264 | 10.196, 10.294 |
+| sfacloc2_3_80 bound (min) | 6.50, 6.35 | 4.96, 3.34 |
+| edgecross10-060 bound (min) | 372.5, 372.5 | 372.5, 372.5 |
+| sfacloc2_3_90 bound (min) | 13.97, 12.27 | 12.46, 14.98 |
+| crudeoil_lee2_07 | open, open | open, open |
+| unitcommit2 | 30.8 s, 30.8 s | 47.6 s, open at 60 s |
+| sfacloc2_4_95 | 20.0 s, 22.0 s | 32.3 s, 33.8 s |
+| sfacloc2_3_95 | 19.4 s, 22.5 s | 22.0 s, 34.0 s |
+
+Certified 14 of 32 runs OFF and 13 ON. On the six models that close in all runs it takes 1.13 times as long (geometric mean).
+What it gained before the merge the tree now reaches by itself or neither arm does. With it off, all 34 of the issue at
+60 s, one run: 14 certified (without `crudeoil_lee2_07`), every returned point feasible.
 
 What still holds the rest back at 60 s: 9 to 43 s pass before the tree starts, so the MILP often gets under 20 s
 (`crudeoil_lee3_05` did not reach it in one run of two). The seed battery is about 12 s of that on every model looked at.

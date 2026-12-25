@@ -552,9 +552,6 @@ counters!(
     // re-solved the reduced LP unscoped.
     DualColdFallbackSkipped,
     LpPresolveReducedResolved,
-    // #2894: reduced LPs whose optimum missed its own audit and whose basis still
-    // started the solve of the given LP (`lp_presolve::solve_equality_presolved`).
-    LpPresolveUnauditedStart,
     LazyNearIntegralBranch,
     // #2481 DISCOPT_MILP_LAZY_HEUR: heuristic points handed to a lazy separator, and
     // the ones it accepted that became the incumbent.

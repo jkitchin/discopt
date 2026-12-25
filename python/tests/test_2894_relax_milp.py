@@ -296,10 +296,10 @@ def test_the_solve_uses_it_and_the_flag_turns_it_off(monkeypatch):
         return out
 
     monkeypatch.setattr(FloorHook, "__call__", spy)
-    monkeypatch.setenv(FLAG, "0")
+    monkeypatch.delenv(FLAG, raising=False)
     off = _pooling_with_choices().solve(time_limit=60)
     assert not calls and off.status == "optimal"
-    monkeypatch.delenv(FLAG)
+    monkeypatch.setenv(FLAG, "1")
     on = _pooling_with_choices().solve(time_limit=60)
     assert len(calls) == 1 and calls[0][3]["rounds"] >= 1
     assert on.status == "optimal"
@@ -311,5 +311,8 @@ def test_the_solve_uses_it_and_the_flag_turns_it_off(monkeypatch):
     assert not calls
 
 
-def test_the_flag_reads():
+def test_the_flag_is_off_by_default(monkeypatch):
+    monkeypatch.delenv(FLAG, raising=False)
+    assert not solver._kernel_relax_milp_enabled()
+    monkeypatch.setenv(FLAG, "1")
     assert solver._kernel_relax_milp_enabled()

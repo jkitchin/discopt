@@ -62,14 +62,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from conftest import (
-    LP_DEVEX,
-    LP_RESCUE_OFF,
-    LU_FERAL,
-    rerun_on_feral,
-    rerun_with_env,
-    rerun_with_lp_rescue_off,
-)
+from conftest import rerun_on_feral, rerun_with_env, rerun_with_lp_rescue_off
 from discopt._relax.mccormick_lp import MccormickLPRelaxer
 from discopt.modeling.core import from_nl
 
@@ -156,24 +149,6 @@ def test_hda_root_bound_is_not_the_loose_safe_bound(monkeypatch, request):
         f"{without.lower_bound!r} -> {with_filter.lower_bound!r} "
         f"(needs > {required!r}, i.e. a {_MIN_FILTER_GAIN:g}x tightening)"
     )
-
-
-# slow + correctness: one hda relaxation build in a subprocess; checks hda's optimum.
-@pytest.mark.slow
-@pytest.mark.correctness
-def test_presolved_start_decides_the_unfiltered_undistributed_root(monkeypatch, request):
-    """#2894, ``DISCOPT_LP_PRESOLVE_UNAUDITED_START=1`` (default OFF): the LP the row filter
-    is needed for (about -2.2e8 unfiltered) is decided from a presolved basis that is
-    otherwise discarded for a small feasibility miss."""
-    env = {**LP_RESCUE_OFF, **LU_FERAL, **LP_DEVEX, "DISCOPT_LP_PRESOLVE_UNAUDITED_START": "1"}
-    if rerun_with_env(request, env):
-        return
-    monkeypatch.setenv("DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS", "0")
-    monkeypatch.setenv("DISCOPT_RELAX_ROW_FILTER", "0")
-    res = _root_bound(separate=False)
-    assert res.status == "optimal" and res.lower_bound is not None
-    assert res.lower_bound <= _HDA_OPT, "the certified bound must stay sound"
-    assert res.lower_bound > -7062.847 * 1.01, res.lower_bound
 
 
 # slow + correctness: one hda relaxation build in a subprocess; checks hda's optimum.

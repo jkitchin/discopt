@@ -2881,14 +2881,19 @@ def _native_kernel_primal_hook(
 
 
 def _kernel_relax_milp_enabled() -> bool:
-    """``DISCOPT_KERNEL_RELAX_MILP`` (#2894), default ON; ``=0`` leaves the tree alone.
+    """``DISCOPT_KERNEL_RELAX_MILP`` (#2894), default OFF; ``=1`` turns it on.
 
     ON, a native-kernel solve of a model with integer columns that is still open after
     ``piecewise_milp.TREE_FIRST_S`` seconds has its root relaxation solved as a MILP from
     inside the tree (:class:`discopt.solvers.piecewise_milp.FloorHook`): the bound is a
     floor for the tree's, the point a start for the tree's local solve.
+
+    OFF because the time it takes from the tree is not repaid: 16 models at 60 s, two
+    runs per arm, certified 13 of 32 runs ON and 14 OFF, 1.13 times the time on those both
+    arms close (``performance-plan.md`` §237). A panel at or above OFF would turn it on;
+    what it lacks is a way to run without stopping the tree.
     """
-    return _env_flag("DISCOPT_KERNEL_RELAX_MILP", default=True)
+    return _env_flag("DISCOPT_KERNEL_RELAX_MILP", default=False)
 
 
 #: Per-call wall cap for one in-tree LNS call on the native kernel (#2441 item 7):
