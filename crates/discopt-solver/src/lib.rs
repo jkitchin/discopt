@@ -320,6 +320,7 @@ fn raced(
     let given = corner(model).map(|p| p.objective);
     let mut run = |linear: bool, time: Option<Duration>| -> Option<(f64, bool)> {
         let mut own = remaining(opts, started);
+        own.trial = time.is_some() && own.time_limit.is_none();
         own.time_limit = match (own.time_limit, time) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),

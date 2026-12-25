@@ -211,6 +211,10 @@ pub struct SolveOptions {
     /// Options of the local NLP solver, by its own names. This crate has none, and
     /// leaves them to the [`LocalSolver`]'s owner.
     pub local_options: Vec<(String, String)>,
+    /// `time_limit` ends one of several tries and is not the caller's, who gave none: the
+    /// spatial search then does not weigh its work against the time left. nvs13 had 15 or
+    /// 17 nodes by how fast the machine was that moment.
+    pub trial: bool,
 }
 
 impl Default for SolveOptions {
@@ -225,6 +229,7 @@ impl Default for SolveOptions {
             interrupt: None,
             log: None,
             local_options: Vec::new(),
+            trial: false,
         }
     }
 }
@@ -1450,6 +1455,7 @@ pub fn solve_spatial_with(
         // the infinite `gap_tol` above, only `gap_closed`'s refusal of a `-inf` bound
         // keeps a point found that early from passing for a proof.
         hook_fractional_points: true,
+        deterministic: opts.trial,
         ..default_tree_config(&build.spec)
     };
     let mut hook = search.as_mut().map(|s| {

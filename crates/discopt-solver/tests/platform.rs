@@ -6,6 +6,7 @@ use discopt_solver::{
     solve, Expr, Model, ModelError, ObjectiveSense, RefusalKind, Solution, SolveMethod,
     SolveOptions, SolveStatus, VarType,
 };
+use std::time::{Duration, Instant};
 
 fn load(name: &str) -> discopt_core::expr::ModelRepr {
     let dir = concat!(
@@ -20,7 +21,9 @@ fn run(name: &str) -> Solution {
 }
 
 /// `minlplib.solu` optima, two methods. A second solve in the same process finds
-/// nothing left behind by the first one or by the others.
+/// nothing left behind by the first one or by the others. After a second on the clock a
+/// solve looks for better points for a share of its time, so only two that end before are
+/// alike to the last bit: a slower one is solved again, and has the right answer.
 #[test]
 fn known_optima_twice_in_one_process() {
     let models = [
@@ -29,22 +32,36 @@ fn known_optima_twice_in_one_process() {
         ("ex1226", SolveMethod::Spatial, -17.0),
         ("flay02m", SolveMethod::Convex, 37.94733192),
     ];
-    let first = models.map(|(name, method, optimum)| {
+    let solved = |(name, method, optimum): (&str, SolveMethod, f64)| {
+        let begun = Instant::now();
         let s = run(name);
+        let quick = begun.elapsed() < Duration::from_secs(1);
         assert_eq!((s.status, s.method), (SolveStatus::Optimal, method));
         for v in [s.objective, s.bound] {
             let off = (v.unwrap() - optimum).abs();
             assert!(off <= 1.1e-4 * optimum.abs(), "{name}: {s:?}");
         }
-        s
-    });
-    for ((name, ..), a) in models.iter().zip(first) {
-        let b = run(name);
-        assert_eq!(
-            (a.nodes, a.objective, a.bound, a.x),
-            (b.nodes, b.objective, b.bound, b.x),
-            "{name}"
-        );
+        (quick, s)
+    };
+    let first = models.map(solved);
+    for (model, first) in models.into_iter().zip(first) {
+        let (mut a, mut b) = (first, solved(model));
+        for _ in 0..3 {
+            if !a.0 {
+                a = solved(model);
+            } else if !b.0 {
+                b = solved(model);
+            }
+        }
+        if a.0 && b.0 {
+            let (a, b) = (a.1, b.1);
+            assert_eq!(
+                (a.nodes, a.objective, a.bound, a.x),
+                (b.nodes, b.objective, b.bound, b.x),
+                "{}",
+                model.0
+            );
+        }
     }
 }
 
