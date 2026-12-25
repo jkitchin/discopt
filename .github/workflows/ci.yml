@@ -920,7 +920,8 @@ jobs:
             "pounce-solver @ git+https://github.com/jkitchin/pounce.git@main#subdirectory=python" \
             pyscipopt \
             pytest pytest-timeout pytest-xdist hypothesis
-          maturin develop --release
+          # With the Rust solver of `solver="rust"` (#2610), which the wheel leaves out.
+          maturin develop --release --features solver
           # The lane means nothing if something above pulled JAX in transitively.
           python -c "import importlib.util as u, sys; sys.exit(u.find_spec('jax') is not None)"
       - name: Smoke tier without JAX
@@ -928,6 +929,11 @@ jobs:
           source .venv/bin/activate
           scripts/run_memory_capped_pytest.sh pytest python/tests/ \
             -q --tb=short --timeout=300 -m smoke -n 4 -p no:cacheprovider
+      - name: The Rust solver as an option of Model.solve
+        run: |
+          source .venv/bin/activate
+          pytest -q --tb=short --timeout=300 -p no:cacheprovider \
+            python/tests/test_2610_rust_solver_option.py
       - name: Corpus guard (no default path reaches for JAX)
         run: |
           source .venv/bin/activate

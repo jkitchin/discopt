@@ -11666,6 +11666,13 @@ class Model:
             SCIP's dual bound kept as information
             (``bound_source="external_solver"``) and SCIP's own status in
             ``termination``.
+            Use ``solver="rust"`` to hand the whole model to the Python-free
+            Rust solver, ``crates/discopt-solver`` (#2610). The extension has it
+            only when built with ``maturin develop --release --features
+            solver``; released wheels do not, and raise ``ImportError``. Its
+            answers are certified like those of the default route. A function
+            it does not cover raises ``ValueError`` naming it, and callbacks are
+            refused.
             Use ``solver="mip-nlp"`` to select the MIP-NLP decomposition
             family. Current implemented ``mip_nlp_method`` values are ``"oa"``,
             ``"ecp"``, ``"fp"``, ``"goa"``, and ``"lp_nlp_bb"``; ``"roa"``

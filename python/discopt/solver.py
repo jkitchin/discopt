@@ -22810,6 +22810,8 @@ def solve_model(
         SCIP's bound tagged
         ``bound_source="external_solver"`` (#1784 review: SCIP's presolve was
         measured certifying a bound past the true optimum of ``ex1252a``).
+        Use ``"rust"`` (#2610) to hand the whole model to the Python-free Rust
+        solver; see :func:`_solve_rust`.
         Use ``"mip-nlp"`` to dispatch to the MIP-NLP decomposition family
         (OA/ECP/FP/GOA/LP-NLP-BB now; ROA is a reserved method selector).
         Use ``"gp"`` to dispatch to the geometric-programming fast path:
@@ -23453,7 +23455,8 @@ def solve_model(
     _solver = solver if solver is not None else kwargs.pop("solver", None)
     # Recognised global-solver selectors: ``None`` (default branch-and-bound,
     # with the automatic GP fast path below), ``"amp"``, ``"gurobi"``,
-    # ``"scip"`` (whole model to SCIP via PySCIPOpt, #1784), ``"mip-nlp"``,
+    # ``"scip"`` (whole model to SCIP via PySCIPOpt, #1784), ``"rust"`` (whole model to
+    # the Python-free crate discopt-solver, #2610), ``"mip-nlp"``,
     # ``"gp"`` (force the GP log-space path), ``"gp-minlp"`` (force the
     # GP-structured MINLP y-space branch-and-bound), ``"sgo"`` (force the
     # signomial global engine), ``"bb"`` (force classic
@@ -23465,6 +23468,7 @@ def solve_model(
         "amp",
         "gurobi",
         "scip",
+        "rust",
         "mip-nlp",
         "gp",
         "gp-minlp",
@@ -23475,7 +23479,7 @@ def solve_model(
     ):
         raise ValueError(
             f"Unknown solver={_solver!r}. Choose one of None, 'amp', 'gurobi', 'scip', "
-            "'mip-nlp', 'gp', 'gp-minlp', 'sgo', 'bb', 'direct', 'surrogate', 'pounce'."
+            "'rust', 'mip-nlp', 'gp', 'gp-minlp', 'sgo', 'bb', 'direct', 'surrogate', 'pounce'."
         )
 
     # #1535: resolve the LP/MILP engine once. An explicit ``milp_backend`` names an
@@ -23742,6 +23746,31 @@ def solve_model(
             initial_point=initial_point,
             gdp_method=gdp_method,
             options=scip_options,
+        )
+
+    # --- #2610: the Python-free solver, crates/discopt-solver ---
+    # Same place as SCIP and for the same reason: it does its own reformulation.
+    if _solver == "rust":
+        if node_callback is not None or cut_callback is not None:
+            raise ValueError(
+                "solver='rust' runs its whole search in Rust; node_callback/cut_callback "
+                "need the default solver."
+            )
+        if decomposition is not None:
+            raise ValueError(
+                f"decomposition={decomposition!r} and solver='rust' name different "
+                "algorithms; pass one or the other."
+            )
+        return _solve_rust(
+            model,
+            t_start=_solve_t0,
+            time_limit=_remaining_budget(),
+            gap_tolerance=gap_tolerance,
+            abs_gap_tolerance=abs_gap_tolerance,
+            max_nodes=max_nodes,
+            threads=threads,
+            initial_point=initial_point,
+            gdp_method=gdp_method,
         )
 
     # --- #1933: squared-form second-order cones to their norm form ---
@@ -45978,6 +46007,113 @@ def _solve_scip(
         bound=bound,
         gap_certified=False,
         bound_source=source,
+        **common,
+    )
+
+
+def _solve_rust(
+    model: Model,
+    *,
+    t_start: float,
+    time_limit: float,
+    gap_tolerance: float,
+    abs_gap_tolerance: Optional[float],
+    max_nodes: Optional[int],
+    threads: int,
+    initial_point: Optional[np.ndarray],
+    gdp_method: str,
+) -> SolveResult:
+    """Solve the whole model with the Python-free Rust solver (#2610).
+
+    ``crates/discopt-solver`` is the crate behind the ``nl_spatial`` command. The
+    extension has it only when built with ``maturin develop --release --features
+    solver``. It does its own presolve, relaxation, search and local solves, so none of
+    the passes of this module run apart from the lowering of disjunctions. Its bounds are
+    outward rounded and its points are checked on the lowered model; the point is judged
+    again here on the declared one, and a point that fails is reported ``feasible`` and
+    uncertified. A model with a node the crate does not cover raises ``ValueError``.
+
+    Not the default: ``docs/dev/rust-crate-gap-analysis.md`` lists the classes where the
+    default solver still proves more.
+    """
+    from discopt import _rust
+    from discopt.export._common import refuse_non_algebraic_relations
+    from discopt.transformations import get as _get_transformation
+    from discopt.validation.feasibility import verify_point
+
+    solve_model = getattr(_rust, "solve_model_py", None)
+    if solve_model is None:
+        raise ImportError(
+            "solver='rust' needs the extension built with it: "
+            "maturin develop --release --features solver (Rust 1.88 or newer)."
+        )
+    if gdp_method not in ("big-m", "hull", "mbigm", "auto"):
+        raise ValueError(
+            f"gdp_method={gdp_method!r} is not available with solver='rust'; pass 'big-m', "
+            "'hull', 'mbigm' or 'auto'."
+        )
+    work = _get_transformation("gdp").apply(model, method=gdp_method)
+    refuse_non_algebraic_relations(work, "The Rust solver")
+    n_decl = sum(int(v.size) for v in model._variables)
+    n_work = sum(int(v.size) for v in work._variables)
+    if [id(v) for v in work._variables[: len(model._variables)]] != [
+        id(v) for v in model._variables
+    ]:
+        raise RuntimeError("GDP lowering reordered the declared variables; cannot map back.")
+    start = None
+    if initial_point is not None:
+        start = np.full(n_work, np.nan)
+        start[:n_decl] = np.asarray(initial_point, dtype=np.float64).ravel()[:n_decl]
+
+    raw = solve_model(
+        _rust.model_to_repr(work, getattr(work, "_builder", None)),
+        time_limit_s=max(0.0, float(time_limit)),
+        rel_gap=float(gap_tolerance),
+        abs_gap=1e-6 if abs_gap_tolerance is None else float(abs_gap_tolerance),
+        max_nodes=max_nodes,
+        threads=int(threads),
+        start=start,
+    )
+    status, bound = raw["status"], raw["bound"]
+    wall_time = time.perf_counter() - t_start
+    stats: dict[str, Any] = {
+        "rust/status": status,
+        "rust/method": raw["method"],
+        "rust/local_calls": raw["local_calls"],
+        "rust/rejected_points": raw["rejected_points"],
+    }
+    common: dict[str, Any] = dict(
+        wall_time=wall_time,
+        node_count=int(raw["nodes"]),
+        algorithm_route=f"rust: discopt-solver, {raw['method']}",
+        termination=status,
+        solver_stats=stats,
+    )
+    if status == "infeasible":
+        return SolveResult(status="infeasible", gap_certified=True, **common)
+    limits = {"time_limit": "time_limit", "node_limit": "node_limit"}
+    if raw["x"] is None:
+        return SolveResult(
+            status=limits.get(status, "unknown"), bound=bound, gap_certified=False, **common
+        )
+    x = np.asarray(raw["x"][:n_decl], dtype=np.float64)
+    verdict = verify_point(model, x, with_objective=True)
+    objective = float(verdict.objective) if verdict.ok else raw["objective"]  # type: ignore[arg-type]
+    if not verdict.ok:
+        stats["certificate/incumbent_unverified"] = 1.0
+        logger.error(
+            "solver='rust': the point fails verify_point on the declared model (%s); "
+            "reporting it as 'feasible', uncertified.",
+            verdict.reason,
+        )
+    proved = status == "optimal" and verdict.ok
+    return SolveResult(
+        status="optimal" if proved else "feasible",
+        objective=objective,
+        bound=bound,
+        gap=_relative_gap_from_objective_bound(objective, bound),
+        x=_unpack_solution(model, x),
+        gap_certified=proved,
         **common,
     )
 
