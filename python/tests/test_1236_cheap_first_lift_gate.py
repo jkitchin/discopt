@@ -105,6 +105,9 @@ def _solve(name, monkeypatch, gate, time_limit=60.0):
     # nvs14 certifies in 2 nodes (6 without; un-lifted 3), same certified objective
     # -40358.1547693, so the gate no longer wins there.
     monkeypatch.setenv("DISCOPT_INTEGER_PRODUCT_SHARED", "0")
+    # And DISCOPT_KERNEL_MIP_CUTS (#2904, 2026-12-25): the kernel's root c-MIR cuts close
+    # the un-lifted nvs14 in 1 node (3 without), same certified objective.
+    monkeypatch.setenv("DISCOPT_KERNEL_MIP_CUTS", "0")
     return from_nl(_path(name)).solve(time_limit=time_limit)
 
 

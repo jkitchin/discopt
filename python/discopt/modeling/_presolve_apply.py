@@ -111,7 +111,7 @@ def apply_mode() -> str:
 
     ``1`` was shipped default OFF by the owner (2026-12-13): on 264 MINLPLib instances it
     was +3 certified but lost ann_fermentation_exp in every rep (performance-plan
-    §154.4; cause found and removed in §155). ``auto`` has its own panel, §233: every
+    §154.4; cause found and removed in §155). ``auto`` has its own panel, §234: every
     model of its class among 1,024 MINLPLib instances. What would make ``1`` the default:
     the §154.4 panel re-run without a lost certificate.
     """

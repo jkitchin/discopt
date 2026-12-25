@@ -7379,14 +7379,14 @@ _ROOT_LP_MIN_GAIN = 1e-3
 
 def _oa_root_lp_rounds_enabled() -> bool:
     """``DISCOPT_OA_ROOT_LP_ROUNDS`` (#2895, default ON, ``=0`` opts out): gradient cuts at
-    the root LP's points before the tree. Panel: ``performance-plan.md`` section 233."""
+    the root LP's points before the tree. Panel: ``performance-plan.md`` section 234."""
     return os.environ.get("DISCOPT_OA_ROOT_LP_ROUNDS", "1").strip() not in ("", "0")
 
 
 def _oa_separable_epigraph_enabled() -> bool:
     """``DISCOPT_OA_SEPARABLE_EPIGRAPH`` (#2895, default ON, ``=0`` opts out): one epigraph
     column per term of a separable convex sum (``_relax/separable_epigraph.py``).
-    Panel: ``performance-plan.md`` section 233, certified 189 -> 209 of 280."""
+    Panel: ``performance-plan.md`` section 234, certified 189 -> 209 of 280."""
     return os.environ.get("DISCOPT_OA_SEPARABLE_EPIGRAPH", "1").strip() not in ("", "0")
 
 
@@ -7404,7 +7404,7 @@ def _lp_nlp_bb_plain_finish_enabled() -> bool:
 
     Sound: each round's master is a relaxation, so its bound is valid; points are
     accepted only by the route's verified fixed NLP. Panel: ``performance-plan.md``
-    section 232. Off under ``deterministic``."""
+    section 233. Off under ``deterministic``."""
     return os.environ.get("DISCOPT_LP_NLP_BB_PLAIN_FINISH", "1").strip().lower() not in (
         "0",
         "",
