@@ -1,0 +1,555 @@
+"""``DISCOPT_SPATIAL_CRATE`` and ``DISCOPT_LINEAR_CRATE`` (#2610): a default solve of a
+nonconvex or a linear model runs in the Rust crate, and nothing the caller asked for or
+reads from the result is dropped. ``test_convex_crate_route.py`` has the convex class, and
+every option of ``Model.solve``, whose table the three classes share."""
+
+from __future__ import annotations
+
+import functools
+import logging
+import re
+from pathlib import Path
+
+import discopt.modeling as dm
+import discopt.solver as S
+import numpy as np
+import pytest
+import scipy.sparse as sp
+from discopt import _rust
+from discopt.modeling.core import Model, from_nl, objective_sense_sign
+from discopt.solver_tuning import SolverTuning
+
+DATA = Path(__file__).parent / "data"
+
+needs_crate = pytest.mark.requires_rust_solver
+
+
+def route_of(result) -> str:
+    """The route of a solve, without the note of the presolve-apply route (default ON)."""
+    return re.sub(r"^\[presolve-apply [^\]]*\] ", "", result.algorithm_route or "")
+
+
+def flag_of(which: str) -> str:
+    return f"DISCOPT_{which.upper()}_CRATE"
+
+
+def of_the_crate(result) -> bool:
+    return route_of(result).startswith(("rust-linear", "rust-spatial", "rust-convex"))
+
+
+@pytest.fixture(autouse=True)
+def _on(monkeypatch):
+    monkeypatch.setenv("DISCOPT_SPATIAL_CRATE", "1")
+    monkeypatch.setenv("DISCOPT_LINEAR_CRATE", "1")
+
+
+@pytest.fixture
+def crate(monkeypatch):
+    """What the crate was asked and said, one ``(class, status or None)`` per time."""
+    asked: list = []
+    real = S._ask_crate
+
+    def spy(model, which, *args):
+        result = real(model, which, *args)
+        asked.append((which, None if result is None else result.status))
+        return result
+
+    monkeypatch.setattr(S, "_ask_crate", spy)
+    return asked
+
+
+def _nonconvex(sense: str = "min") -> Model:
+    """Optimum -9 at x = 4, n = 3 (its negative when maximised)."""
+    m = Model("nonconvex")
+    x = m.continuous("x", lb=0, ub=4)
+    n = m.integer("n", lb=1, ub=4)
+    cost = -(x - 1) * n
+    m.minimize(cost) if sense == "min" else m.maximize(-cost)
+    m.subject_to(x * n <= 12)
+    return m
+
+
+def _continuous(lb: float = -2.0) -> Model:
+    """Optimum -9 at x = 3, y = -3."""
+    m = Model("bilinear")
+    x = m.continuous("x", lb=lb, ub=3)
+    y = m.continuous("y", lb=-3, ub=3)
+    m.minimize(x * y)
+    m.subject_to(x + y >= -4)
+    return m
+
+
+def _convex() -> Model:
+    m = Model("convex")
+    x = m.continuous("x", lb=0, ub=4)
+    n = m.integer("n", lb=0, ub=4)
+    m.minimize((x - 1.5) ** 2 + (n - 1.5) ** 2)
+    m.subject_to(x + n >= 3.5)
+    return m
+
+
+def _milp(sense: str = "min") -> Model:
+    """Optimum -12 at x = 3, y = 1.5 (its negative when maximised)."""
+    m = Model("milp")
+    x = m.integer("x", lb=0, ub=10)
+    y = m.continuous("y", lb=0, ub=10)
+    cost = -3 * x - 2 * y
+    m.minimize(cost) if sense == "min" else m.maximize(-cost)
+    m.subject_to(2 * x + y <= 7.5, name="cap")
+    m.subject_to(x + 3 * y <= 9)
+    return m
+
+
+def _lp(sense: str = "max") -> Model:
+    """Optimum 11 at x = (3, 1)."""
+    m = Model("lp")
+    x = m.continuous("x", shape=(2,), lb=0, ub=[3, 10])
+    gain = 3 * x[0] + 2 * x[1]
+    m.maximize(gain) if sense == "max" else m.minimize(-gain)
+    m.subject_to(x[0] + x[1] <= 4, name="cap")
+    m.subject_to(x[0] + 4 * x[1] <= 8, name="slack")
+    return m
+
+
+@needs_crate
+@pytest.mark.smoke
+@pytest.mark.parametrize("sense", ["min", "max"])
+@pytest.mark.parametrize(
+    "build, which, optimum",
+    [(_nonconvex, "spatial", -9.0), (_milp, "linear", -12.0)],
+)
+def test_a_model_of_the_class_is_solved_by_the_crate(crate, build, which, optimum, sense):
+    r = build(sense).solve(time_limit=30)
+    sign = 1.0 if sense == "min" else -1.0
+    assert crate == [(which, "optimal")]
+    assert route_of(r).startswith(f"rust-{which}")
+    assert r.status == "optimal" and r.gap_certified
+    assert r.objective == pytest.approx(sign * optimum, abs=1e-4)
+    assert sign * r.bound <= sign * r.objective + 1e-9
+    assert r.solver_stats["gap_criterion"]
+    assert r.termination == "gap" and r.bound_source == "bnb_tree"
+    # The wall is the call's, native time is native, and the two buckets are the wall.
+    assert 0 < r.rust_time <= r.wall_time
+    assert r.rust_time + r.python_time == pytest.approx(r.wall_time, abs=1e-6)
+
+
+@needs_crate
+@pytest.mark.parametrize("sense", ["min", "max"])
+def test_duals_and_the_root_bound_of_a_milp_are_there(crate, monkeypatch, sense):
+    on = _milp(sense).solve(time_limit=30)
+    monkeypatch.setenv("DISCOPT_LINEAR_CRATE", "0")
+    off = _milp(sense).solve(time_limit=30)
+    assert crate == [("linear", "optimal")] and not of_the_crate(off)
+    assert np.any(on.constraint_duals["cap"] != 0)
+    for field in ("constraint_duals", "bound_duals_lower", "bound_duals_upper"):
+        a, b = getattr(on, field), getattr(off, field)
+        assert set(a) == set(b)
+        for name in a:
+            assert np.allclose(a[name], b[name], atol=1e-7), (field, name)
+    sign = 1.0 if sense == "min" else -1.0
+    assert sign * on.root_bound <= sign * on.objective + 1e-9 and on.root_gap >= 0
+
+
+def test_a_pure_lp_keeps_its_route(crate):
+    r = _lp().solve(time_limit=30)
+    assert crate == [] and r.objective == pytest.approx(11.0) and r.constraint_duals
+
+
+def _infeasible(which: str) -> Model:
+    m = Model("infeasible")
+    x = m.integer("x", lb=0, ub=5)
+    y = m.continuous("y", lb=0, ub=5)
+    m.minimize(x + y)
+    if which == "linear":
+        m.subject_to(2 * x + 4 * y == 7)
+        m.subject_to(y == 1)
+    else:
+        m.subject_to(x * y == 4)
+        m.subject_to(x + y <= 3.5)
+    return m
+
+
+@needs_crate
+@pytest.mark.parametrize("which", ["linear", "spatial"])
+def test_an_infeasible_model(crate, monkeypatch, which):
+    on = _infeasible(which).solve(time_limit=30)
+    assert crate == [(which, "infeasible")]
+    assert on.status == "infeasible" and on.gap_certified and on.x is None
+    assert on.termination == "exhausted"
+    monkeypatch.setenv(flag_of(which), "0")
+    assert _infeasible(which).solve(time_limit=30).status == "infeasible"
+
+
+@needs_crate
+@pytest.mark.parametrize("ub", [np.inf, None])
+def test_an_unbounded_linear_model(ub):
+    """``ub=None`` leaves the side to the default box: the answer is not its corner."""
+    m = Model("unbounded")
+    side = {} if ub is None else {"ub": ub}
+    x = m.continuous("x", lb=0, **side)
+    n = m.integer("n", lb=0, ub=3)
+    m.minimize(-x + n)
+    m.subject_to(x >= 2 + n)
+    r = m.solve(time_limit=30)
+    assert r.status == "unbounded" and not r.gap_certified
+
+
+@needs_crate
+def test_an_unbounded_nonconvex_model_has_no_optimum(crate):
+    m = Model("unbounded")
+    x = m.continuous("x", lb=0, ub=np.inf)
+    y = m.continuous("y", lb=-1, ub=1)
+    m.minimize(x * y)
+    r = m.solve(time_limit=10, max_nodes=200)
+    assert [c for c, _ in crate] == ["spatial"]
+    assert r.status != "optimal" and not r.gap_certified and r.bound is None
+
+
+def test_each_flag_takes_its_own_class(crate, monkeypatch):
+    builds = {"linear": _milp, "spatial": _nonconvex}
+    for on, flag in (("linear", "DISCOPT_SPATIAL_CRATE"), ("spatial", "DISCOPT_LINEAR_CRATE")):
+        monkeypatch.setenv("DISCOPT_SPATIAL_CRATE", "1")
+        monkeypatch.setenv("DISCOPT_LINEAR_CRATE", "1")
+        monkeypatch.setenv(flag, "0")
+        crate.clear()
+        for build in builds.values():
+            assert build().solve(time_limit=30).gap_certified
+        assert [c for c, _ in crate] == [on]
+
+
+def test_the_flags_are_off_by_default(crate, monkeypatch):
+    for which in S._CRATE_CLASSES:
+        monkeypatch.delenv(flag_of(which), raising=False)
+    for build in (_milp, _nonconvex):
+        assert build().solve(time_limit=30).gap_certified
+    assert crate == []
+
+
+def test_a_convex_model_keeps_its_routes(crate, monkeypatch):
+    """The spatial flag alone leaves it to the default; the convex flag asks first."""
+    r = _convex().solve(time_limit=30)
+    assert crate == [] and r.gap_certified and r.constraint_duals
+    monkeypatch.setenv("DISCOPT_CONVEX_CRATE", "1")
+    _convex().solve(time_limit=30)
+    assert [c for c, _ in crate] == ["convex"]
+    crate.clear()
+    _nonconvex().solve(time_limit=30)
+    assert [c for c, _ in crate] == ["convex", "spatial"]
+
+
+def test_a_geometric_program_keeps_its_route(crate):
+    m = Model("gp")
+    x = m.continuous("x", lb=0.1, ub=10)
+    y = m.continuous("y", lb=0.1, ub=10)
+    m.minimize(x / y + y)
+    m.subject_to(1 / (x * y) <= 1)
+    r = m.solve(time_limit=30)
+    assert crate == [] and r.gap_certified and not of_the_crate(r)
+
+
+@needs_crate
+def test_the_lagrangian_certificate_stays_in_front(crate, monkeypatch):
+    from discopt import _lagrangian_certificate as lag
+
+    asked = []
+    monkeypatch.setattr(lag, "solve_by_lagrangian", lambda *a, **k: asked.append(k))
+    _continuous().solve(time_limit=30)
+    assert asked == []  # its own flag is off
+    monkeypatch.setenv("DISCOPT_LAGRANGIAN_CONVEX", "1")
+    _continuous().solve(time_limit=30)
+    assert len(asked) == 1 and [c for c, _ in crate] == ["spatial", "spatial"]
+
+
+def test_a_model_with_logic_keeps_the_other_routes(crate):
+    m = Model("either")
+    x = m.continuous("x", lb=0, ub=4)
+    m.minimize(x)
+    m.either_or([[x >= 3], [x >= 2]])
+    assert m.solve(time_limit=30).objective == pytest.approx(2.0, abs=1e-5)
+    assert crate == []
+
+
+@pytest.mark.parametrize("which", ["linear", "spatial"])
+@pytest.mark.parametrize(
+    "option, value",
+    [
+        ("threads", 2),
+        ("deterministic", True),
+        ("sensitivity", True),
+        ("lazy_constraints", lambda ctx, model: []),
+        ("incumbent_callback", lambda ctx, model, sol: True),
+        ("node_callback", lambda ctx, model: None),
+        ("cut_callback", lambda ctx, model: []),
+        ("solution_pool", True),
+        ("solution_pool_capacity", 5),
+        ("milp_backend", "highs"),
+        ("highs_options", {"presolve": "off"}),
+        ("nlp_solver", "simplex"),
+        ("branching_rule", "most_fractional"),
+        ("tuning", SolverTuning()),
+        ("solver", "mip-nlp"),
+    ],
+)
+def test_an_option_the_crate_lacks_keeps_the_other_routes(which, option, value):
+    assert S._crate_declines(which, {option: value}) == f"option {option}"
+    assert S._crate_declines(which, {"time_limit": 5.0, "max_nodes": 7}) is None
+
+
+@pytest.mark.parametrize(
+    "which, key",
+    [
+        ("linear", "DISCOPT_LP_ENGINE"),
+        ("linear", "DISCOPT_LP_MILP_BACKEND"),
+        ("linear", "DISCOPT_MILP_THREADS"),
+        ("spatial", "DISCOPT_NATIVE_SPATIAL_KERNEL"),
+        ("spatial", "DISCOPT_KERNEL_RELAX_MILP"),
+        ("spatial", "DISCOPT_HEUR_RENS"),
+    ],
+)
+def test_a_setting_of_the_other_routes_names_them(monkeypatch, which, key):
+    assert S._crate_declines(which, {}) is None
+    monkeypatch.setenv(key, "1")
+    assert S._crate_declines(which, {}) == key
+
+
+@pytest.mark.parametrize("build", [_milp, _nonconvex])
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"node_callback": lambda ctx, model: None},
+        {"deterministic": True},
+        {"tuning": SolverTuning()},
+    ],
+    ids=lambda o: next(iter(o)),
+)
+def test_such_a_solve_does_not_ask_the_crate(crate, build, options):
+    r = build().solve(time_limit=30, **options)
+    assert crate == [] and not of_the_crate(r)
+    assert r.objective == pytest.approx({_milp: -12.0, _nonconvex: -9.0}[build], abs=1e-4)
+
+
+@pytest.mark.parametrize("build", [_milp, _nonconvex])
+def test_an_extension_without_the_crate_runs_the_other_routes(monkeypatch, caplog, build):
+    monkeypatch.delattr(_rust, "solve_model_py", raising=False)
+    with caplog.at_level(logging.WARNING, logger="discopt"):
+        r = build().solve(time_limit=30)
+    assert r.gap_certified and not of_the_crate(r)
+    assert not caplog.records
+
+
+def _raises(error):
+    @functools.wraps(S.solve_model)  # the signature is read
+    def broken(*args, **kwargs):
+        raise error
+
+    return broken
+
+
+@pytest.mark.parametrize("build, optimum", [(_milp, -12.0), (_nonconvex, -9.0)])
+def test_a_refusal_goes_on_with_the_time_that_is_left(crate, monkeypatch, build, optimum):
+    refusal = ValueError("function: not covered")
+    monkeypatch.setattr(_rust, "solve_model_py", _raises(refusal), raising=False)
+    limits = []
+    real = S.solve_model
+
+    @functools.wraps(real)  # the signature is read
+    def spy(*args, **kwargs):
+        limits.append(kwargs["time_limit"])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(S, "solve_model", spy)
+    r = build().solve(time_limit=30)
+    assert len(crate) == 1 and crate[0][1] is None
+    assert r.gap_certified and r.objective == pytest.approx(optimum, abs=1e-4)
+    assert limits and max(limits) < 30
+
+
+@pytest.mark.parametrize("build, optimum", [(_milp, -12.0), (_nonconvex, -9.0)])
+def test_a_panic_goes_on_with_a_warning(monkeypatch, caplog, build, optimum):
+    panic = RuntimeError("the Rust solver panicked")
+    monkeypatch.setattr(_rust, "solve_model_py", _raises(panic), raising=False)
+    with caplog.at_level(logging.WARNING, logger="discopt"):
+        r = build().solve(time_limit=30)
+    assert r.gap_certified and r.objective == pytest.approx(optimum, abs=1e-4)
+    assert any("panicked" in rec.getMessage() for rec in caplog.records)
+
+
+def _faked(monkeypatch, **answer):
+    answer = {
+        "status": "unresolved",
+        "method": "spatial",
+        "x": None,
+        "objective": None,
+        "bound": None,
+        "root_bound": None,
+        "nodes": 1,
+        "local_calls": 0,
+        "rejected_points": 0,
+        **answer,
+    }
+    if answer["x"] is not None:
+        answer["x"] = np.asarray(answer["x"], dtype=float)
+    monkeypatch.setattr(_rust, "solve_model_py", lambda *a, **k: answer, raising=False)
+
+
+@pytest.mark.parametrize("point", [None, [2.0, 3.0]])
+def test_an_open_spatial_search_is_reported_and_not_followed_by_another(monkeypatch, point):
+    objective = None if point is None else -3.0
+    _faked(monkeypatch, x=point, objective=objective, bound=-20.0)
+    monkeypatch.setattr(S, "solve_model", _raises(AssertionError("a second search")))
+    r = _nonconvex().solve(time_limit=30)
+    assert route_of(r).startswith("rust-spatial") and not r.gap_certified
+    assert r.status == ("unknown" if point is None else "feasible")
+    assert r.objective == objective and r.bound == -20.0
+
+
+def test_an_open_linear_search_goes_on(crate, monkeypatch):
+    _faked(monkeypatch, method="linear", x=[0.0, 0.0], objective=0.0, bound=-20.0)
+    r = _milp().solve(time_limit=30)
+    assert crate == [("linear", "feasible")]
+    assert r.gap_certified and not of_the_crate(r)
+    assert r.objective == pytest.approx(-12.0, abs=1e-6)
+
+
+def test_a_bound_past_a_point_of_the_model_is_not_published(monkeypatch):
+    _faked(monkeypatch, status="optimal", x=[2.0, 3.0], objective=-3.0, bound=-3.0 + 1.0)
+    r = _nonconvex().solve(time_limit=30)
+    assert not of_the_crate(r)
+    assert r.gap_certified and r.objective == pytest.approx(-9.0, abs=1e-4)
+
+
+@needs_crate
+def test_limits_tolerances_start_and_log_reach_the_crate(monkeypatch, caplog):
+    got = {}
+    real = _rust.solve_model_py
+
+    def spy(repr_, **kwargs):
+        got.update(kwargs)
+        return real(repr_, **kwargs)
+
+    monkeypatch.setattr(_rust, "solve_model_py", spy)
+    m = _milp()
+    x, y = m._variables
+    with caplog.at_level(logging.INFO, logger="discopt.solver"):
+        r = m.solve(
+            time_limit=30,
+            gap_tolerance=1e-3,
+            abs_gap_tolerance=1e-5,
+            max_nodes=50,
+            initial_solution={x: np.array(1.0), y: np.array(2.0)},
+        )
+    assert got["rel_gap"] == 1e-3 and got["abs_gap"] == 1e-5 and got["max_nodes"] == 50
+    assert 0 < got["time_limit_s"] <= 30 and np.allclose(got["start"], [1.0, 2.0])
+    assert r.objective <= -7.0 and got["log"] is not None
+
+
+SPATIAL = [
+    "minlplib_nl/ex1221",
+    "minlplib_nl/ex1222",
+    "minlplib_nl/ex1225",
+    "minlplib_nl/nvs02",
+    "minlplib_nl/nvs04",
+    "minlplib_nl/nvs06",
+    "minlplib_nl/nvs07",
+    "minlplib_nl/nvs13",
+    "minlplib_nl/nvs14",
+    "minlplib_nl/nvs21",
+    "minlplib_nl/st_e11",
+    "minlplib_nl/st_e13",
+    "minlplib_nl/st_e38",
+    "minlplib_nl/oaer",
+    "minlplib_nl/haverly",
+    "minlplib/ex8_1_1",
+    "minlplib/nvs18",
+]
+
+
+@needs_crate
+@pytest.mark.parametrize("name", SPATIAL)
+def test_the_spatial_flag_changes_the_route_and_not_the_answer(crate, monkeypatch, name):
+    _same_answers(crate, monkeypatch, "spatial", lambda: from_nl(str(DATA / f"{name}.nl")))
+
+
+#: Masters and node problems recorded for the HiGHS parity work.
+LINEAR = [
+    "R3__clay0303hfsg_nlpbb__002",
+    "R3__cvxnonsep_psig40r_nlpbb__003",
+    "R3__flay02m_nlpbb__010",
+    "R3__flay03m_nlpbb__011",
+    "R3__m3_nlpbb__012",
+    "R3__portfol_roundlot__008",
+    "R3__syn05m_nlpbb__000",
+    "R3__tls2_nlpbb__001",
+]
+
+
+def _matrix_model(name: str) -> Model:
+    d = np.load(DATA / "highs_parity" / f"{name}.npz", allow_pickle=True)
+    a = sp.csr_matrix((d["A_data"], d["A_indices"], d["A_indptr"]), shape=tuple(d["A_shape"]))
+    whole = d["is_int"] if "is_int" in d.files else np.zeros(a.shape[1], dtype=bool)
+    m = Model(name)
+    x = [
+        (m.integer if whole[j] else m.continuous)(f"x{j}", lb=lo, ub=hi)
+        for j, (lo, hi) in enumerate(zip(d["col_lo"], d["col_hi"]))
+    ]
+    m.minimize(dm.sum([c * v for c, v in zip(d["c"], x)]) + float(d["obj_const"]))
+    for i in range(a.shape[0]):
+        row = a.getrow(i)
+        body = dm.sum([c * x[j] for j, c in zip(row.indices, row.data)])
+        lo, hi = float(d["row_lo"][i]), float(d["row_hi"][i])
+        if lo == hi:
+            m.subject_to(body == lo)
+            continue
+        if lo > -1e20:
+            m.subject_to(body >= lo)
+        if hi < 1e20:
+            m.subject_to(body <= hi)
+    return m
+
+
+@needs_crate
+@pytest.mark.parametrize("name", LINEAR)
+def test_the_linear_flag_changes_the_route_and_not_the_answer(crate, monkeypatch, name):
+    on = _same_answers(crate, monkeypatch, "linear", lambda: _matrix_model(name))
+    assert on.constraint_duals is not None
+
+
+def _random_milp(seed: int) -> Model:
+    rng = np.random.default_rng(seed)
+    m = Model(f"random{seed}")
+    x = [
+        m.integer(f"n{j}", lb=int(rng.integers(-3, 1)), ub=int(rng.integers(3, 7)))
+        for j in range(5)
+    ]
+    x += [m.continuous(f"x{j}", lb=-2, ub=5) for j in range(3)]
+    point = [float(rng.integers(0, 3)) for _ in x]  # each row holds here
+    for i in range(4):
+        a = rng.integers(-6, 7, len(x))
+        body, at = dm.sum([int(c) * v for c, v in zip(a, x)]), float(a @ point)
+        m.subject_to(body == at if i == 0 else body <= at + 1.5)
+    cost = dm.sum([int(c) * v for c, v in zip(rng.integers(-9, 10, len(x)), x)]) + 2.5
+    m.maximize(cost) if seed % 2 else m.minimize(cost)
+    return m
+
+
+@needs_crate
+@pytest.mark.parametrize("seed", range(6))
+def test_random_milps_have_the_same_answers(crate, monkeypatch, seed):
+    _same_answers(crate, monkeypatch, "linear", lambda: _random_milp(seed))
+
+
+def _same_answers(crate, monkeypatch, which, build):
+    m = build()
+    sign = objective_sense_sign(m)
+    on = m.solve(time_limit=60)
+    monkeypatch.setenv(flag_of(which), "0")
+    off = build().solve(time_limit=60)
+    assert crate == [(which, "optimal")]
+    assert route_of(on).startswith(f"rust-{which}") and not of_the_crate(off)
+    assert on.gap_certified and off.gap_certified
+    assert on.objective == pytest.approx(off.objective, rel=2e-4, abs=2e-6)
+    # Neither bound passes the other's point, by more than the points' tolerances.
+    room = 1e-6 * max(1.0, abs(off.objective))
+    assert sign * on.bound <= sign * off.objective + room
+    assert sign * off.bound <= sign * on.objective + room
+    return on

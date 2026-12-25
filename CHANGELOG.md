@@ -72,6 +72,10 @@ The release procedure that produces these entries is documented in
 - **`DISCOPT_CONVEX_CRATE=1` sends integer models that the Rust solver proves convex to its LP/NLP branch and bound (#2610).** Off by
   default. Fixed on the way, for every solve: the warm dual simplex could cycle on nearly empty columns, bound propagation took time
   quadratic in the length of a sum, and `rust_time + python_time` was not `wall_time` where presolve reduced the model.
+- **A default `Model.solve()` can use the Rust crate for one class of models at a time (#2610).** The flags
+  are `DISCOPT_LINEAR_CRATE` (MILP), `DISCOPT_CONVEX_CRATE` (convex integer models) and
+  `DISCOPT_SPATIAL_CRATE` (nonconvex models). All are off by default until one benchmark has decided them. A call
+  with an option that the crate does not have, such as a callback or `deterministic`, keeps the default routes.
 - **More models with unbounded variables reach the Rust spatial kernel (#2610).** Once a
   feasible point is known, only points at least as good matter, and that set is often bounded
   when the variables are not. The kernel now runs on a box around it. On 97 such models at

@@ -38,14 +38,14 @@ def _on(monkeypatch):
 def crate(monkeypatch):
     """The crate's answers, one entry per time a solve asked it."""
     asked: list = []
-    real = S._solve_convex_crate
+    real = S._solve_by_crate
 
     def spy(*args, **kwargs):
         result = real(*args, **kwargs)
         asked.append(None if result is None else (result.status, kwargs))
         return result
 
-    monkeypatch.setattr(S, "_solve_convex_crate", spy)
+    monkeypatch.setattr(S, "_solve_by_crate", spy)
     return asked
 
 
@@ -156,7 +156,7 @@ _DECLINED = {
 
 @pytest.mark.parametrize("option", sorted(_DECLINED))
 def test_an_option_the_crate_lacks_keeps_the_other_routes(option):
-    assert S._convex_crate_declines({option: _DECLINED[option]}) == f"option {option}"
+    assert S._crate_declines("convex", {option: _DECLINED[option]}) == f"option {option}"
 
 
 def test_every_option_of_model_solve_is_honoured_or_declined():
@@ -184,24 +184,24 @@ def test_every_option_of_model_solve_is_honoured_or_declined():
 def test_every_option_of_solve_model_declines_when_it_is_set():
     checked = 0
     for name, p in inspect.signature(S.solve_model).parameters.items():
-        if name in S._CONVEX_CRATE_HONOURS or p.default is inspect.Parameter.empty:
+        if name in S._CRATE_HONOURS or p.default is inspect.Parameter.empty:
             continue
         other = (not p.default) if isinstance(p.default, bool) else "something else"
-        assert S._convex_crate_declines({name: p.default}) is None, name
-        assert S._convex_crate_declines({name: other}) == f"option {name}"
+        assert S._crate_declines("convex", {name: p.default}) is None, name
+        assert S._crate_declines("convex", {name: other}) == f"option {name}"
         checked += 1
     assert checked > 40
-    assert S._convex_crate_declines({"an_option_of_another_backend": 1})
-    assert S._convex_crate_declines({"pounce_options": {}}) is None  # asks for nothing
+    assert S._crate_declines("convex", {"an_option_of_another_backend": 1})
+    assert S._crate_declines("convex", {"pounce_options": {}}) is None  # asks for nothing
 
 
 @pytest.mark.parametrize(
     "key", ["DISCOPT_CONVEX_MINLP_ROUTE", "DISCOPT_CONVEX_KERNEL", "DISCOPT_CONVEX_ROUTE_METHOD"]
 )
 def test_a_setting_of_the_other_routes_names_them(monkeypatch, key):
-    assert S._convex_crate_declines({}) is None
+    assert S._crate_declines("convex", {}) is None
     monkeypatch.setenv(key, "1")
-    assert S._convex_crate_declines({}) == key
+    assert S._crate_declines("convex", {}) == key
 
 
 @pytest.mark.parametrize(

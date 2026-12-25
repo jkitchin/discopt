@@ -178,7 +178,9 @@ in the audit.
 
 **Terminology (PR #2196 review).** A "dual loss" (`d2_flag_panel.py`) is an instance neither arm certified whose ON median final gap at the time limit is worse than OFF's by more than OFF's own run-to-run spread: a performance measure. Bound validity is bar 1 (no bound past the oracle), checked separately.
 
-<!-- live-solver-math-gates: 93 -->
+<!-- live-solver-math-gates: 95 -->
+
+_93 -> 95 (2026-12-25, #2610): `DISCOPT_LINEAR_CRATE` and `DISCOPT_SPATIAL_CRATE` added default OFF; one panel over the three classes of the crate is owed (their rows, at the end)._
 
 _92 -> 93 (2026-12-25, #2610): `DISCOPT_CONVEX_CRATE` added default OFF; its panel is owed (its row, at the end)._
 
@@ -2121,4 +2123,14 @@ both arms at 30 s), orth_d3m6_pl and orth_d4m6_pl about 10 % looser.
 
 | flag | what | evidence | state |
 |---|---|---|---|
-| `DISCOPT_CONVEX_CRATE` (`solver.py` `_convex_crate_enabled`, `_solve_convex_crate`; Rust `discopt-solver` `solve_if_convex`) | A default `Model.solve()` of an integer model that the Rust crate proves convex is solved by the crate's LP/NLP branch and bound. | Partial panels only, MINLPLib at 10 s, ON against OFF interleaved: 53 of 362 models of the class, 25 against 21 proved, 1 lost (`p_ball_10b_5p_2d_m`), no wrong value or bound; and 23 models with the build committed here, 11 against 11, 1 lost (the same), points 7 better or new and 6 worse. | **Default OFF, panel owed.** The benchmark over all classes of #2610 decides it. Open: big-M ball models (`p_ball_*`), whose bound stays at 0 longer than on the route it replaces. |
+| `DISCOPT_CONVEX_CRATE` (`solver.py` `_crate_classes_on`, `_solve_by_crate`; Rust `discopt-solver` `solve_if_convex`) | A default `Model.solve()` of an integer model that the Rust crate proves convex is solved by the crate's LP/NLP branch and bound. | Partial panels only, MINLPLib at 10 s, ON against OFF interleaved: 53 of 362 models of the class, 25 against 21 proved, 1 lost (`p_ball_10b_5p_2d_m`), no wrong value or bound; and 23 models with the build committed here, 11 against 11, 1 lost (the same), points 7 better or new and 6 worse. | **Default OFF, panel owed.** The benchmark over all classes of #2610 decides it. Open: big-M ball models (`p_ball_*`), whose bound stays at 0 longer than on the route it replaces. |
+
+### Rows added 2026-12-25 (#2610: MILPs and nonconvex models in the Rust crate)
+
+The three classes share one table (`solver.py` `_CRATE_CLASSES`) and one function (`_solve_by_crate`). **A combined
+panel decides the three flags: each flag ON against OFF over MINLPLib, by class.** Tests `test_classes_crate_route.py`.
+
+| flag | what | evidence | state |
+|---|---|---|---|
+| `DISCOPT_LINEAR_CRATE` (`solver.py` `_crate_classes_on`, `_solve_by_crate`; Rust `discopt-solver` `solve`) | A default `Model.solve()` of a MILP is solved by the crate's MILP engine. Its duals are taken as on the route it replaces, from the LP with the integers fixed. A point on a default bound and an answer without a proof go to the default routes. A pure LP keeps its route. | None yet beyond the tests: the same answers as the default on 9 recorded MILPs and 6 built ones. Pure LPs were tried and left out: on 13 recorded ones the crate agreed, but stopped at the gap and not at a vertex (up to 2e-6 from the optimum), needed a second LP solve for the duals, and took 6.4 s against 2.6 s on the largest. | **Default OFF, the combined panel is owed.** |
+| `DISCOPT_SPATIAL_CRATE` (as above) | A default `Model.solve()` of a nonlinear model that Python does not prove convex is solved by the crate. The Lagrangian certificate, where its own flag is on, runs first, and a geometric program keeps its route. An answer without a proof is reported; no second search follows. | None yet beyond the tests: the same answers as the default on 17 in-repo models; of 37 tried once, `ex8_5_4` was the one loss (no bound in 15 s; the default proves it in 5 s) and `st_e36` the one gain. | **Default OFF, the combined panel is owed.** |
