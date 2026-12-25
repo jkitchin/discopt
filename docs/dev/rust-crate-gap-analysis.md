@@ -227,7 +227,7 @@ an edited model solved again from its working copy, its last basis and its open 
 Done in the PR that added this file: the refused models, OBBT with a cutoff, the heuristics, hull rows, Boolean polynomials, binary products as a MILP, the
 algebraic rewrites, the rules of the linear route, and the API of section 6 with multi-tree outer approximation. Open, by expected effect for its cost:
 
-1. `Model.solve()` on the crate, class by class, with a full MINLPLib panel each time. `solver="rust"` is there for it. On 193 models
-   (§261) it proves 87 against 88; the convex class (25 against 21 of 44) is the first candidate. No method that only
+1. `Model.solve()` on the crate, class by class. Linear and nonconvex models are there by default (§265); convex ones are an opt-in, 13 proved
+   against 16 of 23 (§263). A full MINLPLib panel is still to come. No method that only
    Python has is given up (owner, 2026-12-25): the Python of a class goes only when its switch has held for a release and the crate has every method the
    class uses there, measured at least as good.

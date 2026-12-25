@@ -112,6 +112,7 @@ use discopt_core::bnb::spatial_solve::{
 use discopt_core::bnb::vertex_cuts::Product;
 use discopt_core::clock;
 use discopt_core::expr::ModelRepr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Most time for each of two forms of a model before the choice between them.
@@ -607,9 +608,8 @@ fn search_nonlinear(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, 
 fn fewer_columns(model: &ModelRepr, opts: &SolveOptions) -> Option<Solution> {
     let started = Instant::now();
     check_nesting(model).ok()?;
-    let less = Shrunk::of(model)?;
-    let mut own = remaining(opts, started);
-    own.start = own.start.map(|x| less.part(&x));
+    let less = Arc::new(Shrunk::of(model)?);
+    let own = with_points_of(&less, remaining(opts, started));
     let mut found = search_as_is(&less.model, &own, true).ok()?;
     if let Some(x) = found.x.take() {
         // A multiple of a variable may miss its own bounds by more than that one does.
@@ -617,6 +617,16 @@ fn fewer_columns(model: &ModelRepr, opts: &SolveOptions) -> Option<Solution> {
         (found.x, found.objective) = (Some(point.x), Some(point.objective));
     }
     Some(found)
+}
+
+/// `opts` with the caller's points in the columns of `less`.
+fn with_points_of(less: &Arc<Shrunk>, opts: SolveOptions) -> SolveOptions {
+    let to = Arc::clone(less);
+    SolveOptions {
+        start: opts.start.map(|x| less.part(&x)),
+        finder: opts.finder.map(|f| f.then(move |x| to.part(x))),
+        ..opts
+    }
 }
 
 /// The convex method if `model` is proven convex, else the spatial search, with `rewrite`

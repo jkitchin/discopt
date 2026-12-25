@@ -18,8 +18,8 @@ The release procedure that produces these entries is documented in
   variables. In a `.nl` file it also reads complementarity constraints and SOS sets. Anything else is
   refused with a named reason. Every point it reports passed a check against the model itself. It accepts
   1,545 of the 1,546 MINLPLib models tried. Of the first 1,285 it could read it proved 546 in 5 to 10 s,
-  and 36 of 212 further ones in 6 s, none wrong. It needs Rust 1.89. The Python package has it, and does not use it unless asked
-  (`solver="rust"`, below).
+  and 36 of 212 further ones in 6 s, none wrong. It needs Rust 1.89. The Python package has it and uses it for two classes of models
+  by default, or for any with `solver="rust"` (below).
   - *Three methods.* A linear model goes to the MILP engine. A model proven convex becomes a MILP that
     is refined with tangent cuts, as `Model.solve()` does. Any other goes to spatial branch and bound,
     with POUNCE, called directly from Rust, finding feasible points.
@@ -75,10 +75,11 @@ The release procedure that produces these entries is documented in
 - **`DISCOPT_CONVEX_CRATE=1` sends integer models that the Rust solver proves convex to its LP/NLP branch and bound (#2610).** Off by
   default. Fixed on the way, for every solve: the warm dual simplex could cycle on nearly empty columns, bound propagation took time
   quadratic in the length of a sum, and `rust_time + python_time` was not `wall_time` where presolve reduced the model.
-- **A default `Model.solve()` can use the Rust crate for one class of models at a time (#2610).** The flags
-  are `DISCOPT_LINEAR_CRATE` (MILP), `DISCOPT_CONVEX_CRATE` (convex integer models) and
-  `DISCOPT_SPATIAL_CRATE` (nonconvex models). All are off by default until one benchmark has decided them. A call
-  with an option that the crate does not have, such as a callback or `deterministic`, keeps the default routes.
+- **`Model.solve()` solves MILPs and nonconvex models with the Rust crate by default (#2610).** On 138 models at 30 s
+  (38 of MIPLIB, 100 of MINLPLib) it proves as many as before, 86 each, in 0.95 of the time on the linear ones and 0.63 on the others, and
+  no value or bound was wrong. Convex models, LPs, products of 0/1 variables and models with `register_function` terms keep their routes, and so does a
+  call with an option that the crate does not have, such as a callback or `deterministic`. `DISCOPT_LINEAR_CRATE=0` and
+  `DISCOPT_SPATIAL_CRATE=0` bring the earlier routes back.
 - **More models with unbounded variables reach the Rust spatial kernel (#2610).** Once a
   feasible point is known, only points at least as good matter, and that set is often bounded
   when the variables are not. The kernel now runs on a box around it. On 97 such models at

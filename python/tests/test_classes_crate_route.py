@@ -223,9 +223,15 @@ def test_each_flag_takes_its_own_class(crate, monkeypatch):
         assert [c for c, _ in crate] == [on]
 
 
-def test_the_flags_are_off_by_default(crate, monkeypatch):
+def test_linear_and_spatial_are_on_by_default(crate, monkeypatch):
     for which in S._CRATE_CLASSES:
         monkeypatch.delenv(flag_of(which), raising=False)
+    for build in (_milp, _nonconvex, _convex):
+        assert build().solve(time_limit=30).gap_certified
+    assert [which for which, _ in crate] == ["linear", "spatial"]
+    crate.clear()
+    for which in S._CRATE_CLASSES:
+        monkeypatch.setenv(flag_of(which), "0")
     for build in (_milp, _nonconvex):
         assert build().solve(time_limit=30).gap_certified
     assert crate == []
@@ -241,6 +247,27 @@ def test_a_convex_model_keeps_its_routes(crate, monkeypatch):
     crate.clear()
     _nonconvex().solve(time_limit=30)
     assert [c for c, _ in crate] == ["convex", "spatial"]
+
+
+def test_perspectives_of_balls_keep_the_convex_kernel(crate):
+    """Convex by the kernel's form, where the classifier says no (``p_ball_10b_5p_2d_h``):
+    the point nearest 0 of two balls of radius 1, at 3 and at 5."""
+    m = Model("balls")
+    x = m.continuous("x", shape=(2,), lb=0, ub=10)
+    b = m.binary("b", shape=(2,))
+    t = m.continuous("t", lb=0, ub=20)
+    for k, centre in enumerate((3.0, 5.0)):
+        scale = 0.0001 + 0.9999 * b[k]
+        shift = 0.0001 * (centre**2 - 1)
+        m.subject_to(((centre - x[k] / scale) ** 2 - 1) * scale + shift * b[k] - shift <= 0)
+        m.subject_to(x[k] <= 10 * b[k])
+    m.subject_to(b[0] + b[1] == 1)
+    m.subject_to(t >= x[0] + x[1])
+    m.minimize(t)
+    assert m.convexity().is_convex is not True
+    assert S._proved_convex_here(m, 1.0)
+    r = m.solve(time_limit=30)
+    assert r.gap_certified and crate == [] and r.objective == pytest.approx(2.0, abs=1e-3)
 
 
 def test_products_of_binaries_keep_their_route(crate):

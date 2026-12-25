@@ -256,6 +256,30 @@ mod tests {
     use crate::{solve, Model, SolveOptions, SolveStatus, VarType::*};
     use discopt_core::expr::ObjectiveSense::Minimize;
 
+    /// The caller's points are points of its own model, not of the smaller one:
+    /// crudeoil_lee2_09 dropped the only one it was given.
+    #[test]
+    fn a_start_and_a_finder_lose_the_same_columns() {
+        let mut m = Model::new();
+        let x = m.add_var(Continuous, -4.0, 3.0).unwrap();
+        let _two = m.add_var(Continuous, 2.0, 2.0).unwrap();
+        let y = m.add_var(Continuous, -5.0, 5.0).unwrap();
+        m.add_constraint(0.0, y - x, 0.0).unwrap();
+        m.set_objective(Minimize, x * x * x).unwrap();
+        let less =
+            std::sync::Arc::new(Shrunk::of(&crate::kept::Kept::of(&m, None).split().0).unwrap());
+        assert_eq!(less.model.n_vars, 1);
+        let point = vec![1.5, 2.0, 1.5];
+        let opts = SolveOptions {
+            start: Some(point.clone()),
+            finder: Some(crate::PointFinder::new(move || Some(point.clone()))),
+            ..SolveOptions::default()
+        };
+        let own = crate::with_points_of(&less, opts);
+        assert_eq!(own.start, Some(vec![1.5]));
+        assert_eq!(own.finder.unwrap().ask(), own.start);
+    }
+
     /// Chains, a factor, a number, an integer that has to stay and a row that needs
     /// rounding; and the answer is the same.
     #[test]

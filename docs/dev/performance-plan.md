@@ -31921,3 +31921,29 @@ At load 30 the worst of the 12 models that had run over most ended 1.3 s late. A
 ends by the clock).
 
 **Left.** One rule of the MILP presolve runs to its end once started (`autocorr_bern55-28`, up to 1.3 s late on the busy machine).
+
+## 265. #2610: `Model.solve()` on the crate by default, linear and nonconvex models (2026-12-25)
+
+Section 263 again after the ports of section 262 and the overruns of section 264, with `DISCOPT_LINEAR_CRATE` and `DISCOPT_SPATIAL_CRATE` on and `DISCOPT_CONVEX_CRATE` off: the same 100 MINLPLib and 38 MIPLIB models, both arms on the same model one
+after the other, 30 s, one core each, three at a time (`scip_parity_panel.py run --arms now,crate --time-limit 30 --workers 3 --pin`, `0d052afaa`, one run).
+
+| class | models | proved: before, crate | with a point (all 100) | wall, crate over before, where both prove |
+|---|---|---|---|---|
+| linear (MIPLIB) | 38 | 36, 37 | | 0.95 |
+| MINLPLib, all | 100 | 50, 49 | 91, 90 | 0.63 |
+| of these, solved by the crate | 73 | 34, 34 | | |
+
+No bound of 263 passes its reference and no point fails its check. Median process wall of a proved MINLPLib model, import included: 3.3 s before, 1.2 s after. Gained: `neos-2624317-amur`, `kriging_peaks-red200`. Lost: `p_ball_10b_5p_2d_h`, and
+`squfl030-100persp`, which takes the same convex route in both arms and ends at the limit. Where neither proves, the crate's point is better on 9 models and worse on 5 (`crudeoil_lee2_09` and `waterno2_12`: none; `var_con10`, `waste`, `sfacloc1_4_90`).
+Its bound is far better on some (`casctanks` 8.8 against -54.1, `waste` 333 against 221).
+
+**What the panel led to**, after it:
+
+- `p_ball_10b_5p_2d_h` is convex by the form the convex kernel reads (perspectives of balls), and the classifier says no. The switch now asks both, and the model keeps its route.
+- The crate lost the point of the early pass on `crudeoil_lee2_09`: it searches a model without the columns that are copies or numbers, and did not take them out of that point as it does with a start.
+
+**And before it**, from the smoke tests with the flags on (41 of 5,697 failed): most name the route they test and now ask for it (`other_routes`). Two were gaps. A function named with `register_function` keeps the route that uses its envelope,
+and a spatial search that ends without a point (`sign(x) == 0`) is followed by the other routes.
+
+**Decision.** Linear and spatial are ON (section 5: clean, and not harmful). They are also what later work stands on: a class's Python goes only after its switch has held for a release. `convex` stays an opt-in. Not measured: more than one run per
+model, limits other than 30 s, the rest of MINLPLib.

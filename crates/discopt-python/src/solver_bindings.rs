@@ -3,8 +3,8 @@
 //! Built with the `solver` feature, which every maturin build turns on; it is a feature
 //! because that crate links POUNCE, which needs a newer Rust than the rest of the
 //! extension. `Model.solve(solver="rust")` calls it, and so does a default `Model.solve()`
-//! for the classes whose flag is on (`DISCOPT_CONVEX_CRATE`, `DISCOPT_LINEAR_CRATE`,
-//! `DISCOPT_SPATIAL_CRATE`).
+//! for linear and nonconvex models (`DISCOPT_LINEAR_CRATE`, `DISCOPT_SPATIAL_CRATE`; for
+//! convex ones with `DISCOPT_CONVEX_CRATE=1`).
 
 use crate::expr_bindings::PyModelRepr;
 use discopt_core::expr::ModelRepr;

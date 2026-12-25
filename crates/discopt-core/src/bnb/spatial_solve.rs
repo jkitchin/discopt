@@ -159,6 +159,17 @@ impl PointFinder {
     pub fn new(f: impl Fn() -> Option<Vec<f64>> + Send + Sync + 'static) -> Self {
         PointFinder(Arc::new(f))
     }
+
+    /// Its point.
+    pub fn ask(&self) -> Option<Vec<f64>> {
+        (self.0)()
+    }
+
+    /// The finder for a model whose points are `to` of this one's.
+    pub fn then(&self, to: impl Fn(&[f64]) -> Vec<f64> + Send + Sync + 'static) -> Self {
+        let own = self.clone();
+        PointFinder::new(move || own.ask().map(|x| to(&x)))
+    }
 }
 
 impl fmt::Debug for PointFinder {
@@ -827,7 +838,7 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
             self.many_starts(begun + time, points)
         };
         let found = found.or_else(|| {
-            let x = (self.finder.as_ref()?.0)()?;
+            let x = self.finder.as_ref()?.ask()?;
             (x.len() == self.lo.len()).then(|| points.offer(&x))?
         });
         // What it costs does not count against the calls during the search.

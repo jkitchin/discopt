@@ -46158,16 +46158,17 @@ _CRATE_CLASSES = {
 
 
 def _crate_classes_on() -> list[str]:
-    """The classes of :data:`_CRATE_CLASSES` whose flag is on (all default OFF).
+    """The classes of :data:`_CRATE_CLASSES` whose flag is on: ``linear`` and ``spatial``.
 
-    ``=0`` and an extension without the crate run the routes a class stands in for. The
-    benchmark that keeps them off, and what would change that: section 263 of
-    ``docs/dev/performance-plan.md`` and ``docs/dev/flag-retirement-audit.md``.
+    ``=0`` and an extension without the crate run the routes a class stands in for, which
+    stay. ``convex`` is an opt-in: the crate proved 13 of 23 such models where the route it
+    replaces proved 16, and would go on with a better bound on models of balls and layouts
+    with a big-M. The benchmarks: sections 263 and 265 of ``docs/dev/performance-plan.md``.
     """
     on = {
-        "linear": _env_flag("DISCOPT_LINEAR_CRATE", default=False),
+        "linear": _env_flag("DISCOPT_LINEAR_CRATE", default=True),
         "convex": _env_flag("DISCOPT_CONVEX_CRATE", default=False),
-        "spatial": _env_flag("DISCOPT_SPATIAL_CRATE", default=False),
+        "spatial": _env_flag("DISCOPT_SPATIAL_CRATE", default=True),
     }
     return [which for which in _CRATE_CLASSES if on[which]]
 
@@ -46291,8 +46292,13 @@ def _names_a_registered_function(model: Model) -> bool:
 
 
 def _proved_convex_here(model: Model, time_limit: float) -> bool:
-    """Whether the classifier of the default routes proves ``model`` convex in time."""
+    """Whether the default routes hold ``model`` for convex: the convex kernel by its form,
+    which the classifier misses on perspectives of balls, or the classifier in time."""
+    from discopt.solvers._convex_kernel import build_convex_spec, convex_kernel_enabled
+
     try:
+        if convex_kernel_enabled() and build_convex_spec(model) is not None:
+            return True
         return model.convexity(time_limit=time_limit).is_convex is True
     except Exception as exc:  # as in ``_classify_model_convexity`` (#1520)
         _warn_fallback_once("Convexity detection failed", exc, "treating convexity as unknown")
@@ -46353,7 +46359,8 @@ def _solve_by_crate(
                 return certified
         find = None
         if which == "spatial" and start is None and warm_start is None:
-            find = functools.partial(_early_point, model, float(time_limit), left)
+            # Once: the crate may search in turns.
+            find = functools.cache(functools.partial(_early_point, model, float(time_limit), left))
         result = _ask_crate(
             model, which, left, float(gap_tolerance), abs_gap_tol, max_nodes, start, find
         )
