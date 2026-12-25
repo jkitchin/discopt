@@ -372,6 +372,8 @@ pub enum SolveMethod {
     Pieces,
     /// None: what an earlier solve proved still holds (the `discopt-solver` crate).
     Kept,
+    /// The multipliers of a relaxation and a local solve (the `discopt-solver` crate).
+    Relaxation,
 }
 
 impl SolveMethod {
@@ -388,6 +390,7 @@ impl SolveMethod {
             SolveMethod::Decomposition => "decomposition",
             SolveMethod::Pieces => "pieces",
             SolveMethod::Kept => "kept",
+            SolveMethod::Relaxation => "relaxation",
         }
     }
 }
@@ -1343,10 +1346,7 @@ pub fn check_nesting(model: &ModelRepr) -> Result<(), BuildRefusal> {
 
 /// The declared box tightened by FBBT, or `None` when it proves the model
 /// infeasible.
-pub(super) fn root_box(
-    model: &ModelRepr,
-    deadline: Option<Instant>,
-) -> Option<(Vec<f64>, Vec<f64>)> {
+pub fn root_box(model: &ModelRepr, deadline: Option<Instant>) -> Option<(Vec<f64>, Vec<f64>)> {
     let tight = fbbt_until(model, FBBT_SWEEPS, FBBT_TOL, deadline);
     let (mut lo, mut hi) = (vec![0.0; model.n_vars], vec![0.0; model.n_vars]);
     for (v, t) in model.variables.iter().zip(&tight) {

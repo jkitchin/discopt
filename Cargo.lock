@@ -1008,6 +1008,9 @@ checksum = "51b52ce3596678503b01622942a5ae724427590f46c7beaf3c5efa27a8332bff"
 dependencies = [
  "pounce-algorithm",
  "pounce-common",
+ "pounce-convex",
+ "pounce-feral",
+ "pounce-linsol",
  "pounce-nlp",
  "pounce-observability",
  "pounce-presolve",

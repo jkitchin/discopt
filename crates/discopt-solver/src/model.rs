@@ -6,7 +6,7 @@ use crate::formula::{Formula, Node};
 use crate::kept::{Kept, Part, Places};
 use crate::logic::{name_rows, Group, Logic, LogicRow, Lowered};
 use crate::pounce_local::{check_options, OptionFault};
-use crate::solve;
+use crate::relaxation::{solve_after, First};
 use discopt_core::bnb::elementary::Elementary;
 use discopt_core::bnb::search_memory::SearchMemory;
 use discopt_core::bnb::spatial_build::BuildRefusal;
@@ -907,6 +907,7 @@ pub struct Model {
     /// Lists of slots for `split`, or the option `split_parts`.
     parts: Vec<Vec<usize>>,
     most_parts: usize,
+    relaxation: First,
     /// The working copy of the last solve.
     pub(crate) kept: Mutex<Option<Kept>>,
     /// What the last search left. A solve takes it out, so that another at the same time
@@ -953,6 +954,7 @@ impl Model {
             disjunctions: Writing::BigM,
             parts: Vec::new(),
             most_parts: usize::MAX,
+            relaxation: First::Off,
             kept: Mutex::new(None),
             memory: Mutex::new(None),
             keep_search: true,
@@ -1341,6 +1343,7 @@ impl Model {
     /// | `split_terms` | 1 | 0 leaves a function of a sum in one piece in the convex method |
     /// | `root_cuts` | 0 | 1 cuts the relaxation of a nonconvex model before its tree |
     /// | `log_space` | 0 | 1 searches sums of products of powers in the logarithms first |
+    /// | `relaxation` | `off` | what a nonconvex model is tried with before the search, see below |
     /// | `nlp.NAME` | POUNCE's | the option `NAME` of the NLP solver, a number or a word |
     ///
     /// `disjunctions` is a choice between small and tight. `big_m` has one number per row;
@@ -1357,6 +1360,11 @@ impl Model {
     /// switches, and averages over the ways to take a row from each case, up to 1024 of them and
     /// `products` beyond. Both make a linear model nonlinear. In the Python package, where both
     /// come from, `weights` was slower than the others on every model it was measured on.
+    ///
+    /// `relaxation` gives [`solve_relaxation`](Self::solve_relaxation) up to a quarter of the
+    /// time first, and the search what it found: `shor` with Shor's relaxation, `linear` with
+    /// every kind of linear row, `cycles` with the rows for cycles of products only. The
+    /// search keeps the rows that the last two found to matter.
     ///
     /// The search for a nonlinear model runs on one thread whatever `threads` says. Set it
     /// to 1 when running many solves at once.
@@ -1401,6 +1409,11 @@ impl Model {
             self.disjunctions = Writing::named(&given.to_string()).ok_or_else(|| {
                 fault("it is big_m, multiple_big_m, hull, whole_hull, split, products or weights")
             })?;
+            return Ok(());
+        }
+        if name == "relaxation" {
+            self.relaxation = First::named(&given.to_string())
+                .ok_or_else(|| fault("it is off, shor, linear or cycles"))?;
             return Ok(());
         }
         // A word is no value of the options below, and NaN is none either.
@@ -1493,13 +1506,14 @@ impl Model {
 
     /// Solve the model to global optimality.
     pub fn solve(&self) -> Result<Outcome, ModelError> {
+        let search = |model: &_, opts: &_| solve_after(model, opts, self.relaxation);
         if !self.keep_search {
-            return self.solve_by(solve);
+            return self.solve_by(search);
         }
         let held = || self.memory.lock().unwrap_or_else(PoisonError::into_inner);
         let memory = held().take().unwrap_or_default();
         memory.turn();
-        let out = self.solve_by(|model, opts| solve_again(model, opts, &memory, solve));
+        let out = self.solve_by(|model, opts| solve_again(model, opts, &memory, search));
         *held() = Some(memory);
         out
     }

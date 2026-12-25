@@ -102,6 +102,42 @@ pub fn solve_convex<'a>(
     }
 }
 
+/// The objective of a model, proven convex in its sense on a box (its negative, where it is
+/// maximised).
+pub struct ConvexBody(ConvexModel);
+
+/// `weight * (constant + slopes x)`, by column.
+pub type Slope = (f64, Vec<(usize, f64)>, f64);
+
+impl ConvexBody {
+    /// `None` when it is not proven convex over `lo..hi`, or when it is linear.
+    pub fn prove(
+        model: &ModelRepr,
+        lo: &[f64],
+        hi: &[f64],
+        deadline: Option<Instant>,
+    ) -> Result<Option<Self>, BuildRefusal> {
+        Ok(ConvexModel::prove(model, lo, hi, deadline)?.map(ConvexBody))
+    }
+
+    /// Parts whose sum is an affine function that nowhere on the box exceeds the body and
+    /// touches it at `x`. `None` where that has no finite slope.
+    pub fn below(&self, x: &[f64]) -> Option<Vec<Slope>> {
+        let m = &self.0;
+        let mut w = Scratch::default();
+        let mut out = vec![(1.0, Vec::new(), m.offset)];
+        for &(j, c) in &m.cost {
+            if j < m.n_vars {
+                out[0].1.push((j, c));
+            } else {
+                let t = m.tangent(j - m.n_vars, x, &mut w)?;
+                out.push((c, t.slopes, t.constant));
+            }
+        }
+        Some(out)
+    }
+}
+
 /// A nonlinear model proven convex on its root box.
 pub struct ProvenConvex<'a> {
     model: &'a ModelRepr,

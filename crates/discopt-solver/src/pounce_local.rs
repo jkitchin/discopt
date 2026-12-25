@@ -330,6 +330,22 @@ impl PounceLocal {
         self.last.borrow().as_ref().map(|last| last.rows.clone())
     }
 
+    /// [`LocalSolver::solve`] with the multipliers of the model's rows where it converged:
+    /// those of the objective as it is minimised, positive for an upper side that holds.
+    pub(crate) fn solve_dual(
+        &mut self,
+        x0: &[f64],
+        lo: &[f64],
+        hi: &[f64],
+        time: Duration,
+    ) -> Option<(Vec<f64>, Option<Vec<f64>>)> {
+        self.last = RefCell::new(None);
+        let x = self.solve(x0, lo, hi, time)?;
+        let own = self.nlp.problem().g_l.len() - 2 * self.uses.len();
+        let rows = self.last.take().map(|last| last.rows[..own].to_vec());
+        Some((x, rows.filter(|r| r.iter().all(|v| v.is_finite()))))
+    }
+
     /// The multipliers of the rows of `model`, the one this was made from, and the
     /// reduced costs of its variables, in its own sense: rates of the objective per unit
     /// of a side or a bound. `None` when a solve from `x` does not converge.

@@ -1008,7 +1008,7 @@ impl ConvexModel {
 
     /// The tangent of atom `k` at `x`, valid on the whole box. `None` where the
     /// function has no finite slope or the cut could not be proven valid.
-    fn tangent(&self, k: usize, x: &[f64], w: &mut Scratch) -> Option<Tangent> {
+    pub(super) fn tangent(&self, k: usize, x: &[f64], w: &mut Scratch) -> Option<Tangent> {
         let atom = &self.atoms[k];
         let x = &*self.point(k, x, w)?;
         let value = iv_add(self.forward(k, x, w)?, (-atom.slack, 0.0));

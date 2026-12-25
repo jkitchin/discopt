@@ -19,6 +19,7 @@ mod blocks;
 mod boolean;
 mod case_search;
 mod cases;
+mod certificate;
 mod columns;
 mod cones;
 mod direct;
@@ -27,6 +28,7 @@ mod eliminate;
 #[cfg(test)]
 mod extra_tests;
 mod files;
+mod first_order;
 mod formula;
 mod geometric;
 mod kept;
@@ -37,6 +39,7 @@ mod logic;
 mod logic_oa;
 mod lots;
 mod model;
+mod moments;
 mod nl;
 mod outer;
 mod outer_point;
@@ -46,6 +49,7 @@ mod poly;
 mod pounce_local;
 mod pricing;
 mod products;
+mod relaxation;
 mod rewrite;
 mod routes;
 mod separate;
@@ -54,6 +58,7 @@ mod surrogate;
 mod symmetry;
 mod tables;
 mod tasks;
+mod valid;
 
 /// The README's example is a test.
 #[doc = include_str!("../README.md")]
@@ -80,6 +85,7 @@ pub use pricing::{
     BlockPricer, BlockRow, DantzigWolfeOptions, PricingAnswer, PricingBlock, PricingOracle,
     PricingProblem, Restriction, Stabilization,
 };
+pub use relaxation::{solve_relaxation, RelaxationOptions};
 pub use routes::RouteOracle;
 pub use separate::{Point, Rows, Separator};
 pub use structure::Structure;
