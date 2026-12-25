@@ -295,6 +295,7 @@ fn binary_models_against_enumeration() {
             bounds += usize::from(s.bound.is_some());
             settled += usize::from(s.status == SolveStatus::Optimal);
         }
+        m.set_option("keep_search", 0).unwrap();
         for first in ["shor", "linear", "cycles", "off"] {
             m.set_option("relaxation", first).unwrap();
             let s = m.solve().unwrap();

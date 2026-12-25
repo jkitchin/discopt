@@ -320,6 +320,8 @@ fn pattern_bounds_change_no_answer() {
 /// `m` solved plainly and with `option`: the same status and, where there is one, the same
 /// optimum. The outcomes, plain first.
 fn both(m: &mut Model, option: &str) -> [crate::Outcome; 2] {
+    // Or the second solve returns the answer of the first.
+    m.set_option("keep_search", 0.0).unwrap();
     m.set_option(option, 0.0).unwrap();
     let plain = m.solve().unwrap();
     m.set_option(option, 1.0).unwrap();
@@ -523,6 +525,7 @@ fn tangents_of_products_of_binaries_keep_the_listed_optimum() {
         }
         let up = case % 3 != 0 && up;
         let best = if up { best } else { -best };
+        m.set_option("keep_search", 0.0).unwrap();
         for option in [0.0, 1.0] {
             m.set_option("root_cuts", option).unwrap();
             let lines = counted(&mut m, " rows over products");
