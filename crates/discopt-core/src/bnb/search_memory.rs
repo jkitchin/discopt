@@ -238,11 +238,6 @@ impl Shape {
         };
         self.rows.iter().all(kept).then_some(column)
     }
-
-    /// The names of the columns.
-    pub fn names(&self) -> impl Iterator<Item = &str> {
-        self.columns.iter().map(|c| c.name.as_str())
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -369,9 +364,18 @@ fn condensed(sides: &[Side], most: usize, rename: impl Fn(u32) -> Option<u32>) -
         }
     }
     /// Orders `f64`s, none of them NaN.
-    #[derive(PartialEq, PartialOrd)]
     struct Bound(f64);
+    impl PartialEq for Bound {
+        fn eq(&self, o: &Self) -> bool {
+            self.cmp(o).is_eq()
+        }
+    }
     impl Eq for Bound {}
+    impl PartialOrd for Bound {
+        fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+            Some(self.cmp(o))
+        }
+    }
     impl Ord for Bound {
         fn cmp(&self, o: &Self) -> std::cmp::Ordering {
             self.0.total_cmp(&o.0)
@@ -552,12 +556,6 @@ impl KeptTree {
         }
     }
 
-    /// The number of leaves.
-    pub fn leaves(&self) -> usize {
-        let ends = self.sides.iter().filter(|s| s.leaf < f64::INFINITY);
-        ends.count()
-    }
-
     /// The best point of that search for a model whose columns are `column`, which has no
     /// others.
     pub(crate) fn point(&self, column: &[usize], n: usize) -> Option<Vec<f64>> {
@@ -709,12 +707,6 @@ impl SearchMemory {
     pub fn used(&self) -> (usize, usize) {
         let m = self.inner();
         (m.trees_used, m.bases_used)
-    }
-
-    /// Leaves in the trees now held.
-    pub fn leaves(&self) -> usize {
-        let m = self.inner();
-        m.last.iter().chain(&m.next).map(KeptTree::leaves).sum()
     }
 }
 

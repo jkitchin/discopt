@@ -396,6 +396,7 @@ fn options_of_the_nlp_solver() {
     let y = m.add_var(Continuous, 0.1, 4.0).unwrap();
     m.add_constraint(3.0, x * y, INF).unwrap();
     m.set_objective(Minimize, x.exp() + y * x.sin()).unwrap();
+    m.set_option("keep_search", 0).unwrap();
     let plain = m.solve().unwrap();
     assert!(plain.nlp_iterations > plain.local_solves, "{plain:?}");
     m.set_option("nlp.max_iter", 0).unwrap();
@@ -417,6 +418,7 @@ fn a_seed_changes_the_path_and_not_the_answer() {
     for nonlinear in [false, true] {
         let (mut m, x) = knapsack(nonlinear);
         let (objective, best) = best_knapsack(nonlinear);
+        m.set_option("keep_search", 0).unwrap();
         for seed in 0..6 {
             m.set_option("random_seed", seed).unwrap();
             let (a, b) = (optimal(&m, objective), optimal(&m, objective));
@@ -626,6 +628,7 @@ fn starts_go_through_indicators_and_sos() {
 fn interrupt_and_log() {
     for nonlinear in [false, true] {
         let (mut m, _) = knapsack(nonlinear);
+        m.set_option("keep_search", 0).unwrap();
         let lines = Arc::new(Mutex::new(Vec::<String>::new()));
         let sink = Arc::clone(&lines);
         m.set_log(Some(Log::new(move |l| sink.lock().unwrap().push(l.into()))));
