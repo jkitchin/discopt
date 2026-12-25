@@ -18,6 +18,7 @@
 
 use crate::logic::{implied_bounds, Lowered};
 use crate::poly::{exact, Monomial, Poly};
+use discopt_core::bnb::point_check::operands;
 use discopt_core::expr::{
     BinOp, ConstraintSense, ExprArena, ExprId, ExprNode, MathFunc, ModelRepr, ObjectiveSense, UnOp,
     VarType,
@@ -229,6 +230,76 @@ fn logistic(model: &mut ModelRepr) -> bool {
         model.arena = arena;
     }
     changed
+}
+
+/// `model`, whose arrays are written out, with every chain of `+` and `-` as one sum.
+/// Such a chain is as deep as it has terms, and nesting is refused past a limit
+/// ([`discopt_core::bnb::spatial_solve::check_nesting`]).
+pub(crate) fn chains_as_sums(model: &ModelRepr) -> ModelRepr {
+    let old = &model.arena;
+    let n = old.len();
+    let links = |k: usize| match old.get(ExprId(k)) {
+        ExprNode::BinaryOp { op, left, right } => match op {
+            BinOp::Add => vec![(*left, false), (*right, false)],
+            BinOp::Sub => vec![(*left, false), (*right, true)],
+            _ => Vec::new(),
+        },
+        ExprNode::UnaryOp {
+            op: UnOp::Neg,
+            operand,
+        } => vec![(*operand, true)],
+        _ => Vec::new(),
+    };
+    // What stands in two places stays a term, or a sum could grow without end.
+    let mut uses = vec![0usize; n];
+    let mut inside = vec![false; n];
+    for id in (model.constraints.iter().map(|c| c.body)).chain([model.objective]) {
+        uses[id.0] += 2;
+    }
+    for k in 0..n {
+        for id in operands(old.get(ExprId(k))).unwrap_or_default() {
+            uses[id.0] += 1;
+        }
+    }
+    for k in 0..n {
+        for (id, _) in links(k) {
+            inside[id.0] = uses[id.0] == 1 && !links(id.0).is_empty();
+        }
+    }
+    let mut arena = ExprArena::new();
+    let mut at = vec![ExprId(usize::MAX); n];
+    for k in (0..n).filter(|&k| !inside[k]) {
+        if links(k).iter().all(|(id, _)| !inside[id.0]) {
+            at[k] = arena.add(moved(old.get(ExprId(k)).clone(), &at));
+            continue;
+        }
+        let mut terms = Vec::new();
+        let mut open = vec![(ExprId(k), false)];
+        while let Some((id, minus)) = open.pop() {
+            if id.0 == k || inside[id.0] {
+                // The first operand ends on top, so the terms keep their order.
+                open.extend(links(id.0).iter().rev().map(|&(i, m)| (i, m != minus)));
+            } else if minus {
+                let (op, operand) = (UnOp::Neg, at[id.0]);
+                terms.push(arena.add(ExprNode::UnaryOp { op, operand }));
+            } else {
+                terms.push(at[id.0]);
+            }
+        }
+        at[k] = arena.add(ExprNode::SumOver { terms });
+    }
+    let mut constraints = model.constraints.clone();
+    for c in &mut constraints {
+        c.body = at[c.body.0];
+    }
+    ModelRepr {
+        arena,
+        objective: at[model.objective.0],
+        objective_sense: model.objective_sense,
+        constraints,
+        variables: model.variables.clone(),
+        n_vars: model.n_vars,
+    }
 }
 
 /// `node` with its operands at their new places.
@@ -1073,9 +1144,83 @@ fn reads(arena: &ExprArena, root: ExprId, t: usize) -> bool {
 mod tests {
     use super::*;
     use crate::{Expr, Model, SolveOptions, SolveStatus, Var};
+    use discopt_core::bnb::spatial_solve::check_nesting;
 
     fn repr(m: &Model) -> ModelRepr {
         crate::kept::Kept::of(m, None).split().0
+    }
+
+    /// Each term one level deeper, as Python writes `total = total + term`.
+    fn chain(levels: usize) -> ModelRepr {
+        let mut m = Model::new();
+        for _ in 0..3 {
+            m.add_var(crate::VarType::Continuous, -1.0, 2.0).unwrap();
+        }
+        let x0 = m.add_var(crate::VarType::Continuous, 0.0, 1.0).unwrap();
+        m.set_objective(ObjectiveSense::Minimize, x0 * x0).unwrap();
+        let mut model = repr(&m);
+        let leaf = |a: &mut ExprArena, index: usize| {
+            let v = &model.variables[index];
+            a.add(ExprNode::Variable {
+                name: v.name.clone(),
+                index,
+                size: 1,
+                shape: vec![],
+            })
+        };
+        let mut a = ExprArena::new();
+        let x: Vec<ExprId> = (0..4).map(|j| leaf(&mut a, j)).collect();
+        let two =
+            |a: &mut ExprArena, op, left, right| a.add(ExprNode::BinaryOp { op, left, right });
+        // Used twice at every level: folded blindly it would have 2^12 terms.
+        let mut doubled = two(&mut a, BinOp::Add, x[0], x[1]);
+        for _ in 0..11 {
+            doubled = two(&mut a, BinOp::Sub, doubled, doubled);
+        }
+        let mut e = doubled;
+        for k in 0..levels {
+            let t = two(&mut a, BinOp::Mul, x[k % 4], x[(k + k / 7) % 4]);
+            e = match k % 3 {
+                0 => two(&mut a, BinOp::Add, e, t),
+                1 => two(&mut a, BinOp::Sub, e, t),
+                _ => {
+                    let minus = a.add(ExprNode::UnaryOp {
+                        op: UnOp::Neg,
+                        operand: e,
+                    });
+                    two(&mut a, BinOp::Sub, t, minus)
+                }
+            };
+        }
+        (model.arena, model.objective) = (a, e);
+        model
+    }
+
+    #[test]
+    fn a_chain_of_additions_is_one_sum() {
+        let model = chain(600);
+        let folded = chains_as_sums(&model);
+        assert!(check_nesting(&model).is_err());
+        check_nesting(&folded).unwrap();
+        let ExprNode::SumOver { terms } = folded.arena.get(folded.objective) else {
+            panic!("not one sum");
+        };
+        assert_eq!(terms.len(), 602);
+        for x in [[0.5, -1.0, 2.0, 0.25], [1.5, 0.75, -0.5, 1.0]] {
+            let (u, v) = (
+                model.arena.evaluate(model.objective, &x),
+                folded.arena.evaluate(folded.objective, &x),
+            );
+            assert!((u - v).abs() <= 1e-9 * u.abs().max(1.0), "{u} {v}");
+        }
+        let opts = SolveOptions {
+            rel_gap: 1e-4,
+            ..SolveOptions::default()
+        };
+        for levels in [600, 5_000] {
+            let s = crate::solve(&chain(levels), &opts).unwrap();
+            assert_eq!(s.status, SolveStatus::Optimal, "{levels}");
+        }
     }
 
     /// The objectives of `m` as it is and rewritten agree over its box.

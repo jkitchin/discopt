@@ -64,6 +64,8 @@ pub fn solve(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRe
         BuildRefusal { kind, detail }
     })?;
     let model = expanded.as_ref().unwrap_or(model);
+    let folded = (check_nesting(model).is_err()).then(|| rewrite::chains_as_sums(model));
+    let model = folded.as_ref().unwrap_or(model);
     let watching = clock::watch(opts.interrupt.clone());
     let mut answer = search(model, opts);
     if let Ok(s) = &mut answer {
