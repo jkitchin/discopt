@@ -183,61 +183,23 @@ impl PersistentLp {
             basic_vars: (0..self.n).filter(|&j| col_status[j] == BASIC).collect(),
         };
         let start = if start.basic_vars.len() == self.m {
-            Some(self.on_finite_bounds(start))
+            Some(on_finite_bounds(start, &self.l, &self.u))
         } else {
             self.completed(&start)
         };
         start.map(|s| self.set_basis(s)).is_some()
     }
 
-    /// `start` with every nonbasic column on a finite bound where it has one.
-    fn on_finite_bounds(&self, mut start: Basis) -> Basis {
-        for (j, s) in start.col_status.iter_mut().enumerate() {
-            let (lo, hi) = (self.l[j] > -INF, self.u[j] < INF);
-            if *s != BASIC && !(if *s == AT_UPPER { hi } else { lo }) {
-                *s = if hi { AT_UPPER } else { AT_LOWER };
-            }
-        }
-        start
-    }
-
-    /// `start` made a nonsingular basis: its dependent columns leave to a bound, and a
-    /// logical (a column with one entry) enters on every row left without a pivot.
-    /// `None` when a row that needs a logical has none outside the basis.
+    /// [`completed_start`] on the equilibrated matrix: the one the solve will factorize.
     fn completed(&self, start: &Basis) -> Option<Basis> {
-        // The equilibrated matrix: the one the solve will factorize.
-        let sp = self.prob.solve_matrix();
-        let done = complete_basis(
+        completed_start(
+            self.prob.solve_matrix(),
             self.m,
-            start.basic_vars.iter().map(|&j| {
-                let (rows, vals) = sp.col(j);
-                rows.iter().copied().zip(vals.iter().copied())
-            }),
-        )?;
-        crate::profile::incr(crate::profile::Ctr::WarmBasisCompletions);
-        let mut col_status = start.col_status.clone();
-        for &k in &done.dropped {
-            col_status[start.basic_vars[k]] = AT_LOWER;
-        }
-        if !done.rows.is_empty() {
-            let mut logical = vec![usize::MAX; self.m];
-            for j in (0..self.n).filter(|&j| col_status[j] != BASIC) {
-                if let ([r], [v]) = sp.col(j) {
-                    if *v != 0.0 {
-                        logical[*r] = j;
-                    }
-                }
-            }
-            for &r in &done.rows {
-                *col_status.get_mut(logical[r])? = BASIC;
-            }
-        }
-        let basic_vars = (0..self.n).filter(|&j| col_status[j] == BASIC).collect();
-        Some(self.on_finite_bounds(Basis {
-            dse: None,
-            col_status,
-            basic_vars,
-        }))
+            self.n,
+            &self.l,
+            &self.u,
+            start,
+        )
     }
 
     /// The basis the next solve starts from.
@@ -431,6 +393,65 @@ impl PersistentLp {
             obj_bound_exit: false,
         }
     }
+}
+
+/// `start` with every nonbasic column on a finite bound where it has one.
+fn on_finite_bounds(mut start: Basis, l: &[f64], u: &[f64]) -> Basis {
+    for (j, s) in start.col_status.iter_mut().enumerate() {
+        let (lo, hi) = (l[j] > -INF, u[j] < INF);
+        if *s != BASIC && !(if *s == AT_UPPER { hi } else { lo }) {
+            *s = if hi { AT_UPPER } else { AT_LOWER };
+        }
+    }
+    start
+}
+
+/// `start` made a nonsingular basis of `sp`: its dependent columns leave to a bound, and a
+/// logical (a column with one entry) enters on every row left without a pivot. `None` when
+/// a row that needs a logical has none outside the basis.
+pub(super) fn completed_start(
+    sp: &SparseCols,
+    m: usize,
+    n: usize,
+    l: &[f64],
+    u: &[f64],
+    start: &Basis,
+) -> Option<Basis> {
+    let done = complete_basis(
+        m,
+        start.basic_vars.iter().map(|&j| {
+            let (rows, vals) = sp.col(j);
+            rows.iter().copied().zip(vals.iter().copied())
+        }),
+    )?;
+    crate::profile::incr(crate::profile::Ctr::WarmBasisCompletions);
+    let mut col_status = start.col_status.clone();
+    for &k in &done.dropped {
+        col_status[start.basic_vars[k]] = AT_LOWER;
+    }
+    if !done.rows.is_empty() {
+        let mut logical = vec![usize::MAX; m];
+        for j in (0..n).filter(|&j| col_status[j] != BASIC) {
+            if let ([r], [v]) = sp.col(j) {
+                if *v != 0.0 {
+                    logical[*r] = j;
+                }
+            }
+        }
+        for &r in &done.rows {
+            *col_status.get_mut(logical[r])? = BASIC;
+        }
+    }
+    let basic_vars = (0..n).filter(|&j| col_status[j] == BASIC).collect();
+    Some(on_finite_bounds(
+        Basis {
+            dse: None,
+            col_status,
+            basic_vars,
+        },
+        l,
+        u,
+    ))
 }
 
 #[cfg(test)]
