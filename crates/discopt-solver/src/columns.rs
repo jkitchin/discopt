@@ -23,14 +23,17 @@
 //! subset-row cuts (Jepsen et al. 2008) are added to the master.
 //!
 //! A block that is one item's lot sizing or a knapsack is priced by dynamic programming
-//! ([`crate::lots`], [`crate::knapsack`]).
+//! ([`crate::lots`], [`crate::knapsack`]), or by a method of the caller
+//! ([`crate::PricingOracle`]). What else [`DantzigWolfeOptions`](crate::DantzigWolfeOptions)
+//! offers is in the modules below.
 //!
 //! After `discopt/decomposition/lagrangian` and `discopt/decomposition/dantzig_wolfe`.
 
 use crate::benders::near;
 use crate::benders::{arrays, lowered, sign, Run};
 use crate::blocks::{columns, split, Placed, Split, Writer};
-use crate::{knapsack, lots};
+use crate::pricing::{BlockPricer, How, Stabilization};
+use crate::{knapsack, DantzigWolfeOptions};
 use discopt_core::bnb::point_check::PointCheck;
 use discopt_core::bnb::spatial_build::{BuildRefusal, RefusalKind};
 use discopt_core::bnb::spatial_solve::{Solution, SolveOptions, SolveStatus};
@@ -38,6 +41,17 @@ use discopt_core::expr::{ConstraintSense, ExprId, ExprNode, ModelRepr, VarType};
 use discopt_core::lp::simplex::dual::solve_lp_warm_csc;
 use discopt_core::lp::simplex::{LpStatus, SimplexOptions, SparseCols};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+mod ask;
+mod cuts;
+mod dive;
+mod end;
+mod sets;
+mod steady;
+
+use dive::Probed;
+use sets::Within;
+use steady::{Round, Steady};
 
 /// The LP layer's infinity.
 const INF: f64 = 1e20;
@@ -79,6 +93,10 @@ enum Count {
     /// rows hold at most 1 and all in them is whole and not negative, so that at most one
     /// block counts, and that once.
     Triple([usize; 3]),
+    /// A sum over the model's variables, the same for blocks that are the same.
+    Linear(BTreeMap<usize, f64>),
+    /// The blocks of one kind whose point lies within bounds.
+    Set(Within),
 }
 
 #[derive(Clone)]
@@ -106,6 +124,8 @@ type Weight = (usize, usize, f64);
 /// What the master says: multipliers, weights of the columns, the value of its
 /// artificials.
 struct Master {
+    /// Its multipliers would be elsewhere without `around`, and its weights break rows.
+    held: bool,
     u: Vec<f64>,
     weights: Vec<Weight>,
     value: f64,
@@ -114,6 +134,9 @@ struct Master {
 
 struct Pricing<'a> {
     model: &'a ModelRepr,
+    how: &'a How<'a>,
+    /// The caller's method for each block that is the first of its kind, if it has one.
+    pricers: Vec<Option<Box<dyn BlockPricer>>>,
     split: Split,
     /// The first block that is the same as this one, variable by variable.
     same: Vec<usize>,
@@ -134,12 +157,24 @@ struct Priced {
     /// The weights of the last master that met all rows.
     weights: Option<Vec<Weight>>,
     stopped: Option<SolveStatus>,
+    /// `L(u)` at the node's multipliers and what each kind of block adds to it, if there was
+    /// one.
+    at: Option<(f64, Vec<Low>)>,
+}
+
+/// The least cost of blocks that are the same: a proven bound of it, and a point.
+#[derive(Clone)]
+struct Low {
+    blocks: Vec<usize>,
+    bound: f64,
+    x: Option<Vec<f64>>,
 }
 
 /// `L(u)`, and its slope if every block gave a point.
 struct Relaxed {
     value: f64,
     slope: Option<Vec<f64>>,
+    lows: Vec<Low>,
 }
 
 /// Per block the first one that is the same: written with its goal, rows and part of the
@@ -167,7 +202,9 @@ fn alike(model: &ModelRepr, split: &Split) -> Vec<usize> {
 
 /// Whether every block without the rows `coupling` is a knapsack and has a copy of itself.
 pub(crate) fn knapsack_copies(model: &ModelRepr, coupling: &BTreeSet<usize>) -> bool {
-    let Some(p) = Pricing::new(model, coupling) else {
+    let options = DantzigWolfeOptions::default();
+    let how = How::plain(&options, model.n_vars);
+    let Some(p) = Pricing::new(model, coupling, &how) else {
         return false;
     };
     let root = Node::root(p.sides.len());
@@ -186,7 +223,7 @@ fn own_terms(w: &mut Writer, terms: &[Placed], k: usize) -> Vec<ExprId> {
 
 impl<'a> Pricing<'a> {
     /// `None` when `model` has array-valued parts.
-    fn new(model: &'a ModelRepr, coupling: &BTreeSet<usize>) -> Option<Self> {
+    fn new(model: &'a ModelRepr, coupling: &BTreeSet<usize>, how: &'a How<'a>) -> Option<Self> {
         let split = split(model, &BTreeSet::new(), coupling)?;
         let nothing = vec![0.0; model.n_vars];
         let value = |t: &(f64, ExprId)| t.0 * model.arena.evaluate(t.1, &nothing);
@@ -215,8 +252,10 @@ impl<'a> Pricing<'a> {
         });
         let goal = split.blocks.iter().flat_map(|b| &b.goal);
         let costly = goal.filter_map(|t| columns(&model.arena, t.1)).flatten();
-        Some(Pricing {
+        let mut p = Pricing {
             model,
+            how,
+            pricers: Vec::new(),
             units: units.collect(),
             costly: costly.collect(),
             same: alike(model, &split),
@@ -224,12 +263,14 @@ impl<'a> Pricing<'a> {
             split,
             sides,
             columns: Vec::new(),
-        })
+        };
+        p.ask_oracles();
+        Some(p)
     }
 
     /// The blocks by what `node` leaves the same.
     fn kinds(&self, node: &Node) -> Vec<Vec<usize>> {
-        type Key = (usize, Vec<(usize, u64, u64)>, Vec<Vec<usize>>);
+        type Key = (usize, Vec<(usize, u64, u64)>, Vec<Vec<(usize, u64)>>);
         let mut number: HashMap<Key, usize> = HashMap::new();
         let mut out: Vec<Vec<usize>> = Vec::new();
         for (k, block) in self.split.blocks.iter().enumerate() {
@@ -243,10 +284,15 @@ impl<'a> Pricing<'a> {
             let sums = (node.extra.iter()).filter_map(|e| match &e.count {
                 Count::Sum(of) => Some(
                     (own.clone().filter(|(_, j)| of.contains(j)))
-                        .map(|(t, _)| t)
+                        .map(|(t, _)| (t, 0))
                         .collect(),
                 ),
-                Count::Triple(_) => None,
+                Count::Linear(of) => Some(
+                    (own.clone())
+                        .filter_map(|(t, j)| Some((t, of.get(j)?.to_bits())))
+                        .collect(),
+                ),
+                Count::Triple(_) | Count::Set(_) => None,
             });
             let key = (self.same[k], ends.collect(), sums.collect());
             let at = *number.entry(key).or_insert_with(|| {
@@ -275,13 +321,26 @@ impl<'a> Pricing<'a> {
                 let sum: f64 = rows.iter().map(|&i| column.adds[i]).sum();
                 (sum.round() / 2.0).floor()
             }
+            Count::Linear(of) => {
+                let own = self.split.blocks[k].own.iter().zip(&column.x);
+                own.filter_map(|(j, x)| Some(of.get(j)? * x)).sum()
+            }
+            Count::Set(set) => f64::from(u8::from(set.kind == column.kind && set.holds(&column.x))),
         });
         column.adds.iter().copied().chain(extra).collect()
     }
 
     /// The master over the columns inside `node`; the artificials cost `penalty`, and the
-    /// columns nothing if `violations`.
-    fn master(&self, node: &Node, penalty: f64, violations: bool, run: &Run) -> Option<Master> {
+    /// columns nothing if `violations`. With `around`, multipliers and distances from them,
+    /// its own stay as near.
+    fn master(
+        &self,
+        node: &Node,
+        penalty: f64,
+        violations: bool,
+        around: Option<&[(f64, f64)]>,
+        run: &Run,
+    ) -> Option<Master> {
         let sides = self.sides(node);
         let kinds = self.kinds(node);
         let m = sides.len();
@@ -330,6 +389,14 @@ impl<'a> Pricing<'a> {
                 column(&[(i, 1.0)], penalty, INF);
             }
         }
+        let each = |s: &(ConstraintSense, f64)| if s.0 == ConstraintSense::Eq { 4 } else { 2 };
+        let artificial = inside.len()..inside.len() + sides.iter().map(each).sum::<usize>();
+        // A multiplier `u <= c + d` is a column of the row `-u y`, and `u >= c - d` one of
+        // the other sign.
+        for (i, &(center, far)) in around.unwrap_or(&[]).iter().enumerate() {
+            column(&[(i, -1.0)], center + far, INF);
+            column(&[(i, 1.0)], far - center, INF);
+        }
         let n = c.len();
         let mut b: Vec<f64> = sides.iter().map(|s| s.1).collect();
         b.extend(kinds.iter().map(|blocks| blocks.len() as f64));
@@ -350,8 +417,10 @@ impl<'a> Pricing<'a> {
                 ConstraintSense::Eq => -y,
             })
             .collect();
-        let missing = (inside.len()..n).map(|j| if c[j] > 0.0 { r.x[j] } else { 0.0 });
+        let held = r.x[artificial.end..].iter().sum::<f64>() > TOL;
+        let missing = artificial.map(|j| if c[j] > 0.0 { r.x[j] } else { 0.0 });
         Some(Master {
+            held,
             u,
             missing: missing.sum(),
             value: r.x.iter().zip(&c).map(|(x, c)| x * c).sum::<f64>() + self.constant,
@@ -445,6 +514,21 @@ impl<'a> Pricing<'a> {
                         w.aim(t);
                     }
                 }
+                Count::Linear(of) => {
+                    let own = block.own.iter();
+                    let own: Vec<(usize, f64)> =
+                        own.filter_map(|j| Some((w.at[j], *of.get(j)?))).collect();
+                    if !own.is_empty() {
+                        let own = own.into_iter().map(|(here, a)| w.times(a, here)).collect();
+                        let sum = crate::model::sum_of(&mut w.out.arena, own);
+                        let priced = crate::model::scaled(&mut w.out.arena, u, sum);
+                        w.aim(priced);
+                    }
+                }
+                Count::Set(set) if set.kind == self.same[k] => {
+                    set.write(&mut w, self.model, &block.own, u);
+                }
+                Count::Set(_) => {}
             }
         }
         Some(w.finish())
@@ -462,58 +546,31 @@ impl<'a> Pricing<'a> {
         let (mut total, mut size) = (0.0, 0.0);
         let sides = self.sides(node);
         let mut slope = Some(sides.iter().map(|s| -s.1).collect::<Vec<f64>>());
+        let mut lows = Vec::new();
         for blocks in self.kinds(node) {
             let (k, count) = (blocks[0], blocks.len() as f64);
-            let Some(part) = self.part(k, node, u, violations) else {
+            let Some((bound, x)) = self.cheapest(k, node, u, violations, run)? else {
                 return Ok(None);
             };
-            let (bound, x) = match lots::price(&part).or_else(|| knapsack::price(&part)) {
-                Some(None) => return Ok(None),
-                Some(Some((bound, x))) => {
-                    run.nodes += 1; // for the node limit
-                    (Some(bound), Some(x))
-                }
-                None => {
-                    let s = run.solve(&part)?;
-                    if s.status == SolveStatus::Infeasible {
-                        return Ok(None);
-                    }
-                    (s.bound, s.x)
-                }
-            };
-            let bound = count * bound.unwrap_or(f64::NEG_INFINITY);
+            lows.push(Low {
+                blocks,
+                bound,
+                x: x.clone(),
+            });
+            let bound = count * bound;
             total += bound;
             size += bound.abs();
-            let Some(mut x) = x else {
+            let Some(x) = x else {
                 slope = None;
                 continue;
             };
-            let block = &self.split.blocks[k];
-            x.truncate(block.own.len());
-            let mut at = vec![0.0; self.model.n_vars];
-            block.own.iter().zip(&x).for_each(|(&j, &x)| at[j] = x);
-            let value = |t: &(f64, ExprId)| t.0 * self.model.arena.evaluate(t.1, &at);
-            let column = Column {
-                kind: self.same[k],
-                cost: block.goal.iter().map(value).sum(),
-                adds: (self.split.coupling.iter())
-                    .map(|(_, terms)| {
-                        let own = terms.iter().filter(|t| t.1 == Some(k));
-                        own.map(|t| value(&t.0)).sum()
-                    })
-                    .collect(),
-                x,
-            };
+            let column = self.column(k, x);
             let adds = self.adds(&column, k, node);
             if let Some(slope) = &mut slope {
                 let each = slope.iter_mut().zip(adds);
                 each.for_each(|(s, a)| *s += count * a);
             }
-            let known = |c: &Column| c.kind == column.kind && c.x == column.x;
-            let usable = column.cost.is_finite() && column.adds.iter().all(|a| a.is_finite());
-            if usable && !self.columns.iter().any(known) {
-                self.columns.push(column);
-            }
+            self.add(column);
         }
         for ((_, side), u) in sides.iter().zip(u) {
             total -= u * side;
@@ -526,7 +583,37 @@ impl<'a> Pricing<'a> {
         Ok(Some(Relaxed {
             value: lowered(total, size),
             slope,
+            lows,
         }))
+    }
+
+    /// The point `x` of block `k` as a column.
+    fn column(&self, k: usize, mut x: Vec<f64>) -> Column {
+        let block = &self.split.blocks[k];
+        x.truncate(block.own.len());
+        let mut at = vec![0.0; self.model.n_vars];
+        block.own.iter().zip(&x).for_each(|(&j, &x)| at[j] = x);
+        let value = |t: &(f64, ExprId)| t.0 * self.model.arena.evaluate(t.1, &at);
+        Column {
+            kind: self.same[k],
+            cost: block.goal.iter().map(value).sum(),
+            adds: (self.split.coupling.iter())
+                .map(|(_, terms)| {
+                    let own = terms.iter().filter(|t| t.1 == Some(k));
+                    own.map(|t| value(&t.0)).sum()
+                })
+                .collect(),
+            x,
+        }
+    }
+
+    /// Keep `column` for the master, unless it is there or no number.
+    fn add(&mut self, column: Column) {
+        let known = |c: &Column| c.kind == column.kind && c.x == column.x;
+        let usable = column.cost.is_finite() && column.adds.iter().all(|a| a.is_finite());
+        if usable && !self.columns.iter().any(known) {
+            self.columns.push(column);
+        }
     }
 
     /// Price until the bound of `node` is the best `L(u)`, and then with up to `cuts` rounds
@@ -541,6 +628,7 @@ impl<'a> Pricing<'a> {
         let mut out = Priced {
             weights: None,
             stopped: None,
+            at: None,
         };
         let done = |bound: f64| bound >= cutoff || near(cutoff, bound, run.opts);
         let empty = |node: &mut Node| {
@@ -548,15 +636,14 @@ impl<'a> Pricing<'a> {
             Ok(Priced {
                 weights: None,
                 stopped: None,
+                at: None,
             })
         };
         // At this node; the bound the parent leaves is another box's.
         let mut best = f64::NEG_INFINITY;
         let (mut violations, mut penalty) = (false, 0.0f64);
         let mut next = node.u.clone();
-        let (mut smoothing, mut missed) = (SMOOTHING, 0);
-        // The last master's multipliers, and which way they are from the best ones.
-        let mut ahead: Option<Vec<f64>> = None;
+        let mut steady = Steady::new(self.how.options.stabilization, &node.u);
         for round in 0..ROUNDS {
             out.stopped = run.over();
             if out.stopped.is_some() {
@@ -573,18 +660,10 @@ impl<'a> Pricing<'a> {
                     return empty(node);
                 }
             } else {
-                if let (Some(slope), Some(ahead), 0) = (&l.slope, &ahead, missed) {
-                    let rise: f64 = slope.iter().zip(ahead).map(|(s, a)| s * a).sum();
-                    smoothing = if rise <= 0.0 {
-                        (smoothing + 0.1 * (1.0 - smoothing)).min(SMOOTHING)
-                    } else if smoothing > 0.1 {
-                        smoothing - 0.1
-                    } else {
-                        0.0
-                    };
-                }
+                steady.learn(&l, &next, l.value > best);
                 if l.value > best || round == 0 {
                     (best, node.u) = (l.value, next.clone());
+                    out.at = l.value.is_finite().then_some((l.value, l.lows));
                 }
                 node.bound = node.bound.max(l.value);
                 if done(node.bound) {
@@ -597,11 +676,20 @@ impl<'a> Pricing<'a> {
                 penalty = 10.0 * largest;
             }
             let cost = if violations { 1.0 } else { penalty };
-            let Some(master) = self.master(node, cost, violations, run) else {
+            let around = (!violations).then(|| steady.around(&node.u)).flatten();
+            let mut master = self.master(node, cost, violations, around.as_deref(), run);
+            // Where the box says that this is all, or nothing new was found, without it.
+            let enough = |m: &Master| {
+                !added || m.missing > TOL || m.value <= best || near(m.value, best, run.opts)
+            };
+            if around.is_some() && master.as_ref().is_none_or(enough) {
+                master = self.master(node, cost, violations, None, run);
+            }
+            let Some(master) = master else {
                 out.stopped = Some(run.over().unwrap_or(SolveStatus::Unresolved));
                 break;
             };
-            let feasible = master.missing <= TOL;
+            let feasible = master.missing <= TOL && !master.held;
             if feasible {
                 out.weights = Some(master.weights.clone());
             }
@@ -610,25 +698,29 @@ impl<'a> Pricing<'a> {
                 penalty *= 100.0;
                 continue;
             }
-            let closed = |l: f64| near(master.value, l, run.opts) || l >= master.value;
+            let closed =
+                |l: f64| !master.held && (near(master.value, l, run.opts) || l >= master.value);
             if !violations && closed(best) || !added && next == master.u {
                 if feasible {
-                    let found = if cuts > 0 {
-                        self.triples(node, &master.weights)
-                    } else {
-                        Vec::new()
-                    };
+                    let mut found = Vec::new();
+                    if cuts > 0 {
+                        found = self.triples(node, &master.weights);
+                        if self.how.options.cuts {
+                            found.extend(self.row_cuts(node, &master.weights));
+                        }
+                    }
                     if found.is_empty() {
                         break;
                     }
                     cuts -= 1;
                     node.u.resize(node.u.len() + found.len(), 0.0);
                     node.extra.extend(found);
-                    let Some(master) = self.master(node, cost, false, run) else {
+                    let Some(master) = self.master(node, cost, false, None, run) else {
                         out.stopped = Some(run.over().unwrap_or(SolveStatus::Unresolved));
                         break;
                     };
-                    (next, ahead, missed) = (master.u, None, 0);
+                    next = master.u;
+                    steady.restart(&next);
                     continue;
                 }
                 if violations {
@@ -640,19 +732,13 @@ impl<'a> Pricing<'a> {
                 next = vec![0.0; next.len()];
                 continue;
             }
-            // Without a new column the smoothed multipliers said nothing: twice as near to
-            // the master's each time, until they are the master's.
-            missed = if added { 0 } else { missed + 1 };
-            let share = if feasible && !violations && missed < 30 {
-                (1.0 - f64::from(1u32 << missed) * (1.0 - smoothing)).max(0.0)
-            } else {
-                0.0
+            let round = Round {
+                steer: feasible && !violations,
+                added,
+                best,
+                cutoff,
             };
-            let pairs = || master.u.iter().zip(&node.u);
-            next = pairs()
-                .map(|(u, b)| (1.0 - share) * u + share * b)
-                .collect();
-            ahead = (share > 0.0).then(|| pairs().map(|(u, b)| u - b).collect());
+            next = steady.next(self, node, &master, &round, run);
         }
         Ok(out)
     }
@@ -754,45 +840,8 @@ impl<'a> Pricing<'a> {
                 .collect()
         };
         let mut out = vec![rounded(mean), heavy.to_vec()];
-        // As many columns of each kind as it has blocks, together the best.
-        let kinds = self.kinds(&Node::root(self.sides.len()));
-        let mut pick = Writer::new(self.model, []);
-        let mut chosen = vec![Vec::new(); kinds.len()];
-        let mut rows = vec![Vec::new(); self.sides.len()];
-        let mut of = Vec::new();
-        for c in &self.columns {
-            let kind = |blocks: &Vec<usize>| self.same[blocks[0]] == c.kind;
-            let g = kinds.iter().position(kind).expect("a kind of the model");
-            let z = pick.variable(VarType::Integer, 0.0, kinds[g].len() as f64);
-            let cost = pick.times(c.cost, z);
-            pick.aim(cost);
-            chosen[g].push(pick.times(1.0, z));
-            of.push(g);
-            for (row, &a) in rows.iter_mut().zip(&c.adds).filter(|r| *r.1 != 0.0) {
-                row.push(pick.times(a, z));
-            }
-        }
-        if chosen.iter().all(|o| !o.is_empty()) {
-            for (terms, blocks) in chosen.into_iter().zip(&kinds) {
-                pick.row(terms, ConstraintSense::Eq, blocks.len() as f64);
-            }
-            for (terms, &(sense, side)) in rows.into_iter().zip(&self.sides) {
-                if !terms.is_empty() {
-                    pick.row(terms, sense, side);
-                }
-            }
-            if let Some(z) = run.solve(&pick.finish())?.x {
-                let mut x = vec![0.0; self.model.n_vars];
-                let mut left: Vec<_> = kinds.iter().map(|blocks| blocks.iter()).collect();
-                for ((c, &g), z) in self.columns.iter().zip(&of).zip(z) {
-                    for &k in left[g].by_ref().take(z.round() as usize) {
-                        let own = self.split.blocks[k].own.iter();
-                        own.zip(&c.x).for_each(|(&j, v)| x[j] = *v);
-                    }
-                }
-                out.push(x);
-            }
-        }
+        let root = Node::root(self.sides.len());
+        out.extend(self.choice(&root, &self.columns, run)?.1);
         // The integers of each kept, the rest is solved again.
         for k in (0..out.len().min(TRIES)).rev() {
             if run.over().is_some() || (0..self.model.n_vars).all(integer) {
@@ -804,16 +853,75 @@ impl<'a> Pricing<'a> {
             {
                 continue;
             }
-            let mut fixed = self.model.clone();
-            for (j, v) in fixed.variables.iter_mut().enumerate() {
-                if v.var_type != VarType::Continuous {
-                    let x = out[k][j].clamp(v.lb[0], v.ub[0]);
-                    (v.lb[0], v.ub[0]) = (x, x);
-                }
-            }
-            out.extend(run.solve(&fixed)?.x);
+            let more = self.rest_solved(&out[k], run)?;
+            out.extend(more);
         }
         Ok(out)
+    }
+
+    /// As many of `of` for each kind of block as it has blocks, together the best with the
+    /// rows of the master at `node`: a proven bound, infinite if there is no choice, and the
+    /// point. Not a number stands for no answer.
+    fn choice(
+        &self,
+        node: &Node,
+        of: &[Column],
+        run: &mut Run,
+    ) -> Result<(f64, Option<Vec<f64>>), BuildRefusal> {
+        let kinds = self.kinds(node);
+        let sides = self.sides(node);
+        let mut pick = Writer::new(self.model, []);
+        let mut chosen = vec![Vec::new(); kinds.len()];
+        let mut rows = vec![Vec::new(); sides.len()];
+        let mut from = Vec::new();
+        let mut size = self.constant.abs();
+        for c in of {
+            for (g, blocks) in kinds.iter().enumerate() {
+                let k = blocks[0];
+                if self.same[k] != c.kind || !self.inside(c, k, node) {
+                    continue;
+                }
+                let z = pick.variable(VarType::Integer, 0.0, blocks.len() as f64);
+                let cost = pick.times(c.cost, z);
+                pick.aim(cost);
+                size += c.cost.abs() * blocks.len() as f64;
+                chosen[g].push(pick.times(1.0, z));
+                from.push((c, g));
+                let adds = self.adds(c, k, node);
+                for (row, &a) in rows.iter_mut().zip(&adds).filter(|r| *r.1 != 0.0) {
+                    row.push(pick.times(a, z));
+                }
+            }
+        }
+        if chosen.iter().any(|o| o.is_empty()) {
+            return Ok((f64::INFINITY, None));
+        }
+        for (terms, blocks) in chosen.into_iter().zip(&kinds) {
+            pick.row(terms, ConstraintSense::Eq, blocks.len() as f64);
+        }
+        for (terms, (sense, side)) in rows.into_iter().zip(sides) {
+            if !terms.is_empty() {
+                pick.row(terms, sense, side);
+            }
+        }
+        let s = run.solve(&pick.finish())?;
+        let bound = match (s.status, s.bound) {
+            (SolveStatus::Infeasible, _) => f64::INFINITY,
+            (_, Some(b)) => lowered(b + self.constant, size),
+            _ => f64::NAN,
+        };
+        let point = s.x.map(|z| {
+            let mut x = vec![0.0; self.model.n_vars];
+            let mut left: Vec<_> = kinds.iter().map(|blocks| blocks.iter()).collect();
+            for (&(c, g), z) in from.iter().zip(z) {
+                for &k in left[g].by_ref().take(z.round() as usize) {
+                    let own = self.split.blocks[k].own.iter();
+                    own.zip(&c.x).for_each(|(&j, v)| x[j] = *v);
+                }
+            }
+            x
+        });
+        Ok((bound, point))
     }
 
     /// The two halves of `node`, by the first of these that is not whole: a sum over blocks
@@ -963,13 +1071,30 @@ impl Node {
     }
 }
 
+/// A point of the model with its value as it is minimised.
+type Best = Option<(f64, Vec<f64>)>;
+
+/// Take the best of `points` that are ones of the model; its value.
+fn keep(p: &mut Pricing, check: &mut PointCheck, best: &mut Best, points: Vec<Vec<f64>>) -> f64 {
+    for x in points {
+        if let Ok(q) = check.check(&x) {
+            let value = sign(p.model) * q.objective;
+            if best.as_ref().is_none_or(|b| value < b.0) {
+                p.remember(&q.x);
+                *best = Some((value, q.x));
+            }
+        }
+    }
+    best.as_ref().map_or(f64::INFINITY, |b| b.0)
+}
+
 /// Solve `model` with the rows `coupling` priced. Only the Lagrangian bound, and a point
-/// if one is found with it, where `branch` is not asked for.
+/// if one is found with it, where `how` does not ask for branching.
 pub(crate) fn solve(
     model: &ModelRepr,
     opts: &SolveOptions,
     coupling: &BTreeSet<usize>,
-    branch: bool,
+    how: &How,
 ) -> Result<Solution, BuildRefusal> {
     let mut run = Run::new(opts);
     let mut check = PointCheck::new(model).map_err(|detail| BuildRefusal {
@@ -977,10 +1102,14 @@ pub(crate) fn solve(
         detail,
     })?;
     let sign = sign(model);
-    let mut p = Pricing::new(model, coupling).ok_or_else(arrays)?;
+    let mut p = Pricing::new(model, coupling, how).ok_or_else(arrays)?;
     let mut best = (opts.start.as_ref())
         .and_then(|s| check.check(s).ok())
         .map(|p| (sign * p.objective, p.x));
+    let options = how.options;
+    if let Some((_, x)) = &best {
+        p.remember(x);
+    }
     // A row without variables decides by itself.
     let broken = p.split.rows.iter().any(|&i| {
         let c = &model.constraints[i];
@@ -1006,26 +1135,44 @@ pub(crate) fn solve(
         }
         let mut node = open.swap_remove(k);
         // The first node is the only one without a parent's bound.
-        let first = branch && node.bound == f64::NEG_INFINITY;
-        let cuts = if first { CUT_ROUNDS } else { 0 };
+        let first = node.bound == f64::NEG_INFINITY;
+        let cuts = if first && (how.branch || options.cuts) {
+            CUT_ROUNDS
+        } else {
+            0
+        };
         let found = p.price(&mut node, cutoff, cuts, &mut run)?;
         let mean = found.weights.as_ref().map(|w| p.mean(&node, w));
+        let mut cutoff = cutoff;
         if let Some((mean, heavy)) = &mean {
-            for x in p.points(mean, heavy, &mut run)? {
-                if let Ok(q) = check.check(&x) {
-                    let value = sign * q.objective;
-                    if best.as_ref().is_none_or(|b| value < b.0) {
-                        best = Some((value, q.x));
-                    }
-                }
-            }
+            let points = p.points(mean, heavy, &mut run)?;
+            cutoff = keep(&mut p, &mut check, &mut best, points);
         }
-        let cutoff = best.as_ref().map_or(f64::INFINITY, |b| b.0);
+        let more = |node: &Node, cutoff: f64| {
+            found.stopped.is_none() && node.bound < cutoff && !near(cutoff, node.bound, opts)
+        };
+        if let (true, Some(weights)) = (
+            options.diving && first && more(&node, cutoff),
+            &found.weights,
+        ) {
+            let points = p.dive(&node, weights, cutoff, &mut run)?;
+            cutoff = keep(&mut p, &mut check, &mut best, points);
+        }
+        if let (true, Some(at)) = (options.enumerate > 0 && more(&node, cutoff), &found.at) {
+            let (bound, points) = p.end(&node, at, cutoff, &mut run)?;
+            node.bound = node.bound.max(bound);
+            cutoff = keep(&mut p, &mut check, &mut best, points);
+        }
+        if options.hand_over > 0 && first && how.branch && more(&node, cutoff) {
+            let (bound, point) = p.hand_over(best.as_ref().map(|b| b.1.clone()), &mut run)?;
+            node.bound = node.bound.max(bound);
+            cutoff = keep(&mut p, &mut check, &mut best, point.into_iter().collect());
+        }
         if node.bound >= cutoff {
             closed = closed.min(node.bound);
             continue;
         }
-        if found.stopped.is_some() || !branch {
+        if found.stopped.is_some() || !how.branch {
             status = found.stopped.unwrap_or(SolveStatus::Feasible);
             closed = closed.min(node.bound);
             break;
@@ -1034,8 +1181,23 @@ pub(crate) fn solve(
             closed = closed.min(node.bound);
             continue;
         }
-        let halves = (found.weights.as_ref().zip(mean.as_ref()))
-            .and_then(|(w, (mean, _))| p.halves(&node, w, mean).or_else(|| p.cut(&node, mean)));
+        if let (true, Some(at)) = (options.probing && cutoff.is_finite(), &found.at) {
+            match p.probe(&mut node, at, cutoff, &mut run)? {
+                Probed::Fixed(0) => {}
+                Probed::Fixed(_) => {
+                    open.push(node); // to be priced again
+                    continue;
+                }
+                Probed::Nothing => {
+                    closed = closed.min(cutoff);
+                    continue;
+                }
+            }
+        }
+        let halves = (found.weights.as_ref().zip(mean.as_ref())).and_then(|(w, (mean, _))| {
+            let sets = || options.bound_sets.then(|| p.bound_sets(&node, w)).flatten();
+            (p.halves(&node, w, mean).or_else(sets)).or_else(|| p.cut(&node, mean))
+        });
         match halves {
             Some(halves) => open.extend(halves),
             None => {
@@ -1045,6 +1207,19 @@ pub(crate) fn solve(
         }
     }
     let bound = open.iter().map(|n| n.bound).fold(closed, f64::min);
+    if let (true, Some((value, _))) = (p.asks(), &best) {
+        // Some node holds that point.
+        if bound > value + 1e-5 * value.abs().max(1.0) {
+            return Err(BuildRefusal {
+                kind: RefusalKind::Operator,
+                detail: format!(
+                    "the claims of a pricing oracle add up to {}, and a point has the value {}",
+                    sign * bound,
+                    sign * value
+                ),
+            });
+        }
+    }
     let status = match (status, &best) {
         (SolveStatus::Infeasible, Some(_)) => SolveStatus::Unresolved,
         (SolveStatus::Feasible, None) => SolveStatus::Unresolved,
@@ -1057,6 +1232,175 @@ pub(crate) fn solve(
 mod tests {
     use super::*;
     use crate::{Expr, Model, ObjectiveSense, Var};
+
+    fn dice(seed: u64) -> impl FnMut() -> f64 {
+        let mut state = seed;
+        move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as f64 / (1u64 << 31) as f64
+        }
+    }
+
+    /// Whether `node` holds `x`, a point of the model.
+    fn holds(p: &Pricing, node: &Node, x: &[f64]) -> bool {
+        let mut sums = vec![0.0; p.sides(node).len()];
+        let mut inside = true;
+        for (k, block) in p.split.blocks.iter().enumerate() {
+            let column = p.column(k, block.own.iter().map(|&j| x[j]).collect());
+            inside &= p.inside(&column, k, node);
+            let adds = p.adds(&column, k, node);
+            sums.iter_mut().zip(adds).for_each(|(s, a)| *s += a);
+        }
+        inside
+            && (sums.iter().zip(p.sides(node))).all(|(v, (sense, side))| match sense {
+                ConstraintSense::Le => *v <= side + 1e-9,
+                ConstraintSense::Ge => *v >= side - 1e-9,
+                ConstraintSense::Eq => (v - side).abs() <= 1e-9,
+            })
+    }
+
+    /// Weights at random over the columns that `node` allows.
+    fn weights(p: &Pricing, node: &Node, unit: &mut impl FnMut() -> f64) -> Vec<Weight> {
+        let mut weights = Vec::new();
+        for (g, blocks) in p.kinds(node).iter().enumerate() {
+            let of = (0..p.columns.len()).filter(|&c| {
+                let column = &p.columns[c];
+                column.kind == p.same[blocks[0]] && p.inside(column, blocks[0], node)
+            });
+            let of: Vec<(usize, f64)> = of.map(|c| (c, unit())).collect();
+            let all: f64 = of.iter().map(|o| o.1).sum();
+            let scale = blocks.len() as f64 / all;
+            weights.extend(of.into_iter().map(|(c, w)| (c, g, scale * w)));
+        }
+        weights
+    }
+
+    /// Multipliers at random with the signs of the rows.
+    fn multipliers(p: &Pricing, node: &Node, unit: &mut impl FnMut() -> f64) -> Vec<f64> {
+        (p.sides(node).iter())
+            .map(|(sense, _)| match sense {
+                ConstraintSense::Le => 3.0 * unit(),
+                ConstraintSense::Ge => -3.0 * unit(),
+                ConstraintSense::Eq => 6.0 * unit() - 3.0,
+            })
+            .collect()
+    }
+
+    /// Two blocks that are the same and one that is not, of whole variables up to 2 and rows
+    /// that are not all partitions: splits on sets of bounds keep every point, cuts from the
+    /// rows take none away, what is priced with them is a bound, and nothing that probing
+    /// fixes was better than the cutoff.
+    #[test]
+    fn sets_row_cuts_and_probing_leave_every_point() {
+        let mut unit = dice(11);
+        let (mut sets, mut cuts, mut bounds, mut fixed) = (0, 0, 0, 0);
+        for round in 0..12 {
+            let mut m = Model::new();
+            let size = [1.0, 2.0][round % 2];
+            let v: Vec<Var> = (0..9)
+                .map(|_| m.add_var(VarType::Integer, 0.0, size).unwrap())
+                .collect();
+            let own = [2.0, 3.0, 4.0 + (3.0 * unit()).floor()];
+            let mut cost = Expr::from(0.0);
+            for (k, x) in v.chunks(3).enumerate() {
+                let more = if k == 2 { 1.0 } else { 0.0 };
+                let more = if round > 5 { 0.7 * k as f64 } else { more };
+                let load = (own[0] + more) * x[0] + own[1] * x[1] + own[2] * x[2];
+                m.add_constraint(f64::NEG_INFINITY, load, 7.0 * size)
+                    .unwrap();
+                cost -= 5.0 * x[0] + (6.0 + more) * x[1] + 7.0 * x[2];
+            }
+            let mut linking = |a: [f64; 3], b: [f64; 3], side: f64| {
+                let same = v.chunks(3).take(2).flat_map(|x| x.iter().zip(a));
+                let sum: Expr = same.chain(v[6..].iter().zip(b)).map(|(&x, a)| a * x).sum();
+                m.add_constraint(f64::NEG_INFINITY, sum, side).unwrap();
+            };
+            linking(
+                [3.0, 5.0, 7.0],
+                [4.0, 5.0, 6.0],
+                (15.0 + 5.0 * unit()) * size,
+            );
+            linking([1.0, 1.0, 0.0], [1.0, 1.0, 1.0], size);
+            linking([0.0, 1.0, 1.0], [1.0, 1.0, 0.0], size);
+            m.set_objective(ObjectiveSense::Minimize, cost).unwrap();
+            let model = crate::kept::Kept::of(&m, None).split().0;
+            let coupling = BTreeSet::from([3, 4, 5]);
+            let options = DantzigWolfeOptions::default();
+            let how = How::plain(&options, 9);
+            let mut p = Pricing::new(&model, &coupling, &how).unwrap();
+            assert_eq!(p.same, if round > 5 { [0, 1, 2] } else { [0, 0, 2] });
+            let mut check = PointCheck::new(&model).unwrap();
+            let base = size as usize + 1;
+            let points: Vec<(f64, Vec<f64>)> = (0..base.pow(9))
+                .map(|c| (0..9).map(|j| (c / base.pow(j) % base) as f64).collect())
+                .filter_map(|x: Vec<f64>| check.check(&x).ok().map(|q| (q.objective, q.x)))
+                .collect();
+            assert!(points.len() > 10);
+            let opts = SolveOptions::default();
+            let mut run = Run::new(&opts);
+            for j in 0..9 {
+                let mut node = Node::root(3);
+                node.lo.insert(j, 1.0);
+                let here = || points.iter().filter(|x| x.1[j] >= 1.0);
+                let best = here().fold(f64::INFINITY, |t, x| t.min(x.0));
+                let found = p.price(&mut node, f64::INFINITY, 0, &mut run).unwrap();
+                assert!(node.bound <= best + 1e-9);
+                let (Some(at), true) = (found.at, round > 5) else {
+                    continue;
+                };
+                let cutoff = best + 0.5;
+                let done = p.probe(&mut node, &at, cutoff, &mut run).unwrap();
+                if let Probed::Fixed(n) = done {
+                    fixed += n;
+                }
+                let gone = |x: &[f64]| match done {
+                    Probed::Nothing => true,
+                    Probed::Fixed(_) => !holds(&p, &node, x),
+                };
+                assert!(here().all(|x| !gone(&x.1) || x.0 >= cutoff - 1e-9));
+            }
+            for _ in 0..if round > 5 { 0 } else { 4 } {
+                let mut node = Node::root(3);
+                for _ in 0..4 {
+                    let here: Vec<&(f64, Vec<f64>)> =
+                        points.iter().filter(|x| holds(&p, &node, &x.1)).collect();
+                    let best = here.iter().fold(f64::INFINITY, |t, x| t.min(x.0));
+                    for _ in 0..3 {
+                        node.u = multipliers(&p, &node, &mut unit);
+                        let u = node.u.clone();
+                        match p.relax(&node, &u, false, &mut run).unwrap() {
+                            Some(l) => {
+                                assert!(l.value <= best + 1e-9, "{} {best}", l.value);
+                                bounds += 1;
+                            }
+                            None => assert!(here.is_empty()),
+                        }
+                    }
+                    let w = weights(&p, &node, &mut unit);
+                    let found = p.row_cuts(&node, &w);
+                    for cut in found {
+                        cuts += 1;
+                        node.extra.push(cut);
+                        node.u.push(0.0);
+                        assert!(here.iter().all(|x| holds(&p, &node, &x.1)));
+                    }
+                    let Some([a, b]) = p.bound_sets(&node, &w) else {
+                        break;
+                    };
+                    sets += 1;
+                    assert!((here.iter()).all(|x| holds(&p, &a, &x.1) || holds(&p, &b, &x.1)));
+                    node = if unit() < 0.5 { a } else { b };
+                }
+            }
+        }
+        let counts = (sets, cuts, bounds, fixed);
+        assert!(
+            sets > 20 && cuts > 20 && bounds > 50 && fixed > 5,
+            "{counts:?}"
+        );
+    }
 
     /// Three items, two bins that are the same and one that is not. The two halves of a
     /// node hold every point of it, cuts take none away, and no `L(u)` is above the best
@@ -1082,50 +1426,18 @@ mod tests {
         m.set_objective(ObjectiveSense::Minimize, cost).unwrap();
         let model = crate::kept::Kept::of(&m, None).split().0;
         let coupling = BTreeSet::from([3, 4, 5]);
-        let mut p = Pricing::new(&model, &coupling).unwrap();
+        let options = DantzigWolfeOptions::default();
+        let how = How::plain(&options, 12);
+        let mut p = Pricing::new(&model, &coupling, &how).unwrap();
         let mut check = PointCheck::new(&model).unwrap();
         let points: Vec<(f64, Vec<f64>)> = (0..1u32 << 12)
             .map(|bits| (0..12).map(|j| f64::from(bits >> j & 1)).collect())
             .filter_map(|x: Vec<f64>| check.check(&x).ok().map(|q| (q.objective, q.x)))
             .collect();
         assert!(p.units.len() == 3 && points.len() > 10);
-        let holds = |p: &Pricing, node: &Node, x: &[f64]| {
-            let mut sums = vec![0.0; p.sides(node).len()];
-            let mut inside = true;
-            for (k, block) in p.split.blocks.iter().enumerate() {
-                let own: Vec<f64> = block.own.iter().map(|&j| x[j]).collect();
-                let adds = |i: usize| -> f64 {
-                    let terms = p.split.coupling[i].1.iter().filter(|t| t.1 == Some(k));
-                    terms
-                        .map(|t| t.0 .0 * model.arena.evaluate(t.0 .1, x))
-                        .sum()
-                };
-                let column = Column {
-                    kind: p.same[k],
-                    cost: 0.0,
-                    adds: (0..3).map(adds).collect(),
-                    x: own,
-                };
-                inside &= p.inside(&column, k, node);
-                let adds = p.adds(&column, k, node);
-                sums.iter_mut().zip(adds).for_each(|(s, a)| *s += a);
-            }
-            inside
-                && (sums.iter().zip(p.sides(node))).all(|(v, (sense, side))| match sense {
-                    ConstraintSense::Le => *v <= side + 1e-9,
-                    ConstraintSense::Ge => *v >= side - 1e-9,
-                    ConstraintSense::Eq => (v - side).abs() <= 1e-9,
-                })
-        };
         let opts = SolveOptions::default();
         let mut run = Run::new(&opts);
-        let mut state = 5u64;
-        let mut unit = || {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            (state >> 33) as f64 / (1u64 << 31) as f64
-        };
+        let mut unit = dice(5);
         let (mut pairs, mut sums, mut boxes) = (0, 0, 0);
         for start in 0..8 {
             let mut node = Node::root(3);
@@ -1143,31 +1455,13 @@ mod tests {
                     points.iter().filter(|x| holds(&p, &node, &x.1)).collect();
                 let best = here.iter().fold(f64::INFINITY, |t, x| t.min(x.0));
                 for _ in 0..3 {
-                    let u: Vec<f64> = (p.sides(&node).iter())
-                        .map(|(sense, _)| match sense {
-                            ConstraintSense::Le => 3.0 * unit(),
-                            ConstraintSense::Ge => -3.0 * unit(),
-                            ConstraintSense::Eq => 6.0 * unit() - 3.0,
-                        })
-                        .collect();
+                    let u = multipliers(&p, &node, &mut unit);
                     match p.relax(&node, &u, false, &mut run).unwrap() {
                         Some(l) => assert!(l.value <= best + 1e-9, "{} {best}", l.value),
                         None => assert!(here.is_empty()),
                     }
                 }
-                // Weights at random over the columns that the node allows.
-                let kinds = p.kinds(&node);
-                let mut weights = Vec::new();
-                for (g, blocks) in kinds.iter().enumerate() {
-                    let of = (0..p.columns.len()).filter(|&c| {
-                        let column = &p.columns[c];
-                        column.kind == p.same[blocks[0]] && p.inside(column, blocks[0], &node)
-                    });
-                    let of: Vec<(usize, f64)> = of.map(|c| (c, unit())).collect();
-                    let all: f64 = of.iter().map(|o| o.1).sum();
-                    let scale = blocks.len() as f64 / all;
-                    weights.extend(of.into_iter().map(|(c, w)| (c, g, scale * w)));
-                }
+                let weights = weights(&p, &node, &mut unit);
                 let (mean, _) = p.mean(&node, &weights);
                 let halves = match start % 4 {
                     0 | 1 => p.halves(&node, &weights, &mean),

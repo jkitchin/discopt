@@ -8,7 +8,7 @@ use crate::linear;
 use crate::logic::Lowered;
 use crate::model::ConstrData;
 use crate::surrogate::{self, SurrogateOptions};
-use crate::{benders, columns};
+use crate::{benders, DantzigWolfeOptions};
 use crate::{Constr, Expr, Model, ModelError, Outcome, PounceLocal, SolveStatus, Var};
 use discopt_core::bnb::point_check::PointCheck;
 use discopt_core::bnb::spatial_build::{BuildRefusal, RefusalKind};
@@ -16,7 +16,6 @@ use discopt_core::bnb::spatial_solve::{
     first_point, LocalSolver, Solution, SolveMethod, SolveOptions,
 };
 use discopt_core::expr::{ConstraintSense, ModelRepr, ObjectiveSense, VarType};
-use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 /// Time for the multipliers of a model without a time limit.
@@ -461,32 +460,14 @@ impl Model {
     /// bound is better than that of the whole model's relaxation. Blocks that are the same
     /// when written out, with their variables in the same order, are solved once for all.
     pub fn solve_dantzig_wolfe(&self, coupling: &[Constr]) -> Result<Outcome, ModelError> {
-        self.priced(coupling, true)
+        self.priced(coupling, &DantzigWolfeOptions::default(), true)
     }
 
     /// The best bound by Lagrangian relaxation of the constraints `coupling`, which is the
     /// first bound of [`solve_dantzig_wolfe`](Self::solve_dantzig_wolfe), and a point if
     /// one is found with it. The outcome is `Optimal` if the two meet.
     pub fn solve_lagrangian(&self, coupling: &[Constr]) -> Result<Outcome, ModelError> {
-        self.priced(coupling, false)
-    }
-
-    fn priced(&self, coupling: &[Constr], branch: bool) -> Result<Outcome, ModelError> {
-        let slots = (coupling.iter())
-            .map(|&c| self.row(c))
-            .collect::<Result<Vec<usize>, _>>()?;
-        self.solve_placed(|model, opts, places| {
-            let mut rows = BTreeSet::new();
-            let mut at = 0;
-            for &slot in &places.order {
-                let count = places.rows[slot].map_or(0, |r| r.1);
-                if slots.contains(&slot) {
-                    rows.extend(at..at + count);
-                }
-                at += count;
-            }
-            columns::solve(model, opts, &rows, branch)
-        })
+        self.priced(coupling, &DantzigWolfeOptions::default(), false)
     }
 
     /// For a model without a solution, constraints that alone already have none. `None`

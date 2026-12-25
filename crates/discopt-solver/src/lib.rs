@@ -38,8 +38,10 @@ mod outer;
 mod outer_point;
 mod poly;
 mod pounce_local;
+mod pricing;
 mod products;
 mod rewrite;
+mod routes;
 mod separate;
 mod structure;
 mod surrogate;
@@ -64,6 +66,11 @@ pub use nl::solve_nl;
 pub use outer::{OaAnswer, OaEvent};
 pub use outer_point::OaPointOptions;
 pub use pounce_local::PounceLocal;
+pub use pricing::{
+    BlockPricer, BlockRow, DantzigWolfeOptions, PricingAnswer, PricingBlock, PricingOracle,
+    PricingProblem, Restriction, Stabilization,
+};
+pub use routes::RouteOracle;
 pub use separate::{Point, Rows, Separator};
 pub use structure::Structure;
 pub use surrogate::{Surrogate, SurrogateOptions};
