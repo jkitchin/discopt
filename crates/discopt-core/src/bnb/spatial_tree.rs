@@ -2098,6 +2098,7 @@ pub fn solve_spatial_tree_proved(
             }
         }
         if config.pseudocost_branching && frac_int.is_some() {
+            let search_time = || t_tree_start.elapsed().saturating_sub(mip_cut_time);
             // Strong branching amortises only over a long tree, so skip the pass
             // unless ~512 more nodes fit in the time left -- judged both at the
             // tree's measured wall time per node (which includes the propagation and
@@ -2111,7 +2112,7 @@ pub fn solve_spatial_tree_proved(
             let affordable = config.deterministic
                 || deadline.is_none_or(|d| {
                     let left = d.saturating_duration_since(Instant::now());
-                    let spent = t_tree_start.elapsed().saturating_sub(mip_cut_time);
+                    let spent = search_time();
                     let per_node = spent / node_count.max(1) as u32;
                     per_node * 512 <= left
                         && node_time * (2 * STRONG_BRANCH_CANDIDATES as u32) <= left / 32
@@ -2128,9 +2129,13 @@ pub fn solve_spatial_tree_proved(
                 );
             }
             if config.pseudocost_reliability > 0 && bound.is_finite() && affordable {
+                // `n_node_pivots` counts the cut loop's pivots too (added at node 1).
+                let tree_pivots = n_node_pivots.saturating_sub(n_mip_cut_pivots);
+                #[cfg(test)]
+                strong_branch_probe::record(tree_pivots, search_time(), node_time);
                 let warm = config.strong_branch_warm.then(|| StrongBranchStart {
                     basis: &node.basis,
-                    max_iter: (2 * (n_node_pivots - n_mip_cut_pivots) / node_count.max(1))
+                    max_iter: (2 * tree_pivots / node_count.max(1))
                         .clamp(STRONG_BRANCH_MIN_ITER, STRONG_BRANCH_MAX_ITER),
                     undecided: &mut sb_undecided,
                 });
@@ -3993,6 +3998,39 @@ fn minor_cut_loop(
     kept
 }
 
+/// Test instrument: what the first strong-branching pass of a tree sized itself by, before
+/// any clamp, and an artificial delay in [`mip_cut_loop`]. Per thread, as the tree is.
+#[cfg(test)]
+pub(crate) mod strong_branch_probe {
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    thread_local! {
+        static DELAY: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+        static FIRST: Cell<Option<(usize, Duration, Duration)>> = const { Cell::new(None) };
+    }
+
+    /// Clear the record and delay every later cut loop on this thread by `d`.
+    pub(crate) fn arm(d: Duration) {
+        DELAY.set(d);
+        FIRST.set(None);
+    }
+    /// `(pivots, search time, node time)` of the first pass since [`arm`].
+    pub(crate) fn first() -> Option<(usize, Duration, Duration)> {
+        FIRST.get()
+    }
+    pub(super) fn record(pivots: usize, search: Duration, node: Duration) {
+        if FIRST.get().is_none() {
+            FIRST.set(Some((pivots, search, node)));
+        }
+    }
+    pub(super) fn delay() {
+        if !DELAY.get().is_zero() {
+            std::thread::sleep(DELAY.get());
+        }
+    }
+}
+
 /// Most c-MIR cuts one round adds, as a share of the root LP's rows and at least this many.
 const MIP_CUTS_PER_ROUND_MIN: usize = 50;
 /// Rounds in a row that may raise the LP objective by less than [`MIP_MIN_GAIN`] of its size
@@ -4039,6 +4077,8 @@ fn mip_cut_loop(
     if node.status != LpStatus::Optimal || !spec.integrality.iter().any(|&i| i) {
         return inherited;
     }
+    #[cfg(test)]
+    strong_branch_probe::delay();
     let budget = MIP_PIVOT_FACTOR.saturating_mul(node.basis.col_status.len());
     let t_start = Instant::now();
     let time_cap = opts

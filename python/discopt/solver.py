@@ -17055,6 +17055,9 @@ def _kernel_mip_cut_rounds() -> int:
     **Graduated (#2904)**, default ON; ``=0`` opts out. Panel in ``performance-plan.md``
     section 232: 223 instances at 30 s, 0 wrong, eniplac gained and no certificate lost on
     repeats. Known cost: more rows per node LP (cecil_13 ends with a looser bound at 30 s).
+
+    The loop also stops at a tenth of the wall time left, so near that cap whether cuts are
+    kept depends on the machine. ``deterministic=True`` leaves only its pivot budget.
     """
     from discopt.solver_tuning import _env_flag
 

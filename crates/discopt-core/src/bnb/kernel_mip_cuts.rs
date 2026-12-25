@@ -212,8 +212,10 @@ mod tests {
     use crate::bnb::spatial_kernel::{
         assemble_node_lp_with_cuts, solve_spatial_node_with_cuts, EnvTerm, SpatialKernelSpec,
     };
+    use crate::bnb::spatial_tree::strong_branch_probe;
     use crate::bnb::spatial_tree::{solve_spatial_tree, SpatialTreeConfig};
     use crate::lp::simplex::{LpStatus, SimplexOptions};
+    use std::time::Duration;
 
     struct Rng(u64);
     impl Rng {
@@ -380,8 +382,7 @@ mod tests {
     }
 
     /// A loop that ran and kept no cut leaves the search as it was: same nodes, same bounds.
-    /// (Its pivots and wall time are also kept out of the strong-branching budgets; LPs this
-    /// small sit at the clamped minimum, so that part is not exercised here.)
+    /// (Its pivots and wall time stay out of the strong-branching budgets too: next test.)
     #[test]
     fn a_rejected_loop_leaves_no_trace_in_the_search() {
         let mut rng = Rng(0x2904_0001);
@@ -420,6 +421,58 @@ mod tests {
         eprintln!("{rejected} rejected, {kept} kept");
         assert!(rejected >= 50, "only {rejected} rejected loops");
         assert!(kept >= 50, "only {kept} loops kept cuts");
+    }
+
+    /// The loop's pivots and wall time stay out of what strong branching sizes itself by, read
+    /// before the clamps that hide it on LPs this small. With them in, the pass at node 1 is
+    /// judged too dear and skipped (#2904: MINLPLib sfacloc2_2_80 lost its certificate).
+    #[test]
+    fn the_loop_is_not_charged_to_strong_branching() {
+        const DELAY: Duration = Duration::from_millis(40);
+        let mut rng = Rng(0x2904_0002);
+        let (mut compared, mut loop_pivots) = (0usize, 0usize);
+        // The fastest case, so that a stall of the machine in one of them does not matter.
+        let (mut search, mut node) = (Duration::MAX, Duration::MAX);
+        for _ in 0..60 {
+            let s = spec(&mut rng);
+            let run = |rounds: usize| {
+                strong_branch_probe::arm(DELAY);
+                let config = SpatialTreeConfig {
+                    mip_cut_rounds_root: rounds,
+                    pseudocost_branching: true,
+                    pseudocost_reliability: 1,
+                    strong_branch_warm: true,
+                    deterministic: true,
+                    max_nodes: 1,
+                    // Out of the cuts' reach, so the loop is rejected.
+                    initial_incumbent: Some(1e3),
+                    ..Default::default()
+                };
+                let r = solve_spatial_tree(&s, &config, &SimplexOptions::default());
+                (r, strong_branch_probe::first())
+            };
+            let ((off, a), (on, b)) = (run(0), run(40));
+            assert_eq!(on.n_mip_cuts_kept, 0);
+            let (Some(a), Some(b)) = (a, b) else { continue };
+            if on.n_node_pivots == off.n_node_pivots {
+                continue; // the loop spent nothing that could leak
+            }
+            compared += 1;
+            loop_pivots += on.n_node_pivots - off.n_node_pivots;
+            assert_eq!(
+                b.0, a.0,
+                "the loop's pivots are in the strong-branching budget"
+            );
+            (search, node) = (search.min(b.1), node.min(b.2));
+        }
+        strong_branch_probe::arm(Duration::ZERO);
+        eprintln!("{compared} compared, {loop_pivots} loop pivots, {search:?} {node:?}");
+        assert!(compared >= 20, "only {compared} loops with pivots compared");
+        assert!(
+            search < DELAY,
+            "the loop's time is in the tree's: {search:?}"
+        );
+        assert!(node < DELAY, "the loop's time is in the node's: {node:?}");
     }
 
     /// The slack substitution: a cut stated over a row's slack and the same cut stated over
