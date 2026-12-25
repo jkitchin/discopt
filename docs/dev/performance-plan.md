@@ -30018,6 +30018,23 @@ tried, not that the models are out of reach. At 30 s 12 certify on the final cod
 are this section's work; `ex7_3_4`, `ex8_1_5`, `ex8_1_6` and `hybriddynamic_varcc` are #2891's, and `squfl015-060` ends near the limit
 with or without it.
 
+**Full panel, all of the above together.** All 1,609 MINLPLib models with an `.nl` file, `main` at 636b3c2 against f13f843, 10 s, 3 jobs, arms
+back to back on each model: certified 672 -> 676 (14 gained, 10 lost), nodes on the 662 both certify 212,632 -> 180,378, wall 1,673 -> 1,665 s.
+No wrong value. One bound past a reference, `emfl050_5_5` (W5: the reference point misses the cones). The 24 models that
+differ, at 30 s and 3 repeats: 9 of the 10 lost certify every time, and `gastrans582_warm15` ends at the limit in both arms (0 of 3 on `main`, 2 of 3).
+Of the gained, 10 certify only with the change (`ann_compressor_exp`, `ann_peaks_exp`, `emfl050_3_3`, `emfl050_5_5`, `ex6_2_9`, `_10`, `_11`, `_12`, `_14`,
+`gilbert`). `sfacloc2_2_90` takes 4,338 nodes in every run; `main` takes about 630 in two of three.
+
+Of the open models 67 had a tighter bound and 53 a looser one. The 16 most suspicious were repeated, which found one fault: `ex7_2_3` 6,700 -> 2,900, from the
+atoms of W6. A row that also has a quotient of variables is multiplied through by that denominator, so an atom in it is one more
+factor. Such rows are cleared whole again. On the 35 models that rule touches, at 30 s: `ex7_2_3` 7,018 (`main` 7,013), `ghg_2veh`
+3.71 (3.87; 0 without the rule), no certificate lost.
+
+Left looser at 30 s, both in 3-to-7-node searches far from closed, and both from the W6 atoms (`DISCOPT_RECIPROCAL_ATOMS=0` gives `main`'s bound): `hda` -52,890 -> -141,697
+(of -5,964) and `oil` -3.09 -> no bound (of -0.93). The same atoms give `contvar` 171,260 -> 398,543 (of 809,150) and
+`ex8_4_8_bnd` 0.24 -> 0.68 (of 3.32). `squfl030-150` has no bound at 30 s where `main` has 31.7 of 430.6, because it is now proved convex and takes the convex
+route, whose root is slower; at 60 s the two are level (259 against 263).
+
 **How to go on (#2904).** Working down a list of names gave fixes of shrinking reach: W9 adds rows to 2 of 1,128 MINLPLib models. The follow-up
 issue ranks mechanisms over every open MINLPLib model first, and builds only what reaches at least 10 models from 3 families. The other 22:
 
