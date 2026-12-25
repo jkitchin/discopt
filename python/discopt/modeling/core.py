@@ -12914,7 +12914,7 @@ class Model:
         _ck_declined_bound: Optional[float] = None
         _ck_declined_incumbent: Optional[tuple] = None
         _ck_deferred = False  # the attempt proved the model convex and left it to the route
-        # --- #2610: integer models that the Rust crate proves convex (DISCOPT_CONVEX_CRATE) #
+        # --- #2610: the classes the Rust crate solves (``solver._CRATE_CLASSES``) ---------- #
         # Ahead of the kernel and every pre-solve phase, which it replaces for these
         # models. Its result goes through the rest of this method like a route's. Only
         # the caller's own solve, seen through the wrappers that solve a twin of it: the
@@ -12923,55 +12923,57 @@ class Model:
         _crate_open: Optional[SolveResult] = None
         _crate_s = 0.0
         from discopt.solver import (
-            _convex_crate_declines,
-            _convex_crate_enabled,
-            _solve_convex_crate,
+            _crate_classes_on,
+            _crate_declines,
+            _crate_left_open,
+            _solve_by_crate,
         )
 
-        if (
-            _convex_crate_enabled()
-            and (
-                _SOLVE_DEPTH.get() == 1
-                or getattr(self, "_recentre_inner", False)
-                or getattr(self, "_presolve_reduced", False)
-            )
-            and _convex_crate_declines(
-                {
-                    **kwargs,
-                    "solver": solver,
-                    "threads": threads,
-                    "deterministic": deterministic,
-                    "partitions": partitions,
-                    "skip_convex_check": skip_convex_check,
-                    "nlp_bb": nlp_bb,
-                    "lazy_constraints": lazy_constraints,
-                    "incumbent_callback": incumbent_callback,
-                    "node_callback": node_callback,
-                    "cut_callback": cut_callback,
-                    "tuning": tuning,
-                    "debug": debug,
-                    "gauss_newton": gauss_newton,
-                    "sensitivity": sensitivity,
-                }
-            )
-            is None
+        _crate_takes = _crate_classes_on()
+        if _crate_takes and (
+            _SOLVE_DEPTH.get() == 1
+            or getattr(self, "_recentre_inner", False)
+            or getattr(self, "_presolve_reduced", False)
         ):
+            _crate_asked = {
+                **kwargs,
+                "solver": solver,
+                "threads": threads,
+                "deterministic": deterministic,
+                "partitions": partitions,
+                "skip_convex_check": skip_convex_check,
+                "nlp_bb": nlp_bb,
+                "lazy_constraints": lazy_constraints,
+                "incumbent_callback": incumbent_callback,
+                "node_callback": node_callback,
+                "cut_callback": cut_callback,
+                "tuning": tuning,
+                "debug": debug,
+                "gauss_newton": gauss_newton,
+                "sensitivity": sensitivity,
+            }
+            _crate_takes = [c for c in _crate_takes if _crate_declines(c, _crate_asked) is None]
+        else:
+            _crate_takes = []
+        if _crate_takes:
             _spent = _time.perf_counter() - _t_solve0
             _kept = min(_EPILOGUE_RESERVE_PASSES * _declared_pass_s, 0.05 * float(time_limit))
-            _crate_res = _solve_convex_crate(
+            _crate_res = _solve_by_crate(
                 self,
+                _crate_takes,
                 time_limit=max(0.0, float(time_limit) - _spent - _kept),
                 gap_tolerance=gap_tolerance,
                 abs_gap_tolerance=abs_gap_tolerance,
                 max_nodes=kwargs.get("max_nodes"),
                 initial_point=_x0_flat,
+                warm_start=_warm_start_state,
             )
             _crate_s = _time.perf_counter() - _t_solve0 - _spent
             if _crate_res is not None:
                 # Billed below with the rest of the time before ``solve_model``.
                 _ck_rust_elapsed = _crate_res.rust_time
                 _crate_res.wall_time = _crate_res.rust_time = _crate_res.python_time = 0.0
-                if _crate_res.status in ("feasible", "unknown"):
+                if _crate_left_open(_crate_res):
                     _crate_open, _crate_res = _crate_res, None
 
         # #1346: an EXPLICIT ``solver=`` is a decision, not a hint. Consulting the
@@ -14194,9 +14196,9 @@ class Model:
                     float(_crate_open.objective),
                     dict(_crate_open.x),
                     abs_gap_tolerance,
-                    what="convex crate: DISCARDING its verified point",
+                    what="Rust crate: DISCARDING its verified point",
                     issue="#2610",
-                    adopted_log="convex crate: adopted its verified point",
+                    adopted_log="Rust crate: adopted its verified point",
                     declared=_declared_snap,
                 )
             if _crate_open.bound is not None:
@@ -14331,7 +14333,7 @@ class Model:
                 # so report neither: leave the default path's result untouched and
                 # say so loudly rather than ship a broken certificate (§3).
                 _logging.getLogger("discopt.solver").error(
-                    "convex kernel or crate: DISCARDING its dual bound %.12g — it "
+                    "convex kernel or Rust crate: DISCARDING its dual bound %.12g — it "
                     "crosses the incumbent %.12g this solve found, so one of the two is "
                     "unsound. Keeping the default path's result unchanged. Please report "
                     "this against #1422 with the model.",

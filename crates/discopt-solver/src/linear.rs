@@ -383,6 +383,7 @@ impl Milp {
             infeasible = r.status == MilpStatus::Infeasible;
             if !infeasible {
                 bound = r.bound;
+                answer.root_bound = r.proved_root_bound().map(|v| self.sign * v);
                 let held = r.obj.is_finite() && r.x.len() >= self.n_struct;
                 if held && r.status != MilpStatus::Unbounded {
                     let point = check.check(&r.x).ok().or_else(|| {

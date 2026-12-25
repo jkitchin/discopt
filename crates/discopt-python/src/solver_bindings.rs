@@ -2,8 +2,9 @@
 //!
 //! Built with the `solver` feature, which every maturin build turns on; it is a feature
 //! because that crate links POUNCE, which needs a newer Rust than the rest of the
-//! extension. `Model.solve(solver="rust")` calls it, and with `DISCOPT_CONVEX_CRATE` a
-//! default `Model.solve()` of a model it proves convex.
+//! extension. `Model.solve(solver="rust")` calls it, and so does a default `Model.solve()`
+//! for the classes whose flag is on (`DISCOPT_CONVEX_CRATE`, `DISCOPT_LINEAR_CRATE`,
+//! `DISCOPT_SPATIAL_CRATE`).
 
 use crate::expr_bindings::PyModelRepr;
 use discopt_core::expr::ModelRepr;
@@ -33,9 +34,9 @@ impl Drop for Ended<'_> {
 ///
 /// Returns a dict with `status`, `method`, `x`, `objective`, `bound`, `nodes`,
 /// `local_calls` and `rejected_points`. Raises `ValueError` naming what a refused model
-/// holds.
+/// holds. `log` is called with each line of the search's progress.
 #[pyfunction]
-#[pyo3(signature = (repr, time_limit_s=None, rel_gap=1e-4, abs_gap=1e-6, max_nodes=None, threads=1, start=None))]
+#[pyo3(signature = (repr, time_limit_s=None, rel_gap=1e-4, abs_gap=1e-6, max_nodes=None, threads=1, start=None, log=None))]
 #[allow(clippy::too_many_arguments)]
 pub fn solve_model_py<'py>(
     py: Python<'py>,
@@ -46,6 +47,7 @@ pub fn solve_model_py<'py>(
     max_nodes: Option<usize>,
     threads: usize,
     start: Option<PyReadonlyArray1<'py, f64>>,
+    log: Option<PyObject>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let interrupt = Arc::new(AtomicBool::new(false));
     let opts = SolveOptions {
@@ -58,6 +60,7 @@ pub fn solve_model_py<'py>(
             .map(|s| s.as_slice().map(<[f64]>::to_vec))
             .transpose()?,
         interrupt: Some(interrupt.clone()),
+        log: log.map(lines_to),
         ..SolveOptions::default()
     };
     let s = watched(py, repr, &interrupt, |model| solve(model, &opts))?;
@@ -94,22 +97,25 @@ pub fn solve_if_convex_py<'py>(
             .map(|s| s.as_slice().map(<[f64]>::to_vec))
             .transpose()?,
         interrupt: Some(interrupt.clone()),
-        log: log.map(|f| {
-            Log::new(move |line| {
-                // The caller's thread holds no lock while it waits for the search.
-                Python::with_gil(|py| {
-                    if let Err(e) = f.call1(py, (line,)) {
-                        e.write_unraisable(py, None);
-                    }
-                })
-            })
-        }),
+        log: log.map(lines_to),
         ..SolveOptions::default()
     };
     let found = watched(py, repr, &interrupt, |model| {
         solve_if_convex(model, &opts, prove_time)
     })?;
     found.map(|s| as_dict(py, s)).transpose()
+}
+
+/// A log that calls `f` with each line.
+fn lines_to(f: PyObject) -> Log {
+    Log::new(move |line| {
+        // The caller's thread holds no lock while it waits for the search.
+        Python::with_gil(|py| {
+            if let Err(e) = f.call1(py, (line,)) {
+                e.write_unraisable(py, None);
+            }
+        })
+    })
 }
 
 fn seconds(t: f64) -> PyResult<Duration> {
