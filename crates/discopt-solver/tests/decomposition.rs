@@ -236,3 +236,79 @@ fn the_lagrangian_bound_is_the_best_there_is() {
     }
     assert!(infeasible > 0 && gaps > 3, "{infeasible} {gaps}");
 }
+
+/// Items to bins of one size, some bins dearer than others, written block by block. With
+/// `curved` a bin also has a level that is not convex.
+fn bins(seed: u64, kinds: &[(f64, usize)], items: usize, curved: bool) -> (Model, Vec<Constr>) {
+    let mut r = Random(seed);
+    let sizes: Vec<f64> = (0..items).map(|_| r.int(2, 7)).collect();
+    let mut m = Model::new();
+    let mut packed = vec![Expr::from(0.0); items];
+    let mut cost = Expr::from(0.0);
+    for &(price, count) in kinds {
+        for _ in 0..count {
+            let open = m.add_var(Binary, 0.0, 1.0).unwrap();
+            cost += price * open;
+            let mut load = -10.0 * open;
+            for (packed, &size) in packed.iter_mut().zip(&sizes) {
+                let x = m.add_var(Binary, 0.0, 1.0).unwrap();
+                *packed += 1.0 * x;
+                load += size * x;
+            }
+            if curved {
+                let t = m.add_var(Continuous, 0.0, 3.0).unwrap();
+                cost += (2.0 * t).sin();
+                load += 1.0 * t;
+            }
+            m.add_constraint(-INF, load, 0.0).unwrap();
+        }
+    }
+    let rows = (packed.into_iter())
+        .map(|p| m.add_constraint(1.0, p, 1.0).unwrap())
+        .collect();
+    m.set_objective(Minimize, cost).unwrap();
+    (m, rows)
+}
+
+#[test]
+fn blocks_that_are_the_same_find_what_a_whole_solve_does() {
+    let mut infeasible = 0;
+    for seed in 1..=7 {
+        let kinds = [(3.0, 2), (4.0, seed as usize % 3)];
+        let (m, rows) = bins(seed, &kinds, if seed == 7 { 3 } else { 6 }, seed == 7);
+        let whole = m.solve().unwrap();
+        infeasible += usize::from(whole.status == SolveStatus::Infeasible);
+        agree(&m.solve_dantzig_wolfe(&rows).unwrap(), &whole);
+    }
+    assert!(infeasible > 0 && infeasible < 5, "{infeasible}");
+}
+
+/// Rolls cut to lengths, more of each than one: whole numbers in the blocks, and coupling
+/// rows that hold more than 1.
+#[test]
+fn patterns_that_repeat_find_what_a_whole_solve_does() {
+    for seed in 1..=4 {
+        let mut r = Random(seed);
+        let lengths = [r.int(5, 7), r.int(3, 5), r.int(2, 3)];
+        let mut m = Model::new();
+        let mut cut = vec![Expr::from(0.0); 3];
+        let mut cost = Expr::from(0.0);
+        for _ in 0..4 {
+            let used = m.add_var(Binary, 0.0, 1.0).unwrap();
+            cost += 1.0 * used;
+            let mut waste = -16.0 * used;
+            for (cut, &length) in cut.iter_mut().zip(&lengths) {
+                let x = m.add_var(Integer, 0.0, 5.0).unwrap();
+                *cut += 1.0 * x;
+                waste += length * x;
+                cost += 0.01 * length * x;
+            }
+            m.add_constraint(-INF, waste, 0.0).unwrap();
+        }
+        let rows: Vec<Constr> = (cut.into_iter())
+            .map(|c| m.add_constraint(r.int(1, 4), c, INF).unwrap())
+            .collect();
+        m.set_objective(Minimize, cost).unwrap();
+        agree(&m.solve_dantzig_wolfe(&rows).unwrap(), &m.solve().unwrap());
+    }
+}
