@@ -447,7 +447,7 @@ class _PersistentProbeLP:
 
 
 def solve_lp(**kwargs):
-    """Module-level default LP solve (HiGHS-first, POUNCE fallback).
+    """Module-level default LP solve (in-house Rust simplex, POUNCE fallback).
 
     Indirected through the backend selector so discopt runs POUNCE-only
     and so tests can monkeypatch this symbol. Resolved lazily — importing

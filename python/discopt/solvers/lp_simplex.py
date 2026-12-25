@@ -332,7 +332,7 @@ def solve_lp(
         # certificate the LP/MILP route accepts). Otherwise the exit stays ``ERROR``.
         from discopt.solvers.lp_milp_highs import StdForm, phase1_infeasibility_proof
 
-        proved, _why = phase1_infeasibility_proof(
+        proved, how = phase1_infeasibility_proof(
             StdForm.from_arrays(c_std, _a_std(), b_vec, lb_std, ub_std),
             time_limit=(
                 None
@@ -341,8 +341,10 @@ def solve_lp(
             ),
         )
         if proved:
-            return LPResult(status=SolveStatus.INFEASIBLE)
-        return LPResult(status=st)
+            return LPResult(
+                status=SolveStatus.INFEASIBLE, iterations=int(iters), infeasible_provenance=how
+            )
+        return LPResult(status=st, iterations=int(iters))
     if st == SolveStatus.UNBOUNDED:
         # The simplex's ray is a candidate (see ``LpSolution::ray``); decide it
         # exactly over the same standard form the simplex solved (#1286).
@@ -352,9 +354,13 @@ def solve_lp(
         verified = ray.shape == (n + m,) and primal_ray_verified(
             ray, StdForm.from_arrays(c_std, _a_std(), b_vec, lb_std, ub_std)
         )
-        return LPResult(status=st, ray_verified=bool(verified))
+        return LPResult(status=st, ray_verified=bool(verified), iterations=int(iters))
     if st != SolveStatus.OPTIMAL:
-        return LPResult(status=st)
+        return LPResult(
+            status=st,
+            iterations=int(iters),
+            infeasible_provenance="farkas-simplex" if st == SolveStatus.INFEASIBLE else None,
+        )
 
     x = np.asarray(x_full, dtype=np.float64)[:n].copy()
     # Snap small numerical bound violations onto the box. An LP optimum is a

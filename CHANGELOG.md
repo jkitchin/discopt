@@ -24,6 +24,57 @@ The release procedure that produces these entries is documented in
   extension is reported as `STALE EXTENSION`, and fails only a PR that changes the Rust or the
   wheel. v0.18.0 was held up by a change that broke five
   examples on wasm32 and had passed every check.
+- **Principal-minor cuts at the root of the native spatial tree (#2896).** Where the model has a product
+  `x*y` and both squares, the root LP is cut with the condition that the 3x3 moment matrix is positive
+  semidefinite. Rectangular power-flow models gain most: the 30 s bound of powerflow0014r goes from 0 to
+  8,046 (best known 8,083) and powerflow0030r from 0 to 572.8 (576.9). On by default;
+  `DISCOPT_KERNEL_MINOR_CUTS=0` opts out.
+- **The default LP/MILP route says how it proved a model infeasible (#2900).**
+  `algorithm_route` and `solver_stats` carry `milp/infeasible_provenance` (`presolve`, `root`
+  or `tree-exhausted`) and `lp/infeasible_provenance`, as the HiGHS route's already did. A
+  MILP search whose certificate was withdrawn now names the reason in
+  `milp/certificate_withdrawn_*` (#2897).
+
+### Changed
+
+- **Products of two affine forms are distributed before they are relaxed when a pair is a product
+  the model already has (#2896).** On by default; `DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS=0` opts out. On 150
+  instances at 30 s ex5_2_5 now certifies at the root, the ex8_3 and waterund bounds are tighter, and
+  nodes on the instances solved either way fall from 22,035 to 15,242.
+- **Linear-equality RLT rows are found by lookup instead of trying every pair (#2896).** The rows are the
+  same; pinene50 spent 13 s of a 30 s solve on it.
+
+### Fixed
+
+- **A time-limited MILP says what it did (#2903).** When `time_limit` ends before any engine runs,
+  `algorithm_route` now names the phase and any pre-solve pass the clock cut, instead of being `None`.
+  `root_bound` is reported from the search's own root when there is no time left for the separate
+  root LP. An exit with no incumbent marks its bound `bound_valid=True`, and says so when the
+  root gave no bound.
+- **A solve whose best point closes the gap is reported `optimal` (#2896).** A point found before the
+  tree and adopted after it was never compared with the final bound, so tricp could end `feasible`
+  with objective and bound both 0.
+- **The clamped kernel run's screening LPs no longer use up the whole solve (#2896).** They now
+  share that run's part of the time limit.
+- **Loose big-M MILPs get right answers from the default Rust engine.** With M far larger than
+  needed, a solve could report `optimal` at a wrong value, or return a point that breaks a
+  constraint and beats the true optimum. Two changes: a row's own rounding error in `b + M` is
+  no longer read as part of the constraint (`DISCOPT_MILP_WIDEN_CANCELLING=0` restores the old
+  reading); and a returned point is checked with M cancelled out, replaced by the exact answer for
+  its integers, or dropped if there is none, and the search continued. On 2,382 ReLU-net solves with a
+  known optimum, wrong certificates go from 13 to 0, points past the optimum from 6 to 0, and
+  certified solves from 2,005 to 2,379.
+- **Big-M MILPs with some tiny coefficients are certified by default again (#2897).** The
+  Rust engine finished the search, then reported `feasible` with no bound, because a weight
+  near 1e-9 beside M = 100 looked able to matter over a variable range that only M made wide.
+  It now works out the real range by probing the binaries and tightens M first. Only solves
+  that would have ended without a bound are affected; `DISCOPT_MILP_NOISE_PROBE=0` turns it off.
+- **`lp/iters` counts the simplex iterations of a presolved LP (#2898).** It reported only the
+  clean-up after presolve, usually 0.
+- **No "`DISCOPT_RECENTRE` is set" warning when it is not (#2899).** A model recentring cannot
+  handle now logs an INFO message unless the variable was set explicitly.
+- **Docs, docstrings and the root-presolve log line no longer name HiGHS as the default LP/MILP
+  engine (#2900).**
 
 ### Changed
 

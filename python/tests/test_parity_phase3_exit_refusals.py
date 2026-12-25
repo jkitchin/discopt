@@ -45,9 +45,12 @@ def _refused(stats):
 @pytest.mark.smoke
 def test_withdrawal_after_a_root_emptiness_proof_reports_infeasible():
     r = _refused({"spatial/exit_gate_refused": 1.0, "spatial/root_proved_empty": 1.0})
+    r.bound, r.bound_valid, r.bound_source = -1.0, True, "root_relaxation"
     _withdraw_refused_incumbent(r, 10.0, None)
     assert r.x is None and r.objective is None
     assert r.status == "infeasible" and r.gap_certified
+    # #1856, #2893: an infeasible model has no dual bound.
+    assert r.bound is None and not r.bound_valid and r.bound_source is None
 
 
 @pytest.mark.smoke
@@ -82,6 +85,8 @@ def test_ex7_3_6_is_certified_infeasible():
         r = m.solve(time_limit=120)
     stats = r.solver_stats or {}
     assert r.status == "infeasible", (r.status, stats.get("spatial/root_proved_empty"))
+    # #2893: and an infeasible model has no dual bound, whichever step proved one.
+    assert r.bound is None and not r.bound_valid and r.bound_source is None
     assert r.gap_certified and r.x is None
 
 

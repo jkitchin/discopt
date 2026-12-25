@@ -120,11 +120,21 @@ def test_reduced_ann_fermentation_certifies_only_with_univariate_terms(
     monkeypatch, flag, certifies
 ):
     """Fail-before pair: with ``x6`` eliminated the gap-scored rule needs the exp
-    terms to split ``x0``/``x1``; without them it only splits ``x2`` and stalls."""
+    terms to split ``x0``/``x1``; without them it only splits ``x2`` and stalls. Its
+    ``c/(exp(u) + 1)`` quotients are ``tanh`` atoms by default since #2893, which leaves no
+    exp term to score, so that rewrite is pinned off."""
     monkeypatch.setenv(FLAG, flag)
+    monkeypatch.setenv("DISCOPT_RECIPROCAL_ATOMS", "0")
     monkeypatch.delenv("DISCOPT_PRESOLVE_APPLY", raising=False)
     r = _ann_fermentation(drop_x6=True).solve(time_limit=200, max_nodes=200, deterministic=True)
     assert r.objective == pytest.approx(-99.9366, abs=1e-3)
     assert bool(r.gap_certified) is certifies, (r.status, r.bound, r.node_count)
     if certifies:
         assert r.solver_stats["tree/py_spatial_score_univariate_terms"] == 2.0
+
+
+def test_default_arm_certifies_with_x6_eliminated():
+    """The arm that ships: ``tanh`` atoms, no exp term to score."""
+    r = _ann_fermentation(drop_x6=True).solve(time_limit=200, max_nodes=200, deterministic=True)
+    assert r.objective == pytest.approx(-99.9366, abs=1e-3)
+    assert r.gap_certified and r.bound >= r.objective - 1e-2 * abs(r.objective)

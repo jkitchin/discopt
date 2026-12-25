@@ -85,7 +85,7 @@ Consider writing `.crucible/wiki/methods/adaptive-multivariate-partitioning.org`
 
 ## Common Questions You Handle
 
-- **"Should I use AMP for this problem?"** Yes if it has many bilinear terms (pooling, blending, reactor network, GDP-reformulated disjunctions), the spatial B&B gap isn't closing, and your MILP solver (HiGHS default) handles MILPs of size `O(n_bilinear × n_partitions)` comfortably. No if the nonlinearity is mostly transcendental (exp, log, sin).
+- **"Should I use AMP for this problem?"** Yes if it has many bilinear terms (pooling, blending, reactor network, GDP-reformulated disjunctions), the spatial B&B gap isn't closing, and your MILP solver handles MILPs of size `O(n_bilinear × n_partitions)` comfortably. No if the nonlinearity is mostly transcendental (exp, log, sin).
 - **"How do I pick `initial_partitions`?"** 4–8 is a good range. More partitions = tighter MILP relaxation = larger MILP per iteration. Rule of thumb: start at 4, watch the LB trajectory. If LB jumps every iteration, partitions are working; if LB is flat, either refinement isn't helping (transcendental-heavy problem) or partitions are already at their useful limit.
 - **"AMP is slow — MILP dominates."** Each AMP iteration's MILP grows. Options: (a) `initial_partitions=2` and rely on adaptive refinement; (b) warm-start the MILP from prior iteration (AMP does this by default); (c) switch MILP solver to Gurobi/CPLEX if available.
 - **"AMP vs. spatial B&B on same problem?"** Benchmark both. For pure bilinear MINLPs (QCQP-style), AMP often wins by factor 2–10×. For mixed multilinear + transcendental, spatial B&B's per-node LP is cheap enough to win. The `test_amp.py` suite has representative problems.

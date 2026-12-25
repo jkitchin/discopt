@@ -4977,17 +4977,26 @@ def _try_native_kernel_clamped(
     # means "no screen"; acceptance below is exact either way.
     if outer_deadline is not None and time.perf_counter() >= outer_deadline:
         return None
+    # #2896: the screen and slab LPs share the run's budget fraction. Under the solve
+    # deadline alone, pinene50's screen LP ran for all 25 s that were left and the
+    # Python tree never started. A share of the wall clock, like ``run_limit`` below:
+    # under ``deterministic=True`` with a finite ``time_limit`` whether the cover is
+    # tried still depends on machine speed (never whether a result is valid).
+    lp_deadline = outer_deadline
+    if math.isfinite(float(time_limit)):
+        now = time.perf_counter()
+        left = max(0.0, float(time_limit) - (now - t_start))
+        phase_end = now + _KERNEL_CLAMP_BUDGET_FRAC * left
+        lp_deadline = phase_end if lp_deadline is None else min(lp_deadline, phase_end)
     root = relaxation_floor(
         model,
         lb_c,
         ub_c,
-        time_limit=None
-        if outer_deadline is None
-        else max(0.0, outer_deadline - time.perf_counter()),
+        time_limit=None if lp_deadline is None else max(0.0, lp_deadline - time.perf_counter()),
     )
     screen = None if root is None else root + 1e-6 * max(1.0, abs(root))
     floor = slab_floor(
-        model, lb0, ub0, screen=screen, deadline=outer_deadline, stats=KERNEL_CLAMP_SLAB_STATS
+        model, lb0, ub0, screen=screen, deadline=lp_deadline, stats=KERNEL_CLAMP_SLAB_STATS
     )
     if floor is None:
         return None
@@ -5410,7 +5419,8 @@ def _try_native_spatial_kernel(
     )
     _native_around_s += time.perf_counter() - _t_phase
     if spec is None:
-        logger.debug("native spatial kernel declined: %s", "; ".join(_decline_reasons))
+        # INFO (#2896 W2): the route census reads why a model is on the Python tree.
+        logger.info("native spatial kernel declined: %s", "; ".join(_decline_reasons))
 
         # Both open-box routes below rerun the kernel on a finite box, so the rerun
         # cannot recurse further.
@@ -5915,6 +5925,9 @@ def _try_native_spatial_kernel(
     _uni_rounds = _kernel_uni_tangent_cut_rounds()
     if _uni_rounds is not None:
         solve_kwargs["uni_cut_rounds_root"], solve_kwargs["uni_cut_rounds_node"] = _uni_rounds
+    _minor_rounds = _kernel_minor_cut_rounds()
+    if _minor_rounds:
+        solve_kwargs["minor_cut_rounds_root"] = _minor_rounds
     # #1962: the integral-point probe (default ON; ``=0`` opts out; see the helper).
     if _kernel_int_probe_enabled():
         solve_kwargs["int_fix_probe"] = True
@@ -6529,6 +6542,7 @@ def _try_native_spatial_kernel(
     _native_stats["tree/cut_rounds"] = float(int(res.get("n_cut_rounds") or 0))
     _native_stats["tree/uni_cut_rounds"] = float(int(res.get("n_uni_cut_rounds") or 0))
     _native_stats["tree/uni_cuts_added"] = float(int(res.get("n_uni_cuts_added") or 0))
+    _native_stats["tree/minor_cuts_kept"] = float(int(res.get("n_minor_cuts_kept") or 0))
     _native_stats["tree/uni_rounds_undone"] = float(int(res.get("n_uni_rounds_undone") or 0))
     _native_stats["tree/uni_below_root"] = float(bool(res.get("uni_below_root")))
     _native_stats["tree/cuts_added"] = float(int(res.get("n_cuts_added") or 0))
@@ -16976,7 +16990,9 @@ def _kernel_uni_tangent_cut_rounds() -> Optional[tuple[int, int]]:
 
     Returns ``(root_rounds, node_rounds)``, or ``None`` when off (``=0``).
     ``DISCOPT_KERNEL_UNI_CUT_ROUNDS_ROOT`` / ``DISCOPT_KERNEL_UNI_CUT_ROUNDS_NODE``
-    are the round caps (numeric knobs, read only under the flag).
+    are the round caps (numeric knobs, read only under the flag). Past 30 the root
+    rounds go on only while they raise the bound (``uni_tail_pays`` in the kernel,
+    #2893): a flat cap of 30 left gilbert at 417.4 of an optimum of 482.03.
 
     Bound-changing: the cuts tighten the node LP. Soundness: a cut is the tangent of
     an atom whose curvature over the node box is the kernel's own envelope verdict,
@@ -16997,9 +17013,29 @@ def _kernel_uni_tangent_cut_rounds() -> Optional[tuple[int, int]]:
 
     if not _env_flag("DISCOPT_KERNEL_UNI_TANGENT_CUTS", default=True):
         return None
-    root = max(0, int(os.environ.get("DISCOPT_KERNEL_UNI_CUT_ROUNDS_ROOT", "30") or 0))
+    root = max(0, int(os.environ.get("DISCOPT_KERNEL_UNI_CUT_ROUNDS_ROOT", "300") or 0))
     node = max(0, int(os.environ.get("DISCOPT_KERNEL_UNI_CUT_ROUNDS_NODE", "3") or 0))
     return root, node
+
+
+def _kernel_minor_cut_rounds() -> int:
+    """``DISCOPT_KERNEL_MINOR_CUTS`` -- root rounds of principal-minor cuts in the native
+    spatial kernel (#2896; ``SpatialTreeConfig::minor_cut_rounds_root``,
+    ``crates/discopt-core/src/bnb/minor_cuts.rs``). ``0`` when off.
+
+    For a product ``w = x_i x_j`` whose factors both have a lifted square, ``[[1, x_i,
+    x_j], [x_i, s_i, w], [x_j, w, s_j]]`` is positive semidefinite at every feasible
+    point, so ``v' M v >= 0`` holds for every ``v``. The rows read no bound, their
+    coefficients are exact, and they are valid at every node. A model with no such
+    product, or where the cuts never raise the root LP, is searched as before.
+
+    **Graduated (#2896)**, default ON; ``=0`` opts out. Panel in ``performance-plan.md``
+    section 230: 150 instances at 30 s, 0 wrong, no certificate lost, and the
+    rectangular power-flow roots go from 0 to within 1% of the best known value.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return 60 if _env_flag("DISCOPT_KERNEL_MINOR_CUTS", default=True) else 0
 
 
 def _kernel_int_probe_enabled() -> bool:
@@ -22066,10 +22102,10 @@ def solve_model(
         ``99_999`` to cap those routes near it.
     milp_backend : {"highs", "native"}, optional
         Engine for a pure LP or MILP model (#1535). The default ``None`` defers to the
-        environment: a MILP to ``DISCOPT_LP_MILP_BACKEND`` (default HiGHS), an LP to
-        :func:`_lp_backend` (``DISCOPT_LP_BACKEND``, default the in-house Rust simplex since
-        highs-parity D1). ``"highs"`` names HiGHS with discopt-verified certificates, by far
-        the faster choice on a MILP. ``"native"`` forces discopt's own branch and bound --
+        environment (``DISCOPT_LP_BACKEND`` for an LP, ``DISCOPT_LP_MILP_BACKEND``, then
+        ``DISCOPT_LP_ENGINE``), whose default is the in-house Rust engine, with HiGHS as
+        the fallback when it gives no answer (#2868). ``"highs"`` names HiGHS with
+        discopt-verified certificates. ``"native"`` forces discopt's own branch and bound --
         the in-house LP solve (Rust simplex, POUNCE if it declines) for an LP, discopt's
         Rust MILP engine for a MILP -- so the search can be watched: ``node_count`` is the
         engine's, ``strategy`` selects nodes, ``branching_rule`` picks the branching
@@ -22169,7 +22205,8 @@ def solve_model(
         ``"ipm"`` / ``"sparse_ipm"`` (back-compat aliases that resolve to
         POUNCE; the JAX IPM they named is retired), and ``"simplex"``, which
         sends a pure MILP to the monolithic Rust warm-started-simplex MILP
-        engine instead of HiGHS.
+        engine. That is the default engine since #2868; naming it here also rules
+        out HiGHS under ``DISCOPT_LP_ENGINE=highs``.
     sparse : bool or None, default None
         Force sparse (True) or dense (False) Jacobian evaluation.
         If None, auto-selects based on problem size and density.
@@ -22504,7 +22541,7 @@ def solve_model(
     # #1682: the exact-QP convexity route sizes an acceptable charge against this.
     from discopt._relax.convexity.certificate import set_charge_scope_abs_gap_tol
 
-    set_charge_scope_abs_gap_tol(abs_gap_tol)
+    set_charge_scope_abs_gap_tol(abs_gap_tol, gap_tolerance)
 
     # --- Enforce float64 precision ---
     # JAX defaults to float32 unless JAX_ENABLE_X64=1 is set *before* importing
@@ -22645,6 +22682,9 @@ def solve_model(
 
     _spent_checkpoints_on = presolve_deadline_enabled()
 
+    #: The reformulation block's pass log, once it exists (``_budget_spent_result``).
+    _pass_log: list = []
+
     def _budget_spent_result(phase: str) -> Optional[SolveResult]:
         """A ``time_limit`` result when the whole budget is already GONE at the
         entry of a mandatory pre-search *phase*, else ``None``.
@@ -22673,6 +22713,10 @@ def solve_model(
         if _solver not in (None, "bb"):
             return None
         logger.info("time_limit spent before %s; returning time_limit with no search", phase)
+        # #2903: which pre-solve passes the clock cut, so the caller can see where the
+        # budget went and not only which phase it never reached.
+        _cut = [f"{p} abandoned" for g in _pass_log for p in g.abandoned]
+        _where = phase + (f"; pre-solve passes cut by the clock: {', '.join(_cut)}" if _cut else "")
         wall = time.perf_counter() - _solve_t0
         from discopt import debug as _debug_spent
 
@@ -22689,6 +22733,8 @@ def solve_model(
             node_count=0,
             python_time=wall,
             bound_valid=False,
+            algorithm_route=f"none: no engine ran; time_limit spent before {_where}",
+            termination="time_limit",
         )
 
     # --- #1385: a model with no columns is decided here, not by a backend ---
@@ -23279,6 +23325,7 @@ def solve_model(
     from discopt._relax.soc_rewrite import record_squared_soc_rows, rewrite_squared_soc_rows
 
     _presolve_deadline = PresolveDeadline(_deadline_exhausted)
+    _pass_log.append(_presolve_deadline)
 
     # --- #2591: recognize shared-service groups on the rows as written ---
     # The squared-SOC rewrite below turns the perspective capacity rows into norm
@@ -25619,8 +25666,10 @@ def solve_model(
     # it leaves a looser-but-valid box and lets the wall track ``time_limit``
     # (#654). ``propagate_bounds_to_model`` is a no-op when skipped.
     #
-    # #1229 (plan §12, H5): a pure LP / MILP bound for the HiGHS route skips root
-    # presolve and the presolve-gated passes below; HiGHS presolves internally.
+    # #1229 (plan §12, H5): a pure LP / MILP bound for its own route skips root presolve
+    # and the presolve-gated passes below. HiGHS presolves internally; the Rust engine
+    # has its own presolve and was measured the same without this one (highs-parity
+    # P2.0, ``_pure_route_presolve_skip_backends``).
     #
     # #1414: H5's premise is "presolve only tightens *bounds*, and HiGHS presolves
     # the model itself". That is true of every pass gated below EXCEPT coefficient
@@ -25653,7 +25702,10 @@ def solve_model(
         ),
         backend=_lpm_backend,
     ):
-        logger.info("Root presolve skipped: the HiGHS LP/MILP route presolves internally")
+        logger.info(
+            "Root presolve skipped on the pure LP/MILP route (%s engine)",
+            "HiGHS" if _lpm_backend == "highs" else "Rust",
+        )
         presolve = False
     if _model_repr is not None and presolve and not _deadline_exhausted():
         # #1514: no ``except``. The orchestrator declines by return value (a pass
@@ -26291,6 +26343,7 @@ def solve_model(
                         f"branching_rule={branching_rule or 'pseudocost'!r}, "
                         f"root cuts {'off' if milp_cuts is False else 'on'}"
                         f"{', lagrangian_bound node hook' if lagrangian_bound else ''})"
+                        f"{_infeasible_provenance_note(_simplex_res.solver_stats, 'milp')}"
                     )
                 if _simplex_res is not None and _simplex_res.algorithm_route is None:
                     # #1614 C1: the in-house engine answering a MILP must say so.
@@ -26299,6 +26352,7 @@ def solve_model(
                         _why += "; lagrangian_bound node hook"
                     _simplex_res.algorithm_route = (
                         f"native-milp: discopt monolithic Rust MILP engine ({_why})"
+                        f"{_infeasible_provenance_note(_simplex_res.solver_stats, 'milp')}"
                     )
                 if (
                     _simplex_res is not None
@@ -26521,10 +26575,13 @@ def solve_model(
                     # goal). The convex node QP is solved to global optimality, so the
                     # B&B bound is valid.
                     _declare_route("miqp-bb: discopt convex MIQP branch and bound")
+                    from discopt._relax.convexity.certificate import charged_gap_tolerance
+
                     return _solve_miqp_bb(
                         model,
                         time_limit,
-                        gap_tolerance,
+                        # #2893: leave room for an accepted convexity charge.
+                        charged_gap_tolerance(gap_tolerance),
                         batch_size,
                         strategy,
                         max_nodes,
@@ -26592,19 +26649,61 @@ def solve_model(
             f"convex-nlp: single {nlp_solver} NLP solve (continuous model proved convex)"
         )
         _withheld: list = []
-        result = _solve_continuous(
-            model,
-            time_limit,
-            ipopt_options,
-            t_start,
-            nlp_solver,
-            initial_point=initial_point,
-            warm_start=warm_start,
-            gap_tolerance=gap_tolerance,
-            certify_convex=True,
-            withheld_out=_withheld,
-            abs_gap_tol=abs_gap_tolerance,
-        )
+
+        def _single_nlp(limit: float) -> SolveResult:
+            # The certificate's exact repair stops on the role-1 deadline alone, so a
+            # slice has to reach it there (emfl100_3_3: NLP 0.7 s, repair 22 s).
+            _stop = _ROLE1_DEADLINE.get()
+            if limit < time_limit:
+                _stop = min(t_start + limit, math.inf if _stop is None else _stop)
+            _token = _ROLE1_DEADLINE.set(_stop)
+            try:
+                return _solve_continuous(
+                    model,
+                    limit,
+                    ipopt_options,
+                    t_start,
+                    nlp_solver,
+                    initial_point=initial_point,
+                    warm_start=warm_start,
+                    gap_tolerance=gap_tolerance,
+                    certify_convex=True,
+                    withheld_out=_withheld,
+                    abs_gap_tol=abs_gap_tolerance,
+                )
+            finally:
+                _ROLE1_DEADLINE.reset(_token)
+
+        _has_norm = _model_contains_norm(model)
+        # The slices are wall-clock, so ``deterministic`` keeps the order without them.
+        _slices = _has_norm and _convex_norm_slices_enabled() and not _tuning().deterministic
+        if _slices:
+            # #2893: at a kink of a norm the NLP can iterate to the end of its budget. It
+            # gets a slice, then the tangent planes do, and only a model neither closed
+            # goes back to the NLP with all the time left. Both slices saturate (#1153).
+            _nlp_slice = _role2_saturate(
+                _CONVEX_NORM_NLP_SLICE * time_limit, _CONVEX_NORM_NLP_SLICE
+            )
+            result = _single_nlp(_nlp_slice)
+            if result.status != "optimal":
+                _tangent_slice = _role2_saturate(
+                    _CONVEX_NORM_TANGENT_SLICE * time_limit, _CONVEX_NORM_TANGENT_SLICE
+                )
+                _so_far = time.perf_counter() - t_start
+                by_tangents = _convex_tangent_resolve(
+                    model,
+                    result,
+                    min(time_limit, _so_far + _tangent_slice),
+                    t_start,
+                    gap_tolerance,
+                    abs_gap_tolerance,
+                )
+                if by_tangents is not None:
+                    return by_tangents
+                if _so_far >= 0.9 * _nlp_slice:  # the slice, not the NLP, ended it
+                    result = _single_nlp(time_limit)
+        else:
+            result = _single_nlp(time_limit)
         result.convex_fast_path = True
         if result.status == "optimal":
             return result
@@ -26621,6 +26720,12 @@ def solve_model(
         )
         if polished is not None:
             return polished
+        if _has_norm and not _slices:
+            by_tangents = _convex_tangent_resolve(
+                model, result, time_limit, t_start, gap_tolerance, abs_gap_tolerance
+            )
+            if by_tangents is not None:
+                return by_tangents
         # The convex NLP may fail to certify for two reasons handled here.
         from discopt._relax.factorable_reform import has_clearable_denominator
 
@@ -26642,13 +26747,6 @@ def solve_model(
                     "the model is left unchanged (#1565)"
                 )
             return True
-
-        if _model_contains_norm(model):
-            by_tangents = _convex_tangent_resolve(
-                model, result, time_limit, t_start, gap_tolerance, abs_gap_tolerance
-            )
-            if by_tangents is not None:
-                return by_tangents
 
         if _model_contains_nonsmooth_node(model):
             # (1) Non-smooth objective/constraints (abs/min/max): a smooth
@@ -34055,6 +34153,21 @@ def solve_model(
             if obj_val is not None and np.isfinite(obj_val):
                 gap_val = _gap_mod.reported_gap(obj_val, bound_val)
 
+    # #2893: still no bound. The nodes' interval bound of the objective costs one
+    # evaluation, but a node only gets it after its relaxation and its NLP, so a root
+    # that outruns the clock there leaves without it (MINLPLib oil: LP over the size cap,
+    # bound -3.09 or none by where the deadline fell). Over the same box as the fallback
+    # above, and of the same internally minimized objective.
+    if status != "infeasible" and not _bound_is_usable(bound_val):
+        _iv_max = model._objective.sense == ObjectiveSense.MAXIMIZE
+        _iv = _compute_interval_bound(model, _root_lb_snapshot, _root_ub_snapshot, _iv_max)
+        if _bound_is_usable(_iv):
+            bound_val = -_iv if _iv_max else _iv
+            _bound_from_taint_recovery = False
+            _bound_source = "root_relaxation"
+            if obj_val is not None and np.isfinite(obj_val):
+                gap_val = _gap_mod.reported_gap(obj_val, bound_val)
+
     # Re-earn certification on a feasible exit iff a *rigorous* global bound (here
     # the root-relaxation fallback, itself only returned when the objective is
     # validly linearized) meets the incumbent within tolerance — then the
@@ -35785,7 +35898,9 @@ def _certificate_box(
     return lo, hi
 
 
-def _fbbt_implied_box(model: Model, n: int) -> Optional[tuple[np.ndarray, np.ndarray]]:
+def _fbbt_implied_box(
+    model: Model, n: int, incumbent: Optional[float] = None
+) -> Optional[tuple[np.ndarray, np.ndarray]]:
     """The FBBT box of ``model`` for :func:`_certificate_box`, or ``None``.
 
     Reuses :func:`discopt.tightening.fbbt_box` (the outward-rounded Rust FBBT that
@@ -35795,7 +35910,8 @@ def _fbbt_implied_box(model: Model, n: int) -> Optional[tuple[np.ndarray, np.nda
     contradiction. ``None`` also when no Rust ``ModelRepr`` can be built for the
     model: the solve has already warned that FBBT is disabled, and the declared box
     alone is a valid (looser) box. Only that build is guarded; an error inside FBBT
-    itself propagates.
+    itself propagates. ``incumbent`` is :func:`discopt.tightening.fbbt_box`'s: the box
+    then holds only the feasible points at least that good.
     """
     from discopt._rust import model_to_repr
     from discopt.tightening import fbbt_box
@@ -35809,7 +35925,7 @@ def _fbbt_implied_box(model: Model, n: int) -> Optional[tuple[np.ndarray, np.nda
             exc,
         )
         return None
-    box = fbbt_box(model, repr_=repr_)
+    box = fbbt_box(model, repr_=repr_, incumbent=incumbent)
     if box.infeasible:
         return None
     if box.lb.size != n or box.ub.size != n:
@@ -37715,6 +37831,23 @@ def _convex_polish_resolve(
     return polished
 
 
+#: Parts of ``time_limit`` a convex model with a norm gives its first NLP and then the
+#: tangent-plane solve (#2893); what is left goes back to the NLP if neither closed it.
+_CONVEX_NORM_NLP_SLICE = 0.25
+_CONVEX_NORM_TANGENT_SLICE = 0.5
+
+
+def _convex_norm_slices_enabled() -> bool:
+    """``DISCOPT_CONVEX_NORM_SLICES`` (default ON, ``=0`` opts out; #2893): a convex model
+    with a norm gives the NLP and the tangent planes a slice each, and the tangent planes
+    work in the box of the points no worse than a known one. ``=0`` is the path before: the
+    NLP with the whole budget, then
+    :mod:`discopt.solvers.convex_cutting_plane_legacy` in the declared box.
+    ``deterministic=True`` keeps that order too (a slice is a wall-clock limit), with the
+    new tangent-plane solve. Measurement: performance-plan.md section 231, W5."""
+    return _env_flag("DISCOPT_CONVEX_NORM_SLICES", default=True)
+
+
 def _convex_tangent_resolve(
     model: Model,
     result: SolveResult,
@@ -37728,11 +37861,22 @@ def _convex_tangent_resolve(
     For a model with a norm (:func:`_model_contains_norm`), whose minimizer may sit
     where the norm has no gradient. ``None`` unless it closes the gap: see
     :mod:`discopt.solvers.convex_cutting_plane`.
+
+    With a feasible point in hand (the early primal seed, or the NLP's), the box is
+    the one of the points no worse than it (#2893). That closes most open columns of a
+    distance model such as ``emfl050_3_3``, and loses nothing: a point outside it is
+    worse than the incumbent, and the bound published is never above the incumbent.
+
+    ``DISCOPT_CONVEX_NORM_SLICES=0`` runs the solve as it was, without that box.
     """
+    from discopt._early_primal import current_seed
     from discopt.modeling.core import ObjectiveSense
-    from discopt.solvers.convex_cutting_plane import solve_convex_by_tangents
+    from discopt.solvers import convex_cutting_plane, convex_cutting_plane_legacy
     from discopt.warm_start import primal_point_from_result
 
+    objective_spec = model._objective
+    if objective_spec is None:
+        return None
     evaluator = _make_evaluator(model)
     n = int(evaluator.n_variables)
     refuse, region = _termwise_certificate_region(model, n)
@@ -37742,33 +37886,49 @@ def _convex_tangent_resolve(
     ub = np.concatenate([np.asarray(v.ub, dtype=np.float64).ravel() for v in model._variables])
     if lb.size != n:
         return None
-    implied = _fbbt_implied_box(model, n)
+    cl, cu = _infer_constraint_bounds(model, evaluator)
+    cl, cu = np.asarray(cl, dtype=np.float64), np.asarray(cu, dtype=np.float64)
+    starts = [np.zeros(n)]
+    if result.x is not None:
+        starts.insert(0, primal_point_from_result(model, result))
+    rewritten = _convex_norm_slices_enabled()
+    seed = current_seed() if rewritten else None
+    if (
+        seed is not None
+        and np.asarray(seed.x).size == n
+        and tuple(v.name for v in model._variables) == seed.names
+    ):
+        starts.insert(0, np.asarray(seed.x, dtype=np.float64))
+    # The point may miss a row by ``_FEAS_TOL``, so its value may be below the optimum.
+    # The solve therefore never returns a bound above it.
+    cutoff = None
+    if rewritten:
+        cutoff = convex_cutting_plane.feasible_value(evaluator, starts, lb, ub, cl, cu)
+    incumbent = cutoff
+    if cutoff is not None and objective_spec.sense == ObjectiveSense.MAXIMIZE:
+        incumbent = -cutoff
+    implied = _fbbt_implied_box(model, n, incumbent=incumbent)
     if implied is not None:
         lb, ub = np.maximum(lb, implied[0]), np.minimum(ub, implied[1])
         if np.any(lb > ub):
             return None
-    cl, cu = _infer_constraint_bounds(model, evaluator)
     abs_tol = _DEFAULT_ABS_GAP_TOL if abs_gap_tol is None else float(abs_gap_tol)
-    starts = [np.zeros(n)]
-    if result.x is not None:
-        starts.insert(0, primal_point_from_result(model, result))
-    out = solve_convex_by_tangents(
-        evaluator,
-        lb,
-        ub,
-        np.asarray(cl, dtype=np.float64),
-        np.asarray(cu, dtype=np.float64),
-        starts,
-        lambda obj, bound: _gap_values_converged(obj, bound, gap_tolerance, abs_tol),
-        t_start + time_limit,
-        in_region=(lambda _p: True) if region is None else region.contains,
-    )
+
+    def closed(obj: float, bound: float) -> bool:
+        return _gap_values_converged(obj, bound, gap_tolerance, abs_tol)
+
+    in_region = (lambda _p: True) if region is None else region.contains
+    args = (evaluator, lb, ub, cl, cu, starts, closed, t_start + time_limit, in_region)
+    out: Any
+    if rewritten:
+        out = convex_cutting_plane.solve_convex_by_tangents(
+            *args, cutoff=math.inf if cutoff is None else cutoff
+        )
+    else:
+        out = convex_cutting_plane_legacy.solve_convex_by_tangents(*args)
     if out is None:
         return None
     logger.info("Convex model with a norm solved by tangent planes: %d LPs", out.iterations)
-    objective_spec = model._objective
-    if objective_spec is None:
-        return None
     sign = -1.0 if objective_spec.sense == ObjectiveSense.MAXIMIZE else 1.0
     objective, bound = sign * out.objective, sign * out.bound
     return SolveResult(
@@ -44446,10 +44606,16 @@ def _solve_lp_matrix(
         sr.solver_stats = {**(sr.solver_stats or {}), **_lp_stats}
         return sr
     if result.status == SolveStatus.INFEASIBLE:
+        _inf_stats: dict[str, float] = {"lp/iters": float(result.iterations)}
+        if result.infeasible_provenance:
+            # #2900: how the verdict was proved, under the HiGHS route's key.
+            _how = result.infeasible_provenance.replace("-", "_")
+            _inf_stats["lp/infeasible_provenance_" + _how] = 1.0
         return SolveResult(
             status="infeasible",
             wall_time=wall_time,
             infeasibility_certificate=getattr(result, "infeasibility_certificate", None),
+            solver_stats=_inf_stats,
         )
     if result.status == SolveStatus.UNBOUNDED and result.ray_verified is False:
         # #1286: the engine's ray did not survive the exact check, so its verdict is
@@ -48932,6 +49098,17 @@ def _auto_engine_for_pure_route() -> str:
     return _engine_default()
 
 
+def _infeasible_provenance_note(stats: Optional[dict], seam: str) -> str:
+    """The route-string suffix naming how a Rust-route infeasible verdict was proved
+    (#2900), read back from its ``<seam>/infeasible_provenance_*`` stat; ``""`` when
+    there is none. The HiGHS route writes the same key."""
+    key = f"{seam}/infeasible_provenance_"
+    for k in stats or {}:
+        if k.startswith(key):
+            return f"; {key[:-1]}={k[len(key) :].replace('_', '-')}"
+    return ""
+
+
 def _label_rust_lp(res: SolveResult, prefix: str, suffix: str = "") -> SolveResult:
     """Name the Rust LP route on *res* when the solve left it unset: which engine
     certified (the Rust simplex, POUNCE after the simplex declined, or neither)."""
@@ -48944,7 +49121,10 @@ def _label_rust_lp(res: SolveResult, prefix: str, suffix: str = "") -> SolveResu
             if "lp/engine_pounce" in stats
             else "no engine certified"
         )
-        res.algorithm_route = f"{prefix}: discopt LP solve, {engine}{suffix}"
+        res.algorithm_route = (
+            f"{prefix}: discopt LP solve, {engine}{suffix}"
+            f"{_infeasible_provenance_note(res.solver_stats, 'lp')}"
+        )
     return res
 
 
@@ -49005,9 +49185,9 @@ def _resolve_lp_milp_backend(milp_backend: Optional[str]) -> str:
     """The engine for a pure LP / MILP: ``"highs"``, ``"rust"`` or ``"native"``.
 
     ``milp_backend=None`` defers to :func:`_lp_milp_backend` (the
-    ``DISCOPT_LP_MILP_BACKEND`` env var, else ``DISCOPT_LP_ENGINE``: under the default
-    ``auto``, ``"highs"`` where ``highspy`` is installed and ``"rust"`` otherwise), so a
-    solve that does not name a backend is unchanged.
+    ``DISCOPT_LP_MILP_BACKEND`` env var, else ``DISCOPT_LP_ENGINE``: ``"rust"`` under the
+    default ``auto``, or ``"highs"`` when the solve passes ``highs_options``), so a solve
+    that does not name a backend is unchanged.
     An explicit keyword wins over the env var:
 
     * ``"highs"`` -- the #1229 HiGHS route, with discopt-verified certificates.
@@ -49845,6 +50025,10 @@ def _solve_milp_highs(
     stats = dict(out.stats)
     bound = _flip(out.bound)
     root_bound = _flip(out.root_bound)
+    if root_bound is None and out.node_count <= 1:
+        # #2903: the root LP check was skipped for want of time, but HiGHS never
+        # branched, so its dual bound was proved at the root.
+        root_bound = bound
 
     if out.x is not None and out.status in ("optimal", "feasible"):
         assert out.objective is not None
@@ -50858,6 +51042,13 @@ def _solve_milp_simplex(
     # ``"interrupted"``, ``"hook_failed"``; ``None`` before any search or under a
     # stubbed driver. The status ``"node_limit"`` is returned for every budget alike.
     _last_stop: list[Optional[str]] = [None]
+    # #2897 / #2900: per search, why the driver withdrew its certificate and how it
+    # proved the model infeasible (``MilpDecert``, ``infeasible_provenance``).
+    _decerts: list[str] = []
+    _infeasible_by: list[Optional[str]] = [None]
+    # #2903: per search, the bound the driver proved before branching its root
+    # (minimize sense). Each is valid on its own, so the largest is.
+    _driver_roots: list[float] = []
     _solve_uncounted = solve_milp_csc_py
 
     def _solve_counted(*a: Any, **kw: Any) -> Any:
@@ -50871,6 +51062,13 @@ def _solve_milp_simplex(
             for k in _search_counts:
                 _search_counts[k] += int(st[k])
             _last_stop[0] = st.get("stop_reason")
+            # Diagnostics only, so ``get``: the browser wheel runs this Python over the
+            # last release's extension, which does not report them.
+            _infeasible_by[0] = st.get("infeasible_provenance")
+            if st.get("decertified") is not None:
+                _decerts.append(st["decertified"])
+            if st.get("root_bound") is not None:
+                _driver_roots.append(float(st["root_bound"]))
         return out
 
     solve_milp_csc_py = _solve_counted  # the same driver, counted
@@ -51070,6 +51268,11 @@ def _solve_milp_simplex(
         if "node_bound_hook" in _sel_kw:
             _d["lagrangian/node_bound_calls"] = float(_search_counts["bound_hook_calls"])
             _d["lagrangian/node_bound_raised"] = float(_search_counts["bound_hook_raised"])
+        # #2897: a search that finished but whose certificate was withdrawn says why.
+        for _why_not in _decerts:
+            _d["milp/certificate_withdrawn_" + _why_not] = 1.0
+        if status == "infeasible" and _infeasible_by[0] is not None:
+            _d["milp/infeasible_provenance_" + _infeasible_by[0]] = 1.0
         if _no_stall_tree:
             _d["milp/no_stall_tree"] = 1.0
         if _coef_entry_rewritten:
@@ -51077,6 +51280,14 @@ def _solve_milp_simplex(
         if _n_int_rows_rounded:
             _d["milp/int_row_bounds_rounded"] = float(_n_int_rows_rounded)
         return _d
+
+    def _driver_root_bound() -> Optional[float]:
+        """The driver's own root bound in the model's sense (#2903), never past the
+        bound being reported; ``None`` when no root LP bound was proved."""
+        if not _driver_roots or not np.isfinite(bound):
+            return None
+        rb = min(max(_driver_roots), float(bound))
+        return -rb if maximize else rb
 
     # Feasibility gate (shared by the return path below and the #698 re-entry
     # adoption test). The row/bound/integrality decomposition (``_A_ub_m`` ...) is
@@ -51352,8 +51563,9 @@ def _solve_milp_simplex(
     )
     if _withdrawn_uncertified:
         logger.info(
-            "Rust MILP engine finished feasible with no certificate (bound withdrawn or "
-            "unresolved, #2163); reporting it uncertified"
+            "Rust MILP engine finished feasible with no certificate (%s, #2163); "
+            "reporting it uncertified",
+            f"withdrawn: {', '.join(sorted(set(_decerts)))}" if _decerts else "bound unresolved",
         )
 
     if status in ("optimal", "feasible"):
@@ -51489,6 +51701,12 @@ def _solve_milp_simplex(
             root_bound_val = -_lp_obj if maximize else _lp_obj
             if obj_val is not None and np.isfinite(obj_val):
                 root_gap_val = abs(obj_val - root_bound_val) / max(1.0, abs(obj_val))
+        elif (_rb_drv := _driver_root_bound()) is not None:
+            # #2903: the probe had no time left (or did not finish), but the search
+            # proved a bound at its root; ``bound`` may even be that one.
+            root_bound_val = _rb_drv
+            root_time_val = None  # the clock above timed the probe, not the root
+            root_gap_val = abs(obj_val - _rb_drv) / max(1.0, abs(obj_val))
 
         # Relaxation duals at the incumbent. ``SolveResult`` promises named
         # constraint duals / reduced costs for a MILP (test_solver_duals.py,
@@ -51622,6 +51840,10 @@ def _solve_milp_simplex(
             # ``unknown``: ``time_limit`` sent the caller after a limit that never
             # bound, and no larger one changes the answer.
             _ns_term = _MILP_STOP_TERMINATION.get(_last_stop[0] or "")
+            if _bv_ns is None:
+                # #2903: tell "the budget ended before the root gave a bound" from "the
+                # search ran and has one".
+                _ns_stats["milp/no_root_bound"] = 1.0
             return SolveResult(
                 status=_ns_term if _ns_term in _MILP_STOP_STATUSES else "unknown",
                 termination=_ns_term,
@@ -51632,9 +51854,13 @@ def _solve_milp_simplex(
                         if _ns_term in _MILP_STOP_STATUSES
                         else f"stopped before the budget: {_ns_term}"
                     )
+                    + ("" if _bv_ns is not None else "; no root LP bound was proved")
                     + ", no Python MILP tree)"
                 ),
                 bound=_bv_ns,
+                bound_valid=_bv_ns is not None,
+                bound_source="bnb_tree" if _bv_ns is not None else None,
+                root_bound=_driver_root_bound(),
                 wall_time=time.perf_counter() - t_start,
                 node_count=int(nodes),
                 gap_certified=False,

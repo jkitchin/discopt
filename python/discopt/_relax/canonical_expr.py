@@ -241,6 +241,9 @@ class _Canonicalizer:
         # Bare bilinear products ``x_i * x_j`` the model has without distribution,
         # as ``frozenset({key_i, key_j})``; filled by :func:`canonicalize`.
         self._existing_pairs: frozenset = frozenset()
+        # Set on :func:`canonicalize`'s first walk: the pair sets of the products
+        # distribution could rewrite there, so a model with none is walked once.
+        self._distribute_candidates: Optional[list[list[frozenset]]] = None
 
     # -- interning ---------------------------------------------------------- #
     def _mk(self, kind: str, key: tuple, children: tuple[CNode, ...], payload: Any) -> CNode:
@@ -524,16 +527,14 @@ class _Canonicalizer:
             return [(float(c), ch) for c, ch in zip(coeffs, node.children)], float(const)
         return None
 
-    def _distribute_affine_pair(self, left: CNode, right: CNode) -> Optional[CNode]:
-        """``(c + a'x) * (d + b'y)`` as ``cd + c b'y + d a'x + sum a_i b_j x_i y_j``.
-
-        ``None`` (keep the product) unless both factors are affine in bare
-        variables, their supports are disjoint, at least one has more than one
-        part, the pair count is within the cap, and at least one pair is already
-        a product elsewhere in the model. Value-identical either way;
-        why the distributed form never relaxes looser is in
-        ``SolverTuning.distribute_affine_products`` (#1944).
-        """
+    def _distributable_parts(
+        self, left: CNode, right: CNode
+    ) -> Optional[
+        tuple[list[tuple[float, CNode]], float, list[tuple[float, CNode]], float, list[frozenset]]
+    ]:
+        """``(a'x, c, b'y, d, pairs)`` when ``(c + a'x) * (d + b'y)`` may be distributed:
+        both factors affine in bare variables, disjoint supports, at least one with more
+        than one part, and the pair count within the cap. ``None`` otherwise."""
         fa = self._affine_in_vars(left)
         fb = self._affine_in_vars(right)
         if fa is None or fb is None:
@@ -545,13 +546,25 @@ class _Canonicalizer:
             return None
         if len(ta) * len(tb) > self._distribute_max:
             return None
+        return ta, ca, tb, cb, [frozenset((xi.key, yj.key)) for _, xi in ta for _, yj in tb]
+
+    def _distribute_affine_pair(self, left: CNode, right: CNode) -> Optional[CNode]:
+        """``(c + a'x) * (d + b'y)`` as ``cd + c b'y + d a'x + sum a_i b_j x_i y_j``.
+
+        ``None`` (keep the product) unless :meth:`_distributable_parts` admits it and
+        at least one pair is already a product elsewhere in the model.
+        Value-identical either way; why the distributed form is not looser at equal
+        form intervals is in ``SolverTuning.distribute_affine_products`` (#1944).
+        """
+        parts = self._distributable_parts(left, right)
+        if parts is None:
+            return None
+        ta, ca, tb, cb, pairs = parts
         # Distribute only when at least one pair is a product the model already
         # has. The gain is column sharing; without it the pairs are new columns.
         # Measured on tanksize (#1944): 38 new pairs, none shared; the root moved
         # 0.8382 -> 0.8419 and the kernel tree doubled (19,039 -> 37,709 nodes).
-        if not any(
-            frozenset((xi.key, yj.key)) in self._existing_pairs for _, xi in ta for _, yj in tb
-        ):
+        if self._existing_pairs.isdisjoint(pairs):
             return None
         terms: list[tuple[float, CNode]] = []
         for ai, xi in ta:
@@ -787,7 +800,11 @@ class _Canonicalizer:
             if isinstance(right, Constant) and right.value.ndim == 0:
                 return self._sum([(float(right.value), self.canon(left))], 0.0)
             cl, cr = self.canon(left), self.canon(right)
-            if self._distribute_max:
+            if self._distribute_candidates is not None:
+                parts = self._distributable_parts(cl, cr)
+                if parts is not None:
+                    self._distribute_candidates.append(parts[4])
+            elif self._distribute_max:
                 dist = self._distribute_affine_pair(cl, cr)
                 if dist is not None:
                     return dist
@@ -1077,19 +1094,24 @@ def canonicalize(model: Model, abort_deadline: Optional[float] = None) -> Canoni
     canon = _Canonicalizer(model, abort_deadline=abort_deadline)
     if canon._distribute_max:
         # #1944: distribution pays only where a pair lands on a product the model
-        # already has, so first find those products with distribution off.
-        pre = _Canonicalizer(model, abort_deadline=abort_deadline)
-        pre._distribute_max = 0
-        _walk_model(pre, model)
-        canon._existing_pairs = frozenset(
+        # already has, so the first walk leaves every product whole and records what
+        # could be distributed. Only a model with such a pair is walked again (#2896).
+        canon._distribute_candidates = []
+    walked = _walk_model(canon, model)
+    if canon._distribute_candidates:
+        existing = frozenset(
             frozenset((node.children[0].key, node.children[1].key))
-            for node in pre._intern.values()
+            for node in canon._intern.values()
             if node.kind == "prod"
             and len(node.children) == 2
             and node.payload[0] == (1.0, 1.0)
             and all(ch.kind == "var" for ch in node.children)
         )
-    obj_node, con_nodes, con_index, con_exprs = _walk_model(canon, model)
+        if any(not existing.isdisjoint(pairs) for pairs in canon._distribute_candidates):
+            canon = _Canonicalizer(model, abort_deadline=abort_deadline)
+            canon._existing_pairs = existing
+            walked = _walk_model(canon, model)
+    obj_node, con_nodes, con_index, con_exprs = walked
 
     return CanonicalDAG(
         model=model,

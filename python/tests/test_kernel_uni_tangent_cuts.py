@@ -9,6 +9,7 @@ optimum is unchanged, and the cuts do the work they exist for (fewer nodes).
 from __future__ import annotations
 
 import discopt.modeling as dm
+import numpy as np
 import pytest
 from discopt import Model
 from discopt.solver import _kernel_uni_tangent_cut_rounds
@@ -41,7 +42,7 @@ def _solve(monkeypatch, flag: str):
 
 def test_flag_default_on(monkeypatch):
     monkeypatch.delenv("DISCOPT_KERNEL_UNI_TANGENT_CUTS", raising=False)
-    assert _kernel_uni_tangent_cut_rounds() == (30, 3)
+    assert _kernel_uni_tangent_cut_rounds() == (300, 3)
     monkeypatch.setenv("DISCOPT_KERNEL_UNI_TANGENT_CUTS", "0")
     assert _kernel_uni_tangent_cut_rounds() is None
 
@@ -58,3 +59,28 @@ def test_tangent_cuts_keep_the_optimum_and_cut_nodes(monkeypatch):
     for r in (off, on):
         assert r.bound <= r.objective + 1e-6 * (1 + abs(r.objective))
     assert on.solver_stats["tree/nodes"] < off.solver_stats["tree/nodes"]
+
+
+def test_root_tangents_run_past_30_rounds_while_they_pay(monkeypatch):
+    """#2893 (MINLPLib gilbert): a separable convex objective over many atoms needs more
+    than the old flat cap of 30 root rounds; the kernel goes on while the bound rises.
+    At a cap of 30 this root stops at 347.30 of 347.64, uncertified."""
+    monkeypatch.delenv("DISCOPT_KERNEL_UNI_CUT_ROUNDS_ROOT", raising=False)
+    n = 300
+    r = np.random.default_rng(0)
+    c = r.uniform(-2, 2, n)
+    row = r.uniform(0, 1, n)
+    m = Model("sphere")
+    x = m.continuous("x", shape=(n,), lb=-5, ub=5)
+    m.minimize(
+        dm.sum([float(abs(c[i]) + 0.2) * dm.exp(x[i]) + float(c[i]) * x[i] for i in range(n)])
+    )
+    m.subject_to(dm.sum([x[i] ** 2 for i in range(n)]) == float(n))
+    m.subject_to(dm.sum([float(row[i]) * x[i] for i in range(n)]) >= 0.3 * n)
+    res = m.solve(time_limit=60, max_nodes=1)
+    assert "native-spatial" in str(res.algorithm_route), res.algorithm_route
+    # It goes past 30 and stops on its own, well short of the 300 cap.
+    assert 30 < res.solver_stats["tree/uni_cut_rounds"] < 200
+    assert res.gap_certified
+    assert res.bound <= res.objective + 1e-6 * (1 + abs(res.objective))
+    assert res.bound >= 347.6

@@ -4959,6 +4959,8 @@ def _time_limit_before_search(model: "Model", t_solve0: float, phase: str) -> "S
         node_count=0,
         python_time=wall,
         bound_valid=False,
+        algorithm_route=f"none: no engine ran; time_limit spent in {phase}",
+        termination="time_limit",
     )
 
 
@@ -5525,6 +5527,9 @@ def _withdraw_refused_incumbent(result, time_limit, max_nodes) -> None:
     proved_empty = bool(stats.get("spatial/root_proved_empty"))
     if proved_empty:
         result.status = "infeasible"
+        # #1856: no dual bound on an infeasible model. ``__post_init__`` clears it only
+        # for a result built with this status.
+        result._set_bound(None, valid=False)
     else:
         result.status = _status_without_incumbent(
             result.wall_time,
@@ -5633,8 +5638,8 @@ class SolveResult:
         Number of MIP/MILP solves performed by the algorithm, when tracked.
     rust_time : float
         Time spent in native code — the discopt core (B&B tree, simplex, presolve),
-        POUNCE **and** HiGHS. The name predates HiGHS becoming a default engine; it
-        means native. Together with ``python_time`` this partitions ``wall_time``.
+        POUNCE **and** HiGHS. The name predates HiGHS joining the native
+        engines; it means native. Together with ``python_time`` this partitions ``wall_time``.
     python_time : float
         Time spent in interpreted Python, including time inside the JAX library.
         Together with ``rust_time`` this partitions ``wall_time``.
@@ -5869,6 +5874,8 @@ class SolveResult:
         the router declined and the default path ran. When presolve proves the
         model infeasible before any search, it is ``"presolve: infeasibility
         proved by <pass>"`` and ``termination == "presolve"`` (#1618 C-17).
+        When ``time_limit`` ends before any engine ran, it is ``"none: no engine
+        ran; time_limit spent before <phase>"`` (#2903).
     """
 
     status: str
@@ -7619,6 +7626,8 @@ def _adopt_verified_incumbent(
         return False
     result.objective = float(obj)
     result.x = dict(x)
+    # Read by ``Model.solve``'s ``_certify_adopted_point`` (#2896 W6).
+    result._point_adopted = True
     if result.bound is not None and result.bound_valid:
         result.gap = _ci_gap_fn(
             float(obj),
@@ -11720,8 +11729,9 @@ class Model:
             and ``time_to_first_feasible``. ``"on"`` currently equals ``"auto"`` for
             every key (it does not make a heuristic run more often). The two
             MILP-engine keys act on the engine that solves a pure MILP: the Rust MILP
-            driver honours both; on the HiGHS route (the default,
-            ``DISCOPT_LP_ENGINE=auto``) ``milp_feasibility_jump`` is passed as HiGHS's
+            driver (the default) honours both; on the HiGHS route
+            (``milp_backend="highs"`` or ``DISCOPT_LP_ENGINE=highs``)
+            ``milp_feasibility_jump`` is passed as HiGHS's
             ``mip_heuristic_run_feasibility_jump`` and ``milp_trivial=False`` raises
             ``ValueError`` (HiGHS has no such option). A MILP-engine switch that no
             engine read (e.g. on an MINLP) is listed under
@@ -11960,12 +11970,15 @@ class Model:
             except _recentre.RecentreUnsupported as exc:
                 import logging as _logging
 
-                # WARNING, not INFO: the user set the flag and it did nothing. The
+                # A WARNING when the user set the flag and it did nothing; INFO when it
+                # is only at its default, which asked nothing of the user (#2899). The
                 # model is solved unrecentred -- as a nested solve, so the pass
                 # does not retry -- and the reason is stamped on the result.
-                _logging.getLogger(__name__).warning(
-                    "%s is set but recentring was skipped (%s); solving %r unrecentred",
-                    _recentre.FLAG,
+                _asked = _recentre.recentre_requested()
+                _logging.getLogger(__name__).log(
+                    _logging.WARNING if _asked else _logging.INFO,
+                    "%s recentring was skipped (%s); solving %r unrecentred",
+                    f"{_recentre.FLAG} is set but" if _asked else "default-on",
                     exc,
                     self.name,
                 )
@@ -12467,6 +12480,70 @@ class Model:
             res.gap_certified = True
             res.solver_stats = dict(res.solver_stats or {})
             res.solver_stats["certificate/constant_objective"] = 1.0
+
+        def _certify_adopted_point(
+            res: "SolveResult", evaluator=None, declared=None, logic=None
+        ) -> None:
+            """Certify a result whose gap an ADOPTED point closed (#2896 W6).
+
+            ``_adopt_verified_incumbent`` moves the objective after the route's last
+            certification test, and nothing asked again whether the pair closes. On
+            MINLPLib tricp (optimum 0) the tree stopped at its time limit with bound
+            0 and incumbent 767.7, the heuristics-first point with objective 0 was
+            adopted, and the solve reported ``feasible`` with objective == bound.
+
+            Two facts make the certificate, neither tied to the route's incumbent: a
+            proved global dual bound (``bound_valid``) and a feasible point within the
+            gap tolerances of it. The test is the one that stops the search
+            (``_recertify_gap_closed``), at the tolerances the route was judged at.
+
+            Fail-closed: only after an adoption, never on a crossed pair, never when
+            the route's exit gate refused its incumbent (its bound was pruned against
+            that point), and only if the point passes the #1561 backstop's check.
+            Every guard after this one can still withdraw the certificate.
+            """
+            if not getattr(res, "_point_adopted", False) or not res.x:
+                return
+            if res.gap_certified or res.status not in (
+                "feasible",
+                "time_limit",
+                "node_limit",
+                "iteration_limit",
+            ):
+                return
+            if res.objective is None or res.bound is None or not res.bound_valid:
+                return
+            if any((res.solver_stats or {}).get(k) for k in _ROUTE_REFUSAL_STATS):
+                return
+            from discopt.solver import (
+                _bound_crosses_objective,
+                _gap_criterion,
+                _recertify_gap_closed,
+                _resolve_abs_gap_tolerance,
+            )
+
+            _judged = getattr(res, "_judged_gap_tolerances", None)
+            if _judged is not None:
+                gtol, atol = float(_judged[0]), float(_judged[1])
+            else:
+                gtol = float(gap_tolerance)
+                atol = float(_resolve_abs_gap_tolerance(abs_gap_tolerance))
+            obj, bnd = float(res.objective), float(res.bound)
+            is_max = objective_sense_sign(self) < 0
+            if _bound_crosses_objective(bnd, obj, is_max) or not _recertify_gap_closed(
+                obj, bnd, is_max, gtol, atol
+            ):
+                return
+            _ok, _reason = _judge_declared_point(res, evaluator, declared, logic)
+            if not _ok:
+                return
+            res.status = "optimal"
+            res.gap_certified = True
+            res.solver_stats = dict(res.solver_stats or {})
+            res.solver_stats["certificate/adopted_point"] = 1.0
+            res.solver_stats["gap_criterion"] = _gap_criterion(
+                max(obj, bnd), min(obj, bnd), gtol, atol
+            )
 
         def _repair_published_incumbent(
             res: "SolveResult", evaluator=None, declared=None, logic=None
@@ -13958,9 +14035,10 @@ class Model:
         # once by #779's ``_incumbent_is_feasible`` (the full row-map verifier) at the
         # publication site in ``_convex_kernel``, and again by the #772 false-primal
         # screen below, which runs on whatever ``result.x`` holds by then and so
-        # covers the adopted point with no change of its own. A point is never a
-        # certificate either way: ``gap_certified`` is never set here, and the status
-        # is never upgraded -- a recovered incumbent turns "time limit, nothing found"
+        # covers the adopted point with no change of its own. A point alone is
+        # never a certificate: ``gap_certified`` is not set here, and the status is not
+        # upgraded (only ``_certify_adopted_point`` does that, against a proved bound
+        # the point meets, #2896) -- a recovered incumbent turns "time limit, nothing found"
         # into "time limit, here is a feasible point", which is exactly what it is.
         _declared_snap = (
             None
@@ -14143,8 +14221,9 @@ class Model:
         # Both go through #1440's ``_adopt_verified_incumbent``, as #2471's seed does:
         # a point is installed only when it improves on the route's incumbent, and is
         # refused, at ERROR, when it contradicts the result (an infeasibility claim, a
-        # certified optimum it improves on, a proved bound it crosses). The status is
-        # never changed and ``gap_certified`` never set.
+        # certified optimum it improves on, a proved bound it crosses). Neither the
+        # status nor ``gap_certified`` is upgraded here: ``_certify_adopted_point``
+        # below asks whether the adopted point closed the gap.
         if isinstance(result, SolveResult) and result.status != "error":
             from discopt.solver import _unpack_solution as _unpack_pre
 
@@ -14297,8 +14376,12 @@ class Model:
                 _certify_constant_objective(
                     result, _verify_snap[0], _verify_snap_vars, _verify_snap_logic
                 )
+                _certify_adopted_point(
+                    result, _verify_snap[0], _verify_snap_vars, _verify_snap_logic
+                )
             else:
                 _certify_constant_objective(result)
+                _certify_adopted_point(result)
             if _verify_snap is not None and _verify_snap_vars is not None:
                 _withhold_unverified_certificate(
                     result, _verify_snap[0], _verify_snap_vars, _verify_snap_logic
@@ -14508,9 +14591,11 @@ class Model:
                     "No valid dual bound was produced for model %r: the solve stopped "
                     "on its %s before producing one. The model is linear, so the "
                     "limit is the cause; a larger limit gives the solve time to "
-                    "finish. The result cannot be certified globally optimal.",
+                    "finish. The result cannot be certified globally optimal. "
+                    "Route: %s.",
                     self.name,
                     result.status.replace("_", " "),
+                    result.algorithm_route,
                 )
             else:
                 _logging.getLogger("discopt.solver").warning(

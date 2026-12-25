@@ -66,7 +66,9 @@ def test_654_early_exit_reports_root_bound(monkeypatch, sense):
     r = _model(sense).solve(time_limit=4.0)
 
     assert len(fired) == 1, "the budget-spending hook never ran"
-    assert r.status == "time_limit"
+    # #2896: the maximum's root bound equals the verified early point's objective, so the
+    # adopted point is certified; the minimum's does not.
+    assert r.status == ("optimal" if sense == "max" else "time_limit")
     assert r.node_count == 0, "the search ran: the #654 short-circuit was not taken"
     _assert_root_bound_is_the_bound(r)
     # The short-circuit itself has no incumbent; ``Model.solve`` may then adopt the

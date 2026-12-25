@@ -125,7 +125,7 @@ def _share_products() -> bool:
     Exact: every copy equals the same product at every integral point, so merging them
     removes no feasible point; it only ties the LP. The multilinear path always shared.
     The bilinear one did not, to keep its blowup guard's count unchanged (#707); that
-    guard now counts occurrences. Panel: ``performance-plan.md`` section 228."""
+    guard now counts occurrences. Panel: ``performance-plan.md`` section 232."""
     return _env_flag("DISCOPT_INTEGER_PRODUCT_SHARED", default=True)
 
 
