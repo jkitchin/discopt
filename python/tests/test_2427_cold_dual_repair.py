@@ -20,6 +20,7 @@ import discopt.solvers.milp_simplex as MS
 import numpy as np
 import pytest
 import scipy.sparse as sp
+from conftest import rerun_with_env
 
 _HDA = Path(__file__).parent / "data" / "minlplib_nl" / "hda.nl"
 #: hda's root McCormick bound before #2427 (the flag OFF), measured on the
@@ -130,7 +131,7 @@ def test_repair_never_exceeds_the_lp_optimum_on_random_lps():
         pytest.param("0", _HDA_ROOT_TODAY, id="undistributed"),
     ],
 )
-def test_hda_root_is_fast_and_no_looser_by_default(monkeypatch, distribute, reference):
+def test_hda_root_is_fast_and_no_looser_by_default(monkeypatch, request, distribute, reference):
     """Fails before the change: hda's root ran the cold primal's 51k+ phase-1 pivots
     (25.8 s) and certified -7062.8463598416."""
     from discopt._relax.mccormick_lp import MccormickLPRelaxer
@@ -141,6 +142,10 @@ def test_hda_root_is_fast_and_no_looser_by_default(monkeypatch, distribute, refe
     if distribute is None:
         monkeypatch.delenv("DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS", raising=False)
     else:
+        # #2894's pivot refusal reaches the same LP optimum at another dual vertex, whose
+        # safe bound is 7e-7 below this reference (``test_row_filter_loose_bound.py``).
+        if rerun_with_env(request, {"DISCOPT_LP_PRIMAL_PIVOT_REFUSAL": "0"}):
+            return
         monkeypatch.setenv("DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS", distribute)
     m = from_nl(str(_HDA))
     lb = np.concatenate([np.asarray(v.lb, dtype=np.float64).ravel() for v in m._variables])

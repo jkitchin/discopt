@@ -30368,6 +30368,9 @@ columns looked at again after every pivot. As shipped: 50 vs 48, 0 violations in
 alone, on vs off, in-repo corpus of 74 at 10 s: certified 56 = 56, 0 violations in 222 checks, time ratio 0.98 (geometric mean).
 All 34 instances at 60 s: 12 certified.
 
+One cost: on hda with `DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS=0` (not the default) the root LPs end at the same optimum but another
+dual vertex, and the safe bound is -7062.8513 instead of -7062.8464. The default configuration's bound is unchanged.
+
 Rejected:
 - *The #2236 dual clean-up behind this primal too.* It rescues 4 of 16 without the rule and 1 of 2 with it, and each miss costs
   another dual run to the pivot limit.
