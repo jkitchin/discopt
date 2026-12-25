@@ -30336,6 +30336,42 @@ matters on carton7 (over 38x), sfacloc2_3_90 (2.6x) and waste's bound, but not o
 its linear rows, products and cutoff to a fixpoint at every node (`spatial_propagate.rs`), so the open question for
 carton7 is what SCIP deduces there that the kernel does not, not whether to add propagation.
 
+**Points that need no local solve (fixed, same flag `DISCOPT_NATIVE_HOOK_NEAR`; 2026-12-25).** On `crudeoil_lee2_05` all 7
+nearly feasible points of a 70 s solve verify on the source once their integers are rounded, 5 of them at the optimum,
+in 0.01 s each. The hook sent each to a 1 s local re-solve, which needs 3 to 15 s there and returned nothing. It now offers
+the rounded point first. At 60 s, 2 runs per arm: `lee2_05` optimal in 47 s (before: open twice), `lee4_05` in
+37 to 38 s (before: 60 s).
+
+**A tiny pivot that lost the basis (fixed, `DISCOPT_LP_PRIMAL_PIVOT_REFUSAL`; 2026-12-25).** `crudeoil_lee2_07` did 8 nodes in
+60 s. One node LP (4140 x 5091) took 36.5 s and ended `Numerical`; HiGHS takes 0.06 to 0.2 s. The cost-perturbed dual
+converges in about 1,200 pivots, and the primal that then restores the true costs starts feasible and ends up to 3,000
+outside the box. Traced pivot by pivot, each loss follows one pivot that is negligible in its own column (5e-7 against 1,
+2e-6 against 3.5e4): the Harris test takes the largest pivot *among the blocking rows*, and here that was all there was.
+The next column has entries of 1e9 to 1e12. The bounds audit refuses the point, and the dual clean-up and the unperturbed
+dual then run to their pivot limits.
+
+The primal now sets such a column aside (pivot under 1e-6 of the column's largest entry) until the next pivot, as HiGHS does with
+a bad basis change. When only such columns are left it refactorizes, and stops as optimal if they cannot together
+move the objective by more than the #1595 floor; otherwise the pivot is taken as before. On 35 captured node LPs:
+
+| | without an answer | total time |
+|---|---|---|
+| off | 20 | 40.5 s |
+| on | 2 | 6.3 s |
+
+The 33 solved ones agree with HiGHS to 5e-7. The #2163 ReLU LP, which ended `Numerical` on its scaled data, is solved too.
+At 60 s: `crudeoil_lee4_06` certified in 2 runs of 2 (off: 0 of 2), `lee2_07` 27 nodes against 8, still open.
+
+*Panels.* The pair of changes against the build before them, 104 models at 20 s: 0 violations in 234 checks, certified 49 vs
+50; the one difference finished at 19.9 s and is identical in both builds at 40 s (4,997 nodes, 3 runs each). The LP rule
+alone, on vs off, in-repo corpus of 74 at 10 s: certified 56 = 56, 0 violations in 222 checks, time ratio 1.02 (geometric mean).
+
+Rejected:
+- *The #2236 dual clean-up behind this primal too.* It rescues 4 of 16 without the rule and 1 of 2 with it, and each miss costs
+  another dual run to the pivot limit.
+- *A wider Harris tolerance for the last refused columns.* 5 to 8 of 35 unanswered instead of 2.
+- *Refusing outright when only refused columns are left.* 17 to 20 of 35 unanswered.
+
 ## 233. The convex kernel rebuilt every node from nothing (#2894, 2026-12-24)
 
 **Finding.** On `p_ball_10b_5p_2d_h` (180 columns) the convex kernel (`bnb/convex_kernel.rs`) did 75 nodes in 60 s and found no

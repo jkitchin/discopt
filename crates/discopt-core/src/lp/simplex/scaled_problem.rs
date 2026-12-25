@@ -974,94 +974,125 @@ mod tests {
     /// coordinates, where the driver verifies it).
     #[test]
     fn scaled_numerical_is_recovered_by_the_unscaled_retry_2163() {
-        let opts = SimplexOptions::default();
-        for (json, want_optimal) in [
-            (
-                include_str!("testdata/relu_bigm_scaled_numerical_optimal_lp.json"),
-                true,
-            ),
-            (
-                include_str!("testdata/relu_bigm_scaled_numerical_infeasible_lp.json"),
-                false,
-            ),
-        ] {
-            let (lp, basis) = fixture_from(json);
-            let p = ScaledProblem::new(lp.sp.clone(), lp.m, lp.n, &lp.c, &lp.b);
-            assert!(p.scaling().is_some(), "fixture must be equilibrated");
-            let (sl, su) = p.solve_bounds(&lp.l, &lp.u);
+        // #2894: with the primal's pivot refusal on the scaled solve no longer fails
+        // (next test), so the retry is exercised under the old rule.
+        super::super::primal::with_pivot_refusal(false, || {
+            let opts = SimplexOptions::default();
+            for (json, want_optimal) in [
+                (
+                    include_str!("testdata/relu_bigm_scaled_numerical_optimal_lp.json"),
+                    true,
+                ),
+                (
+                    include_str!("testdata/relu_bigm_scaled_numerical_infeasible_lp.json"),
+                    false,
+                ),
+            ] {
+                let (lp, basis) = fixture_from(json);
+                let p = ScaledProblem::new(lp.sp.clone(), lp.m, lp.n, &lp.c, &lp.b);
+                assert!(p.scaling().is_some(), "fixture must be equilibrated");
+                let (sl, su) = p.solve_bounds(&lp.l, &lp.u);
 
-            // Precondition: the scaled solves fail, warm and cold.
-            let view = p.view(p.solve_c(), &sl, &su);
-            let warm_scaled =
-                solve_lp_warm_scaled_csc(&view, p.solve_b(), &basis, &opts, p.solve_matrix());
-            let cold_scaled = solve_lp_cols(
-                p.solve_matrix().clone(),
-                lp.m,
-                lp.n,
-                p.solve_c(),
-                &sl,
-                &su,
-                p.solve_b(),
-                &opts,
-            );
-            // Precondition on the optimal fixture: the scaled solves fail, warm and
-            // cold. On the infeasible one they did too until primal pricing stopped
-            // pricing fixed columns (`DISCOPT_LP_PRIMAL_SKIP_FIXED`); now they may
-            // decide it, and a decision must be `Infeasible` with a verified ray.
-            for (label, s) in [("warm", &warm_scaled), ("cold", &cold_scaled)] {
-                if want_optimal || s.status == LpStatus::Numerical {
-                    assert_eq!(s.status, LpStatus::Numerical, "precondition ({label})");
-                } else {
-                    assert_eq!(s.status, LpStatus::Infeasible, "scaled {label}");
-                    assert!(
-                        super::super::primal::farkas_ray_certifies_cols(
-                            None,
-                            &s.dual,
-                            p.solve_matrix(),
-                            lp.n,
-                            lp.m,
-                            p.solve_b(),
-                            &sl,
-                            &su,
-                        ),
-                        "scaled {label}: the ray must verify"
-                    );
+                // Precondition: the scaled solves fail, warm and cold.
+                let view = p.view(p.solve_c(), &sl, &su);
+                let warm_scaled =
+                    solve_lp_warm_scaled_csc(&view, p.solve_b(), &basis, &opts, p.solve_matrix());
+                let cold_scaled = solve_lp_cols(
+                    p.solve_matrix().clone(),
+                    lp.m,
+                    lp.n,
+                    p.solve_c(),
+                    &sl,
+                    &su,
+                    p.solve_b(),
+                    &opts,
+                );
+                // Precondition on the optimal fixture: the scaled solves fail, warm and
+                // cold. On the infeasible one they did too until primal pricing stopped
+                // pricing fixed columns (`DISCOPT_LP_PRIMAL_SKIP_FIXED`); now they may
+                // decide it, and a decision must be `Infeasible` with a verified ray.
+                for (label, s) in [("warm", &warm_scaled), ("cold", &cold_scaled)] {
+                    if want_optimal || s.status == LpStatus::Numerical {
+                        assert_eq!(s.status, LpStatus::Numerical, "precondition ({label})");
+                    } else {
+                        assert_eq!(s.status, LpStatus::Infeasible, "scaled {label}");
+                        assert!(
+                            super::super::primal::farkas_ray_certifies_cols(
+                                None,
+                                &s.dual,
+                                p.solve_matrix(),
+                                lp.n,
+                                lp.m,
+                                p.solve_b(),
+                                &sl,
+                                &su,
+                            ),
+                            "scaled {label}: the ray must verify"
+                        );
+                    }
+                }
+
+                let warm = p.solve_warm(&lp.l, &lp.u, &basis, &opts);
+                let cold = p.solve_cold(&lp.l, &lp.u, &opts);
+                for (label, sol) in [("warm", warm), ("cold", cold)] {
+                    if want_optimal {
+                        assert_eq!(sol.status, LpStatus::Optimal, "{label}");
+                        let hi = -6.806923340932464f64;
+                        assert!(
+                            (sol.obj - hi).abs() <= 1e-7 * (1.0 + hi.abs()),
+                            "{label}: obj {} vs HiGHS {hi}",
+                            sol.obj
+                        );
+                        let mut x = sol.x.clone();
+                        p.scaling().unwrap().unscale_x(&mut x);
+                        let viol = original_violation(&lp, &x);
+                        assert!(viol <= 1e-6, "{label}: original violation {viol:e}");
+                    } else {
+                        assert_eq!(sol.status, LpStatus::Infeasible, "{label}");
+                        assert!(
+                            super::super::primal::farkas_ray_certifies_cols(
+                                None,
+                                &sol.dual,
+                                p.solve_matrix(),
+                                lp.n,
+                                lp.m,
+                                p.solve_b(),
+                                &sl,
+                                &su,
+                            ),
+                            "{label}: the ray must verify in solve coordinates"
+                        );
+                    }
                 }
             }
+        });
+    }
 
-            let warm = p.solve_warm(&lp.l, &lp.u, &basis, &opts);
-            let cold = p.solve_cold(&lp.l, &lp.u, &opts);
-            for (label, sol) in [("warm", warm), ("cold", cold)] {
-                if want_optimal {
-                    assert_eq!(sol.status, LpStatus::Optimal, "{label}");
-                    let hi = -6.806923340932464f64;
-                    assert!(
-                        (sol.obj - hi).abs() <= 1e-7 * (1.0 + hi.abs()),
-                        "{label}: obj {} vs HiGHS {hi}",
-                        sol.obj
-                    );
-                    let mut x = sol.x.clone();
-                    p.scaling().unwrap().unscale_x(&mut x);
-                    let viol = original_violation(&lp, &x);
-                    assert!(viol <= 1e-6, "{label}: original violation {viol:e}");
-                } else {
-                    assert_eq!(sol.status, LpStatus::Infeasible, "{label}");
-                    assert!(
-                        super::super::primal::farkas_ray_certifies_cols(
-                            None,
-                            &sol.dual,
-                            p.solve_matrix(),
-                            lp.n,
-                            lp.m,
-                            p.solve_b(),
-                            &sl,
-                            &su,
-                        ),
-                        "{label}: the ray must verify in solve coordinates"
-                    );
-                }
-            }
-        }
+    /// #2894: the optimal #2163 fixture ends `Numerical` on the scaled data under the
+    /// old ratio-test rule. Refusing a pivot negligible against its own column solves
+    /// it there, warm, at the HiGHS optimum.
+    #[test]
+    fn refusing_negligible_pivots_solves_the_scaled_2163_lp() {
+        let (lp, basis) = fixture_from(include_str!(
+            "testdata/relu_bigm_scaled_numerical_optimal_lp.json"
+        ));
+        let p = ScaledProblem::new(lp.sp.clone(), lp.m, lp.n, &lp.c, &lp.b);
+        let (sl, su) = p.solve_bounds(&lp.l, &lp.u);
+        let solve = |on| {
+            super::super::primal::with_pivot_refusal(on, || {
+                solve_lp_warm_scaled_csc(
+                    &p.view(p.solve_c(), &sl, &su),
+                    p.solve_b(),
+                    &basis,
+                    &SimplexOptions::default(),
+                    p.solve_matrix(),
+                )
+            })
+        };
+        assert_eq!(solve(false).status, LpStatus::Numerical);
+        let s = solve(true);
+        assert_eq!(s.status, LpStatus::Optimal);
+        assert!((s.obj + 6.806923340932464).abs() <= 1e-6, "obj {}", s.obj);
     }
 
     /// #2163 regression, cut-augmented class: two node LPs captured from the Rust

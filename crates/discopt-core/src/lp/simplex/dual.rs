@@ -8808,7 +8808,14 @@ mod tests {
         // refusal the dual clean-up would re-optimize warm, hitting the same unstable
         // pivot a second time. This test pins the warm dual's own pivot, so it runs with
         // the clean-up suppressed.
-        super::super::primal::without_primal_dual_cleanup(|| {
+        // #2894: likewise the primal's pivot refusal, with which the shipped arm meets no
+        // unstable pivot at all.
+        let pinned = |f: &dyn Fn()| {
+            super::super::primal::without_primal_dual_cleanup(|| {
+                super::super::primal::with_pivot_refusal(false, f)
+            })
+        };
+        pinned(&|| {
             let mut compared = 0usize;
             for (label, base) in [("legacy", legacy_warm_opts()), ("shipped", opts())] {
                 // The unstable pivot is on Devex's path (DSE graduated 2026-12-02), with

@@ -101,7 +101,12 @@ The release procedure that produces these entries is documented in
 - **The native spatial kernel finishes off points that are nearly solutions (#2894).** When a node's
   LP point beats the best known point and almost satisfies the model, a short local solve now starts
   from it, set up to stay close. `kall_diffcircles_6` certifies in 8 s; it was open at 30 s
-  with the optimum's value already proved. `DISCOPT_NATIVE_HOOK_NEAR=0` turns it off.
+  with the optimum's value already proved. A point that already satisfies the model is taken as
+  it is. `DISCOPT_NATIVE_HOOK_NEAR=0` turns it off.
+- **The primal simplex no longer pivots on a negligible entry while another column can enter
+  (#2894).** One such pivot could ruin the basis, and the LP then ran for seconds without an answer.
+  Of 35 hard node LPs from `crudeoil_lee2_07`, 2 now end that way instead of 20, and
+  `crudeoil_lee4_06` certifies within 60 s. `DISCOPT_LP_PRIMAL_PIVOT_REFUSAL=0` restores the old rule.
 - **The big-M hull pass no longer solves a nonlinear relaxation it has no use for (#2894).** The
   point only chooses among the rows the blocks offer, so with none on offer it is skipped. On the
   `crudeoil_lee*` models that solve took 11 to 30 s and added nothing; four of them now reach

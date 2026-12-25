@@ -1089,6 +1089,11 @@ counters!(
     // Fixed columns (`lb == ub`) left out of primal pricing, once per primal loop
     // (`DISCOPT_LP_PRIMAL_SKIP_FIXED`); 0 with the flag off.
     PrimalFixedNotPriced,
+    // #2894 (`DISCOPT_LP_PRIMAL_PIVOT_REFUSAL`): entering columns set aside for a pivot
+    // negligible against their own column, and primal loops that ended optimal because
+    // the refused columns together could not move the objective.
+    PrimalPivotRefusals,
+    PrimalRefusedOptimal,
     // #1008 R1: the warm dual's unstable- (near-zero-) pivot exit, split by which
     // way it went. `Recoveries` counts in-place refactorize+recompute+re-select,
     // which keeps the monotone dual loop alive; `Bails` counts the hand-off to the
