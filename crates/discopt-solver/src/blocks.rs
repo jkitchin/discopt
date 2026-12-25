@@ -66,7 +66,7 @@ fn terms(arena: &ExprArena, root: ExprId) -> Vec<Term> {
 }
 
 /// The columns `root` reads; `None` where a node is not scalar.
-fn columns(arena: &ExprArena, root: ExprId) -> Option<BTreeSet<usize>> {
+pub(crate) fn columns(arena: &ExprArena, root: ExprId) -> Option<BTreeSet<usize>> {
     let (mut out, mut seen, mut stack) = (BTreeSet::new(), BTreeSet::new(), vec![root]);
     while let Some(id) = stack.pop() {
         if !seen.insert(id.0) {

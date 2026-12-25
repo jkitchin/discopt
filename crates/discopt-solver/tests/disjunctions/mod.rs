@@ -1,0 +1,280 @@
+//! The methods for disjunctions, each against a solve per way to choose the cases, on random
+//! small models.
+
+use discopt_solver::ObjectiveSense::{Maximize, Minimize};
+use discopt_solver::VarType::{Continuous, Integer};
+use discopt_solver::{Case, Expr, Model, Outcome, SolveStatus, Var};
+
+const INF: f64 = f64::INFINITY;
+
+/// `lower <= a x + b y + c z + curve <= upper`
+#[derive(Clone, Copy)]
+struct Row {
+    lower: f64,
+    by: [f64; 3],
+    curve: usize,
+    upper: f64,
+}
+
+/// A case: its rows, and disjunctions with it.
+#[derive(Clone)]
+struct Node(Vec<Row>, Vec<Vec<Node>>);
+
+struct Random(u64);
+
+impl Random {
+    fn int(&mut self, lo: i64, hi: i64) -> f64 {
+        self.0 = (self.0.wrapping_mul(6364136223846793005)).wrapping_add(1442695040888963407);
+        (lo + ((self.0 >> 33) as i64) % (hi - lo + 1)) as f64
+    }
+
+    fn one_in(&mut self, n: i64) -> bool {
+        self.int(1, n) == 1.0
+    }
+
+    /// Curved rows are of the first `curves` kinds.
+    fn row(&mut self, curves: usize) -> Row {
+        let by = [self.int(-2, 2), self.int(-2, 2), self.int(-1, 1)];
+        if curves > 0 && self.one_in(2) {
+            let curve = self.int(1, curves as i64) as usize;
+            let upper = self.int(-1, 6);
+            let lower = if self.one_in(5) { upper - 3.0 } else { -INF };
+            return Row {
+                lower,
+                by,
+                curve,
+                upper,
+            };
+        }
+        let lower = self.int(-7, 7);
+        let upper = [INF, lower, lower + 2.0][self.int(0, 2) as usize];
+        Row {
+            lower,
+            by,
+            curve: 0,
+            upper,
+        }
+    }
+
+    fn node(&mut self, depth: usize, curves: usize) -> Node {
+        let rows = (0..self.int(1, 2) as usize)
+            .map(|_| self.row(curves))
+            .collect();
+        let deeper = depth > 0 && self.one_in(2);
+        let within = (0..usize::from(deeper)).map(|_| self.cases(depth - 1, curves));
+        Node(rows, within.collect())
+    }
+
+    fn cases(&mut self, depth: usize, curves: usize) -> Vec<Node> {
+        let count = self.int(2, 3) as usize;
+        (0..count).map(|_| self.node(depth, curves)).collect()
+    }
+}
+
+fn body(r: &Row, v: &[Var; 3]) -> Expr {
+    let [x, y, z] = *v;
+    let linear = r.by[0] * x + r.by[1] * y + r.by[2] * z;
+    match r.curve {
+        0 => linear,
+        1 => linear + 0.5 * x.pow(2.0) + y.pow(2.0),
+        2 => linear + (0.5 * x).exp(),
+        3 => linear + 0.5 * x * y,
+        _ => linear + 2.0 * (x + z).sin(),
+    }
+}
+
+fn case(node: &Node, v: &[Var; 3]) -> Case {
+    let rows = (node.0.iter()).fold(Case::new(), |c, r| c.row(r.lower, body(r, v), r.upper));
+    (node.1.iter()).fold(rows, |c, within| {
+        c.either(within.iter().map(|n| case(n, v)).collect())
+    })
+}
+
+/// The rows of every way to choose.
+fn ways(all: &[Vec<Node>]) -> Vec<Vec<Row>> {
+    let mut out = vec![Vec::new()];
+    for cases in all {
+        let mut own = Vec::new();
+        for node in cases {
+            for more in ways(&node.1) {
+                own.push([node.0.clone(), more].concat());
+            }
+        }
+        out = (out.iter())
+            .flat_map(|a| own.iter().map(move |b| [a.clone(), b.clone()].concat()))
+            .collect();
+    }
+    out
+}
+
+/// A random model: bounds, rows and an objective that are always there, and disjunctions.
+struct Sample {
+    all: Vec<Vec<Node>>,
+    always: Row,
+    goal: Row,
+    most: bool,
+}
+
+impl Sample {
+    fn new(seed: u64, disjunctions: usize, depth: usize, curves: usize) -> Self {
+        let mut r = Random(seed);
+        Sample {
+            all: (0..disjunctions).map(|_| r.cases(depth, curves)).collect(),
+            always: Row {
+                lower: -INF,
+                upper: r.int(2, 9),
+                ..r.row(curves)
+            },
+            goal: r.row(curves.min(2)),
+            most: curves == 0 && r.one_in(2),
+        }
+    }
+
+    fn model(&self, rows: Option<&[Row]>) -> Model {
+        let mut m = Model::new();
+        let v = [
+            m.add_var(Continuous, -4.0, 4.0).unwrap(),
+            m.add_var(Continuous, -3.0, 4.0).unwrap(),
+            m.add_var(Integer, -2.0, 3.0).unwrap(),
+        ];
+        let sense = if self.most { Maximize } else { Minimize };
+        m.set_objective(sense, body(&self.goal, &v) + 1.5).unwrap();
+        let mut add = |r: &Row| {
+            m.add_constraint(r.lower, body(r, &v), r.upper).unwrap();
+        };
+        add(&self.always);
+        match rows {
+            Some(rows) => rows.iter().for_each(add),
+            None => {
+                for cases in &self.all {
+                    let cases = cases.iter().map(|n| case(n, &v)).collect();
+                    m.add_disjunction(cases).unwrap();
+                }
+            }
+        }
+        m
+    }
+
+    /// The best objective over all ways to choose; `None` if there is none.
+    fn best(&self) -> Option<f64> {
+        let sign = if self.most { -1.0 } else { 1.0 };
+        let mut best = INF;
+        for rows in ways(&self.all) {
+            let s = self.model(Some(&rows)).solve().unwrap();
+            match s.objective {
+                Some(v) => {
+                    assert_eq!(s.status, SolveStatus::Optimal);
+                    best = best.min(sign * v);
+                }
+                None => assert_eq!(s.status, SolveStatus::Infeasible),
+            }
+        }
+        (best < INF).then_some(sign * best)
+    }
+}
+
+/// Solve samples by `by` and compare; at least two and not all must be infeasible.
+fn agree(
+    samples: impl Iterator<Item = Sample>,
+    by: impl Fn(&mut Model) -> Outcome,
+    exact: bool,
+) -> [usize; 3] {
+    let (mut all, mut infeasible, mut hit) = (0, 0, 0);
+    for (k, sample) in samples.enumerate() {
+        let best = sample.best();
+        let s = by(&mut sample.model(None));
+        let sign = if sample.most { -1.0 } else { 1.0 };
+        all += 1;
+        match (best, s.objective) {
+            (None, found) => {
+                infeasible += 1;
+                assert_eq!(found, None, "sample {k}");
+                let said = if exact {
+                    SolveStatus::Infeasible
+                } else {
+                    SolveStatus::Unresolved
+                };
+                assert_eq!(s.status, said, "sample {k}");
+            }
+            (Some(best), Some(v)) => {
+                let tol = 3e-4 * best.abs().max(1.0);
+                assert!(
+                    sign * v >= sign * best - tol,
+                    "sample {k}: {v}, but {best} is best"
+                );
+                hit += usize::from((v - best).abs() <= tol);
+                if exact {
+                    assert!((v - best).abs() <= tol, "sample {k}: {v} is not {best}");
+                    assert_eq!(s.status, SolveStatus::Optimal, "sample {k}");
+                    let bound = s.bound.unwrap();
+                    assert!(
+                        (bound - best).abs() <= tol,
+                        "sample {k}: bound {bound}, {best}"
+                    );
+                } else {
+                    assert_eq!((s.status, s.bound), (SolveStatus::Feasible, None));
+                }
+            }
+            (Some(best), None) => assert!(!exact, "sample {k}: no point, but {best}"),
+        }
+    }
+    [all, infeasible, hit]
+}
+
+#[test]
+fn logic_oa_agrees_with_every_choice() {
+    let linear = (0..9).map(|k| Sample::new(100 + k, 2, 1, 0));
+    let curved = (0..9).map(|k| Sample::new(200 + k, 1 + k as usize % 2, 1, 4));
+    let hull = std::cell::Cell::new(false);
+    let [all, infeasible, _] = agree(
+        linear.chain(curved),
+        |m| {
+            hull.set(!hull.get());
+            m.set_option("disjunctions", if hull.get() { "hull" } else { "big_m" })
+                .unwrap();
+            m.solve_logic_oa().unwrap()
+        },
+        true,
+    );
+    assert!(
+        all == 18 && (2..10).contains(&infeasible),
+        "{infeasible} of {all}"
+    );
+}
+
+/// Rows without a bound, an objective without an end, and models with an odd shape.
+#[test]
+fn logic_oa_at_the_edges() {
+    let mut m = Model::new();
+    let x = m.add_var(Continuous, -INF, INF).unwrap();
+    let y = m.add_var(Continuous, 0.0, INF).unwrap();
+    m.set_objective(Minimize, x + y).unwrap();
+    assert_eq!(m.solve_logic_oa().unwrap().status, SolveStatus::Unbounded);
+    m.add_disjunction(vec![
+        Case::new().row(3.0, x, INF),
+        Case::new().row(-INF, (-x).exp(), 2.0).row(-INF, -y, -1.0),
+    ])
+    .unwrap();
+    let s = m.solve_logic_oa().unwrap();
+    assert_eq!(s.status, SolveStatus::Optimal);
+    assert!((s.objective.unwrap() - 1.0 + 2f64.ln()).abs() < 1e-3);
+    // The better case has no end.
+    m.add_disjunction(vec![
+        Case::new().row(0.0, x, INF),
+        Case::new().either(vec![]),
+    ])
+    .unwrap();
+    assert!((m.solve_logic_oa().unwrap().objective.unwrap() - 1.0).abs() < 1e-3);
+    m.add_disjunction(vec![Case::new().row(-INF, x, -5.0)])
+        .unwrap();
+    assert_eq!(m.solve_logic_oa().unwrap().status, SolveStatus::Infeasible);
+    let mut m = Model::new();
+    let x = m.add_var(Continuous, -INF, INF).unwrap();
+    m.set_objective(Minimize, x).unwrap();
+    m.add_disjunction(vec![
+        Case::new().row(3.0, x, INF),
+        Case::new().row(-INF, x, 0.0),
+    ])
+    .unwrap();
+    assert_eq!(m.solve_logic_oa().unwrap().status, SolveStatus::Unbounded);
+}

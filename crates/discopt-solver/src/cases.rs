@@ -7,45 +7,50 @@
 //! big-M, so no body needs a bound, and a function is never evaluated outside the case it
 //! belongs to.
 //!
+//! Cases that propagation refutes are not solved, and a group with one case left has it.
+//!
 //! After `discopt/gdp/algorithms/lbb.py` (#1775). A search over all choices, as
 //! `enumerate.py` does, is this one without its bounds.
 
 use crate::benders::{near, sign, Run};
-use crate::logic::{Group, Logic, LogicRow, Lowered, Writer};
+use crate::logic::{Group, Logic, LogicRow, Lowered, Writer, SWEEPS, SWEEP_TOL};
 use crate::separate::CUT_TOL;
 use discopt_core::bnb::spatial_build::BuildRefusal;
 use discopt_core::bnb::spatial_solve::{Solution, SolveOptions, SolveStatus};
 use discopt_core::expr::ModelRepr;
-use std::collections::HashSet;
+use discopt_core::presolve::fbbt::{any_empty_beyond, fbbt_until, FEAS_TOL};
+use std::collections::{HashSet, VecDeque};
 
 /// The disjunctions of a model.
-struct Either {
-    alternatives: Vec<Vec<LogicRow>>,
-    groups: Vec<Group>,
+pub(crate) struct Either {
+    pub(crate) alternatives: Vec<Vec<LogicRow>>,
+    pub(crate) groups: Vec<Group>,
+    pub(crate) hull: bool,
 }
 
 /// The chosen alternative per disjunction and group; `None` where none is, or where the
 /// group is under an alternative that is not chosen.
-type Choice = Vec<Vec<Option<usize>>>;
+pub(crate) type Choice = Vec<Vec<Option<usize>>>;
 
 struct Node {
     bound: f64,
     choice: Choice,
 }
 
-struct Search<'a> {
-    base: &'a ModelRepr,
-    eithers: Vec<Either>,
+/// What the methods that choose cases share.
+pub(crate) struct Search<'a> {
+    pub(crate) base: &'a ModelRepr,
+    pub(crate) eithers: Vec<Either>,
     /// The indicators and sets, which every node has.
-    others: Vec<Logic>,
-    opts: &'a SolveOptions,
+    pub(crate) others: Vec<Logic>,
+    pub(crate) opts: &'a SolveOptions,
 }
 
 /// What a node's model says, in the sense of a minimisation.
-struct Answer {
-    status: SolveStatus,
-    bound: f64,
-    point: Option<(f64, Vec<f64>)>,
+pub(crate) struct Answer {
+    pub(crate) status: SolveStatus,
+    pub(crate) bound: f64,
+    pub(crate) point: Option<(f64, Vec<f64>)>,
 }
 
 pub(crate) enum Refusal {
@@ -53,32 +58,31 @@ pub(crate) enum Refusal {
     Model(BuildRefusal),
 }
 
-pub(crate) fn solve(
-    base: &ModelRepr,
-    logic: Vec<Logic>,
-    opts: &SolveOptions,
-) -> Result<Solution, Refusal> {
-    let (mut eithers, mut others) = (Vec::new(), Vec::new());
-    for item in logic {
-        match item {
-            Logic::Either {
-                alternatives,
-                groups,
-                ..
-            } => eithers.push(Either {
-                alternatives,
-                groups,
-            }),
-            other => others.push(other),
+impl<'a> Search<'a> {
+    pub(crate) fn new(base: &'a ModelRepr, logic: Vec<Logic>, opts: &'a SolveOptions) -> Self {
+        let (mut eithers, mut others) = (Vec::new(), Vec::new());
+        for item in logic {
+            match item {
+                Logic::Either {
+                    alternatives,
+                    groups,
+                    hull,
+                    ..
+                } => eithers.push(Either {
+                    alternatives,
+                    groups,
+                    hull,
+                }),
+                other => others.push(other),
+            }
+        }
+        Search {
+            base,
+            eithers,
+            others,
+            opts,
         }
     }
-    let search = Search {
-        base,
-        eithers,
-        others,
-        opts,
-    };
-    search.run()
 }
 
 /// The bound a node's answer gives. An infinite one says that nothing is there, which only
@@ -89,15 +93,13 @@ fn bound_said(status: SolveStatus, bound: Option<f64>) -> f64 {
 }
 
 impl Search<'_> {
-    fn run(&self) -> Result<Solution, Refusal> {
+    pub(crate) fn run(&self) -> Result<Solution, Refusal> {
         let mut run = Run::new(self.opts);
-        let nothing: Choice = (self.eithers.iter())
-            .map(|e| vec![None; e.groups.len()])
-            .collect();
-        let mut open = vec![Node {
+        let mut open = Vec::new();
+        open.extend(self.settled(self.nothing(), &run).map(|choice| Node {
             bound: f64::NEG_INFINITY,
-            choice: nothing,
-        }];
+            choice,
+        }));
         let mut best: Option<(f64, Vec<f64>)> = None;
         // The least bound of a node that ended open and cannot be split.
         let mut rest = f64::INFINITY;
@@ -157,7 +159,8 @@ impl Search<'_> {
             for &k in &self.eithers[e].groups[g].members {
                 let mut choice = node.choice.clone();
                 choice[e][g] = Some(k);
-                open.push(Node { bound, choice });
+                let left = self.settled(choice, &run);
+                open.extend(left.map(|choice| Node { bound, choice }));
             }
         }
         let bound = open.iter().fold(rest, |b, n| b.min(n.bound));
@@ -167,8 +170,14 @@ impl Search<'_> {
         Ok(run.finish(self.base, status, bound, best))
     }
 
-    /// The model with the rows of the chosen cases, solved.
-    fn ask(&self, choice: &Choice, run: &mut Run) -> Result<Answer, Refusal> {
+    /// No case for any group.
+    pub(crate) fn nothing(&self) -> Choice {
+        let none = |e: &Either| vec![None; e.groups.len()];
+        self.eithers.iter().map(none).collect()
+    }
+
+    /// The model with the rows of the chosen cases.
+    pub(crate) fn part(&self, choice: &Choice) -> ModelRepr {
         let mut w = Writer::new(self.base.clone());
         for (either, chosen) in self.eithers.iter().zip(choice) {
             for row in chosen
@@ -179,7 +188,44 @@ impl Search<'_> {
                 w.whole_row(&row.terms, row.rest, row.lower, row.upper, "a case");
             }
         }
-        let lowered = Lowered::new(w.model, self.others.clone(), run.deadline)
+        w.model
+    }
+
+    /// Whether propagation alone shows that the chosen cases do not go together.
+    pub(crate) fn refuted(&self, choice: &Choice, run: &Run) -> bool {
+        let box_ = fbbt_until(&self.part(choice), SWEEPS, SWEEP_TOL, run.deadline);
+        any_empty_beyond(&box_, FEAS_TOL)
+    }
+
+    /// `choice` with the case of each group that has only one left by [`Self::refuted`];
+    /// `None` where a group has none left. After `gdp/propagate.py`.
+    fn settled(&self, mut choice: Choice, run: &Run) -> Option<Choice> {
+        let mut open = VecDeque::from(self.open_groups(&choice));
+        while let Some((e, g)) = open.pop_front() {
+            let mut left = Vec::new();
+            for &k in &self.eithers[e].groups[g].members {
+                choice[e][g] = Some(k);
+                if !self.refuted(&choice, run) {
+                    left.push(k);
+                }
+            }
+            choice[e][g] = None;
+            if let [k] = left[..] {
+                choice[e][g] = Some(k);
+                let more = self.open_groups(&choice).into_iter();
+                let under =
+                    |&(f, h): &(usize, usize)| f == e && self.eithers[f].groups[h].under == Some(k);
+                open.extend(more.filter(under));
+            } else if left.is_empty() {
+                return None;
+            }
+        }
+        Some(choice)
+    }
+
+    /// [`Self::part`], solved.
+    pub(crate) fn ask(&self, choice: &Choice, run: &mut Run) -> Result<Answer, Refusal> {
+        let lowered = Lowered::new(self.part(choice), self.others.clone(), run.deadline)
             .map_err(Refusal::NoFiniteBound)?;
         let s = run.solve(lowered.model()).map_err(Refusal::Model)?;
         let s = lowered.judge(s, self.opts, run.deadline);
@@ -192,7 +238,7 @@ impl Search<'_> {
     }
 
     /// The groups that need a case and have none, as disjunction and group.
-    fn open_groups(&self, choice: &Choice) -> Vec<(usize, usize)> {
+    pub(crate) fn open_groups(&self, choice: &Choice) -> Vec<(usize, usize)> {
         let mut out = Vec::new();
         for (e, (either, chosen)) in self.eithers.iter().zip(choice).enumerate() {
             for (g, group) in either.groups.iter().enumerate() {
@@ -206,7 +252,7 @@ impl Search<'_> {
     }
 
     /// The group whose cases `x` misses by the most; `None` when it is in a case of each.
-    fn worst(&self, choice: &Choice, x: &[f64]) -> Option<(usize, usize)> {
+    pub(crate) fn worst(&self, choice: &Choice, x: &[f64]) -> Option<(usize, usize)> {
         let missed = |&(e, g): &(usize, usize)| (self.group(e, g, x).0, (e, g));
         (self.open_groups(choice).iter().map(missed))
             .filter(|m| m.0 > CUT_TOL)
@@ -215,7 +261,7 @@ impl Search<'_> {
     }
 
     /// `choice` with the case nearest to `x` in every open group.
-    fn nearest(&self, choice: &Choice, x: &[f64]) -> Choice {
+    pub(crate) fn nearest(&self, choice: &Choice, x: &[f64]) -> Choice {
         let mut choice = choice.clone();
         loop {
             let open = self.open_groups(&choice);

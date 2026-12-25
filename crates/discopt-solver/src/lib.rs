@@ -27,6 +27,7 @@ mod kept;
 mod lifted;
 mod linear;
 mod logic;
+mod logic_oa;
 mod model;
 mod nl;
 mod poly;

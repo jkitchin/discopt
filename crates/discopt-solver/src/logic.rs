@@ -22,15 +22,15 @@ use std::collections::{BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
 /// Propagation behind the bounds, as at the root of the search.
-const SWEEPS: usize = 20;
-const SWEEP_TOL: f64 = 1e-8;
+pub(crate) const SWEEPS: usize = 20;
+pub(crate) const SWEEP_TOL: f64 = 1e-8;
 /// Outward room, relative, for the rounding in a bound that was computed.
 const ROOM: f64 = 1e-9;
 /// Time to settle the best point when the solve has used its own up: this, or a tenth of
 /// the time limit if that is less.
 const SETTLE_MIN: Duration = Duration::from_secs(1);
 /// The solver's infinity.
-const INF: f64 = 1e20;
+pub(crate) const INF: f64 = 1e20;
 
 /// `lower <= terms + rest <= upper`, over the model's columns and arena.
 #[derive(Clone, Debug)]
@@ -84,7 +84,7 @@ pub(crate) struct Lowered {
     full: Option<ModelRepr>,
     /// For each of `logic`, its extra binaries: one per alternative; per member of an
     /// SOS1 (`None` for a member that is its own); per pair of neighbours of an SOS2.
-    switches: Vec<Vec<Option<usize>>>,
+    pub(crate) switches: Vec<Vec<Option<usize>>>,
 }
 
 /// Appends rows and binaries to a model.
@@ -163,7 +163,7 @@ impl Writer {
 }
 
 /// The largest value of `terms` over the box, rounded up; infinite if there is none.
-fn largest(terms: &[(usize, f64)], bounds: &[(f64, f64)]) -> f64 {
+pub(crate) fn largest(terms: &[(usize, f64)], bounds: &[(f64, f64)]) -> f64 {
     let (mut sum, mut size) = (0.0, 0.0);
     for &(j, a) in terms {
         let v = a * if a > 0.0 { bounds[j].1 } else { bounds[j].0 };

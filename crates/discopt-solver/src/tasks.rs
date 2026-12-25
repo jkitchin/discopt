@@ -1,13 +1,14 @@
 //! What a [`Model`] can be asked besides one global solve: multipliers, constraints added
 //! as they are needed, the best few solutions, a local solve, and why it is infeasible.
 
+use crate::cases::{Refusal, Search};
 use crate::direct::{over, Direct, DirectOptions};
 use crate::kept::{Kept, Part, Places};
 use crate::linear;
 use crate::logic::Lowered;
 use crate::model::ConstrData;
 use crate::surrogate::{self, SurrogateOptions};
-use crate::{benders, cases, columns};
+use crate::{benders, columns};
 use crate::{Constr, Expr, Model, ModelError, Outcome, PounceLocal, SolveStatus, Var};
 use discopt_core::bnb::point_check::PointCheck;
 use discopt_core::bnb::spatial_build::{BuildRefusal, RefusalKind};
@@ -407,12 +408,20 @@ impl Model {
     /// # Ok::<(), discopt_solver::ModelError>(())
     /// ```
     pub fn solve_cases(&self) -> Result<Outcome, ModelError> {
+        self.by_cases(|search| search.run())
+    }
+
+    /// Give the disjunctions to `by`, and read its answer back.
+    pub(crate) fn by_cases(
+        &self,
+        by: impl FnOnce(&Search) -> Result<Solution, Refusal>,
+    ) -> Result<Outcome, ModelError> {
         let begun = Instant::now();
         let (mut base, places) = Kept::of(self, None).split();
         let logic = self.logic(&mut base.arena, &places)?;
-        let found = cases::solve(&base, logic, &self.options).map_err(|why| match why {
-            cases::Refusal::NoFiniteBound(what) => ModelError::NoFiniteBound(what),
-            cases::Refusal::Model(why) => ModelError::Refused(why),
+        let found = by(&Search::new(&base, logic, &self.options)).map_err(|why| match why {
+            Refusal::NoFiniteBound(what) => ModelError::NoFiniteBound(what),
+            Refusal::Model(why) => ModelError::Refused(why),
         })?;
         let mut outcome = self.outcome(&places, found, None);
         self.ended(&mut outcome, begun);
