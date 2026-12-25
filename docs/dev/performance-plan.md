@@ -30173,9 +30173,21 @@ solve at a time. Baseline: the branch at `48f63c1` (section 232).
   `mik-250-20-75-*` it closes 65% and nothing is skipped. MIPLIB-38, 20 s, 1 thread, OFF/ON: 34 / 34
   certified, 188 / 194 s, 152 checks clean.
 - **The plain rounds use `DISCOPT_MILP_THREADS`**, like any other MILP.
-- **`DISCOPT_PRESOLVE_APPLY=auto`** (new default): the substitution of section 154 runs on models with at least
-  1,000 columns that lose at least 38% of them and whose reduced model is proven convex. `watercontamination0202` goes from 106,711
+- **`DISCOPT_PRESOLVE_APPLY=auto`** (new default): the substitution of section 154 runs on models with an
+  integer variable and at least 1,000 columns that lose at least 10% of them and whose reduced model is proven
+  convex (rule and measurements below). `watercontamination0202` goes from 106,711
   columns to 1,021 in 1.2 s; SCIP's presolve does the same and that is how it solves the row in 5.9 s.
+  - *Retracted:* this first asked for 38% of the columns. That number was read off the scan, just below a group of
+    models at 0.39 to 0.41, and it kept out models the reduction helps. The rule is now the 10% the route always had.
+  - The rule selects 8 of 1,024 MINLPLib models (4 `rsyn08*m`, `netmod_dol2`, `procurement1large`, 2
+    `watercontamination*`). `=1` against `=0`, 30 s, 1 thread, 2 repeats: certified 10 of 16 against 2 of 16, no
+    model worse in either repeat, 0 false bounds. The same comparison on the other 34 convex models that lose 10%, all
+    under 1,000 columns: 68 of 68 runs in both arms, so the size limit stays.
+  - Convexity is what the syntactic walk (`proven_convex_quick`) proves. On the 75 large discrete models that lose 10%
+    it finds the same models as the full classifier's scan. The 67 that are declined pay 0.18 s (median), 0.87 s at
+    most; with the interval-Hessian certificate 35 of them paid over 1 s, up to 2.8 s.
+  - Continuous models are left alone: a lifted result has no duals.
+  - When the lifted point fails on the original model, the original is now solved with the time that is left.
 - The exact safe bound (`ns_safe_bound_csc`) uses hardware FMA where the CPU has it: bit-identical, a few percent.
 
 **Panel**, 278 convex-route MINLPLib models and the two water networks, 30 s, 1 thread, one repeat:
@@ -30191,7 +30203,8 @@ solve at a time. Baseline: the branch at `48f63c1` (section 232).
 points of `p_ball_20b/30b_5p_2d_m`, within the NLP tolerance, in baseline arms too. (The quick table script guesses the
 sense and flagged `rsyn0810m04m`, a max model, by mistake.)
 
-- Lost: `cvxnonsep_nsig30`, which takes 29.8 to 30.1 s in either arm.
+- Lost: `cvxnonsep_nsig30`, at the time limit. Repeated 3 times per arm, interleaved: certified 3 of 3 in both (baseline
+  27.4 to 28.5 s, new 27.6 to 28.3 s), so the loss was the one repeat.
 - Slower: `du-opt5` 4 -> 14 s (four rounds instead of one tree); `du-opt` 20 -> 11 s.
 - `fo9_ar4_1` and `fo9_ar5_1` end the 1-thread run without a point (baseline: 37.9 and 46.0 against an optimum of
   23.46). At the default they get one in 2 of 2 runs.

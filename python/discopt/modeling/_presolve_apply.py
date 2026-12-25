@@ -51,7 +51,7 @@ twice, and interval arithmetic widens every enclosure through it (on ``st_e32`` 
 ``substitute.rs`` now eliminates by an affine map only columns that occur in linear
 positions alone. See performance-plan §154.
 
-By default (``auto``) it runs on large convex models that lose much of themselves; ``=1`` widens
+By default (``auto``) it runs on large convex discrete models; ``=1`` widens
 it to every model that loses 10 % and ``=0`` turns it off. See :func:`apply_mode`.
 """
 
@@ -86,12 +86,12 @@ _BUILD_SHARE = 0.25
 _MIN_REDUCTION = 0.10
 
 
-#: ``auto``: the reduction runs on models at least this large that lose at least this
-#: share of their columns. Selected by set-up cost, which grows with the columns the
-#: Python passes walk: ``watercontamination0202`` (106,711 columns, 1,021 left) spent
-#: 100 s before its first node.
+#: ``auto`` runs on models with at least this many scalar columns. Set-up cost is what
+#: the reduction saves there, and it grows with the columns the Python passes walk:
+#: ``watercontamination0202`` (106,711 columns, 1,021 left) spent 100 s before its first
+#: node. On 34 smaller convex
+#: models it certified as many with the reduction as without (68 of 68 runs, 2 reps).
 _AUTO_MIN_COLUMNS = 1000
-_AUTO_MIN_REDUCTION = 0.38
 #: Share of the remaining time limit ``auto``'s convexity check may take.
 _CONVEX_CHECK_SHARE = 0.05
 
@@ -100,11 +100,14 @@ def apply_mode() -> str:
     """``DISCOPT_PRESOLVE_APPLY``: ``auto`` (default), ``1`` or ``0``.
 
     ``1`` reduces every model that loses at least 10 % of its columns. ``0`` turns the
-    route off. ``auto`` (#2895) reduces only large models that lose much of themselves
-    (:data:`_AUTO_MIN_COLUMNS`, :data:`_AUTO_MIN_REDUCTION`) and whose reduced model is
-    proven convex. There the relaxation is the same with and without the columns. On a
-    nonconvex model the primal heuristics see another problem: gastrans135, 40 s,
-    certifies 6 of 6 without the reduction and 3 of 6 with it.
+    route off. ``auto`` (#2895) adds three conditions:
+
+    * at least :data:`_AUTO_MIN_COLUMNS` columns;
+    * an integer variable: the lifted result has no duals, which callers read from a
+      continuous solve (a discrete one loses the fixed NLP's too; ``=0`` keeps them);
+    * a reduced model proven convex. There the relaxation is the same with and without
+      the columns. On a nonconvex model the primal heuristics see another problem:
+      gastrans135, 40 s, certifies 6 of 6 without the reduction and 3 of 6 with it.
 
     ``1`` was shipped default OFF by the owner (2026-12-13): on 264 MINLPLib instances it
     was +3 certified but lost ann_fermentation_exp in every rep (performance-plan
@@ -122,7 +125,11 @@ def apply_enabled(model: "Model") -> bool:
     """Whether to try the route on ``model``: cheap, before anything is built."""
     mode = apply_mode()
     if mode == "auto":
-        return sum(int(v.size) for v in model._variables) >= _AUTO_MIN_COLUMNS
+        from discopt.modeling.core import VarType
+
+        return sum(int(v.size) for v in model._variables) >= _AUTO_MIN_COLUMNS and any(
+            v.var_type != VarType.CONTINUOUS for v in model._variables
+        )
     return mode == "1"
 
 
@@ -185,16 +192,15 @@ def _role2_build_budget(share: float, left: float, deterministic: bool) -> float
 
 
 def _proven_convex(reduced: "Model", budget: float) -> bool:
-    """The classifier's verdict on the reduced model; an unfinished walk is a no."""
-    from discopt._relax.convexity import classify_model
-    from discopt._relax.convexity.rules import ConvexityBudgetExceeded
+    """The syntactic walk's verdict on the reduced model; an unfinished walk is a no.
 
-    deadline = time.perf_counter() + budget if np.isfinite(budget) else None
-    try:
-        convex, _rows = classify_model(reduced, use_certificate=True, deadline=deadline)
-    except ConvexityBudgetExceeded:
-        return False
-    return bool(convex)
+    Without the interval-Hessian certificate, which on 75 large discrete models found no
+    further model to reduce and cost the ones that decline up to a second (#2895).
+    """
+    from discopt._relax.convexity.rules import proven_convex_quick
+
+    # An unlimited solve has an infinite budget: the walk then runs to its end.
+    return proven_convex_quick(reduced, deadline=time.perf_counter() + budget)
 
 
 def try_solve(
@@ -204,8 +210,9 @@ def try_solve(
 
     Returns the original model's result, or ``None`` to solve the original as usual
     (the reason is logged): the flag is off, the model carries something the
-    reduced repr does not, nothing was substituted, or the reduced solve reported
-    ``infeasible`` (left to the original solve to prove, with the time that is left).
+    reduced repr does not, nothing was substituted, the lifted point failed on the
+    original, or the reduced solve reported ``infeasible``. The original solve then has
+    the time that is left.
     """
     from discopt.modeling.core import SolveResult, _withhold_false_primal, model_from_repr
     from discopt.validation.feasibility import verify_point
@@ -239,15 +246,14 @@ def try_solve(
         logger.info("%s: nothing to substitute in %r", FLAG, model.name)
         return None
     n_cols = int(sum(int(v.size) for v in model._variables))
-    least = _AUTO_MIN_REDUCTION if apply_mode() == "auto" else _MIN_REDUCTION
-    if chain.variables_eliminated < least * n_cols:
+    if chain.variables_eliminated < _MIN_REDUCTION * n_cols:
         logger.info(
             "%s: not reducing %r (%d of %d columns, below %.0f%%)",
             FLAG,
             model.name,
             chain.variables_eliminated,
             n_cols,
-            100 * least,
+            100 * _MIN_REDUCTION,
         )
         return None
     # Names come from the model, already validated there; a GDP lowering's
@@ -320,6 +326,13 @@ def try_solve(
         solver_stats=stats,
         gap_certified=bool(res.gap_certified),
         algorithm_route=route,
+        # Bounds and counters hold for both models; duals and ``kkt`` index the reduced
+        # rows and columns, so they are not carried over.
+        root_bound=res.root_bound,
+        root_gap=res.root_gap,
+        root_time=res.root_time,
+        bound_source=res.bound_source,
+        mip_nlp_trace=res.mip_nlp_trace,
     )
     out._model = model
     if res.x is None or res.objective is None:
@@ -349,6 +362,8 @@ def try_solve(
             FLAG,
             check.reason,
         )
+        if deadline - time.perf_counter() > 0.0:
+            return None  # the original gets the time that is left
         _withhold_false_primal(
             out,
             "the point lifted from the presolved model is infeasible in the original "

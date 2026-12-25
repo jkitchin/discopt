@@ -4,7 +4,7 @@ The route (``discopt/modeling/_presolve_apply.py``) builds the model's Rust repr
 runs the linear substitution to a fixed point, solves the reduced model and maps
 the point back through the postsolve chain. These tests pin:
 
-* by default only large convex models are reduced (``=1`` widens that, ``=0`` is off)
+* by default only large convex discrete models are reduced (``=1`` widens that, ``=0`` is off)
   and the route records itself in ``algorithm_route``;
 * the lifted point holds every ORIGINAL row and its objective equals the reduced
   one (min and max sense, scalar and vector variables);
@@ -14,10 +14,13 @@ the point back through the postsolve chain. These tests pin:
   equalities (SCIP's multi-aggregation) are reduced, and the lifted point is
   integral and feasible;
 * a reduced ``infeasible`` falls back to the original solve;
-* a lifted point the original rejects is withheld (#772 guard), not reported.
+* a lifted point the original rejects is never reported: the original is solved, or
+  the point is withheld (#772 guard) when no time is left.
 """
 
 from __future__ import annotations
+
+import time
 
 import discopt.modeling as dm
 import numpy as np
@@ -100,6 +103,28 @@ def test_auto_reduces_a_large_model_only_when_it_is_convex(monkeypatch, caplog, 
     assert on.objective == pytest.approx(off.objective, abs=1e-4)
     assert on.bound <= off.objective + 1e-6
     assert verify_point(m, _flat(m, on.x), with_objective=True).ok
+    if convex:  # what holds for both models is carried over
+        assert on.bound_source is not None and on.mip_nlp_trace is not None
+
+
+def test_auto_leaves_a_continuous_model_its_duals(monkeypatch):
+    """A lifted result has no duals, so ``auto`` does not take a continuous model."""
+    monkeypatch.delenv(PA.FLAG, raising=False)
+    monkeypatch.setattr(PA, "_AUTO_MIN_COLUMNS", 3)
+    r = _chain().solve(time_limit=30)
+    assert not str(r.algorithm_route or "").startswith(PREFIX)
+    assert r.constraint_duals
+
+
+def test_auto_asks_for_a_tenth_of_the_columns(monkeypatch, caplog):
+    """Under ``auto`` as under ``1``: 10 of the 14 columns go, so 0.8 declines it."""
+    monkeypatch.delenv(PA.FLAG, raising=False)
+    monkeypatch.setattr(PA, "_AUTO_MIN_COLUMNS", 10)
+    monkeypatch.setattr(PA, "_MIN_REDUCTION", 0.8)
+    with caplog.at_level("INFO", logger=PA.__name__):
+        r = _network(True).solve(time_limit=60)
+    assert "below 80%" in caplog.text
+    assert not str(r.algorithm_route or "").startswith(PREFIX)
 
 
 @pytest.mark.parametrize("sense", ["min", "max"])
@@ -151,21 +176,35 @@ def test_reduced_infeasible_falls_back_to_the_original(flag_on):
     assert not str(r.algorithm_route or "").startswith(PREFIX)
 
 
-def test_lifted_point_rejected_by_the_original_is_withheld(flag_on, monkeypatch):
+@pytest.mark.parametrize("time_left", [True, False])
+def test_lifted_point_rejected_by_the_original(flag_on, monkeypatch, time_left):
+    from types import SimpleNamespace
+
     import discopt.validation.feasibility as F
 
     m = _chain()
-    real = F.verify_point
+    real, clock = F.verify_point, time.perf_counter
+    refused = []
 
     def fail_on_original(model, *a, **k):
-        # Only the route's check of the ORIGINAL model fails; the reduced solve's
-        # own guards see the real verifier.
-        if model is m:
+        # Only the route's check of the ORIGINAL model fails, once; the reduced solve's
+        # own guards, and the original solve after it, see the real verifier.
+        if model is m and not refused:
+            refused.append(1)
+            if not time_left:
+                late = SimpleNamespace(perf_counter=lambda: clock() + 1e3)
+                monkeypatch.setattr(PA, "time", late)
             return VerifyResult(False, None, "forced")
         return real(model, *a, **k)
 
     monkeypatch.setattr(F, "verify_point", fail_on_original)
     r = m.solve(time_limit=30)
+    assert refused
+    if time_left:
+        assert not str(r.algorithm_route or "").startswith(PREFIX)
+        assert r.status == "optimal" and r.gap_certified
+        assert verify_point(m, _flat(m, r.x)).ok
+        return
     assert str(r.algorithm_route).startswith(PREFIX)
     assert r.x is None and r.objective is None
     assert r.status == "error" and not r.gap_certified

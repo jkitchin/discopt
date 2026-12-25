@@ -635,7 +635,7 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
     # under ``deterministic`` it has no deadline.
     (
         "modeling/_presolve_apply.py",
-        "deadline = time.perf_counter() + budget if np.isfinite(budget) else None",
+        "return proven_convex_quick(reduced, deadline=time.perf_counter() + budget)",
         "residual",
     ),
     # #2895: the root LP rounds' share, 15% of what is left and at most 30 s. They stop on
@@ -1578,8 +1578,9 @@ def test_residual_count_is_visible():
     # 34 -> 35: the #2432 phase as the #2470 phase's fallback (#2881), a share of what
     # is left after it. Off under ``deterministic``; see its KNOWN entry.
     # 36 -> 37: the convexity check in front of ``DISCOPT_PRESOLVE_APPLY=auto`` (#2895).
-    # Recorded, not converted: the classifier has no work metric, it takes 0.3 to 1.9 s on
-    # the 45 MINLPLib models that reach it, and one cut short is a plain "no"; see KNOWN.
+    # Recorded, not converted: the classifier has no work metric, the whole route takes
+    # under 1 s on the 67 MINLPLib models it declines, and a walk cut short is a plain
+    # "no"; see KNOWN.
     assert len(residual) == 37, (
         f"the #912 residual inventory changed ({len(residual)} entries, expected 37). "
         "If you converted one, drop it from KNOWN and lower this number; if you added "
