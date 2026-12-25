@@ -19,6 +19,18 @@ ones. The gap is what Python does around them, in five groups:
 4. **Results and hooks**: duals, callbacks, a solution pool, an infeasible subsystem.
 5. **Things on top** (DAE, ML, estimation, LLM, Pyomo, GAMS): these build models and stay in Python.
 
+**Measured** on the 74 in-repo MINLPLib models at 10 s, one after the other on the same model, against `minlplib.solu` (`4fee3dfc2`, two models at a time):
+
+| | proved | with a point | refused |
+|---|---|---|---|
+| crate | 51 | 57 | 14 |
+| `Model.solve()` | 56 | 68 | 0 |
+
+No proved value was off its reference (107 comparisons). Six models are proved by Python alone, and the crate refuses all six: five for an open box
+(ex4_1_5, ex7_3_1, ex8_5_3, haverly, launch) and one for a wide product (nvs09). The crate alone proves st_e36. Of the 11 models with a point from Python alone, ten are refusals
+and one is hda. So on this set the crate loses nothing on a model that it accepts, hda's point aside. On the 50 that both prove the median time is 0.03 s
+against 0.40 s; Python's includes no import. The set is small and mostly easy, and the full MINLPLib comes with the first step of section 9, item 8.
+
 ## 1. Closed while writing this
 
 Four kernel options were on in `Model.solve()` and off in the crate, though they need no Python: the principal-minor cuts (§230), the inference
@@ -109,8 +121,8 @@ an edited model solved again from its working copy, a WASI build, and less overh
 
 By measured effect for its cost:
 
-1. OBBT with a cutoff, and the sublevel box.
-2. Products of four or more variables; the missing functions.
+1. The models that are refused: open boxes, products of four or more variables, the missing functions.
+2. OBBT with a cutoff.
 3. The heuristics that are in core, then multistart and one neighbourhood search.
 4. Big-M hull rows, Boolean polynomials, binary products as a MILP.
 5. The small algebraic rewrites.
