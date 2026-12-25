@@ -108,6 +108,7 @@ at 30 s. A point also feeds the sublevel box and the cutoff of section 3.
 | Disjunctions inside disjunctions | `Model::add_disjunction` with `Case`, and the methods of the next table |
 | Vector expressions | sums over iterators; arrays stay in the modelling layer |
 | Decomposition | `Model::solve_benders`, `solve_dantzig_wolfe` (branch and price), `solve_lagrangian`, for any blocks. Python has more for blocks that are all alike: one pricing problem for all, cuts on the master, dynamic programs for routes and lot sizes |
+| Lagrangian decomposition (`decomposition/lagrangian`) | `Model::solve_lagrangian`. Subgradient, bundle and Kelley in Python are three ways to the same number, the best `L(u)`; the crate gets there with the smoothed duals of the master, and every `L(u)` it reports is made of proven block bounds. Equal to the master over all listed points of the blocks on 15 generated models, infeasible ones among them. The bound per node of a tree (`node_bounder.py`) is what `solve_dantzig_wolfe` does at each of its nodes, with new multipliers |
 | DIRECT | `Model::solve_direct` |
 | The surrogate search | `Model::solve_surrogate` |
 | Multi-tree outer approximation | none yet; opt-in in Python, and kept there until the crate has them |

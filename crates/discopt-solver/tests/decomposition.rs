@@ -169,3 +169,70 @@ fn a_gap_between_continuous_blocks_is_closed() {
     let found = m.solve_dantzig_wolfe(&[tie, never.unwrap()]).unwrap();
     assert_eq!(found.status, SolveStatus::Infeasible);
 }
+
+/// The Lagrangian bound against the value it has by definition: the best mean of the
+/// points of each block, all of them listed, that meets the coupling constraints.
+#[test]
+fn the_lagrangian_bound_is_the_best_there_is() {
+    let (mut infeasible, mut gaps) = (0, 0);
+    for seed in 1..=15 {
+        let mut r = Random(seed);
+        let (mut m, mut listed) = (Model::new(), Model::new());
+        let mut sums = vec![Expr::from(0.0); 2];
+        let mut means = sums.clone();
+        let (mut cost, mut mean_cost) = (Expr::from(0.0), Expr::from(0.0));
+        for _ in 0..3 {
+            let x: Vec<Var> = (0..3)
+                .map(|_| m.add_var(Integer, 0.0, 2.0).unwrap())
+                .collect();
+            let c: Vec<f64> = x.iter().map(|_| r.int(-9, 9)).collect();
+            let a: Vec<f64> = x.iter().map(|_| r.int(2, 7)).collect();
+            let rows: Vec<Vec<f64>> = (0..2)
+                .map(|_| x.iter().map(|_| r.int(0, 4)).collect())
+                .collect();
+            let of = |c: &[f64]| -> Expr { x.iter().zip(c).map(|(&x, &c)| c * x).sum() };
+            cost += of(&c);
+            m.add_constraint(-INF, of(&a), 11.0).unwrap();
+            let mut all = Expr::from(0.0);
+            for k in 0..27 {
+                let point = [k % 3, k / 3 % 3, k / 9].map(f64::from);
+                let at = |c: &[f64]| -> f64 { point.iter().zip(c).map(|(x, c)| x * c).sum() };
+                if at(&a) <= 11.0 {
+                    let w = listed.add_var(Continuous, 0.0, 1.0).unwrap();
+                    all += 1.0 * w;
+                    mean_cost += at(&c) * w;
+                    (means.iter_mut().zip(&rows)).for_each(|(m, c)| *m += at(c) * w);
+                }
+            }
+            listed.add_constraint(1.0, all, 1.0).unwrap();
+            (sums.iter_mut().zip(&rows)).for_each(|(s, c)| *s += of(c));
+        }
+        let sides = [(-INF, r.int(5, 12)), (r.int(6, 26), INF)];
+        let mut coupling = Vec::new();
+        for ((sum, mean), (lo, hi)) in sums.into_iter().zip(means).zip(sides) {
+            coupling.push(m.add_constraint(lo, sum, hi).unwrap());
+            listed.add_constraint(lo, mean, hi).unwrap();
+        }
+        m.set_objective(Minimize, cost).unwrap();
+        listed.set_objective(Minimize, mean_cost).unwrap();
+        let (found, whole) = (m.solve_lagrangian(&coupling).unwrap(), m.solve().unwrap());
+        let best = listed.solve().unwrap();
+        if best.status == SolveStatus::Infeasible {
+            assert_eq!(found.status, SolveStatus::Infeasible);
+            assert_eq!(whole.status, SolveStatus::Infeasible);
+            infeasible += 1;
+            continue;
+        }
+        let (bound, best) = (found.bound.unwrap(), best.objective.unwrap());
+        assert!(
+            (bound - best).abs() <= 3e-4 * best.abs().max(1.0),
+            "{bound} {best}"
+        );
+        if let Some(whole) = whole.objective {
+            assert!(bound <= whole + 1e-6 && found.objective.is_none_or(|v| v >= whole - 1e-6));
+            gaps += usize::from(best < whole - 1e-3);
+        }
+        agree(&m.solve_dantzig_wolfe(&coupling).unwrap(), &whole);
+    }
+    assert!(infeasible > 0 && gaps > 3, "{infeasible} {gaps}");
+}
