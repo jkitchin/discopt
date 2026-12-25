@@ -52,6 +52,7 @@ def _run(args: list[str], cwd: Path) -> subprocess.CompletedProcess:
 
 
 @pytest.mark.requires_highs
+@pytest.mark.requires_rust_solver
 def test_highs_arm_passes_on_the_shipped_defaults(tmp_path):
     script = _copy_script(tmp_path)
     proc = _run([str(script), "--highs"], tmp_path)
@@ -61,9 +62,10 @@ def test_highs_arm_passes_on_the_shipped_defaults(tmp_path):
     assert "ok MILP: objective 13.0, route 'native-milp" in proc.stdout
     assert "route 'highs-lp" in proc.stdout
     assert "route 'highs-milp" in proc.stdout
-    assert "wheel smoke (--highs): 4 of 4 checks passed" in proc.stdout
+    assert "wheel smoke (--highs): 5 of 5 checks passed" in proc.stdout
 
 
+@pytest.mark.requires_rust_solver
 def test_no_highs_arm_passes_without_highspy(tmp_path):
     script = _copy_script(tmp_path)
     runner = tmp_path / "no_highs_runner.py"
@@ -71,7 +73,7 @@ def test_no_highs_arm_passes_without_highspy(tmp_path):
     proc = _run([str(runner), str(script)], tmp_path)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "highspy not installed" in proc.stdout
-    assert "wheel smoke (--no-highs): 2 of 2 checks passed" in proc.stdout
+    assert "wheel smoke (--no-highs): 3 of 3 checks passed" in proc.stdout
 
 
 def test_the_checkout_guard_still_fires():

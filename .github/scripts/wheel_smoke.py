@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Solve a tiny LP and MILP from an *installed* wheel, with and without HiGHS.
+"""Solve tiny models from an *installed* wheel, with and without HiGHS.
 
 Run by ``release.yml`` in a fresh venv: first after ``pip install dist/<wheel>``
 (``--highs``), then again after ``pip uninstall highspy`` (``--no-highs``). A green build
@@ -18,6 +18,9 @@ job is not evidence that an installed wheel solves; this script is.
   in-house MILP engine. (The route used to record that ``highspy`` is not installed; #2868
   dropped that note when the Rust engine became the default, so the absence of
   ``highspy`` is checked by ``highs_available()`` below instead.)
+
+In both, ``solver="rust"`` must solve a nonconvex model: a wheel without the Rust solver
+(the ``solver`` feature in ``[tool.maturin]``) must not be released.
 
 Exits non-zero unless every check ran and passed (the executed count is printed).
 """
@@ -61,14 +64,16 @@ else:
 checked = 0
 
 
-def check(res, want: float, label: str, route_prefix: str, highs_route: bool) -> None:
+def check(
+    res, want: float, label: str, route_prefix: str, highs_route: bool, tol: float = 1e-6
+) -> None:
     global checked
     stats = res.solver_stats or {}
     route = res.algorithm_route or ""
     problems = []
     if res.status != "optimal" or not res.gap_certified:
         problems.append(f"status {res.status!r}, gap_certified={res.gap_certified}")
-    if res.objective is None or abs(res.objective - want) > 1e-6 * (1 + abs(want)):
+    if res.objective is None or abs(res.objective - want) > tol * (1 + abs(want)):
         problems.append(f"objective {res.objective} != {want}")
     if not route.startswith(route_prefix):
         problems.append(f"route {route!r} does not start with {route_prefix!r}")
@@ -108,17 +113,28 @@ def solve_milp():
     return m.solve()
 
 
+def solve_nonconvex():
+    # min x + 2y s.t. x*y >= 2, x, y in [0.5, 4]  ->  x = 2, y = 1, obj 4.
+    m = Model("wheel_smoke_nonconvex")
+    x = m.continuous("x", lb=0.5, ub=4)
+    y = m.continuous("y", lb=0.5, ub=4)
+    m.minimize(x + 2 * y)
+    m.subject_to(x * y >= 2)
+    return m.solve(solver="rust")
+
+
 # The shipped default (auto): the in-house engines, with or without highspy installed.
 check(solve_lp(), 12.0, "LP", "rust-lp", highs_route=False)
 check(solve_milp(), 13.0, "MILP", "native-milp", highs_route=False)
-expected = 2
+check(solve_nonconvex(), 4.0, "Rust solver", "rust:", highs_route=False, tol=2e-4)
+expected = 3
 if WANT_HIGHS:
     # The opt-in: the installed highspy must actually solve, on the verified HiGHS route.
     os.environ["DISCOPT_LP_ENGINE"] = "highs"
     check(solve_lp(), 12.0, "LP (highs opt-in)", "highs-lp", highs_route=True)
     check(solve_milp(), 13.0, "MILP (highs opt-in)", "highs-milp", highs_route=True)
     del os.environ["DISCOPT_LP_ENGINE"]
-    expected = 4
+    expected = 5
 
 if checked != expected:
     sys.exit(f"FAIL: {checked} of {expected} checks executed")

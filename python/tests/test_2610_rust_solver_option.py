@@ -1,7 +1,7 @@
 """``Model.solve(solver="rust")``: the whole model solved by crates/discopt-solver (#2610).
 
-The extension holds that solver only when built with ``--features solver``; without it the
-option must say so, and the other tests are skipped.
+Every maturin build has that solver unless its feature is left out (pyproject.toml); then the
+option must say so, and the other tests are skipped (an error in CI, see conftest.py).
 """
 
 import discopt.modeling as dm
@@ -10,9 +10,7 @@ import pytest
 from discopt import _rust
 from discopt.solver import _rust_result
 
-built = pytest.mark.skipif(
-    not hasattr(_rust, "solve_model_py"), reason="built without --features solver"
-)
+built = pytest.mark.requires_rust_solver
 
 
 def _nonconvex():
