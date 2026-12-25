@@ -34149,6 +34149,21 @@ def solve_model(
             if obj_val is not None and np.isfinite(obj_val):
                 gap_val = _gap_mod.reported_gap(obj_val, bound_val)
 
+    # #2893: still no bound. The nodes' interval bound of the objective costs one
+    # evaluation, but a node only gets it after its relaxation and its NLP, so a root
+    # that outruns the clock there leaves without it (MINLPLib oil: LP over the size cap,
+    # bound -3.09 or none by where the deadline fell). Over the same box as the fallback
+    # above, and of the same internally minimized objective.
+    if status != "infeasible" and not _bound_is_usable(bound_val):
+        _iv_max = model._objective.sense == ObjectiveSense.MAXIMIZE
+        _iv = _compute_interval_bound(model, _root_lb_snapshot, _root_ub_snapshot, _iv_max)
+        if _bound_is_usable(_iv):
+            bound_val = -_iv if _iv_max else _iv
+            _bound_from_taint_recovery = False
+            _bound_source = "root_relaxation"
+            if obj_val is not None and np.isfinite(obj_val):
+                gap_val = _gap_mod.reported_gap(obj_val, bound_val)
+
     # Re-earn certification on a feasible exit iff a *rigorous* global bound (here
     # the root-relaxation fallback, itself only returned when the objective is
     # validly linearized) meets the incumbent within tolerance — then the

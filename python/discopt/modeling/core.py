@@ -5527,6 +5527,9 @@ def _withdraw_refused_incumbent(result, time_limit, max_nodes) -> None:
     proved_empty = bool(stats.get("spatial/root_proved_empty"))
     if proved_empty:
         result.status = "infeasible"
+        # #1856: no dual bound on an infeasible model. ``__post_init__`` clears it only
+        # for a result built with this status.
+        result._set_bound(None, valid=False)
     else:
         result.status = _status_without_incumbent(
             result.wall_time,

@@ -29924,9 +29924,18 @@ free-column repair, which only the solve's own deadline stopped: on `emfl100_3_3
 then ran for 22 s. A first version that gave the NLP three quarters certified the same four, in 23 to 33 s.
 discopt proves 9 of the 501 continuous nonlinear models convex, 4 of them with a norm (`emfl*`): 2 of those 4 certified
 at 30 s -> 4 of 4, in 8 to 18 s (before: 21 and 28 s for the two). Of the other five, `arki0019`, `arki0020`, `chance` and `chem` stay certified.
-The bound on `emfl050_5_5`, 18.91363, is above MINLPLib's best value 18.91165. That value belongs to a point that meets
-the squared cones only to a tolerance: Clarabel's optimum of the cone program is 18.913632957. The same holds for the
-other three. `DISCOPT_CONVEX_NORM_SLICES=0` restores the earlier order and the declared box. The box is cut with the value of a point
+The bound on `emfl050_5_5`, 18.91363, is above MINLPLib's best value 18.91165. The optimum was enclosed in rational arithmetic, with no solver
+trusted (`discopt_benchmarks/scripts/issue2893_emfl_exact_optimum.py`: a dual vector and a feasible point, both checked exactly):
+
+| model | exact enclosure of the optimum | MINLPLib best | its largest violation of a squared cone | largest shortfall of `t` below the norm | its value once `t` is the norm |
+|---|---|---|---|---|---|
+| `emfl050_3_3` | [10.401752120, 10.401752132] | 10.4017379 | 2.0e-10 | 1.4e-5 | 10.4017548 |
+| `emfl050_5_5` | [18.913632936, 18.913632956] | 18.9116529 | 1.0e-8 | 1.0e-4 | 18.9145688 |
+| `emfl100_3_3` | [18.132653104, 18.132653124] | 18.1323609 | 1.0e-8 | 1.0e-4 | 18.1327477 |
+| `emfl100_5_5` | [32.638190298, 32.638190355] | 32.6381835 | 1.0e-10 | 1.0e-5 | 32.6381931 |
+
+`t**2 >= |v|**2` violated by 1e-8 lets `t` be 1e-4 short where `v` is 0, and the shortfalls add up over the cones. So no feasible point is as good as
+any of the four values, and every bound discopt certified (at most 18.913632446 on `emfl050_5_5`) is below the optimum. `DISCOPT_CONVEX_NORM_SLICES=0` restores the earlier order and the declared box. The box is cut with the value of a point
 that may miss a row by 1e-8, so the bound returned is also capped at that value.
 
 **W6, quotients with a constant numerator (`DISCOPT_RECIPROCAL_ATOMS`, `DISCOPT_KERNEL_UNI_REVERSE`).** Added after the
@@ -30020,20 +30029,27 @@ with or without it.
 
 **Full panel, all of the above together.** All 1,609 MINLPLib models with an `.nl` file, `main` at 636b3c2 against f13f843, 10 s, 3 jobs, arms
 back to back on each model: certified 672 -> 676 (14 gained, 10 lost), nodes on the 662 both certify 212,632 -> 180,378, wall 1,673 -> 1,665 s.
-No wrong value. One bound past a reference, `emfl050_5_5` (W5: the reference point misses the cones). The 24 models that
+No wrong value. One bound past a reference, `emfl050_5_5` (W5: the reference is below the exact optimum). The 24 models that
 differ, at 30 s and 3 repeats: 9 of the 10 lost certify every time, and `gastrans582_warm15` ends at the limit in both arms (0 of 3 on `main`, 2 of 3).
 Of the gained, 10 certify only with the change (`ann_compressor_exp`, `ann_peaks_exp`, `emfl050_3_3`, `emfl050_5_5`, `ex6_2_9`, `_10`, `_11`, `_12`, `_14`,
-`gilbert`). `sfacloc2_2_90` takes 4,338 nodes in every run; `main` takes about 630 in two of three.
+`gilbert`). `sfacloc2_2_90` was first read as a cost of this change, 4,338 nodes against about 630 on `main` in two of three runs. That was wrong: `main` alone takes
+4,338 or 4,440 in 8 of 10 runs, and none of the change's five flags alters the count. `main`'s 630 comes from wall-clock timing inside the solve; which step was not traced.
 
 Of the open models 67 had a tighter bound and 53 a looser one. The 16 most suspicious were repeated, which found one fault: `ex7_2_3` 6,700 -> 2,900, from the
 atoms of W6. A row that also has a quotient of variables is multiplied through by that denominator, so an atom in it is one more
 factor. Such rows are cleared whole again. On the 35 models that rule touches, at 30 s: `ex7_2_3` 7,018 (`main` 7,013), `ghg_2veh`
 3.71 (3.87; 0 without the rule), no certificate lost.
 
-Left looser at 30 s, both in 3-to-7-node searches far from closed, and both from the W6 atoms (`DISCOPT_RECIPROCAL_ATOMS=0` gives `main`'s bound): `hda` -52,890 -> -141,697
-(of -5,964) and `oil` -3.09 -> no bound (of -0.93). The same atoms give `contvar` 171,260 -> 398,543 (of 809,150) and
+Looser at 30 s, both in 3-to-7-node searches, and both from the W6 atoms (`DISCOPT_RECIPROCAL_ATOMS=0` gives `main`'s bound): `hda` -52,890 -> -141,697
+(of -5,964) and `oil` -3.09 -> no bound (of -0.93), before the fix below. At 120 s both are level with `main`: `hda` -6,995.66 in both arms, `oil` -1.3457 against -1.3451. So the relaxation is
+not weaker; the root ends a little later. On `oil` it is over the LP size cap, and the only bound is the interval bound of the
+objective, which a node gets after its relaxation and its NLP. A Python-tree exit that has no bound now evaluates it once over the root box.
+With it `oil` reports -3.0879 again (3 of 3 at 30 s). It is a floor and rarely helps: of the 55 models that end on that tree without a bound at 10 s it gives one more,
+`deb9`, a trivial 0. `ex7_3_6` showed that withdrawing a refused point can turn a result into `infeasible` with its bound still attached; that is cleared now. The same atoms give `contvar` 171,260 -> 398,543 (of 809,150) and
 `ex8_4_8_bnd` 0.24 -> 0.68 (of 3.32). `squfl030-150` has no bound at 30 s where `main` has 31.7 of 430.6, because it is now proved convex and takes the convex
 route, whose root is slower; at 60 s the two are level (259 against 263).
+
+The panel is of f13f843. What came after, the rule for mixed rows and the bound at a bound-less exit, was run on the models it touches, not on the whole corpus.
 
 **How to go on (#2904).** Working down a list of names gave fixes of shrinking reach: W9 adds rows to 2 of 1,128 MINLPLib models. The follow-up
 issue ranks mechanisms over every open MINLPLib model first, and builds only what reaches at least 10 models from 3 families. The other 22:
