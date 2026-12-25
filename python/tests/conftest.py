@@ -407,6 +407,14 @@ _CUTOVER_DEFERRED_TESTS: dict[str, str] = {
 
 
 @pytest.fixture
+def no_presolve_apply(monkeypatch):
+    """Turn the presolve route (``DISCOPT_PRESOLVE_APPLY``, default ON) off, for a test
+    about a component that sees a different model, or another ``algorithm_route``
+    string, when the model is reduced first."""
+    monkeypatch.setenv("DISCOPT_PRESOLVE_APPLY", "0")
+
+
+@pytest.fixture
 def forwarded_budget():
     """Expected ``time_limit`` reaching the default path, net of the #1346 convex check.
 

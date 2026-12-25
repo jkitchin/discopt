@@ -49,6 +49,7 @@ def _solve(m, **kw):
 
 
 @pytest.mark.parametrize("spelling", ["pounce_options", "ipopt_options"])
+@pytest.mark.usefixtures("no_presolve_apply")
 def test_tight_nlp_options_keep_the_native_kernel(spelling):
     r, bypass = _solve(_haverly(), **{spelling: dict(_TIGHT)})
     assert bypass == [], [str(w.message) for w in bypass]

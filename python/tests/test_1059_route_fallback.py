@@ -279,6 +279,7 @@ class TestRouteBudget:
         monkeypatch.setattr(mn, "solve_mip_nlp", spy)
         return seen
 
+    @pytest.mark.usefixtures("no_presolve_apply")
     def test_auto_route_gets_a_fraction_of_the_limit(self, monkeypatch, route_budget):
         """The fixed split, pinned with ``DISCOPT_CONVEX_ROUTE_GUARD=0``.
 

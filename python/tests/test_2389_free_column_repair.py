@@ -443,6 +443,7 @@ def test_curvature_supports_respect_the_termwise_proof_region():
     assert held == -np.inf, held
 
 
+@pytest.mark.usefixtures("no_presolve_apply")
 def test_polish_does_not_resolve_a_residual_refusal(monkeypatch):
     """PR #2393 review: ``min x s.t. (x-3)^2 <= 0`` has a single feasible point, so
     Slater fails and #849's residual gate withholds the certificate (test_945 pins

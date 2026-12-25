@@ -107,6 +107,7 @@ def test_a_wrong_infeasible_claim_is_withdrawn(monkeypatch, early_on):
     assert r.status == "feasible" and r.x and not r.gap_certified
 
 
+@pytest.mark.usefixtures("no_presolve_apply")
 def test_no_trivial_point_verifies_so_nothing_is_attached(monkeypatch, early_on):
     _stub(monkeypatch)
     r = _model(zero_feasible=False).solve(time_limit=30.0)

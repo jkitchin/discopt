@@ -211,6 +211,52 @@ impl PyModelRepr {
         Ok(count)
     }
 
+    /// Whether every row and the objective are built from scalars: each array block is
+    /// read one element at a time. `model_from_repr` rebuilds such a model faithfully;
+    /// it has no form for slices, reductions and array arithmetic.
+    fn is_scalar_dag(&self) -> bool {
+        use discopt_core::expr::{ExprId, ExprNode, IndexSpec};
+        let arena = &self.inner.arena;
+        let mut seen: std::collections::HashSet<ExprId> = std::collections::HashSet::new();
+        let mut stack: Vec<ExprId> = self.inner.constraints.iter().map(|c| c.body).collect();
+        stack.push(self.inner.objective);
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            match arena.get(id) {
+                ExprNode::Constant(_) => {}
+                ExprNode::ConstantArray(_, shape)
+                | ExprNode::Variable { shape, .. }
+                | ExprNode::Parameter { shape, .. } => {
+                    if !shape.is_empty() {
+                        return false;
+                    }
+                }
+                ExprNode::Index { base, index } => {
+                    let rank = match arena.get(*base) {
+                        ExprNode::Variable { shape, .. } => shape.len(),
+                        _ => return false,
+                    };
+                    let full = match index {
+                        IndexSpec::Scalar(_) => rank == 1,
+                        IndexSpec::Tuple(v) => v.len() == rank,
+                        IndexSpec::Multi(_) => false,
+                    };
+                    if !full {
+                        return false;
+                    }
+                }
+                ExprNode::BinaryOp { left, right, .. } => stack.extend([*left, *right]),
+                ExprNode::UnaryOp { operand, .. } => stack.push(*operand),
+                ExprNode::FunctionCall { args, .. } => stack.extend(args.iter().copied()),
+                ExprNode::SumOver { terms } => stack.extend(terms.iter().copied()),
+                ExprNode::MatMul { .. } | ExprNode::Sum { .. } => return false,
+            }
+        }
+        true
+    }
+
     /// Is the objective linear?
     fn is_objective_linear(&self) -> bool {
         self.inner.arena.is_linear(self.inner.objective)
@@ -1797,6 +1843,7 @@ impl PyModelRepr {
         let opts = SubstOptions {
             nonlinear_affine,
             bound_fixed,
+            ..SubstOptions::default()
         };
 
         if !self.complementarities.is_empty() {
@@ -1832,14 +1879,7 @@ impl PyModelRepr {
         // final model too, so no model is held whole twice (MINLPLib
         // acopf_caseactivsg25k_qcqp peaked at 5.7 GB this way, 3.9 GB unreduced).
         let reduced = models.pop().expect("seeded with the input model");
-        models.push(ModelRepr {
-            arena: discopt_core::expr::ExprArena::new(),
-            objective: discopt_core::expr::ExprId(0),
-            objective_sense: reduced.objective_sense,
-            constraints: Vec::new(),
-            variables: reduced.variables.clone(),
-            n_vars: reduced.n_vars,
-        });
+        models.push(variable_table(&reduced));
         Ok((
             PyModelRepr {
                 n_builder_constraints: 0,
@@ -1855,6 +1895,69 @@ impl PyModelRepr {
                 refused: None,
             },
         ))
+    }
+
+    /// Shrink the model (`discopt_core::presolve::shrink`, #2892): bound propagation,
+    /// implied and parallel rows, substitution and integer probing, to a fixed point.
+    ///
+    /// Returns `(reduced_repr, chain, stats)`, `chain` as in :meth:`substitute` and
+    /// `stats` a dict of counts plus `infeasible`. Refuses like :meth:`substitute`.
+    /// `probe=False` skips the probing.
+    #[pyo3(signature = (time_limit=None, probe=true))]
+    fn shrink(
+        &self,
+        py: Python<'_>,
+        time_limit: Option<f64>,
+        probe: bool,
+    ) -> PyResult<(PyModelRepr, PySubstitutionChain, PyObject)> {
+        use discopt_core::presolve::{shrink_model, ShrinkOptions, ShrinkStats};
+
+        let (reduced, chain, st) = if self.complementarities.is_empty() {
+            let mut opts = ShrinkOptions {
+                deadline: time_limit
+                    .filter(|t| t.is_finite() && *t >= 0.0)
+                    .map(|t| std::time::Instant::now() + std::time::Duration::from_secs_f64(t)),
+                ..ShrinkOptions::default()
+            };
+            if !probe {
+                opts.max_probe_rounds = 0;
+            }
+            let inner = &self.inner;
+            let (mut models, chain, st) = py.allow_threads(|| shrink_model(inner, opts));
+            let reduced = models.pop().expect("the result is the last model");
+            models.push(variable_table(&reduced));
+            let chain = PySubstitutionChain {
+                models,
+                chain,
+                refused: None,
+            };
+            (reduced, chain, st)
+        } else {
+            let chain = PySubstitutionChain {
+                models: vec![variable_table(&self.inner)],
+                chain: Vec::new(),
+                refused: Some("model carries complementarity relations".to_string()),
+            };
+            (self.inner.clone(), chain, ShrinkStats::default())
+        };
+        let d = PyDict::new(py);
+        d.set_item("rounds", st.rounds)?;
+        d.set_item("rows_implied", st.rows_implied)?;
+        d.set_item("rows_parallel", st.rows_parallel)?;
+        d.set_item("equalities_merged", st.equalities_merged)?;
+        d.set_item("probed", st.probed)?;
+        d.set_item("probe_fixed", st.probe_fixed)?;
+        d.set_item("probe_equivalences", st.probe_equivalences)?;
+        d.set_item("infeasible", st.infeasible)?;
+        let repr = PyModelRepr {
+            n_builder_constraints: 0,
+            inner: reduced,
+            complementarities: self.complementarities.clone(),
+            initial_point: Vec::new(),
+            suffixes: Vec::new(),
+            array_row_cache: Default::default(),
+        };
+        Ok((repr, chain, d.into_any().unbind()))
     }
 
     /// Evaluate the objective and the maximum constraint/bound violation of a
@@ -1895,6 +1998,18 @@ impl PyModelRepr {
             }
         }
         Ok((obj, max_con, max_bnd))
+    }
+}
+
+/// `model`'s variable table alone, all that a postsolve reads of it.
+fn variable_table(model: &ModelRepr) -> ModelRepr {
+    ModelRepr {
+        arena: discopt_core::expr::ExprArena::new(),
+        objective: discopt_core::expr::ExprId(0),
+        objective_sense: model.objective_sense,
+        constraints: Vec::new(),
+        variables: model.variables.clone(),
+        n_vars: model.n_vars,
     }
 }
 

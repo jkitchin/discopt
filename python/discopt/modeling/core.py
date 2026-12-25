@@ -11852,7 +11852,7 @@ class Model:
 
         _ubm_snapshot = _ubm_use_counts(self)
 
-        # ``DISCOPT_PRESOLVE_APPLY`` (default ``auto``: large models only): solve the model
+        # ``DISCOPT_PRESOLVE_APPLY`` (default ON, ``=0`` opts out): solve the model
         # the Rust presolve's substitution pass reduces it to, and lift the point back
         # (``_presolve_apply``). Only the caller's own top-level solve, with nothing
         # the reduced model cannot carry through (callbacks, a start point, derived
@@ -11860,7 +11860,7 @@ class Model:
         from discopt.modeling import _presolve_apply
 
         if (
-            _presolve_apply.apply_enabled(self)
+            _presolve_apply.apply_enabled()
             and _SOLVE_DEPTH.get() == 1
             and not stream
             and lazy_constraints is None
@@ -12902,6 +12902,7 @@ class Model:
         # whenever the flag is off, the attempt certified, or no tree ran.
         _ck_declined_bound: Optional[float] = None
         _ck_declined_incumbent: Optional[tuple] = None
+        _ck_deferred = False  # the attempt proved the model convex and left it to the route
         # #1346: an EXPLICIT ``solver=`` is a decision, not a hint. Consulting the
         # convex kernel for a route the caller has already ruled out costs them a
         # convexity classification they can never benefit from -- and #911 charges
@@ -12984,6 +12985,7 @@ class Model:
                     last_attempt_seconds,
                     last_declined_bound,
                     last_declined_incumbent,
+                    last_deferred_reason,
                     try_convex_solve,
                 )
 
@@ -13014,6 +13016,7 @@ class Model:
                         _ck_declined_bound = last_declined_bound()
                     if keep_declined_incumbent_enabled():
                         _ck_declined_incumbent = last_declined_incumbent()
+                    _ck_deferred = last_deferred_reason() is not None
             except Exception:
                 _ck_res = None
             if _ck_res is not None:
@@ -13190,6 +13193,37 @@ class Model:
         # them first. A refutation only skips them: ``solve_model`` still runs and
         # proves the infeasibility itself. ``DISCOPT_FBBT_BEFORE_HEURISTICS=0`` opts
         # out. Not on LP / QP / MILP, where none of the phases runs.
+        # #2892: close the infinite bounds of nonlinear factors, before the point
+        # searches and the relaxation, which decline or stay weak on an open factor.
+        # The box is restored on exit and the result is judged on the declared model.
+        # Not with callbacks (their condition on a column shows in no row) or a
+        # caller's start (which may lie past such a bound).
+        if (
+            _x0_flat is None
+            and _warm_start_state is None
+            and solver is None
+            and lazy_constraints is None
+            and incumbent_callback is None
+            and cut_callback is None
+            and node_callback is None
+            and not kwargs.get("decomposition")
+            and _verify_snap is not None
+        ):
+            from discopt._relax.open_factor_bounds import (
+                close_open_factors,
+                open_factor_bounds_enabled,
+            )
+
+            # Deferred to the convex route: proven convex, nothing to relax by envelopes.
+            if open_factor_bounds_enabled() and not _ck_deferred:
+                _n_closed = close_open_factors(
+                    self,
+                    _verify_snap[0],
+                    _t_solve0 + time_limit,
+                    deterministic=bool(deterministic or _deterministic_active()),
+                )
+                if _n_closed:
+                    _logging.getLogger(__name__).info("closed %d open factor bounds", _n_closed)
         _fbbt_refuted = False
         if (
             _x0_flat is None
@@ -13364,7 +13398,13 @@ class Model:
                         # skips the LP dive too, asked before the dive starts: the
                         # solve used to wait for a dive on such a model until its
                         # deadline (7.4 s of 30 s on ball_mk4_10).
-                        _hf_convex = _heur_first_convex_skips_dive(self, time_limit, _t_solve0)
+                        # #2892: a kernel attempt that deferred to the convex route
+                        # above has already proven it, whatever the proof cost: ibs2's
+                        # takes 0.37 s against a 0.25 s cap, and the phase then spent
+                        # the 27 s its route needs 4 of.
+                        _hf_convex = _heur_first_convex_skips_dive(
+                            self, time_limit, _t_solve0, proven=_ck_deferred
+                        )
                         if not _hf_convex:
                             # #2595: the LP-guided dive (``DISCOPT_HEUR_LP_DIVE``,
                             # default ON) starts beside the phase, on a clone, when
@@ -13384,6 +13424,7 @@ class Model:
                                     ),
                                     solve_t0=_t_solve0,
                                     convex_checked=True,
+                                    dive=_dive,
                                 )
                             except BaseException:
                                 if _dive is not None:

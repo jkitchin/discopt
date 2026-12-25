@@ -214,6 +214,11 @@ def test_native_kernel_branching_does_not_depend_on_units(monkeypatch, flag, exp
     # #2430: with the kernel presolve on, its reductions also even out the three trees
     # (35 / 35 / 35 nodes with the absolute-width rule), so it is pinned off here.
     monkeypatch.setenv("DISCOPT_KERNEL_PRESOLVE", "0")
+    # #2892: the plunge is pinned off because it makes the node count follow the LP point,
+    # not only the branching rule. Scale-free, the first splits are the same in all three
+    # units, then the node LP at unit 100 returns another point and the plunge goes the
+    # other way (39 / 39 / 33); with the absolute-width rule it gives 45 / 45 / 45.
+    monkeypatch.setenv("DISCOPT_KERNEL_PLUNGE", "0")
     pool = _pooling()
     nodes, objs = [], []
     for unit in (1, 10, 100):

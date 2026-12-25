@@ -93,6 +93,7 @@ def test_nlp_path_point_stays_inside_its_declared_box():
 
 
 @pytest.mark.smoke
+@pytest.mark.usefixtures("no_presolve_apply")
 def test_bound_relaxation_damage_is_not_bounded_by_the_relaxation_itself():
     """A squared row turns a 1e-8 bound relaxation into a 1e-4 error in ``x``.
 
@@ -128,6 +129,22 @@ def test_bound_relaxation_damage_is_not_bounded_by_the_relaxation_itself():
     assert res.objective >= 3.0 - 1e-6
     # A degenerate feasible set must not come back certified (#849).
     assert res.status != "optimal"
+
+
+@pytest.mark.smoke
+def test_the_presolve_route_certifies_the_squared_row_only_at_its_point(monkeypatch):
+    """The same model on the default path (#2892): propagation pins ``x`` to exactly 3, so
+    there is no NLP and no relaxed box, and a certificate is right. It must be of 3."""
+    monkeypatch.delenv("DISCOPT_PRESOLVE_APPLY", raising=False)
+    m = dm.Model("brf_squared_row")
+    x = m.continuous("x", lb=1.0, ub=10.0)
+    m.subject_to((x - 3.0) ** 2 <= 0.0)
+    m.minimize(x)
+    res = m.solve()
+    assert str(res.algorithm_route).startswith("[presolve-apply")
+    assert float(np.asarray(res.x["x"])) == pytest.approx(3.0, abs=1e-9)
+    assert res.objective == pytest.approx(3.0, abs=1e-9)
+    assert res.bound <= 3.0 + 1e-9
 
 
 @pytest.mark.smoke

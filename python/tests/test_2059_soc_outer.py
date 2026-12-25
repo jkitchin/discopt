@@ -276,6 +276,7 @@ def test_route_switch_agrees_with_the_in_house_master():
 
 
 @pytest.mark.usefixtures("_route_env")
+@pytest.mark.usefixtures("no_presolve_apply")
 def test_a_model_without_a_ball_stays_on_the_in_house_master():
     """The switch is structural: no norm-ball row, no block, no switch (the 47 routed
     syn/rsyn instances, where a HiGHS default failed bar 2, are all of this kind)."""

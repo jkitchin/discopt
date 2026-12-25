@@ -406,10 +406,14 @@ def test_default_on_with_an_opt_out(monkeypatch):
     assert not S._kernel_sublevel_box_enabled()
 
 
+@pytest.mark.parametrize("keep", ["0", "1"])
 @pytest.mark.parametrize("limit", [6, 600])
-def test_only_the_open_box_route_stops_a_stalled_kernel(monkeypatch, limit):
-    """The route passes the stall time; no other kernel run does. It is a share of the
-    run's limit, capped: a share alone costs minutes at a long limit."""
+def test_only_the_open_box_route_stops_a_stalled_kernel(monkeypatch, limit, keep):
+    """The route passes the stall time; no other kernel run does. It is a share of half
+    the budget, capped: a share alone costs minutes at a long limit. The run's own limit is
+    that half, or all of the budget when the run may keep it (#2892)."""
+    monkeypatch.setenv("DISCOPT_KERNEL_SUBLEVEL_KEEP", keep)
+    half = S._KERNEL_CLAMP_BUDGET_FRAC if keep == "1" else 1.0
     from discopt import _rust
 
     stalls: list = []
@@ -426,7 +430,7 @@ def test_only_the_open_box_route_stops_a_stalled_kernel(monkeypatch, limit):
     assert m.solve(time_limit=limit).gap_certified
     assert stalls
     for stall, tree_limit in stalls:
-        share = S._KERNEL_SUBLEVEL_STALL_FRAC * tree_limit
+        share = S._KERNEL_SUBLEVEL_STALL_FRAC * half * tree_limit
         assert stall == pytest.approx(min(share, S._KERNEL_SUBLEVEL_STALL_MAX_S))
         assert (stall < share) is (limit == 600)
     stalls.clear()

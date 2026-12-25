@@ -371,6 +371,10 @@ def publishes_heuristic_stats(solve: _F) -> _F:
         if (
             tuning is not None
             and not kwargs.get("stream")
+            # A nested solve handed its parent's ``tuning=`` (recentring, the presolve
+            # route) finds that same object already published as the ambient one below.
+            # It is still the caller's explicit request, not an absent one.
+            and not (tuning is ambient and _milp_request.get() is not None)
             and _differs_only_in_heuristics(tuning, ambient)
         ):
             # #2668: a ``tuning=`` that changes only ``heur_*`` switches is the

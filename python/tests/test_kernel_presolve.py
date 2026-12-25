@@ -663,6 +663,7 @@ def test_e_cstr_homog_spec_reduces():
 # --- solver integration ---------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("no_presolve_apply")
 def test_solver_flag_routes_main_call_through_presolve(monkeypatch):
     """With ``DISCOPT_KERNEL_PRESOLVE=1`` a kernel-routed solve with a doubleton
     reaches the presolve, and returns the OFF arm's certified optimum."""

@@ -2383,6 +2383,8 @@ def _root_lp_probe_tight_enabled() -> bool:
 # tanksize even at 20k nodes — so we use the NLP heuristics the trusted path already
 # uses to seed its first incumbent.)
 _NATIVE_SEED_HEURISTIC_S = 12.0
+#: And when the solve already holds a verified point (#2892): it then only looks for a better one.
+_NATIVE_SEED_HELD_S = 3.0
 
 #: #2421: the seed's share of the remaining budget under ``DISCOPT_KERNEL_REAL_POW``
 #: (see :func:`_kernel_seed_gate_enabled`).
@@ -4421,6 +4423,7 @@ def _native_kernel_seed(
     source=None,
     nlp_options=None,
     stop_at=None,
+    max_seconds=None,
 ):
     """Return ``(internal_value, point)`` — a genuinely-attained incumbent to seed the
     native solve (``internal_value`` in kernel-internal minimize units, ``point`` the
@@ -4443,10 +4446,11 @@ def _native_kernel_seed(
     ``stop_at`` (#2421, ``DISCOPT_KERNEL_SEED_ROOT_PROBE``): ``(root_bound, tol)``
     in internal units, ``tol`` a function of the incumbent; the first verified
     candidate within ``tol(best)`` of the kernel's root bound (the bound attained)
-    ends the search."""
+    ends the search. ``max_seconds`` caps it below :data:`_NATIVE_SEED_HEURISTIC_S`."""
     # Absolute perf_counter() deadline, so the absolute form (_role2_deadline), not
     # _role2_horizon, whose deterministic value is a *duration* (#2091).
-    deadline = _role2_deadline_inf(time.perf_counter() + float(_NATIVE_SEED_HEURISTIC_S))
+    seed_s = min(_NATIVE_SEED_HEURISTIC_S, math.inf if max_seconds is None else max_seconds)
+    deadline = _role2_deadline_inf(time.perf_counter() + float(seed_s))
     if outer_deadline is not None:
         deadline = min(deadline, float(outer_deadline))
         if _kernel_seed_gate_enabled():
@@ -5066,6 +5070,21 @@ _KERNEL_SUBLEVEL_BOX_MAX_S = 3.0
 #: Python tree needs to certify the model on its own.
 _KERNEL_SUBLEVEL_STALL_FRAC = 1.0 / 3.0
 
+
+def _kernel_sublevel_keep_enabled() -> bool:
+    """``DISCOPT_KERNEL_SUBLEVEL_KEEP`` (#2892; default ON, ``=0`` opts out), read at call
+    time.
+
+    ON: a run on the sublevel box that passes the stall test keeps the solve's remaining
+    budget; the test is taken at the same moment as OFF. OFF: every run ends at half of the
+    budget and the Python tree gets the rest, whether or not the bound was moving. On
+    ``wager`` the kernel certifies in 12 s of tree time and got 8 s of it, after which the
+    Python tree processed 3 nodes."""
+    from discopt._lp_dive import strict_flag
+
+    return strict_flag("DISCOPT_KERNEL_SUBLEVEL_KEEP")
+
+
 #: #2610: and never later than this many seconds. A share alone grows with the caller's
 #: limit, so a stalled run would cost minutes at the default 3600 s. The value is what
 #: the share comes to at the 30 s limit the route was measured at.
@@ -5080,6 +5099,58 @@ _KERNEL_SUBLEVEL_STALL_MAX_S = 5.0
 _KERNEL_SUBLEVEL_SEARCH_MIN_LEFT = 0.5
 
 
+def _heur_first_seed_point(model, n: int, source) -> Optional[np.ndarray]:
+    """The heuristics-first point (#2469) in the first ``n`` columns of the kernel's
+    ``model``, or ``None``. A candidate only: the caller verifies it.
+
+    The point is in the declared model's columns. When the kernel runs on the factorable
+    lift of that model (``source``), the lift's columns are filled in from the rows that
+    define them; without that the kernel searched for a point the solve already held
+    (#2892: ``wager``)."""
+    first = _HEUR_FIRST_SEED.get()
+    if first is None:
+        return None
+    x = np.asarray(first[1], dtype=np.float64).ravel()
+    if first[0] is model:
+        return x[:n].copy() if x.size >= n else None
+    if source is None:
+        return None
+    k = int(source[1])
+    names = [v.name for v in first[0]._variables]
+    if (
+        x.size != k
+        or k > n
+        or [v.name for v in source[0]._variables] != names
+        or [v.name for v in model._variables[: len(names)]] != names
+    ):
+        return None
+    if k == n:
+        return x.copy()
+    from discopt._relax.primal_heuristics import complete_dependent_columns
+    from discopt._tape_nlp_evaluator import build_evaluator, jax_fallback_evaluator
+
+    evaluator = build_evaluator(model, lambda: jax_fallback_evaluator(model))
+    if evaluator.n_variables != n:
+        return None
+    full = np.zeros(n)
+    full[:k] = x
+    return complete_dependent_columns(evaluator, full, np.arange(n) >= k)
+
+
+def _kernel_held_seed_enabled() -> bool:
+    """``DISCOPT_KERNEL_HELD_SEED`` (#2892; default ON, ``=0`` opts out), read at call time.
+
+    ON: a kernel run that starts with the heuristics-first point gives its own seed search
+    :data:`_NATIVE_SEED_HELD_S` instead of :data:`_NATIVE_SEED_HEURISTIC_S`: the search is
+    for a first point, and only a better one is still of use. OFF: the full time regardless.
+    On ``wager`` it took 9 s of a 30 s solve that already held a point. Skipping it was
+    tried: as many certificates, but worse points on 5 of 7 timed-out models that differed,
+    and 20 nodes for 3 on ``nvs14``."""
+    from discopt._lp_dive import strict_flag
+
+    return strict_flag("DISCOPT_KERNEL_HELD_SEED")
+
+
 def _open_box_held_value(model, lb, ub, n_vars, source) -> Optional[float]:
     """The best verified value among the points the solve already holds (early primal,
     heuristics-first, trivial), in internal (minimised, offset-inclusive) units, or
@@ -5091,9 +5162,8 @@ def _open_box_held_value(model, lb, ub, n_vars, source) -> Optional[float]:
         _native_kernel_early_seed(model, sign, 0.0, n_vars, source=source),
         _native_kernel_trivial_seed(model, lb, ub, sign, 0.0, n_vars, source=source),
     ]
-    first = _HEUR_FIRST_SEED.get()
-    if first is not None and first[0] is model and np.asarray(first[1]).shape[0] >= n_vars:
-        point = np.asarray(first[1], dtype=np.float64)[:n_vars].copy()
+    point = _heur_first_seed_point(model, n_vars, source)
+    if point is not None:
         ok, obj = _native_kernel_verify_point(model, point, source=source)
         held.append((sign * float(obj), point) if ok and obj is not None else None)
     values = [float(h[0]) for h in held if h is not None and h[0] is not None]
@@ -5239,7 +5309,12 @@ def _try_native_kernel_sublevel(
     full_lb[:n_vars] = box_lb
     full_ub[:n_vars] = box_ub
     run_limit = float(time_limit)
-    if math.isfinite(run_limit):
+    t_run = time.perf_counter()
+    stall_frac = _KERNEL_SUBLEVEL_STALL_FRAC
+    if _kernel_sublevel_keep_enabled():
+        # Of the whole remaining budget, what the share of half of it comes to.
+        stall_frac *= _KERNEL_CLAMP_BUDGET_FRAC
+    elif math.isfinite(run_limit):
         spent = time.perf_counter() - t_start
         run_limit = spent + _KERNEL_CLAMP_BUDGET_FRAC * max(0.0, run_limit - spent)
     # The posed model when it is the same columns and the producer takes it: the
@@ -5255,11 +5330,9 @@ def _try_native_kernel_sublevel(
         is not None
     ):
         stats["posed_model"] += 1
-        res = rerun(
-            full_lb, full_ub, run_limit, source[0], None, _stall=_KERNEL_SUBLEVEL_STALL_FRAC
-        )
+        res = rerun(full_lb, full_ub, run_limit, source[0], None, _stall=stall_frac)
     else:
-        res = rerun(full_lb, full_ub, run_limit, _stall=_KERNEL_SUBLEVEL_STALL_FRAC)
+        res = rerun(full_lb, full_ub, run_limit, _stall=stall_frac)
     if res is None:
         # Declined on the finite box too, or an exit the kernel route does not accept.
         stats["kernel_none"] += 1
@@ -5274,13 +5347,31 @@ def _try_native_kernel_sublevel(
         and math.isfinite(float(res.bound))
     ):
         discard["bound"] = sign * min(sign * float(res.bound), cutoff)
+    # Its point and its bound both at or below the cutoff: ``min(b_K, cutoff)`` is ``b_K``.
+    holds = (
+        obj is not None
+        and res.bound is not None
+        and res.bound_valid
+        and max(sign * float(obj), sign * float(res.bound)) <= cutoff
+    )
     if res.status == "optimal" and obj is not None and res.bound is not None:
-        if max(sign * float(obj), sign * float(res.bound)) <= cutoff:
+        if holds:
             stats["accepted"] += 1
             return True, res
         stats["above_cutoff"] += 1
         return True, None
     stats["kernel_uncertified"] += 1
+    if (
+        holds
+        and _kernel_sublevel_keep_enabled()
+        and math.isfinite(float(time_limit))
+        and not _tuning().deterministic
+        and time.perf_counter() - t_run > 0.5 * (t_start + float(time_limit) - t_run)
+    ):
+        # #2892: the run passed the stall test and used the budget, so there is no tree
+        # to hand its point and bound to: it is the solve's result.
+        stats["kept_uncertified"] += 1
+        return True, res
     if discard is not None and res.x is not None and obj is not None and math.isfinite(float(obj)):
         # The seed search's own point stays when the kernel run ended on a worse one.
         if "x" not in discard or sign * float(obj) <= incumbent:
@@ -5629,9 +5720,24 @@ def _try_native_spatial_kernel(
 
     # Task 1: obtain a cheap, rigorously-verified feasible seed for the cutoff.
     _t_phase = time.perf_counter()
+    # #2469: the heuristics-first point, re-verified here like the trivial point.
+    _hf = _HEUR_FIRST_SEED.get()
+    if _hf is not None and _hf[0] is not model:
+        HEUR_FIRST_STATS["kernel_seed_other_model"] += 1
+    _hf_seed: tuple = (None, None)
+    _hf_x = _heur_first_seed_point(model, n_orig, source)
+    if _hf_x is not None:
+        _hf_ok, _hf_obj = _native_kernel_verify_point(model, _hf_x, source=source)
+        HEUR_FIRST_STATS["kernel_seed_checked"] += 1
+        if _hf_ok and _hf_obj is not None and math.isfinite(sign * float(_hf_obj) - off):
+            _hf_seed = (sign * float(_hf_obj) - off, _hf_x)
     if _probe_seed is not None:
         initial_incumbent, seed_point = _probe_seed
     else:
+        _seed_max_s = None
+        if _hf_seed[0] is not None and _kernel_held_seed_enabled():
+            HEUR_FIRST_STATS["kernel_seed_search_capped"] += 1
+            _seed_max_s = _NATIVE_SEED_HELD_S
         initial_incumbent, seed_point = _native_kernel_seed(
             model,
             np.asarray(lb, dtype=np.float64)[:n_vars],
@@ -5643,27 +5749,16 @@ def _try_native_spatial_kernel(
             source=source,
             nlp_options=nlp_options,
             stop_at=_seed_stop_at,
+            max_seconds=_seed_max_s,
         )
     # #2436: the trivial point when the seed found nothing better.
     if _trivial_seed[0] is not None and (
         initial_incumbent is None or _trivial_seed[0] < initial_incumbent
     ):
         initial_incumbent, seed_point = _trivial_seed
-    # #2469: the heuristics-first point, re-verified here like the trivial point.
-    _hf = _HEUR_FIRST_SEED.get()
-    if _hf is not None and _hf[0] is not model:
-        HEUR_FIRST_STATS["kernel_seed_other_model"] += 1
-    if _hf is not None and _hf[0] is model and np.asarray(_hf[1]).shape[0] >= n_orig:
-        _hf_x = np.asarray(_hf[1], dtype=np.float64)[:n_orig].copy()
-        _hf_ok, _hf_obj = _native_kernel_verify_point(model, _hf_x, source=source)
-        HEUR_FIRST_STATS["kernel_seed_checked"] += 1
-        if _hf_ok and _hf_obj is not None:
-            _hf_internal = sign * float(_hf_obj) - off
-            if math.isfinite(_hf_internal) and (
-                initial_incumbent is None or _hf_internal < initial_incumbent
-            ):
-                initial_incumbent, seed_point = _hf_internal, _hf_x
-                HEUR_FIRST_STATS["kernel_seed"] += 1
+    if _hf_seed[0] is not None and (initial_incumbent is None or _hf_seed[0] <= initial_incumbent):
+        initial_incumbent, seed_point = _hf_seed
+        HEUR_FIRST_STATS["kernel_seed"] += 1
     # #1656: the pricing callback for every McCormick-tight point, built here so the
     # seed is priced by the same rule (its ``spec`` is updated before the tree runs).
     _pricer = _native_kernel_incumbent_value(
@@ -5950,6 +6045,9 @@ def _try_native_spatial_kernel(
         solve_kwargs["blf_width_share"] = True
     if _kernel_form_row_range_enabled():
         solve_kwargs["form_row_range"] = True
+    # #2892: plunge towards McCormick-tight LP points while the gap is wide.
+    if _kernel_plunge_enabled():
+        solve_kwargs.update(_KERNEL_PLUNGE_KWARGS)
     if _bound_reserve > 0.0:
         solve_kwargs["bound_time_extension_s"] = float(_bound_reserve)
     # #2092: the open-frontier memory budget (``DISCOPT_FRONTIER_MEMORY_MB``).
@@ -14858,7 +14956,11 @@ def _convex_route_preempts_kernel(
         model._convexity_time_budget = min(max(0.2 * float(time_limit), 0.5), 20.0)
         model._solve_deadline = time.perf_counter() + float(time_limit)
     try:
-        method, reason, _opts = _convex_minlp_auto_route(model)
+        # #2892: this probe runs before ``solve_model``'s ``_scoped_deep_recursion``,
+        # so a deep expression needs the same headroom here. On ibs2 the objective's
+        # convexity walk raised ``RecursionError``, which reads as "not proven convex":
+        # the kernel was not deferred, took the whole time limit and solved no node.
+        method, reason, _opts = _run_deep_if_needed(model, lambda: _convex_minlp_auto_route(model))
     except Exception as exc:  # noqa: BLE001 - logged; falls back to the old order
         _warn_fallback_once(
             "convex kernel: route pre-check", exc, "running the convex kernel first"
@@ -17323,6 +17425,33 @@ def _kernel_form_row_range_enabled() -> bool:
     )
 
 
+#: The native kernel's plunge (:func:`_kernel_plunge_enabled`). ``plunge_max_quot`` is
+#: SCIP's ``nodeselection/estimate/maxplungequot``, not a value fitted here.
+_KERNEL_PLUNGE_KWARGS: dict[str, Any] = {
+    "plunge": "narrower",
+    "plunge_min_gap": 1e-3,
+    "plunge_max_quot": 0.25,
+}
+
+
+def _kernel_plunge_enabled() -> bool:
+    """Whether the native spatial kernel plunges (#2892).
+
+    The kernel's only source of points in the tree is a node LP solution that is
+    already feasible, and best-bound order reaches the narrow boxes where that
+    happens last. ON, a processed node's child goes next instead of the heap's
+    best node: the child holding the smaller share of the split column's range
+    (an integer column goes to the side its LP value rounds to). It applies while
+    the gap is above 0.1%, and with an incumbent only to a child within a quarter
+    of the way from the tree's bound to the incumbent (SCIP's ``maxplungequot``).
+
+    Node order only: the reported bound is still the minimum over all open nodes.
+    Measurements are in performance-plan section 236. ``DISCOPT_KERNEL_PLUNGE=0``
+    is the best-bound order used before. Read at call time.
+    """
+    return _env_flag("DISCOPT_KERNEL_PLUNGE", default=True)
+
+
 def _kernel_node_budget(max_nodes: int, max_open: Optional[int]) -> int:
     """The ``max_nodes`` handed to the native spatial kernel (#2472).
 
@@ -19268,7 +19397,7 @@ def _heur_first_proven_convex(model: Model, deadline: float) -> bool:
     return proven_convex_quick(model, deadline=deadline)
 
 
-def _heur_first_convex_skip(model: Model, budget: float, t0: float) -> bool:
+def _heur_first_convex_skip(model: Model, budget: float, t0: float, proven: bool = False) -> bool:
     """Whether the heuristics-first phase skips ``model`` as proven convex (#2490).
 
     Not on a model the syntactic walker proves convex: its solve takes the convex NLP
@@ -19276,10 +19405,11 @@ def _heur_first_convex_skip(model: Model, budget: float, t0: float) -> bool:
     the phase's heuristics (built for nonconvex models) only spend its budget first.
     The proof is charged to the phase (``budget`` from ``t0``): at most
     ``_HEUR_FIRST_CONVEX_FRAC`` of it, and an unproven model runs the phase as before.
-    ``False`` under ``DISCOPT_HEUR_FIRST_CONVEX_SKIP=0``."""
+    ``proven`` says the caller already has the proof. ``False`` under
+    ``DISCOPT_HEUR_FIRST_CONVEX_SKIP=0``."""
     if not _heur_first_convex_skip_enabled():
         return False
-    if not _heur_first_proven_convex(
+    if not proven and not _heur_first_proven_convex(
         model,
         min(
             t0 + _HEUR_FIRST_CONVEX_FRAC * budget,
@@ -19296,7 +19426,7 @@ def _heur_first_convex_skip(model: Model, budget: float, t0: float) -> bool:
 
 
 def _heur_first_convex_skips_dive(
-    model: Model, time_limit: float, solve_t0: Optional[float] = None
+    model: Model, time_limit: float, solve_t0: Optional[float] = None, proven: bool = False
 ) -> bool:
     """:func:`_heur_first_convex_skip` asked by ``Model.solve`` before it starts the
     concurrent LP dive (#2675), with the budget of a phase starting now.
@@ -19312,7 +19442,54 @@ def _heur_first_convex_skips_dive(
     budget = _heur_first_budgets(time_limit, t0, solve_t0)[0]
     if not np.isfinite(budget) or budget <= 0.0:
         return False
-    return _heur_first_convex_skip(model, budget, t0)
+    return _heur_first_convex_skip(model, budget, t0, proven and _heur_first_route_skip_enabled())
+
+
+def _heur_first_route_skip_enabled() -> bool:
+    """``DISCOPT_HEUR_FIRST_ROUTE_SKIP`` (#2892; default ON, ``=0`` opts out), read at call
+    time.
+
+    ON: when the convex kernel has just left the model to the convex-MINLP route, that is
+    the proof the phase's convex skip asks for. OFF: the phase looks for its own, quicker
+    and weaker one. On ``ibs2`` that one takes 0.37 s against its 0.25 s allowance, and the
+    phase and the dive then used 26 s of a 30 s solve whose route needs 4 s."""
+    from discopt._lp_dive import strict_flag
+
+    return strict_flag("DISCOPT_HEUR_FIRST_ROUTE_SKIP")
+
+
+#: The concurrent LP dive the heuristics-first phase asks for a point (#2892).
+_HEUR_FIRST_DIVE: contextvars.ContextVar[Any] = contextvars.ContextVar(
+    "discopt_heur_first_dive", default=None
+)
+
+
+def _heur_first_dive_ends_enabled() -> bool:
+    """``DISCOPT_HEUR_FIRST_DIVE_ENDS`` (#2892; default ON, ``=0`` opts out), read when
+    the phase starts.
+
+    ON: the phase asks the LP dive running beside it (#2595) for a point before each of
+    its own heuristics, and that point ends the phase, as one of its own would. OFF: the
+    dive is read only after the phase has given up. Measured on ``wager`` at 30 s: the
+    dive had its point after 1.6 s and the phase searched on, for nothing, until 18.6 s."""
+    from discopt._lp_dive import strict_flag
+
+    return strict_flag("DISCOPT_HEUR_FIRST_DIVE_ENDS")
+
+
+def _heur_first_dive_answer() -> Optional[tuple[np.ndarray, float, str]]:
+    """The concurrent dive's verified point if it already has one, else ``None``."""
+    dive = _HEUR_FIRST_DIVE.get()
+    if dive is None or not dive.has_point():
+        return None
+    got: Optional[tuple[np.ndarray, float, str]] = dive.result()
+    if got is not None:
+        HEUR_FIRST_STATS["ended_by_lp_dive"] += 1
+        logger.info(
+            "heuristics-first (#2892): ended by the lp_dive point %.2f s after the dive started",
+            time.perf_counter() - dive.t0,
+        )
+    return got
 
 
 def _heur_first_point(
@@ -19321,6 +19498,7 @@ def _heur_first_point(
     nlp_options: Optional[dict] = None,
     solve_t0: Optional[float] = None,
     convex_checked: bool = False,
+    dive: Optional[Union["_ConcurrentLpDive", "_ProcessLpDive"]] = None,
 ) -> Optional[tuple[np.ndarray, float, str]]:
     """The first verified point of the heuristics-first phase (#2469), as
     ``(x_flat, model_objective, heuristic)``, or ``None``.
@@ -19342,7 +19520,26 @@ def _heur_first_point(
     solve's ``time_limit`` counted from ``solve_t0`` (the solve's start; the phase's
     own start when ``None``). ``convex_checked``: the caller already asked
     :func:`_heur_first_convex_skip` and got ``False``, so the phase does not ask again.
+    ``dive`` is the LP dive running beside the phase; its point ends the phase
+    (:func:`_heur_first_dive_ends_enabled`).
     """
+    if dive is not None and _heur_first_dive_ends_enabled():
+        token = _HEUR_FIRST_DIVE.set(dive)
+        try:
+            return _heur_first_phase(model, time_limit, nlp_options, solve_t0, convex_checked)
+        finally:
+            _HEUR_FIRST_DIVE.reset(token)
+    return _heur_first_phase(model, time_limit, nlp_options, solve_t0, convex_checked)
+
+
+def _heur_first_phase(
+    model: Model,
+    time_limit: float,
+    nlp_options: Optional[dict],
+    solve_t0: Optional[float],
+    convex_checked: bool,
+) -> Optional[tuple[np.ndarray, float, str]]:
+    """:func:`_heur_first_point`'s body, with the dive to ask in :data:`_HEUR_FIRST_DIVE`."""
     t0 = time.perf_counter()
     budget, ext, ext_until = _heur_first_budgets(time_limit, t0, solve_t0)
     if not np.isfinite(budget) or budget <= 0.0:
@@ -19787,6 +19984,9 @@ def _heur_first_after_pre(
             break
         if not tuning.heuristic_runs(name):
             continue
+        dived = _heur_first_dive_answer()
+        if dived is not None:
+            return dived
         # Routed (#1187): the phase is not armed under ``deterministic``, so
         # ``_role2_budget`` passes the share through unchanged here.
         cap = _role2_budget(min(share * budget, max(0.0, deadline - time.perf_counter())))
@@ -19825,6 +20025,9 @@ def _heur_first_after_pre(
         now = time.perf_counter()
         start_deadline = min(deadline, now + _HEUR_FIRST_START_FRAC * (deadline - now))
 
+    dived = _heur_first_dive_answer()
+    if dived is not None:
+        return dived
     # The shared start (the NLP relaxation, as each heuristic would compute it) gets
     # at most ``_HEUR_FIRST_START_FRAC`` of the phase: on faclay60 that solve ran 10 s
     # and failed, which left nothing for the heuristics, though subnlp finds a point
@@ -20195,6 +20398,9 @@ def _heur_first_schedule_run(
         # (#2516; an ``nlp_relaxation_iterate`` start is not one).
         if name in _HEUR_FIRST_NEEDS_RELAXATION and ctx.src != "nlp_relaxation":
             continue
+        dived = _heur_first_dive_answer()
+        if dived is not None:
+            return dived
         left = deadline - time.perf_counter()
         if left <= 0.05:
             if starved is not None:
@@ -20468,6 +20674,10 @@ class _ConcurrentLpDive:
         if found:
             self._ledger.record_counts("lp_dive", found=1)
 
+    def has_point(self) -> bool:
+        """Whether the dive has ended with a point (not yet re-verified)."""
+        return not self.thread.is_alive() and self.out is not None
+
     def cancel(self) -> None:
         self.stop.set()
         self._record(False)
@@ -20630,6 +20840,13 @@ class _ProcessLpDive:
         self._ledger.record_call("lp_dive", time.perf_counter() - self.t0)
         if found:
             self._ledger.record_counts("lp_dive", found=1)
+
+    def has_point(self) -> bool:
+        """As :meth:`_ConcurrentLpDive.has_point`."""
+        if self._done or not self.worker.done.is_set() or self.worker.reply is None:
+            return False
+        kind, out = self.worker.reply[:2]
+        return kind == "ok" and out is not None
 
     def cancel(self) -> None:
         if not self._done:

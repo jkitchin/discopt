@@ -39,6 +39,7 @@ import scipy.sparse as sp
 
 from discopt._openmp_guard import OpenMPRuntimeConflictError
 from discopt._relax._numeric import row_bound_excess
+from discopt._relax.separable_rows import SeparableRowEpigraph, separable_rows_enabled
 from discopt._work_budget import WorkBudget
 from discopt.modeling.core import Constraint, Model, ObjectiveSense, SolveResult, VarType
 from discopt.solvers import pounce_incumbent_options, pounce_option_defaults
@@ -997,7 +998,7 @@ class _MasterMILPData:
     #: #2021 §3: first column of the disaggregated split-row epigraph block
     #: (``_PerspectiveRowEpigraph``), or ``None`` when the master has none.
     perspective_row_start: Optional[int] = None
-    perspective_row_epigraph: Optional["_PerspectiveRowEpigraph"] = None
+    perspective_row_epigraph: Optional["_PerspectiveRowEpigraph | SeparableRowEpigraph"] = None
     #: #2059: first column of the norm-ball outer-approximation block
     #: (:class:`~discopt._relax.soc_outer.SocOuterBlock`), or ``None``.
     soc_outer_start: Optional[int] = None
@@ -5093,7 +5094,7 @@ def _build_master_milp_data(
     use_objective_epigraph=None,
     integer_binary_expansion: Optional[_IntegerBinaryExpansion] = None,
     perspective_epigraph: Optional[_PerspectiveEpigraph] = None,
-    perspective_row_epigraph: Optional[_PerspectiveRowEpigraph] = None,
+    perspective_row_epigraph: Optional["_PerspectiveRowEpigraph | SeparableRowEpigraph"] = None,
     soc_outer: Optional["SocOuterBlock"] = None,
     separable: Optional["SeparableEpigraph"] = None,
 ) -> _MasterMILPData:
@@ -5225,9 +5226,14 @@ def _build_master_milp_data(
             b_ub_vals.append(0.0)
     if perspective_row_start is not None:
         assert perspective_row_epigraph is not None
-        for row, rhs in perspective_row_epigraph.all_rows(n_master, perspective_row_start):
-            A_ub_rows.append(row)
-            b_ub_vals.append(rhs)
+        if isinstance(perspective_row_epigraph, SeparableRowEpigraph):
+            for cols, vals, rhs in perspective_row_epigraph.entries(perspective_row_start):
+                A_ub_rows.append_entries(cols, vals)
+                b_ub_vals.append(rhs)
+        else:
+            for row, rhs in perspective_row_epigraph.all_rows(n_master, perspective_row_start):
+                A_ub_rows.append(row)
+                b_ub_vals.append(rhs)
     if soc_outer_start is not None:
         assert soc_outer is not None
         for x_terms, block_terms, rhs in soc_outer.ub_rows:
@@ -5300,8 +5306,11 @@ def _build_master_milp_data(
         bounds_list.extend((0.0, 1e20) for _ in range(n_perspective))
     if perspective_row_start is not None:
         assert perspective_row_epigraph is not None
-        # s_i stands for d_i w_i**2 / z_i >= 0; cost 0 (it is not in the objective).
-        bounds_list.extend((0.0, 1e20) for _ in range(perspective_row_epigraph.n_cols))
+        if isinstance(perspective_row_epigraph, SeparableRowEpigraph):
+            bounds_list.extend(perspective_row_epigraph.bounds)
+        else:
+            # s_i stands for d_i w_i**2 / z_i >= 0; cost 0 (it is not in the objective).
+            bounds_list.extend((0.0, 1e20) for _ in range(perspective_row_epigraph.n_cols))
 
     if soc_outer_start is not None:
         assert soc_outer is not None
@@ -7013,6 +7022,9 @@ _HIGHS_PRIMAL_PHASE_SHARE = 0.2
 #: before the phase was seeded with HiGHS's rows, ended with no point. It stops at the
 #: first point, so only an instance that still has none pays the whole share.
 _MASTER_PRIMAL_FALLBACK_SHARE = 0.4
+#: #2892: most rounds of :func:`_run_master_rounds`, and its share of the remaining time.
+_MASTER_ROUNDS_MAX = 10
+_MASTER_ROUNDS_SHARE = 0.4
 #: #2470: share of the route's budget the in-house tree runs before the phase fires.
 #: An instance the tree certifies before it never runs the phase (``clay0303hfsg``,
 #: certified at ~4 s of 30, took 12 s with the phase run before the tree, and 13 s
@@ -7108,6 +7120,78 @@ def _lp_nlp_bb_late_restart_gate_enabled() -> bool:
         f"DISCOPT_LP_NLP_BB_LATE_RESTART_GATE={raw!r} is not recognized (expected "
         "1/true/yes/on or 0/false/no/off). Refusing rather than silently picking an arm."
     )
+
+
+def _run_master_rounds(
+    lazy_kwargs: dict[str, object],
+    lazy_callback: Callable[[np.ndarray], list[tuple[np.ndarray, float]]],
+    *,
+    mip_start: Callable[[], Optional[np.ndarray]],
+    closed: Callable[[float], bool],
+    pending: Callable[[], Optional[tuple[sp.csr_matrix, np.ndarray]]],
+    use_highs: bool,
+    deadline: float,
+) -> dict[str, object]:
+    """#2892: multi-tree outer approximation on a master whose LP relaxation has converged
+    (:meth:`SeparableRowEpigraph.converge`): solve the MILP, hand its solution to the
+    separator (which solves the fixed NLP and returns the violated rows), add the rows, and
+    repeat until ``closed`` holds for the MILP's value, no row comes back, or ``deadline``.
+    ``pending`` gives further valid rows to add (the tangents at the fixed NLP's solution).
+
+    The lazy tree asks the separator at every incumbent it meets, and the early ones are poor;
+    an optimal solution of a tight master has an assignment close to optimal. ibs2's first
+    one is optimal, where the lazy tree and the HiGHS lazy phase reached 4.5277 in 42 s against
+    4.45285. The rows stay in ``lazy_kwargs``' master; the MILPs' bounds are discarded."""
+    solve: Callable[..., MILPResult]
+    if use_highs:
+        from discopt.solvers.milp_highs import solve_milp as solve_highs
+
+        # The bound is discarded: no presolve-free cross-solve for it.
+        solve = functools.partial(solve_highs, confirm_bound_from=math.inf)
+    else:
+        from discopt.solvers.milp_simplex import solve_milp as solve
+
+    stats: dict[str, object] = {"rounds": 0, "rows": 0, "closed": False}
+    t0 = time.perf_counter()
+    for k in range(_MASTER_ROUNDS_MAX):
+        left = deadline - time.perf_counter()
+        if left <= 0.0:
+            break
+        res = solve(
+            **{
+                key: lazy_kwargs[key]
+                for key in ("c", "A_ub", "b_ub", "A_eq", "b_eq", "bounds", "integrality")
+            },
+            time_limit=left,
+            gap_tolerance=cast(float, lazy_kwargs["gap_tolerance"]),
+            mip_start=mip_start(),
+        )
+        if res.x is None or res.objective is None:
+            break
+        stats["rounds"] = k + 1
+        rows = lazy_callback(np.asarray(res.x, dtype=np.float64)) or []
+        blocks = []
+        if rows:
+            blocks.append(
+                (
+                    sp.csr_matrix(np.asarray([row for row, _ in rows], dtype=np.float64)),
+                    np.array([float(rhs) for _, rhs in rows]),
+                )
+            )
+        more = pending()
+        if more is not None:
+            blocks.append(more)
+        for matrix, values in blocks:
+            stats["rows"] = int(cast(int, stats["rows"])) + values.size
+            lazy_kwargs["A_ub"] = sp.vstack([lazy_kwargs["A_ub"], matrix], format="csr")
+            lazy_kwargs["b_ub"] = np.r_[cast(np.ndarray, lazy_kwargs["b_ub"]), values]
+        if closed(float(res.objective)):
+            stats["closed"] = True
+            break
+        if not blocks:
+            break
+    stats["wall_s"] = round(time.perf_counter() - t0, 3)
+    return stats
 
 
 def _run_highs_primal_phase(
@@ -7688,6 +7772,8 @@ def _oa_node_cut_rounds() -> int:
 
 
 _OA_NODE_CUT_CAP_DEFAULT = 500
+#: #2892: share of the remaining time the root LP loop on a separable epigraph may use.
+_SEPARABLE_LP_SHARE = 0.2
 #: Fractional-node rows per separately cut object under ``DISCOPT_OA_NODE_CUT_CAP_SCALE``.
 _OA_NODE_CUT_ROWS_PER_OBJECT = 8
 
@@ -9085,8 +9171,54 @@ def solve_lp_nlp_bb(
             )
             evaluator._perspective_row_epigraph = perspective_row_epigraph  # type: ignore[attr-defined]
 
+    # #2892: the block-separable extended formulation, in the same master slot; a master
+    # has one of the two (a row with a #2021 split is quadratic, and its block is stronger).
+    separable_epigraph: Optional[SeparableRowEpigraph] = None
+    if (
+        perspective_row_epigraph is None
+        and not shot_profile
+        and not add_slack
+        and master_bound_valid
+        and separable_rows_enabled()
+    ):
+        separable_epigraph = SeparableRowEpigraph.build(
+            model,
+            evaluator,
+            decomp.constraint_senses,
+            decomp.oa_cut_mask if decomp.oa_cut_mask is not None else [True] * n_cons,
+            decomp.lb,
+            decomp.ub,
+            skip=() if soc_outer is None else [r.row for r in soc_outer.rows],
+            # Where the #2895 block below can run, it takes a model without indicators. With
+            # one, the integer rows stay here too: ibs2 has five of each kind, and with the
+            # integer ones on the other block it ended without a certificate (3 of 3).
+            needs_indicator=lazy_backend == "simplex" and _oa_separable_epigraph_enabled(),
+        )
+    row_epigraph: Optional[_PerspectiveRowEpigraph | SeparableRowEpigraph] = (
+        perspective_row_epigraph if separable_epigraph is None else separable_epigraph
+    )
+    if separable_epigraph is not None:
+        node_cut_objects += separable_epigraph.n_cols
+        node_cut_cap = _oa_node_cut_cap(node_cut_objects)
+        # The blocks' cuts at a point imply the row's own tangent there, and the row's can
+        # mix slopes ten orders apart, which costs the master its certificate (ibs2:
+        # ``MilpTinyEntryDecert``). So the row gets no tangent of its own.
+        # :func:`add_split_row_cuts` is the exception.
+        own_rows = [True] * n_cons if decomp.oa_cut_mask is None else list(decomp.oa_cut_mask)
+        for row_index in separable_epigraph.rows:
+            own_rows[row_index] = False
+        decomp = dataclasses.replace(decomp, oa_cut_mask=own_rows)
+        for side in (decomp.lb, decomp.ub):
+            separable_epigraph.add_point(np.where(np.abs(side) < 1e20, side, 0.0))
+        logger.info(
+            "LP/NLP BB: %d blocks of %d separable rows get epigraph columns (#2892)",
+            separable_epigraph.n_cols,
+            len(separable_epigraph.rows),
+        )
+
     # #2895: one epigraph column per convex univariate term of a separable sum, for the
-    # sums no other block already splits. In-house master only, where it was measured.
+    # sums no other block already splits (a row of the #2892 block has left the cut mask).
+    # In-house master only, where it was measured.
     separable: Optional["SeparableEpigraph"] = None
     if (
         lazy_backend == "simplex"
@@ -9162,7 +9294,34 @@ def solve_lp_nlp_bb(
                 require_feasible=True,
             )
 
+    def add_split_row_cuts(x_cut: np.ndarray, row_indices: list[int]) -> None:
+        """#2892: the own tangents of split rows ``x_cut`` violates though no block's cut
+        excludes it. The master meets each block's cut and the linking row to its
+        feasibility tolerance, so a row split into ``k`` blocks may be off by ``k + 1``
+        of them, more than the row's own tolerance."""
+        mask = [False] * n_cons
+        for k in row_indices:
+            mask[k] = True
+        _add_oa_cuts(
+            evaluator,
+            x_cut,
+            n_vars,
+            n_cons,
+            decomp.constraint_senses,
+            oa_A_rows,
+            oa_b_rows,
+            True,
+            mask,
+            False,
+            equality_relaxation=equality_relaxation,
+            oa_cut_relaxable=oa_cut_relaxable,
+            cut_provenance=cut_provenance,
+            rows=row_indices,
+        )
+
     def add_oa_cuts_at(x_cut: np.ndarray) -> None:
+        if separable_epigraph is not None:
+            separable_epigraph.add_point(x_cut)
         _add_oa_cuts(
             evaluator,
             x_cut,
@@ -9368,7 +9527,7 @@ def solve_lp_nlp_bb(
             use_objective_epigraph=(not decomp.obj_is_linear and decomp.oa_objective_is_convex),
             integer_binary_expansion=integer_binary_expansion,
             perspective_epigraph=perspective_epigraph,
-            perspective_row_epigraph=perspective_row_epigraph,
+            perspective_row_epigraph=row_epigraph,
             soc_outer=soc_outer,
             separable=separable,
         )
@@ -9376,6 +9535,41 @@ def solve_lp_nlp_bb(
     #: #2895: set once the plain rounds have taken the master over from the tree.
     finishing = [False]
     master = _master_from_pool()
+
+    def share_deadline(share: float) -> float:
+        """When a #2892 step that may use ``share`` of the time left has to stop: under
+        ``deterministic`` the solve's own deadline (its round limit ends it), so that the
+        master does not depend on machine speed (#912)."""
+        from discopt.solver_tuning import deterministic_active, saturate_role2
+
+        left = _remaining_wall(t_start, time_limit)
+        if not deterministic_active():
+            left = saturate_role2(share * left, share)
+        return time.perf_counter() + left
+
+    if separable_epigraph is not None and master.perspective_row_start is not None:
+        t_lp = time.perf_counter()
+        tangents = separable_epigraph.converge(
+            master.c,
+            sp.csr_matrix(master.A_ub),
+            np.asarray(master.b_ub, dtype=np.float64),
+            None if master.A_eq is None else sp.csr_matrix(master.A_eq),
+            master.b_eq,
+            master.bounds,
+            master.perspective_row_start,
+            share_deadline(_SEPARABLE_LP_SHARE),
+            use_highs=highs_available(),
+        )
+        if tangents is not None:
+            master.A_ub = sp.vstack([sp.csr_matrix(master.A_ub), tangents[0]], format="csr")
+            master.b_ub = np.concatenate([np.asarray(master.b_ub).ravel(), tangents[1]])
+        logger.info(
+            "LP/NLP BB: %d LP rounds on the separable epigraph added %d tangents in %.2fs",
+            separable_epigraph.lp_rounds,
+            0 if tangents is None else tangents[1].size,
+            time.perf_counter() - t_lp,
+        )
+        remaining = max(float(time_limit) - (time.perf_counter() - t_start), 0.0)
     #: OA cut rows the master was built with (#2223 mask); the list keeps growing.
     n_oa_rows_in_master = len(oa_A_rows)
     #: Perspective epigraph rows already in the master. The build below takes
@@ -9424,12 +9618,12 @@ def solve_lp_nlp_bb(
             perspective_epigraph.dormant.discard(row_index)
         return rows
 
-    def collect_new_lazy_cuts(
-        start: int, master_x: np.ndarray, *, at_incumbent: bool = False
+    def collect_violated_oa_rows(
+        start: int, master_x: np.ndarray
     ) -> list[tuple[np.ndarray, float]]:
-        rows: list[tuple[np.ndarray, float]] = list(collect_new_perspective_rows(master_x))
+        """The stored OA rows from ``start`` on that ``master_x`` violates."""
+        rows: list[tuple[np.ndarray, float]] = []
         n_master = len(master.c)
-        master_x = np.asarray(master_x, dtype=np.float64)
         x_finite = bool(np.isfinite(master_x).all())
         for idx in range(start, len(oa_A_rows)):
             relaxable = bool(oa_cut_relaxable[idx]) if idx < len(oa_cut_relaxable) else True
@@ -9466,12 +9660,41 @@ def solve_lp_nlp_bb(
                 row = np.zeros(n_master, dtype=np.float64)
                 row[cols] = vals
                 rows.append((row, rhs))
+        return rows
+
+    def collect_new_lazy_cuts(
+        start: int, master_x: np.ndarray, *, at_incumbent: bool = False
+    ) -> list[tuple[np.ndarray, float]]:
+        rows: list[tuple[np.ndarray, float]] = list(collect_new_perspective_rows(master_x))
+        n_master = len(master.c)
+        master_x = np.asarray(master_x, dtype=np.float64)
+        rows.extend(collect_violated_oa_rows(start, master_x))
         # #2021 §3: at an incumbent a returned row REJECTS the point and rebuilds
         # the HiGHS tree. A split-row epigraph row can be violated through its
         # auxiliary ``s`` columns alone, with the incumbent's ``x`` feasible, so
         # there it rides only on a restart something else already forces; the
         # LP-relaxation rounds (``at_incumbent=False``) separate it unconditionally.
-        if not at_incumbent or rows:
+        # A separable block (#2892) carries its rows' only cuts, so there a point that
+        # violates one of those rows is separated too.
+        if separable_epigraph is not None:
+            broken = separable_epigraph.violated(master_x, evaluator) if at_incumbent else []
+            if not at_incumbent or rows or broken:
+                rows.extend(
+                    separable_epigraph.separate(
+                        master_x,
+                        n_vars,
+                        n_master,
+                        cast(int, master.perspective_row_start),
+                        tol=1e-9 if at_incumbent else 1e-6,
+                    )
+                )
+            if broken and not rows:
+                first = len(oa_A_rows)
+                broken = separable_epigraph.scaled_rows(master_x[:n_vars], evaluator, broken)
+                if broken:
+                    add_split_row_cuts(master_x[:n_vars], broken)
+                    rows.extend(collect_violated_oa_rows(first, master_x))
+        elif not at_incumbent or rows:
             rows.extend(collect_split_row_epigraph_rows(master_x))
         if separable is not None and master.separable_start is not None:
             # At an incumbent a term column below its term matters only when the sum it
@@ -9624,6 +9847,8 @@ def solve_lp_nlp_bb(
                     constraint_convex_mask=decomp.oa_constraint_mask,
                 )
                 if x_feas is not None:
+                    if separable_epigraph is not None:
+                        separable_epigraph.add_point(x_feas)
                     _add_feasibility_cuts(
                         evaluator,
                         x_feas,
@@ -9999,6 +10224,43 @@ def solve_lp_nlp_bb(
         mip_start=master_mip_start,
         **lazy_kwargs_offer,
     )
+    master_rounds_stats: dict[str, object] = {}
+    if separable_epigraph is not None:
+        master_rounds_stats = _run_master_rounds(
+            lazy_kwargs,
+            lazy_callback,
+            mip_start=lambda: (
+                None
+                if incumbent is None
+                else _extend_master_mip_start(
+                    master,
+                    n_vars=n_vars,
+                    mip_start=incumbent,
+                    mip_start_objective=_master_objective_from_evaluator(incumbent_obj),
+                )
+            ),
+            closed=lambda value: (
+                incumbent_obj is not None
+                and (lb := _master_bound_internal(value)) is not None
+                and _compute_gap(lb, incumbent_obj) <= gap_tolerance
+            ),
+            pending=lambda: separable_epigraph.pending(
+                len(master.c), cast(int, master.perspective_row_start)
+            ),
+            use_highs=highs_available(),
+            deadline=share_deadline(_MASTER_ROUNDS_SHARE),
+        )
+        logger.info("LP/NLP BB master rounds (#2892): %s", master_rounds_stats)
+        master.A_ub = cast(sp.csr_matrix, lazy_kwargs["A_ub"])
+        master.b_ub = cast(np.ndarray, lazy_kwargs["b_ub"])
+        lazy_kwargs["time_limit"] = max(float(time_limit) - (time.perf_counter() - t_start), 0.0)
+        if incumbent is not None:
+            lazy_kwargs["mip_start"] = _extend_master_mip_start(
+                master,
+                n_vars=n_vars,
+                mip_start=incumbent,
+                mip_start_objective=_master_objective_from_evaluator(incumbent_obj),
+            )
     # All three masters now carry the progress check-in; only the fractional-node
     # hook is backend-specific.
     lazy_kwargs["terminate_callback"] = callback_terminate

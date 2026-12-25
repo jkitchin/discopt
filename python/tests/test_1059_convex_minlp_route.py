@@ -239,6 +239,7 @@ class TestRouteDispatch:
         assert (result.algorithm_route or "").startswith("miqp-bb:"), result.algorithm_route
 
     @pytest.mark.requires_highs
+    @pytest.mark.usefixtures("no_presolve_apply")
     def test_auto_route_is_recorded_on_the_result(self, monkeypatch):
         """The routing decision must be visible, not silent."""
         monkeypatch.setenv(ROUTE_ENV, "1")
@@ -247,6 +248,7 @@ class TestRouteDispatch:
         assert result.algorithm_route is not None
         assert result.algorithm_route.startswith("mip-nlp/lp_nlp_bb:"), result.algorithm_route
 
+    @pytest.mark.usefixtures("no_presolve_apply")
     def test_route_off_leaves_the_field_unset(self, monkeypatch):
         """The opt-out must restore the pre-graduation behaviour exactly."""
         monkeypatch.setenv(ROUTE_ENV, "0")
@@ -278,6 +280,7 @@ class TestRoutedMasterEngine:
             monkeypatch.setattr(milp_highs, name, _counting)
         return calls
 
+    @pytest.mark.usefixtures("no_presolve_apply")
     def test_default_solve_runs_the_master_on_highs(self, monkeypatch):
         monkeypatch.setenv(ROUTE_ENV, "1")
         monkeypatch.setenv(MASTER_ENV, "highs")

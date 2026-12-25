@@ -439,6 +439,7 @@ class TestRouteBudgetWiring:
         monkeypatch.setattr(mn, "solve_mip_nlp", spy)
         return seen
 
+    @pytest.mark.usefixtures("no_presolve_apply")
     def test_the_guarded_route_gets_the_whole_limit_and_the_hook(self, monkeypatch, route_budget):
         """This is the #1066 change: no wall, a guard instead. "Whole" is what is
         left of the limit when the route starts (#2470)."""
@@ -452,6 +453,7 @@ class TestRouteBudgetWiring:
         assert isinstance(hook, _RouteProgressGuard)
         assert hook.checkpoint == route_budget(20.0, _CONVEX_ROUTE_BUDGET_FRACTION)
 
+    @pytest.mark.usefixtures("no_presolve_apply")
     def test_the_flag_off_reproduces_the_1059_split_exactly(self, monkeypatch, route_budget):
         monkeypatch.setenv(ROUTE_ENV, "1")
         monkeypatch.setenv(GUARD_ENV, "0")

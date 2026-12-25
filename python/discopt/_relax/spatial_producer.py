@@ -503,6 +503,24 @@ def _pinned_base_enabled() -> bool:
     return _env_flag("DISCOPT_KERNEL_PINNED_BASE", default=True)
 
 
+def _power_rows_enabled() -> bool:
+    """#2892: ``DISCOPT_KERNEL_POWER_ROWS`` -- claim a one-column power's envelope
+    (monomial, affine square, negative or real power) by the build's record
+    (``atom_emit_rows``) when more than 4 rows share its support.
+
+    A model row over the power and its own column (``x**2 - x <= 5``) has the support of
+    an envelope row, so the count is 5 and one such row used to decline the whole model.
+    Under the flag the recorded 4 are the term's, and the others stay fixed rows, validated
+    box-independent like every other: the ``DISCOPT_KERNEL_SQUARE_ROWS`` rule for one
+    column. Such rows are what substituting a variable out leaves behind: on the
+    gastrans582 models as SCIP presolves them the LP dive ran on the serial Python engine
+    for this reason. Default ON (#2892, performance-plan section 236.2); ``=0`` restores the
+    decline."""
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_KERNEL_POWER_ROWS", default=True)
+
+
 def _square_rows_enabled() -> bool:
     """#2423: ``DISCOPT_KERNEL_SQUARE_ROWS`` -- claim a multi-column square's envelope
     by the build's record (``square_emit_rows``) when more than 4 rows share its
@@ -888,6 +906,10 @@ def _subbox_probe(lb: np.ndarray, ub: np.ndarray) -> Optional[tuple[np.ndarray, 
 _LP_INF = 1e20
 
 
+#: The kernel holds a monomial's exponent in an ``i32``.
+_MAX_KERNEL_POWER = 2**31 - 1
+
+
 def build_spatial_kernel_spec(
     model,
     bounds: Optional[tuple] = None,
@@ -1271,6 +1293,27 @@ def build_spatial_kernel_spec(
                 return None
             return rows
 
+        _power_rows = _power_rows_enabled()
+
+        def _own_rows(aux: int, rows: list[int]) -> list[int]:
+            """The 4 of ``rows`` that the build recorded as ``aux``'s envelope, when there
+            are more than 4 and both builds recorded the same (``_power_rows``)."""
+            own = tuple(rel.atom_emit_rows.get(int(aux), ()))
+            if (
+                _power_rows
+                and len(rows) > 4
+                and len(own) == 4
+                and own == tuple(rel_real.atom_emit_rows.get(int(aux), ()))
+                and set(own) <= set(rows)
+            ):
+                return list(own)
+            return rows
+
+        def _claim_power(aux: int, var: int) -> Optional[list[int]]:
+            """The 4 envelope rows of a power of one column, else ``None``."""
+            rows = _own_rows(aux, _claim(aux, (var,), None) or [])
+            return rows if len(rows) == 4 else _claim(aux, (var,), 4)
+
         claimed_aux: set[int] = set()
 
         def _push(kind, i, j, out, p, coeff, cst, rows):
@@ -1428,7 +1471,7 @@ def build_spatial_kernel_spec(
             ):
                 pinned_rows.update(int(r) for r in slots)
                 return [int(r) for r in slots]
-            return _claim(w, (i,), 4)
+            return _claim_power(w, i)
 
         for (i, p), w in rel.monomial_map.items():
             if int(w) in claimed_aux:
@@ -1457,7 +1500,7 @@ def build_spatial_kernel_spec(
         for (j, w), (coeff, cst) in rel.affine_square_map.items():
             if int(w) in claimed_aux:
                 continue
-            rows = _claim(w, (j,), 4)
+            rows = _claim_power(w, j)
             if rows is None:
                 return _no(log, "affine square: envelope rows not claimed")
             _push(2, j, -1, w, 0, coeff, cst, rows)
@@ -1554,7 +1597,7 @@ def build_spatial_kernel_spec(
             rows = _claim(w, (var,), None)
             if rows is None:
                 return _no(log, "affine power: envelope rows not claimed")
-            rows = [r for r in rows if _row_support(r) == {int(var), int(w)}]
+            rows = _own_rows(w, [r for r in rows if _row_support(r) == {int(var), int(w)}])
             if len(rows) != 4:
                 return _no(log, f"affine power: {len(rows)} envelope rows, want 4")
             _push(4, var, -1, w, int(p), coeff, cst, rows)
@@ -1567,7 +1610,7 @@ def build_spatial_kernel_spec(
             rows = _claim(w, (var,), None)
             if rows is None:
                 return _no(log, "real power: envelope rows not claimed")
-            rows = [r for r in rows if _row_support(r) == {int(var), int(w)}]
+            rows = _own_rows(w, [r for r in rows if _row_support(r) == {int(var), int(w)}])
             if len(rows) != 4:
                 return _no(log, f"real power: {len(rows)} envelope rows, want 4")
             _push(4, var, -1, w, int(p) if float(p).is_integer() else 0, coeff, cst, rows)
@@ -1894,6 +1937,9 @@ def build_spatial_kernel_spec(
             # Every ``_push`` after ``tpexp`` was sized appends to it; a mismatch is a
             # producer defect, and a dropped exponent would be read as ``p = 0``.
             raise AssertionError(f"term_pexp misaligned: {len(tpexp)} vs {len(tk)} terms")
+
+        if any(abs(p) > _MAX_KERNEL_POWER for p in tp):
+            return _no(log, "integer power beyond the kernel's 32-bit exponent")
 
         return dict(
             n_cols=ncol,

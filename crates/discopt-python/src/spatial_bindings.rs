@@ -37,7 +37,8 @@ use discopt_core::bnb::spatial_kernel::{
 use discopt_core::bnb::spatial_propagate::propagate_spec_fixpoint;
 use discopt_core::bnb::spatial_tree::{
     solve_spatial_tree_proved, spatial_branch_pick, BoxProofFn, IncumbentPrice, IncumbentValueFn,
-    LnsHook, LnsHookCall, NodeObservation, NodeObserver, PrimalHook, SpatialTreeConfig, TreeStatus,
+    LnsHook, LnsHookCall, NodeObservation, NodeObserver, PlungeRule, PrimalHook, SpatialTreeConfig,
+    TreeStatus,
 };
 use discopt_core::lp::simplex::LpStatus;
 use discopt_core::lp::simplex::SimplexOptions;
@@ -76,6 +77,7 @@ use std::time::{Duration, Instant};
     dual_proof_propagation=false, node_lp_slack_retry=false, held_width_share=false, blf_width_share=false, form_row_range=false, term_pexp=None, uni_ptr=None, uni_cols=None, uni_coeffs=None,
     uni_meta=None, norm_spec=None, obj_floor=None, uni_branch_through=false, blf_square=None, monomial_hold_big=true,
     lns_hook=None, lns_hook_every=0, box_proof=None, minor_cut_rounds_root=0, mip_cut_rounds_root=0,
+    plunge="off", plunge_min_gap=f64::INFINITY, plunge_max_quot=0.25,
 ))]
 pub fn solve_spatial_tree_py<'py>(
     py: Python<'py>,
@@ -203,6 +205,10 @@ pub fn solve_spatial_tree_py<'py>(
     minor_cut_rounds_root: usize,
     // #2904: `SpatialTreeConfig::mip_cut_rounds_root`.
     mip_cut_rounds_root: usize,
+    // #2892: `SpatialTreeConfig::plunge` -- off | wider | narrower | down | up.
+    plunge: &str,
+    plunge_min_gap: f64,
+    plunge_max_quot: f64,
 ) -> PyResult<Bound<'py, PyDict>> {
     let mut spec = build_spec(
         n_cols,
@@ -330,6 +336,23 @@ pub fn solve_spatial_tree_py<'py>(
     if !(0.0..=1.0).contains(&spatial_midpull) {
         return Err(PyValueError::new_err("spatial_midpull must be in [0, 1]"));
     }
+    if !(plunge_min_gap >= 0.0 && plunge_max_quot >= 0.0) {
+        return Err(PyValueError::new_err(
+            "plunge_min_gap and plunge_max_quot must be non-negative and not NaN",
+        ));
+    }
+    let plunge = match plunge {
+        "off" => PlungeRule::Off,
+        "wider" => PlungeRule::Wider,
+        "narrower" => PlungeRule::Narrower,
+        "down" => PlungeRule::Down,
+        "up" => PlungeRule::Up,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "plunge must be off, wider, narrower, down or up, got {other:?}"
+            )))
+        }
+    };
     let cfg = SpatialTreeConfig {
         max_nodes,
         deadline,
@@ -379,6 +402,9 @@ pub fn solve_spatial_tree_py<'py>(
         held_width_share,
         blf_width_share,
         form_row_range,
+        plunge,
+        plunge_min_gap,
+        plunge_max_quot,
     };
     // The node LP's start basis (`SimplexOptions::cold_dual_start`, default OFF,
     // set from `DISCOPT_LP_COLD_DUAL_START`). Everything else is the default.
@@ -1274,7 +1300,11 @@ fn build_spec(
             1 => EnvTerm::Monomial {
                 i: ti[k] as usize,
                 s: tout[k] as usize,
-                p: tp[k] as i32,
+                // Refused, not truncated: `x^(2^32 + 2)` would become `x^2`, whose
+                // envelope rows are not valid for it.
+                p: i32::try_from(tp[k]).map_err(|_| {
+                    PyValueError::new_err(format!("term_p[{k}] = {} exceeds i32", tp[k]))
+                })?,
                 hold_big: uni.monomial_hold_big,
             },
             2 => EnvTerm::AffineSquare {

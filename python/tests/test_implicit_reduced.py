@@ -288,7 +288,9 @@ def test_reduced_budgeted_run_is_sound(build):
     full = build("full_space").solve(time_limit=60)
     assert full.status == "optimal" and full.gap_certified
     red = build("reduced").solve(max_nodes=8, deterministic=True, time_limit=60)
-    assert red.status in ("feasible", "optimal")
+    # Which of the three depends on the node order within the 8 nodes (#2892's plunge
+    # leaves the reactor at the limit); the point and the bound are what is checked.
+    assert red.status in ("feasible", "optimal", "node_limit")
     assert red.objective == pytest.approx(full.objective, rel=1e-4, abs=1e-6)
     assert red.bound <= full.objective + 1e-6
     assert sum(v.size for v in build("reduced")._variables) == 2
