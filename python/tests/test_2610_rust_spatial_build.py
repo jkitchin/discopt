@@ -277,3 +277,36 @@ def test_refuses_by_name(body, kind):
     s, why = build_spatial_spec_py(readonly_model_repr(m), np.ones(3), 2 * np.ones(3))
     assert s is None
     assert why.split(":")[0] == kind
+
+
+def test_the_crate_searches_with_the_options_of_the_default_solve(monkeypatch):
+    """``default_tree_config`` is a copy of what ``solver.py`` passes to the kernel; four
+    options moved in Python and not there (#2610)."""
+    import os
+    import re
+
+    from discopt import solver as s
+
+    for name in [n for n in os.environ if n.startswith("DISCOPT_KERNEL_")]:
+        monkeypatch.delenv(name)
+    source = Path(__file__).parents[2] / "crates/discopt-core/src/bnb/spatial_solve.rs"
+    body = source.read_text().split("pub fn default_tree_config")[1].split("\n}\n")[0]
+    rust = dict(re.findall(r"^ {8}(\w+): ([\w.]+),$", body, re.M))
+    cut, uni = s._kernel_convex_cut_rounds(), s._kernel_uni_tangent_cut_rounds()
+    python = {
+        "pseudocost_branching": s._kernel_pseudocost_branching_enabled(),
+        "pseudocost_reliability": s._kernel_pseudocost_reliability(),
+        "inference_weight": s._kernel_inference_branching_enabled() * s._KERNEL_INFERENCE_WEIGHT,
+        "strong_branch_warm": s._kernel_strong_branch_warm_enabled(),
+        "cut_rounds_root": cut[0],
+        "cut_rounds_node": cut[1],
+        "cut_split_forms": s._kernel_convex_cut_split(),
+        "uni_cut_rounds_root": uni[0],
+        "uni_cut_rounds_node": uni[1],
+        "minor_cut_rounds_root": s._kernel_minor_cut_rounds(),
+        "int_fix_probe": s._kernel_int_probe_enabled(),
+        **s._kernel_spatial_branching_kwargs(),
+    }
+    got = {k: {"true": True, "false": False}.get(v) for k, v in rust.items()}
+    got = {k: float(rust[k]) if v is None else v for k, v in got.items()}
+    assert {k: got.get(k) for k in python} == python
