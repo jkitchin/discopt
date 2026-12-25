@@ -90,6 +90,14 @@ fn split(model: &ModelRepr, root: ExprId) -> Option<(Poly, BTreeSet<usize>)> {
     Some((sum, pinned))
 }
 
+fn opposite(sense: ConstraintSense) -> ConstraintSense {
+    match sense {
+        ConstraintSense::Eq => ConstraintSense::Eq,
+        ConstraintSense::Le => ConstraintSense::Ge,
+        ConstraintSense::Ge => ConstraintSense::Le,
+    }
+}
+
 /// `model` with its box halved once per independent change of sign.
 pub(crate) fn halved(model: &ModelRepr) -> Option<Halved> {
     let n = model.n_vars;
@@ -108,8 +116,8 @@ pub(crate) fn halved(model: &ModelRepr) -> Option<Halved> {
     let (goal, pinned) = split(model, model.objective)?;
     equations.extend(goal.0.keys().map(odd));
     equations.extend(pinned.into_iter().map(|j| Equation::from([j])));
-    // The rows with only odd monomials by what they say of `p`, whose first
-    // coefficient is made 1: `p <= c` and `p >= -c` belong together.
+    // The rows of polynomials by what they say of `p`, whose first coefficient is made
+    // positive: `p <= c` and `p >= -c`, or `-p <= c`, belong together.
     let mut rows: Vec<(Terms, ConstraintSense, Q)> = Vec::new();
     for c in &model.constraints {
         let (mut p, pinned) = split(model, c.body)?;
@@ -127,7 +135,14 @@ pub(crate) fn halved(model: &ModelRepr) -> Option<Halved> {
         }
         let mut p: Vec<(Monomial, Q)> = p.0.into_iter().collect();
         p.sort();
-        rows.push((p, c.sense, rhs));
+        let turned = p.first().is_some_and(|t| t.1 < Q::zero());
+        if !turned {
+            rows.push((p, c.sense, rhs));
+            continue;
+        }
+        p.iter_mut().for_each(|t| t.1 = -&t.1);
+        let sense = opposite(c.sense);
+        rows.push((p, sense, -rhs));
     }
     // Which rows have a partner.
     let mut ends: HashMap<&Terms, Vec<(ConstraintSense, &Q)>> = HashMap::new();
@@ -135,11 +150,7 @@ pub(crate) fn halved(model: &ModelRepr) -> Option<Halved> {
         ends.entry(p).or_default().push((*sense, rhs));
     }
     for (p, sense, rhs) in &rows {
-        let other = match sense {
-            ConstraintSense::Eq => ConstraintSense::Eq,
-            ConstraintSense::Le => ConstraintSense::Ge,
-            ConstraintSense::Ge => ConstraintSense::Le,
-        };
+        let other = opposite(*sense);
         let partner = ends[p].iter().any(|(s, r)| *s == other && **r == -rhs);
         let mut all = p.iter().map(|(m, _)| odd(m));
         if !partner {
@@ -218,6 +229,27 @@ mod tests {
         let there = h.mirror(vec![-0.1, -0.2, -0.3, -0.4, -0.5, -0.6, 1.0]);
         assert!(h.flips.iter().all(|f| there[f.0] > 0.0));
         assert_eq!(there[6], 1.0);
+    }
+
+    /// The two sides of `|x + y| <= 1`, written either way round.
+    #[test]
+    fn rows_pair_up_whatever_their_sign() {
+        for (turn, side, paired) in [(1.0, 1.0, true), (-1.0, 1.0, true), (-1.0, 2.0, false)] {
+            let mut m = Model::new();
+            let x = variables(&mut m, 2, 3.0);
+            let inf = f64::INFINITY;
+            m.add_constraint(-inf, x[0] + x[1], 1.0).unwrap();
+            let (lower, upper) = if turn > 0.0 {
+                (-side, inf)
+            } else {
+                (-inf, side)
+            };
+            m.add_constraint(lower, turn * x[0] + turn * x[1], upper)
+                .unwrap();
+            m.set_objective(ObjectiveSense::Minimize, x[0] * x[1])
+                .unwrap();
+            assert_eq!(halved(&repr(&m)).is_some(), paired, "{turn} {side}");
+        }
     }
 
     /// Random small models: the same optimum with half of the box, from grids.

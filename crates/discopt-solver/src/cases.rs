@@ -81,6 +81,13 @@ pub(crate) fn solve(
     search.run()
 }
 
+/// The bound a node's answer gives. An infinite one says that nothing is there, which only
+/// the status may say.
+fn bound_said(status: SolveStatus, bound: Option<f64>) -> f64 {
+    let believed = |b: &f64| b.is_finite() || status == SolveStatus::Infeasible;
+    bound.filter(believed).unwrap_or(f64::NEG_INFINITY)
+}
+
 impl Search<'_> {
     fn run(&self) -> Result<Solution, Refusal> {
         let mut run = Run::new(self.opts);
@@ -179,7 +186,7 @@ impl Search<'_> {
         let sign = sign(self.base);
         Ok(Answer {
             status: s.status,
-            bound: s.bound.map_or(f64::NEG_INFINITY, |b| sign * b),
+            bound: bound_said(s.status, s.bound.map(|b| sign * b)),
             point: s.objective.map(|v| sign * v).zip(s.x),
         })
     }
@@ -257,5 +264,20 @@ impl Search<'_> {
                 .max(by(v - row.upper, row.upper))
                 .max(0.0),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_infinite_bound_does_not_prune_an_open_node() {
+        let (inf, open) = (f64::INFINITY, SolveStatus::Unresolved);
+        assert_eq!(bound_said(open, Some(inf)), -inf);
+        assert_eq!(bound_said(open, Some(f64::NAN)), -inf);
+        assert_eq!(bound_said(open, None), -inf);
+        assert_eq!(bound_said(open, Some(2.0)), 2.0);
+        assert_eq!(bound_said(SolveStatus::Infeasible, Some(inf)), inf);
     }
 }
