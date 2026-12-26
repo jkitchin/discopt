@@ -24,8 +24,9 @@ use discopt_core::lp::simplex::{LpStatus, SimplexOptions, SparseCols};
 use discopt_core::presolve::extract_linear_rows;
 use discopt_core::presolve::obbt::extract_linear_coeffs;
 use num_rational::BigRational;
-use num_traits::{Signed, Zero};
+use num_traits::{Signed, ToPrimitive, Zero};
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -43,8 +44,6 @@ const INF: f64 = 1e20;
 const INT_TOL: f64 = 1e-5;
 /// Rounding that may separate two evaluations of one objective.
 const GAP_ROUNDING: f64 = 1e-9;
-/// Largest violation [`PointCheck`] allows a row that reads no variable.
-const CONSTANT_ROW_TOL: f64 = 1e-12;
 /// Nodes, and share of the time limit, for completing a start.
 const START_NODES: usize = 1000;
 const START_SHARE: f64 = 0.1;
@@ -52,6 +51,10 @@ const START_SHARE: f64 = 0.1;
 const POINT_NODES: usize = 2000;
 /// A component of a ray below this is noise of the LP that found it.
 const RAY_NOISE: f64 = 1e-9;
+/// A row that a ray moves by less than this share of its terms is taken to stay where it is.
+const RAY_ON_ROW: f64 = 1e-7;
+/// Most work, in squared words of the numbers, to put a ray on its rows: about a second.
+const RAY_WORK: u64 = 5_000_000;
 
 /// Solve `model` if it is linear; `None` when it is not.
 pub(crate) fn solve_linear(
@@ -138,6 +141,11 @@ pub(crate) fn multipliers(
         })
         .collect();
     Some(Some((rows, reduced)))
+}
+
+/// A finite number as a fraction.
+fn exact(v: f64) -> BigRational {
+    BigRational::from_float(v).expect("a finite number")
 }
 
 /// Whether `objective` is within the gap `opts` asks for of `bound`.
@@ -253,6 +261,7 @@ impl Milp {
         let mut entries: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n_struct];
         let mut b = Vec::new();
         let mut kept = Vec::new();
+        let mut judge = None;
         for (k, row) in rows.into_iter().enumerate() {
             if !row.rhs.is_finite() || row.coeffs.iter().any(|v| !v.is_finite()) {
                 return refuse(RefusalKind::NonFinite, format!("constraint {k}"));
@@ -262,12 +271,22 @@ impl Milp {
             }
             kept.push(row.coeffs.iter().any(|&v| v != 0.0));
             if !kept[k] {
-                let violation = match row.sense {
-                    ConstraintSense::Le => -row.rhs,
-                    ConstraintSense::Ge => row.rhs,
-                    ConstraintSense::Eq => row.rhs.abs(),
+                let broken = match row.sense {
+                    ConstraintSense::Le => row.rhs < 0.0,
+                    ConstraintSense::Ge => row.rhs > 0.0,
+                    ConstraintSense::Eq => row.rhs != 0.0,
                 };
-                empty |= violation > CONSTANT_ROW_TOL;
+                // The points are judged by the row as it is written, with its rounding.
+                if broken && !empty {
+                    let judge = match &mut judge {
+                        Some(judge) => judge,
+                        none => none.insert(PointCheck::new(model).map_err(|detail| {
+                            let kind = RefusalKind::Function;
+                            BuildRefusal { kind, detail }
+                        })?),
+                    };
+                    empty = judge.row(k, &vec![0.0; n_struct]).is_err();
+                }
                 continue;
             }
             let i = b.len();
@@ -601,7 +620,7 @@ impl Milp {
             },
             opts,
         );
-        r.obj < 0.0 && r.x.len() >= self.n_struct && self.is_ray(&r.x, &l, &u)
+        r.obj < 0.0 && r.x.len() >= self.n_struct && self.is_ray(&r.x, &l, &u, deadline)
     }
 
     /// Any point the model accepts.
@@ -618,40 +637,121 @@ impl Milp {
     }
 
     /// Whether a direction near `d` has negative cost and keeps every row and bound,
-    /// exactly. The LP's rounding is removed by trying small denominators.
-    fn is_ray(&self, d: &[f64], l: &[f64], u: &[f64]) -> bool {
+    /// exactly. The LP's rounding is removed by trying small denominators, and then by
+    /// [`Self::on_its_rows`].
+    fn is_ray(&self, d: &[f64], l: &[f64], u: &[f64], deadline: Option<Instant>) -> bool {
         let d = &d[..self.n_struct];
+        if d.iter().any(|v| !v.is_finite()) {
+            return false;
+        }
         let kept = |v: &&f64| **v > RAY_NOISE;
         let sizes: Vec<f64> = d.iter().map(|v| v.abs()).collect();
         let Some(least) = sizes.iter().filter(kept).copied().reduce(f64::min) else {
             return false;
         };
         let most = sizes.iter().copied().fold(0.0, f64::max);
-        [least, most].iter().any(|&unit| {
+        let whole = [least, most].iter().any(|&unit| {
             (1..=12).any(|q| {
                 let q = f64::from(q);
                 let near: Vec<f64> = d.iter().map(|v| (v / unit * q).round()).collect();
-                self.keeps_everything(&near, l, u)
+                near.iter().all(|v| v.is_finite())
+                    && self.keeps_everything(&near.into_iter().map(exact).collect::<Vec<_>>(), l, u)
             })
-        })
+        });
+        whole
+            || (self.on_its_rows(d, deadline))
+                .is_some_and(|near| self.keeps_everything(&near, l, u))
     }
 
-    fn keeps_everything(&self, d: &[f64], l: &[f64], u: &[f64]) -> bool {
-        let exact = |v: f64| BigRational::from_float(v).expect("a finite number");
-        if d.iter().any(|v| !v.is_finite()) {
-            return false;
+    /// The direction near `d` that keeps exactly, as equations, the rows that `d` keeps so but
+    /// for rounding: some components as they are, and one for each such row solved for.
+    ///
+    /// Rows of decimal numbers may hold for no small multiple of whole numbers: `9 z >= 0.04 x`
+    /// has `(225, 1)` on it, and with `0.04` as the machine has it that breaks the row by 2e-16.
+    fn on_its_rows(&self, d: &[f64], deadline: Option<Instant>) -> Option<Vec<BigRational>> {
+        let most = d.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+        let of_use = |j: &usize| d[*j].abs() > RAY_NOISE * most;
+        let mut rows = vec![Vec::new(); self.m];
+        let mut sums = vec![(0.0f64, 0.0f64); self.m];
+        for j in (0..d.len()).filter(of_use) {
+            let (at, vals) = self.a.col(j);
+            for (&i, &a) in at.iter().zip(vals).filter(|(_, a)| **a != 0.0) {
+                rows[i].push((j, a));
+                sums[i] = (sums[i].0 + a * d[j], sums[i].1 + (a * d[j]).abs());
+            }
         }
-        let in_cone = |j: usize| (d[j] >= 0.0 || l[j] < 0.0) && (d[j] <= 0.0 || u[j] > 0.0);
+        let is_equation = |i: usize| self.u[self.n_struct + i] == 0.0;
+        let mut tight: Vec<Vec<(usize, f64)>> = (rows.into_iter().enumerate())
+            .filter(|(i, row)| {
+                let (sum, size) = sums[*i];
+                !row.is_empty() && (is_equation(*i) || sum.abs() <= RAY_ON_ROW * size)
+            })
+            .map(|(_, row)| row)
+            .collect();
+        tight.sort_by_key(Vec::len);
+
+        // A component at the end of the box is the scale of the direction, so the last choice.
+        let inside = |j: usize| d[j].abs() < most * (1.0 - RAY_NOISE);
+        let mut solved: Vec<(usize, BTreeMap<usize, BigRational>)> = Vec::new();
+        let mut work = 0u64;
+        for row in tight {
+            let mut row: BTreeMap<usize, BigRational> =
+                row.into_iter().map(|(j, a)| (j, exact(a))).collect();
+            for (j, by) in &solved {
+                let Some(a) = row.remove(j) else { continue };
+                for (k, v) in by {
+                    let term = &a * v;
+                    let words = (term.numer().bits() + term.denom().bits()) / 64 + 1;
+                    work += words * words;
+                    if work > RAY_WORK || deadline.is_some_and(clock::past) {
+                        return None;
+                    }
+                    let entry = row.entry(*k).or_insert_with(BigRational::zero);
+                    *entry += term;
+                    if entry.is_zero() {
+                        row.remove(k);
+                    }
+                }
+            }
+            let size = |(j, a): (&usize, &BigRational)| {
+                (a.to_f64().map_or(0.0, |a| (a * d[*j]).abs()), inside(*j))
+            };
+            let best = row.iter().map(|t| (size(t), *t.0));
+            let best = best.max_by(|(a, _), (b, _)| a.1.cmp(&b.1).then(a.0.total_cmp(&b.0)));
+            let Some((_, j)) = best else { continue };
+            let a = -row.remove(&j).expect("chosen from the row");
+            row.values_mut().for_each(|v| *v /= &a);
+            solved.push((j, row));
+        }
+        let mut near: Vec<BigRational> = (0..d.len())
+            .map(|j| {
+                if of_use(&j) {
+                    exact(d[j])
+                } else {
+                    BigRational::zero()
+                }
+            })
+            .collect();
+        // A component is written by those that no row before its own is solved for.
+        for (j, by) in solved.iter().rev() {
+            near[*j] = by.iter().map(|(k, v)| v * &near[*k]).sum();
+        }
+        Some(near)
+    }
+
+    fn keeps_everything(&self, d: &[BigRational], l: &[f64], u: &[f64]) -> bool {
+        let in_cone =
+            |j: usize| (!d[j].is_negative() || l[j] < 0.0) && (!d[j].is_positive() || u[j] > 0.0);
         if !(0..d.len()).all(in_cone) {
             return false;
         }
         let mut cost = BigRational::zero();
         let mut activity = vec![BigRational::zero(); self.m];
-        for (j, &v) in d.iter().enumerate().filter(|(_, v)| **v != 0.0) {
-            cost += exact(self.c[j]) * exact(v);
+        for (j, v) in d.iter().enumerate().filter(|(_, v)| !v.is_zero()) {
+            cost += exact(self.c[j]) * v;
             let (rows, vals) = self.a.col(j);
             for (&i, &a) in rows.iter().zip(vals) {
-                activity[i] += exact(a) * exact(v);
+                activity[i] += exact(a) * v;
             }
         }
         // A slack takes up `-activity / its sign`, which must not be negative; that of
@@ -944,15 +1044,24 @@ mod tests {
         }
     }
 
-    /// A ray has to be one exactly: `0.1 x = 0.3 y` holds for no small integers, since
-    /// the nearest doubles are not in that ratio.
+    /// A ray has to be one exactly. The doubles nearest to 0.1 and 0.3 are not in the ratio
+    /// 1 to 3: `0.1 x = 0.3 y` has a ray, for `x` is continuous, but none with `x = 3 y`.
     #[test]
     fn a_ray_is_checked_exactly() {
-        for (a, b, proved) in [(1.0, 3.0, true), (0.5, 1.75, true), (0.1, 0.3, false)] {
+        for (a, b, thrice, proved) in [
+            (1.0, 3.0, false, true),
+            (1.0, 3.0, true, true),
+            (0.5, 1.75, false, true),
+            (0.1, 0.3, false, true),
+            (0.1, 0.3, true, false),
+        ] {
             let mut m = Model::new();
             let x = m.add_var(VarType::Continuous, 0.0, f64::INFINITY).unwrap();
             let y = m.add_var(VarType::Integer, 0.0, f64::INFINITY).unwrap();
             m.add_constraint(0.0, a * x - b * y, 0.0).unwrap();
+            if thrice {
+                m.add_constraint(0.0, x - 3.0 * y, 0.0).unwrap();
+            }
             m.set_objective(ObjectiveSense::Maximize, x + y).unwrap();
             let (model, _) = crate::kept::Kept::of(&m, None).split();
             let s = solve_linear(&model, &SolveOptions::default())
@@ -963,7 +1072,7 @@ mod tests {
             } else {
                 SolveStatus::Unresolved
             };
-            assert_eq!(s.status, want, "{a} {b} {s:?}");
+            assert_eq!(s.status, want, "{a} {b} {thrice} {s:?}");
             assert!(s.bound.is_none());
         }
     }

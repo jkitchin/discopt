@@ -9,7 +9,7 @@
 
 use crate::poly::exact;
 use crate::rewrite::moved;
-use discopt_core::bnb::point_check::operands;
+use discopt_core::bnb::point_check::{is_decimal, operands};
 use discopt_core::expr::{
     BinOp, ConstraintSense, ExprArena, ExprId, ExprNode, MathFunc, ModelRepr, UnOp, VarInfo,
     VarType,
@@ -148,6 +148,8 @@ struct Reader<'a> {
     like: Vec<usize>,
     /// Nodes that read no variable.
     fixed: Vec<bool>,
+    /// Nodes that read a continuous variable with room.
+    moves: Vec<bool>,
     /// The numbers: constants and columns whose bounds are equal.
     number: Vec<Option<f64>>,
     left: usize,
@@ -180,11 +182,19 @@ impl<'a> Reader<'a> {
         }
         let mut like: Vec<usize> = (0..n).collect();
         let (mut fixed, mut values) = (vec![false; n], vec![None; n]);
+        let mut moves = vec![false; n];
         let mut first: HashMap<Look, usize> = HashMap::new();
         for k in (0..n).filter(|&k| read[k]) {
             let node = arena.get(ExprId(k));
             let own = parts(node)?;
             fixed[k] = !matches!(node, ExprNode::Variable { .. }) && own.iter().all(|p| fixed[p.0]);
+            moves[k] = match node {
+                ExprNode::Variable { index, .. } => {
+                    let v = &model.variables[*index];
+                    v.var_type == VarType::Continuous && v.lb[0] != v.ub[0]
+                }
+                _ => own.iter().any(|p| moves[p.0]),
+            };
             values[k] = match node {
                 ExprNode::Variable { index, .. } => {
                     let v = &model.variables[*index];
@@ -211,6 +221,7 @@ impl<'a> Reader<'a> {
             read,
             like,
             fixed,
+            moves,
             number: values,
             left: MAX_TERMS_PER_NODE * n.max(100),
         })
@@ -403,6 +414,17 @@ fn lost(all: &[Factor], size: impl Fn() -> f64) -> Option<BigRational> {
     (!dust).then_some(sum)
 }
 
+/// Whether `sum`, the exact total of a row's numbers, is no more than the rounding of its
+/// decimal ones: `100000.1 + 200000.2 - 300000.3` is `2.9e-11` as the machine has the three.
+/// The row says 0. It is left as it is, for `PointCheck` allows for the rounding of the numbers
+/// that it finds in a row.
+fn noise(all: &[Factor], sum: &BigRational) -> bool {
+    let decimal = |f: &&Factor| is_decimal(f.v) || f.parts.iter().any(|p| is_decimal(p.0));
+    let error = |f: &Factor| f64::from(1 + f.ops) * f.v.abs();
+    let most: f64 = all.iter().filter(decimal).map(error).sum();
+    (sum.abs().to_f64()).is_some_and(|v| v <= 4.0 * f64::EPSILON / 2.0 * most)
+}
+
 /// `q` in floating point, if it has a value there.
 fn rounded(q: &BigRational) -> Option<f64> {
     let v = q.to_f64()?;
@@ -469,7 +491,10 @@ fn written(model: &ModelRepr) -> Option<Folded> {
     for (i, c) in model.constraints.iter().enumerate() {
         let (mut numbers, groups) = reader.read(c.body)?;
         numbers.push(Factor::one().times(-c.rhs, false));
-        let number = constant(&reader, &numbers, &groups).is_some();
+        // A column with room meets the exact number. Integers and fixed ones cannot.
+        let moves = groups.iter().any(|g| reader.moves[g.leaf.0]);
+        let number =
+            constant(&reader, &numbers, &groups).is_some_and(|sum| moves || !noise(&numbers, &sum));
         if number || (groups.iter()).any(|g| lost(&g.factors, || reader.size(g.leaf)).is_some()) {
             rows.insert(i, (terms(&groups)?, total(&numbers)?));
         }
@@ -730,6 +755,25 @@ mod tests {
             (M / 4.0) * (z * x) * y + x * y + 2.0 - M * (x * y)
         };
         near(least(product), -2.0);
+    }
+
+    /// Decimal data that says 0 is not a number of its own, whatever its size.
+    #[test]
+    fn a_row_that_is_its_own_rounding_holds() {
+        for scale in [1.0, 1e3, 1e5, 1e7] {
+            let [a, b, c] = [0.1, 0.2, 0.3].map(|v| v * scale);
+            for off in [0.0, 1e-9] {
+                let mut m = Model::new();
+                let z = m.add_var(VarType::Integer, 0.0, 3.0).unwrap();
+                m.set_objective(Minimize, z).unwrap();
+                let (x, y) = (fixed(&mut m, a), fixed(&mut m, b));
+                m.add_constraint(c * (1.0 + off), x + y, c * (1.0 + off))
+                    .unwrap();
+                let status = m.solve().unwrap().status;
+                let holds = matches!(status, SolveStatus::Optimal);
+                assert_eq!(holds, off == 0.0, "{scale} {off} {status:?}");
+            }
+        }
     }
 
     #[test]

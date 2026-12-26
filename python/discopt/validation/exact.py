@@ -165,7 +165,7 @@ class _Node:
     first order (see :func:`_float_error_margin`).
     """
 
-    __slots__ = ("iv", "err", "mag", "grad", "singular")
+    __slots__ = ("iv", "err", "mag", "grad", "singular", "whole")
 
     def __init__(self, iv: _Interval, err: int, mag: Fraction, grad) -> None:
         self.iv = iv
@@ -174,10 +174,21 @@ class _Node:
         self.grad = grad
         #: Set on a row's root: some partial derivative may not exist in the box.
         self.singular = False
+        #: Set on a row's root: every number in it is what it says (:func:`_is_decimal`),
+        #: every column an integer or fixed, and no function is called.
+        self.whole = False
 
 
 #: ``2^-53``, the unit roundoff of IEEE double precision.
 UNIT_ROUNDOFF = Fraction(1, 2**53)
+
+
+def _is_decimal(v: float) -> bool:
+    """Whether ``v`` is the nearest number to another one, as 0.1 is, by its many
+    digits. A whole number or a short fraction, as 0.375, is what it says."""
+    # The odd part of a short fraction's numerator has at most 33 of the 53 bits.
+    n = abs(v.as_integer_ratio()[0])
+    return not v.is_integer() and (n // (n & -n)).bit_length() > 33
 
 
 def _absmax(a: _Interval) -> Fraction:
@@ -387,6 +398,7 @@ def _enclose(model, body, lo, hi, with_grad: bool, row: int = 0, shift=None) -> 
         SumOverExpression,
         UnaryOp,
         Variable,
+        VarType,
     )
 
     lo = np.asarray(lo, dtype=np.float64)
@@ -395,9 +407,11 @@ def _enclose(model, body, lo, hi, with_grad: bool, row: int = 0, shift=None) -> 
     one = (Fraction(1), Fraction(1))
     minus_one = (Fraction(-1), Fraction(-1))
     singular = [False]
+    rounded = [False]
 
     def const(value: float) -> _Node:
         v = _frac(float(value))
+        rounded[0] |= _is_decimal(float(value))
         return _Node((v, v), 0, abs(v), {} if with_grad else None)
 
     def column(var, k_in: int) -> _Node:
@@ -407,7 +421,11 @@ def _enclose(model, body, lo, hi, with_grad: bool, row: int = 0, shift=None) -> 
         a, b = _frac(float(lo[k])), _frac(float(hi[k]))
         if a > b:
             raise _NotExact
+        fixed = np.ravel(var.lb)[k_in] == np.ravel(var.ub)[k_in]
+        rounded[0] |= a != b or _is_decimal(float(lo[k]))
+        rounded[0] |= var.var_type == VarType.CONTINUOUS and not fixed
         if shift is not None:
+            rounded[0] |= _is_decimal(float(shift[k]))
             c = _frac(float(shift[k]))
             a, b = a + c, b + c
         return _Node((a, b), 0, max(abs(a), abs(b)), {k: one} if with_grad else None)
@@ -476,6 +494,7 @@ def _enclose(model, body, lo, hi, with_grad: bool, row: int = 0, shift=None) -> 
     def func(name: str, a: _Node) -> _Node:
         """``name(a)``: the enclosure over ``a``'s range, the chain rule, and the
         rounding of the argument (``|f'| * err``) plus the call's own."""
+        rounded[0] = True
         value, slope = _func_table()[name]
         u_lo, u_hi = _float_outward(a.iv)
         with np.errstate(all="ignore"):
@@ -652,6 +671,7 @@ def _enclose(model, body, lo, hi, with_grad: bool, row: int = 0, shift=None) -> 
     except (_NotExact, ZeroDivisionError, OverflowError, RecursionError):
         return None
     node.singular = singular[0]
+    node.whole = not rounded[0]
     return node
 
 
@@ -697,12 +717,21 @@ def rounding_bound(model, body, rhs: float, lo, hi, row: int = 0, shift=None) ->
     Fraction(0.3)``), and no float point may satisfy a row exactly at all (at
     ``5e15`` the float spacing is 1).
     """
+    found = _rounding(model, body, rhs, lo, hi, row, shift)
+    return None if found is None else found[0]
+
+
+def _rounding(model, body, rhs, lo, hi, row, shift) -> Optional[tuple[Fraction, bool]]:
+    """:func:`rounding_bound`, and whether the row holds nothing that is rounded: whole
+    numbers, over columns that are integers or fixed. Its exact residual is then the
+    evidence, whatever the size of its terms."""
     node = _enclose(model, body, lo, hi, with_grad=False, row=row, shift=shift)
     if node is None:
         return None
     rhs_f = Fraction(rhs)
     n_ops = node.err + 1  # the subtraction of the right-hand side
-    return Fraction(ROUNDING_SAFETY * n_ops * UNIT_ROUNDOFF * (node.mag + abs(rhs_f)))
+    bound = Fraction(ROUNDING_SAFETY * n_ops * UNIT_ROUNDOFF * (node.mag + abs(rhs_f)))
+    return bound, node.whole and not _is_decimal(float(rhs))
 
 
 def verifier_allowance_bound(

@@ -1020,3 +1020,119 @@ def test_sums_of_squares_prove_infeasibility_beyond_the_tolerance_only(row, off,
     assert stats.infeasible is empty, stats
     if empty:  # and else there may be no answer: x = 3 is within the tolerance, no more
         assert m.solve(time_limit=30).status == "infeasible"
+
+
+# --- decimal data ---------------------------------------------------------------------
+
+
+@rust_solver
+@both_routes
+@pytest.mark.parametrize("scale", [1.0, 1e3, 1e5, 1e7])
+def test_a_row_of_decimal_data_may_miss_by_its_rounding(solver, scale):
+    # One rounding at 1e5 is 1.5e-11. Rows over integers were held to 1e-12, so the point
+    # the engine had found was thrown away: "unknown", or the time limit.
+    a, b, c = 0.1 * scale, 0.2 * scale, 0.3 * scale
+    m = dm.Model("integers")
+    x = m.integer("x", lb=0, ub=50, shape=(3,))
+    m.subject_to(a * x[0] + b * x[1] == c * x[2] + (a * 7 + b * 11 - c * 3))
+    m.minimize(x[0] + 2 * x[1] + x[2])
+    _certified(m.solve(solver=solver, time_limit=30), 20.0)
+
+    m = dm.Model("product")
+    x = m.integer("x", lb=0, ub=2000, shape=(2,))
+    m.subject_to(a * x[0] * x[1] == a * 1003 * 1009)
+    m.minimize(x[0] + x[1])
+    _certified(m.solve(solver=solver, time_limit=30), 2012.0)
+
+    m = dm.Model("numbers")
+    x, y = m.continuous("x", lb=a, ub=a), m.continuous("y", lb=b, ub=b)
+    z = m.binary("z")
+    m.subject_to(x + y == c)
+    m.minimize(z)
+    _certified(m.solve(solver=solver, time_limit=30), 0.0)
+
+
+@rust_solver
+@both_routes
+def test_a_row_of_numbers_beyond_its_rounding_is_infeasible(solver):
+    m = dm.Model("numbers")
+    x = m.integer("x", lb=0, ub=3)
+    m.subject_to(0 * x + 100000.1 + 200000.2 == 300000.3 + 1e-4)
+    m.minimize(x)
+    assert m.solve(solver=solver, time_limit=30).status == "infeasible"
+
+
+# Over x, y, z in 0..2, with a point that only floating point takes for one: the 1 is less
+# than what one rounding has at 2^53.
+WHOLE = {
+    "lost": lambda x, y, z: [M * x + z - M * y <= 0, x >= y, z >= 1, x >= 1],
+    "short": lambda x, y, z: [M * x + z - M * y >= 1, x <= y, z <= 0],
+    "one of two": lambda x, y, z: [M * x + z - M * y >= 2, x <= y, z <= 1, x >= 1],
+    "square": lambda x, y, z: [M * x * x + z - M * y >= 1, x * x <= y, z <= 0],
+    "product": lambda x, y, z: [M * x * z + z - M * y * z <= 0, x >= y, z >= 1, y >= 1],
+}
+
+
+@rust_solver
+@both_routes
+@pytest.mark.parametrize("name", WHOLE)
+def test_whole_numbers_of_any_size_are_not_rounded(solver, name):
+    # All were infeasible, and certified optimal on one route or the other.
+    from discopt.validation.feasibility import verify_point
+
+    m = dm.Model("whole")
+    x, y, z = (m.integer(n, lb=0, ub=2) for n in "xyz")
+    m.subject_to(WHOLE[name](x, y, z))
+    m.minimize(z)
+    result = m.solve(solver=solver, time_limit=10)
+    assert result.objective is None and result.status in ("infeasible", "unknown"), result
+    # In "lost" and "product" the row holds in floating point, by no more than rounding.
+    point = [1.0, 1.0, 1.0] if name in ("lost", "product") else [1.0, 1.0, 0.0]
+    assert not verify_point(m, np.array(point)).ok
+
+
+@pytest.mark.parametrize("off, ok", [(0.0, True), (1.0, False), (0.375, False)])
+def test_a_point_is_verified_on_whole_numbers_and_on_decimal_ones(off, ok):
+    from discopt.validation.feasibility import verify_point
+
+    # The decimal row misses by one rounding of 3e14, 0.0625, and is taken to hold.
+    m = dm.Model("sizes")
+    x, y = (m.integer(n, lb=0, ub=2) for n in "xy")
+    m.subject_to(M * x + 1 - M * y <= 1 - off)
+    m.subject_to(100000000000000.1 * x + 200000000000000.2 * y == 300000000000000.3)
+    m.minimize(x)
+    assert verify_point(m, np.array([1.0, 1.0])).ok is ok
+
+
+@rust_solver
+@both_routes
+def test_a_whole_number_that_rounding_loses_counts(solver):
+    m = dm.Model("whole")
+    x, y, z = (m.integer(n, lb=0, ub=2) for n in "xyz")
+    m.subject_to([M * x + z - M * y >= 1, x <= y, x >= 1])
+    m.minimize(z)
+    _certified(m.solve(solver=solver, time_limit=10), 1.0)
+
+
+@rust_solver
+@both_routes
+@pytest.mark.parametrize("c", [0.04, 0.37, 1 / 3])
+def test_a_model_of_decimal_data_is_unbounded(solver, c):
+    m = dm.Model("ray")
+    x = m.continuous("x", lb=0, ub=math.inf)
+    z = m.integer("z", lb=0, ub=math.inf)
+    m.subject_to(9 * z >= c * x)
+    m.subject_to(9 * z <= c * x)
+    m.maximize(x)
+    assert m.solve(solver=solver, time_limit=30).status == "unbounded"
+
+
+@rust_solver
+@both_routes
+@models
+@pytest.mark.parametrize("limit", [-1, -1e9])
+def test_a_negative_time_limit_is_spent(solver, build, limit):
+    # 5 % of the limit is kept back for the last steps: of -1e9 s, that left 5e7 s.
+    m, _ = build()
+    result = m.solve(solver=solver, time_limit=limit)
+    assert result.status == "time_limit" and not result.gap_certified, result

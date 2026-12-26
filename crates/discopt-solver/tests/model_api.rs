@@ -453,6 +453,28 @@ fn the_error_function() {
     optimal(&m, f(at).min(f(inner)));
 }
 
+/// No multiple of a floating-point ray keeps a row of decimal data exactly. Each of these ran
+/// to its time limit.
+#[test]
+fn unbounded_over_decimal_data() {
+    for c in [0.04, 0.37, 1.0 / 3.0, 1234.567] {
+        let mut m = Model::new();
+        let x = m.add_var(Continuous, 0.0, INF).unwrap();
+        let y = m.add_var(Continuous, 0.0, INF).unwrap();
+        let z = m.add_var(Integer, 0.0, INF).unwrap();
+        m.add_constraint(0.0, 9.0 * z - c * x, 0.0).unwrap();
+        m.add_constraint(-1.3, 0.7 * x - 1.9 * y, INF).unwrap();
+        m.set_objective(Maximize, x - 0.1 * y).unwrap();
+        m.set_option("time_limit", 20).unwrap();
+        let s = m.solve().unwrap();
+        assert_eq!(s.status, SolveStatus::Unbounded, "{c}: {s:?}");
+        assert!(s.bound.is_none() && s.value(x).is_ok());
+        // With an end, it has an optimum.
+        m.add_constraint(-INF, z, 12.0).unwrap();
+        assert_eq!(m.solve().unwrap().status, SolveStatus::Optimal, "{c}");
+    }
+}
+
 #[test]
 fn infeasible_and_unbounded() {
     let mut m = Model::new();

@@ -13216,13 +13216,18 @@ _TIME_LIMIT_OPEN_S = 1e9
 
 
 def _open_time_limit(time_limit: float) -> float:
-    """``time_limit``, or ``inf`` when it is too long to be one.
+    """``time_limit``, ``inf`` when it is too long to be one, and 0 when it is past.
 
     ``inf`` is handled on every route. ``1e20``, the usual way to write "none", is a
     finite number that no clock of the Rust engines can hold: several of them panicked
-    on the conversion.
+    on the conversion. A negative limit is a budget that is spent, as 0 is, but a share of
+    it that is kept back (5 % for the last steps) is negative too: ``time_limit=-1000``
+    ran for 50 s.
     """
-    return math.inf if float(time_limit) > _TIME_LIMIT_OPEN_S else time_limit
+    if float(time_limit) > _TIME_LIMIT_OPEN_S:
+        return math.inf
+    # Not ``max``: a NaN goes on to where it is refused.
+    return 0.0 if float(time_limit) < 0.0 else time_limit
 
 
 def _whole_option(name: str, value: Any) -> int:
