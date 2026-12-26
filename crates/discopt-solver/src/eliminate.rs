@@ -311,7 +311,7 @@ mod tests {
             let x = m.add_var(Continuous, -1e6, 1e6).unwrap();
             m.add_constraint(0.0, y - k * x, 0.0).unwrap();
             m.set_objective(Minimize, x.exp()).unwrap();
-            let less = Shrunk::of(&crate::kept::Kept::of(&m, None).split().0).unwrap();
+            let less = Shrunk::of(&crate::kept::Kept::of(&m, None).split().0, true).unwrap();
             let v = &less.model.variables[0];
             if less.is[0] != Is::Times(k, 1) {
                 continue;
