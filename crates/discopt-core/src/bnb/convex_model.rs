@@ -23,6 +23,7 @@
 //! neighbouring integers instead: at every integer that lies below the function, and
 //! between the two no tangent is as high. For a binary it is the term itself.
 
+use crate::bnb::convex_solve::INF;
 use crate::bnb::convex_terms::{ColMap, ConvexTerms, Sum, Term, TermKind};
 use crate::bnb::curvature::Few;
 use crate::bnb::elementary::Elementary;
@@ -47,8 +48,10 @@ const TINY_LOSS: f64 = 1e-9;
 const AT_INTEGER: f64 = 1e-6;
 /// A tangent steeper than this is left to a better placed point.
 const MAX_SLOPE: f64 = 1e7;
-/// Largest quadratic part tested for positive semidefiniteness.
+/// Largest quadratic part tested for positive semidefiniteness with a full matrix, and the
+/// most products of entries for a larger one (some seconds).
 const MAX_QUADRATIC: usize = 500;
+const MAX_WORK: u64 = 6_000_000_000;
 /// Most coefficient products expanded for that test.
 const MAX_PRODUCTS: usize = 1 << 20;
 /// Largest error of a tangent of a singular quadratic part that is accepted.
@@ -577,11 +580,20 @@ impl Quadratic {
         let mut index: BTreeMap<usize, usize> =
             (self.entries.keys().flat_map(|&(i, j)| [(i, 0), (j, 0)])).collect();
         let n = index.len();
-        if n > MAX_QUADRATIC {
-            return None;
-        }
         for (k, v) in index.values_mut().enumerate() {
             *v = k;
+        }
+        let e = 8.0 * (n + self.count + 3) as f64 * f64::EPSILON * self.mass;
+        if n > MAX_QUADRATIC {
+            let mut rows = vec![Vec::new(); n];
+            for (&(i, j), &v) in &self.entries {
+                let v = if i == j { v } else { 0.5 * v };
+                rows[index[&j]].push((index[&i], v));
+            }
+            if sparse_cholesky(&rows, -e)? {
+                return Some(0.0);
+            }
+            return sparse_cholesky(&rows, e)?.then_some(2.0 * e);
         }
         let mut a = vec![0.0f64; n * n];
         for (&(i, j), &v) in &self.entries {
@@ -590,12 +602,101 @@ impl Quadratic {
             a[i * n + j] = v;
             a[j * n + i] = v;
         }
-        let e = 8.0 * (n + self.count + 3) as f64 * f64::EPSILON * self.mass;
         if cholesky(a.clone(), n, -e) {
             return Some(0.0);
         }
         cholesky(a, n, e).then_some(2.0 * e)
     }
+}
+
+/// [`cholesky`] of a large matrix with few entries, given by the lower ones of each row: by
+/// rows from the first entry on, in the order of a walk in breadth, which keeps them short
+/// (Cuthill and McKee 1969). `None` past [`MAX_WORK`].
+///
+/// The proof is the same: a row that is left out holds zeros, which add no rounding.
+fn sparse_cholesky(of: &[Vec<(usize, f64)>], shift: f64) -> Option<bool> {
+    let n = of.len();
+    let mut near = vec![Vec::new(); n];
+    for (i, row) in of.iter().enumerate() {
+        for &(j, _) in row.iter().filter(|e| e.0 != i) {
+            near[i].push(j);
+            near[j].push(i);
+        }
+    }
+    let degree: Vec<usize> = near.iter().map(Vec::len).collect();
+    near.iter_mut()
+        .for_each(|v| v.sort_unstable_by_key(|&j| (degree[j], j)));
+    let mut starts: Vec<usize> = (0..n).collect();
+    starts.sort_unstable_by_key(|&i| (degree[i], i));
+    let mut place = vec![usize::MAX; n];
+    let mut order = Vec::with_capacity(n);
+    for s in starts {
+        if place[s] != usize::MAX {
+            continue;
+        }
+        let mut next = order.len();
+        place[s] = next;
+        order.push(s);
+        while next < order.len() {
+            for &j in &near[order[next]] {
+                if place[j] == usize::MAX {
+                    place[j] = order.len();
+                    order.push(j);
+                }
+            }
+            next += 1;
+        }
+    }
+    let mut first: Vec<usize> = (0..n).collect();
+    let mut entries = Vec::new();
+    for (i, row) in of.iter().enumerate() {
+        for &(j, v) in row {
+            let (r, c) = (place[i].max(place[j]), place[i].min(place[j]));
+            first[r] = first[r].min(c);
+            entries.push((r, c, v));
+        }
+    }
+    let work: u64 = (0..n).map(|i| ((i - first[i]) as u64).pow(2)).sum();
+    if work > MAX_WORK {
+        return None;
+    }
+    let mut rows: Vec<Vec<f64>> = (0..n).map(|i| vec![0.0; i - first[i] + 1]).collect();
+    for (r, c, v) in entries {
+        rows[r][c - first[r]] = v;
+    }
+    for i in 0..n {
+        let (done, rest) = rows.split_at_mut(i);
+        let row = &mut rest[0];
+        let start = first[i];
+        for j in start..i {
+            let from = start.max(first[j]);
+            let other = &done[j];
+            let dot = dot(
+                &row[from - start..j - start],
+                &other[from - first[j]..j - first[j]],
+            );
+            row[j - start] = (row[j - start] - dot) / other[j - first[j]];
+        }
+        let own = &row[..i - start];
+        let d = row[i - start] + shift - dot(own, own);
+        if d.is_nan() || d <= 0.0 {
+            return Some(false);
+        }
+        row[i - start] = d.sqrt();
+    }
+    Some(true)
+}
+
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    let ((a4, a_end), (b4, b_end)) = (a.as_chunks::<4>(), b.as_chunks::<4>());
+    let end: f64 = a_end.iter().zip(b_end).map(|(x, y)| x * y).sum();
+    let mut sum = [0.0f64; 4];
+    for (x, y) in a4.iter().zip(b4) {
+        for k in 0..4 {
+            sum[k] += x[k] * y[k];
+        }
+    }
+    sum.iter().sum::<f64>() + end
 }
 
 /// Does the Cholesky factorisation of the `n` by `n` matrix `a + shift I` run through?
@@ -675,6 +776,9 @@ pub(super) struct ConvexModel {
     pub(super) hi: Vec<f64>,
     pub(super) integer: Vec<usize>,
     pub(super) rows: Vec<LinearRow>,
+    /// The constraint of the model that each of the first rows is, and its factor there;
+    /// `None` for one that was rewritten.
+    pub(super) from: Vec<Option<(usize, f64)>>,
     pub(super) cost: Vec<(usize, f64)>,
     pub(super) offset: f64,
     /// `minimised = sign * objective`.
@@ -743,7 +847,8 @@ impl ConvexModel {
         };
         // `sign * body <= rhs`, or `=`.
         let mut given = Vec::with_capacity(bodies.len());
-        for (con, &body) in model.constraints.iter().zip(&bodies) {
+        let mut from = Vec::with_capacity(bodies.len());
+        for (i, (con, &body)) in model.constraints.iter().zip(&bodies).enumerate() {
             let ends: &[(f64, bool)] = match con.sense {
                 ConstraintSense::Ge => &[(-1.0, false)],
                 ConstraintSense::Le => &[(1.0, false)],
@@ -755,6 +860,7 @@ impl ConvexModel {
                 ends.iter()
                     .map(|&(side, eq)| (body, side, side * con.rhs, eq)),
             );
+            from.extend(ends.iter().map(|&(side, _)| Some((i, side))));
         }
 
         // A second pass, if the first replaced rows.
@@ -826,9 +932,11 @@ impl ConvexModel {
                 }));
                 known.push((nodes.len() - 1, w.curv));
                 given[i] = (nodes.len() - 1, w.sign, w.rhs, false);
+                from[i] = None;
             }
             for i in left.into_iter().rev() {
                 given.remove(i);
+                from.remove(i);
             }
         };
         if atoms.list.is_empty() || !rows.iter().all(|r| r.rhs.is_finite()) {
@@ -900,6 +1008,7 @@ impl ConvexModel {
             hi,
             integer: (0..n).filter(|&j| whole[j]).collect(),
             rows,
+            from,
             cost,
             offset,
             sign,
@@ -1220,6 +1329,71 @@ impl ConvexModel {
             }
         }
         self.rounded(value, slopes, |j| x[j])
+    }
+
+    /// A lower bound on the minimised objective from `weight` on each constraint of the model,
+    /// as the multipliers of `minimise f + weight * body`, and the tangents at `x`; `-inf`
+    /// where there is none. It is valid whatever the two are.
+    ///
+    /// With `k_i >= 0` on `row_i <= rhs_i`, and any `k_i` on an equation, every feasible point
+    /// has `cost >= cost + sum k_i (row_i - rhs_i)` (Falk 1969). That is a sum over the
+    /// columns, in which an atom of positive weight is no less than its tangent, and what is
+    /// left is linear and least at an end of each column.
+    pub(super) fn dual_bound(&self, weight: &[f64], x: &[f64], w: &mut Scratch) -> f64 {
+        let add = |at: &mut Iv, c: Iv, v: f64| *at = iv_add(*at, iv_mul(c, (v, v)));
+        let mut sum = (self.offset, self.offset);
+        let mut on = vec![(0.0, 0.0); self.lo.len()];
+        for &(j, c) in &self.cost {
+            add(&mut on[j], (1.0, 1.0), c);
+        }
+        for (row, from) in self.rows.iter().zip(&self.from) {
+            let k = from.map_or(0.0, |(i, side)| side * weight[i]);
+            let k = if row.eq { k } else { k.max(0.0) };
+            if k != 0.0 && k.is_finite() {
+                add(&mut sum, (-k, -k), row.rhs);
+                row.terms
+                    .iter()
+                    .for_each(|&(j, a)| add(&mut on[j], (k, k), a));
+            }
+        }
+        // An atom goes when every one that reads it has.
+        let mut readers = vec![0usize; self.atoms.len()];
+        self.atoms
+            .iter()
+            .flat_map(|a| &a.parts)
+            .for_each(|&k| readers[k] += 1);
+        let mut ready: Vec<usize> = (0..self.atoms.len()).filter(|&k| readers[k] == 0).collect();
+        while let Some(k) = ready.pop() {
+            let c = on[self.n_vars + k];
+            if c.0 >= 0.0 && c.1 > 0.0 {
+                let Some(cut) = self.tangent(k, x, w) else {
+                    return f64::NEG_INFINITY;
+                };
+                on[self.n_vars + k] = (0.0, 0.0);
+                add(&mut sum, c, cut.constant);
+                cut.slopes.iter().for_each(|&(j, v)| add(&mut on[j], c, v));
+            }
+            for &p in &self.atoms[k].parts {
+                readers[p] -= 1;
+                if readers[p] == 0 {
+                    ready.push(p);
+                }
+            }
+        }
+        for (j, &d) in on.iter().enumerate() {
+            let (l, u) = (self.lo[j], self.hi[j]);
+            if d == (0.0, 0.0) {
+                continue;
+            }
+            if (d.1 > 0.0 && l <= -INF) || (d.0 < 0.0 && u >= INF) {
+                return f64::NEG_INFINITY;
+            }
+            sum = iv_add(sum, iv_mul(d, (l.max(-INF), u.min(INF))));
+        }
+        if sum.0.is_nan() {
+            return f64::NEG_INFINITY;
+        }
+        sum.0
     }
 
     /// The sum of `terms` over the columns from below, each atom at its tangent at `x`. The
@@ -2209,6 +2383,45 @@ mod tests {
         ConvexModel::prove(&m, &lo, &hi, Proof::default(), None)
             .unwrap()
             .expect("convex")
+    }
+
+    /// Matrices of a grid with random weights, around the shift where they turn definite: both
+    /// factorisations agree, and what the sparse one proves holds.
+    #[test]
+    fn the_sparse_factorisation_agrees_with_the_full_one() {
+        let mut state = 0x9e37u64;
+        let mut draw = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % 1000) as f64 / 1000.0
+        };
+        let mut seen = [0, 0];
+        for case in 0..60 {
+            let (w, h) = (3 + case % 5, 4 + case % 3);
+            let n = w * h;
+            let mut full = vec![0.0; n * n];
+            let mut rows = vec![Vec::new(); n];
+            let mut put = |i: usize, j: usize, v: f64| {
+                (full[i * n + j], full[j * n + i]) = (v, v);
+                rows[i.max(j)].push((i.min(j), v));
+            };
+            for i in 0..n {
+                put(i, i, 2.0 + 2.0 * draw());
+                if i % w > 0 {
+                    put(i, i - 1, -draw());
+                }
+                if i >= w {
+                    put(i, i - w, draw() - 1.0);
+                }
+            }
+            for shift in [-3.0, -1.5, -1.0, -0.5, 0.0] {
+                let sparse = sparse_cholesky(&rows, shift).unwrap();
+                assert_eq!(sparse, cholesky(full.clone(), n, shift), "{case} {shift}");
+                seen[usize::from(sparse)] += 1;
+            }
+        }
+        assert!(seen[0] > 20 && seen[1] > 20, "{seen:?}");
     }
 
     #[test]

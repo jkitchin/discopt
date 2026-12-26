@@ -138,6 +138,12 @@ pub trait LocalSolver {
         None
     }
 
+    /// The multipliers of the constraints there, for `minimise f + sum multiplier * body`;
+    /// `None` as for [`Self::reduced_costs`], and after it.
+    fn multipliers(&mut self) -> Option<Vec<f64>> {
+        None
+    }
+
     /// The second derivatives of the Lagrangian at the solution of the last call, each pair
     /// of variables once; `None` where that did not converge, and after
     /// [`Self::reduced_costs`]. They only steer a search.

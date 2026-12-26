@@ -117,6 +117,14 @@ pub fn solve_if_convex_py<'py>(
     found.map(|s| as_dict(py, s, began, &first)).transpose()
 }
 
+/// Whether a polynomial of `repr` has a product that no box makes convex. `False` says
+/// nothing.
+#[pyfunction]
+pub fn plainly_nonconvex_py(py: Python<'_>, repr: &PyModelRepr) -> bool {
+    let model = repr.model();
+    py.allow_threads(|| discopt_solver::plainly_nonconvex(model))
+}
+
 /// A finder that calls `f`. An exception in it is reported and is no point.
 fn points_from(f: PyObject) -> PointFinder {
     PointFinder::new(move || {

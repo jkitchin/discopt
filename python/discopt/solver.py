@@ -46159,6 +46159,19 @@ _CRATE_CLASSES = {
         entry="solve_if_convex_py",
         route="rust-convex: discopt-solver LP/NLP branch and bound",
     ),
+    # Continuous models that it proves convex, where one local solve and its multipliers
+    # close the gap. Any other goes on to the routes replaced.
+    "continuous": _CrateClass(
+        yields_to=(
+            "DISCOPT_CERT_",
+            "DISCOPT_CONVEX_CHARGE",
+            "DISCOPT_CVX_",
+            "DISCOPT_NLP_",
+            "DISCOPT_QP_",
+        ),
+        entry="solve_if_convex_py",
+        route="rust-convex: discopt-solver, one local solve proved by its multipliers",
+    ),
     # Nonlinear models that are not proved convex, integer or continuous.
     "spatial": _CrateClass(
         yields_to=(
@@ -46167,8 +46180,11 @@ _CRATE_CLASSES = {
             "DISCOPT_LP_SPATIAL_",
             "DISCOPT_NLPBB_",
             "DISCOPT_BINARY_QUADRATIC_MILP",
+            "DISCOPT_BML_",
             "DISCOPT_BOOLEAN_ELIMINATION",
             "DISCOPT_HEUR_",
+            "DISCOPT_INTEGER_MULTILINEAR_",
+            "DISCOPT_MULTILINEAR_",
             "DISCOPT_QUBO_PRIMAL",
             "DISCOPT_RLT",
             "DISCOPT_SGO",
@@ -46180,18 +46196,24 @@ _CRATE_CLASSES = {
 
 
 def _crate_classes_on() -> list[str]:
-    """The classes of :data:`_CRATE_CLASSES` whose flag is on, by default all three.
+    """The classes of :data:`_CRATE_CLASSES` whose flag is on, by default all but ``continuous``.
 
     ``=0`` and an extension without the crate run the routes a class stands in for, which
     stay. ``convex``: over all 371 such MINLPLib models the crate proves as many as the route
     it replaces (282 and 281) in 0.72 of the time. Three lose their proof at 30 s in most
     repeats (``p_ball_30b_5p_2d_m``, ``rsyn0820m04m``, ``rsyn0840m03m``), which the owner
-    accepted. The benchmarks: sections 265 and 267 of
-    ``docs/dev/performance-plan.md``.
+    accepted. ``spatial`` has the products of 0/1 variables, which lose no proof at 30 s. The
+    benchmarks: sections 265, 267 and 268 of ``docs/dev/performance-plan.md``.
+
+    ``continuous`` is an opt-in (``=1``). It proves as many models as the single POUNCE solve
+    of the earlier route, large ones faster, but its results have no solve report, no KKT
+    residuals and no state for a warm start with multipliers, and a QP is solved to the gap
+    and not to the precision of the QP route. It can be the default when the crate gives those.
     """
     on = {
         "linear": _env_flag("DISCOPT_LINEAR_CRATE", default=True),
         "convex": _env_flag("DISCOPT_CONVEX_CRATE", default=True),
+        "continuous": _env_flag("DISCOPT_CONTINUOUS_CRATE", default=False),
         "spatial": _env_flag("DISCOPT_SPATIAL_CRATE", default=True),
     }
     return [which for which in _CRATE_CLASSES if on[which]]
@@ -46262,19 +46284,16 @@ _CRATE_OPEN_SIDE = 1e19
 _CRATE_NOTHING_FOUND = ("time_limit", "node_limit", "unknown")
 
 
-def _crate_class_of(model: Model, takes: Collection[str], time_limit: float) -> tuple[str, ...]:
+def _crate_class_of(model: Model, takes: Collection[str]) -> tuple[str, ...]:
     """The classes of ``takes`` to ask for ``model``, in order.
 
     None for a model with rows that need a lowering, and none for a class that a cheap look
-    at the model rules out: ``convex`` is for integer models, and ``spatial`` leaves a
-    geometric program, which is convex in the logarithms, to the route that solves it so,
-    and products of 0/1 variables to the exact MILP of
-    :mod:`discopt._relax.binary_multilinear_reform` (section 263 of the performance plan:
-    3 of 9 proved against 2), and a function the caller named with ``register_function`` to
-    the relaxation that uses its envelope: the crate sees only its terms.
+    at the model rules out: ``convex`` is for integer models and ``continuous`` for the
+    others, and these and ``spatial`` leave a geometric program, which is convex in the
+    logarithms, to the route that solves it so, and a function the caller named with
+    ``register_function`` to the relaxation that uses its envelope: the crate sees only its
+    terms.
     """
-    from discopt._relax.binary_multilinear_reform import has_binary_multilinear_work
-    from discopt._relax.presolve_deadline import WalkDeadlineReached
     from discopt._relax.problem_classifier import ProblemClass, classify_problem
     from discopt.gp import classify_gp, implied_positive_gp
     from discopt.validation.feasibility import has_declared_logic
@@ -46288,20 +46307,15 @@ def _crate_class_of(model: Model, takes: Collection[str], time_limit: float) -> 
     asked = []
     if "convex" in takes and not continuous:
         asked.append("convex")
-    try:
-        end = time.perf_counter() + time_limit
-        products = "spatial" in takes and has_binary_multilinear_work(model, end)
-    except WalkDeadlineReached:
-        return tuple(asked)  # a model that takes so long to look at is not for this
-    if (
-        "spatial" in takes
-        and not products
-        and not _names_a_registered_function(model)
-        and not (
-            continuous
-            and (classify_gp(model) is not None or implied_positive_gp(model) is not None)
-        )
+    if "spatial" not in takes and not (continuous and "continuous" in takes):
+        return tuple(asked)
+    if _names_a_registered_function(model) or (
+        continuous and (classify_gp(model) is not None or implied_positive_gp(model) is not None)
     ):
+        return tuple(asked)
+    if continuous and "continuous" in takes:
+        asked.append("continuous")
+    if "spatial" in takes:
         asked.append("spatial")
     return tuple(asked)
 
@@ -46325,6 +46339,24 @@ def _names_a_registered_function(model: Model) -> bool:
             return True
         stack.extend(_children(node))
     return False
+
+
+#: How the conversion of a model refuses a node or an index that Rust does not have.
+_NO_RUST_FORM = (IndexError, NotImplementedError, RecursionError, TypeError, ValueError)
+
+
+def _plainly_nonconvex(model: Model) -> bool:
+    """Whether one reading shows that ``model`` is not convex, so that nothing need prove it.
+
+    ``False`` says nothing; a model with a node that Rust does not have is one such."""
+    from discopt import _rust
+    from discopt._repr_cache import readonly_model_repr
+
+    try:
+        return bool(_rust.plainly_nonconvex_py(readonly_model_repr(model)))
+    except _NO_RUST_FORM as exc:
+        logger.debug("no early look at the convexity of the model: %s", exc)
+        return False
 
 
 def _proved_convex_here(
@@ -46393,10 +46425,12 @@ def _solve_by_crate(
     def left() -> float:
         return max(0.0, float(time_limit) - (time.perf_counter() - t0))
 
-    for which in _crate_class_of(model, takes, left()):
+    for which in _crate_class_of(model, takes):
         if which == "spatial":
             prove = min(_CONVEX_LOOK_SHARE * left(), _CONVEX_LOOK_MAX_S)
-            if _proved_convex_here(model, prove, float(gap_tolerance), abs_gap_tol):
+            if not _plainly_nonconvex(model) and _proved_convex_here(
+                model, prove, float(gap_tolerance), abs_gap_tol
+            ):
                 return None  # a convex model has routes of its own, with multipliers
         find = None
         if which == "spatial" and start is None and warm_start is None:
@@ -46469,7 +46503,7 @@ def _ask_crate(
     t0 = time.perf_counter()
     try:
         repr_ = readonly_model_repr(model)  # the crate only reads it
-    except (NotImplementedError, RecursionError, TypeError, ValueError) as exc:
+    except _NO_RUST_FORM as exc:
         logger.debug("%s crate: the model has no Rust form (%s)", which, exc)
         return None
     # With no time left the crate would still read the whole model (3.4 s on ``junkturn``).
@@ -46488,8 +46522,13 @@ def _ask_crate(
         options["finder"] = _timing.as_interpreted(find)
     if which != "spatial":  # a spatial search is serial
         options["threads"] = _milp_tree_threads()
-    if which == "convex":
-        options["prove_time_s"] = min(_CRATE_PROOF_SHARE * seconds, _CRATE_PROOF_MAX_S)
+    if which == "continuous":
+        options["max_nodes"] = 0  # the local solve alone
+    if which in ("convex", "continuous"):
+        share, most = _CRATE_PROOF_SHARE, _CRATE_PROOF_MAX_S
+        if which == "continuous":  # little is left to do once it is proven
+            share, most = _CONVEX_LOOK_SHARE, _CONVEX_LOOK_MAX_S
+        options["prove_time_s"] = min(share * seconds, most)
     asked = time.perf_counter()
     try:
         # The crate has its own deadline and can end holding a point or a bound, so the
@@ -46502,8 +46541,8 @@ def _ask_crate(
     except RuntimeError as exc:
         _warn_fallback_once(f"the Rust crate ({which})", exc, "solving by the other routes")
         return None
-    if raw is None:
-        return None  # not proven convex
+    if raw is None or (which == "continuous" and raw["status"] != "optimal"):
+        return None  # not proven convex, or not closed
     native_s = time.perf_counter() - called
     try:
         # It often ends at the limit, and reading what it found must not be cut short.
@@ -46556,7 +46595,7 @@ def _crate_multipliers(
     """Put into ``result`` the multipliers the routes replaced give, taken with the integers
     fixed at its point ``x_flat``."""
     try:
-        if which == "convex":
+        if which != "linear":
             budget = max(0.1, min(5.0, 0.05 * time_left))
             duals = _recover_nlp_duals_at_incumbent(model, x_flat, time_budget=budget)
         else:

@@ -257,6 +257,10 @@ impl LocalSolver for PounceLocal {
         Some(both.map(|(l, u)| l - u).collect())
     }
 
+    fn multipliers(&mut self) -> Option<Vec<f64>> {
+        Some(self.last.borrow().as_ref()?.rows.clone())
+    }
+
     fn curvature(&mut self) -> Option<Vec<(usize, usize, f64)>> {
         // The columns of a use of the caller's operator are none of the model.
         if !self.uses.is_empty() {
