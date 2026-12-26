@@ -48,7 +48,7 @@ pub fn separate_mip_cuts(
     x: &[f64],
     basis: &Basis,
     max_cuts: usize,
-    until: Option<std::time::Instant>,
+    until: Option<crate::clock::Instant>,
 ) -> Vec<FixedRow> {
     if x.len() < lp.n_total || lp.m == 0 {
         return Vec::new();

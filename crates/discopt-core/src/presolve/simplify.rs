@@ -1,7 +1,7 @@
 //! Model simplification: Big-M strengthening, integer bound tightening,
 //! and redundant constraint removal.
 
-use std::time::Instant;
+use crate::clock::Instant;
 
 use super::fbbt::{
     forward_propagate, forward_propagate_counted, reduce_count_table, snap_integral_interval,
@@ -563,7 +563,7 @@ mod tests {
         assert_eq!(control.integer_bounds_tightened, 1);
 
         // Deadline already passed: no constraint scanned, so nothing removed.
-        let past = std::time::Instant::now();
+        let past = crate::clock::Instant::now();
         let mut b1 = vec![Interval::new(0.2, 5.7)];
         let bailed = simplify_until(&model, &mut b1, Some(past));
         assert_eq!(
@@ -609,7 +609,7 @@ mod tests {
         };
         let mut b0 = vec![Interval::new(0.0, 5.0)];
         let a = simplify_until(&model, &mut b0, None);
-        let future = std::time::Instant::now() + std::time::Duration::from_secs(3600);
+        let future = crate::clock::Instant::now() + std::time::Duration::from_secs(3600);
         let mut b1 = vec![Interval::new(0.0, 5.0)];
         let b = simplify_until(&model, &mut b1, Some(future));
         assert_eq!(a.constraints_removed, b.constraints_removed);

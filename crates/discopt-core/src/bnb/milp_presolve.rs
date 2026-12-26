@@ -1172,7 +1172,7 @@ struct Work {
     /// row being rewritten, so each lookup is O(1) instead of a scan of the row.
     agg_pos: Vec<usize>,
     /// Stop between rows / passes once this passes (`presolve_until`).
-    deadline: Option<std::time::Instant>,
+    deadline: Option<crate::clock::Instant>,
     /// Answer repeat implied-free tests from `implied_free_rejected` (always, outside
     /// the test that checks the cache against the uncached rule).
     cache_implied_free: bool,
@@ -7672,7 +7672,7 @@ pub fn presolve_until(
     max_passes: usize,
     implied_int: bool,
     sparsify: bool,
-    deadline: Option<std::time::Instant>,
+    deadline: Option<crate::clock::Instant>,
 ) -> Presolved {
     presolve_locked(
         f,
@@ -7703,7 +7703,7 @@ pub fn presolve_locked(
     max_passes: usize,
     implied_int: bool,
     sparsify: bool,
-    deadline: Option<std::time::Instant>,
+    deadline: Option<crate::clock::Instant>,
     locked: Option<&[bool]>,
 ) -> Presolved {
     presolve_impl_locked(
@@ -8105,7 +8105,7 @@ fn presolve_impl(
     max_passes: usize,
     implied_int: bool,
     sparsify: bool,
-    deadline: Option<std::time::Instant>,
+    deadline: Option<crate::clock::Instant>,
     cache_implied_free: bool,
     probing: bool,
     probing_dual_fix: bool,
@@ -8135,7 +8135,7 @@ fn presolve_impl_locked(
     max_passes: usize,
     implied_int: bool,
     sparsify: bool,
-    deadline: Option<std::time::Instant>,
+    deadline: Option<crate::clock::Instant>,
     cache_implied_free: bool,
     probing: bool,
     probing_dual_fix: bool,
@@ -8800,7 +8800,7 @@ mod tests {
         let mut checked = 0;
         for _ in 0..50 {
             let f = random_ip(&mut r);
-            let past = std::time::Instant::now();
+            let past = crate::clock::Instant::now();
             let p = presolve_until(&f, 1e-9, 20, true, true, Some(past));
             assert!(p.stats.deadline_stopped);
             assert_eq!(p.stats.passes, 0);

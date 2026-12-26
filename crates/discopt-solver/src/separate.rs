@@ -12,10 +12,11 @@ use crate::{linear, unstarted, Expr, Model, ModelError, Outcome, SolveStatus, Va
 use discopt_core::bnb::milp_driver::{
     MilpLazyHook, MilpLazyVerdict, MilpNodeHook, MilpNodeVerdict,
 };
+use discopt_core::clock::Instant;
 use discopt_core::expr::VarType;
 use discopt_core::lp::gomory::GomoryCut;
 use std::sync::{Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// A row counts as cutting a point off when it misses by more than this, relative to its
 /// side: the tolerance a point is accepted with.

@@ -4,13 +4,13 @@
 use crate::logic::{Logic, Lowered};
 use crate::solve;
 use discopt_core::bnb::spatial_solve::{Solution, SolveOptions};
+use discopt_core::clock::Instant;
 use discopt_core::expr::{
     BinOp, ComplementarityRepr, ConstraintRepr, ConstraintSense, ExprId, ExprNode, MathFunc,
     ModelRepr,
 };
 use discopt_core::nl_parser::{NlSuffix, ParsedNl};
 use std::collections::BTreeMap;
-use std::time::Instant;
 
 /// The solver's infinity.
 const INF: f64 = 1e20;

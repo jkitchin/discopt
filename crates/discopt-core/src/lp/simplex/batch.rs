@@ -163,7 +163,7 @@ where
                 .par_iter()
                 .map(|i| {
                     let _w = crate::work::Scope::enter(sink.clone());
-                    let _f = crate::clock::watch(flag.clone());
+                    let _f = flag.clone().watch();
                     // #2720: the spawner's sub-MIP trust, never a stolen task's thread's.
                     let _t = super::farkas_exact::TrustFloatCarry::enter(trust);
                     solve_one(i)

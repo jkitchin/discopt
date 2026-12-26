@@ -1,6 +1,7 @@
 //! `price_routes_py`: marshals `discopt_core::routing` and `routing_ng` (#2793).
 
-use std::time::{Duration, Instant};
+use discopt_core::clock::Instant;
+use std::time::Duration;
 
 use discopt_core::routing::{price_routes, RouteCut, RouteProblem};
 use discopt_core::routing_ng::{enumerate, price_exact};

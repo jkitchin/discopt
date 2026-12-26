@@ -967,7 +967,7 @@ impl PyModelRepr {
         use discopt_core::presolve::fbbt::fbbt_until;
         let deadline = match time_limit_ms {
             Some(ms) if ms > 0 => {
-                Some(std::time::Instant::now() + std::time::Duration::from_millis(ms))
+                Some(discopt_core::clock::Instant::now() + std::time::Duration::from_millis(ms))
             }
             _ => None,
         };
@@ -1008,7 +1008,7 @@ impl PyModelRepr {
         let mut b: Vec<Interval> = (0..n).map(|i| Interval::new(lb[i], ub[i])).collect();
         let mut st = NlDiveStats::default();
         let deadline = time_limit_ms
-            .map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms));
+            .map(|ms| discopt_core::clock::Instant::now() + std::time::Duration::from_millis(ms));
         let live = py.allow_threads(|| {
             Propagator::new(&self.inner)
                 .propagate_until(&mut b, None, &mut st, 10_000_000, deadline)
@@ -1080,7 +1080,7 @@ impl PyModelRepr {
             shave_nodes,
             deadline: match time_limit_ms {
                 Some(ms) if ms > 0 => {
-                    Some(std::time::Instant::now() + std::time::Duration::from_millis(ms))
+                    Some(discopt_core::clock::Instant::now() + std::time::Duration::from_millis(ms))
                 }
                 _ => None,
             },
@@ -1154,7 +1154,7 @@ impl PyModelRepr {
         }
         let seed: Vec<Interval> = (0..n).map(|i| Interval::new(lb[i], ub[i])).collect();
         let deadline = time_limit_ms
-            .map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms));
+            .map(|ms| discopt_core::clock::Instant::now() + std::time::Duration::from_millis(ms));
         let (bx, st) = py.allow_threads(|| {
             lock_fixings(
                 &self.inner,
@@ -1222,7 +1222,7 @@ impl PyModelRepr {
         }
         let deadline = match time_limit_ms {
             Some(ms) if ms > 0 => {
-                Some(std::time::Instant::now() + std::time::Duration::from_millis(ms))
+                Some(discopt_core::clock::Instant::now() + std::time::Duration::from_millis(ms))
             }
             _ => None,
         };
@@ -1383,7 +1383,7 @@ impl PyModelRepr {
         use discopt_core::presolve::fbbt::fbbt_with_cutoff_until;
         let deadline = match time_limit_ms {
             Some(ms) if ms > 0 => {
-                Some(std::time::Instant::now() + std::time::Duration::from_millis(ms))
+                Some(discopt_core::clock::Instant::now() + std::time::Duration::from_millis(ms))
             }
             _ => None,
         };
@@ -1881,7 +1881,7 @@ impl PyModelRepr {
 
         let deadline = time_limit
             .filter(|t| t.is_finite() && *t >= 0.0)
-            .map(|t| std::time::Instant::now() + std::time::Duration::from_secs_f64(t));
+            .map(|t| discopt_core::clock::Instant::now() + std::time::Duration::from_secs_f64(t));
         let inner = &self.inner;
         let (mut models, chain) =
             py.allow_threads(|| substitute_to_fixpoint_with(inner, max_sweeps, deadline, opts));
@@ -1925,9 +1925,9 @@ impl PyModelRepr {
 
         let (reduced, chain, st) = if self.complementarities.is_empty() {
             let mut opts = ShrinkOptions {
-                deadline: time_limit
-                    .filter(|t| t.is_finite() && *t >= 0.0)
-                    .map(|t| std::time::Instant::now() + std::time::Duration::from_secs_f64(t)),
+                deadline: time_limit.filter(|t| t.is_finite() && *t >= 0.0).map(|t| {
+                    discopt_core::clock::Instant::now() + std::time::Duration::from_secs_f64(t)
+                }),
                 ..ShrinkOptions::default()
             };
             if !probe {

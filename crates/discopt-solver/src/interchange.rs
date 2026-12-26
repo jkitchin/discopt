@@ -32,11 +32,11 @@
 use crate::poly::{exact, Monomial};
 use crate::symmetry::split;
 use discopt_core::clock;
+use discopt_core::clock::Instant;
 use discopt_core::expr::{ConstraintSense, ModelRepr, ObjectiveSense, VarType};
 use num_rational::BigRational;
 use num_traits::{One, Signed, ToPrimitive, Zero};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::time::Instant;
 
 type Q = BigRational;
 /// A polynomial, its monomials in order.

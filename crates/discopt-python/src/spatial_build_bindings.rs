@@ -10,11 +10,12 @@ use discopt_core::bnb::mccormick_patch::Univariate;
 use discopt_core::bnb::spatial_build::{build_spatial_spec, SpatialBuild};
 use discopt_core::bnb::spatial_kernel::EnvTerm;
 use discopt_core::bnb::spatial_solve::NORM_CUT_ROUNDS;
+use discopt_core::clock::Instant;
 use numpy::{PyArray1, PyReadonlyArray1};
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Build the kernel input for `repr` over `[lb, ub]` (one entry per scalar column).
 ///

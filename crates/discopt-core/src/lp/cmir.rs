@@ -1200,7 +1200,7 @@ pub fn separate_cmir_csc(
     max_aggr: usize,
     max_cuts: usize,
     tol: f64,
-    until: Option<std::time::Instant>,
+    until: Option<crate::clock::Instant>,
 ) -> Vec<GomoryCut> {
     let rows_n = n_orig_rows.min(m);
     let mut rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); rows_n];
@@ -2031,7 +2031,7 @@ pub fn separate_tableau_cmir_csc(
     n_orig_rows: usize,
     max_cuts: usize,
     tol: f64,
-    until: Option<std::time::Instant>,
+    until: Option<crate::clock::Instant>,
 ) -> Vec<GomoryCut> {
     use crate::lp::simplex::linsolve::{FeralLU, LinearSolver};
     const FEASTOL: f64 = 1e-6;

@@ -35,11 +35,12 @@ use discopt_core::bnb::spatial_solve::{
     SolveStatus,
 };
 use discopt_core::clock;
+use discopt_core::clock::Instant;
 use discopt_core::expr::{BinOp, ConstraintSense, ExprNode, ModelRepr, ObjectiveSense, VarType};
 use num_rational::BigRational;
 use num_traits::{One, Zero};
 use std::collections::{BTreeSet, HashMap};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 type Q = BigRational;
 

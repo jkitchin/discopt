@@ -3,6 +3,7 @@
 //! Implements interval arithmetic and forward/backward propagation
 //! through the expression DAG to tighten variable bounds.
 
+use crate::clock::Instant;
 use crate::expr::{
     xlogx, BinOp, ConstraintRepr, ConstraintSense, ExprArena, ExprId, ExprNode, MathFunc,
     ModelRepr, ObjectiveSense, UnOp, VarType, XLOG_FLOOR,
@@ -14,7 +15,6 @@ use crate::presolve::directed::{
 };
 use std::collections::HashMap;
 use std::f64::consts::PI;
-use std::time::Instant;
 
 /// Feasibility tolerance for declaring a constraint infeasible during FBBT.
 ///
@@ -4786,7 +4786,7 @@ mod tests {
             "control must tighten"
         );
 
-        let past = std::time::Instant::now();
+        let past = crate::clock::Instant::now();
         let bailed = fbbt_until(&model, 10, 1e-8, Some(past));
         assert!(
             (bailed[0].hi - 100.0).abs() < 1e-10,
@@ -4805,7 +4805,7 @@ mod tests {
         // give bit-identical bounds, or every presolve result silently changed.
         let model = make_linear_model();
         let a = fbbt_until(&model, 10, 1e-8, None);
-        let future = std::time::Instant::now() + std::time::Duration::from_secs(3600);
+        let future = crate::clock::Instant::now() + std::time::Duration::from_secs(3600);
         let b = fbbt_until(&model, 10, 1e-8, Some(future));
         assert_eq!(a.len(), b.len());
         for (i, (x, y)) in a.iter().zip(b.iter()).enumerate() {
@@ -4823,13 +4823,13 @@ mod tests {
             "control must tighten"
         );
 
-        let past = std::time::Instant::now();
+        let past = crate::clock::Instant::now();
         let bailed = fbbt_with_cutoff_until(&model, 10, 1e-8, None, Some(past));
         assert!((bailed[0].hi - 100.0).abs() < 1e-10);
         assert!((bailed[1].hi - 100.0).abs() < 1e-10);
 
         // And a future deadline is indistinguishable from none.
-        let future = std::time::Instant::now() + std::time::Duration::from_secs(3600);
+        let future = crate::clock::Instant::now() + std::time::Duration::from_secs(3600);
         let same = fbbt_with_cutoff_until(&model, 10, 1e-8, None, Some(future));
         for (x, y) in tightened.iter().zip(same.iter()) {
             assert_eq!(x.lo, y.lo);

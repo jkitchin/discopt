@@ -57,8 +57,8 @@
 //!   (every fixed variable is already pinned, every singleton
 //!   equation already removed).
 
+use crate::clock::Instant;
 use std::collections::HashSet;
-use std::time::Instant;
 
 use super::leaf_occurrence::{CandidateQueue, LeafOccurrences};
 use super::polynomial::try_polynomial;
@@ -420,7 +420,7 @@ mod tests {
 
         // Deadline already passed: bail before any work; model unchanged and still
         // valid (x is unpinned, its defining equality is still there).
-        let past = std::time::Instant::now();
+        let past = crate::clock::Instant::now();
         let (out, stats) = eliminate_variables_until(&model, Some(past));
         assert_eq!(
             stats.variables_fixed, 0,
@@ -458,7 +458,7 @@ mod tests {
             n_vars: 1,
         };
         let (a_out, a) = eliminate_variables_until(&model, None);
-        let future = std::time::Instant::now() + std::time::Duration::from_secs(3600);
+        let future = crate::clock::Instant::now() + std::time::Duration::from_secs(3600);
         let (b_out, b) = eliminate_variables_until(&model, Some(future));
         assert_eq!(a.variables_fixed, b.variables_fixed);
         assert_eq!(a.constraints_removed, b.constraints_removed);

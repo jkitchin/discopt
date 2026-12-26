@@ -55,6 +55,7 @@ use crate::{Constr, Model, ModelError};
 use discopt_core::bnb::convex_solve::is_convex;
 use discopt_core::bnb::point_check::operands;
 use discopt_core::bnb::spatial_solve::SolveOptions;
+use discopt_core::clock::Instant;
 use discopt_core::expr::{
     BinOp, ExprArena, ExprId, ExprNode, ModelRepr, ObjectiveSense, UnOp, VarType,
 };
@@ -62,7 +63,7 @@ use discopt_core::presolve::fbbt::{forward_propagate, Interval};
 use num_rational::BigRational;
 use num_traits::{One, ToPrimitive, Zero};
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// `E` of the perspective: small is tight, and large keeps the numbers near 1.
 const E: f64 = 1e-3;

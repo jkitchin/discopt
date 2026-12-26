@@ -15,13 +15,14 @@
 use crate::certificate::near;
 use crate::first_order::Program;
 use crate::poly::Poly;
+use discopt_core::clock::Instant;
 use num_rational::BigRational;
 use pounce_rs::convex::{solve_socp_ipm, ConeSpec, QpOptions, QpProblem, QpStatus, Triplet};
 use pounce_rs::linsol::backend;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 use std::f64::consts::SQRT_2;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 type Q = BigRational;
 

@@ -28,12 +28,12 @@ use crate::bnb::convex_solve::{
 use crate::bnb::milp_driver::{solve_milp_hooked, MilpResult, MilpStatus};
 use crate::bnb::spatial_build::{BuildRefusal, RefusalKind};
 use crate::bnb::spatial_solve::{box_centre, LocalSolver, Solution, SolveOptions, SolveStatus};
+use crate::clock::Instant;
 use crate::expr::{
     BinOp, ConstraintRepr, ConstraintSense, ExprArena, ExprId, ExprNode, ModelRepr, ObjectiveSense,
     VarInfo, VarType,
 };
 use std::collections::{BTreeMap, HashSet};
-use std::time::Instant;
 
 /// Where the terms that the master's point breaks are linearised.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -5,8 +5,8 @@
 //! basic slack covers. Every basic slack is an identity column, so the basis is
 //! block-triangular `[[N, 0], [X, I]]` after a permutation and only `N` needs an
 //! LU. Usage: `cargo run --release --example issue1935_lu_nucleus -- bases.txt`.
+use discopt_core::clock::Instant;
 use discopt_core::lp::simplex::linsolve::{FeralLU, LinearSolver};
-use std::time::Instant;
 
 fn main() {
     let path = std::env::args().nth(1).expect("bases file");

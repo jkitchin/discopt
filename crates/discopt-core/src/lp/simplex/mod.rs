@@ -89,7 +89,7 @@ pub struct SimplexOptions {
     /// gets a non-pruning bound and the gap is left uncertified, so optimality is
     /// never falsely claimed. `None` (the default) disables the check, leaving
     /// short LP solves bit-identical to before.
-    pub deadline: Option<std::time::Instant>,
+    pub deadline: Option<crate::clock::Instant>,
     /// Warm dual-simplex **stall guard** (discopt F2). When `true` (the default),
     /// a warm dual re-optimization that fails to converge within a *size-derived*
     /// pivot budget — [`warm_stall_cap`](Self::warm_stall_cap) `= K·(m+n)+C`,

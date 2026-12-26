@@ -11,7 +11,7 @@
 use super::{Low, Node, Pricing, Run};
 use discopt_core::bnb::spatial_build::BuildRefusal;
 use discopt_core::bnb::spatial_solve::{SolveOptions, SolveStatus};
-use std::time::Instant;
+use discopt_core::clock::Instant;
 
 /// The first guess of the gap, relative to the value, and how often it is doubled.
 const GUESS: f64 = 0.005;

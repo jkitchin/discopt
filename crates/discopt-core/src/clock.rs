@@ -3,11 +3,125 @@
 //! Every loop that can run long asks [`over`] or [`past`] about its deadline. A raised flag answers
 //! as if the deadline were over, so it takes the paths a time limit takes, and those
 //! leave a valid bound.
+//!
+//! [`Instant`] is the solver's own time: it stands still while a debugger [`hold`]s the
+//! search (#2933). A search weighs its work against the time it took, so time spent at a
+//! prompt would otherwise make it another search.
 
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::ops::{Add, AddAssign, Sub};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::Duration;
+
+thread_local! {
+    /// Nanoseconds for which this solve was held, shared by its threads.
+    static HELD: RefCell<Option<Arc<AtomicU64>>> = const { RefCell::new(None) };
+}
+
+fn held() -> Duration {
+    HELD.with_borrow(|h| match h {
+        Some(h) => Duration::from_nanos(h.load(Ordering::Relaxed)),
+        None => Duration::ZERO,
+    })
+}
+
+/// A moment in the solver's time: [`std::time::Instant`] without what a debugger held.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Instant(std::time::Instant);
+
+impl Instant {
+    /// This moment.
+    pub fn now() -> Self {
+        let now = std::time::Instant::now();
+        Instant(now.checked_sub(held()).unwrap_or(now))
+    }
+
+    /// The time since.
+    pub fn elapsed(&self) -> Duration {
+        Instant::now().duration_since(*self)
+    }
+
+    /// The time from `earlier` to this moment, zero if that is later.
+    pub fn duration_since(&self, earlier: Instant) -> Duration {
+        self.0.saturating_duration_since(earlier.0)
+    }
+
+    /// [`Self::duration_since`], by the name the standard library has for it.
+    pub fn saturating_duration_since(&self, earlier: Instant) -> Duration {
+        self.duration_since(earlier)
+    }
+
+    /// The time from `earlier` to this moment, `None` if that is later.
+    pub fn checked_duration_since(&self, earlier: Instant) -> Option<Duration> {
+        self.0.checked_duration_since(earlier.0)
+    }
+
+    /// The moment `d` later, if there is one.
+    pub fn checked_add(&self, d: Duration) -> Option<Instant> {
+        self.0.checked_add(d).map(Instant)
+    }
+
+    /// The moment `d` earlier, if there is one.
+    pub fn checked_sub(&self, d: Duration) -> Option<Instant> {
+        self.0.checked_sub(d).map(Instant)
+    }
+}
+
+impl Add<Duration> for Instant {
+    type Output = Instant;
+    fn add(self, d: Duration) -> Instant {
+        Instant(self.0 + d)
+    }
+}
+
+impl AddAssign<Duration> for Instant {
+    fn add_assign(&mut self, d: Duration) {
+        self.0 += d;
+    }
+}
+
+impl Sub<Duration> for Instant {
+    type Output = Instant;
+    fn sub(self, d: Duration) -> Instant {
+        Instant(self.0 - d)
+    }
+}
+
+impl Sub for Instant {
+    type Output = Duration;
+    fn sub(self, earlier: Instant) -> Duration {
+        self.duration_since(earlier)
+    }
+}
+
+/// Ends what [`holdable`] began. Time goes on where the wall clock is.
+#[must_use = "time can be held only while this lives"]
+pub struct Holdable(Option<Arc<AtomicU64>>);
+
+/// Let this thread, and those it starts, [`hold`] the solver's time.
+pub fn holdable() -> Holdable {
+    Holdable(HELD.replace(Some(Arc::new(AtomicU64::new(0)))))
+}
+
+impl Drop for Holdable {
+    fn drop(&mut self) {
+        HELD.set(self.0.take());
+    }
+}
+
+/// Run `f` outside the solver's time, if it is [`holdable`] here.
+pub fn hold<T>(f: impl FnOnce() -> T) -> T {
+    let from = std::time::Instant::now();
+    let out = f();
+    let took = u64::try_from(from.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    HELD.with_borrow(|h| {
+        if let Some(h) = h {
+            h.fetch_add(took, Ordering::Relaxed);
+        }
+    });
+    out
+}
 
 thread_local! {
     static FLAG: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
@@ -38,9 +152,23 @@ pub fn raised() -> bool {
     up
 }
 
-/// The flag this thread watches, for a thread it starts.
-pub fn watched() -> Option<Arc<AtomicBool>> {
-    FLAG.with_borrow(Clone::clone)
+/// The flag this thread watches and its [`Holdable`] time, for a thread it starts.
+#[derive(Clone, Debug)]
+pub struct Watched(Option<Arc<AtomicBool>>, Option<Arc<AtomicU64>>);
+
+/// What a thread started here has to [`Watched::watch`].
+pub fn watched() -> Watched {
+    Watched(
+        FLAG.with_borrow(Clone::clone),
+        HELD.with_borrow(Clone::clone),
+    )
+}
+
+impl Watched {
+    /// [`watch`] the same flag on this thread, in the same time.
+    pub fn watch(self) -> (Watch, Holdable) {
+        (watch(self.0), Holdable(HELD.replace(self.1)))
+    }
 }
 
 /// Ends what [`watch`] began and brings back the flag before it.
@@ -108,7 +236,29 @@ impl Drop for Telling {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+
+    #[test]
+    fn held_time_does_not_pass() {
+        let nap = Duration::from_millis(40);
+        let start = Instant::now();
+        hold(|| std::thread::sleep(nap));
+        assert!(start.elapsed() >= nap, "nothing to hold yet");
+        let whole = holdable();
+        let (start, wall) = (Instant::now(), std::time::Instant::now());
+        hold(|| std::thread::sleep(nap));
+        assert!(wall.elapsed() >= nap && start.elapsed() < nap / 2);
+        // A thread it starts is in the same time, whoever holds it.
+        let same = watched();
+        let there = std::thread::spawn(move || {
+            let _same = same.watch();
+            hold(|| std::thread::sleep(nap));
+            Instant::now()
+        });
+        let there = there.join().unwrap();
+        assert!(there.duration_since(start) < nap / 2 && start.elapsed() < nap / 2);
+        drop(whole);
+        assert!(start.elapsed() >= 2 * nap);
+    }
 
     #[test]
     fn a_raised_flag_counts_as_a_passed_deadline() {

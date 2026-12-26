@@ -34,9 +34,9 @@ use discopt_core::bnb::point_check::PointCheck;
 use discopt_core::bnb::spatial_build::{build_spatial_spec, BuildRefusal, RefusalKind};
 use discopt_core::bnb::spatial_kernel::{assemble_node_lp, EnvTerm, SpatialKernelSpec};
 use discopt_core::bnb::spatial_solve::{Solution, SolveMethod, SolveOptions, SolveStatus};
+use discopt_core::clock::Instant;
 use discopt_core::expr::{ModelRepr, ObjectiveSense, VarType};
 use std::collections::HashMap;
-use std::time::Instant;
 
 /// A term with an argument that reaches further than this is not cut.
 const FAR: f64 = 1e9;

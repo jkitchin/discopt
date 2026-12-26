@@ -39,6 +39,7 @@ use crate::bnb::spatial_build::{
     exact_add, exact_mul, iv_add, iv_mul, linear_form, poly, BuildRefusal, Canon, Func, Iv, Linear,
     Node, NodeId, Poly,
 };
+use crate::clock::Instant;
 use crate::expr::{ConstraintSense, ModelRepr, ObjectiveSense, VarType};
 use crate::lp::simplex::primal::solve_lp_cols;
 use crate::lp::simplex::sparse::SparseCols;
@@ -48,7 +49,6 @@ use crate::presolve::directed::{
 };
 use crate::presolve::fbbt::{fbbt_from_until, Interval};
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Instant;
 
 /// A point may miss a row by this much, relative to its side: what the check of a point
 /// allows.

@@ -147,7 +147,7 @@ fn main() {
     if std::env::var("PLAIN").is_ok() {
         clean = SimplexOptions::default();
     }
-    let t = std::time::Instant::now();
+    let t = discopt_core::clock::Instant::now();
     if std::env::var("NOCLEAN").is_ok() {
         for (k, (cnt, mx)) in hist {
             println!("  {k:16} count {cnt:6} max {mx:.3e}");

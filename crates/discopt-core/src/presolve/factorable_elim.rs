@@ -64,8 +64,8 @@
 //! duplicates that work — but it remains correct on M10-shaped
 //! equations and will simply drop them.
 
+use crate::clock::Instant;
 use std::collections::HashSet;
-use std::time::Instant;
 
 use super::fbbt::{forward_propagate, seed_block_interval, Interval};
 use super::leaf_occurrence::{CandidateQueue, LeafOccurrences};
@@ -540,7 +540,7 @@ mod tests {
         assert_eq!(stats.constraints_removed, 1);
 
         // Deadline already passed: bail before any elimination; model unchanged.
-        let past = std::time::Instant::now();
+        let past = crate::clock::Instant::now();
         let (out, stats) = factorable_eliminate_until(&model, Some(past));
         assert_eq!(stats.constraints_removed, 0);
         assert_eq!(out.constraints.len(), 1);

@@ -69,7 +69,7 @@ pub fn analytic_center(
     l: &[f64],
     u: &[f64],
     max_iter: usize,
-    deadline: Option<std::time::Instant>,
+    deadline: Option<crate::clock::Instant>,
 ) -> Option<Center> {
     let lo: Vec<f64> = l[..n].iter().map(|&v| fin(v)).collect();
     let hi: Vec<f64> = u[..n].iter().map(|&v| fin(v)).collect();

@@ -456,7 +456,8 @@ pub(super) fn completed_start(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
+    use crate::clock::Instant;
+    use std::time::Duration;
 
     /// `lo <= A x <= hi` as `A x - s = 0`, `lo <= s <= hi`, with
     /// deterministic data around a known feasible point; row `i` is scaled by `rs(i)`.

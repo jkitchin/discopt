@@ -42,7 +42,7 @@ fn main() {
         u: mm.col_upper.iter().map(|&v| fin(v)).collect(),
         is_int,
     };
-    let t = std::time::Instant::now();
+    let t = discopt_core::clock::Instant::now();
     let p = presolve_until(&rf, 1e-9, 20, true, true, None);
     println!(
         "{} {}x{} -> {}x{} {:.2}s infeasible={} {:?}",

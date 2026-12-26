@@ -1912,7 +1912,7 @@ pub fn solve_spatial_node_tol(
         None => None,
     };
     let started_cold_dual = warm.is_none() && start.is_some();
-    let t_lp = std::time::Instant::now();
+    let t_lp = crate::clock::Instant::now();
     let (sol, n_lp_solves, n_pivots, slack_retry) = solve_node_lp(
         &lp.sp,
         lp.m,
@@ -2968,7 +2968,7 @@ mod tests {
         assert_eq!(ample.obj.to_bits(), free.obj.to_bits());
         // Out of time no fallback starts: not one set-up of the whole LP.
         let opts = SimplexOptions {
-            deadline: Some(std::time::Instant::now()),
+            deadline: Some(crate::clock::Instant::now()),
             ..SimplexOptions::default()
         };
         let work = crate::work::lu_tally();

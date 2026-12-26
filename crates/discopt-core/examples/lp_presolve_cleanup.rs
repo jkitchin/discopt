@@ -4,11 +4,11 @@
 //! sizes, pivots, times and both objectives. `SKIP_COLD=1` skips the cold solve.
 //!
 //! cargo run --release -p discopt-core --example lp_presolve_cleanup -- in.mps
+use discopt_core::clock::Instant;
 use discopt_core::lp::simplex::lp_presolve::{equality_form, solve_presolved, RowLp};
 use discopt_core::lp::simplex::scaled_problem::cold_dual_csc;
 use discopt_core::lp::simplex::SimplexOptions;
 use discopt_core::mps::read_mps_str;
-use std::time::Instant;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();

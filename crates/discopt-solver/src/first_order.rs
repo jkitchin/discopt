@@ -11,7 +11,7 @@
 //! the optimality conditions as in Lu and Yang (2023).
 
 use discopt_core::clock;
-use std::time::Instant;
+use discopt_core::clock::Instant;
 
 /// `min c'x`, `A x = b` in the first `equal` rows and `A x <= b` in the others, and `lo <= x
 /// <= hi`, which is a finite box.

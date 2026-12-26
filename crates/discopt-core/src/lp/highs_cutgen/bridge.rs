@@ -100,7 +100,7 @@ pub struct StdFormRound<'a> {
     /// own stop at it (mod-k's GF(k) elimination: 22 s of one root round on
     /// reblock166 once an incumbent's cutoff box changed the system). Stopping
     /// early only generates fewer cuts.
-    pub deadline: Option<std::time::Instant>,
+    pub deadline: Option<crate::clock::Instant>,
     /// The search's open nodes (`HighsNodeQueue::numNodesDown/Up`), which
     /// `HighsImplications::getBestVub/Vlb` prefers a variable bound by: a bound on a
     /// binary branched in more open nodes wins before the bound's minimum value is
@@ -1466,7 +1466,7 @@ impl RootSeparation {
     fn build_cliques(
         &self,
         view: &View<'_>,
-        deadline: Option<std::time::Instant>,
+        deadline: Option<crate::clock::Instant>,
     ) -> (CliqueTable, CliqueBox, Vec<(Vec<i32>, Vec<f64>, f64)>) {
         let ns = view.ns;
         // Each side of a ranged model row becomes its own `a x <= up` row (the lower

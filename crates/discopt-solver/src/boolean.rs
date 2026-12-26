@@ -14,11 +14,11 @@ use crate::poly::{exact, Poly};
 use discopt_core::bnb::point_check::PointCheck;
 use discopt_core::bnb::spatial_solve::{Solution, SolveMethod, SolveOptions, SolveStatus};
 use discopt_core::clock;
+use discopt_core::clock::Instant;
 use discopt_core::expr::{ConstraintSense, ModelRepr, ObjectiveSense, VarType};
 use num_rational::BigRational;
 use num_traits::{One, Signed, ToPrimitive, Zero};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::time::Instant;
 
 /// Most variables a table is over (2^24 numbers are 128 MB).
 const MAX_WIDTH: usize = 24;

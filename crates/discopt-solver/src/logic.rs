@@ -17,11 +17,12 @@ use discopt_core::bnb::convex_solve::is_convex;
 use discopt_core::bnb::elementary::Elementary;
 use discopt_core::bnb::point_check::{CheckedPoint, PointCheck};
 use discopt_core::bnb::spatial_solve::{Solution, SolveOptions, SolveStatus};
+use discopt_core::clock::Instant;
 use discopt_core::expr::{
     BinOp, ExprArena, ExprId, ExprNode, MathFunc, ModelRepr, ObjectiveSense, VarType,
 };
 use discopt_core::presolve::fbbt::{fbbt_until, forward_propagate, Interval};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Propagation behind the bounds, as at the root of the search.
 pub(crate) const SWEEPS: usize = 20;

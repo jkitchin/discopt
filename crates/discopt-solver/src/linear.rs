@@ -17,6 +17,7 @@ use discopt_core::bnb::search_memory::RootBasis;
 use discopt_core::bnb::spatial_build::{BuildRefusal, RefusalKind};
 use discopt_core::bnb::spatial_solve::{Monitor, Solution, SolveMethod, SolveOptions, SolveStatus};
 use discopt_core::clock;
+use discopt_core::clock::Instant;
 use discopt_core::expr::{ConstraintSense, ModelRepr, ObjectiveSense, VarType};
 use discopt_core::lp::basis::{AT_LOWER, AT_UPPER, BASIC};
 use discopt_core::lp::simplex::dual::solve_lp_warm_csc;
@@ -28,7 +29,7 @@ use num_traits::{Signed, ToPrimitive, Zero};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Seconds the root cuts may take: half of the time limit and at most this, and half of
 /// that while there is no feasible point. An hour's limit is for the search.

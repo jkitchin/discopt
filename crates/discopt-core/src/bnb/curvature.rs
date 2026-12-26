@@ -24,9 +24,9 @@ use crate::bnb::pattern_bounds::definite;
 use crate::bnb::spatial_build::{
     int_exp, iv_add, iv_call, iv_mul, iv_power, widen_exact0, Func, Iv, Node, NodeId,
 };
+use crate::clock::Instant;
 use crate::presolve::directed::{add_up, mul_up, sub_up};
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Instant;
 
 /// Most variables, and most boxes one box is split into.
 pub(super) const MAX_SUPPORT: usize = 8;

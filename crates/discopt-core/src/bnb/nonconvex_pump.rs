@@ -17,9 +17,9 @@ use super::milp_driver::{solve_milp_hooked, MilpStatus};
 use super::pump::whole_ends;
 use super::spatial_kernel::{assemble_node_lp, SpatialKernelSpec};
 use super::spatial_solve::SolveOptions;
+use crate::clock::Instant;
 use crate::lp::simplex::sparse::SparseCols;
 use std::collections::HashSet;
-use std::time::Instant;
 
 /// The infinity of the LP.
 const INF: f64 = 1e20;

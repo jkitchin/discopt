@@ -7,6 +7,7 @@
 //! (`DISCOPT_LINEAR_CRATE`, `DISCOPT_CONVEX_CRATE`, `DISCOPT_SPATIAL_CRATE`).
 
 use crate::expr_bindings::PyModelRepr;
+use discopt_core::clock::Instant;
 use discopt_core::expr::ModelRepr;
 use discopt_solver::{
     is_rounded, solve, solve_if_convex, BuildRefusal, FirstPoint, Log, PointFinder, Solution,
@@ -18,7 +19,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Time between two looks at Python's signals, so Ctrl-C ends the search.
 const SIGNALS_EVERY: Duration = Duration::from_millis(50);

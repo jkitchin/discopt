@@ -32,12 +32,13 @@ use discopt_core::bnb::convex_kernel::{
     Affine, CompositeTerm, ConvexFunc, ConvexKernelSpec, ConvexRow, ConvexTreeConfig,
     ConvexTreeStatus, LinRow,
 };
+use discopt_core::clock::Instant;
 use discopt_core::lp::simplex::{LpStatus, SimplexOptions};
 use numpy::{PyArray1, PyReadonlyArray1};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 fn func_from_code(code: i64) -> PyResult<ConvexFunc> {
     Ok(match code {

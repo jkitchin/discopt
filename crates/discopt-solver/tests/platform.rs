@@ -1,12 +1,13 @@
 //! What must hold wherever the crate builds, `wasm32-wasip1` included, where a module
 //! has one thread, a 32-bit `usize` and a 1 MB stack.
 
+use discopt_core::clock::Instant;
 use discopt_core::nl_parser::parse_nl_file;
 use discopt_solver::{
     solve, Expr, Model, ModelError, ObjectiveSense, RefusalKind, Solution, SolveMethod,
     SolveOptions, SolveStatus, VarType,
 };
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 fn load(name: &str) -> discopt_core::expr::ModelRepr {
     let dir = concat!(

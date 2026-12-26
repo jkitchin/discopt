@@ -115,9 +115,10 @@ use discopt_core::bnb::spatial_solve::{
 };
 use discopt_core::bnb::vertex_cuts::Product;
 use discopt_core::clock;
+use discopt_core::clock::Instant;
 use discopt_core::expr::{ConstraintSense, ExprNode, ModelRepr, VarInfo};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Most time for each of two forms of a model before the choice between them.
 const RACE_MAX: Duration = Duration::from_secs(5);

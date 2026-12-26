@@ -23,7 +23,7 @@
 //! `tests/presolve_determinism.rs`), this makes the entire run
 //! byte-reproducible.
 
-use std::time::Instant;
+use crate::clock::Instant;
 
 use super::delta::{PresolveDelta, TerminationReason};
 use super::fbbt::{any_empty_beyond, repair_subtol_crossings, FEAS_TOL};

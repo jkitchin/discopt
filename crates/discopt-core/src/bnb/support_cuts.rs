@@ -14,7 +14,7 @@
 use crate::bnb::convex_model::{ConvexModel, Scratch};
 use crate::bnb::hull_cuts::HullRow;
 use crate::clock;
-use std::time::Instant;
+use crate::clock::Instant;
 
 /// A row with more variables under its functions is left out: it costs two searches for each.
 const MAX_CURVED: usize = 16;

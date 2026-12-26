@@ -25,9 +25,10 @@ use crate::PounceLocal;
 use discopt_core::bnb::point_check::PointCheck;
 use discopt_core::bnb::spatial_build::{BuildRefusal, RefusalKind};
 use discopt_core::bnb::spatial_solve::{Solution, SolveMethod, SolveOptions, SolveStatus};
+use discopt_core::clock::Instant;
 use discopt_core::expr::{ConstraintSense, ExprId, ModelRepr, ObjectiveSense, VarType};
 use std::collections::BTreeSet;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Parts are solved this much more exactly than the whole.
 const FINER: f64 = 0.1;

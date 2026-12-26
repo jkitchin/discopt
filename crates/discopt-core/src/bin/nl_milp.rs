@@ -17,9 +17,9 @@
 //!     [--cut-rounds N] [--no-cut-select] [--time-limit S] [--gap G] [--max-nodes N]
 //! ```
 
+use discopt_core::clock::Instant;
 use std::env;
 use std::process::ExitCode;
-use std::time::Instant;
 
 use discopt_core::bnb::milp_driver::{solve_milp_csc, MilpOptions};
 use discopt_core::expr::{ConstraintSense, ObjectiveSense, VarType};

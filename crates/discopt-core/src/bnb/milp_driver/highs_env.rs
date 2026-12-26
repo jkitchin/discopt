@@ -92,7 +92,7 @@ pub(super) struct Limits {
     /// Open-node cap (`MilpOptions::max_open_nodes`).
     pub max_open_nodes: Option<usize>,
     /// Wall-clock deadline.
-    pub deadline: Option<std::time::Instant>,
+    pub deadline: Option<crate::clock::Instant>,
     /// Relative gap tolerance and its denominator rule, absolute gap tolerance.
     pub gap_tol: f64,
     pub rel_gap_max_abs: bool,
@@ -107,7 +107,7 @@ pub(super) struct Limits {
     /// `MilpOptions::stall_time_s` as an instant: there, a search with no incumbent
     /// stops (uncertified) unless `stall_keeps_searching`, and one with an incumbent
     /// runs the stall re-solve once.
-    pub stall_at: Option<std::time::Instant>,
+    pub stall_at: Option<crate::clock::Instant>,
     /// The caller offered `MilpOptions::extend_no_incumbent_s`: a search with no
     /// incumbent at `stall_at` keeps searching to its deadline (`stall_stops` in `milp_driver.rs`).
     pub stall_keeps_searching: bool,
@@ -745,7 +745,7 @@ pub(super) type OwnedSubMip<'a> = Box<dyn FnMut(HeurCall<'_>) -> Option<(Vec<f64
 /// closed), with its lineage and the nodes created since the last report.
 pub(super) struct Debugger<'a> {
     pub hook: &'a dyn MilpDebugHook,
-    pub t_start: std::time::Instant,
+    pub t_start: crate::clock::Instant,
     /// The driver's checkpoint counter, continued.
     pub iter: usize,
     /// The root's id; the driver already fired `IterStart`/`AfterSelect` for it.
@@ -777,7 +777,7 @@ pub(super) struct Debugger<'a> {
 impl<'a> Debugger<'a> {
     pub fn new(
         hook: &'a dyn MilpDebugHook,
-        t_start: std::time::Instant,
+        t_start: crate::clock::Instant,
         iter: usize,
         root_id: u64,
         root_box: (Vec<f64>, Vec<f64>),
@@ -2035,7 +2035,7 @@ pub(super) struct HighsEnv<'a, 'b> {
     progress: (f64, i64, i64),
     /// When the search started, and this depth's heuristic seconds then
     /// (`DISCOPT_HIGHS_HEUR_TIME_CHARGE`).
-    search_t0: (std::time::Instant, f64),
+    search_t0: (crate::clock::Instant, f64),
     /// Consecutive stall installs (`numStallNodes`).
     stall_nodes: usize,
     /// Strict improvements adopted (`numImprovingSols`).
@@ -4402,7 +4402,7 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
             refp,
             queue_pruned: 0.0,
             progress: (0.0, 0, 0),
-            search_t0: (std::time::Instant::now(), super::heur_secs_here()),
+            search_t0: (crate::clock::Instant::now(), super::heur_secs_here()),
             stall_nodes: 0,
             improving_sols: 0,
             conf: None,

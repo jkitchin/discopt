@@ -3284,7 +3284,7 @@ fn run_sub_mip_budgeted(
         units: w,
         weight: [WORK_EXACT_LIMB, WORK_LU, WORK_SEPA],
     }));
-    let t0 = std::time::Instant::now();
+    let t0 = crate::clock::Instant::now();
     let a = solve(&work);
     let took = t0.elapsed().as_secs_f64();
     drop(scope);
@@ -3654,7 +3654,7 @@ fn try_sub_mip(
     node_x: &[f64],
     inc: Option<(&[f64], f64)>,
     opts: &MilpOptions,
-    deadline: Option<std::time::Instant>,
+    deadline: Option<crate::clock::Instant>,
     node_budget: usize,
     spent: &mut usize,
 ) -> Option<(Vec<f64>, f64)> {
@@ -3745,7 +3745,7 @@ fn try_sub_mip(
     };
     let mut work = None;
     if let Some(d) = deadline {
-        let left = d.saturating_duration_since(std::time::Instant::now());
+        let left = d.saturating_duration_since(crate::clock::Instant::now());
         if left.is_zero() {
             return None;
         }
@@ -3855,7 +3855,7 @@ fn try_stall_redive(
     inc_x: &[f64],
     inc_obj: f64,
     opts: &MilpOptions,
-    deadline: Option<std::time::Instant>,
+    deadline: Option<crate::clock::Instant>,
     spent: &mut usize,
 ) -> Option<(Vec<f64>, f64)> {
     let mut sub = sub_solve_options(opts, STALL_REDIVE_MAX_NODES, Some(inc_x[..ns].to_vec()));
@@ -3870,7 +3870,7 @@ fn try_stall_redive(
     sub.root_cut_time_s = None;
     sub.max_open_nodes = None;
     if let Some(d) = deadline {
-        let left = d.saturating_duration_since(std::time::Instant::now());
+        let left = d.saturating_duration_since(crate::clock::Instant::now());
         if left.is_zero() {
             return None;
         }
@@ -4064,7 +4064,7 @@ fn pre_root_heuristic_seed(
     u: &[f64],
     is_int_full: &[bool],
     heur_is_int: &[bool],
-    deadline: Option<std::time::Instant>,
+    deadline: Option<crate::clock::Instant>,
 ) -> Option<(Vec<f64>, &'static str)> {
     let (trivial_on, fj_on) = (trivial_heur_enabled(), feas_jump_enabled());
     // An LP is decided by its own simplex solve; a point first only delays it (#2720).
@@ -4157,7 +4157,7 @@ fn pre_root_heuristic_seed(
         }
     };
     if trivial_on {
-        let t0 = std::time::Instant::now();
+        let t0 = crate::clock::Instant::now();
         let (mut found, mut rejected) = (0usize, 0usize);
         for p in crate::bnb::feas_jump::trivial_points(&model) {
             crate::profile::incr(crate::profile::Ctr::TrivialFound);
@@ -4179,7 +4179,7 @@ fn pre_root_heuristic_seed(
     }
     if fj_on {
         crate::profile::incr(crate::profile::Ctr::FeasJumpRuns);
-        let t0 = std::time::Instant::now();
+        let t0 = crate::clock::Instant::now();
         let (mut found, mut rejected) = (0usize, 0usize);
         let start = best.as_ref().map(|(x, _, _)| x.clone());
         let stop = || crate::clock::over(deadline);
@@ -4304,7 +4304,7 @@ fn try_randomized_rounding(
     node_x: &[f64],
     seed: u64,
     opts: &MilpOptions,
-    deadline: Option<std::time::Instant>,
+    deadline: Option<crate::clock::Instant>,
 ) -> Option<(Vec<f64>, f64)> {
     if node_x.len() < ns {
         return None;
@@ -4671,7 +4671,7 @@ fn try_central_rounding(
     is_int: &[bool],
     first_lp_x: &[f64],
     opts: &MilpOptions,
-    deadline: Option<std::time::Instant>,
+    deadline: Option<crate::clock::Instant>,
 ) -> Option<(Vec<f64>, f64)> {
     if first_lp_x.len() < ns {
         return None;
@@ -4679,8 +4679,8 @@ fn try_central_rounding(
     let _t = crate::profile::Timer::new(crate::profile::Phase::CentralRounding);
     crate::profile::incr(crate::profile::Ctr::CentralRoundingRuns);
     let local = deadline.map(|d| {
-        let left = d.saturating_duration_since(std::time::Instant::now());
-        std::time::Instant::now() + left.mul_f64(CENTRAL_ROUNDING_TIME_SHARE)
+        let left = d.saturating_duration_since(crate::clock::Instant::now());
+        crate::clock::Instant::now() + left.mul_f64(CENTRAL_ROUNDING_TIME_SHARE)
     });
     let center = crate::lp::analytic_center::analytic_center(
         &base.csc,
@@ -4728,7 +4728,7 @@ fn linesearch_rounding(
     p1: &[f64],
     p2: &[f64],
     opts: &MilpOptions,
-    local: Option<std::time::Instant>,
+    local: Option<crate::clock::Instant>,
 ) -> (Option<(Vec<f64>, f64)>, usize) {
     let feastol = opts.simplex.tol.max(1e-6);
     let mut rounded = vec![0.0; ns];
@@ -4827,13 +4827,13 @@ fn try_feasibility_pump(
     ns: usize,
     is_int: &[bool],
     opts: &MilpOptions,
-    deadline: Option<std::time::Instant>,
+    deadline: Option<crate::clock::Instant>,
     seed: u64,
 ) -> Option<(Vec<f64>, f64)> {
     crate::profile::incr(crate::profile::Ctr::FeasPumpRuns);
     let local = deadline.map(|d| {
-        let left = d.saturating_duration_since(std::time::Instant::now());
-        std::time::Instant::now() + left.mul_f64(FEASIBILITY_PUMP_TIME_SHARE)
+        let left = d.saturating_duration_since(crate::clock::Instant::now());
+        crate::clock::Instant::now() + left.mul_f64(FEASIBILITY_PUMP_TIME_SHARE)
     });
     let feastol = opts.simplex.tol.max(1e-6);
     let ints: Vec<usize> = (0..ns).filter(|&j| is_int[j]).collect();
@@ -5061,7 +5061,7 @@ fn fix_and_complete(
     ints: &[usize],
     value: &mut dyn FnMut(usize) -> f64,
     opts: &MilpOptions,
-    deadline: Option<std::time::Instant>,
+    deadline: Option<crate::clock::Instant>,
 ) -> Result<(Vec<f64>, f64), FixFail> {
     // Its LP's infeasible verdict is only "no point": no exact certificate (#2225).
     let _no_exact = crate::lp::simplex::farkas_exact::ExactFarkasNotNeeded::enter();
@@ -5138,11 +5138,11 @@ fn fix_and_complete(
     }
     let mut simplex = opts.simplex.clone();
     if let Some(d) = deadline {
-        let left = d.saturating_duration_since(std::time::Instant::now());
+        let left = d.saturating_duration_since(crate::clock::Instant::now());
         if left.is_zero() {
             return Err(FixFail::NoTime);
         }
-        simplex.deadline = Some(std::time::Instant::now() + left.mul_f64(0.25));
+        simplex.deadline = Some(crate::clock::Instant::now() + left.mul_f64(0.25));
     }
     // HiGHS `tryRoundedPoint`: the completion LP gets `max(10000, 2 *
     // firstrootlpiters)` iterations and, when fewer than a fifth of the columns are
@@ -5253,7 +5253,7 @@ struct DiveCtx<'a> {
     target: f64,
     min_rate_rins: f64,
     simplex: &'a SimplexOptions,
-    dive_deadline: std::time::Instant,
+    dive_deadline: crate::clock::Instant,
     /// The dive's LP iterations so far ([`DiveIterCharge`]).
     lp_iters: &'a std::cell::Cell<usize>,
 }
@@ -5876,7 +5876,7 @@ fn try_rens_highs(
     obj_limit: Option<f64>,
     start_basis: Option<&Basis>,
     opts: &MilpOptions,
-    deadline: Option<std::time::Instant>,
+    deadline: Option<crate::clock::Instant>,
     parent_nodes: usize,
 ) -> Option<(Vec<f64>, f64)> {
     // HiGHS's `upper_limit` (`solveSubMip`'s objective bound) is the incumbent value
@@ -5899,12 +5899,12 @@ fn try_rens_highs(
     let mut fixtolpsol = inc.is_some();
     let min_rate_rins = 0.25;
     let mut target = target_fixing_rate_here();
-    let t0 = std::time::Instant::now();
+    let t0 = crate::clock::Instant::now();
     let left = deadline.map_or(10.0, |d| d.saturating_duration_since(t0).as_secs_f64());
     if left <= 0.0 {
         return None;
     }
-    let dive_window = |now: std::time::Instant| {
+    let dive_window = |now: crate::clock::Instant| {
         let left = deadline.map_or(10.0, |d| d.saturating_duration_since(now).as_secs_f64());
         now + std::time::Duration::from_secs_f64((0.1 * left).min(1.0))
     };
@@ -6267,7 +6267,7 @@ fn try_rens_highs(
             return None;
         }
         let left = deadline.map_or(10.0, |d| {
-            d.saturating_duration_since(std::time::Instant::now())
+            d.saturating_duration_since(crate::clock::Instant::now())
                 .as_secs_f64()
         });
         // A sub-MIP launched from inside a heuristic sub-MIP (this call's own nest is
@@ -6391,7 +6391,7 @@ fn try_rens_highs(
             // hold the sub-MIP just solved, so a retry after any sub-MIP longer than it
             // could never start (#2674: maxcsp-geo50-20-d4-75-36's 1.8 s sub-MIP against
             // a 1 s window). HiGHS gates the retry on its heuristic LP budget instead.
-            let now = std::time::Instant::now();
+            let now = crate::clock::Instant::now();
             if target_depth <= 1 || deadline.is_some_and(|d| now >= d) {
                 return None;
             }
@@ -6469,7 +6469,7 @@ fn try_root_reduced_cost(
     is_int: &[bool],
     inc: Option<f64>,
     opts: &MilpOptions,
-    deadline: Option<std::time::Instant>,
+    deadline: Option<crate::clock::Instant>,
 ) -> Option<(Vec<f64>, f64)> {
     crate::profile::incr(crate::profile::Ctr::RootRcRuns);
     let mut bounds = lk.bounds(&cut.l[..ns], &cut.u[..ns]);
@@ -6553,7 +6553,7 @@ fn try_root_reduced_cost(
     }
     crate::profile::incr(crate::profile::Ctr::RootRcSubMip);
     let left = deadline.map_or(10.0, |d| {
-        d.saturating_duration_since(std::time::Instant::now())
+        d.saturating_duration_since(crate::clock::Instant::now())
             .as_secs_f64()
     });
     let budget = sub_mip_budget(left, 0.25, false);
@@ -7491,7 +7491,7 @@ fn heur_secs_here() -> f64 {
 }
 
 /// Adds the wall time of a RENS/RINS call to its caller's depth when it returns.
-struct HeurTimeCharge(std::time::Instant);
+struct HeurTimeCharge(crate::clock::Instant);
 
 impl Drop for HeurTimeCharge {
     fn drop(&mut self) {
@@ -8227,7 +8227,7 @@ pub fn solve_milp_node_hooked(
 ) -> MilpResult {
     // The caller's wall-time budgets run from here: entry preparation and MILP presolve
     // spend them too (`clock_from`), and so does a cutoff retry.
-    let t0 = std::time::Instant::now();
+    let t0 = crate::clock::Instant::now();
     // #2770: armed for a top-level solve that asked for its incumbents.
     let pool = incumbent_pool::PoolArm::arm(opts.incumbent_pool, opts.n_struct.min(n));
     let res = solve_milp_node_hooked_retry(
@@ -8264,7 +8264,7 @@ fn solve_milp_node_hooked_retry(
     hook: Option<&dyn MilpDebugHook>,
     lazy: Option<&dyn MilpLazyHook>,
     node: Option<&dyn MilpNodeHook>,
-    t0: std::time::Instant,
+    t0: crate::clock::Instant,
 ) -> MilpResult {
     // A retry needs the caller's matrix after the first search consumed it. Only a
     // top-level seeded solve with a lazy hook can end with the cutoff unconfirmed
@@ -8329,7 +8329,7 @@ fn retry_without_cutoff(
     hook: Option<&dyn MilpDebugHook>,
     lazy: Option<&dyn MilpLazyHook>,
     node: Option<&dyn MilpNodeHook>,
-    t0: std::time::Instant,
+    t0: crate::clock::Instant,
 ) -> MilpResult {
     let nodes_left = opts.max_nodes.saturating_sub(first.nodes);
     if nodes_left == 0 || clock_from(opts, t0).time_limit_s == Some(0.0) {
@@ -8387,7 +8387,7 @@ fn solve_milp_node_hooked_at(
     hook: Option<&dyn MilpDebugHook>,
     lazy: Option<&dyn MilpLazyHook>,
     node: Option<&dyn MilpNodeHook>,
-    t0: std::time::Instant,
+    t0: crate::clock::Instant,
 ) -> (MilpResult, bool) {
     // Read the opt-in flags here, so a garbage value is refused on every model,
     // including one that presolve or the root closes before any search reads them.
@@ -8659,7 +8659,7 @@ fn solve_milp_node_search_sym(
 ) -> MilpResult {
     // Symmetry detection (up to 5 s) and the augmentation are this solve's work: the
     // search below gets the caller's budget less them (`clock_from`).
-    let t_sym = std::time::Instant::now();
+    let t_sym = crate::clock::Instant::now();
     let lex = crate::bnb::milp_symmetry::sym_lex_enabled();
     let orb = crate::bnb::milp_symmetry::orbitope_enabled();
     let dynamic = crate::bnb::milp_symmetry::sym_dynamic_enabled();
@@ -8706,7 +8706,7 @@ fn solve_milp_node_search_sym(
         }
     }
     use crate::bnb::milp_symmetry::{SymSource, SymWanted};
-    let deadline = std::time::Instant::now() + symmetry_detection_budget(opts.time_limit_s);
+    let deadline = crate::clock::Instant::now() + symmetry_detection_budget(opts.time_limit_s);
     let want = SymWanted {
         dynamic,
         orbital,
@@ -8836,7 +8836,7 @@ fn settle_unbounded(
     opts: &MilpOptions,
     lazy: Option<&dyn MilpLazyHook>,
     node: Option<&dyn MilpNodeHook>,
-    t0: std::time::Instant,
+    t0: crate::clock::Instant,
 ) {
     crate::profile::incr(crate::profile::Ctr::MilpUnboundedSettle);
     let verdict = match csc {
@@ -9004,7 +9004,7 @@ fn stall_stops(opts: &MilpOptions) -> bool {
 /// `time_limit_s`, `stall_time_s` and `extend_no_incumbent_s` (each "seconds from the
 /// start") lose the time already spent, floored at zero. `root_cut_time_s` is a budget
 /// of the root's own, measured from the root, and is unchanged.
-fn clock_from(opts: &MilpOptions, t0: std::time::Instant) -> MilpOptions {
+fn clock_from(opts: &MilpOptions, t0: crate::clock::Instant) -> MilpOptions {
     let spent = t0.elapsed().as_secs_f64();
     let left = |t: Option<f64>| t.map(|t| (t - spent).max(0.0));
     let mut o = opts.clone();
@@ -9215,7 +9215,7 @@ fn solve_presolved(
     b: &[f64],
     obj_const: f64,
     opts: &MilpOptions,
-    t0: std::time::Instant,
+    t0: crate::clock::Instant,
     seed: &mut Option<Vec<f64>>,
     reduced_infeasible: &mut Option<usize>,
 ) -> Option<MilpResult> {
@@ -9224,7 +9224,7 @@ fn solve_presolved(
     let ns = opts.n_struct.min(n);
     let rf = original_row_form(csc, m, n, c, l, u, b, opts)?;
     let nnz_in: usize = rf.rows.iter().map(|r| r.0.len()).sum();
-    let presolve_t0 = std::time::Instant::now();
+    let presolve_t0 = crate::clock::Instant::now();
     let locked = opts.convex_terms.as_ref().map(|t| {
         let mut k = t.columns();
         k.resize(ns, false);
@@ -9835,7 +9835,7 @@ fn search_with_restarts(
         RESTART_MODEL_ROWS.with(|r| r.set(0));
     }
     let csc_keep = csc.clone();
-    let t_s = std::time::Instant::now();
+    let t_s = crate::clock::Instant::now();
     TOP_ROOT_SEPA_ROUNDS.with(|r| r.set(0));
     TOP_ROOT_ALL_ROUNDS.with(|r| r.set((0, f64::NEG_INFINITY)));
     let pre = {
@@ -9964,7 +9964,7 @@ fn search_with_restarts(
     if has_inc && restart_incumbent_enabled() {
         RESTART_UPPER_BOUND.with(|c| c.set(Some(ub_prev.map_or(pre.obj, |u| u.min(pre.obj)))));
     }
-    let t_r = std::time::Instant::now();
+    let t_r = crate::clock::Instant::now();
     let r = solve_presolved(
         &csc3,
         m3,
@@ -10104,7 +10104,10 @@ const PRESOLVE_VERIFY_TOL: f64 = 1e-6;
 /// cut short returns `None`, which `settle_postsolved` already handles (keep a point
 /// that passes the relative check, else re-decide on the original, whose search has
 /// the same deadline).
-fn settle_options(opts: &MilpOptions, t0: std::time::Instant) -> std::borrow::Cow<'_, MilpOptions> {
+fn settle_options(
+    opts: &MilpOptions,
+    t0: crate::clock::Instant,
+) -> std::borrow::Cow<'_, MilpOptions> {
     match opts.time_limit_s.filter(|t| t.is_finite() && *t >= 0.0) {
         Some(t) => {
             let dl = t0 + std::time::Duration::from_secs_f64(t);
@@ -10143,7 +10146,7 @@ fn settle_postsolved(
     x: Vec<f64>,
     res: &mut MilpResult,
     opts: &MilpOptions,
-    deadline: Option<std::time::Instant>,
+    deadline: Option<crate::clock::Instant>,
 ) -> Result<Vec<f64>, Option<Vec<f64>>> {
     use crate::bnb::milp_presolve::{row_form_abs_feasible, row_form_feasible};
     let log = std::env::var("DISCOPT_MILP_PRESOLVE_LOG").is_ok();
@@ -10504,7 +10507,7 @@ fn settle_assignments(
     b: &[f64],
     obj_const: f64,
     opts: &MilpOptions,
-    t0: std::time::Instant,
+    t0: crate::clock::Instant,
     on_miss: OnMiss,
 ) -> MilpResult {
     let has_point = |r: &MilpResult| {
@@ -10647,7 +10650,7 @@ fn settle_assignments(
             None,
             None,
             None,
-            std::time::Instant::now(),
+            crate::clock::Instant::now(),
         )
         .0;
         nodes += cur.nodes;
@@ -10749,7 +10752,7 @@ fn repair_postsolved(
     rf: &crate::bnb::milp_presolve::RowForm,
     x: &[f64],
     opts: &MilpOptions,
-    deadline: Option<std::time::Instant>,
+    deadline: Option<crate::clock::Instant>,
 ) -> Option<(Vec<f64>, f64)> {
     use crate::bnb::milp_presolve::row_form_feasible;
     crate::profile::incr(crate::profile::Ctr::MilpPresolveRepairAttempts);
@@ -11718,7 +11721,7 @@ fn probed_box(
     near_row: &[bool],
 ) -> Option<(Vec<f64>, Vec<f64>)> {
     let (col_ptr, row_idx, vals) = csc.raw();
-    let t0 = std::time::Instant::now();
+    let t0 = crate::clock::Instant::now();
     let late = || {
         opts.time_limit_s
             .is_some_and(|t| t0.elapsed().as_secs_f64() >= NOISE_PROBE_TIME_SHARE * t)
@@ -12115,7 +12118,7 @@ fn solve_milp_node_search(
     // The caller's stop budgets run from here, not from `t_start` below: the work
     // before it (pre-root heuristics, scaling, set-up) is this solve's too. See
     // `clock_from`, applied where `t_start` is taken.
-    let t_entry = std::time::Instant::now();
+    let t_entry = crate::clock::Instant::now();
     // The HiGHS configuration's LP-level members (graduated default-ON for the MILP
     // engine, `highs_config`): set here, on the engine's own LP options, so LPs solved
     // outside the engine keep `SimplexOptions::default()`'s values.
@@ -12591,7 +12594,7 @@ fn solve_milp_node_search(
     .then(|| {
         let deadline = opts
             .time_limit_s
-            .map(|tl| std::time::Instant::now() + std::time::Duration::from_secs_f64(tl));
+            .map(|tl| crate::clock::Instant::now() + std::time::Duration::from_secs_f64(tl));
         if past(deadline) {
             return None;
         }
@@ -12824,7 +12827,7 @@ fn solve_milp_node_search(
             f.set(Some(opts.time_limit_s))
         }
     });
-    let t_start = std::time::Instant::now();
+    let t_start = crate::clock::Instant::now();
     let mut deadline = opts
         .time_limit_s
         .map(|tl| t_start + std::time::Duration::from_secs_f64(tl));
@@ -12980,14 +12983,15 @@ fn solve_milp_node_search(
         // LP comes back non-`Optimal`, which breaks the loop below. Testing the
         // clock here just skips mounting a round whose LP would abort anyway,
         // along with the separation work that would follow it.
-        let root_cut_deadline: Option<std::time::Instant> = match (deadline, opts.root_cut_time_s) {
-            (Some(dl), Some(rc)) => {
-                Some(dl.min(t_start + std::time::Duration::from_secs_f64(rc.max(0.0))))
-            }
-            (Some(dl), None) => Some(dl),
-            (None, Some(rc)) => Some(t_start + std::time::Duration::from_secs_f64(rc.max(0.0))),
-            (None, None) => None,
-        };
+        let root_cut_deadline: Option<crate::clock::Instant> =
+            match (deadline, opts.root_cut_time_s) {
+                (Some(dl), Some(rc)) => {
+                    Some(dl.min(t_start + std::time::Duration::from_secs_f64(rc.max(0.0))))
+                }
+                (Some(dl), None) => Some(dl),
+                (None, Some(rc)) => Some(t_start + std::time::Duration::from_secs_f64(rc.max(0.0))),
+                (None, None) => None,
+            };
         // #2674, #2795: HiGHS's first-root round cap, `2 sqrt(maxTreeSizeLog2)`
         // (`highs_max_sepa_rounds`), under `DISCOPT_MILP_ROOT_SEPA_CAP`: hard, or (the
         // default) extended while rounds stay cheap (`ExtraRounds`).
@@ -15049,11 +15053,11 @@ fn solve_milp_node_search(
                 deadline,
                 dive_deadline: if crate::lp::cmir::root_cmir_mode().on() {
                     let left = deadline.map_or(ROOT_DIVE_MAX_S, |d| {
-                        d.saturating_duration_since(std::time::Instant::now())
+                        d.saturating_duration_since(crate::clock::Instant::now())
                             .as_secs_f64()
                     });
                     Some(
-                        std::time::Instant::now()
+                        crate::clock::Instant::now()
                             + std::time::Duration::from_secs_f64(
                                 (left * ROOT_DIVE_SHARE).min(ROOT_DIVE_MAX_S),
                             ),
@@ -15085,7 +15089,7 @@ fn solve_milp_node_search(
                             .map(|k| {
                                 let _w = crate::work::Scope::enter(sink.clone());
                                 let _n = NestCarry::enter(nest);
-                                let _f = crate::clock::watch(flag.clone());
+                                let _f = flag.clone().watch();
                                 solve_node(
                                     batch.node_ids[k],
                                     &batch.lb[k],
@@ -16823,10 +16827,10 @@ struct NodeCtx<'a> {
     /// (valid) LP bound but skips the optional rounding heuristic, cover
     /// separation, and strong branching — none of which affect bound validity
     /// or feasibility — so the in-flight batch drains quickly. `None` = no limit.
-    deadline: Option<std::time::Instant>,
+    deadline: Option<crate::clock::Instant>,
     /// Gap plan P3 (`DISCOPT_MILP_ROOT_CMIR`): wall-clock cap on one dive, or `None`
     /// (unbounded, the default path). See [`ROOT_DIVE_SHARE`].
-    dive_deadline: Option<std::time::Instant>,
+    dive_deadline: Option<crate::clock::Instant>,
     tm: &'a TreeManager,
     /// Gap plan §12.23 (`DISCOPT_HIGHS_SEPA_NODE` under `DISCOPT_MILP_ROOT_CMIR=highs`):
     /// node rounds run the ported HiGHS separators instead of discopt's node GMI.
@@ -19833,8 +19837,8 @@ fn try_dive_repair(
     // fallback from a refused warm start otherwise ran 9.7 s against a 2 s cap.
     // The cap is measured from the dive's own start: the batch-time deadline in
     // `ctx.dive_deadline` was already spent by the root node's solve on neos-911970.
-    let dive_deadline: Option<std::time::Instant> = ctx.dive_deadline.map(|_| {
-        let now = std::time::Instant::now();
+    let dive_deadline: Option<crate::clock::Instant> = ctx.dive_deadline.map(|_| {
+        let now = crate::clock::Instant::now();
         let left = ctx.deadline.map_or(ROOT_DIVE_MAX_S, |d| {
             d.saturating_duration_since(now).as_secs_f64()
         });
@@ -21220,7 +21224,7 @@ mod tests {
     /// limit. Before the fix the repair ran on the caller's deadline-free `simplex`.
     #[test]
     fn settle_options_carries_the_solve_deadline() {
-        let t0 = std::time::Instant::now();
+        let t0 = crate::clock::Instant::now();
         let mut opts = cover_opts(3);
         opts.simplex.deadline = None;
         opts.time_limit_s = None;
@@ -21480,7 +21484,7 @@ mod tests {
             .is_some(),
             "fixture: the undeadlined repair succeeds (§6)"
         );
-        let past = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        let past = crate::clock::Instant::now() - std::time::Duration::from_secs(1);
         assert!(
             repair_postsolved(
                 &csc,
@@ -21517,7 +21521,7 @@ mod tests {
         let (csc, m, n, c, l, u, b, rf) = repair_fixture(1.0);
         let mut opts = cover_opts(3);
         opts.time_limit_s = Some(10.0);
-        let call = |d: std::time::Instant| {
+        let call = |d: crate::clock::Instant| {
             repair_postsolved(
                 &csc,
                 m,
@@ -21533,7 +21537,7 @@ mod tests {
                 Some(d),
             )
         };
-        let now = std::time::Instant::now();
+        let now = crate::clock::Instant::now();
         assert!(
             call(now).is_some(),
             "a repair starting at the deadline runs within its grace"
@@ -25101,7 +25105,7 @@ mod tests {
                 );
                 presolve_infeasible += 1;
             }
-            let t0 = std::time::Instant::now();
+            let t0 = crate::clock::Instant::now();
             let Some(pre) = solve_presolved(
                 &csc, m, n, &cf, &lf, &uf, &b, 0.0, &o, t0, &mut None, &mut None,
             ) else {
@@ -25276,7 +25280,7 @@ mod tests {
                 is_int: is_int.clone(),
             };
             let st = presolve(&rf, 1e-9, 20).stats;
-            let t0 = std::time::Instant::now();
+            let t0 = crate::clock::Instant::now();
             let pre = solve_presolved(
                 &csc, m, n, &cf, &lf, &uf, &b, 0.0, &o, t0, &mut None, &mut None,
             );
@@ -25424,7 +25428,7 @@ mod tests {
                 is_int: is_int.clone(),
             };
             let st = presolve(&rf, 1e-9, 20).stats;
-            let t0 = std::time::Instant::now();
+            let t0 = crate::clock::Instant::now();
             let pre = solve_presolved(
                 &csc, m, n, &cf, &lf, &uf, &b, 0.0, &o, t0, &mut None, &mut None,
             );
@@ -25627,7 +25631,7 @@ mod tests {
             let pr = presolve(&rf, 1e-9, 20);
             gcols += pr.stats.eq_gcd_cols;
             implied += pr.stats.eq_implied_int;
-            let t0 = std::time::Instant::now();
+            let t0 = crate::clock::Instant::now();
             let pre = solve_presolved(
                 &csc, m, n, &cf, &lf, &uf, &b, 0.0, &o, t0, &mut None, &mut None,
             );
@@ -25802,7 +25806,7 @@ mod tests {
             srows += pr.stats.scaled_rows;
             scols += pr.stats.scaled_cols;
             flipped += pr.row_scale.iter().filter(|&&t| t < 0.0).count();
-            let t0 = std::time::Instant::now();
+            let t0 = crate::clock::Instant::now();
             let pre = solve_presolved(
                 &csc, m, n, &cf, &lf, &uf, &b, 0.0, &o, t0, &mut None, &mut None,
             );
@@ -26216,7 +26220,7 @@ mod tests {
         o.stall_time_s = Some(1.0);
         o.extend_no_incumbent_s = None;
         o.root_cut_time_s = Some(5.0);
-        let t0 = std::time::Instant::now() - std::time::Duration::from_secs(2);
+        let t0 = crate::clock::Instant::now() - std::time::Duration::from_secs(2);
         let c = clock_from(&o, t0);
         let tl = c.time_limit_s.unwrap();
         assert!((7.0..=8.0).contains(&tl), "{tl}");
@@ -26623,7 +26627,7 @@ mod tests {
         reset_heur_lp_iters_here();
         assert_eq!(heur_secs_here(), 0.0);
         {
-            let _t = HeurTimeCharge(std::time::Instant::now());
+            let _t = HeurTimeCharge(crate::clock::Instant::now());
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         let t = heur_secs_here();
@@ -34739,6 +34743,6 @@ mod lazy_folded_rows_2494 {
 /// test fires: measured on a 30 s VRPDDP solve whose presolve used the whole budget,
 /// the pre-root heuristics (1.0 s) and the feasibility pump (1.0 s) still ran, and
 /// the solve returned 3.4 s late. Steps that only search for a point are skipped.
-fn past(deadline: Option<std::time::Instant>) -> bool {
+fn past(deadline: Option<crate::clock::Instant>) -> bool {
     crate::clock::over(deadline)
 }

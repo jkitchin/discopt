@@ -400,7 +400,7 @@ pub struct SymSource {
     model: Mutex<Option<OwnedForm>>,
     want: SymWanted,
     /// The longest one detection may run, and the instant the solve's own time ends.
-    budget: (std::time::Duration, Option<std::time::Instant>),
+    budget: (std::time::Duration, Option<crate::clock::Instant>),
     /// A detection the driver already ran on `model` ([`SymSource::found`]).
     found: Mutex<Option<(Symmetry, Vec<Orbitope>)>>,
     ready: OnceLock<SymMethods>,
@@ -418,7 +418,7 @@ impl SymSource {
         [c, l, u, b]: [&[f64]; 4],
         [is_int, implied]: [Vec<bool>; 2],
         want: SymWanted,
-        budget: (std::time::Duration, Option<std::time::Instant>),
+        budget: (std::time::Duration, Option<crate::clock::Instant>),
     ) -> Arc<Self> {
         Arc::new(SymSource {
             model: Mutex::new(Some(OwnedForm {
@@ -458,7 +458,7 @@ impl SymSource {
                 .expect("the symmetry model lock is never held across a panic")
                 .take()
                 .expect("the symmetry model is taken once");
-            let mut deadline = std::time::Instant::now() + self.budget.0;
+            let mut deadline = crate::clock::Instant::now() + self.budget.0;
             if let Some(end) = self.budget.1 {
                 deadline = deadline.min(end);
             }
@@ -476,7 +476,7 @@ impl SymWanted {
     fn build(
         self,
         w: &OwnedForm,
-        deadline: std::time::Instant,
+        deadline: crate::clock::Instant,
         found: Option<(Symmetry, Vec<Orbitope>)>,
     ) -> SymMethods {
         let f = Form {
@@ -636,7 +636,7 @@ struct Graph<'a> {
     /// Row signature (sorted `(col, coef)`, `b`) -> multiplicity.
     sigs: HashMap<(Vec<(usize, u64)>, u64), usize>,
     /// [`detect`]'s deadline, read by every refinement round (#2491).
-    deadline: Option<std::time::Instant>,
+    deadline: Option<crate::clock::Instant>,
 }
 
 /// The rounds count [`Graph::refine`] returns when the deadline stopped it short of a
@@ -910,7 +910,7 @@ fn distinct(v: &[u64]) -> usize {
 
 /// Detect verified automorphisms (at most `max_tries` candidates, stopping at
 /// `deadline`) and derive the lex-leader rows.
-pub fn detect(f: &Form<'_>, max_tries: usize, deadline: Option<std::time::Instant>) -> Symmetry {
+pub fn detect(f: &Form<'_>, max_tries: usize, deadline: Option<crate::clock::Instant>) -> Symmetry {
     assert_eq!(f.is_int.len(), f.n);
     let mut sym = Symmetry {
         order: (0..f.ns).collect(),
@@ -1509,7 +1509,7 @@ mod tests {
     fn test_2491_detect_returns_nothing_past_its_deadline() {
         let t = blocks(4, 2, 3.0, 3.0);
         let f = form(&t, 8);
-        let past = std::time::Instant::now() - std::time::Duration::from_millis(1);
+        let past = crate::clock::Instant::now() - std::time::Duration::from_millis(1);
         let s = detect(&f, 1000, Some(past));
         assert!(s.generators.is_empty());
         assert!(s.rows.is_empty());

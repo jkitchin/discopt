@@ -2,11 +2,11 @@
 //! (`[A | I] z = b`, a slack per row: `[0, inf)` for one-sided rows, `[0, up - lo]`
 //! for ranges, `[0, 0]` for equations), from an MPS file, against the binding's
 //! cold dual. Env: `RED_TOL` sets the reduced solve's tolerance.
+use discopt_core::clock::Instant;
 use discopt_core::lp::simplex::lp_presolve::solve_equality_presolved;
 use discopt_core::lp::simplex::scaled_problem::cold_dual_csc;
 use discopt_core::lp::simplex::{SimplexOptions, SparseCols};
 use discopt_core::mps::read_mps_str;
-use std::time::Instant;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();

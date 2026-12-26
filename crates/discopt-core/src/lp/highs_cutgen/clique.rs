@@ -542,7 +542,7 @@ pub struct CliqueTable {
     /// [`Self::separate_cliques`]' extension (between cliques). Each stops once it
     /// has passed; every clique, merge and cut already made stands. `None` (the
     /// default) is HiGHS's behaviour.
-    pub deadline: Option<std::time::Instant>,
+    pub deadline: Option<crate::clock::Instant>,
 }
 
 impl CliqueTable {
@@ -2964,8 +2964,8 @@ mod tests {
         let lo = [-INF, -INF];
         let up = [1.0, 1.0];
         let rows = rows_of(&start, &index, &value, &lo, &up);
-        let past = Some(std::time::Instant::now());
-        let far = Some(std::time::Instant::now() + std::time::Duration::from_secs(3600));
+        let past = Some(crate::clock::Instant::now());
+        let far = Some(crate::clock::Instant::now() + std::time::Duration::from_secs(3600));
         let extract = |deadline| {
             let mut dom = BoxDomain::binaries(4);
             let mut t = CliqueTable::new(4);

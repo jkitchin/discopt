@@ -293,7 +293,7 @@ pub struct Prober<'a> {
     /// enumeration ran 82 s on a 30 s limit), and this port inherited that: on a
     /// dense set-partitioning model presolve probing ran 79 s on a 30 s limit.
     /// Stopping early only skips reductions; every reduction already made stands.
-    deadline: Option<std::time::Instant>,
+    deadline: Option<crate::clock::Instant>,
 }
 
 impl<'a> Prober<'a> {
@@ -326,7 +326,7 @@ impl<'a> Prober<'a> {
     }
 
     /// Stop enumeration, probing and clique merging once `deadline` has passed.
-    pub fn set_deadline(&mut self, deadline: Option<std::time::Instant>) {
+    pub fn set_deadline(&mut self, deadline: Option<crate::clock::Instant>) {
         self.deadline = deadline;
     }
 
@@ -1781,7 +1781,10 @@ mod tests {
     /// Presolve enumeration and probing over a small set-partitioning program, with
     /// `deadline`: enumeration when `enumerate`, else probing; returns (enumerated
     /// rows, probed columns).
-    fn enumerate_or_probe(enumerate: bool, deadline: Option<std::time::Instant>) -> (usize, usize) {
+    fn enumerate_or_probe(
+        enumerate: bool,
+        deadline: Option<crate::clock::Instant>,
+    ) -> (usize, usize) {
         enumerate_or_probe_with(enumerate, deadline, false)
     }
 
@@ -1789,7 +1792,7 @@ mod tests {
     /// prober when `on_table` (the prober must inherit it).
     fn enumerate_or_probe_with(
         enumerate: bool,
-        deadline: Option<std::time::Instant>,
+        deadline: Option<crate::clock::Instant>,
         on_table: bool,
     ) -> (usize, usize) {
         use super::super::clique::GlobalDomainView;
@@ -1867,14 +1870,14 @@ mod tests {
                 free.0 + free.1 > 0,
                 "no work without a deadline ({enumerate})"
             );
-            let far = std::time::Instant::now() + std::time::Duration::from_secs(3600);
+            let far = crate::clock::Instant::now() + std::time::Duration::from_secs(3600);
             assert_eq!(enumerate_or_probe(enumerate, Some(far)), free);
-            let past = std::time::Instant::now();
+            let past = crate::clock::Instant::now();
             assert_eq!(enumerate_or_probe(enumerate, Some(past)), (0, 0));
             // A prober built on a table that carries a deadline (the root
             // separation's) inherits it.
             assert_eq!(enumerate_or_probe_with(enumerate, Some(far), true), free);
-            let past = std::time::Instant::now();
+            let past = crate::clock::Instant::now();
             assert_eq!(enumerate_or_probe_with(enumerate, Some(past), true), (0, 0));
             executed += 1;
         }

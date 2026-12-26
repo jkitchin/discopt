@@ -5,10 +5,10 @@
 //! ms over `reps` fresh builds. Exits non-zero on any mismatch or if nothing was
 //! compared (CLAUDE.md section 6).
 
+use discopt_core::clock::Instant;
 use discopt_core::lp::hfactor::replay::{compare, factor, parse_basis, parse_dump};
 use discopt_core::lp::hfactor::{HFactor, DEFAULT_PIVOT_THRESHOLD, DEFAULT_PIVOT_TOLERANCE};
 use std::process::ExitCode;
-use std::time::Instant;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();

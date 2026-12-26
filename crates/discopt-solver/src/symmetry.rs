@@ -18,11 +18,11 @@ use crate::poly::{exact, Monomial, Poly};
 use crate::rewrite::summands;
 use discopt_core::bnb::point_check::operands;
 use discopt_core::clock;
+use discopt_core::clock::Instant;
 use discopt_core::expr::{ConstraintSense, ExprId, ExprNode, ModelRepr};
 use num_rational::BigRational;
 use num_traits::{One, Zero};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::time::Instant;
 
 type Q = BigRational;
 /// A polynomial, its monomials in order.

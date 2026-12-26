@@ -25,6 +25,7 @@ use crate::bnb::spatial_solve::{
     Solution, SolveMethod, SolveOptions, SolveStatus,
 };
 use crate::bnb::support_cuts::supports;
+use crate::clock::Instant;
 use crate::expr::ModelRepr;
 use crate::lp::gomory::GomoryCut;
 use crate::lp::simplex::sparse::SparseCols;
@@ -32,7 +33,7 @@ use crate::lp::simplex::SimplexOptions;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// "No bound" in the LP layer.
 pub(super) const INF: f64 = 1e20;
@@ -617,7 +618,7 @@ impl<'a> Master<'_, 'a> {
         let flag = crate::clock::watched();
         std::thread::scope(|scope| {
             let run = || {
-                let _flag = crate::clock::watch(flag);
+                let _flag = flag.watch();
                 self.tree(&self.opts, tree)
             };
             let thread = std::thread::Builder::new().stack_size(STACK);
