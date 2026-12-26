@@ -604,6 +604,9 @@ pub(crate) fn exact_sums(model: &ModelRepr) -> Folded {
     written(model).unwrap_or_default()
 }
 
+/// The terms of a sum: each group's exact factor and what it multiplies.
+type Terms = Vec<(BigRational, ExprId)>;
+
 fn written(model: &ModelRepr) -> Option<Folded> {
     let old = &model.arena;
     let mut reader = Reader::new(model)?;
@@ -639,7 +642,7 @@ fn written(model: &ModelRepr) -> Option<Folded> {
     };
     let mut off = 0.0;
     // The terms of each sum, its number, and how far they may be from it.
-    let mut new: HashMap<usize, (Vec<(BigRational, ExprId)>, BigRational, f64)> = HashMap::new();
+    let mut new: HashMap<usize, (Terms, BigRational, f64)> = HashMap::new();
     for k in (0..old.len()).filter(|&k| top[k]) {
         if !is_sum(old.get(ExprId(k))) && reader.scaled_part(old.get(ExprId(k))).is_none() {
             continue;
@@ -688,7 +691,7 @@ fn written(model: &ModelRepr) -> Option<Folded> {
     let mut variables = model.variables.clone();
     let mut arena = ExprArena::new();
     let mut at: Vec<ExprId> = Vec::with_capacity(old.len());
-    for k in 0..old.len() {
+    for (k, &read) in reader.read.iter().enumerate() {
         at.push(match new.get(&k) {
             Some((terms, number, by)) => {
                 let own = sum(&mut arena, terms, rounded(number)?, &at)?;
@@ -716,7 +719,7 @@ fn written(model: &ModelRepr) -> Option<Folded> {
                     }
                 }
             }
-            None if reader.read[k] => arena.add(moved(old.get(ExprId(k)).clone(), &at)),
+            None if read => arena.add(moved(old.get(ExprId(k)).clone(), &at)),
             None => ExprId(usize::MAX),
         });
     }
@@ -859,7 +862,7 @@ pub(crate) fn with_columns(model: &ModelRepr) -> Option<(ModelRepr, Vec<f64>)> {
 
 /// The groups as terms. One that cancels is left out, or times 0 if it says where it has a
 /// value.
-fn terms(groups: &[Group]) -> Option<Vec<(BigRational, ExprId)>> {
+fn terms(groups: &[Group]) -> Option<Terms> {
     let mut out = Vec::with_capacity(groups.len());
     for g in groups {
         let whole = total(&g.factors)?;
