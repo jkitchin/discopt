@@ -49,7 +49,8 @@ INSTANCEDATA = CACHE / "instancedata.csv"
 GMS_CACHE = REPO / "reports" / "gms_cache"
 GAMS = "/Library/Frameworks/GAMS.framework/Versions/53/Resources/gams"
 GMS_URL = "https://www.minlplib.org/gms/{name}.gms"
-UA = "discopt-bench (jkitchin@andrew.cmu.edu)"
+# No personal address in the default: set DISCOPT_BENCH_UA to add a contact.
+UA = os.environ.get("DISCOPT_BENCH_UA", "discopt-bench")
 
 # correctness tolerance (matches conftest abs=1e-6, rel=1e-4)
 ATOL, RTOL = 1e-6, 1e-4
