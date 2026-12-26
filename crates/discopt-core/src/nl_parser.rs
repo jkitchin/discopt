@@ -1760,21 +1760,22 @@ pub fn parse_nl_file_with_complementarity(
 pub fn parse_nl_file_full(path: &str) -> Result<ParsedNl, NlParseError> {
     let bytes = std::fs::read(path)
         .map_err(|e| NlParseError::Parse(format!("failed to read file '{path}': {e}")))?;
+    parse_nl_bytes(&bytes)
+}
 
+/// [`parse_nl_file_full`] on the contents of a file.
+pub fn parse_nl_bytes(bytes: &[u8]) -> Result<ParsedNl, NlParseError> {
     // Detect the format from the first non-whitespace byte: 'b' = binary (David
     // Gay's binary .nl encoding), 'g' = text/ASCII. Binary is transcoded into the
     // equivalent text token stream and then parsed by the same text parser, so the
     // two encodings of one model build byte-identical `ModelRepr`s.
     if let Some(b'b') = bytes.iter().find(|b| !b.is_ascii_whitespace()) {
-        let text = transcode_binary_nl(&bytes)?;
+        let text = transcode_binary_nl(bytes)?;
         return parse_nl_full(&text);
     }
 
-    let content = std::str::from_utf8(&bytes).map_err(|e| {
-        NlParseError::Parse(format!(
-            "failed to read file '{path}': not valid UTF-8 text .nl ({e})"
-        ))
-    })?;
+    let content = std::str::from_utf8(bytes)
+        .map_err(|e| NlParseError::Parse(format!("not valid UTF-8 text .nl ({e})")))?;
     parse_nl_full(content)
 }
 

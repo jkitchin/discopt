@@ -121,8 +121,8 @@ impl Affine {
 /// `model` rewritten, and how to read its points.
 pub(crate) struct Rewritten {
     lowered: Lowered,
-    /// The variable that carries the objective and its row, where that lost a side.
-    carrier: Option<(usize, usize)>,
+    /// The variables that carry parts of the objective and their rows, which lost a side.
+    carriers: Vec<(usize, usize)>,
     /// How far the objective as written may be from the given one.
     off: f64,
 }
@@ -195,7 +195,7 @@ impl Rewritten {
             }
             changed = true;
         }
-        let carrier = one_sided(&mut out);
+        let carriers = one_sided(&mut out);
         for (k, root) in given {
             if k > 0 && off[k] > 0.0 {
                 let row = &mut out.constraints[k - 1];
@@ -210,9 +210,9 @@ impl Rewritten {
             }
             changed = true;
         }
-        (changed || carrier.is_some()).then(|| Rewritten {
+        (changed || !carriers.is_empty()).then(|| Rewritten {
             lowered: Lowered::rewritten(model.clone(), out),
-            carrier,
+            carriers,
             off: off[0],
         })
     }
@@ -231,23 +231,15 @@ impl Rewritten {
         }
     }
 
-    /// [`Lowered::judge`], with the carrier at the value its equation gives it.
+    /// [`Lowered::judge`], with each carrier at the value its equation gives it.
     pub(crate) fn judge(
         &self,
         mut found: discopt_core::bnb::spatial_solve::Solution,
         opts: &discopt_core::bnb::spatial_solve::SolveOptions,
         deadline: Option<Instant>,
     ) -> discopt_core::bnb::spatial_solve::Solution {
-        if let (Some((t, row)), Some(x)) = (self.carrier, &mut found.x) {
-            let row = &self.lowered.base().constraints[row];
-            let arena = &self.lowered.base().arena;
-            let last = x[t];
-            x[t] = 0.0;
-            let rest = arena.evaluate(row.body, x);
-            x[t] = 1.0;
-            let slope = arena.evaluate(row.body, x) - rest;
-            let value = (row.rhs - rest) / slope;
-            x[t] = if value.is_finite() { value } else { last };
+        if let Some(x) = &mut found.x {
+            carry(self.lowered.base(), &self.carriers, x);
         }
         found.bound = found.bound.map(|b| self.shift(b));
         found.root_bound = found.root_bound.map(|b| self.shift(b));
@@ -1407,76 +1399,119 @@ fn squares(p: &Poly, vars: &[usize]) -> Option<Vec<(Q, Affine)>> {
     Some(out)
 }
 
-/// Where the objective is a free variable `t` that one equation defines, drop the side of
-/// the equation that the objective never pushes `t` against. Returns `t` and the row.
+/// Where a linear objective has a variable `t` that one equation defines and nothing else
+/// reads, drop the side of the equation that the objective never pushes `t` against. Returns
+/// each such `t` and its row.
 ///
 /// The end of `t` it is pushed to must be open: against a bound the dropped side counts.
-fn one_sided(model: &mut ModelRepr) -> Option<(usize, usize)> {
+pub(crate) fn one_sided(model: &mut ModelRepr) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    // First, as a long polynomial takes a second to write out.
+    if !model.arena.is_linear(model.objective) {
+        return out;
+    }
     let plain = |j: usize| Poly::line(j, Q::one(), Q::zero());
-    let objective = Affine::of(&Poly::of(model, model.objective, &plain)?)?;
-    let (&t, factor) = objective.terms.iter().next()?;
-    if objective.terms.len() != 1 || model.variables[t].var_type != VarType::Continuous {
-        return None;
-    }
-    let down = factor.is_positive() == (model.objective_sense == ObjectiveSense::Minimize);
-    let v = &model.variables[t];
-    let open = if down {
-        v.lb[0] <= -INF
-    } else {
-        v.ub[0] >= INF
+    let objective = Poly::of(model, model.objective, &plain).and_then(|p| Affine::of(&p));
+    let Some(objective) = objective else {
+        return out;
     };
-    if !open {
-        return None;
+    // The variables that may be one, by the way they are pushed.
+    let minimize = model.objective_sense == ObjectiveSense::Minimize;
+    let mut down = vec![None; model.n_vars];
+    for (&t, factor) in objective.terms.iter().filter(|(_, f)| !f.is_zero()) {
+        let v = &model.variables[t];
+        let falls = factor.is_positive() == minimize;
+        let open = if falls {
+            v.lb[0] <= -INF
+        } else {
+            v.ub[0] >= INF
+        };
+        if open && v.var_type == VarType::Continuous {
+            down[t] = Some(falls);
+        }
     }
-    let mut row = None;
+    if down.iter().all(Option::is_none) {
+        return out;
+    }
+    // The only row that reads each of them.
+    let mut rows: Vec<Option<usize>> = vec![None; model.n_vars];
     for (k, c) in model.constraints.iter().enumerate() {
-        if reads(&model.arena, c.body, t) && row.replace(k).is_some() {
-            return None;
+        let Some(read) = variables_of(&model.arena, c.body) else {
+            return out;
+        };
+        for t in read {
+            if rows[t].replace(k).is_some() {
+                down[t] = None;
+            }
         }
     }
-    let row = row?;
-    let c = &model.constraints[row];
-    if c.sense != ConstraintSense::Eq || model.arena.is_linear(c.body) {
-        return None;
-    }
-    let mut slope = Q::zero();
-    for (s, id) in summands(&model.arena, c.body) {
-        match model.arena.get(id) {
-            ExprNode::Variable { index, .. } if *index == t => slope += s,
-            _ if reads(&model.arena, id, t) => return None,
-            _ => {}
+    let mut taken = vec![false; model.constraints.len()];
+    for t in 0..model.n_vars {
+        let (Some(down), Some(row)) = (down[t], rows[t]) else {
+            continue;
+        };
+        let c = &model.constraints[row];
+        if taken[row] || c.sense != ConstraintSense::Eq || model.arena.is_linear(c.body) {
+            continue;
         }
+        let mut slope = Q::zero();
+        let mut alone = true;
+        for (s, id) in summands(&model.arena, c.body) {
+            match model.arena.get(id) {
+                ExprNode::Variable { index, .. } if *index == t => slope += s,
+                ExprNode::Variable { .. } | ExprNode::Constant(_) => {}
+                _ => alone &= variables_of(&model.arena, id).is_some_and(|r| !r.contains(&t)),
+            }
+        }
+        if !alone || slope.is_zero() {
+            continue;
+        }
+        // `t` pushed down is held by `slope t + g >= rhs` for a positive slope.
+        model.constraints[row].sense = match slope.is_positive() == down {
+            true => ConstraintSense::Ge,
+            false => ConstraintSense::Le,
+        };
+        taken[row] = true;
+        out.push((t, row));
     }
-    if slope.is_zero() {
-        return None;
+    out
+}
+
+/// Give each of [`one_sided`]'s variables the value its equation in `model` has for it.
+pub(crate) fn carry(model: &ModelRepr, carriers: &[(usize, usize)], x: &mut [f64]) {
+    for &(t, row) in carriers {
+        let row = &model.constraints[row];
+        let last = x[t];
+        x[t] = 0.0;
+        let rest = model.evaluate_expr(row.body, x);
+        x[t] = 1.0;
+        let slope = model.evaluate_expr(row.body, x) - rest;
+        let value = (row.rhs - rest) / slope;
+        x[t] = if value.is_finite() { value } else { last };
     }
-    // `t` pushed down is held by `slope t + g >= rhs` for a positive slope.
-    model.constraints[row].sense = match slope.is_positive() == down {
-        true => ConstraintSense::Ge,
-        false => ConstraintSense::Le,
-    };
-    Some((t, row))
 }
 
 fn reads(arena: &ExprArena, root: ExprId, t: usize) -> bool {
-    let mut seen = HashSet::new();
+    // Not an expression of scalars: say yes, which changes nothing.
+    variables_of(arena, root).is_none_or(|r| r.contains(&t))
+}
+
+/// The variables that `root` reads, or `None` if it is not an expression of scalars.
+fn variables_of(arena: &ExprArena, root: ExprId) -> Option<HashSet<usize>> {
+    let (mut seen, mut out) = (HashSet::new(), HashSet::new());
     let mut stack = vec![root];
     while let Some(id) = stack.pop() {
         if !seen.insert(id) {
             continue;
         }
         let node = arena.get(id);
-        if matches!(node, ExprNode::Variable { index, .. } if *index == t) {
-            return true;
+        if let ExprNode::Variable { index, .. } = node {
+            out.insert(*index);
+            continue;
         }
-        match discopt_core::bnb::point_check::operands(node) {
-            Ok(ids) => stack.extend(ids),
-            // Not an expression of scalars: say yes, which changes nothing.
-            Err(_) if !matches!(node, ExprNode::Variable { .. }) => return true,
-            Err(_) => {}
-        }
+        stack.extend(discopt_core::bnb::point_check::operands(node).ok()?);
     }
-    false
+    Some(out)
 }
 
 #[cfg(test)]
@@ -1487,6 +1522,46 @@ mod tests {
 
     fn repr(m: &Model) -> ModelRepr {
         crate::kept::Kept::of(m, None).split().0
+    }
+
+    /// Two variables of the objective, each with an equation of its own; a third that another
+    /// row reads too, and one whose bound could hold it, keep theirs.
+    #[test]
+    fn every_carrier_of_the_objective() {
+        let mut m = Model::new();
+        let c = crate::VarType::Continuous;
+        let (open, none) = (f64::NEG_INFINITY, f64::INFINITY);
+        let x = m.add_var(c, -2.0, 2.0).unwrap();
+        let t: Vec<Var> = (0..4)
+            .map(|k| {
+                m.add_var(c, if k == 3 { -1.0 } else { open }, none)
+                    .unwrap()
+            })
+            .collect();
+        m.add_constraint(1.0, t[0] - (x - 1.0).pow(2.0), 1.0)
+            .unwrap();
+        m.add_constraint(0.0, 2.0 * t[1] + x * x, 0.0).unwrap();
+        m.add_constraint(0.0, t[2] - x.exp(), 0.0).unwrap();
+        m.add_constraint(0.0, t[3] - x.pow(4.0), 0.0).unwrap();
+        m.add_constraint(-9.0, t[2] + x, none).unwrap();
+        let cost = t[0] - 3.0 * t[1] + t[2] + t[3];
+        m.set_objective(ObjectiveSense::Minimize, cost).unwrap();
+        let mut model = repr(&m);
+        assert_eq!(one_sided(&mut model), vec![(1, 0), (2, 1)]);
+        let senses: Vec<_> = model.constraints.iter().map(|c| c.sense).take(4).collect();
+        use ConstraintSense::{Eq, Ge, Le};
+        assert_eq!(senses, [Ge, Le, Eq, Eq]);
+        let s = crate::solve(&repr(&m), &SolveOptions::default()).unwrap();
+        assert_eq!(s.status, SolveStatus::Optimal);
+        // The slope of `1 + (x-1)^2 + 1.5 x^2 + e^x + x^4` is 0 here.
+        let (mut l, mut h) = (-2.0f64, 2.0f64);
+        for _ in 0..80 {
+            let v = 0.5 * (l + h);
+            let up = 2.0 * (v - 1.0) + 3.0 * v + v.exp() + 4.0 * v.powi(3) > 0.0;
+            (l, h) = if up { (l, v) } else { (v, h) };
+        }
+        let best = 1.0 + (l - 1.0).powi(2) + 1.5 * l * l + l.exp() + l.powi(4);
+        assert!((s.objective.unwrap() - best).abs() < 1e-5);
     }
 
     /// Each term one level deeper, as Python writes `total = total + term`.

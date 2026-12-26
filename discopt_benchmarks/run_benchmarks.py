@@ -628,6 +628,7 @@ def _run_benchmark(args):
             nl_interface=solver_toml.get("nl_interface", False),
             options=solver_toml.get("options", {}),
             preflight_probe=solver_toml.get("preflight_probe", "minlp"),
+            build=solver_toml.get("build"),
         ))
 
     # Load instances either from the MINLPLib cache or the vendored test data.

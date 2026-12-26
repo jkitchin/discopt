@@ -3400,8 +3400,10 @@ impl<'a> Simplex<'a> {
         // Zero to within the residual this solver leaves on a row, not to 1e-9: the rows
         // `Σ_k ln(v_k) b_k = y`, `Σ_k b_k = 1` of the batch models end with artificials at
         // -3.4e-9 by rounding, and with 1e-9 here the basis went out short, so that three in
-        // four node LPs of batchs121208m started again from nothing (#2914). The point has
-        // that residual either way; a warm start computes its own from the basis.
+        // four node LPs of batchs121208m started again from nothing (#2914). Such a pivot is
+        // not always degenerate: on an entry near `PIVOT_MIN` it can move a basic value by
+        // about 1. That changes no answer, as the point and its duals are read before; a warm
+        // start computes its own point from the basis and checks it.
         const ART_TOL: f64 = 1e-7;
         // Cheap early-out: healthy solves leave no basic artificial at all.
         if !self.basis.iter().any(|&j| j >= self.n) {

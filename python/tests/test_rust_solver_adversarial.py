@@ -872,7 +872,7 @@ def test_a_model_of_the_simplex_lowering_keeps_its_route():
     m.minimize(x**2)
     low = get("gdp").apply(m, method="simplex")
     assert low._simplex_lowerings
-    assert _crate_class_of(low, {"linear", "spatial"}, 10.0) == ()
+    assert _crate_class_of(low, {"linear", "continuous", "spatial"}) == ()
     with pytest.raises(ValueError, match="simplex"):
         low.solve(solver="rust")
 

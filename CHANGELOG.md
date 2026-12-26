@@ -74,7 +74,13 @@ The release procedure that produces these entries is documented in
   - *Threads.* The `threads` option also reaches the MILPs that a convex model is solved by (#2914).
   - *A second look for a first point.* A search without a point at half of its time asks two pumps, a dive and a search over
     assignments again with more time. One of the pumps is new: its projection is a MILP over the relaxation (#2914).
-  - *A command line.* `cargo run --release -p discopt-solver --bin nl_spatial -- model.nl`.
+  - *A command line.* `discopt-solver model.nl time_limit=60` solves a `.nl`, `.mps` or `.lp` file with no Python in the process.
+    Its flags are those of `scip` where there is one (`-f`, `-s`, `-l`, `-q`, `-r`), every option of the model API is a
+    `NAME=VALUE`, and `-AMPL` speaks AMPL's solver protocol, for Pyomo among others. Install it with `cargo install --path crates/discopt-solver`.
+    On four small models the whole process takes 0.02 to 0.06 s, and `discopt solve` 0.42 to 0.47 s, or 0.32 to 0.37 s with its daemon.
+    `ModelFile::read` takes `.nl` files in the binary encoding too, which it refused.
+    `run_benchmarks.py --solvers discopt-solver,scip` runs it as it runs SCIP, one process per instance, and builds it first.
+    The runner now also holds an external solver's linear algebra to its `threads` option, without which SCIP was several times slower.
   - *A `wasm32-wasip1` build.* The whole crate compiles for the target and its tests run there in CI,
     under Node. It takes about twice the native time. A model nested more than 500 levels
     deep is refused, where it could overflow the stack on any platform.
@@ -87,10 +93,16 @@ The release procedure that produces these entries is documented in
   proves in 14 to 30 s mostly stay open at that limit (`p_ball_30b_5p_2d_m`, `rsyn0820m04m`, `rsyn0840m03m`). `DISCOPT_CONVEX_CRATE=0`
   brings the earlier route back. Fixed on the way, for every solve: the warm dual simplex could cycle on nearly empty columns, bound propagation took time
   quadratic in the length of a sum, and `rust_time + python_time` was not `wall_time` where presolve reduced the model.
+- **Models with products of 0/1 variables go to the Rust crate by default (#2914).** On all 214 MINLPLib models
+  with such products at 10 s it proves 85 where the earlier routes prove 84, in 0.71 of the time where both do. `DISCOPT_SPATIAL_CRATE=0`
+  brings the earlier routes back.
+- **The Rust crate solves a continuous convex model with one local solve (#2914).** The multipliers of the point prove the bound; a quadratic
+  part of more than 500 variables can be proved convex. `Model.solve(solver="rust")` does it, and with `DISCOPT_CONTINUOUS_CRATE=1` so does a
+  default solve (`torsion75` 3 s, 10 s before). It is not the default: the results have no solve report and no KKT residuals.
 - **`time_to_first_feasible` is told for a solve by the Rust crate (#2914).** `result.solver_stats["heuristics"]` had `None` for it.
 - **`Model.solve()` solves MILPs and nonconvex models with the Rust crate by default (#2610).** On 138 models at 30 s
   (38 of MIPLIB, 100 of MINLPLib) it proves 88 where the earlier routes prove 86, in 0.96 of the time on the linear ones and 0.65 on the others, and
-  no value or bound was wrong. LPs, products of 0/1 variables and models with `register_function` terms keep their routes, and so does a
+  no value or bound was wrong. LPs and models with `register_function` terms keep their routes, and so does a
   call with an option that the crate does not have, such as a callback or `deterministic`. `DISCOPT_LINEAR_CRATE=0` and
   `DISCOPT_SPATIAL_CRATE=0` bring the earlier routes back.
 - **Some nonconvex quadratic models are settled without a search.** A continuous model whose objective and

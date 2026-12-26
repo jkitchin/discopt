@@ -687,13 +687,6 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
         "return time_limit - (time.perf_counter() - t_start) >= _GN_AUTO_RETRY_MIN_TIME",
         "contract",
     ),
-    # _crate_class_of -- the caller's own deadline, handed to the scan for products of 0/1
-    # variables. A scan it ends asks the crate for nothing.
-    (
-        "solver.py",
-        "end = time.perf_counter() + time_limit",
-        "contract",
-    ),
     # The #1654 coefficient-tightening rescue returns the primary unchanged when the
     # caller's ``time_limit`` is spent; this reads it before building the tightened
     # form rather than after, so the build does not run past the deadline. The

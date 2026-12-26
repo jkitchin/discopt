@@ -1340,10 +1340,8 @@ impl ExprArena {
 
     /// Build the flat-offset map for every variable in the arena, in one pass.
     ///
-    /// Reproduces [`Self::var_offset`] exactly (distinct `index`, sorted,
-    /// prefix-summed `size`), but computes it once instead of re-scanning
-    /// every node per variable occurrence -- which would itself be quadratic
-    /// on a model with many variables.
+    /// Distinct `index`, sorted, prefix-summed `size`; once, as re-scanning every node per
+    /// variable occurrence would be quadratic on a model with many variables.
     fn var_offset_map(&self) -> VarOffsets {
         let mut slot = self
             .var_offsets
@@ -2182,39 +2180,11 @@ impl ExprArena {
         }
     }
 
-    /// Compute the flat offset for a variable node by scanning all
-    /// Variable nodes with lower indices.
+    /// The flat offset of a variable node, by [`Self::var_offset_map`]; 0 for any other.
     fn var_offset(&self, id: ExprId) -> usize {
-        if let ExprNode::Variable { index, .. } = self.get(id) {
-            let target_idx = *index;
-            // Compute offset by summing sizes of all vars with
-            // index < target_idx. But we only have one node per variable
-            // identity, so we need the VarInfo. Instead, use the simpler
-            // approach: scan for all distinct Variable nodes, sort by index,
-            // sum sizes up to target.
-            let mut vars: Vec<(usize, usize)> = Vec::new();
-            let mut seen = std::collections::HashSet::new();
-            for node in &self.nodes {
-                if let ExprNode::Variable {
-                    index: idx, size, ..
-                } = node
-                {
-                    if seen.insert(*idx) {
-                        vars.push((*idx, *size));
-                    }
-                }
-            }
-            vars.sort_by_key(|(idx, _)| *idx);
-            let mut off = 0;
-            for (idx, sz) in &vars {
-                if *idx == target_idx {
-                    return off;
-                }
-                off += sz;
-            }
-            off
-        } else {
-            0
+        match self.get(id) {
+            ExprNode::Variable { index, .. } => self.var_offset_map()[index],
+            _ => 0,
         }
     }
 

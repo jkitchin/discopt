@@ -221,6 +221,7 @@ def test_continuous_and_disjunctive_models_are_left_alone():
     assert _close(g) == 0
 
 
+@pytest.mark.usefixtures("other_routes")
 @pytest.mark.parametrize("flag", ["0", "1"])
 def test_solve_restores_the_box_and_agrees(monkeypatch, flag):
     monkeypatch.setenv("DISCOPT_OPEN_FACTOR_BOUNDS", flag)
