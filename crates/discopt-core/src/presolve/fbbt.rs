@@ -8,10 +8,11 @@ use crate::expr::{
     ModelRepr, ObjectiveSense, UnOp, VarType, XLOG_FLOOR,
 };
 use crate::presolve::directed::{
-    abs_down, abs_up, add_down, add_up, div_down, div_up, lib_down, lib_up, mul_down, mul_up,
-    next_down, next_up, powi_down, powi_up, root_down, root_up, sqrt_down, sqrt_up, sub_down,
-    sub_up, LIB_ULPS,
+    abs_down, abs_up, add_down, add_up, div_down, div_up, lib_down, lib_down_exact0, lib_up,
+    lib_up_exact0, mul_down, mul_up, next_down, next_up, powi_down, powi_up, root_down, root_up,
+    sqrt_down, sqrt_up, sub_down, sub_up, LIB_ULPS,
 };
+use std::collections::HashMap;
 use std::f64::consts::PI;
 use std::time::Instant;
 
@@ -268,6 +269,10 @@ fn extended_mul_enabled() -> bool {
     })
 }
 
+/// Bound magnitude at which [`extended_mul_preimage`] reads a cofactor side as
+/// unbounded (Python's `_numeric.EFFECTIVE_INF`).
+const EXTENDED_MUL_INF: f64 = 1e19;
+
 /// Preimage of one factor of a product (#1990): every `a` in `cur` with
 /// `a * b in t` for some `b in other`, as an interval hull, when `other`
 /// contains zero.
@@ -287,11 +292,14 @@ fn extended_mul_enabled() -> bool {
 /// tightening) when `t` contains zero, `other` is the point `0` (no `a` exists,
 /// but concluding infeasibility is left to the forward pass), or the hull is
 /// the whole of `cur`. Rays are rounded outward.
-/// Bound magnitude at which [`extended_mul_preimage`] reads a cofactor side as
-/// unbounded (Python's `_numeric.EFFECTIVE_INF`).
-const EXTENDED_MUL_INF: f64 = 1e19;
-
-fn extended_mul_preimage(t: &Interval, other: &Interval, cur: &Interval) -> Option<Interval> {
+///
+/// Sets `one_branch` if there are two rays and one of them misses `cur`.
+fn extended_mul_preimage(
+    t: &Interval,
+    other: &Interval,
+    cur: &Interval,
+    one_branch: &mut bool,
+) -> Option<Interval> {
     if !(t.lo > 0.0 || t.hi < 0.0) || !(other.lo < 0.0 || other.hi > 0.0) {
         return None;
     }
@@ -323,9 +331,11 @@ fn extended_mul_preimage(t: &Interval, other: &Interval, cur: &Interval) -> Opti
         )
     };
     let mut hull: Option<Interval> = None;
+    let mut missed = false;
     for ray in [neg_ray, pos_ray].into_iter().flatten() {
         let piece = ray.intersect(cur);
         if piece.lo > piece.hi || piece.lo.is_nan() || piece.hi.is_nan() {
+            missed = true;
             continue;
         }
         hull = Some(match hull {
@@ -339,6 +349,7 @@ fn extended_mul_preimage(t: &Interval, other: &Interval, cur: &Interval) -> Opti
     if h.lo <= cur.lo && h.hi >= cur.hi {
         return None;
     }
+    *one_branch |= missed;
     Some(h)
 }
 
@@ -521,8 +532,13 @@ pub fn interval_pow(base: &Interval, exp: &Interval) -> Interval {
     ];
     let lo = vals.iter().copied().fold(f64::INFINITY, f64::min);
     let hi = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    // `powf` is a libm call: widen outward, but never below the true range floor 0.
-    Interval::new(lib_down(lo).max(0.0), lib_up(hi))
+    // `powf` is a libm call: widen outward, but never below the true range floor 0. Only a
+    // positive power of 0 is 0 exactly; another 0 is an underflow.
+    let up = match b.hi == 0.0 && exp.lo > 0.0 {
+        true => 0.0,
+        false => lib_up(hi),
+    };
+    Interval::new(lib_down(lo).max(0.0), up)
 }
 
 /// `neg([a,b]) = [-b, -a]`
@@ -613,9 +629,9 @@ pub fn interval_log2(a: &Interval) -> Interval {
     let lo = if a.lo <= 0.0 {
         f64::NEG_INFINITY
     } else {
-        lib_down(a.lo.log2())
+        lib_down_exact0(a.lo.log2())
     };
-    Interval::new(lo, lib_up(a.hi.log2()))
+    Interval::new(lo, lib_up_exact0(a.hi.log2()))
 }
 
 /// `log10([a,b])`
@@ -631,9 +647,9 @@ pub fn interval_log10(a: &Interval) -> Interval {
     let lo = if a.lo <= 0.0 {
         f64::NEG_INFINITY
     } else {
-        lib_down(a.lo.log10())
+        lib_down_exact0(a.lo.log10())
     };
-    Interval::new(lo, lib_up(a.hi.log10()))
+    Interval::new(lo, lib_up_exact0(a.hi.log10()))
 }
 
 /// `sqrt([a,b]) = [sqrt(max(a,0)), sqrt(b)]`
@@ -646,6 +662,9 @@ pub fn interval_sqrt(a: &Interval) -> Interval {
 
 /// `sin([a,b])` with periodicity handling.
 pub fn interval_sin(a: &Interval) -> Interval {
+    if a.lo == 0.0 && a.hi == 0.0 {
+        return Interval::point(0.0);
+    }
     if a.width() >= 2.0 * PI {
         return Interval::new(-1.0, 1.0);
     }
@@ -720,7 +739,7 @@ fn tan_branch(a: &Interval) -> Option<f64> {
 /// `[tan(a), tan(b)]`. Otherwise the image is unbounded and we return `entire`.
 pub fn interval_tan(a: &Interval) -> Interval {
     if tan_branch(a).is_some() {
-        Interval::new(lib_down(a.lo.tan()), lib_up(a.hi.tan()))
+        Interval::new(lib_down_exact0(a.lo.tan()), lib_up_exact0(a.hi.tan()))
     } else {
         Interval::entire()
     }
@@ -785,6 +804,11 @@ impl FwdScratch {
     /// An empty scratch buffer; it sizes itself on first use.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// What the last propagation left, one interval per node of the arena.
+    pub fn bounds(&self) -> &[Interval] {
+        &self.bounds
     }
 
     /// Prepare for a propagation over an arena of `n` nodes.
@@ -975,12 +999,12 @@ fn sum_reduce_counts(arena: &ExprArena) -> Vec<Option<usize>> {
     let mut out = vec![None; n];
 
     // `shapes_of` is all-or-nothing: one node it cannot shape fails the whole
-    // arena. That happens on ordinary models -- the PyO3 converter collapses a
-    // 1x1 constant array to a scalar `Constant`, so `sum(C * x, axis=1)` reaches
-    // here with an operand of rank 1 and the axis out of range -- and letting it
-    // disable the rule for every reduction in the arena cost the `discopt.ml`
-    // full-space models their certificate (measured: a pinned 1-1-1 sigmoid net
-    // went from `optimal` to `feasible`, 55 nodes). So the shape table is an
+    // arena. That happened on ordinary models while the PyO3 converter collapsed a
+    // 1x1 constant array to a scalar `Constant` (`sum(C * x, axis=1)` had an operand
+    // of rank 1 and the axis out of range), and letting it disable the rule for every
+    // reduction in the arena cost the `discopt.ml` full-space models their
+    // certificate (measured: a pinned 1-1-1 sigmoid net went from `optimal` to
+    // `feasible`, 55 nodes). So the shape table is an
     // optimization, and `single_element_fold` below is the fallback that does
     // not need it.
     let shapes = crate::expand::shapes_of(arena).ok();
@@ -1252,11 +1276,11 @@ fn eval_node_interval(
                 MathFunc::Tan => interval_tan(&a0),
                 MathFunc::Atan => {
                     // atan is monotonically increasing, range (-pi/2, pi/2)
-                    Interval::new(lib_down(a0.lo.atan()), lib_up(a0.hi.atan()))
+                    Interval::new(lib_down_exact0(a0.lo.atan()), lib_up_exact0(a0.hi.atan()))
                 }
                 MathFunc::Sinh => {
                     // sinh is monotonically increasing
-                    Interval::new(lib_down(a0.lo.sinh()), lib_up(a0.hi.sinh()))
+                    Interval::new(lib_down_exact0(a0.lo.sinh()), lib_up_exact0(a0.hi.sinh()))
                 }
                 MathFunc::Cosh => {
                     // cosh is convex, minimum at 0
@@ -1273,30 +1297,30 @@ fn eval_node_interval(
                     // asin defined on [-1, 1], monotonically increasing
                     let lo = a0.lo.max(-1.0).asin();
                     let hi = a0.hi.min(1.0).asin();
-                    Interval::new(lib_down(lo), lib_up(hi))
+                    Interval::new(lib_down_exact0(lo), lib_up_exact0(hi))
                 }
                 MathFunc::Acos => {
                     // acos defined on [-1, 1], monotonically decreasing
                     let lo = a0.hi.min(1.0).acos();
                     let hi = a0.lo.max(-1.0).acos();
-                    Interval::new(lib_down(lo).max(0.0), lib_up(hi))
+                    Interval::new(lib_down_exact0(lo).max(0.0), lib_up_exact0(hi))
                 }
                 MathFunc::Tanh => {
                     // tanh is monotonically increasing, range (-1, 1)
                     Interval::new(
-                        lib_down(a0.lo.tanh()).max(-1.0),
-                        lib_up(a0.hi.tanh()).min(1.0),
+                        lib_down_exact0(a0.lo.tanh()).max(-1.0),
+                        lib_up_exact0(a0.hi.tanh()).min(1.0),
                     )
                 }
                 MathFunc::Asinh => {
                     // asinh is monotonically increasing on all of R
-                    Interval::new(lib_down(a0.lo.asinh()), lib_up(a0.hi.asinh()))
+                    Interval::new(lib_down_exact0(a0.lo.asinh()), lib_up_exact0(a0.hi.asinh()))
                 }
                 MathFunc::Acosh => {
                     // acosh defined on [1, inf), monotonically increasing
                     let lo = a0.lo.max(1.0).acosh();
                     let hi = a0.hi.max(1.0).acosh();
-                    Interval::new(lib_down(lo).max(0.0), lib_up(hi))
+                    Interval::new(lib_down_exact0(lo).max(0.0), lib_up_exact0(hi))
                 }
                 MathFunc::Atanh => {
                     // atanh is defined on (-1, 1), increasing, and unbounded at
@@ -1317,12 +1341,12 @@ fn eval_node_interval(
                         let lo = if a0.lo <= -1.0 {
                             f64::NEG_INFINITY
                         } else {
-                            lib_down(libm::atanh(a0.lo))
+                            lib_down_exact0(libm::atanh(a0.lo))
                         };
                         let hi = if a0.hi >= 1.0 {
                             f64::INFINITY
                         } else {
-                            lib_up(libm::atanh(a0.hi))
+                            lib_up_exact0(libm::atanh(a0.hi))
                         };
                         Interval::new(lo, hi)
                     }
@@ -1330,8 +1354,8 @@ fn eval_node_interval(
                 MathFunc::Erf => {
                     // erf is monotonically increasing, range (-1, 1)
                     Interval::new(
-                        lib_down(libm::erf(a0.lo)).max(-1.0),
-                        lib_up(libm::erf(a0.hi)).min(1.0),
+                        lib_down_exact0(libm::erf(a0.lo)).max(-1.0),
+                        lib_up_exact0(libm::erf(a0.hi)).min(1.0),
                     )
                 }
                 MathFunc::Custom(op) => {
@@ -1342,11 +1366,14 @@ fn eval_node_interval(
                     // log1p(x) = ln(1 + x), defined on (-1, inf), increasing.
                     let lo = (a0.lo.max(-1.0)).ln_1p();
                     let hi = (a0.hi.max(-1.0)).ln_1p();
-                    Interval::new(lib_down(lo), lib_up(hi))
+                    Interval::new(lib_down_exact0(lo), lib_up_exact0(hi))
                 }
                 MathFunc::Expm1 => {
                     // expm1 is monotonically increasing, range (-1, inf).
-                    Interval::new(lib_down(a0.lo.exp_m1()).max(-1.0), lib_up(a0.hi.exp_m1()))
+                    Interval::new(
+                        lib_down_exact0(a0.lo.exp_m1()).max(-1.0),
+                        lib_up_exact0(a0.hi.exp_m1()),
+                    )
                 }
                 MathFunc::Sigmoid => {
                     // sigmoid is monotonically increasing, range (0, 1)
@@ -1736,7 +1763,9 @@ pub fn fbbt_func_abs_backward_enabled() -> bool {
 /// The preimage is `[-t.hi, -t.lo] U [t.lo, t.hi]`; when `cur` misses one branch
 /// the hull is that branch alone, otherwise `[-t.hi, t.hi]` (the `UnOp::Abs`
 /// rule). Every bound is a negation or a copy of `t`'s, so no rounding enters.
-pub fn abs_preimage_hull(t: &Interval, cur: &Interval) -> Interval {
+///
+/// Sets `one_branch` where it leaves out one of the two.
+fn abs_preimage_hull(t: &Interval, cur: &Interval, one_branch: &mut bool) -> Interval {
     let lo = t.lo.max(0.0);
     let hi = t.hi;
     let full = Interval::new(-hi, hi);
@@ -1745,6 +1774,7 @@ pub fn abs_preimage_hull(t: &Interval, cur: &Interval) -> Interval {
     }
     let neg_hit = cur.lo <= -lo; // cur reaches the negative branch
     let pos_hit = cur.hi >= lo; // cur reaches the positive branch
+    *one_branch |= neg_hit != pos_hit;
     match (neg_hit, pos_hit) {
         (true, true) => full,
         (false, true) => Interval::new(lo, hi),
@@ -1814,7 +1844,7 @@ pub fn backward_propagate(
     } else {
         Vec::new()
     };
-    backward_propagate_with(arena, id, output_bound, node_bounds, var_bounds, &counts);
+    backward_walk(arena, id, output_bound, node_bounds, var_bounds, &counts);
     SIGN_DOMAIN.with(|c| c.set(prev));
     FUNC_ABS.with(|c| c.set(prev_abs));
 }
@@ -1832,7 +1862,7 @@ pub fn backward_propagate_counted(
 ) {
     let prev = SIGN_DOMAIN.with(|c| c.replace(sign_domain_for_walk()));
     let prev_abs = FUNC_ABS.with(|c| c.replace(func_abs_for_walk()));
-    backward_propagate_with(
+    backward_walk(
         arena,
         id,
         output_bound,
@@ -1990,12 +2020,90 @@ fn sums_of_others(terms: &[ExprId], node_bounds: &[Interval]) -> Vec<(f64, f64)>
     out
 }
 
-fn backward_propagate_with(
+/// The box of one backward walk, and what it takes to take the walk back.
+struct WalkBox<'a> {
+    bounds: &'a mut [Interval],
+    /// The variables that were cut, with what they were.
+    before: Vec<(usize, Interval)>,
+    /// Where a preimage has two branches and only one of them meets the box: the node and
+    /// the operand.
+    one_branch: Vec<(ExprId, u8)>,
+}
+
+impl WalkBox<'_> {
+    fn hold(&mut self, v: usize, to: &Interval) {
+        let old = self.bounds[v];
+        let new = old.intersect(to);
+        if new.lo != old.lo || new.hi != old.hi {
+            self.before.push((v, old));
+            self.bounds[v] = new;
+        }
+    }
+
+    fn note(&mut self, id: ExprId, operand: u8, one_branch: bool) {
+        if one_branch {
+            self.one_branch.push((id, operand));
+        }
+    }
+}
+
+/// [`backward_propagate_with`] from the root of a row, where a branch of a preimage is left
+/// out only if the row says so within its tolerance.
+///
+/// `|x| >= 2` on `[-1, 5]` is `x >= 2`: the branch below misses the box. Where it misses it by a
+/// rounding, that jumps over points that are feasible: `0.001 x x + 2 x = 0.250015625` holds at
+/// `x = 0.125` but for 1e-17, and with `x <= 0.125` its rows asked for `x >= 0.125000000000001`
+/// or `x <= 0`, which left `x = -2000.125` as the certified maximum. As with an integer that a
+/// row excludes ([`drop_unconfirmed_integer_cuts`]) and with an empty box (#2538), the row
+/// widened by [`FEAS_TOL`] is asked again, and has the word where it still meets the branch.
+fn backward_walk(
     arena: &ExprArena,
     id: ExprId,
     output_bound: Interval,
     node_bounds: &[Interval],
     var_bounds: &mut [Interval],
+    reduce_counts: &[Option<usize>],
+) {
+    let mut own = WalkBox {
+        bounds: var_bounds,
+        before: Vec::new(),
+        one_branch: Vec::new(),
+    };
+    backward_propagate_with(
+        arena,
+        id,
+        output_bound,
+        node_bounds,
+        &mut own,
+        reduce_counts,
+    );
+    if own.one_branch.is_empty() || own.before.is_empty() {
+        return;
+    }
+    let left_out = std::mem::take(&mut own.one_branch);
+    let before = std::mem::take(&mut own.before);
+    let cut: Vec<Interval> = before.iter().map(|&(v, _)| own.bounds[v]).collect();
+    for &(v, old) in before.iter().rev() {
+        own.bounds[v] = old;
+    }
+    let wide = Interval::new(
+        sub_down(output_bound.lo, FEAS_TOL),
+        add_up(output_bound.hi, FEAS_TOL),
+    );
+    backward_propagate_with(arena, id, wide, node_bounds, &mut own, reduce_counts);
+    if left_out.iter().all(|at| own.one_branch.contains(at)) {
+        for (&(v, _), cut) in before.iter().zip(cut) {
+            own.bounds[v] = cut;
+        }
+    }
+}
+
+fn backward_propagate_with(
+    arena: &ExprArena,
+    id: ExprId,
+    output_bound: Interval,
+    node_bounds: &[Interval],
+    var_bounds: &mut WalkBox<'_>,
     reduce_counts: &[Option<usize>],
 ) {
     // Intersect the output bound with the forward-propagated bound.
@@ -2013,7 +2121,7 @@ fn backward_propagate_with(
     match arena.get(id) {
         ExprNode::Variable { index, size, .. } => {
             if *size == 1 {
-                var_bounds[*index] = var_bounds[*index].intersect(&tightened);
+                var_bounds.hold(*index, &tightened);
             }
         }
         ExprNode::BinaryOp { op, left, right } => {
@@ -2083,7 +2191,9 @@ fn backward_propagate_with(
                             root_down(tightened.lo.max(0.0), 2),
                             root_up(tightened.hi, 2),
                         );
-                        let new = abs_preimage_hull(&root, &l);
+                        let mut one_branch = false;
+                        let new = abs_preimage_hull(&root, &l, &mut one_branch);
+                        var_bounds.note(id, 0, one_branch);
                         backward_propagate_with(
                             arena,
                             *left,
@@ -2120,13 +2230,15 @@ fn backward_propagate_with(
                     // #1990: a factor whose interval contains zero still
                     // bounds the other when the product excludes zero.
                     let extended = extended_mul_enabled();
+                    let mut one_branch = false;
                     let new_l = if r.lo > 0.0 || r.hi < 0.0 {
                         Some(interval_div(&tightened, &r))
                     } else if extended {
-                        extended_mul_preimage(&tightened, &r, &l)
+                        extended_mul_preimage(&tightened, &r, &l, &mut one_branch)
                     } else {
                         None
                     };
+                    var_bounds.note(id, 0, one_branch);
                     if let Some(new_l) = new_l {
                         backward_propagate_with(
                             arena,
@@ -2137,13 +2249,15 @@ fn backward_propagate_with(
                             reduce_counts,
                         );
                     }
+                    let mut one_branch = false;
                     let new_r = if l.lo > 0.0 || l.hi < 0.0 {
                         Some(interval_div(&tightened, &l))
                     } else if extended {
-                        extended_mul_preimage(&tightened, &l, &r)
+                        extended_mul_preimage(&tightened, &l, &r, &mut one_branch)
                     } else {
                         None
                     };
+                    var_bounds.note(id, 1, one_branch);
                     if let Some(new_r) = new_r {
                         backward_propagate_with(
                             arena,
@@ -2665,7 +2779,10 @@ fn backward_propagate_with(
                     // projection is a superset of the true one.
                     if let [xa, ya] = args[..] {
                         let (xb, yb) = (node_bounds[xa.0], node_bounds[ya.0]);
-                        if let Some(px) = centropy_x_preimage(&xb, &yb, &tightened) {
+                        let mut one_branch = false;
+                        let px = centropy_x_preimage(&xb, &yb, &tightened, &mut one_branch);
+                        var_bounds.note(id, 0, one_branch);
+                        if let Some(px) = px {
                             backward_propagate_with(
                                 arena,
                                 xa,
@@ -2773,7 +2890,9 @@ fn backward_propagate_with(
                     // `UnOp::Abs`, and had no backward rule at all, so `16.77*|q| <= 50`
                     // left `q` at its declared box (gastrans velocity rows).
                     let cur = node_bounds[args[0].0];
-                    let new = abs_preimage_hull(&tightened, &cur);
+                    let mut one_branch = false;
+                    let new = abs_preimage_hull(&tightened, &cur, &mut one_branch);
+                    var_bounds.note(id, 0, one_branch);
                     backward_propagate_with(
                         arena,
                         args[0],
@@ -3283,7 +3402,9 @@ pub(crate) fn row_output_bound(sense: ConstraintSense, rhs: f64, relax: f64) -> 
 /// a box that some row refutes beyond `FEAS_TOL` ([`rows_refute`]). Any other
 /// strict result -- and any run stopped by the deadline -- is returned
 /// unchanged, so this is bound-neutral on every model whose strict FBBT box is
-/// neither refuted nor crossed. The objective cutoff row is not relaxed: it is an incumbent bound,
+/// neither refuted nor crossed. The third is a box with a bound that grew out of a cut
+/// within the tolerance ([`Growth`]): the same as above, but with other points of the row
+/// far away, so that the box never became empty. The objective cutoff row is not relaxed: it is an incumbent bound,
 /// not a constraint, and a box whose every point is no better than the
 /// incumbent may be fathomed whatever the feasibility tolerance.
 fn fbbt_sweeps_confirmed(
@@ -3296,7 +3417,7 @@ fn fbbt_sweeps_confirmed(
 ) -> Vec<Interval> {
     // #2469: one table per call, shared by both runs and the row check.
     let counts = reduce_count_table(&model.arena);
-    let (strict, end) = fbbt_sweeps(
+    let (strict, end, grown) = fbbt_sweeps(
         model,
         seed.clone(),
         max_iter,
@@ -3310,10 +3431,13 @@ fn fbbt_sweeps_confirmed(
         SweepEnd::Refuted => true,
         // Past the deadline there is no budget for a second run; the box is a
         // valid FBBT result of the exact rows, as it always was.
+        SweepEnd::Deadline if grown => return seed,
         SweepEnd::Deadline => false,
-        SweepEnd::Converged => any_formally_inverted(&strict),
+        SweepEnd::Converged => grown || any_formally_inverted(&strict),
         // Stopped mid-tightening: the last sweep's cuts were never checked.
-        SweepEnd::MaxIter => any_formally_inverted(&strict) || rows_refute(model, &strict, &counts),
+        SweepEnd::MaxIter => {
+            grown || any_formally_inverted(&strict) || rows_refute(model, &strict, &counts)
+        }
     };
     if !suspect {
         return strict;
@@ -3339,6 +3463,44 @@ fn fbbt_sweeps_confirmed(
 /// crossing in *it* does mean there is none.
 pub(crate) fn any_formally_inverted(bounds: &[Interval]) -> bool {
     bounds.iter().any(Interval::is_formally_inverted)
+}
+
+/// Cuts that grow out of one within the tolerance (#2538).
+///
+/// `100 x y = -50` and `0.001 y - 3 x = 6.00025` hold at `(-2, 0.25)` but for the rounding of
+/// the second row, and at `(-8e-5, 6000)`. With `x >= -2` and `y >= 0.25` the first cut of `y`
+/// is by 3e-13, and each round of the two rows makes it 24,000 times larger, until only the
+/// other point is left: a certified minimum of `x` of -8e-5. A cut that small says nothing, as
+/// what it removes is feasible within [`FEAS_TOL`], and nor does what grows from it.
+#[derive(Default)]
+pub(crate) struct Growth {
+    /// By variable and side: the bound before the first cut that small, and the cut.
+    first: HashMap<(usize, bool), (f64, f64)>,
+}
+
+impl Growth {
+    /// A cut so many times the first one has grown. One that settles does not get there: the
+    /// steps to a fixed point add up to `1 / (1 - r)` of the first where each is `r` times the
+    /// one before.
+    const TIMES: f64 = 100.0;
+
+    /// Variable `v` was cut from `old` to `new`.
+    pub(crate) fn see(&mut self, v: usize, old: &Interval, new: &Interval) {
+        for (upper, old, new) in [(false, old.lo, new.lo), (true, old.hi, new.hi)] {
+            let cut = (new - old).abs();
+            if cut > 0.0 && cut <= FEAS_TOL * old.abs().max(1.0) {
+                self.first.entry((v, upper)).or_insert((old, cut));
+            }
+        }
+    }
+
+    /// Whether a bound of the box grew out of such a cut.
+    pub(crate) fn any(&self, bounds: &[Interval]) -> bool {
+        self.first.iter().any(|(&(v, upper), &(old, cut))| {
+            let now = if upper { bounds[v].hi } else { bounds[v].lo };
+            (now - old).abs() > (Self::TIMES * cut).max(FEAS_TOL * old.abs().max(1.0))
+        })
+    }
 }
 
 /// How [`fbbt_sweeps`] stopped.
@@ -3394,7 +3556,7 @@ pub(crate) fn rows_refute(
 /// (see [`row_output_bound`]); `0.0` is the exact row. The emptiness test is
 /// the same either way: the forward body against the *exact* row, allowing
 /// [`FEAS_TOL`]. Returns the box, or every bound set to [`Interval::empty`] once
-/// a row is violated beyond `FEAS_TOL`.
+/// a row is violated beyond `FEAS_TOL`; and whether a bound of it is a [`Growth`].
 #[allow(clippy::too_many_arguments)]
 fn fbbt_sweeps(
     model: &ModelRepr,
@@ -3405,9 +3567,10 @@ fn fbbt_sweeps(
     deadline: Option<Instant>,
     relax: f64,
     counts: &[Option<usize>],
-) -> (Vec<Interval>, SweepEnd) {
+) -> (Vec<Interval>, SweepEnd, bool) {
     let n_vars = model.variables.len();
     let mut var_bounds = seed;
+    let mut growth = Growth::default();
     // One buffer for the whole call, not one per constraint per sweep.
     let mut scratch = FwdScratch::new();
     // Rows already widened by `relax` need no second look at their integer cuts.
@@ -3432,7 +3595,8 @@ fn fbbt_sweeps(
 
     for _ in 0..max_iter {
         if crate::clock::over(deadline) {
-            return (var_bounds, SweepEnd::Deadline);
+            let grown = growth.any(&var_bounds);
+            return (var_bounds, SweepEnd::Deadline, grown);
         }
         let old_bounds = var_bounds.clone();
 
@@ -3440,7 +3604,8 @@ fn fbbt_sweeps(
             // A single sweep over a 100k-row model is itself far longer than a tight
             // budget, so poll within the sweep as well (#863).
             if ci % FBBT_DEADLINE_POLL_STRIDE == 0 && crate::clock::over(deadline) {
-                return (var_bounds, SweepEnd::Deadline);
+                let grown = growth.any(&var_bounds);
+                return (var_bounds, SweepEnd::Deadline, grown);
             }
             forward_propagate_counted(&model.arena, constr.body, &var_bounds, &mut scratch, counts);
             if check_integers {
@@ -3459,7 +3624,7 @@ fn fbbt_sweeps(
                 for b in &mut var_bounds {
                     *b = Interval::empty();
                 }
-                return (var_bounds, SweepEnd::Refuted);
+                return (var_bounds, SweepEnd::Refuted, false);
             }
 
             let target = if relax == 0.0 {
@@ -3501,7 +3666,7 @@ fn fbbt_sweeps(
                 for b in &mut var_bounds {
                     *b = Interval::empty();
                 }
-                return (var_bounds, SweepEnd::Refuted);
+                return (var_bounds, SweepEnd::Refuted, false);
             }
             backward_propagate_counted(
                 &model.arena,
@@ -3531,13 +3696,18 @@ fn fbbt_sweeps(
             let dlo = (var_bounds[i].lo - old_bounds[i].lo).abs();
             let dhi = (var_bounds[i].hi - old_bounds[i].hi).abs();
             max_change = max_change.max(dlo).max(dhi);
+            if relax == 0.0 {
+                growth.see(i, &old_bounds[i], &var_bounds[i]);
+            }
         }
         if max_change < tol {
-            return (var_bounds, SweepEnd::Converged);
+            let grown = growth.any(&var_bounds);
+            return (var_bounds, SweepEnd::Converged, grown);
         }
     }
 
-    (var_bounds, SweepEnd::MaxIter)
+    let grown = growth.any(&var_bounds);
+    (var_bounds, SweepEnd::MaxIter, grown)
 }
 
 /// The #2538 model, shared by the FBBT, fixed-point and probing tests.
@@ -3784,7 +3954,14 @@ const CENTROPY_BRANCH_TOL: f64 = 1e-12;
 /// the root it returns lies outside the true preimage, and the back-scaling to
 /// `x` is rounded outward. `None` when nothing tightens or the box is off the
 /// domain.
-fn centropy_x_preimage(a: &Interval, b: &Interval, out: &Interval) -> Option<Interval> {
+///
+/// Sets `one_branch` where one of two pieces misses the box.
+fn centropy_x_preimage(
+    a: &Interval,
+    b: &Interval,
+    out: &Interval,
+    one_branch: &mut bool,
+) -> Option<Interval> {
     if !centropy_box_ok(a, b) || out.lo.is_nan() || out.hi.is_nan() {
         return None;
     }
@@ -3828,6 +4005,7 @@ fn centropy_x_preimage(a: &Interval, b: &Interval, out: &Interval) -> Option<Int
             if left_empty && right_empty {
                 return None; // empty preimage
             }
+            *one_branch |= left_empty != right_empty;
             if left_empty {
                 let inp = Interval::new(tlo.max(argmin_lo), thi);
                 let s2 = entropy_inv(d, &inp, true)?;
@@ -5024,7 +5202,7 @@ mod tests {
         let m = model(-0.5, VarType::Integer, 2.0, 0.0);
         let seed: Vec<Interval> = m.variables.iter().map(seed_block_interval).collect();
         let counts = reduce_count_table(&m.arena);
-        let (strict, _) = fbbt_sweeps(&m, seed, 20, 1e-9, None, None, 0.0, &counts);
+        let (strict, ..) = fbbt_sweeps(&m, seed, 20, 1e-9, None, None, 0.0, &counts);
         let got = fbbt(&m, 20, 1e-9);
         assert!(strict[0].lo > 0.76, "the row tightened nothing: {strict:?}");
         for (a, b) in strict.iter().zip(&got) {
@@ -6322,7 +6500,7 @@ mod entropy_tests {
                                     Interval::new(f64::NEG_INFINITY, vals[h]),
                                     Interval::new(vals[l], f64::INFINITY),
                                 ] {
-                                    let px = centropy_x_preimage(&a, &b, &out);
+                                    let px = centropy_x_preimage(&a, &b, &out, &mut false);
                                     let py = centropy_y_preimage(&a, &b, &out);
                                     tightened += px.is_some() as usize + py.is_some() as usize;
                                     let px = px.unwrap_or(a);
@@ -6364,7 +6542,8 @@ mod entropy_tests {
         // x*ln(x/y) <= 0 with y in [1, 2] forces x <= y <= 2 for x in [0, 10];
         let a = Interval::new(0.0, 10.0);
         let b = Interval::new(1.0, 2.0);
-        let px = centropy_x_preimage(&a, &b, &Interval::new(f64::NEG_INFINITY, 0.0)).unwrap();
+        let px = centropy_x_preimage(&a, &b, &Interval::new(f64::NEG_INFINITY, 0.0), &mut false)
+            .unwrap();
         assert!(px.hi >= 2.0 && px.hi < 2.0 + 1e-6, "{px:?}");
         // f >= -0.1 with x in [0, 1]: at x = 0 every y qualifies -> no bound.
         assert!(centropy_y_preimage(
@@ -7018,12 +7197,14 @@ mod tests_1990 {
     /// `x3 in [0, 3]`: `x3 >= 1` and `0.0025*x9 >= 1/3`.
     #[test]
     fn product_bounds_a_factor_whose_cofactor_touches_zero() {
-        let x3 = extended_mul_preimage(&iv(1.0, 1.0), &iv(0.0, 1.0), &iv(0.0, 3.0)).unwrap();
+        let x3 =
+            extended_mul_preimage(&iv(1.0, 1.0), &iv(0.0, 1.0), &iv(0.0, 3.0), &mut false).unwrap();
         assert!(
             x3.lo <= 1.0 && x3.lo > 1.0 - 1e-12 && x3.hi == 3.0,
             "{x3:?}"
         );
-        let s = extended_mul_preimage(&iv(1.0, 1.0), &iv(0.0, 3.0), &iv(0.0, 1.0)).unwrap();
+        let s =
+            extended_mul_preimage(&iv(1.0, 1.0), &iv(0.0, 3.0), &iv(0.0, 1.0), &mut false).unwrap();
         assert!(
             s.lo <= 1.0 / 3.0 && s.lo > 1.0 / 3.0 - 1e-12 && s.hi == 1.0,
             "{s:?}"
@@ -7033,23 +7214,29 @@ mod tests_1990 {
     #[test]
     fn signs_and_straddling_cofactor() {
         // a*b in [2, 5], b in [-4, 0], a in [-10, 10]  ->  a <= 2/(-4) = -0.5.
-        let a = extended_mul_preimage(&iv(2.0, 5.0), &iv(-4.0, 0.0), &iv(-10.0, 10.0)).unwrap();
+        let a = extended_mul_preimage(&iv(2.0, 5.0), &iv(-4.0, 0.0), &iv(-10.0, 10.0), &mut false)
+            .unwrap();
         assert!(
             a.lo == -10.0 && a.hi >= -0.5 && a.hi < -0.5 + 1e-12,
             "{a:?}"
         );
         // a*b in [-5, -2], b in [0, 4]  ->  a <= -0.5.
-        let a = extended_mul_preimage(&iv(-5.0, -2.0), &iv(0.0, 4.0), &iv(-10.0, 10.0)).unwrap();
+        let a = extended_mul_preimage(&iv(-5.0, -2.0), &iv(0.0, 4.0), &iv(-10.0, 10.0), &mut false)
+            .unwrap();
         assert!(
             a.lo == -10.0 && a.hi >= -0.5 && a.hi < -0.5 + 1e-12,
             "{a:?}"
         );
         // a*b in [2, 5], b in [-1, 4], a in [-1, 10]: rays (-inf, -2] and [0.5, inf);
         // the first misses a's box, so a >= 0.5.
-        let a = extended_mul_preimage(&iv(2.0, 5.0), &iv(-1.0, 4.0), &iv(-1.0, 10.0)).unwrap();
+        let a = extended_mul_preimage(&iv(2.0, 5.0), &iv(-1.0, 4.0), &iv(-1.0, 10.0), &mut false)
+            .unwrap();
         assert!(a.lo <= 0.5 && a.lo > 0.5 - 1e-12 && a.hi == 10.0, "{a:?}");
         // Both rays meet a's box: the hull is the box, so nothing is returned.
-        assert!(extended_mul_preimage(&iv(2.0, 5.0), &iv(-1.0, 4.0), &iv(-3.0, 10.0)).is_none());
+        assert!(
+            extended_mul_preimage(&iv(2.0, 5.0), &iv(-1.0, 4.0), &iv(-3.0, 10.0), &mut false)
+                .is_none()
+        );
     }
 
     /// A sentinel-sized cofactor side is unbounded: `x * y == 1`, `y in [0, 9.999e19]`
@@ -7057,25 +7244,39 @@ mod tests_1990 {
     #[test]
     fn a_sentinel_cofactor_side_is_unbounded() {
         let free = iv(-9.999e19, 9.999e19);
-        let x = extended_mul_preimage(&iv(1.0, 1.0), &iv(0.0, 9.999e19), &free).unwrap();
+        let x =
+            extended_mul_preimage(&iv(1.0, 1.0), &iv(0.0, 9.999e19), &free, &mut false).unwrap();
         assert_eq!((x.lo, x.hi), (0.0, 9.999e19), "{x:?}");
-        let x = extended_mul_preimage(&iv(1.0, 1.0), &iv(-1e20, 0.0), &free).unwrap();
+        let x = extended_mul_preimage(&iv(1.0, 1.0), &iv(-1e20, 0.0), &free, &mut false).unwrap();
         assert_eq!((x.lo, x.hi), (-9.999e19, 0.0), "{x:?}");
-        let x = extended_mul_preimage(&iv(-3.0, -1.0), &iv(0.0, 1e20), &free).unwrap();
+        let x = extended_mul_preimage(&iv(-3.0, -1.0), &iv(0.0, 1e20), &free, &mut false).unwrap();
         assert_eq!((x.lo, x.hi), (-9.999e19, 0.0), "{x:?}");
     }
 
     #[test]
     fn declines_when_nothing_follows() {
         // The product may be zero.
-        assert!(extended_mul_preimage(&iv(0.0, 1.0), &iv(0.0, 1.0), &iv(0.0, 3.0)).is_none());
-        assert!(extended_mul_preimage(&iv(-1.0, 1.0), &iv(0.0, 1.0), &iv(0.0, 3.0)).is_none());
-        // The cofactor is the point 0: no a exists, but that verdict is not ours.
-        assert!(extended_mul_preimage(&iv(1.0, 1.0), &iv(0.0, 0.0), &iv(0.0, 3.0)).is_none());
-        // The cofactor is unbounded: a >= 1/inf = 0 is already a's box.
         assert!(
-            extended_mul_preimage(&iv(1.0, 1.0), &iv(0.0, f64::INFINITY), &iv(0.0, 3.0)).is_none()
+            extended_mul_preimage(&iv(0.0, 1.0), &iv(0.0, 1.0), &iv(0.0, 3.0), &mut false)
+                .is_none()
         );
+        assert!(
+            extended_mul_preimage(&iv(-1.0, 1.0), &iv(0.0, 1.0), &iv(0.0, 3.0), &mut false)
+                .is_none()
+        );
+        // The cofactor is the point 0: no a exists, but that verdict is not ours.
+        assert!(
+            extended_mul_preimage(&iv(1.0, 1.0), &iv(0.0, 0.0), &iv(0.0, 3.0), &mut false)
+                .is_none()
+        );
+        // The cofactor is unbounded: a >= 1/inf = 0 is already a's box.
+        assert!(extended_mul_preimage(
+            &iv(1.0, 1.0),
+            &iv(0.0, f64::INFINITY),
+            &iv(0.0, 3.0),
+            &mut false
+        )
+        .is_none());
     }
 
     /// Soundness by sampling: every (a, b) in the boxes with a*b in t keeps a inside
@@ -7105,7 +7306,9 @@ mod tests_1990 {
                 let (p, q) = (pick(10.0), pick(10.0));
                 (p.min(q), p.max(q))
             };
-            let Some(out) = extended_mul_preimage(&iv(tl, th), &iv(bl, bh), &iv(al, ah)) else {
+            let Some(out) =
+                extended_mul_preimage(&iv(tl, th), &iv(bl, bh), &iv(al, ah), &mut false)
+            else {
                 continue;
             };
             tightened += 1;
@@ -7899,7 +8102,7 @@ mod reduce_table_tests {
             let t = Interval::new(p.min(q).max(-1.0), p.max(q).max(0.0));
             let (u, v) = (rnd(), rnd());
             let cur = Interval::new(u.min(v), u.max(v));
-            let h = abs_preimage_hull(&t, &cur);
+            let h = abs_preimage_hull(&t, &cur, &mut false);
             for j in 0..=50 {
                 let a = cur.lo + (cur.hi - cur.lo) * (j as f64) / 50.0;
                 if a.abs() >= t.lo && a.abs() <= t.hi {
@@ -8201,5 +8404,160 @@ mod reduce_table_tests {
             }
         }
         assert!(checked > 2000, "probe barely fired: {checked}");
+    }
+}
+
+/// Points that rows keep but for the rounding of their numbers, next to others far away.
+#[cfg(test)]
+mod tests_cut_by_rounding {
+    use super::super::fbbt_fp::{fbbt_fixed_point, FbbtFpOptions};
+    use super::super::probe_worklist::WorklistCtx;
+    use super::*;
+    use crate::expr::{ObjectiveSense, VarInfo};
+
+    /// `sum c * product of the listed variables = b` for each row.
+    type Rows<'a> = &'a [(&'a [(f64, &'a [usize])], f64)];
+
+    fn model(rows: Rows, abs: bool, bounds: &[(f64, f64)]) -> ModelRepr {
+        let mut arena = ExprArena::new();
+        let vars: Vec<ExprId> = (0..bounds.len())
+            .map(|j| {
+                arena.add(ExprNode::Variable {
+                    name: format!("x{j}"),
+                    index: j,
+                    size: 1,
+                    shape: vec![],
+                })
+            })
+            .collect();
+        let mut constraints = Vec::new();
+        for (terms, rhs) in rows {
+            let terms = (terms.iter())
+                .map(|(c, of)| {
+                    let mut t = arena.add(ExprNode::Constant(*c));
+                    for &j in *of {
+                        let right = if abs {
+                            arena.add(ExprNode::FunctionCall {
+                                func: MathFunc::Abs,
+                                args: vec![vars[j]],
+                            })
+                        } else {
+                            vars[j]
+                        };
+                        t = arena.add(ExprNode::BinaryOp {
+                            op: BinOp::Mul,
+                            left: t,
+                            right,
+                        });
+                    }
+                    t
+                })
+                .collect();
+            constraints.push(ConstraintRepr {
+                body: arena.add(ExprNode::SumOver { terms }),
+                sense: ConstraintSense::Eq,
+                rhs: *rhs,
+                name: None,
+            });
+        }
+        let variables = (bounds.iter().enumerate())
+            .map(|(j, &(lo, hi))| VarInfo {
+                name: format!("x{j}"),
+                var_type: VarType::Continuous,
+                offset: j,
+                size: 1,
+                shape: vec![],
+                lb: vec![lo],
+                ub: vec![hi],
+            })
+            .collect();
+        ModelRepr {
+            objective: vars[0],
+            arena,
+            objective_sense: ObjectiveSense::Minimize,
+            constraints,
+            variables,
+            n_vars: bounds.len(),
+        }
+    }
+
+    /// The box by each of the three ways to propagate.
+    fn boxes(m: &ModelRepr) -> [Vec<Interval>; 3] {
+        let seed: Vec<Interval> = (m.variables.iter())
+            .map(|v| Interval::new(v.lb[0], v.ub[0]))
+            .collect();
+        let (mut queue, mut probe) = (seed.clone(), seed.clone());
+        fbbt_fixed_point(m, &mut queue, FbbtFpOptions::default());
+        WorklistCtx::new(m, 1000, 1e-9).propagate_all_confirmed(&seed, &mut probe, None);
+        [fbbt(m, 20, 1e-8), queue, probe]
+    }
+
+    fn holds(b: &[Interval], x: &[f64]) -> bool {
+        (b.iter().zip(x)).all(|(b, &x)| b.lo - 1e-9 <= x && x <= b.hi + 1e-9)
+    }
+
+    #[test]
+    fn a_branch_that_misses_the_box_by_rounding_stays() {
+        // `0.001 x x + 2 x = 0.250015625` at 0.125 and near -2000.1. Only the second was left.
+        let row: Rows = &[(&[(1e-3, &[0, 0]), (2.0, &[0])], 0.250015625)];
+        for b in boxes(&model(row, false, &[(f64::NEG_INFINITY, 0.125)])) {
+            assert!(holds(&b, &[0.125]), "{b:?}");
+        }
+        // `3 |x| = 0.3` with `x <= 0.1`: 0.3 / 3 is less than the double 0.1.
+        let row: Rows = &[(&[(3.0, &[0])], 0.3)];
+        let end = 0.3f64 / 3.0;
+        let end = end.next_down().next_down();
+        for b in boxes(&model(row, true, &[(-5.0, end)])) {
+            assert!(holds(&b, &[end]) && holds(&b, &[-end]), "{b:?}");
+        }
+        // Where the row is clear about it, the branch goes.
+        for b in boxes(&model(row, true, &[(-5.0, 0.09)])) {
+            assert!(b[0].hi < -0.0999 && b[0].lo > -0.1001, "{b:?}");
+        }
+    }
+
+    #[test]
+    fn a_cut_does_not_grow_out_of_rounding() {
+        // Two rows that hold at (-2, 0.25), and at (-8e-5, 6000).
+        let rows: Rows = &[
+            (&[(100.0, &[0, 1])], -50.0),
+            (&[(-3.0, &[0]), (1e-3, &[1])], 6.00025),
+        ];
+        let m = model(rows, false, &[(-2.0, 2.0), (0.25, f64::INFINITY)]);
+        let mut checked = 0;
+        for b in boxes(&m) {
+            assert!(holds(&b, &[-2.0, 0.25]), "{b:?}");
+            assert!(holds(&b, &[-0.5 / 6000.0, 6000.0]), "{b:?}");
+            // And still propagates.
+            assert!(b[0].hi <= 1e-6 && b[1].hi < 6001.0, "{b:?}");
+            checked += 1;
+        }
+        assert_eq!(checked, 3);
+        // The first point well outside the box: only the other is left.
+        let m = model(rows, false, &[(-1.9, 2.0), (0.25, f64::INFINITY)]);
+        for b in boxes(&m) {
+            assert!(b[0].lo > -1e-4 && b[1].lo > 5999.0, "{b:?}");
+        }
+    }
+
+    #[test]
+    fn growth_is_not_what_settles() {
+        let at = |lo: f64| Interval::new(lo, 9.0);
+        let steps = |first: f64, times: f64| {
+            let (mut g, mut x, mut step) = (Growth::default(), 1.0, first);
+            for _ in 0..12 {
+                g.see(0, &at(x), &at(x + step));
+                x += step;
+                step *= times;
+            }
+            g.any(&[at(x)])
+        };
+        assert!(steps(1e-13, 10.0) && steps(1e-13, 50.0));
+        assert!(!steps(1e-7, 0.9) && !steps(1e-13, 1.1) && !steps(0.1, 0.5));
+        // A fixing, or an end that comes from infinity, is no small cut.
+        let mut g = Growth::default();
+        g.see(0, &Interval::new(f64::NEG_INFINITY, 9.0), &at(1.0));
+        g.see(0, &at(1.0), &at(5.0));
+        assert!(!g.any(&[at(5.0)]));
     }
 }

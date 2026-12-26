@@ -120,6 +120,7 @@ def test_primal_hook_offers_its_point_at_the_publication_value(monkeypatch, as_i
 
 @pytest.mark.slow
 @pytest.mark.correctness
+@pytest.mark.usefixtures("other_routes")  # the kernel's publication repair
 def test_kall_circlesrectangles_c1r12_certifies_without_highspy(monkeypatch):
     monkeypatch.setitem(sys.modules, "highspy", None)
     from discopt.modeling.core import from_nl
@@ -136,3 +137,17 @@ def test_kall_circlesrectangles_c1r12_certifies_without_highspy(monkeypatch):
     assert (r.objective - r.bound) <= 1e-4 * max(abs(r.objective), abs(r.bound))
     assert r.bound <= SOLU_BEST + 1e-9
     assert r.objective == pytest.approx(SOLU_BEST, abs=1e-8)
+
+
+@pytest.mark.slow
+@pytest.mark.correctness
+@pytest.mark.requires_rust_solver
+def test_kall_circlesrectangles_c1r12_certifies_on_the_default_route(monkeypatch):
+    monkeypatch.setitem(sys.modules, "highspy", None)
+    from discopt.modeling.core import from_nl
+
+    r = from_nl(str(NL)).solve(time_limit=60)
+    assert r.algorithm_route.endswith("rust-spatial: discopt-solver"), r.algorithm_route
+    assert r.status == "optimal" and r.gap_certified, (r.status, r.objective, r.bound)
+    assert r.bound <= SOLU_BEST + 1e-9
+    assert r.objective == pytest.approx(SOLU_BEST, rel=1e-4)

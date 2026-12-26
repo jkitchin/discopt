@@ -31,7 +31,8 @@
 //! back to the existing Python path, which is unchanged.
 
 use crate::expr::{
-    BinOp, ExprArena, ExprId, ExprNode, IndexElem, IndexSpec, MathFunc, ModelRepr, UnOp,
+    resolve_slice, BinOp, ExprArena, ExprId, ExprNode, IndexElem, IndexSpec, MathFunc, ModelRepr,
+    UnOp,
 };
 
 // Opcodes. These MUST track `crates/discopt-python/src/expr_bindings.rs`
@@ -184,32 +185,10 @@ fn slice_indices(
     step: Option<isize>,
     len: usize,
 ) -> Result<Vec<usize>, ExpandError> {
-    let step = step.unwrap_or(1);
-    if step == 0 {
+    if step == Some(0) {
         return err("slice step must be non-zero");
     }
-    if step < 0 {
-        // Negative strides are legal Python but the modelling layer never emits
-        // them; refusing beats an off-by-one nobody would notice.
-        return err("negative slice step is not expanded");
-    }
-    let n = len as isize;
-    let norm = |v: isize| -> isize {
-        if v < 0 {
-            (v + n).max(0)
-        } else {
-            v.min(n)
-        }
-    };
-    let s = start.map(norm).unwrap_or(0);
-    let e = stop.map(norm).unwrap_or(n);
-    let mut out = Vec::new();
-    let mut i = s;
-    while i < e {
-        out.push(i as usize);
-        i += step;
-    }
-    Ok(out)
+    Ok(resolve_slice(start, stop, step, len))
 }
 
 /// The per-axis index lists an [`IndexSpec`] selects from `base_shape`, and
@@ -391,7 +370,11 @@ where
                 // Reductions, NOT element-wise: folding them element-wise would
                 // turn `norm2(x)` on a 3-vector into three rows of `norm2(x[i])`,
                 // which is a different model (see `export/_arrays.py`).
-                MathFunc::Prod | MathFunc::Norm2 => {
+                MathFunc::Prod
+                | MathFunc::Norm1
+                | MathFunc::Norm2
+                | MathFunc::NormInf
+                | MathFunc::NormP(_) => {
                     if args.len() != 1 {
                         return err(format!("{func:?} takes one argument"));
                     }
@@ -402,7 +385,7 @@ where
                     // mathematics, silently. Refused, as `_lower_norm` and
                     // `export/_arrays.py::scalarize_reduction` both do. A 0-d
                     // argument is not a vector reduction either.
-                    if rank != 1 {
+                    if rank != 1 && *func == MathFunc::Norm2 {
                         return err(format!(
                             "{func:?} of a {rank}-D argument is not a vector reduction"
                         ));
@@ -511,25 +494,36 @@ pub enum FuncSet {
     /// (#1568), which lowers the program straight back into an arena and never
     /// hands it to a writer. The extra codes are 18-22.
     Fbbt,
+    /// Every function of the arena but a caller's own: what a consumer of a scalar
+    /// [`ModelRepr`] takes. Beyond [`FuncSet::Fbbt`] these are `sign`, the functions of
+    /// several arguments and the norms, which are written out.
+    Arena,
 }
+
+/// The code of `max` in [`FuncSet::Arena`].
+const CODE_OF_MAX: i32 = 26;
 
 /// [`func_code`] widened to `set` (see [`FuncSet`]).
 pub(crate) fn func_code_in(f: MathFunc, set: FuncSet) -> Option<i32> {
     func_code(f).or(match set {
         FuncSet::Export => None,
-        FuncSet::Fbbt => match f {
+        FuncSet::Fbbt | FuncSet::Arena => match f {
             MathFunc::Asinh => Some(18),
             MathFunc::Acosh => Some(19),
             MathFunc::Atanh => Some(20),
             MathFunc::Erf => Some(21),
             MathFunc::Entropy => Some(22),
+            MathFunc::Sign if set == FuncSet::Arena => Some(24),
+            MathFunc::Min if set == FuncSet::Arena => Some(25),
+            MathFunc::Max if set == FuncSet::Arena => Some(CODE_OF_MAX),
+            MathFunc::Centropy if set == FuncSet::Arena => Some(27),
             _ => None,
         },
     })
 }
 
-/// The inverse of [`func_code_in`] with [`FuncSet::Fbbt`] (a superset of
-/// [`func_code`]): the [`MathFunc`] an `OP_FUNC_BASE + code` instruction
+/// The inverse of [`func_code_in`] with [`FuncSet::Arena`] (a superset of the
+/// others): the [`MathFunc`] an `OP_FUNC_BASE + code` instruction
 /// applies, or `None` for a code neither emits. `func_code_round_trips` pins
 /// the two together.
 pub(crate) fn func_from_code(code: i32) -> Option<MathFunc> {
@@ -558,6 +552,10 @@ pub(crate) fn func_from_code(code: i32) -> Option<MathFunc> {
         21 => MathFunc::Erf,
         22 => MathFunc::Entropy,
         23 => MathFunc::Expm1,
+        24 => MathFunc::Sign,
+        25 => MathFunc::Min,
+        CODE_OF_MAX => MathFunc::Max,
+        27 => MathFunc::Centropy,
         _ => return None,
     })
 }
@@ -937,8 +935,37 @@ fn expand_node(
                 let sqrt = OP_FUNC_BASE + func_code(MathFunc::Sqrt).unwrap();
                 out.push(em.push(sqrt, total, -1, 0.0));
             }
+            MathFunc::Norm1 | MathFunc::NormInf | MathFunc::NormP(_)
+                if funcs == FuncSet::Arena && args.len() == 1 && shapes[args[0].0].len() < 2 =>
+            {
+                let terms = slots[args[0].0].clone();
+                let mut each: Vec<i64> =
+                    terms.iter().map(|t| em.push(OP_ABS, *t, -1, 0.0)).collect();
+                out.push(match func {
+                    _ if each.len() < 2 => em.sum(&each),
+                    MathFunc::NormInf => em.push_nary(OP_FUNC_BASE + CODE_OF_MAX, &each),
+                    MathFunc::NormP(p) => {
+                        let p = f64::from(*p);
+                        let e = em.push(OP_CONST, -1, -1, p);
+                        for t in &mut each {
+                            *t = em.push(OP_POW, *t, e, 0.0);
+                        }
+                        let (total, root) = (em.sum(&each), em.push(OP_CONST, -1, -1, 1.0 / p));
+                        em.push(OP_POW, total, root, 0.0)
+                    }
+                    _ => em.sum(&each),
+                });
+            }
             f => {
-                if args.len() != 1 {
+                let fits = match f {
+                    // Of one array these are its extremes, not one value per element.
+                    MathFunc::Min | MathFunc::Max => {
+                        args.len() > 1 || (args.len() == 1 && count == 1)
+                    }
+                    MathFunc::Centropy => args.len() == 2,
+                    _ => args.len() == 1,
+                };
+                if !fits {
                     return err(format!("{f:?} with {} arguments", args.len()));
                 }
                 let code = match func_code_in(*f, funcs) {
@@ -947,8 +974,11 @@ fn expand_node(
                 };
                 for pos in 0..count {
                     let idx = idx_of(pos, shape);
-                    let a = slots[args[0].0][broadcast_flat(&idx, &shapes[args[0].0])];
-                    out.push(em.push(code, a, -1, 0.0));
+                    let of = |a: &ExprId| slots[a.0][broadcast_flat(&idx, &shapes[a.0])];
+                    out.push(match args.len() {
+                        1 => em.push(code, of(&args[0]), -1, 0.0),
+                        _ => em.push_nary(code, &args.iter().map(of).collect::<Vec<_>>()),
+                    });
                 }
             }
         },
@@ -1111,9 +1141,42 @@ mod tests {
         }
         fbbt_only.sort();
         assert_eq!(fbbt_only, vec![18, 19, 20, 21, 22]);
-        for c in [-1, 24, 100] {
+        // The arena's set has all but the reductions, which are written out.
+        let of_arena = |f: &MathFunc| func_code_in(*f, FuncSet::Arena);
+        let left_out: Vec<_> = all.iter().filter(|f| of_arena(f).is_none()).collect();
+        let sums = [
+            MathFunc::Prod,
+            MathFunc::Norm2,
+            MathFunc::Norm1,
+            MathFunc::NormInf,
+            MathFunc::NormP(3),
+        ];
+        assert_eq!(left_out, sums.iter().collect::<Vec<_>>());
+        for f in all.iter().filter(|f| of_arena(f).is_some()) {
+            assert_eq!(func_from_code(of_arena(f).unwrap()), Some(*f));
+        }
+        for c in [-1, 28, 100] {
             assert_eq!(func_from_code(c), None);
         }
+    }
+
+    #[test]
+    fn slices_with_a_negative_step_select_like_numpy() {
+        type End = Option<isize>;
+        let cases: [(End, End, isize, usize, &[usize]); 7] = [
+            (None, None, -1, 3, &[2, 1, 0]),
+            (Some(2), Some(0), -1, 3, &[2, 1]),
+            (Some(-1), Some(-4), -2, 4, &[3, 1]),
+            (Some(5), None, -2, 4, &[3, 1]),
+            (None, Some(1), -1, 4, &[3, 2]),
+            (Some(0), Some(3), -1, 4, &[]),
+            (None, None, -1, 0, &[]),
+        ];
+        for (start, stop, step, len, want) in cases {
+            let got = slice_indices(start, stop, Some(step), len).unwrap();
+            assert_eq!(got, want, "[{start:?}:{stop:?}:{step}] of {len}");
+        }
+        assert!(slice_indices(None, None, Some(0), 3).is_err());
     }
 
     fn shape_of(spec: IndexSpec, base: &[usize]) -> Vec<usize> {

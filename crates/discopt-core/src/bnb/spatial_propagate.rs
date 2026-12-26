@@ -477,16 +477,16 @@ fn uni_inverse_estimate(atom: Univariate, y: f64, t_hi: f64) -> f64 {
 }
 
 /// #2893: an interval holding every `t` of the box `[t_lo, t_hi]` with
-/// `atom(t) in [w_lo, w_hi]`; an end with no deduction is infinite.
+/// `atom(t) in [w_lo, w_hi]`; an end with no deduction is that of the atom's domain.
 ///
 /// The closed-form inverse only proposes an end `T`. It is used after a FORWARD
 /// evaluation, rounded outward by the libm margin, proves `atom(T)` at or past the
 /// bound on `w`: by monotonicity no `t` beyond `T` then satisfies it. A `T` that fails
 /// is moved outward by a doubling step and tried again, and dropped if it never passes.
 fn uni_preimage(atom: Univariate, w_lo: f64, w_hi: f64, t_lo: f64, t_hi: f64) -> (f64, f64) {
-    let open = (f64::NEG_INFINITY, f64::INFINITY);
+    let domain = atom.domain();
     let Some(increasing) = uni_direction(atom, t_lo, t_hi) else {
-        return open;
+        return domain;
     };
     // `above`: prove `atom(T) >= y`; else prove `atom(T) <= y`.
     let end = |y: f64, above: bool, outward: f64| -> Option<f64> {
@@ -525,7 +525,7 @@ fn uni_preimage(atom: Univariate, w_lo: f64, w_hi: f64, t_lo: f64, t_hi: f64) ->
     } else {
         (end(w_hi, true, -1.0), end(w_lo, false, 1.0))
     };
-    (lo.unwrap_or(open.0), hi.unwrap_or(open.1))
+    (lo.unwrap_or(domain.0), hi.unwrap_or(domain.1))
 }
 
 /// The reverse step of `w = atom(cst + sum coeffs*x[cols])`: the range of `w`, relaxed by
@@ -1723,6 +1723,31 @@ mod tests {
             open
         );
         assert_eq!(uni_preimage(Univariate::Tanh, -1.0, 1.0, -50.0, 50.0), open);
+    }
+
+    /// Where `w` says nothing, the argument is still held to the function's domain.
+    #[test]
+    fn an_argument_is_held_to_the_domain() {
+        use crate::bnb::elementary::Elementary::{Atanh, Log1p};
+        let inf = f64::INFINITY;
+        for (atom, want) in [
+            (Univariate::Log, (0.0, inf)),
+            (Univariate::Sqrt, (0.0, inf)),
+            (Univariate::XLogX, (0.0, inf)),
+            (Univariate::Pow(-0.5), (0.0, inf)),
+            (Univariate::Pow(-1.0), (-inf, inf)),
+            (Univariate::Elementary(Log1p), (-1.0, inf)),
+            (Univariate::Elementary(Atanh), (-1.0, 1.0)),
+        ] {
+            assert_eq!(uni_preimage(atom, -inf, inf, -9.0, 9.0), want, "{atom:?}");
+        }
+        let held = |hi: f64| {
+            let (mut lo, mut hi) = (vec![-5.0, -50.0], vec![hi, 50.0]);
+            let log = Univariate::Log;
+            reverse_univariate(&[0], &[2.0], 0.0, 1, log, 1e-8, &mut lo, &mut hi).map(|_| lo[0])
+        };
+        assert!((-1e-8..=0.0).contains(&held(5.0).unwrap()));
+        assert_eq!(held(-1.0), None);
     }
 
     /// #2893: a cap on `w = exp(2 x0)` reaches `x0`, through the form's coefficient.

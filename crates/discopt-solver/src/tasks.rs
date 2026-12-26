@@ -579,7 +579,7 @@ enum How<'a> {
 /// [`Model::solve_direct`] and [`Model::solve_surrogate`] on a lowered model.
 fn sampled(model: &ModelRepr, opts: &SolveOptions, how: &How) -> Result<Solution, BuildRefusal> {
     let refuse = |kind| move |detail: String| BuildRefusal { kind, detail };
-    let deadline = opts.time_limit.map(|t| Instant::now() + t);
+    let deadline = opts.time_limit.and_then(|t| Instant::now().checked_add(t));
     let (lo, hi) = (model.variables.iter())
         .flat_map(|v| v.lb.iter().copied().zip(v.ub.iter().copied()))
         .unzip::<f64, f64, Vec<_>, Vec<_>>();

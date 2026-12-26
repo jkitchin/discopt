@@ -36,6 +36,7 @@ import gc
 import inspect as _inspect
 import itertools as _itertools
 import math
+import operator
 import os as _os
 import re
 import sys as _sys
@@ -982,7 +983,7 @@ class Expression:
         >>> X.sum(axis=1)            # one row sum per row of a 2-D family
         """
         self._reject_numpy_reduction_kwargs("sum", dtype, out, kwargs)
-        return SumExpression(self, axis=axis)
+        return _sum_along(self, axis)
 
     def prod(self, axis: Optional[int] = None, dtype=None, out=None, **kwargs) -> "Expression":
         """Product over **all** of this expression's elements, as a single node.
@@ -1021,28 +1022,12 @@ class Expression:
                 f"`expr.sum({'' if axis is None else f'axis={axis}'}) / n` with the "
                 f"count you intend, or take the mean of a shaped variable directly."
             )
-        if axis is None:
-            n = 1
-            for d in shape:
-                n *= int(d)
-        else:
-            nd = len(shape)
-            axes = axis if isinstance(axis, tuple) else (axis,)
-            n = 1
-            seen: set[int] = set()
-            for a in axes:
-                a = int(a)
-                if not -nd <= a < nd:
-                    raise np.exceptions.AxisError(
-                        f"axis {a} is out of bounds for an expression of shape {shape}"
-                    )
-                if a % nd in seen:
-                    raise ValueError(f"duplicate axis {a} in mean(axis={axis!r})")
-                seen.add(a % nd)
-                n *= int(shape[a % nd])
+        axis = _checked_axis(self, axis)
+        axes = range(len(shape)) if axis is None else axis if isinstance(axis, tuple) else (axis,)
+        n = math.prod(int(shape[a]) for a in axes)
         if n == 0:
             raise ValueError(f"mean() of an empty reduction (shape {shape}, axis={axis!r})")
-        return BinaryOp("/", SumExpression(self, axis=axis), _wrap(float(n)))
+        return BinaryOp("/", _sum_along(self, axis), _wrap(float(n)))
 
     # ── min / max over a shaped expression (issue #1238) ──
     #
@@ -2618,6 +2603,50 @@ def _known_shape(node: "Expression") -> Optional[tuple[int, ...]]:
     if isinstance(node, Constant):
         return tuple(node.value.shape)
     return None
+
+
+def _checked_axis(operand: "Expression", axis):
+    """``axis`` of a reduction of ``operand``, every axis counted from the front.
+
+    As numpy reads it: an int or a tuple of ints, ``-1`` the last axis, and an
+    ``AxisError`` for one the operand does not have. An operand whose shape is not
+    known keeps the axis as it was given.
+    """
+    if axis is None:
+        return None
+    axes = [operator.index(a) for a in (axis if isinstance(axis, tuple) else (axis,))]
+    from discopt._relax.scalarize import static_shape
+
+    shape = static_shape(operand)
+    if shape is not None:
+        nd = len(shape)
+        for a in axes:
+            if not -nd <= a < nd:
+                raise np.exceptions.AxisError(
+                    f"axis {a} is out of bounds for an expression of shape {shape}"
+                )
+        axes = [a % nd for a in axes]
+        if len(set(axes)) < len(axes):
+            raise ValueError(f"duplicate axis in {axis!r}")
+    return tuple(axes) if isinstance(axis, tuple) else axes[0]
+
+
+def _sum_along(operand: "Expression", axis) -> "Expression":
+    """The sum of ``operand`` over ``axis`` (:func:`_checked_axis`), itself over none."""
+    axis = _checked_axis(operand, axis)
+    return operand if axis == () else SumExpression(operand, axis=axis)
+
+
+def sum_axes(axis, ndim: int) -> tuple[int, ...]:
+    """The axes that a :class:`SumExpression` with ``axis`` adds up, of an operand with
+    ``ndim`` of them: ascending and counted from the front. ``ValueError`` for others."""
+    if axis is None:
+        return tuple(range(ndim))
+    axes = [operator.index(a) for a in (axis if isinstance(axis, tuple) else (axis,))]
+    found = {a % ndim for a in axes if -ndim <= a < ndim}
+    if len(found) < len(axes):
+        raise ValueError(f"axis {axis!r} of an array with {ndim} axes")
+    return tuple(sorted(found))
 
 
 def _broadcast_shapes(
@@ -4239,6 +4268,14 @@ def sum(
     >>> dm.sum(lambda i: cost[i] * x[i], over=range(n))  # indexed sum
     """
     x = _expand_indexed_container(x)  # dm.sum(indexed_var) -> sum of its elements
+    listed = over is not None and callable(x) or isinstance(x, list) or _is_term_iterable(x)
+    if listed and axis not in (None, 0):
+        # Adding the terms up is ``axis=0``; any other would be a different sum.
+        raise ValueError(
+            f"sum(axis={axis!r}) of separate terms is not supported: they are added up "
+            "elementwise, as axis=0 does. Use dm.stack(terms).sum(axis=...), or sum each "
+            "term along the axis."
+        )
     if over is not None and callable(x):
         # Indexed summation: dm.sum(lambda i: expr(i), over=index_set). Tuple
         # members of dimen>1 named sets are unpacked: ``lambda i, j: ...``.
@@ -4248,7 +4285,7 @@ def sum(
         # list/tuple/generator of terms: dm.sum(x[i] for i in S)
         terms = [_wrap(t) for t in x]
         return _sum_of_terms(terms)
-    return SumExpression(_wrap(x), axis=axis)
+    return _sum_along(_wrap(x), axis)
 
 
 #: Below this many terms a per-element sum is left exactly as written: the
@@ -11886,8 +11923,9 @@ class Model:
         # #1873: refuse the retired McCormick-"nlp" route's options before any
         # route (native kernel, convex kernel, HiGHS, ...) can take the model and
         # silently ignore them.
-        from discopt.solver import _refuse_retired_relaxation_options
+        from discopt.solver import _open_time_limit, _refuse_retired_relaxation_options
 
+        time_limit = _open_time_limit(time_limit)
         _refuse_retired_relaxation_options(
             kwargs.get("mccormick_bounds", "auto"),
             partitions,
@@ -11981,6 +12019,19 @@ class Model:
             if _relaxation_res is not None:
                 _setup_clock.disarm()
 
+        def _guard_unresolved_objective(res: "SolveResult") -> None:
+            """#1551 guard at this method's tolerances, and that of the rows (see ``solver``)."""
+            from discopt.solver import (
+                _resolve_abs_gap_tolerance,
+                _withhold_rounded_rows_certificate,
+                _withhold_unresolved_objective_certificate,
+            )
+
+            _withhold_rounded_rows_certificate(res, self)
+            _withhold_unresolved_objective_certificate(
+                res, self, float(gap_tolerance), _resolve_abs_gap_tolerance(abs_gap_tolerance)
+            )
+
         # ``DISCOPT_PRESOLVE_APPLY`` (default ON, ``=0`` opts out): solve the model
         # the Rust presolve's substitution pass reduces it to, and lift the point back
         # (``_presolve_apply``). Only the caller's own top-level solve, with nothing
@@ -12023,6 +12074,10 @@ class Model:
                 _t_solve0 + float(time_limit),
             )
             if _pa_result is not None:
+                # #1551 on THIS model: the inner solve judged the reduced objective (or
+                # none ran, with every column fixed), and the one reported is evaluated
+                # as written. ``3x^3 - 1e17 + 1e17`` at ``x = 2`` read 32, certified.
+                _guard_unresolved_objective(_pa_result)
                 return _pa_result
 
         # --- #1537 C: exact recentring of large-offset variables (default ON; =0 opts out) ---
@@ -12156,17 +12211,7 @@ class Model:
                 # Measured on #1551's ``6y^2 + By + C``: the inner guard saw no error
                 # and a certificate finer than the 0.039-wide enclosure of the
                 # user's objective passed. Downgrade-only, like every call of it.
-                from discopt.solver import (
-                    _resolve_abs_gap_tolerance,
-                    _withhold_unresolved_objective_certificate,
-                )
-
-                _withhold_unresolved_objective_certificate(
-                    result,
-                    self,
-                    float(gap_tolerance),
-                    _resolve_abs_gap_tolerance(abs_gap_tolerance),
-                )
+                _guard_unresolved_objective(result)
                 # #2281: the model-level guards judge facts the twin does not
                 # carry, so they run on THIS model, as on the unrecentred path. The
                 # twin writes both sides of every shifted integer, so its
@@ -12251,6 +12296,18 @@ class Model:
                     f"ignored (a swallowed option would leave the solver at its "
                     f"default while you believe it was set)."
                 )
+            # Two parameters of ``solve_model`` this method fills itself. A caller's
+            # value would clash with it, or be dropped by a route that runs first.
+            for own, use in (
+                ("initial_point", " Pass the start as 'initial_solution'."),
+                ("incumbent_time_extension", ""),
+            ):
+                if own in kwargs:
+                    raise TypeError(f"solve() got an unexpected keyword argument '{own}'.{use}")
+            if kwargs.get("max_nodes") is not None:
+                from discopt.solver import _whole_option
+
+                kwargs["max_nodes"] = _whole_option("max_nodes", kwargs["max_nodes"])
 
         # #1386: the sibling of the rejection above, one level down. An unknown
         # option NAME is refused because "a swallowed option would leave the
@@ -12388,17 +12445,6 @@ class Model:
         # ``last_attempt_seconds()`` is EXACTLY 0.0 whenever DISCOPT_CONVEX_KERNEL is
         # off (it is reset on entry and the clock starts after the flag check), so the
         # default path subtracts a literal zero and every deadline below is unchanged.
-        def _guard_unresolved_objective(res: "SolveResult") -> None:
-            """#1551 guard at this method's tolerances (see ``solver``)."""
-            from discopt.solver import (
-                _resolve_abs_gap_tolerance,
-                _withhold_unresolved_objective_certificate,
-            )
-
-            _withhold_unresolved_objective_certificate(
-                res, self, float(gap_tolerance), _resolve_abs_gap_tolerance(abs_gap_tolerance)
-            )
-
         # #1561: the declared model, captured before any route can extend it.
         # Structure cuts (``cut_recognizer``) append auxiliary columns and rows to
         # ``self._variables``/``self._constraints`` during the solve, and presolve

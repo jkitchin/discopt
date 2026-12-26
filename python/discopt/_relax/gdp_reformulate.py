@@ -37,6 +37,7 @@ from discopt.modeling.core import (
     BooleanVar,
     Constant,
     Constraint,
+    CustomCall,
     DisjunctionSemantics,
     Expression,
     FunctionCall,
@@ -965,8 +966,9 @@ def _domain_gap(expr: Expression, model: Model, *, read_parameters: bool = True)
     straddling 0, the ``stranded_gas`` capacity rows with ``log`` of a sum that
     may be 0). Measured on ``origin/main`` before this check: simplex is correct
     on those point gaps -- including an "off" disjunct sitting exactly on the
-    point -- and wrong on the region gap. Big-M needs no help with point gaps:
-    their enclosures are already unbounded where it matters, and it refuses them.
+    point -- and wrong on the region gap. Big-M refuses a point gap whose enclosure
+    is unbounded. One under a bounded function (``atan(1 / x)``) has a finite M, and
+    :func:`_held_while_off` gives its row a value while the disjunct is off.
 
     Node types with no known domain (``CustomCall``, unlisted functions) are not
     judged here; their enclosure is ``(-inf, inf)`` unless proven otherwise.
@@ -1074,6 +1076,125 @@ def _seed_self_products(expr: Expression, model: Model, memo: _BoundMemo) -> Non
             lo, hi = _bound_expression(node.left, model, memo)
             sq = sorted((lo * lo, hi * hi))
             memo.put_bound(node, (0.0 if lo <= 0.0 <= hi else sq[0], sq[1]))
+
+
+def _poles(
+    node: Expression, model: Model, bounds: Callable[[Expression], tuple[float, float]]
+) -> Iterable[tuple[str, int, Expression, float]]:
+    """``(field, position, operand, value)`` for each value at which ``node`` has none
+    although it has one beside it: a divisor at 0, ``log`` at 0. Only those that the
+    operand's range (``bounds``) holds. A Parameter exponent is read at its value, which is
+    then pinned: with ``p = -1`` the base of ``x ** p`` has a pole, with ``p = 2`` none."""
+    from discopt.validation.domains import _INFINITE_END
+
+    found: list[tuple[str, int, Expression, float]] = []
+    if isinstance(node, BinaryOp):
+        if node.op == "/":
+            found = [("right", 0, node.right, 0.0)]
+        elif node.op == "**" and bounds(node.left)[0] <= 0.0 <= bounds(node.left)[1]:
+            power = _parameter_value(node.right)
+            if power is not None:
+                _pin_parameters(model, [node.right])
+            if (bounds(node.right)[0] if power is None else np.min(power)) < 0.0:
+                found = [("left", 0, node.left, 0.0)]
+    elif isinstance(node, FunctionCall):
+        if node.func_name in _INFINITE_END:
+            ends = zip(CLOSED_DOMAINS[node.func_name][0], _INFINITE_END[node.func_name])
+            found = [("args", 0, node.args[0], end) for end, infinite in ends if infinite]
+        elif node.func_name == "centropy":  # x * log(x / y)
+            found = [("args", 1, node.args[1], 0.0)]
+    for field, i, a, value in found:
+        lo, hi = bounds(a)
+        if lo <= value <= hi:
+            yield field, i, a, value
+
+
+class _NoValueAnywhere(Exception):
+    """A body has no value at any point of the variable box: its row never holds."""
+
+
+def _never_on(on: Expression, name: Optional[str]) -> list[Constraint]:
+    """The lowering of a row that never holds: its disjunct is not selected."""
+    return [Constraint(body=on, sense="<=", rhs=0.0, name=name)]
+
+
+def _held_while_off(
+    body: Expression, on: Expression, model: Model
+) -> Optional[tuple[Expression, Expression]]:
+    """A body equal to ``body`` where ``on`` is 1 and with a value everywhere where it is
+    0, and the body that it is there; ``None`` when ``body`` itself will do.
+
+    A lowering that keeps a row's body in the model while its disjunct is off asks it for
+    a value there. ``atan(1 / x)`` is bounded, so it has a finite big-M, and at ``x = 0``
+    it has no value whatever the M: ``atan(1 / x) >= 0.5 or x <= 0`` lost the point
+    ``x = 0``. So an operand ``a`` that can reach a pole (:func:`_poles`) is written
+    ``on * a + (1 - on) * r``, with ``r`` a value of its range beside the pole. The rest
+    of the body then stays in its range, so off it reaches no other pole and no edge of a
+    domain. Raises :class:`_NoValueAnywhere` for an operand that is always at the pole.
+    """
+    memo = _BoundMemo(array_reductions=True)
+    _seed_self_products(body, model, memo)
+
+    def bounds(a: Expression) -> tuple[float, float]:
+        return _bound_expression(a, model, memo)
+
+    held: dict[tuple[int, str, int], float] = {}
+    seen: set[int] = set()
+    stack: list = [body]
+    while stack:
+        node = stack.pop()
+        if id(node) in seen or not isinstance(node, Expression):
+            continue
+        seen.add(id(node))
+        stack.extend(_expr_children(node))
+        for field, i, a, pole in _poles(node, model, bounds):
+            lo, hi = bounds(a)
+            if lo == hi:
+                raise _NoValueAnywhere
+            r = min(hi, pole + 1.0) if hi > pole else max(lo, pole - 1.0)
+            held.setdefault((id(node), field, i), r)
+    if not held:
+        return None
+    off = _wrap(1.0) - on
+
+    def rewritten(at_rest: bool) -> Expression:
+        done: dict[int, Expression] = {}
+
+        def operand(node: Expression, field: str, i: int, a: Expression) -> Expression:
+            r = held.get((id(node), field, i))
+            if r is None:
+                return walk(a)
+            return _wrap(r) if at_rest else on * walk(a) + off * _wrap(r)
+
+        def walk(node: Expression) -> Expression:
+            if id(node) not in done:
+                done[id(node)] = rebuilt(node)
+            return done[id(node)]
+
+        def rebuilt(node: Expression) -> Expression:
+            if isinstance(node, BinaryOp):
+                left = operand(node, "left", 0, node.left)
+                return BinaryOp(node.op, left, operand(node, "right", 0, node.right))
+            if isinstance(node, FunctionCall):
+                args = [operand(node, "args", i, a) for i, a in enumerate(node.args)]
+                return FunctionCall(node.func_name, *args)
+            if isinstance(node, CustomCall):
+                return CustomCall(node.fn, *[walk(a) for a in node.args], name=node.name)
+            if isinstance(node, UnaryOp):
+                return UnaryOp(node.op, walk(node.operand))
+            if isinstance(node, IndexExpression) and not isinstance(node.base, Variable):
+                return IndexExpression(walk(node.base), node.index)
+            if isinstance(node, SumExpression):
+                return SumExpression(walk(node.operand), axis=node.axis)
+            if isinstance(node, SumOverExpression):
+                return SumOverExpression([walk(t) for t in node.terms])
+            if isinstance(node, MatMulExpression):
+                return MatMulExpression(walk(node.left), walk(node.right))
+            return node
+
+        return walk(body)
+
+    return rewritten(at_rest=False), rewritten(at_rest=True)
 
 
 def _pin_domain_parameters(body: Expression, model: Model) -> None:
@@ -2845,7 +2966,12 @@ def _binary_multiplication_rows(
     if gap is not None:
         raise _domain_gap_error(con, gap, "binary multiplication")
     _pin_domain_parameters(con.body, model)
-    return [Constraint(body=con.body * on, sense=con.sense, rhs=0.0, name=name)]
+    try:
+        held = _held_while_off(con.body, on, model)
+    except _NoValueAnywhere:
+        return _never_on(on, name)
+    body = con.body if held is None else held[0]
+    return [Constraint(body=body * on, sense=con.sense, rhs=0.0, name=name)]
 
 
 def _reformulate_indicator(
@@ -2889,35 +3015,48 @@ def _reformulate_indicator(
 
         if ic.active_value == 1:
             # When y=1 constraint is active; when y=0, relaxed by M
-            deactivation_expr = _wrap(M) * (_wrap(1.0) - y)
+            on, off = y, _wrap(1.0) - y
         else:
             # When y=0 constraint is active; when y=1, relaxed by M
-            deactivation_expr = _wrap(M) * y
-        result.extend(_big_m_rows(piece, deactivation_expr, piece.name))
+            on, off = _wrap(1.0) - y, y
+        result.extend(_big_m_rows(piece, on, off, M, model, piece.name))
     return result
 
 
-def _big_m_rows(con: Constraint, deactivation: Expression, name: Optional[str]) -> list[Constraint]:
-    """``con`` relaxed by ``deactivation`` (``M * (1 - y)``): ``body <= deactivation``
-    for ``<=``, ``body >= -deactivation`` for ``>=``, both for ``==`` (named
-    ``name_le`` / ``name_ge``)."""
+def _big_m_rows(
+    con: Constraint, on: Expression, off: Expression, M: float, model: Model, name: Optional[str]
+) -> list[Constraint]:
+    """``con`` where ``on`` is 1, relaxed by ``M * off`` (``off`` is ``1 - on``): ``body <=
+    M * off`` for ``<=``, ``body >= -M * off`` for ``>=``, both for ``==`` (named
+    ``name_le`` / ``name_ge``). ``M`` covers the row's own body. One that
+    :func:`_held_while_off` changes needs an M for what it is while off as well: a
+    user's M says nothing about that."""
+    body = con.body
+    try:
+        held = _held_while_off(body, on, model)
+    except _NoValueAnywhere:
+        return _never_on(on, name)
+    if held is not None:
+        body, at_rest = held
+        M = max(M, _compute_big_m(Constraint(at_rest, con.sense, con.rhs, con.name), model))
+    deactivation = _wrap(M) * off
     if con.sense == "<=":
         # body <= M*(1-y) => body - M*(1-y) <= 0
-        return [Constraint(body=con.body - deactivation, sense="<=", rhs=0.0, name=name)]
+        return [Constraint(body=body - deactivation, sense="<=", rhs=0.0, name=name)]
     if con.sense == ">=":
         # body >= -M*(1-y) => body + M*(1-y) >= 0
-        return [Constraint(body=con.body + deactivation, sense=">=", rhs=0.0, name=name)]
+        return [Constraint(body=body + deactivation, sense=">=", rhs=0.0, name=name)]
     if con.sense == "==":
         # body == 0 when active => -M*(1-y) <= body <= M*(1-y)
         return [
             Constraint(
-                body=con.body - deactivation,
+                body=body - deactivation,
                 sense="<=",
                 rhs=0.0,
                 name=f"{name}_le" if name else None,
             ),
             Constraint(
-                body=con.body + deactivation,
+                body=body + deactivation,
                 sense=">=",
                 rhs=0.0,
                 name=f"{name}_ge" if name else None,
@@ -3062,9 +3201,8 @@ def _reformulate_disjunction(
                     M = _compute_big_m_lp(piece, model, lp_data)
                 else:
                     M = _compute_big_m(piece, model)
-                deactivation = _wrap(M) * (_wrap(1.0) - y_k)
                 name = base if i == 0 or base is None else f"{base}_arg{i - 1}"
-                new_cons.extend(_big_m_rows(piece, deactivation, name))
+                new_cons.extend(_big_m_rows(piece, y_k, _wrap(1.0) - y_k, M, model, name))
 
     return new_vars, new_cons
 
@@ -3199,9 +3337,8 @@ def _reformulate_disjunction_nested(
                     M = user_ms[(id(dc), k, j)]  # #1775 G2.6
                 else:
                     M = _compute_big_m(piece, model)
-                deactivation = _wrap(M) * (_wrap(1.0) - y_k)
                 name = base if i == 0 or base is None else f"{base}_arg{i - 1}"
-                new_cons.extend(_big_m_rows(piece, deactivation, name))
+                new_cons.extend(_big_m_rows(piece, y_k, _wrap(1.0) - y_k, M, model, name))
 
     return new_vars, new_cons
 
@@ -3513,7 +3650,7 @@ def _reformulate_disjunction_hull(
     # --- Constraint reformulation per disjunct ---
     # origin_ratio[k][name] = t of the eps-free lifted perspective (#1917), used only
     # by rows whose g(0) is not finite.
-    origin_ratio: list[dict[str, Variable]] = [{} for _ in range(n_disjuncts)]
+    origin_ratio: list[dict[str, _Ratio]] = [{} for _ in range(n_disjuncts)]
     for k, rows_k in enumerate(rows):
         y_k = selectors[k]
         # The perspective divides every variable owned by disjunct k by yhat_k:
@@ -3736,7 +3873,7 @@ def _reformulate_disjunction_hull(
 
     if ratio_cols is not None:
         ratio_cols.update(child_ratio)
-        ratio_cols.update(t.name for ratio_k in origin_ratio for t in ratio_k.values())
+        ratio_cols.update(r.t.name for ratio_k in origin_ratio for r in ratio_k.values())
     return new_vars, new_cons
 
 
@@ -3869,12 +4006,54 @@ def _hull_split_rows(
     return out
 
 
+class _Ratio(NamedTuple):
+    """A ratio column ``t`` of the eps-free lifted perspective, and its value ``home``
+    while the disjunct is off."""
+
+    t: Variable
+    home: np.ndarray
+
+
+def _defined_home(
+    g_t: Expression, columns: dict[str, Variable], at_home: dict[str, np.ndarray]
+) -> Optional[dict[str, np.ndarray]]:
+    """A point of the box of ``columns`` at which ``g_t`` has a value: the one nearest 0
+    if it does, else its upper end, its lower end, its middle or the first of a fixed
+    sequence of points; ``None`` if none does. The columns in ``at_home`` stay there.
+
+    The enclosure of ``g_t`` can be finite where it has no value: ``atan(x / x)`` at 0.
+    An atom without an enclosure rule says nothing, and the rest of ``g_t`` decides.
+    """
+    from discopt._relax.convexity.interval import Interval
+    from discopt._relax.convexity.interval_eval import evaluate_interval_traced
+
+    ends = {n: (np.asarray(t.lb, float), np.asarray(t.ub, float)) for n, t in columns.items()}
+    for trial in range(64):
+        home: dict[str, np.ndarray] = {}
+        for i, (n, (lo, hi)) in enumerate(ends.items()):
+            if n in at_home:
+                home[n] = at_home[n]
+            elif trial < 4:
+                home[n] = (np.clip(0.0, lo, hi), hi, lo, 0.5 * (lo + hi))[trial]
+            else:
+                # Multiples of irrationals: no two elements at the same place in their box.
+                at = trial * 0.7548776662466927 + i * 0.4142135623730951
+                part = (at + np.arange(lo.size).reshape(lo.shape) * 0.5698402909980532) % 1.0
+                home[n] = np.clip(lo + (hi - lo) * part, lo, hi)
+        box = {columns[n]: Interval.point(v) for n, v in home.items()}
+        enc, no_rule, undefined = evaluate_interval_traced(g_t, None, box)
+        finite = np.all(np.isfinite(enc.lo)) and np.all(np.isfinite(enc.hi))
+        if (no_rule or finite) and not undefined:
+            return home
+    return None
+
+
 def _origin_free_hull_row(
     con: Constraint,
     y_k: Expression,
     owned: list[tuple[str, Variable]],
     bounds_k: dict[str, tuple[float, float]],
-    cache: dict[str, Variable],
+    cache: dict[str, _Ratio],
     model: Model,
     stem: str,
     new_vars: list[Variable],
@@ -3885,7 +4064,8 @@ def _origin_free_hull_row(
 
     For each variable ``x`` of the row, disjunct ``k`` owns a copy ``v``; this emits
     ``t`` in the disjunct's OWN box ``[dlb, dub]`` (which need not contain 0) with
-    ``t = v + r (1 - y_k)``, ``r`` the point of that box nearest 0, and returns the row
+    ``t = v + r (1 - y_k)``, ``r`` the point of that box nearest 0, or another one where
+    ``g`` has no value there (:func:`_defined_home`), and returns the row
     ``y_k * g(t)`` against ``y_k * rhs`` in the row's own sense. Exact at both values
     of ``y_k``, and no ``g(0)`` anywhere:
 
@@ -3916,25 +4096,21 @@ def _origin_free_hull_row(
     if isinstance(origin_exc, HullOriginCollectionError):  # not a g(0) failure
         raise origin_exc
     in_body = _collect_variables(con.body)
-    fresh: list[tuple[str, Variable, Variable]] = []
-    persp_map: dict[str, Expression] = {}
-    for vname, v in owned:
-        if vname not in in_body:
-            continue
-        t = cache.get(vname)
-        if t is None:
+    copies = {vname: v for vname, v in owned if vname in in_body}
+
+    def columns_from(known: dict[str, _Ratio]) -> dict[str, Variable]:
+        out: dict[str, Variable] = {}
+        for vname, v in copies.items():
+            if vname in known:
+                out[vname] = known[vname].t
+                continue
             lo, hi = _lifted_bounds(vname, v, bounds_k)
-            t = Variable(
-                model._fresh_name(f"_hull_{stem}_t0_{vname}"),
-                VarType.CONTINUOUS,
-                v.shape,
-                lo,
-                hi,
-                model,
-            )
-            fresh.append((vname, v, t))
-        persp_map[vname] = t
-    g_t = _substitute_vars(con.body, persp_map)
+            name = model._fresh_name(f"_hull_{stem}_t0_{vname}")
+            out[vname] = Variable(name, VarType.CONTINUOUS, v.shape, lo, hi, model)
+        return out
+
+    persp_map = columns_from(cache)
+    g_t = _substitute_vars(con.body, dict(persp_map))
     why = _lifted_enclosure_failure(g_t, persp_map.values())
     if why is not None:
         raise HullPerspectiveOriginError(
@@ -3942,6 +4118,22 @@ def _origin_free_hull_row(
             f"({why}), so the eps-free lifted perspective would have an unbounded "
             "relaxation as well (#1917)"
         ) from origin_exc
+    # The columns of an earlier row stay where they are. If this row has no value there, it
+    # gets columns of its own.
+    shared = {vname: cache[vname].home for vname in copies if vname in cache}
+    home = _defined_home(g_t, persp_map, shared)
+    if home is None and shared:
+        shared = {}
+        persp_map = columns_from({})
+        g_t = _substitute_vars(con.body, dict(persp_map))
+        home = _defined_home(g_t, persp_map, shared)
+    if home is None:
+        raise HullPerspectiveOriginError(
+            f"{origin_exc}; and no point of its disjunct's own box was found at which the "
+            "row has a value, which the eps-free lifted perspective needs for the state "
+            "in which the disjunct is off"
+        ) from origin_exc
+    fresh = [(n, copies[n], t) for n, t in persp_map.items() if n not in shared]
     for vname, v, t in fresh:
         # Every ``t`` of this row was constructed before any was registered (so a
         # refusal above leaves the model untouched), which gave them all the same
@@ -3949,10 +4141,10 @@ def _origin_free_hull_row(
         t._index = len(model._variables)
         new_vars.append(t)
         model._register_generated_variable(t)
-        home = np.clip(0.0, np.asarray(t.lb, dtype=float), np.asarray(t.ub, dtype=float))
+        r = home[vname]
         link: Expression = t - v
-        if np.any(home != 0.0):
-            link = link - _wrap(home if v.shape else float(home)) * (_wrap(1.0) - y_k)
+        if np.any(r != 0.0):
+            link = link - _wrap(r if v.shape else float(r)) * (_wrap(1.0) - y_k)
         new_cons.append(
             Constraint(
                 body=link,
@@ -3961,7 +4153,9 @@ def _origin_free_hull_row(
                 name=f"_hull_ratio0_{stem}_{vname}",
             )
         )
-        cache[vname] = t
+        # A second column of a variable, for a row undefined at the home of the first, is
+        # kept under a key that no variable has.
+        cache[vname if vname not in cache else f"{vname}\0{len(cache)}"] = _Ratio(t, r)
     return g_t * y_k, _wrap(con.rhs) * y_k
 
 
@@ -3975,7 +4169,7 @@ def _lifted_nonconvex_hull_row(
     y_k: Expression,
     owned: list[tuple[str, Variable]],
     bounds_k: dict[str, tuple[float, float]],
-    cache: dict[str, Variable],
+    cache: dict[str, _Ratio],
     model: Model,
     stem: str,
     new_vars: list[Variable],
@@ -4021,7 +4215,7 @@ def _lifted_nonconvex_hull_row(
     _HULL_LIFT_STATS["lifted"] += 1
     made = _LIFTED_RATIO.get()
     if made is not None:
-        made.update(cache[n].name for n in set(cache) - before)
+        made.update(cache[n].t.name for n in set(cache) - before)
     return out
 
 

@@ -969,6 +969,30 @@ def _row_scales_and_gradients(evaluator, x_flat: np.ndarray, rows: np.ndarray, b
     return sub, improving_gradient_norms(J_rows, x_flat, lb, ub, direction, int_mask), plain
 
 
+def _rows_that_lose_units(evaluator, x_flat: np.ndarray, val: np.ndarray) -> np.ndarray:
+    """Rows whose terms are so large at ``x_flat`` that the sign of their residual ``val``
+    says nothing: ``val`` is within the rounding of terms at which floating point resolves
+    no more than :data:`ABS_TOL`."""
+    try:
+        J = screen_jacobian(evaluator, x_flat)
+    except Exception as exc:  # noqa: BLE001 - reported, not swallowed
+        from discopt._relax._fallback import warn_fallback_once
+
+        warn_fallback_once(
+            "the Jacobian at a point to be verified",
+            exc,
+            "rows that hold only because floating point loses whole units are not looked for",
+        )
+        return np.zeros(val.size, dtype=bool)
+    if J.ndim != 2 or J.shape[0] < val.size or 0 in J.shape:
+        return np.zeros(val.size, dtype=bool)
+    scales, _ = _jacobian_row_scales_checked(J[: val.size, :], x_flat)
+    # A row of a thousand such terms is off by about as many units in the last place.
+    with np.errstate(invalid="ignore"):
+        unit = scales * 2.0**-53
+        return np.asarray((unit > ABS_TOL) & (np.abs(val) <= 2.0**10 * unit))
+
+
 def check_constraints(
     model, x_flat: np.ndarray, evaluator=None, *, layout: Optional[ColumnLayout] = None
 ) -> VerifyResult:
@@ -1103,13 +1127,19 @@ def _row_verdicts(
     # which would evaluate its (non-finite) Jacobian.
     failed[undefined] = True
     viol[undefined] = np.inf
-    suspect = np.nonzero(~undefined & ((viol > ABS_TOL * anchor) | (viol > 0.0)))[0]
+    if layout is None:
+        layout = column_layout(model)
+    # And the rows that hold in floating point because it loses whole units there:
+    # ``2^53 x + z - 2^53 y <= 0`` is 0 at ``x = y = z = 1``, and exactly 1.
+    blind = np.zeros(n_rows, dtype=bool)
+    if layout.is_int.any():
+        blind = judged & (viol <= 0.0) & _rows_that_lose_units(evaluator, x_flat, val)
+        direction[blind] = np.where(sense_code[blind] == 2, -1.0, 1.0)
+    suspect = np.nonzero(~undefined & ((viol > 0.0) | blind))[0]
     if suspect.size == 0:
         return _RowVerdicts(failed, viol, allowed)
 
     # Pass 2 — only the suspect rows get the full scale-keyed bound.
-    if layout is None:
-        layout = column_layout(model)
     # Copies: ``flat_variable_bounds`` returned fresh arrays here, and the
     # gradient-norm code must not be able to write into the caller's layout.
     lb, ub = layout.lb.copy(), layout.ub.copy()
@@ -1148,7 +1178,9 @@ def _row_verdicts(
         ABS_TOL * np.maximum(anchor[suspect], scales),
         feasible_distance_cap(grad_norms, None, plain_norms),
     )
-    leaning = np.nonzero(shifted | (~failed[suspect] & (viol[suspect] > noise_free)))[0]
+    leaning = np.nonzero(
+        shifted | blind[suspect] | (~failed[suspect] & (viol[suspect] > noise_free))
+    )[0]
     if leaning.size:
         rows = suspect[leaning]
         _rejudge_exactly(
@@ -1220,7 +1252,8 @@ def _rejudge_exactly(
 ) -> None:
     """Judge each of ``rows`` on its exact residual against ``noise_free`` (#2773),
     plus the row's own rounding bound (:func:`~discopt.validation.exact.rounding_bound`):
-    a residual of the order of the data's representation error is not evidence.
+    a residual of the order of the data's representation error is not evidence. Over
+    integers that is the error of its decimal numbers, and whole ones have none.
 
     Writes ``failed``, ``viol`` and ``allowed`` in place for every row
     :func:`~discopt.validation.exact.exact_interval` evaluates; leaves the rest as they
@@ -1234,7 +1267,7 @@ def _rejudge_exactly(
     from bisect import bisect_right
     from fractions import Fraction
 
-    from discopt.validation.exact import _resolve, exact_interval, rounding_bound, row_count
+    from discopt.validation.exact import _resolve, _rounding, exact_interval, row_count
 
     row_map = [entry for entry in evaluator.constraint_row_map() if entry[1] > entry[0]]
     starts = [entry[0] for entry in row_map]
@@ -1256,9 +1289,10 @@ def _rejudge_exactly(
         rhs = float(getattr(con, "rhs", 0.0) or 0.0)
         if not math.isfinite(rhs):
             continue
-        rounding = rounding_bound(src[0], src[1], rhs, x_pt, x_pt, r - start, src[2])
-        if rounding is None:
+        found = _rounding(src[0], src[1], rhs, x_pt, x_pt, r - start, src[2])
+        if found is None:
             continue
+        rounding, explained, still = found
         tol = Fraction(float(tol_k) + SMALL_ROW_ABS_FLOOR)
         if src[2] is not None:
             tol += rounding  # the twin's folded constants were rounded at that scale
@@ -1273,9 +1307,12 @@ def _rejudge_exactly(
             v = max(-high, zero)
         else:
             v = max(low, -high, zero)
+        # ``2^53 x + z - 2^53 y >= 1`` at (1, 1, 0) is violated by 1, no rounding.
+        # The cap has 16 ulps of room for each column, and an integer at its value has none.
+        most = Fraction(min(cap, SMALL_ROW_ABS_FLOOR) if still else cap) + explained
         viol[r] = float(v)
-        allowed[r] = float(Fraction(cap) + rounding)
-        failed[r] = v > Fraction(cap) + rounding
+        allowed[r] = float(most)
+        failed[r] = v > most
 
 
 def max_constraint_violation(model, x_flat, evaluator=None) -> float:

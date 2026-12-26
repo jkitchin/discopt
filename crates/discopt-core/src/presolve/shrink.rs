@@ -348,6 +348,10 @@ fn probe(
             model.variables[i].size == 1 && block_to_leaf.contains_key(&i) && !aliased.contains(&i)
         })
         .collect();
+    // The rows of the images read the variables themselves.
+    let plain: Vec<bool> = (model.variables.iter().zip(&scalar))
+        .map(|(v, &s)| s && v.shape.is_empty())
+        .collect();
     let integer: Vec<bool> = model
         .variables
         .iter()
@@ -405,7 +409,8 @@ fn probe(
                             is_point(b).then_some(b.lo)
                         }
                     };
-                    if scalar[i] && !is_image[i] && !is_image[j] && best[i].hi > best[i].lo {
+                    let open = !is_image[i] && !is_image[j] && best[i].hi > best[i].lo;
+                    if plain[i] && plain[j] && open {
                         if let (Some(p0), Some(p1)) = (point(&b0[i]), point(&b1[i])) {
                             if p0 != p1 && p0.is_finite() && p1.is_finite() {
                                 is_image[i] = true;

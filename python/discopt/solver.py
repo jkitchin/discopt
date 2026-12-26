@@ -12671,6 +12671,46 @@ def _withhold_unresolved_objective_certificate(
     _withdraw_unresolved_certificate(result)
 
 
+def _withhold_rounded_rows_certificate(result: SolveResult, model: Model) -> None:
+    """Withdraw a proof that was given for other rows than those of ``model``.
+
+    ``1e16*x - 1e16*y + x == 1`` over integers holds at ``x = y = 1``. Its factor
+    ``1e16 + 1`` is no floating-point number, and the row that an LP holds instead,
+    ``1e16*x - 1e16*y == 1``, holds nowhere: the MILP route answered ``infeasible``.
+    The crate moves such a row outward and answers for the one given
+    (``discopt-solver``'s ``exact_sums.rs``), so its own answers stand; every other
+    route adds up like terms in floating point. Downgrade-only.
+    """
+    claims = result.status == "infeasible" or result.gap_certified
+    if not claims or "rust/status" in (result.solver_stats or {}) or _is_pure_continuous(model):
+        return
+    from discopt._relax.problem_classifier import _MODEL_TO_REPR_DECLINES
+    from discopt._repr_cache import readonly_model_repr, rounds_a_factor
+
+    try:
+        repr_ = readonly_model_repr(model)
+    except _MODEL_TO_REPR_DECLINES as exc:
+        _warn_fallback_once(
+            "the repr of a solved model", exc, "its certificate is not checked for rounded factors"
+        )
+        return
+    if not rounds_a_factor(model, repr_):
+        return
+    logger.warning(
+        "Certificate withdrawn: a factor of an integer column, added up from several terms, is "
+        "no floating-point number, and rounding it changes the model by more than the "
+        "tolerances. Smaller coefficients avoid this."
+    )
+    if result.status == "infeasible":
+        result.status = "unknown"
+        result.gap_certified = False
+        result.solver_stats = {**(result.solver_stats or {}), "certificate/rounded_rows": 1.0}
+        return
+    _withdraw_unresolved_certificate(result)
+    assert result.solver_stats is not None
+    result.solver_stats["certificate/rounded_rows"] = 1.0
+
+
 def _withdraw_unresolved_certificate(result: SolveResult) -> None:
     """The #1551 withdrawal: certificate, status, bound, gap and root bound together."""
     result.gap_certified = False
@@ -13263,6 +13303,39 @@ def _validate_solve_budgets(gap_tolerance: float, time_limit: float) -> None:
             "against it, and every comparison with NaN is False, so the budget "
             "would never bind and the solve would not stop."
         )
+
+
+#: Seconds (30 years) past which a ``time_limit`` is no limit.
+_TIME_LIMIT_OPEN_S = 1e9
+
+
+def _open_time_limit(time_limit: float) -> float:
+    """``time_limit``, ``inf`` when it is too long to be one, and 0 when it is past.
+
+    ``inf`` is handled on every route. ``1e20``, the usual way to write "none", is a
+    finite number that no clock of the Rust engines can hold: several of them panicked
+    on the conversion. A negative limit is a budget that is spent, as 0 is, but a share of
+    it that is kept back (5 % for the last steps) is negative too: ``time_limit=-1000``
+    ran for 50 s.
+    """
+    if float(time_limit) > _TIME_LIMIT_OPEN_S:
+        return math.inf
+    # Not ``max``: a NaN goes on to where it is refused.
+    return 0.0 if float(time_limit) < 0.0 else time_limit
+
+
+def _whole_option(name: str, value: Any) -> int:
+    """``value`` of the option ``name`` as a whole number ``>= 0``, or ``ValueError``.
+
+    ``1e5`` is one: it passes as a node limit on every route. The Rust entry points take
+    an unsigned integer, so a negative or fractional one ended there as an
+    ``OverflowError`` or ``TypeError`` that named no option.
+    """
+    if isinstance(value, (int, np.integer)) and value >= 0:
+        return int(value)
+    if isinstance(value, (float, np.floating)) and value >= 0 and float(value).is_integer():
+        return int(value)
+    raise ValueError(f"{name} must be a whole number >= 0, got {value!r}.")
 
 
 #: Effective ``(gap_tolerance, abs_gap_tolerance)`` of the solve currently
@@ -23036,6 +23109,7 @@ def solve_model(
     # without threading a field through ~18 SolveResult construction sites.
     abs_gap_tol = _resolve_abs_gap_tolerance(abs_gap_tolerance)
     _validate_solve_budgets(gap_tolerance, time_limit)
+    time_limit = _open_time_limit(time_limit)
     _validate_gdp_method(gdp_method, solver if solver is not None else kwargs.get("solver"))
     _gdp_opts = _validate_gdp_options(gdp_method, gdp_options)
     # #1533: ``pounce_options`` names the same POUNCE options as ``ipopt_options``.
@@ -46100,6 +46174,13 @@ def _solve_rust(
             f"gdp_method={gdp_method!r} is not available with solver='rust'; pass 'big-m', "
             "'hull', 'mbigm' or 'auto'."
         )
+    if model._simplex_lowerings:
+        # ``lam * (1 / x) <= 0`` stands for a row that is off at ``lam = 0``, and at ``x = 0``
+        # as well (#1182). The Rust solver takes a model as undefined there.
+        raise ValueError(
+            "solver='rust' is not available for a model lowered with gdp_method='simplex'; "
+            "lower it with 'big-m', 'hull' or 'mbigm'."
+        )
     work = _get_transformation("gdp").apply(model, method=gdp_method)
     refuse_non_algebraic_relations(work, "The Rust solver")
     n_decl = sum(int(v.size) for v in model._variables)
@@ -46119,7 +46200,7 @@ def _solve_rust(
         rel_gap=float(gap_tolerance),
         abs_gap=1e-6 if abs_gap_tolerance is None else float(abs_gap_tolerance),
         max_nodes=max_nodes,
-        threads=int(threads),
+        threads=_whole_option("threads", threads),
         start=start,
     )
     return _rust_result(model, raw, wall_time=time.perf_counter() - t_start, start=start)
@@ -46281,6 +46362,8 @@ def _crate_class_of(model: Model, takes: Collection[str], time_limit: float) -> 
 
     if model._objective is None or has_declared_logic(model) or model._complementarities:
         return ()
+    if model._simplex_lowerings:
+        return ()  # a row that is off may have no value (see ``_solve_rust``)
     linear = classify_problem(model)
     if linear in (ProblemClass.LP, ProblemClass.MILP):
         return ("linear",) if linear == ProblemClass.MILP and "linear" in takes else ()
@@ -46664,6 +46747,28 @@ def _rust_result(
         maximize = model._objective.sense == ObjectiveSense.MAXIMIZE
         excess = objective - bound if maximize else bound - objective
         if excess > 1e-5 * (1.0 + abs(objective)):
+            x_decl = _unpack_solution(model, x)
+            err, _why = _objective_evaluation_error(model, x_decl)
+            if err is not None and math.isfinite(err) and excess <= err:
+                # Large terms of the objective cancel at the point: this value is off by more
+                # than the crate's, which adds its numbers up exactly. Neither a bound nor
+                # an optimum can be told from it (#1551).
+                stats["certificate/objective_eval_error"] = err
+                logger.warning(
+                    "solver='rust': the objective cannot be evaluated at the point to better "
+                    "than %.3e (float64 rounding), and the bound %.12g is past the value "
+                    "%.12g by less than that. Reporting status='feasible' with no bound.",
+                    err,
+                    bound,
+                    objective,
+                )
+                return SolveResult(
+                    status=limit or "feasible",
+                    objective=objective,
+                    x=x_decl,
+                    gap_certified=False,
+                    **common,
+                )
             raise RuntimeError(
                 f"solver='rust': the bound {bound!r} lies past the objective {objective!r} "
                 "of a point that is feasible for the declared model. Refusing to report it "
