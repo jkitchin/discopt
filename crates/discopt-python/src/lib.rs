@@ -79,6 +79,10 @@ fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     #[cfg(feature = "solver")]
     m.add_function(wrap_pyfunction!(solver_bindings::solve_convex_once_py, m)?)?;
     #[cfg(feature = "solver")]
+    m.add_function(wrap_pyfunction!(solver_bindings::solve_lp_model_py, m)?)?;
+    #[cfg(feature = "solver")]
+    m.add_function(wrap_pyfunction!(solver_bindings::solve_geometric_py, m)?)?;
+    #[cfg(feature = "solver")]
     m.add_function(wrap_pyfunction!(solver_bindings::plainly_nonconvex_py, m)?)?;
     m.add_function(wrap_pyfunction!(_large_alloc_probe, m)?)?;
     m.add_function(wrap_pyfunction!(kkt_work_bindings::ipm_kkt_work_py, m)?)?;

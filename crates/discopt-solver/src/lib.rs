@@ -81,6 +81,8 @@ pub use discopt_core::expr::{ObjectiveSense, VarType};
 pub use discopt_core::operator::{check as check_operator, Operator};
 pub use files::ModelFile;
 pub use formula::Formula;
+pub use geometric::solve_geometric;
+pub use linear::{solve_lp, Vertex};
 pub use model::{Case, Constr, Expr, Function, Model, ModelError, OptionValue, Outcome, Var};
 pub use nl::solve_nl;
 pub use once::{solve_convex_once, OnePoint};

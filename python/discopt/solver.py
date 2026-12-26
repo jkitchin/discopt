@@ -46222,8 +46222,13 @@ class _CrateClass(NamedTuple):
 
 #: In the order they are asked.
 _CRATE_CLASSES = {
-    # MILPs. A pure LP keeps its route: the crate solves it as a MILP, to the gap and not
-    # to a vertex, and its duals would cost a second LP solve.
+    # LPs, solved to a vertex and its duals by the simplex method of the route replaced.
+    "lp": _CrateClass(
+        yields_to=("DISCOPT_LP_", "DISCOPT_MILP_", "DISCOPT_HIGHS_"),
+        entry="solve_lp_model_py",
+        route="rust-lp: discopt-solver, simplex to a vertex",
+    ),
+    # MILPs.
     "linear": _CrateClass(
         yields_to=("DISCOPT_LP_", "DISCOPT_MILP_", "DISCOPT_HIGHS_"),
         entry="solve_model_py",
@@ -46254,6 +46259,12 @@ _CRATE_CLASSES = {
         ),
         entry="solve_convex_once_py",
         route="rust-convex: discopt-solver, one local solve proved by its multipliers",
+    ),
+    # Continuous geometric programs, convex in the logarithms of their variables.
+    "geometric": _CrateClass(
+        yields_to=("DISCOPT_CVX_", "DISCOPT_GP_", "DISCOPT_NLP_"),
+        entry="solve_geometric_py",
+        route="rust-geometric: discopt-solver, in the logarithms of the variables",
     ),
     # Declared logic (indicators, either-or, SOS, formulas) and complementarity, lowered to
     # ordinary rows first, whatever the model is then.
@@ -46303,12 +46314,16 @@ def _crate_classes_on() -> list[str]:
     ``continuous``: one local solve, with its multipliers, residuals and report. It proves all
     14 such MINLPLib models at 20 s, where the route it stands in for proves 12 (section 269).
 
+    ``lp`` and ``geometric``: section 271.
+
     ``logic``: declared logic and complementarity, on their big-M rows (section 270).
     """
     on = {
+        "lp": _env_flag("DISCOPT_LP_CRATE", default=True),
         "linear": _env_flag("DISCOPT_LINEAR_CRATE", default=True),
         "convex": _env_flag("DISCOPT_CONVEX_CRATE", default=True),
         "continuous": _env_flag("DISCOPT_CONTINUOUS_CRATE", default=True),
+        "geometric": _env_flag("DISCOPT_GEOMETRIC_CRATE", default=True),
         "logic": _env_flag("DISCOPT_LOGIC_CRATE", default=True),
         "spatial": _env_flag("DISCOPT_SPATIAL_CRATE", default=True),
     }
@@ -46353,6 +46368,8 @@ def _crate_declines(which: str, options: Mapping[str, Any]) -> Optional[str]:
     if _solver_tuning_is_set():
         return "a tuning in scope"
     for key, value in os.environ.items():
+        if key.endswith("_CRATE"):
+            continue  # the switch of a class, which names no other route
         if key.startswith(_CRATE_CLASSES[which].yields_to) and value.strip():
             return key
     return None
@@ -46386,7 +46403,7 @@ def _crate_class_of(model: Model, takes: Collection[str]) -> tuple[str, ...]:
     ``logic`` alone for a model with rows that need a lowering, and none that a cheap look
     at the model rules out: ``convex`` is for integer models and ``continuous`` for the
     others, and these and ``spatial`` leave a geometric program, which is convex in the
-    logarithms, to the route that solves it so, and a function the caller named with
+    logarithms, to ``geometric``, and a function the caller named with
     ``register_function`` to the relaxation that uses its envelope: the crate sees only its
     terms.
     """
@@ -46402,17 +46419,18 @@ def _crate_class_of(model: Model, takes: Collection[str]) -> tuple[str, ...]:
         return ("logic",) if "logic" in takes and not native else ()
     linear = classify_problem(model)
     if linear in (ProblemClass.LP, ProblemClass.MILP):
-        return ("linear",) if linear == ProblemClass.MILP and "linear" in takes else ()
+        which = "linear" if linear == ProblemClass.MILP else "lp"
+        return (which,) if which in takes else ()
     continuous = _is_pure_continuous(model)
     asked = []
     if "convex" in takes and not continuous:
         asked.append("convex")
-    if "spatial" not in takes and not (continuous and "continuous" in takes):
+    if not (continuous and {"continuous", "geometric"} & set(takes) or "spatial" in takes):
         return tuple(asked)
-    if _names_a_registered_function(model) or (
-        continuous and (classify_gp(model) is not None or implied_positive_gp(model) is not None)
-    ):
+    if _names_a_registered_function(model):
         return tuple(asked)
+    if continuous and (classify_gp(model) is not None or implied_positive_gp(model) is not None):
+        return ("geometric",) if "geometric" in takes else ()
     if continuous and "continuous" in takes:
         asked.append("continuous")
     if "spatial" in takes:
@@ -46664,10 +46682,13 @@ def _ask_crate(
     )
     if find is not None:
         options["finder"] = _timing.as_interpreted(find)
-    if which == "continuous":
+    if which == "lp":
+        for name in ("max_nodes", "start", "log"):
+            del options[name]  # there is no search, and the simplex starts by itself
+    elif which == "continuous":
         del options["max_nodes"]  # one local solve
         options["from_duals"] = _crate_start_duals(model, warm_start)
-    elif which != "spatial":  # a spatial search is serial
+    elif which not in ("geometric", "spatial"):  # a spatial search is serial
         options["threads"] = _milp_tree_threads()
     if which == "logic":
         options["switched"] = True
@@ -46719,6 +46740,10 @@ def _ask_crate(
                 result.root_gap = abs(result.objective - root) / max(1.0, abs(result.objective))
     if which == "continuous" and not _crate_single_solve(model, raw, result):
         return None
+    if which == "lp" and not _crate_vertex(model, raw, result):
+        return None
+    if which == "geometric":
+        result.convex_fast_path = result.status == "optimal"
     if which == "logic" and result.x and raw["method"] in ("linear", "convex"):
         # Those of the rows it was solved on, which the caller's own rows are among.
         _crate_multipliers(work, raw["method"], result, np.asarray(raw["x"], float), left())
@@ -46729,8 +46754,10 @@ def _ask_crate(
                 setattr(result, side, {name: d for name, d in of.items() if name in own})
     how = raw.get("infeasible_how")
     if result.status == "infeasible" and how is not None:
-        result.solver_stats["milp/infeasible_provenance_" + how] = 1.0
-        result.algorithm_route += _infeasible_provenance_note(result.solver_stats, "milp")
+        kind_of = "lp" if which == "lp" else "milp"
+        key = f"{kind_of}/infeasible_provenance_" + how.replace("-", "_")
+        result.solver_stats[key] = 1.0
+        result.algorithm_route += _infeasible_provenance_note(result.solver_stats, kind_of)
     if result.x is None and result.bound is None and result.status in _CRATE_NOTHING_FOUND:
         _setup_clock.hold(
             dict(
@@ -46805,6 +46832,64 @@ def _crate_single_solve(model: Model, raw: Mapping[str, Any], result: SolveResul
     result.convex_fast_path = result.status == "optimal"
     if result.bound is not None:
         result.bound_source = "convex_proof"
+    return True
+
+
+def _crate_lp_layout(model: Model) -> Optional[list[tuple[str, str, tuple[int, ...]]]]:
+    """Name, sense and shape of each constraint of an LP, in the order of the crate's rows: the
+    rows built in bulk, each by its own name, before the others. ``None`` where a shape is not
+    known."""
+    from discopt._relax.scalarize import static_shape
+    from discopt._repr_cache import readonly_model_repr
+    from discopt.modeling.core import Constraint
+
+    repr_ = readonly_model_repr(model)
+    layout: list[tuple[str, str, tuple[int, ...]]] = [
+        (repr_.constraint_name(i) or f"blk{i}", repr_.constraint_sense(i), ())
+        for i in range(repr_.n_builder_constraints)
+    ]
+    for i, c in enumerate(model._constraints):
+        if not isinstance(c, Constraint):
+            return None
+        shape = static_shape(c.body)
+        if shape is None:
+            return None
+        layout.append((c.name or f"c{i}", c.sense, shape))
+    return layout
+
+
+def _crate_vertex(model: Model, raw: Mapping[str, Any], result: SolveResult) -> bool:
+    """Put into ``result`` what :func:`_solve_lp_matrix` says of an LP: its pivots and, of an
+    optimal vertex, the duals.
+
+    ``False`` when the crate's rows are not those of the model.
+    """
+    stats = result.solver_stats = {**(result.solver_stats or {}), "lp/iters": float(raw["pivots"])}
+    stats["lp/engine_simplex"] = 1.0
+    result.termination = None  # an LP has no search to end
+    if result.status != "optimal":
+        return True
+    layout = _crate_lp_layout(model)
+    if layout is None or sum(math.prod(shape) for *_, shape in layout) != len(raw["rows"]):
+        logger.debug("lp crate: the rows are not those of the model")
+        return False
+    duals: dict[str, np.ndarray] = {}
+    at = 0
+    for name, sense, shape in layout:
+        size = math.prod(shape)
+        part = np.asarray(raw["rows"][at : at + size], dtype=np.float64)
+        part = part if sense == ">=" else -part  # not negative for either inequality
+        duals[name] = part.reshape(shape if size > 1 else ())
+        at += size
+    reduced = np.asarray(raw["reduced"], dtype=np.float64)
+    result.constraint_duals = duals or None
+    result.bound_duals_lower = _unpack_bound_duals(model, np.maximum(reduced, 0.0))
+    result.bound_duals_upper = _unpack_bound_duals(model, np.maximum(-reduced, 0.0))
+    result.convex_fast_path = True
+    result.bound_source = "lp_dual"
+    result.root_bound = result.root_gap = None
+    if result.objective is not None and result.bound is not None:
+        stats["lp/ns_gap"] = abs(result.objective - result.bound)
     return True
 
 

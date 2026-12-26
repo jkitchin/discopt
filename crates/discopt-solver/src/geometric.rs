@@ -25,10 +25,13 @@ use crate::logic::{implied_bounds, Writer};
 use crate::poly::exact;
 use crate::PounceLocal;
 use discopt_core::bnb::convex_solve::solve_convex;
+use discopt_core::bnb::in_tree_presolve::one_per_scalar;
 use discopt_core::bnb::point_check::PointCheck;
+use discopt_core::bnb::spatial_build::{BuildRefusal, RefusalKind};
 use discopt_core::bnb::spatial_solve::{
-    first_point, solve_spatial_with, Solution, SolveOptions, SolveStatus,
+    check_nesting, first_point, solve_spatial_with, Solution, SolveOptions, SolveStatus,
 };
+use discopt_core::clock;
 use discopt_core::expr::{
     BinOp, ConstraintRepr, ConstraintSense, ExprArena, ExprId, ExprNode, MathFunc, ModelRepr,
     ObjectiveSense, UnOp, VarInfo, VarType,
@@ -214,10 +217,14 @@ pub(crate) fn in_logarithms(
 ) -> Option<(ModelRepr, Vec<(usize, i64)>)> {
     let scalar = |v: &VarInfo| v.size == 1;
     let sense = model.objective_sense;
-    if !model.variables.iter().all(scalar) || !signed && sense != ObjectiveSense::Minimize {
+    if !model.variables.iter().all(scalar) {
         return None;
     }
+    let largest = !signed && sense == ObjectiveSense::Maximize;
     let (goal, below) = Signomial::of(model, model.objective)?.split();
+    if largest && (goal.monomial().is_none() || !below.0.is_empty()) {
+        return None;
+    }
     if !signed && (below.0.keys().any(|m| !m.is_empty()) || goal.0.keys().all(|m| m.is_empty())) {
         return None;
     }
@@ -293,7 +300,11 @@ pub(crate) fn in_logarithms(
             })
         })
         .collect();
-    out.objective = sum(&mut out.arena, &columns, &goal.plus(&below, &-Q::one())?)?;
+    out.objective = match goal.monomial().filter(|_| !signed && below.0.is_empty()) {
+        // [`solve`] takes the bound back.
+        Some((m, c)) => logarithm(&mut out.arena, &columns, m, c)?,
+        None => sum(&mut out.arena, &columns, &goal.plus(&below, &-Q::one())?)?,
+    };
     for (row, equation) in &rows {
         let single = row.monomial().filter(|_| *equation || row.0.len() == 1);
         // `ln (c x^a)` is linear, with 0 on the other side. An equation gets no room: its
@@ -396,6 +407,13 @@ fn sum(arena: &mut ExprArena, columns: &[ExprId], s: &Signomial) -> Option<ExprI
     Some(crate::model::sum_of(arena, terms))
 }
 
+/// Whether [`in_logarithms`] has the logarithm of the objective: that of one term is linear, and
+/// a difference of two values of it is a share of the term, however small that is.
+fn by_its_logarithm(model: &ModelRepr) -> bool {
+    let goal = Signomial::of(model, model.objective);
+    goal.is_some_and(|goal| goal.monomial().is_some_and(|(_, c)| c.is_positive()))
+}
+
 /// The answer to `model` by its logarithmic form, if it has one that the convex method
 /// takes, or with `signed` any. [`SolveStatus::Unresolved`] where the point found there does not close the gap
 /// in `model` itself.
@@ -417,10 +435,23 @@ pub(crate) fn solve(
         x.iter().map(|v| v.ln()).chain(on).collect()
     };
     rest.start = (rest.start.take().map(logarithms)).filter(|x| x.iter().all(|v| v.is_finite()));
+    let logarithm = !signed && by_its_logarithm(model);
+    if logarithm {
+        (rest.rel_gap, rest.abs_gap) = (0.0, (0.5 * opts.rel_gap).clamp(1e-9, 1.0));
+    }
     let mut found = match signed {
         true => solve_spatial_with(&form, &rest, Some(&mut own)).ok()?,
         false => solve_convex(&form, &rest, Some(&mut own)).ok()??,
     };
+    if logarithm {
+        let room = match model.objective_sense {
+            ObjectiveSense::Minimize => -ROOM,
+            ObjectiveSense::Maximize => ROOM,
+        };
+        let out = |b: f64| (b + room * b.abs().max(1.0)).exp();
+        found.bound = found.bound.map(out).filter(|b| b.is_finite());
+        found.root_bound = found.root_bound.map(out).filter(|b| b.is_finite());
+    }
     let mut check = PointCheck::new(model).ok()?;
     let point = found.x.take().and_then(|u| {
         let x: Vec<f64> = (u.iter().zip(&model.variables))
@@ -458,6 +489,41 @@ pub(crate) fn solve(
     Some(found)
 }
 
+/// Solve a continuous geometric program in the logarithms of its variables, where it is convex.
+///
+/// `Ok(None)` for any other model: also one whose lower bounds are not positive and do not
+/// follow from its rows, and a linear one. An answer that does not close the gaps of `opts` is
+/// [`SolveStatus::Unresolved`], with its point.
+pub fn solve_geometric(
+    model: &ModelRepr,
+    opts: &SolveOptions,
+) -> Result<Option<Solution>, BuildRefusal> {
+    let started = Instant::now();
+    if (model.variables.iter()).any(|v| v.var_type != VarType::Continuous) {
+        return Ok(None);
+    }
+    let refusal = |kind| move |detail| BuildRefusal { kind, detail };
+    let expanded = (one_per_scalar(model).transpose()).map_err(refusal(RefusalKind::Array))?;
+    let model = expanded.as_ref().unwrap_or(model);
+    if crate::linear::is_linear(model) {
+        return Ok(None);
+    }
+    let folded = (check_nesting(model).is_err()).then(|| crate::rewrite::chains_as_sums(model));
+    let model = folded.as_ref().unwrap_or(model);
+    check_nesting(model)?;
+    let _watching = clock::watch(opts.interrupt.clone());
+    let mut local = PounceLocal::new(model)
+        .map_err(refusal(RefusalKind::Function))?
+        .with_options(&opts.local_options)
+        .map_err(refusal(RefusalKind::Option))?;
+    Ok(solve(
+        model,
+        false,
+        &crate::remaining(opts, started),
+        &mut local,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -471,6 +537,46 @@ mod tests {
         (0..n)
             .map(|_| m.add_var(VarType::Continuous, low, high).unwrap())
             .collect()
+    }
+
+    /// One term is maximised by its logarithm, and its bound is taken back.
+    #[test]
+    fn a_largest_monomial_is_found_in_the_logarithms() {
+        let mut m = Model::new();
+        let x = variables(&mut m, 3, 0.1, 10.0);
+        let e = |k: usize| Expr::from(x[k]);
+        m.set_objective(ObjectiveSense::Maximize, 2.0 * e(0) * e(1) * e(2))
+            .unwrap();
+        let area = e(0) * e(1) + e(1) * e(2) + e(0) * e(2);
+        m.add_constraint(f64::NEG_INFINITY, area, 3.0).unwrap();
+        let s = solve_geometric(&repr(&m), &SolveOptions::default());
+        let s = s.unwrap().expect("a geometric program");
+        assert_eq!(s.status, SolveStatus::Optimal);
+        let (v, b) = (s.objective.unwrap(), s.bound.unwrap());
+        assert!(
+            (v - 2.0).abs() < 2e-4 && b >= 2.0 && b < 2.0 + 4e-4,
+            "{v} {b}"
+        );
+    }
+
+    /// Rows that contradict each other are linear in the logarithms.
+    #[test]
+    fn a_model_without_a_point_is_proven_so() {
+        let mut m = Model::new();
+        let x = variables(&mut m, 3, 0.01, 100.0);
+        let e = |k: usize| Expr::from(x[k]);
+        m.set_objective(
+            ObjectiveSense::Minimize,
+            e(0) / e(1) + e(1) * e(2) + e(0).pow(2.0),
+        )
+        .unwrap();
+        m.add_constraint(f64::NEG_INFINITY, e(0) * e(1), 0.5)
+            .unwrap();
+        m.add_constraint(f64::NEG_INFINITY, 1.0 / (e(0) * e(1)), 1.0)
+            .unwrap();
+        let s = solve_geometric(&repr(&m), &SolveOptions::default());
+        let s = s.unwrap().expect("a geometric program");
+        assert_eq!(s.status, SolveStatus::Infeasible, "{s:?}");
     }
 
     /// The largest box with bounded wall and floor area (Boyd et al. 2007, section 2.4),

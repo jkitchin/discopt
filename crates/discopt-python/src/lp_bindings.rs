@@ -21,9 +21,8 @@ use discopt_core::lp::basis::{recover_basis, Basis, AT_UPPER, BASIC};
 use discopt_core::lp::crossover::{crossover_to_vertex, LpView};
 use discopt_core::lp::gomory::{separate_gomory, GomoryCut};
 use discopt_core::lp::mir::separate_mir;
-use discopt_core::lp::simplex::lp_presolve;
+use discopt_core::lp::simplex::one_lp::{lp_options, solve_cold};
 use discopt_core::lp::simplex::refine::ns_safe_bound_csc;
-use discopt_core::lp::simplex::scaled_problem::cold_dual_csc;
 use discopt_core::lp::simplex::{
     solve_lp as simplex_solve_lp, solve_lp_batch, solve_lp_warm, solve_lp_warm_csc, LpInstance,
     LpStatus, SimplexOptions, SparseCols,
@@ -642,65 +641,6 @@ pub fn solve_lp_warm_py<'py>(
     ))
 }
 
-/// The simplex options of the warm LP entry points ([`solve_lp_warm_csc_py`] and
-/// `PersistentLp`).
-pub(crate) fn warm_lp_options(
-    tol: f64,
-    max_iter: usize,
-    deadline: Option<std::time::Instant>,
-    warm_flip_boxed: bool,
-) -> SimplexOptions {
-    SimplexOptions {
-        tol,
-        max_iter,
-        deadline,
-        // F2: warm dual-simplex stall guard on by default (size-derived cap →
-        // cold fallback on trip; bound-neutral). Cold-only entry points ignore it.
-        warm_stall_guard: true,
-        warm_stall_cap_override: None,
-        node_fallback_factor: None,
-        expel_zero_artificials: false,
-        subtol_repair: true,
-        // #928: this is the one entry point whose deadline-cut solves bank the
-        // dual loop's anytime floor (see `SimplexOptions::bank_deadline_duals`).
-        // Engaged exactly when the caller bounded this LP in time; the MILP
-        // driver's own deadline route keeps the default `false`, so the default
-        // B&B pivot path is untouched.
-        bank_deadline_duals: deadline.is_some(),
-        // #1008 R1: the near-zero-pivot recovery used to ride on the line above,
-        // so a caller who passed no `time_limit` lost it — measured on
-        // QPLIB_2170, that is the difference between `optimal 0` and no bound at
-        // all. It now has its own gate. `deadline.is_some()` keeps the deadline
-        // path bit-identical to what its own graduation panel judged. The env
-        // opt-in that extended it to deadline-free callers
-        // (`DISCOPT_LP_UNSTABLE_PIVOT_RECOVERY`) was retired by #2211 on its §5
-        // panel: cert-clean, 0 bounds recovered (performance-plan §18e).
-        recover_unstable_pivot: deadline.is_some(),
-        skip_uncertified_retry: false,
-        dual_sparse_solves: SimplexOptions::default().dual_sparse_solves,
-        perturb_primal_cleanup: SimplexOptions::default().perturb_primal_cleanup,
-        dual_dse: SimplexOptions::default().dual_dse,
-        dual_dse_devex_switch: SimplexOptions::default().dual_dse_devex_switch,
-        dual_dse_exact_start: SimplexOptions::default().dual_dse_exact_start,
-        dual_dse_carry: SimplexOptions::default().dual_dse_carry,
-        dual_lu_carry: false,
-        dual_refresh_at_refactor: SimplexOptions::default().dual_refresh_at_refactor,
-        // #1013: hand a STALLED warm dual re-solve to the cold solve (default from
-        // `DISCOPT_LP_DUAL_STALL_BAIL`). Inert on the cold-only entry points.
-        dual_stall_patience: SimplexOptions::default().dual_stall_patience,
-        dual_cost_perturb: SimplexOptions::default().dual_cost_perturb,
-        dual_noise_rows: SimplexOptions::default().dual_noise_rows,
-        dual_perturb_first: SimplexOptions::default().dual_perturb_first,
-        subtol_ladder: SimplexOptions::default().subtol_ladder,
-        cold_dual_start: false,
-        // #1935: see `SimplexOptions::warm_flip_boxed` (default off).
-        warm_flip_boxed,
-        dual_phase1: false,
-        dual_iter_limit_exit: false,
-        objective_bound: None,
-    }
-}
-
 /// Sparse-native counterpart of [`solve_lp_warm_py`]: the constraint matrix is
 /// passed as CSC (`col_ptr`/`row_idx`/`vals`, column-major) instead of a dense
 /// `m × n` array, so the ~0.3%-dense lifted relaxations are never materialized
@@ -775,7 +715,7 @@ pub fn solve_lp_warm_csc_py<'py>(
     let vals_v: Vec<f64> = vals.as_slice()?.to_vec();
     let sp = SparseCols::from_csc(col_ptr, row_idx, vals_v);
     let deadline = parse_deadline(time_limit_s)?;
-    let mut opts = warm_lp_options(tol, max_iter, deadline, warm_flip_boxed);
+    let mut opts = lp_options(tol, max_iter, deadline, warm_flip_boxed);
     if milp_members {
         discopt_core::lp::simplex::dual::milp_lp_members(&mut opts);
     }
@@ -790,35 +730,10 @@ pub fn solve_lp_warm_csc_py<'py>(
     // stalled the phase and serialized the OBBT threads. Same thread, same inputs:
     // the result is unchanged.
     let sol = py.allow_threads(move || {
-        // DISCOPT_LP_PRESOLVE (default on since 2026-12-03, `=0` opts out): presolve, solve the reduced LP like the cold
-        // dual below, postsolve its basis, and finish with the warm route's own solve of
-        // this exact LP from it. Declined (None) falls through to the usual route.
-        let presolved = if cold_dual && start.is_none() && lp_presolve::lp_presolve_enabled() {
-            let mut o = opts.clone();
-            discopt_core::lp::simplex::dual::milp_lp_members(&mut o);
-            let r = lp_presolve::solve_equality_presolved(&sp, m, n, c_s, lb_s, ub_s, b_s, &o, &o);
-            discopt_core::profile::incr(if r.is_some() {
-                discopt_core::profile::Ctr::LpPresolveTaken
-            } else {
-                discopt_core::profile::Ctr::LpPresolveDeclined
-            });
-            r.map(|(sol, _)| sol)
-        } else {
-            None
-        };
-        let dual_first = if presolved.is_some() {
-            presolved
-        } else if cold_dual && start.is_none() {
-            let mut o = opts.clone();
-            discopt_core::lp::simplex::dual::milp_lp_members(&mut o);
-            cold_dual_csc(&sp, m, n, c_s, lb_s, ub_s, b_s, &o)
-        } else {
-            None
-        };
-        match dual_first {
-            Some(sol) => sol,
-            None => solve_lp_warm_csc(sp, m, n, c_s, lb_s, ub_s, b_s, start.as_ref(), &opts),
+        if cold_dual && start.is_none() {
+            return solve_cold(sp, m, n, c_s, lb_s, ub_s, b_s, &opts);
         }
+        solve_lp_warm_csc(sp, m, n, c_s, lb_s, ub_s, b_s, start.as_ref(), &opts)
     });
     // THRU-5: emit the per-node warm-dual phase profile to stderr when
     // DISCOPT_PROFILE is set (no-op otherwise), so the pure-LP node-bound path

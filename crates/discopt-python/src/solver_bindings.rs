@@ -9,8 +9,8 @@
 use crate::expr_bindings::PyModelRepr;
 use discopt_core::expr::ModelRepr;
 use discopt_solver::{
-    is_rounded, solve, solve_convex_once, solve_if_convex, BuildRefusal, Duals, FirstPoint, Log,
-    OnePoint, PointFinder, Solution, SolveOptions,
+    is_rounded, solve, solve_convex_once, solve_geometric, solve_if_convex, solve_lp, BuildRefusal,
+    Duals, FirstPoint, Log, OnePoint, PointFinder, Solution, SolveOptions,
 };
 use numpy::{PyArray1, PyReadonlyArray1};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -204,6 +204,76 @@ pub fn solve_convex_once_py<'py>(
     out.set_item("upper", PyArray1::from_vec(py, run.duals.upper))?;
     out.set_item("report", run.report)?;
     Ok(Some(out))
+}
+
+/// Solve `repr`, a linear program, by the simplex method.
+///
+/// `None` when it is not one or a check of the answer fails; otherwise the dict of
+/// [`solve_model_py`] and `rows` and `reduced`, the duals of the scalar constraints and the
+/// reduced costs of the variables for the objective as it is minimised, empty without an
+/// optimal point; and `pivots`.
+#[pyfunction]
+#[pyo3(signature = (repr, time_limit_s=None, rel_gap=1e-4, abs_gap=1e-6))]
+pub fn solve_lp_model_py<'py>(
+    py: Python<'py>,
+    repr: &PyModelRepr,
+    time_limit_s: Option<f64>,
+    rel_gap: f64,
+    abs_gap: f64,
+) -> PyResult<Option<Bound<'py, PyDict>>> {
+    let interrupt = Arc::new(AtomicBool::new(false));
+    let began = Instant::now();
+    let opts = SolveOptions {
+        time_limit: time_limit_s.map(seconds).transpose()?.flatten(),
+        rel_gap,
+        abs_gap,
+        interrupt: Some(interrupt.clone()),
+        ..SolveOptions::default()
+    };
+    let found = watched(py, repr, &interrupt, |model| solve_lp(model, &opts))?;
+    let Some(vertex) = found else {
+        return Ok(None);
+    };
+    let out = as_dict(py, vertex.solution, began, &FirstPoint::default())?;
+    out.set_item("rows", PyArray1::from_vec(py, vertex.rows))?;
+    out.set_item("reduced", PyArray1::from_vec(py, vertex.reduced))?;
+    out.set_item("pivots", vertex.pivots)?;
+    Ok(Some(out))
+}
+
+/// Solve `repr`, a continuous geometric program, in the logarithms of its variables.
+///
+/// `None` when it is not one; otherwise the dict of [`solve_model_py`].
+#[pyfunction]
+#[pyo3(signature = (repr, time_limit_s=None, rel_gap=1e-4, abs_gap=1e-6, max_nodes=None, start=None, log=None))]
+#[allow(clippy::too_many_arguments)]
+pub fn solve_geometric_py<'py>(
+    py: Python<'py>,
+    repr: &PyModelRepr,
+    time_limit_s: Option<f64>,
+    rel_gap: f64,
+    abs_gap: f64,
+    max_nodes: Option<usize>,
+    start: Option<PyReadonlyArray1<'py, f64>>,
+    log: Option<PyObject>,
+) -> PyResult<Option<Bound<'py, PyDict>>> {
+    let interrupt = Arc::new(AtomicBool::new(false));
+    let (began, first) = (Instant::now(), FirstPoint::default());
+    let opts = SolveOptions {
+        time_limit: time_limit_s.map(seconds).transpose()?.flatten(),
+        rel_gap,
+        abs_gap,
+        max_nodes: max_nodes.unwrap_or(usize::MAX),
+        start: start
+            .map(|s| s.as_slice().map(<[f64]>::to_vec))
+            .transpose()?,
+        interrupt: Some(interrupt.clone()),
+        first_point: Some(first.clone()),
+        log: log.map(lines_to),
+        ..SolveOptions::default()
+    };
+    let found = watched(py, repr, &interrupt, |model| solve_geometric(model, &opts))?;
+    found.map(|s| as_dict(py, s, began, &first)).transpose()
 }
 
 /// Whether a polynomial of `repr` has a product that no box makes convex. `False` says
