@@ -1,0 +1,658 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>discopt solve</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --page: #f9f9f9; --card: #ffffff; --ink: #191919; --soft: #666666; --grid: #e7e7e7;
+  --axis: #c2c2c2; --blue: #257de0; --orange: #f47230; --aqua: #00b894; --track: #e3eefb;
+  --good: #0aac23; --warning: #fbb315; --critical: #dc3c3d; --shade: rgb(0 0 0 / 7%);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --page: #0b0b0b; --card: #191919; --ink: #efefef; --soft: #9c9c9c; --grid: #303030;
+    --axis: #474747; --blue: #338ced; --orange: #e76624; --aqua: #00a888; --track: #1c2f45;
+    --shade: rgb(0 0 0 / 45%);
+  }
+}
+:root[data-theme="dark"] {
+  --page: #0b0b0b; --card: #191919; --ink: #efefef; --soft: #9c9c9c; --grid: #303030;
+  --axis: #474747; --blue: #338ced; --orange: #e76624; --aqua: #00a888; --track: #1c2f45;
+  --shade: rgb(0 0 0 / 45%);
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; background: var(--page); color: var(--ink);
+  font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+main { max-width: 1240px; margin: 0 auto; padding: 28px 20px 60px; }
+h1 { font-size: 22px; line-height: 1.25; margin: 0; overflow-wrap: anywhere; }
+h2 { font-size: 15px; margin: 0; }
+p { margin: 0; }
+code { font: 12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.soft { color: var(--soft); }
+.formula { display: block; margin-top: 6px; overflow-wrap: anywhere; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 12px; margin: 20px 0; }
+.tile, .card { background: var(--card); border: 1px solid var(--grid); border-radius: 10px; }
+.tile { padding: 12px 14px; min-width: 0; }
+.tile b { display: block; font-size: 20px; line-height: 1.35; font-weight: 600;
+  overflow-wrap: anywhere; }
+.grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.card { padding: 14px 16px 16px; min-width: 0; position: relative; }
+.wide { grid-column: 1 / -1; }
+.head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; margin-bottom: 10px; }
+.head p { flex: 1 1 240px; color: var(--soft); font-size: 13px; }
+button, select {
+  font: inherit; font-size: 12.5px; color: var(--ink); background: transparent;
+  border: 1px solid var(--axis); border-radius: 6px; padding: 2px 9px; cursor: pointer;
+}
+select { max-width: 100%; background: var(--card); }
+button:hover { background: var(--grid); }
+button[aria-pressed="true"] { background: var(--ink); color: var(--card); border-color: var(--ink); }
+button:focus-visible, select:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+.set { display: inline-flex; gap: 4px; }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 13px; margin-bottom: 6px; }
+.legend span::before { content: ""; display: inline-block; width: 10px; height: 10px;
+  border-radius: 5px; margin-right: 6px; background: var(--key); }
+.legend .line::before { width: 16px; height: 2px; border-radius: 0; vertical-align: 4px; }
+svg { display: block; width: 100%; overflow: hidden; touch-action: pan-y; user-select: none;
+  -webkit-user-select: none; }
+svg text { fill: var(--soft); font-size: 11.5px; }
+.bars { display: grid; grid-template-columns: minmax(60px, min(38%, 250px)) 1fr; gap: 3px 10px; }
+.bars > .row { display: contents; }
+.bars .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: right;
+  line-height: 24px; }
+.bars .bar { display: flex; align-items: center; gap: 8px; min-width: 0; height: 24px; }
+.bars .bar i { height: 16px; min-width: 2px; border-radius: 0 4px 4px 0; background: var(--blue);
+  flex: 0 1 auto; }
+.bars .bar span { color: var(--soft); font-size: 12.5px; white-space: nowrap; flex: none; }
+.bars .row:hover .bar i { filter: brightness(1.12); }
+.bars .row:hover .name { text-decoration: underline; }
+.bars .track { position: relative; flex: 1; height: 10px; border-radius: 5px; background: var(--track); }
+.bars .track i { position: absolute; top: 0; height: 10px; min-width: 6px; border-radius: 5px; }
+.finding { display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; padding: 10px 0;
+  border-top: 1px solid var(--grid); }
+.head + .finding { border-top: 0; padding-top: 0; }
+.finding .sign { width: 20px; height: 20px; border-radius: 10px; color: #fff; font-weight: 700;
+  font-size: 13px; line-height: 20px; text-align: center; margin-top: 1px; }
+.finding .more { color: var(--soft); font-size: 13px; }
+.table { max-height: 380px; overflow: auto; }
+table { border-collapse: collapse; width: 100%; font-size: 12.5px; }
+th { position: sticky; top: 0; background: var(--card); text-align: left; font-weight: 600; }
+th, td { padding: 4px 10px 4px 0; border-bottom: 1px solid var(--grid); vertical-align: top; }
+td.number { font-variant-numeric: tabular-nums; }
+#tip { position: fixed; z-index: 9; pointer-events: none; max-width: 340px; padding: 8px 10px;
+  background: var(--card); border: 1px solid var(--axis); border-radius: 8px; font-size: 12.5px;
+  box-shadow: 0 4px 14px var(--shade); overflow-wrap: anywhere; }
+#tip b { display: block; }
+#tip .pair { display: flex; gap: 14px; justify-content: space-between; }
+#tip .pair span:first-child { color: var(--soft); flex: none; }
+.side { display: grid; grid-template-columns: minmax(0, 1fr) 280px; gap: 16px; }
+.node { font-size: 13px; border-left: 1px solid var(--grid); padding-left: 16px; }
+.node ol { margin: 6px 0; padding-left: 28px; max-height: 190px; overflow: auto; }
+.node li { overflow-wrap: anywhere; }
+details summary { cursor: pointer; }
+@media (max-width: 820px) {
+  .grid, .side { grid-template-columns: minmax(0, 1fr); }
+  .node { border-left: 0; padding-left: 0; }
+}
+[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main id="main"></main>
+<div id="tip" role="status" hidden></div>
+<script type="application/json" id="data">"DATA"</script>
+<script>
+"use strict";
+const data = JSON.parse(document.getElementById("data").textContent);
+const tip = document.getElementById("tip");
+const main = document.getElementById("main");
+
+// --- words and numbers ---
+
+const known = (v) => typeof v === "number" && Number.isFinite(v) && Math.abs(v) < 1e20;
+function fmt(v, digits = 6) {
+  if (!known(v)) return "none";
+  if (v === 0) return "0";
+  const a = Math.abs(v);
+  return a >= 1e7 || a < 1e-4
+    ? v.toExponential(digits - 1).replace(/\.?0+e/, "e").replace("e+", "e")
+    : String(Number(v.toPrecision(digits)));
+}
+const whole = (v) => (v ?? 0).toLocaleString("en-US");
+const seconds = (v) => (v < 10 ? fmt(v, 3) : v.toFixed(1)) + " s";
+const share = (v) => (known(v) ? fmt(100 * v, v < 0.01 ? 2 : 3) + "%" : "none");
+const count = (n, what) => `${whole(n)} ${what}${n === 1 ? "" : "s"}`;
+const range = (r) => `[${known(r[0]) ? fmt(r[0]) : "-inf"}, ${known(r[1]) ? fmt(r[1]) : "inf"}]`;
+
+// --- elements ---
+
+function el(name, props = {}, ...children) {
+  const e = document.createElement(name);
+  for (const [k, v] of Object.entries(props)) {
+    if (k === "class") e.className = v;
+    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if (k === "style") for (const [p, x] of Object.entries(v)) e.style.setProperty(p, x);
+    else if (v !== undefined) e.setAttribute(k, v);
+  }
+  e.append(...children.filter((c) => c != null));
+  return e;
+}
+function shape(name, props = {}, text) {
+  const e = document.createElementNS("http://www.w3.org/2000/svg", name);
+  for (const [k, v] of Object.entries(props)) e.setAttribute(k, v);
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+function tell(event, title, pairs) {
+  tip.replaceChildren(el("b", {}, title), ...pairs.filter((p) => p[1] != null).map(
+    ([k, v]) => el("div", { class: "pair" }, el("span", {}, k), el("span", {}, String(v)))));
+  tip.hidden = false;
+  const box = tip.getBoundingClientRect();
+  const x = event.clientX + 16, y = event.clientY + 16;
+  tip.style.left = Math.max(8, x + box.width > innerWidth - 8 ? event.clientX - box.width - 12 : x) + "px";
+  tip.style.top = Math.max(8, y + box.height > innerHeight - 8 ? event.clientY - box.height - 12 : y) + "px";
+}
+const hush = () => { tip.hidden = true; };
+addEventListener("scroll", hush, { passive: true });
+
+/** A choice of a few buttons. */
+function choice(names, chosen, pick) {
+  const all = names.map((name) => el("button", {
+    type: "button", "aria-pressed": name === chosen,
+    onclick: () => {
+      all.forEach((b, k) => b.setAttribute("aria-pressed", names[k] === name));
+      pick(name);
+    },
+  }, name));
+  return el("span", { class: "set" }, ...all);
+}
+function table(head, rows) {
+  const cell = (v) => typeof v === "number"
+    ? el("td", { class: "number" }, fmt(v, 9)) : el("td", {}, v == null ? "none" : String(v));
+  return el("div", { class: "table", tabindex: 0 }, el("table", {},
+    el("thead", {}, el("tr", {}, ...head.map((h) => el("th", {}, h)))),
+    el("tbody", {}, ...rows.map((r) => el("tr", {}, ...r.map(cell))))));
+}
+/** A card with a chart, and with the numbers of the chart as a table behind a button. */
+function card(title, note, chart, numbers, { wide = false, tools = [] } = {}) {
+  const body = el("div", {}, chart);
+  const button = numbers && el("button", {
+    type: "button", "aria-pressed": "false",
+    onclick: () => {
+      const on = button.getAttribute("aria-pressed") !== "true";
+      button.setAttribute("aria-pressed", on);
+      body.replaceChildren(on ? table(...numbers()) : chart);
+      hush();
+    },
+  }, "Table");
+  return el("section", { class: wide ? "card wide" : "card" },
+    el("div", { class: "head" }, el("h2", {}, title), el("p", {}, note ?? ""), ...tools, button), body);
+}
+/** Draw again at every width that it gets. */
+function sized(draw, height) {
+  const box = el("div", { style: { "min-height": height + "px" } });
+  let width = 0;
+  box.redraw = () => { if (width > 0) box.replaceChildren(draw(width)); };
+  new ResizeObserver(([entry]) => {
+    const w = Math.floor(entry.contentRect.width);
+    if (w !== width) { width = w; box.redraw(); }
+  }).observe(box);
+  return box;
+}
+
+// --- charts ---
+
+function ticks(lo, hi, most) {
+  const raw = (hi - lo) / Math.max(1, most);
+  if (!(raw > 0)) return [lo];
+  const ten = 10 ** Math.floor(Math.log10(raw));
+  const step = [1, 2, 5, 10].map((k) => k * ten).find((s) => s >= raw);
+  const out = [];
+  for (let k = Math.ceil(lo / step - 1e-9); k * step <= hi + 1e-9 * step; k++) {
+    out.push(k * step + 0); // no -0
+  }
+  return out;
+}
+/** The frame of a chart: grid, axes and scales. */
+function frame(width, height, xs, ys, xName, format = fmt) {
+  const left = 74, right = 14, top = 8, bottom = 34;
+  const svg = shape("svg", { width, height, viewBox: `0 0 ${width} ${height}`, role: "img" });
+  const x = (v) => left + ((v - xs[0]) / (xs[1] - xs[0] || 1)) * (width - left - right);
+  const y = (v) => height - bottom - ((v - ys[0]) / (ys[1] - ys[0] || 1)) * (height - top - bottom);
+  for (const v of ticks(ys[0], ys[1], Math.max(2, Math.floor(height / 55)))) {
+    svg.append(shape("line", { x1: left, x2: width - right, y1: y(v), y2: y(v), stroke: "var(--grid)" }),
+      shape("text", { x: left - 8, y: y(v) + 4, "text-anchor": "end" }, format(v)));
+  }
+  svg.append(shape("line", { x1: left, x2: width - right, y1: height - bottom, y2: height - bottom,
+    stroke: "var(--axis)" }));
+  const across = ticks(xs[0], xs[1], Math.max(2, Math.floor(width / 110)));
+  for (const v of across) {
+    const anchor = x(v) > width - right - 20 ? "end" : "middle";
+    svg.append(shape("text", { x: x(v), y: height - bottom + 16, "text-anchor": anchor }, fmt(v)));
+  }
+  svg.append(shape("text", { x: (left + width - right) / 2, y: height - 2, "text-anchor": "middle" }, xName));
+  return { svg, x, y, left, right: width - right, top, bottom: height - bottom,
+    inverse: (px) => xs[0] + ((px - left) / (width - left - right)) * (xs[1] - xs[0]) };
+}
+/** The ends of values, with some room. */
+function ends(values) {
+  const all = values.filter(known);
+  if (!all.length) return [0, 1];
+  let lo = Infinity, hi = -Infinity;
+  for (const v of all) { lo = Math.min(lo, v); hi = Math.max(hi, v); }
+  const room = Math.max(0.06 * (hi - lo), 1e-9 * Math.abs(hi), hi === lo ? 0.5 * Math.abs(hi) || 1 : 0);
+  return [lo - room, hi + room];
+}
+let clips = 0;
+/** Lines that go on at their value until the next one. */
+function lines(xs, series, { xName, height, only, format, more = () => [] }) {
+  return sized((width) => {
+    const x1 = xs.length ? xs[xs.length - 1] : 1;
+    const late = series.flatMap((s) => s.values.filter((_, k) => xs[k] >= only * x1));
+    const f = frame(width, height, [xs[0] ?? 0, x1 || 1], ends(late), xName, format);
+    f.svg.setAttribute("aria-label", series.map((s) => s.name).join(" and ") + " over " + xName);
+    const clip = "clip" + clips++;
+    const area = shape("clipPath", { id: clip });
+    area.append(shape("rect", { x: f.left, y: f.top - 4, width: f.right - f.left + 4,
+      height: f.bottom - f.top + 6 }));
+    f.svg.append(area);
+    for (const s of series) {
+      let path = "", down = false;
+      s.values.forEach((v, k) => {
+        if (!known(v)) return;
+        path += down ? `H${f.x(xs[k]).toFixed(1)}V${f.y(v).toFixed(1)}`
+          : `M${f.x(xs[k]).toFixed(1)} ${f.y(v).toFixed(1)}`;
+        down = true;
+      });
+      f.svg.append(shape("path", { d: path, fill: "none", stroke: s.color, "stroke-width": 2,
+        "stroke-linejoin": "round", "clip-path": `url(#${clip})` }));
+    }
+    const hair = shape("line", { y1: f.top, y2: f.bottom, stroke: "var(--axis)", visibility: "hidden" });
+    const dots = series.map((s) => shape("circle", { r: 4, fill: s.color, stroke: "var(--card)",
+      "stroke-width": 2, visibility: "hidden", "clip-path": `url(#${clip})` }));
+    f.svg.append(hair, ...dots);
+    const leave = () => {
+      hush();
+      [hair, ...dots].forEach((e) => e.setAttribute("visibility", "hidden"));
+    };
+    f.svg.addEventListener("pointermove", (event) => {
+      const at = f.inverse(event.clientX - f.svg.getBoundingClientRect().left);
+      let lo = 0, hi = xs.length - 1;
+      while (lo < hi) {
+        const mid = Math.ceil((lo + hi) / 2);
+        if (xs[mid] <= at) lo = mid; else hi = mid - 1;
+      }
+      if (!xs.length) return;
+      hair.setAttribute("x1", f.x(xs[lo])); hair.setAttribute("x2", f.x(xs[lo]));
+      hair.setAttribute("visibility", "visible");
+      series.forEach((s, k) => {
+        const v = s.values[lo];
+        dots[k].setAttribute("visibility", known(v) ? "visible" : "hidden");
+        if (known(v)) { dots[k].setAttribute("cx", f.x(xs[lo])); dots[k].setAttribute("cy", f.y(v)); }
+      });
+      tell(event, `${xName} ${fmt(xs[lo])}`,
+        [...series.map((s) => [s.name, fmt(s.values[lo], 9)]), ...more(lo)]);
+    });
+    f.svg.addEventListener("pointerleave", leave);
+    return f.svg;
+  }, height);
+}
+/** A long name by its two ends: terms are often alike at the start. */
+const short = (name) => (name.length > 36 ? `${name.slice(0, 18)} … ${name.slice(-14)}` : name);
+/** Bars with their names, the longest first. */
+function bars(rows) {
+  const most = Math.max(...rows.map((r) => r.value), 1e-300);
+  const box = el("div", { class: "bars" });
+  for (const r of rows) {
+    const row = el("div", { class: "row" },
+      el("div", { class: "name" }, short(r.name)),
+      el("div", { class: "bar" },
+        el("i", { style: { width: `calc((100% - 96px) * ${r.value / most})` } }), el("span", {}, r.text)));
+    row.addEventListener("pointermove", (e) => tell(e, r.name, r.pairs));
+    row.addEventListener("pointerleave", hush);
+    box.append(row);
+  }
+  return box;
+}
+const legend = (keys) => el("div", { class: "legend" }, ...keys.map(([name, color, line]) =>
+  el("span", { class: line ? "line" : "", style: { "--key": color } }, name)));
+
+// --- views of a search ---
+
+function progress(s) {
+  const p = s.progress;
+  if (!p.nodes.length) return null;
+  const holder = el("div");
+  const show = (by) => {
+    const xs = by === "Nodes" ? p.nodes : p.seconds;
+    const xName = by === "Nodes" ? "nodes" : "seconds";
+    const both = [{ name: "bound", color: "var(--blue)", values: p.bound },
+      { name: "best value", color: "var(--orange)", values: p.best }];
+    holder.replaceChildren(
+      legend(both.map((b) => [`${b.name} ${fmt(b.values[b.values.length - 1], 7)}`, b.color, true])),
+      // The first bounds can be far away, and would flatten all that follows.
+      lines(xs, both, { xName, height: 260, only: 0.1,
+        more: (k) => [["open nodes", whole(p.open[k])],
+          by === "Nodes" ? ["seconds", fmt(p.seconds[k], 4)] : ["nodes", whole(p.nodes[k])]] }),
+      el("p", { class: "soft", style: { "font-size": "13px", margin: "10px 0 2px" } }, "Open nodes"),
+      lines(xs, [{ name: "open nodes", color: "var(--aqua)", values: p.open }],
+        { xName, height: 130, only: 0, format: (v) => whole(Math.round(v)) }));
+  };
+  show("Nodes");
+  const better = p.sense === "maximize" ? "falls" : "rises";
+  return card("Progress",
+    `The bound ${better} to the best value; the solve is over when they meet.`, holder,
+    () => [["nodes", "seconds", "bound", "best", "open"],
+      p.nodes.map((n, k) => [n, p.seconds[k], p.bound[k], p.best[k], p.open[k]])],
+    { wide: true, tools: [choice(["Nodes", "Time"], "Nodes", show)] });
+}
+
+const KIND = { branched: "split", open: "open" };
+const kind = (n) => KIND[n.fate] ?? "closed";
+const FILL = { split: "var(--soft)", closed: "var(--blue)", open: "var(--aqua)" };
+
+function tree(s) {
+  const t = s.tree;
+  if (!t.nodes.length) return null;
+  const all = t.nodes.map((n) => ({ ...n }));
+  const by = new Map(all.map((n) => [n.id, n]));
+  // The open ones have no number yet: they stand beside the last node.
+  const last = all[all.length - 1].id;
+  t.open.forEach((o, k) => all.push({ ...o, id: null, fate: "open", rank: last + 1 + k }));
+  const roots = [];
+  for (const n of all) {
+    n.below = [];
+    n.up = by.get(n.parent) ?? null;
+    (n.up ? n.up.below : roots).push(n);
+  }
+  // Places for the tree by depth: leaves in a row, a parent over the middle of its children.
+  let leaf = 0;
+  const order = [];
+  const stack = [...roots].reverse();
+  while (stack.length) { const n = stack.pop(); order.push(n); stack.push(...[...n.below].reverse()); }
+  for (const n of order) if (!n.below.length) n.place = leaf++;
+  for (const n of [...order].reverse()) {
+    if (n.below.length) n.place = (n.below[0].place + n.below[n.below.length - 1].place) / 2;
+  }
+  const deepest = Math.max(1, ...all.map((n) => n.depth));
+  let mode = t.nodes.some((n) => known(n.bound)) ? "Bound" : "Depth";
+  let chosen = null, view = null, moved = null, zoom = () => {};
+
+  const about = el("div", { class: "node" });
+  const explain = () => {
+    if (!chosen) {
+      about.replaceChildren(el("p", { class: "soft" },
+        "Choose a node to see how the search came to it. Drag to move, and use the buttons to zoom."));
+      return;
+    }
+    const n = chosen;
+    const path = [];
+    for (let k = n; k; k = k.up) if (k.split) path.unshift(k.split);
+    const pairs = [["bound", fmt(n.bound, 9)], ["depth", n.depth],
+      ["relaxation", n.lp && `${n.lp[0]}, ${count(n.lp[1], "iteration")}`],
+      ["split at", n.at], ["furthest term", n.worst && `${n.worst.term}, off by ${fmt(n.worst.gap, 3)}`]];
+    about.replaceChildren(
+      el("b", {}, n.id ? `Node ${n.id}, ${n.fate}` : "An open node"),
+      ...pairs.filter((p) => p[1] != null).map(([k, v]) =>
+        el("p", {}, el("span", { class: "soft" }, k + " "), String(v))),
+      path.length ? el("ol", {}, ...path.map((c) => el("li", {}, c)))
+        : el("p", { class: "soft" }, "It is a root."),
+      n.id && el("p", { class: "soft" }, "In the debugger: ", el("code", {}, `goto ${n.id}`)));
+  };
+
+  const height = 380;
+  const chart = sized((width) => {
+    const deep = mode === "Depth";
+    const at = (n) => (deep ? n.place : n.id ?? n.rank);
+    const span = deep ? [-0.5, Math.max(leaf - 0.5, 0.5)] : [0, last + 1 + t.open.length];
+    view ??= span;
+    const inBound = all.map((n) => n.bound).filter(known);
+    // The nodes far behind the others would press the rest together.
+    const sorted = [...inBound].sort((a, b) => a - b);
+    const cut = (q) => sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))];
+    const up = t.sense === "maximize";
+    const shown = sorted.length > 40 ? sorted.filter((v) => (up ? v <= cut(0.97) : v >= cut(0.03))) : sorted;
+    const ys = deep ? [-deepest - 0.5, 0.5] : ends([...shown, t.best]);
+    const f = frame(width, height, view, ys, deep ? "leaves of the tree" : "nodes in the order of the search",
+      deep ? (v) => (v > 0 || v % 1 ? "" : String(-v)) : fmt);
+    f.svg.style.cursor = "grab";
+    f.svg.setAttribute("aria-label", `The tree of the search: ${count(t.n_nodes, "node")}`);
+    const clip = "clip" + clips++;
+    const area = shape("clipPath", { id: clip });
+    area.append(shape("rect", { x: f.left - 4, y: 0, width: f.right - f.left + 12, height: f.bottom + 6 }));
+    const group = shape("g", { "clip-path": `url(#${clip})` });
+    f.svg.append(area, group);
+    const px = (n) => f.x(at(n));
+    const py = (n) => (deep ? f.y(-n.depth)
+      : known(n.bound) ? Math.min(f.bottom, Math.max(f.top, f.y(n.bound)))
+        // A closed node has nothing left, which is past every bound; an open one can have all.
+        : (kind(n) === "closed") === up ? f.bottom : f.top);
+    if (!deep && known(t.best)) {
+      group.append(shape("line", { x1: f.left, x2: f.right, y1: f.y(t.best), y2: f.y(t.best),
+        stroke: "var(--orange)", "stroke-width": 2 }));
+    }
+    const seen = all.filter((n) => px(n) > f.left - 30 && px(n) < f.right + 30);
+    let edges = "";
+    for (const n of seen) if (n.up) edges += `M${px(n.up).toFixed(1)} ${py(n.up).toFixed(1)}L${px(n).toFixed(1)} ${py(n).toFixed(1)}`;
+    group.append(shape("path", { d: edges, fill: "none", stroke: "var(--axis)", "stroke-width": 1,
+      opacity: seen.length > 600 ? 0.45 : 0.9 }));
+    if (chosen) {
+      let path = "";
+      for (let k = chosen; k; k = k.up) path += `${path ? "L" : "M"}${px(k).toFixed(1)} ${py(k).toFixed(1)}`;
+      group.append(shape("path", { d: path, fill: "none", stroke: "var(--ink)", "stroke-width": 2 }));
+    }
+    const r = seen.length > 600 ? 2.5 : seen.length > 150 ? 3.5 : 5;
+    for (const k of ["split", "closed", "open"]) {
+      for (const n of seen) if (kind(n) === k) {
+        group.append(shape("circle", { cx: px(n).toFixed(1), cy: py(n).toFixed(1),
+          r: n === chosen ? r + 2.5 : k === "split" ? r * 0.75 : r, fill: FILL[k],
+          stroke: n === chosen ? "var(--ink)" : "var(--card)", "stroke-width": n === chosen ? 2 : 1 }));
+      }
+    }
+    const near = (event) => {
+      const box = f.svg.getBoundingClientRect();
+      const [x, y] = [event.clientX - box.left, event.clientY - box.top];
+      let best = null, least = 18 ** 2;
+      for (const n of seen) {
+        const d = (px(n) - x) ** 2 + (py(n) - y) ** 2;
+        if (d < least) [best, least] = [n, d];
+      }
+      return best;
+    };
+    let from = null;
+    f.svg.addEventListener("pointerdown", (e) => { from = { x: e.clientX, view: [...view], moved: false }; });
+    f.svg.addEventListener("pointermove", (e) => {
+      if (from && e.buttons) {
+        const by = ((from.x - e.clientX) / (f.right - f.left)) * (from.view[1] - from.view[0]);
+        if (from.moved || Math.abs(from.x - e.clientX) > 4) {
+          from.moved = true;
+          moved = from;
+          hush();
+          set([from.view[0] + by, from.view[1] + by], span);
+        }
+        return;
+      }
+      const n = near(e);
+      if (!n) { hush(); return; }
+      tell(e, n.id ? `Node ${n.id}, ${n.fate}` : "Open node", [["bound", fmt(n.bound, 9)],
+        ["from", n.split ?? "the root"], ["split at", n.at], ["relaxation", n.lp?.[0]]]);
+    });
+    f.svg.addEventListener("click", (e) => {
+      if (moved) { moved = null; return; }
+      chosen = near(e);
+      explain();
+      chart.redraw();
+    });
+    f.svg.addEventListener("pointerleave", hush);
+    zoom = (by) => {
+      const mid = chosen ? at(chosen) : (view[0] + view[1]) / 2, half = ((view[1] - view[0]) / 2) * by;
+      set([mid - half, mid + half], span);
+    };
+    return f.svg;
+  }, height);
+  const set = (to, span) => {
+    const wide = Math.min(Math.max(to[1] - to[0], 4), span[1] - span[0]);
+    const low = Math.min(Math.max(to[0], span[0]), span[1] - wide);
+    view = [low, low + wide];
+    chart.redraw();
+  };
+  // A drag goes on over a picture that is drawn anew.
+  addEventListener("pointerup", () => setTimeout(() => { moved = null; }, 0));
+  explain();
+  const zoomers = [["-", 1.6, "zoom out"], ["+", 1 / 1.6, "zoom in"]].map(([name, by, label]) =>
+    el("button", { type: "button", "aria-label": label, onclick: () => zoom(by) }, name));
+  const all_ = el("button", { type: "button", onclick: () => { view = null; chart.redraw(); } }, "All");
+  const words = { branched: "split", bounded: "closed by the bound", empty: "empty", infeasible: "infeasible" };
+  const fates = Object.entries(t.fates).map(([k, n]) => `${whole(n)} ${words[k] ?? k}`).join(", ");
+  const cutNote = t.n_nodes > t.nodes.length ? ` The first ${whole(t.nodes.length)} are drawn.` : "";
+  return card("Tree", `${count(t.n_nodes, "node")}: ${fates}${t.n_open ? `, ${whole(t.n_open)} open` : ""}.${cutNote}`,
+    el("div", { class: "side" }, el("div", {},
+      legend([["split", FILL.split], ["closed", FILL.closed], ["open", FILL.open],
+        ...(known(t.best) ? [["best value", "var(--orange)", true]] : [])]), chart), about),
+    () => [["node", "parent", "depth", "from", "bound", "fate", "split at", "relaxation"],
+      t.nodes.map((n) => [n.id, n.parent, n.depth, n.split, n.bound, n.fate, n.at, n.lp?.[0]])],
+    { wide: true, tools: [choice(["Bound", "Depth"], mode, (m) => { mode = m; view = null; chart.redraw(); }),
+      el("span", { class: "set" }, ...zoomers, all_)] });
+}
+
+const TOP = 12;
+const others = (n) => (n > TOP ? ` The first ${TOP} of ${n} are drawn.` : "");
+
+function branching(s) {
+  const b = s.branching;
+  if (!b.columns.length) return null;
+  return card("Splits", `Where the search cut its boxes.${others(b.columns.length)}`,
+    bars(b.columns.slice(0, TOP).map((c) => ({ name: c.column, value: c.splits,
+      text: `${whole(c.splits)}, ${share(c.splits / b.splits)}`,
+      pairs: [["splits", whole(c.splits)], ["mean gain of the bound", fmt(c.mean_gain, 4)],
+        ["is", c.term ? "a term" : "a variable"]] }))),
+    () => [["column", "splits", "mean gain of the bound"], b.columns.map((c) => [c.column, c.splits, c.mean_gain])]);
+}
+function terms(s) {
+  const t = s.terms;
+  const worst = t.terms.filter((c) => c.first > 0);
+  if (!worst.length) return null;
+  return card("Loose terms",
+    `Nodes where the relaxation was furthest from this term's function.${others(worst.length)}`,
+    bars(worst.slice(0, TOP).map((c) => ({ name: c.term, value: c.first, text: count(c.first, "node"),
+      pairs: [["among the worst", count(c.among_worst, "node")], ["the worst", count(c.first, "node")],
+        ["mean error", fmt(c.mean, 4)], ["largest error", fmt(c.most, 4)]] }))),
+    () => [["term", "among the worst", "the worst", "mean error", "largest error"],
+      t.terms.map((c) => [c.term, c.among_worst, c.first, c.mean, c.most])]);
+}
+function relaxations(s) {
+  const l = s.lp;
+  if (!l.relaxations) return null;
+  const weak = l.weak ? ` ${count(l.weak, "bound")} much weaker than the value.` : "";
+  return card("Relaxations", `${count(l.relaxations, "relaxation")}, ${fmt(l.mean_iterations, 3)} simplex iterations on average.${weak}`,
+    bars(l.status.map((c) => ({ name: c.status, value: c.relaxations, text: whole(c.relaxations),
+      pairs: [["relaxations", whole(c.relaxations)], ["simplex iterations", whole(c.iterations)]] }))),
+    () => [["result", "relaxations", "iterations"], l.status.map((c) => [c.status, c.relaxations, c.iterations])]);
+}
+function openNodes(s) {
+  const o = s.open;
+  if (!o.n_open) return null;
+  const none = o.without_bound ? ` ${whole(o.without_bound)} have no bound.` : "";
+  const note = `${count(o.n_open, "node")} by bound; the first bar holds the solve back.${none}`;
+  if (!o.bins.length) return card("Open nodes", note, el("p", { class: "soft" }, "None of them has a bound."));
+  return card("Open nodes", note,
+    bars(o.bins.map((b) => ({ name: `${fmt(b.from, 5)} to ${fmt(b.to, 5)}`, value: b.nodes, text: whole(b.nodes),
+      pairs: [["open nodes", whole(b.nodes)], ["best value", fmt(o.best)]] }))),
+    () => [["from", "to", "nodes"], o.bins.map((b) => [b.from, b.to, b.nodes])]);
+}
+function boxes(s) {
+  const b = s.box;
+  if (!b?.variables.length) return null;
+  const rows = b.variables.slice(0, 2 * TOP);
+  const box = el("div", { class: "bars" });
+  for (const v of rows) {
+    const [lo, hi] = v.root, open = !known(lo) || !known(hi);
+    const from = open || hi === lo ? 0 : Math.max(0, (v.box[0] - lo) / (hi - lo));
+    const wide = open || hi === lo ? 1 : Math.min(1, (v.box[1] - v.box[0]) / (hi - lo));
+    const bar = open ? el("span", {}, `no finite range at the root; now ${range(v.box)}`)
+      : el("div", { class: "track" }, el("i", { style: {
+        left: `min(${100 * from}%, calc(100% - 6px))`, width: `${100 * wide}%` } }));
+    const row = el("div", { class: "row" }, el("div", { class: "name" }, short(v.name)), el("div", { class: "bar" }, bar));
+    row.addEventListener("pointermove", (e) => tell(e, v.name, [["here", range(v.box)], ["at the root", range(v.root)],
+      ["width left", open ? null : share(v.share)], ["in nonlinear terms", v.nonlinear ? "yes" : "no"]]));
+    row.addEventListener("pointerleave", hush);
+    box.append(row);
+  }
+  const some = b.variables.length > rows.length || b.n > rows.length ? ` ${rows.length} of ${b.n} variables are drawn.` : "";
+  return card("Box", `Node ${b.node} in the box of the root.${some}`, box,
+    () => [["variable", "low", "high", "root low", "root high"],
+      b.variables.map((v) => [v.name, v.box[0], v.box[1], v.root[0], v.root[1]])]);
+}
+
+// --- the page ---
+
+const file = data.file?.split(/[\\/]/).pop() ?? "A solve";
+document.title = `${file} - discopt`;
+const m = data.model, r = data.result;
+const proved = r && ["optimal", "infeasible", "unbounded"].includes(r.status);
+main.append(
+  el("header", {}, el("h1", {}, file),
+    el("p", { class: "soft" }, `${count(m.variables, "variable")}, ${whole(m.integers)} of them integer, and `
+      + `${count(m.constraints, "constraint")}. ${data.solver}${data.settings.length ? " with " + data.settings.join(" ") : ""}`),
+    el("code", { class: "formula" }, `${m.sense} ${m.objective}`)),
+  el("div", { class: "tiles" }, ...(r ? [
+    ["Status", (proved ? "✓ " : "! ") + r.status.replaceAll("_", " ")], ["Best value", fmt(r.objective, 7)],
+    ["Bound", fmt(r.bound, 7)], ["Gap", share(r.gap)], ["Nodes", whole(r.nodes)], ["Time", seconds(r.seconds)],
+  ] : [["Status", "! not over"], ["Time", seconds(data.time.seconds)]]).map(([k, v]) =>
+    el("div", { class: "tile" }, el("span", { class: "soft" }, k), el("b", {}, v)))));
+
+if (data.steered.length) {
+  main.append(el("section", { class: "card", style: { "margin-bottom": "14px" } },
+    el("div", { class: "head" }, el("h2", {}, "! Steered"),
+      el("p", {}, "Someone changed this search: it does not show what a plain solve does.")),
+    table(["node", "command", "what came of it"], data.steered.map((s) => [s.node, s.command, s.outcome]))));
+}
+if (data.findings.length) {
+  const SIGN = { error: ["✕", "var(--critical)"], warning: ["!", "#b87a00"], info: ["i", "#6b6b6b"] };
+  main.append(el("section", { class: "card", style: { "margin-bottom": "14px" } },
+    el("div", { class: "head" }, el("h2", {}, "What holds the solve back")),
+    ...data.findings.map((f) => el("div", { class: "finding" },
+      el("div", { class: "sign", style: { background: SIGN[f.severity][1] } }, SIGN[f.severity][0]),
+      el("div", {}, el("p", {}, el("b", {}, f.severity + ": "), f.message),
+        el("p", { class: "more" }, el("code", {}, f.code),
+          f.next.length ? ", in the debugger: " : "", el("code", {}, f.next.join(", "))))))));
+}
+
+const grid = el("div", { class: "grid" });
+const show = (s) => {
+  hush();
+  const time = data.time.parts.length && card("Time", `${seconds(data.time.seconds)} in all, by the parts of the solve.`,
+    bars(data.time.parts.map((p) => ({ name: p.part, value: p.seconds,
+      text: `${seconds(p.seconds)}, ${share(p.seconds / (data.time.seconds || 1))}`,
+      pairs: [["time", seconds(p.seconds)], ["calls", whole(p.calls)]] }))),
+    () => [["part", "seconds", "calls"], data.time.parts.map((p) => [p.part, p.seconds, p.calls])]);
+  const cards = s ? [progress(s), tree(s), branching(s), terms(s), relaxations(s), openNodes(s), boxes(s)] : [];
+  const rows = m.rows.length && el("section", { class: "card wide" }, el("details", {},
+    el("summary", {}, el("b", {}, "Constraints ")),
+    table(["name", "constraint"], m.rows.map((c) => [c.name, c.text]))));
+  const all = [...cards, time, rows].filter(Boolean);
+  grid.replaceChildren(...all);
+  // A last card without a neighbour takes the whole row.
+  const narrow = all.filter((c) => !c.classList.contains("wide"));
+  if (narrow.length % 2) narrow[narrow.length - 1].classList.add("wide");
+};
+const main_ = data.searches.find((s) => s.id === data.main) ?? data.searches[0];
+if (data.searches.length > 1) {
+  const name = (s) => `Search ${s.id}: ${s.method}${s.path.length ? `, ${s.path.join(", ")}` : ""}, `
+    + `${count(s.tree.n_nodes, "node")}, ${s.ended ?? "not over"}`;
+  const pick = el("select", { "aria-label": "search",
+    onchange: () => show(data.searches[pick.selectedIndex]) }, ...data.searches.map((s) => el("option", {}, name(s))));
+  pick.selectedIndex = data.searches.indexOf(main_);
+  main.append(el("p", { style: { margin: "0 0 12px" } }, pick));
+}
+main.append(grid);
+show(main_);
+</script>
+</body>
+</html>

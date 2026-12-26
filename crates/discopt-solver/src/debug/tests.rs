@@ -1,0 +1,528 @@
+//! Sessions from end to end, over [`Talk`] in memory: what a program is told, that looking
+//! changes nothing, and that steering keeps the proof (#2933).
+
+use super::{solve, Debug, Talk, READ_ONLY, STEERING};
+use crate::{Model, ModelFile, Outcome, SolveStatus};
+use serde_json::{json, Value};
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+/// A program that sends `says` and keeps what it hears. It leaves when it has said all.
+struct Program {
+    says: VecDeque<String>,
+    heard: Rc<RefCell<Vec<Value>>>,
+}
+
+impl Talk for Program {
+    fn next(&mut self) -> Option<String> {
+        self.says.pop_front()
+    }
+
+    fn say(&mut self, line: &str) -> bool {
+        let event = serde_json::from_str(line).expect("one JSON object per line");
+        self.heard.borrow_mut().push(event);
+        true
+    }
+}
+
+fn load(name: &str) -> Model {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../python/tests/data");
+    let path = format!("{dir}/minlplib_nl/{name}.nl");
+    ModelFile::read(path).unwrap().model
+}
+
+/// A knapsack problem with five limits, which needs a tree.
+fn packing() -> Model {
+    let mut seed = 2933u64;
+    let mut int = |lo: u64, hi: u64| {
+        seed = (seed.wrapping_mul(6364136223846793005)).wrapping_add(1442695040888963407);
+        (lo + (seed >> 33) % (hi - lo + 1)) as f64
+    };
+    let mut m = Model::new();
+    let x: Vec<_> = (0..30)
+        .map(|_| m.add_var(crate::VarType::Binary, 0.0, 1.0).unwrap())
+        .collect();
+    let mut sum = |lo, hi| {
+        let zero = crate::Expr::from(0.0);
+        x.iter().fold(zero, |sum, &x| sum + int(lo, hi) * x)
+    };
+    let value = sum(20, 60);
+    for _ in 0..5 {
+        m.add_constraint(f64::NEG_INFINITY, sum(5, 50), 300.0)
+            .unwrap();
+    }
+    m.set_objective(crate::ObjectiveSense::Maximize, value)
+        .unwrap();
+    m
+}
+
+/// Solve with a program that says `says`, one command per word or `{..}` line.
+fn talk(
+    model: &mut Model,
+    says: &[&str],
+    how: impl FnOnce(Debug) -> Debug,
+) -> (Outcome, Vec<Value>) {
+    let heard: Rc<RefCell<Vec<Value>>> = Rc::default();
+    let program = Program {
+        says: says.iter().map(ToString::to_string).collect(),
+        heard: heard.clone(),
+    };
+    let out = solve(model, None, &[], how(Debug::over(program))).unwrap();
+    let heard = heard.take();
+    (out, heard)
+}
+
+fn plain(d: Debug) -> Debug {
+    d
+}
+
+/// The answer to `command`, the last one if there are more.
+fn answer<'a>(heard: &'a [Value], command: &str) -> &'a Value {
+    let all = heard.iter().rev();
+    all.filter(|e| e["event"] == "result")
+        .find(|e| e["command"] == command)
+        .unwrap_or_else(|| panic!("{command} was not answered: {heard:#?}"))
+}
+
+fn text(answer: &Value) -> String {
+    let lines = answer["output"].as_array().unwrap().iter();
+    lines
+        .map(|l| l.as_str().unwrap())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn file(name: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("discopt-debug-{}-{name}", std::process::id()))
+}
+
+/// All commands that only look.
+const LOOKS: [&str; 41] = [
+    "help",
+    "help break",
+    "info",
+    "print model",
+    "print rows",
+    "print equation c0",
+    "print objective",
+    "print var x1",
+    "print bound",
+    "print gap",
+    "print incumbent",
+    "print point",
+    "print open",
+    "print nodes",
+    "print node",
+    "print node 2",
+    "print path 2",
+    "print box",
+    "print created",
+    "print relax",
+    "print terms",
+    "print stats",
+    "print searches",
+    "print time",
+    "diff 1 2",
+    "diagnose",
+    "viz tree",
+    "viz progress",
+    "viz terms",
+    "viz box",
+    "viz branching",
+    "viz open",
+    "viz lp",
+    "viz time",
+    "ask --prompt-only",
+    "watch gap",
+    "break",
+    "stop-at",
+    "artifacts",
+    "progress 0",
+    "complete print va",
+];
+
+/// A session that looks at everything all the way gives the tree and the answer of a plain
+/// solve, bit for bit, for each of the three searches.
+#[test]
+fn looking_changes_nothing() {
+    let (mut answers, mut pauses, mut methods) = (0, 0, HashMap::new());
+    for (name, nodes) in [
+        ("nvs05", 60),
+        ("ex8_5_3", 40),
+        ("nvs13", 40),
+        ("ex14_1_7", 30),
+        ("alan", 100),
+        ("st_testgr3", 60),
+        ("packing", 60), // linear
+    ] {
+        let fresh = || {
+            let mut m = match name {
+                "packing" => packing(),
+                name => load(name),
+            };
+            m.set_option("max_nodes", nodes).unwrap();
+            m
+        };
+        let without = fresh().solve().unwrap();
+        let mut says = vec!["artifacts inline"];
+        for _ in 0..8 {
+            says.extend(LOOKS);
+            says.push("stepi 7");
+        }
+        let (with, heard) = talk(&mut fresh(), &says, plain);
+        let key = |o: &Outcome| {
+            let bits = |v: Option<f64>| v.map(f64::to_bits);
+            (o.status, o.nodes, bits(o.objective), bits(o.bound))
+        };
+        assert_eq!(key(&without), key(&with), "{name}");
+        assert!(with.steered.is_empty());
+        pauses += heard.iter().filter(|e| e["event"] == "pause").count();
+        for e in &heard {
+            if let Some(method) = e["search"]["method"].as_str() {
+                *methods.entry(method.to_string()).or_insert(0) += 1;
+            }
+            // What is not there at a pause is said in words.
+            if e["event"] == "result" {
+                answers += 1;
+                assert!(e["ok"] == true || !text(e).is_empty(), "{e}");
+                assert!(!text(e).contains("unknown"), "{e}");
+            }
+        }
+        assert_eq!(heard[0]["event"], "hello");
+        let ends = heard.iter().filter(|e| e["event"] == "terminated").count();
+        assert_eq!(ends, 1, "{name}");
+    }
+    assert!(answers > 1000 && pauses > 30, "{answers} {pauses}");
+    for method in ["spatial", "convex", "linear"] {
+        assert!(methods.get(method).is_some_and(|&n| n > 4), "{methods:?}");
+    }
+}
+
+/// The case that the issue names: what leaves `ex8_5_3` without a bound.
+#[test]
+fn a_solve_without_a_bound_is_explained() {
+    let mut m = load("ex8_5_3");
+    m.set_option("max_nodes", 60).unwrap();
+    let (out, heard) = talk(&mut m, &["continue", "diagnose"], plain);
+    assert_eq!((out.status, out.bound), (SolveStatus::NodeLimit, None));
+    let found = &answer(&heard, "diagnose")["data"]["findings"];
+    let first = &found[0];
+    assert_eq!(first["code"], "no_bound", "{found}");
+    assert_eq!(first["severity"], "error");
+    let message = first["message"].as_str().unwrap();
+    // `x log x` has a lower end, and is not blamed.
+    assert!(
+        message.contains("-log(x2 - x4)") && message.contains("inf]"),
+        "{message}"
+    );
+    assert!(!message.contains("log(x0)"), "{message}");
+    let codes: Vec<&str> = (found.as_array().unwrap().iter())
+        .map(|f| f["code"].as_str().unwrap())
+        .collect();
+    assert!(
+        codes.contains(&"open_variable") && codes.contains(&"lp_uncertified"),
+        "{codes:?}"
+    );
+    for f in found.as_array().unwrap() {
+        for next in f["next"].as_array().unwrap() {
+            let mut m = load("ex8_5_3");
+            m.set_option("max_nodes", 5).unwrap();
+            let next = next.as_str().unwrap();
+            let (_, heard) = talk(&mut m, &["continue", next], plain);
+            assert_eq!(answer(&heard, next)["ok"], true, "{next}");
+        }
+    }
+}
+
+/// What a trace says is what the session knew.
+#[test]
+fn a_trace_holds_the_whole_solve() {
+    let path = file("trace.jsonl");
+    let mut m = load("nvs05");
+    m.set_option("max_nodes", 80).unwrap();
+    let looks = [
+        "artifacts inline",
+        "continue",
+        "viz tree",
+        "viz terms",
+        "diagnose",
+        "print point",
+    ];
+    let (out, heard) = talk(&mut m, &looks, |d| d.trace(&path));
+    assert_eq!(out.nodes, 80);
+
+    let again: Rc<RefCell<Vec<Value>>> = Rc::default();
+    let program = Program {
+        says: (looks.iter().filter(|l| **l != "continue"))
+            .map(ToString::to_string)
+            .chain(["restart".into()])
+            .collect(),
+        heard: again.clone(),
+    };
+    super::replay(&path, Debug::over(program)).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let again = again.take();
+    for look in &looks[2..] {
+        assert_eq!(answer(&heard, look), answer(&again, look), "{look}");
+    }
+    assert_eq!(answer(&again, "restart")["ok"], false);
+    assert!(super::replay(&path, Debug::quiet()).is_err());
+}
+
+#[test]
+fn a_name_cannot_leave_the_data_of_the_page() {
+    let path = file("page.html");
+    let mut m = Model::new();
+    let x = m.add_var(crate::VarType::Integer, 0.0, 9.0).unwrap();
+    m.set_var_name(x, "</script><b>").unwrap();
+    m.set_objective(
+        crate::ObjectiveSense::Minimize,
+        (x * x - 5.0) * (x * x - 5.0),
+    )
+    .unwrap();
+    solve(&mut m, Some("a<b.nl"), &[], Debug::quiet().page(&path)).unwrap();
+    let page = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let (_, rest) = page.split_once("id=\"data\">").unwrap();
+    let (data, _) = rest.split_once("</script>").unwrap();
+    let data: Value = serde_json::from_str(data).unwrap();
+    assert_eq!(data["format"], "discopt-debug/1");
+    assert_eq!(data["file"], "a<b.nl");
+    assert_eq!(data["result"]["status"], "optimal");
+    assert!(data["model"]["objective"]
+        .as_str()
+        .unwrap()
+        .contains("</script>"));
+}
+
+/// Without a person's word, nothing changes the search.
+#[test]
+fn a_session_only_looks_unless_someone_lets_it_steer() {
+    let mut m = load("nvs05");
+    m.set_option("max_nodes", 20).unwrap();
+    let says = ["step", "hint x1", "inject x0=1", "inject"];
+    let (out, heard) = talk(&mut m, &says, plain);
+    assert!(out.steered.is_empty());
+    assert_eq!(heard[0]["steering"]["allowed"], false);
+    for command in &says[1..] {
+        let a = answer(&heard, command);
+        assert_eq!(
+            (a["ok"].clone(), text(a)),
+            (json!(false), READ_ONLY.to_string())
+        );
+    }
+}
+
+/// `inject` and `hint` change the tree and not what is proved.
+#[test]
+fn a_steered_search_still_proves_its_answer() {
+    let optimum = 5.47093411;
+    let mut m = load("nvs05");
+    let says = [
+        "print var x0",
+        "step 3",
+        "hint x1",
+        "stop-at after_process",
+        "continue",
+        "print created",
+        "stop-at clear",
+        "hint x3",
+        "inject x2=5 x3=1",
+        "inject x2=5",
+        "inject x2=5 x3=1 x9=2",
+        "continue",
+    ];
+    let (out, heard) = talk(&mut m, &says, Debug::steer);
+    assert_eq!(heard[0]["steering"]["allowed"], true);
+    assert_eq!(heard[0]["steering"]["warning"], STEERING);
+    // The first one says what may come of it, the next ones do not say it again.
+    assert!(text(answer(&heard, "hint x1")).contains(STEERING));
+    assert!(!text(answer(&heard, "hint x3")).contains(STEERING));
+    let created = text(answer(&heard, "print created"));
+    assert!(
+        created.contains("x1 <= ") && created.contains("x1 >= "),
+        "{created}"
+    );
+    assert_eq!(answer(&heard, "inject x2=5 x3=1")["ok"], true);
+    let missing = text(answer(&heard, "inject x2=5"));
+    assert!(missing.contains("x3 has none"), "{missing}");
+    assert!(text(answer(&heard, "inject x2=5 x3=1 x9=2")).contains("no variable \"x9\""));
+
+    assert_eq!(out.steered[..2], ["hint x1", "hint x3"]);
+    assert_eq!(out.status, SolveStatus::Optimal);
+    let (v, b) = (out.objective.unwrap(), out.bound.unwrap());
+    assert!(
+        (v - optimum).abs() <= 1e-4 * optimum && b <= optimum + 1e-6,
+        "{b} {v}"
+    );
+}
+
+/// A point from a person goes into the search and into the answer.
+#[test]
+fn an_injected_point_counts() {
+    // Many points, none of which the search has at its first node.
+    let mut m = load("nvs05");
+    m.set_option("max_nodes", 3).unwrap();
+    let plain_out = m.solve().unwrap();
+    let best = plain_out.objective.unwrap();
+    // A worse point changes nothing.
+    let mut m = load("nvs05");
+    m.set_option("max_nodes", 3).unwrap();
+    let (out, heard) = talk(&mut m, &["inject x2=6 x3=1"], Debug::steer);
+    let a = answer(&heard, "inject x2=6 x3=1");
+    assert_eq!(a["data"]["accepted"], false, "{a}");
+    assert_eq!(out.objective, Some(best));
+
+    // `restart` begins with a better one, and `max 5 - (x - 3)^2` is met at once.
+    let mut m = Model::new();
+    let x = m.add_var(crate::VarType::Integer, 0.0, 900.0).unwrap();
+    let y = m.add_var(crate::VarType::Continuous, 0.0, 9.0).unwrap();
+    m.set_var_name(x, "x").unwrap();
+    m.set_var_name(y, "y").unwrap();
+    m.add_constraint(2.0, x * y, 2.0).unwrap();
+    let hills = (3.0 * x).sin() * 5.0 - (y - 0.5) * (y - 0.5);
+    m.set_objective(crate::ObjectiveSense::Maximize, hills)
+        .unwrap();
+    let plain_out = m.solve().unwrap();
+    let says = [
+        "inject x=4 y=1",
+        "inject x=4",
+        "inject x=1000",
+        "restart",
+        "continue",
+    ];
+    let (out, heard) = talk(&mut m, &says, Debug::steer);
+    let refused = text(answer(&heard, "inject x=4 y=1"));
+    // The point is 4, 1/2: the one given has to move.
+    assert!(
+        refused.contains("some of the given values moved"),
+        "{refused}"
+    );
+    assert_eq!(answer(&heard, "inject x=1000")["ok"], false);
+    assert_eq!(out.status, SolveStatus::Optimal);
+    let (a, b) = (out.objective.unwrap(), plain_out.objective.unwrap());
+    assert!((a - b).abs() <= 1e-4 * b.abs().max(1.0), "{a} {b}");
+    assert!(out.bound.unwrap() >= b - 1e-6);
+}
+
+/// `goto` comes to the same node in another run.
+#[test]
+fn a_node_is_found_again_by_solving_again() {
+    let mut m = load("nvs05");
+    m.set_option("max_nodes", 60).unwrap();
+    let says = [
+        "continue",
+        "goto 17",
+        "print node",
+        "resolve max_nodes=25",
+        "continue",
+    ];
+    let (out, heard) = talk(&mut m, &says, plain);
+    let pauses: Vec<&Value> = heard.iter().filter(|e| e["event"] == "pause").collect();
+    let there = pauses.iter().find(|p| p["node"]["id"] == 17);
+    let there = there.unwrap_or_else(|| panic!("{pauses:#?}"));
+    let said = there["text"].to_string();
+    assert!(
+        said.contains("the same node as in the run before"),
+        "{said}"
+    );
+    let ends = heard.iter().filter(|e| e["event"] == "terminated").count();
+    assert_eq!((ends, out.nodes), (2, 25));
+}
+
+#[test]
+fn it_pauses_only_when_it_is_told_to() {
+    // At an end without a proof, and not at one with.
+    for (name, most, paused) in [("nvs05", 5, true), ("nvs01", 1000, false)] {
+        let mut m = load(name);
+        m.set_option("max_nodes", most).unwrap();
+        let (_, heard) = talk(&mut m, &["info"], Debug::on_error);
+        let answered = heard.iter().any(|e| e["event"] == "result");
+        assert_eq!(answered, paused, "{name}: {heard:#?}");
+        assert!(!heard.iter().any(|e| e["event"] == "pause"));
+        assert!(heard.iter().any(|e| e["event"] == "terminated"));
+    }
+    // When the flag is raised, which is then down again.
+    let flag = Arc::new(AtomicBool::new(true));
+    let mut m = load("nvs05");
+    m.set_option("max_nodes", 9).unwrap();
+    let own = flag.clone();
+    let (out, heard) = talk(&mut m, &["info"], |d| d.on_interrupt().interrupt(own));
+    let pauses: Vec<_> = heard.iter().filter(|e| e["event"] == "pause").collect();
+    assert_eq!(pauses.len(), 1);
+    assert_eq!(
+        (pauses[0]["reason"].as_str(), out.nodes),
+        (Some("interrupt"), 9)
+    );
+    assert!(!flag.load(Ordering::Relaxed));
+    // Never, if it is not.
+    let mut m = load("nvs05");
+    m.set_option("max_nodes", 9).unwrap();
+    let (_, heard) = talk(&mut m, &["info"], Debug::on_interrupt);
+    assert!(!heard.iter().any(|e| e["event"] == "result"), "{heard:#?}");
+}
+
+/// Someone who thinks at a pause takes nothing from the time limit.
+#[test]
+fn a_pause_takes_no_time_of_the_solve() {
+    struct Slow(usize);
+    impl Talk for Slow {
+        fn next(&mut self) -> Option<String> {
+            self.0 = self.0.checked_sub(1)?;
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            Some("step".into())
+        }
+        fn say(&mut self, _: &str) -> bool {
+            true
+        }
+    }
+    let mut m = load("nvs05");
+    m.set_option("max_nodes", 6).unwrap();
+    let alone = m.solve().unwrap().time;
+    let begun = std::time::Instant::now();
+    let out = solve(&mut m, None, &[], Debug::over(Slow(5))).unwrap();
+    let wall = begun.elapsed();
+    assert_eq!(out.nodes, 6);
+    assert!(wall.as_millis() >= 2000, "{wall:?}");
+    let own = (out.time.as_secs_f64(), wall.as_secs_f64() - 2.0);
+    assert!(own.0 <= own.1 + 0.2, "{own:?}, alone {alone:?}");
+}
+
+#[test]
+fn breakpoints_stop_where_they_say() {
+    let mut m = load("nvs05");
+    m.set_option("max_nodes", 200).unwrap();
+    let says = [
+        "break 5",
+        "tbreak 9",
+        "break if gap<=0.3 and depth>=3",
+        "break var x5",
+        "break",
+        "continue",
+        "continue",
+        "break del 5",
+        "continue",
+        "break clear cond",
+        "print created",
+        "break clear",
+        "run 40",
+        "continue",
+    ];
+    let (_, heard) = talk(&mut m, &says, plain);
+    let pauses: Vec<&Value> = heard.iter().filter(|e| e["event"] == "pause").collect();
+    let reasons: Vec<String> = (pauses.iter())
+        .map(|p| format!("{} {}", p["iter"], p["reason"].as_str().unwrap()))
+        .collect();
+    assert!(reasons.iter().any(|r| r.starts_with("5 ")), "{reasons:?}");
+    assert!(reasons.iter().any(|r| r.starts_with("40 ")), "{reasons:?}");
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r.contains("condition: ") || r.contains("split of x5")),
+        "{reasons:?}"
+    );
+}

@@ -1894,6 +1894,16 @@ fn solve_tree(
                 fl.since = Instant::now();
             }
         }
+        // A point that a debugger offers, which the caller's hook checks on the model
+        // before it says anything else (#2933).
+        if tap.as_ref().is_some_and(Tap::is_offered) {
+            if let Some((v, xp)) = hook.as_mut().and_then(|h| h(&[], incumbent)) {
+                if v.is_finite() && incumbent.is_none_or(|inc| v < inc - 1e-12) {
+                    incumbent = Some(v);
+                    incumbent_x = xp;
+                }
+            }
+        }
         // Fathom by the parent bound if the incumbent already dominates it. The
         // region's valid lower bound is `parent_bound`.
         if let Some(inc) = incumbent {
@@ -3101,8 +3111,20 @@ fn solve_tree(
         }
         // #1913: only a genuinely fractional pick feeds the pseudocosts; a #1938
         // near-integral column moves ~1e-6, which would inflate its per-unit gain.
-        let int_frac = frac_int.map(|j| x[j] - x[j].floor());
-        let pick = if let Some(j) = frac_int.or(near_int) {
+        let mut int_frac = frac_int.map(|j| x[j] - x[j].floor());
+        // Where a debugger wants the split, if the column has room for one (#2933).
+        let wish = tap.as_ref().and_then(Tap::wish).filter(|&c| {
+            let least = if spec.integrality[c] {
+                1.0
+            } else {
+                config.min_box_width
+            };
+            width(c) >= least && width(c) > 0.0
+        });
+        let pick = if let Some(c) = wish {
+            int_frac = None;
+            Some((c, spatial_split_point(x[c], lo[c], hi[c], config)))
+        } else if let Some(j) = frac_int.or(near_int) {
             Some((j, x[j].floor() + 0.5)) // integer branch: <= floor, >= ceil
         } else if let Some(col) = branch_col.filter(|&c| width(c) > config.min_box_width) {
             // #1970: score the candidates instead of taking the worst term's

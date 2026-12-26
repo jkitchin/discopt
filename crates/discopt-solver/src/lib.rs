@@ -71,13 +71,16 @@ mod valid;
 #[cfg(doctest)]
 pub struct Readme;
 
+pub mod cli;
+pub mod debug;
+
 pub use arrays::Array;
 pub use case_search::ChoiceOptions;
 pub use direct::DirectOptions;
 pub use discopt_core::bnb::outer_approx::{OaCuts, OaOptions, OaStart, OaStep};
 pub use discopt_core::bnb::spatial_build::{BuildRefusal, RefusalKind};
 pub use discopt_core::bnb::spatial_solve::{
-    FirstPoint, Log, PointFinder, Solution, SolveMethod, SolveOptions, SolveStatus,
+    FirstPoint, Log, PointFinder, Solution, SolveMethod, SolveOptions, SolveStatus, Standing,
 };
 pub use discopt_core::expr::{ObjectiveSense, VarType};
 pub use discopt_core::operator::{check as check_operator, Operator};
@@ -127,6 +130,10 @@ use discopt_core::expr::{ConstraintSense, ExprNode, ModelRepr, VarInfo};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Parts of a solve that a debugger knows by name.
+pub(crate) const A_POINT: &str = "a point of the linear rows";
+pub(crate) const FIRST_POINT: &str = "a first point";
+pub(crate) const IN_LOGS: &str = "in the logarithms of the variables";
 /// Most time for each of two forms of a model before the choice between them.
 const RACE_MAX: Duration = Duration::from_secs(5);
 /// Most time for a point to fall back on ([`some_point`]), with a twentieth of the whole.
@@ -587,7 +594,7 @@ fn some_point(model: &ModelRepr, opts: &SolveOptions) -> Option<CheckedPoint> {
         interrupt: opts.interrupt.clone(),
         ..SolveOptions::default()
     };
-    let _part = within("a point of the linear rows");
+    let _part = within(A_POINT);
     let mut x = linear::solve_linear(&rows, &own)?.ok()?.x?;
     rewrite::carry(model, &carriers, &mut x);
     PointCheck::new(model).ok()?.check(&x).ok()
@@ -1070,7 +1077,7 @@ fn as_convex(
     }
     let mut rest = remaining(opts, started);
     rest.time_limit = Some((rest.time_limit).map_or(FIRST_MAX, |t| FIRST_MAX.min(t / 4)));
-    let part = within("a first point");
+    let part = within(FIRST_POINT);
     let first = first_point(model, &rest, local).ok();
     drop(part);
     let mut rest = remaining(opts, started);

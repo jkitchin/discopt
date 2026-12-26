@@ -338,6 +338,12 @@ struct Frame {
     /// The best value a point was told of with.
     told_best: f64,
     now: Progress,
+    /// Whether the search looks at what follows.
+    steered: bool,
+    /// A point of the model that a debugger offers.
+    offer: Option<Vec<f64>>,
+    /// The column of the model that a debugger wants the node in hand split at.
+    wish: Option<Column>,
 }
 
 thread_local! {
@@ -448,6 +454,9 @@ pub fn search(method: &'static str, model: &ModelRepr, checks: bool) -> Scope {
                 bound: f64::NEG_INFINITY,
                 best: None,
             },
+            steered: false,
+            offer: None,
+            wish: None,
         })
     });
     let search = Search {
@@ -545,7 +554,9 @@ impl Scope {
         if let Some(open) = late {
             tell(At::IncumbentFound, open, None);
         }
-        tell(At::Terminated, 0, Some(ended));
+        let left = FRAMES.with_borrow(|f| f.last().map_or(0, |f| f.now.open));
+        let done = ["optimal", "infeasible"].contains(&ended);
+        tell(At::Terminated, if done { 0 } else { left }, Some(ended));
     }
 }
 
@@ -562,6 +573,51 @@ impl Drop for Scope {
             FRAMES.with_borrow_mut(|f| f.pop());
         }
     }
+}
+
+// A debugger may change a search in two ways, and what is proved holds with both: the search
+// checks an offered point on its model as any other, and the two sides of a split cover the
+// node wherever it is split.
+
+/// Offer the search in hand the point `x` of its model, which it looks at before its next
+/// node. `false` where it takes none while it runs.
+pub fn offer(x: Vec<f64>) -> bool {
+    steer(|f| f.offer = Some(x))
+}
+
+/// Have the search in hand split the node in hand at `col`, if that node is split at all and
+/// `col` is wide enough. `false` where it takes no wish.
+pub fn split_at(col: Column) -> bool {
+    steer(|f| f.wish = Some(col))
+}
+
+/// Whether the search in hand takes a point or a wish.
+pub fn is_steered() -> bool {
+    steer(|_| {})
+}
+
+fn steer(f: impl FnOnce(&mut Frame)) -> bool {
+    FRAMES.with_borrow_mut(|frames| match frames.last_mut() {
+        Some(frame) if frame.steered => {
+            f(frame);
+            true
+        }
+        _ => false,
+    })
+}
+
+/// The search in hand looks at what a debugger offers from now on.
+pub(crate) fn takes_steering() {
+    FRAMES.with_borrow_mut(|f| {
+        if let Some(f) = f.last_mut() {
+            f.steered = true;
+        }
+    });
+}
+
+/// The point that a debugger offered, once.
+pub(crate) fn offered() -> Option<Vec<f64>> {
+    FRAMES.with_borrow_mut(|f| f.last_mut()?.offer.take())
 }
 
 /// Ends what [`tree`] or [`Tap::open`] began.
@@ -817,6 +873,24 @@ impl Tap {
         self.tell(at, now, node, None, look, false);
     }
 
+    /// Whether a point is offered.
+    pub(crate) fn is_offered(&self) -> bool {
+        FRAMES.with_borrow(|f| f.last().is_some_and(|f| f.offer.is_some()))
+    }
+
+    /// The engine's column that the node in hand is to be split at, once.
+    pub(crate) fn wish(&self) -> Option<usize> {
+        FRAMES.with_borrow_mut(|f| {
+            let f = f.last_mut()?;
+            let j = match f.wish.take()? {
+                Column::Var(j) => j,
+                Column::Own(k) => f.n_vars + k,
+                Column::Unknown => return None,
+            };
+            f.to.get(j).map(|c| c.col).filter(|&c| c != NONE)
+        })
+    }
+
     /// A better point of the engine's own columns.
     pub(crate) fn found(&self, now: Progress, x: Option<&[f64]>) {
         self.tell(At::IncumbentFound, now, None, x, &Nothing, false);
@@ -879,6 +953,10 @@ impl Tap {
         }
         let step = FRAMES.with_borrow_mut(|frames| {
             let f = frames.last_mut()?;
+            if at == At::IterStart {
+                // It was for the node before.
+                f.wish = None;
+            }
             // Another thread may have had a better one.
             if at == At::IncumbentFound {
                 if f.checks || now.best.is_none_or(|v| v >= f.told_best) {

@@ -265,6 +265,62 @@ fn one_who_listens_hears_of_every_node_and_changes_nothing() {
     );
 }
 
+/// Offers a point, and wishes for a split at each of the first nodes.
+struct Steers {
+    point: Vec<f64>,
+    at: Column,
+    taken: Rc<RefCell<Vec<Column>>>,
+}
+
+impl Listener for Steers {
+    fn step(&mut self, step: &Step<'_>) {
+        if step.at == At::IterStart && step.nodes == 1 {
+            assert!(debug::offer(self.point.clone()));
+        }
+        // For ever, it would not come to a proof.
+        if step.at == At::BeforeImport && step.nodes < 30 {
+            assert!(debug::split_at(self.at));
+        }
+        if let Some(debug::Fate::Branched(col, _)) = step.node.and_then(|n| n.fate) {
+            self.taken.borrow_mut().push(col);
+        }
+    }
+}
+
+/// What a listener asks for is done, where it is sound: a point that breaks a constraint is
+/// not taken, and a column of one value is not split.
+#[test]
+fn a_listener_may_offer_points_and_wish_for_splits() {
+    let model = load("nvs05");
+    let opts = SolveOptions {
+        max_nodes: 2000,
+        ..SolveOptions::default()
+    };
+    let plain = solve(&model, &opts).unwrap();
+    let best = plain.x.clone().unwrap();
+    let broken: Vec<f64> = best.iter().map(|v| 0.9 * v).collect();
+    for (point, at) in [(best, Column::Var(1)), (broken, Column::Var(0))] {
+        let taken: Rc<RefCell<Vec<_>>> = Rc::default();
+        let steers = Steers {
+            point,
+            at,
+            taken: taken.clone(),
+        };
+        let listening = debug::listen(Box::new(steers));
+        let s = solve(&model, &opts).unwrap();
+        drop(listening);
+        let taken = taken.take();
+        let there = taken.iter().take(15).filter(|&&t| t == at).count();
+        assert!(there > 10, "{there} {taken:?}");
+        let (a, b) = (s.objective.unwrap(), plain.objective.unwrap());
+        assert_eq!(s.status, plain.status);
+        assert!((a - b).abs() <= 1e-4 * b.abs(), "{a} {b}");
+        assert!(s.bound.unwrap() <= b + 1e-6);
+    }
+    // Nobody listens: nothing is taken.
+    assert!(!debug::offer(vec![0.0]) && !debug::split_at(Column::Var(0)) && !debug::is_steered());
+}
+
 /// A model whose presolve takes out, turns round and scales columns, and that needs a tree.
 fn lots(seed: &mut u64) -> ModelRepr {
     let mut int = |lo: i64, hi: i64| {

@@ -1782,6 +1782,10 @@ impl Model {
         self.options.log = log;
     }
 
+    pub(crate) fn relaxation(&self) -> First {
+        self.relaxation
+    }
+
     // --- solving ---
 
     /// Solve the model to global optimality.
@@ -1887,6 +1891,7 @@ impl Model {
             edits: self.edits,
             values,
             full,
+            steered: Vec::new(),
         }
     }
 
@@ -2269,6 +2274,9 @@ pub struct Outcome {
     pub solutions: usize,
     /// Wall-clock time of the call.
     pub time: Duration,
+    /// Commands with which someone changed the search in the [`debug`](crate::debug)ger. A
+    /// solve that has some does not show what a plain one does.
+    pub steered: Vec<String>,
     pub(crate) model: u64,
     /// By variable slot; `None` where the variable was deleted before the solve.
     pub(crate) values: Option<Vec<Option<f64>>>,

@@ -438,7 +438,7 @@ pub(crate) fn solve(
     if logarithm {
         (rest.rel_gap, rest.abs_gap) = (0.0, (0.5 * opts.rel_gap).clamp(1e-9, 1.0));
     }
-    let part = discopt_core::debug::within("in the logarithms of the variables");
+    let part = discopt_core::debug::within(crate::IN_LOGS);
     let mut found = match signed {
         true => solve_spatial_with(&form, &rest, Some(&mut own)).ok()?,
         false => match solve_convex(&form, &rest, Some(&mut own)).ok()? {

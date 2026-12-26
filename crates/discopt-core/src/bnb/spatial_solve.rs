@@ -205,19 +205,46 @@ pub trait LocalSolver {
     }
 }
 
+type Teller = dyn Fn(&Standing) + Send + Sync;
+
 /// Receives the log, one line per call, without a line end.
 #[derive(Clone)]
-pub struct Log(Arc<dyn Fn(&str) + Send + Sync>);
+pub struct Log {
+    lines: Arc<dyn Fn(&str) + Send + Sync>,
+    standing: Option<Arc<Teller>>,
+}
+
+/// Where a search stands, in the model's own objective.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Standing {
+    /// Nodes taken up.
+    pub nodes: usize,
+    /// Nodes that wait.
+    pub open: usize,
+    /// No point is better than this. Infinite where nothing is proved.
+    pub bound: f64,
+    /// The best value so far.
+    pub best: Option<f64>,
+}
 
 impl Log {
     /// Send every line to `f`.
     pub fn new(f: impl Fn(&str) + Send + Sync + 'static) -> Self {
-        Log(Arc::new(f))
+        Log {
+            lines: Arc::new(f),
+            standing: None,
+        }
+    }
+
+    /// Send where a search stands to `f`, at every node, instead of a line now and then.
+    pub fn with_standing(mut self, f: impl Fn(&Standing) + Send + Sync + 'static) -> Self {
+        self.standing = Some(Arc::new(f));
+        self
     }
 
     /// Write one line.
     pub fn line(&self, text: &str) {
-        (self.0)(text)
+        (self.lines)(text)
     }
 }
 
@@ -288,7 +315,14 @@ impl Monitor {
     /// Report where the search stands; `true` when the caller asked it to stop.
     pub fn step(&mut self, nodes: usize, open: usize, bound: f64, best: Option<f64>) -> bool {
         if let Some(log) = &self.log {
-            if best != self.best || nodes >= self.next {
+            if let Some(standing) = &log.standing {
+                standing(&Standing {
+                    nodes,
+                    open,
+                    bound,
+                    best,
+                });
+            } else if best != self.best || nodes >= self.next {
                 let best = best.map_or("-".into(), |v| format!("{v:.9e}"));
                 log.line(&format!(
                     "node {nodes} open {open} bound {bound:.9e} best {best}"
@@ -2008,13 +2042,17 @@ fn search_spatial(
     };
     let nodes = Cell::new(0);
     let search = search.map(RefCell::new);
-    let mut hook = search.as_ref().map(|s| {
-        |x: &[f64], incumbent: Option<f64>| {
-            let s = &mut *s.borrow_mut();
+    // Where someone listens, also for the points that a debugger offers (#2933).
+    let mut hook =
+        (search.is_some() || debug::is_heard()).then_some(|x: &[f64], incumbent: Option<f64>| {
+            let points = &mut *points.borrow_mut();
+            if let Some(x) = debug::offered() {
+                return points.offer(&x).map(|v| (v, x));
+            }
+            let s = &mut *search.as_ref()?.borrow_mut();
             s.nodes = nodes.get();
-            s.during(x, incumbent, &mut points.borrow_mut())
-        }
-    });
+            s.during(x, incumbent, points)
+        });
     let mut near = search.as_ref().map(|s| {
         |c: &LnsHookCall| {
             if c.node_count == 1 {
@@ -2058,6 +2096,7 @@ fn search_spatial(
         }
     };
     let tree = debug::tree();
+    debug::takes_steering();
     let r = solve_spatial_tree_recorded(
         &build.spec,
         &config,
