@@ -396,6 +396,54 @@ fn interchangeable_machines_match_enumeration() {
     assert_eq!(done, 24);
 }
 
+/// `max x` over `x` in `{0, 1}` with `exp(k x) <= 10`: only `x = 0` satisfies it. For
+/// `k = 20` the tangent at `x = 1` has a slope of 4.9e8, more than a row may carry, so
+/// nothing cuts that point off. The solve must not call it optimal, and its bound holds.
+#[test]
+fn a_point_no_tangent_cuts_off_is_not_optimal() {
+    for (k, cuts) in [(10.0, true), (20.0, false)] {
+        let p = Instance {
+            ni: 1,
+            lb: vec![0.0],
+            ub: vec![1.0],
+            cost: vec![-1.0],
+            rows: vec![(vec![(0, 1.0)], false, 1.0)],
+            terms: ConvexTerms {
+                n: 1,
+                terms: vec![Term {
+                    kind: TermKind::Exp,
+                    power: 0.0,
+                    sign: 1.0,
+                    cons: 0.0,
+                    arg: vec![(0, k)],
+                    lo: 0.0,
+                    hi: k,
+                    mag: k,
+                    t: None,
+                }],
+                sums: vec![Sum {
+                    terms: vec![(0, 1.0)],
+                    lin: Vec::new(),
+                    rhs: Some(10.0),
+                }],
+            },
+        };
+        p.terms.check().unwrap();
+        for presolve in [true, false] {
+            let (status, obj, bound, x) = p.solve(presolve, 1);
+            let tag = format!("k {k} presolve {presolve}: {status:?} {obj} {bound} {x:?}");
+            assert!(bound <= 1e-6, "{tag}");
+            if cuts {
+                assert_eq!(status, MilpStatus::Optimal, "{tag}");
+                assert!(x[0].abs() < 1e-6, "{tag}");
+            } else {
+                assert_eq!(status, MilpStatus::Feasible, "{tag}");
+                assert!((bound + 1.0).abs() < 1e-6, "{tag}");
+            }
+        }
+    }
+}
+
 #[test]
 fn random_programs_match_enumeration() {
     let (mut optimal, mut infeasible, mut curved) = (0, 0, 0);

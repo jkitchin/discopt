@@ -7583,6 +7583,7 @@ def _run_plain_finish(
     from discopt.solver import _milp_tree_threads
     from discopt.solvers import MILPResult, SolveStatus
     from discopt.solvers.milp_simplex import solve_milp as _plain_milp
+    from discopt.solvers.milp_simplex import terms_unmet
 
     # The engine's own setting for a pure MILP; the rounds are off under ``deterministic``.
     tree_threads = _milp_tree_threads()
@@ -7657,7 +7658,8 @@ def _run_plain_finish(
             stats["exit"] = "checkin"
             break
         ints = None
-        if res.status == SolveStatus.OPTIMAL and res.x is not None:
+        finished = res.status == SolveStatus.OPTIMAL or terms_unmet(res)
+        if finished and res.x is not None:
             is_int = np.asarray(master.integrality) > 0
             ints = np.round(np.asarray(res.x, dtype=np.float64).ravel()[is_int])
         stuck = (
@@ -7672,7 +7674,12 @@ def _run_plain_finish(
         if repeats >= _PLAIN_FINISH_REPEATS:
             stats["exit"] = "repeated_assignment"
             break
-        if seeking_point and res.status == SolveStatus.ITERATION_LIMIT and not added:
+        if (
+            seeking_point
+            and res.status == SolveStatus.ITERATION_LIMIT
+            and not finished
+            and not added
+        ):
             # The next round would repeat this one. With no point at all, ask for the
             # first one whatever it takes (#2487); with points the separator could not
             # cut, look further.
@@ -10622,6 +10629,19 @@ def solve_lp_nlp_bb(
         def _finish_row_count() -> int:
             return len(oa_A_rows) + (0 if separable is None else separable.offered)
 
+        def _offer_master_point(master_x: np.ndarray) -> None:
+            """The engine's point itself, when it beats the fixed NLP's: it satisfies the
+            convex terms already, and an interior point solve of its assignment can end a
+            little above it (1.2500129 against 1.25)."""
+            x = np.asarray(master_x[:n_vars], dtype=np.float64).copy()
+            x[decomp.int_indices] = np.round(x[decomp.int_indices])
+            obj = float(evaluator.evaluate_objective(x))
+            if not math.isfinite(obj) or (incumbent_obj is not None and obj >= incumbent_obj):
+                return
+            # Checked first: ``accept_incumbent`` keeps a refused point for later repair.
+            if _exit_verified_incumbent(model, x, obj, obj_sign, warn=False)[2] is None:
+                accept_incumbent(x, obj)
+
         def _finish_separate(master_x: np.ndarray) -> bool:
             before = _finish_row_count()
             if separable is not None:
@@ -10630,6 +10650,8 @@ def solve_lp_nlp_bb(
             lazy_callback(master_x)
             node_callback(master_x)
             pending_offer[0] = None
+            if in_tree_terms:
+                _offer_master_point(master_x)
             return _finish_row_count() > before
 
         def _finish_linearize(master_x: np.ndarray) -> bool:

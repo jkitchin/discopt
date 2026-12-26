@@ -2925,8 +2925,10 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
                 if !self.append_tangents(&cuts) {
                     let ctx = make_ctx(self.ctx, &self.lp, &self.node_simplex);
                     let (px, pv) = super::highs_eval::integral_incumbent(&ctx, &nl.sol.x);
-                    crate::profile::incr(crate::profile::Ctr::ConvexTermPolished);
-                    self.accept(px, pv);
+                    if self.eval.terms_hold(&px) {
+                        crate::profile::incr(crate::profile::Ctr::ConvexTermPolished);
+                        self.accept(px, pv);
+                    }
                     break;
                 }
                 start = Some(nl.sol.basis);
@@ -2937,10 +2939,12 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
     /// Finish the evaluation of a node whose vertex is integral but violates the convex
     /// terms ([`HighsEval::held`], #2895): add the tangents it violates and evaluate the
     /// node again, until its vertex is fractional, the node is closed, or the vertex
-    /// satisfies the terms and is an incumbent. A vertex that violates them but no row
-    /// that is not in the LP yet is within the LP's tolerance of all of them: taking it
-    /// keeps the bound valid (its value is one of the relaxation), and the caller
-    /// re-validates the point. At the deadline the node stays open on its bound.
+    /// satisfies the terms and is an incumbent. A vertex that violates them and that no
+    /// new tangent cuts off (within the LP's tolerance of its rows, or a slope past what a
+    /// row can carry) ends the node too, recorded like an incumbent: its value bounds the
+    /// node, and a closed node with nothing recorded would read as infeasible. The solve is
+    /// not optimal if it ends on such a point ([`super::settle_terms`]). At the deadline
+    /// the node stays open on its bound.
     fn separate_terms(&mut self, node: &mut NodeData, limit: f64, r: SearchResult) -> SearchResult {
         let Some(terms) = self.eval.terms.clone().filter(|_| self.eval.held) else {
             return r;

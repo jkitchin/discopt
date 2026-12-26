@@ -292,7 +292,8 @@ impl HighsEval {
         }
     }
 
-    /// [`Self::offer_found`] of a point already checked against the convex terms.
+    /// [`Self::offer_found`] without the check against the convex terms: for a point that
+    /// passed it, or that ends its node whatever it says (`HighsEnv::separate_terms`).
     pub fn take_found(&mut self, x: Vec<f64>, v: f64) {
         if self.tighten_cutoff && v < self.cutoff {
             self.cutoff = v;

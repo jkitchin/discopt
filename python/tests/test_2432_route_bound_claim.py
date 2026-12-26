@@ -64,6 +64,9 @@ def _route_stopped_early(monkeypatch, flag: str):
     from discopt.solvers.oa import solve_lp_nlp_bb
 
     monkeypatch.setenv(FLAG, flag)
+    # An exit with the gap open is needed. With the convex terms in the engine's tree
+    # (#2895) this model is certified at its first check-in, which asks no hook.
+    monkeypatch.setenv("DISCOPT_OA_IN_TREE_TERMS", "0")
     hook = _StopAtFirstBound()
     res = solve_lp_nlp_bb(_convex_layout_like(), time_limit=60.0, termination_hook=hook)
     assert hook.calls >= 1, "the hook never ran: the master never checked in"

@@ -166,6 +166,10 @@ pub enum MilpDecert {
     /// #2598: the search ran over a seed's cutoff box and ended without an incumbent
     /// at or below that cutoff.
     CutoffUnconfirmed,
+    /// #2895: the search closed on a point that misses [`MilpOptions::convex_terms`] and
+    /// that no further tangent cuts off. Only the point's optimality is withdrawn: the
+    /// bound is one of the relaxation and is kept.
+    ConvexTermsUnmet,
 }
 
 impl MilpDecert {
@@ -176,6 +180,7 @@ impl MilpDecert {
             MilpDecert::BoundContradicted => "bound_contradicted",
             MilpDecert::IncumbentMisvalued => "incumbent_misvalued",
             MilpDecert::CutoffUnconfirmed => "cutoff_unconfirmed",
+            MilpDecert::ConvexTermsUnmet => "convex_terms_unmet",
         }
     }
 }
@@ -8520,6 +8525,7 @@ fn solve_milp_node_hooked_at(
                 withdraw_certificate(&mut res, MilpDecert::UnscalableEntry);
             }
             settle_cutoff(&mut res, cutoff_obj, obj_const);
+            settle_terms(&mut res, opts);
             return (res, false);
         }
     }
@@ -8600,6 +8606,7 @@ fn solve_milp_node_hooked_at(
         withdraw_certificate(&mut res, MilpDecert::UnscalableEntry);
     }
     let confirmed = settle_cutoff(&mut res, cutoff_obj, obj_const);
+    settle_terms(&mut res, opts);
     let retry = !confirmed && res.stop == MilpStop::None;
     (res, retry)
 }
@@ -12072,6 +12079,22 @@ fn settle_cutoff(res: &mut MilpResult, cutoff_obj: Option<f64>, obj_const: f64) 
         withdraw_certificate(res, MilpDecert::CutoffUnconfirmed);
     }
     kept
+}
+
+/// #2895: the search may close a node on a vertex that misses the convex terms when no
+/// tangent cuts it off (a slope past what a row can carry, or a miss within the LP's
+/// tolerance). The bound holds, the point is not optimal for the terms, so `Optimal`
+/// becomes `Feasible`. The caller's tolerance is twice the search's own, so a point the
+/// search accepted passes here after postsolve.
+fn settle_terms(res: &mut MilpResult, opts: &MilpOptions) {
+    let Some(terms) = opts.convex_terms.as_ref() else {
+        return;
+    };
+    if res.status == MilpStatus::Optimal && !terms.holds_within_caller_tol(&res.x) {
+        crate::profile::incr(crate::profile::Ctr::ConvexTermUnmet);
+        res.status = MilpStatus::Feasible;
+        res.decert.get_or_insert(MilpDecert::ConvexTermsUnmet);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

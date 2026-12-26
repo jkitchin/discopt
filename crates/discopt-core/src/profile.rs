@@ -558,12 +558,13 @@ counters!(
     LazyHeurSeparated,
     LazyHeurAccepted,
     // #2895: tangents of `MilpOptions::convex_terms` added to the search's LP, node
-    // re-evaluations with them, and integer assignments repaired with them (tried, and
-    // the ones that gave a point).
+    // re-evaluations with them, integer assignments repaired with them (tried, and the
+    // ones that gave a point), and solves that ended on a point that misses the terms.
     ConvexTermRows,
     ConvexTermRounds,
     ConvexTermPolish,
     ConvexTermPolished,
+    ConvexTermUnmet,
     // #2481: points not handed to the lazy separator because they violate a row it
     // already returned that waits for the next fold.
     LazyStagedRowScreened,

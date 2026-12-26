@@ -14,10 +14,10 @@
 //!
 //! **Soundness.** A tangent of a convex function is valid everywhere, so every row made
 //! here holds at every point that satisfies the constraints, and the search always bounds
-//! a relaxation of the true problem. Nothing else is claimed: a point the search returns
-//! satisfies the constraints to about [`FEAS_TOL`] where it was checked, and the caller
-//! re-validates it. A point accepted by mistake costs quality of the bound (never its
-//! validity), because the bound is at most the value of a point of the relaxation.
+//! a relaxation of the true problem. A vertex that violates a constraint no tangent can
+//! cut it off from ends its node all the same: its value is one of the relaxation, so the
+//! bound stays valid. A solve that ends on such a point is not reported as optimal
+//! (`MilpDecert::ConvexTermsUnmet`), and the caller re-validates every point.
 //!
 //! **Only violated constraints are separated.** At a point where a constraint holds with
 //! the true `f_k(u_k)` in place of `t_k`, raising its `t_k` to them gives a feasible point
@@ -434,6 +434,11 @@ impl ConvexTerms {
     /// Whether every sum holds at `x` (columns `0..n`).
     pub fn holds(&self, x: &[f64]) -> bool {
         self.violated(x, FEAS_TOL).1.is_empty()
+    }
+
+    /// [`Self::holds`] at twice the tolerance, what the caller's own test allows.
+    pub fn holds_within_caller_tol(&self, x: &[f64]) -> bool {
+        self.violated(x, 2.0 * FEAS_TOL).1.is_empty()
     }
 
     /// The tangents at `x` of the terms that lie above their columns in a sum `x`

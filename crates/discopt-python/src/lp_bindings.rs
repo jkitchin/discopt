@@ -1971,7 +1971,8 @@ pub fn milp_last_solve_stats_py(
     d.set_item("lazy_heur_skipped", heur_skipped)?;
     d.set_item("lazy_early_incumbents", early_inc)?;
     // #2897: why the certificate was withdrawn ("unscalable_entry",
-    // "bound_contradicted", "incumbent_misvalued", "cutoff_unconfirmed"), or None.
+    // "bound_contradicted", "incumbent_misvalued", "cutoff_unconfirmed",
+    // "convex_terms_unmet"), or None.
     d.set_item("decertified", decert)?;
     // #2900: how an infeasible verdict was reached ("presolve", "root",
     // "tree_exhausted"), or None for any other status.

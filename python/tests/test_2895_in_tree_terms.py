@@ -8,6 +8,8 @@ gives the engine the terms, and one tree ends at the optimum of the convex probl
 from __future__ import annotations
 
 import itertools
+import time
+import types
 
 import discopt.modeling as dm
 import discopt.solvers.oa as oa
@@ -16,7 +18,7 @@ import pytest
 from discopt import Model
 from discopt._relax.separable_epigraph import separable_epigraph_for
 from discopt.solvers import SolveStatus
-from discopt.solvers.milp_simplex import solve_milp
+from discopt.solvers.milp_simplex import solve_milp, terms_unmet
 
 
 def _model():
@@ -90,6 +92,50 @@ def test_one_solve_ends_at_the_optimum_of_the_convex_problem(grid, threads):
     assert r.objective + const == pytest.approx(best, abs=1e-5)
     assert r.bound + const <= best + 1e-6
     assert not block.understates(r.x, 5)
+
+
+def _steep():
+    """``max x`` over ``x`` in ``{0, 1}`` with ``exp(20 x) <= 10``: the tangent at 1 has a
+    slope no row may carry, so nothing cuts that point off."""
+    terms = dict(
+        kind=[1], power=[0.0], sign=[1.0], const=[0.0], lo=[0.0], hi=[20.0], mag=[20.0],
+        col=[-1], arg_ptr=[0, 1], arg_col=[0], arg_val=[20.0], rhs=[10.0],
+        term_ptr=[0, 1], term=[0], weight=[1.0], lin_ptr=[0, 0], lin_col=[], lin_val=[],
+    )  # fmt: skip
+    row = dict(A_ub=np.array([[1.0]]), b_ub=np.array([1.0]))
+    return dict(c=np.array([-1.0]), bounds=[(0.0, 1.0)], integrality=np.array([1]), **row), terms
+
+
+@pytest.mark.smoke
+def test_a_point_that_misses_the_terms_is_not_called_optimal():
+    kw, terms = _steep()
+    r = solve_milp(**kw, convex_terms=terms)
+    assert r.status == SolveStatus.ITERATION_LIMIT and terms_unmet(r)
+    assert r.bound == pytest.approx(-1.0) and r.x[0] == pytest.approx(1.0)
+    # Without the terms the same point is the answer to the question asked.
+    plain = solve_milp(**kw)
+    assert plain.status == SolveStatus.OPTIMAL and not terms_unmet(plain)
+
+
+@pytest.mark.smoke
+def test_the_rounds_end_when_such_a_point_adds_no_row():
+    kw, terms = _steep()
+    master = types.SimpleNamespace(A_eq=None, b_eq=None, **kw)
+    seen = []
+    res, stats = oa._run_plain_finish(
+        lambda: master,
+        lambda x: bool(seen.append(x)),
+        lambda x: False,
+        incumbent_value=lambda: np.inf,
+        cutoff=lambda: None,
+        checkin=lambda bound, nodes: False,
+        deadline=time.perf_counter() + 20.0,
+        gap_tolerance=1e-6,
+        convex_terms=lambda _: terms,
+    )
+    assert stats["rounds"] == 1 and len(seen) == 1
+    assert str(stats["exit"]).startswith("no_new_row")
+    assert res.status == SolveStatus.ITERATION_LIMIT and res.bound == pytest.approx(-1.0)
 
 
 @pytest.mark.smoke
