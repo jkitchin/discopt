@@ -563,6 +563,13 @@ fn parse_expr(
         let line = reader.next_line()?.trim();
         let mut value = if let Some(rest) = line.strip_prefix('n') {
             arena.intern(ExprNode::Constant(parse_finite(rest)?))
+        } else if let Some(rest) = line.strip_prefix(['s', 'l']) {
+            // An integer constant of 16 or 32 bits, which the ASL reads in a text file too.
+            let v = parse_i32(rest)?;
+            if line.starts_with('s') && i16::try_from(v).is_err() {
+                return Err(NlParseError::Parse(format!("'{line}' is not 16 bits")));
+            }
+            arena.intern(ExprNode::Constant(f64::from(v)))
         } else if let Some(rest) = line.strip_prefix('v') {
             var_nodes[parse_index(rest, var_nodes.len(), "a variable of an expression")?]
         } else if let Some(rest) = line.strip_prefix('o') {
@@ -2834,6 +2841,22 @@ mod tests {
             .replace("n0\n", "n0 #zero\n");
         let model = parse_nl(&text).unwrap();
         assert_eq!(model.constraints[0].rhs, 3.0);
+    }
+
+    #[test]
+    fn integer_constants_are_read() {
+        let objective = |line: &str| parse_nl(&SMALL.replace("O0 0\nn0\n", line));
+        for (line, value) in [
+            ("s-32768", -32768.0),
+            ("s7", 7.0),
+            ("l2147483647", 2147483647.0),
+        ] {
+            let model = objective(&format!("O0 0\n{line}\n")).unwrap();
+            assert_eq!(model.evaluate_objective(&[0.0]), value, "{line}");
+        }
+        for line in ["s", "s1.5", "s40000", "l1e3", "l99999999999"] {
+            assert!(objective(&format!("O0 0\n{line}\n")).is_err(), "{line}");
+        }
     }
 
     #[test]

@@ -539,3 +539,67 @@ def test_mps_file_without_columns(tmp_path, row, side, feasible):
     assert model.file_columns.names == ()
     result = model.solve()
     assert (result.status, result.objective) == ("optimal", 0.0)
+
+
+def test_nl_integer_constants(tmp_path):
+    # ASL writes a constant that is a small whole number as s<k> or l<k>.
+    for word in ("s-3", "l-3"):
+        model = dm.from_nl(_nl_file(tmp_path, ("O0 0\nn0\n", f"O0 0\n{word}\n")))
+        assert model.solve().objective == pytest.approx(3.0 - 3.0, abs=1e-6)
+
+
+# ----------------------------------------------------------------------------------
+# Functions that have no value at some points of the box.
+# ----------------------------------------------------------------------------------
+
+_PARTIAL = {
+    "log": (dm.log, 1),
+    "log1p": (lambda x: dm.log1p(x + 1), -1),
+    "atanh": (lambda x: dm.atanh(x / 4), -3),
+    "root of a cube": (lambda x: dm.sqrt(x * x * x), 0),
+    "log of a cube": (lambda x: dm.log(x * x * x), 1),
+    "acosh": (lambda x: dm.acosh(x**3), 1),
+    "power": (lambda x: x**-0.5, 1),
+}
+
+
+@rust_solver
+@both_routes
+@pytest.mark.parametrize("name", _PARTIAL)
+def test_a_box_outside_a_domain_is_left_at_once(solver, name):
+    # The tree split such boxes until its limits: 284498 nodes for sqrt(x*x*x).
+    f, least = _PARTIAL[name]
+    m = dm.Model("domain")
+    x = m.integer("x", lb=-3, ub=3)
+    y = m.integer("y", lb=0, ub=2)
+    m.subject_to(f(x) + y <= 60)
+    m.minimize(x + y)
+    r = m.solve(solver=solver, time_limit=30)
+    assert (r.status, r.objective) == ("optimal", pytest.approx(least, abs=1e-6))
+    assert r.node_count < 100
+
+
+@rust_solver
+@both_routes
+@pytest.mark.parametrize("name", ["quotient", "power", "log"])
+def test_no_point_at_a_pole(solver, name):
+    # Floating point goes on from 1/0 to a finite value: max(1/x, -5) was 5 below 0 at -0.0.
+    f = {"quotient": lambda x: 1 / x, "power": lambda x: x**-1, "log": lambda x: dm.log(x * x)}
+    m = dm.Model("pole")
+    x = m.integer("x", lb=0, ub=3)
+    m.subject_to(dm.maximum(-f[name](x), -5) <= 1)
+    m.minimize(x)
+    r = m.solve(solver=solver, time_limit=30, initial_solution={x: 0})
+    assert (r.status, r.objective) == ("optimal", pytest.approx(1.0, abs=1e-6))
+
+
+@rust_solver
+@both_routes
+def test_a_function_without_any_value_leaves_no_point(solver):
+    # The table of its values had none, and the search refused the quotient.
+    m = dm.Model("nowhere")
+    x = m.integer("x", lb=1, ub=3)
+    m.subject_to(dm.atan(dm.log(x - 4)) >= -1)
+    m.minimize(x * x)
+    r = m.solve(solver=solver, time_limit=30)
+    assert (r.status, r.objective) == ("infeasible", None)

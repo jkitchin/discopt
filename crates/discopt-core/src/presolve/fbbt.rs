@@ -8,9 +8,9 @@ use crate::expr::{
     ModelRepr, ObjectiveSense, UnOp, VarType, XLOG_FLOOR,
 };
 use crate::presolve::directed::{
-    abs_down, abs_up, add_down, add_up, div_down, div_up, lib_down, lib_up, mul_down, mul_up,
-    next_down, next_up, powi_down, powi_up, root_down, root_up, sqrt_down, sqrt_up, sub_down,
-    sub_up, LIB_ULPS,
+    abs_down, abs_up, add_down, add_up, div_down, div_up, lib_down, lib_down_exact0, lib_up,
+    lib_up_exact0, mul_down, mul_up, next_down, next_up, powi_down, powi_up, root_down, root_up,
+    sqrt_down, sqrt_up, sub_down, sub_up, LIB_ULPS,
 };
 use std::f64::consts::PI;
 use std::time::Instant;
@@ -521,8 +521,13 @@ pub fn interval_pow(base: &Interval, exp: &Interval) -> Interval {
     ];
     let lo = vals.iter().copied().fold(f64::INFINITY, f64::min);
     let hi = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    // `powf` is a libm call: widen outward, but never below the true range floor 0.
-    Interval::new(lib_down(lo).max(0.0), lib_up(hi))
+    // `powf` is a libm call: widen outward, but never below the true range floor 0. Only a
+    // positive power of 0 is 0 exactly; another 0 is an underflow.
+    let up = match b.hi == 0.0 && exp.lo > 0.0 {
+        true => 0.0,
+        false => lib_up(hi),
+    };
+    Interval::new(lib_down(lo).max(0.0), up)
 }
 
 /// `neg([a,b]) = [-b, -a]`
@@ -613,9 +618,9 @@ pub fn interval_log2(a: &Interval) -> Interval {
     let lo = if a.lo <= 0.0 {
         f64::NEG_INFINITY
     } else {
-        lib_down(a.lo.log2())
+        lib_down_exact0(a.lo.log2())
     };
-    Interval::new(lo, lib_up(a.hi.log2()))
+    Interval::new(lo, lib_up_exact0(a.hi.log2()))
 }
 
 /// `log10([a,b])`
@@ -631,9 +636,9 @@ pub fn interval_log10(a: &Interval) -> Interval {
     let lo = if a.lo <= 0.0 {
         f64::NEG_INFINITY
     } else {
-        lib_down(a.lo.log10())
+        lib_down_exact0(a.lo.log10())
     };
-    Interval::new(lo, lib_up(a.hi.log10()))
+    Interval::new(lo, lib_up_exact0(a.hi.log10()))
 }
 
 /// `sqrt([a,b]) = [sqrt(max(a,0)), sqrt(b)]`
@@ -646,6 +651,9 @@ pub fn interval_sqrt(a: &Interval) -> Interval {
 
 /// `sin([a,b])` with periodicity handling.
 pub fn interval_sin(a: &Interval) -> Interval {
+    if a.lo == 0.0 && a.hi == 0.0 {
+        return Interval::point(0.0);
+    }
     if a.width() >= 2.0 * PI {
         return Interval::new(-1.0, 1.0);
     }
@@ -720,7 +728,7 @@ fn tan_branch(a: &Interval) -> Option<f64> {
 /// `[tan(a), tan(b)]`. Otherwise the image is unbounded and we return `entire`.
 pub fn interval_tan(a: &Interval) -> Interval {
     if tan_branch(a).is_some() {
-        Interval::new(lib_down(a.lo.tan()), lib_up(a.hi.tan()))
+        Interval::new(lib_down_exact0(a.lo.tan()), lib_up_exact0(a.hi.tan()))
     } else {
         Interval::entire()
     }
@@ -785,6 +793,11 @@ impl FwdScratch {
     /// An empty scratch buffer; it sizes itself on first use.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// What the last propagation left, one interval per node of the arena.
+    pub fn bounds(&self) -> &[Interval] {
+        &self.bounds
     }
 
     /// Prepare for a propagation over an arena of `n` nodes.
@@ -1252,11 +1265,11 @@ fn eval_node_interval(
                 MathFunc::Tan => interval_tan(&a0),
                 MathFunc::Atan => {
                     // atan is monotonically increasing, range (-pi/2, pi/2)
-                    Interval::new(lib_down(a0.lo.atan()), lib_up(a0.hi.atan()))
+                    Interval::new(lib_down_exact0(a0.lo.atan()), lib_up_exact0(a0.hi.atan()))
                 }
                 MathFunc::Sinh => {
                     // sinh is monotonically increasing
-                    Interval::new(lib_down(a0.lo.sinh()), lib_up(a0.hi.sinh()))
+                    Interval::new(lib_down_exact0(a0.lo.sinh()), lib_up_exact0(a0.hi.sinh()))
                 }
                 MathFunc::Cosh => {
                     // cosh is convex, minimum at 0
@@ -1273,30 +1286,30 @@ fn eval_node_interval(
                     // asin defined on [-1, 1], monotonically increasing
                     let lo = a0.lo.max(-1.0).asin();
                     let hi = a0.hi.min(1.0).asin();
-                    Interval::new(lib_down(lo), lib_up(hi))
+                    Interval::new(lib_down_exact0(lo), lib_up_exact0(hi))
                 }
                 MathFunc::Acos => {
                     // acos defined on [-1, 1], monotonically decreasing
                     let lo = a0.hi.min(1.0).acos();
                     let hi = a0.lo.max(-1.0).acos();
-                    Interval::new(lib_down(lo).max(0.0), lib_up(hi))
+                    Interval::new(lib_down_exact0(lo).max(0.0), lib_up_exact0(hi))
                 }
                 MathFunc::Tanh => {
                     // tanh is monotonically increasing, range (-1, 1)
                     Interval::new(
-                        lib_down(a0.lo.tanh()).max(-1.0),
-                        lib_up(a0.hi.tanh()).min(1.0),
+                        lib_down_exact0(a0.lo.tanh()).max(-1.0),
+                        lib_up_exact0(a0.hi.tanh()).min(1.0),
                     )
                 }
                 MathFunc::Asinh => {
                     // asinh is monotonically increasing on all of R
-                    Interval::new(lib_down(a0.lo.asinh()), lib_up(a0.hi.asinh()))
+                    Interval::new(lib_down_exact0(a0.lo.asinh()), lib_up_exact0(a0.hi.asinh()))
                 }
                 MathFunc::Acosh => {
                     // acosh defined on [1, inf), monotonically increasing
                     let lo = a0.lo.max(1.0).acosh();
                     let hi = a0.hi.max(1.0).acosh();
-                    Interval::new(lib_down(lo).max(0.0), lib_up(hi))
+                    Interval::new(lib_down_exact0(lo).max(0.0), lib_up_exact0(hi))
                 }
                 MathFunc::Atanh => {
                     // atanh is defined on (-1, 1), increasing, and unbounded at
@@ -1317,12 +1330,12 @@ fn eval_node_interval(
                         let lo = if a0.lo <= -1.0 {
                             f64::NEG_INFINITY
                         } else {
-                            lib_down(libm::atanh(a0.lo))
+                            lib_down_exact0(libm::atanh(a0.lo))
                         };
                         let hi = if a0.hi >= 1.0 {
                             f64::INFINITY
                         } else {
-                            lib_up(libm::atanh(a0.hi))
+                            lib_up_exact0(libm::atanh(a0.hi))
                         };
                         Interval::new(lo, hi)
                     }
@@ -1330,8 +1343,8 @@ fn eval_node_interval(
                 MathFunc::Erf => {
                     // erf is monotonically increasing, range (-1, 1)
                     Interval::new(
-                        lib_down(libm::erf(a0.lo)).max(-1.0),
-                        lib_up(libm::erf(a0.hi)).min(1.0),
+                        lib_down_exact0(libm::erf(a0.lo)).max(-1.0),
+                        lib_up_exact0(libm::erf(a0.hi)).min(1.0),
                     )
                 }
                 MathFunc::Custom(op) => {
@@ -1342,11 +1355,14 @@ fn eval_node_interval(
                     // log1p(x) = ln(1 + x), defined on (-1, inf), increasing.
                     let lo = (a0.lo.max(-1.0)).ln_1p();
                     let hi = (a0.hi.max(-1.0)).ln_1p();
-                    Interval::new(lib_down(lo), lib_up(hi))
+                    Interval::new(lib_down_exact0(lo), lib_up_exact0(hi))
                 }
                 MathFunc::Expm1 => {
                     // expm1 is monotonically increasing, range (-1, inf).
-                    Interval::new(lib_down(a0.lo.exp_m1()).max(-1.0), lib_up(a0.hi.exp_m1()))
+                    Interval::new(
+                        lib_down_exact0(a0.lo.exp_m1()).max(-1.0),
+                        lib_up_exact0(a0.hi.exp_m1()),
+                    )
                 }
                 MathFunc::Sigmoid => {
                     // sigmoid is monotonically increasing, range (0, 1)

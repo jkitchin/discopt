@@ -1358,12 +1358,14 @@ pub fn solve_spatial_tree_watched(
     value_fn: Option<&mut IncumbentValueFn<'_>>,
     watch: Option<&mut WatchFn<'_>>,
 ) -> SpatialTreeResult {
-    solve_spatial_tree_recorded(spec, config, opts, hook, value_fn, watch, None)
+    solve_spatial_tree_recorded(spec, config, opts, hook, value_fn, watch, None, None)
 }
 
 /// [`solve_spatial_tree_watched`] that writes its splits and leaves to `record` (#2610). If
 /// that holds the leaves of an earlier search, the root is solved again, for its cuts and
-/// its basis, and then these leaves are open in place of its two children.
+/// its basis, and then these leaves are open in place of its two children. `region` is
+/// asked before a box is split.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn solve_spatial_tree_recorded(
     spec: &SpatialKernelSpec,
     config: &SpatialTreeConfig,
@@ -1372,10 +1374,11 @@ pub(crate) fn solve_spatial_tree_recorded(
     value_fn: Option<&mut IncumbentValueFn<'_>>,
     watch: Option<&mut WatchFn<'_>>,
     record: Option<&mut Record>,
+    region: Option<&mut RegionFn<'_>>,
 ) -> SpatialTreeResult {
     let mut floor = FloorState::new(None, 0.0);
     solve_tree(
-        spec, config, opts, hook, value_fn, None, None, None, &mut floor, watch, record,
+        spec, config, opts, hook, value_fn, None, None, None, &mut floor, watch, record, region,
     )
 }
 
@@ -1384,6 +1387,11 @@ pub(crate) fn solve_spatial_tree_recorded(
 /// only when no point of the caller's model lies in `[lo, hi]`, proved -- not when
 /// the caller merely failed to find one. A `false` costs nothing but the call.
 pub type BoxProofFn<'a> = dyn FnMut(&[f64], &[f64]) -> bool + 'a;
+
+/// The caller's knowledge of a node box, given every column of the spec: the best value of
+/// the caller's model in it, infinity where it has no point, or `None` where neither is
+/// known.
+pub(crate) type RegionFn<'a> = dyn FnMut(&[f64], &[f64]) -> Option<f64> + 'a;
 
 /// What a [`FloorHook`] call returns (#2894).
 #[derive(Clone, Debug, Default)]
@@ -1449,6 +1457,7 @@ pub fn solve_spatial_tree_floored(
     let mut st = FloorState::new(floor_hook, first_after_s);
     let mut res = solve_tree(
         spec, config, opts, hook, value_fn, observer, lns_hook, box_proof, &mut st, None, None,
+        None,
     );
     // Nothing better than both the floor and the incumbent exists.
     res.bound = res
@@ -1496,6 +1505,7 @@ fn solve_tree(
     fl: &mut FloorState<'_, '_>,
     mut watch: Option<&mut WatchFn<'_>>,
     mut record: Option<&mut Record>,
+    mut region: Option<&mut RegionFn<'_>>,
 ) -> SpatialTreeResult {
     let mut n_lns_hook_calls = 0usize;
     let mut n_lns_hook_improvements = 0usize;
@@ -1667,6 +1677,18 @@ fn solve_tree(
                 if let Some(r) = record.as_deref_mut() {
                     r.leaf(side, $bound, incumbent);
                 }
+            };
+        }
+        // `region` knows the best value in the box: its only point's, or infinity.
+        macro_rules! decided {
+            ($value:expr, $lo:expr) => {
+                let value: f64 = $value;
+                if incumbent.is_none_or(|inc| value < inc) && value.is_finite() {
+                    incumbent = Some(value);
+                    incumbent_x = $lo[..spec.n_cols].to_vec();
+                }
+                global_lb_closed = global_lb_closed.min(value);
+                ends!(value);
             };
         }
         // The search ends here and leaves this node and the others open.
@@ -2309,6 +2331,19 @@ fn solve_tree(
                 ends!(f64::INFINITY);
                 continue;
             }
+            if let Some(v) = region.as_mut().and_then(|f| f(&lo, &hi)) {
+                if node_count == 1 {
+                    root_bound = v;
+                    root_time_s = t_tree_start.elapsed().as_secs_f64();
+                    root_status = if v.is_finite() {
+                        "bounded"
+                    } else {
+                        "infeasible"
+                    };
+                }
+                decided!(v, lo);
+                continue;
+            }
             // #2773: every integer column fixed, so the integer split is spent and
             // only the continuous columns are left to split. Ask the caller for an
             // exact emptiness proof of the box first (see `solve_spatial_tree_proved`).
@@ -2940,6 +2975,13 @@ fn solve_tree(
         } else {
             None
         };
+        // What is left of the box may be known without a split, and splits of the lifted
+        // columns alone need not end: where the model has no value (`log(x)` at `x = 0` with
+        // other columns still open), or with one point left that the LP cannot place.
+        if let Some(v) = region.as_mut().and_then(|f| f(&lo, &hi)) {
+            decided!(v, lo);
+            continue;
+        }
         // #2610: the same where the LP takes the point and the caller does not.
         if rejected_lp_point && fixed_box_is_empty(spec, &lo, &hi, config.int_tol) {
             ends!(f64::INFINITY);

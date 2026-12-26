@@ -144,6 +144,34 @@ pub fn xlogx(x: f64) -> f64 {
     }
 }
 
+/// The smaller of two values, NaN if one is: a function outside its domain has no value,
+/// where `f64::min` would give the other one.
+fn least(a: f64, b: f64) -> f64 {
+    if a.is_nan() || a <= b {
+        a
+    } else {
+        b
+    }
+}
+
+/// The larger of two values, NaN if one is.
+fn most(a: f64, b: f64) -> f64 {
+    if a.is_nan() || a >= b {
+        a
+    } else {
+        b
+    }
+}
+
+/// -1, 0 or 1, and NaN of NaN.
+fn sign(v: f64) -> f64 {
+    if v == 0.0 || v.is_nan() {
+        v.abs()
+    } else {
+        v.signum()
+    }
+}
+
 /// Logistic `1 / (1 + e^{-x})`, accurate in both tails. `0.5 + 0.5*tanh(x/2)`
 /// cancels for `x < 0`: it returned exactly 0 at `x = -40`, where the value is
 /// 4.2e-18 (#2780). The negative side is `e^x / (1 + e^x)`, as on the AD tape.
@@ -2069,20 +2097,12 @@ impl ExprArena {
                         .get(1)
                         .map_or(f64::NAN, |&b| centropy(a0, self.evaluate(b, x))),
                     MathFunc::Abs => a0.abs(),
-                    MathFunc::Sign => {
-                        if a0 > 0.0 {
-                            1.0
-                        } else if a0 < 0.0 {
-                            -1.0
-                        } else {
-                            0.0
-                        }
-                    }
+                    MathFunc::Sign => sign(a0),
                     MathFunc::Min => {
-                        (args[1..].iter()).fold(a0, |m, &a| m.min(self.evaluate(a, x)))
+                        (args[1..].iter()).fold(a0, |m, &a| least(m, self.evaluate(a, x)))
                     }
                     MathFunc::Max => {
-                        (args[1..].iter()).fold(a0, |m, &a| m.max(self.evaluate(a, x)))
+                        (args[1..].iter()).fold(a0, |m, &a| most(m, self.evaluate(a, x)))
                     }
                     MathFunc::Prod => self.reduction_values(args, x).iter().product(),
                     MathFunc::Norm1 => self.reduction_values(args, x).iter().map(|t| t.abs()).sum(),
@@ -2547,20 +2567,12 @@ impl ModelRepr {
                         .get(1)
                         .map_or(f64::NAN, |&b| centropy(a0, self.evaluate_node(b, x))),
                     MathFunc::Abs => a0.abs(),
-                    MathFunc::Sign => {
-                        if a0 > 0.0 {
-                            1.0
-                        } else if a0 < 0.0 {
-                            -1.0
-                        } else {
-                            0.0
-                        }
-                    }
+                    MathFunc::Sign => sign(a0),
                     MathFunc::Min => {
-                        (args[1..].iter()).fold(a0, |m, &a| m.min(self.evaluate_node(a, x)))
+                        (args[1..].iter()).fold(a0, |m, &a| least(m, self.evaluate_node(a, x)))
                     }
                     MathFunc::Max => {
-                        (args[1..].iter()).fold(a0, |m, &a| m.max(self.evaluate_node(a, x)))
+                        (args[1..].iter()).fold(a0, |m, &a| most(m, self.evaluate_node(a, x)))
                     }
                     MathFunc::Prod => self.reduction_values(args, x).iter().product(),
                     MathFunc::Norm1 => self.reduction_values(args, x).iter().map(|t| t.abs()).sum(),

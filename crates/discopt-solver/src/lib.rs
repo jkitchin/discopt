@@ -387,7 +387,25 @@ fn unstarted(model: &ModelRepr, opts: &SolveOptions) -> Solution {
     }
 }
 
+/// Whether some function or quotient has a value nowhere in the box, as `log(x)` for
+/// `x <= 0`: then the model has no point, unless a start within the tolerances says otherwise.
+fn without_value(model: &ModelRepr, opts: &SolveOptions) -> bool {
+    PointCheck::new(model).is_ok_and(|mut p| p.without_value())
+        && unstarted(model, opts).x.is_none()
+}
+
 fn search(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRefusal> {
+    let mut answer = by_method(model, opts)?;
+    let open = answer.status == SolveStatus::Unresolved && answer.x.is_none();
+    if open && without_value(model, opts) {
+        answer.status = SolveStatus::Infeasible;
+        answer.bound = None;
+    }
+    Ok(answer)
+}
+
+/// [`search`] by the first method that takes the model.
+fn by_method(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRefusal> {
     let started = Instant::now();
     let first = match linear::solve_linear(model, opts) {
         Some(answer) => answer?,

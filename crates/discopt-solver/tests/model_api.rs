@@ -1015,3 +1015,25 @@ fn an_optimum_where_a_term_is_past_the_lps_infinity_is_found() {
     m.set_option("max_nodes", 200.0).unwrap();
     optimal(&m, -10.0);
 }
+
+/// A function without a value anywhere in the box leaves no point, whatever is round it.
+/// Refused before, or not decided.
+#[test]
+fn a_function_without_any_value_is_infeasible() {
+    let mut m = Model::new();
+    let x = m.add_var(Integer, 1.0, 3.0).unwrap();
+    m.add_constraint(-1.0, (x - 4.0).log().atan(), INF).unwrap();
+    m.set_objective(Minimize, x * x).unwrap();
+    let s = m.solve().unwrap();
+    assert_eq!((s.status, s.objective), (SolveStatus::Infeasible, None));
+}
+
+/// `max(-1 / x, -5)` is a number in floating point at `x = 0`, and another one at `-0`.
+#[test]
+fn a_pole_is_no_point() {
+    let mut m = Model::new();
+    let x = m.add_var(Integer, 0.0, 3.0).unwrap();
+    m.add_constraint(-INF, (-1.0 / x).max(-5.0), 1.0).unwrap();
+    m.set_objective(Minimize, x).unwrap();
+    near(&optimal(&m, 1.0), x, 1.0);
+}

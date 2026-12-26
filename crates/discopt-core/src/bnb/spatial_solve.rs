@@ -18,7 +18,7 @@
 
 use crate::bnb::feas_jump::feasibility_jump_rows;
 use crate::bnb::neighborhoods;
-use crate::bnb::point_check::{declared_bounds, operands, CheckedPoint, PointCheck};
+use crate::bnb::point_check::{declared_bounds, operands, CheckedPoint, PointCheck, Region};
 use crate::bnb::pump::pump;
 use crate::bnb::root_cuts;
 use crate::bnb::root_tighten::{root_tighten_enabled, tighten_root};
@@ -28,7 +28,7 @@ use crate::bnb::spatial_build::{
 };
 use crate::bnb::spatial_kernel::{attach_form_row_ranges, SpatialKernelSpec};
 use crate::bnb::spatial_tree::{
-    solve_spatial_tree_recorded, solve_spatial_tree_watched, IncumbentPrice, PrimalHook,
+    solve_spatial_tree_recorded, solve_spatial_tree_watched, IncumbentPrice, PrimalHook, RegionFn,
     SpatialTreeConfig, TreeProgress, TreeStatus, WatchFn,
 };
 use crate::expr::{ConstraintSense, ExprId, ModelRepr, ObjectiveSense, VarType};
@@ -1676,6 +1676,14 @@ pub fn solve_spatial_with(
         }
         old.unwrap_or_else(Record::new)
     });
+    let mut region = |lo: &[f64], hi: &[f64]| {
+        let points = &mut *points.borrow_mut();
+        match points.check.region(lo, hi) {
+            Region::Empty => Some(f64::INFINITY),
+            Region::Point(p) => points.offer(&p.x),
+            Region::Open => None,
+        }
+    };
     let r = solve_spatial_tree_recorded(
         &build.spec,
         &config,
@@ -1684,6 +1692,7 @@ pub fn solve_spatial_with(
         Some(&mut price),
         watched.then_some(&mut watch as &mut WatchFn),
         record.as_mut(),
+        Some(&mut region as &mut RegionFn),
     );
     let (local_calls, local_improvements, local_iterations) = search.map_or((0, 0, 0), |s| {
         (s.calls, s.improvements, s.solver.iterations())

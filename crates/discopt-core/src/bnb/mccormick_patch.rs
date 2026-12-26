@@ -758,6 +758,20 @@ impl Univariate {
         }
     }
 
+    /// Where the atom is defined, ends included even where it is infinite there.
+    pub fn domain(&self) -> (f64, f64) {
+        match *self {
+            Univariate::Sqrt
+            | Univariate::Log
+            | Univariate::Log10
+            | Univariate::Log2
+            | Univariate::XLogX => (0.0, f64::INFINITY),
+            Univariate::Pow(p) if p.is_finite() && p.fract() != 0.0 => (0.0, f64::INFINITY),
+            Univariate::Elementary(e) => e.domain(),
+            _ => (f64::NEG_INFINITY, f64::INFINITY),
+        }
+    }
+
     /// Evaluate `f(t)`.
     pub fn f(&self, t: f64) -> f64 {
         match *self {
