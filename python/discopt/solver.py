@@ -46681,6 +46681,28 @@ def _rust_result(
         maximize = model._objective.sense == ObjectiveSense.MAXIMIZE
         excess = objective - bound if maximize else bound - objective
         if excess > 1e-5 * (1.0 + abs(objective)):
+            x_decl = _unpack_solution(model, x)
+            err, _why = _objective_evaluation_error(model, x_decl)
+            if err is not None and math.isfinite(err) and excess <= err:
+                # Large terms of the objective cancel at the point: this value is off by more
+                # than the crate's, which adds its numbers up exactly. Neither a bound nor
+                # an optimum can be told from it (#1551).
+                stats["certificate/objective_eval_error"] = err
+                logger.warning(
+                    "solver='rust': the objective cannot be evaluated at the point to better "
+                    "than %.3e (float64 rounding), and the bound %.12g is past the value "
+                    "%.12g by less than that. Reporting status='feasible' with no bound.",
+                    err,
+                    bound,
+                    objective,
+                )
+                return SolveResult(
+                    status=limit or "feasible",
+                    objective=objective,
+                    x=x_decl,
+                    gap_certified=False,
+                    **common,
+                )
             raise RuntimeError(
                 f"solver='rust': the bound {bound!r} lies past the objective {objective!r} "
                 "of a point that is feasible for the declared model. Refusing to report it "

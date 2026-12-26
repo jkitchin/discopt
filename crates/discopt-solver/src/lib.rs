@@ -25,6 +25,7 @@ mod cones;
 mod direct;
 mod disjunct;
 mod eliminate;
+mod exact_sums;
 #[cfg(test)]
 mod extra_tests;
 mod files;
@@ -95,6 +96,7 @@ pub use surrogate::{Surrogate, SurrogateOptions};
 pub use tasks::{InfeasibleSubsystem, Moved, Multipliers, Sensitivity};
 
 use crate::eliminate::Shrunk;
+use crate::exact_sums::{exact_sums, with_columns};
 use crate::logic::{Lowered, Writer};
 use crate::rewrite::Rewritten;
 use discopt_core::bnb::convex_solve::{
@@ -136,6 +138,13 @@ pub fn solve(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRe
     let model = expanded.as_ref().unwrap_or(model);
     let folded = (check_nesting(model).is_err()).then(|| rewrite::chains_as_sums(model));
     let model = folded.as_ref().unwrap_or(model);
+    let summed = exact_sums(model);
+    if let Some((own, numbers)) = summed.inexact.then(|| with_columns(model)).flatten() {
+        let mut found = solve(&own, &with_numbers(&numbers, remaining(opts, started)))?;
+        found.x.iter_mut().for_each(|x| x.truncate(model.n_vars));
+        return Ok(found);
+    }
+    let model = summed.model.as_ref().unwrap_or(model);
     let watching = clock::watch(opts.interrupt.clone());
     let mut answer = search(model, &remaining(opts, started));
     if let Ok(s) = &mut answer {
@@ -194,6 +203,15 @@ fn convex_only(
     }
     let folded = (check_nesting(model).is_err()).then(|| rewrite::chains_as_sums(model));
     let model = folded.as_ref().unwrap_or(model);
+    let summed = exact_sums(model);
+    if let Some((own, numbers)) = summed.inexact.then(|| with_columns(model)).flatten() {
+        // The columns of the model as given come first, for the hook too.
+        let opts = with_numbers(&numbers, remaining(opts, started));
+        let mut found = convex_only(&own, &opts, prove_time, how)?;
+        (found.iter_mut().flat_map(|s| &mut s.x)).for_each(|x| x.truncate(model.n_vars));
+        return Ok(found);
+    }
+    let model = summed.model.as_ref().unwrap_or(model);
     check_nesting(model)?;
     let deadline = opts.time_limit.map(|t| started + t);
     let prove_by = match (deadline, prove_time.map(|t| started + t)) {
@@ -609,7 +627,15 @@ fn search_nonlinear(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, 
 fn fewer_columns(model: &ModelRepr, opts: &SolveOptions) -> Option<Solution> {
     let started = Instant::now();
     check_nesting(model).ok()?;
-    let less = Arc::new(Shrunk::of(model)?);
+    let mut less = Shrunk::of(model, true)?;
+    let mut summed = exact_sums(&less.model);
+    if summed.inexact {
+        // A function of a number is rounded, one of a fixed column is enclosed.
+        less = Shrunk::of(model, false)?;
+        summed = exact_sums(&less.model);
+    }
+    less.model = summed.model.unwrap_or(less.model);
+    let less = Arc::new(less);
     let own = with_points_of(&less, remaining(opts, started));
     let mut found = search_as_is(&less.model, &own, true).ok()?;
     if let Some(x) = found.x.take() {
@@ -618,6 +644,16 @@ fn fewer_columns(model: &ModelRepr, opts: &SolveOptions) -> Option<Solution> {
         (found.x, found.objective) = (Some(point.x), Some(point.objective));
     }
     Some(found)
+}
+
+/// `opts` for a model with `numbers` as fixed columns after the others.
+fn with_numbers(numbers: &[f64], opts: SolveOptions) -> SolveOptions {
+    let to: Arc<[f64]> = numbers.into();
+    SolveOptions {
+        start: opts.start.map(|x| [&x[..], numbers].concat()),
+        finder: (opts.finder).map(|f| f.then(move |x| [x, &to[..]].concat())),
+        ..opts
+    }
 }
 
 /// `opts` with the caller's points in the columns of `less`.

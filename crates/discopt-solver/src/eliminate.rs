@@ -55,8 +55,9 @@ impl Shrunk {
             .collect()
     }
 
-    /// `model` with fewer columns, if there are any to leave out.
-    pub(crate) fn of(model: &ModelRepr) -> Option<Shrunk> {
+    /// `model` with fewer columns, if there are any to leave out: those that are a multiple
+    /// of another one, and with `numbers` also those that are a number.
+    pub(crate) fn of(model: &ModelRepr, numbers: bool) -> Option<Shrunk> {
         if model.variables.iter().any(|v| v.size != 1) {
             return None;
         }
@@ -64,7 +65,7 @@ impl Shrunk {
         let mut lo: Vec<f64> = model.variables.iter().map(|v| v.lb[0]).collect();
         let mut hi: Vec<f64> = model.variables.iter().map(|v| v.ub[0]).collect();
         let mut is: Vec<Is> = (0..n)
-            .map(|j| match lo[j] == hi[j] {
+            .map(|j| match numbers && lo[j] == hi[j] {
                 true => Is::Number(lo[j]),
                 false => Is::Itself,
             })
@@ -266,8 +267,9 @@ mod tests {
         let y = m.add_var(Continuous, -5.0, 5.0).unwrap();
         m.add_constraint(0.0, y - x, 0.0).unwrap();
         m.set_objective(Minimize, x * x * x).unwrap();
-        let less =
-            std::sync::Arc::new(Shrunk::of(&crate::kept::Kept::of(&m, None).split().0).unwrap());
+        let less = std::sync::Arc::new(
+            Shrunk::of(&crate::kept::Kept::of(&m, None).split().0, true).unwrap(),
+        );
         assert_eq!(less.model.n_vars, 1);
         let point = vec![1.5, 2.0, 1.5];
         let opts = SolveOptions {
@@ -299,7 +301,7 @@ mod tests {
         m.set_objective(Minimize, x * z - c * y + (w - 0.8).pow(2.0) + x.exp())
             .unwrap();
         let base = crate::kept::Kept::of(&m, None).split().0;
-        let less = Shrunk::of(&base).unwrap();
+        let less = Shrunk::of(&base, true).unwrap();
         // Whichever of a pair stays, two free columns are left: one of x, y, z and `k`.
         assert_eq!((less.model.n_vars, less.model.constraints.len()), (2, 1));
         let v = &less.model.variables;

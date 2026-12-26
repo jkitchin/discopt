@@ -11907,6 +11907,17 @@ class Model:
                 deterministic=bool(deterministic),
             )
 
+        def _guard_unresolved_objective(res: "SolveResult") -> None:
+            """#1551 guard at this method's tolerances (see ``solver``)."""
+            from discopt.solver import (
+                _resolve_abs_gap_tolerance,
+                _withhold_unresolved_objective_certificate,
+            )
+
+            _withhold_unresolved_objective_certificate(
+                res, self, float(gap_tolerance), _resolve_abs_gap_tolerance(abs_gap_tolerance)
+            )
+
         # ``DISCOPT_PRESOLVE_APPLY`` (default ON, ``=0`` opts out): solve the model
         # the Rust presolve's substitution pass reduces it to, and lift the point back
         # (``_presolve_apply``). Only the caller's own top-level solve, with nothing
@@ -11948,6 +11959,10 @@ class Model:
                 _t_solve0 + float(time_limit),
             )
             if _pa_result is not None:
+                # #1551 on THIS model: the inner solve judged the reduced objective (or
+                # none ran, with every column fixed), and the one reported is evaluated
+                # as written. ``3x^3 - 1e17 + 1e17`` at ``x = 2`` read 32, certified.
+                _guard_unresolved_objective(_pa_result)
                 return _pa_result
 
         # --- #1537 C: exact recentring of large-offset variables (default ON; =0 opts out) ---
@@ -12080,17 +12095,7 @@ class Model:
                 # Measured on #1551's ``6y^2 + By + C``: the inner guard saw no error
                 # and a certificate finer than the 0.039-wide enclosure of the
                 # user's objective passed. Downgrade-only, like every call of it.
-                from discopt.solver import (
-                    _resolve_abs_gap_tolerance,
-                    _withhold_unresolved_objective_certificate,
-                )
-
-                _withhold_unresolved_objective_certificate(
-                    result,
-                    self,
-                    float(gap_tolerance),
-                    _resolve_abs_gap_tolerance(abs_gap_tolerance),
-                )
+                _guard_unresolved_objective(result)
                 # #2281: the model-level guards judge facts the twin does not
                 # carry, so they run on THIS model, as on the unrecentred path. The
                 # twin writes both sides of every shifted integer, so its
@@ -12324,17 +12329,6 @@ class Model:
         # ``last_attempt_seconds()`` is EXACTLY 0.0 whenever DISCOPT_CONVEX_KERNEL is
         # off (it is reset on entry and the clock starts after the flag check), so the
         # default path subtracts a literal zero and every deadline below is unchanged.
-        def _guard_unresolved_objective(res: "SolveResult") -> None:
-            """#1551 guard at this method's tolerances (see ``solver``)."""
-            from discopt.solver import (
-                _resolve_abs_gap_tolerance,
-                _withhold_unresolved_objective_certificate,
-            )
-
-            _withhold_unresolved_objective_certificate(
-                res, self, float(gap_tolerance), _resolve_abs_gap_tolerance(abs_gap_tolerance)
-            )
-
         # #1561: the declared model, captured before any route can extend it.
         # Structure cuts (``cut_recognizer``) append auxiliary columns and rows to
         # ``self._variables``/``self._constraints`` during the solve, and presolve

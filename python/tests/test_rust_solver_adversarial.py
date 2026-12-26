@@ -217,3 +217,198 @@ def test_a_keyword_solve_fills_itself_is_refused(solver, build, name):
     m, _ = build()
     with pytest.raises(TypeError, match=f"unexpected keyword argument '{name}'"):
         m.solve(solver=solver, **{name: [1.0, 1.0]})
+
+
+# --- bounds from whole rows: a feasible model was "infeasible" ------------------------
+
+
+def _tightened(m):
+    """The box of the rules of ``nonlinear_bound_tightening``, and whether it is empty."""
+    from discopt._relax.nonlinear_bound_tightening import tighten_nonlinear_bounds
+
+    lb = np.concatenate([np.ravel(v.lb) for v in m._variables]).astype(float)
+    ub = np.concatenate([np.ravel(v.ub) for v in m._variables]).astype(float)
+    lo, hi, stats = tighten_nonlinear_bounds(m, lb, ub)
+    return lo, hi, stats.infeasible
+
+
+def _tiny_factor(m):
+    v, g, w = (
+        m.continuous("v", lb=1, ub=2),
+        m.continuous("g", lb=1, ub=2),
+        m.continuous("w", lb=0, ub=1e14),
+    )
+    m.subject_to(v * (g + 1e-13 * w) == 8)
+    return [1.0, 1.0, 7e13]
+
+
+def _tiny_rest(m):
+    v, g, w = (
+        m.continuous("v", lb=1, ub=2),
+        m.continuous("g", lb=1, ub=2),
+        m.continuous("w", lb=0, ub=1e14),
+    )
+    m.subject_to(v * g + 1e-13 * w == 8)
+    return [1.0, 1.0, 7e13]
+
+
+def _tiny_square(m):
+    v, g, w = (
+        m.continuous("v", lb=-4, ub=4),
+        m.continuous("g", lb=1, ub=2),
+        m.continuous("w", lb=0, ub=1e7),
+    )
+    m.subject_to(v**2 - g**2 - 1e-13 * w**2 == 1)
+    return [math.sqrt(12.0), 1.0, 1e7]
+
+
+def _pole_inside(m):
+    x = m.continuous("x", lb=-1e-13, ub=1)
+    m.subject_to(x**-1 <= 5)
+    return [0.5]
+
+
+def _corner_of_a_power(m):
+    x = m.continuous("x", lb=1, ub=49)
+    m.subject_to(x**-1 <= 1 / 49)
+    return [49.0]
+
+
+def _corner_of_a_root(m):
+    x = m.continuous("x", lb=1, ub=49)
+    m.subject_to(x**-0.5 <= 1 / 7)
+    return [49.0]
+
+
+def _corner_near_a_pole(m):
+    # The denominator is 1e-6 + 5e-17, of which rounding keeps one part in 1e10.
+    x = m.continuous("x", lb=1e16, ub=1e16 + 2)
+    m.subject_to(7 / (-1e-16 * x + 1.000001) <= 7000000.000429551)
+    return [1e16]
+
+
+ROWS = [
+    _tiny_factor,
+    _tiny_rest,
+    _tiny_square,
+    _pole_inside,
+    _corner_of_a_power,
+    _corner_of_a_root,
+    _corner_near_a_pole,
+]
+
+
+@pytest.mark.parametrize("row", ROWS, ids=lambda f: f.__name__)
+def test_the_rules_for_whole_rows_keep_a_feasible_point(row):
+    m = dm.Model("row")
+    point = np.array(row(m))
+    m.minimize(m._variables[0])
+    lo, hi, infeasible = _tightened(m)
+    assert not infeasible
+    slack = 1e-9 * np.maximum(1.0, np.abs(point))
+    assert np.all(lo <= point + slack) and np.all(point <= hi + slack), (lo, point, hi)
+
+
+@rust_solver
+@both_routes
+@pytest.mark.parametrize("row", ROWS, ids=lambda f: f.__name__)
+def test_a_feasible_row_is_not_certified_infeasible(solver, row):
+    m = dm.Model("row")
+    point = row(m)
+    m.minimize(m._variables[0])
+    r = m.solve(solver=solver, time_limit=10)
+    assert r.status != "infeasible"
+    assert r.bound is None or r.bound <= point[0] + 1e-6
+
+
+# --- numbers that cancel in a sum -----------------------------------------------------
+
+M = 2.0**53
+
+
+def _fixed(m, value):
+    return m.continuous("z", lb=value, ub=value)
+
+
+CANCEL = {
+    # 2^53 + 1 is no floating-point number: the 1 was lost, and -0.1629 certified.
+    "literal": (lambda m, x: x**3 + M + 1.0 - M, 1.0),
+    "column": (lambda m, x: x**3 + _fixed(m, M) + 1.0 - M, 1.0),
+    # 3 * (M / 3) is M - 1/2.
+    "product": (lambda m, x: x**3 + _fixed(m, 3.0) * (M / 3) + 1.0 - M, 0.5),
+    # The number nearest to 0.1 is 5.55e-18 above it.
+    "decimal": (lambda m, x: x**3 + 1e15 * _fixed(m, 0.1) + 0.5 - 1e14, 0.5055511151231258),
+    "coefficient": (lambda m, x: M * x**3 + x**3 - M * x**3 + 1.0, 1.0),
+}
+
+
+@rust_solver
+@both_routes
+@pytest.mark.parametrize("name", CANCEL)
+def test_a_sum_that_cancels_is_not_rounded(solver, name):
+    body, number = CANCEL[name]
+    m = dm.Model("sum")
+    x = m.continuous("x", lb=-5, ub=5)
+    m.subject_to(body(m, x) >= 0)
+    m.minimize(x)
+    _certified(m.solve(solver=solver, time_limit=60), -(number ** (1 / 3)))
+
+
+@rust_solver
+@both_routes
+@pytest.mark.parametrize("power", [1, 3], ids=["linear", "cubic"])
+def test_a_fixed_variable_counts_as_a_number(solver, power):
+    # With z = 4 the rows are x**power <= 1 and 0 == 0. 2^60 + 1 and 2^58 - 3/4 are no
+    # floating-point numbers: without the 1 the best x was 0, without the 3/4 there was
+    # no point at all.
+    m = dm.Model("fixed")
+    x = m.integer("x", lb=-3, ub=2)
+    z = _fixed(m, 4.0)
+    huge = 1e15 * x**power - 1e15 * x**power
+    m.subject_to(huge + x**power - 2.0**60 + 2.0**58 * z <= 1)
+    m.subject_to(0.75 * z - 2.0**58 * z + 2.0**60 == 3)
+    m.maximize(3 * x)
+    _certified(m.solve(solver=solver, time_limit=60), 3.0)
+
+
+@rust_solver
+@both_routes
+def test_a_function_of_a_fixed_variable_is_not_a_number(solver):
+    # e^39.65625 is 15.97 above its floating-point value. With that one the least x would
+    # be -0.2534, which the default route certified; -2.38 is a point.
+    m = dm.Model("exp")
+    x = m.continuous("x", lb=-50, ub=50)
+    z = _fixed(m, 39.65625)
+    m.subject_to(x + x**3 + dm.exp(z) - 166913147968807584.0 >= 0)
+    m.minimize(x)
+    r = m.solve(solver=solver, time_limit=5, max_nodes=200)
+    assert r.status != "infeasible"
+    assert r.bound is None or r.bound <= -2.38
+
+
+@rust_solver
+@both_routes
+def test_no_certificate_for_an_objective_floats_cannot_evaluate(solver):
+    # 3*x**3 is 24 at the one point there is, and 32 next to 1e17. The default route
+    # certified the 32; with solver="rust" some of these raised "please file an issue".
+    m = dm.Model("rounded")
+    x = m.integer("x", lb=0, ub=3)
+    m.subject_to(x == 2)
+    m.minimize(3 * x**3 - 1e17 + 1e17)
+    r = m.solve(solver=solver, time_limit=60)
+    assert int(round(float(r.x["x"]))) == 2
+    assert not r.gap_certified
+    assert r.bound is None or r.bound <= 24.0
+
+
+@rust_solver
+def test_a_bound_past_a_rounded_objective_is_no_error():
+    # The sum is 2 at x = 1 and reads 0 in floating point, below the right bound of 2.
+    m = dm.Model("past")
+    x = m.integer("x", lb=1, ub=3)
+    m.minimize(2 * x**3 - 1e17 + 1e17)
+    r = m.solve(solver="rust", time_limit=60)
+    assert r.status in ("optimal", "feasible")
+    assert r.bound is None or r.bound <= 2.0
+    if r.gap_certified:
+        assert r.objective == pytest.approx(2.0)

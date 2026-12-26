@@ -1,0 +1,886 @@
+//! Sums whose numbers cancel, added up without rounding.
+//!
+//! Every method folds the numbers of a sum, and the coefficients of one term, in floating
+//! point. `x^3 + 2^53 + 1 - 2^53` is then `x^3`, and `1.000001 - 1e-16 z` for `z = 1e16`
+//! misses its value by one part in 1e10: a search on either proves things of another model.
+//! Where the rounding can be more than [`REL`] of what is left, the sum is written with the
+//! exact total rounded once; all other sums stay as they are. A column whose bounds are equal
+//! is a number here, as it is one to every method.
+
+use crate::poly::exact;
+use crate::rewrite::moved;
+use discopt_core::bnb::point_check::operands;
+use discopt_core::expr::{
+    BinOp, ConstraintSense, ExprArena, ExprId, ExprNode, MathFunc, ModelRepr, UnOp, VarInfo,
+    VarType,
+};
+use discopt_core::presolve::directed::{next_down, next_up};
+use num_rational::BigRational;
+use num_traits::{Signed, ToPrimitive, Zero};
+use std::collections::HashMap;
+
+/// The part of a total that rounding may take.
+const REL: f64 = 1e-13;
+/// What a total made of rounding only may be worth: decimal data that was to cancel, as
+/// `8.9 + 1.5 - 10.4`, is left to the rules for that.
+const DUST: f64 = 1e-12;
+/// Terms read per node of the arena before a model is left as it is. One shared sum in
+/// another, many deep, has more terms than can be written.
+const MAX_TERMS_PER_NODE: usize = 50;
+/// Factors past which a product is a term of its own.
+const MAX_FACTORS: usize = 32;
+
+/// `model` written so that no sum cancels in floating point.
+pub(crate) struct Folded {
+    /// `None` where nothing changes.
+    pub(crate) model: Option<ModelRepr>,
+    /// A function of numbers is part of a sum that cancels. Its rounding stays, unless a
+    /// number of it is a fixed column ([`with_columns`]).
+    pub(crate) inexact: bool,
+}
+
+/// A factor as the search has it and as it is.
+#[derive(Clone)]
+struct Factor {
+    v: f64,
+    /// Roundings in `v`.
+    ops: u32,
+    /// The numbers it is the product of, or by the second kind the quotient.
+    parts: Vec<(f64, bool)>,
+}
+
+impl Factor {
+    fn one() -> Self {
+        Factor {
+            v: 1.0,
+            ops: 0,
+            parts: Vec::new(),
+        }
+    }
+
+    fn times(mut self, by: f64, divide: bool) -> Self {
+        let (v, same) = if divide {
+            let q = self.v / by;
+            (q, q.mul_add(by, -self.v) == 0.0)
+        } else {
+            let p = self.v * by;
+            (p, self.v.mul_add(by, -p) == 0.0)
+        };
+        self.v = v;
+        self.ops += u32::from(!same);
+        if by != 1.0 {
+            self.parts.push((by, divide));
+        }
+        self
+    }
+
+    fn exact(&self) -> Option<BigRational> {
+        let mut out = exact(1.0)?;
+        for &(v, divide) in &self.parts {
+            let v = exact(v)?;
+            if divide && v.is_zero() {
+                return None;
+            }
+            out = if divide { out / v } else { out * v };
+        }
+        Some(out)
+    }
+}
+
+/// What a term is but for its factor: base and exponent of each part of a product, by the
+/// number of the first node that looks the same.
+type Key = Vec<(usize, u64)>;
+
+/// The terms of a sum that are the same but for their factors.
+struct Group {
+    /// A term, and the factor within it.
+    leaf: ExprId,
+    inner: Factor,
+    factors: Vec<Factor>,
+    /// Has a value for all values of the variables, as `x^2 y` and not `ln x`.
+    everywhere: bool,
+}
+
+fn number(arena: &ExprArena, id: ExprId) -> Option<f64> {
+    match arena.get(id) {
+        ExprNode::Constant(v) => Some(*v),
+        ExprNode::ConstantArray(v, _) | ExprNode::Parameter { value: v, .. } if v.len() == 1 => {
+            Some(v[0])
+        }
+        _ => None,
+    }
+}
+
+fn is_sum(node: &ExprNode) -> bool {
+    matches!(
+        node,
+        ExprNode::SumOver { .. }
+            | ExprNode::BinaryOp {
+                op: BinOp::Add | BinOp::Sub,
+                ..
+            }
+    )
+}
+
+/// The operands, none for a variable. `None` for a node that no search covers.
+fn parts(node: &ExprNode) -> Option<Vec<ExprId>> {
+    match node {
+        ExprNode::Variable { .. } => Some(Vec::new()),
+        _ => operands(node).ok(),
+    }
+}
+
+/// What nodes that look the same share.
+#[derive(PartialEq, Eq, Hash)]
+enum Look {
+    Number(u64),
+    Column(usize),
+    Two(BinOp, usize, usize),
+    One(UnOp, usize),
+    Call(MathFunc, Vec<usize>),
+}
+
+struct Reader<'a> {
+    model: &'a ModelRepr,
+    /// The nodes that the model reads.
+    read: Vec<bool>,
+    /// The first node that looks the same as each one.
+    like: Vec<usize>,
+    /// Nodes that read no variable.
+    fixed: Vec<bool>,
+    /// The numbers: constants and columns whose bounds are equal.
+    number: Vec<Option<f64>>,
+    left: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(model: &'a ModelRepr) -> Option<Self> {
+        let arena = &model.arena;
+        let n = arena.len();
+        let mut read = vec![false; n];
+        for id in model
+            .constraints
+            .iter()
+            .map(|c| c.body)
+            .chain([model.objective])
+        {
+            read[id.0] = true;
+        }
+        for k in (0..n).rev() {
+            if !read[k] {
+                continue;
+            }
+            for part in parts(arena.get(ExprId(k)))? {
+                // Operands stand before what uses them.
+                if part.0 >= k {
+                    return None;
+                }
+                read[part.0] = true;
+            }
+        }
+        let mut like: Vec<usize> = (0..n).collect();
+        let (mut fixed, mut values) = (vec![false; n], vec![None; n]);
+        let mut first: HashMap<Look, usize> = HashMap::new();
+        for k in (0..n).filter(|&k| read[k]) {
+            let node = arena.get(ExprId(k));
+            let own = parts(node)?;
+            fixed[k] = !matches!(node, ExprNode::Variable { .. }) && own.iter().all(|p| fixed[p.0]);
+            values[k] = match node {
+                ExprNode::Variable { index, .. } => {
+                    let v = &model.variables[*index];
+                    (v.lb[0] == v.ub[0] && v.lb[0].is_finite()).then_some(v.lb[0])
+                }
+                _ => number(arena, ExprId(k)),
+            };
+            let look = match node {
+                ExprNode::Constant(v) => Look::Number(v.to_bits()),
+                ExprNode::Variable { index, .. } => Look::Column(*index),
+                ExprNode::BinaryOp { op, left, right } => {
+                    Look::Two(*op, like[left.0], like[right.0])
+                }
+                ExprNode::UnaryOp { op, operand } => Look::One(*op, like[operand.0]),
+                ExprNode::FunctionCall { func, args } => {
+                    Look::Call(*func, args.iter().map(|a| like[a.0]).collect())
+                }
+                _ => continue,
+            };
+            like[k] = *first.entry(look).or_insert(k);
+        }
+        Some(Reader {
+            model,
+            read,
+            like,
+            fixed,
+            number: values,
+            left: MAX_TERMS_PER_NODE * n.max(100),
+        })
+    }
+
+    /// `scale * x` or `x / scale` as `(scale, divide, x)`.
+    fn scaled_part(&self, node: &ExprNode) -> Option<(f64, bool, ExprId)> {
+        match node {
+            ExprNode::UnaryOp {
+                op: UnOp::Neg,
+                operand,
+            } => Some((-1.0, false, *operand)),
+            ExprNode::BinaryOp { op, left, right } => {
+                match (op, self.number[left.0], self.number[right.0]) {
+                    (BinOp::Mul, Some(c), _) => Some((c, false, *right)),
+                    (BinOp::Mul, None, Some(c)) => Some((c, false, *left)),
+                    (BinOp::Div, _, Some(c)) if c != 0.0 => Some((c, true, *left)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// The parts of a product, its numbers taken into `scale`.
+    fn key(&self, id: ExprId, scale: &mut Factor) -> Key {
+        let arena = &self.model.arena;
+        let mut parts: Vec<(usize, f64)> = Vec::new();
+        let mut open = vec![id];
+        while let Some(at) = open.pop() {
+            if parts.len() + open.len() > MAX_FACTORS {
+                *scale = Factor::one();
+                return vec![(self.like[id.0], 1f64.to_bits())];
+            }
+            let node = arena.get(at);
+            if let Some(v) = self.number[at.0] {
+                *scale = scale.clone().times(v, false);
+                continue;
+            }
+            if let Some((c, divide, rest)) = self.scaled_part(node) {
+                *scale = scale.clone().times(c, divide);
+                open.push(rest);
+                continue;
+            }
+            match node {
+                ExprNode::BinaryOp {
+                    op: BinOp::Mul,
+                    left,
+                    right,
+                } => open.extend([*right, *left]),
+                ExprNode::BinaryOp {
+                    op: BinOp::Pow,
+                    left,
+                    right,
+                } if number(arena, *right).is_some_and(|p| p > 0.0) => {
+                    parts.push((self.like[left.0], number(arena, *right).expect("checked")));
+                }
+                _ => parts.push((self.like[at.0], 1.0)),
+            }
+        }
+        parts.sort_by_key(|p| p.0);
+        let mut out: Vec<(usize, f64)> = Vec::new();
+        for (base, p) in parts {
+            match out.last_mut() {
+                Some(last) if last.0 == base => last.1 += p,
+                _ => out.push((base, p)),
+            }
+        }
+        out.into_iter().map(|(b, p)| (b, p.to_bits())).collect()
+    }
+
+    /// The numbers and the terms of the sum at `root`. `None` when there are too many.
+    fn read(&mut self, root: ExprId) -> Option<(Vec<Factor>, Vec<Group>)> {
+        let arena = &self.model.arena;
+        let mut numbers = Vec::new();
+        let mut groups: Vec<Group> = Vec::new();
+        let mut at: HashMap<Key, usize> = HashMap::new();
+        let mut open = vec![(Factor::one(), root)];
+        while let Some((by, id)) = open.pop() {
+            self.left = self.left.checked_sub(1)?;
+            let node = arena.get(id);
+            if let Some(v) = self.number[id.0] {
+                numbers.push(by.times(v, false));
+                continue;
+            }
+            if let Some((c, divide, rest)) = self.scaled_part(node) {
+                open.push((by.times(c, divide), rest));
+                continue;
+            }
+            match node {
+                ExprNode::SumOver { terms } => {
+                    open.extend(terms.iter().rev().map(|&t| (by.clone(), t)));
+                }
+                ExprNode::BinaryOp {
+                    op: op @ (BinOp::Add | BinOp::Sub),
+                    left,
+                    right,
+                } => {
+                    let sign = if *op == BinOp::Sub { -1.0 } else { 1.0 };
+                    open.push((by.clone().times(sign, false), *right));
+                    open.push((by, *left));
+                }
+                _ => {
+                    let mut inner = Factor::one();
+                    let key = self.key(id, &mut inner);
+                    let whole = (inner.parts.iter()).fold(by, |f, &(v, d)| f.times(v, d));
+                    let everywhere = key.iter().all(|&(base, p)| {
+                        matches!(arena.get(ExprId(base)), ExprNode::Variable { .. })
+                            && f64::from_bits(p).fract() == 0.0
+                    });
+                    let k = *at.entry(key).or_insert_with(|| {
+                        groups.push(Group {
+                            leaf: id,
+                            inner: inner.clone(),
+                            factors: Vec::new(),
+                            everywhere,
+                        });
+                        groups.len() - 1
+                    });
+                    let group = &mut groups[k];
+                    if group.inner.v == 0.0 {
+                        // `0 x` cannot stand for `x`.
+                        (group.leaf, group.inner) = (id, inner);
+                    }
+                    group.factors.push(whole);
+                }
+            }
+        }
+        Some((numbers, groups))
+    }
+
+    /// The largest `|term|` over the box, where it is a product of variables.
+    fn size(&self, id: ExprId) -> f64 {
+        let mut unused = Factor::one();
+        let key = self.key(id, &mut unused);
+        let part = |&(base, p): &(usize, u64)| match self.model.arena.get(ExprId(base)) {
+            ExprNode::Variable { index, .. } => {
+                let v = &self.model.variables[*index];
+                (v.lb[0].abs().max(v.ub[0].abs())).powf(f64::from_bits(p))
+            }
+            _ => f64::INFINITY,
+        };
+        key.iter().map(part).product()
+    }
+}
+
+/// How far the sum of `all` in floating point, in any order, may be from the exact one, if
+/// that is more than [`REL`] of it.
+fn loss(all: &[Factor]) -> Option<f64> {
+    // One addition is rounded in the last place of its own result.
+    if all.len() < 2 || (all.len() == 2 && all.iter().all(|f| f.ops == 0)) {
+        return None;
+    }
+    let count = all.len() as f64;
+    let of = |f: &Factor| (f64::from(f.ops) + count) * f.v.abs();
+    let loss = f64::EPSILON * all.iter().map(of).sum::<f64>();
+    let total = all.iter().map(|f| f.v).sum::<f64>().abs();
+    let kept = total - loss;
+    let small = kept > 0.0 && loss <= REL * kept;
+    (!small && !on_one_grid(all)).then_some(loss)
+}
+
+/// Whether all sums of `all` are exact: multiples of one power of two, not too many.
+fn on_one_grid(all: &[Factor]) -> bool {
+    let mut unit = f64::INFINITY;
+    for f in all.iter().filter(|f| f.v != 0.0) {
+        if f.ops > 0 || !f.v.is_normal() {
+            return false;
+        }
+        let bits = f.v.to_bits();
+        let mantissa = (bits & ((1 << 52) - 1)) | (1 << 52);
+        let exponent = ((bits >> 52) & 0x7ff) as i32 - 1075;
+        unit = unit.min(2f64.powi(exponent + mantissa.trailing_zeros() as i32));
+    }
+    all.iter().map(|f| f.v.abs()).sum::<f64>() < unit * 2f64.powi(53)
+}
+
+fn total(all: &[Factor]) -> Option<BigRational> {
+    all.iter()
+        .try_fold(BigRational::zero(), |sum, f| Some(sum + f.exact()?))
+}
+
+/// The exact total of `all` where floating point loses it, for a term of at most `size`.
+fn lost(all: &[Factor], size: impl Fn() -> f64) -> Option<BigRational> {
+    let loss = loss(all)?;
+    let sum = total(all)?;
+    let v = sum.abs().to_f64()?;
+    // Not by `v` alone: a total of 0 may be 3 in floating point.
+    let dust = v <= loss && (v + loss) * size() <= DUST;
+    (!dust).then_some(sum)
+}
+
+/// `q` in floating point, if it has a value there.
+fn rounded(q: &BigRational) -> Option<f64> {
+    let v = q.to_f64()?;
+    (v.is_finite() && (v != 0.0 || q.is_zero())).then_some(v)
+}
+
+/// `model`, whose arrays are written out, with every sum that cancels added up exactly.
+pub(crate) fn exact_sums(model: &ModelRepr) -> Folded {
+    written(model).unwrap_or(Folded {
+        model: None,
+        inexact: false,
+    })
+}
+
+fn written(model: &ModelRepr) -> Option<Folded> {
+    let old = &model.arena;
+    let mut reader = Reader::new(model)?;
+    // Sums that are not part of another one everywhere.
+    let mut top = vec![false; old.len()];
+    for k in (0..old.len()).filter(|&k| reader.read[k]) {
+        let node = old.get(ExprId(k));
+        if !is_sum(node) && reader.scaled_part(node).is_none() {
+            parts(node)?.iter().for_each(|id| top[id.0] = true);
+        }
+    }
+    top[model.objective.0] = true;
+    let mut inexact = false;
+    // The numbers of a sum that are functions of numbers, and the others.
+    let mut constant = |reader: &Reader, numbers: &[Factor], groups: &[Group]| {
+        let mut all = numbers.to_vec();
+        for g in groups.iter().filter(|g| reader.fixed[g.leaf.0]) {
+            let v = old.evaluate(g.leaf, &[]);
+            for f in &g.factors {
+                let rest = f.v / g.inner.v;
+                all.push(Factor {
+                    v: rest * v,
+                    ops: f.ops + 8,
+                    parts: Vec::new(),
+                });
+            }
+        }
+        if all.len() == numbers.len() {
+            return lost(numbers, || 1.0);
+        }
+        inexact |= loss(&all).is_some();
+        lost(numbers, || 1.0)
+    };
+    let mut new: HashMap<usize, Vec<(BigRational, ExprId)>> = HashMap::new();
+    let mut numbers_of: HashMap<usize, BigRational> = HashMap::new();
+    for k in (0..old.len()).filter(|&k| top[k]) {
+        if !is_sum(old.get(ExprId(k))) && reader.scaled_part(old.get(ExprId(k))).is_none() {
+            continue;
+        }
+        let (numbers, groups) = reader.read(ExprId(k))?;
+        let cancels = constant(&reader, &numbers, &groups).is_some()
+            || (groups.iter()).any(|g| lost(&g.factors, || reader.size(g.leaf)).is_some());
+        if cancels {
+            new.insert(k, terms(&groups)?);
+            numbers_of.insert(k, total(&numbers)?);
+        }
+    }
+    // A row with its right-hand side, which is one more number.
+    let mut rows = HashMap::new();
+    for (i, c) in model.constraints.iter().enumerate() {
+        let (mut numbers, groups) = reader.read(c.body)?;
+        numbers.push(Factor::one().times(-c.rhs, false));
+        let number = constant(&reader, &numbers, &groups).is_some();
+        if number || (groups.iter()).any(|g| lost(&g.factors, || reader.size(g.leaf)).is_some()) {
+            rows.insert(i, (terms(&groups)?, total(&numbers)?));
+        }
+    }
+    if new.is_empty() && rows.is_empty() {
+        return Some(Folded {
+            model: None,
+            inexact,
+        });
+    }
+    let mut arena = ExprArena::new();
+    let mut at: Vec<ExprId> = Vec::with_capacity(old.len());
+    for k in 0..old.len() {
+        at.push(match new.get(&k) {
+            Some(terms) => sum(&mut arena, terms, rounded(&numbers_of[&k])?, &at)?,
+            None if reader.read[k] => arena.add(moved(old.get(ExprId(k)).clone(), &at)),
+            None => ExprId(usize::MAX),
+        });
+    }
+    let mut constraints = model.constraints.clone();
+    for (i, c) in constraints.iter_mut().enumerate() {
+        c.body = match rows.get(&i) {
+            None => at[c.body.0],
+            Some((terms, number)) => {
+                let side = -number;
+                let v = rounded(&side)?;
+                // No point is lost to the last rounding. An equation has no such side.
+                let near = exact(v)?;
+                c.rhs = match c.sense {
+                    ConstraintSense::Le if near < side => next_up(v),
+                    ConstraintSense::Ge if near > side => next_down(v),
+                    _ => v,
+                };
+                sum(&mut arena, terms, 0.0, &at)?
+            }
+        };
+    }
+    let out = ModelRepr {
+        objective: at[model.objective.0],
+        arena,
+        constraints,
+        ..model.clone()
+    };
+    Some(Folded {
+        model: Some(out),
+        inexact,
+    })
+}
+
+/// `model` with a number of each function of numbers as a fixed column, and the values of
+/// these columns, which come last. The relaxations enclose a function of a column.
+pub(crate) fn with_columns(model: &ModelRepr) -> Option<(ModelRepr, Vec<f64>)> {
+    let old = &model.arena;
+    let reader = Reader::new(model)?;
+    // Nodes whose first operand is a number that becomes a column.
+    let mut reads = vec![false; old.len()];
+    for k in (0..old.len()).filter(|&k| reader.read[k] && reader.fixed[k]) {
+        let node = old.get(ExprId(k));
+        let function = matches!(
+            node,
+            ExprNode::FunctionCall { .. }
+                | ExprNode::UnaryOp { op: UnOp::Abs, .. }
+                | ExprNode::BinaryOp { op: BinOp::Pow, .. }
+        );
+        let mut at = k;
+        while let Some(&first) = parts(old.get(ExprId(at)))?.first().filter(|_| function) {
+            if number(old, first).is_some() {
+                reads[at] = true;
+            }
+            at = first.0;
+        }
+    }
+    let mut out = model.clone();
+    let mut arena = ExprArena::new();
+    let mut at: Vec<ExprId> = Vec::with_capacity(old.len());
+    let mut column: HashMap<u64, usize> = HashMap::new();
+    let mut values = Vec::new();
+    for k in 0..old.len() {
+        if !reader.read[k] {
+            at.push(ExprId(usize::MAX));
+            continue;
+        }
+        let mut node = moved(old.get(ExprId(k)).clone(), &at);
+        if reads[k] {
+            let v = number(old, *parts(old.get(ExprId(k)))?.first()?)?;
+            let index = *column.entry(v.to_bits()).or_insert_with(|| {
+                values.push(v);
+                out.variables.push(VarInfo {
+                    name: format!("number {v}"),
+                    var_type: VarType::Continuous,
+                    offset: out.n_vars,
+                    size: 1,
+                    shape: vec![],
+                    lb: vec![v],
+                    ub: vec![v],
+                });
+                out.n_vars += 1;
+                out.variables.len() - 1
+            });
+            let own = arena.add(ExprNode::Variable {
+                name: out.variables[index].name.clone(),
+                index,
+                size: 1,
+                shape: vec![],
+            });
+            match &mut node {
+                ExprNode::BinaryOp { left, .. } => *left = own,
+                ExprNode::UnaryOp { operand, .. } => *operand = own,
+                ExprNode::SumOver { terms: all } | ExprNode::FunctionCall { args: all, .. } => {
+                    all[0] = own;
+                }
+                _ => return None,
+            }
+        }
+        at.push(arena.add(node));
+    }
+    for c in &mut out.constraints {
+        c.body = at[c.body.0];
+    }
+    (out.objective, out.arena) = (at[model.objective.0], arena);
+    (!values.is_empty()).then_some((out, values))
+}
+
+/// The groups as terms. One that cancels is left out, or times 0 if it says where it has a
+/// value.
+fn terms(groups: &[Group]) -> Option<Vec<(BigRational, ExprId)>> {
+    let mut out = Vec::with_capacity(groups.len());
+    for g in groups {
+        let whole = total(&g.factors)?;
+        if !whole.is_zero() {
+            out.push((whole / g.inner.exact()?, g.leaf));
+        } else if !g.everywhere {
+            out.push((whole, g.leaf));
+        }
+    }
+    Some(out)
+}
+
+fn sum(
+    arena: &mut ExprArena,
+    terms: &[(BigRational, ExprId)],
+    number: f64,
+    at: &[ExprId],
+) -> Option<ExprId> {
+    let mut out = Vec::with_capacity(terms.len() + 1);
+    for (by, id) in terms {
+        out.push(crate::model::scaled(arena, rounded(by)?, at[id.0]));
+    }
+    if number != 0.0 || out.is_empty() {
+        out.push(arena.add(ExprNode::Constant(number)));
+    }
+    Some(crate::model::sum_of(arena, out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{solve, Expr, Model, SolveOptions, SolveStatus, Var, VarType::Continuous};
+    use discopt_core::expr::ObjectiveSense::{Maximize, Minimize};
+
+    const M: f64 = 9007199254740992.0; // 2^53
+
+    fn repr(m: &Model) -> ModelRepr {
+        crate::kept::Kept::of(m, None).split().0
+    }
+
+    /// The least `x` in `[-5, 5]` with `row >= 0`.
+    fn least(row: impl Fn(&mut Model, Var) -> Expr) -> f64 {
+        let mut m = Model::new();
+        let x = m.add_var(Continuous, -5.0, 5.0).unwrap();
+        let body = row(&mut m, x);
+        m.add_constraint(0.0, body, f64::INFINITY).unwrap();
+        m.set_objective(Minimize, x).unwrap();
+        let found = solve(&repr(&m), &SolveOptions::default()).unwrap();
+        assert_eq!(found.status, SolveStatus::Optimal);
+        assert!(found.bound.unwrap() <= found.objective.unwrap());
+        found.objective.unwrap()
+    }
+
+    fn fixed(m: &mut Model, v: f64) -> Var {
+        m.add_var(Continuous, v, v).unwrap()
+    }
+
+    /// Each of these was solved to optimality at another value.
+    #[test]
+    fn numbers_and_coefficients_that_cancel_are_not_rounded() {
+        let near = |a: f64, b: f64| assert!((a - b).abs() < 1e-6, "{a} is not {b}");
+        near(least(|_, x| x.pow(3.0) + M + 1.0 - M), -1.0);
+        near(
+            least(|_, x| M * x.pow(3.0) + x.pow(3.0) - M * x.pow(3.0) + 1.0),
+            -1.0,
+        );
+        near(least(|m, x| x.pow(3.0) + fixed(m, M) + 1.0 - M), -1.0);
+        // 3 (M / 3) is M - 1/2.
+        near(
+            least(|m, x| x.pow(3.0) + (M / 3.0) * fixed(m, 3.0) + 1.0 - M),
+            -f64::cbrt(0.5),
+        );
+        // The nearest number to 0.1 is above it by 5.55e-18.
+        let off = 0.5 + 0.00555111512312578;
+        near(
+            least(|m, x| x.pow(3.0) + 1e15 * fixed(m, 0.1) + 0.5 - 1e14),
+            -f64::cbrt(off),
+        );
+        // Two columns that are the first.
+        let copies = |m: &mut Model, x: Var| {
+            let [y, z] = [(); 2].map(|()| m.add_var(Continuous, -5.0, 5.0).unwrap());
+            m.add_constraint(0.0, y - x, 0.0).unwrap();
+            m.add_constraint(0.0, z - x, 0.0).unwrap();
+            x.pow(3.0) + M * y + x - M * z + 1.0
+        };
+        near(least(copies), -0.6823278038280193);
+    }
+
+    /// The numbers of a linear body, which the model adds up when it is given.
+    #[test]
+    fn a_linear_body_is_read_without_rounding() {
+        let near = |a: f64, b: f64| assert!((a - b).abs() < 1e-6, "{a} is not {b}");
+        near(least(|_, x| x + M + 1.0 - M), -1.0);
+        near(least(|_, x| M * x + x - M * x + 2.0), -2.0);
+        near(least(|_, x| (Expr::from(M) + 1.0 - M) * x + 2.0), -2.0);
+        near(least(|_, x| (x + 3.0) / (Expr::from(M) + 2.0 - M)), -3.0);
+        near(least(|_, x| x + (Expr::from(M) + 1.0 - M).max(0.5)), -1.0);
+        near(
+            least(|_, x| x + (Expr::from(M) + 1.0 - M).exp()),
+            -std::f64::consts::E,
+        );
+        near(
+            least(|_, x| x * Expr::from(2.0).sqrt() + 0.1 + 0.2 - 0.3),
+            0.0,
+        );
+        near(
+            least(|_, x| x + Expr::from(2.0).sqrt() - Expr::from(2.0).sqrt()),
+            0.0,
+        );
+    }
+
+    /// A column with one value is a number in the sums too, also where that is 0.
+    #[test]
+    fn fixed_columns_are_added_up_with_the_numbers() {
+        let near = |a: f64, b: f64| assert!((a - b).abs() < 1e-6, "{a} is not {b}");
+        near(least(|m, x| x + (M / 4.0) * fixed(m, 4.0) + 1.0 - M), -1.0);
+        near(
+            least(|m, x| x + (M / 16.0) * fixed(m, 4.0).pow(2.0) + 1.0 - M),
+            -1.0,
+        );
+        near(
+            least(|m, x| x.pow(3.0) + (M / 4.0) * fixed(m, 4.0) + 1.0 - M),
+            -1.0,
+        );
+        let product = |m: &mut Model, x: Var| {
+            let (y, z) = (m.add_var(Continuous, 1.0, 2.0).unwrap(), fixed(m, 0.0));
+            z * x * y + M * (x * y) + x * y + 2.0 - M * (x * y)
+        };
+        near(least(product), -2.0);
+        let product = |m: &mut Model, x: Var| {
+            let (y, z) = (m.add_var(Continuous, 1.0, 2.0).unwrap(), fixed(m, 4.0));
+            (M / 4.0) * (z * x) * y + x * y + 2.0 - M * (x * y)
+        };
+        near(least(product), -2.0);
+    }
+
+    #[test]
+    fn a_term_that_cancels_keeps_its_domain() {
+        let found = least(|_, x| x + M * x.log() + M + 1.0 - M - M * x.log());
+        assert!(found >= 0.0, "{found}");
+        let root = |x: Var| M * (x - 1.0).sqrt();
+        let found = least(|_, x| x.pow(3.0) + root(x) + M + 1.0 - M - root(x));
+        assert!((found - 1.0).abs() < 1e-5, "{found}");
+    }
+
+    /// `e^z` for `z = 39.65625` is 15.97 above the nearest number, `E`. With that number in
+    /// its place the least `x` would be -0.25, and -2.39 is a point.
+    #[test]
+    fn a_function_of_a_number_is_enclosed_in_a_sum_that_cancels() {
+        const Z: f64 = 39.65625;
+        const E: f64 = 166913147968807584.0;
+        let column = |m: &mut Model| fixed(m, Z).exp();
+        let number = |_: &mut Model| Expr::from(Z).exp();
+        let inner = |_: &mut Model| (Expr::from(Z / 2.0) * 2.0).exp();
+        for exp in [&column as &dyn Fn(&mut Model) -> Expr, &number, &inner] {
+            let mut m = Model::new();
+            let x = m.add_var(Continuous, -50.0, 50.0).unwrap();
+            let body = x + x.pow(3.0) + exp(&mut m) - E;
+            m.add_constraint(0.0, body, f64::INFINITY).unwrap();
+            m.set_objective(Minimize, x).unwrap();
+            let opts = SolveOptions {
+                max_nodes: 200,
+                ..SolveOptions::default()
+            };
+            let model = repr(&m);
+            let found = solve(&model, &opts).unwrap();
+            assert_ne!(found.status, SolveStatus::Infeasible);
+            assert!(found.bound.is_none_or(|b| b <= -2.38), "{:?}", found.bound);
+            assert!(found.x.is_none_or(|x| x.len() == model.n_vars));
+        }
+    }
+
+    #[test]
+    fn a_sum_without_cancellation_stays_as_it_is() {
+        let mut m = Model::new();
+        let x = m.add_var(Continuous, -5.0, 5.0).unwrap();
+        let y = m.add_var(Continuous, -5.0, 5.0).unwrap();
+        let body = 0.1 * x + 0.2 * x - 0.3 * x + 8.9 + 1.5 - 10.4 + y.exp() * x;
+        m.add_constraint(0.0, body, 7.3).unwrap();
+        m.add_constraint(0.0, 3.0 * x - x - 2.0 * x + y * x + 1e9, 3e9)
+            .unwrap();
+        m.set_objective(Maximize, 0.7 * x * y + 0.1 + 0.7 + x * y)
+            .unwrap();
+        assert!(exact_sums(&repr(&m)).model.is_none());
+    }
+
+    /// The value of the body at whole numbers, without rounding.
+    fn value(arena: &ExprArena, id: ExprId, x: &[i64]) -> BigRational {
+        let of = |id| value(arena, id, x);
+        match arena.get(id) {
+            ExprNode::Constant(v) => exact(*v).unwrap(),
+            ExprNode::Variable { index, .. } => exact(x[*index] as f64).unwrap(),
+            ExprNode::UnaryOp { operand, .. } => -of(*operand),
+            ExprNode::SumOver { terms } => terms.iter().map(|&t| of(t)).sum(),
+            ExprNode::BinaryOp { op, left, right } => match op {
+                BinOp::Add => of(*left) + of(*right),
+                BinOp::Sub => of(*left) - of(*right),
+                BinOp::Mul => of(*left) * of(*right),
+                BinOp::Div => of(*left) / of(*right),
+                BinOp::Pow => of(*left).pow(number(arena, *right).unwrap() as i32),
+            },
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Bodies of numbers of many sizes: the written ones differ by the rounding of a total.
+    #[test]
+    fn written_sums_have_the_exact_value() {
+        let mut state = 7u64;
+        let mut dice = move |n: u64| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) % n
+        };
+        let big = [M, -M, M, -M, 1e15, -1e15, 1.0, 3.0, 0.1, -7.0, 1e-16, 1e8];
+        let mut changed = 0;
+        for _ in 0..6000 {
+            let mut m = Model::new();
+            for _ in 0..3 {
+                m.add_var(Continuous, -9.0, 9.0).unwrap();
+            }
+            let mut old = repr(&m);
+            let a = &mut old.arena;
+            let v: Vec<ExprId> = (0..3)
+                .map(|index| {
+                    a.add(ExprNode::Variable {
+                        name: format!("x{index}"),
+                        index,
+                        size: 1,
+                        shape: vec![],
+                    })
+                })
+                .collect();
+            let numbers: Vec<ExprId> = (big.iter().chain([&2.0]))
+                .map(|&c| a.add(ExprNode::Constant(c)))
+                .collect();
+            let mut two = |op, left, right| a.add(ExprNode::BinaryOp { op, left, right });
+            let mut body = v[0];
+            for _ in 0..3 + dice(6) {
+                let c = numbers[dice(12) as usize];
+                let (i, j) = (v[dice(2) as usize], v[dice(2) as usize]);
+                let term = match dice(6) {
+                    0 | 1 => c,
+                    2 => two(BinOp::Mul, c, i),
+                    3 => {
+                        let first = two(BinOp::Mul, c, i);
+                        two(BinOp::Mul, first, j)
+                    }
+                    4 => {
+                        let last = two(BinOp::Mul, i, c);
+                        two(BinOp::Mul, j, last)
+                    }
+                    _ => {
+                        let square = two(BinOp::Pow, i, numbers[12]);
+                        let more = two(BinOp::Mul, c, square);
+                        two(BinOp::Div, more, numbers[7])
+                    }
+                };
+                let op = if dice(2) == 0 { BinOp::Add } else { BinOp::Sub };
+                body = two(op, body, term);
+            }
+            crate::model::push_sides(&mut old.constraints, body, 0.0, f64::INFINITY, "c");
+            let Some(new) = exact_sums(&old).model else {
+                continue;
+            };
+            changed += 1;
+            for _ in 0..5 {
+                let x: Vec<i64> = (0..3).map(|_| dice(19) as i64 - 9).collect();
+                for (a, b) in old.constraints.iter().zip(&new.constraints) {
+                    let a = value(&old.arena, a.body, &x) - exact(a.rhs).unwrap();
+                    let got = value(&new.arena, b.body, &x) - exact(b.rhs).unwrap();
+                    // Each total is rounded once, relative to itself.
+                    let parts = (new.arena.get(b.body), b.rhs.abs());
+                    let terms: BigRational = match parts.0 {
+                        ExprNode::SumOver { terms } => {
+                            terms.iter().map(|&t| value(&new.arena, t, &x).abs()).sum()
+                        }
+                        _ => value(&new.arena, b.body, &x).abs(),
+                    };
+                    let room = (terms + exact(parts.1).unwrap()) * exact(4.5e-16).unwrap();
+                    assert!((a - got).abs() <= room);
+                }
+            }
+        }
+        assert!(changed > 100, "{changed}");
+    }
+}

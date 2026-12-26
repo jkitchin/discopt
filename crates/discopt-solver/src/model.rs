@@ -5,6 +5,7 @@ use crate::disjunct::{Parts, Writing};
 use crate::formula::{Formula, Node};
 use crate::kept::{Kept, Part, Places};
 use crate::logic::{name_rows, Group, Logic, LogicRow, Lowered};
+use crate::poly::exact;
 use crate::pounce_local::{check_options, OptionFault};
 use crate::relaxation::{solve_after, First};
 use discopt_core::bnb::elementary::Elementary;
@@ -16,6 +17,8 @@ use discopt_core::expr::{
     ObjectiveSense, UnOp, VarInfo, VarType,
 };
 use discopt_core::operator::{Operator, Registration};
+use num_rational::BigRational;
+use num_traits::ToPrimitive;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub, SubAssign};
@@ -515,55 +518,74 @@ pub(crate) struct Body {
 }
 
 impl Body {
-    /// Read `expr`, whose variables have been checked.
+    /// Read `expr`, whose variables have been checked. Its numbers are folded in floating
+    /// point, and exactly where that loses one: `x + 2^53 + 1 - 2^53` is `x + 1`.
     fn of(expr: &Expr) -> Result<Body, ModelError> {
-        /// A subexpression: where its tokens start, and its split.
-        struct Part {
-            start: usize,
-            body: Body,
+        let body = (Self::read::<Near>(expr, true))
+            .or_else(|| Self::read::<Exact>(expr, true))
+            .or_else(|| Self::read::<Exact>(expr, false))
+            .expect("exact numbers are not rough");
+        if body.terms.iter().any(|t| !usable(t.1)) || !usable(body.constant) {
+            return Err(ModelError::BadNumber("a coefficient".into()));
         }
-        impl Part {
-            fn constant(&self) -> Option<f64> {
-                let b = &self.body;
-                (b.terms.is_empty() && b.nonlinear.is_none()).then_some(b.constant)
+        Ok(body)
+    }
+
+    /// `None` if a number of the body is rough. A function of a number is one too with
+    /// `functions`, and else a part of the nonlinear rest.
+    fn read<N: Number>(expr: &Expr, functions: bool) -> Option<Body> {
+        /// A subexpression: where its tokens start, and its split.
+        struct Part<N> {
+            start: usize,
+            terms: Vec<(usize, N)>,
+            constant: N,
+            nonlinear: Option<Expr>,
+        }
+        impl<N: Number> Part<N> {
+            /// `Some(None)` for what is no number, `None` for a rough one.
+            fn number(&self) -> Option<Option<N>> {
+                if !self.terms.is_empty() || self.nonlinear.is_some() {
+                    return Some(None);
+                }
+                (!self.constant.rough()).then(|| Some(self.constant.clone()))
             }
             /// Apply `f` to every coefficient and `tail` to the nonlinear rest.
-            fn map(mut self, f: impl Fn(f64) -> f64, tail: &[Token]) -> Part {
-                self.body.constant = f(self.body.constant);
-                self.body.terms.iter_mut().for_each(|t| t.1 = f(t.1));
-                if let Some(e) = &mut self.body.nonlinear {
+            fn map(mut self, f: impl Fn(&N) -> N, tail: &[Token]) -> Self {
+                self.constant = f(&self.constant);
+                self.terms.iter_mut().for_each(|t| t.1 = f(&t.1));
+                if let Some(e) = &mut self.nonlinear {
                     e.tokens.extend_from_slice(tail);
                 }
                 self
             }
         }
-        let whole = |from: usize, to: usize| Part {
-            start: from,
-            body: Body {
-                nonlinear: Some(Expr {
-                    tokens: expr.tokens[from..=to].to_vec(),
-                }),
-                ..Body::default()
-            },
-        };
-        let value = |start: usize, constant: f64| Part {
+        let value = |start: usize, constant: N| Part {
             start,
-            body: Body {
-                constant,
-                ..Body::default()
-            },
+            terms: Vec::new(),
+            constant,
+            nonlinear: None,
         };
-        let mut stack: Vec<Part> = Vec::new();
-        let pop = |stack: &mut Vec<Part>| stack.pop().expect("a well-formed expression");
+        let whole = |from: usize, to: usize| Part {
+            nonlinear: Some(Expr {
+                tokens: expr.tokens[from..=to].to_vec(),
+            }),
+            ..value(from, N::of(0.0))
+        };
+        let called = |start: usize, k: usize, v: f64| match functions && v.is_finite() {
+            true => value(start, N::rounded(v)),
+            false => whole(start, k),
+        };
+        let mut stack: Vec<Part<N>> = Vec::new();
+        let pop = |stack: &mut Vec<Part<N>>| stack.pop().expect("a well-formed expression");
         for (k, token) in expr.tokens.iter().enumerate() {
             let part = match *token {
-                Token::Const(v) => value(k, v),
+                Token::Const(v) => value(k, N::of(v)),
                 Token::Var(v) => {
-                    let mut p = value(k, 0.0);
-                    p.body.terms.push((v.slot, 1.0));
+                    let mut p = value(k, N::of(0.0));
+                    p.terms.push((v.slot, N::of(1.0)));
                     p
                 }
-                Token::Neg => pop(&mut stack).map(|v| -v, &[Token::Neg]),
+                Token::Neg => pop(&mut stack).map(N::minus, &[Token::Neg]),
                 Token::Call(_) | Token::Own(_) => {
                     let func = match token {
                         Token::Call(func) => *func,
@@ -571,51 +593,54 @@ impl Body {
                         _ => unreachable!("the arm above"),
                     };
                     let arg = pop(&mut stack);
-                    match arg.constant().map(|v| fold(func, v)) {
-                        Some(v) if v.is_finite() => value(arg.start, v),
-                        _ => whole(arg.start, k),
+                    match arg.number()? {
+                        Some(v) => called(arg.start, k, fold(func, v.value())),
+                        None => whole(arg.start, k),
                     }
                 }
                 Token::Pick(func) => {
                     let (r, l) = (pop(&mut stack), pop(&mut stack));
-                    match (l.constant(), r.constant()) {
-                        (Some(a), Some(b)) if func == MathFunc::Max => value(l.start, a.max(b)),
-                        (Some(a), Some(b)) => value(l.start, a.min(b)),
+                    match (l.number()?, r.number()?) {
+                        (Some(a), Some(b)) => {
+                            let most = func == MathFunc::Max;
+                            value(l.start, if a.below(&b) == most { b } else { a })
+                        }
                         _ => whole(l.start, k),
                     }
+                }
+                Token::Bin(op @ (BinOp::Add | BinOp::Sub)) => {
+                    let r = match op {
+                        BinOp::Sub => pop(&mut stack).map(N::minus, &[Token::Neg]),
+                        _ => pop(&mut stack),
+                    };
+                    let mut sum = pop(&mut stack);
+                    sum.constant = sum.constant.plus(&r.constant);
+                    sum.terms.extend(r.terms);
+                    sum.nonlinear = match (sum.nonlinear, r.nonlinear) {
+                        (Some(a), Some(b)) => Some(a.join(BinOp::Add, b)),
+                        (a, b) => a.or(b),
+                    };
+                    sum
                 }
                 Token::Bin(op) => {
                     let (r, l) = (pop(&mut stack), pop(&mut stack));
                     let start = l.start;
-                    let factor = |v: f64| [Token::Const(v), Token::Bin(BinOp::Mul)];
-                    let mut part = match (op, l.constant(), r.constant()) {
-                        (BinOp::Add | BinOp::Sub, ..) => {
-                            let r = match op {
-                                BinOp::Sub => r.map(|v| -v, &[Token::Neg]),
-                                _ => r,
-                            };
-                            let (mut sum, r) = (l, r.body);
-                            sum.body.constant += r.constant;
-                            sum.body.terms.extend(r.terms);
-                            sum.body.nonlinear = match (sum.body.nonlinear, r.nonlinear) {
-                                (Some(a), Some(b)) => Some(a.join(BinOp::Add, b)),
-                                (a, b) => a.or(b),
-                            };
-                            sum
-                        }
+                    let factor = |c: &N| [Token::Const(c.value()), Token::Bin(BinOp::Mul)];
+                    let mut part = match (op, l.number()?, r.number()?) {
                         // A nonlinear part times zero keeps its domain.
-                        (BinOp::Mul, Some(c), _) if c != 0.0 || r.body.nonlinear.is_none() => {
-                            r.map(|v| c * v, &factor(c))
+                        (BinOp::Mul, Some(c), _) if !c.is(0.0) || r.nonlinear.is_none() => {
+                            r.map(|v| v.times(&c), &factor(&c))
                         }
-                        (BinOp::Mul, _, Some(c)) if c != 0.0 || l.body.nonlinear.is_none() => {
-                            l.map(|v| v * c, &factor(c))
+                        (BinOp::Mul, _, Some(c)) if !c.is(0.0) || l.nonlinear.is_none() => {
+                            l.map(|v| v.times(&c), &factor(&c))
                         }
-                        (BinOp::Div, _, Some(c)) if c != 0.0 => {
-                            l.map(|v| v / c, &[Token::Const(c), Token::Bin(BinOp::Div)])
+                        (BinOp::Div, _, Some(c)) if !c.is(0.0) => {
+                            let tail = [Token::Const(c.value()), Token::Bin(BinOp::Div)];
+                            l.map(|v| v.over(&c), &tail)
                         }
-                        (BinOp::Pow, _, Some(1.0)) => l,
-                        (BinOp::Pow, Some(a), Some(p)) if a.powf(p).is_finite() => {
-                            value(start, a.powf(p))
+                        (BinOp::Pow, _, Some(p)) if p.is(1.0) => l,
+                        (BinOp::Pow, Some(a), Some(p)) => {
+                            called(start, k, a.value().powf(p.value()))
                         }
                         _ => whole(start, k),
                     };
@@ -625,12 +650,17 @@ impl Body {
             };
             stack.push(part);
         }
-        let mut body = pop(&mut stack).body;
-        body.terms = merged(body.terms);
-        if body.terms.iter().any(|t| !usable(t.1)) || !usable(body.constant) {
-            return Err(ModelError::BadNumber("a coefficient".into()));
+        let last = pop(&mut stack);
+        let terms = merged(last.terms);
+        if last.constant.rough() || terms.iter().any(|t| t.1.rough()) {
+            return None;
         }
-        Ok(body)
+        let terms = terms.into_iter().map(|(slot, c)| (slot, c.value()));
+        Some(Body {
+            terms: terms.filter(|t| t.1 != 0.0).collect(),
+            constant: last.constant.value(),
+            nonlinear: last.nonlinear,
+        })
     }
 
     fn set(&mut self, slot: usize, value: f64) {
@@ -738,21 +768,165 @@ pub(crate) fn sum_of(arena: &mut ExprArena, terms: Vec<ExprId>) -> ExprId {
     }
 }
 
-/// `terms` with each slot once, in first-seen order, and no zero.
-fn merged(terms: Vec<(usize, f64)>) -> Vec<(usize, f64)> {
+/// `terms` with each slot once, in first-seen order.
+fn merged<N: Number>(terms: Vec<(usize, N)>) -> Vec<(usize, N)> {
     let mut at: HashMap<usize, usize> = HashMap::with_capacity(terms.len());
-    let mut out: Vec<(usize, f64)> = Vec::with_capacity(terms.len());
+    let mut out: Vec<(usize, N)> = Vec::with_capacity(terms.len());
     for (slot, v) in terms {
         match at.get(&slot) {
-            Some(&k) => out[k].1 += v,
+            Some(&k) => out[k].1 = out[k].1.plus(&v),
             None => {
                 at.insert(slot, out.len());
                 out.push((slot, v));
             }
         }
     }
-    out.retain(|t| t.1 != 0.0);
     out
+}
+
+/// A coefficient while an expression is read.
+trait Number: Clone {
+    fn of(v: f64) -> Self;
+    /// `v` as the value of a function, which is rounded.
+    fn rounded(v: f64) -> Self;
+    fn plus(&self, other: &Self) -> Self;
+    fn minus(&self) -> Self;
+    fn times(&self, other: &Self) -> Self;
+    fn over(&self, other: &Self) -> Self;
+    fn below(&self, other: &Self) -> bool;
+    fn is(&self, v: f64) -> bool;
+    /// Whether what it may be off by counts next to it.
+    fn rough(&self) -> bool;
+    fn value(&self) -> f64;
+}
+
+/// The part of a number that rounding may take.
+const ROUGH: f64 = 1e-13;
+
+/// A floating-point number, and what rounding may have cost.
+#[derive(Clone, Copy)]
+struct Near {
+    v: f64,
+    off: f64,
+}
+
+impl Near {
+    fn new(v: f64, exact: bool, off: f64) -> Self {
+        let own = if exact { 0.0 } else { v.abs() * f64::EPSILON };
+        Near { v, off: off + own }
+    }
+}
+
+impl Number for Near {
+    fn of(v: f64) -> Self {
+        Near { v, off: 0.0 }
+    }
+    fn rounded(v: f64) -> Self {
+        Near::new(v, false, v.abs() * f64::EPSILON)
+    }
+    fn plus(&self, o: &Self) -> Self {
+        let v = self.v + o.v;
+        // The error of a sum, by Knuth.
+        let from = v - self.v;
+        let lost = (self.v - (v - from)) + (o.v - from);
+        Near::new(v, lost == 0.0, self.off + o.off)
+    }
+    fn minus(&self) -> Self {
+        Near {
+            v: -self.v,
+            ..*self
+        }
+    }
+    fn times(&self, o: &Self) -> Self {
+        let v = self.v * o.v;
+        let off = self.v.abs() * o.off + o.v.abs() * self.off + self.off * o.off;
+        Near::new(v, self.v.mul_add(o.v, -v) == 0.0, off)
+    }
+    fn over(&self, o: &Self) -> Self {
+        let v = self.v / o.v;
+        // The divisor is not rough, so this is the first order and more.
+        let off = 2.0 * (self.off + v.abs() * o.off) / o.v.abs();
+        Near::new(v, v.mul_add(o.v, -self.v) == 0.0, off)
+    }
+    fn below(&self, o: &Self) -> bool {
+        self.v < o.v
+    }
+    fn is(&self, v: f64) -> bool {
+        self.v == v
+    }
+    fn rough(&self) -> bool {
+        self.off > ROUGH * self.v.abs()
+    }
+    fn value(&self) -> f64 {
+        self.v
+    }
+}
+
+/// An exact number, but for the functions in it.
+#[derive(Clone)]
+struct Exact {
+    v: BigRational,
+    off: f64,
+}
+
+impl Number for Exact {
+    fn of(v: f64) -> Self {
+        Exact {
+            v: exact(v).expect("a number of an expression is finite"),
+            off: 0.0,
+        }
+    }
+    fn rounded(v: f64) -> Self {
+        Exact {
+            off: 2.0 * v.abs() * f64::EPSILON,
+            ..Exact::of(v)
+        }
+    }
+    fn plus(&self, o: &Self) -> Self {
+        Exact {
+            v: &self.v + &o.v,
+            off: self.off + o.off,
+        }
+    }
+    fn minus(&self) -> Self {
+        Exact {
+            v: -&self.v,
+            off: self.off,
+        }
+    }
+    fn times(&self, o: &Self) -> Self {
+        let size = |a: &Exact| a.value().abs();
+        Exact {
+            v: &self.v * &o.v,
+            off: match self.off + o.off {
+                0.0 => 0.0,
+                _ => size(self) * o.off + size(o) * self.off + self.off * o.off,
+            },
+        }
+    }
+    fn over(&self, o: &Self) -> Self {
+        let v = &self.v / &o.v;
+        let size = v.to_f64().unwrap_or(f64::INFINITY).abs();
+        Exact {
+            v,
+            off: match self.off + o.off {
+                0.0 => 0.0,
+                _ => 2.0 * (self.off + size * o.off) / o.value().abs(),
+            },
+        }
+    }
+    fn below(&self, o: &Self) -> bool {
+        self.v < o.v
+    }
+    fn is(&self, v: f64) -> bool {
+        self.v == Exact::of(v).v
+    }
+    fn rough(&self) -> bool {
+        self.off > 0.0 && self.off > ROUGH * self.value().abs()
+    }
+    fn value(&self) -> f64 {
+        self.v.to_f64().unwrap_or(f64::INFINITY)
+    }
 }
 
 fn usable(v: f64) -> bool {
