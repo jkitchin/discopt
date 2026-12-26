@@ -16,7 +16,7 @@
 //!   Grossmann 1993; Zamora & Grossmann 1999). A side is taken from the
 //!   Neumaier-Shcherbina bound of the probe, never from its vertex.
 
-use crate::bnb::obbt_sweep::probe_safe_bound;
+use crate::bnb::obbt_sweep::certified_probe;
 use crate::bnb::spatial_kernel::{
     assemble_node_lp_with_cuts, solve_spatial_node_tol, EnvTerm, FixedRow, SpatialKernelSpec,
 };
@@ -287,8 +287,10 @@ impl Work<'_> {
                     opts,
                 );
                 self.done.lps += 1;
-                let safe =
-                    probe_safe_bound(&sol, &lp.sp, &c, lp.m, lp.n_total, &lp.b, &lp.l, &lp.u);
+                let (safe, extra) = certified_probe(
+                    &sol, &lp.sp, &c, lp.m, lp.n_total, &lp.b, &lp.l, &lp.u, opts,
+                );
+                self.done.lps += extra;
                 c[j] = 0.0;
                 if sol.status == LpStatus::Optimal {
                     for k in 0..self.spec.n_orig {
@@ -499,6 +501,67 @@ mod tests {
             }
         }
         assert!(kept > 1000, "{kept}");
+    }
+
+    /// `2 x - x^2 + 4 y - y^2` over the triangle `x, y >= 0`, `x - 4 y >= -8`, `3 x - y <= 9`
+    /// (#2925). A poor point bounds nothing, the rows bound both variables, and the
+    /// probes that find so end on a basis whose dual proves nothing for the rounding in it.
+    #[test]
+    fn rows_that_bound_an_open_variable_close_it_without_help_of_the_cutoff() {
+        let mut a = ExprArena::new();
+        let [x, y] = [0, 1].map(|index| {
+            a.add(ExprNode::Variable {
+                name: format!("x{index}"),
+                index,
+                size: 1,
+                shape: vec![],
+            })
+        });
+        let [one, two, three, four] = [1.0, 2.0, 3.0, 4.0].map(|v| a.add(ExprNode::Constant(v)));
+        let mut op = |op, left, right| a.add(ExprNode::BinaryOp { op, left, right });
+        let (x2, y2) = (op(BinOp::Pow, x, two), op(BinOp::Pow, y, two));
+        let (tx, fy) = (op(BinOp::Mul, two, x), op(BinOp::Mul, four, y));
+        let (a1, a2) = (op(BinOp::Sub, tx, x2), op(BinOp::Sub, fy, y2));
+        let objective = op(BinOp::Add, a1, a2);
+        let left = op(BinOp::Sub, x, fy);
+        let (x3, y1) = (op(BinOp::Mul, three, x), op(BinOp::Mul, one, y));
+        let right = op(BinOp::Sub, x3, y1);
+        let row = |body, sense, rhs| ConstraintRepr {
+            body,
+            sense,
+            rhs,
+            name: None,
+        };
+        let m = ModelRepr {
+            arena: a,
+            objective,
+            objective_sense: ObjectiveSense::Minimize,
+            constraints: vec![
+                row(left, ConstraintSense::Ge, -8.0),
+                row(right, ConstraintSense::Le, 9.0),
+            ],
+            variables: (0..2)
+                .map(|i| VarInfo {
+                    name: format!("x{i}"),
+                    var_type: VarType::Continuous,
+                    offset: i,
+                    size: 1,
+                    shape: vec![],
+                    lb: vec![0.0],
+                    ub: vec![f64::INFINITY],
+                })
+                .collect(),
+            n_vars: 2,
+        };
+        let b = build_spatial_spec(&m, &[0.0; 2], &[f64::INFINITY; 2], None).unwrap();
+        for cutoff in [None, Some(5e-9), Some(0.0)] {
+            let lp = SimplexOptions::default();
+            let (lo, hi, did) = tighten_root(&b.spec, cutoff, &lp, None).expect("a gain");
+            assert_eq!(did.closed, 2);
+            assert!(hi[0] < 4.001 && hi[1] < 3.001, "{hi:?}");
+            // The corner (4, 3) is the optimum.
+            assert!(lo[0] <= 4.0 && 4.0 <= hi[0] && lo[1] <= 3.0 && 3.0 <= hi[1]);
+        }
     }
 
     /// Without a point there is no cutoff, and nothing proves an end of a free variable.

@@ -297,8 +297,11 @@ fn propagate_product(
     let (b_lo, b_hi) =
         clip_form_interval(form_interval(b_cols, b_coeffs, b_const, lo, hi), ranges[1]);
     let mut changed = false;
-    // Forward: w ∈ [A]·[B].
-    if a_lo.is_finite() && a_hi.is_finite() && b_lo.is_finite() && b_hi.is_finite() {
+    // Forward: w ∈ [A]·[B]. An open end still leaves a range: `x y >= 100` for `x >= 1000`
+    // and `y >= 0.1` (#2925). `0 * inf` is NaN and skipped: where the range has a limit
+    // there, another corner has it too.
+    let finite = [a_lo, a_hi, b_lo, b_hi].iter().all(|v| v.is_finite());
+    if finite || crate::bnb::mccormick_patch::half_open_range_enabled() {
         let (mut plo, mut phi) = (f64::INFINITY, f64::NEG_INFINITY);
         for (x, y) in [(a_lo, b_lo), (a_lo, b_hi), (a_hi, b_lo), (a_hi, b_hi)] {
             let (pl, ph) = (mul_down(x, y), mul_up(x, y));
@@ -1054,6 +1057,54 @@ mod tests {
             obbt_candidates: vec![],
             obj_floor: None,
         }
+    }
+
+    /// #2925: a product keeps a range where a factor has an open end, no sampled product
+    /// leaves it, and the ends that have one are found.
+    #[test]
+    fn a_product_with_an_open_factor_has_a_range_2925() {
+        let mut spec = empty_spec(3);
+        spec.terms = vec![EnvTerm::Bilinear { i: 0, j: 1, w: 2 }];
+        let inf = 1e20;
+        let ends = [
+            (-inf, inf),
+            (0.0, inf),
+            (3.0, inf),
+            (-2.0, inf),
+            (-inf, 0.0),
+            (-inf, -3.0),
+            (-inf, 2.0),
+            (0.0, 0.0),
+            (0.5, 4.0),
+            (-1.0, 4.0),
+            (-4.0, -0.5),
+        ];
+        let (mut sampled, mut closed) = (0, 0);
+        for a in ends {
+            for b in ends {
+                let (mut lo, mut hi) = (vec![a.0, b.0, -inf], vec![a.1, b.1, inf]);
+                assert!(propagate_spec_fixpoint(&spec, &mut lo, &mut hi, None, 5));
+                closed += usize::from(lo[2] > -inf) + usize::from(hi[2] < inf);
+                let at = |k: i32| f64::from(k.signum()) * (f64::from(k.abs()) / 3.0).exp_m1();
+                for (x, y) in (-40..=40).flat_map(|i| (-40..=40).map(move |j| (at(i), at(j)))) {
+                    if a.0 <= x && x <= a.1 && b.0 <= y && y <= b.1 {
+                        let w = x * y;
+                        let kept = lo[0] <= x && x <= hi[0] && lo[1] <= y && y <= hi[1];
+                        assert!(kept && lo[2] <= w && w <= hi[2], "{a:?} {b:?}: {x} {y}");
+                        sampled += 1;
+                    }
+                }
+            }
+        }
+        assert!(sampled > 100_000, "{sampled}");
+        assert!(closed > 60, "{closed}");
+        // `x >= 1000`, `0.1 <= y <= 100`, as in MINLPLib chenery.
+        let (mut lo, mut hi) = (vec![1000.0, 0.1, 0.0], vec![inf, 100.0, inf]);
+        assert!(propagate_spec_fixpoint(&spec, &mut lo, &mut hi, None, 5));
+        assert!((99.99..=100.0).contains(&lo[2]), "{}", lo[2]);
+        // So the product cannot be 50.
+        let (mut lo, mut hi) = (vec![1000.0, 0.1, 0.0], vec![inf, 100.0, 50.0]);
+        assert!(!propagate_spec_fixpoint(&spec, &mut lo, &mut hi, None, 5));
     }
 
     /// #2011: a free column carries the `1e20` sentinel. A row in which it is the

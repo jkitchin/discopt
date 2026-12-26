@@ -19,7 +19,7 @@ import numpy as np
 import pytest
 import scipy.sparse as sp
 from discopt import _rust, operators
-from discopt.modeling.core import Model, SolveResult, from_nl, objective_sense_sign
+from discopt.modeling.core import Constant, Model, SolveResult, from_nl, objective_sense_sign
 from discopt.solver_tuning import SolverTuning
 from discopt.validation.feasibility import verify_point
 
@@ -323,6 +323,58 @@ def test_perspectives_of_balls_keep_the_convex_kernel(crate):
     assert S._proved_convex_here(m, 1.0)
     r = m.solve(time_limit=30)
     assert r.gap_certified and crate == [] and r.objective == pytest.approx(2.0, abs=1e-3)
+
+
+@pytest.mark.parametrize("value", [0.0, 3.5])
+def test_a_constant_objective_keeps_the_routes_that_end_at_a_point(crate, value):
+    """The answer is any point, and the earlier routes end at the first one their finders
+    verify. The crate asks for that only after a search of its own, and eight ``gastrans582``
+    models of MINLPLib were left open at 30 s (#2925)."""
+    m = Model("any point")
+    x = m.continuous("x", shape=(3,), lb=-2, ub=4)
+    b = m.binary("b", shape=(2,))
+    m.subject_to(x[0] * x[1] == 2 + b[0])
+    m.subject_to(x[1] * x[2] + b[1] == 1)
+    m.subject_to(b[0] + b[1] == 1)
+    m.minimize(Constant(value))
+    r = m.solve(time_limit=30)
+    assert crate == []
+    point = np.concatenate([np.ravel(r.x[v.name]) for v in m._variables])
+    assert r.gap_certified and r.objective == pytest.approx(value) and verify_point(m, point).ok
+
+
+def _expanded_squares(n: int = 6) -> tuple[Model, np.ndarray]:
+    """``|A x - b|^2`` with its square multiplied out, at integers in a wide box: the Hessian
+    has two eigenvalues, the others are 0 but for rounding, and the box makes much of that."""
+    rng = np.random.default_rng(2925)
+    a = rng.uniform(-3, 3, (2, n))
+    want = rng.integers(-3, 4, n).astype(float)
+    hessian, linear = a.T @ a, -2.0 * (a @ want) @ a
+    m = Model("squares")
+    x = m.integer("x", shape=(n,), lb=-100_000, ub=100_000)
+    m.subject_to(dm.sum(x) == want.sum())
+    m.minimize(
+        dm.sum([hessian[i, j] * x[i] * x[j] for i in range(n) for j in range(n)])
+        + dm.sum([linear[i] * x[i] for i in range(n)])
+    )
+    return m, hessian
+
+
+def test_a_quadratic_that_is_convex_but_for_rounding_is_not_searched_as_nonconvex():
+    """``watercontamination0202r`` (#2925): the charge for the rounding is judged against the
+    value of a point, and there is none before the crate is asked."""
+    m, hessian = _expanded_squares()
+    least = np.linalg.eigvalsh(hessian)[0]
+    assert -1e-12 < least < 1e-12
+    assert S._convex_but_for_rounding(m) and S._proved_convex_here(m, 5.0)
+    # Not for rounding: a negative curvature that the data has.
+    x = m._variables[0]
+    m.minimize(m._objective.expression - 0.01 * x[0] * x[0])
+    assert not S._convex_but_for_rounding(m)
+    # And not where a row is nonlinear, whatever the objective.
+    m, _ = _expanded_squares()
+    m.subject_to(m._variables[0][0] * m._variables[0][1] <= 5)
+    assert not S._convex_but_for_rounding(m)
 
 
 def test_products_of_binaries_keep_their_route(crate):

@@ -58,7 +58,9 @@ def _differing_keys(a, b, exp=False):
 
 def _nested():
     """Repeated factors, a cancelling term, nested forms, a tiny and a huge constant
-    (both print with an exponent, and printing orders the factors)."""
+    (both print with an exponent, and printing orders the factors). The product of three has
+    its columns in order: there the builder follows ``multilinear_split``, which the solve
+    applies before the producer (#1990, #2925), and not the printing."""
     m = dm.Model("nested")
     x = [m.continuous(f"x{i}", lb=-2 + 0.1 * i, ub=3) for i in range(12)]
     k = m.integer("k", lb=-3, ub=4)
@@ -72,7 +74,7 @@ def _nested():
     )
     m.subject_to(x[1] + x[2] - x[3] <= 1.5)
     m.subject_to(x[1] - 0.3 * x[2] == 0.1)
-    m.subject_to(x[7] ** 4 / 3 - x[8] * x[9] * x[10] >= -7)
+    m.subject_to(x[7] ** 4 / 3 - x[7] * x[8] * x[9] >= -7)
     m.subject_to(x[0] * x[1] + 2 * x[2] - x[0] * x[1] <= 4)
     m.subject_to(4 * x[9] == 2)
     return m

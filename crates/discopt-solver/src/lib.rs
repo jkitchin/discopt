@@ -102,12 +102,12 @@ use discopt_core::bnb::convex_solve::{
 };
 use discopt_core::bnb::in_tree_presolve::one_per_scalar;
 use discopt_core::bnb::outer_approx::{OaHook, OaRound};
-use discopt_core::bnb::pattern_bounds;
+use discopt_core::bnb::pattern_bounds::{self, PatternBounds};
 use discopt_core::bnb::point_check::{CheckedPoint, PointCheck};
 use discopt_core::bnb::root_cuts;
 use discopt_core::bnb::spatial_solve::LocalSolver as _;
 use discopt_core::bnb::spatial_solve::{
-    box_centre, check_nesting, first_point, solve_spatial_with,
+    box_centre, check_nesting, first_point, root_box, solve_spatial_with,
 };
 use discopt_core::bnb::vertex_cuts::Product;
 use discopt_core::clock;
@@ -327,11 +327,17 @@ fn in_pattern_bounds(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution,
         };
         return Ok(answer);
     }
+    let own = within(model, &found, &mut rest.start);
+    search_nonlinear(&own, &rest)
+}
+
+/// `model` on the box of `found`, and `start` moved to where it is in there.
+fn within(model: &ModelRepr, found: &PatternBounds, start: &mut Option<Vec<f64>>) -> ModelRepr {
     let mut own = model.clone();
     for (v, (&l, &u)) in own.variables.iter_mut().zip(found.lo.iter().zip(&found.hi)) {
         (v.lb[0], v.ub[0]) = (v.lb[0].max(l), v.ub[0].min(u));
     }
-    if let Some(x) = &mut rest.start {
+    if let Some(x) = start {
         for &(j, turn) in &found.periods {
             x[j] -= turn * ((x[j] - found.lo[j]) / turn).floor();
         }
@@ -339,7 +345,37 @@ fn in_pattern_bounds(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution,
             x[j] = x[j].clamp(own.variables[j].lb[0], own.variables[j].ub[0]);
         }
     }
-    search_nonlinear(&own, &rest)
+    own
+}
+
+/// The bounds [`pattern_bounds`] has for a model that propagation leaves with an open side,
+/// if they close one (#2925). A term over an open variable has no relaxation on that side,
+/// and one such side is enough to leave the root, and every node below it, without a bound.
+///
+/// `None` where every side is closed or none of these rules closes one: the search then
+/// has the model as it was.
+fn closed_sides(model: &ModelRepr, opts: &SolveOptions) -> Option<PatternBounds> {
+    if !opts.extra.open_sides || opts.extra.pattern_bounds {
+        return None; // off, or done at the start for every model
+    }
+    let deadline = opts.time_limit.map(|t| Instant::now() + t / 10);
+    let (lo, hi) = root_box(model, deadline)?;
+    let open = |v: f64| v.abs() >= 1e20; // the LP layer's infinity
+    if !lo.iter().chain(&hi).any(|&v| open(v)) {
+        return None;
+    }
+    // An expression this has no rule for is no news here: the search may have one.
+    let found = pattern_bounds::tighten(model, deadline).ok()??;
+    let closed = (lo.iter().zip(&found.lo).chain(hi.iter().zip(&found.hi)))
+        .filter(|(&was, &is)| open(was) && !open(is))
+        .count();
+    if found.empty || closed == 0 {
+        return None; // the verdict "infeasible" is the search's, with its tolerances
+    }
+    if let Some(log) = &opts.log {
+        log.line(&format!("{closed} open sides closed by whole rows"));
+    }
+    Some(found)
 }
 
 /// The answer when the time ran out first: the caller's start, if it is a point.
@@ -722,8 +758,11 @@ fn spatial(
     local: &mut PounceLocal,
 ) -> Result<Solution, BuildRefusal> {
     let started = Instant::now();
+    let mut opts = opts.clone();
+    let smaller = closed_sides(model, &opts).map(|found| within(model, &found, &mut opts.start));
+    let model = smaller.as_ref().unwrap_or(model);
     let half = symmetry::halved(model, opts.time_limit.map(|t| started + t));
-    let mut own = remaining(opts, started);
+    let mut own = remaining(&opts, started);
     let Some(half) = half else {
         return solve_spatial_with(model, &own, Some(local));
     };

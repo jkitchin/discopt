@@ -22,7 +22,7 @@
 //! `[A | I] z = b` with one slack per `<=` row.
 
 use crate::bnb::mccormick_patch as mc;
-use crate::bnb::obbt_sweep::{obbt_probe_sweep, ObbtSweepResult};
+use crate::bnb::obbt_sweep::{bound_by_nudged_cost, obbt_probe_sweep, ObbtSweepResult};
 use crate::lp::simplex::dual::solve_lp_dual_routes_csc;
 use crate::lp::simplex::refine::{ns_safe_bound_csc, scaled_dual_for_open_columns_csc};
 use crate::lp::simplex::sparse::SparseCols;
@@ -1948,6 +1948,19 @@ pub fn solve_spatial_node_tol(
         (sol, bound)
     } else {
         (sol, bound)
+    };
+
+    // An optimum that no dual so far certifies, because a basic open column's reduced cost
+    // is off 0 by rounding: without this the node keeps its parent's bound, and a tree
+    // whose root is such a node ends without any (#2925).
+    let bound = if bound == f64::NEG_INFINITY && kernel_ns_repair_enabled() {
+        let (nudged, solves) = bound_by_nudged_cost(
+            &sol, &lp.sp, &c, lp.m, lp.n_total, &lp.b, &lp.l, &lp.u, opts,
+        );
+        n_lp_solves += solves;
+        nudged.unwrap_or(bound)
+    } else {
+        bound
     };
 
     // #2649: an `Infeasible` verdict fathoms only when its ray proves the box empty

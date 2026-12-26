@@ -1339,10 +1339,14 @@ impl Model {
     /// | `disjunctions` | `big_m` | how disjunctions are written as rows, see below |
     /// | `split_parts` | infinite | most parts of a row with `split`, 1 or more |
     /// | `pattern_bounds` | 0 | 1 tightens a nonlinear model's box by the shape of whole rows first |
+    /// | `open_sides` | 1 | 0 does not do so for a model with an open side either |
     /// | `curvature` | 0 | 1 proves more models convex, by the Hessians of small terms and rows |
     /// | `split_terms` | 1 | 0 leaves a function of a sum in one piece in the convex method |
     /// | `root_cuts` | 0 | 1 cuts the relaxation of a nonconvex model before its tree |
     /// | `log_space` | 0 | 1 searches sums of products of powers in the logarithms first |
+    /// | `near_points` | 1 | 0 starts no local search because the relaxation's point is nearly feasible |
+    /// | `plunge` | 1 | 0 always goes to the node with the best bound next, in the spatial search |
+    /// | `near_often` | 1 | 0 searches near the best point only at nodes 1, 2, 4, 8, ... of the spatial search |
     /// | `relaxation` | `off` | what a nonconvex model is tried with before the search, see below |
     /// | `nlp.NAME` | POUNCE's | the option `NAME` of the NLP solver, a number or a word |
     ///

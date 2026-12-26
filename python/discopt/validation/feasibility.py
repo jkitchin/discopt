@@ -2210,7 +2210,8 @@ def repair_point(model, x_flat, *, evaluator, variables=None, deadline=None) -> 
     # (`x40` 3.0e-5 under its bound, repair move 5.0e-5) that published 2.79188879
     # where the bound-snapped repair reaches the sub-NLP's 2.79188379. Snapped
     # and frozen, the same Newton loop runs again; the lower objective wins at no
-    # worse excess. A candidate is only ever a point: verify_point still vouches.
+    # worse excess (beyond rounding, :data:`REPAIR_SAME_EXCESS`). A candidate is only
+    # ever a point: verify_point still vouches.
     move = float(np.max(np.abs(best_x - x), initial=0.0))
     dist_lo, dist_hi = x - lb, ub - x
     snap_lo = ~frozen & (dist_lo > 0.0) & (dist_lo <= move) & (dist_lo <= dist_hi)
@@ -2223,13 +2224,20 @@ def repair_point(model, x_flat, *, evaluator, variables=None, deadline=None) -> 
             snap_x, snap_excess, it_s, _ = _newton_repair(
                 rows_ctx, xs, rs, vs, Js, frozen | snap_lo | snap_hi, excess0, deadline
             )
-            if snap_x is not None and snap_excess <= best_excess:
+            if snap_x is not None and snap_excess <= best_excess * (1.0 + REPAIR_SAME_EXCESS):
                 f_a = float(evaluator.evaluate_objective(best_x))
                 f_b = float(evaluator.evaluate_objective(snap_x))
                 if math.isfinite(f_b) and (not math.isfinite(f_a) or f_b < f_a):
                     return RepairResult(snap_x, excess0, snap_excess, it + it_s)
     return RepairResult(best_x, excess0, best_excess, it)
 
+
+#: The share by which two excesses may differ and count as equal in :func:`repair_point`.
+#: Where the equality rows contradict each other in the last digits of their data, both
+#: candidates end at the same floor, equal but for rounding. On ``maxmineig2`` (two rows,
+#: floor 5.163158e-9) ``<=`` then dropped the one at the optimum, 0.39550694, for the one the
+#: minimum-norm step had carried to 0.39738, and the solve lost its certificate (#2925).
+REPAIR_SAME_EXCESS = 1e-6
 
 #: How much :func:`_repair_in_declared_box` may worsen the objective of the clipped
 #: point, relative to ``max(1, |objective|)``.

@@ -317,6 +317,65 @@ fn pattern_bounds_change_no_answer() {
     assert!(solved >= 15, "{solved}");
 }
 
+/// An equation of state: `z^3 - (1 + b) z^2 + (1 + a) z = a b`, `z >= 0.15` with no upper end.
+/// Every term of the row is open, so no term by itself bounds `z`; the cubic does (#2925).
+fn cubic() -> Model {
+    let mut m = Model::new();
+    let [z] = vars(&mut m, Continuous, 0.15, INF);
+    let [a, b] = vars(&mut m, Continuous, 0.1, 2.0);
+    let row = z.pow(3.0) - (1.0 + b) * z.pow(2.0) + (1.0 + a) * z - a * b;
+    m.add_constraint(0.0, row, 0.0).unwrap();
+    m.add_constraint(1.0, a + b, 1.5).unwrap();
+    m.set_objective(ObjectiveSense::Maximize, z * a - b.pow(2.0) * z)
+        .unwrap();
+    m
+}
+
+/// By default a model with an open side has a bound where whole rows close it.
+#[test]
+fn an_open_side_that_a_whole_row_closes_is_closed() {
+    let mut m = cubic();
+    m.set_option("keep_search", 0.0).unwrap();
+    m.set_option("max_nodes", 1.0).unwrap();
+    let found = m.solve().unwrap();
+    assert!(found.bound.is_some_and(f64::is_finite), "{found:?}");
+    m.set_option("open_sides", 0.0).unwrap();
+    let without = m.solve().unwrap();
+    assert!(without.bound.is_none(), "{without:?}");
+
+    m.set_option("open_sides", 1.0).unwrap();
+    m.set_option("max_nodes", 1e9).unwrap();
+    let found = m.solve().unwrap();
+    assert_eq!(found.status, SolveStatus::Optimal);
+    // Every point of a fine grid that the row allows is no better.
+    let best = found.objective.unwrap();
+    let mut points = 0;
+    for i in 0..=200 {
+        for j in 0..=200 {
+            let (a, b) = (0.1 + 0.0095 * f64::from(i), 0.1 + 0.0095 * f64::from(j));
+            if !(1.0..=1.5).contains(&(a + b)) {
+                continue;
+            }
+            let f = |z: f64| z.powi(3) - (1.0 + b) * z * z + (1.0 + a) * z - a * b;
+            let zs = (0..400).map(|k| 0.15 + 0.01 * f64::from(k));
+            for z in zs.filter(|&z| f(z) * f(z + 0.01) <= 0.0) {
+                let (mut l, mut u) = (z, z + 0.01);
+                for _ in 0..50 {
+                    let mid = 0.5 * (l + u);
+                    if f(l) * f(mid) <= 0.0 {
+                        u = mid
+                    } else {
+                        l = mid
+                    }
+                }
+                assert!(l * a - b * b * l <= best + 1e-3, "{a} {b} {l} {best}");
+                points += 1;
+            }
+        }
+    }
+    assert!(points > 1000, "{points}");
+}
+
 /// `m` solved plainly and with `option`: the same status and, where there is one, the same
 /// optimum. The outcomes, plain first.
 fn both(m: &mut Model, option: &str) -> [crate::Outcome; 2] {
@@ -352,10 +411,14 @@ fn proven(m: &Model, extra: Extra) -> bool {
 
 const CURVATURE: Extra = Extra {
     pattern_bounds: false,
+    open_sides: true,
     curvature: true,
     split: true,
     root_cuts: false,
     log_space: false,
+    near_points: true,
+    plunge: true,
+    near_often: true,
 };
 
 /// Rows that only the Hessian or the set they describe shows to be convex, with integers: the

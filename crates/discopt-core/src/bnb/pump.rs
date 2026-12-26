@@ -13,7 +13,10 @@
 //! refuses starts the pump again from other integers. Unlike both, it runs where the first
 //! relaxation has whole integers already: that relaxation is not the model.
 
+use super::convex_solve::milp_options;
+use super::milp_driver::{solve_milp_hooked, MilpOptions};
 use super::spatial_kernel::{assemble_node_lp, SpatialKernelSpec};
+use super::spatial_solve::SolveOptions;
 use crate::lp::simplex::primal::{solve_lp_cols, solve_lp_cols_warm};
 use crate::lp::simplex::{LpStatus, SimplexOptions};
 use std::collections::BTreeSet;
@@ -28,12 +31,65 @@ const CYCLE: usize = 3;
 const PERTURB: usize = 100;
 /// Least number of integers that a cycle or a new start changes; three times as many at most.
 const FLIPS: usize = 10;
+/// Nodes and gap of [`nearest_whole`]: any integers near the point will do.
+const PROJECTION_NODES: usize = 500;
+const PROJECTION_GAP: f64 = 0.01;
 /// An integer nearer to a whole number than this has that value.
 const WHOLE: f64 = 1e-6;
 
 /// The least and the greatest whole number of a side, which rounding may have moved.
 pub(super) fn whole_ends(lo: f64, hi: f64) -> (f64, f64) {
     ((lo - WHOLE).ceil(), (hi + WHOLE).floor())
+}
+
+/// The point of the relaxation with whole `integers` that are nearest to those of `near`, by
+/// the sum of the distances: the MILP projection of the pump for nonconvex models
+/// (D'Ambrosio, Frangioni, Liberti and Lodi 2010; `_relax/nonconvex_pump.py`). An integer
+/// takes one of the two whole numbers around its value in `near`, which makes its distance
+/// linear. The point may break the model's rows as far as the relaxation does.
+pub(super) fn nearest_whole(
+    spec: &SpatialKernelSpec,
+    integers: &[usize],
+    near: &[f64],
+    until: Instant,
+) -> Option<Vec<f64>> {
+    let mut lp = assemble_node_lp(spec, &spec.global_lo, &spec.global_hi);
+    let mut cost = vec![0.0; lp.n_total];
+    for &j in integers {
+        let (lo, hi) = whole_ends(lp.l[j], lp.u[j]);
+        if lo > hi {
+            return None;
+        }
+        let below = near[j].clamp(lo, hi).floor().min((hi - 1.0).max(lo));
+        (lp.l[j], lp.u[j]) = (below, (below + 1.0).min(hi));
+        cost[j] = 1.0 - 2.0 * (near[j].clamp(lo, hi) - below);
+    }
+    let limits = SolveOptions {
+        max_nodes: PROJECTION_NODES,
+        rel_gap: PROJECTION_GAP,
+        ..SolveOptions::default()
+    };
+    let time = until.saturating_duration_since(Instant::now());
+    let options = MilpOptions {
+        integer_cols: integers.to_vec(),
+        relaxable_rows: None,
+        ..milp_options(
+            spec.n_cols,
+            &limits,
+            Some(time.as_secs_f64()),
+            None,
+            Vec::new(),
+        )
+    };
+    let (l, u, b) = (&lp.l, &lp.u, &lp.b);
+    let r = solve_milp_hooked(lp.sp, lp.m, lp.n_total, &cost, l, u, b, 0.0, &options, None);
+    let mut x = r.x;
+    if x.len() < spec.n_orig || !r.obj.is_finite() {
+        return None;
+    }
+    x.truncate(spec.n_orig);
+    integers.iter().for_each(|&j| x[j] = x[j].round());
+    Some(x)
 }
 
 /// Pump until `judge` returns `Some` for a point of the relaxation whose `integers` are whole.

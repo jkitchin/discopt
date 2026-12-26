@@ -1141,9 +1141,29 @@ impl Form {
     }
 }
 
+/// The ranges of `sum r_k x_k` that the model states, by the columns of the sum.
+type FormRanges = HashMap<Vec<usize>, Vec<(Vec<f64>, Iv)>>;
+
+/// Whether `atom` is infinite at a finite argument, 0.
+fn has_pole(atom: Univariate) -> bool {
+    match atom {
+        Univariate::Pow(p) => p < 0.0,
+        Univariate::Log | Univariate::Log2 | Univariate::Log10 => true,
+        _ => false,
+    }
+}
+
 struct Lift<'c, 'm> {
     canon: &'c Canon<'m>,
+    /// The constraints' bodies that are affine.
+    linear: &'c [Option<Linear>],
+    /// Made when the first pole asks.
+    ranges: Option<FormRanges>,
+    /// The column of a form that [`Lift::off_the_pole`] gave one.
+    ranged: HashMap<NodeId, usize>,
     n_orig: usize,
+    /// 0 for a variable with two whole values, 1 for another integer, 2 for the rest.
+    kind: Vec<u8>,
     /// The box the caller gave (`root`), and the same box with the variables a
     /// one-variable equality fixes collapsed (`lo`/`hi`, then one entry per aux).
     root: (&'c [f64], &'c [f64]),
@@ -1184,8 +1204,8 @@ impl Lift<'_, '_> {
         let out = match &canon.nodes[node] {
             Node::Var(j) => (self.lo[*j], self.hi[*j]),
             Node::Const(v) => (*v, *v),
-            Node::Pow(b, p) => iv_power(self.bounds(*b), *p),
-            Node::Call(f, a) => iv_call(*f, self.bounds(*a)),
+            Node::Pow(b, p) => iv_power(self.argument(*b, Univariate::Pow(*p)), *p),
+            Node::Call(f, a) => iv_call(*f, self.argument(*a, f.atom())),
             Node::Sum(terms, c) => {
                 let parts: Vec<Iv> = terms
                     .iter()
@@ -1212,7 +1232,7 @@ impl Lift<'_, '_> {
                 }
                 let parts: Vec<Iv> = factors
                     .iter()
-                    .map(|&(ch, e)| iv_power(self.bounds(ch), e))
+                    .map(|&(ch, e)| iv_power(self.argument(ch, Univariate::Pow(e)), e))
                     .collect();
                 if parts.len() > FOLD_WIDTH {
                     balanced(parts, iv_mul)
@@ -1223,6 +1243,84 @@ impl Lift<'_, '_> {
         };
         self.bounds[node] = Some(out);
         out
+    }
+
+    /// The range of `node` as the argument of `atom`: its enclosure, or a smaller one that
+    /// the model's rows prove, where the enclosure has the pole of `atom` in it and the
+    /// smaller one bounds a side of `atom` that was open (#2925).
+    ///
+    /// `x / (y - z)` with the row `y - z >= 10` is the case: over the boxes of `y` and `z`
+    /// alone the quotient has no bound, and no relaxation of it has one either.
+    fn argument(&mut self, node: NodeId, atom: Univariate) -> Iv {
+        let whole = self.bounds(node);
+        self.narrowed(node, atom, whole).unwrap_or(whole)
+    }
+
+    fn narrowed(&mut self, node: NodeId, atom: Univariate, whole: Iv) -> Option<Iv> {
+        if !has_pole(atom) || whole.0 > 0.0 || whole.1 < 0.0 {
+            return None;
+        }
+        let canon = self.canon;
+        let Node::Sum(terms, cst) = &canon.nodes[node] else {
+            return None;
+        };
+        let mut form = (terms.iter())
+            .map(|&(c, ch)| match canon.nodes[ch] {
+                Node::Var(j) => Some((j, c)),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()
+            .filter(|t| t.len() >= 2)?;
+        form.sort_by_key(|e| e.0);
+        let (cols, coeffs): (Vec<usize>, Vec<f64>) = form.into_iter().unzip();
+        let ranges = (self.ranges).get_or_insert_with(|| form_ranges(canon.model, self.linear));
+        let mut range = whole;
+        for (own, sum) in ranges.get(&cols)? {
+            // Only a multiple that is one exactly.
+            let k = coeffs[0] / own[0];
+            let multiple = |(&a, &r): (&f64, &f64)| exact_mul((k, k), (r, r)) == (a, a);
+            if !k.is_finite() || !coeffs.iter().zip(own).all(multiple) {
+                continue;
+            }
+            let (l, u) = exact_add((*cst, *cst), exact_mul((k, k), *sum));
+            // Also leaves out a NaN.
+            range = (range.0.max(l), range.1.min(u));
+        }
+        if range.0 > range.1 {
+            return None; // no point; that is for the search to say
+        }
+        let open = |r: Iv| {
+            let (l, u) = atom_range(atom, r);
+            usize::from(l <= -LP_INF) + usize::from(u >= LP_INF)
+        };
+        (open(range) < open(whole)).then_some(range)
+    }
+
+    /// The argument `form` of `atom` with its range. Where only the model's rows keep it off
+    /// the pole ([`Lift::argument`]) it becomes a column of its own with that range: the kernel
+    /// bounds a form from the box of its columns alone.
+    fn off_the_pole(
+        &mut self,
+        node: NodeId,
+        atom: Univariate,
+        form: Rc<Form>,
+    ) -> Result<(Rc<Form>, Iv), BuildRefusal> {
+        let whole = self.bounds(node);
+        let Some(range) = self.narrowed(node, atom, whole) else {
+            return Ok((form, whole));
+        };
+        let t = match self.ranged.get(&node) {
+            Some(&t) => t,
+            None => {
+                let t = self.new_aux(range);
+                let below = form.terms.iter().copied().chain([(t, -1.0)]);
+                push_row(&mut self.rows, below, -form.cst)?;
+                push_row(&mut self.rows, neg(&form.terms).chain([(t, 1.0)]), form.cst)?;
+                self.ranged.insert(node, t);
+                t
+            }
+        };
+        Ok((Rc::new(Form::col(t)), range))
     }
 
     fn new_aux(&mut self, (lo, hi): Iv) -> usize {
@@ -1263,6 +1361,7 @@ impl Lift<'_, '_> {
                 let bounds = self.bounds(node);
                 let w = self.new_aux(bounds);
                 let base = self.form(*b)?;
+                let (base, _) = self.off_the_pole(*b, Univariate::Pow(*p), base)?;
                 self.power(w, &base, *p);
                 self.log_space(w, node)?;
                 if *p == 0.5 {
@@ -1275,6 +1374,7 @@ impl Lift<'_, '_> {
                 let bounds = self.bounds(node);
                 let w = self.new_aux(bounds);
                 let arg = self.form(*a)?;
+                let (arg, _) = self.off_the_pole(*a, f.atom(), arg)?;
                 self.call(w, &arg, *f)?;
                 if *f == Func::Sqrt {
                     self.norm(w, *a)?;
@@ -1461,7 +1561,7 @@ impl Lift<'_, '_> {
             // Every factor is lifted first: the column numbers depend on the order.
             let f = self.form(ch)?;
             if quotient {
-                let b = self.bounds(ch);
+                let (f, b) = self.off_the_pole(ch, Univariate::Pow(e), f)?;
                 parts.push(if e == 1.0 {
                     ((*f).clone(), b)
                 } else {
@@ -1482,6 +1582,9 @@ impl Lift<'_, '_> {
         }
         if !quotient {
             self.log_space(w, node)?;
+            if vars.len() + general.len() > 2 && long_products_share() {
+                vars.sort_by_key(|&(j, _)| (self.kind[j], j));
+            }
             for (j, n) in vars {
                 let b = (self.lo[j], self.hi[j]);
                 parts.push(if n == 1 {
@@ -1511,7 +1614,10 @@ impl Lift<'_, '_> {
         })
     }
 
-    /// `w = prod parts`.
+    /// `w = prod parts`, one factor after the other. The caller has the integers first: a
+    /// product of them is exact once they are fixed, and the next factor meets a column that
+    /// branching pins instead of a relaxed product (`_relax/multilinear_split.py`, #1990). On
+    /// `sfacloc2_3_95`, from its optimum, 5,000 nodes instead of 16,000 to 19,000 (#2925).
     fn fold(&mut self, w: usize, parts: Vec<(Form, Iv)>) -> Result<(), BuildRefusal> {
         let n = parts.len();
         let mut it = parts.into_iter();
@@ -1524,8 +1630,18 @@ impl Lift<'_, '_> {
         }
         let mut cols: Option<Vec<usize>> = acc.bare().filter(|&j| j < self.n_orig).map(|j| vec![j]);
         for (k, (f, fb)) in it.enumerate() {
+            let last = k + 2 == n;
+            let pair = if last { None } else { acc.bare().zip(f.bare()) };
+            if let Some((i, j)) = pair.filter(|_| long_products_share()) {
+                // A pair that begins several products has one column.
+                if let Some(&out) = self.pairs.get(&(i.min(j), i.max(j))) {
+                    (acc, acc_b) = (Form::col(out), (self.lo[out], self.hi[out]));
+                    cols = Some(vec![i, j]);
+                    continue;
+                }
+            }
             let b = iv_mul(acc_b, fb);
-            let out = if k + 2 == n { w } else { self.new_aux(b) };
+            let out = if last { w } else { self.new_aux(b) };
             let (a_cols, a_coeffs) = acc.sorted();
             let (b_cols, b_coeffs) = f.sorted();
             self.blf.push(BlfTerm {
@@ -1919,6 +2035,40 @@ fn fix_single_var_equalities(
     }
 }
 
+/// What the model's rows and the domains of its functions say about affine forms of several
+/// variables. A point may miss a row by the tolerance the kernel propagates it with; a
+/// domain it cannot leave.
+fn form_ranges(model: &ModelRepr, linear: &[Option<Linear>]) -> FormRanges {
+    let mut out = FormRanges::new();
+    let mut add = |terms: &[(usize, f64)], range: Iv| {
+        if terms.len() >= 2 && (range.0.is_finite() || range.1.is_finite()) {
+            let mut terms = terms.to_vec();
+            terms.sort_by_key(|e| e.0);
+            let (cols, coeffs) = terms.into_iter().unzip();
+            out.entry(cols).or_default().push((coeffs, range));
+        }
+    };
+    let tol = crate::bnb::spatial_propagate::propagation_tol();
+    for (con, form) in model.constraints.iter().zip(linear) {
+        let Some((terms, cst)) = form else { continue };
+        let slack = tol * con.rhs.abs().max(1.0);
+        let side = exact_add((con.rhs, con.rhs), (-cst, -cst));
+        let (least, most) = (sub_down(side.0, slack), add_up(side.1, slack));
+        add(
+            terms,
+            match con.sense {
+                ConstraintSense::Le => (f64::NEG_INFINITY, most),
+                ConstraintSense::Ge => (least, f64::INFINITY),
+                ConstraintSense::Eq => (least, most),
+            },
+        );
+    }
+    for (terms, cst) in domain_arguments(model) {
+        add(&terms, (-cst, f64::INFINITY));
+    }
+    out
+}
+
 /// Build the spatial kernel's input for `model` over the box `[lo, hi]` (one entry
 /// per scalar variable; an open side is infinite).
 ///
@@ -1960,9 +2110,21 @@ pub fn build_spatial_spec(
     let (mut flo, mut fhi) = (lo.to_vec(), hi.to_vec());
     fix_single_var_equalities(model, &linear, &mut flo, &mut fhi);
 
+    let mut kind = vec![2; n];
+    for v in &model.variables {
+        for j in v.offset..v.offset + v.size {
+            if v.var_type != VarType::Continuous {
+                kind[j] = u8::from(fhi[j] - flo[j] > 1.0);
+            }
+        }
+    }
     let mut lift = Lift {
         canon: &canon,
+        linear: &linear,
+        ranges: None,
+        ranged: HashMap::new(),
         n_orig: n,
+        kind,
         root: (lo, hi),
         lo: flo,
         hi: fhi,
@@ -2014,6 +2176,9 @@ pub fn build_spatial_spec(
     let mut rows = std::mem::take(&mut lift.rows);
     domain_rows(model, &mut rows)?;
     equality_rlt(model, &linear, &lift, &mut rows)?;
+    if rlt_lineq_forms_enabled() {
+        equality_form_rlt(model, &linear, &lift, &mut rows)?;
+    }
     inequality_rlt(model, &linear, &lift, &mut rows)?;
 
     finish(model, &canon, lift, rows, (obj, &cost, sense_sign, offset))
@@ -2142,6 +2307,155 @@ fn equality_rlt(
             }
             let row = row.nonzero();
             if !row.is_empty() {
+                push_row(rows, row.iter().copied(), 0.0)?;
+                push_row(rows, neg(&row), 0.0)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `DISCOPT_RLT_LINEQ_FORMS`: the rows of [`equality_form_rlt`]. Default ON, `0` opts out;
+/// the same switch as in Python, where performance-plan section 231 (W9) has the measurement.
+fn rlt_lineq_forms_enabled() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| on_by_default("DISCOPT_RLT_LINEQ_FORMS"))
+}
+
+/// `DISCOPT_KERNEL_MULTILINEAR_SPLIT`: a product of three or more factors begins with its
+/// integers ([`Lift::kind`]), and two that begin with the same pair have one column for it.
+/// Default ON, `0` leaves the factors as they are written, each product with its own
+/// columns. The same switch as in Python, whose pass has the same order (#1990);
+/// performance-plan section 267 has the measurement of this one.
+fn long_products_share() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| on_by_default("DISCOPT_KERNEL_MULTILINEAR_SPLIT"))
+}
+
+/// Whether the variable `name` of the environment is absent, empty or `1`, and not `0`.
+fn on_by_default(name: &str) -> bool {
+    match std::env::var(name).as_deref().map(str::trim) {
+        Err(_) | Ok("" | "1") => true,
+        Ok("0") => false,
+        Ok(other) => panic!("{name}={other:?} is not recognized (0|1)"),
+    }
+}
+
+/// `w = scale * x_j * (form)` for a product column `w`.
+struct FormProduct<'a> {
+    cols: &'a [usize],
+    coeffs: &'a [f64],
+    cst: f64,
+    w: usize,
+    scale: f64,
+}
+
+/// The products of `x_j` for each variable `x_j`, with the longest forms first, less those
+/// that [`Lift::pairs`] has.
+fn form_products<'a>(lift: &'a Lift<'_, '_>) -> BTreeMap<usize, Vec<FormProduct<'a>>> {
+    let mut out: BTreeMap<usize, Vec<FormProduct>> = BTreeMap::new();
+    for t in lift.blf.iter().filter(|t| !t.square) {
+        let a = (&t.a_cols[..], &t.a_coeffs[..], t.a_const);
+        let b = (&t.b_cols[..], &t.b_coeffs[..], t.b_const);
+        for (one, (cols, coeffs, cst)) in [(a, b), (b, a)] {
+            let (&[j], &[scale], 0.0) = one else { continue };
+            let known = match *cols {
+                [] => true,
+                [i] => lift.pairs.contains_key(&(i.min(j), i.max(j))),
+                _ => false,
+            };
+            if j < lift.n_orig && !known {
+                out.entry(j).or_default().push(FormProduct {
+                    cols,
+                    coeffs,
+                    cst,
+                    w: t.w,
+                    scale,
+                });
+            }
+        }
+    }
+    for group in out.values_mut() {
+        group.sort_by_key(|f| std::cmp::Reverse(f.cols.len()));
+    }
+    out
+}
+
+/// `(a'x + c - rhs) * x_j = 0` for each linear equality where a product of `x_j` with a
+/// whole sum has a column (#2925; `_emit_linear_equality_form_rlt` in Python, #2893).
+///
+/// A balance `y_1 + y_2 = f_1 + .. + f_n` usually meets its quality as `x_j * (sum f_i)`, one
+/// column `w`: no pair `f_i x_j` has one and [`equality_rlt`] finds nothing. The row is then
+/// `w = y_1 x_j + y_2 x_j`. A multiple of a form is taken out of the equality as long as one
+/// matches; what is left must be pairs that have a column, or variables with an equality of
+/// their own. No column is added. The row is an identity at every feasible point, in every box.
+fn equality_form_rlt(
+    model: &ModelRepr,
+    linear: &[Option<Linear>],
+    lift: &Lift<'_, '_>,
+    rows: &mut Vec<FixedRow>,
+) -> Result<(), BuildRefusal> {
+    let products = form_products(lift);
+    if products.is_empty() {
+        return Ok(());
+    }
+    // An equality needs a look only at the variables with a form that starts in it.
+    let mut starts: HashMap<usize, BTreeSet<usize>> = HashMap::new();
+    for (&j, group) in &products {
+        for f in group {
+            starts.entry(f.cols[0]).or_default().insert(j);
+        }
+    }
+    let equalities: Vec<(&[(usize, f64)], f64)> = (model.constraints.iter().zip(linear))
+        .filter(|(con, _)| con.sense == ConstraintSense::Eq)
+        .filter_map(|(con, form)| form.as_ref().map(|(t, cst)| (&t[..], cst - con.rhs)))
+        .collect();
+    // The variables an equality fixes at a value that solves it exactly.
+    let mut fixed: HashMap<usize, f64> = HashMap::new();
+    for &(terms, cst) in &equalities {
+        if let [(i, a)] = *terms {
+            if -cst / a * a == -cst {
+                fixed.insert(i, -cst / a);
+            }
+        }
+    }
+    for (terms, cst) in equalities {
+        check_deadline(lift.deadline)?;
+        let tried: BTreeSet<usize> = (terms.iter())
+            .filter_map(|(i, _)| starts.get(i))
+            .flatten()
+            .copied()
+            .collect();
+        for j in tried {
+            let mut left: BTreeMap<usize, f64> = terms.iter().copied().collect();
+            let mut own = cst;
+            let mut row = Acc::default();
+            for f in &products[&j] {
+                let Some(first) = left.get(&f.cols[0]) else {
+                    continue;
+                };
+                let t = first / f.coeffs[0];
+                if (f.cols.iter().zip(f.coeffs)).any(|(i, a)| left.get(i) != Some(&(t * a))) {
+                    continue;
+                }
+                left.retain(|i, _| f.cols.binary_search(i).is_err());
+                row.add(f.w, t / f.scale);
+                own -= t * f.cst;
+            }
+            if row.items.is_empty() {
+                continue; // it is one of `equality_rlt`, or needs a new column
+            }
+            let whole = left.iter().all(|(&i, &a)| {
+                match (lift.pairs.get(&(i.min(j), i.max(j))), fixed.get(&i)) {
+                    (Some(&w), _) => row.add(w, a),
+                    (None, Some(v)) => own += a * v,
+                    (None, None) => return false,
+                }
+                true
+            });
+            row.add(j, own);
+            let row = row.nonzero();
+            if whole && !row.is_empty() && row.iter().all(|e| py_finite(e.1)) {
                 push_row(rows, row.iter().copied(), 0.0)?;
                 push_row(rows, neg(&row), 0.0)?;
             }
@@ -2840,6 +3154,112 @@ mod tests {
         assert_eq!(b.spec.fixed_rows, vec![row]);
     }
 
+    /// `z / (x - y)` where a row keeps `x - y` off 0 (#2925): over the box of `x` and `y`
+    /// the quotient has no bound, with the row's range in a column of its own it has. The
+    /// columns still take the model's values, and every point of the rows lies in the box.
+    #[test]
+    fn a_row_keeps_a_quotient_off_its_pole() {
+        type Row = fn(&mut E) -> (ExprId, ConstraintSense, f64);
+        let above: [Row; 4] = [
+            |e| (e.op(BinOp::Sub, X, Y), ConstraintSense::Ge, 0.5),
+            |e| (e.op(BinOp::Sub, Y, X), ConstraintSense::Le, -0.5),
+            // A multiple of the form, and a constant in the body.
+            |e| {
+                let (k, c) = (e.c(2.0), e.c(1.0));
+                let (a, b) = (e.mul(k, Y), e.mul(k, X));
+                let d = e.op(BinOp::Sub, a, b);
+                (e.add(d, c), ConstraintSense::Le, 0.0)
+            },
+            |e| (e.op(BinOp::Sub, X, Y), ConstraintSense::Eq, 2.0),
+        ];
+        let mut seed = 3u64;
+        let mut next = || {
+            seed = (seed.wrapping_mul(6364136223846793005)).wrapping_add(1442695040888963407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64 * 5.0 - 2.0
+        };
+        let mut points = 0;
+        for (k, row) in above.into_iter().enumerate() {
+            let mut e = E::new();
+            let row = row(&mut e);
+            let d = e.op(BinOp::Sub, X, Y);
+            let q = e.op(BinOp::Div, Z, d);
+            let l = e.call(MathFunc::Log, d);
+            let i = e.pow(d, -2.0);
+            let s = e.add(q, l);
+            let objective = e.add(s, i);
+            let m = e.model(objective, &[row]);
+            let s = build(&m).unwrap().spec;
+            let open = (0..s.n_cols)
+                .filter(|&j| s.global_lo[j] <= -LP_INF || s.global_hi[j] >= LP_INF)
+                .count();
+            assert_eq!(open, 0, "{k}: {:?} {:?}", s.global_lo, s.global_hi);
+            // One column for `x - y`, whatever reads it.
+            let reads = |t: &UniTerm| t.cols.len() == 1 && t.cols[0] >= 3;
+            assert_eq!(s.uni_terms.iter().filter(|t| reads(t)).count(), 3);
+            let ranged = s.uni_terms[0].cols[0];
+            assert!(s.uni_terms.iter().all(|t| t.cols == [ranged]));
+            for _ in 0..200 {
+                let mut x = [next(), next(), next()];
+                if row.1 == ConstraintSense::Eq {
+                    x[1] = x[0] - 2.0;
+                }
+                let (value, side) = (m.evaluate_expr(row.0, &x), row.2);
+                let kept = match row.1 {
+                    ConstraintSense::Le => value <= side,
+                    ConstraintSense::Ge => value >= side,
+                    ConstraintSense::Eq => x[1] >= -2.0,
+                };
+                if !kept {
+                    continue;
+                }
+                let at = |z: &[f64], j: usize| {
+                    let slack = 1e-9 * (1.0 + z[j].abs());
+                    s.global_lo[j] - slack <= z[j] && z[j] <= s.global_hi[j] + slack
+                };
+                // `lift` knows no column that only rows define: give it the value.
+                let mut own = s.clone();
+                own.terms.push(EnvTerm::AffinePow {
+                    x: 0,
+                    w: ranged,
+                    coeff: 0.0,
+                    cst: x[0] - x[1],
+                    p: 1.0,
+                });
+                let z = lift(&own, &x);
+                let cost: f64 = s.c.iter().zip(&z).map(|(c, z)| c * z).sum();
+                let model = m.evaluate_objective(&x);
+                assert!((cost - model).abs() <= 1e-8 * (1.0 + model.abs()));
+                assert!((0..s.n_cols).all(|j| at(&z, j)), "{x:?} {z:?}");
+                for r in &s.fixed_rows {
+                    let sum: f64 = r.cols.iter().zip(&r.coeffs).map(|(&j, c)| c * z[j]).sum();
+                    assert!(sum <= r.rhs + 1e-9 * (1.0 + r.rhs.abs()), "{r:?} {z:?}");
+                }
+                points += 1;
+            }
+        }
+        assert!(points > 100, "{points}");
+    }
+
+    /// Without such a row, or with one that leaves the pole in, nothing is added.
+    #[test]
+    fn a_pole_that_no_row_excludes_stays() {
+        let columns = |rhs: Option<f64>| {
+            let mut e = E::new();
+            let d = e.op(BinOp::Sub, X, Y);
+            let q = e.op(BinOp::Div, Z, d);
+            let rows: Vec<_> = rhs
+                .map(|r| (d, ConstraintSense::Ge, r))
+                .into_iter()
+                .collect();
+            build(&e.model(q, &rows)).unwrap().spec.n_cols
+        };
+        let plain = columns(None);
+        // At 0 the tolerance of the row lets a point through to the other side.
+        assert_eq!(columns(Some(0.0)), plain);
+        assert_eq!(columns(Some(-1.0)), plain);
+        assert_eq!(columns(Some(1.0)), plain + 1);
+    }
+
     #[test]
     fn equal_subexpressions_share_a_column() {
         let mut e = E::new();
@@ -2872,6 +3292,103 @@ mod tests {
             for r in &b.spec.fixed_rows {
                 let a: f64 = r.cols.iter().zip(&r.coeffs).map(|(&j, c)| c * z[j]).sum();
                 assert!(a <= r.rhs + 1e-9, "{r:?} cuts the feasible point {x:?}");
+            }
+        }
+    }
+
+    /// #2925: a product of three factors begins with its integers, binaries first, and a pair
+    /// that begins two products has one column. A product of two stays as it is written.
+    #[test]
+    fn a_long_product_begins_with_its_integers_2925() {
+        let mut e = E::new();
+        let two = e.mul(X, Z);
+        let (xy, xyz) = (e.mul(X, Y), e.mul(two, Y));
+        let x2 = e.pow(X, 2.0);
+        let (y2z, more) = (e.mul(Y, Z), e.add(xy, xyz));
+        let again = e.mul(x2, y2z);
+        let sum = e.add(more, again);
+        let obj = e.add(sum, two);
+        let mut m = e.model(obj, &[]);
+        m.variables[1].var_type = VarType::Integer;
+        m.variables[2].var_type = VarType::Binary;
+        let (lo, hi) = ([-2.0, -2.0, 0.0], [3.0, 3.0, 1.0]);
+        let s = build_spatial_spec(&m, &lo, &hi, None).unwrap().spec;
+        let sides: Vec<_> = (s.blf_terms.iter())
+            .map(|t| (t.a_cols.clone(), t.b_cols.clone()))
+            .collect();
+        let pair = |a, b| sides.iter().filter(|s| **s == (vec![a], vec![b])).count();
+        assert_eq!((pair(2, 1), pair(1, 2)), (1, 0), "{sides:?}");
+        assert_eq!((pair(0, 1), pair(0, 2)), (1, 1), "{sides:?}");
+        assert_eq!(sides.len(), 5, "{sides:?}");
+        for x in [[1.5, 2.0, 1.0], [-2.0, 3.0, 1.0], [0.7, -1.0, 0.0]] {
+            let z = lift(&s, &x);
+            let value: f64 = s.c.iter().zip(&z).map(|(c, z)| c * z).sum();
+            let own = m.arena.evaluate(m.objective, &x);
+            assert!((value - own).abs() <= 1e-9, "{value} {own}");
+        }
+    }
+
+    /// #2925: an equality times a variable whose product with a whole sum has a column: the
+    /// row holds wherever the equality does, and no column is added for it.
+    #[test]
+    fn a_linear_equality_is_multiplied_through_a_product_with_a_sum() {
+        use ConstraintSense::Eq;
+        // The model, how many equalities times a variable it has, and its points at (s, t).
+        type Point = fn(f64, f64) -> [f64; 3];
+        let mut cases: Vec<(ModelRepr, usize, Point)> = Vec::new();
+        // z (x + y + 0.5), 3 x + 3 y = 4.5
+        let mut e = E::new();
+        let half = e.c(0.5);
+        let sum = e.add(X, Y);
+        let shifted = e.add(sum, half);
+        let obj = e.mul(Z, shifted);
+        let three = e.c(3.0);
+        let row = e.mul(three, sum);
+        cases.push((e.model(obj, &[(row, Eq, 4.5)]), 1, |s, t| [s, 1.5 - s, t]));
+        // x (y + z) and x^2, x + y + z = 2: a pair is left of the equality
+        let mut e = E::new();
+        let sum = e.add(Y, Z);
+        let (p, q) = (e.mul(X, sum), e.pow(X, 2.0));
+        let obj = e.add(p, q);
+        let row = e.add(X, sum);
+        let pair: Point = |s, t| [2.0 - s - t, s, t];
+        cases.push((e.model(obj, &[(row, Eq, 2.0)]), 1, pair));
+        // x (x + y), x + y + z = 2, 2 z = 2: a fixed variable is left
+        let mut e = E::new();
+        let sum = e.add(X, Y);
+        let obj = e.mul(X, sum);
+        let row = e.add(sum, Z);
+        let two = e.c(2.0);
+        let fix = e.mul(two, Z);
+        let rows = [(row, Eq, 2.0), (fix, Eq, 2.0)];
+        cases.push((e.model(obj, &rows), 1, |s, _| [s, 1.0 - s, 1.0]));
+        // z (x + y), x + 2 y = 1: no multiple of the sum is in it
+        let mut e = E::new();
+        let sum = e.add(X, Y);
+        let obj = e.mul(Z, sum);
+        let row = e.add(sum, Y);
+        cases.push((e.model(obj, &[(row, Eq, 1.0)]), 0, |s, t| {
+            [1.0 - 2.0 * s, s, t]
+        }));
+
+        for (k, (m, want, point)) in cases.iter().enumerate() {
+            let s = build(m).unwrap().spec;
+            let made: Vec<&FixedRow> = (s.fixed_rows.iter())
+                .filter(|r| r.cols.iter().any(|&j| j >= s.n_orig))
+                .collect();
+            assert_eq!(made.len(), 2 * want, "{k}: {made:?}");
+            assert_eq!(
+                s.n_cols - s.n_orig,
+                s.blf_terms.len() + s.terms.len(),
+                "{k}"
+            );
+            for i in 0..100 {
+                let x = point(f64::from(i % 10) * 0.1, f64::from(i / 10) * 0.3 - 1.0);
+                let z = lift(&s, &x);
+                for r in &made {
+                    let a: f64 = r.cols.iter().zip(&r.coeffs).map(|(&j, c)| c * z[j]).sum();
+                    assert!((a - r.rhs).abs() <= 1e-9, "{k}: {r:?} at {x:?}");
+                }
             }
         }
     }

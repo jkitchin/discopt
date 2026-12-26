@@ -885,7 +885,11 @@ impl LinearPart {
         if sol.status != LpStatus::Optimal {
             return None;
         }
-        crate::bnb::obbt_sweep::probe_safe_bound(&sol, &self.sp, &cost, m, total, &self.b, &l, &u)
+        let (safe, extra) = crate::bnb::obbt_sweep::certified_probe(
+            &sol, &self.sp, &cost, m, total, &self.b, &l, &u, &opts,
+        );
+        self.calls += extra;
+        safe
     }
 }
 

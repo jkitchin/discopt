@@ -1358,24 +1358,26 @@ pub fn solve_spatial_tree_watched(
     value_fn: Option<&mut IncumbentValueFn<'_>>,
     watch: Option<&mut WatchFn<'_>>,
 ) -> SpatialTreeResult {
-    solve_spatial_tree_recorded(spec, config, opts, hook, value_fn, watch, None)
+    solve_spatial_tree_recorded(spec, config, opts, hook, value_fn, None, watch, None)
 }
 
 /// [`solve_spatial_tree_watched`] that writes its splits and leaves to `record` (#2610). If
 /// that holds the leaves of an earlier search, the root is solved again, for its cuts and
 /// its basis, and then these leaves are open in place of its two children.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn solve_spatial_tree_recorded(
     spec: &SpatialKernelSpec,
     config: &SpatialTreeConfig,
     opts: &SimplexOptions,
     hook: Option<&mut PrimalHook<'_>>,
     value_fn: Option<&mut IncumbentValueFn<'_>>,
+    lns_hook: Option<&mut LnsHook<'_>>,
     watch: Option<&mut WatchFn<'_>>,
     record: Option<&mut Record>,
 ) -> SpatialTreeResult {
     let mut floor = FloorState::new(None, 0.0);
     solve_tree(
-        spec, config, opts, hook, value_fn, None, None, None, &mut floor, watch, record,
+        spec, config, opts, hook, value_fn, None, lns_hook, None, &mut floor, watch, record,
     )
 }
 
@@ -1726,11 +1728,12 @@ fn solve_tree(
             stalled = gb <= root_bound + 1e-9 * root_bound.abs().max(1.0);
         }
         let stopped = watch.as_mut().is_some_and(|w| {
-            // Best-bound order: this node's inherited bound is the frontier's minimum.
+            // The heap's first node has its smallest bound; a plunge searches others (#2925).
+            let frontier = heap.peek().map_or(f64::INFINITY, |n| n.pb);
             w(&TreeProgress {
                 node_count,
                 open_nodes: heap.len() + 1,
-                bound: global_lb_closed.min(parent_bound),
+                bound: global_lb_closed.min(parent_bound).min(frontier),
                 incumbent,
             })
         });
@@ -2868,7 +2871,7 @@ fn solve_tree(
                     incumbent,
                     incumbent_x: &incumbent_x,
                     global_bound: global_lb_closed
-                        .min(heap.iter().map(|n| n.pb).fold(f64::INFINITY, f64::min))
+                        .min(heap.peek().map_or(f64::INFINITY, |n| n.pb))
                         .min(parent_bound),
                 };
                 if let Some((v, xp)) = h(&call) {
@@ -7072,6 +7075,39 @@ mod gap_criterion_tests {
         };
         assert!(!plunge_on(95.0, 95.0, Some(100.0), &shifted));
         assert!(!plunge_on(90.0, 90.0, None, &SpatialTreeConfig::default()));
+    }
+
+    /// #2925: a plunge leaves the node with the smallest bound open, so what a watched search
+    /// reports as its bound is that node's, not the one of the node it is at: the bound never
+    /// falls, and is never above the optimum.
+    #[test]
+    fn a_plunge_reports_the_bound_of_the_whole_search_2925() {
+        let spec = three_term_spec();
+        let config = SpatialTreeConfig {
+            plunge: PlungeRule::Narrower,
+            plunge_min_gap: 0.0,
+            plunge_max_quot: 1e9,
+            max_nodes: 20_000,
+            ..SpatialTreeConfig::default()
+        };
+        let mut seen: Vec<f64> = Vec::new();
+        let mut watch = |p: &TreeProgress| {
+            seen.push(p.bound);
+            false
+        };
+        let r = solve_spatial_tree_watched(
+            &spec,
+            &config,
+            &SimplexOptions::default(),
+            None,
+            None,
+            Some(&mut watch as &mut WatchFn),
+        );
+        assert_eq!(r.status, TreeStatus::Optimal);
+        let best = r.incumbent.unwrap();
+        assert!(seen.len() > 20, "{}", seen.len());
+        assert!(seen.iter().all(|&b| b <= best + 1e-9));
+        assert!(seen.windows(2).all(|w| w[1] >= w[0] - 1e-9), "{seen:?}");
     }
 
     /// A nonconvex box-constrained problem with several lifted terms that needs a
