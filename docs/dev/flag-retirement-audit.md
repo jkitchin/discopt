@@ -184,7 +184,7 @@ _95 -> 93 (2026-12-25, #2610): `DISCOPT_LINEAR_CRATE` and `DISCOPT_SPATIAL_CRATE
 
 _93 -> 95 (2026-12-25, #2610): `DISCOPT_LINEAR_CRATE` and `DISCOPT_SPATIAL_CRATE` added default OFF; the panel over the three classes of the crate ran, and they stay OFF (their rows, at the end)._
 
-_92 -> 93 (2026-12-25, #2610): `DISCOPT_CONVEX_CRATE` added default OFF; its panel is owed (its row, at the end)._
+_92 -> 93 (2026-12-25, #2610): `DISCOPT_CONVEX_CRATE` added default OFF; its panel ran on 2026-12-26 (its row, at the end)._
 
 _92 -> 92 (2026-12-26, #2895): `DISCOPT_OA_IN_TREE_TERMS` was added and graduated default ON in the same PR on its section 5 panel, so it never counted (its row, after `DISCOPT_HIGHS_NODE_SEPA_BACKOFF`)._
 
@@ -2135,7 +2135,7 @@ both arms at 30 s), orth_d3m6_pl and orth_d4m6_pl about 10 % looser.
 
 | flag | what | evidence | state |
 |---|---|---|---|
-| `DISCOPT_CONVEX_CRATE` (`solver.py` `_crate_classes_on`, `_solve_by_crate`; Rust `discopt-solver` `solve_if_convex`) | A default `Model.solve()` of an integer model that the Rust crate proves convex is solved by the crate's LP/NLP branch and bound. | Partial panels only, MINLPLib at 10 s, ON against OFF interleaved: 53 of 362 models of the class, 25 against 21 proved, 1 lost (`p_ball_10b_5p_2d_m`), no wrong value or bound; and 23 models with the build committed here, 11 against 11, 1 lost (the same), points 7 better or new and 6 worse. The combined panel of `performance-plan.md` section 263 (30 s, `832c8e9aa`): 23 models, 13 against 16 proved, none gained, 0.61 of the wall on the 13 both prove, no wrong value or bound. | **Default OFF, panel ran and failed bar 2** (3 proofs lost: `cvxnonsep_pcon40`, `p_ball_10b_5p_2d_h`, `m7_ar3_1`). **Kept as a documented opt-in**: `=1` to compare. What would change that: the bound on models of balls and layouts. |
+| `DISCOPT_CONVEX_CRATE` (`solver.py` `_crate_classes_on`, `_solve_by_crate`; Rust `discopt-solver` `solve_if_convex`) | A default `Model.solve()` of an integer model that the Rust crate proves convex is solved by the crate's LP/NLP branch and bound. | Partial panels only, MINLPLib at 10 s, ON against OFF interleaved: 53 of 362 models of the class, 25 against 21 proved, 1 lost (`p_ball_10b_5p_2d_m`), no wrong value or bound; and 23 models with the build committed here, 11 against 11, 1 lost (the same), points 7 better or new and 6 worse. The combined panel of `performance-plan.md` section 263 (30 s, `832c8e9aa`): 23 models, 13 against 16 proved, none gained, 0.61 of the wall on the 13 both prove, no wrong value or bound. The whole class, section 266 (371 models, 30 s, `3eafc37d5`): 282 against 281 proved, 7 gained, 6 lost, 0.72 of the wall, nothing wrong. | **Default OFF: bar 2 holds, bar 1 does not.** `p_ball_30b_5p_2d_m`, `rsyn0820m04m` and `rsyn0840m03m` lose their proof in 8 of 9 repeats and in 11 of 15 orders of their rows. **Kept as a documented opt-in**: `=1` to compare. What would change that: those three, or the owner accepting them. |
 
 ### Rows added 2026-12-25 (#2610: MILPs and nonconvex models in the Rust crate)
 

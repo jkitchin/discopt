@@ -26,6 +26,8 @@ const MAX_ROWS: usize = 4000;
 const SWEEPS: usize = 12;
 /// How far from the middle a side is looked for where the box has none.
 const FAR: f64 = 1e6;
+/// A coefficient this small against the row's largest is left out.
+const STRAY: f64 = 1e-6;
 const GOLDEN: f64 = 0.618_033_988_749_894_9;
 
 /// One row on the slice where its linear variables are at the bound that makes it tightest.
@@ -91,7 +93,23 @@ impl Slice<'_> {
 
     fn tangent(&mut self) -> Option<HullRow> {
         let (_, terms, rhs) = (self.model).row_cut(self.row, &self.x, &mut self.scratch)?;
-        Some(HullRow { terms, rhs })
+        Some(self.cleaned(terms, rhs))
+    }
+
+    /// The row without the coefficients that are only there because the middle of the set is
+    /// not known exactly, each paid for with what it can be worth in the box. A row of one
+    /// variable and the binary is a bound to the presolve, and one of three is not.
+    fn cleaned(&self, mut terms: Vec<(usize, f64)>, mut rhs: f64) -> HullRow {
+        let most = terms.iter().fold(0.0, |m: f64, t| m.max(t.1.abs()));
+        terms.retain(|&(j, a)| {
+            let far = self.model.lo[j].abs().max(self.model.hi[j].abs());
+            let stray = a.abs() <= STRAY * most && far < FAR;
+            if stray {
+                rhs = (rhs + a.abs() * far * (1.0 + 1e-12)).next_up();
+            }
+            !stray
+        });
+        HullRow { terms, rhs }
     }
 }
 
@@ -216,7 +234,7 @@ mod tests {
             } else {
                 (1, 0)
             };
-            assert!(at(off).abs() < 1e-3 * at(on).abs(), "{row:?}");
+            assert_eq!((at(off), row.terms.len()), (0.0, 2), "{row:?}");
             sides.push((on, at(on) > 0.0, (rhs / at(on) * 1e3).round() / 1e3));
         }
         sides.sort_by(|a, b| a.partial_cmp(b).unwrap());
