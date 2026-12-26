@@ -199,10 +199,12 @@ Each release redraws the performance and data profiles in
 for m in solve wall; do
   python discopt_benchmarks/scripts/minlplib_profiles.py --out <out> \
       --solu $M/minlplib.solu --sense-csv $M/instancedata.csv \
-      --arm <discopt arm> --metric $m
+      --arm <discopt arm> --metric $m [--baron-from <baron out>/results.jsonl]
 done
 ```
 
+- With `--baron-from`, BARON is a third curve (§8). Without it the figures are
+  discopt and SCIP only.
 - Scoring is `classify` from the harness, so the curves end at `analyze`'s solved
   counts; a `wrong` answer is never plotted as solved.
 - `solve` uses each solver's own clock and leaves out interpreter start-up,
@@ -211,3 +213,44 @@ done
   0.37 s per instance for discopt and 0.10 s for SCIP, which dominates the ratios on
   easy instances. Show both.
 - `--scip-from` takes SCIP rows from an earlier run when this one reused them.
+
+## 8. BARON on the full corpus
+
+BARON does not go through the panel. The AMPL `baron` binary is demo-licensed (10
+variables, 10 constraints) and refuses anything larger. The full license is the
+one inside GAMS, and GAMS reads `.gms`, not `.nl`. The driver for the full corpus
+is `discopt_benchmarks/scripts/minlplib_baron_panel.py`:
+
+```bash
+python -u discopt_benchmarks/scripts/minlplib_baron_panel.py --out <baron out> \
+    --corpus $M/minlplib/nl --time-limit 30 --fetch
+```
+
+What it does:
+- runs `gams <name>.gms minlp=baron optcr=1e-4 optca=1e-6 reslim=30 threads=1`
+  per instance. Those are the panel's SCIP gap settings, so both solvers stop on
+  the same gap.
+- reads the GAMS trace record and writes panel rows (`arm="baron"`). Model status
+  1 is `optimal`; 4, 10 and 19 are `infeasible`. Anything else keeps its point
+  and bound but claims nothing.
+- checks every listing for the full license and stops (exit 3) on the demo
+  license, so a size-biased run cannot pass for a result.
+- runs serially, because each job takes a seat of the floating network license.
+  Rerunning with the same `--out` resumes.
+
+The `.gms` sources come from `minlplib.org/gms/<name>.gms` and are cached in
+`reports/gms_cache/` (ignored by git). `--fetch` downloads missing ones with
+the User-Agent `discopt-bench`; set `DISCOPT_BENCH_UA` to add a contact. Never
+hardcode a personal address in a script.
+
+To score it, pass `--baron-from <baron out>/results.jsonl` to
+`minlplib_profiles.py` (§7). It scores BARON with the same `classify` as the
+other arms, so a bound past the oracle counts as `wrong` for BARON too.
+
+Timing caveats:
+- BARON's `wall` includes GAMS start-up and compilation. `solve_wall` is
+  BARON's own `SolverTime`.
+- The discopt and SCIP rows and the BARON rows usually come from different
+  runs. Record the load of each, and do not read small time differences
+  between them as results.
+

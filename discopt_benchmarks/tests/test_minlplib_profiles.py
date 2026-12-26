@@ -109,3 +109,20 @@ def test_main_writes_figures_and_refuses_an_empty_run(tmp_path, capsys):
     ]
     (out / "results.jsonl").write_text("")
     assert prof.main(args) == 2
+
+
+def test_baron_rows_join_as_a_third_arm(tmp_path):
+    """``--baron-from`` adds the ``baron`` arm, labelled from its own version field."""
+    base = tmp_path / "panel.jsonl"
+    base.write_text("\n".join(json.dumps(r) for r in ROWS))
+    baron = tmp_path / "baron.jsonl"
+    brow = {**_row("a", "baron", "optimal", 1.0, 0.3, 0.2), "baron_version": "25.12.10"}
+    baron.write_text(json.dumps(brow) + "\n" + json.dumps({**brow, "name": "b", "arm": "x"}))
+    by = prof.load_rows(base, baron_from=baron)
+    assert by["a"]["baron"]["baron_version"] == "25.12.10"
+    assert "x" not in by["b"]  # only baron rows are taken from that file
+    names, cost, counts = prof.cost_matrix(by, ["d", "scip", "baron"], REF, {}, "solve")
+    assert names == ["a"]  # instances missing an arm are left out
+    assert cost["baron"][0] == 0.2 and counts["baron"]["solved"] == 1
+    assert prof._label(by, names, "baron") == "BARON 25.12.10"
+    assert prof._label(by, names, "d") == "discopt 9.9"

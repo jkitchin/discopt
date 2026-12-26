@@ -150,6 +150,8 @@ certificates and bounds (#2573, #2574, #2579, #2585, #2593, #2598, #2624, #2627,
             --arm <discopt arm> --metric $m
       done
       ```
+      To add BARON, run `minlplib_baron_panel.py` (runbook §8, about 6-8 h serial)
+      and pass `--baron-from <baron out>/results.jsonl`.
       Labels come from the rows (`discopt_version`, `scip_version`), so check the
       legend names this release. The solved counts it prints must equal `analyze`'s,
       and it exits non-zero on zero rows or a discopt `wrong`. Commit the PNGs only;

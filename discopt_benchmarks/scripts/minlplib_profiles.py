@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Performance and data profiles of discopt vs SCIP from a MINLPLib panel run.
+"""Performance and data profiles of discopt vs SCIP (and BARON) from a MINLPLib panel run.
 
 Reads the ``results.jsonl`` of a full-corpus run of ``scip_parity_panel.py``
 (docs/dev/minlplib-benchmark-runbook.md) and draws the two figures pounce draws for its
@@ -25,7 +25,11 @@ easy instances.
 Usage (writes the figures the docs show; rerun at each release, RELEASE.md §4)::
 
     python discopt_benchmarks/scripts/minlplib_profiles.py --out <panel out> \\
-        --solu $M/minlplib.solu --sense-csv $M/instancedata.csv --arm rust
+        --solu $M/minlplib.solu --sense-csv $M/instancedata.csv --arm rust \\
+        [--baron-from <baron out>/results.jsonl]
+
+BARON does not run in the panel (its full license is inside GAMS); its rows come from
+``minlplib_baron_panel.py`` and are scored the same way.
 
 It prints the per-solver counts and the number of rows scored, and exits non-zero when
 no row was scored or a discopt row was scored ``wrong``.
@@ -47,15 +51,25 @@ panel = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(panel)
 
 DEFAULT_FIGDIR = _HERE.parents[1] / "docs" / "_static" / "benchmarks"
-COLORS = {"discopt": "#1f77b4", "scip": "#d62728"}
+COLORS = {"discopt": "#1f77b4", "scip": "#d62728", "baron": "#2ca02c"}
+NAMES = {"scip": "SCIP", "baron": "BARON"}
 
 
-def load_rows(results: Path, scip_from: Path | None = None) -> dict[str, dict[str, dict]]:
-    """``{instance: {arm: row}}`` for repetition 0, optionally with SCIP rows from a prior run."""
+def load_rows(
+    results: Path, scip_from: Path | None = None, baron_from: Path | None = None
+) -> dict[str, dict[str, dict]]:
+    """``{instance: {arm: row}}`` for repetition 0.
+
+    ``scip_from`` replaces this run's SCIP rows with a prior run's; ``baron_from`` adds the
+    ``baron`` rows written by ``minlplib_baron_panel.py``.
+    """
     rows = [json.loads(ln) for ln in results.read_text().splitlines() if ln.strip()]
     if scip_from is not None:
         prior = [json.loads(ln) for ln in scip_from.read_text().splitlines() if ln.strip()]
         rows = [r for r in rows if r["arm"] != "scip"] + [r for r in prior if r["arm"] == "scip"]
+    if baron_from is not None:
+        extra = [json.loads(ln) for ln in baron_from.read_text().splitlines() if ln.strip()]
+        rows = [r for r in rows if r["arm"] != "baron"] + [r for r in extra if r["arm"] == "baron"]
     by: dict[str, dict[str, dict]] = collections.defaultdict(dict)
     for r in rows:
         if not r.get("rep"):
@@ -106,9 +120,9 @@ def data_profile(cost: dict[str, np.ndarray], budgets: np.ndarray) -> dict[str, 
 
 
 def _label(by: dict[str, dict[str, dict]], names: list[str], arm: str) -> str:
-    key = "scip_version" if arm == "scip" else "discopt_version"
-    vs = {by[n][arm].get(key) for n in names} - {None}
-    base = "SCIP" if arm == "scip" else "discopt"
+    solver = arm if arm in NAMES else "discopt"
+    vs = {by[n][arm].get(f"{solver}_version") for n in names} - {None}
+    base = NAMES.get(arm, "discopt")
     return f"{base} {vs.pop()}" if len(vs) == 1 else base
 
 
@@ -120,6 +134,7 @@ def main(argv: list[str] | None = None) -> int:
         "--out", required=True, help="the panel's --out directory (holds results.jsonl)"
     )
     ap.add_argument("--scip-from", help="a results.jsonl whose SCIP rows replace this run's")
+    ap.add_argument("--baron-from", help="results.jsonl of minlplib_baron_panel.py: adds BARON")
     ap.add_argument("--solu", required=True)
     ap.add_argument("--sense-csv", required=True)
     ap.add_argument("--arm", default="discopt", help="the discopt arm to plot (default: discopt)")
@@ -130,11 +145,15 @@ def main(argv: list[str] | None = None) -> int:
 
     ref = panel.load_reference(Path(a.solu))
     sense = panel.load_sense(Path(a.sense_csv))
-    by = load_rows(Path(a.out, "results.jsonl"), Path(a.scip_from) if a.scip_from else None)
-    arms = [a.arm, "scip"]
+    by = load_rows(
+        Path(a.out, "results.jsonl"),
+        Path(a.scip_from) if a.scip_from else None,
+        Path(a.baron_from) if a.baron_from else None,
+    )
+    arms = [a.arm, "scip"] + (["baron"] if a.baron_from else [])
     names, cost, counts = cost_matrix(by, arms, ref, sense, a.metric)
     scored = sum(sum(c.values()) for c in counts.values())
-    print(f"EXECUTED: {scored} rows scored over {len(names)} instances with both arms")
+    print(f"EXECUTED: {scored} rows scored over {len(names)} instances with every arm")
     if not scored:
         return 2
     for k in arms:
@@ -149,8 +168,8 @@ def main(argv: list[str] | None = None) -> int:
 
     tl = {by[n][a.arm].get("time_limit") for n in names} - {None}
     limit = f", {tl.pop():g} s limit" if len(tl) == 1 else ""
-    labels = {a.arm: _label(by, names, a.arm), "scip": _label(by, names, "scip")}
-    color = {a.arm: COLORS["discopt"], "scip": COLORS["scip"]}
+    labels = {k: _label(by, names, k) for k in arms}
+    color = {k: COLORS.get(k, COLORS["discopt"]) for k in arms}
     what = "solve time" if a.metric == "solve" else "wall time"
     figdir = Path(a.figdir)
     figdir.mkdir(parents=True, exist_ok=True)
@@ -169,7 +188,8 @@ def main(argv: list[str] | None = None) -> int:
     ax.set_xlabel(rf"performance ratio $\tau$ (× best {what})")
     ax.set_ylabel(r"fraction of instances  $\rho_s(\tau)$")
     ax.set_title(
-        f"Performance profile: MINLPLib, {nsolved} instances solved by either{limit}", fontsize=10
+        f"Performance profile: MINLPLib, {nsolved} instances solved by at least one{limit}",
+        fontsize=10,
     )
     ax.grid(True, which="both", ls=":", alpha=0.4)
     ax.legend(loc="lower right")
