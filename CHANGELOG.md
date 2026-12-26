@@ -160,6 +160,12 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **Nonconvex models that the Rust crate left open and the earlier route proved (#2925).** Of 24 such MINLPLib models
+  20 are certified again at 30 s, and 1 was before. Models with a variable that has no bound got no lower bound at all, proofs were
+  withdrawn because a point used up the row tolerance, and a constant objective, which asks for a point only, was searched
+  as a nonconvex model. The crate also has the point searches, the plunging and the equality rows of the route it replaced. On 400
+  nonconvex models at 10 s it proves 191 where it proved 184; one was lost, at the limit, and no value was wrong.
+  The options `open_sides`, `plunge`, `near_points` and `near_often` turn each part off.
 - **An LP solve no longer ends with a basis that is short of columns (#2914).** Artificial variables left at a rounding error
   stayed in the basis, so the next solve could not start from it and began from nothing. MILPs and convex models with integers
   solve such LPs at every node: `batchs151208m` goes from open at 30 s to 8 s. No result was wrong.

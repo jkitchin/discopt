@@ -32360,3 +32360,51 @@ quadratic parts of more than 500 variables, and `var_offset`, quadratic in the n
 
 **What stays on the earlier routes.** Pure LPs: the crate solves one to the gap, not to a vertex, and its duals need a second solve. Geometric programs: three models in MINLPLib, both routes prove all three, too few for a decision. Declared logic and complementarity: 11 models,
 one proved by each route, the crate one point short. `register_function` terms, and calls with an option the crate does not have.
+
+## 269. #2925: what the route before the crate had and the crate lacked (2026-12-26)
+
+24 MINLPLib models were certified at 30 s with `DISCOPT_SPATIAL_CRATE=0` and open by default. Linux, 4 cores, one thread a solve, three at a time. "Before" is `9284cb1` unless a line says `168eff0`, the `main` that was merged later.
+
+### 269.1 Causes and fixes
+
+| cause | fix | models |
+|---|---|---|
+| A term over an open variable has no relaxation on that side, so no node has a bound | `open_sides`: the rules of `pattern_bounds` where propagation leaves an open side, and only if they close one; the range that the model's rows give the argument of a pole (`x / (y - z)` with `y - z >= 10`); the range of a product with an open factor | `ex8_5_1`, `_2`, `_6`, `minlphi`, `chenery` |
+| An optimal LP whose dual proves nothing, for the rounding in a basic open column | the cost of that column is moved by 1e-6 of the largest cost and the dual taken from there | `st_qpc-m0` |
+| The certificate was withdrawn: the search counted a point with a value it has only by the rows' tolerance | a point is moved onto its rows before its value counts | `maxmineig2`, `ex8_5_6` |
+| A constant objective asks for a point only, and the crate looks for one after a search | such a model keeps the routes that end at the first verified point | the eight `gastrans582` |
+| A quadratic that is convex but for rounding went to the spatial search | `_convex_but_for_rounding` leaves it to the convex routes | `watercontamination0202r` |
+| No row for an equality times a variable that meets a whole sum | `equality_form_rlt`, as section 231 (W9) has it in Python | `forest` |
+| Products began with any factor | integers first, one column for a pair that begins several products | `sfacloc2_*` |
+| Fewer searches for points, and no plunging | `near_points`, `near_often`, `plunge`, as #2894 and #2892 have them in Python | `kall_diffcircles_6`, `sfacloc2_*` |
+
+### 269.2 The 24
+
+Through `Model.solve()` at 30 s, on the code merged with `168eff0`: 20 certified, against 1 on `168eff0` itself. Open are `sfacloc2_4_90`, `sfacloc2_3_90`, `wastewater15m2` and `unitcommit2`. On this machine they are open at 30 s with the crate off too, and at 60 s both routes prove
+all four (28 to 57 s; run before the merge). So none of the 24 is open for a reason that the earlier route had solved.
+
+### 269.3 Panel
+
+From the command line, before the merge, values compared with `minlplib.solu`:
+
+| models | limit | proved: before, now | lost | nodes, now over before, where both prove | mean primal gap | mean bound gap |
+|---|---|---|---|---|---|---|
+| 400 nonconvex ones drawn at random (files under 300 kB) | 10 s | 184, 191 | 1 (`lip`, at the limit in both) | 1.02 | 0.192, 0.175 | 0.284, 0.274 |
+| the 94 whose products change, order of factors only | 15 s | 40, 41 | 0 | 1.01 | 0.157, 0.156 | 0.443, 0.434 |
+
+None of 1,766 values and bounds is wrong. The bound at the limit is better on 32 of the 400 and worse on 84: plunging leaves the node with the smallest bound for later, the same trade as in #2892.
+
+One option off at a time, first 150 of the 400: 66 proved with all, 63 before. Without `near_points` 67, `near_often` 67, `open_sides` 65, `plunge` 65; the mean primal gap is 0.182 with all, 0.189 to 0.204 without one of them, 0.216 before.
+
+**Decision:** on by default. Nothing wrong and one proof lost at the edge of the limit (bar 1), more proved and better points (bar 2). `Model::set_option` turns each of the four options off; the two row rules have their switches, `DISCOPT_RLT_LINEQ_FORMS=0` and `DISCOPT_KERNEL_MULTILINEAR_SPLIT=0`.
+
+### 269.4 Tried and left out, and retracted
+
+- *Not beside an end that stands for "no bound".* The range of a product with an open factor also took 9.999e19 for a bound. As a coefficient of the node's rows it cost 33,127 pivots instead of 1,074 on `min x exp(x) + cos y + z^3 - z^2`, and the proof. An end from 1e15 on now counts as open.
+- *A gap below the tolerance.* With every point moved onto its rows a gap of 1e-9 cannot be closed: the tree keeps its rows to a tolerance as well. A point counts as it is where the move costs more than such a gap and at most 1e-6.
+- *On `forest`:* more rounds of root probing, probing every column, and the weak safe bound as the cause. The equality rows are the whole difference; an earlier note in this work, that they account for almost nothing, was wrong.
+- *On `sfacloc2`:* the kernel's presolve as the cause of the node gap, a larger share for the searches near the best point, and searches of 50 nodes.
+
+### 269.5 Not measured
+
+The full corpus was not run again, so the number of models that SCIP proves and discopt does not is still the 75 of `86e3903`. The panel of 269.3 was not repeated after the merge; the test suites and the 24 were.
