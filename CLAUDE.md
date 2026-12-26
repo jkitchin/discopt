@@ -381,6 +381,10 @@ there is no `.nl → .gms` conversion-fidelity risk), runs
 and runs **discopt interleaved on the same instances** — so its discopt column is
 the one to compare BARON against, not the column from step 1.
 
+**BARON on all of MINLPLib** (not the 50-instance panel) has its own driver,
+`minlplib_baron_panel.py`, which writes panel rows for the profile figures; see
+`docs/dev/minlplib-benchmark-runbook.md` §8.
+
 **The failure signature to watch for.** Demo-licensed BARON returns in ~0.03 s
 with `nodes=0` and no objective. A panel run against it reports something like
 "BARON 31/50" — which reads as a solver result but is just "19 instances exceeded
