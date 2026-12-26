@@ -32,6 +32,7 @@ def _gdp():
     return m
 
 
+@pytest.mark.usefixtures("other_routes")
 @pytest.mark.parametrize("method", ["big-m", "hull"])
 def test_every_tightening_pass_on_the_lowered_model_has_the_deadline(method, monkeypatch):
     seen: list[tuple[object, object, object]] = []

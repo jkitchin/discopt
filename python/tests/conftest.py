@@ -54,7 +54,7 @@ def other_routes(monkeypatch):
     For a test of one of those routes: its name in ``algorithm_route``, its tree, a spy on
     its parts. They stay the fallback and the ``=0`` side of ``DISCOPT_*_CRATE``.
     """
-    for which in ("LINEAR", "CONVEX", "CONTINUOUS", "LOGIC", "SPATIAL"):
+    for which in ("LP", "LINEAR", "CONVEX", "CONTINUOUS", "GEOMETRIC", "LOGIC", "SPATIAL"):
         monkeypatch.setenv(f"DISCOPT_{which}_CRATE", "0")
 
 

@@ -1141,6 +1141,7 @@ mod tests {
             let p = CheckedPoint {
                 x: vec![1.0],
                 objective: 2.0,
+                excess: 0.0,
             };
             fall_back(&mut s, p);
             assert_eq!((s.status, s.bound, s.root_bound), (then, bound, bound));

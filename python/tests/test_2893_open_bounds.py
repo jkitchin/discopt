@@ -303,6 +303,7 @@ def test_bound_never_passes_the_cutoff_its_box_was_cut_with():
     assert solve_convex_by_tangents(*args, deadline=1e18, cutoff=-1.5) is None
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_norm_slices_opt_out_gives_the_nlp_the_whole_budget(monkeypatch):
     from discopt import solver as sv
 

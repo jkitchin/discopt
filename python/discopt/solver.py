@@ -46744,10 +46744,14 @@ def _ask_crate(
         return None
     if which == "geometric":
         result.convex_fast_path = result.status == "optimal"
+    own = {v.name for v in model._variables}
+    if which == "logic" and result.x:
+        # The columns of the lowering too: only they say which disjunct holds.
+        every = _unpack_solution(work, np.asarray(raw["x"], dtype=np.float64))
+        result.x = {**result.x, **{name: v for name, v in every.items() if name not in own}}
     if which == "logic" and result.x and raw["method"] in ("linear", "convex"):
         # Those of the rows it was solved on, which the caller's own rows are among.
         _crate_multipliers(work, raw["method"], result, np.asarray(raw["x"], float), left())
-        own = {v.name for v in model._variables}
         for side in ("bound_duals_lower", "bound_duals_upper"):
             of = getattr(result, side)
             if of is not None:

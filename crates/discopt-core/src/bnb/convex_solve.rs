@@ -310,6 +310,7 @@ impl<'a> ProvenConvex<'a> {
             check,
             count: usize::from(given.is_some()),
             best: given,
+            tidy: None,
             sign: convex.sign,
             offset: 0.0,
             first: opts.first_point.clone(),
@@ -745,6 +746,9 @@ impl<'a> Master<'_, 'a> {
             }
         }
         let mut st = self.lock();
+        if bound.is_finite() && !infeasible {
+            st.points.settle(|v| self.closed(v, bound));
+        }
         let value = st.points.value();
         let status = if value.is_some_and(|v| bound.is_finite() && self.closed(v, bound)) {
             SolveStatus::Optimal

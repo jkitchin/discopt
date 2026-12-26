@@ -441,7 +441,15 @@ pub(crate) fn solve(
     }
     let mut found = match signed {
         true => solve_spatial_with(&form, &rest, Some(&mut own)).ok()?,
-        false => solve_convex(&form, &rest, Some(&mut own)).ok()??,
+        false => match solve_convex(&form, &rest, Some(&mut own)).ok()? {
+            Some(found) => found,
+            // It leaves an empty box to the search, whose first look proves it.
+            None => {
+                rest.max_nodes = 0;
+                let first = solve_spatial_with(&form, &rest, None).ok()?;
+                (first.status == SolveStatus::Infeasible).then_some(first)?
+            }
+        },
     };
     if logarithm {
         let room = match model.objective_sense {

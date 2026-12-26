@@ -79,7 +79,8 @@ MODELS = [
 @pytest.mark.parametrize("mk", MODELS)
 @pytest.mark.parametrize("node_time_limit", [None, TINY])
 def test_certified_agreement_with_the_spatial_bb(mk, node_time_limit):
-    ref = _quiet(mk().solve, gdp_method="big-m", time_limit=60)
+    # As close as the comparison: the default gap is wider.
+    ref = _quiet(mk().solve, gdp_method="big-m", time_limit=60, gap_tolerance=1e-6)
     r = _quiet(LBB(mk(), time_limit=60, node_time_limit=node_time_limit).run)
     assert ref.status == "optimal" and r.status == "optimal" and r.gap_certified
     assert r.objective == pytest.approx(ref.objective, abs=1e-5)
@@ -139,6 +140,7 @@ def test_an_infeasible_gdp_is_certified_infeasible(node_time_limit):
     assert r.status == "infeasible" and r.gap_certified and r.x is None
 
 
+@pytest.mark.usefixtures("other_routes")  # the crate refutes the root itself
 def test_children_the_logic_refutes_are_never_solved():
     """``y0 & y1`` over an exactly-one disjunction: undecided at the root (nothing
     assigned), refuted in both children. The proof of infeasibility is the
