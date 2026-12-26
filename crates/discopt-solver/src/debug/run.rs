@@ -2,7 +2,7 @@
 
 use super::editor::Terminal;
 use super::event::Event;
-use super::front::{Front, Json, Talk};
+use super::front::{Front, Guide, Json, Screen, Talk};
 use super::hear::Hear;
 use super::paint::Depth;
 use super::record::Record;
@@ -21,20 +21,52 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// `NAME`, `VALUE`, as on the command line.
 type Setting = (String, String);
+
+/// Options that are not of a search but of what [`Model`] makes of the model before it.
+pub(crate) const OUTER: [&str; 5] = [
+    "disjunctions",
+    "relaxation",
+    "split_parts",
+    "random_seed",
+    "keep_search",
+];
+
+/// What a debugger leaves behind, for the caller and for the next solve.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Report {
+    /// Checkpoints that it was told of, the end included. 0 if the solve had no search.
+    pub steps: usize,
+    /// Seconds of the wall clock that are not the solver's: pauses, and the runs before the
+    /// last.
+    pub held: f64,
+    /// How the last pause went on: `step`, `stepi`, `continue`, `detach` or `quit`.
+    pub last: &'static str,
+    /// The commands that set its breakpoints and watches again.
+    pub stops: Vec<String>,
+    /// What commands did to the search.
+    pub steered: Vec<String>,
+    /// Why a file was not written, or not to its end. Without a report this goes to
+    /// standard error.
+    pub unwritten: Vec<String>,
+}
 
 /// What listens to a solve: nobody, a person or a program, and what is written down.
 #[derive(Default)]
 pub struct Debug {
     manner: Manner,
     front: Option<Box<dyn Front>>,
+    guide: Option<Box<dyn Guide>>,
+    first: Vec<String>,
+    report: Option<Arc<Mutex<Report>>>,
     script: Vec<String>,
     trace: Option<PathBuf>,
     page: Option<PathBuf>,
     interrupt: Option<Arc<AtomicBool>>,
+    stop: Option<Arc<AtomicBool>>,
 }
 
 impl Debug {
@@ -77,13 +109,59 @@ impl Debug {
         }
     }
 
+    /// A person at `screen`, in these colors.
+    pub fn on(screen: impl Screen + 'static, depth: Depth) -> Debug {
+        Debug {
+            manner: Manner {
+                at_once: true,
+                ..Manner::default()
+            },
+            front: Some(Box::new(Terminal::on(Box::new(screen), depth))),
+            ..Debug::default()
+        }
+    }
+
+    /// A program that is asked at every checkpoint.
+    pub fn by(guide: impl Guide + 'static) -> Debug {
+        Debug {
+            guide: Some(Box::new(guide)),
+            ..Debug::default()
+        }
+    }
+
+    /// Commands that need no pause, such as breakpoints, before the solve begins. One that
+    /// fails is left out.
+    pub fn first(mut self, commands: impl IntoIterator<Item = String>) -> Debug {
+        self.first.extend(commands);
+        self
+    }
+
+    /// Go on by itself to the first breakpoint, or to a pause at the end.
+    pub fn goes_on(mut self) -> Debug {
+        self.manner.goes_on = true;
+        self
+    }
+
+    /// For a solve that is not one of a [`Model`]: `resolve` takes the options of
+    /// [`Run::options`] only.
+    pub fn lent(mut self) -> Debug {
+        self.manner.lent = true;
+        self
+    }
+
+    /// Put what is left of the session into `to` at its end.
+    pub fn report(mut self, to: Arc<Mutex<Report>>) -> Debug {
+        self.report = Some(to);
+        self
+    }
+
     /// Run these commands first, one per line; `#` begins a comment.
     pub fn script(mut self, text: &str) -> Debug {
         self.script.extend(commands::script(text));
         self
     }
 
-    /// Pause only at the end of a solve that did not come to a proven answer.
+    /// Pause only at the end of a solve that did not come to a proven optimum.
     pub fn on_error(mut self) -> Debug {
         (self.manner.on_error, self.manner.at_once) = (true, false);
         self
@@ -109,6 +187,13 @@ impl Debug {
         self
     }
 
+    /// A flag that ends the solve once it is raised, as `quit` does. `quit` raises it, and
+    /// each run lowers it as it begins.
+    pub fn stopped_by(mut self, flag: Arc<AtomicBool>) -> Debug {
+        self.stop = Some(flag);
+        self
+    }
+
     /// Write the solve to `path` as it goes: a JSON object per line, a line per node.
     pub fn trace(mut self, path: impl Into<PathBuf>) -> Debug {
         self.trace = Some(path.into());
@@ -126,16 +211,27 @@ impl Debug {
         self.front.is_some() || !self.script.is_empty()
     }
 
+    fn starts(manner: &Manner) -> Go {
+        match manner.at_once && !manner.goes_on {
+            true => Go::Step,
+            false => Go::Continue,
+        }
+    }
+
     fn session(self) -> Session {
         let flag = self.interrupt.clone().unwrap_or_default();
-        let (stop, wanted) = match self.pauses() {
-            true => (Arc::default(), flag),
-            false => (flag, Arc::default()),
+        let own = self.stop.clone().unwrap_or_default();
+        let (stop, wanted) = match (self.pauses(), &self.interrupt) {
+            (false, Some(_)) => (flag, Arc::default()),
+            _ => (own, flag),
         };
         Session {
             hear: Hear::empty(),
             given: None,
             front: self.front,
+            guide: self.guide,
+            guided: 0,
+            last: Debug::starts(&self.manner),
             manner: self.manner,
             stops: Stops::default(),
             mode: Some(Go::Step),
@@ -153,19 +249,46 @@ impl Debug {
             pictures: 0,
             steering: Default::default(),
             paused: 0,
+            steps: 0,
         }
     }
 
     /// Solve by `run`, and again as often as a command wants another run. `file` and
-    /// `settings` are only shown.
+    /// `settings` are only shown. A run that ended without a solve, since the model was none
+    /// for it, gives no [`Ended`]: then nobody is told of it.
     pub fn runs<T, E: std::fmt::Display>(
         mut self,
         file: Option<&str>,
         settings: &[Setting],
-        mut run: impl FnMut(&Run) -> Result<(T, Ended), E>,
+        mut run: impl FnMut(&Run) -> Result<(T, Option<Ended>), E>,
     ) -> Result<T, E> {
         let (trace, page) = (self.trace.take(), self.page.take());
+        let (first, report) = (std::mem::take(&mut self.first), self.report.take());
         let session = Rc::new(RefCell::new(self.session()));
+        for command in first {
+            let place = Place {
+                name: "running",
+                step: None,
+            };
+            session.borrow_mut().run(&command, &place);
+        }
+        let begun = std::time::Instant::now();
+        let mut unwritten = Vec::new();
+        let write = |s: &mut Session, unwritten: Vec<String>| {
+            if let Some(to) = &report {
+                let own = s.hear.record.done.as_ref().map_or(s.hear.t(), |d| d.t);
+                *to.lock().unwrap_or_else(|e| e.into_inner()) = Report {
+                    steps: s.steps,
+                    held: (begun.elapsed().as_secs_f64() - own).max(0.0),
+                    last: s.last.name(),
+                    stops: s.stops.commands(),
+                    steered: s.steered(),
+                    unwritten,
+                };
+            } else {
+                unwritten.iter().for_each(|w| eprintln!("discopt: {w}"));
+            }
+        };
         let mut before: Option<Record> = None;
         loop {
             let this = Run {
@@ -180,13 +303,12 @@ impl Debug {
             if let Some(again) = pending {
                 s().prepare(again, before.as_ref());
             } else {
-                let at_once = s().manner.at_once;
-                s().mode = Some(if at_once { Go::Step } else { Go::Continue });
+                let mut s = s();
+                s.mode = Some(Debug::starts(&s.manner));
             }
-            // A pause takes none of the solve's time.
-            let holdable = discopt_core::clock::holdable();
+            // A pause takes none of the solve's time, which is still read at the end.
+            let _holdable = discopt_core::clock::holdable();
             let found = run(&this);
-            drop(holdable);
             let (out, ended) = match found {
                 Ok(found) => found,
                 Err(e) => {
@@ -194,8 +316,13 @@ impl Debug {
                     if let Some(front) = &mut s().front {
                         front.tell(&event);
                     }
+                    write(&mut s(), unwritten);
                     return Err(e);
                 }
+            };
+            let Some(ended) = ended else {
+                write(&mut s(), unwritten);
+                return Ok(out);
             };
             let t = s().hear.t();
             s().over(Event::Done {
@@ -211,16 +338,48 @@ impl Debug {
                 before = Some(std::mem::take(&mut s.hear.record));
                 continue;
             }
-            if let Some(why) = &s.hear.torn {
-                eprintln!("discopt: the trace is not whole: {why}");
+            if let (Some(why), Some(path)) = (&s.hear.torn, &trace) {
+                unwritten.push(format!("the trace {} is not whole: {why}", path.display()));
             }
             if let Some(path) = &page {
                 if let Err(e) = std::fs::write(path, view::page(s.record(), s.hear.t())) {
-                    eprintln!("discopt: {}: {e}", path.display());
+                    unwritten.push(format!("{}: {e}", path.display()));
                 }
             }
+            write(&mut s, unwritten);
             return Ok(out);
         }
+    }
+}
+
+impl Go {
+    fn name(&self) -> &'static str {
+        match self {
+            Go::Step => "step",
+            Go::Stepi => "stepi",
+            Go::Continue | Go::Again(_) => "continue",
+            Go::Detach => "detach",
+            Go::Quit => "quit",
+        }
+    }
+}
+
+impl Stops {
+    /// The commands that make these.
+    fn commands(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        out.extend(self.nodes.iter().map(|n| format!("break {n}")));
+        out.extend(self.once.iter().map(|n| format!("tbreak {n}")));
+        out.extend(
+            self.conditions
+                .iter()
+                .map(|c| format!("break if {}", c.text)),
+        );
+        out.extend(self.events.iter().map(|e| format!("break on {e}")));
+        out.extend(self.variables.iter().map(|v| format!("break var {v}")));
+        out.extend(self.at.iter().map(|c| format!("stop-at {c}")));
+        out.extend(self.watches.iter().map(|w| format!("watch {w}")));
+        out
     }
 }
 
@@ -235,6 +394,17 @@ pub struct Ended {
     pub bound: Option<f64>,
     /// Nodes searched.
     pub nodes: usize,
+}
+
+impl From<&Solution> for Ended {
+    fn from(s: &Solution) -> Ended {
+        Ended {
+            status: s.status.name().into(),
+            objective: s.objective,
+            bound: s.bound,
+            nodes: s.nodes,
+        }
+    }
 }
 
 /// One run of a solve that a debugger listens to.
@@ -255,22 +425,29 @@ impl Run {
 
     /// What commands did to the search, each once.
     pub fn steered(&self) -> Vec<String> {
-        let session = self.session.borrow();
-        session
-            .record()
-            .steered
-            .iter()
-            .map(|s| s.1.clone())
-            .collect()
+        self.session.borrow().steered()
     }
 
-    /// Solve `model` with `opts` by `by`, while the debugger listens.
+    /// Whether the debugger heard of a search.
+    pub fn heard(&self) -> bool {
+        !self.session.borrow().record().searches.is_empty()
+    }
+
+    /// `opts` with [`settings`](Self::settings), for a solve that is not one of a [`Model`].
+    pub fn options(&self, opts: &SolveOptions) -> Result<SolveOptions, ModelError> {
+        let mut model = Model::with_options(opts.clone());
+        crate::cli::set_all(&mut model, &self.settings())?;
+        Ok(model.into_options())
+    }
+
+    /// Solve `model` with `opts` by `by`, while the debugger listens. `None` is for a model
+    /// that `by` does not take.
     pub fn hear(
         &self,
         model: &ModelRepr,
         opts: &SolveOptions,
-        by: impl FnOnce(&ModelRepr, &SolveOptions) -> Result<Solution, BuildRefusal>,
-    ) -> Result<Solution, BuildRefusal> {
+        by: impl FnOnce(&ModelRepr, &SolveOptions) -> Result<Option<Solution>, BuildRefusal>,
+    ) -> Result<Option<Solution>, BuildRefusal> {
         let mut own = opts.clone();
         {
             let s = &mut *self.session.borrow_mut();
@@ -301,13 +478,16 @@ impl Run {
         let listening = core::listen(Box::new(Ear(self.session.clone())));
         let found = by(model, &own);
         drop(listening);
-        let found = found.map(|f| match &self.session.borrow().steering.kept {
-            Some(p) => with_point(f, p, model, opts),
-            None => f,
-        })?;
+        let Some(found) = found? else {
+            return Ok(None);
+        };
+        let found = match &self.session.borrow().steering.kept {
+            Some(p) => with_point(found, p, model, opts),
+            None => found,
+        };
         let x = found.x.iter().flatten().copied().enumerate();
         *self.x.borrow_mut() = x.filter(|e| e.1 != 0.0).collect();
-        Ok(found)
+        Ok(Some(found))
     }
 }
 
@@ -342,6 +522,11 @@ fn with_point(
 }
 
 impl Session {
+    fn steered(&self) -> Vec<String> {
+        let all = self.record().steered.iter();
+        all.map(|s| s.1.clone()).collect()
+    }
+
     /// Get ready for another run.
     fn prepare(&mut self, again: Again, before: Option<&Record>) {
         for (name, value) in again.settings {
@@ -374,9 +559,10 @@ pub fn solve(
         crate::cli::set_all(model, &run.settings())?;
         let relaxation = model.relaxation();
         let mut out = model.solve_by(|repr, opts| {
-            run.hear(repr, opts, |repr, opts| {
-                crate::relaxation::solve_after(repr, opts, relaxation)
-            })
+            let found = run.hear(repr, opts, |repr, opts| {
+                crate::relaxation::solve_after(repr, opts, relaxation).map(Some)
+            })?;
+            Ok(found.expect("it takes every model"))
         })?;
         out.steered = run.steered();
         let ended = Ended {
@@ -385,7 +571,7 @@ pub fn solve(
             bound: out.bound,
             nodes: out.nodes,
         };
-        Ok((out, ended))
+        Ok((out, Some(ended)))
     })
 }
 

@@ -32,8 +32,8 @@ pub(crate) mod steer;
 pub(crate) mod view;
 pub(crate) mod viz;
 
-pub use front::{Lines, Talk};
-pub use run::{replay, solve, Debug, Ended, Run};
+pub use front::{Guide, Lines, Screen, Stand, Talk};
+pub use run::{replay, solve, Debug, Ended, Report, Run};
 
 /// Parts of a solve that only look for something another search can use. The debugger
 /// records their searches and does not pause in them.
@@ -46,7 +46,7 @@ pub const STEERING: &str = "steering changes the search. It can take longer, end
 
 /// Why `inject` and `hint` are refused.
 pub(crate) const READ_ONLY: &str = "this session only looks. A person can start one that \
-     may change the search with --allow-steer";
+     may change the search with --allow-steer, or allow_steer=True in Python";
 
 /// A number for a person: at most six digits.
 pub(crate) fn num(v: f64) -> String {

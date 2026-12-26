@@ -19,7 +19,7 @@ from discopt.debug.engine import Control
 from discopt.debug.jsonproto import JsonFrontend, _json_safe
 from discopt.debug.repl import ReplFrontend
 from discopt.debug.session import DebugSession
-from test_2043_debug_node_lineage import CASES
+from test_2043_debug_node_lineage import CASES, IDS
 
 # ── unit: rendering on a hand-built context ─────────────────────────────────
 
@@ -174,7 +174,8 @@ def _drive_json(make):
     return r, events
 
 
-@pytest.mark.parametrize("make,env,route", CASES, ids=["rust-milp", "python-tree"])
+# The Rust solver has an engine of its own: ``test_2933_debug_rust_solver.py``.
+@pytest.mark.parametrize("make,env,route", CASES[:2], ids=IDS[:2])
 def test_frontends_report_the_tree(make, env, route, monkeypatch):
     for k, v in env.items():
         monkeypatch.setenv(k, v)
@@ -258,6 +259,7 @@ def test_frontends_report_the_tree(make, env, route, monkeypatch):
     assert n_rows > 0
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_python_tree_branch_text_uses_model_names():
     _, events = _drive_json(CASES[1][0])
     branches = {

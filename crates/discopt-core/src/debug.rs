@@ -14,7 +14,7 @@
 use crate::bnb::convex_terms::{ColMap, NONE};
 use crate::bnb::spatial_build::BuildRefusal;
 use crate::bnb::spatial_solve::Solution;
-use crate::expr::ModelRepr;
+use crate::expr::{ModelRepr, ObjectiveSense};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -471,6 +471,17 @@ pub fn search(method: &'static str, model: &ModelRepr, checks: bool) -> Scope {
     }
 }
 
+/// Tell of `model`'s answer by a method that has no tree: a search that is over as it begins.
+pub fn at_once(method: &'static str, model: &ModelRepr, answer: &Solution) {
+    let told = search(method, model, false);
+    let sign = match model.objective_sense {
+        ObjectiveSense::Minimize => 1.0,
+        ObjectiveSense::Maximize => -1.0,
+    };
+    told.values(sign, 0.0);
+    told.answer(answer);
+}
+
 fn whole(col: usize) -> ColMap {
     ColMap {
         col,
@@ -508,12 +519,14 @@ impl Scope {
     /// The search is over, with this answer.
     pub fn answers(self, answer: &Result<Solution, BuildRefusal>) {
         match answer {
-            Ok(s) => {
-                let name = s.status.name();
-                self.ends(name, s.nodes, s.bound, s.objective, s.x.as_deref());
-            }
+            Ok(s) => self.answer(s),
             Err(r) => self.ends(&format!("refused: {}", r.detail), 0, None, None, None),
         }
+    }
+
+    fn answer(self, s: &Solution) {
+        let name = s.status.name();
+        self.ends(name, s.nodes, s.bound, s.objective, s.x.as_deref());
     }
 
     /// The search is over: `ended` says how, and the rest is in the model's units.

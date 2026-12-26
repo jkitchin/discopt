@@ -1,7 +1,7 @@
 //! The terminal of a person: a colored transcript, and a line editor with history and
 //! completion where the terminal allows one.
 
-use super::front::{Command, Front};
+use super::front::{Command, Front, Screen};
 use super::paint::{Depth, Line, Tone};
 use super::session::Reply;
 use serde_json::Value;
@@ -34,6 +34,8 @@ pub(crate) struct Terminal {
     /// Whether they can be edited.
     edits: bool,
     history: Vec<String>,
+    /// Where the person is, if not at this process's own terminal.
+    screen: Option<Box<dyn Screen>>,
 }
 
 impl Terminal {
@@ -44,18 +46,37 @@ impl Terminal {
             reads,
             edits,
             history: Vec::new(),
+            screen: None,
         }
     }
 
-    fn show(&self, line: &Line) {
-        let mut out = std::io::stdout().lock();
-        // A closed pipe is found by the next read.
-        let _ = writeln!(out, "{}", line.painted(self.depth));
+    /// Someone at `screen`.
+    pub(crate) fn on(screen: Box<dyn Screen>, depth: Depth) -> Terminal {
+        Terminal {
+            depth,
+            reads: true,
+            edits: false,
+            history: Vec::new(),
+            screen: Some(screen),
+        }
     }
 
-    fn all(&self, lines: &[Line]) {
+    fn show(&mut self, line: &Line) {
+        let text = line.painted(self.depth);
+        match &mut self.screen {
+            Some(screen) => screen.show(&text),
+            None => {
+                // A closed pipe is found by the next read.
+                let _ = writeln!(std::io::stdout().lock(), "{text}");
+            }
+        }
+    }
+
+    fn all(&mut self, lines: &[Line]) {
         lines.iter().for_each(|l| self.show(l));
-        let _ = std::io::stdout().flush();
+        if self.screen.is_none() {
+            let _ = std::io::stdout().flush();
+        }
     }
 
     fn prompt(&self) -> String {
@@ -90,9 +111,10 @@ impl Front for Terminal {
             let line = Line::from("  ").put(Tone::Key, format!("{key:12}"));
             self.show(&line.dim(what));
         }
-        if let Some(warning) = hello["steering"]["warning"].as_str() {
-            let line = Line::from("  ").put(Tone::Warn, "steering is on: ");
-            self.show(&line.put(Tone::Warn, warning));
+        if hello["steering"]["allowed"] == true {
+            let line = Line::from("  ").put(Tone::Key, format!("{:12}", "inject, hint"));
+            let what = "steer the search; that can cost time and the proof (help inject)";
+            self.show(&line.put(Tone::Warn, what));
         }
     }
 
@@ -104,7 +126,10 @@ impl Front for Terminal {
         if !self.reads {
             return None;
         }
-        let line = if self.edits {
+        let line = if let Some(screen) = &mut self.screen {
+            // Its own way of asking may not know colors.
+            screen.ask(PROMPT)
+        } else if self.edits {
             edit(&self.prompt(), &self.history, complete)
         } else {
             print!("{}", self.prompt());
@@ -169,6 +194,7 @@ impl Front for Terminal {
 }
 
 /// A line being typed.
+#[cfg(any(unix, test))]
 #[derive(Debug, Default, PartialEq)]
 struct Typed {
     text: Vec<char>,
@@ -176,6 +202,7 @@ struct Typed {
 }
 
 /// A key.
+#[cfg(any(unix, test))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Key {
     Char(char),
@@ -202,6 +229,7 @@ enum Key {
 }
 
 /// The key that begins with `first`, read on from `next`.
+#[cfg(any(unix, test))]
 fn key(first: u8, mut next: impl FnMut() -> Option<u8>) -> Key {
     match first {
         b'\r' | b'\n' => Key::Enter,
@@ -259,6 +287,7 @@ fn key(first: u8, mut next: impl FnMut() -> Option<u8>) -> Key {
     }
 }
 
+#[cfg(any(unix, test))]
 impl Typed {
     fn of(text: &str) -> Typed {
         let text: Vec<char> = text.chars().collect();

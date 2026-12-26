@@ -136,12 +136,35 @@ class DebugCommandEngine:
         cmd, args = parts[0].lower(), parts[1:]
 
         handler = _DISPATCH.get(cmd)
+        try:
+            # The Rust solver's own engine knows more words (#2933). A breakpoint that has to
+            # stop the solve is this session's, so those stay here.
+            command = None if ctx is None else ctx.command
+            if command is not None and _is_for_rust(cmd, args):
+                return command(raw)
+        except Exception as exc:
+            return CommandResult([f"error: {exc}"], ok=False)
         if handler is None:
             return CommandResult([f"unknown command: {cmd!r} (try 'help')"], ok=False)
         try:
             return handler(self, args, ctx, session)
         except Exception as exc:  # keep the prompt alive on user error
             return CommandResult([f"error: {exc}"], ok=False)
+
+
+#: What this engine prints itself. ``node`` and ``relax`` take the place in the batch here.
+_PRINTS = frozenset("incumbent inc bound lb gap stats nodes node created relax".split())
+
+
+def _is_for_rust(cmd: str, args: list[str]) -> bool:
+    """Whether a solve of the Rust solver answers this command, not this engine."""
+    if cmd in ("print", "p"):
+        return bool(args) and args[0].lower() not in _PRINTS
+    if cmd == "inject":
+        return any("=" in a for a in args)
+    if cmd == "hint":
+        return len(args) == 1
+    return cmd not in _DISPATCH
 
 
 # ── individual command handlers ────────────────────────────────────────────
@@ -160,7 +183,7 @@ def _fmt(x) -> str:
 _MAX_LISTED = 20
 
 
-def _var_names(ctx) -> Optional[list[str]]:
+def _var_names(ctx: DebugContext) -> Optional[list[str]]:
     """Variable names for branch text, when the context's model indexes the tree.
 
     The pure-Rust MILP hook carries no model (its columns are the standard-form
@@ -169,6 +192,8 @@ def _var_names(ctx) -> Optional[list[str]]:
     """
     from .context import flat_variable_names
 
+    if ctx.names is not None:
+        return ctx.names
     if ctx.model is None:
         return None
     n = None
@@ -184,6 +209,13 @@ def _lineage_text(lin, k: int, names, *, status: bool) -> str:
     return text + f" status={lin.status[k]}" if status else text
 
 
+#: Said on a solve of the Rust solver, which answers these itself.
+_MORE = (
+    "more:   diagnose | viz VIEW | diff | print var|term|terms|equation|objective|box|time ...",
+    "        inject NAME=VALUE ... | hint NAME | save FILE | ask QUESTION --prompt-only",
+)
+
+
 def _cmd_help(engine, args, ctx, session):
     return CommandResult(
         [
@@ -195,6 +227,7 @@ def _cmd_help(engine, args, ctx, session):
             "        print created   (children this batch made, at after_process)",
             "steer:  inject <i>   (validate relax sol of batch node i; adopt if feasible)",
             "        hint <node_id> <var>",
+            *(_MORE if ctx.command is not None else ()),
             f"metrics: {', '.join(sorted(ctx.metrics()))}",
             f"checkpoints: {', '.join(c.value for c in Checkpoint)}",
         ]
@@ -392,7 +425,21 @@ def _cmd_watch(engine, args, ctx, session):
     return CommandResult([f"watching: {' '.join(args)}"])
 
 
+def _steered(session, command: str, ctx, result: CommandResult) -> CommandResult:
+    """Write down that ``command`` changed the search, and say once what that may bring."""
+    from .steer import STEERING
+
+    if ctx.command is None:  # the Rust solver keeps its own list, and warns itself
+        session.steered.append(command)
+        if len(session.steered) == 1:
+            result.line(STEERING)
+            result.data = {**(result.data or {}), "warning": STEERING}
+    return result
+
+
 def _cmd_inject(engine, args, ctx, session):
+    if not session.allow_steer:
+        return CommandResult([_read_only()], ok=False)
     if ctx.steer is None or ctx.result_sols is None:
         return CommandResult(["inject unavailable at this checkpoint"], ok=False)
     if not ctx.steer.can_inject:
@@ -411,15 +458,25 @@ def _cmd_inject(engine, args, ctx, session):
     adopted, obj, reason = ctx.steer.inject(sol)
     if obj is None:
         return CommandResult([f"inject node[{i}]: {reason}"])
-    return CommandResult([f"inject node[{i}] obj={_fmt(obj)}: {reason}"])
+    result = CommandResult([f"inject node[{i}] obj={_fmt(obj)}: {reason}"])
+    return _steered(session, f"inject {i}", ctx, result)
+
+
+def _read_only() -> str:
+    from .steer import READ_ONLY
+
+    return READ_ONLY
 
 
 def _cmd_hint(engine, args, ctx, session):
+    if not session.allow_steer:
+        return CommandResult([_read_only()], ok=False)
     if ctx.steer is None:
         return CommandResult(["hint unavailable at this checkpoint"], ok=False)
     node_id, var = int(args[0]), int(args[1])
     ctx.steer.hint([node_id], [var])
-    return CommandResult([f"branch hint: node {node_id} -> var {var}"])
+    result = CommandResult([f"branch hint: node {node_id} -> var {var}"])
+    return _steered(session, f"hint {node_id} {var}", ctx, result)
 
 
 _DISPATCH: dict[str, Callable[..., CommandResult]] = {

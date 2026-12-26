@@ -74,6 +74,10 @@ pub(crate) trait Front {
     fn meanwhile(&mut self) -> Option<Command>;
     /// Whether pictures are drawn with the answer.
     fn draws(&self) -> bool;
+    /// Whether it hears of a command while the solve runs.
+    fn overhears(&self) -> bool {
+        false
+    }
 }
 
 /// A way to a program, by lines of text.
@@ -84,8 +88,43 @@ pub trait Talk {
     fn waiting(&mut self) -> Option<String> {
         None
     }
+    /// Whether [`waiting`](Self::waiting) can find a line. If not, `pause` only comes to
+    /// a solve that pauses anyway.
+    fn overhears(&self) -> bool {
+        false
+    }
     /// Say one line. `false` when the other side has gone.
     fn say(&mut self, line: &str) -> bool;
+}
+
+/// A person who is reached through text alone: a notebook, or a program's own window.
+pub trait Screen {
+    /// The next line they type, once there is one; `None` when they have gone.
+    fn ask(&mut self, prompt: &str) -> Option<String>;
+    /// Show one line.
+    fn show(&mut self, line: &str);
+}
+
+/// Where a solve stands, for a [`Guide`].
+#[derive(Clone, Debug, Default)]
+pub struct Stand {
+    /// The event of a pause as `discopt-dbg/1` has it: a JSON object.
+    pub event: String,
+    /// The columns of the search, the first time that it stands somewhere: its variables.
+    /// The numbers of columns in the event go by them.
+    pub names: Option<Vec<String>>,
+    /// Bounds of these columns in the node in hand; NaN for one that presolve took out.
+    pub domain: Option<(Vec<f64>, Vec<f64>)>,
+    /// The point of its relaxation.
+    pub point: Option<Vec<f64>>,
+}
+
+/// A program that decides by itself where a solve pauses. It is asked at every checkpoint of
+/// the searches, those aside that only help another one, and once after the solve.
+pub trait Guide {
+    /// The solve stands here. `run` does a command and gives the answer: a JSON object with
+    /// `ok`, `output` and `data`. The solve goes on afterwards; `false` ends it.
+    fn at(&mut self, stand: Stand, run: &mut dyn FnMut(&str) -> String) -> bool;
 }
 
 /// [`Talk`] over standard input and output.
@@ -134,6 +173,10 @@ impl Talk for Lines {
     #[cfg(not(target_family = "wasm"))]
     fn waiting(&mut self) -> Option<String> {
         self.from.try_recv().ok()
+    }
+
+    fn overhears(&self) -> bool {
+        cfg!(not(target_family = "wasm"))
     }
 
     fn say(&mut self, line: &str) -> bool {
@@ -243,6 +286,10 @@ impl<T: Talk> Front for Json<T> {
 
     fn draws(&self) -> bool {
         false
+    }
+
+    fn overhears(&self) -> bool {
+        self.talk.overhears()
     }
 }
 

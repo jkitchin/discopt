@@ -4,7 +4,8 @@ A continuous nonconvex model takes the native spatial kernel by default, and the
 kernel fires no debugger checkpoint -- not ``iter_start``, not ``terminated``. An
 attached session therefore recorded nothing while the solve returned ``optimal``
 (measured: 105 nodes, 0 checkpoints). The callbacks already route such a solve to
-the Python tree; an attached debugger now does too.
+the Python tree; an attached debugger now does too. The Rust solver, which takes such
+a model first, has checkpoints of its own (``test_2933_debug_rust_solver.py``).
 """
 
 from __future__ import annotations
@@ -48,6 +49,7 @@ def test_plain_solve_still_takes_the_kernel(monkeypatch):
     assert "native-spatial" in (r.algorithm_route or ""), r.algorithm_route
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_attached_debugger_sees_checkpoints_on_kernel_route(monkeypatch):
     monkeypatch.delenv(KERNEL, raising=False)
     plain = _ncnlp().solve()

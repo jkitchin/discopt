@@ -33,7 +33,15 @@ class Frontend(Protocol):
 class DebugSession:
     """Owns step mode + breakpoints and mediates checkpoint pauses."""
 
-    def __init__(self, frontend: "Frontend", *, enter_on_error: bool = False) -> None:
+    def __init__(
+        self,
+        frontend: "Optional[Frontend]",
+        *,
+        enter_on_error: bool = False,
+        allow_steer: bool = True,
+        trace: Optional[str] = None,
+        page: Optional[str] = None,
+    ) -> None:
         self.engine = DebugCommandEngine()
         self.frontend = frontend
         self.stop_checkpoints: set[Checkpoint] = set(DEFAULT_STOP)
@@ -47,6 +55,20 @@ class DebugSession:
         # warns when a solve ends with none (#2042): the route it took fires no
         # checkpoint, and silence would read as "nothing happened".
         self.checkpoints_seen = 0
+        #: Whether ``inject`` and ``hint`` may change the search.
+        self.allow_steer = allow_steer
+        #: Files for what happened in a solve of the Rust solver: a line of JSON per node, and
+        #: an HTML page (#2933). ``traced`` says that they were written.
+        self.trace = trace
+        self.page = page
+        self.traced = False
+        #: Seconds for which pauses held the solves of the Rust solver. They count for
+        #: nobody's time limit.
+        self.held = 0.0
+        #: The commands that changed a search, for the result.
+        self.steered: list[str] = []
+        #: Breakpoints that only the Rust solver knows, for the next solve.
+        self.carried: list[str] = []
 
     # ── attachment lifecycle ──
 
@@ -61,6 +83,19 @@ class DebugSession:
     def stop_requested(self) -> bool:
         """True once the user issued ``quit``; the loop should break promptly."""
         return self._stop_requested
+
+    @property
+    def runs_freely(self) -> bool:
+        """True after ``continue``: only a breakpoint or the end pauses."""
+        return self._mode is None
+
+    def resume_as(self, how: str) -> None:
+        """Go on as a pause of the Rust solver was left: ``step``, ``quit``, and so on."""
+        if how in ("quit", "detach"):
+            self._detached = True
+            self._stop_requested = self._stop_requested or how == "quit"
+            return
+        self._mode = {"step": Control.STEP, "stepi": Control.STEPI}.get(how)
 
     # ── the hot path: called at every fired checkpoint ──
 
@@ -78,7 +113,7 @@ class DebugSession:
         if ctx.checkpoint is Checkpoint.INCUMBENT_FOUND:
             ctx.event = "new_incumbent"
 
-        if self._should_pause(ctx):
+        if self.frontend is not None and self._should_pause(ctx):
             control = self.frontend.interact(ctx, self)
             self._apply_control(control)
         return self._stop_requested

@@ -140,7 +140,11 @@ pub fn solve_lp(model: &ModelRepr, opts: &SolveOptions) -> Result<Option<Vertex>
     };
     let _watching = clock::watch(opts.interrupt.clone());
     let mut check = PointCheck::new(model).map_err(refusal(RefusalKind::Function))?;
-    Ok(lp.vertex(&mut check, opts, deadline))
+    let found = lp.vertex(&mut check, opts, deadline);
+    if let Some(found) = &found {
+        debug::at_once("linear", model, &found.solution);
+    }
+    Ok(found)
 }
 
 /// Whether the MILP engine takes `model`.

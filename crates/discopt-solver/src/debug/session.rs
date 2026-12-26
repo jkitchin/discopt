@@ -2,7 +2,7 @@
 //! [`commands`](super::commands).
 
 use super::event::{Event, Node};
-use super::front::{Command, Front};
+use super::front::{Command, Front, Guide, Stand};
 use super::hear::{column, Hand, Hear};
 use super::paint::{Line, Tone};
 use super::record::{gap, Record, Search};
@@ -194,6 +194,10 @@ pub(crate) struct Manner {
     pub(crate) on_error: bool,
     /// Pause at the first node. If not, only where a breakpoint, Ctrl-C or the end does.
     pub(crate) at_once: bool,
+    /// As if someone had said `continue` before the first node.
+    pub(crate) goes_on: bool,
+    /// The solve is one of another program, which gives the options of the search only.
+    pub(crate) lent: bool,
     /// Whether the search may be changed.
     pub(crate) steer: bool,
     /// Give the data of a picture in the answer, and not in a file.
@@ -206,6 +210,10 @@ pub(crate) struct Session {
     /// The model as given; none for a trace.
     pub(crate) given: Option<std::rc::Rc<discopt_core::expr::ModelRepr>>,
     pub(crate) front: Option<Box<dyn Front>>,
+    /// One who is asked everywhere instead.
+    pub(crate) guide: Option<Box<dyn Guide>>,
+    /// The search whose columns the guide knows.
+    pub(crate) guided: usize,
     pub(crate) manner: Manner,
     pub(crate) stops: Stops,
     /// How it goes on; `None` where it never pauses again.
@@ -233,6 +241,10 @@ pub(crate) struct Session {
     pub(crate) pictures: usize,
     pub(crate) steering: super::steer::Steering,
     pub(crate) paused: usize,
+    /// Checkpoints of the searches.
+    pub(crate) steps: usize,
+    /// How the last pause went on.
+    pub(crate) last: Go,
 }
 
 /// The [`Listener`] of a session.
@@ -305,17 +317,25 @@ impl Session {
         let first = step.at == At::IterStart && self.search().is_some_and(|s| s.now.nodes == 0);
         let helps = self.helps();
         self.hear.step(step);
+        self.steps += 1;
         let place = Place {
             name: checkpoint(step.at),
             step: Some(step),
         };
         self.meanwhile(&place);
+        if self.guide.is_some() {
+            if !helps && step.at != At::Terminated {
+                self.guided(&place, "");
+            }
+            return;
+        }
         if self.front.is_none() && self.script.is_empty() {
             return;
         }
         if self.mode.is_none() {
-            // No pause is wanted any more: Ctrl-C then ends the solve.
-            if self.wanted.swap(false, Ordering::Relaxed) {
+            // No pause is wanted any more: Ctrl-C then ends the solve. The flag stays, for
+            // whoever raised it to see that no pause came of it.
+            if self.wanted.load(Ordering::Relaxed) {
                 self.stop.store(true, Ordering::Relaxed);
             }
             return;
@@ -417,6 +437,43 @@ impl Session {
         Value::Object(all.into_iter().collect())
     }
 
+    /// Ask the guide, and answer until it goes on.
+    fn guided(&mut self, place: &Place<'_>, why: &str) {
+        let Some(mut guide) = self.guide.take() else {
+            return;
+        };
+        let (at, names) = match self.search() {
+            Some(s) => (s.id, &s.form.names[..]),
+            None => (0, &[][..]),
+        };
+        let n = names.len();
+        let hand = self.hand().filter(|_| place.name != OVER);
+        let own = |v: &[f64]| v[..n.min(v.len())].to_vec();
+        let stand = Stand {
+            event: self.pause_event(place, why).to_string(),
+            names: (at != self.guided).then(|| names.to_vec()),
+            domain: hand
+                .and_then(|h| h.domain.as_ref())
+                .map(|d| (own(&d.0), own(&d.1))),
+            point: hand.and_then(|h| h.point.as_ref()).map(|x| own(x)),
+        };
+        self.guided = at;
+        let goes_on = guide.at(stand, &mut |text| {
+            let mut reply = self.run(text, place);
+            if reply.go.is_some() {
+                reply = Reply::fail("how this solve goes on is not for a command here");
+            }
+            let output: Vec<String> = reply.lines.iter().map(Line::plain).collect();
+            json!({"ok": !reply.failed, "output": output, "data": reply.data}).to_string()
+        });
+        if !goes_on {
+            self.stop.store(true, Ordering::Relaxed);
+            self.last = Go::Quit;
+            return; // It is not asked again.
+        }
+        self.guide = Some(guide);
+    }
+
     fn greet(&mut self) {
         if !std::mem::replace(&mut self.greeted, true) {
             let hello = self.hello();
@@ -475,6 +532,12 @@ impl Session {
 
     pub(crate) fn hello(&self) -> Value {
         let form = &self.record().form;
+        let overhears = self.front.as_ref().is_some_and(|f| f.overhears());
+        let meanwhile: &[&str] = if overhears {
+            &["pause", "progress"]
+        } else {
+            &[]
+        };
         let mut out = json!({
             "event": "hello",
             "protocol": PROTOCOL,
@@ -498,9 +561,9 @@ impl Session {
                 "terminal_checkpoint": true,
                 "pause_batch_lineage": true,
                 "pause_created": true,
-                "pause_command": true,
-                // While the solve runs, at its next checkpoint.
-                "commands_while_running": ["pause", "progress"],
+                "pause_command": overhears,
+                // Answered at the next checkpoint.
+                "commands_while_running": meanwhile,
                 "ask_prompt_only": true,
                 "inline_artifacts": true,
                 "diagnose": super::diagnose::CODES,
@@ -549,7 +612,7 @@ impl Session {
                     status,
                 ])
             };
-            let rows = |ids: Vec<u64>, up: i64, depth: u32, all: Vec<Value>| {
+            let rows = |ids: Vec<i64>, up: i64, depth: u32, all: Vec<Value>| {
                 let pick = |k: usize| all.iter().map(|r| r[k].clone()).collect::<Value>();
                 json!({
                     "ids": ids,
@@ -563,13 +626,18 @@ impl Session {
             };
             let up = node.parent.map_or(-1, |p| p as i64);
             let own = vec![batch(node.split, status(node))];
-            out["batch"] = rows(vec![node.id], up, node.depth, own);
+            out["batch"] = rows(vec![node.id as i64], up, node.depth, own);
             out["node"] = self.node_data(s, node);
-            if let Some(Fate::Branched(col, at)) = node.fate {
-                let child = |upper| batch(Some(core::Split { col, upper, at }), "pending");
+            if place.name == "after_process" {
+                let children = match node.fate {
+                    Some(Fate::Branched(col, at)) => [true, false]
+                        .map(|upper| batch(Some(core::Split { col, upper, at }), "pending"))
+                        .to_vec(),
+                    _ => Vec::new(),
+                };
                 // They get their numbers when the search takes them up.
-                let (up, both) = (node.id as i64, vec![child(true), child(false)]);
-                out["created"] = rows(vec![0, 0], up, node.depth + 1, both);
+                let ids = vec![-1; children.len()];
+                out["created"] = rows(ids, node.id as i64, node.depth + 1, children);
             }
         }
         if let Some(d) = self.record().done.as_ref().filter(|_| over) {
@@ -704,6 +772,7 @@ impl Session {
     pub(crate) fn pause(&mut self, place: &Place<'_>, why: &str) {
         self.paused += 1;
         self.left = 0;
+        self.wanted.store(false, Ordering::Relaxed);
         self.greet();
         let event = self.pause_event(place, why);
         let mut lines = self.header(place, why);
@@ -778,6 +847,7 @@ impl Session {
     }
 
     pub(crate) fn follow(&mut self, go: Go) {
+        self.last = go.clone();
         self.mode = match go {
             Go::Detach => None,
             Go::Quit => {
@@ -803,15 +873,18 @@ impl Session {
         };
         let done = self.record().done.as_ref();
         let status = done.map_or(String::new(), |d| d.status.clone());
+        let optimal = status == "optimal";
+        if self.guide.is_some() {
+            return self.guided(&place, if optimal { "" } else { &status });
+        }
         let there = self.front.is_some() || !self.script.is_empty();
         if !there || self.again.is_some() {
             return;
         }
-        let proved = ["optimal", "infeasible", "unbounded"].contains(&status.as_str());
         let quiet = match self.manner.on_error {
-            true => proved,
+            true => optimal,
             // It was only to pause for Ctrl-C, and that did not come.
-            false => !self.manner.at_once && self.paused == 0,
+            false => !self.manner.at_once && !self.manner.goes_on && self.paused == 0,
         };
         if self.mode.is_none() || quiet {
             // A program is told of the end in any case.

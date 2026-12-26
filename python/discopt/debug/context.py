@@ -10,13 +10,15 @@ pays nothing (see :func:`discopt.debug.fire`).
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional, Union
 
 import numpy as np
 
 from .checkpoints import Checkpoint
 
 if TYPE_CHECKING:
+    from ._crate import CrateSteer
+    from .engine import CommandResult
     from .steer import DebugSteer
 
 # "No bound" cutoff for the DEBUG DISPLAY: an incumbent at or above this
@@ -178,8 +180,12 @@ class DebugContext:
 
     # Optional event tag (e.g. "new_incumbent") and safe-steer handle.
     event: Optional[str] = None
-    steer: Optional["DebugSteer"] = None
+    steer: Optional[Union["DebugSteer", "CrateSteer"]] = None
     model: Any = None
+    # On a solve of the Rust solver (#2933): the names of the columns of the boxes and
+    # points, and a way to its command engine, for the commands that the Python one lacks.
+    names: Optional[list[str]] = None
+    command: Optional[Callable[[str], "CommandResult"]] = None
     extra: dict[str, Any] = field(default_factory=dict)
 
     @property

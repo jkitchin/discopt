@@ -55,6 +55,7 @@ from discopt._relax.problem_classifier import dense_Q as _dense_Q
 if TYPE_CHECKING:
     from discopt._evaluator_cache import Fingerprint as _EvaluatorFingerprint
     from discopt._relax.nlp_evaluator import NLPEvaluator
+    from discopt.debug import DebugSession
     from discopt.modeling.core import ObjectiveSense
 from discopt._openmp_guard import OpenMPRuntimeConflictError
 from discopt._rust import PyTreeManager
@@ -63,8 +64,10 @@ from discopt.constants import DEFAULT_VARIABLE_BOUND
 from discopt.constants import INFEASIBILITY_SENTINEL as _INFEASIBILITY_SENTINEL
 from discopt.constants import SENTINEL_THRESHOLD as _SENTINEL_THRESHOLD
 from discopt.constants import clip_start_box as _clip_start_box
+from discopt.debug import current as _debug_current
 from discopt.debug import instruments_this_solve as _debug_instruments_this_solve
 from discopt.debug import outermost_solve as _debug_outermost_solve
+from discopt.debug import silenced as _debug_silenced
 from discopt.modeling.core import (
     Constant,
     Constraint,
@@ -23939,6 +23942,7 @@ def solve_model(
             threads=threads,
             initial_point=initial_point,
             gdp_method=gdp_method,
+            debug=_debug_current() if _debug_instruments_this_solve() else None,
         )
 
     # --- #1933: squared-form second-order cones to their norm form ---
@@ -46146,6 +46150,7 @@ def _solve_rust(
     threads: int,
     initial_point: Optional[np.ndarray],
     gdp_method: str,
+    debug: Optional["DebugSession"] = None,
 ) -> SolveResult:
     """Solve the whole model with the Python-free Rust solver (#2610).
 
@@ -46195,8 +46200,7 @@ def _solve_rust(
         start = np.full(n_work, np.nan)
         start[:n_decl] = np.asarray(initial_point, dtype=np.float64).ravel()[:n_decl]
 
-    raw = solve_model(
-        _rust.model_to_repr(work, getattr(work, "_builder", None)),
+    options = dict(
         time_limit_s=max(0.0, float(time_limit)),
         rel_gap=float(gap_tolerance),
         abs_gap=1e-6 if abs_gap_tolerance is None else float(abs_gap_tolerance),
@@ -46205,6 +46209,12 @@ def _solve_rust(
         start=start,
         switched=work is not model or bool(model._complementarities),
     )
+    bridge = _debug_bridge(debug, work, options)
+    with _debug_silenced():
+        raw = solve_model(_rust.model_to_repr(work, getattr(work, "_builder", None)), **options)
+    if bridge is not None:
+        bridge.absorb(raw["debug"])
+        t_start += raw["debug"]["held"]
     return _rust_result(model, raw, wall_time=time.perf_counter() - t_start, start=start)
 
 
@@ -46342,6 +46352,8 @@ _CRATE_HONOURS = frozenset(
         # The routes replaced read a warm start's point and not its duals.
         "initial_point",
         "warm_start",
+        # A debugger shows the solve that runs without it (#2933).
+        "debug",
     }
 )
 
@@ -46521,6 +46533,7 @@ def _solve_by_crate(
     max_nodes: Optional[int],
     initial_point: Optional[np.ndarray],
     warm_start: Optional[dict] = None,
+    debug: Optional["DebugSession"] = None,
 ) -> Optional[SolveResult]:
     """Solve ``model`` with the Rust crate if it belongs to a class of ``takes``.
 
@@ -46554,6 +46567,7 @@ def _solve_by_crate(
         if which == "spatial" and start is None and warm_start is None:
             # Once: the crate may search in turns.
             find = functools.cache(functools.partial(_early_point, model, float(time_limit), left))
+        held = 0.0 if debug is None else debug.held
         result = _ask_crate(
             model,
             which,
@@ -46564,7 +46578,10 @@ def _solve_by_crate(
             start,
             find,
             warm_start,
+            debug,
         )
+        if debug is not None:
+            t0 += debug.held - held  # nobody pays for a pause
         if result is None:
             continue
         if result.x and which in ("linear", "convex"):  # the kernel gives no multipliers either
@@ -46651,6 +46668,7 @@ def _ask_crate(
     start: Optional[np.ndarray],
     find: Optional[Callable[[], Optional[list[float]]]] = None,
     warm_start: Optional[dict] = None,
+    debug: Optional["DebugSession"] = None,
 ) -> Optional[SolveResult]:
     """The crate's judged answer for ``model`` as one of the class ``which``, or ``None``."""
     from discopt import _rust
@@ -46698,21 +46716,32 @@ def _ask_crate(
         if which == "continuous":  # little is left to do once it is proven
             share, most = _CONVEX_LOOK_SHARE, _CONVEX_LOOK_MAX_S
         options["prove_time_s"] = min(share * seconds, most)
+    bridge = _debug_bridge(debug, work, options)
     asked = time.perf_counter()
     try:
         # The crate has its own deadline and can end holding a point or a bound, so the
         # set-up's clock (#2921) must not interrupt the Python it calls back.
         with _setup_clock.setup_clock(None), _timing.charge("rust"):
-            raw = getattr(_rust, kind.entry)(repr_, **options)
+            with _debug_silenced():  # a heuristic that it calls back is not the solve
+                raw = getattr(_rust, kind.entry)(repr_, **options)
     except ValueError as exc:  # how the crate refuses a model
+        if bridge is not None and bridge.error is not None:
+            raise  # the debugger's frontend did, or its user stopped the solve
         logger.debug("%s crate: the model is not one of its own (%s)", which, exc)
         return None
     except RuntimeError as exc:
+        if bridge is not None and bridge.error is not None:
+            raise
         _warn_fallback_once(f"the Rust crate ({which})", exc, "solving by the other routes")
         return None
+    held = 0.0
+    if bridge is not None and raw is not None:
+        held = raw["debug"]["held"]
+        bridge.absorb(raw["debug"])
     if raw is None:
         return None  # not proven convex
-    native_s = time.perf_counter() - called
+    native_s = time.perf_counter() - called - held
+    t0 += held
     try:
         # It often ends at the limit, and reading what it found must not be cut short.
         with _setup_clock.setup_clock(None):
@@ -46776,6 +46805,26 @@ def _ask_crate(
     else:
         _setup_clock.disarm()  # an answer, a point or a bound to check and report
     return result
+
+
+def _debug_bridge(debug: Optional["DebugSession"], model: Model, options: dict[str, Any]) -> Any:
+    """The debugger ``debug`` for a call of the crate, put into its ``options`` (#2933)."""
+    if debug is None or debug.detached:
+        return None
+    from discopt.debug._crate import Bridge
+
+    options["debug"] = bridge = Bridge(
+        debug,
+        model,
+        dict(
+            time_limit=options["time_limit_s"],
+            rel_gap=options["rel_gap"],
+            abs_gap=options["abs_gap"],
+            max_nodes=options.get("max_nodes"),
+            threads=options.get("threads"),
+        ),
+    )
+    return bridge
 
 
 def _crate_row_layout(model: Model) -> list[tuple[str, str, int]]:

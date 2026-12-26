@@ -1782,6 +1782,18 @@ impl Model {
         self.options.log = log;
     }
 
+    /// An empty model with the options `options`.
+    pub(crate) fn with_options(options: SolveOptions) -> Model {
+        Model {
+            options,
+            ..Model::new()
+        }
+    }
+
+    pub(crate) fn into_options(self) -> SolveOptions {
+        self.options
+    }
+
     pub(crate) fn relaxation(&self) -> First {
         self.relaxation
     }

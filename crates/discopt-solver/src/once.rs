@@ -16,6 +16,7 @@ use discopt_core::bnb::spatial_solve::{
     check_nesting, Solution, SolveMethod, SolveOptions, SolveStatus,
 };
 use discopt_core::clock::{self, Instant};
+use discopt_core::debug;
 use discopt_core::expr::{ModelRepr, ObjectiveSense, VarInfo, VarType};
 use std::collections::HashMap;
 use std::time::Duration;
@@ -192,6 +193,10 @@ pub fn solve_convex_once(
     }
     let mut one = OnePoint { solution, run };
     one.narrow(given.n_vars, given.constraints.len());
+    // Another method goes on from a point that is not proved.
+    if one.solution.status == SolveStatus::Optimal {
+        debug::at_once("convex", given, &one.solution);
+    }
     Ok(Some(one))
 }
 

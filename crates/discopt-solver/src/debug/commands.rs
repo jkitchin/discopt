@@ -18,6 +18,16 @@ const SHOWN: usize = 20;
 /// And with `all`.
 const ALL: usize = 2000;
 
+/// Where a command wants the node in hand and there is none.
+const NO_NODE: &str = "no node live at this checkpoint; 'print node N' shows an earlier one";
+
+fn no_such_node(search: usize, known: usize) -> String {
+    match known {
+        0 => format!("search {search} has no nodes yet"),
+        n => format!("search {search} has the nodes 1 to {n}"),
+    }
+}
+
 /// Every command: its group, its forms, and what it does.
 const HELP: [(&str, &str, &str, &str); 34] = [
     (
@@ -406,7 +416,7 @@ impl Session {
                 let s = self.search().ok_or("there was no search")?;
                 let (id, known) = (s.id, s.nodes.len());
                 if n == 0 || (over && n as usize > known) {
-                    return Err(format!("search {id} has the nodes 1 to {known}"));
+                    return Err(no_such_node(id, known));
                 }
                 self.rerun(
                     Again {
@@ -424,6 +434,13 @@ impl Session {
                 }
                 let mut model = crate::Model::new();
                 crate::cli::set_all(&mut model, &settings).map_err(|e| e.to_string())?;
+                let outer = |s: &&(String, String)| super::run::OUTER.contains(&s.0.as_str());
+                if let Some((name, _)) = settings.iter().find(outer).filter(|_| self.manner.lent) {
+                    return Err(format!(
+                        "{name} is an option of the discopt-solver command; here the search \
+                         takes time_limit, rel_gap, abs_gap, max_nodes, threads and nlp.*"
+                    ));
+                }
                 let text = settings.iter().map(|(a, b)| format!("{a}={b}"));
                 let text = text.collect::<Vec<_>>().join(" ");
                 self.rerun(
@@ -693,7 +710,9 @@ impl Session {
                 values(form, &x, most, "the best point")
             }
             "nodes" => {
-                let (s, hand) = self.in_hand(place)?;
+                let Ok((s, hand)) = self.in_hand(place) else {
+                    return Ok(Reply::say([NO_NODE]));
+                };
                 let row = self.node_data(s, &hand.node);
                 let line = self.node_line(s, &hand.node);
                 Reply::say([line]).with(json!({"node_ids": [hand.node.id], "nodes": [row]}))
@@ -701,7 +720,9 @@ impl Session {
             "node" => self.print_node(rest, most, place)?,
             "path" => self.print_path(rest)?,
             "created" => {
-                let (s, hand) = self.in_hand(place)?;
+                let Ok((s, hand)) = self.in_hand(place) else {
+                    return Ok(Reply::say([NO_NODE]));
+                };
                 let Some(discopt_core::debug::Fate::Branched(col, at)) = hand.node.fate else {
                     return Ok(Reply::say(["no children created at this checkpoint"])
                         .with(json!({"created": []})));
@@ -857,7 +878,7 @@ impl Session {
         let hand = self.hand().filter(|_| place.name != OVER);
         match (self.search(), hand) {
             (Some(s), Some(h)) => Ok((s, h)),
-            _ => Err("no node live at this checkpoint; 'print node N' shows an earlier one".into()),
+            _ => Err(NO_NODE.into()),
         }
     }
 
@@ -905,9 +926,7 @@ impl Session {
         }
         while let Some(id) = at {
             let known = s.nodes.len();
-            let node = s
-                .get(id)
-                .ok_or(format!("search {} has the nodes 1 to {known}", s.id))?;
+            let node = s.get(id).ok_or_else(|| no_such_node(s.id, known))?;
             let split = node.split.as_ref().map(|c| s.cut(c));
             rows.push((id, split, node.bound, node.fate.clone()));
             at = node.parent;
@@ -949,6 +968,7 @@ impl Session {
         }
         let s = self.search().ok_or("there was no search")?;
         let id: u64 = match args {
+            [] | ["0"] if s.nodes.is_empty() => return Ok(Reply::say([NO_NODE])),
             [] | ["0"] => s.nodes.len() as u64,
             [n] => n
                 .parse()
@@ -956,7 +976,7 @@ impl Session {
             _ => return Err("usage: print node [N]".into()),
         };
         let known = s.nodes.len();
-        let node = (s.get(id)).ok_or(format!("search {} has the nodes 1 to {known}", s.id))?;
+        let node = (s.get(id)).ok_or_else(|| no_such_node(s.id, known))?;
         let split = node.split.as_ref().map_or("root".into(), |c| s.cut(c));
         let mut line = Line::new().dim("node ").text(id.to_string());
         line = match node.parent {

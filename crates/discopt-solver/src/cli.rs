@@ -12,7 +12,7 @@ use crate::debug::{replay, Debug, Lines, STEERING};
 use crate::{Model, ModelError, ModelFile, Outcome, SolveStatus};
 use std::fs::File;
 use std::io::{BufRead, BufReader, IsTerminal, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
 
 const VERSION: &str = concat!("discopt-solver ", env!("CARGO_PKG_VERSION"));
@@ -45,7 +45,7 @@ plain solve.
 
   --debug               pause at the first node and read commands from the terminal
   --debug-script FILE   run the commands of FILE first, one per line
-  --debug-on-error      pause only at an end without a proven answer
+  --debug-on-error      pause only at an end that is no proven optimum
   --debug-on-interrupt  pause only when Ctrl-C is pressed
   --debug-json          for a program: commands and answers as JSON, one object per line
   --allow-steer         let the commands inject and hint change the search
@@ -328,7 +328,7 @@ fn on_interrupt() -> Arc<AtomicBool> {
         extern "C" fn raise(_: libc::c_int) {
             let again = INTERRUPT
                 .get()
-                .is_some_and(|f| f.swap(true, Ordering::Relaxed));
+                .is_some_and(|f| f.swap(true, std::sync::atomic::Ordering::Relaxed));
             let own = raise as extern "C" fn(libc::c_int) as libc::sighandler_t;
             // SAFETY: `signal` and `raise` may be called in a handler.
             unsafe {

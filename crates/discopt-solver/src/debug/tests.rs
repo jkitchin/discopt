@@ -1,7 +1,8 @@
 //! Sessions from end to end, over [`Talk`] in memory: what a program is told, that looking
 //! changes nothing, and that steering keeps the proof (#2933).
 
-use super::{solve, Debug, Talk, READ_ONLY, STEERING};
+use super::paint::Depth;
+use super::{solve, Debug, Guide, Report, Screen, Stand, Talk, READ_ONLY, STEERING};
 use crate::{Model, ModelFile, Outcome, SolveStatus};
 use serde_json::{json, Value};
 use std::cell::RefCell;
@@ -9,7 +10,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// A program that sends `says` and keeps what it hears. It leaves when it has said all.
 struct Program {
@@ -484,8 +485,15 @@ fn a_pause_takes_no_time_of_the_solve() {
     m.set_option("max_nodes", 6).unwrap();
     let alone = m.solve().unwrap().time;
     let begun = std::time::Instant::now();
-    let out = solve(&mut m, None, &[], Debug::over(Slow(5))).unwrap();
+    let report = Arc::<Mutex<Report>>::default();
+    let how = Debug::over(Slow(5)).report(report.clone());
+    let out = solve(&mut m, None, &[], how).unwrap();
     let wall = begun.elapsed();
+    let held = report.lock().unwrap().held;
+    assert!(
+        (2.0..=wall.as_secs_f64()).contains(&held),
+        "{held} of {wall:?}"
+    );
     assert_eq!(out.nodes, 6);
     assert!(wall.as_millis() >= 2000, "{wall:?}");
     let own = (out.time.as_secs_f64(), wall.as_secs_f64() - 2.0);
@@ -525,4 +533,130 @@ fn breakpoints_stop_where_they_say() {
             .any(|r| r.contains("condition: ") || r.contains("split of x5")),
         "{reasons:?}"
     );
+}
+
+/// Who asks at every checkpoint, and ends the solve at the `ends`-th.
+struct Asker {
+    stands: Rc<RefCell<Vec<(Stand, Vec<Value>)>>>,
+    asks: &'static [&'static str],
+    ends: usize,
+}
+
+impl Guide for Asker {
+    fn at(&mut self, stand: Stand, run: &mut dyn FnMut(&str) -> String) -> bool {
+        let said = self.asks.iter().map(|c| run(c));
+        let said = said.map(|a| serde_json::from_str(&a).unwrap()).collect();
+        self.stands.borrow_mut().push((stand, said));
+        self.stands.borrow().len() < self.ends
+    }
+}
+
+/// A guide sees every checkpoint with its box and point, and does not change the solve.
+#[test]
+fn a_guide_is_asked_at_every_checkpoint() {
+    let mut m = load("nvs05");
+    m.set_option("max_nodes", 12).unwrap();
+    let alone = m.solve().unwrap();
+    let report = Arc::<Mutex<Report>>::default();
+    let run = |ends, asks| {
+        let mut m = load("nvs05");
+        m.set_option("max_nodes", 12).unwrap();
+        let stands = Rc::<RefCell<Vec<_>>>::default();
+        let guide = Asker {
+            stands: stands.clone(),
+            asks,
+            ends,
+        };
+        let how = Debug::by(guide).report(report.clone());
+        let out = solve(&mut m, None, &[], how).unwrap();
+        (out, stands.take())
+    };
+    let (out, stands) = run(usize::MAX, &["print gap", "diagnose", "step", "inject"]);
+    assert_eq!(
+        (out.nodes, out.objective, out.bound, out.status),
+        (alone.nodes, alone.objective, alone.bound, alone.status)
+    );
+    let left = report.lock().unwrap().clone();
+    assert_eq!(left.steps, stands.len(), "each, and the end");
+    let events: Vec<Value> = (stands.iter())
+        .map(|(s, _)| serde_json::from_str(&s.event).unwrap())
+        .collect();
+    assert_eq!(events.last().unwrap()["checkpoint"], "terminated");
+    let mut names = 0;
+    let mut nodes = 0;
+    for ((stand, said), event) in stands.iter().zip(&events) {
+        names = stand.names.as_ref().map_or(names, Vec::len);
+        let known: Vec<_> = said.iter().map(|a| a["ok"].clone()).collect();
+        // How it goes on is what it returns, and nobody let it steer.
+        assert_eq!(known, [true, true, false, false], "{said:#?}");
+        if let (Some((lo, hi)), true) = (&stand.domain, event["n_batch"] == 1) {
+            assert_eq!((lo.len(), hi.len()), (names, names));
+            assert!(lo.iter().zip(hi).all(|(l, u)| !(l > u)));
+            nodes += 1;
+        }
+    }
+    assert!(nodes > 12, "{nodes}");
+    assert!(stands[0].0.names.is_some(), "the columns come first");
+    // It ends a solve.
+    let (out, stands) = run(9, &[]);
+    assert_eq!((out.status, stands.len()), (SolveStatus::Interrupted, 9));
+    assert_eq!(report.lock().unwrap().last, "quit");
+}
+
+/// A prompt on a screen of someone else's, and what it leaves for the next solve.
+#[test]
+fn a_session_leaves_its_breakpoints_for_the_next_solve() {
+    struct Paper(VecDeque<&'static str>, Rc<RefCell<Vec<String>>>);
+    impl Screen for Paper {
+        fn ask(&mut self, prompt: &str) -> Option<String> {
+            assert!(prompt.contains("discopt"), "{prompt}");
+            self.0.pop_front().map(str::to_string)
+        }
+        fn show(&mut self, line: &str) {
+            assert!(!line.contains('\n'));
+            self.1.borrow_mut().push(line.to_string());
+        }
+    }
+    let shown = Rc::<RefCell<Vec<String>>>::default();
+    let report = Arc::<Mutex<Report>>::default();
+    let says = ["break 4", "break if gap<0.1", "watch gap", "break var x5"];
+    let more = ["tbreak 2", "stop-at after_select", "break on new_incumbent"];
+    let paper = Paper(says.into_iter().chain(more).collect(), shown.clone());
+    let mut m = load("nvs05");
+    m.set_option("max_nodes", 1).unwrap();
+    let how = Debug::on(paper, Depth::None).report(report.clone());
+    solve(&mut m, None, &[], how).unwrap();
+    assert!(shown.borrow().iter().any(|l| l.contains("iter_start")));
+    let left = report.lock().unwrap().clone();
+    let mut stops = left.stops.clone();
+    stops.sort();
+    let mut all = [&says[..], &more[..]].concat();
+    all.sort_unstable();
+    assert_eq!(stops, all);
+    assert!(left.steps > 0 && left.unwritten.is_empty());
+    // Another one takes them from there, and goes on to the first of them.
+    let mut m = load("nvs05");
+    m.set_option("max_nodes", 6).unwrap();
+    let (_, heard) = talk(&mut m, &["break"], |d| {
+        d.first(["break 4".to_string()]).goes_on()
+    });
+    let pause = heard.iter().find(|e| e["event"] == "pause").unwrap();
+    assert_eq!(
+        (&pause["iter"], &pause["reason"]),
+        (&json!(4), &json!("iteration 4"))
+    );
+}
+
+/// A file that cannot be written is said to the caller, and the solve stands.
+#[test]
+fn a_file_that_is_not_written_is_reported() {
+    let report = Arc::<Mutex<Report>>::default();
+    let mut m = load("nvs01");
+    let nowhere = file("no-such-folder").join("trace.jsonl");
+    let how = Debug::quiet().trace(&nowhere).page(&nowhere);
+    let out = solve(&mut m, None, &[], how.report(report.clone())).unwrap();
+    assert_eq!(out.status, SolveStatus::Optimal);
+    let left = report.lock().unwrap();
+    assert_eq!(left.unwritten.len(), 2, "{left:?}");
+    assert!(left.unwritten.iter().all(|w| w.contains("no-such-folder")));
 }

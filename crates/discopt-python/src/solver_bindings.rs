@@ -6,33 +6,26 @@
 //! for linear, convex and nonconvex models with integers and nonconvex ones without
 //! (`DISCOPT_LINEAR_CRATE`, `DISCOPT_CONVEX_CRATE`, `DISCOPT_SPATIAL_CRATE`).
 
+use crate::debug_bindings::{left, Bridge, Calls, Job};
 use crate::expr_bindings::PyModelRepr;
 use discopt_core::clock::Instant;
 use discopt_core::expr::ModelRepr;
+use discopt_solver::debug::{Ended as Over, Report};
 use discopt_solver::{
     is_rounded, solve, solve_convex_once, solve_geometric, solve_if_convex, solve_lp, BuildRefusal,
-    Duals, FirstPoint, Log, OnePoint, PointFinder, Solution, SolveOptions,
+    Duals, FirstPoint, Log, OnePoint, PointFinder, Solution, SolveOptions, SolveStatus, Vertex,
 };
 use numpy::{PyArray1, PyReadonlyArray1};
-use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::exceptions::{PyKeyboardInterrupt, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::mpsc::{channel, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Time between two looks at Python's signals, so Ctrl-C ends the search.
 const SIGNALS_EVERY: Duration = Duration::from_millis(50);
-
-/// Set when its owner is dropped, on a panic too.
-struct Ended<'a>(&'a (Mutex<bool>, Condvar));
-
-impl Drop for Ended<'_> {
-    fn drop(&mut self) {
-        *self.0 .0.lock().unwrap_or_else(|e| e.into_inner()) = true;
-        self.0 .1.notify_all();
-    }
-}
 
 /// Whether adding up the like terms of `repr` in floating point makes another model of it.
 #[pyfunction]
@@ -48,8 +41,11 @@ pub fn is_rounded_py(py: Python<'_>, repr: &PyModelRepr) -> bool {
 /// holds. `log` is called with each line of the search's progress, and `finder` without
 /// arguments if a spatial search has no point after a while; it returns one, or `None`.
 /// `switched` is for a model whose rows stand for conditions that an integer switches on.
+///
+/// `debug` is a `discopt.debug._crate.Bridge`. The dict has what is left of its session in
+/// `debug` then.
 #[pyfunction]
-#[pyo3(signature = (repr, time_limit_s=None, rel_gap=1e-4, abs_gap=1e-6, max_nodes=None, threads=1, start=None, log=None, finder=None, switched=false))]
+#[pyo3(signature = (repr, time_limit_s=None, rel_gap=1e-4, abs_gap=1e-6, max_nodes=None, threads=1, start=None, log=None, finder=None, switched=false, debug=None))]
 #[allow(clippy::too_many_arguments)]
 pub fn solve_model_py<'py>(
     py: Python<'py>,
@@ -63,9 +59,8 @@ pub fn solve_model_py<'py>(
     log: Option<PyObject>,
     finder: Option<PyObject>,
     switched: bool,
+    debug: Option<Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let interrupt = Arc::new(AtomicBool::new(false));
-    let (began, first) = (Instant::now(), FirstPoint::default());
     let opts = SolveOptions {
         time_limit: time_limit_s.map(seconds).transpose()?.flatten(),
         rel_gap,
@@ -75,24 +70,25 @@ pub fn solve_model_py<'py>(
         start: start
             .map(|s| s.as_slice().map(<[f64]>::to_vec))
             .transpose()?,
-        interrupt: Some(interrupt.clone()),
-        first_point: Some(first.clone()),
         log: log.map(lines_to),
         finder: finder.map(points_from),
         switched,
         ..SolveOptions::default()
     };
-    let s = watched(py, repr, &interrupt, |model| solve(model, &opts))?;
-    as_dict(py, s, began, &first)
+    let by = |model: &ModelRepr, opts: &SolveOptions| solve(model, opts).map(|s| Some((s, ())));
+    let found = answered(py, repr, opts, debug, by)?;
+    let out = found.map(|(out, ())| out);
+    out.ok_or_else(|| PyRuntimeError::new_err("the solve gave no answer"))
 }
 
 /// Solve `repr` with the Rust solver's convex method if it is proven convex.
 ///
 /// `None` when it is not proven so within `prove_time_s`, or when that is not the method
 /// for it (a linear model, products with 0/1 variables only); otherwise the dict of
-/// [`solve_model_py`]. `log` is called with each line of the search's progress.
+/// [`solve_model_py`]. `log` is called with each line of the search's progress. `debug` is as
+/// there, and hears of nothing if the answer is `None`.
 #[pyfunction]
-#[pyo3(signature = (repr, time_limit_s=None, prove_time_s=None, rel_gap=1e-4, abs_gap=1e-6, max_nodes=None, threads=1, start=None, log=None, switched=false))]
+#[pyo3(signature = (repr, time_limit_s=None, prove_time_s=None, rel_gap=1e-4, abs_gap=1e-6, max_nodes=None, threads=1, start=None, log=None, switched=false, debug=None))]
 #[allow(clippy::too_many_arguments)]
 pub fn solve_if_convex_py<'py>(
     py: Python<'py>,
@@ -106,9 +102,8 @@ pub fn solve_if_convex_py<'py>(
     start: Option<PyReadonlyArray1<'py, f64>>,
     log: Option<PyObject>,
     switched: bool,
+    debug: Option<Bound<'py, PyAny>>,
 ) -> PyResult<Option<Bound<'py, PyDict>>> {
-    let interrupt = Arc::new(AtomicBool::new(false));
-    let (began, first) = (Instant::now(), FirstPoint::default());
     let prove_time = prove_time_s.map(seconds).transpose()?.flatten();
     let opts = SolveOptions {
         time_limit: time_limit_s.map(seconds).transpose()?.flatten(),
@@ -119,16 +114,78 @@ pub fn solve_if_convex_py<'py>(
         start: start
             .map(|s| s.as_slice().map(<[f64]>::to_vec))
             .transpose()?,
-        interrupt: Some(interrupt.clone()),
-        first_point: Some(first.clone()),
         log: log.map(lines_to),
         switched,
         ..SolveOptions::default()
     };
-    let found = watched(py, repr, &interrupt, |model| {
-        solve_if_convex(model, &opts, prove_time)
-    })?;
-    found.map(|s| as_dict(py, s, began, &first)).transpose()
+    let by = |model: &ModelRepr, opts: &SolveOptions| {
+        let found = solve_if_convex(model, opts, prove_time)?;
+        Ok(found.map(|s| (s, ())))
+    };
+    Ok(answered(py, repr, opts, debug, by)?.map(|(out, ())| out))
+}
+
+/// The answer of `by` for the model of `repr` with `opts`, and what `by` has beside it, while
+/// `debug` listens.
+fn answered<'py, T: Send>(
+    py: Python<'py>,
+    repr: &PyModelRepr,
+    mut opts: SolveOptions,
+    debug: Option<Bound<'py, PyAny>>,
+    by: impl Fn(&ModelRepr, &SolveOptions) -> Result<Option<(Solution, T)>, BuildRefusal> + Sync,
+) -> PyResult<Option<(Bound<'py, PyDict>, T)>> {
+    let (interrupt, first) = (Arc::new(AtomicBool::new(false)), FirstPoint::default());
+    opts.interrupt = Some(interrupt.clone());
+    opts.first_point = Some(first.clone());
+    // With the seconds until there was a point, on the clock of the search.
+    let timed = |model: &ModelRepr, opts: &SolveOptions| {
+        let began = Instant::now();
+        let Some((found, rest)) = by(model, opts)? else {
+            return Ok(None);
+        };
+        // A method that notes no point, such as an elimination, has its first one at its end.
+        let since = found.x.is_some().then(|| {
+            let at = first.at().map_or(began.elapsed(), |t| t - began);
+            at.as_secs_f64()
+        });
+        Ok(Some((found, (since, rest))))
+    };
+    let Some(debug) = debug else {
+        let work = |model: &ModelRepr, _: &Calls| {
+            timed(model, &opts).map_err(|e: BuildRefusal| e.to_string())
+        };
+        let Some((found, (since, rest))) = watched(py, repr, &interrupt, None, work)? else {
+            return Ok(None);
+        };
+        return Ok(Some((as_dict(py, found, since)?, rest)));
+    };
+    let bridge = Bridge::read(&debug)?;
+    let report: Arc<Mutex<Report>> = Arc::default();
+    let work = |model: &ModelRepr, calls: &Calls| {
+        let how = bridge.debug(calls, report.clone());
+        how.runs(bridge.file.as_deref(), &bridge.settings, |run| {
+            let own = run.options(&opts).map_err(|e| e.to_string())?;
+            let mut beside = None;
+            let found = run.hear(model, &own, |model, opts| {
+                Ok(timed(model, opts)?.map(|(found, own)| {
+                    beside = Some(own);
+                    found
+                }))
+            });
+            let found = found.map_err(|e| e.to_string())?;
+            // One local solve that proved nothing is only what another method begins with.
+            let told = |s: &&Solution| run.heard() || s.status != SolveStatus::Unresolved;
+            let over = found.as_ref().filter(told).map(Over::from);
+            Ok((found.zip(beside), over))
+        })
+    };
+    let pause = bridge.pauses().then_some(&*bridge.wanted);
+    let Some((found, (since, rest))) = watched(py, repr, &interrupt, pause, work)? else {
+        return Ok(None);
+    };
+    let out = as_dict(py, found, since)?;
+    out.set_item("debug", left(py, &report)?)?;
+    Ok(Some((out, rest)))
 }
 
 /// Solve `repr`, a continuous model, by one local solve if it is proven convex.
@@ -138,8 +195,9 @@ pub fn solve_if_convex_py<'py>(
 /// `upper`, the multipliers of the scalar constraints and of the bounds, for the objective as
 /// it is minimised; `kkt`, its residuals; and `report`, POUNCE's document of it as JSON.
 /// `from_duals` is `(rows, lower, upper, barrier)` of an earlier solve, to begin with.
+/// `debug` is as for [`solve_if_convex_py`].
 #[pyfunction]
-#[pyo3(signature = (repr, time_limit_s=None, prove_time_s=None, rel_gap=1e-4, abs_gap=1e-6, start=None, from_duals=None, log=None))]
+#[pyo3(signature = (repr, time_limit_s=None, prove_time_s=None, rel_gap=1e-4, abs_gap=1e-6, start=None, from_duals=None, log=None, debug=None))]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn solve_convex_once_py<'py>(
     py: Python<'py>,
@@ -151,9 +209,8 @@ pub fn solve_convex_once_py<'py>(
     start: Option<PyReadonlyArray1<'py, f64>>,
     from_duals: Option<(Vec<f64>, Vec<f64>, Vec<f64>, Option<f64>)>,
     log: Option<PyObject>,
+    debug: Option<Bound<'py, PyAny>>,
 ) -> PyResult<Option<Bound<'py, PyDict>>> {
-    let interrupt = Arc::new(AtomicBool::new(false));
-    let began = Instant::now();
     let prove_time = prove_time_s.map(seconds).transpose()?.flatten();
     let opts = SolveOptions {
         time_limit: time_limit_s.map(seconds).transpose()?.flatten(),
@@ -162,7 +219,6 @@ pub fn solve_convex_once_py<'py>(
         start: start
             .map(|s| s.as_slice().map(<[f64]>::to_vec))
             .transpose()?,
-        interrupt: Some(interrupt.clone()),
         log: log.map(lines_to),
         ..SolveOptions::default()
     };
@@ -172,13 +228,13 @@ pub fn solve_convex_once_py<'py>(
         upper,
         barrier,
     });
-    let found = watched(py, repr, &interrupt, |model| {
-        solve_convex_once(model, &opts, prove_time, from.as_ref())
-    })?;
-    let Some(OnePoint { solution, run }) = found else {
+    let by = |model: &ModelRepr, opts: &SolveOptions| {
+        let found = solve_convex_once(model, opts, prove_time, from.as_ref())?;
+        Ok(found.map(|OnePoint { solution, run }| (solution, run)))
+    };
+    let Some((out, run)) = answered(py, repr, opts, debug, by)? else {
         return Ok(None);
     };
-    let out = as_dict(py, solution, began, &FirstPoint::default())?;
     let kkt = PyDict::new(py);
     let s = &run.stats;
     for (name, value) in [
@@ -212,41 +268,42 @@ pub fn solve_convex_once_py<'py>(
 /// `None` when it is not one or a check of the answer fails; otherwise the dict of
 /// [`solve_model_py`] and `rows` and `reduced`, the duals of the scalar constraints and the
 /// reduced costs of the variables for the objective as it is minimised, empty without an
-/// optimal point; and `pivots`.
+/// optimal point; and `pivots`. `debug` is as for [`solve_if_convex_py`].
 #[pyfunction]
-#[pyo3(signature = (repr, time_limit_s=None, rel_gap=1e-4, abs_gap=1e-6))]
+#[pyo3(signature = (repr, time_limit_s=None, rel_gap=1e-4, abs_gap=1e-6, debug=None))]
 pub fn solve_lp_model_py<'py>(
     py: Python<'py>,
     repr: &PyModelRepr,
     time_limit_s: Option<f64>,
     rel_gap: f64,
     abs_gap: f64,
+    debug: Option<Bound<'py, PyAny>>,
 ) -> PyResult<Option<Bound<'py, PyDict>>> {
-    let interrupt = Arc::new(AtomicBool::new(false));
-    let began = Instant::now();
     let opts = SolveOptions {
         time_limit: time_limit_s.map(seconds).transpose()?.flatten(),
         rel_gap,
         abs_gap,
-        interrupt: Some(interrupt.clone()),
         ..SolveOptions::default()
     };
-    let found = watched(py, repr, &interrupt, |model| solve_lp(model, &opts))?;
-    let Some(vertex) = found else {
+    let by = |model: &ModelRepr, opts: &SolveOptions| {
+        let beside = |v: Vertex| (v.solution, (v.rows, v.reduced, v.pivots));
+        Ok(solve_lp(model, opts)?.map(beside))
+    };
+    let Some((out, (rows, reduced, pivots))) = answered(py, repr, opts, debug, by)? else {
         return Ok(None);
     };
-    let out = as_dict(py, vertex.solution, began, &FirstPoint::default())?;
-    out.set_item("rows", PyArray1::from_vec(py, vertex.rows))?;
-    out.set_item("reduced", PyArray1::from_vec(py, vertex.reduced))?;
-    out.set_item("pivots", vertex.pivots)?;
+    out.set_item("rows", PyArray1::from_vec(py, rows))?;
+    out.set_item("reduced", PyArray1::from_vec(py, reduced))?;
+    out.set_item("pivots", pivots)?;
     Ok(Some(out))
 }
 
 /// Solve `repr`, a continuous geometric program, in the logarithms of its variables.
 ///
-/// `None` when it is not one; otherwise the dict of [`solve_model_py`].
+/// `None` when it is not one; otherwise the dict of [`solve_model_py`]. `debug` is as for
+/// [`solve_if_convex_py`].
 #[pyfunction]
-#[pyo3(signature = (repr, time_limit_s=None, rel_gap=1e-4, abs_gap=1e-6, max_nodes=None, start=None, log=None))]
+#[pyo3(signature = (repr, time_limit_s=None, rel_gap=1e-4, abs_gap=1e-6, max_nodes=None, start=None, log=None, debug=None))]
 #[allow(clippy::too_many_arguments)]
 pub fn solve_geometric_py<'py>(
     py: Python<'py>,
@@ -257,9 +314,8 @@ pub fn solve_geometric_py<'py>(
     max_nodes: Option<usize>,
     start: Option<PyReadonlyArray1<'py, f64>>,
     log: Option<PyObject>,
+    debug: Option<Bound<'py, PyAny>>,
 ) -> PyResult<Option<Bound<'py, PyDict>>> {
-    let interrupt = Arc::new(AtomicBool::new(false));
-    let (began, first) = (Instant::now(), FirstPoint::default());
     let opts = SolveOptions {
         time_limit: time_limit_s.map(seconds).transpose()?.flatten(),
         rel_gap,
@@ -268,13 +324,12 @@ pub fn solve_geometric_py<'py>(
         start: start
             .map(|s| s.as_slice().map(<[f64]>::to_vec))
             .transpose()?,
-        interrupt: Some(interrupt.clone()),
-        first_point: Some(first.clone()),
         log: log.map(lines_to),
         ..SolveOptions::default()
     };
-    let found = watched(py, repr, &interrupt, |model| solve_geometric(model, &opts))?;
-    found.map(|s| as_dict(py, s, began, &first)).transpose()
+    let by =
+        |model: &ModelRepr, opts: &SolveOptions| Ok(solve_geometric(model, opts)?.map(|s| (s, ())));
+    Ok(answered(py, repr, opts, debug, by)?.map(|(out, ())| out))
 }
 
 /// Whether a polynomial of `repr` has a product that no box makes convex. `False` says
@@ -323,65 +378,81 @@ fn seconds(t: f64) -> PyResult<Option<Duration>> {
     (limit.map(Some)).map_err(|e| PyValueError::new_err(format!("time limit: {e}")))
 }
 
-/// `work` on the model of `repr` in a thread of its own, while this one looks at Python's
-/// signals and raises `interrupt` on one.
+/// `work` on the model of `repr` in a thread of its own, while this one does what a debugger
+/// asks of Python and looks at Python's signals. A signal raises `interrupt`; the first Ctrl-C
+/// raises `pause` instead, if there is one.
 fn watched<T: Send>(
     py: Python<'_>,
     repr: &PyModelRepr,
-    interrupt: &AtomicBool,
-    work: impl FnOnce(&ModelRepr) -> Result<T, BuildRefusal> + Send,
+    interrupt: &Arc<AtomicBool>,
+    pause: Option<&AtomicBool>,
+    work: impl FnOnce(&ModelRepr, &Calls) -> Result<T, String> + Send,
 ) -> PyResult<T> {
     if repr.has_complementarities() {
         // They stand beside the model: solving it would drop them.
         return Err(PyValueError::new_err("complementarity: lower it first"));
     }
     let model = repr.model();
-    let work = move || work(model).map_err(|e| e.to_string());
     // Pyodide has no threads: there the search runs on this one, without Ctrl-C.
     let threads = discopt_core::parallel::threads_available();
-    let ended = (Mutex::new(false), Condvar::new());
-    let ended = &ended;
+    let (to, jobs) = channel::<Job>();
+    let calls = Calls {
+        to: threads.then_some(to),
+        raised: Arc::default(),
+        stop: interrupt.clone(),
+    };
+    let raised = calls.raised.clone();
+    let mut wanted = None;
     let answer = std::thread::scope(|scope| -> PyResult<_> {
         if !threads {
-            return Ok(work());
+            return Ok(work(model, &calls));
         }
-        let search = scope.spawn(move || {
-            let _ended = Ended(ended);
-            work()
-        });
-        let mut raised = None;
-        // The end of the search wakes it: many models are solved, or not proven convex, in
-        // a few ms.
-        while !py.allow_threads(|| {
-            let open = ended.0.lock().unwrap_or_else(|e| e.into_inner());
-            let look = ended.1.wait_timeout_while(open, SIGNALS_EVERY, |e| !*e);
-            *look.unwrap_or_else(|e| e.into_inner()).0
-        }) {
-            if raised.is_none() {
-                if let Err(e) = py.check_signals() {
-                    interrupt.store(true, Ordering::Relaxed);
-                    raised = Some(e);
-                }
+        // The end of the search drops its way to here and so wakes this thread: many models
+        // are solved, or not proven convex, in a few ms.
+        let search = scope.spawn(move || work(model, &calls));
+        let jobs = Mutex::new(jobs);
+        loop {
+            let job = py.allow_threads(|| {
+                let jobs = jobs.lock().unwrap_or_else(|e| e.into_inner());
+                jobs.recv_timeout(SIGNALS_EVERY)
+            });
+            match job {
+                Ok(job) => job(py),
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {}
             }
+            let Err(e) = py.check_signals() else {
+                continue;
+            };
+            let pauses = pause.filter(|p| {
+                e.is_instance_of::<PyKeyboardInterrupt>(py) && !p.load(Ordering::Relaxed)
+            });
+            if let Some(pause) = pauses {
+                pause.store(true, Ordering::Relaxed);
+                wanted = Some(e);
+                continue;
+            }
+            interrupt.store(true, Ordering::Relaxed);
+            let mut raised = raised.lock().unwrap_or_else(|e| e.into_inner());
+            raised.get_or_insert(e);
         }
-        let answer = search
+        search
             .join()
-            .map_err(|_| PyRuntimeError::new_err("the Rust solver panicked"))?;
-        raised.map_or(Ok(answer), Err)
+            .map_err(|_| PyRuntimeError::new_err("the Rust solver panicked"))
     })?;
-    answer.map_err(PyValueError::new_err)
+    // A Ctrl-C that came to no pause ends the solve as without a debugger.
+    let missed = pause.is_some_and(|p| p.load(Ordering::Relaxed));
+    let raised = raised.lock().unwrap_or_else(|e| e.into_inner()).take();
+    match raised.or(wanted.filter(|_| missed)) {
+        Some(e) => Err(e),
+        None => answer.map_err(PyValueError::new_err),
+    }
 }
 
-fn as_dict<'py>(
-    py: Python<'py>,
-    s: Solution,
-    began: Instant,
-    first: &FirstPoint,
-) -> PyResult<Bound<'py, PyDict>> {
+/// `since` is the time in seconds of its first point.
+fn as_dict<'py>(py: Python<'py>, s: Solution, since: Option<f64>) -> PyResult<Bound<'py, PyDict>> {
     let out = PyDict::new(py);
-    // A method that notes no point, such as an elimination, has its first one at its end.
-    let since = (s.x.as_ref()).map(|_| first.at().map_or(began.elapsed(), |t| t - began));
-    out.set_item("first_point_s", since.map(|t| t.as_secs_f64()))?;
+    out.set_item("first_point_s", since)?;
     out.set_item("status", s.status.name())?;
     out.set_item("method", s.method.name())?;
     out.set_item("x", s.x.map(|x| PyArray1::from_vec(py, x)))?;
