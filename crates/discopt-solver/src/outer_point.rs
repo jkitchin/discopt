@@ -253,6 +253,7 @@ impl<'m> Search<'m> {
             local_improvements: self.improvements,
             local_iterations: self.local.iterations(),
             root_bound: None,
+            infeasible_how: None,
             solutions: self.points,
         })
     }

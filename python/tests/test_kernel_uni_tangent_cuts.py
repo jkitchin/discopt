@@ -61,6 +61,7 @@ def test_tangent_cuts_keep_the_optimum_and_cut_nodes(monkeypatch):
     assert on.solver_stats["tree/nodes"] < off.solver_stats["tree/nodes"]
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_root_tangents_run_past_30_rounds_while_they_pay(monkeypatch):
     """#2893 (MINLPLib gilbert): a separable convex objective over many atoms needs more
     than the old flat cap of 30 root rounds; the kernel goes on while the bound rises.

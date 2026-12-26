@@ -46232,7 +46232,7 @@ _CRATE_PROOF_MAX_S = 2.0
 _CRATE_OPEN_SIDE = 1e19
 
 
-def _crate_class_of(model: Model, takes: Collection[str]) -> tuple[str, ...]:
+def _crate_class_of(model: Model, takes: Collection[str], time_limit: float) -> tuple[str, ...]:
     """The classes of ``takes`` to ask for ``model``, in order.
 
     None for a model with rows that need a lowering, and none for a class that a cheap look
@@ -46244,6 +46244,7 @@ def _crate_class_of(model: Model, takes: Collection[str]) -> tuple[str, ...]:
     the relaxation that uses its envelope: the crate sees only its terms.
     """
     from discopt._relax.binary_multilinear_reform import has_binary_multilinear_work
+    from discopt._relax.presolve_deadline import WalkDeadlineReached
     from discopt._relax.problem_classifier import ProblemClass, classify_problem
     from discopt.gp import classify_gp, implied_positive_gp
     from discopt.validation.feasibility import has_declared_logic
@@ -46257,9 +46258,14 @@ def _crate_class_of(model: Model, takes: Collection[str]) -> tuple[str, ...]:
     asked = []
     if "convex" in takes and not continuous:
         asked.append("convex")
+    try:
+        end = time.perf_counter() + time_limit
+        products = "spatial" in takes and has_binary_multilinear_work(model, end)
+    except WalkDeadlineReached:
+        return tuple(asked)  # a model that takes so long to look at is not for this
     if (
         "spatial" in takes
-        and not has_binary_multilinear_work(model)
+        and not products
         and not _names_a_registered_function(model)
         and not (
             continuous
@@ -46291,15 +46297,24 @@ def _names_a_registered_function(model: Model) -> bool:
     return False
 
 
-def _proved_convex_here(model: Model, time_limit: float) -> bool:
+def _proved_convex_here(
+    model: Model, time_limit: float, gap_tolerance: float = 1e-4, abs_gap_tolerance: float = 1e-6
+) -> bool:
     """Whether the default routes hold ``model`` for convex: the convex kernel by its form,
-    which the classifier misses on perspectives of balls, or the classifier in time."""
+    which the classifier misses on perspectives of balls, or the classifier in time, with
+    the allowance for the rounding of an expanded square that they give it (#1682)."""
+    from discopt._relax.convexity.certificate import (
+        convexity_charge_scope,
+        set_charge_scope_abs_gap_tol,
+    )
     from discopt.solvers._convex_kernel import build_convex_spec, convex_kernel_enabled
 
     try:
         if convex_kernel_enabled() and build_convex_spec(model) is not None:
             return True
-        return model.convexity(time_limit=time_limit).is_convex is True
+        with convexity_charge_scope():
+            set_charge_scope_abs_gap_tol(abs_gap_tolerance, gap_tolerance)
+            return model.convexity(time_limit=time_limit).is_convex is True
     except Exception as exc:  # as in ``_classify_model_convexity`` (#1520)
         _warn_fallback_once("Convexity detection failed", exc, "treating convexity as unknown")
         return False
@@ -46307,10 +46322,11 @@ def _proved_convex_here(model: Model, time_limit: float) -> bool:
 
 def _crate_left_open(result: SolveResult) -> bool:
     """Whether the other routes go on from ``result``, a crate's answer without a proof or
-    a budget that ended it. After a spatial search only if it has no point either: with one
-    it would be a second search of the same kind for the same proof."""
+    a budget that ended it. After a spatial search only if it has no point or no bound: with
+    both it would be a second search of the same kind for the same proof."""
     if (result.solver_stats or {}).get("rust/class") == "spatial":
-        return result.status == "unknown"
+        halfway = result.bound is None and result.x is not None
+        return result.status == "unknown" or (halfway and result.status != "time_limit")
     return result.status in ("feasible", "unknown")
 
 
@@ -46347,10 +46363,10 @@ def _solve_by_crate(
     def left() -> float:
         return max(0.0, float(time_limit) - (time.perf_counter() - t0))
 
-    for which in _crate_class_of(model, takes):
+    for which in _crate_class_of(model, takes, left()):
         if which == "spatial":
             prove = min(_CRATE_PROOF_SHARE * left(), _CRATE_PROOF_MAX_S)
-            if _proved_convex_here(model, prove):
+            if _proved_convex_here(model, prove, float(gap_tolerance), abs_gap_tol):
                 return None  # a convex model has routes of its own, with multipliers
             certified = _lagrangian_first(
                 model, t0, time_limit, gap_tolerance, abs_gap_tolerance, start, warm_start
@@ -46470,10 +46486,10 @@ def _ask_crate(
         abs_gap=abs_gap,
         max_nodes=None if max_nodes is None else max(0, max_nodes),
         start=start,
-        log=logger.info if logger.isEnabledFor(logging.INFO) else None,
+        log=_timing.as_interpreted(logger.info) if logger.isEnabledFor(logging.INFO) else None,
     )
     if find is not None:
-        options["finder"] = find
+        options["finder"] = _timing.as_interpreted(find)
     if which == "convex":
         options["prove_time_s"] = min(
             _CRATE_PROOF_SHARE * options["time_limit_s"], _CRATE_PROOF_MAX_S
@@ -46501,7 +46517,8 @@ def _ask_crate(
     if result.termination == "optimal":
         result.termination = "gap"
     elif result.termination == "infeasible":
-        result.termination = "exhausted"
+        early = raw.get("infeasible_how") == "presolve" or not raw["nodes"]
+        result.termination = "presolve" if early else "exhausted"
     if result.bound is not None:
         result.bound_source = "bnb_tree"
         root = raw["root_bound"]
@@ -46509,6 +46526,10 @@ def _ask_crate(
             result.root_bound = root
             if result.objective is not None:
                 result.root_gap = abs(result.objective - root) / max(1.0, abs(result.objective))
+    how = raw.get("infeasible_how")
+    if result.status == "infeasible" and how is not None:
+        result.solver_stats["milp/infeasible_provenance_" + how] = 1.0
+        result.algorithm_route += _infeasible_provenance_note(result.solver_stats, "milp")
     return result
 
 

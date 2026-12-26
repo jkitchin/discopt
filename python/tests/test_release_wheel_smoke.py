@@ -59,10 +59,10 @@ def test_highs_arm_passes_on_the_shipped_defaults(tmp_path):
     assert proc.returncode == 0, proc.stdout + proc.stderr
     # The default routes and the opt-in routes were each checked, not skipped.
     assert "ok LP: objective 12.0, route 'rust-lp" in proc.stdout
-    assert "ok MILP: objective 13.0, route 'native-milp" in proc.stdout
+    assert "ok MILP: objective 13.0, route 'rust-linear" in proc.stdout
     assert "route 'highs-lp" in proc.stdout
     assert "route 'highs-milp" in proc.stdout
-    assert "wheel smoke (--highs): 5 of 5 checks passed" in proc.stdout
+    assert "wheel smoke (--highs): 6 of 6 checks passed" in proc.stdout
 
 
 @pytest.mark.requires_rust_solver
@@ -73,7 +73,7 @@ def test_no_highs_arm_passes_without_highspy(tmp_path):
     proc = _run([str(runner), str(script)], tmp_path)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "highspy not installed" in proc.stdout
-    assert "wheel smoke (--no-highs): 3 of 3 checks passed" in proc.stdout
+    assert "wheel smoke (--no-highs): 4 of 4 checks passed" in proc.stdout
 
 
 def test_the_checkout_guard_still_fires():

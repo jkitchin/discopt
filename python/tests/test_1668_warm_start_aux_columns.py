@@ -25,6 +25,7 @@ def _model():
     return m, y, q, h
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_feasible_start_accepted_after_lift():
     m, y, q, h = _model()
     qq = 0.8

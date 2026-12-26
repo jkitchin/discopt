@@ -265,6 +265,7 @@ def test_unsupported_index_is_refused_by_name():
 # ─────────────────────────────────────────────────────────────
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_solver_runs_rust_presolve_on_dae(monkeypatch, caplog):
     """Root presolve ran on the repr, and no repr-unavailable warning fired.
 

@@ -383,6 +383,7 @@ impl Milp {
             local_improvements: 0,
             local_iterations: 0,
             root_bound: None,
+            infeasible_how: None,
             solutions: 0,
         };
         if opts
@@ -445,6 +446,7 @@ impl Milp {
             answer.nodes = r.nodes;
             stop = r.stop;
             infeasible = r.status == MilpStatus::Infeasible;
+            answer.infeasible_how = r.infeasible_provenance();
             if !infeasible {
                 bound = r.bound;
                 answer.root_bound = r.proved_root_bound().map(|v| self.sign * v);

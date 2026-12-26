@@ -943,3 +943,47 @@ fn no_time_is_an_answer_not_a_refusal() {
     m.set_option("time_limit", 0.0).unwrap();
     assert_eq!(m.solve().unwrap().status, SolveStatus::TimeLimit);
 }
+
+/// `min j + 2 b` over `64 j + 63 x b >= 65536 + 2^-15`: 1025, as `j = 1024, b = 0` misses the
+/// row by more than its tolerance. The MILP of the products took that point, and the model
+/// with the integers fixed at it was solved again by the same way, without end: a stack
+/// overflow.
+#[test]
+fn a_point_that_fixing_the_integers_does_not_repair_ends_the_repair() {
+    let mut m = Model::new();
+    let j = m.add_var(Integer, 0.0, 1026.0).unwrap();
+    let b = m.add_var(Binary, 0.0, 1.0).unwrap();
+    let x = m.add_var(Continuous, 0.0, 1.0).unwrap();
+    let least = 65536.0 + 2f64.powi(-15);
+    m.add_constraint(least, 64.0 * j + 63.0 * x * b, f64::INFINITY)
+        .unwrap();
+    m.set_objective(Minimize, j + 2.0 * b).unwrap();
+    m.set_option("max_nodes", 200).unwrap();
+    let s = m.solve().unwrap();
+    assert_eq!(s.objective, Some(1025.0), "{s:?}");
+    assert!(s.bound.unwrap() <= 1025.0);
+}
+
+/// `z >= log10(10^x + 10^y)` with `x + y >= -14`: the root closes with a point at hand, and the
+/// middle of the box leads to none (41,884 nodes in 3 s, open, before it tried others).
+#[test]
+fn a_model_gets_its_first_point_before_the_root() {
+    for kind in [None, Some(Binary)] {
+        let mut m = Model::new();
+        let x = m.add_var(Continuous, -9.0, -6.0).unwrap();
+        let y = m.add_var(Continuous, -9.0, -6.0).unwrap();
+        let z = m.add_var(Continuous, -20.0, 0.0).unwrap();
+        m.add_constraint(-14.0, x + y, f64::INFINITY).unwrap();
+        let ten = |v: Var| (10f64.ln() * v).exp();
+        let mut row = ten(x) + ten(y) - ten(z);
+        if let Some(kind) = kind {
+            row = row + m.add_var(kind, 0.0, 1.0).unwrap();
+        }
+        m.add_constraint(f64::NEG_INFINITY, row, 0.0).unwrap();
+        m.set_objective(Minimize, z).unwrap();
+        m.set_option("max_nodes", 200).unwrap();
+        let s = m.solve().unwrap();
+        assert_eq!(s.status, SolveStatus::Optimal, "{s:?}");
+        assert!((s.objective.unwrap() - 2e-7f64.log10()).abs() < 1e-5);
+    }
+}

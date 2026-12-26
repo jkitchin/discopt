@@ -43,6 +43,7 @@ CALLBACK_FREE = (
 )
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_native_lp_time_is_charged_to_rust(monkeypatch):
     spent = {"calls": 0, "seconds": 0.0}
 
@@ -174,6 +175,7 @@ def _gap_milp():
     return m
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_every_native_solve_is_charged_and_every_callback_is_wrapped(monkeypatch):
     """Structural form of the guard, with no timing in it, so it cannot flake.
 

@@ -25,6 +25,7 @@ def _model():
 
 
 @pytest.mark.unit
+@pytest.mark.usefixtures("other_routes")
 def test_prereform_fbbt_receives_the_remaining_budget(monkeypatch):
     seen = []
     real = rp.tighten_root_bounds_with_fbbt

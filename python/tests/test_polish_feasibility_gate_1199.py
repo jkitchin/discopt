@@ -142,6 +142,7 @@ def _pinned_model():
 _INJECTED_VIOLATION = 1.0e-4
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_a_degrading_polish_is_not_reported(monkeypatch):
     """End to end: an off-manifold polish output with an IDENTICAL objective.
 

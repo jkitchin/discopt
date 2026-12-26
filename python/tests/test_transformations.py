@@ -358,6 +358,7 @@ def test_amp_route_lowers_gdp_through_the_registry_with_its_own_options(dispatch
     ), amp
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_integer_product_pass_goes_through_the_registry(dispatched):
     m = dm.Model("ib")
     a = m.integer("a", lb=0, ub=5)

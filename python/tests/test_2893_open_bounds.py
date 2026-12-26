@@ -517,6 +517,7 @@ def _sigmoid_net(seed):
     return m
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_sigmoid_network_needs_few_nodes(monkeypatch):
     """791 nodes with the quotients cleared, 157 as ``tanh`` atoms, 21 when a bound on an
     atom's value is also carried back to its argument (``DISCOPT_KERNEL_UNI_REVERSE``)."""

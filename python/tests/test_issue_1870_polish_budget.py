@@ -177,6 +177,7 @@ def test_polish_does_not_import_jax():
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_clock_limited_kernel_exit_leaves_the_polish_a_live_deadline(monkeypatch):
     """Drive the real nvs13 solve through the native kernel, then make the kernel
     behave like a clock-limited exit: hold the call until its own full deadline

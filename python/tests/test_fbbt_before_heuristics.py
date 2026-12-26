@@ -43,6 +43,7 @@ def phase_calls(monkeypatch):
     return calls
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_refuted_model_skips_the_primal_phases(phase_calls, monkeypatch):
     monkeypatch.delenv("DISCOPT_FBBT_BEFORE_HEURISTICS", raising=False)
     r = _refutable_minlp().solve(time_limit=30)
@@ -52,6 +53,7 @@ def test_refuted_model_skips_the_primal_phases(phase_calls, monkeypatch):
     assert phase_calls == {"early": 0, "heur_first": 0}
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_opt_out_runs_the_phases_first(phase_calls, monkeypatch):
     # The opt-out keeps the old order, so the test above discriminates.
     monkeypatch.setenv("DISCOPT_FBBT_BEFORE_HEURISTICS", "0")

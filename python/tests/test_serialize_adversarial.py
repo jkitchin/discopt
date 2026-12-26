@@ -107,6 +107,7 @@ def test_the_detached_marker_refuses_use():
 # ── attributes attached after __init__ ────────────────────────────────────
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_a_solved_model_saves_without_its_per_solve_state():
     # Nonconvex and mixed-integer, so the solve reaches the stage of ``solve_model``
     # that stamps its budgets.

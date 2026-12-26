@@ -47,6 +47,7 @@ def _solve(monkeypatch, on: str, model, **kw):
     return r
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_the_cuts_are_on_by_default(monkeypatch):
     monkeypatch.delenv(FLAG, raising=False)
     r = _fixed_charge(1).solve(time_limit=60)

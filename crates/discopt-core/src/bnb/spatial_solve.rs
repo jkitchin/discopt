@@ -92,6 +92,9 @@ const COVER_STEPS: usize = 20;
 const ASSIGNMENTS: usize = 64;
 /// Local solves of a continuous model from points spread over its box.
 const MAX_STARTS: usize = 20;
+/// The time for them before the search, where the middle of the box led to no point.
+const FEW_STARTS_MAX: Duration = Duration::from_millis(500);
+const FEW_STARTS_SHARE: f64 = 0.02;
 
 /// Finds a feasible point near a start.
 ///
@@ -456,8 +459,11 @@ pub struct Solution {
     /// Points that passed the check and were the best so far, a start among them. The
     /// MILP engine keeps its own, and only what it ends with counts here.
     pub solutions: usize,
-    /// The bound before the first branch, where the method keeps it: the convex one does.
+    /// The bound before the first branch, where the method keeps it.
     pub root_bound: Option<f64>,
+    /// How the MILP engine proved that a linear model has no point: `"presolve"`, `"root"`
+    /// or `"tree_exhausted"`.
+    pub infeasible_how: Option<&'static str>,
 }
 
 /// Judges every point on the model itself and keeps the best one.
@@ -1076,12 +1082,25 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
     /// Local solves from points spread over the box, where it is open near 0.
     fn many_starts(&mut self, end: Instant, points: &mut Points) -> Option<f64> {
         let (lo, hi) = (self.lo.clone(), self.hi.clone());
+        self.starts_within((&lo, &hi), end, points)
+    }
+
+    /// [`Self::many_starts`] with the variables that `lo..hi` fixes held there.
+    fn starts_within(
+        &mut self,
+        (lo, hi): (&[f64], &[f64]),
+        end: Instant,
+        points: &mut Points,
+    ) -> Option<f64> {
         for k in 0..MAX_STARTS {
             if crate::clock::past(end) {
                 return None;
             }
-            let x0 = self.anywhere(k);
-            if let Some(v) = self.try_from(&x0, (&lo, &hi), end, points) {
+            let mut x0 = self.anywhere(k);
+            for (x, (&l, &h)) in x0.iter_mut().zip(lo.iter().zip(hi)) {
+                *x = x.clamp(l, h);
+            }
+            if let Some(v) = self.try_from(&x0, (lo, hi), end, points) {
                 return Some(v);
             }
         }
@@ -1104,7 +1123,11 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
     fn first_point(&mut self, points: &mut Points) -> Option<f64> {
         let x0 = box_centre(&self.lo, &self.hi);
         if !self.integer.contains(&true) {
-            return self.improve_near(&x0, None, points).map(|(v, _)| v);
+            let found = self.improve_near(&x0, None, points).map(|(v, _)| v);
+            return found.or_else(|| {
+                let end = self.few_starts_end();
+                self.many_starts(end, points)
+            });
         }
         let now = Instant::now();
         let x = self
@@ -1113,8 +1136,31 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
         self.calls += 1;
         self.charge(now, false);
         self.relaxed = x.filter(|x| x.iter().all(|v| v.is_finite()));
-        let x = self.relaxed.clone()?;
-        self.improve_near(&x, None, points).map(|(v, _)| v)
+        let near = self.relaxed.clone();
+        let found = near
+            .as_ref()
+            .and_then(|x| self.improve_near(x, None, points));
+        if let Some((v, _)) = found {
+            return Some(v);
+        }
+        let end = self.few_starts_end();
+        let fixed = self.fix_integers(&near.unwrap_or(x0), end)?;
+        let (mut lo, mut hi) = (self.lo.clone(), self.hi.clone());
+        for j in (0..fixed.len()).filter(|&j| self.integer[j]) {
+            (lo[j], hi[j]) = (fixed[j], fixed[j]);
+        }
+        self.starts_within((&lo, &hi), end, points)
+    }
+
+    /// The end of the starts made before the search. The box is tightened with their
+    /// point, so one now is worth more than one the search finds later.
+    fn few_starts_end(&self) -> Instant {
+        let now = Instant::now();
+        let time = self.deadline.map_or(FEW_STARTS_MAX, |d| {
+            let left = d.saturating_duration_since(now);
+            FEW_STARTS_MAX.min(left.mul_f64(FEW_STARTS_SHARE))
+        });
+        now + time
     }
 
     /// Before the search: complete the caller's `start`, NaN where it says nothing.
@@ -1478,6 +1524,7 @@ pub fn first_point(
         local_improvements: counts.1,
         local_iterations: counts.2,
         root_bound: None,
+        infeasible_how: None,
         solutions: points.count,
     })
 }
@@ -1534,6 +1581,7 @@ pub fn solve_spatial_with(
             local_improvements: 0,
             local_iterations: 0,
             root_bound: None,
+            infeasible_how: None,
         });
     };
     let mut build = build_spatial_spec(model, &lo, &hi, deadline)?;
@@ -1670,10 +1718,11 @@ pub fn solve_spatial_with(
     let objective = best.as_ref().map(|p| p.objective);
     // The tree's bound is on its own side of its incumbent; the point's objective
     // can sit inside the gap below it, never the other way round for a reader.
-    let bound = r.bound.is_finite().then(|| {
-        let b = r.bound + offset;
-        sign * objective.map_or(b, |o| b.min(sign * o))
-    });
+    let own = |b: f64| sign * objective.map_or(b + offset, |o| (b + offset).min(sign * o));
+    let bound = r.bound.is_finite().then(|| own(r.bound));
+    // Infinite where the root region had nothing better than the incumbent.
+    let root =
+        bound.and((r.root_bound > f64::NEG_INFINITY).then(|| own(r.root_bound.min(r.bound))));
     Ok(Solution {
         method: SolveMethod::Spatial,
         status,
@@ -1685,7 +1734,8 @@ pub fn solve_spatial_with(
         local_calls,
         local_improvements,
         local_iterations,
-        root_bound: None,
+        root_bound: root,
+        infeasible_how: None,
         solutions,
     })
 }

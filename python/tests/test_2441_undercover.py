@@ -371,6 +371,7 @@ class TestInSolve:
 
         return from_nl(str(_CORPUS / "tspn05.nl"))
 
+    @pytest.mark.usefixtures("other_routes")
     def test_default_on(self):
         """Graduated on its §5 panel: a plain solve calls it and attributes it."""
         r = self._model().solve(time_limit=30, max_nodes=5)

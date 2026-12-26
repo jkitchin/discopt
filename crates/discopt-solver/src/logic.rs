@@ -403,10 +403,15 @@ impl Lowered {
             }
             model
         };
+        let mut fixed = false;
         for (v, &x) in model.variables.iter_mut().zip(x) {
-            if v.var_type != VarType::Continuous {
+            if v.var_type != VarType::Continuous && v.lb[0] != v.ub[0] {
                 (v.lb[0], v.ub[0]) = (x.round(), x.round());
+                fixed = true;
             }
+        }
+        if !fixed && self.logic.is_empty() {
+            return None; // the same model again, and with it the same point, without end
         }
         let repaired = solve(&model, opts).ok()?.x?;
         judge(&model, &repaired)

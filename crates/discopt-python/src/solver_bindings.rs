@@ -197,6 +197,7 @@ fn as_dict(py: Python<'_>, s: Solution) -> PyResult<Bound<'_, PyDict>> {
     out.set_item("objective", s.objective)?;
     out.set_item("bound", s.bound)?;
     out.set_item("root_bound", s.root_bound)?;
+    out.set_item("infeasible_how", s.infeasible_how)?;
     out.set_item("nodes", s.nodes)?;
     out.set_item("local_calls", s.local_calls)?;
     out.set_item("rejected_points", s.rejected_points)?;

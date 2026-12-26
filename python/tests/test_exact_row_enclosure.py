@@ -88,6 +88,7 @@ def test_min_model_point_and_proof(kind):
 
 @pytest.mark.requires_pounce
 @pytest.mark.parametrize("kind", list(_X))
+@pytest.mark.usefixtures("other_routes")
 def test_min_model_certifies_true_optimum(kind):
     r = _min_model(kind).solve(threads=1, time_limit=120)
     assert r.status == "optimal" and r.gap_certified

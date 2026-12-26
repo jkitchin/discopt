@@ -468,6 +468,7 @@ def test_spent_time_limit_abandons_the_pass_wholesale():
     assert rows == [] and new is m
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_solve_hands_the_pass_its_presolve_gate(monkeypatch):
     """The solve gates the pass at entry and passes the per-row abandon hook."""
     import discopt._relax.soc_rewrite as soc

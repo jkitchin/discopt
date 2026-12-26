@@ -39,6 +39,7 @@ def _ncnlp():
     return m
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_plain_solve_still_takes_the_kernel(monkeypatch):
     """The model is on the kernel's route, so the debug test below exercises the fix."""
     monkeypatch.delenv(KERNEL, raising=False)

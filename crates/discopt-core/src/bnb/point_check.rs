@@ -327,7 +327,29 @@ impl<'m> PointCheck<'m> {
 
     /// Judge `x` (at least one value per scalar variable; the rest is ignored).
     /// `Err` says what fails.
+    ///
+    /// A value just outside its bounds is moved onto them where the rows allow it: near a
+    /// pole the value there is another (`atanh` at `-1 + 6e-15` for a bound of `-1 + 1e-13`:
+    /// -16.7 against -15.3).
     pub fn check(&mut self, x: &[f64]) -> Result<CheckedPoint, String> {
+        let boxed: Vec<f64> = (x.iter().zip(self.lb.iter().zip(&self.ub)))
+            .map(|(&v, (&l, &u))| v.max(l).min(u))
+            .collect();
+        if boxed[..] != x[..boxed.len()] && x.iter().all(|v| v.is_finite()) {
+            // The value as given must be near enough to be moved.
+            let near = (0..boxed.len())
+                .all(|j| (boxed[j] - x[j]).abs() <= ABS_TOL + BOUND_REL_TOL * boxed[j].abs());
+            if near {
+                if let Ok(p) = self.judge(&boxed) {
+                    return Ok(p);
+                }
+            }
+        }
+        self.judge(x)
+    }
+
+    /// [`Self::check`] of `x` as it is.
+    fn judge(&mut self, x: &[f64]) -> Result<CheckedPoint, String> {
         let n = self.model.n_vars;
         if x.len() < n {
             return Err(format!("the point has {} of {n} values", x.len()));
@@ -444,6 +466,19 @@ mod tests {
 
     fn bin(a: &mut ExprArena, op: BinOp, left: ExprId, right: ExprId) -> ExprId {
         a.add(ExprNode::BinaryOp { op, left, right })
+    }
+
+    /// Onto its bound where the row allows it, and as given where only that keeps the row.
+    #[test]
+    fn a_value_just_outside_its_bound_is_moved_onto_it() {
+        let sum = |a: &mut ExprArena, x, y| bin(a, BinOp::Add, x, y);
+        let outside = 1.0 - 9e-7;
+        for (rhs, want) in [(9.0, 1.0), (2.0 * outside, outside)] {
+            let bounds = [(1.0, 5.0), (1.0, 5.0)];
+            let m = model(VarType::Continuous, bounds, ConstraintSense::Le, rhs, sum);
+            let p = PointCheck::new(&m).unwrap().check(&[outside; 2]).unwrap();
+            assert_eq!(p.x, [want; 2]);
+        }
     }
 
     #[test]

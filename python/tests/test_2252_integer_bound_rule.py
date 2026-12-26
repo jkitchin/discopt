@@ -473,6 +473,7 @@ def _lift_objective_cases():
 @pytest.mark.parametrize(
     "build", [c[1] for c in _lift_objective_cases()], ids=[c[0] for c in _lift_objective_cases()]
 )
+@pytest.mark.usefixtures("other_routes")
 def test_lift_reports_the_objective_its_point_attains(build, race, monkeypatch):
     import discopt.solver as S
 
@@ -534,6 +535,7 @@ def test_spatial_bb_reports_the_objective_its_point_attains(seed, monkeypatch):
 
 
 @pytest.mark.parametrize("seed", range(8))
+@pytest.mark.usefixtures("other_routes")
 def test_native_kernel_reports_the_objective_its_point_attains(seed):
     """#2352's contract on the native kernel (#2420): it reported its relaxation
     reading mapped to model units, f(x) only to rounding (seeds 3 and 7: 5.6e-14 and

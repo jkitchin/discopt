@@ -87,6 +87,7 @@ def _script(monkeypatch, second):
     return seen
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_reentry_node_limit_with_a_better_incumbent_is_adopted(monkeypatch):
     seen = _script(monkeypatch, lambda o: ("node_limit",) + tuple(o[1:]))
     r = _milp_route_model().solve(time_limit=60)
@@ -97,6 +98,7 @@ def test_reentry_node_limit_with_a_better_incumbent_is_adopted(monkeypatch):
     assert r.status == "feasible" and not r.gap_certified
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_reentry_node_limit_without_an_incumbent_changes_nothing(monkeypatch):
     """No finite incumbent on the node_limit exit: run 1's point stands."""
     seen = _script(monkeypatch, lambda o: ("node_limit", o[1], float("inf")) + tuple(o[3:]))

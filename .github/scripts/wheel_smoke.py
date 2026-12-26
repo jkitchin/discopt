@@ -41,6 +41,8 @@ for var in (
     "DISCOPT_LP_MILP_BACKEND",
     "DISCOPT_LP_BACKEND",
     "DISCOPT_LP_STD_ENGINE",
+    "DISCOPT_LINEAR_CRATE",
+    "DISCOPT_SPATIAL_CRATE",
 ):
     os.environ.pop(var, None)
 
@@ -113,28 +115,29 @@ def solve_milp():
     return m.solve()
 
 
-def solve_nonconvex():
-    # min x + 2y s.t. x*y >= 2, x, y in [0.5, 4]  ->  x = 2, y = 1, obj 4.
+def solve_nonconvex(solver=None):
+    # min x - x*y s.t. x + y <= 4, x, y in [0, 4]  ->  x = 1.5, y = 2.5, obj -2.25.
     m = Model("wheel_smoke_nonconvex")
-    x = m.continuous("x", lb=0.5, ub=4)
-    y = m.continuous("y", lb=0.5, ub=4)
-    m.minimize(x + 2 * y)
-    m.subject_to(x * y >= 2)
-    return m.solve(solver="rust")
+    x = m.continuous("x", lb=0, ub=4)
+    y = m.continuous("y", lb=0, ub=4)
+    m.minimize(x - x * y)
+    m.subject_to(x + y <= 4)
+    return m.solve(solver=solver) if solver else m.solve()
 
 
 # The shipped default (auto): the in-house engines, with or without highspy installed.
 check(solve_lp(), 12.0, "LP", "rust-lp", highs_route=False)
-check(solve_milp(), 13.0, "MILP", "native-milp", highs_route=False)
-check(solve_nonconvex(), 4.0, "Rust solver", "rust:", highs_route=False, tol=2e-4)
-expected = 3
+check(solve_milp(), 13.0, "MILP", "rust-linear", highs_route=False)
+check(solve_nonconvex(), -2.25, "nonconvex", "rust-spatial", highs_route=False, tol=2e-4)
+check(solve_nonconvex("rust"), -2.25, "Rust solver", "rust:", highs_route=False, tol=2e-4)
+expected = 4
 if WANT_HIGHS:
     # The opt-in: the installed highspy must actually solve, on the verified HiGHS route.
     os.environ["DISCOPT_LP_ENGINE"] = "highs"
     check(solve_lp(), 12.0, "LP (highs opt-in)", "highs-lp", highs_route=True)
     check(solve_milp(), 13.0, "MILP (highs opt-in)", "highs-milp", highs_route=True)
     del os.environ["DISCOPT_LP_ENGINE"]
-    expected = 5
+    expected = 6
 
 if checked != expected:
     sys.exit(f"FAIL: {checked} of {expected} checks executed")

@@ -46,6 +46,7 @@ def _param_times_sum(form: str, pval: float):
 
 @pytest.mark.parametrize("pval,expected", [(1.0, 6.0), (0.5, 12.0)])
 @pytest.mark.parametrize("form", ["factored", "distributed"])
+@pytest.mark.usefixtures("other_routes")
 def test_c1_parameter_times_sum_goes_to_the_milp_route(form, pval, expected):
     m = _param_times_sum(form, pval)
     assert classify_nonlinear_terms(m).general_nl == [], "p*(x+y) is linear in x, y"
@@ -232,6 +233,7 @@ def _zero_q_model(form: str, where: str, integer: bool):
 @pytest.mark.parametrize("where", ["objective", "constraint"])
 @pytest.mark.parametrize("form", ["zero_sum_sq", "zero_bilinear", "cancelled_sq"])
 @pytest.mark.parametrize("integer", [False, True])
+@pytest.mark.usefixtures("other_routes")
 def test_a21_zero_quadratic_coefficient_is_linear(form, where, integer):
     from discopt._relax.problem_classifier import ProblemClass, classify_problem
 

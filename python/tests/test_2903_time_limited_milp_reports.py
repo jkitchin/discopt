@@ -71,6 +71,7 @@ def _patch_driver(monkeypatch, *, before=None, after=None):
     return calls
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_budget_spent_before_any_engine_names_the_phase(monkeypatch):
     from discopt._relax import bigm_hull
 
@@ -94,6 +95,7 @@ def test_budget_spent_before_any_engine_names_the_phase(monkeypatch):
 
 
 @pytest.mark.parametrize("sense", ["min", "max"])
+@pytest.mark.usefixtures("other_routes")
 def test_root_bound_survives_a_skipped_probe(monkeypatch, sense):
     """The search ends with the clock spent, so the reporting LP is skipped."""
     exact = _knapsack(sense).solve()
@@ -116,6 +118,7 @@ def test_root_bound_survives_a_skipped_probe(monkeypatch, sense):
     assert r.root_gap == pytest.approx(abs(r.objective - r.root_bound) / max(1, abs(r.objective)))
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_no_incumbent_exit_reports_bound_and_root_bound():
     r = _market_split().solve(max_nodes=3, time_limit=60)
 
@@ -127,6 +130,7 @@ def test_no_incumbent_exit_reports_bound_and_root_bound():
     assert "no root LP bound was proved" not in r.algorithm_route
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_stop_before_the_root_lp_says_so(monkeypatch):
     """No time for the root LP: the result says the root gave no bound."""
 

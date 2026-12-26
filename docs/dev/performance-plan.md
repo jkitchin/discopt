@@ -31945,5 +31945,17 @@ Its bound is far better on some (`casctanks` 8.8 against -54.1, `waste` 333 agai
 **And before it**, from the smoke tests with the flags on (41 of 5,697 failed): most name the route they test and now ask for it (`other_routes`). Two were gaps. A function named with `register_function` keeps the route that uses its envelope,
 and a spatial search that ends without a point (`sign(x) == 0`) is followed by the other routes.
 
+**What the rest of the test suite led to.** With the switch on, about 97 tests outside the smoke set failed in CI. Most look inside a route the crate now answers before (its name, a hook that never ran) and ask for that route. These were defects, each with its
+own test:
+
+- Two integers whose linear row misses by more than its tolerance (`64 j + 63 x b >= 65536 + 2^-15`): the repair solved the model with the integers fixed, which called the repair again, without end (stack overflow).
+- Small models (an epigraph of `log10(10^x + 10^y)`, with and without a 0/1 variable) stayed open for want of a point before the root, where the middle of the box leads to none. The crate now makes a few starts there, at most 2 % of the limit and 0.5 s: one node.
+- Convex quadratics that are convex up to the rounding of their coefficients went to the search. The test for them now has the allowance of the route it stands in for.
+- A point just outside its bounds was kept where it was. Next to a pole that is another value (`atanh` over `[-1 + 1e-13, 0]`: -16.7, true -15.3). It is now moved onto the bounds where the rows allow it.
+- The root bound of a spatial search and the proof of an infeasible MILP were not reported. A search that ends at a node limit without a bound is followed by the other routes.
+
+**Left open.** `test_exact_row_enclosure`'s four models, whose integer point misses its row by 5e-10 of the row's size: the old route proves that box empty in exact arithmetic, the crate does not. It gives the right value and a valid bound and ends at the time limit.
+`time_to_first_feasible` is not filled by the crate.
+
 **Decision.** Linear and spatial are ON (section 5: clean, and not harmful). They are also what later work stands on: a class's Python goes only after its switch has held for a release. `convex` stays an opt-in. Not measured: more than one run per
 model, limits other than 30 s, the rest of MINLPLib.

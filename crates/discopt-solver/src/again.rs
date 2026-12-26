@@ -78,6 +78,7 @@ fn nothing(status: SolveStatus) -> Solution {
         local_improvements: 0,
         local_iterations: 0,
         root_bound: None,
+        infeasible_how: None,
         solutions: 0,
     }
 }

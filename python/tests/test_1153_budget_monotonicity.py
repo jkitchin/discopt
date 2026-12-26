@@ -150,6 +150,7 @@ class _AtThePump(BaseException):
 
 @pytest.mark.skipif(not _DATA.is_dir(), reason="MINLPLib corpus not vendored")
 @pytest.mark.parametrize("on", [True, False], ids=["default", "opt_out"])
+@pytest.mark.usefixtures("other_routes")
 def test_root_pump_is_capped_in_a_solve_that_already_holds_a_point(monkeypatch, on):
     """#2566 end to end: the heuristics-first point, which is kept off the tree, still
     counts as held, so the root pump gets the capped deadline.

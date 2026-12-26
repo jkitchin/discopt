@@ -103,6 +103,7 @@ def test_default_producer_admits(default_flags, factory):
 
 
 @pytest.mark.parametrize("factory", CASES, ids=[f.__name__.lstrip("_") for f in CASES])
+@pytest.mark.usefixtures("other_routes")
 def test_kernel_matches_python_tree(default_flags, factory):
     got = _solve(factory())
     assert got.algorithm_route.startswith("native-spatial"), got.algorithm_route
@@ -173,6 +174,7 @@ def test_default_admits_and_opt_out_declines(default_flags, factory, flag):
 
 
 @pytest.mark.parametrize(("factory", "flag"), FLAGGED, ids=FLAGGED_IDS)
+@pytest.mark.usefixtures("other_routes")
 def test_flagged_kernel_matches_python_tree(default_flags, factory, flag):
     # The fixtures' terms are the subject (a pinned base, a square row): the
     # presolve-apply route would substitute them away before the kernel sees them.

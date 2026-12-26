@@ -118,6 +118,7 @@ def test_b18_last_iterate_on_iteration_limit():
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_c17_presolve_infeasible_termination_and_route():
     from discopt.status import TERMINATION_PRESOLVE, TERMINATION_REASONS
 

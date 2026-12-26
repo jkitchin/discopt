@@ -76,6 +76,7 @@ def _declining_attempt(monkeypatch):
     return ck
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_declined_attempt_is_billed_to_wall_time(_declining_attempt):
     """The attempt's wall appears in ``wall_time`` -- the #1422 defect itself.
 
@@ -100,6 +101,7 @@ def test_declined_attempt_is_billed_to_wall_time(_declining_attempt):
     )
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_the_rust_python_partition_survives_the_charge(_declining_attempt):
     """``rust_time`` and ``python_time`` are documented as partitioning ``wall_time``.
 

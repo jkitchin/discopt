@@ -32,6 +32,8 @@ def route_of(result) -> str:
 @pytest.fixture(autouse=True)
 def _on(monkeypatch):
     monkeypatch.setenv("DISCOPT_CONVEX_CRATE", "1")
+    monkeypatch.setenv("DISCOPT_LINEAR_CRATE", "0")
+    monkeypatch.setenv("DISCOPT_SPATIAL_CRATE", "0")
 
 
 @pytest.fixture

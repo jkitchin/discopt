@@ -57,6 +57,7 @@ def _no_binary_point(m):
     "build, how", [(_parity, "presolve"), (_no_binary_point, "tree_exhausted")]
 )
 @pytest.mark.parametrize("backend", [None, "native"])
+@pytest.mark.usefixtures("other_routes")
 def test_infeasible_milp_names_its_proof_2900(build, how, backend):
     m = dm.Model("inf")
     build(m)

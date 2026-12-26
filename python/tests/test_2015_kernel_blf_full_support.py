@@ -50,6 +50,7 @@ def test_the_constraint_rows_stay_fixed_rows(monkeypatch):
     assert np.allclose(rhs, [-2.0, 2.0])
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_the_kernel_certifies_it(monkeypatch):
     monkeypatch.delenv("DISCOPT_KERNEL_BLF_FULL_SUPPORT", raising=False)
     # FBBT proves x >= 0.5, so this model is a geometric program and the #2589 GP

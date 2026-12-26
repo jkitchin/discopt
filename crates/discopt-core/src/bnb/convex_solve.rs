@@ -660,6 +660,7 @@ impl<'a> Master<'_, 'a> {
             local_iterations: st.search.as_ref().map_or(0, |s| s.solver.iterations()),
             solutions: st.points.count,
             root_bound: root.map(own),
+            infeasible_how: None,
         }
     }
 

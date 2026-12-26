@@ -17,6 +17,7 @@ from __future__ import annotations
 import os
 
 import discopt.solver as solver_mod
+import pytest
 from discopt.modeling.core import from_nl
 
 DATA = os.path.join(os.path.dirname(__file__), "data", "minlplib_nl")
@@ -37,6 +38,7 @@ def _kernel_results(monkeypatch, name, **solve_kwargs):
     return result, seen
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_budgeted_kernel_exit_is_not_certified(monkeypatch):
     result, seen = _kernel_results(monkeypatch, "nvs13", time_limit=30.0, max_nodes=5)
 
@@ -57,6 +59,7 @@ def test_budgeted_kernel_exit_is_not_certified(monkeypatch):
     assert result.bound_valid is True
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_kernel_optimal_exit_still_certifies(monkeypatch):
     """The withdrawal is confined to budgeted exits: a proof still certifies."""
     result, seen = _kernel_results(monkeypatch, "nvs13", time_limit=120.0)

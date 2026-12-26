@@ -53,6 +53,7 @@ def test_plunging_meets_a_point_best_bound_order_does_not():
     assert off["bound"] <= _OPT and on["bound"] <= _OPT
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_flag_default_on_and_opt_out(monkeypatch):
     seen: list[dict] = []
     real = _rust.solve_spatial_tree_py

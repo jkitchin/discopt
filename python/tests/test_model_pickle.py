@@ -131,6 +131,7 @@ def test_copy_copy_is_still_a_shallow_copy():
 # ── adversarial findings: copies that differed from, or failed on, the original ──
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_a_solved_model_with_a_relaxation_analysis_pickles():
     """The analysis cache is not named ``*_cache`` and holds local closures."""
     m = dm.Model("nlp")

@@ -49,6 +49,7 @@ def _assert_root_bound_is_the_bound(r):
 
 @pytest.mark.requires_pounce
 @pytest.mark.parametrize("sense", ["min", "max"])
+@pytest.mark.usefixtures("other_routes")
 def test_654_early_exit_reports_root_bound(monkeypatch, sense):
     """The #654 short-circuit: the kernel hand-off is replaced by a sleep that ends
     inside the root-fallback reserve and declines, so the solve reaches the

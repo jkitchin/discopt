@@ -108,6 +108,7 @@ def test_assignment_proof():
 
 
 @pytest.mark.requires_pounce
+@pytest.mark.usefixtures("other_routes")
 def test_native_spatial_certifies_true_minimum():
     r = _first().solve(threads=1, time_limit=120)
     assert r.algorithm_route.startswith("native-spatial"), r.algorithm_route
@@ -168,6 +169,7 @@ def test_rounding_margin_covers_large_decimal_row():
 
 
 @pytest.mark.requires_pounce
+@pytest.mark.usefixtures("other_routes")
 def test_decimal_row_optimum_native_spatial():
     """The optimum ``j = 3, b = 0`` sits on ``0.3 j >= 0.9``, exactly infeasible by
     representation error and accepted by the verifier."""

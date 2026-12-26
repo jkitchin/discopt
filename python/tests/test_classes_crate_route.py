@@ -17,7 +17,7 @@ import numpy as np
 import pytest
 import scipy.sparse as sp
 from discopt import _rust, operators
-from discopt.modeling.core import Model, from_nl, objective_sense_sign
+from discopt.modeling.core import Model, SolveResult, from_nl, objective_sense_sign
 from discopt.solver_tuning import SolverTuning
 from discopt.validation.feasibility import verify_point
 
@@ -181,7 +181,7 @@ def test_an_infeasible_model(crate, monkeypatch, which):
     on = _infeasible(which).solve(time_limit=30)
     assert crate == [(which, "infeasible")]
     assert on.status == "infeasible" and on.gap_certified and on.x is None
-    assert on.termination == "exhausted"
+    assert on.termination == "presolve"  # refuted before the search has a node
     monkeypatch.setenv(flag_of(which), "0")
     assert _infeasible(which).solve(time_limit=30).status == "infeasible"
 
@@ -247,6 +247,42 @@ def test_a_convex_model_keeps_its_routes(crate, monkeypatch):
     crate.clear()
     _nonconvex().solve(time_limit=30)
     assert [c for c, _ in crate] == ["convex", "spatial"]
+
+
+def test_the_root_bound_of_a_spatial_search_is_there(crate):
+    r = _nonconvex().solve(time_limit=30)
+    assert crate == [("spatial", "optimal")]
+    assert r.root_bound <= r.bound + 1e-9 and r.root_gap >= 0.0
+
+
+def test_an_infeasible_milp_names_its_proof(crate):
+    m = Model("inf")
+    n = m.integer("n", shape=(3,), lb=0, ub=9)
+    m.subject_to(2 * n[0] + 4 * n[1] - 6 * n[2] == 3)
+    m.minimize(n[0])
+    r = m.solve(time_limit=30)
+    assert r.status == "infeasible" and [c for c, _ in crate] == ["linear"]
+    (how,) = [k for k in r.solver_stats if k.startswith("milp/infeasible_provenance_")]
+    assert r.algorithm_route.endswith("; milp/infeasible_provenance=" + how[27:].replace("_", "-"))
+
+
+def test_an_expanded_square_is_convex_for_the_switch_too(crate):
+    """Convex but for the rounding of its coefficients, which the QP route allows for
+    (#1682): the search of the crate had no use for that and stayed open."""
+    from test_1682_convex_charge import _ls_model
+
+    m = _ls_model(-0.3, 0.2, maximize=False)[0]
+    assert m.solve(time_limit=30).gap_certified and crate == []
+
+
+def test_without_a_bound_the_other_routes_go_on():
+    def left(status="node_limit", **k):
+        r = SolveResult(status=status, solver_stats={"rust/class": "spatial"}, **k)
+        return S._crate_left_open(r)
+
+    assert left(x={"x": np.zeros(1)}, objective=0.0)
+    assert not left(x={"x": np.zeros(1)}, objective=0.0, bound=-1.0)
+    assert not left("time_limit", x={"x": np.zeros(1)}, objective=0.0)
 
 
 def test_perspectives_of_balls_keep_the_convex_kernel(crate):
