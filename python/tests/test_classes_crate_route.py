@@ -557,11 +557,12 @@ def test_an_open_linear_search_goes_on(crate, monkeypatch):
     assert r.objective == pytest.approx(-12.0, abs=1e-6)
 
 
-def test_a_bound_past_a_point_of_the_model_is_not_published(monkeypatch):
-    _faked(monkeypatch, status="optimal", x=[2.0, 3.0], objective=-3.0, bound=-3.0 + 1.0)
-    r = _nonconvex().solve(time_limit=30)
+@pytest.mark.parametrize("sign", [1.0, -1.0], ids=["min", "max"])
+def test_a_bound_past_a_point_of_the_model_is_not_published(monkeypatch, sign):
+    _faked(monkeypatch, status="optimal", x=[2.0, 3.0], objective=-3.0 * sign, bound=-2.0 * sign)
+    r = _nonconvex("min" if sign > 0 else "max").solve(time_limit=30)
     assert not of_the_crate(r)
-    assert r.gap_certified and r.objective == pytest.approx(-9.0, abs=1e-4)
+    assert r.gap_certified and r.objective == pytest.approx(-9.0 * sign, abs=1e-4)
 
 
 @needs_crate
