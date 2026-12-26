@@ -35,6 +35,7 @@ import functools as _functools
 import gc
 import itertools as _itertools
 import math
+import operator
 import os as _os
 import re
 import sys as _sys
@@ -980,7 +981,7 @@ class Expression:
         >>> X.sum(axis=1)            # one row sum per row of a 2-D family
         """
         self._reject_numpy_reduction_kwargs("sum", dtype, out, kwargs)
-        return SumExpression(self, axis=axis)
+        return _sum_along(self, axis)
 
     def prod(self, axis: Optional[int] = None, dtype=None, out=None, **kwargs) -> "Expression":
         """Product over **all** of this expression's elements, as a single node.
@@ -1019,28 +1020,12 @@ class Expression:
                 f"`expr.sum({'' if axis is None else f'axis={axis}'}) / n` with the "
                 f"count you intend, or take the mean of a shaped variable directly."
             )
-        if axis is None:
-            n = 1
-            for d in shape:
-                n *= int(d)
-        else:
-            nd = len(shape)
-            axes = axis if isinstance(axis, tuple) else (axis,)
-            n = 1
-            seen: set[int] = set()
-            for a in axes:
-                a = int(a)
-                if not -nd <= a < nd:
-                    raise np.exceptions.AxisError(
-                        f"axis {a} is out of bounds for an expression of shape {shape}"
-                    )
-                if a % nd in seen:
-                    raise ValueError(f"duplicate axis {a} in mean(axis={axis!r})")
-                seen.add(a % nd)
-                n *= int(shape[a % nd])
+        axis = _checked_axis(self, axis)
+        axes = range(len(shape)) if axis is None else axis if isinstance(axis, tuple) else (axis,)
+        n = math.prod(int(shape[a]) for a in axes)
         if n == 0:
             raise ValueError(f"mean() of an empty reduction (shape {shape}, axis={axis!r})")
-        return BinaryOp("/", SumExpression(self, axis=axis), _wrap(float(n)))
+        return BinaryOp("/", _sum_along(self, axis), _wrap(float(n)))
 
     # ── min / max over a shaped expression (issue #1238) ──
     #
@@ -2616,6 +2601,48 @@ def _known_shape(node: "Expression") -> Optional[tuple[int, ...]]:
     if isinstance(node, Constant):
         return tuple(node.value.shape)
     return None
+
+
+def _checked_axis(operand: "Expression", axis):
+    """``axis`` of a reduction of ``operand``, every axis counted from the front.
+
+    As numpy reads it: an int or a tuple of ints, ``-1`` the last axis, and an
+    ``AxisError`` for one the operand does not have. An operand whose shape is not
+    known keeps the axis as it was given.
+    """
+    if axis is None:
+        return None
+    axes = [operator.index(a) for a in (axis if isinstance(axis, tuple) else (axis,))]
+    from discopt._relax.scalarize import static_shape
+
+    shape = static_shape(operand)
+    if shape is not None:
+        nd = len(shape)
+        for a in axes:
+            if not -nd <= a < nd:
+                raise np.exceptions.AxisError(
+                    f"axis {a} is out of bounds for an expression of shape {shape}"
+                )
+        axes = [a % nd for a in axes]
+        if len(set(axes)) < len(axes):
+            raise ValueError(f"duplicate axis in {axis!r}")
+    return tuple(axes) if isinstance(axis, tuple) else axes[0]
+
+
+def _sum_along(operand: "Expression", axis) -> "Expression":
+    """The sum of ``operand`` over ``axis`` (:func:`_checked_axis`).
+
+    Several axes are one sum each, the last axis first, so that a
+    :class:`SumExpression` holds no tuple; over no axis (``()``) the sum is the operand.
+    """
+    axis = _checked_axis(operand, axis)
+    if not isinstance(axis, tuple):
+        return SumExpression(operand, axis=axis)
+    if any(a < 0 for a in axis):
+        raise ValueError(f"axis {axis!r} counts from the back of an operand of unknown shape")
+    for a in sorted(axis, reverse=True):
+        operand = SumExpression(operand, axis=a)
+    return operand
 
 
 def _broadcast_shapes(
@@ -4237,6 +4264,14 @@ def sum(
     >>> dm.sum(lambda i: cost[i] * x[i], over=range(n))  # indexed sum
     """
     x = _expand_indexed_container(x)  # dm.sum(indexed_var) -> sum of its elements
+    listed = over is not None and callable(x) or isinstance(x, list) or _is_term_iterable(x)
+    if listed and axis not in (None, 0):
+        # Adding the terms up is ``axis=0``; any other would be a different sum.
+        raise ValueError(
+            f"sum(axis={axis!r}) of separate terms is not supported: they are added up "
+            "elementwise, as axis=0 does. Use dm.stack(terms).sum(axis=...), or sum each "
+            "term along the axis."
+        )
     if over is not None and callable(x):
         # Indexed summation: dm.sum(lambda i: expr(i), over=index_set). Tuple
         # members of dimen>1 named sets are unpacked: ``lambda i, j: ...``.
@@ -4246,7 +4281,7 @@ def sum(
         # list/tuple/generator of terms: dm.sum(x[i] for i in S)
         terms = [_wrap(t) for t in x]
         return _sum_of_terms(terms)
-    return SumExpression(_wrap(x), axis=axis)
+    return _sum_along(_wrap(x), axis)
 
 
 #: Below this many terms a per-element sum is left exactly as written: the

@@ -123,7 +123,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::polynomial::try_polynomial;
 use crate::expr::{
-    BinOp, ConstraintRepr, ConstraintSense, ExprArena, ExprId, ExprNode, ModelRepr, UnOp,
+    BinOp, ConstraintRepr, ConstraintSense, ExprArena, ExprId, ExprNode, IndexSpec, ModelRepr, UnOp,
 };
 use crate::expr::{VarInfo, VarType};
 
@@ -1272,7 +1272,11 @@ pub(super) type LeafMaps = (
     HashSet<usize>,
 );
 
+///
+/// A block of one element that has a shape is among them if every use of it is `x[0]`: its
+/// replacement is a scalar.
 pub(super) fn scalar_leaf_maps(model: &ModelRepr) -> LeafMaps {
+    let whole = blocks_used_whole(model);
     let mut leaf_to_block: HashMap<ExprId, usize> = HashMap::new();
     let mut block_to_leaf: HashMap<usize, ExprId> = HashMap::new();
     let mut aliased: HashSet<usize> = HashSet::new();
@@ -1280,6 +1284,9 @@ pub(super) fn scalar_leaf_maps(model: &ModelRepr) -> LeafMaps {
         let id = ExprId(nid);
         if let ExprNode::Variable { index, size, .. } = model.arena.get(id) {
             if *size != 1 || *index >= model.variables.len() || model.variables[*index].size != 1 {
+                continue;
+            }
+            if whole.contains(index) {
                 continue;
             }
             leaf_to_block.insert(id, *index);
@@ -1292,6 +1299,43 @@ pub(super) fn scalar_leaf_maps(model: &ModelRepr) -> LeafMaps {
         }
     }
     (leaf_to_block, block_to_leaf, aliased)
+}
+
+/// Whether `index` picks the one element of an array of `rank` axes.
+fn is_element(index: &IndexSpec, rank: usize) -> bool {
+    match index {
+        IndexSpec::Scalar(_) => rank == 1,
+        IndexSpec::Tuple(v) => v.len() == rank,
+        IndexSpec::Multi(_) => false,
+    }
+}
+
+/// Blocks of one element with a shape that are used other than as `x[0]`.
+fn blocks_used_whole(model: &ModelRepr) -> HashSet<usize> {
+    let mut out = HashSet::new();
+    if !(model.variables.iter()).any(|v| v.size == 1 && !v.shape.is_empty()) {
+        return out;
+    }
+    let arena = &model.arena;
+    let mut note = |id: ExprId| {
+        if let ExprNode::Variable { index, shape, .. } = arena.get(id) {
+            if !shape.is_empty() {
+                out.insert(*index);
+            }
+        }
+    };
+    note(model.objective);
+    model.constraints.iter().for_each(|c| note(c.body));
+    for node in (0..arena.len()).map(|i| arena.get(ExprId(i))) {
+        match node {
+            ExprNode::Index { base, index } => match arena.get(*base) {
+                ExprNode::Variable { shape, .. } if is_element(index, shape.len()) => {}
+                _ => note(*base),
+            },
+            _ => children(node).into_iter().for_each(&mut note),
+        }
+    }
+    out
 }
 
 /// Scalar blocks with an occurrence inside a nonlinear subexpression of a row or
@@ -1467,8 +1511,15 @@ fn rewrite_model(
                 size: 1,
                 shape: shape.clone(),
             });
-            survivor_node.insert(b, id);
             map[leaf.0] = Some(id);
+            let element = match shape.len() {
+                0 => id,
+                rank => new.add(ExprNode::Index {
+                    base: id,
+                    index: IndexSpec::Tuple(vec![0; rank]),
+                }),
+            };
+            survivor_node.insert(b, element);
         }
     }
 
@@ -1811,10 +1862,18 @@ impl Rewriter<'_> {
                 }
                 ExprNode::Index { base, index } => {
                     let b = self.map[base.0].unwrap();
-                    self.new.add(ExprNode::Index {
-                        base: b,
-                        index: index.clone(),
-                    })
+                    match self.old.get(*base) {
+                        // A block of one element, read as `x[0]` everywhere.
+                        ExprNode::Variable { index, .. }
+                            if self.replacement.contains_key(index) =>
+                        {
+                            b
+                        }
+                        _ => self.new.add(ExprNode::Index {
+                            base: b,
+                            index: index.clone(),
+                        }),
+                    }
                 }
                 ExprNode::SumOver { terms } => {
                     let t: Vec<ExprId> = terms.iter().map(|x| self.map[x.0].unwrap()).collect();
@@ -1882,6 +1941,75 @@ mod tests {
             lb: vec![lb],
             ub: vec![ub],
         }
+    }
+
+    /// `x[0]` of a fixed `x` of one element became an index into a scalar.
+    #[test]
+    fn a_block_of_one_element_is_replaced_by_its_element() {
+        let mut arena = ExprArena::new();
+        let of_shape = |arena: &mut ExprArena, name: &str, index, shape: Vec<usize>| {
+            let name = name.into();
+            arena.add(ExprNode::Variable {
+                name,
+                index,
+                size: 1,
+                shape,
+            })
+        };
+        let x = of_shape(&mut arena, "x", 0, vec![1, 1]);
+        let y = of_shape(&mut arena, "y", 1, vec![1]);
+        let z = of_shape(&mut arena, "z", 2, vec![]);
+        let index = IndexSpec::Tuple(vec![0, 0]);
+        let x00 = arena.add(ExprNode::Index { base: x, index });
+        let func = crate::expr::MathFunc::Exp;
+        let exp = arena.add(ExprNode::FunctionCall {
+            func,
+            args: vec![x00],
+        });
+        // `y` is used whole and stays, `x` goes.
+        let sum = arena.add(ExprNode::Sum {
+            operand: y,
+            axis: Some(0),
+        });
+        let body = lin(&mut arena, &[(1.0, exp), (1.0, z)]);
+        let shaped = |name, lb, ub, shape: Vec<usize>| VarInfo {
+            shape,
+            ..vinfo(name, lb, ub, VarType::Continuous)
+        };
+        let mut variables = vec![
+            shaped("x", 0.5, 0.5, vec![1, 1]),
+            shaped("y", 0.25, 0.25, vec![1]),
+            shaped("z", -1.0, 4.0, vec![]),
+        ];
+        (variables.iter_mut().enumerate()).for_each(|(k, v)| v.offset = k);
+        let model = ModelRepr {
+            arena,
+            objective: z,
+            objective_sense: ObjectiveSense::Minimize,
+            constraints: [body, sum]
+                .map(|body| ConstraintRepr {
+                    body,
+                    sense: ConstraintSense::Le,
+                    rhs: 3.0,
+                    name: None,
+                })
+                .to_vec(),
+            variables,
+            n_vars: 3,
+        };
+        let opts = SubstOptions {
+            bound_fixed: true,
+            ..Default::default()
+        };
+        let (reduced, stats) = substitute_variables_with(&model, opts);
+        assert_eq!(stats.variables_eliminated, 1);
+        let names: Vec<_> = reduced.variables.iter().map(|v| v.name.as_str()).collect();
+        assert_eq!(names, ["y", "z"]);
+        crate::expand::shapes_of(&reduced.arena).unwrap();
+        let value = |m: &ModelRepr, x: &[f64]| m.arena.evaluate(m.constraints[0].body, x);
+        let after = value(&reduced, &[0.25, 2.0]);
+        assert_eq!(value(&model, &[0.5, 0.25, 2.0]), after);
+        assert_eq!(after, 0.5f64.exp() + 2.0);
     }
 
     /// Build `sum_i coeffs[i] * leaves[i]` as an arena expression.

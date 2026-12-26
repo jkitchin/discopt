@@ -603,3 +603,134 @@ def test_a_function_without_any_value_leaves_no_point(solver):
     m.minimize(x * x)
     r = m.solve(solver=solver, time_limit=30)
     assert (r.status, r.objective) == ("infeasible", None)
+
+
+ONE_BY_ONE = np.array([[1.0]])
+
+
+@rust_solver
+@both_routes
+@pytest.mark.parametrize(
+    "row, best",
+    [
+        # Each is one row per element of y, so y = (1, 1, 1).
+        (lambda y: dm.sum(ONE_BY_ONE * y, axis=0) <= 1, 3),
+        (lambda y: dm.sum(ONE_BY_ONE + y, axis=0) <= 2, 3),
+        (lambda y: dm.sum((ONE_BY_ONE * y) ** 2, axis=0) <= 1, 3),
+        (lambda y: (ONE_BY_ONE + y)[0] <= 2, 3),
+        # A product of a one-element vector: 2 * y[0] <= 2.
+        (lambda y: np.array([2.0]) @ y[:1] <= 2, 7),
+    ],
+    ids=["product", "sum", "square", "index", "matmul"],
+)
+def test_a_constant_of_one_element_keeps_its_axes(solver, row, best):
+    # It became a scalar, and the sum over axis 0 one over all of y: certified at 1,
+    # or infeasible.
+    m = dm.Model("axes")
+    y = m.integer("y", shape=(3,), lb=0, ub=3)
+    m.subject_to(row(y))
+    m.maximize(dm.sum(y))
+    r = m.solve(solver=solver, time_limit=30)
+    assert (r.status, r.objective) == ("optimal", pytest.approx(best, abs=1e-6))
+
+
+@rust_solver
+@both_routes
+@pytest.mark.parametrize("axis", [-1, -2, (0, -1), ()], ids=str)
+def test_a_sum_over_axes_counted_from_the_back(solver, axis):
+    m = dm.Model("back")
+    x = m.integer("x", shape=(2, 2), lb=-1, ub=2)
+    c = np.array([[1.0, 2.0], [3.0, 4.0]])
+    m.subject_to(x.sum(axis=axis) >= 2)
+    m.minimize(dm.sum(c * x))
+    # Over the rows, the columns, everything and nothing.
+    points = np.array(np.meshgrid(*[range(-1, 3)] * 4)).reshape(4, -1).T.reshape(-1, 2, 2)
+    best = min((c * p).sum() for p in points if np.all(p.sum(axis=axis) >= 2))
+    r = m.solve(solver=solver, time_limit=30)
+    assert (r.status, r.objective) == ("optimal", pytest.approx(best, abs=1e-6))
+
+
+def test_a_sum_over_an_axis_that_is_not_there_is_refused():
+    m = dm.Model("axis")
+    x = m.integer("x", shape=(2, 2), lb=-1, ub=2)
+    for axis in (2, -3, (0, 5)):
+        with pytest.raises(np.exceptions.AxisError):
+            dm.sum(x, axis=axis)
+    with pytest.raises(ValueError, match="duplicate"):
+        x.sum(axis=(0, -2))
+    with pytest.raises(TypeError):
+        x.sum(axis=1.0)
+    # Separate terms are added up, as over axis 0. Another axis was passed over.
+    with pytest.raises(ValueError, match="separate terms"):
+        dm.sum([x[0], x[1]], axis=1)
+
+
+@rust_solver
+@pytest.mark.parametrize("n", [1, 3])
+@pytest.mark.parametrize(
+    "of, value",
+    [
+        (lambda x: x.max() - x.min(), np.ptp),
+        (lambda x: dm.norm(x - 1, 1), lambda x: np.abs(x - 1).sum()),
+        (lambda x: dm.norm(x - 1, np.inf), lambda x: np.abs(x - 1).max()),
+        (lambda x: dm.norm(x - 1, 3), lambda x: np.linalg.norm(x - 1, 3)),
+        (lambda x: dm.prod(x), np.prod),
+        (lambda x: dm.sum(dm.maximum(x, x**2 - 1)), lambda x: np.maximum(x, x**2 - 1).sum()),
+        (
+            lambda x: x[::-1] @ np.arange(1.0, len(x) + 1),
+            lambda x: x[::-1] @ np.arange(1, len(x) + 1),
+        ),
+    ],
+    ids=["extremes", "norm1", "norminf", "norm3", "prod", "maximum", "reversed"],
+)
+def test_the_rust_solver_takes_functions_of_an_array(of, value, n):
+    # Refused, or for one element "unknown".
+    for sign in (1, -1):
+        m = dm.Model("array")
+        x = m.integer("x", shape=(n,), lb=-1, ub=2)
+        m.subject_to(dm.sum(x) >= 1)
+        (m.minimize if sign > 0 else m.maximize)(of(x))
+        points = [np.array(p) for p in itertools.product(range(-1, 3), repeat=n) if sum(p) >= 1]
+        best = sign * min(sign * value(p) for p in points)
+        r = m.solve(solver="rust", time_limit=30)
+        assert (r.status, r.objective) == ("optimal", pytest.approx(best, abs=1e-5))
+
+
+@pytest.mark.parametrize("shape", [(1, 1), (1,)])
+def test_the_presolve_replaces_a_variable_of_one_element(shape, monkeypatch):
+    # The substitution left an index into a number, and the solve ended in an IndexError.
+    monkeypatch.setenv("DISCOPT_SPATIAL_CRATE", "0")
+    m = dm.Model("fixed")
+    x = m.integer("x", shape=(2,), lb=-1, ub=2)
+    y = m.integer("y", shape=shape, lb=-1, ub=2)
+    m.subject_to(dm.atan(y[(-1,) * len(shape)]) == dm.atan(2))
+    m.minimize(x[-1])
+    r = m.solve(time_limit=30)
+    assert (r.status, r.objective) == ("optimal", pytest.approx(-1.0, abs=1e-6))
+    assert np.asarray(r.value(y)).item() == pytest.approx(2.0, abs=1e-6)
+
+
+# --- a value on the edge of a function's domain --------------------------------------
+
+
+@rust_solver
+@both_routes
+@pytest.mark.parametrize(
+    "of, lb, best",
+    [
+        (lambda x: dm.sqrt((x - 1) + 2), -1, 0.0),
+        (lambda x: dm.sqrt((x**2 - x) * 3) + x, 1, 1.0),
+        (lambda x: dm.sqrt(dm.stack([x, 2 * x]).sum() + 3) + x, -1, -1.0),
+        (lambda x: ((x - 1) + 2) ** 1.5, -1, 0.0),
+        (lambda x: dm.acos((x + 1) / 3 + (x + 1) / 6), 0, 0.0),
+        (lambda x: dm.xlogx((x - 1) + 2) + x, -1, -1.0),
+    ],
+    ids=["shift", "square", "sum", "power", "acos", "xlogx"],
+)
+def test_an_argument_on_the_edge_of_its_domain_is_certified(solver, of, lb, best):
+    # Rounded outward the argument reached past the edge. The error of the objective then
+    # counted as unbounded, and the certificate was withdrawn.
+    m = dm.Model("edge")
+    x = m.integer("x", lb=lb, ub=lb + 1)
+    m.minimize(of(x))
+    _certified(m.solve(solver=solver, time_limit=30), best)

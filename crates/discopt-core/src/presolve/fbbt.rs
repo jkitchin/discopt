@@ -988,12 +988,12 @@ fn sum_reduce_counts(arena: &ExprArena) -> Vec<Option<usize>> {
     let mut out = vec![None; n];
 
     // `shapes_of` is all-or-nothing: one node it cannot shape fails the whole
-    // arena. That happens on ordinary models -- the PyO3 converter collapses a
-    // 1x1 constant array to a scalar `Constant`, so `sum(C * x, axis=1)` reaches
-    // here with an operand of rank 1 and the axis out of range -- and letting it
-    // disable the rule for every reduction in the arena cost the `discopt.ml`
-    // full-space models their certificate (measured: a pinned 1-1-1 sigmoid net
-    // went from `optimal` to `feasible`, 55 nodes). So the shape table is an
+    // arena. That happened on ordinary models while the PyO3 converter collapsed a
+    // 1x1 constant array to a scalar `Constant` (`sum(C * x, axis=1)` had an operand
+    // of rank 1 and the axis out of range), and letting it disable the rule for every
+    // reduction in the arena cost the `discopt.ml` full-space models their
+    // certificate (measured: a pinned 1-1-1 sigmoid net went from `optimal` to
+    // `feasible`, 55 nodes). So the shape table is an
     // optimization, and `single_element_fold` below is the fallback that does
     // not need it.
     let shapes = crate::expand::shapes_of(arena).ok();

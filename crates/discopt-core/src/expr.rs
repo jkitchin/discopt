@@ -2407,7 +2407,7 @@ pub fn index_spec_collect_flat(spec: &IndexSpec, shape: &[usize]) -> Vec<usize> 
 /// Mirrors the semantics of `slice(start, stop, step).indices(length)` in
 /// CPython, including handling of `None`, negative indices, and reversed
 /// iteration when `step < 0`.
-fn resolve_slice(
+pub(crate) fn resolve_slice(
     start: Option<isize>,
     stop: Option<isize>,
     step: Option<isize>,
