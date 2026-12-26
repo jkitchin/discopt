@@ -18,6 +18,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+mod ear;
+pub use ear::NodeRelaxation;
 mod highs_branch;
 mod highs_env;
 mod highs_eval;
@@ -27,7 +29,7 @@ mod lurking;
 use crate::bnb::branching::VarBranchInfo;
 use crate::bnb::node::{NodeId, NodeLineage};
 use crate::bnb::pool::SelectionStrategy;
-use crate::bnb::tree_manager::{NodeResult, TreeManager};
+use crate::bnb::tree_manager::{ExportBatch, NodeResult, TreeManager};
 use crate::lp::basis::{Basis, AT_LOWER, AT_UPPER, BASIC};
 use crate::lp::cmir::separate_cmir_csc;
 use crate::lp::cover::separate_cover_csc;
@@ -365,6 +367,8 @@ pub struct MilpDebugState<'a> {
     pub batch_best_bound: Option<f64>,
     /// See [`Self::batch_best_bound`].
     pub batch_best_x: Option<&'a [f64]>,
+    /// The new point at [`MilpCheckpoint::IncumbentFound`], over the structural columns.
+    pub incumbent_x: Option<&'a [f64]>,
 }
 
 /// A hook adapter for a search whose certificate is withdrawn on return (#1296):
@@ -441,6 +445,10 @@ pub trait MilpDebugHook: Sync {
     /// Called at each fired checkpoint; return [`MilpDebugControl::Stop`] to
     /// end the search gracefully.
     fn checkpoint(&self, state: &MilpDebugState<'_>) -> MilpDebugControl;
+
+    /// Told the relaxation of each node of `state.batch_lineage` once it is solved, and once
+    /// more if cuts have it solved again.
+    fn relaxed(&self, _state: &MilpDebugState<'_>, _nodes: &[NodeRelaxation<'_>]) {}
 }
 
 /// What a [`MilpLazyHook`] says about an integer-feasible point.
@@ -9689,6 +9697,10 @@ fn solve_presolved(
     let pool_frame = incumbent_pool::PresolveFrame::open(k);
     let res2 = {
         let _g = ArmReducedAbort::enter(arm);
+        let _r = crate::debug::reduced(k, || {
+            let (map, p) = (p.kept_columns(ns), p.clone());
+            (map, std::rc::Rc::new(move |x: &[f64]| p.postsolve(x, ns)))
+        });
         search_with_restarts(csc2, m2, n2, &c2, &l2, &u2, &b2, obj_const + p.offset, &o2)
     };
     pool_frame.close(
@@ -12169,6 +12181,17 @@ fn solve_milp_node_search(
     // before it (pre-root heuristics, scaling, set-up) is this solve's too. See
     // `clock_from`, applied where `t_start` is taken.
     let t_entry = crate::clock::Instant::now();
+    // Only here: whether there is a hook decides what the callers do (presolve, symmetry),
+    // and one who only listens must not change that.
+    let tap = (!in_sub_mip()).then(crate::debug::Tap::open).flatten();
+    let ear = tap.as_ref().map(ear::Ear::new);
+    let both = ear.as_ref().and_then(|e| hook.map(|h| ear::Both(h, e)));
+    let ear_only = ear.as_ref().filter(|_| hook.is_none());
+    let hook = match (&both, &ear) {
+        (Some(b), _) => Some(b as &dyn MilpDebugHook),
+        (None, Some(e)) => Some(e as &dyn MilpDebugHook),
+        (None, None) => hook,
+    };
     // The HiGHS configuration's LP-level members (graduated default-ON for the MILP
     // engine, `highs_config`): set here, on the engine's own LP options, so LPs solved
     // outside the engine keep `SimplexOptions::default()`'s values.
@@ -14665,6 +14688,9 @@ fn solve_milp_node_search(
                     created: $created,
                     batch_best_bound: $best_bound,
                     batch_best_x: $best_x,
+                    incumbent_x: ($cp == MilpCheckpoint::IncumbentFound)
+                        .then(|| tm.incumbent().map(|(x, _)| &x[..ns.min(x.len())]))
+                        .flatten(),
                 };
                 matches!(h.checkpoint(&state), MilpDebugControl::Stop)
             } else {
@@ -14834,6 +14860,7 @@ fn solve_milp_node_search(
                 created: None,
                 batch_best_bound: None,
                 batch_best_x: None,
+                incumbent_x: None,
             };
             if matches!(h.checkpoint(&state), MilpDebugControl::Stop) {
                 // #2223: `export_batch` already popped these nodes and marked them
@@ -14925,6 +14952,7 @@ fn solve_milp_node_search(
             sb_active
         };
         let mut results = Vec::with_capacity(batch.node_ids.len());
+        let mut node_iters = Vec::with_capacity(batch.node_ids.len());
         let mut point_values: Vec<f64> = Vec::with_capacity(batch.node_ids.len());
         let mut pending_cuts: Vec<GomoryCut> = Vec::new();
 
@@ -15394,8 +15422,10 @@ fn solve_milp_node_search(
                 // `AfterSelect` have fired above; the search reports from the root's
                 // `AfterProcess` on, and fires `Terminated`.
                 let dbg = hook.map(|h| {
+                    ear::tell_relaxed(h, &tm, &batch, &[(r0, f64::NAN, outs[0].iters)], t_start);
                     highs_env::Debugger::new(
                         h,
+                        ear_only,
                         t_start,
                         dbg_iter,
                         batch.node_ids[0].0 as u64,
@@ -15443,6 +15473,9 @@ fn solve_milp_node_search(
                 );
                 (sub_mip_spent, sub_mip_fail_streak, rens_root_done) =
                     (sched.spent, sched.fail_streak, sched.rens_root_done);
+                if let (None, Some(ear)) = (&highs_outcome, &ear) {
+                    ear.starts_over(); // it gave up, and the search below starts at the root
+                }
                 if let Some(o) = &highs_outcome {
                     use crate::profile::{incr, incr_by, Ctr};
                     incr(Ctr::HighsMipSearchRuns);
@@ -15958,6 +15991,7 @@ fn solve_milp_node_search(
                 }
             }
             point_values.push(out.point_value);
+            node_iters.push(out.iters);
             results.push(out.result);
         }
         if lazy_failed || node_failed {
@@ -15975,6 +16009,11 @@ fn solve_milp_node_search(
         if hit_unbounded {
             unbounded = true;
             break 'search;
+        }
+        if let Some(h) = hook {
+            let of = results.iter().zip(&point_values).zip(&node_iters);
+            let of: Vec<_> = of.map(|((r, &v), &i)| (r, v, i)).collect();
+            ear::tell_relaxed(h, &tm, &batch, &of, t_start);
         }
         tm.import_results_with_point_values(&results, &point_values)
             .expect("one point value per node result");

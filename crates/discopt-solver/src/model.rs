@@ -1161,6 +1161,9 @@ pub struct Model {
     pub(crate) id: u64,
     pub(crate) vars: Vec<Option<VarData>>,
     pub(crate) constraints: Vec<Option<ConstrData>>,
+    /// Names by slot, where one was given.
+    pub(crate) names: HashMap<usize, String>,
+    pub(crate) row_names: HashMap<usize, String>,
     pub(crate) objective: Body,
     pub(crate) sense: ObjectiveSense,
     pub(crate) start: HashMap<usize, f64>,
@@ -1209,6 +1212,8 @@ impl Model {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             vars: Vec::new(),
             constraints: Vec::new(),
+            names: HashMap::new(),
+            row_names: HashMap::new(),
             objective: Body::default(),
             sense: ObjectiveSense::Minimize,
             start: HashMap::new(),
@@ -1911,6 +1916,32 @@ impl Model {
         }
         let kept = self.kept.get_mut().unwrap_or_else(PoisonError::into_inner);
         kept.iter_mut().for_each(|k| k.touch(part));
+    }
+
+    /// Give `v` a name for messages, the trace and the [debugger](crate::debug); without
+    /// one it is `x` and a number there.
+    pub fn set_var_name(&mut self, v: Var, name: impl Into<String>) -> Result<(), ModelError> {
+        let slot = self.var(v)?;
+        self.names.insert(slot, name.into());
+        self.forget_copy();
+        Ok(())
+    }
+
+    /// As [`set_var_name`](Self::set_var_name), for a constraint.
+    pub fn set_constraint_name(
+        &mut self,
+        c: Constr,
+        name: impl Into<String>,
+    ) -> Result<(), ModelError> {
+        let slot = self.row(c)?;
+        self.row_names.insert(slot, name.into());
+        self.forget_copy();
+        Ok(())
+    }
+
+    /// The next solve writes its working copy anew.
+    fn forget_copy(&mut self) {
+        *self.kept.get_mut().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
     pub(crate) fn var(&self, v: Var) -> Result<usize, ModelError> {

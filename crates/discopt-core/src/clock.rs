@@ -210,6 +210,11 @@ pub fn hold_bound() -> Telling {
     Telling(None, NO_BOUND.replace(true))
 }
 
+/// Whether [`hold_bound`] is in force.
+pub(crate) fn is_bound_held() -> bool {
+    NO_BOUND.get()
+}
+
 /// Tell the listener, if there is one, where the search stands.
 pub fn report(nodes: usize, open: usize, bound: f64, best: Option<f64>) {
     TELL.with_borrow_mut(|f| {

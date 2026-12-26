@@ -33,6 +33,7 @@ use crate::bnb::spatial_tree::{
     PrimalHook, RegionFn, SpatialTreeConfig, TreeProgress, TreeStatus, WatchFn,
 };
 use crate::clock::Instant;
+use crate::debug::{self, within};
 use crate::expr::{ConstraintSense, ExprId, ModelRepr, ObjectiveSense, VarType};
 use crate::lp::simplex::dual::{kernel_dse_exact_start, kernel_perturb_first_default};
 use crate::lp::simplex::SimplexOptions;
@@ -609,9 +610,11 @@ pub(super) struct Points<'a> {
 impl Points<'_> {
     /// Say that there is a point, if there is one.
     pub(super) fn note(&self) {
-        if let (Some(_), Some(first)) = (&self.best, &self.first) {
+        let Some(best) = &self.best else { return };
+        if let Some(first) = &self.first {
             first.note();
         }
+        debug::found(best.objective, &best.x);
     }
 
     /// The internal value of the best point.
@@ -1859,6 +1862,18 @@ pub fn solve_spatial_with(
     opts: &SolveOptions,
     local: Option<&mut dyn LocalSolver>,
 ) -> Result<Solution, BuildRefusal> {
+    let told = debug::search("spatial", model, true);
+    let answer = search_spatial(model, opts, local, &told);
+    told.answers(&answer);
+    answer
+}
+
+fn search_spatial(
+    model: &ModelRepr,
+    opts: &SolveOptions,
+    local: Option<&mut dyn LocalSolver>,
+    told: &debug::Scope,
+) -> Result<Solution, BuildRefusal> {
     let deadline = opts.time_limit.and_then(|t| Instant::now().checked_add(t));
     check_nesting(model)?;
     let refusal = |kind, detail| BuildRefusal { kind, detail };
@@ -1887,7 +1902,10 @@ pub fn solve_spatial_with(
             given = Some(p);
         }
     }
-    let Some((lo, hi)) = root_box(model, deadline) else {
+    let part = within("root box");
+    let whole = root_box(model, deadline);
+    drop(part);
+    let Some((lo, hi)) = whole else {
         // A point that passes inside its tolerances leaves "infeasible" unproved.
         return Ok(Solution {
             method: SolveMethod::Spatial,
@@ -1911,6 +1929,7 @@ pub fn solve_spatial_with(
     };
     let mut build = build_spatial_spec(model, &lo, &hi, deadline)?;
     let offset = build.offset;
+    told.values(sign, offset);
     attach_form_row_ranges(&mut build.spec);
     let lp = lp_options();
 
@@ -1943,9 +1962,11 @@ pub fn solve_spatial_with(
     }
     // The search before has looked where this would.
     if let Some(s) = search.as_mut().filter(|_| !goes_on) {
+        let _part = within("first points");
         let found = s.open(start.filter(|_| !accepted), &mut points.borrow_mut());
         incumbent = found.map_or(incumbent, |v| Some(incumbent.map_or(v, |h| h.min(v))));
     }
+    let part = within("root tightening");
     let limit = Instant::now() + tightening_time(deadline);
     let tight = (root_tighten_enabled())
         .then(|| tighten_root(&build.spec, incumbent, &lp, Some(limit)))
@@ -1959,13 +1980,16 @@ pub fn solve_spatial_with(
             }
         }
     }
+    drop(part);
     if opts.extra.root_cuts {
+        let _part = within("root cuts");
         let limit = Instant::now() + tightening_time(deadline);
         let made = root_cuts::add(model, &mut build.spec, &lp, Some(limit));
         if let Some(log) = &opts.log {
             log.line(&format!("{made} cuts of the relaxation"));
         }
     }
+    told.columns(model, |names| build.spec.lifted(names));
     let config = SpatialTreeConfig {
         deadline,
         max_nodes: opts.max_nodes,
@@ -2033,6 +2057,7 @@ pub fn solve_spatial_with(
             Region::Open => None,
         }
     };
+    let tree = debug::tree();
     let r = solve_spatial_tree_recorded(
         &build.spec,
         &config,
@@ -2044,6 +2069,7 @@ pub fn solve_spatial_with(
         record.as_mut(),
         Some(&mut region as &mut RegionFn),
     );
+    drop(tree);
     let (local_calls, local_improvements, local_iterations) = search.map_or((0, 0, 0), |s| {
         let s = s.into_inner();
         (s.calls, s.improvements, s.solver.iterations())

@@ -23,6 +23,8 @@ mod cases;
 mod certificate;
 mod columns;
 mod cones;
+#[cfg(test)]
+mod debug_tests;
 mod direct;
 mod disjunct;
 mod eliminate;
@@ -120,6 +122,7 @@ use discopt_core::bnb::spatial_solve::{
 use discopt_core::bnb::vertex_cuts::Product;
 use discopt_core::clock;
 use discopt_core::clock::Instant;
+use discopt_core::debug::within;
 use discopt_core::expr::{ConstraintSense, ExprNode, ModelRepr, VarInfo};
 use std::sync::Arc;
 use std::time::Duration;
@@ -149,6 +152,7 @@ pub fn solve(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRe
     let model = folded.as_ref().unwrap_or(model);
     let summed = exact_sums(model);
     if let Some((own, numbers)) = summed.inexact.then(|| with_columns(model)).flatten() {
+        let _part = within("rounded numbers as columns");
         let mut found = solve(&own, &with_numbers(&numbers, remaining(opts, started)))?;
         found.x.iter_mut().for_each(|x| x.truncate(model.n_vars));
         return Ok(found);
@@ -336,7 +340,11 @@ fn by_convex(
     local: &mut PounceLocal,
 ) -> Result<Option<Solution>, BuildRefusal> {
     let deadline = opts.time_limit.and_then(|t| Instant::now().checked_add(t));
-    match prove_convex_with(model, opts.extra, deadline)? {
+    let proof = {
+        let _part = within("convexity proof");
+        prove_convex_with(model, opts.extra, deadline)?
+    };
+    match proof {
         Some(proven) => in_order(proven, model, opts, deadline, deadline, local).map(Some),
         None => Ok(None),
     }
@@ -366,6 +374,7 @@ fn in_order(
             own.moved
         ));
     }
+    let _part = within("interchangeable blocks in one order");
     let to = Arc::clone(&own);
     let inner = SolveOptions {
         start: opts.start.clone().map(|x| own.image(x)),
@@ -400,7 +409,10 @@ fn in_pattern_bounds(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution,
     check_nesting(model)?;
     // Most of the time is for the search.
     let deadline = opts.time_limit.and_then(|t| started.checked_add(t / 10));
-    let found = match pattern_bounds::tighten(model, deadline) {
+    let part = within("bounds from whole rows");
+    let tightened = pattern_bounds::tighten(model, deadline);
+    drop(part);
+    let found = match tightened {
         Ok(Some(found)) => found,
         Ok(None) => return search_nonlinear(model, &remaining(opts, started)),
         Err(why) => {
@@ -575,6 +587,7 @@ fn some_point(model: &ModelRepr, opts: &SolveOptions) -> Option<CheckedPoint> {
         interrupt: opts.interrupt.clone(),
         ..SolveOptions::default()
     };
+    let _part = within("a point of the linear rows");
     let mut x = linear::solve_linear(&rows, &own)?.ok()?.x?;
     rewrite::carry(model, &carriers, &mut x);
     PointCheck::new(model).ok()?.check(&x).ok()
@@ -652,7 +665,9 @@ fn by_milp(
     let deadline = opts.time_limit.and_then(|t| started.checked_add(t));
     let mut inner = remaining(opts, started);
     inner.start = inner.start.map(|s| lowered.extend(s));
+    let part = within("as a MILP");
     let found = linear::solve_linear(lowered.model(), &inner)?.ok()?;
+    drop(part);
     let mut found = lowered.judge(found, opts, deadline);
     if found.x.is_none() && found.status != SolveStatus::Infeasible {
         // A MILP far larger than the model may find nothing where the point 0 will do.
@@ -771,7 +786,9 @@ fn raced(
             (a, b) => a.or(b),
         };
         own.start = (best.as_ref()).and_then(|b| b.x.clone()).or(own.start);
+        let _try = time.map(|_| within("a try"));
         let found = if linear {
+            let _part = within("as a MILP");
             own.start = own.start.map(|s| lowered.extend(s));
             let found = linear::solve_linear(lowered.model(), &own)?.ok()?;
             lowered.judge(found, &own, deadline)
@@ -852,7 +869,9 @@ fn fewer_columns(model: &ModelRepr, opts: &SolveOptions) -> Option<Solution> {
     let less = Arc::new(less);
     let own = with_points_of(&less, remaining(opts, started));
     let own = with_numbers(&vec![0.0; summed.added], own);
+    let part = within("without fixed and equal columns");
     let mut found = search_as_is(&less.model, &own, true).ok()?;
+    drop(part);
     if let Some(x) = found.x.take() {
         // A multiple of a variable may miss its own bounds by more than that one does.
         let point = PointCheck::new(model).ok()?.check(&less.whole(&x)).ok()?;
@@ -970,7 +989,10 @@ fn search_as_is(
             }
         }
         if let Some(other) = Rewritten::with_cones(model, deadline) {
-            if let Some(found) = as_convex(model, &other, &mut local, opts, started) {
+            let part = within("with cones");
+            let found = as_convex(model, &other, &mut local, opts, started);
+            drop(part);
+            if let Some(found) = found {
                 let first = other.judge(found, opts, deadline);
                 if first.status != SolveStatus::Unresolved {
                     return Ok(first);
@@ -987,7 +1009,10 @@ fn search_as_is(
             return spatial(model, &remaining(opts, started), &mut local);
         };
         // A number of the rewritten model may be too large for the search.
-        if let Ok(found) = search_as_is(other.model(), &remaining(opts, started), false) {
+        let part = within("rewritten");
+        let found = search_as_is(other.model(), &remaining(opts, started), false);
+        drop(part);
+        if let Ok(found) = found {
             return Ok(other.judge(found, opts, deadline));
         }
         let rest = remaining(opts, started);
@@ -1022,6 +1047,7 @@ fn spatial(
         true => half.mirror(x),
         false => x,
     });
+    let _part = within("half of the box, the rest is its mirror image");
     solve_spatial_with(&half.model, &own, Some(local))
 }
 
@@ -1044,7 +1070,9 @@ fn as_convex(
     }
     let mut rest = remaining(opts, started);
     rest.time_limit = Some((rest.time_limit).map_or(FIRST_MAX, |t| FIRST_MAX.min(t / 4)));
+    let part = within("a first point");
     let first = first_point(model, &rest, local).ok();
+    drop(part);
     let mut rest = remaining(opts, started);
     rest.start = first.and_then(|s| s.x).or(rest.start);
     let mut local = (PounceLocal::new(form).ok()?)

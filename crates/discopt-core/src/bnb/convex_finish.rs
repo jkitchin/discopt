@@ -220,8 +220,9 @@ impl Master<'_, '_> {
             };
             let time = left().map(|t| t.saturating_sub(reserve).as_secs_f64());
             let telling = self.listen(opts, nodes + out.nodes, out.bound, value);
+            let tree = crate::debug::tree();
             let found = self.plain(opts, value, time, most, first_point, &terms);
-            drop(telling);
+            drop((telling, tree));
             out.nodes += found.nodes;
             if found.status == MilpStatus::Infeasible && seeking {
                 out.infeasible = true;

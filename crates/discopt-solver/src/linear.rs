@@ -21,6 +21,7 @@ use discopt_core::bnb::spatial_solve::{
 };
 use discopt_core::clock;
 use discopt_core::clock::Instant;
+use discopt_core::debug;
 use discopt_core::expr::{ConstraintSense, ModelRepr, ObjectiveSense, VarType};
 use discopt_core::lp::basis::{AT_LOWER, AT_UPPER, BASIC};
 use discopt_core::lp::simplex::dual::solve_lp_warm_csc;
@@ -96,11 +97,12 @@ fn solve_hooked(
         kind: RefusalKind::Function,
         detail,
     });
-    Some(
-        check.and_then(|check| {
-            milp.solve(model, check.switched(opts.switched), opts, deadline, hooks)
-        }),
-    )
+    let told = debug::search("linear", model, false);
+    told.values(milp.sign, 0.0);
+    let answer = check
+        .and_then(|check| milp.solve(model, check.switched(opts.switched), opts, deadline, hooks));
+    told.answers(&answer);
+    Some(answer)
 }
 
 /// The answer of [`solve_lp`]: an optimal vertex, or a proof that there is none.
@@ -585,6 +587,7 @@ impl Milp {
             let listens = opts.log.is_some() || opts.first_point.is_some();
             let listener = listens.then(|| Box::new(told.clone()) as _);
             let listening = clock::tell(listener);
+            let tree = debug::tree();
             let run = Run {
                 seed,
                 hooks,
@@ -604,7 +607,7 @@ impl Milp {
                     r
                 }
             };
-            drop(listening);
+            drop((listening, tree));
             // The engine may finish before its tree.
             told(r.nodes, 0, r.bound, r.obj.is_finite().then_some(r.obj));
             answer.nodes = r.nodes;
