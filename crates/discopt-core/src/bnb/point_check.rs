@@ -25,7 +25,10 @@
 //! the solution of `0.2 x == ...` misses its own row, and so does `x = 600000` in
 //! `0.4 x <= 240000, x >= 600000`. A row may in addition miss by what its data cannot resolve:
 //! a few roundings of each decimal number and function value in it. A whole number or a short
-//! fraction is what it says, whatever its size, and adds nothing.
+//! fraction is what it says, whatever its size, and adds nothing. The value of a column is data
+//! only where the column is fixed or at a bound that someone wrote ([`is_written`]):
+//! `3 x >= 1e6` has no point with `x <= 1e6 / 3` as rounded. Past `1e12`, where numbers are
+//! further apart than the distance above, a column may be off by half of what they are.
 //!
 //! The violation itself is that of the exact row, to 106 bits. `2^53 x + z - 2^53 y <= 0` holds
 //! in floating point at `x = y = z = 1`, where it is violated by 1.
@@ -211,6 +214,15 @@ pub fn is_decimal(v: f64) -> bool {
     /// Zeros at the end of a fraction that no rounding leaves.
     const SHORT: u32 = 20;
     v.is_finite() && v.fract() != 0.0 && v.to_bits().trailing_zeros() < SHORT
+}
+
+/// Whether someone wrote `v`: a decimal of at most twelve digits. Of the numbers that come out of
+/// a computation, as `1e6 / 3`, about one in ten thousand looks like one.
+fn is_written(v: f64) -> bool {
+    const DIGITS: usize = 12;
+    let digits = format!("{v:e}");
+    let digits = digits.split('e').next().unwrap_or("");
+    is_decimal(v) && digits.bytes().filter(u8::is_ascii_digit).count() <= DIGITS
 }
 
 /// `p` as an exponent that [`power`] multiplies out.
@@ -538,7 +550,7 @@ impl<'m> PointCheck<'m> {
     fn allowance(&mut self, r: usize, x: &[f64], rhs: f64, dir: f64) -> f64 {
         let anchor = ABS_TOL * rhs.abs().max(1.0);
         let cols = self.gradient(r);
-        let (mut scale, mut plain, mut room_sum) = (0.0f64, 0.0f64, 0.0f64);
+        let (mut scale, mut plain, mut room_sum, mut spacing) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
         for j in cols {
             let g = self.grad[j];
             if !g.is_finite() {
@@ -553,6 +565,11 @@ impl<'m> PointCheck<'m> {
                     self.ub[j] - x[j]
                 };
                 room_sum += g.abs() * (room.max(0.0) / DISTANCE_TOL).min(1.0);
+                // `x = 1.5e16 - 1` has no number of its own: the next ones are 2 apart.
+                let half = (x[j].abs().next_up() - x[j].abs()) / 2.0;
+                if half > DISTANCE_TOL {
+                    spacing += g.abs() * room.clamp(0.0, half);
+                }
             }
         }
         let floor = if plain > 0.0 {
@@ -563,7 +580,7 @@ impl<'m> PointCheck<'m> {
         let miss = anchor
             .max(ABS_TOL * scale)
             .min(DISTANCE_TOL * room_sum.min(plain) + floor);
-        miss + self.unresolved(r, rhs)
+        miss + spacing + self.unresolved(r, rhs)
     }
 
     /// What the data of root `r` leaves open of its residual: roundings of its decimal numbers
@@ -572,23 +589,22 @@ impl<'m> PointCheck<'m> {
     /// A number is off by the same wherever it stands: `C x - C y` is 0 at `x = y` for the `C`
     /// that `100000000000000.1` is short for, as it is for the nearest one to it.
     fn unresolved(&self, r: usize, rhs: f64) -> f64 {
-        // By the size of the number, or by the column: a value of one is no other one's.
-        let mut slopes: Vec<((bool, u64), f64)> = Vec::new();
+        // By the size of the number.
+        let mut slopes: Vec<(u64, f64)> = Vec::new();
         let mut functions = 0.0;
-        let mut decimal = |column: Option<usize>, v: f64, slope: f64| {
+        let mut decimal = |v: f64, slope: f64| {
             if is_decimal(v) {
-                let data = column.is_none_or(|j| self.lb[j] == self.ub[j]);
-                let by = column
-                    .filter(|_| !data)
-                    .map_or(v.abs().to_bits(), |j| j as u64);
-                slopes.push(((data, by), slope * v));
+                slopes.push((v.abs().to_bits(), slope * v));
             }
         };
-        decimal(None, rhs, -1.0);
+        decimal(rhs, -1.0);
         for &k in &self.order[r] {
             let (v, slope) = (self.val[k], self.adj[k]);
-            if self.column[k].is_some() {
-                decimal(self.column[k], v, slope);
+            if let Some(j) = self.column[k] {
+                let at_bound = v == self.lb[j] || v == self.ub[j];
+                if self.lb[j] == self.ub[j] || (at_bound && is_written(v)) {
+                    decimal(v, slope);
+                }
                 continue;
             }
             let known = |t: &ExprId| self.val[t.0].fract() == 0.0;
@@ -596,7 +612,7 @@ impl<'m> PointCheck<'m> {
                 ExprNode::Constant(_)
                 | ExprNode::ConstantArray(..)
                 | ExprNode::Parameter { .. } => {
-                    decimal(None, v, slope);
+                    decimal(v, slope);
                     false
                 }
                 ExprNode::BinaryOp {
@@ -646,9 +662,10 @@ impl<'m> PointCheck<'m> {
                 None => self.exact_node(k, v),
             };
             (self.high[k], self.low[k]) = match two_sum(hi, lo) {
-                (hi, lo) if hi.is_finite() && lo.is_finite() => (hi, lo),
-                _ if hi.is_nan() => (f64::NAN, 0.0),
-                _ => (v, 0.0), // past the largest number
+                (high, low) if high.is_finite() && low.is_finite() => (high, low),
+                _ if hi == v => (v, 0.0), // infinite as computed
+                // Past the largest number, where the computed value is not.
+                _ => (f64::NAN, 0.0),
             };
         }
         (self.high[root] - self.val[root]) + self.low[root]
@@ -1163,6 +1180,95 @@ mod tests {
         assert!(ok(&row(600000.0, 240000.0), 600000.0));
         assert!(!ok(&row(600000.0, 239999.9999999), 600000.0));
         assert!(!ok(&row(600001.0, 240000.0), 600001.0));
+    }
+
+    /// `3 x >= 1e6` has only whole numbers in it, and `1e6 / 3` as rounded misses it by 5.8e-11:
+    /// the value of a column that could have another is no data. That of a fixed one is, and so is
+    /// a bound that someone wrote.
+    #[test]
+    fn a_column_at_a_bound_that_was_computed_may_not_miss_its_row() {
+        assert!([0.1, -336933.306, 749522.461, 1.5e-7].map(is_written) == [true; 4]);
+        assert!([0.1 + 0.2, 1e6 / 3.0, 2.0 / 7.0, 0.375, 3e8].map(is_written) == [false; 5]);
+        const THIRD: f64 = 1e6 / 3.0;
+        let row = |lb: f64, square: bool| {
+            let bounds = [(lb, THIRD), (0.0, 1.0)];
+            let sense = ConstraintSense::Ge;
+            model(VarType::Integer, bounds, sense, 1e6, |a, x, y| {
+                let three = a.add(ExprNode::Constant(3.0));
+                let term = bin(a, BinOp::Mul, three, x);
+                let y = if square { bin(a, BinOp::Mul, y, y) } else { y };
+                bin(a, BinOp::Add, term, y)
+            })
+        };
+        let ok = |m: &ModelRepr, x| PointCheck::new(m).unwrap().check(&[x, 0.0]).is_ok();
+        for square in [false, true] {
+            assert!(!ok(&row(0.0, square), THIRD));
+            assert!(ok(&row(THIRD, square), THIRD));
+        }
+        // `x + y >= 1e6` at the end of both columns, short by 5.8e-11 each time.
+        let sum = |x: f64, y: f64| {
+            let bounds = [(0.0, x), (0.0, y)];
+            let sense = ConstraintSense::Ge;
+            let m = model(VarType::Continuous, bounds, sense, 1e6, |a, x, y| {
+                bin(a, BinOp::Add, x, y)
+            });
+            let mut c = PointCheck::new(&m).unwrap();
+            [c.check(&[x, y]).is_ok(), c.check(&[x, y - 1e-6]).is_ok()]
+        };
+        assert_eq!(sum(100004.886, 899995.114), [true, false]);
+        assert_eq!(sum(THIRD, 2e6 / 3.0), [false, false]);
+    }
+
+    /// `y = 1.5e16 - 1` has no number of its own: the next ones are 2 apart.
+    #[test]
+    fn a_column_may_be_off_by_half_the_distance_of_the_numbers_round_it() {
+        const TOP: f64 = 1.5e16;
+        let ok = |lb: f64, rhs: f64| {
+            let bounds = [(0.0, TOP), (lb, TOP)];
+            let sense = ConstraintSense::Le;
+            let m = model(VarType::Continuous, bounds, sense, rhs, |a, x, y| {
+                bin(a, BinOp::Sub, y, x)
+            });
+            PointCheck::new(&m).unwrap().check(&[TOP, TOP]).is_ok()
+        };
+        assert!(ok(0.0, -1.0));
+        assert!(!ok(0.0, -3.0));
+        assert!(!ok(TOP, -1.0)); // `y` at its lower bound, `x` at its upper one
+    }
+
+    /// `1e-300 exp((2^61 y + 760) - 2^61 y)` at `y = 1`: the argument is 512 in floating point,
+    /// and `exp(760)` is past the largest number.
+    #[test]
+    fn an_exact_value_past_the_largest_number_is_refused() {
+        let row = |add: f64| {
+            let bounds = [(0.0, 1.0), (0.0, 1.0)];
+            let sense = ConstraintSense::Le;
+            model(VarType::Integer, bounds, sense, 1.0, |a, _, y| {
+                let [large, add, small] =
+                    [61f64.exp2(), add, 1e-300].map(|v| a.add(ExprNode::Constant(v)));
+                let term = bin(a, BinOp::Mul, large, y);
+                let sum = bin(a, BinOp::Add, term, add);
+                let arg = bin(a, BinOp::Sub, sum, term);
+                let exp = call(a, MathFunc::Exp, arg);
+                bin(a, BinOp::Mul, small, exp)
+            })
+        };
+        let ok = |m: &ModelRepr| PointCheck::new(m).unwrap().check(&[0.0, 1.0]).is_ok();
+        assert!(!ok(&row(760.0)));
+        assert!(ok(&row(600.0)));
+        // Infinite as computed too: 1 / exp(1000) is 0, and exp(1000) has no value to judge.
+        let inverse = model(
+            VarType::Integer,
+            [(0.0, 1.0), (0.0, 1.0)],
+            ConstraintSense::Le,
+            1.0,
+            |a, _, _| {
+                let [one, large] = [1.0, 1000.0].map(|v| a.add(ExprNode::Constant(v)));
+                let exp = call(a, MathFunc::Exp, large);
+                bin(a, BinOp::Div, one, exp)
+            },
+        );
+        assert!(ok(&inverse));
     }
 
     /// The value and its correction against the same tree in rational numbers.

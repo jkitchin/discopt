@@ -47,3 +47,16 @@ def test_pooling_bental5tp_solves_to_its_optimum():
         r = from_nl(os.path.join(DATA, "minlplib", "pooling_bental5tp.nl")).solve(time_limit=60)
     assert r.status == "optimal" and r.gap_certified
     assert r.objective == pytest.approx(-3500.0, abs=1e-4)
+
+
+@pytest.mark.slow
+@pytest.mark.correctness
+@pytest.mark.requires_rust_solver
+def test_pooling_bental5tp_solves_on_the_default_route():
+    from discopt.modeling.core import from_nl
+
+    r = from_nl(os.path.join(DATA, "minlplib", "pooling_bental5tp.nl")).solve(time_limit=60)
+    assert r.algorithm_route.endswith("rust-spatial: discopt-solver"), r.algorithm_route
+    assert r.status == "optimal" and r.gap_certified
+    assert r.bound <= -3500.0 + 1e-6
+    assert r.objective == pytest.approx(-3500.0, rel=1e-4)

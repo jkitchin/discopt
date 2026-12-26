@@ -333,7 +333,7 @@ fn by_convex(
     opts: &SolveOptions,
     local: &mut PounceLocal,
 ) -> Result<Option<Solution>, BuildRefusal> {
-    let deadline = opts.time_limit.map(|t| Instant::now() + t);
+    let deadline = opts.time_limit.and_then(|t| Instant::now().checked_add(t));
     match prove_convex_with(model, opts.extra, deadline)? {
         Some(proven) => in_order(proven, model, opts, deadline, deadline, local).map(Some),
         None => Ok(None),
@@ -558,7 +558,7 @@ fn by_milp(
     opts: &SolveOptions,
     started: Instant,
 ) -> Option<Solution> {
-    let deadline = opts.time_limit.map(|t| started + t);
+    let deadline = opts.time_limit.and_then(|t| started.checked_add(t));
     let mut inner = remaining(opts, started);
     inner.start = inner.start.map(|s| lowered.extend(s));
     let found = linear::solve_linear(lowered.model(), &inner)?.ok()?;

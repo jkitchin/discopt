@@ -9,6 +9,7 @@ from __future__ import annotations
 import itertools
 import math
 import warnings
+from fractions import Fraction
 
 import discopt.modeling as dm
 import numpy as np
@@ -1353,6 +1354,63 @@ def test_a_linear_model_is_solved_as_one_where_a_bound_misses_a_row_by_a_roundin
     result = m.solve(solver="rust", time_limit=10)
     _certified(result, -600000.0)
     assert result.solver_stats["rust/method"] != "spatial", result.solver_stats
+
+
+@rust_solver
+@pytest.mark.parametrize("recentre", ["0", "1"])
+@pytest.mark.parametrize("kind", ["linear", "nonlinear", "integer"])
+def test_a_bound_that_was_computed_may_not_miss_a_row(monkeypatch, kind, recentre):
+    # 3 * fl(1e6 / 3) is 5.8e-11 short of 1e6, so no point of the box is feasible. The value
+    # of x counted as a decimal someone wrote, and its rounding made up for the miss.
+    monkeypatch.setenv("DISCOPT_RECENTRE", recentre)
+    third = 1e6 / 3
+    assert 3 * Fraction(third) < 10**6
+    m = dm.Model("computed")
+    x = m.continuous("x", lb=0, ub=third)
+    if kind == "linear":
+        m.subject_to(3 * x >= 1e6)
+        m.minimize(x)
+    elif kind == "nonlinear":
+        y = m.continuous("y", lb=0, ub=0.0)
+        m.subject_to(3 * x + y**2 >= 1e6)
+        m.minimize(x + dm.exp(y**2))
+    else:
+        z = m.integer("z", lb=0, ub=3)
+        m.subject_to(3 * x - z**2 >= 1e6)
+        m.minimize(x + dm.exp(z))
+    result = m.solve(solver="rust", time_limit=10)
+    assert result.status in ("unknown", "infeasible"), result.status
+    assert result.objective is None
+
+
+def test_the_verifier_allows_a_miss_at_a_bound_only_where_someone_wrote_it():
+    from discopt.validation.feasibility import verify_point
+
+    def verdict(factor, ub, rhs, lb=0.0):
+        m = dm.Model("bound")
+        x, y = m.continuous("x", lb=lb, ub=ub), m.continuous("y", lb=0, ub=1)
+        m.subject_to(factor * x + y**2 >= rhs)
+        m.minimize(x)
+        assert factor * ub < rhs
+        return verify_point(m, np.array([ub, 0.0])).ok
+
+    computed = 1e6 / 29
+    assert not verdict(29, computed, 1e6)
+    assert verdict(29, computed, 1e6, lb=computed)  # fixed: the value is data
+    assert verdict(125, 1024.024, 128003.0)
+
+
+@pytest.mark.parametrize("lb, rhs, ok", [(0, -1, True), (0, -3, False), (1.5e16, -1, False)])
+def test_the_verifier_allows_a_free_column_half_the_distance_of_two_floats(lb, rhs, ok):
+    # y = 1.5e16 - 1 is no float: the next ones are 2 apart.
+    from discopt.validation.feasibility import verify_point
+
+    top = 1.5e16
+    m = dm.Model("spacing")
+    x, y = m.continuous("x", lb=0, ub=top), m.continuous("y", lb=lb, ub=top)
+    m.subject_to(y - x <= rhs)
+    m.maximize(x + y)
+    assert verify_point(m, np.array([top, top])).ok is ok
 
 
 @rust_solver

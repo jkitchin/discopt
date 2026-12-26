@@ -1059,3 +1059,27 @@ fn a_pole_is_no_point() {
     m.set_objective(Minimize, x).unwrap();
     near(&optimal(&m, 1.0), x, 1.0);
 }
+
+/// `1e6 / 3` as rounded is short of `3 x >= 1e6` by 5.8e-11, so the model has no point. The value
+/// of `x` counted as a decimal that is off by a rounding, and the solve ended `Optimal`.
+#[test]
+fn a_bound_that_a_row_just_misses_is_not_optimal() {
+    for convex in [false, true] {
+        let mut m = Model::new();
+        let x = m.add_var(Continuous, 0.0, 1e6 / 3.0).unwrap();
+        let y = m.add_var(Continuous, 0.0, 0.0).unwrap();
+        let (mut row, mut cost) = (3.0 * x, 1.0 * x);
+        if convex {
+            row = row + y.pow(2.0);
+            cost = cost + y.pow(2.0).exp();
+        }
+        m.add_constraint(1e6, row, INF).unwrap();
+        m.set_objective(Minimize, cost).unwrap();
+        m.set_option("max_nodes", 100.0).unwrap();
+        let s = m.solve().unwrap();
+        assert!(
+            s.status != SolveStatus::Optimal && s.objective.is_none(),
+            "{s:?}"
+        );
+    }
+}
