@@ -1,6 +1,6 @@
 """The Shor relaxation as the source of the Lagrangian certificate's multipliers.
 
-``DISCOPT_LAGRANGIAN_CONVEX`` (default off), on models that are quadratic throughout. The
+``DISCOPT_SHOR_CERTIFICATE`` (default on), on models that are quadratic throughout. The
 relaxation is solved in floating point and nothing it returns is trusted, so what must hold:
 
 * the bound is valid whatever the relaxation returns, and a bad one is refused;
@@ -25,7 +25,8 @@ from discopt import solver as _solver
 from discopt._relax.convexity import lagrangian as lag
 from discopt._relax.convexity import shor
 
-FLAG = "DISCOPT_LAGRANGIAN_CONVEX"
+FLAG = "DISCOPT_SHOR_CERTIFICATE"
+LOCAL_FLAG = "DISCOPT_LAGRANGIAN_CONVEX"
 
 
 def _parts(model):
@@ -280,6 +281,7 @@ def test_a_gap_is_left_to_the_search(monkeypatch):
 
     monkeypatch.setattr(lc, "solve_by_lagrangian", spy)
     monkeypatch.setenv(FLAG, "1")
+    monkeypatch.setenv(LOCAL_FLAG, "1")
     result = model.solve(time_limit=60)
     assert result.status == "optimal" and result.objective == pytest.approx(-1.0, abs=1e-4)
     assert all(judged)
@@ -309,6 +311,24 @@ def test_models_outside_its_class_never_reach_the_relaxation(build, monkeypatch)
 
     monkeypatch.setattr(shor, "shor_solution", reached)
     assert _step(build()) is None
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("kind", ["linear", "convex", "concave-max"])
+def test_a_convex_model_is_turned_away_before_anything_is_compiled(kind, monkeypatch):
+    """The step is on by default, so a model it cannot help must not pay for it."""
+    m = dm.Model(kind)
+    if kind == "linear":
+        z = m.continuous("z", lb=-1.0, ub=1.0, shape=(3,))
+        m.minimize(z[0] + z[1])
+        m.subject_to(z[0] - z[2] == 0.5)
+    elif kind == "convex":
+        _convex(m)
+    else:
+        x = m.continuous("x", lb=-1.0, ub=1.0)
+        m.maximize(x - x**2)
+    monkeypatch.setattr(_solver, "_make_evaluator", lambda *a: pytest.fail("compiled"))
+    assert _step(m) is None
 
 
 def _convex(m):
@@ -352,9 +372,16 @@ def test_no_wall_clock_slice_under_deterministic(monkeypatch):
     assert left[0] <= 100 * lc.LAGRANGIAN_SLICE and left[1] > 80.0
 
 
-@pytest.mark.parametrize("flag", ["0", "1"])
-def test_a_solve_uses_the_step_only_under_the_flag(flag, monkeypatch):
-    monkeypatch.setenv(FLAG, flag)
+@pytest.mark.smoke
+@pytest.mark.parametrize("flag", [None, "0", "1"])
+def test_a_solve_uses_the_step_unless_opted_out(flag, monkeypatch):
+    if flag is None:
+        monkeypatch.delenv(FLAG, raising=False)
+    else:
+        monkeypatch.setenv(FLAG, flag)
+    # The step at a local solution has its own flag and stays off.
+    monkeypatch.delenv(LOCAL_FLAG, raising=False)
+    monkeypatch.setattr(lc, "solve_by_lagrangian", lambda *a, **k: pytest.fail("flag is off"))
     calls = []
     step = lc.solve_by_relaxation
     monkeypatch.setattr(lc, "solve_by_relaxation", lambda *a, **k: calls.append(1) or step(*a, **k))
@@ -363,9 +390,84 @@ def test_a_solve_uses_the_step_only_under_the_flag(flag, monkeypatch):
     assert result.bound >= 2.0 - 1e-6
     empty = _hyperbola(radius=1.9).solve(time_limit=60)
     assert empty.status == "infeasible" and empty.gap_certified
-    assert len(calls) == (2 if flag == "1" else 0)
-    assert ("Shor relaxation" in (result.algorithm_route or "")) is (flag == "1")
-    assert ("Shor relaxation" in (empty.algorithm_route or "")) is (flag == "1")
+    assert len(calls) == (0 if flag == "0" else 2)
+    assert ("Shor relaxation" in (result.algorithm_route or "")) is (flag != "0")
+    assert ("Shor relaxation" in (empty.algorithm_route or "")) is (flag != "0")
+
+
+@pytest.mark.smoke
+def test_the_flag_refuses_a_value_it_does_not_know(monkeypatch):
+    monkeypatch.setenv(FLAG, "O")
+    with pytest.raises(ValueError, match=FLAG):
+        lc.shor_certificate_enabled()
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize(
+    "options, runs",
+    [
+        ({}, True),
+        ({"max_nodes": 10}, True),
+        ({"pounce_options": {"max_iter": 50}}, True),
+        ({"nlp_solver": "pounce", "mccormick_bounds": "auto"}, True),
+        ({"nlp_solver": "ipopt"}, False),
+        ({"root_cut_rounds": 3}, False),
+        ({"structure_cuts": np.ones(2)}, False),
+        ({"no_such_option": None}, False),
+    ],
+)
+def test_an_option_the_step_would_drop_leaves_the_solve_to_the_search(options, runs):
+    assert lc.honours_options(options) is runs
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize(
+    "option", [{"structure_cuts": True}, {"nlp_solver": "nope"}, {"mccormick_bounds": "midpoint"}]
+)
+def test_a_refused_option_is_refused_on_a_model_the_step_settles(option, monkeypatch):
+    monkeypatch.setenv(FLAG, "1")
+    assert "Shor relaxation" in _circle().solve(time_limit=30).algorithm_route
+    with pytest.raises(ValueError, match=next(iter(option))):
+        _circle().solve(time_limit=30, **option)
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("kind, optimum", [("compl", -0.5 + 1.75**0.5), ("sos1", 2.0**0.5)])
+def test_conditions_that_are_not_rows_are_respected(kind, optimum, monkeypatch):
+    """``max x + y`` on the circle is 2 without the extra condition."""
+    monkeypatch.setenv(FLAG, "1")
+    m = _circle(maximize=True)
+    x, y = m._variables
+    if kind == "compl":
+        m.complementarity(x + 0.5, y + 0.5)
+    else:
+        z = m.continuous("z", lb=-3.0, ub=3.0, shape=(2,))
+        m.subject_to(z[0] == x)
+        m.subject_to(z[1] == y)
+        m.sos1(z)
+    result = m.solve(time_limit=30)
+    assert result.status == "optimal"
+    assert result.objective == pytest.approx(optimum, abs=1e-4)
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("bulk", [False, True], ids=["one by one", "in bulk"])
+def test_linear_rows_count_however_they_were_added(bulk, monkeypatch):
+    """``x + y <= 1`` cuts off half the circle's edge; dropped, the optimum would be 2."""
+    monkeypatch.setenv(FLAG, "1")
+    m = dm.Model("rows")
+    x = m.continuous("x", lb=-3.0, ub=3.0, shape=(2,))
+    m.maximize(x[0] + x[1])
+    m.subject_to(x[0] ** 2 + x[1] ** 2 == 2.0)
+    if bulk:
+        m.add_linear_constraints(np.ones((1, 2)), x, "<=", np.array([1.0]))
+    else:
+        m.subject_to(x[0] + x[1] <= 1.0)
+    assert m.num_constraints == 2
+    step = _step(m)
+    assert step is not None and step.objective == pytest.approx(1.0, abs=1e-5)
+    assert m.num_constraints == 2
+    assert m.solve(time_limit=30).objective == pytest.approx(1.0, abs=1e-4)
 
 
 def test_a_callback_or_a_named_solver_skips_the_step(monkeypatch):

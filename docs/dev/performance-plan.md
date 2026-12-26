@@ -31738,6 +31738,7 @@ KKT point, so nothing is tested. `dtoc5` (99,999 columns) passes the row test at
 uses the 60 s before the route is reached. `arki0018` needs one more curvature rule, `x log(a + b x)`.
 
 **Verdict.** Default OFF for now. The panel meets both bars of `CLAUDE.md` section 5 on the models the route can change; turning it on is the owner's call, given the `powerflow0039r` cost.
+*Withdrawn by section 242:* these models were picked because the route had a chance on them. On all 571 it does not clearly meet bar 2.
 
 ## 240. The Lagrangian certificate's multipliers from the Shor relaxation (2026-12-25)
 
@@ -31749,7 +31750,7 @@ and its use for optimal power flow (`Jabr2012`, `Lavaei2012`).
 **Why.** §239 takes the multipliers of a local solution. That left `powerflow0039r` open, where `M(lam)` is indefinite at them, and `powerflow0057r` and `0118r`, where the local solver finds no
 KKT point. The best multipliers do not depend on a local solution: on a model that is quadratic throughout they are the dual solution of the Shor relaxation.
 
-**What was built** (same flag, `DISCOPT_LAGRANGIAN_CONVEX`, default OFF; `_relax/convexity/shor.py`, `_lagrangian_certificate.solve_by_relaxation`). On a nonconvex continuous model with
+**What was built** (same flag, `DISCOPT_LAGRANGIAN_CONVEX`, default OFF; since section 242 its own, `DISCOPT_SHOR_CERTIFICATE`, default ON; `_relax/convexity/shor.py`, `_lagrangian_certificate.solve_by_relaxation`). On a nonconvex continuous model with
 at most quadratic rows and objective: solve the relaxation with POUNCE's conic method (already a dependency), take the outward-rounded bound of §239 at its multipliers, then run one local NLP from a
 point recovered from the moments. If the relaxation is infeasible, the same bound at its multipliers, scaled up, is compared with the largest value the objective has on the box: if it is higher, no
 feasible point exists. That comparison must also survive every row relaxed by 1e-6 of its terms, so a model that misses feasibility by rounding is not called infeasible. Nothing the conic
@@ -31876,6 +31877,51 @@ same, 29 looser. The certificates that moved, repeated on 766e51f:
 - The completion on the 12 models it was repeated on (5 each, 30 s, off -> on): 16 -> 17 certificates. `crudeoil_lee2_05` 2 -> 4, `sfacloc2_2_80` 4 -> 5, `crudeoil_lee1_07` 5 -> 3; mean bound tighter on
   `cecil_13` (-116,653 -> -116,398), `waterno2_03`, `waterno2_04` and `watersym1`.
 
+## 242. The two steps of the Lagrangian certificate, judged apart on every model they can touch (2026-12-25)
+
+**Why.** The panels of sections 239 and 240 were 113 models chosen because the certificate had a chance on them. That shows what it gains, not what it costs the rest. This one is all 571
+continuous MINLPLib models not listed as convex, 30 s, flag on against off, 3 at a time on 4 cores, pairs back to back. The two steps are scored apart: the one at the Shor relaxation's multipliers (section 240)
+and the one at a local solution's (section 239).
+
+**Rule, fixed before the run, for each step.** Any wrong bound, status or point claimed optimal rules it out. So does a lost certificate that repeats. Looser results are repeated, and more confirmed losses than
+gains keeps it off.
+
+| | Shor step | local step |
+|---|---|---|
+| certified without it -> with it | 332 -> 338 | 332 -> 339 |
+| gained | 6 `powerflow` | 4 `torsion`, 3 of the same `powerflow` |
+| lost | 0 | 0 |
+| bounds past the reference (1,321 checked, all runs) | 0 | 0 |
+| time when it fails: median, longest | 0.01 s, 4.4 s | 0.02 s, 6.8 s |
+
+`powerflow0057r` is proved infeasible; the library lists no point for it. All ten gains are in the 113 models. On the other 458 neither step settled anything and the 258 certified models were the same.
+
+**Models open either way.** 61 differed in the first run and were repeated twice more with neither step, with each alone. The arm without either disagreed with itself on the bound of 40 of the 61.
+
+- *Shor step: noise.* Looser in every repeat on `chain200`, `ex8_4_2` and `wastewater15m2`, tighter on `wastewater14m2`, after at most 0.04 s in the step. With a fixed number of nodes in place of the
+  clock, 15 of 16 models end with the same nodes, point and bound with either step (`ex8_4_2`, `wastewater15m2` and `wastewater14m2` among them; `chain200` was not run). The other, `waterund14`, gives four bounds in four runs without the certificate.
+- *Local step: a real cost on large models.* On the 34 where it takes more than 1 s, 14 points or bounds were worse in the first run and 1 better; 12 and 4 in the repeats. `popdynm200` loses its (trivial) bound every time.
+  None of them is close to solved.
+
+**Verdict.** The Shor step has its own flag now, `DISCOPT_SHOR_CERTIFICATE`, default ON. The local step stays behind `DISCOPT_LAGRANGIAN_CONVEX`, default OFF. It passes the rule narrowly (more gains than
+confirmed losses), but the rule did not foresee a cost this one-sided, so that is a judgement made after the data. A cheaper way to give up on large models would change it.
+
+**Known cost of the default.** `emfl050_3_3` certifies in 11.5 s instead of 8.4 s: its relaxation takes 4.4 s and does not close the gap.
+
+**Outside the panel.** The step does nothing on the 990 mixed-integer MINLPLib models under 1.5 MB (0.33 s at most, and that is the first import). Linear and convex quadratic models paid for a compiled evaluator they did
+not need: 0.41 s on a random LP with 3,000 columns and rows. `lagrangian.nonconvex_quadratic` now turns them away first, in 0.03 s. Of 508 of the 571 models (the others are over a size limit), the 120 whose structure the step accepts still reach it.
+
+**What turning it on exposed.** The panel solves `.nl` files with default options, so it could not show either of these; the test suite did.
+
+- A nonconvex quadratic model whose linear rows were added in bulk (`add_linear_constraints`) crashed the solve: the evaluator counts those rows, `_constraints` does not hold them yet. The step now moves them there first, as the search does.
+- An option for the search was dropped unread when the step answered, so the retired `structure_cuts=True` was accepted. The step now runs only when every option it does not read is at its default (`honours_options`), and leaves the rest to
+  `solve_model`.
+
+Tests of the search on small models the step settles now opt out of it (fixture `no_shor_step`), those that still passed included: they had stopped testing the search.
+
+**Two things seen in both arms, not looked into.** Some open models return a point that violates a row by about 1e-4 (`popdynm50`, `waterund36`), and `acopf_caseactivsg70k_qcqp` overran the 30 s limit: a separate run spent 218 s in the solve,
+before any engine started. The step skips models of that size. Both are in issue 2921.
+
 ## 263. #2610: `Model.solve()` on the crate, measured class by class (2026-12-25)
 
 The question of section 9 of `rust-crate-gap-analysis.md`: does a default solve get better when the crate takes a class of models? Three arms on the same model one after the other, 30 s, one core each, three at a time:
@@ -31954,8 +32000,10 @@ own test:
 - A point just outside its bounds was kept where it was. Next to a pole that is another value (`atanh` over `[-1 + 1e-13, 0]`: -16.7, true -15.3). It is now moved onto the bounds where the rows allow it.
 - The root bound of a spatial search and the proof of an infeasible MILP were not reported. A search that ends at a node limit without a bound is followed by the other routes.
 
-**Left open.** `test_exact_row_enclosure`'s four models, whose integer point misses its row by 5e-10 of the row's size: the old route proves that box empty in exact arithmetic, the crate does not. It gives the right value and a valid bound and ends at the time limit.
-`time_to_first_feasible` is not filled by the crate.
+- Four small models whose integer point misses its row by 5e-10 of the row's size (`test_exact_row_enclosure`) were not certified: the LP cannot certify so small a miss, and every child was as undecided. The tree now closes a region whose integers are fixed
+  when a row misses it in outward rounding: 3 nodes instead of 22,696 and the time limit.
+
+**Left open.** `time_to_first_feasible` is not filled by the crate.
 
 **The final code** (`3d84303dd`; the crate arm again over the same 100 MINLPLib models; the other arm is the run above, so the two were not interleaved): 50 proved before, 51 with the crate, 91 and 92 with a point, 187 bounds and values checked and none
 wrong, wall ratio 0.58 on the 49 that both prove, median 3.2 s and 1.0 s. Gained `kriging_peaks-red200` and `p_ball_10b_5p_3d_h`, lost `squfl030-100persp` (convexity not shown in the 1.5 s it gets, bound 363.02 against 363.09). The crate's point is

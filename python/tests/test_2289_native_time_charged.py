@@ -31,6 +31,8 @@ import pytest
 from discopt import _timing
 from discopt.modeling.core import from_nl
 
+pytestmark = pytest.mark.usefixtures("no_shor_step")
+
 CORPUS = Path(__file__).parent / "data" / "minlplib_nl"
 
 #: Native entry points that are callback-free when no hook is passed (none is, here).

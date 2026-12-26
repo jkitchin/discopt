@@ -25,6 +25,8 @@ from discopt._relax.convexity import termwise
 FLAG = "DISCOPT_LAGRANGIAN_CONVEX"
 ROUTE = "lagrangian-convex"
 
+pytestmark = pytest.mark.usefixtures("no_shor_step")
+
 
 def _parts(model):
     ev = _solver._make_evaluator(model)

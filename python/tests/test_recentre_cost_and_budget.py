@@ -50,6 +50,7 @@ def test_an_affine_chain_is_canonicalised_once(monkeypatch):
     assert sum(calls) <= 4 * n, (len(calls), sum(calls))
 
 
+@pytest.mark.usefixtures("no_shor_step")
 @pytest.mark.unit
 def test_the_nested_solve_gets_what_is_left_of_the_limit(monkeypatch):
     monkeypatch.setenv(_recentre.FLAG, "1")

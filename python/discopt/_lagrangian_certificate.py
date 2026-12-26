@@ -43,6 +43,9 @@ REFIT_MAX_ROWS = 300
 #: Most columns, and most rows, of a model whose Shor relaxation is tried. Reading a larger
 #: one takes seconds, and none measured had a relaxation that could be solved.
 RELAXATION_MAX_SIZE = 5000
+#: The keyword options of ``Model.solve`` that :func:`solve_by_relaxation` honours. A node cap
+#: is one: it branches on nothing.
+RELAXATION_OPTIONS = frozenset({"ipopt_options", "pounce_options", "max_nodes"})
 #: Violation, relative to a row's terms, that an infeasibility proof must survive on every
 #: row at once. It is the tolerance a feasible point is accepted with.
 INFEASIBILITY_MARGIN = 1e-6
@@ -61,15 +64,56 @@ class KnownBound(NamedTuple):
     multipliers: np.ndarray
 
 
+def shor_certificate_enabled() -> bool:
+    """``DISCOPT_SHOR_CERTIFICATE`` (default ON; ``=0`` opts out).
+
+    Try :func:`solve_by_relaxation` first thing in the solve of a nonconvex continuous model
+    that is quadratic throughout. On the 571 continuous MINLPLib models not known to be
+    convex, at 30 s (``docs/dev/performance-plan.md`` section 242), it certified six more,
+    lost none and gave no wrong bound. An attempt that fails costs 0.01 s at the median, 4.4 s
+    at most.
+    """
+    import os
+
+    raw = os.environ.get("DISCOPT_SHOR_CERTIFICATE", "1").strip().lower()
+    if raw in ("", "1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"DISCOPT_SHOR_CERTIFICATE={raw!r} is not recognized (0|1)")
+
+
+def honours_options(options: dict[str, Any]) -> bool:
+    """Whether :func:`solve_by_relaxation` would drop none of the caller's ``options`` unread.
+
+    Any other option set away from its default is for ``solver.solve_model``, which refuses
+    the bad and the retired ones; an answer from here would hide that. A name it does not
+    know counts as set.
+    """
+    import inspect
+
+    from discopt.solver import solve_model
+
+    left = {k: v for k, v in options.items() if k not in RELAXATION_OPTIONS}
+    if not left:
+        return True
+    known = inspect.signature(solve_model).parameters
+    for name, value in left.items():
+        default = known[name].default if name in known else inspect.Parameter.empty
+        if value is not default and (type(value) is not type(default) or value != default):
+            return False
+    return True
+
+
 def lagrangian_convex_enabled() -> bool:
     """``DISCOPT_LAGRANGIAN_CONVEX`` (default OFF; ``=1`` turns it on).
 
-    Try the Lagrangian convexity certificate on a pure-continuous model that was not
-    proved convex, before the spatial search. A model that is quadratic throughout gets its
-    multipliers from the Shor relaxation, first thing in the solve. Its panel
-    (``docs/dev/performance-plan.md`` section 240) certified 84 models against 74, lost
-    none and gave no wrong bound. It is off because the gain is in two families and a model
-    it does not certify pays for the attempt; the owner's sign-off would turn it on.
+    Try :func:`solve_by_lagrangian` before the spatial search of a continuous model that was
+    not proved convex. It is an opt-in because of what a failed attempt costs. On the 571
+    models of section 242 it certified the four ``torsion`` models that nothing else does
+    and lost none, but on the 34 large models where it takes over 1 s of a 30 s limit the
+    search ended with a worse point or bound 14 times and a better one once. Giving up early
+    on those, or a second family that needs it, would change that.
     """
     import os
 
@@ -379,6 +423,8 @@ def proves_infeasible(
     if not (np.isfinite(high - low) and np.all(np.isfinite(lam))):
         return False
     used = np.flatnonzero(lam)
+    # At ``x = 0`` the Jacobian of a quadratic row is its linear part. It only sizes the
+    # margin below, so its rounding does not matter to the proof.
     jac = sp.csr_matrix(abs(_s._cert_jacobian(evaluator, np.zeros(lb.size), cl.size, lb.size)))
     jac.eliminate_zeros()
     terms = 1.0 + np.abs(np.where(lam > 0.0, cu, np.where(lam < 0.0, cl, 0.0)))
@@ -525,14 +571,19 @@ def solve_by_relaxation(
     from discopt.modeling.core import SolveResult
 
     columns = sum(int(v.size) for v in model._variables)
-    if max(columns, len(model._constraints)) > RELAXATION_MAX_SIZE:
+    if max(columns, model.num_constraints) > RELAXATION_MAX_SIZE:
         return None
-    if not (_s._is_pure_continuous(model) and lagrangian.at_most_quadratic(model)):
+    if not _s._is_pure_continuous(model):
         return None
     with _slice(model, time_limit, t_start, deterministic) as budget:
         if budget is None:
             return None
         limit, deadline = budget
+        if not lagrangian.nonconvex_quadratic(model, deadline=deadline):
+            return None
+        # Linear rows added in bulk are not in ``_constraints`` yet. The search moves them
+        # there for any nonlinear model; everything below reads them there too.
+        model._materialize_builder_linear_rows()
         evaluator = _s._make_evaluator(model)
         sizes = getattr(evaluator, "_constraint_flat_sizes", None)
         if sizes is None:

@@ -23,6 +23,8 @@ from discopt._relax.spatial_symmetry import (
     detect_sign_symmetries,
 )
 
+pytestmark = pytest.mark.usefixtures("no_shor_step")
+
 
 def _spec(model) -> dict:
     spec = build_spatial_kernel_spec(model)

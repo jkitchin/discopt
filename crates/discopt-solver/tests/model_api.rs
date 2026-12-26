@@ -963,6 +963,18 @@ fn a_point_that_fixing_the_integers_does_not_repair_ends_the_repair() {
     assert_eq!(s.objective, Some(1025.0), "{s:?}");
     assert_eq!(s.status, SolveStatus::Optimal, "{s:?}");
     assert!(s.bound.unwrap() <= 1025.0);
+    // The LP takes the point of `j = 1024, b = 1` that the check refuses.
+    let mut m = Model::new();
+    let j = m.add_var(Integer, 1023.0, 1024.0).unwrap();
+    let b = m.add_var(Integer, 0.0, 1.0).unwrap();
+    let x = m.add_var(Continuous, 0.0, 1.0).unwrap();
+    m.add_constraint(least, 64.0 * j + 63.0 * x.powf(1.5) * b, f64::INFINITY)
+        .unwrap();
+    m.set_objective(Minimize, j + 2.0 * b).unwrap();
+    m.set_option("max_nodes", 200).unwrap();
+    let s = m.solve().unwrap();
+    assert_eq!(s.objective, Some(1026.0), "{s:?}");
+    assert_eq!(s.status, SolveStatus::Optimal, "{s:?}");
 }
 
 /// `z >= log10(10^x + 10^y)` with `x + y >= -14`: the root closes with a point at hand, and the

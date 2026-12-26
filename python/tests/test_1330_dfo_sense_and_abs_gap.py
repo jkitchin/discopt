@@ -170,6 +170,7 @@ def _native_scope_model(name="i1330_native"):
     return m
 
 
+@pytest.mark.usefixtures("no_shor_step")
 @pytest.mark.correctness
 @pytest.mark.parametrize("documented", ["1", "0"])
 def test_native_spatial_kernel_declares_an_abs_gap_it_declines_to_loosen(documented, monkeypatch):

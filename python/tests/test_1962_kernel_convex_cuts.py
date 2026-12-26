@@ -24,6 +24,8 @@ import discopt.modeling as dm
 import pytest
 from discopt._relax.spatial_producer import solve_with_native_kernel
 
+pytestmark = pytest.mark.usefixtures("no_shor_step")
+
 DATA = Path(__file__).parent / "data" / "minlplib"
 
 

@@ -80,6 +80,13 @@ The release procedure that produces these entries is documented in
   no value or bound was wrong. Convex models, LPs, products of 0/1 variables and models with `register_function` terms keep their routes, and so does a
   call with an option that the crate does not have, such as a callback or `deterministic`. `DISCOPT_LINEAR_CRATE=0` and
   `DISCOPT_SPATIAL_CRATE=0` bring the earlier routes back.
+- **Some nonconvex quadratic models are settled without a search.** A continuous model whose objective and
+  rows are at most quadratic first gets its semidefinite (Shor) relaxation solved. Its multipliers give a
+  rigorous global bound, and one local solve from its point often meets it; when the relaxation is
+  infeasible they can prove that the model is. Six MINLPLib `powerflow` models that were open at 30 s now
+  finish, five optimal and one infeasible, in 0.3 to 7 s. On by default; `DISCOPT_SHOR_CERTIFICATE=0` opts
+  out. `DISCOPT_LAGRANGIAN_CONVEX=1` also tries the multipliers of a local solution, for models that are
+  not quadratic. The idea is from Zhang's MINLPLib certificates.
 - **More models with unbounded variables reach the Rust spatial kernel (#2610).** Once a
   feasible point is known, only points at least as good matter, and that set is often bounded
   when the variables are not. The kernel now runs on a box around it. On 97 such models at

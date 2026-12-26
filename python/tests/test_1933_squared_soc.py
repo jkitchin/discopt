@@ -317,6 +317,7 @@ def test_norm_sqrt_is_unchanged_away_from_apex(monkeypatch, arena):
     assert ev.evaluate_jacobian(p)[0] == pytest.approx([0.6, -0.8, -1.0], abs=1e-15)
 
 
+@pytest.mark.usefixtures("no_shor_step")
 @pytest.mark.parametrize("form", ["squared", "norm"])
 def test_solve_at_the_apex_is_optimal(form):
     """Before #1933 the norm form died with Invalid_Number at x = 0 (obj 5, uncertified)."""

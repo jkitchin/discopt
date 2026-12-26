@@ -2297,6 +2297,18 @@ fn solve_tree(
                     }
                 }
             }
+            // #2610: a row that the box misses by less than the LP can certify (3e-5 on a
+            // row of 65536) leaves every child undecided too. Empty in outward rounding,
+            // the region holds no point.
+            if fixed_box_is_empty(spec, &lo, &hi, config.int_tol) {
+                if node_count == 1 {
+                    root_bound = f64::INFINITY;
+                    root_time_s = t_tree_start.elapsed().as_secs_f64();
+                    root_status = "infeasible";
+                }
+                ends!(f64::INFINITY);
+                continue;
+            }
             // #2773: every integer column fixed, so the integer split is spent and
             // only the continuous columns are left to split. Ask the caller for an
             // exact emptiness proof of the box first (see `solve_spatial_tree_proved`).
@@ -2912,18 +2924,8 @@ fn solve_tree(
         } else {
             None
         };
-        // #2610: with no integer left to split, a row that the box misses by more than the
-        // caller's tolerance and less than the LP's (3e-5 on a row of 65536) stays
-        // feasible for the LP however the other columns are split. Empty in outward
-        // rounding, the region holds no point.
-        if rejected_lp_point
-            && frac_int.is_none()
-            && near_int.is_none()
-            && spec
-                .fixed_rows
-                .iter()
-                .any(|r| row_misses_box(r, &lo, &hi, &spec.integrality, config.int_tol))
-        {
+        // #2610: the same where the LP takes the point and the caller does not.
+        if rejected_lp_point && fixed_box_is_empty(spec, &lo, &hi, config.int_tol) {
             ends!(f64::INFINITY);
             continue;
         }
@@ -3291,6 +3293,13 @@ fn near_integral_col(spec: &SpatialKernelSpec, x: &[f64], lo: &[f64], hi: &[f64]
         }
     }
     best
+}
+
+/// Whether a row proves that `[lo, hi]`, with every integer column fixed, holds no point.
+fn fixed_box_is_empty(spec: &SpatialKernelSpec, lo: &[f64], hi: &[f64], int_tol: f64) -> bool {
+    let fixed = |j: usize| !spec.integrality[j] || hi[j] - lo[j] < 0.5;
+    let misses = |r: &FixedRow| row_misses_box(r, lo, hi, &spec.integrality, int_tol);
+    (0..spec.n_orig).all(fixed) && spec.fixed_rows.iter().any(misses)
 }
 
 /// Whether no point of `[lo, hi]` satisfies `row`, by more than the `1e-6` a reported point
