@@ -11820,8 +11820,9 @@ class Model:
         # #1873: refuse the retired McCormick-"nlp" route's options before any
         # route (native kernel, convex kernel, HiGHS, ...) can take the model and
         # silently ignore them.
-        from discopt.solver import _refuse_retired_relaxation_options
+        from discopt.solver import _open_time_limit, _refuse_retired_relaxation_options
 
+        time_limit = _open_time_limit(time_limit)
         _refuse_retired_relaxation_options(
             kwargs.get("mccormick_bounds", "auto"),
             partitions,
@@ -12174,6 +12175,18 @@ class Model:
                     f"ignored (a swallowed option would leave the solver at its "
                     f"default while you believe it was set)."
                 )
+            # Two parameters of ``solve_model`` this method fills itself. A caller's
+            # value would clash with it, or be dropped by a route that runs first.
+            for own, use in (
+                ("initial_point", " Pass the start as 'initial_solution'."),
+                ("incumbent_time_extension", ""),
+            ):
+                if own in kwargs:
+                    raise TypeError(f"solve() got an unexpected keyword argument '{own}'.{use}")
+            if kwargs.get("max_nodes") is not None:
+                from discopt.solver import _whole_option
+
+                kwargs["max_nodes"] = _whole_option("max_nodes", kwargs["max_nodes"])
 
         # #1386: the sibling of the rejection above, one level down. An unknown
         # option NAME is refused because "a swallowed option would leave the

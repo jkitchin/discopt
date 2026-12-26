@@ -13211,6 +13211,34 @@ def _validate_solve_budgets(gap_tolerance: float, time_limit: float) -> None:
         )
 
 
+#: Seconds (30 years) past which a ``time_limit`` is no limit.
+_TIME_LIMIT_OPEN_S = 1e9
+
+
+def _open_time_limit(time_limit: float) -> float:
+    """``time_limit``, or ``inf`` when it is too long to be one.
+
+    ``inf`` is handled on every route. ``1e20``, the usual way to write "none", is a
+    finite number that no clock of the Rust engines can hold: several of them panicked
+    on the conversion.
+    """
+    return math.inf if float(time_limit) > _TIME_LIMIT_OPEN_S else time_limit
+
+
+def _whole_option(name: str, value: Any) -> int:
+    """``value`` of the option ``name`` as a whole number ``>= 0``, or ``ValueError``.
+
+    ``1e5`` is one: it passes as a node limit on every route. The Rust entry points take
+    an unsigned integer, so a negative or fractional one ended there as an
+    ``OverflowError`` or ``TypeError`` that named no option.
+    """
+    if isinstance(value, (int, np.integer)) and value >= 0:
+        return int(value)
+    if isinstance(value, (float, np.floating)) and value >= 0 and float(value).is_integer():
+        return int(value)
+    raise ValueError(f"{name} must be a whole number >= 0, got {value!r}.")
+
+
 #: Effective ``(gap_tolerance, abs_gap_tolerance)`` of the solve currently
 #: running, pushed by ``solve_model`` and popped by ``_stamp_layer_timing``.
 #:
@@ -22978,6 +23006,7 @@ def solve_model(
     # without threading a field through ~18 SolveResult construction sites.
     abs_gap_tol = _resolve_abs_gap_tolerance(abs_gap_tolerance)
     _validate_solve_budgets(gap_tolerance, time_limit)
+    time_limit = _open_time_limit(time_limit)
     _validate_gdp_method(gdp_method, solver if solver is not None else kwargs.get("solver"))
     _gdp_opts = _validate_gdp_options(gdp_method, gdp_options)
     # #1533: ``pounce_options`` names the same POUNCE options as ``ipopt_options``.
@@ -46097,7 +46126,7 @@ def _solve_rust(
         rel_gap=float(gap_tolerance),
         abs_gap=1e-6 if abs_gap_tolerance is None else float(abs_gap_tolerance),
         max_nodes=max_nodes,
-        threads=int(threads),
+        threads=_whole_option("threads", threads),
         start=start,
     )
     return _rust_result(model, raw, wall_time=time.perf_counter() - t_start, start=start)

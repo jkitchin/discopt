@@ -3712,9 +3712,13 @@ class BilinearProductEqualityRule(NonlinearBoundTighteningRule):
                 continue
             match = self._match_product_term(term, metadata)
             if match is not None:
+                p_scale, v_idx, f_coeffs, f_const = match
+                if scale * p_scale == 0.0:
+                    # ``0·(v·F)``, as ``(x - x)*(x*y)`` folds to: the row says nothing of
+                    # ``v``, and dividing by the scale raised ZeroDivisionError.
+                    continue
                 if product is not None:
                     return None  # more than one bilinear product: not this pattern
-                p_scale, v_idx, f_coeffs, f_const = match
                 product = (scale * p_scale, v_idx, f_coeffs, f_const)
                 continue
             if not _accumulate_affine(term, scale, metadata, rest_coeffs, rest_const):

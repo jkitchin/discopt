@@ -833,7 +833,9 @@ fn gomory_rows(
             // true optimum — fall back to the continuous formula, which is
             // always valid (a weaker but sound cut).
             let pinned = if at_upper { cu[j] } else { cl[j] };
-            let use_integer = integrality[j] && (pinned - pinned.round()).abs() <= tol;
+            // Exactly so: a bound of `6 - 5e-7` is a fractional one, and its shift is not
+            // an integer (see `roundoff::whole_bounds`).
+            let use_integer = integrality[j] && pinned == pinned.round();
             let psi = if use_integer {
                 let fj = alpha - alpha.floor();
                 if fj <= f0 {
