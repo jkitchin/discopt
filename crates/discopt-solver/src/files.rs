@@ -9,7 +9,7 @@ use discopt_core::expr::{
 };
 use discopt_core::lp_file::{read_lp_bytes, LpFileModel};
 use discopt_core::mps::read_mps_str;
-use discopt_core::nl_parser::parse_nl_full;
+use discopt_core::nl_parser::{parse_nl_bytes, parse_nl_full, ParsedNl};
 use std::path::Path;
 
 /// Longest an expression of a `.nl` file may get when its shared parts are written out
@@ -45,7 +45,7 @@ pub(crate) fn bad(why: impl ToString) -> ModelError {
 }
 
 impl ModelFile {
-    /// Read `path`, by its ending: `.mps`, `.lp` or `.nl`.
+    /// Read `path`, by its ending: `.mps`, `.lp` or `.nl`, the last as text or binary.
     pub fn read(path: impl AsRef<Path>) -> Result<ModelFile, ModelError> {
         let path = path.as_ref();
         let ending = path.extension().and_then(|e| e.to_str()).unwrap_or("");
@@ -53,12 +53,11 @@ impl ModelFile {
         if !["mps", "lp", "nl"].contains(&ending.as_str()) {
             return Err(bad(format!("{}: not .mps, .lp or .nl", path.display())));
         }
-        let text = std::fs::read(path).map_err(|e| bad(format!("{}: {e}", path.display())))?;
-        let text = String::from_utf8_lossy(&text);
+        let bytes = std::fs::read(path).map_err(|e| bad(format!("{}: {e}", path.display())))?;
         match ending.as_str() {
-            "mps" => Self::from_mps(&text),
-            "lp" => Self::from_lp(&text),
-            _ => Self::from_nl(&text),
+            "mps" => Self::from_mps(&String::from_utf8_lossy(&bytes)),
+            "lp" => Self::from_lp(&String::from_utf8_lossy(&bytes)),
+            _ => Self::from_parsed(&parse_nl_bytes(&bytes).map_err(bad)?),
         }
     }
 
@@ -163,7 +162,10 @@ impl ModelFile {
     /// Read the text of an AMPL `.nl` file, its complementarity relations, SOS sets and
     /// start point included.
     pub fn from_nl(text: &str) -> Result<ModelFile, ModelError> {
-        let nl = parse_nl_full(text).map_err(bad)?;
+        Self::from_parsed(&parse_nl_full(text).map_err(bad)?)
+    }
+
+    fn from_parsed(nl: &ParsedNl) -> Result<ModelFile, ModelError> {
         let sets = sos_sets(&nl.suffixes, nl.model.n_vars).map_err(bad)?;
         let source = with_complementarity(&nl.model, &nl.complementarities).map_err(bad)?;
         let mut model = Model::new();

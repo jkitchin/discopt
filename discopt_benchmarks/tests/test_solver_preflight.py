@@ -147,6 +147,19 @@ def test_internal_solvers_are_not_probed(monkeypatch):
     r.preflight_external_solvers()
 
 
+def test_a_solver_with_a_build_is_built_first(tmp_path):
+    """Else a run could measure a binary older than the sources."""
+    binary = tmp_path / "scip"
+    stdout = SCIP_OPTIMAL.format(obj=f"{PREFLIGHT_PROBES['minlp'].optimum:+.10e}")
+    new = _fake_solver(tmp_path, "new", stdout)
+    cfg = SolverConfig(name="scip", command=str(binary), solver_type="external")
+    cfg.build = ["cp", new, str(binary)]
+    _runner(cfg).preflight_external_solvers()  # must not raise
+    cfg.build = ["false"]
+    with pytest.raises(SolverUnavailableError, match="could not be built"):
+        _runner(cfg).preflight_external_solvers()
+
+
 @pytest.mark.parametrize("key", sorted(PREFLIGHT_PROBES))
 def test_real_scip_solves_both_probes(key):
     scip = shutil.which("scip")
@@ -154,6 +167,16 @@ def test_real_scip_solves_both_probes(key):
         pytest.skip("no scip on PATH")
     cfg = SolverConfig(name="scip", command=scip, solver_type="external", preflight_probe=key)
     _runner(cfg).preflight_external_solvers()
+
+
+def test_the_threads_option_reaches_the_linear_algebra_of_a_solver(tmp_path):
+    """SCIP's Ipopt takes a thread per CPU otherwise, and several times as long."""
+    path = tmp_path / "scip"
+    status = "SCIP Status        : problem is solved [optimal solution found]"
+    path.write_text(f"#!/bin/sh\necho '{status}'\necho \"Primal Bound : $OMP_NUM_THREADS\"\n")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+    cfg = SolverConfig("scip", str(path), "external", options={"threads": 3})
+    assert _runner(cfg)._run_external(cfg, "flay03m", 0).objective == 3.0
 
 
 # --- no silent ERROR rows ----------------------------------------------------
