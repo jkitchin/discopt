@@ -2319,7 +2319,10 @@ fn equality_rlt(
 /// the same switch as in Python, where performance-plan section 231 (W9) has the measurement.
 fn rlt_lineq_forms_enabled() -> bool {
     static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *F.get_or_init(|| on_by_default("DISCOPT_RLT_LINEQ_FORMS"))
+    *F.get_or_init(|| match std::env::var("DISCOPT_RLT_LINEQ_FORMS") {
+        Err(_) => true,
+        Ok(v) => not_zero("DISCOPT_RLT_LINEQ_FORMS", &v),
+    })
 }
 
 /// `DISCOPT_KERNEL_MULTILINEAR_SPLIT`: a product of three or more factors begins with its
@@ -2329,15 +2332,18 @@ fn rlt_lineq_forms_enabled() -> bool {
 /// performance-plan section 267 has the measurement of this one.
 fn long_products_share() -> bool {
     static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *F.get_or_init(|| on_by_default("DISCOPT_KERNEL_MULTILINEAR_SPLIT"))
+    *F.get_or_init(|| match std::env::var("DISCOPT_KERNEL_MULTILINEAR_SPLIT") {
+        Err(_) => true,
+        Ok(v) => not_zero("DISCOPT_KERNEL_MULTILINEAR_SPLIT", &v),
+    })
 }
 
-/// Whether the variable `name` of the environment is absent, empty or `1`, and not `0`.
-fn on_by_default(name: &str) -> bool {
-    match std::env::var(name).as_deref().map(str::trim) {
-        Err(_) | Ok("" | "1") => true,
-        Ok("0") => false,
-        Ok(other) => panic!("{name}={other:?} is not recognized (0|1)"),
+/// Whether `value`, that of the switch `name`, is empty or `1`, and not `0`.
+fn not_zero(name: &str, value: &str) -> bool {
+    match value.trim() {
+        "" | "1" => true,
+        "0" => false,
+        other => panic!("{name}={other:?} is not recognized (0|1)"),
     }
 }
 

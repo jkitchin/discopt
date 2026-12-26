@@ -1458,17 +1458,23 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
         }
         let time = self.call_time(now)?;
         let near = self.near_points && points.check.miss(x) <= NEAR_TOL;
+        let beats = |v: f64, best: Option<f64>| best.is_none_or(|b| v < b - 1e-12);
+        let mut taken: Option<(f64, Vec<f64>)> = None;
         if near {
-            // The point as it is, its integers rounded.
-            let better = |v: &f64| incumbent.is_none_or(|b| *v < b - 1e-12);
-            if let Some(value) = points.offer(x).filter(better) {
-                self.charge(now, true);
-                return Some((value, points.best.as_ref()?.x.clone()));
+            // The point as it is, its integers rounded. It ends the search where the gap is
+            // closed, so the local solve still follows: it is the least value beside it.
+            if let Some(value) = points.offer(x).filter(|&v| beats(v, incumbent)) {
+                taken = Some((value, points.best.as_ref()?.x.clone()));
             }
         }
-        let Some(x0) = self.fix_integers(x, now + time.min(FIX_MAX)) else {
-            self.charge(now, false);
-            return None;
+        if taken.is_some() && self.integer.iter().all(|&i| i) {
+            self.charge(now, true);
+            return taken;
+        }
+        let from = taken.as_ref().map_or(x, |(_, x)| x);
+        let Some(x0) = self.fix_integers(from, now + time.min(FIX_MAX)) else {
+            self.charge(now, taken.is_some());
+            return taken;
         };
         let (mut lo, mut hi) = (self.lo.clone(), self.hi.clone());
         for j in (0..x0.len()).filter(|&j| self.integer[j]) {
@@ -1479,12 +1485,12 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
             true => self.solver.solve_near(&x0, &lo, &hi, time),
             false => self.solver.solve(&x0, &lo, &hi, time),
         };
+        let best = taken.as_ref().map(|t| t.0).or(incumbent);
         let better = found.and_then(|y| {
             let value = points.offer(&y)?;
-            incumbent
-                .is_none_or(|b| value < b - 1e-12)
-                .then_some((value, y))
+            beats(value, best).then_some((value, y))
         });
+        let better = better.or(taken);
         self.charge(now, better.is_some());
         better
     }
@@ -2370,6 +2376,47 @@ mod tests {
         }
         assert!(empty > 5 && 2 * found[0] > 60 - empty, "{empty} {found:?}");
         assert!(found[1] > 5 && found[2] > 5, "{found:?}");
+    }
+
+    /// #2925: a point the model accepts as it is does not end the search beside it: that of
+    /// the local solve is returned where it is better, and the point itself where it is not.
+    /// Without the solve `min -(x - 1)^2 ...` ended at -5.00491, inside the gap of -5.005.
+    #[test]
+    fn a_point_taken_as_it_is_is_still_improved_2925() {
+        let mut tried = 0;
+        for seed in 1..=60 {
+            let mut m = small(seed);
+            m.constraints.remove(0); // the equality, which leaves the last variable no room
+            let Some(best) = solve(&m).x else { continue };
+            let mut check = PointCheck::new(&m).unwrap();
+            let value = check.check(&best).unwrap().objective;
+            let poor = (1..=20).find_map(|k| {
+                let mut y = best.clone();
+                y[3] = f64::from(k) / 5.0;
+                (check.check(&y).ok()).filter(|p| p.objective > value + 0.1)
+            });
+            let Some(poor) = poor else { continue };
+            tried += 1;
+            for (answer, near) in [(&best, true), (&vec![f64::NAN; 4], true), (&best, false)] {
+                let mut points = Points {
+                    check: PointCheck::new(&m).unwrap(),
+                    best: None,
+                    count: 0,
+                    sign: 1.0,
+                    offset: 0.0,
+                };
+                let mut fixed = Fixed(answer.clone(), vec![false; 4], 0);
+                let unit = (vec![0.0; 4], vec![2.0, 2.0, 2.0, 4.0]);
+                let mut search = LocalSearch::new(&m, &mut fixed, unit, None);
+                search.near_points = near;
+                let (v, y) = search.improve_near(&poor.x, None, &mut points).unwrap();
+                assert_eq!(search.calls, 1);
+                let expected = if answer[0].is_nan() { &poor.x } else { &best };
+                assert!(y.iter().zip(expected).all(|(a, b)| (a - b).abs() <= 1e-6));
+                assert_eq!(points.value(), Some(v));
+            }
+        }
+        assert!(tried > 5, "{tried}");
     }
 
     /// The values a variable of a cover is held at, and what is done where the first ones
