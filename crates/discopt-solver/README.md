@@ -24,6 +24,8 @@ assert_eq!(s.value(n)?, 3.0); // with x = 5/3
   `softplus`, and functions of your own (`Function`, `Operator`).
   A certificate is then only as good as the range and the estimators you give:
   run `check_operator` on them in your tests.
+- Arrays of variables, numbers and expressions (`Array`, `add_vars`, `add_constraints`) with
+  entrywise operators, broadcasting, `matmul`, `dot`, `sum` and `norm`.
 - Indicator constraints and either-or constraints over any expression, nested too, SOS
   constraints of type 1 and 2, semi-continuous variables, complementarity, second-order cones.
 - Logic over 0/1 variables (`Formula`, `add_logic`), which can be names of cases, and
@@ -45,8 +47,6 @@ assert_eq!(s.value(n)?, 3.0); // with x = 5/3
   over several trees for convex models (`solve_outer_approximation`) and as a search for
   points of any model (`solve_outer_point`), and two searches for functions known by values
   only (`solve_direct`, `solve_surrogate`).
-  over several trees for convex models (`solve_outer_approximation`), and two searches for
-  functions known by values only (`solve_direct`, `solve_surrogate`).
 - Bounds from one relaxation of the products of variables (`solve_relaxation`): Shor's or a linear
   one with products of rows. They can settle a nonconvex model without a search, power flow
   among them. The option `relaxation` tries one before each solve.

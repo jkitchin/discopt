@@ -141,6 +141,7 @@ def test_an_integral_certified_point_keeps_its_certificate(monkeypatch, no_kerne
 
 
 @pytest.mark.usefixtures("no_presolve_apply")
+@pytest.mark.usefixtures("other_routes")
 def test_the_convex_kernel_return_is_checked_too(monkeypatch):
     """The kernel returns before ``solve_model`` and the #772 screen; the
     backstop must run on that return as well."""

@@ -313,3 +313,38 @@ def test_a_panic_of_the_crate_leaves_the_model_to_the_other_routes(monkeypatch, 
         r = _model().solve(time_limit=30)
     assert r.gap_certified and r.objective == pytest.approx(1.25, abs=1e-5)
     assert any("panicked" in rec.getMessage() for rec in caplog.records)
+
+
+@needs_crate
+@pytest.mark.parametrize("offset", [1e3, 1e5, 1e6])
+@pytest.mark.parametrize(
+    "name, optimum",
+    [("st_miqp2", 2.0), ("st_miqp3", -6.0), ("st_miqp4", -4574.0), ("st_testgr3", -20.59)],
+)
+def test_a_translated_model_keeps_its_certificate(name, optimum, offset, monkeypatch):
+    """#1543 on the route that is the default now: with the box far from 0, the earlier
+    route once certified wrong values here."""
+    from test_1543_real_instance_shift import _path, _translate
+
+    monkeypatch.setenv("DISCOPT_RECENTRE", "0")
+    r = _translate(from_nl(str(_path(f"{name}.nl"))), offset).solve(time_limit=60)
+    tol = 1e-4 * max(1.0, abs(optimum))
+    assert r.gap_certified and abs(r.objective - optimum) <= tol
+    assert r.bound <= optimum + tol
+
+
+@needs_crate
+@pytest.mark.parametrize("sense", ["min", "max"])
+def test_an_objective_past_its_resolution_is_not_certified(sense, crate, monkeypatch):
+    """#1551 on the crate: a bound may stay, if it is one in exact arithmetic."""
+    from fractions import Fraction
+
+    from test_1551_objective_eval_error import BAD_C, _expanded
+
+    monkeypatch.setenv("DISCOPT_RECENTRE", "0")
+    m, _, opt = _expanded(BAD_C, sense)
+    r = m.solve(time_limit=30)
+    assert crate, "the crate was not asked"
+    assert r.objective is not None and not r.gap_certified and r.status != "optimal"
+    if r.bound is not None:
+        assert Fraction(r.bound) <= opt if sense == "min" else Fraction(r.bound) >= -opt

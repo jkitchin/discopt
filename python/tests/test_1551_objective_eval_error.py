@@ -64,6 +64,7 @@ def test_unresolvable_objective_is_not_certified_when_recentred(sense):
 
 
 @pytest.mark.parametrize("sense", ["min", "max"])
+@pytest.mark.usefixtures("other_routes")
 def test_unresolvable_objective_is_not_certified(sense, monkeypatch):
     # Recentring OFF: the solve sees the objective as written and the guard is what
     # withholds the certificate -- the mechanism this test pins.
@@ -238,6 +239,7 @@ def test_loop_built_objective_under_recentring_is_not_certified_either(monkeypat
 
 
 @pytest.mark.parametrize("recentre", ["0", "1"])
+@pytest.mark.usefixtures("other_routes")
 def test_convex_kernel_return_is_guarded(monkeypatch, recentre):
     """The convex-kernel fast path returns from ``Model.solve`` before
     ``solve_model``; its result must pass the guard too.

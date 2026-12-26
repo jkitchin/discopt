@@ -51,7 +51,6 @@ The release procedure that produces these entries is documented in
     for blocks that are not convex. `solve_dantzig_wolfe` prices blocks that are the same once, splits on what
     they do together, adds subset-row cuts, and uses dynamic programs for lot sizing and
     knapsacks.
-    for blocks that are not convex.
   - *Outer approximation over several trees.* `solve_outer_approximation` solves a model proven convex by MILPs and NLPs in turn,
     with cutting planes, supporting hyperplanes, a regularised step or a feasibility pump by choice.
   - *Functions known by values only.* `solve_direct`, and `solve_surrogate` for expensive ones. Neither
@@ -64,6 +63,17 @@ The release procedure that produces these entries is documented in
     other case, and `split` a variable per part of a nonlinear row.
   - *Callbacks inside the tree, nested disjunctions, sensitivities.* `solve_separated` asks for violated rows while a linear model
     is searched, `add_disjunction` takes cases within cases, and `sensitivity` gives the rate of the solution by a side or a bound.
+  - *Arrays.* `Array` holds variables, numbers or expressions with a shape: entrywise operators with broadcasting, `matmul`, `dot`,
+    sums and norms, `Model::add_vars`, `Model::add_constraints` and `Outcome::values`.
+  - *Convex models with integers.* A tree that branching holds up hands its MILP to plain solves of the engine, which presolve it and
+    branch several times faster, and a term whose variables a binary holds at 0 is cut by the tangents of its perspective (#2914).
+    Blocks of variables that may be exchanged are put in one order first, modes of which at most one runs get a cut on what they
+    ask of a column they share, and a convex model whose functions all have few values is solved as an exact MILP (#2914).
+    Terms of one variable are cut inside the MILP's own tree, and a convex row that a binary relaxes gets its tangents at the
+    ends of its set (#2914).
+  - *Threads.* The `threads` option also reaches the MILPs that a convex model is solved by (#2914).
+  - *A second look for a first point.* A search without a point at half of its time asks two pumps, a dive and a search over
+    assignments again with more time. One of the pumps is new: its projection is a MILP over the relaxation (#2914).
   - *A command line.* `cargo run --release -p discopt-solver --bin nl_spatial -- model.nl`.
   - *A `wasm32-wasip1` build.* The whole crate compiles for the target and its tests run there in CI,
     under Node. It takes about twice the native time. A model nested more than 500 levels
@@ -72,12 +82,15 @@ The release procedure that produces these entries is documented in
   discopt from source now needs Rust 1.89; `maturin develop --release --features
   pyo3/extension-module` builds without that solver. The point is checked again on the declared model.
   `THIRD_PARTY_NOTICES.md` now lists the Rust crates in the extension with their licenses.
-- **`DISCOPT_CONVEX_CRATE=1` sends integer models that the Rust solver proves convex to its LP/NLP branch and bound (#2610).** Off by
-  default. Fixed on the way, for every solve: the warm dual simplex could cycle on nearly empty columns, bound propagation took time
+- **Integer models that the Rust solver proves convex go to its LP/NLP branch and bound by default (#2610, #2914).** Over 371 convex
+  MINLPLib models at 30 s it proves 282 where the earlier route proves 281, in 0.72 of the time. Three models that the earlier route
+  proves in 14 to 30 s mostly stay open at that limit (`p_ball_30b_5p_2d_m`, `rsyn0820m04m`, `rsyn0840m03m`). `DISCOPT_CONVEX_CRATE=0`
+  brings the earlier route back. Fixed on the way, for every solve: the warm dual simplex could cycle on nearly empty columns, bound propagation took time
   quadratic in the length of a sum, and `rust_time + python_time` was not `wall_time` where presolve reduced the model.
+- **`time_to_first_feasible` is told for a solve by the Rust crate (#2914).** `result.solver_stats["heuristics"]` had `None` for it.
 - **`Model.solve()` solves MILPs and nonconvex models with the Rust crate by default (#2610).** On 138 models at 30 s
   (38 of MIPLIB, 100 of MINLPLib) it proves 88 where the earlier routes prove 86, in 0.96 of the time on the linear ones and 0.65 on the others, and
-  no value or bound was wrong. Convex models, LPs, products of 0/1 variables and models with `register_function` terms keep their routes, and so does a
+  no value or bound was wrong. LPs, products of 0/1 variables and models with `register_function` terms keep their routes, and so does a
   call with an option that the crate does not have, such as a callback or `deterministic`. `DISCOPT_LINEAR_CRATE=0` and
   `DISCOPT_SPATIAL_CRATE=0` bring the earlier routes back.
 - **Some nonconvex quadratic models are settled without a search.** A continuous model whose objective and
@@ -135,6 +148,9 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **An LP solve no longer ends with a basis that is short of columns (#2914).** Artificial variables left at a rounding error
+  stayed in the basis, so the next solve could not start from it and began from nothing. MILPs and convex models with integers
+  solve such LPs at every node: `batchs151208m` goes from open at 30 s to 8 s. No result was wrong.
 - **`time_limit` holds on very large models (#2921).** The solve reads the whole model many times before
   its search, and none of that work knew the limit. At 30 s, `acopf_caseactivsg70k_qcqp` (900,000
   variables) now returns after 31 s instead of 168, `acopf_caseactivsg25k_qcqp` after 30 s instead of 63,

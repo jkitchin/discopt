@@ -42,20 +42,42 @@ pub(crate) fn linearized_products(
     model: &ModelRepr,
     deadline: Option<Instant>,
 ) -> Option<(Lowered, Vec<Product>)> {
-    written_out(model, deadline, false)
+    written_out(model, deadline, Form::Products)
 }
 
 /// The same with integers written with 0/1 variables, and functions as tables, where that
 /// is needed.
 pub(crate) fn expanded(model: &ModelRepr, deadline: Option<Instant>) -> Option<Lowered> {
-    Some(written_out(model, deadline, true)?.0)
+    Some(written_out(model, deadline, Form::Bits)?.0)
+}
+
+/// The same for a model whose functions are all of variables with few values, without a bit.
+///
+/// Such a function is a number at every choice of the integers, so a tangent says little and
+/// the MILP is better than the convex method (`tls4` 6 s and not in 20 s, `stockcycle` 0.1 s
+/// and 3.9 s). With squares of integers in bits it is worse (`smallinvDAXr1b010-011` not in
+/// 20 s and 0.4 s). `_exact_binary_multilinear_milp` in Python has the same limit.
+pub(crate) fn tabulated(model: &ModelRepr, deadline: Option<Instant>) -> Option<Lowered> {
+    Some(written_out(model, deadline, Form::Tables)?.0)
+}
+
+/// What a model may be written with.
+#[derive(Clone, Copy, PartialEq)]
+enum Form {
+    /// Products with 0/1 variables.
+    Products,
+    /// And tables.
+    Tables,
+    /// And integers as sums of bits.
+    Bits,
 }
 
 fn written_out(
     model: &ModelRepr,
     deadline: Option<Instant>,
-    integers: bool,
+    form: Form,
 ) -> Option<(Lowered, Vec<Product>)> {
+    let integers = form != Form::Products;
     if model.variables.iter().any(|v| v.size != 1) {
         return None;
     }
@@ -149,6 +171,9 @@ fn written_out(
     binary.resize(w.model.n_vars, true);
     bounds.resize(w.model.n_vars, (0.0, 1.0));
     if wide {
+        if form == Form::Tables {
+            return None;
+        }
         let bits = with_bits(&mut w, &bodies, &binary, &bounds)?;
         binary.resize(w.model.n_vars, true);
         bounds.resize(w.model.n_vars, (0.0, 1.0));
@@ -523,6 +548,42 @@ mod tests {
             }
         }
         assert!(optimal > 9 && infeasible > 0, "{optimal} {infeasible}");
+    }
+
+    /// A convex model whose functions become tables is a MILP, one with squares of integers
+    /// is left to the convex method.
+    #[test]
+    fn tables_are_a_milp_and_bits_are_not() {
+        let mut m = Model::new();
+        let x = m.add_var(VarType::Integer, 0.0, 9.0).unwrap();
+        let y = m.add_var(VarType::Integer, 0.0, 9.0).unwrap();
+        m.add_constraint(f64::NEG_INFINITY, x + 2.0 * y, 9.5)
+            .unwrap();
+        let opts = SolveOptions::default();
+        let root = |v: Var| -((v + 1.0).pow(0.5));
+        for (goal, table) in [
+            (root(x) + root(y), true),
+            ((x - 3.4) * (x - 3.4) + (y - 3.3) * (y - 3.3), false),
+        ] {
+            m.set_objective(ObjectiveSense::Minimize, goal).unwrap();
+            let (repr, _) = crate::kept::Kept::of(&m, None).split();
+            assert_eq!(tabulated(&repr, None).is_some(), table);
+            let mut best = f64::INFINITY;
+            for (a, b) in (0..100).map(|k| (f64::from(k / 10), f64::from(k % 10))) {
+                let v = match table {
+                    true => -(a + 1.0).sqrt() - (b + 1.0).sqrt(),
+                    false => (a - 3.4).powi(2) + (b - 3.3).powi(2),
+                };
+                if a + 2.0 * b <= 9.5 {
+                    best = best.min(v);
+                }
+            }
+            let own = crate::solve_if_convex(&repr, &opts, None).unwrap();
+            assert_eq!(own.is_none(), table);
+            let s = crate::solve(&repr, &opts).unwrap();
+            assert_eq!(s.status, SolveStatus::Optimal);
+            assert!((s.objective.unwrap() - best).abs() < 1e-6);
+        }
     }
 
     #[test]

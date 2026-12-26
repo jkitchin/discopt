@@ -46180,16 +46180,18 @@ _CRATE_CLASSES = {
 
 
 def _crate_classes_on() -> list[str]:
-    """The classes of :data:`_CRATE_CLASSES` whose flag is on: ``linear`` and ``spatial``.
+    """The classes of :data:`_CRATE_CLASSES` whose flag is on, by default all three.
 
     ``=0`` and an extension without the crate run the routes a class stands in for, which
-    stay. ``convex`` is an opt-in: the crate proved 13 of 23 such models where the route it
-    replaces proved 16, and would go on with a better bound on models of balls and layouts
-    with a big-M. The benchmarks: sections 263 and 265 of ``docs/dev/performance-plan.md``.
+    stay. ``convex``: over all 371 such MINLPLib models the crate proves as many as the route
+    it replaces (282 and 281) in 0.72 of the time. Three lose their proof at 30 s in most
+    repeats (``p_ball_30b_5p_2d_m``, ``rsyn0820m04m``, ``rsyn0840m03m``), which the owner
+    accepted. The benchmarks: sections 265 and 267 of
+    ``docs/dev/performance-plan.md``.
     """
     on = {
         "linear": _env_flag("DISCOPT_LINEAR_CRATE", default=True),
-        "convex": _env_flag("DISCOPT_CONVEX_CRATE", default=False),
+        "convex": _env_flag("DISCOPT_CONVEX_CRATE", default=True),
         "spatial": _env_flag("DISCOPT_SPATIAL_CRATE", default=True),
     }
     return [which for which in _CRATE_CLASSES if on[which]]
@@ -46473,8 +46475,9 @@ def _ask_crate(
     # With no time left the crate would still read the whole model (3.4 s on ``junkturn``).
     _setup_clock.checkpoint("the look at the model for the Rust crate")
     called = time.perf_counter()
+    seconds = left()
     options: dict[str, Any] = dict(
-        time_limit_s=left(),
+        time_limit_s=seconds if math.isfinite(seconds) else None,
         rel_gap=rel_gap,
         abs_gap=abs_gap,
         max_nodes=None if max_nodes is None else max(0, max_nodes),
@@ -46483,10 +46486,11 @@ def _ask_crate(
     )
     if find is not None:
         options["finder"] = _timing.as_interpreted(find)
+    if which != "spatial":  # a spatial search is serial
+        options["threads"] = _milp_tree_threads()
     if which == "convex":
-        options["prove_time_s"] = min(
-            _CRATE_PROOF_SHARE * options["time_limit_s"], _CRATE_PROOF_MAX_S
-        )
+        options["prove_time_s"] = min(_CRATE_PROOF_SHARE * seconds, _CRATE_PROOF_MAX_S)
+    asked = time.perf_counter()
     try:
         # The crate has its own deadline and can end holding a point or a bound, so the
         # set-up's clock (#2921) must not interrupt the Python it calls back.
@@ -46509,6 +46513,9 @@ def _ask_crate(
         # A panic, or a bound past a verified point: a defect of the crate.
         _warn_fallback_once(f"the Rust crate ({which})", exc, "solving by the other routes")
         return None
+    ledger = _heuristic_ledger.current()
+    if ledger is not None and result.x is not None and raw.get("first_point_s") is not None:
+        ledger.mark_feasible(asked + raw["first_point_s"])
     result.algorithm_route = kind.route
     result.solver_stats = {**(result.solver_stats or {}), "rust/class": which}
     # The other routes' words for the same endings and bounds.

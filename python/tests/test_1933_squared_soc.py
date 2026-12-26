@@ -382,6 +382,7 @@ def _miqcp(form: str) -> dm.Model:
     return m
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_squared_miqcp_takes_the_convex_route():
     sq = _miqcp("squared").solve(time_limit=30)
     nm = _miqcp("norm").solve(time_limit=30)
@@ -391,6 +392,7 @@ def test_squared_miqcp_takes_the_convex_route():
     assert sq.algorithm_route == nm.algorithm_route
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_pyomo_squared_cone_through_nl(tmp_path):
     pyo = pytest.importorskip("pyomo.environ")
 

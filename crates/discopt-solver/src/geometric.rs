@@ -296,7 +296,10 @@ pub(crate) fn in_logarithms(
     out.objective = sum(&mut out.arena, &columns, &goal.plus(&below, &-Q::one())?)?;
     for (row, equation) in &rows {
         let single = row.monomial().filter(|_| *equation || row.0.len() == 1);
-        // `ln (c x^a)` is linear, with 0 on the other side.
+        // `ln (c x^a)` is linear, with 0 on the other side. An equation gets no room: its
+        // coefficients are off by a rounding, 1e-16 of what they add up, which is less than
+        // any tolerance here, and two rows with room between them would leave the convex
+        // method a sliver without an inside.
         let (body, rhs) = match single {
             Some((m, c)) => (logarithm(&mut out.arena, &columns, m, c)?, 0.0),
             None => (sum(&mut out.arena, &columns, row)?, 1.0),
