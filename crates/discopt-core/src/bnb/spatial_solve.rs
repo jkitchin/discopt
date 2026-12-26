@@ -533,10 +533,15 @@ pub struct Solution {
     pub infeasible_how: Option<&'static str>,
 }
 
+/// How well a tidy point keeps the rows and bounds: a tenth of what is allowed.
+const TIDY: f64 = 1e-7;
+
 /// Judges every point on the model itself and keeps the best one.
 pub(super) struct Points<'a> {
     pub(super) check: PointCheck<'a>,
     pub(super) best: Option<CheckedPoint>,
+    /// The best that keeps every row and bound to [`TIDY`].
+    pub(super) tidy: Option<CheckedPoint>,
     /// How many points have been `best`.
     pub(super) count: usize,
     /// `internal = sign * objective - offset`, the kernel's minimise units.
@@ -564,13 +569,26 @@ impl Points<'_> {
     pub(super) fn offer(&mut self, x: &[f64]) -> Option<f64> {
         let p = self.check.check(x).ok()?;
         let value = self.sign * p.objective - self.offset;
-        let best = self.best.as_ref().map(|b| self.sign * b.objective);
-        if best.is_none_or(|b| self.sign * p.objective < b) {
+        let worse = |b: &CheckedPoint| self.sign * p.objective < self.sign * b.objective;
+        if p.excess <= TIDY && self.tidy.as_ref().is_none_or(worse) {
+            self.tidy = Some(p.clone());
+        }
+        if self.best.as_ref().is_none_or(worse) {
             self.best = Some(p);
             self.count += 1;
             self.note();
         }
         Some(value)
+    }
+
+    /// Put the tidy point in the place of a better one that owes its lead to a tolerance, if
+    /// `closed` holds for its internal value: both are optimal then.
+    pub(super) fn settle(&mut self, closed: impl Fn(f64) -> bool) {
+        let held = self.best.as_ref().is_some_and(|b| b.excess > TIDY);
+        let value = |p: &CheckedPoint| self.sign * p.objective - self.offset;
+        if held && self.tidy.as_ref().is_some_and(|p| closed(value(p))) {
+            self.best = self.tidy.take();
+        }
     }
 }
 
@@ -1622,6 +1640,7 @@ pub fn first_point(
         check,
         count: usize::from(given.is_some()),
         best: given,
+        tidy: None,
         sign: match model.objective_sense {
             ObjectiveSense::Minimize => 1.0,
             ObjectiveSense::Maximize => -1.0,
@@ -1732,6 +1751,7 @@ pub fn solve_spatial_with(
         check,
         count: usize::from(accepted),
         best: given,
+        tidy: None,
         sign,
         offset,
         first: opts.first_point.clone(),
@@ -1834,6 +1854,13 @@ pub fn solve_spatial_with(
     let (local_calls, local_improvements, local_iterations) = search.map_or((0, 0, 0), |s| {
         (s.calls, s.improvements, s.solver.iterations())
     });
+    if r.status == TreeStatus::Optimal && r.bound.is_finite() {
+        let mut points = points.borrow_mut();
+        points.settle(|v| {
+            let most = opts.abs_gap.max(opts.rel_gap * (v + offset).abs());
+            v - r.bound <= most
+        });
+    }
     let Points {
         best,
         count: solutions,
@@ -2105,6 +2132,7 @@ mod tests {
             sign: 1.0,
             offset: 0.0,
             best: Some(poor.clone()),
+            tidy: None,
             first: None,
         };
         let (lo, hi) = root_box(&m, None).unwrap();
@@ -2130,6 +2158,31 @@ mod tests {
         );
     }
 
+    /// Of two points that close the gap, the one that owes nothing to a tolerance.
+    #[test]
+    fn a_lead_within_the_tolerances_is_given_up() {
+        let m = load("st_e13");
+        let best = solve(&m).x.unwrap();
+        let mut check = PointCheck::new(&m).unwrap();
+        let tidy = check.check(&best).unwrap();
+        for closed in [true, false] {
+            let mut lead = tidy.clone();
+            (lead.objective, lead.excess) = (tidy.objective - 1e-6, 1e-6);
+            let mut points = Points {
+                check: PointCheck::new(&m).unwrap(),
+                count: 2,
+                sign: 1.0,
+                offset: 0.0,
+                best: Some(lead.clone()),
+                tidy: Some(tidy.clone()),
+                first: None,
+            };
+            points.settle(|v| closed && v == tidy.objective);
+            let kept = points.best.unwrap().objective;
+            assert_eq!(kept, if closed { &tidy } else { &lead }.objective);
+        }
+    }
+
     /// The caller's finder is asked where the search has no point, once, and the model
     /// judges its answer.
     #[test]
@@ -2152,6 +2205,7 @@ mod tests {
                 sign: 1.0,
                 offset: 0.0,
                 best: None,
+                tidy: None,
                 first: None,
             };
             let (lo, hi) = root_box(&m, None).unwrap();
@@ -2292,6 +2346,7 @@ mod tests {
                 let mut points = Points {
                     check: PointCheck::new(&m).unwrap(),
                     best: None,
+                    tidy: None,
                     count: 0,
                     sign: 1.0,
                     offset: 0.0,
@@ -2362,6 +2417,7 @@ mod tests {
         let mut points = Points {
             check: PointCheck::new(&m).unwrap(),
             best: None,
+            tidy: None,
             count: 0,
             sign: 1.0,
             offset: 0.0,

@@ -295,6 +295,7 @@ def test_hull_on_either_or_is_silent_and_takes_effect():
     assert r.root_bound == pytest.approx(9.0, abs=1e-4)
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_convex_kernel_not_attempted_for_non_bigm_gdp(monkeypatch):
     import discopt.solvers._convex_kernel as ck
 

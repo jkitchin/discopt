@@ -133,6 +133,7 @@ mod tests {
         let point = || CheckedPoint {
             x: vec![2.0],
             objective: 4.0,
+            excess: 0.0,
         };
         let opts = crate::SolveOptions::default();
         let run = |point| {

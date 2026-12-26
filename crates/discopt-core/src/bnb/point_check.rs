@@ -67,6 +67,8 @@ pub struct CheckedPoint {
     pub x: Vec<f64>,
     /// The model's own objective at `x`.
     pub objective: f64,
+    /// The most by which it misses a row or a bound, within the tolerances.
+    pub excess: f64,
 }
 
 /// Judges points of one model. Holds the scratch space, so checking many points
@@ -817,6 +819,11 @@ impl<'m> PointCheck<'m> {
 
     /// Whether `x` keeps row `i`, on one value per scalar variable. `Err` says how it fails.
     pub fn row(&mut self, i: usize, x: &[f64]) -> Result<(), String> {
+        self.excess(i, x).map(|_| ())
+    }
+
+    /// The amount by which `x` misses row `i`, where that is allowed.
+    fn excess(&mut self, i: usize, x: &[f64]) -> Result<f64, String> {
         let (sense, rhs) = {
             let c = &self.model.constraints[i];
             (c.sense, c.rhs)
@@ -843,7 +850,7 @@ impl<'m> PointCheck<'m> {
                 ));
             }
         }
-        Ok(())
+        Ok(violation.max(0.0))
     }
 
     /// [`Self::check`] of `x` as it is.
@@ -853,6 +860,7 @@ impl<'m> PointCheck<'m> {
             return Err(format!("the point has {} of {n} values", x.len()));
         }
         let mut x = x[..n].to_vec();
+        let mut excess = 0.0f64;
         for (j, v) in x.iter_mut().enumerate() {
             let (l, u) = (self.lb[j], self.ub[j]);
             if !v.is_finite() {
@@ -871,15 +879,20 @@ impl<'m> PointCheck<'m> {
             {
                 return Err(format!("variable {j} is out of bounds"));
             }
+            excess = excess.max(l - *v).max(*v - u);
         }
         for i in 0..self.model.constraints.len() {
-            self.row(i, &x)?;
+            excess = excess.max(self.excess(i, &x)?);
         }
         let objective = self.value(0, &x) + self.correct(0);
         if !objective.is_finite() {
             return Err("the objective has no finite value".into());
         }
-        Ok(CheckedPoint { x, objective })
+        Ok(CheckedPoint {
+            x,
+            objective,
+            excess,
+        })
     }
 }
 
@@ -960,6 +973,17 @@ mod tests {
     }
 
     #[test]
+    fn a_point_says_by_how_much_it_misses_a_row() {
+        let sum = |a: &mut ExprArena, x, y| bin(a, BinOp::Add, x, y);
+        let bounds = [(0.0, 5.0), (0.0, 5.0)];
+        let m = model(VarType::Integer, bounds, ConstraintSense::Le, 3.0, sum);
+        let mut check = PointCheck::new(&m).unwrap();
+        assert_eq!(check.check(&[1.0, 2.0]).unwrap().excess, 0.0);
+        let over = check.check(&[1.0 + 5e-7, 2.0]).unwrap().excess;
+        assert!((over - 5e-7).abs() < 1e-12, "{over}");
+    }
+
+    #[test]
     fn integers_are_rounded_before_the_rows_are_judged() {
         // x - 1000 z <= 0 with z = 1e-6: the fraction would buy 1e-3 of slack.
         let m = model(
@@ -987,17 +1011,19 @@ mod tests {
     #[test]
     fn a_switched_row_is_judged_without_its_switch() {
         for constant_in_body in [false, true] {
-            let m = model(&[(0.0, 10.0, false), (0.0, 1.0, true)], |a, v| {
+            let rhs = if constant_in_body { 2.0 } else { 1e6 + 2.0 };
+            let body = |a: &mut ExprArena, x, y| {
                 let m = a.add(ExprNode::Constant(1e6));
-                let on = bin(a, BinOp::Mul, m, v[1]);
-                let sum = bin(a, BinOp::Add, v[0], on);
-                let (body, rhs) = if constant_in_body {
-                    (bin(a, BinOp::Sub, sum, m), 2.0)
+                let on = bin(a, BinOp::Mul, m, y);
+                let sum = bin(a, BinOp::Add, x, on);
+                if constant_in_body {
+                    bin(a, BinOp::Sub, sum, m)
                 } else {
-                    (sum, 1e6 + 2.0)
-                };
-                (v[0], vec![(body, ConstraintSense::Le, rhs)])
-            });
+                    sum
+                }
+            };
+            let bounds = [(0.0, 10.0), (0.0, 1.0)];
+            let m = model(VarType::Binary, bounds, ConstraintSense::Le, rhs, body);
             let ok = |on, x: f64, y| {
                 let mut check = PointCheck::new(&m).unwrap().switched(on);
                 check.check(&[x, y]).is_ok()
