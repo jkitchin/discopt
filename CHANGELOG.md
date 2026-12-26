@@ -79,6 +79,8 @@ The release procedure that produces these entries is documented in
     `NAME=VALUE`, and `-AMPL` speaks AMPL's solver protocol, for Pyomo among others. Install it with `cargo install --path crates/discopt-solver`.
     On four small models the whole process takes 0.02 to 0.06 s, and `discopt solve` 0.42 to 0.47 s, or 0.32 to 0.37 s with its daemon.
     `ModelFile::read` takes `.nl` files in the binary encoding too, which it refused.
+    `run_benchmarks.py --solvers discopt-solver,scip` runs it as it runs SCIP, one process per instance, and builds it first.
+    The runner now also holds an external solver's linear algebra to its `threads` option, without which SCIP was several times slower.
   - *A `wasm32-wasip1` build.* The whole crate compiles for the target and its tests run there in CI,
     under Node. It takes about twice the native time. A model nested more than 500 levels
     deep is refused, where it could overflow the stack on any platform.

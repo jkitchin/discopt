@@ -46,7 +46,7 @@ python discopt_benchmarks/run_benchmarks.py --gate phase1
 
 # Solver comparison
 python discopt_benchmarks/run_benchmarks.py --suite comparison \
-    --solvers discopt,baron,couenne,scip
+    --solvers discopt-solver,couenne,scip
 ```
 
 ### `benchmarks.toml` structure
@@ -104,7 +104,7 @@ Mirrors the Python API's `SolveResult` but adds benchmark metadata: `instance_na
 
 - **"Why did phase 2 gate fail?"** Read `reports/phase2_gate_report.md`: the regression table surfaces problems that solved under a previous commit but not now. Almost always traceable to a specific commit via git bisect on the failing instance.
 - **"My new MINLP category isn't in the suite."** Add a `TestProblem` entry in `discopt_benchmarks/benchmarks/problems/`. Register its category. If `known_optimum` is unknown, use `None` — the runner will still record discopt's answer but won't count against correctness.
-- **"How do I compare against BARON / SCIP / Couenne?"** `--solvers` flag. The runner shells out to each external solver via GAMS or direct binary. External solvers require their own license setup; document in `discopt_benchmarks/README.md`.
+- **"How do I compare against BARON / SCIP / Couenne?"** `--solvers` flag, with `discopt-solver` (the Rust command, timed as they are) for discopt. The runner shells out to each external solver via GAMS or direct binary. External solvers require their own license setup; document in `discopt_benchmarks/README.md`.
 - **"Performance profile is hard to read."** If the curves overlap near τ=1, use a log-x axis. The question the profile answers is "for what fraction of problems is this solver within τ of the best?". `ρ(1)` = fraction where this solver *is* the best.
 - **"Should I add OR-Lib instances?"** The suite's philosophy is "curated and meaningful, not exhaustive". Prefer adding instances that exercise a feature (e.g., a pure bilinear problem when testing AMP, a wide-bounds problem when testing Ipopt routing). Bulk imports dilute signal.
 - **"`incorrect_count > 0` — what do I do?"** Treat as a release blocker. `pytest python/tests/test_correctness.py -v` is the hard check at the unit level. If a benchmark instance is wrong, either (a) discopt has a real bug (debug and fix), (b) the registered `known_optimum` is wrong (verify with an external solver and update), (c) the tolerance is too tight for this ill-conditioned instance (re-category, don't loosen the global tolerance).

@@ -34,6 +34,8 @@ from benchmarks.runner import BenchmarkConfig, BenchmarkRunner, SolverConfig
 
 pytestmark = pytest.mark.unit
 
+BENCH = Path(__file__).resolve().parents[1]
+
 # Verbatim: /Applications/AMPL/baron pointpack02.nl  (maximize, true optimum +2.0)
 BARON_MAXIMIZE_STDOUT = (
     "BARON 25.12.10 (2025.12.10): 0 iterations, numerical difficulties.\n"
@@ -74,6 +76,10 @@ COUENNE_MAXIMIZE_STDOUT = (
 
 def _runner() -> BenchmarkRunner:
     return BenchmarkRunner(BenchmarkConfig(suite_name="unit"))
+
+
+def _parse(solver: str, stdout: str, instance: str):
+    return _runner()._parse_external_output(solver, instance, stdout, "", 1.0)
 
 
 def _baron_cfg() -> SolverConfig:
@@ -143,6 +149,67 @@ def test_claimed_success_without_an_objective_is_an_error():
         "couenne: Optimal\n",
     )
     assert res.status is SolveStatus.ERROR
+
+
+# Verbatim: discopt-solver -q pointpack02.nl  (maximize, true optimum +2.0)
+DISCOPT_SOLVER_STDOUT = """\
+status:    optimal
+objective: 1.9999999874755
+bound:     2.0000000000030007
+gap:       0.0000%
+nodes:     1
+time:      0.025 s
+solution:  (variables not 0)
+  x0 = 0.9999999987474598
+  x1 = 0.0000000012516312364508107
+  x2 = 0.9999999987480923
+  x3 = 0.000000001251907742214867
+  x4 = 1.9999999874755
+"""
+
+
+def _solver_entry(name: str) -> SolverConfig:
+    entry = tomllib.loads((BENCH / "config" / "benchmarks.toml").read_text())["solvers"][name]
+    return SolverConfig(
+        name=name,
+        command=entry["command"],
+        solver_type=entry["type"],
+        options=entry["options"],
+        build=entry["build"],
+    )
+
+
+def test_discopt_solver_result_is_parsed_in_the_original_sense():
+    r = _parse("discopt-solver", DISCOPT_SOLVER_STDOUT, "pointpack02")
+    assert r.status == SolveStatus.OPTIMAL and r.wall_time == 1.0
+    assert r.objective == pytest.approx(2.0, abs=1e-4)
+    assert r.objective - 1e-9 <= r.bound <= 2.001
+
+
+@pytest.mark.parametrize(
+    "status, expected",
+    [("infeasible", SolveStatus.INFEASIBLE), ("time_limit", SolveStatus.TIME_LIMIT)],
+)
+def test_discopt_solver_without_a_point(status, expected):
+    r = _parse("discopt-solver", f"status:    {status}\nnodes:     7\ntime:      0.1 s\n", "x")
+    assert r.status == expected and r.objective is None and r.node_count == 7
+
+
+def test_discopt_solver_without_a_result_is_an_error(capsys):
+    runner = _runner()
+    refusal = "discopt-solver: the model has a function that is not covered"
+    r = runner._parse_external_output("discopt-solver", "x", "", refusal, 0.1)
+    assert r.status == SolveStatus.ERROR and refusal in capsys.readouterr().out
+
+
+def test_discopt_solver_is_this_checkouts_build_with_the_configured_options():
+    """The path in the config is relative to the repository, and the options reach the solver:
+    SCIP runs on one thread, so it does too."""
+    solver = _solver_entry("discopt-solver")
+    cmd = _runner()._build_command(solver, "ex1221", time_limit=30)
+    assert cmd[0] == str(BENCH.parent / "target" / "release" / "discopt-solver")
+    assert solver.build[:2] == ["cargo", "build"]
+    assert {"time_limit=30", "threads=1", "rel_gap=0.0001"} <= set(cmd)
 
 
 def test_baron_command_is_an_absolute_path_not_a_bare_name():

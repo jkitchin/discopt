@@ -331,7 +331,7 @@ dev-machine solve. Rebuild the list from the lane's `slow-correctness-junit` art
 python discopt_benchmarks/run_benchmarks.py --suite smoke     # Quick sanity check
 python discopt_benchmarks/run_benchmarks.py --suite phase1    # Phase 1 validation
 python discopt_benchmarks/run_benchmarks.py --gate phase1     # Check phase gate criteria
-python discopt_benchmarks/run_benchmarks.py --suite comparison --solvers discopt,baron
+python discopt_benchmarks/run_benchmarks.py --suite comparison --solvers discopt-solver,scip
 ```
 
 The full-corpus discopt vs SCIP run (MINLPLib, 30 s) and how to check a
@@ -349,8 +349,13 @@ and reads `.nl` directly, so it runs in-harness:
 
 ```bash
 python -u discopt_benchmarks/run_benchmarks.py --suite global50 \
-    --solvers discopt,scip --report --output <out>.json
+    --solvers discopt-solver,scip --report --output <out>.json
 ```
+
+`discopt-solver` is the Rust command, one process per instance and timed as SCIP is. The
+runner builds it from this checkout first (`cargo`; `maturin develop` does not build it).
+The `discopt` column is `Model.solve()` in the runner's own Python process: for the phase
+gates, the baselines and the per-layer times, not for a comparison with SCIP.
 
 **Step 2 — BARON, via GAMS only.** `/Applications/AMPL/baron` is **DEMO-LICENSED
 (10 variables, 10 constraints)** and silently refuses anything larger. The full
