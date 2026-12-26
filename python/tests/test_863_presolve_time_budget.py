@@ -233,6 +233,8 @@ def test_an_infinite_time_limit_reaches_the_fbbt_call_as_unlimited(monkeypatch):
     """
     import discopt.solvers._root_presolve as rp
 
+    # The spatial crate (#2610) has a presolve of its own and never makes this call.
+    monkeypatch.setenv("DISCOPT_SPATIAL_CRATE", "0")
     seen: list[object] = []
     real = rp.tighten_root_bounds_with_fbbt
 

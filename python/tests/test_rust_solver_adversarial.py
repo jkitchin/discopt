@@ -412,3 +412,81 @@ def test_a_bound_past_a_rounded_objective_is_no_error():
     assert r.bound is None or r.bound <= 2.0
     if r.gap_certified:
         assert r.objective == pytest.approx(2.0)
+
+
+# `.nl` files: what is not read makes another model.
+
+_NL = """g3 1 1 0
+ 1 1 1 0 0
+ 0 0
+ 0 0
+ 0 0 0
+ 0 0 0 1
+ 0 0 0 0 0
+ 1 1
+ 0 0
+ 0 0 0 0 0
+C0
+n0
+O0 0
+n0
+r
+2 3
+b
+0 1 10
+G0 1
+0 1
+J0 1
+0 1
+"""  # min x, x >= 3, x in [1, 10]
+
+
+def _nl_file(tmp_path, *changes):
+    text = _NL
+    for old, new in changes:
+        assert text.count(old) == 1
+        text = text.replace(old, new)
+    path = tmp_path / "model.nl"
+    path.write_text(text)
+    return str(path)
+
+
+@rust_solver
+@both_routes
+def test_nl_reads_comments_and_the_first_objective(tmp_path, solver):
+    # Both kinds of file are valid. The comments were an error; the second objective, a
+    # maximum, turned the first one round, and 10 was certified.
+    two = [("1 1 1 0 0", "1 1 2 0 0"), ("O0 0\nn0\n", "O0 0\nn0\nO1 1\nv0\n")]
+    comments = [("C0\n", "C0\t#row\n"), ("J0 1\n", "J0 1\t#row\n")]
+    for changes in ([], comments, two):
+        r = dm.from_nl(_nl_file(tmp_path, *changes)).solve(solver=solver, time_limit=30)
+        assert r.status == "optimal"
+        assert r.objective == pytest.approx(3.0)
+
+
+@pytest.mark.parametrize(
+    ("changes", "message"),
+    [
+        # x >= 5 or x <= 2: read past, and 3 was certified for a truth of 5.
+        ([("J0 1\n0 1\n", "J0 1\n0 1\nL0\no20\no28\nv0\nn5\no23\nv0\nn2\n")], "logical"),
+        ([("1 1 1 0 0\n", "1 1 1 0 0 1\n")], "logical"),
+        ([("J0 1\n0 1\n", "")], "cut short"),
+        ([("2 3\n", "2\n")], "malformed"),
+        ([("J0 1\n0 1\n", "J0 1\n0 1\n0 4\n")], "unknown segment"),
+        ([("J0 1\n0 1\n", "J0 1\n7 1\n")], "out of range"),
+        ([("C0\n", "C4\n")], "out of range"),
+        ([("J0 1\n", "J0 77777777777777\n")], "cut short"),
+        ([("1 1 1 0 0\n", "99999999999999 1 1 0 0\n")], "variables"),
+        ([("0 0 0 0 0\n 1 1\n", "0 5 0 0 0\n 1 1\n")], "integer variables"),
+        ([("J0 1\n0 1\n", "J0 1\n0 nan\n")], "f64"),
+    ],
+)
+def test_nl_file_that_is_not_understood_is_an_error(tmp_path, changes, message):
+    with pytest.raises(ValueError, match=message):
+        dm.from_nl(_nl_file(tmp_path, *changes))
+
+
+def test_nl_deep_expression_does_not_end_the_process(tmp_path):
+    # The reader called itself for each operator: 400000 of them overflowed the stack.
+    deep = "O0 0\n" + "o16\n" * 400_000 + "v0\n"
+    dm.from_nl(_nl_file(tmp_path, ("O0 0\nn0\n", deep)))

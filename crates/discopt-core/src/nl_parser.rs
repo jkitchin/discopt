@@ -139,7 +139,7 @@ struct LineReader<'a> {
 impl<'a> LineReader<'a> {
     fn new(input: &'a str) -> Self {
         Self {
-            lines: input.lines().collect(),
+            lines: input.lines().map(without_comment).collect(),
             pos: 0,
         }
     }
@@ -156,6 +156,49 @@ impl<'a> LineReader<'a> {
     fn has_more(&self) -> bool {
         self.pos < self.lines.len()
     }
+
+    /// How many lines are to follow, by the count `s` of the file. Not more than there are:
+    /// a count is also what gets allocated.
+    fn count(&self, s: &str) -> Result<usize, NlParseError> {
+        let (count, left) = (parse_usize(s)?, self.lines.len() - self.pos);
+        if count > left {
+            return Err(NlParseError::Parse(format!(
+                "{count} entries announced and {left} lines left: the file is cut short or damaged"
+            )));
+        }
+        Ok(count)
+    }
+
+    /// `count` lines of an index below `end` and a number, the entries of `what`.
+    fn pairs(
+        &mut self,
+        count: usize,
+        end: usize,
+        what: &str,
+    ) -> Result<Vec<(usize, f64)>, NlParseError> {
+        (0..count)
+            .map(|_| {
+                let line = self.next_line()?;
+                let [index, value] = split_ws(line)[..] else {
+                    return Err(malformed(what, line));
+                };
+                Ok((parse_index(index, end, what)?, parse_finite(value)?))
+            })
+            .collect()
+    }
+}
+
+/// `line` up to a comment, which AMPL and Pyomo write on request.
+fn without_comment(line: &str) -> &str {
+    let starts = |&(at, _): &(usize, &str)| {
+        (line[..at].chars().next_back()).is_none_or(|before| before.is_whitespace())
+    };
+    let at = line.match_indices('#').find(starts);
+    at.map_or(line, |(at, _)| &line[..at])
+}
+
+fn malformed(what: &str, line: &str) -> NlParseError {
+    NlParseError::Parse(format!("{what}: malformed line '{line}'"))
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -174,10 +217,30 @@ fn parse_i32(s: &str) -> Result<i32, NlParseError> {
         .map_err(|_| NlParseError::Parse(format!("expected i32, got '{s}'")))
 }
 
+/// A number or an infinity.
 fn parse_f64(s: &str) -> Result<f64, NlParseError> {
-    s.trim()
-        .parse::<f64>()
-        .map_err(|_| NlParseError::Parse(format!("expected f64, got '{s}'")))
+    match s.trim().parse::<f64>() {
+        Ok(v) if !v.is_nan() => Ok(v),
+        _ => Err(NlParseError::Parse(format!("expected f64, got '{s}'"))),
+    }
+}
+
+fn parse_finite(s: &str) -> Result<f64, NlParseError> {
+    match parse_f64(s)? {
+        v if v.is_finite() => Ok(v),
+        _ => Err(NlParseError::Parse(format!(
+            "'{s}' where a finite number is needed"
+        ))),
+    }
+}
+
+fn parse_index(s: &str, end: usize, what: &str) -> Result<usize, NlParseError> {
+    match parse_usize(s)? {
+        index if index < end => Ok(index),
+        index => Err(NlParseError::Parse(format!(
+            "{what}: index {index} out of range, there are {end}"
+        ))),
+    }
 }
 
 fn split_ws(line: &str) -> Vec<&str> {
@@ -215,6 +278,10 @@ fn parse_header(reader: &mut LineReader<'_>) -> Result<NlHeader, NlParseError> {
     let n_objectives = parse_usize(t1[2])?;
     let n_ranges = parse_usize(t1[3])?;
     let n_eqns = parse_usize(t1[4])?;
+    // Never read past: without them it is another model.
+    if t1.get(5).map_or(Ok(0), |n| parse_usize(n))? > 0 {
+        return Err(logical_constraint());
+    }
 
     // Line 2: n_nonlinear_constraints n_nonlinear_objectives
     let l2 = reader.next_line()?;
@@ -360,371 +427,199 @@ fn parse_header(reader: &mut LineReader<'_>) -> Result<NlHeader, NlParseError> {
 // Expression DAG parsing
 // ─────────────────────────────────────────────────────────────
 
-/// Parse one expression from the opcode stream. Reads lines from `reader`
-/// and inserts nodes into `arena`, returning the root ExprId.
+/// What an opcode builds from its operands.
+#[derive(Clone, Copy)]
+enum Operator {
+    Unary(UnOp),
+    Binary(BinOp),
+    /// `base ^ 2`, the 2 not written.
+    Square,
+    Call(MathFunc),
+    /// The least or greatest of a list. `Min` and `Max` of the IR are binary: a list is a
+    /// tree of them that leans left.
+    Fold(MathFunc),
+    Sum,
+}
+
+impl Operator {
+    /// The number of operands. `None` where it is on the line after the opcode.
+    fn operands(self) -> Option<usize> {
+        match self {
+            Operator::Unary(_) | Operator::Square | Operator::Call(_) => Some(1),
+            Operator::Binary(_) => Some(2),
+            Operator::Fold(_) | Operator::Sum => None,
+        }
+    }
+
+    /// Opcodes from Gay, "Writing .nl Files", 2005, Table 4; o76 to o78 as in Couenne's
+    /// nl2e.cpp (OP1POW, OP2POW, OPCPOW).
+    fn of(opcode: i32) -> Result<Operator, NlParseError> {
+        use Operator::{Binary, Call, Fold, Square, Sum, Unary};
+        // No sound form in the IR: refused, and not replaced by another operator.
+        Ok(match opcode {
+            0 => Binary(BinOp::Add),
+            1 => Binary(BinOp::Sub),
+            2 => Binary(BinOp::Mul),
+            3 => Binary(BinOp::Div),
+            5 | 76 | 78 => Binary(BinOp::Pow),
+            11 => Fold(MathFunc::Min),
+            12 => Fold(MathFunc::Max),
+            13 => {
+                return Err(NlParseError::UnsupportedOpcode {
+                    name: "floor",
+                    opcode,
+                })
+            }
+            14 => {
+                return Err(NlParseError::UnsupportedOpcode {
+                    name: "ceil",
+                    opcode,
+                })
+            }
+            15 => Call(MathFunc::Abs),
+            16 => Unary(UnOp::Neg),
+            35 => return Err(NlParseError::UnsupportedOpcode { name: "if", opcode }),
+            37 => Call(MathFunc::Tanh),
+            38 => Call(MathFunc::Tan),
+            39 => Call(MathFunc::Sqrt),
+            40 => Call(MathFunc::Sinh),
+            41 => Call(MathFunc::Sin),
+            42 => Call(MathFunc::Log10),
+            43 => Call(MathFunc::Log),
+            44 => Call(MathFunc::Exp),
+            45 => Call(MathFunc::Cosh),
+            46 => Call(MathFunc::Cos),
+            47 => Call(MathFunc::Atanh),
+            48 => {
+                return Err(NlParseError::UnsupportedOpcode {
+                    name: "atan2",
+                    opcode,
+                })
+            }
+            49 => Call(MathFunc::Atan),
+            50 => Call(MathFunc::Asinh),
+            51 => Call(MathFunc::Asin),
+            52 => Call(MathFunc::Acosh),
+            53 => Call(MathFunc::Acos),
+            54 => Sum,
+            55 => {
+                return Err(NlParseError::UnsupportedOpcode {
+                    name: "intdiv",
+                    opcode,
+                })
+            }
+            57 => {
+                return Err(NlParseError::UnsupportedOpcode {
+                    name: "round",
+                    opcode,
+                })
+            }
+            58 => {
+                return Err(NlParseError::UnsupportedOpcode {
+                    name: "trunc",
+                    opcode,
+                })
+            }
+            77 => Square,
+            _ => return Err(NlParseError::UnknownOpcode(opcode)),
+        })
+    }
+
+    fn build(self, args: Vec<ExprId>, arena: &mut ExprArena) -> ExprId {
+        let node = match self {
+            Operator::Unary(op) => ExprNode::UnaryOp {
+                op,
+                operand: args[0],
+            },
+            Operator::Binary(op) => ExprNode::BinaryOp {
+                op,
+                left: args[0],
+                right: args[1],
+            },
+            Operator::Square => ExprNode::BinaryOp {
+                op: BinOp::Pow,
+                left: args[0],
+                right: arena.intern(ExprNode::Constant(2.0)),
+            },
+            Operator::Call(func) => ExprNode::FunctionCall { func, args },
+            Operator::Fold(_) => return args[0],
+            Operator::Sum => ExprNode::SumOver { terms: args },
+        };
+        arena.intern(node)
+    }
+}
+
+/// Parse one expression from the opcode stream: reads lines from `reader`, inserts nodes
+/// into `arena` and returns the root. The operators that are open are on a list and not on
+/// the call stack, which a deep expression overflows.
 fn parse_expr(
     reader: &mut LineReader<'_>,
     arena: &mut ExprArena,
     var_nodes: &[ExprId],
 ) -> Result<ExprId, NlParseError> {
-    let line = reader.next_line()?;
-    let line = line.trim();
-
-    // Numeric constant: n<value>
-    if let Some(rest) = line.strip_prefix('n') {
-        let val = parse_f64(rest)?;
-        return Ok(arena.intern(ExprNode::Constant(val)));
-    }
-
-    // Variable reference: v<index>
-    if let Some(rest) = line.strip_prefix('v') {
-        let idx = parse_usize(rest)?;
-        if idx < var_nodes.len() {
-            return Ok(var_nodes[idx]);
-        }
-        return Err(NlParseError::Parse(format!(
-            "variable index {idx} out of range (n_vars={})",
-            var_nodes.len()
-        )));
-    }
-
-    // Opcode: o<number>
-    if let Some(rest) = line.strip_prefix('o') {
-        let opcode = parse_i32(rest)?;
-        return parse_opcode(opcode, reader, arena, var_nodes);
-    }
-
-    Err(NlParseError::Parse(format!(
-        "unexpected expression line: '{line}'"
-    )))
-}
-
-/// Parse an expression given its opcode. The opcode line has already been
-/// consumed; the reader is positioned at the first operand.
-fn parse_opcode(
-    opcode: i32,
-    reader: &mut LineReader<'_>,
-    arena: &mut ExprArena,
-    var_nodes: &[ExprId],
-) -> Result<ExprId, NlParseError> {
-    match opcode {
-        // Binary operators
-        0 => {
-            // o0: add
-            let left = parse_expr(reader, arena, var_nodes)?;
-            let right = parse_expr(reader, arena, var_nodes)?;
-            Ok(arena.intern(ExprNode::BinaryOp {
-                op: BinOp::Add,
-                left,
-                right,
-            }))
-        }
-        1 => {
-            // o1: subtract
-            let left = parse_expr(reader, arena, var_nodes)?;
-            let right = parse_expr(reader, arena, var_nodes)?;
-            Ok(arena.intern(ExprNode::BinaryOp {
-                op: BinOp::Sub,
-                left,
-                right,
-            }))
-        }
-        2 => {
-            // o2: multiply
-            let left = parse_expr(reader, arena, var_nodes)?;
-            let right = parse_expr(reader, arena, var_nodes)?;
-            Ok(arena.intern(ExprNode::BinaryOp {
-                op: BinOp::Mul,
-                left,
-                right,
-            }))
-        }
-        3 => {
-            // o3: divide
-            let left = parse_expr(reader, arena, var_nodes)?;
-            let right = parse_expr(reader, arena, var_nodes)?;
-            Ok(arena.intern(ExprNode::BinaryOp {
-                op: BinOp::Div,
-                left,
-                right,
-            }))
-        }
-        5 => {
-            // o5: power
-            let base = parse_expr(reader, arena, var_nodes)?;
-            let exp = parse_expr(reader, arena, var_nodes)?;
-            Ok(arena.intern(ExprNode::BinaryOp {
-                op: BinOp::Pow,
-                left: base,
-                right: exp,
-            }))
-        }
-        // Unary negation
-        16 => {
-            // o16: unary negation
-            let operand = parse_expr(reader, arena, var_nodes)?;
-            Ok(arena.intern(ExprNode::UnaryOp {
-                op: UnOp::Neg,
-                operand,
-            }))
-        }
-        // ── Unary operators (class 1) ──
-        // Opcode table from Gay, "Writing .nl Files", 2005, Table 4.
-        37 => {
-            // o37: tanh
-            let arg = parse_expr(reader, arena, var_nodes)?;
-            Ok(arena.intern(ExprNode::FunctionCall {
-                func: MathFunc::Tanh,
-                args: vec![arg],
-            }))
-        }
-        38 => {
-            // o38: tan
-            let arg = parse_expr(reader, arena, var_nodes)?;
-            Ok(arena.intern(ExprNode::FunctionCall {
-                func: MathFunc::Tan,
-                args: vec![arg],
-            }))
-        }
-        39 => {
-            // o39: sqrt
-            let arg = parse_expr(reader, arena, var_nodes)?;
-            Ok(arena.intern(ExprNode::FunctionCall {
-                func: MathFunc::Sqrt,
-                args: vec![arg],
-            }))
-        }
-        40 => {
-            // o40: sinh
-            let arg = parse_expr(reader, arena, var_nodes)?;
-            Ok(arena.intern(ExprNode::FunctionCall {
-                func: MathFunc::Sinh,
-                args: vec![arg],
-            }))
-        }
-        41 => {
-            // o41: sin
-            let arg = parse_expr(reader, arena, var_nodes)?;
-            Ok(arena.intern(ExprNode::FunctionCall {
-                func: MathFunc::Sin,
-                args: vec![arg],
-            }))
-        }
-        42 => {
-            // o42: log10
-            let arg = parse_expr(reader, arena, var_nodes)?;
-            Ok(arena.intern(ExprNode::FunctionCall {
-                func: MathFunc::Log10,
-                args: vec![arg],
-            }))
-        }
-        43 => {
-            // o43: log (natural)
-            let arg = parse_expr(reader, arena, var_nodes)?;
-            Ok(arena.intern(ExprNode::FunctionCall {
-                func: MathFunc::Log,
-                args: vec![arg],
-            }))
-        }
-        44 => {
-            // o44: exp
-            let arg = parse_expr(reader, arena, var_nodes)?;
-            Ok(arena.intern(ExprNode::FunctionCall {
-                func: MathFunc::Exp,
-                args: vec![arg],
-            }))
-        }
-        45 => {
-            // o45: cosh
-            let arg = parse_expr(reader, arena, var_nodes)?;
-            Ok(arena.intern(ExprNode::FunctionCall {
-                func: MathFunc::Cosh,
-                args: vec![arg],
-            }))
-        }
-        46 => {
-            // o46: cos
-            let arg = parse_expr(reader, arena, var_nodes)?;
-            Ok(arena.intern(ExprNode::FunctionCall {
-                func: MathFunc::Cos,
-                args: vec![arg],
-            }))
-        }
-        47 => {
-            // o47: atanh
-            let arg = parse_expr(reader, arena, var_nodes)?;
-            Ok(arena.intern(ExprNode::FunctionCall {
-                func: MathFunc::Atanh,
-                args: vec![arg],
-            }))
-        }
-        49 => {
-            // o49: atan
-            let arg = parse_expr(reader, arena, var_nodes)?;
-            Ok(arena.intern(ExprNode::FunctionCall {
-                func: MathFunc::Atan,
-                args: vec![arg],
-            }))
-        }
-        50 => {
-            // o50: asinh
-            let arg = parse_expr(reader, arena, var_nodes)?;
-            Ok(arena.intern(ExprNode::FunctionCall {
-                func: MathFunc::Asinh,
-                args: vec![arg],
-            }))
-        }
-        51 => {
-            // o51: asin
-            let arg = parse_expr(reader, arena, var_nodes)?;
-            Ok(arena.intern(ExprNode::FunctionCall {
-                func: MathFunc::Asin,
-                args: vec![arg],
-            }))
-        }
-        52 => {
-            // o52: acosh
-            let arg = parse_expr(reader, arena, var_nodes)?;
-            Ok(arena.intern(ExprNode::FunctionCall {
-                func: MathFunc::Acosh,
-                args: vec![arg],
-            }))
-        }
-        53 => {
-            // o53: acos
-            let arg = parse_expr(reader, arena, var_nodes)?;
-            Ok(arena.intern(ExprNode::FunctionCall {
-                func: MathFunc::Acos,
-                args: vec![arg],
-            }))
-        }
-        // ── N-ary operators (class 3) ──
-        54 => {
-            // o54: sum of n args
-            let count_line = reader.next_line()?;
-            let count = parse_usize(count_line.trim())?;
-            let mut terms = Vec::with_capacity(count);
-            for _ in 0..count {
-                terms.push(parse_expr(reader, arena, var_nodes)?);
+    // Each with the number of operands to come and those read.
+    let mut open: Vec<(Operator, usize, Vec<ExprId>)> = Vec::new();
+    loop {
+        let line = reader.next_line()?.trim();
+        let mut value = if let Some(rest) = line.strip_prefix('n') {
+            arena.intern(ExprNode::Constant(parse_finite(rest)?))
+        } else if let Some(rest) = line.strip_prefix('v') {
+            var_nodes[parse_index(rest, var_nodes.len(), "a variable of an expression")?]
+        } else if let Some(rest) = line.strip_prefix('o') {
+            let opcode = parse_i32(rest)?;
+            let operator = Operator::of(opcode)?;
+            let count = match operator.operands() {
+                Some(count) => count,
+                None => {
+                    let line = reader.next_line()?;
+                    reader.count(line)?
+                }
+            };
+            if count > 0 {
+                open.push((operator, count, Vec::with_capacity(count)));
+                continue;
             }
-            Ok(arena.intern(ExprNode::SumOver { terms }))
-        }
-        // o11: minlist / o12: maxlist — n-ary min/max. Same wire format as o54
-        // (a count line, then that many operand expressions). The IR's Min/Max
-        // functions are evaluated as strictly BINARY (args[0], args[1]) in every
-        // consumer (evaluate/evaluate_node/FBBT), so an n-ary FunctionCall would
-        // silently drop args[2..] — a silent misparse. We therefore fold the list
-        // into a left-nested tree of binary Min/Max, which is exactly equivalent
-        // and uses only the sound binary semantics. (C-8)
-        11 | 12 => {
-            let count_line = reader.next_line()?;
-            let count = parse_usize(count_line.trim())?;
-            if count == 0 {
+            if !matches!(operator, Operator::Sum) {
                 return Err(NlParseError::Parse(format!(
                     "min/max list (o{opcode}) with zero arguments"
                 )));
             }
-            let func = if opcode == 11 {
-                MathFunc::Min
-            } else {
-                MathFunc::Max
+            operator.build(Vec::new(), arena)
+        } else {
+            return Err(NlParseError::Parse(format!(
+                "unexpected expression line: '{line}'"
+            )));
+        };
+        // `value` may be the last operand of the operator it is in, and that one of the next.
+        loop {
+            let Some((operator, left, args)) = open.last_mut() else {
+                return Ok(value);
             };
-            let mut acc = parse_expr(reader, arena, var_nodes)?;
-            for _ in 1..count {
-                let next = parse_expr(reader, arena, var_nodes)?;
-                acc = arena.intern(ExprNode::FunctionCall {
-                    func,
-                    args: vec![acc, next],
-                });
+            match (operator, &mut args[..]) {
+                (&mut Operator::Fold(func), [acc]) => {
+                    *acc = arena.intern(ExprNode::FunctionCall {
+                        func,
+                        args: vec![*acc, value],
+                    });
+                }
+                _ => args.push(value),
             }
-            Ok(acc)
+            *left -= 1;
+            if *left > 0 {
+                break;
+            }
+            let (operator, _, args) = open.pop().expect("just seen");
+            value = operator.build(args, arena);
         }
-        // ── Power forms (class 2/1) — all map to BinOp::Pow (C-8). ──
-        // The .nl operand order (Gay, "Writing .nl Files"; cf. Couenne nl2e.cpp
-        // OP1POW/OP2POW/OPCPOW): o76 = base^const (base expr then constant power),
-        // o77 = base^2 (unary), o78 = const^exp (constant base then exponent expr).
-        // Constants arrive as ordinary `n<value>` leaves via parse_expr.
-        76 => {
-            // o76 OP1POW: base ^ constant-power
-            let base = parse_expr(reader, arena, var_nodes)?;
-            let exp = parse_expr(reader, arena, var_nodes)?;
-            Ok(arena.intern(ExprNode::BinaryOp {
-                op: BinOp::Pow,
-                left: base,
-                right: exp,
-            }))
-        }
-        77 => {
-            // o77 OP2POW: base ^ 2 (unary)
-            let base = parse_expr(reader, arena, var_nodes)?;
-            let two = arena.intern(ExprNode::Constant(2.0));
-            Ok(arena.intern(ExprNode::BinaryOp {
-                op: BinOp::Pow,
-                left: base,
-                right: two,
-            }))
-        }
-        78 => {
-            // o78 OPCPOW: constant-base ^ exponent
-            let base = parse_expr(reader, arena, var_nodes)?;
-            let exp = parse_expr(reader, arena, var_nodes)?;
-            Ok(arena.intern(ExprNode::BinaryOp {
-                op: BinOp::Pow,
-                left: base,
-                right: exp,
-            }))
-        }
-        // o48 atan2 (binary) and o35 if-then-else (ternary) have no sound IR
-        // representation — refuse loudly rather than drop operands or misuse the
-        // single-argument atan. (C-8; mirrors the C-5 refusal policy.) The error
-        // aborts the parse, so we deliberately do NOT consume operands.
-        48 => Err(NlParseError::UnsupportedOpcode {
-            name: "atan2",
-            opcode: 48,
-        }),
-        35 => Err(NlParseError::UnsupportedOpcode {
-            name: "if",
-            opcode: 35,
-        }),
-        // ── Binary operators (class 2) ──
-        //
-        // C-5: floor/ceil/round/trunc/intdiv have NO sound representation in the IR.
-        // Previously each of these was silently rewritten to a *different* operator
-        // (identity for floor/ceil/round/trunc; real Div for intdiv), which makes the
-        // solver certify the optimum of a different problem than the user posed. We now
-        // refuse loudly (UnsupportedOpcode) so the solve errors instead of returning a
-        // false certificate. Real support would require IR + relaxation work (out of
-        // scope). The error aborts the parse, so we deliberately do NOT consume operands.
-        55 => Err(NlParseError::UnsupportedOpcode {
-            name: "intdiv",
-            opcode: 55,
-        }),
-        57 => Err(NlParseError::UnsupportedOpcode {
-            name: "round",
-            opcode: 57,
-        }),
-        58 => Err(NlParseError::UnsupportedOpcode {
-            name: "trunc",
-            opcode: 58,
-        }),
-        13 => Err(NlParseError::UnsupportedOpcode {
-            name: "floor",
-            opcode: 13,
-        }),
-        14 => Err(NlParseError::UnsupportedOpcode {
-            name: "ceil",
-            opcode: 14,
-        }),
-        15 => {
-            // o15: abs
-            let arg = parse_expr(reader, arena, var_nodes)?;
-            Ok(arena.intern(ExprNode::FunctionCall {
-                func: MathFunc::Abs,
-                args: vec![arg],
-            }))
-        }
-        _ => Err(NlParseError::UnknownOpcode(opcode)),
     }
+}
+
+fn logical_constraint() -> NlParseError {
+    NlParseError::Parse(
+        "the file has logical constraints (`L` segments), which are not supported; without \
+         them it would be another model"
+            .to_string(),
+    )
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -798,6 +693,64 @@ pub fn parse_nl_with_complementarity(
     parse_nl_full(content).map(|parsed| (parsed.model, parsed.complementarities))
 }
 
+/// The sum of `coeff * var_nodes[index]`, `None` where nothing is left of it.
+fn build_linear(
+    terms: &[(usize, f64)],
+    arena: &mut ExprArena,
+    var_nodes: &[ExprId],
+) -> Option<ExprId> {
+    let mut lin_terms: Vec<ExprId> = Vec::with_capacity(terms.len());
+    for &(vi, coeff) in terms.iter().filter(|term| term.1 != 0.0) {
+        let var = var_nodes[vi];
+        lin_terms.push(if coeff == 1.0 {
+            var
+        } else if coeff == -1.0 {
+            arena.intern(ExprNode::UnaryOp {
+                op: UnOp::Neg,
+                operand: var,
+            })
+        } else {
+            let c = arena.intern(ExprNode::Constant(coeff));
+            arena.intern(ExprNode::BinaryOp {
+                op: BinOp::Mul,
+                left: c,
+                right: var,
+            })
+        });
+    }
+    match lin_terms.len() {
+        0 => None,
+        1 => Some(lin_terms[0]),
+        _ => Some(arena.intern(ExprNode::SumOver { terms: lin_terms })),
+    }
+}
+
+/// A line of the `b` or the `r` segment.
+struct Bounds {
+    kind: u8,
+    lb: f64,
+    ub: f64,
+}
+
+impl Bounds {
+    fn of(line: &str, what: &str) -> Result<Bounds, NlParseError> {
+        let (inf, number) = (f64::INFINITY, parse_f64);
+        let (lb, ub) = match split_ws(line)[..] {
+            ["0", lb, ub] => (number(lb)?, number(ub)?),
+            ["1", ub] => (-inf, number(ub)?),
+            ["2", lb] => (number(lb)?, inf),
+            ["3"] => (-inf, inf),
+            ["4", value] => (number(value)?, number(value)?),
+            _ => return Err(malformed(what, line)),
+        };
+        Ok(Bounds {
+            kind: line.trim().as_bytes()[0],
+            lb,
+            ub,
+        })
+    }
+}
+
 /// Parse a text-mode .nl file into a [`ParsedNl`] — the model plus the
 /// column-indexed and relation data that does not belong inside `ModelRepr`.
 pub fn parse_nl_full(content: &str) -> Result<ParsedNl, NlParseError> {
@@ -807,6 +760,14 @@ pub fn parse_nl_full(content: &str) -> Result<ParsedNl, NlParseError> {
     let n_vars = header.n_vars;
     let n_constraints = header.n_constraints;
     let n_objectives = header.n_objectives;
+    // Each has a line of its own, at least the one that starts its segment.
+    if n_vars.max(n_constraints).max(n_objectives) > reader.lines.len() {
+        return Err(NlParseError::InvalidHeader(format!(
+            "{n_vars} variables, {n_constraints} constraints and {n_objectives} objectives in a \
+             file of {} lines",
+            reader.lines.len()
+        )));
+    }
 
     let mut arena = ExprArena::with_capacity(n_vars + n_constraints * 2 + 64);
 
@@ -903,8 +864,16 @@ pub fn parse_nl_full(content: &str) -> Result<ParsedNl, NlParseError> {
 
     // Mark linear binary vars: last (n_linear_binary + n_linear_integer) vars
     // with binary first then integer.
-    let n_discrete = header.n_linear_binary_vars + header.n_linear_integer_vars;
-    if n_discrete > 0 && n_vars >= n_discrete {
+    let misfit = |group: &str| {
+        Err(NlParseError::InvalidHeader(format!(
+            "more integer variables than variables {group}"
+        )))
+    };
+    let n_discrete = (header.n_linear_binary_vars).saturating_add(header.n_linear_integer_vars);
+    if n_discrete > n_vars {
+        return misfit("in all");
+    }
+    if n_discrete > 0 {
         let start_binary = n_vars - n_discrete;
         for vt in var_types
             .iter_mut()
@@ -935,9 +904,17 @@ pub fn parse_nl_full(content: &str) -> Result<ParsedNl, NlParseError> {
     let nlvbi = header.n_nl_integer_vars_in_both;
     let nlvci = header.n_nl_integer_vars_in_cons;
     let nlvoi = header.n_nl_integer_vars_in_objs;
+    if nlvb.max(nlvc).max(nlvo) > n_vars {
+        return Err(NlParseError::InvalidHeader(
+            "more nonlinear variables than variables".to_string(),
+        ));
+    }
 
     // Last nlvbi of the nlvb group
-    if nlvbi > 0 && nlvb >= nlvbi {
+    if nlvbi > nlvb {
+        return misfit("in both objectives and constraints");
+    }
+    if nlvbi > 0 {
         let start = nlvb - nlvbi;
         for vt in var_types.iter_mut().skip(start).take(nlvbi) {
             *vt = VarType::Integer;
@@ -945,14 +922,11 @@ pub fn parse_nl_full(content: &str) -> Result<ParsedNl, NlParseError> {
     }
 
     // Last nlvci of the (nlvc - nlvb) group (starts at nlvb)
-    if nlvci > 0 && nlvc > nlvb {
-        let group_size = nlvc - nlvb;
-        if group_size >= nlvci {
-            let start = nlvb + group_size - nlvci;
-            for vt in var_types.iter_mut().skip(start).take(nlvci) {
-                *vt = VarType::Integer;
-            }
-        }
+    if nlvci > nlvc.saturating_sub(nlvb) {
+        return misfit("in constraints only");
+    }
+    for vt in var_types.iter_mut().skip(nlvc - nlvci).take(nlvci) {
+        *vt = VarType::Integer;
     }
 
     // Last nlvoi of the objective-only nonlinear group. The group's bounds depend
@@ -964,7 +938,10 @@ pub fn parse_nl_full(content: &str) -> Result<ParsedNl, NlParseError> {
     //     out of range here, silently leaving the variables continuous — which on
     //     ex1252a relaxed its 3 binaries (b22..b24) to [0,1], enlarging the feasible
     //     set and yielding a *false-feasible* incumbent below the true optimum.
-    if nlvoi > 0 && nlvo > nlvb {
+    if nlvoi > nlvo.saturating_sub(nlvb) {
+        return misfit("in objectives only");
+    }
+    if nlvoi > 0 {
         let (obj_only_start, obj_only_end) = if nlvo > nlvc {
             (nlvc, nlvo)
         } else {
@@ -972,226 +949,118 @@ pub fn parse_nl_full(content: &str) -> Result<ParsedNl, NlParseError> {
             (s, s + (nlvo - nlvb))
         };
         let group_size = obj_only_end.saturating_sub(obj_only_start);
-        if group_size >= nlvoi && obj_only_end <= n_vars {
-            let start = obj_only_end - nlvoi;
-            for vt in var_types.iter_mut().skip(start).take(nlvoi) {
-                *vt = VarType::Integer;
-            }
+        if group_size < nlvoi || obj_only_end > n_vars {
+            return misfit("in objectives only");
+        }
+        let start = obj_only_end - nlvoi;
+        for vt in var_types.iter_mut().skip(start).take(nlvoi) {
+            *vt = VarType::Integer;
         }
     }
 
-    // Parse remaining segments.
-    while reader.has_more() {
-        let line = reader.next_line()?;
-        let line = line.trim();
+    // Nonzeros of the `J` and `G` segments, for the counts of the header.
+    let mut nonzeros = [0usize; 2];
+    let mut bounds_seen = [false; 2];
 
+    // Parse remaining segments. One that is not known, or not whole, is an error: what is
+    // left out makes another model, and its optimum is no answer to this one.
+    while reader.has_more() {
+        let line = reader.next_line()?.trim();
         if line.is_empty() {
             continue;
         }
+        let kind = line.as_bytes()[0];
+        let parts = split_ws(line.get(1..).unwrap_or_default());
+        let part = |k: usize| {
+            parts
+                .get(k)
+                .copied()
+                .ok_or_else(|| malformed("segment", line))
+        };
 
-        let first_char = line.as_bytes()[0];
-
-        match first_char {
+        match kind {
             b'C' => {
                 // Constraint nonlinear expression: C<index>
-                let idx = parse_usize(&line[1..])?;
-                let expr = parse_expr(&mut reader, &mut arena, &var_nodes)?;
-                if idx < n_constraints {
-                    nl_con_exprs[idx] = Some(expr);
+                let at = &mut nl_con_exprs[parse_index(part(0)?, n_constraints, "`C` segment")?];
+                if at.is_some() {
+                    return Err(malformed("second expression of a constraint", line));
                 }
+                *at = Some(parse_expr(&mut reader, &mut arena, &var_nodes)?);
             }
+            b'L' => return Err(logical_constraint()),
             b'O' => {
                 // Objective expression: O<index> <sense>
                 // sense: 0 = minimize, 1 = maximize
-                let parts = split_ws(&line[1..]);
-                let obj_idx = parse_usize(parts[0])?;
-                if parts.len() > 1 {
-                    let sense_val = parse_usize(parts[1])?;
-                    if sense_val == 1 {
-                        obj_sense = ObjectiveSense::Maximize;
-                    }
+                let index = parse_index(part(0)?, nl_obj_exprs.len(), "`O` segment")?;
+                let sense = match part(1)? {
+                    "0" => ObjectiveSense::Minimize,
+                    "1" => ObjectiveSense::Maximize,
+                    _ => return Err(malformed("sense of an objective", line)),
+                };
+                // The first objective is the one that is solved, whatever the others want.
+                if index == 0 {
+                    obj_sense = sense;
                 }
-                let expr = parse_expr(&mut reader, &mut arena, &var_nodes)?;
-                if obj_idx < nl_obj_exprs.len() {
-                    nl_obj_exprs[obj_idx] = Some(expr);
+                if nl_obj_exprs[index].is_some() {
+                    return Err(malformed("second expression of an objective", line));
                 }
+                nl_obj_exprs[index] = Some(parse_expr(&mut reader, &mut arena, &var_nodes)?);
             }
             b'x' => {
-                // Initial point: x<count>
-                let count = parse_usize(&line[1..])?;
-                for _ in 0..count {
-                    let pt_line = reader.next_line()?;
-                    let pts = split_ws(pt_line);
-                    if pts.len() >= 2 {
-                        let vi = parse_usize(pts[0])?;
-                        let val = parse_f64(pts[1])?;
-                        // An out-of-range column cannot be represented; ASL
-                        // ignores it too. Keeping the guard preserves the
-                        // existing tolerance for such a file.
-                        if vi < n_vars {
-                            initial_point.push((vi, val));
-                        }
-                    }
-                }
+                // Initial point: x<count>. An out-of-range column cannot be represented;
+                // ASL ignores it too.
+                let count = reader.count(part(0)?)?;
+                let point = reader.pairs(count, usize::MAX, "`x` segment")?;
+                initial_point.extend(point.into_iter().filter(|&(column, _)| column < n_vars));
             }
             b'r' => {
                 // Constraint bounds: r
+                bounds_seen[0] = true;
                 for cb in con_bounds.iter_mut() {
-                    let bound_line = reader.next_line()?;
-                    let parts = split_ws(bound_line);
-                    if parts.is_empty() {
+                    let line = reader.next_line()?;
+                    if let ["5", flag, column, ..] = split_ws(line)[..] {
+                        // Complementarity: `5 k i`. `k` is the AMPL MP
+                        // `ComplInfo` bound flag and `i` is the *1-based index
+                        // of the complementary variable* — NEITHER is a numeric
+                        // bound. Record the pair and leave lb/ub free so the
+                        // build loop emits a `ComplementarityRepr` rather than a
+                        // fabricated `k <= body <= i` range constraint (#658).
+                        cb.compl = Some((parse_usize(flag)?, parse_usize(column)?));
                         continue;
                     }
-                    let btype = parse_usize(parts[0])?;
-                    match btype {
-                        0 => {
-                            // Range: lb <= body <= ub
-                            if parts.len() >= 3 {
-                                cb.lb = parse_f64(parts[1])?;
-                                cb.ub = parse_f64(parts[2])?;
-                                cb.is_range = true;
-                            }
-                        }
-                        1 => {
-                            // Upper bound: body <= ub
-                            if parts.len() >= 2 {
-                                cb.ub = parse_f64(parts[1])?;
-                            }
-                        }
-                        2 => {
-                            // Lower bound: body >= lb
-                            if parts.len() >= 2 {
-                                cb.lb = parse_f64(parts[1])?;
-                            }
-                        }
-                        3 => {
-                            // Free (no bounds)
-                        }
-                        4 => {
-                            // Equality: body == rhs
-                            if parts.len() >= 2 {
-                                let rhs = parse_f64(parts[1])?;
-                                cb.lb = rhs;
-                                cb.ub = rhs;
-                                cb.is_eq = true;
-                            }
-                        }
-                        5 => {
-                            // Complementarity: `5 k i`. `k` is the AMPL MP
-                            // `ComplInfo` bound flag and `i` is the *1-based index
-                            // of the complementary variable* — NEITHER is a numeric
-                            // bound. Record the pair and leave lb/ub free so the
-                            // build loop emits a `ComplementarityRepr` rather than a
-                            // fabricated `k <= body <= i` range constraint (#658).
-                            if parts.len() >= 3 {
-                                let flag = parse_usize(parts[1])?;
-                                let comp_var_1based = parse_usize(parts[2])?;
-                                cb.compl = Some((flag, comp_var_1based));
-                            } else {
-                                return Err(NlParseError::Parse(format!(
-                                    "complementarity bound (type 5) needs 2 operands, got {}",
-                                    parts.len().saturating_sub(1)
-                                )));
-                            }
-                        }
-                        _ => {
-                            return Err(NlParseError::Parse(format!(
-                                "unknown constraint bound type: {btype}"
-                            )));
-                        }
-                    }
+                    let bounds = Bounds::of(line, "bounds of a constraint")?;
+                    (cb.is_range, cb.is_eq) = (bounds.kind == b'0', bounds.kind == b'4');
+                    (cb.lb, cb.ub) = (bounds.lb, bounds.ub);
                 }
             }
             b'b' => {
                 // Variable bounds: b
-                for vi in 0..n_vars {
-                    let bound_line = reader.next_line()?;
-                    let parts = split_ws(bound_line);
-                    if parts.is_empty() {
-                        continue;
-                    }
-                    let btype = parse_usize(parts[0])?;
-                    match btype {
-                        0 => {
-                            // Bounded: lb <= x <= ub
-                            if parts.len() >= 3 {
-                                var_lb[vi] = parse_f64(parts[1])?;
-                                var_ub[vi] = parse_f64(parts[2])?;
-                            }
-                        }
-                        1 => {
-                            // Upper bound only
-                            if parts.len() >= 2 {
-                                var_ub[vi] = parse_f64(parts[1])?;
-                            }
-                        }
-                        2 => {
-                            // Lower bound only
-                            if parts.len() >= 2 {
-                                var_lb[vi] = parse_f64(parts[1])?;
-                            }
-                        }
-                        3 => {
-                            // Free (unbounded) — already default
-                        }
-                        4 => {
-                            // Fixed
-                            if parts.len() >= 2 {
-                                let val = parse_f64(parts[1])?;
-                                var_lb[vi] = val;
-                                var_ub[vi] = val;
-                            }
-                        }
-                        _ => {
-                            return Err(NlParseError::Parse(format!(
-                                "unknown variable bound type: {btype}"
-                            )));
-                        }
-                    }
+                bounds_seen[1] = true;
+                for (lb, ub) in var_lb.iter_mut().zip(&mut var_ub) {
+                    let bounds = Bounds::of(reader.next_line()?, "bounds of a variable")?;
+                    (*lb, *ub) = (bounds.lb, bounds.ub);
                 }
             }
-            b'k' => {
-                // Jacobian column counts (cumulative): k<n_vars-1>
-                // We read them but only use them to validate, not needed
-                // for building the model since J segments are explicit.
-                let count = parse_usize(&line[1..])?;
-                for _ in 0..count {
-                    let _kcol = reader.next_line()?;
+            b'k' | b'K' => {
+                // Jacobian column counts: k<n_vars-1>. Not needed for building the
+                // model since J segments are explicit.
+                for _ in 0..reader.count(part(0)?)? {
+                    parse_usize(reader.next_line()?)?;
                 }
             }
             b'J' => {
                 // Jacobian: J<constraint_index> <count>
-                let parts = split_ws(&line[1..]);
-                let ci = parse_usize(parts[0])?;
-                let count = parse_usize(parts[1])?;
-                for _ in 0..count {
-                    let jl = reader.next_line()?;
-                    let jparts = split_ws(jl);
-                    if jparts.len() >= 2 {
-                        let vi = parse_usize(jparts[0])?;
-                        let coeff = parse_f64(jparts[1])?;
-                        if ci < n_constraints {
-                            j_terms[ci].push((vi, coeff));
-                        }
-                    }
-                }
+                let row = parse_index(part(0)?, n_constraints, "`J` segment")?;
+                let count = reader.count(part(1)?)?;
+                nonzeros[0] += count;
+                j_terms[row].extend(reader.pairs(count, n_vars, "`J` segment")?);
             }
             b'G' => {
                 // Gradient: G<objective_index> <count>
-                let parts = split_ws(&line[1..]);
-                let oi = parse_usize(parts[0])?;
-                let count = parse_usize(parts[1])?;
-                for _ in 0..count {
-                    let gl = reader.next_line()?;
-                    let gparts = split_ws(gl);
-                    if gparts.len() >= 2 {
-                        let vi = parse_usize(gparts[0])?;
-                        let coeff = parse_f64(gparts[1])?;
-                        if oi < g_terms.len() {
-                            g_terms[oi].push((vi, coeff));
-                        }
-                    }
-                }
+                let row = parse_index(part(0)?, g_terms.len(), "`G` segment")?;
+                let count = reader.count(part(1)?)?;
+                nonzeros[1] += count;
+                g_terms[row].extend(reader.pairs(count, n_vars, "`G` segment")?);
             }
             b'V' => {
                 // Common (defined) variables: V<index> <n_linear> <k>
@@ -1208,179 +1077,106 @@ pub fn parse_nl_full(content: &str) -> Result<ParsedNl, NlParseError> {
                 // (CSE/sharing is a separate performance upgrade; inlining is the
                 // correctness fix — it makes AMPL/Pyomo common-subexpression .nl
                 // parse instead of erroring on the reference.)
-                let parts = split_ws(&line[1..]);
-                if parts.len() >= 2 {
-                    let vi = parse_usize(parts[0])?;
-                    let n_linear = parse_usize(parts[1])?;
-                    // Read the n_linear (var_index, coeff) pairs of the linear part.
-                    let mut lin_pairs: Vec<(usize, f64)> = Vec::with_capacity(n_linear);
-                    for _ in 0..n_linear {
-                        let vl = reader.next_line()?;
-                        let lp = split_ws(vl);
-                        if lp.len() >= 2 {
-                            lin_pairs.push((parse_usize(lp[0])?, parse_f64(lp[1])?));
-                        }
-                    }
-                    // Read the nonlinear body (may reference earlier defined vars).
-                    let body = parse_expr(&mut reader, &mut arena, &var_nodes)?;
-
-                    // Build linear part: Σ coeff·v_j (reusing +1/-1 shortcuts).
-                    let mut lin_terms: Vec<ExprId> = Vec::with_capacity(lin_pairs.len());
-                    for (lvi, coeff) in lin_pairs {
-                        if coeff == 0.0 {
-                            continue;
-                        }
-                        let operand = if lvi < var_nodes.len() {
-                            var_nodes[lvi]
-                        } else {
-                            return Err(NlParseError::Parse(format!(
-                                "defined variable V{vi} references variable index {lvi} \
-                                 which is not yet defined (n_vars+defined so far = {})",
-                                var_nodes.len()
-                            )));
-                        };
-                        if coeff == 1.0 {
-                            lin_terms.push(operand);
-                        } else if coeff == -1.0 {
-                            lin_terms.push(arena.intern(ExprNode::UnaryOp {
-                                op: UnOp::Neg,
-                                operand,
-                            }));
-                        } else {
-                            let c = arena.intern(ExprNode::Constant(coeff));
-                            lin_terms.push(arena.intern(ExprNode::BinaryOp {
-                                op: BinOp::Mul,
-                                left: c,
-                                right: operand,
-                            }));
-                        }
-                    }
-                    let lin_part: Option<ExprId> = if lin_terms.is_empty() {
-                        None
-                    } else if lin_terms.len() == 1 {
-                        Some(lin_terms[0])
-                    } else {
-                        Some(arena.intern(ExprNode::SumOver { terms: lin_terms }))
-                    };
-
-                    // Combine: linear + nonlinear body (dropping a zero-constant
-                    // body so a purely-linear defined var stays clean).
-                    let defined_expr = match lin_part {
-                        Some(lin) => {
-                            if is_zero_constant(&arena, body) {
-                                lin
-                            } else {
-                                arena.intern(ExprNode::BinaryOp {
-                                    op: BinOp::Add,
-                                    left: body,
-                                    right: lin,
-                                })
-                            }
-                        }
-                        None => body,
-                    };
-
-                    // Push at the defined var's index. .nl numbers defined vars
-                    // sequentially from n_vars, matching var_nodes' next slot.
-                    if vi == var_nodes.len() {
-                        var_nodes.push(defined_expr);
-                    } else if vi < var_nodes.len() {
-                        // Out-of-order redefinition would silently mis-map later
-                        // references — refuse rather than guess.
-                        return Err(NlParseError::Parse(format!(
-                            "defined variable V{vi} redefines an existing index \
-                             (expected the next sequential index {})",
-                            var_nodes.len()
-                        )));
-                    } else {
-                        return Err(NlParseError::Parse(format!(
-                            "defined variable V{vi} is out of sequence (expected index {})",
-                            var_nodes.len()
-                        )));
-                    }
+                let vi = parse_usize(part(0)?)?;
+                // .nl numbers defined vars sequentially from n_vars, matching
+                // var_nodes' next slot. Any other index would silently mis-map
+                // later references.
+                if vi != var_nodes.len() {
+                    return Err(NlParseError::Parse(format!(
+                        "defined variable V{vi} is out of sequence (expected index {})",
+                        var_nodes.len()
+                    )));
                 }
+                let n_linear = reader.count(part(1)?)?;
+                let linear = reader.pairs(n_linear, var_nodes.len(), "`V` segment")?;
+                // The nonlinear body may reference earlier defined vars.
+                let body = parse_expr(&mut reader, &mut arena, &var_nodes)?;
+                let lin_part = build_linear(&linear, &mut arena, &var_nodes);
+                // Dropping a zero-constant body keeps a purely-linear defined var clean.
+                let defined_expr = match lin_part {
+                    Some(lin) if is_zero_constant(&arena, body) => lin,
+                    Some(lin) => arena.intern(ExprNode::BinaryOp {
+                        op: BinOp::Add,
+                        left: body,
+                        right: lin,
+                    }),
+                    None => body,
+                };
+                var_nodes.push(defined_expr);
             }
             b'S' => {
                 // Suffix: S<kind> <count> <name>, then `count` lines `<index> <value>`.
                 // Captured rather than read past (#1921): some suffixes (`sosno`/`ref`)
                 // carry constraints, and the caller must see them to honour or refuse
                 // them.
-                let parts = split_ws(&line[1..]);
-                if parts.len() >= 2 {
-                    let kind = parse_i32(parts[0])?;
-                    let count = parse_usize(parts[1])?;
-                    let name = parts.get(2).map(|s| s.to_string()).unwrap_or_default();
-                    let mut entries = Vec::with_capacity(count);
-                    for _ in 0..count {
-                        let sl = reader.next_line()?;
-                        let sp = split_ws(sl);
-                        if sp.len() < 2 {
-                            return Err(NlParseError::Parse(format!(
-                                "suffix '{name}': malformed entry line '{sl}'"
-                            )));
-                        }
-                        entries.push((parse_usize(sp[0])?, parse_f64(sp[1])?));
-                    }
-                    suffixes.push(NlSuffix {
-                        kind,
-                        name,
-                        entries,
-                    });
+                let suffix_kind = parse_i32(part(0)?)?;
+                let count = reader.count(part(1)?)?;
+                let name = parts.get(2).map(|s| s.to_string()).unwrap_or_default();
+                let mut entries = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let line = reader.next_line()?;
+                    let [index, value, ..] = split_ws(line)[..] else {
+                        return Err(malformed(&format!("suffix '{name}'"), line));
+                    };
+                    entries.push((parse_usize(index)?, parse_f64(value)?));
                 }
+                suffixes.push(NlSuffix {
+                    kind: suffix_kind,
+                    name,
+                    entries,
+                });
             }
             b'd' => {
                 // Dual initial values: d<count>
-                let count = parse_usize(&line[1..])?;
-                for _ in 0..count {
-                    let _dl = reader.next_line()?;
+                for _ in 0..reader.count(part(0)?)? {
+                    reader.next_line()?;
                 }
             }
+            // A function that an expression may call: such an expression is refused.
+            b'F' => {}
             _ => {
-                // Skip unknown segment lines (comments, etc.)
+                return Err(NlParseError::Parse(format!(
+                    "unknown segment, or an entry past the count of one: '{line}'"
+                )));
             }
         }
     }
 
-    // Build the full expressions by combining nonlinear + linear parts.
+    // A file cut short, as far as its header tells.
+    let given = |exprs: &[Option<ExprId>]| exprs.iter().flatten().count();
+    for (said, read, what) in [
+        (header.n_nonzeros_jacobian, nonzeros[0], "`J` entries"),
+        (header.n_nonzeros_obj_gradient, nonzeros[1], "`G` entries"),
+        (
+            header.n_nonlinear_constraints,
+            given(&nl_con_exprs),
+            "nonlinear constraints",
+        ),
+        (
+            header.n_nonlinear_objectives,
+            given(&nl_obj_exprs),
+            "nonlinear objectives",
+        ),
+    ] {
+        if read < said {
+            return Err(NlParseError::Parse(format!(
+                "the header announces {said} {what} and the file has {read}: it is cut short or \
+                 damaged"
+            )));
+        }
+    }
+    for (seen, n, segment) in [
+        (bounds_seen[0], n_constraints, "r"),
+        (bounds_seen[1], n_vars, "b"),
+    ] {
+        if !seen && n > 0 {
+            return Err(NlParseError::Parse(format!(
+                "no `{segment}` segment for {n} rows or columns"
+            )));
+        }
+    }
 
-    // Helper: Build a linear expression from a list of (var_index, coeff) pairs.
-    let build_linear =
-        |terms: &[(usize, f64)], arena: &mut ExprArena, var_nodes: &[ExprId]| -> Option<ExprId> {
-            if terms.is_empty() {
-                return None;
-            }
-            let mut lin_terms: Vec<ExprId> = Vec::with_capacity(terms.len());
-            for &(vi, coeff) in terms {
-                if coeff == 0.0 {
-                    continue;
-                }
-                if coeff == 1.0 {
-                    lin_terms.push(var_nodes[vi]);
-                } else if coeff == -1.0 {
-                    let neg = arena.intern(ExprNode::UnaryOp {
-                        op: UnOp::Neg,
-                        operand: var_nodes[vi],
-                    });
-                    lin_terms.push(neg);
-                } else {
-                    let c = arena.intern(ExprNode::Constant(coeff));
-                    let prod = arena.intern(ExprNode::BinaryOp {
-                        op: BinOp::Mul,
-                        left: c,
-                        right: var_nodes[vi],
-                    });
-                    lin_terms.push(prod);
-                }
-            }
-            if lin_terms.is_empty() {
-                return None;
-            }
-            if lin_terms.len() == 1 {
-                Some(lin_terms[0])
-            } else {
-                Some(arena.intern(ExprNode::SumOver { terms: lin_terms }))
-            }
-        };
+    // Build the full expressions by combining nonlinear + linear parts.
 
     // Build objective expression: nonlinear + linear parts.
     let obj_expr = {
@@ -1581,8 +1377,8 @@ fn is_zero_constant(arena: &ExprArena, id: ExprId) -> bool {
 // it to `parse_nl`. This reuses 100 % of the model-building / opcode / soundness
 // logic, so a correctly-transcoded binary file is guaranteed to build the same
 // `ModelRepr` as its text twin (verified by round-trip in the tests). The
-// transcoder only knows number lexing + per-opcode operand arity — the latter
-// mirrored 1:1 from `parse_opcode` (any drift is caught by the round-trip test).
+// transcoder only knows number lexing; both readers take the operands of an opcode
+// from `Operator`.
 
 /// Cursor over the binary body with little-endian primitive reads.
 struct BinCursor<'a> {
@@ -1656,81 +1452,44 @@ fn fmt_f64(v: f64) -> String {
     }
 }
 
-/// Number of child *expression* operands an opcode consumes, or `None` for the
-/// n-ary opcodes (o11/o12/o54) that read a count first. Mirrors `parse_opcode`;
-/// the unsupported/refused opcodes (o13/14/35/48/55/57/58) are handled by the
-/// text parser after transcode — we still need their arity to walk past them
-/// only if they appear, but since the text parser refuses them the transcode of
-/// their operands is harmless. Unknown opcodes return an error (fail loud).
-fn opcode_arity(opcode: i32) -> Result<Option<u32>, NlParseError> {
-    Ok(match opcode {
-        // n-ary: count then N operands
-        11 | 12 | 54 => None,
-        // unary
-        15 | 16 | 34 | 37 | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 45 | 46 | 47 | 49 | 50 | 51 | 52
-        | 53 | 77 => Some(1),
-        // binary
-        0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 48 | 55 | 76 | 78 => Some(2),
-        // refused-but-known unary/nullary ops (o13 floor, o14 ceil, o57 round,
-        // o58 trunc are unary; o35 if is ternary). Give their arity so a body that
-        // contains them transcodes; the text parser then refuses them loudly.
-        13 | 14 | 57 | 58 => Some(1),
-        35 => Some(3),
-        _ => return Err(NlParseError::UnknownOpcode(opcode)),
-    })
-}
-
-/// Transcode one binary expression node into text lines appended to `out`.
+/// Transcode one binary expression into text lines appended to `out`.
 fn transcode_expr(cur: &mut BinCursor<'_>, out: &mut String) -> Result<(), NlParseError> {
-    let marker = cur.read_marker()?;
-    match marker {
-        b'n' => {
-            let v = cur.read_f64()?;
-            out.push('n');
-            out.push_str(&fmt_f64(v));
-            out.push('\n');
-        }
-        b'v' => {
-            let idx = cur.read_i32()?;
-            out.push('v');
-            out.push_str(&idx.to_string());
-            out.push('\n');
-        }
-        b'o' => {
-            let opcode = cur.read_i32()?;
-            out.push('o');
-            out.push_str(&opcode.to_string());
-            out.push('\n');
-            match opcode_arity(opcode)? {
-                None => {
-                    // n-ary: count then that many operands.
-                    let count = cur.read_i32()?;
-                    if count < 0 {
-                        return Err(NlParseError::Parse(format!(
-                            "negative operand count {count} for o{opcode}"
-                        )));
+    // Operands to come of all the operators that are open.
+    let mut left = 1usize;
+    while left > 0 {
+        left -= 1;
+        let marker = cur.read_marker()?;
+        out.push(marker as char);
+        match marker {
+            b'n' => out.push_str(&fmt_f64(cur.read_f64()?)),
+            b'v' => out.push_str(&cur.read_i32()?.to_string()),
+            b'o' => {
+                let opcode = cur.read_i32()?;
+                out.push_str(&opcode.to_string());
+                left += match Operator::of(opcode)?.operands() {
+                    Some(count) => count,
+                    None => {
+                        // n-ary: count then that many operands.
+                        let count = cur.read_i32()?;
+                        out.push_str(&format!("\n{count}"));
+                        usize::try_from(count).map_err(|_| {
+                            NlParseError::Parse(format!(
+                                "negative operand count {count} for o{opcode}"
+                            ))
+                        })?
                     }
-                    out.push_str(&count.to_string());
-                    out.push('\n');
-                    for _ in 0..count {
-                        transcode_expr(cur, out)?;
-                    }
-                }
-                Some(arity) => {
-                    for _ in 0..arity {
-                        transcode_expr(cur, out)?;
-                    }
-                }
+                };
+            }
+            // 'f' = defined-function call (o-style): fN k args — not currently emitted
+            // by the models we target; refuse loudly rather than mis-walk the stream.
+            other => {
+                return Err(NlParseError::Parse(format!(
+                    "unexpected binary expression marker 0x{other:02x} ('{}')",
+                    other as char
+                )));
             }
         }
-        // 'f' = defined-function call (o-style): fN k args — not currently emitted
-        // by the models we target; refuse loudly rather than mis-walk the stream.
-        other => {
-            return Err(NlParseError::Parse(format!(
-                "unexpected binary expression marker 0x{other:02x} ('{}')",
-                other as char
-            )));
-        }
+        out.push('\n');
     }
     Ok(())
 }
@@ -2975,7 +2734,7 @@ mod tests {
         s.push_str(" 0 0 0\n");
         s.push_str(" 0 0 0 1\n");
         s.push_str(" 0 0\n");
-        s.push_str(" 1 1\n");
+        s.push_str(" 0 1\n");
         s.push_str(" 0 0\n");
         s.push_str(" 0 0 0 0 0\n");
         s.push_str("O0 0\n");
@@ -2990,6 +2749,102 @@ mod tests {
         assert!((model.variables[0].ub[0] - 3.14).abs() < 1e-12);
         assert!(model.variables[1].lb[0].is_infinite() && model.variables[1].lb[0] < 0.0);
         assert!((model.variables[1].ub[0] - 100.0).abs() < 1e-12);
+    }
+
+    // ─── Files that hold more than is read, or less than they say ────
+
+    /// `min x` with `x >= 3` a row, `x` in `[1, 10]`.
+    const SMALL: &str = "g3 1 1 0\n 1 1 1 0 0\n 0 0\n 0 0\n 0 0 0\n 0 0 0 1\n 0 0 0 0 0\n 1 1\n \
+                         0 0\n 0 0 0 0 0\nC0\nn0\nO0 0\nn0\nr\n2 3\nb\n0 1 10\nk0\nG0 1\n0 1\n\
+                         J0 1\n0 1\n";
+
+    fn refused(text: &str) -> String {
+        match parse_nl(text) {
+            Ok(_) => panic!("read as a model:\n{text}"),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_file_cut_short_is_refused() {
+        assert_eq!(parse_nl(SMALL).unwrap().constraints.len(), 1);
+        let ends = SMALL.match_indices('\n').map(|(at, _)| at + 1);
+        for end in ends.filter(|&end| end < SMALL.len()) {
+            refused(&SMALL[..end]);
+        }
+    }
+
+    #[test]
+    fn a_segment_that_is_not_understood_is_refused() {
+        let with = |from: &str, to: &str| {
+            assert!(SMALL.contains(from));
+            refused(&SMALL.replacen(from, to, 1))
+        };
+        // A row without its bound was free, a second entry past the count was left out.
+        with("2 3\n", "2\n");
+        with("0 1 10\n", "0 1\n");
+        with("J0 1\n0 1\n", "J0 1\n0 1\n0 5\n");
+        with("J0 1\n0 1\n", "J0 1\n0\n");
+        with("J0 1\n0 1\n", "J1 1\n0 1\n");
+        with("J0 1\n0 1\n", "J0 1\n1 1\n");
+        with("J0 1\n0 1\n", "J0 1\n0 nan\n");
+        with("J0 1\n0 1\n", "J0 1\n0 1e999\n");
+        with("J0 1\n0 1\n", "J0 99999999999\n0 1\n");
+        with("2 3\n", "2 nan\n");
+        with("C0\nn0\n", "C7\nn0\n");
+        with("O0 0\n", "O0\n");
+        with("k0\n", "k0\nS0 88888888888 a\n");
+        with("k0\n", "k0\nV9 0 0\nn0\n");
+        with("C0\nn0\n", "C0\no54\n77777777777\nn0\n");
+        with(" 1 1 1 0 0\n", " 99999999999999 1 1 0 0\n");
+        // More integers than variables left `x` continuous.
+        with(" 0 0 0 0 0\n 1 1\n", " 0 3 0 0 0\n 1 1\n");
+        with(" 0 0 0 0 0\n 1 1\n", " 0 0 0 0 1\n 1 1\n");
+    }
+
+    #[test]
+    fn logical_constraints_are_refused() {
+        // `x >= 5 or x <= 2`, with and without the count in the header.
+        let rows = "J0 1\n0 1\nL0\no20\no28\nv0\nn5\no23\nv0\nn2\n";
+        let text = SMALL.replace("J0 1\n0 1\n", rows);
+        assert!(refused(&text).contains("logical constraints"));
+        let text = text.replace(" 1 1 1 0 0\n", " 1 1 1 0 0 1\n");
+        assert!(refused(&text).contains("logical constraints"));
+    }
+
+    #[test]
+    fn the_first_objective_keeps_its_sense() {
+        let second = |sense: &str, other: &str| {
+            let text = (SMALL.replace(" 1 1 1 0 0\n", " 1 1 2 0 0\n"))
+                .replace("O0 0\nn0\n", &format!("O0 {sense}\nn0\nO1 {other}\nn0\n"));
+            parse_nl(&text).unwrap().objective_sense
+        };
+        assert_eq!(second("0", "1"), ObjectiveSense::Minimize);
+        assert_eq!(second("1", "0"), ObjectiveSense::Maximize);
+    }
+
+    #[test]
+    fn comments_are_left_out() {
+        let text = (SMALL.replace("C0\n", "C0\t#row\n"))
+            .replace("J0 1\n", "J0 1\t#row 2\n")
+            .replace(
+                " 1 1 1 0 0\n",
+                " 1 1 1 0 0\t# vars, rows, objectives, ranges, eqns\n",
+            )
+            .replace("n0\n", "n0 #zero\n");
+        let model = parse_nl(&text).unwrap();
+        assert_eq!(model.constraints[0].rhs, 3.0);
+    }
+
+    #[test]
+    fn a_deep_expression_does_not_overflow_the_stack() {
+        let depth = 300_000;
+        let deep = format!("O0 0\n{}v0\n", "o16\n".repeat(depth));
+        let model = parse_nl(&SMALL.replace("O0 0\nn0\n", &deep)).unwrap();
+        assert!(model.arena.len() > depth);
+        let list = format!("O0 0\no12\n5\n{}", "v0\n".repeat(5));
+        let model = parse_nl(&SMALL.replace("O0 0\nn0\nr", &format!("{list}r"))).unwrap();
+        assert_eq!(model.evaluate_objective(&[4.0]), 8.0);
     }
 
     // ─── Test: no-constraint model ────────────────────────
@@ -3689,7 +3544,7 @@ mod tests {
         s.push_str(" 2 4 1\n"); // nlvc=2, nlvo=4, nlvb=1
         s.push_str(" 0 0 0 1\n");
         s.push_str(" 0 0 0 0 2\n"); // line 6: ... nlvoi=2 (obj-only nl integers)
-        s.push_str(" 4 4\n");
+        s.push_str(" 0 0\n");
         s.push_str(" 0 0\n");
         s.push_str(" 0 0 0 0 0\n");
         // O0: minimize v0 + v1 + v2 + v3 (nl so the vars register as nonlinear)
