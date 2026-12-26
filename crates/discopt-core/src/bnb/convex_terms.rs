@@ -161,7 +161,7 @@ impl Term {
         let u = u.max(self.lo).min(self.hi);
         let open = self.kind == TermKind::Log || (self.kind == TermKind::Power && self.power < 1.0);
         if open && u <= 0.0 {
-            self.lo.max(1e-4 * self.hi.min(1.0).max(1.0))
+            self.lo.max(1e-4)
         } else {
             u
         }
