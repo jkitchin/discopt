@@ -118,7 +118,7 @@ pub fn takes_several(func: MathFunc, n: usize) -> bool {
 }
 
 /// Whether `func` has a pole at `t`.
-fn pole(func: MathFunc, t: f64) -> bool {
+pub fn pole(func: MathFunc, t: f64) -> bool {
     match func {
         MathFunc::Log | MathFunc::Log2 | MathFunc::Log10 => t == 0.0,
         MathFunc::Log1p => t == -1.0,

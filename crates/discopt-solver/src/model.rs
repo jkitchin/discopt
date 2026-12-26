@@ -9,6 +9,7 @@ use crate::poly::exact;
 use crate::pounce_local::{check_options, OptionFault};
 use crate::relaxation::{solve_after, First};
 use discopt_core::bnb::elementary::Elementary;
+use discopt_core::bnb::point_check::pole;
 use discopt_core::bnb::search_memory::SearchMemory;
 use discopt_core::bnb::spatial_build::BuildRefusal;
 use discopt_core::bnb::spatial_solve::{Log, Solution, SolveOptions, SolveStatus};
@@ -2047,7 +2048,9 @@ pub(crate) fn push_sides(
     }
 }
 
-/// The value of `e` where each variable has the value `at` gives.
+/// The value of `e` where each variable has the value `at` gives. NaN where a function or a
+/// quotient in it has none, as [`PointCheck`](discopt_core::bnb::point_check::PointCheck)
+/// reads a row: the logarithm of 0 is not `-inf`, which would keep `log(x) <= 2`.
 pub(crate) fn evaluate(
     e: &Expr,
     at: impl Fn(Var) -> Result<f64, ModelError>,
@@ -2059,7 +2062,10 @@ pub(crate) fn evaluate(
             Token::Const(v) => *v,
             Token::Var(v) => at(*v)?,
             Token::Neg => -pop(),
-            Token::Call(func) => fold(*func, pop()),
+            Token::Call(func) => match pop() {
+                t if pole(*func, t) => f64::NAN,
+                t => fold(*func, t),
+            },
             Token::Own(own) => fold(own.func(), pop()),
             Token::Pick(func) => {
                 let (b, a) = (pop(), pop());
@@ -2076,7 +2082,10 @@ pub(crate) fn evaluate(
                     BinOp::Add => a + b,
                     BinOp::Sub => a - b,
                     BinOp::Mul => a * b,
+                    BinOp::Div if b == 0.0 => f64::NAN,
                     BinOp::Div => a / b,
+                    BinOp::Pow if a.is_nan() || b.is_nan() => f64::NAN,
+                    BinOp::Pow if a == 0.0 && b < 0.0 => f64::NAN,
                     BinOp::Pow => a.powf(b),
                 }
             }
@@ -2132,7 +2141,8 @@ impl Outcome {
         }
     }
 
-    /// The value of `e` at the best point.
+    /// The value of `e` at the best point, NaN if a function or a quotient in it has none
+    /// there.
     pub fn evaluate(&self, e: &Expr) -> Result<f64, ModelError> {
         evaluate(e, |v| self.value(v))
     }

@@ -64,16 +64,17 @@ impl<'a> Point<'a> {
             .ok_or(ModelError::DeletedHandle)
     }
 
-    /// The value of `e`.
+    /// The value of `e`, NaN if a function or a quotient in it has none here. A row with such
+    /// a body is broken, which `v > upper` does not say of NaN.
     pub fn evaluate(&self, e: &Expr) -> Result<f64, ModelError> {
         evaluate(e, |v| self.value(v))
     }
 }
 
-/// Whether `lower <= v <= upper` misses by more than [`CUT_TOL`].
+/// Whether `lower <= v <= upper` misses by more than [`CUT_TOL`], or `v` is no finite number.
 pub(crate) fn breaks(lower: f64, v: f64, upper: f64) -> bool {
     let off = |by: f64, side: f64| by > CUT_TOL * side.abs().max(1.0);
-    v.is_nan() || off(lower - v, lower) || off(v - upper, upper)
+    !v.is_finite() || off(lower - v, lower) || off(v - upper, upper)
 }
 
 /// The caller's [`Separator`] as the engine asks it.

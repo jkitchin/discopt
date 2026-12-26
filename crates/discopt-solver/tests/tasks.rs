@@ -539,7 +539,10 @@ struct Held {
 }
 impl Held {
     fn broken(&self, x: &Point) -> Rows {
-        let off = |r: &&(f64, Expr, f64)| x.evaluate(&r.1).unwrap() > r.2 + 1e-6;
+        let off = |r: &&(f64, Expr, f64)| {
+            let v = x.evaluate(&r.1).unwrap();
+            v.is_nan() || v < r.0 - 1e-6 || v > r.2 + 1e-6
+        };
         self.rows.iter().filter(off).take(1).cloned().collect()
     }
 }
@@ -638,6 +641,48 @@ fn separation_solves_a_nonlinear_model() {
     assert_eq!(s.status, SolveStatus::Optimal);
     near(s.objective.unwrap(), 3.75, 1e-3); // n = 4, x = 1.5
     assert!(held.asked.load(Relaxed) > 1);
+}
+
+/// `log(x)` at 0 was `-inf`, `1 / x` was `inf`: rows that a point keeps, with an outcome at a
+/// point that the model with the row does not have.
+#[test]
+fn a_row_without_a_value_at_the_point_is_broken() {
+    type Body = fn(Var, Var) -> Expr;
+    let rows: [(Body, f64, f64); 4] = [
+        (|x, y| 4.0 * y + 2.0 * Expr::from(x).log(), -INF, 2.0),
+        (|x, y| 1.0 / x + y, -9.0, INF),
+        (|x, y| Expr::from(x).pow(-2.0) + y, -9.0, INF),
+        (|x, y| (1.0 / x).max(y), -9.0, INF),
+    ];
+    for (body, lower, upper) in rows {
+        let made = || {
+            let mut m = Model::new();
+            let x = m.add_var(Integer, 0.0, 2.0).unwrap();
+            let y = m.add_var(Integer, -2.0, 1.0).unwrap();
+            m.set_objective(Minimize, 2.0 * x + y).unwrap();
+            (m, body(x, y))
+        };
+        let (mut whole, row) = made();
+        whole.add_constraint(lower, row, upper).unwrap();
+        let whole = whole.solve().unwrap();
+        near(whole.objective.unwrap(), 0.0, 1e-6); // x = 1, y = -2
+
+        let (mut m, row) = made();
+        let first = m.solve().unwrap();
+        assert!(first.evaluate(&row).unwrap().is_nan()); // x = 0
+        let s = m.solve_with(|_| vec![(lower, row.clone(), upper)]).unwrap();
+        near(s.objective.unwrap(), 0.0, 1e-6);
+
+        let (mut m, row) = made();
+        let held = Held {
+            rows: vec![(lower, row, upper)],
+            asked: AtomicUsize::new(0),
+            cut: AtomicUsize::new(0),
+        };
+        let s = m.solve_separated(&held).unwrap();
+        near(s.objective.unwrap(), 0.0, 1e-6);
+        assert!(held.asked.load(Relaxed) > 0);
+    }
 }
 
 /// Limits longer than the clock lasts: they never end a solve, and no solve fails on them.

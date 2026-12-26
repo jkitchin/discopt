@@ -874,3 +874,149 @@ def test_a_model_of_the_simplex_lowering_keeps_its_route():
     assert _crate_class_of(low, {"linear", "spatial"}, 10.0) == ()
     with pytest.raises(ValueError, match="simplex"):
         low.solve(solver="rust")
+
+
+# --- Points that the rows keep but for rounding, with others far away (iteration 8) -----
+
+
+def _near_and_far(name):
+    """A model whose best point misses a row by one rounding, and its objective there.
+
+    The rows have other points far away, so cutting the best one leaves no empty box.
+    """
+    m = dm.Model(name)
+    if name == "two_branches":  # 0.125 and -2000.125
+        x = m.continuous("x", ub=0.125)
+        m.subject_to(0.001 * x * x + 2 * x == 0.250015625)
+        m.maximize(x)
+        return m, 0.125
+    if name == "two_rows":  # (-2, 0.25) and (-8e-5, 6000)
+        x, y = m.continuous("x", lb=-2, ub=2), m.continuous("y", lb=0.25)
+        m.subject_to(100 * x * y == -50)
+        m.subject_to(-3 * x + 0.001 * y == 6.00025)
+        m.minimize(x)
+        return m, -2.0
+    # y = -0.5 and y = 2033
+    x, y = m.integer("x", lb=2, ub=6), m.continuous("y", lb=-0.5)
+    rest = 100 * x * x - x + 0.001 * x * x
+    m.subject_to(rest + 0.001 * x * y - 2 * dm.atan(y) == 398.9302952180017)
+    m.subject_to(0.25 * x * x - 0.25 * y + 0.001 * x * x * y * y + x * x * x >= 9.126)
+    m.minimize(y)
+    return m, -0.5
+
+
+@rust_solver
+@both_routes
+@pytest.mark.parametrize("name", ["two_branches", "two_rows", "integer_and_atan"])
+def test_a_point_a_rounding_off_the_rows_is_not_cut(name, solver):
+    m, best = _near_and_far(name)
+    r = m.solve(solver=solver, time_limit=30)
+    assert r.status == "optimal"
+    assert r.objective == pytest.approx(best, abs=1e-5)
+    assert r.bound == pytest.approx(best, abs=1e-3)
+
+
+def _one_point(name):
+    """A model whose one point misses a row by one rounding."""
+    m = dm.Model(name)
+    if name == "exp":
+        x, at = m.continuous("x", ub=0.75), 0.75
+        m.subject_to(x * x * x <= 0.421875)
+        m.subject_to(0.001 * dm.exp(x) - x - 3 * x == -2.9978829999833874)
+    elif name == "sqrt":
+        x, at = m.continuous("x", lb=3.5), 3.5
+        m.subject_to(0.1 * dm.atan(x) <= 0.12924966677897853)
+        m.subject_to(-1.0 * x - 0.3 * x * x == -7.175)
+        m.subject_to(0.5 * dm.sqrt(x) + 0.001 * x == 0.9389143466934853)
+    else:
+        x, at = m.continuous("x", ub=2.125), 2.125
+        m.subject_to(-0.3 * x * x + 0.1 * x + 0.5 * x <= -0.07968749999999991)
+        m.subject_to(-3 * dm.log(x) + 100 * x == 210.23868459287087)
+        m.subject_to(2 * x * x - x + 2 * x + 2 * x == 15.40625)
+    m.minimize(x)
+    return m, at
+
+
+@rust_solver
+@both_routes
+@pytest.mark.parametrize("name", ["exp", "sqrt", "log"])
+def test_a_point_a_rounding_off_the_rows_is_no_proof_of_infeasibility(name, solver):
+    m, at = _one_point(name)
+    r = m.solve(solver=solver, time_limit=30)
+    assert r.status == "optimal"
+    assert r.objective == pytest.approx(at, abs=1e-5)
+
+
+@pytest.mark.parametrize("name", ["exp", "sqrt", "log"])
+def test_rules_do_not_grow_a_rounding_into_a_cut(name):
+    from discopt._relax.nonlinear_bound_tightening import tighten_nonlinear_bounds
+
+    m, at = _one_point(name)
+    (x,) = m._variables
+    lb, ub = np.array([float(x.lb)]), np.array([float(x.ub)])
+    for _ in range(4):
+        lb, ub, stats = tighten_nonlinear_bounds(m, lb, ub, max_rounds=10)
+        assert not stats.infeasible, stats.infeasibility_reason
+        assert lb[0] - 1e-6 <= at <= ub[0] + 1e-6
+    if name != "log":  # and they still tighten
+        assert ub[0] - lb[0] < 1e-3
+
+
+def test_a_variable_the_size_of_the_tolerance_is_still_cut():
+    from discopt._relax.nonlinear_bound_tightening import tighten_nonlinear_bounds
+
+    m = dm.Model("tiny")
+    x, y = m.continuous("x", lb=0, ub=1e-7), m.continuous("y", lb=0, ub=1)
+    m.subject_to(1e8 * x + y**2 == 0.5)
+    m.minimize(x)
+    lb, ub, stats = tighten_nonlinear_bounds(m, np.zeros(2), np.array([1e-7, 1.0]))
+    assert not stats.infeasible
+    assert ub[0] == pytest.approx(5e-9, rel=1e-6)
+
+
+@pytest.mark.parametrize("off, empty", [(1e-9, False), (1e-3, True)])
+@pytest.mark.parametrize(
+    "row, y_lb",
+    [
+        (lambda x, y, off: x**2 - y == 8 + off, 1),
+        (lambda x, y, off: 100 * x**2 - y == 899 + 100 * off, 1),
+        (lambda x, y, off: y**2 - x**2 == -8 - off, 1),
+        (lambda x, y, off: x**-2 - y <= -8 / 9 - off, 1),
+        (lambda x, y, off: 1 / x <= 1 / 3 - off, 0),
+        (lambda x, y, off: dm.exp(x) - y == math.exp(3) + off, 0),
+    ],
+)
+def test_rules_prove_infeasibility_beyond_the_tolerance_only(row, y_lb, off, empty):
+    # Each row holds at x = 3 but for ``off``, and x = 3 is an end of the interval.
+    from discopt._relax.nonlinear_bound_tightening import tighten_nonlinear_bounds
+
+    m = dm.Model("ends")
+    x, y = m.continuous("x", lb=1, ub=3), m.continuous("y", lb=y_lb, ub=1)
+    m.subject_to(row(x, y, off))
+    m.minimize(x)
+    stats = tighten_nonlinear_bounds(m, np.array([1.0, y_lb]), np.array([3.0, 1.0]))[2]
+    assert stats.infeasible is empty, stats
+    if empty:  # and else there may be no answer: x = 3 is within the tolerance, no more
+        assert m.solve(time_limit=30).status == "infeasible"
+
+
+@pytest.mark.parametrize("off, empty", [(1e-9, False), (1e-3, True)])
+@pytest.mark.parametrize(
+    "row",
+    [
+        lambda x, y, off: x**2 + y**2 <= 9 - off,
+        lambda x, y, off: dm.sqrt(x**2 + y**2) <= 3 - off,
+        lambda x, y, off: x**2 + 3 * x + y**2 <= 18 - off,
+    ],
+)
+def test_sums_of_squares_prove_infeasibility_beyond_the_tolerance_only(row, off, empty):
+    from discopt._relax.nonlinear_bound_tightening import tighten_nonlinear_bounds
+
+    m = dm.Model("ends")
+    x, y = m.continuous("x", lb=3, ub=5), m.continuous("y", lb=0, ub=1)
+    m.subject_to(row(x, y, off))
+    m.minimize(x)
+    stats = tighten_nonlinear_bounds(m, np.array([3.0, 0.0]), np.array([5.0, 1.0]))[2]
+    assert stats.infeasible is empty, stats
+    if empty:  # and else there may be no answer: x = 3 is within the tolerance, no more
+        assert m.solve(time_limit=30).status == "infeasible"
