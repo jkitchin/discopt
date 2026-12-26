@@ -441,6 +441,25 @@ and summarize relevant new papers; that command and `/adversary` are dev-only an
 are deliberately never shipped by `discopt install-skills`, so `lit-scan` works
 only where a `.claude/commands/discoptbot.md` is present in the source tree.
 
+### Without Python
+
+`discopt-solver` is the same Rust solver as a program of its own, for files. It has no
+Python to start, which is most of the time `discopt solve` takes on a small model:
+
+```bash
+cargo install --path crates/discopt-solver    # Rust 1.89 or newer; no Python needed
+
+discopt-solver model.nl time_limit=60 rel_gap=1e-6    # .nl, .mps or .lp
+discopt-solver -f model.nl -s my.set -l run.log -q    # flags as those of scip
+discopt-solver --help                                 # all flags and settings
+```
+
+`discopt-solver stub -AMPL` writes `stub.sol`, AMPL's protocol for solvers, so Pyomo can
+call it: `SolverFactory("asl", executable="discopt-solver")`.
+
+It always uses the Rust solver, where `discopt solve` sends some classes (an LP, a
+geometric program, products of 0/1 variables) to other methods of the Python package.
+
 ## Documentation
 
 Tutorial notebooks are available in `docs/notebooks/`:

@@ -466,6 +466,17 @@ command = "discopt"
 type = "internal"
 options = { threads = 1 }
 
+[solvers.discopt-solver]
+command = "target/release/discopt-solver"
+build = ["cargo", "build", "--release", "-p", "discopt-solver", "--target-dir", "target"]
+type = "external"
+nl_interface = true
+options = { threads = 1, rel_gap = 1e-4 }
+note = """The Rust solver as a command, one process per instance and timed as SCIP is: use \
+this entry in a comparison with SCIP. `discopt` above is `Model.solve()` inside the runner's \
+own Python process: its first solve pays for imports, and it fills the per-layer times and \
+the baselines of the phase gates."""
+
 [solvers.baron]
 command = "/Applications/AMPL/baron"
 type = "external"

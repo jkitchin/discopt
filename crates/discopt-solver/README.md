@@ -53,6 +53,20 @@ assert_eq!(s.value(n)?, 3.0); // with x = 5/3
 - MPS, CPLEX-LP and `.nl` files as a model to edit (`ModelFile`), and `.nl` files solved
   as they are (`solve_nl`), with complementarity constraints and SOS sets.
 
+## Command line
+
+`cargo install --path crates/discopt-solver` puts the command `discopt-solver` on your path:
+
+```text
+discopt-solver model.nl time_limit=60 rel_gap=1e-6    a .nl, .mps or .lp file
+discopt-solver -f model.nl -s my.set -l run.log -q    flags as those of scip
+discopt-solver stub -AMPL                             AMPL's protocol, as Pyomo calls it: writes stub.sol
+```
+
+The settings are the options of `Model::set_option`; `discopt-solver --help` lists them.
+
+## Bounds
+
 A variable needs no bounds. Give them where you know them: without any, the search has to
 bound the box itself from the best point it finds, and may end without a proof.
 

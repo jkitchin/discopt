@@ -378,7 +378,7 @@ fn nl_files_agree_with_their_own_solve() {
     );
     let mut compared = 0;
     for name in [
-        "ex1221", "ex1226", "st_e13", "nvs03", "ex14_1_9", "st_miqp1", "gbd",
+        "ex1221", "ex1226", "st_e13", "nvs03", "ex14_1_9", "st_miqp1", "st_miqp5", "gbd",
     ] {
         let path = format!("{folder}/{name}.nl");
         let Ok(f) = ModelFile::read(&path) else {

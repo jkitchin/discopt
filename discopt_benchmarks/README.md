@@ -40,8 +40,9 @@ pytest tests/ -v
 # Run full benchmark suite
 python run_benchmarks.py --suite phase1
 
-# Run comparison against BARON
-python run_benchmarks.py --suite comparison --solvers discopt,baron
+# Compare with SCIP: discopt-solver is the Rust command, timed as SCIP is
+# (BARON takes another route: "The 3-way head-to-head" in the root CLAUDE.md)
+python run_benchmarks.py --suite comparison --solvers discopt-solver,scip
 
 # Generate performance report
 python run_benchmarks.py --suite phase2 --report

@@ -74,7 +74,13 @@ The release procedure that produces these entries is documented in
   - *Threads.* The `threads` option also reaches the MILPs that a convex model is solved by (#2914).
   - *A second look for a first point.* A search without a point at half of its time asks two pumps, a dive and a search over
     assignments again with more time. One of the pumps is new: its projection is a MILP over the relaxation (#2914).
-  - *A command line.* `cargo run --release -p discopt-solver --bin nl_spatial -- model.nl`.
+  - *A command line.* `discopt-solver model.nl time_limit=60` solves a `.nl`, `.mps` or `.lp` file with no Python in the process.
+    Its flags are those of `scip` where there is one (`-f`, `-s`, `-l`, `-q`, `-r`), every option of the model API is a
+    `NAME=VALUE`, and `-AMPL` speaks AMPL's solver protocol, for Pyomo among others. Install it with `cargo install --path crates/discopt-solver`.
+    On four small models the whole process takes 0.02 to 0.06 s, and `discopt solve` 0.42 to 0.47 s, or 0.32 to 0.37 s with its daemon.
+    `ModelFile::read` takes `.nl` files in the binary encoding too, which it refused.
+    `run_benchmarks.py --solvers discopt-solver,scip` runs it as it runs SCIP, one process per instance, and builds it first.
+    The runner now also holds an external solver's linear algebra to its `threads` option, without which SCIP was several times slower.
   - *A `wasm32-wasip1` build.* The whole crate compiles for the target and its tests run there in CI,
     under Node. It takes about twice the native time. A model nested more than 500 levels
     deep is refused, where it could overflow the stack on any platform.
