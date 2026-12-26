@@ -46107,6 +46107,13 @@ def _solve_rust(
             f"gdp_method={gdp_method!r} is not available with solver='rust'; pass 'big-m', "
             "'hull', 'mbigm' or 'auto'."
         )
+    if model._simplex_lowerings:
+        # ``lam * (1 / x) <= 0`` stands for a row that is off at ``lam = 0``, and at ``x = 0``
+        # as well (#1182). The Rust solver takes a model as undefined there.
+        raise ValueError(
+            "solver='rust' is not available for a model lowered with gdp_method='simplex'; "
+            "lower it with 'big-m', 'hull' or 'mbigm'."
+        )
     work = _get_transformation("gdp").apply(model, method=gdp_method)
     refuse_non_algebraic_relations(work, "The Rust solver")
     n_decl = sum(int(v.size) for v in model._variables)
@@ -46285,6 +46292,8 @@ def _crate_class_of(model: Model, takes: Collection[str], time_limit: float) -> 
 
     if model._objective is None or has_declared_logic(model) or model._complementarities:
         return ()
+    if model._simplex_lowerings:
+        return ()  # a row that is off may have no value (see ``_solve_rust``)
     linear = classify_problem(model)
     if linear in (ProblemClass.LP, ProblemClass.MILP):
         return ("linear",) if linear == ProblemClass.MILP and "linear" in takes else ()

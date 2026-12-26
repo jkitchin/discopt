@@ -355,6 +355,22 @@ impl PounceLocal {
         Some((x, rows.filter(|r| r.iter().all(|v| v.is_finite()))))
     }
 
+    /// The solution in a box from `x`, with its multipliers. POUNCE takes no box without a
+    /// free variable, as the integers of a model leave it, so such a one gets a narrow range.
+    fn converged(&mut self, x: &[f64], lo: &[f64], hi: &[f64], time: Duration) -> Option<Last> {
+        self.last = RefCell::new(None);
+        if lo == hi {
+            let by = |sign: f64| {
+                let width = |v: &f64| v + sign * EQUALITY_WIDTH * v.abs().max(1.0);
+                lo.iter().map(width).collect::<Vec<_>>()
+            };
+            self.solve(x, &by(-1.0), &by(1.0), time)?;
+        } else {
+            self.solve(x, lo, hi, time)?;
+        }
+        self.last.take()
+    }
+
     /// The multipliers of the rows of `model`, the one this was made from, and the
     /// reduced costs of its variables, in its own sense: rates of the objective per unit
     /// of a side or a bound. `None` when a solve from `x` does not converge.
@@ -366,9 +382,10 @@ impl PounceLocal {
     ) -> Option<(Vec<f64>, Vec<f64>)> {
         let lo: Vec<f64> = model.variables.iter().map(|v| v.lb[0]).collect();
         let hi: Vec<f64> = model.variables.iter().map(|v| v.ub[0]).collect();
-        self.last = RefCell::new(None);
-        self.solve(x, &lo, &hi, time)?;
-        let last = self.last.take()?;
+        if lo.is_empty() {
+            return Some((vec![0.0; model.constraints.len()], Vec::new()));
+        }
+        let last = self.converged(x, &lo, &hi, time)?;
         let sign = match model.objective_sense {
             ObjectiveSense::Minimize => 1.0,
             ObjectiveSense::Maximize => -1.0,
@@ -397,9 +414,7 @@ impl PounceLocal {
     ) -> Option<Vec<f64>> {
         let mut lo: Vec<f64> = model.variables.iter().map(|v| v.lb[0]).collect();
         let mut hi: Vec<f64> = model.variables.iter().map(|v| v.ub[0]).collect();
-        self.last = RefCell::new(None);
-        self.solve(x, &lo, &hi, time)?;
-        let last = self.last.take()?;
+        let last = self.converged(x, &lo, &hi, time)?;
         let off = |(a, b): (&f64, &f64)| (a - b).abs() > SAME_POINT * b.abs().max(1.0);
         if last.x.iter().zip(x).any(off) {
             return None;

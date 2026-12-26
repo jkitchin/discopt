@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import itertools
 import math
+import warnings
 
 import discopt.modeling as dm
 import numpy as np
@@ -734,3 +735,142 @@ def test_an_argument_on_the_edge_of_its_domain_is_certified(solver, of, lb, best
     x = m.integer("x", lb=lb, ub=lb + 1)
     m.minimize(of(x))
     _certified(m.solve(solver=solver, time_limit=30), best)
+
+
+# --- a row whose disjunct is off -----------------------------------------------------
+
+
+def _off_at_a_pole(case, m):
+    """A model whose optimum has a disjunct off where its row has no value, and the optimum."""
+    if case == "atan":
+        x = m.integer("x", lb=-3, ub=3)
+        m.either_or([[dm.atan(1 / x) >= 0.5], [x <= 0]])
+        m.minimize(x**2)
+        return 0.0
+    if case == "array":
+        x = m.integer("x", shape=(2,), lb=-3, ub=3)
+        m.either_or([[dm.atan(1 / x) >= 0.5], [x <= 0]])
+        m.minimize(dm.sum(x**2))
+        return 0.0
+    if case == "nested poles":
+        x, y = (m.integer(n, lb=0, ub=3) for n in "xy")
+        m.either_or(
+            [[dm.tanh(dm.log(x) - dm.log(y)) >= 0.5, dm.atan(x / (y - 1)) >= 1], [x + y == 0]]
+        )
+        m.minimize(x**2 + y**2)
+        return 0.0
+    if case == "atanh":
+        x = m.integer("x", lb=0, ub=1)
+        m.either_or([[dm.sigmoid(dm.atanh(x)) <= 0.4], [x == 1]])
+        m.maximize(x)
+        return 1.0
+    if case == "indicator":
+        x, b = m.integer("x", lb=-3, ub=3), m.binary("b")
+        m.if_then(b, [dm.sin(1 / x) >= 0.5])
+        m.minimize(x**2 + b)
+        return 0.0
+    # The shape of ``if_else``: the condition holds for one element, the copy is of the block.
+    x = m.integer("x", shape=(3,), lb=np.array([-2, -3, -3]), ub=np.array([-2, 0, -1]))
+    m.subject_to(m.if_else(dm.atan2(x[0], x[0]) >= 1, dm.softplus(x[2]), x[1]) >= 0)
+    m.minimize(x[1])
+    return 0.0
+
+
+@rust_solver
+@both_routes
+@pytest.mark.parametrize("method", ["big-m", "hull", "mbigm", "auto"])
+@pytest.mark.parametrize("case", ["atan", "array", "nested poles", "atanh", "indicator", "if_else"])
+def test_a_disjunct_that_is_off_asks_for_no_value(solver, method, case):
+    # ``atan(1 / x)`` is bounded, so its row got a big-M, or a hull with the copy of x at 0.
+    # Off, the row still had no value at x = 0: "infeasible" or 1 was certified for 0.
+    m = dm.Model("off")
+    best = _off_at_a_pole(case, m)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)  # hull: indicators go by big-M
+        r = m.solve(solver=solver, gdp_method=method, time_limit=30)
+    _certified(r, best)
+
+
+@rust_solver
+@both_routes
+@pytest.mark.parametrize("method", ["big-m", "mbigm", "auto"])
+def test_a_disjunct_whose_row_has_no_value_anywhere_is_never_on(solver, method):
+    # log10(x) is -inf at the only x, and not the divisor that a stand-in x = 1 makes of it.
+    m = dm.Model("never")
+    x, y = m.integer("x", lb=0, ub=0), m.integer("y", lb=0, ub=3)
+    m.either_or([[dm.cos(2 / dm.log10(x)) <= 0.8, y >= 2], [y <= 1]])
+    m.minimize((y - 1) ** 2 + x)
+    _certified(m.solve(solver=solver, gdp_method=method, time_limit=30), 0.0)
+    m.minimize((y - 3) ** 2 + x)
+    _certified(m.solve(solver=solver, gdp_method=method, time_limit=30), 4.0)
+
+
+@pytest.mark.parametrize("method", ["big-m", "hull", "binary_multiplication"])
+def test_a_lowered_row_has_a_value_where_its_disjunct_is_off(method):
+    from discopt._relax.convexity.interval import Interval
+    from discopt._relax.convexity.interval_eval import evaluate_interval_traced
+    from discopt.transformations import get
+
+    m = dm.Model("off")
+    x = m.continuous("x", lb=-3, ub=3)
+    y = m.continuous("y", lb=1, ub=3)
+    m.either_or([[dm.atan(y / x) >= 0.5, y <= 2], [x <= 0]])
+    m.minimize(x)
+    low = get("gdp").apply(m, method=method)
+    on, off = (v for v in low._variables if v.name.startswith("_gdp_aux"))
+    at = {v: Interval.point(np.zeros(v.shape)) for v in low._variables}
+    at |= {y: Interval.point(1.0), on: Interval.point(0.0), off: Interval.point(1.0)}
+    checked = 0
+    for c in low._constraints:
+        enc, _, undefined = evaluate_interval_traced(c.body, None, at)
+        if "atan" in str(c.body) and "_t0_" not in str(c.body):
+            assert not undefined and np.all(np.isfinite([enc.lo, enc.hi])), c
+            checked += 1
+    assert checked == (0 if method == "hull" else 1)
+
+
+def test_a_row_without_a_pole_is_lowered_as_it_stands():
+    from discopt._relax.gdp_reformulate import _held_while_off
+
+    m = dm.Model("as_it_stands")
+    x = m.continuous("x", lb=-3, ub=3)
+    y = m.continuous("y", lb=1, ub=3)
+    q = m.parameter("q", value=np.array([2.0, -1.0]))
+    b = m.binary("b")
+    for body in (x / y + dm.log(y), dm.atan(x / (1 + x * x)), y**-2 + x ** q[0], dm.atanh(x / 4)):
+        assert _held_while_off(body, b, m) is None
+    for body in (y / x, dm.log(x + 3), x ** q[1], dm.atanh(x / 3), dm.exp(dm.sum(1 / x))):
+        assert _held_while_off(body, b, m) is not None
+
+
+@rust_solver
+@both_routes
+def test_a_big_m_covers_the_row_that_stands_in_while_off(solver):
+    # The user's M is right for the row itself. Off, the row has the value of another x.
+    m = dm.Model("user_m")
+    x, y = m.integer("x", lb=0, ub=3), m.integer("y", lb=0, ub=3)
+    row = dm.atan(y / x) + 1.5 <= 0
+    m.either_or([[row], [x <= 0]], big_m={row: 1.51})
+    m.minimize((x - 1) ** 2 - y)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)  # an M below the row's range is not certified
+        r = m.solve(solver=solver, time_limit=30)
+    assert r.objective == pytest.approx(-2.0, abs=1e-6), r
+
+
+@rust_solver
+def test_a_model_of_the_simplex_lowering_keeps_its_route():
+    # ``lam * (1 / x) <= 0`` is a row that is off at lam = 0, at x = 0 too (#1182). The Rust
+    # solver takes the model as undefined there: a default solve certified 1 for 0.
+    from discopt.solver import _crate_class_of
+    from discopt.transformations import get
+
+    m = dm.Model("simplex")
+    x = m.integer("x", lb=-3, ub=3)
+    m.either_or([[1 / x >= 0.5], [x <= 0]])
+    m.minimize(x**2)
+    low = get("gdp").apply(m, method="simplex")
+    assert low._simplex_lowerings
+    assert _crate_class_of(low, {"linear", "spatial"}, 10.0) == ()
+    with pytest.raises(ValueError, match="simplex"):
+        low.solve(solver="rust")

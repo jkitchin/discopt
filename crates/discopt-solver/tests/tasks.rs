@@ -757,6 +757,38 @@ fn solutions_move_as_said() {
     assert!(m.sensitivity(&s, Moved::Side(c)).unwrap().is_none());
 }
 
+/// With every variable an integer nothing is free at the point, and POUNCE takes no such box:
+/// the model that was just solved had "no point".
+#[test]
+fn a_model_of_integers_has_multipliers_and_rates() {
+    for sense in [Minimize, Maximize] {
+        let sign = if sense == Minimize { 1.0 } else { -1.0 };
+        let mut m = Model::new();
+        let x = m.add_var(Integer, -3.0, 3.0).unwrap();
+        let y = m.add_var(Integer, 0.0, 4.0).unwrap();
+        let p = m.add_var(Continuous, 2.0, 2.0).unwrap();
+        let slack = m.add_constraint(-INF, x * x + y, 40.0).unwrap();
+        let goal = (x - 1.25).pow(2.0) + p * (y - 1.75).pow(2.0) + (x - 4.0).abs();
+        m.set_objective(sense, sign * goal).unwrap();
+        let s = m.solve().unwrap();
+        assert_eq!((s.value(x).unwrap(), s.value(y).unwrap()), (2.0, 2.0));
+        let k = m.multipliers(&s).unwrap();
+        for (v, slope) in [(x, 0.5), (y, 1.0), (p, 0.0625)] {
+            let said = k.reduced_cost(v).unwrap();
+            assert!((said - sign * slope).abs() < 1e-5, "{said} is not {slope}");
+        }
+        assert!(k.dual(slack).unwrap().abs() < 1e-5);
+        let by = m.sensitivity(&s, Moved::Bound(p)).unwrap().unwrap();
+        let rates = [x, y, p].map(|v| by.value(v).unwrap());
+        assert_eq!(rates, [0.0, 0.0, 1.0]);
+    }
+    // Nor is there a free variable where there is none at all.
+    let mut m = Model::new();
+    let c = m.add_constraint(0.0, Expr::from(1.0).exp(), 3.0).unwrap();
+    let s = m.solve().unwrap();
+    assert_eq!(m.multipliers(&s).unwrap().dual(c).unwrap(), 0.0);
+}
+
 /// The convex method alone: nothing is solved without its proof or the time for it.
 #[test]
 fn the_convex_method_takes_only_what_it_proves_convex() {
