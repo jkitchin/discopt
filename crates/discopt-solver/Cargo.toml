@@ -8,6 +8,7 @@ keywords = ["optimization", "minlp", "milp", "nlp", "solver"]
 categories = ["mathematics", "wasm"]
 exclude = ["tests/", "wasi/"]
 rust-version.workspace = true
+default-run = "discopt-solver"
 description = "Global solver for LP, MILP, NLP and nonconvex MINLP models in pure Rust"
 
 [dependencies]
@@ -23,3 +24,7 @@ num-rational = { version = "0.4", default-features = false, features = ["num-big
 num-traits = "0.2"
 # `erf`, which the standard library lacks; the version discopt-core evaluates it with.
 libm = "0.2"
+
+[target.'cfg(any(unix, windows))'.dependencies]
+# Ctrl-C in the `discopt-solver` command; discopt-core has it too.
+libc = "0.2"

@@ -177,6 +177,7 @@ name = "discopt-solver"
 version = "0.1.0"
 dependencies = [
  "discopt-core",
+ "libc",
  "libm",
  "num-rational",
  "num-traits",
