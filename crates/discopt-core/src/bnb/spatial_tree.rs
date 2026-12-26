@@ -39,6 +39,7 @@ use crate::bnb::uni_tangent_cuts::{collect_uni_atoms, UniAtom};
 use crate::lp::basis::Basis;
 use crate::lp::simplex::{LpStatus, SimplexOptions};
 use crate::numeric::clamp_ordered;
+use crate::presolve::directed::{add_down, next_down, next_up};
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::rc::Rc;
@@ -2911,6 +2912,21 @@ fn solve_tree(
         } else {
             None
         };
+        // #2610: with no integer left to split, a row that the box misses by more than the
+        // caller's tolerance and less than the LP's (3e-5 on a row of 65536) stays
+        // feasible for the LP however the other columns are split. Empty in outward
+        // rounding, the region holds no point.
+        if rejected_lp_point
+            && frac_int.is_none()
+            && near_int.is_none()
+            && spec
+                .fixed_rows
+                .iter()
+                .any(|r| row_misses_box(r, &lo, &hi, &spec.integrality, config.int_tol))
+        {
+            ends!(f64::INFINITY);
+            continue;
+        }
         // #1913: only a genuinely fractional pick feeds the pseudocosts; a #1938
         // near-integral column moves ~1e-6, which would inflate its per-unit gain.
         let int_frac = frac_int.map(|j| x[j] - x[j].floor());
@@ -3275,6 +3291,31 @@ fn near_integral_col(spec: &SpatialKernelSpec, x: &[f64], lo: &[f64], hi: &[f64]
         }
     }
     best
+}
+
+/// Whether no point of `[lo, hi]` satisfies `row`, by more than the `1e-6` a reported point
+/// may miss a row by. The least activity is rounded down, so `true` is a proof. An integer
+/// column is held to the integers within `int_tol` of its box.
+fn row_misses_box(row: &FixedRow, lo: &[f64], hi: &[f64], integer: &[bool], int_tol: f64) -> bool {
+    let mut least = 0.0f64;
+    for (&j, &a) in row.cols.iter().zip(&row.coeffs) {
+        let end = match (a > 0.0, integer.get(j).copied().unwrap_or(false)) {
+            (true, true) => (lo[j] - int_tol).ceil(),
+            (true, false) => lo[j],
+            (false, true) => (hi[j] + int_tol).floor(),
+            (false, false) => hi[j],
+        };
+        if a == 0.0 {
+            continue;
+        }
+        if end.abs() >= 1e20 {
+            return false; // no bound on this side
+        }
+        // The product is within half an ulp of the exact one, or below the normal range.
+        let product = next_down(a * end) - f64::MIN_POSITIVE;
+        least = add_down(least, product);
+    }
+    least.is_finite() && least > next_up(row.rhs + 1e-6)
 }
 
 /// Push the two covering children of `[lo, hi]` split on `split_col` at `split_at`,
@@ -6571,6 +6612,24 @@ mod gap_criterion_tests {
         assert_eq!(d.status, TreeStatus::Declined);
         assert_eq!(d.n_incumbent_value_calls, 1);
         assert!(d.node_count <= base.node_count);
+    }
+
+    #[test]
+    fn a_row_misses_a_box_only_past_the_tolerance_of_a_point() {
+        let misses = |rhs: f64, hi: f64| {
+            let row = FixedRow {
+                cols: vec![0, 1],
+                coeffs: vec![-64.0, 63.0],
+                rhs,
+            };
+            row_misses_box(&row, &[0.0, 0.0], &[hi, 1.0], &[true, false], 1e-5)
+        };
+        assert!(misses(-65536.0 - 3e-5, 1024.0));
+        // What propagation leaves of an integer that the row pushes past its bound.
+        assert!(misses(-65536.0 - 3e-5, 1024.0 + 5e-7));
+        assert!(!misses(-65536.0 - 9e-7, 1024.0));
+        assert!(!misses(-65536.0, 1024.0));
+        assert!(!misses(-1e30, 1e20));
     }
 
     /// #1938: a pricer that rejects a point whose binary sits within `int_tol` of

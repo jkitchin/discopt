@@ -961,6 +961,7 @@ fn a_point_that_fixing_the_integers_does_not_repair_ends_the_repair() {
     m.set_option("max_nodes", 200).unwrap();
     let s = m.solve().unwrap();
     assert_eq!(s.objective, Some(1025.0), "{s:?}");
+    assert_eq!(s.status, SolveStatus::Optimal, "{s:?}");
     assert!(s.bound.unwrap() <= 1025.0);
 }
 
