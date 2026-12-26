@@ -32000,11 +32000,20 @@ each); all were open before.
 | `m7_ar5_1` | 6.4 to 9.1 s | 11.1 to 14.7 s |
 | `du-opt` | 12.5 to 13.4 s | 15.5 to 16.4 s |
 | `syn40m04m` (run 2) | 17.8 s | 24.1 s |
-| `rsyn0830m03m` | 12.6 to 15.7 s | 20.3 to 20.9 s; 12.7 and 13.7 s with the cycle fix |
+| `rsyn0830m03m` | 12.6 to 15.7 s | 20.3 to 20.9 s; 12.7 and 13.7 s with this work's own limit on the cycle below |
 
 `rsyn0840m03m` sits at the 30 s limit of the panel. The old arm certified it in both runs (29.4 and
 28.6 s) and in 2 of 3 later repeats at that limit (30.0 and 30.2 s, open at 30.8 s); the new arm never
 did, although it is only about 9% slower to the end. The owner accepted this loss (2026-12-26).
+
+**Again after the rebase onto #2907**, whose limit on the cycle replaces the one used above. The two
+models whose cost was traced to the cycle, 90 s limit, 1 thread, both arms at the same time, three
+repeats: `rsyn0840m03m` 28.1 to 28.7 s off and 26.2 to 26.8 s on, `rsyn0830m03m` 12.6 to 12.7 s off and
+12.3 to 12.7 s on, with the same nodes and bound in every repeat of an arm. Every fourth model of the
+panel and `rsyn0840m03m`, 42 models at 30 s, one run: 27 certified off and 29 on, none lost, geomean
+0.78, 0 violations in 168 checks. `rsyn0840m03m` is certified by both arms there, in 29.1 and 30.0 s, so
+it is still at the limit. The two rows of the close criterion certify at 60 s, 4 threads, in 36.7 s
+(`p_ball_20b_5p_3d_m`) and 42.3 s (`p_ball_30b_5p_3d_m`), one run each. The full panel was not repeated.
 
 Some models that stay open end with a looser bound: `flay05m` 61.0 -> 49.4 and 49.7, `flay06m`
 53.8 -> 45.0 and 45.3, `flay05h` 48.7 and 49.9 -> 42.7. Points at 30 s go both ways: `fo9_ar3_1` lost
@@ -32023,9 +32032,9 @@ tree there is no second round to restart.
 flips of columns at most 1e-9 wide (`dual.rs` `sliver_candidates`) on rows violated by 1e-9 to 3e-8,
 until the pivot cap. #2610 met the same cycle on `clay0303hfsg` and landed the same fix first
 (`SLIVER_FLIPS`, 10 flips of one column per solve), so this work's own limit of 8 was dropped at the
-merge. The captured LP stays as a second test (`a_sliver_column_is_not_flipped_forever_2895`: 1,000
-pivots and no end without a limit, under 300 with it). With the limit of 8 the pivots of a 30 s solve
-of that model fell from 182,959 to 98,746 and the ratio test from 6.1 s to 0.3 s.
+merge. The captured LP stays as a second test (`a_sliver_column_is_not_flipped_forever_2895`: no end in
+400 iterations with the limit at 255, 27 iterations with it at 10). With the limit of 8 the pivots of a
+30 s solve of that model fell from 182,959 to 98,746 and the ratio test from 6.1 s to 0.3 s.
 
 The limit applies to every LP, so the one of 8 was compared with no limit at all on the 74 models of
 `python/tests/data/minlplib_nl` and the 98 of the panel certified in under 10 s (166 different ones;

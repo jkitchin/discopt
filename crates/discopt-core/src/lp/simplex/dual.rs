@@ -8334,7 +8334,8 @@ mod tests {
         let mut o = opts();
         o.dual_noise_rows = true;
         o.warm_stall_guard = true;
-        o.warm_stall_cap_override = Some(1000);
+        // Below the 517 iterations at which one column has flipped `u8::MAX` times.
+        o.warm_stall_cap_override = Some(400);
         let run = |limit: Option<u8>| {
             SLIVER_FLIPS_TEST.with(|k| k.set(limit));
             let p = PreparedDual::prepare_cols(&sp, m, n, &c, &l, &u, &start, &o)
@@ -8346,7 +8347,7 @@ mod tests {
         assert!(run(Some(u8::MAX)).is_none(), "the cycle is gone");
         let sol = run(None).expect("the limited loop finishes");
         assert_eq!(sol.status, LpStatus::Optimal);
-        assert!(sol.iters < 300, "{} iterations", sol.iters);
+        assert!(sol.iters < 100, "{} iterations", sol.iters);
         let highs = -3108.9567984472305f64;
         assert!((sol.obj - highs).abs() <= 1e-6 * highs.abs(), "{}", sol.obj);
     }
