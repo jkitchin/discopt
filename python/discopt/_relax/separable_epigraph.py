@@ -298,6 +298,8 @@ class SeparableEpigraph:
         pos, neg = self.A.maximum(0.0), self.A.minimum(0.0)
         self.u_lo = np.asarray(pos @ lb + neg @ ub).ravel() + self.const
         self.u_hi = np.asarray(pos @ ub + neg @ lb).ravel() + self.const
+        #: The argument's range over the box; ``u_lo``/``u_hi`` only place the grid.
+        self.u_range = (self.u_lo.copy(), self.u_hi.copy())
         self.box = box_magnitude(lb, ub)
         self.u_mag = np.asarray(abs(self.A) @ self.box).ravel() + np.abs(self.const)
         self.t_lo = self._lower_bounds()
@@ -403,6 +405,35 @@ class SeparableEpigraph:
         out = np.zeros(merged.size)
         np.add.at(out, inverse, np.concatenate([vals[~at], e * obj_vals]))
         return merged, out, rhs - e * const
+
+    def engine_terms(self, start: int) -> dict[str, Any]:
+        """The block for the MILP engine (``solve_milp(convex_terms=...)``), whose search
+        then adds the tangents itself: every term, and the sums it enters."""
+        folded = self.folded
+        lo, hi = (np.clip(u, -_OPEN, _OPEN) for u in self.u_range)
+        out: dict[str, Any] = {
+            "kind": self.kind.tolist(),
+            "power": self.power.tolist(),
+            "sign": self.sign.tolist(),
+            "const": self.const.tolist(),
+            "lo": lo.tolist(),
+            "hi": hi.tolist(),
+            "mag": self.u_mag.tolist(),
+            "col": [-1 if k in folded else start + k for k in range(self.n_cols)],
+            "arg_ptr": self.A.indptr.tolist(),
+            "arg_col": self.A.indices.tolist(),
+            "arg_val": self.A.data.tolist(),
+            "rhs": [None if link.row is None else float(link.rhs) for link in self.links],
+        }
+        for name, idx, val, of in (
+            ("term", "term", "weight", lambda link: (link.terms, link.weights)),
+            ("lin", "lin_col", "lin_val", lambda link: (link.cols, link.vals)),
+        ):
+            pairs = [of(link) for link in self.links]
+            out[f"{name}_ptr"] = [0, *np.cumsum([p[0].size for p in pairs]).tolist()]
+            out[idx] = [int(j) for p in pairs for j in p[0]]
+            out[val] = [float(v) for p in pairs for v in p[1]]
+        return out
 
     def columns(self, x: np.ndarray, start: int) -> np.ndarray:
         """The value of every term's column at a master point ``x``; of a folded term, what
@@ -550,11 +581,12 @@ class SeparableEpigraph:
         )
         return f, g
 
-    def add_grid(self, per_term: int, *, target: float = 0.0) -> int:
+    def add_grid(self, per_term: int, *, target: float = 0.0, in_rows: Optional[int] = None) -> int:
         """Pool evenly spaced tangents over the range of every term that has a finite one,
         at most ``MAX_GRID`` in all: ``per_term`` each, or, when the block carries only the
         objective, as many as put it within ``target`` of the sum if that is affordable.
-        Returns the number per term."""
+        Terms the objective does not use get at most ``in_rows``. Returns the number per
+        term."""
         limit = MAX_GRID // max(1, self.n_cols)
         k = min(int(per_term), limit)
         if target > 0.0 and k and self.has_objective and not self.rows:
@@ -564,17 +596,17 @@ class SeparableEpigraph:
                     k = fine
                     break
                 fine *= 2
-        few = min(k, MAX_GRID_FOLDED)
-        thin = np.zeros(self.n_cols, dtype=bool)
-        thin[list(self.folded)] = True
-        if few < k and thin.any():
-            for u in self._grid(few):
-                self._add(np.where(thin, u, np.nan))
-            for u in self._grid(k):
-                self._add(np.where(thin, np.nan, u))
-        else:
-            for u in self._grid(k):
-                self._add(u)
+        count = np.full(self.n_cols, k)
+        count[list(self.folded)] = min(k, MAX_GRID_FOLDED)
+        if in_rows is not None:
+            elsewhere = np.ones(self.n_cols, dtype=bool)
+            for link in self.links:
+                if link.row is None:
+                    elsewhere[link.terms] = False
+            count[elsewhere] = np.minimum(count[elsewhere], in_rows)
+        for q in np.unique(count).tolist():
+            for u in self._grid(q):
+                self._add(np.where(count == q, u, np.nan))
         return k
 
     def add_midpoints(self, x: np.ndarray) -> int:

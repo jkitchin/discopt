@@ -240,6 +240,12 @@ The release procedure that produces these entries is documented in
   solves of this route now use `DISCOPT_MILP_THREADS` too (up to four threads by default).
   `DISCOPT_OA_SEPARABLE_EPIGRAPH=0`, `DISCOPT_OA_ROOT_LP_ROUNDS=0` and
   `DISCOPT_HIGHS_NODE_SEPA_BACKOFF=0` turn the parts off.
+- **The same models no longer need several searches (#2895).** The MILP engine adds the missing
+  tangents while its search runs, where it used to finish a search and start another. On
+  the 164 MINLPLib models this reaches, at 30 s with one thread, 115 and 117 are proved optimal in
+  two runs instead of 109 and 112, and the ones solved before take 25% less time. A model that
+  stays open can end with a looser bound, and `rsyn0840m03m` stays at the 30 s limit.
+  `DISCOPT_OA_IN_TREE_TERMS=0` turns it off.
 - **Large convex mixed-integer models with linear definitions are reduced before the solve (#2895).**
   From 1,000 variables on, when at least 10% of them go, linear definitions are substituted out.
   `watercontamination0202` goes from 106,711 variables to 1,021 and is proved optimal in about 10 s.

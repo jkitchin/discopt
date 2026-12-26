@@ -6,6 +6,7 @@ pub mod convex_kernel;
 pub(crate) mod convex_model;
 pub mod convex_quad_cuts;
 pub mod convex_solve;
+pub mod convex_terms;
 pub mod curvature;
 pub mod dual_proof;
 pub mod elementary;

@@ -653,6 +653,17 @@ impl HighsEval {
         }
         pc.set_min_reliable(minrel);
         pc.set_degeneracy_factor(1.0);
+        if self.held && result == SearchResult::Open && cur.opensubtrees == 2 {
+            // #2895: a committed child whose vertex is integral but violates the convex
+            // terms. Nothing to branch on: the control evaluates it again, which adds
+            // the tangents it needs.
+            return BranchOutcome {
+                steps,
+                result,
+                branched: None,
+                closed: None,
+            };
+        }
         if cur.opensubtrees != 2 || result == SearchResult::SubOptimal {
             return BranchOutcome {
                 steps,
@@ -1391,6 +1402,7 @@ pub(super) mod e2e {
             None,
             hsep.as_mut(),
             None,
+            Vec::new(),
         ) {
             Some(o) => {
                 res.best = o.best;

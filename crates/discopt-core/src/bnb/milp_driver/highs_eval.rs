@@ -138,6 +138,12 @@ pub(super) struct HighsEval {
     /// lowers the upper limit). Off for a fixed external cutoff.
     pub tighten_cutoff: bool,
     pub stats: EvalStats,
+    /// #2895: the model's convex constraints beside its rows. A point that violates them
+    /// is not an incumbent: it waits in [`Self::term_points`] to be repaired, and a node
+    /// whose vertex is one is [`Self::held`] open until the search has added the tangents.
+    pub terms: Option<std::sync::Arc<crate::bnb::convex_terms::ConvexTerms>>,
+    pub term_points: Vec<(Vec<f64>, f64)>,
+    pub held: bool,
     /// `DISCOPT_MILP_CONFLICT`: keep the verified Farkas ray of an LP-infeasible
     /// node (solve coordinates) in [`Self::ray`] for its dual proof.
     pub keep_ray: bool,
@@ -212,6 +218,9 @@ impl HighsEval {
             keep_ray: false,
             ray: None,
             commit_boxes: None,
+            terms: ctx.opts.convex_terms.clone(),
+            term_points: Vec::new(),
+            held: false,
         })
     }
 
@@ -269,8 +278,23 @@ impl HighsEval {
         }
     }
 
+    /// Whether `x` satisfies the convex terms; without any, always.
+    pub fn terms_hold(&self, x: &[f64]) -> bool {
+        self.terms.as_ref().is_none_or(|t| t.holds(x))
+    }
+
     /// `addIncumbent` for a verified point: record it and lower the cutoff.
     pub fn offer_found(&mut self, x: Vec<f64>, v: f64) {
+        if self.terms_hold(&x) {
+            self.take_found(x, v);
+        } else {
+            self.term_points.push((x, v));
+        }
+    }
+
+    /// [`Self::offer_found`] without the check against the convex terms: for a point that
+    /// passed it, or that ends its node whatever it says (`HighsEnv::separate_terms`).
+    pub fn take_found(&mut self, x: Vec<f64>, v: f64) {
         if self.tighten_cutoff && v < self.cutoff {
             self.cutoff = v;
         }
@@ -307,6 +331,7 @@ impl HighsEval {
     ) -> Option<SearchResult> {
         let oc = ctx.obj_const;
         self.branch_hint = None;
+        self.held = false;
         self.unbounded = false;
         self.lp_iters += nl.sol.iters as i64;
         self.note_solve(&nl.sol);
@@ -400,8 +425,13 @@ impl HighsEval {
                     // safety layer verified on the original rows and bounds (#2163),
                     // valued exactly (`c . x`, #2136).
                     let (x, v) = integral_incumbent(ctx, &nl.sol.x);
-                    self.offer(Some((x, v)));
                     node.lower_bound = node.lower_bound.max(bound + oc);
+                    if !self.terms_hold(&nl.sol.x) && node.lower_bound <= self.cutoff {
+                        self.held = true;
+                        self.stats.open += 1;
+                        return Some(SearchResult::Open);
+                    }
+                    self.offer(Some((x, v)));
                     self.stats.integral += 1;
                     self.stats.bound_exceeding += 1;
                     return Some(SearchResult::BoundExceeding);

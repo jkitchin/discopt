@@ -8317,6 +8317,41 @@ mod tests {
         assert_eq!(checked, 14, "probe did not run every assertion");
     }
 
+    /// #2895: the same cycle on a node LP of rsyn0840m03m (violations of 1e-9 to 3e-8, 178
+    /// columns at most 1e-9 wide). Four pivots and two flips repeated for up to 99,338
+    /// iterations, against at most 710 on any other of that solve's 5,066 LPs.
+    #[test]
+    fn a_sliver_column_is_not_flipped_forever_2895() {
+        let json = include_str!("testdata/rsyn0840m03m_sliver_flip_cycle_lp.json");
+        let (m, n, col_ptr, row_idx, vals, c, l, u, b, basic_vars, col_status) =
+            parse_stall_fixture(json);
+        let sp = SparseCols::from_csc(col_ptr, row_idx, vals);
+        let start = Basis {
+            dse: None,
+            col_status,
+            basic_vars,
+        };
+        let mut o = opts();
+        o.dual_noise_rows = true;
+        o.warm_stall_guard = true;
+        // Below the 517 iterations at which one column has flipped `u8::MAX` times.
+        o.warm_stall_cap_override = Some(400);
+        let run = |limit: Option<u8>| {
+            SLIVER_FLIPS_TEST.with(|k| k.set(limit));
+            let p = PreparedDual::prepare_cols(&sp, m, n, &c, &l, &u, &start, &o)
+                .expect("the captured start basis is accepted");
+            let sol = p.run_dual(p.lu.clone(), &l, &u, &b, &o, &mut Vec::new());
+            SLIVER_FLIPS_TEST.with(|k| k.set(None));
+            sol
+        };
+        assert!(run(Some(u8::MAX)).is_none(), "the cycle is gone");
+        let sol = run(None).expect("the limited loop finishes");
+        assert_eq!(sol.status, LpStatus::Optimal);
+        assert!(sol.iters < 100, "{} iterations", sol.iters);
+        let highs = -3108.9567984472305f64;
+        assert!((sol.obj - highs).abs() <= 1e-6 * highs.abs(), "{}", sol.obj);
+    }
+
     fn parse_stall_fixture(
         json: &str,
     ) -> (

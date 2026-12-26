@@ -1741,6 +1741,10 @@ fn search_cut_cap(base_rows: usize, hsep_separation: bool) -> usize {
     }
 }
 
+/// #2895: waiting points repaired before one node, and tangent rounds per point or node.
+const TERM_POINTS_PER_NODE: usize = 4;
+const TERM_ROUNDS: usize = 100;
+
 /// The row update of HiGHS `performAging(deleteRows)` (`HighsLpRelaxation.cpp:
 /// 629-677`): a row whose slack is basic ages (without `delete_rows` only once it
 /// has started to), a nonbasic row with a nonzero dual is reset. With `delete_rows`
@@ -2085,6 +2089,9 @@ pub(super) struct HighsEnv<'a, 'b> {
     shadow: Option<SymShadow>,
     /// `Limits::max_nodes`, or a parallel worker's share of it ([`tree_par`]).
     node_cap: usize,
+    /// #2895: the integer assignments [`Self::polish_term_points`] has repaired or
+    /// given up on.
+    term_done: std::collections::HashSet<Vec<i64>>,
 }
 
 /// `DISCOPT_MILP_SYM_DYNAMIC` / `DISCOPT_MILP_SYM_ORBITAL`: the model's verified
@@ -2330,6 +2337,29 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
     /// either pool that does not enter the LP (no room, already in it) is reported
     /// back to its pool at once, so the pool offers it again.
     fn append_cut_rows_tagged(&mut self, cuts: &[GomoryCut], idx: &[Option<i32>], ids: &[i32]) {
+        let cap = search_cut_cap(self.ctx.m_w, self.hsep.is_some());
+        self.append_rows_up_to(cap, cuts, idx, ids);
+    }
+
+    /// Tangents of the convex terms (#2895) as LP rows, whatever the cut cap: without them
+    /// the node cannot be closed. Whether any of them was new.
+    fn append_tangents(&mut self, cuts: &[GomoryCut]) -> bool {
+        let before = self.cut_rows_added;
+        self.append_rows_up_to(usize::MAX, cuts, &vec![None; cuts.len()], &[]);
+        crate::profile::incr_by(
+            crate::profile::Ctr::ConvexTermRows,
+            (self.cut_rows_added - before) as u64,
+        );
+        self.cut_rows_added > before
+    }
+
+    fn append_rows_up_to(
+        &mut self,
+        cap: usize,
+        cuts: &[GomoryCut],
+        idx: &[Option<i32>],
+        ids: &[i32],
+    ) {
         debug_assert_eq!(cuts.len(), idx.len());
         if cuts.is_empty() {
             return;
@@ -2337,7 +2367,7 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
         let base = self.ctx;
         let n0 = base.n_w;
         let lp = self.lp.get_or_insert_with(|| SearchLp::from_base(base));
-        let room = search_cut_cap(base.m_w, self.hsep.is_some()).saturating_sub(lp.rows.len());
+        let room = cap.saturating_sub(lp.rows.len());
         let mut add: Vec<GomoryCut> = Vec::new();
         let mut released: Vec<i32> = Vec::new();
         let mut refused: Vec<i32> = Vec::new();
@@ -2824,6 +2854,136 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
             self.nseen += 1;
             self.accept(x, v);
         }
+    }
+
+    /// A heuristic's point: an incumbent if it satisfies the convex terms, else one to
+    /// repair (#2895).
+    fn accept_candidate(&mut self, x: Vec<f64>, v: f64) {
+        if self.eval.terms_hold(&x) {
+            self.accept(x, v);
+        } else {
+            self.eval.term_points.push((x, v));
+        }
+    }
+
+    /// Repair the points waiting in [`HighsEval::term_points`] (#2895): fix the integer
+    /// columns, and solve the LP with the tangents its point violates added until it
+    /// satisfies the convex terms (Kelley's method on the assignment's convex program).
+    /// The result is an incumbent; the tangents stay in the search's LP. Without this the
+    /// first true incumbent waits for a node whose own vertex is integral, and the tree
+    /// is searched without a cutoff until then (`p_ball_20b_5p_3d_m`: 18,799 nodes
+    /// against 4,561 with the optimum's).
+    fn polish_term_points(&mut self) {
+        if self.eval.term_points.is_empty() {
+            return;
+        }
+        let Some(terms) = self.eval.terms.clone() else {
+            return;
+        };
+        let mut pts = std::mem::take(&mut self.eval.term_points);
+        pts.sort_by(|a, b| a.1.total_cmp(&b.1));
+        pts.truncate(TERM_POINTS_PER_NODE);
+        let ns = self.ctx.ns;
+        for (x, v) in pts {
+            if v >= self.eval.cutoff {
+                break;
+            }
+            let ints: Vec<usize> = (0..ns).filter(|&j| self.ctx.is_int[j]).collect();
+            let key: Vec<i64> = ints.iter().map(|&j| x[j].round() as i64).collect();
+            if !self.term_done.insert(key.clone()) {
+                continue;
+            }
+            crate::profile::incr(crate::profile::Ctr::ConvexTermPolish);
+            let mut start = self.eval.basis.clone();
+            for _ in 0..TERM_ROUNDS {
+                if crate::clock::over(self.lim.deadline) {
+                    return;
+                }
+                let (nl, w) = {
+                    let ctx = make_ctx(self.ctx, &self.lp, &self.node_simplex);
+                    let (mut fl, mut fu) =
+                        (ctx.l_w[..ctx.n_w].to_vec(), ctx.u_w[..ctx.n_w].to_vec());
+                    for (&j, &k) in ints.iter().zip(&key) {
+                        (fl[j], fu[j]) = (k as f64, k as f64);
+                    }
+                    let b = super::highs_eval::fit_basis_to_box(start.take(), None, &fl, &fu, None);
+                    (node_lp(&ctx, b, &fl, &fu), ctx.n_w)
+                };
+                self.eval.lp_iters += nl.sol.iters as i64;
+                self.eval.heur_iters += nl.sol.iters as i64;
+                let bound = match nl.verdict {
+                    NodeLpVerdict::Bound {
+                        bound,
+                        integral: true,
+                    } => bound + self.ctx.obj_const,
+                    _ => break,
+                };
+                if bound >= self.eval.cutoff {
+                    break;
+                }
+                let cuts = terms.separate(&nl.sol.x[..ns], w);
+                if !self.append_tangents(&cuts) {
+                    let ctx = make_ctx(self.ctx, &self.lp, &self.node_simplex);
+                    let (px, pv) = super::highs_eval::integral_incumbent(&ctx, &nl.sol.x);
+                    if self.eval.terms_hold(&px) {
+                        crate::profile::incr(crate::profile::Ctr::ConvexTermPolished);
+                        self.accept(px, pv);
+                    }
+                    break;
+                }
+                start = Some(nl.sol.basis);
+            }
+        }
+    }
+
+    /// Finish the evaluation of a node whose vertex is integral but violates the convex
+    /// terms ([`HighsEval::held`], #2895): add the tangents it violates and evaluate the
+    /// node again, until its vertex is fractional, the node is closed, or the vertex
+    /// satisfies the terms and is an incumbent. A vertex that violates them and that no
+    /// new tangent cuts off (within the LP's tolerance of its rows, or a slope past what a
+    /// row can carry) ends the node too, recorded like an incumbent: its value bounds the
+    /// node, and a closed node with nothing recorded would read as infeasible. The solve is
+    /// not optimal if it ends on such a point ([`super::settle_terms`]). At the deadline
+    /// the node stays open on its bound.
+    fn separate_terms(&mut self, node: &mut NodeData, limit: f64, r: SearchResult) -> SearchResult {
+        let Some(terms) = self.eval.terms.clone().filter(|_| self.eval.held) else {
+            return r;
+        };
+        let mut r = r;
+        let mut first = true;
+        for round in 0.. {
+            if !(r == SearchResult::Open && self.eval.held) {
+                break;
+            }
+            let Some(x) = self.eval.point_full.clone() else {
+                break;
+            };
+            let (cuts, (xi, v)) = {
+                let ctx = make_ctx(self.ctx, &self.lp, &self.node_simplex);
+                (
+                    terms.separate(&x[..ctx.ns], ctx.n_w),
+                    super::highs_eval::integral_incumbent(&ctx, &x),
+                )
+            };
+            if std::mem::take(&mut first) {
+                self.eval.term_points.push((xi.clone(), v));
+            }
+            if crate::clock::over(self.lim.deadline) {
+                break;
+            }
+            if round >= TERM_ROUNDS || !self.append_tangents(&cuts) {
+                self.eval.take_found(xi, v);
+                r = SearchResult::BoundExceeding;
+                break;
+            }
+            crate::profile::incr(crate::profile::Ctr::ConvexTermRounds);
+            let ctx = make_ctx(self.ctx, &self.lp, &self.node_simplex);
+            r = self
+                .eval
+                .evaluate(&ctx, node, None, &mut self.pc, false, limit);
+        }
+        self.eval.held = false;
+        r
     }
 
     /// The driver's incumbent at the search's start: taken up without the restart's
@@ -3356,6 +3516,7 @@ impl SearchEnv for HighsEnv<'_, '_> {
         _depth: i32,
     ) -> SearchResult {
         self.nodes += 1;
+        self.polish_term_points();
         let limit = self.optlim();
         let found0 = self.eval.found.len();
         // Only this evaluation's own LP point describes this node (none when it is
@@ -3451,6 +3612,7 @@ impl SearchEnv for HighsEnv<'_, '_> {
             self.eval
                 .evaluate(&ctx, node, parent, &mut self.pc, false, limit)
         };
+        let r = self.separate_terms(node, limit, r);
         if !in_sub_mip() {
             // Node-LP iterations split by whether the LP started from this node's
             // parent's basis (the previous evaluation was the parent: a plunge) or
@@ -4110,7 +4272,7 @@ impl SearchEnv for HighsEnv<'_, '_> {
             ctx.obj_const,
         ) {
             self.heuristic_hits += 1;
-            self.accept(cand, v);
+            self.accept_candidate(cand, v);
         }
         // RENS / RINS (HiGHS's `runHeuristics`: RENS without an incumbent, RINS
         // with one), on the driver's schedule.
@@ -4127,7 +4289,7 @@ impl SearchEnv for HighsEnv<'_, '_> {
             self.nodes += super::take_sub_node_charge_here();
             if let Some((cand, v)) = found {
                 self.sub_mip_hits += 1;
-                self.accept(cand, v);
+                self.accept_candidate(cand, v);
             }
         }
     }
@@ -4146,7 +4308,7 @@ impl SearchEnv for HighsEnv<'_, '_> {
                     self.stall_redive_done = true;
                     if let Some(sm) = self.sub_mip.as_mut() {
                         if let Some((cand, v)) = sm(HeurCall::StallRedive { inc: (&bx, bv) }) {
-                            self.accept(cand, v);
+                            self.accept_candidate(cand, v);
                         }
                     }
                 }
@@ -4263,6 +4425,7 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
             resolved_untrusted: false,
             shadow: None, // `attach_symmetry`, for the top-level search
             node_cap: lim.max_nodes,
+            term_done: std::collections::HashSet::new(),
         })
     }
 
@@ -5015,6 +5178,7 @@ pub(super) fn run<'a>(
     )>,
     mut hsep: Option<&'a mut crate::lp::highs_cutgen::bridge::RootSeparation>,
     make_sub_mip: Option<tree_par::SubMipFactory<'_>>,
+    term_points: Vec<(Vec<f64>, f64)>,
 ) -> Option<Outcome> {
     #[cfg(test)]
     RUNS.with(|r| r.set(r.get() + 1));
@@ -5136,9 +5300,14 @@ pub(super) fn run<'a>(
     if let Some(d) = env.dbg.as_mut() {
         d.bound = root_bound;
     }
+    env.eval.term_points = term_points;
     if let Some((x, v)) = initial {
-        // `IncumbentFound` when it improves on the last one the driver reported.
-        env.accept_initial(x, v);
+        if env.eval.terms_hold(&x) {
+            // `IncumbentFound` when it improves on the last one the driver reported.
+            env.accept_initial(x, v);
+        } else {
+            env.eval.term_points.push((x, v));
+        }
     }
     // HiGHS's `objective_bound` (a sub-MIP's caller's upper limit): prune as on an
     // incumbent of that value, which this search does not hold.
