@@ -32371,6 +32371,7 @@ the second than the first, no computed number says whether the row holds, and it
 **Which numbers may be off.** The model above is infeasible as doubles, but so is `0.4 x >= 240000, x <= 600000`, which holds as written, because the nearest double to 0.4 is another number. The exact judge therefore allows for the rounding of the row's data. Before, that was the
 rounding of every number in a row with a continuous column, the value of the column included, and this allowance is what let `fl(1e6 / 3)` pass. Now it is that of the decimals someone wrote: the coefficients, the right-hand side, and a column's value only where the column
 is fixed or at a bound of at most twelve digits. `fl(1e6 / 3) = 333333.3333333333` has sixteen. Past 1e12, where doubles are further apart than the verifier's 1e-4, a free column also has half a step of room.
+In one place this allows more than before: a decimal inside a function, as in `exp(0.1 k)`, now counts in a row of integers and fixed columns too. It counted only in rows with a free column, and the same upper limit holds.
 
 *This is a rule about what a double stands for, and it can be wrong*: a bound computed by the caller that happens to have twelve digits or fewer passes for a written one. Of quotients like `1e6 / 3` one in about ten thousand does.
 

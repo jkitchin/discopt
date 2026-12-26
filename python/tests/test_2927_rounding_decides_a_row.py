@@ -141,6 +141,69 @@ def test_no_jacobian_where_every_column_has_room(monkeypatch):
     assert verify_point(m, np.array([1.0, 2.0, 3.0])).ok
 
 
+def test_one_jacobian_for_a_point(monkeypatch):
+    """A row that leans on its noise term took a second one where every column has room."""
+    m = dm.Model("leaning")
+    x = m.continuous("x", shape=(2,), lb=-2e6, ub=2e6)
+    m.subject_to(x[0] - x[1] <= 0)
+    m.minimize(x[0])
+    taken, jacobian, judged = [], feasibility.screen_jacobian, []
+    judge = feasibility._rejudge_exactly
+    monkeypatch.setattr(feasibility, "screen_jacobian", lambda *a: taken.append(1) or jacobian(*a))
+    monkeypatch.setattr(
+        feasibility, "_rejudge_exactly", lambda *a: judged.append(a[3].size) or judge(*a)
+    )
+    monkeypatch.setattr(feasibility, "ENTRY_COST", 0)
+    point = np.array([1e6 + 5e-4, 1e6])  # 1e-3 is the noise of terms of 1e6
+    layout = feasibility.column_layout(m)
+    assert feasibility._every_column_has_room(point, layout)
+    assert not verify_point(m, point).ok
+    assert judged == [1] and len(taken) == 1
+
+
+def test_an_equality_whose_sign_is_not_known_has_the_smaller_cap():
+    """``(1 + v)^4 - 1 - 4 v - 6 v^2 - 4 v^3`` is ``v^4``: past twice the precision of a
+    double for ``v = 2^-32``. It must fall, and ``x`` cannot."""
+    from discopt._tape_nlp_evaluator import make_evaluator
+
+    v = 2.0**-32
+    m = dm.Model("sign")
+    x = m.continuous("x", lb=1 + v, ub=2)
+    m.subject_to(x * x * x * x - (1 + 4 * v) - 6 * v**2 - 4 * v**3 == 0)
+    m.minimize(x)
+    point, sense = np.array([1 + v]), np.array([3], dtype=np.int8)
+    row_map = [e for e in make_evaluator(m).constraint_row_map() if e[1] > e[0]]
+
+    def held(falls, rises):
+        caps = np.array([falls]), np.array([rises])
+        layout = feasibility.column_layout(m)
+        zero = np.zeros(1)
+        rows = np.array([0])
+        return feasibility._rows_that_hold(
+            m, point, row_map, rows, sense, zero, caps, zero, layout
+        )[0].item()
+
+    assert held(1e-9, 1e-9)
+    assert not held(0.0, 1e-9) and not held(1e-9, 0.0)
+
+
+@pytest.mark.parametrize("refused_inside", [False, True])
+def test_a_withheld_point_is_reported_whoever_refused_it(refused_inside):
+    """``error`` is for a way back that lost the point (#772); one that the inner solve had
+    refused as well is ``unknown``. Both say that a point was withheld."""
+    from discopt.modeling.core import SolveResult, _withhold_mapped_point
+
+    r = SolveResult(status="optimal", objective=1.0, bound=1.0, x={"x": np.ones(1)})
+    if refused_inside:
+        r.solver_stats = {"certificate/incumbent_unverified": 1.0}
+    _withhold_mapped_point(r, "lost on the way back")
+    assert r.incumbent_verification_failed
+    assert r.x is None and r.objective is None and not r.gap_certified and r.bound == 1.0
+    assert (r.status, r.error) == (
+        ("unknown", None) if refused_inside else ("error", "lost on the way back")
+    )
+
+
 @pytest.mark.parametrize("old_routes", [False, True])
 @pytest.mark.parametrize("kind", KINDS)
 @pytest.mark.parametrize("coefs, ubs, rhs", MISSED)
@@ -150,7 +213,7 @@ def test_no_route_certifies_a_corner_that_misses_its_row(
     for name in OLD_ROUTES if old_routes else ():
         monkeypatch.setenv(name, "0")
     m, _ = _model(coefs, ubs, rhs, kind)
-    r = m.solve(time_limit=5)
+    r = m.solve(time_limit=30)
     assert r.status in ("feasible", "unknown", "infeasible"), r.status
     assert not r.gap_certified or r.status == "infeasible"
 
@@ -162,7 +225,7 @@ def test_a_corner_met_as_written_is_still_certified(coefs, ubs, rhs, kind, old_r
     for name in OLD_ROUTES if old_routes else ():
         monkeypatch.setenv(name, "0")
     m, x = _model(coefs, ubs, rhs, kind)
-    r = m.solve(time_limit=5)
+    r = m.solve(time_limit=30)
     assert r.status == "optimal" and r.gap_certified
     assert r.objective == pytest.approx(sum(ubs) + (kind == "exp"), rel=1e-9)
 

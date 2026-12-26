@@ -249,8 +249,9 @@ def _corpus_points(m):
         yield rng.uniform(lb, ub)
 
 
+@pytest.mark.parametrize("in_one_pass", [False, True])
 @pytest.mark.parametrize("name", _CORPUS)
-def test_corpus_row_verdicts_and_directions_equal_the_loop(name, monkeypatch):
+def test_corpus_row_verdicts_and_directions_equal_the_loop(name, in_one_pass, monkeypatch):
     path = os.path.join(DATA, f"{name}.nl")
     if not os.path.exists(path):
         pytest.skip(f"{name}.nl not in the corpus")
@@ -272,6 +273,16 @@ def test_corpus_row_verdicts_and_directions_equal_the_loop(name, monkeypatch):
         return exact_judge(model, x, evaluator, rows, *rest)
 
     monkeypatch.setattr(F, "_rejudge_exactly", judge)
+    one_pass = F._rows_that_hold
+
+    def first(model, x, row_map, rows, *rest):
+        held, over, most = one_pass(model, x, row_map, rows, *rest)
+        judged.extend(rows[held].tolist())
+        return held, over, most
+
+    monkeypatch.setattr(F, "_rows_that_hold", first)
+    if in_one_pass:
+        monkeypatch.setattr(F, "ENTRY_COST", 10**9)
     compared = 0
     for x in _corpus_points(m):
         g = np.asarray(ev.evaluate_constraints(x), dtype=np.float64)

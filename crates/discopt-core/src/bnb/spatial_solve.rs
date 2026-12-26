@@ -846,7 +846,7 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
         let took = begun.elapsed();
         self.spent = spent + took;
         let better = better.is_some_and(|v| v < incumbent);
-        self.near_work += self.work() - before;
+        self.near_work += self.work().saturating_sub(before);
         self.near_done(took, better);
         if !better {
             return None;
@@ -990,7 +990,7 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
         let mut watch = |p: &TreeProgress| {
             let search = &mut *search.borrow_mut();
             search.part_nodes = nodes + p.node_count;
-            search.work() - before >= NEAR_WORK
+            search.work().saturating_sub(before) >= NEAR_WORK
         };
         solve_spatial_tree_watched(
             &build.spec,
@@ -1247,7 +1247,7 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
         let open = self.unfixed();
         let mut best = None;
         let before = self.work();
-        while !crate::clock::past(end) && self.work() - before < work {
+        while !crate::clock::past(end) && self.work().saturating_sub(before) < work {
             let Some(values) = self.assignments(x).pop() else {
                 break;
             };
@@ -1341,7 +1341,7 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
     ) -> Option<f64> {
         let before = self.solver.iterations();
         for k in 0..MAX_STARTS {
-            if crate::clock::past(end) || self.solver.iterations() - before >= work {
+            if crate::clock::past(end) || self.solver.iterations().saturating_sub(before) >= work {
                 return None;
             }
             let mut x0 = self.anywhere(k);
@@ -1456,7 +1456,7 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
     ) -> Option<Vec<f64>> {
         let before = self.solver.iterations();
         let found = self.solver.solve(x0, lo, hi, effort);
-        if self.solver.iterations() - before >= self.iterations {
+        if self.solver.iterations().saturating_sub(before) >= self.iterations {
             self.iterations = (2 * self.iterations).min(LOCAL_ITERATIONS_MAX);
         }
         found
@@ -1497,7 +1497,7 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
             (self.fruitless, self.fruitless_work) = (Duration::ZERO, 0);
         } else {
             self.fruitless += took;
-            self.fruitless_work += self.work() - before;
+            self.fruitless_work += self.work().saturating_sub(before);
         }
     }
 
@@ -2688,10 +2688,10 @@ mod tests {
         }
     }
 
-    /// The clock ends searches near the best point, but does not say when there is one: a
-    /// machine at a fraction of the speed makes the same ones (#2928).
+    /// The work says when there is a search near the best point: one that takes longer changes
+    /// none of the others (#2928), up to `NEAR_TIME` of the clock.
     #[test]
-    fn a_slower_machine_makes_the_same_searches() {
+    fn searches_near_the_best_point_come_by_work_not_by_time() {
         let m = load("../minlplib/ex8_1_1");
         let run = |pause: u64| {
             let mut check = PointCheck::new(&m).unwrap();
@@ -2721,5 +2721,30 @@ mod tests {
         assert!(first.0 == 0 && last.0 > 3 && last.0 < 100, "{last:?}");
         assert!(last.2 < first.2);
         assert_eq!(run(20), fast);
+    }
+
+    #[test]
+    fn searches_near_the_best_point_end_at_their_share_of_the_time() {
+        let m = load("../minlplib/ex8_1_1");
+        for (share, searched) in [(0.9 * NEAR_TIME, true), (1.1 * NEAR_TIME, false)] {
+            let mut check = PointCheck::new(&m).unwrap();
+            let start = check.check(&vec![0.0; m.n_vars]).unwrap();
+            let mut points = Points {
+                check,
+                count: 1,
+                sign: 1.0,
+                offset: 0.0,
+                best: Some(start),
+                first: None,
+            };
+            let mut worker = Worker::new(20, Duration::ZERO);
+            let mut search = LocalSearch::new(&m, &mut worker, root_box(&m, None).unwrap(), None);
+            search.started = Instant::now() - Duration::from_secs(3600);
+            search.nodes = 3000;
+            search.near = Duration::from_secs(3600).mul_f64(share);
+            let at = points.value().unwrap();
+            search.near_node(&[0.0; 2], at, &mut points);
+            assert_eq!(search.near_work > 0, searched, "{share}");
+        }
     }
 }

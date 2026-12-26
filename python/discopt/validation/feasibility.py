@@ -921,6 +921,16 @@ def screen_jacobian(evaluator, x_flat: np.ndarray):
     return np.asarray(evaluator.evaluate_jacobian(x_flat), dtype=np.float64)
 
 
+def _jacobian_if_any(evaluator, x_flat: np.ndarray):
+    """:func:`screen_jacobian`, or ``None``: the caller then has the Jacobian-free bound,
+    which is stricter."""
+    try:
+        return screen_jacobian(evaluator, x_flat)
+    except Exception as exc:  # noqa: BLE001 - reported, not swallowed
+        logger.debug("feasibility: Jacobian unavailable, using the stricter bound: %s", exc)
+        return None
+
+
 def _row_scales_and_gradients(
     evaluator, x_flat: np.ndarray, rows: np.ndarray, box=None, jacobian=None
 ):
@@ -950,10 +960,8 @@ def _row_scales_and_gradients(
     reject a point the full form would have accepted. It can never accept one the
     full form would reject.
     """
-    try:
-        J = screen_jacobian(evaluator, x_flat) if jacobian is None else jacobian
-    except Exception as exc:  # noqa: BLE001 - reported, not swallowed
-        logger.debug("feasibility: Jacobian unavailable, using the stricter bound: %s", exc)
+    J = _jacobian_if_any(evaluator, x_flat) if jacobian is None else jacobian
+    if J is None:
         return None, None, None
     if J.ndim != 2 or J.shape[0] <= int(rows.max()):
         logger.debug("feasibility: Jacobian shape %s cannot cover rows; stricter bound", J.shape)
@@ -1194,10 +1202,12 @@ def _row_verdicts(
     box = None
     if lb.size == np.asarray(x_flat).size:
         box = (lb, ub, layout.is_int.copy(), direction[suspect])
+    if jacobian is None:
+        jacobian = _jacobian_if_any(evaluator, x_flat)  # once, for the leaning rows as well
     scales, grad_norms, plain_norms = _row_scales_and_gradients(
         evaluator, x_flat, suspect, box, jacobian
     )
-    if scales is None:
+    if scales is None or jacobian is None:
         # No Jacobian: no scale estimate, so no cap either (it would be a cap
         # built on nothing). The rows that fail the plain absolute bound are the
         # rejection, exactly as before the cap existed.
@@ -1233,8 +1243,6 @@ def _row_verdicts(
     )[0]
     if leaning.size:
         rows = suspect[leaning]
-        if jacobian is None:
-            jacobian = screen_jacobian(evaluator, x_flat)
         # Which way the row must move is known from its exact residual only.
         most = ABS_TOL * np.maximum(anchor[rows], scales[leaning])
         J_rows = jacobian[rows, :]
@@ -1366,7 +1374,9 @@ def _rows_that_hold(
     with np.errstate(invalid="ignore"):
         over = np.where(sense == 3, np.abs(residual), np.maximum(residual, 0.0))
         falls = np.where(sense == 3, residual > 0.0, sense == 1)
-        most = np.minimum(np.where(falls, *caps), SMALL_ROW_ABS_FLOOR)
+        either = (sense == 3) & (np.abs(residual) <= error)  # which way is not known
+        cap = np.where(either, np.minimum(*caps), np.where(falls, *caps))
+        most = np.minimum(cap, SMALL_ROW_ABS_FLOOR)
         most += ROUNDING_SAFETY * float(UNIT_ROUNDOFF) * decimals
         agrees = np.abs(residual - signed) <= noise + SMALL_ROW_ABS_FLOOR
         held = agrees & (over + error <= most)
