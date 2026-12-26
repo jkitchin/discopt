@@ -32009,9 +32009,20 @@ keep a MILP on the earlier routes. The crate route imports no JAX (`test_the_cra
 
 **Left open.** `time_to_first_feasible` is not filled by the crate.
 
-**The final code** (`3d84303dd`; the crate arm again over the same 100 MINLPLib models; the other arm is the run above, so the two were not interleaved): 50 proved before, 51 with the crate, 91 and 92 with a point, 187 bounds and values checked and none
-wrong, wall ratio 0.58 on the 49 that both prove, median 3.2 s and 1.0 s. Gained `kriging_peaks-red200` and `p_ball_10b_5p_3d_h`, lost `squfl030-100persp` (convexity not shown in the 1.5 s it gets, bound 363.02 against 363.09). The crate's point is
-better on 11 models and worse on 5 (`ndcc13`, `ngone`, `var_con10`, `waste`, `sfacloc1_4_90`). On the 38 MIPLIB models, both arms interleaved again: 37 and 37, ratio 1.03. The 36 against 37 at 0.95 in the table is run-to-run spread, so the linear switch is neutral.
+**The final code** (`eb5afe7da`, after the merge of section 242's Shor step; both arms again, interleaved, with `DISCOPT_LINEAR_CRATE=0` and `DISCOPT_SPATIAL_CRATE=0` in the first; load 2.5 to 7 on 4 cores, one run):
+
+| models | proved: before, crate | with a point | wall, crate over before, where both prove |
+|---|---|---|---|
+| 38 of MIPLIB | 36, 37 | | 0.96 |
+| 100 of MINLPLib | 50, 51 | 92, 91 | 0.65 |
+
+No certificate is lost. Gained: `neos-2624317-amur`, `kriging_peaks-red200`. 260 bounds and values compared with a reference, none wrong, and `verify_point` accepts every MINLPLib point. Median wall of a model that both prove 2.8 s and 1.1 s. Of the models
+that the crate takes and neither arm proves, its point is better on 9 (`crudeoil_lee2_09` and `kan_r5_h1_n8` had none) and worse on 7: `ndcc13`, `ngone`, `var_con10`, `waste`, `sfacloc1_4_90`, and none for `waterno2_12` and `crudeoil_li11`.
+In a run an hour earlier `waterno2_12` had one, better than the first arm's.
+
+`squfl030-100persp`, lost in the runs before, needs 2.5 s to be seen as convex and got 1.5 s. The look at a model before the spatial class is asked now gets 15 % of the limit, at most 5 s, and both arms end alike.
+
+**Retracted.** A MIPLIB run at `3d84303dd` that gave 37 and 37 at 1.03 had the crate on in both arms: the panel script sets nothing for `now`, and the default had changed. An A/B of a graduated flag has to set `=0` in the first arm.
 
 **Decision.** Linear and spatial are ON (section 5: clean, and not harmful). They are also what later work stands on: a class's Python goes only after its switch has held for a release. `convex` stays an opt-in. Not measured: more than one run per
 model, limits other than 30 s, the rest of MINLPLib.
