@@ -125,6 +125,7 @@ The release procedure that produces these entries is documented in
   `g` convex was already read as `z >= g(x)`. That now also works when the objective uses several such
   variables, and when presolve has given them bounds the equality implies anyway. MINLPLib
   `torsion25/50/75/100`, open at 30 s before, are certified in 5 to 15 s.
+  `DISCOPT_WIDE_OBJECTIVE_EPIGRAPH=0` goes back to the old rule.
 - **Products of two affine forms are distributed before they are relaxed when a pair is a product
   the model already has (#2896).** On by default; `DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS=0` opts out. On 150
   instances at 30 s ex5_2_5 now certifies at the root, the ex8_3 and waterund bounds are tighter, and

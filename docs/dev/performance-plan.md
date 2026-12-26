@@ -32232,6 +32232,20 @@ such column. It now takes an objective affine in several, and a column with a bo
 and 1.0 s: a model proved convex goes to the routes for such models, not to the crate.
 It also closed two holes in the old rule, neither seen in a `.nl` file: an integer `z` (it stops at the next integer, not on the row), and a row added in bulk, which the check did not see.
 
+*The switch.* `DISCOPT_WIDE_OBJECTIVE_EPIGRAPH=0` goes back to the older rule, without the two holes. On against off, 30 s, three models at a time, one run:
+
+| model | bound, off | bound, on | certified: off, on | wall: off, on |
+|---|---|---|---|---|
+| `torsion25` | -0.80749 | -0.41751 | no, yes | 30.2 s, 5.4 s |
+| `torsion50` | -0.82166 | -0.41809 | no, yes | 30.3 s, 7.3 s |
+| `torsion75` | -0.82491 | -0.41821 | no, yes | 30.5 s, 12.7 s |
+| `torsion100` | -0.82665 | -0.41825 | no, yes | 30.7 s, 16.4 s |
+| `procsel` | -1.92309878 | -1.92309877 | yes, yes | 0.1 s, 0.4 s |
+| `spectra2` | 13.976921 | 13.976923 | yes, yes | 1.0 s, 2.9 s |
+
+Whether it matters on a model that only presolve makes was checked by asking both rules at every call inside a 2 s solve of the 1,395 models under 400 kB: 1,176 calls, and it matters on `procsel`, `spectra2` and `torsion25` only. The older
+rule rewrites none of the 1,395, so the library says nothing about whether `=0` is the older rule. 6,000 random models of the pattern do: the same answer on all, 366 of them rewritten.
+
 *On the way:* `torsion100` ended at 24.6 s of a 15 s limit, 14.7 s of it refitting duals, because a 1e-12 multiplier sat on a bound only presolve had set. Such residue is now dropped first, and the fit runs only if the remaining
 multipliers, those of the rows included, then miss the KKT conditions.
 

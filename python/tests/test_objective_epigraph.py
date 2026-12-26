@@ -149,6 +149,40 @@ class TestBounds:
         assert x**2 + y**2 == pytest.approx(1.0, abs=1e-4)
 
 
+class TestSwitch:
+    """``DISCOPT_WIDE_OBJECTIVE_EPIGRAPH=0`` goes back to a bare, unbounded ``z``."""
+
+    @pytest.fixture(autouse=True)
+    def _off(self, monkeypatch):
+        monkeypatch.setenv("DISCOPT_WIDE_OBJECTIVE_EPIGRAPH", "0")
+
+    def test_off_keeps_only_the_first_rewrite(self):
+        assert relax_objective_defining_equality(_min_sumsq_model())[1] is True
+        assert relax_objective_defining_equality(_min_sumsq_model(z_lb=-1.0))[1] is False
+        assert relax_objective_defining_equality(_two_columns()[0])[1] is False
+        m = _min_sumsq_model()
+        m.minimize(2.0 * m._variables[2])
+        assert relax_objective_defining_equality(m)[1] is False
+
+    def test_off_keeps_the_conditions_of_soundness(self):
+        m = _min_sumsq_model()
+        m.add_linear_constraints(np.array([[1.0]]), m._variables[2], ">=", np.array([1.0]))
+        assert relax_objective_defining_equality(m)[1] is False
+
+    def test_both_settings_agree_on_the_optimum(self, monkeypatch):
+        """The bound may only get better, and stays below the optimum of -1/4."""
+        monkeypatch.setenv("DISCOPT_SHOR_CERTIFICATE", "0")  # it would solve either
+        off = _two_columns()[0].solve(time_limit=30)
+        monkeypatch.setenv("DISCOPT_WIDE_OBJECTIVE_EPIGRAPH", "1")
+        on = _two_columns()[0].solve(time_limit=30)
+        assert "convex-nlp" in on.algorithm_route and "convex-nlp" not in off.algorithm_route
+        for r in (on, off):
+            assert r.status == "optimal" and r.gap_certified
+            assert r.objective == pytest.approx(-0.25, abs=1e-4)
+            assert r.bound <= -0.25 + 1e-6
+        assert on.bound >= off.bound - 1e-6
+
+
 class TestAbstains:
     def test_bounded_below_does_not_fire_for_min(self):
         # z not free below -> the binding direction is blocked -> abstain.

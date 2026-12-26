@@ -64,6 +64,9 @@ the constraint convex:
    from the search: the same result on MINLPLib ``water`` and ``t1000``, a worse
    point on ``waterx`` in 3 of 3 runs.
 
+``DISCOPT_WIDE_OBJECTIVE_EPIGRAPH=0`` limits the rewrite to an objective that is ``z``
+alone and to a ``z`` with no bound on the side it is pushed to.
+
 Every structural analyzer here abstains *conservatively*: an
 unrecognised node makes occurrence detection report "might occur" and
 :func:`_affine_split` return ``None``. Both directions cause the
@@ -99,6 +102,7 @@ from discopt.modeling.core import (
     Variable,
     VarType,
 )
+from discopt.solver_tuning import _env_flag
 
 # A bound is treated as "free" in the binding direction when its magnitude
 # exceeds this threshold. Mirrors the solver's own large-bound handling
@@ -404,12 +408,25 @@ def _const_value(expr) -> Optional[float]:
     return None
 
 
-def _bound_cannot_block(model, z: Variable, push: float, row: Constraint, a: float) -> bool:
+def _wide_objective_epigraph_enabled() -> bool:
+    """``DISCOPT_WIDE_OBJECTIVE_EPIGRAPH`` (#2921, default ON; ``=0`` opts out).
+
+    ``=0`` keeps the rewrite to what it was before: an objective that is the column ``z``
+    alone, and a ``z`` with no bound where the objective pushes it. The other conditions of
+    the module docstring are about soundness and hold either way.
+    """
+    return _env_flag("DISCOPT_WIDE_OBJECTIVE_EPIGRAPH", default=True)
+
+
+def _bound_cannot_block(
+    model, z: Variable, push: float, row: Constraint, a: float, *, implied: bool = True
+) -> bool:
     """Whether ``row``, ``a z + rest(x) == rhs``, holds for a ``z`` inside its own bound.
 
     ``push`` is +1 when the objective lowers ``z``, and only that side matters. A column with
     no bound there passes. So does one whose bound the row implies on the box, as every bound
-    presolve derives from the row is: shown by an interval enclosure of ``rest``.
+    presolve derives from the row is: shown by an interval enclosure of ``rest``, and not
+    asked with ``implied=False``.
     """
     from discopt._relax.convexity.interval import Interval
     from discopt._relax.convexity.interval_eval import evaluate_interval
@@ -417,6 +434,8 @@ def _bound_cannot_block(model, z: Variable, push: float, row: Constraint, a: flo
     bound = float(np.min(z.lb)) if push > 0.0 else float(np.max(z.ub))
     if push * bound <= -_FREE_BOUND:
         return True
+    if not implied:
+        return False
     zero = np.zeros(z.shape)
     rest = evaluate_interval(row.body, model, {z: Interval(zero, zero)})
     ends = (float(row.rhs) - np.array([np.min(rest.lo), np.max(rest.hi)])) / a
@@ -454,6 +473,9 @@ def relax_objective_defining_equality(model):
 
     obj = getattr(model, "_objective", None)
     if obj is None:
+        return model, False
+    wide = _wide_objective_epigraph_enabled()
+    if not wide and not isinstance(obj.expression, Variable):
         return model, False
     split = _affine_split(obj.expression)
     if split is None:
@@ -517,7 +539,8 @@ def relax_objective_defining_equality(model):
         curvature = classify_expr(model._constraints[ci].body, model)
         if curvature != (Curvature.CONCAVE if sense == ">=" else Curvature.CONVEX):
             continue
-        if _bound_cannot_block(model, by_name[name], push[name], model._constraints[ci], a):
+        row = model._constraints[ci]
+        if _bound_cannot_block(model, by_name[name], push[name], row, a, implied=wide):
             relaxed[ci] = sense
     if not relaxed:
         return model, False
