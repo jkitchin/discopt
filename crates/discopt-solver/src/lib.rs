@@ -213,8 +213,8 @@ fn convex_only(
     }
     let model = summed.model.as_ref().unwrap_or(model);
     check_nesting(model)?;
-    let deadline = opts.time_limit.map(|t| started + t);
-    let prove_by = match (deadline, prove_time.map(|t| started + t)) {
+    let deadline = opts.time_limit.and_then(|t| started.checked_add(t));
+    let prove_by = match (deadline, prove_time.and_then(|t| started.checked_add(t))) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     };
@@ -313,7 +313,7 @@ fn in_pattern_bounds(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution,
     let started = Instant::now();
     check_nesting(model)?;
     // Most of the time is for the search.
-    let deadline = opts.time_limit.map(|t| started + t / 10);
+    let deadline = opts.time_limit.and_then(|t| started.checked_add(t / 10));
     let found = match pattern_bounds::tighten(model, deadline) {
         Ok(Some(found)) => found,
         Ok(None) => return search_nonlinear(model, &remaining(opts, started)),
@@ -420,7 +420,7 @@ fn special(model: &ModelRepr, opts: &SolveOptions, started: Instant) -> Option<S
     if let Some(answer) = boolean::solve_boolean(model, opts) {
         return Some(answer);
     }
-    let deadline = opts.time_limit.map(|t| started + t);
+    let deadline = opts.time_limit.and_then(|t| started.checked_add(t));
     let Some((lowered, products)) = products::linearized_products(model, deadline) else {
         // The convex method needs no help.
         let lowered = (!is_convex_with(model, opts.extra, deadline))
@@ -461,7 +461,7 @@ fn with_product_rows(
     products: Vec<Product>,
     opts: &SolveOptions,
 ) -> Lowered {
-    let limit = opts.time_limit.map(|t| Instant::now() + t / 7);
+    let limit = (opts.time_limit).and_then(|t| Instant::now().checked_add(t / 7));
     // The columns were there before the tangents, and keep their places.
     let found = root_cuts::product_rows(lowered.model(), products, limit);
     let rows = match found {
@@ -545,7 +545,7 @@ fn raced(
     opts: &SolveOptions,
     started: Instant,
 ) -> Option<Solution> {
-    let deadline = opts.time_limit.map(|t| started + t);
+    let deadline = opts.time_limit.and_then(|t| started.checked_add(t));
     let sense = model.objective_sense;
     let mut best: Option<Solution> = None;
     // A slice without a point is measured with this one: the MILP is offered it as well.
@@ -685,7 +685,7 @@ fn search_as_is(
         if !rewrite {
             return spatial(model, &rest, &mut local);
         }
-        let deadline = opts.time_limit.map(|t| started + t);
+        let deadline = opts.time_limit.and_then(|t| started.checked_add(t));
         if let Some(first) = geometric::solve(model, false, &rest, &mut local) {
             if first.status != SolveStatus::Unresolved {
                 return Ok(first);
@@ -758,7 +758,7 @@ fn spatial(
     local: &mut PounceLocal,
 ) -> Result<Solution, BuildRefusal> {
     let started = Instant::now();
-    let half = symmetry::halved(model, opts.time_limit.map(|t| started + t));
+    let half = symmetry::halved(model, opts.time_limit.and_then(|t| started.checked_add(t)));
     let mut own = remaining(opts, started);
     let Some(half) = half else {
         return solve_spatial_with(model, &own, Some(local));
@@ -783,7 +783,7 @@ fn as_convex(
     started: Instant,
 ) -> Option<Solution> {
     let form = other.model();
-    let deadline = opts.time_limit.map(|t| started + t);
+    let deadline = opts.time_limit.and_then(|t| started.checked_add(t));
     if !is_convex_with(form, opts.extra, deadline) {
         return None;
     }

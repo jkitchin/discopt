@@ -1727,7 +1727,7 @@ impl Model {
                 None => 0.0,
             })
             .collect();
-        let deadline = self.options.time_limit.map(|t| begun + t);
+        let deadline = self.options.time_limit.and_then(|t| begun.checked_add(t));
         let logic = self.logic(&mut base.arena, &places)?;
         let lowered = Lowered::new(base, logic, deadline).map_err(ModelError::NoFiniteBound)?;
         let left = || deadline.map(|d| d.saturating_duration_since(Instant::now()));

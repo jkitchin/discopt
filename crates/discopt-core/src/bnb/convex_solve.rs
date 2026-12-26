@@ -95,7 +95,7 @@ pub fn solve_convex<'a>(
     opts: &SolveOptions,
     local: Option<&'a mut (dyn LocalSolver + Send + 'a)>,
 ) -> Result<Option<Solution>, BuildRefusal> {
-    let deadline = opts.time_limit.map(|t| Instant::now() + t);
+    let deadline = opts.time_limit.and_then(|t| Instant::now().checked_add(t));
     match prove_convex_with(model, opts.extra, deadline)? {
         Some(proven) => proven.solve(opts, local, deadline).map(Some),
         None => Ok(None),

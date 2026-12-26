@@ -144,7 +144,7 @@ def _model_from_arrays(d: dict, name: str, hessian) -> object:
         blocks.append(model.continuous(CONT_NAME, shape=(cc.size,), lb=col_lb[cc], ub=col_ub[cc]))
     perm = np.concatenate([ii, cc]).astype(np.int64)
     # Model column k holds file column perm[k].
-    xb = blocks[0] if len(blocks) == 1 else VarBlock(blocks)
+    xb = VarBlock(blocks) if len(blocks) > 1 else blocks[0] if blocks else None
 
     A = sp.csc_matrix(d["A"])[:, perm].tocsr()  # noqa: N806
     lo = np.asarray(d["row_lo"], dtype=np.float64)
@@ -160,15 +160,25 @@ def _model_from_arrays(d: dict, name: str, hessian) -> object:
             f"upper bound -inf, or NaN), first at row index {int(bad[0])}: such a row is "
             "infeasible and cannot be represented as a constraint."
         )
+    if n == 0:
+        # No row can hold a term: each says whether 0 lies between its sides.
+        broken = np.flatnonzero((lo > 0.0) | (hi < 0.0))
+        if broken.size:
+            raise ValueError(
+                f"the file has no columns, and {broken.size} row(s) that 0 does not satisfy, "
+                f"first at row index {int(broken[0])}: such a row is infeasible and cannot be "
+                "represented as a constraint."
+            )
     eq = np.isfinite(lo) & np.isfinite(hi) & (lo == hi)
     le = np.isfinite(hi) & ~eq
     ge = np.isfinite(lo) & ~eq
-    if n and eq.any():
-        model.add_linear_constraints(A[eq], xb, "==", hi[eq], name="eq")
-    if n and le.any():
-        model.add_linear_constraints(A[le], xb, "<=", hi[le], name="le")
-    if n and ge.any():
-        model.add_linear_constraints(A[ge], xb, ">=", lo[ge], name="ge")
+    if xb is not None:
+        if eq.any():
+            model.add_linear_constraints(A[eq], xb, "==", hi[eq], name="eq")
+        if le.any():
+            model.add_linear_constraints(A[le], xb, "<=", hi[le], name="le")
+        if ge.any():
+            model.add_linear_constraints(A[ge], xb, ">=", lo[ge], name="ge")
 
     c = np.asarray(d["c"], dtype=np.float64)[perm]
     pieces = [(blocks[k], sl) for k, sl in enumerate(_block_slices(ii.size, cc.size))]

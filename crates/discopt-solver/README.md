@@ -45,8 +45,6 @@ assert_eq!(s.value(n)?, 3.0); // with x = 5/3
   over several trees for convex models (`solve_outer_approximation`) and as a search for
   points of any model (`solve_outer_point`), and two searches for functions known by values
   only (`solve_direct`, `solve_surrogate`).
-  over several trees for convex models (`solve_outer_approximation`), and two searches for
-  functions known by values only (`solve_direct`, `solve_surrogate`).
 - Bounds from one relaxation of the products of variables (`solve_relaxation`): Shor's or a linear
   one with products of rows. They can settle a nonconvex model without a search, power flow
   among them. The option `relaxation` tries one before each solve.

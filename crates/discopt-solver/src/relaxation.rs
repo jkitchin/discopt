@@ -214,7 +214,7 @@ pub(crate) fn solve_after(
     own.time_limit = opts.time_limit.map(share);
     // A model that cannot be read is refused, by its reason, in the search.
     let fits = check_nesting(model).is_ok() && model.variables.iter().all(|v| v.size == 1);
-    let deadline = own.time_limit.map(|t| started + t);
+    let deadline = own.time_limit.and_then(|t| started.checked_add(t));
     if !fits || is_linear(model) || is_convex(model, deadline) {
         return crate::solve(model, &remaining(opts, started));
     }
@@ -231,7 +231,7 @@ pub(crate) fn solve_after(
     }
     let mut rest = remaining(opts, started);
     rest.start = first.x.clone().or(rest.start);
-    let deadline = opts.time_limit.map(|t| started + t);
+    let deadline = opts.time_limit.and_then(|t| started.checked_add(t));
     let more = with_rows(model, &rows, deadline);
     let second = match &more {
         Some(more) => {
@@ -576,7 +576,7 @@ fn settled(
     how: &RelaxationOptions,
     keep: bool,
 ) -> Result<(Solution, Vec<Row>), BuildRefusal> {
-    let deadline = opts.time_limit.map(|t| Instant::now() + t);
+    let deadline = opts.time_limit.and_then(|t| Instant::now().checked_add(t));
     let left = || deadline.map(|d| d.saturating_duration_since(Instant::now()));
     let mut out = crate::unstarted(model, opts);
     out.method = SolveMethod::Relaxation;

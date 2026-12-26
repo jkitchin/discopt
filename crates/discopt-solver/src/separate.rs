@@ -176,7 +176,7 @@ impl Model {
     /// limit is reached is not reported.
     pub fn solve_separated(&mut self, separator: &dyn Separator) -> Result<Outcome, ModelError> {
         let begun = Instant::now();
-        let mut said = Said::default();
+        let (mut said, mut linear) = (Said::default(), true);
         let tree = self.solve_placed(|model, opts, places| {
             let kinds = model.variables.iter().map(|v| v.var_type);
             let integer = (kinds.enumerate()).filter(|k| k.1 != VarType::Continuous);
@@ -190,6 +190,7 @@ impl Model {
             let found = linear::solve_separated(model, opts, &hooks);
             let inner = hooks.said.into_inner();
             said = inner.unwrap_or_else(PoisonError::into_inner);
+            linear = found.is_some();
             Ok(found.transpose()?.unwrap_or_else(|| unstarted(model, opts)))
         })?;
         if let Some(Some(why)) = said.stopped {
@@ -198,10 +199,14 @@ impl Model {
         for (lower, body, upper) in said.rows {
             self.add_constraint(lower, body, upper)?;
         }
-        let ended = !matches!(
-            tree.status,
-            SolveStatus::Unresolved | SolveStatus::Unbounded | SolveStatus::InfeasibleOrUnbounded
-        );
+        // The answer of a tree, which only a linear model has.
+        let ended = linear
+            && !matches!(
+                tree.status,
+                SolveStatus::Unresolved
+                    | SolveStatus::Unbounded
+                    | SolveStatus::InfeasibleOrUnbounded
+            );
         if ended && !(tree.values.is_some() && self.adds(ask(separator, &tree), &tree)?) {
             let edits = self.edits;
             return Ok(Outcome { edits, ..tree });

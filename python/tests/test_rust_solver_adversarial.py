@@ -490,3 +490,52 @@ def test_nl_deep_expression_does_not_end_the_process(tmp_path):
     # The reader called itself for each operator: 400000 of them overflowed the stack.
     deep = "O0 0\n" + "o16\n" * 400_000 + "v0\n"
     dm.from_nl(_nl_file(tmp_path, ("O0 0\nn0\n", deep)))
+
+
+# ----------------------------------------------------------------------------------
+# The MPS and LP readers.
+# ----------------------------------------------------------------------------------
+
+_MPS = """NAME t
+ROWS
+ N  OBJ
+ L  R
+COLUMNS
+    x  OBJ  {cost}  R  1
+RHS
+    RHS  R  4
+BOUNDS
+ UP BND  x  {bound}
+ENDATA
+"""
+
+
+@pytest.mark.parametrize("word", ["-2,5", "x0", "-1.0<", "1e", "--3", "0x"])
+def test_mps_word_that_is_no_number_is_an_error(tmp_path, word):
+    # Read as its longest numeric prefix: -2,5 was -2 and x0 was 0.
+    for cost, bound in ((word, "3"), ("-1", word)):
+        path = tmp_path / "t.mps"
+        path.write_text(_MPS.format(cost=cost, bound=bound))
+        with pytest.raises(ValueError, match="number"):
+            dm.from_mps(str(path))
+
+
+@pytest.mark.parametrize(("word", "value"), [("-2.5", -7.5), ("-25e-1", -7.5), ("-3.", -9.0)])
+def test_mps_number(tmp_path, word, value):
+    path = tmp_path / "t.mps"
+    path.write_text(_MPS.format(cost=word, bound="+3E0"))
+    assert dm.from_mps(str(path)).solve().objective == pytest.approx(value, abs=1e-6)
+
+
+@pytest.mark.parametrize(("row", "side", "feasible"), [("L", 4, True), ("G", 4, False)])
+def test_mps_file_without_columns(tmp_path, row, side, feasible):
+    path = tmp_path / "t.mps"
+    path.write_text(f"NAME t\nROWS\n N  OBJ\n {row}  R\nCOLUMNS\nRHS\n    RHS  R  {side}\nENDATA\n")
+    if not feasible:
+        with pytest.raises(ValueError, match="no columns, and 1 row"):
+            dm.from_mps(str(path))
+        return
+    model = dm.from_mps(str(path))
+    assert model.file_columns.names == ()
+    result = model.solve()
+    assert (result.status, result.objective) == ("optimal", 0.0)

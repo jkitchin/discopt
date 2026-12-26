@@ -75,7 +75,7 @@ fn solve_hooked(
     opts: &SolveOptions,
     hooks: Option<&Hooks>,
 ) -> Option<Result<Solution, BuildRefusal>> {
-    let deadline = opts.time_limit.map(|t| Instant::now() + t);
+    let deadline = opts.time_limit.and_then(|t| Instant::now().checked_add(t));
     let milp = match Milp::new(model)? {
         Ok(milp) => milp,
         Err(refusal) => return Some(Err(refusal)),
@@ -101,7 +101,7 @@ pub(crate) fn multipliers(
 ) -> Option<Option<(Vec<f64>, Vec<f64>)>> {
     let lp = Milp::new(model)?.ok()?;
     let options = SimplexOptions {
-        deadline: Some(Instant::now() + time),
+        deadline: Instant::now().checked_add(time),
         ..SimplexOptions::default()
     };
     let r = solve_lp_warm_csc(
@@ -684,7 +684,9 @@ impl Milp {
     }
 
     fn run(&self, run: Run, opts: &SolveOptions) -> MilpResult {
-        let time_limit_s = run.time.map(|t| t.as_secs_f64());
+        // The engine adds its limit to the clock: one past the clock's end is none.
+        let fits = |t: &Duration| Instant::now().checked_add(t.saturating_mul(2)).is_some();
+        let time_limit_s = run.time.filter(fits).map(|t| t.as_secs_f64());
         // The root cut budget is the one `Model.solve()` ships, and so is what an open
         // node is taken to hold: three vectors, a basis and its own fields.
         let cut_time = time_limit_s.map_or(f64::INFINITY, |t| (0.5 * t).max(0.5));

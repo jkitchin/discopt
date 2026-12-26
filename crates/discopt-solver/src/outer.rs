@@ -188,7 +188,7 @@ fn solve(
     how: &OaOptions,
     hook: Option<&mut OaHook>,
 ) -> Result<Solution, BuildRefusal> {
-    let deadline = opts.time_limit.map(|t| Instant::now() + t);
+    let deadline = opts.time_limit.and_then(|t| Instant::now().checked_add(t));
     if linear::is_linear(model) {
         return crate::solve(model, opts);
     }

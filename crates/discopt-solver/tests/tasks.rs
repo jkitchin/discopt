@@ -3,9 +3,10 @@
 use discopt_solver::ObjectiveSense::{Maximize, Minimize};
 use discopt_solver::VarType::{Binary, Continuous, Integer};
 use discopt_solver::{
-    Case, DirectOptions, Expr, Model, ModelError, ModelFile, Moved, Point, Rows, Separator,
-    SolveStatus, SurrogateOptions, Var,
+    Case, DirectOptions, Expr, Model, ModelError, ModelFile, Moved, OaPointOptions, Point, Rows,
+    Separator, SolveStatus, SurrogateOptions, Var,
 };
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 const INF: f64 = f64::INFINITY;
 
@@ -530,32 +531,33 @@ fn cases_within_cases() {
     assert_eq!(m.solve().unwrap().status, SolveStatus::Optimal);
 }
 
+/// Rows that are only written where a point breaks them.
+struct Held {
+    rows: Rows,
+    asked: AtomicUsize,
+    cut: AtomicUsize,
+}
+impl Held {
+    fn broken(&self, x: &Point) -> Rows {
+        let off = |r: &&(f64, Expr, f64)| x.evaluate(&r.1).unwrap() > r.2 + 1e-6;
+        self.rows.iter().filter(off).take(1).cloned().collect()
+    }
+}
+impl Separator for Held {
+    fn separate(&self, x: &Point) -> Rows {
+        self.asked.fetch_add(1, Relaxed);
+        self.broken(x)
+    }
+    fn cut(&self, x: &Point) -> Rows {
+        let rows = self.broken(x);
+        self.cut.fetch_add(rows.len(), Relaxed);
+        rows
+    }
+}
+
 /// Random problems with some rows held back: one tree, rounds and the whole model agree.
 #[test]
 fn rows_written_inside_the_tree() {
-    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-    struct Held {
-        rows: Rows,
-        asked: AtomicUsize,
-        cut: AtomicUsize,
-    }
-    impl Held {
-        fn broken(&self, x: &Point) -> Rows {
-            let off = |r: &&(f64, Expr, f64)| x.evaluate(&r.1).unwrap() > r.2 + 1e-6;
-            self.rows.iter().filter(off).take(1).cloned().collect()
-        }
-    }
-    impl Separator for Held {
-        fn separate(&self, x: &Point) -> Rows {
-            self.asked.fetch_add(1, Relaxed);
-            self.broken(x)
-        }
-        fn cut(&self, x: &Point) -> Rows {
-            let rows = self.broken(x);
-            self.cut.fetch_add(rows.len(), Relaxed);
-            rows
-        }
-    }
     let mut state = 11u64;
     let mut int = |lo: i64, hi: i64| {
         state = (state.wrapping_mul(6364136223846793005)).wrapping_add(1442695040888963407);
@@ -618,6 +620,56 @@ fn rows_written_inside_the_tree() {
         cuts > 0 && (1..20).contains(&infeasible),
         "{cuts} {infeasible}"
     );
+}
+
+/// A model that is not linear without the rows either: it ended as out of time at once.
+#[test]
+fn separation_solves_a_nonlinear_model() {
+    let mut m = Model::new();
+    let x = m.add_var(Continuous, 0.0, 9.0).unwrap();
+    let n = m.add_var(Integer, 0.0, 9.0).unwrap();
+    m.set_objective(Maximize, x * n - x * x).unwrap();
+    let held = Held {
+        rows: vec![(-INF, x + 2.0 * n, 10.0), (-INF, x.into(), 1.5)],
+        asked: AtomicUsize::new(0),
+        cut: AtomicUsize::new(0),
+    };
+    let s = m.solve_separated(&held).unwrap();
+    assert_eq!(s.status, SolveStatus::Optimal);
+    near(s.objective.unwrap(), 3.75, 1e-3); // n = 4, x = 1.5
+    assert!(held.asked.load(Relaxed) > 1);
+}
+
+/// Limits longer than the clock lasts: they never end a solve, and no solve fails on them.
+#[test]
+fn a_limit_past_the_end_of_the_clock_is_none() {
+    for limit in [9.2e18, 9.3e18, 1.8e19] {
+        for linear in [true, false] {
+            let mut m = Model::new();
+            m.set_option("time_limit", limit).unwrap();
+            let n = m.add_var(Integer, 0.0, 4.0).unwrap();
+            let y = m.add_var(Continuous, 0.0, 4.0).unwrap();
+            let cap = m.add_constraint(-INF, 2.0 * n + 3.0 * y, 11.0).unwrap();
+            let product = if linear { 1.0 * n } else { n * y };
+            m.set_objective(Maximize, product + y).unwrap();
+            let best = m.solve().unwrap();
+            assert_eq!(best.status, SolveStatus::Optimal);
+            m.multipliers(&best).unwrap();
+            m.sensitivity(&best, Moved::Side(cap)).unwrap();
+            m.solve_local().unwrap();
+            for again in [
+                m.solve_with(|_| vec![]),
+                m.solve_benders(&[n]),
+                m.solve_dantzig_wolfe(&[cap]),
+                m.solve_lagrangian(&[cap]),
+                m.solve_outer_point(&OaPointOptions::default()),
+                m.solve_pool(1).map(|mut found| found.remove(0)),
+            ] {
+                let again = again.unwrap();
+                near(again.objective.unwrap(), best.objective.unwrap(), 1e-3);
+            }
+        }
+    }
 }
 
 /// Every rate against the difference of two solves with the side or bound moved.

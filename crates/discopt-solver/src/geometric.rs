@@ -403,7 +403,7 @@ pub(crate) fn solve(
     local: &mut PounceLocal,
 ) -> Option<Solution> {
     let started = Instant::now();
-    let deadline = opts.time_limit.map(|t| started + t);
+    let deadline = opts.time_limit.and_then(|t| started.checked_add(t));
     let (form, steps) = in_logarithms(model, signed, deadline)?;
     let mut own = (PounceLocal::new(&form).ok()?)
         .with_options(&opts.local_options)

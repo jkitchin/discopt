@@ -1476,7 +1476,7 @@ pub fn first_point(
     opts: &SolveOptions,
     local: &mut dyn LocalSolver,
 ) -> Result<Solution, BuildRefusal> {
-    let deadline = opts.time_limit.map(|t| Instant::now() + t);
+    let deadline = opts.time_limit.and_then(|t| Instant::now().checked_add(t));
     check_nesting(model)?;
     let mut check = PointCheck::new(model).map_err(|detail| BuildRefusal {
         kind: RefusalKind::Function,
@@ -1535,7 +1535,7 @@ pub fn solve_spatial_with(
     opts: &SolveOptions,
     local: Option<&mut dyn LocalSolver>,
 ) -> Result<Solution, BuildRefusal> {
-    let deadline = opts.time_limit.map(|t| Instant::now() + t);
+    let deadline = opts.time_limit.and_then(|t| Instant::now().checked_add(t));
     check_nesting(model)?;
     let refusal = |kind, detail| BuildRefusal { kind, detail };
     let mut check =

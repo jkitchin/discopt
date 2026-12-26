@@ -38,6 +38,14 @@ fn certifies_a_known_optimum() {
     assert_eq!(text.lines().filter(|l| l.starts_with("x ")).count(), 5);
 }
 
+/// Longer than the clock lasts: no limit, and no panic.
+#[test]
+fn a_time_limit_past_the_end_of_the_clock_is_none() {
+    let path = corpus("nvs13.nl");
+    let out = run(&[path.to_str().unwrap(), "--time-limit", "1e19"]);
+    assert_eq!(field(&out, "status").as_deref(), Some("optimal"), "{out:?}");
+}
+
 /// MINLPLib ex8_1_6 has two free variables under reciprocals: with their range over a
 /// half-open box a few nodes prove it, without it (the opt-out) a thousand do not.
 #[test]

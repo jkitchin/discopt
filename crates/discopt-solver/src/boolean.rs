@@ -36,7 +36,7 @@ const INF: f64 = 1e20;
 /// Solve `model` if it is such a polynomial and its variables meet in few enough at a
 /// time; `None` leaves it to the other methods.
 pub(crate) fn solve_boolean(model: &ModelRepr, opts: &SolveOptions) -> Option<Solution> {
-    let deadline = opts.time_limit.map(|t| Instant::now() + t);
+    let deadline = opts.time_limit.and_then(|t| Instant::now().checked_add(t));
     let case = Case::of(model)?;
     let (terms, scale) = integers(&case.objective)?;
     let choice = least(&terms, deadline)?;
