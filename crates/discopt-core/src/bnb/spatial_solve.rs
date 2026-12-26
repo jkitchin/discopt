@@ -98,6 +98,9 @@ const NEAR_LAST: usize = 3;
 const COVER_WIDTH: f64 = 1e-7;
 /// Most assignments of the integers that are all tried.
 const ASSIGNMENTS: usize = 64;
+/// What moving a point onto its rows may cost, relative, for it to count as it is where a
+/// smaller gap is asked for: the absolute gap of the default.
+const MOVE_COST: f64 = 1e-6;
 /// The largest miss of a term or a row, relative, of a point that is nearly feasible
 /// (`_NATIVE_HOOK_NEAR_TOL`, #2894).
 const NEAR_TOL: f64 = 1e-2;
@@ -613,30 +616,34 @@ impl Points<'_> {
     /// The internal value of `x` if the model accepts it, and it is kept if it is the best.
     /// A point that would be is first moved onto the rows it misses within the tolerance
     /// ([`PointCheck::cleaned`]), and counts with the value it has there. Where that does not
-    /// succeed it counts as it is, and also where it costs more than the gap: the bound of a
-    /// tree that keeps its rows to a tolerance too would never come that near.
+    /// succeed it counts as it is.
+    ///
+    /// So it does too where a gap below the tolerance is asked for and the move costs more
+    /// than the gap and less than the tolerance: the tree keeps its rows to a tolerance as
+    /// well, and its bound would not come that near.
     pub(super) fn offer(&mut self, x: &[f64]) -> Option<f64> {
         self.offer_checked(x, false)
     }
 
-    /// [`Self::offer`] of a point of the relaxation. It uses the tolerance of the rows for its
-    /// objective as far as that goes, so it is refused where moving it costs more than the gap:
-    /// a value that near the optimum says little of where the optimum is.
-    fn offer_relaxed(&mut self, x: &[f64]) -> Option<f64> {
+    /// [`Self::offer`], but not of a point that would count as it is and could be moved. It is
+    /// better than any point that keeps the rows, so nothing found beside it would replace it.
+    fn offer_moved(&mut self, x: &[f64]) -> Option<f64> {
         self.offer_checked(x, true)
     }
 
-    fn offer_checked(&mut self, x: &[f64], relaxed: bool) -> Option<f64> {
+    fn offer_checked(&mut self, x: &[f64], moved: bool) -> Option<f64> {
         let mut p = self.check.check(x).ok()?;
         let sign = self.sign;
         let best = self.best.as_ref().map(|b| sign * b.objective);
         let better = |p: &CheckedPoint| best.is_none_or(|b| sign * p.objective < b);
         if better(&p) {
             if let Some(clean) = self.check.cleaned(&p) {
-                let gap = self.gap.1.max(self.gap.0 * p.objective.abs());
-                if sign * (clean.objective - p.objective) <= gap {
+                let size = p.objective.abs();
+                let gap = self.gap.1.max(self.gap.0 * size);
+                let cost = sign * (clean.objective - p.objective);
+                if cost <= gap || cost > MOVE_COST * size.max(1.0) {
                     p = clean;
-                } else if relaxed {
+                } else if moved {
                     return None;
                 }
             }
@@ -1616,7 +1623,7 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
         if near {
             // The point as it is, its integers rounded. It ends the search where the gap is
             // closed, so the local solve still follows: it is the least value beside it.
-            if let Some(value) = points.offer_relaxed(x).filter(|&v| beats(v, incumbent)) {
+            if let Some(value) = points.offer_moved(x).filter(|&v| beats(v, incumbent)) {
                 taken = Some((value, points.best.as_ref()?.x.clone()));
             }
         }
@@ -2101,7 +2108,7 @@ pub fn solve_spatial_with(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::nl_parser::parse_nl_file;
+    use crate::nl_parser::{parse_nl, parse_nl_file};
 
     fn load(name: &str) -> ModelRepr {
         let dir = concat!(
@@ -2117,6 +2124,42 @@ mod tests {
             ..SolveOptions::default()
         };
         solve_spatial(m, &opts).unwrap()
+    }
+
+    /// #2925: a point 5e-7 outside the row of `min c (x - 2), x >= 2` counts as 0. Where a gap of
+    /// 1e-9 is asked for it counts as it is, for the tree has that tolerance too, and
+    /// [`Points::offer_moved`] refuses it; one that would cost more than 1e-6 still moves.
+    #[test]
+    fn a_point_counts_with_its_value_on_the_rows_2925() {
+        let text = "g3 1 1 0\n 1 1 1 0 0\n 0 0\n 0 0\n 0 0 0\n 0 0 0 1\n 0 0 0 0 0\n 1 1\n 0 0\n \
+                    0 0 0 0 0\nC0\nn0\nO0 0\nnC\nr\n2 2\nb\n0 0 5\nk0\nJ0 1\n0 1\nG0 1\n0 K\n";
+        for (scale, gap, moved) in [
+            (1.0, (1e-4, 1e-6), true),
+            (1.0, (1e-9, 1e-9), false),
+            (1e3, (1e-9, 1e-9), true),
+        ] {
+            let text = text.replace('K', &format!("{scale}"));
+            let m = parse_nl(&text.replace("nC", &format!("n{}", -2.0 * scale))).unwrap();
+            let offer = |strict: bool| {
+                let mut points = Points {
+                    check: PointCheck::new(&m).unwrap(),
+                    best: None,
+                    count: 0,
+                    sign: 1.0,
+                    offset: 0.0,
+                    first: None,
+                    gap,
+                };
+                let x = [2.0 - 5e-7];
+                match strict {
+                    true => points.offer_moved(&x),
+                    false => points.offer(&x),
+                }
+            };
+            let on_the_row = |v: f64| v.abs() <= 1e-12 * scale;
+            assert_eq!(on_the_row(offer(false).unwrap()), moved);
+            assert_eq!(offer(true).is_some_and(on_the_row), moved);
+        }
     }
 
     /// `minlplib.solu` optima.
