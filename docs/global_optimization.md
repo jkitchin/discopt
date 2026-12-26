@@ -57,8 +57,9 @@ check is stricter instead: to first order, the point may be at most `1e-4` away 
 satisfying the row. Integer variables may be `1e-5` from an integer.
 
 Before it returns, the solve also tries to remove what violation is left, down to
-rounding. It keeps back up to 5% of `time_limit` for that. The point is left as it is when
-there is no time, when the system is too large, or when moving it would cost the
+rounding. It keeps back up to 5% of `time_limit` for that, also when the search itself ends
+late: a 30 s limit can then end up to 1.5 s after the search does. The point is left as it
+is when there is no time, when the system is too large, or when moving it would cost the
 objective more than rounding.
 
 If a row needs a fixed absolute tolerance, scale it so that its terms are near 1, or

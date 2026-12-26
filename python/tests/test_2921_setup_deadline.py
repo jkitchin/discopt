@@ -168,25 +168,53 @@ def test_what_the_crate_found_is_not_lost(found, monkeypatch):
         assert r.wall_time == pytest.approx(r.rust_time + r.python_time)
 
 
+#: The phases that walk every row, by whether the Rust crate is asked first.
+_WALKS = {
+    "1": ["the set-up", "validating the model", "the look at the model for the Rust crate"],
+    "0": ["building the point check", "the domain check", "the declared-box check"],
+}
+
+
+@pytest.mark.smoke
+@pytest.mark.requires_rust_solver
+@pytest.mark.parametrize("crate, phase", [(c, p) for c, walks in _WALKS.items() for p in walks])
+def test_a_walk_stops_in_the_middle(crate, phase, monkeypatch):
+    """Each walk looks at the clock at least once a row, so a large model does not have to
+    reach the end of one. Counted, not timed: the same on any machine."""
+    monkeypatch.setenv("DISCOPT_SPATIAL_CRATE", crate)
+    rows = 60
+    for name in _POINTS_BEFORE["the search"]:
+        monkeypatch.setattr(*name, lambda *a, **k: None)
+    looks = 0
+
+    def now():
+        nonlocal looks
+        looks += _setup_clock._CLOCK.get().phase == phase
+        return np.inf if looks == rows // 2 else -np.inf
+
+    monkeypatch.setattr(_setup_clock, "FREE_WORK", -1)
+    monkeypatch.setattr(_setup_clock, "time", types.SimpleNamespace(perf_counter=now))
+    r = _chain(rows).solve(time_limit=5)
+    assert looks == rows // 2, "it did not look, or went on after the deadline"
+    assert r.status == "time_limit" and r.x is None and r.bound is None
+    assert phase in r.algorithm_route
+
+
 @pytest.mark.parametrize("crate", ["1", "0"])
 def test_a_large_model_stops_soon_after_its_limit(crate, monkeypatch):
-    """How far it runs over, against the same solve with the clock off: the limit falls
-    a little after validation, so that most of the set-up is still to come."""
+    """Against the same solve with the clock off, which walks the whole model. The limit is
+    over before anything could be found, however fast the machine is."""
     monkeypatch.setenv("DISCOPT_SPATIAL_CRATE", crate)
-    t0 = time.perf_counter()
-    _chain(8000).validate()
-    limit = 1.5 * (time.perf_counter() - t0)
-    over = {}
-    for free in (np.inf, _setup_clock.FREE_WORK, _setup_clock.FREE_WORK):
-        monkeypatch.setattr(_setup_clock, "FREE_WORK", free)
-        m = _chain(8000)
+    models = [_chain(8000) for _ in range(6)]
+    took = {"off": np.inf, "on": np.inf}
+    for i, m in enumerate(models):
+        arm = ("off", "on")[i % 2]
+        monkeypatch.setattr(_setup_clock, "FREE_WORK", np.inf if arm == "off" else 10_000)
         t0 = time.perf_counter()
-        r = m.solve(time_limit=limit)
-        ran_over = time.perf_counter() - t0 - limit
-        over[free] = min(over.get(free, np.inf), ran_over)
-        assert r.status == "time_limit" and r.x is None
-    assert len(over) == 2
-    assert over.pop(np.inf) > 2.0 * over.popitem()[1], (limit, over)
+        r = m.solve(time_limit=1e-3)
+        took[arm] = min(took[arm], time.perf_counter() - t0)
+        assert r.status == "time_limit" and r.x is None, r.algorithm_route
+    assert took["off"] > 2.0 * took["on"], took
 
 
 @pytest.mark.smoke
@@ -206,6 +234,17 @@ def test_a_small_model_is_never_stopped(monkeypatch):
     monkeypatch.setattr(_setup_clock, "FREE_WORK", free)
     assert _chain(4).solve(time_limit=30).x is not None
     assert not seen, "the clock was read"
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("phase", ["validating the model", "the search"])
+def test_the_limit_binds_under_deterministic_too(phase, monkeypatch, other_routes):
+    """It is the caller's ``time_limit``, which that mode keeps (#1371); the shares of it
+    that size a step are what the mode drops."""
+    _expire_at(monkeypatch, phase)
+    r = _chain(20).solve(time_limit=30, deterministic=True)
+    assert r.status == "time_limit" and r.x is None and r.bound is None
+    assert phase in r.algorithm_route
 
 
 @pytest.mark.smoke

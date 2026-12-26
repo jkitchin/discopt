@@ -14,6 +14,7 @@ import warnings
 import discopt.modeling as dm
 import discopt.solver as solver_mod
 import numpy as np
+import pytest
 from discopt.modeling.core import solve_entry_box
 
 
@@ -67,10 +68,11 @@ def test_bound_duals_satisfy_cs_against_the_declared_box():
     assert checks > 0
 
 
-def _disc_duals(monkeypatch, mu, upper):
+def _disc_duals(monkeypatch, mu, upper, *, cap=None):
     """``min -x`` on the unit disc at ``x = 1``, inside the declared ``[-2, 2]``: the
-    multipliers are 1/2 on the row and 0 on the bounds. Returns what
-    ``_duals_against_declared_box`` makes of ``mu`` and ``upper``, and how often it fitted."""
+    multipliers are 1/2 on the row and 0 on the bounds. ``cap = (rhs, mu)`` adds the row
+    ``x <= rhs``. Returns what ``_duals_against_declared_box`` makes of the multipliers,
+    and how often it fitted."""
     import discopt._dual_recovery as recovery
 
     fits = []
@@ -83,6 +85,10 @@ def _disc_duals(monkeypatch, mu, upper):
     y = m.continuous("y", lb=-2.0, ub=2.0)
     m.minimize(-x)
     m.subject_to(x**2 + y**2 <= 1.0, name="disc")
+    duals = {"disc": np.array([mu])}
+    if cap is not None:
+        m.subject_to(x <= cap[0], name="cap")
+        duals["cap"] = np.array([cap[1]])
     zero = {"x": np.zeros(()), "y": np.zeros(())}
     got = solver_mod._duals_against_declared_box(
         model=m,
@@ -92,7 +98,7 @@ def _disc_duals(monkeypatch, mu, upper):
         declared_ub=np.full(2, 2.0),
         solved_lb=np.full(2, -1.0),
         solved_ub=np.full(2, 1.0),
-        constraint_duals={"disc": np.array([mu])},
+        constraint_duals=duals,
         bound_duals_lower=zero,
         bound_duals_upper={**zero, "x": np.array(upper)},
     )
@@ -112,6 +118,18 @@ def test_a_multiplier_that_carries_weight_is_still_refitted(monkeypatch):
     assert fits == 1
     np.testing.assert_allclose(np.squeeze(rows["disc"]), 0.5, atol=1e-6)
     np.testing.assert_allclose(upper["x"], 0.0, atol=1e-9)
+
+
+@pytest.mark.parametrize("cap", [(1.5, 0.6), (1.0, -0.6)], ids=["slack row", "wrong sign"])
+def test_a_row_dual_that_is_not_admissible_is_refitted(cap, monkeypatch):
+    """Dropping the residue leaves stationarity met, by row duals that are no multipliers."""
+    disc = (1.0 - cap[1]) / 2.0
+    (rows, _lower, _upper), fits = _disc_duals(monkeypatch, disc, 2e-7, cap=cap)
+    assert fits == 1
+    on_disc, on_cap = (float(np.squeeze(rows[name])) for name in ("disc", "cap"))
+    assert on_disc >= -1e-9 and on_cap >= -1e-9
+    assert abs(on_cap * (1.0 - cap[0])) <= 1e-7
+    np.testing.assert_allclose(2.0 * on_disc + on_cap, 1.0, atol=1e-6)
 
 
 def test_constraint_duals_pack_back_to_the_flat_vector():

@@ -32232,8 +32232,8 @@ such column. It now takes an objective affine in several, and a column with a bo
 and 1.0 s: a model proved convex goes to the routes for such models, not to the crate.
 It also closed two holes in the old rule, neither seen in a `.nl` file: an integer `z` (it stops at the next integer, not on the row), and a row added in bulk, which the check did not see.
 
-*On the way:* `torsion100` ended at 24.6 s of a 15 s limit, 14.7 s of it refitting duals, because a 1e-12 multiplier sat on a bound only presolve had set. Such residue is now dropped first, and the fit runs only if stationarity
-then fails.
+*On the way:* `torsion100` ended at 24.6 s of a 15 s limit, 14.7 s of it refitting duals, because a 1e-12 multiplier sat on a bound only presolve had set. Such residue is now dropped first, and the fit runs only if the remaining
+multipliers, those of the rows included, then miss the KKT conditions.
 
 **Verdict.** `DISCOPT_LAGRANGIAN_CONVEX`, `solve_by_lagrangian` and the row-by-row test are deleted, on section 242's measurement of the cost and this one of the gain. What the Shor step uses stays.
 

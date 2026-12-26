@@ -11409,6 +11409,21 @@ _DECLARED_DUAL_STAT_TOL = 1e-6
 _DECLARED_DUAL_CS_TOL = 1e-7
 
 
+def _row_duals_admissible(
+    mu: np.ndarray, body: np.ndarray, sense: np.ndarray, rhs: np.ndarray
+) -> bool:
+    """Whether the row multipliers have the sign of their row and vanish on a slack one.
+
+    The examiner's two tests of them, at its tolerances.
+    """
+    wrong_sign = np.where(sense == "<=", -mu, np.where(sense == ">=", mu, 0.0))
+    slack = np.abs(mu) * np.abs(np.asarray(body, dtype=float) - rhs)
+    return bool(
+        np.max(wrong_sign, initial=0.0) <= _DECLARED_DUAL_STAT_TOL
+        and np.max(slack, initial=0.0) <= _DECLARED_DUAL_CS_TOL
+    )
+
+
 def _duals_against_declared_box(
     *,
     model: Model,
@@ -11544,10 +11559,15 @@ def _duals_against_declared_box(
     tol = _DECLARED_DUAL_STAT_TOL * (1.0 + (float(np.max(np.abs(grad))) if grad.size else 0.0))
 
     # What sits on the undeclared bounds is often only the interior-point method's residue
-    # (1e-12 on MINLPLib ``torsion100``). Without it the multipliers then meet stationarity
-    # as they are, and no fit is needed: that one took 14 s and ended withheld (#2921).
+    # (1e-12 on MINLPLib ``torsion100``). Without it the multipliers then meet the KKT
+    # conditions as they are, and no fit is needed: that one took 14 s and ended withheld
+    # (#2921). The row duals are tested too: the fit this skips would have replaced them.
     mu = _pack_constraint_duals(evaluator, constraint_duals)
-    if mu is not None and mu.size == sense_arr.size:
+    if (
+        mu is not None
+        and mu.size == sense_arr.size
+        and _row_duals_admissible(mu, body, sense_arr, rhs_arr)
+    ):
         kept_lb, kept_ub = np.where(bad_lb, 0.0, lam_lb), np.where(bad_ub, 0.0, lam_ub)
         slope = np.asarray(grad, dtype=float) + np.asarray(jac.T @ mu).ravel() - kept_lb + kept_ub
         if float(np.max(np.abs(slope[is_continuous]), initial=0.0)) <= tol:

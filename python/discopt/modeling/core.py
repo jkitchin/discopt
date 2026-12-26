@@ -11386,7 +11386,10 @@ class Model:
         Parameters
         ----------
         time_limit : float, default 3600
-            Wall-clock time limit in seconds.
+            Wall-clock time limit in seconds, the work before the search included.
+            Up to 5% of it is kept back from the search to restore the rows of the
+            returned point (#2921). A search that ends late does not cancel that, so
+            the solve can then return up to 5% of the limit after the search does.
         gap_tolerance : float, default 1e-4
             Relative optimality gap tolerance for termination.
         abs_gap_tolerance : float, optional
@@ -11441,7 +11444,9 @@ class Model:
             #1152's "hard wall with an anytime bound". Measured then:
             ``casctanks`` took 600.04 s against ``time_limit=60`` (10.0x) and
             ``bchoco08`` 376.28 s against 30 s (12.5x), where the same solves with
-            ``deterministic=False`` returned in 60.23 s and 30.11 s.
+            ``deterministic=False`` returned in 60.23 s and 30.11 s. The work before
+            the search stops at ``time_limit`` as well, on a model large enough for it
+            to get there (#2921).
 
             The consequence for reproducibility is unchanged and is the sentence
             above: give the solve a budget generous enough that role-1 never binds.

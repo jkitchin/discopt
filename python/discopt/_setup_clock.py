@@ -21,6 +21,11 @@ Two rules keep this from changing any other solve:
   whose cache entry is stored after the loop.
 
 Outside a published clock both functions return at once.
+
+``deterministic=True`` does not turn the clock off. The deadline is the caller's
+``time_limit`` itself (role 1, #912), not a share of it that decides how much work a step
+does, and in that mode too the limit binds (#1371). A solve whose limit does not run out in
+the set-up is the same with and without the clock.
 """
 
 from __future__ import annotations
