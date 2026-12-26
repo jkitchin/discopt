@@ -557,6 +557,11 @@ pub enum MilpNodeVerdict {
 pub trait MilpNodeHook: Sync {
     /// Separate the fractional point `x` (length `n_struct`).
     fn separate_node(&self, x: &[f64]) -> MilpNodeVerdict;
+
+    /// Called at the same points, and also once the node has no separation rounds left:
+    /// a hook that looks for incumbents ([`MilpLazyHook::incumbent_candidate`]) does it
+    /// here.
+    fn visit(&self, _x: &[f64]) {}
 }
 
 /// An external per-node **lower-bound** source (Python-MILP-tree retirement: the
@@ -2523,7 +2528,7 @@ fn node_local_gmi_bound(
         }
     }
     for _ in 0..rounds {
-        if ctx.deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        if crate::clock::over(ctx.deadline) {
             break;
         }
         // Global bounds over the augmented columns: the working columns' own, and the
@@ -2668,7 +2673,7 @@ fn improve_dive_batch_eligible(
 ) -> bool {
     stride > 0
         && has_incumbent
-        && batch_index % stride == 0
+        && batch_index.is_multiple_of(stride)
         && dive_iters as f64 <= IMPROVE_DIVE_EFFORT * lp_iters as f64
 }
 
@@ -2698,7 +2703,7 @@ fn dive_batch_eligible(
     stride > 0
         && !has_incumbent
         && nonroot_dives < DIVE_NO_INCUMBENT_CAP
-        && batch_index % stride == 0
+        && batch_index.is_multiple_of(stride)
 }
 
 /// Whether the tree's gap meets EITHER configured tolerance (#1315).
@@ -4165,7 +4170,7 @@ fn pre_root_heuristic_seed(
         let t0 = std::time::Instant::now();
         let (mut found, mut rejected) = (0usize, 0usize);
         let start = best.as_ref().map(|(x, _, _)| x.clone());
-        let stop = || deadline.is_some_and(|d| std::time::Instant::now() >= d);
+        let stop = || crate::clock::over(deadline);
         if let Some((x, _effort)) =
             crate::bnb::feas_jump::feasibility_jump(&model, start.as_deref(), stop)
         {
@@ -4718,7 +4723,7 @@ fn linesearch_rounding(
     let mut alpha = 0.0f64;
     let mut tries = 0usize;
     while alpha < 1.0 {
-        if local.is_some_and(|d| std::time::Instant::now() >= d) {
+        if crate::clock::over(local) {
             return (None, tries);
         }
         let mut next_alpha = 1.0f64;
@@ -4852,7 +4857,7 @@ fn try_feasibility_pump(
     let mut seen: HashSet<Vec<i64>> = HashSet::new();
     let fractional = |x: &[f64]| ints.iter().any(|&j| (x[j] - x[j].round()).abs() > feastol);
     while fractional(&sol.x) {
-        if local.is_some_and(|d| std::time::Instant::now() >= d) {
+        if crate::clock::over(local) {
             return None;
         }
         crate::profile::incr(crate::profile::Ctr::FeasPumpRounds);
@@ -5596,7 +5601,7 @@ fn dive_with_backtracking(
 ) {
     let ft = cx.ft;
     for _ in 0..200 {
-        if std::time::Instant::now() >= cx.dive_deadline {
+        if crate::clock::past(cx.dive_deadline) {
             break;
         }
         if need_lp {
@@ -6043,7 +6048,7 @@ fn try_rens_highs(
             );
         } else {
             for _ in 0..200 {
-                if std::time::Instant::now() >= dive_deadline {
+                if crate::clock::past(dive_deadline) {
                     break;
                 }
                 fixing = rate(&l, &u);
@@ -6490,7 +6495,7 @@ fn try_root_reduced_cost(
         if key <= lower_bound + feastol {
             break;
         }
-        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        if crate::clock::over(deadline) {
             return None;
         }
         // `isActive`: the box already holds the bound.
@@ -6823,6 +6828,146 @@ fn take_root_start_basis(m: usize, n: usize) -> Option<Basis> {
     let b = mapped.filter(fits).or(raw.filter(fits))?;
     crate::profile::incr(crate::profile::Ctr::SubMipBasisTransferUsed);
     Some(b)
+}
+
+/// The root of the outermost search of a solve that [`with_root_basis`] watches. A status is
+/// the code of a [`Basis`].
+#[derive(Default)]
+struct WatchedRoot {
+    /// Where the root starts, over the columns of the input, or of the presolved problem
+    /// once `place` is known.
+    start: Option<Vec<i8>>,
+    /// The input column of each column of the presolved problem, and whether it was
+    /// turned round.
+    place: Option<Vec<Option<(usize, bool)>>>,
+    /// The basis of the first root LP, over the input; -1 for a column presolve removed.
+    found: Option<Vec<i8>>,
+    used: bool,
+}
+
+thread_local! {
+    static WATCHED_ROOT: std::cell::RefCell<Option<WatchedRoot>> = const { std::cell::RefCell::new(None) };
+}
+
+/// What [`with_root_basis`] saw.
+pub struct RootBasisReport {
+    /// The status of each input column in the first root LP's basis, -1 where presolve had
+    /// removed the column. `None` if no root LP was solved.
+    pub found: Option<Vec<i8>>,
+    /// Whether the root started from the basis it was given.
+    pub used: bool,
+}
+
+fn turned(status: i8, flip: bool) -> i8 {
+    match (status, flip) {
+        (AT_LOWER, true) => AT_UPPER,
+        (AT_UPPER, true) => AT_LOWER,
+        _ => status,
+    }
+}
+
+/// Run `solve`, one MILP solve on this thread, with the first root LP started from `start`,
+/// a status for each input column, slacks included (#2610). It need not be a basis: it is
+/// mapped through presolve and completed with slacks, and dropped where that fails. As
+/// for any warm start, only the path of the LP depends on it.
+pub fn with_root_basis<T>(
+    start: Option<Vec<i8>>,
+    solve: impl FnOnce() -> T,
+) -> (T, RootBasisReport) {
+    struct Restore(Option<WatchedRoot>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WATCHED_ROOT.with(|c| *c.borrow_mut() = self.0.take());
+        }
+    }
+    let watched = WatchedRoot {
+        start,
+        ..WatchedRoot::default()
+    };
+    let _restore = Restore(WATCHED_ROOT.with(|c| c.borrow_mut().replace(watched)));
+    let out = solve();
+    let seen = WATCHED_ROOT.with(|c| c.borrow_mut().take());
+    let seen = seen.unwrap_or_default();
+    let report = RootBasisReport {
+        found: seen.found,
+        used: seen.used,
+    };
+    (out, report)
+}
+
+/// Whether a search entered at `depth` is the one [`with_root_basis`] watches.
+fn is_watched_root(depth: u32) -> bool {
+    depth == 0
+        && !in_sub_mip()
+        && RESTART_NEST.with(|d| d.get()) == 0
+        && !SETTLING.with(|f| f.get())
+        && WATCHED_ROOT.with(|c| c.borrow().is_some())
+}
+
+/// Note the columns of the presolved problem, and move the start to them.
+fn place_watched_root(n: usize, place: Vec<Option<(usize, bool)>>) {
+    WATCHED_ROOT.with(|c| {
+        let mut c = c.borrow_mut();
+        let Some(w) = c.as_mut().filter(|w| w.place.is_none()) else {
+            return;
+        };
+        w.start = w.start.take().filter(|s| s.len() == n).map(|s| {
+            (place.iter())
+                .map(|p| p.map_or(BASIC, |(j, flip)| turned(s[j], flip)))
+                .collect()
+        });
+        w.place = Some(place);
+    });
+}
+
+/// The start of the watched root, completed for its LP.
+fn watched_root_start(
+    csc: &SparseCols,
+    m: usize,
+    n: usize,
+    ns: usize,
+    l: &[f64],
+    u: &[f64],
+) -> Option<Basis> {
+    let start = WATCHED_ROOT.with(|c| c.borrow_mut().as_mut()?.start.take())?;
+    if start.len() != n {
+        return None;
+    }
+    let mut row_slack = vec![None; m];
+    for j in ns..n {
+        if let ([i], [_]) = csc.col(j) {
+            row_slack[*i] = Some(j);
+        }
+    }
+    let known = |q: usize| Some(start[q]);
+    let basis = complete_transferred_basis(csc, m, n, l, u, &known, &|_| false, &row_slack)?;
+    WATCHED_ROOT.with(|c| c.borrow_mut().iter_mut().for_each(|w| w.used = true));
+    Some(basis)
+}
+
+/// Keep the basis of the watched root's first LP, over the `n` columns of the input.
+fn note_watched_root(basis: &Basis, n: usize) {
+    WATCHED_ROOT.with(|c| {
+        let mut c = c.borrow_mut();
+        let Some(w) = c.as_mut().filter(|w| w.found.is_none()) else {
+            return;
+        };
+        let status = &basis.col_status;
+        w.found = match &w.place {
+            None if status.len() == n => Some(status.clone()),
+            Some(place) if status.len() == place.len() => {
+                let most = place.iter().flatten().map(|p| p.0 + 1).max().unwrap_or(0);
+                let mut found = vec![-1; most];
+                for (p, &s) in place.iter().zip(status) {
+                    if let Some((j, flip)) = *p {
+                        found[j] = turned(s, flip);
+                    }
+                }
+                Some(found)
+            }
+            _ => None,
+        };
+    });
 }
 
 /// HiGHS's `basisTransfer` followed by `accommodateAlienBasis`, into the layout
@@ -8294,6 +8439,7 @@ fn solve_milp_node_hooked_at(
     } else {
         hook
     };
+    let _quiet = (unscalable || cutoff_obj.is_some()).then(crate::clock::hold_bound);
     // Gap plan §12.34: MILP presolve at the top level, no callbacks.
     // The caller's `presolve: false` covers MILP presolve; a seeded incumbent is in
     // the original columns and is not carried into the reduced problem, so a seeded
@@ -9439,6 +9585,12 @@ fn solve_presolved(
                 None => crate::profile::incr(crate::profile::Ctr::SubMipBasisTransferRefused),
             }
         }
+    }
+    if is_watched_root(MILP_DEPTH.with(|d| d.get())) {
+        let columns = (0..k).map(|q| Some((p.keep_cols[q], p.col_scale[q] < 0.0)));
+        let slacks = slack_src.iter().zip(&slack_t);
+        let slacks = slacks.map(|(j, &t)| j.map(|j| (j, t < 0.0)));
+        place_watched_root(n, columns.chain(slacks).collect());
     }
     // #2720: a claim-mode reduced search stops once it cannot prove infeasibility.
     let arm = claim_undecided_fallback_enabled() && opts.presolve_infeasible_claim && !in_sub_mip();
@@ -12642,6 +12794,10 @@ fn solve_milp_node_search(
     // A heuristic sub-MIP's root starts from its caller's dive basis
     // ([`submip_basis_transfer_enabled`]).
     let mut root_basis: Option<(Basis, usize)> = take_root_start_basis(m_w, n_w).map(|b| (b, n_w));
+    let watched_root = is_watched_root(milp_depth);
+    if watched_root {
+        root_basis = watched_root_start(&csc_w, m_w, n_w, ns, &l_w, &u_w).map(|b| (b, n_w));
+    }
     // Snapshot of the matrix as it stood before any root cut, kept so the cut
     // cleanup after the loop can rebuild from it with a subset of the cuts. Only
     // taken when more than one round can run: with `cut_rounds == 1` every cut is
@@ -12799,7 +12955,7 @@ fn solve_milp_node_search(
             if root_pass > 0 {
                 // Root RENS (HiGHS `evaluateRootNode`): on the root LP point, after the
                 // first pass of rounds. Only an improved incumbent earns a second pass.
-                if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                if crate::clock::over(deadline) {
                     break;
                 }
                 let (Some(base), Some(rx)) = (sub_mip_base.as_ref(), last_root_x.as_ref()) else {
@@ -12933,10 +13089,8 @@ fn solve_milp_node_search(
                 {
                     break;
                 }
-                if let Some(dl) = root_cut_deadline {
-                    if std::time::Instant::now() >= dl {
-                        break;
-                    }
+                if crate::clock::over(root_cut_deadline) {
+                    break;
                 }
                 // `root_cut_noinc_time_s`: with no incumbent yet, the root stops at its
                 // shorter budget and leaves the rest to the primal search (8.36).
@@ -13172,6 +13326,9 @@ fn solve_milp_node_search(
                     } else {
                         crate::profile::incr(crate::profile::Ctr::RootRoundBoundAbstain);
                     }
+                }
+                if watched_root {
+                    note_watched_root(&root.basis, n_w);
                 }
                 // `DISCOPT_MILP_ROOT_GAP_EXIT`: HiGHS ends root separation once the gap is
                 // within tolerance (`checkLimits()` at the head of every round,
@@ -13603,6 +13760,7 @@ fn solve_milp_node_search(
                             },
                             CMIR_MAX_CUTS,
                             opts.simplex.tol,
+                            None,
                         );
                         crate::profile::incr_by(
                             crate::profile::Ctr::SepCmirCuts,
@@ -13633,6 +13791,7 @@ fn solve_milp_node_search(
                             n_orig_rows,
                             CMIR_MAX_CUTS,
                             opts.simplex.tol,
+                            None,
                         ));
                     }
                     if opts.gmi_cuts && gmi_phase && !tableau_on {
@@ -13801,7 +13960,7 @@ fn solve_milp_node_search(
                     cut_ages.resize(total, 0);
                     cut_epochs += 1;
                     const AGE_LIMIT: u32 = 10;
-                    let delete_now = cut_epochs % (AGE_LIMIT / 2).max(2) == 0;
+                    let delete_now = cut_epochs.is_multiple_of((AGE_LIMIT / 2).max(2));
                     let limit = AGE_LIMIT.min(cut_epochs);
                     let mut keep = vec![true; total];
                     for (i, k) in keep.iter_mut().enumerate().take(n_old) {
@@ -14850,11 +15009,13 @@ fn solve_milp_node_search(
                     {
                         let sink = crate::work::current();
                         let nest = NestCarry::state();
+                        let flag = crate::clock::watched();
                         (0..batch.node_ids.len())
                             .into_par_iter()
                             .map(|k| {
                                 let _w = crate::work::Scope::enter(sink.clone());
                                 let _n = NestCarry::enter(nest);
+                                let _f = crate::clock::watch(flag.clone());
                                 solve_node(
                                     batch.node_ids[k],
                                     &batch.lb[k],
@@ -15451,6 +15612,9 @@ fn solve_milp_node_search(
                     .map(|(_, v)| out.result.lower_bound >= v)
                     .unwrap_or(false);
                 let rounds = node_rounds.get(&id).copied().unwrap_or(0);
+                if node_result_usable && !integral && !prunable {
+                    h.visit(&out.result.solution);
+                }
                 if node_result_usable
                     && !integral
                     && !prunable
@@ -15653,7 +15817,7 @@ fn solve_milp_node_search(
             // failed solve. Sequential, in batch order, so the search is deterministic.
             if let Some(h) = opts.bound_hook.as_ref() {
                 let lb0 = out.result.lower_bound;
-                if batch_index % opts.bound_hook_every.max(1) == 0
+                if batch_index.is_multiple_of(opts.bound_hook_every.max(1))
                     && !out.result.is_feasible
                     && !lazy_prunable
                     && lb0.is_finite()
@@ -16127,7 +16291,7 @@ fn solve_milp_node_search(
         let delete_due = if search_on {
             n_plunge_cont < batch.node_ids.len()
         } else {
-            cut_lp_epoch % CUT_LP_DELETE_EVERY == 0
+            cut_lp_epoch.is_multiple_of(CUT_LP_DELETE_EVERY)
         };
         if cut_lp_on && delete_due && !cut_lp_rows.is_empty() {
             let managed: HashSet<usize> = cut_lp_rows.iter().map(|r| r.row).collect();
@@ -16831,7 +16995,7 @@ fn solve_node(
     // parent-inherited bound (the reduce skips importing a deferred result), so the
     // returned dual lower bound stays valid — only sharpening is skipped, never a
     // bound's validity. gap is decertified on the deadline path regardless.
-    if ctx.deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+    if crate::clock::over(ctx.deadline) {
         return NodeOutput {
             result: NodeResult {
                 node_id: id,
@@ -17115,7 +17279,7 @@ fn solve_node(
             // them lets the in-flight batch drain in cheap-LP time so the
             // loop-top deadline check can actually fire instead of being
             // overshot by a batch of expensive strong-branch probes.
-            let time_up = ctx.deadline.is_some_and(|d| std::time::Instant::now() >= d);
+            let time_up = crate::clock::over(ctx.deadline);
             // Reduced-cost fixing: contract this node's integer bounds against the
             // incumbent using the LP duals. Children inherit the fixings (merged
             // with any FBBT tightening already in `out.tightened`). Pure bound
@@ -18224,7 +18388,7 @@ fn strong_branch(
         // plan §12.7): with `DISCOPT_MILP_ROOT_CMIR`'s dense root rows, 8 strong-branch
         // calls took 33.7 s and a 20 s solve returned at 39.5 s, because the deadline
         // was only checked once per node, before probing began.
-        if ctx.deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        if crate::clock::over(ctx.deadline) {
             crate::profile::incr(crate::profile::Ctr::StrongBranchDeadlineStop);
             break;
         }
@@ -19626,7 +19790,7 @@ fn try_dive_repair(
     for _ in 0..max_steps {
         // Gap plan P3: the dive is a heuristic; past its wall cap it gives up (no
         // point, never a wrong one).
-        if dive_deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        if crate::clock::over(dive_deadline) {
             crate::profile::incr(crate::profile::Ctr::DiveCapped);
             return None;
         }
@@ -20019,7 +20183,7 @@ fn round_integral_row_sides(
 }
 
 /// The adjacent `f64` above (`up`) or below a finite `x` (`f64::next_up` /
-/// `next_down` are newer than the crate's MSRV, 1.84).
+/// `next_down` were newer than the crate's MSRV then).
 fn next_toward(x: f64, up: bool) -> f64 {
     if x == 0.0 {
         let tiny = f64::from_bits(1);
@@ -34493,5 +34657,5 @@ mod lazy_folded_rows_2494 {
 /// the pre-root heuristics (1.0 s) and the feasibility pump (1.0 s) still ran, and
 /// the solve returned 3.4 s late. Steps that only search for a point are skipped.
 fn past(deadline: Option<std::time::Instant>) -> bool {
-    deadline.is_some_and(|d| std::time::Instant::now() >= d)
+    crate::clock::over(deadline)
 }

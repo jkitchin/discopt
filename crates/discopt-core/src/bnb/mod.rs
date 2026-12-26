@@ -2,11 +2,16 @@
 
 pub mod branching;
 pub mod convex_kernel;
+pub(crate) mod convex_model;
 pub mod convex_quad_cuts;
+pub mod convex_solve;
+pub mod curvature;
 pub mod dual_proof;
+pub mod elementary;
 pub mod feas_jump;
 pub mod fix_propagate;
 pub mod highs_search;
+mod hull_cuts;
 pub mod in_tree_presolve;
 pub mod kernel_mip_cuts;
 pub mod linear_shift;
@@ -16,17 +21,28 @@ pub mod milp_handle;
 pub mod milp_presolve;
 pub mod milp_symmetry;
 pub mod minor_cuts;
+mod neighborhoods;
 pub mod node;
 pub mod obbt_sweep;
 pub mod obj_floor;
 pub mod obj_integral;
+pub mod outer_approx;
+pub mod pattern_bounds;
+pub mod point_check;
 pub mod pool;
+mod pump;
 pub mod relu_ideal;
+pub mod root_cuts;
+pub mod root_tighten;
+pub mod search_memory;
+pub mod spatial_build;
 pub mod spatial_kernel;
 pub mod spatial_propagate;
+pub mod spatial_solve;
 pub mod spatial_tree;
 pub mod tree_manager;
 pub mod uni_tangent_cuts;
+pub mod vertex_cuts;
 
 // Re-export primary public types for convenience.
 pub use branching::{BranchDecision, Pseudocosts, UniFn, VarBranchInfo};

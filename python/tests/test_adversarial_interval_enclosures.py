@@ -41,6 +41,7 @@ def _solve(m):
 
 
 @pytest.mark.parametrize("rhs", [-709.0, -720.0])
+@pytest.mark.usefixtures("other_routes")
 def test_log_below_min_positive_is_feasible(rhs):
     m = dm.Model()
     x = m.continuous("x", lb=0, ub=1)

@@ -171,9 +171,9 @@ fn rump_shift(d: usize, tr: f64) -> f64 {
 }
 
 /// Whether `a + shift·I` (dense row-major, `d × d`) is PROVEN positive definite:
-/// the floating-point Cholesky of `a + (shift − c)I` succeeds with `c` from
-/// [`rump_shift`].
-fn certify_pd(a: &[f64], d: usize, shift: f64) -> bool {
+/// the floating-point Cholesky of `a + (shift − c)I` succeeds with `c` at least Rump's
+/// bound on its rounding error. Nothing is said about how `a` itself was rounded.
+pub fn certify_pd(a: &[f64], d: usize, shift: f64) -> bool {
     let tr: f64 = (0..d).map(|i| (a[i * d + i] + shift).abs()).sum();
     if !tr.is_finite() {
         return false;

@@ -70,6 +70,7 @@ def test_flag_is_default_on(monkeypatch):
     assert S._root_warm_start_first_enabled() is True
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_legacy_poses_the_warm_start_after_the_pumps(monkeypatch):
     events, r = _solve(monkeypatch, "0")
     assert events.count("warm_start") == 1

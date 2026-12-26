@@ -193,7 +193,7 @@ See the benchmark notebooks for full scaling plots and details:
 
 ## Installation
 
-Requires Python 3.12+; building from source additionally needs Rust 1.84+.
+Requires Python 3.12+; building from source additionally needs Rust 1.89+.
 POUNCE -- the default numerical engine -- is a pure-Rust Ipopt port installed as a
 core dependency, with no system libraries needed. **HiGHS** (`highspy`) is a core
 dependency too: pure LP and MILP models default to discopt's in-house Rust engine, with

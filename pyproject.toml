@@ -186,7 +186,10 @@ discopt = "discopt.pyomo.solver"
 manifest-path = "crates/discopt-python/Cargo.toml"
 python-source = "python"
 module-name = "discopt._rust"
-features = ["pyo3/extension-module"]
+# `solver` links crates/discopt-solver, so `Model.solve(solver="rust")` works in every wheel.
+# A `--features` on maturin's command line replaces this list, which is the way to build
+# without the solver: `maturin develop --release --features pyo3/extension-module`.
+features = ["pyo3/extension-module", "solver"]
 # Build inputs go in the sdist only: a bare path also lands at the wheel's root, i.e.
 # loose in site-packages (`site-packages/crates/...`, `site-packages/LICENSE`). The
 # license files reach the wheel through `license-files` above.
@@ -331,6 +334,7 @@ markers = [
     "requires_cyipopt: requires the optional cyipopt/Ipopt solver stack",
     "requires_pounce: requires the optional POUNCE (pure-Rust Ipopt port) solver",
     "requires_jax: reaches JAX at run time; skipped without the discopt[jax] extra (#1873)",
+    "requires_rust_solver: needs crates/discopt-solver in the extension; skipped without it, an error in CI",
     "requires_highs: reaches HiGHS at run time; skipped without the discopt[highs] extra (highs-parity P6.3)",
     "gpu: requires GPU",
     "relaxation: theorem-style property tests for relaxation rules (containment, tightening); fast",

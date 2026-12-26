@@ -12,6 +12,74 @@ The release procedure that produces these entries is documented in
 
 ### Added
 
+- **A global solver in Rust with no Python: the `discopt-solver` crate (#2610).** It covers products of any
+  width, quotients, powers and roots, `min`, `max`, `abs`, exponentials, logarithms, the trigonometric
+  and hyperbolic functions and their inverses, nested to any depth and with or without bounds on the
+  variables. In a `.nl` file it also reads complementarity constraints and SOS sets. Anything else is
+  refused with a named reason. Every point it reports passed a check against the model itself. It accepts
+  1,545 of the 1,546 MINLPLib models tried. Of the first 1,285 it could read it proved 546 in 5 to 10 s,
+  and 36 of 212 further ones in 6 s, none wrong. It needs Rust 1.89. The Python package has it and uses it for two classes of models
+  by default, or for any with `solver="rust"` (below).
+  - *Three methods.* A linear model goes to the MILP engine. A model proven convex becomes a MILP that
+    is refined with tangent cuts, as `Model.solve()` does. Any other goes to spatial branch and bound,
+    with POUNCE, called directly from Rust, finding feasible points.
+  - *Root tightening.* Once a point is known, linear programs bound each variable over the points that
+    are at least as good, and open boxes are closed the same way. On 200 models this takes a quarter
+    of the nodes away. `DISCOPT_SPATIAL_ROOT_TIGHTEN=0` turns it off.
+  - *A model API.* `Model`, `Var`, `Constr` and `Expr` build a model in memory: two-sided linear and
+    nonlinear constraints, indicators, SOS1 and SOS2, edits between solves by stable handles, start
+    points, options by name (those of the NLP solver as `nlp.NAME`), a random seed, an interrupt flag
+    and a log callback. An unbounded linear model is reported only with an exactly verified ray.
+    A second solve rewrites only what was edited.
+  - *Functions of the caller's own.* `Operator` gives a function's value, two derivatives, its range over
+    an interval and, where there are any, linear estimators. The solver treats it as one it has built in,
+    and `check_operator` tests the answers against each other.
+  - *Exact reformulations.* Polynomials over 0/1 variables are solved by elimination (7 to 32 proved of
+    32 models at 10 s), products with 0/1 variables as a MILP (11 to 20 of 71), and affine products, entropies,
+    logistic quotients and squared cones are rewritten (14 to 22 of 86). Big-M blocks that pick one
+    alternative give hull cuts (32 to 36 of 123). None wrong.
+  - *Feasible points.* A search without a point looks further after a quarter of its time, and one with a
+    point searches near it. At 30 s, 24 points of 41 are better and 2 worse. A feasibility pump on the relaxation
+    and, where they are at most 64, all assignments of the integers are among the ways to look.
+  - *More of an API.* Multipliers and reduced costs, constraints written on demand, the best few solutions, a
+    local solve, an infeasible subsystem, either-or constraints, semi-continuous variables,
+    second-order cones, and MPS, LP and `.nl` files as models to edit.
+  - *More reformulations.* Second-order cones in disguise, products and tables of integers as a MILP (49 to 58 proved
+    of 107 models at 10 s), continuous geometric programs in logarithms, half of the box for each change of sign that maps the model onto
+    itself, and variables that are a copy of another one left out.
+  - *Decomposition.* `solve_benders`, `solve_dantzig_wolfe` and `solve_lagrangian`, whose bounds are valid
+    for blocks that are not convex. `solve_dantzig_wolfe` prices blocks that are the same once, splits on what
+    they do together, adds subset-row cuts, and uses dynamic programs for lot sizing and
+    knapsacks.
+    for blocks that are not convex.
+  - *Outer approximation over several trees.* `solve_outer_approximation` solves a model proven convex by MILPs and NLPs in turn,
+    with cutting planes, supporting hyperplanes, a regularised step or a feasibility pump by choice.
+  - *Functions known by values only.* `solve_direct`, and `solve_surrogate` for expensive ones. Neither
+    claims a bound.
+  - *Disjunctions without big-M.* `solve_cases` branches on the cases, each node with the rows of the chosen ones only, so no row
+    needs a bound. The option `disjunctions = hull` writes linear rows by copies of their variables, which is tighter than big-M.
+  - *The other methods for disjunctions.* `solve_logic_oa` (a MILP over the cases and a global solve per proposal),
+    `solve_case_search` (steps between neighbouring cases, a point without a bound), `combine_disjunctions` (a basic step), and
+    more ways to write the rows: `disjunctions = hull` now takes convex rows as perspectives, `multiple_big_m` has a number per
+    other case, and `split` a variable per part of a nonlinear row.
+  - *Callbacks inside the tree, nested disjunctions, sensitivities.* `solve_separated` asks for violated rows while a linear model
+    is searched, `add_disjunction` takes cases within cases, and `sensitivity` gives the rate of the solution by a side or a bound.
+  - *A command line.* `cargo run --release -p discopt-solver --bin nl_spatial -- model.nl`.
+  - *A `wasm32-wasip1` build.* The whole crate compiles for the target and its tests run there in CI,
+    under Node. It takes about twice the native time. A model nested more than 500 levels
+    deep is refused, where it could overflow the stack on any platform.
+- **`Model.solve(solver="rust")` hands the whole model to the Rust crate (#2610).** Every wheel has it, so building
+  discopt from source now needs Rust 1.89; `maturin develop --release --features
+  pyo3/extension-module` builds without that solver. The point is checked again on the declared model.
+  `THIRD_PARTY_NOTICES.md` now lists the Rust crates in the extension with their licenses.
+- **`DISCOPT_CONVEX_CRATE=1` sends integer models that the Rust solver proves convex to its LP/NLP branch and bound (#2610).** Off by
+  default. Fixed on the way, for every solve: the warm dual simplex could cycle on nearly empty columns, bound propagation took time
+  quadratic in the length of a sum, and `rust_time + python_time` was not `wall_time` where presolve reduced the model.
+- **`Model.solve()` solves MILPs and nonconvex models with the Rust crate by default (#2610).** On 138 models at 30 s
+  (38 of MIPLIB, 100 of MINLPLib) it proves 88 where the earlier routes prove 86, in 0.96 of the time on the linear ones and 0.65 on the others, and
+  no value or bound was wrong. Convex models, LPs, products of 0/1 variables and models with `register_function` terms keep their routes, and so does a
+  call with an option that the crate does not have, such as a callback or `deterministic`. `DISCOPT_LINEAR_CRATE=0` and
+  `DISCOPT_SPATIAL_CRATE=0` bring the earlier routes back.
 - **Some nonconvex quadratic models are settled without a search.** A continuous model whose objective and
   rows are at most quadratic first gets its semidefinite (Shor) relaxation solved. Its multipliers give a
   rigorous global bound, and one local solve from its point often meets it; when the relaxation is
@@ -25,6 +93,12 @@ The release procedure that produces these entries is documented in
   30 s it proves 24 optimal instead of 19, with none lost. A model the kernel cannot finish gives up
   some time (`tricp`: 10 s before, 16 to 28 s now). `DISCOPT_KERNEL_SUBLEVEL_BOX=0` turns
   it off.
+- **A nonlinear term whose argument has one infinite end now has a range (#2610).** The Rust spatial
+  kernel, which `Model.solve()` uses too, kept `1/d <= 1/d_min` on a box with `d >= 1e6`. ex8_1_6 went
+  from no proof to 3 nodes in the Rust solver. On 570 models
+  `Model.solve()` loses no certificate and none is wrong. `DISCOPT_KERNEL_HALF_OPEN_RANGE=0` turns it off.
+- **`min` and `max` of three or more arguments in the Rust expression layer (#2610).** Its evaluator and
+  bound propagation read only the first two. Nothing in the package wrote more than two.
 - **A PR that changes only `python/discopt` is now tested in the browser (#2889).** The new
   `Browser Python` workflow puts the PR's Python into the committed browser wheel and solves
   the page's seven examples under real Pyodide. A failure caused by the wheel's older compiled
@@ -57,6 +131,13 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **A function value past 1e20 no longer empties a region of the spatial search (#2610).** This was a
+  wrong answer in `Model.solve()`: with `1e-22*exp(1/y) >= x*z` in the model, it could certify -9.161
+  where the optimum is -9.4. The LP layer reads 1e20 as "no bound", so a function that must be above it
+  had a lower end that crossed or met an open upper end, and the region looked empty or the column fixed.
+- **Boxes of products and the objective floor are rounded outward in the Python relaxation builder
+  (#2610).** They could be one or two units in the last place too tight. No wrong result is known from it.
+  On 570 models no certificate is lost.
 - **A time-limited MILP says what it did (#2903).** When `time_limit` ends before any engine runs,
   `algorithm_route` now names the phase and any pre-solve pass the clock cut, instead of being `None`.
   `root_bound` is reported from the search's own root when there is no time left for the separate

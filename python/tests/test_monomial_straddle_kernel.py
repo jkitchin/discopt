@@ -128,6 +128,7 @@ def test_regenerated_monomial_envelope_never_cuts_a_point_in_its_box():
 
 
 @pytest.mark.smoke
+@pytest.mark.usefixtures("other_routes")
 def test_odd_power_on_a_straddling_root_never_reaches_the_kernel(monkeypatch):
     """The producer must not hand the kernel an S-shaped term the spec cannot express.
 

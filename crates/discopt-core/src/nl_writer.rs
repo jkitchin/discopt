@@ -1075,6 +1075,7 @@ mod func_table_tests {
             | MathFunc::Acosh
             | MathFunc::Atanh
             | MathFunc::Erf
+            | MathFunc::Custom(_)
             | MathFunc::Entropy
             | MathFunc::Centropy
             | MathFunc::Norm1

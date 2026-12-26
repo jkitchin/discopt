@@ -67,6 +67,7 @@ def test_rowless_bound_declines_an_unbounded_improving_side():
 @pytest.mark.parametrize(
     "fn,sense", [(dm.asin, "min"), (dm.asin, "max"), (dm.acos, "min"), (dm.acos, "max")]
 )
+@pytest.mark.usefixtures("other_routes")
 def test_inverse_trig_certifies_from_the_safe_bound(fn, sense):
     reset_bound_provenance()
     m = dm.Model("trig")

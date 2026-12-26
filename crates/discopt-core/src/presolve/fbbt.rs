@@ -456,7 +456,7 @@ fn interval_pow_uint(base: &Interval, n: u64) -> Interval {
         return *base;
     }
     // Directed powers (#1504): `powi` is neither correctly rounded nor directed.
-    if n % 2 == 0 {
+    if n.is_multiple_of(2) {
         // Even power: result is non-negative.
         if base.lo >= 0.0 {
             Interval::new(powi_down(base.lo, n), powi_up(base.hi, n))
@@ -1334,6 +1334,10 @@ fn eval_node_interval(
                         lib_up(libm::erf(a0.hi)).min(1.0),
                     )
                 }
+                MathFunc::Custom(op) => {
+                    let (lo, hi) = op.range((a0.lo, a0.hi));
+                    Interval::new(lo, hi)
+                }
                 MathFunc::Log1p => {
                     // log1p(x) = ln(1 + x), defined on (-1, inf), increasing.
                     let lo = (a0.lo.max(-1.0)).ln_1p();
@@ -1372,22 +1376,14 @@ fn eval_node_interval(
                 // so lies inside their hull. (`expr.rs` evaluates a one-argument
                 // Min/Max as `a0`, which is also inside the hull.) The modeling
                 // layer never emits one -- `.min()`/`.max()` fold to binary calls.
-                MathFunc::Min => {
-                    if args.len() > 1 {
-                        let a1 = node_bounds[args[1].0];
-                        Interval::new(a0.lo.min(a1.lo), a0.hi.min(a1.hi))
-                    } else {
-                        a0
-                    }
-                }
-                MathFunc::Max => {
-                    if args.len() > 1 {
-                        let a1 = node_bounds[args[1].0];
-                        Interval::new(a0.lo.max(a1.lo), a0.hi.max(a1.hi))
-                    } else {
-                        a0
-                    }
-                }
+                MathFunc::Min => args[1..].iter().fold(a0, |m, a| {
+                    let t = node_bounds[a.0];
+                    Interval::new(m.lo.min(t.lo), m.hi.min(t.hi))
+                }),
+                MathFunc::Max => args[1..].iter().fold(a0, |m, a| {
+                    let t = node_bounds[a.0];
+                    Interval::new(m.lo.max(t.lo), m.hi.max(t.hi))
+                }),
                 MathFunc::Prod => {
                     // Single-arg prod is a FULL REDUCTION over its argument's
                     // elements (`expr.rs::reduction_values`), not the identity:
@@ -1969,6 +1965,29 @@ pub fn impose_function_domains_counted(
         }
         stack.extend(expr_children(node));
     }
+}
+
+/// Sums with more terms than this add up the other terms of each with running sums. The
+/// one loop per term of shorter ones is kept for its exact digits; on the 46,000 terms of
+/// pedigree_ex1058's objective row it took 9 s a sweep.
+const LONG_SUM: usize = 512;
+
+/// For each term, the outward-rounded sums of the lower and of the upper ends of all the
+/// others.
+fn sums_of_others(terms: &[ExprId], node_bounds: &[Interval]) -> Vec<(f64, f64)> {
+    let n = terms.len();
+    let mut out = vec![(0.0, 0.0); n];
+    for i in (1..n).rev() {
+        let b = node_bounds[terms[i].0];
+        out[i - 1] = (add_down(out[i].0, b.lo), add_up(out[i].1, b.hi));
+    }
+    let (mut lo, mut hi) = (0.0, 0.0);
+    for (o, t) in out.iter_mut().zip(terms) {
+        *o = (add_down(o.0, lo), add_up(o.1, hi));
+        let b = node_bounds[t.0];
+        (lo, hi) = (add_down(lo, b.lo), add_up(hi, b.hi));
+    }
+    out
 }
 
 fn backward_propagate_with(
@@ -2773,6 +2792,18 @@ fn backward_propagate_with(
         ExprNode::SumOver { terms } => {
             // For a sum t1 + t2 + ... + tn in [lo, hi],
             // each ti in [lo - sum_others_hi, hi - sum_others_lo].
+            if terms.len() > LONG_SUM {
+                for (t, (others_lo, others_hi)) in
+                    terms.iter().zip(sums_of_others(terms, node_bounds))
+                {
+                    let new = Interval::new(
+                        sub_down(tightened.lo, others_hi),
+                        sub_up(tightened.hi, others_lo),
+                    );
+                    backward_propagate_with(arena, *t, new, node_bounds, var_bounds, reduce_counts);
+                }
+                return;
+            }
             for (i, t) in terms.iter().enumerate() {
                 // Outward-rounded sums (#1504): the final subtraction is where a
                 // residual's terms cancel.
@@ -3400,20 +3431,16 @@ fn fbbt_sweeps(
     };
 
     for _ in 0..max_iter {
-        if let Some(dl) = deadline {
-            if Instant::now() >= dl {
-                return (var_bounds, SweepEnd::Deadline);
-            }
+        if crate::clock::over(deadline) {
+            return (var_bounds, SweepEnd::Deadline);
         }
         let old_bounds = var_bounds.clone();
 
         for (ci, constr) in model.constraints.iter().enumerate() {
             // A single sweep over a 100k-row model is itself far longer than a tight
             // budget, so poll within the sweep as well (#863).
-            if let Some(dl) = deadline {
-                if ci % FBBT_DEADLINE_POLL_STRIDE == 0 && Instant::now() >= dl {
-                    return (var_bounds, SweepEnd::Deadline);
-                }
+            if ci % FBBT_DEADLINE_POLL_STRIDE == 0 && crate::clock::over(deadline) {
+                return (var_bounds, SweepEnd::Deadline);
             }
             forward_propagate_counted(&model.arena, constr.body, &var_bounds, &mut scratch, counts);
             if check_integers {
@@ -4539,6 +4566,28 @@ mod tests {
         assert!((bounds[0].hi - 10.0).abs() < 1e-10);
         assert!((bounds[1].lo - 0.0).abs() < 1e-10);
         assert!((bounds[1].hi - 10.0).abs() < 1e-10);
+    }
+
+    /// Running sums against a loop per term: valid, and as tight up to rounding.
+    #[test]
+    fn the_sums_of_the_other_terms_hold() {
+        let n = 700;
+        let end = |i: usize, k: usize| ((i * k) % 97) as f64 / 7.0 - 6.0;
+        let mut bounds: Vec<Interval> = (0..n)
+            .map(|i| Interval::new(end(i, 31), end(i, 31) + end(i, 17).abs()))
+            .collect();
+        bounds[5].lo = f64::NEG_INFINITY;
+        let terms: Vec<ExprId> = (0..n).map(ExprId).collect();
+        let sums = sums_of_others(&terms, &bounds);
+        for (i, &(lo, hi)) in sums.iter().enumerate() {
+            let others = (0..n).filter(|&j| j != i).map(|j| bounds[j]);
+            let (a, b) = others.fold((0.0, 0.0), |s, b| (s.0 + b.lo, s.1 + b.hi));
+            assert!(b <= hi + 1e-9 && hi - b < 1e-9, "{i}: {hi} against {b}");
+            assert!(
+                lo == a || (lo <= a + 1e-9 && a - lo < 1e-9),
+                "{i}: {lo} {a}"
+            );
+        }
     }
 
     #[test]
@@ -6363,6 +6412,31 @@ mod entropy_tests {
             got.lo,
             got.hi
         );
+    }
+
+    /// The third argument of a `min` or `max` counts, in the value and in the range. Both
+    /// used to stop at the second, so the range left out the true value.
+    #[test]
+    fn min_and_max_read_every_argument() {
+        for (func, at) in [(MathFunc::Max, 5.0), (MathFunc::Min, -4.0)] {
+            let mut arena = ExprArena::new();
+            let args: Vec<ExprId> = (0..3)
+                .map(|index| {
+                    arena.add(ExprNode::Variable {
+                        name: format!("x{index}"),
+                        index,
+                        size: 1,
+                        shape: vec![],
+                    })
+                })
+                .collect();
+            let e = arena.add(ExprNode::FunctionCall { func, args });
+            assert_eq!(arena.evaluate(e, &[0.0, 1.0, at]), at);
+            let unit = Interval::new(0.0, 1.0);
+            let bounds = [unit, unit, Interval::new(at - 1.0, at)];
+            let got = forward_propagate(&arena, e, &bounds)[e.0];
+            assert!(got.lo <= at && at <= got.hi, "{got:?} misses {at}");
+        }
     }
 }
 

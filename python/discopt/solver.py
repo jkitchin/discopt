@@ -23,7 +23,7 @@ import sys
 import threading
 import time
 import weakref
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -80,6 +80,7 @@ from discopt.modeling.core import repr_space_cutoff as _repr_space_cutoff
 from discopt.solver_tuning import ROLE1_DEADLINE as _ROLE1_DEADLINE_VAR
 from discopt.solver_tuning import _env_flag
 from discopt.solver_tuning import current as _tuning
+from discopt.solver_tuning import deterministic_active as _deterministic_active
 from discopt.solver_tuning import enter_scope as _enter_tuning_scope
 from discopt.solver_tuning import reset_current as _reset_tuning
 from discopt.solver_tuning import root_pump_share as _root_pump_share
@@ -22812,6 +22813,8 @@ def solve_model(
         SCIP's bound tagged
         ``bound_source="external_solver"`` (#1784 review: SCIP's presolve was
         measured certifying a bound past the true optimum of ``ex1252a``).
+        Use ``"rust"`` (#2610) to hand the whole model to the Python-free Rust
+        solver; see :func:`_solve_rust`.
         Use ``"mip-nlp"`` to dispatch to the MIP-NLP decomposition family
         (OA/ECP/FP/GOA/LP-NLP-BB now; ROA is a reserved method selector).
         Use ``"gp"`` to dispatch to the geometric-programming fast path:
@@ -23455,7 +23458,8 @@ def solve_model(
     _solver = solver if solver is not None else kwargs.pop("solver", None)
     # Recognised global-solver selectors: ``None`` (default branch-and-bound,
     # with the automatic GP fast path below), ``"amp"``, ``"gurobi"``,
-    # ``"scip"`` (whole model to SCIP via PySCIPOpt, #1784), ``"mip-nlp"``,
+    # ``"scip"`` (whole model to SCIP via PySCIPOpt, #1784), ``"rust"`` (whole model to
+    # the Python-free crate discopt-solver, #2610), ``"mip-nlp"``,
     # ``"gp"`` (force the GP log-space path), ``"gp-minlp"`` (force the
     # GP-structured MINLP y-space branch-and-bound), ``"sgo"`` (force the
     # signomial global engine), ``"bb"`` (force classic
@@ -23467,6 +23471,7 @@ def solve_model(
         "amp",
         "gurobi",
         "scip",
+        "rust",
         "mip-nlp",
         "gp",
         "gp-minlp",
@@ -23477,7 +23482,7 @@ def solve_model(
     ):
         raise ValueError(
             f"Unknown solver={_solver!r}. Choose one of None, 'amp', 'gurobi', 'scip', "
-            "'mip-nlp', 'gp', 'gp-minlp', 'sgo', 'bb', 'direct', 'surrogate', 'pounce'."
+            "'rust', 'mip-nlp', 'gp', 'gp-minlp', 'sgo', 'bb', 'direct', 'surrogate', 'pounce'."
         )
 
     # #1535: resolve the LP/MILP engine once. An explicit ``milp_backend`` names an
@@ -23744,6 +23749,60 @@ def solve_model(
             initial_point=initial_point,
             gdp_method=gdp_method,
             options=scip_options,
+        )
+
+    # --- #2610: the Python-free solver, crates/discopt-solver ---
+    # Same place as SCIP and for the same reason: it does its own reformulation.
+    if _solver == "rust":
+        if node_callback is not None or cut_callback is not None:
+            raise ValueError(
+                "solver='rust' runs its whole search in Rust; node_callback/cut_callback "
+                "need the default solver."
+            )
+        if decomposition is not None:
+            raise ValueError(
+                f"decomposition={decomposition!r} and solver='rust' name different "
+                "algorithms; pass one or the other."
+            )
+        _ignored_rust = [
+            name
+            for name, differs in (
+                ("deterministic", deterministic),
+                ("strategy", strategy != "best_first"),
+                ("cutting_planes", cutting_planes is not False),
+                ("cuts", cuts != "auto"),
+                ("mccormick_bounds", mccormick_bounds != "auto"),
+                ("nlp_bb", nlp_bb is not None),
+                ("nlp_solver", nlp_solver != "pounce"),
+                ("ipopt_options", bool(ipopt_options)),
+                ("pounce_options", bool(pounce_options)),
+                ("presolve", presolve is not True),
+                ("milp_backend", milp_backend is not None),
+                ("branching_rule", branching_rule is not None),
+                ("highs_options", bool(highs_options)),
+            )
+            if differs
+        ]
+        if _ignored_rust:
+            import warnings
+
+            warnings.warn(
+                "solver='rust' ignores "
+                + ", ".join(_ignored_rust)
+                + ": they steer the default solver's search, which this route bypasses.",
+                UserWarning,
+                stacklevel=2,
+            )
+        return _solve_rust(
+            model,
+            t_start=_solve_t0,
+            time_limit=_remaining_budget(),
+            gap_tolerance=gap_tolerance,
+            abs_gap_tolerance=abs_gap_tolerance,
+            max_nodes=max_nodes,
+            threads=threads,
+            initial_point=initial_point,
+            gdp_method=gdp_method,
         )
 
     # --- #1933: squared-form second-order cones to their norm form ---
@@ -45975,6 +46034,639 @@ def _solve_scip(
         bound=bound,
         gap_certified=False,
         bound_source=source,
+        **common,
+    )
+
+
+def _solve_rust(
+    model: Model,
+    *,
+    t_start: float,
+    time_limit: float,
+    gap_tolerance: float,
+    abs_gap_tolerance: Optional[float],
+    max_nodes: Optional[int],
+    threads: int,
+    initial_point: Optional[np.ndarray],
+    gdp_method: str,
+) -> SolveResult:
+    """Solve the whole model with the Python-free Rust solver (#2610).
+
+    ``crates/discopt-solver`` is the crate behind the ``nl_spatial`` command. The
+    extension has it only when built with ``maturin develop --release --features
+    solver``. It does its own presolve, relaxation, search and local solves, so none of
+    the passes of this module run apart from the lowering of disjunctions. Its bounds are
+    outward rounded and its points are checked on the lowered model; :func:`_rust_result`
+    judges the point again on the declared one. A model with a node the crate does not
+    cover raises ``ValueError``.
+
+    Not the default: ``docs/dev/rust-crate-gap-analysis.md`` lists the classes where the
+    default solver still proves more.
+    """
+    from discopt import _rust
+    from discopt.export._common import refuse_non_algebraic_relations
+    from discopt.transformations import get as _get_transformation
+
+    solve_model = getattr(_rust, "solve_model_py", None)
+    if solve_model is None:
+        raise ImportError(
+            "solver='rust' needs the extension built with it: "
+            "maturin develop --release --features solver (Rust 1.89 or newer)."
+        )
+    if gdp_method not in ("big-m", "hull", "mbigm", "auto"):
+        raise ValueError(
+            f"gdp_method={gdp_method!r} is not available with solver='rust'; pass 'big-m', "
+            "'hull', 'mbigm' or 'auto'."
+        )
+    work = _get_transformation("gdp").apply(model, method=gdp_method)
+    refuse_non_algebraic_relations(work, "The Rust solver")
+    n_decl = sum(int(v.size) for v in model._variables)
+    n_work = sum(int(v.size) for v in work._variables)
+    if [id(v) for v in work._variables[: len(model._variables)]] != [
+        id(v) for v in model._variables
+    ]:
+        raise RuntimeError("GDP lowering reordered the declared variables; cannot map back.")
+    start = None
+    if initial_point is not None:
+        start = np.full(n_work, np.nan)
+        start[:n_decl] = np.asarray(initial_point, dtype=np.float64).ravel()[:n_decl]
+
+    raw = solve_model(
+        _rust.model_to_repr(work, getattr(work, "_builder", None)),
+        time_limit_s=max(0.0, float(time_limit)),
+        rel_gap=float(gap_tolerance),
+        abs_gap=1e-6 if abs_gap_tolerance is None else float(abs_gap_tolerance),
+        max_nodes=max_nodes,
+        threads=int(threads),
+        start=start,
+    )
+    return _rust_result(model, raw, wall_time=time.perf_counter() - t_start, start=start)
+
+
+class _CrateClass(NamedTuple):
+    """A class of models that a default solve can send to the Rust crate (#2610)."""
+
+    #: Settings of the routes it stands in for, by the start of their names. One that is
+    #: set names those routes.
+    yields_to: tuple[str, ...]
+    #: The function of the extension.
+    entry: str
+    #: ``algorithm_route`` of its results.
+    route: str
+
+
+#: In the order they are asked.
+_CRATE_CLASSES = {
+    # MILPs. A pure LP keeps its route: the crate solves it as a MILP, to the gap and not
+    # to a vertex, and its duals would cost a second LP solve.
+    "linear": _CrateClass(
+        yields_to=("DISCOPT_LP_", "DISCOPT_MILP_", "DISCOPT_HIGHS_"),
+        entry="solve_model_py",
+        route="rust-linear: discopt-solver MILP engine",
+    ),
+    # Integer models that the crate proves convex.
+    "convex": _CrateClass(
+        yields_to=(
+            "DISCOPT_CONVEX_KERNEL",
+            "DISCOPT_CONVEX_MINLP_ROUTE",
+            "DISCOPT_CONVEX_ROUTE_",
+            "DISCOPT_CVX_",
+            "DISCOPT_LP_NLP_BB_",
+            "DISCOPT_OA_",
+        ),
+        entry="solve_if_convex_py",
+        route="rust-convex: discopt-solver LP/NLP branch and bound",
+    ),
+    # Nonlinear models that are not proved convex, integer or continuous.
+    "spatial": _CrateClass(
+        yields_to=(
+            "DISCOPT_NATIVE_",
+            "DISCOPT_KERNEL_",
+            "DISCOPT_LP_SPATIAL_",
+            "DISCOPT_NLPBB_",
+            "DISCOPT_BINARY_QUADRATIC_MILP",
+            "DISCOPT_BOOLEAN_ELIMINATION",
+            "DISCOPT_HEUR_",
+            "DISCOPT_QUBO_PRIMAL",
+            "DISCOPT_RLT",
+            "DISCOPT_SGO",
+        ),
+        entry="solve_model_py",
+        route="rust-spatial: discopt-solver",
+    ),
+}
+
+
+def _crate_classes_on() -> list[str]:
+    """The classes of :data:`_CRATE_CLASSES` whose flag is on: ``linear`` and ``spatial``.
+
+    ``=0`` and an extension without the crate run the routes a class stands in for, which
+    stay. ``convex`` is an opt-in: the crate proved 13 of 23 such models where the route it
+    replaces proved 16, and would go on with a better bound on models of balls and layouts
+    with a big-M. The benchmarks: sections 263 and 265 of ``docs/dev/performance-plan.md``.
+    """
+    on = {
+        "linear": _env_flag("DISCOPT_LINEAR_CRATE", default=True),
+        "convex": _env_flag("DISCOPT_CONVEX_CRATE", default=False),
+        "spatial": _env_flag("DISCOPT_SPATIAL_CRATE", default=True),
+    }
+    return [which for which in _CRATE_CLASSES if on[which]]
+
+
+#: Options the crate honours (``solve_model``'s names). Every other option of
+#: ``solve_model`` keeps a call on the default routes when it is set, so an option added
+#: later does too until the crate honours it.
+_CRATE_HONOURS = frozenset(
+    {
+        "time_limit",
+        "gap_tolerance",
+        "abs_gap_tolerance",
+        "max_nodes",
+        # The routes replaced read a warm start's point and not its duals. The Lagrangian
+        # certificate reads them and is given them.
+        "initial_point",
+        "warm_start",
+    }
+)
+
+
+def _crate_declines(which: str, options: Mapping[str, Any]) -> Optional[str]:
+    """Why a call with ``options`` keeps the default routes for ``which``, or ``None``.
+
+    ``options`` holds what ``Model.solve`` received, by name. One that is not a parameter
+    of ``solve_model`` belongs to another backend or to ``Model.solve`` itself; it counts
+    as set unless it is ``None`` or ``False``.
+    """
+    params = inspect.signature(solve_model).parameters
+    for name, value in options.items():
+        if name in _CRATE_HONOURS or value is None:
+            continue
+        default = params[name].default if name in params else False
+        if isinstance(value, dict) and not value:
+            continue  # an empty dict asks for nothing (#2732)
+        if value is default or (isinstance(value, (bool, int, float, str)) and value == default):
+            continue
+        return f"option {name}"
+    if _deterministic_active():
+        return "deterministic"
+    if _solver_tuning_is_set():
+        return "a tuning in scope"
+    for key, value in os.environ.items():
+        if key.startswith(_CRATE_CLASSES[which].yields_to) and value.strip():
+            return key
+    return None
+
+
+def _solver_tuning_is_set() -> bool:
+    """Whether the caller published a ``SolverTuning`` around this solve."""
+    from discopt import solver_tuning
+
+    return solver_tuning._current.get() is not None
+
+
+#: Time for a proof of convexity: a share of the limit, and at most this many seconds.
+_CRATE_PROOF_SHARE = 0.05
+_CRATE_PROOF_MAX_S = 2.0
+#: The same for the look at a model before the ``spatial`` class is asked. A convex model that
+#: it does not recognise loses its route (squfl030-100persp needs 2.5 s and lost its proof at
+#: 30 s with the shares above).
+_CONVEX_LOOK_SHARE = 0.15
+_CONVEX_LOOK_MAX_S = 5.0
+#: A coordinate past this stands on a side the user did not write (the EFFECTIVE_INF of
+#: ``Model._withhold_default_box_certificate``).
+_CRATE_OPEN_SIDE = 1e19
+
+
+def _crate_class_of(model: Model, takes: Collection[str], time_limit: float) -> tuple[str, ...]:
+    """The classes of ``takes`` to ask for ``model``, in order.
+
+    None for a model with rows that need a lowering, and none for a class that a cheap look
+    at the model rules out: ``convex`` is for integer models, and ``spatial`` leaves a
+    geometric program, which is convex in the logarithms, to the route that solves it so,
+    and products of 0/1 variables to the exact MILP of
+    :mod:`discopt._relax.binary_multilinear_reform` (section 263 of the performance plan:
+    3 of 9 proved against 2), and a function the caller named with ``register_function`` to
+    the relaxation that uses its envelope: the crate sees only its terms.
+    """
+    from discopt._relax.binary_multilinear_reform import has_binary_multilinear_work
+    from discopt._relax.presolve_deadline import WalkDeadlineReached
+    from discopt._relax.problem_classifier import ProblemClass, classify_problem
+    from discopt.gp import classify_gp, implied_positive_gp
+    from discopt.validation.feasibility import has_declared_logic
+
+    if model._objective is None or has_declared_logic(model) or model._complementarities:
+        return ()
+    linear = classify_problem(model)
+    if linear in (ProblemClass.LP, ProblemClass.MILP):
+        return ("linear",) if linear == ProblemClass.MILP and "linear" in takes else ()
+    continuous = _is_pure_continuous(model)
+    asked = []
+    if "convex" in takes and not continuous:
+        asked.append("convex")
+    try:
+        end = time.perf_counter() + time_limit
+        products = "spatial" in takes and has_binary_multilinear_work(model, end)
+    except WalkDeadlineReached:
+        return tuple(asked)  # a model that takes so long to look at is not for this
+    if (
+        "spatial" in takes
+        and not products
+        and not _names_a_registered_function(model)
+        and not (
+            continuous
+            and (classify_gp(model) is not None or implied_positive_gp(model) is not None)
+        )
+    ):
+        asked.append("spatial")
+    return tuple(asked)
+
+
+def _names_a_registered_function(model: Model) -> bool:
+    """Whether ``model`` holds a term of :func:`discopt.operators.register_function`."""
+    from discopt.operators import atom_of, registered_names
+    from discopt.serialize import _children
+
+    if not registered_names() or model._objective is None:
+        return False
+    stack: list[Any] = [model._objective.expression]
+    stack += [c.body for c in model._constraints if hasattr(c, "body")]
+    seen: set[int] = set()
+    while stack:
+        node = stack.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        if atom_of(node) is not None:
+            return True
+        stack.extend(_children(node))
+    return False
+
+
+def _proved_convex_here(
+    model: Model, time_limit: float, gap_tolerance: float = 1e-4, abs_gap_tolerance: float = 1e-6
+) -> bool:
+    """Whether the default routes hold ``model`` for convex: the convex kernel by its form,
+    which the classifier misses on perspectives of balls, or the classifier in time, with
+    the allowance for the rounding of an expanded square that they give it (#1682)."""
+    from discopt._relax.convexity.certificate import (
+        convexity_charge_scope,
+        set_charge_scope_abs_gap_tol,
+    )
+    from discopt.solvers._convex_kernel import build_convex_spec, convex_kernel_enabled
+
+    try:
+        if convex_kernel_enabled() and build_convex_spec(model) is not None:
+            return True
+        with convexity_charge_scope():
+            set_charge_scope_abs_gap_tol(abs_gap_tolerance, gap_tolerance)
+            return model.convexity(time_limit=time_limit).is_convex is True
+    except Exception as exc:  # as in ``_classify_model_convexity`` (#1520)
+        _warn_fallback_once("Convexity detection failed", exc, "treating convexity as unknown")
+        return False
+
+
+def _crate_left_open(result: SolveResult) -> bool:
+    """Whether the other routes go on from ``result``, a crate's answer without a proof or
+    a budget that ended it. After a spatial search only if it has no point or no bound: with
+    both it would be a second search of the same kind for the same proof."""
+    if (result.solver_stats or {}).get("rust/class") == "spatial":
+        halfway = result.bound is None and result.x is not None
+        return result.status == "unknown" or (halfway and result.status != "time_limit")
+    return result.status in ("feasible", "unknown")
+
+
+@_stamp_layer_timing
+def _solve_by_crate(
+    model: Model,
+    takes: Collection[str],
+    *,
+    time_limit: float,
+    gap_tolerance: float,
+    abs_gap_tolerance: Optional[float],
+    max_nodes: Optional[int],
+    initial_point: Optional[np.ndarray],
+    warm_start: Optional[dict] = None,
+) -> Optional[SolveResult]:
+    """Solve ``model`` with the Rust crate if it belongs to a class of ``takes``.
+
+    ``None`` leaves the model to the other routes: it is in no such class, the extension
+    has no crate, or the crate refuses it or fails. The answer is judged by
+    :func:`_rust_result`; for the caller see :func:`_crate_left_open`.
+    """
+    from discopt import _rust
+
+    takes = [which for which in takes if hasattr(_rust, _CRATE_CLASSES[which].entry)]
+    if not takes:
+        return None
+    t0 = time.perf_counter()
+    abs_gap_tol = _resolve_abs_gap_tolerance(abs_gap_tolerance)
+    _GAP_TOLERANCES.append((float(gap_tolerance), abs_gap_tol))
+    start = None
+    if initial_point is not None:
+        start = np.asarray(initial_point, dtype=np.float64).ravel()
+
+    def left() -> float:
+        return max(0.0, float(time_limit) - (time.perf_counter() - t0))
+
+    for which in _crate_class_of(model, takes, left()):
+        if which == "spatial":
+            prove = min(_CONVEX_LOOK_SHARE * left(), _CONVEX_LOOK_MAX_S)
+            if _proved_convex_here(model, prove, float(gap_tolerance), abs_gap_tol):
+                return None  # a convex model has routes of its own, with multipliers
+            certified = _lagrangian_first(
+                model, t0, time_limit, gap_tolerance, abs_gap_tolerance, start, warm_start
+            )
+            if certified is not None:
+                return certified
+        find = None
+        if which == "spatial" and start is None and warm_start is None:
+            # Once: the crate may search in turns.
+            find = functools.cache(functools.partial(_early_point, model, float(time_limit), left))
+        result = _ask_crate(
+            model, which, left, float(gap_tolerance), abs_gap_tol, max_nodes, start, find
+        )
+        if result is None:
+            continue
+        if result.x and which != "spatial":  # the kernel gives no multipliers either
+            x_flat = np.concatenate([np.ravel(result.x[v.name]) for v in model._variables])
+            if which == "linear" and np.any(np.abs(x_flat) >= _CRATE_OPEN_SIDE):
+                logger.debug("linear crate: the point stands on a side nobody wrote")
+                return None  # the default route proves such a model unbounded
+            _crate_multipliers(model, which, result, x_flat, left())
+        # What a default solve says about the declared model (#1059), whichever route ran.
+        raw_lb, raw_ub = flat_variable_bounds(model)
+        if _format_bad_bound_entries(model, raw_lb, raw_ub):
+            _check_finite_bounds(model, _declared_box_check(model))
+        _check_model_scaling(model)
+        result.wall_time = time.perf_counter() - t0
+        return result
+    return None
+
+
+def _lagrangian_first(
+    model: Model,
+    t0: float,
+    time_limit: float,
+    gap_tolerance: float,
+    abs_gap_tolerance: Optional[float],
+    start: Optional[np.ndarray],
+    warm_start: Optional[dict],
+) -> Optional[SolveResult]:
+    """The Lagrangian certificate where ``solve_model`` has it, before the spatial search."""
+    from discopt._lagrangian_certificate import lagrangian_convex_enabled, solve_by_lagrangian
+
+    if not lagrangian_convex_enabled() or not _is_pure_continuous(model):
+        return None
+    result = solve_by_lagrangian(
+        model,
+        time_limit,
+        None,
+        t0,
+        "pounce",
+        initial_point=start,
+        warm_start=warm_start,
+        gap_tolerance=gap_tolerance,
+        abs_gap_tolerance=abs_gap_tolerance,
+    )
+    if result is not None:
+        result.algorithm_route = (
+            "lagrangian-convex: single pounce NLP solve (nonconvex model, "
+            "Lagrangian proved convex at its multipliers)"
+        )
+    return result
+
+
+def _early_point(
+    model: Model, time_limit: float, left: Callable[[], float]
+) -> Optional[list[float]]:
+    """The verified point of :mod:`discopt._early_primal`, or ``None``.
+
+    The crate asks for it where its own search has found none (``waterno2_12``); most
+    models do not need it.
+    """
+    from discopt import _early_primal
+    from discopt._relax.convexity.rules import _run_with_deep_recursion
+    from discopt._relax.factorable_reform import _max_expr_node_count
+    from discopt.modeling.core import objective_sense_sign
+
+    budget = min(_early_primal.budget_seconds(time_limit), 0.5 * left())
+    if budget <= 0.0:
+        return None
+    depth = _max_expr_node_count(model)
+    call = functools.partial(
+        _early_primal.run,
+        model,
+        deadline=time.perf_counter() + budget,
+        maximize=objective_sense_sign(model) < 0,
+    )
+    # Always on a thread with a deep stack: the crate calls from one of its own.
+    seed = _run_with_deep_recursion(call, depth_need=min(4000 + 8 * depth, 1_000_000))
+    return None if seed is None else np.asarray(seed.x, dtype=np.float64).tolist()
+
+
+def _ask_crate(
+    model: Model,
+    which: str,
+    left: Callable[[], float],
+    rel_gap: float,
+    abs_gap: float,
+    max_nodes: Optional[int],
+    start: Optional[np.ndarray],
+    find: Optional[Callable[[], Optional[list[float]]]] = None,
+) -> Optional[SolveResult]:
+    """The crate's judged answer for ``model`` as one of the class ``which``, or ``None``."""
+    from discopt import _rust
+    from discopt._repr_cache import readonly_model_repr
+
+    kind = _CRATE_CLASSES[which]
+    t0 = time.perf_counter()
+    try:
+        repr_ = readonly_model_repr(model)  # the crate only reads it
+    except (NotImplementedError, RecursionError, TypeError, ValueError) as exc:
+        logger.debug("%s crate: the model has no Rust form (%s)", which, exc)
+        return None
+    options: dict[str, Any] = dict(
+        time_limit_s=left(),
+        rel_gap=rel_gap,
+        abs_gap=abs_gap,
+        max_nodes=None if max_nodes is None else max(0, max_nodes),
+        start=start,
+        log=_timing.as_interpreted(logger.info) if logger.isEnabledFor(logging.INFO) else None,
+    )
+    if find is not None:
+        options["finder"] = _timing.as_interpreted(find)
+    if which == "convex":
+        options["prove_time_s"] = min(
+            _CRATE_PROOF_SHARE * options["time_limit_s"], _CRATE_PROOF_MAX_S
+        )
+    try:
+        with _timing.charge("rust"):
+            raw = getattr(_rust, kind.entry)(repr_, **options)
+    except ValueError as exc:  # how the crate refuses a model
+        logger.debug("%s crate: the model is not one of its own (%s)", which, exc)
+        return None
+    except RuntimeError as exc:
+        _warn_fallback_once(f"the Rust crate ({which})", exc, "solving by the other routes")
+        return None
+    if raw is None:
+        return None  # not proven convex
+    try:
+        result = _rust_result(model, raw, wall_time=time.perf_counter() - t0, start=start)
+    except RuntimeError as exc:
+        # A panic, or a bound past a verified point: a defect of the crate.
+        _warn_fallback_once(f"the Rust crate ({which})", exc, "solving by the other routes")
+        return None
+    result.algorithm_route = kind.route
+    result.solver_stats = {**(result.solver_stats or {}), "rust/class": which}
+    # The other routes' words for the same endings and bounds.
+    if result.termination == "optimal":
+        result.termination = "gap"
+    elif result.termination == "infeasible":
+        early = raw.get("infeasible_how") == "presolve" or not raw["nodes"]
+        result.termination = "presolve" if early else "exhausted"
+    if result.bound is not None:
+        result.bound_source = "bnb_tree"
+        root = raw["root_bound"]
+        if root is not None:
+            result.root_bound = root
+            if result.objective is not None:
+                result.root_gap = abs(result.objective - root) / max(1.0, abs(result.objective))
+    how = raw.get("infeasible_how")
+    if result.status == "infeasible" and how is not None:
+        result.solver_stats["milp/infeasible_provenance_" + how] = 1.0
+        result.algorithm_route += _infeasible_provenance_note(result.solver_stats, "milp")
+    return result
+
+
+def _crate_multipliers(
+    model: Model, which: str, result: SolveResult, x_flat: np.ndarray, time_left: float
+) -> None:
+    """Put into ``result`` the multipliers the routes replaced give, taken with the integers
+    fixed at its point ``x_flat``."""
+    try:
+        if which == "convex":
+            budget = max(0.1, min(5.0, 0.05 * time_left))
+            duals = _recover_nlp_duals_at_incumbent(model, x_flat, time_budget=budget)
+        else:
+            duals = _linear_duals_at(model, x_flat, time_left)
+    except Exception as exc:  # reporting only: the answer stands without them
+        _warn_fallback_once("the multipliers of the Rust crate's point", exc, "none are given")
+        return
+    result.constraint_duals, result.bound_duals_lower, result.bound_duals_upper = duals
+
+
+def _linear_duals_at(model: Model, x_flat: np.ndarray, time_left: float) -> tuple[Any, Any, Any]:
+    """The duals of the LP that is left of a MILP with its integers fixed at ``x_flat``, from
+    the engine and in the layout of the default MILP route."""
+    from discopt._relax.problem_classifier import extract_lp_data, sparse_constraint_matrices
+
+    with sparse_constraint_matrices():
+        lp_data = extract_lp_data(model)
+    n_orig = x_flat.shape[0]
+    n_cols = np.asarray(lp_data.c).ravel().shape[0]
+    rows = lp_data.A_eq if lp_data.A_eq.shape[0] else np.zeros((0, n_cols))
+    A_ub, b_ub, A_eq, b_eq = _decompose_eq_slack_form(  # noqa: N806
+        rows,
+        np.asarray(lp_data.b_eq),
+        n_orig,
+        n_cols - n_orig,
+        np.asarray(lp_data.x_u, dtype=np.float64),
+        row_sense=_declared_row_senses(lp_data, lp_data.A_eq),
+    )
+    return _mip_recover_relaxation_duals(
+        model,
+        lp_data=lp_data,
+        x_flat=x_flat,
+        n_orig=n_orig,
+        A_ub=A_ub,
+        b_ub=b_ub,
+        A_eq=A_eq,
+        b_eq=b_eq,
+        time_limit=time_left,
+        backend="simplex",
+    )
+
+
+def _rust_result(
+    model: Model,
+    raw: Mapping[str, Any],
+    *,
+    wall_time: float,
+    start: Optional[np.ndarray] = None,
+) -> SolveResult:
+    """The Rust solver's answer (``solve_model_py``'s dict) for the declared ``model``.
+
+    Its word for the ending is in ``termination``. A status is claimed here only when what
+    it needs is there: ``optimal`` and ``unbounded`` a point that passes ``verify_point`` on
+    the declared model. A point that fails is not returned, and neither is a bound beside
+    it, because the crate checks its points too: a disagreement is a bug on one side.
+    ``infeasible`` is refused when the caller's ``start`` passes.
+    """
+    from discopt.modeling.core import ObjectiveSense
+    from discopt.validation.feasibility import verify_point
+
+    status, bound = raw["status"], raw["bound"]
+    stats: dict[str, Any] = {
+        "rust/status": status,
+        "rust/method": raw["method"],
+        "rust/local_calls": raw["local_calls"],
+        "rust/rejected_points": raw["rejected_points"],
+    }
+    common: dict[str, Any] = dict(
+        wall_time=wall_time,
+        node_count=int(raw["nodes"]),
+        algorithm_route=f"rust: discopt-solver, {raw['method']}",
+        termination=status,
+        solver_stats=stats,
+    )
+    n_decl = sum(int(v.size) for v in model._variables)
+    if status == "infeasible":
+        given = None if start is None else np.asarray(start, dtype=np.float64).ravel()[:n_decl]
+        if given is not None and np.all(np.isfinite(given)) and verify_point(model, given).ok:
+            raise RuntimeError(
+                "solver='rust': the model was called infeasible, and the start passes "
+                "verify_point on it. Refusing to report that (please file an issue with the "
+                "model)."
+            )
+        return SolveResult(status="infeasible", gap_certified=True, **common)
+    limit = status if status in ("time_limit", "node_limit") else None
+    if raw["x"] is None:
+        return SolveResult(status=limit or "unknown", bound=bound, gap_certified=False, **common)
+    x = np.asarray(raw["x"][:n_decl], dtype=np.float64)
+    verdict = verify_point(model, x, with_objective=True)
+    if not verdict.ok:
+        stats["certificate/incumbent_unverified"] = 1.0
+        stats["rust/verify_reason"] = verdict.reason
+        logger.error(
+            "solver='rust': the point fails verify_point on the declared model (%s); "
+            "reporting no point and no bound.",
+            verdict.reason,
+        )
+        return SolveResult(status=limit or "unknown", gap_certified=False, **common)
+    if status == "unbounded":
+        # The point is feasible and an exactly verified ray leads from it.
+        return SolveResult(status="unbounded", gap_certified=False, **common)
+    objective = float(verdict.objective)  # type: ignore[arg-type]
+    if bound is not None:
+        assert model._objective is not None
+        maximize = model._objective.sense == ObjectiveSense.MAXIMIZE
+        excess = objective - bound if maximize else bound - objective
+        if excess > 1e-5 * (1.0 + abs(objective)):
+            raise RuntimeError(
+                f"solver='rust': the bound {bound!r} lies past the objective {objective!r} "
+                "of a point that is feasible for the declared model. Refusing to report it "
+                "(please file an issue with the model)."
+            )
+        if excess > 0.0:
+            bound = objective  # the two evaluations round differently: weaken the bound
+    proved = status == "optimal"
+    return SolveResult(
+        status="optimal" if proved else limit or "feasible",
+        objective=objective,
+        bound=bound,
+        gap=_relative_gap_from_objective_bound(objective, bound),
+        x=_unpack_solution(model, x),
+        gap_certified=proved,
         **common,
     )
 

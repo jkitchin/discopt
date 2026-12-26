@@ -270,7 +270,7 @@ source install (matches `CONTRIBUTING.md`):
 
 ```bash
 pip install -e ".[dev,pounce,ipopt,highs]"        # discopt itself
-maturin develop --release                        # build the Rust bindings (repo root!)
+maturin develop --release                        # build the Rust bindings (repo root!); Rust 1.89+
 cd discopt_benchmarks && pip install -e ".[dev]" && cd ..  # benchmark harness (separate pkg)
 ```
 
@@ -463,6 +463,7 @@ mypy python/discopt/
 - **`python/discopt/transformations.py`** — named registry over the existing reformulation functions (`gdp.*`, `integer.*`, `binary.multilinear`, `mpec.*`): `apply_to` (in place), `create_using` (on a `Model.clone()`), and `check` (copy + `diff_models`, no solve) — the unit for verifying a reformulation without a whole-solve flag A/B. Every solver call site of those functions (AMP's GDP lowering included) dispatches through `Transformation.apply`, which is the bare function call; the solver still decides when each pass runs and whether to adopt it. Register a new reformulation here so it can be checked in isolation.
 - **`crates/discopt-core/`** — Rust: Expression IR, B&B tree, .nl parser, FBBT/presolve.
 - **`crates/discopt-python/`** — Rust: PyO3 bindings with zero-copy numpy.
+- **`crates/discopt-solver/`** — Rust: the Python-free global solver (#2610): the model API (`Model`) and the `nl_spatial` CLI over discopt-core plus the POUNCE crates. `solve` sends a linear model to the MILP engine, a proven convex one to `bnb/convex_solve.rs`, any other to `bnb/spatial_solve.rs`. It is not a default workspace member (POUNCE takes long to build): name it (`cargo test -p discopt-solver`). Every maturin build links it into `discopt._rust` through the `solver` feature (`[tool.maturin] features` in `pyproject.toml`; `maturin develop --release --features pyo3/extension-module` leaves it out), for `Model.solve(solver="rust")`. A test that needs it uses `@pytest.mark.requires_rust_solver`, and in CI an extension without it is an error. A change to the linked crates needs `python scripts/update_crate_notices.py`.
 - **`discopt_benchmarks/`** — Benchmark orchestration, phase gate criteria, performance testing.
   - **`benchmarks/`** — `runner.py` loads instances, `metrics.py` computes metrics.
   - **`tests/`** — Pytest suite with markers: `smoke`, `correctness`, `regression`, etc.

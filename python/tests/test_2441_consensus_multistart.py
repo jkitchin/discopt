@@ -419,6 +419,7 @@ def test_default_on():
     assert SolverTuning().heuristic_runs("consensus_multistart")
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_runs_by_default_inside_the_solve():
     r = _corpus("st_e11").solve(time_limit=30)
     h = (r.solver_stats or {}).get("heuristics", {}).get("consensus_multistart")

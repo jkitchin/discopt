@@ -143,6 +143,7 @@ def test_the_flags_default_on(monkeypatch):
         assert fn() is False
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_a_closed_seed_gap_skips_the_cutoff_obbt_and_still_certifies(monkeypatch):
     # pq_pooling's seed meets the gap against the probe's root bound (measured: the
     # root certifies at 1 node with the pass skipped and with it run, 0.5 s each).

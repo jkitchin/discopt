@@ -25,6 +25,7 @@ import math
 import os
 
 import discopt.solver as solver_mod
+import pytest
 from discopt.modeling.core import from_nl
 
 DATA = os.path.join(os.path.dirname(__file__), "data", "minlplib_nl")
@@ -58,6 +59,7 @@ def _kernel_results(monkeypatch, name, **solve_kwargs):
     return result, seen
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_kernel_reports_root_bound_and_counters(monkeypatch):
     result, seen = _kernel_results(monkeypatch, "nvs13", time_limit=60.0)
 
@@ -113,6 +115,7 @@ def test_kernel_reports_root_bound_and_counters(monkeypatch):
     )
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_root_bound_matches_a_one_node_search(monkeypatch):
     """The reported root bound is the ROOT's, not a copy of the final bound.
 

@@ -15,6 +15,7 @@ import time
 
 import discopt._rust as _rust
 import discopt.modeling as dm
+import pytest
 
 _TIMING_KEYS = ("time_limit_s", "bound_time_extension_s", "incumbent_time_extension_s")
 
@@ -51,6 +52,7 @@ def _capture_main_calls(monkeypatch, deterministic: bool) -> list[dict]:
     return calls
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_deterministic_is_handed_to_the_kernel(monkeypatch):
     det = _capture_main_calls(monkeypatch, deterministic=True)
     assert all(c.get("deterministic") is True for c in det)

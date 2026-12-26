@@ -287,6 +287,7 @@ def test_row_over_a_saturated_enclosure_is_not_taken_as_fixed(monkeypatch):
     assert sp.build_spatial_kernel_spec(m) is not None
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_spatial_split_of_an_integer_column_makes_progress():
     """A spatial pick on an integer column carried a real split point that
     ``push_children`` read as ``floor + 0.5``: at 0.375 in ``[0, 1]`` one child was
@@ -342,6 +343,7 @@ def _odd_cube_opt():
     return float(best.fun)
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_odd_power_straddling_zero_reaches_the_kernel(monkeypatch):
     """Before #2420 the probe build's 4 rows against the real build's 2 shifted every
     later row index and the producer declined (mathopt5_1). The merged producer
@@ -377,6 +379,7 @@ def test_power_of_a_fixed_column_keeps_its_slots(monkeypatch):
     assert r.bound <= 2.25 + 1e-6
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_a_shadowed_monomial_column_is_claimed(monkeypatch):
     """``x*x*y`` and ``x**2``: before #2420 one lifted ``x**2`` column's envelope
     rows were taken for fixed rows and the producer declined. The merged producer

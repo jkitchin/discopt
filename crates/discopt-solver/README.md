@@ -1,0 +1,61 @@
+# discopt-solver
+
+Solves LP, MILP, NLP and MINLP models to a proven global optimum, convex or not, from
+Rust: no Python, no C or Fortran library, no system BLAS or LAPACK. It builds for Linux,
+macOS, Windows and `wasm32-wasip1`.
+
+```rust
+use discopt_solver::{Model, ObjectiveSense, SolveStatus, VarType};
+
+let mut m = Model::new();
+let x = m.add_var(VarType::Continuous, 0.0, 4.0)?;
+let n = m.add_var(VarType::Integer, 0.0, 3.0)?;
+m.add_constraint(f64::NEG_INFINITY, x * n, 5.0)?;
+m.set_objective(ObjectiveSense::Maximize, x + 2.0 * n)?;
+let s = m.solve()?;
+assert_eq!(s.status, SolveStatus::Optimal);
+assert_eq!(s.value(n)?, 3.0); // with x = 5/3
+# Ok::<(), discopt_solver::ModelError>(())
+```
+
+- Expressions of `+ - * /`, powers (a variable exponent needs a base that is not
+  negative), `min`, `max`, `abs`, `sign`, exponentials, logarithms, roots, the
+  trigonometric and hyperbolic functions and their inverses, `erf`, `sigmoid` and
+  `softplus`, and functions of your own (`Function`, `Operator`).
+  A certificate is then only as good as the range and the estimators you give:
+  run `check_operator` on them in your tests.
+- Indicator constraints and either-or constraints over any expression, nested too, SOS
+  constraints of type 1 and 2, semi-continuous variables, complementarity, second-order cones.
+- Logic over 0/1 variables (`Formula`, `add_logic`), which can be names of cases, and
+  piecewise linear functions (`add_piecewise`).
+- Disjunctions as big-M rows, as a hull or in between (option `disjunctions`), merged
+  (`combine_disjunctions`), or solved over their cases without such rows: by branch and
+  bound (`solve_cases`), with a master problem (`solve_logic_oa`), or by a quick search for a
+  good point (`solve_case_search`, `solve_choice_search`).
+- Bounds, types, coefficients, sides, variables and constraints can change between solves.
+- Start points, limits, gaps, a seed, an interrupt flag, a log callback, and every option
+  of the NLP solver by name.
+- The bound is valid however a solve ends, and each point is checked on the model itself.
+- Multipliers and reduced costs (`multipliers`), constraints written only once a point
+  breaks them (`solve_with`, or `solve_separated` inside the tree), how the solution moves
+  with a side or a bound (`sensitivity`), the best few solutions (`solve_pool`), a local solve that
+  claims nothing (`solve_local`), and a smallest set of constraints that has no solution
+  (`infeasible_subsystem`).
+- Benders, Dantzig-Wolfe and Lagrangian decomposition with valid bounds, outer approximation
+  over several trees for convex models (`solve_outer_approximation`) and as a search for
+  points of any model (`solve_outer_point`), and two searches for functions known by values
+  only (`solve_direct`, `solve_surrogate`).
+  over several trees for convex models (`solve_outer_approximation`), and two searches for
+  functions known by values only (`solve_direct`, `solve_surrogate`).
+- Bounds from one relaxation of the products of variables (`solve_relaxation`): Shor's or a linear
+  one with products of rows. They can settle a nonconvex model without a search, power flow
+  among them. The option `relaxation` tries one before each solve.
+- MPS, CPLEX-LP and `.nl` files as a model to edit (`ModelFile`), and `.nl` files solved
+  as they are (`solve_nl`), with complementarity constraints and SOS sets.
+
+A variable needs no bounds. Give them where you know them: without any, the search has to
+bound the box itself from the best point it finds, and may end without a proof.
+
+The search is that of [discopt](https://github.com/jkitchin/discopt)
+(`discopt-core`); [POUNCE](https://crates.io/crates/pounce-rs) finds the feasible points of
+nonlinear models. EPL-2.0. Needs Rust 1.89.

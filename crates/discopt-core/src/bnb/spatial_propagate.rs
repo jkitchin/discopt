@@ -52,8 +52,8 @@ use crate::bnb::spatial_kernel::{
     FARKAS_ROBUST_TOL,
 };
 use crate::presolve::directed::{
-    add_down, add_up, div_down, div_up, lib_down, lib_up, mul_down, mul_up, powi_down, powi_up,
-    root_down, root_up, sqrt_down, sqrt_up, sub_down, sub_up,
+    add_down, add_up, div_down, div_up, lib_down, lib_up, mul_down, mul_up, next_down, powi_down,
+    powi_up, root_down, root_up, sqrt_down, sqrt_up, sub_down, sub_up,
 };
 
 /// Relative tolerance below which a bound crossing counts as real infeasibility.
@@ -427,6 +427,7 @@ fn uni_direction(atom: Univariate, t_lo: f64, t_hi: f64) -> Option<bool> {
         | Univariate::Log10
         | Univariate::Log2 => Some(true),
         Univariate::ScaledExp(c) if c != 0.0 => Some(c > 0.0),
+        Univariate::Elementary(e) => e.rises(),
         Univariate::Pow(p) if p.is_finite() && p != 0.0 => {
             if p.fract() != 0.0 || t_lo >= 0.0 {
                 // A non-integer power is real on `t >= 0` only.
@@ -453,6 +454,7 @@ fn uni_inverse_estimate(atom: Univariate, y: f64, t_hi: f64) -> f64 {
         Univariate::Exp => y.ln(),
         Univariate::ScaledExp(c) => (y / c).ln(),
         Univariate::Expm1 => y.ln_1p(),
+        Univariate::Elementary(e) => e.inverse(y),
         Univariate::Tanh => y.atanh(),
         Univariate::Log => y.exp(),
         Univariate::Log10 => 10f64.powf(y),
@@ -773,6 +775,12 @@ fn propagate_spec_fixpoint_tol(
             }
             if hi[j] == f64::INFINITY {
                 hi[j] = SENTINEL;
+                // A lower end past the sentinel does not cross an open upper one, nor
+                // meet it: `[1e20, 1e20]` reads as a column fixed at 1e20.
+                lo[j] = lo[j].min(next_down(SENTINEL));
+            }
+            if lo[j] == -SENTINEL {
+                hi[j] = hi[j].max(-next_down(SENTINEL));
             }
         }
     }

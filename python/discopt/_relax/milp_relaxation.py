@@ -2227,16 +2227,29 @@ def _extract_positive_product(
     n_orig: int,
     flat_lb: np.ndarray | Sequence[float],
     flat_ub: np.ndarray | Sequence[float],
-) -> Optional[tuple[float, dict[int, float]]]:
-    """Return ``(coef, {orig_var_idx: exponent})`` if ``expr`` is a product/power of
+) -> Optional[tuple[tuple[float, float], dict[int, float]]]:
+    """Return ``((lo, hi), {orig_var_idx: exponent})``, the range of the coefficient
+    (one value where it is exact, #2610) and the exponents, if ``expr`` is a product/power of
     strictly-positive original variables, else ``None``.
 
     Strict positivity (lb > 0 on the node box) is required for every factor — the
     log lift is undefined otherwise — and is the H-LOG precondition (no epsilon
     shift). Only *original* variables (index < ``n_orig``) are accepted as factors.
     """
+    from discopt._relax._directed import mul_down, mul_up
+    from discopt._relax.outward_rounding import outward_rounding_enabled
+    from discopt._relax.uniform_relax import _pow_bounds
+
     factors: dict[int, float] = {}
-    coef = [1.0]
+    coef = [(1.0, 1.0)]
+
+    def scale(c: float, power: float) -> None:
+        lo, hi = coef[0]
+        if not outward_rounding_enabled():
+            coef[0] = (lo * c**power,) * 2
+            return
+        cl, ch = (c, c) if power == 1.0 else _pow_bounds(c, c, power)
+        coef[0] = (cl, ch) if (lo, hi) == (1.0, 1.0) else (mul_down(lo, cl), mul_up(hi, ch))
 
     def visit(e: Expression, power: float) -> bool:
         if isinstance(e, Constant):
@@ -2245,7 +2258,7 @@ def _extract_positive_product(
                 return False  # array-valued constant: not a scalar monomial factor
             if v <= 0.0:
                 return False  # a non-positive constant factor breaks the log lift
-            coef[0] *= v**power
+            scale(v, power)
             return True
         idx = _get_flat_index(e, model)
         if idx is not None:
@@ -2300,7 +2313,7 @@ def _extract_positive_product(
         lo = float(flat_lb[j])
         if not (lo > 1e-9) or not np.isfinite(lo):
             return False
-        coef[0] *= c**power
+        scale(c, power)
         factors[j] = factors.get(j, 0.0) + power
         return True
 

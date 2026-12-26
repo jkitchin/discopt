@@ -84,6 +84,7 @@ def _kernel_max_nodes(monkeypatch, **solve_kw):
     return seen, r
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_the_kernel_gets_no_node_cap_by_default(monkeypatch):
     monkeypatch.delenv(FLAG, raising=False)
     monkeypatch.delenv("DISCOPT_FRONTIER_MEMORY_MB", raising=False)
@@ -93,6 +94,7 @@ def test_the_kernel_gets_no_node_cap_by_default(monkeypatch):
     assert r.status == "optimal" and r.gap_certified, r.status
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_the_kernel_gets_an_explicit_cap_exactly(monkeypatch):
     monkeypatch.delenv(FLAG, raising=False)
     seen, _ = _kernel_max_nodes(monkeypatch, max_nodes=777)

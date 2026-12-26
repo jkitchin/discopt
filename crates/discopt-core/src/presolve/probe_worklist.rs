@@ -270,11 +270,9 @@ impl<'m> WorklistCtx<'m> {
                 self.clear_queue();
                 return PropEnd::Capped;
             }
-            if let Some(dl) = deadline {
-                if visits % DEADLINE_POLL_STRIDE == 0 && Instant::now() >= dl {
-                    self.clear_queue();
-                    return PropEnd::Deadline;
-                }
+            if visits.is_multiple_of(DEADLINE_POLL_STRIDE) && crate::clock::over(deadline) {
+                self.clear_queue();
+                return PropEnd::Deadline;
             }
             visits += 1;
             self.visits += 1;

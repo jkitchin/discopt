@@ -138,6 +138,7 @@ def _check_huge_box(r):
     assert 1.0 - 1e-6 <= d <= 10.0 + 1e-6
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_ordinary_models_take_rust_without_fallback(clean_env):
     r = _plain_milp().solve(time_limit=30)
     assert r.status == "optimal" and r.objective == pytest.approx(14.5)
@@ -149,6 +150,7 @@ def test_ordinary_models_take_rust_without_fallback(clean_env):
     assert _ENGINE_FALLBACK_NOTE not in r.algorithm_route
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_auto_certifies_what_highs_refuses_on_the_primary_engine(clean_env):
     """The two former fallback classes are answered by the Rust engine directly."""
     r = _huge_box_lp().solve(time_limit=60)
@@ -226,6 +228,7 @@ def test_an_undecided_rust_milp_falls_back_to_highs(clean_env, engine, status, r
     assert (_ENGINE_FALLBACK_NOTE in got[0]) == (engine == "auto"), got[0]
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_milp_auto_falls_back_to_highs_when_rust_errors(clean_env):
     import discopt.solver as S
 
@@ -250,6 +253,7 @@ def test_a_pinned_rust_error_is_reported_not_retried(clean_env, pin):
     assert _plain_lp().solve(time_limit=30).status == "error"
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_no_fallback_without_highspy(clean_env):
     import discopt.solver as S
 

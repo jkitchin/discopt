@@ -1756,7 +1756,7 @@ fn highs_age_rows(
     let mut due = None;
     if delete_rows {
         *epochs += 1;
-        if *epochs % (CUT_LP_AGE_LIMIT >> 1).max(2) == 0 {
+        if (*epochs).is_multiple_of((CUT_LP_AGE_LIMIT >> 1).max(2)) {
             due = Some(CUT_LP_AGE_LIMIT.min(*epochs));
         }
     }
@@ -1986,6 +1986,8 @@ pub(super) struct HighsEnv<'a, 'b> {
     pub stop: Option<Stop>,
     gap_stop: bool,
     stall_redive_done: bool,
+    /// This is one worker of a parallel tree.
+    shares_tree: bool,
     /// Open subtrees on the search's node stack at the last limit check.
     open_on_stack: usize,
     /// Node separation's cuts (globally valid Gomory cuts found at nodes), offered to
@@ -2457,12 +2459,7 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
         }
         let first = self.root_obj;
         loop {
-            if self.last_lp_obj >= self.optlim()
-                || self
-                    .lim
-                    .deadline
-                    .is_some_and(|d| std::time::Instant::now() >= d)
-            {
+            if self.last_lp_obj >= self.optlim() || crate::clock::over(self.lim.deadline) {
                 break;
             }
             let last = self.last_lp_obj;
@@ -2759,7 +2756,9 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
         let v = match self.hook_last {
             Some((k, v)) if k == id => v,
             _ => {
-                let due = self.hook_nodes % self.ctx.opts.bound_hook_every.max(1) == 0;
+                let due = self
+                    .hook_nodes
+                    .is_multiple_of(self.ctx.opts.bound_hook_every.max(1));
                 self.hook_nodes += 1;
                 let v = if due {
                     self.bound_hook_calls += 1;
@@ -2969,11 +2968,7 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
             .is_some_and(|k| self.q.num_nodes() as usize + self.open_on_stack > k)
         {
             self.stop = Some(Stop::OpenNodes);
-        } else if self
-            .lim
-            .deadline
-            .is_some_and(|d| std::time::Instant::now() >= d)
-        {
+        } else if crate::clock::over(self.lim.deadline) {
             self.stop = Some(Stop::Time);
         }
         self.stop.is_some()
@@ -3611,7 +3606,7 @@ impl SearchEnv for HighsEnv<'_, '_> {
         let q = &self.q;
         let nodes = |c: usize| (q.num_nodes_up(c), q.num_nodes_down(c));
         let deadline = self.lim.deadline;
-        let limits = || deadline.is_some_and(|d| std::time::Instant::now() >= d);
+        let limits = || crate::clock::over(deadline);
         let bc = BranchCtx {
             optimality_limit: optlim,
             upper_limit: self.eval.cutoff,
@@ -3816,11 +3811,7 @@ impl SearchEnv for HighsEnv<'_, '_> {
             self.age_cut_rows(true);
             return false;
         }
-        if self
-            .lim
-            .deadline
-            .is_some_and(|d| std::time::Instant::now() >= d)
-        {
+        if crate::clock::over(self.lim.deadline) {
             return false;
         }
         // `separationRound` starts with `implications.separateImpliedBounds` on the
@@ -4143,11 +4134,7 @@ impl SearchEnv for HighsEnv<'_, '_> {
     fn after_round(&mut self) -> bool {
         // The stall guard (the batched loop's `stall_time_s`, gap plan P1): past the
         // slice, stop without an incumbent; with one, run the stall re-solve once.
-        if self
-            .lim
-            .stall_at
-            .is_some_and(|t| std::time::Instant::now() >= t)
-        {
+        if crate::clock::over(self.lim.stall_at) {
             match self.best.clone() {
                 None if self.lim.stall_keeps_searching => {}
                 None => {
@@ -4176,6 +4163,12 @@ impl SearchEnv for HighsEnv<'_, '_> {
         let lb = self.dual_bound(inc);
         if let Some(d) = self.dbg.as_mut() {
             d.bound = d.bound.max(lb);
+        }
+        // One worker of a parallel tree sees a share of it; the coordinator reports.
+        if !self.shares_tree && !super::in_sub_mip() {
+            let nodes = self.nodes.max(0) as usize;
+            let open = self.q.num_nodes() as usize + self.open_on_stack;
+            crate::clock::report(nodes, open, lb, inc.is_finite().then_some(inc));
         }
         if gap_closed(self.lim, inc, lb) {
             self.gap_stop = true;
@@ -4222,6 +4215,7 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
             stop: None,
             gap_stop: false,
             stall_redive_done: false,
+            shares_tree: false,
             open_on_stack: 0,
             pool: Vec::new(),
             pool_sigs: std::collections::HashSet::new(),

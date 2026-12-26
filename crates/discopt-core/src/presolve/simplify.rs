@@ -105,11 +105,9 @@ pub fn simplify_until(
 
     // 2. Big-M strengthening.
     for (ci, constr) in model.constraints.iter().enumerate() {
-        if let Some(dl) = deadline {
-            if ci % SIMPLIFY_DEADLINE_POLL_STRIDE == 0 && Instant::now() >= dl {
-                result.var_bounds = var_bounds.to_vec();
-                return result;
-            }
+        if ci % SIMPLIFY_DEADLINE_POLL_STRIDE == 0 && crate::clock::over(deadline) {
+            result.var_bounds = var_bounds.to_vec();
+            return result;
         }
         if constr.sense != ConstraintSense::Le {
             continue;
@@ -133,11 +131,9 @@ pub fn simplify_until(
     // #2469: the reduction-count table, once for the scan rather than per row.
     let counts = reduce_count_table(&model.arena);
     for (ci, constr) in model.constraints.iter().enumerate() {
-        if let Some(dl) = deadline {
-            if ci % SIMPLIFY_DEADLINE_POLL_STRIDE == 0 && Instant::now() >= dl {
-                result.var_bounds = var_bounds.to_vec();
-                return result;
-            }
+        if ci % SIMPLIFY_DEADLINE_POLL_STRIDE == 0 && crate::clock::over(deadline) {
+            result.var_bounds = var_bounds.to_vec();
+            return result;
         }
         let node_bounds =
             forward_propagate_counted(&model.arena, constr.body, var_bounds, &mut scratch, &counts);

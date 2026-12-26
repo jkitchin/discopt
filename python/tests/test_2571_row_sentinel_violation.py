@@ -21,10 +21,12 @@ from discopt.validation.feasibility import verify_point
 
 
 def _model_b() -> dm.Model:
-    # x**4 >= 1.6e21 > 10 >= y on the whole box: the row never binds. The optimum
-    # is -10 at (5e5, 10), where the row value is -6.25e22, past the sentinel.
+    # x**4 >= 2.56e22 > 10 >= y on the whole box: the row never binds. The optimum
+    # is -10 at (5e5, 10), where the row value is -6.25e22, past the sentinel. The box
+    # was [2e5, 1e6]: same route, nodes and answer, but five times the NLP work, which
+    # went past the fast lane's 15 s on a slow runner.
     m = dm.Model("b2571")
-    x = m.continuous("x", lb=2e5, ub=1e6)
+    x = m.continuous("x", lb=4e5, ub=6e5)
     y = m.continuous("y", lb=0, ub=10)
     m.subject_to(y - x**4 <= 0)
     m.minimize(1e-6 * (x - 5e5) ** 2 - y)
@@ -68,7 +70,8 @@ def test_row_violations_and_false_primal_screen_accept_point_past_sentinel():
     ids=["default", "nlp_bb", "lp_spatial"],
 )
 def test_feasible_optimum_past_sentinel_is_returned(kw):
-    r = _model_b().solve(time_limit=60, **kw)
+    # The default gap allows 1e-3 here, and which point ends the search differs by machine.
+    r = _model_b().solve(time_limit=60, gap_tolerance=1e-6, **kw)
     assert r.error is None, r.error
     assert r.status in ("optimal", "feasible")
     assert r.objective == pytest.approx(-10.0, abs=1e-5)

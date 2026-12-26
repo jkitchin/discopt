@@ -1,0 +1,25 @@
+[package]
+name = "discopt-solver"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["optimization", "minlp", "milp", "nlp", "solver"]
+categories = ["mathematics", "wasm"]
+exclude = ["tests/", "wasi/"]
+rust-version.workspace = true
+description = "Global solver for LP, MILP, NLP and nonconvex MINLP models in pure Rust"
+
+[dependencies]
+discopt-core = { path = "../discopt-core", version = "0.2.0" }
+# POUNCE (EPL-2.0, as discopt) is a pure-Rust interior-point NLP solver; `pounce-nl`
+# supplies exact first and second derivatives of an expression model. Both use the
+# `feral` release discopt-core pins, so one linear algebra library is linked.
+pounce-nl = "0.24.1"
+# `convex` is its conic solver (semidefinite cones), which `pounce-rs` links in any case.
+pounce-rs = { version = "0.24.1", features = ["convex"] }
+# Exact arithmetic for the ray behind an "unbounded" answer; discopt-core's versions.
+num-rational = { version = "0.4", default-features = false, features = ["num-bigint-std"] }
+num-traits = "0.2"
+# `erf`, which the standard library lacks; the version discopt-core evaluates it with.
+libm = "0.2"

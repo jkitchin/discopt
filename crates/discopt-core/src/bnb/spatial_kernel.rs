@@ -322,7 +322,7 @@ fn push_form_enclosure_rows(
 }
 
 /// `form` merged by column (summing repeated entries), zero entries dropped, sorted.
-fn merged_form(cols: &[usize], coeffs: &[f64]) -> Vec<(usize, f64)> {
+pub(super) fn merged_form(cols: &[usize], coeffs: &[f64]) -> Vec<(usize, f64)> {
     let mut m: Vec<(usize, f64)> = Vec::with_capacity(cols.len());
     for (&c, &v) in cols.iter().zip(coeffs) {
         match m.iter_mut().find(|(k, _)| *k == c) {
@@ -921,11 +921,17 @@ fn assemble_lp_rows(
     // non-finite and the generators skip the row, as the cold build does.
     let (lo_open, hi_open) = open_box(lo, hi);
     let (lo, hi) = (&lo_open[..], &hi_open[..]);
+    // The LP reads `1e20` as "no bound", so a lower end past it (`exp(t)`, `t >= 60`)
+    // would cross an open upper one and make the node look empty. Stop it just short,
+    // since `[1e20, 1e20]` would read as a column fixed at 1e20.
+    let end = crate::presolve::directed::next_down(LP_SENTINEL);
+    let below = |v: f64| if v > end { end } else { v };
+    let above = |v: f64| if v < -end { -end } else { v };
     for t in &spec.terms {
         if let Some((alo, ahi)) = t.aux_bounds(lo, hi) {
             let a = t.aux_col();
-            l[a] = l[a].max(alo);
-            u[a] = u[a].min(ahi);
+            l[a] = l[a].max(below(alo));
+            u[a] = u[a].min(above(ahi));
         }
     }
     for t in &spec.blf_terms {
@@ -935,6 +941,7 @@ fn assemble_lp_rows(
         } else {
             mc::bilinear_interval_aux_bounds(ia, ib)
         };
+        let (alo, ahi) = (below(alo), above(ahi));
         if alo.is_finite() {
             l[t.w] = l[t.w].max(alo);
         }
@@ -945,6 +952,7 @@ fn assemble_lp_rows(
     for t in &spec.uni_terms {
         let (t_lo, t_hi) = t.t_interval(lo, hi);
         let (alo, ahi) = mc::univariate_t_aux_bounds(t_lo, t_hi, t.atom);
+        let (alo, ahi) = (below(alo), above(ahi));
         if alo.is_finite() {
             l[t.w] = l[t.w].max(alo);
         }
@@ -955,7 +963,7 @@ fn assemble_lp_rows(
 
     for t in &spec.norm_terms {
         let (alo, ahi) = t.aux_bounds(lo, hi);
-        l[t.w] = l[t.w].max(alo);
+        l[t.w] = l[t.w].max(below(alo));
         if ahi.is_finite() {
             u[t.w] = u[t.w].min(ahi);
         }
@@ -1021,6 +1029,16 @@ fn assemble_lp_rows(
         t.push_rows(lo, hi, &mut rows);
     }
     block_start.push(rows.len());
+    // Over a far-reaching finite box (a free column is split at finite points) a slope
+    // can overflow. An envelope row only tightens, so such a one is left empty; the
+    // row stays, because a parent's basis is mapped by its place.
+    for (cols, coeffs, rhs) in &mut rows[spec.fixed_rows.len()..] {
+        if !(rhs.is_finite() && coeffs.iter().all(|c| c.is_finite())) {
+            cols.clear();
+            coeffs.clear();
+            *rhs = 0.0;
+        }
+    }
     for cut in cuts {
         rows.push((cut.cols.clone(), cut.coeffs.clone(), cut.rhs));
     }
@@ -1411,6 +1429,11 @@ fn solve_node_lp(
         .flatten();
     #[cfg(test)]
     let by_dual = by_dual.filter(|_| !tests::ROUTES_DECLINE.with(|c| c.get()));
+    // Every route below sets the whole LP up before it reads the clock: seconds on 80,000
+    // rows, for the same answer.
+    if by_dual.is_none() && crate::clock::over(opts.deadline) {
+        return (out_of_time(n_total), 1, 0, None);
+    }
     // #2894: the fallback of an LP the routes gave up on is budgeted by what they spent.
     let budget = opts
         .node_fallback_factor
@@ -1441,6 +1464,7 @@ fn solve_node_lp(
     if slack_retry
         && !started_cold_dual
         && matches!(sol.status, LpStatus::Numerical | LpStatus::IterLimit)
+        && !crate::clock::over(opts.deadline)
     {
         if let Some(slack) = cold_dual_start_basis(c, l, u, m, n_total) {
             crate::profile::incr(crate::profile::Ctr::NodeLpSlackRetry);
@@ -1458,6 +1482,24 @@ fn solve_node_lp(
         }
     }
     (sol, n_solves, n_pivots, outcome)
+}
+
+/// The answer of a node LP that no solve got to: no point, no bound, no basis.
+fn out_of_time(n: usize) -> crate::lp::simplex::LpSolve {
+    crate::lp::simplex::LpSolve {
+        status: LpStatus::IterLimit,
+        x: vec![0.0; n],
+        obj: 0.0,
+        basis: crate::lp::basis::Basis {
+            col_status: Vec::new(),
+            basic_vars: Vec::new(),
+            dse: None,
+        },
+        iters: 0,
+        dual: Vec::new(),
+        ray: Vec::new(),
+        obj_bound_exit: false,
+    }
 }
 
 /// Relative widening a Farkas fathom must survive (#2649, the kernel port of #2581's
@@ -1966,6 +2008,51 @@ pub fn solve_spatial_node_tol(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A slope that overflows leaves an empty row, not an infinite entry (MINLPLib
+    /// ex8_1_6 with its declared free box).
+    #[test]
+    fn an_overflowing_envelope_row_is_empty() {
+        let mut emptied = 0;
+        let term = |p| EnvTerm::Monomial {
+            i: 0,
+            s: 2,
+            p,
+            hold_big: false,
+        };
+        let terms = [
+            term(2),
+            term(20),
+            term(40),
+            EnvTerm::AffineSquare {
+                j: 0,
+                w: 2,
+                coeff: 1e200,
+                cst: 0.0,
+            },
+            EnvTerm::Bilinear { i: 0, j: 1, w: 2 },
+        ];
+        for term in terms {
+            for end in [1e10, 1e19] {
+                let spec = SpatialKernelSpec {
+                    global_hi: vec![end, end, 1e20],
+                    terms: vec![term.clone()],
+                    ..bilinear_spec()
+                };
+                let (lo, hi) = (&spec.global_lo, &spec.global_hi);
+                let open = assemble_node_lp_with_cuts(&spec, lo, hi, &[]);
+                let mut rows = Vec::new();
+                term.push_rows(lo, hi, &mut rows);
+                let bad = |v: &f64| !v.is_finite();
+                emptied += rows.iter().filter(|r| r.1.iter().any(bad)).count();
+                for j in 0..open.n_total {
+                    assert!(!open.sp.col(j).1.iter().any(bad), "{term:?} {end}");
+                }
+                assert!(!open.b.iter().chain(&open.u).any(bad), "{term:?} {end}");
+            }
+        }
+        assert!(emptied > 0);
+    }
 
     /// A tiny bilinear model: minimize w = x*y over x,y in [0,2], with the 4
     /// McCormick rows. At the LP relaxation the minimum of w over the McCormick
@@ -2879,6 +2966,16 @@ mod tests {
         let ample = run(Some(u64::MAX)).0;
         assert_eq!((ample.status, ample.iters), (free.status, free.iters));
         assert_eq!(ample.obj.to_bits(), free.obj.to_bits());
+        // Out of time no fallback starts: not one set-up of the whole LP.
+        let opts = SimplexOptions {
+            deadline: Some(std::time::Instant::now()),
+            ..SimplexOptions::default()
+        };
+        let work = crate::work::lu_tally();
+        let late = solve_node_lp(&sp, m, n, &c, &l, &u, &b, None, false, &opts, false).0;
+        assert_eq!((late.status, late.x.len()), (LpStatus::IterLimit, n));
+        assert!(late.dual.is_empty() && late.basis.basic_vars.is_empty());
+        assert_eq!(crate::work::lu_tally(), work);
         ROUTES_DECLINE.with(|c| c.set(false));
     }
 
@@ -3047,6 +3144,28 @@ mod tests {
         let (rows_r, _) = lp.sp.col(3);
         assert!(rows_r.is_empty());
         assert!(lp.l[3] <= -1e20 && lp.u[3] >= 1e20);
+    }
+
+    /// `r = exp(t)` with `t >= 60` is above the sentinel, and the column's open upper end
+    /// is the sentinel: neither the propagation nor the node LP may read that as empty,
+    /// or as a column fixed at 1e20.
+    #[test]
+    fn an_atom_past_the_sentinel_does_not_empty_the_box() {
+        for (coeff, atom) in [(100.0, mc::Univariate::Exp), (1e30, mc::Univariate::Abs)] {
+            let mut spec = pole_chain_spec();
+            (spec.uni_terms[0].atom, spec.uni_terms[0].coeffs) = (atom, vec![coeff; 2]);
+            let (mut lo, mut hi) = (spec.global_lo.clone(), spec.global_hi.clone());
+            (lo[0], lo[1], hi[1]) = (0.3, 0.3, 1e20);
+            let live = crate::bnb::spatial_propagate::propagate_spec_fixpoint(
+                &spec, &mut lo, &mut hi, None, 5,
+            );
+            assert!(live);
+            assert!(lo.iter().zip(&hi).all(|(l, u)| l <= u), "{lo:?} {hi:?}");
+            assert!(lo[3] >= 1e19 && lo[3] < hi[3], "{lo:?} {hi:?}");
+            let lp = assemble_node_lp(&spec, &lo, &hi);
+            assert!((0..5).all(|j| lp.l[j] <= lp.u[j]), "{:?} {:?}", lp.l, lp.u);
+            assert!(lp.l[3] < lp.u[3], "{:?} {:?}", lp.l, lp.u);
+        }
     }
 
     /// Soundness on sub-boxes with and without the pole: after the node's

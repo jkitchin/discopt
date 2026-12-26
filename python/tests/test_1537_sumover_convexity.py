@@ -169,6 +169,7 @@ def test_norm_of_two_near_equal_affine_maps_is_not_convex():
 
 
 @pytest.mark.parametrize("convex_row_first", [True, False])
+@pytest.mark.usefixtures("other_routes")
 def test_verdict_cache_does_not_reuse_across_sign_flipped_constants(convex_row_first):
     """End-to-end witness: ``4e-13 x^2 - z <= 1`` (convex) and ``-4e-13 x^2 + y <=
     1`` (nonconvex feasible set) hashed and compared equal, so whichever row came

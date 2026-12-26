@@ -55,6 +55,7 @@ from typing import Any, Callable, Iterable, Optional, cast
 
 import numpy as np
 
+from discopt._relax._directed import div_up, lib_down, lib_up, next_down, next_up
 from discopt._relax.canonical_expr import (
     _RECONSTRUCT_FOLD_WIDTH,
     ABORT_POLL_STRIDE,
@@ -4696,8 +4697,8 @@ def _emit_logspace_band(ctx: _Builder, w: int, node: CNode) -> bool:
     pp = _extract_positive_product(expr, ctx.model, n_orig, ctx.col_lb, ctx.col_ub)
     if pp is None:
         return False
-    coef, factors = pp
-    if len(factors) < 2 or coef == 0.0:
+    (coef, coef_hi), factors = pp
+    if len(factors) < 2 or not (0.0 < coef and math.isfinite(coef_hi)):
         return False
     if ctx.logspace_box is not None:
         # #2421: the band exists only where it also exists on this box (the
@@ -4722,14 +4723,22 @@ def _emit_logspace_band(ctx: _Builder, w: int, node: CNode) -> bool:
 
     z_cols: list[int] = []
     a_list: list[float] = []
+    # #2610: every box below is outward-rounded. A coefficient that is no double goes
+    # on as its lower end, and ``s`` takes up what the others would have added.
+    outward = outward_rounding_enabled()
+    s_rhs = 0.0
+    if outward and coef != coef_hi:
+        s_rhs = lib_up(math.log(div_up(coef_hi, coef)))
     s_lo = 0.0
-    s_hi = 0.0
+    s_hi = s_rhs
     for i, a in items:
         lo_i, hi_i = float(ctx.col_lb[i]), float(ctx.col_ub[i])
         if not (lo_i > 1e-12 and math.isfinite(hi_i) and hi_i > lo_i * (1.0 + 1e-15)):
             return False  # strict positivity + finite width required for the ln band
         af = float(a)
         zlo, zhi = math.log(lo_i), math.log(hi_i)
+        if outward:  # ``ln 1 = 0`` is exact
+            zlo, zhi = zlo and lib_down(zlo), zhi and lib_up(zhi)
         z = ctx.new_aux(zlo, zhi)
         if flat_expr is not None:
             from discopt import modeling as _dm
@@ -4742,8 +4751,13 @@ def _emit_logspace_band(ctx: _Builder, w: int, node: CNode) -> bool:
             _record_linform_uni(ctx, z, LinForm.col(i), _KERNEL_UNI_ATOMS["log"], 0.0, n0)
         z_cols.append(z)
         a_list.append(af)
-        s_lo += af * (zlo if af > 0 else zhi)
-        s_hi += af * (zhi if af > 0 else zlo)
+        if outward:
+            t_lo, t_hi = mul_scalar_floats(af, af, zlo, zhi)
+            s_lo, s_hi = s_lo + t_lo, s_hi + t_hi
+            s_lo, s_hi = s_lo and next_down(s_lo), s_hi and next_up(s_hi)
+        else:
+            s_lo += af * (zlo if af > 0 else zhi)
+            s_hi += af * (zhi if af > 0 else zlo)
 
     # s == Σ aᵢ zᵢ (exact linear equality via two <= rows).
     s = ctx.new_aux(s_lo, s_hi)
@@ -4762,7 +4776,7 @@ def _emit_logspace_band(ctx: _Builder, w: int, node: CNode) -> bool:
     for z_i, af in zip(z_cols, a_list):
         le[z_i] = le.get(z_i, 0.0) - af
         ge[z_i] = ge.get(z_i, 0.0) + af
-    ctx.add_row(le, 0.0)
+    ctx.add_row(le, s_rhs)
     ctx.add_row(ge, 0.0)
 
     # w == coef·exp(s): convex band if coef>0, concave if coef<0.
@@ -4867,6 +4881,12 @@ def _fold_product(ctx: _Builder, w: int, factors: list) -> bool:
 
 
 def _interval_mul(a: tuple[float, float], b: tuple[float, float]) -> tuple[float, float]:
+    """The range of a product, outward-rounded (#2610): it becomes the box of the
+    product's column, which has to hold every value of the product."""
+    if any(math.isnan(v) for v in (*a, *b)):
+        return (-math.inf, math.inf)
+    if outward_rounding_enabled():
+        return mul_scalar_floats(*a, *b)
     prods = [a[0] * b[0], a[0] * b[1], a[1] * b[0], a[1] * b[1]]
     prods = [p for p in prods if not math.isnan(p)]
     if not prods:

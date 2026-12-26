@@ -70,6 +70,7 @@ def test_split_closes_the_issue_models_root():
     assert len(b) == 2
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_flag_reaches_the_kernel_by_default(monkeypatch):
     """``Model.solve`` passes the flag through: on by default (graduated in #2651)
     it registers one form per square and certifies, where the issue's default solve

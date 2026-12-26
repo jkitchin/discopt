@@ -52,6 +52,16 @@ pub struct PyModelRepr {
 }
 
 impl PyModelRepr {
+    /// The wrapped model (crate-internal, read-only).
+    pub(crate) fn model(&self) -> &ModelRepr {
+        &self.inner
+    }
+
+    /// Whether a `.nl` parse left complementarity relations outside the model.
+    pub(crate) fn has_complementarities(&self) -> bool {
+        !self.complementarities.is_empty()
+    }
+
     /// Create a PyModelRepr from a `.nl` parse, carrying the recovered
     /// complementarity relations and `x`-segment starting point (crate-internal).
     pub(crate) fn from_parsed_nl(parsed: discopt_core::nl_parser::ParsedNl) -> Self {
@@ -522,6 +532,7 @@ impl PyModelRepr {
                         MathFunc::Acosh => "acosh",
                         MathFunc::Atanh => "atanh",
                         MathFunc::Erf => "erf",
+                        MathFunc::Custom(_) => "custom",
                         MathFunc::Log1p => "log1p",
                         MathFunc::Expm1 => "expm1",
                         MathFunc::Sigmoid => "sigmoid",

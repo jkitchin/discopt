@@ -111,6 +111,7 @@ def test_strategy_moving_solve_to_python_tree_warns(monkeypatch):
     assert r.algorithm_route is not None and "Python tree" in r.algorithm_route
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_plain_solve_does_not_warn(monkeypatch):
     monkeypatch.delenv("DISCOPT_NATIVE_SPATIAL_KERNEL", raising=False)
     r, msgs = _bypass_warnings()

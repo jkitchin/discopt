@@ -150,6 +150,7 @@ def test_no_pass_is_skipped_when_the_budget_is_ample(caplog):
     assert not gave_up, f"passes abstained with a 60 s budget on a 4-variable model: {gave_up}"
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_a_pass_that_eats_the_budget_stops_the_ones_after_it(monkeypatch, caplog):
     """THE REGRESSION. Before the fix nothing in this block checked a deadline,
     so all five passes ran however long the first one took — the mechanism

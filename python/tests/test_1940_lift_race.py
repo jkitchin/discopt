@@ -323,6 +323,7 @@ def test_guards_keep_the_legacy_rule(monkeypatch, env, solve_kw):
 
 
 @pytest.mark.smoke
+@pytest.mark.usefixtures("other_routes")
 def test_the_race_runs_on_an_adopted_instance(monkeypatch):
     """§6: the guard test above must not pass because the race never runs at all."""
     monkeypatch.delenv("DISCOPT_IPX_RACE", raising=False)
@@ -398,6 +399,7 @@ def _race_arms(monkeypatch):
     "name,premise_required",
     [(n, True) for n in _LIFT_WIDE_MARGIN] + [(n, False) for n in _LIFT_AT_THE_CLIFF],
 )
+@pytest.mark.usefixtures("other_routes")
 def test_bound_neutral_where_the_lift_certifies_in_its_slice(name, premise_required, monkeypatch):
     """Where the lift certifies inside its first slice, the race must return
     exactly the legacy answer: same certified objective, same tree.

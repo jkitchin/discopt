@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import discopt.modeling as dm
+import pytest
 from discopt._relax.factorable_reform import collect_lift_aux_names
 
 
@@ -19,6 +20,7 @@ def _goldstein_price(extra_name: str | None = None):
     return m
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_lift_columns_are_recorded_and_projected_out(monkeypatch):
     import discopt._relax.factorable_reform as fr
 

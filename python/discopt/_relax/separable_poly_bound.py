@@ -25,17 +25,33 @@ import heapq
 import math
 import os
 import weakref
+from fractions import Fraction
 from typing import Optional
 
-from discopt._relax._directed import add_down, add_up, mul_down, mul_up, next_up, sub_down, sub_up
+from discopt._relax._directed import (
+    add_down,
+    add_up,
+    mul_down,
+    mul_up,
+    next_down,
+    next_up,
+    sub_down,
+    sub_up,
+)
 
 #: Interval branch-and-bound budget per univariate minimum (leaves popped).
 _UNIVARIATE_BB_STEPS = 64
 #: Stop refining once the best leaf is this narrow relative to its magnitude.
 _UNIVARIATE_BB_REL_WIDTH = 1e-9
 
-#: Per-model separable minorant structure, keyed by the objective's sign.
-_Structure = Optional[tuple[float, dict[int, list[float]]]]
+#: The most monomials an expansion may hold; a larger objective abstains.
+_MAX_MONOMIALS = 100_000
+
+#: Per-model separable minorant structure, keyed by the objective's sign. Exact: the
+#: expansion multiplies and adds coefficients, and a rounded one is no minorant (#2610).
+_Structure = Optional[tuple[Fraction, dict[int, list[Fraction]]]]
+#: Exact polynomial, ``sorted variable indices -> coefficient``.
+_Poly = dict[tuple[int, ...], Fraction]
 _CACHE: "weakref.WeakKeyDictionary[object, dict[float, _Structure]]" = weakref.WeakKeyDictionary()
 
 
@@ -176,48 +192,180 @@ def _structure(model, sign: float) -> _Structure:
     return per_model[sign]
 
 
-def _build_structure(model, sign: float) -> _Structure:
-    from discopt._relax.milp_relaxation import _expr_to_polynomial
-    from discopt._relax.term_classifier import distribute_products
+def _exact_poly(root, model) -> Optional[_Poly]:
+    """The exact expansion of ``root``, or ``None`` when it is not a polynomial of the
+    original variables. A power above 2 is expanded over a single monomial only."""
+    from discopt._relax.milp_relaxation import (
+        _constant_value,
+        _get_flat_index,
+        sum_is_full_reduction,
+    )
+    from discopt.modeling.core import (
+        BinaryOp,
+        Constant,
+        SumExpression,
+        SumOverExpression,
+        UnaryOp,
+    )
 
+    memo: dict[int, Optional[_Poly]] = {}
+
+    def total(parts) -> Optional[_Poly]:
+        out: _Poly = {}
+        for node, scale in parts:
+            p = expand(node)
+            if p is None:
+                return None
+            for mono, c in p.items():
+                out[mono] = out.get(mono, Fraction(0)) + scale * c
+            if len(out) > _MAX_MONOMIALS:
+                return None
+        return out
+
+    def times(a: _Poly, b: _Poly) -> Optional[_Poly]:
+        if len(a) * len(b) > _MAX_MONOMIALS:
+            return None
+        out: _Poly = {}
+        for ma, ca in a.items():
+            for mb, cb in b.items():
+                mono = tuple(sorted(ma + mb))
+                out[mono] = out.get(mono, Fraction(0)) + ca * cb
+        return out
+
+    def constant(e) -> Optional[Fraction]:
+        c = _constant_value(e) if isinstance(e, Constant) else None
+        return Fraction(c) if c is not None and math.isfinite(c) else None
+
+    def expand(e) -> Optional[_Poly]:
+        if id(e) not in memo:
+            memo[id(e)] = _expand(e)
+        return memo[id(e)]
+
+    def _expand(e) -> Optional[_Poly]:
+        if isinstance(e, Constant):
+            c = constant(e)
+            return None if c is None else {(): c}
+        flat = _get_flat_index(e, model)
+        if flat is not None:
+            return {(int(flat),): Fraction(1)}
+        if isinstance(e, UnaryOp):
+            return total([(e.operand, -1)]) if e.op == "neg" else None
+        if isinstance(e, SumExpression):
+            return expand(e.operand) if sum_is_full_reduction(e) else None
+        if isinstance(e, SumOverExpression):
+            return total([(t, 1) for t in e.terms])
+        if not isinstance(e, BinaryOp):
+            return None
+        if e.op in ("+", "-"):
+            return total([(e.left, 1), (e.right, 1 if e.op == "+" else -1)])
+        if e.op == "*":
+            a, b = expand(e.left), expand(e.right)
+            return None if a is None or b is None else times(a, b)
+        c = constant(e.right)
+        if e.op == "/" and c:
+            return total([(e.left, 1 / c)])
+        if e.op != "**" or c is None or c.denominator != 1 or not 0 < c <= 64:
+            return None
+        base = expand(e.left)
+        if base is None or (c > 2 and len(base) != 1):
+            return None
+        acc: Optional[_Poly] = base
+        for _ in range(int(c) - 1):
+            acc = None if acc is None else times(acc, base)
+        return acc
+
+    return expand(root)
+
+
+def _build_structure(model, sign: float) -> _Structure:
     obj = getattr(model, "_objective", None)
     if obj is None:
         return None
-    # #1520: no except -- ``_expr_to_polynomial`` abstains by returning ``None``.
-    poly = _expr_to_polynomial(distribute_products(obj.expression), model)
+    poly = _exact_poly(obj.expression, model)
     if poly is None:
         return None
-    const, terms = poly
-    uni: dict[int, list[float]] = {}
+    side = -1 if sign < 0.0 else 1
+    const = Fraction(0)
+    uni: dict[int, list[Fraction]] = {}
 
-    def _add(var: int, power: int, value: float) -> None:
-        row = uni.setdefault(var, [0.0])
-        row.extend([0.0] * (power + 1 - len(row)))
+    def _add(var: int, power: int, value: Fraction) -> None:
+        row = uni.setdefault(var, [Fraction(0)])
+        row.extend([Fraction(0)] * (power + 1 - len(row)))
         row[power] += value
 
-    for coeff, monomial in terms:
-        c = sign * float(coeff)
-        if not math.isfinite(c):
-            return None
-        idx = set(monomial)
-        if len(idx) == 1:
-            _add(int(monomial[0]), len(monomial), c)
-        elif len(idx) == 2 and len(monomial) == 2:
+    for monomial, coeff in poly.items():
+        c = side * coeff
+        if not monomial:
+            const = c
+        elif c == 0:
+            continue
+        elif len(set(monomial)) == 1:
+            _add(monomial[0], len(monomial), c)
+        elif len(monomial) == 2:
             # c x y >= -(|c|/2)(x^2 + y^2): the minorant takes the AM-GM split.
             for v in monomial:
-                _add(int(v), 2, -0.5 * abs(c))
+                _add(v, 2, -abs(c) / 2)
         else:
             return None  # a multivariate monomial beyond bilinear: abstain
-    if not uni:
+    return (const, uni) if uni else None
+
+
+def _enclosing_floats(v: Fraction) -> Optional[tuple[float, float]]:
+    """The doubles around ``v``, one value where it is a double."""
+    try:
+        f = float(v)
+    except OverflowError:
         return None
-    return sign * float(const), uni
+    if Fraction(f) == v:
+        return f, f
+    return (next_down(f), f) if Fraction(f) > v else (f, next_up(f))
+
+
+def float_minorant(model, sign: float, lb, ub) -> Optional[tuple[float, dict[int, list[float]]]]:
+    """:func:`_structure` in doubles, still below the objective on ``[lb, ub]``.
+
+    A coefficient that is no double is rounded down where its power is not negative on
+    the box, up where it is not positive, and on a box of both signs what rounding down
+    can lose goes to the neighbouring even powers."""
+    st = _structure(model, sign)
+    if st is None:
+        return None
+    ends = _enclosing_floats(st[0])
+    if ends is None:
+        return None
+    const = ends[0]
+    out: dict[int, list[float]] = {}
+    for var, coeffs in st[1].items():
+        row = [0.0] * len(coeffs)
+        for p, c in enumerate(coeffs):
+            ends = _enclosing_floats(c)
+            if ends is None:
+                return None
+            a, b = ends
+            if p % 2 == 0 or a == b or float(lb[var]) >= 0.0:
+                row[p] = add_down(row[p], a)
+            elif float(ub[var]) <= 0.0:
+                row[p] = b
+            else:
+                # c x^p >= a x^p - (b - a) |x|^p, |x|^p <= (x^(p-1) + x^(p+1)) / 2
+                row[p] = a
+                half = -0.5 * sub_up(b, a)
+                if p == 1:
+                    const = add_down(const, half)
+                else:
+                    row[p - 1] = add_down(row[p - 1], half)
+                if len(row) == p + 1:
+                    row.append(0.0)
+                row[p + 1] = add_down(row[p + 1], half)
+        out[var] = row
+    return const, out
 
 
 def separable_poly_lower_bound(model, node_lb, node_ub, negate: bool) -> float:
     """Rigorous lower bound on the internal (minimised) objective over the box, or
     ``-inf`` when the objective is not a polynomial of this shape or its minorant is
     unbounded below there. ``negate``: the model maximises, so ``-f`` is bounded."""
-    st = _structure(model, -1.0 if negate else 1.0)
+    st = float_minorant(model, -1.0 if negate else 1.0, node_lb, node_ub)
     if st is None:
         return -math.inf
     const, uni = st

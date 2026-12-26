@@ -158,10 +158,12 @@ where
         if instances.len() >= PAR_MIN_BATCH && crate::parallel::threads_available() {
             let sink = crate::work::current();
             let trust = super::farkas_exact::trust_float_state();
+            let flag = crate::clock::watched();
             return instances
                 .par_iter()
                 .map(|i| {
                     let _w = crate::work::Scope::enter(sink.clone());
+                    let _f = crate::clock::watch(flag.clone());
                     // #2720: the spawner's sub-MIP trust, never a stolen task's thread's.
                     let _t = super::farkas_exact::TrustFloatCarry::enter(trust);
                     solve_one(i)

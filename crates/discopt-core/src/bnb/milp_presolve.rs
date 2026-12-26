@@ -1302,10 +1302,7 @@ impl Work {
         if self.stats.deadline_stopped {
             return true;
         }
-        if self
-            .deadline
-            .is_some_and(|d| std::time::Instant::now() >= d)
-        {
+        if crate::clock::over(self.deadline) {
             self.stats.deadline_stopped = true;
         }
         self.stats.deadline_stopped

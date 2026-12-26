@@ -1202,6 +1202,7 @@ pub fn separate_cmir_csc(
     max_aggr: usize,
     max_cuts: usize,
     tol: f64,
+    until: Option<std::time::Instant>,
 ) -> Vec<GomoryCut> {
     let rows_n = n_orig_rows.min(m);
     let mut rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); rows_n];
@@ -1265,6 +1266,9 @@ pub fn separate_cmir_csc(
     }
     let mut found: Vec<Cut> = Vec::new();
     for (i, nz) in rows.iter().enumerate() {
+        if crate::clock::over(until) {
+            break;
+        }
         // A starting row needs integer structure: an integer column, or a continuous
         // one whose variable bound will bring an integer in. Under the P3 design every
         // row but a substitution row starts a path (HiGHS starts from every usable
@@ -1602,6 +1606,7 @@ mod tests {
                 let z = with_slacks(&md, &xs);
                 let cuts = separate_cmir_csc(
                     &csc, md.n, md.m, &md.l, &md.u, &md.b, &z, &md.is_int, md.m, 2, 1000, 1e-9,
+                    None,
                 );
                 cuts_seen += cuts.len();
                 for cut in &cuts {
@@ -1660,7 +1665,7 @@ mod tests {
         let mut checked = 0;
         for design in [false, true] {
             let cuts = with_design(design, || {
-                separate_cmir_csc(&csc, n, m, &l, &u, &b, &z, &is_int, m, 2, 1000, 1e-9)
+                separate_cmir_csc(&csc, n, m, &l, &u, &b, &z, &is_int, m, 2, 1000, 1e-9, None)
             });
             // The cut in `y` space: coefficients only on y1, y2, equal, rhs/coef = 2.
             let found = cuts.iter().any(|c| {
@@ -1721,6 +1726,7 @@ mod tests {
                     let z = with_slacks(&md, &xs);
                     let cuts = separate_cmir_csc(
                         &csc, md.n, md.m, &md.l, &md.u, &md.b, &z, &md.is_int, md.m, 2, 1000, 1e-9,
+                        None,
                     );
                     cuts_seen += cuts.len();
                     for cut in &cuts {
@@ -1973,7 +1979,7 @@ mod tests {
                 }
                 let cuts = separate_tableau_cmir_csc(
                     &csc, md.n, md.m, &md.l, &md.u, &md.b, &sol.x, &sol.basis, &md.is_int, md.m,
-                    1000, 1e-9,
+                    1000, 1e-9, None,
                 );
                 cuts_seen += cuts.len();
                 for cut in &cuts {
@@ -2024,6 +2030,7 @@ pub fn separate_tableau_cmir_csc(
     n_orig_rows: usize,
     max_cuts: usize,
     tol: f64,
+    until: Option<std::time::Instant>,
 ) -> Vec<GomoryCut> {
     use crate::lp::simplex::linsolve::{FeralLU, LinearSolver};
     const FEASTOL: f64 = 1e-6;
@@ -2092,6 +2099,9 @@ pub fn separate_tableau_cmir_csc(
     let basis_rows = crate::lp::gomory::BasisRows::new(csc, m, &basis.basic_vars);
     let mut scored: Vec<(f64, Vec<(usize, f64)>)> = Vec::new();
     for &(i, f) in &cands {
+        if crate::clock::over(until) {
+            break;
+        }
         let mut e = vec![0.0; m];
         e[i] = 1.0;
         let Some(w) =
@@ -2123,7 +2133,7 @@ pub fn separate_tableau_cmir_csc(
     let mut found: Vec<Cut> = Vec::new();
     let mut best_score = -1.0f64;
     for (score, ep) in scored {
-        if found.len() >= 1000 {
+        if found.len() >= 1000 || crate::clock::over(until) {
             break;
         }
         let fac = if found.len() >= 50 { 0.01 } else { 0.0025 };

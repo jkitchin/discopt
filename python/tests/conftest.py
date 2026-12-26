@@ -48,6 +48,17 @@ else:
 
 
 @pytest.fixture
+def other_routes(monkeypatch):
+    """Keep ``Model.solve`` on the routes the Rust crate stands in for (#2610).
+
+    For a test of one of those routes: its name in ``algorithm_route``, its tree, a spy on
+    its parts. They stay the fallback and the ``=0`` side of ``DISCOPT_*_CRATE``.
+    """
+    for which in ("LINEAR", "CONVEX", "SPATIAL"):
+        monkeypatch.setenv(f"DISCOPT_{which}_CRATE", "0")
+
+
+@pytest.fixture
 def heterogeneous_array_bounds():
     """Shared fixture for the X-2 "variable block treated as a scalar" class (#413).
 
@@ -270,9 +281,16 @@ def _cyipopt_available() -> bool:
         return False
 
 
+def _rust_solver_built() -> bool:
+    """True iff the extension holds the solver of ``Model.solve(solver="rust")``."""
+    from discopt import _rust
+
+    return hasattr(_rust, "solve_model_py")
+
+
 def pytest_collection_modifyitems(config, items):
-    """Auto-skip ``requires_cyipopt`` / ``requires_jax`` / ``requires_highs`` tests when
-    the stack is absent.
+    """Auto-skip ``requires_cyipopt`` / ``requires_jax`` / ``requires_highs`` /
+    ``requires_rust_solver`` tests when the stack is absent.
 
     The optional Ipopt system stack is installed via apt in CI, which can fail on
     a transient mirror outage. Marked tests should then SKIP (not ERROR) so a flaky
@@ -320,6 +338,20 @@ def pytest_collection_modifyitems(config, items):
         for item in items:
             if "requires_highs" in item.keywords:
                 item.add_marker(skip_no_highs)
+
+    # Every maturin build has the Rust solver of ``solver="rust"`` (pyproject.toml), so
+    # locally its absence is a choice and in CI a broken build:
+    # there no lane may pass by skipping its tests.
+    if not _rust_solver_built():
+        if os.environ.get("CI", "").lower() in ("1", "true"):
+            raise pytest.UsageError(
+                "discopt._rust was built without crates/discopt-solver; CI must test the "
+                "extension that `[tool.maturin] features` in pyproject.toml describes"
+            )
+        skip_no_solver = pytest.mark.skip(reason="extension built without the Rust solver")
+        for item in items:
+            if "requires_rust_solver" in item.keywords:
+                item.add_marker(skip_no_solver)
 
     if _cyipopt_available():
         return

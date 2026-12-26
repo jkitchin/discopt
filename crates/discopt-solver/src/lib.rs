@@ -1,0 +1,921 @@
+//! Solve a nonconvex MINLP to a global certificate with no Python (#2610).
+//!
+//! The search, the relaxation and the check of every point live in
+//! [`discopt_core::bnb::spatial_solve`]. This crate adds what they lack, a local NLP
+//! solver ([`PounceLocal`]), and ties the two together in [`solve`]. [`Model`] is the
+//! way to build a model in a program, and [`Function`] puts a function of your own in it.
+//! With such a function a certificate is only as good as the range and the estimators you
+//! give it; see [`Operator`].
+//!
+//! The crate builds for `wasm32-wasip1` as it does natively:
+//! `cargo build --release --target wasm32-wasip1 -p discopt-solver`. A module has one
+//! thread, so `threads` has no effect there and an interrupt flag can only be set from
+//! the log callback. A panic aborts the module.
+#![deny(missing_docs)]
+
+mod again;
+mod benders;
+mod blocks;
+mod boolean;
+mod case_search;
+mod cases;
+mod certificate;
+mod columns;
+mod cones;
+mod direct;
+mod disjunct;
+mod eliminate;
+#[cfg(test)]
+mod extra_tests;
+mod files;
+mod first_order;
+mod formula;
+mod geometric;
+mod kept;
+mod knapsack;
+mod lifted;
+mod linear;
+mod logic;
+mod logic_oa;
+mod lots;
+mod model;
+mod moments;
+mod nl;
+mod outer;
+mod outer_point;
+mod pieces;
+mod piecewise;
+mod poly;
+mod pounce_local;
+mod pricing;
+mod products;
+mod relaxation;
+mod rewrite;
+mod routes;
+mod separate;
+mod structure;
+mod surrogate;
+mod symmetry;
+mod tables;
+mod tasks;
+mod valid;
+
+/// The README's example is a test.
+#[doc = include_str!("../README.md")]
+#[cfg(doctest)]
+pub struct Readme;
+
+pub use case_search::ChoiceOptions;
+pub use direct::DirectOptions;
+pub use discopt_core::bnb::outer_approx::{OaCuts, OaOptions, OaStart, OaStep};
+pub use discopt_core::bnb::spatial_build::{BuildRefusal, RefusalKind};
+pub use discopt_core::bnb::spatial_solve::{
+    Log, PointFinder, Solution, SolveMethod, SolveOptions, SolveStatus,
+};
+pub use discopt_core::expr::{ObjectiveSense, VarType};
+pub use discopt_core::operator::{check as check_operator, Operator};
+pub use files::ModelFile;
+pub use formula::Formula;
+pub use model::{Case, Constr, Expr, Function, Model, ModelError, OptionValue, Outcome, Var};
+pub use nl::solve_nl;
+pub use outer::{OaAnswer, OaEvent};
+pub use outer_point::OaPointOptions;
+pub use pieces::PieceOptions;
+pub use piecewise::Piecewise;
+pub use pounce_local::PounceLocal;
+pub use pricing::{
+    BlockPricer, BlockRow, DantzigWolfeOptions, PricingAnswer, PricingBlock, PricingOracle,
+    PricingProblem, Restriction, Stabilization,
+};
+pub use relaxation::{solve_relaxation, RelaxationOptions};
+pub use routes::RouteOracle;
+pub use separate::{Point, Rows, Separator};
+pub use structure::Structure;
+pub use surrogate::{Surrogate, SurrogateOptions};
+pub use tasks::{InfeasibleSubsystem, Moved, Multipliers, Sensitivity};
+
+use crate::eliminate::Shrunk;
+use crate::logic::{Lowered, Writer};
+use crate::rewrite::Rewritten;
+use discopt_core::bnb::convex_solve::{
+    is_convex_with, is_empty, prove_convex_with, solve_convex, ProvenConvex,
+};
+use discopt_core::bnb::in_tree_presolve::one_per_scalar;
+use discopt_core::bnb::outer_approx::{OaHook, OaRound};
+use discopt_core::bnb::pattern_bounds;
+use discopt_core::bnb::point_check::{CheckedPoint, PointCheck};
+use discopt_core::bnb::root_cuts;
+use discopt_core::bnb::spatial_solve::LocalSolver as _;
+use discopt_core::bnb::spatial_solve::{
+    box_centre, check_nesting, first_point, solve_spatial_with,
+};
+use discopt_core::bnb::vertex_cuts::Product;
+use discopt_core::clock;
+use discopt_core::expr::ModelRepr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Most time for each of two forms of a model before the choice between them.
+const RACE_MAX: Duration = Duration::from_secs(5);
+/// Most time for a first point before the convex method, with a quarter of the whole.
+const FIRST_MAX: Duration = Duration::from_secs(10);
+
+/// Solve `model` to global optimality, or refuse it by name. A linear model goes to the
+/// MILP engine and one proven convex to a MILP with tangent cuts
+/// ([`discopt_core::bnb::convex_solve`]); any other to the spatial search. For both of
+/// these POUNCE finds the feasible points.
+///
+/// A model with an [`Operator`] is refused if the solve found its answers to contradict
+/// each other.
+pub fn solve(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRefusal> {
+    let started = Instant::now();
+    let expanded = one_per_scalar(model).transpose().map_err(|detail| {
+        let kind = RefusalKind::Array;
+        BuildRefusal { kind, detail }
+    })?;
+    let model = expanded.as_ref().unwrap_or(model);
+    let folded = (check_nesting(model).is_err()).then(|| rewrite::chains_as_sums(model));
+    let model = folded.as_ref().unwrap_or(model);
+    let watching = clock::watch(opts.interrupt.clone());
+    let mut answer = search(model, &remaining(opts, started));
+    if let Ok(s) = &mut answer {
+        // The flag ends a search as a time limit does.
+        if clock::raised() && matches!(s.status, SolveStatus::TimeLimit | SolveStatus::Unresolved) {
+            s.status = SolveStatus::Interrupted;
+        }
+    }
+    if let Err(why) = &answer {
+        // Out of time before there was anything to search.
+        if why.kind == RefusalKind::Deadline {
+            answer = Ok(unstarted(model, opts));
+        }
+    }
+    drop(watching);
+    match discopt_core::operator::fault(model) {
+        Some(detail) => Err(BuildRefusal {
+            kind: RefusalKind::Operator,
+            detail,
+        }),
+        None => answer,
+    }
+}
+
+/// Solve `model` by the convex method alone, or `Ok(None)` if that is not the method for it:
+/// it is not proven convex within `prove_time`, as it stands or as [`Rewritten`] writes it,
+/// or it is linear, or [`solve`] has an exact method for it (products with 0/1 variables).
+///
+/// It is for a caller with a method of its own for every other model: nothing is spent on
+/// one but the proof. An answer that is not final ([`SolveStatus::Unresolved`]) is handed
+/// back too, with its valid bound, and no second search is started.
+pub fn solve_if_convex(
+    model: &ModelRepr,
+    opts: &SolveOptions,
+    prove_time: Option<Duration>,
+) -> Result<Option<Solution>, BuildRefusal> {
+    convex_only(model, opts, prove_time, None)
+}
+
+/// [`solve_if_convex`], or with `how` outer approximation, which takes the models with
+/// another exact method too.
+fn convex_only(
+    model: &ModelRepr,
+    opts: &SolveOptions,
+    prove_time: Option<Duration>,
+    how: Option<(&OaOptions, Option<&mut OaHook>)>,
+) -> Result<Option<Solution>, BuildRefusal> {
+    let started = Instant::now();
+    let expanded = one_per_scalar(model).transpose().map_err(|detail| {
+        let kind = RefusalKind::Array;
+        BuildRefusal { kind, detail }
+    })?;
+    let model = expanded.as_ref().unwrap_or(model);
+    if linear::is_linear(model) {
+        return Ok(None);
+    }
+    let folded = (check_nesting(model).is_err()).then(|| rewrite::chains_as_sums(model));
+    let model = folded.as_ref().unwrap_or(model);
+    check_nesting(model)?;
+    let deadline = opts.time_limit.map(|t| started + t);
+    let prove_by = match (deadline, prove_time.map(|t| started + t)) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    let watching = clock::watch(opts.interrupt.clone());
+    let answer = if_convex(model, opts, prove_by, deadline, how);
+    let interrupted = clock::raised();
+    drop(watching);
+    let mut answer = match answer {
+        // The proof was not done in its time.
+        Err(why) if why.kind == RefusalKind::Deadline => return Ok(None),
+        other => other?,
+    };
+    if let Some(s) = &mut answer {
+        if interrupted && matches!(s.status, SolveStatus::TimeLimit | SolveStatus::Unresolved) {
+            s.status = SolveStatus::Interrupted;
+        }
+    }
+    match discopt_core::operator::fault(model) {
+        Some(detail) => Err(BuildRefusal {
+            kind: RefusalKind::Operator,
+            detail,
+        }),
+        None => Ok(answer),
+    }
+}
+
+fn if_convex(
+    model: &ModelRepr,
+    opts: &SolveOptions,
+    prove_by: Option<Instant>,
+    deadline: Option<Instant>,
+    how: Option<(&OaOptions, Option<&mut OaHook>)>,
+) -> Result<Option<Solution>, BuildRefusal> {
+    let (more, outer) = (opts.extra, how.is_some());
+    let solve = |proven: ProvenConvex,
+                 model,
+                 how: Option<(_, Option<&mut OaHook>)>|
+     -> Result<Solution, BuildRefusal> {
+        let refusal = |kind| move |detail| BuildRefusal { kind, detail };
+        let mut local = PounceLocal::new(model)
+            .map_err(refusal(RefusalKind::Function))?
+            .with_options(&opts.local_options)
+            .map_err(refusal(RefusalKind::Option))?;
+        match how {
+            Some((how, hook)) => {
+                proven.outer_approximation(how, opts, Some(&mut local), deadline, hook)
+            }
+            None => proven.solve(opts, Some(&mut local), deadline),
+        }
+    };
+    if let Some(proven) = prove_convex_with(model, more, prove_by)? {
+        if !outer && products::linearized(model, prove_by).is_some() {
+            return Ok(None);
+        }
+        return solve(proven, model, how).map(Some);
+    }
+    if outer && is_empty(model, prove_by) {
+        let mut answer = unstarted(model, opts);
+        answer.method = SolveMethod::Convex;
+        answer.status = match answer.x {
+            None => SolveStatus::Infeasible,
+            Some(_) => SolveStatus::Unresolved,
+        };
+        return Ok(Some(answer));
+    }
+    let Some(other) = Rewritten::of(model, prove_by) else {
+        return Ok(None);
+    };
+    let Some(proven) = prove_convex_with(other.model(), more, prove_by)? else {
+        return Ok(None);
+    };
+    // The columns of the model as given come first, and all its points are points of the
+    // other form, so that the hook's rows hold there too.
+    let found = match how {
+        Some((how, Some(hook))) => {
+            let mut hook = |round: &OaRound<'_>| {
+                let mut reply = hook(&OaRound {
+                    bound: round.bound.map(|b| other.shift(b)),
+                    master_bound: other.shift(round.master_bound),
+                    points: round.points.clone(),
+                    ..*round
+                });
+                reply.bound = reply.bound.map(|b| other.shift(b));
+                reply
+            };
+            solve(proven, other.model(), Some((how, Some(&mut hook))))?
+        }
+        how => solve(proven, other.model(), how)?,
+    };
+    Ok(Some(other.judge(found, opts, deadline)))
+}
+
+/// The search on the box that [`pattern_bounds`] leaves. An optimal point of the smaller box
+/// is one of `model`.
+fn in_pattern_bounds(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRefusal> {
+    let started = Instant::now();
+    check_nesting(model)?;
+    // Most of the time is for the search.
+    let deadline = opts.time_limit.map(|t| started + t / 10);
+    let found = match pattern_bounds::tighten(model, deadline) {
+        Ok(Some(found)) => found,
+        Ok(None) => return search_nonlinear(model, &remaining(opts, started)),
+        Err(why) => {
+            // An expression this has no rule for; the search may have one.
+            if let Some(log) = &opts.log {
+                log.line(&format!("no bounds from whole rows: {why}"));
+            }
+            return search_nonlinear(model, &remaining(opts, started));
+        }
+    };
+    if let Some(log) = &opts.log {
+        log.line(&format!(
+            "bounds from whole rows: {} moved, {} variables in one period, {} open sides closed \
+             by the objective{}",
+            found.moved,
+            found.periods.len(),
+            found.dominated.len(),
+            if found.empty { ", no point" } else { "" }
+        ));
+    }
+    let mut rest = remaining(opts, started);
+    if found.empty {
+        let mut answer = unstarted(model, opts);
+        // A start within the tolerances says otherwise: then nothing is claimed.
+        answer.status = match answer.x {
+            None => SolveStatus::Infeasible,
+            Some(_) => return search_nonlinear(model, &rest),
+        };
+        return Ok(answer);
+    }
+    let mut own = model.clone();
+    for (v, (&l, &u)) in own.variables.iter_mut().zip(found.lo.iter().zip(&found.hi)) {
+        (v.lb[0], v.ub[0]) = (v.lb[0].max(l), v.ub[0].min(u));
+    }
+    if let Some(x) = &mut rest.start {
+        for &(j, turn) in &found.periods {
+            x[j] -= turn * ((x[j] - found.lo[j]) / turn).floor();
+        }
+        for &j in &found.dominated {
+            x[j] = x[j].clamp(own.variables[j].lb[0], own.variables[j].ub[0]);
+        }
+    }
+    search_nonlinear(&own, &rest)
+}
+
+/// The answer when the time ran out first: the caller's start, if it is a point.
+fn unstarted(model: &ModelRepr, opts: &SolveOptions) -> Solution {
+    let given = opts.start.as_deref().and_then(|s| {
+        let mut check = PointCheck::new(model).ok()?;
+        check.check(s).ok()
+    });
+    Solution {
+        method: SolveMethod::Spatial,
+        status: if clock::raised() {
+            SolveStatus::Interrupted
+        } else {
+            SolveStatus::TimeLimit
+        },
+        objective: given.as_ref().map(|p| p.objective),
+        solutions: usize::from(given.is_some()),
+        x: given.map(|p| p.x),
+        bound: None,
+        nodes: 0,
+        rejected_points: 0,
+        local_calls: 0,
+        local_improvements: 0,
+        local_iterations: 0,
+        root_bound: None,
+        infeasible_how: None,
+    }
+}
+
+fn search(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRefusal> {
+    let started = Instant::now();
+    let first = match linear::solve_linear(model, opts) {
+        Some(answer) => answer?,
+        None => match special(model, opts, started) {
+            Some(answer) => answer,
+            // Not before: the methods above know their models by variables without bounds.
+            None if opts.extra.pattern_bounds => {
+                return in_pattern_bounds(model, &remaining(opts, started))
+            }
+            None => return search_nonlinear(model, &remaining(opts, started)),
+        },
+    };
+    if first.status != SolveStatus::Unresolved {
+        return Ok(first);
+    }
+    // The LP engine could not decide. The others solve the model with POUNCE and an LP
+    // of their own.
+    let mut rest = remaining(opts, started);
+    rest.start = first.x.clone().or(rest.start);
+    let second = search_nonlinear(model, &rest);
+    Ok(second.map_or(first.clone(), |s| combine(first, s, model.objective_sense)))
+}
+
+/// The nonlinear models with a method of their own: polynomials over 0/1 variables, and
+/// products with such variables.
+fn special(model: &ModelRepr, opts: &SolveOptions, started: Instant) -> Option<Solution> {
+    if check_nesting(model).is_err() {
+        return None; // refused by name in the search
+    }
+    if let Some(answer) = boolean::solve_boolean(model, opts) {
+        return Some(answer);
+    }
+    let deadline = opts.time_limit.map(|t| started + t);
+    let Some((lowered, products)) = products::linearized_products(model, deadline) else {
+        // The convex method needs no help.
+        let lowered = (!is_convex_with(model, opts.extra, deadline))
+            .then(|| products::expanded(model, deadline))??;
+        return raced(model, &lowered, opts, started);
+    };
+    // The products of a convex row have a column each in the MILP, where nothing says that
+    // they are convex together.
+    let lowered = match opts.extra.root_cuts {
+        true => with_product_rows(
+            model,
+            with_tangents(model, lowered, opts, deadline),
+            products,
+            opts,
+        ),
+        false => lowered,
+    };
+    let mut inner = remaining(opts, started);
+    inner.start = inner.start.map(|s| lowered.extend(s));
+    let found = linear::solve_linear(lowered.model(), &inner)?.ok()?;
+    let mut found = lowered.judge(found, opts, deadline);
+    if found.x.is_none() && found.status != SolveStatus::Infeasible {
+        // A MILP far larger than the model may find nothing where the point 0 will do.
+        if let Some(p) = corner(model) {
+            (found.x, found.objective) = (Some(p.x), Some(p.objective));
+            found.solutions += 1;
+        }
+    }
+    Some(found)
+}
+
+/// `lowered` with rows over several of its products ([`root_cuts::product_rows`]), found in at
+/// most a seventh of the time. After `_relax/cycle_cuts.py` (#2590), where they helped on
+/// some models of graphs and hurt on dense ones.
+fn with_product_rows(
+    model: &ModelRepr,
+    lowered: Lowered,
+    products: Vec<Product>,
+    opts: &SolveOptions,
+) -> Lowered {
+    let limit = opts.time_limit.map(|t| Instant::now() + t / 7);
+    // The columns were there before the tangents, and keep their places.
+    let found = root_cuts::product_rows(lowered.model(), products, limit);
+    let rows = match found {
+        Ok(rows) => rows,
+        Err(why) => {
+            // The MILP engine has its own reader.
+            if let Some(log) = &opts.log {
+                log.line(&format!("no rows over products: {why}"));
+            }
+            return lowered;
+        }
+    };
+    if let Some(log) = &opts.log {
+        log.line(&format!("{} rows over products", rows.len()));
+    }
+    let mut w = Writer::new(lowered.model().clone());
+    for r in rows {
+        let terms: Vec<(usize, f64)> = r.cols.into_iter().zip(r.coeffs).collect();
+        w.row(&terms, f64::NEG_INFINITY, r.rhs, "products");
+    }
+    Lowered::rewritten(model.clone(), w.model)
+}
+
+/// `lowered` with the tangents of `model`'s rows and objective at the optimum of its continuous
+/// relaxation, if `model` is proven convex. They carry that relaxation's bound into the MILP. From
+/// `_relax/convex_tangent_rows.py` (#2487).
+fn with_tangents(
+    model: &ModelRepr,
+    lowered: Lowered,
+    opts: &SolveOptions,
+    deadline: Option<Instant>,
+) -> Lowered {
+    let point = || -> Option<(ProvenConvex, Vec<f64>)> {
+        let proven = prove_convex_with(model, opts.extra, deadline).ok()??;
+        let mut local = PounceLocal::new(model).ok()?;
+        let (lo, hi) = proven.bounds();
+        let left = deadline.map_or(FIRST_MAX, |d| d.saturating_duration_since(Instant::now()));
+        let x = local.solve(&box_centre(lo, hi), lo, hi, FIRST_MAX.min(left / 4))?;
+        // A poor point only gives a weak tangent.
+        let x = (x.iter().zip(lo.iter().zip(hi))).map(|(x, (&l, &u))| x.max(l).min(u));
+        let x: Vec<f64> = x.collect();
+        x.iter().all(|v| v.is_finite()).then_some((proven, x))
+    };
+    let Some((proven, x)) = point() else {
+        return lowered;
+    };
+    let (rows, goal) = proven.tangents(&x);
+    let mut w = Writer::new(lowered.model().clone());
+    let objective = w.model.objective;
+    for (terms, rhs) in rows {
+        w.row(&terms, f64::NEG_INFINITY, rhs, "tangent");
+    }
+    if let Some((terms, constant)) = goal {
+        // `sign * objective - terms >= constant`
+        let up = model.objective_sense == ObjectiveSense::Minimize;
+        let own: Vec<(usize, f64)> = (terms.iter())
+            .map(|&(j, c)| (j, if up { -c } else { c }))
+            .collect();
+        let (least, most) = match up {
+            true => (constant, f64::INFINITY),
+            false => (f64::NEG_INFINITY, -constant),
+        };
+        w.whole_row(
+            &own,
+            Some(objective),
+            least,
+            most,
+            "tangent of the objective",
+        );
+    }
+    Lowered::rewritten(model.clone(), w.model)
+}
+
+/// A model with integer products or tables, as it is or as the MILP `lowered`. Either may be far
+/// better, and no feature of a model is known that tells (performance-plan sections 70
+/// and 82), so both get a slice of the time and the one with the smaller gap the rest.
+/// Each starts from the best point so far.
+fn raced(
+    model: &ModelRepr,
+    lowered: &Lowered,
+    opts: &SolveOptions,
+    started: Instant,
+) -> Option<Solution> {
+    let deadline = opts.time_limit.map(|t| started + t);
+    let sense = model.objective_sense;
+    let mut best: Option<Solution> = None;
+    // A slice without a point is measured with this one: the MILP is offered it as well.
+    let given = corner(model).map(|p| p.objective);
+    let mut run = |linear: bool, time: Option<Duration>| -> Option<(f64, bool)> {
+        let mut own = remaining(opts, started);
+        own.trial = time.is_some() && own.time_limit.is_none();
+        own.time_limit = match (own.time_limit, time) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        own.start = (best.as_ref()).and_then(|b| b.x.clone()).or(own.start);
+        let found = if linear {
+            own.start = own.start.map(|s| lowered.extend(s));
+            let found = linear::solve_linear(lowered.model(), &own)?.ok()?;
+            lowered.judge(found, &own, deadline)
+        } else {
+            search_nonlinear(model, &own).ok()?
+        };
+        let gap = match (found.objective.or(given), found.bound) {
+            (Some(v), Some(b)) => (v - b).abs() / v.abs().max(1.0),
+            _ => f64::INFINITY,
+        };
+        let done = matches!(
+            found.status,
+            SolveStatus::Optimal
+                | SolveStatus::Infeasible
+                | SolveStatus::Unbounded
+                | SolveStatus::Interrupted
+        );
+        best = Some(match best.take() {
+            Some(b) => combine(b, found, sense),
+            None => found,
+        });
+        Some((gap, done))
+    };
+    let slice = opts.time_limit.map_or(RACE_MAX, |t| RACE_MAX.min(t / 10));
+    let first = run(false, Some(slice));
+    if !first.is_some_and(|f| f.1) {
+        let second = run(true, Some(slice));
+        if !second.is_some_and(|s| s.1) {
+            let gap = |r: Option<(f64, bool)>| r.map_or(f64::INFINITY, |r| r.0);
+            // Without a point for the model as it is, the MILP: it looks for one in other ways.
+            let none = gap(first) == f64::INFINITY;
+            run(second.is_some() && (none || gap(second) < gap(first)), None);
+        }
+    }
+    best
+}
+
+/// The point of the box nearest 0 or its upper corner, whichever is the better of those
+/// that `model` accepts.
+fn corner(model: &ModelRepr) -> Option<CheckedPoint> {
+    let mut check = PointCheck::new(model).ok()?;
+    let ends = || (model.variables.iter()).flat_map(|v| v.lb.iter().zip(&v.ub));
+    let near: Vec<f64> = ends().map(|(&l, &u)| 0f64.max(l).min(u)).collect();
+    let far = (ends().zip(&near))
+        .map(|((_, &u), &x)| if u.is_finite() { u } else { x })
+        .collect();
+    let better = |a: &CheckedPoint, b: &CheckedPoint| match model.objective_sense {
+        ObjectiveSense::Minimize => a.objective < b.objective,
+        ObjectiveSense::Maximize => a.objective > b.objective,
+    };
+    ([near, far].iter())
+        .filter_map(|x| check.check(x).ok())
+        .reduce(|a, b| if better(&b, &a) { b } else { a })
+}
+
+fn search_nonlinear(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRefusal> {
+    let started = Instant::now();
+    if let Some(found) = fewer_columns(model, opts) {
+        return Ok(found);
+    }
+    search_as_is(model, &remaining(opts, started), true)
+}
+
+/// The search on the model without the columns that are another one or a number. `None`
+/// where there are none, or where its answer is not one for `model`.
+fn fewer_columns(model: &ModelRepr, opts: &SolveOptions) -> Option<Solution> {
+    let started = Instant::now();
+    check_nesting(model).ok()?;
+    let less = Arc::new(Shrunk::of(model)?);
+    let own = with_points_of(&less, remaining(opts, started));
+    let mut found = search_as_is(&less.model, &own, true).ok()?;
+    if let Some(x) = found.x.take() {
+        // A multiple of a variable may miss its own bounds by more than that one does.
+        let point = PointCheck::new(model).ok()?.check(&less.whole(&x)).ok()?;
+        (found.x, found.objective) = (Some(point.x), Some(point.objective));
+    }
+    Some(found)
+}
+
+/// `opts` with the caller's points in the columns of `less`.
+fn with_points_of(less: &Arc<Shrunk>, opts: SolveOptions) -> SolveOptions {
+    let to = Arc::clone(less);
+    SolveOptions {
+        start: opts.start.map(|x| less.part(&x)),
+        finder: opts.finder.map(|f| f.then(move |x| to.part(x))),
+        ..opts
+    }
+}
+
+/// The convex method if `model` is proven convex, else the spatial search, with `rewrite`
+/// on the model as [`Rewritten`] writes it.
+fn search_as_is(
+    model: &ModelRepr,
+    opts: &SolveOptions,
+    rewrite: bool,
+) -> Result<Solution, BuildRefusal> {
+    check_nesting(model)?;
+    let started = Instant::now();
+    let refusal = |kind| move |detail| BuildRefusal { kind, detail };
+    let mut local = PounceLocal::new(model)
+        .map_err(refusal(RefusalKind::Function))?
+        .with_options(&opts.local_options)
+        .map_err(refusal(RefusalKind::Option))?;
+    let Some(convex) = solve_convex(model, &remaining(opts, started), Some(&mut local))? else {
+        let rest = remaining(opts, started);
+        if !rewrite {
+            return spatial(model, &rest, &mut local);
+        }
+        let deadline = opts.time_limit.map(|t| started + t);
+        if let Some(first) = geometric::solve(model, false, &rest, &mut local) {
+            if first.status != SolveStatus::Unresolved {
+                return Ok(first);
+            }
+            let mut rest = remaining(opts, started);
+            rest.start = first.x.clone().or(rest.start);
+            let second = spatial(model, &rest, &mut local);
+            return Ok(second.map_or(first.clone(), |s| combine(first, s, model.objective_sense)));
+        }
+        if opts.extra.log_space {
+            // Half of the time: the form is better for some models and worse for others.
+            let mut half = remaining(opts, started);
+            half.time_limit = half.time_limit.map(|t| t / 2);
+            if let Some(first) = geometric::solve(model, true, &half, &mut local) {
+                if matches!(
+                    first.status,
+                    SolveStatus::Optimal | SolveStatus::Infeasible | SolveStatus::Interrupted
+                ) {
+                    return Ok(first);
+                }
+                let mut rest = remaining(opts, started);
+                rest.start = first.x.clone().or(rest.start);
+                let second = spatial(model, &rest, &mut local);
+                return Ok(
+                    second.map_or(first.clone(), |s| combine(first, s, model.objective_sense))
+                );
+            }
+        }
+        if let Some(other) = Rewritten::with_cones(model, deadline) {
+            if let Some(found) = as_convex(model, &other, &mut local, opts, started) {
+                let first = other.judge(found, opts, deadline);
+                if first.status != SolveStatus::Unresolved {
+                    return Ok(first);
+                }
+                let mut rest = remaining(opts, started);
+                rest.start = first.x.clone().or(rest.start);
+                let second = spatial(model, &rest, &mut local);
+                return Ok(
+                    second.map_or(first.clone(), |s| combine(first, s, model.objective_sense))
+                );
+            }
+        }
+        let Some(other) = Rewritten::of(model, deadline) else {
+            return spatial(model, &remaining(opts, started), &mut local);
+        };
+        // A number of the rewritten model may be too large for the search.
+        if let Ok(found) = search_as_is(other.model(), &remaining(opts, started), false) {
+            return Ok(other.judge(found, opts, deadline));
+        }
+        let rest = remaining(opts, started);
+        return spatial(model, &rest, &mut local);
+    };
+    if convex.status != SolveStatus::Unresolved {
+        return Ok(convex);
+    }
+    // Valid but open: the spatial search has the rest of the time, from there. It
+    // covers fewer functions.
+    let mut rest = remaining(opts, started);
+    rest.start = convex.x.clone().or(rest.start);
+    let Ok(spatial) = spatial(model, &rest, &mut local) else {
+        return Ok(convex);
+    };
+    Ok(combine(convex, spatial, model.objective_sense))
+}
+
+/// The spatial search, on half of the box for each change of sign the model allows.
+fn spatial(
+    model: &ModelRepr,
+    opts: &SolveOptions,
+    local: &mut PounceLocal,
+) -> Result<Solution, BuildRefusal> {
+    let started = Instant::now();
+    let half = symmetry::halved(model, opts.time_limit.map(|t| started + t));
+    let mut own = remaining(opts, started);
+    let Some(half) = half else {
+        return solve_spatial_with(model, &own, Some(local));
+    };
+    own.start = own.start.map(|x| match x.len() == model.n_vars {
+        true => half.mirror(x),
+        false => x,
+    });
+    solve_spatial_with(&half.model, &own, Some(local))
+}
+
+/// The convex method on `other`, a form of `model`; `None` where that is not proven
+/// convex.
+///
+/// It starts from a point `local` finds in `model` itself: a local solver has more trouble
+/// with the norms, and what it finds there may miss the tolerances of the rows as given.
+fn as_convex(
+    model: &ModelRepr,
+    other: &Rewritten,
+    local: &mut PounceLocal,
+    opts: &SolveOptions,
+    started: Instant,
+) -> Option<Solution> {
+    let form = other.model();
+    let deadline = opts.time_limit.map(|t| started + t);
+    if !is_convex_with(form, opts.extra, deadline) {
+        return None;
+    }
+    let mut rest = remaining(opts, started);
+    rest.time_limit = Some((rest.time_limit).map_or(FIRST_MAX, |t| FIRST_MAX.min(t / 4)));
+    let first = first_point(model, &rest, local).ok();
+    let mut rest = remaining(opts, started);
+    rest.start = first.and_then(|s| s.x).or(rest.start);
+    let mut local = (PounceLocal::new(form).ok()?)
+        .with_options(&opts.local_options)
+        .ok()?;
+    solve_convex(form, &rest, Some(&mut local)).ok()?
+}
+
+/// What an open search and the one that followed it, started from its point, say
+/// together.
+fn combine(first: Solution, mut second: Solution, sense: ObjectiveSense) -> Solution {
+    let closed = matches!(
+        second.status,
+        SolveStatus::Optimal | SolveStatus::Infeasible
+    );
+    if !closed {
+        second.bound = match (second.bound, first.bound, sense) {
+            (Some(a), Some(b), ObjectiveSense::Minimize) => Some(a.max(b)),
+            (Some(a), Some(b), ObjectiveSense::Maximize) => Some(a.min(b)),
+            (a, b, _) => a.or(b),
+        };
+    }
+    let better = |a: f64, b: f64| match sense {
+        ObjectiveSense::Minimize => a < b,
+        ObjectiveSense::Maximize => a > b,
+    };
+    if let (Some(a), Some(b), false) = (first.objective, second.objective, closed) {
+        if better(a, b) {
+            (second.x, second.objective) = (first.x.clone(), first.objective);
+        }
+    }
+    // The first search's checked point is a point of this model, whatever the second
+    // says.
+    if let (None, Some(x)) = (&second.x, &first.x) {
+        second.x = Some(x.clone());
+        second.objective = first.objective;
+        if closed {
+            second.status = SolveStatus::Unresolved;
+            second.bound = first.bound;
+        }
+    }
+    second.nodes += first.nodes;
+    second.rejected_points += first.rejected_points;
+    second.local_calls += first.local_calls;
+    second.local_improvements += first.local_improvements;
+    // Its best point is counted again as the start of the second search.
+    second.solutions += first
+        .solutions
+        .saturating_sub(usize::from(first.x.is_some()));
+    second
+}
+
+fn remaining(opts: &SolveOptions, started: Instant) -> SolveOptions {
+    let left = |t: std::time::Duration| t.saturating_sub(started.elapsed());
+    SolveOptions {
+        time_limit: opts.time_limit.map(left),
+        ..opts.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use discopt_core::expr::{
+        BinOp, ConstraintRepr, ConstraintSense, ExprArena, ExprNode, IndexSpec, MathFunc, VarInfo,
+    };
+
+    /// `min x[0] + 2 x[1]` over `exp(x) >= [2, 3]`, `x` one variable of two entries.
+    #[test]
+    fn an_array_model_is_solved_row_by_row() {
+        let mut arena = ExprArena::new();
+        let x = arena.add(ExprNode::Variable {
+            name: "x".into(),
+            index: 0,
+            size: 2,
+            shape: vec![2],
+        });
+        let entry = |arena: &mut ExprArena, i| {
+            let index = IndexSpec::Scalar(i);
+            arena.add(ExprNode::Index { base: x, index })
+        };
+        let (a, b) = (entry(&mut arena, 0), entry(&mut arena, 1));
+        let two = arena.add(ExprNode::Constant(2.0));
+        let binary = |op, left, right| ExprNode::BinaryOp { op, left, right };
+        let b = arena.add(binary(BinOp::Mul, two, b));
+        let objective = arena.add(binary(BinOp::Add, a, b));
+        let (func, args) = (MathFunc::Exp, vec![x]);
+        let exp = arena.add(ExprNode::FunctionCall { func, args });
+        let least = arena.add(ExprNode::ConstantArray(vec![2.0, 3.0], vec![2]));
+        let model = ModelRepr {
+            objective,
+            objective_sense: ObjectiveSense::Minimize,
+            constraints: vec![ConstraintRepr {
+                body: arena.add(binary(BinOp::Sub, exp, least)),
+                sense: ConstraintSense::Ge,
+                rhs: 0.0,
+                name: None,
+            }],
+            variables: vec![VarInfo {
+                name: "x".into(),
+                var_type: VarType::Continuous,
+                offset: 0,
+                size: 2,
+                shape: vec![2],
+                lb: vec![0.0; 2],
+                ub: vec![4.0; 2],
+            }],
+            n_vars: 2,
+            arena,
+        };
+        let s = solve(&model, &SolveOptions::default()).unwrap();
+        assert_eq!(s.status, SolveStatus::Optimal);
+        assert!((s.objective.unwrap() - (2f64.ln() + 2.0 * 3f64.ln())).abs() < 1e-3);
+        assert_eq!(s.x.unwrap().len(), 2);
+    }
+
+    fn answer(status: SolveStatus, objective: Option<f64>, bound: Option<f64>) -> Solution {
+        Solution {
+            method: SolveMethod::Linear,
+            status,
+            x: objective.map(|v| vec![v]),
+            objective,
+            bound,
+            nodes: 1,
+            rejected_points: 0,
+            local_calls: 0,
+            local_improvements: 0,
+            local_iterations: 0,
+            root_bound: None,
+            infeasible_how: None,
+            solutions: usize::from(objective.is_some()),
+        }
+    }
+
+    #[test]
+    fn a_second_search_adds_to_the_first() {
+        use SolveStatus::*;
+        let run = |a, b| combine(a, b, ObjectiveSense::Minimize);
+        // It closes what the first left open.
+        let s = run(
+            answer(Unresolved, Some(3.0), Some(1.0)),
+            answer(Optimal, Some(2.0), Some(2.0)),
+        );
+        assert_eq!(
+            (s.status, s.objective, s.bound),
+            (Optimal, Some(2.0), Some(2.0))
+        );
+        assert_eq!((s.nodes, s.solutions), (2, 1));
+        // The better bound stands.
+        let s = run(
+            answer(Unresolved, None, Some(1.0)),
+            answer(TimeLimit, None, Some(0.0)),
+        );
+        assert_eq!((s.status, s.bound), (TimeLimit, Some(1.0)));
+        // A checked point is not argued away.
+        let s = run(
+            answer(Unresolved, Some(3.0), Some(1.0)),
+            answer(Infeasible, None, None),
+        );
+        assert_eq!(
+            (s.status, s.objective, s.bound),
+            (Unresolved, Some(3.0), Some(1.0))
+        );
+    }
+}

@@ -1,0 +1,932 @@
+//! POUNCE as the search's local solver.
+//!
+//! The model's expressions are translated once into `pounce-nl`'s, which gives exact
+//! gradients and Hessians; each solve is then the same problem with another box and
+//! another start. Nothing here is trusted: the search checks every returned point on
+//! the model itself.
+
+use crate::lifted::{complete, Lifted, Use};
+use discopt_core::bnb::elementary::Elementary;
+use discopt_core::bnb::point_check::takes_several;
+use discopt_core::bnb::spatial_build::Func;
+use discopt_core::bnb::spatial_solve::LocalSolver;
+use discopt_core::expr::{
+    BinOp, ConstraintSense, ExprId, ExprNode, MathFunc, ModelRepr, ObjectiveSense, UnOp,
+};
+use pounce_nl::nl_reader::{
+    BinOp as PBin, CmpOp, Expr, NlProblem, NlProblemParts, NlTnlp, NlVariation, UnaryOp as PUn,
+};
+use pounce_rs::pounce_algorithm::application::{
+    default_backend_factory, feral_config_from_options, Ma57Config,
+};
+use pounce_rs::pounce_nlp::tnlp::{IndexStyle, SparsityRequest};
+use pounce_rs::pounce_restoration::resto_alg_builder::RestoAlgorithmBuilder;
+use pounce_rs::pounce_restoration::resto_inner_solver::{
+    make_default_restoration_factory_provider, InnerBackendFactoryFactory,
+};
+use pounce_rs::{ApplicationReturnStatus, IpoptApplication, TNLP};
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// POUNCE reads a bound of this size as absent.
+const OPEN: f64 = 1e20;
+/// Half the width an equality gets when POUNCE will not take it as one; half the
+/// smallest violation the point check allows.
+const EQUALITY_WIDTH: f64 = 5e-7;
+
+/// A model prepared for POUNCE.
+pub struct PounceLocal {
+    nlp: NlTnlp,
+    /// Uses of the caller's own operators; their columns and rows follow the model's.
+    uses: Vec<Use>,
+    n_vars: usize,
+    options: Vec<(String, String)>,
+    iterations: Cell<usize>,
+    /// The multipliers of the last run that converged: rows, lower and upper bounds.
+    last: RefCell<Option<Last>>,
+}
+
+/// Why POUNCE does not take an option.
+#[derive(Debug, PartialEq)]
+pub(crate) enum OptionFault {
+    Unknown,
+    Value(String),
+}
+
+/// Whether POUNCE takes `options` together, tried on a problem of one variable: some it
+/// refuses only when it starts.
+pub(crate) fn check_options(options: &[(String, String)]) -> Result<(), OptionFault> {
+    let app = IpoptApplication::new();
+    for (name, _) in options {
+        if name.contains('.') || app.registered_options().get_option(name).is_none() {
+            return Err(OptionFault::Unknown);
+        }
+        let name = name.to_ascii_lowercase();
+        // The first two groups would write to the terminal or to a file.
+        let writes = ["print", "output", "file", "timing", "dump", "debug"];
+        let writes = writes.iter().any(|w| name.contains(w)) || name.starts_with("derivative_test");
+        if writes || name == "max_wall_time" {
+            return Err(OptionFault::Value("the solver sets this itself".into()));
+        }
+    }
+    let x = || Box::new(Expr::Var(0));
+    let problem = NlProblem::from_expressions(NlProblemParts {
+        minimize: true,
+        objective: Expr::Binary(PBin::Mul, x(), x()),
+        obj_constant: 0.0,
+        constraints: vec![],
+        x_l: vec![-OPEN],
+        x_u: vec![OPEN],
+        x0: vec![1.0],
+        g_l: vec![],
+        g_u: vec![],
+        var_names: Vec::new(),
+        con_names: Vec::new(),
+    })
+    .and_then(NlTnlp::try_new)
+    .expect("a square is a problem");
+    let trial = PounceLocal {
+        nlp: problem,
+        uses: vec![],
+        n_vars: 1,
+        options: options.to_vec(),
+        iterations: Cell::new(0),
+        last: RefCell::new(None),
+    };
+    let case = NlVariation::default();
+    match trial.run(&case, Duration::from_secs(1)) {
+        Err(why) => Err(OptionFault::Value(why)),
+        Ok((status, _)) if refused(status) => Err(OptionFault::Value(format!("{status:?}"))),
+        Ok(_) => Ok(()),
+    }
+}
+
+/// Whether POUNCE did not start.
+fn refused(status: ApplicationReturnStatus) -> bool {
+    matches!(
+        status,
+        ApplicationReturnStatus::InvalidOption
+            | ApplicationReturnStatus::InvalidProblemDefinition
+            | ApplicationReturnStatus::InternalError
+    )
+}
+
+impl PounceLocal {
+    /// Translate `model`. `Err` names an expression that has no translation here.
+    pub fn new(model: &ModelRepr) -> Result<Self, String> {
+        let roots: Vec<ExprId> = std::iter::once(model.objective)
+            .chain(model.constraints.iter().map(|c| c.body))
+            .collect();
+        let mut bodies = Vec::new();
+        let mut uses = Vec::new();
+        translate(model, &roots, &mut bodies, &mut uses)?;
+        let constraints = bodies.split_off(1);
+        let n = model.n_vars + 2 * uses.len();
+        let objective = bodies.pop().expect("one body per root");
+        let side = |open: f64, when: fn(ConstraintSense) -> bool| -> Vec<f64> {
+            let value = |s, rhs| if when(s) { rhs } else { open };
+            (model.constraints.iter())
+                .map(|c| value(c.sense, c.rhs))
+                .chain(std::iter::repeat_n(0.0, 2 * uses.len()))
+                .collect()
+        };
+        let problem = NlProblem::from_expressions(NlProblemParts {
+            minimize: model.objective_sense == ObjectiveSense::Minimize,
+            objective,
+            obj_constant: 0.0,
+            constraints,
+            // Every solve brings its own box and start.
+            x_l: vec![-OPEN; n],
+            x_u: vec![OPEN; n],
+            x0: vec![0.0; n],
+            g_l: side(-OPEN, |s| s != ConstraintSense::Le),
+            g_u: side(OPEN, |s| s != ConstraintSense::Ge),
+            var_names: Vec::new(),
+            con_names: Vec::new(),
+        })?;
+        Ok(PounceLocal {
+            nlp: NlTnlp::try_new(problem)?,
+            uses,
+            n_vars: model.n_vars,
+            options: Vec::new(),
+            iterations: Cell::new(0),
+            last: RefCell::new(None),
+        })
+    }
+
+    /// Give POUNCE these options, by its own names, in every solve. `Err` when it does
+    /// not take them, or when one would make it write to the terminal or a file.
+    pub fn with_options(mut self, options: &[(String, String)]) -> Result<Self, String> {
+        if !options.is_empty() {
+            check_options(options).map_err(|why| match why {
+                OptionFault::Unknown => format!("POUNCE lacks one of {options:?}"),
+                OptionFault::Value(why) => why,
+            })?;
+        }
+        self.options = options.to_vec();
+        Ok(self)
+    }
+}
+
+impl LocalSolver for PounceLocal {
+    fn solve(&mut self, x0: &[f64], lo: &[f64], hi: &[f64], time: Duration) -> Option<Vec<f64>> {
+        let n = self.n_vars + 2 * self.uses.len();
+        let closed = |v: &[f64], open: f64| {
+            let mut v: Vec<f64> = v.iter().map(|b| b.clamp(-OPEN, OPEN)).collect();
+            v.resize(n, open);
+            v
+        };
+        let mut start = closed(x0, 0.0);
+        let rows = self.nlp.problem().g_l.len();
+        complete(&mut self.nlp, &self.uses, &mut start, rows);
+        let mut case = NlVariation {
+            x0: Some(start),
+            x_l: Some(closed(lo, -OPEN)),
+            x_u: Some(closed(hi, OPEN)),
+            ..NlVariation::default()
+        };
+        let run = |case: &NlVariation| {
+            self.run(case, time)
+                .unwrap_or_else(|why| panic!("POUNCE rejected an option: {why}"))
+        };
+        let (mut status, mut x) = run(&case);
+        if status == ApplicationReturnStatus::NotEnoughDegreesOfFreedom {
+            // POUNCE does not start when equalities outnumber the free variables, as
+            // redundant rows and fixed integers make them. A narrow range is not
+            // counted, and any point in it is one the model accepts.
+            let (mut below, mut above) = {
+                let p = self.nlp.problem();
+                (p.g_l.clone(), p.g_u.clone())
+            };
+            for (l, u) in below.iter_mut().zip(&mut above).filter(|(l, u)| l == u) {
+                *l -= EQUALITY_WIDTH;
+                *u += EQUALITY_WIDTH;
+            }
+            (case.g_l, case.g_u) = (Some(below), Some(above));
+            (status, x) = run(&case);
+        }
+        assert!(
+            // An `InternalError` can come from the numbers of one case.
+            !refused(status) || status == ApplicationReturnStatus::InternalError,
+            "POUNCE refused the problem it was given: {status:?}"
+        );
+        // Any other status is fine: the caller checks the last point itself.
+        x.map(|mut x| {
+            x.truncate(self.n_vars);
+            x
+        })
+    }
+
+    fn iterations(&self) -> usize {
+        self.iterations.get()
+    }
+
+    fn reduced_costs(&mut self) -> Option<Vec<f64>> {
+        let last = self.last.take()?;
+        let both = last.lower[..self.n_vars].iter().zip(&last.upper);
+        Some(both.map(|(l, u)| l - u).collect())
+    }
+
+    fn curvature(&mut self) -> Option<Vec<(usize, usize, f64)>> {
+        // The columns of a use of the caller's operator are none of the model.
+        if !self.uses.is_empty() {
+            return None;
+        }
+        let last = self.last.borrow();
+        let last = last.as_ref()?;
+        let mut nlp = self.nlp.clone();
+        let info = nlp.get_nlp_info()?;
+        entries(info.nnz_h_lag, info.index_style, &mut |mode| {
+            nlp.eval_h(Some(&last.x), true, 1.0, Some(&last.rows), true, mode)
+        })
+    }
+}
+
+/// The entries of a sparse matrix that `fill` writes, by row and column from 0.
+fn entries(
+    nnz: i32,
+    style: IndexStyle,
+    fill: &mut dyn FnMut(SparsityRequest<'_>) -> bool,
+) -> Option<Vec<(usize, usize, f64)>> {
+    let nnz = nnz as usize;
+    let (mut rows, mut cols) = (vec![0; nnz], vec![0; nnz]);
+    let mut values = vec![0.0; nnz];
+    let (irow, jcol) = (&mut rows[..], &mut cols[..]);
+    let fine = fill(SparsityRequest::Structure { irow, jcol })
+        && fill(SparsityRequest::Values {
+            values: &mut values,
+        });
+    let first = i32::from(style == IndexStyle::Fortran);
+    let at = |k: i32| (k - first) as usize;
+    let all = rows.iter().zip(&cols).zip(values);
+    fine.then(|| all.map(|((&r, &c), v)| (at(r), at(c), v)).collect())
+}
+
+/// The solution of the last run that converged, and its multipliers.
+struct Last {
+    x: Vec<f64>,
+    rows: Vec<f64>,
+    lower: Vec<f64>,
+    upper: Vec<f64>,
+}
+
+/// How far a second solve may end from the point it began at, relative.
+const SAME_POINT: f64 = 1e-3;
+/// How many times larger one of slack and multiplier must be for the other to count as 0.
+const FAR: f64 = 100.0;
+/// A pivot this small beside the largest entry of its row at the start counts as 0.
+const PIVOT: f64 = 1e-9;
+
+/// The solution of the square system `matrix`, by rows, or `None` if it is singular.
+fn solve_dense(matrix: &mut [f64], rhs: &mut [f64]) -> Option<Vec<f64>> {
+    let n = rhs.len();
+    for (row, b) in matrix.chunks_mut(n.max(1)).zip(rhs.iter_mut()) {
+        let most = row.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        if most == 0.0 || !most.is_finite() {
+            return None;
+        }
+        row.iter_mut().for_each(|v| *v /= most);
+        *b /= most;
+    }
+    for k in 0..n {
+        let best = (k..n).max_by(|&a, &b| {
+            let size = |i: usize| matrix[i * n + k].abs();
+            size(a).total_cmp(&size(b))
+        })?;
+        if matrix[best * n + k].abs() < PIVOT {
+            return None;
+        }
+        if best != k {
+            let (above, below) = matrix.split_at_mut(best * n);
+            above[k * n..(k + 1) * n].swap_with_slice(&mut below[..n]);
+            rhs.swap(k, best);
+        }
+        let (above, below) = matrix.split_at_mut((k + 1) * n);
+        let pivot = &above[k * n..];
+        for (i, row) in below.chunks_mut(n).enumerate() {
+            let f = row[k] / pivot[k];
+            if f != 0.0 {
+                for (v, p) in row[k..].iter_mut().zip(&pivot[k..n]) {
+                    *v -= f * p;
+                }
+                rhs[k + 1 + i] -= f * rhs[k];
+            }
+        }
+    }
+    for k in (0..n).rev() {
+        let row = &matrix[k * n..(k + 1) * n];
+        let known: f64 = (k + 1..n).map(|j| row[j] * rhs[j]).sum();
+        rhs[k] = (rhs[k] - known) / row[k];
+    }
+    Some(rhs.to_vec())
+}
+
+impl PounceLocal {
+    /// The multiplier of each row at the solution of the last call, above 0 where the upper
+    /// side holds the objective up; none if that did not converge.
+    pub(crate) fn row_multipliers(&self) -> Option<Vec<f64>> {
+        self.last.borrow().as_ref().map(|last| last.rows.clone())
+    }
+
+    /// [`LocalSolver::solve`] with the multipliers of the model's rows where it converged:
+    /// those of the objective as it is minimised, positive for an upper side that holds.
+    pub(crate) fn solve_dual(
+        &mut self,
+        x0: &[f64],
+        lo: &[f64],
+        hi: &[f64],
+        time: Duration,
+    ) -> Option<(Vec<f64>, Option<Vec<f64>>)> {
+        self.last = RefCell::new(None);
+        let x = self.solve(x0, lo, hi, time)?;
+        let own = self.nlp.problem().g_l.len() - 2 * self.uses.len();
+        let rows = self.last.take().map(|last| last.rows[..own].to_vec());
+        Some((x, rows.filter(|r| r.iter().all(|v| v.is_finite()))))
+    }
+
+    /// The multipliers of the rows of `model`, the one this was made from, and the
+    /// reduced costs of its variables, in its own sense: rates of the objective per unit
+    /// of a side or a bound. `None` when a solve from `x` does not converge.
+    pub(crate) fn multipliers(
+        &mut self,
+        x: &[f64],
+        model: &ModelRepr,
+        time: Duration,
+    ) -> Option<(Vec<f64>, Vec<f64>)> {
+        let lo: Vec<f64> = model.variables.iter().map(|v| v.lb[0]).collect();
+        let hi: Vec<f64> = model.variables.iter().map(|v| v.ub[0]).collect();
+        self.last = RefCell::new(None);
+        self.solve(x, &lo, &hi, time)?;
+        let last = self.last.take()?;
+        let sign = match model.objective_sense {
+            ObjectiveSense::Minimize => 1.0,
+            ObjectiveSense::Maximize => -1.0,
+        };
+        // POUNCE minimises `f + lambda g`, so a side that moves out by one gains `-lambda`.
+        let rows = last.rows[..model.constraints.len()].iter();
+        let rows = rows.map(|v| -sign * v).collect();
+        let reduced = last.lower[..self.n_vars].iter().zip(&last.upper);
+        Some((rows, reduced.map(|(l, u)| sign * (l - u)).collect()))
+    }
+
+    /// How the solution of `model`, the one this was made from, moves where it is `x`: the
+    /// rate of every variable per unit by which the sides of `rows` and the bounds of the
+    /// column `moved` move together. `None` when the solution there has no such rate, or
+    /// when a solve from `x` ends elsewhere.
+    ///
+    /// It solves the first-order conditions with the bounds and rows that hold with
+    /// equality (Fiacco 1983), a dense system.
+    pub(crate) fn rates(
+        &mut self,
+        x: &[f64],
+        model: &ModelRepr,
+        time: Duration,
+        rows: std::ops::Range<usize>,
+        moved: Option<usize>,
+    ) -> Option<Vec<f64>> {
+        let mut lo: Vec<f64> = model.variables.iter().map(|v| v.lb[0]).collect();
+        let mut hi: Vec<f64> = model.variables.iter().map(|v| v.ub[0]).collect();
+        self.last = RefCell::new(None);
+        self.solve(x, &lo, &hi, time)?;
+        let last = self.last.take()?;
+        let off = |(a, b): (&f64, &f64)| (a - b).abs() > SAME_POINT * b.abs().max(1.0);
+        if last.x.iter().zip(x).any(off) {
+            return None;
+        }
+        let n = last.x.len();
+        lo.resize(n, f64::NEG_INFINITY);
+        hi.resize(n, f64::INFINITY);
+        // What holds with equality, by which of slack and multiplier is far the larger.
+        let holds = |slack: f64, force: f64| match (slack.abs(), force.abs()) {
+            (s, f) if s > FAR * f => Some(false),
+            (s, f) if f > FAR * s => Some(true),
+            _ => None,
+        };
+        let mut free = Vec::new();
+        for j in 0..n {
+            let at = last.x[j];
+            let fixed = lo[j] == hi[j]
+                || (lo[j].is_finite() && holds(at - lo[j], last.lower[j])?)
+                || (hi[j].is_finite() && holds(hi[j] - at, last.upper[j])?);
+            if !fixed {
+                free.push(j);
+            }
+        }
+        let mut nlp = Lifted {
+            inner: self.nlp.clone(),
+            uses: self.uses.clone(),
+        };
+        let info = nlp.get_nlp_info()?;
+        let m = info.m as usize;
+        let mut g = vec![0.0; m];
+        let (below, above) = {
+            let p = self.nlp.problem();
+            (p.g_l.clone(), p.g_u.clone())
+        };
+        nlp.eval_g(&last.x, true, &mut g).then_some(())?;
+        let mut active = Vec::new();
+        for i in 0..m {
+            let slack = (g[i] - below[i]).min(above[i] - g[i]);
+            if below[i] == above[i] || holds(slack, last.rows[i])? {
+                active.push(i);
+            }
+        }
+        // [ H  A' ] [ dx      ]   [ -H_moved          ]
+        // [ A  0  ] [ dlambda ] = [ sides - A_moved   ]
+        let size = free.len() + active.len();
+        let mut place = vec![usize::MAX; n + m];
+        for (k, &j) in free.iter().enumerate() {
+            place[j] = k;
+        }
+        for (k, &i) in active.iter().enumerate() {
+            place[n + i] = free.len() + k;
+        }
+        // A bound moves its variable only where it holds.
+        let moved = moved.filter(|&j| place[j] == usize::MAX);
+        let mut matrix = vec![0.0; size * size];
+        let mut rhs = vec![0.0; size];
+        let mut put = |r: usize, c: usize, v: f64| {
+            if place[r] != usize::MAX {
+                if place[c] != usize::MAX {
+                    matrix[place[r] * size + place[c]] += v;
+                } else if Some(c) == moved {
+                    rhs[place[r]] -= v;
+                }
+            }
+        };
+        let style = info.index_style;
+        let (at, forces) = (&last.x[..], &last.rows[..]);
+        for (r, c, v) in entries(info.nnz_h_lag, style, &mut |mode| {
+            nlp.eval_h(Some(at), true, 1.0, Some(forces), true, mode)
+        })? {
+            put(r, c, v);
+            if r != c {
+                put(c, r, v);
+            }
+        }
+        for (r, c, v) in entries(info.nnz_jac_g, style, &mut |mode| {
+            nlp.eval_jac_g(Some(at), true, mode)
+        })? {
+            put(n + r, c, v);
+            put(c, n + r, v);
+        }
+        for i in rows {
+            if place[n + i] != usize::MAX {
+                rhs[place[n + i]] += 1.0;
+            }
+        }
+        let moves = solve_dense(&mut matrix, &mut rhs)?;
+        let mut out = vec![0.0; self.n_vars];
+        for (&j, v) in free.iter().zip(moves) {
+            if j < self.n_vars {
+                out[j] = v;
+            }
+        }
+        if let Some(j) = moved {
+            out[j] = 1.0;
+        }
+        Some(out)
+    }
+
+    /// Keep the multipliers of a converged run.
+    fn note(&self, status: ApplicationReturnStatus, nlp: &NlTnlp) {
+        let done = matches!(
+            status,
+            ApplicationReturnStatus::SolveSucceeded
+                | ApplicationReturnStatus::SolvedToAcceptableLevel
+        );
+        let (lambda, bounds) = (nlp.final_lambda(), nlp.final_bound_multipliers());
+        if let (true, Some(x), Some(l), Some((a, b))) = (done, nlp.final_x(), lambda, bounds) {
+            *self.last.borrow_mut() = Some(Last {
+                x: x.to_vec(),
+                rows: l.to_vec(),
+                lower: a.to_vec(),
+                upper: b.to_vec(),
+            });
+        }
+    }
+
+    fn run(
+        &self,
+        case: &NlVariation,
+        time: Duration,
+    ) -> Result<(ApplicationReturnStatus, Option<Vec<f64>>), String> {
+        let nlp = self
+            .nlp
+            .variant(case)
+            .expect("a case has one entry per variable and row");
+        let mut app = IpoptApplication::new();
+        let options = app.options_mut();
+        let defaults = [
+            options.set_integer_value("print_level", 0, true, true),
+            // The point is the product: keep it inside the declared bounds and rows.
+            options.set_numeric_value("bound_relax_factor", 0.0, true, true),
+            options.set_numeric_value("constr_viol_tol", 1e-8, true, true),
+            options.set_numeric_value("max_wall_time", time.as_secs_f64().max(1e-3), true, true),
+        ];
+        for r in defaults {
+            r.map_err(|e| e.message)?;
+        }
+        for (name, value) in &self.options {
+            let set = options.set_from_text(name, value, true);
+            set.map_err(|e| e.message)?;
+        }
+        app.initialize().map_err(|e| e.message)?;
+        // A bare application has no feasibility restoration: it gives up at the first
+        // step the line search rejects. POUNCE's own frontends install it like this.
+        let feral = feral_config_from_options(app.options());
+        let backend = move || -> InnerBackendFactoryFactory {
+            let feral = feral.clone();
+            Box::new(move || default_backend_factory(feral.clone(), Ma57Config::default()))
+        };
+        app.set_restoration_factory_provider(make_default_restoration_factory_provider(
+            RestoAlgorithmBuilder::new(),
+            app.algorithm_builder_from_options(),
+            backend,
+        ));
+        let (status, x) = if self.uses.is_empty() {
+            let nlp = Rc::new(RefCell::new(nlp));
+            let status = app.optimize_tnlp(Rc::clone(&nlp) as Rc<RefCell<dyn TNLP>>);
+            self.note(status, &nlp.borrow());
+            let x = nlp.borrow().final_x().map(<[f64]>::to_vec);
+            (status, x)
+        } else {
+            let nlp = Rc::new(RefCell::new(Lifted {
+                inner: nlp,
+                uses: self.uses.clone(),
+            }));
+            let status = app.optimize_tnlp(Rc::clone(&nlp) as Rc<RefCell<dyn TNLP>>);
+            self.note(status, &nlp.borrow().inner);
+            let x = nlp.borrow().inner.final_x().map(<[f64]>::to_vec);
+            (status, x)
+        };
+        let steps = usize::try_from(app.statistics().iteration_count).unwrap_or(0);
+        self.iterations.set(self.iterations.get() + steps);
+        Ok((status, x))
+    }
+}
+
+/// Append to `out` the expressions of `roots`, then the two rows of every use of a
+/// caller's operator, which `found` lists. A node several parents read becomes one shared
+/// subexpression, so a shared DAG stays the size it is.
+fn translate(
+    model: &ModelRepr,
+    roots: &[ExprId],
+    out: &mut Vec<Expr>,
+    found: &mut Vec<Use>,
+) -> Result<(), String> {
+    let arena = &model.arena;
+    let mut uses = vec![0u32; arena.len()];
+    let mut stack: Vec<ExprId> = roots.to_vec();
+    while let Some(id) = stack.pop() {
+        uses[id.0] += 1;
+        if uses[id.0] == 1 {
+            stack.extend(operands(arena.get(id))?);
+        }
+    }
+    // The arena stores operands before their operators, so one ascending pass has
+    // every operand ready, with no recursion on a long sum.
+    let mut done: Vec<Option<Expr>> = vec![None; arena.len()];
+    let mut rows = Vec::new();
+    for k in 0..arena.len() {
+        if uses[k] == 0 {
+            continue;
+        }
+        let node = arena.get(ExprId(k));
+        let own = match node {
+            ExprNode::FunctionCall { func, args } => match Func::of(*func) {
+                Some(Func::Custom(op)) => Some((op, args[0])),
+                _ => None,
+            },
+            _ => None,
+        };
+        let e = if let Some((op, argument)) = own {
+            let t = model.n_vars + 2 * found.len();
+            let less = |e| Expr::Unary(PUn::Neg, Box::new(e));
+            let argument = take(&mut done, &uses, argument)?;
+            rows.push(Expr::Sum(vec![argument, less(Expr::Var(t))]));
+            rows.push(Expr::Var(t + 1));
+            found.push(Use {
+                op: op.get(),
+                t,
+                row: model.constraints.len() + 2 * found.len(),
+            });
+            Expr::Var(t + 1)
+        } else {
+            build(node, model, &mut |id| take(&mut done, &uses, id))?
+        };
+        let leaf = matches!(e, Expr::Const(_) | Expr::Var(_));
+        done[k] = Some(if uses[k] > 1 && !leaf {
+            Expr::Cse(Arc::new(e))
+        } else {
+            e
+        });
+    }
+    for &r in roots {
+        out.push(take(&mut done, &uses, r)?);
+    }
+    out.extend(rows);
+    Ok(())
+}
+
+/// A finished operand: moved out at its only use, else another reference to it.
+fn take(done: &mut [Option<Expr>], uses: &[u32], id: ExprId) -> Result<Expr, String> {
+    let slot = &mut done[id.0];
+    let e = if uses[id.0] == 1 {
+        slot.take()
+    } else {
+        slot.clone()
+    };
+    e.ok_or_else(|| "an expression that precedes its operands".into())
+}
+
+fn operands(node: &ExprNode) -> Result<Vec<ExprId>, String> {
+    Ok(match node {
+        ExprNode::Constant(_) | ExprNode::Variable { size: 1, .. } => vec![],
+        ExprNode::ConstantArray(v, _) | ExprNode::Parameter { value: v, .. } if v.len() == 1 => {
+            vec![]
+        }
+        ExprNode::BinaryOp { left, right, .. } => vec![*left, *right],
+        ExprNode::UnaryOp { operand, .. } => vec![*operand],
+        ExprNode::SumOver { terms } => terms.clone(),
+        ExprNode::FunctionCall { func, args } if Func::of(*func).is_some() && args.len() == 1 => {
+            args.clone()
+        }
+        ExprNode::FunctionCall { func, args } if takes_several(*func, args.len()) => args.clone(),
+        ExprNode::FunctionCall { func, .. } => return Err(format!("the function {func:?}")),
+        _ => return Err("an array-valued expression".into()),
+    })
+}
+
+/// `f(t)`, written so that neither the value nor a slope overflows on the way.
+fn elementary(f: Elementary, t: Expr) -> Expr {
+    let un = |op, e| Expr::Unary(op, Box::new(e));
+    let bin = |op, a, b| Expr::Binary(op, Box::new(a), Box::new(b));
+    let half = |e| bin(PBin::Mul, Expr::Const(0.5), e);
+    match f {
+        Elementary::Tan => un(PUn::Tan, t),
+        Elementary::Atan => un(PUn::Atan, t),
+        Elementary::Sinh => un(PUn::Sinh, t),
+        Elementary::Cosh => un(PUn::Cosh, t),
+        Elementary::Asin => un(PUn::Asin, t),
+        Elementary::Acos => un(PUn::Acos, t),
+        Elementary::Asinh => un(PUn::Asinh, t),
+        Elementary::Acosh => un(PUn::Acosh, t),
+        Elementary::Atanh => un(PUn::Atanh, t),
+        Elementary::Log1p => un(PUn::Log, Expr::Sum(vec![Expr::Const(1.0), t])),
+        // (1 + tanh(t / 2)) / 2
+        Elementary::Sigmoid => half(Expr::Sum(vec![Expr::Const(1.0), un(PUn::Tanh, half(t))])),
+        // (t + |t|) / 2 + ln(1 + e^-|t|)
+        Elementary::Softplus => {
+            let t = Expr::Cse(Arc::new(t));
+            let size = Expr::Cse(Arc::new(un(PUn::Abs, t.clone())));
+            let tail = un(PUn::Exp, un(PUn::Neg, size.clone()));
+            let tail = un(PUn::Log, Expr::Sum(vec![Expr::Const(1.0), tail]));
+            Expr::Sum(vec![half(Expr::Sum(vec![t, size])), tail])
+        }
+        Elementary::Sign => {
+            let t = Expr::Cse(Arc::new(t));
+            let is = |op| Expr::Compare(op, Box::new(t.clone()), Box::new(Expr::Const(0.0)));
+            bin(PBin::Sub, is(CmpOp::Gt), is(CmpOp::Lt))
+        }
+    }
+}
+
+fn build(
+    node: &ExprNode,
+    model: &ModelRepr,
+    take: &mut dyn FnMut(ExprId) -> Result<Expr, String>,
+) -> Result<Expr, String> {
+    Ok(match node {
+        ExprNode::Constant(v) => Expr::Const(*v),
+        ExprNode::ConstantArray(v, _) | ExprNode::Parameter { value: v, .. } => Expr::Const(v[0]),
+        ExprNode::Variable { index, .. } => Expr::Var(model.variables[*index].offset),
+        ExprNode::BinaryOp { op, left, right } => {
+            let (l, r) = (take(*left)?, take(*right)?);
+            // A left-leaning chain becomes one flat sum, however long.
+            let sum = |l: Expr, r: Expr| match l {
+                Expr::Sum(mut terms) => {
+                    terms.push(r);
+                    Expr::Sum(terms)
+                }
+                l => Expr::Sum(vec![l, r]),
+            };
+            let bin = |op, l, r| Expr::Binary(op, Box::new(l), Box::new(r));
+            match op {
+                BinOp::Add => sum(l, r),
+                BinOp::Sub => sum(l, Expr::Unary(PUn::Neg, Box::new(r))),
+                BinOp::Mul => bin(PBin::Mul, l, r),
+                BinOp::Div => bin(PBin::Div, l, r),
+                BinOp::Pow => bin(PBin::Pow, l, r),
+            }
+        }
+        ExprNode::UnaryOp { op, operand } => {
+            let op = match op {
+                UnOp::Neg => PUn::Neg,
+                UnOp::Abs => PUn::Abs,
+            };
+            Expr::Unary(op, Box::new(take(*operand)?))
+        }
+        ExprNode::FunctionCall { func, args } if takes_several(*func, args.len()) => {
+            let mut all = (args.iter().map(|&a| take(a))).collect::<Result<Vec<_>, _>>()?;
+            match func {
+                MathFunc::Min => Expr::MinList(all),
+                MathFunc::Max => Expr::MaxList(all),
+                _ => {
+                    let b = all.pop().expect("it takes two");
+                    let a = all.pop().expect("it takes two");
+                    Expr::Binary(PBin::CEntropy, Box::new(a), Box::new(b))
+                }
+            }
+        }
+        ExprNode::FunctionCall { func, args } => {
+            let un = |op, e| Expr::Unary(op, Box::new(e));
+            let t = take(args[0])?;
+            match Func::of(*func).expect("checked by `operands`") {
+                Func::Exp => un(PUn::Exp, t),
+                Func::Expm1 => Expr::Sum(vec![un(PUn::Exp, t), Expr::Const(-1.0)]),
+                Func::Log => un(PUn::Log, t),
+                Func::Log2 => Expr::Binary(
+                    PBin::Mul,
+                    Box::new(Expr::Const(std::f64::consts::LOG2_E)),
+                    Box::new(un(PUn::Log, t)),
+                ),
+                Func::Log10 => un(PUn::Log10, t),
+                Func::Sqrt => un(PUn::Sqrt, t),
+                Func::Sin => un(PUn::Sin, t),
+                Func::Cos => un(PUn::Cos, t),
+                Func::Tanh => un(PUn::Tanh, t),
+                Func::Erf => un(PUn::Erf, t),
+                Func::Custom(_) => unreachable!("`translate` makes it a column"),
+                Func::Abs => un(PUn::Abs, t),
+                Func::Entropy => un(PUn::XLogX, t),
+                Func::Elementary(e) => elementary(e, t),
+            }
+        }
+        ExprNode::SumOver { terms } => {
+            Expr::Sum(terms.iter().map(|&t| take(t)).collect::<Result<_, _>>()?)
+        }
+        _ => unreachable!("`operands` refused it"),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use discopt_core::bnb::point_check::PointCheck;
+    use discopt_core::nl_parser::{parse_nl, parse_nl_file};
+
+    fn corpus() -> Vec<(String, ModelRepr)> {
+        let dir = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../python/tests/data/minlplib_nl"
+        );
+        let mut files: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "nl"))
+            .collect();
+        files.sort();
+        files
+            .iter()
+            .map(|p| {
+                let name = p.file_stem().unwrap().to_string_lossy().into_owned();
+                (name, parse_nl_file(p.to_str().unwrap()).unwrap())
+            })
+            .collect()
+    }
+
+    /// Every expression means the same to POUNCE as to the model's own evaluator.
+    #[test]
+    fn the_translation_keeps_every_value() {
+        let (mut models, mut compared) = (0, 0);
+        for (name, m) in corpus() {
+            let Ok(mut local) = PounceLocal::new(&m) else {
+                continue;
+            };
+            models += 1;
+            for t in [0.3, 1.0, 1.7] {
+                let x: Vec<f64> = (0..m.n_vars).map(|j| t + 0.01 * (j % 7) as f64).collect();
+                let same = |a: f64, b: f64| {
+                    let scale = a.abs().max(b.abs()).max(1.0);
+                    (a.is_nan() && b.is_nan()) || a == b || (a - b).abs() <= 1e-9 * scale
+                };
+                let sign = match m.objective_sense {
+                    ObjectiveSense::Minimize => 1.0,
+                    ObjectiveSense::Maximize => -1.0,
+                };
+                let f = sign * local.nlp.eval_f(&x, true).unwrap();
+                assert!(same(f, m.evaluate_objective(&x)), "{name} objective");
+                let mut g = vec![0.0; m.constraints.len()];
+                assert!(local.nlp.eval_g(&x, true, &mut g));
+                for (i, &v) in g.iter().enumerate() {
+                    assert!(
+                        same(v, m.evaluate_expr(m.constraints[i].body, &x)),
+                        "{name} row {i}"
+                    );
+                }
+                compared += 1 + g.len();
+            }
+        }
+        assert!(models >= 20 && compared >= 1000, "{models} {compared}");
+    }
+
+    /// The corpus does not use every function, so each is compared here on its own.
+    #[test]
+    fn every_function_keeps_its_value() {
+        let nl = "g3 1 1 0\n 1 0 1 0 0\n 0 1\n 0 0\n 0 1 0\n 0 0 0 1\n 0 0 0 0 0\n 0 1\n 0 0\n \
+                  0 0 0 0 0\nO0 0\no2\nn3\nv0\nb\n0 0 10\nk0\nG0 1\n0 0\n";
+        for func in [
+            MathFunc::Exp,
+            MathFunc::Expm1,
+            MathFunc::Log,
+            MathFunc::Log2,
+            MathFunc::Log10,
+            MathFunc::Sqrt,
+            MathFunc::Sin,
+            MathFunc::Cos,
+            MathFunc::Tanh,
+            MathFunc::Erf,
+            MathFunc::Abs,
+            MathFunc::Entropy,
+        ] {
+            let mut m = parse_nl(nl).unwrap();
+            let args = vec![m.objective];
+            m.objective = m.arena.add(ExprNode::FunctionCall { func, args });
+            let mut local = PounceLocal::new(&m).unwrap();
+            for x in [0.1, 0.9, 2.3] {
+                let (f, want) = (
+                    local.nlp.eval_f(&[x], true).unwrap(),
+                    m.evaluate_objective(&[x]),
+                );
+                assert!(
+                    want.is_finite() && (f - want).abs() <= 1e-14 * want.abs().max(1.0),
+                    "{func:?} {f} {want}"
+                );
+            }
+        }
+    }
+
+    /// Every option a caller may set either works or is refused by `check_options`, at
+    /// POUNCE's own default. Words that write anything are refused by name.
+    #[test]
+    fn options_are_refused_before_a_solve() {
+        let ask = |name: &str, value: &str| check_options(&[(name.into(), value.into())]);
+        for (name, value) in [
+            ("tol", "1e-7"),
+            ("max_iter", "50"),
+            ("mu_strategy", "adaptive"),
+        ] {
+            assert_eq!(ask(name, value), Ok(()), "{name}");
+        }
+        for name in ["tolerance", "resto.tol", ""] {
+            assert_eq!(ask(name, "1"), Err(OptionFault::Unknown), "{name}");
+        }
+        for (name, value) in [
+            ("tol", "-1"),
+            ("tol", "small"),
+            ("max_iter", "1.5"),
+            ("mu_strategy", "fast"),
+            ("print_level", "5"),
+            ("output_file", "x"),
+            ("option_file_name", "x"),
+            ("max_wall_time", "1"),
+        ] {
+            let r = ask(name, value);
+            assert!(
+                matches!(r, Err(OptionFault::Value(_))),
+                "{name} {value} {r:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_local_solve_ends_at_a_point_the_model_accepts() {
+        // min (x-3)^2 + y with x*y >= 4 on [0, 10]^2: a curved row POUNCE has to
+        // follow, and a second solve with x fixed must respect that.
+        let nl = "g3 1 1 0\n 2 1 1 0 0\n 1 1\n 0 0\n 2 1 1\n 0 0 0 1\n 0 0 0 0 0\n 2 2\n 0 0\n \
+                  0 0 0 0 0\nC0\no2\nv0\nv1\nO0 0\no5\no0\nn-3\nv0\nn2\nr\n2 4\nb\n0 0 10\n\
+                  0 0 10\nk1\n1\nJ0 2\n0 0\n1 0\nG0 2\n0 0\n1 1\n";
+        let m = parse_nl(nl).unwrap();
+        let mut local = PounceLocal::new(&m).unwrap();
+        let mut check = PointCheck::new(&m).unwrap();
+        let second = Duration::from_secs(5);
+        let p = local
+            .solve(&[1.0, 1.0], &[0.0; 2], &[10.0; 2], second)
+            .unwrap();
+        let at = check.check(&p).unwrap();
+        // Stationary: 2(x-3) = 4/x^2, at x = 3.2017...
+        assert!(
+            (2.0 * (p[0] - 3.0) - 4.0 / (p[0] * p[0])).abs() < 1e-5,
+            "{p:?}"
+        );
+        assert!((p[0] * p[1] - 4.0).abs() < 1e-6);
+        let q = local
+            .solve(&[2.0, 1.0], &[2.0, 0.0], &[2.0, 10.0], second)
+            .unwrap();
+        assert_eq!(q[0], 2.0);
+        assert!((q[1] - 2.0).abs() < 1e-6 && check.check(&q).unwrap().objective > at.objective);
+    }
+}

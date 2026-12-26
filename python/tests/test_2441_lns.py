@@ -536,6 +536,7 @@ def test_tree_step_offers_only_verified_improvements(monkeypatch):
         assert src == "alns" and obj < inc_obj
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_on_runs_inside_the_native_solve_and_is_attributed(monkeypatch):
     # tspn08 solves on the native kernel in ~100 nodes; ALNS's 25 waiting nodes
     # are dropped so its node-20 slot fires.

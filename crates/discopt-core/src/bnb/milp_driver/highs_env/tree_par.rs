@@ -563,7 +563,13 @@ fn coordinate(
     let active = held.iter().sum::<i64>() + offers.len() as i64;
     let exhausted = infeasible || (active == 0);
     let closed = exhausted || gap_closed(lim, inc, lower.min(inc));
-    let node_room = (lim.max_nodes as i64).saturating_sub(nodes);
+    if !super::super::in_sub_mip() {
+        let (n, open) = (nodes.max(0) as usize, active.max(0) as usize);
+        crate::clock::report(n, open, lower.min(inc), inc.is_finite().then_some(inc));
+    }
+    let node_room = i64::try_from(lim.max_nodes)
+        .unwrap_or(i64::MAX)
+        .saturating_sub(nodes);
     let stop = if closed || unbounded {
         None
     } else if node_room < t as i64 {
@@ -646,6 +652,7 @@ pub(super) fn run(
     make_sub_mip: Option<SubMipFactory<'_>>,
 ) -> End {
     let t = env.ctx.opts.tree_threads;
+    env.shares_tree = true;
     let (ctx, lim) = (env.ctx, env.lim);
     let size = (ctx.m_w + ctx.n_w) as i64;
     env.eval.dom.backtrack_to_global();
@@ -678,7 +685,10 @@ pub(super) fn run(
         order: Mutex::new(Order {
             budget: epoch_budget(start.1, size, t),
             fair: (k / t) as i64,
-            node_share: (lim.max_nodes as i64).saturating_sub(start.0) / t as i64,
+            node_share: i64::try_from(lim.max_nodes)
+                .unwrap_or(i64::MAX)
+                .saturating_sub(start.0)
+                / t as i64,
             ..Order::default()
         }),
         shown: Barrier::new(t),
@@ -688,6 +698,7 @@ pub(super) fn run(
     let lift = |v: f64| tm.round_bound_up(v);
     let (mut end, mut stop) = (None, None);
     let mut epochs = 0u64;
+    let flag = crate::clock::watched();
     let tallies: Vec<Tally> = std::thread::scope(|scope| {
         let sh = &sh;
         let handles: Vec<_> = seeds
@@ -695,10 +706,14 @@ pub(super) fn run(
             .enumerate()
             .map(|(k, seed)| {
                 let w = k + 1;
+                let flag = flag.clone();
                 std::thread::Builder::new()
                     .name(format!("milp-tree-{w}"))
                     .stack_size(STACK)
-                    .spawn_scoped(scope, move || worker(ctx, lim, seed, make_sub_mip, sh, w))
+                    .spawn_scoped(scope, move || {
+                        let _f = crate::clock::watch(flag);
+                        worker(ctx, lim, seed, make_sub_mip, sh, w)
+                    })
                     .expect("spawn a tree worker")
             })
             .collect();
@@ -747,6 +762,7 @@ pub(super) fn run(
         super::super::RESTART_UB_SUSPEND.with(|c| c.set(held));
     }
     env.stop = stop;
+    env.shares_tree = false;
     crate::profile::incr(crate::profile::Ctr::HighsTreeForks);
     crate::profile::incr_by(crate::profile::Ctr::HighsTreeEpochs, epochs);
     #[cfg(test)]
@@ -1053,6 +1069,25 @@ mod tests {
             }
         }
         assert!(seen >= 3, "only {seen} forked solves hit the limit");
+    }
+
+    /// `usize::MAX` is no limit. Read as an `i64` it was -1, which ended the search at
+    /// its first merge.
+    #[test]
+    fn an_unlimited_node_count_is_not_negative_2610() {
+        let mut seed = 77u64;
+        let mut forked = 0;
+        for _ in 0..12 {
+            let p = knapsacks(&mut seed);
+            let (s, _) = solve(&p, &bare(p.ns, 1));
+            assert_eq!(s.status, MilpStatus::Optimal);
+            let mut o = bare(p.ns, 4);
+            o.max_nodes = usize::MAX;
+            let (r, forks) = solve(&p, &o);
+            check_same(&p, &s, &r);
+            forked += forks;
+        }
+        assert!(forked >= 6, "only {forked} forks");
     }
 
     /// What counts or stops across the whole search keeps it serial.

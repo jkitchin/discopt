@@ -25,6 +25,7 @@ use crate::bnb::dual_proof::{proof_with_global_lp, DualProofPool, PoolInsert, Pr
 use crate::bnb::kernel_mip_cuts::separate_mip_cuts;
 use crate::bnb::mccormick_patch as mc;
 use crate::bnb::minor_cuts::{collect_minor_blocks, separate_minors, MinorBlock};
+use crate::bnb::search_memory::Record;
 use crate::bnb::spatial_kernel::{
     assemble_node_lp_with_cuts, farkas_robust_all_nodes_enabled, solve_spatial_node_tol,
     solve_spatial_node_with_cuts, AssembledLp, EnvTerm, FixedRow, SpatialKernelSpec,
@@ -33,14 +34,19 @@ use crate::bnb::spatial_kernel::{
 use crate::bnb::spatial_propagate::{
     order_crossed_box, propagate_spec_fixpoint, propagate_spec_fixpoint_with_proofs, ProofRows,
 };
+use crate::bnb::spatial_solve::box_centre;
 use crate::bnb::uni_tangent_cuts::{collect_uni_atoms, UniAtom};
 use crate::lp::basis::Basis;
 use crate::lp::simplex::{LpStatus, SimplexOptions};
 use crate::numeric::clamp_ordered;
+use crate::presolve::directed::{add_down, next_down, next_up};
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
+
+/// An end of a box beyond this is open.
+const LP_INF: f64 = 1e20;
 
 /// An open B&B node in the best-bound frontier: its box and the inherited lower
 /// bound `pb` (the parent's rigorous bound, a valid lower bound for this region).
@@ -81,6 +87,8 @@ struct QNode {
     /// this node's box; only those [`NodeCuts`] marks global hold on the spec's
     /// global box (#2686).
     cuts: NodeCuts,
+    /// Its place in the [`Record`], 0 without one.
+    side: u32,
 }
 
 /// #2686: a node's cut block, in LP row order, with each cut's scope. Every cut is
@@ -300,6 +308,12 @@ pub enum TreeStatus {
 /// the certificate the kernel had stopped on. The gap itself is offset-invariant.
 #[inline]
 fn gap_closed(bound: f64, inc: f64, config: &SpatialTreeConfig) -> bool {
+    // An unknown bound closes nothing. With `gap_tol = inf` every test below reads
+    // `inf <= inf` on it, and a root holding an initial incumbent came back
+    // `Optimal` after 0 nodes (#2610).
+    if bound == f64::NEG_INFINITY {
+        return false;
+    }
     let absolute_closed = bound >= inc - config.gap_tol; // false on NaN
     if !absolute_closed {
         return false;
@@ -366,6 +380,10 @@ pub struct SpatialTreeConfig {
     /// improved. Soundness requires the value to genuinely be attained by a
     /// feasible point.
     pub initial_incumbent: Option<f64>,
+    /// Also call the [`PrimalHook`] at nodes 1, 2, 4, 8, ... when the LP point is
+    /// fractional on an integer column. For a hook that repairs the integers rather
+    /// than rounding them (`spatial_solve`); a rounding hook fails there (#1990).
+    pub hook_fractional_points: bool,
     /// Extra wall-clock time this search may take when [`Self::deadline`] expires —
     /// but ONLY if it already holds an incumbent (#917).
     ///
@@ -721,6 +739,7 @@ impl Default for SpatialTreeConfig {
             run_propagation: true,
             propagation_rounds: 15,
             initial_incumbent: None,
+            hook_fractional_points: false,
             incumbent_time_extension: None,
             bound_time_extension: None,
             stall_time: None,
@@ -1313,6 +1332,53 @@ pub fn solve_spatial_tree_lns(
     solve_spatial_tree_proved(spec, config, opts, hook, value_fn, observer, lns_hook, None)
 }
 
+/// Where the search stands before a node, for a [`WatchFn`] (internal units).
+#[derive(Clone, Copy, Debug)]
+pub struct TreeProgress {
+    /// Nodes processed so far.
+    pub node_count: usize,
+    /// Nodes still open, the next one included.
+    pub open_nodes: usize,
+    /// The global lower bound.
+    pub bound: f64,
+    /// The incumbent value.
+    pub incumbent: Option<f64>,
+}
+
+/// Asked before every node (#2610): `true` stops the search the way the deadline
+/// does, with [`TreeStatus::TimeLimit`] and a valid bound.
+pub type WatchFn<'a> = dyn FnMut(&TreeProgress) -> bool + 'a;
+
+/// [`solve_spatial_tree_with_hooks`] with a [`WatchFn`].
+pub fn solve_spatial_tree_watched(
+    spec: &SpatialKernelSpec,
+    config: &SpatialTreeConfig,
+    opts: &SimplexOptions,
+    hook: Option<&mut PrimalHook<'_>>,
+    value_fn: Option<&mut IncumbentValueFn<'_>>,
+    watch: Option<&mut WatchFn<'_>>,
+) -> SpatialTreeResult {
+    solve_spatial_tree_recorded(spec, config, opts, hook, value_fn, watch, None)
+}
+
+/// [`solve_spatial_tree_watched`] that writes its splits and leaves to `record` (#2610). If
+/// that holds the leaves of an earlier search, the root is solved again, for its cuts and
+/// its basis, and then these leaves are open in place of its two children.
+pub(crate) fn solve_spatial_tree_recorded(
+    spec: &SpatialKernelSpec,
+    config: &SpatialTreeConfig,
+    opts: &SimplexOptions,
+    hook: Option<&mut PrimalHook<'_>>,
+    value_fn: Option<&mut IncumbentValueFn<'_>>,
+    watch: Option<&mut WatchFn<'_>>,
+    record: Option<&mut Record>,
+) -> SpatialTreeResult {
+    let mut floor = FloorState::new(None, 0.0);
+    solve_tree(
+        spec, config, opts, hook, value_fn, None, None, None, &mut floor, watch, record,
+    )
+}
+
 /// A caller's exact emptiness proof for a node box (#2773), handed every column of
 /// the spec (`n_cols` each; the caller maps them to its model's columns): `true`
 /// only when no point of the caller's model lies in `[lo, hi]`, proved -- not when
@@ -1352,6 +1418,18 @@ struct FloorState<'a, 'b> {
     n_calls: usize,
 }
 
+impl<'a, 'b> FloorState<'a, 'b> {
+    fn new(hook: Option<&'a mut FloorHook<'b>>, first_after_s: f64) -> Self {
+        FloorState {
+            wait_s: hook.is_some().then_some(first_after_s),
+            hook,
+            since: Instant::now(),
+            floor: f64::NEG_INFINITY,
+            n_calls: 0,
+        }
+    }
+}
+
 /// [`solve_spatial_tree_proved`] with a [`FloorHook`] (#2894) whose first call comes
 /// after `first_after_s` seconds. The result's `bound` includes the floor. Also returns
 /// the best floor (`-inf` = none) and the number of calls.
@@ -1368,15 +1446,9 @@ pub fn solve_spatial_tree_floored(
     floor_hook: Option<&mut FloorHook<'_>>,
     first_after_s: f64,
 ) -> (SpatialTreeResult, f64, usize) {
-    let mut st = FloorState {
-        wait_s: floor_hook.is_some().then_some(first_after_s),
-        hook: floor_hook,
-        since: Instant::now(),
-        floor: f64::NEG_INFINITY,
-        n_calls: 0,
-    };
+    let mut st = FloorState::new(floor_hook, first_after_s);
     let mut res = solve_tree(
-        spec, config, opts, hook, value_fn, observer, lns_hook, box_proof, &mut st,
+        spec, config, opts, hook, value_fn, observer, lns_hook, box_proof, &mut st, None, None,
     );
     // Nothing better than both the floor and the incumbent exists.
     res.bound = res
@@ -1410,6 +1482,7 @@ pub fn solve_spatial_tree_proved(
     .0
 }
 
+/// The search behind every `solve_spatial_tree*`; a `None` hook changes nothing.
 #[allow(clippy::too_many_arguments)]
 fn solve_tree(
     spec: &SpatialKernelSpec,
@@ -1421,6 +1494,8 @@ fn solve_tree(
     mut lns_hook: Option<&mut LnsHook<'_>>,
     mut box_proof: Option<&mut BoxProofFn<'_>>,
     fl: &mut FloorState<'_, '_>,
+    mut watch: Option<&mut WatchFn<'_>>,
+    mut record: Option<&mut Record>,
 ) -> SpatialTreeResult {
     let mut n_lns_hook_calls = 0usize;
     let mut n_lns_hook_improvements = 0usize;
@@ -1493,7 +1568,7 @@ fn solve_tree(
     // whose bound climbs only slowly.
     let mut heap: BinaryHeap<QNode> = BinaryHeap::new();
     heap.push(QNode {
-        pb: f64::NEG_INFINITY,
+        pb: record.as_ref().map_or(f64::NEG_INFINITY, |r| r.known()),
         base: Rc::new(NodeBox {
             lo: spec.global_lo.clone(),
             hi: spec.global_hi.clone(),
@@ -1504,6 +1579,7 @@ fn solve_tree(
         basis: None,
         parent: None,
         cuts: NodeCuts::default(),
+        side: 0,
     });
     // #1913: per-column pseudocosts, `[down, up]` sums of per-unit bound gains and
     // their observation counts. Read only under `config.pseudocost_branching`.
@@ -1582,10 +1658,27 @@ fn solve_tree(
         basis: frontier_basis,
         parent: parent_id,
         cuts: inherited_cuts,
+        side,
     }) = plunge_next.take().or_else(|| heap.pop())
     {
-        if deadline.is_some_and(|d| Instant::now() >= d) && !extension_taken && incumbent.is_some()
-        {
+        // The node ends here with this bound (#2610).
+        macro_rules! ends {
+            ($bound:expr) => {
+                if let Some(r) = record.as_deref_mut() {
+                    r.leaf(side, $bound, incumbent);
+                }
+            };
+        }
+        // The search ends here and leaves this node and the others open.
+        macro_rules! stops {
+            () => {
+                ends!(parent_bound);
+                if let Some(r) = record.as_deref_mut() {
+                    heap.iter().for_each(|q| r.leaf(q.side, q.pb, incumbent));
+                }
+            };
+        }
+        if crate::clock::over(deadline) && !extension_taken && incumbent.is_some() {
             // #917: reclaim the caller's withheld #844 reserve, once, and only while
             // this search already holds an incumbent — the one state in which that
             // fallback provably has nothing to contribute. Purely additive: with no
@@ -1603,7 +1696,7 @@ fn solve_tree(
                 extension_s = ext.as_secs_f64();
             }
         }
-        if deadline.is_some_and(|d| Instant::now() >= d)
+        if crate::clock::over(deadline)
             && !bound_extension_taken
             && config.bound_time_extension.is_some()
         {
@@ -1632,12 +1725,22 @@ fn solve_tree(
             let gb = global_lb_closed.min(frontier).min(parent_bound);
             stalled = gb <= root_bound + 1e-9 * root_bound.abs().max(1.0);
         }
-        if stalled || deadline.is_some_and(|d| Instant::now() >= d) {
+        let stopped = watch.as_mut().is_some_and(|w| {
+            // Best-bound order: this node's inherited bound is the frontier's minimum.
+            w(&TreeProgress {
+                node_count,
+                open_nodes: heap.len() + 1,
+                bound: global_lb_closed.min(parent_bound),
+                incumbent,
+            })
+        });
+        if stopped || stalled || crate::clock::over(deadline) {
             // Global bound = min(closed regions, open frontier, this unprocessed
             // node). Every term is rigorous for its region, so the partial result
             // remains an honest certificate even though the gap is still open.
             let frontier = heap.iter().map(|n| n.pb).fold(f64::INFINITY, f64::min);
             let gb = global_lb_closed.min(frontier).min(parent_bound);
+            stops!();
             return SpatialTreeResult {
                 status: TreeStatus::TimeLimit,
                 incumbent,
@@ -1713,6 +1816,7 @@ fn solve_tree(
         if let Some(inc) = incumbent {
             if gap_closed(parent_bound.max(fl.floor), inc, config) {
                 global_lb_closed = global_lb_closed.min(parent_bound);
+                ends!(parent_bound);
                 continue;
             }
         }
@@ -1727,6 +1831,7 @@ fn solve_tree(
             // min defensively.
             let frontier = heap.iter().map(|n| n.pb).fold(f64::INFINITY, f64::min);
             let gb = global_lb_closed.min(frontier).min(parent_bound);
+            stops!();
             return SpatialTreeResult {
                 status: TreeStatus::NodeLimit,
                 incumbent,
@@ -1838,6 +1943,7 @@ fn solve_tree(
         if !live {
             let contrib = incumbent.unwrap_or(f64::INFINITY).max(parent_bound);
             global_lb_closed = global_lb_closed.min(contrib);
+            ends!(contrib);
             if node_count == 1 {
                 root_bound = contrib;
                 root_time_s = t_tree_start.elapsed().as_secs_f64();
@@ -2123,6 +2229,7 @@ fn solve_tree(
                     root_time_s = t_tree_start.elapsed().as_secs_f64();
                     root_status = "infeasible";
                 }
+                ends!(f64::INFINITY);
                 continue;
             }
             // #927: every OTHER non-Optimal status (`Numerical`, `IterLimit`,
@@ -2156,6 +2263,7 @@ fn solve_tree(
                 if gap_closed(parent_bound.max(fl.floor), inc, config) {
                     n_obj_floor_prunes += usize::from(obj_floor == parent_bound);
                     global_lb_closed = global_lb_closed.min(parent_bound);
+                    ends!(parent_bound);
                     if node_count == 1 {
                         root_bound = parent_bound;
                         root_time_s = t_tree_start.elapsed().as_secs_f64();
@@ -2163,6 +2271,43 @@ fn solve_tree(
                     }
                     continue;
                 }
+            }
+            // The caller's search for a first point needs no LP: without this a model whose
+            // LPs are all unbounded never got one (MINLPLib hhfair, 763 nodes).
+            if config.hook_fractional_points
+                && incumbent.is_none()
+                && node_count.is_power_of_two()
+                && !crate::clock::over(deadline)
+            {
+                if let Some(h) = hook.as_mut() {
+                    n_primal_hook_calls += 1;
+                    // `LP_INF` stands for an open end in the kernel's boxes.
+                    let open = |v: &[f64]| -> Vec<f64> {
+                        let end = |&v: &f64| match v.abs() >= LP_INF {
+                            true => v.signum() * f64::INFINITY,
+                            false => v,
+                        };
+                        v[..spec.n_cols].iter().map(end).collect()
+                    };
+                    let found = h(&box_centre(&open(&lo), &open(&hi)), None);
+                    if let Some((v, xp)) = found.filter(|(v, _)| v.is_finite()) {
+                        incumbent = Some(v);
+                        incumbent_x = xp;
+                        n_primal_hook_improvements += 1;
+                    }
+                }
+            }
+            // #2610: a row that the box misses by less than the LP can certify (3e-5 on a
+            // row of 65536) leaves every child undecided too. Empty in outward rounding,
+            // the region holds no point.
+            if fixed_box_is_empty(spec, &lo, &hi, config.int_tol) {
+                if node_count == 1 {
+                    root_bound = f64::INFINITY;
+                    root_time_s = t_tree_start.elapsed().as_secs_f64();
+                    root_status = "infeasible";
+                }
+                ends!(f64::INFINITY);
+                continue;
             }
             // #2773: every integer column fixed, so the integer split is spent and
             // only the continuous columns are left to split. Ask the caller for an
@@ -2178,6 +2323,7 @@ fn solve_tree(
                             root_time_s = t_tree_start.elapsed().as_secs_f64();
                             root_status = "infeasible";
                         }
+                        ends!(f64::INFINITY);
                         continue;
                     }
                 }
@@ -2186,6 +2332,21 @@ fn solve_tree(
                 root_bound = parent_bound;
                 root_time_s = t_tree_start.elapsed().as_secs_f64();
                 root_status = "undecided";
+            }
+            let before = record.as_deref_mut().map(Record::take_waiting);
+            if let Some(leaves) = before.filter(|l| !l.is_empty()) {
+                let r = record.as_deref_mut().expect("it held the leaves");
+                push_leaves(
+                    &mut heap,
+                    r,
+                    leaves,
+                    (&lo, &hi),
+                    parent_bound,
+                    incumbent,
+                    frontier_basis.clone(),
+                    inherited_cuts.clone(),
+                );
+                continue;
             }
             let split = widest_original_col(spec, &lo, &hi, &root_w, config.min_box_width);
             match split {
@@ -2214,10 +2375,12 @@ fn solve_tree(
                         inherited_cuts.clone(),
                         false,
                         None,
+                        record.as_deref_mut().map(|r| (r, side, incumbent)),
                     );
                 }
                 None => {
                     global_lb_closed = global_lb_closed.min(parent_bound);
+                    ends!(parent_bound);
                     closed_unproven = true;
                 }
             }
@@ -2268,6 +2431,7 @@ fn solve_tree(
             if gap_closed(bound.max(fl.floor), inc, config) {
                 n_obj_floor_prunes += usize::from(obj_floor == bound && node.bound < bound);
                 global_lb_closed = global_lb_closed.min(bound);
+                ends!(bound);
                 continue;
             }
         }
@@ -2287,6 +2451,7 @@ fn solve_tree(
             // the node's own safe LP bound as its region bound (never above +inf).
             if !order_crossed_box(&mut lo, &mut hi) {
                 global_lb_closed = global_lb_closed.min(node.bound.max(parent_bound));
+                ends!(node.bound.max(parent_bound));
                 continue;
             }
         }
@@ -2463,6 +2628,7 @@ fn solve_tree(
                             IncumbentPrice::Decline => {
                                 let frontier =
                                     heap.iter().map(|n| n.pb).fold(f64::INFINITY, f64::min);
+                                stops!();
                                 return SpatialTreeResult {
                                     status: TreeStatus::Declined,
                                     incumbent,
@@ -2518,6 +2684,22 @@ fn solve_tree(
                 if let Some(obj) = priced {
                     if incumbent.map(|inc| obj < inc - 1e-12).unwrap_or(true) {
                         incumbent = Some(obj);
+                        incumbent_x = x[..spec.n_cols].to_vec();
+                        accepted_lp_point = true;
+                    }
+                }
+            }
+        }
+        // #2610: a term worth more than the LP's infinity (`x^6` near `x = 5000`) has a
+        // column that stops short of it, so no point of the node is ever tight, and the
+        // search split boxes to its limit around an optimum it had at its root. The
+        // caller judges points against the model itself, and is asked about this one.
+        if int_ok && !terms_tight && config.hook_fractional_points && past_the_lp(spec, x) {
+            if let Some(f) = value_fn.as_mut() {
+                n_incumbent_value_calls += 1;
+                if let IncumbentPrice::Value(v) = f(x, dot(&spec.c, x)) {
+                    if v.is_finite() && incumbent.is_none_or(|inc| v < inc - 1e-12) {
+                        incumbent = Some(v);
                         incumbent_x = x[..spec.n_cols].to_vec();
                         accepted_lp_point = true;
                     }
@@ -2621,21 +2803,23 @@ fn solve_tree(
             if node_count.is_power_of_two() {
                 hook_armed = true;
             }
+            let due = node_count.is_power_of_two();
             let scheduled = if hook_has_int && hook_integral_points_enabled() {
-                hook_armed
-                    && (0..spec.n_orig).all(|j| {
-                        !spec.integrality[j] || (x[j] - x[j].round()).abs() <= config.int_tol
-                    })
-                    && hook_tried.insert(
-                        (0..spec.n_orig)
-                            .filter(|&j| spec.integrality[j])
-                            .map(|j| x[j].round() as i64)
-                            .collect::<Vec<i64>>(),
-                    )
+                (due && config.hook_fractional_points)
+                    || hook_armed
+                        && (0..spec.n_orig).all(|j| {
+                            !spec.integrality[j] || (x[j] - x[j].round()).abs() <= config.int_tol
+                        })
+                        && hook_tried.insert(
+                            (0..spec.n_orig)
+                                .filter(|&j| spec.integrality[j])
+                                .map(|j| x[j].round() as i64)
+                                .collect::<Vec<i64>>(),
+                        )
             } else {
                 node_count.is_power_of_two()
             };
-            if scheduled {
+            if scheduled && !(due && config.hook_fractional_points) {
                 hook_armed = false;
             }
             // #2894: a nearly feasible point that beats the incumbent.
@@ -2673,7 +2857,8 @@ fn solve_tree(
         // (every `lns_hook_every` nodes once an incumbent exists), plus node 1 so
         // the caller sees the root LP point.
         if config.lns_hook_every > 0
-            && (node_count == 1 || (node_count % config.lns_hook_every == 0 && incumbent.is_some()))
+            && (node_count == 1
+                || (node_count.is_multiple_of(config.lns_hook_every) && incumbent.is_some()))
         {
             if let Some(h) = lns_hook.as_mut() {
                 n_lns_hook_calls += 1;
@@ -2706,8 +2891,31 @@ fn solve_tree(
         if let Some(inc_now) = incumbent {
             if gap_closed(bound.max(fl.floor), inc_now, config) {
                 global_lb_closed = global_lb_closed.min(bound);
+                ends!(bound);
                 continue;
             }
+        }
+        // #2610: the leaves of the search before stand in for the root's children, with
+        // the root's cuts and basis, as those would have them.
+        let before = record.as_deref_mut().map(Record::take_waiting);
+        if let Some(leaves) = before.filter(|l| !l.is_empty()) {
+            let (cuts, basis) = binding_cuts(
+                spec.n_cols,
+                &node_cuts,
+                node.basis,
+                config.warm_start_children,
+            );
+            push_leaves(
+                &mut heap,
+                record.as_deref_mut().expect("it held the leaves"),
+                leaves,
+                (&lo, &hi),
+                bound,
+                incumbent,
+                basis.map(|b| Rc::new(FrontierBasis::pack(&b))),
+                cuts,
+            );
+            continue;
         }
         // fall through to branching (branch_col may be None: all terms tight — the
         // widest-column fallback below picks the split).
@@ -2732,6 +2940,11 @@ fn solve_tree(
         } else {
             None
         };
+        // #2610: the same where the LP takes the point and the caller does not.
+        if rejected_lp_point && fixed_box_is_empty(spec, &lo, &hi, config.int_tol) {
+            ends!(f64::INFINITY);
+            continue;
+        }
         // #1913: only a genuinely fractional pick feeds the pseudocosts; a #1938
         // near-integral column moves ~1e-6, which would inflate its per-unit gain.
         let int_frac = frac_int.map(|j| x[j] - x[j].floor());
@@ -2779,6 +2992,7 @@ fn solve_tree(
             // No branchable column: close with the honest rigorous bound. The region
             // is NOT shown empty (its LP was feasible), only too narrow to split.
             global_lb_closed = global_lb_closed.min(bound);
+            ends!(bound);
             closed_unproven = true;
             continue;
         };
@@ -2820,6 +3034,7 @@ fn solve_tree(
                 );
                 (&mut plunge_next, up)
             }),
+            record.as_deref_mut().map(|r| (r, side, incumbent)),
         );
     }
 
@@ -3096,6 +3311,38 @@ fn near_integral_col(spec: &SpatialKernelSpec, x: &[f64], lo: &[f64], hi: &[f64]
     best
 }
 
+/// Whether a row proves that `[lo, hi]`, with every integer column fixed, holds no point.
+fn fixed_box_is_empty(spec: &SpatialKernelSpec, lo: &[f64], hi: &[f64], int_tol: f64) -> bool {
+    let fixed = |j: usize| !spec.integrality[j] || hi[j] - lo[j] < 0.5;
+    let misses = |r: &FixedRow| row_misses_box(r, lo, hi, &spec.integrality, int_tol);
+    (0..spec.n_orig).all(fixed) && spec.fixed_rows.iter().any(misses)
+}
+
+/// Whether no point of `[lo, hi]` satisfies `row`, by more than the `1e-6` a reported point
+/// may miss a row by. The least activity is rounded down, so `true` is a proof. An integer
+/// column is held to the integers within `int_tol` of its box.
+fn row_misses_box(row: &FixedRow, lo: &[f64], hi: &[f64], integer: &[bool], int_tol: f64) -> bool {
+    let mut least = 0.0f64;
+    for (&j, &a) in row.cols.iter().zip(&row.coeffs) {
+        let end = match (a > 0.0, integer.get(j).copied().unwrap_or(false)) {
+            (true, true) => (lo[j] - int_tol).ceil(),
+            (true, false) => lo[j],
+            (false, true) => (hi[j] + int_tol).floor(),
+            (false, false) => hi[j],
+        };
+        if a == 0.0 {
+            continue;
+        }
+        if end.abs() >= 1e20 {
+            return false; // no bound on this side
+        }
+        // The product is within half an ulp of the exact one, or below the normal range.
+        let product = next_down(a * end) - f64::MIN_POSITIVE;
+        least = add_down(least, product);
+    }
+    least.is_finite() && least > next_up(row.rhs + 1e-6)
+}
+
 /// Push the two covering children of `[lo, hi]` split on `split_col` at `split_at`,
 /// each inheriting `pb` as its (valid) region lower bound. The two children cover
 /// the parent box exactly, so no feasible point is lost.
@@ -3114,6 +3361,7 @@ fn push_children(
     cuts: NodeCuts,
     record_spatial: bool,
     plunge: Option<(&mut Option<QNode>, bool)>,
+    record: Option<(&mut Record, u32, Option<f64>)>,
 ) {
     // #2892: the child on the plunge's side goes to its slot, the other to the heap.
     let (mut slot, slot_up) = match plunge {
@@ -3132,9 +3380,29 @@ fn push_children(
         lo: lo.to_vec(),
         hi: hi.to_vec(),
     });
+    let (down, up) = match is_int {
+        true => {
+            let f = (split_at - 0.5).floor();
+            (f, f + 1.0)
+        }
+        false => (split_at, split_at),
+    };
+    let sides = record.map_or((0, 0), |(r, side, incumbent)| {
+        let sides = r.split(side, split_col, down, up);
+        // A side that is not searched was cut off, perhaps with the incumbent.
+        if let (true, Some(v)) = (is_int, incumbent) {
+            if down < lo[split_col] - 1e-12 {
+                r.leaf(sides.0, v, incumbent);
+            }
+            if hi[split_col] < up - 1e-12 {
+                r.leaf(sides.1, v, incumbent);
+            }
+        }
+        sides
+    });
     if is_int {
         // integer: child1 x<=floor, child2 x>=ceil
-        let f = (split_at - 0.5).floor();
+        let f = down;
         if f >= lo[split_col] - 1e-12 {
             push(
                 false,
@@ -3147,6 +3415,7 @@ fn push_children(
                     basis: basis.clone(),
                     parent,
                     cuts: cuts.clone(),
+                    side: sides.0,
                 },
             );
         }
@@ -3162,6 +3431,7 @@ fn push_children(
                     basis: basis.clone(),
                     parent,
                     cuts: cuts.clone(),
+                    side: sides.1,
                 },
             );
         }
@@ -3186,6 +3456,7 @@ fn push_children(
                 basis: basis.clone(),
                 parent,
                 cuts: cuts.clone(),
+                side: sides.0,
             },
         );
         push(
@@ -3199,8 +3470,45 @@ fn push_children(
                 basis: basis.clone(),
                 parent,
                 cuts: cuts.clone(),
+                side: sides.1,
             },
         );
+    }
+}
+
+/// Open the leaves of an earlier search (#2610) inside the root's box `lo..hi`, whose
+/// bound is `pb`, with its cuts and basis.
+#[allow(clippy::too_many_arguments)]
+fn push_leaves(
+    heap: &mut BinaryHeap<QNode>,
+    record: &mut Record,
+    leaves: Vec<(u32, f64)>,
+    (lo, hi): (&[f64], &[f64]),
+    pb: f64,
+    incumbent: Option<f64>,
+    basis: Option<Rc<FrontierBasis>>,
+    cuts: NodeCuts,
+) {
+    for (side, bound) in leaves {
+        let (mut lo, mut hi) = (lo.to_vec(), hi.to_vec());
+        if !record.cut(side, &mut lo, &mut hi) {
+            // The root's box may leave this out only because of the incumbent.
+            if let Some(v) = incumbent {
+                record.leaf(side, v, incumbent);
+            }
+            continue;
+        }
+        heap.push(QNode {
+            pb: bound.max(pb),
+            base: Rc::new(NodeBox { lo, hi }),
+            fix: None,
+            br: None,
+            sbr: None,
+            basis: basis.clone(),
+            parent: Some(1),
+            cuts: cuts.clone(),
+            side,
+        });
     }
 }
 
@@ -3253,7 +3561,8 @@ fn spatial_split_point(xv: f64, lo: f64, hi: f64, config: &SpatialTreeConfig) ->
 /// mathopt6 (nine nested `sin`/`exp` atoms, most held at once) kept splitting the
 /// same column: 100,000 nodes, bound -3.442 against the optimum -3.30687; ranked by
 /// gap, certified in 775 nodes (measured on the #2421 merge). `tanh` straddling its
-/// inflection is held the same way.
+/// inflection is held the same way, and a function the caller supplies always: its rows
+/// depend on the box alone, so no cut can close its gap.
 fn uni_branch_gap(t: &UniTerm, x: &[f64], lo: &[f64], hi: &[f64], tol: f64) -> (f64, bool) {
     let gap = match t.true_value(x) {
         Some(v) => (x[t.w] - v).abs(),
@@ -3263,7 +3572,12 @@ fn uni_branch_gap(t: &UniTerm, x: &[f64], lo: &[f64], hi: &[f64], tol: f64) -> (
     if gap > tol
         && matches!(
             t.atom,
-            mc::Univariate::Sin | mc::Univariate::Cos | mc::Univariate::Tanh
+            mc::Univariate::Sin
+                | mc::Univariate::Cos
+                | mc::Univariate::Tanh
+                | mc::Univariate::Erf
+                | mc::Univariate::Custom(_)
+                | mc::Univariate::Elementary(_)
         )
     {
         let (t_lo, t_hi) = t.t_interval(lo, hi);
@@ -3654,7 +3968,7 @@ fn inference_init(
         if !is_int || (x[j] - x[j].round()).abs() <= config.int_tol || !inference.unobserved(j) {
             continue;
         }
-        if opts.deadline.is_some_and(|d| Instant::now() >= d) {
+        if crate::clock::over(opts.deadline) {
             return;
         }
         for up in [false, true] {
@@ -3888,7 +4202,7 @@ fn strong_branch_init(
         let f = x[j] - x[j].floor();
         let mut decided = true;
         for up in [false, true] {
-            if opts.deadline.is_some_and(|d| Instant::now() >= d) {
+            if crate::clock::over(opts.deadline) {
                 return n_lp;
             }
             let mut l2 = lo.to_vec();
@@ -4036,7 +4350,7 @@ fn separation_loop(
         if round < uni_rounds && !uni_tail_pays(&objs) {
             break;
         }
-        if opts.deadline.is_some_and(|d| Instant::now() >= d) {
+        if crate::clock::over(opts.deadline) {
             break;
         }
         // Each cut with whether it is a univariate tangent.
@@ -4214,7 +4528,7 @@ fn minor_cut_loop(
     let mut cur = node.clone();
     let mut stalls = 0usize;
     for _ in 0..config.minor_cut_rounds_root {
-        if spent > budget || opts.deadline.is_some_and(|d| Instant::now() >= d) {
+        if spent > budget || crate::clock::over(opts.deadline) {
             break;
         }
         let new = separate_minors(blocks, &cur.x, 1e-6, MINOR_CUTS_PER_ROUND);
@@ -4393,6 +4707,7 @@ fn mip_cut_loop(
             &cur.x,
             &cur.basis,
             per_round,
+            time_cap.map(|cap| t_start + cap),
         );
         if new.is_empty() {
             break;
@@ -4552,6 +4867,17 @@ fn binding_cuts(
         }
     });
     (NodeCuts::new(kept, kept_local), basis)
+}
+
+/// Whether some term is worth more at `x` than a column of the LP can hold.
+fn past_the_lp(spec: &SpatialKernelSpec, x: &[f64]) -> bool {
+    let far = |v: f64| v.abs() >= LP_INF;
+    let on = |cols: &[usize], coeffs: &[f64], c: f64| c + dot_form(cols, coeffs, x);
+    (spec.terms.iter()).any(|t| term_true_value(t, x).is_some_and(far))
+        || (spec.uni_terms.iter()).any(|t| t.true_value(x).is_some_and(far))
+        || (spec.blf_terms.iter()).any(|t| {
+            far(on(&t.a_cols, &t.a_coeffs, t.a_const) * on(&t.b_cols, &t.b_coeffs, t.b_const))
+        })
 }
 
 /// The largest McCormick gap `|x_aux − f(operands)|` over every lifted term at `x`
@@ -4792,6 +5118,7 @@ mod tests {
             cuts.clone(),
             false,
             None,
+            None,
         );
         assert_eq!(heap.len(), 2);
         assert!(heap
@@ -4821,6 +5148,7 @@ mod tests {
             cuts.clone(),
             false,
             None,
+            None,
         );
         let boxes = drain_boxes(&mut heap);
         assert_eq!(
@@ -4834,7 +5162,7 @@ mod tests {
         // An empty integer side is still not pushed: x in [0, 4], split at 4.5
         // gives x <= 4 (kept) and x >= 5 (empty, dropped).
         push_children(
-            &mut heap, &lo, &hi, 0, 4.5, 0.0, true, None, None, None, cuts, false, None,
+            &mut heap, &lo, &hi, 0, 4.5, 0.0, true, None, None, None, cuts, false, None, None,
         );
         assert_eq!(heap.len(), 1);
         let q = heap.pop().unwrap();
@@ -5649,6 +5977,7 @@ mod tests {
                         NodeCuts::default(),
                         true,
                         None,
+                        None,
                     );
                     let boxes = drain_boxes(&mut heap);
                     assert_eq!(boxes.len(), 2);
@@ -6036,6 +6365,21 @@ mod gap_criterion_tests {
     use super::*;
 
     #[test]
+    fn an_unknown_bound_closes_no_gap() {
+        for gap_tol in [1e-6, 1e300, f64::INFINITY] {
+            for rel_gap_tol in [1e-4, f64::INFINITY] {
+                let config = SpatialTreeConfig {
+                    gap_tol,
+                    rel_gap_tol,
+                    ..Default::default()
+                };
+                assert!(!gap_closed(f64::NEG_INFINITY, 3.0, &config));
+                assert!(gap_closed(3.0, 3.0, &config));
+            }
+        }
+    }
+
+    #[test]
     fn gap_closed_is_the_absolute_test_it_consolidates() {
         // `gap_closed` exists so the fathoming tests, the node-limit exit and
         // the terminal `Optimal` verdict cannot drift apart. It must therefore
@@ -6306,6 +6650,24 @@ mod gap_criterion_tests {
         assert!(d.node_count <= base.node_count);
     }
 
+    #[test]
+    fn a_row_misses_a_box_only_past_the_tolerance_of_a_point() {
+        let misses = |rhs: f64, hi: f64| {
+            let row = FixedRow {
+                cols: vec![0, 1],
+                coeffs: vec![-64.0, 63.0],
+                rhs,
+            };
+            row_misses_box(&row, &[0.0, 0.0], &[hi, 1.0], &[true, false], 1e-5)
+        };
+        assert!(misses(-65536.0 - 3e-5, 1024.0));
+        // What propagation leaves of an integer that the row pushes past its bound.
+        assert!(misses(-65536.0 - 3e-5, 1024.0 + 5e-7));
+        assert!(!misses(-65536.0 - 9e-7, 1024.0));
+        assert!(!misses(-65536.0, 1024.0));
+        assert!(!misses(-1e30, 1e20));
+    }
+
     /// #1938: a pricer that rejects a point whose binary sits within `int_tol` of
     /// an integer but whose integral realisation violates a big-M row must not
     /// stall the tree. `min -y*v - x + c*z + w` s.t. `x - M*z <= 0`,
@@ -6543,6 +6905,34 @@ mod gap_criterion_tests {
         assert_eq!(res_w.node_count, base.node_count);
         assert_eq!(res_w.incumbent, base.incumbent);
         assert_eq!(res_w.bound, base.bound);
+    }
+
+    /// Where every node LP is unbounded, the hook is still asked for a first point, at the
+    /// finite centre of the box.
+    #[test]
+    fn primal_hook_is_asked_where_the_lp_is_unbounded() {
+        let mut spec = xy_max_spec();
+        spec.global_lo.fill(-1e20);
+        spec.global_hi.fill(1e20);
+        spec.fixed_rows.clear();
+        let opts = SimplexOptions::default();
+        for asked in [false, true] {
+            let cfg = SpatialTreeConfig {
+                max_nodes: 2,
+                hook_fractional_points: asked,
+                ..SpatialTreeConfig::default()
+            };
+            let mut calls = 0usize;
+            let mut second = |x: &[f64], inc: Option<f64>| -> Option<(f64, Vec<f64>)> {
+                assert!(inc.is_none() && x.iter().all(|v| v.is_finite()), "{x:?}");
+                calls += 1;
+                (calls == 2).then(|| (-2.25, vec![1.5, 1.5, 2.25]))
+            };
+            let res = solve_spatial_tree_with_hook(&spec, &cfg, &opts, Some(&mut second));
+            assert_ne!(res.status, TreeStatus::Optimal);
+            assert_eq!(calls, if asked { 2 } else { 0 });
+            assert_eq!(res.incumbent, asked.then_some(-2.25));
+        }
     }
 
     /// #2092: the frontier memory budget ends the search like the node budget --

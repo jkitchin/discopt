@@ -12,7 +12,7 @@ use std::time::Instant;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() < 4 || (args.len() - 2) % 2 != 0 {
+    if args.len() < 4 || !(args.len() - 2).is_multiple_of(2) {
         eprintln!("usage: hfactor_replay <reps> <basis> <dump> [<basis> <dump> ...]");
         return ExitCode::from(2);
     }

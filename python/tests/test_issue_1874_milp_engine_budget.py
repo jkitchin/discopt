@@ -57,6 +57,7 @@ def _worse_feasible_first(n, out, a, kw):
     return ("feasible",) + tuple(out[1:]) if n == 1 else out
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_flag_on_default_cap_lets_the_clock_and_the_frontier_govern(monkeypatch):
     monkeypatch.setenv(FLAG, "1")
     calls = _spy(monkeypatch, _worse_feasible_first)
@@ -68,6 +69,7 @@ def test_flag_on_default_cap_lets_the_clock_and_the_frontier_govern(monkeypatch)
         assert isinstance(c["max_open_nodes"], int) and c["max_open_nodes"] >= 1000
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_explicit_max_nodes_is_one_total_over_both_runs(monkeypatch):
     monkeypatch.setenv(FLAG, "1")
     seen = {}
@@ -85,6 +87,7 @@ def test_explicit_max_nodes_is_one_total_over_both_runs(monkeypatch):
     assert calls[1]["max_nodes"] == 5000 - seen["nodes1"], (calls[1]["max_nodes"], seen)
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_run1_node_limit_with_a_verified_incumbent_is_kept(monkeypatch):
     """Run 1 hits a node budget holding a real point: under the flag the point is
     reported (uncertified, ``termination="node_limit"``) instead of deferring."""
@@ -103,6 +106,7 @@ def test_run1_node_limit_with_a_verified_incumbent_is_kept(monkeypatch):
     assert r.objective is not None
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_incumbent_reclaims_the_withheld_reserve(monkeypatch):
     """With an incumbent from run 1 the #917 extension goes to the re-entry: run 2's
     clock exceeds what was left of the (reduced) ``time_limit``. The extension is
@@ -127,6 +131,7 @@ def test_incumbent_reclaims_the_withheld_reserve(monkeypatch):
     assert calls[1]["time_limit_s"] > seen["time_limit"] - calls[0]["time_limit_s"] + 0.5 * ext
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_flag_off_is_the_legacy_budget(monkeypatch):
     monkeypatch.setenv(FLAG, "0")
     calls = _spy(monkeypatch, _worse_feasible_first)

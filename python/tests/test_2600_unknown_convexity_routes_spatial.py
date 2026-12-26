@@ -170,6 +170,7 @@ def _double_well() -> dm.Model:
 _DOUBLE_WELL_OPT = -3.513905038934
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_unknown_convexity_routes_to_spatial_bb(monkeypatch):
     calls = _force_unknown(monkeypatch)
     r = _double_well().solve(time_limit=30)

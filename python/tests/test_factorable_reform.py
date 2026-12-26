@@ -1077,6 +1077,7 @@ def test_tda_lift_is_exact_identity_feasible_sampling(monkeypatch):
 
 @pytest.mark.correctness
 @pytest.mark.slow
+@pytest.mark.usefixtures("other_routes")
 def test_tda_nvs09_root_bound_tightens(monkeypatch):
     """nvs09: the flag ON tightens the root bound >= 25 % relative vs OFF, and the
     ON bound never crosses the oracle (-43.134, min sense) — the TD-A acceptance.

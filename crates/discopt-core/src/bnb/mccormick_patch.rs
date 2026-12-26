@@ -66,6 +66,8 @@
 //! cost is `~3.6e-15` relative on every bound — below every tolerance the solver
 //! reasons with (abs `1e-6`, rel `1e-4`, integrality `1e-5`).
 
+use crate::bnb::elementary::Elementary;
+use crate::operator::OperatorId;
 use crate::presolve::fbbt;
 
 /// A single envelope inequality `sum(coeffs[k] * x[cols[k]]) <= rhs`.
@@ -641,9 +643,16 @@ pub enum Univariate {
     /// #2420: `f(t) = tanh(t)` -- concave on `t >= 0`, convex on `t <= 0`, no
     /// verdict on a box straddling 0 (`_curv_by_sign(False)`).
     Tanh,
+    /// #2610: the error function -- concave on `t >= 0`, convex on `t <= 0`, as `Tanh`.
+    Erf,
+    /// #2610: a function the caller supplies. Its own estimators, where it gives any,
+    /// are the envelope; no curvature is assumed.
+    Custom(OperatorId),
     /// #2780: `f(t) = exp(t) - 1`, convex everywhere, evaluated without the
     /// cancellation near `t = 0` (`_UNIVARIATE_FN["expm1"]`).
     Expm1,
+    /// #2610: a function with at most one inflection per branch.
+    Elementary(Elementary),
 }
 
 /// Whether the exponent `p` is an integer (`float(p).is_integer()` in Python).
@@ -672,7 +681,9 @@ impl Univariate {
             Univariate::Exp | Univariate::Expm1 | Univariate::XLogX | Univariate::Abs => {
                 Some(Curv::Convex)
             }
-            Univariate::Tanh => {
+            Univariate::Custom(_) => None,
+            Univariate::Elementary(e) => e.curvature(t_lo, t_hi),
+            Univariate::Tanh | Univariate::Erf => {
                 if t_lo >= 0.0 {
                     Some(Curv::Concave)
                 } else if t_hi <= 0.0 {
@@ -773,7 +784,10 @@ impl Univariate {
             }
             Univariate::Abs => t.abs(),
             Univariate::Tanh => t.tanh(),
+            Univariate::Erf => libm::erf(t),
+            Univariate::Custom(op) => op.get().value(t),
             Univariate::Expm1 => t.exp_m1(),
+            Univariate::Elementary(e) => e.f(t),
         }
     }
 
@@ -824,6 +838,9 @@ impl Univariate {
                     0.0
                 }
             }
+            Univariate::Custom(op) => op.get().derivative(t),
+            Univariate::Elementary(e) => e.fp(t),
+            Univariate::Erf => std::f64::consts::FRAC_2_SQRT_PI * (-t * t).exp(),
             // `1 - tanh(t)**2` (`_UNIVARIATE_FN["tanh"]`).
             Univariate::Tanh => {
                 let th = t.tanh();
@@ -858,12 +875,38 @@ pub fn affine_form_interval(
     (l, h)
 }
 
+/// `DISCOPT_KERNEL_HALF_OPEN_RANGE` (#2610): give `w = atom(t)` its range when one or
+/// both ends of `t` are infinite. Default ON (performance-plan section 259); `0` leaves
+/// `w` free there, as before.
+fn half_open_range_enabled() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| match std::env::var("DISCOPT_KERNEL_HALF_OPEN_RANGE") {
+        Err(_) => true,
+        Ok(v) => match v.trim() {
+            "" | "1" => true,
+            "0" => false,
+            other => panic!("DISCOPT_KERNEL_HALF_OPEN_RANGE={other:?} is not recognized (0|1)"),
+        },
+    })
+}
+
 /// #2421: aux bounds of `w = atom(t)` for `t in [t_lo, t_hi]`, outward widened.
 /// `(-inf, inf)` where the image is not finite or `t` leaves the atom's domain;
 /// the caller intersects only finite ends.
 pub fn univariate_t_aux_bounds(t_lo: f64, t_hi: f64, atom: Univariate) -> (f64, f64) {
+    let half_open = t_lo < t_hi && (t_lo == f64::NEG_INFINITY || t_hi == f64::INFINITY);
+    if half_open && half_open_range_enabled() {
+        // An open end still leaves a range: `1 / t <= 1e-6` for `t >= 1e6`.
+        return crate::bnb::spatial_build::atom_range(atom, (t_lo, t_hi));
+    }
     if let Univariate::Pow(p) = atom {
         return affine_pow_aux_bounds(1.0, 0.0, t_lo, t_hi, p);
+    }
+    if let Univariate::Custom(op) = atom {
+        return op.range((t_lo, t_hi));
+    }
+    if let Univariate::Elementary(e) = atom {
+        return e.range(t_lo, t_hi);
     }
     let open = (f64::NEG_INFINITY, f64::INFINITY);
     if !(t_lo.is_finite() && t_hi.is_finite()) || t_lo > t_hi {
@@ -928,7 +971,7 @@ pub fn univariate_t_aux_bounds(t_lo: f64, t_hi: f64, atom: Univariate) -> (f64, 
         Univariate::Sqrt | Univariate::Exp => (lo.max(0.0), hi),
         Univariate::ScaledExp(c) if c > 0.0 => (lo.max(0.0), hi),
         Univariate::ScaledExp(_) => (lo, hi.min(0.0)),
-        Univariate::Tanh => (lo.max(-1.0), hi.min(1.0)),
+        Univariate::Tanh | Univariate::Erf => (lo.max(-1.0), hi.min(1.0)),
         Univariate::Expm1 => (lo.max(-1.0), hi),
         _ => (lo, hi),
     }
@@ -991,6 +1034,36 @@ pub fn univariate_form_rows(
     }
     let flo = atom.f(t_lo);
     let fhi = atom.f(t_hi);
+    if let Univariate::Custom(op) = atom {
+        // `-w + slope*t <= -constant` from below, `w - slope*t <= constant` from above.
+        let op = op.get();
+        for at in [t_lo, 0.5 * (t_lo + t_hi), t_hi] {
+            let sides = [
+                (-1.0, op.line(true, t_lo, t_hi, at)),
+                (1.0, op.line(false, t_lo, t_hi, at)),
+            ];
+            for (s, line) in sides {
+                let Some((slope, constant)) = line else {
+                    continue;
+                };
+                let rhs = s * (constant + slope * cst);
+                let rhs = relaxed_rhs(
+                    rhs,
+                    envelope_1d_slack(slope, t_lo, t_hi, flo, fhi, cst, constant),
+                );
+                let mut rc = vec![w];
+                let mut rv = vec![s];
+                for (&j, &a) in cols.iter().zip(coeffs) {
+                    rc.push(j);
+                    rv.push(-s * slope * a);
+                }
+                if py_finite(rhs) && rv.iter().all(|&v| py_finite(v)) {
+                    out.push((rc, rv, rhs));
+                }
+            }
+        }
+        return true;
+    }
     if !(py_finite(flo) && py_finite(fhi)) {
         return false;
     }
@@ -1864,6 +1937,65 @@ pub fn bilinear_interval_aux_bounds(
 mod tests {
     use super::*;
 
+    /// Every value over a half-open argument is in its range, and the range closes in
+    /// where the function does.
+    #[test]
+    fn half_open_arguments_have_ranges() {
+        use Univariate::*;
+        let inf = f64::INFINITY;
+        let atoms = [
+            Sqrt,
+            Exp,
+            Expm1,
+            Log,
+            Log2,
+            Log10,
+            Tanh,
+            Erf,
+            Abs,
+            XLogX,
+            Sin,
+            Cos,
+            ScaledExp(2.0),
+            ScaledExp(-3.0),
+            Pow(-1.0),
+            Pow(-2.0),
+            Pow(0.5),
+            Pow(-0.5),
+            Pow(2.0),
+            Pow(3.0),
+            Pow(0.0),
+        ];
+        let mut checked = 0;
+        for atom in atoms {
+            for (lo, hi) in [
+                (-inf, inf),
+                (2.0, inf),
+                (0.0, inf),
+                (-1.0, inf),
+                (-inf, -2.0),
+            ] {
+                let (a, b) = univariate_t_aux_bounds(lo, hi, atom);
+                for k in -300..=300 {
+                    let t = f64::from(k).signum() * (f64::from(k).abs() / 20.0).exp_m1();
+                    let v = atom.f(t);
+                    if lo <= t && t <= hi && v.is_finite() {
+                        assert!(a <= v && v <= b, "{atom:?} [{lo}, {hi}]: f({t}) = {v}");
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked > 10_000, "{checked}");
+        assert!(univariate_t_aux_bounds(1e6, inf, Pow(-1.0)).1 <= 1.1e-6);
+        assert!(univariate_t_aux_bounds(-inf, -50.0, Exp).1 <= 1e-20);
+        use crate::bnb::elementary::Elementary as E;
+        for e in [E::Sigmoid, E::Softplus] {
+            assert!(univariate_t_aux_bounds(-800.0, -750.0, Elementary(e)).1 > 0.0);
+        }
+        assert!(univariate_t_aux_bounds(3.0, inf, Sqrt).0 > 1.7);
+    }
+
     fn lsq_residual(row: &(Vec<usize>, Vec<f64>, f64), x: &[f64]) -> f64 {
         row.0
             .iter()
@@ -2440,7 +2572,9 @@ mod tests {
         assert!(univariate_rows(0, 1, 1.0, 0.0, 2.0, 2.0, Univariate::Exp).is_none());
         assert!(aux1(Univariate::Log, 1.0, 0.0, 0.0, 2.0).is_none());
         assert!(aux1(Univariate::XLogX, 1.0, 0.0, -0.5, 2.0).is_none());
-        assert!(aux1(Univariate::Exp, 1.0, 0.0, f64::NEG_INFINITY, 1.0).is_none());
+        // A half-open box has no rows, but it has a range (#2610).
+        let (lo, hi) = aux1(Univariate::Exp, 1.0, 0.0, f64::NEG_INFINITY, 1.0).unwrap();
+        assert!(lo == 0.0 && (hi - 1f64.exp()).abs() < 1e-12);
     }
 
     /// xlogx on a box starting at its closed edge 0: the secant through (0, 0)
@@ -2461,7 +2595,7 @@ mod tests {
     /// and narrow, and with large magnitudes (the #956 guard's regime).
     #[test]
     fn kind5_hull_and_aux_contain_the_graph() {
-        let boxes: [(Univariate, f64, f64, f64, f64); 16] = [
+        let boxes: [(Univariate, f64, f64, f64, f64); 18] = [
             (Univariate::Exp, 1.0, 0.0, -3.0, 2.0),
             (Univariate::Exp, -0.5, 2.0, -40.0, 10.0),
             (Univariate::Exp, 1.0, 0.0, 30.0, 43.0),
@@ -2471,6 +2605,8 @@ mod tests {
             (Univariate::XLogX, 1.0, 0.0, 0.2, 40.0),
             (Univariate::XLogX, -2.0, 5.0, 0.0, 2.4),
             (Univariate::Tanh, 1.0, 0.0, 0.0, 5.0),
+            (Univariate::Erf, 1.0, 0.0, 0.0, 5.0),
+            (Univariate::Erf, 0.7, 1.0, -9.0, -2.0),
             (Univariate::Tanh, 1.0, 0.0, -9.0, -1e-3),
             (Univariate::Tanh, 0.1, 3.0, -20.0, 100.0),
             (Univariate::Tanh, 1.0, 0.0, 1e-9, 2e-9),

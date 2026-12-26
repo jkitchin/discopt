@@ -955,7 +955,7 @@ pub fn feasibility_jump_rows(
         c,
         is_int,
     };
-    let stop = || deadline.is_some_and(|d| std::time::Instant::now() >= d);
+    let stop = || crate::clock::over(deadline);
     feasibility_jump(&model, start, stop)
 }
 

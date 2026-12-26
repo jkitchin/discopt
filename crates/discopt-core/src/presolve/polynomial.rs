@@ -810,7 +810,7 @@ fn power_via_squaring(
     }
     let half = power_via_squaring(model, stats, var_bounds, aux_cache, base, n / 2);
     let squared = get_or_make_aux(model, stats, var_bounds, aux_cache, half, half);
-    if n % 2 == 0 {
+    if n.is_multiple_of(2) {
         squared
     } else {
         get_or_make_aux(model, stats, var_bounds, aux_cache, squared, base)

@@ -82,6 +82,7 @@ def test_kernel_cut_loop_tightens_root_and_keeps_the_optimum():
     assert on["node_count"] <= off["node_count"]
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_flags_reach_the_kernel_and_opt_out(monkeypatch):
     """``Model.solve`` passes both flags through; ``=0`` turns each off. Both are on
     by default (graduated in #1962)."""

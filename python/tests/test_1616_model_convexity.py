@@ -90,6 +90,7 @@ def test_nonconvex_constraint_is_named():
 
 
 @pytest.mark.parametrize("build", [_xlogx, _xlogx_intrinsic, _epigraph, _bilinear])
+@pytest.mark.usefixtures("other_routes")
 def test_verdict_matches_the_solve(build, monkeypatch):
     """The report equals the classification ``solve_model`` dispatches on."""
     import discopt.solver as solver

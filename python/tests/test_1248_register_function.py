@@ -133,6 +133,7 @@ def test_registered_and_primitive_agree_on_the_optimum():
 # The payoff
 # --------------------------------------------------------------------------- #
 @pytest.mark.parametrize("L0,L1,rt", [(3.0, 0.0, 1.0), (3.0, 1.5, 1.0)])
+@pytest.mark.usefixtures("other_routes")
 def test_naming_the_composite_cuts_the_node_count(L0, L1, rt):
     """The measured ratios are 1.46x and 1.53x on these two rows (see the
     retraction in the module docstring: the 216x first reported here was the
@@ -265,6 +266,7 @@ def test_a_non_expression_lowering_is_refused_at_use():
         fn(x)
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_the_engine_really_took_the_registered_envelope():
     """Node count alone cannot distinguish "the envelope fired" from "the search
     got lucky"; the use counter is the direct evidence (CLAUDE.md §6)."""
@@ -343,6 +345,7 @@ _NESTED = "DISCOPT_TEST_1248_NESTED"
     os.environ.get(_NESTED) == "1",
     reason="nested pytest child of this very test — must not recurse",
 )
+@pytest.mark.usefixtures("other_routes")
 def test_clearing_this_module_does_not_unregister_another_modules_atom():
     """The end-to-end shape of #1293: two modules, one pytest process.
 

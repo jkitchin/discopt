@@ -108,6 +108,7 @@ def test_native_milp_runs_the_engine_with_the_callers_options(monkeypatch):
     assert "strategy='depth_first'" in res.algorithm_route
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_default_route_is_rust_and_highs_is_one_switch_away(monkeypatch):
     """Since #2868 a pure MILP takes discopt's Rust engine by default (the 2026-11-17
     engine switch had made it HiGHS where highspy is installed);

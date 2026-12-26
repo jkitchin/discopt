@@ -656,6 +656,7 @@ print("LEAKED:" + ",".join(leaked[:6]))
 
 @pytest.mark.usefixtures("no_shor_step")
 @pytest.mark.correctness
+@pytest.mark.usefixtures("other_routes")
 def test_unlowerable_node_abstains_instead_of_importing_jax():
     """A node the tape cannot lower must abstain, not fall through to JAX.
 

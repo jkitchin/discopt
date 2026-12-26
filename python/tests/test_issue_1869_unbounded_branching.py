@@ -109,6 +109,7 @@ def test_rlt_strip_retry_alone_certifies_haverly(monkeypatch):
     assert r.bound <= OPTIMA["haverly"] + 1e-4 * 400.0
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_unprunable_outer_piece_stays_open_and_honest(monkeypatch):
     """Without a bound for ``prolog``'s outer pieces, unbounded branching keeps
     searching and never claims a bound or a certificate it does not have.

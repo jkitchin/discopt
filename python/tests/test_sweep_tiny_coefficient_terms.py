@@ -81,8 +81,10 @@ def test_positive_product_keeps_tiny_shift():
     assert mr._extract_positive_product((x + 1e-12) ** -2 * y, m, 2, lo, hi) is None
     assert mr._extract_positive_product((1e-13 + x) * y, m, 2, lo, hi) is None
     # Positive control: an exact monomial and an exact-zero shift still match.
-    assert mr._extract_positive_product(x * y, m, 2, lo, hi) == (1.0, {0: 1.0, 1: 1.0})
-    assert mr._extract_positive_product((0.0 + x) * y, m, 2, lo, hi) == (1.0, {0: 1.0, 1: 1.0})
+    # The coefficient comes as its range (#2610), here the one value 1.
+    exact = ((1.0, 1.0), {0: 1.0, 1: 1.0})
+    assert mr._extract_positive_product(x * y, m, 2, lo, hi) == exact
+    assert mr._extract_positive_product((0.0 + x) * y, m, 2, lo, hi) == exact
 
 
 @pytest.mark.smoke

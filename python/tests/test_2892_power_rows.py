@@ -41,6 +41,7 @@ def test_a_row_over_a_power_and_its_own_column_is_admitted(monkeypatch, name):
 
 
 @pytest.mark.parametrize("name", list(TERMS))
+@pytest.mark.usefixtures("other_routes")
 def test_the_kernel_certifies_the_optimum(monkeypatch, name):
     monkeypatch.delenv(ROWS_FLAG, raising=False)
     monkeypatch.setenv("DISCOPT_PRESOLVE_APPLY", "0")

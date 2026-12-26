@@ -183,7 +183,7 @@ pub fn price_routes(
             continue;
         }
         polled += 1;
-        if labels.len() >= max_labels || (polled % 1024 == 0 && stop()) {
+        if labels.len() >= max_labels || (polled.is_multiple_of(1024) && stop()) {
             break;
         }
         let i = labels[id].node;

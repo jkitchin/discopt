@@ -133,6 +133,7 @@ def test_min_reciprocal_on_a_pole_touching_box_is_uncertified(monkeypatch):
     assert r.bound is None and not r.gap_certified
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_min_reciprocal_on_a_pole_touching_box_kernel_bound_is_valid():
     """#2421: the native kernel (``DISCOPT_KERNEL_LINFORM_UNI``) admits the model and
     certifies the true optimum 0.2 at its root (measured: 1 node, 0.1 s), with a bound

@@ -193,7 +193,7 @@ the probing LP, discopt's NLP backend). Its module docstring lists the changes.
 `src/scip/heur_feaspump.c` (the same release): its pumping loop, the 1-cycle and longer-cycle
 flip rules, the stall and integral-LP-solution exits and SCIP's default parameter values were
 written in Python after reading that file, over discopt's McCormick LP; no code was copied.
-Its docstring lists the changes.
+Its docstring lists the changes. `crates/discopt-core/src/bnb/pump.rs` is the same loop in Rust.
 
 `python/discopt/_relax/lns.py` is a derived work of SCIP's `src/scip/heur_dins.c`,
 `heur_gins.c`, `heur_crossover.c`, `heur_alns.c`, `bandit_exp3ix.c`, `bandit_exp3.c`,
@@ -427,4 +427,310 @@ reading that file; no code was copied. The module docstring lists the changes.
    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
    See the License for the specific language governing permissions and
    limitations under the License.
+```
+
+## Rust crates linked into the extension
+
+`discopt._rust` is one binary that contains the crates below. The table is every crate of a
+wheel build on any platform, written by `scripts/update_crate_notices.py`; CI runs it with
+`--check`. A crate offered under a choice of licenses is used under MIT. The `pounce-*` crates
+are under the Eclipse Public License 2.0, as discopt is; their source is at
+https://github.com/jkitchin/pounce.
+
+Two crates contain ports of other libraries:
+
+- `feral`: `src/scaling/hungarian.rs` and `src/scaling/mc64.rs` are translated from SPRAL
+  (BSD 3-Clause).
+- `faer`: a port of Eigen's divide and conquer SVD, which is under the Mozilla Public License
+  2.0 (https://www.mozilla.org/MPL/2.0/), and ports from LAPACK, AMD and COLAMD (BSD
+  3-Clause). discopt links `faer` unmodified, through POUNCE. The source of that code is the
+  `faer` package on https://crates.io/crates/faer, at the version `Cargo.lock` names.
+
+| crate | license | copyright |
+|---|---|---|
+| `anstream` | MIT OR Apache-2.0 | Copyright (c) Individual contributors |
+| `anstyle` | MIT OR Apache-2.0 | Copyright (c) Individual contributors |
+| `anstyle-parse` | MIT OR Apache-2.0 | Copyright (c) Individual contributors |
+| `anstyle-query` | MIT OR Apache-2.0 | Copyright (c) Individual contributors |
+| `anstyle-wincon` | MIT OR Apache-2.0 | Copyright (c) Individual contributors |
+| `bitflags` | MIT OR Apache-2.0 | Copyright (c) 2014 The Rust Project Developers |
+| `bytemuck` | Zlib OR Apache-2.0 OR MIT | Copyright (c) 2019 Daniel "Lokathor" Gee. |
+| `byteorder` | Unlicense OR MIT | Copyright (c) 2015 Andrew Gallant |
+| `cfg-if` | MIT OR Apache-2.0 | Copyright (c) 2014 Alex Crichton |
+| `colorchoice` | MIT OR Apache-2.0 | Copyright (c) Individual contributors |
+| `crossbeam-deque` | MIT OR Apache-2.0 | Copyright (c) 2019 The Crossbeam Project Developers |
+| `crossbeam-epoch` | MIT OR Apache-2.0 | Copyright (c) 2019 The Crossbeam Project Developers |
+| `crossbeam-utils` | MIT OR Apache-2.0 | Copyright (c) 2019 The Crossbeam Project Developers |
+| `dyn-stack` | MIT | Copyright (c) 2022 sarah |
+| `either` | MIT OR Apache-2.0 | Copyright (c) 2015 |
+| `equator` | MIT | authors: sarah |
+| `equator` | MIT | Copyright (c) 2023 sarah |
+| `faer` | MIT | authors: sarah quiñones |
+| `faer-traits` | MIT | authors: sarah quiñones |
+| `feral` | MIT | Copyright (c) 2026 John Kitchin; Copyright (c) 2014-2025, The Science and Technology Facilities Council (STFC) |
+| `feral-amd` | MIT | Copyright (c) 2026 John Kitchin |
+| `feral-amf` | MIT | Copyright (c) 2026 John Kitchin |
+| `feral-kahip` | MIT | Copyright (c) 2026 John Kitchin |
+| `feral-metis` | MIT | Copyright (c) 2026 John Kitchin |
+| `feral-ordering-core` | MIT | Copyright (c) 2026 John Kitchin |
+| `feral-scotch` | MIT | Copyright (c) 2026 John Kitchin |
+| `gemm` | MIT | Copyright (c) 2021 sarah |
+| `gemm-c32` | MIT | Copyright (c) 2021 sarah |
+| `gemm-c64` | MIT | Copyright (c) 2021 sarah |
+| `gemm-common` | MIT | Copyright (c) 2021 sarah |
+| `gemm-f32` | MIT | Copyright (c) 2021 sarah |
+| `gemm-f64` | MIT | Copyright (c) 2021 sarah |
+| `generativity` | MIT OR Apache-2.0 | Copyright (c) 2019, 2022 Christopher Durham (CAD97) |
+| `hermit-abi` | MIT OR Apache-2.0 | no notice in the crate |
+| `is_terminal_polyfill` | MIT OR Apache-2.0 | Copyright (c) Individual contributors |
+| `itoa` | MIT OR Apache-2.0 | authors: David Tolnay |
+| `lazy_static` | MIT OR Apache-2.0 | authors: Marvin Löbel |
+| `libc` | MIT OR Apache-2.0 | Copyright (c) The Rust Project Developers |
+| `libloading` | ISC | Copyright © 2015, Simonas Kazlauskas |
+| `libm` | MIT | Copyright (c) 2018 Jorge Aparicio; Copyright © 2005-2020 Rich Felker, et al.; Copyright © 1993,2004 Sun Microsystems; Copyright © 2003-2011 David Schultz; Copyright © 2003-2009 Steven G. Kargl; Copyright © 2003-2009 Bruce D. Evans; Copyright © 2008 Stephen L. Moshier; Copyright © 2017-2018 Arm Limited |
+| `log` | MIT OR Apache-2.0 | Copyright (c) 2014 The Rust Project Developers |
+| `matchers` | MIT | Copyright (c) 2019 Eliza Weisman |
+| `matrixmultiply` | MIT/Apache-2.0 | Copyright (c) 2016 - 2023 Ulrik Sverdrup "bluss"; Copyright (c) 2021 DutchGhost [constparse.rs] |
+| `memchr` | Unlicense OR MIT | Copyright (c) 2015 Andrew Gallant |
+| `memoffset` | MIT | Copyright (c) 2017 Gilad Naaman |
+| `nano-gemm` | MIT | no notice in the crate |
+| `nano-gemm-c32` | MIT | authors: sarah |
+| `nano-gemm-c64` | MIT | authors: sarah |
+| `nano-gemm-core` | MIT | authors: sarah |
+| `nano-gemm-f32` | MIT | authors: sarah |
+| `nano-gemm-f64` | MIT | authors: sarah |
+| `ndarray` | MIT OR Apache-2.0 | Copyright (c) 2015 - 2021 Ulrik Sverdrup "bluss", |
+| `nu-ansi-term` | MIT | Copyright (c) 2014 Benjamin Sago; Copyright (c) 2021-2022 The Nushell Project Developers |
+| `num-bigint` | MIT OR Apache-2.0 | Copyright (c) 2014 The Rust Project Developers |
+| `num-complex` | MIT OR Apache-2.0 | Copyright (c) 2014 The Rust Project Developers |
+| `num-integer` | MIT OR Apache-2.0 | Copyright (c) 2014 The Rust Project Developers |
+| `num-rational` | MIT OR Apache-2.0 | Copyright (c) 2014 The Rust Project Developers |
+| `num-traits` | MIT OR Apache-2.0 | Copyright (c) 2014 The Rust Project Developers |
+| `num_cpus` | MIT OR Apache-2.0 | Copyright (c) 2015-2025 Sean McArthur |
+| `numpy` | BSD-2-Clause | Copyright (c) 2017, Toshiki Teramura |
+| `once_cell` | MIT OR Apache-2.0 | authors: Aleksey Kladov |
+| `once_cell_polyfill` | MIT OR Apache-2.0 | Copyright (c) Individual contributors |
+| `pin-project-lite` | Apache-2.0 OR MIT | no notice in the crate |
+| `portable-atomic` | Apache-2.0 OR MIT | no notice in the crate |
+| `portable-atomic-util` | Apache-2.0 OR MIT | no notice in the crate |
+| `pounce-algorithm` | EPL-2.0 | authors: John Kitchin |
+| `pounce-common` | EPL-2.0 | authors: John Kitchin |
+| `pounce-convex` | EPL-2.0 | authors: John Kitchin |
+| `pounce-feral` | EPL-2.0 | authors: John Kitchin |
+| `pounce-l1penalty` | EPL-2.0 | authors: John Kitchin |
+| `pounce-linalg` | EPL-2.0 | authors: John Kitchin |
+| `pounce-linsol` | EPL-2.0 | authors: John Kitchin |
+| `pounce-nl` | EPL-2.0 | authors: John Kitchin |
+| `pounce-nlp` | EPL-2.0 | authors: John Kitchin |
+| `pounce-observability` | EPL-2.0 | authors: John Kitchin |
+| `pounce-presolve` | EPL-2.0 | authors: John Kitchin |
+| `pounce-qp` | EPL-2.0 | authors: John Kitchin |
+| `pounce-restoration` | EPL-2.0 | authors: John Kitchin |
+| `pounce-rs` | EPL-2.0 | authors: John Kitchin |
+| `pounce-sens-core` | EPL-2.0 | authors: John Kitchin |
+| `pounce-solve-report` | EPL-2.0 | authors: John Kitchin |
+| `private-gemm-x86` | MIT | Copyright (c) 2025 sarah quiñones el kazdadi |
+| `pulp` | MIT | Copyright (c) 2021 sarah |
+| `pulp-wasm-simd-flag` | MIT | authors: sarah quiñones |
+| `pyo3` | MIT OR Apache-2.0 | Copyright (c) 2023-present PyO3 Project and Contributors.  https://github.com/PyO3 |
+| `pyo3-ffi` | MIT OR Apache-2.0 | Copyright (c) 2023-present PyO3 Project and Contributors.  https://github.com/PyO3 |
+| `qd` | MIT | Copyright (c) 2025 sarah quiñones el kazdadi |
+| `raw-cpuid` | MIT | Copyright (c) 2015 Gerd Zellweger |
+| `rawpointer` | MIT/Apache-2.0 | Copyright (c) 2015 |
+| `rayon` | MIT OR Apache-2.0 | Copyright (c) 2010 The Rust Project Developers |
+| `rayon-core` | MIT OR Apache-2.0 | Copyright (c) 2010 The Rust Project Developers |
+| `reborrow` | MIT | Copyright (c) 2022 sarah |
+| `regex-automata` | MIT OR Apache-2.0 | Copyright (c) 2014 The Rust Project Developers |
+| `regex-syntax` | MIT OR Apache-2.0 | Copyright (c) 2014 The Rust Project Developers |
+| `rustc-hash` | Apache-2.0 OR MIT | authors: The Rust Project Developers |
+| `same-file` | Unlicense/MIT | Copyright (c) 2017 Andrew Gallant |
+| `serde` | MIT OR Apache-2.0 | authors: Erick Tryzelaar, David Tolnay |
+| `serde_core` | MIT OR Apache-2.0 | authors: Erick Tryzelaar, David Tolnay |
+| `serde_json` | MIT OR Apache-2.0 | authors: Erick Tryzelaar, David Tolnay |
+| `sharded-slab` | MIT | Copyright (c) 2019 Eliza Weisman |
+| `smallvec` | MIT OR Apache-2.0 | Copyright (c) 2018 The Servo Project Developers |
+| `sysctl` | MIT | Copyright (c) 2017 Johannes Lundberg |
+| `thiserror` | MIT OR Apache-2.0 | authors: David Tolnay |
+| `thread_local` | MIT OR Apache-2.0 | Copyright (c) 2016 The Rust Project Developers |
+| `tracing` | MIT | Copyright (c) 2019 Tokio Contributors |
+| `tracing-core` | MIT | Copyright (c) 2019 Tokio Contributors |
+| `tracing-log` | MIT | Copyright (c) 2019 Tokio Contributors |
+| `tracing-serde` | MIT | Copyright (c) 2019 Tokio Contributors |
+| `tracing-subscriber` | MIT | Copyright (c) 2019 Tokio Contributors |
+| `unindent` | MIT OR Apache-2.0 | authors: David Tolnay |
+| `utf8parse` | Apache-2.0 OR MIT | Copyright (c) 2016 Joe Wilm |
+| `walkdir` | Unlicense/MIT | Copyright (c) 2015 Andrew Gallant |
+| `winapi-util` | Unlicense OR MIT | Copyright (c) 2017 Andrew Gallant |
+| `windows-link` | MIT OR Apache-2.0 | Copyright (c) Microsoft Corporation. |
+| `windows-sys` | MIT OR Apache-2.0 | Copyright (c) Microsoft Corporation. |
+| `zmij` | MIT | authors: David Tolnay |
+
+MIT License:
+
+```
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+ISC License (`libloading`):
+
+```
+Permission to use, copy, modify, and/or distribute this software for any purpose with or without
+fee is hereby granted, provided that the above copyright notice and this permission notice appear
+in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS
+SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE
+AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT,
+NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
+THIS SOFTWARE.
+```
+
+BSD 2-Clause License (`numpy`):
+
+```
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+* Redistributions of source code must retain the above copyright notice, this
+  list of conditions and the following disclaimer.
+
+* Redistributions in binary form must reproduce the above copyright notice,
+  this list of conditions and the following disclaimer in the documentation
+  and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+BSD 3-Clause License, SPRAL (in `feral`):
+
+```
+Copyright (c) 2014-2025, The Science and Technology Facilities Council (STFC)
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+    * Redistributions of source code must retain the above copyright
+      notice, this list of conditions and the following disclaimer.
+    * Redistributions in binary form must reproduce the above copyright
+      notice, this list of conditions and the following disclaimer in the
+      documentation and/or other materials provided with the distribution.
+    * Neither the name of the STFC nor the names of its contributors may be
+      used to endorse or promote products derived from this software without
+      specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL STFC BE LIABLE FOR ANY DIRECT, INDIRECT,
+INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE
+OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF
+ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+BSD 3-Clause License, LAPACK (in `faer`):
+
+```
+Copyright (c) 1992-2025 The University of Tennessee and The University
+                        of Tennessee Research Foundation.  All rights
+                        reserved.
+Copyright (c) 2000-2025 The University of California Berkeley. All
+                        rights reserved.
+Copyright (c) 2006-2025 The University of Colorado Denver.  All rights
+                        reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+- Redistributions of source code must retain the above copyright
+  notice, this list of conditions and the following disclaimer.
+
+- Redistributions in binary form must reproduce the above copyright
+  notice, this list of conditions and the following disclaimer listed
+  in this license in the documentation and/or other materials
+  provided with the distribution.
+
+- Neither the name of the copyright holders nor the names of its
+  contributors may be used to endorse or promote products derived from
+  this software without specific prior written permission.
+
+The copyright holders provide no reassurances that the source code
+provided does not infringe any patent, copyright, or any other
+intellectual property rights of third parties.  The copyright holders
+disclaim any liability to any recipient for claims brought against
+recipient by any third party for infringement of that parties
+intellectual property rights.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+BSD 3-Clause License, AMD and COLAMD (in `faer`):
+
+```
+AMD, Copyright (c), 1996-2022, Timothy A. Davis,
+Patrick R. Amestoy, and Iain S. Duff.  All Rights Reserved.
+COLAMD, Copyright 1998-2022, Timothy A. Davis.  http://www.suitesparse.com
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+    * Redistributions of source code must retain the above copyright
+      notice, this list of conditions and the following disclaimer.
+    * Redistributions in binary form must reproduce the above copyright
+      notice, this list of conditions and the following disclaimer in the
+      documentation and/or other materials provided with the distribution.
+    * Neither the name of the organizations to which the authors are
+      affiliated, nor the names of its contributors may be used to endorse
+      or promote products derived from this software without specific prior
+      written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS BE LIABLE FOR ANY
+DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH
+DAMAGE.
 ```

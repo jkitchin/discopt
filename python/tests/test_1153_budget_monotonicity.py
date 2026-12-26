@@ -150,6 +150,7 @@ class _AtThePump(BaseException):
 
 @pytest.mark.skipif(not _DATA.is_dir(), reason="MINLPLib corpus not vendored")
 @pytest.mark.parametrize("on", [True, False], ids=["default", "opt_out"])
+@pytest.mark.usefixtures("other_routes")
 def test_root_pump_is_capped_in_a_solve_that_already_holds_a_point(monkeypatch, on):
     """#2566 end to end: the heuristics-first point, which is kept off the tree, still
     counts as held, so the root pump gets the capped deadline.
@@ -486,6 +487,13 @@ KNOWN: tuple[tuple[str, str, int, str], ...] = (
         1,
         # #2723: the time kept back for the work after the search, min(4 measured
         # per-variable passes, 5% of the limit) -- it stops growing at the measurement.
+        "split",
+    ),
+    (
+        "modeling/core.py",
+        "_kept = min(_EPILOGUE_RESERVE_PASSES * _declared_pass_s, 0.05 * float(time_limit))",
+        1,
+        # #2610: the same reserve, taken off the limit of a class the Rust crate solves.
         "split",
     ),
     (

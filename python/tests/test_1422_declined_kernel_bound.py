@@ -170,6 +170,7 @@ def test_no_published_bound_leaves_the_result_untouched(declining_attempt, no_de
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_a_bound_crossing_the_incumbent_is_refused_loudly(declining_attempt, caplog):
     """Guard 1. A dual bound above a found incumbent means one of the two is unsound.
 

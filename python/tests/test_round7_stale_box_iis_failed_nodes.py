@@ -176,6 +176,7 @@ def _eight_points() -> Model:
     return m
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_a_failed_node_with_integers_left_is_split_not_dropped(monkeypatch):
     assert _eight_points().solve(time_limit=30).status == "infeasible"
     # The LP relaxation proves this model by itself, with or without the split. Nodes

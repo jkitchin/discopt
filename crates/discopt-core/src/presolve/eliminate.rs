@@ -133,19 +133,15 @@ pub fn eliminate_variables_until(
     // its one constraint's body and its OWN bounds, and the pass changes a
     // variable's bounds only by pinning the victim (which then reads as pinned).
     'outer: loop {
-        if let Some(dl) = deadline {
-            if Instant::now() >= dl {
-                break;
-            }
+        if crate::clock::over(deadline) {
+            break;
         }
         stats.candidates_examined += leaves.len();
 
         let mut victim: Option<(usize, usize, f64)> = None;
         while let Some(p) = queue.pop_first() {
-            if let Some(dl) = deadline {
-                if Instant::now() >= dl {
-                    break 'outer;
-                }
+            if crate::clock::over(deadline) {
+                break 'outer;
             }
             let (vblock, leaf) = leaves[p];
             // Pinned (lb == ub) is permanent.
@@ -676,10 +672,8 @@ mod literal_scan_equivalence {
         // Iterate to a fixed point. Each pass may expose new fixings (e.g.
         // when a previous fix made another constraint singleton).
         loop {
-            if let Some(dl) = deadline {
-                if Instant::now() >= dl {
-                    break;
-                }
+            if crate::clock::over(deadline) {
+                break;
             }
             let n_before = stats.variables_fixed;
 
@@ -697,10 +691,8 @@ mod literal_scan_equivalence {
                 // A single re-scan over all candidates can itself be slow on a large
                 // model (per candidate it walks every constraint body); poll the
                 // deadline here too so one outer iteration cannot overrun unbounded.
-                if let Some(dl) = deadline {
-                    if Instant::now() >= dl {
-                        break 'cands;
-                    }
+                if crate::clock::over(deadline) {
+                    break 'cands;
                 }
                 // Skip variables already pinned (lb == ub).
                 let lb = out.variables[*vblock].lb[0];

@@ -835,6 +835,9 @@ counters!(
     // #2858: empty dual ratio tests answered by a column with a box narrower than `tol`
     // (`dual::sliver_candidates`): bound flips, and pivots.
     DualSliverFlips,
+    // Empty ratio tests that stopped flipping a sliver column: it had been flipped too
+    // often (#2610).
+    DualSliverCycles,
     DualSliverPivots,
     // #2858: node LPs decided by the dual routes (`solve_lp_dual_routes_csc`).
     NodeLpDualRoutesDecided,

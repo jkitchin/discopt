@@ -12,6 +12,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 discopt-core = { path = "../discopt-core" }
+discopt-solver = { path = "../discopt-solver", optional = true }
 pyo3.workspace = true
 numpy.workspace = true
 
@@ -20,3 +21,8 @@ numpy.workspace = true
 # default; build with `--no-default-features` for the serial path.
 default = ["parallel"]
 parallel = ["discopt-core/parallel"]
+# `Model.solve(solver="rust")`: the Python-free solver in the extension (#2610). Every
+# maturin build has it (`[tool.maturin] features` in pyproject.toml, which also says how to
+# build without it). It is not a default feature of the crate, so that `cargo build` of
+# the default members need not build POUNCE.
+solver = ["dep:discopt-solver"]

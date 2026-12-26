@@ -231,8 +231,7 @@ impl<'a> Propagator<'a> {
             if visits > max_row_visits {
                 break;
             }
-            if visits % DEADLINE_CHECK_VISITS == 0 && deadline.is_some_and(|d| Instant::now() >= d)
-            {
+            if visits.is_multiple_of(DEADLINE_CHECK_VISITS) && crate::clock::over(deadline) {
                 stats.deadline_stops += 1;
                 break;
             }
@@ -302,7 +301,7 @@ impl Propagator<'_> {
                 {
                     continue;
                 }
-                if deadline.is_some_and(|d| Instant::now() >= d) {
+                if crate::clock::over(deadline) {
                     return true;
                 }
                 let mid = 0.5 * (lo + hi);
@@ -405,7 +404,7 @@ fn split(lo: f64, hi: f64, guide: Option<f64>) -> [Interval; 2] {
 }
 
 fn timed_out(opts: &NlDiveOptions) -> bool {
-    opts.deadline.is_some_and(|d| Instant::now() >= d)
+    crate::clock::over(opts.deadline)
 }
 
 /// The dive. `seed` is one interval per variable block; `guide` (one value per
@@ -684,7 +683,7 @@ pub fn lock_fixings(
     let mut snap = b.clone();
     let mut pending: Vec<usize> = Vec::new();
     for (k, &j) in cols.iter().enumerate() {
-        if deadline.is_some_and(|d| Instant::now() >= d) {
+        if crate::clock::over(deadline) {
             out.timed_out = true;
             break;
         }
