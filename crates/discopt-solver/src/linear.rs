@@ -747,6 +747,7 @@ impl Milp {
             tree_threads: threads,
             root_cut_prune: true,
             simplex: SimplexOptions::default(),
+            convex_terms: None,
         };
         let lazy = run.hooks.map(|h| h as &dyn MilpLazyHook);
         let node = run.hooks.map(|h| h as &dyn MilpNodeHook);

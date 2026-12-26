@@ -2866,6 +2866,13 @@ pub struct MilpOptions {
     /// symmetry step, on a copy of the options for that one model (the search re-checks
     /// the model fingerprint); `None` everywhere else.
     pub symmetry: Option<std::sync::Arc<crate::bnb::milp_symmetry::SymSource>>,
+    /// #2895: convex constraints beside the rows ([`crate::bnb::convex_terms`]), over the
+    /// structural columns. The HiGHS-design search adds their tangents where an integral
+    /// point needs them, instead of taking the point as an incumbent. Tangents are valid
+    /// everywhere, so the bound is one of a relaxation of the model with the constraints,
+    /// always. The constraints hold at a returned point only as far as the search checked
+    /// them (its batched fallback does not): the caller re-validates it.
+    pub convex_terms: Option<std::sync::Arc<crate::bnb::convex_terms::ConvexTerms>>,
     /// Relative gap tolerance for proving optimality.
     pub gap_tol: f64,
     /// Absolute gap tolerance. When `Some(t)`, the search stops as soon as
@@ -8486,7 +8493,9 @@ fn solve_milp_node_hooked_at(
             &mut reduced_infeasible,
         ) {
             if MILP_DEPTH.with(|d| d.get()) == 0 {
-                let on_miss = if opts.objective_cutoff.is_none() && cutoff_obj.is_none() {
+                let on_miss = if opts.convex_terms.is_some() {
+                    OnMiss::Drop
+                } else if opts.objective_cutoff.is_none() && cutoff_obj.is_none() {
                     OnMiss::SearchOn
                 } else {
                     OnMiss::Replace
@@ -8542,7 +8551,9 @@ fn solve_milp_node_hooked_at(
     };
     res.presolved_infeasible_nodes = reduced_infeasible;
     if let Some(csc) = csc_orig.as_ref() {
-        let on_miss = if lazy.is_some() {
+        // An exit round re-solves the assignment on the rows alone, so its point need not
+        // satisfy what the lazy hook or the convex terms stand for.
+        let on_miss = if lazy.is_some() || opts.convex_terms.is_some() {
             OnMiss::Drop
         } else if hook.is_none()
             && node.is_none()
@@ -8654,6 +8665,9 @@ fn solve_milp_node_search_sym(
         && lazy.is_none()
         && node.is_none()
         && opts.bound_hook.is_none()
+        // The static rows are appended to the model the detection reads, which is not the
+        // one to solve when there are convex terms.
+        && !(lex && opts.convex_terms.is_some())
         && (opts.initial_incumbent.is_none()
             || ((sym_seeded_enabled() || (in_restarted_search() && restart_incumbent_enabled()))
                 && !lex
@@ -8664,7 +8678,16 @@ fn solve_milp_node_search_sym(
     if opts.initial_incumbent.is_some() {
         crate::profile::incr(crate::profile::Ctr::MilpSymSeededKept);
     }
-    let mut is_int = vec![false; n];
+    // Detection reads the convex terms as rows of the model (#2895).
+    let with_terms = opts
+        .convex_terms
+        .as_ref()
+        .map(|t| t.detection_model(&csc_w, m, n, [c, l, u, b]));
+    let (dcsc, dm, dn, [dc, dl, du, db]) = match &with_terms {
+        Some(d) => (&d.csc, d.m, d.n, d.vecs.each_ref().map(Vec::as_slice)),
+        None => (&csc_w, m, n, [c, l, u, b]),
+    };
+    let mut is_int = vec![false; dn];
     for &j in &opts.integer_cols {
         is_int[j] = true;
     }
@@ -8703,11 +8726,11 @@ fn solve_milp_node_search_sym(
         .and_then(|t| t_sym.checked_add(std::time::Duration::try_from_secs_f64(t).ok()?));
     let in_tree = |is_int: Vec<bool>| {
         SymSource::deferred(
-            csc_w.clone(),
-            m,
-            n,
+            dcsc.clone(),
+            dm,
+            dn,
             opts.n_struct,
-            [c, l, u, b],
+            [dc, dl, du, db],
             [is_int, implied.clone()],
             want,
             (SYMMETRY_DETECTION_CAP, solve_end),
@@ -8720,14 +8743,14 @@ fn solve_milp_node_search_sym(
         return solve_milp_node_search(csc_w, m, n, c, l, u, b, obj_const, &opts, hook, lazy, node);
     }
     let f = crate::bnb::milp_symmetry::Form {
-        csc: &csc_w,
-        m,
-        n,
+        csc: dcsc,
+        m: dm,
+        n: dn,
         ns: opts.n_struct,
-        c,
-        l,
-        u,
-        b,
+        c: dc,
+        l: dl,
+        u: du,
+        b: db,
         is_int: &is_int,
     };
     let mut s = crate::bnb::milp_symmetry::detect(&f, 1000, Some(deadline));
@@ -9189,18 +9212,23 @@ fn solve_presolved(
     seed: &mut Option<Vec<f64>>,
     reduced_infeasible: &mut Option<usize>,
 ) -> Option<MilpResult> {
-    use crate::bnb::milp_presolve::presolve_until;
+    use crate::bnb::milp_presolve::presolve_locked;
     assert_implied_subset(opts);
     let ns = opts.n_struct.min(n);
     let rf = original_row_form(csc, m, n, c, l, u, b, opts)?;
     let nnz_in: usize = rf.rows.iter().map(|r| r.0.len()).sum();
     let presolve_t0 = std::time::Instant::now();
+    let locked = opts.convex_terms.as_ref().map(|t| {
+        let mut k = t.columns();
+        k.resize(ns, false);
+        k
+    });
     // Not an RAII `Timer`: the search below starts with `profile::begin_solve`, whose
     // reset zeroed a phase recorded here, so a presolve that spent the whole budget
     // read as 0 ms in `DISCOPT_PROFILE` (measured: nsrand-ipx, 17 s of presolve, no
     // `MilpPresolve` line). Recorded after the search, with the presolve counters.
     let mut p = {
-        presolve_until(
+        presolve_locked(
             &rf,
             1e-9,
             20,
@@ -9209,6 +9237,7 @@ fn solve_presolved(
             opts.time_limit_s
                 .filter(|t| t.is_finite() && *t >= 0.0)
                 .map(|t| t0 + std::time::Duration::from_secs_f64(t)),
+            locked.as_deref(),
         )
     };
     let presolve_dur = presolve_t0.elapsed();
@@ -9507,6 +9536,9 @@ fn solve_presolved(
     // The reduced search gets what presolve left of the budget.
     let mut o2 = clock_from(opts, t0);
     o2.n_struct = k;
+    if let (Some(t), Some(held)) = (opts.convex_terms.as_ref(), locked.as_ref()) {
+        o2.convex_terms = Some(std::sync::Arc::new(t.mapped(&p.column_map(held), k)));
+    }
     o2.integer_cols = (0..k).filter(|&q| f.is_int[q]).collect();
     // HiGHS's `integer_cols` / `integral_cols` split: the presolve-proved columns stay
     // integral for branching, cuts and propagation, but the heuristics leave them
@@ -12215,7 +12247,9 @@ fn solve_milp_node_search(
                     m,
                     n,
                 },
-                obj_lattice_interval_enabled().then_some((l, u)),
+                // The interval argument moves the column within its rows, which do not
+                // show a convex constraint on it.
+                (obj_lattice_interval_enabled() && opts.convex_terms.is_none()).then_some((l, u)),
             );
             // Counted for the top-level solve only: a nested sub-MIP (root RENS) on the
             // same rows resolves the lattice again and reported 2 for one solve.
@@ -12417,6 +12451,9 @@ fn solve_milp_node_search(
         }};
     }
 
+    // #2895: points that hold in the rows but not in `opts.convex_terms`, for the search
+    // to repair ([`highs_env::HighsEnv::polish_term_points`]).
+    let mut term_points: Vec<(Vec<f64>, f64)> = Vec::new();
     // A primal heuristic's point `(x, value)` (structural, value with `obj_const`).
     // Without a separator it is injected exactly as before. With one (#2481), an
     // improving point goes to the separator first, as a node's integral point does:
@@ -12433,6 +12470,12 @@ fn solve_milp_node_search(
                 crate::profile::incr(crate::profile::Ctr::RestartUbRefused);
             } else {
             match lazy {
+                None if opts.convex_terms.as_ref().is_some_and(|t| !t.holds(&hx)) => {
+                    // #2895: the search gets the point to repair, the tree does not.
+                    if tm.incumbent().is_none_or(|(_, v)| hv < v) {
+                        term_points.push((hx, hv));
+                    }
+                }
                 None => {
                     tm.inject_incumbent(hx, hv);
                 }
@@ -12575,6 +12618,10 @@ fn solve_milp_node_search(
             // is an optimization), but its cuts are kept — they are globally
             // valid and the first batch boundary folds them in.
             let accept = match lazy {
+                None if opts.convex_terms.as_ref().is_some_and(|t| !t.holds(&sx)) => {
+                    term_points.push((sx.clone(), sobj + obj_const));
+                    false
+                }
                 None => true,
                 Some(h) => match separate_screened!(h, &sx) {
                     MilpLazyVerdict::Accept => true,
@@ -15315,6 +15362,7 @@ fn solve_milp_node_search(
                         .as_mut()
                         .filter(|_| highs_env::search_sepa_enabled()),
                     Some(&mk_sub_mip),
+                    std::mem::take(&mut term_points),
                 );
                 (sub_mip_spent, sub_mip_fail_streak, rens_root_done) =
                     (sched.spent, sched.fail_streak, sched.rens_root_done);
@@ -21019,6 +21067,7 @@ mod tests {
             bound_hook_every: 1,
             orbitopes: None,
             symmetry: None,
+            convex_terms: None,
             extend_no_incumbent_s: None,
             gap_tol: 1e-9,
             abs_gap_tol: None,
@@ -22788,6 +22837,7 @@ mod tests {
             bound_hook_every: 1,
             orbitopes: None,
             symmetry: None,
+            convex_terms: None,
             extend_no_incumbent_s: None,
             gap_tol: 1e-9,
             abs_gap_tol: None,
@@ -27750,6 +27800,7 @@ mod tests {
             bound_hook_every: 1,
             orbitopes: None,
             symmetry: None,
+            convex_terms: None,
             extend_no_incumbent_s: None,
             gap_tol: 1e-9,
             abs_gap_tol: None,
@@ -27909,6 +27960,7 @@ pub(crate) mod sparse_milp_diff {
                 bound_hook_every: 1,
                 orbitopes: None,
                 symmetry: None,
+                convex_terms: None,
                 extend_no_incumbent_s: None,
                 gap_tol: 1e-9,
                 abs_gap_tol: None,
@@ -28273,6 +28325,7 @@ pub(crate) mod sparse_milp_diff {
             bound_hook_every: 1,
             orbitopes: None,
             symmetry: None,
+            convex_terms: None,
             extend_no_incumbent_s: None,
             gap_tol: 1e-9,
             abs_gap_tol: None,
@@ -28609,6 +28662,7 @@ mod lazy_separation {
                 bound_hook_every: 1,
                 orbitopes: None,
                 symmetry: None,
+                convex_terms: None,
                 extend_no_incumbent_s: None,
                 gap_tol: 1e-9,
                 abs_gap_tol: None,
@@ -28998,6 +29052,7 @@ mod node_separation {
                 bound_hook_every: 1,
                 orbitopes: None,
                 symmetry: None,
+                convex_terms: None,
                 extend_no_incumbent_s: None,
                 gap_tol: 1e-9,
                 abs_gap_tol: None,
@@ -29303,6 +29358,7 @@ mod lazy_infeasible_node {
             bound_hook_every: 1,
             orbitopes: None,
             symmetry: None,
+            convex_terms: None,
             extend_no_incumbent_s: None,
             gap_tol: 1e-9,
             abs_gap_tol: None,
@@ -29464,6 +29520,7 @@ mod root_cut_budget_tests {
             bound_hook_every: 1,
             orbitopes: None,
             symmetry: None,
+            convex_terms: None,
             extend_no_incumbent_s: None,
             gap_tol: 1e-9,
             abs_gap_tol: None,
@@ -30990,6 +31047,7 @@ mod tiny_entry_tests {
             bound_hook_every: 1,
             orbitopes: None,
             symmetry: None,
+            convex_terms: None,
             extend_no_incumbent_s: None,
             gap_tol: 1e-9,
             abs_gap_tol: None,
@@ -32850,6 +32908,7 @@ mod hook_stop_2223 {
             bound_hook_every: 1,
             orbitopes: None,
             symmetry: None,
+            convex_terms: None,
             extend_no_incumbent_s: None,
             gap_tol: 1e-9,
             abs_gap_tol: None,
@@ -33293,6 +33352,7 @@ mod relaxable_rows_2223 {
             bound_hook_every: 1,
             orbitopes: None,
             symmetry: None,
+            convex_terms: None,
             extend_no_incumbent_s: None,
             gap_tol: 1e-9,
             abs_gap_tol: None,

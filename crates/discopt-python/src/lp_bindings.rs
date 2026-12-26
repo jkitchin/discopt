@@ -1597,7 +1597,7 @@ pub fn ns_safe_bound_csc_py(
                     rel_gap_max_abs=false, node_bound_hook=None, node_bound_every=1,
                     batched_search=false, max_improving_sols=0, incumbent_pool=0,
                     objective_cutoff=None, relaxable_rows=None,
-                    tree_threads=1))]
+                    tree_threads=1, convex_terms=None))]
 #[allow(clippy::too_many_arguments)]
 pub fn solve_milp_csc_py<'py>(
     py: Python<'py>,
@@ -1651,7 +1651,12 @@ pub fn solve_milp_csc_py<'py>(
     objective_cutoff: Option<f64>,
     relaxable_rows: Option<Vec<bool>>,
     tree_threads: usize,
+    convex_terms: Option<&Bound<'py, pyo3::types::PyDict>>,
 ) -> PyResult<Bound<'py, pyo3::types::PyTuple>> {
+    let convex_terms = convex_terms
+        .map(|d| parse_convex_terms(d, n_struct))
+        .transpose()?
+        .map(std::sync::Arc::new);
     // #2895: the caller of this entry re-validates the returned points itself (see
     // `solve_milp`'s `relaxable_ub_rows` in `milp_simplex.py`).
     if let Some(mask) = relaxable_rows.as_ref().filter(|mask| mask.len() != m) {
@@ -1754,6 +1759,7 @@ pub fn solve_milp_csc_py<'py>(
             max_improving_sols,
             incumbent_pool,
             objective_cutoff,
+            convex_terms,
             pool_out: pool_out.clone(),
             gap_obj_offset: 0.0,
         },
@@ -1771,6 +1777,123 @@ pub fn solve_milp_csc_py<'py>(
         .map(|(xp, v)| (PyArray1::from_vec(py, xp), v))
         .collect();
     (status, x, obj, bound, nodes, lp_iters, (pool, dropped)).into_pyobject(py)
+}
+
+/// `solve_milp_csc_py`'s `convex_terms` (#2895), the arrays
+/// `SeparableEpigraph.engine_terms` writes: per term `kind` (0 power, 1 exp, 2 log),
+/// `power`, `sign`, `const`, `lo`, `hi`, `mag`, `col` (its column, or -1 when folded) and
+/// its argument's CSR row (`arg_ptr`, `arg_col`, `arg_val`); per sum `rhs` (`None` for the
+/// objective), `(term_ptr, term, weight)` and `(lin_ptr, lin_col, lin_val)`.
+fn parse_convex_terms(
+    d: &Bound<'_, pyo3::types::PyDict>,
+    n: usize,
+) -> PyResult<discopt_core::bnb::convex_terms::ConvexTerms> {
+    use discopt_core::bnb::convex_terms::{ColMap, ConvexTerms, Sum, Term, TermKind};
+    let get = |k: &str| {
+        d.get_item(k)?
+            .ok_or_else(|| PyValueError::new_err(format!("convex_terms has no {k:?}")))
+    };
+    let fl = |k: &str| get(k)?.extract::<Vec<f64>>();
+    let ix = |k: &str| get(k)?.extract::<Vec<i64>>();
+    let bad = |what: String| PyValueError::new_err(format!("convex_terms: {what}"));
+    let col = |j: i64| match usize::try_from(j) {
+        Ok(j) if j < n => Ok(j),
+        _ => Err(bad(format!("column {j} of {n}"))),
+    };
+    let rows = |ptr: Vec<i64>, idx: Vec<i64>, val: Vec<f64>| -> PyResult<Vec<Vec<(i64, f64)>>> {
+        if idx.len() != val.len()
+            || ptr.first() != Some(&0)
+            || ptr.last() != Some(&(idx.len() as i64))
+            || ptr.windows(2).any(|w| w[0] > w[1])
+        {
+            return Err(bad("a sparse row list is inconsistent".into()));
+        }
+        Ok(ptr
+            .windows(2)
+            .map(|w| {
+                (w[0] as usize..w[1] as usize)
+                    .map(|p| (idx[p], val[p]))
+                    .collect()
+            })
+            .collect())
+    };
+    let columns = |r: Vec<(i64, f64)>| -> PyResult<Vec<(usize, f64)>> {
+        r.into_iter().map(|(j, v)| Ok((col(j)?, v))).collect()
+    };
+    let (kind, tcol) = (ix("kind")?, ix("col")?);
+    let (power, sign, cons) = (fl("power")?, fl("sign")?, fl("const")?);
+    let (lo, hi, mag) = (fl("lo")?, fl("hi")?, fl("mag")?);
+    let args = rows(ix("arg_ptr")?, ix("arg_col")?, fl("arg_val")?)?;
+    let k = kind.len();
+    if [
+        tcol.len(),
+        power.len(),
+        sign.len(),
+        cons.len(),
+        lo.len(),
+        hi.len(),
+        mag.len(),
+        args.len(),
+    ]
+    .iter()
+    .any(|&m| m != k)
+    {
+        return Err(bad(format!("arrays of different lengths for {k} terms")));
+    }
+    let mut terms = Vec::with_capacity(k);
+    for (i, arg) in args.into_iter().enumerate() {
+        terms.push(Term {
+            kind: match kind[i] {
+                0 => TermKind::Power,
+                1 => TermKind::Exp,
+                2 => TermKind::Log,
+                other => return Err(bad(format!("kind {other}"))),
+            },
+            power: power[i],
+            sign: sign[i],
+            cons: cons[i],
+            arg: columns(arg)?,
+            lo: lo[i],
+            hi: hi[i],
+            mag: mag[i],
+            t: if tcol[i] < 0 {
+                None
+            } else {
+                Some(ColMap {
+                    col: col(tcol[i])?,
+                    scale: 1.0,
+                    off: 0.0,
+                })
+            },
+        });
+    }
+    let rhs = get("rhs")?.extract::<Vec<Option<f64>>>()?;
+    let of = rows(ix("term_ptr")?, ix("term")?, fl("weight")?)?;
+    let lin = rows(ix("lin_ptr")?, ix("lin_col")?, fl("lin_val")?)?;
+    if of.len() != rhs.len() || lin.len() != rhs.len() {
+        return Err(bad(format!(
+            "row lists of different lengths for {} sums",
+            rhs.len()
+        )));
+    }
+    let mut sums = Vec::with_capacity(rhs.len());
+    for ((t, l), rhs) in of.into_iter().zip(lin).zip(rhs) {
+        let t = t
+            .into_iter()
+            .map(|(i, w)| match usize::try_from(i) {
+                Ok(i) if i < k => Ok((i, w)),
+                _ => Err(bad(format!("term {i} of {k}"))),
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        sums.push(Sum {
+            terms: t,
+            lin: columns(l)?,
+            rhs,
+        });
+    }
+    let out = ConvexTerms { n, terms, sums };
+    out.check().map_err(bad)?;
+    Ok(out)
 }
 
 thread_local! {
@@ -2183,6 +2306,7 @@ pub fn solve_milp_relu_csc_py<'py>(
             max_improving_sols: 0,
             incumbent_pool: 0,
             objective_cutoff: None,
+            convex_terms: None,
             pool_out: None,
             gap_obj_offset: 0.0,
         },
@@ -2481,6 +2605,8 @@ struct MilpExtra {
     incumbent_pool: usize,
     /// #2895: `MilpOptions::objective_cutoff` (plain CSC entry only; `None` = none).
     objective_cutoff: Option<f64>,
+    /// #2895: `MilpOptions::convex_terms` (plain CSC entry only; `None` = none).
+    convex_terms: Option<std::sync::Arc<discopt_core::bnb::convex_terms::ConvexTerms>>,
     /// #2770: where [`run_milp_hooked`] leaves the solve's `(incumbent_pool,
     /// incumbent_pool_dropped)` for an entry that asked for them (`None`: not asked).
     pool_out: Option<std::rc::Rc<std::cell::RefCell<Option<IncumbentPoolOut>>>>,
@@ -2513,6 +2639,7 @@ impl Default for MilpExtra {
             max_improving_sols: 0,
             incumbent_pool: 0,
             objective_cutoff: None,
+            convex_terms: None,
             pool_out: None,
         }
     }
@@ -2641,6 +2768,7 @@ pub(crate) fn milp_options(
         bound_hook_every: 1,
         orbitopes: None,
         symmetry: None,
+        convex_terms: None,
         extend_no_incumbent_s: None,
         gap_tol,
         // #1315: `None` -- what a caller who named no absolute tolerance sends --
@@ -2827,6 +2955,7 @@ fn run_milp_hooked<'py>(
         max_improving_sols: extra.max_improving_sols,
         incumbent_pool: extra.incumbent_pool,
         objective_cutoff: extra.objective_cutoff,
+        convex_terms: extra.convex_terms,
         gap_obj_offset: extra.gap_obj_offset,
         ..opts
     };

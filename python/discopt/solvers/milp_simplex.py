@@ -24,7 +24,7 @@ import os
 import time
 from collections.abc import Iterable, Sequence
 from dataclasses import replace
-from typing import Callable, NamedTuple, Optional, Union, cast
+from typing import Any, Callable, NamedTuple, Optional, Union, cast
 
 import numpy as np
 import scipy.sparse as sp
@@ -1699,6 +1699,7 @@ def solve_milp(
     objective_cutoff: Optional[float] = None,
     relaxable_ub_rows: Optional[np.ndarray] = None,
     tree_threads: int = 1,
+    convex_terms: Optional[dict[str, Any]] = None,
 ) -> MILPResult:
     """Solve ``min c^T x  s.t.  A_ub x <= b_ub, A_eq x == b_eq, bounds, integrality``
     with the Rust warm-started-simplex B&B.
@@ -1756,6 +1757,11 @@ def solve_milp(
     ``tree_threads`` (#2868, #2895) is the number of threads of the tree search, 1 unless
     asked for. The same number gives the same tree on every run. Only the main thread's
     adopted points and the final one reach ``incumbent_pool`` once the search has forked.
+
+    ``convex_terms`` (#2895, ``SeparableEpigraph.engine_terms``) gives the search convex
+    constraints that the rows only linearize. It adds their tangents where one of its
+    points violates them, and takes only points that satisfy them as incumbents. The bound
+    is one of a relaxation, always; the caller must check a returned point again.
     """
     if objective_cutoff is not None and mip_start is not None:
         raise ValueError("pass objective_cutoff or mip_start, not both")
@@ -1835,6 +1841,7 @@ def solve_milp(
                 **pool_kwargs,
                 **cutoff_kwargs,
                 **({} if relaxable_std is None else {"relaxable_rows": relaxable_std}),
+                **({} if convex_terms is None else {"convex_terms": convex_terms}),
                 **cut_kwargs,
             )
         status, x_full, obj, bound, nodes, _iters = out[:6]
