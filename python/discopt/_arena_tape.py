@@ -68,6 +68,7 @@ from typing import Any, Optional
 import numpy as np
 
 from discopt._nl_expr_compiler import _FLATTEN_MIN_TERMS, _expm1, _pow, _sqrt
+from discopt._setup_clock import poll as _poll_setup_clock
 from discopt.export._common import has_builder_only_constraint_rows
 
 # Opcodes -- must track `crates/discopt-python/src/expr_bindings.rs::tape_program`.
@@ -83,6 +84,9 @@ OP_NEG = 8
 OP_ABS = 9
 OP_SUMOVER = 10
 OP_FUNC_BASE = 20
+
+#: Arena nodes :func:`_mark_needed` visits between two polls of the set-up clock.
+_POLL_NODES = 4096
 
 #: ``math_func_code`` order in ``expr_bindings.rs``. Code 99 is that function's
 #: catch-all for a ``MathFunc`` it does not map; it is deliberately absent here so
@@ -435,6 +439,8 @@ def _mark_needed(prog: _Program, roots: Any) -> tuple[np.ndarray, _Chains]:
         needed[r] = True
 
     for i in range(n - 1, -1, -1):
+        if not i % _POLL_NODES:
+            _poll_setup_clock(_POLL_NODES)
         if not needed[i]:
             continue
         o = op[i]
@@ -715,6 +721,7 @@ def _arena_inputs(
     linear: dict[int, tuple[list[int], list[float], float]] = {}
     if split_linear:
         for row, cid in enumerate(con_ids):
+            _poll_setup_clock()
             lin = _linear_row(prog, cid)
             if lin is not None:
                 linear[row] = lin
@@ -1049,6 +1056,7 @@ class ChunkedArenaTape:
         cache: list = [None] * prog.n
         E = self._E
         for c, rows in enumerate(plan):
+            _poll_setup_clock(len(rows))
             for i in by_first[fb[c] : fb[c + 1]].tolist():
                 _lower_node(prog, i, chains, cache, E)
             out: list[Any] = []

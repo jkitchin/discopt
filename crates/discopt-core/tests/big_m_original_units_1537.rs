@@ -37,6 +37,7 @@ fn options() -> MilpOptions {
         bound_hook_every: 1,
         orbitopes: None,
         symmetry: None,
+        convex_terms: None,
         extend_no_incumbent_s: None,
         gap_tol: 1e-9,
         abs_gap_tol: None,
