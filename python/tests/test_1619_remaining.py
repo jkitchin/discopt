@@ -37,6 +37,7 @@ def _dopants():
     return m
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_binary_qp_is_linearized_and_solved_on_the_milp_route():
     r = _dopants().solve(time_limit=60)
     assert r.status == "optimal" and r.gap_certified

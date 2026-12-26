@@ -85,6 +85,7 @@ def test_full_budget_probe_answers_no_when_the_scan_runs_out():
     assert not solver._exact_milp_full_budget(m, time.perf_counter() - 1.0)
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_unfinished_scan_adopts_nothing_and_the_solve_stands(monkeypatch):
     """The reformulation block reads an unfinished scan as "no reform", not a crash."""
     calls = []

@@ -631,8 +631,20 @@ impl<'a> Master<'_, 'a> {
     }
 
     fn run(&self, opts: &SolveOptions) -> Solution {
+        // The bound of one NLP ends most models without integers.
+        let first = self.multiplier_bound();
+        let mut bound = first.unwrap_or(f64::NEG_INFINITY);
+        if self.settled(bound) {
+            let mut st = self.lock();
+            return self.answer(&mut st, SolveStatus::Optimal, first, first, 0);
+        }
+        if opts.max_nodes == 0 && self.convex.integer.is_empty() {
+            // The caller has another method for what this one does not close.
+            let mut st = self.lock();
+            return self.answer(&mut st, SolveStatus::NodeLimit, first, first, 0);
+        }
         self.root(opts);
-        let (mut bound, mut root) = (f64::NEG_INFINITY, None);
+        let mut root = None;
         let (mut nodes, mut infeasible) = (0, false);
         let search = |bound: &mut f64, root: &mut Option<f64>, nodes: &mut usize| {
             let mut opts = opts.clone();
@@ -650,7 +662,7 @@ impl<'a> Master<'_, 'a> {
         };
         let mut done = false;
         if let Some(end) = self.begin(opts) {
-            (bound, nodes, root) = (end.bound, end.nodes, end.root_bound);
+            (bound, nodes, root) = (bound.max(end.bound), end.nodes, end.root_bound);
             infeasible = end.infeasible;
             done = infeasible || self.settled(bound);
         }
@@ -666,7 +678,7 @@ impl<'a> Master<'_, 'a> {
         // more than the plain solves let pass.
         if open(infeasible, bound, nodes) {
             let end = self.finish(opts, bound, nodes);
-            (bound, nodes) = (end.bound, nodes + end.nodes);
+            (bound, nodes) = (bound.max(end.bound), nodes + end.nodes);
             root = root.or(end.root_bound);
             infeasible = end.infeasible;
             if gone && open(infeasible, bound, nodes) {
@@ -693,6 +705,25 @@ impl<'a> Master<'_, 'a> {
         let known = !infeasible && bound.is_finite();
         let root = root.filter(|_| known);
         self.answer(&mut st, status, known.then_some(bound), root, nodes)
+    }
+
+    /// A bound from the multipliers of the first local solve ([`ConvexModel::dual_bound`]),
+    /// where that was one of the whole model: without integers. In the MILP's units.
+    fn multiplier_bound(&self) -> Option<f64> {
+        if !self.convex.integer.is_empty() {
+            return None;
+        }
+        let st = &mut *self.lock();
+        let weight = st.search.as_mut()?.solver.multipliers()?;
+        let x = &st.points.best.as_ref()?.x;
+        let bound = self.convex.dual_bound(&weight, x, &mut st.work);
+        if let Some(log) = &self.opts.log {
+            log.line(&format!(
+                "bound from the multipliers: {:.9e}",
+                self.convex.sign * bound
+            ));
+        }
+        bound.is_finite().then_some(bound)
     }
 
     /// Is the best point within the gap of `bound`?
@@ -1191,6 +1222,47 @@ mod tests {
             ..SolveOptions::default()
         };
         solve_convex(m, &opts, None).unwrap().expect("convex")
+    }
+
+    /// Whatever the multipliers and the point are, the bound holds.
+    #[test]
+    fn a_bound_from_any_multipliers_holds() {
+        let mut state = 0x51u64;
+        let mut draw = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % 2001) as f64 / 1000.0 - 1.0
+        };
+        let mut finite = 0;
+        for (name, optimum) in [
+            ("syn05hfsg", 837.7324009),
+            ("flay02m", 37.94733192),
+            ("gbd", 2.2),
+            ("st_miqp2", 2.0),
+            ("st_testgr3", -20.59),
+        ] {
+            let m = load(name);
+            let proven = prove_convex(&m, None).unwrap().expect("convex");
+            let convex = proven.parts();
+            let mut w = Scratch::default();
+            for case in 0..400 {
+                let size = 10f64.powi(case % 5 - 2);
+                let weight: Vec<f64> = m.constraints.iter().map(|_| size * draw()).collect();
+                let (lo, hi) = proven.bounds();
+                let x: Vec<f64> = (lo.iter().zip(hi))
+                    .map(|(&l, &h)| {
+                        let (l, h) = (l.max(-100.0), h.min(100.0));
+                        l + 0.5 * (draw() + 1.0) * (h - l)
+                    })
+                    .collect();
+                let bound = convex.dual_bound(&weight, &x, &mut w);
+                finite += usize::from(bound.is_finite());
+                let most = convex.sign * optimum;
+                assert!(bound <= most + 1e-6 * most.abs(), "{name} {bound} {most}");
+            }
+        }
+        assert!(finite > 500, "{finite}");
     }
 
     /// `minlplib.solu` optima, from tangents alone: there is no NLP solver here.

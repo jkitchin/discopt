@@ -284,6 +284,7 @@ def test_flip_symmetric_model_and_unread_variables():
     del spare, free
 
 
+@pytest.mark.usefixtures("other_routes")
 @pytest.mark.smoke
 def test_solve_entry_point_respects_the_flag(monkeypatch):
     def build():

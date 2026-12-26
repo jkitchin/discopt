@@ -32328,3 +32328,35 @@ them all.
 
 **Threads.** `Model.solve()` gave the crate no number of threads, so since section 265 a MILP was searched by one. It has those of `DISCOPT_MILP_THREADS` again. Nine MIPLIB models, one and four threads, three runs each, interleaved, idle machine with 4
 cores: 0.94 of the time (geometric mean). It helps the longer ones (`23588` 9.2 to 6.5 s, `neos-3610051-istra` 5.3 to 4.3 s); the others are within the spread of 0.2 to 1.9 s.
+
+## 268. #2914: products of 0/1 variables and continuous convex models on the crate (2026-12-26)
+
+Two more classes of `Model.solve()`, after sections 265 and 267. All panels: `f0c6ef813` against this build, both through the default `Model.solve()`, one after the other on the same model, one core each, four at a time, values compared with `minlplib.solu`.
+
+| models | limit | proved: before, crate | lost | gained | time, crate over before, geometric mean where both prove | points |
+|---|---|---|---|---|---|---|
+| all 214 with products of 0/1 variables | 10 s | 84, 85 | 1 | 2 | 0.71 (83 models) | 211, 209 |
+| the 61 of them at or near the limit or open in both | 30 s | 28, 28 | 0 | 0 | 0.80 | 61, 61 |
+| the 14 continuous convex ones | 10 s | 10, 10 | 0 | 0 | 0.77 of the total | 14, 14 |
+| 100 drawn from the classes the crate had already | 10 s | 45, 45 | 0 | 0 | 0.96 | 82, 82 |
+
+None of 282 proved values is wrong. The model lost at 10 s (`chimera_mis-02`, 10.4 s before) is proved by both at 30 s. Gained: `autocorr_bern45-23` (2.9 s), `chimera_k64ising-02`. Where neither proves, the points of the crate on the products are about as often
+better as worse (41 and 44). Without a point at 10 s: `pedigree_sim400`, `pedigree_sp_top5_250`, `routingdelay_proj`, `telecomsp_pacbell`, whose rows have products too; `faclay35` and `pedigree_ex1058` have one only with the crate.
+
+**Decision: products ON, continuous an opt-in.** Products: nothing wrong, and no proof lost that the limit does not explain (bar 1); the table (bar 2). `DISCOPT_SPATIAL_CRATE=0` keeps the earlier routes. The continuous class passed its panel as well, but 57 tests of the Python suite
+failed with it on, and they show what the panel does not measure. The earlier route is already one POUNCE solve, in Rust, and its results have more: the solve report, the KKT residuals, a warm start with multipliers and the barrier parameter, `convex_fast_path`, and the values of the QP route (a
+QP at -0.001953125 came back 4e-9 off, within the gap). For no model more proved that is a loss. `DISCOPT_CONTINUOUS_CRATE=1` turns it on, for large models; it can be the default when the crate gives those.
+
+**Products: what the first two panels showed.** The crate called directly looked ready. Through `Model.solve()` it was not: 83 against 81 proved, points 211 against 196, no faster. In turn:
+
+- *The question whether the model is convex* took 2 to 4 s of the 10. An objective with a product of `x` and no higher power of `x` is convex on no box (its second derivative by `x` is 0, the mixed one is not), which `plainly_nonconvex` sees in one reading.
+- *A point was found and dropped* where a method ended with the deadline as an error. The search for it also wrote the whole objective out as a polynomial to see that it is not linear: 1 s, now 20 to 90 ms.
+- *Three rows for each product* where Python writes the ones that the signs ask for (#2487). `chimera_mis-01` and `-02` were lost for that at 30 s as well; their MILPs now have a third of the rows, with the same LP bound.
+- *Elimination orders along the layers* of the graph (`_choose_order`), and a limit on the table that fits the speed measured: `sporttournament22` to `34` in 0.05 to 1.5 s.
+
+**Continuous convex models.** One local solve, and a bound from its multipliers by weak duality with the tangents at its point, rounded outward and valid for any multipliers. The class answers only with a closed gap; otherwise the earlier route goes on, and the proof
+of convexity has cost at most 15 % of the time. `torsion50` 6.1 to 1.9 s and `torsion75` 10.3 to 3.1 s. Called directly, the crate also proves `torsion100` in 2.5 s, but in a default solve the 10 s end in the set-up that precedes every route. Two things were needed for these: a sparse factorisation for
+quadratic parts of more than 500 variables, and `var_offset`, quadratic in the number of variables. Not closed, and left to the earlier route: the `emfl` models, whose cone rows are rewritten and so have no multipliers of the model's own, and `arki0019` to `21`, not proved convex.
+
+**What stays on the earlier routes.** Pure LPs: the crate solves one to the gap, not to a vertex, and its duals need a second solve. Geometric programs: three models in MINLPLib, both routes prove all three, too few for a decision. Declared logic and complementarity: 11 models,
+one proved by each route, the crate one point short. `register_function` terms, and calls with an option the crate does not have.

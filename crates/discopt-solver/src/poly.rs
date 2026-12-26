@@ -1,10 +1,12 @@
 //! Bodies of a model as polynomials with exact coefficients.
 
-use discopt_core::expr::{BinOp, ExprId, ExprNode, ModelRepr, UnOp};
+use discopt_core::expr::{BinOp, ExprId, ExprNode, ModelRepr, UnOp, VarType};
 use num_rational::BigRational;
 use num_traits::{One, Zero};
 use std::collections::HashMap;
 
+/// A bound from here on is none.
+const INF: f64 = 1e20;
 /// Work on one body, in products of monomials.
 const MAX_WORK: usize = 2_000_000;
 /// Largest exponent that is written out.
@@ -185,5 +187,109 @@ impl Poly {
             done.insert(id.0, p);
         }
         done.remove(&root.0)
+    }
+}
+
+/// Whether the objective of `model`, or a row that defines a free variable, is a polynomial
+/// that no box makes convex: it has a product of `x` with others, and no higher power of `x`
+/// anywhere. Its second derivative by `x` is 0 then and the mixed one is not, so that the
+/// Hessian has a negative eigenvalue almost everywhere.
+///
+/// It takes one reading of the model, and `false` says nothing.
+pub fn plainly_nonconvex(model: &ModelRepr) -> bool {
+    if model.variables.iter().any(|v| v.size != 1) {
+        return false;
+    }
+    // A fixed variable is a number.
+    let leaf = |j: usize| {
+        let v = &model.variables[j];
+        let fixed = (v.lb[0] == v.ub[0]).then(|| exact(v.lb[0])).flatten();
+        fixed.map_or_else(
+            || Poly(HashMap::from([(vec![(j, 1)], BigRational::one())])),
+            Poly::constant,
+        )
+    };
+    let bends = |p: &Poly| {
+        let mut most: HashMap<usize, (u32, bool)> = HashMap::new();
+        for monomial in p.0.keys() {
+            for &(j, power) in monomial {
+                let seen = most.entry(j).or_default();
+                seen.0 = seen.0.max(power);
+                seen.1 |= monomial.len() > 1;
+            }
+        }
+        most.values().any(|&(power, joined)| power == 1 && joined)
+    };
+    if Poly::of(model, model.objective, &leaf).is_some_and(|p| bends(&p)) {
+        return true;
+    }
+    // `t >= p` with a free `t` is the epigraph of `p`. Without such a `t` a product may
+    // bound a convex set, as `x y >= 1` does.
+    let free = |j: usize| {
+        let v = &model.variables[j];
+        v.lb[0] <= -INF && v.ub[0] >= INF && v.var_type == VarType::Continuous
+    };
+    if !(0..model.n_vars).any(free) {
+        return false;
+    }
+    model.constraints.iter().any(|c| {
+        !model.arena.is_linear(c.body)
+            && Poly::of(model, c.body, &leaf).is_some_and(|p| {
+                let alone = |j: usize| {
+                    p.0.keys()
+                        .all(|m| m.len() == 1 || m.iter().all(|t| t.0 != j))
+                        && p.0.keys().all(|m| m.iter().all(|t| t.0 != j || t.1 == 1))
+                };
+                let carries =
+                    p.0.keys()
+                        .any(|m| m.len() == 1 && free(m[0].0) && alone(m[0].0));
+                carries && bends(&p)
+            })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Model, ObjectiveSense, Var};
+
+    #[test]
+    fn what_no_box_makes_convex() {
+        let inf = f64::INFINITY;
+        let vars = |m: &mut Model| -> Vec<Var> {
+            let bounds = [(0.0, 1.0), (0.0, 1.0), (-inf, inf), (2.0, 2.0)];
+            let mut add = |b: (f64, f64)| m.add_var(VarType::Continuous, b.0, b.1).unwrap();
+            bounds.map(&mut add).to_vec()
+        };
+        let says = |m: &Model| plainly_nonconvex(&crate::kept::Kept::of(m, None).split().0);
+        type Row = fn(&[Var]) -> crate::Expr;
+        let objectives: [(Row, bool); 5] = [
+            (|x| 1.0 * x[0] * x[1], true),
+            (|x| x[0].pow(2.0) + x[0] * x[1], true),
+            // Convex, and one that only looks like a product.
+            (|x| x[0].pow(2.0) + x[0] * x[1] + x[1].pow(2.0), false),
+            (|x| 1.0 * x[0] * x[3], false),
+            (|x| (x[0] + x[1]).pow(2.0) - 2.0 * x[0] * x[1], false),
+        ];
+        for (k, (f, answer)) in objectives.into_iter().enumerate() {
+            let mut m = Model::new();
+            let x = vars(&mut m);
+            m.set_objective(ObjectiveSense::Minimize, f(&x)).unwrap();
+            assert_eq!(says(&m), answer, "objective {k}");
+        }
+        let rows: [(Row, bool); 3] = [
+            (|x| x[2] - x[0] * x[1], true),
+            (|x| 1.0 * x[0] * x[1] - 0.5, false),
+            // `t` is in a product itself.
+            (|x| x[2] * x[0] - 1.0, false),
+        ];
+        for (k, (f, answer)) in rows.into_iter().enumerate() {
+            let mut m = Model::new();
+            let x = vars(&mut m);
+            m.set_objective(ObjectiveSense::Minimize, x[2] + x[0])
+                .unwrap();
+            m.add_constraint(0.0, f(&x), inf).unwrap();
+            assert_eq!(says(&m), answer, "row {k}");
+        }
     }
 }

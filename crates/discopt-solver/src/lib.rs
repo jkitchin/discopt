@@ -86,6 +86,7 @@ pub use outer::{OaAnswer, OaEvent};
 pub use outer_point::OaPointOptions;
 pub use pieces::PieceOptions;
 pub use piecewise::Piecewise;
+pub use poly::plainly_nonconvex;
 pub use pounce_local::PounceLocal;
 pub use pricing::{
     BlockPricer, BlockRow, DantzigWolfeOptions, PricingAnswer, PricingBlock, PricingOracle,
@@ -114,12 +115,14 @@ use discopt_core::bnb::spatial_solve::{
 };
 use discopt_core::bnb::vertex_cuts::Product;
 use discopt_core::clock;
-use discopt_core::expr::ModelRepr;
+use discopt_core::expr::{ConstraintSense, ExprNode, ModelRepr, VarInfo};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Most time for each of two forms of a model before the choice between them.
 const RACE_MAX: Duration = Duration::from_secs(5);
+/// Most time for a point to fall back on ([`some_point`]), with a twentieth of the whole.
+const SPARE_MAX: Duration = Duration::from_secs(1);
 /// Most time for a first point before the convex method, with a quarter of the whole.
 const FIRST_MAX: Duration = Duration::from_secs(10);
 
@@ -157,12 +160,6 @@ pub fn solve(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRe
         // The flag ends a search as a time limit does.
         if clock::raised() && matches!(s.status, SolveStatus::TimeLimit | SolveStatus::Unresolved) {
             s.status = SolveStatus::Interrupted;
-        }
-    }
-    if let Err(why) = &answer {
-        // Out of time before there was anything to search.
-        if why.kind == RefusalKind::Deadline {
-            answer = Ok(unstarted(model, opts));
         }
     }
     drop(watching);
@@ -490,6 +487,65 @@ fn search(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRefus
 
 /// [`search`] by the first method that takes the model.
 fn by_method(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRefusal> {
+    let started = Instant::now();
+    // What the other methods make of such a model may take all of the time.
+    let spare = some_point(model, opts);
+    let mut found = search_methods(model, &remaining(opts, started));
+    // Out of time before there was anything to search.
+    if matches!(&found, Err(why) if why.kind == RefusalKind::Deadline) {
+        found = Ok(unstarted(model, opts));
+    }
+    if let (Ok(s), Some(p)) = (&mut found, spare) {
+        if s.x.is_none() && s.status != SolveStatus::Infeasible {
+            (s.x, s.objective) = (Some(p.x), Some(p.objective));
+            s.solutions += 1;
+        }
+    }
+    found
+}
+
+/// A point of a nonlinear model of integers with linear rows, by a search for one with those
+/// rows alone, in a small part of the time. Variables that only carry the objective may have
+/// an equation each.
+fn some_point(model: &ModelRepr, opts: &SolveOptions) -> Option<CheckedPoint> {
+    if model.variables.iter().any(|v| v.size != 1) || linear::is_linear(model) {
+        return None;
+    }
+    let mut rows = model.clone();
+    // An inequality may hold such a variable as well, and at its equation it is met.
+    for k in 0..rows.constraints.len() {
+        if !rows.arena.is_linear(rows.constraints[k].body) {
+            rows.constraints[k].sense = ConstraintSense::Eq;
+        }
+    }
+    let carriers = rewrite::one_sided(&mut rows);
+    for &(_, k) in &carriers {
+        rows.constraints[k].body = rows.arena.add(ExprNode::Constant(0.0));
+        (rows.constraints[k].sense, rows.constraints[k].rhs) = (ConstraintSense::Le, 0.0);
+    }
+    let whole = |(j, v): (usize, &VarInfo)| {
+        v.var_type != VarType::Continuous || carriers.iter().any(|c| c.0 == j)
+    };
+    let linear = |body| rows.arena.is_linear(body);
+    let fits = rows.variables.iter().enumerate().all(whole)
+        && rows.constraints.iter().all(|c| linear(c.body));
+    if !fits {
+        return None;
+    }
+    rows.objective = rows.arena.add(ExprNode::Constant(0.0));
+    let time = opts.time_limit.map_or(SPARE_MAX, |t| SPARE_MAX.min(t / 20));
+    let own = SolveOptions {
+        time_limit: Some(time),
+        max_nodes: opts.max_nodes,
+        interrupt: opts.interrupt.clone(),
+        ..SolveOptions::default()
+    };
+    let mut x = linear::solve_linear(&rows, &own)?.ok()?.x?;
+    rewrite::carry(model, &carriers, &mut x);
+    PointCheck::new(model).ok()?.check(&x).ok()
+}
+
+fn search_methods(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRefusal> {
     let started = Instant::now();
     let first = match linear::solve_linear(model, opts) {
         Some(answer) => answer?,
@@ -1019,6 +1075,74 @@ mod tests {
     use discopt_core::expr::{
         BinOp, ConstraintRepr, ConstraintSense, ExprArena, ExprNode, IndexSpec, MathFunc, VarInfo,
     };
+
+    /// The multipliers of one local solve prove its point, in either sense.
+    #[test]
+    fn a_continuous_convex_model_needs_no_search() {
+        for maximize in [false, true] {
+            let mut m = Model::new();
+            let x = m.add_var(VarType::Continuous, -5.0, 5.0).unwrap();
+            let y = m.add_var(VarType::Continuous, -5.0, 5.0).unwrap();
+            m.add_constraint(f64::NEG_INFINITY, x * x + y * y, 1.0)
+                .unwrap();
+            m.add_constraint(-0.5, x - y, 0.5).unwrap();
+            let e = 3.0 * x + y + (0.5 * x).exp();
+            let sense = match maximize {
+                true => ObjectiveSense::Maximize,
+                false => ObjectiveSense::Minimize,
+            };
+            m.set_objective(sense, if maximize { -1.0 * e } else { e })
+                .unwrap();
+            let model = crate::kept::Kept::of(&m, None).split().0;
+            let s = solve(&model, &SolveOptions::default()).unwrap();
+            assert_eq!(s.status, SolveStatus::Optimal);
+            assert_eq!((s.method, s.nodes), (SolveMethod::Convex, 0));
+            assert!((s.objective.unwrap() - s.bound.unwrap()).abs() < 1e-5);
+            // The best point of a grid on the two arcs and the two lines.
+            let value = |x: f64, y: f64| 3.0 * x + y + (0.5 * x).exp();
+            let best = (0..400_000)
+                .map(|k| (f64::from(k) * std::f64::consts::TAU / 4e5).sin_cos())
+                .filter(|(y, x)| (x - y).abs() <= 0.5)
+                .map(|(y, x)| value(x, y))
+                .fold(f64::INFINITY, f64::min);
+            let own = s.objective.unwrap() * if maximize { -1.0 } else { 1.0 };
+            assert!((own - best).abs() < 1e-4, "{own} {best}");
+        }
+    }
+
+    /// Linear rows alone give a point, whatever the objective is.
+    #[test]
+    fn a_point_to_fall_back_on() {
+        let mut m = Model::new();
+        let x: Vec<Var> = (0..6)
+            .map(|_| m.add_var(VarType::Binary, 0.0, 1.0).unwrap())
+            .collect();
+        for k in 0..2 {
+            let one = x[3 * k] + x[3 * k + 1] + x[3 * k + 2];
+            m.add_constraint(1.0, one, 1.0).unwrap();
+        }
+        m.set_objective(ObjectiveSense::Minimize, x[0] * x[3] + 2.0 * x[1] * x[4])
+            .unwrap();
+        let model = |m: &Model| crate::kept::Kept::of(m, None).split().0;
+        let p = some_point(&model(&m), &SolveOptions::default()).unwrap();
+        assert_eq!(p.x.iter().sum::<f64>(), 2.0);
+        // The same cost in a row of its own, as an equation and as an inequality.
+        let t = m
+            .add_var(VarType::Continuous, f64::NEG_INFINITY, f64::INFINITY)
+            .unwrap();
+        let cost = 1.0 + x[0] * x[3] + 2.0 * x[1] * x[4];
+        let row = m.add_constraint(0.0, t - cost, 0.0).unwrap();
+        m.set_objective(ObjectiveSense::Minimize, 3.0 * t).unwrap();
+        for upper in [0.0, f64::INFINITY] {
+            m.set_sides(row, 0.0, upper).unwrap();
+            let p = some_point(&model(&m), &SolveOptions::default()).unwrap();
+            assert_eq!(p.x[..6].iter().sum::<f64>(), 2.0);
+            assert!(p.x[6] >= 1.0 && p.objective == 3.0 * p.x[6]);
+        }
+        m.add_constraint(f64::NEG_INFINITY, x[0] * x[1], 0.0)
+            .unwrap();
+        assert!(some_point(&model(&m), &SolveOptions::default()).is_none());
+    }
 
     /// `min x[0] + 2 x[1]` over `exp(x) >= [2, 3]`, `x` one variable of two entries.
     #[test]
