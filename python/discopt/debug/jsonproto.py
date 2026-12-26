@@ -149,6 +149,7 @@ class JsonFrontend:
             "elapsed": m["elapsed"],
             "n_batch": ctx.n_batch,
             "reason": ctx.extra.get("reason"),
+            "waiting": True,  # for a command, as every event here
         }
         if ctx.batch_lineage is not None:
             payload["batch"] = ctx.batch_lineage.to_dict()
@@ -164,6 +165,8 @@ class JsonFrontend:
             "ok": res.ok,
             "output": res.output,
             "data": res.data,
+            # Whether the solve goes on, so that the next event is a pause or the end.
+            "resumed": res.control is not Control.NONE,
         }
 
     # ── the Frontend protocol ──
@@ -245,13 +248,17 @@ class _Stdin:
 
     _ahead = b""
 
-    def __init__(self) -> None:
+    def __init__(self, file: Optional[int] = None) -> None:
+        """``file`` is a descriptor, by default that of ``sys.stdin``."""
+        self._own = file is not None
         try:
-            self._file: Optional[int] = sys.stdin.fileno()
+            self._file: Optional[int] = sys.stdin.fileno() if file is None else file
         except (AttributeError, OSError, ValueError):  # not a file: a test, or a notebook
             self._file = None
         # ``select`` takes pipes and terminals only there.
         self.overhears = self._file is not None and os.name == "posix"
+        #: Whether the other side has gone.
+        self.ended = False
 
     @staticmethod
     def _line() -> Optional[str]:
@@ -265,10 +272,11 @@ class _Stdin:
         assert self._file is not None
         found = os.read(self._file, 1 << 16)
         _Stdin._ahead += found
+        self.ended = not found
         return bool(found)
 
     def read(self) -> Optional[str]:
-        if not self.overhears:
+        if not self.overhears and not self._own:
             return sys.stdin.readline() or None
         while (line := self._line()) is None:
             if not self._more():

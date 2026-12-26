@@ -17,6 +17,10 @@ Tools
     Convert between ``.gms``, ``.nl``, ``.mps`` and ``.lp``.
 ``discopt_info``
     Version and install location.
+``debug_start``, ``debug_command``, ``debug_viz``, ``debug_state``, ``debug_sessions``,
+``debug_close``, ``debug_session_guide``
+    Look into a solve while it runs, node by node, to find what holds it back (#2933). Each
+    session is a process of its own (:mod:`discopt.debug.sessions`).
 
 Every model is loaded and solved in a **subprocess worker**
 (``python -m discopt.mcp_server --worker``), never in the server process:
@@ -239,8 +243,12 @@ def _solve_spec(
     return spec, float(time_limit) + WORKER_GRACE_S
 
 
-def build_server():
-    """The MCP server object (raises an ImportError naming the extra if the SDK is missing)."""
+def build_server(allow_steer: bool = False):
+    """The MCP server object (raises an ImportError naming the extra if the SDK is missing).
+
+    ``allow_steer`` lets the debug sessions change a search. It is for the person who starts
+    the server: no tool can turn it on.
+    """
     try:
         # mcp 2.x renamed FastMCP to MCPServer; the decorator and run() API are
         # unchanged, so support both majors.
@@ -262,7 +270,8 @@ def build_server():
             "or point solve_file at a .nl/.gms/.dopt/.py file. A result is a proven "
             "global optimum only when status is 'optimal' and gap_certified is true; "
             "'feasible' means an incumbent without a closed gap. Report the bound and "
-            "gap with the objective."
+            "gap with the objective. When a solve is slow or its gap does not close, look "
+            "into it with debug_start and `diagnose` (debug_session_guide says how)."
         ),
     )
 
@@ -339,18 +348,105 @@ def build_server():
             "python": sys.executable,
         }
 
+    _add_debug_tools(server, allow_steer)
     return server
 
 
-def desktop_config() -> dict:
+def _add_debug_tools(server: Any, allow_steer: bool) -> None:
+    """The ``debug_*`` tools: :class:`discopt.debug.sessions.Sessions` over MCP."""
+    from discopt.debug import sessions as _s
+
+    sessions = _s.Sessions(allow_steer=allow_steer)
+
+    def said(ask: Any) -> dict:
+        try:
+            return {"ok": True, **ask()}
+        except _s.SessionError as exc:  # a wrong request, for the client to put right
+            return {"ok": False, "error": str(exc)}
+
+    @server.tool()
+    def debug_session_guide() -> str:
+        """How to find out why a solve is slow or stuck with the debug_* tools. Read it first."""
+        return _s.GUIDE
+
+    @server.tool()
+    def debug_start(
+        path: Optional[str] = None,
+        source: Optional[str] = None,
+        replay: Optional[str] = None,
+        time_limit: float = 300.0,
+        gap_tolerance: Optional[float] = None,
+        max_nodes: Optional[int] = None,
+        trace: Optional[str] = None,
+    ) -> dict:
+        """Start a solve under the debugger; it pauses before the first node.
+
+        Give one of: path (a model file, as for solve_file), source (Python, as for
+        solve_python), or replay (a trace file of a solve that is over, which is looked at
+        and not solved again). trace: a file to write this solve to, for a later replay.
+        The time at a pause does not count for time_limit. Returns the session_id for the
+        other debug_* tools, and where the solve stands.
+        """
+        return said(
+            lambda: sessions.start(
+                path,
+                source,
+                replay,
+                time_limit=time_limit,
+                gap_tolerance=gap_tolerance,
+                max_nodes=max_nodes,
+                trace=trace,
+            )
+        )
+
+    @server.tool()
+    def debug_command(session_id: str, command: str, timeout: float = _s.COMMAND_S) -> dict:
+        """Do one command of the debugger in a session.
+
+        Commands that let the solve go on: step [N], run N (N more nodes), continue (to a
+        breakpoint or the end). If that takes longer than `timeout` seconds, the solve is
+        paused and outcome is "paused_by_timeout". Commands that look: diagnose, info,
+        print WHAT, viz VIEW, diff, path; `help` lists all. `truncated` says what was cut
+        from a long answer, and `full` names a file that has it.
+        """
+        return said(lambda: sessions.command(session_id, command, _s.seconds(timeout)))
+
+    @server.tool()
+    def debug_viz(
+        session_id: str, view: str = "progress", name: Optional[str] = None, page: bool = False
+    ) -> dict:
+        """The picture `view` of the search, as text (output) and numbers (data).
+
+        view: tree, progress, terms, term (with name, a term), box, branching, open, lp or
+        time. page: also write a page of the whole solve for a browser and return its path,
+        to give to a person.
+        """
+        return said(lambda: sessions.viz(session_id, view, name, page))
+
+    @server.tool()
+    def debug_state(session_id: str, wait: float = 0.0) -> dict:
+        """Where a session stands; waits up to `wait` seconds for a solve that runs."""
+        return said(lambda: sessions.state(session_id, _s.seconds(wait)))
+
+    @server.tool()
+    def debug_sessions() -> dict:
+        """The open debug sessions."""
+        return said(lambda: {"sessions": sessions.overview(), "limit": _s.MAX_SESSIONS})
+
+    @server.tool()
+    def debug_close(session_id: str) -> dict:
+        """End a session and its solve. Returns the result as far as the solve had come."""
+        return said(lambda: sessions.close(session_id))
+
+
+def desktop_config(allow_steer: bool = False) -> dict:
     """The ``mcpServers`` entry for ``claude_desktop_config.json``.
 
     Uses this interpreter's absolute path: Claude Desktop does not inherit the
     shell's ``PATH``, so a bare ``discopt`` command is often not found.
     """
-    return {
-        "mcpServers": {"discopt": {"command": sys.executable, "args": ["-m", "discopt.cli", "mcp"]}}
-    }
+    args = ["-m", "discopt.cli", "mcp", *(["--allow-steer"] if allow_steer else [])]
+    return {"mcpServers": {"discopt": {"command": sys.executable, "args": args}}}
 
 
 def serve() -> None:

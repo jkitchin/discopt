@@ -239,6 +239,7 @@ impl<T: Talk> Front for Json<T> {
             .map(Line::plain)
             .filter(|l| !l.is_empty())
             .collect();
+        event["waiting"] = json!(true);
         self.say(&event);
     }
 

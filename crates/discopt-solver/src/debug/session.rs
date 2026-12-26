@@ -891,7 +891,8 @@ impl Session {
             if self.front.as_ref().is_some_and(|f| !f.draws()) {
                 self.greet();
             }
-            let event = self.pause_event(&place, "");
+            let mut event = self.pause_event(&place, "");
+            event["waiting"] = json!(false);
             if let Some(front) = &mut self.front {
                 front.tell(&event);
             }

@@ -80,6 +80,7 @@ class Bridge:
         self.goes_on = session.runs_freely
         self.steer = session.allow_steer
         self.first = _stops_of(session) if self.kind != "guide" else []
+        self.first += ["artifacts inline"] if session.inline else []
         self.trace = session.trace
         self.page = session.page
         self.color = False

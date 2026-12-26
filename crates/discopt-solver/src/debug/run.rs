@@ -265,13 +265,7 @@ impl Debug {
         let (trace, page) = (self.trace.take(), self.page.take());
         let (first, report) = (std::mem::take(&mut self.first), self.report.take());
         let session = Rc::new(RefCell::new(self.session()));
-        for command in first {
-            let place = Place {
-                name: "running",
-                step: None,
-            };
-            session.borrow_mut().run(&command, &place);
-        }
+        session.borrow_mut().at_first(first);
         let begun = std::time::Instant::now();
         let mut unwritten = Vec::new();
         let write = |s: &mut Session, unwritten: Vec<String>| {
@@ -348,6 +342,19 @@ impl Debug {
             }
             write(&mut s, unwritten);
             return Ok(out);
+        }
+    }
+}
+
+impl Session {
+    /// Do the commands of [`Debug::first`].
+    fn at_first(&mut self, commands: Vec<String>) {
+        let place = Place {
+            name: "running",
+            step: None,
+        };
+        for command in commands {
+            self.run(&command, &place);
         }
     }
 }
@@ -584,8 +591,10 @@ pub fn replay(path: impl AsRef<Path>, mut how: Debug) -> Result<(), String> {
         .map_err(|e| format!("{}: not a trace: {e}", path.display()))?;
     let page = how.page.take();
     let pauses = how.pauses();
+    let first = std::mem::take(&mut how.first);
     let mut session = how.session();
     session.hear = Hear::of(record);
+    session.at_first(first);
     if pauses {
         let place = Place {
             name: OVER,

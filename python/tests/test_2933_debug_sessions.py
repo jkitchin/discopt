@@ -1,0 +1,244 @@
+"""#2933: debug sessions for an agent, :mod:`discopt.debug.sessions`.
+
+Each session is a real child process with a real solve. The MCP tools over them are tested in
+``test_mcp_server.py``.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pytest
+from discopt.debug import READ_ONLY, STEERING, sessions
+from discopt.debug.sessions import SessionError, Sessions
+
+DATA = Path(__file__).parent / "data" / "minlplib_nl"
+
+#: A script that prints and reads, neither of which may touch the protocol.
+OPEN = """
+import discopt.modeling as dm
+print("chatter on stdout")
+try:
+    input()
+except EOFError:
+    print("and nothing to read")
+m = dm.Model("open")
+x = m.continuous("x", lb=0.1, ub=4)
+y = m.continuous("y", lb=0.5, ub=50)
+z = m.continuous("z", lb=0.1, ub=0.4)
+m.minimize(x * y - dm.log(y - z) + dm.sin(3 * x) * z)
+m.subject_to(x * y >= 1)
+"""
+
+LP = """
+import discopt.modeling as dm
+m = dm.Model("lp")
+x = m.continuous("x", lb=0, ub=4)
+m.maximize(x)
+"""
+
+
+@pytest.fixture
+def server():
+    s = Sessions()
+    yield s
+    s.kill_all()
+
+
+rust = pytest.mark.requires_rust_solver
+
+
+@rust
+def test_an_agent_finds_what_holds_a_solve_back(server):
+    """MINLPLib's ex8_5_3 with nothing but the answers of the tools: the solve has no bound
+    after any number of nodes, and the first finding names the variable that needs one."""
+    file = DATA / "ex8_5_3.nl"
+    start = server.start(path=str(file), time_limit=60)
+    assert start["state"] == "paused" and start["engine"] == "rust", start
+    assert start["steering"] == {"allowed": False, "why": READ_ONLY}
+    sid = start["session_id"]
+    ran = server.command(sid, "run 400")
+    assert ran["outcome"] == "paused" and ran["at"]["nodes"] == 400, ran
+    assert ran["at"]["bound"] is None
+    told = server.command(sid, "diagnose")
+    first = told["data"]["findings"][0]
+    assert first["code"] == "no_bound", told
+    open_ones = [v["name"] for v in first["evidence"]["variables"] if None in v["box"]]
+    assert open_ones == ["x2"], first
+    # It says where to look on, and these commands work.
+    assert first["next"]
+    for command in first["next"]:
+        assert server.command(sid, command)["ok"], command
+    server.close(sid)
+    # The bound that the finding asks for is what the solve lacked.
+    fixed = f"""
+import numpy as np
+from discopt.modeling.core import from_nl
+m = from_nl({str(file)!r})
+x2 = next(v for v in m._variables if v.name == "x2")
+x2.ub = np.full(np.shape(x2.ub), 100.0)
+"""
+    sid = server.start(source=fixed, time_limit=60)["session_id"]
+    end = server.command(sid, "continue", timeout=60)
+    assert end["outcome"] == "over" and end["at"]["status"] == "optimal", end
+    assert end["at"]["bound"] == pytest.approx(-0.004135, abs=1e-5)
+    done = server.close(sid)
+    assert done["state"] == "finished" and done["result"]["node_count"] < 1000, done
+
+
+@rust
+def test_no_command_waits_without_an_end(server):
+    sid = server.start(path=str(DATA / "nvs05.nl"), time_limit=200)["session_id"]
+    began = time.monotonic()
+    ran = server.command(sid, "continue", timeout=0.5)
+    assert ran["outcome"] == "paused_by_timeout" and ran["state"] == "paused", ran
+    assert time.monotonic() - began < 0.5 + sessions.PAUSE_GRACE_S
+    assert ran["at"]["nodes"] > 0
+    # Another call may pause it before that, and nothing else.
+    with ThreadPoolExecutor(1) as pool:
+        going = pool.submit(server.command, sid, "continue", timeout=60)
+        while server.state(sid)["state"] != "running":
+            time.sleep(0.01)
+        with pytest.raises(SessionError, match="busy"):
+            server.command(sid, "info")
+        assert server.command(sid, "pause")["outcome"].startswith("paused")
+        ran = going.result(timeout=20)
+    assert ran["outcome"] == "paused" and ran["state"] == "paused", ran
+    # It goes on from there.
+    more = server.command(sid, "step 3")
+    assert ran["at"]["nodes"] < more["at"]["nodes"] <= ran["at"]["nodes"] + 3
+    closed = server.close(sid)
+    assert closed["closed"] and closed["result"]["termination"] == "interrupted"
+    with pytest.raises(SessionError, match="no session"):
+        server.command(sid, "info")
+
+
+@rust
+def test_pictures_have_text_numbers_and_a_page(server, tmp_path):
+    trace = tmp_path / "run.jsonl"
+    start = server.start(path=str(DATA / "nvs05.nl"), max_nodes=300, trace=str(trace))
+    sid = start["session_id"]
+    assert server.command(sid, "continue", timeout=60)["outcome"] == "over"
+    small = server.viz(sid, "branching", page=True)
+    assert small["ok"] and small["output"] and small["data"]["view"] == "branching"
+    assert Path(small["page"]).read_text().startswith("<!doctype html>")
+    # A tree of 300 nodes is cut, and the whole of it is in a file.
+    tree = server.viz(sid, "tree")
+    assert len(json.dumps(tree["data"])) <= sessions.DATA_CHARS
+    assert tree["truncated"], tree
+    whole = json.loads(Path(tree["full"]).read_text())
+    assert len(whole["data"]["nodes"]) == 300 > len(tree["data"]["nodes"])
+    assert not server.viz(sid, "nothing")["ok"]
+    server.close(sid)
+    # The trace answers like the solve.
+    again = server.start(replay=str(trace))
+    assert again["state"] == "over" and again["at"]["nodes"] == 300
+    sid = again["session_id"]
+    assert server.viz(sid, "branching")["data"] == small["data"]
+    assert server.command(sid, "print node 7")["data"]["id"] == 7
+    assert not server.command(sid, "resolve")["ok"]
+
+
+@rust
+def test_only_the_person_who_starts_the_server_lets_it_steer(server):
+    sid = server.start(source=OPEN)["session_id"]
+    for command in ("inject x=1", "hint x"):
+        answer = server.command(sid, command)
+        assert not answer["ok"] and answer["output"] == [READ_ONLY]
+    allowed = Sessions(allow_steer=True)
+    try:
+        start = allowed.start(source=OPEN)
+        assert start["steering"] == {"allowed": True, "warning": STEERING}
+        answer = allowed.command(start["session_id"], "inject x=1 y=2 z=0.2")
+        assert answer["ok"] and STEERING in " ".join(answer["output"])
+        done = allowed.close(start["session_id"])["result"]
+        assert "inject" in done["steered"] and done["warning"] == STEERING, done
+    finally:
+        allowed.kill_all()
+    # No argument of a tool can ask for it.
+    import inspect
+
+    assert "allow_steer" not in inspect.signature(Sessions.start).parameters
+    assert STEERING in sessions.GUIDE and "--allow-steer" in sessions.GUIDE
+
+
+def test_the_python_engine_is_served_too(server, monkeypatch):
+    for which in ("SPATIAL", "CONTINUOUS"):
+        monkeypatch.setenv(f"DISCOPT_{which}_CRATE", "0")
+    start = server.start(source=OPEN, time_limit=30)
+    assert start["state"] == "paused" and start["engine"] == "python", start
+    sid = start["session_id"]
+    assert server.command(sid, "print bound")["ok"]
+    assert server.command(sid, "step")["outcome"] in ("paused", "over")
+    assert not server.command(sid, "diagnose")["ok"]
+    end = server.command(sid, "continue", timeout=60)
+    assert end["outcome"] in ("over", "finished"), end
+
+
+def test_a_solve_without_a_tree_ends_at_once(server):
+    start = server.start(source=LP)
+    assert start["state"] == "finished" and "no search tree" in start["note"], start
+    assert start["result"]["status"] == "optimal"
+    with pytest.raises(SessionError, match="has finished"):
+        server.command(start["session_id"], "info")
+
+
+def test_a_wrong_model_is_said_and_a_crash_is_survived(server):
+    gone = server.start(path="/no/such/model.nl")
+    assert gone["state"] == "finished" and "note" not in gone
+    assert gone["ok"] is False and "no such file" in gone["error"], gone
+    crash = "import os, sys\nprint('last words', file=sys.stderr)\nsys.stderr.flush()\nos._exit(7)"
+    dead = server.start(source=crash)
+    assert dead["state"] == "died" and dead["ok"] is False, dead
+    assert "last words" in dead["stderr_tail"] and "code 7" in dead["stderr_tail"]
+    with pytest.raises(SessionError, match="exactly one"):
+        server.start(path="a.nl", source="b")
+    with pytest.raises(SessionError):
+        sessions.seconds(float("nan"))
+
+
+def test_there_is_a_limit_on_sessions(server, monkeypatch):
+    monkeypatch.setattr(sessions, "MAX_SESSIONS", 1)
+    first = server.start(source=OPEN)["session_id"]
+    with pytest.raises(SessionError, match=f"close one of {first}"):
+        server.start(source=OPEN)
+    assert [s["session_id"] for s in server.overview()] == [first]
+    assert server.state(first)["state"] == "paused"
+    server.close(first)
+    assert server.overview() == []
+    assert server.start(source=LP)["state"] == "finished"
+
+
+def test_a_child_ends_with_its_server():
+    """Nobody waits for a solve whose server has gone."""
+    child = subprocess.Popen(
+        [sys.executable, "-m", "discopt.debug.sessions"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        env={**os.environ},
+    )
+    options = {"time_limit": 300.0}
+    spec = {"path": str(DATA / "nvs05.nl"), "options": options, "allow_steer": False}
+    try:
+        out, _ = child.communicate(json.dumps(spec) + "\n" + '"continue"\n', timeout=60)
+    finally:
+        child.kill()
+    last = json.loads(out.splitlines()[-1])
+    assert last["event"] == "finished" and last["result"]["ok"], last
+
+
+@pytest.mark.unit
+def test_a_long_answer_is_cut_where_it_is_long():
+    value = {"a": list(range(9)), "b": [{"c": list(range(5))}] * 2, "d": "text"}
+    small, cut = sessions.fit(value, 3)
+    assert small == {"a": [0, 1, 2], "b": [{"c": [0, 1, 2]}] * 2, "d": "text"}
+    assert cut == ["a: 3 of 9", "b[].c: 3 of 5"]
+    assert sessions.fit(value, 9) == (value, [])

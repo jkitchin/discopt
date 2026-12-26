@@ -366,10 +366,14 @@ def _cmd_mcp(args):
     from discopt import mcp_server
 
     if args.print_config:
-        print(json.dumps(mcp_server.desktop_config(), indent=2))
+        print(json.dumps(mcp_server.desktop_config(args.allow_steer), indent=2))
         return
+    if args.allow_steer:
+        from discopt.debug.steer import STEERING
+
+        print(f"Warning: --allow-steer: {STEERING}", file=sys.stderr)
     try:
-        server = mcp_server.build_server()
+        server = mcp_server.build_server(allow_steer=args.allow_steer)
     except ImportError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
@@ -859,6 +863,12 @@ def main():
         "--print-config",
         action="store_true",
         help="Print the claude_desktop_config.json entry for this install and exit.",
+    )
+    p_mcp.add_argument(
+        "--allow-steer",
+        action="store_true",
+        help="Let the client's debug sessions change a search (inject and hint). It can then "
+        "take longer, or end without a proof of optimality.",
     )
     p_mcp.set_defaults(func=_cmd_mcp)
 

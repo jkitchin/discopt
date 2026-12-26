@@ -67,6 +67,8 @@ class DebugSession:
         self.held = 0.0
         #: The commands that changed a search, for the result.
         self.steered: list[str] = []
+        #: Whether ``viz`` of the Rust solver answers a program with its data, not with a file.
+        self.inline = False
         #: Breakpoints that only the Rust solver knows, for the next solve.
         self.carried: list[str] = []
 

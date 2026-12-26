@@ -40,15 +40,17 @@ class Trace:
         from .jsonproto import JsonFrontend
         from .session import DebugSession
 
-        lines = iter([json.dumps(c) for c in ["artifacts inline", *commands]])
+        lines = iter([json.dumps(c) for c in commands])
         heard: list[dict[str, Any]] = []
         frontend = JsonFrontend(read_fn=lambda: next(lines, None), write_fn=heard.append)
-        replay(self.path, DebugSession(frontend, allow_steer=False))
+        session = DebugSession(frontend, allow_steer=False)
+        session.inline = True
+        replay(self.path, session)
         pause = [e for e in heard if e["event"] in ("pause", "terminated")]
         answers = [e for e in heard if e["event"] == "result"]
-        if len(pause) != 1 or len(answers) != len(commands) + 1:
+        if len(pause) != 1 or len(answers) != len(commands):
             raise RuntimeError(f"{self.path}: the debugger did not answer every command")
-        return pause + answers[1:]
+        return pause + answers
 
     def run(self, command: str) -> CommandResult:
         """The answer to ``command``: its lines and its data."""

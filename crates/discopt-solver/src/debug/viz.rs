@@ -125,23 +125,24 @@ impl Session {
             }
             _ => draw(self.record(), view, &rest.join(" "), t)?,
         };
-        if self.manner.inline {
-            return Ok(Reply::say(picture.lines).with(picture.data));
-        }
         let mut reply = Reply::say(picture.lines);
-        if let Ok(viewer) = std::env::var("DISCOPT_DBG_VIEWER") {
+        let viewer = std::env::var("DISCOPT_DBG_VIEWER").ok();
+        let program = !self.front.as_ref().is_some_and(|f| f.draws());
+        if viewer.is_some() || (program && !self.manner.inline) {
             let path = self.picture_file(view, &picture.data)?;
-            let started = std::process::Command::new(&viewer).arg(&path).spawn();
-            let line = match started {
-                Ok(_) => format!("{path} opened with {viewer}"),
-                Err(e) => return Err(format!("$DISCOPT_DBG_VIEWER, {viewer}: {e}")),
+            let line = match viewer {
+                Some(viewer) => {
+                    let started = std::process::Command::new(&viewer).arg(&path).spawn();
+                    started.map_err(|e| format!("$DISCOPT_DBG_VIEWER, {viewer}: {e}"))?;
+                    format!("{path} opened with {viewer}")
+                }
+                None => format!("data in {path}"),
             };
             reply.lines.push(Line::new().dim(line));
             reply.data = Some(json!({"path": path}));
-        } else if !self.front.as_ref().is_some_and(|f| f.draws()) {
-            let path = self.picture_file(view, &picture.data)?;
-            reply.lines.push(Line::new().dim(format!("data in {path}")));
-            reply.data = Some(json!({"path": path}));
+        }
+        if self.manner.inline {
+            reply.data = Some(picture.data);
         }
         Ok(reply)
     }
