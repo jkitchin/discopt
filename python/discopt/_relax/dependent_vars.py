@@ -55,12 +55,7 @@ import numpy as np
 # Reuse the conservative occurrence/constant analyzers proven in the
 # objective-defining-equality relaxation. ``VarNameIndex`` reports ``None`` for
 # an opaque node, which every query here reads as "might occur" (the safe
-# direction). We do NOT reuse that module's ``_affine_coeff``: it is written for
-# the narrower contract "the whole body is affine in z", so a sibling term that
-# is nonlinear in *other* variables (e.g. ``4243.28/(x0*x1)``) makes it return
-# None even when the target variable itself appears purely affinely. The
-# isolating extractor below short-circuits on "target absent -> coefficient 0",
-# which is what the dependent-output pattern requires.
+# direction).
 from discopt._relax.objective_epigraph import VarNameIndex, WorkCounter, _const_value
 from discopt._relax.scalarize import sum_is_full_reduction
 from discopt.modeling.core import (

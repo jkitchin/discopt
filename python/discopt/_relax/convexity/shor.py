@@ -86,6 +86,9 @@ class ShorSolution:
     start: np.ndarray
     #: The solver found the relaxation infeasible, and with it the model.
     infeasible: bool
+    #: The relaxation's value, about the best bound any multipliers give. ``inf`` when
+    #: ``infeasible``.
+    value: float
 
 
 def _eliminate(
@@ -343,7 +346,8 @@ def shor_solution(
     if not infeasible:
         for j, v in _recover(order, products, moment, value).items():
             start[j] = v * unit_of[j]
-    return ShorSolution(lam, support, np.clip(start, lb, ub), infeasible)
+    least = np.inf if infeasible else float(evaluator.evaluate_objective(zero)) + float(c @ value)
+    return ShorSolution(lam, support, np.clip(start, lb, ub), infeasible, least)
 
 
 def _recover(

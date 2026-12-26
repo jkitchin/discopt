@@ -14,7 +14,6 @@ Every randomized test counts the comparisons it made and fails when it made none
 
 from __future__ import annotations
 
-import contextvars
 import time
 
 import discopt.modeling as dm
@@ -24,9 +23,9 @@ from discopt import _lagrangian_certificate as lc
 from discopt import solver as _solver
 from discopt._relax.convexity import lagrangian as lag
 from discopt._relax.convexity import shor
+from discopt.modeling.core import ObjectiveSense
 
 FLAG = "DISCOPT_SHOR_CERTIFICATE"
-LOCAL_FLAG = "DISCOPT_LAGRANGIAN_CONVEX"
 
 
 def _parts(model):
@@ -38,9 +37,8 @@ def _parts(model):
 
 
 def _step(model, time_limit=60.0):
-    """The step alone, in a context of its own: ``Model.solve`` restores the mark it sets."""
-    return contextvars.copy_context().run(
-        lc.solve_by_relaxation,
+    """The step alone."""
+    return lc.solve_by_relaxation(
         model,
         time_limit,
         None,
@@ -251,7 +249,7 @@ def test_no_multipliers_prove_a_feasible_model_infeasible():
         for scale in (0.0, 1.0, 1e3):
             for _ in range(8):
                 lam = scale * got.multipliers + rng.normal(size=cl.size)
-                ray = shor.ShorSolution(lam, rng.uniform(lb, ub), got.start, True)
+                ray = shor.ShorSolution(lam, rng.uniform(lb, ub), got.start, True, np.inf)
                 assert not lc.proves_infeasible(structure, model, ev, ray, lb, ub, cl, cu, None)
                 checked += 1
     assert checked == 120
@@ -264,28 +262,83 @@ def test_a_bound_above_the_objective_is_refused(monkeypatch):
 
 
 def test_a_gap_is_left_to_the_search(monkeypatch):
-    """The step bounds the triangle by -3/2 and declines; the search finds the optimum, and
-    the solve does not try the certificate a second time."""
+    """The step bounds the triangle by -3/2, once, and declines; the search finds the
+    optimum."""
     model = _triangle()
     ev, structure, lb, ub, cl, cu = _parts(model)
     got = shor.shor_solution(structure, ev, lb, ub, cl, cu)
-    bound = lc.lagrangian_bound(structure, ev, got.support, got.multipliers, lb, ub, cl, cu)
-    assert bound == pytest.approx(-1.5, abs=1e-3)
-
-    judged = []
-    second = lc.solve_by_lagrangian
+    assert got.value == pytest.approx(-1.5, abs=1e-3)
+    bounds = []
+    whole = lc.lagrangian_bound
 
     def spy(*args, **kwargs):
-        judged.append(lc.RELAXATION_JUDGED.get())
-        return second(*args, **kwargs)
+        bounds.append(whole(*args, **kwargs))
+        return bounds[-1]
 
-    monkeypatch.setattr(lc, "solve_by_lagrangian", spy)
+    monkeypatch.setattr(lc, "lagrangian_bound", spy)
+    # No multipliers beat the relaxation's, so those of the local solution are not tried.
+    assert _step(model) is None
+    assert bounds == [pytest.approx(-1.5, abs=1e-3)]
     monkeypatch.setenv(FLAG, "1")
-    monkeypatch.setenv(LOCAL_FLAG, "1")
     result = model.solve(time_limit=60)
     assert result.status == "optimal" and result.objective == pytest.approx(-1.0, abs=1e-4)
-    assert all(judged)
-    assert lc.RELAXATION_JUDGED.get() is False, "the mark outlived the solve"
+    assert "Shor relaxation" not in (result.algorithm_route or "")
+
+
+def _above_the_triangle(offset):
+    """``min z >= offset + (the triangle's sum)`` with ``z >= 0``, optimum ``offset - 1``.
+
+    The relaxation puts ``z`` at ``offset - 3/2`` or, when that is negative, at 0."""
+    m = _triangle()
+    x = m._variables[:3]
+    z = m.continuous("z", lb=0.0, ub=9.0)
+    m.subject_to(z >= offset + x[0] * x[1] + x[1] * x[2] + x[0] * x[2])
+    m.minimize(z)
+    return m
+
+
+@pytest.mark.parametrize("offset, worth", [(1.2, False), (2.0, True)])
+def test_a_value_no_better_than_the_box_ends_the_step(offset, worth, monkeypatch):
+    """The objective's own bound is 0. A relaxation that says no more gets neither the
+    bound nor the local solve, which took most of the step on ``emfl050_3_3`` (#2921)."""
+    model = _above_the_triangle(offset)
+    ev, structure, lb, ub, cl, cu = _parts(model)
+    got = shor.shor_solution(structure, ev, lb, ub, cl, cu)
+    assert got.value == pytest.approx(max(offset - 1.5, 0.0), abs=1e-3)
+    calls = []
+    for owner, name in ((lc, "lagrangian_bound"), (_solver, "_solve_continuous")):
+        whole = getattr(owner, name)
+
+        def spy(*args, _whole=whole, _name=name, **kwargs):
+            calls.append(_name)
+            return _whole(*args, **kwargs)
+
+        monkeypatch.setattr(owner, name, spy)
+    assert _step(model) is None
+    assert calls == (["lagrangian_bound", "_solve_continuous"] if worth else [])
+
+
+def test_no_bound_no_local_solve(monkeypatch):
+    monkeypatch.setattr(lc, "lagrangian_bound", lambda *a, **k: -np.inf)
+    monkeypatch.setattr(_solver, "_solve_continuous", lambda *a, **k: pytest.fail("solved"))
+    assert _step(_hyperbola()) is None
+
+
+def test_the_value_is_the_bound_of_an_exact_relaxation():
+    """In the units of the minimized objective, constant term included."""
+    checked = 0
+    for build, optimum in ((_hyperbola, 2.0), (_circle, -2.0), (lambda: _circle(True), -2.0)):
+        for shift in (0.0, 7.0):
+            m = build()
+            expr = m._objective.expression + shift
+            maximize = m._objective.sense == ObjectiveSense.MAXIMIZE
+            m.maximize(expr) if maximize else m.minimize(expr)
+            ev, structure, lb, ub, cl, cu = _parts(m)
+            got = shor.shor_solution(structure, ev, lb, ub, cl, cu)
+            want = optimum + (-shift if maximize else shift)
+            assert got.value == pytest.approx(want, abs=1e-3)
+            checked += 1
+    assert checked == 6
 
 
 def _with(build, change):
@@ -302,8 +355,9 @@ def _with(build, change):
         lambda: _with(_hyperbola, lambda m: m.subject_to(m._variables[0] ** 3 <= 60.0)),
         lambda: _with(lambda: dm.Model("convex"), _convex),
         lambda: _with(lambda: dm.Model("bilinear"), _bilinear),
+        lambda: _with(lambda: dm.Model("linear-rows"), _curved_objective_only),
     ],
-    ids=["integer", "exp", "cubic", "convex", "no-squares"],
+    ids=["integer", "exp", "cubic", "convex", "no-squares", "no-quadratic-row"],
 )
 def test_models_outside_its_class_never_reach_the_relaxation(build, monkeypatch):
     def reached(*args, **kwargs):
@@ -314,8 +368,8 @@ def test_models_outside_its_class_never_reach_the_relaxation(build, monkeypatch)
 
 
 @pytest.mark.smoke
-@pytest.mark.parametrize("kind", ["linear", "convex", "concave-max"])
-def test_a_convex_model_is_turned_away_before_anything_is_compiled(kind, monkeypatch):
+@pytest.mark.parametrize("kind", ["linear", "convex", "concave-max", "linear-rows"])
+def test_a_model_it_cannot_help_is_turned_away_before_anything_is_compiled(kind, monkeypatch):
     """The step is on by default, so a model it cannot help must not pay for it."""
     m = dm.Model(kind)
     if kind == "linear":
@@ -324,6 +378,8 @@ def test_a_convex_model_is_turned_away_before_anything_is_compiled(kind, monkeyp
         m.subject_to(z[0] - z[2] == 0.5)
     elif kind == "convex":
         _convex(m)
+    elif kind == "linear-rows":
+        _curved_objective_only(m)
     else:
         x = m.continuous("x", lb=-1.0, ub=1.0)
         m.maximize(x - x**2)
@@ -342,6 +398,12 @@ def _bilinear(m):
     x, y = m.continuous("x", lb=0.5, ub=3.0), m.continuous("y", lb=0.5, ub=3.0)
     m.minimize(x + y)
     m.subject_to(x * y == 1.0)
+
+
+def _curved_objective_only(m):
+    x = m.continuous("x", lb=-1.0, ub=1.0, shape=(2,))
+    m.minimize(x[0] ** 2 - x[1] ** 2 + x[0] * x[1])
+    m.subject_to(x[0] + x[1] <= 1.0)
 
 
 def test_limits(monkeypatch):
@@ -379,9 +441,6 @@ def test_a_solve_uses_the_step_unless_opted_out(flag, monkeypatch):
         monkeypatch.delenv(FLAG, raising=False)
     else:
         monkeypatch.setenv(FLAG, flag)
-    # The step at a local solution has its own flag and stays off.
-    monkeypatch.delenv(LOCAL_FLAG, raising=False)
-    monkeypatch.setattr(lc, "solve_by_lagrangian", lambda *a, **k: pytest.fail("flag is off"))
     calls = []
     step = lc.solve_by_relaxation
     monkeypatch.setattr(lc, "solve_by_relaxation", lambda *a, **k: calls.append(1) or step(*a, **k))

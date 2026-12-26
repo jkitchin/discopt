@@ -70,10 +70,10 @@ def test_the_sparse_path_declines_at_the_deadline(monkeypatch):
     real = F._min_norm_lstsq_sparse
     calls = {"n": 0}
 
-    def expired(a, b, deadline=None):
+    def expired(a, b, deadline=None, **kwargs):
         calls["n"] += 1
         assert deadline is not None, "the deadline was not passed to LSQR"
-        return real(a, b, time.perf_counter() - 1.0)
+        return real(a, b, time.perf_counter() - 1.0, **kwargs)
 
     monkeypatch.setattr(F, "_min_norm_lstsq_sparse", expired)
     rep = F.repair_point(

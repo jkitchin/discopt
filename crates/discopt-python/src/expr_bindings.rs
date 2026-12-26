@@ -2128,6 +2128,9 @@ impl PySubstitutionChain {
 // model_to_repr: Convert Python Model -> Rust ModelRepr
 // ─────────────────────────────────────────────────────────────
 
+/// Rows `model_to_repr` converts between two polls of the solve's set-up clock.
+const SETUP_POLL_ROWS: usize = 4096;
+
 /// Convert a Python Model object to a Rust ModelRepr.
 ///
 /// When `builder` is provided, starts from the builder's pre-populated arena
@@ -2396,7 +2399,13 @@ pub fn model_to_repr(
     // Convert expression-based constraints (only standard Constraint objects)
     let py_constraints = model.getattr("_constraints")?;
     let py_constraints_list: Vec<Bound<'_, PyAny>> = py_constraints.extract()?;
-    for py_con in &py_constraints_list {
+    // A million rows take seconds here, so a solve past its time limit has to be able to
+    // stop (#2921). Nothing outlives the error: the arena and the rows are local.
+    let poll = py.import("discopt._setup_clock")?.getattr("poll")?;
+    for (row, py_con) in py_constraints_list.iter().enumerate() {
+        if row > 0 && row % SETUP_POLL_ROWS == 0 {
+            poll.call1((SETUP_POLL_ROWS,))?;
+        }
         let class_name = get_class_name(py_con)?;
         if class_name != "Constraint" {
             continue;

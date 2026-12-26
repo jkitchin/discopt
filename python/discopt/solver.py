@@ -43,7 +43,7 @@ import numpy as np
 # does not pull in JAX. The JAX-dependent helpers (NLPEvaluator, alphaBB,
 # nonlinear bound tightening) are imported lazily at their nonlinear-path call
 # sites, so a pure LP/MILP/MIQP solve never pays JAX/XLA cold-start.
-from discopt import _heuristic_ledger, _timing
+from discopt import _heuristic_ledger, _setup_clock, _timing
 from discopt._relax import _fallback
 from discopt._relax._numeric import EFFECTIVE_INF, row_bound_excess
 from discopt._relax.model_utils import flat_variable_bounds
@@ -11357,6 +11357,25 @@ def _unpack_constraint_duals(
     return out
 
 
+def _pack_constraint_duals(
+    evaluator, named: Optional[dict[str, np.ndarray]]
+) -> Optional[np.ndarray]:
+    """The flat vector :func:`_unpack_constraint_duals` made ``named`` from.
+
+    ``None`` when ``named`` does not hold it: an entry is missing or of another size, or two
+    constraints share a name.
+    """
+    sizes = [int(k) for k in evaluator._constraint_flat_sizes]
+    if named is None:
+        return None if any(sizes) else np.zeros(0)
+    keys = [c.name if c.name else f"c{i}" for i, c in enumerate(evaluator._source_constraints)]
+    if len(set(keys)) != len(keys) or any(
+        k not in named or np.size(named[k]) != size for k, size in zip(keys, sizes, strict=True)
+    ):
+        return None
+    return np.concatenate([np.zeros(0), *(np.ravel(named[k]) for k in keys)]).astype(np.float64)
+
+
 def _unpack_bound_duals(
     model: Model, mult_x: Optional[np.ndarray]
 ) -> Optional[dict[str, np.ndarray]]:
@@ -11388,6 +11407,21 @@ _DECLARED_DUAL_STAT_TOL = 1e-6
 # the box the model declares. Matches ``examiner.PRIMAL_CS_TOL`` — the check
 # that exposed #1037 — so the solver holds itself to what the examiner asserts.
 _DECLARED_DUAL_CS_TOL = 1e-7
+
+
+def _row_duals_admissible(
+    mu: np.ndarray, body: np.ndarray, sense: np.ndarray, rhs: np.ndarray
+) -> bool:
+    """Whether the row multipliers have the sign of their row and vanish on a slack one.
+
+    The examiner's two tests of them, at its tolerances.
+    """
+    wrong_sign = np.where(sense == "<=", -mu, np.where(sense == ">=", mu, 0.0))
+    slack = np.abs(mu) * np.abs(np.asarray(body, dtype=float) - rhs)
+    return bool(
+        np.max(wrong_sign, initial=0.0) <= _DECLARED_DUAL_STAT_TOL
+        and np.max(slack, initial=0.0) <= _DECLARED_DUAL_CS_TOL
+    )
 
 
 def _duals_against_declared_box(
@@ -11427,7 +11461,8 @@ def _duals_against_declared_box(
     arbitrary, so μ can be off by any factor.
 
     So: when the reported multipliers are not admissible for the declared model,
-    refit them against the DECLARED active set — the same routine the examiner
+    drop the ones that are not, and if stationarity does not survive that, refit
+    them all against the DECLARED active set — the same routine the examiner
     has been validating on exactly this question. When they are admissible they
     are returned untouched, which is the common case and costs one O(n) pass.
 
@@ -11521,6 +11556,26 @@ def _duals_against_declared_box(
         else np.empty((0, n), dtype=float)
     )
     grad = evaluator.evaluate_gradient(x_flat)
+    tol = _DECLARED_DUAL_STAT_TOL * (1.0 + (float(np.max(np.abs(grad))) if grad.size else 0.0))
+
+    # What sits on the undeclared bounds is often only the interior-point method's residue
+    # (1e-12 on MINLPLib ``torsion100``). Without it the multipliers then meet the KKT
+    # conditions as they are, and no fit is needed: that one took 14 s and ended withheld
+    # (#2921). The row duals are tested too: the fit this skips would have replaced them.
+    mu = _pack_constraint_duals(evaluator, constraint_duals)
+    if (
+        mu is not None
+        and mu.size == sense_arr.size
+        and _row_duals_admissible(mu, body, sense_arr, rhs_arr)
+    ):
+        kept_lb, kept_ub = np.where(bad_lb, 0.0, lam_lb), np.where(bad_ub, 0.0, lam_ub)
+        slope = np.asarray(grad, dtype=float) + np.asarray(jac.T @ mu).ravel() - kept_lb + kept_ub
+        if float(np.max(np.abs(slope[is_continuous]), initial=0.0)) <= tol:
+            return (
+                constraint_duals,
+                _unpack_bound_duals(model, kept_lb),
+                _unpack_bound_duals(model, kept_ub),
+            )
 
     rec = recover_multipliers(
         grad=grad,
@@ -11563,7 +11618,6 @@ def _duals_against_declared_box(
     names += [_why(int(j), False) for j in np.nonzero(bad_ub)[0]]
     where = ", ".join(names[:5]) + (" …" if len(names) > 5 else "")
 
-    tol = _DECLARED_DUAL_STAT_TOL * (1.0 + (float(np.max(np.abs(grad))) if grad.size else 0.0))
     if not rec.ok or rec.residual_max > tol:
         logger.warning(
             "Duals withheld (#1037): the backend's multipliers violate complementary "
@@ -14193,7 +14247,8 @@ def _convexity_rewrites(
       rotated ``... <= k y z`` with ``y, z >= 0`` likewise (#2387)
       (:func:`~discopt._relax.soc_rewrite.rewrite_squared_soc`, #1933).
     * ``"objective_epigraph"`` -- ``min z`` with ``z == g(x)`` relaxed to
-      ``z >= g(x)`` (:func:`~discopt._relax.objective_epigraph.relax_objective_defining_equality`).
+      ``z >= g(x)``, also for several such columns in one objective (#2921)
+      (:func:`~discopt._relax.objective_epigraph.relax_objective_defining_equality`).
 
     All are exact (the first two on the whole box, the epigraph at the optimum).
     They are the reason the solve can prove a model convex that the bare
@@ -19798,6 +19853,9 @@ def _heur_first_budgets(
     by (``None`` when off). Shared by :func:`_heur_first_point` and
     :func:`_heur_first_slot_end`."""
     budget = min(_HEUR_FIRST_FRAC * float(time_limit), _HEUR_FIRST_CAP_S)
+    if solve_t0 is not None:
+        # The set-up of a large model can leave less than the share, or nothing (#2921).
+        budget = min(budget, float(solve_t0) + float(time_limit) - t0)
     ext = 0.0
     ext_until = None
     if _heur_first_extend_enabled():
@@ -23664,6 +23722,9 @@ def solve_model(
     # parameter. Same shape as the root presolve budget: a share of
     # ``time_limit``, clamped to what is actually left. Truncation only weakens
     # the box.
+    _spent = _budget_spent_result("the declared-box tightening")
+    if _spent is not None:
+        return _spent
     _nbt_budget_s = min(min(max(0.15 * float(time_limit), 2.0), 30.0), _remaining_budget())
     # Dantzig-Wolfe reads the rows as written and proves infeasibility itself, so on a
     # linear model the row rules here, and the cuts added below, only cost time (#2793).
@@ -27334,39 +27395,6 @@ def solve_model(
             # point or stopped on a limit: return the NLP result unchanged (no
             # regression).
             return result
-
-    # --- Nonconvex, but its Lagrangian may be convex at a local solution ---
-    if (
-        _pure_continuous
-        and not _pure_continuous_is_convex
-        and not _pure_continuous_force_spatial
-        and not skip_convex_check
-        and not _callbacks_force_bb
-    ):
-        from discopt._lagrangian_certificate import lagrangian_convex_enabled, solve_by_lagrangian
-
-        if lagrangian_convex_enabled():
-            # On the model as posed: the factorable lift splits a convex row into
-            # products whose curvature is unknown one at a time.
-            _lag_result = solve_by_lagrangian(
-                _prereform_model
-                if _prereform_model is not None and model is _factorable_lift_output
-                else model,
-                time_limit,
-                ipopt_options,
-                t_start,
-                nlp_solver,
-                initial_point=initial_point,
-                warm_start=warm_start,
-                gap_tolerance=gap_tolerance,
-                abs_gap_tolerance=abs_gap_tolerance,
-            )
-            if _lag_result is not None:
-                _declare_route(
-                    f"lagrangian-convex: single {nlp_solver} NLP solve (nonconvex model, "
-                    "Lagrangian proved convex at its multipliers)"
-                )
-                return _lag_result
 
     # --- Pure continuous: one local NLP, only when the caller asked for it ---
     # #2600: only ``skip_convex_check=True`` takes this route. A classifier that
@@ -38924,13 +38952,7 @@ def _solve_continuous(
     _lagrangian_cert: Optional[_ConvexNLPCertificate] = None
     if lagrangian is not None:
         if nlp_result.status == SolveStatus.OPTIMAL and nlp_result.x is not None:
-            _lagrangian_cert = lagrangian(
-                evaluator,
-                nlp_result,
-                lb,
-                ub,
-                deadline=t_start + time_limit,
-            )
+            _lagrangian_cert = lagrangian(evaluator, nlp_result, lb, ub)
         if _lagrangian_cert is None:
             # The common case for a local optimum of a nonconvex model: nothing here is
             # reported, so skip the dual refit below (5 of 12 s on torsion50).
@@ -46164,7 +46186,7 @@ def _crate_classes_on() -> list[str]:
     stay. ``convex`` is an opt-in: over all 371 such MINLPLib models the crate proves as many
     as the route it replaces (282 and 281) in 0.72 of the time, but three lose their proof
     in most repeats (``p_ball_30b_5p_2d_m``, ``rsyn0820m04m``, ``rsyn0840m03m``), and it goes
-    on when they do not. The benchmarks: sections 265 and 266 of
+    on when they do not. The benchmarks: sections 265 and 267 of
     ``docs/dev/performance-plan.md``.
     """
     on = {
@@ -46184,8 +46206,7 @@ _CRATE_HONOURS = frozenset(
         "gap_tolerance",
         "abs_gap_tolerance",
         "max_nodes",
-        # The routes replaced read a warm start's point and not its duals. The Lagrangian
-        # certificate reads them and is given them.
+        # The routes replaced read a warm start's point and not its duals.
         "initial_point",
         "warm_start",
     }
@@ -46237,6 +46258,8 @@ _CONVEX_LOOK_MAX_S = 5.0
 #: A coordinate past this stands on a side the user did not write (the EFFECTIVE_INF of
 #: ``Model._withhold_default_box_certificate``).
 _CRATE_OPEN_SIDE = 1e19
+#: The endings of a crate's search that claim nothing by themselves.
+_CRATE_NOTHING_FOUND = ("time_limit", "node_limit", "unknown")
 
 
 def _crate_class_of(model: Model, takes: Collection[str], time_limit: float) -> tuple[str, ...]:
@@ -46375,11 +46398,6 @@ def _solve_by_crate(
             prove = min(_CONVEX_LOOK_SHARE * left(), _CONVEX_LOOK_MAX_S)
             if _proved_convex_here(model, prove, float(gap_tolerance), abs_gap_tol):
                 return None  # a convex model has routes of its own, with multipliers
-            certified = _lagrangian_first(
-                model, t0, time_limit, gap_tolerance, abs_gap_tolerance, start, warm_start
-            )
-            if certified is not None:
-                return certified
         find = None
         if which == "spatial" and start is None and warm_start is None:
             # Once: the crate may search in turns.
@@ -46403,39 +46421,6 @@ def _solve_by_crate(
         result.wall_time = time.perf_counter() - t0
         return result
     return None
-
-
-def _lagrangian_first(
-    model: Model,
-    t0: float,
-    time_limit: float,
-    gap_tolerance: float,
-    abs_gap_tolerance: Optional[float],
-    start: Optional[np.ndarray],
-    warm_start: Optional[dict],
-) -> Optional[SolveResult]:
-    """The Lagrangian certificate where ``solve_model`` has it, before the spatial search."""
-    from discopt._lagrangian_certificate import lagrangian_convex_enabled, solve_by_lagrangian
-
-    if not lagrangian_convex_enabled() or not _is_pure_continuous(model):
-        return None
-    result = solve_by_lagrangian(
-        model,
-        time_limit,
-        None,
-        t0,
-        "pounce",
-        initial_point=start,
-        warm_start=warm_start,
-        gap_tolerance=gap_tolerance,
-        abs_gap_tolerance=abs_gap_tolerance,
-    )
-    if result is not None:
-        result.algorithm_route = (
-            "lagrangian-convex: single pounce NLP solve (nonconvex model, "
-            "Lagrangian proved convex at its multipliers)"
-        )
-    return result
 
 
 def _early_point(
@@ -46487,6 +46472,9 @@ def _ask_crate(
     except (NotImplementedError, RecursionError, TypeError, ValueError) as exc:
         logger.debug("%s crate: the model has no Rust form (%s)", which, exc)
         return None
+    # With no time left the crate would still read the whole model (3.4 s on ``junkturn``).
+    _setup_clock.checkpoint("the look at the model for the Rust crate")
+    called = time.perf_counter()
     seconds = left()
     options: dict[str, Any] = dict(
         time_limit_s=seconds if math.isfinite(seconds) else None,
@@ -46504,7 +46492,9 @@ def _ask_crate(
         options["prove_time_s"] = min(_CRATE_PROOF_SHARE * seconds, _CRATE_PROOF_MAX_S)
     asked = time.perf_counter()
     try:
-        with _timing.charge("rust"):
+        # The crate has its own deadline and can end holding a point or a bound, so the
+        # set-up's clock (#2921) must not interrupt the Python it calls back.
+        with _setup_clock.setup_clock(None), _timing.charge("rust"):
             raw = getattr(_rust, kind.entry)(repr_, **options)
     except ValueError as exc:  # how the crate refuses a model
         logger.debug("%s crate: the model is not one of its own (%s)", which, exc)
@@ -46514,8 +46504,11 @@ def _ask_crate(
         return None
     if raw is None:
         return None  # not proven convex
+    native_s = time.perf_counter() - called
     try:
-        result = _rust_result(model, raw, wall_time=time.perf_counter() - t0, start=start)
+        # It often ends at the limit, and reading what it found must not be cut short.
+        with _setup_clock.setup_clock(None):
+            result = _rust_result(model, raw, wall_time=time.perf_counter() - t0, start=start)
     except RuntimeError as exc:
         # A panic, or a bound past a verified point: a defect of the crate.
         _warn_fallback_once(f"the Rust crate ({which})", exc, "solving by the other routes")
@@ -46542,6 +46535,18 @@ def _ask_crate(
     if result.status == "infeasible" and how is not None:
         result.solver_stats["milp/infeasible_provenance_" + how] = 1.0
         result.algorithm_route += _infeasible_provenance_note(result.solver_stats, "milp")
+    if result.x is None and result.bound is None and result.status in _CRATE_NOTHING_FOUND:
+        _setup_clock.hold(
+            dict(
+                algorithm_route=result.algorithm_route,
+                node_count=result.node_count,
+                solver_stats=result.solver_stats,
+                rust_time=native_s,
+            )
+        )
+        _setup_clock.checkpoint("the checks after the Rust crate")
+    else:
+        _setup_clock.disarm()  # an answer, a point or a bound to check and report
     return result
 
 

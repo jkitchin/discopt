@@ -33,6 +33,7 @@ import copy as _copy
 import copyreg as _copyreg
 import functools as _functools
 import gc
+import inspect as _inspect
 import itertools as _itertools
 import math
 import os as _os
@@ -63,6 +64,7 @@ import numpy as np
 
 from discopt._early_primal import seed_scope as _early_seed_scope
 from discopt._heuristic_ledger import publishes_heuristic_stats as _publishes_heuristic_stats
+from discopt._setup_clock import poll as _poll_setup_clock
 from discopt.constants import SENTINEL_THRESHOLD as _SENTINEL_THRESHOLD
 from discopt.solver_tuning import deterministic_active as _deterministic_active
 
@@ -5390,7 +5392,7 @@ _NON_GAP_CERTIFICATE_STATUSES = frozenset({"infeasible"})
 #: * ``"lp_dual"`` -- a dual-feasible point of an LP relaxation (weak duality).
 #: * ``"lagrangian_dual"`` -- weak duality on a nonconvex model whose Lagrangian was
 #:   proved convex at the multipliers of its Shor relaxation
-#:   (``DISCOPT_SHOR_CERTIFICATE``) or of a local solution (``DISCOPT_LAGRANGIAN_CONVEX``).
+#:   (``DISCOPT_SHOR_CERTIFICATE``).
 #: * ``"external_solver"`` -- a dual bound an external solver reported and discopt
 #:   did not prove (``solver="scip"``, #1784). It never accompanies
 #:   ``bound_valid=True``: SCIP's presolve was measured certifying a bound past
@@ -5634,6 +5636,12 @@ class SolveResult:
         (#1334). The factorable lift's monomial auxiliaries (``_fr_aux_*``) are
         NOT reported (#1727): each is the value of a product of declared
         variables, so it carries nothing the caller cannot compute.
+
+        At an ``"optimal"`` result each row of the declared model holds to within ``1e-6 * max(1,
+        |rhs|, max_j |J_ij x_j|)``: one part in a million of the row's largest term, so
+        ``1e-3`` on a row whose terms are in the thousands
+        (:func:`~discopt.validation.feasibility.verify_point`). A repair then takes the
+        rows to rounding where it can (:func:`~discopt.validation.feasibility.repair_point`).
     wall_time : float
         Total wall-clock solve time in seconds.
     node_count : int
@@ -6747,6 +6755,7 @@ def _walk_degree_profile(model) -> tuple[float | None, bool]:
     if obj_degree is not None and obj_degree > 2:
         return obj_degree, False
     for c in model._constraints:
+        _poll_setup_clock()
         body = getattr(c, "body", None)
         if body is not None and _expression_degree(body) > 1:
             return obj_degree, False
@@ -7093,6 +7102,54 @@ def _adopt_solve_entry_clock() -> float:
     return _time.perf_counter() if t0 is None else t0
 
 
+def _stops_setup_at_deadline(fn):
+    """End a ``Model.solve`` whose ``time_limit`` runs out before any solver ran (#2921).
+
+    Publishes the deadline to the whole-model walks of the set-up
+    (:mod:`discopt._setup_clock`) and turns an expiry into a ``time_limit`` result.
+    Outside :func:`_solve_leaves_model_unchanged`, whose own domain walk is part of the
+    set-up and whose exit restores the caller's model.
+
+    Only the default engine (``solver`` unset or ``"bb"``): an explicitly chosen backend
+    applies its own time-limit contract, as in ``solve_model``'s spent-budget exits.
+    ``DISCOPT_PRESOLVE_DEADLINE=0`` turns this off with them.
+
+    A nested solve publishes its own deadline. If it returns a point, the enclosing
+    solve's clock stops: that point may be its answer, and still has to be checked.
+    """
+    parameters = _inspect.signature(fn).parameters
+    names = tuple(parameters)
+
+    @_functools.wraps(fn)
+    def wrapper(model, *args, **kwargs):
+        from discopt import _setup_clock
+        from discopt._relax.presolve_deadline import presolve_deadline_enabled
+
+        entry = _SOLVE_ENTRY_T0.get()
+        t0 = _time.perf_counter() if entry is None else entry
+        given = {**dict(zip(names, (model, *args))), **kwargs}
+        time_limit, stream, solver = (
+            given.get(name, parameters[name].default) for name in ("time_limit", "stream", "solver")
+        )
+        deadline = None
+        if solver in (None, "bb") and presolve_deadline_enabled():
+            deadline = _validate_deadline(t0, time_limit, stream)
+        try:
+            with _setup_clock.setup_clock(deadline):
+                result = fn(model, *args, **kwargs)
+        except _setup_clock.SetupExpired as exc:
+            result = _time_limit_before_search(model, t0, exc.phase)
+            for name, value in exc.held.items():
+                setattr(result, name, value)
+            result.python_time = max(0.0, result.wall_time - result.rust_time)
+            return result
+        if getattr(result, "x", None) is not None:
+            _setup_clock.disarm()
+        return result
+
+    return wrapper
+
+
 def _runs_solve_result_checks(fn):
     """Run the model's declared result checks at the outermost solve entry.
 
@@ -7137,14 +7194,10 @@ def _counts_solve_depth(fn):
 
     @_functools.wraps(fn)
     def wrapper(self, *args, **kwargs):
-        from discopt._lagrangian_certificate import RELAXATION_JUDGED
-
         token = _SOLVE_DEPTH.set(_SOLVE_DEPTH.get() + 1)
-        judged = RELAXATION_JUDGED.set(RELAXATION_JUDGED.get())
         try:
             return fn(self, *args, **kwargs)
         finally:
-            RELAXATION_JUDGED.reset(judged)
             _SOLVE_DEPTH.reset(token)
 
     return wrapper
@@ -7270,6 +7323,13 @@ def _solve_owns_model(model: "Model") -> "Iterator[bool]":
 #: i.e. 3.3-3.7 passes; deb9 (813 columns) 0.9 ms a pass. 4 covers the measured
 #: ratio; the reserve is capped at a twentieth of ``time_limit``.
 _EPILOGUE_RESERVE_PASSES = 4.0
+
+#: Time kept back for the incumbent repair (``feasibility.repair_point``), in seconds per
+#: nonzero of the model's Jacobian (#2921). Without it a solve that used its whole limit
+#: never repaired its point: ``popdynm25/50/100`` were published with 700 to 2800 rows
+#: 9.2e-5 off, which the repair takes to 1e-11 in 0.07, 0.11 and 0.19 s, 8 to 11 us a
+#: nonzero. Twice that; capped at a twentieth of ``time_limit``.
+_REPAIR_RESERVE_S = 2e-5
 
 
 #: ``id()`` of the model whose ``Model.solve`` on the stack is its owner and will
@@ -11286,6 +11346,7 @@ class Model:
     @_publishes_heuristic_stats
     @_runs_solve_result_checks
     @_counts_solve_depth
+    @_stops_setup_at_deadline
     @_solve_leaves_model_unchanged
     def solve(
         self,
@@ -11325,7 +11386,10 @@ class Model:
         Parameters
         ----------
         time_limit : float, default 3600
-            Wall-clock time limit in seconds.
+            Wall-clock time limit in seconds, the work before the search included.
+            Up to 5% of it is kept back from the search to restore the rows of the
+            returned point (#2921). A search that ends late does not cancel that, so
+            the solve can then return up to 5% of the limit after the search does.
         gap_tolerance : float, default 1e-4
             Relative optimality gap tolerance for termination.
         abs_gap_tolerance : float, optional
@@ -11380,7 +11444,9 @@ class Model:
             #1152's "hard wall with an anytime bound". Measured then:
             ``casctanks`` took 600.04 s against ``time_limit=60`` (10.0x) and
             ``bchoco08`` 376.28 s against 30 s (12.5x), where the same solves with
-            ``deterministic=False`` returned in 60.23 s and 30.11 s.
+            ``deterministic=False`` returned in 60.23 s and 30.11 s. The work before
+            the search stops at ``time_limit`` as well, on a model large enough for it
+            to get there (#2921).
 
             The consequence for reproducibility is unchanged and is the sentence
             above: give the solve a budget generous enough that role-1 never binds.
@@ -11845,8 +11911,10 @@ class Model:
         # collection runs for every ``solver=`` and is not an optional presolve pass
         # that lever could skip, so once it stops no backend may run, whichever is
         # selected.
+        from discopt import _setup_clock
         from discopt.modeling._exact_polynomial import CanonicalizationExpired
 
+        _setup_clock.checkpoint("validating the model")
         try:
             self.validate(_deadline=_validate_deadline(_t_solve0, time_limit, stream))
         except CanonicalizationExpired as exc:
@@ -11895,16 +11963,23 @@ class Model:
             from discopt.solver import _resolve_pounce_options, _validate_solve_budgets
 
             _validate_solve_budgets(gap_tolerance, time_limit)
-            _relaxation_res = solve_by_relaxation(
-                self,
-                float(time_limit),
-                _resolve_pounce_options(kwargs.get("ipopt_options"), kwargs.get("pounce_options")),
-                _t_solve0,
-                "pounce",
-                gap_tolerance=gap_tolerance,
-                abs_gap_tolerance=abs_gap_tolerance,
-                deterministic=bool(deterministic),
-            )
+            # The step sizes the model first and has its own deadline. The set-up's
+            # clock must not end it between a certificate and its publication.
+            with _setup_clock.setup_clock(None):
+                _relaxation_res = solve_by_relaxation(
+                    self,
+                    float(time_limit),
+                    _resolve_pounce_options(
+                        kwargs.get("ipopt_options"), kwargs.get("pounce_options")
+                    ),
+                    _t_solve0,
+                    "pounce",
+                    gap_tolerance=gap_tolerance,
+                    abs_gap_tolerance=abs_gap_tolerance,
+                    deterministic=bool(deterministic),
+                )
+            if _relaxation_res is not None:
+                _setup_clock.disarm()
 
         # ``DISCOPT_PRESOLVE_APPLY`` (default ON, ``=0`` opts out): solve the model
         # the Rust presolve's substitution pass reduces it to, and lift the point back
@@ -11913,6 +11988,7 @@ class Model:
         # reports); before recentring, so the reduced solve gets the whole limit.
         from discopt.modeling import _presolve_apply
 
+        _setup_clock.checkpoint("the presolve route")
         if (
             _relaxation_res is None
             and _presolve_apply.apply_enabled()
@@ -11959,6 +12035,7 @@ class Model:
         # a streaming one, is left unrecentred.
         from discopt.modeling import _recentre
 
+        _setup_clock.checkpoint("the recentring check")
         if (
             _relaxation_res is None
             and _recentre.recentre_enabled()
@@ -12329,6 +12406,7 @@ class Model:
         # caller asked about, on the variables and bounds the caller declared.
         from discopt.validation.feasibility import declared_variables as _declared_variables
 
+        _setup_clock.checkpoint("recording the declared model")
         _t_declared0 = _time.perf_counter()
         _declared_vars_entry = _declared_variables(self)
         # #2723: what one per-variable pass over this model costs, measured on it;
@@ -12698,7 +12776,11 @@ class Model:
             # #2492, #2522: the repair is part of the solve's wall budget; past the
             # deadline it declines and the verified point is published as is. Without
             # it the repair ran after ``time_limit`` (waterno2_12: 8.6 s past 30 s).
+            # #2921: a search that ran past its own limit does not cancel the repair the
+            # time was kept back for.
             _deadline = None if time_limit is None else _t_solve0 + float(time_limit)
+            if _deadline is not None and _repair_reserve > 0.0:
+                _deadline = max(_deadline, _time.perf_counter() + _repair_reserve)
             rep = repair_point(
                 self, _flat, evaluator=_rows_ev, variables=declared, deadline=_deadline
             )
@@ -12958,6 +13040,8 @@ class Model:
         # whenever the flag is off, the attempt certified, or no tree ran.
         _ck_declined_bound: Optional[float] = None
         _ck_declined_incumbent: Optional[tuple] = None
+        #: Seconds kept back from the search for the incumbent repair (#2921).
+        _repair_reserve = 0.0
         _ck_deferred = False  # the attempt proved the model convex and left it to the route
         # --- #2610: the classes the Rust crate solves (``solver._CRATE_CLASSES``) ---------- #
         # Ahead of the kernel and every pre-solve phase, which it replaces for these
@@ -13005,6 +13089,7 @@ class Model:
         else:
             _crate_takes = []
         if _crate_takes:
+            _setup_clock.checkpoint("the look at the model for the Rust crate")
             _spent = _time.perf_counter() - _t_solve0
             _kept = min(_EPILOGUE_RESERVE_PASSES * _declared_pass_s, 0.05 * float(time_limit))
             _crate_res = _solve_by_crate(
@@ -13122,13 +13207,17 @@ class Model:
                     # of every other candidate (predictor, free seed, pump seed, and
                     # the ORACLE-seed ceiling that kills the #764 port outright).
                     _ck_reserve = convex_kernel_reserve_seconds(float(time_limit))
-                    _ck_res = _relaxation_res or try_convex_solve(
-                        self,
-                        time_limit=max(0.0, float(time_limit) - _ck_reserve - _crate_s),
-                        gap_tolerance=gap_tolerance,
-                        abs_gap_tolerance=abs_gap_tolerance,
-                        defer_to=_route_preempts_convex_kernel,
-                    )
+                    _setup_clock.checkpoint("the convex kernel")
+                    # A solver with its own deadline, which can end holding a bound or a
+                    # point: the set-up's clock must not interrupt it.
+                    with _setup_clock.setup_clock(None):
+                        _ck_res = _relaxation_res or try_convex_solve(
+                            self,
+                            time_limit=max(0.0, float(time_limit) - _ck_reserve - _crate_s),
+                            gap_tolerance=gap_tolerance,
+                            abs_gap_tolerance=abs_gap_tolerance,
+                            defer_to=_route_preempts_convex_kernel,
+                        )
                 finally:
                     # In the ``finally`` so an attempt that raised part-way through
                     # still has its consumed wall deducted -- the caller paid for it
@@ -13143,6 +13232,7 @@ class Model:
             except Exception:
                 _ck_res = None
             if _ck_res is not None:
+                _setup_clock.disarm()
                 # #1551: this return skips ``solve_model`` and everything below,
                 # so the evaluation-error guard has to run here too.
                 # #1561 judges the route's own point; the #1537 E repair then
@@ -13176,6 +13266,17 @@ class Model:
         # detached solve (``debug=None``) is unaffected. ``debug`` may be True,
         # "repl", "on-error", or a ready-made ``DebugSession``.
         _debug_guard = None
+        # From here on the set-up may stop at the deadline only while there is nothing
+        # to lose: no bound or point from the kernel, no start that can answer a
+        # constant objective, and no debugger, whose user may be holding the solve at a
+        # breakpoint.
+        if (
+            _ck_declined_bound is not None
+            or _ck_declined_incumbent is not None
+            or (_x0_flat is not None and _constant_objective_entry is not None)
+            or (debug is not None and debug is not False)
+        ):
+            _setup_clock.disarm()
         if debug is not None and debug is not False:
             from discopt import debug as _dbg
 
@@ -13210,6 +13311,7 @@ class Model:
         _verify_snap = None
         _verify_snap_vars = None
         _verify_snap_logic = None
+        _setup_clock.checkpoint("building the point check")
         if self._constraints and not _is_fast_linear_quadratic_family(self):
             # #840: this model is genuinely nonlinear (an expression constraint plus a
             # nonlinear objective or constraint), so it routes to spatial B&B, which
@@ -13239,6 +13341,7 @@ class Model:
                 # the same reason: presolve may rewrite the expressions in place.
                 from discopt.validation.domains import domain_check
 
+                _setup_clock.checkpoint("the domain check")
                 domain_check(self, _verify_snap[0])
                 # #1561: the same columns, frozen, for the certificate backstop.
                 _verify_snap_vars = (
@@ -13321,6 +13424,7 @@ class Model:
         # The box is restored on exit and the result is judged on the declared model.
         # Not with callbacks (their condition on a column shows in no row) or a
         # caller's start (which may lie past such a bound).
+        _setup_clock.checkpoint("the declared-box check")
         if (
             _crate_res is None
             and _x0_flat is None
@@ -13368,6 +13472,7 @@ class Model:
                 if _fb_classify(self) not in (_FBClass.LP, _FBClass.QP, _FBClass.MILP):
                     _fbbt_refuted = _declared_box_fbbt_refutes(self, time_limit)
         _early_seed = None
+        _setup_clock.checkpoint("the early point pass")
         if (
             _crate_res is None
             and not _fbbt_refuted
@@ -13437,12 +13542,15 @@ class Model:
                 # its sub-NLP reaches the same recursive walkers (FBBT, nonlinear bound
                 # tightening), so a model with a deep expression gets the same headroom
                 # here (pedigree_ex1058 raised ``RecursionError`` in ``_poly_expand``).
-                if _ep_d <= _DEEP_SOLVE_DEPTH_GATE:
-                    _early_seed = _ep_call()
-                else:
-                    _early_seed = _run_with_deep_recursion(
-                        _ep_call, depth_need=min(4000 + 8 * _ep_d, 1_000_000)
-                    )
+                with _setup_clock.until("the early point pass"):
+                    if _ep_d <= _DEEP_SOLVE_DEPTH_GATE:
+                        _early_seed = _ep_call()
+                    else:
+                        _early_seed = _run_with_deep_recursion(
+                            _ep_call, depth_need=min(4000 + 8 * _ep_d, 1_000_000)
+                        )
+                if _early_seed is not None:
+                    _setup_clock.disarm()
 
         # #2469: the trivial points (zero, lower bounds, upper bounds), verified now,
         # before the solve's setup can spend the budget. #2436 tries them only at the
@@ -13484,7 +13592,10 @@ class Model:
             from discopt.solver import _trivial_early_enabled, _trivial_early_point
 
             if _trivial_early_enabled():
-                _trivial_early = _trivial_early_point(self)
+                with _setup_clock.until("the trivial points"):
+                    _trivial_early = _trivial_early_point(self)
+                if _trivial_early is not None:
+                    _setup_clock.disarm()
 
         # #2469: heuristics first (``DISCOPT_HEUR_FIRST``, default ON, ``=0`` opts
         # out). The standalone primal heuristics on the model as stated, before
@@ -13512,7 +13623,7 @@ class Model:
 
                     # The phase's sub-NLPs are not the solve: keep them out of an
                     # attached debugger, as nested sub-solves are.
-                    with _hf_debug.silenced():
+                    with _hf_debug.silenced(), _setup_clock.until("the first point search"):
                         from discopt.solver import (
                             _heur_first_convex_skips_dive,
                             _heur_first_slot_end,
@@ -13574,6 +13685,9 @@ class Model:
 
                                     _heur_first = _lp_dive_point(self, time_limit, _t_solve0)
 
+        if _heur_first is not None:
+            _setup_clock.disarm()
+        _setup_clock.checkpoint("the search")
         from discopt._relax.factorable_reform import _max_expr_node_count
 
         _max_expr_node_count(self)
@@ -13789,6 +13903,7 @@ class Model:
         _verified_caller_seed()
         _hf_token = _HEUR_FIRST_SEED.set(None if _heur_first is None else (self, _heur_first[0]))
         from discopt.solver import _GP_FALLBACK_POINT
+        from discopt.validation.feasibility import incumbent_repair_enabled
 
         # #2723: ``_primary_tl`` was sized when ``_prework_s`` was read, and the
         # work since (the fallback-scope test, the caller seed's ``verify_point``:
@@ -13798,9 +13913,16 @@ class Model:
         # the model, fingerprinting the result) is part of the solve, so its time is
         # kept back too: ``_EPILOGUE_RESERVE_PASSES`` per-variable passes, measured
         # on this model, capped at a twentieth of the limit.
+        if _verify_snap is not None and incumbent_repair_enabled():
+            _repair_reserve = min(
+                _REPAIR_RESERVE_S * len(_verify_snap[0].jacobian_structure()[0]),
+                0.05 * float(time_limit),
+            )
         _kept_back = (_time.perf_counter() - _t_solve0 - _prework_s) + min(
             _EPILOGUE_RESERVE_PASSES * _declared_pass_s, 0.05 * float(time_limit)
         )
+        # And the repair of the point it returns.
+        _kept_back += _repair_reserve
         _PREWORK.kept_back = _kept_back
         _primary_base = _primary_tl
         _primary_tl = max(0.0, _primary_tl - _kept_back)
@@ -13810,6 +13932,9 @@ class Model:
         # fixed here, and that work joins ``kept_back`` so
         # ``last_solve_kept_back_seconds()`` still reports the deduction exactly.
         _primary_deadline = _time.perf_counter() + _primary_tl
+        # ``solve_model`` has its own deadlines, and can hold a bound or a point.
+        _setup_clock.checkpoint("the search")
+        _setup_clock.disarm()
 
         def _primary_time_limit() -> float:
             left = max(0.0, _primary_deadline - _time.perf_counter())
@@ -13998,7 +14123,8 @@ class Model:
             # Measured from solve entry, not ``_t_primary0``: the setup before the
             # primary (1.6 s on QPLIB_3709 at load ~40, more under contention) is
             # spent too. A shorter fallback can only weaken its bound, never falsify one.
-            _fb_budget = max(0.0, time_limit - (_time.perf_counter() - _t_solve0))
+            # The repair's share stays kept back from it as from the primary (#2921).
+            _fb_budget = max(0.0, time_limit - (_time.perf_counter() - _t_solve0) - _repair_reserve)
             _t_fb0 = _time.perf_counter()
             try:
                 from discopt._relax.lp_spatial_bb import solve_lp_spatial_bb
@@ -15741,6 +15867,7 @@ class Model:
                 yield from _iter_model_leaves(c.body)
 
         for c in self._constraints:
+            _poll_setup_clock()
             yield from _from_constraint(c)
 
     def _check_ownership(self, *, finite: bool = False):
@@ -16129,6 +16256,7 @@ class Model:
         # follow-up (#413, M5). Unnamed constraints (``name is None``) are exempt.
         con_names: set = set()
         for ci, c in enumerate(self._constraints):
+            _poll_setup_clock()
             # A row the solve path cannot represent must never reach it. This is
             # the collection-level enforcement of ``Constraint``'s normalized form:
             # ``subject_to`` catches the public door, but constraints also arrive by

@@ -121,7 +121,7 @@ from __future__ import annotations
 import logging
 import math
 from dataclasses import dataclass
-from typing import Optional
+from typing import Any, Optional
 
 import numpy as np
 import scipy.sparse as sparse
@@ -1922,13 +1922,18 @@ REPAIR_MAX_ITER = 8
 #: 16 ulps of the row's summed term magnitude, the allowance
 #: :func:`improving_gradient_norms` already uses for the same arithmetic.
 REPAIR_NOISE_ULPS = 16.0
-#: Largest dense ``|active rows| x |free columns|`` system the repair will factor.
-#: Above it the repair declines (and says so) rather than stall a solve's exit.
-REPAIR_MAX_DENSE = 4_000_000
+#: Largest ``|active rows| x |free columns|`` system on which LSQR may run to its iteration
+#: limit, which grows with the system. Above it the repair declines (and says so) what
+#: neither :data:`_LSQR_FIRST` iterations nor :func:`_min_norm_direct` solves, rather than
+#: stall a solve's exit.
+REPAIR_MAX_CELLS = 4_000_000
 #: Systems up to this many cells use the dense SVD (``gelsd``, exactly as before);
-#: larger ones the sparse LSQR of :func:`_min_norm_lstsq_sparse`. 250k cells is a
+#: larger ones :func:`_min_norm_lstsq_sparse`. 250k cells is a
 #: ~500x500 dense solve, ~0.06 s.
 REPAIR_DENSE_SVD_CELLS = 250_000
+#: Most nonzeros :func:`_min_norm_direct` factors: 1.6 us a nonzero at the median of the
+#: 91 systems measured there and 16 us at most, so 0.2 s, and 2.4 s at worst.
+REPAIR_DIRECT_NONZEROS = 150_000
 
 
 @dataclass(frozen=True)
@@ -2094,9 +2099,10 @@ def repair_point(model, x_flat, *, evaluator, variables=None, deadline=None) -> 
     with integer columns snapped and frozen and every column clipped into its box:
     the declared box, unless clipping the point into it leaves the rows more
     violated than the point as the solver returned it. The excess is then the
-    clip's, not the solver's, and the repair runs in the box widened to the
-    solver's own point, so it never ends further outside the declared box than
-    that point; the caller re-verifies the result's bounds.
+    clip's, not the solver's. It is repaired inside the declared box where that costs
+    the objective nothing (:func:`_repair_in_declared_box`, #2921). Otherwise the
+    repair runs in the box widened to the solver's own point, so it never ends further
+    outside the declared box than that point; the caller re-verifies the result's bounds.
     The minimum-norm step is itself invariant under both transforms: a row rescale
     scales both sides of ``J dx = -r``, a translation changes neither. The result
     is feasible to float noise in ANY units, so the caller's verdict no longer
@@ -2119,7 +2125,8 @@ def repair_point(model, x_flat, *, evaluator, variables=None, deadline=None) -> 
     it ran past ``time_limit``: on MINLPLib ``waterno2_12`` its 8 sparse
     least-squares iterations took 8.6 s, ending a 30 s solve at 39.2 s, and on
     gastrans582_warm31_95 one LSQR solve ran to its iteration cap, 5-10 s, after
-    the limit. A deadline overrun is now at most ``_LSQR_CLOCK_EVERY`` products.
+    the limit. A deadline overrun is now at most ``_LSQR_CLOCK_EVERY`` products, or one
+    factorization of at most :data:`REPAIR_DIRECT_NONZEROS` nonzeros.
     """
     if _past(deadline):
         return RepairResult(None, math.inf, math.inf, 0, "deadline")
@@ -2171,6 +2178,16 @@ def repair_point(model, x_flat, *, evaluator, variables=None, deadline=None) -> 
             noise_s = _noise_floor(J_s, x_snapped, r_s, rhs)
             excess_s = float(np.max(np.maximum(viol_s - noise_s, 0.0), initial=0.0))
             if excess_s < excess0:
+                in_box = _repair_in_declared_box(
+                    (evaluator, senses, rhs, lb, ub, viol0, noise0),
+                    (x, r, viol, J),
+                    frozen,
+                    excess0,
+                    excess_s,
+                    deadline,
+                )
+                if in_box is not None:
+                    return in_box
                 lb = np.minimum(lb, x_snapped)
                 ub = np.maximum(ub, x_snapped)
                 x, r, viol, J, noise0 = x_snapped, r_s, viol_s, J_s, noise_s
@@ -2214,6 +2231,43 @@ def repair_point(model, x_flat, *, evaluator, variables=None, deadline=None) -> 
     return RepairResult(best_x, excess0, best_excess, it)
 
 
+#: How much :func:`_repair_in_declared_box` may worsen the objective of the clipped
+#: point, relative to ``max(1, |objective|)``.
+REPAIR_BOX_OBJECTIVE = 1e-6
+#: The share of the clip's row excess :func:`_repair_in_declared_box` may leave.
+REPAIR_BOX_EXCESS = 1e-3
+
+
+def _repair_in_declared_box(
+    rows_ctx, start, frozen, excess0, excess_out, deadline
+) -> Optional[RepairResult]:
+    """The clipped point ``start`` repaired inside the declared box, or ``None`` (#2921).
+
+    For a point that keeps its rows only by sitting outside the box. An interior-point
+    solve relaxes each bound by 1e-8, and the report then moves the point inside
+    (``Model._project_result_onto_declared_box``). On rows with large coefficients that
+    move is not small: ``popdynm25/50/100`` came back 1e-8 outside a bound with rows at
+    4e-12, and were published inside it with 1392 to 5592 rows up to 9.2e-5 off, which
+    ``verify_point`` accepts because the rows' terms reach 6000. Repaired from there the
+    rows are clean and the objective moves by 1.5e-10 relative.
+
+    Taken only if it undoes what the clip did to the rows (down to ``excess_out``, or by
+    :data:`REPAIR_BOX_EXCESS`), at an objective no worse than the clipped point's: on
+    ``maxmineig2`` this repair moves 61 columns by up to 0.036 and costs the solve its
+    certificate.
+    """
+    evaluator = rows_ctx[0]
+    x, r, viol, J = start
+    best_x, best_excess, it, _ = _newton_repair(rows_ctx, x, r, viol, J, frozen, excess0, deadline)
+    if best_x is None or best_excess > max(excess_out, REPAIR_BOX_EXCESS * excess0):
+        return None
+    clipped = float(evaluator.evaluate_objective(x))
+    moved = float(evaluator.evaluate_objective(best_x))
+    if not (moved <= clipped + REPAIR_BOX_OBJECTIVE * max(1.0, abs(clipped))):
+        return None
+    return RepairResult(best_x, excess0, best_excess, it)
+
+
 def _min_norm_lstsq(A: np.ndarray, b: np.ndarray) -> np.ndarray:
     """Minimum-norm least-squares solution of ``A x = b``.
 
@@ -2253,9 +2307,77 @@ class _RepairDeadline(Exception):
 #: LSQR products between clock reads in :func:`_min_norm_lstsq_sparse`.
 _LSQR_CLOCK_EVERY = 32
 
+#: LSQR iterations before a factorization is tried (at most 0.07 s on the 91 systems of
+#: :func:`_min_norm_direct`). They are enough for a few long rows, whose factors can fill
+#: up: 40 rows of 750 nonzeros take 14 iterations, 2 ms, against 3.9 s and 260 MB.
+_LSQR_FIRST = 200
 
-def _min_norm_lstsq_sparse(A, b: np.ndarray, deadline=None) -> np.ndarray:
+#: The diagonal shift of :func:`_min_norm_direct`'s second block, on rows of unit norm:
+#: it keeps the matrix nonsingular when rows are dependent, and moves the step by about
+#: this much, relatively.
+_DIRECT_SHIFT = 1e-14
+
+#: How well the direct step must solve its system, relative to the right-hand side.
+_DIRECT_RESIDUAL = 1e-6
+
+
+def _min_norm_direct(A, b: np.ndarray) -> Optional[np.ndarray]:
+    """The minimum-norm solution of a consistent sparse ``A x = b`` by one sparse LU, or
+    ``None`` when it did not solve the system, or when ``A`` has more than
+    :data:`REPAIR_DIRECT_NONZEROS` nonzeros (#2921): one factorization cannot be stopped
+    partway, and that cap is what bounds it.
+
+    Solves ``[[I, B'], [B, -e I]] [x, y] = [0, c]`` with ``B x = c`` the system at unit row
+    norms, which leaves its solutions unchanged. The answer is used only when its residual
+    says it is one. An inconsistent system has none, and its least-squares step
+    depends on the row norms, so that one is left to LSQR.
+
+    Measured on the repair's own systems at a random point (the 91 of 513 MINLPLib
+    continuous models past :data:`REPAIR_DENSE_SVD_CELLS`): 6.8 s in all against more than
+    53.8 s for LSQR (6 of its solves were cut at 3 s), at most 1.05 s.
+    """
+    from scipy.sparse.linalg import splu
+
+    if A.nnz > REPAIR_DIRECT_NONZEROS:
+        return None
+    m, n = A.shape
+    norms = np.sqrt(np.asarray(A.multiply(A).sum(axis=1), dtype=np.float64).ravel())
+    scale = 1.0 / np.where(norms > 0.0, norms, 1.0)
+    B = sparse.diags(scale) @ A
+    K = sparse.bmat(
+        [[sparse.identity(n), B.T], [B, -_DIRECT_SHIFT * sparse.identity(m)]], format="csc"
+    )
+    # Eliminating the columns first leaves the pattern of ``B B'``, which columns with many
+    # nonzeros fill. SuperLU's default order leaves about that of ``B' B``, which long rows
+    # fill. Of the 91 systems 20 are the first kind, and none was slower by this choice.
+    per_row = np.diff(A.indptr).astype(np.float64)
+    per_col = np.diff(A.tocsc().indptr).astype(np.float64)
+    order: dict[str, Any] = {}
+    if per_col @ per_col < per_row @ per_row:
+        order = dict(
+            permc_spec="MMD_AT_PLUS_A", diag_pivot_thresh=0.1, options=dict(SymmetricMode=True)
+        )
+    try:
+        z = splu(K, **order).solve(np.concatenate([np.zeros(n), scale * b]))[:n]
+    except (RuntimeError, MemoryError):
+        # "Factor is exactly singular", or no room for the factors: SuperLU asks for many
+        # times the matrix up front, and LSQR needs next to nothing.
+        return None
+    if not np.all(np.isfinite(z)):
+        return None
+    left = float(np.max(np.abs(A @ z - b), initial=0.0))
+    if left > _DIRECT_RESIDUAL * float(np.max(np.abs(b), initial=0.0)):
+        return None
+    return np.asarray(z, dtype=np.float64)
+
+
+def _min_norm_lstsq_sparse(
+    A, b: np.ndarray, deadline=None, *, finish: bool = True
+) -> Optional[np.ndarray]:
     """Minimum-norm least-squares solution of the sparse system ``A x = b``.
+
+    :data:`_LSQR_FIRST` iterations of LSQR, then :func:`_min_norm_direct` if they do not
+    converge, then LSQR to its iteration limit, or ``None`` there without ``finish``.
 
     LSQR started from zero converges to the minimum-norm least-squares solution,
     the same point :func:`_min_norm_lstsq` returns, rank-deficient systems
@@ -2274,6 +2396,8 @@ def _min_norm_lstsq_sparse(A, b: np.ndarray, deadline=None) -> np.ndarray:
     """
     from scipy.sparse.linalg import LinearOperator, lsqr
 
+    if _past(deadline):
+        raise _RepairDeadline
     m, n = A.shape
     op = A
     if deadline is not None:
@@ -2293,7 +2417,13 @@ def _min_norm_lstsq_sparse(A, b: np.ndarray, deadline=None) -> np.ndarray:
             return A.T @ v
 
         op = LinearOperator((m, n), matvec=_mv, rmatvec=_rmv, dtype=np.float64)
-    out = lsqr(op, b, atol=1e-15, btol=1e-15, conlim=1e15, iter_lim=max(1000, 4 * min(m, n)))
+    most = max(1000, 4 * min(m, n))
+    out = lsqr(op, b, atol=1e-15, btol=1e-15, conlim=1e15, iter_lim=min(_LSQR_FIRST, most))
+    if out[1] == 7:  # the iteration limit
+        step = _min_norm_direct(A, b)
+        if step is not None or not finish:
+            return step
+        out = lsqr(op, b, atol=1e-15, btol=1e-15, conlim=1e15, iter_lim=most)
     return np.asarray(out[0], dtype=np.float64)
 
 
@@ -2310,17 +2440,15 @@ def _newton_repair(rows_ctx, x, r, viol, J, frozen, excess0, deadline=None):
     noise = _noise_floor(J, x, r, rhs)
     active = (senses == "==") | (viol > noise)
     best_x, best_excess, it = None, excess0, 0
-    timed_out = False
+    declined = "no step reduced the violation"
     for it in range(1, REPAIR_MAX_ITER + 1):
         if _past(deadline):
-            timed_out, it = True, it - 1
+            declined, it = "deadline", it - 1
             break
         rows = np.nonzero(active)[0]
         cols = np.nonzero(~frozen)[0]
         if rows.size == 0 or cols.size == 0:
             break
-        if rows.size * cols.size > REPAIR_MAX_DENSE:
-            return None, excess0, it, f"system {rows.size}x{cols.size} too large"
         sub = J[rows][:, cols]
         if rows.size * cols.size <= REPAIR_DENSE_SVD_CELLS:
             A = sub.toarray()
@@ -2331,11 +2459,20 @@ def _newton_repair(rows_ctx, x, r, viol, J, frozen, excess0, deadline=None):
             A = sparse.csr_matrix(sub, dtype=np.float64)
             if not np.all(np.isfinite(A.data)):
                 break
-            try:
-                step = _min_norm_lstsq_sparse(A, -r[rows], deadline)
-            except _RepairDeadline:
-                timed_out, it = True, it - 1
+            large = rows.size * cols.size > REPAIR_MAX_CELLS
+            too_large = f"system {rows.size}x{cols.size} too large"
+            if large and A.nnz > REPAIR_DIRECT_NONZEROS:
+                declined, it = too_large, it - 1
                 break
+            try:
+                found = _min_norm_lstsq_sparse(A, -r[rows], deadline, finish=not large)
+            except _RepairDeadline:
+                declined, it = "deadline", it - 1
+                break
+            if found is None:
+                declined, it = too_large, it - 1
+                break
+            step = found
         xn = x.copy()
         xn[cols] += step
         hit = (xn < lb) | (xn > ub)
@@ -2369,7 +2506,7 @@ def _newton_repair(rows_ctx, x, r, viol, J, frozen, excess0, deadline=None):
         if excess <= 0.0:
             break
     if best_x is None:
-        return None, excess0, it, "deadline" if timed_out else "no step reduced the violation"
+        return None, excess0, it, declined
     return best_x, best_excess, it, ""
 
 
