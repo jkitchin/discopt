@@ -13,7 +13,7 @@ says so. "In core" means that the code is in `discopt-core` but the crate does n
 `Model.solve()` and the crate run the same Rust search, the spatial kernel, on most nonconvex models, and the same MILP engine on linear
 ones. The gap is what Python does around them, in five groups:
 
-1. **Models the crate cannot express**: vectors. The other refusals are closed (section 2).
+1. **Models the crate cannot express**: closed (section 2).
 2. **Work before the search**: mostly closed (section 3).
 3. **Feasible points**: Python has more than 25 heuristics, the crate about fifteen (section 4).
 4. **Results and hooks**: closed (section 6).
@@ -49,7 +49,7 @@ What Python has and the crate does not:
 
 | | Python | Size |
 |---|---|---|
-| Vectors, matrix products, norms as expressions | scalarised | the crate's API has scalars only; a model of arrays that Python built is taken row by row |
+| Vectors, matrix products, norms as expressions | done, `arrays.rs` | `Array` of variables, numbers or expressions with broadcasting, `matmul`, `dot`, sums and norms; written out entry by entry, as a model of arrays that Python built is |
 | Boolean logic, piecewise and table functions | `gdp_reformulate.py`, `gdp/`, `modeling/` | about 12,000 lines; the crate has indicators and disjunctions over any expression, nested and with named cases (`Case::named`), logic over 0/1 variables (`Formula`, `Model::add_logic`) (not Python's reified disjunction, where a 0/1 variable says that exactly one case holds), piecewise linear functions in the four encodings of Python (`Model::add_piecewise`), semi-continuous variables, SOS1 and SOS2 |
 
 Accepted is not solved: of the 212, 36 were proved in 6 s and 42 ended without a finite bound.
@@ -153,7 +153,7 @@ None of that is a clear gain for all models, so they stay off.
 | Sensitivity | `Model::sensitivity`: the rate of the solution by a side or a bound; a parameter is a variable that its bounds fix |
 | Warm start from an earlier solve | More than in Python, for one `Model` solved again. The basis of the first linear root LP, by variable and constraint, after any edit. The open regions of the spatial tree with their bounds, and the answer, as long as the new model lies within the old one: this is checked on the two models that are searched (`Shape::within`), not on the edits. At most 1,000 regions are kept; the others are merged with the one they were split from. Not kept: the tree of a linear or a convex model, whose rows and columns come from presolve and cuts, so only their answer, bound and point go on; and the basis of the root LPs of the other two methods. `keep_search` 0 turns it off, `Model::forget` drops it |
 | Disjunctions inside disjunctions | `Model::add_disjunction` with `Case`, and the methods of the next table |
-| Vector expressions | sums over iterators; arrays stay in the modelling layer |
+| Vector expressions | done, `arrays.rs` |
 | Decomposition | `Model::solve_benders`, `solve_dantzig_wolfe` (branch and price), `solve_lagrangian`, for any blocks; `solve_dantzig_wolfe_with` and `solve_lagrangian_with` take `DantzigWolfeOptions`, all of which are off by default |
 | Blocks that are all alike (`dantzig_wolfe/`) | done in `columns.rs`: one pricing problem and one row of the master for blocks that are the same when written out, nonlinear ones too; splits on the sum of a variable over them and on pairs of rows (Ryan and Foster 1981); smoothing that adapts (Pessoa et al. 2018); subset-row cuts at the root (Jepsen et al. 2008). On 6 generated bin packing models with 2 x 3 equal bins and 9 items: all proved with 26 to 100 pricing problems, against 3 proved at 40 s, two of the others after more than 500, when each bin is priced alone |
 | Dynamic programs of the pricing problems | `lots.rs` (one item's lot sizing) and `knapsack.rs` (0/1 or integer, with a switch, forced items, excluded pairs and subset-row cuts) recognise the block from its rows and call `lot_sizing.rs` and `knapsack_cuts.rs` of discopt-core; the bound is lowered for rounding, the point is checked. Anything else is solved as a model. On the 6 models above the time goes from 0.9 to 5 s per model to 0.03 to 4 s (debug build, shared machine). A caller's own method goes in as a `PricingOracle`: each point it gives is checked, a bound above the cost of any known point ends the solve with a refusal, and `audit` solves each block a second time to test the oracle. A wrong bound without `audit`, and a list that is not whole, can go unseen; the docs say so. `RouteOracle` puts `routing.rs` and `routing_ng.rs` there. The caller names the arcs; times, windows, loads and the proof that a block is a tour come from its rows, where Python trusts the caller. 6 generated models with 1 or 3 vehicles and 6 customers, infeasible ones among them, agree with every order of the customers |

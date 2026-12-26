@@ -1481,7 +1481,10 @@ impl Lift<'_, '_> {
             }
         }
         if !quotient {
-            self.log_space(w, node)?;
+            if scale == 1.0 {
+                // It writes the whole of `node`, and `w` would be less by the scale.
+                self.log_space(w, node)?;
+            }
             for (j, n) in vars {
                 let b = (self.lo[j], self.hi[j]);
                 parts.push(if n == 1 {

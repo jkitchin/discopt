@@ -93,7 +93,11 @@ fn joined(
 ) -> Solution {
     if let Some(p) = point {
         let better = |v: f64| sign * p.objective < sign * v;
-        if found.objective.is_none_or(better) && found.status != SolveStatus::Infeasible {
+        if found.objective.is_none_or(better) {
+            if found.status == SolveStatus::Infeasible {
+                // The point passes the check within its tolerances.
+                (found.status, found.infeasible_how) = (SolveStatus::Unresolved, None);
+            }
             found.objective = Some(p.objective);
             found.x = Some(p.x);
             found.solutions = found.solutions.max(1);
@@ -121,6 +125,29 @@ mod tests {
     use std::sync::Mutex;
 
     const INF: f64 = f64::INFINITY;
+
+    /// A point that passes stays, whatever the new search says.
+    #[test]
+    fn no_point_is_dropped_for_infeasible() {
+        use discopt_core::bnb::point_check::CheckedPoint;
+        let point = || CheckedPoint {
+            x: vec![2.0],
+            objective: 4.0,
+        };
+        let opts = crate::SolveOptions::default();
+        let run = |point| {
+            let s = super::nothing(SolveStatus::Infeasible);
+            super::joined(s, Some(1.0), point, 1.0, &opts)
+        };
+        let s = run(Some(point()));
+        assert_eq!(
+            (s.status, s.objective),
+            (SolveStatus::Unresolved, Some(4.0))
+        );
+        assert_eq!((s.x, s.bound), (Some(vec![2.0]), Some(1.0)));
+        let s = run(None);
+        assert_eq!((s.status, s.bound), (SolveStatus::Infeasible, None));
+    }
 
     struct Dice(u64);
 

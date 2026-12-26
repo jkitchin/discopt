@@ -9,7 +9,7 @@
 use crate::expr_bindings::PyModelRepr;
 use discopt_core::expr::ModelRepr;
 use discopt_solver::{
-    solve, solve_if_convex, BuildRefusal, Log, PointFinder, Solution, SolveOptions,
+    solve, solve_if_convex, BuildRefusal, FirstPoint, Log, PointFinder, Solution, SolveOptions,
 };
 use numpy::{PyArray1, PyReadonlyArray1};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -17,7 +17,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Time between two looks at Python's signals, so Ctrl-C ends the search.
 const SIGNALS_EVERY: Duration = Duration::from_millis(50);
@@ -35,7 +35,7 @@ impl Drop for Ended<'_> {
 /// Solve `repr` with the Rust solver.
 ///
 /// Returns a dict with `status`, `method`, `x`, `objective`, `bound`, `nodes`,
-/// `local_calls` and `rejected_points`. Raises `ValueError` naming what a refused model
+/// `local_calls`, `rejected_points` and `first_point_s`, the seconds until there was a point. Raises `ValueError` naming what a refused model
 /// holds. `log` is called with each line of the search's progress, and `finder` without
 /// arguments if a spatial search has no point after a while; it returns one, or `None`.
 #[pyfunction]
@@ -54,6 +54,7 @@ pub fn solve_model_py<'py>(
     finder: Option<PyObject>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let interrupt = Arc::new(AtomicBool::new(false));
+    let (began, first) = (Instant::now(), FirstPoint::default());
     let opts = SolveOptions {
         time_limit: time_limit_s.map(seconds).transpose()?,
         rel_gap,
@@ -64,12 +65,13 @@ pub fn solve_model_py<'py>(
             .map(|s| s.as_slice().map(<[f64]>::to_vec))
             .transpose()?,
         interrupt: Some(interrupt.clone()),
+        first_point: Some(first.clone()),
         log: log.map(lines_to),
         finder: finder.map(points_from),
         ..SolveOptions::default()
     };
     let s = watched(py, repr, &interrupt, |model| solve(model, &opts))?;
-    as_dict(py, s)
+    as_dict(py, s, began, &first)
 }
 
 /// Solve `repr` with the Rust solver's convex method if it is proven convex.
@@ -92,6 +94,7 @@ pub fn solve_if_convex_py<'py>(
     log: Option<PyObject>,
 ) -> PyResult<Option<Bound<'py, PyDict>>> {
     let interrupt = Arc::new(AtomicBool::new(false));
+    let (began, first) = (Instant::now(), FirstPoint::default());
     let prove_time = prove_time_s.map(seconds).transpose()?;
     let opts = SolveOptions {
         time_limit: time_limit_s.map(seconds).transpose()?,
@@ -102,13 +105,14 @@ pub fn solve_if_convex_py<'py>(
             .map(|s| s.as_slice().map(<[f64]>::to_vec))
             .transpose()?,
         interrupt: Some(interrupt.clone()),
+        first_point: Some(first.clone()),
         log: log.map(lines_to),
         ..SolveOptions::default()
     };
     let found = watched(py, repr, &interrupt, |model| {
         solve_if_convex(model, &opts, prove_time)
     })?;
-    found.map(|s| as_dict(py, s)).transpose()
+    found.map(|s| as_dict(py, s, began, &first)).transpose()
 }
 
 /// A finder that calls `f`. An exception in it is reported and is no point.
@@ -189,8 +193,16 @@ fn watched<T: Send>(
     answer.map_err(PyValueError::new_err)
 }
 
-fn as_dict(py: Python<'_>, s: Solution) -> PyResult<Bound<'_, PyDict>> {
+fn as_dict<'py>(
+    py: Python<'py>,
+    s: Solution,
+    began: Instant,
+    first: &FirstPoint,
+) -> PyResult<Bound<'py, PyDict>> {
     let out = PyDict::new(py);
+    // A method that notes no point, such as an elimination, has its first one at its end.
+    let since = (s.x.as_ref()).map(|_| first.at().map_or(began.elapsed(), |t| t - began));
+    out.set_item("first_point_s", since.map(|t| t.as_secs_f64()))?;
     out.set_item("status", s.status.name())?;
     out.set_item("method", s.method.name())?;
     out.set_item("x", s.x.map(|x| PyArray1::from_vec(py, x)))?;

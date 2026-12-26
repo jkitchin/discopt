@@ -1,6 +1,7 @@
 //! Branch-and-Bound engine — node pool, branching, pruning.
 
 pub mod branching;
+pub(crate) mod convex_finish;
 pub mod convex_kernel;
 pub(crate) mod convex_model;
 pub mod convex_quad_cuts;

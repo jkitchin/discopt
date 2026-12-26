@@ -64,6 +64,10 @@ The release procedure that produces these entries is documented in
     other case, and `split` a variable per part of a nonlinear row.
   - *Callbacks inside the tree, nested disjunctions, sensitivities.* `solve_separated` asks for violated rows while a linear model
     is searched, `add_disjunction` takes cases within cases, and `sensitivity` gives the rate of the solution by a side or a bound.
+  - *Arrays.* `Array` holds variables, numbers or expressions with a shape: entrywise operators with broadcasting, `matmul`, `dot`,
+    sums and norms, `Model::add_vars`, `Model::add_constraints` and `Outcome::values`.
+  - *Convex models with integers.* A tree that branching holds up hands its MILP to plain solves of the engine, which presolve it and
+    branch several times faster, and a term whose variables a binary holds at 0 is cut by the tangents of its perspective (#2914).
   - *A command line.* `cargo run --release -p discopt-solver --bin nl_spatial -- model.nl`.
   - *A `wasm32-wasip1` build.* The whole crate compiles for the target and its tests run there in CI,
     under Node. It takes about twice the native time. A model nested more than 500 levels
@@ -75,6 +79,7 @@ The release procedure that produces these entries is documented in
 - **`DISCOPT_CONVEX_CRATE=1` sends integer models that the Rust solver proves convex to its LP/NLP branch and bound (#2610).** Off by
   default. Fixed on the way, for every solve: the warm dual simplex could cycle on nearly empty columns, bound propagation took time
   quadratic in the length of a sum, and `rust_time + python_time` was not `wall_time` where presolve reduced the model.
+- **`time_to_first_feasible` is told for a solve by the Rust crate (#2914).** `result.solver_stats["heuristics"]` had `None` for it.
 - **`Model.solve()` solves MILPs and nonconvex models with the Rust crate by default (#2610).** On 138 models at 30 s
   (38 of MIPLIB, 100 of MINLPLib) it proves 88 where the earlier routes prove 86, in 0.96 of the time on the linear ones and 0.65 on the others, and
   no value or bound was wrong. Convex models, LPs, products of 0/1 variables and models with `register_function` terms keep their routes, and so does a

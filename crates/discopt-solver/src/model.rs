@@ -306,6 +306,11 @@ impl From<&Expr> for Expr {
 }
 
 impl Expr {
+    /// Whether it is written as the number 0.
+    pub(crate) fn is_zero(&self) -> bool {
+        matches!(self.tokens[..], [Token::Const(0.0)])
+    }
+
     fn then(mut self, t: Token) -> Expr {
         self.tokens.push(t);
         self
@@ -1037,6 +1042,19 @@ impl Model {
         check_ends(lower, upper)?;
         let body = self.body(&body.into())?;
         Ok(self.push(ConstrData::Row(body, lower, upper)))
+    }
+
+    /// [`add_constraint`](Self::add_constraint) for each, or for none.
+    pub(crate) fn add_rows(
+        &mut self,
+        rows: impl Iterator<Item = (f64, Expr, f64)>,
+    ) -> Result<Vec<Constr>, ModelError> {
+        let mut read = Vec::new();
+        for (lower, body, upper) in rows {
+            check_ends(lower, upper)?;
+            read.push(ConstrData::Row(self.body(&body)?, lower, upper));
+        }
+        Ok(read.into_iter().map(|row| self.push(row)).collect())
     }
 
     /// Add "`switch` at 1 (`when` true) or at 0 (`when` false) implies

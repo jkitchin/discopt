@@ -401,6 +401,9 @@ impl Milp {
             .as_ref()
             .and_then(|s| self.complete(s, &mut check, opts));
         answer.solutions = usize::from(best.is_some());
+        if let (Some(_), Some(first)) = (&best, &opts.first_point) {
+            first.note();
+        }
         let seed = best.as_ref().map(|p| p.x.clone());
         if hooks.is_some() {
             best = None; // the engine asks about it first
@@ -411,7 +414,11 @@ impl Milp {
             ..opts.clone()
         })));
         let sign = self.sign;
+        let first = opts.first_point.clone();
         let told = move |nodes, open, bound, best: Option<f64>| {
+            if let (Some(_), Some(first)) = (best, &first) {
+                first.note();
+            }
             let best = best.map(|v| sign * v);
             monitor.borrow_mut().step(nodes, open, sign * bound, best);
         };
@@ -419,7 +426,8 @@ impl Milp {
         let mut bound = f64::NEG_INFINITY;
         let mut infeasible = self.empty;
         if !infeasible {
-            let listener = opts.log.is_some().then(|| Box::new(told.clone()) as _);
+            let listens = opts.log.is_some() || opts.first_point.is_some();
+            let listener = listens.then(|| Box::new(told.clone()) as _);
             let listening = clock::tell(listener);
             let run = Run {
                 seed,

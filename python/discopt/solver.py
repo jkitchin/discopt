@@ -46485,8 +46485,9 @@ def _ask_crate(
     except (NotImplementedError, RecursionError, TypeError, ValueError) as exc:
         logger.debug("%s crate: the model has no Rust form (%s)", which, exc)
         return None
+    seconds = left()
     options: dict[str, Any] = dict(
-        time_limit_s=left(),
+        time_limit_s=seconds if math.isfinite(seconds) else None,
         rel_gap=rel_gap,
         abs_gap=abs_gap,
         max_nodes=None if max_nodes is None else max(0, max_nodes),
@@ -46496,9 +46497,8 @@ def _ask_crate(
     if find is not None:
         options["finder"] = _timing.as_interpreted(find)
     if which == "convex":
-        options["prove_time_s"] = min(
-            _CRATE_PROOF_SHARE * options["time_limit_s"], _CRATE_PROOF_MAX_S
-        )
+        options["prove_time_s"] = min(_CRATE_PROOF_SHARE * seconds, _CRATE_PROOF_MAX_S)
+    asked = time.perf_counter()
     try:
         with _timing.charge("rust"):
             raw = getattr(_rust, kind.entry)(repr_, **options)
@@ -46516,6 +46516,9 @@ def _ask_crate(
         # A panic, or a bound past a verified point: a defect of the crate.
         _warn_fallback_once(f"the Rust crate ({which})", exc, "solving by the other routes")
         return None
+    ledger = _heuristic_ledger.current()
+    if ledger is not None and result.x is not None and raw.get("first_point_s") is not None:
+        ledger.mark_feasible(asked + raw["first_point_s"])
     result.algorithm_route = kind.route
     result.solver_stats = {**(result.solver_stats or {}), "rust/class": which}
     # The other routes' words for the same endings and bounds.

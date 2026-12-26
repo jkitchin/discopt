@@ -624,7 +624,13 @@ struct Atom {
     whole: Option<usize>,
     /// The atoms whose columns it reads ([`split`]).
     parts: Vec<usize>,
+    /// A binary that holds everything it reads at 0 while it is 0, and a value the function
+    /// does not fall below there.
+    switch: Option<(usize, f64)>,
 }
+
+/// The least share of a binary at which [`ConvexModel::cuts`] divide by it.
+const LEAST_SHARE: f64 = 1e-4;
 
 /// `sum coeffs * x[cols]  <=  rhs`, or `=` when `eq`.
 #[derive(Clone, Debug)]
@@ -634,7 +640,8 @@ pub(super) struct LinearRow {
     pub(super) eq: bool,
 }
 
-/// `t >= slopes * x + constant` at every point of the box with whole integers.
+/// `t >= slopes * x + constant` at every point of the box with whole integers, and for a
+/// term with an [`Atom::switch`] if the linear rows hold there too.
 #[derive(Clone, Debug)]
 pub(super) struct Tangent {
     pub(super) slopes: Vec<(usize, f64)>,
@@ -695,6 +702,7 @@ impl Atoms {
                 only: None,
                 whole: None,
                 parts: Vec::new(),
+                switch: None,
             });
             self.list.len() - 1
         })
@@ -878,7 +886,7 @@ impl ConvexModel {
                 .collect();
         }
         drop(rules);
-        Ok(Some(ConvexModel {
+        let mut made = ConvexModel {
             n_vars: n,
             lo,
             hi,
@@ -889,7 +897,102 @@ impl ConvexModel {
             sign,
             atoms: atoms.list,
             nodes,
-        }))
+        };
+        made.find_switches();
+        Ok(Some(made))
+    }
+
+    /// Find [`Atom::switch`] from the rows `x <= u z` and `x >= l z` with a binary `z`.
+    fn find_switches(&mut self) {
+        let binary = |j: usize| {
+            self.lo[j] == 0.0 && self.hi[j] == 1.0 && self.integer.binary_search(&j).is_ok()
+        };
+        // The binaries that hold a variable at most, and at least, at 0.
+        let mut held: HashMap<(usize, bool), Vec<usize>> = HashMap::new();
+        for row in &self.rows {
+            let &[a, b] = &row.terms[..] else { continue };
+            if a.0 >= self.n_vars || b.0 >= self.n_vars {
+                continue;
+            }
+            for (x, z) in [(a, b), (b, a)] {
+                if x.0 == z.0 || !binary(z.0) || x.1 == 0.0 {
+                    continue;
+                }
+                // At `z = 0` the row is `x.1 * x <= rhs`.
+                if row.rhs <= 0.0 {
+                    held.entry((x.0, x.1 > 0.0)).or_default().push(z.0);
+                }
+                if row.eq && row.rhs >= 0.0 {
+                    held.entry((x.0, x.1 < 0.0)).or_default().push(z.0);
+                }
+            }
+        }
+        if held.is_empty() {
+            return;
+        }
+        let none = Vec::new();
+        let mut w = Scratch::default();
+        for k in 0..self.atoms.len() {
+            if !self.atoms[k].parts.is_empty() {
+                continue;
+            }
+            let mut common: Option<Vec<usize>> = None;
+            for &id in &self.atoms[k].order {
+                let Node::Var(j) = self.nodes[id] else {
+                    continue;
+                };
+                for (above, free) in [(true, self.hi[j] > 0.0), (false, self.lo[j] < 0.0)] {
+                    if !free {
+                        continue;
+                    }
+                    let own = held.get(&(j, above)).unwrap_or(&none);
+                    match &mut common {
+                        Some(list) => list.retain(|z| own.contains(z)),
+                        None => common = Some(own.clone()),
+                    }
+                }
+            }
+            let Some(&z) = common.as_ref().and_then(|list| list.first()) else {
+                continue;
+            };
+            let zero = vec![0.0; self.lo.len()];
+            if let Some(v) = self.forward(k, &zero, &mut w) {
+                self.atoms[k].switch = Some((z, add_down(v.0, -self.atoms[k].slack)));
+            }
+        }
+    }
+
+    /// Where atom `k` has a [`Atom::switch`] `z` at a fraction: `z`, its value at 0 and `x / z`
+    /// for what it reads.
+    fn spread(&self, k: usize, x: &[f64]) -> Option<(f64, f64, Vec<f64>)> {
+        let (z, zero) = self.atoms[k].switch?;
+        let share = x[z];
+        if !(LEAST_SHARE..=1.0 - LEAST_SHARE).contains(&share) {
+            return None;
+        }
+        let mut y = x.to_vec();
+        for &id in &self.atoms[k].order {
+            if let Node::Var(j) = self.nodes[id] {
+                y[j] = (x[j] / share).clamp(self.lo[j], self.hi[j]);
+            }
+        }
+        Some((share, zero, y))
+    }
+
+    /// Whether a binary holds everything atom `k` reads at 0 while it is 0.
+    pub(super) fn is_switched(&self, k: usize) -> bool {
+        self.atoms[k].switch.is_some()
+    }
+
+    /// How high the cuts of atom `k` reach at `x`: its value, or with a [`Atom::switch`] `z`
+    /// that of its perspective, `z f(x / z) + (1 - z) f(0)`, which is as least as high.
+    pub(super) fn height(&self, k: usize, x: &[f64], w: &mut Scratch) -> Option<f64> {
+        let own = self.value(k, x, w)?;
+        let Some((share, zero, y)) = self.spread(k, x) else {
+            return Some(own);
+        };
+        let there = self.value(k, &y, w)?;
+        Some(own.max(share * there + (1.0 - share) * zero))
     }
 
     pub(super) fn n_atoms(&self) -> usize {
@@ -947,7 +1050,27 @@ impl ConvexModel {
 
     /// The cuts of atom `k` that touch it at `x`: a tangent, or for a term of one integer
     /// variable the lines through its values at the integers next to `x`.
+    ///
+    /// With a [`Atom::switch`] `z` they are those of its perspective: `t >= c + s x` becomes
+    /// `t >= f(0) + s x + (c - f(0)) z`. That is the same at `z = 1`, and at `z = 0`, where
+    /// `x` is 0, it is `t >= f(0)`.
     pub(super) fn cuts(&self, k: usize, x: &[f64], w: &mut Scratch) -> Vec<Tangent> {
+        let spread = self.spread(k, x);
+        let mut out = self.own_cuts(k, spread.as_ref().map_or(x, |s| &s.2), w);
+        if let Some((z, zero)) = self.atoms[k].switch {
+            for cut in &mut out {
+                let slope = add_down(cut.constant, -zero);
+                if slope < 0.0 && cut.slopes.iter().all(|s| s.0 != z) {
+                    cut.slopes.push((z, slope));
+                    cut.slopes.sort_unstable_by_key(|s| s.0);
+                    cut.constant = zero;
+                }
+            }
+        }
+        out
+    }
+
+    fn own_cuts(&self, k: usize, x: &[f64], w: &mut Scratch) -> Vec<Tangent> {
         let Some(j) = self.atoms[k].whole else {
             return self.tangent(k, x, w).into_iter().collect();
         };
@@ -966,25 +1089,68 @@ impl ConvexModel {
         lines
     }
 
-    /// The shape of atom `k`, if it reads one variable over a finite range: its cuts at
-    /// `points` places spread over it.
+    /// The shape of atom `k`, if it is a function of one linear form over a finite range: its
+    /// cuts at `points` places spread over it.
     pub(super) fn outline(&self, k: usize, points: usize, w: &mut Scratch) -> Vec<Tangent> {
-        let Some(j) = self.atoms[k]
-            .only
-            .filter(|&j| self.hi[j] - self.lo[j] < 1e6)
-        else {
+        let Some(form) = self.form(k) else {
             return Vec::new();
         };
-        let (lo, hi) = (self.lo[j], self.hi[j]);
+        if form.iter().any(|&(j, _)| self.hi[j] - self.lo[j] >= 1e6) {
+            return Vec::new();
+        }
         let mut x = vec![0.0; self.lo.len()];
+        if let Some((z, _)) = self.atoms[k].switch {
+            x[z] = 1.0;
+        }
         let mut out = Vec::new();
         for i in 0..points {
-            x[j] = lo + (hi - lo) * (i as f64 + 0.5) / points as f64;
+            let share = (i as f64 + 0.5) / points as f64;
+            for &(j, a) in &form {
+                // From where the form is least to where it is greatest.
+                let share = if a > 0.0 { share } else { 1.0 - share };
+                x[j] = self.lo[j] + (self.hi[j] - self.lo[j]) * share;
+            }
             out.extend(self.cuts(k, &x, w));
         }
         // Several places between the same two integers have one line.
         out.dedup_by(|a, b| a.constant == b.constant && a.slopes == b.slopes);
         out
+    }
+
+    /// The linear form that atom `k` is a function of, if it reads columns through one sum
+    /// alone, or one column.
+    fn form(&self, k: usize) -> Option<Vec<(usize, f64)>> {
+        let atom = &self.atoms[k];
+        if let Some(j) = atom.only {
+            return Some(vec![(j, 1.0)]);
+        }
+        let column = |id: NodeId| match self.nodes[id] {
+            Node::Var(j) => Some(j),
+            _ => None,
+        };
+        let direct = |ids: Vec<NodeId>| ids.into_iter().any(|id| column(id).is_some());
+        if direct(atom.terms.iter().map(|t| t.1).collect()) {
+            return None;
+        }
+        let mut form = None;
+        for &id in &atom.order {
+            match &self.nodes[id] {
+                Node::Sum(terms, _) if direct(terms.iter().map(|t| t.1).collect()) => {
+                    let all: Option<Vec<_>> = (terms.iter())
+                        .map(|&(c, ch)| Some((column(ch)?, c)))
+                        .collect();
+                    if form.replace(all?).is_some() {
+                        return None;
+                    }
+                }
+                Node::Pow(b, _) | Node::Call(_, b) if column(*b).is_some() => return None,
+                Node::Prod(factors) if direct(factors.iter().map(|f| f.0).collect()) => {
+                    return None
+                }
+                _ => {}
+            }
+        }
+        form
     }
 
     /// The line through the values of atom `k`, which reads the integer `j` alone, at `v`
@@ -1186,6 +1352,7 @@ fn lift(
                 only: None,
                 whole: None,
                 parts: Vec::new(),
+                switch: None,
             });
         }
         nonlinear = rest;
@@ -1764,7 +1931,17 @@ mod tests {
                 }
                 let tangent = m.tangent(k, &x, &mut w).into_iter().map(|t| (&y, t));
                 let cuts = [&x, &whole].map(|x| m.cuts(k, x, &mut w));
-                let cuts = cuts.into_iter().flatten().map(|t| (&whole, t));
+                // What a binary holds at 0 is 0 there.
+                let mut held = whole.clone();
+                if let Some((z, _)) = m.atoms[k].switch.filter(|&(z, _)| whole[z] == 0.0) {
+                    for &id in &m.atoms[k].order {
+                        if let Node::Var(j) = m.nodes[id] {
+                            held[j] = 0.0;
+                        }
+                    }
+                    assert_eq!(held[z], 0.0);
+                }
+                let cuts = cuts.into_iter().flatten().map(|t| (&held, t));
                 for (y, t) in tangent.chain(cuts).collect::<Vec<_>>() {
                     let Some(top) = m.forward(k, y, &mut w).map(|v| v.1) else {
                         continue;
@@ -1782,6 +1959,99 @@ mod tests {
             }
         }
         checks
+    }
+
+    /// `t >= exp(x0)` with `x0 <= 3 z` and `x0 >= -2 z`, or without the second row.
+    fn switched(both: bool) -> ConvexModel {
+        let mut m = (call(Exp, X(0)) - X(2)).model(ConstraintSense::Le);
+        m.variables[1].var_type = VarType::Binary;
+        (m.variables[1].lb[0], m.variables[1].ub[0]) = (0.0, 1.0);
+        let mut row = |f: F, sense| {
+            let body = f.node(&mut m.arena);
+            m.constraints.push(ConstraintRepr {
+                body,
+                sense,
+                rhs: 0.0,
+                name: None,
+            });
+        };
+        row(X(0) - C(3.0) * X(1), ConstraintSense::Le);
+        if both {
+            row(X(0) + C(2.0) * X(1), ConstraintSense::Ge);
+        }
+        let (lo, hi) = ([-2.0, 0.0, 0.0], [3.0, 1.0, 100.0]);
+        ConvexModel::prove(&m, &lo, &hi, Proof::default(), None)
+            .unwrap()
+            .expect("convex")
+    }
+
+    #[test]
+    fn a_term_held_at_zero_by_a_binary_is_cut_at_its_perspective() {
+        assert!(switched(false).atoms[0].switch.is_none());
+        let m = switched(true);
+        assert_eq!(m.atoms[0].switch.unwrap().0, 1);
+        let mut w = Scratch::default();
+        let (mut checks, mut higher) = (0, 0);
+        for i in 1..20 {
+            let z = f64::from(i) / 20.0;
+            for a in [-1.9, -0.5, 0.3, 1.0, 2.9] {
+                // `z exp(a) + 1 - z` at `x0 = a z`, the value and a cut that touches it.
+                let x = [a * z, z, 0.0];
+                let want = z * f64::exp(a) + 1.0 - z;
+                let height = m.height(0, &x, &mut w).unwrap();
+                assert!((height - want).abs() <= 1e-9 * want, "{height} {want}");
+                higher += usize::from(height > f64::exp(a * z) + 1e-6);
+                let [cut] = &m.cuts(0, &x, &mut w)[..] else {
+                    panic!("one cut");
+                };
+                let at = |x: &[f64]| {
+                    cut.constant + cut.slopes.iter().map(|&(j, c)| c * x[j]).sum::<f64>()
+                };
+                assert!((at(&x) - want).abs() <= 1e-9 * want);
+                // It holds wherever the binary is whole.
+                assert!(at(&[0.0, 0.0, 0.0]) <= 1.0);
+                for step in 0..=50 {
+                    let v = -2.0 + 0.1 * f64::from(step);
+                    assert!(at(&[v, 1.0, 0.0]) <= v.exp() * (1.0 + 1e-14));
+                    checks += 1;
+                }
+            }
+        }
+        assert!(checks > 4000 && higher > 50, "{checks} {higher}");
+    }
+
+    #[test]
+    fn a_function_of_one_linear_form_has_an_outline() {
+        let (x, y, z) = (|| X(0), || X(1), || X(2));
+        let mut w = Scratch::default();
+        for (f, places) in [
+            (call(Exp, x() - C(2.0) * y()) - z(), 4),
+            (call(Exp, y()) - z(), 4),
+            (x() * x() + y() * y() - z(), 1), // two terms, or one of no form
+            (y().pow(2.0) / z(), 0),
+        ] {
+            let m = f.model(ConstraintSense::Le);
+            let m = ConvexModel::prove(&m, &LO, &HI, MORE, None)
+                .unwrap()
+                .expect("convex");
+            let found: Vec<_> = (0..m.n_atoms())
+                .map(|k| m.outline(k, 4, &mut w).len())
+                .collect();
+            if places == 1 {
+                assert!(found.iter().all(|&n| n == 4 || n == 0), "{found:?}");
+            } else {
+                assert_eq!(found, vec![places], "{found:?}");
+            }
+        }
+        // Its places run over the range of the form, -10 to 2.
+        let m = (call(Exp, x() - C(2.0) * y()) - z()).model(ConstraintSense::Le);
+        let m = ConvexModel::prove(&m, &LO, &HI, MORE, None)
+            .unwrap()
+            .expect("convex");
+        let form = m.outline(0, 2, &mut w);
+        let steep = |c: &Tangent| c.slopes.iter().find(|s| s.0 == 0).unwrap().1;
+        assert!((steep(&form[0]) - f64::exp(-7.0)).abs() < 1e-12);
+        assert!((steep(&form[1]) - f64::exp(-1.0)).abs() < 1e-12);
     }
 
     #[test]

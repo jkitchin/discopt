@@ -150,9 +150,12 @@ class HeuristicLedger:
                 raise KeyError(f"unknown heuristic counter {key!r}")
             row[key] += val
 
-    def mark_feasible(self) -> None:
-        if self._first_feasible is None:
-            self._first_feasible = time.perf_counter() - self.t_start
+    def mark_feasible(self, at: Optional[float] = None) -> None:
+        """There is a point, since ``at`` (``time.perf_counter()``) or now. The earliest
+        one counts."""
+        since = (time.perf_counter() if at is None else at) - self.t_start
+        if self._first_feasible is None or since < self._first_feasible:
+            self._first_feasible = since
 
     def tree_improved(self) -> None:
         """The search itself installed an incumbent after the last heuristic one."""

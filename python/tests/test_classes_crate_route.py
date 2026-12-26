@@ -549,6 +549,40 @@ def test_the_crate_is_given_a_way_to_a_first_point(monkeypatch):
     assert kept["start"] is not None and "finder" not in kept
 
 
+@pytest.mark.parametrize("which", ["linear", "convex", "spatial"])
+def test_the_time_of_the_first_point_is_told(crate, monkeypatch, which):
+    monkeypatch.setenv("DISCOPT_CONVEX_CRATE", "1" if which == "convex" else "0")
+    m = {"linear": _milp, "spatial": _nonconvex}.get(which, Model)()
+    if which == "convex":
+        x = m.continuous("x", lb=0, ub=4)
+        n = m.integer("n", lb=0, ub=4)
+        m.subject_to(x**2 + n**2 <= 9.5)
+        m.minimize((x - 3) ** 2 + (n - 2.4) ** 2)
+    r = m.solve(time_limit=30)
+    assert crate == [(which, "optimal")] and of_the_crate(r)
+    first = r.solver_stats["heuristics"]["time_to_first_feasible"]
+    assert first is not None and 0.0 < first <= r.wall_time
+
+
+@pytest.mark.parametrize("build", [_milp, _nonconvex])
+def test_the_first_point_of_the_crate_counts_from_the_start_of_the_solve(monkeypatch, build):
+    entry = _rust.solve_model_py
+    monkeypatch.setattr(
+        _rust, "solve_model_py", lambda *a, **k: {**entry(*a, **k), "first_point_s": 1e-9}
+    )
+    r = build().solve(time_limit=30)
+    assert of_the_crate(r)
+    first = r.solver_stats["heuristics"]["time_to_first_feasible"]
+    assert 1e-9 < first < r.wall_time
+
+
+@pytest.mark.parametrize("build", [_milp, _nonconvex])
+def test_no_time_limit_is_none_for_the_crate(crate, build):
+    r = build().solve(time_limit=float("inf"))
+    assert [status for _, status in crate] == ["optimal"]
+    assert r.gap_certified and of_the_crate(r)
+
+
 def test_an_open_linear_search_goes_on(crate, monkeypatch):
     _faked(monkeypatch, method="linear", x=[0.0, 0.0], objective=0.0, bound=-20.0)
     r = _milp().solve(time_limit=30)
