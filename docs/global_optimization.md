@@ -44,6 +44,31 @@ A small `gap` with `gap_certified=False` means the bound itself is not trustwort
 as a global guarantee.
 ```
 
+## How feasible is the reported point?
+
+No result is reported `optimal` unless its point passes one check, on the model as you
+wrote it. A row `g(x) <= b`, `>= b` or `== b` may be violated by at most
+
+$$10^{-6} \cdot \max\bigl(1,\; |b|,\; \max_j |\partial g / \partial x_j| \, |x_j|\bigr),$$
+
+that is, one part in a million of the largest term in the row. So on a row whose terms
+are in the thousands, a violation of `1e-3` can pass. On rows that are nearly flat the
+check is stricter instead: to first order, the point may be at most `1e-4` away from
+satisfying the row. Integer variables may be `1e-5` from an integer.
+
+Before it returns, the solve also tries to remove what violation is left, down to
+rounding. It keeps back up to 5% of `time_limit` for that, also when the search itself ends
+late: a 30 s limit can then end up to 1.5 s after the search does. The point is left as it
+is when there is no time, when the system is too large, or when moving it would cost the
+objective more than rounding.
+
+If a row needs a fixed absolute tolerance, scale it so that its terms are near 1, or
+check the point yourself:
+
+```python
+violation = abs(result.value(x) * 5000.0 - result.value(y))
+```
+
 ## What makes a problem amenable
 
 Certified global solving in discopt rests on two requirements. Meet both and the

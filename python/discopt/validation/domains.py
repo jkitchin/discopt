@@ -29,6 +29,7 @@ from typing import Any, NamedTuple, Optional
 import numpy as np
 
 from discopt._relax.function_domains import CLOSED_DOMAINS
+from discopt._setup_clock import poll as _poll_setup_clock
 
 #: Functions whose value at a NaN argument is NaN. Any other function is treated as
 #: hiding it, which can only add a check.
@@ -436,7 +437,10 @@ def domain_guards(roots: list, *, by_root: bool = False) -> list[DomainGuard]:
     out: list[DomainGuard] = []
     plain: set = set()
     finite: set = set()
+    walked = 0
     for k, root in enumerate(roots):
+        _poll_setup_clock(1 + len(plain) - walked)
+        walked = len(plain)
         # ``index`` carries the subscripts between here and an enclosing
         # ``f(X)[i]``: only the selected element of ``X`` is part of the model.
         seen: set = set()

@@ -134,7 +134,9 @@ def _sqrt_model():
     x = m.continuous("x", lb=0.0, ub=4.0)
     y = m.continuous("y", lb=-1e3, ub=1e3)
     m.subject_to(y == dm.sqrt(x))
-    m.minimize(2 * x - y)
+    # With ``2 * x - y`` the model is convex once the row is read as ``y <= sqrt(x)``
+    # (#2921), and no relaxation is built. The product keeps it nonconvex.
+    m.minimize(2 * x * y - y)
     return m
 
 

@@ -85,8 +85,7 @@ The release procedure that produces these entries is documented in
   rigorous global bound, and one local solve from its point often meets it; when the relaxation is
   infeasible they can prove that the model is. Six MINLPLib `powerflow` models that were open at 30 s now
   finish, five optimal and one infeasible, in 0.3 to 7 s. On by default; `DISCOPT_SHOR_CERTIFICATE=0` opts
-  out. `DISCOPT_LAGRANGIAN_CONVEX=1` also tries the multipliers of a local solution, for models that are
-  not quadratic. The idea is from Zhang's MINLPLib certificates.
+  out. The idea is from Zhang's MINLPLib certificates.
 - **More models with unbounded variables reach the Rust spatial kernel (#2610).** Once a
   feasible point is known, only points at least as good matter, and that set is often bounded
   when the variables are not. The kernel now runs on a box around it. On 97 such models at
@@ -122,6 +121,11 @@ The release procedure that produces these entries is documented in
 
 ### Changed
 
+- **More models with an "objective constraint" are solved as convex (#2921).** `min z` with `z == g(x)` and
+  `g` convex was already read as `z >= g(x)`. That now also works when the objective uses several such
+  variables, and when presolve has given them bounds the equality implies anyway. MINLPLib
+  `torsion25/50/75/100`, open at 30 s before, are certified in 5 to 15 s.
+  `DISCOPT_WIDE_OBJECTIVE_EPIGRAPH=0` goes back to the old rule.
 - **Products of two affine forms are distributed before they are relaxed when a pair is a product
   the model already has (#2896).** On by default; `DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS=0` opts out. On 150
   instances at 30 s ex5_2_5 now certifies at the root, the ex8_3 and waterund bounds are tighter, and
@@ -131,6 +135,17 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **`time_limit` holds on very large models (#2921).** The solve reads the whole model many times before
+  its search, and none of that work knew the limit. At 30 s, `acopf_caseactivsg70k_qcqp` (900,000
+  variables) now returns after 31 s instead of 168, `acopf_caseactivsg25k_qcqp` after 30 s instead of 63,
+  and `junkturn` after 32 s instead of 48.
+- **Returned points meet their constraints more closely (#2921).** An NLP solution can sit 1e-8 outside a
+  variable's bound. Moving it inside left rows with large coefficients off by up to 1e-4 (`popdynm*`,
+  `waterund*`), within the tolerance but easy to avoid. The solve now restores those rows, to 1e-10 or
+  better, and keeps up to 5% of the time limit for it. The tolerance is described in "How feasible is
+  the reported point?" in the global optimization guide.
+- **Duals are no longer refitted, or withheld, over rounding (#2921).** A multiplier of 1e-12 on a bound that
+  only presolve had added caused a full refit: 14 s on `torsion100`, and then no duals.
 - **A function value past 1e20 no longer empties a region of the spatial search (#2610).** This was a
   wrong answer in `Model.solve()`: with `1e-22*exp(1/y) >= x*z` in the model, it could certify -9.161
   where the optimum is -9.4. The LP layer reads 1e20 as "no bound", so a function that must be above it

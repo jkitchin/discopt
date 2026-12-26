@@ -48,6 +48,7 @@ from typing import Callable, Optional, TypeVar
 
 import numpy as np
 
+from discopt._setup_clock import poll as _poll_setup_clock
 from discopt.modeling.core import (
     BinaryOp,
     Constant,
@@ -376,7 +377,10 @@ def _root_node_counts(roots: list[Expression]) -> list[int]:
     for r in roots:
         c = prev.get(id(r))
         if c is None:
+            sized = len(sizes)
             c = _expr_node_count(r, sizes, held)
+            # Before the cache is replaced, so stopping here leaves the old one.
+            _poll_setup_clock(1 + len(sizes) - sized)
         counts.append(c)
     _ROOT_COUNT_CACHE = (tuple(roots), {id(r): c for r, c in zip(roots, counts)})
     del prev_roots
