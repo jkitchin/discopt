@@ -229,18 +229,18 @@ def test_each_flag_takes_its_own_class(crate, monkeypatch):
 
 
 def test_the_classes_are_on_by_default(crate, monkeypatch):
-    """But for the continuous convex models, an opt-in."""
     for which in S._CRATE_CLASSES:
         monkeypatch.delenv(flag_of(which), raising=False)
     for build in (_milp, _nonconvex, _convex):
         assert build().solve(time_limit=30).gap_certified
-    assert not of_the_crate(_continuous().solve(time_limit=30))
+    assert of_the_crate(_continuous().solve(time_limit=30))
     # The spatial model is first asked whether it is convex.
-    assert [which for which, _ in crate] == ["linear", "convex", "spatial", "convex"]
+    asked = ["linear", "convex", "spatial", "convex", "continuous"]
+    assert [which for which, _ in crate] == asked
     crate.clear()
     for which in S._CRATE_CLASSES:
         monkeypatch.setenv(flag_of(which), "0")
-    for build in (_milp, _nonconvex, _convex):
+    for build in (_milp, _nonconvex, _convex, _continuous):
         assert build().solve(time_limit=30).gap_certified
     assert crate == []
 
@@ -368,6 +368,96 @@ def test_a_continuous_convex_model_is_one_local_solve(crate, monkeypatch, sense)
     np.testing.assert_allclose(
         on.constraint_duals["disc"], off.constraint_duals["disc"], rtol=1e-3, atol=1e-6
     )
+
+
+def _arms(monkeypatch, build, **options):
+    """The answers of the crate and of the route it stands in for."""
+    answers = []
+    for arm in ("1", "0"):
+        monkeypatch.setenv("DISCOPT_CONTINUOUS_CRATE", arm)
+        answers.append(build().solve(time_limit=30, **options))
+    assert route_of(answers[0]).startswith("rust-convex") and not of_the_crate(answers[1])
+    return answers
+
+
+def _rows_and_bounds(sense: str) -> Model:
+    """Every kind of row, one of them an array, and an active bound."""
+    m = Model("rows")
+    x = m.continuous("x", shape=(2,), lb=-3, ub=3)
+    y = m.continuous("y", lb=0.2, ub=2.5)
+    cost = (x[0] - 1) ** 2 + dm.exp(x[1]) + (y - 4) ** 2 + 7
+    m.minimize(cost) if sense == "min" else m.maximize(-cost)
+    m.subject_to(x[0] + y >= 4, name="ge")
+    m.subject_to(x[0] - x[1] == 0.5, name="eq")
+    m.subject_to(x <= np.array([2.9, 2.0]), name="array")
+    return m
+
+
+@pytest.mark.parametrize("sense", ["min", "max"])
+def test_the_local_solve_reports_what_its_route_does(monkeypatch, sense):
+    on, off = _arms(monkeypatch, lambda: _rows_and_bounds(sense))
+    assert abs(on.objective - off.objective) < 1e-6 and on.convex_fast_path
+    assert on.bound_source == off.bound_source == "convex_proof"
+    compared = 0
+    for field in ("constraint_duals", "bound_duals_lower", "bound_duals_upper"):
+        a, b = getattr(on, field), getattr(off, field)
+        assert list(a) == list(b)
+        for name in a:
+            assert np.shape(a[name]) == np.shape(b[name])
+            np.testing.assert_allclose(a[name], b[name], atol=1e-5)
+            compared += 1
+    assert compared == 7
+    assert abs(on.bound_duals_upper["y"]) > 1 and set(on.kkt) == set(off.kkt)
+    assert on.kkt["kkt_error"] < 1e-6
+    a, b = on.solve_report, off.solve_report
+    assert a["schema"] == b["schema"] and set(b) <= set(a)
+    assert len(a["iterations"]) == a["statistics"]["iteration_count"] + 1
+    assert a["solution"]["objective"] == pytest.approx(on.objective, abs=1e-6)
+
+
+def test_the_local_solve_starts_from_an_earlier_answer(monkeypatch):
+    monkeypatch.setenv("DISCOPT_CONTINUOUS_CRATE", "1")
+    cold = _rows_and_bounds("min").solve(time_limit=30)
+    m = _rows_and_bounds("min")
+    warm = m.solve(time_limit=30, warm_start=cold)
+    assert route_of(warm).startswith("rust-convex") and warm.gap_certified
+    assert abs(warm.objective - cold.objective) < 1e-6
+    steps = [r.solve_report["statistics"]["iteration_count"] for r in (warm, cold)]
+    assert steps[0] < steps[1] / 2, steps
+
+
+def test_a_box_far_from_zero_and_a_row_without_interior(monkeypatch):
+    """The route it stands in for proves neither (#1319, #849); the bound from the
+    multipliers is rigorous whatever they are."""
+    monkeypatch.setenv("DISCOPT_CONTINUOUS_CRATE", "1")
+    monkeypatch.setenv("DISCOPT_PRESOLVE_APPLY", "0")
+    m = Model("one point")
+    x = m.continuous("x", lb=1.0, ub=10.0)
+    m.subject_to((x - 3.0) ** 2 <= 0.0)
+    m.minimize(x)
+    r = m.solve(time_limit=30)
+    assert r.gap_certified and r.bound <= 3.0 + 1e-12 and r.objective == pytest.approx(3, abs=1e-6)
+    m = Model("pole")
+    x = m.continuous("x", lb=0, ub=5)
+    m.minimize(1 / x)
+    r = m.solve(time_limit=30)
+    assert r.gap_certified and r.bound <= 0.2 and r.objective == pytest.approx(0.2, abs=1e-6)
+
+
+def test_the_point_of_an_open_local_solve_is_kept(crate, monkeypatch):
+    """Three points in the plane, one of them the best place: the norm there has no slope, so
+    the multipliers prove little, and the other route goes on from the point."""
+    monkeypatch.setenv("DISCOPT_CONTINUOUS_CRATE", "1")
+    monkeypatch.setenv("DISCOPT_PRESOLVE_APPLY", "0")
+    m = Model("median")
+    x = m.continuous("x", shape=(2,), lb=-1e3, ub=1e3)
+    d = m.continuous("d", shape=(3,), lb=0, ub=1e4)
+    for k, (a, b) in enumerate([(0.0, 0.0), (3.0, 0.0), (0.0, 4.0)]):
+        m.subject_to((x[0] - a) ** 2 + (x[1] - b) ** 2 <= d[k] ** 2)
+    m.minimize(10 * d[0] + d[1] + d[2])
+    r = m.solve(time_limit=30)
+    assert crate == [("continuous", "feasible")]
+    assert r.gap_certified and r.objective == pytest.approx(7.0, abs=1e-3) and r.bound <= 7 + 1e-9
 
 
 def test_what_the_local_solve_leaves_open_goes_on(crate, monkeypatch):

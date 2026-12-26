@@ -29,6 +29,7 @@ def _rsoc() -> dm.Model:
     return m
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_entry_box_is_the_declared_box_during_the_solve(monkeypatch):
     m = _rsoc()
     seen = []

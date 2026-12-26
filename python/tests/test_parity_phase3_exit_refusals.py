@@ -162,6 +162,7 @@ def test_fallback_opt_out_restores_the_withdrawal(monkeypatch):
 
 
 @pytest.mark.smoke
+@pytest.mark.usefixtures("other_routes")
 def test_a_cutoff_emptied_root_is_not_an_infeasibility_proof(monkeypatch):
     """#2548 review: ``node_infeasible_mask`` also holds incumbent-CUTOFF fathoms. A
     warm start that the 1e-4 arbiter accepts (row ``x*y >= 4`` short by 2e-5) but the

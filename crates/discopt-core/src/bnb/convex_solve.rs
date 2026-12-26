@@ -25,7 +25,7 @@ use crate::bnb::spatial_solve::{
     Solution, SolveMethod, SolveOptions, SolveStatus,
 };
 use crate::bnb::support_cuts::supports;
-use crate::expr::ModelRepr;
+use crate::expr::{ConstraintRepr, ConstraintSense, ModelRepr, ObjectiveSense};
 use crate::lp::gomory::GomoryCut;
 use crate::lp::simplex::sparse::SparseCols;
 use crate::lp::simplex::SimplexOptions;
@@ -143,6 +143,13 @@ impl ConvexBody {
     }
 }
 
+/// How far past its value, relative, the objective of a point is allowed when only better
+/// points matter: more than the evaluation of either rounds off.
+const CUTOFF_SLACK: f64 = 1e-9;
+
+/// A multiplier this small beside the largest is taken for that of a slack row.
+const MULTIPLIER_NOISE: f64 = 1e-9;
+
 /// A nonlinear model proven convex on its root box.
 pub struct ProvenConvex<'a> {
     model: &'a ModelRepr,
@@ -211,6 +218,55 @@ impl<'a> ProvenConvex<'a> {
             .collect();
         let goal = self.convex.goal_cut(x, &mut w);
         (rows, goal.map(|t| (t.slopes, t.constant)))
+    }
+
+    /// A bound on the objective, in the model's sense, from the multipliers `weight` of its
+    /// constraints, for `minimise f + weight * body` with `f` the objective as it is
+    /// minimised, and the tangents at `x`. It holds whatever the two are, and is the optimal
+    /// value at the exact solution and its multipliers. `None` where there is none.
+    ///
+    /// `value` is the objective of a feasible point. A variable without a bound gives none by
+    /// itself: rounding leaves some of the slope that its multipliers should cancel. But only
+    /// points better than `value` matter, and the rows bound the variables of those.
+    pub fn bound_from(
+        &self,
+        weight: &[f64],
+        x: &[f64],
+        value: f64,
+        deadline: Option<Instant>,
+    ) -> Option<f64> {
+        if weight.len() != self.model.constraints.len() || x.len() != self.convex.n_vars {
+            return None;
+        }
+        let mut w = Scratch::default();
+        let sign = self.convex.sign;
+        let bound = self.convex.dual_bound(weight, x, None, &mut w);
+        if bound.is_finite() {
+            return Some(sign * bound);
+        }
+        let mut better = self.model.clone();
+        better.constraints.push(ConstraintRepr {
+            body: self.model.objective,
+            sense: match self.model.objective_sense {
+                ObjectiveSense::Minimize => ConstraintSense::Le,
+                ObjectiveSense::Maximize => ConstraintSense::Ge,
+            },
+            rhs: value + sign * CUTOFF_SLACK * value.abs().max(1.0),
+            name: None,
+        });
+        let (lo, hi) = root_box(&better, deadline)?;
+        let within = Some((lo.as_slice(), hi.as_slice()));
+        let mut bound = self.convex.dual_bound(weight, x, within, &mut w);
+        if !bound.is_finite() {
+            // An interior point method leaves a trace of a multiplier on each slack row, and
+            // one is enough where a variable has no bound and no cost.
+            let least = MULTIPLIER_NOISE * weight.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+            let clean = |&v: &f64| if v.abs() > least { v } else { 0.0 };
+            let weight: Vec<f64> = weight.iter().map(clean).collect();
+            bound = self.convex.dual_bound(&weight, x, within, &mut w);
+        }
+        // No other point is better than `value`.
+        (bound.is_finite()).then(|| sign * bound.min(sign * value))
     }
 
     /// The convex method; it ends by `deadline`, whatever `opts.time_limit` says.
@@ -716,7 +772,7 @@ impl<'a> Master<'_, 'a> {
         let st = &mut *self.lock();
         let weight = st.search.as_mut()?.solver.multipliers()?;
         let x = &st.points.best.as_ref()?.x;
-        let bound = self.convex.dual_bound(&weight, x, &mut st.work);
+        let bound = self.convex.dual_bound(&weight, x, None, &mut st.work);
         if let Some(log) = &self.opts.log {
             log.line(&format!(
                 "bound from the multipliers: {:.9e}",

@@ -219,6 +219,7 @@ def test_optimum_at_a_kink_with_open_columns_is_certified_by_tangents(monkeypatc
     assert r.bound <= optimum + 1e-9
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_a_norm_model_gives_the_nlp_a_slice_that_its_certificate_obeys(monkeypatch):
     """``emfl100_3_3``: the NLP took 0.7 s and its certificate's exact repair 22 s, because
     only the solve's own deadline stopped it. The slice must reach that deadline, and a

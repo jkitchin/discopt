@@ -15,6 +15,7 @@ import contextvars
 import dataclasses
 import functools
 import inspect
+import json
 import logging
 import math
 import os
@@ -46250,7 +46251,7 @@ _CRATE_CLASSES = {
             "DISCOPT_NLP_",
             "DISCOPT_QP_",
         ),
-        entry="solve_if_convex_py",
+        entry="solve_convex_once_py",
         route="rust-convex: discopt-solver, one local solve proved by its multipliers",
     ),
     # Nonlinear models that are not proved convex, integer or continuous.
@@ -46277,7 +46278,7 @@ _CRATE_CLASSES = {
 
 
 def _crate_classes_on() -> list[str]:
-    """The classes of :data:`_CRATE_CLASSES` whose flag is on, by default all but ``continuous``.
+    """The classes of :data:`_CRATE_CLASSES` whose flag is on, by default all.
 
     ``=0`` and an extension without the crate run the routes a class stands in for, which
     stay. ``convex``: over all 371 such MINLPLib models the crate proves as many as the route
@@ -46286,15 +46287,13 @@ def _crate_classes_on() -> list[str]:
     accepted. ``spatial`` has the products of 0/1 variables, which lose no proof at 30 s. The
     benchmarks: sections 265, 267 and 268 of ``docs/dev/performance-plan.md``.
 
-    ``continuous`` is an opt-in (``=1``). It proves as many models as the single POUNCE solve
-    of the earlier route, large ones faster, but its results have no solve report, no KKT
-    residuals and no state for a warm start with multipliers, and a QP is solved to the gap
-    and not to the precision of the QP route. It can be the default when the crate gives those.
+    ``continuous``: one local solve, with its multipliers, residuals and report. It proves all
+    14 such MINLPLib models at 20 s, where the route it stands in for proves 12 (section 269).
     """
     on = {
         "linear": _env_flag("DISCOPT_LINEAR_CRATE", default=True),
         "convex": _env_flag("DISCOPT_CONVEX_CRATE", default=True),
-        "continuous": _env_flag("DISCOPT_CONTINUOUS_CRATE", default=False),
+        "continuous": _env_flag("DISCOPT_CONTINUOUS_CRATE", default=True),
         "spatial": _env_flag("DISCOPT_SPATIAL_CRATE", default=True),
     }
     return [which for which in _CRATE_CLASSES if on[which]]
@@ -46520,11 +46519,19 @@ def _solve_by_crate(
             # Once: the crate may search in turns.
             find = functools.cache(functools.partial(_early_point, model, float(time_limit), left))
         result = _ask_crate(
-            model, which, left, float(gap_tolerance), abs_gap_tol, max_nodes, start, find
+            model,
+            which,
+            left,
+            float(gap_tolerance),
+            abs_gap_tol,
+            max_nodes,
+            start,
+            find,
+            warm_start,
         )
         if result is None:
             continue
-        if result.x and which != "spatial":  # the kernel gives no multipliers either
+        if result.x and which in ("linear", "convex"):  # the kernel gives no multipliers either
             x_flat = np.concatenate([np.ravel(result.x[v.name]) for v in model._variables])
             if which == "linear" and np.any(np.abs(x_flat) >= _CRATE_OPEN_SIDE):
                 logger.debug("linear crate: the point stands on a side nobody wrote")
@@ -46577,6 +46584,7 @@ def _ask_crate(
     max_nodes: Optional[int],
     start: Optional[np.ndarray],
     find: Optional[Callable[[], Optional[list[float]]]] = None,
+    warm_start: Optional[dict] = None,
 ) -> Optional[SolveResult]:
     """The crate's judged answer for ``model`` as one of the class ``which``, or ``None``."""
     from discopt import _rust
@@ -46603,10 +46611,11 @@ def _ask_crate(
     )
     if find is not None:
         options["finder"] = _timing.as_interpreted(find)
-    if which != "spatial":  # a spatial search is serial
-        options["threads"] = _milp_tree_threads()
     if which == "continuous":
-        options["max_nodes"] = 0  # the local solve alone
+        del options["max_nodes"]  # one local solve
+        options["from_duals"] = _crate_start_duals(model, warm_start)
+    elif which != "spatial":  # a spatial search is serial
+        options["threads"] = _milp_tree_threads()
     if which in ("convex", "continuous"):
         share, most = _CRATE_PROOF_SHARE, _CRATE_PROOF_MAX_S
         if which == "continuous":  # little is left to do once it is proven
@@ -46624,8 +46633,8 @@ def _ask_crate(
     except RuntimeError as exc:
         _warn_fallback_once(f"the Rust crate ({which})", exc, "solving by the other routes")
         return None
-    if raw is None or (which == "continuous" and raw["status"] != "optimal"):
-        return None  # not proven convex, or not closed
+    if raw is None:
+        return None  # not proven convex
     native_s = time.perf_counter() - called
     try:
         # It often ends at the limit, and reading what it found must not be cut short.
@@ -46653,6 +46662,8 @@ def _ask_crate(
             result.root_bound = root
             if result.objective is not None:
                 result.root_gap = abs(result.objective - root) / max(1.0, abs(result.objective))
+    if which == "continuous" and not _crate_single_solve(model, raw, result):
+        return None
     how = raw.get("infeasible_how")
     if result.status == "infeasible" and how is not None:
         result.solver_stats["milp/infeasible_provenance_" + how] = 1.0
@@ -46670,6 +46681,68 @@ def _ask_crate(
     else:
         _setup_clock.disarm()  # an answer, a point or a bound to check and report
     return result
+
+
+def _crate_row_layout(model: Model) -> list[tuple[str, str, int]]:
+    """Name, sense and number of rows of each constraint, in the order of the crate's rows and
+    under the names of :func:`_unpack_constraint_duals`."""
+    from discopt.modeling.core import Constraint
+
+    rows = [c for c in model._constraints if isinstance(c, Constraint)]
+    shapes = [np.shape(c.body) if hasattr(c.body, "shape") else () for c in rows]
+    return [
+        (c.name or f"c{i}", c.sense, int(np.prod(shape, dtype=int)))
+        for i, (c, shape) in enumerate(zip(rows, shapes, strict=True))
+    ]
+
+
+def _crate_start_duals(model: Model, warm_start: Optional[dict]) -> Optional[tuple]:
+    """``warm_start``'s multipliers for ``solve_convex_once_py``, or ``None`` without a whole
+    set of them; the point then starts the solve alone, as it does on the earlier route."""
+    if warm_start is None:
+        return None
+    named = warm_start.get("constraint_duals") or {}
+    rows = []
+    for name, _sense, size in _crate_row_layout(model):
+        if np.size(named.get(name, ())) != size:
+            return None
+        rows.append(np.ravel(named[name]))
+    sides = [warm_start.get("bound_duals_lower"), warm_start.get("bound_duals_upper")]
+    if any(side is None for side in sides):
+        return None
+    flat = np.concatenate([np.zeros(0), *rows]).astype(np.float64)
+    lower, upper = (np.asarray(side, dtype=np.float64).ravel().tolist() for side in sides)
+    return flat.tolist(), lower, upper, warm_start.get("barrier_parameter")
+
+
+def _crate_single_solve(model: Model, raw: Mapping[str, Any], result: SolveResult) -> bool:
+    """Put into ``result`` what one local solve has to say of itself: its multipliers,
+    residuals and report, as :func:`_solve_continuous` does.
+
+    ``False`` when the crate's rows are not those of the model.
+    """
+    from discopt.modeling.core import objective_sense_sign
+
+    layout = _crate_row_layout(model)
+    if sum(size for *_, size in layout) != len(raw["rows"]):
+        logger.debug("continuous crate: the rows are not those of the model")
+        return False
+    duals: dict[str, np.ndarray] = {}
+    at = 0
+    for name, _sense, size in layout:
+        part = np.asarray(raw["rows"][at : at + size], dtype=np.float64)
+        duals[name] = part if size > 1 else part.reshape(())
+        at += size
+    result.constraint_duals = duals or None
+    result.bound_duals_lower = _unpack_bound_duals(model, raw["lower"])
+    result.bound_duals_upper = _unpack_bound_duals(model, raw["upper"])
+    result.kkt = {name: float(value) for name, value in raw["kkt"].items()}
+    result.solve_report = json.loads(raw["report"])
+    _report_in_model_sense(result.solve_report, 0.0, objective_sense_sign(model) < 0)
+    result.convex_fast_path = result.status == "optimal"
+    if result.bound is not None:
+        result.bound_source = "convex_proof"
+    return True
 
 
 def _crate_multipliers(

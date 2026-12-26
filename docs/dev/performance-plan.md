@@ -32360,3 +32360,32 @@ quadratic parts of more than 500 variables, and `var_offset`, quadratic in the n
 
 **What stays on the earlier routes.** Pure LPs: the crate solves one to the gap, not to a vertex, and its duals need a second solve. Geometric programs: three models in MINLPLib, both routes prove all three, too few for a decision. Declared logic and complementarity: 11 models,
 one proved by each route, the crate one point short. `register_function` terms, and calls with an option the crate does not have.
+
+## 269. #2914: continuous convex models on the crate by default (2026-12-26)
+
+Section 268 left this class an opt-in, as its results had less than those of the route it stands in for: 57 tests failed with it on. The crate has these pieces now, and `DISCOPT_CONTINUOUS_CRATE` is ON by default; `=0` keeps the earlier routes, which also go on from every model that the crate leaves open.
+
+**What was added.** `solve_convex_once` is one POUNCE solve of the model as declared. It gives the multipliers of the rows and bounds, the KKT residuals, the solve report with its iterations, and takes the multipliers and barrier parameter of an earlier answer (on a small equilibrium model 2 or 3 iterations against 6 cold, as before). Then, in the order the panel asked for them:
+
+- *Long sums* are flattened before the look at the nesting, and a function of numbers has a column, as in `solve`. The first left all `torsion` models out.
+- *Another form for the proof, the given one for the solve.* A cone is convex as a norm only. The multiplier of its row is carried over by the ratio of the two slopes.
+- *A bound where variables have none.* The slopes cancel only up to rounding, times an infinite range. Only points better than the one found matter, and the rows bound the variables of those. A multiplier 1e-9 of the largest is taken for 0 if that is what is left.
+- *A function without a slope at the point*, a norm at its tip, counts with its least value.
+- *A variable that carries a part of the objective* may have a bound if its equation implies it. Presolve writes such bounds, and `torsion25` was not proved convex for that.
+- *The point rests on its bounds* where the multipliers say so: a QP at -0.001953125 had come back 4e-9 off.
+- *An open answer is kept.* Its point was thrown away before: `emfl100_5_5` ended at 28160 where the crate had held 32.638.
+
+**Panel.** The 14 continuous convex models of MINLPLib (all 555 continuous nonlinear ones were asked), both arms on one build, interleaved, one at a time, 20 s, values compared with `minlplib.solu`:
+
+| | before | crate |
+|---|---|---|
+| proved | 12 | 14 |
+| total time without `torsion100` | 74.2 s | 49.8 s |
+| `torsion25`, `torsion50`, `torsion75` | 3.8, 9.8, over 20 s | 1.5, 1.6, 2.5 s |
+| `torsion100` | killed at 15 GB | 3.3 s, 0.24 GB |
+
+`torsion75` is at the limit for the earlier route: proved in 19.7 s in one of three runs. The four `emfl` and two `arki` models are answered by the earlier route in both arms, 1 to 1.7 s later for the `emfl` ones. And 120 generated models (convex quadratic, exponential, a ball, dense quadratic; 2 to 80 variables, boxes of 5 and 2000, one in five to maximise): both prove all, no value or bound disagrees, 0.48 of the time (geometric mean).
+
+**Tests.** 21 tests spy on parts of the earlier routes or name them, and are pinned to them (`other_routes`). On three of those the crate proves what the earlier route does not: a QP with a box of 1e15, a row whose only point has no interior, `1/x` on `[0, 5]` without the kernel. Its bound from any multipliers is valid, so it needs no regularity.
+
+**From the review of the products.** A verified point now refutes a method that reports `Infeasible`: the answer is unresolved, with the point. The products' time ratio, measured again in three interleaved rounds on the 83 models both prove: 0.714, standard deviation 0.003. `chimera_mis-02` is at the limit for both routes (2 of 3 before, 1 of 3 with the crate). Four models have a point at 10 s in every round before and in none with the crate: `pedigree_sim400`, `pedigree_sp_top5_250`, `routingdelay_proj`, `telecomsp_pacbell`.

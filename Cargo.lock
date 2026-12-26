@@ -182,6 +182,8 @@ dependencies = [
  "num-traits",
  "pounce-nl",
  "pounce-rs",
+ "pounce-solve-report",
+ "serde_json",
 ]
 
 [[package]]

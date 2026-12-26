@@ -90,9 +90,9 @@ The release procedure that produces these entries is documented in
 - **Models with products of 0/1 variables go to the Rust crate by default (#2914).** On all 214 MINLPLib models
   with such products at 10 s it proves 85 where the earlier routes prove 84, in 0.71 of the time where both do. `DISCOPT_SPATIAL_CRATE=0`
   brings the earlier routes back.
-- **The Rust crate solves a continuous convex model with one local solve (#2914).** The multipliers of the point prove the bound; a quadratic
-  part of more than 500 variables can be proved convex. `Model.solve(solver="rust")` does it, and with `DISCOPT_CONTINUOUS_CRATE=1` so does a
-  default solve (`torsion75` 3 s, 10 s before). It is not the default: the results have no solve report and no KKT residuals.
+- **Continuous convex models go to the Rust crate by default (#2914).** It is one local solve whose multipliers prove the bound, with the same
+  multipliers, KKT residuals, solve report and warm start as before. Of the 14 such MINLPLib models at 20 s it proves all, where the earlier route
+  proves 12, in 0.67 of the time (`torsion75` 2.5 s, over 20 s before). `DISCOPT_CONTINUOUS_CRATE=0` brings the earlier routes back.
 - **`time_to_first_feasible` is told for a solve by the Rust crate (#2914).** `result.solver_stats["heuristics"]` had `None` for it.
 - **`Model.solve()` solves MILPs and nonconvex models with the Rust crate by default (#2610).** On 138 models at 30 s
   (38 of MIPLIB, 100 of MINLPLib) it proves 88 where the earlier routes prove 86, in 0.96 of the time on the linear ones and 0.65 on the others, and

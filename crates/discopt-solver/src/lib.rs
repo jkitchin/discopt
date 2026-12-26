@@ -44,6 +44,7 @@ mod lots;
 mod model;
 mod moments;
 mod nl;
+mod once;
 mod outer;
 mod outer_point;
 mod pieces;
@@ -82,12 +83,13 @@ pub use files::ModelFile;
 pub use formula::Formula;
 pub use model::{Case, Constr, Expr, Function, Model, ModelError, OptionValue, Outcome, Var};
 pub use nl::solve_nl;
+pub use once::{solve_convex_once, OnePoint};
 pub use outer::{OaAnswer, OaEvent};
 pub use outer_point::OaPointOptions;
 pub use pieces::PieceOptions;
 pub use piecewise::Piecewise;
 pub use poly::plainly_nonconvex;
-pub use pounce_local::PounceLocal;
+pub use pounce_local::{Duals, LocalRun, PounceLocal};
 pub use pricing::{
     BlockPricer, BlockRow, DantzigWolfeOptions, PricingAnswer, PricingBlock, PricingOracle,
     PricingProblem, Restriction, Stabilization,
@@ -496,12 +498,23 @@ fn by_method(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRe
         found = Ok(unstarted(model, opts));
     }
     if let (Ok(s), Some(p)) = (&mut found, spare) {
-        if s.x.is_none() && s.status != SolveStatus::Infeasible {
-            (s.x, s.objective) = (Some(p.x), Some(p.objective));
-            s.solutions += 1;
-        }
+        fall_back(s, p);
     }
     found
+}
+
+/// Give an answer without a point the point `p` of the model. One that says there is none is
+/// refuted by it: that proof is withdrawn, and nothing is known of a bound.
+fn fall_back(s: &mut Solution, p: CheckedPoint) {
+    if s.x.is_some() {
+        return;
+    }
+    if s.status == SolveStatus::Infeasible {
+        s.status = SolveStatus::Unresolved;
+        (s.bound, s.root_bound, s.infeasible_how) = (None, None, None);
+    }
+    (s.x, s.objective) = (Some(p.x), Some(p.objective));
+    s.solutions += 1;
 }
 
 /// A point of a nonlinear model of integers with linear rows, by a search for one with those
@@ -518,7 +531,9 @@ fn some_point(model: &ModelRepr, opts: &SolveOptions) -> Option<CheckedPoint> {
             rows.constraints[k].sense = ConstraintSense::Eq;
         }
     }
-    let carriers = rewrite::one_sided(&mut rows);
+    let time = opts.time_limit.map_or(SPARE_MAX, |t| SPARE_MAX.min(t / 20));
+    let started = Instant::now();
+    let carriers = rewrite::one_sided(&mut rows, started.checked_add(time));
     for &(_, k) in &carriers {
         rows.constraints[k].body = rows.arena.add(ExprNode::Constant(0.0));
         (rows.constraints[k].sense, rows.constraints[k].rhs) = (ConstraintSense::Le, 0.0);
@@ -533,9 +548,8 @@ fn some_point(model: &ModelRepr, opts: &SolveOptions) -> Option<CheckedPoint> {
         return None;
     }
     rows.objective = rows.arena.add(ExprNode::Constant(0.0));
-    let time = opts.time_limit.map_or(SPARE_MAX, |t| SPARE_MAX.min(t / 20));
     let own = SolveOptions {
-        time_limit: Some(time),
+        time_limit: Some(time.saturating_sub(started.elapsed())),
         max_nodes: opts.max_nodes,
         interrupt: opts.interrupt.clone(),
         ..SolveOptions::default()
@@ -1107,6 +1121,28 @@ mod tests {
                 .fold(f64::INFINITY, f64::min);
             let own = s.objective.unwrap() * if maximize { -1.0 } else { 1.0 };
             assert!((own - best).abs() < 1e-4, "{own} {best}");
+        }
+    }
+
+    /// A point refutes a proof that there is none; it leaves any other answer's bound.
+    #[test]
+    fn a_point_against_a_proof_of_infeasibility() {
+        for (said, bound, then) in [
+            (SolveStatus::Infeasible, None, SolveStatus::Unresolved),
+            (SolveStatus::TimeLimit, Some(-1.0), SolveStatus::TimeLimit),
+        ] {
+            let mut s = unstarted(
+                &crate::kept::Kept::of(&Model::new(), None).split().0,
+                &SolveOptions::default(),
+            );
+            (s.status, s.bound, s.root_bound) = (said, bound, bound);
+            let p = CheckedPoint {
+                x: vec![1.0],
+                objective: 2.0,
+            };
+            fall_back(&mut s, p);
+            assert_eq!((s.status, s.bound, s.root_bound), (then, bound, bound));
+            assert_eq!((s.x, s.objective), (Some(vec![1.0]), Some(2.0)));
         }
     }
 
