@@ -387,23 +387,24 @@ when `q * sum_j(-e_j) <= 1` for every term, decided on the dyadic exponents. Onc
 termwise proof is used, the convex-NLP certificate anchors its tangents only inside
 the proof box and refuses a point outside it (`solver._termwise_certificate_region`).
 
-**Convexity of the Lagrangian (default OFF, `DISCOPT_LAGRANGIAN_CONVEX=1`).** A nonconvex
+**Convexity of the Lagrangian (`DISCOPT_SHOR_CERTIFICATE`, default ON;
+`DISCOPT_LAGRANGIAN_CONVEX`, default OFF).** A nonconvex
 continuous model can still have a KKT point that proves its own global optimality: if
 `L = f + sum lam_i c_i` is convex at that point's multipliers, the tangent of `L` is a global
 bound. `convexity/lagrangian.py` proves it row by row (each row has the curvature its
 multiplier's sign asks for) or for the quadratics together
 (`Q_f + sum lam_i Q_i >= -delta I`, with `delta` charged against the bound), and
-`_lagrangian_certificate.py` runs one local NLP and tests it. Any multipliers give a valid
+`_lagrangian_certificate.py` runs one local NLP and tests it (the default-OFF step). Any multipliers give a valid
 bound; poor ones give a loose one. A nonconvex model that is quadratic throughout gets its
-multipliers from Shor's semidefinite relaxation instead (`convexity/shor.py`), tried before
-the heuristics: they are the best there are, the relaxation also suggests a start for the
+multipliers from Shor's semidefinite relaxation instead (`convexity/shor.py`, the default-ON
+step), tried before the heuristics: they are the best there are, the relaxation also suggests a start for the
 local NLP, and when it is infeasible its multipliers can prove that the model is
 ({cite:t}`Shor1987`; clique by clique as in {cite:t}`Grone1984` and {cite:t}`Fukuda2001`,
 and for power flow {cite:t}`Jabr2012`). The idea comes from Zhang's MINLPLib certificates
 {cite:p}`Zhang2026Agentic`; the results behind it are in {cite:t}`Bazaraa2006`,
 {cite:t}`Kocis1987`, {cite:t}`Falk1969`, {cite:t}`More1993`, {cite:t}`Jeyakumar2007`, and, for
 optimal power flow, {cite:t}`Lavaei2012` and {cite:t}`Molzahn2014`. Measurements:
-`docs/dev/performance-plan.md` sections 239 and 240.
+`docs/dev/performance-plan.md` sections 239, 240 and 242.
 
 ---
 

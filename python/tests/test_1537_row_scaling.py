@@ -49,6 +49,8 @@ from discopt._relax.milp_relaxation import (
 from discopt._relax.uniform_relax import _fix_single_var_equalities, build_uniform_relaxation
 from discopt.modeling.core import Constraint
 
+pytestmark = pytest.mark.usefixtures("no_shor_step")
+
 
 @pytest.fixture(autouse=True)
 def _pin_highs_oa_master(monkeypatch):

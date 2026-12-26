@@ -49,6 +49,7 @@ def test_relaxer_gate_includes_monomial_and_fractional_power():
     )
 
 
+@pytest.mark.usefixtures("no_shor_step")
 @pytest.mark.correctness
 @pytest.mark.parametrize("instance, optimum", _CERTIFY_CASES)
 def test_monomial_model_certifies_with_valid_bound(instance, optimum):

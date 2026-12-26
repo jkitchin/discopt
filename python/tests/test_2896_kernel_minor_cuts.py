@@ -12,6 +12,8 @@ import discopt.modeling as dm
 import numpy as np
 import pytest
 
+pytestmark = pytest.mark.usefixtures("no_shor_step")
+
 FLAG = "DISCOPT_KERNEL_MINOR_CUTS"
 
 

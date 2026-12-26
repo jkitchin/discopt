@@ -1556,6 +1556,7 @@ class TestComplementarity:
         # Complementarity holds: x^2 * y == 0.
         assert (r.x["x"] ** 2) * r.x["y"] == pytest.approx(0.0, abs=1e-3)
 
+    @pytest.mark.usefixtures("no_shor_step")
     def test_disjunctive_encoding_explores_no_more_nodes_than_bilinear(self):
         # The disjunctive encoding branches on the finite (x == 0) v (y == 0)
         # choice and prunes with the integrality-aware FBBT, and certifies a zero

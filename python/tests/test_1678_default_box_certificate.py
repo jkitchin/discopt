@@ -24,6 +24,8 @@ import discopt.modeling as dm
 import numpy as np
 import pytest
 
+pytestmark = pytest.mark.usefixtures("no_shor_step")
+
 _MATCH = "sits on the default variable bound"
 
 

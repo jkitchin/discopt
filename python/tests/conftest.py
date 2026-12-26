@@ -415,6 +415,15 @@ def no_presolve_apply(monkeypatch):
 
 
 @pytest.fixture
+def no_shor_step(monkeypatch):
+    """Solve with ``DISCOPT_SHOR_CERTIFICATE=0``.
+
+    The step settles a small nonconvex quadratic model before any search starts. A test of
+    the search on such a model would check nothing, and could still pass."""
+    monkeypatch.setenv("DISCOPT_SHOR_CERTIFICATE", "0")
+
+
+@pytest.fixture
 def forwarded_budget():
     """Expected ``time_limit`` reaching the default path, net of the #1346 convex check.
 

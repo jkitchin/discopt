@@ -18,6 +18,8 @@ import os
 import discopt.modeling as dm
 import pytest
 
+pytestmark = pytest.mark.usefixtures("no_shor_step")
+
 _EX1252 = "python/tests/data/minlplib/ex1252.nl"
 _EX1252_OPT = 128893.741
 

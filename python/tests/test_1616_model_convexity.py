@@ -12,6 +12,8 @@ import discopt.modeling as dm
 import pytest
 from discopt._relax.convexity import classify_model
 
+pytestmark = pytest.mark.usefixtures("no_shor_step")
+
 
 def _xlogx():
     m = dm.Model("xlogx_product")

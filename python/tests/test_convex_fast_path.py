@@ -351,6 +351,7 @@ class TestTranslatedLPRegressions:
         assert abs(result.objective - instance.expected_obj) <= tol
 
 
+@pytest.mark.usefixtures("no_shor_step")
 class TestTranslatedSpecialConvexRegressions:
     """Translated convex forms beyond LP/QP must take the convex fast path."""
 

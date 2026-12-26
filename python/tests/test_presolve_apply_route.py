@@ -355,6 +355,7 @@ def test_every_column_fixed_with_a_row_left_over(flag_on):
     assert r.status == "optimal" and r.objective == 3.0 and r.bound == 3.0
 
 
+@pytest.mark.usefixtures("no_shor_step")
 def test_the_nested_solve_keeps_an_explicit_tuning(flag_on, monkeypatch):
     """The nested solve compared ``tuning=`` with itself and dropped it, so the solve
     went to the native kernel, which does not read it."""
