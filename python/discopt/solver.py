@@ -46100,7 +46100,7 @@ def _solve_rust(
         threads=int(threads),
         start=start,
     )
-    return _rust_result(model, raw, wall_time=time.perf_counter() - t_start)
+    return _rust_result(model, raw, wall_time=time.perf_counter() - t_start, start=start)
 
 
 class _CrateClass(NamedTuple):
@@ -46511,7 +46511,7 @@ def _ask_crate(
     if raw is None:
         return None  # not proven convex
     try:
-        result = _rust_result(model, raw, wall_time=time.perf_counter() - t0)
+        result = _rust_result(model, raw, wall_time=time.perf_counter() - t0, start=start)
     except RuntimeError as exc:
         # A panic, or a bound past a verified point: a defect of the crate.
         _warn_fallback_once(f"the Rust crate ({which})", exc, "solving by the other routes")
@@ -46587,13 +46587,20 @@ def _linear_duals_at(model: Model, x_flat: np.ndarray, time_left: float) -> tupl
     )
 
 
-def _rust_result(model: Model, raw: Mapping[str, Any], *, wall_time: float) -> SolveResult:
+def _rust_result(
+    model: Model,
+    raw: Mapping[str, Any],
+    *,
+    wall_time: float,
+    start: Optional[np.ndarray] = None,
+) -> SolveResult:
     """The Rust solver's answer (``solve_model_py``'s dict) for the declared ``model``.
 
     Its word for the ending is in ``termination``. A status is claimed here only when what
     it needs is there: ``optimal`` and ``unbounded`` a point that passes ``verify_point`` on
     the declared model. A point that fails is not returned, and neither is a bound beside
     it, because the crate checks its points too: a disagreement is a bug on one side.
+    ``infeasible`` is refused when the caller's ``start`` passes.
     """
     from discopt.modeling.core import ObjectiveSense
     from discopt.validation.feasibility import verify_point
@@ -46612,12 +46619,19 @@ def _rust_result(model: Model, raw: Mapping[str, Any], *, wall_time: float) -> S
         termination=status,
         solver_stats=stats,
     )
+    n_decl = sum(int(v.size) for v in model._variables)
     if status == "infeasible":
+        given = None if start is None else np.asarray(start, dtype=np.float64).ravel()[:n_decl]
+        if given is not None and np.all(np.isfinite(given)) and verify_point(model, given).ok:
+            raise RuntimeError(
+                "solver='rust': the model was called infeasible, and the start passes "
+                "verify_point on it. Refusing to report that (please file an issue with the "
+                "model)."
+            )
         return SolveResult(status="infeasible", gap_certified=True, **common)
     limit = status if status in ("time_limit", "node_limit") else None
     if raw["x"] is None:
         return SolveResult(status=limit or "unknown", bound=bound, gap_certified=False, **common)
-    n_decl = sum(int(v.size) for v in model._variables)
     x = np.asarray(raw["x"][:n_decl], dtype=np.float64)
     verdict = verify_point(model, x, with_objective=True)
     if not verdict.ok:

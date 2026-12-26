@@ -1000,3 +1000,18 @@ fn a_model_gets_its_first_point_before_the_root() {
         assert!((s.objective.unwrap() - 2e-7f64.log10()).abs() < 1e-5);
     }
 }
+
+/// `x^6` near the optimum is past the LP's infinity, so no LP point matches its column. The
+/// search never asked about one and split boxes to its limit (510,000 nodes in 8 s).
+#[test]
+fn an_optimum_where_a_term_is_past_the_lps_infinity_is_found() {
+    let mut m = Model::new();
+    let x = m.add_var(Continuous, 2e3, 1e4).unwrap();
+    let y = m.add_var(Continuous, 0.0, 10.0).unwrap();
+    let row = 1.0 * y - (1.0 * x).pow(6.0);
+    m.add_constraint(-INF, row, 0.0).unwrap();
+    m.set_objective(Minimize, 1e-6 * (x - 5e3).pow(2.0) - y)
+        .unwrap();
+    m.set_option("max_nodes", 200.0).unwrap();
+    optimal(&m, -10.0);
+}

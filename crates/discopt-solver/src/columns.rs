@@ -1036,13 +1036,18 @@ impl<'a> Pricing<'a> {
                     .then(b.cmp(&a))
             })?;
         let (lo, hi) = own(j);
-        let inner = |x: f64| x.clamp(lo + 0.1 * (hi - lo), hi - 0.1 * (hi - lo));
-        let at = if hi - lo < INF {
-            inner(mean[j])
-        } else {
-            mean[j]
-        };
-        Some(node.split(j, at, integer(&j)))
+        Some(node.split(j, inside(mean[j], lo, hi), integer(&j)))
+    }
+}
+
+/// `x` moved off the ends of `[lo, hi]`, where a split would leave one side as it was. Off
+/// the one end of an open side by at least 1 and by its own size.
+fn inside(x: f64, lo: f64, hi: f64) -> f64 {
+    match (lo > -INF, hi < INF) {
+        (true, true) => x.clamp(lo + 0.1 * (hi - lo), hi - 0.1 * (hi - lo)),
+        (true, false) => x.max(lo + lo.abs().max(1.0)),
+        (false, true) => x.min(hi - hi.abs().max(1.0)),
+        (false, false) => x,
     }
 }
 
@@ -1231,6 +1236,21 @@ pub(crate) fn solve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A mean that stands on an end of an open side gave a child equal to its parent.
+    #[test]
+    fn a_split_leaves_neither_side_as_it_was() {
+        let ends = [(0.0, INF), (-3.0, INF), (-INF, 7.0), (2.0, 4.0), (1e6, INF)];
+        for (lo, hi) in ends {
+            for x in [lo, hi].into_iter().filter(|x| x.abs() < INF) {
+                let at = inside(x, lo, hi);
+                assert!(lo < at && at < hi, "{x} in [{lo}, {hi}] gave {at}");
+                assert!(at.floor() < hi && at.floor() + 1.0 > lo + 0.5, "{at}");
+            }
+        }
+        assert_eq!(inside(5.0, 0.0, INF), 5.0);
+        assert_eq!(inside(-5.0, -INF, INF), -5.0);
+    }
     use crate::{Expr, Model, ObjectiveSense, Var};
 
     fn dice(seed: u64) -> impl FnMut() -> f64 {

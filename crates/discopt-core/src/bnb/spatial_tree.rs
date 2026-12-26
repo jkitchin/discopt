@@ -2690,6 +2690,22 @@ fn solve_tree(
                 }
             }
         }
+        // #2610: a term worth more than the LP's infinity (`x^6` near `x = 5000`) has a
+        // column that stops short of it, so no point of the node is ever tight, and the
+        // search split boxes to its limit around an optimum it had at its root. The
+        // caller judges points against the model itself, and is asked about this one.
+        if int_ok && !terms_tight && config.hook_fractional_points && past_the_lp(spec, x) {
+            if let Some(f) = value_fn.as_mut() {
+                n_incumbent_value_calls += 1;
+                if let IncumbentPrice::Value(v) = f(x, dot(&spec.c, x)) {
+                    if v.is_finite() && incumbent.is_none_or(|inc| v < inc - 1e-12) {
+                        incumbent = Some(v);
+                        incumbent_x = x[..spec.n_cols].to_vec();
+                        accepted_lp_point = true;
+                    }
+                }
+            }
+        }
         // #1962: the integral-point probe. The LP point is integral but some lifted
         // term is not tight, so it cannot be accepted; fix every integer original
         // column at its LP value and re-solve over that sub-box (once per integer
@@ -4851,6 +4867,17 @@ fn binding_cuts(
         }
     });
     (NodeCuts::new(kept, kept_local), basis)
+}
+
+/// Whether some term is worth more at `x` than a column of the LP can hold.
+fn past_the_lp(spec: &SpatialKernelSpec, x: &[f64]) -> bool {
+    let far = |v: f64| v.abs() >= LP_INF;
+    let on = |cols: &[usize], coeffs: &[f64], c: f64| c + dot_form(cols, coeffs, x);
+    (spec.terms.iter()).any(|t| term_true_value(t, x).is_some_and(far))
+        || (spec.uni_terms.iter()).any(|t| t.true_value(x).is_some_and(far))
+        || (spec.blf_terms.iter()).any(|t| {
+            far(on(&t.a_cols, &t.a_coeffs, t.a_const) * on(&t.b_cols, &t.b_coeffs, t.b_const))
+        })
 }
 
 /// The largest McCormick gap `|x_aux − f(operands)|` over every lifted term at `x`

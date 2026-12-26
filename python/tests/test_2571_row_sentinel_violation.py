@@ -70,7 +70,8 @@ def test_row_violations_and_false_primal_screen_accept_point_past_sentinel():
     ids=["default", "nlp_bb", "lp_spatial"],
 )
 def test_feasible_optimum_past_sentinel_is_returned(kw):
-    r = _model_b().solve(time_limit=60, **kw)
+    # The default gap allows 1e-3 here, and which point ends the search differs by machine.
+    r = _model_b().solve(time_limit=60, gap_tolerance=1e-6, **kw)
     assert r.error is None, r.error
     assert r.status in ("optimal", "feasible")
     assert r.objective == pytest.approx(-10.0, abs=1e-5)

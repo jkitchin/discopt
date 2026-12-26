@@ -32023,8 +32023,8 @@ In a run an hour earlier `waterno2_12` had one, better than the first arm's.
 `squfl030-100persp`, lost in the runs before, needs 2.5 s to be seen as convex and got 1.5 s. The look at a model before the spatial class is asked now gets 15 % of the limit, at most 5 s, and both arms end alike.
 A convex model whose check needs longer than that share still goes to the crate's search: at a limit of 10 s the share is 1.5 s, so this model is one of them. Its bounds stay valid, and it may end without a proof that the convex route would have found.
 
-Not on the panel, found after it: with rows near 1e22 and an objective term of 1e-6 (`min 1e-6 (x - 5000)^2 - y`, `y <= x^6`, `x` in [2e3, 1e4], `y` in [0, 10]) the crate ends at the time limit with -9.215, where the earlier route proves -10 in 4 s. The same model with a
-weight of 1, or with `x` in [2, 10], is proved at the root.
+Not on the panel, found after it and fixed: with rows near 1e22 (`min 1e-6 (x - 5000)^2 - y`, `y <= x^6`, `x` in [2e3, 1e4], `y` in [0, 10]) the crate ended at the time limit with -9.215 after 510,000 nodes, where the earlier route proves -10 in 4 s. The column of `x^6` stops at
+the LP's infinity, 1e20, so no node's point ever matched it and none was offered. Where a term is worth more than that, the point is now judged against the model itself: proved in 3 nodes.
 
 **Retracted.** A MIPLIB run at `3d84303dd` that gave 37 and 37 at 1.03 had the crate on in both arms: the panel script sets nothing for `now`, and the default had changed. An A/B of a graduated flag has to set `=0` in the first arm.
 

@@ -566,6 +566,51 @@ def test_a_bound_past_a_point_of_the_model_is_not_published(monkeypatch, sign):
 
 
 @needs_crate
+def test_a_term_past_the_lps_infinity_does_not_hide_the_optimum():
+    """``x**6`` is 1.6e22 at the optimum -10; the search used its limit and gave -9.215."""
+    m = Model("far")
+    x, y = m.continuous("x", lb=2e3, ub=1e4), m.continuous("y", lb=0, ub=10)
+    m.subject_to(y - x**6 <= 0)
+    m.minimize(1e-6 * (x - 5e3) ** 2 - y)
+    r = m.solve(time_limit=60, max_nodes=200)
+    assert of_the_crate(r) and r.gap_certified
+    assert r.objective == pytest.approx(-10.0, abs=2e-3) and r.bound <= -10.0 + 1e-6
+
+
+@pytest.mark.parametrize("solver", [None, "rust"])
+def test_infeasible_is_refused_where_the_start_passes(monkeypatch, solver):
+    _faked(monkeypatch, status="infeasible")
+    m = _nonconvex()
+    x, n = m._variables
+    kw = {"time_limit": 30, "initial_solution": {x: np.array(2.0), n: np.array(3.0)}}
+    if solver:
+        with pytest.raises(RuntimeError, match="the start passes"):
+            m.solve(solver=solver, **kw)
+        return
+    r = m.solve(**kw)
+    assert not of_the_crate(r)
+    assert r.gap_certified and r.objective == pytest.approx(-9.0, abs=1e-4)
+
+
+@needs_crate
+@pytest.mark.parametrize("solver", [None, "rust"])
+@pytest.mark.parametrize("shape", ["linear", "spatial"])
+def test_an_unbounded_model_is_never_certified_at_the_edge_of_the_box(shape, solver):
+    m = Model(shape)
+    if shape == "linear":
+        x, y = m.integer("x", lb=0), m.continuous("y", lb=0)
+        m.subject_to(x - y <= 3)
+        m.maximize(x + y)
+    else:
+        x, y = m.continuous("x", lb=0), m.continuous("y", lb=1, ub=2)
+        m.subject_to(x * y >= 1)
+        m.maximize(x * y - x)
+    r = m.solve(time_limit=2, **({"solver": solver} if solver else {}))
+    assert r.status != "optimal" and not r.gap_certified
+    assert r.bound is None or r.bound >= 1e19
+
+
+@needs_crate
 def test_limits_tolerances_start_and_log_reach_the_crate(monkeypatch, caplog):
     got = {}
     real = _rust.solve_model_py

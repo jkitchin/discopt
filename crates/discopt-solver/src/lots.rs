@@ -137,8 +137,14 @@ fn steps(part: &ModelRepr) -> Option<Vec<Step>> {
     let out = ends
         .into_iter()
         .find_map(|start| chain(&flow, &near, &rows, &setups, start))?;
-    let columns = |s: &Step| [s.stock, s.make, s.setup].into_iter().flatten().count();
-    (out.iter().map(columns).sum::<usize>() == part.n_vars).then_some(out)
+    // Every column in one place, each: one that is in no row has a cost of its own, and one
+    // that is read twice (a setup that is also in a balance row) would hide it in a count.
+    let mut read: Vec<usize> = (out.iter())
+        .flat_map(|s| [s.stock, s.make, s.setup])
+        .flatten()
+        .collect();
+    read.sort_unstable();
+    read.into_iter().eq(0..part.n_vars).then_some(out)
 }
 
 /// The periods from row `start` on; `None` when the stock runs the other way.
@@ -329,10 +335,10 @@ pub(crate) fn price(part: &ModelRepr) -> Option<Option<(f64, Vec<f64>)>> {
         }
     }
     let loss = 16.0 * (steps.len() + 2) as f64 * f64::EPSILON * reach * size + off;
-    let least = plan.cost - loss;
     // The plan must be a point of the block at that value, or something was misread.
     let value = PointCheck::new(part).ok()?.check(&x).ok()?.objective;
-    ((value - plan.cost).abs() <= loss.max(1e-9 * size)).then_some(Some((least, x)))
+    let apart = (value - plan.cost).abs();
+    (apart <= loss.max(1e-9 * size)).then_some(Some((plan.cost - loss.max(apart), x)))
 }
 
 #[cfg(test)]
@@ -443,5 +449,22 @@ mod tests {
         for change in 1..8 {
             assert!(price(&build(change)).is_none(), "{change}");
         }
+    }
+
+    /// A setup that is also what a balance row makes stands in two places. A count of the
+    /// columns read then hid `z`, which is in no row, and the minimum came out 5 too high.
+    #[test]
+    fn a_column_read_twice_does_not_hide_one_read_never() {
+        let mut m = Model::new();
+        let y = m.add_var(VarType::Binary, 0.0, 1.0).unwrap();
+        let s = m.add_var(VarType::Continuous, 0.0, 9.0).unwrap();
+        let q = m.add_var(VarType::Continuous, 0.0, 9.0).unwrap();
+        let z = m.add_var(VarType::Continuous, 0.0, 5.0).unwrap();
+        m.add_constraint(1.0, y - s, 1.0).unwrap();
+        m.add_constraint(3.0, s + q, 3.0).unwrap();
+        m.add_constraint(f64::NEG_INFINITY, q - 5.0 * y, 0.0)
+            .unwrap();
+        m.set_objective(ObjectiveSense::Minimize, q - z).unwrap();
+        assert!(price(&crate::kept::Kept::of(&m, None).split().0).is_none());
     }
 }
