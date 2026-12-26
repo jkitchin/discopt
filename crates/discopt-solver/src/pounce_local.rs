@@ -11,7 +11,8 @@ use discopt_core::bnb::point_check::takes_several;
 use discopt_core::bnb::spatial_build::Func;
 use discopt_core::bnb::spatial_solve::LocalSolver;
 use discopt_core::expr::{
-    BinOp, ConstraintSense, ExprId, ExprNode, MathFunc, ModelRepr, ObjectiveSense, UnOp,
+    BinOp, ConstraintSense, ExprId, ExprNode, MathFunc, ModelRepr, ObjectiveSense, UnOp, VarInfo,
+    VarType,
 };
 use pounce_nl::nl_reader::{
     BinOp as PBin, CmpOp, Expr, NlProblem, NlProblemParts, NlTnlp, NlVariation, UnaryOp as PUn,
@@ -46,6 +47,8 @@ pub struct PounceLocal {
     iterations: Cell<usize>,
     /// The multipliers of the last run that converged: rows, lower and upper bounds.
     last: RefCell<Option<Last>>,
+    /// The problem of the last [`LocalSolver::nearest`], and its variables.
+    near: Option<(Vec<usize>, Box<PounceLocal>)>,
 }
 
 /// Why POUNCE does not take an option.
@@ -94,6 +97,7 @@ pub(crate) fn check_options(options: &[(String, String)]) -> Result<(), OptionFa
         options: options.to_vec(),
         iterations: Cell::new(0),
         last: RefCell::new(None),
+        near: None,
     };
     let case = NlVariation::default();
     match trial.run(&case, Duration::from_secs(1)) {
@@ -153,6 +157,7 @@ impl PounceLocal {
             options: Vec::new(),
             iterations: Cell::new(0),
             last: RefCell::new(None),
+            near: None,
         })
     }
 
@@ -219,6 +224,29 @@ impl LocalSolver for PounceLocal {
         })
     }
 
+    fn nearest(
+        &mut self,
+        model: &ModelRepr,
+        x0: &[f64],
+        (at, to): (&[usize], &[f64]),
+        (lo, hi): (&[f64], &[f64]),
+        time: Duration,
+    ) -> Option<Vec<f64>> {
+        // `to` is fixed columns of one problem, so that it is translated once.
+        if self.near.as_ref().is_none_or(|(of, _)| of != at) {
+            let mut own = PounceLocal::new(&distance(model, at)).ok()?;
+            own.options.clone_from(&self.options);
+            self.near = Some((at.to_vec(), Box::new(own)));
+        }
+        let (_, near) = self.near.as_mut()?;
+        let with = |v: &[f64]| [v, to].concat();
+        let mut x = near.solve(&with(x0), &with(lo), &with(hi), time)?;
+        x.truncate(self.n_vars);
+        self.iterations
+            .set(self.iterations.get() + near.iterations.take());
+        Some(x)
+    }
+
     fn iterations(&self) -> usize {
         self.iterations.get()
     }
@@ -242,6 +270,45 @@ impl LocalSolver for PounceLocal {
             nlp.eval_h(Some(&last.x), true, 1.0, Some(&last.rows), true, mode)
         })
     }
+}
+
+/// The constraints of `model` with the squares of the distances of its variables `at` to as
+/// many new ones, which come last, as the objective.
+fn distance(model: &ModelRepr, at: &[usize]) -> ModelRepr {
+    let scalar = |name, index| ExprNode::Variable {
+        name,
+        index,
+        size: 1,
+        shape: Vec::new(),
+    };
+    let mut m = model.clone();
+    let mut terms = Vec::new();
+    for &j in at {
+        let left = m.arena.add(scalar(m.variables[j].name.clone(), j));
+        let name = format!("target_{j}");
+        let right = m.arena.add(scalar(name.clone(), m.variables.len()));
+        m.variables.push(VarInfo {
+            name,
+            var_type: VarType::Continuous,
+            offset: m.n_vars,
+            size: 1,
+            shape: Vec::new(),
+            lb: vec![f64::NEG_INFINITY],
+            ub: vec![f64::INFINITY],
+        });
+        m.n_vars += 1;
+        let op = BinOp::Sub;
+        let off = m.arena.add(ExprNode::BinaryOp { op, left, right });
+        let (op, two) = (BinOp::Pow, m.arena.add(ExprNode::Constant(2.0)));
+        terms.push(m.arena.add(ExprNode::BinaryOp {
+            op,
+            left: off,
+            right: two,
+        }));
+    }
+    m.objective = m.arena.add(ExprNode::SumOver { terms });
+    m.objective_sense = ObjectiveSense::Minimize;
+    m
 }
 
 /// The entries of a sparse matrix that `fill` writes, by row and column from 0.
@@ -928,5 +995,31 @@ mod tests {
             .unwrap();
         assert_eq!(q[0], 2.0);
         assert!((q[1] - 2.0).abs() < 1e-6 && check.check(&q).unwrap().objective > at.objective);
+    }
+
+    /// The point of `x0^2 + x1^2 <= 4` nearest to some values, twice with one translation,
+    /// then with one of them only; a solve in between is of the model itself.
+    #[test]
+    fn the_nearest_point_of_the_rows() {
+        let nl = "g3 1 1 0\n 2 1 1 0 0\n 1 0\n 0 0\n 2 0 0\n 0 0 0 1\n 0 0 0 0 0\n 2 1\n 0 0\n \
+                  0 0 0 0 0\nC0\no0\no5\nv0\nn2\no5\nv1\nn2\nO0 0\nn0\nr\n1 4\nb\n0 -9 9\n\
+                  0 -9 9\nk1\n1\nJ0 2\n0 0\n1 0\nG0 1\n0 1\n";
+        let m = parse_nl(nl).unwrap();
+        let mut local = PounceLocal::new(&m).unwrap();
+        let time = Duration::from_secs(10);
+        let hi = [9.0; 2];
+        let mut near = |to: &[f64], at: &[usize], low: f64, want: [f64; 2]| {
+            let found = local.nearest(&m, &[0.6, 0.1], (at, to), (&[low, -9.0], &hi), time);
+            let found = found.unwrap();
+            assert_eq!(found.len(), 2);
+            for (f, w) in found.iter().zip(want) {
+                assert!((f - w).abs() < 1e-4, "{found:?} {want:?}");
+            }
+            let own = local.solve(&[0.1, 0.1], &[-9.0; 2], &hi, time).unwrap();
+            assert!((own[0] + 2.0).abs() < 1e-4, "{own:?}");
+        };
+        near(&[3.0, 4.0], &[0, 1], -9.0, [1.2, 1.6]);
+        near(&[-3.0, 4.0], &[0, 1], -9.0, [-1.2, 1.6]);
+        near(&[5.0], &[1], 0.5, [0.5, 3.75f64.sqrt()]);
     }
 }

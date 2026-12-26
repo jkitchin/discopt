@@ -67,7 +67,7 @@ Accepted is not solved: of the 212, 36 were proved in 6 s and 42 ended without a
 | Affine products distributed, logs collected, logistic to tanh | done, `rewrite.rs`: 14 to 22 proved of 86 (§261) | about 500 | ex5_2_5 from open to 1 node; ex6_2_9 to _14 to 1-2 s; 30 to 32 of 64 on the logistic class |
 | `min z, z = g(x)` read as an inequality | done, `rewrite.rs` | about 800 | more models reach the convex method |
 | Squared cones and norm slices (`soc_rewrite.py`, `soc_outer.py`) | cones become norms, `rewrite.rs` and `cones.rs`; slices measured and left out (§262) | 2,100 | emfl 2 to 4 proved of 4 (§231) |
-| Perspective cuts, shared-service rows | a perspective that is written out, and shared-service rows as cones | 1,450 | squfl and sssd |
+| Perspective cuts, shared-service rows | done: a perspective that is written out, one for a term that a binary switches off (`convex_model.rs`), and since 2026-12-26 the cut over all the modes that share a column (`mode_cuts.rs`). Until then this line had the shared rows as done because each was taken as a cone; the cut that adds them up was missing, and 5 sssd models with it | 1,450 | squfl and sssd |
 | Geometric programs in log space | done, `geometric.rs` (§262) | 1,335 | the class |
 | Column elimination and sign symmetry of the kernel's input | done, `eliminate.rs` for copies and constants, `symmetry.rs` (§262) | 1,800 | orth_d3m6 node LPs in half the time (§127) |
 | FBBT rules for patterns | done for what the general rules do not reach, `pattern_bounds.rs`, option `pattern_bounds` (section 5a) | 5,335 | not measured beside the Rust rules |
@@ -83,7 +83,9 @@ at 30 s. A point also feeds the sublevel box and the cutoff of section 3.
 - **New:** the LP pump (`pump.rs`, Fischetti, Glover and Lodi 2005), between the nonlinear dive and the descent, and all assignments of the integers where there are at
   most 64 of them: before anything else in a search without a point, and before the other searches near a point. Both only give points; the tree proves. On 34 generated
   models that have no point neither names one, on 26 that have one the assignments always contain the tree's optimum and the pump finds a point of 15. No time was measured.
-- **Python only:** nothing.
+- **New (2026-12-26):** the nonconvex pump (`nonconvex_pump.rs`, after `_relax/nonconvex_pump.py`; D'Ambrosio, Frangioni, Liberti and Lodi 2010), whose projection is a MILP
+  over the relaxation. This file said that nothing was missing here, and it was.
+- **Python only:** nothing that is known.
 
 ## 5. Convex and linear models
 
@@ -135,7 +137,7 @@ None of that is a clear gain for all models, so they stay off.
 | `disjunctive_config_bound.py` | none needed: it branches on the integers first, which the search does by itself; ex1252 and ex1252a, its cases, are proved in 9 and 5 s |
 | `separable_epigraph.py`, `separable_rows.py`, `perspective.py` | a column per term of a separable row in `convex_model.rs`, now also inside a function; a perspective that is written out (section 3) |
 | `objective_epigraph.py`, `factorable_reform.py`, `nonsmooth_lift.py`, `multilinear_split.py`, `finite_domain_substitution.py`, `integer_product_reform.py`, `binary_multilinear_reform.py` | `rewrite.rs`, `spatial_build.rs`, `tables.rs`, `products.rs` |
-| `implied_integer.py`, `dependent_vars.py`, `bigm_hull.py`, `block_symmetry.py`, `spatial_symmetry.py` | `milp_presolve.rs`, `eliminate.rs`, `hull_cuts.rs`, `symmetry.rs` |
+| `implied_integer.py`, `dependent_vars.py`, `bigm_hull.py`, `block_symmetry.py`, `spatial_symmetry.py` | `milp_presolve.rs`, `eliminate.rs`, `hull_cuts.rs`, `interchange.rs` (clusters that are all alike, for the convex method; until 2026-12-26 this line named `symmetry.rs`, which has the changes of sign only), `symmetry.rs` |
 | `implicit_enclosure.py`, `mcbox.py`, `mccormick_subgradient.py`, `multivariate_mccormick.py`, `differentiable*.py`, `pounce_layer.py`, `parametric.py` | functions given in Python, or derivatives of a solve for JAX: `Operator` takes the caller's range and estimators, `Model::sensitivity` the rates |
 | `partition_selection.py`, `discretization.py`, `embedding.py`, `operator_relaxations.py` | AMP only |
 

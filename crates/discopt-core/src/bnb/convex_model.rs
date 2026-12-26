@@ -33,11 +33,15 @@ use crate::bnb::spatial_build::{
 use crate::expr::{ConstraintSense, ModelRepr, ObjectiveSense, VarType};
 use crate::presolve::directed::{add_down, sub_down};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Instant;
 
 /// Cut coefficients this much smaller than the largest are folded into the constant.
 const TINY_COEFF: f64 = 1e-9;
+/// And what such a one may cost the cut (relative) for being small on its own. The MILP
+/// engine takes back its bound where a row has entries of 1e-14 beside others of 1e6
+/// (`ibs2`).
+const TINY_LOSS: f64 = 1e-9;
 /// This close to an integer a point counts as one.
 const AT_INTEGER: f64 = 1e-6;
 /// A tangent steeper than this is left to a better placed point.
@@ -1060,7 +1064,9 @@ impl ConvexModel {
         if let Some((z, zero)) = self.atoms[k].switch {
             for cut in &mut out {
                 let slope = add_down(cut.constant, -zero);
-                if slope < 0.0 && cut.slopes.iter().all(|s| s.0 != z) {
+                let steepest = cut.slopes.iter().fold(1.0, |m: f64, s| m.max(s.1.abs()));
+                // One that `rounded` would fold away gains nothing.
+                if slope < -TINY_COEFF * steepest && cut.slopes.iter().all(|s| s.0 != z) {
                     cut.slopes.push((z, slope));
                     cut.slopes.sort_unstable_by_key(|s| s.0);
                     cut.constant = zero;
@@ -1233,6 +1239,31 @@ impl ConvexModel {
         self.rounded(constant, slopes.into_iter().collect(), |_| 0.0)
     }
 
+    /// The variables of row `i`, if it is an inequality that is not linear; `None` too where one of
+    /// its atoms reads columns of others.
+    pub(super) fn curved_row(&self, i: usize) -> Option<BTreeSet<usize>> {
+        let row = &self.rows[i];
+        if row.eq || row.terms.iter().all(|t| t.0 < self.n_vars) {
+            return None;
+        }
+        let mut out = BTreeSet::new();
+        for &(j, _) in &row.terms {
+            let Some(k) = j.checked_sub(self.n_vars) else {
+                out.insert(j);
+                continue;
+            };
+            let atom = &self.atoms[k];
+            if !atom.parts.is_empty() {
+                return None;
+            }
+            out.extend(atom.order.iter().filter_map(|&id| match self.nodes[id] {
+                Node::Var(j) => Some(j),
+                _ => None,
+            }));
+        }
+        Some(out)
+    }
+
     /// Row `i` with its atoms at their tangents at `x`: how far `x` misses it, relative to the
     /// row's size, and `terms <= rhs`. `None` for a linear row and where an atom has no
     /// tangent.
@@ -1286,6 +1317,9 @@ impl ConvexModel {
                 (false, false) => return None,
             };
             let tiny = c.abs() <= TINY_COEFF * steepest && rest(0.0).is_finite();
+            // Beside the 1 of the atom's own column, where the box makes it as little.
+            let least = TINY_LOSS * constant.0.abs().max(1.0);
+            let tiny = tiny || (c.abs() <= TINY_COEFF && c.abs() * (bounds.1 - bounds.0) <= least);
             let c = if tiny { 0.0 } else { c };
             constant = iv_add(constant, (rest(c), 0.0));
             if c != 0.0 {

@@ -32,6 +32,7 @@ mod files;
 mod first_order;
 mod formula;
 mod geometric;
+mod interchange;
 mod kept;
 mod knapsack;
 mod lifted;
@@ -99,9 +100,7 @@ pub use tasks::{InfeasibleSubsystem, Moved, Multipliers, Sensitivity};
 use crate::eliminate::Shrunk;
 use crate::logic::{Lowered, Writer};
 use crate::rewrite::Rewritten;
-use discopt_core::bnb::convex_solve::{
-    is_convex_with, is_empty, prove_convex_with, solve_convex, ProvenConvex,
-};
+use discopt_core::bnb::convex_solve::{is_convex_with, is_empty, prove_convex_with, ProvenConvex};
 use discopt_core::bnb::in_tree_presolve::one_per_scalar;
 use discopt_core::bnb::outer_approx::{OaHook, OaRound};
 use discopt_core::bnb::pattern_bounds;
@@ -246,11 +245,11 @@ fn if_convex(
             Some((how, hook)) => {
                 proven.outer_approximation(how, opts, Some(&mut local), deadline, hook)
             }
-            None => proven.solve(opts, Some(&mut local), deadline),
+            None => in_order(proven, model, opts, prove_by, deadline, &mut local),
         }
     };
     if let Some(proven) = prove_convex_with(model, more, prove_by)? {
-        if !outer && products::linearized(model, prove_by).is_some() {
+        if !outer && as_milp(model, prove_by).is_some() {
             return Ok(None);
         }
         return solve(proven, model, how).map(Some);
@@ -289,6 +288,70 @@ fn if_convex(
         how => solve(proven, other.model(), how)?,
     };
     Ok(Some(other.judge(found, opts, deadline)))
+}
+
+/// The convex method, or `None` where `model` is not proven convex.
+fn by_convex(
+    model: &ModelRepr,
+    opts: &SolveOptions,
+    local: &mut PounceLocal,
+) -> Result<Option<Solution>, BuildRefusal> {
+    let deadline = opts.time_limit.map(|t| Instant::now() + t);
+    match prove_convex_with(model, opts.extra, deadline)? {
+        Some(proven) => in_order(proven, model, opts, deadline, deadline, local).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// The convex method, on the box with the [`interchange`]able blocks of `model` in one order
+/// where it has some. The optimal value of that box is the model's.
+fn in_order(
+    proven: ProvenConvex<'_>,
+    model: &ModelRepr,
+    opts: &SolveOptions,
+    look_until: Option<Instant>,
+    deadline: Option<Instant>,
+    local: &mut PounceLocal,
+) -> Result<Solution, BuildRefusal> {
+    let Some(own) = interchange::numbered(model, look_until).map(Arc::new) else {
+        return proven.solve(opts, Some(local), deadline);
+    };
+    let Ok(Some(smaller)) = prove_convex_with(&own.model, opts.extra, look_until) else {
+        return proven.solve(opts, Some(local), deadline);
+    };
+    if let Some(log) = &opts.log {
+        log.line(&format!(
+            "interchangeable blocks: {:?}, {} variables fixed, {} bounds that do not matter moved",
+            own.clusters(),
+            own.fixed,
+            own.moved
+        ));
+    }
+    let to = Arc::clone(&own);
+    let inner = SolveOptions {
+        start: opts.start.clone().map(|x| own.image(x)),
+        finder: (opts.finder.clone()).map(|f| f.then(move |x| to.image(x.to_vec()))),
+        ..opts.clone()
+    };
+    // The local solver takes the box with each call.
+    let mut found = smaller.solve(&inner, Some(local), deadline)?;
+    // The caller's point may be outside the box, and is not to be lost.
+    let sign = match model.objective_sense {
+        ObjectiveSense::Minimize => 1.0,
+        ObjectiveSense::Maximize => -1.0,
+    };
+    let given = unstarted(model, opts);
+    if let Some(value) = given.objective {
+        if (found.objective).is_none_or(|own| sign * value < sign * own) {
+            (found.x, found.objective) = (given.x, Some(value));
+            found.solutions = found.solutions.max(1);
+        }
+        if found.status == SolveStatus::Infeasible {
+            // The point is one within the tolerances: nothing is claimed.
+            (found.status, found.bound) = (SolveStatus::Unresolved, None);
+        }
+    }
+    Ok(found)
 }
 
 /// The search on the box that [`pattern_bounds`] leaves. An optimal point of the smaller box
@@ -395,6 +458,11 @@ fn search(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRefus
     Ok(second.map_or(first.clone(), |s| combine(first, s, model.objective_sense)))
 }
 
+/// `model` as a MILP, where that is better than the convex method.
+fn as_milp(model: &ModelRepr, deadline: Option<Instant>) -> Option<Lowered> {
+    products::linearized(model, deadline).or_else(|| products::tabulated(model, deadline))
+}
+
 /// The nonlinear models with a method of their own: polynomials over 0/1 variables, and
 /// products with such variables.
 fn special(model: &ModelRepr, opts: &SolveOptions, started: Instant) -> Option<Solution> {
@@ -406,9 +474,12 @@ fn special(model: &ModelRepr, opts: &SolveOptions, started: Instant) -> Option<S
     }
     let deadline = opts.time_limit.map(|t| started + t);
     let Some((lowered, products)) = products::linearized_products(model, deadline) else {
-        // The convex method needs no help.
-        let lowered = (!is_convex_with(model, opts.extra, deadline))
-            .then(|| products::expanded(model, deadline))??;
+        if is_convex_with(model, opts.extra, deadline) {
+            // The convex method needs no other help.
+            let lowered = products::tabulated(model, deadline)?;
+            return by_milp(model, &lowered, opts, started);
+        }
+        let lowered = products::expanded(model, deadline)?;
         return raced(model, &lowered, opts, started);
     };
     // The products of a convex row have a column each in the MILP, where nothing says that
@@ -422,6 +493,17 @@ fn special(model: &ModelRepr, opts: &SolveOptions, started: Instant) -> Option<S
         ),
         false => lowered,
     };
+    by_milp(model, &lowered, opts, started)
+}
+
+/// `model` by the MILP `lowered`.
+fn by_milp(
+    model: &ModelRepr,
+    lowered: &Lowered,
+    opts: &SolveOptions,
+    started: Instant,
+) -> Option<Solution> {
+    let deadline = opts.time_limit.map(|t| started + t);
     let mut inner = remaining(opts, started);
     inner.start = inner.start.map(|s| lowered.extend(s));
     let found = linear::solve_linear(lowered.model(), &inner)?.ok()?;
@@ -646,7 +728,7 @@ fn search_as_is(
         .map_err(refusal(RefusalKind::Function))?
         .with_options(&opts.local_options)
         .map_err(refusal(RefusalKind::Option))?;
-    let Some(convex) = solve_convex(model, &remaining(opts, started), Some(&mut local))? else {
+    let Some(convex) = by_convex(model, &remaining(opts, started), &mut local)? else {
         let rest = remaining(opts, started);
         if !rewrite {
             return spatial(model, &rest, &mut local);
@@ -761,7 +843,7 @@ fn as_convex(
     let mut local = (PounceLocal::new(form).ok()?)
         .with_options(&opts.local_options)
         .ok()?;
-    solve_convex(form, &rest, Some(&mut local)).ok()?
+    by_convex(form, &rest, &mut local).ok()?
 }
 
 /// What an open search and the one that followed it, started from its point, say

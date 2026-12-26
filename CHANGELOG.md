@@ -68,6 +68,10 @@ The release procedure that produces these entries is documented in
     sums and norms, `Model::add_vars`, `Model::add_constraints` and `Outcome::values`.
   - *Convex models with integers.* A tree that branching holds up hands its MILP to plain solves of the engine, which presolve it and
     branch several times faster, and a term whose variables a binary holds at 0 is cut by the tangents of its perspective (#2914).
+    Blocks of variables that may be exchanged are put in one order first, modes of which at most one runs get a cut on what they
+    ask of a column they share, and a convex model whose functions all have few values is solved as an exact MILP (#2914).
+  - *A second look for a first point.* A search without a point at half of its time asks two pumps, a dive and a search over
+    assignments again with more time. One of the pumps is new: its projection is a MILP over the relaxation (#2914).
   - *A command line.* `cargo run --release -p discopt-solver --bin nl_spatial -- model.nl`.
   - *A `wasm32-wasip1` build.* The whole crate compiles for the target and its tests run there in CI,
     under Node. It takes about twice the native time. A model nested more than 500 levels

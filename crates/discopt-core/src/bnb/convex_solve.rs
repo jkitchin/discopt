@@ -17,6 +17,7 @@ use crate::bnb::milp_driver::{
     solve_milp_node_hooked, MilpDebugControl, MilpDebugHook, MilpDebugState, MilpLazyHook,
     MilpLazyVerdict, MilpNodeHook, MilpNodeVerdict, MilpOptions, MilpStatus,
 };
+use crate::bnb::mode_cuts::Modes;
 use crate::bnb::point_check::PointCheck;
 use crate::bnb::spatial_build::{BuildRefusal, RefusalKind};
 use crate::bnb::spatial_solve::{
@@ -272,6 +273,7 @@ impl<'a> ProvenConvex<'a> {
             started: Instant::now(),
             root_rounds: AtomicUsize::new(0),
             hulls: Hulls::find(&convex.rows, &convex.lo, &convex.hi, &convex.integer),
+            modes: Modes::find(&convex),
             state: Mutex::new(State {
                 points,
                 search,
@@ -282,6 +284,8 @@ impl<'a> ProvenConvex<'a> {
                 interior: centre.unwrap_or_else(|| box_centre(&lo, &hi)),
                 cuts: Vec::new(),
                 hull_rows: Vec::new(),
+                mode_rows: Vec::new(),
+                starters: None,
                 hull_last: None,
                 hull_idle: 0,
                 hull_raised: false,
@@ -315,6 +319,10 @@ pub(super) struct State<'a> {
     pub(super) cuts: Vec<(usize, Tangent)>,
     /// Rows of the hulls of the "pick one" blocks.
     pub(super) hull_rows: Vec<HullRow>,
+    /// Rows of the [`Modes`] while the relaxation is cut; they join the others after it.
+    mode_rows: Vec<HullRow>,
+    /// How many of them there were from the start.
+    starters: Option<usize>,
     /// The relaxation's value before the last round of them, and how many rounds in a row
     /// did not raise it; whether any did.
     hull_last: Option<f64>,
@@ -351,6 +359,7 @@ pub(super) struct Master<'c, 'a> {
     /// Rounds left in the LP relaxation; 0 in the tree.
     root_rounds: AtomicUsize,
     hulls: Hulls,
+    modes: Modes,
     state: Mutex<State<'a>>,
 }
 
@@ -766,11 +775,18 @@ impl<'a> Master<'_, 'a> {
         if !st.hull_raised {
             st.hull_rows.clear();
         }
-        st.hull_rows.retain(|row| {
+        let binds = |row: &HullRow| {
             let size = (row.terms.iter()).fold(1.0f64, |m, &(j, a)| m.max((a * res.x[j]).abs()));
             let slack = row.rhs - row.terms.iter().map(|&(j, a)| a * res.x[j]).sum::<f64>();
             slack <= 1e-6 * size
-        });
+        };
+        st.hull_rows.retain(binds);
+        // The first ones hold everywhere in the tree, not only at this point.
+        let modes = std::mem::take(&mut st.mode_rows);
+        let first = st.starters.unwrap_or(0);
+        let kept = modes.into_iter().enumerate();
+        let kept = kept.filter(|(i, row)| *i < first || binds(row));
+        st.hull_rows.extend(kept.map(|(_, row)| row));
         st.known.clear();
         for (k, cut) in &cuts {
             st.keep(*k, cut);
@@ -906,6 +922,16 @@ impl<'a> Master<'_, 'a> {
     }
 }
 
+/// `row` over `n` columns, for the MILP engine.
+fn as_cut(row: &HullRow, n: usize) -> GomoryCut {
+    let mut coeffs = vec![0.0; n];
+    row.terms.iter().for_each(|&(j, a)| coeffs[j] = -a);
+    GomoryCut {
+        coeffs,
+        rhs: -row.rhs,
+    }
+}
+
 impl MilpDebugHook for Master<'_, '_> {
     fn checkpoint(&self, s: &MilpDebugState<'_>) -> MilpDebugControl {
         let own = |v: f64| self.convex.sign * v;
@@ -949,15 +975,21 @@ impl MilpLazyHook for Master<'_, '_> {
             if cuts.len() * 4 <= c.n_atoms() && st.hull_idle < HULL_IDLE {
                 let before = st.hull_rows.len();
                 for row in self.hulls.separate(x, self.deadline) {
-                    let mut coeffs = vec![0.0; c.lo.len()];
-                    row.terms.iter().for_each(|&(j, a)| coeffs[j] = -a);
-                    let rhs = -row.rhs;
-                    rows.push(GomoryCut { coeffs, rhs });
+                    rows.push(as_cut(&row, c.lo.len()));
                     st.hull_rows.push(row);
                 }
                 if st.hull_rows.len() > before {
                     st.hull_last = Some(value);
                 }
+            }
+            if cuts.len() * 4 <= c.n_atoms() {
+                let more = match st.starters {
+                    None => self.modes.starters(c, x, &mut st.work),
+                    Some(_) => self.modes.separate(c, x, &mut st.work),
+                };
+                st.starters.get_or_insert(more.len());
+                rows.extend(more.iter().map(|row| as_cut(row, c.lo.len())));
+                st.mode_rows.extend(more);
             }
             if rows.is_empty() {
                 return MilpLazyVerdict::Accept;
@@ -1014,13 +1046,16 @@ impl MilpNodeHook for Master<'_, '_> {
     fn separate_node(&self, x: &[f64]) -> MilpNodeVerdict {
         let st = &mut *self.lock();
         let (cuts, _) = self.separate_at(st, x, at_node);
-        if cuts.is_empty() {
-            return MilpNodeVerdict::None;
-        }
         let from = st.cuts.len();
-        let rows = self.keep_rows(st, &cuts);
+        let mut rows = self.keep_rows(st, &cuts);
         st.at_nodes.extend(from..st.cuts.len());
-        MilpNodeVerdict::Cuts(rows)
+        let modes = self.modes.separate(self.convex, x, &mut st.work);
+        let n = self.convex.lo.len();
+        rows.extend(modes.iter().map(|row| as_cut(row, n)));
+        match rows.is_empty() {
+            true => MilpNodeVerdict::None,
+            false => MilpNodeVerdict::Cuts(rows),
+        }
     }
 
     fn visit(&self, x: &[f64]) {
