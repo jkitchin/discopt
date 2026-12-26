@@ -1049,6 +1049,8 @@ pub fn univariate_form_rows(
     let flo = atom.f(t_lo);
     let fhi = atom.f(t_hi);
     if let Univariate::Custom(op) = atom {
+        // The lines are the caller's word, and valid only if they are: `crate::operator`
+        // says so to the caller, and compares each with the values it knows.
         // `-w + slope*t <= -constant` from below, `w - slope*t <= constant` from above.
         let op = op.get();
         for at in [t_lo, 0.5 * (t_lo + t_hi), t_hi] {

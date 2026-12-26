@@ -188,6 +188,7 @@ def _route_box(monkeypatch, flag: str):
     return r, seen[0]
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_route_receives_the_tightened_box(monkeypatch):
     r, box = _route_box(monkeypatch, "1")
     assert all(float(lb) == 0.0 and float(ub) == 0.0 for lb, ub in box), box
@@ -195,6 +196,7 @@ def test_route_receives_the_tightened_box(monkeypatch):
     assert (r.algorithm_route or "").startswith("mip-nlp/")
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_route_box_flag_off_is_the_declared_box(monkeypatch):
     _, box = _route_box(monkeypatch, "0")
     assert all(float(lb) == -1.0 and float(ub) == 1.0 for lb, ub in box), box

@@ -32270,3 +32270,61 @@ finds one in 3 and the new in 2.
 stops when the crate returns with something (`test_what_the_crate_found_is_not_lost`).
 
 **Limits.** One run per model at one limit. None of the 224 is large enough for the set-up to reach its limit; that part rests on the three models of 266.1 and a generated one.
+
+## 267. #2914: the convex class of `Model.solve()` on the crate, over every convex MINLPLib model (2026-12-26)
+
+Section 265 left `DISCOPT_CONVEX_CRATE` an opt-in after 13 of 23 models against 16. This is the panel over the whole class: the 371 MINLPLib models that are convex and are not solved by another class, both arms on the same model one after the other, 30 s, one core
+each, three at a time (`scip_parity_panel.py run --arms now,crate --time-limit 30 --workers 3 --pin --env crate:DISCOPT_CONVEX_CRATE=1`).
+
+| build | proved: before, crate | lost | gained | wall, crate over before, where both prove |
+|---|---|---|---|---|
+| `4b2b05f21` | 274, 265 | 15 | 6 | 0.72 |
+| `b655f468e` | 285, 283 | 10 | 8 | 0.73 |
+| `3eafc37d5` | 281, 282 | 6 | 7 | 0.72 (275 models) |
+
+In the last one 716 values and bounds were compared with a reference and none is wrong. `verify_point` refuses one point, of the earlier route (`squfl020-150`, a row missed by 1.3e-5). Where neither proves, the points of the crate are about as often worse as
+better; `tls7`, `o9_ar4_1`, `pedigree_ex1058` and `unitcommit_50_20_2_mod_8` have one only with the earlier route, `portfol_classical200_2` only with the crate.
+
+**What closed the gap between the runs**
+
+- *Terms cut inside the MILP's tree*, as in section 233 on. A term that is one power, exponential or logarithm of a linear form gets its tangents there.
+- *Whole bases.* `batchs121208m`, `batchs201210m` and `batchs151208m` were 2 to 4 times slower through `Model.solve()` than from the command line. The warm start of the node LPs was refused 472 times for 148 accepted: the basis had fewer columns than rows.
+  Artificial variables at -3.4e-9 were neither expelled (limit 1e-9) nor counted, and an LP whose point the audit of the bounds refused was not cleaned at all. With the limit at 1e-7 and the pass run in both cases: 13.1 to 6.7 s, open to 13.3 s, open to 8.4 s.
+- *Support rows*, after #2013: tangents of a convex row that a binary relaxes at the two ends of its set along each variable. `p_ball_20b_5p_2d_m` goes from open to 4 s. The middle of the set is known up to rounding, which left coefficients of 1e-9 on the other
+  variables, so that the presolve took a bound for a row. They are now dropped, with the side moved by all they can be worth: `p_ball_10b_7p_3d_m` goes from open to 24 to 28 s.
+
+The LP change also reaches MILPs and the default routes. The 38 MIPLIB and 76 nonconvex models of section 265, `b655f468e` against this build, 30 s: 67 and 67 proved, none lost, and 66 of the 67 with the same node count. On 194 harder convex models: 99 proved by
+`b655f468e`, 106 by this build.
+
+**Are the losses spread?** The models that changed sides in the last two panels, again on this build. Repeats of the same file mostly repeat the result, so the second run permutes the variables and rows (`--reps 5 --permute`; one binary file left out).
+
+| model | same file, 3 runs: before, crate | file as it is and 4 permutations: before, crate |
+|---|---|---|
+| `p_ball_30b_5p_2d_m` | 3, 0 | 4, 0 |
+| `rsyn0820m04m` | 3, 0 | 5, 1 |
+| `rsyn0840m03m` | 3, 1 | 5, 3 |
+| `sssd22-08` | 3, 0 | 3, 3 |
+| `sssd25-08` | 3, 0 | 2, 1 |
+| `sssd20-08` | 3, 3 | 4, 5 |
+| `netmod_dol1` | 2, 0 | 0, 0 |
+| `p_ball_10b_7p_3d_m` | 3, 3 | 4, 4 |
+| `fo7_2`, `fo7_ar2_1`, `fo7_ar3_1`, `fo7_ar25_1` | 0, 6 | 3, 8 |
+| `unitcommit1`, `cvxnonsep_normcon40`, `cvxnonsep_nsig40` | 1, 9 | 0, 15 |
+| `portfol_classical050_1` (binary file) | 0, 3 | |
+| the other eight | 18, 18 | 29, 29 |
+
+Over the permuted files the crate proves 57 and the earlier route 45 of 92 solves. That set was picked for having changed sides, so it says who wins there and nothing about the class.
+
+**Decision: `convex` is ON, with three losses the owner accepted** (2026-12-26). Bar 1 of section 5 allows no certified model to become uncertified, and `p_ball_30b_5p_2d_m`, `rsyn0820m04m` and `rsyn0840m03m` do: in 5, 4 and 2 of 5 orders, and in 8 of
+9 repeats. So the panel alone did not graduate the flag; the owner did, knowing the three, for the seven gained and 0.72 of the wall. Bar 2 holds. `DISCOPT_CONVEX_CRATE=0` keeps the earlier route.
+
+**What the test suite led to.** 91 tests failed with the flag on. All look at the route by name, or for a hook or a part of it that no longer runs, and now ask for that route; two of them (`test_1775_g2_7_cuttingplane`) compare the value to 1e-5, and the crate's is 1.7e-5 off,
+within the gap of 1e-4. What they guard was checked on the crate: 27 models of #1543 with their box moved by 1e3 to 1e6 are certified at the right value by both arms, and the objective of #1551 that floats cannot resolve is not certified. Both have a test there.
+
+**Tried and left out.** *Giving the tree up from 300 nodes on instead of 1,000, with no regard to the gap*: 107 against 106 proved of the 194, but 7 % slower on the 105 both prove. *A support row also where the row does not cut the box*: the presolve drops
+them all.
+
+**First points.** `waterno2_12` has one at 30 s. `crudeoil_li11` has none, with 90 s either; on this build and one core the earlier route finds none in 30 s.
+
+**Threads.** `Model.solve()` gave the crate no number of threads, so since section 265 a MILP was searched by one. It has those of `DISCOPT_MILP_THREADS` again. Nine MIPLIB models, one and four threads, three runs each, interleaved, idle machine with 4
+cores: 0.94 of the time (geometric mean). It helps the longer ones (`23588` 9.2 to 6.5 s, `neos-3610051-istra` 5.3 to 4.3 s); the others are within the spread of 0.2 to 1.9 s.

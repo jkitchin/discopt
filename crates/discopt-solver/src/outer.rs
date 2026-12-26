@@ -40,7 +40,8 @@ pub struct OaAnswer {
     pub points: Vec<Vec<(Var, f64)>>,
     /// Linear constraints that every point of the model keeps.
     pub rows: Rows,
-    /// A bound of the model.
+    /// No point of the model is better than this, in the sense of its objective. It has to be
+    /// proved: the value of a point or of a MILP that was not solved to its end is not one.
     pub bound: Option<f64>,
 }
 

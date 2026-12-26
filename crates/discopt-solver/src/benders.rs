@@ -80,6 +80,7 @@ impl<'a> Run<'a> {
             abs_gap: FINER * self.opts.abs_gap,
             start: None,
             log: None,
+            first_point: None, // a part's is none of the model
             ..self.opts.clone()
         };
         let s = crate::solve(part, &opts)?;

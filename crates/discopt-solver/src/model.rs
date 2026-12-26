@@ -310,6 +310,11 @@ impl From<&Expr> for Expr {
 }
 
 impl Expr {
+    /// Whether it is written as the number 0.
+    pub(crate) fn is_zero(&self) -> bool {
+        matches!(self.tokens[..], [Token::Const(0.0)])
+    }
+
     fn then(mut self, t: Token) -> Expr {
         self.tokens.push(t);
         self
@@ -1296,6 +1301,19 @@ impl Model {
         Ok(self.push(ConstrData::Row(body, lower, upper)))
     }
 
+    /// [`add_constraint`](Self::add_constraint) for each, or for none.
+    pub(crate) fn add_rows(
+        &mut self,
+        rows: impl Iterator<Item = (f64, Expr, f64)>,
+    ) -> Result<Vec<Constr>, ModelError> {
+        let mut read = Vec::new();
+        for (lower, body, upper) in rows {
+            check_ends(lower, upper)?;
+            read.push(ConstrData::Row(self.body(&body)?, lower, upper));
+        }
+        Ok(read.into_iter().map(|row| self.push(row)).collect())
+    }
+
     /// Add "`switch` at 1 (`when` true) or at 0 (`when` false) implies
     /// `lower <= body <= upper`", for a binary `switch`.
     ///
@@ -1590,7 +1608,7 @@ impl Model {
     /// | `rel_gap` | 1e-4 | relative gap at which a solve is optimal |
     /// | `abs_gap` | 1e-6 | absolute gap that is enough by itself |
     /// | `max_nodes` | infinite | nodes for one solve |
-    /// | `threads` | 0 | threads of the tree search of a linear model; 0 is one per CPU, at most four |
+    /// | `threads` | 0 | threads of the tree search of a linear model, and of the MILPs a convex one is solved by; 0 is one per CPU, at most four |
     /// | `random_seed` | 0 | any other whole number shuffles the order of variables and constraints |
     /// | `keep_search` | 1 | 0 starts every solve from nothing, see [`Model`] |
     /// | `disjunctions` | `big_m` | how disjunctions are written as rows, see below |
@@ -1623,8 +1641,7 @@ impl Model {
     /// every kind of linear row, `cycles` with the rows for cycles of products only. The
     /// search keeps the rows that the last two found to matter.
     ///
-    /// The search for a nonlinear model runs on one thread whatever `threads` says. Set it
-    /// to 1 when running many solves at once.
+    /// Every other search runs on one thread whatever `threads` says. Set it to 1 when running many solves at once.
     ///
     /// Random choices start from a fixed seed, so for a linear or convex model the same
     /// calls on a new model lead to the same solve, up to a time limit and with `threads`

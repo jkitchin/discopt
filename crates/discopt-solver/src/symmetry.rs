@@ -65,7 +65,7 @@ fn odd(m: &Monomial) -> Equation {
 }
 
 /// `root` as a polynomial, and the variables of the terms that are none.
-fn split(model: &ModelRepr, root: ExprId) -> Option<(Poly, BTreeSet<usize>)> {
+pub(crate) fn split(model: &ModelRepr, root: ExprId) -> Option<(Poly, BTreeSet<usize>)> {
     let plain = |j: usize| Poly::line(j, Q::one(), Q::zero());
     if let Some(p) = Poly::of(model, root, &plain) {
         return Some((p, BTreeSet::new()));

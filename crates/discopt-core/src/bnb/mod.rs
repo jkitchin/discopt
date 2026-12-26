@@ -1,6 +1,7 @@
 //! Branch-and-Bound engine — node pool, branching, pruning.
 
 pub mod branching;
+pub(crate) mod convex_finish;
 pub mod convex_kernel;
 pub(crate) mod convex_model;
 pub mod convex_quad_cuts;
@@ -22,8 +23,10 @@ pub mod milp_handle;
 pub mod milp_presolve;
 pub mod milp_symmetry;
 pub mod minor_cuts;
+mod mode_cuts;
 mod neighborhoods;
 pub mod node;
+mod nonconvex_pump;
 pub mod obbt_sweep;
 pub mod obj_floor;
 pub mod obj_integral;
@@ -41,6 +44,7 @@ pub mod spatial_kernel;
 pub mod spatial_propagate;
 pub mod spatial_solve;
 pub mod spatial_tree;
+mod support_cuts;
 pub mod tree_manager;
 pub mod uni_tangent_cuts;
 pub mod vertex_cuts;
