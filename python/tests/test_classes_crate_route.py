@@ -9,6 +9,8 @@ import functools
 import logging
 import os
 import re
+import subprocess
+import sys
 from pathlib import Path
 
 import discopt.modeling as dm
@@ -253,6 +255,23 @@ def test_the_root_bound_of_a_spatial_search_is_there(crate):
     r = _nonconvex().solve(time_limit=30)
     assert crate == [("spatial", "optimal")]
     assert r.root_bound <= r.bound + 1e-9 and r.root_gap >= 0.0
+
+
+@needs_crate
+def test_the_crate_route_imports_no_jax():
+    code = """
+import sys
+from discopt.modeling.core import from_nl
+r = from_nl(sys.argv[1]).solve(time_limit=30)
+print(r.algorithm_route, r.gap_certified, any(k.split(".")[0] == "jax" for k in sys.modules))
+"""
+    nl = Path(__file__).parent / "data/minlplib_nl/ex1221.nl"
+    env = {k: v for k, v in os.environ.items() if not k.endswith("_CRATE")}
+    out = subprocess.run(
+        [sys.executable, "-c", code, str(nl)], env=env, capture_output=True, text=True, check=True
+    )
+    route, certified, jax = out.stdout.split("\n")[-2].rsplit(" ", 2)
+    assert "rust-spatial" in route and (certified, jax) == ("True", "False")
 
 
 def test_an_infeasible_milp_names_its_proof(crate):

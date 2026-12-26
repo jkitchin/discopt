@@ -32003,6 +32003,10 @@ own test:
 - Four small models whose integer point misses its row by 5e-10 of the row's size (`test_exact_row_enclosure`) were not certified: the LP cannot certify so small a miss, and every child was as undecided. The tree now closes a region whose integers are fixed
   when a row misses it in outward rounding: 3 nodes instead of 22,696 and the time limit.
 
+**What the tests that now ask for the earlier route guard, on the crate's.** A bound past a verified point is refused with a warning and the other routes solve the model (`test_a_bound_past_a_point_of_the_model_is_not_published`), and so is a panic
+(`test_a_panic_goes_on_with_a_warning`). The Python reformulations and tightenings of `test_1497` do not run before the crate, so a defect in them cannot reach its answer. `DISCOPT_LP_ENGINE` and the other `DISCOPT_LP_*` and `DISCOPT_MILP_*` variables, set to anything,
+keep a MILP on the earlier routes. The crate route imports no JAX (`test_the_crate_route_imports_no_jax`).
+
 **Left open.** `time_to_first_feasible` is not filled by the crate.
 
 **The final code** (`3d84303dd`; the crate arm again over the same 100 MINLPLib models; the other arm is the run above, so the two were not interleaved): 50 proved before, 51 with the crate, 91 and 92 with a point, 187 bounds and values checked and none

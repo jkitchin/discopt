@@ -46227,6 +46227,11 @@ def _solver_tuning_is_set() -> bool:
 #: Time for a proof of convexity: a share of the limit, and at most this many seconds.
 _CRATE_PROOF_SHARE = 0.05
 _CRATE_PROOF_MAX_S = 2.0
+#: The same for the look at a model before the ``spatial`` class is asked. A convex model that
+#: it does not recognise loses its route (squfl030-100persp needs 2.5 s and lost its proof at
+#: 30 s with the shares above).
+_CONVEX_LOOK_SHARE = 0.15
+_CONVEX_LOOK_MAX_S = 5.0
 #: A coordinate past this stands on a side the user did not write (the EFFECTIVE_INF of
 #: ``Model._withhold_default_box_certificate``).
 _CRATE_OPEN_SIDE = 1e19
@@ -46365,7 +46370,7 @@ def _solve_by_crate(
 
     for which in _crate_class_of(model, takes, left()):
         if which == "spatial":
-            prove = min(_CRATE_PROOF_SHARE * left(), _CRATE_PROOF_MAX_S)
+            prove = min(_CONVEX_LOOK_SHARE * left(), _CONVEX_LOOK_MAX_S)
             if _proved_convex_here(model, prove, float(gap_tolerance), abs_gap_tol):
                 return None  # a convex model has routes of its own, with multipliers
             certified = _lagrangian_first(
