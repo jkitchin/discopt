@@ -357,17 +357,34 @@ def test_a_geometric_program_keeps_its_route(crate):
     assert crate == [] and r.gap_certified and not of_the_crate(r)
 
 
-@needs_crate
-def test_the_lagrangian_certificate_stays_in_front(crate, monkeypatch):
-    from discopt import _lagrangian_certificate as lag
+def test_the_shor_relaxation_stays_in_front(crate):
+    """Its certificate needs no search, so a model it settles never reaches the crate."""
+    m = Model("tight")
+    x = m.continuous("x", shape=(2,), lb=-2, ub=2)
+    m.minimize(-(x[0] ** 2) - x[1] ** 2 + 0.5 * x[0])
+    m.subject_to(x[0] ** 2 + x[1] ** 2 <= 1)
+    r = m.solve(time_limit=30)
+    assert crate == [] and r.gap_certified and abs(r.objective + 1.5) < 1e-5
+    assert "lagrangian" in r.algorithm_route
 
-    asked = []
-    monkeypatch.setattr(lag, "solve_by_lagrangian", lambda *a, **k: asked.append(k))
-    _continuous().solve(time_limit=30)
-    assert asked == []  # its own flag is off
-    monkeypatch.setenv("DISCOPT_LAGRANGIAN_CONVEX", "1")
-    _continuous().solve(time_limit=30)
-    assert len(asked) == 1 and [c for c, _ in crate] == ["spatial", "spatial"]
+
+@needs_crate
+def test_the_set_up_clock_does_not_reach_into_the_crate(monkeypatch):
+    """#2921: the crate can hold a point when it calls back into Python, so a walk there
+    must not end the solve."""
+    from discopt import _setup_clock
+
+    seen = []
+    real = _rust.solve_model_py
+
+    def spy(*args, **kwargs):
+        clock = _setup_clock._CLOCK.get()
+        seen.append(clock is None or clock.deadline is None)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(_rust, "solve_model_py", spy)
+    r = _nonconvex().solve(time_limit=30)
+    assert seen == [True] and r.gap_certified
 
 
 def test_a_model_with_logic_keeps_the_other_routes(crate):

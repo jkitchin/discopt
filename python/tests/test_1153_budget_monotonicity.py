@@ -497,6 +497,14 @@ KNOWN: tuple[tuple[str, str, int, str], ...] = (
         "split",
     ),
     (
+        "modeling/core.py",
+        "_repair_reserve = min(",
+        1,
+        # #2921: the time kept back for the repair of the point, min(20 us a nonzero of
+        # the Jacobian, 5% of the limit) -- it stops growing at the size of the model.
+        "split",
+    ),
+    (
         "solver.py",
         "deadline = min(deadline, now + _KERNEL_SEED_BUDGET_FRAC * (float(outer_deadline) - now))",
         1,

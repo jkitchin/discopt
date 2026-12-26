@@ -31904,9 +31904,9 @@ gains keeps it off.
   None of them is close to solved.
 
 **Verdict.** The Shor step has its own flag now, `DISCOPT_SHOR_CERTIFICATE`, default ON. The local step stays behind `DISCOPT_LAGRANGIAN_CONVEX`, default OFF. It passes the rule narrowly (more gains than
-confirmed losses), but the rule did not foresee a cost this one-sided, so that is a judgement made after the data. A cheaper way to give up on large models would change it.
+confirmed losses), but the rule did not foresee a cost this one-sided, so that is a judgement made after the data. A cheaper way to give up on large models would change it. (Retired in section 266.)
 
-**Known cost of the default.** `emfl050_3_3` certifies in 11.5 s instead of 8.4 s: its relaxation takes 4.4 s and does not close the gap.
+**Known cost of the default.** `emfl050_3_3` certifies in 11.5 s instead of 8.4 s: its relaxation takes 4.4 s and does not close the gap. (Section 266: now 0.2 s of difference.)
 
 **Outside the panel.** The step does nothing on the 990 mixed-integer MINLPLib models under 1.5 MB (0.33 s at most, and that is the first import). Linear and convex quadratic models paid for a compiled evaluator they did
 not need: 0.41 s on a random LP with 3,000 columns and rows. `lagrangian.nonconvex_quadratic` now turns them away first, in 0.03 s. Of 508 of the 571 models (the others are over a size limit), the 120 whose structure the step accepts still reach it.
@@ -31920,7 +31920,7 @@ not need: 0.41 s on a random LP with 3,000 columns and rows. `lagrangian.nonconv
 Tests of the search on small models the step settles now opt out of it (fixture `no_shor_step`), those that still passed included: they had stopped testing the search.
 
 **Two things seen in both arms, not looked into.** Some open models return a point that violates a row by about 1e-4 (`popdynm50`, `waterund36`), and `acopf_caseactivsg70k_qcqp` overran the 30 s limit: a separate run spent 218 s in the solve,
-before any engine started. The step skips models of that size. Both are in issue 2921.
+before any engine started. The step skips models of that size. Both are in issue 2921, and settled in section 266.
 
 ## 243. #2895, W6: convex terms linearized inside the MILP tree (2026-12-26)
 
@@ -32153,3 +32153,106 @@ the LP's infinity, 1e20, so no node's point ever matched it and none was offered
 
 **Decision.** Linear and spatial are ON (section 5: clean, and not harmful). They are also what later work stands on: a class's Python goes only after its switch has held for a release. `convex` stays an opt-in. Not measured: more than one run per
 model, limits other than 30 s, the rest of MINLPLib.
+
+## 266. What section 242 left open: the time limit, row violations, `emfl050_3_3`, the local step (#2921, 2026-12-26)
+
+Measured on Linux, 4 cores. "Before" is `86e3903`, where the Rust crate takes nonconvex models by default (section 265), unless a line says `404ed68`, the commit before that switch: the branch was
+built on the latter and rebased.
+
+### 266.1 The set-up knew no deadline
+
+**Where the time went.** `Model.solve` walks the whole model many times before its search: validation, function domains, like-term collection, classification, the presolve route, the evaluator build, the point
+searches. Each walk is linear in the model, together 60 to 70 us an expression node, and none read the clock.
+
+**What was built.** `_setup_clock.py`: `Model.solve` publishes its deadline, the walks poll it, and past it the solve ends with status `time_limit`, no point and no bound, which is all it could report
+anyway. Four rules keep it from changing other solves: under 10,000 nodes the clock is not read, once a point is known it is off, a walk polls only where stopping leaves nothing half written, and an engine the caller chose
+keeps its own time-limit contract. The heuristics-first phase also took its share of the limit without looking at what was left of it; it does now.
+
+**The crate's route.** It is the default for these models now, and it looks at a model for 15 s on `junkturn` before it asks the crate. The clock covers that look and stops the solve before a call with no time left, which took 3.4 s all the
+same. It is off inside the crate. When the crate comes back without a point or a bound, there is nothing to check, so the 13 s of checks that followed are skipped and its route and node count are reported.
+
+| `time_limit=30` | before | after |
+|---|---|---|
+| `acopf_caseactivsg70k_qcqp` | 167.8 s | 31.0 s |
+| `acopf_caseactivsg25k_qcqp` | 62.7 s | 30.4 s |
+| `junkturn` | 48.5 s | 31.7 s |
+
+One run each, two at a time (the first model alone). What nothing here can interrupt is a full garbage collection over the objects of such a model, 4.2 s on the first one when it falls after the limit.
+
+### 266.2 Which check accepted a row 1e-4 off
+
+`verify_point`, by its documented rule: a row may be off by 1e-6 of its largest term, and the terms of `popdynm*` reach 6,000. The violation did not come from the solver. Its point met the rows to 4e-12 and sat 1e-8
+outside a bound, as interior-point methods allow themselves; the report then moved it inside, and on a row with large coefficients that is 1e-4. The repair after the solve (#1537) saw this and chose the solver's own point, on
+purpose, because on `maxmineig2` repairing inside the box costs the certificate.
+
+**The tolerance stays, and is now in the user guide.** Tightening it would reject points that are right to rounding on rows with large terms (`nvs22`, 1.7e-5 on a row of 2,121). The repair now works inside the box first, and keeps that point if
+it cleans the rows without costing the objective more than 1e-6 of itself.
+
+Two things had kept it from running at all. It needs time after the search, so up to 5% of the limit is kept back for it (20 us a Jacobian nonzero; it takes 8 to 11). And it declined systems over 4 million cells
+(`popdynm100` has 32 times that): one sparse LU of the augmented system now gives the step, on 91 systems from the library in 6.8 s, against more than 53.8 s for LSQR.
+
+*LSQR still goes first, for 200 iterations.* The factorization alone took 3.9 s and 260 MB on an LP of 40 rows with 750 nonzeros each, and failed under the memory cap of `test_deep_worker_stack.py`. LSQR needs 14 iterations there. It settles 16 of
+69 library systems in that many, and costs 0.07 s at most where it does not.
+
+| largest row violation, routes before the crate (`404ed68`, 30 s) | before | after |
+|---|---|---|
+| `popdynm25`, `50`, `100` | 9.2e-5 | 1.7e-11, 4.7e-11, 1.5e-11 |
+| `waterund25`, `32`, `36` | 4.6e-5, 2.2e-4, 1.0e-4 | 8.6e-12, 5.8e-11, 1.5e-11 |
+
+The objective of `popdynm` moves by 1.5e-10 of itself. The crate moves its own points inside the box and mends the rows, so by default these models were already clean on `86e3903`, save one of two runs of `waterund32` (1.3e-5) that had
+no time left for the repair.
+
+### 266.3 The Shor step gives up earlier
+
+**The premise was partly wrong.** The conic solve is 0.2 s of the 3.2 s `emfl050_3_3` spent in the step. The rest was the bound at the relaxation's multipliers (0.7 s), a local solve, and a second bound at the local solve's own
+multipliers (1.9 s).
+
+**The sign.** The relaxation's value was there from the start: 0, which is what the objective's own box says. Three rules, each true of any model:
+
+- no quadratic row: the multipliers cannot mend the objective's curvature, so nothing is built;
+- a value no better than the objective's least value on the box, to 1e-4 of it: stop;
+- no other multipliers after the local solve. The relaxation's are the best there are.
+
+On the 548 continuous models up to 4 MB, the step alone: it settles the same 11 (9 optimal, 2 infeasible), none lost or gained. 41 models reach the conic solve instead of 115. Attempts that fail after it take 3.6 s in all instead of 10.3 s, 1.5 s at most instead of
+3.3 s. `emfl050_3_3` takes 8.57 s with the step and 8.36 s without it (3 runs each, interleaved, spread 0.03 s).
+
+*Not used:* the rank of the moment matrix. It separates tight from loose, but only the bound and the local solve tell whether the gap closes, and the three rules already leave little to save.
+
+### 266.4 The local step is retired
+
+**Everything it gained is now had without it.** Alone on 570 models at 30 s it takes 461 s, about 300 s of that in curvature proofs that end in a refusal, and certifies 27. The default solve certifies 26 of them: three
+`powerflow` models, `dispatch`, `hydro`, `prob06` and `st_e18` by the Shor step, four `torsion` models by the change below, and the rest by the crate in under 3 s each. The other is `tricp`. The crate leaves it open, and so did
+`86e3903` with the flag on (one run each); the route before the crate proves it in 19 s.
+
+**`torsion`.** Its objective is `p - q + r - s` with `p` and `q` defined by one equality each, `p = (sum of squares)`. The exact rewrite `z == g(x)` -> `z >= g(x)` (`objective_epigraph.py`) existed for an objective that is one
+such column. It now takes an objective affine in several, and a column with a bound if the equality implies that bound, which every bound presolve derives does. All four are then proved convex and certified: 4.7, 6.5,
+11.0 and 14.3 s, all open at 30 s before. One rule limits it: if another curved equality is left, nothing is relaxed. There the model stays nonconvex, and on `waterx` the search then found a worse point (949 against 924, 3 of 3 runs).
+
+*On the library:* over 1,538 MINLPLib models it fires on six, the four `torsion` models, `procsel` and `spectra2`, and makes each of them provably convex. The last two are certified either way, and take 0.4 and 2.4 s instead of 0.1
+and 1.0 s: a model proved convex goes to the routes for such models, not to the crate.
+It also closed two holes in the old rule, neither seen in a `.nl` file: an integer `z` (it stops at the next integer, not on the row), and a row added in bulk, which the check did not see.
+
+*On the way:* `torsion100` ended at 24.6 s of a 15 s limit, 14.7 s of it refitting duals, because a 1e-12 multiplier sat on a bound only presolve had set. Such residue is now dropped first, and the fit runs only if stationarity
+then fails.
+
+**Verdict.** `DISCOPT_LAGRANGIAN_CONVEX`, `solve_by_lagrangian` and the row-by-row test are deleted, on section 242's measurement of the cost and this one of the gain. What the Shor step uses stays.
+
+### 266.5 The whole solve, old against new
+
+The 74 models of the in-repo corpus and 150 drawn at random from the rest of MINLPLib (files under 400 kB), `86e3903` against the branch, 10 s, one core each, both arms of a model back to back, three models at a time, one run.
+
+| 224 models | before | after |
+|---|---|---|
+| certified | 137 | 139 |
+| with a point | 209 | 207 |
+| rows violated by more than 1e-6 | 0 | 0 |
+| sum of the walls | 1,062 s | 1,057 s |
+
+860 bounds and values compared with a reference, none wrong, and `verify_point` accepts every point. 148 models agree in status, value, certificate and node count. The other 76 are cut by the clock or have a part that is: the seven that both arms
+certify with different node counts differ as much between two runs of one arm. The two points missing (`pooling_foulds4stp`, `pooling_foulds5stp`) are chance too: in four more runs of each arm, neither finds one on the first, and on the second the old arm
+finds one in 3 and the new in 2.
+
+**What the panel led to, before this run.** After the rebase the clock went on while the crate's answer was being checked, and as the crate often ends at the limit, `popdynm25`, `waterund32` and `waterund36` lost their points. The clock now
+stops when the crate returns with something (`test_what_the_crate_found_is_not_lost`).
+
+**Limits.** One run per model at one limit. None of the 224 is large enough for the set-up to reach its limit; that part rests on the three models of 266.1 and a generated one.

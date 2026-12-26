@@ -36,8 +36,6 @@ from discopt._relax.dependent_vars import (
 from discopt._relax.objective_epigraph import (
     VarNameIndex,
     WorkCounter,
-    _collect_var_names,
-    _occurs,
 )
 
 
@@ -82,8 +80,9 @@ class TestVarNameIndex:
         e = terms[0]
         for t in terms[1:]:
             e = e + t
-        assert len(_collect_var_names(e)) == 3000
-        assert _occurs(e, "v2999") is True
+        idx = VarNameIndex(e)
+        assert len(idx.names(e)) == 3000
+        assert idx.occurs(e, "v2999") is True
 
 
 @pytest.mark.unit
