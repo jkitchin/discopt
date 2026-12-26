@@ -81,10 +81,23 @@ MODELS = [
 def test_certified_agreement_with_the_spatial_bb(mk, node_time_limit):
     # As close as the comparison: the default gap is wider.
     ref = _quiet(mk().solve, gdp_method="big-m", time_limit=60, gap_tolerance=1e-6)
-    r = _quiet(LBB(mk(), time_limit=60, node_time_limit=node_time_limit).run)
+    lbb = LBB(mk(), time_limit=60, node_time_limit=node_time_limit, gap_tolerance=1e-6)
+    r = _quiet(lbb.run)
     assert ref.status == "optimal" and r.status == "optimal" and r.gap_certified
     assert r.objective == pytest.approx(ref.objective, abs=1e-5)
     assert r.bound <= r.objective + 1e-9
+
+
+def test_a_region_closed_within_the_gap_keeps_its_own_bound():
+    """A leaf solved to the gap, or a node pruned by it, may hold a better point: the bound
+    of the run is theirs, not the incumbent. It read -0.44673 here, above the optimum."""
+    best = _quiet(LBB(_mixed(), time_limit=60, gap_tolerance=1e-8).run).objective
+    met = 0
+    for gap in (1e-4, 1e-3, 1e-2):
+        r = _quiet(LBB(_mixed(), time_limit=60, gap_tolerance=gap).run)
+        assert r.gap_certified and r.bound <= best + 1e-7, (gap, r.bound, best)
+        met += r.objective > best + 1e-6
+    assert met, "every run ended on the optimum, so no bound was tested"
 
 
 def test_the_route():

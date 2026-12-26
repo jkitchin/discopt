@@ -164,6 +164,8 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **The bound of `gdp_method="lbb"` could be above the optimum.** A leaf or node closed to within the gap counted as solved exactly,
+  so the bound became the incumbent. It is now the least bound of those regions (#2914).
 - **An LP solve no longer ends with a basis that is short of columns (#2914).** Artificial variables left at a rounding error
   stayed in the basis, so the next solve could not start from it and began from nothing. MILPs and convex models with integers
   solve such LPs at every node: `batchs151208m` goes from open at 30 s to 8 s. No result was wrong.
