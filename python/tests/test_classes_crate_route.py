@@ -586,6 +586,22 @@ def test_declared_logic_is_solved_on_its_rows(crate, monkeypatch, kind, arm):
     assert crate == ([("logic", "optimal")] if arm == "1" else [])
 
 
+@pytest.mark.parametrize("arm", ["1", "0"])
+@pytest.mark.parametrize("cost, cap, low", [("linear", 1.0, 0.0), ("quadratic", 4.0, 0.0)])
+def test_a_model_with_logic_has_the_multipliers_of_its_own_rows(monkeypatch, cost, cap, low, arm):
+    """``x + y <= 3`` binds with ``x >= 1`` chosen: the rate of the cost is that of ``y``."""
+    monkeypatch.setenv("DISCOPT_LOGIC_CRATE", arm)
+    m = Model("rates")
+    x, y = (m.continuous(name, lb=0, ub=4) for name in "xy")
+    m.either_or([[x >= 1], [x >= 2]])
+    m.subject_to(x + y <= 3, name="cap")
+    m.minimize(2 * x - y if cost == "linear" else 2 * x + (y - 4) ** 2)
+    r = m.solve(time_limit=30)
+    assert r.gap_certified and r.x["x"] == pytest.approx(1.0, abs=1e-5)
+    assert abs(float(r.constraint_duals["cap"])) == pytest.approx(cap, abs=1e-3)
+    assert float(r.bound_duals_lower["y"]) == pytest.approx(low, abs=1e-3)
+
+
 def test_no_flag_of_a_class_names_the_other_routes():
     """``DISCOPT_CONVEX_CRATE=0`` must not take the class ``logic`` with it."""
     prefixes = [p for kind in S._CRATE_CLASSES.values() for p in kind.yields_to]

@@ -99,6 +99,10 @@ The release procedure that produces these entries is documented in
 - **Continuous convex models go to the Rust crate by default (#2914).** It is one local solve whose multipliers prove the bound, with the same
   multipliers, KKT residuals, solve report and warm start as before. Of the 14 such MINLPLib models at 20 s it proves all, where the earlier route
   proves 12, in 0.67 of the time (`torsion75` 2.5 s, over 20 s before). `DISCOPT_CONTINUOUS_CRATE=0` brings the earlier routes back.
+- **Models with declared logic or complementarity go to the Rust solver by default (#2914).** Indicators,
+  either-or, SOS sets, formulas and complementarity pairs. On 63 models at 20 s it proves all, where the
+  earlier routes prove 61 in two to three times the time; on 20 larger ones at 10 s, 14 against 7.
+  `DISCOPT_LOGIC_CRATE=0` brings the earlier routes back.
 - **`time_to_first_feasible` is told for a solve by the Rust crate (#2914).** `result.solver_stats["heuristics"]` had `None` for it.
 - **`Model.solve()` solves MILPs and nonconvex models with the Rust crate by default (#2610).** On 138 models at 30 s
   (38 of MIPLIB, 100 of MINLPLib) it proves 88 where the earlier routes prove 86, in 0.96 of the time on the linear ones and 0.65 on the others, and

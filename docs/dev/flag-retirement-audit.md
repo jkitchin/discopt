@@ -180,6 +180,8 @@ in the audit.
 
 <!-- live-solver-math-gates: 91 -->
 
+_91 -> 91 (2026-12-26, #2914): `DISCOPT_LOGIC_CRATE` was added default ON with its panel, so it never counted (its row, at the end)._
+
 _91 -> 92 -> 91 (2026-12-26, #2914): `DISCOPT_CONTINUOUS_CRATE` added default OFF, then graduated (its row, at the end)._
 
 _92 -> 91 (2026-12-26, #2914): `DISCOPT_CONVEX_CRATE` graduated default ON on the owner's decision after its panel (its row, at the end)._
@@ -2160,3 +2162,4 @@ panel of the three classes is `performance-plan.md` section 263.** Tests `test_c
 **What of the crate a default solve reaches (review of #2907).** The newer sources of bounds are not reached by either flag. Column generation (`columns/`), `solve_by_pieces` and `solve_relaxation` run only through their own calls, which the
 extension does not make. `pattern_bounds`, `curvature`, `root_cuts` (with `vertex_cuts.rs`), `log_space` and `relaxation` are options, off by default, and the extension sets none. `split_terms` is on by default; it writes tangents for the convex method
 only, and its proof of convexity was read again for this. A flag or default that makes one of the others part of a solve needs its own panel and row.
+| `DISCOPT_LOGIC_CRATE` (`solver.py` `_crate_classes_on`, `_logic_as_rows`; Rust `PointCheck::switched`) | A default `Model.solve()` of a model with declared logic or complementarity is solved by the Rust crate on its big-M rows. An answer without a point or a proof goes on to the earlier routes. | `performance-plan.md` section 270: 63 models at 20 s, 61 proved before and 63 with the crate, 0.30 to 0.53 of the time; 20 larger ones at 10 s, 7 and 14; none lost, nothing wrong. One water network of six has no point with the crate. | **Graduated, default ON (2026-12-26).** `=0` keeps the earlier routes. |

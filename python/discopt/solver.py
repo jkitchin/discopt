@@ -46718,6 +46718,14 @@ def _ask_crate(
                 result.root_gap = abs(result.objective - root) / max(1.0, abs(result.objective))
     if which == "continuous" and not _crate_single_solve(model, raw, result):
         return None
+    if which == "logic" and result.x and raw["method"] in ("linear", "convex"):
+        # Those of the rows it was solved on, which the caller's own rows are among.
+        _crate_multipliers(work, raw["method"], result, np.asarray(raw["x"], float), left())
+        own = {v.name for v in model._variables}
+        for side in ("bound_duals_lower", "bound_duals_upper"):
+            of = getattr(result, side)
+            if of is not None:
+                setattr(result, side, {name: d for name, d in of.items() if name in own})
     how = raw.get("infeasible_how")
     if result.status == "infeasible" and how is not None:
         result.solver_stats["milp/infeasible_provenance_" + how] = 1.0

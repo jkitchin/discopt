@@ -32359,7 +32359,7 @@ of convexity has cost at most 15 % of the time. `torsion50` 6.1 to 1.9 s and `to
 quadratic parts of more than 500 variables, and `var_offset`, quadratic in the number of variables. Not closed, and left to the earlier route: the `emfl` models, whose cone rows are rewritten and so have no multipliers of the model's own, and `arki0019` to `21`, not proved convex.
 
 **What stays on the earlier routes.** Pure LPs: the crate solves one to the gap, not to a vertex, and its duals need a second solve. Geometric programs: three models in MINLPLib, both routes prove all three, too few for a decision. Declared logic and complementarity: 11 models,
-one proved by each route, the crate one point short. `register_function` terms, and calls with an option the crate does not have.
+one proved by each route, the crate one point short (on the crate since section 270). `register_function` terms, and calls with an option the crate does not have.
 
 ## 269. #2914: continuous convex models on the crate by default (2026-12-26)
 
@@ -32389,3 +32389,25 @@ Section 268 left this class an opt-in, as its results had less than those of the
 **Tests.** 21 tests spy on parts of the earlier routes or name them, and are pinned to them (`other_routes`). On three of those the crate proves what the earlier route does not: a QP with a box of 1e15, a row whose only point has no interior, `1/x` on `[0, 5]` without the kernel. Its bound from any multipliers is valid, so it needs no regularity.
 
 **From the review of the products.** A verified point now refutes a method that reports `Infeasible`: the answer is unresolved, with the point. The products' time ratio, measured again in three interleaved rounds on the 83 models both prove: 0.714, standard deviation 0.003. `chimera_mis-02` is at the limit for both routes (2 of 3 before, 1 of 3 with the crate). Four models have a point at 10 s in every round before and in none with the crate: `pedigree_sim400`, `pedigree_sp_top5_250`, `routingdelay_proj`, `telecomsp_pacbell`.
+
+## 270. #2914: declared logic and complementarity on the crate by default (2026-12-26)
+
+Models with indicators, either-or, SOS sets, formulas and complementarity were left on the earlier routes in section 268, from the 11 MINLPLib models that have any. That is no population for a class people write with the modelling API. The class `logic` (`DISCOPT_LOGIC_CRATE`, default ON, `=0` opts out) lowers such a model to its big-M rows, as the earlier routes do by default, and gives the crate the result whatever it is then: linear, convex or neither. The point is judged by `verify_point` on the model as declared.
+
+**What was missing.** Section 268 named better first points. That was wrong. The crate ended on a point of the lowered rows that failed the disjunction, 5 times past what `verify_point` allows: a row may be off by 1e-6 of its largest term, and in a big-M row that is `M`. `PointCheck::switched` judges a row without the terms of its integers, on the scale of what is left once they are fixed. Then the search refuses the point itself and polishes it. It is never looser than before, and only this class and `solver="rust"` on a lowered model ask for it. The multipliers of the rows, which the earlier linear and convex routes give, are given here too.
+
+**Big-M or the automatic choice.** 63 models, 8 s: 63 proved with big-M, 61 with `auto` (hull on some), 1.2 to 1.7 times the time.
+
+**Panels.** Both arms on one build through the default `Model.solve()`, interleaved in alternating order, one core each. The models: `jobshop`, `ex1_linan_2023` and `small_batch` of GDPlib, and generated ones of ten kinds (one machine with linear and quadratic cost, strip packing, rectangles in one of two discs, a choice of process units, indicators with convex rows, SOS1 and SOS2 with a bilinear cost, logical rows, complementarity with linear, quadratic and bilinear cost).
+
+| models | limit | proved: before, crate | lost | time, crate over before, geometric mean where both prove |
+|---|---|---|---|---|
+| 63 used while the class was built | 8 s | 60, 63 | 0 | not measured on a quiet machine |
+| 63, of them 60 new | 20 s | 61, 63 | 0 | 0.53 (24 models), 0.30 (39) |
+| 20 larger ones | 10 s | 7, 14 | 0 | 0.75 |
+
+No value or bound of one arm contradicts the other in 225 comparisons of the last two rows. Both arms have a point on all 63; on the larger ones the crate has 17 and the earlier routes 16.
+
+The 11 MINLPLib models at 20 s: `ampl_box` is proved by both, and four `ampl` models are refused by both, for want of a bound that gives a big M. On the six water networks nothing is proved. The crate has the better bound on five (`waterful2` 352 against 0, `watersym2` 750 against 310) and the better point on two (`watersym1`, `watersym2`); on `waters` it has none where the earlier route has 958.7 (best known 907.0), and on `water3` a worse one (1230.6 against 958.7).
+
+**Left on the earlier routes.** Pairs lowered with `method="native"`, whose branching on the pair the crate does not have, models lowered with `gdp_method="simplex"`, and any call that names another `gdp_method`.
