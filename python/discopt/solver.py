@@ -46961,8 +46961,12 @@ def _rust_result(
     it, because the crate checks its points too: a disagreement is a bug on one side.
     ``infeasible`` is refused when the caller's ``start`` passes.
     """
+    from discopt._affine_evaluator import _affine_evaluator
     from discopt.modeling.core import ObjectiveSense
     from discopt.validation.feasibility import verify_point
+
+    # The rows themselves, where they are affine: no evaluator is built to check a point (#1743).
+    rows = _affine_evaluator(model) if raw.get("method") == "linear" else None
 
     status, bound = raw["status"], raw["bound"]
     stats: dict[str, Any] = {
@@ -46981,7 +46985,11 @@ def _rust_result(
     n_decl = sum(int(v.size) for v in model._variables)
     if status == "infeasible":
         given = None if start is None else np.asarray(start, dtype=np.float64).ravel()[:n_decl]
-        if given is not None and np.all(np.isfinite(given)) and verify_point(model, given).ok:
+        if (
+            given is not None
+            and np.all(np.isfinite(given))
+            and verify_point(model, given, evaluator=rows).ok
+        ):
             raise RuntimeError(
                 "solver='rust': the model was called infeasible, and the start passes "
                 "verify_point on it. Refusing to report that (please file an issue with the "
@@ -46992,7 +47000,7 @@ def _rust_result(
     if raw["x"] is None:
         return SolveResult(status=limit or "unknown", bound=bound, gap_certified=False, **common)
     x = np.asarray(raw["x"][:n_decl], dtype=np.float64)
-    verdict = verify_point(model, x, with_objective=True)
+    verdict = verify_point(model, x, with_objective=True, evaluator=rows)
     if not verdict.ok:
         stats["certificate/incumbent_unverified"] = 1.0
         stats["rust/verify_reason"] = verdict.reason

@@ -149,6 +149,7 @@ def test_corpus_is_not_x_space_convex(case: GPCase) -> None:
 # ──────────────────────────────────────────────────────────────────────
 
 
+@pytest.mark.usefixtures("other_routes")
 @pytest.mark.parametrize("case", CORPUS, ids=_ids(CORPUS))
 def test_corpus_auto_routes_to_gp_fast_path(case: GPCase) -> None:
     """A plain ``model.solve()`` auto-routes a GP through the exact log solve.

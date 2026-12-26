@@ -16,6 +16,7 @@ from __future__ import annotations
 import discopt.modeling as dm
 import discopt.solver as solver_mod
 import numpy as np
+import pytest
 from discopt import Model
 
 
@@ -95,6 +96,7 @@ def _solve_duals(m: Model):
     return r
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_highs_duals_unchanged_and_no_evaluator_built(monkeypatch):
     """Baseline: the evaluator path (affine walk forced to decline). New: the
     affine walk, with every evaluator builder made to raise. Same named duals."""

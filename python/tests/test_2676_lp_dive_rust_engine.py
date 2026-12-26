@@ -357,4 +357,4 @@ def test_persistent_lp_is_used_only_where_its_verdict_proves_nothing():
     rs = [p for p in crates.rglob("*.rs") if "target" not in p.parts]
     if rs:  # a source checkout
         users = {p.name for p in rs if "PersistentLp" in p.read_text(encoding="utf-8")}
-        assert users == {"persistent.rs", "mod.rs", "persistent_lp.rs", "lib.rs", "lp_bindings.rs"}
+        assert users == {"persistent.rs", "mod.rs", "persistent_lp.rs", "lib.rs"}

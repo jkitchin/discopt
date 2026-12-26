@@ -84,6 +84,7 @@ def test_implied_copy_is_a_gp_with_proved_positive_bounds(monkeypatch):
     assert _lbs(m) == declared
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_auto_solve_routes_to_gp_and_certifies_the_optimum(monkeypatch):
     monkeypatch.delenv(FLAG, raising=False)
     m = _implied_gp()
@@ -156,6 +157,7 @@ def _declared_gp_with_large_offset():
 OPT150 = 2.0 * math.sqrt(150.0 * 1e4)
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_declared_gp_with_offset_is_not_recentred_away_from_the_gp_route():
     assert classify_gp(_declared_gp_with_large_offset()) is not None
     r = _declared_gp_with_large_offset().solve(solver="gp")

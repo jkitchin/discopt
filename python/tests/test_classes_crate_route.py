@@ -38,7 +38,7 @@ def flag_of(which: str) -> str:
 
 
 def of_the_crate(result) -> bool:
-    return route_of(result).startswith(("rust-linear", "rust-logic", "rust-spatial", "rust-convex"))
+    return ": discopt-solver" in route_of(result)
 
 
 @pytest.fixture(autouse=True)
@@ -50,6 +50,8 @@ def _on(monkeypatch):
     monkeypatch.setenv("DISCOPT_SPATIAL_CRATE", "1")
     monkeypatch.setenv("DISCOPT_LINEAR_CRATE", "1")
     monkeypatch.setenv("DISCOPT_LOGIC_CRATE", "1")
+    monkeypatch.setenv("DISCOPT_LP_CRATE", "1")
+    monkeypatch.setenv("DISCOPT_GEOMETRIC_CRATE", "1")
     # Asked before the spatial class; its own tests are in test_convex_crate_route.py.
     monkeypatch.setenv("DISCOPT_CONVEX_CRATE", "0")
     monkeypatch.setenv("DISCOPT_CONTINUOUS_CRATE", "0")
@@ -160,11 +162,6 @@ def test_duals_and_the_root_bound_of_a_milp_are_there(crate, monkeypatch, sense)
             assert np.allclose(a[name], b[name], atol=1e-7), (field, name)
     sign = 1.0 if sense == "min" else -1.0
     assert sign * on.root_bound <= sign * on.objective + 1e-9 and on.root_gap >= 0
-
-
-def test_a_pure_lp_keeps_its_route(crate):
-    r = _lp().solve(time_limit=30)
-    assert crate == [] and r.objective == pytest.approx(11.0) and r.constraint_duals
 
 
 def _infeasible(which: str) -> Model:
@@ -493,14 +490,85 @@ def test_a_registered_function_keeps_the_route_that_knows_it(crate):
         operators._REGISTRY.pop(name, None)
 
 
-def test_a_geometric_program_keeps_its_route(crate):
+def _geometric(sense: str = "min") -> Model:
+    """Optimum 2 at x = y = 1 (minimised), or 8 at x = 2, y = 2 (maximised)."""
     m = Model("gp")
     x = m.continuous("x", lb=0.1, ub=10)
     y = m.continuous("y", lb=0.1, ub=10)
-    m.minimize(x / y + y)
-    m.subject_to(1 / (x * y) <= 1)
+    if sense == "min":
+        m.minimize(x / y + y)
+        m.subject_to(1 / (x * y) <= 1)
+        m.subject_to(1 / x <= 1)
+    else:
+        m.maximize(x * y**2)
+        m.subject_to(x + y <= 4)
+        m.subject_to(y / x <= 1)
+    return m
+
+
+@needs_crate
+@pytest.mark.parametrize("sense, optimum", [("min", 2.0), ("max", 8.0)])
+def test_a_geometric_program_runs_in_the_crate(crate, monkeypatch, sense, optimum):
+    on = _geometric(sense).solve(time_limit=30)
+    assert crate == [("geometric", "optimal")]
+    assert route_of(on).startswith("rust-geometric") and on.convex_fast_path
+    monkeypatch.setenv("DISCOPT_GEOMETRIC_CRATE", "0")
+    off = _geometric(sense).solve(time_limit=30)
+    assert len(crate) == 1 and route_of(off).startswith("gp")
+    sign = 1.0 if sense == "min" else -1.0
+    for r in (on, off):
+        assert r.gap_certified and r.objective == pytest.approx(optimum, rel=1e-4)
+        assert sign * r.bound <= sign * r.objective + 1e-9
+
+
+@needs_crate
+def test_a_geometric_program_without_a_point_is_infeasible(crate):
+    m = _geometric()
+    x, y = m._variables
+    m.subject_to(x * y <= 0.5)
     r = m.solve(time_limit=30)
-    assert crate == [] and r.gap_certified and not of_the_crate(r)
+    assert crate == [("geometric", "infeasible")] and r.status == "infeasible" and r.x is None
+
+
+def _an_lp(kind: str = "min") -> Model:
+    """Optimum -7 at x = (1, 3), with a free column at -3 and an array row."""
+    m = Model("lp")
+    x = m.continuous("x", shape=(2,), lb=0, ub=3)
+    t = m.continuous("t")
+    cost = -x[0] - 3 * x[1] - t
+    m.minimize(cost) if kind != "max" else m.maximize(-cost)
+    if kind != "unbounded":
+        m.subject_to(t + x[1] <= 0, name="link")
+    m.subject_to(np.array([[1.0, 1.0], [1.0, -1.0]]) @ x <= np.array([4.0, 2.0]), name="rows")
+    if kind == "infeasible":
+        m.subject_to(x[0] + x[1] >= 7)
+    return m
+
+
+@needs_crate
+@pytest.mark.parametrize("kind", ["min", "max", "infeasible", "unbounded"])
+def test_an_lp_gives_what_its_earlier_route_gave(crate, monkeypatch, kind):
+    on = _an_lp(kind).solve(time_limit=30)
+    want = "optimal" if kind in ("min", "max") else kind
+    assert crate == [("lp", want)] and route_of(on).startswith("rust-lp")
+    monkeypatch.setenv("DISCOPT_LP_CRATE", "0")
+    off = _an_lp(kind).solve(time_limit=30)
+    assert len(crate) == 1 and of_the_crate(on) and not of_the_crate(off)
+    assert on.status == off.status == want
+    if want != "optimal":
+        assert on.x is None and off.x is None
+        return
+    assert on.objective == pytest.approx(off.objective, abs=1e-9)
+    assert on.objective == pytest.approx(-7.0 if kind == "min" else 7.0, abs=1e-9)
+    assert on.gap_certified and on.bound == pytest.approx(on.objective, abs=1e-6)
+    compared = 0
+    for side in ("constraint_duals", "bound_duals_lower", "bound_duals_upper"):
+        a, b = getattr(on, side), getattr(off, side)
+        assert set(a) == set(b)
+        for name in a:
+            np.testing.assert_allclose(a[name], b[name], atol=1e-9, err_msg=f"{side} {name}")
+            compared += 1
+    assert compared >= 6
 
 
 def test_the_shor_relaxation_stays_in_front(crate):
@@ -602,12 +670,15 @@ def test_a_model_with_logic_has_the_multipliers_of_its_own_rows(monkeypatch, cos
     assert float(r.bound_duals_lower["y"]) == pytest.approx(low, abs=1e-3)
 
 
-def test_no_flag_of_a_class_names_the_other_routes():
-    """``DISCOPT_CONVEX_CRATE=0`` must not take the class ``logic`` with it."""
-    prefixes = [p for kind in S._CRATE_CLASSES.values() for p in kind.yields_to]
-    assert prefixes
-    for which in S._CRATE_CLASSES:
-        assert not flag_of(which).startswith(tuple(prefixes))
+@needs_crate
+@pytest.mark.parametrize("off", sorted(S._CRATE_CLASSES))
+def test_the_flag_of_a_class_leaves_the_other_classes_on(crate, monkeypatch, off):
+    """``DISCOPT_LP_CRATE=0`` must not read as a ``DISCOPT_LP_*`` setting of another route."""
+    monkeypatch.setenv(flag_of(off), "0")
+    for which, m in (("lp", _an_lp()), ("geometric", _geometric())):
+        crate.clear()
+        m.solve(time_limit=30)
+        assert ((which, "optimal") in crate) == (which != off)
 
 
 def test_a_pair_kept_as_a_product_keeps_its_own_branching(crate):
