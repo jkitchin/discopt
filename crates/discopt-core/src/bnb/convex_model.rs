@@ -23,6 +23,7 @@
 //! neighbouring integers instead: at every integer that lies below the function, and
 //! between the two no tangent is as high. For a binary it is the term itself.
 
+use crate::bnb::convex_solve::INF;
 use crate::bnb::curvature::Few;
 use crate::bnb::elementary::Elementary;
 use crate::bnb::mccormick_patch::Curv as Shape;
@@ -878,6 +879,12 @@ impl ConvexModel {
                 .collect();
         }
         drop(rules);
+        // The LP reads a number past its infinity as no bound, or as one that nothing meets.
+        if (rows.iter()).any(|r| r.rhs <= -INF || (r.eq && r.rhs >= INF))
+            || (lo[n..].iter().zip(&hi[n..])).any(|(&l, &u)| l >= INF || u <= -INF)
+        {
+            return Ok(None);
+        }
         Ok(Some(ConvexModel {
             n_vars: n,
             lo,

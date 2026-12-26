@@ -9,7 +9,7 @@
 use crate::expr_bindings::PyModelRepr;
 use discopt_core::expr::ModelRepr;
 use discopt_solver::{
-    solve, solve_if_convex, BuildRefusal, Log, PointFinder, Solution, SolveOptions,
+    is_rounded, solve, solve_if_convex, BuildRefusal, Log, PointFinder, Solution, SolveOptions,
 };
 use numpy::{PyArray1, PyReadonlyArray1};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -30,6 +30,13 @@ impl Drop for Ended<'_> {
         *self.0 .0.lock().unwrap_or_else(|e| e.into_inner()) = true;
         self.0 .1.notify_all();
     }
+}
+
+/// Whether adding up the like terms of `repr` in floating point makes another model of it.
+#[pyfunction]
+pub fn is_rounded_py(py: Python<'_>, repr: &PyModelRepr) -> bool {
+    let model = repr.model();
+    py.allow_threads(|| is_rounded(model))
 }
 
 /// Solve `repr` with the Rust solver.

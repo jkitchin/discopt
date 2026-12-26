@@ -11943,12 +11943,14 @@ class Model:
             )
 
         def _guard_unresolved_objective(res: "SolveResult") -> None:
-            """#1551 guard at this method's tolerances (see ``solver``)."""
+            """#1551 guard at this method's tolerances, and that of the rows (see ``solver``)."""
             from discopt.solver import (
                 _resolve_abs_gap_tolerance,
+                _withhold_rounded_rows_certificate,
                 _withhold_unresolved_objective_certificate,
             )
 
+            _withhold_rounded_rows_certificate(res, self)
             _withhold_unresolved_objective_certificate(
                 res, self, float(gap_tolerance), _resolve_abs_gap_tolerance(abs_gap_tolerance)
             )

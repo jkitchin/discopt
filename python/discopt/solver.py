@@ -12617,6 +12617,44 @@ def _withhold_unresolved_objective_certificate(
     _withdraw_unresolved_certificate(result)
 
 
+def _withhold_rounded_rows_certificate(result: SolveResult, model: Model) -> None:
+    """Withdraw a proof that was given for other rows than those of ``model``.
+
+    ``1e16*x - 1e16*y + x == 1`` over integers holds at ``x = y = 1``. Its factor
+    ``1e16 + 1`` is no floating-point number, and the row that an LP holds instead,
+    ``1e16*x - 1e16*y == 1``, holds nowhere: the MILP route answered ``infeasible``.
+    The crate moves such a row outward and answers for the one given
+    (``discopt-solver``'s ``exact_sums.rs``), so its own answers stand; every other
+    route adds up like terms in floating point. Downgrade-only.
+    """
+    claims = result.status == "infeasible" or result.gap_certified
+    if not claims or "rust/status" in (result.solver_stats or {}) or _is_pure_continuous(model):
+        return
+    from discopt._relax.problem_classifier import _MODEL_TO_REPR_DECLINES
+    from discopt._repr_cache import readonly_model_repr, rounds_a_factor
+
+    try:
+        repr_ = readonly_model_repr(model)
+    except _MODEL_TO_REPR_DECLINES as exc:
+        logger.debug("rows not checked for rounded factors, the model has no repr: %s", exc)
+        return
+    if not rounds_a_factor(model, repr_):
+        return
+    logger.warning(
+        "Certificate withdrawn: a factor of an integer column, added up from several terms, is "
+        "no floating-point number, and rounding it changes the model by more than the "
+        "tolerances. Smaller coefficients avoid this."
+    )
+    if result.status == "infeasible":
+        result.status = "unknown"
+        result.gap_certified = False
+        result.solver_stats = {**(result.solver_stats or {}), "certificate/rounded_rows": 1.0}
+        return
+    _withdraw_unresolved_certificate(result)
+    assert result.solver_stats is not None
+    result.solver_stats["certificate/rounded_rows"] = 1.0
+
+
 def _withdraw_unresolved_certificate(result: SolveResult) -> None:
     """The #1551 withdrawal: certificate, status, bound, gap and root bound together."""
     result.gap_certified = False

@@ -165,18 +165,25 @@ class _Node:
     first order (see :func:`_float_error_margin`).
     """
 
-    __slots__ = ("iv", "err", "mag", "grad", "singular", "whole")
+    __slots__ = ("iv", "err", "mag", "grad", "data", "singular", "rigid", "still")
 
-    def __init__(self, iv: _Interval, err: int, mag: Fraction, grad) -> None:
+    def __init__(
+        self, iv: _Interval, err: int, mag: Fraction, grad, data: Fraction = Fraction(0)
+    ) -> None:
         self.iv = iv
         self.err = err
         self.mag = mag
         self.grad = grad
+        #: How far the value moves, over :data:`UNIT_ROUNDOFF` and to first order, when
+        #: every decimal number under the node (:func:`_is_decimal`) is off by a rounding.
+        self.data = data
         #: Set on a row's root: some partial derivative may not exist in the box.
         self.singular = False
-        #: Set on a row's root: every number in it is what it says (:func:`_is_decimal`),
-        #: every column an integer or fixed, and no function is called.
-        self.whole = False
+        #: Set on a row's root: it is at a point, every column an integer or fixed, and no
+        #: function is called. No column makes up for a rounding then.
+        self.rigid = False
+        #: Set on a row's root: it is ``rigid``, with every integer column at an integer.
+        self.still = False
 
 
 #: ``2^-53``, the unit roundoff of IEEE double precision.
@@ -407,12 +414,15 @@ def _enclose(model, body, lo, hi, with_grad: bool, row: int = 0, shift=None) -> 
     one = (Fraction(1), Fraction(1))
     minus_one = (Fraction(-1), Fraction(-1))
     singular = [False]
-    rounded = [False]
+    moves = [False]
+    off = [False]
+
+    def decimal(value: float) -> Fraction:
+        return abs(_frac(float(value))) if _is_decimal(float(value)) else Fraction(0)
 
     def const(value: float) -> _Node:
         v = _frac(float(value))
-        rounded[0] |= _is_decimal(float(value))
-        return _Node((v, v), 0, abs(v), {} if with_grad else None)
+        return _Node((v, v), 0, abs(v), {} if with_grad else None, decimal(value))
 
     def column(var, k_in: int) -> _Node:
         k = model._flat_var_offset(var) + k_in
@@ -422,13 +432,14 @@ def _enclose(model, body, lo, hi, with_grad: bool, row: int = 0, shift=None) -> 
         if a > b:
             raise _NotExact
         fixed = np.ravel(var.lb)[k_in] == np.ravel(var.ub)[k_in]
-        rounded[0] |= a != b or _is_decimal(float(lo[k]))
-        rounded[0] |= var.var_type == VarType.CONTINUOUS and not fixed
+        moves[0] |= a != b or (var.var_type == VarType.CONTINUOUS and not fixed)
+        off[0] |= var.var_type != VarType.CONTINUOUS and a.denominator != 1
+        data = decimal(lo[k])
         if shift is not None:
-            rounded[0] |= _is_decimal(float(shift[k]))
+            data += decimal(shift[k])
             c = _frac(float(shift[k]))
             a, b = a + c, b + c
-        return _Node((a, b), 0, max(abs(a), abs(b)), {k: one} if with_grad else None)
+        return _Node((a, b), 0, max(abs(a), abs(b)), {k: one} if with_grad else None, data)
 
     def add(a: _Node, b: _Node) -> _Node:
         return _Node(
@@ -436,16 +447,19 @@ def _enclose(model, body, lo, hi, with_grad: bool, row: int = 0, shift=None) -> 
             a.err + b.err + 1,
             a.mag + b.mag,
             _add_grads(a.grad, b.grad),
+            a.data + b.data,
         )
 
     def neg(a: _Node) -> _Node:
-        return _Node((-a.iv[1], -a.iv[0]), a.err, a.mag, _scale_grads(a.grad, minus_one))
+        grad = _scale_grads(a.grad, minus_one)
+        return _Node((-a.iv[1], -a.iv[0]), a.err, a.mag, grad, a.data)
 
     def mul(a: _Node, b: _Node) -> _Node:
         grad = None
         if with_grad:
             grad = _add_grads(_scale_grads(a.grad, b.iv), _scale_grads(b.grad, a.iv))
-        return _Node(_mul(a.iv, b.iv), a.err + b.err + 1, a.mag * b.mag, grad)
+        data = _absmax(a.iv) * b.data + _absmax(b.iv) * a.data
+        return _Node(_mul(a.iv, b.iv), a.err + b.err + 1, a.mag * b.mag, grad, data)
 
     def div(a: _Node, b: _Node) -> _Node:
         if b.iv[0] <= 0 <= b.iv[1]:
@@ -459,7 +473,9 @@ def _enclose(model, body, lo, hi, with_grad: bool, row: int = 0, shift=None) -> 
                 _scale_grads(b.grad, _mul(a.iv, _mul(inv, inv))),
                 -1,
             )
-        return _Node(_mul(a.iv, inv), a.err + b.err + 1, 2 * a.mag * b.mag / (m * m), grad)
+        data = a.data / m + _absmax(a.iv) * b.data / (m * m)
+        mag = 2 * a.mag * b.mag / (m * m)
+        return _Node(_mul(a.iv, inv), a.err + b.err + 1, mag, grad, data)
 
     def absolute(a: _Node) -> _Node:
         if a.iv[0] >= 0:
@@ -469,7 +485,7 @@ def _enclose(model, body, lo, hi, with_grad: bool, row: int = 0, shift=None) -> 
         g = None
         if a.grad is not None:
             g = {k: (-_absmax(v), _absmax(v)) for k, v in a.grad.items()}
-        return _Node((Fraction(0), max(-a.iv[0], a.iv[1])), a.err, a.mag, g)
+        return _Node((Fraction(0), max(-a.iv[0], a.iv[1])), a.err, a.mag, g, a.data)
 
     def power(base: _Node, n: int) -> _Node:
         iv = _pow(base.iv, n)
@@ -489,12 +505,13 @@ def _enclose(model, body, lo, hi, with_grad: bool, row: int = 0, shift=None) -> 
         if with_grad:
             d = _pow(base.iv, n - 1)
             grad = _scale_grads(base.grad, (min(n * d[0], n * d[1]), max(n * d[0], n * d[1])))
-        return _Node(iv, err, mag, grad)
+        data = k * _absmax(_pow(base.iv, n - 1)) * base.data
+        return _Node(iv, err, mag, grad, data)
 
     def func(name: str, a: _Node) -> _Node:
         """``name(a)``: the enclosure over ``a``'s range, the chain rule, and the
         rounding of the argument (``|f'| * err``) plus the call's own."""
-        rounded[0] = True
+        moves[0] = True
         value, slope = _func_table()[name]
         u_lo, u_hi = _float_outward(a.iv)
         with np.errstate(all="ignore"):
@@ -553,7 +570,7 @@ def _enclose(model, body, lo, hi, with_grad: bool, row: int = 0, shift=None) -> 
         return _Node((Fraction(0), top.iv[1]), top.err, top.mag, grad)
 
     def total(nodes) -> _Node:
-        s_lo = s_hi = mag = Fraction(0)
+        s_lo = s_hi = mag = data = Fraction(0)
         err = 0
         grad: Optional[dict] = {} if with_grad else None
         for i, a in enumerate(nodes):
@@ -561,8 +578,9 @@ def _enclose(model, body, lo, hi, with_grad: bool, row: int = 0, shift=None) -> 
             s_hi += a.iv[1]
             err += a.err + (1 if i else 0)
             mag += a.mag
+            data += a.data
             grad = _add_grads(grad, a.grad) if with_grad else None
-        return _Node((s_lo, s_hi), err, mag, grad)
+        return _Node((s_lo, s_hi), err, mag, grad, data)
 
     def sub(e, idx) -> _Node:
         """``e`` at the element that broadcasts to position ``idx``."""
@@ -654,6 +672,7 @@ def _enclose(model, body, lo, hi, with_grad: bool, row: int = 0, shift=None) -> 
                     max(a.err for a in args),
                     max(a.mag for a in args),
                     _hull_grads([a.grad for a in args]),
+                    max(a.data for a in args),
                 )
             if len(args) != 1:
                 raise _NotExact
@@ -671,7 +690,8 @@ def _enclose(model, body, lo, hi, with_grad: bool, row: int = 0, shift=None) -> 
     except (_NotExact, ZeroDivisionError, OverflowError, RecursionError):
         return None
     node.singular = singular[0]
-    node.whole = not rounded[0]
+    node.rigid = not moves[0]
+    node.still = node.rigid and not off[0]
     return node
 
 
@@ -721,17 +741,25 @@ def rounding_bound(model, body, rhs: float, lo, hi, row: int = 0, shift=None) ->
     return None if found is None else found[0]
 
 
-def _rounding(model, body, rhs, lo, hi, row, shift) -> Optional[tuple[Fraction, bool]]:
-    """:func:`rounding_bound`, and whether the row holds nothing that is rounded: whole
-    numbers, over columns that are integers or fixed. Its exact residual is then the
-    evidence, whatever the size of its terms."""
+def _rounding(model, body, rhs, lo, hi, row, shift) -> Optional[tuple[Fraction, Fraction, bool]]:
+    """:func:`rounding_bound`, how much of the row's exact residual at a point the
+    rounding of its data explains, and whether that point cannot move (``_Node.still``).
+
+    For a row over columns that are integers or fixed the second is the bound at the size
+    of its decimal numbers: a whole number is what it says, whatever its size, and no
+    column makes up for a rounding. For any other row it is the bound itself."""
     node = _enclose(model, body, lo, hi, with_grad=False, row=row, shift=shift)
     if node is None:
         return None
     rhs_f = Fraction(rhs)
     n_ops = node.err + 1  # the subtraction of the right-hand side
     bound = Fraction(ROUNDING_SAFETY * n_ops * UNIT_ROUNDOFF * (node.mag + abs(rhs_f)))
-    return bound, node.whole and not _is_decimal(float(rhs))
+    if not node.rigid:
+        return bound, bound, False
+    # The whole numbers of a row that nearly holds add up to what its decimal ones do.
+    data = 2 * (node.data + (abs(rhs_f) if _is_decimal(float(rhs)) else 0))
+    explained = Fraction(ROUNDING_SAFETY * n_ops * UNIT_ROUNDOFF * data)
+    return bound, min(bound, explained), node.still
 
 
 def verifier_allowance_bound(

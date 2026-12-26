@@ -144,9 +144,13 @@ pub fn solve(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRe
         found.x.iter_mut().for_each(|x| x.truncate(model.n_vars));
         return Ok(found);
     }
+    let given = model;
     let model = summed.model.as_ref().unwrap_or(model);
     let watching = clock::watch(opts.interrupt.clone());
     let mut answer = search(model, &remaining(opts, started));
+    if let Ok(s) = &mut answer {
+        as_given(s, given, &summed, opts);
+    }
     if let Ok(s) = &mut answer {
         // The flag ends a search as a time limit does.
         if clock::raised() && matches!(s.status, SolveStatus::TimeLimit | SolveStatus::Unresolved) {
@@ -167,6 +171,17 @@ pub fn solve(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRe
         }),
         None => answer,
     }
+}
+
+/// Whether `model` is another one with each factor of a variable rounded to a floating-point
+/// number, as `1e16 x + x` is with an integer `x`. [`solve`] allows for that; a method that
+/// adds up like terms and does not has proven nothing of the model as given.
+pub fn is_rounded(model: &ModelRepr) -> bool {
+    let expanded = one_per_scalar(model).and_then(Result::ok);
+    let model = expanded.as_ref().unwrap_or(model);
+    let folded = (check_nesting(model).is_err()).then(|| rewrite::chains_as_sums(model));
+    let summed = exact_sums(folded.as_ref().unwrap_or(model));
+    summed.loose || summed.off > 0.0
 }
 
 /// Solve `model` by the convex method alone, or `Ok(None)` if that is not the method for it:
@@ -211,6 +226,7 @@ fn convex_only(
         (found.iter_mut().flat_map(|s| &mut s.x)).for_each(|x| x.truncate(model.n_vars));
         return Ok(found);
     }
+    let given = model;
     let model = summed.model.as_ref().unwrap_or(model);
     check_nesting(model)?;
     let deadline = opts.time_limit.and_then(|t| started.checked_add(t));
@@ -228,6 +244,7 @@ fn convex_only(
         other => other?,
     };
     if let Some(s) = &mut answer {
+        as_given(s, given, &summed, opts);
         if interrupted && matches!(s.status, SolveStatus::TimeLimit | SolveStatus::Unresolved) {
             s.status = SolveStatus::Interrupted;
         }
@@ -652,7 +669,8 @@ fn fewer_columns(model: &ModelRepr, opts: &SolveOptions) -> Option<Solution> {
         less = Shrunk::of(model, false)?;
         summed = exact_sums(&less.model);
     }
-    less.model = summed.model.unwrap_or(less.model);
+    let whole = std::mem::take(&mut summed.model).unwrap_or(less.model);
+    less.model = whole;
     let less = Arc::new(less);
     let own = with_points_of(&less, remaining(opts, started));
     let mut found = search_as_is(&less.model, &own, true).ok()?;
@@ -661,7 +679,44 @@ fn fewer_columns(model: &ModelRepr, opts: &SolveOptions) -> Option<Solution> {
         let point = PointCheck::new(model).ok()?.check(&less.whole(&x)).ok()?;
         (found.x, found.objective) = (Some(point.x), Some(point.objective));
     }
+    as_given(&mut found, model, &summed, opts);
     Some(found)
+}
+
+/// `found` for the rewritten model of `summed`, whose objective may be some way `off` and whose
+/// rows may let more points in, as an answer for `given`.
+fn as_given(
+    found: &mut Solution,
+    given: &ModelRepr,
+    summed: &exact_sums::Folded,
+    opts: &SolveOptions,
+) {
+    let off = summed.off;
+    if off == 0.0 && !summed.loose {
+        return;
+    }
+    let sign = match given.objective_sense {
+        ObjectiveSense::Minimize => 1.0,
+        ObjectiveSense::Maximize => -1.0,
+    };
+    let judge = |x: Vec<f64>| PointCheck::new(given).ok()?.check(&x).ok();
+    let point = found.x.take().and_then(judge);
+    let worth = point.as_ref().map(|p| p.objective);
+    let out = |b: f64| {
+        let b = sign * b - off;
+        sign * worth.map_or(b, |v| b.min(sign * v))
+    };
+    (found.bound, found.root_bound) = (found.bound.map(out), found.root_bound.map(out));
+    (found.x, found.objective) = (point.map(|p| p.x), worth);
+    if found.status == SolveStatus::Unbounded && summed.loose {
+        found.status = SolveStatus::Unresolved;
+    }
+    if found.status == SolveStatus::Optimal {
+        let closed = |(v, b)| linear::gap_closed(v, b, opts);
+        if !worth.zip(found.bound).is_some_and(closed) {
+            found.status = SolveStatus::Unresolved;
+        }
+    }
 }
 
 /// `opts` for a model with `numbers` as fixed columns after the others.

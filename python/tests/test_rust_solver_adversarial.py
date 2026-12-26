@@ -1136,3 +1136,101 @@ def test_a_negative_time_limit_is_spent(solver, build, limit):
     m, _ = build()
     result = m.solve(solver=solver, time_limit=limit)
     assert result.status == "time_limit" and not result.gap_certified, result
+
+
+# Iteration 10: factors that no floating-point number holds.
+
+
+@rust_solver
+@both_routes
+def test_a_factor_that_is_rounded_proves_nothing(solver):
+    # 1e16 + 1 is rounded to 1e16, and the row held nowhere: certified infeasible.
+    m = dm.Model("rounded")
+    x, y = m.binary("x"), m.binary("y")
+    m.subject_to(-1e16 * y + x * x - 2 * y + 1e16 * x * x == -1)
+    m.minimize(-5 * y * y)
+    result = m.solve(solver=solver, time_limit=10)
+    if solver is None:  # an older route, whose proof is not for the row as given
+        assert result.status in ("feasible", "optimal") and result.objective == pytest.approx(-5.0)
+        assert result.bound is None or result.bound <= -5.0 + 1e-6
+    else:
+        _certified(result, -5.0)
+
+
+@rust_solver
+@both_routes
+def test_a_linear_row_with_a_rounded_factor_is_not_infeasible(solver):
+    # x = y = 1 is a point. The older MILP route answered infeasible.
+    m = dm.Model("rounded")
+    x, y = (m.integer(n, lb=1, ub=2) for n in "xy")
+    z = m.integer("z", lb=-1, ub=3)
+    m.subject_to(1.0 * x - 1e16 * y + 1e16 * x - 3.0 == -2.0)
+    m.minimize(2.0 * z + 0.5 * x)
+    result = m.solve(solver=solver, time_limit=10)
+    assert result.status != "infeasible" and not (result.objective or 0.0) < -1.5 - 1e-6
+    assert result.objective is None or result.objective == pytest.approx(-1.5)
+    assert result.bound is None or result.bound <= -1.5 + 1e-6
+
+
+@rust_solver
+@both_routes
+def test_a_row_moved_out_for_its_rounding_lets_no_point_in(solver):
+    # The row is off by 1.002 at (2, 1), which was certified optimal.
+    from discopt.validation.feasibility import verify_point
+
+    m = dm.Model("moved")
+    x, y = m.integer("x", lb=0, ub=2), m.integer("y", lb=-1, ub=1)
+    m.subject_to(
+        -1e16 * x + 0.5 * x * y + 1e16 * y + 0.001 * x * y - 5.0 * y * y + 1.0
+        == -1.0000000000000004e16
+    )
+    m.minimize(-x)
+    assert not verify_point(m, np.array([2.0, 1.0])).ok
+    result = m.solve(solver=solver, time_limit=10)
+    assert not result.gap_certified
+    assert result.bound is None or result.bound <= 0.0
+
+
+@rust_solver
+@both_routes
+@pytest.mark.parametrize("k", [1.0, 1e9, 1e12, M])
+def test_a_cone_of_large_numbers_keeps_its_points(solver, k):
+    # Written with a norm the row is lost in k^2: (0, 1) is a point, certified infeasible.
+    m = dm.Model("cone")
+    x, y = m.integer("x", lb=0, ub=3), m.integer("y", lb=1, ub=2)
+    m.subject_to(2 * x * y + k * x - k * y * y >= -2 * k + min(8, k / 2))
+    m.minimize(3 * y + 1.5 * x)
+    result = m.solve(solver=solver, time_limit=10)
+    if solver is None and k > 1e9:  # an older route, which has the point and no proof
+        assert result.status in ("feasible", "optimal") and result.objective == pytest.approx(3.0)
+    else:
+        _certified(result, 3.0)
+
+
+@rust_solver
+@both_routes
+def test_an_integer_at_its_value_has_no_room(solver):
+    # At (2, 0, 0) the row is off by 1. Presolve fixed all columns there: certified optimal.
+    from discopt.validation.feasibility import verify_point
+
+    big = 2.0**60
+    m = dm.Model("fixed")
+    x, y = m.integer("x", lb=0, ub=3), m.integer("y", lb=0, ub=1)
+    z = m.integer("z", lb=-1, ub=2)
+    m.subject_to(3 * z + big * x * x + 0.5 * x - big * y == 4 * big)
+    m.minimize(0.5 * x * y + big * y * z - big * z * z)
+    assert not verify_point(m, np.array([2.0, 0.0, 0.0])).ok
+    result = m.solve(solver=solver, time_limit=10)
+    assert not result.gap_certified or result.status == "infeasible"
+
+
+def test_an_lp_without_rows_is_scaled():
+    from discopt._relax.milp_relaxation import equilibrate_relaxation_lp
+
+    for shape in [(0, 2), (2, 0)]:
+        b, bounds = np.zeros(shape[0]), [(0.0, 1.0)] * shape[1]
+        c, a, rhs, box, scale = equilibrate_relaxation_lp(
+            np.ones(shape[1]), np.zeros(shape), b, bounds, None
+        )
+        assert a.shape == shape and scale.tolist() == [1.0] * shape[1]
+        assert c.tolist() == [1.0] * shape[1] and rhs is b and box is bounds
