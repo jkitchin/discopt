@@ -189,3 +189,25 @@ python discopt_benchmarks/scripts/scip_parity_panel.py compare --out <out> \
   for its own load to fall. Leave one core free.
 - Read the interval, not only the geometric mean. Under "certified less often", an
   instance one repetition apart is within the noise.
+
+## 7. Release figures
+
+Each release redraws the performance and data profiles in
+`docs/_static/benchmarks/` from its full run (RELEASE.md §4):
+
+```bash
+for m in solve wall; do
+  python discopt_benchmarks/scripts/minlplib_profiles.py --out <out> \
+      --solu $M/minlplib.solu --sense-csv $M/instancedata.csv \
+      --arm <discopt arm> --metric $m
+done
+```
+
+- Scoring is `classify` from the harness, so the curves end at `analyze`'s solved
+  counts; a `wrong` answer is never plotted as solved.
+- `solve` uses each solver's own clock and leaves out interpreter start-up,
+  the import, the `.nl` read and discopt's incumbent re-verification. `wall` is the
+  child process wall and charges those to the solver; on v0.18.0 that was a median
+  0.37 s per instance for discopt and 0.10 s for SCIP, which dominates the ratios on
+  easy instances. Show both.
+- `--scip-from` takes SCIP rows from an earlier run when this one reused them.
