@@ -19,7 +19,7 @@ const INF: f64 = 1e20;
 /// point is over the file's variables. `Err` says what cannot be solved, or what the
 /// file does not state clearly enough.
 pub fn solve_nl(nl: &ParsedNl, opts: &SolveOptions) -> Result<Solution, String> {
-    let deadline = opts.time_limit.map(|t| Instant::now() + t);
+    let deadline = opts.time_limit.and_then(|t| Instant::now().checked_add(t));
     let left = || deadline.map(|d| d.saturating_duration_since(Instant::now()));
     let sets = sos_sets(&nl.suffixes, nl.model.n_vars)?;
     let model = with_complementarity(&nl.model, &nl.complementarities)?;

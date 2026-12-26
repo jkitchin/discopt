@@ -9,7 +9,8 @@
 use crate::expr_bindings::PyModelRepr;
 use discopt_core::expr::ModelRepr;
 use discopt_solver::{
-    solve, solve_if_convex, BuildRefusal, FirstPoint, Log, PointFinder, Solution, SolveOptions,
+    is_rounded, solve, solve_if_convex, BuildRefusal, FirstPoint, Log, PointFinder, Solution,
+    SolveOptions,
 };
 use numpy::{PyArray1, PyReadonlyArray1};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -30,6 +31,13 @@ impl Drop for Ended<'_> {
         *self.0 .0.lock().unwrap_or_else(|e| e.into_inner()) = true;
         self.0 .1.notify_all();
     }
+}
+
+/// Whether adding up the like terms of `repr` in floating point makes another model of it.
+#[pyfunction]
+pub fn is_rounded_py(py: Python<'_>, repr: &PyModelRepr) -> bool {
+    let model = repr.model();
+    py.allow_threads(|| is_rounded(model))
 }
 
 /// Solve `repr` with the Rust solver.
@@ -56,7 +64,7 @@ pub fn solve_model_py<'py>(
     let interrupt = Arc::new(AtomicBool::new(false));
     let (began, first) = (Instant::now(), FirstPoint::default());
     let opts = SolveOptions {
-        time_limit: time_limit_s.map(seconds).transpose()?,
+        time_limit: time_limit_s.map(seconds).transpose()?.flatten(),
         rel_gap,
         abs_gap,
         max_nodes: max_nodes.unwrap_or(usize::MAX),
@@ -96,9 +104,9 @@ pub fn solve_if_convex_py<'py>(
 ) -> PyResult<Option<Bound<'py, PyDict>>> {
     let interrupt = Arc::new(AtomicBool::new(false));
     let (began, first) = (Instant::now(), FirstPoint::default());
-    let prove_time = prove_time_s.map(seconds).transpose()?;
+    let prove_time = prove_time_s.map(seconds).transpose()?.flatten();
     let opts = SolveOptions {
-        time_limit: time_limit_s.map(seconds).transpose()?,
+        time_limit: time_limit_s.map(seconds).transpose()?.flatten(),
         rel_gap,
         abs_gap,
         max_nodes: max_nodes.unwrap_or(usize::MAX),
@@ -150,8 +158,17 @@ fn lines_to(f: PyObject) -> Log {
     })
 }
 
-fn seconds(t: f64) -> PyResult<Duration> {
-    Duration::try_from_secs_f64(t).map_err(|e| PyValueError::new_err(format!("time limit: {e}")))
+/// A limit of more seconds than this (30 years) is none: `inf` is no `Duration`, and an
+/// `Instant` so far ahead would overflow.
+const NO_LIMIT_S: f64 = 1e9;
+
+/// The time limit of `t` seconds, `None` for no limit.
+fn seconds(t: f64) -> PyResult<Option<Duration>> {
+    if t > NO_LIMIT_S {
+        return Ok(None);
+    }
+    let limit = Duration::try_from_secs_f64(t);
+    (limit.map(Some)).map_err(|e| PyValueError::new_err(format!("time limit: {e}")))
 }
 
 /// `work` on the model of `repr` in a thread of its own, while this one looks at Python's

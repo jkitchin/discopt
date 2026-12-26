@@ -177,6 +177,15 @@ impl PounceLocal {
 
 impl LocalSolver for PounceLocal {
     fn solve(&mut self, x0: &[f64], lo: &[f64], hi: &[f64], time: Duration) -> Option<Vec<f64>> {
+        // POUNCE takes neither an empty box nor one without a free variable. The second
+        // holds one point, which the caller judges like any other.
+        if lo.iter().zip(hi).any(|(l, h)| l > h) {
+            return None;
+        }
+        if lo == hi {
+            *self.last.borrow_mut() = None;
+            return Some(lo.to_vec());
+        }
         let n = self.n_vars + 2 * self.uses.len();
         let closed = |v: &[f64], open: f64| {
             let mut v: Vec<f64> = v.iter().map(|b| b.clamp(-OPEN, OPEN)).collect();
@@ -417,6 +426,22 @@ impl PounceLocal {
         Some((x, rows.filter(|r| r.iter().all(|v| v.is_finite()))))
     }
 
+    /// The solution in a box from `x`, with its multipliers. POUNCE takes no box without a
+    /// free variable, as the integers of a model leave it, so such a one gets a narrow range.
+    fn converged(&mut self, x: &[f64], lo: &[f64], hi: &[f64], time: Duration) -> Option<Last> {
+        self.last = RefCell::new(None);
+        if lo == hi {
+            let by = |sign: f64| {
+                let width = |v: &f64| v + sign * EQUALITY_WIDTH * v.abs().max(1.0);
+                lo.iter().map(width).collect::<Vec<_>>()
+            };
+            self.solve(x, &by(-1.0), &by(1.0), time)?;
+        } else {
+            self.solve(x, lo, hi, time)?;
+        }
+        self.last.take()
+    }
+
     /// The multipliers of the rows of `model`, the one this was made from, and the
     /// reduced costs of its variables, in its own sense: rates of the objective per unit
     /// of a side or a bound. `None` when a solve from `x` does not converge.
@@ -428,9 +453,10 @@ impl PounceLocal {
     ) -> Option<(Vec<f64>, Vec<f64>)> {
         let lo: Vec<f64> = model.variables.iter().map(|v| v.lb[0]).collect();
         let hi: Vec<f64> = model.variables.iter().map(|v| v.ub[0]).collect();
-        self.last = RefCell::new(None);
-        self.solve(x, &lo, &hi, time)?;
-        let last = self.last.take()?;
+        if lo.is_empty() {
+            return Some((vec![0.0; model.constraints.len()], Vec::new()));
+        }
+        let last = self.converged(x, &lo, &hi, time)?;
         let sign = match model.objective_sense {
             ObjectiveSense::Minimize => 1.0,
             ObjectiveSense::Maximize => -1.0,
@@ -459,9 +485,7 @@ impl PounceLocal {
     ) -> Option<Vec<f64>> {
         let mut lo: Vec<f64> = model.variables.iter().map(|v| v.lb[0]).collect();
         let mut hi: Vec<f64> = model.variables.iter().map(|v| v.ub[0]).collect();
-        self.last = RefCell::new(None);
-        self.solve(x, &lo, &hi, time)?;
-        let last = self.last.take()?;
+        let last = self.converged(x, &lo, &hi, time)?;
         let off = |(a, b): (&f64, &f64)| (a - b).abs() > SAME_POINT * b.abs().max(1.0);
         if last.x.iter().zip(x).any(off) {
             return None;
@@ -971,6 +995,23 @@ mod tests {
                 "{name} {value} {r:?}"
             );
         }
+    }
+
+    /// Propagation can fix every variable, and a crossed pair of bounds holds no point.
+    /// POUNCE refuses both as `InvalidProblemDefinition`, which used to end the solve in a
+    /// panic.
+    #[test]
+    fn a_box_without_a_free_variable_is_its_own_point() {
+        let nl = "g3 1 1 0\n 1 0 1 0 0\n 0 1\n 0 0\n 0 1 0\n 0 0 0 1\n 0 0 0 0 0\n 0 1\n 0 0\n \
+                  0 0 0 0 0\nO0 0\no2\nv0\nv0\nb\n0 0 10\nk0\nG0 1\n0 0\n";
+        let m = parse_nl(nl).unwrap();
+        let mut local = PounceLocal::new(&m).unwrap();
+        let second = Duration::from_secs(5);
+        assert_eq!(local.solve(&[1.0], &[3.0], &[3.0], second), Some(vec![3.0]));
+        assert!(local.reduced_costs().is_none(), "POUNCE did not run");
+        assert_eq!(local.solve(&[1.0], &[3.0], &[2.0], second), None);
+        let free = local.solve(&[1.0], &[0.0], &[10.0], second).unwrap();
+        assert!(free[0].abs() < 1e-3, "{free:?}");
     }
 
     #[test]

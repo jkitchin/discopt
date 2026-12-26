@@ -160,7 +160,10 @@ fn at_most(terms: Vec<(usize, f64)>, upper: f64) -> Row {
 
 impl<'a> Master<'a> {
     fn new(of: &'a Search<'a>) -> Self {
-        let deadline = of.opts.time_limit.map(|t| Instant::now() + t);
+        let deadline = of
+            .opts
+            .time_limit
+            .and_then(|t| Instant::now().checked_add(t));
         let base = of.base;
         let mut model = base.clone();
         let arena = &mut model.arena;

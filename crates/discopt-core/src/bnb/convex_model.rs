@@ -1002,6 +1002,12 @@ impl ConvexModel {
                 .collect();
         }
         drop(rules);
+        // The LP reads a number past its infinity as no bound, or as one that nothing meets.
+        if (rows.iter()).any(|r| r.rhs <= -INF || (r.eq && r.rhs >= INF))
+            || (lo[n..].iter().zip(&hi[n..])).any(|(&l, &u)| l >= INF || u <= -INF)
+        {
+            return Ok(None);
+        }
         let mut made = ConvexModel {
             n_vars: n,
             lo,

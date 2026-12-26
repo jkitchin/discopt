@@ -73,6 +73,8 @@ fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     #[cfg(feature = "solver")]
     m.add_function(wrap_pyfunction!(solver_bindings::solve_model_py, m)?)?;
     #[cfg(feature = "solver")]
+    m.add_function(wrap_pyfunction!(solver_bindings::is_rounded_py, m)?)?;
+    #[cfg(feature = "solver")]
     m.add_function(wrap_pyfunction!(solver_bindings::solve_if_convex_py, m)?)?;
     #[cfg(feature = "solver")]
     m.add_function(wrap_pyfunction!(solver_bindings::plainly_nonconvex_py, m)?)?;

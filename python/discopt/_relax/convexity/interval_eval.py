@@ -90,13 +90,15 @@ def evaluate_interval(
 
 class _IntervalTrace:
     """What :func:`evaluate_interval_traced` records: the nodes that took a
-    no-rule fallback, and the nodes that failed on their domain (#2402)."""
+    no-rule fallback, and the nodes that failed on their domain (#2402). ``point`` is
+    the flat point the box is, or ``None`` for a box with an open side."""
 
-    __slots__ = ("no_rule", "domain")
+    __slots__ = ("no_rule", "domain", "point")
 
-    def __init__(self) -> None:
+    def __init__(self, point: Optional[np.ndarray] = None) -> None:
         self.no_rule: list[str] = []
         self.domain: list[str] = []
+        self.point = point
 
 
 #: The trace :func:`_no_rule` and :func:`_eval` record into while
@@ -126,14 +128,68 @@ def evaluate_interval_traced(
     an expression holding a no-rule atom AND a domain failure elsewhere reports
     both. A node whose operand is unbounded is not a domain failure: in
     ``log(custom(x))`` only ``custom`` is reported.
+
+    At a point, an argument whose enclosure reaches past the edge of the atom's domain
+    only by rounding is held to the domain (:func:`_held_to_domain`).
     """
-    trace = _IntervalTrace()
+    trace = _IntervalTrace(_point_of(model, box or {}))
     token = _NO_RULE_TRACE.set(trace)
     try:
         enc = evaluate_interval(expr, model, box)
     finally:
         _NO_RULE_TRACE.reset(token)
     return enc, trace.no_rule, trace.domain
+
+
+def _point_of(model: Optional[Model], box: dict) -> Optional[np.ndarray]:
+    """The columns of ``model`` in flat order, when ``box`` is one point."""
+    if model is None or not model._variables:
+        return None
+    sides = [box.get(v) for v in model._variables]
+    if any(b is None or not np.array_equal(b.lo, b.hi) for b in sides):
+        return None
+    return np.concatenate([np.asarray(b.lo, dtype=np.float64).ravel() for b in sides])
+
+
+#: The closed domain of the first argument of the functions that have a value on its edge.
+_CLOSED_DOMAIN = {
+    "sqrt": (0.0, np.inf),
+    "entropy": (0.0, np.inf),
+    "centropy": (0.0, np.inf),
+    "asin": (-1.0, 1.0),
+    "acos": (-1.0, 1.0),
+    "acosh": (1.0, np.inf),
+}
+
+
+def _held_to_domain(
+    arg: Expression, enc: Interval, domain: tuple[float, float], model: Optional[Model]
+) -> Interval:
+    """``enc``, the enclosure of ``arg``, cut at ``domain`` where the exact value lies in it.
+
+    ``sqrt((x - 1) + 2)`` has the value 0 at ``x = -1``, and outward rounding encloses its
+    argument by ``[-4e-16, 4e-16]``: past the domain, so an unbounded enclosure of a
+    function that is evaluated without any error. Exact arithmetic decides which side of
+    the edge the argument is on. Only the part outside is cut. The rest stays as wide as
+    the rounding, so an argument that cancels large terms still has its error.
+    """
+    trace = _NO_RULE_TRACE.get()
+    if trace is None or trace.point is None:
+        return enc
+    first, last = domain
+    over = ((enc.lo < first) & (enc.hi >= first)) | ((enc.hi > last) & (enc.lo <= last))
+    if not np.any(over):
+        return enc
+    from discopt.validation.exact import exact_interval, row_count
+
+    if row_count(arg) != enc.lo.size:
+        return enc
+    lo, hi = np.array(enc.lo, dtype=np.float64), np.array(enc.hi, dtype=np.float64)
+    for k in np.flatnonzero(over):
+        value = exact_interval(model, arg, trace.point, trace.point, row=int(k))
+        if value is not None and first <= value[0] and value[1] <= last:
+            lo.flat[k], hi.flat[k] = max(lo.flat[k], first), min(hi.flat[k], last)
+    return Interval(lo, hi)
 
 
 def _no_rule(shape, what: str) -> Interval:
@@ -351,7 +407,7 @@ def _eval_impl(expr: Expression, model: Optional[Model], box: dict, cache: dict)
         if expr.op == "/":
             return left / right
         if expr.op == "**":
-            return _eval_power(expr, left, right)
+            return _eval_power(expr, left, right, model)
         return _no_rule(_broadcast_shape(left.lo.shape, right.lo.shape), f"binary {expr.op!r}")
 
     # --- Function calls --------------------------------------------
@@ -788,7 +844,9 @@ def _unbounded(shape) -> Interval:
     )
 
 
-def _eval_power(expr: BinaryOp, left: Interval, right: Interval) -> Interval:
+def _eval_power(
+    expr: BinaryOp, left: Interval, right: Interval, model: Optional[Model] = None
+) -> Interval:
     """Handle ``base ** exponent`` — constant exponent only for v1."""
     if not isinstance(expr.right, (Constant, Parameter)):
         # A variable exponent. ``b**e = exp(e * log(b))`` identically for
@@ -826,6 +884,8 @@ def _eval_power(expr: BinaryOp, left: Interval, right: Interval) -> Interval:
             return Interval.point(1.0) / left ** (-n_int)
         return left**n_int
     # Fractional: base must be nonneg; use exp(n log(x)).
+    if n > 0:
+        left = _held_to_domain(expr.left, left, (0.0, np.inf), model)
     if np.any(left.lo < 0):
         return _unbounded(left.lo.shape)
     return iv.exp(Interval.point(n) * iv.log(left))
@@ -936,6 +996,9 @@ def _eval_function_call(
     if not expr.args:
         return _no_rule((), f"function {expr.func_name!r} with no arguments")
     args = [_eval(a, model, box, cache) for a in expr.args]
+    domain = _CLOSED_DOMAIN.get(expr.func_name)
+    if domain is not None:
+        args[0] = _held_to_domain(expr.args[0], args[0], domain, model)
 
     known = function_interval(expr.func_name, args)
     if known is not None:
@@ -1079,13 +1142,14 @@ def _norm_interval(name: str, arg: Interval) -> Interval:
 
     For a 0-d or 1-D argument (the vector p-norm of the tape lowering) the
     enclosure is composed from outward-rounded interval operations on
-    ``|arg_i|``: exact composition for ``p`` in {1, 2, inf}, and the
-    norm-equivalence sandwich ``||x||_inf <= ||x||_p <= ||x||_1`` for any other
-    ``p >= 1``. A 2-D argument is ``jnp.linalg.norm``'s induced MATRIX norm,
-    which the entrywise bounds above do NOT enclose (``||I_3||_2 = 1`` while the
-    entrywise 2-norm is ``sqrt(3)``); it gets :func:`_matrix_norm_interval` for
-    ``p`` in {1, 2, inf} (#1903) and ``[0, +inf)`` -- true of every norm --
-    otherwise, as does anything of more dimensions.
+    ``|arg_i|``: exact composition for ``p`` in {1, 2, inf}, and for any other
+    ``p >= 1`` the norm of the ends, which it is monotone in, inside the
+    norm-equivalence sandwich ``||x||_inf <= ||x||_p <= ||x||_1``. A 2-D
+    argument is ``jnp.linalg.norm``'s induced MATRIX norm, which the entrywise
+    bounds above do NOT enclose (``||I_3||_2 = 1`` while the entrywise 2-norm is
+    ``sqrt(3)``); it gets :func:`_matrix_norm_interval` for ``p`` in {1, 2, inf}
+    (#1903) and ``[0, +inf)`` -- true of every norm -- otherwise, as does
+    anything of more dimensions.
     """
     lo_arr = np.asarray(arg.lo, dtype=np.float64)
     if (
@@ -1123,8 +1187,27 @@ def _norm_interval(name: str, arg: Interval) -> Interval:
         one = one + part
     if p == 1.0:
         return one
-    # ||x||_inf <= ||x||_p <= ||x||_1 for every p >= 1.
-    return Interval(np.asarray(np.max(a_lo)), np.asarray(one.hi))
+    if not (np.isfinite(p) and np.all(np.isfinite(a_hi))):
+        # ||x||_inf <= ||x||_p <= ||x||_1 for every p >= 1.
+        return Interval(np.asarray(np.max(a_lo)), np.asarray(one.hi))
+    return Interval(
+        np.maximum(_p_norm_at(a_lo, p).lo, np.max(a_lo)),
+        np.minimum(_p_norm_at(a_hi, p).hi, one.hi),
+    )
+
+
+def _p_norm_at(a: np.ndarray, p: float) -> Interval:
+    """Enclosure of ``||a||_p`` for one vector ``a >= 0``, scaled by its largest entry."""
+    top = float(np.max(a))
+    if top == 0.0:
+        return Interval.point(np.asarray(0.0))
+    scale, order = Interval.point(np.asarray(top)), Interval.point(np.asarray(p))
+    acc = Interval.point(np.asarray(1.0))  # the largest entry itself
+    for v in np.delete(a, int(np.argmax(a))):
+        if v > 0.0:
+            ratio = Interval.point(np.asarray(v)) / scale
+            acc = acc + (ratio ** int(p) if p == int(p) else iv.exp(order * iv.log(ratio)))
+    return scale * iv.exp(iv.log(acc) / order)
 
 
 def _registered_interval(name, expr, model, box, cache):

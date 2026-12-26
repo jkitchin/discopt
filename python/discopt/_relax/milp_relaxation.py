@@ -226,6 +226,8 @@ def equilibrate_relaxation_lp(
 
     A = sp.csr_matrix(A_ub).astype(np.float64).copy()
     m, n = A.shape
+    if 0 in (m, n):  # nothing to scale, and scipy has no maximum of nothing
+        return np.asarray(c, dtype=np.float64), A_ub, b_ub, bounds, np.ones(n)
     col_scale = np.ones(n)
     row_scale = np.ones(m)
     # Columns we are allowed to scale: continuous only (integer cols stay at 1).

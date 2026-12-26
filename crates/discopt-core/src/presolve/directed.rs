@@ -428,6 +428,27 @@ pub fn lib_up(v: f64) -> f64 {
     next_up(v + LIB_ULPS * f64::EPSILON * v.abs())
 }
 
+/// [`lib_down`] for a function that comes out as 0 only where it is 0, as `atan` at 0 and
+/// `log` at 1 do (an exponential also does where it underflows).
+#[inline]
+pub fn lib_down_exact0(v: f64) -> f64 {
+    if v == 0.0 {
+        v
+    } else {
+        lib_down(v)
+    }
+}
+
+/// [`lib_up`] for a function that comes out as 0 only where it is 0.
+#[inline]
+pub fn lib_up_exact0(v: f64) -> f64 {
+    if v == 0.0 {
+        v
+    } else {
+        lib_up(v)
+    }
+}
+
 /// Widen `v` down by a margin relative to `|v| + scale`, for a quantity whose
 /// error is absolute at magnitude `scale` (e.g. an argument shifted by a rounded
 /// `pi`, or a `1 - p` that lost digits).

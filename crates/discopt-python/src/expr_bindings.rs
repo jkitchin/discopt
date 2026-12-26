@@ -2482,7 +2482,7 @@ fn get_class_name(obj: &Bound<'_, PyAny>) -> PyResult<String> {
 
 /// Converted nodes keyed by Python object identity. Each entry holds a reference to
 /// its object, so no address in the map can be freed and reused while it is alive.
-type ExprMemo<'py> = std::collections::HashMap<isize, (Bound<'py, PyAny>, ExprId)>;
+type ExprMemo<'py> = std::collections::HashMap<(isize, bool), (Bound<'py, PyAny>, ExprId)>;
 
 fn parse_binop(s: &str) -> PyResult<BinOp> {
     Ok(match s {
@@ -2578,21 +2578,22 @@ fn convert_expr<'py>(
         Func(MathFunc),
         Index(IndexSpec),
         MatMul,
-        Sum(Option<usize>),
+        Sum(Option<Vec<usize>>),
         SumOver,
     }
+    // The flag: whether the node's rank decides what one above it stands for.
     enum Task<'py> {
-        Visit(Bound<'py, PyAny>),
-        Build(Bound<'py, PyAny>, Pending, usize),
+        Visit(Bound<'py, PyAny>, bool),
+        Build(Bound<'py, PyAny>, bool, Pending, usize),
     }
 
-    let mut tasks: Vec<Task<'py>> = vec![Task::Visit(obj.clone())];
+    let mut tasks: Vec<Task<'py>> = vec![Task::Visit(obj.clone(), false)];
     let mut values: Vec<ExprId> = Vec::new();
     while let Some(task) = tasks.pop() {
         match task {
-            Task::Visit(node) => {
+            Task::Visit(node, ranked) => {
                 let key = node.as_ptr() as isize;
-                if let Some((_, id)) = memo.get(&key) {
+                if let Some((_, id)) = memo.get(&(key, ranked)) {
                     values.push(*id);
                     continue;
                 }
@@ -2623,12 +2624,15 @@ fn convert_expr<'py>(
                             let data = extract_flat_f64(&value_obj)?;
                             let arr: numpy::PyReadonlyArrayDyn<f64> = value_obj.extract()?;
                             let shape: Vec<usize> = arr.as_array().shape().to_vec();
-                            let id = if data.len() == 1 {
+                            // One element broadcasts as a scalar does, but for the rank: below
+                            // an axis sum, a product or an index it stays an array.
+                            // `sum([[2.0]] * y, axis=0)` was the sum of all of `y`.
+                            let id = if data.len() == 1 && !(ranked && !shape.is_empty()) {
                                 arena.intern(ExprNode::Constant(data[0]))
                             } else {
                                 arena.intern(ExprNode::ConstantArray(data, shape))
                             };
-                            memo.insert(key, (node, id));
+                            memo.insert((key, ranked), (node, id));
                             values.push(id);
                             continue;
                         }
@@ -2673,8 +2677,8 @@ fn convert_expr<'py>(
                             (Pending::MatMul, vec![left, right])
                         }
                         "SumExpression" => {
-                            let axis: Option<usize> = node.getattr("axis")?.extract()?;
-                            (Pending::Sum(axis), vec![node.getattr("operand")?])
+                            let axes = sum_axes(&node.getattr("axis")?)?;
+                            (Pending::Sum(axes), vec![node.getattr("operand")?])
                         }
                         "SumOverExpression" => {
                             let terms: Vec<Bound<'py, PyAny>> = node.getattr("terms")?.extract()?;
@@ -2686,10 +2690,16 @@ fn convert_expr<'py>(
                             )))
                         }
                     };
-                tasks.push(Task::Build(node, pending, children.len()));
-                tasks.extend(children.into_iter().rev().map(Task::Visit));
+                let below = match &pending {
+                    Pending::Index(_) | Pending::MatMul => true,
+                    Pending::Sum(axes) => axes.is_some(),
+                    _ => ranked,
+                };
+                tasks.push(Task::Build(node, ranked, pending, children.len()));
+                let visit = |c| Task::Visit(c, below);
+                tasks.extend(children.into_iter().rev().map(visit));
             }
-            Task::Build(node, pending, n) => {
+            Task::Build(node, ranked, pending, n) => {
                 let mut kids = values.split_off(values.len() - n);
                 let id = match pending {
                     Pending::Bin(op) => arena.intern(ExprNode::BinaryOp {
@@ -2724,15 +2734,22 @@ fn convert_expr<'py>(
                         left: kids[0],
                         right: kids[1],
                     }),
-                    Pending::Sum(axis) => arena.intern(ExprNode::Sum {
+                    Pending::Sum(None) => arena.intern(ExprNode::Sum {
                         operand: kids[0],
-                        axis,
+                        axis: None,
+                    }),
+                    // One node per axis, the last one first: the others keep their places.
+                    Pending::Sum(Some(axes)) => axes.iter().rev().fold(kids[0], |operand, &a| {
+                        arena.intern(ExprNode::Sum {
+                            operand,
+                            axis: Some(a),
+                        })
                     }),
                     Pending::SumOver => arena.intern(ExprNode::SumOver {
                         terms: std::mem::take(&mut kids),
                     }),
                 };
-                memo.insert(node.as_ptr() as isize, (node, id));
+                memo.insert((node.as_ptr() as isize, ranked), (node, id));
                 values.push(id);
             }
         }
@@ -2967,6 +2984,34 @@ fn parse_objective_sense(s: &str) -> PyResult<ObjectiveSense> {
             "Unknown objective sense: '{s}'. Expected 'minimize' or 'maximize'."
         ))),
     }
+}
+
+/// The axes of a `SumExpression` in ascending order, or `None` for a full reduction. The
+/// modelling layer counts them from the front wherever it knows the operand's shape.
+fn sum_axes(axis: &Bound<'_, PyAny>) -> PyResult<Option<Vec<usize>>> {
+    if axis.is_none() {
+        return Ok(None);
+    }
+    let axes: Vec<isize> = match axis.extract::<isize>() {
+        Ok(a) => vec![a],
+        Err(_) => axis.extract()?,
+    };
+    let mut axes = axes
+        .into_iter()
+        .map(usize::try_from)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| {
+            PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+                "sum(axis={axis}) of an expression whose shape is not known"
+            ))
+        })?;
+    axes.sort_unstable();
+    if axes.windows(2).any(|a| a[0] == a[1]) {
+        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+            "sum(axis={axis}) names an axis twice"
+        )));
+    }
+    Ok(Some(axes))
 }
 
 /// Read a Python expression's `.shape` as a list of axis lengths.
