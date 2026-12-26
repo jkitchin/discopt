@@ -49,6 +49,8 @@ def _on(monkeypatch):
         monkeypatch.delenv(name)
     monkeypatch.setenv("DISCOPT_SPATIAL_CRATE", "1")
     monkeypatch.setenv("DISCOPT_LINEAR_CRATE", "1")
+    # Asked before the spatial class; its own tests are in test_convex_crate_route.py.
+    monkeypatch.setenv("DISCOPT_CONVEX_CRATE", "0")
 
 
 @pytest.fixture
@@ -225,22 +227,23 @@ def test_each_flag_takes_its_own_class(crate, monkeypatch):
         assert [c for c, _ in crate] == [on]
 
 
-def test_linear_and_spatial_are_on_by_default(crate, monkeypatch):
+def test_the_classes_are_on_by_default(crate, monkeypatch):
     for which in S._CRATE_CLASSES:
         monkeypatch.delenv(flag_of(which), raising=False)
     for build in (_milp, _nonconvex, _convex):
         assert build().solve(time_limit=30).gap_certified
-    assert [which for which, _ in crate] == ["linear", "spatial"]
+    # The spatial model is first asked whether it is convex.
+    assert [which for which, _ in crate] == ["linear", "convex", "spatial", "convex"]
     crate.clear()
     for which in S._CRATE_CLASSES:
         monkeypatch.setenv(flag_of(which), "0")
-    for build in (_milp, _nonconvex):
+    for build in (_milp, _nonconvex, _convex):
         assert build().solve(time_limit=30).gap_certified
     assert crate == []
 
 
-def test_a_convex_model_keeps_its_routes(crate, monkeypatch):
-    """The spatial flag alone leaves it to the default; the convex flag asks first."""
+def test_a_convex_model_is_not_searched_as_a_nonconvex_one(crate, monkeypatch):
+    """The spatial flag alone leaves it to the earlier route; the convex flag asks first."""
     r = _convex().solve(time_limit=30)
     assert crate == [] and r.gap_certified and r.constraint_duals
     monkeypatch.setenv("DISCOPT_CONVEX_CRATE", "1")

@@ -26,6 +26,9 @@ import numpy as np
 import pytest
 from discopt._relax import soc_outer as SO
 
+# These look inside the convex route that the Rust crate stands in for (#2914).
+pytestmark = pytest.mark.usefixtures("other_routes")
+
 FLAG = "DISCOPT_OA_SOC_OUTER"
 DATA = Path(__file__).parent / "data" / "issue_2059"
 

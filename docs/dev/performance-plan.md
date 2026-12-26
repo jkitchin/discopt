@@ -32315,8 +32315,11 @@ The LP change also reaches MILPs and the default routes. The 38 MIPLIB and 76 no
 
 Over the permuted files the crate proves 57 and the earlier route 45 of 92 solves. That set was picked for having changed sides, so it says who wins there and nothing about the class.
 
-**Decision: `convex` stays an opt-in.** Bar 1 of section 5 allows no certified model to become uncertified, and `p_ball_30b_5p_2d_m`, `rsyn0820m04m` and `rsyn0840m03m` do: in 5, 4 and 2 of 5 orders, and in 8 of 9 repeats. Bar 2 holds: as many proofs, 0.72 of the wall. What
-would change it: those three, or the owner accepting them for the seven gained, as with `rsyn0840m03m` in #2895.
+**Decision: `convex` is ON, with three losses the owner accepted** (2026-12-26). Bar 1 of section 5 allows no certified model to become uncertified, and `p_ball_30b_5p_2d_m`, `rsyn0820m04m` and `rsyn0840m03m` do: in 5, 4 and 2 of 5 orders, and in 8 of
+9 repeats. So the panel alone did not graduate the flag; the owner did, knowing the three, for the seven gained and 0.72 of the wall. Bar 2 holds. `DISCOPT_CONVEX_CRATE=0` keeps the earlier route.
+
+**What the test suite led to.** 91 tests failed with the flag on. All look at the route by name, or for a hook or a part of it that no longer runs, and now ask for that route; two of them (`test_1775_g2_7_cuttingplane`) compare the value to 1e-5, and the crate's is 1.7e-5 off,
+within the gap of 1e-4. What they guard was checked on the crate: 27 models of #1543 with their box moved by 1e3 to 1e6 are certified at the right value by both arms, and the objective of #1551 that floats cannot resolve is not certified. Both have a test there.
 
 **Tried and left out.** *Giving the tree up from 300 nodes on instead of 1,000, with no regard to the gap*: 107 against 106 proved of the 194, but 7 % slower on the 105 both prove. *A support row also where the row does not cut the box*: the presolve drops
 them all.

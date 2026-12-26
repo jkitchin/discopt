@@ -82,14 +82,15 @@ The release procedure that produces these entries is documented in
   discopt from source now needs Rust 1.89; `maturin develop --release --features
   pyo3/extension-module` builds without that solver. The point is checked again on the declared model.
   `THIRD_PARTY_NOTICES.md` now lists the Rust crates in the extension with their licenses.
-- **`DISCOPT_CONVEX_CRATE=1` sends integer models that the Rust solver proves convex to its LP/NLP branch and bound (#2610).** Off by
-  default: over 371 convex MINLPLib models at 30 s it proves 282 where the default proves 281, in 0.72 of the time, but three
-  models lose their proof (#2914). Fixed on the way, for every solve: the warm dual simplex could cycle on nearly empty columns, bound propagation took time
+- **Integer models that the Rust solver proves convex go to its LP/NLP branch and bound by default (#2610, #2914).** Over 371 convex
+  MINLPLib models at 30 s it proves 282 where the earlier route proves 281, in 0.72 of the time. Three models that the earlier route
+  proves in 14 to 30 s mostly stay open at that limit (`p_ball_30b_5p_2d_m`, `rsyn0820m04m`, `rsyn0840m03m`). `DISCOPT_CONVEX_CRATE=0`
+  brings the earlier route back. Fixed on the way, for every solve: the warm dual simplex could cycle on nearly empty columns, bound propagation took time
   quadratic in the length of a sum, and `rust_time + python_time` was not `wall_time` where presolve reduced the model.
 - **`time_to_first_feasible` is told for a solve by the Rust crate (#2914).** `result.solver_stats["heuristics"]` had `None` for it.
 - **`Model.solve()` solves MILPs and nonconvex models with the Rust crate by default (#2610).** On 138 models at 30 s
   (38 of MIPLIB, 100 of MINLPLib) it proves 88 where the earlier routes prove 86, in 0.96 of the time on the linear ones and 0.65 on the others, and
-  no value or bound was wrong. Convex models, LPs, products of 0/1 variables and models with `register_function` terms keep their routes, and so does a
+  no value or bound was wrong. LPs, products of 0/1 variables and models with `register_function` terms keep their routes, and so does a
   call with an option that the crate does not have, such as a callback or `deterministic`. `DISCOPT_LINEAR_CRATE=0` and
   `DISCOPT_SPATIAL_CRATE=0` bring the earlier routes back.
 - **Some nonconvex quadratic models are settled without a search.** A continuous model whose objective and

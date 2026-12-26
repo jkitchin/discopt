@@ -161,6 +161,7 @@ _CASES = [
 
 
 @pytest.mark.parametrize("name, offset", _CASES)
+@pytest.mark.usefixtures("other_routes")
 def test_translated_real_instance_keeps_its_certificate(name, offset, route_spy):
     base = from_nl(str(_path(name)))
     ref = base.solve(time_limit=60)

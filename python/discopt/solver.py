@@ -46180,18 +46180,18 @@ _CRATE_CLASSES = {
 
 
 def _crate_classes_on() -> list[str]:
-    """The classes of :data:`_CRATE_CLASSES` whose flag is on: ``linear`` and ``spatial``.
+    """The classes of :data:`_CRATE_CLASSES` whose flag is on, by default all three.
 
     ``=0`` and an extension without the crate run the routes a class stands in for, which
-    stay. ``convex`` is an opt-in: over all 371 such MINLPLib models the crate proves as many
-    as the route it replaces (282 and 281) in 0.72 of the time, but three lose their proof
-    in most repeats (``p_ball_30b_5p_2d_m``, ``rsyn0820m04m``, ``rsyn0840m03m``), and it goes
-    on when they do not. The benchmarks: sections 265 and 267 of
+    stay. ``convex``: over all 371 such MINLPLib models the crate proves as many as the route
+    it replaces (282 and 281) in 0.72 of the time. Three lose their proof at 30 s in most
+    repeats (``p_ball_30b_5p_2d_m``, ``rsyn0820m04m``, ``rsyn0840m03m``), which the owner
+    accepted. The benchmarks: sections 265 and 267 of
     ``docs/dev/performance-plan.md``.
     """
     on = {
         "linear": _env_flag("DISCOPT_LINEAR_CRATE", default=True),
-        "convex": _env_flag("DISCOPT_CONVEX_CRATE", default=False),
+        "convex": _env_flag("DISCOPT_CONVEX_CRATE", default=True),
         "spatial": _env_flag("DISCOPT_SPATIAL_CRATE", default=True),
     }
     return [which for which in _CRATE_CLASSES if on[which]]

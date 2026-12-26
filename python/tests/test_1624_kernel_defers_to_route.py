@@ -48,6 +48,7 @@ def _known_optimum() -> float:
     return float(known_optimum("clay0303hfsg"))
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_routed_kernel_eligible_model_goes_to_the_route(tree_calls, monkeypatch):
     """clay0303hfsg is kernel-eligible AND routed: the route, not the kernel, runs.
 

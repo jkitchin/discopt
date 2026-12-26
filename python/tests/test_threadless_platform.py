@@ -101,6 +101,7 @@ def _miqp() -> dm.Model:
     return m
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_miqp_reaches_the_same_optimum_without_threads() -> None:
     """The serial route must certify the same optimum as the parallel one.
 
