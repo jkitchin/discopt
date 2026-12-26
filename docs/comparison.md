@@ -292,3 +292,26 @@ Key differences from discopt:
 | Differentiable optimization | **discopt** (nonconvex), **cvxpylayers** (convex) | — | Depends on convexity |
 | Research / extensible solver | **discopt** or **SCIP** | — | Python-accessible vs. C plugins |
 | Teaching / prototyping | **CVXPY** (convex), **discopt** (nonconvex) | JuMP | Simplest APIs |
+
+## Performance on MINLPLib
+
+discopt 0.18.0 against SCIP 10.0 on all 1,610 MINLPLib instances, 30 s each, one
+thread. An instance counts as solved when the solver proves it optimal (or
+infeasible) and the answer agrees with `minlplib.solu`; a wrong answer counts as
+unsolved. discopt solved 823 with no wrong answer, SCIP 833 with 8 wrong. Measured
+on `60ef97997` and `145bd4c44` (they differ by two docstring lines); the figures are
+redrawn at each release
+(`docs/dev/minlplib-benchmark-runbook.md` §7).
+
+Solve time, from each solver's own clock:
+
+![Performance profile, solve time](_static/benchmarks/minlplib_performance_profile_solve.png)
+
+![Data profile, solve time](_static/benchmarks/minlplib_data_profile_solve.png)
+
+Process wall time, which also charges interpreter start-up, the import and the
+model read (about 0.37 s per instance for discopt and 0.10 s for SCIP):
+
+![Performance profile, wall time](_static/benchmarks/minlplib_performance_profile_wall.png)
+
+![Data profile, wall time](_static/benchmarks/minlplib_data_profile_wall.png)
