@@ -1426,18 +1426,21 @@ def test_an_extension_that_cannot_look_for_rounded_factors_says_so(monkeypatch):
         assert not _repr_cache.rounds_a_factor(m, None)
 
 
-def test_a_jacobian_that_fails_is_reported(caplog):
+def test_a_jacobian_that_fails_is_reported(caplog, monkeypatch):
     from discopt._relax._fallback import FALLBACK_WARNINGS
     from discopt.validation import feasibility
 
-    class Broken:
-        def evaluate_jacobian(self, x):
-            raise ZeroDivisionError("no slope")
+    def broken(*_):
+        raise ZeroDivisionError("no slope")
 
+    m = dm.Model("broken")
+    x = m.integer("x", lb=0, ub=3)
+    m.subject_to(2 * x <= 4)
+    m.minimize(x)
+    monkeypatch.setattr(feasibility, "screen_jacobian", broken)
     FALLBACK_WARNINGS.seen.clear()
     with caplog.at_level("WARNING"):
-        blind = feasibility._rows_that_lose_units(Broken(), np.zeros(2), np.zeros(3))
-    assert blind.tolist() == [False] * 3
+        assert feasibility.check_constraints(m, np.array([2.0])).ok
     assert "ZeroDivisionError" in caplog.text
 
 

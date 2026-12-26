@@ -921,9 +921,11 @@ def screen_jacobian(evaluator, x_flat: np.ndarray):
     return np.asarray(evaluator.evaluate_jacobian(x_flat), dtype=np.float64)
 
 
-def _row_scales_and_gradients(evaluator, x_flat: np.ndarray, rows: np.ndarray, box=None):
+def _row_scales_and_gradients(
+    evaluator, x_flat: np.ndarray, rows: np.ndarray, box=None, jacobian=None
+):
     """``(max_j |J_ij| * |x_j|, gradient norm, max_j |J_ij|)`` for the given rows, or
-    ``(None, None, None)``.
+    ``(None, None, None)``. ``jacobian`` is the one at ``x_flat``, where it is known.
 
     The middle entry is the improving-move norm when ``box`` is given (#1284),
     else the plain sup-norm; the last is always the plain sup-norm, which holds
@@ -949,7 +951,7 @@ def _row_scales_and_gradients(evaluator, x_flat: np.ndarray, rows: np.ndarray, b
     full form would reject.
     """
     try:
-        J = screen_jacobian(evaluator, x_flat)
+        J = screen_jacobian(evaluator, x_flat) if jacobian is None else jacobian
     except Exception as exc:  # noqa: BLE001 - reported, not swallowed
         logger.debug("feasibility: Jacobian unavailable, using the stricter bound: %s", exc)
         return None, None, None
@@ -969,28 +971,64 @@ def _row_scales_and_gradients(evaluator, x_flat: np.ndarray, rows: np.ndarray, b
     return sub, improving_gradient_norms(J_rows, x_flat, lb, ub, direction, int_mask), plain
 
 
-def _rows_that_lose_units(evaluator, x_flat: np.ndarray, val: np.ndarray) -> np.ndarray:
-    """Rows whose terms are so large at ``x_flat`` that the sign of their residual ``val``
-    says nothing: ``val`` is within the rounding of terms at which floating point resolves
-    no more than :data:`ABS_TOL`."""
-    try:
-        J = screen_jacobian(evaluator, x_flat)
-    except Exception as exc:  # noqa: BLE001 - reported, not swallowed
-        from discopt._relax._fallback import warn_fallback_once
+#: Roundings of its largest term by which floating point may be off on a row: a row of a
+#: thousand terms is off by about as many units in the last place.
+ROW_ROUNDINGS = 2.0**10
 
-        warn_fallback_once(
-            "the Jacobian at a point to be verified",
-            exc,
-            "rows that hold only because floating point loses whole units are not looked for",
-        )
-        return np.zeros(val.size, dtype=bool)
+
+def _every_column_has_room(x: np.ndarray, layout: ColumnLayout) -> bool:
+    """Whether every column can make up for the rounding of its own term: a move by
+    :data:`FEASIBLE_DISTANCE_TOL` either way is in its box, and is more than that rounding.
+    Then there is no row for :func:`_rows_that_rounding_decides`, and no Jacobian to take."""
+    if layout.is_int.any() or layout.lb.size != x.size:
+        return False
+    room = np.minimum(x - layout.lb, layout.ub - x)
+    most = FEASIBLE_DISTANCE_TOL / (ROW_ROUNDINGS * _EPS / 2)
+    return bool(np.all((room >= FEASIBLE_DISTANCE_TOL) & (np.abs(x) <= most)))
+
+
+def _rows_that_rounding_decides(
+    J, x_flat: np.ndarray, val: np.ndarray, sense_code: np.ndarray, layout: ColumnLayout
+) -> np.ndarray:
+    """Rows whose verdict is within the rounding of their terms at ``x_flat``: their
+    violation, from the residual ``val``, and :func:`feasible_distance_cap` are no further
+    apart than that.
+
+    ``2^53 x + z - 2^53 y <= 0`` is 0 at ``x = y = z = 1``, and exactly 1. ``3 x >= 1e6`` is 0
+    at ``x = fl(1e6 / 3)``, and exactly ``-6e-11``: with that ``x`` at its upper bound no point
+    of the model meets the row (#2927)."""
+    decided = np.zeros(val.size, dtype=bool)
     if J.ndim != 2 or J.shape[0] < val.size or 0 in J.shape:
-        return np.zeros(val.size, dtype=bool)
+        return decided
     scales, _ = _jacobian_row_scales_checked(J[: val.size, :], x_flat)
-    # A row of a thousand such terms is off by about as many units in the last place.
     with np.errstate(invalid="ignore"):
-        unit = scales * 2.0**-53
-        return np.asarray((unit > ABS_TOL) & (np.abs(val) <= 2.0**10 * unit))
+        off = ROW_ROUNDINGS * _EPS / 2 * scales
+        over = np.where(sense_code == 1, val, np.where(sense_code == 2, -val, np.abs(val))) + off
+        rows = np.flatnonzero((over > 0.0) & (off > SMALL_ROW_ABS_FLOOR))
+    if rows.size:
+        # An equality may have to fall or to rise, by a sign that the rounding can hide.
+        falls, rises = _distance_caps(J[rows, :], x_flat, layout)
+        may_fall = (sense_code[rows] == 1) | ((sense_code[rows] == 3) & (val[rows] >= -off[rows]))
+        may_rise = (sense_code[rows] == 2) | ((sense_code[rows] == 3) & (val[rows] <= off[rows]))
+        cap = np.minimum(np.where(may_fall, falls, np.inf), np.where(may_rise, rises, np.inf))
+        decided[rows] = over[rows] > cap
+    return decided
+
+
+def _distance_caps(J_rows, x_flat: np.ndarray, layout: ColumnLayout) -> tuple:
+    """:func:`feasible_distance_cap` of rows whose body must fall, and must rise."""
+    plain = jacobian_row_gradient_norms(J_rows)
+    if layout.lb.size != np.asarray(x_flat).size:
+        both = feasible_distance_cap(plain, None, plain)
+        return both, both
+    lb, ub, ints = layout.lb.copy(), layout.ub.copy(), layout.is_int.copy()
+
+    def cap(way: float) -> np.ndarray:
+        to = np.full(plain.size, way)
+        norms = improving_gradient_norms(J_rows, x_flat, lb, ub, to, ints)
+        return feasible_distance_cap(norms, None, plain)
+
+    return cap(1.0), cap(-1.0)
 
 
 def check_constraints(
@@ -1129,12 +1167,22 @@ def _row_verdicts(
     viol[undefined] = np.inf
     if layout is None:
         layout = column_layout(model)
-    # And the rows that hold in floating point because it loses whole units there:
-    # ``2^53 x + z - 2^53 y <= 0`` is 0 at ``x = y = z = 1``, and exactly 1.
+    # And the rows whose verdict a rounding could change.
     blind = np.zeros(n_rows, dtype=bool)
-    if layout.is_int.any():
-        blind = judged & (viol <= 0.0) & _rows_that_lose_units(evaluator, x_flat, val)
-        direction[blind] = np.where(sense_code[blind] == 2, -1.0, 1.0)
+    jacobian = None
+    if n_rows and not _every_column_has_room(x_flat, layout):
+        try:
+            jacobian = screen_jacobian(evaluator, x_flat)
+        except Exception as exc:  # noqa: BLE001 - reported, not swallowed
+            from discopt._relax._fallback import warn_fallback_once
+
+            warn_fallback_once(
+                "the Jacobian at a point to be verified",
+                exc,
+                "rows that hold only because of a rounding are not looked for",
+            )
+        else:
+            blind = judged & _rows_that_rounding_decides(jacobian, x_flat, val, sense_code, layout)
     suspect = np.nonzero(~undefined & ((viol > 0.0) | blind))[0]
     if suspect.size == 0:
         return _RowVerdicts(failed, viol, allowed)
@@ -1146,7 +1194,9 @@ def _row_verdicts(
     box = None
     if lb.size == np.asarray(x_flat).size:
         box = (lb, ub, layout.is_int.copy(), direction[suspect])
-    scales, grad_norms, plain_norms = _row_scales_and_gradients(evaluator, x_flat, suspect, box)
+    scales, grad_norms, plain_norms = _row_scales_and_gradients(
+        evaluator, x_flat, suspect, box, jacobian
+    )
     if scales is None:
         # No Jacobian: no scale estimate, so no cap either (it would be a cap
         # built on nothing). The rows that fail the plain absolute bound are the
@@ -1179,21 +1229,29 @@ def _row_verdicts(
         feasible_distance_cap(grad_norms, None, plain_norms),
     )
     leaning = np.nonzero(
-        shifted | blind[suspect] | (~failed[suspect] & (viol[suspect] > noise_free))
+        shifted | (~failed[suspect] & (blind[suspect] | (viol[suspect] > noise_free)))
     )[0]
     if leaning.size:
         rows = suspect[leaning]
+        if jacobian is None:
+            jacobian = screen_jacobian(evaluator, x_flat)
+        # Which way the row must move is known from its exact residual only.
+        most = ABS_TOL * np.maximum(anchor[rows], scales[leaning])
+        J_rows = jacobian[rows, :]
+        falls, rises = _distance_caps(J_rows, x_flat, layout)
+        caps = np.minimum(most, falls), np.minimum(most, rises)
+        noise = CANCELLATION_RTOL * np.abs(scales[leaning])
+        entries = np.count_nonzero(J_rows) if isinstance(J_rows, np.ndarray) else J_rows.nnz
+        if entries * ENTRY_COST > x_flat.size + n_rows:
+            signed = np.where(sense_code == 2, -val, val)[rows]
+            held, over, most = _rows_that_hold(
+                model, x_flat, row_map, rows, sense_code[rows], signed, caps, noise, layout
+            )
+            at = rows[held]
+            viol[at], allowed[at], failed[at] = over[held], most[held], False
+            rows, caps, noise = rows[~held], (caps[0][~held], caps[1][~held]), noise[~held]
         _rejudge_exactly(
-            model,
-            x_flat,
-            evaluator,
-            rows,
-            noise_free[leaning],
-            g[rows],
-            CANCELLATION_RTOL * np.abs(scales[leaning]),
-            failed,
-            viol,
-            allowed,
+            model, x_flat, evaluator, rows, caps, g[rows], noise, failed, viol, allowed
         )
     return _RowVerdicts(failed, viol, allowed, scaled=True)
 
@@ -1247,13 +1305,82 @@ def recentred_rows_hold(evaluator, x_flat, rows, viol, plain_norms) -> bool:
     return verdict.error is None and not np.any(verdict.failed[rows])
 
 
+#: What :func:`_rejudge_exactly` takes for an entry of a row, some 50 microseconds, over what
+#: :func:`_rows_that_hold` takes for a row or column of the model.
+ENTRY_COST = 20
+
+
+def _rows_that_hold(
+    model, x_flat, row_map, rows, sense, signed, caps, noise, layout
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Which of ``rows`` :func:`_rejudge_exactly` would pass, and the violation and the
+    allowance of each, from one pass over all of them in twice the precision of a double
+    (``crates/discopt-core/src/exact_rows.rs``).
+
+    It says nothing of a row that it does not pass: one that fails, that has a function in
+    it, that is a rewrite of a declared one, or that ``model`` does not have where the
+    evaluator does. The allowance here is never the larger. ``sense`` and ``signed`` are the
+    rows' senses, by code, and residuals as evaluated, above 0 where the row misses."""
+    from discopt._repr_cache import box_query_model_repr, readonly_model_repr, repr_in_model_space
+    from discopt.modeling.core import Constraint
+    from discopt.validation.exact import ROUNDING_SAFETY, UNIT_ROUNDOFF, data_columns
+
+    held, zero = np.zeros(rows.size, dtype=bool), np.zeros(rows.size)
+    nothing = held, zero, zero
+    try:
+        rep = box_query_model_repr(model)
+        if rep is None:
+            rep = readonly_model_repr(model)
+    except Exception as exc:  # noqa: BLE001 - as `_arena_tape`: each node it lacks has its own
+        logger.debug("rows are judged one at a time: %s: %s", type(exc).__name__, exc)
+        return nothing
+    # The evaluator has the model's own constraints first, then the builder's.
+    own = [c for c in model._constraints if isinstance(c, Constraint)]
+    built = int(rep.n_builder_constraints)
+    if int(rep.n_constraints) != len(own) + built or int(rep.n_vars) != x_flat.size:
+        return nothing
+    if layout.lb.size != x_flat.size or not repr_in_model_space(model, rep):
+        return nothing
+    starts = np.fromiter((entry[0] for entry in row_map), dtype=np.int64, count=len(row_map))
+    at = np.searchsorted(starts, rows, side="right") - 1
+    index = np.full(len(row_map), -1, dtype=np.int64)
+    of = np.zeros(len(row_map), dtype=np.int64)
+    for i in np.unique(at).tolist():
+        start, stop, con = row_map[i]
+        if i < len(own):
+            same, there = con is own[i], built + i
+        else:
+            there = i - len(own)
+            same = there < built and "_builder_row" in con.__dict__
+        rewritten = "_row_source" in con.__dict__ or "_declared_row" in con.__dict__
+        if same and not rewritten:
+            if (rep.constraint_sense(there) == "==") == (_sense_str(con) == "=="):
+                index[i], of[i] = there, stop - start
+    residual, error, decimals = rep.exact_rows(
+        np.array(x_flat, dtype=np.float64),
+        data_columns(x_flat, layout.lb, layout.ub),
+        index[at],
+        rows.astype(np.int64) - starts[at],
+        of[at],
+    )
+    with np.errstate(invalid="ignore"):
+        over = np.where(sense == 3, np.abs(residual), np.maximum(residual, 0.0))
+        falls = np.where(sense == 3, residual > 0.0, sense == 1)
+        most = np.minimum(np.where(falls, *caps), SMALL_ROW_ABS_FLOOR)
+        most += ROUNDING_SAFETY * float(UNIT_ROUNDOFF) * decimals
+        agrees = np.abs(residual - signed) <= noise + SMALL_ROW_ABS_FLOOR
+        held = agrees & (over + error <= most)
+    return held, over, most
+
+
 def _rejudge_exactly(
-    model, x_flat, evaluator, rows, noise_free, g_rows, noise, failed, viol, allowed
+    model, x_flat, evaluator, rows, caps, g_rows, noise, failed, viol, allowed
 ) -> None:
-    """Judge each of ``rows`` on its exact residual against ``noise_free`` (#2773),
-    plus the row's own rounding bound (:func:`~discopt.validation.exact.rounding_bound`):
-    a residual of the order of the data's representation error is not evidence. Over
-    integers that is the error of its decimal numbers, and whole ones have none.
+    """Judge each of ``rows`` on its exact residual against ``caps`` (#2773), one array for
+    a row that must fall and one for a row that must rise, plus the row's own rounding
+    bound (:func:`~discopt.validation.exact.rounding_bound`): a residual of the order of
+    the data's representation error is not evidence. That is the error of its decimal
+    numbers, and whole ones have none.
 
     Writes ``failed``, ``viol`` and ``allowed`` in place for every row
     :func:`~discopt.validation.exact.exact_interval` evaluates; leaves the rest as they
@@ -1273,7 +1400,7 @@ def _rejudge_exactly(
     starts = [entry[0] for entry in row_map]
     x_pt = np.asarray(x_flat, dtype=np.float64)
     zero = Fraction(0)
-    for r, cap, g_k, tol_k in zip(rows.tolist(), noise_free.tolist(), g_rows, noise):
+    for r, fall, rise, g_k, tol_k in zip(rows.tolist(), *caps, g_rows, noise):
         at = bisect_right(starts, r) - 1
         if at < 0 or r >= row_map[at][1]:
             continue
@@ -1289,7 +1416,9 @@ def _rejudge_exactly(
         rhs = float(getattr(con, "rhs", 0.0) or 0.0)
         if not math.isfinite(rhs):
             continue
-        found = _rounding(src[0], src[1], rhs, x_pt, x_pt, r - start, src[2])
+        sense = _sense_str(con)
+        falls = sense == "<=" or (sense == "==" and low > Fraction(rhs))
+        found = _rounding(src[0], src[1], rhs, x_pt, x_pt, r - start, src[2], falls)
         if found is None:
             continue
         rounding, explained, still = found
@@ -1300,7 +1429,6 @@ def _rejudge_exactly(
             continue
         low -= Fraction(rhs)
         high -= Fraction(rhs)
-        sense = _sense_str(con)
         if sense == "<=":
             v = max(low, zero)
         elif sense == ">=":
@@ -1309,6 +1437,7 @@ def _rejudge_exactly(
             v = max(low, -high, zero)
         # ``2^53 x + z - 2^53 y >= 1`` at (1, 1, 0) is violated by 1, no rounding.
         # The cap has 16 ulps of room for each column, and an integer at its value has none.
+        cap = float(fall if falls else rise)
         most = Fraction(min(cap, SMALL_ROW_ABS_FLOOR) if still else cap) + explained
         viol[r] = float(v)
         allowed[r] = float(most)
@@ -1917,6 +2046,14 @@ def verify_point(
         res = check_constraints(model, x_flat, evaluator=evaluator, layout=layout)
         if not res.ok:
             return res
+        # A column may be outside its bound by a tolerance, but a row must not hold only
+        # because it is: ``3 x >= 1e6`` holds for ``x`` a hair above its bound
+        # ``fl(1e6 / 3)`` and nowhere in the model (#2927).
+        inside = np.clip(x_flat, layout.lb, layout.ub) if layout.bounds_match else x_flat
+        if not np.array_equal(inside, x_flat):
+            res = check_constraints(model, inside, evaluator=evaluator, layout=layout)
+            if not res.ok:
+                return VerifyResult(False, None, f"{res.reason} (at the point in its bounds)")
         from discopt.validation.domains import domain_check
 
         outside = domain_check(model, evaluator).violated(x_flat, ABS_TOL)
