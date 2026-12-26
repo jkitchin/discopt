@@ -741,9 +741,11 @@ def test_the_saturated_sites_stay_saturated():
 # The behavioural gate                                                        #
 # --------------------------------------------------------------------------- #
 
-#: Instances whose root pump took the budget the search needed (#1153, #2566).
-#: Selected by that measured property (CLAUDE.md §2).
-_COLLAPSE_PANEL = ("heatexch_gen2", "tspn10")
+#: ``tspn10``: its root pump took the budget the search needed (#1153, #2566).
+#: ``heatexch_gen2`` is the other instance of that kind. It is not in the panel because its
+#: points are found by chance on every route, so more time can end worse: jkitchin/discopt#2928.
+#: :func:`test_heatexch_gen2_keeps_a_good_point_with_a_long_budget` holds it to less.
+_PANEL = ("tspn10", "tspn12")
 
 #: A ladder for the general property, over the budgets where #1153's harm lives.
 _LADDER = (5.0, 10.0, 20.0)
@@ -787,7 +789,7 @@ def test_incumbent_quality_is_monotone_in_time_limit():
     ``DISCOPT_HEUR_ENTRY_SHARE`` existed; #2566 retired that flag, and the node count
     under a 5 s and a 10 s wall answered for the machine as much as for the code.
     """
-    _assert_monotone(_COLLAPSE_PANEL + ("tspn12",), _LADDER)
+    _assert_monotone(_PANEL, _LADDER)
 
 
 @pytest.mark.slow
@@ -795,14 +797,26 @@ def test_incumbent_quality_is_monotone_in_time_limit():
 @pytest.mark.requires_rust_solver
 @pytest.mark.skipif(not _DATA.is_dir(), reason="MINLPLib corpus not vendored")
 def test_quality_is_monotone_on_the_crate_route():
-    """The same on the Rust crate, the default since #2610, without ``heatexch_gen2``.
+    """The same on the Rust crate, the default since #2610."""
+    _assert_monotone(_PANEL, (2.5, 5.0, 10.0))
 
-    The crate has a point of that one at 5 s, where the other routes have none, and improves
-    it by searches near it whose turns and lengths go by the clock. Whether one succeeds is
-    chance: four runs ended at 830282, 830282, 825839 and 635838 with 10 s, and at 641338,
-    825080, 830282 and 825594 with 20 s, so more time can end worse. The points of the two
-    others were the same in all four."""
-    _assert_monotone(("tspn10", "tspn12"), (2.5, 5.0, 10.0))
+
+@pytest.mark.slow
+@pytest.mark.correctness
+@pytest.mark.skipif(not _DATA.is_dir(), reason="MINLPLib corpus not vendored")
+@pytest.mark.parametrize(
+    "route", [pytest.param("default", marks=pytest.mark.requires_rust_solver), "older"]
+)
+def test_heatexch_gen2_keeps_a_good_point_with_a_long_budget(route, request):
+    """What holds of #1153 on its own instance while jkitchin/discopt#2928 is open.
+
+    A search without its share of the time has no point here, or 1032993. All 22 runs with
+    20 s, on both routes, ended at 837121 or lower."""
+    if route == "older":
+        request.getfixturevalue("other_routes")
+    objective, minimize = _solve(_DATA / "heatexch_gen2.nl", 20.0)
+    assert minimize
+    assert objective is not None and objective <= 900_000.0
 
 
 def _assert_monotone(names: tuple[str, ...], ladder: tuple[float, ...]) -> None:

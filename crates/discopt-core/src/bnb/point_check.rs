@@ -216,8 +216,9 @@ pub fn is_decimal(v: f64) -> bool {
     v.is_finite() && v.fract() != 0.0 && v.to_bits().trailing_zeros() < SHORT
 }
 
-/// Whether someone wrote `v`: a decimal of at most twelve digits. Of the numbers that come out of
-/// a computation, as `1e6 / 3`, about one in ten thousand looks like one.
+/// Whether someone wrote `v`: a decimal of at most twelve digits. This is a guess. Of the numbers
+/// that come out of a computation, as `1e6 / 3`, about one in ten thousand looks like one, and is
+/// allowed what any decimal in the row is: a few roundings of itself.
 fn is_written(v: f64) -> bool {
     const DIGITS: usize = 12;
     let digits = format!("{v:e}");
@@ -559,14 +560,14 @@ impl<'m> PointCheck<'m> {
             plain = plain.max(g.abs());
             scale = scale.max((g * x[j]).abs());
             if g != 0.0 && !self.is_int[j] {
-                let room = if g * dir > 0.0 {
-                    x[j] - self.lb[j]
+                let (room, next) = if g * dir > 0.0 {
+                    (x[j] - self.lb[j], x[j].next_down())
                 } else {
-                    self.ub[j] - x[j]
+                    (self.ub[j] - x[j], x[j].next_up())
                 };
                 room_sum += g.abs() * (room.max(0.0) / DISTANCE_TOL).min(1.0);
                 // `x = 1.5e16 - 1` has no number of its own: the next ones are 2 apart.
-                let half = (x[j].abs().next_up() - x[j].abs()) / 2.0;
+                let half = (next - x[j]).abs() / 2.0;
                 if half > DISTANCE_TOL {
                     spacing += g.abs() * room.clamp(0.0, half);
                 }
@@ -1234,6 +1235,19 @@ mod tests {
         assert!(ok(0.0, -1.0));
         assert!(!ok(0.0, -3.0));
         assert!(!ok(TOP, -1.0)); // `y` at its lower bound, `x` at its upper one
+
+        // The numbers below `2^54` are 2 apart, and those above it 4.
+        let miss = |sense, op, by: f64| {
+            let power = 54f64.exp2();
+            let bounds = [(0.0, 1e17), (0.0, 4.0)];
+            let m = model(VarType::Integer, bounds, sense, power, |a, x, y| {
+                bin(a, op, x, y)
+            });
+            PointCheck::new(&m).unwrap().check(&[power, by]).is_ok()
+        };
+        let above = [1.0, 2.0, 3.0].map(|by| miss(ConstraintSense::Le, BinOp::Add, by));
+        let below = [1.0, 2.0, 3.0].map(|by| miss(ConstraintSense::Ge, BinOp::Sub, by));
+        assert_eq!((above, below), ([true, false, false], [true, true, false]));
     }
 
     /// `1e-300 exp((2^61 y + 760) - 2^61 y)` at `y = 1`: the argument is 512 in floating point,
