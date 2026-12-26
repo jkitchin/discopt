@@ -31382,4 +31382,5 @@ not need: 0.41 s on a random LP with 3,000 columns and rows. `lagrangian.nonconv
 
 Tests of the search on small models the step settles now opt out of it (fixture `no_shor_step`), those that still passed included: they had stopped testing the search.
 
-**Two things seen in both arms, not looked into.** Some open models return a point that violates a row by about 1e-4 (`popdynm50`, `waterund36`), and `acopf_caseactivsg70k_qcqp` ran 260 s against the 30 s limit.
+**Two things seen in both arms, not looked into.** Some open models return a point that violates a row by about 1e-4 (`popdynm50`, `waterund36`), and `acopf_caseactivsg70k_qcqp` overran the 30 s limit: a separate run spent 218 s in the solve,
+before any engine started. The step skips models of that size. Both are in issue 2921.
