@@ -171,10 +171,10 @@ class _Data:
 
     __slots__ = ("number", "parts", "column")
 
-    def __init__(self, number: Optional[Fraction], parts=(), column=None) -> None:
+    def __init__(self, number: Optional[Fraction], parts=(), column: Optional[int] = None) -> None:
         self.number = number
         self.parts = parts
-        #: ``(k, down, up)``: how far column ``k`` may be from the number that stands for it.
+        #: The column whose value the number is, where the column is free to have another.
         self.column = column
 
 
@@ -184,23 +184,21 @@ def _under(*parts) -> Optional[_Data]:
     return _Data(None, some) if some else None
 
 
-def _decimal_share(root: Optional[_Data], rhs: float, falls: bool) -> tuple[Fraction, Fraction]:
+def _decimal_share(root: Optional[_Data], rhs: float) -> Fraction:
     """How far the row ``root - rhs`` moves, over :data:`UNIT_ROUNDOFF` and to first order,
-    when every decimal number in it is off by a rounding, and how far it ``falls`` (or
-    rises) by the numbers that no float stands for (``_Data.column``).
+    when every decimal number in it is off by a rounding.
 
     A number is off by the same wherever it stands. ``C*x - C*y`` is 0 at ``x == y`` for the
     ``C`` that ``100000000000000.1`` is short for, as it is for the nearest one to it, so a
     miss of 0.4 there is not its rounding."""
     slopes: dict = {}
-    columns: dict = {}
 
-    def add(number: Fraction, slope: Fraction) -> None:
-        key = abs(number)
+    def add(number: Fraction, slope: Fraction, column: Optional[int]) -> None:
+        key = abs(number) if column is None else ("column", column)
         slopes[key] = slopes.get(key, Fraction(0)) + slope * number  # over its size
 
     if _is_decimal(rhs):
-        add(Fraction(rhs), Fraction(-1))
+        add(Fraction(rhs), Fraction(-1), None)
     if root is not None:
         # Every node once, after all that read it.
         order: list[_Data] = []
@@ -218,15 +216,10 @@ def _decimal_share(root: Optional[_Data], rhs: float, falls: bool) -> tuple[Frac
         for node in reversed(order):
             w = weight[id(node)]
             if node.number is not None:
-                add(node.number, w)
-            if node.column is not None:
-                k, down, up = node.column
-                columns[k] = (columns.get(k, (Fraction(0),))[0] + w, down, up)
+                add(node.number, w, node.column)
             for part, slope in node.parts:
                 weight[id(part)] = weight.get(id(part), Fraction(0)) + w * slope
-    share = sum((abs(v) for v in slopes.values()), Fraction(0))
-    moved = (abs(w) * (down if (w > 0) == falls else up) for w, down, up in columns.values())
-    return share, sum(moved, Fraction(0))
+    return sum((abs(v) for v in slopes.values()), Fraction(0))
 
 
 class _Node:
@@ -268,13 +261,6 @@ def _is_decimal(v: float) -> bool:
     # The odd part of a short fraction's numerator has at most 33 of the 53 bits.
     n = abs(v.as_integer_ratio()[0])
     return not v.is_integer() and (n // (n & -n)).bit_length() > 33
-
-
-def _is_written(v: float) -> bool:
-    """Whether someone wrote ``v``: a decimal of at most twelve digits. Of the numbers that
-    come out of a computation, as ``1e6 / 3``, about one in ten thousand looks like one."""
-    digits = repr(v).split("e")[0].lstrip("-").replace(".", "").lstrip("0")
-    return _is_decimal(v) and len(digits) <= 12
 
 
 def _absmax(a: _Interval) -> Fraction:
@@ -482,7 +468,6 @@ def _enclose(model, body, lo, hi, with_grad: bool, row: int = 0, shift=None) -> 
         Variable,
         VarType,
     )
-    from discopt.validation.feasibility import FEASIBLE_DISTANCE_TOL
 
     lo = np.asarray(lo, dtype=np.float64)
     hi = np.asarray(hi, dtype=np.float64)
@@ -495,10 +480,10 @@ def _enclose(model, body, lo, hi, with_grad: bool, row: int = 0, shift=None) -> 
 
     at_point = bool(np.array_equal(lo, hi))
 
-    def decimal(value: float) -> Optional[_Data]:
+    def decimal(value: float, column: Optional[int] = None) -> Optional[_Data]:
         """``value`` as data, which is only asked for at a point."""
         v = float(value)
-        return _Data(_frac(v)) if at_point and _is_decimal(v) else None
+        return _Data(_frac(v), column=column) if at_point and _is_decimal(v) else None
 
     def const(value: float) -> _Node:
         v = _frac(float(value))
@@ -511,24 +496,14 @@ def _enclose(model, body, lo, hi, with_grad: bool, row: int = 0, shift=None) -> 
         a, b = _frac(float(lo[k])), _frac(float(hi[k]))
         if a > b:
             raise _NotExact
-        ends = float(np.ravel(var.lb)[k_in]), float(np.ravel(var.ub)[k_in])
-        fixed = ends[0] == ends[1]
+        fixed = np.ravel(var.lb)[k_in] == np.ravel(var.ub)[k_in]
         moves[0] |= a != b or (var.var_type == VarType.CONTINUOUS and not fixed)
         off[0] |= var.var_type != VarType.CONTINUOUS and a.denominator != 1
-        by = 0.0 if shift is None else float(shift[k])
-        # A free column could have another value: only one that someone wrote is data.
-        data = None
-        if fixed or any(float(lo[k]) == end - by and _is_written(end) for end in ends):
-            data = _under((decimal(lo[k]), Fraction(1)), (decimal(by), Fraction(1)))
-        c = _frac(by)
-        a, b = a + c, b + c
-        if at_point and not fixed and var.var_type == VarType.CONTINUOUS:
-            # ``x = 1.5e16 - 1`` has no number of its own: the next ones are 2 apart.
-            at = float(a)
-            half = math.ulp(at) / 2
-            if half > FEASIBLE_DISTANCE_TOL:  # else the verifier's distance covers it
-                rooms = (Fraction(min(half, max(0.0, r))) for r in (at - ends[0], ends[1] - at))
-                data = _under((data, one[0]), (_Data(None, column=(k, *rooms)), one[0]))
+        data = decimal(lo[k], None if fixed else k)
+        if shift is not None:
+            data = _under((data, Fraction(1)), (decimal(shift[k]), Fraction(1)))
+            c = _frac(float(shift[k]))
+            a, b = a + c, b + c
         return _Node((a, b), 0, max(abs(a), abs(b)), {k: one} if with_grad else None, data)
 
     def add(a: _Node, b: _Node) -> _Node:
@@ -614,7 +589,7 @@ def _enclose(model, body, lo, hi, with_grad: bool, row: int = 0, shift=None) -> 
             iv = (_frac(float(y.lo)), _frac(float(y.hi)))
             mag = _absmax(iv)
             carried = a.err > 0 and a.mag > 0
-            if not (with_grad or carried or a.data):
+            if not (with_grad or carried):
                 return _Node(iv, a.err + FUNC_OPS, mag, None)
             try:
                 d = slope(u)
@@ -631,8 +606,7 @@ def _enclose(model, body, lo, hi, with_grad: bool, row: int = 0, shift=None) -> 
         else:
             deriv = (-math.inf, math.inf)
             singular[0] = True
-        data = _under((a.data, deriv[0])) if math.isfinite(deriv[0]) else None
-        return _Node(iv, a.err + FUNC_OPS, mag, _scale_grads(a.grad, deriv), data)
+        return _Node(iv, a.err + FUNC_OPS, mag, _scale_grads(a.grad, deriv))
 
     def real_power(base: _Node, p: _Node) -> _Node:
         """``base ** p`` for a non-integer or varying ``p``: ``exp(p log base)``."""
@@ -839,27 +813,24 @@ def rounding_bound(model, body, rhs: float, lo, hi, row: int = 0, shift=None) ->
     return None if found is None else found[0]
 
 
-def _rounding(
-    model, body, rhs, lo, hi, row, shift, falls: bool = True
-) -> Optional[tuple[Fraction, Fraction, bool]]:
+def _rounding(model, body, rhs, lo, hi, row, shift) -> Optional[tuple[Fraction, Fraction, bool]]:
     """:func:`rounding_bound`, how much of the row's exact residual at a point the
-    rounding of its data explains, where the residual must fall (or rise) to be 0, and
-    whether that point cannot move (``_Node.still``).
+    rounding of its data explains, and whether that point cannot move (``_Node.still``).
 
-    The second is the bound at the size of the row's decimal numbers: a whole number is what
-    it says, whatever its size. The value of a column is one of them only where the column is
-    fixed or at a bound that someone wrote (:func:`_is_written`): ``3 x >= 1e6`` has no point
-    with ``x <= 1e6 / 3`` as rounded. Past ``1e12``, where floats are further apart than the
-    verifier's distance, a free column may be off by half of what they are."""
+    For a row over columns that are integers or fixed the second is the bound at the size
+    of its decimal numbers: a whole number is what it says, whatever its size, and no
+    column makes up for a rounding. For any other row it is the bound itself."""
     node = _enclose(model, body, lo, hi, with_grad=False, row=row, shift=shift)
     if node is None:
         return None
     rhs_f = Fraction(rhs)
     n_ops = node.err + 1  # the subtraction of the right-hand side
     bound = Fraction(ROUNDING_SAFETY * n_ops * UNIT_ROUNDOFF * (node.mag + abs(rhs_f)))
+    if not node.rigid:
+        return bound, bound, False
     # The whole numbers of a row that nearly holds add up to what its decimal ones do.
-    share, moved = _decimal_share(node.data, float(rhs), falls)
-    explained = Fraction(ROUNDING_SAFETY * n_ops * UNIT_ROUNDOFF * 2 * share) + moved
+    data = 2 * _decimal_share(node.data, float(rhs))
+    explained = Fraction(ROUNDING_SAFETY * n_ops * UNIT_ROUNDOFF * data)
     return bound, min(bound, explained), node.still
 
 

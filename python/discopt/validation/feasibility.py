@@ -1252,8 +1252,8 @@ def _rejudge_exactly(
 ) -> None:
     """Judge each of ``rows`` on its exact residual against ``noise_free`` (#2773),
     plus the row's own rounding bound (:func:`~discopt.validation.exact.rounding_bound`):
-    a residual of the order of the data's representation error is not evidence. That is
-    the error of its decimal numbers, and whole ones have none.
+    a residual of the order of the data's representation error is not evidence. Over
+    integers that is the error of its decimal numbers, and whole ones have none.
 
     Writes ``failed``, ``viol`` and ``allowed`` in place for every row
     :func:`~discopt.validation.exact.exact_interval` evaluates; leaves the rest as they
@@ -1289,9 +1289,7 @@ def _rejudge_exactly(
         rhs = float(getattr(con, "rhs", 0.0) or 0.0)
         if not math.isfinite(rhs):
             continue
-        sense = _sense_str(con)
-        falls = sense == "<=" or (sense == "==" and low > Fraction(rhs))
-        found = _rounding(src[0], src[1], rhs, x_pt, x_pt, r - start, src[2], falls)
+        found = _rounding(src[0], src[1], rhs, x_pt, x_pt, r - start, src[2])
         if found is None:
             continue
         rounding, explained, still = found
@@ -1302,6 +1300,7 @@ def _rejudge_exactly(
             continue
         low -= Fraction(rhs)
         high -= Fraction(rhs)
+        sense = _sense_str(con)
         if sense == "<=":
             v = max(low, zero)
         elif sense == ">=":
