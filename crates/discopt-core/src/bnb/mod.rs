@@ -44,6 +44,7 @@ pub mod spatial_kernel;
 pub mod spatial_propagate;
 pub mod spatial_solve;
 pub mod spatial_tree;
+mod support_cuts;
 pub mod tree_manager;
 pub mod uni_tangent_cuts;
 pub mod vertex_cuts;

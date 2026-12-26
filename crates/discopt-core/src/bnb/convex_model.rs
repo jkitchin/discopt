@@ -1368,16 +1368,24 @@ impl ConvexModel {
     /// The variables of row `i`, if it is an inequality that is not linear; `None` too where one of
     /// its atoms reads columns of others.
     pub(super) fn curved_row(&self, i: usize) -> Option<BTreeSet<usize>> {
+        let mut out = self.curved_columns(i)?;
+        let linear = self.rows[i].terms.iter().map(|t| t.0);
+        out.extend(linear.filter(|&j| j < self.n_vars));
+        Some(out)
+    }
+
+    /// Those of [`Self::curved_row`] that its atoms read.
+    pub(super) fn curved_columns(&self, i: usize) -> Option<BTreeSet<usize>> {
         let row = &self.rows[i];
         if row.eq || row.terms.iter().all(|t| t.0 < self.n_vars) {
             return None;
         }
         let mut out = BTreeSet::new();
-        for &(j, _) in &row.terms {
-            let Some(k) = j.checked_sub(self.n_vars) else {
-                out.insert(j);
-                continue;
-            };
+        for k in row
+            .terms
+            .iter()
+            .filter_map(|t| t.0.checked_sub(self.n_vars))
+        {
             let atom = &self.atoms[k];
             if !atom.parts.is_empty() {
                 return None;
@@ -1388,6 +1396,19 @@ impl ConvexModel {
             }));
         }
         Some(out)
+    }
+
+    /// By how much `x` misses row `i` with its atoms at their values, `None` where one has none.
+    pub(super) fn row_excess(&self, i: usize, x: &[f64], w: &mut Scratch) -> Option<f64> {
+        let row = &self.rows[i];
+        let mut sum = -row.rhs;
+        for &(j, a) in &row.terms {
+            sum += a * match j.checked_sub(self.n_vars) {
+                Some(k) => self.value(k, x, w)?,
+                None => x[j],
+            };
+        }
+        Some(sum)
     }
 
     /// Row `i` with its atoms at their tangents at `x`: how far `x` misses it, relative to the

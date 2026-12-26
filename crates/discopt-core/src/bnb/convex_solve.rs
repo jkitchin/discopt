@@ -24,6 +24,7 @@ use crate::bnb::spatial_solve::{
     box_centre, check_nesting, root_box, Extra, LocalSearch, LocalSolver, Monitor, Points,
     Solution, SolveMethod, SolveOptions, SolveStatus,
 };
+use crate::bnb::support_cuts::supports;
 use crate::expr::ModelRepr;
 use crate::lp::gomory::GomoryCut;
 use crate::lp::simplex::sparse::SparseCols;
@@ -38,6 +39,8 @@ pub(super) const INF: f64 = 1e20;
 /// Tangent rounds on the LP relaxation before the tree, and their share of the time.
 const ROOT_ROUNDS: usize = 50;
 const ROOT_SHARE: f64 = 0.1;
+/// The share of the time that is left for the tangents of [`supports`].
+const SUPPORT_SHARE: f64 = 0.05;
 /// Rows of the hulls end after this many rounds of them that raised the relaxation's value
 /// by less than this (relative): the model implies them already (§261).
 const HULL_IDLE: usize = 2;
@@ -786,6 +789,9 @@ impl<'a> Master<'_, 'a> {
         let kept = modes.into_iter().enumerate();
         let kept = kept.filter(|(i, row)| *i < first || binds(row));
         st.hull_rows.extend(kept.map(|(_, row)| row));
+        let time = (self.deadline).map(|_| Instant::now() + self.left().mul_f64(SUPPORT_SHARE));
+        let base = st.interior.clone();
+        st.hull_rows.extend(supports(self.convex, &base, time));
         st.known.clear();
         for (k, cut) in &cuts {
             st.keep(*k, cut);
@@ -1155,6 +1161,9 @@ pub(super) fn milp_options(
         simplex: SimplexOptions {
             tol: 1e-9,
             warm_stall_guard: true,
+            // The equations of a model have no slack to stand in for an artificial. rsyn0840m03m
+            // lacked 157 of 2674 basic columns, and every strong branch began from nothing.
+            expel_zero_artificials: true,
             // Devex: the vertices steepest edge ends at cost more NLPs (#2415).
             dual_dse: false,
             ..SimplexOptions::default()

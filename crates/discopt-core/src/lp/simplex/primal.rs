@@ -3397,7 +3397,12 @@ impl<'a> Simplex<'a> {
 
     fn expel_zero_basic_artificials(&mut self, art_sign: &[f64]) -> Result<(), ()> {
         const PIVOT_MIN: f64 = 1e-7;
-        const ART_TOL: f64 = 1e-9;
+        // Zero to within the residual this solver leaves on a row, not to 1e-9: the rows
+        // `Σ_k ln(v_k) b_k = y`, `Σ_k b_k = 1` of the batch models end with artificials at
+        // -3.4e-9 by rounding, and with 1e-9 here the basis went out short, so that three in
+        // four node LPs of batchs121208m started again from nothing (#2914). The point has
+        // that residual either way; a warm start computes its own from the basis.
+        const ART_TOL: f64 = 1e-7;
         // Cheap early-out: healthy solves leave no basic artificial at all.
         if !self.basis.iter().any(|&j| j >= self.n) {
             return Ok(());
@@ -4800,6 +4805,7 @@ impl<'a> Simplex<'a> {
         let audit = |slf: &Simplex, x: &[f64]| {
             audit_feasibility(&slf.cols, slf.m, slf.n, &slf.b, &slf.lb, &slf.ub, x)
         };
+        let ended = status == LpStatus::Optimal;
         let status = if status == LpStatus::Optimal {
             match audit(self, &x) {
                 Feasibility::Ok => LpStatus::Optimal,
@@ -4974,9 +4980,10 @@ impl<'a> Simplex<'a> {
         // certified-Optimal path; failure-safe (a factor breakdown leaves the
         // basis as-is). Byte-neutral: x/obj/dual are not read from the basis
         // beyond this point except as the representation the warm path consumes.
-        if status == LpStatus::Optimal
-            && (self.expel_zero_artificials || p1_expel_forced_for_test())
-        {
+        // Where the audit refused the point too: `bounds_refusal_dual_cleanup` goes on from the
+        // basis and needs all of it (#2914: every one of its starts on batchs121208m was
+        // refused as short).
+        if ended && (self.expel_zero_artificials || p1_expel_forced_for_test()) {
             crate::profile::incr(crate::profile::Ctr::P1ExpelPasses);
             let _ = self.expel_zero_basic_artificials(art_sign);
         }
@@ -6802,6 +6809,28 @@ mod tests {
         let l = vec![0.0; ncol];
         let u = vec![1.0; ncol];
         (a, m, ncol, b, c, l, u)
+    }
+
+    /// `full_basis_on_slackless_equality_rows_p1_0` with a right side that is off by
+    /// rounding errors, which the artificials that stay basic then hold.
+    #[test]
+    fn artificials_at_rounding_errors_leave_the_basis_2914() {
+        let (a, m, n, mut b, c, l, u) = build_stall_lp(4, 0);
+        for (i, v) in b.iter_mut().enumerate() {
+            *v += 3.4e-9 * (i as f64 - 2.5);
+        }
+        SKIP_FIXED_FORCED.with(|cell| cell.set(Some(false)));
+        let off = solve_with_p1_expel(&a, m, n, &b, &c, &l, &u, false);
+        let on = solve_with_p1_expel(&a, m, n, &b, &c, &l, &u, true);
+        SKIP_FIXED_FORCED.with(|cell| cell.set(None));
+        assert_eq!(
+            (off.status, on.status),
+            (LpStatus::Optimal, LpStatus::Optimal)
+        );
+        assert!((off.obj - on.obj).abs() < 1e-7);
+        assert!(off.basis.basic_vars.len() < m, "the case is not met");
+        assert_eq!(on.basis.basic_vars.len(), m);
+        assert!(on.basis.basic_vars.iter().all(|&j| j < n));
     }
 
     #[test]
