@@ -139,6 +139,22 @@ certificates and bounds (#2573, #2574, #2579, #2585, #2593, #2598, #2624, #2627,
       editable finder still mapped `discopt.doe` to a path that no longer existed.
       `pip show` is not evidence that a plugin imports; run the import.
 - [ ] `docs/intro.md` landing page reflects the headline features of this release.
+- [ ] MINLPLib performance curves redrawn from this release's full panel. Run the
+      full corpus first (`docs/dev/minlplib-benchmark-runbook.md` §2, 30 s, the
+      release build against SCIP), then overwrite the four figures in
+      `docs/_static/benchmarks/` (they are shown in `docs/comparison.md`):
+      ```bash
+      for m in solve wall; do
+        python discopt_benchmarks/scripts/minlplib_profiles.py --out <out> \
+            --solu $M/minlplib.solu --sense-csv $M/instancedata.csv \
+            --arm <discopt arm> --metric $m
+      done
+      ```
+      Labels come from the rows (`discopt_version`, `scip_version`), so check the
+      legend names this release. The solved counts it prints must equal `analyze`'s,
+      and it exits non-zero on zero rows or a discopt `wrong`. Commit the PNGs only;
+      `results.jsonl` stays out of the repo. Update the commit and counts in the
+      caption in `docs/comparison.md`.
 - [ ] API docs (`autoapi`) regenerated as part of the Jupyter Book build -- spot-check that a few new public symbols appear.
 
 ## 5. Manuscript
