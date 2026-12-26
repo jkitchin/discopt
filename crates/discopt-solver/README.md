@@ -24,6 +24,8 @@ assert_eq!(s.value(n)?, 3.0); // with x = 5/3
   `softplus`, and functions of your own (`Function`, `Operator`).
   A certificate is then only as good as the range and the estimators you give:
   run `check_operator` on them in your tests.
+- Arrays of variables, numbers and expressions (`Array`, `add_vars`, `add_constraints`) with
+  entrywise operators, broadcasting, `matmul`, `dot`, `sum` and `norm`.
 - Indicator constraints and either-or constraints over any expression, nested too, SOS
   constraints of type 1 and 2, semi-continuous variables, complementarity, second-order cones.
 - Logic over 0/1 variables (`Formula`, `add_logic`), which can be names of cases, and
@@ -45,13 +47,25 @@ assert_eq!(s.value(n)?, 3.0); // with x = 5/3
   over several trees for convex models (`solve_outer_approximation`) and as a search for
   points of any model (`solve_outer_point`), and two searches for functions known by values
   only (`solve_direct`, `solve_surrogate`).
-  over several trees for convex models (`solve_outer_approximation`), and two searches for
-  functions known by values only (`solve_direct`, `solve_surrogate`).
 - Bounds from one relaxation of the products of variables (`solve_relaxation`): Shor's or a linear
   one with products of rows. They can settle a nonconvex model without a search, power flow
   among them. The option `relaxation` tries one before each solve.
 - MPS, CPLEX-LP and `.nl` files as a model to edit (`ModelFile`), and `.nl` files solved
   as they are (`solve_nl`), with complementarity constraints and SOS sets.
+
+## Command line
+
+`cargo install --path crates/discopt-solver` puts the command `discopt-solver` on your path:
+
+```text
+discopt-solver model.nl time_limit=60 rel_gap=1e-6    a .nl, .mps or .lp file
+discopt-solver -f model.nl -s my.set -l run.log -q    flags as those of scip
+discopt-solver stub -AMPL                             AMPL's protocol, as Pyomo calls it: writes stub.sol
+```
+
+The settings are the options of `Model::set_option`; `discopt-solver --help` lists them.
+
+## Bounds
 
 A variable needs no bounds. Give them where you know them: without any, the search has to
 bound the box itself from the best point it finds, and may end without a proof.

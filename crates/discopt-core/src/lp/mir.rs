@@ -38,7 +38,7 @@
 //! of the scaling, the complementation choice, or the (interior) point it was
 //! separated at, so soundness is independent of the relaxation solver.
 
-use super::roundoff::{finite_reach, Sum, NEGLIGIBLE};
+use super::roundoff::{finite_reach, whole_bounds, Sum, NEGLIGIBLE};
 
 /// A separated MIR cut `coeffs · x ≤ rhs` over the structural variables.
 pub struct MirCut {
@@ -79,13 +79,6 @@ fn mir_row(a: &[f64], b: f64, int_shift: &[bool]) -> Option<(Vec<f64>, f64)> {
     }
     Some((g, b.floor()))
 }
-
-/// Tolerance within which the active substitution bound of an integer column
-/// must sit to an integer for the shifted variable to remain integer-valued:
-/// the lower bound `l_j` for `y_j = x_j − l_j`, or the upper bound `u_j` for the
-/// complement `y_j = u_j − x_j`. When the bound is fractional the integer-MIR
-/// rounding is unsound and the column falls back to the continuous coefficient.
-const INT_BOUND_TOL: f64 = 1e-6;
 
 /// Whether the LP point is within `frac` of the way up the `[l, u]` box, i.e.
 /// close enough to the upper bound that complementing there is worth trying.
@@ -152,7 +145,7 @@ fn mir_under_substitution(
             b_ref -= row[j] * l[j];
             l[j]
         };
-        int_shift[j] = integrality[j] && (pinned - pinned.round()).abs() <= INT_BOUND_TOL;
+        int_shift[j] = integrality[j] && pinned == pinned.round();
         if row[j] != 0.0 {
             mag += row[j].abs() * reach(j).max(pinned.abs());
         }
@@ -251,6 +244,8 @@ pub fn separate_mir(
     if n == 0 {
         return cuts;
     }
+    let (l, u) = whole_bounds(l, u, &integrality[..n]);
+    let (l, u) = (&l[..], &u[..]);
 
     for i in 0..m {
         let row = &a_ub[i * n..(i + 1) * n];
@@ -277,7 +272,7 @@ pub fn separate_mir(
             if !near_upper(x[j], l[j], u[j]) {
                 continue;
             }
-            if integrality[j] && (u[j] - u[j].round()).abs() > INT_BOUND_TOL {
+            if integrality[j] && u[j] != u[j].round() {
                 continue;
             }
             comp_near[j] = true;
@@ -392,6 +387,28 @@ mod tests {
     fn assert_valid_le(coeffs: &[f64], rhs: f64, a: &[f64], b: f64, hi: &[i64]) {
         let lo = vec![0i64; a.len()];
         assert_valid_le_box(coeffs, rhs, a, b, &lo, hi);
+    }
+
+    /// Propagation can leave an integer column a bound of `k - 5e-7`. No shift from it is an
+    /// integer, and a cut that rounds one as if it were loses integer points of the box.
+    #[test]
+    fn a_bound_just_inside_an_integer_loses_no_point() {
+        let part = |k: usize| (k as f64 * 0.618_033_988_749_894_9).fract();
+        let (mut cuts, inside) = (0, 1.0 - 5e-7);
+        for t in 0..4000usize {
+            let v: Vec<f64> = (0..8).map(|k| part(t * 8 + k + 1)).collect();
+            let a = [(v[0] * 9.0).round() / 2.0 - 2.0, (v[1] * 9.0).round() / 2.0];
+            let b = v[2] * 12.0 - 2.0;
+            let (lo, hi) = ([1i64, 0], [1 + (v[3] * 3.0) as i64, (v[4] * 3.0) as i64]);
+            let l = [lo[0] as f64 - inside, 0.0];
+            let u = [hi[0] as f64 + inside, hi[1] as f64 + inside];
+            let x: Vec<f64> = (0..2).map(|j| l[j] + v[5 + j] * (u[j] - l[j])).collect();
+            for c in separate_mir(&a, &[b], &l, &u, &[true, true], &x, 1e-7, 1e9) {
+                cuts += 1;
+                assert_valid_le_box(&c.coeffs, c.rhs, &a, b, &lo, &hi);
+            }
+        }
+        assert!(cuts > 200, "only {cuts} cuts");
     }
 
     #[test]

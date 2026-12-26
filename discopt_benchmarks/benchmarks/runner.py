@@ -7,6 +7,7 @@ collects results, computes metrics, and generates reports.
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -53,10 +54,15 @@ class SolverConfig:
     # before a run starts. "minlp" for the MINLP solvers; an LP/MILP-only solver
     # (HiGHS) declares ``preflight_probe = "milp"`` in its [solvers.*] table.
     preflight_probe: str = "minlp"
+    # A command that builds ``command``, run at the root of the repository before the
+    # probe, so a run measures the code of this checkout and not an older binary.
+    build: list[str] | None = None
 
     def __post_init__(self):
         if self.options is None:
             self.options = {}
+        if len(Path(self.command).parts) > 1:  # a bare name is looked up on PATH
+            self.command = str(_REPO_ROOT / self.command)
 
 
 class SolverUnavailableError(RuntimeError):
@@ -92,6 +98,25 @@ PREFLIGHT_PROBES: dict[str, PreflightProbe] = {
     ),
 }
 PREFLIGHT_TIME_LIMIT = 30
+
+# What the linear algebra under an external solver takes its number of threads from.
+_THREAD_VARIABLES = (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+)
+
+
+def _solver_env(solver: SolverConfig) -> dict[str, str]:
+    """The environment to run ``solver`` in, with its ``threads`` option applied.
+
+    Left alone, the Ipopt in SCIP starts a thread per CPU: ``flay02m`` took 1.11 s, and 0.23 s
+    with one thread; 10.4 s with two other solves on the same four CPUs.
+    """
+    threads = solver.options.get("threads")
+    limits = {} if threads is None else dict.fromkeys(_THREAD_VARIABLES, str(threads))
+    return {**os.environ, **limits}
 
 
 @dataclass
@@ -508,6 +533,12 @@ class BenchmarkRunner:
             )
         if not probe.nl_path.is_file():
             return f"probe instance {probe.nl_path} is missing from this checkout"
+        if solver.build:
+            print(f"  building {solver.name}: {' '.join(solver.build)}", flush=True)
+            try:
+                subprocess.run(solver.build, cwd=_REPO_ROOT, check=True)
+            except (OSError, subprocess.CalledProcessError) as exc:
+                return f"could not be built: {exc}"
         if shutil.which(solver.command) is None:
             return "binary not found or not executable"
 
@@ -515,7 +546,11 @@ class BenchmarkRunner:
         start = time.monotonic()
         try:
             proc = subprocess.run(
-                cmd, capture_output=True, text=True, timeout=PREFLIGHT_TIME_LIMIT + 30
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=PREFLIGHT_TIME_LIMIT + 30,
+                env=_solver_env(solver),
             )
         except subprocess.TimeoutExpired:
             return f"no answer on the probe within {PREFLIGHT_TIME_LIMIT + 30}s"
@@ -560,6 +595,7 @@ class BenchmarkRunner:
                 capture_output=True,
                 text=True,
                 timeout=self.config.time_limit + 30,  # Grace period
+                env=_solver_env(solver),
             )
             elapsed = time.monotonic() - start_time
 
@@ -665,6 +701,9 @@ class BenchmarkRunner:
                 "-c",
                 "quit",
             ]
+        elif name == "discopt-solver":
+            cmd += ["-q", nl, f"time_limit={time_limit}"]
+            cmd += [f"{option}={value}" for option, value in solver.options.items()]
         else:
             # Couenne / BARON / Bonmin / HiGHS-ASL: solve the .nl directly.
             cmd.append(nl)
@@ -726,6 +765,8 @@ class BenchmarkRunner:
         name = solver_name.lower()
         if name.startswith("scip"):
             return self._parse_scip(instance, solver_name, stdout, elapsed)
+        if name == "discopt-solver":
+            return self._parse_discopt_solver(instance, solver_name, stdout, stderr, elapsed)
         if name.startswith("highs"):
             return self._parse_highs(instance, solver_name, stdout, elapsed)
         if name.startswith("baron"):
@@ -832,6 +873,27 @@ class BenchmarkRunner:
             bound=dual,
             wall_time=elapsed,
             node_count=nodes,
+        )
+
+    def _parse_discopt_solver(
+        self, instance: str, solver_name: str, stdout: str, stderr: str, elapsed: float
+    ) -> SolveResult:
+        """Parse the result block of the ``discopt-solver`` command, in the model's sense.
+
+        A run without a ``status:`` line gave no answer: the command refused the model or
+        a setting, or it crashed. The reason is on stderr.
+        """
+        m = re.search(r"^status: +(\S+)$", stdout, re.MULTILINE)
+        if m is None:
+            print(f"    !! {solver_name} on {instance}: no result: {stderr.strip()[-300:]}")
+        return SolveResult(
+            instance=instance,
+            solver=solver_name,
+            status=DISCOPT_STATUS_MAP.get(m[1], SolveStatus.UNKNOWN) if m else SolveStatus.ERROR,
+            objective=self._first_float(r"^objective: +(\S+)$", stdout),
+            bound=self._first_float(r"^bound: +(\S+)$", stdout),
+            wall_time=elapsed,
+            node_count=self._first_int(r"^nodes: +([0-9]+)$", stdout),
         )
 
     def _parse_highs(

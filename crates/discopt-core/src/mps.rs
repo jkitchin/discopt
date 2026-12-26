@@ -31,8 +31,10 @@
 //! * BOUNDS: case-sensitive types; the column is the second token if it names a
 //!   column, else the third; an unknown column is APPENDED; a duplicate lower or
 //!   upper setter is ignored as a whole; UP < 0 does NOT move the lower bound;
-//! * numbers are C `atof` after the first `D` (else `d`) becomes `E`: the longest
-//!   valid prefix, hex floats, `inf` and `nan` included, garbage is 0 (2088-2112);
+//! * numbers are C `strtod` after the first `D` (else `d`) becomes `E`, hex floats and
+//!   `inf` included. A word that is not a number as a whole is an error, as in HiGHS
+//!   1.16; 1.15.1 took its longest valid prefix (2088-2112), so that `2,5` was 2 and
+//!   `x0` was 0, another model than the file's;
 //! * `assessLp`: costs and bounds at or past 1e20 become infinite; a NaN bound, an
 //!   infinite-from-the-wrong-side bound or a matrix entry with |a| >= 1e15 (the
 //!   `large_matrix_value` option, see [`read_mps_str_with`]) is an
@@ -112,120 +114,84 @@ fn is_ws(c: char) -> bool {
     WS.contains(&c)
 }
 
-/// C `atof` on `word` after HiGHS's `D`/`d` -> `E` substitution: the longest valid
-/// floating-point prefix (decimal, hexadecimal, `inf`/`infinity`, `nan`), 0 if none.
-pub fn mps_value(word: &str) -> f64 {
+/// The number `word` (decimal, hexadecimal, `inf`/`infinity`), after HiGHS's `D`/`d` ->
+/// `E` substitution.
+pub fn mps_value(word: &str) -> Result<f64, MpsError> {
     let mut w = word.to_string();
     if let Some(i) = w.find('D') {
         w.replace_range(i..i + 1, "E");
     } else if let Some(i) = w.find('d') {
         w.replace_range(i..i + 1, "E");
     }
-    strtod_prefix(&w)
+    strtod(&w).ok_or_else(|| MpsError::Parse(format!("not a number: {word:?}")))
 }
 
-fn strtod_prefix(s: &str) -> f64 {
-    let b = s.trim_start_matches(WS).as_bytes();
-    let mut i = 0;
-    let mut neg = false;
-    if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
-        neg = b[i] == b'-';
-        i += 1;
-    }
-    let rest = &b[i..];
-    let lower: Vec<u8> = rest
-        .iter()
-        .take(8)
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    let sign = if neg { -1.0 } else { 1.0 };
-    if lower.starts_with(b"inf") {
-        return sign * INF;
-    }
-    if lower.starts_with(b"nan") {
-        return f64::NAN;
+fn strtod(s: &str) -> Option<f64> {
+    let (sign, rest) = match s.as_bytes() {
+        [b'-', rest @ ..] => (-1.0, rest),
+        [b'+', rest @ ..] => (1.0, rest),
+        rest => (1.0, rest),
+    };
+    let lower = rest.to_ascii_lowercase();
+    if lower == b"inf" || lower == b"infinity" {
+        return Some(sign * INF);
     }
     if lower.starts_with(b"0x") {
-        return sign * hex_prefix(&rest[2..]);
+        return hexadecimal(&rest[2..]).map(|v| sign * v);
     }
-    // Decimal: digits [. digits] [e [sign] digits], longest valid prefix.
-    let mut j = 0;
-    let mut mant = 0usize;
-    while j < rest.len() && rest[j].is_ascii_digit() {
-        j += 1;
-        mant += 1;
+    // What `parse` takes besides digits is a word, and none of its letters are here.
+    if !lower
+        .iter()
+        .all(|c| c.is_ascii_digit() || b".e+-".contains(c))
+    {
+        return None;
     }
-    if j < rest.len() && rest[j] == b'.' {
-        j += 1;
-        while j < rest.len() && rest[j].is_ascii_digit() {
-            j += 1;
-            mant += 1;
-        }
-    }
-    if mant == 0 {
-        return 0.0;
-    }
-    let mut end = j;
-    if j < rest.len() && (rest[j] == b'e' || rest[j] == b'E') {
-        let mut k = j + 1;
-        if k < rest.len() && (rest[k] == b'+' || rest[k] == b'-') {
-            k += 1;
-        }
-        let d0 = k;
-        while k < rest.len() && rest[k].is_ascii_digit() {
-            k += 1;
-        }
-        if k > d0 {
-            end = k;
-        }
-    }
-    let txt = std::str::from_utf8(&rest[..end]).unwrap_or("0");
-    let v: f64 = txt.parse().unwrap_or(0.0);
-    sign * v
+    let v: f64 = std::str::from_utf8(rest).ok()?.parse().ok()?;
+    // `parse` takes a second sign.
+    (!matches!(rest.first(), Some(b'+' | b'-'))).then_some(sign * v)
 }
 
-/// The value of a hexadecimal floating-point prefix (after `0x`): hex digits,
-/// optional `.` and fraction digits, optional `p[sign]digits` binary exponent.
-fn hex_prefix(b: &[u8]) -> f64 {
-    let mut j = 0;
-    let mut v = 0.0f64;
-    let mut any = false;
-    while j < b.len() && (b[j] as char).is_ascii_hexdigit() {
-        v = v * 16.0 + (b[j] as char).to_digit(16).unwrap() as f64;
-        j += 1;
+/// The value after `0x`: hex digits with an optional `.`, and an optional binary exponent
+/// `p[sign]digits`.
+fn hexadecimal(b: &[u8]) -> Option<f64> {
+    let (digits, exponent) = match b.iter().position(|c| matches!(c, b'p' | b'P')) {
+        Some(at) => (&b[..at], Some(&b[at + 1..])),
+        None => (b, None),
+    };
+    let (mut v, mut scale, mut any) = (0.0f64, None, false);
+    for &c in digits {
+        match ((c as char).to_digit(16), &mut scale) {
+            (Some(d), None) => v = v * 16.0 + f64::from(d),
+            (Some(d), Some(s)) => {
+                v += f64::from(d) * *s;
+                *s /= 16.0;
+            }
+            (None, None) if c == b'.' => {
+                scale = Some(1.0 / 16.0);
+                continue;
+            }
+            (None, _) => return None,
+        }
         any = true;
     }
-    if j < b.len() && b[j] == b'.' {
-        j += 1;
-        let mut scale = 1.0 / 16.0;
-        while j < b.len() && (b[j] as char).is_ascii_hexdigit() {
-            v += (b[j] as char).to_digit(16).unwrap() as f64 * scale;
-            scale /= 16.0;
-            j += 1;
-            any = true;
-        }
-    }
     if !any {
-        return 0.0;
+        return None;
     }
-    if j < b.len() && (b[j] == b'p' || b[j] == b'P') {
-        let mut k = j + 1;
-        let mut eneg = false;
-        if k < b.len() && (b[k] == b'+' || b[k] == b'-') {
-            eneg = b[k] == b'-';
-            k += 1;
-        }
-        let d0 = k;
-        let mut e: i32 = 0;
-        while k < b.len() && b[k].is_ascii_digit() {
-            e = e.saturating_mul(10).saturating_add((b[k] - b'0') as i32);
-            k += 1;
-        }
-        if k > d0 {
-            v *= 2f64.powi(if eneg { -e } else { e });
-        }
+    let Some(exponent) = exponent else {
+        return Some(v);
+    };
+    let (negative, exponent) = match exponent {
+        [b'-', rest @ ..] => (true, rest),
+        [b'+', rest @ ..] => (false, rest),
+        rest => (false, rest),
+    };
+    if exponent.is_empty() || !exponent.iter().all(u8::is_ascii_digit) {
+        return None;
     }
-    v
+    let e = (exponent.iter()).fold(0i32, |e, c| {
+        e.saturating_mul(10).saturating_add(i32::from(c - b'0'))
+    });
+    Some(v * 2f64.powi(if negative { -e } else { e }))
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -599,7 +565,7 @@ pub fn read_mps_str_with(text: &str, large_matrix_value: f64) -> Result<MpsModel
                         let Some(&r) = p.row_map.get(rname) else {
                             continue;
                         };
-                        let v = mps_value(vtxt);
+                        let v = mps_value(vtxt)?;
                         if v == 0.0 {
                             continue;
                         }
@@ -654,7 +620,7 @@ pub fn read_mps_str_with(text: &str, large_matrix_value: f64) -> Result<MpsModel
                         let Some(&r) = p.row_map.get(rname) else {
                             continue;
                         };
-                        let v = mps_value(vtxt);
+                        let v = mps_value(vtxt)?;
                         match r {
                             RowRef::Row(i) => {
                                 if has_entry[i] {
@@ -707,7 +673,7 @@ pub fn read_mps_str_with(text: &str, large_matrix_value: f64) -> Result<MpsModel
                         if has_entry[i] {
                             continue;
                         }
-                        let v = mps_value(vtxt);
+                        let v = mps_value(vtxt)?;
                         let kd = p.row_kind[i];
                         if (kd == RowKind::E && v < 0.0) || kd == RowKind::L {
                             p.row_lower[i] = p.row_upper[i] - v.abs();
@@ -786,7 +752,7 @@ pub fn read_mps_str_with(text: &str, large_matrix_value: f64) -> Result<MpsModel
                     let Some(vtxt) = t.get(vi).copied() else {
                         return err("no bound value given in BOUNDS");
                     };
-                    let v = mps_value(vtxt);
+                    let v = mps_value(vtxt)?;
                     if integral {
                         p.col_integrality[j] = if semi { 3 } else { 1 };
                     } else if semi {
@@ -832,7 +798,7 @@ pub fn read_mps_str_with(text: &str, large_matrix_value: f64) -> Result<MpsModel
                     }
                     let t = tokens(rest);
                     let c2 = t.first().copied().unwrap_or("");
-                    let v = mps_value(t.get(1).copied().unwrap_or(""));
+                    let v = mps_value(t.get(1).copied().unwrap_or(""))?;
                     p.col_or_new(first);
                     p.col_or_new(c2);
                     if v != 0.0 {
@@ -943,30 +909,72 @@ fn finish(mut p: Parser, large_matrix_value: f64) -> Result<MpsModel, MpsError> 
 mod tests {
     use super::*;
 
-    /// `mps_value` is C `atof` after HiGHS's `D` -> `E` substitution: longest valid
-    /// prefix, hex floats, inf/nan, garbage 0. Every case is counted.
+    /// Every case is counted. HiGHS 1.16.1 takes and refuses the same words.
     #[test]
-    fn mps_value_matches_atof_semantics() {
+    fn a_number_is_a_whole_word() {
         let cases: &[(&str, f64)] = &[
             ("1.5D+2", 150.0),
             ("2d1", 20.0),
             ("0x10", 16.0),
             ("0x1.8p1", 3.0),
-            ("1.0e", 1.0),
-            ("-3.25e-1x", -0.325),
+            ("-0x1p-2", -0.25),
+            ("-3.25e-1", -0.325),
             ("+.5", 0.5),
-            ("abc", 0.0),
+            ("5.", 5.0),
             ("1e400", f64::INFINITY),
             ("-Infinity", f64::NEG_INFINITY),
-            ("", 0.0),
+            ("INF", f64::INFINITY),
         ];
         let mut checked = 0;
         for &(s, want) in cases {
-            assert_eq!(mps_value(s), want, "{s:?}");
+            assert_eq!(mps_value(s), Ok(want), "{s:?}");
             checked += 1;
         }
-        assert!(mps_value("nan").is_nan());
         assert_eq!(checked, cases.len());
+        for word in [
+            "",
+            "-",
+            ".",
+            "+-5",
+            "--5",
+            "1.0e",
+            "1e+",
+            "1dd1",
+            "-3.25e-1x",
+            "2,5",
+            "1.5<",
+            "1_0",
+            "abc",
+            "x0",
+            "infx",
+            "infinity1",
+            "nan",
+            "0x",
+            "0x1p",
+            "0x1g",
+            "0x1.2.3",
+            "1 5",
+        ] {
+            assert!(mps_value(word).is_err(), "{word:?}");
+        }
+    }
+
+    /// `2,5` was read as 2, and the optimum of that model certified.
+    #[test]
+    fn a_word_that_is_no_number_is_an_error() {
+        let text = |a: &str, side: &str, end: &str| {
+            format!(
+                "NAME t\nROWS\n N obj\n L c\nCOLUMNS\n x obj 1 c {a}\nRHS\n r c {side}\n\
+                 BOUNDS\n UP b x {end}\nENDATA\n"
+            )
+        };
+        assert!(read_mps_str(&text("2", "4", "9")).is_ok());
+        for bad in ["2,5", "x", "1.0<"] {
+            for words in [(bad, "4", "9"), ("2", bad, "9"), ("2", "4", bad)] {
+                let read = read_mps_str(&text(words.0, words.1, words.2));
+                assert!(matches!(read, Err(MpsError::Parse(_))), "{words:?}");
+            }
+        }
     }
 
     /// `large_matrix_value`: 3.6e15 is refused at HiGHS's default 1e15 and read

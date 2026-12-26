@@ -628,7 +628,8 @@ def _match_scaled_square_var(
     def leaf_match(leaf: object, leaf_scale: float) -> Optional[tuple[int, float]]:
         if isinstance(leaf, BinaryOp) and leaf.op == "**":
             exponent = _constant_value(leaf.right)
-            if exponent is None or abs(exponent - 2.0) > 1e-12:
+            # Exactly 2: ``x**(2 + 1e-13)`` is another function, undefined for ``x < 0``.
+            if exponent != 2.0:
                 return None
             flat_idx = metadata.scalar_flat_index(leaf.left)
             if flat_idx is None:
@@ -765,6 +766,23 @@ def _prove_infeasible(rule_name: str, constraint, reason: str) -> NoReturn:
     raise NonlinearBoundTighteningInfeasible(
         f"{rule_name} proved infeasibility for {_constraint_label(constraint)}: {reason}"
     )
+
+
+def _hold(
+    tightened_lb: np.ndarray, tightened_ub: np.ndarray, idx: int, new_lb: float, new_ub: float
+) -> bool:
+    """Put ``[new_lb, new_ub]`` in the box. ``False`` if it is empty beyond the tolerance.
+
+    Ends that cross by less are feasible within tolerance (issue #27a) or one rounding apart
+    (#1397): the interval becomes the point ``new_ub``, which is left to the node NLP to judge.
+    """
+    if new_lb > new_ub:
+        if new_lb > new_ub + _EMPTY_INTERVAL_FEAS_TOL + _roundoff_slack(new_lb, new_ub):
+            return False
+        new_lb = new_ub
+    tightened_lb[idx] = new_lb
+    tightened_ub[idx] = new_ub
+    return True
 
 
 def _tighten_affine_argument_interval(
@@ -917,16 +935,20 @@ def _affine_bounds(
     lb: np.ndarray,
     ub: np.ndarray,
 ) -> tuple[float, float]:
+    """``coeff @ x + const`` over the box, each end rounded outward.
+
+    A zero coefficient contributes nothing: on an open side ``0 * inf`` is nan, and
+    a caller's ``if arg_lb <= 0.0: continue`` lets a nan through.
+    """
     lower = float(const)
     upper = float(const)
-    for c_i, lb_i, ub_i in zip(coeff, lb, ub):
-        c = float(c_i)
-        if c >= 0.0:
-            lower += c * float(lb_i)
-            upper += c * float(ub_i)
-        else:
-            lower += c * float(ub_i)
-            upper += c * float(lb_i)
+    for idx in np.flatnonzero(coeff):
+        c = float(coeff[idx])
+        lo, hi = float(lb[idx]), float(ub[idx])
+        if c < 0.0:
+            lo, hi = hi, lo
+        lower = add_down(lower, mul_down(c, lo))
+        upper = add_up(upper, mul_up(c, hi))
     return lower, upper
 
 
@@ -1505,10 +1527,7 @@ class SumOfSquaresUpperBoundRule(NonlinearBoundTighteningRule):
                     new_lb, new_ub, metadata.flat_var_types[flat_idx]
                 )
 
-                if new_lb <= new_ub:
-                    tightened_lb[flat_idx] = new_lb
-                    tightened_ub[flat_idx] = new_ub
-                else:
+                if not _hold(tightened_lb, tightened_ub, flat_idx, new_lb, new_ub):
                     _prove_infeasible(
                         self.name,
                         constraint,
@@ -1559,7 +1578,8 @@ class SqrtSumOfSquaresUpperBoundRule(NonlinearBoundTighteningRule):
                 return None
             square_coeffs[flat_idx] = square_coeffs.get(flat_idx, 0.0) + coeff
 
-        if abs(constant_term) > 1e-12 or not square_coeffs:
+        # Dropping a constant relaxes ``sum + c <= rhs`` only for ``c >= 0``.
+        if not 0.0 <= constant_term <= 1e-12 or not square_coeffs:
             return None
         return square_coeffs
 
@@ -1664,10 +1684,7 @@ class SqrtSumOfSquaresUpperBoundRule(NonlinearBoundTighteningRule):
                     new_ub,
                     metadata.flat_var_types[flat_idx],
                 )
-                if new_lb <= new_ub:
-                    tightened_lb[flat_idx] = new_lb
-                    tightened_ub[flat_idx] = new_ub
-                else:
+                if not _hold(tightened_lb, tightened_ub, flat_idx, new_lb, new_ub):
                     _prove_infeasible(
                         self.name,
                         constraint,
@@ -1902,15 +1919,7 @@ class SeparableQuadraticUpperBoundRule(NonlinearBoundTighteningRule):
                     new_lb, new_ub, metadata.flat_var_types[flat_idx]
                 )
 
-                if new_lb <= new_ub:
-                    tightened_lb[flat_idx] = new_lb
-                    tightened_ub[flat_idx] = new_ub
-                elif new_lb <= new_ub + _EMPTY_INTERVAL_FEAS_TOL + _roundoff_slack(new_lb, new_ub):
-                    # Sub-tolerance crossover: snap to a degenerate box instead
-                    # of pruning, leaving validation to the node NLP.
-                    tightened_lb[flat_idx] = new_ub
-                    tightened_ub[flat_idx] = new_ub
-                else:
+                if not _hold(tightened_lb, tightened_ub, flat_idx, new_lb, new_ub):
                     _prove_infeasible(
                         self.name,
                         constraint,
@@ -2514,8 +2523,13 @@ class QuadraticEqualityBoundsRule(NonlinearBoundTighteningRule):
         current_ub: float,
         square_lb: float,
         square_ub: float,
+        square_tol: float,
     ) -> Optional[tuple[float, float]]:
         """Intersect ``[current_lb, current_ub]`` with the preimage of the square range.
+
+        ``None`` if the squares of the interval miss the range by more than ``square_tol``,
+        what the row's feasibility tolerance is in its square. That is judged there and not
+        by the ends found below: a root makes a miss of 1e-16 one of 1e-8.
 
         **Caller contract (#1397).** ``square_lb`` and ``square_ub`` must already be
         widened *outward* by a bound on their own accumulation error -- lower side
@@ -2525,10 +2539,12 @@ class QuadraticEqualityBoundsRule(NonlinearBoundTighteningRule):
         indistinguishable here from a genuine tight range. Both call sites widen
         before calling.
         """
-        # A negative upper bound on x**2 is infeasible only beyond the
-        # feasibility tolerance; a sub-tolerance residual (e.g. eps-scale hull
-        # perspective) is feasible within tolerance and deferred (issue #27a).
-        if square_ub < -_EMPTY_INTERVAL_FEAS_TOL:
+        # Beyond the tolerance and the round-off of the interval's own squares only: a
+        # smaller miss (e.g. an eps-scale hull perspective) is feasible within tolerance
+        # and deferred (issues #27a, #1397).
+        own_lb, own_ub = QuadraticEqualityBoundsRule._square_interval(current_lb, current_ub)
+        low = max(square_lb, own_lb - _roundoff_slack(own_lb))
+        if low > min(square_ub, own_ub + _roundoff_slack(own_ub)) + square_tol:
             return None
         square_lb = max(0.0, square_lb)
         square_ub = max(0.0, square_ub)
@@ -2544,13 +2560,8 @@ class QuadraticEqualityBoundsRule(NonlinearBoundTighteningRule):
             elif new_ub <= 0.0:
                 new_ub = min(new_ub, -inner)
 
-        # #1397: the crossover of two bounds in the VARIABLE's units, so 1e-12 is a
-        # yardstick only for an O(1) box. ``new_lb``/``new_ub`` come out of a sqrt and
-        # a max/min against the incoming box; at |x| ~ 1e6 one ulp already exceeds
-        # 1e-12, and the ``None`` return is pruned upstream with no further check.
-        if new_lb > new_ub + 1e-12 + _roundoff_slack(new_lb, new_ub):
-            return None
-        return new_lb, new_ub
+        # Ends that cross here come from a miss within the tolerance: no cut to make.
+        return (new_lb, new_ub) if new_lb <= new_ub else (current_lb, current_ub)
 
     def tighten(
         self,
@@ -2705,7 +2716,8 @@ class QuadraticEqualityBoundsRule(NonlinearBoundTighteningRule):
                 required_square_ub,
                 square_max + _roundoff_slack(square_max),
             )
-            if feasible_square_lb > feasible_square_ub + 1e-12:
+            square_tol = _EMPTY_INTERVAL_FEAS_TOL / abs(square_coeff)
+            if feasible_square_lb > feasible_square_ub + square_tol:
                 _prove_infeasible(
                     self.name,
                     constraint,
@@ -2717,6 +2729,7 @@ class QuadraticEqualityBoundsRule(NonlinearBoundTighteningRule):
                 float(tightened_ub[square_idx]),
                 feasible_square_lb,
                 feasible_square_ub,
+                square_tol,
             )
             if interval is None:
                 _prove_infeasible(
@@ -2729,10 +2742,7 @@ class QuadraticEqualityBoundsRule(NonlinearBoundTighteningRule):
                 interval[1],
                 metadata.flat_var_types[square_idx],
             )
-            if new_lb <= new_ub:
-                tightened_lb[square_idx] = new_lb
-                tightened_ub[square_idx] = new_ub
-            else:
+            if not _hold(tightened_lb, tightened_ub, square_idx, new_lb, new_ub):
                 _prove_infeasible(
                     self.name,
                     constraint,
@@ -2848,10 +2858,12 @@ class SquareDifferenceLowerBoundRule(NonlinearBoundTighteningRule):
             return None
         constant_term = float(constant)
 
-        square_coeffs = {idx: coeff for idx, coeff in square_coeffs.items() if abs(coeff) > 1e-12}
-        negative = [(idx, coeff) for idx, coeff in square_coeffs.items() if coeff < -1e-12]
-        positive = [(idx, coeff) for idx, coeff in square_coeffs.items() if coeff > 1e-12]
-        if len(negative) != 1 or not positive:
+        # Every nonzero square counts, however small its coefficient: over
+        # ``w in [0, 1e8]`` the term ``1e-13*w**2`` reaches 1000, and leaving it out
+        # proved ``v**2 == g**2 + 1e-13*w**2 + 1, v + g >= 10`` infeasible.
+        negative = [(idx, coeff) for idx, coeff in square_coeffs.items() if coeff < 0.0]
+        positive = [(idx, coeff) for idx, coeff in square_coeffs.items() if coeff > 0.0]
+        if len(negative) != 1 or negative[0][1] >= -1e-12 or not positive:
             return None
 
         target_idx, target_coeff = negative[0]
@@ -2925,7 +2937,8 @@ class SquareDifferenceLowerBoundRule(NonlinearBoundTighteningRule):
             # a hole that excludes a feasible point.
             feasible_square_lb = max(0.0, (rhs_lb - rhs_lb_slack) / target_scale)
             feasible_square_ub = max(0.0, (rhs_ub + rhs_ub_slack) / target_scale)
-            if feasible_square_lb > feasible_square_ub + _EMPTY_INTERVAL_FEAS_TOL:
+            square_tol = _EMPTY_INTERVAL_FEAS_TOL / target_scale
+            if feasible_square_lb > feasible_square_ub + square_tol:
                 _prove_infeasible(
                     self.name,
                     constraint,
@@ -2937,6 +2950,7 @@ class SquareDifferenceLowerBoundRule(NonlinearBoundTighteningRule):
                 float(tightened_ub[target_idx]),
                 feasible_square_lb,
                 feasible_square_ub,
+                square_tol,
             )
             if interval is None:
                 _prove_infeasible(
@@ -2950,10 +2964,7 @@ class SquareDifferenceLowerBoundRule(NonlinearBoundTighteningRule):
                 interval[1],
                 metadata.flat_var_types[target_idx],
             )
-            if new_lb <= new_ub:
-                tightened_lb[target_idx] = new_lb
-                tightened_ub[target_idx] = new_ub
-            else:
+            if not _hold(tightened_lb, tightened_ub, target_idx, new_lb, new_ub):
                 _prove_infeasible(
                     self.name,
                     constraint,
@@ -3090,6 +3101,18 @@ class PositiveAffineReciprocalBoundsRule(NonlinearBoundTighteningRule):
         return tightened_lb, tightened_ub
 
 
+def _negative_root_down(rhs: float, exponent: float) -> float:
+    """At most the root of ``x**exponent == rhs``, for ``exponent < 0 < rhs``.
+
+    The rounding of ``1/exponent`` moves the root by a factor ``rhs**(eps/exponent)``,
+    which one ulp of the result does not cover for a large ``|log(rhs)|``.
+    """
+    root = float(rhs ** (1.0 / exponent))
+    if not np.isfinite(root):
+        return root
+    return lib_down(root - _FLOAT_EPS * abs(math.log(rhs) / exponent) * root)
+
+
 class NegativePowerBoundsRule(NonlinearBoundTighteningRule):
     """Infer strict positive lower bounds from ``x**p <= affine`` for ``p < 0``."""
 
@@ -3183,7 +3206,9 @@ class NegativePowerBoundsRule(NonlinearBoundTighteningRule):
                 continue
             affine_coeff, affine_const, base_idx, exponent, power_scale = structure
 
-            if tightened_lb[base_idx] < -1e-12 or tightened_ub[base_idx] <= 0.0:
+            # A base below zero by any amount has ``x**-1`` below every ``rhs``.
+            base_ub = float(tightened_ub[base_idx])
+            if tightened_lb[base_idx] < 0.0 or base_ub <= 0.0:
                 continue
 
             affine_min, _affine_max = _affine_bounds(
@@ -3192,29 +3217,33 @@ class NegativePowerBoundsRule(NonlinearBoundTighteningRule):
                 tightened_lb,
                 tightened_ub,
             )
-            rhs_ub = -affine_min / power_scale
-            if rhs_ub <= 0.0:
+            # The row's least value is at the base's upper bound. Infeasible only where
+            # that misses by more than the feasibility tolerance and its own round-off;
+            # a smaller miss is not a bound either (``x**-1 <= fl(1/49)`` over
+            # ``x <= 49`` put ``x``'s lower bound one ulp above 49).
+            least = power_scale * base_ub**exponent if np.isfinite(base_ub) else 0.0
+            miss = least + affine_min
+            if miss > _EMPTY_INTERVAL_FEAS_TOL + _roundoff_slack(least, affine_min):
                 _prove_infeasible(
                     self.name,
                     constraint,
-                    "negative power has no positive upper allowance",
+                    "negative power exceeds its upper allowance over the whole box",
                 )
-            if not np.isfinite(rhs_ub):
+            rhs_ub = div_up(-affine_min, power_scale)
+            if miss >= 0.0 or rhs_ub <= 0.0 or not np.isfinite(rhs_ub):
                 continue
 
-            lower = float(rhs_ub ** (1.0 / exponent))
+            lower = _negative_root_down(rhs_ub, exponent)
             if not np.isfinite(lower):
                 continue
-            new_lb = max(float(tightened_lb[base_idx]), lower)
-            new_ub = float(tightened_ub[base_idx])
+            new_lb = max(float(tightened_lb[base_idx]), min(lower, base_ub))
+            new_ub = base_ub
             new_lb, new_ub = _apply_integrality(
                 new_lb,
                 new_ub,
                 metadata.flat_var_types[base_idx],
             )
-            if new_lb <= new_ub:
-                tightened_lb[base_idx] = new_lb
-                tightened_ub[base_idx] = new_ub
+            if _hold(tightened_lb, tightened_ub, base_idx, new_lb, new_ub):
                 continue
             _prove_infeasible(
                 self.name,
@@ -3280,8 +3309,11 @@ class ReciprocalBoundsRule(NonlinearBoundTighteningRule):
         max_val = max(vals)
         if rhs >= max_val - 1e-12:
             return None
-        if rhs < min_val - 1e-12:
-            return _RECIPROCAL_INTERVAL_INFEASIBLE
+        if rhs < min_val:
+            # Infeasible only past the feasibility tolerance and the round-off of the
+            # quotients; a smaller miss is no bound on the argument either.
+            slack = _EMPTY_INTERVAL_FEAS_TOL + _roundoff_slack(min_val, rhs)
+            return _RECIPROCAL_INTERVAL_INFEASIBLE if rhs < min_val - slack else None
 
         # numerator > 0 always yields a LOWER bound on the argument (either sign of a
         # sign-definite argument), numerator < 0 an UPPER one; round outward (#1537 D).
@@ -3328,10 +3360,12 @@ class ReciprocalBoundsRule(NonlinearBoundTighteningRule):
                 continue
 
             numerator, flat_idx, denom_coeff, denom_offset = reciprocal_match
-            arg_endpoint_a = denom_coeff * float(tightened_lb[flat_idx]) + denom_offset
-            arg_endpoint_b = denom_coeff * float(tightened_ub[flat_idx]) + denom_offset
-            arg_lo = min(arg_endpoint_a, arg_endpoint_b)
-            arg_hi = max(arg_endpoint_a, arg_endpoint_b)
+            # Outward: near its pole the quotient magnifies a rounded denominator.
+            ends = (float(tightened_lb[flat_idx]), float(tightened_ub[flat_idx]))
+            if denom_coeff < 0.0:
+                ends = (ends[1], ends[0])
+            arg_lo = _affine_value_directed(denom_coeff, denom_offset, ends[0], lower=True)
+            arg_hi = _affine_value_directed(denom_coeff, denom_offset, ends[1], lower=False)
             if arg_lo <= 0.0 <= arg_hi:
                 continue
 
@@ -3430,20 +3464,21 @@ def _affine_box_interval(
     lb: np.ndarray,
     ub: np.ndarray,
 ) -> tuple[float, float]:
-    """Interval of an affine form over the variable box (``0 * inf = nan`` safe)."""
+    """Interval of an affine form over the variable box, each end rounded outward.
+
+    A zero coefficient contributes nothing (``0 * inf`` is nan). Any other one does,
+    however small: ``1e-13*w`` over ``w <= 1e13`` reaches 1.
+    """
     lo = const
     hi = const
     for idx, c in coeffs.items():
-        if abs(c) <= 1e-12:
-            # A (numerically) zero coefficient contributes nothing; skipping it
-            # avoids ``0 * inf = nan`` when the variable is unbounded.
+        if c == 0.0:
             continue
-        if c > 0.0:
-            lo += c * float(lb[idx])
-            hi += c * float(ub[idx])
-        else:
-            lo += c * float(ub[idx])
-            hi += c * float(lb[idx])
+        low, high = float(lb[idx]), float(ub[idx])
+        if c < 0.0:
+            low, high = high, low
+        lo = add_down(lo, mul_down(c, low))
+        hi = add_up(hi, mul_up(c, high))
     return lo, hi
 
 
@@ -3674,7 +3709,7 @@ class BilinearProductEqualityRule(NonlinearBoundTighteningRule):
                 continue
             # F must be a genuine multi-/single-variable affine form NOT containing
             # v (else the product is quadratic in v, a different rule's job).
-            coeffs = {i: c for i, c in coeffs.items() if abs(c) > 1e-12}
+            coeffs = {i: c for i, c in coeffs.items() if c != 0.0}
             if not coeffs or v_idx in coeffs:
                 continue
             return scale, v_idx, coeffs, const[0]
@@ -3712,9 +3747,13 @@ class BilinearProductEqualityRule(NonlinearBoundTighteningRule):
                 continue
             match = self._match_product_term(term, metadata)
             if match is not None:
+                p_scale, v_idx, f_coeffs, f_const = match
+                if scale * p_scale == 0.0:
+                    # ``0·(v·F)``, as ``(x - x)*(x*y)`` folds to: the row says nothing of
+                    # ``v``, and dividing by the scale raised ZeroDivisionError.
+                    continue
                 if product is not None:
                     return None  # more than one bilinear product: not this pattern
-                p_scale, v_idx, f_coeffs, f_const = match
                 product = (scale * p_scale, v_idx, f_coeffs, f_const)
                 continue
             if not _accumulate_affine(term, scale, metadata, rest_coeffs, rest_const):
@@ -3726,7 +3765,7 @@ class BilinearProductEqualityRule(NonlinearBoundTighteningRule):
         scale_p, v_idx, f_coeffs, f_const = product
         # v must appear nowhere else (its presence in the remainder would make
         # the isolation ``v = -R/(s·F)`` circular/unsound).
-        if abs(rest_coeffs.get(v_idx, 0.0)) > 1e-12:
+        if rest_coeffs.get(v_idx, 0.0) != 0.0:
             return None
 
         return (
@@ -3792,18 +3831,17 @@ class BilinearProductEqualityRule(NonlinearBoundTighteningRule):
                 rest_coeffs, rest_const_val, tightened_lb, tightened_ub
             )
             # s·(v·F) + R == 0  ->  v·F == -R/s. Build the numerator box P.
-            num_endpoints = [-r_hi / scale_p, -r_lo / scale_p]
-            p_lo = min(num_endpoints)
-            p_hi = max(num_endpoints)
+            p_lo = min(div_down(-r_hi, scale_p), div_down(-r_lo, scale_p))
+            p_hi = max(div_up(-r_hi, scale_p), div_up(-r_lo, scale_p))
             if not (np.isfinite(p_lo) and np.isfinite(p_hi)):
                 continue  # unbounded remainder: nothing to divide
 
             # v == P / F with F bounded away from 0; enclose by interval division.
-            candidates = [p_lo / f_lo, p_lo / f_hi, p_hi / f_lo, p_hi / f_hi]
-            if any(not np.isfinite(c) or np.isnan(c) for c in candidates):
+            pairs = [(p_lo, f_lo), (p_lo, f_hi), (p_hi, f_lo), (p_hi, f_hi)]
+            v_lo = min(div_down(p, f) for p, f in pairs)
+            v_hi = max(div_up(p, f) for p, f in pairs)
+            if not (np.isfinite(v_lo) and np.isfinite(v_hi)):
                 continue
-            v_lo = min(candidates)
-            v_hi = max(candidates)
             if lp_range:  # widen outward: the LP range carries solver tolerance
                 v_lo -= _LP_SIGN_MARGIN * (1.0 + abs(v_lo))
                 v_hi += _LP_SIGN_MARGIN * (1.0 + abs(v_hi))
@@ -4542,17 +4580,7 @@ class ConvexQuadraticEllipsoidRule(NonlinearBoundTighteningRule):
                         new_lb = float(np.ceil(new_lb - 1e-9))
                         new_ub = float(np.floor(new_ub + 1e-9))
 
-                    if new_lb <= new_ub:
-                        tightened_lb[flat_idx] = new_lb
-                        tightened_ub[flat_idx] = new_ub
-                    elif new_lb <= new_ub + _EMPTY_INTERVAL_FEAS_TOL + _roundoff_slack(
-                        new_lb, new_ub
-                    ):
-                        # Sub-tolerance crossover: snap to a degenerate box
-                        # instead of pruning, leaving validation to the node NLP.
-                        tightened_lb[flat_idx] = new_ub
-                        tightened_ub[flat_idx] = new_ub
-                    else:
+                    if not _hold(tightened_lb, tightened_ub, flat_idx, new_lb, new_ub):
                         _prove_infeasible(
                             self.name,
                             constraint,
@@ -5117,6 +5145,30 @@ def _snap_tolerant_crossovers(lb: np.ndarray, ub: np.ndarray) -> None:
         lb[crossed] = ub[crossed]
 
 
+#: A cut of less than this part of a variable's largest value gains nothing.
+_CUT_OF_SIZE = 1e-3
+
+
+def _undo_cuts_within_tolerance(
+    lb: np.ndarray, ub: np.ndarray, prev_lb: np.ndarray, prev_ub: np.ndarray
+) -> None:
+    """Take back, in place, each cut that is within the feasibility tolerance.
+
+    What such a cut removes is feasible within tolerance, so it says nothing, and the next
+    rule can make it grow: ``x**3 <= 0.421875`` gives ``x <= 0.75`` less 1e-16, and with
+    ``0.001 exp(x) - 4 x == -2.9978829999833874``, which holds at 0.75 too, each round made it
+    4,000 times larger, up to a proof that no ``x`` is left. The Rust propagation watches for
+    the same (``Growth`` in ``presolve/fbbt.rs``). A variable whose values are all about the size
+    of the tolerance is still cut, by its own measure.
+    """
+    size = np.maximum(np.abs(prev_lb), np.abs(prev_ub))
+    least = np.minimum(_EMPTY_INTERVAL_FEAS_TOL, _CUT_OF_SIZE * size)
+    with np.errstate(invalid="ignore"):
+        for new, prev in ((lb, prev_lb), (ub, prev_ub)):
+            small = (new != prev) & (np.abs(new - prev) <= least + _roundoff_slack_arr(new, prev))
+            new[small] = prev[small]
+
+
 def tighten_nonlinear_bounds(
     model: Model,
     flat_lb: np.ndarray,
@@ -5310,6 +5362,7 @@ def tighten_nonlinear_bounds(
                         deadline_reached=deadline_reached,
                     ),
                 )
+            _undo_cuts_within_tolerance(tightened_lb, tightened_ub, prev_lb, prev_ub)
             # Snap sub-tolerance crossovers introduced by intersecting this rule's
             # box with the prior box (e.g. an eps-scale perspective residual vs a
             # bound-linking zero) to a degenerate box rather than pruning.

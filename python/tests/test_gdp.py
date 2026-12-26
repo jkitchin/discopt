@@ -1550,8 +1550,13 @@ class TestComplementarity:
         m.minimize((x - 2) ** 2 + (y - 2) ** 2)
         m.complementarity(x**2, y)
 
-        r = m.solve(time_limit=30.0, gap_tolerance=1e-6)
-        assert r.status in ("optimal", "feasible")
+        # Not a gap of 1e-6: the bound is valid for every point that meets the rows to a
+        # tolerance (1e-8 in the kernel, #2826), and x**2 == 0 held to eps leaves
+        # |x| <= sqrt(eps), where the objective is 4 * sqrt(eps) lower. The bound ends at
+        # 3.99970, 7.6e-5 below the optimum, however long the search is.
+        r = m.solve(time_limit=30.0, gap_tolerance=1e-4)
+        assert r.status == "optimal" and r.gap_certified
+        assert 4.0 - 1e-3 <= r.bound <= 4.0 + 1e-6
         assert r.objective == pytest.approx(4.0, abs=1e-2)
         # Complementarity holds: x^2 * y == 0.
         assert (r.x["x"] ** 2) * r.x["y"] == pytest.approx(0.0, abs=1e-3)

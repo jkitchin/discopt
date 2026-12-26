@@ -238,6 +238,8 @@ impl Vertices {
         let n = slopes.len();
         let mut least = f64::INFINITY;
         let mut size = 1e-3f64;
+        // The largest number that is added up, for the rounding.
+        let mut largest = size;
         for v in 0..1usize << n {
             let at = |j: usize| -> Iv {
                 let k = slopes.iter().position(|s| s.0 == j).expect("a variable");
@@ -249,11 +251,15 @@ impl Vertices {
             for &(c, k) in parts {
                 let p = &self.products[k];
                 let value = (p.of.iter()).fold((p.scale, p.scale), |a, &j| iv_mul(a, at(j)));
-                sum = iv_add(sum, iv_mul((c, c), value));
+                let value = iv_mul((c, c), value);
+                largest = largest.max(value.0.abs());
+                sum = iv_add(sum, value);
             }
             size = size.max(sum.0.abs());
             for &(j, a) in slopes {
-                sum = iv_add(sum, iv_mul((-a, -a), at(j)));
+                let value = iv_mul((-a, -a), at(j));
+                largest = largest.max(value.0.abs());
+                sum = iv_add(sum, value);
             }
             least = least.min(sum.0);
         }
@@ -267,7 +273,7 @@ impl Vertices {
         }
         let left: f64 = terms.iter().map(|(&j, a)| a * x[j]).sum();
         // Room for a point that misses its rows by a rounding.
-        let rhs = -next_down(least - 1e-9 * size);
+        let rhs = -next_down(least - 1e-9 * largest);
         let short = (left - rhs) / size;
         let (cols, coeffs) = terms.into_iter().unzip();
         (rhs.is_finite() && short > 0.0).then_some((short, FixedRow { cols, coeffs, rhs }))

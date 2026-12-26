@@ -55,6 +55,7 @@
 use std::collections::BTreeMap;
 
 use super::gomory::GomoryCut;
+use super::roundoff::whole_bounds;
 use super::simplex::sparse::SparseCols;
 
 /// The LP layer's unbounded sentinel; bounds are tested against it, never products.
@@ -186,8 +187,6 @@ const MAX_ABS_COEFF: f64 = 1e7;
 const MAX_DYNAMISM: f64 = 1e7;
 /// Least efficacy (violation over norm) worth returning.
 const MIN_EFFICACY: f64 = 1e-4;
-/// Integrality of a shifted integer column's active bound.
-const INT_BOUND_TOL: f64 = 1e-6;
 /// Scalings tried per row (beyond `delta = 1`).
 const MAX_DELTAS: usize = 8;
 /// Relative relaxation of every cut's rhs, covering `f64` rounding of the multipliers
@@ -411,7 +410,7 @@ fn cmir_row(ctx: &Ctx<'_>, coef: &BTreeMap<usize, f64>, rhs: f64) -> Option<Cut>
         }
         let comp = u[k] < INF && x[k] - l[k] > 0.5 * (u[k] - l[k]);
         let bound = if comp { u[k] } else { l[k] };
-        let int_ok = (bound - bound.round()).abs() <= INT_BOUND_TOL;
+        let int_ok = bound == bound.round();
         if comp {
             rhs2 -= ak * u[k];
             ints.push(IntTerm {
@@ -721,8 +720,7 @@ fn lifted_mic_cut(
     for t in ints.iter_mut() {
         let k = t.k;
         let range = u[k] - l[k];
-        if l[k] <= -INF || u[k] >= INF || (range - range.round()).abs() > INT_BOUND_TOL || !t.int_ok
-        {
+        if l[k] <= -INF || u[k] >= INF || range != range.round() || !t.int_ok {
             return None;
         }
         if t.a < 0.0 {
@@ -953,7 +951,7 @@ fn cmir_row_highs(
             rhs2 += ak * old_b - ak * new_b;
             ints[i].comp = !ints[i].comp;
             ints[i].a = -ints[i].a;
-            ints[i].int_ok = (new_b - new_b.round()).abs() <= INT_BOUND_TOL;
+            ints[i].int_ok = new_b == new_b.round();
             match cut_at(ctx, &ints, conts, rhs2, d) {
                 Some(c) if best.as_ref().is_none_or(|b| c.efficacy > b.efficacy) => {
                     best = Some(c);
@@ -1217,6 +1215,8 @@ pub fn separate_cmir_csc(
             }
         }
     }
+    let (l, u) = whole_bounds(l, u, &is_int[..n]);
+    let (l, u) = (&l[..], &u[..]);
     let (vlb, vub) = variable_bounds(&rows, b, l, u, is_int, n);
     let ctx = Ctx {
         l,
@@ -2052,6 +2052,8 @@ pub fn separate_tableau_cmir_csc(
             }
         }
     }
+    let (l, u) = whole_bounds(l, u, &is_int[..n]);
+    let (l, u) = (&l[..], &u[..]);
     let (vlb, vub) = variable_bounds(&rows, b, l, u, is_int, n);
     let ctx = Ctx {
         l,

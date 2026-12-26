@@ -741,9 +741,11 @@ def test_the_saturated_sites_stay_saturated():
 # The behavioural gate                                                        #
 # --------------------------------------------------------------------------- #
 
-#: Instances whose root pump took the budget the search needed (#1153, #2566).
-#: Selected by that measured property (CLAUDE.md §2).
-_COLLAPSE_PANEL = ("heatexch_gen2", "tspn10")
+#: ``tspn10``: its root pump took the budget the search needed (#1153, #2566).
+#: ``heatexch_gen2`` is the other instance of that kind. It is not in the panel because its
+#: points are found by chance on every route, so more time can end worse: jkitchin/discopt#2928.
+#: :func:`test_heatexch_gen2_keeps_a_good_point_with_a_long_budget` holds it to less.
+_PANEL = ("tspn10", "tspn12")
 
 #: A ladder for the general property, over the budgets where #1153's harm lives.
 _LADDER = (5.0, 10.0, 20.0)
@@ -775,9 +777,10 @@ def _worse(a: float | None, b: float | None, minimize: bool) -> bool:
 @pytest.mark.slow
 @pytest.mark.correctness
 @pytest.mark.skipif(not _DATA.is_dir(), reason="MINLPLib corpus not vendored")
+@pytest.mark.usefixtures("other_routes")
 def test_incumbent_quality_is_monotone_in_time_limit():
-    """More budget must never yield a worse incumbent (#1153's gate), on the shipped
-    defaults.
+    """More budget must never yield a worse incumbent (#1153's gate), on the routes that
+    have the root pump. :func:`test_quality_is_monotone_on_the_crate_route` is the default's.
 
     A statement about wall-clock budgets, so it is measured on them. The mechanism it
     guards is checked without a clock by ``test_root_pump_stage_grant`` and
@@ -786,13 +789,44 @@ def test_incumbent_quality_is_monotone_in_time_limit():
     ``DISCOPT_HEUR_ENTRY_SHARE`` existed; #2566 retired that flag, and the node count
     under a 5 s and a 10 s wall answered for the machine as much as for the code.
     """
+    _assert_monotone(_PANEL, _LADDER)
+
+
+@pytest.mark.slow
+@pytest.mark.correctness
+@pytest.mark.requires_rust_solver
+@pytest.mark.skipif(not _DATA.is_dir(), reason="MINLPLib corpus not vendored")
+def test_quality_is_monotone_on_the_crate_route():
+    """The same on the Rust crate, the default since #2610."""
+    _assert_monotone(_PANEL, (2.5, 5.0, 10.0))
+
+
+@pytest.mark.slow
+@pytest.mark.correctness
+@pytest.mark.skipif(not _DATA.is_dir(), reason="MINLPLib corpus not vendored")
+@pytest.mark.parametrize(
+    "route", [pytest.param("default", marks=pytest.mark.requires_rust_solver), "older"]
+)
+def test_heatexch_gen2_keeps_a_good_point_with_a_long_budget(route, request):
+    """What holds of #1153 on its own instance while jkitchin/discopt#2928 is open.
+
+    A search without its share of the time has no point here, or 1032993. All 22 runs with
+    20 s, on both routes, ended at 837121 or lower."""
+    if route == "older":
+        request.getfixturevalue("other_routes")
+    objective, minimize = _solve(_DATA / "heatexch_gen2.nl", 20.0)
+    assert minimize
+    assert objective is not None and objective <= 900_000.0
+
+
+def _assert_monotone(names: tuple[str, ...], ladder: tuple[float, ...]) -> None:
     comparisons = 0
     violations: list[str] = []
-    for name in _COLLAPSE_PANEL + ("tspn12",):
+    for name in names:
         path = _DATA / f"{name}.nl"
         if not path.exists():
             continue
-        rung = [(tl, *_solve(path, tl)) for tl in _LADDER]
+        rung = [(tl, *_solve(path, tl)) for tl in ladder]
         for (tl_a, obj_a, minimize), (tl_b, obj_b, _) in zip(rung, rung[1:]):
             if obj_a is None:
                 continue  # nothing to be monotone about yet

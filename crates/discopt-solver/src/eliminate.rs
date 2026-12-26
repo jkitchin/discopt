@@ -30,6 +30,8 @@ pub(crate) struct Shrunk {
     is: Vec<Is>,
     /// The column of each one that is left.
     left: Vec<usize>,
+    /// The bounds of the whole model.
+    ends: Vec<(f64, f64)>,
 }
 
 impl Shrunk {
@@ -41,7 +43,8 @@ impl Shrunk {
             match self.is[j] {
                 Is::Itself => {}
                 Is::Number(v) => out[j] = v,
-                Is::Times(k, i) => out[j] = k * out[i],
+                // The bounds that `x_i` took from this one are rounded outward.
+                Is::Times(k, i) => out[j] = near(k * out[i], self.ends[j]),
             }
         }
         out
@@ -55,8 +58,9 @@ impl Shrunk {
             .collect()
     }
 
-    /// `model` with fewer columns, if there are any to leave out.
-    pub(crate) fn of(model: &ModelRepr) -> Option<Shrunk> {
+    /// `model` with fewer columns, if there are any to leave out: those that are a multiple
+    /// of another one, and with `numbers` also those that are a number.
+    pub(crate) fn of(model: &ModelRepr, numbers: bool) -> Option<Shrunk> {
         if model.variables.iter().any(|v| v.size != 1) {
             return None;
         }
@@ -64,7 +68,7 @@ impl Shrunk {
         let mut lo: Vec<f64> = model.variables.iter().map(|v| v.lb[0]).collect();
         let mut hi: Vec<f64> = model.variables.iter().map(|v| v.ub[0]).collect();
         let mut is: Vec<Is> = (0..n)
-            .map(|j| match lo[j] == hi[j] {
+            .map(|j| match numbers && lo[j] == hi[j] {
                 true => Is::Number(lo[j]),
                 false => Is::Itself,
             })
@@ -103,6 +107,18 @@ impl Shrunk {
             return None;
         }
         written(model, is, (&lo, &hi), &gone)
+    }
+}
+
+/// `v`, or the bound it is past by no more than the rounding of a bound and a product.
+fn near(v: f64, (lo, hi): (f64, f64)) -> f64 {
+    let few = |v: f64, step: fn(f64) -> f64| step(step(step(v)));
+    if v < lo && few(v, next_up) >= lo {
+        lo
+    } else if v > hi && few(v, next_down) <= hi {
+        hi
+    } else {
+        v
     }
 }
 
@@ -246,6 +262,9 @@ fn written(
         model: out,
         is,
         left,
+        ends: (model.variables.iter())
+            .map(|v| (v.lb[0], v.ub[0]))
+            .collect(),
     })
 }
 
@@ -266,8 +285,9 @@ mod tests {
         let y = m.add_var(Continuous, -5.0, 5.0).unwrap();
         m.add_constraint(0.0, y - x, 0.0).unwrap();
         m.set_objective(Minimize, x * x * x).unwrap();
-        let less =
-            std::sync::Arc::new(Shrunk::of(&crate::kept::Kept::of(&m, None).split().0).unwrap());
+        let less = std::sync::Arc::new(
+            Shrunk::of(&crate::kept::Kept::of(&m, None).split().0, true).unwrap(),
+        );
         assert_eq!(less.model.n_vars, 1);
         let point = vec![1.5, 2.0, 1.5];
         let opts = SolveOptions {
@@ -278,6 +298,31 @@ mod tests {
         let own = crate::with_points_of(&less, opts);
         assert_eq!(own.start, Some(vec![1.5]));
         assert_eq!(own.finder.unwrap().ask(), own.start);
+    }
+
+    /// `x` may be a rounding past `3 / k`, and `y = k x` is 3 all the same.
+    #[test]
+    fn a_value_ends_inside_its_bounds() {
+        let mut past = 0;
+        for i in 1..500 {
+            let (k, end) = (f64::from(i) / 512.0, 3.1 + f64::from(i % 7) / 9.0);
+            let mut m = Model::new();
+            let y = m.add_var(Continuous, -end, end).unwrap();
+            let x = m.add_var(Continuous, -1e6, 1e6).unwrap();
+            m.add_constraint(0.0, y - k * x, 0.0).unwrap();
+            m.set_objective(Minimize, x.exp()).unwrap();
+            let less = Shrunk::of(&crate::kept::Kept::of(&m, None).split().0, true).unwrap();
+            let v = &less.model.variables[0];
+            if less.is[0] != Is::Times(k, 1) {
+                continue;
+            }
+            for x in [v.lb[0], v.ub[0]] {
+                past += usize::from((k * x).abs() > end);
+                assert_eq!(less.whole(&[x])[0].abs(), end);
+            }
+        }
+        assert!(past > 50, "{past}");
+        assert_eq!(near(4.0, (0.0, 3.0)), 4.0);
     }
 
     /// Chains, a factor, a number, an integer that has to stay and a row that needs
@@ -299,7 +344,7 @@ mod tests {
         m.set_objective(Minimize, x * z - c * y + (w - 0.8).pow(2.0) + x.exp())
             .unwrap();
         let base = crate::kept::Kept::of(&m, None).split().0;
-        let less = Shrunk::of(&base).unwrap();
+        let less = Shrunk::of(&base, true).unwrap();
         // Whichever of a pair stays, two free columns are left: one of x, y, z and `k`.
         assert_eq!((less.model.n_vars, less.model.constraints.len()), (2, 1));
         let v = &less.model.variables;

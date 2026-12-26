@@ -15,6 +15,9 @@ import discopt.modeling as dm
 import pytest
 from discopt.solver import _relabel_convex_route_master
 
+# These look inside the convex route that the Rust crate stands in for (#2914).
+pytestmark = pytest.mark.usefixtures("other_routes")
+
 MASTER_ENV = "DISCOPT_CONVEX_ROUTE_OA_MASTER"
 METHOD_ENV = "DISCOPT_CONVEX_ROUTE_METHOD"
 SYNTHES1_OPT = 6.009759

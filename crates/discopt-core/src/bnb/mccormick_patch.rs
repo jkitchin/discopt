@@ -758,6 +758,20 @@ impl Univariate {
         }
     }
 
+    /// Where the atom is defined, ends included even where it is infinite there.
+    pub fn domain(&self) -> (f64, f64) {
+        match *self {
+            Univariate::Sqrt
+            | Univariate::Log
+            | Univariate::Log10
+            | Univariate::Log2
+            | Univariate::XLogX => (0.0, f64::INFINITY),
+            Univariate::Pow(p) if p.is_finite() && p.fract() != 0.0 => (0.0, f64::INFINITY),
+            Univariate::Elementary(e) => e.domain(),
+            _ => (f64::NEG_INFINITY, f64::INFINITY),
+        }
+    }
+
     /// Evaluate `f(t)`.
     pub fn f(&self, t: f64) -> f64 {
         match *self {
@@ -877,7 +891,7 @@ pub fn affine_form_interval(
 
 /// `DISCOPT_KERNEL_HALF_OPEN_RANGE` (#2610): give `w = atom(t)` its range when one or
 /// both ends of `t` are infinite, and (#2925) propagate `w = A B` where a factor has such an
-/// end. Default ON (performance-plan sections 259 and 267); `0` leaves `w` free there, as
+/// end. Default ON (performance-plan sections 259 and 269); `0` leaves `w` free there, as
 /// before.
 pub(crate) fn half_open_range_enabled() -> bool {
     static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1036,6 +1050,8 @@ pub fn univariate_form_rows(
     let flo = atom.f(t_lo);
     let fhi = atom.f(t_hi);
     if let Univariate::Custom(op) = atom {
+        // The lines are the caller's word, and valid only if they are: `crate::operator`
+        // says so to the caller, and compares each with the values it knows.
         // `-w + slope*t <= -constant` from below, `w - slope*t <= constant` from above.
         let op = op.get();
         for at in [t_lo, 0.5 * (t_lo + t_hi), t_hi] {

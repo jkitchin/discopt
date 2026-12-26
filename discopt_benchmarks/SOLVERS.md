@@ -59,10 +59,16 @@ back to an internal solver, which runs discopt under the unknown name.
 
 ## Invocation details
 
+- **discopt-solver** is discopt's own Rust command, run as the others are: `discopt-solver -q
+  f.nl time_limit=T threads=1 rel_gap=0.0001`. The preflight builds it from this checkout
+  (`build` in its `[solvers.*]` table), so a run never measures an older binary. `discopt`
+  is `Model.solve()` in the runner's own Python process, whose first solve pays for imports.
 - **SCIP** uses the batch `-c` interface with an explicit time limit:
   `scip -c "set limits time T" -c "read f.nl" -c "optimize" -c "display solution"
   -c "display statistics" -c "quit"`. Parsed from `SCIP Status`, `Primal Bound`,
   `Dual Bound`, `Solving Nodes`.
+- A solver's `threads` option also sets `OMP_NUM_THREADS` and the like for its process. Ipopt
+  inside SCIP starts a thread per CPU without it, and runs side by side then slow each other.
 - **HiGHS / Couenne** take the `.nl` path as a positional argument.
 
 ## Objective-sense convention (important)

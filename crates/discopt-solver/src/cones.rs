@@ -14,9 +14,13 @@
 //! is solved in floating point and only proposes the weights; the sum they give is
 //! formed and tested in exact arithmetic.
 //!
+//! **Not every cone is of use.** `1e12 y^2 - 2 x y - 1e12 x <= 2e12` is one with `l z` and the
+//! norm at 5e23 each, and what the row says is in digits that they do not have
+//! ([`keeps_its_digits`]).
+//!
 //! After `_relax/quadratic_cone.py` (#2387), which tries a few directions with an LP each.
 
-use crate::poly::{exact, Poly};
+use crate::poly::{exact, Monomial, Poly};
 use crate::rewrite::Affine;
 use num_rational::BigRational;
 use num_traits::{One, Signed, ToPrimitive, Zero};
@@ -34,6 +38,8 @@ const MAX_BESIDE: usize = 200;
 const MUST: f64 = 1e3;
 /// The solver's infinity.
 const INF: f64 = 1e20;
+/// Most that rounding the numbers of a cone may move its row by, to the size of the row.
+const ROUGH: f64 = 1e-9;
 
 /// `sqrt(sum weight * line^2) <= bound`
 pub(crate) struct Cone {
@@ -235,12 +241,36 @@ pub(crate) fn cone(
         out
     };
     let d = -&terms[0].0;
+    if !keeps_its_digits(p, &d, &line(&terms[0].1, &Q::one()), bounds) {
+        return None;
+    }
     Some(Cone {
         squares: (terms[1..].iter())
             .map(|(k, l)| (k / &d, line(l, &Q::one())))
             .collect(),
         bound: line(&terms[0].1, &sign),
     })
+}
+
+/// Whether `p <= 0` is left after `d (l z)^2`, with the numbers of `line`, `l z`, rounded, was
+/// taken from it. The sizes are those on the box, and at 1 for a variable without an end.
+fn keeps_its_digits(p: &Poly, d: &Q, line: &Affine, bounds: &[(f64, f64)]) -> bool {
+    let size = |j: usize| {
+        let most = bounds[j].0.abs().max(bounds[j].1.abs());
+        if most < INF {
+            most
+        } else {
+            1.0
+        }
+    };
+    let of = |c: &Q| c.abs().to_f64().unwrap_or(f64::INFINITY);
+    let linear: f64 = line.terms.iter().map(|(&j, c)| of(c) * size(j)).sum();
+    let square = of(d) * (of(&line.constant) + linear).powi(2);
+    let term = |(m, c): (&Monomial, &Q)| {
+        of(c) * (m.iter().map(|&(j, e)| size(j).powi(e as i32))).product::<f64>()
+    };
+    let row: f64 = p.0.iter().map(term).sum();
+    2.0 * f64::EPSILON * square <= ROUGH * row.max(1.0)
 }
 
 /// 1 when the model keeps `l z >= 0` for the first of `terms`, the negative one, and -1
@@ -642,6 +672,23 @@ mod tests {
         assert!(cone(&p, &known, &wider, &|| false).is_some());
         let known = Known::new(vec![line(&[(2, 1), (0, -1), (3, -1)], 0)]);
         assert!(cone(&p, &known, &wider, &|| false).is_none());
+    }
+
+    /// `k y^2 - 2 x y - k x <= 2 k - 8` is a cone for every `k`. Its bound is `x + k^2 / 2`, and
+    /// `x` is no longer in it once `k` is large.
+    #[test]
+    fn a_cone_whose_numbers_hide_the_row_is_not_used() {
+        for (k, used) in [(1, true), (1000, true), (1_000_000_000, false)] {
+            let p = poly(&[
+                (&[(1, 2)], k),
+                (&[(0, 1), (1, 1)], -2),
+                (&[(0, 1)], -k),
+                (&[], 8 - 2 * k),
+            ]);
+            let bounds = [(0.0, 3.0), (1.0, 2.0)];
+            let c = cone(&p, &Known::new(Vec::new()), &bounds, &|| false);
+            assert_eq!(c.is_some(), used, "{k}");
+        }
     }
 
     /// `(x - 1) (y + 2) >= 3`, with linear terms, on either branch of the hyperbola.

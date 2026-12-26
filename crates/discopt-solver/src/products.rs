@@ -17,9 +17,9 @@ use crate::poly::{exact, Monomial, Poly};
 use crate::rewrite::summands;
 use crate::tables::Tables;
 use discopt_core::bnb::vertex_cuts::Product;
-use discopt_core::expr::{ExprId, ModelRepr, VarType};
+use discopt_core::expr::{ConstraintSense, ExprId, ModelRepr, ObjectiveSense, VarType};
 use num_rational::BigRational;
-use num_traits::{One, ToPrimitive, Zero};
+use num_traits::{One, Signed, ToPrimitive, Zero};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Instant;
 
@@ -42,20 +42,42 @@ pub(crate) fn linearized_products(
     model: &ModelRepr,
     deadline: Option<Instant>,
 ) -> Option<(Lowered, Vec<Product>)> {
-    written_out(model, deadline, false)
+    written_out(model, deadline, Form::Products)
 }
 
 /// The same with integers written with 0/1 variables, and functions as tables, where that
 /// is needed.
 pub(crate) fn expanded(model: &ModelRepr, deadline: Option<Instant>) -> Option<Lowered> {
-    Some(written_out(model, deadline, true)?.0)
+    Some(written_out(model, deadline, Form::Bits)?.0)
+}
+
+/// The same for a model whose functions are all of variables with few values, without a bit.
+///
+/// Such a function is a number at every choice of the integers, so a tangent says little and
+/// the MILP is better than the convex method (`tls4` 6 s and not in 20 s, `stockcycle` 0.1 s
+/// and 3.9 s). With squares of integers in bits it is worse (`smallinvDAXr1b010-011` not in
+/// 20 s and 0.4 s). `_exact_binary_multilinear_milp` in Python has the same limit.
+pub(crate) fn tabulated(model: &ModelRepr, deadline: Option<Instant>) -> Option<Lowered> {
+    Some(written_out(model, deadline, Form::Tables)?.0)
+}
+
+/// What a model may be written with.
+#[derive(Clone, Copy, PartialEq)]
+enum Form {
+    /// Products with 0/1 variables.
+    Products,
+    /// And tables.
+    Tables,
+    /// And integers as sums of bits.
+    Bits,
 }
 
 fn written_out(
     model: &ModelRepr,
     deadline: Option<Instant>,
-    integers: bool,
+    form: Form,
 ) -> Option<(Lowered, Vec<Product>)> {
+    let integers = form != Form::Products;
     if model.variables.iter().any(|v| v.size != 1) {
         return None;
     }
@@ -149,6 +171,9 @@ fn written_out(
     binary.resize(w.model.n_vars, true);
     bounds.resize(w.model.n_vars, (0.0, 1.0));
     if wide {
+        if form == Form::Tables {
+            return None;
+        }
         let bits = with_bits(&mut w, &bodies, &binary, &bounds)?;
         binary.resize(w.model.n_vars, true);
         bounds.resize(w.model.n_vars, (0.0, 1.0));
@@ -161,6 +186,7 @@ fn written_out(
             }
         }
     }
+    let sides = sides_needed(model, &bodies, &binary);
     let mut made: HashMap<Monomial, usize> = HashMap::new();
     let mut written: Vec<Option<ExprId>> = Vec::with_capacity(bodies.len());
     for body in bodies {
@@ -180,7 +206,7 @@ fn written_out(
             match m.len() {
                 0 => constant = c,
                 1 => terms.push((m[0].0, c)),
-                _ => terms.push((product(&mut w, &mut made, m, &binary, &bounds)?, c)),
+                _ => terms.push((product(&mut w, &mut made, m, &sides, &binary, &bounds)?, c)),
             }
         }
         written.push(Some(w.sum(&terms, constant)));
@@ -292,11 +318,52 @@ fn in_bits(
     Some(flattened(out, &|j| binary[j]))
 }
 
+/// The sides on which the column `w` of a product of 0/1 variables must be held.
+#[derive(Clone, Copy, Default)]
+struct Sides {
+    /// Something gains from a smaller `w`: it needs `w >= sum xi - k + 1`.
+    below: bool,
+    /// Something gains from a larger one: it needs `w <= xi`.
+    above: bool,
+}
+
+/// [`Sides`] of the products in `bodies`, the objective and then the rows of `model`.
+///
+/// Where only one side is held, the product itself is as good as any other value of its
+/// column in the objective and in every row, so the MILP is still exact; and at an optimum
+/// of the LP the other rows hold by themselves, so its bound is the same. Two thirds of the
+/// rows go (after `_emit_product_rows` of `_relax/binary_multilinear_reform.py`, #2487).
+fn sides_needed(
+    model: &ModelRepr,
+    bodies: &[Option<Poly>],
+    binary: &[bool],
+) -> HashMap<Monomial, Sides> {
+    let mut out: HashMap<Monomial, Sides> = HashMap::new();
+    let falls = match model.objective_sense {
+        ObjectiveSense::Minimize => ConstraintSense::Le,
+        ObjectiveSense::Maximize => ConstraintSense::Ge,
+    };
+    let senses = std::iter::once(falls).chain(model.constraints.iter().map(|c| c.sense));
+    for (body, sense) in bodies.iter().zip(senses) {
+        for (m, c) in body.iter().flat_map(|p| &p.0) {
+            let switches: Monomial = m.iter().copied().filter(|t| binary[t.0]).collect();
+            // The product with another variable takes its switch at both values.
+            let both = switches.len() < m.len() || sense == ConstraintSense::Eq;
+            let down = c.is_positive() == (sense == ConstraintSense::Le);
+            let s = out.entry(switches).or_default();
+            s.below |= both || down;
+            s.above |= both || !down;
+        }
+    }
+    out
+}
+
 /// The column of a product, written if it is new.
 fn product(
     w: &mut Writer,
     made: &mut HashMap<Monomial, usize>,
     m: Monomial,
+    sides: &HashMap<Monomial, Sides>,
     binary: &[bool],
     bounds: &[(f64, f64)],
 ) -> Option<usize> {
@@ -307,19 +374,24 @@ fn product(
     let column = match other {
         None => {
             let j = w.column("product", VarType::Continuous, 0.0, 1.0);
-            for &(x, _) in &m {
-                w.row(&[(j, 1.0), (x, -1.0)], f64::NEG_INFINITY, 0.0, "product");
+            let held = sides[&m];
+            if held.above {
+                for &(x, _) in &m {
+                    w.row(&[(j, 1.0), (x, -1.0)], f64::NEG_INFINITY, 0.0, "product");
+                }
             }
-            let mut all: Vec<(usize, f64)> = m.iter().map(|t| (t.0, -1.0)).collect();
-            all.push((j, 1.0));
-            w.row(&all, 1.0 - m.len() as f64, f64::INFINITY, "product");
+            if held.below {
+                let mut all: Vec<(usize, f64)> = m.iter().map(|t| (t.0, -1.0)).collect();
+                all.push((j, 1.0));
+                w.row(&all, 1.0 - m.len() as f64, f64::INFINITY, "product");
+            }
             j
         }
         Some(z) => {
             let switches: Monomial = m.iter().copied().filter(|t| t.0 != z).collect();
             let s = match switches.len() {
                 1 => switches[0].0,
-                _ => product(w, made, switches, binary, bounds)?,
+                _ => product(w, made, switches, sides, binary, bounds)?,
             };
             let (l, u) = bounds[z];
             if l <= -INF || u >= INF {
@@ -348,7 +420,30 @@ fn product(
 mod tests {
     use super::*;
     use crate::{Expr, Model, SolveOptions, SolveStatus, Var};
-    use discopt_core::expr::ObjectiveSense;
+
+    /// A product needs three rows only where it is pushed both ways.
+    #[test]
+    fn a_product_is_held_on_the_side_it_is_pushed_to() {
+        let rows = |goal: f64, row: Option<(f64, f64)>| {
+            let mut m = Model::new();
+            let x: Vec<Var> = (0..2)
+                .map(|_| m.add_var(VarType::Binary, 0.0, 1.0).unwrap())
+                .collect();
+            if let Some((c, upper)) = row {
+                let body = c * x[0] * x[1] + x[0];
+                m.add_constraint(f64::NEG_INFINITY, body, upper).unwrap();
+            }
+            m.set_objective(ObjectiveSense::Minimize, goal * x[0] * x[1])
+                .unwrap();
+            let repr = crate::kept::Kept::of(&m, None).split().0;
+            let own = repr.constraints.len();
+            linearized(&repr, None).unwrap().model().constraints.len() - own
+        };
+        assert_eq!(rows(1.0, None), 1);
+        assert_eq!(rows(-1.0, None), 2);
+        assert_eq!(rows(1.0, Some((1.0, 1.5))), 1);
+        assert_eq!(rows(1.0, Some((-1.0, 0.5))), 3);
+    }
 
     #[test]
     fn without_time_a_corner_is_a_point() {
@@ -406,14 +501,19 @@ mod tests {
                 on.map(|t| if t.2 { t.0 * z } else { t.0 }).sum()
             };
             let (goal, row) = (poly(7), poly(5));
-            m.set_objective(ObjectiveSense::Minimize, write(&goal))
-                .unwrap();
-            m.add_constraint(-3.0, write(&row), 2.0).unwrap();
+            let (sense, sign) = match case % 2 {
+                0 => (ObjectiveSense::Minimize, 1.0),
+                _ => (ObjectiveSense::Maximize, -1.0),
+            };
+            m.set_objective(sense, sign * write(&goal)).unwrap();
+            // Products that are pushed one way in the row, or both.
+            let below = [-3.0, f64::NEG_INFINITY][case / 2 % 2];
+            m.add_constraint(below, write(&row), 2.0).unwrap();
             let mut best = f64::INFINITY;
             for bits in 0..8 {
                 for z in -2..=3 {
                     let z = f64::from(z);
-                    if (-3.0..=2.0).contains(&value(&row, bits, z)) {
+                    if (below..=2.0).contains(&value(&row, bits, z)) {
                         best = best.min(value(&goal, bits, z));
                     }
                 }
@@ -429,7 +529,7 @@ mod tests {
                 assert_eq!(s.status, SolveStatus::Infeasible, "{case}");
             } else {
                 assert_eq!(s.status, SolveStatus::Optimal, "{case}");
-                assert!((s.objective.unwrap() - best).abs() < 1e-6, "{case}");
+                assert!((sign * s.objective.unwrap() - best).abs() < 1e-6, "{case}");
                 assert_eq!(s.x.unwrap().len(), 4);
             }
             taken += 1;
@@ -523,6 +623,42 @@ mod tests {
             }
         }
         assert!(optimal > 9 && infeasible > 0, "{optimal} {infeasible}");
+    }
+
+    /// A convex model whose functions become tables is a MILP, one with squares of integers
+    /// is left to the convex method.
+    #[test]
+    fn tables_are_a_milp_and_bits_are_not() {
+        let mut m = Model::new();
+        let x = m.add_var(VarType::Integer, 0.0, 9.0).unwrap();
+        let y = m.add_var(VarType::Integer, 0.0, 9.0).unwrap();
+        m.add_constraint(f64::NEG_INFINITY, x + 2.0 * y, 9.5)
+            .unwrap();
+        let opts = SolveOptions::default();
+        let root = |v: Var| -((v + 1.0).pow(0.5));
+        for (goal, table) in [
+            (root(x) + root(y), true),
+            ((x - 3.4) * (x - 3.4) + (y - 3.3) * (y - 3.3), false),
+        ] {
+            m.set_objective(ObjectiveSense::Minimize, goal).unwrap();
+            let (repr, _) = crate::kept::Kept::of(&m, None).split();
+            assert_eq!(tabulated(&repr, None).is_some(), table);
+            let mut best = f64::INFINITY;
+            for (a, b) in (0..100).map(|k| (f64::from(k / 10), f64::from(k % 10))) {
+                let v = match table {
+                    true => -(a + 1.0).sqrt() - (b + 1.0).sqrt(),
+                    false => (a - 3.4).powi(2) + (b - 3.3).powi(2),
+                };
+                if a + 2.0 * b <= 9.5 {
+                    best = best.min(v);
+                }
+            }
+            let own = crate::solve_if_convex(&repr, &opts, None).unwrap();
+            assert_eq!(own.is_none(), table);
+            let s = crate::solve(&repr, &opts).unwrap();
+            assert_eq!(s.status, SolveStatus::Optimal);
+            assert!((s.objective.unwrap() - best).abs() < 1e-6);
+        }
     }
 
     #[test]

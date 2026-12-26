@@ -196,7 +196,8 @@ def test_heuristic_nogood_cut_does_not_leave_the_bound_global(monkeypatch):
 @pytest.mark.slow
 @pytest.mark.correctness
 def test_fo7_route_bound_survives_the_merge(monkeypatch):
-    """With neither side holding a point, the merged bound is the route's, and sound."""
+    """The fallback proves nothing in the time left: the merged bound is the route's, and
+    sound."""
     import discopt.solver as S
     from discopt.modeling.core import from_nl
 
@@ -208,6 +209,9 @@ def test_fo7_route_bound_survives_the_merge(monkeypatch):
     # arm (route keeps its budget, bound sound) is
     # test_2432_single_tree_trend.py::test_fo7_route_keeps_its_budget_and_stays_sound.
     monkeypatch.setenv("DISCOPT_CONVEX_ROUTE_SIMPLEX_HOLD", "0")
+    # Since #2895 the route ends a slow tree with plain MILP rounds, which certify fo7
+    # in 27 s, so there is no hand-over either.
+    monkeypatch.setenv("DISCOPT_LP_NLP_BB_PLAIN_FINISH", "0")
     real = S._merge_route_and_fallback
     seen = []
 

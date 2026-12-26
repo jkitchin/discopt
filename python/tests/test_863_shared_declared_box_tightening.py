@@ -136,6 +136,7 @@ def test_helpers_still_work_standalone(monkeypatch):
     assert len(calls) == 2
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_solve_runs_the_declared_box_pass_once(monkeypatch):
     """End to end: a whole solve builds the shared declared-box tightening once.
 

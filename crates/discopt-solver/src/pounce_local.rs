@@ -11,7 +11,8 @@ use discopt_core::bnb::point_check::takes_several;
 use discopt_core::bnb::spatial_build::Func;
 use discopt_core::bnb::spatial_solve::LocalSolver;
 use discopt_core::expr::{
-    BinOp, ConstraintSense, ExprId, ExprNode, MathFunc, ModelRepr, ObjectiveSense, UnOp,
+    BinOp, ConstraintSense, ExprId, ExprNode, MathFunc, ModelRepr, ObjectiveSense, UnOp, VarInfo,
+    VarType,
 };
 use pounce_nl::nl_reader::{
     BinOp as PBin, CmpOp, Expr, NlProblem, NlProblemParts, NlTnlp, NlVariation, UnaryOp as PUn,
@@ -28,7 +29,7 @@ use pounce_rs::{ApplicationReturnStatus, IpoptApplication, TNLP};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// POUNCE reads a bound of this size as absent.
 const OPEN: f64 = 1e20;
@@ -50,10 +51,12 @@ pub struct PounceLocal {
     n_vars: usize,
     options: Vec<(String, String)>,
     /// Whether the start of the run is nearly feasible.
-    near: Cell<bool>,
+    near_start: Cell<bool>,
     iterations: Cell<usize>,
     /// The multipliers of the last run that converged: rows, lower and upper bounds.
     last: RefCell<Option<Last>>,
+    /// The problem of the last [`LocalSolver::nearest`], and its variables.
+    near: Option<(Vec<usize>, Box<PounceLocal>)>,
 }
 
 /// Why POUNCE does not take an option.
@@ -100,9 +103,10 @@ pub(crate) fn check_options(options: &[(String, String)]) -> Result<(), OptionFa
         uses: vec![],
         n_vars: 1,
         options: options.to_vec(),
-        near: Cell::new(false),
+        near_start: Cell::new(false),
         iterations: Cell::new(0),
         last: RefCell::new(None),
+        near: None,
     };
     let case = NlVariation::default();
     match trial.run(&case, Duration::from_secs(1)) {
@@ -160,9 +164,10 @@ impl PounceLocal {
             uses,
             n_vars: model.n_vars,
             options: Vec::new(),
-            near: Cell::new(false),
+            near_start: Cell::new(false),
             iterations: Cell::new(0),
             last: RefCell::new(None),
+            near: None,
         })
     }
 
@@ -188,13 +193,30 @@ impl LocalSolver for PounceLocal {
         hi: &[f64],
         time: Duration,
     ) -> Option<Vec<f64>> {
-        self.near.set(true);
+        let begun = Instant::now();
+        *self.last.borrow_mut() = None;
+        self.near_start.set(true);
         let x = self.solve(x0, lo, hi, time);
-        self.near.set(false);
-        x
+        self.near_start.set(false);
+        if lo == hi || self.last.borrow().is_some() {
+            return x;
+        }
+        // It did not converge, and then its point is about as far from the optimum as
+        // [`NEAR_MU`] says, which may be inside the gap.
+        self.solve(x0, lo, hi, time.saturating_sub(begun.elapsed()))
+            .or(x)
     }
 
     fn solve(&mut self, x0: &[f64], lo: &[f64], hi: &[f64], time: Duration) -> Option<Vec<f64>> {
+        // POUNCE takes neither an empty box nor one without a free variable. The second
+        // holds one point, which the caller judges like any other.
+        if lo.iter().zip(hi).any(|(l, h)| l > h) {
+            return None;
+        }
+        if lo == hi {
+            *self.last.borrow_mut() = None;
+            return Some(lo.to_vec());
+        }
         let n = self.n_vars + 2 * self.uses.len();
         let closed = |v: &[f64], open: f64| {
             let mut v: Vec<f64> = v.iter().map(|b| b.clamp(-OPEN, OPEN)).collect();
@@ -242,6 +264,29 @@ impl LocalSolver for PounceLocal {
         })
     }
 
+    fn nearest(
+        &mut self,
+        model: &ModelRepr,
+        x0: &[f64],
+        (at, to): (&[usize], &[f64]),
+        (lo, hi): (&[f64], &[f64]),
+        time: Duration,
+    ) -> Option<Vec<f64>> {
+        // `to` is fixed columns of one problem, so that it is translated once.
+        if self.near.as_ref().is_none_or(|(of, _)| of != at) {
+            let mut own = PounceLocal::new(&distance(model, at)).ok()?;
+            own.options.clone_from(&self.options);
+            self.near = Some((at.to_vec(), Box::new(own)));
+        }
+        let (_, near) = self.near.as_mut()?;
+        let with = |v: &[f64]| [v, to].concat();
+        let mut x = near.solve(&with(x0), &with(lo), &with(hi), time)?;
+        x.truncate(self.n_vars);
+        self.iterations
+            .set(self.iterations.get() + near.iterations.take());
+        Some(x)
+    }
+
     fn iterations(&self) -> usize {
         self.iterations.get()
     }
@@ -250,6 +295,10 @@ impl LocalSolver for PounceLocal {
         let last = self.last.take()?;
         let both = last.lower[..self.n_vars].iter().zip(&last.upper);
         Some(both.map(|(l, u)| l - u).collect())
+    }
+
+    fn multipliers(&mut self) -> Option<Vec<f64>> {
+        Some(self.last.borrow().as_ref()?.rows.clone())
     }
 
     fn curvature(&mut self) -> Option<Vec<(usize, usize, f64)>> {
@@ -265,6 +314,45 @@ impl LocalSolver for PounceLocal {
             nlp.eval_h(Some(&last.x), true, 1.0, Some(&last.rows), true, mode)
         })
     }
+}
+
+/// The constraints of `model` with the squares of the distances of its variables `at` to as
+/// many new ones, which come last, as the objective.
+fn distance(model: &ModelRepr, at: &[usize]) -> ModelRepr {
+    let scalar = |name, index| ExprNode::Variable {
+        name,
+        index,
+        size: 1,
+        shape: Vec::new(),
+    };
+    let mut m = model.clone();
+    let mut terms = Vec::new();
+    for &j in at {
+        let left = m.arena.add(scalar(m.variables[j].name.clone(), j));
+        let name = format!("target_{j}");
+        let right = m.arena.add(scalar(name.clone(), m.variables.len()));
+        m.variables.push(VarInfo {
+            name,
+            var_type: VarType::Continuous,
+            offset: m.n_vars,
+            size: 1,
+            shape: Vec::new(),
+            lb: vec![f64::NEG_INFINITY],
+            ub: vec![f64::INFINITY],
+        });
+        m.n_vars += 1;
+        let op = BinOp::Sub;
+        let off = m.arena.add(ExprNode::BinaryOp { op, left, right });
+        let (op, two) = (BinOp::Pow, m.arena.add(ExprNode::Constant(2.0)));
+        terms.push(m.arena.add(ExprNode::BinaryOp {
+            op,
+            left: off,
+            right: two,
+        }));
+    }
+    m.objective = m.arena.add(ExprNode::SumOver { terms });
+    m.objective_sense = ObjectiveSense::Minimize;
+    m
 }
 
 /// The entries of a sparse matrix that `fill` writes, by row and column from 0.
@@ -369,6 +457,22 @@ impl PounceLocal {
         Some((x, rows.filter(|r| r.iter().all(|v| v.is_finite()))))
     }
 
+    /// The solution in a box from `x`, with its multipliers. POUNCE takes no box without a
+    /// free variable, as the integers of a model leave it, so such a one gets a narrow range.
+    fn converged(&mut self, x: &[f64], lo: &[f64], hi: &[f64], time: Duration) -> Option<Last> {
+        self.last = RefCell::new(None);
+        if lo == hi {
+            let by = |sign: f64| {
+                let width = |v: &f64| v + sign * EQUALITY_WIDTH * v.abs().max(1.0);
+                lo.iter().map(width).collect::<Vec<_>>()
+            };
+            self.solve(x, &by(-1.0), &by(1.0), time)?;
+        } else {
+            self.solve(x, lo, hi, time)?;
+        }
+        self.last.take()
+    }
+
     /// The multipliers of the rows of `model`, the one this was made from, and the
     /// reduced costs of its variables, in its own sense: rates of the objective per unit
     /// of a side or a bound. `None` when a solve from `x` does not converge.
@@ -380,9 +484,10 @@ impl PounceLocal {
     ) -> Option<(Vec<f64>, Vec<f64>)> {
         let lo: Vec<f64> = model.variables.iter().map(|v| v.lb[0]).collect();
         let hi: Vec<f64> = model.variables.iter().map(|v| v.ub[0]).collect();
-        self.last = RefCell::new(None);
-        self.solve(x, &lo, &hi, time)?;
-        let last = self.last.take()?;
+        if lo.is_empty() {
+            return Some((vec![0.0; model.constraints.len()], Vec::new()));
+        }
+        let last = self.converged(x, &lo, &hi, time)?;
         let sign = match model.objective_sense {
             ObjectiveSense::Minimize => 1.0,
             ObjectiveSense::Maximize => -1.0,
@@ -411,9 +516,7 @@ impl PounceLocal {
     ) -> Option<Vec<f64>> {
         let mut lo: Vec<f64> = model.variables.iter().map(|v| v.lb[0]).collect();
         let mut hi: Vec<f64> = model.variables.iter().map(|v| v.ub[0]).collect();
-        self.last = RefCell::new(None);
-        self.solve(x, &lo, &hi, time)?;
-        let last = self.last.take()?;
+        let last = self.converged(x, &lo, &hi, time)?;
         let off = |(a, b): (&f64, &f64)| (a - b).abs() > SAME_POINT * b.abs().max(1.0);
         if last.x.iter().zip(x).any(off) {
             return None;
@@ -552,7 +655,7 @@ impl PounceLocal {
         for r in defaults {
             r.map_err(|e| e.message)?;
         }
-        if self.near.get() {
+        if self.near_start.get() {
             let set = options.set_numeric_value("mu_init", NEAR_MU, true, true);
             set.map_err(|e| e.message)?;
         }
@@ -929,6 +1032,23 @@ mod tests {
         }
     }
 
+    /// Propagation can fix every variable, and a crossed pair of bounds holds no point.
+    /// POUNCE refuses both as `InvalidProblemDefinition`, which used to end the solve in a
+    /// panic.
+    #[test]
+    fn a_box_without_a_free_variable_is_its_own_point() {
+        let nl = "g3 1 1 0\n 1 0 1 0 0\n 0 1\n 0 0\n 0 1 0\n 0 0 0 1\n 0 0 0 0 0\n 0 1\n 0 0\n \
+                  0 0 0 0 0\nO0 0\no2\nv0\nv0\nb\n0 0 10\nk0\nG0 1\n0 0\n";
+        let m = parse_nl(nl).unwrap();
+        let mut local = PounceLocal::new(&m).unwrap();
+        let second = Duration::from_secs(5);
+        assert_eq!(local.solve(&[1.0], &[3.0], &[3.0], second), Some(vec![3.0]));
+        assert!(local.reduced_costs().is_none(), "POUNCE did not run");
+        assert_eq!(local.solve(&[1.0], &[3.0], &[2.0], second), None);
+        let free = local.solve(&[1.0], &[0.0], &[10.0], second).unwrap();
+        assert!(free[0].abs() < 1e-3, "{free:?}");
+    }
+
     #[test]
     fn a_local_solve_ends_at_a_point_the_model_accepts() {
         // min (x-3)^2 + y with x*y >= 4 on [0, 10]^2: a curved row POUNCE has to
@@ -955,5 +1075,31 @@ mod tests {
             .unwrap();
         assert_eq!(q[0], 2.0);
         assert!((q[1] - 2.0).abs() < 1e-6 && check.check(&q).unwrap().objective > at.objective);
+    }
+
+    /// The point of `x0^2 + x1^2 <= 4` nearest to some values, twice with one translation,
+    /// then with one of them only; a solve in between is of the model itself.
+    #[test]
+    fn the_nearest_point_of_the_rows() {
+        let nl = "g3 1 1 0\n 2 1 1 0 0\n 1 0\n 0 0\n 2 0 0\n 0 0 0 1\n 0 0 0 0 0\n 2 1\n 0 0\n \
+                  0 0 0 0 0\nC0\no0\no5\nv0\nn2\no5\nv1\nn2\nO0 0\nn0\nr\n1 4\nb\n0 -9 9\n\
+                  0 -9 9\nk1\n1\nJ0 2\n0 0\n1 0\nG0 1\n0 1\n";
+        let m = parse_nl(nl).unwrap();
+        let mut local = PounceLocal::new(&m).unwrap();
+        let time = Duration::from_secs(10);
+        let hi = [9.0; 2];
+        let mut near = |to: &[f64], at: &[usize], low: f64, want: [f64; 2]| {
+            let found = local.nearest(&m, &[0.6, 0.1], (at, to), (&[low, -9.0], &hi), time);
+            let found = found.unwrap();
+            assert_eq!(found.len(), 2);
+            for (f, w) in found.iter().zip(want) {
+                assert!((f - w).abs() < 1e-4, "{found:?} {want:?}");
+            }
+            let own = local.solve(&[0.1, 0.1], &[-9.0; 2], &hi, time).unwrap();
+            assert!((own[0] + 2.0).abs() < 1e-4, "{own:?}");
+        };
+        near(&[3.0, 4.0], &[0, 1], -9.0, [1.2, 1.6]);
+        near(&[-3.0, 4.0], &[0, 1], -9.0, [-1.2, 1.6]);
+        near(&[5.0], &[1], 0.5, [0.5, 3.75f64.sqrt()]);
     }
 }

@@ -21,6 +21,9 @@ import pytest
 from discopt.modeling.core import Model
 from discopt.solver import _mip_nlp_ignored_options
 
+# These look inside the convex route that the Rust crate stands in for (#2914).
+pytestmark = pytest.mark.usefixtures("other_routes")
+
 ROUTE_ENV = "DISCOPT_CONVEX_MINLP_ROUTE"
 
 

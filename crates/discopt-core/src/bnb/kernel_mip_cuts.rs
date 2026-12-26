@@ -304,8 +304,8 @@ mod tests {
     fn point(s: &SpatialKernelSpec, lo: &[f64], hi: &[f64], rng: &mut Rng) -> Option<Vec<f64>> {
         let mut p = vec![0.0; N];
         for j in 0..5 {
-            let k = (hi[j] - lo[j] + 1.0) * rng.unit();
-            p[j] = (lo[j] + k.floor()).min(hi[j]);
+            let (l, h) = (lo[j].ceil(), hi[j].floor());
+            p[j] = (l + ((h - l + 1.0) * rng.unit()).floor()).min(h);
         }
         for j in 5..9 {
             let cap = hi[j].min(-s.fixed_rows[j - 5].coeffs[1] * p[j - 5]);
@@ -344,6 +344,12 @@ mod tests {
                     hi[j] = rng.range(5.0, 10.0);
                 }
                 hi[4] = 4.0;
+            }
+            if case % 3 == 2 {
+                // Propagation leaves an integer column a bound a hair inside an integer that
+                // no point of the box takes: a shift from it is not an integer.
+                hi[4] += 1.0 - 5e-7;
+                lo[4] = lo[4].max(1.0) - 1.0 + 5e-7;
             }
             let pts: Vec<Vec<f64>> = (0..20_000)
                 .filter_map(|_| point(&s, &lo, &hi, &mut rng))

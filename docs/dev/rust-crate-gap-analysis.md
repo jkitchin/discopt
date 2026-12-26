@@ -13,7 +13,7 @@ says so. "In core" means that the code is in `discopt-core` but the crate does n
 `Model.solve()` and the crate run the same Rust search, the spatial kernel, on most nonconvex models, and the same MILP engine on linear
 ones. The gap is what Python does around them, in five groups:
 
-1. **Models the crate cannot express**: vectors. The other refusals are closed (section 2).
+1. **Models the crate cannot express**: closed (section 2).
 2. **Work before the search**: mostly closed (section 3).
 3. **Feasible points**: Python has more than 25 heuristics, the crate about fifteen (section 4).
 4. **Results and hooks**: closed (section 6).
@@ -49,7 +49,7 @@ What Python has and the crate does not:
 
 | | Python | Size |
 |---|---|---|
-| Vectors, matrix products, norms as expressions | scalarised | the crate's API has scalars only; a model of arrays that Python built is taken row by row |
+| Vectors, matrix products, norms as expressions | done, `arrays.rs` | `Array` of variables, numbers or expressions with broadcasting, `matmul`, `dot`, sums and norms; written out entry by entry, as a model of arrays that Python built is |
 | Boolean logic, piecewise and table functions | `gdp_reformulate.py`, `gdp/`, `modeling/` | about 12,000 lines; the crate has indicators and disjunctions over any expression, nested and with named cases (`Case::named`), logic over 0/1 variables (`Formula`, `Model::add_logic`) (not Python's reified disjunction, where a 0/1 variable says that exactly one case holds), piecewise linear functions in the four encodings of Python (`Model::add_piecewise`), semi-continuous variables, SOS1 and SOS2 |
 
 Accepted is not solved: of the 212, 36 were proved in 6 s and 42 ended without a finite bound.
@@ -67,7 +67,7 @@ Accepted is not solved: of the 212, 36 were proved in 6 s and 42 ended without a
 | Affine products distributed, logs collected, logistic to tanh | done, `rewrite.rs`: 14 to 22 proved of 86 (§261) | about 500 | ex5_2_5 from open to 1 node; ex6_2_9 to _14 to 1-2 s; 30 to 32 of 64 on the logistic class |
 | `min z, z = g(x)` read as an inequality | done, `rewrite.rs` | about 800 | more models reach the convex method |
 | Squared cones and norm slices (`soc_rewrite.py`, `soc_outer.py`) | cones become norms, `rewrite.rs` and `cones.rs`; slices measured and left out (§262) | 2,100 | emfl 2 to 4 proved of 4 (§231) |
-| Perspective cuts, shared-service rows | a perspective that is written out, and shared-service rows as cones | 1,450 | squfl and sssd |
+| Perspective cuts, shared-service rows | done: a perspective that is written out, one for a term that a binary switches off (`convex_model.rs`), and since 2026-12-26 the cut over all the modes that share a column (`mode_cuts.rs`). Until then this line had the shared rows as done because each was taken as a cone; the cut that adds them up was missing, and 5 sssd models with it | 1,450 | squfl and sssd |
 | Geometric programs in log space | done, `geometric.rs` (§262) | 1,335 | the class |
 | Column elimination and sign symmetry of the kernel's input | done, `eliminate.rs` for copies and constants, `symmetry.rs` (§262) | 1,800 | orth_d3m6 node LPs in half the time (§127) |
 | FBBT rules for patterns | done for what the general rules do not reach, `pattern_bounds.rs`, option `pattern_bounds` (section 5a) | 5,335 | not measured beside the Rust rules |
@@ -83,7 +83,9 @@ at 30 s. A point also feeds the sublevel box and the cutoff of section 3.
 - **New:** the LP pump (`pump.rs`, Fischetti, Glover and Lodi 2005), between the nonlinear dive and the descent, and all assignments of the integers where there are at
   most 64 of them: before anything else in a search without a point, and before the other searches near a point. Both only give points; the tree proves. On 34 generated
   models that have no point neither names one, on 26 that have one the assignments always contain the tree's optimum and the pump finds a point of 15. No time was measured.
-- **Python only:** nothing.
+- **New (2026-12-26):** the nonconvex pump (`nonconvex_pump.rs`, after `_relax/nonconvex_pump.py`; D'Ambrosio, Frangioni, Liberti and Lodi 2010), whose projection is a MILP
+  over the relaxation. This file said that nothing was missing here, and it was.
+- **Python only:** nothing that is known.
 
 ## 5. Convex and linear models
 
@@ -135,7 +137,7 @@ None of that is a clear gain for all models, so they stay off.
 | `disjunctive_config_bound.py` | none needed: it branches on the integers first, which the search does by itself; ex1252 and ex1252a, its cases, are proved in 9 and 5 s |
 | `separable_epigraph.py`, `separable_rows.py`, `perspective.py` | a column per term of a separable row in `convex_model.rs`, now also inside a function; a perspective that is written out (section 3) |
 | `objective_epigraph.py`, `factorable_reform.py`, `nonsmooth_lift.py`, `multilinear_split.py`, `finite_domain_substitution.py`, `integer_product_reform.py`, `binary_multilinear_reform.py` | `rewrite.rs`, `spatial_build.rs`, `tables.rs`, `products.rs` |
-| `implied_integer.py`, `dependent_vars.py`, `bigm_hull.py`, `block_symmetry.py`, `spatial_symmetry.py` | `milp_presolve.rs`, `eliminate.rs`, `hull_cuts.rs`, `symmetry.rs` |
+| `implied_integer.py`, `dependent_vars.py`, `bigm_hull.py`, `block_symmetry.py`, `spatial_symmetry.py` | `milp_presolve.rs`, `eliminate.rs`, `hull_cuts.rs`, `interchange.rs` (clusters that are all alike, for the convex method; until 2026-12-26 this line named `symmetry.rs`, which has the changes of sign only), `symmetry.rs` |
 | `implicit_enclosure.py`, `mcbox.py`, `mccormick_subgradient.py`, `multivariate_mccormick.py`, `differentiable*.py`, `pounce_layer.py`, `parametric.py` | functions given in Python, or derivatives of a solve for JAX: `Operator` takes the caller's range and estimators, `Model::sensitivity` the rates |
 | `partition_selection.py`, `discretization.py`, `embedding.py`, `operator_relaxations.py` | AMP only |
 
@@ -153,7 +155,7 @@ None of that is a clear gain for all models, so they stay off.
 | Sensitivity | `Model::sensitivity`: the rate of the solution by a side or a bound; a parameter is a variable that its bounds fix |
 | Warm start from an earlier solve | More than in Python, for one `Model` solved again. The basis of the first linear root LP, by variable and constraint, after any edit. The open regions of the spatial tree with their bounds, and the answer, as long as the new model lies within the old one: this is checked on the two models that are searched (`Shape::within`), not on the edits. At most 1,000 regions are kept; the others are merged with the one they were split from. Not kept: the tree of a linear or a convex model, whose rows and columns come from presolve and cuts, so only their answer, bound and point go on; and the basis of the root LPs of the other two methods. `keep_search` 0 turns it off, `Model::forget` drops it |
 | Disjunctions inside disjunctions | `Model::add_disjunction` with `Case`, and the methods of the next table |
-| Vector expressions | sums over iterators; arrays stay in the modelling layer |
+| Vector expressions | done, `arrays.rs` |
 | Decomposition | `Model::solve_benders`, `solve_dantzig_wolfe` (branch and price), `solve_lagrangian`, for any blocks; `solve_dantzig_wolfe_with` and `solve_lagrangian_with` take `DantzigWolfeOptions`, all of which are off by default |
 | Blocks that are all alike (`dantzig_wolfe/`) | done in `columns.rs`: one pricing problem and one row of the master for blocks that are the same when written out, nonlinear ones too; splits on the sum of a variable over them and on pairs of rows (Ryan and Foster 1981); smoothing that adapts (Pessoa et al. 2018); subset-row cuts at the root (Jepsen et al. 2008). On 6 generated bin packing models with 2 x 3 equal bins and 9 items: all proved with 26 to 100 pricing problems, against 3 proved at 40 s, two of the others after more than 500, when each bin is priced alone |
 | Dynamic programs of the pricing problems | `lots.rs` (one item's lot sizing) and `knapsack.rs` (0/1 or integer, with a switch, forced items, excluded pairs and subset-row cuts) recognise the block from its rows and call `lot_sizing.rs` and `knapsack_cuts.rs` of discopt-core; the bound is lowered for rounding, the point is checked. Anything else is solved as a model. On the 6 models above the time goes from 0.9 to 5 s per model to 0.03 to 4 s (debug build, shared machine). A caller's own method goes in as a `PricingOracle`: each point it gives is checked, a bound above the cost of any known point ends the solve with a refusal, and `audit` solves each block a second time to test the oracle. A wrong bound without `audit`, and a list that is not whole, can go unseen; the docs say so. `RouteOracle` puts `routing.rs` and `routing_ng.rs` there. The caller names the arcs; times, windows, loads and the proof that a block is a tour come from its rows, where Python trusts the caller. 6 generated models with 1 or 3 vehicles and 6 customers, infeasible ones among them, agree with every order of the customers |
@@ -227,7 +229,7 @@ an edited model solved again from its working copy, its last basis and its open 
 Done in the PR that added this file: the refused models, OBBT with a cutoff, the heuristics, hull rows, Boolean polynomials, binary products as a MILP, the
 algebraic rewrites, the rules of the linear route, and the API of section 6 with multi-tree outer approximation. Open, by expected effect for its cost:
 
-1. `Model.solve()` on the crate, class by class. Linear and nonconvex models are there by default (§265); convex ones are an opt-in, 13 proved
-   against 16 of 23 (§263). A full MINLPLib panel is still to come. No method that only
+1. `Model.solve()` on the crate, class by class. All three classes are there by default: linear and nonconvex models (§265), and convex ones since
+   2026-12-26, 282 proved against 281 of 371 (§267). No method that only
    Python has is given up (owner, 2026-12-25): the Python of a class goes only when its switch has held for a release and the crate has every method the
    class uses there, measured at least as good.

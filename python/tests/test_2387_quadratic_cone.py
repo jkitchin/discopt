@@ -492,6 +492,7 @@ def test_the_auto_gp_fast_path_keeps_its_model(monkeypatch):
     assert "gp" in (r.algorithm_route or "").lower()
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_skip_convex_check_keeps_the_generic_detector_off(monkeypatch):
     """The detector is a convexity proof; ``skip_convex_check=True`` asks for none."""
     m = dm.Model("hyp_mi")

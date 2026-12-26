@@ -101,7 +101,7 @@ impl Model {
                 .map_err(refuse)?;
             let check = PointCheck::new(model).map_err(refuse)?;
             let _watching = clock::watch(opts.interrupt.clone());
-            let deadline = opts.time_limit.map(|t| Instant::now() + t);
+            let deadline = opts.time_limit.and_then(|t| Instant::now().checked_add(t));
             Search::new(model, opts, how, local, check, deadline).run()
         })
     }

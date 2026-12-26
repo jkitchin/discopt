@@ -21,6 +21,9 @@ from conftest import LP_DEVEX, rerun_with_env
 from discopt.solvers import SolveStatus
 from discopt.solvers.milp_simplex import solve_milp_with_lazy_cuts
 
+# These look inside the convex route that the Rust crate stands in for (#2914).
+pytestmark = pytest.mark.usefixtures("other_routes")
+
 # ── the driver hook ──────────────────────────────────────────────────────────
 
 

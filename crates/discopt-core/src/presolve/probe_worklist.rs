@@ -38,7 +38,7 @@ use super::fbbt::{
     any_formally_inverted, backward_propagate_counted, drop_unconfirmed_integer_cuts,
     fbbt_sign_domain_enabled, forward_propagate_counted, has_function_domain,
     impose_function_domains_counted, reduce_count_table, row_output_bound, rows_refute,
-    snap_integral_interval, FwdScratch, Interval, FEAS_TOL,
+    snap_integral_interval, FwdScratch, Growth, Interval, FEAS_TOL,
 };
 use super::fbbt_fp::collect_variable_indices;
 use crate::expr::{ExprId, ModelRepr, VarType};
@@ -89,6 +89,8 @@ pub struct WorklistCtx<'m> {
     queue: VecDeque<usize>,
     in_queue: Vec<bool>,
     snapshot: Vec<(usize, Interval)>,
+    /// The cuts of the current propagation.
+    growth: Growth,
     /// How far each row is widened for backward propagation (#2538); `0.0` is
     /// the exact row. See [`super::fbbt::row_output_bound`] and
     /// [`Self::propagate_from_var_confirmed`].
@@ -137,6 +139,7 @@ impl<'m> WorklistCtx<'m> {
             queue: VecDeque::with_capacity(n_rows),
             in_queue: vec![false; n_rows],
             snapshot: Vec::new(),
+            growth: Growth::default(),
             relax: 0.0,
             max_visits,
             tol,
@@ -197,7 +200,7 @@ impl<'m> WorklistCtx<'m> {
     ) -> PropEnd {
         bounds.copy_from_slice(start);
         let end = self.propagate_all(bounds, deadline);
-        if !self.suspect(end, bounds) {
+        if !self.suspect(end, start, bounds) {
             return end;
         }
         bounds.copy_from_slice(start);
@@ -220,7 +223,7 @@ impl<'m> WorklistCtx<'m> {
     ) -> PropEnd {
         bounds.copy_from_slice(start);
         let end = self.propagate_from_var(bounds, var, deadline);
-        if !self.suspect(end, bounds) {
+        if !self.suspect(end, start, bounds) {
             return end;
         }
         bounds.copy_from_slice(start);
@@ -232,18 +235,28 @@ impl<'m> WorklistCtx<'m> {
 
     /// Whether a strict propagation's result needs the relaxed re-run (#2538):
     /// a refutation, a box with a formally inverted interval (see
-    /// [`any_formally_inverted`]), or a capped run whose box the rows refute
+    /// [`any_formally_inverted`]) or with a bound that grew out of a cut within the
+    /// tolerance ([`Growth`]), or a capped run whose box the rows refute
     /// beyond [`FEAS_TOL`] (its last cuts were never checked, see
     /// [`rows_refute`]). A drained queue is otherwise consistent: every row on
-    /// a moved variable, this one included, was re-checked after the move.
-    fn suspect(&self, end: PropEnd, bounds: &[Interval]) -> bool {
+    /// a moved variable, this one included, was re-checked after the move. Past the deadline
+    /// there is no time for one: a box that grew so goes back to `start`.
+    fn suspect(&self, end: PropEnd, start: &[Interval], bounds: &mut [Interval]) -> bool {
+        let grown = end != PropEnd::Infeasible && self.growth.any(bounds);
         match end {
             PropEnd::Infeasible => true,
             PropEnd::Capped => {
-                any_formally_inverted(bounds) || rows_refute(self.model, bounds, &self.counts)
+                grown
+                    || any_formally_inverted(bounds)
+                    || rows_refute(self.model, bounds, &self.counts)
             }
-            PropEnd::FixedPoint => any_formally_inverted(bounds),
-            PropEnd::Deadline => false,
+            PropEnd::FixedPoint => grown || any_formally_inverted(bounds),
+            PropEnd::Deadline => {
+                if grown {
+                    bounds.copy_from_slice(start);
+                }
+                false
+            }
         }
     }
 
@@ -262,6 +275,7 @@ impl<'m> WorklistCtx<'m> {
 
     fn run(&mut self, bounds: &mut [Interval], deadline: Option<Instant>) -> PropEnd {
         let model = self.model;
+        self.growth = Growth::default();
         let n_constr = model.constraints.len();
         let mut visits = 0usize;
         while let Some(r) = self.queue.pop_front() {
@@ -349,6 +363,7 @@ impl<'m> WorklistCtx<'m> {
                 // pass it started with, so a second walk over the tightened box can
                 // tighten again). Skipping the row itself left ex1263's x12..x15 at
                 // 4.066 where the sweep probe, which revisits every row, reached 4.
+                self.growth.see(v, &prev, &cur);
                 if moved(prev.lo, cur.lo, self.tol) || moved(prev.hi, cur.hi, self.tol) {
                     for j in 0..self.watchers[v].len() {
                         let rr = self.watchers[v][j];

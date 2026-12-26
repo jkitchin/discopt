@@ -187,6 +187,7 @@ def _convex_minlp():
     return m
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_e01c_auto_route_engine_failure_warns(monkeypatch):
     """A routed engine that RAISES falls back soundly -- and says so out loud."""
     import discopt.solvers.mip_nlp as mip_nlp

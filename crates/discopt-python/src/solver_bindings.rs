@@ -3,13 +3,14 @@
 //! Built with the `solver` feature, which every maturin build turns on; it is a feature
 //! because that crate links POUNCE, which needs a newer Rust than the rest of the
 //! extension. `Model.solve(solver="rust")` calls it, and so does a default `Model.solve()`
-//! for linear and nonconvex models (`DISCOPT_LINEAR_CRATE`, `DISCOPT_SPATIAL_CRATE`; for
-//! convex ones with `DISCOPT_CONVEX_CRATE=1`).
+//! for linear, convex and nonconvex models with integers and nonconvex ones without
+//! (`DISCOPT_LINEAR_CRATE`, `DISCOPT_CONVEX_CRATE`, `DISCOPT_SPATIAL_CRATE`).
 
 use crate::expr_bindings::PyModelRepr;
 use discopt_core::expr::ModelRepr;
 use discopt_solver::{
-    solve, solve_if_convex, BuildRefusal, Log, PointFinder, Solution, SolveOptions,
+    is_rounded, solve, solve_if_convex, BuildRefusal, FirstPoint, Log, PointFinder, Solution,
+    SolveOptions,
 };
 use numpy::{PyArray1, PyReadonlyArray1};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -17,7 +18,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Time between two looks at Python's signals, so Ctrl-C ends the search.
 const SIGNALS_EVERY: Duration = Duration::from_millis(50);
@@ -32,10 +33,17 @@ impl Drop for Ended<'_> {
     }
 }
 
+/// Whether adding up the like terms of `repr` in floating point makes another model of it.
+#[pyfunction]
+pub fn is_rounded_py(py: Python<'_>, repr: &PyModelRepr) -> bool {
+    let model = repr.model();
+    py.allow_threads(|| is_rounded(model))
+}
+
 /// Solve `repr` with the Rust solver.
 ///
 /// Returns a dict with `status`, `method`, `x`, `objective`, `bound`, `nodes`,
-/// `local_calls` and `rejected_points`. Raises `ValueError` naming what a refused model
+/// `local_calls`, `rejected_points` and `first_point_s`, the seconds until there was a point. Raises `ValueError` naming what a refused model
 /// holds. `log` is called with each line of the search's progress, and `finder` without
 /// arguments if a spatial search has no point after a while; it returns one, or `None`.
 #[pyfunction]
@@ -54,8 +62,9 @@ pub fn solve_model_py<'py>(
     finder: Option<PyObject>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let interrupt = Arc::new(AtomicBool::new(false));
+    let (began, first) = (Instant::now(), FirstPoint::default());
     let opts = SolveOptions {
-        time_limit: time_limit_s.map(seconds).transpose()?,
+        time_limit: time_limit_s.map(seconds).transpose()?.flatten(),
         rel_gap,
         abs_gap,
         max_nodes: max_nodes.unwrap_or(usize::MAX),
@@ -64,12 +73,13 @@ pub fn solve_model_py<'py>(
             .map(|s| s.as_slice().map(<[f64]>::to_vec))
             .transpose()?,
         interrupt: Some(interrupt.clone()),
+        first_point: Some(first.clone()),
         log: log.map(lines_to),
         finder: finder.map(points_from),
         ..SolveOptions::default()
     };
     let s = watched(py, repr, &interrupt, |model| solve(model, &opts))?;
-    as_dict(py, s)
+    as_dict(py, s, began, &first)
 }
 
 /// Solve `repr` with the Rust solver's convex method if it is proven convex.
@@ -78,7 +88,7 @@ pub fn solve_model_py<'py>(
 /// for it (a linear model, products with 0/1 variables only); otherwise the dict of
 /// [`solve_model_py`]. `log` is called with each line of the search's progress.
 #[pyfunction]
-#[pyo3(signature = (repr, time_limit_s=None, prove_time_s=None, rel_gap=1e-4, abs_gap=1e-6, max_nodes=None, start=None, log=None))]
+#[pyo3(signature = (repr, time_limit_s=None, prove_time_s=None, rel_gap=1e-4, abs_gap=1e-6, max_nodes=None, threads=1, start=None, log=None))]
 #[allow(clippy::too_many_arguments)]
 pub fn solve_if_convex_py<'py>(
     py: Python<'py>,
@@ -88,27 +98,39 @@ pub fn solve_if_convex_py<'py>(
     rel_gap: f64,
     abs_gap: f64,
     max_nodes: Option<usize>,
+    threads: usize,
     start: Option<PyReadonlyArray1<'py, f64>>,
     log: Option<PyObject>,
 ) -> PyResult<Option<Bound<'py, PyDict>>> {
     let interrupt = Arc::new(AtomicBool::new(false));
-    let prove_time = prove_time_s.map(seconds).transpose()?;
+    let (began, first) = (Instant::now(), FirstPoint::default());
+    let prove_time = prove_time_s.map(seconds).transpose()?.flatten();
     let opts = SolveOptions {
-        time_limit: time_limit_s.map(seconds).transpose()?,
+        time_limit: time_limit_s.map(seconds).transpose()?.flatten(),
         rel_gap,
         abs_gap,
         max_nodes: max_nodes.unwrap_or(usize::MAX),
+        threads,
         start: start
             .map(|s| s.as_slice().map(<[f64]>::to_vec))
             .transpose()?,
         interrupt: Some(interrupt.clone()),
+        first_point: Some(first.clone()),
         log: log.map(lines_to),
         ..SolveOptions::default()
     };
     let found = watched(py, repr, &interrupt, |model| {
         solve_if_convex(model, &opts, prove_time)
     })?;
-    found.map(|s| as_dict(py, s)).transpose()
+    found.map(|s| as_dict(py, s, began, &first)).transpose()
+}
+
+/// Whether a polynomial of `repr` has a product that no box makes convex. `False` says
+/// nothing.
+#[pyfunction]
+pub fn plainly_nonconvex_py(py: Python<'_>, repr: &PyModelRepr) -> bool {
+    let model = repr.model();
+    py.allow_threads(|| discopt_solver::plainly_nonconvex(model))
 }
 
 /// A finder that calls `f`. An exception in it is reported and is no point.
@@ -136,8 +158,17 @@ fn lines_to(f: PyObject) -> Log {
     })
 }
 
-fn seconds(t: f64) -> PyResult<Duration> {
-    Duration::try_from_secs_f64(t).map_err(|e| PyValueError::new_err(format!("time limit: {e}")))
+/// A limit of more seconds than this (30 years) is none: `inf` is no `Duration`, and an
+/// `Instant` so far ahead would overflow.
+const NO_LIMIT_S: f64 = 1e9;
+
+/// The time limit of `t` seconds, `None` for no limit.
+fn seconds(t: f64) -> PyResult<Option<Duration>> {
+    if t > NO_LIMIT_S {
+        return Ok(None);
+    }
+    let limit = Duration::try_from_secs_f64(t);
+    (limit.map(Some)).map_err(|e| PyValueError::new_err(format!("time limit: {e}")))
 }
 
 /// `work` on the model of `repr` in a thread of its own, while this one looks at Python's
@@ -189,8 +220,16 @@ fn watched<T: Send>(
     answer.map_err(PyValueError::new_err)
 }
 
-fn as_dict(py: Python<'_>, s: Solution) -> PyResult<Bound<'_, PyDict>> {
+fn as_dict<'py>(
+    py: Python<'py>,
+    s: Solution,
+    began: Instant,
+    first: &FirstPoint,
+) -> PyResult<Bound<'py, PyDict>> {
     let out = PyDict::new(py);
+    // A method that notes no point, such as an elimination, has its first one at its end.
+    let since = (s.x.as_ref()).map(|_| first.at().map_or(began.elapsed(), |t| t - began));
+    out.set_item("first_point_s", since.map(|t| t.as_secs_f64()))?;
     out.set_item("status", s.status.name())?;
     out.set_item("method", s.method.name())?;
     out.set_item("x", s.x.map(|x| PyArray1::from_vec(py, x)))?;

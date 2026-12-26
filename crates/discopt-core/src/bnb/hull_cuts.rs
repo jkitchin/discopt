@@ -20,11 +20,12 @@
 //! duality with outward rounding, whatever the LP returned.
 
 use crate::bnb::convex_model::LinearRow;
+use crate::bnb::mode_cuts::selectors;
 use crate::lp::crossover::LpView;
 use crate::lp::simplex::primal::solve_lp;
 use crate::lp::simplex::{LpStatus, SimplexOptions};
 use crate::presolve::directed::{add_down, add_up, mul_down, mul_up, sub_down, sub_up};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::time::Instant;
 
 /// Sizes beyond which a block is left alone: options, continuous columns, rows.
@@ -80,17 +81,7 @@ impl Hulls {
         let mut whole = vec![false; lo.len()];
         integer.iter().for_each(|&j| whole[j] = true);
         let binary = |j: usize| whole[j] && lo[j] >= 0.0 && hi[j] <= 1.0;
-        let mut groups: BTreeMap<Vec<usize>, bool> = BTreeMap::new();
-        for r in rows {
-            let a = r.terms.first().map_or(0.0, |t| t.1);
-            let same = r.terms.iter().all(|&(j, c)| c == a && binary(j));
-            let one = r.rhs == a && (a > 0.0 || (r.eq && a < 0.0));
-            if r.terms.len() >= 2 && same && one {
-                let mut g: Vec<usize> = r.terms.iter().map(|t| t.0).collect();
-                g.sort_unstable();
-                *groups.entry(g).or_default() |= r.eq;
-            }
-        }
+        let groups = selectors(rows, binary);
         let mut touching: Vec<Vec<usize>> = vec![Vec::new(); lo.len()];
         for (i, r) in rows.iter().enumerate() {
             r.terms.iter().for_each(|t| touching[t.0].push(i));

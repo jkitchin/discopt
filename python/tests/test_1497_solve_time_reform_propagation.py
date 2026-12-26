@@ -73,6 +73,7 @@ def _counting_raiser(exc_factory, calls):
 # ── binary.multilinear ─────────────────────────────────────────────────────
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_binary_multilinear_defect_fails_the_solve(monkeypatch):
     calls: list[int] = []
     monkeypatch.setattr(
@@ -83,6 +84,7 @@ def test_binary_multilinear_defect_fails_the_solve(monkeypatch):
     assert calls, "the binary-multilinear pass was never reached; the test proves nothing"
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_binary_multilinear_unsupported_still_skips(monkeypatch):
     calls: list[int] = []
     monkeypatch.setattr(

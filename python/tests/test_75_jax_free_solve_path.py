@@ -32,7 +32,10 @@ pytest.importorskip("pounce")
 # NLP-derivative trigger (nlp_evaluator.py:22) and Stage 2 the separation-tangent
 # one (uniform_relax.py:813); either alone leaves the other importing JAX.
 TAPE_ENV: dict = {}
-JAX_ENV = {"DISCOPT_NLP_EVAL": "jax", "DISCOPT_SEPGRAD": "jax"}
+# The Rust crate (#2610) takes the nonconvex models by default and has no JAX arm, so an
+# opt-out is asked for on the route that reads it.
+PYTHON_ROUTE = {"DISCOPT_SPATIAL_CRATE": "0", "DISCOPT_LINEAR_CRATE": "0"}
+JAX_ENV = {"DISCOPT_NLP_EVAL": "jax", "DISCOPT_SEPGRAD": "jax", **PYTHON_ROUTE}
 
 # The plan asks for "a set spanning all 10 ProblemClass values". The original
 # four covered NLP/MINLP/QCQP only; a review sweep found the other six pass too,
@@ -152,10 +155,11 @@ def _run(body: str, env_extra: dict) -> dict:
 
 
 @pytest.mark.slow
+@pytest.mark.parametrize("env", [TAPE_ENV, PYTHON_ROUTE], ids=["default", "python-route"])
 @pytest.mark.parametrize("name", sorted(MODELS))
-def test_solve_never_imports_jax(name):
+def test_solve_never_imports_jax(name, env):
     """A solve under both tape backends must leave ``sys.modules`` JAX-free."""
-    res = _run(MODELS[name], TAPE_ENV)
+    res = _run(MODELS[name], env)
     assert res.get("STATUS") is not None, f"no status parsed: {res}"
     assert res["JAXMODS"] == "0", (
         f"{name}: solve imported {res['JAXMODS']} jax modules "
@@ -172,7 +176,7 @@ def test_tape_backend_agrees_with_jax_on_the_objective(name):
     the real gate — but a wrong objective here would make that panel pointless.
     """
     jax_res = _run(MODELS[name], JAX_ENV)
-    tape_res = _run(MODELS[name], TAPE_ENV)
+    tape_res = _run(MODELS[name], PYTHON_ROUTE)
 
     assert jax_res["STATUS"] == tape_res["STATUS"], (
         f"{name}: status {jax_res['STATUS']} (jax) vs {tape_res['STATUS']} (tape)"
@@ -227,8 +231,8 @@ def test_jax_free_helper_modules_do_not_import_jax(module, symbol):
     "env,label",
     [
         (JAX_ENV, "both opt-outs"),
-        ({"DISCOPT_NLP_EVAL": "jax"}, "NLP opt-out only"),
-        ({"DISCOPT_SEPGRAD": "jax"}, "sepgrad opt-out only"),
+        ({"DISCOPT_NLP_EVAL": "jax", **PYTHON_ROUTE}, "NLP opt-out only"),
+        ({"DISCOPT_SEPGRAD": "jax", **PYTHON_ROUTE}, "sepgrad opt-out only"),
     ],
 )
 def test_opt_outs_still_reach_the_legacy_jax_path(env, label):

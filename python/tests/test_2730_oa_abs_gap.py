@@ -15,6 +15,9 @@ from discopt.solvers import _gap
 from discopt.solvers.milp_simplex import _lazy_gap_kwargs
 from discopt.solvers.oa import _compute_gap
 
+# These look inside the convex route that the Rust crate stands in for (#2914).
+pytestmark = pytest.mark.usefixtures("other_routes")
+
 
 @pytest.mark.parametrize(
     "atol, closed",

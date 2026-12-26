@@ -27,6 +27,9 @@ from discopt.solver import _route_progress_guard_options, _RouteProgressGuard
 from discopt.solvers import SolveStatus
 from discopt.solvers.oa import _lp_nlp_bb_exit_status
 
+# These look inside the convex route that the Rust crate stands in for (#2914).
+pytestmark = pytest.mark.usefixtures("other_routes")
+
 
 def _ctx(t, dual, primal=None, backend="simplex", open_nodes=None, nodes=None):
     gap = None

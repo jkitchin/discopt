@@ -278,8 +278,10 @@ def test_sum_result_shape_reduces_only_the_named_axis():
         (dm.sum(x, axis=0), ()),
         (dm.sum(dm.sum(A, axis=1)), ()),
         (dm.sum(dm.sum(A, axis=1), axis=0), ()),
-        (dm.sum(A, axis=5), None),  # numpy would raise: no guess
+        (dm.SumExpression(A, axis=5), None),  # numpy would raise: no guess
     ]
+    with pytest.raises(np.exceptions.AxisError):
+        dm.sum(A, axis=5)
     for expr, expected in cases:
         assert sum_result_shape(expr) == expected, f"{expr!r} -> {sum_result_shape(expr)!r}"
         assert sum_is_full_reduction(expr) is (expected == ())

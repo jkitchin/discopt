@@ -54,7 +54,7 @@ impl<'a> Run<'a> {
     pub(crate) fn new(opts: &'a SolveOptions) -> Self {
         Run {
             opts,
-            deadline: opts.time_limit.map(|t| Instant::now() + t),
+            deadline: opts.time_limit.and_then(|t| Instant::now().checked_add(t)),
             nodes: 0,
         }
     }
@@ -80,6 +80,7 @@ impl<'a> Run<'a> {
             abs_gap: FINER * self.opts.abs_gap,
             start: None,
             log: None,
+            first_point: None, // a part's is none of the model
             ..self.opts.clone()
         };
         let s = crate::solve(part, &opts)?;

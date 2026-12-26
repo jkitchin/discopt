@@ -1488,6 +1488,7 @@ def _shape_of(expr) -> Optional[tuple[int, ...]]:
         SumOverExpression,
         UnaryOp,
         _known_shape,
+        sum_axes,
     )
 
     known = _known_shape(expr)
@@ -1520,8 +1521,8 @@ def _shape_of(expr) -> Optional[tuple[int, ...]]:
         so = _shape_of(expr.operand)
         if so is None or not so:
             return None
-        axis = expr.axis % len(so)
-        return tuple(d for i, d in enumerate(so) if i != axis)
+        axes = sum_axes(expr.axis, len(so))
+        return tuple(d for i, d in enumerate(so) if i not in axes)
     if isinstance(expr, IndexExpression):
         sb = _shape_of(expr.base)
         if sb is None:

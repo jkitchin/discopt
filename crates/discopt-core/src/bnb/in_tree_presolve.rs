@@ -24,9 +24,10 @@
 //! every node. `depth_stride = 1` runs at every node;
 //! `depth_stride = 0` disables the pass.
 
+use crate::expand::FuncSet;
 use crate::expr::{
     BinOp, ConstraintRepr, ConstraintSense, ExprArena, ExprId, ExprNode, IndexElem, IndexSpec,
-    ModelRepr, ObjectiveSense, UnOp, VarInfo, VarType,
+    MathFunc, ModelRepr, ObjectiveSense, UnOp, VarInfo, VarType,
 };
 use crate::presolve::fbbt::{
     any_empty_beyond, fbbt_with_cutoff, repair_subtol_crossings, Interval, FEAS_TOL,
@@ -505,17 +506,27 @@ pub fn one_per_scalar(model: &ModelRepr) -> Option<Result<ModelRepr, String>> {
                 | ExprNode::Index { .. }
                 | ExprNode::MatMul { .. }
                 | ExprNode::Sum { .. }
+                // Reductions, of an array of one element too.
+                | ExprNode::FunctionCall {
+                    func: MathFunc::Prod
+                        | MathFunc::Norm1
+                        | MathFunc::Norm2
+                        | MathFunc::NormInf
+                        | MathFunc::NormP(_),
+                    ..
+                }
         )
     };
     let n = model.arena.len();
     if is_scalar_layout(model) && !(0..n).any(|i| array(model.arena.get(ExprId(i)))) {
         return None;
     }
-    let view = expand_rows_for_fbbt(model).and_then(|(view, stats)| match stats.first_refusal {
-        Some(why) => Err(why),
-        None if !view.proxies.is_empty() => Err("an array no row could be read from".into()),
-        None => Ok(view.model),
-    });
+    let view =
+        expand_rows(model, FuncSet::Arena).and_then(|(view, stats)| match stats.first_refusal {
+            Some(why) => Err(why),
+            None if !view.proxies.is_empty() => Err("an array no row could be read from".into()),
+            None => Ok(view.model),
+        });
     Some(view)
 }
 
@@ -667,13 +678,21 @@ pub const ARRAY_ROW_INSTRUCTION_BUDGET: usize = 250_000;
 /// layout is not contiguous, the expansion exceeds
 /// [`ARRAY_ROW_INSTRUCTION_BUDGET`], or the program is internally inconsistent.
 pub fn expand_rows_for_fbbt(model: &ModelRepr) -> Result<(ScalarFbbtView, ArrayRowStats), String> {
+    expand_rows(model, FuncSet::Fbbt)
+}
+
+/// [`expand_rows_for_fbbt`] with the functions of `funcs`.
+fn expand_rows(
+    model: &ModelRepr,
+    funcs: FuncSet,
+) -> Result<(ScalarFbbtView, ArrayRowStats), String> {
     use crate::expand::{
-        expand_rowwise, func_from_code, operands, shapes_of_partial, FuncSet, OP_ABS, OP_ADD,
-        OP_CONST, OP_DIV, OP_FUNC_BASE, OP_MUL, OP_NEG, OP_POW, OP_SUB, OP_SUMOVER, OP_VAR,
+        expand_rowwise, func_from_code, operands, shapes_of_partial, OP_ABS, OP_ADD, OP_CONST,
+        OP_DIV, OP_FUNC_BASE, OP_MUL, OP_NEG, OP_POW, OP_SUB, OP_SUMOVER, OP_VAR,
     };
     check_contiguous_layout(model)?;
     let n_scalar = model.n_vars;
-    let rw = expand_rowwise(model, FuncSet::Fbbt);
+    let rw = expand_rowwise(model, funcs);
     let prog = &rw.program;
     if rw.rows.len() != model.constraints.len() {
         return Err(format!(
@@ -749,6 +768,10 @@ pub fn expand_rows_for_fbbt(model: &ModelRepr) -> Result<(ScalarFbbtView, ArrayR
     };
 
     let mut ids: Vec<ExprId> = Vec::with_capacity(n_inst);
+    let of_several = |i: usize| {
+        let (lo, hi) = (prog.args_ptr[i] as usize, prog.args_ptr[i + 1] as usize);
+        &prog.args_flat[lo..hi]
+    };
     let operand = |ids: &Vec<ExprId>, i: usize, j: i64| -> Result<ExprId, String> {
         if j < 0 || (j as usize) >= i {
             return Err(format!(
@@ -790,20 +813,21 @@ pub fn expand_rows_for_fbbt(model: &ModelRepr) -> Result<(ScalarFbbtView, ArrayR
                 operand: operand(&ids, i, prog.a[i])?,
             },
             OP_SUMOVER => {
-                let (lo, hi) = (prog.args_ptr[i] as usize, prog.args_ptr[i + 1] as usize);
-                let mut terms = Vec::with_capacity(hi - lo);
-                for &j in &prog.args_flat[lo..hi] {
-                    terms.push(operand(&ids, i, j)?);
+                let terms = of_several(i).iter().map(|&j| operand(&ids, i, j));
+                ExprNode::SumOver {
+                    terms: terms.collect::<Result<_, _>>()?,
                 }
-                ExprNode::SumOver { terms }
             }
             c if c >= OP_FUNC_BASE => {
                 let func = func_from_code(c - OP_FUNC_BASE)
                     .ok_or_else(|| format!("instruction {i} has unknown function code {c}"))?;
-                ExprNode::FunctionCall {
-                    func,
-                    args: vec![operand(&ids, i, prog.a[i])?],
-                }
+                let args = match of_several(i) {
+                    [] => vec![operand(&ids, i, prog.a[i])?],
+                    many => {
+                        (many.iter().map(|&j| operand(&ids, i, j))).collect::<Result<_, _>>()?
+                    }
+                };
+                ExprNode::FunctionCall { func, args }
             }
             other => return Err(format!("instruction {i} has unsupported opcode {other}")),
         };
@@ -2607,6 +2631,106 @@ mod tests {
         assert!(view.model().constraints[2].body.0 >= m.arena.len());
         let on = run_in_tree_presolve_scalar(&m, &lb, &ub, 0, None, &opts_rows(true)).unwrap();
         assert!(on.ub[0] <= 1.0 + 1e-9 && on.ub[1] <= 1.0 + 1e-9);
+    }
+
+    /// A model with arrays had a scalar form only if no `max`, `sign` or norm was in it.
+    #[test]
+    fn every_function_of_an_array_has_a_scalar_form() {
+        type Build = fn(&mut ExprArena, ExprId, ExprId) -> ExprId;
+        let call = |a: &mut ExprArena, func, args| a.add(ExprNode::FunctionCall { func, args });
+        // `x` is 3 elements and `t` one; the value for each element, or one value.
+        let cases: [(MathFunc, bool, fn([f64; 3], f64) -> Vec<f64>); 8] = [
+            (MathFunc::Norm1, false, |x, _| {
+                vec![x[0].abs() + x[1].abs() + x[2].abs()]
+            }),
+            (MathFunc::NormInf, false, |x, _| {
+                vec![x[0].abs().max(x[1].abs()).max(x[2].abs())]
+            }),
+            (MathFunc::NormP(3), false, |x, _| {
+                vec![x.iter().map(|v| v.abs().powi(3)).sum::<f64>().cbrt()]
+            }),
+            (MathFunc::Prod, false, |x, _| vec![x[0] * x[1] * x[2]]),
+            (MathFunc::Sign, false, |x, _| x.map(f64::signum).to_vec()),
+            (MathFunc::Max, true, |x, t| x.map(|v| v.max(t)).to_vec()),
+            (MathFunc::Min, true, |x, t| x.map(|v| v.min(t)).to_vec()),
+            (MathFunc::Centropy, true, |x, t| {
+                x.map(|v| if v < 0.0 { f64::NAN } else { v * (v / t).ln() })
+                    .to_vec()
+            }),
+        ];
+        let reversed: Build = |a, x, _| {
+            let back = IndexElem::Slice {
+                start: None,
+                stop: None,
+                step: Some(-1),
+            };
+            a.add(ExprNode::Index {
+                base: x,
+                index: IndexSpec::Multi(vec![back]),
+            })
+        };
+        let points = [[0.5, -1.25, 2.0], [1.5, 0.25, 3.0], [-2.0, 4.0, -0.5]];
+        let check = |a: ExprArena, body: ExprId, want: &dyn Fn([f64; 3], f64) -> Vec<f64>| {
+            let model = ModelRepr {
+                objective: body,
+                objective_sense: ObjectiveSense::Minimize,
+                constraints: vec![row(body, ConstraintSense::Le, 1.0)],
+                variables: vec![
+                    arr_vinfo("x", 0, vec![3], -4.0, 4.0),
+                    arr_vinfo("t", 3, vec![], 0.5, 4.0),
+                ],
+                n_vars: 4,
+                arena: a,
+            };
+            let mut model = model;
+            // Any scalar will do for the objective.
+            model.objective = model.arena.add(ExprNode::Constant(0.0));
+            let scalar = one_per_scalar(&model).unwrap().unwrap();
+            for x in points {
+                let at = [x[0], x[1], x[2], 0.75];
+                let rows = scalar.constraints.iter();
+                let got: Vec<f64> = rows.map(|c| scalar.arena.evaluate(c.body, &at)).collect();
+                let want = want(x, 0.75);
+                assert_eq!(got.len(), want.len());
+                for (g, w) in got.iter().zip(&want) {
+                    let same = (g - w).abs() <= 1e-12 * w.abs().max(1.0);
+                    assert!(same || (g.is_nan() && w.is_nan()), "{got:?} {want:?}");
+                }
+            }
+        };
+        for (func, two, want) in cases {
+            let mut a = ExprArena::new();
+            let x = arr_var(&mut a, "x", 0, vec![3]);
+            let t = arr_var(&mut a, "t", 1, vec![]);
+            let body = call(&mut a, func, if two { vec![x, t] } else { vec![x] });
+            check(a, body, &want);
+        }
+        let mut a = ExprArena::new();
+        let x = arr_var(&mut a, "x", 0, vec![3]);
+        let body = reversed(&mut a, x, x);
+        check(a, body, &|x, _| vec![x[2], x[1], x[0]]);
+    }
+
+    /// `prod(x)` of one element was taken for a model without arrays, and not solved.
+    #[test]
+    fn a_reduction_of_one_element_is_written_out() {
+        let mut a = ExprArena::new();
+        let x = arr_var(&mut a, "x", 0, vec![1]);
+        let body = a.add(ExprNode::FunctionCall {
+            func: MathFunc::Prod,
+            args: vec![x],
+        });
+        let model = ModelRepr {
+            arena: a,
+            objective: body,
+            objective_sense: ObjectiveSense::Minimize,
+            constraints: vec![],
+            variables: vec![arr_vinfo("x", 0, vec![1], -1.0, 2.0)],
+            n_vars: 1,
+        };
+        let scalar = one_per_scalar(&model).unwrap().unwrap();
+        let at = scalar.arena.get(scalar.objective);
+        assert!(matches!(at, ExprNode::Variable { index: 0, .. }), "{at:?}");
     }
 
     /// With the expansion OFF the per-scalar kernel is the pre-#1568 proxy

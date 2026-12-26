@@ -398,7 +398,7 @@ fn without_factors(
     time: Option<Duration>,
     known: Option<&Suggestion>,
 ) -> Option<Suggestion> {
-    let deadline = time.map(|t| Instant::now() + t);
+    let deadline = time.and_then(|t| Instant::now().checked_add(t));
     let mut columns = Columns::default();
     let mut written = |body: &Poly| -> (Vec<(usize, f64)>, f64) {
         let (terms, constant) = listed(body);

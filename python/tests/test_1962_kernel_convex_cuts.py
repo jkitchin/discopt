@@ -110,14 +110,19 @@ def test_flags_reach_the_kernel_and_opt_out(monkeypatch):
 @pytest.mark.slow
 @pytest.mark.correctness
 @pytest.mark.parametrize("name,opt", [("nvs23", -1125.2), ("nvs24", -1033.2)])
-def test_nvs_certifies_with_cuts_and_probe(monkeypatch, name, opt):
-    """The issue's targets, on defaults: before #1962 nvs23 ended at the node limit
+@pytest.mark.parametrize("route", ["default", "kernel"])
+def test_nvs_certifies_with_cuts_and_probe(request, monkeypatch, route, name, opt):
+    """The issue's targets: before #1962 nvs23 ended at the node limit
     (bound -1254.8) and nvs24 at the time limit (-1614.6). With the separator and
-    the probe each certifies in a few hundred nodes."""
+    the probe each certifies in a few hundred nodes. The default route is the Rust
+    crate since #2610; the kernel is asked for by name."""
+    if route == "kernel":
+        request.getfixturevalue("other_routes")
     monkeypatch.delenv("DISCOPT_KERNEL_CONVEX_CUTS", raising=False)
     monkeypatch.delenv("DISCOPT_KERNEL_INT_PROBE", raising=False)
     r = dm.from_nl(str(DATA / f"{name}.nl")).solve(time_limit=120)
     assert r.status == "optimal", (r.status, r.objective, r.bound, r.node_count)
     assert r.objective == pytest.approx(opt, abs=1e-4)
     assert r.bound <= opt + 1e-6
-    assert (r.solver_stats or {}).get("tree/cut_rounds", 0.0) > 0.0
+    if route == "kernel":
+        assert (r.solver_stats or {}).get("tree/cut_rounds", 0.0) > 0.0

@@ -295,3 +295,50 @@ def test_operand_unbounded_by_a_no_rule_atom_is_not_a_domain_failure():
     m.minimize(dm.log(dm.custom(lambda v: v * v, name="sq")(x)))
     err, reason = _objective_evaluation_error(m, {"x": np.array(2.0)})
     assert err is None and "no rule" in reason
+
+
+def test_an_argument_on_the_edge_keeps_the_error_of_its_rounding():
+    """An argument is held to the domain only where its exact value lies in it, and the
+    rounding inside the domain still counts."""
+    m = dm.Model("edge")
+    x = m.continuous("x", lb=0.0, ub=4.0)
+    big = m.continuous("big", lb=0.0, ub=1e17)
+
+    def error(objective, **at):
+        m.minimize(objective)
+        point = {"x": np.array(at.get("x", 0.0)), "big": np.array(at.get("big", 0.0))}
+        return _objective_evaluation_error(m, point)
+
+    err, reason = error(dm.sqrt((x - 1) + 1))
+    assert reason == "" and 0.0 < err < 1e-7
+    # The argument is exactly 0, and its float value can be off by 8.
+    err, _ = error(dm.sqrt((A + x) - A), x=0.0)
+    assert 1.0 < err < math.inf
+    # Exactly -2**-55: past the edge by less than the rounding of the argument.
+    err, reason = error(dm.sqrt((x + 0.1) - (0.1 + 2.0**-55 + big)), x=0.0, big=2.0**-55)
+    assert err == math.inf and "unbounded" in reason
+    # On an edge without a value there is nothing to hold.
+    err, _ = error(dm.log((x - 1) + 1))
+    assert err == math.inf
+
+
+@pytest.mark.parametrize("p", [1.1, 1.5, 3, 7])
+def test_a_p_norm_at_a_point_is_enclosed_by_its_rounding(p):
+    """It was enclosed by ``[||x||_inf, ||x||_1]``, an error of 2 at ``(-2, -1, -1)``, and
+    a certified maximum of ``norm(x, 3)`` was withdrawn."""
+    from fractions import Fraction
+
+    m = dm.Model("norm")
+    x = m.continuous("x", shape=(3,), lb=-4.0, ub=4.0)
+    m.maximize(dm.norm(x, p))
+    err, reason = _objective_evaluation_error(m, {"x": np.array([-2.0, -1.0, 0.0])})
+    assert reason == "" and err < 1e-13
+    if p == 3:
+        from discopt._relax.convexity.interval import Interval
+        from discopt._relax.convexity.interval_eval import evaluate_interval
+
+        lo, hi = np.array([-2.0, 0.5, -1.0]), np.array([1.0, 1.0, 3.0])
+        enc = evaluate_interval(dm.norm(x, 3), m, {x: Interval(lo, hi)})
+        # The ends of |x| are (0, 0.5, 0) and (2, 1, 3).
+        assert Fraction(float(enc.lo)) ** 3 <= Fraction(1, 8)
+        assert 36 <= Fraction(float(enc.hi)) ** 3 < Fraction(36) + Fraction(1, 10**12)

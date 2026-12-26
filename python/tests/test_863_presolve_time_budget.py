@@ -222,6 +222,7 @@ def test_root_bound_tightening_passes_its_budget_through(monkeypatch):
     assert seen == [1234], f"budget was not forwarded to the binding: {seen}"
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_an_infinite_time_limit_reaches_the_fbbt_call_as_unlimited(monkeypatch):
     """A non-finite ``time_limit`` means "no wall-clock cap" and must arrive at the
     FBBT binding as ``time_limit_ms=None``.
@@ -233,6 +234,8 @@ def test_an_infinite_time_limit_reaches_the_fbbt_call_as_unlimited(monkeypatch):
     """
     import discopt.solvers._root_presolve as rp
 
+    # The spatial crate (#2610) has a presolve of its own and never makes this call.
+    monkeypatch.setenv("DISCOPT_SPATIAL_CRATE", "0")
     seen: list[object] = []
     real = rp.tighten_root_bounds_with_fbbt
 

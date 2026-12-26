@@ -17,7 +17,8 @@ The fix
 Every scalar row body and objective is collected **exactly** (``fractions.Fraction``)
 into a polynomial and is replaced by its canonical form
 ``sum(round(c_m) * m) + round(c_0)`` -- one term per monomial, so no consumer has
-like terms left to add -- **only** when some monomial's contributions cancel
+like terms left to add, but for what rounding drops of a ``c`` when that is over 1e-9
+(:func:`_dropped`) -- **only** when some monomial's contributions cancel
 catastrophically: when, under *some* order of floating-point summation, the
 coefficient could lose more than half its significant digits
 (:func:`_sum_is_benign`). Bodies that pass are returned unchanged (the same object),
@@ -145,6 +146,7 @@ from discopt.modeling.core import (
     _known_shape,
     _wrap,
     affine_array_sum,
+    sum_axes,
 )
 
 #: Expansion budget. A body whose exact expansion needs more contributions than this
@@ -755,12 +757,13 @@ class _Collector:
                 return _scalar_array(self._term(node))
             a = self._array(node.operand)
             try:
-                moved = np.moveaxis(a, node.axis, 0)
-            except (np.exceptions.AxisError, TypeError, ValueError):
+                axes = sum_axes(node.axis, a.ndim)
+            except (TypeError, ValueError):
                 raise _Decline("reduction axis numpy cannot resolve") from None
-            out = np.empty(moved.shape[1:], dtype=object)
+            moved = np.moveaxis(a, axes, range(len(axes)))
+            out = np.empty(moved.shape[len(axes) :], dtype=object)
             flat_out = out.reshape(-1)
-            cols = moved.reshape(moved.shape[0], flat_out.size)
+            cols = moved.reshape(math.prod(moved.shape[: len(axes)]), flat_out.size)
             for j in range(flat_out.size):
                 flat_out[j] = self._add_all(cols[:, j].tolist())
             return out
@@ -1757,9 +1760,25 @@ def _resolve(factor_nodes: dict, fkey) -> Expression:
     return out
 
 
+#: What the rounding of a constant or a coefficient may drop: far below any tolerance.
+_REST_LIMIT = Fraction(1, 10**9)
+
+
+def _dropped(exact: Fraction, c: float) -> float:
+    """What ``c = float(exact)`` drops, or 0 when that is negligible.
+
+    ``-(2**60 + 1)`` is no binary64, and a row ``x + 2**58*z - 2**60 - 1 <= 0`` with
+    ``z`` fixed at 4 is ``x <= 1`` only as long as the 1 is there: the canonical form had
+    ``-2**60`` alone, and every route certified the optimum of ``x <= 0``. The rest is a
+    term of its own; a consumer that adds the two in floats reads the row as before.
+    """
+    rest = exact - Fraction(c)
+    return float(rest) if abs(rest) > _REST_LIMIT else 0.0
+
+
 def _rebuild(poly: _Poly, factor_nodes: dict) -> Expression:
     terms: list = []
-    const_term = None
+    const_terms: list = []
     for key, contribs in poly.items():
         exact = sum(contribs, Fraction(0))
         try:
@@ -1769,7 +1788,7 @@ def _rebuild(poly: _Poly, factor_nodes: dict) -> Expression:
         if c == 0.0:
             continue
         if key == ():
-            const_term = _wrap(c)
+            const_terms = [_wrap(v) for v in (c, _dropped(exact, c)) if v != 0.0]
             continue
         mono: Optional[Expression] = None
         i = 0
@@ -1783,8 +1802,10 @@ def _rebuild(poly: _Poly, factor_nodes: dict) -> Expression:
             i = j
         assert mono is not None
         terms.append(mono if c == 1.0 else BinaryOp("*", _wrap(c), mono))
-    if const_term is not None:
-        terms.append(const_term)
+        rest = _dropped(exact, c)
+        if rest != 0.0:
+            terms.append(BinaryOp("*", _wrap(rest), mono))
+    terms.extend(const_terms)
     if not terms:
         return _wrap(0.0)
     if len(terms) == 1:
@@ -1879,7 +1900,7 @@ def _rebuild_array(arr: np.ndarray, factor_nodes: dict) -> Expression:
     :class:`ArrayRowCancellationError`) plus one constant array."""
     shape = arr.shape
     n = int(arr.size)
-    const = np.zeros(n)
+    const, const_rest = np.zeros(n), np.zeros(n)
     elems: list = []
     for j, poly in enumerate(arr.reshape(-1).tolist()):
         items = []
@@ -1891,9 +1912,10 @@ def _rebuild_array(arr: np.ndarray, factor_nodes: dict) -> Expression:
                 raise _Overflow("coefficient outside the binary64 range") from None
             if key == ():
                 const[j] = c
+                const_rest[j] = _dropped(exact, c)
                 continue
             sig = tuple(f[:2] for f in key)
-            items.append((sig, key, c))
+            items.append((sig, key, c, _dropped(exact, c)))
         items.sort(key=lambda it: (it[0], it[1]))
         elems.append(items)
     sigs = [tuple(it[0] for it in e) for e in elems]
@@ -1933,8 +1955,12 @@ def _rebuild_array(arr: np.ndarray, factor_nodes: dict) -> Expression:
             terms.append(mono if c0 == 1.0 else BinaryOp("*", _wrap(c0), mono))
         else:
             terms.append(BinaryOp("*", Constant(coefs.reshape(shape)), mono))
-    if np.any(const):
-        terms.append(Constant(const.reshape(shape)))
+        rests = np.array([elems[j][slot][3] for j in range(n)], dtype=np.float64)
+        if np.any(rests):
+            terms.append(BinaryOp("*", Constant(rests.reshape(shape)), mono))
+    for part in (const, const_rest):
+        if np.any(part):
+            terms.append(Constant(part.reshape(shape)))
     body: Optional[Expression] = None
     for term in terms:
         body = term if body is None else BinaryOp("+", body, term)

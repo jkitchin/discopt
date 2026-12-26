@@ -2,7 +2,8 @@
 //!
 //! A linear model stays one tree. [`Hooks`] hands the engine's points to the caller's
 //! [`Separator`] and the rows back, and the engine takes no point the separator breaks.
-//! What the engine cannot do that way (a nonlinear model or row) is done in rounds, as
+//! What the engine cannot do that way (a nonlinear model or row, or one with a coefficient
+//! that has to be rounded, as `1e16 x + x`) is done in rounds, as
 //! [`Model::solve_with`] does. Either way the last point is asked about once more, as
 //! the caller sees it.
 
@@ -64,16 +65,17 @@ impl<'a> Point<'a> {
             .ok_or(ModelError::DeletedHandle)
     }
 
-    /// The value of `e`.
+    /// The value of `e`, NaN if a function or a quotient in it has none here. A row with such
+    /// a body is broken, which `v > upper` does not say of NaN.
     pub fn evaluate(&self, e: &Expr) -> Result<f64, ModelError> {
         evaluate(e, |v| self.value(v))
     }
 }
 
-/// Whether `lower <= v <= upper` misses by more than [`CUT_TOL`].
+/// Whether `lower <= v <= upper` misses by more than [`CUT_TOL`], or `v` is no finite number.
 pub(crate) fn breaks(lower: f64, v: f64, upper: f64) -> bool {
     let off = |by: f64, side: f64| by > CUT_TOL * side.abs().max(1.0);
-    v.is_nan() || off(lower - v, lower) || off(v - upper, upper)
+    !v.is_finite() || off(lower - v, lower) || off(v - upper, upper)
 }
 
 /// The caller's [`Separator`] as the engine asks it.
@@ -119,7 +121,7 @@ impl Hooks<'_> {
                 Ok(read) => read,
                 Err(why) => return stop(Some(why)),
             };
-            if body.nonlinear.is_some() {
+            if self.model.no_row(&body).is_some() {
                 return stop(None);
             }
             any |= breaks(*lower, v, *upper);
@@ -176,7 +178,7 @@ impl Model {
     /// limit is reached is not reported.
     pub fn solve_separated(&mut self, separator: &dyn Separator) -> Result<Outcome, ModelError> {
         let begun = Instant::now();
-        let mut said = Said::default();
+        let (mut said, mut linear) = (Said::default(), true);
         let tree = self.solve_placed(|model, opts, places| {
             let kinds = model.variables.iter().map(|v| v.var_type);
             let integer = (kinds.enumerate()).filter(|k| k.1 != VarType::Continuous);
@@ -190,6 +192,7 @@ impl Model {
             let found = linear::solve_separated(model, opts, &hooks);
             let inner = hooks.said.into_inner();
             said = inner.unwrap_or_else(PoisonError::into_inner);
+            linear = found.is_some();
             Ok(found.transpose()?.unwrap_or_else(|| unstarted(model, opts)))
         })?;
         if let Some(Some(why)) = said.stopped {
@@ -198,10 +201,14 @@ impl Model {
         for (lower, body, upper) in said.rows {
             self.add_constraint(lower, body, upper)?;
         }
-        let ended = !matches!(
-            tree.status,
-            SolveStatus::Unresolved | SolveStatus::Unbounded | SolveStatus::InfeasibleOrUnbounded
-        );
+        // The answer of a tree, which only a linear model has.
+        let ended = linear
+            && !matches!(
+                tree.status,
+                SolveStatus::Unresolved
+                    | SolveStatus::Unbounded
+                    | SolveStatus::InfeasibleOrUnbounded
+            );
         if ended && !(tree.values.is_some() && self.adds(ask(separator, &tree), &tree)?) {
             let edits = self.edits;
             return Ok(Outcome { edits, ..tree });

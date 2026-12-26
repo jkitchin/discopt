@@ -28,6 +28,9 @@ import numpy as np
 import pytest
 from discopt._relax.soc_rewrite import rewrite_squared_soc_rows
 
+# These look inside the convex route that the Rust crate stands in for (#2914).
+pytestmark = pytest.mark.usefixtures("other_routes")
+
 pounce = pytest.importorskip("pounce")
 
 

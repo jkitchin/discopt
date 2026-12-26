@@ -175,6 +175,7 @@ def test_phase_skips_a_proven_convex_model(monkeypatch, flag):
         assert skipped == 0 and S.HEUR_FIRST_WALLS, dict(S.HEUR_FIRST_STATS)
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_skip_keeps_the_certified_optimum(monkeypatch):
     """Primal only: the convex solve certifies the same optimum with the phase skipped."""
     import discopt.solver as S

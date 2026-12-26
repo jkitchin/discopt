@@ -229,6 +229,7 @@ def try_solve(
     reduced repr does not, nothing was substituted, or the reduced solve reported
     ``infeasible`` (left to the original solve to prove, with the time that is left).
     """
+    from discopt._repr_cache import rounds_a_factor
     from discopt.modeling.core import SolveResult, _withhold_false_primal, model_from_repr
     from discopt.validation.feasibility import verify_point
 
@@ -285,6 +286,10 @@ def try_solve(
             n_cols,
             100 * _MIN_REDUCTION,
         )
+        return None
+    if rounds_a_factor(model, pristine):
+        # The substitutions add up like terms in floating point; the Rust solver does not.
+        logger.info("%s: not reducing %r (a factor would be rounded)", FLAG, model.name)
         return None
     n_orig = int(sum(int(v.size) for v in model._variables))
     if reduced_repr.n_vars == 0:

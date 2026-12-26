@@ -99,12 +99,14 @@ def shift_spy(monkeypatch):
 
 
 @pytest.mark.parametrize("c", [1e4, 1e5, 1e6, -1e6, 1e9])
+@pytest.mark.usefixtures("other_routes")
 def test_issue_repro_certifies_minus_six(c, shift_spy):
     _certified_at(_sq(c).solve(time_limit=30), -6.0)
     assert shift_spy["applied"] == 1
 
 
 @pytest.mark.parametrize("c", [1e5, -1e6])
+@pytest.mark.usefixtures("other_routes")
 def test_maximize_sense(c, shift_spy):
     r = _sq(c, maximize=True).solve(time_limit=30)
     assert r.status == "optimal" and r.gap_certified
@@ -128,12 +130,14 @@ def test_fractional_offset_bound_is_valid():
 
 
 @pytest.mark.parametrize("c", [1e5, 1e6, -1e6])
+@pytest.mark.usefixtures("other_routes")
 def test_st_miqp3_shifted(c, shift_spy):
     _certified_at(_st_miqp3(c).solve(time_limit=60), -6.0)
     assert shift_spy["applied"] == 1
 
 
 @pytest.mark.parametrize("c", [1e5, 1e6])
+@pytest.mark.usefixtures("other_routes")
 def test_st_miqp4_shifted(c, shift_spy):
     _certified_at(_st_miqp4(c).solve(time_limit=60), -4574.0)
     assert shift_spy["applied"] == 1

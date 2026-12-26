@@ -1581,7 +1581,10 @@ impl Lift<'_, '_> {
             }
         }
         if !quotient {
-            self.log_space(w, node)?;
+            if scale == 1.0 {
+                // It writes the whole of `node`, and `w` would be less by the scale.
+                self.log_space(w, node)?;
+            }
             if vars.len() + general.len() > 2 && long_products_share() {
                 vars.sort_by_key(|&(j, _)| (self.kind[j], j));
             }
@@ -2329,7 +2332,7 @@ fn rlt_lineq_forms_enabled() -> bool {
 /// integers ([`Lift::kind`]), and two that begin with the same pair have one column for it.
 /// Default ON, `0` leaves the factors as they are written, each product with its own
 /// columns. The same switch as in Python, whose pass has the same order (#1990);
-/// performance-plan section 267 has the measurement of this one.
+/// performance-plan section 269 has the measurement of this one.
 fn long_products_share() -> bool {
     static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *F.get_or_init(|| match std::env::var("DISCOPT_KERNEL_MULTILINEAR_SPLIT") {

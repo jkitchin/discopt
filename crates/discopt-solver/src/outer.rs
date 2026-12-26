@@ -40,7 +40,8 @@ pub struct OaAnswer {
     pub points: Vec<Vec<(Var, f64)>>,
     /// Linear constraints that every point of the model keeps.
     pub rows: Rows,
-    /// A bound of the model.
+    /// No point of the model is better than this, in the sense of its objective. It has to be
+    /// proved: the value of a point or of a MILP that was not solved to its end is not one.
     pub bound: Option<f64>,
 }
 
@@ -62,10 +63,10 @@ impl OaAnswer {
         }
         for (lower, body, upper) in self.rows {
             let body = model.checked_body(lower, &body, upper)?;
-            if body.nonlinear.is_some() {
+            if let Some(what) = model.no_row(&body) {
                 return Err(ModelError::BadOption {
                     name: "rows".into(),
-                    value: "a nonlinear body".into(),
+                    value: what.into(),
                     why: "a round takes linear constraints".into(),
                 });
             }
@@ -188,7 +189,7 @@ fn solve(
     how: &OaOptions,
     hook: Option<&mut OaHook>,
 ) -> Result<Solution, BuildRefusal> {
-    let deadline = opts.time_limit.map(|t| Instant::now() + t);
+    let deadline = opts.time_limit.and_then(|t| Instant::now().checked_add(t));
     if linear::is_linear(model) {
         return crate::solve(model, opts);
     }

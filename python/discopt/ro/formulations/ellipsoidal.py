@@ -487,6 +487,7 @@ def _push(expr, w: _Cot, names: set[str], acc: dict) -> None:
         SumExpression,
         SumOverExpression,
         UnaryOp,
+        sum_axes,
     )
 
     if not _contains_uncertain_param(expr, names):
@@ -539,12 +540,12 @@ def _push(expr, w: _Cot, names: set[str], acc: dict) -> None:
         if axis is None or len(so) <= 1:
             _push(expr.operand, _fit(w, so), names, acc)
             return
-        axis = axis % len(so)
+        axes = sum_axes(axis, len(so))
         if w.const is not None:
-            v = np.broadcast_to(np.expand_dims(w.const, axis), so).copy()
+            v = np.broadcast_to(np.expand_dims(w.const, axes), so).copy()
             _push(expr.operand, _Cot(const=v), names, acc)
             return
-        if axis == 0:
+        if axes == tuple(range(len(axes))):  # the leading ones, which broadcasting adds
             _push(expr.operand, _fit(w, so), names, acc)
             return
         raise _NotAffine(

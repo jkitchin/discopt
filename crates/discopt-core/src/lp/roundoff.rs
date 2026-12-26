@@ -69,6 +69,32 @@ pub(crate) fn finite_reach(l: f64, u: f64) -> Option<f64> {
     (r < 1e20).then_some(r)
 }
 
+/// How far an integer column's bound may lie from the integer it stands for.
+const WHOLE_TOL: f64 = 1e-6;
+
+/// The box `[l, u]` with each integer column's bound within [`WHOLE_TOL`] of an integer
+/// moved to that integer, for a separator that rounds. No integer point is lost: the
+/// integers up to `6 - 5e-7` and those up to `6 + 5e-7` are all up to 6.
+///
+/// Rounding a shift from the bound as it stands is a different thing and not valid:
+/// `6 - 5e-7 - x` is no integer at `x = 5`, and a c-MIR cut that took it for one removed
+/// that point (a tightened bound of 5.9999990647 made the spatial search certify -0.013
+/// where -0.99996 is attained).
+pub(crate) fn whole_bounds(l: &[f64], u: &[f64], is_int: &[bool]) -> (Vec<f64>, Vec<f64>) {
+    let moved = |v: &[f64]| -> Vec<f64> {
+        let one = |(j, &b): (usize, &f64)| {
+            let whole = is_int.get(j).copied().unwrap_or(false);
+            if whole && (b - b.round()).abs() <= WHOLE_TOL {
+                b.round()
+            } else {
+                b
+            }
+        };
+        v.iter().enumerate().map(one).collect()
+    };
+    (moved(l), moved(u))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

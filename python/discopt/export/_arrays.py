@@ -47,6 +47,7 @@ from discopt.modeling.core import (
     SumOverExpression,
     UnaryOp,
     Variable,
+    sum_axes,
 )
 
 
@@ -111,15 +112,16 @@ def matmul_scalar(left: np.ndarray, right: np.ndarray) -> np.ndarray:
     raise ValueError(f"Unsupported matmul of shapes {left.shape} @ {right.shape}")
 
 
-def sum_axis(arr: np.ndarray, axis: int | None) -> np.ndarray:
+def sum_axis(arr: np.ndarray, axis: int | tuple[int, ...] | None) -> np.ndarray:
     """Symbolic reduction (``+``) of an object array along ``axis``."""
     if axis is None:
         return obj0(sum_terms([elem(arr, idx) for idx in np.ndindex(arr.shape)]))
-    moved = np.moveaxis(arr, axis, 0)
-    out_shape = moved.shape[1:]
+    axes = sum_axes(axis, arr.ndim)
+    moved = np.moveaxis(arr, axes, range(len(axes)))
+    out_shape = moved.shape[len(axes) :]
     out = np.empty(out_shape, dtype=object)
     for idx in np.ndindex(out_shape):
-        out[idx] = sum_terms([moved[(p, *idx)] for p in range(moved.shape[0])])
+        out[idx] = sum_terms([moved[(*p, *idx)] for p in np.ndindex(moved.shape[: len(axes)])])
     if out.ndim == 0:
         return obj0(out[()])
     return out

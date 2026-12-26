@@ -33,6 +33,9 @@ import warnings
 import discopt.modeling as dm
 import pytest
 
+# These look inside the convex route that the Rust crate stands in for (#2914).
+pytestmark = pytest.mark.usefixtures("other_routes")
+
 WARN_MATCH = "very large or infinite declared bounds"
 
 

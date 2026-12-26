@@ -22,7 +22,7 @@ If there's no data to analyze yet, you can generate it:
 python discopt_benchmarks/run_benchmarks.py --suite smoke       # quick sanity
 python discopt_benchmarks/run_benchmarks.py --suite phase1      # phase-1 validation
 python discopt_benchmarks/run_benchmarks.py --gate phase1       # phase-gate check
-python discopt_benchmarks/run_benchmarks.py --suite comparison --solvers discopt,baron
+python discopt_benchmarks/run_benchmarks.py --suite comparison --solvers discopt-solver,scip
 ```
 
 For a single instance, `discopt solve model.nl --json` writes a

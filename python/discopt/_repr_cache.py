@@ -44,6 +44,8 @@ The memo lives on the model as ``_readonly_repr_cache``, which ``copy`` and
 
 from __future__ import annotations
 
+import importlib
+import warnings
 from typing import Any
 
 import numpy as np
@@ -176,6 +178,29 @@ def box_query_model_repr(model: Model) -> Any:
     repr_ = model_to_repr(model, getattr(model, "_builder", None))
     setattr(model, _BOX_ATTR, (key, pins, repr_))
     return repr_
+
+
+def rounds_a_factor(model: Model, repr_: Any) -> bool:
+    """Whether adding up the like terms of ``model`` in floating point makes another model
+    of it: ``1e16*x + x`` over an integer ``x``. ``repr_`` is its repr. ``False`` too, with
+    a warning, for an extension without the Rust solver, which is what knows
+    (``exact_sums.rs``)."""
+    from discopt.modeling.core import VarType
+
+    # The module that ``model_to_repr`` is taken from, so that it knows its reprs.
+    rust = importlib.import_module("discopt._rust")
+    if all(v.var_type == VarType.CONTINUOUS for v in model._variables):
+        return False  # a column with room makes up for the rounding of its factor
+    if not hasattr(rust, "is_rounded_py"):
+        warnings.warn(
+            "The discopt extension is built without the Rust solver, or is older than this "
+            "package: a certificate is not checked for factors that were rounded. Rebuild it "
+            "with `maturin develop --release`.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return False
+    return bool(rust.is_rounded_py(repr_))
 
 
 def repr_in_model_space(model: Model, repr_: Any) -> bool:

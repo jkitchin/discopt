@@ -453,6 +453,28 @@ fn the_error_function() {
     optimal(&m, f(at).min(f(inner)));
 }
 
+/// No multiple of a floating-point ray keeps a row of decimal data exactly. Each of these ran
+/// to its time limit.
+#[test]
+fn unbounded_over_decimal_data() {
+    for c in [0.04, 0.37, 1.0 / 3.0, 1234.567] {
+        let mut m = Model::new();
+        let x = m.add_var(Continuous, 0.0, INF).unwrap();
+        let y = m.add_var(Continuous, 0.0, INF).unwrap();
+        let z = m.add_var(Integer, 0.0, INF).unwrap();
+        m.add_constraint(0.0, 9.0 * z - c * x, 0.0).unwrap();
+        m.add_constraint(-1.3, 0.7 * x - 1.9 * y, INF).unwrap();
+        m.set_objective(Maximize, x - 0.1 * y).unwrap();
+        m.set_option("time_limit", 20).unwrap();
+        let s = m.solve().unwrap();
+        assert_eq!(s.status, SolveStatus::Unbounded, "{c}: {s:?}");
+        assert!(s.bound.is_none() && s.value(x).is_ok());
+        // With an end, it has an optimum.
+        m.add_constraint(-INF, z, 12.0).unwrap();
+        assert_eq!(m.solve().unwrap().status, SolveStatus::Optimal, "{c}");
+    }
+}
+
 #[test]
 fn infeasible_and_unbounded() {
     let mut m = Model::new();
@@ -1014,4 +1036,50 @@ fn an_optimum_where_a_term_is_past_the_lps_infinity_is_found() {
         .unwrap();
     m.set_option("max_nodes", 200.0).unwrap();
     optimal(&m, -10.0);
+}
+
+/// A function without a value anywhere in the box leaves no point, whatever is round it.
+/// Refused before, or not decided.
+#[test]
+fn a_function_without_any_value_is_infeasible() {
+    let mut m = Model::new();
+    let x = m.add_var(Integer, 1.0, 3.0).unwrap();
+    m.add_constraint(-1.0, (x - 4.0).log().atan(), INF).unwrap();
+    m.set_objective(Minimize, x * x).unwrap();
+    let s = m.solve().unwrap();
+    assert_eq!((s.status, s.objective), (SolveStatus::Infeasible, None));
+}
+
+/// `max(-1 / x, -5)` is a number in floating point at `x = 0`, and another one at `-0`.
+#[test]
+fn a_pole_is_no_point() {
+    let mut m = Model::new();
+    let x = m.add_var(Integer, 0.0, 3.0).unwrap();
+    m.add_constraint(-INF, (-1.0 / x).max(-5.0), 1.0).unwrap();
+    m.set_objective(Minimize, x).unwrap();
+    near(&optimal(&m, 1.0), x, 1.0);
+}
+
+/// `1e6 / 3` as rounded is short of `3 x >= 1e6` by 5.8e-11, so the model has no point. The value
+/// of `x` counted as a decimal that is off by a rounding, and the solve ended `Optimal`.
+#[test]
+fn a_bound_that_a_row_just_misses_is_not_optimal() {
+    for convex in [false, true] {
+        let mut m = Model::new();
+        let x = m.add_var(Continuous, 0.0, 1e6 / 3.0).unwrap();
+        let y = m.add_var(Continuous, 0.0, 0.0).unwrap();
+        let (mut row, mut cost) = (3.0 * x, 1.0 * x);
+        if convex {
+            row = row + y.pow(2.0);
+            cost = cost + y.pow(2.0).exp();
+        }
+        m.add_constraint(1e6, row, INF).unwrap();
+        m.set_objective(Minimize, cost).unwrap();
+        m.set_option("max_nodes", 100.0).unwrap();
+        let s = m.solve().unwrap();
+        assert!(
+            s.status != SolveStatus::Optimal && s.objective.is_none(),
+            "{s:?}"
+        );
+    }
 }

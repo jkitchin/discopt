@@ -14,6 +14,9 @@ import numpy as np
 import pytest
 from discopt._relax import shared_service as SS
 
+# These look inside the convex route that the Rust crate stands in for (#2914).
+pytestmark = pytest.mark.usefixtures("other_routes")
+
 pytest.importorskip("discopt._rust")
 
 

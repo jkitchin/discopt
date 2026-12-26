@@ -50,6 +50,7 @@ def test_explicit_ipopt_without_cyipopt_is_refused(no_cyipopt, backend):
 
 
 @pytest.mark.smoke
+@pytest.mark.usefixtures("other_routes")
 def test_default_backend_is_unaffected_without_cyipopt(no_cyipopt):
     """The default (POUNCE) never needs cyipopt: the same model certifies on the
     convex MINLP route in one node."""

@@ -85,6 +85,7 @@ def _solve(m):
 
 @pytest.mark.parametrize("norm", [2, "inf"])
 @pytest.mark.parametrize("build, obj, truth", CASES)
+@pytest.mark.usefixtures("other_routes")
 def test_cuts_keep_the_optimum_and_never_loosen_the_relaxation(build, obj, truth, norm):
     m = build(obj)
     out, rep = cuttingplane(m, norm=norm, max_cuts=10)
