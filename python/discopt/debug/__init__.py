@@ -182,6 +182,28 @@ def silenced() -> Iterator[None]:
         _TLS.depth = depth
 
 
+@contextlib.contextmanager
+def kept_attached() -> Iterator[None]:
+    """Run a block, and attach again what was attached before it."""
+    before = _active()
+    try:
+        yield
+    finally:
+        _TLS.session = before
+
+
+def stand_back(session: DebugSession, ended: str) -> None:
+    """Let the rest of this solve go on as one without a debugger, after ``session`` saw a
+    search that came to the end ``ended`` and left the model to another route.
+
+    Some of the other routes give way to a debugger that is attached. The solve would then not
+    be the one without it (#2933). The caller has to bring the session back:
+    :func:`kept_attached`.
+    """
+    session.stood_back = ended
+    detach()
+
+
 def instruments_this_solve() -> bool:
     """True when a debugger is attached AND this is the outermost solve, i.e. when
     checkpoints fired from here would reach the session.

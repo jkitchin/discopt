@@ -24,6 +24,7 @@ pub(crate) mod editor;
 pub(crate) mod event;
 pub(crate) mod front;
 pub(crate) mod hear;
+pub(crate) mod help;
 pub mod paint;
 pub(crate) mod record;
 pub(crate) mod run;

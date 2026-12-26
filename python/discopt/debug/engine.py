@@ -219,7 +219,7 @@ _MORE = (
 def _cmd_help(engine, args, ctx, session):
     return CommandResult(
         [
-            "flow:   step(s/n) stepi(si) continue(c) run N stop-at <cp> detach quit(q)",
+            "flow:   step(s/n) stepi(si) continue(c) run N|+N stop-at <cp> detach quit(q)",
             "breaks: break N | tbreak N | break if <m op v [&& ...]> | break on <event>",
             "        break (list) | break del N | break clear [cond|events]",
             "watch:  watch <target> | watch | watch clear",
@@ -257,11 +257,15 @@ def _cmd_detach(engine, args, ctx, session):
 
 def _cmd_run(engine, args, ctx, session):
     if not args:
-        return CommandResult(["usage: run N"], ok=False)
+        return CommandResult(["usage: run N | +N"], ok=False)
+    n = int(args[0]) + (ctx.iteration if args[0].startswith("+") else 0)
+    if 0 < ctx.iteration >= n and ctx.checkpoint is not Checkpoint.TERMINATED:
+        said = f"iteration {ctx.iteration} is reached already; 'run +100' does 100 more"
+        return CommandResult([said], ok=False)
     # One-shot (temp) break: `run N` means "pause once at iteration N", not
     # "leave a breakpoint at N behind".
-    engine.temp_breaks.add(int(args[0]))
-    return CommandResult([f"running to iteration {int(args[0])}"], control=Control.CONTINUE)
+    engine.temp_breaks.add(n)
+    return CommandResult([f"running to iteration {n}"], control=Control.CONTINUE)
 
 
 def _cmd_stop_at(engine, args, ctx, session):

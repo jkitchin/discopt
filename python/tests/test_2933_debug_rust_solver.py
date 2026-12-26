@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import subprocess
 import sys
 import threading
@@ -26,6 +27,7 @@ from discopt.debug import _crate
 from discopt.debug.engine import Control
 from discopt.debug.jsonproto import JsonFrontend
 from discopt.debug.repl import ReplFrontend
+from discopt.debug.trace import FIGURES
 from discopt.modeling.core import from_nl
 
 pytestmark = pytest.mark.requires_rust_solver
@@ -142,6 +144,32 @@ def test_an_attached_session_ends_with_its_block():
         _ncnlp().solve()
     assert debug.current() is None
     assert inner.checkpoints_seen == n > 0 and outer.checkpoints_seen > 0
+
+
+def test_a_route_that_goes_on_is_the_one_without_a_debugger(tmp_path):
+    """The Rust solver gives up on ex8_5_3 at a node limit, with no bound, and the native
+    kernel goes on. That one gives way to a debugger that is attached: the solve then ended
+    on the Python tree, with another answer than without the debugger."""
+
+    def solved(**kw):
+        with warnings.catch_warnings(record=True) as told:
+            warnings.simplefilter("always")
+            result = _load("ex8_5_3").solve(max_nodes=40, **kw)
+        return result, [str(w.message) for w in told if "debug" in str(w.message)]
+
+    alone, silent = solved()
+    assert not alone.algorithm_route.startswith("rust-spatial") and not silent
+    trace = tmp_path / "t.jsonl"
+    seen, told = solved(debug=debug.record(trace))
+    assert _facts(seen) == _facts(alone)
+    assert len(told) == 1 and "'node_limit'" in told[0] and seen.algorithm_route in told[0]
+    assert debug.Trace(trace).summary["nodes"] == 40
+    # The same with a session that is attached, which stays so for the next solve.
+    session = debug.record(tmp_path / "u.jsonl")
+    with debug.attach(session):
+        attached, told = solved()
+        assert debug.current() is session
+    assert _facts(attached) == _facts(alone) and len(told) == 1
 
 
 def test_a_pause_takes_no_time_of_the_solve():
@@ -379,6 +407,16 @@ def test_a_trace_answers_as_the_solve_did(tmp_path):
     assert page.startswith("<!doctype html>") and "http" not in page.split("<style")[0]
     shown = trace._repr_html_()
     assert shown.startswith("<iframe") and "&lt;!doctype html&gt;" in shown
+    # One picture each, all of them known to the page, which would else show none.
+    cards = re.search(r"const CARDS = \{(.*?)\}", page).group(1)
+    known = {name.split(":")[0].strip() for name in cards.split(",")} | {"findings", "time"}
+    assert known == set(FIGURES) and all(f'only === "{v}"' in page for v in ("findings", "time"))
+    for view in FIGURES:
+        figure = trace.show(view, height=300)
+        assert figure.page.count(f'<html lang="en" data-only="{view}">') == 1
+        assert "height: 300px" in figure._repr_html_()
+    with pytest.raises(ValueError, match="findings, progress"):
+        trace.show("nothing")
     with pytest.raises(ValueError, match="html"):
         trace.page(tmp_path / "page.txt")
     with pytest.raises(OSError):

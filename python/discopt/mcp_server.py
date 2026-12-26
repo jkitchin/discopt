@@ -403,7 +403,7 @@ def _add_debug_tools(server: Any, allow_steer: bool) -> None:
     def debug_command(session_id: str, command: str, timeout: float = _s.COMMAND_S) -> dict:
         """Do one command of the debugger in a session.
 
-        Commands that let the solve go on: step [N], run N (N more nodes), continue (to a
+        Commands that let the solve go on: step [N], run +N (N more nodes), continue (to a
         breakpoint or the end). If that takes longer than `timeout` seconds, the solve is
         paused and outcome is "paused_by_timeout". Commands that look: diagnose, info,
         print WHAT, viz VIEW, diff, path; `help` lists all. `truncated` says what was cut

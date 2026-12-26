@@ -88,6 +88,11 @@ x2.ub = np.full(np.shape(x2.ub), 100.0)
     end = server.command(sid, "continue", timeout=60)
     assert end["outcome"] == "over" and end["at"]["status"] == "optimal", end
     assert end["at"]["bound"] == pytest.approx(-0.004135, abs=1e-5)
+    # Nothing goes on from the end: "continue" there would only end the session.
+    for command in ("continue", "run +10", "step"):
+        with pytest.raises(SessionError, match="the solve is over"):
+            server.command(sid, command)
+    assert server.command(sid, "info")["ok"]
     done = server.close(sid)
     assert done["state"] == "finished" and done["result"]["node_count"] < 1000, done
 

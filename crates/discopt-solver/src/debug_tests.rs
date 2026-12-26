@@ -340,7 +340,7 @@ fn lots(seed: &mut u64) -> ModelRepr {
         m.add_constraint(4.0, 3.0 * lots + 2.0 * on - units, 4.0)
             .unwrap();
         cost = cost + int(20, 60) * on + int(2, 9) * units + int(1, 3) * lots;
-        all = all + units;
+        all += units;
         for u in &mut used {
             *u = u.clone() + int(1, 9) * units;
         }

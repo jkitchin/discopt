@@ -146,6 +146,58 @@ const LOOKS: [&str; 41] = [
     "complete print va",
 ];
 
+/// Every command has a help with examples, and each example that looks works as it stands.
+#[test]
+fn the_examples_of_the_help_work() {
+    // These go on, end, or start the solve again, or need a file.
+    let moves = [
+        "step", "stepi", "continue", "run", "detach", "quit", "goto", "restart", "resolve",
+        "source", "save", "pause",
+    ];
+    let mut says = vec!["run 30", "stop-at before_import", "step"];
+    let mut n = 0;
+    for name in super::commands::NAMES {
+        let more = super::help::more(name);
+        assert!(!more.is_empty(), "help {name} has no example");
+        let whole = super::help::help(Some(name));
+        assert!(!whole.failed && whole.lines.len() > more.len(), "{name}");
+        // Not all are commands: a line can go on with the one before, or name a finding.
+        let own = more.iter().filter(|m| m.0.split(' ').next() == Some(name));
+        for (example, _) in own.filter(|_| !moves.contains(&name)) {
+            says.push(example);
+            n += 1;
+        }
+    }
+    assert!(n > 40, "{n}");
+    says.push("quit");
+    let (_, heard) = talk(&mut load("nvs05"), &says, Debug::steer);
+    let answers: Vec<_> = heard.iter().filter(|e| e["event"] == "result").collect();
+    assert_eq!(answers.len(), says.len());
+    for a in answers {
+        // The point of the example, or that of the relaxation, need not be feasible.
+        let maybe = a["command"].as_str().unwrap().starts_with("inject");
+        assert!(a["ok"] == true || maybe, "{a:#}");
+    }
+}
+
+/// `run N` counts from the start of the search and `run +N` from here.
+#[test]
+fn run_takes_a_count_from_the_start_or_from_here() {
+    let says = ["run 5", "run 5", "run 3", "run +7", "run +x", "quit"];
+    let (_, heard) = talk(&mut load("nvs05"), &says, plain);
+    let at: Vec<_> = (heard.iter())
+        .filter(|e| e["event"] == "pause")
+        .map(|e| e["nodes"].as_u64().unwrap())
+        .collect();
+    assert_eq!(at, [0, 5, 12]);
+    let ok: Vec<_> = (heard.iter())
+        .filter(|e| e["event"] == "result")
+        .map(|e| e["ok"] == true)
+        .collect();
+    assert_eq!(ok, [true, false, false, true, false, true]);
+    assert!(text(answer(&heard, "run 3")).contains("run +100"));
+}
+
 /// A session that looks at everything all the way gives the tree and the answer of a plain
 /// solve, bit for bit, for each of the three searches.
 #[test]
@@ -535,9 +587,12 @@ fn breakpoints_stop_where_they_say() {
     );
 }
 
+/// What a guide saw at a checkpoint, and the answers it got.
+type Told = (Stand, Vec<Value>);
+
 /// Who asks at every checkpoint, and ends the solve at the `ends`-th.
 struct Asker {
-    stands: Rc<RefCell<Vec<(Stand, Vec<Value>)>>>,
+    stands: Rc<RefCell<Vec<Told>>>,
     asks: &'static [&'static str],
     ends: usize,
 }
@@ -591,7 +646,7 @@ fn a_guide_is_asked_at_every_checkpoint() {
         assert_eq!(known, [true, true, false, false], "{said:#?}");
         if let (Some((lo, hi)), true) = (&stand.domain, event["n_batch"] == 1) {
             assert_eq!((lo.len(), hi.len()), (names, names));
-            assert!(lo.iter().zip(hi).all(|(l, u)| !(l > u)));
+            assert!(lo.iter().zip(hi).all(|(l, u)| l <= u));
             nodes += 1;
         }
     }

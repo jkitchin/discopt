@@ -209,6 +209,7 @@ fn bound_stalled(s: &Search) -> Option<Finding> {
     }
     let worst = s.worst();
     let term = worst.first().map(|w| s.column(Some(w.column)));
+    let of = worst.first().map_or(vec![], |w| s.made_of(w.column));
     let open = super::viz::open_nodes(s);
     let holder = open.first().map(|o| o.parent);
     let mut next = vec!["viz progress".to_string(), "viz open".into()];
@@ -225,12 +226,14 @@ fn bound_stalled(s: &Search) -> Option<Finding> {
             percent(gap),
             count(s.now.open, "open node"),
             term.as_ref().map_or(String::new(), |t| format!(
-                " The term {t} is the furthest from its function in most relaxations."
+                " The term {t} is the furthest from its function in most relaxations. \
+                 Tighter bounds on {} make its relaxation better.",
+                listed(&of)
             ))
         ),
         evidence: json!({
             "bound": bound, "gap": gap, "since_node": since.nodes, "nodes": nodes,
-            "seconds": seconds, "open": s.now.open, "term": term, "node": holder,
+            "seconds": seconds, "open": s.now.open, "term": term, "variables": of, "node": holder,
         }),
         next,
     })
@@ -358,20 +361,21 @@ fn same_term(s: &Search) -> Option<Finding> {
     }
     let term = s.term(w.column)?;
     let reads: Vec<String> = term.reads.iter().map(|&r| s.column(r)).collect();
+    let of = s.made_of(w.column);
     Some(Finding {
         code: "same_term",
         severity: "info",
         message: format!(
             "The term {} is the furthest from its function in {} of {}, {} off on average. \
-             Bounds on {} make its relaxation tighter.",
+             Tighter bounds on {} make its relaxation better.",
             term.text,
             w.first,
             count(nodes, "relaxation"),
             num(w.mean),
-            listed(&reads)
+            listed(&of)
         ),
         evidence: json!({
-            "term": term.text, "reads": reads, "first": w.first, "of": nodes,
+            "term": term.text, "reads": reads, "variables": of, "first": w.first, "of": nodes,
             "mean": super::hear::finite(w.mean), "most": super::hear::finite(w.most),
         }),
         next: vec![

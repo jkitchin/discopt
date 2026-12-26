@@ -26,7 +26,8 @@ class Trace:
         trace = debug.Trace("run.jsonl")
         trace                                  # the page
         trace.diagnose()                       # what held the solve back
-        trace.viz("progress")                  # the numbers behind a picture
+        trace.show("progress")                 # one picture of the page
+        trace.viz("progress")                  # the numbers behind it
         print(trace.run("print node 7"))       # any other command
     """
 
@@ -85,19 +86,59 @@ class Trace:
             raise OSError(" ".join(found.output))
         return to
 
-    def _repr_html_(self) -> str:
+    def _source(self) -> str:
         with tempfile.TemporaryDirectory() as folder:
             with open(self.page(os.path.join(folder, "page.html")), encoding="utf-8") as file:
-                page = html.escape(file.read())
-        # In a frame of its own, so that neither changes the look of the other.
-        return (
-            '<iframe style="width: 100%; height: 720px; border: 0" '
-            f'title="the solve in {html.escape(self.path)}" srcdoc="{page}"></iframe>'
-        )
+                return file.read()
+
+    def show(self, view: str = "progress", height: Optional[int] = None) -> "Figure":
+        """One picture for a notebook: ``findings``, ``progress``, ``tree``, ``branching``,
+        ``terms``, ``lp``, ``open``, ``box`` or ``time``. ``height`` is in pixels."""
+        if view not in FIGURES:
+            raise ValueError(f"no picture {view!r}; it is one of {', '.join(FIGURES)}")
+        page = self._source()
+        head = '<html lang="en">'
+        if page.count(head) != 1:
+            raise RuntimeError("the page of the debugger has another form than this one knows")
+        page = page.replace(head, f'<html lang="en" data-only="{view}">')
+        return Figure(page, f"{view} of the solve in {self.path}", height or FIGURES[view])
+
+    def _repr_html_(self) -> str:
+        return Figure(self._source(), f"the solve in {self.path}", 720)._repr_html_()
 
     def __repr__(self) -> str:
         end = self.summary
         return (
             f"Trace({self.path!r}: {end.get('status') or 'the solve did not end'}, "
             f"nodes={end['nodes']}, objective={end['incumbent']}, bound={end['bound']})"
+        )
+
+
+#: What :meth:`Trace.show` draws, and how high.
+FIGURES = {
+    "findings": 480,
+    "progress": 560,
+    "tree": 560,
+    "branching": 340,
+    "terms": 380,
+    "lp": 220,
+    "open": 340,
+    "box": 340,
+    "time": 280,
+}
+
+
+class Figure:
+    """A page that shows itself in a notebook."""
+
+    def __init__(self, page: str, title: str, height: int) -> None:
+        self.page = page
+        self.title = title
+        self.height = int(height)
+
+    def _repr_html_(self) -> str:
+        # In a frame of its own, so that neither changes the look of the other.
+        return (
+            f'<iframe style="width: 100%; height: {self.height}px; border: 0" '
+            f'title="{html.escape(self.title)}" srcdoc="{html.escape(self.page)}"></iframe>'
         )

@@ -83,6 +83,8 @@ parts:
       - file: notebooks/model_representations
       - file: notebooks/pyomo_solver
       - file: notebooks/callbacks
+      - file: debugger
+      - file: notebooks/debug_stuck_solve
       - file: notebooks/interactive_debugger
   - caption: Solver Backends
     chapters:

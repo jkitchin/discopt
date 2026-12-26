@@ -108,11 +108,11 @@ impl Front for Terminal {
         let line = line.dim(", the debugger of discopt-solver ");
         self.show(&line.dim(text(&hello["version"])));
         for (key, what) in CRIB {
-            let line = Line::from("  ").put(Tone::Key, format!("{key:12}"));
+            let line = Line::from("  ").put(Tone::Key, format!("{key:14}"));
             self.show(&line.dim(what));
         }
         if hello["steering"]["allowed"] == true {
-            let line = Line::from("  ").put(Tone::Key, format!("{:12}", "inject, hint"));
+            let line = Line::from("  ").put(Tone::Key, format!("{:14}", "inject, hint"));
             let what = "steer the search; that can cost time and the proof (help inject)";
             self.show(&line.put(Tone::Warn, what));
         }

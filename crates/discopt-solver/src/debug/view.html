@@ -217,7 +217,7 @@ function ticks(lo, hi, most) {
   for (let k = Math.ceil(lo / step - 1e-9); k * step <= hi + 1e-9 * step; k++) {
     out.push(k * step + 0); // no -0
   }
-  return out;
+  return out.length < 2 && most < 64 ? ticks(lo, hi, 2 * most) : out;
 }
 /** The frame of a chart: grid, axes and scales. */
 function frame(width, height, xs, ys, xName, format = fmt) {
@@ -246,7 +246,8 @@ function ends(values) {
   if (!all.length) return [0, 1];
   let lo = Infinity, hi = -Infinity;
   for (const v of all) { lo = Math.min(lo, v); hi = Math.max(hi, v); }
-  const room = Math.max(0.06 * (hi - lo), 1e-9 * Math.abs(hi), hi === lo ? 0.5 * Math.abs(hi) || 1 : 0);
+  const flat = hi - lo <= 1e-6 * Math.abs(hi);
+  const room = flat ? 0.5 * Math.abs(hi) || 1 : 0.06 * (hi - lo);
   return [lo - room, hi + room];
 }
 let clips = 0;
@@ -592,11 +593,16 @@ function boxes(s) {
 
 // --- the page ---
 
+// A page for one picture has its name in <html data-only="...">.
+const only = document.documentElement.dataset.only;
+const CARDS = { progress, tree, branching, terms, lp: relaxations, open: openNodes, box: boxes };
+const place = only && only !== "findings" ? document.createElement("div") : main;
+if (only) main.style.padding = "2px";
 const file = data.file?.split(/[\\/]/).pop() ?? "A solve";
 document.title = `${file} - discopt`;
 const m = data.model, r = data.result;
 const proved = r && ["optimal", "infeasible", "unbounded"].includes(r.status);
-main.append(
+if (!only) main.append(
   el("header", {}, el("h1", {}, file),
     el("p", { class: "soft" }, `${count(m.variables, "variable")}, ${whole(m.integers)} of them integer, and `
       + `${count(m.constraints, "constraint")}. ${data.solver}${data.settings.length ? " with " + data.settings.join(" ") : ""}`),
@@ -613,9 +619,10 @@ if (data.steered.length) {
       el("p", {}, "Someone changed this search: it does not show what a plain solve does.")),
     table(["node", "command", "what came of it"], data.steered.map((s) => [s.node, s.command, s.outcome]))));
 }
+if (only === "findings" && !data.findings.length) main.append(el("p", {}, "✓ Nothing stands out."));
 if (data.findings.length) {
   const SIGN = { error: ["✕", "var(--critical)"], warning: ["!", "#b87a00"], info: ["i", "#6b6b6b"] };
-  main.append(el("section", { class: "card", style: { "margin-bottom": "14px" } },
+  place.append(el("section", { class: "card", style: { "margin-bottom": "14px" } },
     el("div", { class: "head" }, el("h2", {}, "What holds the solve back")),
     ...data.findings.map((f) => el("div", { class: "finding" },
       el("div", { class: "sign", style: { background: SIGN[f.severity][1] } }, SIGN[f.severity][0]),
@@ -632,11 +639,12 @@ const show = (s) => {
       text: `${seconds(p.seconds)}, ${share(p.seconds / (data.time.seconds || 1))}`,
       pairs: [["time", seconds(p.seconds)], ["calls", whole(p.calls)]] }))),
     () => [["part", "seconds", "calls"], data.time.parts.map((p) => [p.part, p.seconds, p.calls])]);
-  const cards = s ? [progress(s), tree(s), branching(s), terms(s), relaxations(s), openNodes(s), boxes(s)] : [];
-  const rows = m.rows.length && el("section", { class: "card wide" }, el("details", {},
+  const cards = !s ? [] : Object.entries(CARDS).filter(([name]) => !only || name === only).map(([, card]) => card(s));
+  const rows = !only && m.rows.length && el("section", { class: "card wide" }, el("details", {},
     el("summary", {}, el("b", {}, "Constraints ")),
     table(["name", "constraint"], m.rows.map((c) => [c.name, c.text]))));
-  const all = [...cards, time, rows].filter(Boolean);
+  const all = [...cards, (!only || only === "time") && time, rows].filter(Boolean);
+  if (only && !all.length) all.push(el("p", { class: "soft" }, "This solve has nothing to draw here."));
   grid.replaceChildren(...all);
   // A last card without a neighbour takes the whole row.
   const narrow = all.filter((c) => !c.classList.contains("wide"));
@@ -651,8 +659,10 @@ if (data.searches.length > 1) {
   pick.selectedIndex = data.searches.indexOf(main_);
   main.append(el("p", { style: { margin: "0 0 12px" } }, pick));
 }
-main.append(grid);
-show(main_);
+if (only !== "findings") {
+  main.append(grid);
+  show(main_);
+}
 </script>
 </body>
 </html>

@@ -457,6 +457,10 @@ discopt-solver --help                                 # all flags and settings
 `discopt-solver stub -AMPL` writes `stub.sol`, AMPL's protocol for solvers, so Pyomo can
 call it: `SolverFactory("asl", executable="discopt-solver")`.
 
+`discopt-solver model.nl --debug` opens its debugger: step through the search, see the tree and
+the bounds, and ask `diagnose` what holds a slow solve back. `--trace` and `--view run.html` keep a
+solve to look at later ([docs/debugger.md](docs/debugger.md)).
+
 It always uses the Rust solver, where `discopt solve` sends some classes (an LP, a
 geometric program, products of 0/1 variables) to other methods of the Python package.
 
@@ -467,7 +471,7 @@ Tutorial notebooks are available in `docs/notebooks/`:
 - **Quickstart**, **Modeling Guide**, **Sets and Indexing** -- basic modeling and solving
 - **Problem-class tutorials** -- LP, QP, MILP, MIQP, MINLP, GDP, DAE, robust, multi-objective, complementarity/MPEC, bilevel, stochastic, pooling, geometric programming
 - **Solver backends** -- OA, MIP-NLP, Benders, GBD, Lagrangian, Dantzig-Wolfe, the decomposition advisor, AMP global MINLP, DIRECT and surrogate DFO, POUNCE, cyipopt, and solver selection
-- **Advanced Features** -- relaxations, presolve, bound tightening, cutting planes, convexity detection, symbolic envelopes, primal heuristics, IIS/conflict analysis, callbacks, warm starts, export formats
+- **Advanced Features** -- relaxations, presolve, bound tightening, cutting planes, convexity detection, symbolic envelopes, primal heuristics, IIS/conflict analysis, callbacks, warm starts, the debugger, export formats
 - **Global Optimization** -- which problems discopt can and can't certify as global
 - **Applications** -- neural network embedding, neural DAEs, AC OPF, decision-focused learning, parameter estimation
 - **Appendix** -- solver comparison, the GAMS solver link, references

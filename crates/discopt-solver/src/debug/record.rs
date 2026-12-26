@@ -332,6 +332,20 @@ impl Search {
     }
 
     /// The function that column `c` stands for.
+    /// The names of the model's own variables that the column `c` is made of.
+    pub(crate) fn made_of(&self, c: usize) -> Vec<String> {
+        let n = self.form.names.len();
+        let (mut left, mut seen) = (vec![c], std::collections::BTreeSet::new());
+        while let Some(c) = left.pop() {
+            if seen.insert(c) {
+                let reads = self.term(c).map_or(&[][..], |t| &t.reads);
+                left.extend(reads.iter().flatten());
+            }
+        }
+        let own = seen.into_iter().filter(|&c| c < n);
+        own.map(|c| self.form.names[c].clone()).collect()
+    }
+
     pub(crate) fn term(&self, c: usize) -> Option<&Term> {
         self.terms.get(c.checked_sub(self.form.names.len())?)
     }

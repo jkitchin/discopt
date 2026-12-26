@@ -65,6 +65,19 @@ discopt-solver stub -AMPL                             AMPL's protocol, as Pyomo 
 
 The settings are the options of `Model::set_option`; `discopt-solver --help` lists them.
 
+## Debugger
+
+```text
+discopt-solver model.nl --debug                       step through the search, with a prompt
+discopt-solver model.nl --trace r.jsonl --view r.html keep the solve, and draw it as a page
+discopt-solver --replay r.jsonl                       look at it again
+discopt-solver model.nl --debug-json                  the same for a program or an agent
+```
+
+`diagnose` says what holds a solve back, `viz` draws the tree, the bounds and the relaxations, and
+`help` lists the other commands. A solve under it has the same nodes, value and bound as without.
+From Rust it is `debug::solve`. [All of it](https://github.com/jkitchin/discopt/blob/main/docs/debugger.md).
+
 ## Bounds
 
 A variable needs no bounds. Give them where you know them: without any, the search has to

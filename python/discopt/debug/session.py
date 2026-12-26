@@ -62,6 +62,8 @@ class DebugSession:
         self.trace = trace
         self.page = page
         self.traced = False
+        #: How the search that it saw ended, if another route went on from there without it.
+        self.stood_back: Optional[str] = None
         #: Seconds for which pauses held the solves of the Rust solver. They count for
         #: nobody's time limit.
         self.held = 0.0

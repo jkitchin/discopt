@@ -7265,7 +7265,9 @@ def _takes_debugger(fn):
         if session is None or _SOLVE_DEPTH.get() > 1:
             return fn(self, *args, **kwargs)
         seen, steered, session.traced = session.checkpoints_seen, len(session.steered), False
-        result = fn(self, *args, **kwargs)
+        session.stood_back = None
+        with _dbg.kept_attached():
+            result = fn(self, *args, **kwargs)
         if isinstance(result, SolveResult):
             _report_debugger(result, session, session.checkpoints_seen > seen, steered)
         return result
@@ -7292,6 +7294,12 @@ def _report_debugger(result: "SolveResult", session: Any, fired: bool, steered: 
         missing.append(
             f"debug: no trace of this solve was written: only the Rust solver writes one, and "
             f"the route was {route!r}."
+        )
+    if session.stood_back is not None:
+        missing.append(
+            f"debug: what the debugger saw is the search of the Rust solver, which ended with "
+            f"{session.stood_back!r}. The route {route!r} went on from there, as it does "
+            "without a debugger, and gave the result."
         )
     here = str(Path(__file__).resolve().parents[1])
     for text in missing:
@@ -13213,7 +13221,7 @@ class Model:
             _setup_clock.checkpoint("the look at the model for the Rust crate")
             _spent = _time.perf_counter() - _t_solve0
             _kept = min(_EPILOGUE_RESERVE_PASSES * _declared_pass_s, 0.05 * float(time_limit))
-            _held = 0.0 if debug is None else debug.held
+            _held, _seen = (0.0, 0) if debug is None else (debug.held, debug.checkpoints_seen)
             _crate_res = _solve_by_crate(
                 self,
                 _crate_takes,
@@ -13236,6 +13244,11 @@ class Model:
                 _quit = debug is not None and debug.stop_requested
                 if _crate_left_open(_crate_res) and not _quit:
                     _crate_open, _crate_res = _crate_res, None
+            if _crate_res is None and debug is not None and debug.checkpoints_seen > _seen:
+                from discopt.debug import stand_back
+
+                stand_back(debug, "no answer" if _crate_open is None else _crate_open.status)
+                debug = None
 
         # #1346: an EXPLICIT ``solver=`` is a decision, not a hint. Consulting the
         # convex kernel for a route the caller has already ruled out costs them a

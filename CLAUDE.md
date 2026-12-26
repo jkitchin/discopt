@@ -504,7 +504,13 @@ names are self-describing (`prompts.py`, `serializer.py`, `advisor.py`, `comment
   **never** affect solver math. Formulations pass `validate()`; explanations are
   sanitized (`safety.py` also does bounds clamping and name sanitization); everything
   degrades gracefully when litellm is absent. A feature that lets a model response reach
-  a bound, a cut or a branching decision is rejected on sight.
+  a bound, a cut or a branching decision is rejected on sight. **One exception** (owner,
+  2026-12-26, #2933): in a debug session that a *person* started with `--allow-steer`
+  (`allow_steer=True`), a client, an LLM agent included, may use the debugger's `inject`
+  (a point, checked on the model like any heuristic's) and `hint` (which variable a node is
+  split at). Never a bound, a box or a cut; off by default over MCP and JSON; never something a
+  client can turn on for itself; always with the warning that it can cost time and the proof;
+  and the result says that it was steered (`solver_stats["debug/steered"]`).
 - **Model resolution** (`provider.py`): explicit `model=` > `DISCOPT_LLM_MODEL` env var >
   `DEFAULT_MODEL`. Change the default in `provider.py` only — but note the string is
   duplicated across docstrings, `docs/llm_features.md`, the `llm-feature-expert` agent and

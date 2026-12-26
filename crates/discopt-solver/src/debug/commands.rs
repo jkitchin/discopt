@@ -28,184 +28,6 @@ fn no_such_node(search: usize, known: usize) -> String {
     }
 }
 
-/// Every command: its group, its forms, and what it does.
-const HELP: [(&str, &str, &str, &str); 34] = [
-    (
-        "go on",
-        "step",
-        "step [N] (s, n)",
-        "to the next node, or N on",
-    ),
-    (
-        "go on",
-        "stepi",
-        "stepi [N] (si)",
-        "to the next pause within a node, or N on",
-    ),
-    (
-        "go on",
-        "continue",
-        "continue (c)",
-        "to a breakpoint or the end",
-    ),
-    ("go on", "run", "run N", "until N nodes are taken up, once"),
-    (
-        "go on",
-        "detach",
-        "detach",
-        "to the end, without another pause",
-    ),
-    (
-        "go on",
-        "quit",
-        "quit (q)",
-        "end the solve, with the best point and bound so far",
-    ),
-    (
-        "go on",
-        "pause",
-        "pause",
-        "from a program while the solve runs: pause at the next checkpoint",
-    ),
-    (
-        "stop at",
-        "break",
-        "break N | if COND | on EVENT | var NAME",
-        "a breakpoint; alone, the list",
-    ),
-    (
-        "stop at",
-        "break",
-        "break del N | clear [cond|events|vars]",
-        "remove one, or all of a kind",
-    ),
-    (
-        "stop at",
-        "tbreak",
-        "tbreak N",
-        "a breakpoint that works once",
-    ),
-    (
-        "stop at",
-        "stop-at",
-        "stop-at CHECKPOINT | clear",
-        "pause there in every node",
-    ),
-    (
-        "stop at",
-        "watch",
-        "watch WHAT | clear",
-        "print WHAT at every pause",
-    ),
-    ("look", "info", "info (i)", "where the solve stands"),
-    (
-        "look",
-        "print",
-        "print bound | incumbent | gap | point",
-        "the numbers, and the best point",
-    ),
-    (
-        "look",
-        "print",
-        "print node [N] | path [N] | created | open",
-        "a node, how the search came to it, its children, the open ones",
-    ),
-    (
-        "look",
-        "print",
-        "print relax | box [NAME|all]",
-        "the relaxation's point, the node's box",
-    ),
-    (
-        "look",
-        "print",
-        "print var NAME | term NAME | terms",
-        "all about a variable or a nonlinear term",
-    ),
-    (
-        "look",
-        "print",
-        "print equation NAME | objective | model",
-        "the model, with its values here",
-    ),
-    (
-        "look",
-        "print",
-        "print time | searches | stats",
-        "where the time went, and what was searched",
-    ),
-    (
-        "look",
-        "diff",
-        "diff [A [B]]",
-        "what this node has that its parent has not, or B and A",
-    ),
-    (
-        "explain",
-        "diagnose",
-        "diagnose",
-        "what holds the solve back, and what to look at next",
-    ),
-    (
-        "explain",
-        "viz",
-        "viz VIEW [NAME]",
-        "draw it: tree progress terms term box branching open lp",
-    ),
-    (
-        "explain",
-        "ask",
-        "ask QUESTION --prompt-only",
-        "a prompt for a language model, with the state in it",
-    ),
-    ("again", "goto", "goto N", "solve again up to node N"),
-    ("again", "restart", "restart", "solve again from the start"),
-    (
-        "again",
-        "resolve",
-        "resolve NAME=VALUE ...",
-        "solve again with other settings",
-    ),
-    (
-        "change",
-        "inject",
-        "inject [NAME=VALUE ...]",
-        "offer a point; alone, the relaxation's (needs --allow-steer)",
-    ),
-    (
-        "change",
-        "hint",
-        "hint NAME",
-        "split this node at a variable (needs --allow-steer)",
-    ),
-    (
-        "other",
-        "save",
-        "save FILE",
-        "the solve so far, as a .html page or .json",
-    ),
-    (
-        "other",
-        "artifacts",
-        "artifacts inline | file",
-        "where the data of a picture goes",
-    ),
-    (
-        "other",
-        "progress",
-        "progress on | off | SECONDS",
-        "tell how far it is while it runs",
-    ),
-    (
-        "other",
-        "source",
-        "source FILE",
-        "run the commands of a file",
-    ),
-    ("other", "complete", "complete TEXT", "what a word can be"),
-    ("other", "help", "help [COMMAND]", "this"),
-];
-
 /// The names of the commands.
 pub(crate) const NAMES: [&str; 28] = [
     "step",
@@ -345,7 +167,7 @@ impl Session {
         let over = place.name == OVER;
         let flow = |go: Go| Reply::default().go(go);
         Ok(match name {
-            "help" => help(args.first().map(|a| full(a))),
+            "help" => super::help::help(args.first().map(|a| full(a))),
             "step" | "stepi" => {
                 self.left = args.first().map_or(Ok(1), |_| whole(0))?.max(1) - 1;
                 flow(match name {
@@ -365,7 +187,20 @@ impl Session {
                 Reply::say(["pausing at the next checkpoint"])
             }
             "run" => {
-                let n = whole(0)?;
+                let now = self.iter();
+                let n = match args.first().and_then(|w| w.strip_prefix('+')) {
+                    Some(more) => {
+                        let n: Result<usize, _> = more.parse();
+                        now + n.map_err(|_| format!("{more:?} is not a whole number"))?
+                    }
+                    None => whole(0)?,
+                };
+                if n <= now && !over && now > 0 {
+                    let now = count(now, "node");
+                    return Err(format!(
+                        "{now} are taken up already; 'run +100' takes 100 more"
+                    ));
+                }
                 self.stops.once.insert(n);
                 Reply::say([format!("running until {} are taken up", count(n, "node"))])
                     .go(Go::Continue)
@@ -1085,7 +920,7 @@ impl Session {
         }
         if let Ok((_, h)) = self.in_hand(place) {
             if let Some(d) = &h.domain {
-                side("in this node", "here", d.0[j], d.1[j]);
+                side("in the node", "here", d.0[j], d.1[j]);
             }
         }
         if let Some(x) = self.hand().and_then(|h| h.point.as_ref()) {
@@ -1473,43 +1308,6 @@ pub(crate) fn script(text: &str) -> Vec<String> {
     let lines = text.lines().map(str::trim);
     let own = |l: &&str| !(l.is_empty() || l.starts_with('#') || l.starts_with("//"));
     lines.filter(own).map(str::to_string).collect()
-}
-
-fn help(of: Option<&str>) -> Reply {
-    let rows: Vec<_> = HELP
-        .iter()
-        .filter(|h| of.is_none_or(|name| h.1 == name))
-        .collect();
-    if rows.is_empty() {
-        return Reply::fail(format!("no command {:?}", of.unwrap_or_default()));
-    }
-    let mut lines = Vec::new();
-    let mut group = "";
-    for (own, _, form, text) in rows.iter().copied() {
-        let label = if *own == group { "" } else { own };
-        group = own;
-        let wide = 43;
-        let mut line = Line::new().put(Tone::Title, format!("{label:9}"));
-        for (k, word) in form.split(' ').enumerate() {
-            line = line.text(if k > 0 { " " } else { "" });
-            let fixed = !word.chars().any(|c| c.is_uppercase()) && word != "|";
-            line = line.put(if fixed { Tone::Key } else { Tone::Dim }, word);
-        }
-        let room = wide - form.chars().count().min(wide - 1);
-        lines.push(line.text(" ".repeat(room)).dim(*text));
-    }
-    if of.is_none() {
-        let list = |label: &str, all: String| Line::new().put(Tone::Title, label).dim(all);
-        lines.push(list(
-            "COND      ",
-            format!("gap<0.05 && nodes>=100, with {}", METRICS.join(" ")),
-        ));
-        lines.push(list("EVENT     ", EVENTS.join(" ")));
-        lines.push(list("CHECKPOINT ", super::session::checkpoints().join(" ")));
-    } else if of == Some("inject") || of == Some("hint") {
-        lines.push(Line::new().put(Tone::Warn, super::STEERING));
-    }
-    Reply::say(lines)
 }
 
 /// A hint at a name like `name`.

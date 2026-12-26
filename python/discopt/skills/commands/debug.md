@@ -1,5 +1,5 @@
 ---
-description: Debug a broken discopt setup, model, or solve. Root-cause installation/import failures, daemon problems, infeasibility (with IIS), NLP/numerical errors, wrong answers, non-reproducible runs, and crashes — then fix them. Use when something is broken or behaving unexpectedly, as opposed to /diagnose which interprets a successful SolveResult.
+description: Debug a broken discopt setup, model, or solve. Root-cause installation/import failures, daemon problems, infeasibility (with IIS), NLP/numerical errors, wrong answers, non-reproducible runs, crashes, and solves that are slow or stuck — then fix them. Use when something is broken or behaving unexpectedly, as opposed to /diagnose which interprets a successful SolveResult.
 argument-hint: '[error message | traceback | model.py | "infeasible" | "daemon hangs" | ...]'
 allowed-tools: Read, Grep, Glob, Bash, Write, Edit
 ---
@@ -146,7 +146,36 @@ If you doubt the result is correct:
 - Cross-check against another backend: `m.solve(solver="amp")`, or convert and
   solve elsewhere (`discopt convert model.py-derived.nl out.mps` → external solver).
 
-### F. Slow solve / huge B&B tree
+### F. Slow or stuck solve / huge B&B tree
+Do not guess at options first: the solver's own debugger says what holds a solve back.
+
+1. **Record a short solve and read the findings.** It is the same solve as without a debugger.
+   ```python
+   from discopt import debug
+
+   m.solve(time_limit=20, debug=debug.record("run.jsonl", page="run.html"))
+   trace = debug.Trace("run.jsonl")
+   for f in trace.diagnose():
+       print(f["severity"], f["code"], f["message"], f["next"])
+   ```
+   At a shell: `discopt-solver model.nl time_limit=20 --trace run.jsonl --view run.html`, then
+   `printf 'diagnose\nviz progress\n' | discopt-solver --replay run.jsonl`.
+   With the MCP server of discopt connected, use its tools: `debug_session_guide` first, then
+   `debug_start`, `debug_command`, `debug_viz`.
+2. **Follow the evidence.** Each finding names the commands that show it (`f["next"]`); run them
+   with `trace.run("print var x2")` or in the session. `help` lists all commands.
+3. **Fix what it names, in the model:** a valid bound on an open variable (`no_bound`,
+   `open_variable`), tighter bounds on the variables of the weakest term (`bound_stalled`,
+   `same_term`), a start point (`no_incumbent`), scaling (`lp_uncertified`). Show why a bound is
+   valid; a guessed bound can cut off the optimum.
+4. **Solve again and compare** nodes, bound and time. Give the user `run.html`: it opens in any
+   browser and shows the tree, the bounds and the findings.
+
+Do not steer (`inject`, `hint`, `--allow-steer`) to make a solve look better. Steering changes the
+search, can cost time and the proof, and is for a person to turn on.
+
+If the debugger fired no checkpoints, a warning says so (an LP, or a method without a tree). Then,
+or in addition:
 - Read layer profiling on the result (`rust_time`, `python_time`, and the
   subsets `pounce_time` and `jax_time`). High rust = tree too big (tighten
   bounds/relaxation), or NLP solves if `pounce_time` is most of it (simplify
@@ -157,7 +186,7 @@ If you doubt the result is correct:
 - Tighten bounds (manually or `tightening.fbbt_box`) — directly strengthens
   McCormick.
 - Set an acceptable gap: `gap_tolerance=1e-2` if 1% is good enough.
-- Hand off detailed performance analysis to `/diagnose`.
+- `/diagnose` interprets a finished `SolveResult`.
 
 ### G. Crash / exception inside solve
 - Capture the **full** traceback with `--no-daemon` (or in Python, no try/except).

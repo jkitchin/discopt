@@ -5,7 +5,7 @@ MCP SDK, so a program can use it too::
 
     sessions = Sessions()
     start = sessions.start(path="model.nl")
-    sessions.command(start["session_id"], "run 100", timeout=30)
+    sessions.command(start["session_id"], "run +100", timeout=30)
     sessions.command(start["session_id"], "diagnose")
 
 The child runs ``Model.solve(debug=...)`` with the JSON protocol on descriptors of its own, so
@@ -53,7 +53,7 @@ GUIDE = f"""\
 # Find out why a discopt solve is slow or stuck
 
 1. `debug_start` a model. It pauses before the first node.
-2. Let it work for a while: `debug_command` with `run 200` (200 more nodes) or `continue`. A
+2. Let it work for a while: `debug_command` with `run +200` (200 more nodes) or `continue`. A
    command that takes longer than `timeout` pauses the solve and returns.
 3. `diagnose`: findings, the most severe first. Each has a `code`, the numbers it rests on and
    what may help. Start from these, and check them:
@@ -89,6 +89,9 @@ A session only looks, so the search is the one of a plain solve. `inject` (offer
 `--allow-steer`; do not look for another way. Then {STEERING} Say so when you report such a
 run, and take times and node counts from a plain solve.
 """
+
+#: Commands that let a solve go on. At its end they would only end the session.
+_ON = {"step", "s", "n", "stepi", "si", "continue", "c", "run", "r", "detach"}
 
 
 class SessionError(ValueError):
@@ -256,6 +259,11 @@ class _Session:
             if not self.can_be_paused:
                 raise SessionError("this solve cannot be paused from outside; debug_state waits")
             return {"ok": True, "outcome": self.settle(0.0)}
+        if self.state == "over" and words[0] in _ON:
+            raise SessionError(
+                "the solve is over, so nothing goes on. Commands that look still work; goto N, "
+                "restart and resolve NAME=VALUE solve it again; debug_close ends the session"
+            )
         self._progress, self._last_progress = 0, None
         number = self._ask(text)
         if not self._wait(lambda: number in self._answers, timeout):
