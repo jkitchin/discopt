@@ -46641,9 +46641,10 @@ def _ask_crate(
     t0 = time.perf_counter()
     work = model
     if which == "logic":
-        work = _logic_as_rows(model)
-        if work is None:
+        rows = _logic_as_rows(model)
+        if rows is None:
             return None
+        work = rows
     try:
         repr_ = readonly_model_repr(work)  # the crate only reads it
     except _NO_RUST_FORM as exc:
