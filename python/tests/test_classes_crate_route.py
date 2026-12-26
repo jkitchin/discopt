@@ -381,7 +381,8 @@ def test_what_the_local_solve_leaves_open_goes_on(crate, monkeypatch):
     m = Model("open")
     x = m.continuous("x", lb=-1e30, ub=1e30)
     m.minimize(dm.exp(x) + x)
-    assert not m.solve(time_limit=30).gap_certified
+    # It has no bound to find, so the search takes all the time it gets.
+    assert not m.solve(time_limit=2).gap_certified
     m = _continuous()
     m.subject_to(m._variables[0][0] >= 1.5)
     assert m.solve(time_limit=30).status == "infeasible"
