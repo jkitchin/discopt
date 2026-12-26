@@ -1312,7 +1312,7 @@ mod tests {
                         l + 0.5 * (draw() + 1.0) * (h - l)
                     })
                     .collect();
-                let bound = convex.dual_bound(&weight, &x, &mut w);
+                let bound = convex.dual_bound(&weight, &x, None, &mut w);
                 finite += usize::from(bound.is_finite());
                 let most = convex.sign * optimum;
                 assert!(bound <= most + 1e-6 * most.abs(), "{name} {bound} {most}");

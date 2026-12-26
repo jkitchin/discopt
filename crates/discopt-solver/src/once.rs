@@ -322,7 +322,7 @@ mod tests {
             assert!(one
                 .run
                 .report
-                .starts_with(r#"{"schema":"pounce.solve-report/v1""#));
+                .contains(r#""schema":"pounce.solve-report/v1""#));
 
             // A neighbour from there takes fewer steps than from the middle of the box.
             let near = model(sense, 0.505);

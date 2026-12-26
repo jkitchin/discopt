@@ -169,7 +169,7 @@ class TestSwitch:
         m.add_linear_constraints(np.array([[1.0]]), m._variables[2], ">=", np.array([1.0]))
         assert relax_objective_defining_equality(m)[1] is False
 
-    def test_both_settings_agree_on_the_optimum(self, monkeypatch):
+    def test_both_settings_agree_on_the_optimum(self, other_routes, monkeypatch):
         """The bound may only get better, and stays below the optimum of -1/4."""
         monkeypatch.setenv("DISCOPT_SHOR_CERTIFICATE", "0")  # it would solve either
         off = _two_columns()[0].solve(time_limit=30)
