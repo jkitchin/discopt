@@ -19,9 +19,9 @@
 
 use super::point_check::operands;
 use super::pump::whole_ends;
+use crate::clock::Instant;
 use crate::expr::{BinOp, ConstraintSense, ExprId, ExprNode, ModelRepr, UnOp};
 use std::collections::BTreeSet;
-use std::time::Instant;
 
 /// A part of the box: new ends of some variables.
 pub(super) type Part = Vec<(usize, f64, f64)>;

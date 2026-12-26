@@ -15,10 +15,10 @@
 //! ceiling of the in-house simplex on the REAL node LPs. Kill criterion
 //! (plan §3 E0): < 500 warm re-solves/s on the rsyn-class LP.
 
+use discopt_core::clock::Instant;
 use std::env;
 use std::fs;
 use std::process::ExitCode;
-use std::time::Instant;
 
 use discopt_core::lp::crossover::LpView;
 use discopt_core::lp::simplex::{

@@ -27,9 +27,9 @@ use crate::disjunct::{Parts, Writing};
 use crate::logic::{implied_bounds, largest, Logic, LogicRow, Lowered, Writer, INF};
 use crate::{Model, ModelError, Outcome};
 use discopt_core::bnb::spatial_solve::{Solution, SolveOptions, SolveStatus};
+use discopt_core::clock::Instant;
 use discopt_core::expr::{ConstraintSense, ExprArena, ExprId, ExprNode, ModelRepr, VarType};
 use discopt_core::presolve::obbt::extract_linear_coeffs;
-use std::time::Instant;
 
 /// Most nodes of the solve behind a plane, whose bound is valid at any time.
 const PLANE_NODES: usize = 100;

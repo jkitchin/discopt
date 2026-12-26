@@ -31,7 +31,7 @@ use discopt_core::bnb::spatial_build::{BuildRefusal, RefusalKind};
 use discopt_core::bnb::spatial_solve::{
     check_nesting, first_point, solve_spatial_with, Solution, SolveOptions, SolveStatus,
 };
-use discopt_core::clock;
+use discopt_core::clock::{self, Instant};
 use discopt_core::expr::{
     BinOp, ConstraintRepr, ConstraintSense, ExprArena, ExprId, ExprNode, MathFunc, ModelRepr,
     ObjectiveSense, UnOp, VarInfo, VarType,
@@ -39,7 +39,6 @@ use discopt_core::expr::{
 use num_rational::BigRational;
 use num_traits::{One, Signed, ToPrimitive, Zero};
 use std::collections::{BTreeMap, HashMap};
-use std::time::Instant;
 
 type Q = BigRational;
 /// The exponents of a monomial by column.

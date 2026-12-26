@@ -3,7 +3,7 @@
 //! For each binary variable, temporarily fix it to 0 and 1, run FBBT,
 //! and use the results to detect fixings, tightened bounds, and implications.
 
-use std::time::Instant;
+use crate::clock::Instant;
 
 use super::fbbt::{fbbt_from_until, fbbt_with_cutoff_until, Interval, FEAS_TOL};
 use super::probe_worklist::{probe_worklist_enabled, PropEnd, WorklistCtx};
@@ -968,7 +968,7 @@ mod tests {
 
         // Deadline already in the past: probing bails at the first loop check,
         // before probing any binary, so no fixings are reported.
-        let past = std::time::Instant::now();
+        let past = crate::clock::Instant::now();
         let bailed = probe_binary_vars_until(&model, &var_bounds, Some(past));
         assert!(
             bailed.fixed_vars.is_empty(),

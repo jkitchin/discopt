@@ -36,6 +36,7 @@ use crate::bnb::spatial_propagate::{
 };
 use crate::bnb::spatial_solve::box_centre;
 use crate::bnb::uni_tangent_cuts::{collect_uni_atoms, UniAtom};
+use crate::clock::Instant;
 use crate::lp::basis::Basis;
 use crate::lp::simplex::{LpStatus, SimplexOptions};
 use crate::numeric::clamp_ordered;
@@ -43,7 +44,7 @@ use crate::presolve::directed::{add_down, next_down, next_up};
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// An end of a box beyond this is open.
 const LP_INF: f64 = 1e20;

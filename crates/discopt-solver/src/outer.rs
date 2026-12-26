@@ -7,8 +7,8 @@ use discopt_core::bnb::outer_approx::{OaHook, OaOptions, OaReply};
 use discopt_core::bnb::spatial_build::{BuildRefusal, RefusalKind};
 use discopt_core::bnb::spatial_solve::{Solution, SolveOptions};
 use discopt_core::clock;
+use discopt_core::clock::Instant;
 use discopt_core::expr::ModelRepr;
-use std::time::Instant;
 
 /// What a round of [`Model::solve_outer_approximation_with`] shows, in the model's own
 /// objective.

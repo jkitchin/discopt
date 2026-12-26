@@ -1016,16 +1016,16 @@ fn selects_open(rc: &BigRational, l: f64, u: f64) -> bool {
 thread_local! {
     /// The deadline of the exact check running on this thread, and whether it has
     /// been seen to pass ([`deadline_passed`]).
-    static CHECK_DEADLINE: std::cell::Cell<(Option<std::time::Instant>, bool)> =
+    static CHECK_DEADLINE: std::cell::Cell<(Option<crate::clock::Instant>, bool)> =
         const { std::cell::Cell::new((None, false)) };
 }
 
 /// Sets [`CHECK_DEADLINE`] for one exact check; the previous value returns on drop.
 /// Entered only by [`farkas_exact_open_by`], whose work never leaves this thread.
-struct CheckDeadline((Option<std::time::Instant>, bool));
+struct CheckDeadline((Option<crate::clock::Instant>, bool));
 
 impl CheckDeadline {
-    fn enter(deadline: Option<std::time::Instant>) -> Self {
+    fn enter(deadline: Option<crate::clock::Instant>) -> Self {
         Self(CHECK_DEADLINE.with(|c| c.replace((deadline, false))))
     }
 }
@@ -1965,7 +1965,7 @@ fn exact_final(
 /// answer once `deadline`, the calling solve's, passes.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn farkas_exact_open_by(
-    deadline: Option<std::time::Instant>,
+    deadline: Option<crate::clock::Instant>,
     y: &[f64],
     cols: &SparseCols,
     n: usize,
@@ -3664,7 +3664,7 @@ mod tests {
     fn a_passed_deadline_refuses_and_is_not_a_backoff_refusal_2676() {
         let (c, m, n, b, l, u) = probe();
         let y = vec![0.333_333_333_333_333_3, 0.666_666_666_666_666_7];
-        let past = Some(std::time::Instant::now() - std::time::Duration::from_millis(1));
+        let past = Some(crate::clock::Instant::now() - std::time::Duration::from_millis(1));
         for _ in 0..=BACKOFF_AFTER {
             assert!(!farkas_exact_open_by(past, &y, &c, n, m, &b, &l, &u));
         }
@@ -3679,7 +3679,8 @@ mod tests {
     /// attempt on the reference route).
     #[test]
     fn an_exact_elimination_stops_at_its_deadline_2676() {
-        use std::time::{Duration, Instant};
+        use crate::clock::Instant;
+        use std::time::Duration;
         // Dense, 53-bit entries: over the work caps after far longer than the deadline.
         let k = 120usize;
         let mut s = 0x9e37_79b9_7f4a_7c15u64;

@@ -16,9 +16,10 @@ use crate::bnb::convex_terms::ConvexTerms;
 use crate::bnb::milp_driver::{solve_milp_hooked, MilpResult, MilpStatus, MilpStop};
 use crate::bnb::spatial_solve::SolveOptions;
 use crate::clock;
+use crate::clock::Instant;
 use crate::lp::simplex::SimplexOptions;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// The tree is asked from this many nodes on, until this share of the time has gone: every
 /// solve starts a tree of its own, and a late one cannot make up for the one it replaces.

@@ -15,8 +15,9 @@ use discopt_core::bnb::spatial_build::{BuildRefusal, RefusalKind};
 use discopt_core::bnb::spatial_solve::{
     first_point, LocalSolver, Solution, SolveMethod, SolveOptions,
 };
+use discopt_core::clock::Instant;
 use discopt_core::expr::{ConstraintSense, ModelRepr, ObjectiveSense, VarType};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Time for the multipliers of a model without a time limit.
 const MULTIPLIER_TIME: Duration = Duration::from_secs(60);

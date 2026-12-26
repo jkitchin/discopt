@@ -22,8 +22,8 @@
 //! points that violate a row (the FBBT rules are outward-rounded), so a refuted
 //! value is infeasible, and a leaf is only a candidate.
 
+use crate::clock::Instant;
 use std::collections::VecDeque;
-use std::time::Instant;
 
 use crate::expr::{ConstraintSense, ExprArena, ExprId, ExprNode, ModelRepr, VarType};
 

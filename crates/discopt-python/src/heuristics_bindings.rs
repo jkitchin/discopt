@@ -76,7 +76,9 @@ pub fn feasibility_jump_rows_py<'py>(
                 "time_limit must be >= 0, got {t}"
             )))
         }
-        Some(t) => Some(std::time::Instant::now() + std::time::Duration::from_secs_f64(t)),
+        Some(t) => {
+            Some(discopt_core::clock::Instant::now() + std::time::Duration::from_secs_f64(t))
+        }
         None => None,
     };
     let out = feasibility_jump_rows(&rp, &ri, rv, lo, up, l, u, c, ii, st.as_deref(), deadline);
@@ -150,7 +152,9 @@ pub fn fix_and_propagate_rows_py<'py>(
                 "time_limit must be >= 0, got {t}"
             )))
         }
-        Some(t) => Some(std::time::Instant::now() + std::time::Duration::from_secs_f64(t)),
+        Some(t) => {
+            Some(discopt_core::clock::Instant::now() + std::time::Duration::from_secs_f64(t))
+        }
         None => None,
     };
     let out = py.allow_threads(|| {

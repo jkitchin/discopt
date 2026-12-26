@@ -932,7 +932,7 @@ pub fn feasibility_jump_rows(
     c: &[f64],
     is_int: &[bool],
     start: Option<&[f64]>,
-    deadline: Option<std::time::Instant>,
+    deadline: Option<crate::clock::Instant>,
 ) -> Option<(Vec<f64>, usize)> {
     check_rows(row_ptr, row_idx, row_val, lo, up, l, u, c, is_int);
     if let Some(s) = start {

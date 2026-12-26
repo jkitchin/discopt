@@ -15,10 +15,10 @@ use discopt_core::bnb::spatial_build::{BuildRefusal, RefusalKind};
 use discopt_core::bnb::spatial_solve::{
     check_nesting, Solution, SolveMethod, SolveOptions, SolveStatus,
 };
-use discopt_core::clock;
+use discopt_core::clock::{self, Instant};
 use discopt_core::expr::{ModelRepr, ObjectiveSense, VarInfo, VarType};
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// How far from 0 a coordinate starts that the model leaves open: `exp` and `log` overflow
 /// from far away.

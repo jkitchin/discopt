@@ -6,7 +6,7 @@
 //! against the points known from elsewhere.
 
 use crate::{columns, Constr, Model, ModelError, Outcome, Var};
-use std::time::Instant;
+use discopt_core::clock::Instant;
 
 /// How the multipliers of the next round are chosen. Every one of them gives a proven
 /// bound; they differ in how many rounds it takes.

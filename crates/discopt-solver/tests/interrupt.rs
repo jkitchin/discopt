@@ -1,10 +1,11 @@
 //! A flag raised while the root of a large model is at work.
 #![cfg(not(target_family = "wasm"))]
 
+use discopt_core::clock::Instant;
 use discopt_solver::{Expr, Model, ObjectiveSense, SolveStatus, VarType};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Set covering with random costs, linear, convex or concave by the sign of `squares`.
 /// The root alone takes seconds.

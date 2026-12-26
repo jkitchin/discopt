@@ -20,6 +20,7 @@ use discopt_core::bnb::spatial_solve::{
     check_nesting, Monitor, Solution, SolveMethod, SolveOptions, SolveStatus,
 };
 use discopt_core::clock;
+use discopt_core::clock::Instant;
 use discopt_core::expr::{ConstraintSense, ModelRepr, ObjectiveSense, VarType};
 use discopt_core::lp::basis::{AT_LOWER, AT_UPPER, BASIC};
 use discopt_core::lp::simplex::dual::solve_lp_warm_csc;
@@ -32,7 +33,7 @@ use num_traits::{Signed, ToPrimitive, Zero};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// The tolerance and the most pivots of an LP solved to a vertex.
 const VERTEX_TOL: f64 = 1e-9;

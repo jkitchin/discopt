@@ -31,8 +31,8 @@
 //! function with a domain; integer and binary bounds are snapped to integrality
 //! after each change.
 
+use crate::clock::Instant;
 use std::collections::VecDeque;
-use std::time::Instant;
 
 use super::fbbt::{
     any_formally_inverted, backward_propagate_counted, drop_unconfirmed_integer_cuts,

@@ -19,9 +19,9 @@
 //! polishes its continuous part and verifies every row, bound and integrality on the
 //! declared model before it may become an incumbent.
 
+use crate::clock::Instant;
 use crate::lp::highs_cutgen::domain::{BoundType, Domain, DomainChange, DomainModel, Reason};
 use std::sync::Arc;
-use std::time::Instant;
 
 /// Which dive [`fix_and_propagate_rows`] runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

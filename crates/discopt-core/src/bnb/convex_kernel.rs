@@ -665,7 +665,7 @@ impl ConvexKernelSpec {
         oa_tol: f64,
         max_oa_rounds: usize,
         opts: &SimplexOptions,
-        deadline: Option<std::time::Instant>,
+        deadline: Option<crate::clock::Instant>,
     ) -> ConvexNodeResult {
         self.solve_node_cut_until(lo, hi, oa_tol, max_oa_rounds, 0, opts, deadline)
     }
@@ -718,7 +718,7 @@ impl ConvexKernelSpec {
         max_oa_rounds: usize,
         max_sep_rounds: usize,
         opts: &SimplexOptions,
-        deadline: Option<std::time::Instant>,
+        deadline: Option<crate::clock::Instant>,
     ) -> ConvexNodeResult {
         self.solve_node_from(
             lo,
@@ -748,7 +748,7 @@ impl ConvexKernelSpec {
         max_oa_rounds: usize,
         max_sep_rounds: usize,
         opts: &SimplexOptions,
-        deadline: Option<std::time::Instant>,
+        deadline: Option<crate::clock::Instant>,
         parent: Option<&NodeCarry>,
         stall: StallLimits,
         int_tol: f64,
@@ -1238,7 +1238,7 @@ pub struct ConvexTreeConfig {
     /// fraction rounds to. Off is the rebuild at every node.
     pub inherit: bool,
     /// Optional wall-clock deadline.
-    pub deadline: Option<std::time::Instant>,
+    pub deadline: Option<crate::clock::Instant>,
     /// Optional known-feasible incumbent objective (model sense) to seed pruning.
     pub initial_incumbent: Option<f64>,
 }
@@ -1675,7 +1675,7 @@ impl ConvexKernelSpec {
     /// bound, branch on the most-fractional integer. Never reports `Optimal`
     /// unless the dual bound closes onto the incumbent within `gap_tol`.
     pub fn solve_tree(&self, config: &ConvexTreeConfig, opts: &SimplexOptions) -> ConvexTreeResult {
-        let start = std::time::Instant::now();
+        let start = crate::clock::Instant::now();
         // First-incumbent latency (measurement-only; unseeded runs). Records the
         // node index and wall-clock seconds when the tree first finds an incumbent.
         let seeded = config.initial_incumbent.is_some();
@@ -2341,7 +2341,7 @@ impl W0WarmLp {
         max_oa_rounds: usize,
         max_sep_rounds: usize,
         opts: &SimplexOptions,
-        deadline: Option<std::time::Instant>,
+        deadline: Option<crate::clock::Instant>,
     ) -> Option<(ConvexNodeResult, usize, usize)> {
         let mut pivots = 0usize;
         let mut new_tangents = 0usize;
@@ -2613,7 +2613,7 @@ impl ConvexKernelSpec {
                 continue;
             }
             // COLD: today's per-node pipeline (OA only).
-            let t0 = std::time::Instant::now();
+            let t0 = crate::clock::Instant::now();
             let cold = self.solve_node_cut(&lo, &hi, config.oa_tol, config.max_oa_rounds, 0, opts);
             let cold_us = t0.elapsed().as_secs_f64() * 1e6;
             if cold.status != LpStatus::Optimal {
@@ -2624,7 +2624,7 @@ impl ConvexKernelSpec {
                 .rows
                 .len()
                 .saturating_sub(self.le_rows.len() + self.eq_rows.len());
-            let t1 = std::time::Instant::now();
+            let t1 = crate::clock::Instant::now();
             // No deadline: this is the W2 A/B probe, which times cold vs warm on the
             // same box and must not have one arm cut short by a clock.
             let warm_res = warm.solve_node(
@@ -3145,7 +3145,7 @@ mod tests {
         let converged = spec.solve_node(&[0.0], &[10.0], 1e-9, 60, &opts());
         assert_eq!(converged.status, LpStatus::Optimal);
 
-        let past = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        let past = crate::clock::Instant::now() - std::time::Duration::from_secs(1);
         let stopped = spec.solve_node_until(&[0.0], &[10.0], 1e-9, 60, &opts(), Some(past));
         assert_eq!(stopped.status, LpStatus::Optimal);
 

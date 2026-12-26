@@ -32,11 +32,11 @@ use crate::bnb::spatial_build::{
     check_deadline, int_exp, iv_add, iv_call, iv_log, iv_mul, iv_power, widen_exact0, BuildRefusal,
     Canon, Func, Iv, Node, NodeId,
 };
+use crate::clock::Instant;
 use crate::expr::{ConstraintSense, ModelRepr, ObjectiveSense, VarType};
 use crate::presolve::directed::{add_down, sub_down};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::time::Instant;
 
 /// Cut coefficients this much smaller than the largest are folded into the constant.
 const TINY_COEFF: f64 = 1e-9;

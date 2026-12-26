@@ -43,7 +43,9 @@ use pyo3::types::{PyDict, PyList};
 /// is an already-elapsed deadline, i.e. "my budget is spent, return immediately",
 /// which is exactly what a caller whose outer deadline has passed means. Mirrors the
 /// validation in `spatial_bindings.rs`.
-pub(crate) fn parse_deadline(time_limit_s: Option<f64>) -> PyResult<Option<std::time::Instant>> {
+pub(crate) fn parse_deadline(
+    time_limit_s: Option<f64>,
+) -> PyResult<Option<discopt_core::clock::Instant>> {
     match time_limit_s {
         None => Ok(None),
         Some(seconds) if seconds == f64::INFINITY => Ok(None),
@@ -54,7 +56,7 @@ pub(crate) fn parse_deadline(time_limit_s: Option<f64>) -> PyResult<Option<std::
             let duration = std::time::Duration::try_from_secs_f64(seconds)
                 .map_err(|_| PyValueError::new_err("time_limit_s is too large"))?;
             Ok(Some(
-                std::time::Instant::now()
+                discopt_core::clock::Instant::now()
                     .checked_add(duration)
                     .ok_or_else(|| PyValueError::new_err("time_limit_s is too large"))?,
             ))

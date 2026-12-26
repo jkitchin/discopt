@@ -239,7 +239,7 @@ struct Seed {
     nseen: usize,
     queue_pruned: f64,
     progress: (f64, i64, i64),
-    search_t0: (std::time::Instant, f64),
+    search_t0: (crate::clock::Instant, f64),
     search: (f64, i64, u64),
     num_nodes: i64,
     base: Tally,
@@ -717,7 +717,7 @@ pub(super) fn run(
                     .name(format!("milp-tree-{w}"))
                     .stack_size(STACK)
                     .spawn_scoped(scope, move || {
-                        let _f = crate::clock::watch(flag);
+                        let _f = flag.watch();
                         worker(ctx, lim, seed, make_sub_mip, sh, w)
                     })
                     .expect("spawn a tree worker")
