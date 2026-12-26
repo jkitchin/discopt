@@ -60,13 +60,27 @@ class _StopAtFirstBound:
         return False
 
 
-def _route_stopped_early(monkeypatch, flag: str):
+def _route_stopped_early(monkeypatch, flag: str, in_tree: str):
+    from discopt.solvers import milp_simplex
     from discopt.solvers.oa import solve_lp_nlp_bb
 
+    solve_milp = milp_simplex.solve_milp
+    rounds = []
+
+    def small_budget(**kw):
+        # The engine's search with the convex terms (#2895) certifies this model in one
+        # round, before a hook is asked. A small node budget leaves its gap open.
+        rounds.append(kw.get("convex_terms") is not None)
+        return solve_milp(**{**kw, "max_nodes": 1} if in_tree == "1" else kw)
+
     monkeypatch.setenv(FLAG, flag)
+    monkeypatch.setenv("DISCOPT_OA_IN_TREE_TERMS", in_tree)
     hook = _StopAtFirstBound()
-    res = solve_lp_nlp_bb(_convex_layout_like(), time_limit=60.0, termination_hook=hook)
+    with monkeypatch.context() as patch:
+        patch.setattr(milp_simplex, "solve_milp", small_budget)
+        res = solve_lp_nlp_bb(_convex_layout_like(), time_limit=60.0, termination_hook=hook)
     assert hook.calls >= 1, "the hook never ran: the master never checked in"
+    assert rounds and set(rounds) == {in_tree == "1"}, "the other path ran"
     return res, hook
 
 
@@ -83,15 +97,18 @@ def test_flag_defaults_on_and_reads_per_call_with_an_opt_out(monkeypatch):
 
 
 @pytest.mark.smoke
-def test_uncertified_route_exit_claims_its_proven_bound(monkeypatch):
-    on, hook = _route_stopped_early(monkeypatch, "1")
+@pytest.mark.parametrize("in_tree", ["0", "1"], ids=["rounds", "in_tree_terms"])
+def test_uncertified_route_exit_claims_its_proven_bound(monkeypatch, in_tree):
+    on, hook = _route_stopped_early(monkeypatch, "1", in_tree)
     assert hook.stopped_at is not None
     assert on.gap_certified is False, "the probe must leave the gap open"
     assert on.bound is not None
     assert on.mip_nlp_trace["bound_validity"] == "global"
     assert on.bound_valid is True and on.bound_source == "bnb_tree"
 
-    off, _ = _route_stopped_early(monkeypatch, "0")
+    assert on.bound == hook.stopped_at <= on.objective
+
+    off, _ = _route_stopped_early(monkeypatch, "0", in_tree)
     assert off.gap_certified is False and off.bound is not None
     assert off.mip_nlp_trace["bound_validity"] == "global"
     assert off.bound_valid is False and off.bound_source is None

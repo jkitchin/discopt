@@ -24,7 +24,7 @@ import os
 import time
 from collections.abc import Iterable, Sequence
 from dataclasses import replace
-from typing import Callable, NamedTuple, Optional, Union, cast
+from typing import Any, Callable, NamedTuple, Optional, Union, cast
 
 import numpy as np
 import scipy.sparse as sp
@@ -1374,6 +1374,19 @@ _PROBE_FINAL_STATUSES = frozenset(
 )
 
 
+def _decertified() -> Optional[str]:
+    """Why the last driver solve on this thread is not certified, if it says so."""
+    from discopt._rust import milp_last_solve_stats
+
+    return cast(Optional[str], (milp_last_solve_stats() or {}).get("decertified"))
+
+
+def terms_unmet(res: MILPResult) -> bool:
+    """Whether a :func:`solve_milp` search with ``convex_terms`` finished on a point that
+    misses them (#2895). Its bound is final: more nodes cannot raise it."""
+    return bool((res.callback_stats or {}).get("convex_terms_unmet"))
+
+
 class _StdForm(NamedTuple):
     """The engine's standard form ``[A_ub | I] z = b``, built column-major.
 
@@ -1699,6 +1712,7 @@ def solve_milp(
     objective_cutoff: Optional[float] = None,
     relaxable_ub_rows: Optional[np.ndarray] = None,
     tree_threads: int = 1,
+    convex_terms: Optional[dict[str, Any]] = None,
 ) -> MILPResult:
     """Solve ``min c^T x  s.t.  A_ub x <= b_ub, A_eq x == b_eq, bounds, integrality``
     with the Rust warm-started-simplex B&B.
@@ -1756,6 +1770,14 @@ def solve_milp(
     ``tree_threads`` (#2868, #2895) is the number of threads of the tree search, 1 unless
     asked for. The same number gives the same tree on every run. Only the main thread's
     adopted points and the final one reach ``incumbent_pool`` once the search has forked.
+
+    ``convex_terms`` (#2895, ``SeparableEpigraph.engine_terms``) gives the search convex
+    constraints that the rows only linearize. It adds their tangents where one of its
+    points violates them. The bound is one of a relaxation, always. ``OPTIMAL`` means that
+    ``x`` satisfies them to 1e-6 relative; a finished search whose point misses them, and
+    that no further tangent cuts off, is ``ITERATION_LIMIT`` with
+    ``callback_stats["convex_terms_unmet"]`` set. Points of ``solution_pool`` can miss
+    them too, so the caller must check every point it uses.
     """
     if objective_cutoff is not None and mip_start is not None:
         raise ValueError("pass objective_cutoff or mip_start, not both")
@@ -1835,6 +1857,7 @@ def solve_milp(
                 **pool_kwargs,
                 **cutoff_kwargs,
                 **({} if relaxable_std is None else {"relaxable_rows": relaxable_std}),
+                **({} if convex_terms is None else {"convex_terms": convex_terms}),
                 **cut_kwargs,
             )
         status, x_full, obj, bound, nodes, _iters = out[:6]
@@ -1917,6 +1940,11 @@ def solve_milp(
             node_count=int(nodes),
             solution_pool=pool,
             solution_pool_objectives=pool_obj,
+            callback_stats=(
+                {"convex_terms_unmet": True}
+                if convex_terms is not None and _decertified() == "convex_terms_unmet"
+                else None
+            ),
         )
 
     seed0 = None
@@ -1951,7 +1979,7 @@ def solve_milp(
         budget=_left(),
         seed=seed0,
     )
-    if probe.status in _PROBE_FINAL_STATUSES:
+    if probe.status in _PROBE_FINAL_STATUSES or terms_unmet(probe):
         # The cheap budget proved it. This is the tls2 class, and it is the
         # common case — escalating here would be pure overhead.
         return probe
@@ -2058,7 +2086,7 @@ def _merge_escalation(probe: MILPResult, second: MILPResult) -> MILPResult:
             )
             return replace(probe, node_count=probe.node_count + second.node_count)
 
-    if second.status in _PROBE_FINAL_STATUSES:
+    if second.status in _PROBE_FINAL_STATUSES or terms_unmet(second):
         return replace(second, node_count=probe.node_count + second.node_count)
 
     bounds = [b for b in (probe.bound, second.bound) if b is not None]

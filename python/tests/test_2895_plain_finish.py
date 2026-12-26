@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import itertools
 import math
-from types import SimpleNamespace
 
 import discopt.modeling as dm
 import discopt.solvers.oa as oa
@@ -21,7 +20,7 @@ import numpy as np
 import pytest
 import scipy.sparse as sp
 from discopt import Model
-from discopt.solvers import SolveStatus, milp_simplex
+from discopt.solvers import MILPResult, SolveStatus, milp_simplex
 
 FLAG = "DISCOPT_LP_NLP_BB_PLAIN_FINISH"
 
@@ -119,7 +118,7 @@ class _Milp:
         self.calls.append((int(kw["max_nodes"]), int(kw["max_improving_sols"])))
         r = {"x": None, "bound": -10.0, "node_count": 5, "solution_pool": None}
         r.update(self.results.pop(0))
-        return SimpleNamespace(**r)
+        return MILPResult(**r)
 
 
 @pytest.mark.smoke
@@ -270,8 +269,6 @@ def test_below_the_trigger_the_search_is_the_flag_off_search(monkeypatch):
 
 @pytest.mark.smoke
 def test_a_dead_end_resumes_the_lazy_tree(monkeypatch, fire_at_once):
-    from discopt.solvers import MILPResult
-
     def dead_end(*_a, **_k):
         return (
             MILPResult(status=SolveStatus.ITERATION_LIMIT, bound=None, node_count=0),

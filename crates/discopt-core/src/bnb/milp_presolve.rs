@@ -558,6 +558,43 @@ pub struct Presolved {
 }
 
 impl Presolved {
+    /// Every original column as `scale * reduced + offset`, exact for the columns in
+    /// `locked` ([`presolve_locked`] fixes or keeps them, never substitutes them); the
+    /// entries of other removed columns are meaningless.
+    pub fn column_map(&self, locked: &[bool]) -> Vec<crate::bnb::convex_terms::ColMap> {
+        use crate::bnb::convex_terms::{ColMap, NONE};
+        let n = locked.len();
+        let fixed = self.postsolve(&vec![0.0; self.keep_cols.len()], n);
+        let mut map: Vec<ColMap> = fixed
+            .iter()
+            .map(|&v| ColMap {
+                col: NONE,
+                scale: 0.0,
+                off: v,
+            })
+            .collect();
+        for (k, &j) in self.keep_cols.iter().enumerate() {
+            map[j] = ColMap {
+                col: k,
+                scale: self.col_scale[k],
+                off: self.col_offset[k],
+            };
+        }
+        for op in &self.ops {
+            let gone: &[usize] = match op {
+                PostOp::Subst { s, .. } | PostOp::Agg { s, .. } => &[*s],
+                PostOp::Forcing { j, .. } | PostOp::Fm { j, .. } | PostOp::Slack { j, .. } => &[*j],
+                PostOp::Split { j, k, .. } => &[*j, *k],
+                PostOp::Fix(..) | PostOp::Scale { .. } | PostOp::Affine { .. } => &[],
+            };
+            assert!(
+                gone.iter().all(|&j| !locked[j]),
+                "presolve eliminated a locked column: {op:?}"
+            );
+        }
+        map
+    }
+
     /// Original-space point from a reduced-space point.
     pub fn postsolve(&self, x_red: &[f64], n_orig: usize) -> Vec<f64> {
         let mut x = vec![0.0; n_orig];
@@ -1201,6 +1238,11 @@ struct Work {
     /// Run the aggregator after the pass's row sweep instead of inside it
     /// ([`doubletons_first_enabled`]).
     doubletons_first: bool,
+    /// Per column: held by constraints the rows do not show ([`presolve_locked`]). Such a
+    /// column is never eliminated by a substitution, and no rule whose argument moves it
+    /// (or lets it re-optimize) uses it; what holds at every feasible point of the rows
+    /// (propagation, forcing rows, probing) still applies.
+    locked: Vec<bool>,
 }
 
 #[cfg(test)]
@@ -1294,6 +1336,7 @@ impl Work {
             eq_err: vec![0.0; f.rows.len()],
             carry: vec![[(0.0, 0.0); 3]; f.rows.len()],
             doubletons_first: doubletons_first_enabled(),
+            locked: vec![false; f.n],
         }
     }
 
@@ -1557,6 +1600,9 @@ impl Work {
         } else {
             (j2, a2, j1, a1)
         };
+        if self.locked[s] {
+            return false;
+        }
         let mut rhs = rhs0;
         if self.is_int[s] {
             // Both integer: x_s = rhs/a - (b/a) x_t must be integral for integral x_t.
@@ -2034,7 +2080,7 @@ impl Work {
         let feastol = self.mip_feastol;
         let accept = |v: f64| v == 0.0 || (v.abs() >= 1.0 / MAX_COEF && v.abs() <= MAX_COEF);
         let is_candidate = |w: &Work, col: usize| -> bool {
-            if !w.col_alive[col] || w.is_int[col] || w.c[col] != 0.0 {
+            if !w.col_alive[col] || w.is_int[col] || w.c[col] != 0.0 || w.locked[col] {
                 return false;
             }
             // The first entry of `col` in each of its live rows (`col_entries_alive`),
@@ -2401,7 +2447,7 @@ impl Work {
             if k % 64 == 0 && self.out_of_time() {
                 break;
             }
-            if !self.col_alive[k] || self.is_int[k] || tainted[k] {
+            if !self.col_alive[k] || self.is_int[k] || tainted[k] || self.locked[k] {
                 continue;
             }
             let mut ek: Vec<(usize, f64)> = Vec::new();
@@ -2719,7 +2765,7 @@ impl Work {
             subs.push((s.substcol, s.replace.c(), off, sc));
         }
         for (sc, t, c0, f) in subs {
-            if sc == t || !self.col_alive[sc] || !self.col_alive[t] {
+            if sc == t || !self.col_alive[sc] || !self.col_alive[t] || self.locked[sc] {
                 continue;
             }
             // x_t's range from x_s's bounds: l_s <= c0 + f x_t <= u_s.
@@ -3543,6 +3589,9 @@ impl Work {
         cand.sort_by_key(|&p| (self.is_int[ri[p]], self.col_rows[ri[p]].len()));
         for p in cand {
             let (s, a) = (ri[p], rv[p]);
+            if self.locked[s] {
+                continue;
+            }
             // `is_noise(r, a)`, with the row maximum it would recompute (same values,
             // same order) taken from `row_max`.
             if a.abs() <= SMALL_MATRIX_VALUE || a.abs() <= NOISE_REL * row_max {
@@ -3799,7 +3848,7 @@ impl Work {
         }
         let base = self.is_int.clone();
         for s in 0..self.n {
-            if !self.col_alive[s] || base[s] {
+            if !self.col_alive[s] || base[s] || self.locked[s] {
                 continue;
             }
             let bound_ok = |v: f64| !v.is_finite() || integral(v);
@@ -5079,7 +5128,7 @@ impl Work {
             if j % 64 == 0 && self.out_of_time() {
                 return changed;
             }
-            if !self.col_alive[j] || self.l[j] == self.u[j] {
+            if !self.col_alive[j] || self.l[j] == self.u[j] || self.locked[j] {
                 continue;
             }
             // Shortest alive row of j, scanned in `col_rows` order as before; row
@@ -5102,7 +5151,7 @@ impl Work {
             let Some(br) = best else { continue };
             let cands: Vec<usize> = self.rows[br].0.clone();
             for k in cands {
-                if k == j || !self.col_alive[k] || !self.col_alive[j] {
+                if k == j || !self.col_alive[k] || !self.col_alive[j] || self.locked[k] {
                     continue;
                 }
                 // HiGHS `varsHaveSameType`: mixed pairs only for the fixing routes below.
@@ -5421,7 +5470,7 @@ impl Work {
             }
         }
         for j in 0..self.n {
-            if !self.col_alive[j] || entries[j].is_empty() {
+            if !self.col_alive[j] || entries[j].is_empty() || self.locked[j] {
                 continue;
             }
             entries[j].sort_by_key(|e| e.0);
@@ -5708,7 +5757,7 @@ impl Work {
             if k % 64 == 0 && self.out_of_time() {
                 return false;
             }
-            if !self.col_alive[k] || self.is_int[k] {
+            if !self.col_alive[k] || self.is_int[k] || self.locked[k] {
                 continue;
             }
             let ek = col_entries(self, k);
@@ -5787,7 +5836,7 @@ impl Work {
             if j % 64 == 0 && self.out_of_time() {
                 return changed;
             }
-            if !self.col_alive[j] {
+            if !self.col_alive[j] || self.locked[j] {
                 continue;
             }
             let ej = col_entries(self, j);
@@ -5884,7 +5933,7 @@ impl Work {
         for j in 0..self.n {
             let declared_int =
                 self.is_int[j] && !(self.implicit_int_as_highs && self.implicit_int[j]);
-            if !self.col_alive[j] || declared_int || self.c[j] != 0.0 {
+            if !self.col_alive[j] || declared_int || self.c[j] != 0.0 || self.locked[j] {
                 continue;
             }
             let mut it = self.col_rows[j]
@@ -6186,7 +6235,7 @@ impl Work {
             (cnt, row)
         };
         let is_singleton = |w: &Work, j: usize| -> bool {
-            w.col_alive[j] && w.l[j] != w.u[j] && alive_count(w, j).0 == 1
+            w.col_alive[j] && !w.locked[j] && w.l[j] != w.u[j] && alive_count(w, j).0 == 1
         };
         // computeCandidates.
         #[allow(clippy::type_complexity)]
@@ -6347,7 +6396,7 @@ impl Work {
             if j % 256 == 0 && self.out_of_time() {
                 break;
             }
-            if !self.col_alive[j] || self.c[j] != 0.0 {
+            if !self.col_alive[j] || self.c[j] != 0.0 || self.locked[j] {
                 continue;
             }
             for dir in [-1.0f64, 1.0] {
@@ -6848,7 +6897,7 @@ impl Work {
             return changed;
         }
         for j in 0..self.n {
-            if !self.col_alive[j] {
+            if !self.col_alive[j] || self.locked[j] {
                 continue;
             }
             // Directions in which the rows allow x_j to move freely.
@@ -7141,6 +7190,9 @@ impl Work {
                 }) else {
                     continue;
                 };
+                if (0..len).any(|p| p != pb && self.locked[ri[p]]) {
+                    continue;
+                }
                 let (b, ab, lb) = (ri[pb], rv[pb], self.l[ri[pb]]);
                 // x_i = c0 + f x_b for every other column, from the bounds as they are.
                 let subs: Vec<(usize, f64, f64)> = (0..len)
@@ -7622,7 +7674,39 @@ pub fn presolve_until(
     sparsify: bool,
     deadline: Option<std::time::Instant>,
 ) -> Presolved {
-    presolve_impl(
+    presolve_locked(
+        f,
+        feastol,
+        max_passes,
+        implied_int,
+        sparsify,
+        deadline,
+        None,
+    )
+}
+
+/// [`presolve_until`] of a model with constraints beside its rows on the `locked` columns
+/// (`bnb::convex_terms`): valid for the model with them, whatever they are.
+///
+/// Two kinds of reduction are not valid then, and are kept off those columns. One argues
+/// that some optimal solution has a property, by moving columns (dual fixing, dominated
+/// and parallel columns, stuffing, forcing columns, Fourier-Motzkin, implied integers from
+/// intervals, inequalities turned into equations): it may move only columns that no hidden
+/// constraint holds. The other removes a column by substitution, after which a hidden
+/// constraint on it could not be written on one column any more. So a locked column is
+/// either kept, `x = col_scale x' + col_offset`, or fixed at a value every feasible point
+/// has ([`Presolved::column_map`]). HiGHS's dual-fix probing is off: it counts row locks.
+#[allow(clippy::too_many_arguments)]
+pub fn presolve_locked(
+    f: &RowForm,
+    feastol: f64,
+    max_passes: usize,
+    implied_int: bool,
+    sparsify: bool,
+    deadline: Option<std::time::Instant>,
+    locked: Option<&[bool]>,
+) -> Presolved {
+    presolve_impl_locked(
         f,
         feastol,
         max_passes,
@@ -7631,9 +7715,10 @@ pub fn presolve_until(
         deadline,
         true,
         presolve_probing_enabled(),
-        presolve_dual_fix_probing_enabled(),
+        presolve_dual_fix_probing_enabled() && locked.is_none(),
         presolve_dual_implied_eq_enabled(),
         None,
+        locked,
     )
 }
 
@@ -8013,6 +8098,7 @@ fn presolve_probing_repeat_enabled() -> bool {
 
 /// `doubletons_first`: the aggregator order, `None` for [`doubletons_first_enabled`].
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 fn presolve_impl(
     f: &RowForm,
     feastol: f64,
@@ -8026,7 +8112,42 @@ fn presolve_impl(
     dual_implied_eq: bool,
     doubletons_first: Option<bool>,
 ) -> Presolved {
+    presolve_impl_locked(
+        f,
+        feastol,
+        max_passes,
+        implied_int,
+        sparsify,
+        deadline,
+        cache_implied_free,
+        probing,
+        probing_dual_fix,
+        dual_implied_eq,
+        doubletons_first,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn presolve_impl_locked(
+    f: &RowForm,
+    feastol: f64,
+    max_passes: usize,
+    implied_int: bool,
+    sparsify: bool,
+    deadline: Option<std::time::Instant>,
+    cache_implied_free: bool,
+    probing: bool,
+    probing_dual_fix: bool,
+    dual_implied_eq: bool,
+    doubletons_first: Option<bool>,
+    locked: Option<&[bool]>,
+) -> Presolved {
     let mut w = Work::new(f, feastol);
+    if let Some(k) = locked {
+        assert_eq!(k.len(), f.n, "locked columns of another model");
+        w.locked.copy_from_slice(k);
+    }
     w.dual_implied_eq = dual_implied_eq;
     w.forcing_cols_on = FORCING_COLS_TEST
         .with(|t| t.get())

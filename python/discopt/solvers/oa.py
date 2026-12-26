@@ -7441,6 +7441,9 @@ _PLAIN_FINISH_NLP_RESERVE_SHARE = 0.03
 #: #2895: tangents per univariate term, evenly spaced over its argument's range, that the
 #: first round's master starts with.
 _PLAIN_FINISH_GRID = 16
+#: #2895: the same for a term only constraint rows use, when the engine adds tangents in its
+#: tree. Most rows bind nowhere near a given node; every tangent slows every node LP.
+_PLAIN_FINISH_ROW_GRID = 4
 #: #2895: the same for an indicator-coupled square (``_PerspectiveEpigraph``).
 _PLAIN_FINISH_PERSPECTIVE_GRID = 8
 #: #2895: terms whose argument has no finite range in the box get one from two LPs each,
@@ -7498,6 +7501,25 @@ def _lp_nlp_bb_plain_finish_enabled() -> bool:
     )
 
 
+def _oa_in_tree_terms_enabled() -> bool:
+    """``DISCOPT_OA_IN_TREE_TERMS`` (#2895, default ON; ``=0`` opts out).
+
+    A plain round (:func:`_run_plain_finish`) bounds the master's tangents as they were
+    when it started; the next one adds what its points violated and searches a new tree.
+    ON, the engine gets the terms themselves (``solve_milp(convex_terms=...)``) and adds
+    tangents inside the tree, so one tree does the work of all rounds.
+
+    The 164 MINLPLib models it reaches, 30 s, one thread, ON vs OFF: certified 115 vs 109,
+    0 false bounds, 24 % less time on the 108 both certify (performance-plan section 243)."""
+    return os.environ.get("DISCOPT_OA_IN_TREE_TERMS", "1").strip().lower() not in (
+        "0",
+        "",
+        "false",
+        "no",
+        "off",
+    )
+
+
 def _plain_finish_declined(
     *,
     first_bound: float,
@@ -7541,6 +7563,7 @@ def _run_plain_finish(
     deadline: float,
     gap_tolerance: float,
     relaxable: Optional[Callable[["_MasterMILPData"], np.ndarray]] = None,
+    convex_terms: Optional[Callable[["_MasterMILPData"], dict[str, Any]]] = None,
     first_point_nodes: int = _PLAIN_FINISH_FIRST_POINT_NODES,
 ) -> tuple["MILPResult", dict[str, object]]:
     """Finish the LP/NLP-BB master by plain MILP solves (#2895).
@@ -7552,13 +7575,15 @@ def _run_plain_finish(
     engine's presolve, symmetry handling and root restarts off. ``checkin(bound, nodes)`` sees
     the best bound so far after every round and returns True to stop. ``relaxable(master)``
     marks the rows whose rounding-size entries may be relaxed (#2223); without it such an
-    entry costs the round its bound. A round without an incumbent stops after
+    entry costs the round its bound. ``convex_terms(master)`` are the univariate terms the
+    engine linearizes further inside its tree. A round without an incumbent stops after
     ``first_point_nodes``. Every round's
     master is a relaxation of the same problem, so the largest round bound is valid.
     """
     from discopt.solver import _milp_tree_threads
     from discopt.solvers import MILPResult, SolveStatus
     from discopt.solvers.milp_simplex import solve_milp as _plain_milp
+    from discopt.solvers.milp_simplex import terms_unmet
 
     # The engine's own setting for a pure MILP; the rounds are off under ``deterministic``.
     tree_threads = _milp_tree_threads()
@@ -7597,6 +7622,7 @@ def _run_plain_finish(
             objective_cutoff=(round_cutoff := cutoff()),
             relaxable_ub_rows=None if relaxable is None else relaxable(master),
             tree_threads=tree_threads,
+            convex_terms=None if convex_terms is None else convex_terms(master),
         )
         nodes += int(res.node_count or 0)
         cast(list, stats["round_log"]).append(
@@ -7632,7 +7658,8 @@ def _run_plain_finish(
             stats["exit"] = "checkin"
             break
         ints = None
-        if res.status == SolveStatus.OPTIMAL and res.x is not None:
+        finished = res.status == SolveStatus.OPTIMAL or terms_unmet(res)
+        if finished and res.x is not None:
             is_int = np.asarray(master.integrality) > 0
             ints = np.round(np.asarray(res.x, dtype=np.float64).ravel()[is_int])
         stuck = (
@@ -7647,7 +7674,12 @@ def _run_plain_finish(
         if repeats >= _PLAIN_FINISH_REPEATS:
             stats["exit"] = "repeated_assignment"
             break
-        if seeking_point and res.status == SolveStatus.ITERATION_LIMIT and not added:
+        if (
+            seeking_point
+            and res.status == SolveStatus.ITERATION_LIMIT
+            and not finished
+            and not added
+        ):
             # The next round would repeat this one. With no point at all, ask for the
             # first one whatever it takes (#2487); with points the separator could not
             # cut, look further.
@@ -10585,6 +10617,8 @@ def solve_lp_nlp_bb(
         )
 
         finishing[0] = True
+        in_tree_terms = separable is not None and _oa_in_tree_terms_enabled()
+        plain_finish_stats["in_tree_terms"] = in_tree_terms
         if perspective_master and perspective_epigraph is not None:
             from discopt._relax.perspective import semicontinuous_upper_bounds
 
@@ -10595,6 +10629,19 @@ def solve_lp_nlp_bb(
         def _finish_row_count() -> int:
             return len(oa_A_rows) + (0 if separable is None else separable.offered)
 
+        def _offer_master_point(master_x: np.ndarray) -> None:
+            """The engine's point itself, when it beats the fixed NLP's: it satisfies the
+            convex terms already, and an interior point solve of its assignment can end a
+            little above it (1.2500129 against 1.25)."""
+            x = np.asarray(master_x[:n_vars], dtype=np.float64).copy()
+            x[decomp.int_indices] = np.round(x[decomp.int_indices])
+            obj = float(evaluator.evaluate_objective(x))
+            if not math.isfinite(obj) or (incumbent_obj is not None and obj >= incumbent_obj):
+                return
+            # Checked first: ``accept_incumbent`` keeps a refused point for later repair.
+            if _exit_verified_incumbent(model, x, obj, obj_sign, warn=False)[2] is None:
+                accept_incumbent(x, obj)
+
         def _finish_separate(master_x: np.ndarray) -> bool:
             before = _finish_row_count()
             if separable is not None:
@@ -10603,6 +10650,8 @@ def solve_lp_nlp_bb(
             lazy_callback(master_x)
             node_callback(master_x)
             pending_offer[0] = None
+            if in_tree_terms:
+                _offer_master_point(master_x)
             return _finish_row_count() > before
 
         def _finish_linearize(master_x: np.ndarray) -> bool:
@@ -10661,13 +10710,21 @@ def solve_lp_nlp_bb(
                 if v is not None and math.isfinite(v)
             )
             target = 0.5 * gap_tolerance * scale
-            plain_finish_stats["grid"] = separable.add_grid(_PLAIN_FINISH_GRID, target=target)
+            plain_finish_stats["grid"] = separable.add_grid(
+                _PLAIN_FINISH_GRID,
+                target=0.0 if in_tree_terms else target,
+                in_rows=_PLAIN_FINISH_ROW_GRID if in_tree_terms else None,
+            )
         n_linear_ub = sum(1 for sense in decomp.linear_senses if sense in ("<=", ">="))
 
         def _derived_rows(built: "_MasterMILPData") -> np.ndarray:
             """Every row the route wrote itself; its points go through the fixed NLP."""
             n_ub = 0 if built.A_ub is None else int(built.A_ub.shape[0])
             return np.arange(n_ub) >= n_linear_ub
+
+        def _engine_terms(built: "_MasterMILPData") -> dict[str, Any]:
+            assert separable is not None and built.separable_start is not None
+            return separable.engine_terms(built.separable_start)
 
         finish_run, ran_stats = _run_plain_finish(
             lambda: _master_from_pool(tree_fractional),
@@ -10683,6 +10740,7 @@ def solve_lp_nlp_bb(
             deadline=t_start + float(time_limit),
             gap_tolerance=gap_tolerance,
             relaxable=_derived_rows if _oa_master_relax_cut_noise_enabled() else None,
+            convex_terms=_engine_terms if in_tree_terms else None,
             # A block master is close to the problem from its first round on: finish it.
             first_point_nodes=1_000_000 if separable_master else _PLAIN_FINISH_FIRST_POINT_NODES,
         )

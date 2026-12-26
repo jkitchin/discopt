@@ -1032,6 +1032,7 @@ pub(super) fn milp_options(
         node_hook_cut_cap: 0,
         root_cut_time_s: Some(time_limit_s.map_or(15.0, |t| (0.25 * t).clamp(0.5, 15.0))),
         root_cut_noinc_time_s: None,
+        convex_terms: None,
         root_cut_prune: true,
         relaxable_rows: Some(cut_rows),
         caller_rechecks_points: false,

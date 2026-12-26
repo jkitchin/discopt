@@ -231,6 +231,7 @@ struct Seed {
     hsep: Option<crate::lp::highs_cutgen::bridge::RootSeparation>,
     hsep_ids: std::collections::HashMap<Vec<(u32, i64)>, i32>,
     hsep_iters: i64,
+    term_done: std::collections::HashSet<Vec<i64>>,
     shadow: Option<SymShadow>,
     node_simplex: Option<SimplexOptions>,
     root_obj: f64,
@@ -250,7 +251,11 @@ struct Seed {
 impl Seed {
     fn of(env: &HighsEnv<'_, '_>, search: &Search, ml: &MainLoop, w: usize) -> Self {
         Seed {
-            eval: env.eval.clone(),
+            // The points waiting for a repair stay with the calling worker.
+            eval: HighsEval {
+                term_points: Vec::new(),
+                ..env.eval.clone()
+            },
             pc: env.pc.clone(),
             best: env.best.clone(),
             pool: env.pool.clone(),
@@ -263,6 +268,7 @@ impl Seed {
             hsep: env.hsep.as_deref().cloned(),
             hsep_ids: env.hsep_ids.clone(),
             hsep_iters: env.hsep_iters,
+            term_done: env.term_done.clone(),
             shadow: env.shadow.clone(),
             node_simplex: env.node_simplex.clone(),
             root_obj: env.root_obj,
@@ -810,6 +816,7 @@ fn worker(
         env.hsep = hsep.as_mut();
         env.hsep_ids = seed.hsep_ids;
         env.hsep_iters = seed.hsep_iters;
+        env.term_done = seed.term_done;
         env.shadow = seed.shadow;
         env.node_simplex = seed.node_simplex;
         env.root_obj = seed.root_obj;

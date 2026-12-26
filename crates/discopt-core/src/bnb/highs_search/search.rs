@@ -942,6 +942,10 @@ impl Search {
                 return r;
             }
             let r = self.branch(env);
+            if r == NodeResult::Open {
+                // The committed child must be evaluated again (`HighsEval::held`).
+                continue;
+            }
             if r != NodeResult::Branched {
                 return r;
             }
