@@ -23,6 +23,7 @@
 //! neighbouring integers instead: at every integer that lies below the function, and
 //! between the two no tangent is as high. For a binary it is the term itself.
 
+use crate::bnb::convex_terms::{ColMap, ConvexTerms, Sum, Term, TermKind};
 use crate::bnb::curvature::Few;
 use crate::bnb::elementary::Elementary;
 use crate::bnb::mccormick_patch::Curv as Shape;
@@ -633,6 +634,9 @@ struct Atom {
     switch: Option<(usize, f64)>,
 }
 
+/// A bound this far out is none.
+const OPEN: f64 = 1e19;
+
 /// The least share of a binary at which [`ConvexModel::cuts`] divide by it.
 const LEAST_SHARE: f64 = 1e-4;
 
@@ -1237,6 +1241,128 @@ impl ConvexModel {
             cut.slopes.iter().for_each(|&(j, v)| add(j, v));
         }
         self.rounded(constant, slopes.into_iter().collect(), |_| 0.0)
+    }
+
+    /// The atoms that are one power, exponential or logarithm of a linear form, for the MILP
+    /// engine to cut inside its tree ([`crate::bnb::convex_terms`], #2895), with the rows and
+    /// the objective they enter; and whether that is every atom. Any other atom is a column
+    /// like the variables there. `None` without one of the first kind.
+    ///
+    /// [`Self::prove`] found each convex on the box; so is every tangent at an argument within
+    /// `lo..hi`, and the engine takes no other.
+    pub(super) fn engine_terms(&self) -> Option<(ConvexTerms, bool)> {
+        let made: Vec<Option<(Term, f64)>> =
+            (0..self.atoms.len()).map(|k| self.engine_term(k)).collect();
+        let mut place = vec![None; made.len()];
+        let mut terms = Vec::new();
+        for (k, (term, _)) in made
+            .iter()
+            .enumerate()
+            .filter_map(|(k, t)| Some((k, t.as_ref()?)))
+        {
+            place[k] = Some(terms.len());
+            terms.push(term.clone());
+        }
+        if terms.is_empty() {
+            return None;
+        }
+        let sum = |row: &[(usize, f64)], rhs: Option<f64>| {
+            // The engine's tolerance is an absolute one.
+            let scale = 1.0 / rhs.map_or(1.0, |r| r.abs().max(1.0));
+            let (mut own, mut lin) = (Vec::new(), Vec::new());
+            for &(j, a) in row {
+                let k = j.checked_sub(self.n_vars).filter(|_| a > 0.0);
+                match k.and_then(|k| Some((place[k]?, made[k].as_ref()?.1))) {
+                    Some((i, weight)) => own.push((i, a * weight * scale)),
+                    None => lin.push((j, a * scale)),
+                }
+            }
+            let rhs = rhs.map(|r| r * scale);
+            (!own.is_empty()).then_some(Sum {
+                terms: own,
+                lin,
+                rhs,
+            })
+        };
+        let mut sums: Vec<Sum> = (self.rows.iter())
+            .filter(|r| !r.eq)
+            .filter_map(|r| sum(&r.terms, Some(r.rhs)))
+            .collect();
+        sums.extend(sum(&self.cost, None));
+        // One whose column others read has to hold by itself.
+        let read: BTreeSet<usize> = self.atoms.iter().flat_map(|a| a.parts.clone()).collect();
+        sums.extend(read.into_iter().filter_map(|k| {
+            let (i, weight) = (place[k]?, made[k].as_ref()?.1);
+            Some(Sum {
+                terms: vec![(i, weight)],
+                lin: vec![(self.n_vars + k, -1.0)],
+                rhs: Some(0.0),
+            })
+        }));
+        let all = terms.len() == made.len();
+        let n = self.lo.len();
+        Some((ConvexTerms { n, terms, sums }, all))
+    }
+
+    /// Whether the objective has the column of atom `k`.
+    pub(super) fn in_cost(&self, k: usize) -> bool {
+        self.cost
+            .iter()
+            .any(|&(j, a)| j == self.n_vars + k && a != 0.0)
+    }
+
+    /// Atom `k` as `weight` times a term of the MILP engine.
+    pub(super) fn engine_term(&self, k: usize) -> Option<(Term, f64)> {
+        let &[(c, id)] = self.atoms[k].terms.as_slice() else {
+            return None;
+        };
+        let (kind, power, base) = match self.nodes[id] {
+            Node::Pow(b, p) => (TermKind::Power, p, b),
+            Node::Call(Func::Sqrt, b) => (TermKind::Power, 0.5, b),
+            Node::Call(Func::Exp, b) => (TermKind::Exp, 0.0, b),
+            Node::Call(Func::Log, b) => (TermKind::Log, 0.0, b),
+            _ => return None,
+        };
+        let (arg, cons) = match &self.nodes[base] {
+            Node::Var(j) => (vec![(*j, 1.0)], 0.0),
+            Node::Sum(terms, cons) => {
+                let column = |&(a, ch): &(f64, NodeId)| match self.nodes[ch] {
+                    Node::Var(j) => Some((j, a)),
+                    _ => None,
+                };
+                (terms.iter().map(column).collect::<Option<Vec<_>>>()?, *cons)
+            }
+            _ => return None,
+        };
+        let (mut lo, mut hi, mut mag) = (cons, cons, cons.abs());
+        for &(j, a) in &arg {
+            let (l, u) = (self.lo[j], self.hi[j]);
+            let (l, u) = if a > 0.0 { (l, u) } else { (u, l) };
+            (lo, hi) = (add_down(lo, a * l), -add_down(-hi, -(a * u)));
+            // An open side has no size to round.
+            let size = [l, u].map(|v| if v.abs() < OPEN { v.abs() } else { 0.0 });
+            mag += a.abs() * size[0].max(size[1]);
+        }
+        let (weight, slack) = (c.abs(), self.atoms[k].slack);
+        if slack != 0.0 || !(weight.is_finite() && weight > 0.0 && mag.is_finite()) {
+            return None;
+        }
+        let term = Term {
+            kind,
+            power,
+            sign: c.signum(),
+            cons,
+            arg,
+            lo: lo.max(-OPEN),
+            hi: hi.min(OPEN),
+            mag,
+            t: Some(ColMap {
+                col: self.n_vars + k,
+                scale: 1.0 / weight,
+                off: 0.0,
+            }),
+        };
+        (term.lo <= term.hi).then_some((term, weight))
     }
 
     /// The variables of row `i`, if it is an inequality that is not linear; `None` too where one of
@@ -1942,6 +2068,51 @@ mod tests {
         }
     }
 
+    /// The engine's terms have the values of their atoms, hold where the columns do, and
+    /// their tangents cut a point that lies too low and no other. Returns the terms and the
+    /// number of comparisons.
+    fn check_engine_terms(name: &str, m: &ConvexModel) -> (usize, usize) {
+        let Some((t, _)) = m.engine_terms() else {
+            return (0, 0);
+        };
+        t.check().unwrap_or_else(|e| panic!("{name}: {e}"));
+        let (mut w, mut rng, mut checks) = (Scratch::default(), Sampler(3), 0);
+        let mut lifted = || -> Option<Vec<f64>> {
+            let mut x = rng.point(&m.lo[..m.n_vars], &m.hi[..m.n_vars]);
+            for k in 0..m.n_atoms() {
+                x.push(0.0);
+                x[m.n_vars + k] = m.value(k, &x[..m.n_vars], &mut w)?;
+            }
+            Some(x)
+        };
+        for _ in 0..60 {
+            let (Some(x), Some(y)) = (lifted(), lifted()) else {
+                continue;
+            };
+            for s in t.sums.iter().filter(|s| s.rhs.is_none()) {
+                assert!(!s.terms.is_empty());
+            }
+            assert!(t.separate(&x, t.n).is_empty(), "{name}: a true column");
+            let mut low = x.clone();
+            low[m.n_vars..].iter_mut().for_each(|v| *v -= 1.0 + v.abs());
+            for cut in t.separate(&low, t.n) {
+                let at = |x: &[f64]| {
+                    let terms = || cut.coeffs.iter().zip(x).map(|(a, v)| a * v);
+                    let size = terms().fold(cut.rhs.abs(), |s, v| s + v.abs());
+                    (terms().sum::<f64>() - cut.rhs, 1e-12 * size)
+                };
+                let (short, tol) = at(&low);
+                assert!(short < -tol, "{name}: the point is not cut");
+                for x in [&x, &y] {
+                    let (over, tol) = at(x);
+                    assert!(over >= -tol, "{name}: {over} below the function");
+                }
+                checks += 1;
+            }
+        }
+        (t.terms.len(), checks)
+    }
+
     /// Every atom lies below its chords and above its tangents. Returns the number of
     /// comparisons.
     fn check_atoms(name: &str, m: &ConvexModel, points: usize) -> usize {
@@ -2406,6 +2577,7 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/../../python/tests/data/minlplib_nl"
         );
+        let (mut terms, mut cuts) = (0, 0);
         for name in [
             "syn05hfsg",
             "m3",
@@ -2424,7 +2596,10 @@ mod tests {
             let c = ConvexModel::prove(&m, &lo, &hi, Proof::default(), None).unwrap();
             let c = c.unwrap_or_else(|| panic!("{name} is convex"));
             assert!(check_atoms(name, &c, 50) > 0, "{name}");
+            let (t, checks) = check_engine_terms(name, &c);
+            (terms, cuts) = (terms + t, cuts + checks);
         }
+        assert!(terms > 10 && cuts > 200, "{terms} {cuts}");
         for name in ["nvs13", "st_e13", "tspn05", "ex4_1_5"] {
             let m = parse_nl_file(&format!("{dir}/{name}.nl")).unwrap();
             let (lo, hi) = (vec![0.0; m.n_vars], vec![5.0; m.n_vars]);

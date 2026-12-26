@@ -549,6 +549,23 @@ def test_the_crate_is_given_a_way_to_a_first_point(monkeypatch):
     assert kept["start"] is not None and "finder" not in kept
 
 
+@pytest.mark.parametrize("build, which", [(_milp, "linear"), (_convex, "convex")])
+def test_the_crate_searches_with_the_threads_of_the_milp_engine(crate, monkeypatch, build, which):
+    """One was passed for a MILP until #2914, where the route it stands in for took four."""
+    monkeypatch.setenv(flag_of(which), "1")
+    monkeypatch.setattr(S, "_milp_tree_threads", lambda: 3)
+    entry = S._CRATE_CLASSES[which].entry
+    real, kept = getattr(_rust, entry), []
+
+    def spy(repr_, **options):
+        kept.append(options.get("threads"))
+        return real(repr_, **options)
+
+    monkeypatch.setattr(_rust, entry, spy)
+    assert build().solve(time_limit=30).gap_certified
+    assert kept == [3] and [c for c, _ in crate] == [which]
+
+
 @pytest.mark.parametrize("which", ["linear", "convex", "spatial"])
 def test_the_time_of_the_first_point_is_told(crate, monkeypatch, which):
     monkeypatch.setenv("DISCOPT_CONVEX_CRATE", "1" if which == "convex" else "0")

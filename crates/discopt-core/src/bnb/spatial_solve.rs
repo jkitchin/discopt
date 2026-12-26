@@ -278,7 +278,8 @@ pub struct SolveOptions {
     pub abs_gap: f64,
     /// Node limit.
     pub max_nodes: usize,
-    /// Threads of the tree search of a linear model, 0 for one per CPU and at most four.
+    /// Threads of the tree search of a linear model and of the MILPs a convex one is solved
+    /// by, 0 for one per CPU and at most four.
     /// The search is the same on every run with one number and differs between two.
     /// Every other search is serial and does not read this.
     pub threads: usize,
@@ -362,6 +363,19 @@ impl Extra {
             "root_cuts" => Some(&mut self.root_cuts),
             "log_space" => Some(&mut self.log_space),
             _ => None,
+        }
+    }
+}
+
+/// Most threads taken when the caller names no number.
+const AUTO_THREADS: usize = 4;
+
+impl SolveOptions {
+    /// The number that [`Self::threads`] stands for here.
+    pub fn tree_threads(&self) -> usize {
+        match self.threads {
+            0 => std::thread::available_parallelism().map_or(1, |n| n.get().min(AUTO_THREADS)),
+            n => n,
         }
     }
 }

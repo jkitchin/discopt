@@ -80,7 +80,7 @@ pub fn solve_model_py<'py>(
 /// for it (a linear model, products with 0/1 variables only); otherwise the dict of
 /// [`solve_model_py`]. `log` is called with each line of the search's progress.
 #[pyfunction]
-#[pyo3(signature = (repr, time_limit_s=None, prove_time_s=None, rel_gap=1e-4, abs_gap=1e-6, max_nodes=None, start=None, log=None))]
+#[pyo3(signature = (repr, time_limit_s=None, prove_time_s=None, rel_gap=1e-4, abs_gap=1e-6, max_nodes=None, threads=1, start=None, log=None))]
 #[allow(clippy::too_many_arguments)]
 pub fn solve_if_convex_py<'py>(
     py: Python<'py>,
@@ -90,6 +90,7 @@ pub fn solve_if_convex_py<'py>(
     rel_gap: f64,
     abs_gap: f64,
     max_nodes: Option<usize>,
+    threads: usize,
     start: Option<PyReadonlyArray1<'py, f64>>,
     log: Option<PyObject>,
 ) -> PyResult<Option<Bound<'py, PyDict>>> {
@@ -101,6 +102,7 @@ pub fn solve_if_convex_py<'py>(
         rel_gap,
         abs_gap,
         max_nodes: max_nodes.unwrap_or(usize::MAX),
+        threads,
         start: start
             .map(|s| s.as_slice().map(<[f64]>::to_vec))
             .transpose()?,

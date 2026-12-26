@@ -46496,6 +46496,8 @@ def _ask_crate(
     )
     if find is not None:
         options["finder"] = _timing.as_interpreted(find)
+    if which != "spatial":  # a spatial search is serial
+        options["threads"] = _milp_tree_threads()
     if which == "convex":
         options["prove_time_s"] = min(_CRATE_PROOF_SHARE * seconds, _CRATE_PROOF_MAX_S)
     asked = time.perf_counter()

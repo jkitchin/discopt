@@ -1351,7 +1351,7 @@ impl Model {
     /// | `rel_gap` | 1e-4 | relative gap at which a solve is optimal |
     /// | `abs_gap` | 1e-6 | absolute gap that is enough by itself |
     /// | `max_nodes` | infinite | nodes for one solve |
-    /// | `threads` | 0 | threads of the tree search of a linear model; 0 is one per CPU, at most four |
+    /// | `threads` | 0 | threads of the tree search of a linear model, and of the MILPs a convex one is solved by; 0 is one per CPU, at most four |
     /// | `random_seed` | 0 | any other whole number shuffles the order of variables and constraints |
     /// | `keep_search` | 1 | 0 starts every solve from nothing, see [`Model`] |
     /// | `disjunctions` | `big_m` | how disjunctions are written as rows, see below |
@@ -1384,8 +1384,7 @@ impl Model {
     /// every kind of linear row, `cycles` with the rows for cycles of products only. The
     /// search keeps the rows that the last two found to matter.
     ///
-    /// The search for a nonlinear model runs on one thread whatever `threads` says. Set it
-    /// to 1 when running many solves at once.
+    /// Every other search runs on one thread whatever `threads` says. Set it to 1 when running many solves at once.
     ///
     /// Random choices start from a fixed seed, so for a linear or convex model the same
     /// calls on a new model lead to the same solve, up to a time limit and with `threads`

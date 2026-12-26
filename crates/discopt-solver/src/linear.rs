@@ -35,8 +35,6 @@ const ROOT_CUT_TIME_MAX: f64 = 10.0;
 /// Memory for the open nodes; when it is full the search ends with
 /// [`SolveStatus::NodeLimit`].
 const FRONTIER_BYTES: usize = 2048 << 20;
-/// Most threads taken when the caller names no number.
-const AUTO_THREADS: usize = 4;
 /// The LP layer's infinity.
 const INF: f64 = 1e20;
 /// Integrality tolerance, [`PointCheck`]'s.
@@ -698,10 +696,6 @@ impl Milp {
         let cut_time = time_limit_s.map_or(f64::INFINITY, |t| (0.5 * t).max(0.5));
         let cut_time = cut_time.min(ROOT_CUT_TIME_MAX);
         let node_bytes = 25 * self.n + 8 * self.m + 256;
-        let threads = match opts.threads {
-            0 => std::thread::available_parallelism().map_or(1, |n| n.get().min(AUTO_THREADS)),
-            n => n,
-        };
         let options = MilpOptions {
             n_struct: self.n_struct,
             integer_cols: run.integer.to_vec(),
@@ -752,7 +746,7 @@ impl Milp {
             caller_rechecks_points: false,
             presolve_infeasible_claim: false,
             batched_search: false,
-            tree_threads: threads,
+            tree_threads: opts.tree_threads(),
             root_cut_prune: true,
             simplex: SimplexOptions::default(),
             convex_terms: None,

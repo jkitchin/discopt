@@ -269,7 +269,9 @@ impl<'a> ProvenConvex<'a> {
             close: (opts.abs_gap, opts.rel_gap),
             deadline,
             monitor: Arc::new(Mutex::new(Monitor::new(opts))),
-            interrupted: AtomicBool::new(false),
+            interrupted: AtomicBool::new(
+                (opts.interrupt.as_ref()).is_some_and(|f| f.load(Ordering::Relaxed)),
+            ),
             started: Instant::now(),
             root_rounds: AtomicUsize::new(0),
             hulls: Hulls::find(&convex.rows, &convex.lo, &convex.hi, &convex.integer),
@@ -288,7 +290,6 @@ impl<'a> ProvenConvex<'a> {
                 starters: None,
                 hull_last: None,
                 hull_idle: 0,
-                hull_raised: false,
                 known: HashMap::new(),
                 at_nodes: Vec::new(),
                 standing: Standing::default(),
@@ -324,10 +325,9 @@ pub(super) struct State<'a> {
     /// How many of them there were from the start.
     starters: Option<usize>,
     /// The relaxation's value before the last round of them, and how many rounds in a row
-    /// did not raise it; whether any did.
+    /// did not raise it.
     hull_last: Option<f64>,
     hull_idle: usize,
-    hull_raised: bool,
     pub(super) known: HashMap<CutKey, Vec<f64>>,
     /// Which of [`Self::cuts`] a fractional node of the search asked for, ascending.
     pub(super) at_nodes: Vec<usize>,
@@ -772,9 +772,8 @@ impl<'a> Master<'_, 'a> {
             .into_iter()
             .filter(binds)
             .collect();
-        if !st.hull_raised {
-            st.hull_rows.clear();
-        }
+        // Rows of the hulls that did not raise the bound stay too if they bind: with them
+        // batchs121208m has five times the nodes per second and ends in 14 s, not at 30.
         let binds = |row: &HullRow| {
             let size = (row.terms.iter()).fold(1.0f64, |m, &(j, a)| m.max((a * res.x[j]).abs()));
             let slack = row.rhs - row.terms.iter().map(|&(j, a)| a * res.x[j]).sum::<f64>();
@@ -970,7 +969,6 @@ impl MilpLazyHook for Master<'_, '_> {
             if let Some(last) = st.hull_last.take() {
                 let gain = value - last > HULL_GAIN * value.abs().max(1.0);
                 st.hull_idle = if gain { 0 } else { st.hull_idle + 1 };
-                st.hull_raised |= gain;
             }
             if cuts.len() * 4 <= c.n_atoms() && st.hull_idle < HULL_IDLE {
                 let before = st.hull_rows.len();

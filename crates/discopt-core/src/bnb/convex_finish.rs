@@ -12,6 +12,7 @@
 
 use crate::bnb::convex_model::Tangent;
 use crate::bnb::convex_solve::{milp_options, working_form, Master, State, INF, VIOLATION};
+use crate::bnb::convex_terms::ConvexTerms;
 use crate::bnb::milp_driver::{solve_milp_hooked, MilpResult, MilpStatus, MilpStop};
 use crate::bnb::spatial_solve::SolveOptions;
 use crate::clock;
@@ -47,6 +48,10 @@ const RESERVE: f64 = 0.03;
 /// clay0205m, fo7_ar5_1 and rsyn0815m03m stayed open, which end in 10 to 20 s of them; with
 /// all of it rsyn0830m04m ended with a much worse bound than the tree has.
 const GRID: usize = 8;
+/// The same for a term that only rows use and that the engine cuts inside its tree
+/// ([`ConvexModel::engine_terms`]): few of the rows bind at any one node, and each tangent is
+/// a row of every node's LP (#2895).
+const ROW_GRID: usize = 4;
 const GRID_ROWS: usize = 4000;
 const FIRST_SHARE: f64 = 0.6;
 /// The cuts at the root of a MILP and their rounds. With 500 in 50 rounds, which serve the
@@ -136,15 +141,20 @@ impl Master<'_, '_> {
         {
             let st = &mut *self.lock();
             let from = st.cuts.len();
-            let places = GRID.min(GRID_ROWS / self.convex.n_atoms());
+            let most = GRID_ROWS / self.convex.n_atoms();
             for k in 0..self.convex.n_atoms() {
+                let few = self.convex.engine_term(k).is_some() && !self.convex.in_cost(k);
+                let places = if few { ROW_GRID } else { GRID }.min(most);
                 for cut in self.convex.outline(k, places, &mut st.work) {
                     st.keep(k, &cut);
                 }
             }
             grid.extend(from..st.cuts.len());
         }
-        let share = (self.deadline).map(|_| self.left().mul_f64(FIRST_SHARE));
+        // Where the engine cuts every term by itself, the tree after this has nothing to add.
+        let all = self.convex.engine_terms().is_some_and(|t| t.1);
+        let share = if all { 1.0 } else { FIRST_SHARE };
+        let share = (self.deadline).map(|_| self.left().mul_f64(share));
         let limits = Limits {
             nodes: opts.max_nodes,
             end: share.map(|t| Instant::now() + t),
@@ -186,7 +196,13 @@ impl Master<'_, '_> {
             Some(end.saturating_duration_since(Instant::now()))
         };
         let reserve = left().unwrap_or(Duration::ZERO).mul_f64(RESERVE);
-        let (mut budget, mut first_point) = (FIRST_NODES, false);
+        let (terms, all) = match self.convex.engine_terms() {
+            Some((terms, all)) => (Some(Arc::new(terms)), all),
+            None => (None, false),
+        };
+        // Where every term is cut inside the tree, its points are the model's.
+        let mut budget = if all { usize::MAX } else { FIRST_NODES };
+        let mut first_point = false;
         let (mut last, mut repeats): (Option<Vec<i64>>, usize) = (None, 0);
         loop {
             let room = limits.nodes.saturating_sub(out.nodes);
@@ -203,7 +219,7 @@ impl Master<'_, '_> {
             };
             let time = left().map(|t| t.saturating_sub(reserve).as_secs_f64());
             let telling = self.listen(opts, nodes + out.nodes, out.bound, value);
-            let found = self.plain(opts, value, time, most, first_point);
+            let found = self.plain(opts, value, time, most, first_point, &terms);
             drop(telling);
             out.nodes += found.nodes;
             if found.status == MilpStatus::Infeasible && seeking {
@@ -282,7 +298,7 @@ impl Master<'_, '_> {
             // The next one would repeat this one. Without a point at all, it ends at its
             // first, whatever that takes.
             first_point = !has_point;
-            budget *= 2;
+            budget = budget.saturating_mul(2);
         }
     }
 
@@ -314,6 +330,7 @@ impl Master<'_, '_> {
         time: Option<f64>,
         max_nodes: usize,
         first_point: bool,
+        terms: &Option<Arc<ConvexTerms>>,
     ) -> MilpResult {
         let c = self.convex;
         let n_struct = c.lo.len();
@@ -336,6 +353,8 @@ impl Master<'_, '_> {
         options.max_nodes = max_nodes;
         options.max_improving_sols = usize::from(first_point);
         options.incumbent_pool = POOL;
+        options.tree_threads = opts.tree_threads();
+        options.convex_terms = terms.clone();
         options.caller_rechecks_points = true;
         options.simplex.dual_dse = SimplexOptions::default().dual_dse;
         let mut cost = vec![0.0; n];
