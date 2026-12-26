@@ -2380,7 +2380,7 @@ mod tests {
 
     /// #2925: a point the model accepts as it is does not end the search beside it: that of
     /// the local solve is returned where it is better, and the point itself where it is not.
-    /// Without the solve `min -(x - 1)^2 ...` ended at -5.00491, inside the gap of -5.005.
+    /// Without the solve the double well of `test_1313` ended at -5.00491, optimum -5.005.
     #[test]
     fn a_point_taken_as_it_is_is_still_improved_2925() {
         let mut tried = 0;
