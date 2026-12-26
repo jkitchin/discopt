@@ -17,15 +17,15 @@ use discopt_core::clock;
 use discopt_core::expr::{ConstraintSense, ModelRepr, ObjectiveSense, VarType};
 use num_rational::BigRational;
 use num_traits::{One, Signed, ToPrimitive, Zero};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::time::Instant;
 
 /// Most variables a table is over (2^24 numbers are 128 MB).
 const MAX_WIDTH: usize = 24;
-/// Entries of all tables together; a run of it takes about a minute.
+/// Entries of all tables together; a run of it takes some seconds.
 const MAX_CELLS: u64 = 1 << 33;
 /// Entries handled per second, to see before the start that the time is enough.
-const CELLS_PER_SECOND: f64 = 1e8;
+const CELLS_PER_SECOND: f64 = 1e9;
 /// Bits for the choices made, all tables together (512 MB).
 const MAX_CHOICES: u64 = 1 << 32;
 /// The scaled coefficients may sum to this.
@@ -260,6 +260,7 @@ fn least(terms: &Terms, deadline: Option<Instant>) -> Option<HashMap<usize, bool
         }
     }
     // Where flipping every variable changes nothing, one of them may be 0.
+    let whole = meets.clone();
     let mut terms = std::borrow::Cow::Borrowed(terms);
     let mut choice = HashMap::new();
     if unchanged_by_flipping(&terms) {
@@ -271,12 +272,7 @@ fn least(terms: &Terms, deadline: Option<Instant>) -> Option<HashMap<usize, bool
             m.remove(&most);
         });
     }
-    let by_fill = order(&meets, true, deadline);
-    let by_count = order(&meets, false, deadline);
-    let (order, cells) = match (by_fill, by_count) {
-        (Some(a), Some(b)) => Some(if a.1 <= b.1 { a } else { b }),
-        (a, b) => a.or(b),
-    }?;
+    let (order, cells) = best_order(&whole, &meets, deadline)?;
     let left = deadline.map(|d| d.saturating_duration_since(Instant::now()).as_secs_f64());
     if left.is_some_and(|t| cells as f64 / CELLS_PER_SECOND > 0.5 * t) {
         return None;
@@ -363,26 +359,160 @@ fn least(terms: &Terms, deadline: Option<Instant>) -> Option<HashMap<usize, bool
     Some(choice)
 }
 
-/// An order of elimination, always the variable that adds the fewest pairs, or that meets
-/// the fewest, and the entries of all its tables. `None` past the limits.
+/// Whom each variable meets in a monomial.
+type Graph = BTreeMap<usize, BTreeSet<usize>>;
+/// Variables of a lower rank go first.
+type Ranks = HashMap<usize, usize>;
+
+/// The order with the fewest entries in its tables among greedy ones and ones that go
+/// through the graph from one end to the other. Where it is long and thin, as a tournament of
+/// many rounds, the latter meet about one layer at a time and a greedy order wanders.
+///
+/// The ends are looked for in `whole`, the graph before a variable was fixed: those that
+/// variable met have one less to meet now, and look like an end. The layered orders are after `_choose_order` in `python/discopt/_boolean_elimination.py`.
+fn best_order(whole: &Graph, meets: &Graph, deadline: Option<Instant>) -> Option<(Order, u64)> {
+    let backwards = |ranks: &Ranks| -> Ranks {
+        let last = ranks.values().max().copied().unwrap_or(0);
+        ranks.iter().map(|(&v, &k)| (v, last - k)).collect()
+    };
+    let (walk, layers) = (breadth_first(whole), layers(whole));
+    let (walk_back, layers_back) = (backwards(&walk), backwards(&layers));
+    let none = Ranks::new();
+    let tries = [
+        (&walk, false),
+        (&walk_back, false),
+        (&none, true),
+        (&none, false),
+        (&layers, true),
+        (&layers_back, true),
+    ];
+    let mut best: Option<(Order, u64)> = None;
+    for (ranks, by_fill) in tries {
+        let most = best
+            .as_ref()
+            .map_or(MAX_CELLS.min(MAX_CHOICES), |b| b.1 - 1);
+        best = order(meets, ranks, by_fill, most, deadline).or(best);
+    }
+    best
+}
+
+/// The steps from the nearest of `from` to each variable that can be reached.
+fn steps(meets: &Graph, from: &[usize]) -> BTreeMap<usize, usize> {
+    let mut out: BTreeMap<usize, usize> = from.iter().map(|&v| (v, 0)).collect();
+    let mut queue: VecDeque<usize> = from.iter().copied().collect();
+    while let Some(v) = queue.pop_front() {
+        let next = out[&v] + 1;
+        for &w in &meets[&v] {
+            out.entry(w).or_insert_with(|| {
+                queue.push_back(w);
+                next
+            });
+        }
+    }
+    out
+}
+
+/// The connected parts of the graph.
+fn parts(meets: &Graph) -> Vec<Vec<usize>> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for &v in meets.keys() {
+        if !seen.contains(&v) {
+            let part: Vec<usize> = steps(meets, &[v]).into_keys().collect();
+            seen.extend(part.iter().copied());
+            out.push(part);
+        }
+    }
+    out
+}
+
+/// The place of each variable in a walk in breadth from an end of its part, those that meet
+/// fewer first (Cuthill and McKee 1969; the end after George and Liu 1979).
+fn breadth_first(meets: &Graph) -> Ranks {
+    let few = |v: &usize| (meets[v].len(), *v);
+    let mut ranks = Ranks::new();
+    for part in parts(meets) {
+        let mut start = *part
+            .iter()
+            .min_by_key(|v| few(v))
+            .expect("no part is empty");
+        let mut depth = 0;
+        for _ in 0..8 {
+            let far = steps(meets, &[start]);
+            let most = far.values().max().copied().unwrap_or(0);
+            if most <= depth {
+                break;
+            }
+            depth = most;
+            let ends = far.iter().filter(|(_, &d)| d == most).map(|(v, _)| v);
+            start = *ends.min_by_key(|v| few(v)).expect("one is the farthest");
+        }
+        let mut queue = VecDeque::from([start]);
+        ranks.insert(start, ranks.len());
+        while let Some(v) = queue.pop_front() {
+            let mut near: Vec<usize> = meets[&v].iter().copied().collect();
+            near.sort_unstable_by_key(few);
+            for w in near {
+                if !ranks.contains_key(&w) {
+                    ranks.insert(w, ranks.len());
+                    queue.push_back(w);
+                }
+            }
+        }
+    }
+    ranks
+}
+
+/// The layer of each variable: its steps from those that meet the fewest, on one side of its
+/// part.
+fn layers(meets: &Graph) -> Ranks {
+    let (mut ranks, mut base) = (Ranks::new(), 0);
+    for part in parts(meets) {
+        let fewest = part.iter().map(|v| meets[v].len()).min().unwrap_or(0);
+        let ends: Vec<usize> = (part.iter().copied())
+            .filter(|v| meets[v].len() == fewest)
+            .collect();
+        let here = steps(meets, &ends[..1]);
+        let other = *ends.iter().max_by_key(|v| here[v]).expect("not empty");
+        let there = steps(meets, &[other]);
+        let mut side: Vec<usize> = (ends.iter().copied())
+            .filter(|v| here[v] < there[v])
+            .collect();
+        if side.is_empty() {
+            side.push(ends[0]);
+        }
+        let found = steps(meets, &side);
+        let last = found.values().max().copied().unwrap_or(0);
+        ranks.extend(found.into_iter().map(|(v, k)| (v, base + k)));
+        base += last + 1;
+    }
+    ranks
+}
+
+/// An order of elimination and the entries of all its tables: by `ranks`, and among equals
+/// always the variable that adds the fewest pairs, or that meets the fewest. `None` with more
+/// than `most` entries or a table that is too wide.
 fn order(
-    meets: &BTreeMap<usize, BTreeSet<usize>>,
+    meets: &Graph,
+    ranks: &Ranks,
     by_fill: bool,
+    most: u64,
     deadline: Option<Instant>,
 ) -> Option<(Order, u64)> {
     let mut meets = meets.clone();
-    let cost = |meets: &BTreeMap<usize, BTreeSet<usize>>, v: usize| {
+    let cost = |meets: &Graph, v: usize| {
         let near = &meets[&v];
+        let rank = ranks.get(&v).copied().unwrap_or(0);
         // Past the width it cannot go anyway.
         if !by_fill || near.len() > MAX_WIDTH {
-            return (near.len() * near.len(), near.len());
+            return (rank, near.len() * near.len(), near.len());
         }
         let missing = near.iter().map(|w| near.difference(&meets[w]).count() - 1);
-        (missing.sum(), near.len())
+        (rank, missing.sum(), near.len())
     };
-    let mut queue: BTreeSet<((usize, usize), usize)> =
+    let mut queue: BTreeSet<((usize, usize, usize), usize)> =
         meets.keys().map(|&v| (cost(&meets, v), v)).collect();
-    let mut known: HashMap<usize, (usize, usize)> = queue.iter().map(|&(c, v)| (v, c)).collect();
+    let mut known: HashMap<usize, _> = queue.iter().map(|&(c, v)| (v, c)).collect();
     let (mut out, mut cells) = (Order::new(), 0u64);
     while let Some((_, v)) = queue.pop_first() {
         let near = meets.remove(&v).expect("in the queue");
@@ -390,7 +520,7 @@ fn order(
             return None;
         }
         cells += (1u64 << near.len()) * (near.len() as u64 + 2);
-        if cells > MAX_CELLS.min(MAX_CHOICES) {
+        if cells > most {
             return None;
         }
         let mut stale = near.clone();
@@ -525,6 +655,34 @@ mod tests {
             taken += 1;
         }
         assert_eq!(taken, 80);
+    }
+
+    /// Layers of a few variables, each meeting those of the next one only: every order gives
+    /// the same value, and the one that is taken goes along the layers.
+    #[test]
+    fn a_long_graph_is_eliminated_along_its_length() {
+        let (wide, long) = (6, 30);
+        let mut meets = Graph::new();
+        for k in 1..long {
+            for (a, b) in (0..wide).flat_map(|a| (0..wide).map(move |b| (a, b))) {
+                let (v, w) = ((k - 1) * wide + a, k * wide + b);
+                meets.entry(v).or_default().insert(w);
+                meets.entry(w).or_default().insert(v);
+            }
+        }
+        assert_eq!(layers(&meets)[&(wide * (long - 1))], long - 1);
+        let mut less = meets.clone();
+        let mid = wide * (long / 2);
+        less.remove(&mid);
+        less.values_mut().for_each(|m| {
+            m.remove(&mid);
+        });
+        let (order, cells) = best_order(&meets, &less, None).unwrap();
+        assert_eq!(order.len(), wide * long - 1);
+        assert!(cells < (wide * long * (2 * wide + 2)) as u64 * (1 << (2 * wide)));
+        let mut all: Vec<usize> = order.into_iter().map(|(v, _)| v).collect();
+        all.sort_unstable();
+        assert!(all.into_iter().eq(less.into_keys()));
     }
 
     /// Sums that flipping does not change lose nothing by the variable that is fixed.
