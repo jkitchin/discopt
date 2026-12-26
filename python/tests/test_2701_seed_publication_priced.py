@@ -120,6 +120,7 @@ def test_primal_hook_offers_its_point_at_the_publication_value(monkeypatch, as_i
 
 @pytest.mark.slow
 @pytest.mark.correctness
+@pytest.mark.usefixtures("other_routes")  # the kernel's publication repair
 def test_kall_circlesrectangles_c1r12_certifies_without_highspy(monkeypatch):
     monkeypatch.setitem(sys.modules, "highspy", None)
     from discopt.modeling.core import from_nl

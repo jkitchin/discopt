@@ -501,7 +501,7 @@ pub enum FuncSet {
 }
 
 /// The code of `max` in [`FuncSet::Arena`].
-const CODE_MAX: i32 = 26;
+const CODE_OF_MAX: i32 = 26;
 
 /// [`func_code`] widened to `set` (see [`FuncSet`]).
 pub(crate) fn func_code_in(f: MathFunc, set: FuncSet) -> Option<i32> {
@@ -515,7 +515,7 @@ pub(crate) fn func_code_in(f: MathFunc, set: FuncSet) -> Option<i32> {
             MathFunc::Entropy => Some(22),
             MathFunc::Sign if set == FuncSet::Arena => Some(24),
             MathFunc::Min if set == FuncSet::Arena => Some(25),
-            MathFunc::Max if set == FuncSet::Arena => Some(CODE_MAX),
+            MathFunc::Max if set == FuncSet::Arena => Some(CODE_OF_MAX),
             MathFunc::Centropy if set == FuncSet::Arena => Some(27),
             _ => None,
         },
@@ -554,7 +554,7 @@ pub(crate) fn func_from_code(code: i32) -> Option<MathFunc> {
         23 => MathFunc::Expm1,
         24 => MathFunc::Sign,
         25 => MathFunc::Min,
-        CODE_MAX => MathFunc::Max,
+        CODE_OF_MAX => MathFunc::Max,
         27 => MathFunc::Centropy,
         _ => return None,
     })
@@ -943,7 +943,7 @@ fn expand_node(
                     terms.iter().map(|t| em.push(OP_ABS, *t, -1, 0.0)).collect();
                 out.push(match func {
                     _ if each.len() < 2 => em.sum(&each),
-                    MathFunc::NormInf => em.push_nary(OP_FUNC_BASE + CODE_MAX, &each),
+                    MathFunc::NormInf => em.push_nary(OP_FUNC_BASE + CODE_OF_MAX, &each),
                     MathFunc::NormP(p) => {
                         let p = f64::from(*p);
                         let e = em.push(OP_CONST, -1, -1, p);

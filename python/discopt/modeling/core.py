@@ -2632,19 +2632,21 @@ def _checked_axis(operand: "Expression", axis):
 
 
 def _sum_along(operand: "Expression", axis) -> "Expression":
-    """The sum of ``operand`` over ``axis`` (:func:`_checked_axis`).
-
-    Several axes are one sum each, the last axis first, so that a
-    :class:`SumExpression` holds no tuple; over no axis (``()``) the sum is the operand.
-    """
+    """The sum of ``operand`` over ``axis`` (:func:`_checked_axis`), itself over none."""
     axis = _checked_axis(operand, axis)
-    if not isinstance(axis, tuple):
-        return SumExpression(operand, axis=axis)
-    if any(a < 0 for a in axis):
-        raise ValueError(f"axis {axis!r} counts from the back of an operand of unknown shape")
-    for a in sorted(axis, reverse=True):
-        operand = SumExpression(operand, axis=a)
-    return operand
+    return operand if axis == () else SumExpression(operand, axis=axis)
+
+
+def sum_axes(axis, ndim: int) -> tuple[int, ...]:
+    """The axes that a :class:`SumExpression` with ``axis`` adds up, of an operand with
+    ``ndim`` of them: ascending and counted from the front. ``ValueError`` for others."""
+    if axis is None:
+        return tuple(range(ndim))
+    axes = [operator.index(a) for a in (axis if isinstance(axis, tuple) else (axis,))]
+    found = {a % ndim for a in axes if -ndim <= a < ndim}
+    if len(found) < len(axes):
+        raise ValueError(f"axis {axis!r} of an array with {ndim} axes")
+    return tuple(sorted(found))
 
 
 def _broadcast_shapes(

@@ -147,7 +147,8 @@ pub fn solve(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRe
     let given = model;
     let model = summed.model.as_ref().unwrap_or(model);
     let watching = clock::watch(opts.interrupt.clone());
-    let mut answer = search(model, &remaining(opts, started));
+    let own = with_numbers(&vec![0.0; summed.added], remaining(opts, started));
+    let mut answer = search(model, &own);
     if let Ok(s) = &mut answer {
         as_given(s, given, &summed, opts);
     }
@@ -235,7 +236,8 @@ fn convex_only(
         (a, b) => a.or(b),
     };
     let watching = clock::watch(opts.interrupt.clone());
-    let answer = if_convex(model, opts, prove_by, deadline, how);
+    let own = with_numbers(&vec![0.0; summed.added], opts.clone());
+    let answer = if_convex(model, &own, prove_by, deadline, how);
     let interrupted = clock::raised();
     drop(watching);
     let mut answer = match answer {
@@ -673,6 +675,7 @@ fn fewer_columns(model: &ModelRepr, opts: &SolveOptions) -> Option<Solution> {
     less.model = whole;
     let less = Arc::new(less);
     let own = with_points_of(&less, remaining(opts, started));
+    let own = with_numbers(&vec![0.0; summed.added], own);
     let mut found = search_as_is(&less.model, &own, true).ok()?;
     if let Some(x) = found.x.take() {
         // A multiple of a variable may miss its own bounds by more than that one does.
@@ -721,6 +724,9 @@ fn as_given(
 
 /// `opts` for a model with `numbers` as fixed columns after the others.
 fn with_numbers(numbers: &[f64], opts: SolveOptions) -> SolveOptions {
+    if numbers.is_empty() {
+        return opts;
+    }
     let to: Arc<[f64]> = numbers.into();
     SolveOptions {
         start: opts.start.map(|x| [&x[..], numbers].concat()),

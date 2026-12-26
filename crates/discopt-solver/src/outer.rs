@@ -62,10 +62,10 @@ impl OaAnswer {
         }
         for (lower, body, upper) in self.rows {
             let body = model.checked_body(lower, &body, upper)?;
-            if body.nonlinear.is_some() {
+            if let Some(what) = model.no_row(&body) {
                 return Err(ModelError::BadOption {
                     name: "rows".into(),
-                    value: "a nonlinear body".into(),
+                    value: what.into(),
                     why: "a round takes linear constraints".into(),
                 });
             }

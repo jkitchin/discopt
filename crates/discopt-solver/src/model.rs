@@ -9,7 +9,7 @@ use crate::poly::exact;
 use crate::pounce_local::{check_options, OptionFault};
 use crate::relaxation::{solve_after, First};
 use discopt_core::bnb::elementary::Elementary;
-use discopt_core::bnb::point_check::pole;
+use discopt_core::bnb::point_check::{is_decimal, pole};
 use discopt_core::bnb::search_memory::SearchMemory;
 use discopt_core::bnb::spatial_build::BuildRefusal;
 use discopt_core::bnb::spatial_solve::{Log, Solution, SolveOptions, SolveStatus};
@@ -516,7 +516,13 @@ pub(crate) struct Body {
     pub(crate) terms: Vec<(usize, f64)>,
     pub(crate) constant: f64,
     pub(crate) nonlinear: Option<Expr>,
+    /// What rounding took from coefficients and, last, from the constant, where that is more
+    /// than [`LOST`]: `1e16 x + x` is `1e16 x` and 1 of this.
+    pub(crate) lost: (Vec<(usize, f64)>, f64),
 }
+
+/// Most that is left out of a coefficient without a word.
+const LOST: f64 = 1e-15;
 
 impl Body {
     /// Read `expr`, whose variables have been checked. Its numbers are folded in floating
@@ -656,15 +662,28 @@ impl Body {
         if last.constant.rough() || terms.iter().any(|t| t.1.rough()) {
             return None;
         }
+        let lost = (terms.iter())
+            .map(|(slot, c)| (*slot, c.lost()))
+            .filter(|t| t.1 != 0.0)
+            .collect();
         let terms = terms.into_iter().map(|(slot, c)| (slot, c.value()));
         Some(Body {
             terms: terms.filter(|t| t.1 != 0.0).collect(),
+            lost: (lost, last.constant.lost()),
             constant: last.constant.value(),
             nonlinear: last.nonlinear,
         })
     }
 
+    /// Whether the linear part with rounded numbers is another one to more than `by` for
+    /// variables of at most `size`.
+    pub(crate) fn is_rounded(&self, size: impl Fn(usize) -> f64, by: f64) -> bool {
+        let terms = self.lost.0.iter().map(|&(slot, v)| v.abs() * size(slot));
+        terms.sum::<f64>() + self.lost.1.abs() > by
+    }
+
     fn set(&mut self, slot: usize, value: f64) {
+        self.lost.0.retain(|t| t.0 != slot);
         self.terms.retain(|t| t.0 != slot || value != 0.0);
         match self.terms.iter_mut().find(|t| t.0 == slot) {
             Some(t) => t.1 = value,
@@ -690,8 +709,8 @@ impl Body {
     /// This body in `arena`; `node` holds each slot's variable.
     pub(crate) fn lower(&self, arena: &mut ExprArena, node: &[Option<ExprId>]) -> ExprId {
         let var = |slot: usize| node[slot].expect("a used variable is not deleted");
-        let mut terms = Vec::with_capacity(self.terms.len() + 2);
-        for &(slot, c) in &self.terms {
+        let mut terms = Vec::with_capacity(self.terms.len() + self.lost.0.len() + 3);
+        for &(slot, c) in self.terms.iter().chain(&self.lost.0) {
             terms.push(scaled(arena, c, var(slot)));
         }
         if let Some(e) = &self.nonlinear {
@@ -744,6 +763,9 @@ impl Body {
         }
         if self.constant != 0.0 || terms.is_empty() {
             terms.push(arena.add(ExprNode::Constant(self.constant)));
+        }
+        if self.lost.1 != 0.0 {
+            terms.push(arena.add(ExprNode::Constant(self.lost.1)));
         }
         sum_of(arena, terms)
     }
@@ -799,6 +821,19 @@ trait Number: Clone {
     /// Whether what it may be off by counts next to it.
     fn rough(&self) -> bool;
     fn value(&self) -> f64;
+    /// What [`Self::value`] leaves out, or 0 if that is no more than [`LOST`] or than what the
+    /// decimal numbers in it leave open.
+    fn lost(&self) -> f64;
+}
+
+/// `lost` for a number with decimal parts of `decimal` in all.
+fn worth_a_word(lost: f64, decimal: f64) -> f64 {
+    let open = 4.0 * f64::EPSILON / 2.0 * decimal;
+    if lost.abs() > LOST.max(open) {
+        lost
+    } else {
+        0.0
+    }
 }
 
 /// The part of a number that rounding may take.
@@ -808,46 +843,77 @@ const ROUGH: f64 = 1e-13;
 #[derive(Clone, Copy)]
 struct Near {
     v: f64,
+    /// What `v` misses, to twice its digits.
+    low: f64,
+    /// Most that it may be off by.
     off: f64,
+    /// The decimal numbers in it, by their share.
+    decimal: f64,
 }
 
 impl Near {
-    fn new(v: f64, exact: bool, off: f64) -> Self {
-        let own = if exact { 0.0 } else { v.abs() * f64::EPSILON };
-        Near { v, off: off + own }
+    /// The rounded `v` of the exact `v + own`, and what the parts leave out.
+    fn new(v: f64, own: f64, low: f64, off: f64, decimal: f64) -> Self {
+        let rounding = if own == 0.0 {
+            0.0
+        } else {
+            v.abs() * f64::EPSILON
+        };
+        Near {
+            v,
+            low: own + low,
+            off: off + rounding,
+            decimal,
+        }
+    }
+}
+
+fn decimal_part(v: f64) -> f64 {
+    if is_decimal(v) {
+        v.abs()
+    } else {
+        0.0
     }
 }
 
 impl Number for Near {
     fn of(v: f64) -> Self {
-        Near { v, off: 0.0 }
+        Near::new(v, 0.0, 0.0, 0.0, decimal_part(v))
     }
     fn rounded(v: f64) -> Self {
-        Near::new(v, false, v.abs() * f64::EPSILON)
+        Near::new(v, 0.0, 0.0, 2.0 * v.abs() * f64::EPSILON, v.abs())
     }
     fn plus(&self, o: &Self) -> Self {
         let v = self.v + o.v;
         // The error of a sum, by Knuth.
         let from = v - self.v;
-        let lost = (self.v - (v - from)) + (o.v - from);
-        Near::new(v, lost == 0.0, self.off + o.off)
+        let own = (self.v - (v - from)) + (o.v - from);
+        let (low, off) = (self.low + o.low, self.off + o.off);
+        Near::new(v, own, low, off, self.decimal + o.decimal)
     }
     fn minus(&self) -> Self {
         Near {
             v: -self.v,
+            low: -self.low,
             ..*self
         }
     }
     fn times(&self, o: &Self) -> Self {
         let v = self.v * o.v;
+        let own = self.v.mul_add(o.v, -v);
+        let low = self.v * o.low + o.v * self.low;
         let off = self.v.abs() * o.off + o.v.abs() * self.off + self.off * o.off;
-        Near::new(v, self.v.mul_add(o.v, -v) == 0.0, off)
+        let decimal = self.v.abs() * o.decimal + o.v.abs() * self.decimal;
+        Near::new(v, own, low, off, decimal)
     }
     fn over(&self, o: &Self) -> Self {
         let v = self.v / o.v;
+        let own = -v.mul_add(o.v, -self.v) / o.v;
+        let low = (self.low - v * o.low) / o.v;
         // The divisor is not rough, so this is the first order and more.
         let off = 2.0 * (self.off + v.abs() * o.off) / o.v.abs();
-        Near::new(v, v.mul_add(o.v, -self.v) == 0.0, off)
+        let decimal = (self.decimal + v.abs() * o.decimal) / o.v.abs();
+        Near::new(v, own, low, off, decimal)
     }
     fn below(&self, o: &Self) -> bool {
         self.v < o.v
@@ -861,6 +927,9 @@ impl Number for Near {
     fn value(&self) -> f64 {
         self.v
     }
+    fn lost(&self) -> f64 {
+        worth_a_word(self.low, self.decimal)
+    }
 }
 
 /// An exact number, but for the functions in it.
@@ -868,6 +937,8 @@ impl Number for Near {
 struct Exact {
     v: BigRational,
     off: f64,
+    /// As that of [`Near`].
+    decimal: f64,
 }
 
 impl Number for Exact {
@@ -875,11 +946,13 @@ impl Number for Exact {
         Exact {
             v: exact(v).expect("a number of an expression is finite"),
             off: 0.0,
+            decimal: decimal_part(v),
         }
     }
     fn rounded(v: f64) -> Self {
         Exact {
             off: 2.0 * v.abs() * f64::EPSILON,
+            decimal: v.abs(),
             ..Exact::of(v)
         }
     }
@@ -887,33 +960,37 @@ impl Number for Exact {
         Exact {
             v: &self.v + &o.v,
             off: self.off + o.off,
+            decimal: self.decimal + o.decimal,
         }
     }
     fn minus(&self) -> Self {
         Exact {
             v: -&self.v,
-            off: self.off,
+            ..*self
         }
     }
     fn times(&self, o: &Self) -> Self {
-        let size = |a: &Exact| a.value().abs();
+        let (a, b) = (self.value().abs(), o.value().abs());
         Exact {
             v: &self.v * &o.v,
             off: match self.off + o.off {
                 0.0 => 0.0,
-                _ => size(self) * o.off + size(o) * self.off + self.off * o.off,
+                _ => a * o.off + b * self.off + self.off * o.off,
             },
+            decimal: a * o.decimal + b * self.decimal,
         }
     }
     fn over(&self, o: &Self) -> Self {
         let v = &self.v / &o.v;
         let size = v.to_f64().unwrap_or(f64::INFINITY).abs();
+        let by = o.value().abs();
         Exact {
             v,
             off: match self.off + o.off {
                 0.0 => 0.0,
-                _ => 2.0 * (self.off + size * o.off) / o.value().abs(),
+                _ => 2.0 * (self.off + size * o.off) / by,
             },
+            decimal: (self.decimal + size * o.decimal) / by,
         }
     }
     fn below(&self, o: &Self) -> bool {
@@ -927,6 +1004,11 @@ impl Number for Exact {
     }
     fn value(&self) -> f64 {
         self.v.to_f64().unwrap_or(f64::INFINITY)
+    }
+    fn lost(&self) -> f64 {
+        let near = exact(self.value()).map(|v| &self.v - v);
+        let lost = near.and_then(|v| v.to_f64()).unwrap_or(0.0);
+        worth_a_word(lost, self.decimal)
     }
 }
 
@@ -1868,6 +1950,26 @@ impl Model {
         self.body(e)
     }
 
+    /// Why `body` is no row that the engine takes as it is: it is not linear, or rounding its
+    /// coefficients makes another row of it.
+    pub(crate) fn no_row(&self, body: &Body) -> Option<&'static str> {
+        // An integer without a bound is taken for one of at most a million.
+        let size = |slot: usize| {
+            let v = self.vars[slot].expect("a used variable is not deleted");
+            match v.lower.abs().max(v.upper.abs()) {
+                size if size < INF => size,
+                _ => 1e6,
+            }
+        };
+        if body.nonlinear.is_some() {
+            Some("a nonlinear body")
+        } else if body.is_rounded(size, 1e-7) {
+            Some("a coefficient that is no floating-point number")
+        } else {
+            None
+        }
+    }
+
     fn body(&self, e: &Expr) -> Result<Body, ModelError> {
         for t in &e.tokens {
             match *t {
@@ -1901,13 +2003,15 @@ impl Model {
         let column = &places.column;
         let mut row = |body: &Body, lower: f64, upper: f64| LogicRow {
             terms: body.terms.iter().map(|&(s, a)| (column[s], a)).collect(),
-            rest: body.nonlinear.as_ref().map(|rest| {
+            rest: {
                 let rest = Body {
-                    nonlinear: Some(rest.clone()),
+                    nonlinear: body.nonlinear.clone(),
+                    lost: body.lost.clone(),
                     ..Body::default()
                 };
-                rest.lower(arena, &places.node)
-            }),
+                let any = rest.nonlinear.is_some() || rest.is_rounded(|_| 1.0, 0.0);
+                any.then(|| rest.lower(arena, &places.node))
+            },
             lower: lower - body.constant,
             upper: upper - body.constant,
         };

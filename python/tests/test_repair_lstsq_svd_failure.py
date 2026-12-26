@@ -38,6 +38,7 @@ def test_a_solvable_system_is_numpys_answer_exactly():
 
 @pytest.mark.slow
 @pytest.mark.correctness
+@pytest.mark.usefixtures("other_routes")  # the Rust crate does not call the repair
 def test_pooling_bental5tp_solves_to_its_optimum():
     from discopt.modeling.core import from_nl
 

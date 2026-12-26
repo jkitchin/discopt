@@ -2,7 +2,8 @@
 //!
 //! A linear model stays one tree. [`Hooks`] hands the engine's points to the caller's
 //! [`Separator`] and the rows back, and the engine takes no point the separator breaks.
-//! What the engine cannot do that way (a nonlinear model or row) is done in rounds, as
+//! What the engine cannot do that way (a nonlinear model or row, or one with a coefficient
+//! that has to be rounded, as `1e16 x + x`) is done in rounds, as
 //! [`Model::solve_with`] does. Either way the last point is asked about once more, as
 //! the caller sees it.
 
@@ -120,7 +121,7 @@ impl Hooks<'_> {
                 Ok(read) => read,
                 Err(why) => return stop(Some(why)),
             };
-            if body.nonlinear.is_some() {
+            if self.model.no_row(&body).is_some() {
                 return stop(None);
             }
             any |= breaks(*lower, v, *upper);

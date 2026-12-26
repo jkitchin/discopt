@@ -12690,7 +12690,9 @@ def _withhold_rounded_rows_certificate(result: SolveResult, model: Model) -> Non
     try:
         repr_ = readonly_model_repr(model)
     except _MODEL_TO_REPR_DECLINES as exc:
-        logger.debug("rows not checked for rounded factors, the model has no repr: %s", exc)
+        _warn_fallback_once(
+            "the repr of a solved model", exc, "its certificate is not checked for rounded factors"
+        )
         return
     if not rounds_a_factor(model, repr_):
         return

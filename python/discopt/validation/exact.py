@@ -126,6 +126,15 @@ class _NotExact(Exception):
     """The body has a node this module does not evaluate exactly."""
 
 
+def _axes_of(node, ndim: int) -> tuple[int, ...]:
+    from discopt.modeling.core import sum_axes
+
+    try:
+        return sum_axes(node.axis, ndim)
+    except (TypeError, ValueError):
+        raise _NotExact from None
+
+
 def _frac(v: float) -> Fraction:
     if not math.isfinite(v):
         raise _NotExact
@@ -156,6 +165,63 @@ def _pow(a: _Interval, n: int) -> _Interval:
     return Fraction(0), max(lo**n, hi**n)
 
 
+class _Data:
+    """The decimal numbers (:func:`_is_decimal`) under a node of a row at a point: a number,
+    or operands, each with the slope of the node in it."""
+
+    __slots__ = ("number", "parts", "column")
+
+    def __init__(self, number: Optional[Fraction], parts=(), column: Optional[int] = None) -> None:
+        self.number = number
+        self.parts = parts
+        #: The column whose value the number is, where the column is free to have another.
+        self.column = column
+
+
+def _under(*parts) -> Optional[_Data]:
+    """The numbers under a node with operands ``(data, slope)``, ``None`` for none."""
+    some = tuple(p for p in parts if p[0] is not None and p[1] != 0)
+    return _Data(None, some) if some else None
+
+
+def _decimal_share(root: Optional[_Data], rhs: float) -> Fraction:
+    """How far the row ``root - rhs`` moves, over :data:`UNIT_ROUNDOFF` and to first order,
+    when every decimal number in it is off by a rounding.
+
+    A number is off by the same wherever it stands. ``C*x - C*y`` is 0 at ``x == y`` for the
+    ``C`` that ``100000000000000.1`` is short for, as it is for the nearest one to it, so a
+    miss of 0.4 there is not its rounding."""
+    slopes: dict = {}
+
+    def add(number: Fraction, slope: Fraction, column: Optional[int]) -> None:
+        key = abs(number) if column is None else ("column", column)
+        slopes[key] = slopes.get(key, Fraction(0)) + slope * number  # over its size
+
+    if _is_decimal(rhs):
+        add(Fraction(rhs), Fraction(-1), None)
+    if root is not None:
+        # Every node once, after all that read it.
+        order: list[_Data] = []
+        seen: set[int] = set()
+        stack = [(root, False)]
+        while stack:
+            node, done = stack.pop()
+            if done:
+                order.append(node)
+            elif id(node) not in seen:
+                seen.add(id(node))
+                stack.append((node, True))
+                stack.extend((p, False) for p, _ in node.parts)
+        weight = {id(root): Fraction(1)}
+        for node in reversed(order):
+            w = weight[id(node)]
+            if node.number is not None:
+                add(node.number, w, node.column)
+            for part, slope in node.parts:
+                weight[id(part)] = weight.get(id(part), Fraction(0)) + w * slope
+    return sum((abs(v) for v in slopes.values()), Fraction(0))
+
+
 class _Node:
     """One evaluated node: its exact enclosure, its rounding-error data, and
     (when asked) an enclosure of its partial derivative in every column it reads.
@@ -168,14 +234,13 @@ class _Node:
     __slots__ = ("iv", "err", "mag", "grad", "data", "singular", "rigid", "still")
 
     def __init__(
-        self, iv: _Interval, err: int, mag: Fraction, grad, data: Fraction = Fraction(0)
+        self, iv: _Interval, err: int, mag: Fraction, grad, data: Optional[_Data] = None
     ) -> None:
         self.iv = iv
         self.err = err
         self.mag = mag
         self.grad = grad
-        #: How far the value moves, over :data:`UNIT_ROUNDOFF` and to first order, when
-        #: every decimal number under the node (:func:`_is_decimal`) is off by a rounding.
+        #: The decimal numbers under a node at a point (:func:`_decimal_share`).
         self.data = data
         #: Set on a row's root: some partial derivative may not exist in the box.
         self.singular = False
@@ -359,13 +424,9 @@ def _shape_of(e) -> tuple[int, ...]:
         if isinstance(e, SumOverExpression):
             return tuple(np.broadcast_shapes(*(_shape_of(t) for t in e.terms)))
         if isinstance(e, SumExpression):
-            if e.axis is None:
-                return ()
             s = _shape_of(e.operand)
-            if not isinstance(e.axis, (int, np.integer)) or not -len(s) <= e.axis < len(s):
-                raise _NotExact
-            k = int(e.axis) % len(s)
-            return s[:k] + s[k + 1 :]
+            axes = _axes_of(e, len(s))
+            return tuple(d for a, d in enumerate(s) if a not in axes)
         if isinstance(e, MatMulExpression):
             a, b = _shape_of(e.left), _shape_of(e.right)
             if not (1 <= len(a) <= 2 and 1 <= len(b) <= 2) or a[-1] != b[0]:
@@ -417,8 +478,12 @@ def _enclose(model, body, lo, hi, with_grad: bool, row: int = 0, shift=None) -> 
     moves = [False]
     off = [False]
 
-    def decimal(value: float) -> Fraction:
-        return abs(_frac(float(value))) if _is_decimal(float(value)) else Fraction(0)
+    at_point = bool(np.array_equal(lo, hi))
+
+    def decimal(value: float, column: Optional[int] = None) -> Optional[_Data]:
+        """``value`` as data, which is only asked for at a point."""
+        v = float(value)
+        return _Data(_frac(v), column=column) if at_point and _is_decimal(v) else None
 
     def const(value: float) -> _Node:
         v = _frac(float(value))
@@ -434,9 +499,9 @@ def _enclose(model, body, lo, hi, with_grad: bool, row: int = 0, shift=None) -> 
         fixed = np.ravel(var.lb)[k_in] == np.ravel(var.ub)[k_in]
         moves[0] |= a != b or (var.var_type == VarType.CONTINUOUS and not fixed)
         off[0] |= var.var_type != VarType.CONTINUOUS and a.denominator != 1
-        data = decimal(lo[k])
+        data = decimal(lo[k], None if fixed else k)
         if shift is not None:
-            data += decimal(shift[k])
+            data = _under((data, Fraction(1)), (decimal(shift[k]), Fraction(1)))
             c = _frac(float(shift[k]))
             a, b = a + c, b + c
         return _Node((a, b), 0, max(abs(a), abs(b)), {k: one} if with_grad else None, data)
@@ -447,18 +512,19 @@ def _enclose(model, body, lo, hi, with_grad: bool, row: int = 0, shift=None) -> 
             a.err + b.err + 1,
             a.mag + b.mag,
             _add_grads(a.grad, b.grad),
-            a.data + b.data,
+            _under((a.data, Fraction(1)), (b.data, Fraction(1))),
         )
 
     def neg(a: _Node) -> _Node:
         grad = _scale_grads(a.grad, minus_one)
-        return _Node((-a.iv[1], -a.iv[0]), a.err, a.mag, grad, a.data)
+        data = _under((a.data, Fraction(-1)))
+        return _Node((-a.iv[1], -a.iv[0]), a.err, a.mag, grad, data)
 
     def mul(a: _Node, b: _Node) -> _Node:
         grad = None
         if with_grad:
             grad = _add_grads(_scale_grads(a.grad, b.iv), _scale_grads(b.grad, a.iv))
-        data = _absmax(a.iv) * b.data + _absmax(b.iv) * a.data
+        data = _under((a.data, b.iv[0]), (b.data, a.iv[0]))
         return _Node(_mul(a.iv, b.iv), a.err + b.err + 1, a.mag * b.mag, grad, data)
 
     def div(a: _Node, b: _Node) -> _Node:
@@ -473,7 +539,7 @@ def _enclose(model, body, lo, hi, with_grad: bool, row: int = 0, shift=None) -> 
                 _scale_grads(b.grad, _mul(a.iv, _mul(inv, inv))),
                 -1,
             )
-        data = a.data / m + _absmax(a.iv) * b.data / (m * m)
+        data = _under((a.data, inv[0]), (b.data, -a.iv[0] * inv[0] * inv[0]))
         mag = 2 * a.mag * b.mag / (m * m)
         return _Node(_mul(a.iv, inv), a.err + b.err + 1, mag, grad, data)
 
@@ -505,7 +571,7 @@ def _enclose(model, body, lo, hi, with_grad: bool, row: int = 0, shift=None) -> 
         if with_grad:
             d = _pow(base.iv, n - 1)
             grad = _scale_grads(base.grad, (min(n * d[0], n * d[1]), max(n * d[0], n * d[1])))
-        data = k * _absmax(_pow(base.iv, n - 1)) * base.data
+        data = _under((base.data, n * _pow(base.iv, n - 1)[0])) if base.data else None
         return _Node(iv, err, mag, grad, data)
 
     def func(name: str, a: _Node) -> _Node:
@@ -570,7 +636,8 @@ def _enclose(model, body, lo, hi, with_grad: bool, row: int = 0, shift=None) -> 
         return _Node((Fraction(0), top.iv[1]), top.err, top.mag, grad)
 
     def total(nodes) -> _Node:
-        s_lo = s_hi = mag = data = Fraction(0)
+        s_lo = s_hi = mag = Fraction(0)
+        data = []
         err = 0
         grad: Optional[dict] = {} if with_grad else None
         for i, a in enumerate(nodes):
@@ -578,9 +645,9 @@ def _enclose(model, body, lo, hi, with_grad: bool, row: int = 0, shift=None) -> 
             s_hi += a.iv[1]
             err += a.err + (1 if i else 0)
             mag += a.mag
-            data += a.data
+            data.append((a.data, Fraction(1)))
             grad = _add_grads(grad, a.grad) if with_grad else None
-        return _Node((s_lo, s_hi), err, mag, grad, data)
+        return _Node((s_lo, s_hi), err, mag, grad, _under(*data))
 
     def sub(e, idx) -> _Node:
         """``e`` at the element that broadcasts to position ``idx``."""
@@ -635,10 +702,14 @@ def _enclose(model, body, lo, hi, with_grad: bool, row: int = 0, shift=None) -> 
             return total([sub(term, idx) for term in e.terms])
         if t is SumExpression:
             s = _shape_of(e.operand)
-            if e.axis is None:
-                return total([ev(e.operand, i) for i in np.ndindex(s)])
-            k_ax = int(e.axis) % len(s)
-            return total([ev(e.operand, idx[:k_ax] + (i,) + idx[k_ax:]) for i in range(s[k_ax])])
+            axes = _axes_of(e, len(s))
+            kept = [a for a in range(len(s)) if a not in axes]
+            at = dict(zip(kept, idx, strict=True))
+            terms = []
+            for part in np.ndindex(*(s[a] for a in axes)):
+                at.update(zip(axes, part, strict=True))
+                terms.append(ev(e.operand, tuple(at[a] for a in range(len(s)))))
+            return total(terms)
         if t is MatMulExpression:
             _shape_of(e)  # refuses anything but 1-D / 2-D operands that agree
             n_left = len(_shape_of(e.left)) - 1
@@ -667,12 +738,13 @@ def _enclose(model, body, lo, hi, with_grad: bool, row: int = 0, shift=None) -> 
             args = [sub(a, idx) for a in e.args]
             if name in ("max", "min") and args:
                 pick = max if name == "max" else min
+                chosen = pick(args, key=lambda a: a.iv[0])  # the one, at a point
                 return _Node(
                     (pick(a.iv[0] for a in args), pick(a.iv[1] for a in args)),
                     max(a.err for a in args),
                     max(a.mag for a in args),
                     _hull_grads([a.grad for a in args]),
-                    max(a.data for a in args),
+                    chosen.data,
                 )
             if len(args) != 1:
                 raise _NotExact
@@ -757,7 +829,7 @@ def _rounding(model, body, rhs, lo, hi, row, shift) -> Optional[tuple[Fraction, 
     if not node.rigid:
         return bound, bound, False
     # The whole numbers of a row that nearly holds add up to what its decimal ones do.
-    data = 2 * (node.data + (abs(rhs_f) if _is_decimal(float(rhs)) else 0))
+    data = 2 * _decimal_share(node.data, float(rhs))
     explained = Fraction(ROUNDING_SAFETY * n_ops * UNIT_ROUNDOFF * data)
     return bound, min(bound, explained), node.still
 

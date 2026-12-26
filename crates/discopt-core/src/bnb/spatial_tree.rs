@@ -1679,7 +1679,10 @@ fn solve_tree(
                 }
             };
         }
-        // `region` knows the best value in the box: its only point's, or infinity.
+        // `region` knows the best value in the box: its only point's, or infinity. The
+        // lifted columns of `incumbent_x` are then the box's lower corner, not the point's.
+        // Only `solve_spatial_tree_recorded` has a `region`: no LNS hook reads them there,
+        // and its caller keeps the points itself.
         macro_rules! decided {
             ($value:expr, $lo:expr) => {
                 let value: f64 = $value;

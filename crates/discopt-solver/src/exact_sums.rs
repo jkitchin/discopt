@@ -8,10 +8,13 @@
 //! is a number here, as it is one to every method.
 //!
 //! `1e16 x + x` has a factor that is no floating-point number. Where rounding it can move a row
-//! over integers by more than [`COARSE`], the row is written with its side that much further
-//! out, an equation as two rows: what is proven of it holds for the row as given, by which a
-//! point is judged in the end. The bound of an objective is moved out by as much. A variable
-//! with room meets the rounded factor by a relative rounding of its own.
+//! by more than [`COARSE`], the row is written with its side that much further out, an equation
+//! as two rows: what is proven of it holds for the row as given, by which a point is judged in
+//! the end. Less than that is not accounted for: a point may miss a row by ten times as much.
+//! The bound of an objective is moved out by as much. A sum within a function has no
+//! side: a column of its own, between that much below 0 and above, is added to it ([`FINE`]).
+//! A continuous column in no other term of the sum meets its rounded factor by a rounding of
+//! its own value.
 
 use crate::poly::exact;
 use crate::rewrite::moved;
@@ -21,9 +24,11 @@ use discopt_core::expr::{
     VarInfo, VarType,
 };
 use discopt_core::presolve::directed::{next_down, next_up};
+use discopt_core::presolve::fbbt::{fbbt_until, forward_propagate_into, FwdScratch, Interval};
 use num_rational::BigRational;
 use num_traits::{Signed, ToPrimitive, Zero};
-use std::collections::HashMap;
+use std::cell::{OnceCell, RefCell};
+use std::collections::{HashMap, HashSet};
 
 /// The part of a total that rounding may take.
 const REL: f64 = 1e-13;
@@ -32,6 +37,12 @@ const REL: f64 = 1e-13;
 const DUST: f64 = 1e-12;
 /// Most that the factors of a row may move it by unseen, far below what a point may miss it by.
 const COARSE: f64 = 1e-7;
+/// The same for a sum within a function, whose slope makes more of it.
+const FINE: f64 = 1e-9;
+/// The LP layer's infinity.
+const LP_INF: f64 = 1e20;
+/// Sweeps over the rows for the range of a column without a bound.
+const SWEEPS: usize = 3;
 /// Terms read per node of the arena before a model is left as it is. One shared sum in
 /// another, many deep, has more terms than can be written.
 const MAX_TERMS_PER_NODE: usize = 50;
@@ -39,6 +50,7 @@ const MAX_TERMS_PER_NODE: usize = 50;
 const MAX_FACTORS: usize = 32;
 
 /// `model` written so that no sum cancels in floating point.
+#[derive(Default)]
 pub(crate) struct Folded {
     /// `None` where nothing changes.
     pub(crate) model: Option<ModelRepr>,
@@ -49,6 +61,8 @@ pub(crate) struct Folded {
     pub(crate) off: f64,
     /// Whether a row of `model` lets points in that the given one does not.
     pub(crate) loose: bool,
+    /// Columns of `model` after the given ones: what rounding takes from a sum in a function.
+    pub(crate) added: usize,
 }
 
 /// A factor as the search has it and as it is.
@@ -165,6 +179,10 @@ struct Reader<'a> {
     /// The numbers: constants and columns whose bounds are equal.
     number: Vec<Option<f64>>,
     left: usize,
+    /// The columns' bounds as given, and by the rows too.
+    bounds: Vec<Interval>,
+    tight: OnceCell<Vec<Interval>>,
+    scratch: RefCell<FwdScratch>,
 }
 
 impl<'a> Reader<'a> {
@@ -236,6 +254,11 @@ impl<'a> Reader<'a> {
             moves,
             number: values,
             left: MAX_TERMS_PER_NODE * n.max(100),
+            bounds: (model.variables.iter())
+                .map(|v| Interval::new(v.lb[0], v.ub[0]))
+                .collect(),
+            tight: OnceCell::new(),
+            scratch: RefCell::default(),
         })
     }
 
@@ -365,42 +388,132 @@ impl<'a> Reader<'a> {
         Some((numbers, groups))
     }
 
-    /// How far [`terms`] of `groups`, with their factors rounded, may be from the exact ones on
-    /// the box. A term without a largest value there is left out.
-    fn rest(&self, groups: &[Group]) -> Option<f64> {
+    /// How far `number` and the [`terms`] of `groups`, all of them rounded, may be from the exact
+    /// sum of `numbers` and `groups` on the box, and 0 where that is not worth a look. A term
+    /// without a largest value is left out.
+    fn moved(&self, numbers: &[Factor], groups: &[Group], unseen: f64) -> Option<f64> {
+        let quick = |g: &Group| match rounding(&g.factors) {
+            0.0 => 0.0,
+            by => by * self.size(g.leaf),
+        };
+        if rounding(numbers) + groups.iter().map(quick).sum::<f64>() <= unseen {
+            return Some(0.0);
+        }
+        let shared = self.shared(groups);
+        // A column with room makes up for what the decimal numbers leave open. A row over
+        // integers alone holds or does not.
+        let eased = groups.iter().any(|g| self.moves[g.leaf.0]);
         let mut all = 0.0;
         for g in groups {
-            let (whole, inner) = (total(&g.factors)?, g.inner.v.abs());
-            if whole.is_zero() {
+            let whole = total(&g.factors)?;
+            if whole.is_zero() || self.own_column(g).is_some_and(|j| !shared.contains(&j)) {
                 continue;
             }
-            let by = whole / g.inner.exact()?;
+            let (by, inner) = (&whole / g.inner.exact()?, g.inner.v.abs());
             let v = rounded(&by)?;
             let mut miss = apart(&by, v)? * inner;
             if inner != 1.0 {
                 // The two factors are multiplied where the term is read.
                 miss += f64::EPSILON * v.abs() * inner;
             }
-            let most = miss * self.size(g.leaf);
-            if miss > 0.0 && most.is_finite() {
-                all += most;
+            if miss > 0.0 && !(eased && miss <= open(&g.factors)) {
+                let most = miss * self.size(g.leaf);
+                all += if most.is_finite() { most } else { 0.0 };
             }
         }
-        Some(all)
+        let number = total(numbers)?;
+        let miss = apart(&number, rounded(&number)?)?;
+        if !(eased && miss <= open(numbers)) {
+            all += miss;
+        }
+        Some(1.000001 * all)
     }
 
-    /// The largest `|term|` over the box, where it is a product of variables.
+    /// The continuous column with room that the term of `g` is.
+    fn own_column(&self, g: &Group) -> Option<usize> {
+        let mut unused = Factor::one();
+        match self.key(g.leaf, &mut unused)[..] {
+            [(base, p)] if self.moves[base] && f64::from_bits(p) == 1.0 => {
+                match self.model.arena.get(ExprId(base)) {
+                    ExprNode::Variable { index, .. } => Some(*index),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// The columns with room that a term reads which is not one of them alone.
+    fn shared(&self, groups: &[Group]) -> HashSet<usize> {
+        let arena = &self.model.arena;
+        let mut open: Vec<ExprId> = (groups.iter())
+            .filter(|g| self.moves[g.leaf.0] && self.own_column(g).is_none())
+            .map(|g| g.leaf)
+            .collect();
+        let (mut seen, mut out) = (HashSet::new(), HashSet::new());
+        while let Some(id) = open.pop() {
+            if !self.moves[id.0] || !seen.insert(id.0) {
+                continue;
+            }
+            match arena.get(id) {
+                ExprNode::Variable { index, .. } => {
+                    out.insert(*index);
+                }
+                node => open.extend(parts(node).into_iter().flatten()),
+            }
+        }
+        out
+    }
+
+    /// The largest `|term|` over the box, without its factor.
     fn size(&self, id: ExprId) -> f64 {
         let mut unused = Factor::one();
         let key = self.key(id, &mut unused);
-        let part = |&(base, p): &(usize, u64)| match self.model.arena.get(ExprId(base)) {
-            ExprNode::Variable { index, .. } => {
-                let v = &self.model.variables[*index];
-                (v.lb[0].abs().max(v.ub[0].abs())).powf(f64::from_bits(p))
+        let over = |bounds: &[Interval]| {
+            let part = |&(base, p): &(usize, u64)| {
+                let most = match self.model.arena.get(ExprId(base)) {
+                    ExprNode::Variable { index, .. } => ends(&bounds[*index]),
+                    _ => {
+                        let mut scratch = self.scratch.borrow_mut();
+                        let arena = &self.model.arena;
+                        ends(
+                            &forward_propagate_into(arena, ExprId(base), bounds, &mut scratch)
+                                [base],
+                        )
+                    }
+                };
+                most.powf(f64::from_bits(p))
+            };
+            let size: f64 = key.iter().map(part).product();
+            // 0 times infinity.
+            if size.is_nan() {
+                f64::INFINITY
+            } else {
+                size
             }
-            _ => f64::INFINITY,
         };
-        key.iter().map(part).product()
+        let size = over(&self.bounds);
+        if size.is_finite() {
+            return size;
+        }
+        // Bounds of the points that keep the rows, which are those that count.
+        over(self.tight.get_or_init(|| {
+            let found = fbbt_until(self.model, SWEEPS, 1e-6, None);
+            let room = |v: f64| 1e-6 * v.abs().max(1.0);
+            (self.bounds.iter().zip(&found))
+                .map(|(b, t)| {
+                    Interval::new(b.lo.max(t.lo - room(t.lo)), b.hi.min(t.hi + room(t.hi)))
+                })
+                .collect()
+        }))
+    }
+}
+
+/// The largest `|v|` in `i`, infinite where nothing is known.
+fn ends(i: &Interval) -> f64 {
+    match i.lo.abs().max(i.hi.abs()) {
+        most if i.lo <= i.hi && most < LP_INF => most,
+        _ => f64::INFINITY,
     }
 }
 
@@ -460,15 +573,24 @@ fn lost(all: &[Factor], size: impl Fn() -> f64) -> Option<BigRational> {
     (!dust).then_some(sum)
 }
 
-/// Whether `sum`, the exact total of a row's numbers, is no more than the rounding of its
-/// decimal ones: `100000.1 + 200000.2 - 300000.3` is `2.9e-11` as the machine has the three.
-/// The row says 0. It is left as it is, for `PointCheck` allows for the rounding of the numbers
-/// that it finds in a row.
+/// What the decimal numbers in `all` leave open of its sum: a few roundings of each one, the
+/// same wherever it stands. `100000.1 x - 100000.1 y` leaves nothing open at `x = y`.
+fn open(all: &[Factor]) -> f64 {
+    let mut slope: HashMap<u64, f64> = HashMap::new();
+    for f in all {
+        for &(v, divide) in f.parts.iter().filter(|p| is_decimal(p.0)) {
+            // Times the number, its slope is the term itself.
+            *slope.entry(v.abs().to_bits()).or_default() += if divide { -f.v } else { f.v };
+        }
+    }
+    4.0 * f64::EPSILON / 2.0 * slope.values().map(|v| v.abs()).sum::<f64>()
+}
+
+/// Whether `sum`, the exact total of a row's numbers, is no more than what they leave open:
+/// `100000.1 + 200000.2 - 300000.3` is `2.9e-11` as the machine has the three. The row says 0.
+/// It is left as it is, for `PointCheck` allows for the rounding of the numbers in a row.
 fn noise(all: &[Factor], sum: &BigRational) -> bool {
-    let decimal = |f: &&Factor| is_decimal(f.v) || f.parts.iter().any(|p| is_decimal(p.0));
-    let error = |f: &Factor| f64::from(1 + f.ops) * f.v.abs();
-    let most: f64 = all.iter().filter(decimal).map(error).sum();
-    (sum.abs().to_f64()).is_some_and(|v| v <= 4.0 * f64::EPSILON / 2.0 * most)
+    (sum.abs().to_f64()).is_some_and(|v| v <= open(all))
 }
 
 /// `q` in floating point, if it has a value there.
@@ -479,12 +601,7 @@ fn rounded(q: &BigRational) -> Option<f64> {
 
 /// `model`, whose arrays are written out, with every sum that cancels added up exactly.
 pub(crate) fn exact_sums(model: &ModelRepr) -> Folded {
-    written(model).unwrap_or(Folded {
-        model: None,
-        inexact: false,
-        off: 0.0,
-        loose: false,
-    })
+    written(model).unwrap_or_default()
 }
 
 fn written(model: &ModelRepr) -> Option<Folded> {
@@ -520,21 +637,9 @@ fn written(model: &ModelRepr) -> Option<Folded> {
         inexact |= loss(&all).is_some();
         lost(numbers, || 1.0)
     };
-    // Whether rounding the numbers and the factors of a sum can move it that far.
-    let coarse = |reader: &Reader, numbers: &[Factor], groups: &[Group]| {
-        if groups.iter().any(|g| reader.moves[g.leaf.0]) {
-            return false;
-        }
-        let of = |g: &Group| match rounding(&g.factors) {
-            0.0 => 0.0,
-            by => by * reader.size(g.leaf),
-        };
-        let all = groups.iter().map(of).filter(|v| v.is_finite());
-        rounding(numbers) + all.sum::<f64>() > COARSE
-    };
     let mut off = 0.0;
-    let mut new: HashMap<usize, Vec<(BigRational, ExprId)>> = HashMap::new();
-    let mut numbers_of: HashMap<usize, BigRational> = HashMap::new();
+    // The terms of each sum, its number, and how far they may be from it.
+    let mut new: HashMap<usize, (Vec<(BigRational, ExprId)>, BigRational, f64)> = HashMap::new();
     for k in (0..old.len()).filter(|&k| top[k]) {
         if !is_sum(old.get(ExprId(k))) && reader.scaled_part(old.get(ExprId(k))).is_none() {
             continue;
@@ -542,14 +647,15 @@ fn written(model: &ModelRepr) -> Option<Folded> {
         let (numbers, groups) = reader.read(ExprId(k))?;
         let cancels = constant(&reader, &numbers, &groups).is_some()
             || (groups.iter()).any(|g| lost(&g.factors, || reader.size(g.leaf)).is_some());
-        let far = k == model.objective.0 && coarse(&reader, &numbers, &groups);
-        if cancels || far {
-            let number = total(&numbers)?;
-            if far {
-                off = reader.rest(&groups)? + apart(&number, rounded(&number)?)?;
-            }
-            new.insert(k, terms(&groups)?);
-            numbers_of.insert(k, number);
+        let whole = k == model.objective.0;
+        let unseen = if whole { COARSE } else { FINE };
+        let by = reader.moved(&numbers, &groups, unseen)?;
+        if whole {
+            off = if by > unseen { by } else { 0.0 };
+        }
+        if cancels || by > unseen {
+            let by = if whole || by <= unseen { 0.0 } else { by };
+            new.insert(k, (terms(&groups)?, total(&numbers)?, by));
         }
     }
     // A row with its right-hand side, which is one more number.
@@ -562,36 +668,64 @@ fn written(model: &ModelRepr) -> Option<Folded> {
         let sum = total(&numbers)?;
         let as_given = !moves && !sum.is_zero() && noise(&numbers, &sum);
         let number = constant(&reader, &numbers, &groups).is_some() && !as_given;
-        let far = !as_given && coarse(&reader, &numbers, &groups);
+        let by = match as_given {
+            true => 0.0,
+            false => reader.moved(&numbers, &groups, COARSE)?,
+        };
         if number
-            || far
+            || by > COARSE
             || (groups.iter()).any(|g| lost(&g.factors, || reader.size(g.leaf)).is_some())
         {
-            rows.insert(i, (terms(&groups)?, sum, far.then(|| reader.rest(&groups))));
+            rows.insert(i, (terms(&groups)?, sum, by));
         }
     }
     if new.is_empty() && rows.is_empty() {
         return Some(Folded {
-            model: None,
             inexact,
-            off: 0.0,
-            loose: false,
+            ..Folded::default()
         });
     }
+    let mut variables = model.variables.clone();
     let mut arena = ExprArena::new();
     let mut at: Vec<ExprId> = Vec::with_capacity(old.len());
     for k in 0..old.len() {
         at.push(match new.get(&k) {
-            Some(terms) => sum(&mut arena, terms, rounded(&numbers_of[&k])?, &at)?,
+            Some((terms, number, by)) => {
+                let own = sum(&mut arena, terms, rounded(number)?, &at)?;
+                match *by {
+                    0.0 => own,
+                    by => {
+                        let index = variables.len();
+                        let name = format!("rounding {index}");
+                        variables.push(VarInfo {
+                            name: name.clone(),
+                            var_type: VarType::Continuous,
+                            offset: index,
+                            size: 1,
+                            shape: vec![],
+                            lb: vec![-by],
+                            ub: vec![by],
+                        });
+                        let open = arena.add(ExprNode::Variable {
+                            name,
+                            index,
+                            size: 1,
+                            shape: vec![],
+                        });
+                        crate::model::sum_of(&mut arena, vec![own, open])
+                    }
+                }
+            }
             None if reader.read[k] => arena.add(moved(old.get(ExprId(k)).clone(), &at)),
             None => ExprId(usize::MAX),
         });
     }
-    let mut loose = false;
+    let added = variables.len() - model.variables.len();
+    let mut loose = added > 0;
     let mut constraints = Vec::with_capacity(model.constraints.len());
     for (i, c) in model.constraints.iter().enumerate() {
         let mut c = c.clone();
-        let Some((terms, number, far)) = rows.get(&i) else {
+        let Some((terms, number, by)) = rows.get(&i) else {
             c.body = at[c.body.0];
             constraints.push(c);
             continue;
@@ -599,11 +733,7 @@ fn written(model: &ModelRepr) -> Option<Folded> {
         let side = -number;
         let v = rounded(&side)?;
         c.body = sum(&mut arena, terms, 0.0, &at)?;
-        let by = match far {
-            Some(rest) => 1.000001 * ((*rest)? + apart(&side, v)?),
-            None => 0.0,
-        };
-        if by > COARSE {
+        if *by > COARSE {
             loose = true;
             let (low, high) = (next_down(v - by), next_up(v + by));
             for (sense, rhs, not) in [
@@ -630,13 +760,16 @@ fn written(model: &ModelRepr) -> Option<Folded> {
         objective: at[model.objective.0],
         arena,
         constraints,
+        n_vars: model.n_vars + added,
+        variables,
         ..model.clone()
     };
     Some(Folded {
         model: Some(out),
         inexact,
-        off: if off > COARSE { off } else { 0.0 },
+        off,
         loose,
+        added,
     })
 }
 
@@ -894,6 +1027,129 @@ mod tests {
         m.add_constraint(0.0, 0.1 * x + 0.2 * x - 0.3 * y, 0.0)
             .unwrap();
         assert!(exact_sums(&repr(&m)).model.is_none());
+    }
+
+    /// `(1e16 + 1) x^p - (1e16 + 2) y^p`, -1 at (1, 1) and -2 as rounded.
+    fn a_unit_lost(x: Var, y: Var, p: f64) -> Expr {
+        let big = 1e16;
+        big * x.pow(p) + x.pow(p) - big * y.pow(p) - 2.0 * y.pow(p)
+    }
+
+    /// The most `y - z` with `z` in `[0, room]` and the row `of` adds.
+    fn most(room: f64, of: impl Fn(&mut Model, [Var; 3])) -> crate::Outcome {
+        let mut m = Model::new();
+        let [x, y] = [(); 2].map(|()| m.add_var(VarType::Binary, 0.0, 1.0).unwrap());
+        let z = m.add_var(Continuous, 0.0, room).unwrap();
+        of(&mut m, [x, y, z]);
+        m.set_objective(Maximize, y - z).unwrap();
+        m.solve().unwrap()
+    }
+
+    /// Each of these was `Infeasible`, but for the last column with room for the whole unit:
+    /// that was `Optimal` at -1.
+    #[test]
+    fn a_column_elsewhere_in_the_row_does_not_make_up_for_a_factor() {
+        for p in [1.0, 2.0] {
+            for room in [1e-3, 0.4, 3.0] {
+                let found = most(room, |m, [x, y, z]| {
+                    m.add_constraint(-1.0, a_unit_lost(x, y, p) - z, -1.0)
+                        .unwrap();
+                });
+                assert_eq!(found.status, SolveStatus::Optimal, "{p} {room}");
+                let v = found.objective.unwrap();
+                assert!((v - 1.0).abs() < 1e-6, "{p} {room}: {v}");
+            }
+        }
+        // `z` in the rounded terms is the same `z` in all of them.
+        let mut m = Model::new();
+        let [x, y] = [(); 2].map(|()| m.add_var(VarType::Binary, 0.0, 1.0).unwrap());
+        let z = m.add_var(Continuous, 1.0, 1.001).unwrap();
+        let row = 1e16 * (x * z) + x * z - 1e16 * (y * z) - 2.0 * (y * z);
+        m.add_constraint(-1.002, row, -0.5).unwrap();
+        m.set_objective(Maximize, y).unwrap();
+        let found = m.solve().unwrap();
+        assert!(found.status != SolveStatus::Infeasible, "{found:?}");
+        assert!(found.bound.is_none_or(|b| b >= 1.0), "{found:?}");
+    }
+
+    /// `exp(-1)` at (1, 1) and `exp(-2)` as rounded, which the row does not take.
+    #[test]
+    fn a_factor_that_is_rounded_costs_no_point_in_a_function() {
+        for p in [1.0, 2.0] {
+            // With and without numbers that cancel.
+            for k in [0.0, M] {
+                let row = |m: &mut Model, [x, y, z]: [Var; 3]| {
+                    let sum = a_unit_lost(x, y, p) - z + k + 1.5 - k;
+                    m.add_constraint(1.2, sum.exp(), f64::INFINITY).unwrap();
+                    m.add_constraint(2.0, x + y, 2.0).unwrap();
+                };
+                let found = most(0.1, row);
+                assert!(found.status != SolveStatus::Infeasible, "{p} {k}");
+                assert!(found.bound.is_none_or(|b| b >= 1.0), "{found:?}");
+                let v = found.objective.expect("the only point");
+                assert!((v - 1.0).abs() < 1e-6, "{p} {k}: {v}");
+            }
+            // In the objective: exp(1/2) at the only point, and exp(-1/2) as rounded.
+            let mut m = Model::new();
+            let [x, y] = [(); 2].map(|()| m.add_var(VarType::Binary, 0.0, 1.0).unwrap());
+            m.add_constraint(2.0, x + y, 2.0).unwrap();
+            m.set_objective(Minimize, (a_unit_lost(x, y, p) + 1.5).exp())
+                .unwrap();
+            m.set_option("time_limit", 2.0).unwrap();
+            let found = m.solve().unwrap();
+            let best = 0.5f64.exp();
+            assert!(found.bound.is_none_or(|b| b <= best + 1e-9), "{found:?}");
+            assert!((found.objective.unwrap() - best).abs() < 1e-9, "{found:?}");
+        }
+        // Rounding that no search can see adds no column.
+        let mut m = Model::new();
+        let [x, y] = [(); 2].map(|()| m.add_var(VarType::Integer, 0.0, 1e4).unwrap());
+        m.add_constraint(1.0, (x / 3.0 + 0.1 * y + 0.2 * y).exp(), 9.0)
+            .unwrap();
+        let folded = exact_sums(&repr(&m));
+        assert!(folded.model.is_none() && !folded.loose);
+    }
+
+    /// Terms that are functions, and integers of any size.
+    #[test]
+    fn a_large_term_moves_its_row_by_what_it_is_worth() {
+        for ub in [1.0, 1e5, 1e9] {
+            let mut m = Model::new();
+            let [x, y] = [(); 2].map(|()| m.add_var(VarType::Integer, 0.0, ub).unwrap());
+            m.add_constraint(-1.0, a_unit_lost(x, y, 1.0), -1.0)
+                .unwrap();
+            m.add_constraint(1.0, x + y, f64::INFINITY).unwrap();
+            m.set_objective(Minimize, x + y).unwrap();
+            let found = m.solve().unwrap();
+            assert_eq!(found.status, SolveStatus::Optimal, "{ub}");
+            assert_eq!(found.objective, Some(2.0), "{ub}");
+        }
+        let reader_size = |m: &Model| {
+            let model = repr(m);
+            let reader = Reader::new(&model).unwrap();
+            let (_, groups) = Reader::new(&model).unwrap().read(model.objective).unwrap();
+            reader.size(groups[0].leaf)
+        };
+        let mut m = Model::new();
+        let x = m.add_var(VarType::Integer, -2.0, f64::INFINITY).unwrap();
+        m.set_objective(Minimize, 3.0 * x.pow(2.0).exp()).unwrap();
+        assert_eq!(reader_size(&m), f64::INFINITY);
+        // The row bounds it.
+        m.add_constraint(-1.0, 2.0 * x, 6.0).unwrap();
+        let size = reader_size(&m);
+        assert!((9f64.exp()..9.1f64.exp()).contains(&size), "{size}");
+    }
+
+    /// `100000.1 x - 100000.1 y` leaves nothing open, whatever the number is short for.
+    #[test]
+    fn a_number_is_off_by_the_same_wherever_it_stands() {
+        let times = |a: f64, b: f64| Factor::one().times(a, false).times(b, false);
+        let c = 100000000000000.1;
+        assert_eq!(open(&[times(c, 1.0), times(c, -1.0)]), 0.0);
+        let two = open(&[times(c, 1.0), times(c, 1.0)]);
+        assert_eq!(two, 2.0 * open(&[times(c, 1.0)]));
+        assert!((0.08..0.1).contains(&two), "{two}");
+        assert_eq!(open(&[times(1e14, 1.0), times(0.375, 1.0)]), 0.0);
     }
 
     /// Decimal data that says 0 is not a number of its own, whatever its size.

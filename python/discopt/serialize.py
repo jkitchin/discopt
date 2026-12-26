@@ -186,7 +186,6 @@ from discopt.modeling.core import (
     _LogicalConstraint,
     _readonly_bound,
     _SOSConstraint,
-    _sum_along,
 )
 from discopt.provenance import capture as _capture_provenance
 from discopt.provenance import skew_warning
@@ -1060,7 +1059,7 @@ def _decode_nodes(table: list[dict], variables: Any, params: list[Parameter], mi
         elif op == "sum":
             base, axis = refs[nd["a"]], _dec_axis(nd["axis"])
             _check_axis_in_range(base, axis, i)
-            built.append(_sum_along(base, axis))
+            built.append(SumExpression(base, axis))
         elif op == "sum_over":
             built.append(SumOverExpression([refs[a] for a in _seq(nd["args"], f"node {i} args")]))
     _retag_atoms(table, built, variables, params)

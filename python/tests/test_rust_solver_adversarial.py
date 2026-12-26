@@ -1234,3 +1234,195 @@ def test_an_lp_without_rows_is_scaled():
         )
         assert a.shape == shape and scale.tolist() == [1.0] * shape[1]
         assert c.tolist() == [1.0] * shape[1] and rhs is b and box is bounds
+
+
+# Iteration 11: what the correction of iteration 10 left out.
+
+
+def _no_false_proof(result, value):
+    """``value`` is the minimum: it is found or not, and nothing past it is proven."""
+    assert result.status not in ("infeasible", "unbounded"), result
+    assert result.objective is None or result.objective >= value - 1e-6, result
+    assert result.bound is None or result.bound <= value + 1e-6, result
+
+
+@rust_solver
+@both_routes
+@pytest.mark.parametrize("p", [1, 2])
+def test_a_column_with_little_room_does_not_make_up_for_a_factor(solver, p):
+    # Only x = y = 1, z = 0 is a point. The room of z, a thousandth, was taken to meet the
+    # unit lost in 1e16 + 1: certified infeasible for p = 1.
+    m = dm.Model("room")
+    x, y = m.binary("x"), m.binary("y")
+    z = m.continuous("z", lb=0.0, ub=1e-3)
+    m.subject_to(1e16 * x**p + x**p - 1e16 * y**p - 2.0 * y**p + z == -1.0)
+    m.minimize(-y)
+    result = m.solve(solver=solver, time_limit=10)
+    _no_false_proof(result, -1.0)
+    if p == 2:
+        # The LP engine cannot decide the linear one, and says so.
+        assert result.objective == pytest.approx(-1.0)
+    if (solver, p) == ("rust", 2):
+        _certified(result, -1.0)
+
+
+def _cancels(x, y):
+    """0.5 at (1, 1), with two factors that no floating-point number holds."""
+    big = 2.0**53
+    return 1e16 * x**2 + x**2 - 1e16 * y**2 - 2.0 * y**2 + big + 1.5 - big
+
+
+@rust_solver
+@both_routes
+def test_a_factor_rounded_within_a_function_cuts_off_no_point(solver):
+    # exp(0.5) >= 1.2 at the only point: certified infeasible.
+    m = dm.Model("within")
+    x, y = m.binary("x"), m.binary("y")
+    m.subject_to(x + y == 2)
+    m.subject_to(dm.exp(_cancels(x, y)) >= 1.2)
+    m.minimize(-x)
+    result = m.solve(solver=solver, time_limit=10)
+    _no_false_proof(result, -1.0)
+    if solver == "rust":
+        _certified(result, -1.0)
+
+
+@rust_solver
+@both_routes
+@pytest.mark.parametrize("sign", [1.0, -1.0])
+def test_a_factor_rounded_within_an_objective_proves_no_bound(solver, sign):
+    m = dm.Model("within")
+    x, y = m.binary("x"), m.binary("y")
+    m.subject_to(x + y == 2)
+    m.minimize(sign * dm.exp(_cancels(x, y)))
+    result = m.solve(solver=solver, time_limit=3)
+    assert not result.gap_certified or result.objective == pytest.approx(sign * math.exp(0.5))
+    assert result.bound is None or result.bound <= sign * math.exp(0.5) + 1e-6
+
+
+@rust_solver
+@both_routes
+def test_the_square_of_a_sum_that_loses_a_unit(solver):
+    # (2^53 x + 3) - 2^53 x is 3, and 4 in floating point. Corrected to first order its
+    # square was 8, which passed for a point of the row and for the minimum.
+    for row in (True, False):
+        m = dm.Model("square")
+        x = m.integer("x", lb=1, ub=1)
+        z = m.integer("z", lb=0, ub=2)
+        s = (M * x + 3.0) - M * x
+        if row:
+            m.subject_to(s * s <= 8.5 + z)
+            m.minimize(z)
+        else:
+            m.minimize(s * s + z)
+        value = 1.0 if row else 9.0
+        result = m.solve(solver=solver, time_limit=10)
+        assert not result.gap_certified or result.objective == pytest.approx(value), result
+        assert result.bound is None or result.bound <= value + 1e-6
+
+
+@pytest.mark.parametrize("off, ok", [(0.0, True), (0.01, False), (0.4, False)])
+def test_a_number_that_cancels_explains_no_miss(off, ok):
+    # C x - C y is 0 at x = y, whatever number C is short for.
+    from discopt.validation.feasibility import verify_point
+
+    c = 100000000000000.1
+    m = dm.Model("cancels")
+    x, y = (m.integer(n, lb=0, ub=2) for n in "xy")
+    m.subject_to(c * x - c * y >= off)
+    m.minimize(x)
+    assert verify_point(m, np.array([1.0, 1.0])).ok is ok
+    # Two numbers are each off by their own rounding.
+    m = dm.Model("two")
+    x, y = (m.integer(n, lb=0, ub=2) for n in "xy")
+    m.subject_to(c * x - (c + 0.03125) * y >= 0.0)
+    m.minimize(x)
+    assert verify_point(m, np.array([1.0, 1.0])).ok
+
+
+@rust_solver
+def test_a_linear_model_is_solved_as_one_where_a_bound_misses_a_row_by_a_rounding(monkeypatch):
+    # 0.4 * 600000 is 240000.00000000003. The point was refused, so the linear method had
+    # none and the model went to the spatial search. Recentred, the row is another one.
+    monkeypatch.setenv("DISCOPT_RECENTRE", "0")
+    m = dm.Model("rounding")
+    x = m.integer("x", lb=0, ub=3)
+    y = m.continuous("y", lb=600000.0, ub=600600.0)
+    m.subject_to(0.4 * y <= 240000.0)
+    m.minimize(x - y)
+    result = m.solve(solver="rust", time_limit=10)
+    _certified(result, -600000.0)
+    assert result.solver_stats["rust/method"] != "spatial", result.solver_stats
+
+
+@rust_solver
+@both_routes
+@pytest.mark.parametrize("axis", [(0, 1), (0, 2), (-1, 1), (2, 0, 1), 1], ids=str)
+def test_a_sum_over_several_axes_is_that_of_numpy(solver, axis):
+    rng = np.random.default_rng(3)
+    w = rng.integers(-3, 4, (2, 1, 2)).astype(float)
+    m = dm.Model("axes")
+    x = m.integer("x", shape=w.shape, lb=0, ub=2)
+    total = dm.sum(w * x**2, axis=axis)
+    points = np.array(list(itertools.product(range(3), repeat=w.size))).reshape(-1, *w.shape)
+    by_hand = np.array([np.sum(w * p**2, axis=axis) for p in points])
+    m.subject_to(total <= 4.5)
+    m.maximize(dm.sum(total) + 0.25 * x[0, 0, 0])
+    holds = np.all(by_hand.reshape(len(points), -1) <= 4.5, axis=1)
+    values = by_hand.reshape(len(points), -1).sum(axis=1) + 0.25 * points[:, 0, 0, 0]
+    result = m.solve(solver=solver, time_limit=30)
+    assert result.status == "optimal" and result.gap_certified
+    assert result.objective == pytest.approx(values[holds].max(), abs=1e-4)
+
+
+def test_an_axis_named_twice_is_refused_by_the_extension():
+    from discopt._rust import model_to_repr
+    from discopt.modeling.core import SumExpression
+
+    m = dm.Model("twice")
+    x = m.integer("x", shape=(2, 2), lb=0, ub=1)
+    m.minimize(dm.sum(x))
+    m._objective.expression = SumExpression(x, axis=(0, 0))
+    with pytest.raises(ValueError, match="twice|axis"):
+        model_to_repr(m, getattr(m, "_builder", None))
+
+
+def test_an_extension_that_cannot_look_for_rounded_factors_says_so(monkeypatch):
+    from discopt import _repr_cache, _rust
+
+    m = dm.Model("old")
+    x = m.integer("x", lb=0, ub=1)
+    m.minimize(x)
+    monkeypatch.delattr(_rust, "is_rounded_py", raising=False)
+    with pytest.warns(RuntimeWarning, match="Rebuild"):
+        assert not _repr_cache.rounds_a_factor(m, None)
+
+
+def test_a_jacobian_that_fails_is_reported(caplog):
+    from discopt._relax._fallback import FALLBACK_WARNINGS
+    from discopt.validation import feasibility
+
+    class Broken:
+        def evaluate_jacobian(self, x):
+            raise ZeroDivisionError("no slope")
+
+    FALLBACK_WARNINGS.seen.clear()
+    with caplog.at_level("WARNING"):
+        blind = feasibility._rows_that_lose_units(Broken(), np.zeros(2), np.zeros(3))
+    assert blind.tolist() == [False] * 3
+    assert "ZeroDivisionError" in caplog.text
+
+
+def test_a_home_is_not_a_pole_where_an_atom_has_no_rule():
+    from discopt._relax.convexity.interval import Interval
+    from discopt._relax.convexity.interval_eval import evaluate_interval_traced
+    from discopt._relax.gdp_reformulate import _defined_home
+
+    m = dm.Model("home")
+    t, p = m.continuous("t", lb=0, ub=2), m.continuous("p", lb=1, ub=2)
+    row = (t - 1.0) ** p + 1.0 / t
+    at_0 = {t: Interval.point(np.array(0.0)), p: Interval.point(np.array(1.0))}
+    _, no_rule, undefined = evaluate_interval_traced(row, None, at_0)
+    assert no_rule and undefined  # both, and the point nearest 0 was taken
+    home = _defined_home(row, {"t": t, "p": p}, {})
+    assert home is not None and home["t"] != 0.0

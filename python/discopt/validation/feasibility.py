@@ -976,7 +976,13 @@ def _rows_that_lose_units(evaluator, x_flat: np.ndarray, val: np.ndarray) -> np.
     try:
         J = screen_jacobian(evaluator, x_flat)
     except Exception as exc:  # noqa: BLE001 - reported, not swallowed
-        logger.debug("feasibility: Jacobian unavailable, rounding not screened: %s", exc)
+        from discopt._relax._fallback import warn_fallback_once
+
+        warn_fallback_once(
+            "the Jacobian at a point to be verified",
+            exc,
+            "rows that hold only because floating point loses whole units are not looked for",
+        )
         return np.zeros(val.size, dtype=bool)
     if J.ndim != 2 or J.shape[0] < val.size or 0 in J.shape:
         return np.zeros(val.size, dtype=bool)

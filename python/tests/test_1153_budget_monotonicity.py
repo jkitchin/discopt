@@ -775,9 +775,10 @@ def _worse(a: float | None, b: float | None, minimize: bool) -> bool:
 @pytest.mark.slow
 @pytest.mark.correctness
 @pytest.mark.skipif(not _DATA.is_dir(), reason="MINLPLib corpus not vendored")
+@pytest.mark.usefixtures("other_routes")
 def test_incumbent_quality_is_monotone_in_time_limit():
-    """More budget must never yield a worse incumbent (#1153's gate), on the shipped
-    defaults.
+    """More budget must never yield a worse incumbent (#1153's gate), on the routes that
+    have the root pump. :func:`test_quality_is_monotone_on_the_crate_route` is the default's.
 
     A statement about wall-clock budgets, so it is measured on them. The mechanism it
     guards is checked without a clock by ``test_root_pump_stage_grant`` and
@@ -786,13 +787,32 @@ def test_incumbent_quality_is_monotone_in_time_limit():
     ``DISCOPT_HEUR_ENTRY_SHARE`` existed; #2566 retired that flag, and the node count
     under a 5 s and a 10 s wall answered for the machine as much as for the code.
     """
+    _assert_monotone(_COLLAPSE_PANEL + ("tspn12",), _LADDER)
+
+
+@pytest.mark.slow
+@pytest.mark.correctness
+@pytest.mark.requires_rust_solver
+@pytest.mark.skipif(not _DATA.is_dir(), reason="MINLPLib corpus not vendored")
+def test_quality_is_monotone_on_the_crate_route():
+    """The same on the Rust crate, the default since #2610, without ``heatexch_gen2``.
+
+    The crate has a point of that one at 5 s, where the other routes have none, and improves
+    it by searches near it whose turns and lengths go by the clock. Whether one succeeds is
+    chance: four runs ended at 830282, 830282, 825839 and 635838 with 10 s, and at 641338,
+    825080, 830282 and 825594 with 20 s, so more time can end worse. The points of the two
+    others were the same in all four."""
+    _assert_monotone(("tspn10", "tspn12"), (2.5, 5.0, 10.0))
+
+
+def _assert_monotone(names: tuple[str, ...], ladder: tuple[float, ...]) -> None:
     comparisons = 0
     violations: list[str] = []
-    for name in _COLLAPSE_PANEL + ("tspn12",):
+    for name in names:
         path = _DATA / f"{name}.nl"
         if not path.exists():
             continue
-        rung = [(tl, *_solve(path, tl)) for tl in _LADDER]
+        rung = [(tl, *_solve(path, tl)) for tl in ladder]
         for (tl_a, obj_a, minimize), (tl_b, obj_b, _) in zip(rung, rung[1:]):
             if obj_a is None:
                 continue  # nothing to be monotone about yet

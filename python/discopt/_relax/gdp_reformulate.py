@@ -4022,7 +4022,7 @@ def _defined_home(
     sequence of points; ``None`` if none does. The columns in ``at_home`` stay there.
 
     The enclosure of ``g_t`` can be finite where it has no value: ``atan(x / x)`` at 0.
-    An atom without an enclosure rule says nothing, and the point nearest 0 is taken.
+    An atom without an enclosure rule says nothing, and the rest of ``g_t`` decides.
     """
     from discopt._relax.convexity.interval import Interval
     from discopt._relax.convexity.interval_eval import evaluate_interval_traced
@@ -4043,7 +4043,7 @@ def _defined_home(
         box = {columns[n]: Interval.point(v) for n, v in home.items()}
         enc, no_rule, undefined = evaluate_interval_traced(g_t, None, box)
         finite = np.all(np.isfinite(enc.lo)) and np.all(np.isfinite(enc.hi))
-        if no_rule or (finite and not undefined):
+        if (no_rule or finite) and not undefined:
             return home
     return None
 

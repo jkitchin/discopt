@@ -3006,6 +3006,11 @@ fn sum_axes(axis: &Bound<'_, PyAny>) -> PyResult<Option<Vec<usize>>> {
             ))
         })?;
     axes.sort_unstable();
+    if axes.windows(2).any(|a| a[0] == a[1]) {
+        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+            "sum(axis={axis}) names an axis twice"
+        )));
+    }
     Ok(Some(axes))
 }
 

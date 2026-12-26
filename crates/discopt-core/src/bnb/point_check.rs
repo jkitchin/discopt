@@ -20,11 +20,12 @@
 //! line rejects a point whose small residual sits on a nearly flat row and is
 //! really far from feasible (#1254).
 //!
-//! No move repairs a row over integers and fixed columns alone, and one rounding of
-//! `336933.306` is `5.8e-11`: held to `1e-12`, the solution of `0.2 x == ...` misses its own
-//! row. Such a row may in addition miss by what its data cannot resolve: a few roundings of
-//! each decimal number and function value in it. A whole number or a short fraction is what
-//! it says, whatever its size, and adds nothing.
+//! No move repairs a row over integers and fixed columns alone, nor one whose columns are at
+//! the bounds that stop them, and one rounding of `336933.306` is `5.8e-11`: held to `1e-12`,
+//! the solution of `0.2 x == ...` misses its own row, and so does `x = 600000` in
+//! `0.4 x <= 240000, x >= 600000`. A row may in addition miss by what its data cannot resolve:
+//! a few roundings of each decimal number and function value in it. A whole number or a short
+//! fraction is what it says, whatever its size, and adds nothing.
 //!
 //! The violation itself is that of the exact row, to 106 bits. `2^53 x + z - 2^53 y <= 0` holds
 //! in floating point at `x = y = z = 1`, where it is violated by 1.
@@ -50,7 +51,7 @@ const BOUND_REL_TOL: f64 = 1e-4;
 const DISTANCE_TOL: f64 = 1e-4;
 /// Residual that arithmetic on a unit-scale row cannot resolve.
 const ROW_FLOOR: f64 = 1e-12;
-/// How many roundings of its decimal numbers a row over integers may miss by: a right-hand side
+/// How many roundings of its decimal numbers a row may miss by: a right-hand side
 /// that the caller added up is off by several.
 const ROUNDING_SAFETY: f64 = 4.0;
 /// Roundings of a function value, whose library is good to a few units in the last place.
@@ -79,11 +80,10 @@ pub struct PointCheck<'m> {
     column: Vec<Option<usize>>,
     val: Vec<f64>,
     /// What `val` rounded off, by [`PointCheck::correct`].
+    high: Vec<f64>,
     low: Vec<f64>,
     adj: Vec<f64>,
     grad: Vec<f64>,
-    /// Whether each root reads integers and fixed columns only.
-    rigid: Vec<bool>,
     /// The roots that hold a node without a value for some operands.
     partial: Vec<usize>,
     /// For [`PointCheck::enclosures`].
@@ -213,31 +213,23 @@ pub fn is_decimal(v: f64) -> bool {
     v.is_finite() && v.fract() != 0.0 && v.to_bits().trailing_zeros() < SHORT
 }
 
-/// `p` as an exponent that [`off_power`] multiplies out.
+/// `p` as an exponent that [`power`] multiplies out.
 fn small_power(p: f64) -> Option<i32> {
     (p.fract() == 0.0 && p.abs() <= 64.0).then_some(p as i32)
 }
 
-/// What `v`, the floating-point `|a|` of `a + da`, is off by.
-fn off_abs(a: f64, da: f64) -> f64 {
-    if a == 0.0 {
-        da.abs()
-    } else {
-        a.signum() * da
-    }
-}
-
-/// `(a + da)^n - v`.
-fn off_power((a, da): (f64, f64), n: i32, v: f64) -> f64 {
+/// `(a + da)^n` as two numbers.
+fn power((a, da): (f64, f64), n: i32) -> (f64, f64) {
     let (mut p, mut dp) = (1.0, 0.0);
     for _ in 0..n.abs() {
         let (q, e) = two_prod(p, a);
         (p, dp) = two_sum(q, e + (p * da + dp * a));
     }
     if n >= 0 {
-        (p - v) + dp
+        (p, dp)
     } else {
-        (v.mul_add(-p, 1.0) - v * dp) / p
+        let v = 1.0 / p;
+        (v, (v.mul_add(-p, 1.0) - v * dp) / p)
     }
 }
 
@@ -284,8 +276,6 @@ impl<'m> PointCheck<'m> {
             ids.sort_unstable();
             order.push(ids);
         }
-        let still = |k: &usize| column[*k].is_none_or(|j| is_int[j] || lb[j] == ub[j]);
-        let rigid = order.iter().map(|ids| ids.iter().all(still)).collect();
         let is = |k: &usize| is_partial(model.arena.get(ExprId(*k)));
         let partial = (0..order.len()).filter(|&r| order[r].iter().any(is));
         let partial = partial.collect();
@@ -297,8 +287,8 @@ impl<'m> PointCheck<'m> {
             order,
             column,
             val: vec![0.0; n_nodes],
+            high: vec![0.0; n_nodes],
             low: vec![0.0; n_nodes],
-            rigid,
             adj: vec![0.0; n_nodes],
             grad: vec![0.0; n],
             partial,
@@ -573,45 +563,62 @@ impl<'m> PointCheck<'m> {
         let miss = anchor
             .max(ABS_TOL * scale)
             .min(DISTANCE_TOL * room_sum.min(plain) + floor);
-        match self.rigid[r] {
-            true => miss + self.unresolved(r, rhs),
-            false => miss,
-        }
+        miss + self.unresolved(r, rhs)
     }
 
     /// What the data of root `r` leaves open of its residual: roundings of its decimal numbers
     /// and function values, by the adjoints of the last [`Self::gradient`].
+    ///
+    /// A number is off by the same wherever it stands: `C x - C y` is 0 at `x = y` for the `C`
+    /// that `100000000000000.1` is short for, as it is for the nearest one to it.
     fn unresolved(&self, r: usize, rhs: f64) -> f64 {
-        let decimal = |v: f64| if is_decimal(v) { v.abs() } else { 0.0 };
-        let size = |k: usize| {
-            let v = self.val[k];
+        // By the size of the number, or by the column: a value of one is no other one's.
+        let mut slopes: Vec<((bool, u64), f64)> = Vec::new();
+        let mut functions = 0.0;
+        let mut decimal = |column: Option<usize>, v: f64, slope: f64| {
+            if is_decimal(v) {
+                let data = column.is_none_or(|j| self.lb[j] == self.ub[j]);
+                let by = column
+                    .filter(|_| !data)
+                    .map_or(v.abs().to_bits(), |j| j as u64);
+                slopes.push(((data, by), slope * v));
+            }
+        };
+        decimal(None, rhs, -1.0);
+        for &k in &self.order[r] {
+            let (v, slope) = (self.val[k], self.adj[k]);
             if self.column[k].is_some() {
-                return decimal(v);
+                decimal(self.column[k], v, slope);
+                continue;
             }
             let known = |t: &ExprId| self.val[t.0].fract() == 0.0;
-            match self.model.arena.get(ExprId(k)) {
+            let rounded = match self.model.arena.get(ExprId(k)) {
                 ExprNode::Constant(_)
                 | ExprNode::ConstantArray(..)
-                | ExprNode::Parameter { .. } => decimal(v),
+                | ExprNode::Parameter { .. } => {
+                    decimal(None, v, slope);
+                    false
+                }
                 ExprNode::BinaryOp {
                     op: BinOp::Pow,
                     right,
                     ..
-                } if small_power(self.val[right.0]).is_none() => FUNC_ROUNDINGS * v.abs(),
+                } => small_power(self.val[right.0]).is_none(),
                 ExprNode::FunctionCall { func, args } => match func {
-                    MathFunc::Min | MathFunc::Max | MathFunc::Abs | MathFunc::Sqrt => 0.0,
+                    MathFunc::Min | MathFunc::Max | MathFunc::Abs | MathFunc::Sqrt => false,
                     // As `log2 8`.
-                    _ if v.fract() == 0.0 && args.iter().all(known) => 0.0,
-                    _ => FUNC_ROUNDINGS * v.abs(),
+                    _ => v.fract() != 0.0 || !args.iter().all(known),
                 },
-                _ => 0.0,
+                _ => false,
+            };
+            if rounded && slope != 0.0 {
+                functions += FUNC_ROUNDINGS * (slope * v).abs();
             }
-        };
-        let all = self.order[r].iter().map(|&k| match size(k) {
-            0.0 => 0.0,
-            v => self.adj[k].abs() * v,
-        });
-        let sum = ROUNDING_SAFETY * f64::EPSILON / 2.0 * (decimal(rhs) + all.sum::<f64>());
+        }
+        slopes.sort_unstable_by_key(|s| s.0);
+        let alike = slopes.chunk_by(|a, b| a.0 == b.0);
+        let numbers = alike.map(|all| all.iter().map(|s| s.1).sum::<f64>().abs());
+        let sum = ROUNDING_SAFETY * f64::EPSILON / 2.0 * (numbers.sum::<f64>() + functions);
         // Nothing is known of a sum without a value, so nothing is allowed.
         if sum.is_finite() {
             sum
@@ -620,74 +627,133 @@ impl<'m> PointCheck<'m> {
         }
     }
 
-    /// What [`Self::value`] of root `r` rounded off, to the second order: its exact value is the
-    /// sum of the two. A function other than a root or a whole power counts as it is computed.
+    /// What [`Self::value`] of root `r` rounded off: its exact value, to 106 bits, is the sum of
+    /// the two. A function other than a root or a whole power counts as it is computed. NaN
+    /// where one has no value at its exact argument.
+    ///
+    /// Every node has its exact value as the sum of a number and what that one rounds off. The
+    /// square of `(2^53 x + 3) - 2^53 x`, 4 in floating point and off by 1, is 9: neither 16 nor
+    /// what the slope at 4 makes of it, 8.
     fn correct(&mut self, r: usize) -> f64 {
-        let (val, low) = (&self.val, &mut self.low);
-        for &k in &self.order[r] {
-            let v = val[k];
-            if self.column[k].is_some() {
-                low[k] = 0.0;
-                continue;
-            }
-            let off = match self.model.arena.get(ExprId(k)) {
-                ExprNode::BinaryOp { op, left, right } => {
-                    let ((a, da), (b, db)) =
-                        ((val[left.0], low[left.0]), (val[right.0], low[right.0]));
-                    match op {
-                        BinOp::Add => two_sum(a, b).1 + (da + db),
-                        BinOp::Sub => two_sum(a, -b).1 + (da - db),
-                        BinOp::Mul => two_prod(a, b).1 + (a * db + b * da),
-                        BinOp::Div => (v.mul_add(-b, a) + (da - v * db)) / b,
-                        BinOp::Pow => match small_power(b) {
-                            Some(n) => off_power((a, da), n, v),
-                            None if da == 0.0 => 0.0,
-                            None => b * a.powf(b - 1.0) * da,
-                        },
-                    }
-                }
-                ExprNode::UnaryOp { op, operand } => match op {
-                    UnOp::Neg => -low[operand.0],
-                    UnOp::Abs => off_abs(val[operand.0], low[operand.0]),
-                },
-                ExprNode::SumOver { terms } => {
-                    let mut sum = Sum::default();
-                    let mut rest = 0.0;
-                    for t in terms {
-                        sum.add_prod(val[t.0], 1.0);
-                        rest += low[t.0];
-                    }
-                    (sum.hi - v) + (sum.lo + rest)
-                }
-                ExprNode::FunctionCall { func, args } => match (func, &args[..]) {
-                    (MathFunc::Min | MathFunc::Max, _) => {
-                        let offs = args.iter().map(|t| (val[t.0] - v) + low[t.0]);
-                        match func {
-                            MathFunc::Min => offs.fold(f64::INFINITY, f64::min),
-                            _ => offs.fold(f64::NEG_INFINITY, f64::max),
-                        }
-                    }
-                    (MathFunc::Abs, [t]) => off_abs(val[t.0], low[t.0]),
-                    (MathFunc::Sqrt, [t]) if v > 0.0 => {
-                        (v.mul_add(-v, val[t.0]) + low[t.0]) / (2.0 * v)
-                    }
-                    _ if args.iter().all(|t| low[t.0] == 0.0) => 0.0,
-                    (MathFunc::Centropy, [a, b]) => {
-                        let ratio = val[a.0] / val[b.0];
-                        (ratio.ln() + 1.0) * low[a.0] - ratio * low[b.0]
-                    }
-                    (_, [t]) => {
-                        let f = Func::of(*func).expect("checked by `operands`");
-                        f.atom().fp(val[t.0]) * low[t.0]
-                    }
-                    _ => 0.0,
-                },
-                _ => 0.0,
+        let Some(&root) = self.order[r].last() else {
+            return 0.0;
+        };
+        for i in 0..self.order[r].len() {
+            let k = self.order[r][i];
+            let v = self.val[k];
+            let (hi, lo) = match self.column[k] {
+                Some(_) => (v, 0.0),
+                None => self.exact_node(k, v),
             };
-            // Past the largest number, or at the end of a function's domain.
-            low[k] = if off.is_finite() { off } else { 0.0 };
+            (self.high[k], self.low[k]) = match two_sum(hi, lo) {
+                (hi, lo) if hi.is_finite() && lo.is_finite() => (hi, lo),
+                _ if hi.is_nan() => (f64::NAN, 0.0),
+                _ => (v, 0.0), // past the largest number
+            };
         }
-        self.order[r].last().map_or(0.0, |&k| low[k])
+        (self.high[root] - self.val[root]) + self.low[root]
+    }
+
+    /// The exact value of node `k`, `v` in floating point, by those of its operands.
+    fn exact_node(&self, k: usize, v: f64) -> (f64, f64) {
+        let of = |t: &ExprId| (self.high[t.0], self.low[t.0]);
+        // A slope that is not wanted may be infinite.
+        let times = |d: f64, slope: f64| if d == 0.0 { 0.0 } else { slope * d };
+        // The value is as computed if every operand is, but for the rounding of the node.
+        let known = |all: &[ExprId]| all.iter().all(|t| of(t) == (self.val[t.0], 0.0));
+        // Rounding may put an argument past the end of a domain that has a value there.
+        let ended = |all: &[ExprId]| {
+            let near = |t: &ExprId| (self.high[t.0] - self.val[t.0]).abs() <= ABS_TOL;
+            if all.iter().all(near) {
+                (v, 0.0)
+            } else {
+                (f64::NAN, 0.0)
+            }
+        };
+        match self.model.arena.get(ExprId(k)) {
+            ExprNode::BinaryOp { op, left, right } => {
+                let ((a, da), (b, db)) = (of(left), of(right));
+                match op {
+                    BinOp::Add => {
+                        let (sum, off) = two_sum(a, b);
+                        (sum, off + (da + db))
+                    }
+                    BinOp::Sub => {
+                        let (sum, off) = two_sum(a, -b);
+                        (sum, off + (da - db))
+                    }
+                    BinOp::Mul => {
+                        let (product, off) = two_prod(a, b);
+                        (product, off + (a * db + b * da))
+                    }
+                    BinOp::Div if b == 0.0 => (f64::NAN, 0.0),
+                    BinOp::Div => {
+                        let q = a / b;
+                        (q, (q.mul_add(-b, a) + (da - q * db)) / b)
+                    }
+                    BinOp::Pow if a == 0.0 && b < 0.0 => (f64::NAN, 0.0),
+                    BinOp::Pow => match small_power(b) {
+                        Some(n) if db == 0.0 => power((a, da), n),
+                        _ if known(&[*left, *right]) => (v, 0.0),
+                        _ => match a.powf(b) {
+                            p if p.is_nan() => ended(&[*left, *right]),
+                            p => (p, times(da, b * p / a) + times(db, p * a.ln())),
+                        },
+                    },
+                }
+            }
+            ExprNode::UnaryOp { op, operand } => match (op, of(operand)) {
+                (UnOp::Abs, (a, da)) if a >= 0.0 => (a, da),
+                (_, (a, da)) => (-a, -da),
+            },
+            ExprNode::SumOver { terms } => {
+                let mut sum = Sum::default();
+                let mut rest = 0.0;
+                for (a, da) in terms.iter().map(of) {
+                    sum.add_prod(a, 1.0);
+                    rest += da;
+                }
+                (sum.hi, sum.lo + rest)
+            }
+            ExprNode::FunctionCall { func, args } => match (func, &args[..]) {
+                (MathFunc::Min | MathFunc::Max, _) => {
+                    let below =
+                        |a: (f64, f64), b: (f64, f64)| a.0 < b.0 || (a.0 == b.0 && a.1 < b.1);
+                    let least = *func == MathFunc::Min;
+                    let all = args.iter().map(of);
+                    all.reduce(|a, b| if below(b, a) == least { b } else { a })
+                        .unwrap_or((v, 0.0))
+                }
+                (MathFunc::Abs, [t]) => match of(t) {
+                    (a, da) if a < 0.0 => (-a, -da),
+                    own => own,
+                },
+                (MathFunc::Sqrt, [t]) if of(t).0 > 0.0 => {
+                    let (a, da) = of(t);
+                    let root = a.sqrt();
+                    (root, (root.mul_add(-root, a) + da) / (2.0 * root))
+                }
+                _ if known(args) => (v, 0.0),
+                (MathFunc::Centropy, [x, y]) => {
+                    let ((a, da), (b, db)) = (of(x), of(y));
+                    match crate::expr::centropy(a, b) {
+                        w if w.is_nan() => ended(args),
+                        w => (w, times(da, (a / b).ln() + 1.0) - times(db, a / b)),
+                    }
+                }
+                (_, [t]) if pole(*func, of(t).0) => (f64::NAN, 0.0),
+                (_, [t]) => {
+                    let atom = Func::of(*func).expect("checked by `operands`").atom();
+                    let (a, da) = of(t);
+                    match atom.f(a) {
+                        w if w.is_nan() => ended(args),
+                        w => (w, times(da, atom.fp(a))),
+                    }
+                }
+                _ => (v, 0.0),
+            },
+            _ => (v, 0.0),
+        }
     }
 
     /// Judge `x` (at least one value per scalar variable; the rest is ignored).
@@ -725,6 +791,9 @@ impl<'m> PointCheck<'m> {
         }
         let (residual, off) = two_sum(value, -rhs);
         let residual = residual + (off + self.correct(i + 1));
+        if !residual.is_finite() {
+            return Err(format!("constraint {i} has no finite value"));
+        }
         let violation = match sense {
             ConstraintSense::Le => residual,
             ConstraintSense::Ge => -residual,
@@ -957,6 +1026,143 @@ mod tests {
             }
         }
         assert_eq!((kept, broken), (12, 12));
+    }
+
+    /// `s = (2^53 y + 3) - 2^53 y` is 4 in floating point at `y = 1`, and 3.
+    #[test]
+    fn a_value_far_from_the_computed_one_is_exact_in_a_function() {
+        const M: f64 = 9007199254740992.0;
+        type Of = fn(&mut ExprArena, ExprId) -> ExprId;
+        let call = |func| {
+            move |a: &mut ExprArena, s| {
+                a.add(ExprNode::FunctionCall {
+                    func,
+                    args: vec![s],
+                })
+            }
+        };
+        let square: Of = |a, s| bin(a, BinOp::Mul, s, s);
+        let quotient: Of = |a, s| {
+            let one = a.add(ExprNode::Constant(1.0));
+            bin(a, BinOp::Div, one, s)
+        };
+        let power: Of = |a, s| {
+            let p = a.add(ExprNode::Constant(1.5));
+            bin(a, BinOp::Pow, s, p)
+        };
+        let cases: [(&dyn Fn(&mut ExprArena, ExprId) -> ExprId, f64); 6] = [
+            (&square, 9.0),
+            (&quotient, 1.0 / 3.0),
+            (&power, 3f64.powf(1.5)),
+            (&call(MathFunc::Exp), 3f64.exp()),
+            (&call(MathFunc::Log), 3f64.ln()),
+            (&call(MathFunc::Sqrt), 3f64.sqrt()),
+        ];
+        for (k, (of, value)) in cases.into_iter().enumerate() {
+            let at = |sense, rhs| {
+                let m = model(
+                    VarType::Integer,
+                    [(0.0, 1.0), (1.0, 1.0)],
+                    sense,
+                    rhs,
+                    |a, _, y| {
+                        let (big, three) =
+                            (a.add(ExprNode::Constant(M)), a.add(ExprNode::Constant(3.0)));
+                        let t = bin(a, BinOp::Mul, big, y);
+                        let s = bin(a, BinOp::Add, t, three);
+                        let s = bin(a, BinOp::Sub, s, t);
+                        of(a, s)
+                    },
+                );
+                PointCheck::new(&m).unwrap().check(&[0.0, 1.0]).is_ok()
+            };
+            use ConstraintSense::{Ge, Le};
+            assert!(at(Le, value + 1e-9) && at(Ge, value - 1e-9), "{k}");
+            assert!(!at(Le, value - 1e-5) && !at(Ge, value + 1e-5), "{k}");
+        }
+    }
+
+    /// `C x - C y` is 0 at `x = y` for every `C`, so `C = 100000000000000.1` being rounded
+    /// explains no miss. With another number beside it, it does.
+    #[test]
+    fn a_number_that_cancels_leaves_nothing_open() {
+        let c = 100000000000000.1;
+        let row = |d: f64, rhs: f64| {
+            let bounds = [(1.0, 1.0), (0.0, 2.0)];
+            model(
+                VarType::Integer,
+                bounds,
+                ConstraintSense::Ge,
+                rhs,
+                |a, x, y| {
+                    let (c, d) = (a.add(ExprNode::Constant(c)), a.add(ExprNode::Constant(d)));
+                    let (l, r) = (bin(a, BinOp::Mul, c, x), bin(a, BinOp::Mul, d, y));
+                    bin(a, BinOp::Sub, l, r)
+                },
+            )
+        };
+        let ok = |m: &ModelRepr| PointCheck::new(m).unwrap().check(&[1.0, 1.0]).is_ok();
+        assert!(ok(&row(c, 0.0)));
+        assert!(!ok(&row(c, 0.01)) && !ok(&row(c, 0.4)));
+        let next = f64::from_bits(c.to_bits() + 1);
+        assert!(ok(&row(next, 0.01)) && !ok(&row(next, 0.4)));
+    }
+
+    /// Floating point has a positive argument for the logarithm, and it is -1.
+    #[test]
+    fn a_function_without_a_value_at_its_exact_argument_is_refused() {
+        const M: f64 = 9007199254740992.0;
+        for (add, holds) in [(3.0, true), (-1.0, false)] {
+            let m = model(
+                VarType::Integer,
+                [(0.0, 1.0), (1.0, 1.0)],
+                ConstraintSense::Le,
+                9.0,
+                |a, _, y| {
+                    let (big, k) = (a.add(ExprNode::Constant(M)), a.add(ExprNode::Constant(add)));
+                    let two = a.add(ExprNode::Constant(2.0));
+                    let t = bin(a, BinOp::Mul, big, y);
+                    // 2^53 + 3 is rounded up, and 2^54 - 1 to 2^54.
+                    let t = if add < 0.0 {
+                        bin(a, BinOp::Mul, two, t)
+                    } else {
+                        t
+                    };
+                    let s = bin(a, BinOp::Add, t, k);
+                    let s = bin(a, BinOp::Sub, s, t);
+                    let one = a.add(ExprNode::Constant(if add < 0.0 { 0.5 } else { 0.0 }));
+                    let s = bin(a, BinOp::Add, s, one);
+                    a.add(ExprNode::FunctionCall {
+                        func: MathFunc::Log,
+                        args: vec![s],
+                    })
+                },
+            );
+            let found = PointCheck::new(&m).unwrap().check(&[0.0, 1.0]);
+            assert_eq!(found.is_ok(), holds, "{add}: {found:?}");
+        }
+    }
+
+    /// `0.4` is a little more than it says, so `0.4 * 600000` is over 240000 by 1.3e-11.
+    #[test]
+    fn a_column_at_its_bound_may_miss_by_the_rounding_of_its_row() {
+        let row = |lb: f64, rhs: f64| {
+            let bounds = [(lb, 600600.0), (0.0, 1.0)];
+            model(
+                VarType::Integer,
+                bounds,
+                ConstraintSense::Le,
+                rhs,
+                |a, x, _| {
+                    let k = a.add(ExprNode::Constant(0.4));
+                    bin(a, BinOp::Mul, k, x)
+                },
+            )
+        };
+        let ok = |m: &ModelRepr, x| PointCheck::new(m).unwrap().check(&[x, 0.0]).is_ok();
+        assert!(ok(&row(600000.0, 240000.0), 600000.0));
+        assert!(!ok(&row(600000.0, 239999.9999999), 600000.0));
+        assert!(!ok(&row(600001.0, 240000.0), 600001.0));
     }
 
     /// The value and its correction against the same tree in rational numbers.

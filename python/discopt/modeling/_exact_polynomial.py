@@ -146,6 +146,7 @@ from discopt.modeling.core import (
     _known_shape,
     _wrap,
     affine_array_sum,
+    sum_axes,
 )
 
 #: Expansion budget. A body whose exact expansion needs more contributions than this
@@ -756,12 +757,13 @@ class _Collector:
                 return _scalar_array(self._term(node))
             a = self._array(node.operand)
             try:
-                moved = np.moveaxis(a, node.axis, 0)
-            except (np.exceptions.AxisError, TypeError, ValueError):
+                axes = sum_axes(node.axis, a.ndim)
+            except (TypeError, ValueError):
                 raise _Decline("reduction axis numpy cannot resolve") from None
-            out = np.empty(moved.shape[1:], dtype=object)
+            moved = np.moveaxis(a, axes, range(len(axes)))
+            out = np.empty(moved.shape[len(axes) :], dtype=object)
             flat_out = out.reshape(-1)
-            cols = moved.reshape(moved.shape[0], flat_out.size)
+            cols = moved.reshape(math.prod(moved.shape[: len(axes)]), flat_out.size)
             for j in range(flat_out.size):
                 flat_out[j] = self._add_all(cols[:, j].tolist())
             return out
