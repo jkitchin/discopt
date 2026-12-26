@@ -31957,5 +31957,9 @@ own test:
 **Left open.** `test_exact_row_enclosure`'s four models, whose integer point misses its row by 5e-10 of the row's size: the old route proves that box empty in exact arithmetic, the crate does not. It gives the right value and a valid bound and ends at the time limit.
 `time_to_first_feasible` is not filled by the crate.
 
+**The final code** (`3d84303dd`; the crate arm again over the same 100 MINLPLib models; the other arm is the run above, so the two were not interleaved): 50 proved before, 51 with the crate, 91 and 92 with a point, 187 bounds and values checked and none
+wrong, wall ratio 0.58 on the 49 that both prove, median 3.2 s and 1.0 s. Gained `kriging_peaks-red200` and `p_ball_10b_5p_3d_h`, lost `squfl030-100persp` (convexity not shown in the 1.5 s it gets, bound 363.02 against 363.09). The crate's point is
+better on 11 models and worse on 5 (`ndcc13`, `ngone`, `var_con10`, `waste`, `sfacloc1_4_90`). On the 38 MIPLIB models, both arms interleaved again: 37 and 37, ratio 1.03. The 36 against 37 at 0.95 in the table is run-to-run spread, so the linear switch is neutral.
+
 **Decision.** Linear and spatial are ON (section 5: clean, and not harmful). They are also what later work stands on: a class's Python goes only after its switch has held for a release. `convex` stays an opt-in. Not measured: more than one run per
 model, limits other than 30 s, the rest of MINLPLib.
