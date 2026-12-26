@@ -294,8 +294,9 @@ impl<'a> ProvenConvex<'a> {
             convex,
         } = self;
         let refusal = |kind, detail| BuildRefusal { kind, detail };
-        let mut check =
+        let check =
             PointCheck::new(model).map_err(|detail| refusal(RefusalKind::Function, detail))?;
+        let mut check = check.switched(opts.switched);
         let mut start = opts.start.as_deref();
         if start.is_some_and(|s| s.len() != model.n_vars) {
             let detail = "the start has not one value per variable".into();

@@ -76,6 +76,8 @@ pub struct PointCheck<'m> {
     lb: Vec<f64>,
     ub: Vec<f64>,
     is_int: Vec<bool>,
+    /// By [`PointCheck::switched`].
+    switched: bool,
     /// Arena ids each root reads, ascending: the arena stores operands before
     /// their operators, so this is an evaluation order. Entry 0 is the objective.
     order: Vec<Vec<usize>>,
@@ -297,6 +299,7 @@ impl<'m> PointCheck<'m> {
             lb,
             ub,
             is_int,
+            switched: false,
             order,
             column,
             val: vec![0.0; n_nodes],
@@ -309,6 +312,15 @@ impl<'m> PointCheck<'m> {
             boxes: Vec::new(),
             scratch: FwdScratch::new(),
         })
+    }
+
+    /// With `on`, a row is judged without the terms of its integers, on the scale of what
+    /// is left once they are fixed. `f(x) + M y <= b + M` stands for `f(x) <= b` where
+    /// `y = 1`, and what a solver is off by there must not grow with `M`. Never looser than
+    /// without.
+    pub fn switched(mut self, on: bool) -> Self {
+        self.switched = on;
+        self
     }
 
     /// What the box `lo..hi`, one end per scalar variable, holds, where that can be said
@@ -549,13 +561,17 @@ impl<'m> PointCheck<'m> {
     /// Largest violation row `r` may carry at `x`, given that its body must move in
     /// direction `-dir`.
     fn allowance(&mut self, r: usize, x: &[f64], rhs: f64, dir: f64) -> f64 {
-        let anchor = ABS_TOL * rhs.abs().max(1.0);
+        let mut rest = rhs;
         let cols = self.gradient(r);
         let (mut scale, mut plain, mut room_sum, mut spacing) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
         for j in cols {
             let g = self.grad[j];
             if !g.is_finite() {
                 return 0.0;
+            }
+            if self.switched && self.is_int[j] {
+                rest -= g * x[j];
+                continue;
             }
             plain = plain.max(g.abs());
             scale = scale.max((g * x[j]).abs());
@@ -573,6 +589,8 @@ impl<'m> PointCheck<'m> {
                 }
             }
         }
+        // A constant `M` can stand on either side of the row.
+        let anchor = ABS_TOL * rhs.abs().min(rest.abs()).max(1.0);
         let floor = if plain > 0.0 {
             ROW_FLOOR.min(DISTANCE_TOL * plain)
         } else {
@@ -962,6 +980,31 @@ mod tests {
         let ok = c.check(&[3.0, 1.0 - 1e-6]).unwrap();
         assert_eq!(ok.x, vec![3.0, 1.0]);
         assert_eq!(ok.objective, 3.0);
+    }
+
+    /// `x + 1e6 y <= 1e6 + 2` is `x <= 2` where `y = 1`: 1e-3 too much is nothing beside
+    /// `1e6`, and is too much for the condition.
+    #[test]
+    fn a_switched_row_is_judged_without_its_switch() {
+        for constant_in_body in [false, true] {
+            let m = model(&[(0.0, 10.0, false), (0.0, 1.0, true)], |a, v| {
+                let m = a.add(ExprNode::Constant(1e6));
+                let on = bin(a, BinOp::Mul, m, v[1]);
+                let sum = bin(a, BinOp::Add, v[0], on);
+                let (body, rhs) = if constant_in_body {
+                    (bin(a, BinOp::Sub, sum, m), 2.0)
+                } else {
+                    (sum, 1e6 + 2.0)
+                };
+                (v[0], vec![(body, ConstraintSense::Le, rhs)])
+            });
+            let ok = |on, x: f64, y| {
+                let mut check = PointCheck::new(&m).unwrap().switched(on);
+                check.check(&[x, y]).is_ok()
+            };
+            assert!(ok(false, 2.00005, 1.0) && !ok(true, 2.00005, 1.0));
+            assert!(ok(true, 2.0 + 5e-7, 1.0) && ok(true, 10.0, 0.0));
+        }
     }
 
     #[test]

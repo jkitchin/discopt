@@ -18,7 +18,7 @@ import discopt.solver as S
 import numpy as np
 import pytest
 import scipy.sparse as sp
-from discopt import _rust, operators
+from discopt import _rust, mpec, operators
 from discopt.modeling.core import Model, SolveResult, from_nl, objective_sense_sign
 from discopt.solver_tuning import SolverTuning
 from discopt.validation.feasibility import verify_point
@@ -38,7 +38,7 @@ def flag_of(which: str) -> str:
 
 
 def of_the_crate(result) -> bool:
-    return route_of(result).startswith(("rust-linear", "rust-spatial", "rust-convex"))
+    return route_of(result).startswith(("rust-linear", "rust-logic", "rust-spatial", "rust-convex"))
 
 
 @pytest.fixture(autouse=True)
@@ -49,6 +49,7 @@ def _on(monkeypatch):
         monkeypatch.delenv(name)
     monkeypatch.setenv("DISCOPT_SPATIAL_CRATE", "1")
     monkeypatch.setenv("DISCOPT_LINEAR_CRATE", "1")
+    monkeypatch.setenv("DISCOPT_LOGIC_CRATE", "1")
     # Asked before the spatial class; its own tests are in test_convex_crate_route.py.
     monkeypatch.setenv("DISCOPT_CONVEX_CRATE", "0")
     monkeypatch.setenv("DISCOPT_CONTINUOUS_CRATE", "0")
@@ -532,13 +533,98 @@ def test_the_set_up_clock_does_not_reach_into_the_crate(monkeypatch):
     assert seen == [True] and r.gap_certified
 
 
-def test_a_model_with_logic_keeps_the_other_routes(crate):
-    m = Model("either")
-    x = m.continuous("x", lb=0, ub=4)
-    m.minimize(x)
-    m.either_or([[x >= 3], [x >= 2]])
-    assert m.solve(time_limit=30).objective == pytest.approx(2.0, abs=1e-5)
+def _either(m, x, y):
+    m.either_or([[x**2 + y**2 <= 1], [(x - 4) ** 2 + (y - 1) ** 2 <= 1, y >= 1]])
+    m.minimize((x - 3) ** 2 + (y - 3) ** 2)
+
+
+def _indicator(m, x, y):
+    on = m.binary("on")
+    m.if_then(on, [x + y >= 5])
+    m.minimize(x + 2 * y - 3 * on)
+
+
+def _formula(m, x, y):
+    a, b = m.boolean("a"), m.boolean("b")
+    m.logical(a | b)
+    m.if_then(a, [x >= 3])
+    m.if_then(b, [y >= 2])
+    m.minimize(x + 2 * y)
+
+
+def _one_of_two(m, x, y):
+    m.sos1([x, y])
+    m.maximize(x + 2 * y - 0.25 * y**2)
+
+
+def _pair(m, x, y):
+    m.complementarity(x, y)
+    m.minimize((x - 1) ** 2 + (y - 2) ** 2)
+
+
+_LOGIC = {
+    "either": (_either, (5**0.5 - 1) ** 2),
+    "indicator": (_indicator, 0.0),
+    "formula": (_formula, 3.0),
+    "sos": (_one_of_two, 4.0),
+    "pair": (_pair, 1.0),
+}
+
+
+@pytest.mark.parametrize("arm", ["1", "0"])
+@pytest.mark.parametrize("kind", list(_LOGIC))
+def test_declared_logic_is_solved_on_its_rows(crate, monkeypatch, kind, arm):
+    """The answer is one of the model as declared, and the flag chooses the route."""
+    monkeypatch.setenv("DISCOPT_LOGIC_CRATE", arm)
+    build, optimum = _LOGIC[kind]
+    m = Model(kind)
+    x, y = (m.continuous(name, lb=0, ub=4) for name in "xy")
+    build(m, x, y)
+    r = m.solve(time_limit=30)
+    assert r.gap_certified and r.objective == pytest.approx(optimum, abs=2e-4)
+    assert {"x", "y"} <= set(r.x)
+    assert crate == ([("logic", "optimal")] if arm == "1" else [])
+
+
+def test_no_flag_of_a_class_names_the_other_routes():
+    """``DISCOPT_CONVEX_CRATE=0`` must not take the class ``logic`` with it."""
+    prefixes = [p for kind in S._CRATE_CLASSES.values() for p in kind.yields_to]
+    assert prefixes
+    for which in S._CRATE_CLASSES:
+        assert not flag_of(which).startswith(tuple(prefixes))
+
+
+def test_a_pair_kept_as_a_product_keeps_its_own_branching(crate):
+    m = Model("native")
+    x, y = (m.continuous(name, lb=0, ub=4) for name in "xy")
+    m.minimize((x - 1) ** 2 + (y - 2) ** 2)
+    r = mpec.solve_mpec(m, [mpec.complementarity(x, y)], method="native", time_limit=30)
+    assert r.objective == pytest.approx(1.0, abs=1e-4)
     assert crate == []
+
+
+def test_a_condition_is_met_as_it_is_written():
+    """A big-M row may be off by 1e-6 of its big M, and the disc it stands for by 1e-6.
+
+    The search ended on a point of the rows that fails the disjunction, so there was no
+    answer.
+    """
+    m = Model("discs")
+    x = m.continuous("x", shape=(3, 2), lb=0, ub=30)
+    size = [(2.3, 1.4), (1.2, 2.7), (2.9, 1.1)]
+    to = [(11.0, 3.0), (13.0, 12.0), (25.0, 20.0)]
+    for i, (w, h) in enumerate(size):
+        corners = [(u * w / 2, v * h / 2) for u in (-1, 1) for v in (-1, 1)]
+        m.either_or(
+            [
+                [(x[i, 0] + a - p) ** 2 + (x[i, 1] + b - q) ** 2 <= 42.25 for a, b in corners]
+                for p, q in ((8, 8), (20, 10))
+            ]
+        )
+    m.minimize(dm.sum((x[i, k] - to[i][k]) ** 2 for i in range(3) for k in range(2)))
+    r = m.solve(time_limit=30)
+    assert r.gap_certified and route_of(r).startswith("rust-logic")
+    assert r.bound <= r.objective + 1e-6
 
 
 @pytest.mark.parametrize("which", ["linear", "spatial"])

@@ -311,6 +311,9 @@ pub struct SolveOptions {
     /// 17 nodes by how fast the machine was that moment.
     /// With a limit of the caller's it does, so its nodes can depend on the machine.
     pub trial: bool,
+    /// Rows of the model stand for a condition where an integer switches them on, and points
+    /// are judged by the condition ([`PointCheck::switched`]).
+    pub switched: bool,
     /// Methods that are off by default.
     pub extra: Extra,
     /// What the last solve left for this one, and where this one leaves its own. `None`
@@ -401,6 +404,7 @@ impl Default for SolveOptions {
             log: None,
             local_options: Vec::new(),
             trial: false,
+            switched: false,
             extra: Extra::default(),
             memory: None,
         }
@@ -1605,10 +1609,12 @@ pub fn first_point(
 ) -> Result<Solution, BuildRefusal> {
     let deadline = opts.time_limit.and_then(|t| Instant::now().checked_add(t));
     check_nesting(model)?;
-    let mut check = PointCheck::new(model).map_err(|detail| BuildRefusal {
-        kind: RefusalKind::Function,
-        detail,
-    })?;
+    let mut check = PointCheck::new(model)
+        .map_err(|detail| BuildRefusal {
+            kind: RefusalKind::Function,
+            detail,
+        })?
+        .switched(opts.switched);
     let start = opts.start.as_deref();
     let given = start.and_then(|s| check.check(s).ok());
     let bounds = root_box(model, deadline);
@@ -1667,8 +1673,8 @@ pub fn solve_spatial_with(
     let deadline = opts.time_limit.and_then(|t| Instant::now().checked_add(t));
     check_nesting(model)?;
     let refusal = |kind, detail| BuildRefusal { kind, detail };
-    let mut check =
-        PointCheck::new(model).map_err(|detail| refusal(RefusalKind::Function, detail))?;
+    let check = PointCheck::new(model).map_err(|detail| refusal(RefusalKind::Function, detail))?;
+    let mut check = check.switched(opts.switched);
     let start = opts.start.as_deref();
     if start.is_some_and(|s| s.len() != model.n_vars) {
         let detail = "the start has not one value per variable".into();

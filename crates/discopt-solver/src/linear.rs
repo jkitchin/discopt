@@ -85,7 +85,11 @@ fn solve_hooked(
         kind: RefusalKind::Function,
         detail,
     });
-    Some(check.and_then(|check| milp.solve(model, check, opts, deadline, hooks)))
+    Some(
+        check.and_then(|check| {
+            milp.solve(model, check.switched(opts.switched), opts, deadline, hooks)
+        }),
+    )
 }
 
 /// Whether the MILP engine takes `model`.

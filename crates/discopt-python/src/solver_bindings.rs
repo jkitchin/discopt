@@ -46,8 +46,9 @@ pub fn is_rounded_py(py: Python<'_>, repr: &PyModelRepr) -> bool {
 /// `local_calls`, `rejected_points` and `first_point_s`, the seconds until there was a point. Raises `ValueError` naming what a refused model
 /// holds. `log` is called with each line of the search's progress, and `finder` without
 /// arguments if a spatial search has no point after a while; it returns one, or `None`.
+/// `switched` is for a model whose rows stand for conditions that an integer switches on.
 #[pyfunction]
-#[pyo3(signature = (repr, time_limit_s=None, rel_gap=1e-4, abs_gap=1e-6, max_nodes=None, threads=1, start=None, log=None, finder=None))]
+#[pyo3(signature = (repr, time_limit_s=None, rel_gap=1e-4, abs_gap=1e-6, max_nodes=None, threads=1, start=None, log=None, finder=None, switched=false))]
 #[allow(clippy::too_many_arguments)]
 pub fn solve_model_py<'py>(
     py: Python<'py>,
@@ -60,6 +61,7 @@ pub fn solve_model_py<'py>(
     start: Option<PyReadonlyArray1<'py, f64>>,
     log: Option<PyObject>,
     finder: Option<PyObject>,
+    switched: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let interrupt = Arc::new(AtomicBool::new(false));
     let (began, first) = (Instant::now(), FirstPoint::default());
@@ -76,6 +78,7 @@ pub fn solve_model_py<'py>(
         first_point: Some(first.clone()),
         log: log.map(lines_to),
         finder: finder.map(points_from),
+        switched,
         ..SolveOptions::default()
     };
     let s = watched(py, repr, &interrupt, |model| solve(model, &opts))?;
@@ -88,7 +91,7 @@ pub fn solve_model_py<'py>(
 /// for it (a linear model, products with 0/1 variables only); otherwise the dict of
 /// [`solve_model_py`]. `log` is called with each line of the search's progress.
 #[pyfunction]
-#[pyo3(signature = (repr, time_limit_s=None, prove_time_s=None, rel_gap=1e-4, abs_gap=1e-6, max_nodes=None, threads=1, start=None, log=None))]
+#[pyo3(signature = (repr, time_limit_s=None, prove_time_s=None, rel_gap=1e-4, abs_gap=1e-6, max_nodes=None, threads=1, start=None, log=None, switched=false))]
 #[allow(clippy::too_many_arguments)]
 pub fn solve_if_convex_py<'py>(
     py: Python<'py>,
@@ -101,6 +104,7 @@ pub fn solve_if_convex_py<'py>(
     threads: usize,
     start: Option<PyReadonlyArray1<'py, f64>>,
     log: Option<PyObject>,
+    switched: bool,
 ) -> PyResult<Option<Bound<'py, PyDict>>> {
     let interrupt = Arc::new(AtomicBool::new(false));
     let (began, first) = (Instant::now(), FirstPoint::default());
@@ -117,6 +121,7 @@ pub fn solve_if_convex_py<'py>(
         interrupt: Some(interrupt.clone()),
         first_point: Some(first.clone()),
         log: log.map(lines_to),
+        switched,
         ..SolveOptions::default()
     };
     let found = watched(py, repr, &interrupt, |model| {

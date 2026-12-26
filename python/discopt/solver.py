@@ -46203,6 +46203,7 @@ def _solve_rust(
         max_nodes=max_nodes,
         threads=_whole_option("threads", threads),
         start=start,
+        switched=work is not model or bool(model._complementarities),
     )
     return _rust_result(model, raw, wall_time=time.perf_counter() - t_start, start=start)
 
@@ -46254,6 +46255,13 @@ _CRATE_CLASSES = {
         entry="solve_convex_once_py",
         route="rust-convex: discopt-solver, one local solve proved by its multipliers",
     ),
+    # Declared logic (indicators, either-or, SOS, formulas) and complementarity, lowered to
+    # ordinary rows first, whatever the model is then.
+    "logic": _CrateClass(
+        yields_to=("DISCOPT_COMPL_", "DISCOPT_GDP_"),  # and those of the others, below
+        entry="solve_model_py",
+        route="rust-logic: discopt-solver, on the rows the logic stands for",
+    ),
     # Nonlinear models that are not proved convex, integer or continuous.
     "spatial": _CrateClass(
         yields_to=(
@@ -46276,6 +46284,11 @@ _CRATE_CLASSES = {
     ),
 }
 
+# The rows of declared logic can make a model of any of the other classes.
+_CRATE_CLASSES["logic"] = _CRATE_CLASSES["logic"]._replace(
+    yields_to=tuple(sorted({key for kind in _CRATE_CLASSES.values() for key in kind.yields_to}))
+)
+
 
 def _crate_classes_on() -> list[str]:
     """The classes of :data:`_CRATE_CLASSES` whose flag is on, by default all.
@@ -46289,11 +46302,14 @@ def _crate_classes_on() -> list[str]:
 
     ``continuous``: one local solve, with its multipliers, residuals and report. It proves all
     14 such MINLPLib models at 20 s, where the route it stands in for proves 12 (section 269).
+
+    ``logic``: declared logic and complementarity, on their big-M rows (section 270).
     """
     on = {
         "linear": _env_flag("DISCOPT_LINEAR_CRATE", default=True),
         "convex": _env_flag("DISCOPT_CONVEX_CRATE", default=True),
         "continuous": _env_flag("DISCOPT_CONTINUOUS_CRATE", default=True),
+        "logic": _env_flag("DISCOPT_LOGIC_CRATE", default=True),
         "spatial": _env_flag("DISCOPT_SPATIAL_CRATE", default=True),
     }
     return [which for which in _CRATE_CLASSES if on[which]]
@@ -46367,7 +46383,7 @@ _CRATE_NOTHING_FOUND = ("time_limit", "node_limit", "unknown")
 def _crate_class_of(model: Model, takes: Collection[str]) -> tuple[str, ...]:
     """The classes of ``takes`` to ask for ``model``, in order.
 
-    None for a model with rows that need a lowering, and none for a class that a cheap look
+    ``logic`` alone for a model with rows that need a lowering, and none that a cheap look
     at the model rules out: ``convex`` is for integer models and ``continuous`` for the
     others, and these and ``spatial`` leave a geometric program, which is convex in the
     logarithms, to the route that solves it so, and a function the caller named with
@@ -46378,10 +46394,12 @@ def _crate_class_of(model: Model, takes: Collection[str]) -> tuple[str, ...]:
     from discopt.gp import classify_gp, implied_positive_gp
     from discopt.validation.feasibility import has_declared_logic
 
-    if model._objective is None or has_declared_logic(model) or model._complementarities:
-        return ()
-    if model._simplex_lowerings:
+    if model._objective is None or model._simplex_lowerings:
         return ()  # a row that is off may have no value (see ``_solve_rust``)
+    if has_declared_logic(model) or model._complementarities:
+        # A pair kept as a product was asked to be branched on, which the crate does not.
+        native = any(p.lowering_in(model) == "native" for p in model._complementarities)
+        return ("logic",) if "logic" in takes and not native else ()
     linear = classify_problem(model)
     if linear in (ProblemClass.LP, ProblemClass.MILP):
         return ("linear",) if linear == ProblemClass.MILP and "linear" in takes else ()
@@ -46575,6 +46593,35 @@ def _early_point(
     return None if seed is None else np.asarray(seed.x, dtype=np.float64).tolist()
 
 
+def _logic_as_rows(model: Model) -> Optional[Model]:
+    """``model`` with its declared logic as ordinary rows, its own columns first.
+
+    ``None`` where that cannot be: the routes that lower it themselves say why.
+    """
+    from discopt.transformations import get as _get_transformation
+    from discopt.validation.feasibility import has_declared_logic
+
+    if not has_declared_logic(model):
+        return model  # a complementarity is lowered where it is declared
+    try:
+        work = _get_transformation("gdp").apply(model, method="big-m")
+    except (NotImplementedError, TypeError, ValueError) as exc:
+        logger.debug("logic crate: no rows for the declared logic (%s)", exc)
+        return None
+    own = model._variables
+    same = [id(v) for v in work._variables[: len(own)]] == [id(v) for v in own]
+    return work if same and not work._simplex_lowerings and not has_declared_logic(work) else None
+
+
+def _start_of(start: Optional[np.ndarray], work: Model) -> Optional[np.ndarray]:
+    """``start`` over the columns of ``work``, NaN where it has none."""
+    if start is None:
+        return None
+    out = np.full(sum(int(v.size) for v in work._variables), np.nan)
+    out[: start.size] = start
+    return out
+
+
 def _ask_crate(
     model: Model,
     which: str,
@@ -46592,8 +46639,13 @@ def _ask_crate(
 
     kind = _CRATE_CLASSES[which]
     t0 = time.perf_counter()
+    work = model
+    if which == "logic":
+        work = _logic_as_rows(model)
+        if work is None:
+            return None
     try:
-        repr_ = readonly_model_repr(model)  # the crate only reads it
+        repr_ = readonly_model_repr(work)  # the crate only reads it
     except _NO_RUST_FORM as exc:
         logger.debug("%s crate: the model has no Rust form (%s)", which, exc)
         return None
@@ -46606,7 +46658,7 @@ def _ask_crate(
         rel_gap=rel_gap,
         abs_gap=abs_gap,
         max_nodes=None if max_nodes is None else max(0, max_nodes),
-        start=start,
+        start=_start_of(start, work),
         log=_timing.as_interpreted(logger.info) if logger.isEnabledFor(logging.INFO) else None,
     )
     if find is not None:
@@ -46616,6 +46668,8 @@ def _ask_crate(
         options["from_duals"] = _crate_start_duals(model, warm_start)
     elif which != "spatial":  # a spatial search is serial
         options["threads"] = _milp_tree_threads()
+    if which == "logic":
+        options["switched"] = True
     if which in ("convex", "continuous"):
         share, most = _CRATE_PROOF_SHARE, _CRATE_PROOF_MAX_S
         if which == "continuous":  # little is left to do once it is proven

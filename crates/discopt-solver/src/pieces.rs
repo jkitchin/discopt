@@ -597,7 +597,7 @@ fn run(
         kind: RefusalKind::Function,
         detail,
     };
-    let mut check = PointCheck::new(model).map_err(refuse)?;
+    let mut check = (PointCheck::new(model).map_err(refuse)?).switched(opts.switched);
     let sense = sign(model);
     let mut best: Option<(f64, Vec<f64>)> = None;
     let mut offer = |x: &[f64], best: &mut Option<(f64, Vec<f64>)>| {
