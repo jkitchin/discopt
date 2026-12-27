@@ -32814,3 +32814,22 @@ Adding to a block that is in the cache is cheaper than keeping it, so the wide m
 
 - `solver="amp"` has no relaxation of a reciprocal across its pole, with shared columns or without, and proves none of the five models that this section began with. It returns their optimum as `feasible`.
 - The simplex engine does not end a dense LP of 1,200 rows and 2,500 columns in 60 s, and hands what is left of the limit to POUNCE.
+
+## 280. A bound that is moved on to the opposite one, and a branch lost by it (2026-12-27)
+
+`test_1537_invariance.py` (slow lane) failed on `main` for `syn05hfsg` with its rows times 1e6: the same model, but `solver="rust"` certified 698.777 and the default route 837.445. The maximum is 837.732.
+
+**Cause.** Every row was right, the tangents too. The port of HiGHS's `adjustedLb` and `adjustedUb` in `highs_cutgen/domain.rs` moves the new bound of a continuous column on to the opposite one when the two are within 1e-9. Root probing of `x7 = 1` proved `t >= -1.4e-11`, made that `4.26e-12`, which was the upper end of `t`, and the row `1e6 t <= 0` then missed by 4.26e-6, where 1e-6 is allowed. The probe was "infeasible", and `x7 = 0` was fixed everywhere. HiGHS scales the coefficients to 1 before (`scaleMIP`), where 1e-9 in a bound is 1e-9 in a row. The MILP of the convex route has lazy rows and skips that presolve.
+
+**Change.** A bound goes back to the opposite one only from beyond it, where that loosens it. It never goes past what its row proves, so the rule needs no scale. The replays of HiGHS's propagation in `cargo test -p discopt-core` agree as before.
+
+**Measured**, builds before and after, 8 s: the 64 `.mps` files and the `.nl` models of the repository, the latter with `solver="rust"` and also with their rows times 1e6 and 1e-4.
+
+| | before | after |
+|---|---|---|
+| solves | 288 | 288 |
+| certified | 239 | 239 |
+| certified wrong | 1 | 0 |
+| wall | 447 s | 454 s |
+
+915 pairs of certificates of one model were compared: the 5 that disagree all have the old `syn05hfsg` in them. 7 of the 239 have another node count or bound. A further 342 solves with a random unit from 1e-4 to 1e7 for each row have no wrong certificate. The old build has none there either, so that run says nothing about this defect, only that it found no other.

@@ -432,7 +432,7 @@ def test_bb_reported_objective_is_attained_across_denominator_floors(
         # reported VALUE, which is right from the first incumbent, not about
         # reaching ``optimal``; the defect certified in 0.6 s, so a short budget
         # discriminates just as sharply and keeps this off the slow critical path.
-        # §6: prove the changed code actually ran. `_row_scales` is entered only
+        # §6: prove the changed code actually ran. `_row_scales_and_gradients` is entered only
         # for rows already over the flat absolute tolerance ("pass 2"), which on
         # the whole vendored `.nl` corpus never happens — measured, 0 invocations
         # across 119 instances (`scratchpad/issue1151/panelA.txt`). So a solve
@@ -441,13 +441,13 @@ def test_bb_reported_objective_is_attained_across_denominator_floors(
         # that avoids the quotient aux, or a pass-2 that is never reached would
         # all keep the assertions below passing while measuring nothing.
         calls = {"n": 0}
-        _real_row_scales = feasibility._row_scales
+        _real_row_scales = feasibility._row_scales_and_gradients
 
         def _counting(*a, **k):
             calls["n"] += 1
             return _real_row_scales(*a, **k)
 
-        monkeypatch.setattr(feasibility, "_row_scales", _counting)
+        monkeypatch.setattr(feasibility, "_row_scales_and_gradients", _counting)
         result = model.solve(solver="bb", time_limit=20.0)
 
     # The floors at and above 1e-1 have denominators large enough that no row

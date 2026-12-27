@@ -187,6 +187,10 @@ The release procedure that produces these entries is documented in
   relative to its slope, and beside a pole that is any number. A row is now held to the values that it takes near
   the point on the same side of the pole. The check of the Rust solver has the same rule, and the one for the edge of a
   domain (#2942), which it lacked.
+- **A wrong certificate for rows with large coefficients.** `syn05hfsg` with its constraints multiplied by 1e6 was certified
+  at 698.777 with `solver="rust"` and at 837.445 by default; the maximum is 837.732. Propagation in the MILP engine moved a
+  bound that came within 1e-9 of the opposite one on to it, and a coefficient of 1e6 made that a violated row, so the
+  branch with the optimum was dropped as infeasible. A bound no longer goes past what its row proves.
 - **Several quotients over one divisor**, as in `x0/u` and `1/u`, ran to the limit without a proof where the divisor can
   change sign. They share one column for `1/u` now. Of 310 random models of this kind 302 are proved, 206 without that. `DISCOPT_SHARED_POLES=0`
   opts out. The Rust searches also took the open side of a variable for the number 1e20 when they chose where to split.

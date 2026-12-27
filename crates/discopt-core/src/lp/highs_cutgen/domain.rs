@@ -2170,6 +2170,23 @@ impl Domain {
         (ninf, act)
     }
 
+    /// A continuous column's new bound `bv`, moved back to the `opposite` one where it is
+    /// `beyond` that by no more than `epsilon`.
+    ///
+    /// Departure from HiGHS, which also moves a bound that has not reached the opposite one
+    /// yet, to fix the column. That tightens it by up to `epsilon` more than the row proves,
+    /// and a coefficient of 1e6 makes 1e-3 of that in another row, a thousand times what the
+    /// row may miss. HiGHS scales the coefficients to 1 before (`scaleMIP`); a model with
+    /// lazy rows skips that presolve here. With `t >= -1.4e-11` proven and `t <= 4e-12`, the
+    /// row `1e6 t <= 0` was "proven" empty, and the branch with the optimum was cut off.
+    fn met_from_beyond(&self, bv: f64, opposite: f64, beyond: bool) -> f64 {
+        if beyond && (bv - opposite).abs() <= self.epsilon {
+            opposite
+        } else {
+            bv
+        }
+    }
+
     fn adjusted_ub(&self, col: usize, bound_val: CDouble) -> (f64, bool) {
         let ft = self.feastol;
         if self.model.is_int[col] {
@@ -2179,11 +2196,7 @@ impl Domain {
             (bound, accept)
         } else {
             let bv = bound_val.to_f64();
-            let bound = if (bv - self.col_lower[col]).abs() <= self.epsilon {
-                self.col_lower[col]
-            } else {
-                bv
-            };
+            let bound = self.met_from_beyond(bv, self.col_lower[col], bv < self.col_lower[col]);
             let accept = if self.col_upper[col] == INF {
                 true
             } else if bound + 1000.0 * ft < self.col_upper[col] {
@@ -2210,11 +2223,7 @@ impl Domain {
             (bound, accept)
         } else {
             let bv = bound_val.to_f64();
-            let bound = if (self.col_upper[col] - bv).abs() <= self.epsilon {
-                self.col_upper[col]
-            } else {
-                bv
-            };
+            let bound = self.met_from_beyond(bv, self.col_upper[col], bv > self.col_upper[col]);
             let accept = if self.col_lower[col] == -INF {
                 true
             } else if bound - 1000.0 * ft > self.col_lower[col] {
@@ -4837,6 +4846,54 @@ mod tests {
         d.dfp_recompute_locks(&[-1.0, -1.0]);
         let dfp = d.dfp.as_ref().expect("dfp state");
         assert!(dfp.redundant_flags[1], "exactly redundant row not flagged");
+    }
+
+    /// No bound goes past what its row proves, not by a rounding either: with a coefficient of
+    /// 1e6 on `t` in another row the 2e-11 were "an empty box" (`syn05hfsg`, rows times 1e6).
+    #[test]
+    fn a_bound_is_not_moved_on_to_the_opposite_one() {
+        // `t >= -x - 1.4e-11` and `t <= 0`, and the mirror image; `x = t = 0` meets both.
+        for sign in [1.0, -1.0] {
+            let model = Arc::new(DomainModel::from_rows(
+                2,
+                &[(vec![1], vec![1e6 * sign]), (vec![0, 1], vec![-1.0, -sign])],
+                vec![-INF, -INF],
+                vec![0.0, 1.4e-11],
+                vec![false, false],
+            ));
+            let ends = (-9.0 * sign, 4e-12 * sign);
+            let (lo, hi) = (ends.0.min(ends.1), ends.0.max(ends.1));
+            let mut d = Domain::new(model, &[0.0, lo], &[10.0, hi], 1e-6, 1e-9);
+            let fix = DomainChange {
+                boundval: 0.0,
+                column: 0,
+                boundtype: BoundType::Upper,
+            };
+            d.change_bound(fix, Reason::Branching);
+            assert!(!d.infeasible() && d.propagate());
+            assert!(!d.infeasible(), "sign {sign}");
+            let (lo, hi) = (d.col_lower[1], d.col_upper[1]);
+            assert!(lo <= 0.0 && 0.0 <= hi, "sign {sign}: [{lo:e}, {hi:e}]");
+            assert!(hi - lo < 1e-10, "row 1 did not move the bound of t");
+        }
+        // One that is beyond the other by a rounding goes back to it.
+        let model = Arc::new(DomainModel::from_rows(
+            2,
+            &[(vec![0, 1], vec![-1.0, -1.0])],
+            vec![-INF],
+            vec![-1e-10],
+            vec![false, false],
+        ));
+        let mut d = Domain::new(model, &[0.0, -9.0], &[10.0, 0.0], 1e-6, 1e-9);
+        let fix = DomainChange {
+            boundval: 0.0,
+            column: 0,
+            boundtype: BoundType::Upper,
+        };
+        d.change_bound(fix, Reason::Branching);
+        d.propagate();
+        assert!(!d.infeasible());
+        assert_eq!((d.col_lower[1], d.col_upper[1]), (0.0, 0.0));
     }
 
     /// A random small integer program, its feasible points by enumeration.
