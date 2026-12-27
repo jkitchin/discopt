@@ -160,7 +160,7 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
-- **Five defects found by adversarial testing of the whole package.**
+- **Defects found by adversarial testing of the whole package.**
   - *Robust optimisation.* A singular `Sigma` got a tiny direction of risk that it does not have, about 1e-8 of
     its size, and a robust row that is tight without risk was then certified infeasible. The factor now has the rank of
     `Sigma`. A `Sigma` that is not symmetric, not positive semi-definite or not finite was used in part
@@ -169,6 +169,24 @@ The release procedure that produces these entries is documented in
     found infeasible by its divisors. It took 765 to 3,565 nodes with bounds of 1000 and never ended without bounds.
   - *`.nl` export.* The Rust and the Python writer put nonlinear binaries and integers in different orders, so
     `nl_column_order` refused 3,343 of 30,147 random models. They agree on all of 18,595 now.
+  - *Disjunctions* (wrong answers). The hull took an element of an array function, such as `exp(x)[0]` or
+    `abs(x)[1]`, for a linear term and imposed its row on every disjunct. The big-M of `x ** [1, 3]` was computed
+    from the smaller exponent alone.
+  - *Disjunctions* (refusals). `m.if_else(c, dm.sum(x), 0)` was refused by default, as was every sum over an array and
+    every `A @ x` in a hull. The hull writes them out now. An array exponent in either and a big-M for `norm` or `prod` work too.
+  - *Vector rows* (wrong answers). Outside the default route, and in every model with a disjunction, one scalar
+    column stood for a nonlinear part such as `x*y` of a row with a vector `x`, so the entries of `x` had to
+    agree. A model with `exp(0.3*x*y) <= 37` was certified at 13 instead of 16. Such a row is now lifted
+    entry by entry.
+  - *Functions of constants.* `cos(t)` with an array `t`, `exp(p)` or `2**p` with a parameter `p`
+    made a linear row nonlinear and a convex one unproven, and the model went to the spatial search. They are read as the
+    numbers they are.
+  - *Array exponents.* `x ** [2, 3]` raised a `TypeError` with `nlp_solver="ipopt"`, with
+    `solver="amp"` and in some default solves.
+  - *`discopt.np.linalg.norm`* of a matrix of expressions gave the norm of its entries as a vector for the orders 1, 2
+    and infinity. It is refused.
+  - *Arrays.* `dm.norm` of a number, such as `dm.norm(x[0])`, raised in the solve; it is the absolute value.
+    `dm.stack([dm.sum(x), x @ x])`, `(A @ x).mean()` and `np.max(A @ x)` were refused.
   - *IIS.* `compute_iis(include_integrality=True)` refused a model for its nonlinear objective, on which the
     answer does not depend.
 

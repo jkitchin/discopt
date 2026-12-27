@@ -38,6 +38,7 @@ from typing import Any, Optional
 import numpy as np
 
 from discopt._flat_index import resolve_scalar_slot
+from discopt._relax.model_utils import is_scalar_constant
 from discopt._relax.presolve_deadline import WalkDeadline
 from discopt._relax.scalarize import scalar_elements, scalar_matmul_contraction, static_shape
 from discopt._work_budget import WorkBudget
@@ -449,7 +450,7 @@ def _contains_expandable_square(model: Model, walk: Optional[WalkDeadline] = Non
         if isinstance(expr, BinaryOp):
             if (
                 expr.op == "**"
-                and isinstance(expr.right, Constant)
+                and is_scalar_constant(expr.right)
                 and float(expr.right.value) == 2.0
                 and _get_flat_index(expr.left, model) is None
             ):
@@ -602,7 +603,8 @@ def _distribute_power_over_product(base: Expression, n: int) -> Expression | Non
     nested product base also expands).
     """
     if isinstance(base, Constant):
-        return Constant(float(base.value) ** n)
+        value = np.asarray(base.value, dtype=np.float64)
+        return Constant(value**n if value.ndim else float(value) ** n)
     if isinstance(base, (Variable, IndexExpression)):
         return BinaryOp("**", base, Constant(float(n)))
     if isinstance(base, BinaryOp):
@@ -612,7 +614,7 @@ def _distribute_power_over_product(base: Expression, n: int) -> Expression | Non
             if left is None or right is None:
                 return None
             return BinaryOp("*", left, right)
-        if base.op == "**" and isinstance(base.right, Constant):
+        if base.op == "**" and is_scalar_constant(base.right):
             m = float(base.right.value)
             m_int = int(m)
             if m == m_int and m_int >= 1:
@@ -652,7 +654,7 @@ def _estimate_children(expr: Expression, unfolded: bool) -> tuple[Expression, ..
     if isinstance(expr, BinaryOp):
         if expr.op in ("+", "-", "*"):
             return (expr.left, expr.right)
-        if expr.op == "**" and isinstance(expr.right, Constant):
+        if expr.op == "**" and is_scalar_constant(expr.right):
             n = float(expr.right.value)
             return (expr.left,) if n == int(n) and int(n) >= 1 else ()
         if unfolded and expr.op == "/" and _scalar_constant(expr.right) not in (None, 0.0):
@@ -671,7 +673,7 @@ def _estimate_node(expr: Expression, memo: dict[int, int]) -> int:
             return min(memo[id(expr.left)] + memo[id(expr.right)], _TERM_CAP)
         if expr.op == "*":
             return min(memo[id(expr.left)] * memo[id(expr.right)], _TERM_CAP)
-        if expr.op == "**" and isinstance(expr.right, Constant):
+        if expr.op == "**" and is_scalar_constant(expr.right):
             n = float(expr.right.value)
             n_int = int(n)
             if n == n_int and n_int >= 1:
@@ -723,7 +725,7 @@ def _estimate_terms(expr: Expression, memo: dict[int, int], unfolded: bool, dept
                 * _estimate_terms(expr.right, memo, unfolded, d),
                 _TERM_CAP,
             )
-        elif expr.op == "**" and isinstance(expr.right, Constant):
+        elif expr.op == "**" and is_scalar_constant(expr.right):
             n = float(expr.right.value)
             n_int = int(n)
             if n == n_int and n_int >= 1:
@@ -1428,7 +1430,7 @@ def _distribute_unbudgeted_node(
 ) -> Expression:
     """One node of :func:`_distribute_unbudgeted`; children go through the memo."""
     if isinstance(expr, BinaryOp):
-        if expr.op == "**" and isinstance(expr.right, Constant):
+        if expr.op == "**" and is_scalar_constant(expr.right):
             # A protected power node (an issue-#155 affine square, or an affine
             # ``(c*x)**n`` lifted to its own scaled-residual envelope column) is
             # returned intact so its ``id()`` still resolves through the
@@ -1496,7 +1498,7 @@ def _collect_extended_factors(
         if flat is not None:
             flat_factors.append(flat)
             return True
-        if isinstance(e, BinaryOp) and e.op == "**" and isinstance(e.right, Constant):
+        if isinstance(e, BinaryOp) and e.op == "**" and is_scalar_constant(e.right):
             base_flat = _get_flat_index(e.left, model)
             if base_flat is not None:
                 exp_val = float(e.right.value)
@@ -1542,7 +1544,7 @@ def extract_single_var_power(expr: Expression, model: Model) -> tuple[int, float
             if inner is not None:
                 return (inner[0], 0.5 * inner[1])
             return None
-        if isinstance(e, BinaryOp) and e.op == "**" and isinstance(e.right, Constant):
+        if isinstance(e, BinaryOp) and e.op == "**" and is_scalar_constant(e.right):
             inner = _visit(e.left)
             if inner is not None:
                 return (inner[0], inner[1] * float(e.right.value))
@@ -2097,7 +2099,7 @@ def _classify_nonlinear_terms_python(model: Model) -> NonlinearTerms:
             # ── Power: x**n ──
             if expr.op == "**":
                 flat = _get_flat_index(expr.left, model)
-                if flat is not None and isinstance(expr.right, Constant):
+                if flat is not None and is_scalar_constant(expr.right):
                     exp_val = float(expr.right.value)
                     if exp_val == int(exp_val) and int(exp_val) >= 2:
                         _record_monomial(flat, int(exp_val))
@@ -2251,11 +2253,14 @@ def _classify_nonlinear_terms_python(model: Model) -> NonlinearTerms:
             if expr.op == "neg":
                 _classify_node(expr.operand)
                 return
-            # abs → nonlinear
-            result.general_nl.append(expr)
+            # abs → nonlinear, except of a constant
+            if not _is_variable_free(expr, vf_memo):
+                result.general_nl.append(expr)
             return
 
         if isinstance(expr, FunctionCall):
+            if _is_variable_free(expr, vf_memo):
+                return  # a constant
             # All named functions are considered nonlinear (transcendental)
             # sin, cos, exp, log, sqrt, tan, etc.
             result.general_nl.append(expr)

@@ -415,6 +415,12 @@ class _Linalg:
             return _dm.norm(x, 2 if ord is None else ord)
         # An object array of scalar expressions: the same vector norms, spelled out.
         terms = _flat_terms(x)
+        if _np.ndim(x) >= 2 and ord not in (None, "fro"):
+            # numpy's ord=1/2/inf of a matrix are induced norms, not folds over entries.
+            raise NotImplementedError(
+                "discopt.np.linalg.norm of a matrix of expressions supports ord=None / 'fro' "
+                f"(Frobenius) only, got ord={ord!r}"
+            )
         if ord in (None, 2, "fro"):
             return _dm.sqrt(_dm.sum([t**2 for t in terms]))
         if ord == 1:

@@ -5,14 +5,16 @@ from __future__ import annotations
 import itertools
 
 import discopt.modeling as dm
+import discopt.np as dnp
 import numpy as np
 import pytest
 from discopt.export.nl import _NLWriter, _rust_nl_text, nl_column_order
+from discopt.modeling.core import Constant
 from discopt.ro import EllipsoidalUncertaintySet, RobustCounterpart
 
 
 # ---------------------------------------------------------------- .nl export
-@pytest.mark.parametrize("kinds", itertools.product("cbi", repeat=3))
+@pytest.mark.parametrize("kinds", list(itertools.product("cbi", repeat=3)))
 def test_the_two_nl_writers_order_nonlinear_binaries_and_integers_alike(kinds):
     m = dm.Model("order")
     make = {
@@ -112,3 +114,185 @@ def test_an_iis_does_not_depend_on_the_objective(objective):
     with_, without = (m.compute_iis(include_integrality=i) for i in (True, False))
     assert [str(c) for c in with_.constraints] == [str(c) for c in without.constraints]
     assert len(with_.constraints) == 2
+
+
+# ----------------------------------------------------------- rows with arrays
+def _lattice_max(c, feasible, box):
+    points = np.array(list(itertools.product(*(range(lo, hi + 1) for lo, hi in box))), float)
+    return max(p @ c for p in points if feasible(p[:-1], p[-1]))
+
+
+TWO = np.array([1.0, 2.0])
+ROWS = {
+    "exp(x)[0] <= 3": lambda f, x, y: f.exp(x)[0] <= 3,
+    "abs(x)[1] <= -1": lambda f, x, y: f.abs(x)[1] <= -1,
+    "(x + y)[0] <= 3": lambda f, x, y: (x + y)[0] <= 3,
+    "(x * y)[0] <= 3": lambda f, x, y: (x * y)[0] <= 3,
+    "(2 * x + 1)[0] <= 3": lambda f, x, y: (2 * x + 1)[0] <= 3,
+    "max(x, TWO)[0] - y <= 0": lambda f, x, y: f.maximum(x, TWO)[0] - y <= 0,
+    "sum(exp(x)) <= 9": lambda f, x, y: f.sum(f.exp(x)) <= 9,
+    "TWO @ x**2 + y <= 9": lambda f, x, y: TWO @ x**2 + y <= 9,
+    "x**TWO <= 1": lambda f, x, y: x**TWO <= 1,
+    "prod(x) <= 2": lambda f, x, y: f.prod(x) <= 2,
+}
+
+
+@pytest.mark.parametrize("method", ["big-m", "hull"])
+@pytest.mark.parametrize("name", ROWS)
+def test_an_index_or_a_vector_inside_a_disjunct_is_lowered_exactly(name, method):
+    row = ROWS[name]
+    m = dm.Model("disjunct")
+    x, y = m.integer("x", shape=(2,), lb=0, ub=3), m.integer("y", lb=0, ub=3)
+    m.either_or([[row(dm, x, y)], [x[1] >= 2, y <= 1]])
+    m.maximize(x[0] + y)
+    res = m.solve(gdp_method=method, time_limit=30)
+    best = _lattice_max(
+        np.array([1.0, 0.0, 1.0]),
+        lambda x, y: np.all(row(np, x, y)) or (x[1] >= 2 and y <= 1),
+        [(0, 3)] * 3,
+    )
+    assert (res.status, res.objective) == ("optimal", pytest.approx(best))
+
+
+def test_if_else_takes_sums_products_norms_and_array_powers():
+    values = [
+        lambda f, x: f.sum(x),
+        lambda f, x: TWO @ f.exp(x),
+        lambda f, x: x @ x,
+        lambda f, x: np.linalg.norm(x) if f is np else f.norm(x),
+        lambda f, x: f.prod(x),
+        lambda f, x: (x**TWO)[1],
+    ]
+    for value in values:
+        m = dm.Model("value")
+        x, y = m.integer("x", shape=(2,), lb=0, ub=3), m.integer("y", lb=0, ub=2)
+        m.maximize(m.if_else(y >= 1.5, value(dm, x), 0.5) - 1.5 * x[0] - 2 * x[1] - y / 4)
+        res = m.solve(time_limit=30)
+        best = max(
+            (value(np, np.array(p[:2], float)) if p[2] == 2 else 0.5)
+            - (1.5 * p[0] + 2 * p[1] + p[2] / 4)
+            for p in itertools.product(range(4), range(4), range(3))
+        )
+        assert (res.status, res.objective) == ("optimal", pytest.approx(best, abs=1e-5))
+
+
+def test_a_big_m_covers_every_exponent_of_an_array():
+    m = dm.Model("powers")
+    x, y = m.integer("x", shape=(2,), lb=0, ub=3), m.integer("y", lb=0, ub=3)
+    m.either_or([[x ** np.array([1.0, 3.0]) <= 1], [y <= 2]])
+    m.maximize(x[0] + 2 * x[1] + y)
+    assert m.solve(gdp_method="big-m", time_limit=30).objective == pytest.approx(11.0)
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        lambda f, x, y: f.exp(0.3 * x * y) <= 37,
+        lambda f, x, y: f.sqrt(x * y + 1) * x <= 9,
+        lambda f, x, y: (x * y) ** 0.5 * x <= 9,
+        lambda f, x, y: f.sin(x * y) ** 2 <= 0.99,
+        lambda f, x, y: x / (1 + y * x) <= 0.4,
+    ],
+)
+def test_a_vector_row_is_lifted_entry_by_entry(row, monkeypatch):
+    """One scalar column stood for ``x * y`` with a vector ``x``, so its entries had to agree."""
+    monkeypatch.setenv("DISCOPT_SPATIAL_CRATE", "0")
+    m = dm.Model("vector")
+    x, y = m.integer("x", shape=(2,), lb=0, ub=4), m.integer("y", lb=0, ub=3)
+    m.subject_to(row(dm, x, y))
+    m.subject_to(x >= 1)
+    m.maximize(2 * x[0] - x[1] + 3 * y)
+    best = _lattice_max(
+        np.array([2.0, -1.0, 3.0]),
+        lambda x, y: np.all(row(np, x, y)),
+        [(1, 4), (1, 4), (0, 3)],
+    )
+    res = m.solve(time_limit=30)
+    assert (res.status, res.objective) == ("optimal", pytest.approx(best))
+
+
+# ------------------------------------------------- functions of constants only
+T = np.array([0.3, 1.2, 2.0])
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        lambda f, p: f.cos(T)[1],
+        lambda f, p: f.exp(p),
+        lambda f, p: f.sum(2.0**T),
+        lambda f, p: f.maximum(p, 0.5),
+        lambda f, p: f.exp(p) * p + 1,
+    ],
+)
+def test_a_function_of_constants_is_a_number(value, monkeypatch):
+    """Such a coefficient made a linear row nonlinear and a convex one unproven."""
+    for crate in ("1", "0"):
+        monkeypatch.setenv("DISCOPT_LINEAR_CRATE", crate)
+        for kind in ("linear", "integer", "convex"):
+            m = dm.Model("coefficient")
+            x = m.continuous("x", shape=(3,), lb=0, ub=5)
+            if kind == "integer":
+                x = m.integer("k", shape=(3,), lb=0, ub=5)
+            p = m.parameter("p", 0.7)
+            c = float(value(np, 0.7))
+            assert c > 0
+            m.subject_to(value(dm, p) * dm.sum(x) >= c * 2.5)
+            m.minimize(dm.sum(value(dm, p) * dm.exp(x)) if kind == "convex" else dm.sum(x))
+            res = m.solve(time_limit=30)
+            want = {"linear": 2.5, "integer": 3.0, "convex": 3 * c * np.exp(2.5 / 3)}[kind]
+            assert (res.status, res.objective) == ("optimal", pytest.approx(want, rel=1e-5))
+            assert "spatial" not in res.algorithm_route, (kind, res.algorithm_route)
+
+
+def test_a_constant_that_is_not_finite_is_no_coefficient():
+    m = dm.Model("nan")
+    x = m.continuous("x", lb=-5, ub=5)
+    p = m.parameter("p", -1.0)
+    m.subject_to(dm.log(p) + x >= 1)
+    m.minimize(x)
+    assert m.solve(time_limit=5).objective is None
+
+
+@pytest.mark.parametrize("solver", ["default", "ipopt", "amp"])
+def test_an_array_of_exponents_solves(solver):
+    if solver == "ipopt":
+        pytest.importorskip("cyipopt")
+    kw = {"ipopt": {"nlp_solver": "ipopt"}, "amp": {"solver": "amp"}}.get(solver, {})
+    powers = np.array([2.0, 0.7, 3.0])
+    for row, best in (
+        (lambda x: dm.exp(x) + 2.0**powers <= 20, np.log(20 - 2.0**powers)),
+        (lambda x: x**powers <= 3, 3 ** (1 / powers)),
+    ):
+        m = dm.Model("exponents")
+        x = m.continuous("x", shape=(3,), lb=0.1, ub=5)
+        m.subject_to(row(x))
+        m.maximize(dm.sum(x) + dm.sum(Constant(powers) ** 2))
+        res = m.solve(time_limit=20, **kw)
+        assert res.objective == pytest.approx(best.sum() + (powers**2).sum(), rel=1e-4)
+
+
+def test_arrays_of_reductions_and_reductions_of_products():
+    square = np.array([[1.0, 2.0], [-1.0, 1.0]])
+    values = [
+        lambda f, x: np.max(square @ x),
+        lambda f, x: np.min(square @ x) + np.mean(square @ x),
+        lambda f, x: f.stack([f.sum(x), x @ x])[1] - f.concatenate([square @ x, x])[0],
+        lambda f, x: (np.linalg.norm if f is np else f.norm)(x[0:1])
+        + (abs(x[1] - 1.0) if f is np else f.norm(x[1] - 1.0)),
+    ]
+    for value in values:
+        m = dm.Model("value")
+        x = m.integer("x", shape=(2,), lb=-1, ub=2)
+        m.maximize(value(dm, x))
+        res = m.solve(time_limit=30)
+        best = max(value(np, np.array(p, float)) for p in itertools.product(range(-1, 3), repeat=2))
+        assert (res.status, res.objective) == ("optimal", pytest.approx(best, abs=1e-5))
+
+
+def test_a_matrix_norm_of_expressions_is_the_matrix_norm():
+    X = dm.Model("norm").continuous("X", shape=(2, 2), lb=-9, ub=9)
+    entries = dnp.array([[X[0, 0], X[0, 1]], [X[1, 0], X[1, 1]]])
+    for order in (1, 2, np.inf):
+        with pytest.raises(NotImplementedError):
+            dnp.linalg.norm(entries, order)

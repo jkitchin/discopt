@@ -462,10 +462,10 @@ def test_1235_unsupportable_numpy_keywords_are_refused_by_name(model, call, matc
 
 
 def test_1235_mean_refuses_an_unknown_shape_rather_than_guessing(model):
-    """``n`` has to be a literal in the DAG; a matmul result has no static shape."""
+    """``n`` has to be a literal in the DAG; an opaque call has no static shape."""
     xs = model.continuous("xs", shape=(4,), lb=0, ub=1)
     with pytest.raises(TypeError, match="statically known shape"):
-        (np.eye(4) @ xs).mean()
+        dm.custom(lambda v: v)(xs).mean()
 
 
 def test_1235_mean_validates_the_axis(model):

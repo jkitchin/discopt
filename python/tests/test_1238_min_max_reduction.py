@@ -261,11 +261,10 @@ def test_1238_axis_reduction_is_refused_not_faked(model, name):
 
 @pytest.mark.parametrize("name", ["min", "max"])
 def test_1238_unknown_shape_is_refused_with_the_fix_named(model, name):
-    """A matmul result carries no static shape, so there is nothing to fold."""
-    A = np.ones((3, 4))
+    """An opaque call carries no static shape, so there is nothing to fold."""
     y = model.continuous(f"y{name}", shape=(4,), lb=0, ub=1)
     with pytest.raises(TypeError, match=r"statically known shape"):
-        getattr(A @ y, name)()
+        getattr(dm.custom(lambda v: v)(y), name)()
 
 
 @pytest.mark.parametrize("public", ["minimum", "maximum"])

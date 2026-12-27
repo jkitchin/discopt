@@ -31,9 +31,10 @@ from typing import Any, Callable, Optional, Sequence, TypedDict, cast
 
 import numpy as np
 
+from discopt._flat_index import flat_index_in_shape
 from discopt._openmp_guard import OpenMPRuntimeConflictError
 from discopt._relax.milp_relaxation import _normalize_convhull_formulation
-from discopt._relax.model_utils import flat_variable_bounds
+from discopt._relax.model_utils import flat_variable_bounds, is_scalar_constant
 from discopt._relax.nonlinear_bound_tightening import (
     is_effectively_finite,
     tighten_nonlinear_bounds,
@@ -1213,12 +1214,9 @@ def _flat_index_from_expr(expr: Expression, model: Model) -> int | None:
             return _compute_var_offset(expr, model)
         return None
     if isinstance(expr, IndexExpression) and isinstance(expr.base, Variable):
-        base_off = _compute_var_offset(expr.base, model)
-        idx = expr.index
-        if isinstance(idx, int):
-            return base_off + idx
-        if isinstance(idx, tuple) and len(idx) == 1 and isinstance(idx[0], int):
-            return base_off + idx[0]
+        slot = flat_index_in_shape(expr.index, expr.base.shape)
+        if slot is not None:
+            return _compute_var_offset(expr.base, model) + slot
     return None
 
 
@@ -1254,7 +1252,7 @@ def _square_monomial_vars_in_expr(expr: Expression, model: Model) -> set[int]:
         if isinstance(node, BinaryOp):
             if node.op == "**":
                 flat_idx = _flat_index_from_expr(node.left, model)
-                if flat_idx is not None and isinstance(node.right, Constant):
+                if flat_idx is not None and is_scalar_constant(node.right):
                     exp_val = float(node.right.value)
                     if exp_val == 2.0:
                         square_vars.add(flat_idx)

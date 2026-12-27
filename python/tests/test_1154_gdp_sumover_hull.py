@@ -208,30 +208,37 @@ def test_bound_expression_does_not_produce_nan_on_mixed_infinities():
     assert lo == -np.inf and hi == np.inf
 
 
-def test_the_coverage_guard_checks_each_body_not_the_union():
-    """The guard must fire on a body whose miss another arm's body would mask.
-
-    ``(A @ X)[0]`` is an ``IndexExpression`` over a ``MatMulExpression``:
-    ``_is_linear`` answers True for any ``IndexExpression`` without inspecting
-    its base, so the body takes the *linear* route, while ``_collect_variables``
-    returns ``{}`` for it. The other arm's ``X[0] >= 8.0`` puts ``X`` into the
-    disjunction-wide union, so a union-based guard passes and hull certifies
-    ``-3.0`` against a true minimum of ``-30.0`` (measured on ``main`` too — this
-    false certificate predates #1154; found in review of PR #1159).
+@pytest.mark.parametrize("method", ["hull", "auto", "big-m"])
+def test_an_index_over_a_matmul_is_not_imposed_on_the_other_arm(method):
+    """``(A @ X)[0]`` hid ``X`` from ``_collect_variables`` and passed for linear, so hull
+    certified ``-3.0`` against a true minimum of ``-30.0`` (measured on ``main`` too --
+    this false certificate predates #1154; found in review of PR #1159). It was refused
+    from then on, and is written out as ``X[0] + X[1] + X[2]`` now.
     """
     m = dm.Model("index_over_matmul")
     X = m.continuous("X", shape=(3,), lb=0.0, ub=10.0)
     A = np.array([[1.0, 1.0, 1.0]])
-    body = (A @ X)[0] - 3.0
+    m.either_or([[(A @ X)[0] - 3.0 <= 0.0], [X[0] >= 8.0]])
+    m.minimize(-(X[0] + X[1] + X[2]))
+    res = m.solve(gdp_method=method, time_limit=60)
+    assert res.status == "optimal" and res.objective == pytest.approx(-30.0)
 
-    # Guard the probe (§6): if either premise stops holding, the model below is
-    # no longer an instance of the defect and the test would pass vacuously.
-    assert _is_linear(body) is True, "premise: this body takes the linear route"
+
+def _model_with_an_opaque_body(name):
+    m = dm.Model(name)
+    X = m.continuous("X", shape=(3,), lb=0.0, ub=10.0)
+    body = dm.custom(lambda v: v.sum())(X) - 3.0
     assert not _collect_variables(body), "premise: the collector misses X here"
-
     m.either_or([[body <= 0.0], [X[0] >= 8.0]])
     m.minimize(-(X[0] + X[1] + X[2]))
+    return m
 
+
+def test_the_coverage_guard_checks_each_body_not_the_union():
+    """The guard must fire on a body whose miss another arm's body would mask: the
+    other arm's ``X[0] >= 8.0`` puts ``X`` into the disjunction-wide union.
+    """
+    m = _model_with_an_opaque_body("opaque_body")
     with pytest.raises(HullVariableCoverageError) as excinfo:
         m.solve(gdp_method="hull", time_limit=60)
     assert "'X'" in str(excinfo.value), str(excinfo.value)
@@ -239,11 +246,7 @@ def test_the_coverage_guard_checks_each_body_not_the_union():
 
 def test_the_guard_names_the_offending_constraint():
     """The message must point at the body, not just at the disjunction."""
-    m = dm.Model("named_body")
-    X = m.continuous("X", shape=(2,), lb=0.0, ub=10.0)
-    A = np.array([[1.0, 1.0]])
-    m.either_or([[(A @ X)[0] - 3.0 <= 0.0], [X[0] >= 8.0]])
-    m.minimize(-(X[0] + X[1]))
+    m = _model_with_an_opaque_body("named_body")
     with pytest.raises(HullVariableCoverageError) as excinfo:
         m.solve(gdp_method="hull", time_limit=60)
     assert "disjunct 0, constraint 0" in str(excinfo.value), str(excinfo.value)

@@ -1011,10 +1011,12 @@ class Expression:
         ``self.sum(axis) / n``, where ``n`` is the number of elements reduced.
         Requires a statically known shape, since ``n`` has to be a literal in the
         DAG; raises :class:`TypeError` rather than guessing when the shape is not
-        known (a matmul result, a custom call, an indexed container).
+        known (a custom call, an indexed container).
         """
+        from discopt._relax.scalarize import static_shape
+
         self._reject_numpy_reduction_kwargs("mean", dtype, out, kwargs)
-        shape = _known_shape(self)
+        shape = static_shape(self)
         if shape is None:
             raise TypeError(
                 f"mean() needs a statically known shape to divide by, and a "
@@ -1132,7 +1134,9 @@ class Expression:
         required: without one there is no element count to index over, and
         guessing would build a model over the wrong number of terms.
         """
-        shape = _known_shape(self)
+        from discopt._relax.scalarize import static_shape
+
+        shape = static_shape(self)
         if shape is None:
             raise TypeError(
                 f"{caller}() needs a statically known shape to reduce over, and a "
@@ -4562,7 +4566,9 @@ def _to_expr_object_array(a) -> np.ndarray:
     if isinstance(a, np.ndarray):
         return a if a.dtype == object else a.astype(object)
     if isinstance(a, Expression):
-        s = _known_shape(a)
+        from discopt._relax.scalarize import static_shape
+
+        s = static_shape(a)
         if s is None:
             raise TypeError(
                 "concatenate()/stack() need expressions with a statically known "
@@ -4723,7 +4729,11 @@ def norm(x: Expression, ord: Union[int, float, str] = 2) -> Expression:
                 "||x||_inf <= ||x||_p <= ||x||_1, which hold only for p >= 1)"
             )
         suffix = str(ord)
-    return FunctionCall(f"norm{suffix}", _wrap(x))
+    from discopt._relax.scalarize import static_shape
+
+    x = _wrap(x)
+    # The norm of a number is its absolute value, for every order (as in numpy).
+    return abs(x) if static_shape(x) == () else FunctionCall(f"norm{suffix}", x)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -4803,6 +4813,8 @@ class Constraint:
             "using one in a boolean context (if/while/assert, 'in', bool()) is "
             "almost always a mistake. Add it with m.subject_to(...); to test an "
             "expression's identity use 'is' or a set/dict keyed by the object. "
+            "A numpy array of expressions (np.array([x, y]), dm.stack, dm.concatenate) "
+            "cannot be compared as a whole: add one constraint for each entry. "
             "If you wrote no such test, an array library on the left of the operator "
             "may have (df @ x, xarray * x, masked >= x): convert it with .to_numpy() "
             "(or np.asarray), or put the discopt expression first."

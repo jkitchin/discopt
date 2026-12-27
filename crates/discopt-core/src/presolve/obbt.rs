@@ -202,7 +202,12 @@ pub fn extract_linear_coeffs(arena: &ExprArena, id: ExprId) -> Option<(Vec<(usiz
             }
             Some((all_coeffs, total_offset))
         }
-        ExprNode::FunctionCall { .. } | ExprNode::MatMul { .. } => None,
+        // `exp(p)` of a parameter is a number.
+        ExprNode::FunctionCall { .. } => {
+            let q = arena.quadratic_form(id, 1)?;
+            (q.degree() == 0).then_some((vec![], q.constant))
+        }
+        ExprNode::MatMul { .. } => None,
     }
 }
 
