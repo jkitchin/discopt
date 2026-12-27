@@ -186,7 +186,20 @@ def test_the_python_engine_is_served_too(server, monkeypatch):
     assert end["outcome"] in ("over", "finished"), end
 
 
-def test_a_solve_without_a_tree_ends_at_once(server):
+@rust
+def test_a_solve_without_a_tree_waits_at_its_end(server):
+    start = server.start(source=LP)
+    assert start["state"] == "over" and start["at"]["status"] == "optimal", start
+    sid = start["session_id"]
+    assert server.command(sid, "print point")["ok"] and server.command(sid, "diagnose")["ok"]
+    assert "had no nodes" in server.command(sid, "viz tree")["output"][0]
+    with pytest.raises(SessionError, match="the solve is over"):
+        server.command(sid, "step")
+    assert server.close(sid)["result"]["status"] == "optimal"
+
+
+def test_a_route_that_tells_nothing_ends_at_once(server, monkeypatch):
+    monkeypatch.setenv("DISCOPT_LP_CRATE", "0")
     start = server.start(source=LP)
     assert start["state"] == "finished" and "no search tree" in start["note"], start
     assert start["result"]["status"] == "optimal"
@@ -217,7 +230,7 @@ def test_there_is_a_limit_on_sessions(server, monkeypatch):
     assert server.state(first)["state"] == "paused"
     server.close(first)
     assert server.overview() == []
-    assert server.start(source=LP)["state"] == "finished"
+    assert server.start(source=LP)["state"] in ("over", "finished")
 
 
 def test_a_child_ends_with_its_server():

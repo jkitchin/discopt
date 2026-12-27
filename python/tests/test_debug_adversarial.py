@@ -17,7 +17,7 @@ from __future__ import annotations
 import discopt as do
 import numpy as np
 import pytest
-from discopt import debug
+from discopt import _rust, debug
 from discopt.debug.context import DebugContext
 from discopt.debug.engine import Control, DebugCommandEngine
 from discopt.debug.session import DebugSession
@@ -815,9 +815,11 @@ def test_chaos_command_storm_keeps_certificate():
 
 @pytest.mark.smoke
 @pytest.mark.requires_pounce
-def test_debugger_silent_on_continuous_path():
-    """A continuous NLP routes around all instrumented loops: an attached
-    debugger must simply never fire (documented gap), not crash the solve."""
+@pytest.mark.parametrize("crate", ["0", "1"])
+def test_debugger_on_the_continuous_path(crate, monkeypatch):
+    """A convex continuous model needs no tree. The Rust solver tells the debugger of its end
+    (#2933); the Python route has nothing to fire, and must not crash the solve."""
+    monkeypatch.setenv("DISCOPT_CONTINUOUS_CRATE", crate)
     m = do.Model("adv2_cont")
     x = m.continuous("x", lb=0.0, ub=3.0)
     m.minimize((x - 1.0) ** 2)
@@ -828,7 +830,11 @@ def test_debugger_silent_on_continuous_path():
     finally:
         debug.detach()
     assert res.status == "optimal"
-    assert fe.trace == [], "continuous path unexpectedly fired checkpoints"
+    by_rust = res.algorithm_route.startswith("rust-")
+    assert by_rust == (crate == "1" and hasattr(_rust, "solve_convex_once_py"))
+    assert [at[0] for at in fe.trace] == ["terminated"] * by_rust
+    if by_rust:
+        assert fe.trace[0][1:3] == (res.bound, res.objective)
 
 
 @pytest.mark.smoke
