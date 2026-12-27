@@ -27,6 +27,7 @@
 //! reference so any divergence is caught.
 
 use crate::bnb::branching::Pseudocosts;
+use crate::bnb::spatial_kernel::{kernel_ns_repair_enabled, least_activity, ns_bound_with_repair};
 use crate::lp::basis::{Basis, BASIC};
 use crate::lp::cover::separate_cover_csc;
 use crate::lp::crossover::LpView;
@@ -34,7 +35,6 @@ use crate::lp::cut_select::select_cuts;
 use crate::lp::gomory::{separate_gomory_cols, GomoryCut};
 use crate::lp::mir::separate_mir;
 use crate::lp::roundoff::{add_prod_err, finite_reach, two_prod, two_sum, NEGLIGIBLE};
-use crate::lp::simplex::refine::ns_safe_bound_csc;
 use crate::lp::simplex::sparse::SparseCols;
 use crate::lp::simplex::{
     primal::solve_lp_cols_scaled, solve_lp_warm_scaled_csc, LpStatus, SimplexOptions,
@@ -575,6 +575,31 @@ struct AsmRow {
     is_eq: bool,
 }
 
+/// The Neumaier-Shcherbina bound of the node LP (minimized), `-inf` where the dual proves none.
+/// With the repair of the spatial kernel: the slack of a row over an open column is open, and
+/// the least rounding in its reduced cost would leave the node without a bound.
+#[allow(clippy::too_many_arguments)]
+fn node_bound(
+    y: &[f64],
+    sp: &SparseCols,
+    m: usize,
+    n_total: usize,
+    c: &[f64],
+    l: &[f64],
+    u: &[f64],
+    b: &[f64],
+) -> f64 {
+    ns_bound_with_repair(y, sp, m, n_total, c, l, u, b, kernel_ns_repair_enabled())
+}
+
+/// The upper end of the slack of a `<=` row over the box: finite where the row's least activity
+/// is, which keeps the Neumaier-Shcherbina bound finite, and `1e20` (open) where an open column
+/// leaves the row none.
+fn slack_cap(row: &AsmRow, l: &[f64], u: &[f64]) -> f64 {
+    least_activity(&row.cols, &row.coeffs, l, u)
+        .map_or(1e20, |(act, _)| (row.rhs - act).clamp(0.0, 1e20))
+}
+
 /// Assemble the standard-form node LP `[A | I] z = b` over the box `(lo, hi)`.
 ///
 /// Every row gets an explicit slack: `≤` rows a slack in `[0, cap]` (cap from row
@@ -620,17 +645,8 @@ fn assemble(
             u.push(0.0); // slack fixed at 0 → equality
             continue;
         }
-        // ≤ row: finite slack cap from min-activity (keeps NS bound finite).
-        let mut min_act = 0.0f64;
-        for (c, v) in row.cols.iter().zip(row.coeffs.iter()) {
-            min_act += if *v > 0.0 { v * l[*c] } else { v * u[*c] };
-        }
-        let cap = if min_act.is_finite() {
-            (row.rhs - min_act).max(0.0)
-        } else {
-            1e20
-        };
-        u.push(cap.min(1e20));
+        let cap = slack_cap(row, &l, &u);
+        u.push(cap);
     }
     (sp, m, n_total, b, l, u)
 }
@@ -874,15 +890,7 @@ impl ConvexKernelSpec {
             basis = Some(sol.basis.clone());
             last_x.copy_from_slice(&sol.x[..self.n]);
             last_raw = sign * sol.obj;
-            let (col_ptr, row_idx, vals) = sp.raw();
-            let safe_min = ns_safe_bound_csc(
-                &sol.dual, &c, col_ptr, row_idx, vals, m, n_total, &b, &l, &u,
-            );
-            last_bound = match safe_min {
-                Some(v) => sign * v,
-                None if self.sense_max => f64::INFINITY,
-                None => f64::NEG_INFINITY,
-            };
+            last_bound = sign * node_bound(&sol.dual, &sp, m, n_total, &c, &l, &u, &b);
 
             // 1. OA tangents for violated convex rows at this vertex (append), while
             // the node relaxation is still within its size cap.
@@ -2252,15 +2260,7 @@ impl W0WarmLp {
         if row.is_eq {
             return 0.0;
         }
-        let mut min_act = 0.0f64;
-        for (c, v) in row.cols.iter().zip(row.coeffs.iter()) {
-            min_act += if *v > 0.0 { v * lo[*c] } else { v * hi[*c] };
-        }
-        if min_act.is_finite() {
-            (row.rhs - min_act).clamp(0.0, 1e20)
-        } else {
-            1e20
-        }
+        slack_cap(row, lo, hi)
     }
 
     /// Roll node-local cuts (and any post-cut tangents) off the shared LP back to
@@ -2400,15 +2400,8 @@ impl W0WarmLp {
             let x: Vec<f64> = sol.x[..self.n].to_vec();
             last_x.copy_from_slice(&x);
             last_raw = self.sign * sol.obj;
-            let (col_ptr, row_idx, vals) = self.sp.raw();
-            let ns = ns_safe_bound_csc(
-                &sol.dual, &c, col_ptr, row_idx, vals, m, n_total, &self.b, &l, &u,
-            );
-            last_bound = match ns {
-                Some(v) => self.sign * v,
-                None if spec.sense_max => f64::INFINITY,
-                None => f64::NEG_INFINITY,
-            };
+            last_bound =
+                self.sign * node_bound(&sol.dual, &self.sp, m, n_total, &c, &l, &u, &self.b);
             // 1. OA tangents for still-violated convex rows (globally valid → persist).
             let mut added = false;
             for row in &spec.nl_rows {
@@ -2774,6 +2767,29 @@ mod tests {
             substitute_slacks(&exact, &[row], 2, &[0.0; 2], &[1e20, 1.0]).is_some(),
             "exact, open"
         );
+    }
+
+    /// The slack of a row over an open column is open, not `1e20` less the row's other terms,
+    /// and the bound survives rounding in that slack's reduced cost.
+    #[test]
+    fn a_row_over_an_open_column_has_an_open_slack() {
+        let row = |v: f64| AsmRow {
+            cols: vec![0, 1],
+            coeffs: vec![2.0, v],
+            rhs: 8.0,
+            is_eq: false,
+        };
+        let (l, u) = ([1.0, 0.0], [4.0, 1e20]);
+        assert_eq!(slack_cap(&row(-1e-3), &l, &u), 1e20);
+        assert_eq!(slack_cap(&row(1e-3), &l, &u), 6.0);
+        assert_eq!(slack_cap(&row(-1e-3), &l, &[4.0, 1e3]), 7.0);
+        let (sp, m, n, b, l, u) = assemble(2, &l, &u, &[row(-1e-3)]);
+        assert_eq!(u[2], 1e20);
+        // min x0: 1 for every dual, and for one that rounding left on the wrong side.
+        for y in [0.0, 1e-17, -1e-17] {
+            let bound = node_bound(&[y], &sp, m, n, &[1.0, 0.0, 0.0], &l, &u, &b);
+            assert!(bound <= 1.0 && bound > 1.0 - 1e-9, "{y}: {bound}");
+        }
     }
 
     /// Rewriting a cut from slacks to variables must not tighten it at any point, also

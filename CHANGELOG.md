@@ -190,6 +190,10 @@ The release procedure that produces these entries is documented in
 - **Several quotients over one divisor**, as in `x0/u` and `1/u`, ran to the limit without a proof where the divisor can
   change sign. They share one column for `1/u` now. Of 310 random models of this kind 302 are proved, 206 without that. `DISCOPT_SHARED_POLES=0`
   opts out. The Rust searches also took the open side of a variable for the number 1e20 when they chose where to split.
+- **Rows over a variable without a bound.** The linear program of a node gave such a row a limit computed from `1e20`,
+  the solver's sign for "no bound", as if that were a number, and could report a lower bound that nothing proves. No wrong
+  result is known from it. The convex kernel also keeps the bound of a node in this case: it proves 64 of 120 random
+  models with an epigraph variable, 33 before.
 - **Memory of dense linear programs.** With 1,200 rows and 2,500 columns POUNCE took more than 10 GB, and takes 1.2 to 1.4 GB
   now, with the same result. `import discopt` sets `POUNCE_FERAL_EARLY_ASSEMBLY=wide_parents` unless it is set.
 - **Defects found by adversarial testing of the whole package.**
