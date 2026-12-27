@@ -382,14 +382,7 @@ fn check(maker: Maker) {
         highs > 1e-7,
         "probe: HiGHS's arithmetic must cut a point off, not by {highs:e}"
     );
-    let var = |name: &str, or: u64| {
-        std::env::var(name)
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(or)
-    };
-    let from = var("XSEED", 0);
-    let (most, cuts, checked, what) = worst(maker, from..from + var("XCOUNT", 4_000), false);
+    let (most, cuts, checked, what) = worst(maker, 0..4_000, false);
     eprintln!("{maker:?}: HiGHS {highs:e}, here {most:e}; {cuts} cuts, {checked} checks");
     assert!(cuts > 500 && checked > 5_000, "{cuts} {checked}");
     assert!(most <= 1e-9, "a cut is {most:e} too strong: {what}");
