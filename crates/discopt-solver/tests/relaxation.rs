@@ -433,8 +433,8 @@ fn an_end_whose_rows_cancel_is_found_at_the_root() {
         "/../../python/tests/data/minlplib_nl/wallfix.nl"
     );
     let mut m = discopt_solver::ModelFile::read(file).unwrap().model;
-    m.set_option("max_nodes", 200usize).unwrap();
-    let out = m.optimize().unwrap();
+    m.set_option("max_nodes", 200).unwrap();
+    let out = m.solve().unwrap();
     assert_eq!(out.status, SolveStatus::Optimal);
     assert!(out.nodes < 20, "{}", out.nodes);
     let (value, bound) = (out.objective.unwrap(), out.bound.unwrap());
