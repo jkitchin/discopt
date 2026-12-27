@@ -3,6 +3,8 @@
 //!
 //! `cargo run --release -p oximo-discopt --example infeasible`
 
+use std::f64::consts::PI;
+
 use oximo_core::prelude::*;
 use oximo_discopt::{Discopt, DiscoptOptions};
 use oximo_solver::{InfeasibilityDiagnosis, Solver, SolverError, TerminationStatus};
@@ -12,7 +14,7 @@ fn main() -> Result<(), SolverError> {
     variable!(m, 0.5 <= radius <= 2.0);
     variable!(m, 0.5 <= height <= 3.0);
     variable!(m, 1 <= tanks <= 4, Int);
-    let volume = constraint!(m, volume, 3.14 * radius.powi(2) * height >= 45.0);
+    let volume = constraint!(m, volume, PI * radius.powi(2) * height >= 45.0);
     let slender = constraint!(m, slender, height >= 2.0 * radius);
     constraint!(m, budget, 5.0 * tanks + radius <= 40.0);
     objective!(m, Min, tanks + radius);

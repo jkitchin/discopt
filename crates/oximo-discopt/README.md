@@ -53,11 +53,16 @@ A model with something else in it is an error that names it, before any solve:
 - **The value of a function** is that of its exact argument. `log 0` and `1 / 0` have none, so
   a point with one is not feasible.
 
+`examples/` has six models that say more, from a pooling problem to the prices of a plan:
+`cargo run -p oximo-discopt --example pooling`. The page
+[Rust models with oximo](../../docs/oximo.md) goes through them.
+
 ## The answer
 
 `termination` is `Optimal` only with a proof: `best_bound` is within the gap of `objective`, 1e-4
 relative or 1e-6 absolute by default. After a limit there are the best point found and a
-bound that is valid all the same. Every point has been checked on the model as written, with
+bound that is valid all the same. It is `Feasible` too where rounding inside of the objective,
+as next to `log(0)`, leaves more than the gap; `raw_log` says so then. Every point has been checked on the model as written, with
 rows within 1e-6 of their scale.
 
 ```rust
