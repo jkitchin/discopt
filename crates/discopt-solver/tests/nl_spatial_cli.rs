@@ -47,13 +47,14 @@ fn a_time_limit_past_the_end_of_the_clock_is_none() {
 }
 
 /// MINLPLib ex8_1_6 has two free variables under reciprocals: with their range over a
-/// half-open box a few nodes prove it, without it (the opt-out) a thousand do not.
+/// half-open box 3 nodes prove it, without it (the opt-out) 17. A thousand did not before the
+/// tree split a column with an open end at a number the size of the others.
 #[test]
 fn half_open_ranges_prove_a_free_box_and_opt_out() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/ex8_1_6.nl");
     for (on, status) in [("1", "optimal"), ("0", "node_limit")] {
         let out = Command::new(env!("CARGO_BIN_EXE_nl_spatial"))
-            .args([path, "--max-nodes", "1000"])
+            .args([path, "--max-nodes", "10"])
             .env("DISCOPT_KERNEL_HALF_OPEN_RANGE", on)
             .output()
             .unwrap();
