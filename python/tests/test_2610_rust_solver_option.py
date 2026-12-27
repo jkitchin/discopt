@@ -181,6 +181,28 @@ def test_convex_models_without_bounds_are_settled_at_the_root(options):
 
 
 @built
+@pytest.mark.parametrize("switch", ["DISCOPT_LEVEL_BOX", "DISCOPT_OPEN_DEFAULT_BOUNDS"])
+def test_the_older_way_without_bounds_is_a_switch_away(switch, monkeypatch):
+    """Both change what is proved, so both can be turned off, and what is claimed stays true."""
+
+    def solved():
+        m = dm.Model("one")
+        b, x = m.binary("b"), m.continuous("x")
+        m.minimize(0.3 * (x - b) ** 2 - 0.52 * x)
+        return m.solve(solver="rust", max_nodes=50, time_limit=20)
+
+    value = -0.52 - 0.52**2 / 1.2
+    now = solved()
+    assert now.gap_certified and now.node_count == 1
+    monkeypatch.setenv(switch, "0")
+    before = solved()
+    assert before.node_count > 1
+    for r in (now, before):
+        assert r.objective == pytest.approx(value, abs=1e-6)
+        assert r.bound is None or r.bound <= value + 1e-6
+
+
+@built
 def test_rows_still_bound_a_variable_from_its_default_bound():
     """``1.93 y^2 <= 5.1 - 1.77 y`` says nothing term by term where ``y`` has no lower side. From
     -9.999e19 it gives -1e10, then -1e5, and so on until no point is left. With that side dropped

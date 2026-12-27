@@ -169,6 +169,19 @@ pub struct ProvenConvex<'a> {
     convex: ConvexModel,
 }
 
+/// `DISCOPT_LEVEL_BOX` (default ON, `=0` opts out): the search of a convex model with a free
+/// column in an atom gets the box that [`level_box`] finds. Without it such a model has no
+/// tangent with a rounded slope. Measured in `docs/dev/performance-plan.md`, section 277.
+fn level_box_enabled() -> bool {
+    match std::env::var("DISCOPT_LEVEL_BOX") {
+        Err(_) => true,
+        Ok(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        ),
+    }
+}
+
 /// `model` with a row for the points that are no worse than `value`.
 fn no_worse(model: &ModelRepr, value: f64) -> ModelRepr {
     let slack = CUTOFF_SLACK * value.abs().max(1.0);
@@ -378,7 +391,7 @@ impl<'a> ProvenConvex<'a> {
         if bound.is_finite() {
             return Some(sign * bound);
         }
-        let closed = (self.convex.as_given)
+        let closed = (self.convex.as_given && level_box_enabled())
             .then(|| level_box(self.model, self.bounds(), x, value, deadline))
             .flatten();
         let (lo, hi) = closed.or_else(|| root_box(&no_worse(self.model, value), deadline))?;
@@ -463,7 +476,7 @@ impl<'a> ProvenConvex<'a> {
         });
         drop(part);
         let centre = centre.or_else(|| points.best.as_ref().map(|b| b.x.clone()));
-        let level = level && convex.as_given && convex.reads_free_column();
+        let level = level && convex.as_given && convex.reads_free_column() && level_box_enabled();
         if let Some(best) = points.best.as_ref().filter(|_| level) {
             let closed = level_box(model, (&lo, &hi), &best.x, best.objective, deadline);
             if let Some((l, u)) = closed {

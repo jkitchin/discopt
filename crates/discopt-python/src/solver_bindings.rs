@@ -391,6 +391,19 @@ const NO_BOUND: f64 = 9.999e19;
 /// A side that the rows leave further out than this says no more than that there is none.
 const FAR: f64 = 1e9;
 
+/// `DISCOPT_OPEN_DEFAULT_BOUNDS` (default ON, `=0` opts out): the solver gets no side where a
+/// variable has the default bound of Python ([`without_default_bounds`]). Without it 9.999e19 is
+/// a side like any other. Measured in `docs/dev/performance-plan.md`, section 277.
+fn open_default_bounds_enabled() -> bool {
+    match std::env::var("DISCOPT_OPEN_DEFAULT_BOUNDS") {
+        Err(_) => true,
+        Ok(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        ),
+    }
+}
+
 /// `model` with an open side where a variable has the default bound or a larger one. Python
 /// documents that as no bound. The solver took the default for a side of the box, so it
 /// looked for no true one (`open_sides`, `near_points`) and split at 5e19, and its proof of
@@ -403,7 +416,7 @@ const FAR: f64 = 1e9;
 fn without_default_bounds(model: &ModelRepr, limit: Option<Duration>) -> Cow<'_, ModelRepr> {
     let default = |v: f64| v.is_finite() && v.abs() >= NO_BOUND;
     let sides = |v: &VarInfo| v.lb.iter().chain(&v.ub).any(|&b| default(b));
-    if !model.variables.iter().any(sides) {
+    if !model.variables.iter().any(sides) || !open_default_bounds_enabled() {
         return Cow::Borrowed(model);
     }
     let end = limit.and_then(|t| Instant::now().checked_add(t));
