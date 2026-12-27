@@ -497,7 +497,11 @@ fn infeasible_and_unbounded() {
     m.delete_constraint(c).unwrap();
     m.set_type(b, Integer).unwrap();
     m.set_bounds(b, -INF, INF).unwrap();
-    m.add_constraint(1.0, 2.0 * a - 2.0 * b, 1.0).unwrap();
+    let odd = m.add_constraint(1.0, 2.0 * a - 2.0 * b, 1.0).unwrap();
+    // The divisor of an equality settles it. That of a range is not looked at.
+    assert_eq!(m.solve().unwrap().status, SolveStatus::Infeasible);
+    m.delete_constraint(odd).unwrap();
+    m.add_constraint(0.5, 2.0 * a - 2.0 * b, 1.5).unwrap();
     let s = m.solve().unwrap();
     assert_eq!(s.status, SolveStatus::InfeasibleOrUnbounded, "{s:?}");
     assert!(s.objective.is_none() && s.bound.is_none());
