@@ -20,6 +20,7 @@ import pytest
 from discopt import _setup_clock
 from discopt import solver as sv
 from discopt._relax import problem_classifier as pc
+from discopt.gdp.algorithms.enumerate import Enumerate
 from discopt.solvers import QPResult, SolveStatus
 from test_time_limit_contract import _SLACK_FRAC, _SLACK_S
 
@@ -257,10 +258,20 @@ def test_a_derivative_build_that_cannot_end_in_time_is_not_started(monkeypatch):
     _tape_build_cost.stop_if_too_slow(None, dense)  # no limit, no question
 
 
-def test_the_dense_model_is_refused_at_once():
-    begun = time.perf_counter()
+def test_the_dense_model_is_refused_at_once(monkeypatch):
+    import pounce
+
+    build, sizes = pounce.build_nl_problem, []
+
+    def small_only(n, *args, **kwargs):
+        sizes.append(n)
+        if n >= 1000:  # 40 s
+            raise RuntimeError("the build of the dense model has started")
+        return build(n, *args, **kwargs)
+
+    monkeypatch.setattr(pounce, "build_nl_problem", small_only)
     r = _dense_exp().solve(time_limit=1)
-    assert time.perf_counter() - begun < 8.0  # 40 s before; 0.9 s here
+    assert max(sizes) == 200  # the measurement of the machine's speed
     assert r.status == "time_limit" and "no engine ran" in r.algorithm_route
 
 
@@ -468,7 +479,7 @@ def test_the_convexity_of_the_rows_has_the_deadline_of_the_solve(monkeypatch, so
     given, real = [], convexity.classify_oa_cut_convexity
 
     def classify(model, *args, deadline=None, **kwargs):
-        given.append((deadline, _setup_clock.remaining()))
+        given.append((deadline, time.perf_counter(), _setup_clock.remaining()))
         return real(model, *args, deadline=deadline, **kwargs)
 
     monkeypatch.setattr(convexity, "classify_oa_cut_convexity", classify)
@@ -476,8 +487,8 @@ def test_the_convexity_of_the_rows_has_the_deadline_of_the_solve(monkeypatch, so
     options = {"solver": "amp"} if solver == "amp" else _GOA
     begun = time.perf_counter()
     _waves(4).solve(time_limit=3.0, **options)
-    deadline, left = given[0]
-    assert begun < deadline <= begun + 3.0 + 0.5
+    deadline, asked, left = given[0]
+    assert begun < deadline <= asked + 3.0  # the solve began before it asked
     assert solver == "amp" or 0.0 < left <= 3.0
 
 
@@ -489,16 +500,29 @@ def test_the_class_of_the_whole_model_has_the_deadline_of_the_solve(monkeypatch,
     given, real = [], convexity.classify_model
 
     def classify(model, *args, deadline=None, **kwargs):
-        given.append(deadline)
+        given.append((deadline, time.perf_counter()))
         return real(model, *args, deadline=deadline, **kwargs)
 
     monkeypatch.setattr(convexity, "classify_model", classify)
-    begun = time.perf_counter()
     if solver == "amp":
         _waves(4).solve(solver="amp", time_limit=3.0)
     else:  # the model that is classified is the one that the disjunctions were lowered to
         _choices_of_a_gdp(3).solve(nlp_bb=True, time_limit=3.0)
-    assert given and all(d is not None and d <= begun + 3.0 + 0.5 for d in given)
+    assert given and all(d is not None and d <= asked + 3.0 for d, asked in given)
+
+
+def test_a_kept_proof_is_for_the_matrix_as_it_was():
+    """The proof that ``x @ Q @ x`` is convex is kept on the matrix, not past a change of it."""
+    from discopt._relax.convexity.rules import Curvature, classify_expr
+
+    m = dm.Model("m")
+    x = m.continuous("x", shape=2, lb=-1, ub=1)
+    form = x @ np.array([[2.0, 0.0], [0.0, 1.0]]) @ x
+    assert [classify_expr(form, m) for _ in range(2)] == [Curvature.CONVEX] * 2
+    form.left.right.value[1, 1] = -1.0
+    assert classify_expr(form, m) == Curvature.UNKNOWN
+    form.left.right.value[0, 0] = -2.0
+    assert classify_expr(form, m) == Curvature.CONCAVE
 
 
 # ---------------------------------------------------------------- walks that found nothing
@@ -844,13 +868,23 @@ def _choices_of_a_gdp(n):
     return m
 
 
+class _Ticks:
+    """A clock that a reading moves by one."""
+
+    def __init__(self):
+        self.now = 0
+
+    def __call__(self):
+        self.now += 1
+        return float(self.now)
+
+
 def test_the_count_of_the_configurations_ends_with_the_time():
     """14.95 s at a limit of 1 s, then the refusal. Not counted, they are not too many."""
-    t = time.perf_counter()
-    r = _choices_of_a_gdp(30).solve(
-        gdp_method="enumerate", time_limit=0.5, gdp_options={"max_configurations": 300_000}
-    )
-    assert time.perf_counter() - t <= 0.5 * (1 + _SLACK_FRAC) + _SLACK_S
+    clock, options = _Ticks(), {"max_configurations": 300_000}
+    run = Enumerate(_choices_of_a_gdp(30), time_limit=1000, clock=clock, **options)
+    assert run.n_configurations is None and 1000 < clock.now < 1100
+    r = run.run()
     assert (r.status, r.bound, r.gap_certified) == ("time_limit", None, False)
     assert r.solver_stats["n_configurations"] is None
     with pytest.raises(ValueError, match="more than max_configurations=100 "):
@@ -862,8 +896,6 @@ def test_the_count_of_the_configurations_ends_with_the_time():
 @pytest.mark.parametrize("solved", [0, 1])
 def test_a_walk_over_the_configurations_that_ends_early_proves_nothing(solved):
     """Read as "there are no more", it would certify the best of the ones solved."""
-    from discopt.gdp.algorithms.enumerate import Enumerate
-
     now = [0.0]
     run = Enumerate(_choices_of_a_gdp(3), time_limit=60, clock=lambda: now[0])
     assert run.n_configurations == 6
@@ -879,15 +911,13 @@ def test_a_walk_over_the_configurations_that_ends_early_proves_nothing(solved):
 
 def test_the_choices_of_an_or_are_made_one_at_a_time():
     """An OR of 40 disjuncts has ``2**40 - 1`` of them."""
-    from discopt.gdp.algorithms.enumerate import Enumerate
-
     m = dm.Model("or")
     x = m.continuous("x", lb=0, ub=10)
     m.either_or([[x >= k / 40] for k in range(40)], name="d", semantics="or")
     m.minimize(x)
-    t = time.perf_counter()
-    assert Enumerate(m, time_limit=0.3).run().status == "time_limit"
-    assert time.perf_counter() - t <= 0.3 * (1 + _SLACK_FRAC) + _SLACK_S
+    clock = _Ticks()
+    assert Enumerate(m, time_limit=1000, clock=clock).run().status == "time_limit"
+    assert 1000 < clock.now < 1100
 
 
 # ---------------------------------------------------------------- wide rows

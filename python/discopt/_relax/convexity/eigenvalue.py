@@ -129,7 +129,10 @@ def exact_psd(Q: np.ndarray, budget: Optional[int] = None) -> Optional[bool]:
     n = Q.shape[0]
     if sp.issparse(Q):
         # #1619 A-22: a scipy-sparse Q is read off its stored entries, never densified.
-        coo = sp.coo_matrix(Q)
+        # Entries stored twice are added, as in every other use of the matrix: the row
+        # dicts below would keep the last one.
+        coo = sp.coo_matrix(Q, copy=True)
+        coo.sum_duplicates()
         ii, jj, vals = coo.row, coo.col, np.asarray(coo.data, dtype=np.float64)
         stored = vals != 0.0
         ii, jj, vals = ii[stored], jj[stored], vals[stored]

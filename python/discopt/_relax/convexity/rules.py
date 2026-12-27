@@ -58,6 +58,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import hashlib
 import logging
 import os
 import sys
@@ -1991,7 +1992,8 @@ def _const_weighted_curvature(weights: np.ndarray, curv: Curvature) -> Curvature
 
 #: Where a constant matrix keeps the proof that its quadratic form is convex or concave.
 #: Every classification of a solve meets the same node, and the eigenvalues of 2,500 rows
-#: take 1 s. A failed proof is not kept: the end of the solve may have cut it short.
+#: take 1 s. It is kept with a digest of the entries, so a matrix that was changed in place
+#: is proved again. A failed proof is not kept: the end of the solve may have cut it short.
 _PROVED_ATTR = "_quadratic_form_proof"
 
 
@@ -2024,8 +2026,10 @@ def _quadratic_form_info(
         return None
     if classify_expr_info(u, model, cache).curvature != Curvature.AFFINE:
         return None
-    proved = getattr(q_expr, _PROVED_ATTR, None)
-    if proved is None:
+    entries = hashlib.sha256(np.ascontiguousarray(Q)).digest()
+    kept, proved = getattr(q_expr, _PROVED_ATTR, (None, None))
+    if kept != entries:
+        proved = None
         from .eigenvalue import psd_proved
 
         S = 0.5 * (Q + Q.T)
@@ -2034,7 +2038,7 @@ def _quadratic_form_info(
         elif psd_proved(-S):
             proved = ExprInfo(Curvature.CONCAVE, Sign.NONPOS)
         if proved is not None and isinstance(q_expr, Constant):
-            setattr(q_expr, _PROVED_ATTR, proved)
+            setattr(q_expr, _PROVED_ATTR, (entries, proved))
     return proved
 
 
