@@ -57,7 +57,7 @@
 //! point): 18 false bounds from forcing rows, column stuffing and the implied-bound
 //! domination fixing before, 0 after; cases in `python/tests/test_presolve_exact_fixings.py`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const INF: f64 = f64::INFINITY;
 
@@ -1234,8 +1234,13 @@ struct Work {
     /// measured 2026-12-03 on nsrand-ipx, blp-ic98 and n2seq36q, the pass took the
     /// whole 20 s solve budget and no LP was ever solved.
     dom_range_cache: std::cell::RefCell<Vec<Option<(f64, f64)>>>,
-    /// Rows each column appears in (may include dead rows).
+    /// Rows each column appears in, each once: rules sum over a column's rows. May include
+    /// dead rows and rows the column has left ([`Self::left`]). Entries are listed by
+    /// [`Self::list_entry`], and [`Self::rows_listed_once`] is the check.
     col_rows: Vec<Vec<usize>>,
+    /// `(row, column)` of the entries that cancelled out of a row while their column stayed:
+    /// the column's list still names the row, so an entry put back there is not listed anew.
+    left: HashSet<(usize, usize)>,
     ops: Vec<PostOp>,
     offset: f64,
     infeasible: bool,
@@ -1364,14 +1369,26 @@ fn dom_gate_off() -> bool {
 impl Work {
     fn new(f: &RowForm, feastol: f64) -> Work {
         let mut col_rows: Vec<Vec<usize>> = vec![Vec::new(); f.n];
-        for (r, (ri, _)) in f.rows.iter().enumerate() {
-            for &j in ri {
-                col_rows[j].push(r);
+        let mut rows = f.rows.clone();
+        for (r, (ri, rv)) in rows.iter_mut().enumerate() {
+            let mut k = 0;
+            while k < ri.len() {
+                let j = ri[k];
+                if col_rows[j].last() == Some(&r) {
+                    // A second entry of the column in this row: one entry, the sum.
+                    let first = ri.iter().position(|&q| q == j).expect("listed");
+                    rv[first] += rv[k];
+                    ri.remove(k);
+                    rv.remove(k);
+                } else {
+                    col_rows[j].push(r);
+                    k += 1;
+                }
             }
         }
         Work {
             n: f.n,
-            rows: f.rows.clone(),
+            rows,
             lo: f.lo.clone(),
             up: f.up.clone(),
             shift: vec![0.0; f.rows.len()],
@@ -1390,6 +1407,7 @@ impl Work {
             row_relax: vec![0.0; f.rows.len()],
             dom_range_cache: std::cell::RefCell::new(Vec::new()),
             col_rows,
+            left: HashSet::new(),
             ops: Vec::new(),
             offset: 0.0,
             infeasible: false,
@@ -1673,8 +1691,40 @@ impl Work {
             }
             self.row_rewritten[q] = true;
         }
+        self.left.insert((q, self.rows[q].0[pos]));
         self.rows[q].0.swap_remove(pos);
         self.rows[q].1.swap_remove(pos);
+    }
+
+    /// List row `q` for column `j`, whose entry was just put into it. A row the column was in
+    /// before is still listed. Listed again, it counted twice in every sum over the column:
+    /// after sparsify had cancelled a column out of a row and the aggregator had filled it in
+    /// again, its reduced cost got the wrong sign, `dominated_cols` fixed the column at the
+    /// wrong bound, and the solver certified 8.398 for an optimum of 7.804
+    /// (`an_entry_that_comes_back_counts_once`).
+    fn list_entry(&mut self, q: usize, j: usize) {
+        if !self.left.remove(&(q, j)) {
+            self.col_rows[j].push(q);
+        }
+    }
+
+    /// Whether every entry of a live row is listed once for its column, and no row twice.
+    fn rows_listed_once(&self) -> bool {
+        let mut last = vec![usize::MAX; self.rows.len()];
+        let mut listed = vec![0usize; self.rows.len()];
+        for j in (0..self.n).filter(|&j| self.col_alive[j]) {
+            for &q in &self.col_rows[j] {
+                if last[q] == j {
+                    return false;
+                }
+                last[q] = j;
+                listed[q] += usize::from(self.row_alive[q] && self.rows[q].0.contains(&j));
+            }
+        }
+        (0..self.rows.len()).all(|q| {
+            let alive = |&&j: &&usize| self.col_alive[j];
+            !self.row_alive[q] || listed[q] == self.rows[q].0.iter().filter(alive).count()
+        })
     }
 
     /// `doubletonEq` on equality row `r` with exactly two entries. Returns whether it
@@ -1873,7 +1923,7 @@ impl Work {
             } else if add != 0.0 {
                 self.rows[q].0.push(t);
                 self.rows[q].1.push(add);
-                self.col_rows[t].push(q);
+                self.list_entry(q, t);
             }
             // With `x_t` unbounded a coefficient error has no finite reach to relax by.
             // `doubleton_eq` refuses the substitution when that error is not negligible
@@ -1946,14 +1996,8 @@ impl Work {
         self.col_aff[j] = (s0 * s, s0 * b + b0);
         self.offset += self.c[j] * b;
         self.c[j] *= s;
-        // `col_rows` can list a row more than once (the aggregator appends the rows it
-        // fills into without checking); each row is transformed once. Measured: a
-        // duplicate entry applied the transform to one row twice and presolve called a
-        // feasible program infeasible (`sparsify_presolve_keeps_the_driver_contract`).
-        let mut qs = self.col_rows[j].clone();
-        qs.sort_unstable();
-        qs.dedup();
-        for q in qs {
+        for i in 0..self.col_rows[j].len() {
+            let q = self.col_rows[j][i];
             if !self.row_alive[q] {
                 continue;
             }
@@ -2829,7 +2873,7 @@ impl Work {
             } else {
                 self.rows[r].0.push(j);
                 self.rows[r].1.push(a);
-                self.col_rows[j].push(r);
+                self.list_entry(r, j);
             }
             self.stats.probing_lifted += 1;
             changed = true;
@@ -3858,7 +3902,7 @@ impl Work {
                         self.agg_pos[k] = self.rows[q].0.len();
                         self.rows[q].0.push(k);
                         self.rows[q].1.push(add);
-                        self.col_rows[k].push(q);
+                        self.list_entry(q, k);
                     }
                 }
                 for i in 0..self.rows[q].0.len() {
@@ -6522,7 +6566,7 @@ impl Work {
             let mut k = 0;
             while k < ri.len() {
                 if rv[k] == 0.0 {
-                    ri.swap_remove(k);
+                    self.left.insert((row, ri.swap_remove(k)));
                     rv.swap_remove(k);
                 } else {
                     k += 1;
@@ -6811,8 +6855,8 @@ impl Work {
         cs
     }
 
-    /// Alive rows holding column `j`, each once (`col_rows` may list dead rows, rows
-    /// the column has left, and repeats).
+    /// Alive rows holding column `j`, in order (`col_rows` may list dead rows and rows the
+    /// column has left).
     fn rows_of(&self, j: usize) -> Vec<usize> {
         let mut out: Vec<usize> = self.col_rows[j]
             .iter()
@@ -6820,7 +6864,6 @@ impl Work {
             .filter(|&q| self.row_alive[q] && self.rows[q].0.contains(&j))
             .collect();
         out.sort_unstable();
-        out.dedup();
         out
     }
 
@@ -7039,9 +7082,7 @@ impl Work {
                     } else if add != 0.0 {
                         self.rows[q].0.push(j);
                         self.rows[q].1.push(add);
-                        if !self.col_rows[j].contains(&q) {
-                            self.col_rows[j].push(q);
-                        }
+                        self.list_entry(q, j);
                         colsize[j] += 1;
                         nz_filled += 1;
                     }
@@ -8564,6 +8605,7 @@ fn presolve_impl_locked(
             w.detect_implied_integers();
         }
         let mut changed = w.pass();
+        debug_assert!(w.rows_listed_once(), "after a pass");
         // HiGHS: Fourier-Motzkin once, after the first fast presolve loop.
         if w.fm_on
             && w.stats.passes == 1
@@ -8587,7 +8629,9 @@ fn presolve_impl_locked(
             };
             if pct(r0, r1).max(pct(c0, c1)) <= 0.05 {
                 try_sparsify = false;
-                if w.sparsify() {
+                let sparser = w.sparsify();
+                debug_assert!(w.rows_listed_once(), "after sparsify");
+                if sparser {
                     changed = true;
                 }
             }
@@ -8602,6 +8646,7 @@ fn presolve_impl_locked(
             if try_probing && !w.infeasible && !w.out_of_time() {
                 let (r0, c0) = alive(&w);
                 let changed = w.probing();
+                debug_assert!(w.rows_listed_once(), "after probing");
                 w.stats.probing_calls += 1;
                 // HiGHS: `tryProbing = probingContingent > numProbed &&
                 // (problemSizeReduction() > 1.0 || probingEarlyAbort)`.
@@ -14713,6 +14758,175 @@ mod tests {
                 && nz_removed > 2000,
             "probe fired too little: cases {cases} feasible {feasible} sparsified {sparsified} \
              fired cases {fired_cases} exact {fired_exact} nz removed {nz_removed}"
+        );
+    }
+
+    /// The least cost of a continuous `f` in a bounded box and where, by its vertices; `None`
+    /// when no point is feasible.
+    fn vertex_min(f: &RowForm) -> Option<(f64, Vec<f64>)> {
+        let n = f.n;
+        let mut planes: Vec<(Vec<f64>, f64)> = Vec::new();
+        for ((ri, rv), (&lo, &up)) in f.rows.iter().zip(f.lo.iter().zip(&f.up)) {
+            let mut a = vec![0.0; n];
+            for (&j, &v) in ri.iter().zip(rv) {
+                a[j] += v;
+            }
+            planes.extend(lo.is_finite().then(|| (a.clone(), lo)));
+            planes.extend((up.is_finite() && up != lo).then(|| (a.clone(), up)));
+        }
+        for j in 0..n {
+            let mut a = vec![0.0; n];
+            a[j] = 1.0;
+            planes.push((a.clone(), f.l[j]));
+            planes.extend((f.u[j] != f.l[j]).then_some((a, f.u[j])));
+        }
+        let cost = |x: &[f64]| f.c.iter().zip(x).map(|(c, x)| c * x).sum::<f64>();
+        let holds = |x: &[f64]| {
+            let near = |v: f64, lo: f64, up: f64| {
+                let t = 1e-8 * (1.0 + v.abs());
+                v >= lo - t && v <= up + t
+            };
+            (0..n).all(|j| near(x[j], f.l[j], f.u[j]))
+                && f.rows.iter().enumerate().all(|(r, (ri, rv))| {
+                    let v = ri.iter().zip(rv).map(|(&j, a)| a * x[j]).sum();
+                    near(v, f.lo[r], f.up[r])
+                })
+        };
+        let mut best: Option<(f64, Vec<f64>)> = None;
+        let mut pick: Vec<usize> = (0..n).collect();
+        loop {
+            // Gauss-Jordan on the picked planes.
+            let mut t: Vec<Vec<f64>> = pick
+                .iter()
+                .map(|&p| [&planes[p].0[..], &[planes[p].1]].concat())
+                .collect();
+            let regular = (0..n).all(|k| {
+                let p = (k..n)
+                    .max_by(|&a, &b| t[a][k].abs().total_cmp(&t[b][k].abs()))
+                    .expect("k < n");
+                t.swap(k, p);
+                let pivot = t[k].clone();
+                if pivot[k].abs() < 1e-9 {
+                    return false;
+                }
+                for (_, row) in t.iter_mut().enumerate().filter(|(i, _)| *i != k) {
+                    let m = row[k] / pivot[k];
+                    row.iter_mut().zip(&pivot).for_each(|(v, p)| *v -= m * p);
+                }
+                true
+            });
+            if regular {
+                let x: Vec<f64> = (0..n).map(|k| t[k][n] / t[k][k]).collect();
+                if holds(&x) && best.as_ref().is_none_or(|b| cost(&x) < b.0) {
+                    best = Some((cost(&x), x));
+                }
+            }
+            // The next `n` planes, in lexicographic order.
+            let Some(i) = (0..n).rev().find(|&i| pick[i] < planes.len() - n + i) else {
+                return best;
+            };
+            pick[i] += 1;
+            for k in i + 1..n {
+                pick[k] = pick[k - 1] + 1;
+            }
+        }
+    }
+
+    /// Sparsify cancels a column out of a row, and the aggregator fills it in again
+    /// ([`Work::list_entry`]). The first model is the one the fuzzer
+    /// (`discopt_benchmarks/scripts/oximo_fuzz`, `wide` 12175) found: 8.398 was certified for
+    /// an optimum of 7.804. `XSEED` reseeds the others.
+    #[test]
+    fn an_entry_that_comes_back_counts_once() {
+        let found = RowForm {
+            n: 5,
+            rows: vec![
+                (vec![0, 1, 2, 4], vec![1.0, 1.0, 17.0, 10.0]),
+                (vec![1, 2, 3, 4], vec![-7.0, -10.0, 1.0, 14.0]),
+                (vec![2, 3, 4], vec![4.0, -11.0, -11.0]),
+            ],
+            lo: vec![200.65823540439024, -70.0, -23.0],
+            up: vec![200.65823540439024, -56.6, -23.0],
+            c: vec![0.0, 0.0, 1.0, 0.0, 0.0],
+            l: vec![0.0, -1.0, 1.0, 0.0, 0.0],
+            u: vec![10.0, 87.0, 11.0, 1.0, 5.0],
+            is_int: vec![false; 5],
+        };
+        let mut r = Lcg(std::env::var("XSEED")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(5));
+        let (mut sparser, mut checked, mut relaxed) = (0usize, 0usize, 0usize);
+        for case in 0..700 {
+            let f = if case == 0 {
+                found.clone()
+            } else {
+                // Two equations and an inequality around a planted point.
+                let n = 5;
+                let l: Vec<f64> = (0..n).map(|_| r.int(-1, 1) as f64).collect();
+                let u: Vec<f64> = l
+                    .iter()
+                    .map(|l| l + [1.0, 5.0, 10.0, 88.0][r.int(0, 3) as usize])
+                    .collect();
+                let x: Vec<f64> = (0..n)
+                    .map(|j| l[j] + (u[j] - l[j]) * r.int(0, 8) as f64 / 8.0)
+                    .collect();
+                let mut rows: Vec<(Vec<usize>, Vec<f64>)> = Vec::new();
+                let (mut lo, mut up) = (Vec::new(), Vec::new());
+                for q in 0..3 {
+                    let ri: Vec<usize> = (0..n).filter(|_| r.int(0, 3) > 0).collect();
+                    let rv: Vec<f64> = ri
+                        .iter()
+                        .map(|_| (r.int(1, 17) * (2 * r.int(0, 1) - 1)) as f64)
+                        .collect();
+                    let v: f64 = ri.iter().zip(&rv).map(|(&j, a)| a * x[j]).sum();
+                    rows.push((ri, rv));
+                    lo.push(if q == 1 { v - r.int(0, 15) as f64 } else { v });
+                    up.push(if q == 1 { v + r.int(0, 15) as f64 } else { v });
+                }
+                let c = (0..n).map(|_| r.int(-1, 1) as f64).collect();
+                let is_int = vec![false; n];
+                RowForm {
+                    n,
+                    rows,
+                    lo,
+                    up,
+                    c,
+                    l,
+                    u,
+                    is_int,
+                }
+            };
+            let (want, _) = vertex_min(&f).expect("the planted point is feasible");
+            if case == 0 {
+                assert!((want - 7.803703013770716).abs() < 1e-9, "{want}");
+            }
+            let p = presolve_opts(&f, 1e-6, 20, true, true);
+            sparser += usize::from(p.stats.sparsified_rows > 0);
+            assert!(!p.infeasible, "case {case}: {f:?}");
+            let (kept, x) = if p.form.n == 0 {
+                (0.0, Vec::new())
+            } else {
+                vertex_min(&p.form).unwrap_or_else(|| panic!("case {case}: {f:?}"))
+            };
+            // The contract of `driver_contract`: never above the optimum, and a point that
+            // looks better than it does not hold in the rows and bounds of `f`.
+            let (got, tol) = (p.offset + kept, 1e-6 * (1.0 + want.abs()));
+            assert!(got <= want + tol, "case {case}: {got} for {want}\n{f:?}");
+            if got < want - tol {
+                let x = p.postsolve(&x, f.n);
+                assert!(
+                    !row_form_feasible(&f, &x, 1e-9),
+                    "case {case}: {x:?}\n{f:?}"
+                );
+                relaxed += 1;
+            }
+            checked += 1;
+        }
+        eprintln!("checked {checked}, sparsified {sparser}, relaxed {relaxed}");
+        assert!(
+            checked == 700 && sparser > 100 && relaxed < 10,
+            "checked {checked}, sparsified {sparser}, relaxed {relaxed}"
         );
     }
 
