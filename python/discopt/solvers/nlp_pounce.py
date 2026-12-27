@@ -33,6 +33,7 @@ from discopt.solvers import (
     record_option_refusal,
 )
 from discopt.solvers import _nlp_stall_stop as _stall
+from discopt.solvers._dense_rows import tree_options
 from discopt.solvers._nlp_feasible_stop import OPTION as _FEASIBLE_STOP_OPTION
 from discopt.solvers._nlp_feasible_stop import FeasibleStopCallbacks
 from discopt.solvers._nlp_hard_stop import (
@@ -690,6 +691,7 @@ def solve_nlp(
         declined = _decline_unaffordable(callbacks, lb, ub, cl, cu, x0, opts, hard_stop)
         if declined is not None:
             return declined
+    opts.update(tree_options(n, m, lambda: callbacks.jacobianstructure()[1], opts))
 
     def _solve_with(obj_, m_, cl_, cu_, schur_, ordering_, blocks_, ws_):
         # One POUNCE solve of ``obj_`` (``m_`` rows). Factored out so the

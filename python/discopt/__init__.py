@@ -75,6 +75,12 @@ if _os.environ.get("JAX_ENABLE_X64", "1") != "0":
                 _exc,
             )
 
+# POUNCE's linear solver by default keeps what each column of a dense LP leaves it until the
+# end of a factorization: 2.2 GB for 450 rows and 937 columns, 14 GB for 1,200 and 2,500. This
+# has it add each as it comes. It reads the variable as a solve begins, and the factors have
+# the same bits either way (``discopt.solvers._dense_rows``).
+_os.environ.setdefault("POUNCE_FERAL_EARLY_ASSEMBLY", "wide_parents")
+
 # Enable JAX's persistent (on-disk) compilation cache. A solve recompiles a
 # handful of small XLA kernels (relaxation evaluators, NLP residual/Jacobian,
 # McCormick envelopes); each is only ~15 ms but they are re-traced from scratch

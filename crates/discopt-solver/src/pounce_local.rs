@@ -467,6 +467,49 @@ fn entries(
     fine.then(|| all.map(|((&r, &c), v)| (at(r), at(c), v)).collect())
 }
 
+/// The options with which POUNCE's linear solver does not hold the blocks that the columns of
+/// dense rows leave for one another. They change the order of its work and no bit of its
+/// factors: `python/discopt/solvers/_dense_rows.py` has the reason for each and the same
+/// limits. A variable of the environment stands.
+fn schedule(nlp: &mut NlTnlp) -> Vec<(&'static str, &'static str)> {
+    let unset = |name: &str| std::env::var_os(name).is_none();
+    let mut out = vec![];
+    if unset("POUNCE_FERAL_EARLY_ASSEMBLY") {
+        out.push(("feral_early_assembly", "wide_parents"));
+    }
+    if unset("POUNCE_FERAL_MIN_PAR_FLOPS") && held_blocks(nlp) > HELD_BLOCKS_MAX {
+        out.push(("feral_min_par_flops", "1e19"));
+    }
+    out
+}
+
+/// Bytes of the blocks that the columns in more than [`LIGHT_COLUMN`] rows leave.
+fn held_blocks(nlp: &mut NlTnlp) -> f64 {
+    let Some(info) = nlp.get_nlp_info() else {
+        return 0.0;
+    };
+    if info.m as usize <= LIGHT_COLUMN {
+        return 0.0;
+    }
+    let nnz = info.nnz_jac_g as usize;
+    let (mut irow, mut jcol) = (vec![0; nnz], vec![0; nnz]);
+    let ask = SparsityRequest::Structure {
+        irow: &mut irow,
+        jcol: &mut jcol,
+    };
+    if !nlp.eval_jac_g(None, false, ask) {
+        return 0.0;
+    }
+    let mut rows = vec![0usize; info.n as usize + 1];
+    jcol.iter().for_each(|&c| rows[c as usize] += 1);
+    let heavy = rows.iter().filter(|&&r| r > LIGHT_COLUMN);
+    heavy.map(|&r| 4.0 * (r as f64) * (r as f64)).sum()
+}
+
+/// See [`schedule`].
+const HELD_BLOCKS_MAX: f64 = (1u64 << 30) as f64;
+const LIGHT_COLUMN: usize = 990;
+
 /// The solution of the last run that converged, and its multipliers.
 struct Last {
     x: Vec<f64>,
@@ -843,6 +886,10 @@ impl PounceLocal {
         }
         if self.near_start.get() {
             let set = options.set_numeric_value("mu_init", NEAR_MU, true, true);
+            set.map_err(|e| e.message)?;
+        }
+        for (name, value) in schedule(&mut nlp) {
+            let set = options.set_from_text(name, value, true);
             set.map_err(|e| e.message)?;
         }
         for (name, value) in self.warm.iter().flat_map(|d| warm_options(d.barrier)) {
@@ -1350,5 +1397,25 @@ mod tests {
         near(&[3.0, 4.0], &[0, 1], -9.0, [1.2, 1.6]);
         near(&[-3.0, 4.0], &[0, 1], -9.0, [-1.2, 1.6]);
         near(&[5.0], &[1], 0.5, [0.5, 3.75f64.sqrt()]);
+    }
+
+    /// A column in `m` rows leaves `4 m^2` bytes, which count from some 1,000 rows on.
+    #[test]
+    fn the_blocks_of_dense_columns_are_counted() {
+        let bytes = |m: usize| {
+            let rows: String = (0..m).map(|_| "4 1\n").collect();
+            let entries: String = (0..m).map(|i| format!("J{i} 2\n0 1\n1 1\n")).collect();
+            let zeros: String = (0..m).map(|i| format!("C{i}\nn0\n")).collect();
+            let nl = format!(
+                "g3 1 1 0\n 2 {m} 1 0 {m}\n 0 1\n 0 0\n 0 2 0\n 0 0 0 1\n 0 0 0 0 0\n {} 2\n \
+                 0 0\n 0 0 0 0 0\n{zeros}O0 0\no0\no5\nv0\nn2\no5\nv1\nn2\nr\n{rows}b\n\
+                 0 -9 9\n0 -9 9\nk1\n{m}\n{entries}G0 2\n0 0\n1 0\n",
+                2 * m
+            );
+            let mut local = PounceLocal::new(&parse_nl(&nl).unwrap()).unwrap();
+            held_blocks(&mut local.nlp)
+        };
+        assert_eq!(bytes(LIGHT_COLUMN), 0.0);
+        assert_eq!(bytes(1000), 2.0 * 4e6);
     }
 }

@@ -34,6 +34,7 @@ from discopt.solvers import (
     SolveStatus,
     pounce_option_defaults,
 )
+from discopt.solvers._dense_rows import tree_options
 
 logger = logging.getLogger(__name__)
 
@@ -864,9 +865,9 @@ def solve_lp_kkt(
     if options:
         opts.update(options)
 
-    problem = pounce.Problem(
-        n=n, m=m, problem_obj=_LPCallbacks(c_arr, A_arr), lb=lb, ub=ub, cl=cl, cu=cu
-    )
+    callbacks = _LPCallbacks(c_arr, A_arr)
+    opts.update(tree_options(n, m, callbacks.jacobianstructure()[1], opts))
+    problem = pounce.Problem(n=n, m=m, problem_obj=callbacks, lb=lb, ub=ub, cl=cl, cu=cu)
     for key, value in opts.items():
         try:
             if isinstance(value, (np.floating, float)):
@@ -1194,7 +1195,9 @@ def _solve_core(
 
     n = len(c)
     m = A.shape[0]
-    problem = pounce.Problem(n=n, m=m, problem_obj=_LPCallbacks(c, A), lb=lb, ub=ub, cl=cl, cu=cu)
+    callbacks = _LPCallbacks(c, A)
+    opts = {**opts, **tree_options(n, m, callbacks.jacobianstructure()[1], opts)}
+    problem = pounce.Problem(n=n, m=m, problem_obj=callbacks, lb=lb, ub=ub, cl=cl, cu=cu)
     for key, value in opts.items():
         try:
             if isinstance(value, (np.floating, float)):
