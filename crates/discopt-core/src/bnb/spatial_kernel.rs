@@ -934,6 +934,21 @@ pub fn assemble_global_rows_lp(
 /// The LP layer's `1e20` sentinel, read as an open bound.
 const LP_SENTINEL: f64 = 1e20;
 
+/// The least `v * x` over `x` in `[lo, hi]`, for the cap of a row's slack. An open end is
+/// open whatever `v` is: `0.25 * -1e20` is a number like any other, and a cap made of it is
+/// a bound `x >= -1e20` that the model does not have. The LP of an unbounded model then has
+/// an optimum there, and `min x / 2 + y^2` was certified at -7e19.
+pub(crate) fn least_term(v: f64, lo: f64, hi: f64) -> f64 {
+    let end = if v > 0.0 { lo } else { hi };
+    if v == 0.0 {
+        0.0
+    } else if end.abs() >= LP_SENTINEL {
+        f64::NEG_INFINITY
+    } else {
+        v * end
+    }
+}
+
 /// `(lo, hi)` with every `|bound| >= 1e20` replaced by the matching infinity.
 pub(crate) fn open_box(lo: &[f64], hi: &[f64]) -> (Vec<f64>, Vec<f64>) {
     let l = lo
@@ -1214,8 +1229,8 @@ fn assemble_lp_rows(
 
     // Full column bounds: structural (l/u) then slacks. Slack upper bounds are
     // FINITE, derived from row min-activity: `s_r = b_r − (A x)_r <= b_r − min_r`
-    // with `min_r = Σ_j min(a_rj l_j, a_rj u_j)` finite because every structural
-    // bound is. This is load-bearing for certification (quality ratchet,
+    // with `min_r = Σ_j min(a_rj l_j, a_rj u_j)`, finite where every structural
+    // bound in the row is. This is load-bearing for certification (quality ratchet,
     // 2026-07-19): the Neumaier–Shcherbina evaluation returns `None` whenever a
     // nonzero reduced cost meets an infinite (`>= 1e20`) bound, and slacks at
     // `1e20` made a roundoff-level `rc = −y_r ≈ −1e−13` on ANY slack kill the
@@ -1228,11 +1243,7 @@ fn assemble_lp_rows(
         let mut min_act = 0.0f64;
         let mut act_mag = 0.0f64;
         for (c, v) in rc.iter().zip(rcoef.iter()) {
-            let term = if *v > 0.0 {
-                v * lfull[*c]
-            } else {
-                v * ufull[*c]
-            };
+            let term = least_term(*v, lfull[*c], ufull[*c]);
             min_act += term;
             act_mag += mc::bounded_mag(term);
         }
@@ -2637,6 +2648,38 @@ mod tests {
             blf_terms: vec![],
             obbt_candidates: vec![0, 1],
             obj_floor: None,
+        }
+    }
+
+    /// The cap of a slack is a bound on its row, so a row over a column that is open has none.
+    /// A coefficient below 1 made a finite cap of the sentinel, and the LP a bound on `x`.
+    #[test]
+    fn an_open_column_leaves_the_slack_of_its_row_open() {
+        for (coef, side) in [(0.25, 0), (1.0, 0), (3.0, 0), (-0.25, 1), (-1e-6, 1)] {
+            let (mut lo, mut hi) = (vec![0.0, 0.0, -1e20], vec![2.0, 2.0, 1e20]);
+            let ends = if side == 0 { &mut lo } else { &mut hi };
+            ends[1] = if side == 0 { -1e20 } else { 1e20 };
+            let mut spec = bilinear_spec();
+            spec.terms.clear();
+            spec.fixed_rows = vec![FixedRow {
+                cols: vec![0, 1],
+                coeffs: vec![1.0, coef],
+                rhs: 4.0,
+            }];
+            spec.c = vec![0.0, coef, 0.0];
+            let lp = assemble_node_lp(&spec, &lo, &hi);
+            assert_eq!(lp.u[3], 1e20, "{coef}");
+            let found = solve_spatial_node(&spec, &lo, &hi, false, &SimplexOptions::default());
+            assert_ne!(found.status, LpStatus::Optimal, "{coef}: {}", found.bound);
+            // The other end does not matter.
+            let (lo, hi) = (vec![0.0, 0.0, -1e20], vec![2.0, 2.0, 1e20]);
+            let lp = assemble_node_lp(&spec, &lo, &hi);
+            let cap = 4.0 - if side == 0 { 0.0 } else { 2.0 * coef };
+            assert!(
+                (lp.u[3] - cap).abs() < 1e-9,
+                "{coef}: {} for {cap}",
+                lp.u[3]
+            );
         }
     }
 

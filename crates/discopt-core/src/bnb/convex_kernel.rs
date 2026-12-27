@@ -27,6 +27,7 @@
 //! reference so any divergence is caught.
 
 use crate::bnb::branching::Pseudocosts;
+use crate::bnb::spatial_kernel::least_term;
 use crate::lp::basis::{Basis, BASIC};
 use crate::lp::cover::separate_cover_csc;
 use crate::lp::crossover::LpView;
@@ -623,7 +624,7 @@ fn assemble(
         // ≤ row: finite slack cap from min-activity (keeps NS bound finite).
         let mut min_act = 0.0f64;
         for (c, v) in row.cols.iter().zip(row.coeffs.iter()) {
-            min_act += if *v > 0.0 { v * l[*c] } else { v * u[*c] };
+            min_act += least_term(*v, l[*c], u[*c]);
         }
         let cap = if min_act.is_finite() {
             (row.rhs - min_act).max(0.0)
@@ -2254,7 +2255,7 @@ impl W0WarmLp {
         }
         let mut min_act = 0.0f64;
         for (c, v) in row.cols.iter().zip(row.coeffs.iter()) {
-            min_act += if *v > 0.0 { v * lo[*c] } else { v * hi[*c] };
+            min_act += least_term(*v, lo[*c], hi[*c]);
         }
         if min_act.is_finite() {
             (row.rhs - min_act).clamp(0.0, 1e20)

@@ -1306,3 +1306,33 @@ fn large_bounds_keep_the_optimum() {
     }
 }
 
+/// `x` falls without end. A row with a coefficient below 1 on it gave the relaxation a bound
+/// near -1e20, and the models were "optimal" there.
+#[test]
+fn a_model_without_a_least_value_has_no_bound() {
+    for case in 0..12 {
+        let mut m = Model::new();
+        let x = m.add_var(Continuous, -INF, 4.0).unwrap();
+        let y = m
+            .add_var(Continuous, if case % 4 < 2 { -3.0 } else { -INF }, 4.0)
+            .unwrap();
+        let bent = |k: i32| match k {
+            0 => y.exp(),
+            _ => (y - 1.0).pow(2.0),
+        };
+        // From 4 on with an integer, from 8 on one that is unbounded too.
+        let least = if case < 8 { 0.0 } else { -INF };
+        let k = if case < 4 { Continuous } else { Integer };
+        let k = m.add_var(k, least, 3.0).unwrap();
+        m.add_constraint(-INF, bent(0) + 0.25 * x - 1.5 * k, 4.0)
+            .unwrap();
+        m.set_objective(Minimize, 0.5 * x + 0.75 * k + bent(case % 2))
+            .unwrap();
+        m.set_option("max_nodes", 500).unwrap();
+        let s = m.solve().unwrap();
+        assert_ne!(s.status, SolveStatus::Optimal, "{case}: {s:?}");
+        assert_ne!(s.status, SolveStatus::Infeasible, "{case}: {s:?}");
+        assert!(s.bound.is_none(), "{case}: {s:?}");
+    }
+}
+
