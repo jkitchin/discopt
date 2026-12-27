@@ -558,6 +558,12 @@ pub struct SpatialTreeConfig {
     /// `m * mid + (1 - m) * lp` (SCIP's `branching/midpull`), which keeps the
     /// point at least `m / 2` of the width from either bound.
     pub spatial_midpull: f64,
+    /// From here on a side of the box is none for the choice of a split point. A side of
+    /// `1e20` or 9.999e19 stands for no bound, and its midpoint, 5e19, for no place where a
+    /// term has a relaxation. Infinity (the default) takes every number for a side, as the
+    /// kernel route of `Model.solve()` needs it: that one ends without a bound on such a box,
+    /// and then proves the model by another relaxation of its root.
+    pub no_side: f64,
     /// #1995: when a node LP decides nothing (`Numerical` / `IterLimit` /
     /// `Unbounded`) over a box that propagation tightened, solve the node again
     /// over the box it had BEFORE propagation and use that result. The objective
@@ -765,6 +771,7 @@ impl Default for SpatialTreeConfig {
             spatial_score: false,
             spatial_pscost_weight: 0.0,
             spatial_midpull: 0.0,
+            no_side: f64::INFINITY,
             undecided_unpropagated_retry: false,
             node_lp_slack_retry: false,
             held_width_share: false,
@@ -2495,8 +2502,8 @@ fn solve_tree(
             let split = widest_original_col(spec, &lo, &hi, &root_w, config.min_box_width);
             match split {
                 Some(j) => {
-                    let (l, h) = sides(lo[j], hi[j]);
-                    let at = clamp_interior(0.5 * (l + h), lo[j], hi[j]);
+                    let (l, h) = sides(lo[j], hi[j], config.no_side);
+                    let at = clamp_interior(0.5 * (l + h), lo[j], hi[j], config.no_side);
                     // An undecided LP has no optimal basis of its own, so the
                     // children inherit the one THIS node was started from (its
                     // nearest solved ancestor's). Handing down nothing made the
@@ -3085,7 +3092,7 @@ fn solve_tree(
         // leaves the gap open — never silently upgraded to `Optimal`).
         let fallback = || -> Option<(usize, f64)> {
             widest_original_col(spec, &lo, &hi, &root_w, config.min_box_width)
-                .map(|j| (j, clamp_interior(x[j], lo[j], hi[j])))
+                .map(|j| (j, clamp_interior(x[j], lo[j], hi[j], config.no_side)))
         };
         // #1938: a rejected point passed `int_tol` but not the caller's check on
         // its integral realisation (a binary at 1e-6 on a big-M row). Spatial
@@ -3515,7 +3522,7 @@ pub fn spatial_branch_pick(
         Some((col, spatial_split_point(x[col], lo[col], hi[col], config)))
     } else {
         widest_original_col(spec, lo, hi, root_w, config.min_box_width)
-            .map(|j| (j, clamp_interior(x[j], lo[j], hi[j])))
+            .map(|j| (j, clamp_interior(x[j], lo[j], hi[j], config.no_side)))
     };
     (worst_gap, pick)
 }
@@ -3784,13 +3791,14 @@ fn snap_integer_split(at: f64, lo: f64, hi: f64) -> f64 {
 
 fn spatial_split_point(xv: f64, lo: f64, hi: f64, config: &SpatialTreeConfig) -> f64 {
     let m = config.spatial_midpull.clamp(0.0, 1.0);
-    let (l, h) = sides(lo, hi);
-    let p = if m > 0.0 && l.is_finite() && h.is_finite() {
+    let (l, h) = sides(lo, hi, config.no_side);
+    let open = config.no_side.is_finite() && !(l.is_finite() && h.is_finite());
+    let p = if m > 0.0 && !open {
         m * 0.5 * (lo + hi) + (1.0 - m) * xv
     } else {
         xv
     };
-    clamp_interior(p, lo, hi)
+    clamp_interior(p, lo, hi, config.no_side)
 }
 
 /// `DISCOPT_KERNEL_CURV_HOLD` (#2421): the branching gap of a [`UniTerm`] at the LP
@@ -5195,17 +5203,13 @@ fn dot_form(cols: &[usize], coeffs: &[f64], x: &[f64]) -> f64 {
         .sum()
 }
 
-/// From here on a side of the box is none: the bound `_BIG` of the relaxations.
-const NO_SIDE: f64 = 1e19;
+/// From here on no term has a relaxation that reads a side of the box: their `_BIG`.
+pub const NO_SIDE: f64 = 1e19;
 
-/// `lo..hi` with a side that is none as an infinity.
-fn sides(lo: f64, hi: f64) -> (f64, f64) {
-    let l = if lo <= -NO_SIDE {
-        f64::NEG_INFINITY
-    } else {
-        lo
-    };
-    let h = if hi >= NO_SIDE { f64::INFINITY } else { hi };
+/// `lo..hi` with an infinity for a side at `none` or past it.
+fn sides(lo: f64, hi: f64, none: f64) -> (f64, f64) {
+    let l = if lo <= -none { f64::NEG_INFINITY } else { lo };
+    let h = if hi >= none { f64::INFINITY } else { hi };
     (l, h)
 }
 
@@ -5220,10 +5224,9 @@ fn sides(lo: f64, hi: f64) -> (f64, f64) {
 /// re-splits of the open child, so the finite children cover any bounded region in
 /// finitely many splits.
 ///
-/// The LP layer writes an open side as `1e20`, and from [`NO_SIDE`] on no term has a
-/// relaxation that reads the side. Both are open here too: the midpoint would be 5e19.
-fn clamp_interior(p: f64, lo: f64, hi: f64) -> f64 {
-    let (l, h) = sides(lo, hi);
+/// A side at `none` or past it is open here too ([`SpatialTreeConfig::no_side`]).
+fn clamp_interior(p: f64, lo: f64, hi: f64, none: f64) -> f64 {
+    let (l, h) = sides(lo, hi, none);
     if !(l.is_finite() && h.is_finite()) {
         // `p` can be such a side itself, and then says nothing.
         let at = [p, f64::NAN].map(|p| open_split_point(p, l, h));
@@ -5283,32 +5286,37 @@ mod tests {
     #[test]
     fn open_box_split_point_is_finite_and_interior() {
         let inf = f64::INFINITY;
-        assert_eq!(clamp_interior(0.5 * (0.0 + inf), 0.0, inf), 2.0);
-        assert_eq!(clamp_interior(7.0, 3.0, inf), 3.0 + 14.0);
-        assert_eq!(clamp_interior(f64::NAN, -inf, -5.0), -15.0);
-        assert_eq!(clamp_interior(4.0, -inf, inf), 4.0);
-        assert_eq!(clamp_interior(inf, -inf, inf), 0.0);
+        assert_eq!(clamp_interior(0.5 * (0.0 + inf), 0.0, inf, inf), 2.0);
+        assert_eq!(clamp_interior(7.0, 3.0, inf, inf), 3.0 + 14.0);
+        assert_eq!(clamp_interior(f64::NAN, -inf, -5.0, inf), -15.0);
+        assert_eq!(clamp_interior(4.0, -inf, inf, inf), 4.0);
+        assert_eq!(clamp_interior(inf, -inf, inf, inf), 0.0);
         for (p, lo, hi) in [(1e3, 0.0, inf), (-2.0, -inf, 10.0), (0.0, -inf, inf)] {
-            let at = clamp_interior(p, lo, hi);
+            let at = clamp_interior(p, lo, hi, inf);
             assert!(at.is_finite() && at > lo && at < hi, "{at} in ({lo}, {hi})");
         }
         // The LP layer writes no bound as 1e20, Python's models as 9.999e19: the midpoint of
         // such a side was 5e19, and no term has a relaxation in either child.
         for far in [1e20, 9.999e19, 1e19] {
-            assert_eq!(clamp_interior(0.5 * far, 0.0, far), 2.0);
-            assert_eq!(clamp_interior(far, 0.0, far), 2.0);
-            assert_eq!(clamp_interior(7.0, 3.0, far), 17.0);
-            assert_eq!(clamp_interior(f64::NAN, -far, -5.0), -15.0);
-            assert_eq!(clamp_interior(4.0, -far, far), 4.0);
-            let config = SpatialTreeConfig::default();
+            assert_eq!(clamp_interior(0.5 * far, 0.0, far, NO_SIDE), 2.0);
+            assert_eq!(clamp_interior(far, 0.0, far, NO_SIDE), 2.0);
+            assert_eq!(clamp_interior(7.0, 3.0, far, NO_SIDE), 17.0);
+            assert_eq!(clamp_interior(f64::NAN, -far, -5.0, NO_SIDE), -15.0);
+            assert_eq!(clamp_interior(4.0, -far, far, NO_SIDE), 4.0);
+            // For the kernel route of `Model.solve()` it stays a number like any other.
+            assert_eq!(clamp_interior(0.0, 0.0, far, inf), 0.5 * far);
+            let config = SpatialTreeConfig {
+                no_side: NO_SIDE,
+                ..SpatialTreeConfig::default()
+            };
             assert_eq!(spatial_split_point(7.0, 3.0, far, &config), 17.0);
             assert_eq!(spatial_split_point(4.0, -far, far, &config), 4.0);
         }
         // Finite boxes are untouched, and so is one that begins that far out.
-        assert_eq!(clamp_interior(0.0, 0.0, 1e18), 0.5e18);
-        assert_eq!(clamp_interior(2e19, 1e19, 3e19), 2e19);
-        assert_eq!(clamp_interior(1.0, 0.0, 4.0), 1.0);
-        assert_eq!(clamp_interior(0.0, 0.0, 4.0), 2.0);
+        assert_eq!(clamp_interior(0.0, 0.0, 1e18, NO_SIDE), 0.5e18);
+        assert_eq!(clamp_interior(2e19, 1e19, 3e19, NO_SIDE), 2e19);
+        assert_eq!(clamp_interior(1.0, 0.0, 4.0, NO_SIDE), 1.0);
+        assert_eq!(clamp_interior(0.0, 0.0, 4.0, NO_SIDE), 2.0);
     }
 
     /// The root width of an open column is a finite proxy, so width ratios stay

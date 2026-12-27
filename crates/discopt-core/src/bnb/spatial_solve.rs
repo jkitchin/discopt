@@ -31,6 +31,7 @@ use crate::bnb::spatial_kernel::{attach_form_row_ranges, SpatialKernelSpec};
 use crate::bnb::spatial_tree::{
     solve_spatial_tree_recorded, solve_spatial_tree_watched, IncumbentPrice, LnsHook, LnsHookCall,
     PlungeRule, PrimalHook, RegionFn, SpatialTreeConfig, TreeProgress, TreeStatus, WatchFn,
+    NO_SIDE,
 };
 use crate::clock::Instant;
 use crate::debug::{self, within};
@@ -1905,6 +1906,7 @@ pub fn default_tree_config(spec: &SpatialKernelSpec) -> SpatialTreeConfig {
         spatial_score: true,
         spatial_pscost_weight: 0.9,
         spatial_midpull: 0.75,
+        no_side: NO_SIDE,
         undecided_unpropagated_retry: true,
         node_lp_slack_retry: true,
         held_width_share: true,

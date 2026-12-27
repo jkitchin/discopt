@@ -296,7 +296,9 @@ def test_covers_variable_powers_and_extremes():
 
 def test_the_crate_searches_with_the_options_of_the_default_solve(monkeypatch):
     """``default_tree_config`` is a copy of what ``solver.py`` passes to the kernel; four
-    options moved in Python and not there (#2610)."""
+    options moved in Python and not there (#2610). ``no_side`` differs on purpose: with it the
+    kernel route ends with a bound of -1e12 where it had none, and then does not try the
+    relaxation of its root that proves the model (``test_issue1043_incumbent_crossover``)."""
     import os
     import re
 
@@ -322,6 +324,7 @@ def test_the_crate_searches_with_the_options_of_the_default_solve(monkeypatch):
         "int_fix_probe": s._kernel_int_probe_enabled(),
         **s._kernel_spatial_branching_kwargs(),
     }
+    assert rust.pop("no_side") == "NO_SIDE"
     got = {k: {"true": True, "false": False}.get(v) for k, v in rust.items()}
     got = {k: float(rust[k]) if v is None else v for k, v in got.items()}
     assert {k: got.get(k) for k in python} == python
