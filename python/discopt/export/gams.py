@@ -24,6 +24,7 @@ from pathlib import Path
 
 import numpy as np
 
+from discopt._flat_index import flat_index_in_shape
 from discopt.constants import DEFAULT_VARIABLE_BOUND, bound_is_open
 from discopt.export import _arrays
 from discopt.export._common import (
@@ -600,23 +601,7 @@ class _GamsWriter:
         """
         if not isinstance(expr.base, Variable):
             return None
-        idx = expr.index
-        if isinstance(idx, int):
-            return idx if 0 <= idx < expr.base.size else None
-        if isinstance(idx, tuple) and all(isinstance(i, int) for i in idx):
-            shape = expr.base.shape
-            if len(idx) != len(shape):
-                return None
-            flat = 0
-            for dim, i in enumerate(idx):
-                if not 0 <= i < shape[dim]:
-                    return None
-                stride = 1
-                for d2 in range(dim + 1, len(shape)):
-                    stride *= shape[d2]
-                flat += i * stride
-            return flat
-        return None
+        return flat_index_in_shape(expr.index, expr.base.shape)
 
     def _flat_index_ref(self, gidx: int) -> str:
         """Render flat variable index ``gidx`` as a GAMS variable/element reference.
@@ -885,6 +870,11 @@ class _GamsWriter:
 
         if isinstance(expr, IndexExpression):
             base = self._expr_to_gams(expr.base)
+            slot = self._resolve_var_index(expr)
+            if slot is not None and isinstance(expr.base, Variable):
+                if expr.base.name not in self._var_sets:
+                    return base  # declared without a set: one element
+                return f"{base}({self._element_label(expr.base, slot)})"
             # GAMS is 1-based and requires quoted set labels for concrete element
             # references (f_pipe('1'), not f_pipe(1)). Symbolic indices (set/alias
             # names from a loop) are emitted bare via _expr_to_gams.

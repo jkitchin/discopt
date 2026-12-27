@@ -8,9 +8,11 @@ import discopt.modeling as dm
 import discopt.np as dnp
 import numpy as np
 import pytest
+from discopt.callbacks import CutResult, cut_result_to_dense
 from discopt.export.nl import _NLWriter, _rust_nl_text, nl_column_order
 from discopt.modeling.core import Constant
 from discopt.ro import EllipsoidalUncertaintySet, RobustCounterpart
+from discopt.serialize import SerializationError
 
 
 # ---------------------------------------------------------------- .nl export
@@ -296,3 +298,74 @@ def test_a_matrix_norm_of_expressions_is_the_matrix_norm():
     for order in (1, 2, np.inf):
         with pytest.raises(NotImplementedError):
             dnp.linalg.norm(entries, order)
+
+
+# ---------------------------------- a row of a matrix is not one of its entries
+MATRIX_ROWS = {
+    "M[1] >= 1": lambda x, M, u: M[1] >= 1,
+    "M[0] * M[1] >= 1": lambda x, M, u: M[0] * M[1] >= 1,
+    "exp(M[1]) >= 2": lambda x, M, u: dm.exp(M[1]) >= 2,
+    "x[-1] >= 1": lambda x, M, u: x[-1] >= 1,
+    "M[1, -1] >= 1": lambda x, M, u: M[1, -1] >= 1,
+    "u[0] * x[1] >= 1": lambda x, M, u: u[0] * x[1] >= 1,
+}
+
+
+def _matrix_model():
+    m = dm.Model("matrix")
+    x = m.integer("x", shape=(2,), lb=-1, ub=2)
+    M = m.binary("M", shape=(2, 2))
+    u = m.integer("u", shape=(1,), lb=0, ub=2)
+    m.minimize(dm.sum(x) + 1.5 * dm.sum(M) + 3 * u[0])
+    return m, x, M, u
+
+
+@pytest.mark.parametrize("name", MATRIX_ROWS)
+def test_a_written_matrix_row_is_the_whole_row(name, tmp_path):
+    m, *leaves = _matrix_model()
+    m.subject_to(MATRIX_ROWS[name](*leaves))
+    want = m.solve(time_limit=30).objective
+    m.to_gams(tmp_path / "m.gms")
+    # The writer behind ``block_structure_file=``, and where the Rust writer declines.
+    (tmp_path / "m.nl").write_text(_NLWriter(m).write())
+    for back in (dm.from_gams(tmp_path / "m.gms"), dm.from_nl(tmp_path / "m.nl")):
+        assert back.solve(time_limit=30).objective == pytest.approx(want)
+
+
+@pytest.mark.parametrize("fast", [True, False])
+def test_a_rule_that_returns_a_matrix_row_constrains_the_whole_row(fast):
+    m, _, M, _ = _matrix_model()
+    m.constraint(m.set("I", [0, 1]), lambda i: M[i] >= 1, fast=fast)
+    res = m.solve(time_limit=30)
+    assert (res.status, res.objective) == ("optimal", pytest.approx(4 * 1.5 - 2))
+
+
+def test_a_cut_term_names_one_element():
+    m, x, M, _ = _matrix_model()
+    cut = CutResult(terms=[(M[1, 0], 1.0), (x[-1], 2.0)], sense="<=", rhs=1.0)
+    assert np.flatnonzero(cut_result_to_dense(cut, m)[0]).tolist() == [1, 4]
+    with pytest.raises(ValueError, match="single scalar element"):
+        cut_result_to_dense(CutResult(terms=[(M[1], 1.0)], sense="<=", rhs=1.0), m)
+
+
+@pytest.mark.parametrize("order", [1, 2, 1.5, np.inf])
+def test_a_saved_model_with_a_norm_loads(order):
+    m = dm.Model("norm")
+    x = m.continuous("x", shape=(3,), lb=0.0, ub=0.5)
+    m.minimize(dm.norm(x - 1.0, order))
+    back = dm.loads(dm.dumps(m))._objective.expression
+    assert repr(back) == repr(m._objective.expression)
+    with pytest.raises(SerializationError, match="normfro"):
+        dm.loads(dm.dumps(m).replace(m._objective.expression.func_name, "normfro"))
+
+
+@pytest.mark.parametrize("suffix", ["nl", "lp", "mps", "gms"])
+def test_a_model_is_read_from_a_path_object(suffix, tmp_path):
+    m = dm.Model("path")
+    x = m.integer("x", lb=0, ub=3)
+    m.minimize(-x)
+    m.subject_to(2 * x <= 5)
+    path = tmp_path / f"m.{suffix}"
+    names = {"gms": "gams"}.get(suffix, suffix)
+    getattr(m, f"to_{names}")(path)
+    assert getattr(dm, f"from_{names}")(path).solve(time_limit=30).objective == pytest.approx(-2)

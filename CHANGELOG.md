@@ -187,6 +187,11 @@ The release procedure that produces these entries is documented in
     and infinity. It is refused.
   - *Arrays.* `dm.norm` of a number, such as `dm.norm(x[0])`, raised in the solve; it is the absolute value.
     `dm.stack([dm.sum(x), x @ x])`, `(A @ x).mean()` and `np.max(A @ x)` were refused.
+  - *Rows of a matrix* (wrong certified answers, wrong files). `m.constraint(I, lambda i: M[i] >= 1)` constrained the
+    first entries of the matrix `M` instead of its rows. The Python `.nl` writer, which `block_structure_file=` uses,
+    wrote the row `M[0] >= 1` for its first entry only, and `to_gams` wrote a file that GAMS refuses. A cut term
+    `M[1]` in a callback meant one entry; it is refused.
+  - *Reading models.* `dm.loads` refused every model with a `dm.norm`. `from_nl`, `from_lp` and `from_mps` refused a `Path`.
   - *IIS.* `compute_iis(include_integrality=True)` refused a model for its nonlinear objective, on which the
     answer does not depend.
 

@@ -42,6 +42,7 @@ from typing import Any, Optional, Union, cast
 
 import numpy as np
 
+from discopt._flat_index import flat_index_in_shape
 from discopt.constants import bound_is_open
 from discopt.export import _arrays
 from discopt.export._common import (
@@ -1233,22 +1234,9 @@ class _NLWriter:
         """Resolve x[i] or x[i,j] to a flat variable index."""
         if not isinstance(expr.base, Variable):
             return None
-        var = expr.base
-        idx = expr.index
-        if isinstance(idx, tuple):
-            # Multi-dimensional: flatten to row-major
-            flat = 0
-            for dim, i in enumerate(idx):
-                if not isinstance(i, int):
-                    return None
-                stride = 1
-                for d2 in range(dim + 1, len(var.shape)):
-                    stride *= var.shape[d2]
-                flat += i * stride
-            return self._var_index.get((var.name, flat))
-        if isinstance(idx, int):
-            return self._var_index.get((var.name, idx))
-        return None
+        # ``None`` for ``M[0]`` of a matrix: that is a row, not the element 0.
+        slot = flat_index_in_shape(expr.index, expr.base.shape)
+        return None if slot is None else self._var_index.get((expr.base.name, slot))
 
     # ── Header (10 mandatory lines) ──
 

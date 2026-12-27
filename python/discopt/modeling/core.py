@@ -17882,7 +17882,7 @@ def _attach_repr_initial_point(m: Model, rep) -> None:
     m._initial_point = keyed
 
 
-def from_nl(path: str) -> Model:
+def from_nl(path: Union[str, _os.PathLike[str]]) -> Model:
     """
     Import a model from AMPL .nl format.
 
@@ -17891,7 +17891,7 @@ def from_nl(path: str) -> Model:
 
     Parameters
     ----------
-    path : str
+    path : str or os.PathLike
         Path to the ``.nl`` file.
 
     Returns
@@ -17913,6 +17913,7 @@ def from_nl(path: str) -> Model:
     # Digest the bytes BEFORE parsing: if the file changes in between, the digest
     # describes the old content, and the solver's check below then refuses the file
     # rather than accepting a parse of something else.
+    path = os.fspath(path)
     source_digest = nl_file_sha256(path)
     nl_repr = parse_nl_file(path)
 
