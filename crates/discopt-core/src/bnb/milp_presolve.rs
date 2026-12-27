@@ -347,6 +347,9 @@ pub struct PresolveStats {
     /// Every reduction applied up to then is complete, so the result is a valid, less
     /// reduced problem.
     pub deadline_stopped: bool,
+    /// The lists of the columns' rows did not hold any more (`Work::lists_hold`), and the
+    /// problem is returned as it came.
+    pub lists_broken: bool,
 }
 
 /// One postsolve step.
@@ -1703,27 +1706,52 @@ impl Work {
     /// wrong bound, and the solver certified 8.398 for an optimum of 7.804
     /// (`an_entry_that_comes_back_counts_once`).
     fn list_entry(&mut self, q: usize, j: usize) {
-        if !self.left.remove(&(q, j)) {
+        if !self.left.remove(&(q, j)) || RELIST_TEST.with(|t| t.get()) {
             self.col_rows[j].push(q);
         }
     }
 
+    /// Whether [`Self::rows_listed_once`] holds `after` a stage. If not, a rule may have
+    /// counted a row twice or missed one, and nothing that presolve found can be trusted: the
+    /// caller stops and returns the problem as it came. That is a defect of a rule, so a build
+    /// with debug assertions panics.
+    fn lists_hold(&mut self, after: &str) -> bool {
+        if self.rows_listed_once() {
+            return true;
+        }
+        self.stats.lists_broken = true;
+        let wanted = RELIST_TEST.with(|t| t.get());
+        debug_assert!(wanted, "a row listed twice or not at all after {after}");
+        false
+    }
+
     /// Whether every entry of a live row is listed once for its column, and no row twice.
+    /// Lists only grow, so a row that is listed twice stays so, also for a column that is gone:
+    /// the rule that counted it twice may be the one that removed it. Linear in the entries.
     fn rows_listed_once(&self) -> bool {
-        let mut last = vec![usize::MAX; self.rows.len()];
-        let mut listed = vec![0usize; self.rows.len()];
-        for j in (0..self.n).filter(|&j| self.col_alive[j]) {
-            for &q in &self.col_rows[j] {
-                if last[q] == j {
-                    return false;
-                }
-                last[q] = j;
-                listed[q] += usize::from(self.row_alive[q] && self.rows[q].0.contains(&j));
+        let live = || (0..self.rows.len()).filter(|&q| self.row_alive[q]);
+        // The rows of column `j` by the rows' own entries: `at[from[j]..from[j + 1]]`.
+        let mut from = vec![0usize; self.n + 1];
+        for &j in live().flat_map(|q| &self.rows[q].0) {
+            from[j + 1] += 1;
+        }
+        for j in 0..self.n {
+            from[j + 1] += from[j];
+        }
+        let (mut next, mut at) = (from.clone(), vec![0usize; from[self.n]]);
+        for q in live() {
+            for &j in &self.rows[q].0 {
+                at[next[j]] = q;
+                next[j] += 1;
             }
         }
-        (0..self.rows.len()).all(|q| {
-            let alive = |&&j: &&usize| self.col_alive[j];
-            !self.row_alive[q] || listed[q] == self.rows[q].0.iter().filter(alive).count()
+        let mut last = vec![usize::MAX; self.rows.len()];
+        (0..self.n).all(|j| {
+            let own = &at[from[j]..from[j + 1]];
+            let once = |&q: &usize| std::mem::replace(&mut last[q], j) != j;
+            self.col_rows[j].iter().all(once)
+                && (!self.col_alive[j]
+                    || own.iter().all(|&q| last[q] == j) && own.windows(2).all(|w| w[0] != w[1]))
         })
     }
 
@@ -8201,6 +8229,9 @@ fn presolve_dual_implied_eq_enabled() -> bool {
 }
 
 thread_local! {
+    /// In a test, list an entry that comes back into a row anew, as before
+    /// [`Work::list_entry`].
+    static RELIST_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Test override of `DISCOPT_MILP_PRESOLVE_FORCING_COLS` (env vars race between
     /// parallel tests).
     static FORCING_COLS_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -8618,7 +8649,9 @@ fn presolve_impl_locked(
             w.detect_implied_integers();
         }
         let mut changed = w.pass();
-        debug_assert!(w.rows_listed_once(), "after a pass");
+        if !w.lists_hold("a pass") {
+            break;
+        }
         // HiGHS: Fourier-Motzkin once, after the first fast presolve loop.
         if w.fm_on
             && w.stats.passes == 1
@@ -8627,6 +8660,9 @@ fn presolve_impl_locked(
             && w.fourier_motzkin()
         {
             changed = true;
+            if !w.lists_hold("Fourier-Motzkin") {
+                break;
+            }
         }
         if try_sparsify && !w.infeasible && !w.out_of_time() {
             // HiGHS `problemSizeReduction`: the larger of the row and column reductions,
@@ -8643,7 +8679,9 @@ fn presolve_impl_locked(
             if pct(r0, r1).max(pct(c0, c1)) <= 0.05 {
                 try_sparsify = false;
                 let sparser = w.sparsify();
-                debug_assert!(w.rows_listed_once(), "after sparsify");
+                if !w.lists_hold("sparsify") {
+                    break;
+                }
                 if sparser {
                     changed = true;
                 }
@@ -8659,7 +8697,9 @@ fn presolve_impl_locked(
             if try_probing && !w.infeasible && !w.out_of_time() {
                 let (r0, c0) = alive(&w);
                 let changed = w.probing();
-                debug_assert!(w.rows_listed_once(), "after probing");
+                if !w.lists_hold("probing") {
+                    break;
+                }
                 w.stats.probing_calls += 1;
                 // HiGHS: `tryProbing = probingContingent > numProbed &&
                 // (problemSizeReduction() > 1.0 || probingEarlyAbort)`.
@@ -8699,7 +8739,15 @@ fn presolve_impl_locked(
             break;
         }
     }
-    if implied_int && !w.infeasible && !w.out_of_time() {
+    if w.stats.lists_broken {
+        let stats = PresolveStats {
+            passes: w.stats.passes,
+            lists_broken: true,
+            ..Default::default()
+        };
+        w = Work::new(f, feastol);
+        w.stats = stats;
+    } else if implied_int && !w.infeasible && !w.out_of_time() {
         w.detect_implied_integers();
     }
     let keep_cols: Vec<usize> = (0..f.n).filter(|&j| w.col_alive[j]).collect();
@@ -14921,13 +14969,10 @@ mod tests {
         }
     }
 
-    /// Sparsify cancels a column out of a row, and the aggregator fills it in again
-    /// ([`Work::list_entry`]). The first model is the one the fuzzer
-    /// (`discopt_benchmarks/scripts/oximo_fuzz`, `wide` 12175) found: 8.398 was certified for
-    /// an optimum of 7.804. `XSEED` reseeds the others.
-    #[test]
-    fn an_entry_that_comes_back_counts_once() {
-        let found = RowForm {
+    /// The fuzzer's model (`discopt_benchmarks/scripts/oximo_fuzz`, `wide` 12175) in which an
+    /// entry comes back into a row. Its optimum is 7.804.
+    fn comes_back() -> RowForm {
+        RowForm {
             n: 5,
             rows: vec![
                 (vec![0, 1, 2, 4], vec![1.0, 1.0, 17.0, 10.0]),
@@ -14940,7 +14985,40 @@ mod tests {
             l: vec![0.0, -1.0, 1.0, 0.0, 0.0],
             u: vec![10.0, 87.0, 11.0, 1.0, 5.0],
             is_int: vec![false; 5],
+        }
+    }
+
+    /// With that entry listed twice, as it was once, the presolve notices and returns the
+    /// problem as it came.
+    #[test]
+    fn broken_lists_end_the_presolve() {
+        let f = comes_back();
+        let run = |relist: bool| {
+            RELIST_TEST.with(|t| t.set(relist));
+            let p = presolve_opts(&f, 1e-6, 20, true, true);
+            RELIST_TEST.with(|t| t.set(false));
+            p
         };
+        let good = run(false);
+        assert!(!good.stats.lists_broken && good.stats.sparsified_rows > 0);
+        assert!(good.form.n < f.n || good.form.rows.len() < f.rows.len());
+        let p = run(true);
+        assert!(p.stats.lists_broken && !p.infeasible && p.ops.is_empty());
+        assert_eq!(
+            (&p.form.rows, &p.form.lo, &p.form.up),
+            (&f.rows, &f.lo, &f.up)
+        );
+        assert_eq!((&p.form.l, &p.form.u, &p.form.c), (&f.l, &f.u, &f.c));
+        let (best, _) = vertex_min(&p.form).expect("feasible");
+        assert!((p.offset + best - 7.803703013770716).abs() < 1e-9, "{best}");
+    }
+
+    /// Sparsify cancels a column out of a row, and the aggregator fills it in again
+    /// ([`Work::list_entry`]). 8.398 was certified for the optimum of the first model.
+    /// `XSEED` reseeds the others.
+    #[test]
+    fn an_entry_that_comes_back_counts_once() {
+        let found = comes_back();
         let mut r = Lcg(std::env::var("XSEED")
             .ok()
             .and_then(|v| v.parse().ok())
