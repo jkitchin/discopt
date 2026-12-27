@@ -15,7 +15,7 @@
 //! Transformed column space: structural columns `0..num_cols`, then one slack per
 //! LP row at `num_cols + row`.
 
-use super::cdouble::CDouble;
+use super::cdouble::{CDouble, ROUNDING_DROPPED};
 use super::integers::nearest_integer;
 use super::sparse_vec::SparseVectorSum;
 
@@ -161,8 +161,29 @@ pub(crate) fn drop_with_bound(ctx: &dyn TlContext, col: i32, val: f64, rhs: &mut
     if !bound.is_finite() || bound.abs() >= 1e20 {
         return false;
     }
-    *rhs -= val * bound;
+    *rhs -= CDouble::prod(val, bound);
     true
+}
+
+/// Relax `rhs` of a `≤` row for the part `rest` of `col`'s coefficient that the row's `f64`
+/// leaves out, as [`drop_with_bound`] does for a dropped term, where that comes to more than
+/// [`ROUNDING_DROPPED`]. A large bound makes the last bit of a coefficient matter, and so does
+/// a big-M coefficient on a switch. Where the bound on its side is infinite nothing is done:
+/// `rest` is then a relative `1e-16` of a term that is itself unbounded.
+pub(crate) fn relax_for_rest(ctx: &dyn TlContext, col: i32, rest: f64, rhs: &mut CDouble) {
+    if rest == 0.0 || highs_drops() {
+        return;
+    }
+    let so = ctx.num_cols() as i32;
+    let bound = match (rest > 0.0, col < so) {
+        (true, true) => ctx.col_lower(col),
+        (true, false) => ctx.slack_lower(col - so),
+        (false, true) => ctx.col_upper(col),
+        (false, false) => ctx.slack_upper(col - so),
+    };
+    if bound.abs() < 1e20 && (rest * bound).abs() > ROUNDING_DROPPED {
+        *rhs -= rest * bound;
+    }
 }
 
 #[cfg(test)]
@@ -174,7 +195,8 @@ thread_local! {
 
 /// Whether HiGHS's own small-value semantics are in force: only ever under `cfg(test)`,
 /// for the replays against HiGHS dumps ([`HIGHS_DROPS`]).
-fn highs_drops() -> bool {
+#[inline(always)]
+pub(super) fn highs_drops() -> bool {
     #[cfg(test)]
     if HIGHS_DROPS.with(|c| c.get()) {
         return true;
@@ -391,8 +413,8 @@ pub struct TransformedRow {
     pub upper: Vec<f64>,
     /// LP value of each shifted/complemented variable.
     pub solval: Vec<f64>,
-    /// Right-hand side.
-    pub rhs: f64,
+    /// Right-hand side, with the part an `f64` cannot hold where that matters.
+    pub rhs: CDouble,
     /// Every integral column ended with a positive coefficient.
     pub integers_positive: bool,
 }
@@ -554,6 +576,21 @@ impl TransformedLp {
         )
     }
 
+    /// The largest finite bound of `col` in magnitude: how far a simple bound shifts it.
+    pub(super) fn reach(&self, ctx: &dyn TlContext, col: i32) -> f64 {
+        let so = ctx.num_cols() as i32;
+        let (lb, ub) = if col < so {
+            (ctx.col_lower(col), ctx.col_upper(col))
+        } else {
+            (ctx.slack_lower(col - so), ctx.slack_upper(col - so))
+        };
+        [lb, ub]
+            .into_iter()
+            .map(f64::abs)
+            .filter(|b| *b < 1e20)
+            .fold(0.0, f64::max)
+    }
+
     /// `HighsTransformedLp::transform`. `None` where HiGHS returns `false`.
     pub fn transform(
         &mut self,
@@ -622,7 +659,7 @@ impl TransformedLp {
                     }
                     ub
                 };
-                tmp_rhs -= bound * vals[i];
+                tmp_rhs -= CDouble::prod(bound, vals[i]);
                 remove(&mut inds, &mut vals, &mut num_nz, i);
                 continue;
             }
@@ -716,7 +753,7 @@ impl TransformedLp {
             match self.bound_types[c] {
                 BoundType::SimpleLb => {
                     if vals[i] > 0.0 {
-                        tmp_rhs -= lb * vals[i];
+                        tmp_rhs -= CDouble::prod(lb, vals[i]);
                         self.bound_types[c] = old_bound_type;
                         remove(&mut inds, &mut vals, &mut num_nz, i);
                         continue;
@@ -724,7 +761,7 @@ impl TransformedLp {
                 }
                 BoundType::SimpleUb => {
                     if vals[i] < 0.0 {
-                        tmp_rhs -= ub * vals[i];
+                        tmp_rhs -= CDouble::prod(ub, vals[i]);
                         self.bound_types[c] = old_bound_type;
                         remove(&mut inds, &mut vals, &mut num_nz, i);
                         continue;
@@ -732,8 +769,8 @@ impl TransformedLp {
                 }
                 BoundType::VariableLb => {
                     let (vc, vb) = self.best_vlb[c];
-                    tmp_rhs -= vb.constant * vals[i];
-                    self.vectorsum.add(vc, vals[i] * vb.coef);
+                    tmp_rhs -= CDouble::prod(vb.constant, vals[i]);
+                    self.vectorsum.add_prod(vc, vals[i], vb.coef);
                     if vals[i] > 0.0 {
                         self.bound_types[c] = old_bound_type;
                         remove(&mut inds, &mut vals, &mut num_nz, i);
@@ -742,8 +779,8 @@ impl TransformedLp {
                 }
                 BoundType::VariableUb => {
                     let (vc, vb) = self.best_vub[c];
-                    tmp_rhs -= vb.constant * vals[i];
-                    self.vectorsum.add(vc, vals[i] * vb.coef);
+                    tmp_rhs -= CDouble::prod(vb.constant, vals[i]);
+                    self.vectorsum.add_prod(vc, vals[i], vb.coef);
                     vals[i] = -vals[i];
                     if vals[i] > 0.0 {
                         self.bound_types[c] = old_bound_type;
@@ -767,11 +804,12 @@ impl TransformedLp {
             // variable-bound partner this pass gave no bound type, so it cannot simply
             // be kept.
             let mut undroppable = false;
-            self.vectorsum.cleanup(|col, v| {
+            self.vectorsum.cleanup_rest(|col, v, rest| {
                 if v.abs() > smv {
                     return false;
                 }
                 if drop_with_bound(ctx, col, v, &mut tmp_rhs) {
+                    relax_for_rest(ctx, col, rest, &mut tmp_rhs);
                     return true;
                 }
                 undroppable = true;
@@ -783,7 +821,13 @@ impl TransformedLp {
             }
             inds = self.vectorsum.nonzeros().to_vec();
             num_nz = inds.len();
-            vals = inds.iter().map(|&k| self.vectorsum.value(k)).collect();
+            vals = inds
+                .iter()
+                .map(|&k| {
+                    relax_for_rest(ctx, k, self.vectorsum.rest(k), &mut tmp_rhs);
+                    self.vectorsum.value(k)
+                })
+                .collect();
             self.vectorsum.clear();
         } else {
             vals.truncate(num_nz);
@@ -827,11 +871,11 @@ impl TransformedLp {
             upper[j] = ub - lb;
             match self.bound_types[c] {
                 BoundType::SimpleLb => {
-                    tmp_rhs -= lb * vals[j];
+                    tmp_rhs -= CDouble::prod(lb, vals[j]);
                     solval[j] = self.lb_dist[c];
                 }
                 BoundType::SimpleUb => {
-                    tmp_rhs -= ub * vals[j];
+                    tmp_rhs -= CDouble::prod(ub, vals[j]);
                     vals[j] = -vals[j];
                     solval[j] = self.ub_dist[c];
                 }
@@ -842,8 +886,8 @@ impl TransformedLp {
                 integers_positive = integers_positive && vals[j] > 0.0;
             }
         }
-        let rhs = tmp_rhs.to_f64();
-        if num_nz == 0 && rhs >= -feastol {
+        let rhs = tmp_rhs.handed_on();
+        if num_nz == 0 && rhs.to_f64() >= -feastol {
             return None;
         }
         Some(TransformedRow {
@@ -857,16 +901,23 @@ impl TransformedLp {
     }
 
     /// `HighsTransformedLp::untransform`. `None` where HiGHS returns `false`.
+    ///
+    /// `coef_err` bounds the relative error of `vals_in` (0 when they are exact). Shifting a
+    /// column back by `s` turns it into an error `coef_err |val s|` of the right-hand side,
+    /// which is relaxed by it where it can matter ([`ROUNDING_DROPPED`]; HiGHS leaves it).
     pub fn untransform(
         &mut self,
         ctx: &dyn TlContext,
         inds: &[i32],
         vals_in: &[f64],
-        rhs: f64,
+        rhs: CDouble,
         integral: bool,
-    ) -> Option<(Vec<i32>, Vec<f64>, f64)> {
+        coef_err: f64,
+    ) -> Option<(Vec<i32>, Vec<f64>, CDouble)> {
         ctx.begin_call();
-        let mut tmp_rhs = CDouble::new(rhs);
+        let mut tmp_rhs = rhs;
+        // Sum of |val| times how far its column was shifted.
+        let mut shifted = 0.0f64;
         let slack_offset = ctx.num_cols() as i32;
         let mut vals = vals_in.to_vec();
         for i in 0..inds.len() {
@@ -878,53 +929,68 @@ impl TransformedLp {
             match self.bound_types[c] {
                 BoundType::VariableLb => {
                     let (vc, vb) = self.best_vlb[c];
-                    tmp_rhs += vb.constant * vals[i];
-                    self.vectorsum.add(vc, -vals[i] * vb.coef);
+                    shifted += (vals[i] * vb.constant).abs();
+                    shifted += (vals[i] * vb.coef).abs() * self.reach(ctx, vc);
+                    tmp_rhs += CDouble::prod(vb.constant, vals[i]);
+                    self.vectorsum.add_prod(vc, -vals[i], vb.coef);
                     self.vectorsum.add(col, vals[i]);
                 }
                 BoundType::VariableUb => {
                     let (vc, vb) = self.best_vub[c];
-                    tmp_rhs -= vb.constant * vals[i];
-                    self.vectorsum.add(vc, vals[i] * vb.coef);
+                    shifted += (vals[i] * vb.constant).abs();
+                    shifted += (vals[i] * vb.coef).abs() * self.reach(ctx, vc);
+                    tmp_rhs -= CDouble::prod(vb.constant, vals[i]);
+                    self.vectorsum.add_prod(vc, vals[i], vb.coef);
                     self.vectorsum.add(col, -vals[i]);
                 }
                 BoundType::SimpleLb => {
                     if col < slack_offset {
-                        tmp_rhs += vals[i] * ctx.col_lower(col);
+                        let shift = CDouble::prod(vals[i], ctx.col_lower(col));
+                        shifted += shift.hi.abs();
+                        tmp_rhs += shift;
                         self.vectorsum.add(col, vals[i]);
                     } else {
                         let row = col - slack_offset;
-                        tmp_rhs += vals[i] * ctx.slack_lower(row);
+                        let shift = CDouble::prod(vals[i], ctx.slack_lower(row));
+                        shifted += shift.hi.abs();
+                        tmp_rhs += shift;
                         let (ri, rv) = ctx.row(row);
                         for j in 0..ri.len() {
-                            self.vectorsum.add(ri[j], vals[i] * rv[j]);
+                            self.vectorsum.add_prod(ri[j], vals[i], rv[j]);
                         }
                     }
                 }
                 BoundType::SimpleUb => {
                     if col < slack_offset {
-                        tmp_rhs -= vals[i] * ctx.col_upper(col);
+                        let shift = CDouble::prod(vals[i], ctx.col_upper(col));
+                        shifted += shift.hi.abs();
+                        tmp_rhs -= shift;
                         self.vectorsum.add(col, -vals[i]);
                     } else {
                         let row = col - slack_offset;
-                        tmp_rhs -= vals[i] * ctx.slack_upper(row);
+                        let shift = CDouble::prod(vals[i], ctx.slack_upper(row));
+                        shifted += shift.hi.abs();
+                        tmp_rhs -= shift;
                         vals[i] = -vals[i];
                         let (ri, rv) = ctx.row(row);
                         for j in 0..ri.len() {
-                            self.vectorsum.add(ri[j], vals[i] * rv[j]);
+                            self.vectorsum.add_prod(ri[j], vals[i], rv[j]);
                         }
                     }
                 }
             }
         }
-        let rhs_out = if integral {
+        if coef_err * shifted > ROUNDING_DROPPED && !highs_drops() {
+            tmp_rhs += coef_err * shifted;
+        }
+        if integral {
             self.vectorsum.cleanup(|_, v| v.abs() < 0.5);
-            tmp_rhs.to_f64().round()
+            tmp_rhs = CDouble::new(tmp_rhs.to_f64().round());
         } else {
             let smv = ctx.small_matrix_value();
             let feastol = ctx.feastol();
             let mut abort = false;
-            self.vectorsum.cleanup(|col, val| {
+            self.vectorsum.cleanup_rest(|col, val, rest| {
                 let absval = val.abs();
                 if absval <= smv {
                     // HiGHS drops these with no change to the right-hand side, which is
@@ -933,22 +999,27 @@ impl TransformedLp {
                     // bound) carried 0.02 of activity and the cut cut off a verified
                     // feasible point. Relax by the bound like the band below, and keep
                     // the term when that bound is infinite.
-                    return drop_with_bound(ctx, col, val, &mut tmp_rhs);
+                    if !drop_with_bound(ctx, col, val, &mut tmp_rhs) {
+                        return false;
+                    }
+                    relax_for_rest(ctx, col, rest, &mut tmp_rhs);
+                    return true;
                 }
                 if absval <= feastol {
+                    relax_for_rest(ctx, col, rest, &mut tmp_rhs);
                     if val > 0.0 {
                         let l = ctx.col_lower(col);
                         if l == -INF {
                             abort = true;
                         } else {
-                            tmp_rhs -= val * l;
+                            tmp_rhs -= CDouble::prod(val, l);
                         }
                     } else {
                         let u = ctx.col_upper(col);
                         if u == INF {
                             abort = true;
                         } else {
-                            tmp_rhs -= val * u;
+                            tmp_rhs -= CDouble::prod(val, u);
                         }
                     }
                     return true;
@@ -959,8 +1030,7 @@ impl TransformedLp {
                 self.vectorsum.clear();
                 return None;
             }
-            tmp_rhs.to_f64()
-        };
+        }
         let out_inds = self.vectorsum.nonzeros().to_vec();
         let out_vals: Vec<f64> = if integral {
             out_inds
@@ -968,10 +1038,16 @@ impl TransformedLp {
                 .map(|&k| self.vectorsum.value(k).round())
                 .collect()
         } else {
-            out_inds.iter().map(|&k| self.vectorsum.value(k)).collect()
+            out_inds
+                .iter()
+                .map(|&k| {
+                    relax_for_rest(ctx, k, self.vectorsum.rest(k), &mut tmp_rhs);
+                    self.vectorsum.value(k)
+                })
+                .collect()
         };
         self.vectorsum.clear();
-        Some((out_inds, out_vals, rhs_out))
+        Some((out_inds, out_vals, tmp_rhs.handed_on()))
     }
 }
 
@@ -1114,9 +1190,9 @@ mod drop_soundness {
             .transform(&m, 1e-9, vec![0, 1], vec![TINY, -1.0], -0.01, false, false)
             .expect("the row transforms");
         let (inds, vals, rhs) = tl
-            .untransform(&m, &row.inds, &row.vals, row.rhs, false)
+            .untransform(&m, &row.inds, &row.vals, row.rhs, false, 0.0)
             .expect("the row untransforms");
-        (activity(&m, &inds, &vals), rhs)
+        (activity(&m, &inds, &vals), rhs.to_f64())
     }
 
     #[test]
@@ -1207,7 +1283,7 @@ mod narrow_column_soundness {
             .transform(&m, 1e-9, vec![0, 1], vec![coef, Y_COEF], rhs, false, false)
             .expect("the row transforms");
         let (inds, vals, rhs) = tl
-            .untransform(&m, &row.inds, &row.vals, row.rhs, false)
+            .untransform(&m, &row.inds, &row.vals, row.rhs, false, 0.0)
             .expect("the row untransforms");
         HIGHS_DROPS.with(|c| c.set(false));
         assert!(!inds.contains(&0), "the narrow column is substituted out");
@@ -1216,7 +1292,7 @@ mod narrow_column_soundness {
             .zip(&vals)
             .map(|(&j, &v)| v * POINT[j as usize])
             .sum();
-        rhs - act
+        rhs.to_f64() - act
     }
 
     #[test]

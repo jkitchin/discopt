@@ -7505,9 +7505,13 @@ impl Work {
     /// replaces the original only when it implies it, checked with those same ranges.
     /// The new rows are added and the originals removed.
     fn int_rows(&mut self) -> bool {
+        use crate::lp::highs_cutgen::cdouble::CDouble;
         use crate::lp::highs_cutgen::integers::integral_scale;
         const SMALL: f64 = 1e-9;
         let ft = self.mip_feastol;
+        // A side is taken as exact to `SMALL` (a restart's cuts are rows here, and those are
+        // computed): multiplied by `s`, that is what a rounding must leave it.
+        let margin = |s: f64| ft.max(SMALL * s);
         let mut changed = false;
         let nrows = self.rows.len();
         for r in 0..nrows {
@@ -7641,12 +7645,12 @@ impl Work {
                 }
                 // Valid: lo s + dlo <= sum ic x <= up s + dhi, rounded inward.
                 let rup = if up < INF {
-                    (up * s + dhi + ft).floor()
+                    (up * s + dhi + margin(s)).floor()
                 } else {
                     INF
                 };
                 let rlo = if lo > -INF {
-                    (lo * s + dlo - ft).ceil()
+                    (lo * s + dlo - margin(s)).ceil()
                 } else {
                     -INF
                 };
@@ -7687,8 +7691,10 @@ impl Work {
             }
             // Chvatal-Gomory: as `dir * row >= rhs`, columns shifted / complemented so
             // that `y_j >= 0`, coefficients `|a_j|`.
+            // The shifts are summed exactly: a bound of `1e9` rounds an `f64` side by more
+            // than the margin below once the scalar has multiplied it.
             let dir = if up < INF { -1.0 } else { 1.0 };
-            let mut rhs = if dir < 0.0 { -up } else { lo };
+            let mut shifted = CDouble::new(if dir < 0.0 { -up } else { lo });
             let (mut mn, mut mx) = (INF, 0.0f64);
             let mut ok = true;
             let mut ymax = Vec::with_capacity(len);
@@ -7698,9 +7704,9 @@ impl Work {
                 mx = mx.max(v.abs());
                 let (l, u) = (self.l[j], self.u[j]);
                 if v < 0.0 && u.is_finite() {
-                    rhs -= v * u;
+                    shifted -= CDouble::new(v) * u;
                 } else if v > 0.0 && l.is_finite() {
-                    rhs -= v * l;
+                    shifted -= CDouble::new(v) * l;
                 } else {
                     ok = false;
                     break;
@@ -7710,6 +7716,7 @@ impl Work {
             if !ok {
                 continue;
             }
+            let rhs = shifted.to_f64();
             let mut scalars = vec![1.0f64];
             if mx / mn <= 1e5 {
                 for t in 1..=5 {
@@ -7721,7 +7728,7 @@ impl Work {
             scalars.dedup();
             let mut found: Option<(Vec<f64>, f64)> = None;
             for &sc in &scalars {
-                let rr = (rhs * sc - ft).ceil();
+                let rr = (shifted * sc - margin(sc)).to_f64().ceil();
                 if rr <= ft {
                     continue;
                 }
@@ -7730,12 +7737,13 @@ impl Work {
                 let mut deficit = 0.0f64;
                 let mut cs = Vec::with_capacity(len);
                 for (p, &a) in rv.iter().enumerate() {
-                    let v = a.abs() * sc;
-                    let c = (v - 1e-14).ceil();
-                    if c < v {
+                    let v = CDouble::new(a.abs()) * sc;
+                    let c = (v - 1e-14).to_f64().ceil();
+                    let short = (v - c).to_f64();
+                    if short > 0.0 {
                         // A coefficient rounded down by noise: its shortfall over y's
                         // range must stay negligible (HiGHS's kHighsTiny).
-                        deficit += (v - c) * ymax[p];
+                        deficit += short * ymax[p];
                     }
                     let th = c * ratio;
                     if a.abs() < th - SMALL {
@@ -7757,6 +7765,7 @@ impl Work {
             // Undo: complemented y = u - x has coefficient -c on x and moves c u off the
             // side, shifted y = x - l moves c l onto it; then back to the row's sense.
             let mut side = rr;
+            let mut exact = rr.abs();
             let mut nrv = Vec::with_capacity(len);
             for (p, (&j, &a)) in ri.iter().zip(&rv).enumerate() {
                 let v = dir * a;
@@ -7768,6 +7777,10 @@ impl Work {
                     side += c * self.l[j];
                 }
                 nrv.push(dir * c);
+                exact = exact.max(side.abs());
+            }
+            if exact >= (1u64 << 53) as f64 {
+                continue; // the integers above no longer add exactly
             }
             let side = dir * side;
             self.row_alive[r] = false;
@@ -12369,6 +12382,82 @@ mod tests {
         );
         assert!(probed > 200 && scaled > 500 && cg > 200, "fired too little");
         assert!(points > 100_000 && checked > 2500, "too few checks");
+    }
+
+    /// The rounding rules of [`Work::int_rows`] on rows that are (nearly) tight at a small
+    /// integer point while some columns have bounds up to `1e10`. The Chvatal-Gomory rule shifts
+    /// every column by its bound first; summed in `f64` that shift alone moved the side by
+    /// more than the rounding's margin, and the rounded row cut the point off.
+    #[test]
+    fn int_rows_with_large_bounds_keep_a_tight_point() {
+        use crate::lp::highs_cutgen::cdouble::CDouble;
+        let mut r = Lcg(77);
+        let (mut cg, mut scaled) = (0usize, 0usize);
+        for k in 0..40_000 {
+            let n = r.int(2, 5) as usize;
+            let unit = if r.int(0, 1) == 0 {
+                1.0 / r.int(2, 9) as f64
+            } else {
+                r.int(1_000, 20_000_000) as f64 / 9_999_991.0
+            };
+            let noise = [0.0, 1e-13, 1e-10, 1e-7][r.int(0, 3) as usize];
+            let rv: Vec<f64> = (0..n)
+                .map(|_| {
+                    let c = r.int(1, 30) * if r.int(0, 1) == 0 { 1 } else { -1 };
+                    c as f64 * unit * (1.0 + noise * r.int(-99, 99) as f64 / 99.0)
+                })
+                .collect();
+            let p: Vec<f64> = (0..n).map(|_| r.int(0, 9) as f64).collect();
+            let mut bound = |q: f64, sign: f64| {
+                q + sign
+                    * if r.int(0, 1) == 0 {
+                        r.int(0, 3) as f64
+                    } else {
+                        r.int(100, 10_000_000_000) as f64
+                    }
+            };
+            let l: Vec<f64> = p.iter().map(|&q| bound(q, -1.0)).collect();
+            let u: Vec<f64> = p.iter().map(|&q| bound(q, 1.0)).collect();
+            // How far the point is above `side`, exactly.
+            let above = |row: &(Vec<usize>, Vec<f64>), side: f64| {
+                let mut s = CDouble::new(-side);
+                for (&j, &a) in row.0.iter().zip(&row.1) {
+                    s += CDouble::new(a) * p[j];
+                }
+                s.to_f64()
+            };
+            let row = ((0..n).collect::<Vec<_>>(), rv);
+            // Tight, or short of it by a part of a unit (which the scaling rule needs).
+            let gap = unit * [0, 0, r.int(1, 9)][r.int(0, 2) as usize] as f64 / 10.0;
+            let side = (above(&row, 0.0) - gap).next_down();
+            let f = RowForm {
+                n,
+                rows: vec![row],
+                lo: vec![side],
+                up: vec![INF],
+                c: vec![1.0; n],
+                l,
+                u,
+                is_int: vec![true; n],
+            };
+            let mut w = Work::new(&f, 1e-9);
+            w.int_rows();
+            assert!(!w.infeasible, "model {k}");
+            cg += w.stats.cg_rows;
+            scaled += w.stats.int_scaled_rows;
+            for q in (0..w.rows.len()).filter(|&q| w.row_alive[q]) {
+                let e = above(&w.rows[q], w.lo[q]);
+                assert!(
+                    e >= -1e-6,
+                    "model {k}: {p:?} is cut off by {e}: {:?} >= {} from {:?} >= {side}",
+                    w.rows[q],
+                    w.lo[q],
+                    f.rows[0]
+                );
+            }
+        }
+        eprintln!("rounded: {cg} Chvatal-Gomory, {scaled} scaled");
+        assert!(cg > 300 && scaled > 300, "{cg} {scaled}");
     }
 
     /// `DISCOPT_MILP_PRESOLVE_EQ_GCD` ([`Work::eq_gcd`]). On models with planted

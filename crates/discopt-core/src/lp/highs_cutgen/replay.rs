@@ -140,7 +140,7 @@ fn parse(text: &str) -> Vec<Record> {
         r.row = Some(BaseRow {
             inds: il(lines[i + 1], "inds"),
             vals: fl(lines[i + 2], "vals"),
-            rhs: parse_hex_f64(kv(&t, "rhs")),
+            rhs: CDouble::new(parse_hex_f64(kv(&t, "rhs"))),
             upper: fl(lines[i + 3], "upper"),
             solval: fl(lines[i + 4], "solval"),
             col_integral: bl(lines[i + 5], "isint"),

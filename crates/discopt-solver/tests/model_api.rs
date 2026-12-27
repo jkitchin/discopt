@@ -1264,3 +1264,45 @@ fn the_time_limit_holds_for_a_whole_pool() {
     // The limit is the caller's again, and no constraint is left behind.
     assert_eq!(m.solve().unwrap().objective, Some(0.0));
 }
+
+/// A cut is derived on columns shifted by their bounds. Two of these are 1e9 and one is
+/// infinite: the shifts' rounding stayed in the cut, a restart rounded it to integers, and
+/// the solve proved 452.
+#[test]
+fn large_bounds_keep_the_optimum() {
+    let mut m = Model::new();
+    let boxes = [
+        (0.0, INF),
+        (-INF, 1e6),
+        (0.0, INF),
+        (1.0, 1e9),
+        (1.0, 50.0),
+        (0.0, 1e9),
+        (1.0, 1000.0),
+    ];
+    let x: Vec<Var> = boxes
+        .iter()
+        .map(|&(l, u)| m.add_var(Integer, l, u).unwrap())
+        .collect();
+    let row = |c: [f64; 7]| x.iter().zip(c).map(|(&x, c)| c * x).sum::<Expr>();
+    m.add_constraint(
+        -273.0,
+        row([-5.0, 11.0, 13.0, 0.0, 0.0, 101.0, -5.0]),
+        -273.0,
+    )
+    .unwrap();
+    m.add_constraint(
+        -264.0,
+        row([10.0, 0.0, 17.0, -9.0, 13.0, 0.0, 13.0]),
+        -262.0,
+    )
+    .unwrap();
+    m.add_constraint(-191.5, 1.0 * x[5], 24.5).unwrap();
+    m.set_objective(Minimize, row([3.0, -8.0, -1.0, 6.0, 6.0, 9.0, 7.0]))
+        .unwrap();
+    let s = optimal(&m, 430.0);
+    for (&x, v) in x.iter().zip([1.0, -23.0, 0.0, 36.0, 1.0, 0.0, 3.0]) {
+        near(&s, x, v);
+    }
+}
+
