@@ -138,6 +138,16 @@ def _label(by: dict[str, dict[str, dict]], names: list[str], arm: str) -> str:
     return f"{base} {vs.pop()}" if len(vs) == 1 else base
 
 
+def _footnote(fig, text: str) -> None:
+    """Lay the figure out, leaving room under it for ``text`` (the solver versions)."""
+    if not text:
+        fig.tight_layout()
+        return
+    lines = text.count("\n") + 1
+    fig.tight_layout(rect=(0, 0.025 + 0.03 * lines, 1, 1))
+    fig.text(0.01, 0.01, text, fontsize=7, color="#5c5c5c", ha="left", va="bottom")
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -158,6 +168,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--metric", choices=("solve", "wall"), default="solve")
     ap.add_argument("--figdir", default=str(DEFAULT_FIGDIR))
     ap.add_argument("--formats", default="png", help="comma-separated, e.g. png,pdf")
+    ap.add_argument(
+        "--versions",
+        default="",
+        help="footnote naming the solver versions and machine, printed under each figure",
+    )
     a = ap.parse_args(argv)
 
     ref = panel.load_reference(Path(a.solu))
@@ -213,7 +228,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     ax.grid(True, which="both", ls=":", alpha=0.4)
     ax.legend(loc="lower right")
-    fig.tight_layout()
+    _footnote(fig, a.versions)
     for ext in a.formats.split(","):
         p = figdir / f"minlplib_performance_profile_{a.metric}.{ext}"
         fig.savefig(p, dpi=150)
@@ -242,7 +257,7 @@ def main(argv: list[str] | None = None) -> int:
     ax.set_title(f"Data profile: MINLPLib, all {len(names)} instances{limit}", fontsize=10)
     ax.grid(True, which="both", ls=":", alpha=0.4)
     ax.legend(loc="upper left")
-    fig.tight_layout()
+    _footnote(fig, a.versions)
     for ext in a.formats.split(","):
         p = figdir / f"minlplib_data_profile_{a.metric}.{ext}"
         fig.savefig(p, dpi=150)
