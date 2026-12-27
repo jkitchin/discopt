@@ -464,7 +464,9 @@ impl UniTerm {
 
     /// The base form's interval over the box (outward rounded), less what lies outside the
     /// domain of the atom ([`mc::Univariate::domain`]). All of it where nothing is left: that such a
-    /// box is empty is for the domain's own rows to say.
+    /// box is empty is for the domain's own rows to say. Of a box that only touches the edge the
+    /// edge is left, `[0, 0]` for `log` over `[-1, 0]`, where the atom may have no value: the
+    /// callers leave out a bound or a row that is not finite.
     ///
     /// The box of `x0` and `x1` cannot follow the line `x0 + x1 + 4 = 0`, so boxes on it reach
     /// past the edge of `log(x0 + x1 + 4)` however small they are. The atom said nothing
