@@ -40,6 +40,8 @@ use crate::text::{univariate, Text};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+mod level;
+
 /// Cut coefficients this much smaller than the largest are folded into the constant.
 const TINY_COEFF: f64 = 1e-9;
 /// And what such a one may cost the cut (relative) for being small on its own. The MILP
@@ -1363,8 +1365,15 @@ impl ConvexModel {
     /// The tangent of atom `k` at `x`, valid on the whole box. `None` where the
     /// function has no finite slope or the cut could not be proven valid.
     pub(super) fn tangent(&self, k: usize, x: &[f64], w: &mut Scratch) -> Option<Tangent> {
-        let atom = &self.atoms[k];
         let x = &*self.point(k, x, w)?;
+        let (value, slopes) = self.gradient(k, x, w)?;
+        self.rounded(value, slopes, |j| x[j])
+    }
+
+    /// The value of atom `k` at `x`, less what its tangent may exceed it by, and its slopes.
+    /// `None` where it has none that are finite.
+    fn gradient(&self, k: usize, x: &[f64], w: &mut Scratch) -> Option<(Iv, Vec<(usize, Iv)>)> {
+        let atom = &self.atoms[k];
         let value = iv_add(self.forward(k, x, w)?, (-atom.slack, 0.0));
         for &id in &atom.order {
             w.adj[id] = (0.0, 0.0);
@@ -1397,7 +1406,28 @@ impl ConvexModel {
                 Node::Call(f, b) => pass(*b, call_slope(*f, val[*b], val[id])?),
             }
         }
-        self.rounded(value, slopes, |j| x[j])
+        Some((value, slopes))
+    }
+
+    /// The atoms, each after every one that reads its column.
+    fn readers_first(&self) -> Vec<usize> {
+        let mut readers = vec![0usize; self.atoms.len()];
+        self.atoms
+            .iter()
+            .flat_map(|a| &a.parts)
+            .for_each(|&k| readers[k] += 1);
+        let mut ready: Vec<usize> = (0..self.atoms.len()).filter(|&k| readers[k] == 0).collect();
+        let mut order = Vec::with_capacity(self.atoms.len());
+        while let Some(k) = ready.pop() {
+            order.push(k);
+            for &p in &self.atoms[k].parts {
+                readers[p] -= 1;
+                if readers[p] == 0 {
+                    ready.push(p);
+                }
+            }
+        }
+        order
     }
 
     /// A lower bound on the minimised objective from `weight` on each constraint of the model,
@@ -1435,14 +1465,7 @@ impl ConvexModel {
                     .for_each(|&(j, a)| add(&mut on[j], (k, k), a));
             }
         }
-        // An atom goes when every one that reads it has.
-        let mut readers = vec![0usize; self.atoms.len()];
-        self.atoms
-            .iter()
-            .flat_map(|a| &a.parts)
-            .for_each(|&k| readers[k] += 1);
-        let mut ready: Vec<usize> = (0..self.atoms.len()).filter(|&k| readers[k] == 0).collect();
-        while let Some(k) = ready.pop() {
+        for k in self.readers_first() {
             let c = on[self.n_vars + k];
             if c.0 >= 0.0 && c.1 > 0.0 {
                 // Without a slope, as a norm at its tip, it stays: a column with bounds.
@@ -1450,12 +1473,6 @@ impl ConvexModel {
                     on[self.n_vars + k] = (0.0, 0.0);
                     add(&mut sum, c, cut.constant);
                     cut.slopes.iter().for_each(|&(j, v)| add(&mut on[j], c, v));
-                }
-            }
-            for &p in &self.atoms[k].parts {
-                readers[p] -= 1;
-                if readers[p] == 0 {
-                    ready.push(p);
                 }
             }
         }
@@ -2324,6 +2341,89 @@ mod tests {
 
     fn call(f: MathFunc, x: F) -> F {
         F::Call(f, Box::new(x))
+    }
+
+    /// `min z, z >= g(x)` over variables without bounds, `g` a sum of squares and exponentials:
+    /// [`ConvexModel::level_box`] holds every point as good as the known one, which need not be
+    /// the best, for any multipliers. The points tried are the last ones that are, in all
+    /// directions from it.
+    #[test]
+    fn a_level_box_holds_every_point_as_good() {
+        let mut rng = Sampler(11);
+        let mut draw = |l: f64, u: f64| rng.point(&[l], &[u])[0];
+        let (mut boxes, mut points, mut none) = (0, 0, 0);
+        for case in 0..600 {
+            // `(a, b, c, exp)` for `(a x + b y - c)^2` or `exp(a x + b y - c)`.
+            let parts: Vec<([f64; 3], bool)> = (0..2 + case % 3)
+                .map(|k| {
+                    let whole = [draw(-2.4, 2.4), draw(-2.4, 2.4), draw(-3.4, 3.4)].map(f64::round);
+                    (whole, k == 0 && case % 4 == 0)
+                })
+                .collect();
+            let tilt = [draw(-1.0, 1.0), draw(-1.0, 1.0)];
+            let mut body = C(tilt[0]) * X(0) + C(tilt[1]) * X(1) - X(2);
+            for &([a, b, c], exp) in &parts {
+                let line = C(a) * X(0) + C(b) * X(1) - C(c);
+                let part = if exp {
+                    call(MathFunc::Exp, line)
+                } else {
+                    line.pow(2.0)
+                };
+                body = body + part;
+            }
+            let g = |x: f64, y: f64| {
+                let part = |&([a, b, c], exp): &([f64; 3], bool)| {
+                    let line = a * x + b * y - c;
+                    if exp {
+                        line.exp()
+                    } else {
+                        line * line
+                    }
+                };
+                parts.iter().map(part).sum::<f64>() + tilt[0] * x + tilt[1] * y
+            };
+            let mut model = body.model(ConstraintSense::Le);
+            for v in &mut model.variables {
+                (v.lb, v.ub) = (vec![f64::NEG_INFINITY], vec![f64::INFINITY]);
+            }
+            let (lo, hi) = ([f64::NEG_INFINITY; 3], [f64::INFINITY; 3]);
+            let how = Proof::default();
+            let Some(m) = ConvexModel::prove(&model, &lo, &hi, how, None).unwrap() else {
+                continue;
+            };
+            assert!(m.reads_open());
+            let (x, y) = (draw(-2.0, 2.0), draw(-2.0, 2.0));
+            let best = [x, y, g(x, y)];
+            let weight = [[1.0], [draw(0.0, 3.0)]][case % 2];
+            let mut w = Scratch::default();
+            let Some((l, h)) = m.level_box(&best, best[2], &weight, None, &mut w) else {
+                none += 1;
+                continue;
+            };
+            assert!(l.iter().chain(&h).all(|v| v.abs() < INF), "{l:?} {h:?}");
+            boxes += 1;
+            for i in 0..64 {
+                let (s, c) = (std::f64::consts::TAU * i as f64 / 64.0).sin_cos();
+                // The set is convex: a step is in it up to one length.
+                let (mut near, mut far) = (0.0, 1e6);
+                for _ in 0..80 {
+                    let mid = 0.5 * (near + far);
+                    if g(x + mid * c, y + mid * s) <= best[2] {
+                        near = mid;
+                    } else {
+                        far = mid;
+                    }
+                }
+                let at = [x + near * c, y + near * s];
+                for p in [[at[0], at[1], g(at[0], at[1])], [at[0], at[1], best[2]]] {
+                    let inside = (0..3).all(|j| l[j] <= p[j] && p[j] <= h[j]);
+                    assert!(inside, "case {case}: {p:?} not in {l:?} to {h:?}");
+                    points += 1;
+                }
+            }
+        }
+        eprintln!("{boxes} boxes, {points} points in them, {none} without");
+        assert!(boxes > 300 && points > 30_000, "{boxes} {points}");
     }
 
     /// Uniform points of a box; an open side counts as 100 wide.

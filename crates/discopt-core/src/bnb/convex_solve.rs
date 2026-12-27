@@ -157,6 +157,7 @@ pub struct ProvenConvex<'a> {
     model: &'a ModelRepr,
     lo: Vec<f64>,
     hi: Vec<f64>,
+    how: Proof,
     convex: ConvexModel,
 }
 
@@ -189,9 +190,13 @@ pub fn prove_convex_with(
         model,
         lo,
         hi,
+        how,
         convex,
     }))
 }
+
+/// Share of the time for the box of [`ConvexModel::level_box`].
+const LEVEL_SHARE: f64 = 0.1;
 
 /// `sum coefficient * variable <= rhs`
 pub type TangentRow = (Vec<(usize, f64)>, f64);
@@ -200,6 +205,31 @@ impl<'a> ProvenConvex<'a> {
     /// The model as linear rows and convex terms.
     pub(super) fn parts(&self) -> &ConvexModel {
         &self.convex
+    }
+
+    /// The model over a box of the points as good as the feasible point `x` with the given
+    /// `value`, as it is minimised, inside `within`. `None` where it needs none, because no
+    /// term reads a variable without a bound, or where none is found.
+    fn near_enough(
+        &self,
+        x: &[f64],
+        value: f64,
+        weight: &[f64],
+        within: (&[f64], &[f64]),
+        deadline: Option<Instant>,
+    ) -> Option<ConvexModel> {
+        if !self.convex.reads_open() {
+            return None;
+        }
+        let left = |d: Instant| d.saturating_duration_since(Instant::now());
+        let until = deadline.map(|d| Instant::now() + left(d).mul_f64(LEVEL_SHARE));
+        let mut w = Scratch::default();
+        let (mut lo, mut hi) = self.convex.level_box(x, value, weight, until, &mut w)?;
+        for j in 0..lo.len() {
+            (lo[j], hi[j]) = (lo[j].max(within.0[j]), hi[j].min(within.1[j]));
+        }
+        // Convex on the larger box, it is on this one; and its terms have more tangents here.
+        ConvexModel::prove(self.model, &lo, &hi, self.how, deadline).ok()?
     }
 
     /// The box of the proof.
@@ -266,6 +296,10 @@ impl<'a> ProvenConvex<'a> {
             let clean = |&v: &f64| if v.abs() > least { v } else { 0.0 };
             let weight: Vec<f64> = weight.iter().map(clean).collect();
             bound = self.convex.dual_bound(&weight, x, within, &mut w);
+            if !bound.is_finite() {
+                let near = self.near_enough(x, sign * value, &weight, (&lo, &hi), deadline)?;
+                bound = near.dual_bound(&weight, x, None, &mut w);
+            }
         }
         // No other point is better than `value`.
         (bound.is_finite()).then(|| sign * bound.min(sign * value))
@@ -294,12 +328,7 @@ impl<'a> ProvenConvex<'a> {
         deadline: Option<Instant>,
         run: impl FnOnce(&Master<'_, 'a>) -> Solution,
     ) -> Result<Solution, BuildRefusal> {
-        let ProvenConvex {
-            model,
-            lo,
-            hi,
-            convex,
-        } = self;
+        let model = self.model;
         let refusal = |kind, detail| BuildRefusal { kind, detail };
         let check =
             PointCheck::new(model).map_err(|detail| refusal(RefusalKind::Function, detail))?;
@@ -318,7 +347,7 @@ impl<'a> ProvenConvex<'a> {
             count: usize::from(given.is_some()),
             best: given,
             tidy: None,
-            sign: convex.sign,
+            sign: self.convex.sign,
             offset: 0.0,
             first: opts.first_point.clone(),
             gap: (opts.rel_gap, opts.abs_gap),
@@ -326,16 +355,39 @@ impl<'a> ProvenConvex<'a> {
         points.note();
         let mut centre = None;
         let part = within("first points");
-        let search = local.map(|solver| {
-            let mut search = LocalSearch::new(model, solver, (lo.clone(), hi.clone()), deadline);
+        let mut search = local.map(|solver| {
+            let ends = (self.lo.clone(), self.hi.clone());
+            let mut search = LocalSearch::new(model, solver, ends, deadline);
             search.open(start, &mut points);
             centre = search.relaxed.clone();
             search
         });
         drop(part);
         let centre = centre.or_else(|| points.best.as_ref().map(|b| b.x.clone()));
+        let near = points.best.as_ref().and_then(|best| {
+            if !self.convex.reads_open() {
+                return None;
+            }
+            let weight = search.as_mut().and_then(|s| s.solver.multipliers());
+            let weight = weight.unwrap_or_default();
+            let value = self.convex.sign * best.objective;
+            if self.convex.integer.is_empty() {
+                // The bound that ends most models may be there without a box.
+                let w = &mut Scratch::default();
+                let bound = self.convex.dual_bound(&weight, &best.x, None, w);
+                if value - bound <= opts.abs_gap.max(opts.rel_gap * value.abs()) {
+                    return None;
+                }
+            }
+            let within = (&self.lo[..], &self.hi[..]);
+            self.near_enough(&best.x, value, &weight, within, deadline)
+        });
+        // No point outside of it is better than the best one, which every bound is held to.
+        let convex = near.as_ref().unwrap_or(&self.convex);
+        let n = convex.n_vars;
+        let ends = (&convex.lo[..n], &convex.hi[..n]);
         let master = Master {
-            convex: &convex,
+            convex,
             opts: opts.clone(),
             close: (opts.abs_gap, opts.rel_gap),
             deadline,
@@ -346,7 +398,7 @@ impl<'a> ProvenConvex<'a> {
             started: Instant::now(),
             root_rounds: AtomicUsize::new(0),
             hulls: Hulls::find(&convex.rows, &convex.lo, &convex.hi, &convex.integer),
-            modes: Modes::find(&convex),
+            modes: Modes::find(convex),
             state: Mutex::new(State {
                 points,
                 search,
@@ -354,7 +406,7 @@ impl<'a> ProvenConvex<'a> {
                 offer: None,
                 solved: HashSet::new(),
                 hunt_at: None,
-                interior: centre.unwrap_or_else(|| box_centre(&lo, &hi)),
+                interior: centre.unwrap_or_else(|| box_centre(ends.0, ends.1)),
                 cuts: Vec::new(),
                 hull_rows: Vec::new(),
                 mode_rows: Vec::new(),

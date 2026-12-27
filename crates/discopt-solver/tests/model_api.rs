@@ -1306,6 +1306,52 @@ fn large_bounds_keep_the_optimum() {
     }
 }
 
+/// Convex models over variables without bounds had their optimum at once and no bound of it,
+/// however long they ran: a slope with a rounding error is no tangent on such a variable.
+#[test]
+fn convex_models_without_bounds_are_certified() {
+    let free = |m: &mut Model| m.add_var(Continuous, -INF, INF).unwrap();
+    let solved = |mut m: Model, objective: Expr, want: f64| {
+        m.set_objective(Minimize, objective).unwrap();
+        m.set_option("max_nodes", 2000).unwrap();
+        let s = optimal(&m, want);
+        let bound = s.bound.expect("a bound");
+        assert!((bound - want).abs() < 1e-3, "{bound} for {want}");
+    };
+
+    let mut m = Model::new();
+    let (x, y) = (free(&mut m), free(&mut m));
+    solved(m, (x + y).pow(2.0) + y.pow(2.0) - x - y, -0.25);
+
+    let mut m = Model::new();
+    let (x, y) = (free(&mut m), free(&mut m));
+    let bent = (x + y).exp() + (x - y).pow(2.0) - x;
+    // `u = x + y`, `v = x - y`: `exp(u) - u / 2` and `v^2 - v / 2`.
+    let want = 0.5 - 0.5 * 0.5f64.ln() - 1.0 / 16.0;
+    solved(m, bent, want);
+
+    // Every `x = 3 y + 4` is optimal: no box holds those.
+    let mut m = Model::new();
+    let (x, y) = (free(&mut m), free(&mut m));
+    solved(m, (x - 3.0 * y - 4.0).pow(4.0), 0.0);
+
+    // With a row that holds, and a variable that only the row bounds.
+    let mut m = Model::new();
+    let (x, y, t) = (free(&mut m), free(&mut m), free(&mut m));
+    let square = (x - 2.0 * y).pow(2.0) + (x + y - 3.0).pow(2.0);
+    m.add_constraint(-INF, square - t, 0.0).unwrap();
+    m.add_constraint(-INF, x + y, 1.0).unwrap();
+    solved(m, 1.0 * t, 4.0);
+
+    // With an integer.
+    let mut m = Model::new();
+    let (x, y) = (free(&mut m), free(&mut m));
+    let k = m.add_var(Integer, -3.0, 3.0).unwrap();
+    let square = (x + y - k).pow(2.0) + (x - y).pow(2.0) + (2.0 * k - 2.6).pow(2.0) + x;
+    // `x + y = k - 1/4` and `x - y = -1/4` leave `k / 2 - 1/8`, and `k` is 1.
+    solved(m, square, 0.735);
+}
+
 /// `x` falls without end. A row with a coefficient below 1 on it gave the relaxation a bound
 /// near -1e20, and the models were "optimal" there.
 #[test]
