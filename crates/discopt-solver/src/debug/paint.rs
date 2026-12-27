@@ -61,7 +61,16 @@ pub enum Choice {
 impl Depth {
     /// For output that goes to a terminal or not.
     pub fn of(choice: Choice, terminal: bool) -> Depth {
-        Depth::by(choice, terminal, |name| std::env::var(name).ok())
+        // Read by name, so that the audit of the environment variables finds them.
+        let vars = [
+            ("NO_COLOR", std::env::var("NO_COLOR").ok()),
+            ("CLICOLOR_FORCE", std::env::var("CLICOLOR_FORCE").ok()),
+            ("TERM", std::env::var("TERM").ok()),
+            ("COLORTERM", std::env::var("COLORTERM").ok()),
+        ];
+        Depth::by(choice, terminal, |name| {
+            vars.iter().find(|v| v.0 == name).and_then(|v| v.1.clone())
+        })
     }
 
     fn by(choice: Choice, terminal: bool, env: impl Fn(&str) -> Option<String>) -> Depth {

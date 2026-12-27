@@ -293,10 +293,11 @@ impl Session {
                 match args {
                     [] => {}
                     ["inline"] => self.manner.inline = true,
-                    ["file"] => self.manner.inline = false,
+                    ["file"] if super::viz::FILES => self.manner.inline = false,
+                    ["file"] => return Err("there is no folder for files here".into()),
                     _ => return Err("usage: artifacts inline | file".into()),
                 }
-                let now = if self.manner.inline { "inline" } else { "file" };
+                let now = if self.inline() { "inline" } else { "file" };
                 Reply::say([format!("artifacts: {now}")]).with(json!({"artifacts": now}))
             }
             "progress" => {

@@ -153,7 +153,6 @@ _DECLINED = {
     "cut_callback": lambda ctx, model: [],
     "gauss_newton": True,
     "tuning": SolverTuning(),
-    "debug": object(),
     "solver": "mip-nlp",
 }
 
@@ -179,6 +178,8 @@ def test_every_option_of_model_solve_is_honoured_or_declined():
         # ``heuristics`` arrives as a tuning.
         "stream",
         "heuristics",
+        # The debugger listens to the crate's search (#2933).
+        "debug",
         "self",
         "kwargs",
     }

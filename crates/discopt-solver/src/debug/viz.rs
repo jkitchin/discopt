@@ -126,9 +126,9 @@ impl Session {
             _ => draw(self.record(), view, &rest.join(" "), t)?,
         };
         let mut reply = Reply::say(picture.lines);
-        let viewer = std::env::var("DISCOPT_DBG_VIEWER").ok();
+        let viewer = std::env::var("DISCOPT_DBG_VIEWER").ok().filter(|_| FILES);
         let program = !self.front.as_ref().is_some_and(|f| f.draws());
-        if viewer.is_some() || (program && !self.manner.inline) {
+        if viewer.is_some() || (program && !self.inline()) {
             let path = self.picture_file(view, &picture.data)?;
             let line = match viewer {
                 Some(viewer) => {
@@ -141,10 +141,15 @@ impl Session {
             reply.lines.push(Line::new().dim(line));
             reply.data = Some(json!({"path": path}));
         }
-        if self.manner.inline {
+        if self.inline() {
             reply.data = Some(picture.data);
         }
         Ok(reply)
+    }
+
+    /// Whether the data of a picture is in the answer, and not in a file.
+    pub(crate) fn inline(&self) -> bool {
+        self.manner.inline || !FILES
     }
 
     fn picture_file(&mut self, view: &str, data: &Value) -> Result<String, String> {
@@ -160,6 +165,10 @@ impl Session {
         Ok(path.display().to_string())
     }
 }
+
+/// Whether there is a folder for a picture: WASI has none for temporary files, and its
+/// `temp_dir` and `process::id` panic.
+pub(crate) const FILES: bool = cfg!(not(target_family = "wasm"));
 
 /// The picture `view` of a solve that has come to `t`.
 pub(crate) fn draw(record: &Record, view: &str, name: &str, t: f64) -> Result<Picture, String> {

@@ -98,7 +98,12 @@ fn text(answer: &Value) -> String {
 }
 
 fn file(name: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("discopt-debug-{}-{name}", std::process::id()))
+    // WASI has neither of the two, and panics.
+    let (folder, id) = match cfg!(target_family = "wasm") {
+        true => (PathBuf::from("/tmp"), 0),
+        false => (std::env::temp_dir(), std::process::id()),
+    };
+    folder.join(format!("discopt-debug-{id}-{name}"))
 }
 
 /// All commands that only look.
@@ -163,12 +168,13 @@ fn the_examples_of_the_help_work() {
         assert!(!whole.failed && whole.lines.len() > more.len(), "{name}");
         // Not all are commands: a line can go on with the one before, or name a finding.
         let own = more.iter().filter(|m| m.0.split(' ').next() == Some(name));
-        for (example, _) in own.filter(|_| !moves.contains(&name)) {
+        let here = |e: &str| crate::debug::viz::FILES || e != "artifacts file";
+        for (example, _) in own.filter(|m| !moves.contains(&name) && here(m.0)) {
             says.push(example);
             n += 1;
         }
     }
-    assert!(n > 40, "{n}");
+    assert!(n >= 40, "{n}");
     says.push("quit");
     let (_, heard) = talk(&mut load("nvs05"), &says, Debug::steer);
     let answers: Vec<_> = heard.iter().filter(|e| e["event"] == "result").collect();
