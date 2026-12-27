@@ -742,9 +742,10 @@ def test_the_saturated_sites_stay_saturated():
 # --------------------------------------------------------------------------- #
 
 #: ``tspn10``: its root pump took the budget the search needed (#1153, #2566).
-#: ``heatexch_gen2`` is the other instance of that kind. It is not in the panel because its
-#: points are found by chance on every route, so more time can end worse: jkitchin/discopt#2928.
-#: :func:`test_heatexch_gen2_keeps_a_good_point_with_a_long_budget` holds it to less.
+#: ``heatexch_gen2``, the other instance of that kind, is in the panel of the crate route only.
+#: On the older routes its points are found by chance: undercover starts from a relaxation that
+#: the clock stops, and the best point came from one stopped early (#2928).
+#: :func:`test_heatexch_gen2_keeps_a_good_point_with_a_long_budget` holds them to less.
 _PANEL = ("tspn10", "tspn12")
 
 #: A ladder for the general property, over the budgets where #1153's harm lives.
@@ -796,9 +797,17 @@ def test_incumbent_quality_is_monotone_in_time_limit():
 @pytest.mark.correctness
 @pytest.mark.requires_rust_solver
 @pytest.mark.skipif(not _DATA.is_dir(), reason="MINLPLib corpus not vendored")
-def test_quality_is_monotone_on_the_crate_route():
-    """The same on the Rust crate, the default since #2610."""
-    _assert_monotone(_PANEL, (2.5, 5.0, 10.0))
+@pytest.mark.parametrize(
+    "name, ladder",
+    [(name, (2.5, 5.0, 10.0)) for name in _PANEL] + [("heatexch_gen2", _LADDER)],
+)
+def test_quality_is_monotone_on_the_crate_route(name, ladder):
+    """The same on the Rust crate, the default since #2610.
+
+    ``heatexch_gen2`` got worse with time in 4 of 5 repeats while the clock said when the
+    crate looks for a better point (#2928): a longer solve now begins with what a shorter
+    one does."""
+    _assert_monotone((name,), ladder)
 
 
 @pytest.mark.slow
@@ -808,7 +817,7 @@ def test_quality_is_monotone_on_the_crate_route():
     "route", [pytest.param("default", marks=pytest.mark.requires_rust_solver), "older"]
 )
 def test_heatexch_gen2_keeps_a_good_point_with_a_long_budget(route, request):
-    """What holds of #1153 on its own instance while jkitchin/discopt#2928 is open.
+    """What holds of #1153 on its own instance on every route.
 
     A search without its share of the time has no point here, or 1032993. All 22 runs with
     20 s, on both routes, ended at 837121 or lower."""

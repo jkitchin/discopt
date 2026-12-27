@@ -46314,7 +46314,7 @@ def _crate_classes_on() -> list[str]:
     ``continuous``: one local solve, with its multipliers, residuals and report. It proves all
     14 such MINLPLib models at 20 s, where the route it stands in for proves 12 (section 269).
 
-    ``lp`` and ``geometric``: section 271.
+    ``lp`` and ``geometric``: section 273.
 
     ``logic``: declared logic and complementarity, on their big-M rows (section 270).
     """

@@ -280,7 +280,7 @@ impl<'m> Search<'m> {
 
     fn nlp(&mut self, x: &[f64], lo: &[f64], hi: &[f64]) -> Option<Vec<f64>> {
         self.calls += 1;
-        self.local.solve(x, lo, hi, self.left())
+        self.local.solve(x, lo, hi, self.left().into())
     }
 
     /// The NLP with the integers of `x`, the cuts at its last point, feasible or not, and

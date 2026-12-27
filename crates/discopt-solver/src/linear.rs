@@ -459,7 +459,13 @@ impl Milp {
                 let (a, m, n) = (&self.a, self.m, self.n);
                 let bound = lp_safe_bound(&r, a, m, n, &self.c, &l, &u, &self.b)?;
                 let bound = bound + self.constant;
-                let point = check.check(&r.x).ok()?;
+                // The vertex may stand a rounding outside its box, which the declared model does
+                // not forgive where a row holds only for that (#2927).
+                let sides = l.iter().zip(&u);
+                let x: Vec<f64> = (r.x.iter().zip(sides))
+                    .map(|(x, (l, u))| x.max(*l).min(*u))
+                    .collect();
+                let point = check.check(&x).ok()?;
                 let value = self.sign * point.objective;
                 if !bound.is_finite() || !gap_closed(value.max(bound), bound, opts) {
                     return None;

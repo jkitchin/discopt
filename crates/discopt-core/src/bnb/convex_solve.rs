@@ -573,7 +573,7 @@ impl<'a> Master<'_, 'a> {
         }
         let search = st.search.as_mut()?;
         search.calls += 1;
-        let y = search.solver.solve(&x0, &lo, &hi, time);
+        let y = search.solver.solve(&x0, &lo, &hi, time.into());
         y.filter(|y| y.iter().all(|v| v.is_finite()))
     }
 

@@ -826,6 +826,54 @@ impl PyModelRepr {
         ))
     }
 
+    /// Rows at `x` in twice the precision of a double: `(residual, error, decimals)`, one
+    /// entry per row, NaN where a row is not known that well
+    /// (`discopt_core::exact_rows::exact_rows`).
+    ///
+    /// Row `i` is row `element[i]` of the `of[i]` that constraint `constraint[i]` has. `data`
+    /// says of each scalar variable whether its value is data of the model.
+    #[allow(clippy::type_complexity)]
+    fn exact_rows<'py>(
+        &self,
+        py: Python<'py>,
+        x: numpy::PyReadonlyArray1<'py, f64>,
+        data: numpy::PyReadonlyArray1<'py, bool>,
+        constraint: numpy::PyReadonlyArray1<'py, i64>,
+        element: numpy::PyReadonlyArray1<'py, i64>,
+        of: numpy::PyReadonlyArray1<'py, i64>,
+    ) -> PyResult<(
+        Bound<'py, numpy::PyArray1<f64>>,
+        Bound<'py, numpy::PyArray1<f64>>,
+        Bound<'py, numpy::PyArray1<f64>>,
+    )> {
+        use discopt_core::exact_rows::{exact_rows, RowAt};
+        use numpy::PyArray1;
+
+        let (constraint, element, of) =
+            (constraint.as_slice()?, element.as_slice()?, of.as_slice()?);
+        let n = constraint.len();
+        if [element.len(), of.len()] != [n; 2] {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "one constraint, element and number of rows per row",
+            ));
+        }
+        // A negative number is an index past every end.
+        let at = |v: i64| usize::try_from(v).unwrap_or(usize::MAX);
+        let rows: Vec<RowAt> = (0..n)
+            .map(|i| RowAt {
+                constraint: at(constraint[i]),
+                element: at(element[i]),
+                of: at(of[i]),
+            })
+            .collect();
+        let found = exact_rows(&self.inner, x.as_slice()?, data.as_slice()?, &rows);
+        let get = |of: fn(&discopt_core::exact_rows::ExactRow) -> f64| {
+            let all = found.iter().map(|r| r.as_ref().map_or(f64::NAN, of));
+            PyArray1::from_vec(py, all.collect())
+        };
+        Ok((get(|r| r.residual), get(|r| r.error), get(|r| r.decimals)))
+    }
+
     /// The model as AMPL `.nl` text, written in Rust.
     ///
     /// The inverse of `nl_parser`, and the counterpart of `export/nl.py`, which
