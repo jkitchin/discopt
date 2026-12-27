@@ -2495,7 +2495,8 @@ fn solve_tree(
             let split = widest_original_col(spec, &lo, &hi, &root_w, config.min_box_width);
             match split {
                 Some(j) => {
-                    let at = clamp_interior(0.5 * (lo[j] + hi[j]), lo[j], hi[j]);
+                    let (l, h) = open_ends(lo[j], hi[j]);
+                    let at = clamp_interior(0.5 * (l + h), l, h);
                     // An undecided LP has no optimal basis of its own, so the
                     // children inherit the one THIS node was started from (its
                     // nearest solved ancestor's). Handing down nothing made the
@@ -3418,6 +3419,7 @@ fn status_name(s: LpStatus) -> &'static str {
 /// width) gets 1.0, so a ratio over it stays a number: `inf / inf` was NaN, which
 /// never compares greater, so an open column could never be the widest.
 fn root_width(l: f64, h: f64) -> f64 {
+    let (l, h) = open_ends(l, h);
     let w = h - l;
     if w.is_finite() {
         w.max(1e-12)
@@ -3684,12 +3686,9 @@ fn push_children(
         }
     } else {
         // #1970: a spatial child records the width it cut off its parent's box.
+        let (above, below) = cut_off(split_at, lo[split_col], hi[split_col]);
         let sbr = |up: bool| {
-            let cut = if up {
-                split_at - lo[split_col]
-            } else {
-                hi[split_col] - split_at
-            };
+            let cut = if up { below } else { above };
             record_spatial.then_some((split_col, up, cut))
         };
         push(
@@ -3782,6 +3781,7 @@ fn snap_integer_split(at: f64, lo: f64, hi: f64) -> f64 {
 }
 
 fn spatial_split_point(xv: f64, lo: f64, hi: f64, config: &SpatialTreeConfig) -> f64 {
+    let (lo, hi) = open_ends(lo, hi);
     let m = config.spatial_midpull.clamp(0.0, 1.0);
     let p = if m > 0.0 {
         m * 0.5 * (lo + hi) + (1.0 - m) * xv
@@ -4103,8 +4103,9 @@ fn spatial_score_pick(
             const EPS: f64 = 1e-6;
             for (k, &c) in cands.iter().enumerate() {
                 let p = spatial_split_point(x[c], lo[c], hi[c], config);
-                let down = (pc(0, c) * (hi[c] - p)).max(EPS);
-                let up = (pc(1, c) * (p - lo[c])).max(EPS);
+                let (above, below) = cut_off(p, lo[c], hi[c]);
+                let down = (pc(0, c) * above).max(EPS);
+                let up = (pc(1, c) * below).max(EPS);
                 ps[k] = down * up;
                 pmax = pmax.max(ps[k]);
             }
@@ -5204,6 +5205,7 @@ fn dot_form(cols: &[usize], coeffs: &[f64], x: &[f64]) -> f64 {
 /// re-splits of the open child, so the finite children cover any bounded region in
 /// finitely many splits.
 fn clamp_interior(p: f64, lo: f64, hi: f64) -> f64 {
+    let (lo, hi) = open_ends(lo, hi);
     if !(lo.is_finite() && hi.is_finite()) {
         return open_split_point(p, lo, hi);
     }
@@ -5212,6 +5214,30 @@ fn clamp_interior(p: f64, lo: f64, hi: f64) -> f64 {
         0.5 * (lo + hi)
     } else {
         p
+    }
+}
+
+/// The box `[lo, hi]` with an end at or past the LP's infinity, `1e20`, as an infinite one. It
+/// is no number to split at: `1 / y` over `[-1.8, 1e20]` was split at `3.75e19`, then at
+/// `1.4e19`, and all that mattered of it stayed in one child, with the bound of its parent.
+fn open_ends(lo: f64, hi: f64) -> (f64, f64) {
+    (
+        if lo <= -LP_INF { f64::NEG_INFINITY } else { lo },
+        if hi >= LP_INF { f64::INFINITY } else { hi },
+    )
+}
+
+/// How much of `[lo, hi]` a split at `p` takes from the down child (what is above `p`) and from
+/// the up child (what is below), for the spatial pseudocosts. An open side counts as the other
+/// one does, or as `max(1, |p|)` where both are open: read as `1e20`, one open column's estimate
+/// was `1e18` times every other's, which then all came to nothing in the score, and the search
+/// split a column `3e-9` wide for 20,000 nodes.
+fn cut_off(p: f64, lo: f64, hi: f64) -> (f64, f64) {
+    match open_ends(lo, hi) {
+        (f64::NEG_INFINITY, f64::INFINITY) => (p.abs().max(1.0), p.abs().max(1.0)),
+        (f64::NEG_INFINITY, hi) => (hi - p, hi - p),
+        (lo, f64::INFINITY) => (p - lo, p - lo),
+        (lo, hi) => (hi - p, p - lo),
     }
 }
 
@@ -5271,6 +5297,41 @@ mod tests {
         // Finite boxes are untouched.
         assert_eq!(clamp_interior(1.0, 0.0, 4.0), 1.0);
         assert_eq!(clamp_interior(0.0, 0.0, 4.0), 2.0);
+    }
+
+    /// The LP's infinity, `1e20`, is an open side in every rule that reads a width: a split
+    /// halfway to it leaves all of the column in one child.
+    #[test]
+    fn an_end_at_the_lps_infinity_is_open() {
+        let inf = f64::INFINITY;
+        let cfg = SpatialTreeConfig {
+            spatial_midpull: 0.75,
+            ..SpatialTreeConfig::default()
+        };
+        for (lo, hi) in [(-1.8, 1e20), (-1e20, 3.0), (-1e20, 1e20), (2.0, 4.2e20)] {
+            let as_open = (
+                if lo <= -LP_INF { -inf } else { lo },
+                if hi >= LP_INF { inf } else { hi },
+            );
+            for x in [2.5, 1e19] {
+                let split = |(l, h)| spatial_split_point(x, l, h, &cfg);
+                assert_eq!(split((lo, hi)), split(as_open));
+                assert_eq!(
+                    clamp_interior(x, lo, hi),
+                    clamp_interior(x, as_open.0, as_open.1)
+                );
+                assert_eq!(cut_off(x, lo, hi), cut_off(x, as_open.0, as_open.1));
+            }
+            assert_eq!(root_width(lo, hi), 1.0);
+        }
+        // The column of `1 / u` was split at 3.75e19.
+        assert!((spatial_split_point(2.5, -1.8, 1e20, &cfg) - 1.8).abs() < 1e-12);
+        // What a split takes from the down child, and from the up child.
+        assert_eq!(cut_off(1.0, 0.0, 4.0), (3.0, 1.0));
+        assert_eq!(cut_off(1.0, -2.0, inf), (3.0, 3.0));
+        assert_eq!(cut_off(1.0, -inf, 5.0), (4.0, 4.0));
+        assert_eq!(cut_off(-7.0, -inf, inf), (7.0, 7.0));
+        assert_eq!(root_width(-1.0, 9e19), 9e19 + 1.0);
     }
 
     /// The root width of an open column is a finite proxy, so width ratios stay
@@ -6107,6 +6168,20 @@ mod tests {
         };
         assert_eq!(
             spatial_score_pick(&spec, &x, (&lo, &hi), &[1.0; 8], &cfg, (&s, &n)),
+            Some(3)
+        );
+        // An open column's estimate is one among the others. With its width as 1e20 it was the
+        // only one the score did not round to nothing.
+        let mut open = hi.clone();
+        open[1] = 1e20;
+        let even = |c: usize| if c == 3 { 10.0 } else { 1.0 };
+        let s = [
+            (0..8).map(even).collect::<Vec<_>>(),
+            (0..8).map(even).collect(),
+        ];
+        let n = [vec![1usize; 8], vec![1usize; 8]];
+        assert_eq!(
+            spatial_score_pick(&spec, &x, (&lo, &open), &[1.0; 8], &cfg, (&s, &n)),
             Some(3)
         );
         // A column too narrow to split is never a candidate.

@@ -904,9 +904,7 @@ def range_where_defined(
     ``at``, a point of the box, only over the points on its side of every pole (a zero of a
     divisor, an end of a branch of ``tan``): ``1/u`` is negative over all of them where it is
     negative at ``at``, however close to 0 that ``u`` is."""
-    node = _enclose(
-        model, body, lo, hi, with_grad=False, row=row, shift=shift, defined=True, at=at
-    )
+    node = _enclose(model, body, lo, hi, with_grad=False, row=row, shift=shift, defined=True, at=at)
     return None if node is None else node.iv
 
 
