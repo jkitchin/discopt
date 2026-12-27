@@ -46164,18 +46164,19 @@ def _solve_rust(
     gdp_method: str,
     debug: Optional["DebugSession"] = None,
 ) -> SolveResult:
-    """Solve the whole model with the Python-free Rust solver (#2610).
+    """Solve the whole model with the Python-free Rust solver (#2610): ``solver="rust"``.
 
-    ``crates/discopt-solver`` is the crate behind the ``nl_spatial`` command. The
-    extension has it only when built with ``maturin develop --release --features
-    solver``. It does its own presolve, relaxation, search and local solves, so none of
-    the passes of this module run apart from the lowering of disjunctions. Its bounds are
-    outward rounded and its points are checked on the lowered model; :func:`_rust_result`
-    judges the point again on the declared one. A model with a node the crate does not
-    cover raises ``ValueError``.
+    ``crates/discopt-solver`` is the crate behind the ``discopt-solver`` command. Every
+    wheel has it, and so does ``maturin develop --release``: ``[tool.maturin] features`` in
+    ``pyproject.toml`` turns it on. It does its own presolve, relaxation, search and local
+    solves, so none of the passes of this module run apart from the lowering of
+    disjunctions. Its bounds are outward rounded and its points are checked on the lowered
+    model; :func:`_rust_result` judges the point again on the declared one. A model with a
+    node the crate does not cover raises ``ValueError``.
 
-    Not the default: ``docs/dev/rust-crate-gap-analysis.md`` lists the classes where the
-    default solver still proves more.
+    A default solve asks the same crate first, class by class, in :func:`_solve_by_crate`,
+    and goes on with the other engines where it gives no answer. This function does not.
+    ``docs/dev/rust-crate-gap-analysis.md`` compares the two.
     """
     from discopt import _rust
     from discopt.export._common import refuse_non_algebraic_relations

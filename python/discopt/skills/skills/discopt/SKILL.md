@@ -1,6 +1,6 @@
 ---
 name: discopt
-description: Build, solve and interpret optimization models with discopt, a global MINLP solver (Python API, Rust core). Use when the user wants to formulate an LP, MILP, NLP or mixed-integer nonlinear problem in Python, solve it with discopt, read a SolveResult, or import/export .nl and GAMS models.
+description: Build, solve and interpret optimization models with discopt, a global MINLP solver (Python API, Rust core). Use when the user wants to formulate an LP, MILP, NLP or mixed-integer nonlinear problem in Python, solve it with discopt, read a SolveResult, find out why a solve is slow or finds nothing, or import/export .nl and GAMS models.
 license: EPL-2.0
 compatibility: Requires Python 3.12+ and the discopt package (`pip install discopt`); see the Setup section.
 ---
@@ -46,7 +46,8 @@ specific features:
 | extra | for |
 |---|---|
 | `discopt[pyomo]` | using discopt from Pyomo (`SolverFactory("discopt")`) |
-| `discopt[jax]` | `discopt.estimate`, sensitivity, `dm.custom`/`implicit`/`argmin`, differentiable layers |
+| `discopt[jax]` | sensitivity (`Model.sensitivity`, `solve(sensitivity=True)`), `dm.custom`/`implicit`/`argmin`, differentiable layers |
+| `discopt[mcp]` | `discopt mcp`, a server that lets an AI client solve and debug models |
 | `discopt[nn]` | embedding ONNX neural networks; `[torch]` / `[ml]` for PyTorch / scikit-learn models |
 | `discopt[ipopt]` | the optional cyipopt NLP backend |
 | `discopt[llm]` | LLM-assisted features |
@@ -82,28 +83,59 @@ Guidelines:
 - Use `dm.exp`, `dm.log`, `dm.sqrt`, `dm.sin`, ... and `dm.sum(...)` instead of
   `numpy` or `math` functions on decision variables.
 - Vectorize with `shape=` and `@` instead of Python loops over scalars.
+- Start with no other options than `time_limit` and `gap_tolerance`. `solve` gives nearly
+  every model to discopt's Rust solver; most other options (`rlt`, `psd_cuts`, `threads`,
+  `nlp_solver`, ...) switch to an older engine, so set them one at a time and compare.
 
 ## Read the result
 
 | field | meaning |
 |---|---|
-| `status` | `optimal`, `feasible`, `infeasible`, `unbounded`, `time_limit`, `node_limit`, `iteration_limit`, `error`, or a local status (`local_optimal`, `local_infeasible`) |
+| `status` | `optimal`, `feasible`, `infeasible`, `unbounded`, `time_limit`, `node_limit`, `iteration_limit`, `error`, `no_feasible_point`, `unknown`, or a local status (`local_optimal`, `local_limit`, `local_infeasible`) |
 | `objective` | objective value of the best point found (`None` if none) |
 | `bound` | proved dual bound (lower bound for minimization) |
 | `gap_certified` | `True` only when the gap between `objective` and `bound` is proved |
 | `x` | dict of variable name to value (numpy arrays) |
 | `node_count`, `wall_time` | search effort |
+| `algorithm_route` | which method answered: `rust-linear`, `rust-convex`, `rust-spatial`, ... |
 
 Interpretation rules:
 
 - Only `optimal` (with `gap_certified=True`) is a global optimality claim.
-  `feasible` and `time_limit` give a valid point and a valid bound, but no claim
-  that the point is optimal; report the gap.
+  `feasible` and the limit statuses make no claim that the point is optimal. Either
+  part can be missing: check `x` and `bound` for `None`, and report the gap if both
+  are there.
 - `local_optimal` and `local_infeasible` come from a local solver and carry no
   global claim. In particular, `local_infeasible` is **not** a proof that the
   model is infeasible.
 - If no bound is reported, part of the model could not be relaxed (for example an
   opaque external function). Say so rather than presenting the point as optimal.
+
+## Slow or stuck
+
+Look before you try options. `result.algorithm_route` says which engine ran: if it does not
+start with `rust-`, drop the options that switched it. Then record a short run and read what
+holds it back:
+
+```python
+from discopt import debug
+
+result = m.solve(solver="rust", time_limit=20, debug=debug.record("run.jsonl", page="run.html"))
+trace = debug.Trace("run.jsonl")
+for finding in trace.diagnose():
+    print(finding["code"], "-", finding["message"], finding["next"])
+print("\n".join(trace.run("viz terms").output))   # any debugger command works on the record
+```
+
+- `open_variable`, `same_term`, `bound_stalled`: give the named variables tighter bounds, or
+  rewrite the named term.
+- `no_incumbent`: the constraints named are the ones that the points break. Pass a feasible
+  point if you know one: `m.solve(initial_solution={x: 1.0, y: 0.5})`.
+- An infeasible model: `discopt.compute_iis(m).summary()` lists constraints that conflict.
+
+`run.html` is a page for the user to look at. With `discopt mcp` connected, the tools
+`debug_start`, `debug_command` and `debug_viz` do the same in a live solve; in Claude Code
+`/debug` guides through it. Details: `docs/debugger.md` and `docs/mcp.md` in the repository.
 
 ## Models made of pieces
 
@@ -121,7 +153,7 @@ result = m.solve(decomposition="dantzig_wolfe", time_limit=60)
 print(result.solver_stats["dantzig_wolfe"])
 ```
 
-The result means the same as for any other solve. Compare with the plain `m.solve()`: it is
+The result means the same as for any other solve. Compare with the plain `m.solve()`, which is
 often faster on small models. `decomposition="auto"` picks this route when all pieces are
 knapsacks in identical copies (bin packing with one or several bin sizes, cutting stock). Two-stage models fit `decomposition="benders"` instead.
 
@@ -129,11 +161,11 @@ knapsacks in identical copies (bin packing with one or several bin sizes, cuttin
 
 ```python
 m = dm.from_nl("problem.nl")   # AMPL .nl (MINLPLib, AMPL, Pyomo exports)
+m.to_nl("copy.nl")             # also to_gams, to_lp, to_mps
 ```
 
-discopt also reads GAMS `.gms` and QPLIB files and writes `.nl`, `.lp`, `.mps` and
-GAMS. Pyomo users can call it via `SolverFactory("discopt")`
-(`pip install discopt[pyomo]`).
+discopt also reads GAMS (`dm.from_gams`), `.lp`, `.mps` and QPLIB files. Pyomo users can
+call it via `SolverFactory("discopt")` (`pip install discopt[pyomo]`).
 
 ## Going further
 

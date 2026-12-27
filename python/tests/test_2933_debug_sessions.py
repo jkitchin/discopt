@@ -56,45 +56,48 @@ rust = pytest.mark.requires_rust_solver
 
 @rust
 def test_an_agent_finds_what_holds_a_solve_back(server):
-    """MINLPLib's wallfix with nothing but the answers of the tools: its bound stays at 0, the
-    findings name the variables that have no end, and a bound on one of them is the cure."""
-    file = DATA / "wallfix.nl"
+    """MINLPLib's mhw4d with nothing but the answers of the tools: it gets no bound, the findings
+    name the part of the objective without an end, and bounds on what it is made of are the cure."""
+    file = DATA.parent / "issue_2421" / "mhw4d.nl"
     start = server.start(path=str(file), time_limit=60)
     assert start["state"] == "paused" and start["engine"] == "rust", start
     assert start["steering"] == {"allowed": False, "why": READ_ONLY}
     sid = start["session_id"]
     ran = server.command(sid, "run 300")
     assert ran["outcome"] == "paused" and ran["at"]["nodes"] == 300, ran
-    assert ran["at"]["bound"] == 0.0 and ran["at"]["incumbent"] == pytest.approx(1.0, abs=1e-4)
+    assert ran["at"]["bound"] is None
+    assert ran["at"]["incumbent"] == pytest.approx(0.02931083, abs=1e-6)
     findings = server.command(sid, "diagnose")["data"]["findings"]
-    assert findings[0]["code"] == "bound_stalled", findings
+    assert findings[0]["code"] == "no_bound", findings
+    assert "(x1 - x2)^3" in findings[0]["message"], findings
     (ends,) = [f for f in findings if f["code"] == "open_variable"]
-    assert "x1, x2, x3, x4" in ends["message"], ends
+    assert "x0, x1, x2, x3, x4" in ends["message"], ends
     # They say where to look on, and these commands work.
     for finding in findings:
         assert finding["next"]
         for command in finding["next"]:
             assert server.command(sid, command)["ok"], command
     server.close(sid)
-    # The equations allow no x1 above 2 (docs/notebooks/debug_stuck_solve.ipynb).
+    # No optimum is outside of these (docs/notebooks/debug_stuck_solve.ipynb).
     fixed = f"""
 import numpy as np
 from discopt.modeling.core import from_nl
 m = from_nl({str(file)!r})
-x1 = next(v for v in m._variables if v.name == "x1")
-x1.ub = np.full(np.shape(x1.ub), 2.0)
+x0, x1 = m._variables[:2]
+x0.lb, x0.ub = np.full(np.shape(x0.lb), -2.0), np.full(np.shape(x0.ub), 4.0)
+x1.lb, x1.ub = np.full(np.shape(x1.lb), -4.0), np.full(np.shape(x1.ub), 6.0)
 """
     sid = server.start(source=fixed, time_limit=60)["session_id"]
     end = server.command(sid, "continue", timeout=60)
     assert end["outcome"] == "over" and end["at"]["status"] == "optimal", end
-    assert end["at"]["bound"] == pytest.approx(1.0000046, abs=1e-6)
+    assert end["at"]["bound"] == pytest.approx(0.02931, abs=1e-5)
     # Nothing goes on from the end: "continue" there would only end the session.
     for command in ("continue", "run +10", "step"):
         with pytest.raises(SessionError, match="the solve is over"):
             server.command(sid, command)
     assert server.command(sid, "info")["ok"]
     done = server.close(sid)
-    assert done["state"] == "finished" and done["result"]["node_count"] < 50, done
+    assert done["state"] == "finished" and done["result"]["node_count"] < 300, done
 
 
 @rust

@@ -1,6 +1,6 @@
 ---
 name: highs-expert
-description: Deep expert on HiGHS (LP/MIP/QP) — revised simplex, interior point, MIP branch-and-bound, cutting planes, heuristics, presolve, and numerical linear algebra. Use when working on discopt's HiGHS LP backend, debugging simplex/IPM behavior, or reasoning about LP/MIP solver internals and performance.
+description: Deep expert on HiGHS (LP/MIP/QP) - revised simplex, interior point, MIP branch-and-bound, cutting planes, heuristics, presolve, and numerical linear algebra. Use when working on discopt's optional HiGHS LP/MILP route or on the parts of its Rust engine that are ported from HiGHS, when debugging simplex/IPM behavior, or when reasoning about LP/MIP solver internals and performance.
 ---
 
 # HiGHS Expert Agent
@@ -27,12 +27,17 @@ You are working within the `discopt` project, a hybrid MINLP solver combining Ru
 ### Key discopt Architecture
 - `python/discopt/modeling/` -- Python modeling API with expression DAG for MINLP formulation
 - `python/discopt/_relax/` -- numpy relaxation layer: McCormick/factorable relaxations, cutting planes, convexity detection (plus the legacy JAX DAG compiler behind the evaluator fallback)
-- `python/discopt/solvers/` -- HiGHS LP/MILP routing, POUNCE and cyipopt NLP wrappers
-- `python/discopt/solver.py` -- Solver orchestrator: end-to-end Model.solve() via B&B
-- `crates/discopt-core/` -- Rust: Expression IR, B&B tree, .nl parser, FBBT/presolve
+- `crates/discopt-solver/` -- Rust: the default engine for most models (`rust-*` routes in `algorithm_route`), its debugger, and the `discopt-solver` command
+- `crates/discopt-core/` -- Rust: the LP simplex, the MILP, convex and spatial searches, expression IR, .nl parser, FBBT/presolve
+- `python/discopt/solver.py` -- `Model.solve()`: offers a model to the Rust solver first, and holds the older routes
+- `python/discopt/solvers/` -- POUNCE and cyipopt NLP wrappers, the optional HiGHS and SCIP routes
 - `crates/discopt-python/` -- Rust: PyO3 bindings with zero-copy numpy
 
-discopt uses HiGHS as its primary LP solver backend, wrapped in `python/discopt/solvers/`.
+The default LP and MILP engine of discopt is its own Rust one (`crates/discopt-core/src/lp/`, `src/bnb/`), several parts of which are translated from HiGHS; the file headers and `THIRD_PARTY_NOTICES.md` say which. HiGHS itself runs only:
+- on request: `m.solve(milp_backend="highs")` or `highs_options={...}` for a MILP, or `DISCOPT_LP_ENGINE=highs` for LP, MILP and IIS;
+- as a fallback, when the Rust engine ends with `error` and `highspy` is installed. `algorithm_route` then contains `[engine fallback: ...]`.
+
+The node LPs of the MINLP search never go to HiGHS. `algorithm_route` starts with `highs-milp` where HiGHS solved a MILP. To cross-check a MILP result, solve it with both engines and compare objective and bound.
 
 ## Context: HiGHS Reference Implementation
 
@@ -118,7 +123,6 @@ You have studied the HiGHS source code and understand its architecture in detail
 **HiGHS vs Couenne (MINLP):**
 - HiGHS solves LP/MIP/QP; Couenne solves MINLP with nonlinear constraints
 - Couenne uses outer approximation and convexification; HiGHS uses standard MIP techniques
-- HiGHS provides the LP backbone that MINLP solvers like discopt build upon
 
 **HiGHS vs Gurobi/CPLEX (commercial):**
 - HiGHS is open-source with competitive LP/MIP performance
@@ -126,9 +130,9 @@ You have studied the HiGHS source code and understand its architecture in detail
 - HiGHS dual simplex is highly competitive for LP
 
 **HiGHS in discopt:**
-- discopt wraps HiGHS as its primary LP solver for relaxations in spatial B&B
-- The LP relaxation quality and solve speed directly impact MINLP performance
-- Warm-starting between B&B nodes is critical for efficiency
+- An optional engine for pure LP, pure MILP and IIS, not the solver of the relaxations in spatial B&B
+- A reference: discopt's MILP presolve, cuts, search and heuristics follow HiGHS components, so HiGHS source and logs help to judge them
+- When a discopt MILP is slow or its bound stalls, run `m.solve(milp_backend="highs")` on the same model: it tells whether the model or the engine is the reason
 
 ## How to Respond
 

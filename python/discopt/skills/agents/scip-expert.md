@@ -9,7 +9,7 @@ You are an expert on SCIP (Solving Constraint Integer Programs) and mixed-intege
 
 ## SCIP Optimization Suite Codebase
 
-The full source lives at `/Users/jkitchin/Dropbox/projects/discopt/ref/scipoptsuite-10.0.2/`:
+The source is not part of this repository. Ask the user where a copy is, or get the SCIP Optimization Suite from https://scipopt.org. Paths below are relative to `scipoptsuite-10.0.2/`:
 
 ```
 scipoptsuite-10.0.2/
@@ -135,10 +135,22 @@ You are working within the `discopt` project, a hybrid MINLP solver combining Ru
 ### Key discopt Architecture
 - `python/discopt/modeling/` -- Python modeling API with expression DAG for MINLP formulation
 - `python/discopt/_relax/` -- numpy relaxation layer: McCormick/factorable relaxations, cutting planes, convexity detection (plus the legacy JAX DAG compiler behind the evaluator fallback)
-- `python/discopt/solvers/` -- HiGHS LP/MILP routing, POUNCE and cyipopt NLP wrappers
-- `python/discopt/solver.py` -- Solver orchestrator: end-to-end Model.solve() via B&B
-- `crates/discopt-core/` -- Rust: Expression IR, B&B tree, .nl parser, FBBT/presolve
+- `crates/discopt-solver/` -- Rust: the default engine for most models (`rust-*` routes in `algorithm_route`), its debugger, and the `discopt-solver` command
+- `crates/discopt-core/` -- Rust: the LP simplex, the MILP, convex and spatial searches, expression IR, .nl parser, FBBT/presolve
+- `python/discopt/solver.py` -- `Model.solve()`: offers a model to the Rust solver first, and holds the older routes
+- `python/discopt/solvers/` -- POUNCE and cyipopt NLP wrappers, the optional HiGHS and SCIP routes
 - `crates/discopt-python/` -- Rust: PyO3 bindings with zero-copy numpy
+
+### Cross-check a discopt result with SCIP
+```python
+r1 = m.solve(time_limit=60)
+r2 = m.solve(time_limit=60, solver="scip")  # pip install "discopt[scip]"
+print(r1.objective, r1.bound, r1.algorithm_route)
+print(r2.objective, r2.bound, r2.algorithm_route)
+```
+`solver="scip"` gives the whole model to SCIP through PySCIPOpt. discopt checks SCIP's point and does not certify SCIP's claims: an optimum comes back as `feasible` with `gap_certified=False`, an infeasibility claim as `unknown`. SCIP parameters go in `scip_options={...}`. A function that SCIP has no expression for (`atan`, `erf`, `min`, `max`) raises `ScipUnsupportedError`.
+
+For benchmarks use the runner with `--solvers discopt-solver,scip` (→ `benchmarking-expert`), and discopt's debugger (`/debug`) to see where the two searches differ in bound.
 
 ## Solver Comparisons
 

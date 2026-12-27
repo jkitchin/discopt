@@ -70,10 +70,15 @@ users). If it points into a git checkout (`.../python/discopt/`), it is a
 Get a deterministic, smallest-possible reproduction:
 - Re-run the exact failing command. For `discopt solve`, add `--no-daemon` to
   rule the daemon out and get the traceback in your own process.
-- In Python, set `m.solve(deterministic=True)` (NOT the default) so the failure
-  is stable across runs. It makes the solver's role-2 wall budgets inert — those
-  are what otherwise move the dual bound and the node count run to run (#1116).
-  A default solve is not reproducible on a large model.
+- Print `result.algorithm_route` and keep it the same while you narrow down. It names
+  the engine that answered: `rust-...` is the Rust solver, which takes most models. Any
+  option but `time_limit`, `gap_tolerance`, `abs_gap_tolerance`, `max_nodes`, a start
+  point or `debug` hands the model to another engine, and the failure may not follow it.
+  `m.solve(solver="rust")` keeps to the Rust solver.
+- For a run that repeats, end it with `max_nodes=N` and not with `time_limit`: the Rust
+  solver takes its nodes in the same order each time. On the other engines, set
+  `m.solve(deterministic=True)` (NOT the default). It makes their role-2 wall budgets
+  inert, which otherwise move the dual bound and the node count run to run (#1116).
 - If it's a big model, try to shrink it (fewer variables/constraints) until the
   symptom flips — that localizes the offending structure.
 
@@ -122,15 +127,18 @@ if bt.infeasible:
 ```
 
 ### D. NLP sub-solver stalls / `iteration_limit` / numerical errors
-The continuous relaxations are solved by an NLP backend (POUNCE by default, or
-cyipopt). Stalls and `Restoration failed` usually mean bad scaling or bad bounds:
+The relaxation of a node is a linear program, solved by the Rust simplex. An NLP
+backend (POUNCE by default, or cyipopt) finds the feasible points, and solves a model
+that needs no tree. Stalls and `Restoration failed` usually mean bad scaling or bad
+bounds:
 - **Scaling**: variables/constraints spanning many orders of magnitude. Rescale
   so values are O(1).
-- **Bounds**: discopt warns when bounds approach the ±9.999e19 default — those
-  exceed the NLP safe threshold (~1e15). Always set finite, reasonable bounds.
+- **Bounds**: discopt warns when a variable keeps the ±9.999e19 default, which means no
+  bound. Give finite, reasonable bounds wherever you know some.
 - **Bad starting point**: pass `initial_solution={var: value, ...}`.
-- Switch backend to compare: `m.solve(nlp_solver="ipopt")` (needs cyipopt) and
-  raise its limits via `m.solve(max_iter=5000, tol=1e-6, acceptable_tol=1e-4)`.
+- Switch backend to compare: `m.solve(nlp_solver="ipopt")` (needs cyipopt), and
+  raise its limits with
+  `m.solve(ipopt_options={"max_iter": 5000, "tol": 1e-6, "acceptable_tol": 1e-4})`.
 - For least-squares/estimation models, `m.solve(gauss_newton=True)`.
 
 ### E. Wrong / suspicious answer
@@ -138,18 +146,21 @@ If you doubt the result is correct:
 - `m.validate()` on the model (catches malformed constraints, aliased names).
 - `result = m.solve(validate=True)` runs a post-solve KKT check; inspect
   `result.validation_report`.
-- Re-solve with a tighter relaxation to see if the bound moves: `rlt=True`,
-  `psd_cuts=True` (QCQP), or `solver="amp"`. If the objective changes, the earlier run terminated on a weak
-  bound, not a true optimum.
-- For nonconvex problems, confirm you got a *global* solve (spatial B&B), not a
-  local NLP: check `result.status`/`bound`. Force spatial B&B with `nlp_bb=False`.
-- Cross-check against another backend: `m.solve(solver="amp")`, or convert and
-  solve elsewhere (`discopt convert model.py-derived.nl out.mps` → external solver).
+- See what was proved: `result.gap_certified` with `status == "optimal"` is a proof of a
+  global optimum within the gap. Without it, `result.bound` says how far off the value
+  can be. A default solve is a global one; no option is needed for that.
+- Solve it with another engine and compare: `m.solve(solver="bb")` or
+  `m.solve(solver="amp")`, `solver="scip"` if PySCIPOpt is installed, or
+  `discopt convert model.nl out.gms` for a solver elsewhere.
+- Two runs that are both certified and differ by more than the gap: one of the proofs is
+  false. That is a bug in discopt and not a weak bound. Reduce the model and report it.
 
 ### F. Slow or stuck solve / huge B&B tree
 Do not guess at options first: the solver's own debugger says what holds a solve back.
 
-1. **Record a short solve and read the findings.** It is the same solve as without a debugger.
+1. **Record a short solve and read the findings.** On the Rust solver it is the same solve as
+   without a debugger. If options sent the model to another engine, the debugger can move it
+   to one that has pauses; `algorithm_route` tells.
    ```python
    from discopt import debug
 
@@ -158,7 +169,9 @@ Do not guess at options first: the solver's own debugger says what holds a solve
    for f in trace.diagnose():
        print(f["severity"], f["code"], f["message"], f["next"])
    ```
-   At a shell: `discopt-solver model.nl time_limit=20 --trace run.jsonl --view run.html`, then
+   At a shell: `python -m discopt.debug model.nl --time-limit 20 --trace run.jsonl --view run.html`.
+   The same without Python, with the command of `cargo install --path crates/discopt-solver`:
+   `discopt-solver model.nl time_limit=20 --trace run.jsonl --view run.html`, then
    `printf 'diagnose\nviz progress\n' | discopt-solver --replay run.jsonl`.
    With the MCP server of discopt connected, use its tools: `debug_session_guide` first, then
    `debug_start`, `debug_command`, `debug_viz`.
@@ -166,8 +179,10 @@ Do not guess at options first: the solver's own debugger says what holds a solve
    with `trace.run("print var x2")` or in the session. `help` lists all commands.
 3. **Fix what it names, in the model:** a valid bound on an open variable (`no_bound`,
    `open_variable`), tighter bounds on the variables of the weakest term (`bound_stalled`,
-   `same_term`), a start point (`no_incumbent`), scaling (`lp_uncertified`). Show why a bound is
-   valid; a guessed bound can cut off the optimum.
+   `same_term`, `same_variable`), a start point (`no_incumbent`), scaling (`lp_uncertified`,
+   `narrow_nodes`). `time_outside_tree` is about the solve and not the model: `print time` says
+   where it went. `steered` says that someone changed this search, so do not judge the solver by
+   it. Show why a bound is valid; a guessed bound can cut off the optimum.
 4. **Solve again and compare** nodes, bound and time. Give the user `run.html`: it opens in any
    browser and shows the tree, the bounds and the findings.
 
@@ -176,23 +191,26 @@ search, can cost time and the proof, and is for a person to turn on.
 
 A model that needs no search tree, such as an LP, has one pause, at its end. If the debugger fired
 no checkpoints at all, a warning says so. Then, or in addition:
-- Read layer profiling on the result (`rust_time`, `python_time`, and the
-  subsets `pounce_time` and `jax_time`). High rust = tree too big (tighten
-  bounds/relaxation), or NLP solves if `pounce_time` is most of it (simplify
-  nonlinearity); high python = orchestration (normal for tiny solves); nonzero
-  jax = the legacy JAX evaluator fallback ran.
-- Tighten the relaxation: `rlt=True`, `psd_cuts=True` (QCQP), `solver="amp"` (bilinear),
-  `gdp_method="hull"` for disjunctive models, `cutting_planes=True`.
-- Tighten bounds (manually or `tightening.fbbt_box`) — directly strengthens
-  McCormick.
+- See where the time went: `print time` and `viz time` in the debugger. On the other
+  engines, the result has `rust_time`, `python_time`, and the subsets `pounce_time` and
+  `jax_time` (nonzero jax = the legacy JAX evaluator fallback ran). The Rust solver leaves
+  `pounce_time` at 0.
+- Tighten bounds (by hand or with `tightening.fbbt_box`): the relaxation of a product or a
+  power is as good as the box of its variables.
+- For declared logic, try `m.solve(solver="rust", gdp_method="hull")`, which keeps the
+  Rust solver.
+- Try another relaxation: `rlt=True`, `psd_cuts=True` (QCQP), `cutting_planes=True`,
+  `solver="amp"` (bilinear). Each of these leaves the Rust solver for another engine, which
+  can be slower. Compare nodes, bound and time before you advise it.
 - Set an acceptable gap: `gap_tolerance=1e-2` if 1% is good enough.
 - `/diagnose` interprets a finished `SolveResult`.
 
 ### G. Crash / exception inside solve
 - Capture the **full** traceback with `--no-daemon` (or in Python, no try/except).
-- Read the deepest discopt frame: `python/discopt/solver.py` (orchestration),
-  `python/discopt/_relax/` (relaxation/NLP eval), `crates/discopt-core/` (Rust IR,
-  B&B, .nl parser). Match the error to the layer.
+- Read the deepest discopt frame: `crates/discopt-solver/` (the default engine: classes,
+  presolve, debugger), `crates/discopt-core/` (Rust IR, B&B, LP, .nl parser),
+  `python/discopt/solver.py` (which engine, and the older ones), `python/discopt/_relax/`
+  (their relaxations and NLP evaluation). Match the error to the layer.
 - Reproduce against a packaged example to isolate model-specific vs solver bugs:
   `discopt.example_simple_minlp()`, `example_transportation()`.
 

@@ -11498,9 +11498,16 @@ class Model:
         r"""
         Solve the model.
 
-        For convex pure-continuous models, solves the NLP directly. For
-        nonconvex continuous models and models with integer/binary variables,
-        uses spatial Branch & Bound unless another solver backend is selected.
+        The Rust solver ``crates/discopt-solver`` takes the model first, with a
+        method for its class: LP, MILP, convex with or without integers,
+        geometric program, declared logic, or spatial branch and bound for
+        everything else. It steps aside when an option other than ``time_limit``,
+        ``gap_tolerance``, ``abs_gap_tolerance``, ``max_nodes``,
+        ``initial_solution``, ``warm_start`` or ``debug`` steers the solve, and
+        for a model it cannot represent. The other engines of discopt then solve
+        it, and they go on where the Rust solver ends without an answer.
+        ``algorithm_route`` names the engine that answered; "How the default
+        engine is chosen" in ``docs/global_optimization.md`` has the details.
 
         Parameters
         ----------
@@ -11589,13 +11596,15 @@ class Model:
             setting (a constraint×bound product never removes a feasible point).
             Passed through to :func:`discopt.solver.solve_model`.
         milp_backend : {"highs", "native"}, optional
-            Engine for a pure LP or MILP model. The default ``None`` defers to
-            the environment: a MILP to ``DISCOPT_LP_MILP_BACKEND`` (default: the
-            in-house Rust MILP engine, whether or not ``highspy`` is installed),
+            Engine for a pure LP or MILP model. With the default ``None`` the
+            Rust solver takes it first (see the top). Where that one steps
+            aside, the environment decides: a MILP goes to
+            ``DISCOPT_LP_MILP_BACKEND`` (default: the in-house Rust MILP engine),
             an LP to ``DISCOPT_LP_BACKEND`` (default: the in-house Rust simplex;
             an explicitly set ``DISCOPT_LP_MILP_BACKEND`` still decides an LP
-            when it is unset). ``"highs"`` is the opt-in HiGHS route with
-            discopt-verified certificates (needs the ``discopt[highs]`` extra);
+            when it is unset), and HiGHS solves the model again if the in-house
+            engine gives no answer. ``"highs"`` is the opt-in HiGHS route with
+            discopt-verified certificates (needs ``highspy``);
             its ``node_count`` is HiGHS's own ``mip_node_count``, which counts
             the root: ``0`` when HiGHS presolve settles the model, ``1`` when the
             root node closes it, more once HiGHS branches. ``"native"`` names
@@ -11610,9 +11619,11 @@ class Model:
             retired Python MILP tree's batches).
             ``algorithm_route`` names the engine that ran. Refused for a model
             that is not an LP or MILP and with ``nlp_bb=True``; ``"highs"`` is
-            refused with any callback, since HiGHS runs none. ``lazy_constraints``,
-            ``incumbent_callback`` and ``cut_callback`` route a MILP to spatial
-            branch and bound, the engine that screens them. If presolve fixes
+            refused with any callback, since HiGHS runs none. With ``"native"``,
+            ``lazy_constraints``, ``incumbent_callback`` and ``cut_callback``
+            route a MILP to spatial branch and bound, the engine that screens
+            them; with ``None``, ``lazy_constraints`` alone runs on the in-house
+            LP branch-and-cut. If presolve fixes
             every integer the model is solved as an LP and ``branching_rule`` /
             ``milp_cuts`` are unused (a warning says so). Overrides the
             ``DISCOPT_LP_MILP_BACKEND`` environment variable. Passed through to
@@ -11642,9 +11653,11 @@ class Model:
             Values are validated against variable bounds and integrality
             requirements; violations produce warnings and are corrected
             automatically (clamped / rounded).
-            A start point changes the route: a MILP skips MILP presolve, and a
-            nonconvex MINLP runs on the Python tree instead of the Rust kernel
-            (with a warning). To use a heuristic of your own, run it first and pass
+            The Rust solver takes a start point as it is, so the default route
+            stays the same. On the engines behind it a start point changes the
+            route: a MILP skips MILP presolve, and a nonconvex MINLP runs on the
+            Python tree instead of the native spatial kernel (with a warning).
+            To use a heuristic of your own, run it first and pass
             its best point here; no callback can return a solution (#2910, and
             "Using your own heuristic" in ``docs/notebooks/primal_heuristics.ipynb``).
         warm_start : SolveResult, optional
@@ -11684,16 +11697,17 @@ class Model:
             convexity-gated routes (the convex MINLP and GP auto-routes) and the
             "nonconvex model under NLP-BB" warning.
         nlp_bb : bool or None, default None
-            Nonlinear Branch & Bound mode. When ``None`` (default), a MINLP
-            certified convex at the root is auto-routed to LP/NLP branch and
+            Nonlinear Branch & Bound mode. When ``None`` (default), the Rust
+            solver takes the model first (see the top). Where it steps aside, a
+            MINLP certified convex at the root is auto-routed to LP/NLP branch and
             bound (``solver="mip-nlp"``, ``mip_nlp_method="lp_nlp_bb"`` on the
-            HiGHS master since #1658; ``DISCOPT_CONVEX_ROUTE_METHOD=oa`` selects
+            in-house simplex master; ``DISCOPT_CONVEX_ROUTE_METHOD=oa`` selects
             outer approximation, ``DISCOPT_CONVEX_MINLP_ROUTE=0`` opts out); a
             convex MINLP the route refuses (e.g. the caller set an option the
             MIP-NLP family ignores) falls back to NLP-BB, and
             everything else runs spatial B&B. When ``True``, forces NLP-BB
             (heuristic mode if nonconvex) and suppresses the OA auto-route.
-            When ``False``, forces spatial B&B.
+            When ``False``, forces spatial B&B. Both leave the Rust solver.
         lazy_constraints : callable, optional
             Lazy constraint callback. Called at integer-feasible nodes.
             Should accept ``(ctx, model)`` and return a list of
@@ -11712,7 +11726,7 @@ class Model:
         node_callback : callable, optional
             Node callback. Called after each batch of nodes is processed.
             Should accept ``(ctx, model)``; the return value is ignored. A MILP with a
-            node callback is solved by discopt's MILP tree rather than HiGHS
+            node callback runs on the in-house MILP engine and never on HiGHS
             (which exposes no nodes), so the callback sees real nodes. An LP has
             no tree; the callback is not called and a warning says so.
         cut_callback : callable, optional
@@ -11723,7 +11737,7 @@ class Model:
             its relaxation solution and the incumbent, and returns a list of
             :class:`~discopt.callbacks.CutResult` (possibly empty).
             Runs on discopt's spatial branch and bound: a MILP with a cut
-            callback leaves the HiGHS and MILP-tree routes, which have no cut
+            callback leaves the MILP engines, which have no cut
             hook, and ``nlp_bb=True`` with a cut callback is refused.
 
             **Every returned cut is validated before it is accepted.** A cut the
@@ -11855,13 +11869,14 @@ class Model:
             SCIP's dual bound kept as information
             (``bound_source="external_solver"``) and SCIP's own status in
             ``termination``.
-            Use ``solver="rust"`` to hand the whole model to the Python-free
-            Rust solver, ``crates/discopt-solver`` (#2610). Every wheel has it;
-            an extension built without it raises
+            Use ``solver="rust"`` to keep the whole model on the Python-free
+            Rust solver, ``crates/discopt-solver`` (#2610). It is the one that
+            the default asks first, here without the other engines behind it.
+            Every wheel has it; an extension built without it raises
             ``ImportError``. Its points are checked again on the declared model
             and its bound against their objective. A function it does not cover
             raises ``ValueError`` naming it, callbacks are refused, and options
-            that steer the default search are ignored with a warning.
+            that steer the other engines are ignored with a warning.
             Use ``solver="mip-nlp"`` to select the MIP-NLP decomposition
             family. Current implemented ``mip_nlp_method`` values are ``"oa"``,
             ``"ecp"``, ``"fp"``, ``"goa"``, and ``"lp_nlp_bb"``; ``"roa"``
@@ -11972,12 +11987,14 @@ class Model:
             ``"on-error"`` enters only at the end when the
             outcome is not a certified optimum (limit hit, interrupted,
             "unknown", or certified infeasible) — not supported on the
-            pure-Rust MILP fast-path, whose hook carries no final status;
+            in-house MILP engine behind the Rust solver (route
+            ``native-milp``), whose hook carries no final status;
             :func:`discopt.debug.record` pauses nowhere and writes a trace; a
             ready-made :class:`discopt.debug.DebugSession` uses a custom
             frontend. ``None`` (default) takes the session of
-            :func:`discopt.debug.attach`, if there is one. A debugger does not
-            change the route or the search (#2933). See :mod:`discopt.debug`.
+            :func:`discopt.debug.attach`, if there is one. On the Rust solver a
+            debugger does not change the route or the search (#2933); see
+            :mod:`discopt.debug` for the other engines.
         \*\*kwargs
             Additional keyword arguments passed to the solver backend.
 

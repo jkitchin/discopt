@@ -36,8 +36,9 @@ dependencies = [
     "numpy>=1.24",
     "scipy>=1.10",
     "pounce-solver>=0.24.1",
-    # HiGHS is the default LP/MILP/IIS engine again (DISCOPT_LP_ENGINE=auto, 2026-11-17),
-    # so it is a core dependency; see the `highs` extra below for the version pins.
+    # The default LP/MILP/IIS engine is the in-house Rust one (DISCOPT_LP_ENGINE=auto). HiGHS
+    # solves an LP or MILP again when that one gives no answer, and is the opt-in for all
+    # three, so it is a core dependency; see the `highs` extra below for the version pins.
     # Pyodide installs discopt with deps=false and runs the Rust engine (no wheel).
     "highspy>=1.16",
 ]

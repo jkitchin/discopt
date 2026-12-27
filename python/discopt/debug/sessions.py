@@ -64,7 +64,9 @@ GUIDE = f"""\
    - `no_incumbent`: `print point`, `print equation NAME`.
    - `same_variable`, `same_term`: `viz branching`, `print var NAME`, `print term NAME`.
    - `open_variable`: a side of a variable has no bound; the user can add one.
-   - `lp_uncertified`: `viz lp`. `time_outside_tree`: `viz time`.
+   - `lp_uncertified`: `viz lp`. `time_outside_tree`: `viz time`. `narrow_nodes`: `print
+     node`, for nodes too narrow to split whose bounds are still too weak.
+   - `steered`: this search was changed by hand, so it is not the one of a plain solve.
 4. Look closer: `print node N`, `print path N`, `diff` (what a node changed), `goto N`, and
    `debug_viz` for `tree`, `progress`, `terms`, `term`, `box`, `branching`, `open`, `lp`, `time`.
 5. Tell the user the cause, the numbers that show it, and a change to the model that removes
@@ -81,15 +83,16 @@ path. A session with `trace=FILE` keeps the solve, and `debug_start(replay=FILE)
 again without solving, also for a file of `discopt-solver --trace`.
 
 A model that another route than the Rust solver takes (`engine: python`) has the smaller
-engine: `step`, `break`, `print`, `watch`. A model that needs no search tree, such as an LP,
-has one pause, at its end, or with that engine none.
+engine: it steps, breaks, prints and watches, and has no `diagnose` or `viz`. A model that
+needs no search tree, such as an LP, has one pause, at its end, or with that engine none.
 
 ## What it cannot do
 
-A session only looks, so the search is the one of a plain solve. `inject` (offer a point) and
-`hint` (split at a variable) are refused unless the user started this server with
-`--allow-steer`; do not look for another way. Then {STEERING} Say so when you report such a
-run, and take times and node counts from a plain solve.
+A session only looks, so with `engine: rust` the search is the one of a plain solve. With
+`engine: python` it can be another one: compare `algorithm_route` in the two results. `inject`
+(offer a point) and `hint` (split at a variable) are refused unless the user started this
+server with `--allow-steer`; do not look for another way. Then {STEERING} Say so when you
+report such a run, and take times and node counts from a plain solve.
 """
 
 #: Commands that let a solve go on. At its end they would only end the session.

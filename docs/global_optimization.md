@@ -28,7 +28,8 @@ result.status          # "optimal" only when the gap is closed within tolerance
 result.objective       # the incumbent (best feasible objective found)
 result.bound           # the dual bound (valid LB for min / UB for max)
 result.gap             # |incumbent - bound| / |incumbent|
-result.gap_certified   # True when `bound` is a *sound* global bound
+result.gap_certified   # True when the gap is proved to be closed
+result.bound_valid     # True when discopt vouches for `bound`, whatever the status
 ```
 
 A result is a **certified global optimum** when `status == "optimal"`,
@@ -40,8 +41,8 @@ a certificate.
 
 ```{important}
 `gap_certified` is the single most important field to check on a nonconvex model.
-A small `gap` with `gap_certified=False` means the bound itself is not trustworthy
-as a global guarantee.
+`gap_certified=False` means that nothing proves the point optimal, however small `gap`
+is: the gap is still open, or discopt does not vouch for the bound.
 ```
 
 ## How feasible is the reported point?
@@ -71,32 +72,48 @@ violation = abs(result.value(x) * 5000.0 - result.value(y))
 
 ## What makes a problem amenable
 
-Certified global solving in discopt rests on two requirements. Meet both and the
-spatial branch-and-bound will converge with a sound certificate; violate either
-and the guarantee weakens or disappears.
+Certified global solving in discopt needs terms that it can relax, and works best
+when their variables have finite bounds. A certificate is only given where the search
+closes the gap; these two things decide whether it can.
 
 ### 1. Finite variable bounds
 
 The relaxations that produce the dual bound are built over the variable box. A
 nonconvex term such as a product $x\,y$ is replaced by its McCormick envelope
-{cite:p}`McCormick1976`, whose tightness depends entirely on the finite bounds
-$[x^L,x^U]\times[y^L,y^U]$. **Without finite bounds there is no valid envelope and
-no valid global bound.** discopt warns when declared bounds are missing or
-enormous (it treats $\pm 10^{20}$ as "unbounded"), and a model left that way will
-typically return `status="feasible"` with no certified gap rather than
-`status="optimal"`.
-
-Give every variable that participates in a nonconvex term a realistic finite
-range:
+{cite:p}`McCormick1976`, whose tightness depends entirely on the bounds
+$[x^L,x^U]\times[y^L,y^U]$. So give every variable in a nonconvex term a realistic
+finite range:
 
 ```python
-x = m.continuous("x", lb=0, ub=1000)     # bounded → envelopes are valid & tight
+x = m.continuous("x", lb=0, ub=1000)     # bounded: the envelope is tight from the start
 theta = m.continuous("theta", lb=-3.15, ub=3.15)
 ```
 
-Bounds need not be tight by hand — discopt's {doc}`FBBT/OBBT presolve
-<notebooks/bound_tightening>` will contract them automatically — but they must be
-*finite*.
+The bounds need not be tight by hand: discopt contracts them itself
+({doc}`notebooks/bound_tightening`).
+
+**Bounds are not required.** Without them the default solver looks for a box itself,
+in the constraints and in the objective: no point where the objective is above the best
+value so far can be better. Where that closes the box, the result is a proof like any
+other:
+
+```python
+import discopt.modeling as dm
+
+m = dm.Model("quartic")
+x = m.continuous("x")
+y = m.continuous("y")
+m.minimize(x**4 + y**4 - 3 * x * y + x)
+result = m.solve()
+print(result.status, result.objective, result.gap_certified)
+# optimal -2.0477173103913806 True
+```
+
+Where nothing closes the box, the solve can end with a gap that stays open, or with a
+point and no bound at all. Then `status` is not `"optimal"`, `gap_certified` is `False`,
+and a finite range on the variables that the warnings name is the first thing to try. AMP
+(`solver="amp"`) does need finite bounds: on the model above it finds the same point and
+proves nothing.
 
 ### 2. Factorable structure from supported intrinsics
 
@@ -138,9 +155,11 @@ The following do **not** yield a certified global optimum. In most cases discopt
 will still return a feasible point (from its local solves and primal heuristics),
 but the global *guarantee* is gone — so do not read `result.objective` as global.
 
-- **Unbounded (or effectively unbounded) variables in nonconvex terms.** No finite
-  box ⇒ no valid envelope ⇒ no sound bound. This is the most common cause of a
-  `status="feasible"`, `gap_certified=False` result. *Fix:* add finite bounds.
+- **Open variables in nonconvex terms that nothing else bounds.** If neither the
+  constraints nor the objective limit a variable, its terms have no relaxation that
+  gives a bound, and the result has `gap_certified=False`. The model may then be
+  unbounded as well: `x*y` with both variables free has no minimum. *Fix:* add finite
+  bounds.
 
 - **Black-box / user-defined functions** (`udf`, `custom`, `external`,
   `CustomCall`). These call arbitrary Python and have **no algebraic relaxation**,
@@ -207,7 +226,7 @@ the certificate, and nothing else will either.
 Before expecting a certified global optimum, confirm:
 
 1. **Bounds.** Does every variable in a nonlinear term have finite `lb`/`ub`? (No
-   bounds warning at solve time.)
+   bounds warning at solve time.) This one is advice, not a condition.
 2. **Algebraic.** Is every nonlinearity written with discopt intrinsics — no
    `udf`/`custom`, no external calls, no table lookups?
 3. **Supported.** Are all operators in the relaxation menu (products, polynomials,
@@ -217,8 +236,8 @@ Before expecting a certified global optimum, confirm:
 5. **Sized sensibly.** Is the count of nonconvex terms and integers small enough to
    close the gap in your time budget?
 
-If all five are "yes," `solve()` should return `status="optimal"` with
-`gap_certified=True`. If one is "no," see the remedies below.
+If all five are "yes," expect `status="optimal"` with `gap_certified=True`. If one is
+"no," see the remedies below.
 
 ## Remediation
 
@@ -235,9 +254,11 @@ If all five are "yes," `solve()` should return `status="optimal"` with
 - **Escalate to AMP for hard nonconvex MINLPs.** The {doc}`Adaptive Multivariate
   Partitioning solver <notebooks/amp_global_minlp>` {cite:p}`Nagarajan2019`
   (`model.solve(solver="amp")`) refines a piecewise relaxation where the gap is
-  largest and is often the better choice when the default spatial branch-and-bound
-  stalls. Tighter cuts (`rlt_cuts=True`, PSD/SOC separators) can also close stubborn
-  gaps — see {doc}`notebooks/solver_internals`.
+  largest. It bounds the model in another way than the default spatial branch-and-bound,
+  so it is worth a try where that one stalls. Tighter cuts (`rlt_cuts=True`, PSD/SOC
+  separators) can also close stubborn gaps, see {doc}`notebooks/solver_internals`. They
+  belong to the Python and native kernels, so asking for them also changes the engine
+  ({ref}`choosing-the-engine`).
 - **Register a composite the relaxer should treat as one atom.** Factorable
   relaxation decomposes an expression term by term, which throws away cancellation
   *between* terms. `dm.register_function(name, lower)` declares a named univariate
@@ -252,7 +273,7 @@ If all five are "yes," `solve()` should return `status="optimal"` with
       lambda x: x * (1 - x) * (L0 + L1 * (2 * x - 1)),
       description="binary excess Gibbs energy",
   )
-  m.constraint(g == rk(x))          # relaxed as one atom, not four products
+  m.subject_to(g == rk(x))          # relaxed as one atom, not four products
   ```
 
   The name must not collide with a built-in operator — `register_function` raises
@@ -260,17 +281,126 @@ If all five are "yes," `solve()` should return `status="optimal"` with
   an existing name needs `replace=True`, and expressions already built keep the old
   body and lose the atom envelope. `dm.registered_names()` lists what is registered.
   This is the mechanism plugins use to hand the relaxer structure they know and
-  generic factorable reformulation cannot recover (#1248).
+  generic factorable reformulation cannot recover (#1248). Only the search in Python knows
+  the atom, so such a model is solved there ({ref}`choosing-the-engine`).
+- **Look at what holds the solve back.** The {doc}`debugger <debugger>` names the term
+  that the relaxation loses most on, or the variable without a range, from the solve
+  itself.
 - **Accept a local solution deliberately.** If global is genuinely out of reach,
   read `result.objective` as a high-quality heuristic value and report it as such
   — but check `gap_certified` so you *know* that is what you have.
+
+(choosing-the-engine)=
+## How the default engine is chosen
+
+`model.solve()` asks the Rust solver `discopt-solver` first. It is linked into the
+package, and it is the same one as the command of that name ({doc}`discopt_solver`).
+Each class of model has a method in it, and `result.algorithm_route` names the one that
+gave the answer:
+
+| Model | `algorithm_route` begins with | Method |
+|---|---|---|
+| LP | `rust-lp: discopt-solver` | simplex, to a vertex |
+| MILP | `rust-linear: discopt-solver` | the MILP engine |
+| convex, with integers | `rust-convex: discopt-solver LP/NLP` | branch and bound on a MILP that tangents refine |
+| convex, continuous | `rust-convex: discopt-solver, one local solve` | one local solve, proved optimal by its multipliers |
+| geometric program | `rust-geometric: discopt-solver` | convex in the logarithms of the variables |
+| declared logic: indicators, either-or, SOS, formulas, complementarity | `rust-logic: discopt-solver` | any of the others, on big-M rows |
+| nonconvex, continuous or with integers | `rust-spatial: discopt-solver` | spatial branch and bound |
+
+A note in brackets can stand before it: `[presolve-apply 12->7 cols]` says that presolve
+took columns out first.
+
+### What it honours, and what makes it step aside
+
+These arguments keep a model with the Rust solver: `time_limit`, `gap_tolerance`,
+`abs_gap_tolerance`, `max_nodes`, `initial_solution`, `warm_start` and `debug`. So do those
+that only add to the result or its checks, such as `validate`.
+
+**Any other option of `solve` that differs from its default makes it step aside**, because
+the option belongs to one of the other engines: `threads=2`, `rlt=True`,
+`strategy="depth_first"`, `nlp_solver="ipopt"`, `pounce_options={...}`, `gdp_method="hull"`,
+`nlp_bb=True`, `heuristics={...}`, `deterministic=True`, a `SolverTuning`, a callback. An
+option changes the engine, then, and not only the thing it is named after. Compare
+`algorithm_route` before you put a change in time or in nodes down to the option.
+
+A `DISCOPT_*` environment variable that belongs to an engine does the same for the models of
+that engine, also when it is set to its default: any `DISCOPT_LP_*` variable for an LP or a
+MILP (`DISCOPT_LP_ENGINE=highs` runs HiGHS), `DISCOPT_CONVEX_MINLP_ROUTE` for a convex model
+with integers, `DISCOPT_NATIVE_SPATIAL_KERNEL` or any `DISCOPT_HEUR_*` for a nonconvex one.
+
+It also leaves a model that it cannot represent, such as one with a `dm.custom` or
+`dm.external` block, and one with a function from `dm.register_function`, whose envelope
+only the Python engine knows.
+
+### What happens then
+
+The engines behind it take the model, each with its own certificate:
+
+| Model | Next engine | `algorithm_route` begins with |
+|---|---|---|
+| LP | the same simplex, called from Python; HiGHS if it gives no answer | `rust-lp: discopt LP solve` |
+| MILP | the same MILP engine, called from Python; HiGHS if it gives no answer | `native-milp` |
+| convex, with integers | LP/NLP branch and bound, or NLP branch and bound | `mip-nlp/lp_nlp_bb`, `nlp-bb`, `miqp-bb` |
+| convex, continuous | one POUNCE solve | `convex-nlp`, `convex-qp` |
+| geometric program | the log-space reformulation in Python | `gp` |
+| nonconvex | the native spatial kernel, or the search in Python for options that the kernel does not have | `native-spatial`, `spatial-bb` |
+
+The same engines go on when the Rust solver ends before its time without an answer: with
+nothing found, with a point and no bound, or, for a linear or convex model, with a gap
+that is still open. The point and the bound that it had are kept where they are the better ones.
+
+### Choosing it yourself
+
+- `model.solve(solver="rust")` uses the Rust solver and nothing else. A model that it does not
+  cover, or a callback, is an error. Options that steer the other engines are ignored with a
+  warning, but `threads` and `gdp_method` (`"big-m"`, `"hull"`, `"mbigm"`, `"auto"`) work, and so does
+  the limit `max_nodes`, which is 100,000 here unless you set it. The route begins with `rust: discopt-solver`.
+- `model.solve(solver="bb")` skips it and runs the branch and bound behind it.
+- One environment variable per class sends that class to the next engine:
+
+  | Class | Switch |
+  |---|---|
+  | LP | `DISCOPT_LP_CRATE=0` |
+  | MILP | `DISCOPT_LINEAR_CRATE=0` |
+  | convex, with integers | `DISCOPT_CONVEX_CRATE=0` |
+  | convex, continuous | `DISCOPT_CONTINUOUS_CRATE=0` |
+  | geometric program | `DISCOPT_GEOMETRIC_CRATE=0` |
+  | declared logic | `DISCOPT_LOGIC_CRATE=0` |
+  | nonconvex | `DISCOPT_SPATIAL_CRATE=0` |
+
+  They are for comparing two engines on one model, and a way out if the default fails on yours:
+
+  ```bash
+  DISCOPT_SPATIAL_CRATE=0 python my_model.py
+  ```
+
+```python
+import discopt.modeling as dm
+
+m = dm.Model("bilinear")
+x = m.continuous("x", lb=1.0, ub=5.0)
+y = m.continuous("y", lb=1.0, ub=5.0)
+m.minimize(x * y - 2 * x - 3 * y)
+m.subject_to(x + y <= 7.0)
+m.subject_to(x - y >= -3.0)
+
+print(m.solve().algorithm_route)
+# rust-spatial: discopt-solver
+print(m.solve(threads=2).algorithm_route)
+# native-spatial: discopt Rust spatial branch-and-bound kernel
+print(m.solve(solver="rust").algorithm_route)
+# rust: discopt-solver, spatial
+```
 
 ## Engine choice at a glance
 
 | Situation | Recommended call |
 |-----------|------------------|
-| Convex, or bounded factorable nonconvex (default) | `model.solve()` |
-| Hard nonconvex MINLP, default B&B stalls | `model.solve(solver="amp")` |
+| Any model, convex or not (default) | `model.solve()` |
+| The Rust solver and no other | `model.solve(solver="rust")` |
+| A model file, from a shell | `discopt-solver model.nl` ({doc}`discopt_solver`) |
+| Hard nonconvex MINLP, default B&B stalls | `model.solve(solver="amp")`, and the {doc}`debugger` |
 | Hard nonconvex MINLP with Gurobi available for MILP masters | `model.solve(solver="amp", milp_solver="gurobi")` |
 | Cross-check against, or hand the whole model to, SCIP (reported, not certified) | `model.solve(solver="scip")` (`pip install discopt[scip]`) |
 | Stubborn bilinear/QCQP gap | `model.solve(rlt_cuts=True)` (+ PSD/SOC cuts) |
@@ -312,7 +442,7 @@ Pass SCIP parameters as `scip_options={"limits/nodes": 1000, ...}`, and use
 search, so options that steer it (`threads`, `partitions`, `strategy`, ...) are
 reported as ignored.
 
-The throughline: discopt gives a **sound global certificate exactly when the model
-is bounded and algebraically factorable from supported intrinsics**. Keep your
-formulation inside that envelope and you get a proof; step outside it and you get a
-point.
+The throughline: a **certificate needs a model that is algebraically factorable from
+supported intrinsics**, and finite bounds on the variables of its nonconvex terms are what
+helps it most to close its gap. Step outside the supported intrinsics and you get a point
+instead of a proof.

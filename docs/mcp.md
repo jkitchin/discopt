@@ -44,7 +44,7 @@ claude mcp add discopt -- "$(python -c 'import sys; print(sys.executable)')" -m 
 | `solve_python` | Runs Python source that builds a `Model` named `model` or `m`, then solves it |
 | `solve_file` | Solves a `.nl`, `.gms`, saved model document (`.dopt`, `.json`, `.json.gz`) or a `.py` script |
 | `model_summary` | Describes a model's size and structure without solving it |
-| `convert_model` | Converts between `.gms`, `.nl`, `.mps` and `.lp` |
+| `convert_model` | Converts a `.gms` or `.nl` file to `.gms`, `.nl`, `.mps` or `.lp` |
 | `discopt_info` | Reports the version, the install location and the Python running the server |
 | `debug_start` and six more | Look into a solve while it runs, to find out why it is slow or stuck |
 
@@ -63,7 +63,8 @@ back: a variable without a bound, a term that the relaxation loses on, numerical
 `debug_session_guide` tells it how to go on from there, and `debug_viz` writes a page with the tree
 and the bounds for you to open. {doc}`debugger` has all commands.
 
-A session only looks, so it shows the solve that you would get without it. To let the client
+A session only looks. On the Rust solver, which takes most models, it shows the solve that you
+would get without it; {doc}`debugger` says when another engine runs. To let the client
 offer points and choose splits, start the server with `discopt mcp --allow-steer`.
 
 ```{warning}

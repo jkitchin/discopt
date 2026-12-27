@@ -182,6 +182,21 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **Variables without bounds in the Rust solver.** Three defects, found with the debugger:
+  - A variable declared without bounds in Python has 9.999e19 as its bound, and the solver took that for a side of its
+    box. The rules for open boxes did not apply, so `Model.solve()` was weaker than `discopt-solver` on the same model as a file.
+  - Such a box was split in its middle, at 5e19, where no relaxation says anything. The split now moves out from the
+    relaxation's point.
+  - A reduced cost of 1e-19 where rows cancel took the bound away from the root's linear programs. The dual is now rounded
+    first, at no cost.
+  Of 400 MINLPLib models with an open side, `Model.solve()` proves 247 in 3 s where it proved 199, and none of the values or bounds was wrong.
+- **What an adversarial round found in the debugger.** Names with control characters in a model reached the terminal
+  as they were. In the Python debugger, malformed JSON lines could end the solve. The MCP sessions took lines of any length,
+  and `diagnose` could give an average distance of `nan`. All are fixed, with a test each.
+- **`cut_callback` on a convex mixed-integer model was never called.** Such a model took a route without nodes and passed the
+  callback over in silence. It now goes to a route that calls it.
+- **`solver="rust"` with `dm.custom` or `dm.external`** says that these are Python functions, which it cannot take, and no
+  longer ends with a `TypeError`.
 - **Nonconvex models that the Rust crate left open and the earlier route proved (#2925).** Of 24 such MINLPLib models
   20 are certified again at 30 s, and 1 was before. Models with a variable that has no bound got no lower bound at all, proofs were
   withdrawn because a point used up the row tolerance, and a constant objective, which asks for a point only, was searched
