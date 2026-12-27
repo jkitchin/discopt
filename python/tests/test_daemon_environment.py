@@ -169,6 +169,7 @@ def test_cleanup_keeps_a_successors_socket_and_pid(sock):
     # A successor bound the path and wrote its pid before this daemon cleaned up.
     srv._sock.close()
     os.unlink(sock)
+    time.sleep(0.05)  # a successor binds later than this; ctime has a coarse clock
     sock.write_text("successor")
     core._pid_path(sock).write_text("1")
     srv._sock = None
@@ -181,6 +182,7 @@ def test_cleanup_keeps_a_successors_socket_bound_before_its_pid(sock):
     srv._bind()
     srv._sock.close()
     os.unlink(sock)
+    time.sleep(0.05)  # a successor binds later than this; ctime has a coarse clock
     sock.write_text("successor")  # bound, its pid not written yet
     srv._sock = None
     srv._cleanup()

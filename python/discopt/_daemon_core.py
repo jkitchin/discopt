@@ -258,6 +258,18 @@ class _DeadlineWatchdog:
                 pass
 
 
+def _file_id(path) -> tuple[int, int, int] | None:
+    """(device, inode, ctime) of ``path``, or ``None`` if it is gone. The inode alone
+    does not tell two files apart: Linux hands a file created right after another was
+    removed the same inode number. The ctime does, since a daemon sets it with the
+    ``chmod`` after its bind."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_ctime_ns)
+
+
 #: The watchdogs a solve armed through :func:`arm_solve_deadline`, while a daemon
 #: serves a request; ``None`` outside one. A daemon serves one request at a time.
 _REQUEST_WATCHDOGS: list[_DeadlineWatchdog] | None = None
@@ -333,7 +345,8 @@ class DaemonServer:
         self.version = current_version() if version is None else version
         self.solves = 0
         self._sock: socket.socket | None = None
-        self._sock_ino: int | None = None
+        # (device, inode, ctime) of the socket file this daemon bound; see _cleanup.
+        self._sock_id: tuple[int, int, int] | None = None
 
     def _bind(self) -> None:
         # The actual bind/connect address (short fallback when the logical path
@@ -346,7 +359,7 @@ class DaemonServer:
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         s.bind(addr)
         os.chmod(addr, 0o600)
-        self._sock_ino = os.stat(addr).st_ino
+        self._sock_id = _file_id(addr)
         s.listen(16)
         self._sock = s
         _pid_path(self.socket_path).write_text(str(os.getpid()))
@@ -465,11 +478,8 @@ class DaemonServer:
         paths = [_pid_path(self.socket_path)]
         if addr != self.socket_path:
             paths.append(self.socket_path)
-        try:
-            if self._sock_ino is not None and os.stat(addr).st_ino == self._sock_ino:
-                paths.append(addr)
-        except OSError:
-            pass
+        if self._sock_id is not None and _file_id(addr) == self._sock_id:
+            paths.append(addr)
         for p in paths:
             try:
                 p.unlink()
