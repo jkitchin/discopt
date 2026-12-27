@@ -305,16 +305,28 @@ impl PyModelRepr {
     /// evaluations -- 71,330 s over the 150-instance MINLPLib MIQP family,
     /// 28,288 s on `unitcommit_200_100_1_mod_8` alone, whose objective DAG has
     /// only 56,299 nodes.
-    #[pyo3(signature = (max_terms = 20_000_000))]
+    ///
+    /// Raises `TimeoutError` if the walk is not done after `time_limit_s` seconds.
+    #[pyo3(signature = (max_terms = 20_000_000, time_limit_s = None))]
     #[allow(clippy::type_complexity)]
     fn objective_quadratic_form(
         &self,
         max_terms: usize,
-    ) -> Option<(Vec<usize>, Vec<usize>, Vec<f64>, Vec<usize>, Vec<f64>, f64)> {
-        self.inner
+        time_limit_s: Option<f64>,
+    ) -> PyResult<Option<(Vec<usize>, Vec<usize>, Vec<f64>, Vec<usize>, Vec<f64>, f64)>> {
+        use discopt_core::clock::{past, Instant};
+        let deadline = time_limit_s
+            .map(|s| Instant::now() + std::time::Duration::from_secs_f64(s.clamp(0.0, 1e9)));
+        let form = self
+            .inner
             .arena
-            .quadratic_form(self.inner.objective, max_terms)
-            .map(|q| q.to_coo())
+            .quadratic_form_until(self.inner.objective, max_terms, deadline);
+        if form.is_none() && deadline.is_some_and(past) {
+            return Err(PyErr::new::<pyo3::exceptions::PyTimeoutError, _>(
+                "the objective was not read within its time limit",
+            ));
+        }
+        Ok(form.map(|q| q.to_coo()))
     }
 
     /// Constraint `i`'s body as an exact sparse quadratic form, or `None`.

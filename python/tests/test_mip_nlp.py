@@ -2125,7 +2125,9 @@ def test_mip_nlp_shot_direct_nlp_routes_to_continuous_solver(monkeypatch):
         nlp_solver="pounce",
     )
 
-    assert calls == {"time_limit": 12.0, "nlp_solver": "pounce", "certify_convex": True}
+    # What the routing before it left of the limit.
+    assert 12.0 - 1.0 < calls.pop("time_limit") <= 12.0
+    assert calls == {"nlp_solver": "pounce", "certify_convex": True}
     assert result.convex_fast_path is True
     assert result.mip_nlp_trace["method"] == "direct"
     assert result.mip_nlp_trace["selected_strategy"] == "direct_nlp"
@@ -2155,7 +2157,9 @@ def test_mip_nlp_shot_direct_milp_routes_to_requested_backend(monkeypatch):
         gap_tolerance=5e-5,
     )
 
-    assert calls == {"backend": "simplex", "time_limit": 7.0, "gap_tolerance": 5e-5}
+    # What the routing before it left of the limit.
+    assert 7.0 - 1.0 < calls.pop("time_limit") <= 7.0
+    assert calls == {"backend": "simplex", "gap_tolerance": 5e-5}
     assert result.mip_nlp_trace["selected_strategy"] == "direct_milp"
     assert result.mip_nlp_trace["strategy_selection"]["backend"] == "simplex"
     assert result.mip_nlp_trace["summary"]["selected_strategy"] == "direct_milp"
@@ -2230,7 +2234,9 @@ def test_mip_nlp_shot_direct_miqp_routes_when_convex(monkeypatch):
         time_limit=9.0,
     )
 
-    assert calls == {"backend": "pounce", "time_limit": 9.0}
+    # What the routing before it left of the limit.
+    assert 9.0 - 1.0 < calls.pop("time_limit") <= 9.0
+    assert calls == {"backend": "pounce"}
     assert result.mip_nlp_trace["selected_strategy"] == "direct_miqp"
     assert result.mip_nlp_trace["strategy_selection"]["problem_class"] == "miqp"
 
@@ -2264,7 +2270,9 @@ def test_mip_nlp_shot_direct_qcp_routes_to_gurobi_when_requested(monkeypatch):
         gap_tolerance=1e-5,
     )
 
-    assert calls == {"backend": "gurobi", "time_limit": 8.0, "gap_tolerance": 1e-5}
+    # What the routing before it left of the limit.
+    assert 8.0 - 1.0 < calls.pop("time_limit") <= 8.0
+    assert calls == {"backend": "gurobi", "gap_tolerance": 1e-5}
     assert result.mip_nlp_trace["selected_strategy"] == "direct_qcp"
     assert result.mip_nlp_trace["strategy_selection"]["backend"] == "gurobi"
 
@@ -2298,7 +2306,9 @@ def test_mip_nlp_shot_direct_miqcqp_routes_to_gurobi_when_requested(monkeypatch)
         gap_tolerance=1e-5,
     )
 
-    assert calls == {"backend": "gurobi", "time_limit": 8.0, "gap_tolerance": 1e-5}
+    # What the routing before it left of the limit.
+    assert 8.0 - 1.0 < calls.pop("time_limit") <= 8.0
+    assert calls == {"backend": "gurobi", "gap_tolerance": 1e-5}
     assert result.mip_nlp_trace["selected_strategy"] == "direct_miqcqp"
     assert result.mip_nlp_trace["strategy_selection"]["problem_class"] == "miqcqp"
 

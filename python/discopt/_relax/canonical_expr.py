@@ -581,14 +581,15 @@ class _Canonicalizer:
         """Count one expression toward the abort poll; raise past the deadline."""
         if self._abort_deadline is not None:
             self._abort_polls += 1
-            if (
-                self._abort_polls % ABORT_POLL_STRIDE == 0
-                and time.perf_counter() >= self._abort_deadline
-            ):
-                raise RelaxationBuildAborted(
-                    f"canonicalization passed its abort deadline after "
-                    f"{self._abort_polls} expressions"
-                )
+            if self._abort_polls % ABORT_POLL_STRIDE == 0:
+                self._check_abort()
+
+    def _check_abort(self) -> None:
+        """Raise past the deadline."""
+        if self._abort_deadline is not None and time.perf_counter() >= self._abort_deadline:
+            raise RelaxationBuildAborted(
+                f"canonicalization passed its abort deadline after {self._abort_polls} expressions"
+            )
 
     def canon(self, expr: Expression) -> CNode:
         cached = self._memo.get(id(expr))
@@ -698,7 +699,7 @@ class _Canonicalizer:
             # trivial integer MILP written ``minimize(c @ x)`` got no dual bound
             # from AMP (#1502) while the same model with scalar terms certified.
             # ``None`` (array-valued, unknown shape, over the cap) keeps it opaque.
-            contraction = scalar_matmul_contraction(expr)
+            contraction = scalar_matmul_contraction(expr, self._check_abort)
             if contraction is None:
                 raise UnsupportedCanonicalization("matmul")
             return self.canon(contraction)

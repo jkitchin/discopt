@@ -792,18 +792,23 @@ class MccormickLPRelaxer:
         rlt_level1: bool = False,
         build_incremental: bool = True,
         deadline: Optional[float] = None,
+        terms_deadline: Optional[float] = None,
     ) -> None:
         """``deadline`` (absolute ``perf_counter`` time) bounds the incremental
         structure's construction builds; ``None`` reads the model's
         ``_solve_deadline`` (#654). A caller with its own grant passes it so the
-        bound does not depend on the model carrying the attribute (#2394)."""
+        bound does not depend on the model carrying the attribute (#2394).
+
+        Past ``terms_deadline`` the reading of the model's terms ends with
+        ``WalkDeadlineReached``, for a caller that goes on without a relaxer: it takes
+        1.5 s for a dense quadratic in 1,000 variables."""
         self._model = model
         # The solve-level deadline the construction builds and the composite-lift
         # probe honour (#2394); ``None`` when there is none (outside a solve).
         self._solve_deadline: Optional[float] = (
             deadline if deadline is not None else getattr(model, "_solve_deadline", None)
         )
-        self._terms: NonlinearTerms = classify_nonlinear_terms(model)
+        self._terms: NonlinearTerms = classify_nonlinear_terms(model, abort_deadline=terms_deadline)
         # #1978: the MODEL's own bilinear pairs / monomials (flat original
         # columns) for the Python tree's spatial branching score. Not the
         # engine's ``bilinear_map``: that also holds the products RLT lifts

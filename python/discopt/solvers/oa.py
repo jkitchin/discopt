@@ -37,11 +37,20 @@ from typing import TYPE_CHECKING, Any, Callable, NamedTuple, Optional, Union, ca
 import numpy as np
 import scipy.sparse as sp
 
+from discopt import _setup_clock
 from discopt._openmp_guard import OpenMPRuntimeConflictError
 from discopt._relax._numeric import row_bound_excess
 from discopt._relax.separable_rows import SeparableRowEpigraph, separable_rows_enabled
+from discopt._structure_memo import structure_memo
 from discopt._work_budget import WorkBudget
-from discopt.modeling.core import Constraint, Model, ObjectiveSense, SolveResult, VarType
+from discopt.modeling.core import (
+    Constant,
+    Constraint,
+    Model,
+    ObjectiveSense,
+    SolveResult,
+    VarType,
+)
 from discopt.solvers import pounce_incumbent_options, pounce_option_defaults
 from discopt.solvers._gap import (
     GAP_ABS_TOL,
@@ -1652,6 +1661,20 @@ def _oa_rows(
     )
 
 
+def _entries_of_constants(model: Model) -> int:
+    seen = {id(leaf): leaf for leaf in model._iter_owned_leaves(constants=True)}
+    return sum(leaf.value.size for leaf in seen.values() if isinstance(leaf, Constant))
+
+
+def _checkpoint(model: Model, phase: str) -> None:
+    """:func:`discopt._setup_clock.checkpoint` for a step that polls nothing. Once the time
+    is over it counts the entries of the model's matrices, which are the work here."""
+    _setup_clock.checkpoint(phase)
+    left = _setup_clock.remaining()
+    if left is not None and left <= 0.0:
+        _setup_clock.poll(structure_memo(model, "entries of constants", _entries_of_constants))
+
+
 def _decompose_model(model: Model, *, classify_convexity: bool = True) -> _DecomposedProblem:
     """Separate model into linear/nonlinear constraints, identify integers.
 
@@ -1674,6 +1697,7 @@ def _decompose_model(model: Model, *, classify_convexity: bool = True) -> _Decom
     # budget, i.e. the OA path could not return at all. ``make_evaluator`` hands
     # back the tape evaluator (default-ON since #75) and only falls back to JAX
     # when the model is not tape-representable.
+    _checkpoint(model, "the evaluator build")
     evaluator = make_evaluator(model)
     # #1064: the perspective strengthening of the objective epigraph cut needs
     # the model's ``q*x**2``-over-semicontinuous-``x`` structure, which is a
@@ -1710,6 +1734,7 @@ def _decompose_model(model: Model, *, classify_convexity: bool = True) -> _Decom
         evaluator._perspective_row_terms = None
     evaluator._perspective_epigraph = None
     evaluator._perspective_row_epigraph = None
+    _checkpoint(model, "the convexity classification")
     if classify_convexity:
         oa_convexity = classify_oa_cut_convexity(model)
     else:
@@ -1755,6 +1780,7 @@ def _decompose_model(model: Model, *, classify_convexity: bool = True) -> _Decom
     # (IndexError), so the convex OA route was never taken on such models. Expand
     # them over the evaluator's own row map (#908), which also covers the #840
     # builder rows ``model._constraints`` does not hold.
+    _checkpoint(model, "reading the rows for the master problem")
     rows = _oa_rows(evaluator, model, oa_convexity.constraint_mask, classify=classify_convexity)
     exact_rows: dict[int, tuple[_SparseRow, float]] = {}
     for start, stop, c in evaluator.constraint_row_map():
@@ -6552,10 +6578,10 @@ def solve_feasibility_pump(
         fp_norm_constraint_coef=fp_norm_constraint_coef,
     )
     feasibility_norm = fp_config.feasibility_norm
-    decomp = _decompose_model(model)
-    empty = _empty_box_verdict(decomp, t_start)
-    if empty is not None:
-        return empty
+    ready = _set_up(model, t_start, time_limit)
+    if isinstance(ready, SolveResult):
+        return ready
+    decomp = ready
     evaluator = decomp.evaluator
     obj_sign = (
         -1.0
@@ -8624,6 +8650,36 @@ def _empty_box_verdict(
     )
 
 
+def _expired_result(exc: _setup_clock.SetupExpired, t_start: float) -> SolveResult:
+    """The time was over before the method had a point or a bound to lose."""
+    logger.info("MIP-NLP: time_limit spent in %s", exc.phase)
+    return SolveResult(
+        status="time_limit",
+        objective=None,
+        bound=None,
+        gap=None,
+        x=None,
+        wall_time=time.perf_counter() - t_start,
+        gap_certified=False,
+    )
+
+
+def _set_up(
+    model: Model, t_start: float, time_limit: float
+) -> Union[_DecomposedProblem, SolveResult]:
+    """:func:`_decompose_model`, or the result that ends the solve instead of it.
+
+    It ends with :func:`_empty_box_verdict`, or with the time limit: on a dense quadratic
+    objective of 2,500 columns the set-up alone took 1.5 s after a limit of 1.
+    """
+    try:
+        with _setup_clock.setup_clock(t_start + float(time_limit)):
+            decomp = _decompose_model(model)
+    except _setup_clock.SetupExpired as exc:
+        return _expired_result(exc, t_start)
+    return _empty_box_verdict(decomp, t_start) or decomp
+
+
 def _resolve_lp_nlp_bb_backend(milp_solver: str, *, shot_profile: bool) -> str:
     """Pick the single-tree MILP backend for LP/NLP branch-and-bound.
 
@@ -8834,10 +8890,10 @@ def solve_lp_nlp_bb(
     proven_infeasible_count = [0]
     #: Of those, the ones proved by exact rational interval arithmetic (#2773).
     exact_infeasible_count = [0]
-    decomp = _decompose_model(model)
-    empty = _empty_box_verdict(decomp, t_start)
-    if empty is not None:
-        return empty
+    ready = _set_up(model, t_start, time_limit)
+    if isinstance(ready, SolveResult):
+        return ready
+    decomp = ready
     _break_block_symmetry(decomp, t_start + time_limit)
     integer_binary_expansion = _build_integer_binary_expansion(
         decomp,
@@ -11284,7 +11340,12 @@ def solve_goa(
 
     from discopt._relax.convexity import classify_oa_cut_convexity
 
-    oa_convexity = classify_oa_cut_convexity(model)
+    deadline = t_start + float(time_limit)
+    try:
+        with _setup_clock.setup_clock(deadline):
+            oa_convexity = classify_oa_cut_convexity(model, deadline=deadline)
+    except _setup_clock.SetupExpired as exc:
+        return _expired_result(exc, t_start)
     if oa_convexity.objective_is_convex and all(oa_convexity.constraint_mask):
         # #1614 E-01(d): ``milp_solver`` is not AMP-only -- the OA masters run on
         # it -- so it is forwarded, never listed as ignored.
@@ -11325,10 +11386,10 @@ def solve_goa(
 
     decomp: Optional[_DecomposedProblem] = None
     if init_strategy in {"fp", "initial_binary", "max_binary"}:
-        decomp = _decompose_model(model)
-        empty = _empty_box_verdict(decomp, t_start)
-        if empty is not None:
-            return empty
+        ready = _set_up(model, t_start, time_limit)
+        if isinstance(ready, SolveResult):
+            return ready
+        decomp = ready
 
     if init_strategy == "fp" and decomp is not None and decomp.int_indices:
         elapsed = time.perf_counter() - t_start
@@ -11709,10 +11770,10 @@ def solve_oa(
     )
 
     # 1. Decompose model
-    decomp = _decompose_model(model)
-    empty = _empty_box_verdict(decomp, t_start)
-    if empty is not None:
-        return empty
+    ready = _set_up(model, t_start, time_limit)
+    if isinstance(ready, SolveResult):
+        return ready
+    decomp = ready
     integer_binary_expansion = _build_integer_binary_expansion(
         decomp,
         enabled=bool(integer_to_binary and add_no_good_cuts),

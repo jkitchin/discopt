@@ -36,7 +36,7 @@ first; this module is that detector's downstream consumer.
 from __future__ import annotations
 
 import math
-from typing import Callable, Optional
+from typing import Callable, Iterator, Optional
 
 import numpy as np
 
@@ -210,8 +210,18 @@ class _Expander:
     """Creates and caches the binary expansion of integer factor variables and
     accumulates the linking ``x_i == lo + sum 2^k e_k`` constraints."""
 
-    def __init__(self, model: Model, implied=frozenset(), participation=None, multilinear=False):
+    def __init__(
+        self,
+        model: Model,
+        implied=frozenset(),
+        participation=None,
+        multilinear=False,
+        deadline: Optional[Callable[[], bool]] = None,
+    ):
         self.model = model
+        self._deadline = deadline
+        self._visited = 0
+        self._column_cap = max(1000, 6 * len(model._variables))
         self.implied = implied
         # When True, also exact-linearize integer-multilinear products (>=3 factors,
         # <=1 continuous) — issue #707. Left off for the pure-bilinear entry points.
@@ -281,6 +291,18 @@ class _Expander:
         # back to ``c``, lifting the bound sound-ly (entry experiment: 12658 ->
         # ~57435 at that node). See docs/dev/performance-plan.md §6.
         self.coupling_rlt = _env_flag("DISCOPT_MULTILINEAR_COUPLING_RLT", default=False)
+
+    def over_cap(self) -> bool:
+        return len(self.model._variables) + self.n_shared > self._column_cap
+
+    def tick(self) -> None:
+        """Count one node of the rewrite: stop it once the blowup guard is sure to discard
+        the result (the columns only grow), and look at the clock now and then."""
+        if self.over_cap():
+            raise _Abandoned
+        self._visited += 1
+        if self._visited % _WALK_STRIDE == 0:
+            _check(self._deadline)
 
     def expansion(self, var: Variable, elem: int, lo: int, hi: int):
         key = (var._index, elem)
@@ -765,6 +787,16 @@ def _try_expand_multilinear(node: BinaryOp, exp: _Expander) -> Optional[Expressi
 
 def _rewrite(expr: Expression, model: Model, exp: _Expander) -> Expression:
     """Recursively rewrite integer-factor bilinear products in *expr*."""
+    return _rewrite_node(expr, model, exp, set())
+
+
+def _rewrite_node(expr: Expression, model: Model, exp: _Expander, same: set[int]) -> Expression:
+    """:func:`_rewrite` of one node. ``same`` holds the ids of the nodes of the body that
+    came back as they are: nothing below them is expanded, so a second reference to one
+    needs no second walk (the body outlives the call, so no id is used twice)."""
+    if id(expr) in same:
+        return expr
+    exp.tick()
     if isinstance(expr, BinaryOp):
         if expr.op == "**":
             sq = _try_expand_square(expr, exp)
@@ -778,16 +810,17 @@ def _rewrite(expr: Expression, model: Model, exp: _Expander) -> Expression:
             replaced = _try_expand_mul(expr, model, exp)
             if replaced is not None:
                 return replaced
-        left = _rewrite(expr.left, model, exp)
-        right = _rewrite(expr.right, model, exp)
+        left = _rewrite_node(expr.left, model, exp, same)
+        right = _rewrite_node(expr.right, model, exp, same)
         if left is expr.left and right is expr.right:
+            same.add(id(expr))
             return expr
         return BinaryOp(expr.op, left, right)
     # Other node types: rebuild children generically via known attributes.
     for attr in ("operand",):
         child = getattr(expr, attr, None)
         if isinstance(child, Expression):
-            new = _rewrite(child, model, exp)
+            new = _rewrite_node(child, model, exp, same)
             if new is not child:
                 import copy
 
@@ -797,46 +830,102 @@ def _rewrite(expr: Expression, model: Model, exp: _Expander) -> Expression:
     for attr in ("args", "terms"):
         seq = getattr(expr, attr, None)
         if isinstance(seq, (list, tuple)):
-            new_seq = [_rewrite(c, model, exp) if isinstance(c, Expression) else c for c in seq]
+            new_seq = [
+                _rewrite_node(c, model, exp, same) if isinstance(c, Expression) else c for c in seq
+            ]
             if any(n is not o for n, o in zip(new_seq, seq)):
                 import copy
 
                 clone = copy.copy(expr)
                 setattr(clone, attr, type(seq)(new_seq))
                 return clone
+    same.add(id(expr))
     return expr
 
 
-def _for_each_int_bilinear(expr: Expression, implied, fn) -> None:
-    """Call ``fn(int_factor_refs)`` for each integer-factor bilinear product in
-    *expr*, where ``int_factor_refs`` is the list of ``(var, elem)`` factors that
-    are integer-valued (one or both factors)."""
+def _children(expr: Expression) -> list[Expression]:
+    """The subexpressions the detectors look into, left to right."""
     if isinstance(expr, BinaryOp):
-        if expr.op == "*":
-            factors = _collect_mul_factors(expr)
-            refs = [_scalar_var_ref(f) for f in factors if not isinstance(f, Constant)]
-            if all(r is not None for r in refs) and len(refs) == 2:
-                (v0, e0), (v1, e1) = refs  # type: ignore[misc]
-                if not (v0._index == v1._index and e0 == e1):
-                    ints = [
-                        (vi, eli)
-                        for (vi, eli) in ((v0, e0), (v1, e1))
-                        if _int_factor_range(vi, eli, implied)
-                    ]
-                    if ints:
-                        fn(ints)
-        _for_each_int_bilinear(expr.left, implied, fn)
-        _for_each_int_bilinear(expr.right, implied, fn)
-        return
-    c = getattr(expr, "operand", None)
-    if isinstance(c, Expression):
-        _for_each_int_bilinear(c, implied, fn)
+        return [expr.left, expr.right]
+    out = [getattr(expr, "operand", None)]
     for attr in ("args", "terms"):
         seq = getattr(expr, attr, None)
         if isinstance(seq, (list, tuple)):
-            for c in seq:
-                if isinstance(c, Expression):
-                    _for_each_int_bilinear(c, implied, fn)
+            out.extend(seq)
+    return [c for c in out if isinstance(c, Expression)]
+
+
+#: Nodes walked between two looks at the caller's ``deadline`` hook.
+_WALK_STRIDE = 4096
+
+
+def _distinct_nodes(
+    expr: Expression, deadline: Optional[Callable[[], bool]] = None
+) -> Iterator[Expression]:
+    """The nodes of *expr*, each one once, a node before what it is made of.
+
+    A distributed body shares its subexpressions: the objective of a surrogate's next
+    point has 15.8 million paths from its root, and walked as a tree it took 5 s."""
+    seen = {id(expr)}
+    stack = [expr]
+    visited = 0
+    while stack:
+        node = stack.pop()
+        visited += 1
+        if visited % _WALK_STRIDE == 0:
+            _check(deadline)
+        yield node
+        for c in reversed(_children(node)):
+            if id(c) not in seen:
+                seen.add(id(c))
+                stack.append(c)
+
+
+def _reference_counts(
+    expr: Expression, deadline: Optional[Callable[[], bool]] = None
+) -> Iterator[tuple[Expression, int]]:
+    """The distinct nodes of *expr*, each with the number of paths from the root to it:
+    how often it occurs in *expr* written out as a tree."""
+    indegree: dict[int, int] = {id(expr): 0}
+    for node in _distinct_nodes(expr, deadline):
+        for c in _children(node):
+            indegree[id(c)] = indegree.get(id(c), 0) + 1
+    paths: dict[int, int] = {id(expr): 1}
+    ready = [expr]
+    visited = 0
+    while ready:
+        node = ready.pop()
+        visited += 1
+        if visited % _WALK_STRIDE == 0:
+            _check(deadline)
+        n = paths.pop(id(node))
+        yield node, n
+        for c in _children(node):
+            paths[id(c)] = paths.get(id(c), 0) + n
+            indegree[id(c)] -= 1
+            if indegree[id(c)] == 0:
+                ready.append(c)
+
+
+def _scalar_factors(expr: Expression) -> Optional[list[tuple[Variable, int]]]:
+    """The ``(var, elem)`` factors of the product *expr*, without its constants, or
+    ``None`` when *expr* is no product or has a factor that is no scalar variable."""
+    if not (isinstance(expr, BinaryOp) and expr.op == "*"):
+        return None
+    refs = [_scalar_var_ref(f) for f in _collect_mul_factors(expr) if not isinstance(f, Constant)]
+    return None if any(r is None for r in refs) else refs  # type: ignore[return-value]
+
+
+def _int_bilinear_factors(expr: Expression, implied) -> list[tuple[Variable, int]]:
+    """The integer-valued ones (one or both) of the two factors ``(var, elem)`` of *expr*,
+    if it is a product of two distinct scalar variables; else nothing."""
+    refs = _scalar_factors(expr)
+    if refs is None or len(refs) != 2:
+        return []
+    (v0, e0), (v1, e1) = refs
+    if v0._index == v1._index and e0 == e1:
+        return []
+    return [(v, e) for v, e in refs if _int_factor_range(v, e, implied)]
 
 
 def _over_distribution_budget(model: Model, pass_name: str) -> bool:
@@ -888,10 +977,10 @@ def _references_any(expr: Expression, var_indices: frozenset[int]) -> bool:
 
 
 class _Abandoned(Exception):
-    """The caller's in-pass ``deadline`` hook expired (#1456 item 2). Raised from
-    the per-body loops and caught at each public entry, which then returns the
-    answer it already gives when there is nothing to do: "nothing found" from a
-    detector, the input model unchanged from the rewrite. Partial work is
+    """The caller's in-pass ``deadline`` hook expired (#1456 item 2), or the rewrite is
+    over its column cap already. Raised from the walks and caught at each public entry,
+    which then returns the answer it already gives when there is nothing to do: "nothing
+    found" from a detector, the input model unchanged from the rewrite. Partial work is
     discarded wholesale, never adopted."""
 
 
@@ -918,69 +1007,35 @@ def _bodies(model: Model, implied=frozenset(), deadline: Optional[Callable[[], b
         yield distribute_products(model._objective.expression)
 
 
-def _has_int_square(expr: Expression, implied) -> bool:
-    """True if *expr* contains an integer ``x**2`` (or ``x*x``) term this pass can
-    exactly linearize."""
-    if isinstance(expr, BinaryOp):
-        if (
-            expr.op == "**"
-            and isinstance(expr.right, Constant)
-            and np.ndim(expr.right.value) == 0
-            and abs(float(expr.right.value) - 2.0) < 1e-12
-        ):
-            ref = _scalar_var_ref(expr.left)
-            if ref is not None and _int_factor_range(ref[0], ref[1], implied):
-                return True
-        if expr.op == "*":
-            refs = [
-                _scalar_var_ref(f)
-                for f in _collect_mul_factors(expr)
-                if not isinstance(f, Constant)
-            ]
-            if len(refs) == 2 and all(r is not None for r in refs):
-                (v0, e0), (v1, e1) = refs  # type: ignore[misc]
-                if v0._index == v1._index and e0 == e1 and _int_factor_range(v0, e0, implied):
-                    return True
-        return _has_int_square(expr.left, implied) or _has_int_square(expr.right, implied)
-    c = getattr(expr, "operand", None)
-    if isinstance(c, Expression) and _has_int_square(c, implied):
-        return True
-    for attr in ("args", "terms"):
-        seq = getattr(expr, attr, None)
-        if isinstance(seq, (list, tuple)):
-            if any(isinstance(x, Expression) and _has_int_square(x, implied) for x in seq):
-                return True
-    return False
+def _is_int_square(expr: Expression, implied) -> bool:
+    """True if *expr* is an integer ``x**2`` (or ``x*x``) this pass can exactly linearize."""
+    if (
+        isinstance(expr, BinaryOp)
+        and expr.op == "**"
+        and isinstance(expr.right, Constant)
+        and np.ndim(expr.right.value) == 0
+        and abs(float(expr.right.value) - 2.0) < 1e-12
+    ):
+        ref = _scalar_var_ref(expr.left)
+        return ref is not None and _int_factor_range(ref[0], ref[1], implied) is not None
+    refs = _scalar_factors(expr)
+    if refs is None or len(refs) != 2:
+        return False
+    (v0, e0), (v1, e1) = refs
+    return v0._index == v1._index and e0 == e1 and _int_factor_range(v0, e0, implied) is not None
 
 
-def _has_int_multilinear(expr: Expression, implied) -> bool:
-    """True if *expr* contains an *integer-multilinear* product this pass can
-    exactly linearize: a ``*`` term with >=3 scalar-variable factors, at least one
+def _is_int_multilinear(expr: Expression, implied) -> bool:
+    """True if *expr* is an *integer-multilinear* product this pass can exactly
+    linearize: a ``*`` term with >=3 scalar-variable factors, at least one
     integer-valued (declared or *implied*) and at most one continuous factor. (Two
     continuous factors is a genuine continuous nonlinearity; fewer than three
     variable factors is the bilinear/square case handled separately.)"""
-    if isinstance(expr, BinaryOp):
-        if expr.op == "*":
-            refs = [
-                _scalar_var_ref(f)
-                for f in _collect_mul_factors(expr)
-                if not isinstance(f, Constant)
-            ]
-            if len(refs) >= 3 and all(r is not None for r in refs):
-                n_int = sum(1 for (vi, eli) in refs if _int_factor_range(vi, eli, implied))  # type: ignore[misc]
-                n_cont = len(refs) - n_int
-                if n_int >= 1 and n_cont <= 1:
-                    return True
-        return _has_int_multilinear(expr.left, implied) or _has_int_multilinear(expr.right, implied)
-    c = getattr(expr, "operand", None)
-    if isinstance(c, Expression) and _has_int_multilinear(c, implied):
-        return True
-    for attr in ("args", "terms"):
-        seq = getattr(expr, attr, None)
-        if isinstance(seq, (list, tuple)):
-            if any(isinstance(x, Expression) and _has_int_multilinear(x, implied) for x in seq):
-                return True
-    return False
+    refs = _scalar_factors(expr)
+    if refs is None or len(refs) < 3:
+        return False
+    n_int = sum(1 for (vi, eli) in refs if _int_factor_range(vi, eli, implied))
+    return n_int >= 1 and len(refs) - n_int <= 1
 
 
 def has_integer_product_work(
@@ -993,20 +1048,20 @@ def has_integer_product_work(
     integer square (integer or *implied*-integer factor) this pass can linearize.
     When *multilinear* is set, also detect integer-multilinear products (issue
     #707). ``deadline`` (a ``PresolveDeadline.abandon_hook``) is checked once per
-    body; on expiry the answer is "nothing found"."""
+    body and every :data:`_WALK_STRIDE` nodes of one; on expiry the answer is "nothing
+    found"."""
     if _over_distribution_budget(model, "integer-product reform"):
         return False
     try:
-        for body in _bodies(model, implied, deadline):
-            found = []
-            _for_each_int_bilinear(body, implied, lambda ints: found.append(True))
-            if found or _has_int_square(body, implied):
-                return True
-            if multilinear and _has_int_multilinear(body, implied):
-                return True
+        return any(
+            _int_bilinear_factors(node, implied)
+            or _is_int_square(node, implied)
+            or (multilinear and _is_int_multilinear(node, implied))
+            for body in _bodies(model, implied, deadline)
+            for node in _distinct_nodes(body, deadline)
+        )
     except _Abandoned:
         return False
-    return False
 
 
 def has_integer_multilinear_work(
@@ -1020,7 +1075,9 @@ def has_integer_multilinear_work(
         return False
     try:
         return any(
-            _has_int_multilinear(body, implied) for body in _bodies(model, implied, deadline)
+            _is_int_multilinear(node, implied)
+            for body in _bodies(model, implied, deadline)
+            for node in _distinct_nodes(body, deadline)
         )
     except _Abandoned:
         return False
@@ -1045,28 +1102,24 @@ def has_nonconvex_integer_bilinear(
     if _over_distribution_budget(model, "integer-bilinear nonconvexity witness"):
         return False
     implied = frozenset(detect_implied_integers(model))
-    found: list[bool] = []
     try:
-        for body in _bodies(model, implied, deadline):
-            _for_each_int_bilinear(body, implied, lambda ints: found.append(True))
-            if found:
-                return True
+        return any(
+            _int_bilinear_factors(node, implied)
+            for body in _bodies(model, implied, deadline)
+            for node in _distinct_nodes(body, deadline)
+        )
     except _Abandoned:
         return False
-    return False
 
 
 def _participation(model: Model, implied, deadline: Optional[Callable[[], bool]] = None) -> dict:
     """Count, per integer factor ``(var._index, elem)``, the number of bilinear
     products it appears in — used to pick the most-shared factor to expand."""
     counts: dict[tuple[int, int], int] = {}
-
-    def tally(ints):
-        for vi, eli in ints:
-            counts[(vi._index, eli)] = counts.get((vi._index, eli), 0) + 1
-
     for body in _bodies(model, implied, deadline):
-        _for_each_int_bilinear(body, implied, tally)
+        for node, times in _reference_counts(body, deadline):
+            for vi, eli in _int_bilinear_factors(node, implied):
+                counts[(vi._index, eli)] = counts.get((vi._index, eli), 0) + times
     return counts
 
 
@@ -1088,8 +1141,9 @@ def expand_integer_products(
     indistinguishable from "nothing to do" -- ``transformations.check()``
     reported such a crash as an unchanged model (#1497; CLAUDE.md §3/§7).
 
-    ``deadline`` (a ``PresolveDeadline.abandon_hook``) is checked once per body in
-    the detection, the participation count and the rewrite; on expiry the pass
+    ``deadline`` (a ``PresolveDeadline.abandon_hook``) is checked once per body, and
+    every :data:`_WALK_STRIDE` nodes of one, in the detection, the participation count
+    and the rewrite; on expiry the pass
     abandons wholesale and returns *model* unchanged -- the partial rewrite is
     discarded, never adopted. ``telecomsp_nor_sun`` at ``time_limit=300`` was
     measured still inside this rewrite at 360 s."""
@@ -1106,6 +1160,7 @@ def expand_integer_products(
             implied=implied,
             participation=_participation(model, implied, deadline),
             multilinear=multilinear,
+            deadline=deadline,
         )
 
         # The bulk rows live only in the source's builder; linear, they need no rewrite.
@@ -1130,8 +1185,7 @@ def expand_integer_products(
         # large to solve, so discard it and keep the original model (the solver
         # falls back to the normal nonconvex path — no regression). Legitimate
         # reforms stay well under the cap (ex126x ~2x, nvs14 ~20x at 160 vars).
-        cap = max(1000, 6 * len(model._variables))
-        if len(new_model._variables) + exp.n_shared > cap:
+        if exp.over_cap():
             return model
         new_model._constraints = rebuilt + exp.aux_constraints
         _attach_warm_start_spec(model, new_model, exp)

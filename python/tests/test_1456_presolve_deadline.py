@@ -374,11 +374,11 @@ def test_solve_reports_a_pass_abandoned_mid_traversal(monkeypatch, caplog):
     """
     import discopt._relax.factorable_reform as fr
 
-    # Warm the solve path's lazy imports first, so the 0.5 s budget below is spent on
-    # the passes and not on importing them. Cold, the imports were 0.08 of the 0.12 s
-    # before the structure passes (measured locally); on a CI worker where no earlier
-    # test had imported them, the budget ran out before any pass started and the slowed
-    # scan ran 0x (#2486). Warm, the factorable pass starts 0.02 s into the solve.
+    # Warm the solve path's lazy imports first, so the budget below is spent on the
+    # passes and not on importing them: on a CI worker where no earlier test had
+    # imported them, the budget ran out before any pass started and the slowed scan ran
+    # 0x (#2486). Warm, the factorable pass starts 0.05 s into the solve, and 0.14 s under
+    # coverage, which on a CI worker was all of the 0.5 s this once had.
     _factorable_model(n=2).solve(time_limit=0.5)
 
     real = fr._find_clearable_denominator
@@ -386,14 +386,14 @@ def test_solve_reports_a_pass_abandoned_mid_traversal(monkeypatch, caplog):
 
     def slow_denominator_check(expr, model, *args):
         seen["n"] += 1
-        time.sleep(0.05)  # ~1 s over the probe model's constraints
+        time.sleep(0.05)  # ~20 s over the probe model
         return real(expr, model, *args)
 
     monkeypatch.setattr(fr, "_find_clearable_denominator", slow_denominator_check)
 
     m = _factorable_model(n=40)
     with caplog.at_level(logging.INFO, logger="discopt.solver"):
-        m.solve(time_limit=0.5)
+        m.solve(time_limit=3.0)
 
     assert seen["n"] > 1, (
         f"the slowed scan ran {seen['n']}x — the block never reached the "

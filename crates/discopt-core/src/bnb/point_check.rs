@@ -622,10 +622,13 @@ impl<'m> PointCheck<'m> {
 
     /// Whether a small move of `x` takes row `i` from `violation` to `within`: every variable
     /// by `1e-6` of itself, the way its slope of the last [`Self::gradient`] says, or by a part
-    /// of that where the function turns or ends before.
+    /// of that where the function turns or ends before, up to that end: `sqrt(t) <= 0` holds
+    /// nowhere else.
     fn repaired(&mut self, i: usize, x: &[f64], dir: f64, violation: f64, within: f64) -> bool {
         /// The least part of the move that changes a number.
         const PARTS: i32 = 16;
+        /// How often the way to where the function ends is halved.
+        const HALVINGS: usize = 45;
         let slopes: Vec<(usize, f64)> = (self.gradient(i + 1).into_iter())
             .map(|j| (j, self.grad[j]))
             .filter(|&(_, g)| g != 0.0)
@@ -633,14 +636,33 @@ impl<'m> PointCheck<'m> {
         // The sum of a linear row is exact but for rounding.
         let within = within.max(0.01 * violation);
         let mut moved = x.to_vec();
-        (0..=PARTS).any(|k| {
-            let part = ABS_TOL * 0.25f64.powi(k);
+        // `None` past the end of a domain, where there is no residual.
+        let mut holds = |part: f64| {
             for &(j, g) in &slopes {
-                moved[j] = x[j] - part * x[j].abs() * (g * dir).signum();
+                moved[j] = x[j] - part * ABS_TOL * x[j].abs() * (g * dir).signum();
             }
-            // Past the end of a domain there is no residual.
-            self.residual(i, &moved).is_some_and(|r| r * dir <= within)
-        })
+            self.residual(i, &moved).map(|r| r * dir <= within)
+        };
+        let mut end = None;
+        for k in 0..=PARTS {
+            let part = 0.25f64.powi(k);
+            match holds(part) {
+                Some(true) => return true,
+                Some(false) => {}
+                None => end = Some(part),
+            }
+        }
+        let Some(mut high) = end else { return false };
+        let mut low = high / 4.0;
+        for _ in 0..HALVINGS {
+            let part = (low + high) / 2.0;
+            match holds(part) {
+                Some(true) => return true,
+                Some(false) => low = part,
+                None => high = part,
+            }
+        }
+        false
     }
 
     /// The body of row `i` at `x` less its right-hand side, to 106 bits.
@@ -1595,6 +1617,13 @@ mod tests {
         }
         assert!(!judge(Le, -2.6, 6.0, y) && !judge(Ge, 2.6, 6.0, y));
         assert!(judge(Le, 0.0, 6.0, y) && judge(Ge, 0.0, 6.0, y));
+        // The end itself is within the move of 8.3e-7, and the root is 0 there only.
+        for beyond in [1e-10, 3e-10, 1e-9, 2e-8, 3e-7] {
+            let near = 6f64.sqrt() / 2.95 + beyond;
+            assert!(judge(Le, 0.0, 1.0, near), "{beyond}");
+            assert!(!judge(Le, -1e-4, 1.0, near), "{beyond}");
+        }
+        assert!(!judge(Le, 0.0, 1.0, 6f64.sqrt() / 2.95 + 2e-6));
         // 1e8 sqrt(6.53): 1e-6 of its slope times y is 490.
         let v = 1e8 * ((2.95f64 * 1.2).powi(2) - 6.0).sqrt();
         for off in [1.0, 50.0] {

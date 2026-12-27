@@ -252,7 +252,7 @@ def test_bilinear_row_is_not_sent_to_the_curvature_proof():
     m = _bilinear_row_model()
     assert _proofs_in_build(m) == 0
     # The old path (rule off) did send it, and the proof abstained.
-    with patch.object(U._Builder, "_constant_indefinite_bilinear_sum", lambda self, n: False):
+    with patch.object(U._Builder, "_constant_indefinite_sum", lambda self, n: False):
         assert _proofs_in_build(m) == 1
 
 
@@ -260,7 +260,7 @@ def test_bilinear_rule_keeps_the_cases_it_cannot_decide():
     import discopt._relax.uniform_relax as U
 
     seen: list[bool] = []
-    real = U._Builder._constant_indefinite_bilinear_sum
+    real = U._Builder._constant_indefinite_sum
 
     def spy(self, node):
         out = real(self, node)
@@ -269,7 +269,7 @@ def test_bilinear_rule_keeps_the_cases_it_cannot_decide():
 
     def verdicts(m, box=None):
         seen.clear()
-        with patch.object(U._Builder, "_constant_indefinite_bilinear_sum", spy):
+        with patch.object(U._Builder, "_constant_indefinite_sum", spy):
             _proofs_in_build(m, box)
         return list(seen)
 
@@ -281,14 +281,16 @@ def test_bilinear_rule_keeps_the_cases_it_cannot_decide():
     lb, ub = _box(m)
     lb[0] = ub[0] = 1.0
     assert verdicts(m, (lb, ub)) == [False]
-    # A square is on the diagonal; another nonlinear term is not affine.
+    # The Hessian of a square and a product decides it either way; another nonlinear term
+    # is not the rule's.
     m = dm.Model("sq")
     x = m.continuous("x", lb=-1.0, ub=2.0)
     y = m.continuous("y", lb=-1.0, ub=2.0)
     m.subject_to(x * x + x * y <= 3.0)
+    m.subject_to(x * x + x * y + y * y <= 5.0)
     m.subject_to(dm.exp(x) + x * y <= 9.0)
     m.minimize(x + y)
-    assert True not in verdicts(m)
+    assert verdicts(m) == [True, False, False]
 
 
 def test_indefinite_probe_skips_refinement_with_the_same_verdict():

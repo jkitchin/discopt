@@ -33,6 +33,7 @@ from typing import Any, Optional
 
 import numpy as np
 
+from discopt._relax.presolve_deadline import WalkDeadlineReached
 from discopt.modeling.core import Model, ObjectiveSense, SolveResult
 
 logger = logging.getLogger(__name__)
@@ -61,6 +62,11 @@ class Deadline:
 
     def expired(self) -> bool:
         return self.remaining() <= 0.0
+
+    def check(self) -> None:
+        """For a walk that has no answer until it ends: raise once the time is over."""
+        if self.expired():
+            raise WalkDeadlineReached(f"the time limit of {self.time_limit} s is over")
 
     def at(self) -> Optional[float]:
         """The caller's own deadline as a reading of this clock; ``None`` without one.

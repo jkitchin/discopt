@@ -59,6 +59,7 @@ from typing import TYPE_CHECKING, Any, Optional, cast
 
 import numpy as np
 
+from discopt import _dense_quadratic
 from discopt._arena_tape import (
     CHUNK_ROWS,
     ArenaDeclined,
@@ -73,6 +74,12 @@ from discopt._nl_expr_compiler import (
     compile_builder_row,
     compile_to_nl_array,
     compile_to_nl_expr,
+)
+from discopt._tape_build_cost import (
+    KEEP_TREES,
+    TermLog,
+    arena_squares,
+    stop_if_too_slow,
 )
 
 
@@ -514,6 +521,10 @@ class TapeNLPEvaluator:
         # Rows the arena lowering handed back as coefficients (#2293); `None`
         # when every row is taped.
         self._con_linear: Optional[LinearCSR] = None
+        #: What the second derivatives cost to set up (``_tape_build_cost``).
+        self._squares = 0.0
+        #: The Hessian of a dense quadratic model (``_dense_quadratic``), once asked for.
+        self._quadratic: Any = _UNSET
         # Chunks the shared problem was built in (#2324); `None` for one call.
         self._n_build_chunks: Optional[int] = None
 
@@ -531,6 +542,9 @@ class TapeNLPEvaluator:
         prep: Any = _UNSET
         if arena_tape_enabled() and pounce_takes_con_linear():
             prep = prepare_arena_tape(model)
+            if prep is not None:
+                self._squares = arena_squares(prep)
+                stop_if_too_slow(self._pounce, self._squares)
             if shared_ok and prep is not None:
                 main = self._build_chunked(prep)
                 if main is _DECLINED:
@@ -669,7 +683,8 @@ class TapeNLPEvaluator:
         # Tape each chunk as it is added where this POUNCE can and the
         # allocator gains from it, so the problem never holds every row's tree
         # either (pounce#1261; not on macOS, #2576).
-        taping = {"keep_expressions": False} if chunked_build_tapes() else {}
+        keep = self._squares >= KEEP_TREES
+        taping = {"keep_expressions": False} if chunked_build_tapes() and not keep else {}
         builder = self._pounce.NlProblemBuilder(
             self._n_variables, x_l=self._lo, x_u=self._hi, **taping
         )
@@ -683,7 +698,7 @@ class TapeNLPEvaluator:
         obj = plan.objective()
         if self._negate:
             obj = -obj
-        main = builder.build(obj, keep_expressions=False)
+        main = builder.build(obj, keep_expressions=keep)
         self._constraint_flat_sizes = np.ones(plan.n_rows, dtype=np.intp)
         self._n_constraints = plan.n_rows
         self._n_build_chunks = len(plan.plan)
@@ -748,14 +763,17 @@ class TapeNLPEvaluator:
 
         # #1903: numpy-evaluated holes (`dm.external`, the spectral norm) are
         # accepted on this walk; `_build` folds them back into x-space.
+        log = TermLog()
         with hole_sink(self._n_variables) as sink:
-            obj, cons, sizes = self._walk_tape_nodes(model)
+            obj, cons, sizes = self._walk_tape_nodes(model, log)
         self._holes = list(sink.holes)
+        self._squares = log.squares()
+        stop_if_too_slow(self._pounce, self._squares)
         return obj, cons, sizes
 
-    def _walk_tape_nodes(self, model: "Model") -> tuple[Any, list, list[int]]:
+    def _walk_tape_nodes(self, model: "Model", log: TermLog) -> tuple[Any, list, list[int]]:
         """The Python DAG walk of :meth:`_build_tape_nodes` (arena path declined)."""
-        obj = compile_to_nl_expr(model._objective_expression(), model)
+        obj = compile_to_nl_expr(model._objective_expression(), model, log)
         # A body may be ARRAY-valued -- `x <= 1` on a 3-vector is ONE Constraint
         # and THREE rows -- so fan each one out. `reshape(-1)` is C order, which is
         # exactly what the JAX evaluator concatenates
@@ -771,7 +789,7 @@ class TapeNLPEvaluator:
             pending = builder_row_of(c)
             direct = compile_builder_row(pending, model) if pending is not None else None
             if direct is None:
-                direct = compile_to_nl_array(c.body, model)
+                direct = compile_to_nl_array(c.body, model, log)
             rows = direct.reshape(-1)
             sizes.append(int(rows.size))
             cons.extend(rows.tolist())
@@ -855,7 +873,7 @@ class TapeNLPEvaluator:
             extra["con_linear"] = self._con_linear
         if pounce_takes_keep_expressions():
             # #2324 item 3: nothing here reads `NlProblem.con_expr`.
-            extra["keep_expressions"] = False
+            extra["keep_expressions"] = self._squares >= KEEP_TREES
         main = self._pounce.build_nl_problem(
             self._n_tape,
             self._obj_expr,
@@ -1172,6 +1190,9 @@ class TapeNLPEvaluator:
                 self._hole_hessian_values(x, float(obj_factor), lam_list), dtype=np.float64
             )
         if self._residual_exprs is None:
+            quadratic = self._quadratic_hessian()
+            if quadratic is not None:
+                return quadratic.values(float(obj_factor), lam_list)
             return np.asarray(
                 self._problem.hessian(self._x(x), lam=lam_list, obj_factor=float(obj_factor)),
                 dtype=np.float64,
@@ -1194,6 +1215,13 @@ class TapeNLPEvaluator:
             gn = self._gauss_newton_obj_hessian(x)
             out += factor * gn[rows, cols]
         return out
+
+    def _quadratic_hessian(self) -> Optional[_dense_quadratic.QuadraticHessian]:
+        if self._quadratic is _UNSET:
+            entries = self.hessian_structure()[0].size
+            dense = _dense_quadratic.worth_reading(self._n_variables, entries)
+            self._quadratic = _dense_quadratic.read(self) if dense else None
+        return cast("Optional[_dense_quadratic.QuadraticHessian]", self._quadratic)
 
     def evaluate_lagrangian_hessian(
         self, x: np.ndarray, obj_factor: float, lambda_: np.ndarray

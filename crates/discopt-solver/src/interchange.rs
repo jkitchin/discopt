@@ -29,7 +29,7 @@
 //! equation that defines a free variable of the objective, and of no other row, is
 //! substituted out first.
 
-use crate::poly::{exact, Monomial};
+use crate::poly::{exact, until, Monomial};
 use crate::symmetry::split;
 use discopt_core::clock;
 use discopt_core::clock::Instant;
@@ -157,7 +157,9 @@ impl Read {
         if !read.integer.contains(&true) {
             return None;
         }
-        let (goal, rest) = split(model, model.objective)?;
+        let _until = until(deadline);
+        let mut work = 0;
+        let (goal, rest) = split(model, model.objective, &mut work)?;
         rest.into_iter().for_each(|j| read.pinned[j] = true);
         let turn = match model.objective_sense {
             ObjectiveSense::Minimize => Q::one(),
@@ -169,7 +171,7 @@ impl Read {
             if clock::over(deadline) {
                 return None;
             }
-            let (p, rest) = split(model, c.body)?;
+            let (p, rest) = split(model, c.body, &mut work)?;
             size += p.0.len();
             if size > MAX_SIZE {
                 return None;

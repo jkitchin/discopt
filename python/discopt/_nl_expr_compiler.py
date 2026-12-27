@@ -84,6 +84,7 @@ from typing import Any, Optional, cast
 import numpy as np
 
 from discopt._flat_index import resolve_scalar_slot
+from discopt._tape_build_cost import SQUARE, TermLog
 from discopt.modeling.core import (
     BinaryOp,
     Constant,
@@ -132,12 +133,14 @@ _MAX_TAPE_NODES = 2_000_000
 
 
 class _Budget:
-    """Running count of materialized tape nodes, shared across one lowering."""
+    """Running count of materialized tape nodes, shared across one lowering, with the log
+    of its nonlinear operations if the caller wants one."""
 
-    __slots__ = ("count",)
+    __slots__ = ("count", "log")
 
-    def __init__(self) -> None:
+    def __init__(self, log: Optional[TermLog] = None) -> None:
         self.count = 0
+        self.log = log
 
     def charge(self, n: int, what: str) -> None:
         self.count += int(n)
@@ -269,7 +272,9 @@ def _static_scalar_slot(expr: IndexExpression, model: Model) -> int | None:
     return resolve_scalar_slot(expr, model)
 
 
-def compile_to_nl_array(expr: Expression, model: Model) -> np.ndarray:
+def compile_to_nl_array(
+    expr: Expression, model: Model, log: Optional[TermLog] = None
+) -> np.ndarray:
     """Compile ``expr`` to a numpy object array of ``pounce.NlExpr`` tape nodes.
 
     The array carries ``expr``'s own shape (0-d for a scalar), and each element
@@ -278,7 +283,8 @@ def compile_to_nl_array(expr: Expression, model: Model) -> np.ndarray:
 
     ``result.reshape(-1)`` is the row order the JAX evaluator concatenates
     (``jnp.reshape(body, (-1,))``), which is what makes an array-valued constraint
-    body's rows line up across the two backends.
+    body's rows line up across the two backends. ``log`` collects the nonlinear
+    operations (:mod:`discopt._tape_build_cost`).
 
     Raises:
         UnsupportedForTape: if the DAG contains a node with no tape equivalent.
@@ -290,10 +296,10 @@ def compile_to_nl_array(expr: Expression, model: Model) -> np.ndarray:
     # k references must be built once, or a linear DAG lowers in time exponential
     # in its sharing depth (the same trap `dag_compiler` documents as issue #383).
     memo: dict[int, Any] = {}
-    return _lower(expr, model, E, memo, _Budget())
+    return _lower(expr, model, E, memo, _Budget(log))
 
 
-def compile_to_nl_expr(expr: Expression, model: Model) -> Any:
+def compile_to_nl_expr(expr: Expression, model: Model, log: Optional[TermLog] = None) -> Any:
     """:func:`compile_to_nl_array` for a scalar ``expr``, returning the bare node.
 
     An array-valued ``expr`` is refused here rather than silently reduced: the
@@ -301,7 +307,7 @@ def compile_to_nl_expr(expr: Expression, model: Model) -> Any:
     residual) each need exactly one scalar, and picking an element or a sum for
     them would compute a different function.
     """
-    arr = compile_to_nl_array(expr, model)
+    arr = compile_to_nl_array(expr, model, log)
     if arr.size != 1:
         raise UnsupportedForTape(
             f"expression is array-valued (shape {arr.shape}); this caller needs a scalar"
@@ -539,14 +545,19 @@ def _lower_uncached(
             return cast(np.ndarray, left + right)
         if op == "-":
             return cast(np.ndarray, left - right)
-        if op == "*":
-            return cast(np.ndarray, left * right)
-        if op == "/":
-            return cast(np.ndarray, left / right)
+        if op in ("*", "/"):
+            built = left * right if op == "*" else left / right
+            if budget.log is not None:
+                budget.log.add(np.size(built), left, right, over=op == "/")
+            return cast(np.ndarray, built)
         if op == "**":
             # Elementwise through `_pow` rather than `left**right`, so a constant
             # 0.5 exponent gets `_sqrt`'s honest edge derivative (#1491).
-            return _map(lambda a, b: _pow(E, a, b), left, right)
+            built = _map(lambda a, b: _pow(E, a, b), left, right)
+            if budget.log is not None:
+                square = isinstance(expr.right, Constant) and np.all(expr.right.value == 2)
+                budget.log.add(np.size(built) * (SQUARE if square else 1.0), built)
+            return built
         raise UnsupportedForTape(f"binary operator {op!r}")
 
     if isinstance(expr, UnaryOp):
@@ -559,7 +570,10 @@ def _lower_uncached(
         raise UnsupportedForTape(f"unary operator {op!r}")
 
     if isinstance(expr, FunctionCall):
-        return _lower_function(expr, E, [rec(a) for a in expr.args], budget)
+        built = _lower_function(expr, E, [rec(a) for a in expr.args], budget)
+        if budget.log is not None:
+            budget.log.add(np.size(built), built)
+        return built
 
     if isinstance(expr, SumExpression):
         # An ARRAY reduction (``jnp.sum(operand, axis=...)``), not a list of scalar
@@ -621,7 +635,11 @@ def _lower_uncached(
 
     if isinstance(expr, MatMulExpression):
         # The charge is inside `_matmul`, where the contracted dimension is known.
-        return _matmul(rec(expr.left), rec(expr.right), E, budget)
+        left, right = rec(expr.left), rec(expr.right)
+        built = _matmul(left, right, E, budget)
+        if budget.log is not None:
+            budget.log.add(np.size(built) * left.shape[-1], left, right)
+        return built
 
     if isinstance(expr, CustomCall):
         # A `dm.external` block carries its OWN numpy value/Jacobian/Hessian, so

@@ -21,7 +21,7 @@ import discopt._rust as _rust
 import discopt.modeling as dm
 import numpy as np
 import pytest
-from discopt import _timing
+from discopt import _setup_clock, _timing
 from discopt._relax.convexity.rules import _run_with_deep_recursion
 
 pytestmark = pytest.mark.smoke
@@ -126,7 +126,9 @@ def test_pounce_lp_ipm_time_is_charged_to_pounce(monkeypatch):
     assert r.rust_time >= r.pounce_time > 0.0
 
 
-def test_lp_time_limit_is_not_blamed_on_a_missing_envelope(caplog):
+def test_lp_time_limit_is_not_blamed_on_a_missing_envelope(caplog, monkeypatch):
+    # The message of a solve that the limit ends in the LP, and not in the set-up.
+    monkeypatch.setattr(_setup_clock, "FREE_WORK", np.inf)
     rng = np.random.default_rng(0)
     m = dm.Model("w")
     x = m.continuous("x", shape=(4000,), lb=0, ub=1)

@@ -54,6 +54,22 @@ def function_domains_enabled() -> bool:
     )
 
 
+def domain_clip_enabled() -> bool:
+    """``DISCOPT_DOMAIN_CLIP`` (#2942): relax a function over the part of its argument's
+    range where it has a value. Default ON (performance-plan section 277); ``0`` gives a
+    function whose argument reaches past the edge no envelope and no range, as before.
+
+    A point past the edge is infeasible whatever the rest of the model says, so nothing is
+    cut off. Without it the bound of ``min x + 2 y, log(x + y + 4) >= 1.5`` over ``[-3, 3]^2``
+    never moves: some box always holds a piece of the line ``x + y + 4 = 0``. The Rust
+    kernel reads the same switch (``mccormick_patch::domain_clip_enabled``).
+    """
+    value = os.environ.get("DISCOPT_DOMAIN_CLIP", "1").strip()
+    if value not in ("", "0", "1"):
+        raise ValueError(f"DISCOPT_DOMAIN_CLIP={value!r} is not recognized (0|1)")
+    return value != "0"
+
+
 def _domain_args(node: Expression) -> list[tuple[Expression, float, float]]:
     """``(argument, lo, hi)`` for each argument ``node`` requires in ``[lo, hi]``."""
     if isinstance(node, FunctionCall):

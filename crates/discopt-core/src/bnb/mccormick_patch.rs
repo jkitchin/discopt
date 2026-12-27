@@ -905,6 +905,21 @@ pub(crate) fn half_open_range_enabled() -> bool {
     })
 }
 
+/// `DISCOPT_DOMAIN_CLIP` (#2942): relax an atom of a form over the part of the form's
+/// range where it has a value. Default ON (performance-plan section 277); `0` gives it no
+/// envelope and no range on a box that reaches past the edge, as before.
+pub(crate) fn domain_clip_enabled() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| match std::env::var("DISCOPT_DOMAIN_CLIP") {
+        Err(_) => true,
+        Ok(v) => match v.trim() {
+            "" | "1" => true,
+            "0" => false,
+            other => panic!("DISCOPT_DOMAIN_CLIP={other:?} is not recognized (0|1)"),
+        },
+    })
+}
+
 /// #2421: aux bounds of `w = atom(t)` for `t in [t_lo, t_hi]`, outward widened.
 /// `(-inf, inf)` where the image is not finite or `t` leaves the atom's domain;
 /// the caller intersects only finite ends.
@@ -973,6 +988,10 @@ pub fn univariate_t_aux_bounds(t_lo: f64, t_hi: f64, atom: Univariate) -> (f64, 
         _ => true,
     };
     if !dom_lo {
+        // Up to the edge, where the logarithm falls without end, it still has its largest value.
+        if t_lo == 0.0 && t_hi > 0.0 && domain_clip_enabled() {
+            return crate::bnb::spatial_build::atom_range(atom, (t_lo, t_hi));
+        }
         return open;
     }
     // Every atom here is monotone on its domain: the image is the endpoints'.
@@ -2572,7 +2591,8 @@ mod tests {
 
     /// Where `_emit_1d` emits nothing (no curvature verdict, a degenerate box, an
     /// endpoint outside the domain or past `_BIG`), so does the kernel; and the
-    /// aux enclosure refuses a box the atom is undefined on.
+    /// aux enclosure refuses a box that reaches out of the atom's domain, which
+    /// `UniTerm::t_interval` has cut off by then.
     #[test]
     fn kind5_atoms_decline_where_emit_1d_does() {
         // tanh straddling its inflection: `_curv_by_sign` abstains.
@@ -2585,7 +2605,9 @@ mod tests {
         assert!(univariate_rows(0, 1, 1.0, 0.0, 0.0, 50.0, Univariate::Exp).is_none());
         // pinned box.
         assert!(univariate_rows(0, 1, 1.0, 0.0, 2.0, 2.0, Univariate::Exp).is_none());
-        assert!(aux1(Univariate::Log, 1.0, 0.0, 0.0, 2.0).is_none());
+        // The logarithm has no least value on `[0, 2]`, but a largest one (#2942).
+        let (lo, hi) = aux1(Univariate::Log, 1.0, 0.0, 0.0, 2.0).unwrap();
+        assert!(lo == f64::NEG_INFINITY && hi >= 2f64.ln() && hi < 2f64.ln() + 1e-12);
         assert!(aux1(Univariate::XLogX, 1.0, 0.0, -0.5, 2.0).is_none());
         // A half-open box has no rows, but it has a range (#2610).
         let (lo, hi) = aux1(Univariate::Exp, 1.0, 0.0, f64::NEG_INFINITY, 1.0).unwrap();

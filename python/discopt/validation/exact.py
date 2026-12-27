@@ -36,6 +36,7 @@ floating-point judgement.
 from __future__ import annotations
 
 import math
+import sys
 from fractions import Fraction
 from typing import Optional
 
@@ -45,6 +46,8 @@ import numpy as np
 MAX_NODES = 4096
 #: Largest integer exponent expanded exactly.
 MAX_POW = 64
+#: The least positive double: no argument of a function is nearer to the end of its domain.
+_LEAST = math.ulp(0.0)
 
 _Interval = tuple[Fraction, Fraction]
 
@@ -480,11 +483,15 @@ def row_count(body) -> Optional[int]:
         return None
 
 
-def _enclose(model, body, lo, hi, with_grad: bool, row: int = 0, shift=None) -> Optional[_Node]:
+def _enclose(
+    model, body, lo, hi, with_grad: bool, row: int = 0, shift=None, defined: bool = False
+) -> Optional[_Node]:
     """The :class:`_Node` of element ``row`` (C order) of ``body`` over the flat box
     ``[lo, hi]`` (``+ shift``, exactly, when given: see :class:`RowSource`), or
-    ``None`` when it is not evaluated here (see the module note)."""
+    ``None`` when it is not evaluated here (see the module note). With ``defined``, over
+    the points of the box where the body has a value, and with no error bound."""
     from discopt._relax.convexity.interval import Interval
+    from discopt._relax.function_domains import CLOSED_DOMAINS
     from discopt.modeling.core import (
         BinaryOp,
         Constant,
@@ -498,6 +505,7 @@ def _enclose(model, body, lo, hi, with_grad: bool, row: int = 0, shift=None) -> 
         Variable,
         VarType,
     )
+    from discopt.validation.domains import _INFINITE_END
     from discopt.validation.feasibility import FEASIBLE_DISTANCE_TOL
 
     lo = np.asarray(lo, dtype=np.float64)
@@ -568,7 +576,22 @@ def _enclose(model, body, lo, hi, with_grad: bool, row: int = 0, shift=None) -> 
         data = _under((a.data, b.iv[0]), (b.data, a.iv[0]))
         return _Node(_mul(a.iv, b.iv), a.err + b.err + 1, a.mag * b.mag, grad, data)
 
+    def within(a: _Node, least, most) -> _Node:
+        """``a`` where it is in ``[least, most]``, the domain of what is applied to it."""
+        iv = max(a.iv[0], _frac(least)), min(a.iv[1], _frac(most))
+        if iv[0] > iv[1]:
+            raise _NotExact  # nowhere
+        return _Node(iv, a.err, a.mag, a.grad, a.data)
+
+    def nonzero(a: _Node) -> _Node:
+        """A divisor of one sign where it is not 0."""
+        if a.iv[0] == 0:
+            return within(a, _LEAST, max(a.iv[1], _LEAST))
+        return within(a, min(a.iv[0], -_LEAST), -_LEAST) if a.iv[1] == 0 else a
+
     def div(a: _Node, b: _Node) -> _Node:
+        if defined:
+            b = nonzero(b)
         if b.iv[0] <= 0 <= b.iv[1]:
             raise _NotExact
         inv = (1 / b.iv[1], 1 / b.iv[0])
@@ -595,6 +618,8 @@ def _enclose(model, body, lo, hi, with_grad: bool, row: int = 0, shift=None) -> 
         return _Node((Fraction(0), max(-a.iv[0], a.iv[1])), a.err, a.mag, g, a.data)
 
     def power(base: _Node, n: int) -> _Node:
+        if defined and n < 0:
+            return div(const(1.0), power(base, -n))
         iv = _pow(base.iv, n)
         if n == 0:
             return _Node(iv, 0, Fraction(1), {} if with_grad else None)
@@ -620,6 +645,12 @@ def _enclose(model, body, lo, hi, with_grad: bool, row: int = 0, shift=None) -> 
         rounding of the argument (``|f'| * err``) plus the call's own."""
         moves[0] = True
         value, slope = _func_table()[name]
+        if defined and name in CLOSED_DOMAINS:
+            least, most = CLOSED_DOMAINS[name][0]
+            below, above = _INFINITE_END.get(name, (False, False))
+            least = math.nextafter(least, math.inf) if below else least
+            most = math.nextafter(most, -math.inf) if above else most
+            a = within(a, least, min(most, sys.float_info.max))
         u_lo, u_hi = _float_outward(a.iv)
         with np.errstate(all="ignore"):
             try:
@@ -629,7 +660,7 @@ def _enclose(model, body, lo, hi, with_grad: bool, row: int = 0, shift=None) -> 
                 raise _NotExact from exc
             iv = (_frac(float(y.lo)), _frac(float(y.hi)))
             mag = _absmax(iv)
-            carried = a.err > 0 and a.mag > 0
+            carried = a.err > 0 and a.mag > 0 and not defined
             if not (with_grad or carried or a.data):
                 return _Node(iv, a.err + FUNC_OPS, mag, None)
             try:
@@ -652,6 +683,8 @@ def _enclose(model, body, lo, hi, with_grad: bool, row: int = 0, shift=None) -> 
 
     def real_power(base: _Node, p: _Node) -> _Node:
         """``base ** p`` for a non-integer or varying ``p``: ``exp(p log base)``."""
+        if defined:
+            base = within(base, 0.0 if p.iv[0] > 0 else _LEAST, sys.float_info.max)
         if base.iv[0] > 0:
             return func("exp", mul(p, func("log", base)))
         # ``0 ** p`` is 0 for p > 0, and ``t ** p`` increases on t >= 0.
@@ -673,7 +706,7 @@ def _enclose(model, body, lo, hi, with_grad: bool, row: int = 0, shift=None) -> 
                 slope = (Fraction(0), math.inf)
                 singular[0] = True
             grad = _scale_grads(base.grad, slope)
-        if q < 1 and base.err > 0 and base.mag > 0:
+        if q < 1 and base.err > 0 and base.mag > 0 and not defined:
             raise _NotExact  # unbounded amplification of the base's rounding at 0
         return _Node((Fraction(0), top.iv[1]), top.err, top.mag, grad)
 
@@ -815,6 +848,14 @@ def exact_interval(model, body, lo, hi, row: int = 0, shift=None) -> Optional[_I
     here (see the module note). With ``lo == hi`` it is the exact value of a rational
     row, and an interval a few ulps wide when the row holds a function call."""
     node = _enclose(model, body, lo, hi, with_grad=False, row=row, shift=shift)
+    return None if node is None else node.iv
+
+
+def range_where_defined(model, body, lo, hi, row: int = 0, shift=None) -> Optional[_Interval]:
+    """:func:`exact_interval` over the points of the box where ``body`` has a value, taken
+    for arguments that are doubles: ``log`` ends at the logarithm of the least positive one.
+    ``None`` also where a divisor has either sign, so that the quotient has any size."""
+    node = _enclose(model, body, lo, hi, with_grad=False, row=row, shift=shift, defined=True)
     return None if node is None else node.iv
 
 

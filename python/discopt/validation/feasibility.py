@@ -908,6 +908,8 @@ def _sparse_row_scales_checked(J, xw: np.ndarray) -> tuple[np.ndarray, bool]:
 #: The last of the moves that :func:`moves_repair` tries is this power of a quarter of the
 #: first, the least part of ``1e-6`` of a number that changes it.
 MOVE_PARTS = 16
+#: How often :func:`moves_repair` halves the way to where a function ends.
+END_HALVINGS = 45
 
 
 def moves_repair(
@@ -925,7 +927,8 @@ def moves_repair(
 
     The move is the one that :func:`jacobian_row_scales` allows for: every column by
     ``reach`` of itself, the way its slope says, or by a part of that where the function
-    turns or its domain ends before. ``J_rows`` is the Jacobian of ``rows``, ``way`` is 1 where
+    turns or its domain ends before, up to that end: ``sqrt(t) <= 0`` holds nowhere else.
+    ``J_rows`` is the Jacobian of ``rows``, ``way`` is 1 where
     the body must fall and -1 where it must rise, and a row is repaired once its violation
     ``viol`` is at most ``within`` or a hundredth of itself: a move in a linear row is exact
     but for rounding.
@@ -954,16 +957,32 @@ def moves_repair(
                 later.append(i)
         step = reach * np.abs(x) * np.where(np.isnan(moves), 0.0, moves)
         group = np.array(here)
-        for part in range(MOVE_PARTS + 1):
+
+        def repaired(at: np.ndarray, part: float) -> tuple[np.ndarray, np.ndarray]:
+            """Which rows ``at`` hold after ``part`` of the move, and which have a value."""
             with np.errstate(all="ignore"):
-                g = np.asarray(
-                    evaluator.evaluate_constraints(x + 0.25**part * step), dtype=np.float64
-                )
-                # A row without a value there is not repaired.
-                done[group] |= way[group] * (g[rows[group]] - rhs[group]) <= enough[group]
+                g = np.asarray(evaluator.evaluate_constraints(x + part * step), dtype=np.float64)
+                value = way[at] * (g[rows[at]] - rhs[at])
+            defined = np.isfinite(value)
+            return defined & (value <= enough[at]), defined
+
+        end = np.full(len(rows), np.nan)  # the least part without a value
+        for k in range(MOVE_PARTS + 1):
+            now, defined = repaired(group, 0.25**k)
+            end[group[~defined]] = 0.25**k
+            done[group] |= now
             group = group[~done[group]]
             if group.size == 0:
                 break
+        for i in group[np.isfinite(end[group])]:
+            low, high = end[i] / 4, end[i]
+            for _ in range(END_HALVINGS):
+                part = (low + high) / 2
+                now, defined = repaired(np.array([i]), part)
+                if now[0]:
+                    done[i] = True
+                    break
+                low, high = (part, high) if defined[0] else (low, part)
         left = later
     return done
 
@@ -1342,8 +1361,10 @@ def _row_verdicts(
         _rejudge_exactly(
             model, x_flat, evaluator, rows, caps, g[rows], noise, failed, viol, allowed
         )
-    # What the slopes alone allow must be so.
+    # What the slopes alone allow must be so: a small move repairs the row, and one that
+    # stays in the bounds can.
     plain = ABS_TOL * anchor
+    beyond = None
     trusted = suspect[~failed[suspect] & (viol[suspect] > plain[suspect])]
     if trusted.size:
         repaired = moves_repair(
@@ -1360,8 +1381,10 @@ def _row_verdicts(
         failed[bad], allowed[bad] = True, plain[bad]
         beyond = np.zeros(n_rows, dtype=bool)
         beyond[bad] = True
-        return _RowVerdicts(failed, viol, allowed, True, None, rounding, beyond)
-    return _RowVerdicts(failed, viol, allowed, scaled=True, rounding=rounding)
+    steep = np.nonzero(judged & ~failed & (viol > plain))[0]
+    if steep.size:
+        _refuse_out_of_reach(model, x_flat, evaluator, steep, g, anchor, layout, failed, allowed)
+    return _RowVerdicts(failed, viol, allowed, True, None, rounding, beyond)
 
 
 def _recentred_reach(evaluator, rows: np.ndarray) -> np.ndarray:
@@ -1481,6 +1504,82 @@ def _rows_that_hold(
         agrees = np.abs(residual - signed) <= noise + SMALL_ROW_ABS_FLOOR
         held = agrees & (over + error <= most)
     return held, over, most
+
+
+def _has_curved_term(body) -> bool:
+    """Whether ``body`` holds a function, a divisor or a power that is no polynomial."""
+    from discopt.modeling.core import BinaryOp, FunctionCall
+    from discopt.validation.domains import _children, _const
+
+    stack = [body]
+    while stack:
+        e = stack.pop()
+        if isinstance(e, FunctionCall):
+            return True
+        if isinstance(e, BinaryOp) and e.op in ("/", "**"):
+            other = _const(e.right)
+            if other is None:
+                return True
+            if e.op == "**" and not np.all((other >= 0) & (other == np.floor(other))):
+                return True
+        stack.extend(_children(e))
+    return False
+
+
+def _refuse_out_of_reach(
+    model, x_flat, evaluator, rows, g, anchor, layout: ColumnLayout, failed, allowed
+) -> None:
+    """Fail those of ``rows`` that hold at no point near ``x_flat`` (#2942).
+
+    They miss by more than ``ABS_TOL * anchor`` and passed for their scale ``|J_ij x_j|``:
+    a move of ``ABS_TOL |x_j|`` closes the miss, by the tangent. The tangent says nothing at
+    the end of a domain. ``sqrt(u) x + 0.3 y >= 2.26`` at ``u = 1e-16`` has a slope of 1e8
+    and was held to 100, so a point that misses it by 2.6 was certified optimal, and so was
+    one where ``log(u)`` is -37 and the row asks for -1. So the row is enclosed over that
+    move of all the columns, where it has a value
+    (:func:`~discopt.validation.exact.range_where_defined`), and fails if the whole
+    enclosure misses. A row that cannot be enclosed keeps its verdict, and so does a
+    polynomial, whose tangent is right to the size of the move.
+    """
+    from bisect import bisect_right
+    from fractions import Fraction
+
+    from discopt.validation.exact import _resolve, range_where_defined, row_count
+
+    x = np.asarray(x_flat, dtype=np.float64)
+    if layout.lb.size != x.size:
+        return
+    move = np.where(layout.is_int, 0.0, ABS_TOL * np.maximum(1.0, np.abs(x)))
+    # In the bounds, or no further out than the point is.
+    lo = np.minimum(x, np.maximum(x - move, layout.lb))
+    hi = np.maximum(x, np.minimum(x + move, layout.ub))
+    row_map = [entry for entry in evaluator.constraint_row_map() if entry[1] > entry[0]]
+    starts = [entry[0] for entry in row_map]
+    curved: dict[int, bool] = {}
+    for r in rows.tolist():
+        at = bisect_right(starts, r) - 1
+        if at < 0 or r >= row_map[at][1]:
+            continue
+        start, stop, con = row_map[at]
+        body = getattr(con, "body", None)
+        rhs = float(getattr(con, "rhs", 0.0) or 0.0)
+        if body is None or not math.isfinite(rhs):
+            continue
+        if at not in curved:
+            curved[at] = row_count(body) == stop - start and _has_curved_term(body)
+        if not curved[at]:
+            continue
+        src = _resolve(model, con)
+        near = range_where_defined(src[0], src[1], lo, hi, r - start, src[2])
+        tol = Fraction(ABS_TOL * float(anchor[r]))
+        # A body that presolve has rewritten is not the evaluator's (see _rejudge_exactly).
+        if near is None or not near[0] - tol <= Fraction(float(g[r])) <= near[1] + tol:
+            continue
+        sense = _sense_str(con)
+        below = sense in ("<=", "==") and near[0] - Fraction(rhs) > tol
+        above = sense in (">=", "==") and Fraction(rhs) - near[1] > tol
+        if below or above:
+            failed[r], allowed[r] = True, float(tol)
 
 
 def _rejudge_exactly(

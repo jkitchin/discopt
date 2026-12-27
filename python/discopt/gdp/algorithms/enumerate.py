@@ -27,8 +27,9 @@ from __future__ import annotations
 
 import itertools
 import math
-from typing import Any, Iterator, Optional
+from typing import Any, Callable, Iterable, Iterator, Optional
 
+from discopt._relax.presolve_deadline import WalkDeadlineReached
 from discopt.gdp.algorithms.base import GDPAlgorithm
 from discopt.gdp.algorithms.init import GDPSpace
 from discopt.gdp.tree import DisjunctionNode, DisjunctNode
@@ -38,17 +39,18 @@ from discopt.modeling.core import Model, SelectorCardinality
 MAX_CONFIGURATIONS = 10_000
 
 
-def _choices(node: DisjunctionNode) -> list[list[DisjunctNode]]:
-    """The disjuncts ``node`` may select together, as lists."""
+def _choices(node: DisjunctionNode) -> Iterable[list[DisjunctNode]]:
+    """The disjuncts ``node`` may select together, as lists. An OR of ``n`` disjuncts has
+    ``2**n - 1`` of them, so they are made one at a time."""
     card = node.semantics.cardinality
     if card is SelectorCardinality.EXACTLY_ONE:
         return [[d] for d in node.disjuncts]
     if card is SelectorCardinality.AT_LEAST_ONE:
-        return [
+        return (
             list(sub)
             for k in range(1, len(node.disjuncts) + 1)
             for sub in itertools.combinations(node.disjuncts, k)
-        ]
+        )
     raise NotImplementedError(
         f"enumerate: disjunction {node.name!r} has cardinality {card.value}, which a "
         "configuration (one selection per disjunction) cannot represent"
@@ -72,13 +74,17 @@ def _count(node: DisjunctionNode) -> int:
     return 0
 
 
-def _configurations(node: DisjunctionNode) -> Iterator[list[DisjunctNode]]:
+def _configurations(
+    node: DisjunctionNode, poll: Optional[Callable[[], None]] = None
+) -> Iterator[list[DisjunctNode]]:
     if node.kind == "implication":
         yield []
         return
     for chosen in _choices(node):
-        nested = [_configurations(c) for d in chosen for c in d.children]
+        nested = [_configurations(c, poll) for d in chosen for c in d.children]
         for parts in itertools.product(*[list(g) for g in nested]):
+            if poll is not None:
+                poll()
             yield chosen + [d for part in parts for d in part]
 
 
@@ -127,30 +133,23 @@ class Enumerate(GDPAlgorithm):
             iteration_limit=iteration_limit,
             **kw,
         )
-        from discopt.gdp.propagate import LogicChecker, count_pruned, pruned_configurations
+        from discopt.gdp.propagate import LogicChecker, pruned_configurations
 
         self.n_configurations_raw = count_configurations(self.space)
         self.propagate = bool(propagate)
-        if self.propagate:
-            self.checker: Optional[LogicChecker] = LogicChecker(self.space)
-            kept = count_pruned(self.space, max_configurations, self.checker)
-        else:
-            self.checker = None
-            raw = self.n_configurations_raw
-            kept = raw if raw <= max_configurations else None
-        if kept is None:
-            raise ValueError(
-                f"enumerate: the GDP has more than max_configurations={max_configurations} "
-                f"configurations ({self.n_configurations_raw} before logic propagation); "
-                "raise the limit or use gdp_method='ric', 'gloa' or 'loa' (enumerate "
-                "never truncates)"
-            )
-        self.n_configurations = kept
+        self.checker: Optional[LogicChecker] = LogicChecker(self.space) if self.propagate else None
         self._todo: Iterator[list[DisjunctNode]] = (
-            pruned_configurations(self.space, self.checker)
+            pruned_configurations(self.space, self.checker, self.deadline.check)
             if self.checker is not None
             else configurations(self.space)
         )
+        #: ``None`` where the time was over before they were counted: not known to be too
+        #: many, so not refused. :meth:`run` then ends before the first one.
+        self.n_configurations: Optional[int] = None
+        try:
+            self.n_configurations = self._count_or_refuse(max_configurations)
+        except WalkDeadlineReached:
+            pass
         #: Each solved configuration's bound (minimization convention): ``+inf``
         #: when certified infeasible, ``None`` when there is no valid bound.
         self.config_bounds: list[Optional[float]] = []
@@ -159,10 +158,30 @@ class Enumerate(GDPAlgorithm):
         #: Configurations re-solved without the cutoff (no proof under it).
         self.n_cutoff_retried = 0
 
+    def _count_or_refuse(self, cap: int) -> int:
+        from discopt.gdp.propagate import count_pruned
+
+        kept: Optional[int] = self.n_configurations_raw
+        if self.checker is not None:
+            kept = count_pruned(self.space, cap, self.checker, self.deadline.check)
+        if kept is None or kept > cap:
+            raise ValueError(
+                f"enumerate: the GDP has more than max_configurations={cap} "
+                f"configurations ({self.n_configurations_raw} before logic propagation); "
+                "raise the limit or use gdp_method='ric', 'gloa' or 'loa' (enumerate "
+                "never truncates)"
+            )
+        return kept
+
     def iterate(self) -> bool:
         from discopt.gdp.algorithms.subproblem import solve_subproblem
 
-        selection = next(self._todo, None)
+        try:
+            selection = next(self._todo, None)
+        except WalkDeadlineReached:
+            # There may be more of them: no bound, and not the end of the search space.
+            self.stop_detail = "time_limit"
+            return False
         if selection is None:
             self._finish()
             return False
@@ -253,7 +272,7 @@ class Enumerate(GDPAlgorithm):
 
     def extra_stats(self) -> dict[str, Any]:
         return {
-            "n_configurations": int(self.n_configurations),
+            "n_configurations": self.n_configurations,
             "n_configurations_raw": int(self.n_configurations_raw),
             "n_configurations_solved": len(self.config_bounds),
             "n_cutoff_dominated": int(self.n_cutoff_dominated),
