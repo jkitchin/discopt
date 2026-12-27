@@ -11,6 +11,8 @@ on:
       - "docs/**"
       - "python/discopt/**"
       - "crates/discopt-wasm/**"
+      # docs/oximo.md shows parts of these.
+      - "crates/oximo-discopt/examples/**"
       - ".github/workflows/docs.yml"
   # Keep a manual button so the site can be republished without a docs commit
   # (e.g. after a Pages settings change or a failed deploy).
