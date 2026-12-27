@@ -472,12 +472,12 @@ fn entries(
 /// factors: `python/discopt/solvers/_dense_rows.py` has the reason for each and the same
 /// limits. A variable of the environment stands.
 fn schedule(nlp: &mut NlTnlp) -> Vec<(&'static str, &'static str)> {
-    let unset = |name: &str| std::env::var_os(name).is_none();
     let mut out = vec![];
-    if unset("POUNCE_FERAL_EARLY_ASSEMBLY") {
+    if std::env::var_os("POUNCE_FERAL_EARLY_ASSEMBLY").is_none() {
         out.push(("feral_early_assembly", "wide_parents"));
     }
-    if unset("POUNCE_FERAL_MIN_PAR_FLOPS") && held_blocks(nlp) > HELD_BLOCKS_MAX {
+    let free = std::env::var_os("POUNCE_FERAL_MIN_PAR_FLOPS").is_none();
+    if free && held_blocks(nlp) > HELD_BLOCKS_MAX {
         out.push(("feral_min_par_flops", "1e19"));
     }
     out

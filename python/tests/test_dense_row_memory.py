@@ -156,9 +156,13 @@ print((peak() - before) * (1 if sys.platform == "darwin" else 1024))
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="no resource module")
-@pytest.mark.parametrize("size", [(240, 1500), (1000, 300)], ids=["light", "heavy"])
-def test_the_blocks_are_not_held(size):
+@pytest.mark.parametrize(
+    "size, share",
+    [((240, 1500), 0.9), ((1000, 300), 0.25)],  # 0.5 and 0.12; held, 1.5 and 0.4 to 0.7
+    ids=["light", "heavy"],
+)
+def test_the_blocks_are_not_held(size, share):
     rows, columns = size
     held = 4 * columns * rows**2
     used = int(_python(PEAK.format(size=size), OPENBLAS_NUM_THREADS="1"))
-    assert used < 0.6 * held
+    assert used < share * held
