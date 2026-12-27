@@ -132,6 +132,12 @@ impl F {
     }
 }
 
+/// For `t < -10`, by Laplace's continued fraction: `normcdf` itself is 0 from -38.5 down.
+fn ln_normcdf(t: f64) -> f64 {
+    let below = (1..=60).rev().fold(-t, |rest, k| -t + f64::from(k) / rest);
+    -0.5 * t * t - (below * std::f64::consts::TAU.sqrt()).ln()
+}
+
 impl E {
     pub fn f(f: F, e: E) -> E {
         E::F(f, Box::new(e))
@@ -151,7 +157,11 @@ impl E {
             E::Mul(p) => p.iter().map(|e| e.at(x)).product(),
             E::Div(a, b) => a.at(x) / b.at(x),
             E::Pow(a, p) => a.at(x).powf(*p),
-            E::PowOf(a, b) => a.at(x).powf(b.at(x)),
+            // `powf` has a value for NaN to the power of 0.
+            E::PowOf(a, b) => match a.at(x) {
+                t if t.is_nan() => t,
+                t => t.powf(b.at(x)),
+            },
             E::SignPow(a, p) => match a.at(x) {
                 0.0 => 0.0,
                 t => t.signum() * t.abs().powf(*p),
@@ -163,6 +173,13 @@ impl E {
             E::Atan2(a, b) => a.at(x).atan2(b.at(x)),
             E::Min(a, b) => least(a.at(x), b.at(x), 1.0),
             E::Max(a, b) => least(a.at(x), b.at(x), -1.0),
+            E::F(f @ (F::Log | F::Log2 | F::Log10), a) => {
+                let base = f.at(std::f64::consts::E);
+                match &**a {
+                    E::F(F::NormCdf, t) if t.at(x) < -10.0 => ln_normcdf(t.at(x)) * base,
+                    _ => f.at(a.at(x)),
+                }
+            }
             E::F(f, a) => f.at(a.at(x)),
         }
     }
@@ -503,7 +520,8 @@ impl Spec {
         let mut with = |change: &dyn Fn(&mut Spec)| {
             let mut s = self.clone();
             change(&mut s);
-            if s != *self {
+            // Bounds that cross are no model in oximo.
+            if s != *self && s.vars.iter().all(|v| v.lo <= v.hi) {
                 out.push(s);
             }
         };

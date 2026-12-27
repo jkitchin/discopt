@@ -245,15 +245,22 @@ fn evidence(spec: &Spec, seen: &[Vec<f64>], seed: u64) -> Vec<Vec<f64>> {
 /// Check what one solver claims.
 fn audit(spec: &Spec, c: &Claim, gaps: (f64, f64), proof: &[Vec<f64>], out: &mut Vec<Finding>) {
     let sign = if spec.maximize { -1.0 } else { 1.0 };
+    for x in &c.points {
+        let off = spec.violation(x, false);
+        // Out there numbers are further apart than the tolerance, and a row of large terms
+        // that cancel has no point that holds it.
+        let far = x.iter().any(|v| v.abs() > 1e12);
+        let (weight, kind) = match far {
+            true => (Weight::Soft, "infeasible point past 1e12"),
+            false => (Weight::Hard, "infeasible point"),
+        };
+        if off > POINT {
+            out.push((weight, kind.into(), format!("{off:e} at {x:?}")));
+        }
+    }
     let mut hard = |kind: &str, text: String| out.push((Weight::Hard, kind.into(), text));
     if matches!(c.status, T::Optimal | T::Feasible) && c.point.is_none() {
         hard("no point", format!("{:?} without a point", c.status));
-    }
-    for x in &c.points {
-        let off = spec.violation(x, false);
-        if off > POINT {
-            hard("infeasible point", format!("{off:e} at {x:?}"));
-        }
     }
     if let (Some(x), Some(v)) = (&c.point, c.objective) {
         let own = spec.objective.at(x);
@@ -678,8 +685,8 @@ struct Tally {
 
 fn main() {
     let args = arguments();
-    // A panic is a finding, reported with its model.
-    std::panic::set_hook(Box::new(|_| {}));
+    // A panic of the solver is a finding, reported with its model; this is for one of ours.
+    std::panic::set_hook(Box::new(|what| eprintln!("panic: {what}")));
     let begun = Instant::now();
     let next = AtomicU64::new(0);
     let tallies: Mutex<BTreeMap<String, Tally>> = Mutex::default();

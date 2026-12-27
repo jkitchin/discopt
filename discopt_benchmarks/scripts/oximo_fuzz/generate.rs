@@ -2,9 +2,9 @@
 
 use crate::spec::{Head, Kind, Row, Spec, ALL, E, EASY, F, V};
 
-pub const FAMILIES: [&str; 12] = [
+pub const FAMILIES: [&str; 14] = [
     "lp", "milp", "scaled", "choices", "qp", "cones", "nlp", "minlp", "allops", "poly", "tight",
-    "edits",
+    "edits", "wide", "bowls",
 ];
 
 /// xorshift64* with a mixed seed.
@@ -70,11 +70,15 @@ struct Mix {
     depth: u32,
     /// Powers of ten that coefficients are spread over.
     spread: f64,
+    /// Chance that an end of a variable's range is between a million and ten billion.
+    far: f64,
     equal: f64,
     /// Chance that a side is just at the planted point.
     tight: f64,
     /// Chance that the planted point is not kept to.
     wild: f64,
+    /// Bodies are sums of squares and exponentials of linear parts, rows are convex.
+    convex: bool,
 }
 
 fn mix(family: &str) -> Mix {
@@ -91,9 +95,11 @@ fn mix(family: &str) -> Mix {
         nonlinear: 0.0,
         depth: 2,
         spread: 0.0,
+        far: 0.0,
         equal: 0.2,
         tight: 0.3,
         wild: 0.1,
+        convex: false,
     };
     match family {
         "lp" => Mix { vars: (1, 9), rows: (0, 10), open: 0.4, ..base },
@@ -147,6 +153,26 @@ fn mix(family: &str) -> Mix {
             nonlinear: 0.15,
             ..base
         },
+        "wide" => Mix {
+            vars: (3, 8),
+            rows: (1, 4),
+            whole: 0.8,
+            open: 0.2,
+            far: 0.35,
+            equal: 0.4,
+            tight: 0.5,
+            ..base
+        },
+        "bowls" => Mix {
+            vars: (1, 4),
+            rows: (0, 3),
+            whole: 0.2,
+            open: 0.8,
+            nonlinear: 0.5,
+            equal: 0.1,
+            convex: true,
+            ..base
+        },
         _ => panic!("no such family: {family}"),
     }
 }
@@ -163,6 +189,10 @@ impl Maker {
     }
 
     fn coefficient(&mut self) -> f64 {
+        if self.mix.far > 0.0 {
+            let v = 1.0 + self.dice.below(17) as f64;
+            return if self.dice.chance(0.45) { -v } else { v };
+        }
         let v = self.dice.number();
         if self.mix.spread > 0.0 && self.dice.chance(0.5) {
             v * 10.0_f64.powf((2.0 * self.dice.unit() - 1.0) * self.mix.spread).max(1e-9)
@@ -192,6 +222,26 @@ impl Maker {
             out.push(self.term(x));
         }
         out
+    }
+
+    /// A linear part and, unless `flat`, some convex terms of linear parts.
+    fn bowl(&mut self, flat: bool) -> E {
+        let mut parts = if flat || self.dice.chance(0.7) { self.linear() } else { Vec::new() };
+        for _ in 0..if flat { 0 } else { 1 + self.dice.below(3) } {
+            let mut inner = self.linear();
+            if self.dice.chance(0.5) {
+                inner.push(E::N(self.dice.number()));
+            }
+            let inner = Box::new(E::Add(inner));
+            let e = match self.dice.below(5) {
+                0 => E::f(F::Exp, E::Mul(vec![E::N(0.25), *inner])),
+                1 => E::Pow(inner, 4.0),
+                _ => E::Pow(inner, 2.0),
+            };
+            let weight = self.dice.pick(&[0.5, 1.0, 1.0, 2.0]);
+            parts.push(E::Mul(vec![E::N(weight), e]));
+        }
+        E::Add(parts)
     }
 
     fn body(&mut self) -> E {
@@ -342,6 +392,15 @@ fn attempt(family: &str, seed: u64) -> Option<Spec> {
                 _ => (v.lo, v.hi) = (-inf, inf),
             }
         }
+        if m.mix.far > 0.0 && v.kind != Kind::Bin {
+            let end = |d: &mut Dice| (10.0_f64.powf(6.0 + 4.0 * d.unit())).round();
+            if d.chance(m.mix.far) {
+                v.lo = -end(d);
+            }
+            if d.chance(m.mix.far) {
+                v.hi = end(d);
+            }
+        }
         let (a, b) = (v.lo.max(-8.0), v.hi.min(8.0));
         let t = match v.kind {
             Kind::Semi(_) | Kind::SemiInt(_) if d.chance(0.5) => 0.0,
@@ -366,12 +425,16 @@ fn attempt(family: &str, seed: u64) -> Option<Spec> {
     };
     let count = m.mix.rows.0 + m.dice.below(m.mix.rows.1 - m.mix.rows.0 + 1);
     for _ in 0..count {
-        let body = m.body();
+        let flat = m.mix.convex && !m.dice.chance(m.mix.nonlinear);
+        let body = if m.mix.convex { m.bowl(flat) } else { m.body() };
         let v = body.at(&point);
         if !v.is_finite() || v.abs() > 1e7 {
             return None;
         }
-        let (lo, hi) = m.sides(kept.then_some(v));
+        let (mut lo, mut hi) = m.sides(kept.then_some(v));
+        if m.mix.convex && !flat {
+            (lo, hi) = (-inf, if hi < inf { hi } else { v.max(lo) });
+        }
         spec.rows.push(Row { lo, body, hi });
     }
     if m.dice.chance(m.mix.cones) {
@@ -423,7 +486,10 @@ fn attempt(family: &str, seed: u64) -> Option<Spec> {
             spec.switches.push((b, when, Row { lo, body, hi }));
         }
     }
-    spec.objective = m.body();
+    spec.objective = if m.mix.convex { m.bowl(false) } else { m.body() };
+    if m.mix.convex && spec.maximize {
+        spec.objective = E::Mul(vec![E::N(-1.0), spec.objective]);
+    }
     if m.dice.chance(0.03) {
         spec.objective = E::N(1.0);
     }
