@@ -20,8 +20,9 @@ plugin) to design *new* experiments once you have parameter estimates.
 This command runs discopt. If `python -c "import discopt"` fails, discopt is
 not installed: tell the user and suggest `pip install discopt` (Python 3.12+,
 prebuilt wheels, no Rust toolchain needed), then confirm with `discopt test`.
-`estimate_parameters()` uses JAX for exact sensitivities: if it raises an
-`ImportError` naming the `jax` extra, install `pip install "discopt[jax]"`.
+`estimate_parameters()` needs JAX only when a response uses `dm.custom` (a black-box
+function): if it raises an `ImportError` naming the `jax` extra, run
+`pip install "discopt[jax]"`.
 For anything beyond a missing package, use `/debug`.
 
 ## Arguments
@@ -50,24 +51,17 @@ Identify:
 ### 2. Build the Experiment class
 
 Write a Python script that:
-1. Sets JAX environment variables
-2. Defines an `Experiment` subclass with `create_model()`
-3. Creates one response per data point
-4. Runs `estimate_parameters()`
-5. Prints `result.summary()`
-6. Computes and displays the FIM
-7. Checks identifiability via `check_identifiability()`
+1. Defines an `Experiment` subclass with `create_model()`
+2. Creates one response per data point
+3. Runs `estimate_parameters()`, which is a local fit: give `initial_guess` for a
+   strongly nonlinear model, and compare a few starts
+4. Prints `result.summary()`, which includes the determinant and condition number of the FIM
+5. Checks identifiability via `check_identifiability()`, if the discopt-doe plugin is installed
 
 ```python
-import os
-
-os.environ["JAX_PLATFORMS"] = "cpu"
-os.environ["JAX_ENABLE_X64"] = "1"
-
 import numpy as np
 import discopt.modeling as dm
 from discopt.estimate import Experiment, ExperimentModel, estimate_parameters
-from discopt.doe import check_identifiability  # requires: pip install discopt-doe
 
 
 class MyExperiment(Experiment):
@@ -76,28 +70,37 @@ class MyExperiment(Experiment):
 
     def create_model(self, **kwargs):
         m = dm.Model("estimation")
-        # ... define unknown_parameters as Variables ...
-        # ... define responses for each data point ...
+        # Unknown parameters are variables, with bounds
+        A = m.continuous("A", lb=0.1, ub=10)
+        k = m.continuous("k", lb=0.01, ub=5)
+        # One scalar response per data point: y = A*exp(-k*t)
+        responses = {f"y_{i}": A * dm.exp(-k * t) for i, t in enumerate(self.x_data)}
         return ExperimentModel(
             model=m,
-            unknown_parameters={...},
+            unknown_parameters={"A": A, "k": k},
             design_inputs={},
-            responses={...},
-            measurement_error={...},
+            responses=responses,
+            measurement_error={name: 0.05 for name in responses},  # sigma
         )
 
 
 # Data
-x_data = np.array([...])
-y_data = np.array([...])
+x_data = np.array([1.0, 2.0, 5.0, 10.0])
+y_data = np.array([3.2, 2.1, 0.9, 0.1])
 
 # Estimate
 exp = MyExperiment(x_data)
 data = {f"y_{i}": y_data[i] for i in range(len(x_data))}
-result = estimate_parameters(exp, data)
+result = estimate_parameters(exp, data, initial_guess={"A": 3.0, "k": 0.5})
 print(result.summary())
+print(result.correlation_matrix)
+```
 
-# Identifiability
+With the plugin (`pip install discopt-doe`):
+
+```python
+from discopt.doe import check_identifiability
+
 ident = check_identifiability(exp, result.parameters)
 print(f"Identifiable: {ident.is_identifiable}")
 ```
@@ -121,7 +124,6 @@ Based on the results:
 
 ## Constraints
 
-- Always set `JAX_PLATFORMS=cpu` and `JAX_ENABLE_X64=1`
 - Use reasonable parameter bounds (not ±1e19)
 - Default measurement error to 5% of data range if not specified
 - Keep the Experiment class self-contained and readable

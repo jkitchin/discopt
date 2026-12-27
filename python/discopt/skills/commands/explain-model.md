@@ -75,7 +75,7 @@ If no model is given, ask the user to paste their model code or provide a file p
 
    **Sets & indexing.** If the model uses the named-set API, render it with set
    notation rather than flattened indices:
-   - `S = m.set("plants", [...])` / `discopt.RangeSet("t", 1, T)` -> a named index set $S$, $t \in \{1,\dots,T\}$
+   - `S = m.set("plants", [...])` / `dm.RangeSet(1, T, name="t")` -> a named index set $S$, $t \in \{1,\dots,T\}$
    - product / algebra `S * T`, `S | T`, `S & T`, `S - T` -> $S \times T$, $S \cup T$, $S \cap T$, $S \setminus T$
    - `x = m.continuous("x", over=S)` -> $x_s,\ s \in S$
    - `m.constraint(S, lambda s: ..., name="c")` -> one constraint per member, $\;\forall s \in S$

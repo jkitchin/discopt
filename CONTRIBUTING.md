@@ -64,8 +64,8 @@ opening a PR, and be prepared to discuss and revise it.
 Prerequisites:
 
 - Rust 1.89+ (`maturin develop --release --features pyo3/extension-module` leaves out the
-  Rust solver of `solver="rust"`, which is quicker to build)
-- Python 3.10+
+  Rust solver, which is quicker to build; `Model.solve()` then uses the engines behind it)
+- Python 3.12+
 - Ipopt (optional cyipopt fallback only; `brew install ipopt` on macOS)
 
 ```bash
@@ -107,8 +107,11 @@ The Python suite is tiered so you can pick the right cost/coverage point.
 Prefer the Make targets — they pin flags consistent with CI.
 
 ```bash
-# Rust tests
+# Rust tests. discopt-solver, the default engine, is not a default member of the
+# workspace, because POUNCE takes long to build: name it.
 cargo test -p discopt-core
+cargo test -p discopt-solver
+cargo clippy -p discopt-solver -- -D warnings
 
 # PR-fast (matches CI; excludes slow/correctness/integration/manual/cyipopt
 # markers, includes pr_correctness; target <10 min).
@@ -155,7 +158,7 @@ fits the budgets above. Never weaken `correctness` checks.
 
 ## Code Style
 
-- Python: ruff v0.14.6 (pinned), line-length 100, target Python 3.10+
+- Python: ruff v0.14.6 (pinned), line-length 100, target Python 3.12+
 - Rust: standard rustfmt
 - Type checking: mypy
 
@@ -195,10 +198,11 @@ version bump, tagging, and PyPI publication. Tagging `vX.Y.Z` triggers
 ## Project Structure
 
 - `crates/discopt-core/` -- Rust solver engine (expression IR, B&B tree, presolve)
-- `crates/discopt-solver/` -- the Python-free global solver (command `discopt-solver`): discopt-core plus
-  POUNCE, and `Model.solve(solver="rust")` in the wheel. `cargo build` at the root leaves
-  it out
+- `crates/discopt-solver/` -- the Python-free global solver: discopt-core plus POUNCE. It is the
+  default engine of `Model.solve()` for most models, `solver="rust"`, the command
+  `discopt-solver`, and the debugger (`src/debug/`). `cargo build` at the root leaves it out
 - `crates/discopt-python/` -- PyO3 bindings
+- `crates/discopt-wasm/` -- the browser page and the build of its wheel (no Rust crate)
 - `python/discopt/` -- Python package (modeling API, numpy relaxation layer, solver orchestrator)
 - `python/tests/` -- Python test suite
 - `docs/` -- Jupyter Book documentation (notebooks live in `docs/notebooks/`)

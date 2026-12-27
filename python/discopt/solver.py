@@ -14458,6 +14458,8 @@ _MIP_NLP_IGNORED_OPTIONS: tuple[tuple[str, Callable[[Any], bool]], ...] = (
     ("lazy_constraints", lambda v: v is not None),
     ("incumbent_callback", lambda v: v is not None),
     ("node_callback", lambda v: v is not None),
+    # The family has no cut hook: a callback that came here was never called.
+    ("cut_callback", lambda v: v is not None),
     ("presolve", lambda v: v is not True),
     ("presolve_polynomial", lambda v: v is not False),
     ("presolve_reverse_ad", lambda v: v is not False),
@@ -23587,6 +23589,7 @@ def solve_model(
         "lazy_constraints": lazy_constraints,
         "incumbent_callback": incumbent_callback,
         "node_callback": node_callback,
+        "cut_callback": cut_callback,
         "presolve": presolve,
         "presolve_polynomial": presolve_polynomial,
         "presolve_reverse_ad": presolve_reverse_ad,
@@ -26901,11 +26904,20 @@ def solve_model(
                 # session saw nothing on a pure MILP. The Rust MILP engine below
                 # fires them through its hook, so the debugger skips only HiGHS.
                 _highs_can_take = (
-                    nlp_solver != "simplex"
-                    and not lagrangian_bound
-                    and not _observe_tree
-                    and not _debug_instruments_this_solve()
+                    nlp_solver != "simplex" and not lagrangian_bound and not _observe_tree
                 )
+                if _highs_can_take and _debug_instruments_this_solve():
+                    _highs_can_take = False
+                    if _lpm_backend == "highs":  # asked for: not in silence
+                        import warnings
+
+                        warnings.warn(
+                            "debug: HiGHS has no pauses, so the Rust MILP engine solves this "
+                            "model while a debugger is attached. Its nodes and bound can differ "
+                            "from those of the solve without one.",
+                            UserWarning,
+                            stacklevel=2,
+                        )
                 if _lpm_backend == "highs" and _highs_can_take:
                     with _highs_route_options(presolve=_caller_presolve):
                         _highs_res = _solve_milp_highs(
@@ -27204,14 +27216,19 @@ def solve_model(
             ) = _classify_model_convexity(model, failure_label="MIQP convexity detection failed")
             if _root_convexity_known and _root_is_convex:
                 # #748: the convex MIQP B&B (``_solve_miqp_bb``) does not receive
-                # or consult ``lazy_constraints`` / ``incumbent_callback``, so a
-                # callback-rejected or cut-off integer point would be silently
-                # accepted (soundness bug for lazy constraints; API violation for
-                # incumbent rejection). When either callback is present, fall
-                # through (no return) to the spatial McCormick Branch-and-Bound
-                # path below, which honors both (#740) — same as the nonconvex
+                # or consult any callback, so a callback-rejected or cut-off
+                # integer point would be silently accepted (soundness bug for lazy
+                # constraints; API violation for incumbent rejection), and a
+                # ``cut_callback`` or ``node_callback`` would never be called. When
+                # there is one, fall through (no return) to the Branch-and-Bound
+                # below, which honors them (#740) — same as the nonconvex
                 # MIQP branch. Trades speed for correctness (CLAUDE.md §1).
-                if lazy_constraints is None and incumbent_callback is None:
+                if (
+                    lazy_constraints is None
+                    and incumbent_callback is None
+                    and cut_callback is None
+                    and node_callback is None
+                ):
                     # Convex MIQP via discopt's own self-hosted B&B (POUNCE node QP
                     # relaxations) — HiGHS-free by design (issue #359 / pure-Rust
                     # goal). The convex node QP is solved to global optimality, so the
@@ -27233,9 +27250,8 @@ def solve_model(
                         abs_gap_tol=abs_gap_tol,
                     )
                 logger.info(
-                    "Convex MIQP with a lazy_constraints/incumbent_callback — routing "
-                    "to spatial Branch-and-Bound (the convex MIQP engine cannot honor "
-                    "these callbacks; #748)"
+                    "Convex MIQP with a callback — routing to nonlinear or spatial "
+                    "Branch-and-Bound (the convex MIQP engine has no callbacks; #748)"
                 )
                 # Fall through to the spatial/McCormick path below.
             else:
@@ -46272,18 +46288,19 @@ def _solve_rust(
     gdp_method: str,
     debug: Optional["DebugSession"] = None,
 ) -> SolveResult:
-    """Solve the whole model with the Python-free Rust solver (#2610).
+    """Solve the whole model with the Python-free Rust solver (#2610): ``solver="rust"``.
 
-    ``crates/discopt-solver`` is the crate behind the ``nl_spatial`` command. The
-    extension has it only when built with ``maturin develop --release --features
-    solver``. It does its own presolve, relaxation, search and local solves, so none of
-    the passes of this module run apart from the lowering of disjunctions. Its bounds are
-    outward rounded and its points are checked on the lowered model; :func:`_rust_result`
-    judges the point again on the declared one. A model with a node the crate does not
-    cover raises ``ValueError``.
+    ``crates/discopt-solver`` is the crate behind the ``discopt-solver`` command. Every
+    wheel has it, and so does ``maturin develop --release``: ``[tool.maturin] features`` in
+    ``pyproject.toml`` turns it on. It does its own presolve, relaxation, search and local
+    solves, so none of the passes of this module run apart from the lowering of
+    disjunctions. Its bounds are outward rounded and its points are checked on the lowered
+    model; :func:`_rust_result` judges the point again on the declared one. A model with a
+    node the crate does not cover raises ``ValueError``.
 
-    Not the default: ``docs/dev/rust-crate-gap-analysis.md`` lists the classes where the
-    default solver still proves more.
+    A default solve asks the same crate first, class by class, in :func:`_solve_by_crate`,
+    and goes on with the other engines where it gives no answer. This function does not.
+    ``docs/dev/rust-crate-gap-analysis.md`` compares the two.
     """
     from discopt import _rust
     from discopt.export._common import refuse_non_algebraic_relations
@@ -46309,6 +46326,11 @@ def _solve_rust(
         )
     work = _get_transformation("gdp").apply(model, method=gdp_method)
     refuse_non_algebraic_relations(work, "The Rust solver")
+    if (call := next(_model_custom_calls(work), None)) is not None:
+        raise ValueError(
+            f"solver='rust' solves a model from its formulas, and {call!r} is a Python function "
+            "(dm.custom or dm.external). Use the default solver."
+        )
     n_decl = sum(int(v.size) for v in model._variables)
     n_work = sum(int(v.size) for v in work._variables)
     if [id(v) for v in work._variables[: len(model._variables)]] != [

@@ -74,7 +74,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use super::cdouble::CDouble;
-use super::domain::{BoundType, Domain, DomainChange, Reason};
+use super::domain::{activity_contribution_min, BoundType, Domain, DomainChange, Reason};
 use super::objective::partition_two_ended;
 use super::random::HighsRandom;
 use super::stdalgo::{pdqsort, pdqsort_branchless};
@@ -435,21 +435,6 @@ type EdgeHash = std::hash::BuildHasherDefault<EdgeHasher>;
 #[inline]
 fn pair_gt(a: (f64, usize), b: (f64, usize)) -> bool {
     b.0 < a.0 || (!(a.0 < b.0) && b.1 < a.1)
-}
-
-/// `activityContributionMin(val, lb, ub)`.
-fn activity_contribution_min(val: f64, lb: f64, ub: f64) -> f64 {
-    if val < 0.0 {
-        if ub == INF {
-            -INF
-        } else {
-            val * ub
-        }
-    } else if lb == -INF {
-        -INF
-    } else {
-        val * lb
-    }
 }
 
 /// `BronKerboschData`.
@@ -2055,8 +2040,8 @@ impl CliqueTable {
         // globaldom.computeMinActivity(0, len, inds, vals, ninf, minact)
         let mut minact = CDouble::new(0.0);
         for (&c, &v) in inds.iter().zip(vals) {
-            let contribution = activity_contribution_min(v, dom.col_lower()[c], dom.col_upper()[c]);
-            if contribution != -INF {
+            let (low, high) = (dom.col_lower()[c], dom.col_upper()[c]);
+            if let Some(contribution) = activity_contribution_min(v, low, high) {
                 minact += contribution;
             }
         }

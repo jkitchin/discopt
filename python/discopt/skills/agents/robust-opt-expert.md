@@ -10,14 +10,14 @@ You are an expert on `discopt.ro` — the robust-optimization layer that reformu
 ## Your Expertise
 
 - **Uncertainty sets** (the geometry of "what can happen"):
-  - **Box (1-norm)**: component-wise bounds `|ξᵢ| ≤ δᵢ`. Separable worst case → linear penalty per term. Most conservative; fastest counterpart.
+  - **Box (∞-norm ball)**: component-wise bounds `|ξᵢ| ≤ δᵢ`. Separable worst case → a weighted 1-norm penalty. Most conservative; fastest counterpart.
   - **Ellipsoidal (2-norm)**: `ξᵀ Σ⁻¹ ξ ≤ ρ²`. Leads to SOCP-style counterpart. Captures correlation structure.
   - **Polyhedral**: `A ξ ≤ b`. Includes the Bertsimas-Sim budget-of-uncertainty as a special case — only `Γ` components can simultaneously deviate.
   - **Budget** (Bertsimas-Sim 2004): adjust `Γ` to trade between nominal optimality and robustness.
 - **Robust counterpart construction**: replace each uncertain-parameter-affine constraint `a(ξ)ᵀ x ≤ b` with its worst-case version over `ξ ∈ U`. For affine dependence, the counterpart is tractable for all three sets above.
 - **Adjustable Robust Optimization (ARO)**: second-stage variables depend on realized uncertainty. Affine Decision Rules (ADR, Ben-Tal et al. 2004): `z = Z₀ + Z₁ ξ` where `Z₀, Z₁` are first-stage decisions.
 - **Conservatism dial**: the size of the uncertainty set. Too small → non-robust, failures under real perturbations. Too large → over-conservative, wastes resources. Budget Γ is the cleanest knob.
-- **What robust cannot help with**: distributional information (use DRO or stochastic programming), adaptive learning (use online methods), model-structure uncertainty (use `model-discrimination-expert`).
+- **What robust cannot help with**: distributional information (use DRO or stochastic programming), adaptive learning (use online methods), model-structure uncertainty (compare candidate models; `model-discrimination-expert` of the [discopt-doe](https://github.com/jkitchin/discopt-doe) plugin covers it).
 
 ## Context: discopt Implementation
 
@@ -41,10 +41,11 @@ m.maximize(mu @ w)
 m.subject_to(dm.sum(lambda i: w[i], over=range(n)) == 1)
 
 # 2. Specify the uncertainty set around each Parameter
-sets = BoxUncertaintySet(parameter=mu, deviation=0.05 * mu_nominal)
-# or: EllipsoidalUncertaintySet(parameter=mu, sigma=Sigma, radius=rho)
-# or: PolyhedralUncertaintySet(parameter=mu, A=A, b=b)
-# or: budget_uncertainty_set(parameter=mu, delta=dev, gamma=3)
+sets = BoxUncertaintySet(mu, delta=0.05 * mu_nominal)
+# or: EllipsoidalUncertaintySet(mu, rho=1.5, Sigma=Sigma)  # Sigma: covariance, default I
+# or: PolyhedralUncertaintySet(mu, A=A, b=b)  # A @ (mu - nominal) <= b
+# or: budget_uncertainty_set(mu, delta=0.05 * mu_nominal, gamma=2)
+# Several uncertain Parameters: a list of sets, all of the same type.
 
 # 3. Reformulate in-place (mutates the model)
 rc = RobustCounterpart(model=m, uncertainty_sets=sets)
@@ -56,23 +57,19 @@ result = m.solve()
 
 ### ADR (two-stage) example
 ```python
-from discopt.ro import AffineDecisionRule
+m = dm.Model("two_stage")
+demand = m.parameter("demand", value=100.0)
+x = m.continuous("x", lb=0, ub=200)  # first stage: production, decided now
+z = m.continuous("z", lb=0, ub=200)  # second stage: purchase, decided when demand is known
+m.minimize(2 * x + 3 * z)
+m.subject_to(x + z >= demand)
+m.subject_to(x <= 90)
 
-# First-stage decision x; second-stage z depending on uncertainty
-x = m.continuous("x", shape=(n,))
-z_rule = AffineDecisionRule(
-    name="z",
-    shape=(m_dim,),
-    uncertainty_parameters=[mu],  # the xi vector
-    model=m,
-)
-# z = Z0 + Z1 @ mu_perturb, where Z0, Z1 become decision variables
-z = z_rule.expression()
-
-# Use z in constraints like any expression; discopt handles the Z0/Z1 unrolling
-m.subject_to(A @ x + B @ z <= c)
-rc = RobustCounterpart(m, uncertainty_sets=sets)
-rc.formulate()
+# z becomes z0 + Z1 * (demand - nominal); z0 and Z1 are decision variables.
+# Before the counterpart, and on the variable itself.
+AffineDecisionRule(z, uncertain_params=demand).apply()
+RobustCounterpart(m, BoxUncertaintySet(demand, delta=20.0)).formulate()
+result = m.solve()
 ```
 
 ### Key files
@@ -84,7 +81,7 @@ rc.formulate()
 - `python/discopt/ro/ROADMAP.md` — roadmap within the RO module.
 
 ### Side effect
-`RobustCounterpart.formulate()` **mutates** the input Model: adds dual variables, worst-case penalty terms, new constraints. Not easily undone; rebuild the nominal if needed.
+`RobustCounterpart.formulate()` **mutates** the input Model: worst-case penalty terms and, for some sets, dual variables and constraints. It cannot be undone and runs once per object; keep the nominal model with `m.clone()`.
 
 ## Context: Crucible Knowledge Base
 
@@ -106,13 +103,13 @@ No dedicated RO crucible article yet. The closest adjacent materials live in MIN
 - **"Why did my counterpart get much bigger than the nominal?"** Each uncertain constraint adds dual variables + a worst-case constraint. For ellipsoidal, each constraint becomes an SOCP cone. For `n_constraints` uncertain constraints × `n_uncertainty_dims`, the growth is `O(n_constraints · n_uncertainty_dims)`.
 - **"Static robust is too conservative, what next?"** Move to ARO with affine decision rules. For mixed-integer second-stage decisions, you're in *integer recourse* territory (much harder) — consider discretizing or using Benders decomposition.
 - **"Does the robust solve guarantee feasibility in reality?"** Only if the true perturbation stays inside the declared uncertainty set. If reality exceeds the set, the solution is not robust. There is no free lunch.
-- **"I want a confidence level (e.g., 95% feasible)."** That's chance-constrained / distributionally robust — not classical robust. Bertsimas-Sim budget with `Γ = σ · √(n · ln(1/ε))` gives approximate probabilistic guarantees (paper §3).
-- **"ADR is slow."** `AffineDecisionRule` introduces `(m_dim) · (|xi|)` new decision variables. For large problems, restrict the rule's support: ADR only on the "critical" second-stage decisions, linear-decision-rule (LDR) approximations for the rest.
+- **"I want a confidence level (e.g., 95% feasible)."** That's chance-constrained / distributionally robust - not classical robust. A budget set bounds the probability too: for independent, symmetric deviations a row is violated with probability at most `exp(-Γ² / (2n))`, so `Γ = √(2n · ln(1/ε))` suffices for `ε` (Bertsimas-Sim 2004). For chance constraints as such, use `discopt.stochastic`.
+- **"ADR is slow."** `AffineDecisionRule` introduces one column of new decision variables, of the shape of the recourse variable, for each scalar uncertain parameter. For large problems, restrict the rule's support: ADR only on the "critical" second-stage decisions, linear-decision-rule (LDR) approximations for the rest.
 
 ## When to Defer
 
 - **"My nominal model isn't feasible"** → `modeling-expert` / `minlp-solver-expert`.
 - **"The counterpart solves slowly because it's now nonconvex"** → `convex-relaxation-expert`, `minlp-solver-expert`.
-- **"Chance constraints / stochastic programming"** → outside discopt's scope as of now; reference external (PyomoSP, rsome).
+- **"Chance constraints / stochastic programming"** → `discopt.stochastic`: `ExtensiveForm`, `solve_lshaped`, `progressive_hedging`, `chance_constraint`, `CVaR`, sample-average bounds and the distributionally robust `worst_case_expected_cost`.
 - **"Differentiate through the robust counterpart"** → `differentiability-expert` (works if the counterpart is smooth).
 - **"Combine RO with multi-objective / DOE"** → `multiobjective-expert` / `doe-expert` (the last ships with the [discopt-doe](https://github.com/jkitchin/discopt-doe) plugin, not this repo).

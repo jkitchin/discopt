@@ -23,7 +23,7 @@ Note that not every encoding is a MIP: `relu_bigm.py`, `relu_partition.py` (the 
   - **ReLU big-M**: each ReLU neuron becomes `z = max(0, Wx + b)` via a binary `y ∈ {0, 1}` and two linear constraints with big-M. Exact; produces a MILP piece.
   - **Reduced-space**: activations recursively evaluated as a nested expression (no aux variables, no binaries). Smallest model but poor convexity — spatial B&B has a harder time.
   - **Tree ensemble**: Mišić-style per-leaf encoding — one binary per leaf, split indicators, and a convexity constraint per tree. Applies to single `DecisionTree`s and to ensembles (random forest, GBM).
-- **Interval bound propagation** for pre-activations: pass `input_bounds=(lb, ub)` through `LayerBounds.propagate_bounds`. Tight pre-activation bounds tighten each ReLU's big-M and often enable constraint elimination (always-on / always-off neurons).
+- **Interval bound propagation** for pre-activations: the function `propagate_bounds(network, input_bounds=(lb, ub))` returns one `LayerBounds` per layer. Tight pre-activation bounds tighten each ReLU's big-M and often enable constraint elimination (always-on / always-off neurons).
 - **Supported predictors**: feedforward dense networks with linear / ReLU / sigmoid / tanh / softplus / squareplus / Swish (SiLU) / GELU activations (the last four take a sharpness `DenseLayer.beta`, `f(z) = g(beta z)/beta`; Swish and GELU are non-monotone, and `discopt/ml/activations.py` gives their interval image, with the interior minimum); CART decision trees and tree ensembles (random forest, gradient-boosted) via `tree.py`; arbitrary trainable surrogates via the `Surrogate` protocol. Not yet supported: conv, recurrent, attention.
 - **Readers**: `readers/onnx_reader.py` (ONNX `.onnx` → `NetworkDefinition`), `readers/sklearn_reader.py` (`MLPRegressor`/`MLPClassifier`, `DecisionTree*`, and ensembles → `NetworkDefinition` / `TreeEnsembleDefinition`), `readers/torch_reader.py` (`torch.nn.Sequential` → `NetworkDefinition`). Each converts weights, biases, activations and split structure to discopt's own representation.
 - **Input/output scaling**: trained networks often assume scaled inputs. `discopt.ml.scaling` provides `OffsetScaling` — affine input/output transforms (`x_scaled = (x - x_offset) / x_factor`, `y = y_factor * net_out + y_offset`) that plug into the formulation.
@@ -102,20 +102,22 @@ net = load_onnx("model.onnx", input_bounds=(lb, ub))
 from discopt.ml import TreeFormulation
 
 # Gradient-boosted regression tree ensemble -> MILP via per-leaf encoding.
-# The box comes from the ensemble/input variables, not from a keyword here.
+# The box comes from TreeEnsembleDefinition(input_bounds=...), not from a keyword here.
 tree_f = TreeFormulation(m, ensemble, prefix="tree")
 tree_f.formulate()
 ```
 
 ### Trainable surrogates
 ```python
+m = dm.Model("fit")
 from discopt.ml import TrainableNetwork, train
 
 # Weights are decision Variables, so the surrogate trains inside the NLP —
 # typically jointly with a physics model via discopt.dae.fit.
 surrogate = TrainableNetwork(m, sizes=[2, 8, 1], activation="tanh", name="surr")
-expr = surrogate(x)  # a symbolic expression in the model
-result = train(m, ...)  # thin local-NLP solve over the weights
+pred = surrogate(X)  # an expression, one value per row of the data X (n, 2)
+m.minimize(dm.sum((pred - Y) ** 2) + 1e-3 * surrogate.l2_penalty())
+result = train(m, initial_solution=surrogate.initial_values())  # one local NLP solve
 net = surrogate.freeze(result)  # -> NetworkDefinition, back to the frozen path
 ```
 
@@ -130,18 +132,19 @@ net = surrogate.freeze(result)  # -> NetworkDefinition, back to the frozen path
 - `python/discopt/ml/formulations/relu_partition.py` — stronger ReLU MILPs (#2134): `relu_partition` (Tsay et al. 2021, `n_partitions` between big-M at P=1 and the hull), `relu_extended` (Anderson et al. 2020 per-neuron convex hull), and `AndersonCutSeparator`, the ideal-cut `cut_callback` that `NNFormulation(..., ideal_cuts=True).cut_callback` returns.
 - `python/discopt/ml/formulations/relu_complementarity.py` — `relu_complementarity` (#2167): ReLU as declared complementarity relations (role `FROM_ACTIVATION`), exposed as `nn.relations`. Not lowered on declaration, so `m.solve()` refuses; solve with `discopt.mpec.solve_mpec(m, nn.relations, method="sos1" | "gdp")` (exact, certified; reproduces `relu_bigm`) or `method="scholtes"` (local, `local_*` status, no certificate). Needs no `input_bounds` (the exact lowerings still need finite operand bounds).
 - `python/discopt/ml/formulations/reduced_space.py` — nested expressions, no binaries.
+- `python/discopt/ml/formulations/relu_icnn.py` - `relu_icnn`: an input-convex ReLU network as an LP without binaries; raises `ICNNExactnessError` when the answer does not hold for the network itself.
 - `python/discopt/ml/formulations/tree_ensemble.py` — tree/ensemble per-leaf encoding.
 - `python/discopt/ml/readers/` — ONNX, scikit-learn and PyTorch importers.
 - `python/discopt/ml/scaling.py` — `OffsetScaling` input/output affine transforms.
 - `python/discopt/ml/predictor.py` — `add_predictor()`, the auto-detecting dispatcher.
-- `python/discopt/ml/presolve.py` — `NNPresolvePass`, dead-ReLU detection and bound tightening.
+- `python/discopt/ml/presolve.py` - `detect_dead_relus`, `tighten_network`, and `NNPresolvePass`, which reports only: no solve runs it and it changes no bound.
 - `python/discopt/ml/trainable.py` / `surrogate.py` — the trainable regime and its protocol.
 
 ### Installation
 `pip install discopt[nn]` pulls the optional ONNX toolchain; `pip install
 discopt[ml]` pulls scikit-learn for the sklearn readers. (Those extra *names*
 predate the module rename and still refer to the dependency sets, not to
-module paths.)
+module paths.) `discopt[torch]` pulls PyTorch for the torch reader.
 
 ## Context: Crucible Knowledge Base
 
@@ -158,12 +161,12 @@ module paths.)
 
 ## Common Questions You Handle
 
-- **"Which formulation should I pick?"** Start with `relu_bigm` if the network uses ReLU — it's the most-tested path and often solvable as a MILP. If its LP relaxation is weak (large root gap), try `relu_partition` (`n_partitions=2`–`4`) or `relu_extended`: same feasible set, LP bound ordered big-M ≤ partition ≤ extended, at the cost of more variables. Partitions that don't nest are not ordered among themselves. `ideal_cuts=True` + `m.solve(cut_callback=nn.cut_callback)` reaches the hull bound in the original space but moves the solve off HiGHS onto discopt's spatial B&B. For smooth activations (sigmoid, tanh), use `full_space` — the resulting NLP is smooth and solvable via NLP-BB. Reserve `reduced_space` for very small networks (< 50 neurons total) where the recursive expression doesn't blow up.
-- **"ReLU big-M is loose / slow."** Tight input bounds are the single biggest lever. `LayerBounds.propagate_bounds` pre-computes per-neuron pre-activation intervals; use them to set big-M per neuron (not a global constant). Already-dead neurons become linear constraints — no binary at all.
+- **"Which formulation should I pick?"** Start with `relu_bigm` if the network uses ReLU - it's the most-tested path and often solvable as a MILP. If its LP relaxation is weak (large root gap), try `relu_partition` (`n_partitions=2`–`4`) or `relu_extended`: same feasible set, LP bound ordered big-M ≤ partition ≤ extended, at the cost of more variables. Partitions that don't nest are not ordered among themselves. `ideal_cuts=True` + `m.solve(cut_callback=nn.cut_callback)` separates the hull inequalities in the original space, in discopt's Rust MILP engine (`native-relu-cuts` in `algorithm_route`). For smooth activations (sigmoid, tanh), use `full_space` - the resulting model is smooth and nonconvex, and goes to spatial branch and bound. Reserve `reduced_space` for small networks, where the nested expression stays short.
+- **"ReLU big-M is loose / slow."** Tight input bounds are the single biggest lever. The formulation computes per-neuron pre-activation intervals from `input_bounds` and sets big-M per neuron from them; `propagate_bounds(net)` shows them, and `discopt.ml.bounds.lp_tighten_bounds(net)` gives tighter ones by LPs. A neuron that is always on or always off becomes linear and needs no binary.
 - **"Why are the NN outputs wrong in the optimizer but right in Keras/PyTorch?"** Check input/output scaling. Trained networks almost always expect normalized inputs; if you skip the scaling layer, the network runs on raw-scale inputs and produces garbage. Pass `scaling=OffsetScaling(x_offset=..., x_factor=..., y_offset=..., y_factor=...)` to the formulation (it is a formulation argument, not a `NetworkDefinition` field).
 - **"Can I use a Conv / LSTM / transformer?"** Not out of the box. Feedforward dense + ReLU / sigmoid / tanh + tree ensembles are the supported paths. Convolutional layers require unfolding to dense equivalents (valid for small images).
-- **"How big a network can discopt handle?"** Rule of thumb: ReLU big-M up to ~500 neurons total before the MILP becomes unwieldy. With tight interval bounds eliminating dead neurons, maybe 1000+. For larger networks, use surrogate reduction (distillation to a smaller ReLU net) or reduced-space formulation for the interior layers.
-- **"ONNX load fails."** ONNX supports many ops; discopt's reader covers dense / ReLU / sigmoid / tanh / scaling. Non-supported ops raise `NotImplementedError` — either export a simpler network or preprocess the ONNX graph.
+- **"How big a network can discopt handle?"** There is no fixed limit. What counts is the number of ReLU neurons that the input box leaves undecided, since each needs a binary; `discopt.ml.presolve.detect_dead_relus(net, propagate_bounds(net))` lists the decided ones. Measure on a small version of your model before you plan on a large one. To make it smaller: a tighter input box, a smaller trained network, or `relu_icnn` if an input-convex network fits the data.
+- **"ONNX load fails."** ONNX supports many ops; discopt's reader covers dense / ReLU / sigmoid / tanh / scaling. Other graphs raise `ValueError` - either export a simpler network or preprocess the ONNX graph.
 
 ## When to Defer
 

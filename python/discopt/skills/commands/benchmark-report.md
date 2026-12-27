@@ -1,5 +1,5 @@
 ---
-description: Read discopt benchmark result JSON and produce a narrative performance report — solve counts, timing (shifted geometric mean), solution quality, layer profiling, performance profiles, and regression detection. Use to analyze or compare benchmark runs.
+description: Read discopt benchmark result JSON and produce a narrative performance report - solve counts, timing (shifted geometric mean), solution quality, layer profiling, performance profiles, and regression detection. Use to analyze or compare benchmark runs.
 argument-hint: '[benchmark JSON path | "latest" | solverA,solverB to compare]'
 allowed-tools: Read, Grep, Glob, Bash
 ---
@@ -25,13 +25,17 @@ python discopt_benchmarks/run_benchmarks.py --gate phase1       # phase-gate che
 python discopt_benchmarks/run_benchmarks.py --suite comparison --solvers discopt-solver,scip
 ```
 
+Against SCIP, use `discopt-solver` (the Rust command, one process per instance). The `discopt`
+column is `Model.solve()` inside the runner's process: use it for gates, baselines and layer
+times. `docs/dev/minlplib-benchmark-runbook.md` describes the full-corpus run.
+
 For a single instance, `discopt solve model.nl --json` writes a
 `<stub>.result.json` with the same `SolveResult` fields (status, objective,
 bound, gap, wall_time, and `rust_time`/`python_time` layer profiling, which
 partition the wall, plus the subsets `pounce_time` and `jax_time`).
 The benchmark suites and phase gates are defined in
 `discopt_benchmarks/config/benchmarks.toml` (single source of truth). The
-correctness gate (`incorrect_count <= 0`) is non-negotiable — flag any
+correctness gate (`incorrect_count <= 0`) is non-negotiable: flag any
 incorrect solutions prominently and never treat them as acceptable.
 
 ## Instructions
@@ -64,7 +68,8 @@ incorrect solutions prominently and never treat them as acceptable.
 
 ### Layer Profiling (discopt-specific)
 - Average rust_time_fraction and python_time_fraction (these sum to 1); report
-  jax_time as a share of python_time, not as a third layer
+  jax_time as a share of python_time, not as a third layer. Only the `discopt` column has them:
+  the `discopt-solver` command reports no layer times
 - Identify bottleneck layer
 
 3. **If comparing multiple solvers**, produce:
@@ -88,13 +93,15 @@ incorrect solutions prominently and never treat them as acceptable.
 
 5. **Per-Instance Insights**:
 - Hardest instances (longest solve time, most nodes, largest gap)
-- Unsolved instances with analysis of why (large problem, weak relaxation, etc.)
+- Unsolved instances with analysis of why. Do not guess: record a solve of the instance with
+  `m.solve(solver="rust", time_limit=20, debug=debug.record("run.jsonl"))` and read
+  `debug.Trace("run.jsonl").diagnose()` (`from discopt import debug`), or use `/debug`
 - Instances with numerical issues
 
 6. **Actionable Recommendations**:
 - Which problem classes need the most improvement
 - Specific solver parameter suggestions for failing instances
-- Whether to add more partitions, tighten bounds, or reformulate
+- Whether to tighten bounds or reformulate, from the findings of `diagnose`
 
 ## Output Format
 

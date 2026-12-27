@@ -25,7 +25,9 @@
 //! profiled node LP) but already captures the dominant marshaling win.
 
 use crate::lp::basis::Basis;
-use crate::lp::simplex::refine::{dual_by_nudged_cost, ns_safe_bound_csc, REFINE_INF};
+use crate::lp::simplex::refine::{
+    dual_by_nudged_cost, ns_safe_bound_csc, rounded_dual, REFINE_INF,
+};
 use crate::lp::simplex::sparse::SparseCols;
 use crate::lp::simplex::{primal::solve_lp_cols_warm, LpSolve, LpStatus, SimplexOptions};
 
@@ -57,9 +59,9 @@ pub(super) fn probe_safe_bound(
         .filter(|v| v.is_finite())
 }
 
-/// The bound that `sol`, the optimum of `min c'x` over the LP, proves by
-/// [`dual_by_nudged_cost`], and the linear programs it took. For where neither the dual of
-/// `sol` nor its scaling proves any.
+/// The bound that `sol`, the optimum of `min c'x` over the LP, proves by its [`rounded_dual`]
+/// or by [`dual_by_nudged_cost`], and the linear programs it took. For where neither the dual
+/// of `sol` nor its scaling proves any.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn bound_by_nudged_cost(
     sol: &LpSolve,
@@ -76,27 +78,31 @@ pub(super) fn bound_by_nudged_cost(
         return (None, 0);
     }
     let (col_ptr, row_idx, vals) = sp.raw();
+    let proves = |y: &[f64]| {
+        ns_safe_bound_csc(y, c, col_ptr, row_idx, vals, m, n_total, b, l, u)
+            // Past the LP's infinity it says nothing.
+            .filter(|v| v.abs() < REFINE_INF)
+    };
+    let rounded = |y: &[f64]| rounded_dual(y, c, col_ptr, row_idx, vals, n_total, l, u);
+    let plain = rounded(&sol.dual);
+    if let Some(v) = plain.as_deref().and_then(proves) {
+        return (Some(v), 0);
+    }
     let mut solves = 0;
-    let dual = dual_by_nudged_cost(
-        &sol.dual,
-        c,
-        col_ptr,
-        row_idx,
-        vals,
-        n_total,
-        l,
-        u,
-        |cost| {
+    let tries = [(Some(&sol.dual), false), (plain.as_ref(), true)];
+    for (y, rays) in tries.into_iter().filter_map(|(y, rays)| Some((y?, rays))) {
+        let dual = dual_by_nudged_cost(y, c, col_ptr, row_idx, vals, n_total, l, u, rays, |cost| {
             solves += 1;
-            let again = solve_lp_cols_warm(sp.clone(), m, n_total, cost, l, u, b, &sol.basis, opts);
+            let cols = sp.clone();
+            let again = solve_lp_cols_warm(cols, m, n_total, cost, l, u, b, &sol.basis, opts);
             (again.status == LpStatus::Optimal).then_some(again.dual)
-        },
-    );
-    let bound = dual
-        .and_then(|y| ns_safe_bound_csc(&y, c, col_ptr, row_idx, vals, m, n_total, b, l, u))
-        // Past the LP's infinity it says nothing.
-        .filter(|v| v.abs() < REFINE_INF);
-    (bound, solves)
+        });
+        let bound = dual.and_then(|y| proves(&y).or_else(|| proves(&rounded(&y)?)));
+        if bound.is_some() {
+            return (bound, solves);
+        }
+    }
+    (None, solves)
 }
 
 /// [`probe_safe_bound`], and where rounding leaves the probe's own dual without a bound that
@@ -235,9 +241,9 @@ mod tests {
     }
 
     /// The greatest `x_j` over random triangles in `x >= 0` with no upper bound given
-    /// (#2925). In exact arithmetic the dual of each proves its optimum; rounded, many
-    /// prove nothing, and the nudged cost then proves it. What is proven holds at every
-    /// point of the triangle.
+    /// (#2925). In exact arithmetic the dual of each proves its optimum; as the solve has it,
+    /// many prove nothing, and the rounded dual or the nudged cost then proves it. What is
+    /// proven holds at every point of the triangle.
     #[test]
     fn an_open_basic_column_does_not_lose_the_probes_bound() {
         let mut seed = 11u64;
@@ -246,7 +252,7 @@ mod tests {
             (seed >> 11) as f64 / (1u64 << 53) as f64
         };
         let opts = SimplexOptions::default();
-        let (mut lost, mut points) = (0, 0);
+        let (mut lost, mut nudged, mut points) = (0, 0, 0);
         for _ in 0..400 {
             // `-p x + y <= r`, `x - q y <= s` with `p q < 1`: a bounded cone's end. The third
             // column is in no such row, open, and has a ray: its cost must stay.
@@ -267,8 +273,9 @@ mod tests {
                 assert_eq!(sol.status, LpStatus::Optimal);
                 let own = probe_safe_bound(&sol, &sp, &c, m, n, &b, &l, &u);
                 let (safe, solves) = certified_probe(&sol, &sp, &c, m, n, &b, &l, &u, &opts);
-                assert_eq!(solves, usize::from(own.is_none()));
-                lost += solves;
+                assert!(solves <= usize::from(own.is_none()));
+                lost += usize::from(own.is_none());
+                nudged += solves;
                 let most = -safe.expect("a proven end");
                 let corner = [s + q * r, r + p * s].map(|v| v / (1.0 - p * q));
                 assert!(
@@ -289,7 +296,54 @@ mod tests {
                 }
             }
         }
-        assert!(lost > 50 && points > 2000, "{lost} {points}");
+        assert!(
+            lost > 50 && nudged > 50 && points > 2000,
+            "{lost} {nudged} {points}"
+        );
+    }
+
+    /// The greatest `x` where `z` cancels: `10 x - 0.1 z = r` and `-20 x + 0.1 z + w = -s`
+    /// add up to `w = 10 x + r - s`, and `w` has a row of its own. `x` and `z` go up together
+    /// along a ray that `w`'s row ends, so every cost but 0 on `z` follows it further than the
+    /// bound of `x` may be off, and with the wrong sign it has no end. The solve has the
+    /// reduced cost of `z` as 1e-19 in many: the rounded dual has it as 0. This is the root of
+    /// MINLPLib's `wallfix`, whose bound stood at 0 for as long as it was given.
+    #[test]
+    fn rows_that_cancel_do_not_lose_the_probes_bound() {
+        let mut seed = 5u64;
+        let mut unit = || {
+            seed = (seed.wrapping_mul(6364136223846793005)).wrapping_add(1442695040888963407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let opts = SimplexOptions::default();
+        let mut lost = 0;
+        for _ in 0..400 {
+            // Columns x, z, z2, w and the slack of `w <= 4`; `z2` cancels as `z` does.
+            let (p, q) = (0.1 * (1.0 + unit()), 1e-5 * (1.0 + unit()));
+            let sp = SparseCols::from_csc(
+                vec![0, 2, 4, 6, 8, 9],
+                vec![0, 1, 0, 1, 0, 1, 1, 2, 2],
+                vec![10.0, -20.0, -p, p, -q, q, 1.0, 1.0, 1.0],
+            );
+            let (m, n) = (3, 5);
+            let (r, s) = (unit(), unit());
+            let b = [r, -s, 4.0];
+            let (l, u) = ([0.0; 5], [1e20; 5]);
+            // `-10 x + w = r - s`: x = (w - r + s) / 10, at most (4 - r + s) / 10.
+            let c = [-1.0, 0.0, 0.0, 0.0, 0.0];
+            let sol = solve_lp_cols(sp.clone(), m, n, &c, &l, &u, &b, &opts);
+            assert_eq!(sol.status, LpStatus::Optimal);
+            let own = probe_safe_bound(&sol, &sp, &c, m, n, &b, &l, &u);
+            let (safe, _) = certified_probe(&sol, &sp, &c, m, n, &b, &l, &u, &opts);
+            lost += usize::from(own.is_none());
+            let most = -safe.expect("a proven end");
+            let truth = (4.0 - r + s) / 10.0;
+            assert!(
+                most >= truth - 1e-15 && most <= truth + 1e-8,
+                "{most} {truth}"
+            );
+        }
+        assert!(lost > 20, "{lost}");
     }
 
     /// The sweep's tightened bounds must equal independent cold min/max solves of

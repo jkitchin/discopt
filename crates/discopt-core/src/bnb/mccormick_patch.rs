@@ -174,6 +174,21 @@ fn box_finite(v: f64) -> bool {
     v.is_finite() && v.abs() < INF_SENTINEL
 }
 
+/// The least value of `c * x` over `[lo, hi]`, minus infinity where the side it is at is open.
+///
+/// The sentinel is no number: `1e-6 * 1e20` is an ordinary 1e14. As the end of a row's activity
+/// that capped the slack, and `min x` with `x^4 >= 5` was cut off at -1e14 and proved optimal
+/// there.
+#[inline]
+pub fn least_term(c: f64, lo: f64, hi: f64) -> f64 {
+    let end = if c > 0.0 { lo } else { hi };
+    if box_finite(end) {
+        c * end
+    } else {
+        f64::NEG_INFINITY
+    }
+}
+
 /// The outward slack for a row rhs / bound whose terms have total magnitude
 /// `mag_sum` (issue #956). Always `>= 0`, so adding it to a `<=` rhs (or to the
 /// high side of a bound, negated on the low side) can only ever *relax*.

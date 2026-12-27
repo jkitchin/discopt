@@ -73,7 +73,7 @@ impl Condition {
             };
             let (metric, op) = (atom[..at].trim(), &atom[at..at + len]);
             let value: f64 = atom[at + len..].trim().parse().ok()?;
-            let known = METRICS.contains(&metric) && op != "=";
+            let known = METRICS.contains(&metric) && op != "=" && !value.is_nan();
             known.then(|| (metric.into(), op.into(), value))
         };
         let clauses = clean.split("&&").map(|atom| {
@@ -220,6 +220,9 @@ pub(crate) struct Session {
     pub(crate) mode: Option<Go>,
     /// Commands of a script, before those of the front.
     pub(crate) script: VecDeque<String>,
+    /// The files whose commands are being done, each with how many commands of the script
+    /// come after its own.
+    pub(crate) sources: Vec<(std::path::PathBuf, usize)>,
     /// Ends the solve.
     pub(crate) stop: Arc<AtomicBool>,
     /// Someone wants a pause (Ctrl-C).
@@ -264,7 +267,10 @@ impl Listener for Ear {
     }
 
     fn step(&mut self, step: &Step<'_>) {
-        self.0.borrow_mut().step(step);
+        let mut session = self.0.borrow_mut();
+        session.hear.hold(true);
+        session.step(step);
+        session.hear.hold(false);
     }
 
     fn drops(&mut self, node: &core::Node) {
@@ -790,6 +796,8 @@ impl Session {
         loop {
             let command = match self.script.pop_front() {
                 Some(text) => {
+                    let left = self.script.len();
+                    self.sources.retain(|s| s.1 <= left);
                     let command = Command::own(text);
                     if let Some(front) = &mut self.front {
                         front.echo(&command);
@@ -797,6 +805,7 @@ impl Session {
                     Some(command)
                 }
                 None => {
+                    self.sources.clear();
                     let mut front = self.front.take();
                     let read = front
                         .as_mut()

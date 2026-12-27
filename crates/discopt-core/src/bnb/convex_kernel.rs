@@ -27,7 +27,7 @@
 //! reference so any divergence is caught.
 
 use crate::bnb::branching::Pseudocosts;
-use crate::bnb::spatial_kernel::least_term;
+use crate::bnb::mccormick_patch::least_term;
 use crate::lp::basis::{Basis, BASIC};
 use crate::lp::cover::separate_cover_csc;
 use crate::lp::crossover::LpView;
@@ -3796,6 +3796,24 @@ mod tests {
         let g = row.gradient_dense(&x, N);
         assert!((g[0] - (-0.3)).abs() < 1e-15);
         assert!((g[2] - 1.0).abs() < 1e-15);
+    }
+
+    /// `1e20` is no bound, and `1e-6 * 1e20` no activity: a cap of 1e14 on the slack of
+    /// `1e-6 x <= 3` cuts off every `x < -1e20`, which the box holds.
+    #[test]
+    fn a_row_over_an_open_column_leaves_its_slack_open() {
+        for open in [1e20, f64::INFINITY] {
+            for (v, lo, hi) in [(1e-6, -open, 5.0), (-1e-6, -5.0, open)] {
+                let row = AsmRow {
+                    cols: vec![0],
+                    coeffs: vec![v],
+                    rhs: 3.0,
+                    is_eq: false,
+                };
+                let u = assemble(1, &[lo], &[hi], &[row]).5;
+                assert_eq!(u[1], 1e20, "{v} * [{lo}, {hi}]");
+            }
+        }
     }
 
     // ── a discarded subtree must never yield a certificate (#871) ─────────────

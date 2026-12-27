@@ -265,7 +265,7 @@ impl<'a> ProvenConvex<'a> {
         let wanted: &[usize] = if how.exclude { &c.integer } else { &[] };
         let left_out = LeftOut::new(&c.lo, &c.hi, wanted)?;
         let mut contradicted = false;
-        let found = self.with_master(opts, local, deadline, |master| {
+        let found = self.with_master(opts, local, deadline, false, |master| {
             Rounds {
                 master,
                 how,

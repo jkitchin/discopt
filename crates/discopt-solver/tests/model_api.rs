@@ -1433,3 +1433,31 @@ fn multipliers_without_a_limit_leave_the_others_right() {
         "{y1} {rx}"
     );
 }
+
+/// The first point of a model without a least value may lie past 1e20, the infinity of the LP.
+/// The box of the points as good as that one was `[-1e20, -8.6e23]` there, and the LP empty.
+#[test]
+fn a_point_past_the_lp_infinity_is_no_box() {
+    let mut m = Model::new();
+    let x = m.add_var(Continuous, -INF, INF).unwrap();
+    let y = m.add_var(Continuous, -INF, -1.0).unwrap();
+    m.add_constraint(-INF, x + y + x.exp(), -1.0).unwrap();
+    m.set_objective(Minimize, 1.0 * x).unwrap();
+    m.set_option("max_nodes", 200).unwrap();
+    let s = m.solve().unwrap();
+    eprintln!("{s:?}");
+    let claims = [SolveStatus::Optimal, SolveStatus::Infeasible];
+    assert!(!claims.contains(&s.status) && s.bound.is_none(), "{s:?}");
+
+    // `x <= -1e22`, by the rows.
+    let mut m = Model::new();
+    let x = m.add_var(Continuous, -INF, INF).unwrap();
+    let y = m.add_var(Continuous, -1.0, 1.0).unwrap();
+    m.add_constraint(-INF, 1e-12 * x + y, -1e10).unwrap();
+    m.set_objective(Minimize, (y - 0.3).pow(2.0)).unwrap();
+    let refused = m.solve().unwrap_err();
+    assert!(
+        format!("{refused:?}").contains("PastSentinel"),
+        "{refused:?}"
+    );
+}

@@ -48,7 +48,7 @@ If no description is given, ask the user to describe their optimization problem.
    # --- Variables ---
    x = m.continuous("x", shape=(n,), lb=0)  # non-negative continuous
    y = m.binary("use", shape=(k,))  # binary selection
-   n = m.integer("batches", lb=0, ub=100)  # integer
+   batches = m.integer("batches", lb=0, ub=100)  # integer
 
    # --- Objective ---
    m.minimize(...)  # or m.maximize(...)
@@ -71,7 +71,7 @@ If no description is given, ask the user to describe their optimization problem.
    - Use `dm.prod(...)` for products
    - Use `dm.norm(x, ord=2)` for norms
    - Use `dm.minimum(a, b)` / `dm.maximum(a, b)` for element-wise min/max
-   - Use `m.if_then(y, [constraints], name=...)` instead of manual big-M formulations
+   - Use `m.if_then(y, [constraints], name=...)` instead of manual big-M formulations: the rows hold when `y` is 1. For "only if `y` is 1", write `m.if_then(1 - y, [x <= 0])`
    - Use `m.either_or([[...], [...]], name=...)` for disjunctive constraints
    - Use `m.implies(y1, y2, name=...)` for logical implication (y1=1 => y2=1)
    - Use `m.at_least(k, [y1, y2, ...], name=...)` for cardinality lower bounds
@@ -80,12 +80,12 @@ If no description is given, ask the user to describe their optimization problem.
    - Use `m.iff(y1, y2, name=...)` for logical equivalence (y1=1 <=> y2=1)
    - Use `m.sos1(vars)` / `m.sos2(vars)` for special ordered sets
    - Use `m.complementarity(x, y)` for complementarity / MPEC conditions (0 ≤ x ⊥ y ≥ 0)
-   - Use `m.solve(gdp_method="hull")` for tighter GDP relaxations (default is "big-m")
+   - Leave the default `gdp_method` ("big-m") at first. `m.solve(solver="rust", gdp_method="hull")` gives a tighter relaxation of `either_or` disjunctions (not of `if_then`); without `solver="rust"` it also changes the engine
    - Use `m.parameter("name", value=...)` for data that may change (sensitivity analysis)
    - Use numpy arrays and `@` for matrix operations
 
    **Sets & indexing (Pyomo/JuMP-style) — prefer for sparse, named-index models:**
-   - `S = m.set("plants", ["A", "B", "C"])`, `T = dm.RangeSet("t", 1, 13)`,
+   - `S = m.set("plants", ["A", "B", "C"])`, `T = dm.RangeSet(1, 13, name="t")`,
      product/algebra via `S * T`, `S | T`, `S & T`, `S - T`, filter with `S.where(...)`.
    - Indexed vars/params: `x = m.continuous("x", over=S)`, `p = m.parameter("p", value={...}, over=S)`.
    - Indexed constraint families: `m.constraint(S, lambda k: x[k] <= cap[k], name="cap")`
@@ -95,8 +95,9 @@ If no description is given, ask the user to describe their optimization problem.
      `example_multicommodity_flow()` for idiomatic patterns.
 
    **Special structure** — if you recognize one of these, say so and route accordingly:
-   - Posynomial/monomial objective & constraints → geometric program; `discopt.gp.classify_gp(m)`
-     detects it and `discopt.gp.solve_gp(m)` solves via the convex log-space transform.
+   - Posynomial/monomial objective & constraints → geometric program. A plain `m.solve()`
+     recognises it and solves the convex log-space form (`discopt.gp.solve_gp(m)` does so
+     explicitly). Give the variables positive lower bounds.
    - Two-stage / block-angular structure → annotate with `m.first_stage(...)`,
      `m.second_stage(...)`, `m.mark_coupling(...)` so `decomposition="benders"`/`"lagrangian"`
      can be used at solve time (see `/reformulate`).
@@ -119,6 +120,10 @@ If no description is given, ask the user to describe their optimization problem.
    if result.x is not None:
        print(f"x = {result.value(x)}")
    ```
+   Keep to `time_limit`, `gap_tolerance`, `max_nodes` and `initial_solution` unless there is a
+   reason: most other options move the solve from the default Rust solver to an older engine.
+   A proven optimum is `status == "optimal"` with `gap_certified` true. If the solve is slow,
+   see `/diagnose`.
 
 8. **Mention the CLI** when relevant. A model exported to `.nl` can be solved
    from the shell with `discopt solve model.nl` (warm daemon, `--format json`,

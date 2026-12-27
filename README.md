@@ -19,11 +19,13 @@ Jacobian, and Hessian evaluation.
 ## Features
 
 - **Algebraic modeling API** -- continuous, binary, and integer variables with operator overloading
-- **Spatial Branch and Bound** -- Rust-powered node pool, branching, and pruning; the native Rust spatial B&B kernel is the default engine (`DISCOPT_NATIVE_SPATIAL_KERNEL=0` opts back to the Python tree)
+- **A solver written in Rust** -- `Model.solve()` hands most models, from an LP to a nonconvex MINLP, to the crate `crates/discopt-solver` as a whole: relaxations, search, cuts and local solves run without Python. `algorithm_route` in the result names what answered; the older engines take a model when an option asks for one of them, when the crate cannot represent it, or when it leaves the model open ([how the default engine is chosen](docs/global_optimization.md#how-the-default-engine-is-chosen))
+- **A command of its own** -- `discopt-solver model.nl` solves a file with no Python, with flags as those of `scip` ([docs/discopt_solver.md](docs/discopt_solver.md))
+- **A debugger for solves** -- step through the search, see the tree and the bounds, and ask `diagnose` what holds a slow solve back ([docs/debugger.md](docs/debugger.md))
 - **Rust AD tape for NLP evaluation** -- objective, gradient, constraint Jacobian, and Lagrangian Hessian (dense and sparse) come from a POUNCE-backed tape with no JAX on the path; `DISCOPT_NLP_EVAL=jax` restores the legacy JAX evaluator
-- **In-house LP/MILP engine** -- pure-Rust primal/dual simplex with warm starts and a sparse LU basis (a Rust port of HiGHS's `HFactor` by default, `feral` as the opt-out); it drives every MINLP node LP. It is also the default for models classified as *pure* LP/MILP at entry, with a HiGHS route (discopt-verified certificates) as the automatic fallback when the Rust engine gives no answer (`DISCOPT_LP_ENGINE=highs` selects HiGHS, `=rust` pins the Rust engine)
-- **NLP backends** -- POUNCE (pure-Rust Ipopt port, the universal default) and cyipopt (Ipopt); `nlp_solver="simplex"` selects the pure-Rust warm-started-simplex MILP B&B. The pure-JAX IPM has been retired -- `"ipm"`/`"sparse_ipm"` remain as back-compat aliases
-- **Convex relaxations** -- an LP-form McCormick relaxation with lifted bilinear/multilinear terms (exact multilinear hull via RLT) plus a 22-intrinsic univariate envelope table in the uniform factorable engine (`exp`/`log` family, trig and inverse trig, hyperbolics and their inverses, `erf`, `log1p`, `sigmoid`/`softplus`, `entropy`, ...); every univariate function the API exposes except `sign` gets a certified dual bound. Rigorous alphaBB underestimators and G-convexity / convex-transformable relaxations; adaptive McCormick partitioning via AMP (below)
+- **In-house LP/MILP engine** -- pure-Rust primal/dual simplex with warm starts and a sparse LU basis (a Rust port of HiGHS's `HFactor` by default, `feral` as the opt-out); it solves pure LPs and MILPs and the LP of every MINLP node. A HiGHS route (discopt-verified certificates) is the automatic fallback for a pure LP or MILP that the Rust engine gives no answer to (`DISCOPT_LP_ENGINE=highs` selects HiGHS, `=rust` pins the Rust engine)
+- **NLP backends** -- POUNCE (pure-Rust Ipopt port, the default) finds the local solutions; cyipopt (Ipopt) is the optional alternative. `"ipm"`/`"sparse_ipm"` are back-compat aliases
+- **Convex relaxations** -- an LP-form McCormick relaxation with lifted bilinear/multilinear terms (exact multilinear hull via RLT) plus a table of univariate envelopes in the uniform factorable engine (`exp`/`log` family, trig and inverse trig, hyperbolics and their inverses, `erf`, `log1p`, `sigmoid`/`softplus`, `entropy`, ...); every univariate function the API exposes except `sign` gets a certified dual bound. Rigorous alphaBB underestimators and G-convexity / convex-transformable relaxations; adaptive McCormick partitioning via AMP (below)
 - **Certified global MINLP** -- Adaptive Multivariate Partitioning (`solver="amp"`) for nonconvex bilinear/trilinear/signomial/trig models, and a signomial global optimizer (`DISCOPT_SGO`) for mixed-sign signomial and integer-signomial problems
 - **Decomposition solvers** -- MIP-NLP family (`solver="mip-nlp"`: OA, ECP, FP, GOA, LP/NLP-BB), Benders and Generalized Benders (GBD), Lagrangian decomposition, Dantzig-Wolfe branch-price-and-cut, and an automatic structure/decomposition advisor
 - **Derivative-free optimization** -- `solver="direct"` (sampling search over black-box `dm.custom` bodies) and `solver="surrogate"` (surrogate-model search); both are explicitly non-certifying, and a governed variant runs as a root heuristic
@@ -56,7 +58,7 @@ Jacobian, and Hessian evaluation.
 - **Dynamic optimization** -- DAE collocation (Radau/Legendre), finite differences, and method-of-lines for optimal control, parameter estimation, and PDE-constrained optimization, with multi-experiment trajectory fitting
 - **Benchmark interfaces** -- CUTEst (NLP test set), MINLPLib `.nl`, and QPLIB (453 quadratic instances, 390 nonconvex, with reference solution vectors)
 - **LLM integration** (optional) -- conversational model building, diagnostics, and reformulation suggestions
-- **Extensive test suite** -- 1,500+ Rust + 16,200+ Python test functions
+- **Extensive test suite** -- Rust and Python tests, with known optima, adversarial models and a corpus of MINLPLib instances
 
 ## Quick Start
 
@@ -81,23 +83,32 @@ print(result.x)          # {"x": array(0.5), "y": array(0.5), "z": array(0.)}
 ## Architecture
 
 ```
-Model.solve()  -->  Python orchestrator  -->  Rust B&B kernel / TreeManager
+discopt-solver model.nl  ---------------------+
+                                              v
+Model.solve()  -->  Python orchestrator  -->  Rust solver (crates/discopt-solver)
+                        |                       presolve, relaxations, cuts, search
+                        |                       in-house simplex (LPs), POUNCE (NLPs)
                         |                          |
-                  NLP evaluation:            Node pool / branching / pruning
-                    POUNCE AD tape           In-house primal/dual simplex (node LPs)
-                    (default, JAX-free)      Zero-copy numpy arrays (PyO3)
-                  NLP backends:
-                    pounce  (pure-Rust Ipopt port)  [default]
-                    cyipopt (Ipopt)                 [fallback]
+                        v                          v
+                    other engines, for an option that asks for one, a model
+                    the Rust solver cannot represent, or one it leaves open:
+                      LP/MILP engine, HiGHS, MIP-NLP family, NLP-BB,
+                      native spatial kernel, spatial B&B in Python, AMP, ...
 ```
 
-**Rust backend** (`crates/discopt-core`): Expression IR, Branch and Bound tree (node
-pool, branching, pruning), the native spatial B&B kernel, in-house primal/dual
-simplex with a sparse LU basis (a port of HiGHS's `HFactor`; `feral` is the opt-out), .nl file parser, FBBT/presolve (interval
-arithmetic, probing, Big-M simplification).
+**Rust solver** (`crates/discopt-solver`): the whole solve of an LP, MILP, NLP or MINLP
+without Python, as a library, as the command `discopt-solver`, and as what
+`Model.solve()` asks first. It builds on `discopt-core` and on the POUNCE crates.
+
+**Rust core** (`crates/discopt-core`): Expression IR, Branch and Bound tree (node
+pool, branching, pruning), the spatial and convex searches, the MILP engine, in-house
+primal/dual simplex with a sparse LU basis (a port of HiGHS's `HFactor`; `feral` is the
+opt-out), .nl file parser, FBBT/presolve (interval arithmetic, probing, Big-M
+simplification).
 
 **Rust-Python bindings** (`crates/discopt-python`): PyO3 bindings with zero-copy numpy
-array transfer for the B&B tree manager, expression IR, batch dispatch, and .nl parser.
+array transfer for the Rust solver, the B&B tree manager, expression IR, batch dispatch,
+and .nl parser.
 
 **NLP evaluation** (`python/discopt/_tape_nlp_evaluator.py`, `_nl_expr_compiler.py`):
 objective, gradient, constraints, Jacobian, and Lagrangian Hessian (dense and sparse)
@@ -118,10 +129,9 @@ names the construct the tape has no opcode for and the extra to install.
 **Relaxation layer** (`python/discopt/_relax`): DAG compiler, the uniform factorable
 relaxation engine, the LP-form McCormick relaxation, alphaBB, cutting planes and
 convexity detection. This layer is
-**numpy**: measured over eight nonlinear corpus instances, a default solve loads
-~50 `_relax` modules -- envelope evaluation (`uniform_relax`, `mccormick_lp`,
-`incremental_mccormick`) and cut separation (`cutting_planes`,
-`multilinear_separation`, `psd_cuts`) among them -- and zero `jax` modules. JAX is
+**numpy**, and serves the engines behind the Rust solver, which has relaxations of its
+own: a solve that the Rust solver answers loads presolve and convexity code from here, and
+no envelope or cut code. JAX is
 imported only by the legacy evaluator fallback, the `dm.custom` reduced-space engine
 and the optional differentiable-solve subsystem. (A McCormick-NLP relaxation route
 with its piecewise, Taylor/Chebyshev and learned envelope variants was retired in
@@ -133,35 +143,33 @@ LP/QP/NLP, the in-house simplex LP/MILP backends, cyipopt for Ipopt, AMP, the MI
 decomposition family, GDPopt-LOA, the DFO backends (`direct`, `surrogate`), and an
 optional Gurobi backend. HiGHS (`highspy`) is a core dependency: a pure LP or MILP
 takes the in-house Rust engine and falls back to the verified HiGHS route
-(`lp_milp_highs.py`) if the Rust route errors. `DISCOPT_LP_ENGINE=highs` selects HiGHS
+(`lp_milp_highs.py`) if that gives no answer. `DISCOPT_LP_ENGINE=highs` selects HiGHS
 outright, and `DISCOPT_LP_ENGINE=rust` (or an install without `highspy`, such as the
 browser build) uses the in-house engine with no fallback.
 
 **Interfaces** (`python/discopt/interfaces`): PyCUTEst-based evaluator for NLP
 benchmarking against the CUTEst test set, and a native QPLIB reader.
 
-**Orchestrator** (`python/discopt/solver.py`): End-to-end `Model.solve()` connecting all
-components. At each B&B node: solve the relaxation with tightened bounds, prune
-infeasible nodes, fathom integer-feasible solutions, branch on the selected variable.
+**Orchestrator** (`python/discopt/solver.py`): `Model.solve()` classifies the model, asks
+the Rust solver, and checks its point again on the model as you declared it. Where another
+engine has to take the model, it runs that one and keeps the better point and bound.
 
 ## NLP Backends
 
 | Backend                        | Implementation                        | Use Case                                    |
 |--------------------------------|---------------------------------------|---------------------------------------------|
-| `pounce` (default)             | Pure-Rust Ipopt port                  | Universal default: LP/QP/MILP/MIQP/NLP/MINLP |
-| `ipopt` / `cyipopt`            | Ipopt via cyipopt                     | NLP node and continuous solves; most robust |
-| `simplex`                      | Pure-Rust warm-started simplex B&B    | MILP via the in-house Rust B&B              |
-| `ipm` / `sparse_ipm`           | Back-compat aliases                   | Simplex-first LP/MILP routing; resolve to POUNCE for NLP/MINLP |
+| `pounce` (default)             | Pure-Rust Ipopt port                  | Local solves of any continuous model or subproblem |
+| `ipopt` / `cyipopt`            | Ipopt via cyipopt                     | The same, with Ipopt's own code; needs `discopt[ipopt]` |
+| `simplex`                      | In-house Rust simplex                 | A MILP, on the engine behind the Rust solver |
+| `ipm` / `sparse_ipm`           | Back-compat aliases                   | POUNCE for NLP/MINLP, the simplex for LP/MILP |
 
-The pure-JAX interior-point method has been retired. `nlp_solver="ipm"` is kept as an
-alias so existing scripts keep working: it selects the simplex-first matrix routing for
-LP/MILP and resolves to POUNCE for NLP/MINLP.
+`nlp_solver` names the solver of the nonlinear subproblems. LPs, MILPs and the LP of each
+node run on the in-house simplex whatever it says. Any value but the default also takes the
+model from the Rust solver to the engines in Python.
 
 ```python
-result = model.solve()                       # default: POUNCE
-result = model.solve(nlp_solver="pounce")    # POUNCE (pure-Rust Ipopt port)
+result = model.solve()                       # POUNCE where a local solve is needed
 result = model.solve(nlp_solver="ipopt")     # Ipopt via cyipopt
-result = model.solve(nlp_solver="simplex")   # pure-Rust simplex MILP B&B
 ```
 
 ## Benchmarks
@@ -194,12 +202,12 @@ See the benchmark notebooks for full scaling plots and details:
 ## Installation
 
 Requires Python 3.12+; building from source additionally needs Rust 1.89+.
-POUNCE -- the default numerical engine -- is a pure-Rust Ipopt port installed as a
+The wheel holds the Rust solver, so nothing else has to be built. POUNCE, the default
+solver of nonlinear subproblems, is a pure-Rust Ipopt port installed as a
 core dependency, with no system libraries needed. **HiGHS** (`highspy`) is a core
-dependency too: pure LP and MILP models default to discopt's in-house Rust engine, with
-the verified HiGHS route as the fallback when the Rust route errors, and
-`DISCOPT_LP_ENGINE=highs` selects HiGHS outright. Select the engine with
-`DISCOPT_LP_ENGINE=auto|highs|rust` (default `auto`). **JAX is optional** (the `discopt[jax]` extra, #1873):
+dependency too: pure LP and MILP models go to discopt's in-house Rust engine, and
+the verified HiGHS route is the fallback where that gives no answer. Select the engine with
+`DISCOPT_LP_ENGINE=auto|highs|rust` (default `auto`; `highs` selects HiGHS outright). **JAX is optional** (the `discopt[jax]` extra, #1873):
 a default solve does not import it (see the NLP-evaluation note above). It is needed
 for a model with no tape opcode (`dm.custom`, a `dm.external` nested inside another
 one's argument), `DISCOPT_NLP_EVAL=jax`, and the features that use JAX autodiff on
@@ -235,6 +243,7 @@ maturin develop --release
 
 # Run the fast default PR battery
 cargo test -p discopt-core
+cargo test -p discopt-solver    # the Rust solver; takes longer to build
 JAX_PLATFORMS=cpu JAX_ENABLE_X64=1 make test
 ```
 
@@ -242,17 +251,18 @@ JAX_PLATFORMS=cpu JAX_ENABLE_X64=1 make test
 `pr_correctness` subset. Full correctness, integration, and benchmark markers
 remain available through the explicit Make targets.
 
-Optional extras: `ipopt`, `cutest`, `gams`, `llm`, `sdp`, `nn` (ONNX), `pyomo`,
-`ml` (scikit-learn), `xgboost`, `lightgbm`, `gnn`, `learned`, `sympy`, `dev`, `all`.
+Optional extras: `jax`, `ipopt`, `gurobi`, `scip`, `pyomo`, `gams`, `cutest`, `llm`,
+`mcp`, `sdp`, `nn` (ONNX), `ml` (scikit-learn), `torch`, `xgboost`, `lightgbm`, `gnn`,
+`learned`, `plot`, `sympy`, `dev`, `all`.
 `pounce` and `highs` also exist as no-op back-compat aliases -- both packages are
 core dependencies now, so neither extra installs anything extra.
 
 ### Solving nonconvex MINLPs with AMP
 
-For problems with nonconvex nonlinearities (bilinear, trilinear, signomial,
-trig), the default branch-and-bound path only certifies optimality when the
-relaxation is convex. The Adaptive Multivariate Partitioning (AMP) solver
-gives discopt a **certified-global** path for these problems:
+`Model.solve()` searches nonconvex models (bilinear, trilinear, signomial, trig) with
+spatial branch and bound, and proves the global optimum where the gap closes. Adaptive
+Multivariate Partitioning (AMP) is a second method with a proof of its own, worth a try
+where the default leaves a gap:
 
 ```python
 import discopt.modeling as dm
@@ -266,11 +276,11 @@ m.subject_to(x - y >= -3.0)
 
 result = m.solve(solver="amp", rel_gap=1e-4)
 print(result.status, result.objective, result.gap)
-# optimal -10.0 5.03e-05   (global minimum -10 at x=1, y=4)
+# optimal -9.999999997139021 8.361666517911542e-06   (global minimum -10 at x=1, y=4)
 ```
 
 `status="optimal"` is the certificate: AMP closed the gap below `rel_gap`, so
-`-10.0` is proven global, not merely the best point found. When AMP cannot close
+the value is proven global, not merely the best point found. When AMP cannot close
 the gap within `max_iter` it returns `status="feasible"` and a `result.gap` you
 can read -- an honest refusal to certify, never a false `optimal`.
 
@@ -290,7 +300,7 @@ Common tuning knobs (all keyword-only on `Model.solve(solver="amp", ...)`):
 | `convhull_ebd` | `False` | Logarithmic Gray-code embedded SOS2 binaries |
 | `presolve_bt` | `True` | OBBT/FBBT bound tightening before the first MILP |
 | `obbt_at_root` | `True` | Strengthen variable bounds at the root |
-| `milp_solver` | `"auto"` | MILP master backend: `"auto"`, `"pounce"`, `"simplex"`, or `"gurobi"` |
+| `milp_solver` | `"auto"` | MILP master backend: `"auto"`, `"simplex"`, `"pounce"`, `"highs"`, or `"gurobi"` |
 | `partition_method` | `"adaptive"` | How to pick which variable/interval to refine |
 
 Gurobi can be used as AMP's MILP-master subsolver without changing the global
@@ -406,11 +416,12 @@ discopt gams-register    # Register discopt as a GAMS solver
 discopt gams-daemon      # Control the warm GAMS solver daemon
 discopt gams-verify      # Run the packaged .gms corpus through GAMS with solver=discopt
 discopt install-skills   # Install Claude Code slash commands and agents
+discopt mcp              # Serve discopt to MCP clients such as Claude Desktop
 ```
 
 `discopt solve` accepts the usual solve controls as flags (`--profile`,
-`--time-limit`, `--gap`, `--solver`, `--rlt`, `--partitions`, `--tuning`,
-`--json`, `--sol`).
+`--time-limit`, `--gap`, `--threads`, `--solver`, `--rlt`, `--tuning`,
+`--json`, `--sol`). [docs/mcp.md](docs/mcp.md) has the MCP server.
 
 External packages can add subcommands through the `"discopt.cli"` entry-point
 group (see the protocol notes in `python/discopt/cli.py`). For example, the
@@ -455,14 +466,15 @@ discopt-solver --help                                 # all flags and settings
 ```
 
 `discopt-solver stub -AMPL` writes `stub.sol`, AMPL's protocol for solvers, so Pyomo can
-call it: `SolverFactory("asl", executable="discopt-solver")`.
+call it: `SolverFactory("asl:discopt-solver")`.
 
 `discopt-solver model.nl --debug` opens its debugger: step through the search, see the tree and
 the bounds, and ask `diagnose` what holds a slow solve back. `--trace` and `--view run.html` keep a
 solve to look at later ([docs/debugger.md](docs/debugger.md)).
 
 It always uses the Rust solver. `discopt solve` begins with it too, and goes on with other methods
-of the Python package where it gives no answer.
+of the Python package where it gives no answer. The page of the command, with a first run, its
+settings and its exit codes, is [docs/discopt_solver.md](docs/discopt_solver.md).
 
 From Rust, use the crate `discopt-solver` ([its README](crates/discopt-solver/README.md)), or write
 the model with [oximo](https://crates.io/crates/oximo) and solve it with
@@ -509,7 +521,7 @@ against; see [Benchmarks](#benchmarks) above.
 | [**BARON**](https://minlp.com/baron-solver) | The reference commercial global MINLP solver, and the one discopt's standard head-to-head panel compares against (run through GAMS, since the AMPL binary ships demo-licensed). |
 | [**SCIP**](https://github.com/scipopt/scip) | Open-source (Apache-2.0) constraint-integer programming with spatial B&B. It reads `.nl` directly, so it is the one external global solver that runs inside discopt's own benchmark harness. Several of discopt's MINLP primal heuristics, its symmetry reductions and its dual-proof analysis are derived from SCIP 10.0.2; see [Third-party code](#third-party-code). |
 | [**Couenne**](https://github.com/coin-or/Couenne) | COIN-OR's spatial branch-and-bound global solver for nonconvex MINLPs, built on factorable reformulation and McCormick envelopes -- the same relaxation machinery discopt's `_relax/` layer implements. |
-| [**HiGHS**](https://github.com/ERGO-Code/HiGHS) | High-performance LP/MIP/QP. discopt uses it as the fallback for models it classifies as *pure* LP/MILP when its Rust engine errors (or as the engine outright with `DISCOPT_LP_ENGINE=highs`), and verifies the certificate itself; its own Rust simplex drives the MINLP node LPs. Much of discopt's Rust MILP engine (LU factorization, presolve, cut separators, search, heuristics) is translated from or derived from HiGHS; see [Third-party code](#third-party-code). |
+| [**HiGHS**](https://github.com/ERGO-Code/HiGHS) | High-performance LP/MIP/QP. discopt uses it as the fallback for models it classifies as *pure* LP/MILP when its Rust engine gives no answer (or as the engine outright with `DISCOPT_LP_ENGINE=highs`), and verifies the certificate itself; its own Rust simplex drives the MINLP node LPs. Much of discopt's Rust MILP engine (LU factorization, presolve, cut separators, search, heuristics) is translated from or derived from HiGHS; see [Third-party code](#third-party-code). |
 | [**Alpine.jl**](https://github.com/lanl-ansi/Alpine.jl) | Julia/JuMP global solver built on adaptive multivariate partitioning -- the same AMP idea behind discopt's `solver="amp"`. |
 | [**EAGO.jl**](https://github.com/PSORLab/EAGO.jl) | Julia global and robust optimization with McCormick relaxations and an extensible B&B. |
 
@@ -545,20 +557,6 @@ weights are decision variables fit simultaneously with a physics model.
 |---|---|
 | [**MINLPLib**](https://www.minlplib.org/) | The MINLP instance library and its reference optima. discopt reads its `.nl` and `.gms` files directly and uses `minlplib.solu` as the correctness oracle. |
 | [**QPLIB**](https://qplib.zib.de/) | 453 quadratic instances (390 nonconvex), read natively by `discopt.interfaces.qplib`. Unlike MINLPLib it ships reference solution *vectors*, so an incumbent can be feasibility-verified directly. |
-
-## Project Statistics
-
-*Last updated: 2026-09-19*
-
-| Category | Count |
-|----------|-------|
-| **Python source** (`python/discopt/`) | 350 files, ~204,000 lines |
-| **Rust source** (`crates/`) | 93 files, ~74,600 lines |
-| **Test code** (`python/tests/`) | 753 files, ~210,800 lines |
-| **Total source + tests** | ~1,196 files, ~489,400 lines |
-| **Python tests** | 9,100+ |
-| **Rust tests** | 777 |
-| **Tutorial notebooks** (`docs/notebooks/`) | 66 |
 
 ## Development History
 

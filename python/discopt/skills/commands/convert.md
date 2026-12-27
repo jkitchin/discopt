@@ -26,7 +26,8 @@ discopt convert model.nl model.mps      # .nl   -> MPS
 discopt convert model.nl model.lp       # .nl   -> CPLEX LP
 ```
 
-Supported endpoints: `.gms`, `.nl`, `.mps`, `.lp`. Hand-translation below is for
+Input is `.gms` or `.nl`; output is `.gms`, `.nl`, `.mps` or `.lp`. A Python model writes the same
+formats with `m.to_gams()`, `m.to_nl()`, `m.to_mps()` and `m.to_lp()`. Hand-translation below is for
 *algebraic modeling languages* (Pyomo/GAMS/AMPL/JuMP source code) that the CLI
 doesn't emit, or when the user wants readable, idiomatic source rather than a
 flat instance file.
@@ -53,9 +54,9 @@ If no model code is given, ask the user to paste their model code or provide a f
 
 | discopt | Pyomo | GAMS | AMPL | JuMP |
 |---------|-------|------|------|------|
-| `m.continuous("x", lb=0, ub=10)` | `Var("x", within=NonNegativeReals, bounds=(0,10))` | `Variable x /0, 10/;` | `var x >= 0, <= 10;` | `@variable(m, 0 <= x <= 10)` |
-| `m.binary("y")` | `Var("y", within=Binary)` | `Binary Variable y;` | `var y binary;` | `@variable(m, y, Bin)` |
-| `m.integer("n", lb=0, ub=100)` | `Var("n", within=Integers, bounds=(0,100))` | `Integer Variable n /0, 100/;` | `var n integer >= 0, <= 100;` | `@variable(m, 0 <= n <= 100, Int)` |
+| `m.continuous("x", lb=0, ub=10)` | `Var(bounds=(0,10))` | `Variable x /lo 0, up 10/;` | `var x >= 0, <= 10;` | `@variable(m, 0 <= x <= 10)` |
+| `m.binary("y")` | `Var(within=Binary)` | `Binary Variable y;` | `var y binary;` | `@variable(m, y, Bin)` |
+| `m.integer("n", lb=0, ub=100)` | `Var(within=Integers, bounds=(0,100))` | `Integer Variable n /lo 0, up 100/;` | `var n integer >= 0, <= 100;` | `@variable(m, 0 <= n <= 100, Int)` |
 | `m.continuous("x", shape=(n,))` | `Var(range(n), ...)` | `Variable x(I);` | `var x{I};` | `@variable(m, x[1:n])` |
 
 ### Objective
@@ -81,14 +82,14 @@ If no model code is given, ask the user to paste their model code or provide a f
 | `dm.sqrt(x)` | `sqrt(x)` | `sqrt(x)` | `sqrt(x)` | `sqrt(x)` |
 | `dm.sin(x)` | `sin(x)` | `sin(x)` | `sin(x)` | `sin(x)` |
 | `dm.cos(x)` | `cos(x)` | `cos(x)` | `cos(x)` | `cos(x)` |
-| `dm.sum(...)` | `sum(...)` / `summation(...)` | `sum(I, ...)` | `sum{i in I} ...` | `sum(...)` |
+| `dm.sum(...)` | `sum(...)` / `sum_product(...)` | `sum(I, ...)` | `sum{i in I} ...` | `sum(...)` |
 
 ### Logical Constraints
 
 | discopt | Pyomo | GAMS | AMPL | JuMP |
 |---------|-------|------|------|------|
-| `m.if_then(y, [...])` | GDP `Disjunct` + `Disjunction` | `x$(y.l=1) =l= ...` or indicator | Conditional via complementarity | Indicator via `MOI.Indicator` |
-| `m.either_or([[...],[...]])` | `Disjunction` | Disjunctive programming | `complements` | Disjunction via custom |
+| `m.if_then(y, [...])` | GDP `Disjunct` + `Disjunction` | big-M row, or the solver's indicator option | `y = 1 ==> x <= 5` | `@constraint(m, y --> {x <= 5})` |
+| `m.either_or([[...],[...]])` | `Disjunction` | GAMS EMP `disjunction` | `(...) or (...)`, if the solver takes it | `DisjunctiveProgramming.jl`, or big-M |
 | `m.implies(y1, y2)` | `y1 <= y2` | `y1 =l= y2;` | `y1 <= y2` | `@constraint(m, y1 <= y2)` |
 | `m.at_least(k, [y...])` | `sum(y) >= k` | `sum(I, y(I)) =g= k;` | `sum{i in I} y[i] >= k` | `@constraint(m, sum(y) >= k)` |
 | `m.at_most(k, [y...])` | `sum(y) <= k` | `sum(I, y(I)) =l= k;` | `sum{i in I} y[i] <= k` | `@constraint(m, sum(y) <= k)` |
@@ -104,7 +105,9 @@ If no model code is given, ask the user to paste their model code or provide a f
 4. **Note any features that don't translate directly** and suggest workarounds:
    - `m.if_then()` -> manual big-M in languages without indicator support
    - `m.either_or()` -> GDP transformation or manual disjunction
-   - GPU/streaming features are discopt-specific
+   - `m.complementarity()` -> `complements` in AMPL and JuMP, the `pyomo.mpec` package in Pyomo,
+     an MCP/MPEC model in GAMS
+   - Solver options of `m.solve()` (`gap_tolerance`, `time_limit`, ...) have other names there
 
 ## Output Format
 

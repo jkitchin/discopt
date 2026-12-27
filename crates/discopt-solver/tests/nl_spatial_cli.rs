@@ -47,20 +47,27 @@ fn a_time_limit_past_the_end_of_the_clock_is_none() {
 }
 
 /// MINLPLib ex8_1_6 has two free variables under reciprocals: with their range over a
-/// half-open box a few nodes prove it, without it (the opt-out) a thousand do not.
+/// half-open box fewer nodes prove it than without (the opt-out). That one took over a
+/// thousand while a free variable was split at 5e19.
 #[test]
 fn half_open_ranges_prove_a_free_box_and_opt_out() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/ex8_1_6.nl");
-    for (on, status) in [("1", "optimal"), ("0", "node_limit")] {
+    let nodes = ["1", "0"].map(|on| {
         let out = Command::new(env!("CARGO_BIN_EXE_nl_spatial"))
             .args([path, "--max-nodes", "1000"])
             .env("DISCOPT_KERNEL_HALF_OPEN_RANGE", on)
             .output()
             .unwrap();
-        assert_eq!(field(&out, "status").as_deref(), Some(status), "{on}");
-        let bound: f64 = field(&out, "bound").unwrap().parse().unwrap();
-        assert!(bound <= -10.0860014, "{on}: {bound}");
-    }
+        assert_eq!(field(&out, "status").as_deref(), Some("optimal"), "{on}");
+        let number = |k| field(&out, k).unwrap().parse::<f64>().unwrap();
+        assert!(number("bound") <= -10.0860014, "{on}: {out:?}");
+        assert!(
+            (number("objective") + 10.0860015).abs() < 1e-5,
+            "{on}: {out:?}"
+        );
+        number("nodes")
+    });
+    assert!(nodes[0] < nodes[1] && nodes[1] < 200.0, "{nodes:?}");
 }
 
 /// `minlplib.solu` optima of models with roots, functions and quotients.

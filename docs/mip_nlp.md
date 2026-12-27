@@ -5,6 +5,10 @@ the user-facing entry point for outer approximation (OA), extended cutting plane
 (ECP), feasibility-pump initialization, global OA routing, and the LP/NLP
 branch-and-bound variant.
 
+You do not need it for a convex model with integers: `Model.solve()` proves such a
+model convex by itself and runs LP/NLP branch and bound on it
+({ref}`choosing-the-engine`). This page is for choosing the method and its options.
+
 Use this solver family when the model is a bounded algebraic MINLP and you want
 a decomposition algorithm built around MILP masters and fixed-integer NLP
 subproblems. For harder nonconvex models, compare it with the certified-global
@@ -58,7 +62,7 @@ result = model.solve(
 | `"ecp"` | Extended cutting plane | OA cut loop without fixed-integer NLP incumbent solves. |
 | `"fp"` | Standalone MIP-NLP feasibility pump {cite:p}`Fischetti2005,Bonami2009` | Heuristic incumbent search; does not by itself certify optimality. |
 | `"goa"` | Global OA routing | Convexity-certified models use OA; nonconvex models route through AMP/global relaxations. |
-| `"lp_nlp_bb"` | LP/NLP branch-and-bound {cite:p}`Quesada1992` | Requires `milp_solver="gurobi"` because it uses single-tree lazy callbacks. |
+| `"lp_nlp_bb"` | LP/NLP branch-and-bound {cite:p}`Quesada1992` | One MILP tree with tangent cuts added inside it. Runs on the in-house MILP engine by default. |
 
 `"roa"` is reserved for future regularized-OA naming. Use `"oa"` with
 `add_regularization=...` for the implemented regularization modes.
@@ -402,25 +406,32 @@ AMP-only options are used only when GOA routes to the nonconvex AMP path. If GOA
 routes a convexity-certified model to OA, discopt warns about AMP-only options
 that do not apply.
 
+(lp-nlp-bb)=
 ## LP/NLP branch-and-bound
 
 The LP/NLP BB variant keeps the master tree open and adds OA cuts lazily at
-integer assignments. That single-tree design requires callback support, so the
-implemented backend is currently Gurobi.
+integer assignments.
 
 ```python
 result = model.solve(
     solver="mip-nlp",
     mip_nlp_method="lp_nlp_bb",
-    milp_solver="gurobi",
     init_strategy="rNLP",
 )
 ```
 
-Using another MILP backend with `lp_nlp_bb` raises a backend error. This does
-not mean general nonlinear expressions are sent to Gurobi; discopt still owns
-the MIP-NLP decomposition and uses Gurobi for the callback-capable LP/MILP
-master.
+`milp_solver` chooses the engine of the master:
+
+| `milp_solver` | Master |
+| --- | --- |
+| `"auto"` (default), `"simplex"` | The in-house MILP engine, with the cuts added at the integer points of its tree |
+| `"gurobi"` | Gurobi with lazy callbacks; needs `discopt[gurobi]` and a license |
+| `"highs"` | HiGHS, which has no lazy constraints: its search is stopped at a point that breaks a nonlinear constraint, the cut is added, and it starts again |
+
+`"pounce"` has no tree to add a cut to and raises an error. With
+`mip_nlp_profile="shot"`, `"highs"` is refused as well. No master gets the
+nonlinear expressions: discopt owns the decomposition and sends the master linear
+rows.
 
 ## Backend limitations
 
@@ -431,15 +442,13 @@ master.
 - `milp_solver` controls MILP masters where a method exposes that option.
   The accepted values are `auto` (simplex-first, then POUNCE), `pounce`,
   `simplex`, `gurobi` and `highs`; anything else raises `ValueError`. `highs`
-  is an explicit opt-in master engine (#1060): no default reaches it, and it has
+  is an explicit opt-in: `milp_solver="auto"` never picks it, and it has
   no fallback order. (This is separate from a *pure* LP or MILP model, which
-  `Model.solve()` sends to the in-house Rust engine by default, with HiGHS as
-  its fallback since 0.18.0 (#2868) — see `DISCOPT_LP_ENGINE` and
-  `milp_backend`.) Some methods
-  narrow this further —
-  `lp_nlp_bb` and `solution_pool` require `gurobi`.
+  `Model.solve()` sends to the in-house Rust engine, with HiGHS as the fallback
+  where that gives no answer; see `DISCOPT_LP_ENGINE` and `milp_backend`.)
 - `solution_pool=True` currently requires `milp_solver="gurobi"`.
-- `lp_nlp_bb` requires `milp_solver="gurobi"` for lazy callbacks.
+- `lp_nlp_bb` takes any of them but `pounce`, see {ref}`lp-nlp-bb`.
+  `tree_strategy="single_tree"` of the SHOT profile requires `gurobi`.
 - MIP-NLP methods ignore branch-and-bound-only options such as spatial branching
   policy, learned relaxations, and sub-NLP frequency. discopt reports ignored
   solve options with a warning rather than silently applying them.

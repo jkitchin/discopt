@@ -1,34 +1,85 @@
 # discopt solve routing — how a problem flows through the solver
 
 Reference map of how `Model.solve()` classifies and dispatches a problem, and how
-the two B&B engines (spatial McCormick, NLP-BB) work internally. Line anchors
-(`solver.py:NNNN`) are approximate — grep the named symbols if they drift.
+the two B&B engines in Python (spatial McCormick, NLP-BB) work internally. It names
+functions, not lines: grep for them. The user's view of the first stage is "How the
+default engine is chosen" in `docs/global_optimization.md`.
 
-Three layers:
-1. **Trunk** — entry → selectors → reformulations → classification → per-class dispatch.
-2. **Subtree A** — the spatial McCormick Branch-and-Bound engine.
-3. **Subtree B** — `_solve_nlp_bb` (nonlinear Branch-and-Bound).
+Four layers:
+1. **The Rust solver**: asked first, and for most models the whole story.
+2. **Trunk**: entry → selectors → reformulations → classification → per-class dispatch.
+3. **Subtree A**: the spatial Branch-and-Bound engines: the native kernel, then the tree in Python.
+4. **Subtree B**: `_solve_nlp_bb` (nonlinear Branch-and-Bound).
 
 A recurring **soundness invariant** runs through all of it: every *fast* path
 (convex QP/MIQP/NLP, MILP simplex, integer-bilinear→MILP) is gated by a
 convexity/structure check, and anything not provably safe **falls through to the
-spatial McCormick B&B**, which is the sound default. A node bound is only used to
+spatial B&B**, which is the sound default. A node bound is only used to
 certify optimality (`gap_certified=True`) when it is a *valid* bound; otherwise the
 result degrades to `feasible`/`time_limit` with `gap_certified=False`.
+
+---
+
+## 0. The Rust solver, class by class (`Model.solve` in `modeling/core.py`)
+
+`Model.solve` offers the model to `crates/discopt-solver` (`_solve_by_crate` in
+`solver.py`) before the convex kernel, before every pre-solve phase and before
+`solve_model`. `_CRATE_CLASSES` lists the classes in the order they are asked:
+
+| Class | Models | Switch (`=0` turns it off) | `algorithm_route` |
+|---|---|---|---|
+| `lp` | LP | `DISCOPT_LP_CRATE` | `rust-lp: discopt-solver, simplex to a vertex` |
+| `linear` | MILP | `DISCOPT_LINEAR_CRATE` | `rust-linear: discopt-solver MILP engine` |
+| `convex` | with integers, proved convex | `DISCOPT_CONVEX_CRATE` | `rust-convex: discopt-solver LP/NLP branch and bound` |
+| `continuous` | continuous, proved convex | `DISCOPT_CONTINUOUS_CRATE` | `rust-convex: discopt-solver, one local solve proved by its multipliers` |
+| `geometric` | continuous geometric programs | `DISCOPT_GEOMETRIC_CRATE` | `rust-geometric: discopt-solver, in the logarithms of the variables` |
+| `logic` | indicators, either-or, SOS, formulas, complementarity | `DISCOPT_LOGIC_CRATE` | `rust-logic: discopt-solver, on the rows the logic stands for` |
+| `spatial` | any other nonlinear model | `DISCOPT_SPATIAL_CRATE` | `rust-spatial: discopt-solver` |
+
+One step goes before all of them: the Shor relaxation of an all-quadratic nonconvex continuous model
+(`solve_by_relaxation` in `_lagrangian_certificate.py`, `DISCOPT_SHOR_CERTIFICATE`, default on), with the
+route `lagrangian-convex: ...` where it settles the model.
+
+A class steps aside (`_crate_declines`) when
+
+- an option outside `_CRATE_HONOURS` (`time_limit`, `gap_tolerance`, `abs_gap_tolerance`,
+  `max_nodes`, `initial_point`, `warm_start`, `debug`) differs from its default: it belongs to one
+  of the engines below. That includes `solver=`, `threads`, `deterministic`, a tuning and every callback;
+- a `DISCOPT_*` variable of the engine that it stands in for is set, whatever its value (the
+  `yields_to` prefixes of the class);
+- the model has something with no Rust form: a `dm.custom` or `dm.external` body, a
+  complementarity pair lowered natively, a model lowered with `gdp_method="simplex"`; or it is continuous
+  and has declared blocks (`set_block`).
+
+The result is checked like one of any other route: the point on the declared model, the bound
+against its objective. `_crate_left_open` says when the engines below go on: after `unknown`; after
+`feasible`, for a class other than `spatial`; and after a spatial search that ended before its time
+with a point and no bound. The point and bound of the crate are kept where they are the better ones.
+A spatial search that has both is not followed by a second one of the same kind.
+
+`solver="rust"` (`_solve_rust`, called from `solve_model`) runs the same crate on the whole model with no engine
+behind it; its route begins with `rust: discopt-solver`.
+
+What follows is for the models and options that the crate does not take.
 
 ---
 
 ## 1. Trunk — classification & dispatch
 
 ```
-Model.solve(...)                                          [modeling/core.py:2680]
-  │   knobs: solver, gdp_method, nlp_solver, nlp_bb, gap_tolerance, time_limit,
-  │          batch_size, strategy, skip_convex_check, lazy_constraints, tuning, stream
-  ▼
-solve_model(...)                                          [solver.py:2017]
+Model.solve(...)                                          [modeling/core.py]
   │
-  ├─ stream=True ───────────────────────────► _solve_streaming  (NotImplementedError:
-  │                                             no backend yields SolveUpdate yet)
+  ├─ stream=True ──► NotImplementedError: no backend yields SolveUpdate
+  │
+  ├─ §0: the Rust solver ──► answer, or go on
+  │
+  ├─ CONVEX KERNEL (solver=None, no lazy/incumbent callback, big-M): try_convex_solve
+  │     defers to the convex-MINLP auto-route below when that one would take the model
+  │     (_convex_route_preempts_kernel)
+  │
+  ├─ cheap root point pass, declared-box FBBT
+  ▼
+solve_model(...)                                          [solver.py]
   │
   ├─ solver="pounce" ──► _solve_pounce_route  (#1533; before ALL presolve/reformulation)
   │     refuses int/bin vars, GDP/logical constraints, feasibility callbacks
@@ -39,23 +90,29 @@ solve_model(...)                                          [solver.py:2017]
   │           → "local_optimal" / "local_limit" / "local_infeasible", never a bound
   │
   ├─ EXPLICIT SOLVER SELECTOR
-  │     solver="amp"      ──► solve_amp      (Adaptive Multivariate Partitioning)
-  │     solver="gp"       ──► GP detect → log-space convex reformulation → solve
-  │     solver="gp-minlp" ──► GP-MINLP detect → y-space node relaxations + integer B&B
-  │     solver="bb"       ──► force B&B (skip GP auto fast-paths)
-  │     solver=None       ──► CONVEX-MINLP AUTO-ROUTE (#1059; DISCOPT_CONVEX_MINLP_ROUTE, default ON,
+  │     solver="rust"      ──► _solve_rust     (§0, and no other engine)
+  │     solver="scip"      ──► _solve_scip     (whole model to SCIP; never certified here)
+  │     solver="gurobi"    ──► Gurobi          (LP … MIQCP only)
+  │     solver="mip-nlp"   ──► MIP-NLP facade  (mip_nlp_method: oa / ecp / fp / goa / lp_nlp_bb)
+  │     solver="amp"       ──► solve_amp       (Adaptive Multivariate Partitioning)
+  │     solver="gp"        ──► GP detect → log-space convex reformulation → solve
+  │     solver="gp-minlp"  ──► GP-MINLP detect → y-space node relaxations + integer B&B
+  │     solver="sgo"       ──► signomial global optimizer
+  │     solver="direct" / "surrogate" ──► derivative-free search, no certificate
+  │     solver="bb"        ──► force B&B (skip the crate and the GP / convex auto-routes)
+  │     solver=None        ──► CONVEX-MINLP AUTO-ROUTE (#1059; DISCOPT_CONVEX_MINLP_ROUTE, default ON,
   │                             opt-out =0): class ∈ {MIQP, MIQCP, MIQCQP, MINLP} AND certified
   │                             convex at the root AND no option the MIP-NLP family ignores
   │                             (nlp_bb, node_callback, ...) ──► solver="mip-nlp",
-  │                             mip_nlp_method="lp_nlp_bb" (HiGHS master; #1658,
-  │                             DISCOPT_CONVEX_ROUTE_METHOD=oa restores "oa"); else fall through
+  │                             mip_nlp_method="lp_nlp_bb" (in-house simplex master;
+  │                             DISCOPT_CONVEX_ROUTE_OA_MASTER=highs and
+  │                             DISCOPT_CONVEX_ROUTE_METHOD=oa are opt-ins); else fall through
   │
   ├─ GDP INTERCEPT (model has disjunctions / logic)          [two-axis contract → §4]
-  │     gdp_method="oa"    ──► Outer Approximation (solve_oa) (deprecated → mip-nlp/oa)
-  │     gdp_method="loa"   ──► LOA decomposition   (native disjunctive axis)
-  │     gdp_method="gloa"  ──► global LOA (relaxation master; native axis)
-  │     gdp_method="big-m"/"hull" ──► reformulate_gdp → standard MINLP (continue)
-  │     NB: native gdp_method (loa) + solver="mip-nlp" ──► ValueError (contradictory; §4)
+  │     gdp_method="oa"    ──► deprecated: warns, and reformulates as big-m
+  │     native gdp_method (loa / gloa / ric / enumerate / lbb / ldsda) ──► logic-based loops
+  │     gdp_method="big-m"/"hull"/"mbigm"/… ──► reformulate_gdp → standard MINLP (continue)
+  │     NB: native gdp_method + solver="mip-nlp" ──► ValueError (contradictory; §4)
   │
   ├─ PRE-DISPATCH REWRITES  (sequential; each may replace `model`)
   │     1. factorable_reformulate   (clear sign-definite denominators / lift factorable terms)
@@ -65,32 +122,31 @@ solve_model(...)                                          [solver.py:2017]
   │
   ├─ _pure_continuous?  +  convexity classification (eigenvalue-sound, sense-aware, memoized)
   ▼
-classify_problem(model)                                   [problem_classifier.py:54]
-  │   decision = f( obj degree {linear|quadratic|higher}, ALL constraints linear?, has int/bin? )
-  │   NB: quadratic *constraints* (QCQP) ⇒ NLP/MINLP, not QP/MIQP.
+classify_problem(model)                                   [_relax/problem_classifier.py]
+  │   decision = f( obj degree {linear|quadratic|higher}, row degrees, has int/bin? )
+  │   → LP / QP / QCP / QCQP / MILP / MIQP / MIQCP / MIQCQP / NLP / MINLP
   │
-  ├─ LP    default ───────────────────► _solve_lp_highs  (verified HiGHS route, #1229; lp-milp-highs-routing-plan.md §3)
-  │        DISCOPT_LP_MILP_BACKEND=rust► _solve_lp        → Rust simplex | POUNCE (nlp_solver="pounce")
-  │        milp_backend="native" ──────► _solve_lp        (same engine; route "native-lp", #1535)
+  ├─ LP    default ───────────────────► _solve_lp         (Rust simplex; route "rust-lp: discopt LP solve")
+  │        that gives no answer ──────► _solve_lp_highs   (verified HiGHS route; the note
+  │                                                        "[engine fallback: …]" is in algorithm_route)
+  │        DISCOPT_LP_ENGINE=highs, milp_backend="highs" or highs_options ► _solve_lp_highs
+  │        milp_backend="native" ─────► _solve_lp         (route "native-lp", #1535)
+  │        lazy_constraints / incumbent_callback ► Subtree A (#1500)
   │
-  ├─ QP    convex?     ──► _solve_qp     (POUNCE; HiGHS-free, #359; JAX-IPM last resort)
+  ├─ QP    convex?     ──► _solve_qp     (POUNCE; route "convex-qp")
   │        indefinite? ──► force_spatial ─────────────────┐ (→ Subtree A)
   │
-  ├─ MILP  default (exactly linear, no callbacks / lagrangian_bound / nlp_bb=True)
-  │                              ──► _solve_milp_highs     (HiGHS MIP, verified; discopt root presolve skipped)
-  │        DISCOPT_LP_MILP_BACKEND=rust, or nlp_solver="simplex":
-  │                              ──► _solve_milp_simplex  (monolithic Rust B&B; defers on stall)
-  │        else ─────────────────► _solve_milp_bb         (Rust tree; node-LP = warm simplex | POUNCE-IPM)
-  │        milp_backend="native" (#1535) ► _solve_milp_bb directly — skips HiGHS AND the monolithic
-  │                                   engine; honours strategy, batch_size, max_nodes, node_callback,
-  │                                   branching_rule (pseudocost | most_fractional | least_fractional
-  │                                   | strong, via tree branch hints), milp_cuts=False (no root cut
-  │                                   loop); route "native-milp".
-  │        node_callback (no milp_backend) ► _solve_milp_bb (HiGHS has no tree); route "milp-tree".
-  │        lazy_constraints / incumbent_callback / cut_callback → Subtree A (#748; cut_callback
-  │                                   since #1535 — no MILP engine has a cut hook); with native,
-  │                                   route "native-spatial". The convex NLP-BB auto-select also
-  │                                   steps aside for cut_callback; nlp_bb=True + cut_callback raises.
+  ├─ MILP  default ──────────────────► _solve_milp_simplex (monolithic Rust MILP engine; route "native-milp")
+  │        that gives no answer ─────► _solve_milp_highs   (verified HiGHS route, noted as for an LP)
+  │        DISCOPT_LP_ENGINE=highs, milp_backend="highs" or highs_options ► _solve_milp_highs
+  │        milp_backend="native" (#1535) ► _solve_milp_simplex, no fallback; honours strategy,
+  │                                   max_nodes, node_callback, branching_rule (pseudocost |
+  │                                   most_fractional | least_fractional | strong), milp_cuts
+  │        node_callback ─────────────► _solve_milp_simplex (HiGHS shows no nodes)
+  │        lazy_constraints alone ────► LP branch-and-cut (_solve_milp_lazy_native; route "native-milp-lazy")
+  │        incumbent_callback / cut_callback, or any of the three with milp_backend="native"
+  │                                   ► Subtree A (#748, #1535: no MILP engine screens them).
+  │                                   nlp_bb=True + cut_callback raises.
   │
   ├─ MIQP  convexity check (eigenvalue):
   │          convex    ──► normally never reached: the convex-MINLP auto-route above already
@@ -105,34 +161,41 @@ classify_problem(model)                                   [problem_classifier.py
         │     not-certified → nonsmooth(abs/min/max) ──► Subtree A (exact piecewise)
         │                     clearable denominator   ──► clear + Subtree A
         │                     else                    ──► return unconverged
-        ├─ PURE CONTINUOUS, convexity-unknown / skip_convex_check ──► _solve_continuous
-        │     (status="error" ⇒ fall through to Subtree A)
+        ├─ skip_convex_check on a continuous model ──► _solve_continuous: one LOCAL solve
+        │     (route "local-nlp", no bound)
         ├─ CONVEX MINLP (nlp_bb=None & convex & no lazy/incumbent/cut callback) ──► Subtree B
-        │     (_solve_nlp_bb). As for convex MIQP, only reached when the auto-route above
-        │     refused; by default a root-certified convex MINLP is solved by mip-nlp/lp_nlp_bb.
-        └─ NONCONVEX MINLP / forced-spatial QP·MIQP / nlp_bb=True   ──► Subtree A
+        │     (_solve_nlp_bb). As for convex MIQP, only reached when the auto-route above refused.
+        ├─ nlp_bb=True with integers ──► Subtree B (heuristic, no bound, if nonconvex)
+        └─ NONCONVEX NLP / MINLP, forced-spatial QP·MIQP   ──► Subtree A
 ```
 
 | Decision | Criterion | Options |
 |---|---|---|
-| solver selector | explicit `solver=` | amp / gp / gp-minlp / bb / pounce / auto |
-| GDP intercept | disjunctions + `gdp_method` | oa / loa / big-m / hull |
+| Rust solver | class switches, options, variables, coverage | the seven classes of §0, or go on |
+| solver selector | explicit `solver=` | rust / scip / gurobi / mip-nlp / amp / gp / gp-minlp / sgo / direct / surrogate / bb / pounce |
+| GDP intercept | disjunctions + `gdp_method` | native loops / big-m / hull / mbigm / … |
 | reformulations | structural detectors | factorable clear/lift; integer-bilinear→MILP (only if *pure*) |
-| classify_problem | obj degree × all-cons-linear × has-int | LP / QP / MILP / MIQP / NLP / MINLP |
+| classify_problem | obj degree × row degrees × has-int | LP … MIQCQP / NLP / MINLP |
 | QP·MIQP convexity | eigenvalue test | convex→fast solver; indefinite→spatial (avoids false-optimal) |
-| LP / MILP engine | `milp_backend=` keyword (`highs`/`native`, wins), else `DISCOPT_LP_MILP_BACKEND` (default `highs`, opt-out `rust`), `nlp_solver` | HiGHS (verified route) / Rust simplex B&B / Rust tree + POUNCE |
+| LP / MILP engine | `milp_backend=` keyword (`highs`/`native`, wins), else `DISCOPT_LP_MILP_BACKEND` / `DISCOPT_LP_BACKEND`, else `DISCOPT_LP_ENGINE` (`auto`, `highs`, `rust`) | in-house Rust engine; HiGHS as the fallback of `auto` or on request |
 | NLP·MINLP convexity | eigenvalue, memoized | convex→single-NLP or NLP-BB; nonconvex→spatial |
-| convex-MINLP auto-route | `solver=None`, class MIQP/MIQCP/MIQCQP/MINLP, root-certified convex, `DISCOPT_CONVEX_MINLP_ROUTE` (default on) | mip-nlp/lp_nlp_bb (HiGHS master; `DISCOPT_CONVEX_ROUTE_METHOD=oa` for OA, #1658); refused → NLP-BB / MIQP-BB below |
-| `nlp_bb` | None(auto) / True / False | auto: convex MINLP → OA auto-route, NLP-BB only if that refuses; True forces NLP-BB (and blocks the auto-route) |
+| convex-MINLP auto-route | `solver=None`, class MIQP/MIQCP/MIQCQP/MINLP, root-certified convex, `DISCOPT_CONVEX_MINLP_ROUTE` (default on) | mip-nlp/lp_nlp_bb (simplex master); refused → NLP-BB / MIQP-BB below |
+| `nlp_bb` | None(auto) / True / False | auto: convex MINLP → auto-route, NLP-BB only if that refuses; True forces NLP-BB (and blocks the auto-route); False forces spatial |
 
 ---
 
-## 2. Subtree A — Spatial McCormick Branch-and-Bound
+## 2. Subtree A: spatial Branch-and-Bound
 
-Reached for nonconvex MINLP, indefinite QP/MIQP, forced-spatial, and `nlp_bb=True`.
-The sound default engine: each node is bounded by a **valid outer relaxation**.
+Reached for nonconvex NLP/MINLP, indefinite QP/MIQP, `nlp_bb=False` and forced-spatial models.
+The sound engine behind the Rust solver: each node is bounded by a **valid outer relaxation**.
 
-### Root setup (one-time)                                  [solver.py:3350–4130]
+`_try_native_spatial_kernel` is asked first (route `native-spatial`; `DISCOPT_NATIVE_SPATIAL_KERNEL=0`
+opts out): one tree in Rust, with the McCormick LPs on the in-house simplex. It takes no callback, start
+point, debugger or tuning and no RLT or strategy option, so `_native_kernel_bypass_reasons` sends a
+solve with one of those to the tree in Python (route `spatial-bb`). A model with an operator that the
+kernel does not cover goes there too. The rest of this section is that tree.
+
+### Root setup (one-time)
 ```
 extract var info ─► root FBBT presolve ─► root infeasible? ─► return INFEASIBLE
    │
@@ -142,21 +205,19 @@ extract var info ─► root FBBT presolve ─► root infeasible? ─► return
    ├─ alphaBB eligibility:  n_vars ≤ 50 & not-convex & evaluator has _obj_fn  → _use_alphabb
    │
    └─ choose per-node BOUND MODE  _mc_mode:
-        "auto" ─► has relaxable nonlinearity / branchable?  ─► "lp"
-        │                                  pure-discrete fallback ─► "none"
+        "auto" ─► nonconvex with an objective ─► "lp";  else "none"
         "lp"  ─► build MccormickLPRelaxer( psd_cuts, rlt_cuts, rlt_level1 )
         │          RLT resolution:  rlt switch → rlt_level1 (build-time, root bound)
         │                                      + rlt_cuts   (per-node separation)
         │                           auto: engage level1 when n_vars ≤ _AUTO_RLT_LEVEL1_MAX_VARS
-        │          no relaxable nonlinearity ─► drop relaxer ─► "none"(pure-discrete) | "nlp"
+        │          no relaxable nonlinearity, or nothing to branch on ─► drop relaxer ─► "none"
         │          cuts="auto" & no explicit psd/rlt ─► _apply_auto_cut_policy (RLT vs PSD by structure)
         │          spatial-integer cols ─► tree.set_spatial_integer_cols  (nonlinear-term integers, #194/#202)
-        "none"─► alphaBB / interval floor   (rigorous, weak; pure-discrete or no relaxable nl)
-        "nlp" ─► node NLP objective         (continuous, nothing branchable)
+        "none"─► alphaBB / interval floor   (rigorous, weak)
    + root cut pool: PSD/RLT separated ONCE, inherited (warm) at every node
 ```
 
-### Node loop (per batch/iteration)                        [solver.py:4130–5660]
+### Node loop (per batch/iteration)
 ```
 deadline = t_start + time_limit
 while open nodes and not finished:
@@ -164,7 +225,7 @@ while open nodes and not finished:
   for each node in batch:
      ├─ deadline passed? ─► skip (bound = -inf, decertify gap), exit at next batch top
      ├─ NODE BOUND (one of):
-     │     McCormick LP relaxer.solve_at_node   (backend: Rust simplex | auto/HiGHS;
+     │     McCormick LP relaxer.solve_at_node   (Rust simplex;
      │        rebuilds the lifted LP at the box + inherited cuts + on-demand separation)
      │     node NLP                              (root multistart / warm-started child)
      │     alphaBB / interval floor              (_mc_mode="none")
@@ -188,8 +249,7 @@ TERMINATION: tree finished | gap converged | deadline | node cap
 
 | Per-node decision | Criterion | Options |
 |---|---|---|
-| bound mode | relaxable nonlinearity? pure-discrete? convex? | lp (McCormick) / none (alphaBB) / nlp |
-| LP backend | relaxer `backend` | Rust warm simplex (default) / auto→HiGHS cross-check |
+| bound mode | relaxable nonlinearity? convex? | lp (McCormick) / none (alphaBB) |
 | cuts | `cuts`, `psd_cuts`, `rlt_cuts`, `rlt` | RLT level-1 + per-node / PSD / multilinear / edge-concave / auto-policy |
 | per-node OBBT | iteration>0, budget, incumbent cutoff | on / skipped |
 | branching | (built-in) | pseudocost + priority + strong branching |
@@ -199,19 +259,19 @@ TERMINATION: tree finished | gap converged | deadline | node cap
 
 ## 3. Subtree B — `_solve_nlp_bb` (nonlinear Branch-and-Bound)
 
-Reached for `nlp_bb=True`, and for a convex MINLP under `nlp_bb=None` only when the convex-MINLP auto-route to mip-nlp/lp_nlp_bb refused it (§1). Each node solves the original
+Reached for `nlp_bb=True` on a model with integers, and for a convex MINLP under `nlp_bb=None` only when the convex-MINLP auto-route to mip-nlp/lp_nlp_bb refused it (§1). Each node solves the original
 **NLP with discrete vars bound-fixed** instead of a McCormick relaxation. For a
 *convex* MINLP the converged node NLP objective is a valid lower bound (certifies
 gap); for nonconvex it runs in heuristic mode (`gap_certified=False`).
 
-### Setup                                                  [solver.py:6084–6236]
+### Setup
 ```
 tree.initialize · evaluator = cached_evaluator(model) · infer constraint bounds
 warm-start: initial_point feasible? ─► tree.inject_incumbent
 _use_pounce_batch = (nlp_solver="pounce" and n_vars ≥ _POUNCE_BATCH_MIN_VARS)
 ```
 
-### Node loop                                              [solver.py:6236–6660]
+### Node loop
 ```
 iteration = 0
 while True:
@@ -334,9 +394,9 @@ algorithm: `oa`, `ecp`, `fp`, `goa`, `lp_nlp_bb` (implemented); `roa` (reserved)
    (global *logic-based* OA) belongs on the *native* `gdp_method` axis, where it
    runs since #1775 G4.3 — requesting it as a `mip_nlp_method` raises and points the caller at
    `goa` (algebraic) vs the `gdp_method` axis (logic-based).
-   Enforced: `mip_nlp.py` `_normalize_method` (~line 638).
+   Enforced: `mip_nlp.py` `_normalize_method`.
    Test: `test_mip_nlp_method_gloa_is_reserved_for_gdp_axis` (`python/tests/test_mip_nlp.py`).
 
-Line anchors are approximate — grep the named guards/tests if they drift. The
+The
 umbrella "establish the two-axis API" work is tracked in
 `mip-nlp-upstream-readiness.md` (issue #111).
