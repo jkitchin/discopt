@@ -32663,3 +32663,34 @@ Of 60 random models with other composites, 6 were certified with the terms writt
 The table is from before #2925 (section 274) changed the search. After it the three rows of `n = 5` take 10,887, 17,349 and 2,001 nodes (5.4, 12.5 and 1.9 s), with the name and without it.
 
 The crate now gets the model in both cases, so a named term is the same search, node for node, as its definition. The claim that the name reduces the node count (1.1x to 1.5x, in the docstring of `test_1248_register_function.py`) holds for the Python tree at `n = 1` in two of four rows. Whether an envelope of the whole composite would help inside the crate was not measured.
+
+## 277. Bounds that stood still: functions past their domain, products of shifted variables (2026-12-27)
+
+Two reports against 0.18.0 with models of two variables that never end (#2942, #2943). The cause differs for each route, and one wrong certificate came out on the way.
+
+**Functions past their domain (#2942).** `min x + 2y, log(x + y + 4) >= 1.5` over `[-3, 3]^2` stayed at its first bound, -7. A box in `x` and `y` cannot follow the line `x + y + 4 = 0`, so some box always reaches past the edge of the logarithm. There the function got no envelope and its column no range. A point past the edge is infeasible whatever else the model says, so the function may be relaxed over the rest of the box.
+
+- *Rust kernel and Python relaxation* (`DISCOPT_DOMAIN_CLIP`, default ON). `UniTerm::t_interval` ends at the domain. The Python enclosures of the relaxation leave out points without a value (`evaluate_interval(where_defined=True)`); those of a convexity proof do not. `t log t` starts at 0, and a factor that is also the argument of an atom has the atom's domain.
+- *A pole within the box.* `-0.2 <= 1/u <= 0.7` holds nowhere in a small box around `u = 0`, which was split without end. Propagation now drops it.
+- *AMP* took tangents only of rows that are convex over the whole box. Such a row is convex where it has a value, and only that is needed (`classify_oa_cut_convexity(on_domain=True)`). The tangents are rows of its MILP and it repeats while they are new.
+
+**Tried and left out.** The same step in propagation can also narrow `u` where the box is not empty. On `4stufen` it gives `u >= 3e-6`, which is right, and the root bound falls from 100,953 to 100,068: the envelope of `1/u` has slopes of 1e11 there. Only the test for an empty box stayed.
+
+**Products of shifted variables (#2943).** `lp_spatial=True` looked for a variable to branch on among products of two plain variables, found none in `(z0 - 10) * (z1 - 10)`, and gave the node up. It now splits the widest nonlinear variable, then the widest of all, until the point settles the node, and counts a node as empty only by a verified Farkas ray. The bare status `time_limit` for "nothing left to split" is gone. AMP had no piecewise relaxation for products of affine forms, their quotients or powers. It has one now (`DISCOPT_AFFINE_PRODUCT_PARTITION`, default ON), and it adds variables to its partition when the bound stalls.
+
+**A wrong certificate.** Random models of the first kind had points certified that miss their row by 2.5 and more, on the tree before this change too. `verify_point` allows a row a miss of 1e-6 times its scale, which holds `|J_ij x_j|`, because a move of `1e-6 x_j` closes such a miss by the tangent. At `u = 1e-16` the slope of `sqrt(u)` is 1e8, and the tangent says nothing. A row that passes only by its scale is now also enclosed over the box of those moves, where it has a value, and fails if the whole enclosure misses it. Polynomials, and rows that cannot be enclosed, keep their verdict.
+
+**Panels.** Corpus: the 74 `.nl` files of the repository. Random: `log(u) x0`, `u log(u) - x1^2`, `sqrt(u) x0`, `u^p x1`, `log(x0 x1 + c)` and `sqrt(x0 x1 + c) - sqrt(u)` in a row, with `u` affine in 2 or 3 variables, a fifth of them integer, against 400,000 sampled points. The switch on and off in one build, except AMP, which is against the commit before.
+
+| | limit | certified, off | certified, on | wrong |
+|---|---|---|---|---|
+| default, corpus | 8 s | 59 of 74 | 59 | 0 of 138 checks |
+| `lp_spatial`, corpus | 5 s | 55 of 74 | 55 | 0 of 136 |
+| default, random | 2 s | 243 of 260 | 254 | 0 |
+| `lp_spatial`, random | 3 s | 47 of 60 | 60 | 0 |
+| AMP, corpus | 8 s | 25 of 74 | 32 | 0 of 165 |
+| AMP, random, shifted by up to 1e4 | 6 s | 3 of 48 | 21 | 0 |
+
+No certificate is lost. On the default route 61 corpus models are identical to the last bit. Of the other 13, ten stop at the limit, `clay0303hfsg` is identical in four repeats on a quiet machine, `tspn08` varies as much between two runs with the switch off, and `ex8_5_3` differs in the 13th digit. Over the 59 certified by both the wall time is 15.9 s off and 16.5 s on. The bound of AMP on `nvs12` and `tspn12` is weaker at 8 s, as each round costs more.
+
+**What is left.** `x0/u` and `1/u` in one model get a column for `1/u` each, so what one row says of it does not reach the other, and `x0/u <= 0.7, x1/u >= 0.1` still does not end. Models whose least value is approached but not attained, as in `log(u) x0 >= c` with `u -> 0`, are certified only as fast as points near the edge are found; five of the six open random models are such or lack a point.

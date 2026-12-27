@@ -23,6 +23,9 @@ from __future__ import annotations
 
 from discopt._relax.term_classifier import NonlinearTerms
 
+#: Up to this many variables, ``"auto"`` partitions all of them.
+_MAX_COVER_VARS = 15
+
 
 def _all_terms(terms: NonlinearTerms) -> list[tuple[int, ...]]:
     """Flatten nonlinear terms into covering tuples for vertex-cover selection.
@@ -242,6 +245,27 @@ def _greedy_vertex_cover(
     return selected
 
 
+def widen_partition_vars(
+    selected: list[int], unrefined: list[tuple[tuple[int, ...], ...]]
+) -> list[int]:
+    """The variables to add to ``selected`` so that every atom in ``unrefined`` can be refined.
+
+    An atom is a tuple of alternatives, each a set of variables that is enough for it
+    (``uniform_relax._unrefined_atoms``). Every variable of every atom while that makes no
+    more than :data:`_MAX_COVER_VARS` of them, as ``"auto"`` does; otherwise, atom by atom,
+    the alternative with the fewest variables still missing.
+    """
+    have = set(selected)
+    every = {v for atom in unrefined for choice in atom for v in choice}
+    if len(have | every) <= _MAX_COVER_VARS:
+        return sorted(every - have)
+    added: set[int] = set()
+    for atom in unrefined:
+        missing = min((set(choice) - have - added for choice in atom), key=len)
+        added |= missing
+    return sorted(added)
+
+
 def pick_partition_vars(
     terms: NonlinearTerms,
     method: str = "auto",
@@ -275,12 +299,12 @@ def pick_partition_vars(
     elif method == "min_vertex_cover":
         return _min_vertex_cover(terms)
     elif method == "auto":
-        if len(terms.partition_candidates) <= 15:
+        if len(terms.partition_candidates) <= _MAX_COVER_VARS:
             return _max_cover(terms)
         else:
             return _min_vertex_cover(terms)
     elif method == "adaptive_vertex_cover":
-        if len(terms.partition_candidates) <= 15 or not distance:
+        if len(terms.partition_candidates) <= _MAX_COVER_VARS or not distance:
             return _max_cover(terms)
         return _weighted_min_vertex_cover(terms, distance)
     else:

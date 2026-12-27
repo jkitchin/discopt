@@ -46,7 +46,9 @@
 //! feasible points cut. Every endpoint below is now computed in directed rounding,
 //! so the margin is extra slack rather than the only guard.
 
-use crate::bnb::mccormick_patch::{clip_form_interval, Univariate, NO_FORM_RANGE};
+use crate::bnb::mccormick_patch::{
+    clip_form_interval, domain_clip_enabled, Univariate, NO_FORM_RANGE,
+};
 use crate::bnb::spatial_kernel::{
     pad_bound, propagation_robust_enabled, BlfTerm, EnvTerm, FixedRow, SpatialKernelSpec,
     FARKAS_ROBUST_TOL,
@@ -550,14 +552,30 @@ fn reverse_univariate(
     hi: &mut [f64],
 ) -> Option<bool> {
     let (t_lo, t_hi) = form_interval(cols, coeffs, cst, lo, hi);
-    let (nlo, nhi) = uni_preimage(
-        atom,
-        pad_bound(lo[w], -1.0, tol),
-        pad_bound(hi[w], 1.0, tol),
-        t_lo,
-        t_hi,
-    );
+    let (w_lo, w_hi) = (pad_bound(lo[w], -1.0, tol), pad_bound(hi[w], 1.0, tol));
+    if domain_clip_enabled() && pole_out_of_range(atom, (w_lo, w_hi), (t_lo, t_hi)) {
+        return None;
+    }
+    let (nlo, nhi) = uni_preimage(atom, w_lo, w_hi, t_lo, t_hi);
     tighten_form_to(cols, coeffs, cst, nlo, nhi, lo, hi)
+}
+
+/// Whether `t` straddles the pole of a negative power that has no value in `w` on either side
+/// of it (#2942).
+///
+/// `1 / t` is not monotone over the pole, so [`uni_preimage`] says nothing. But a range of `w`
+/// with a finite end keeps `t` off it: `-0.2 <= 1 / t <= 0.7` holds nowhere in a small box
+/// around 0, and that box was split without end.
+///
+/// The range of `t` that is left on a wider box is not used: with it the root bound of
+/// `4stufen` was 0.9% worse (it ends at 3e-6, where the envelope has slopes of 1e11).
+fn pole_out_of_range(atom: Univariate, w: (f64, f64), t: (f64, f64)) -> bool {
+    let misses = |side| {
+        let image = crate::bnb::spatial_build::atom_range(atom, side);
+        image.0 > w.1 || image.1 < w.0
+    };
+    let pole = matches!(atom, Univariate::Pow(p) if p < 0.0 && p.fract() == 0.0);
+    pole && t.0 < 0.0 && t.1 > 0.0 && misses((t.0, 0.0)) && misses((0.0, t.1))
 }
 
 /// One fixed-width term: forward + guarded reverse. `None` = infeasible.
@@ -1766,6 +1784,49 @@ mod tests {
         }
         assert_eq!(checked, 17 * 4000);
         assert!(finite > checked * 9 / 10, "vacuous: {finite}/{checked}");
+    }
+
+    /// #2942: a box around the pole is dropped only if no `t` in it has a power in the range
+    /// of `w`, and one that a finite range keeps `t` off is dropped.
+    #[test]
+    fn a_box_around_a_pole_is_dropped_only_when_empty_2942() {
+        let (mut empty, mut held) = (0usize, 0usize);
+        for p in [-1.0, -2.0, -3.0, -4.0] {
+            let atom = Univariate::Pow(p);
+            for t in [(-1e-9, 1e-9), (-1.8, 4.0), (-1e3, 0.3), (-0.01, 50.0)] {
+                for w in [
+                    (-0.2, 0.7),
+                    (0.1, 5.0),
+                    (-3.0, -0.5),
+                    (-1e4, 1e4),
+                    (2.0, 2.0),
+                ] {
+                    // Even steps, and the ends of the range themselves.
+                    let mut points: Vec<f64> = (0..=2000)
+                        .map(|k| t.0 + (t.1 - t.0) * k as f64 / 2000.0)
+                        .collect();
+                    for y in [w.0, w.1] {
+                        let end = f64::powf(f64::abs(y), 1.0 / p);
+                        points.extend([end, -end]);
+                    }
+                    let some = points.into_iter().any(|x| {
+                        let v = atom.f(x);
+                        t.0 <= x && x <= t.1 && v.is_finite() && w.0 <= v && v <= w.1
+                    });
+                    let dropped = pole_out_of_range(atom, w, t);
+                    assert!(!(some && dropped), "{atom:?} {t:?} {w:?}");
+                    empty += usize::from(dropped);
+                    held += usize::from(some);
+                }
+            }
+        }
+        assert!(empty >= 16 && held >= 16, "{empty} {held}");
+        let out = |p, w, t| pole_out_of_range(Univariate::Pow(p), w, t);
+        assert!(out(-1.0, (-0.2, 0.7), (-1e-9, 1e-9)));
+        assert!(!out(-1.0, (-0.2, 0.7), (-1.8, 4.0)));
+        // One side of the pole, or no pole.
+        assert!(!out(-1.0, (-0.2, 0.7), (0.0, 1e-9)));
+        assert!(!out(2.0, (-0.2, -0.1), (-1.0, 1.0)));
     }
 
     /// #2893: no deduction where the atom is not monotone or the range says nothing.

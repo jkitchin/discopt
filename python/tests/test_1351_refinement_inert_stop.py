@@ -40,11 +40,18 @@ the budget, and it is not what the rule reads.
 Being bound-neutral by construction, this is CLAUDE.md §5 regime (a): the
 certified objective and the bound must be EXACTLY unchanged; only the iteration
 count may fall.
+
+Since #2942 and #2943 ``ex1221`` and ``flay02m``, which this file used to pin at
+6.73569 (of 7.66718) and 22.2857 (of 37.9473), are no longer inert: the first
+partitions its ``x1**1.5``, and the MILP of the second has the tangents of its convex
+rows. AMP now widens the partition to every variable an atom needs, so the stop is
+left for a partition that the caller picks.
 """
 
 import logging
 import re
 
+import discopt.modeling as dm
 import pytest
 from discopt.modeling.core import from_nl
 
@@ -53,10 +60,10 @@ pytestmark = pytest.mark.smoke
 _NL = "python/tests/data/minlplib_nl/{}.nl"
 _LB_RE = re.compile(r"AMP iter (\d+): LB=(\S+?), UB=(\S+?)[,\s]")
 
-# instance -> (pre-fix iteration count, bound that was reached at iteration 1)
-_INERT = {
-    "ex1221": (40, 6.73569),
-    "flay02m": (13, 22.2857),
+# instance -> (the bound it stood still at, the optimum)
+_WAS_INERT = {
+    "ex1221": (6.73569, 7.66718),
+    "flay02m": (22.2857, 37.9473),
 }
 
 
@@ -102,20 +109,20 @@ def _without_the_1982_bundle(monkeypatch):
         monkeypatch.setenv(flag, "0")
 
 
-def _solve_with_trajectory(name: str):
+def _solve_with_trajectory(model, **options):
     # The 60 s limit is NOT slack to be trimmed: on this file it is load-bearing
     # in the cheap direction. nvs11 costs 6.3 s at time_limit=60 and 14.7 s at
     # time_limit=20 (table in the module docstring) -- the budget feeds the
     # per-iteration MILP subsolves, so cutting it buys weaker relaxations and more
-    # rounds. The two inert instances stop at iteration 1 and never approach it.
+    # rounds.
     handler = _Trajectory()
     logger = logging.getLogger("discopt")
     prev_level = logger.level
     logger.setLevel(logging.INFO)
     logger.addHandler(handler)
     try:
-        result = from_nl(_NL.format(name)).solve(
-            solver="amp", rel_gap=1e-4, max_iter=40, time_limit=60
+        result = model.solve(
+            **{"solver": "amp", "rel_gap": 1e-4, "max_iter": 40, "time_limit": 60, **options}
         )
     finally:
         logger.removeHandler(handler)
@@ -125,40 +132,39 @@ def _solve_with_trajectory(name: str):
     return result, handler
 
 
-@pytest.mark.parametrize("name", sorted(_INERT))
-def test_inert_refinement_stops_after_one_iteration(name):
-    """The stalled instances stop immediately instead of burning max_iter."""
-    before_iters, expected_bound = _INERT[name]
-    result, traj = _solve_with_trajectory(name)
-    lbs = traj.lbs
+def _refines_nothing():
+    """A model whose terms are all functions of two variables, and a partition of ``x0``."""
+    m = dm.Model("inert")
+    x = m.continuous("x", shape=4, lb=0.5, ub=3)
+    m.subject_to(x[0] + x[1] + x[2] + x[3] >= 4)
+    m.minimize(dm.sin(x[0] + x[1]) + dm.cos(x[2] - x[3]) + 0.1 * x[0])
+    return m, {"disc_var_pick": lambda context: [0]}
 
-    assert lbs, f"{name}: no AMP iteration logged -- the probe measured nothing"
+
+def test_inert_refinement_stops_after_one_iteration():
+    """The loop stops immediately instead of burning max_iter, with the same bound."""
+    model, options = _refines_nothing()
+    result, traj = _solve_with_trajectory(model, **options)
+    assert traj.lbs, "no AMP iteration logged -- the probe measured nothing"
     # The mechanism, not the symptom: the count below would also be 1 if the loop
     # had certified the gap or timed out, which is not what this test is about.
-    assert traj.inert, (
-        f"{name}: the structural inert stop never fired -- it ran {len(lbs)} "
-        f"iterations and stopped for some other reason: {lbs}"
-    )
-    assert len(lbs) < before_iters, (
-        f"{name}: still ran {len(lbs)} iterations (was {before_iters} before the fix)"
-    )
-    # The bound is reached at iteration 1 and refinement cannot move it, so the
-    # loop should stop right there.
-    assert len(lbs) == 1, f"{name}: expected a single iteration, got {len(lbs)}: {lbs}"
-    assert result.bound == pytest.approx(expected_bound, rel=1e-4), (
-        f"{name}: bound changed -- this stop must be bound-NEUTRAL"
-    )
-
-
-@pytest.mark.parametrize("name", sorted(_INERT))
-def test_inert_stop_is_bound_neutral(name):
-    """Regime (a): stopping early must not alter the reported bound at all."""
-    _, expected_bound = _INERT[name]
-    result, _traj = _solve_with_trajectory(name)
-    assert result.bound is not None
-    assert result.bound == pytest.approx(expected_bound, rel=1e-4)
+    assert traj.inert, f"the structural inert stop never fired: {traj.lbs}"
+    assert len(traj.lbs) == 1, f"expected a single iteration, got {traj.lbs}"
     # A provably inert refinement cannot certify, so the honest status is kept.
-    assert result.status in ("feasible", "optimal", "iteration_limit", "time_limit")
+    assert result.status == "feasible" and not result.gap_certified
+
+    model, options = _refines_nothing()
+    first, _ = _solve_with_trajectory(model, **options, max_iter=1)
+    assert result.bound == first.bound, "this stop must be bound-NEUTRAL"
+
+
+@pytest.mark.parametrize("name", sorted(_WAS_INERT))
+def test_what_stood_still_moves(name):
+    """#2942, #2943: these had atoms or tangents that no iteration acted on."""
+    stall, optimum = _WAS_INERT[name]
+    result, traj = _solve_with_trajectory(from_nl(_NL.format(name)), max_iter=2)
+    assert not traj.inert
+    assert stall + 0.5 * (optimum - stall) < result.bound <= optimum * (1 + 1e-4)
 
 
 def test_instance_with_refinable_atoms_still_iterates():
@@ -175,7 +181,7 @@ def test_instance_with_refinable_atoms_still_iterates():
     ``time_limit=20`` and not at the 60 used here (module docstring), so the count
     tracked the budget rather than the rule.
     """
-    result, traj = _solve_with_trajectory("nvs11")
+    result, traj = _solve_with_trajectory(from_nl(_NL.format("nvs11")))
     lbs = traj.lbs
     assert lbs, "nvs11: no AMP iteration logged -- the probe measured nothing"
     assert not traj.inert, (

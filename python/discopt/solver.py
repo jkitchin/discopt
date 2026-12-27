@@ -23500,6 +23500,8 @@ def solve_model(
                 wall_time=time.perf_counter() - _solve_t0,
                 node_count=_lps.node_count,
                 gap_certified=(_lps.status == "optimal"),
+                termination=_lps.termination,
+                algorithm_route="lp-spatial: McCormick LP per node, branching on the integers",
             )
 
     # G-convexity transformation-cut presolve (#181, DISCOPT_G_CONVEX_CUTS,

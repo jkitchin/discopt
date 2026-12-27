@@ -1262,6 +1262,9 @@ def _row_verdicts(
         _rejudge_exactly(
             model, x_flat, evaluator, rows, caps, g[rows], noise, failed, viol, allowed
         )
+    steep = np.nonzero(judged & ~failed & (viol > ABS_TOL * anchor))[0]
+    if steep.size:
+        _refuse_out_of_reach(model, x_flat, evaluator, steep, g, anchor, layout, failed, allowed)
     return _RowVerdicts(failed, viol, allowed, scaled=True, rounding=rounding)
 
 
@@ -1382,6 +1385,82 @@ def _rows_that_hold(
         agrees = np.abs(residual - signed) <= noise + SMALL_ROW_ABS_FLOOR
         held = agrees & (over + error <= most)
     return held, over, most
+
+
+def _has_curved_term(body) -> bool:
+    """Whether ``body`` holds a function, a divisor or a power that is no polynomial."""
+    from discopt.modeling.core import BinaryOp, FunctionCall
+    from discopt.validation.domains import _children, _const
+
+    stack = [body]
+    while stack:
+        e = stack.pop()
+        if isinstance(e, FunctionCall):
+            return True
+        if isinstance(e, BinaryOp) and e.op in ("/", "**"):
+            other = _const(e.right)
+            if other is None:
+                return True
+            if e.op == "**" and not np.all((other >= 0) & (other == np.floor(other))):
+                return True
+        stack.extend(_children(e))
+    return False
+
+
+def _refuse_out_of_reach(
+    model, x_flat, evaluator, rows, g, anchor, layout: ColumnLayout, failed, allowed
+) -> None:
+    """Fail those of ``rows`` that hold at no point near ``x_flat`` (#2942).
+
+    They miss by more than ``ABS_TOL * anchor`` and passed for their scale ``|J_ij x_j|``:
+    a move of ``ABS_TOL |x_j|`` closes the miss, by the tangent. The tangent says nothing at
+    the end of a domain. ``sqrt(u) x + 0.3 y >= 2.26`` at ``u = 1e-16`` has a slope of 1e8
+    and was held to 100, so a point that misses it by 2.6 was certified optimal, and so was
+    one where ``log(u)`` is -37 and the row asks for -1. So the row is enclosed over that
+    move of all the columns, where it has a value
+    (:func:`~discopt.validation.exact.range_where_defined`), and fails if the whole
+    enclosure misses. A row that cannot be enclosed keeps its verdict, and so does a
+    polynomial, whose tangent is right to the size of the move.
+    """
+    from bisect import bisect_right
+    from fractions import Fraction
+
+    from discopt.validation.exact import _resolve, range_where_defined, row_count
+
+    x = np.asarray(x_flat, dtype=np.float64)
+    if layout.lb.size != x.size:
+        return
+    move = np.where(layout.is_int, 0.0, ABS_TOL * np.maximum(1.0, np.abs(x)))
+    # In the bounds, or no further out than the point is.
+    lo = np.minimum(x, np.maximum(x - move, layout.lb))
+    hi = np.maximum(x, np.minimum(x + move, layout.ub))
+    row_map = [entry for entry in evaluator.constraint_row_map() if entry[1] > entry[0]]
+    starts = [entry[0] for entry in row_map]
+    curved: dict[int, bool] = {}
+    for r in rows.tolist():
+        at = bisect_right(starts, r) - 1
+        if at < 0 or r >= row_map[at][1]:
+            continue
+        start, stop, con = row_map[at]
+        body = getattr(con, "body", None)
+        rhs = float(getattr(con, "rhs", 0.0) or 0.0)
+        if body is None or not math.isfinite(rhs):
+            continue
+        if at not in curved:
+            curved[at] = row_count(body) == stop - start and _has_curved_term(body)
+        if not curved[at]:
+            continue
+        src = _resolve(model, con)
+        near = range_where_defined(src[0], src[1], lo, hi, r - start, src[2])
+        tol = Fraction(ABS_TOL * float(anchor[r]))
+        # A body that presolve has rewritten is not the evaluator's (see _rejudge_exactly).
+        if near is None or not near[0] - tol <= Fraction(float(g[r])) <= near[1] + tol:
+            continue
+        sense = _sense_str(con)
+        below = sense in ("<=", "==") and near[0] - Fraction(rhs) > tol
+        above = sense in (">=", "==") and Fraction(rhs) - near[1] > tol
+        if below or above:
+            failed[r], allowed[r] = True, float(tol)
 
 
 def _rejudge_exactly(
