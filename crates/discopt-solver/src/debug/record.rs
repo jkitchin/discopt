@@ -500,7 +500,7 @@ impl Search {
         }
         let mut out: Vec<_> = (all.into_iter())
             .filter(|(_, e)| e.0 > 0)
-            .map(|(c, (n, gain, of))| (c, n, (of > 0).then(|| gain / of as f64)))
+            .map(|(c, (n, gain, of))| (c, n, (of > 0).then_some(gain / of as f64)))
             .collect();
         out.sort_by_key(|e| std::cmp::Reverse(e.1));
         out

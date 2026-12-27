@@ -228,9 +228,11 @@ class _Session:
         return self.state
 
     def _ask(self, text: str) -> int:
-        self._asked += 1
-        self._send({"cmd": text, "id": self._asked})
-        return self._asked
+        with self._sends:  # another call may pause the solve at the same time
+            self._asked += 1
+            number = self._asked
+        self._send({"cmd": text, "id": number})
+        return number
 
     def command(self, text: str, timeout: float) -> dict[str, Any]:
         """The answer to ``text``. If it lets the solve go on, also where it paused next."""

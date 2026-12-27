@@ -98,6 +98,26 @@ x1.ub = np.full(np.shape(x1.ub), 2.0)
 
 
 @rust
+def test_an_answer_goes_to_the_command_that_asked(server):
+    """A second call that pauses the solve while the first is still sending its command: the
+    first one took the answer to that ``pause`` for its own."""
+    sid = server.start(path=str(DATA / "nvs05.nl"), time_limit=60)["session_id"]
+    session = server._all[sid]
+    send, others = session._send, []
+
+    def send_and_another_call_comes_in(message):
+        send(message)
+        if message["cmd"] == "print bound":
+            others.append(session._ask("print model"))
+
+    session._send = send_and_another_call_comes_in
+    said = server.command(sid, "print bound")
+    assert len(others) == 1 and said["ok"], said
+    session._send = send
+    assert said["output"] == server.command(sid, "print bound")["output"]
+
+
+@rust
 def test_no_command_waits_without_an_end(server):
     sid = server.start(path=str(DATA / "nvs05.nl"), time_limit=200)["session_id"]
     began = time.monotonic()
@@ -187,7 +207,8 @@ def test_the_python_engine_is_served_too(server, monkeypatch):
 
 
 @rust
-def test_a_solve_without_a_tree_waits_at_its_end(server):
+def test_a_solve_without_a_tree_waits_at_its_end(server, monkeypatch):
+    monkeypatch.delenv("DISCOPT_LP_ENGINE", raising=False)  # it names another route
     start = server.start(source=LP)
     assert start["state"] == "over" and start["at"]["status"] == "optimal", start
     sid = start["session_id"]

@@ -178,8 +178,10 @@ OTHERS = {
 
 @pytest.mark.smoke
 @pytest.mark.parametrize("build", OTHERS)
-def test_every_class_of_the_crate_is_heard(build, tmp_path):
+def test_every_class_of_the_crate_is_heard(build, tmp_path, monkeypatch):
     """A method without a tree too: it pauses at its end, with the answer."""
+    # A lane of CI sets this, which names a route that the crate stands in for.
+    monkeypatch.delenv("DISCOPT_LP_ENGINE", raising=False)
     route, method = OTHERS[build]
     plain = build().solve()
     assert plain.algorithm_route.startswith(route)
