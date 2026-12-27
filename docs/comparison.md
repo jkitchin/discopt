@@ -295,13 +295,23 @@ Key differences from discopt:
 
 ## Performance on MINLPLib
 
-discopt 0.18.0 against SCIP 10.0 on all 1,610 MINLPLib instances, 30 s each, one
-thread. An instance counts as solved when the solver proves it optimal (or
-infeasible) and the answer agrees with `minlplib.solu`; a wrong answer counts as
-unsolved. discopt solved 823 with no wrong answer, SCIP 833 with 8 wrong. Measured
-on `60ef97997` and `145bd4c44` (they differ by two docstring lines); the figures are
-redrawn at each release
-(`docs/dev/minlplib-benchmark-runbook.md` §7).
+discopt against SCIP 10.0 and BARON 25.12.10 on all 1,610 MINLPLib instances, 30 s
+each, one thread, relative gap `1e-4`. An instance counts as solved when the solver
+proves it optimal (or infeasible) and the answer agrees with `minlplib.solu`; a wrong
+answer counts as unsolved.
+
+- **discopt** is the `discopt-solver` command, the Python-free Rust solver
+  (`crates/discopt-solver`), built at `fafc96c88`, one process per instance. It solved
+  865 with 1 wrong answer, `p_ball_30b_5p_2d_m`: a point inside the row tolerance and
+  4.6e-4 below the optimum, taken as optimal. On `e1ce1bb3f` (#2935) the same command
+  proves the optimum there. The Python `Model.solve()` of discopt 0.18.0 solved 823 with
+  no wrong answer.
+- **SCIP** 10.0 solved 833 with 8 wrong.
+- **BARON** 25.12.10, full license, run through GAMS on the `.gms` sources with the same
+  gap settings, solved 795 with 10 wrong. Its clock counts in hundredths of a second,
+  hence the steps at the left of the data profile.
+
+The figures are redrawn at each release (`docs/dev/minlplib-benchmark-runbook.md` §7–§9).
 
 Solve time, from each solver's own clock:
 
@@ -309,8 +319,8 @@ Solve time, from each solver's own clock:
 
 ![Data profile, solve time](_static/benchmarks/minlplib_data_profile_solve.png)
 
-Process wall time, which also charges interpreter start-up, the import and the
-model read (about 0.37 s per instance for discopt and 0.10 s for SCIP):
+Process wall time, which also charges start-up and the model read (for BARON, GAMS
+itself):
 
 ![Performance profile, wall time](_static/benchmarks/minlplib_performance_profile_wall.png)
 

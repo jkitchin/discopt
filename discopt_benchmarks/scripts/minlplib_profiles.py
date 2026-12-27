@@ -26,13 +26,16 @@ Usage (writes the figures the docs show; rerun at each release, RELEASE.md §4):
 
     python discopt_benchmarks/scripts/minlplib_profiles.py --out <panel out> \\
         --solu $M/minlplib.solu --sense-csv $M/instancedata.csv --arm rust \\
-        [--baron-from <baron out>/results.jsonl]
+        [--baron-from <baron out>/results.jsonl] [--cli-from <cli out>/results.jsonl]
 
 BARON does not run in the panel (its full license is inside GAMS); its rows come from
-``minlplib_baron_panel.py`` and are scored the same way.
+``minlplib_baron_panel.py`` and are scored the same way. The ``discopt-solver`` command
+(the Python-free Rust solver) does not either: ``minlplib_cli_panel.py`` runs it one process
+per instance and ``--cli-from`` adds its rows, as a fourth curve or, with ``--arm cli``, as
+the discopt curve.
 
 It prints the per-solver counts and the number of rows scored, and exits non-zero when
-no row was scored or a discopt row was scored ``wrong``.
+no row was scored or a discopt row (Python or command) was scored ``wrong``.
 """
 
 from __future__ import annotations
@@ -51,17 +54,21 @@ panel = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(panel)
 
 DEFAULT_FIGDIR = _HERE.parents[1] / "docs" / "_static" / "benchmarks"
-COLORS = {"discopt": "#1f77b4", "scip": "#d62728", "baron": "#2ca02c"}
-NAMES = {"scip": "SCIP", "baron": "BARON"}
+COLORS = {"discopt": "#1f77b4", "scip": "#d62728", "baron": "#2ca02c", "cli": "#9467bd"}
+NAMES = {"scip": "SCIP", "baron": "BARON", "cli": "discopt-solver"}
 
 
 def load_rows(
-    results: Path, scip_from: Path | None = None, baron_from: Path | None = None
+    results: Path,
+    scip_from: Path | None = None,
+    baron_from: Path | None = None,
+    cli_from: Path | None = None,
 ) -> dict[str, dict[str, dict]]:
     """``{instance: {arm: row}}`` for repetition 0.
 
     ``scip_from`` replaces this run's SCIP rows with a prior run's; ``baron_from`` adds the
-    ``baron`` rows written by ``minlplib_baron_panel.py``.
+    ``baron`` rows written by ``minlplib_baron_panel.py`` and ``cli_from`` the ``cli`` rows
+    of ``minlplib_cli_panel.py``.
     """
     rows = [json.loads(ln) for ln in results.read_text().splitlines() if ln.strip()]
     if scip_from is not None:
@@ -70,6 +77,9 @@ def load_rows(
     if baron_from is not None:
         extra = [json.loads(ln) for ln in baron_from.read_text().splitlines() if ln.strip()]
         rows = [r for r in rows if r["arm"] != "baron"] + [r for r in extra if r["arm"] == "baron"]
+    if cli_from is not None:
+        extra = [json.loads(ln) for ln in cli_from.read_text().splitlines() if ln.strip()]
+        rows = [r for r in rows if r["arm"] != "cli"] + [r for r in extra if r["arm"] == "cli"]
     by: dict[str, dict[str, dict]] = collections.defaultdict(dict)
     for r in rows:
         if not r.get("rep"):
@@ -122,6 +132,8 @@ def data_profile(cost: dict[str, np.ndarray], budgets: np.ndarray) -> dict[str, 
 def _label(by: dict[str, dict[str, dict]], names: list[str], arm: str) -> str:
     solver = arm if arm in NAMES else "discopt"
     vs = {by[n][arm].get(f"{solver}_version") for n in names} - {None}
+    if arm == "cli":
+        vs = {(by[n][arm].get("solver_commit") or "")[:9] or None for n in names} - {None}
     base = NAMES.get(arm, "discopt")
     return f"{base} {vs.pop()}" if len(vs) == 1 else base
 
@@ -135,6 +147,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("--scip-from", help="a results.jsonl whose SCIP rows replace this run's")
     ap.add_argument("--baron-from", help="results.jsonl of minlplib_baron_panel.py: adds BARON")
+    ap.add_argument(
+        "--cli-from",
+        help="results.jsonl of minlplib_cli_panel.py: adds the discopt-solver command "
+        "(with --arm cli it is the only discopt curve)",
+    )
     ap.add_argument("--solu", required=True)
     ap.add_argument("--sense-csv", required=True)
     ap.add_argument("--arm", default="discopt", help="the discopt arm to plot (default: discopt)")
@@ -149,8 +166,10 @@ def main(argv: list[str] | None = None) -> int:
         Path(a.out, "results.jsonl"),
         Path(a.scip_from) if a.scip_from else None,
         Path(a.baron_from) if a.baron_from else None,
+        Path(a.cli_from) if a.cli_from else None,
     )
-    arms = [a.arm, "scip"] + (["baron"] if a.baron_from else [])
+    arms = [a.arm] + (["cli"] if a.cli_from and a.arm != "cli" else []) + ["scip"]
+    arms += ["baron"] if a.baron_from else []
     names, cost, counts = cost_matrix(by, arms, ref, sense, a.metric)
     scored = sum(sum(c.values()) for c in counts.values())
     print(f"EXECUTED: {scored} rows scored over {len(names)} instances with every arm")
@@ -169,7 +188,8 @@ def main(argv: list[str] | None = None) -> int:
     tl = {by[n][a.arm].get("time_limit") for n in names} - {None}
     limit = f", {tl.pop():g} s limit" if len(tl) == 1 else ""
     labels = {k: _label(by, names, k) for k in arms}
-    color = {k: COLORS.get(k, COLORS["discopt"]) for k in arms}
+    # The arm under study is blue; the command is purple only beside another discopt arm.
+    color = {k: COLORS["discopt"] if k == a.arm else COLORS.get(k, COLORS["discopt"]) for k in arms}
     what = "solve time" if a.metric == "solve" else "wall time"
     figdir = Path(a.figdir)
     figdir.mkdir(parents=True, exist_ok=True)
@@ -231,7 +251,7 @@ def main(argv: list[str] | None = None) -> int:
 
     for p in written:
         print(f"wrote {p}")
-    return 1 if counts[a.arm]["wrong"] else 0
+    return 1 if any(counts[k]["wrong"] for k in arms if k not in ("scip", "baron")) else 0
 
 
 if __name__ == "__main__":
