@@ -6716,9 +6716,8 @@ _PREWORK = _PreworkClock()
 
 def last_solve_prework_seconds() -> float:
     """Wall ``Model.solve`` spent on this thread before handing over to
-    ``solve_model`` -- the amount deducted from ``time_limit`` (the convex-kernel
-    attempt, :func:`discopt.solvers._convex_kernel.last_attempt_seconds`, is part
-    of it). Read it after a solve to compute exactly what the default path was
+    ``solve_model`` -- the amount deducted from ``time_limit`` (the Rust crate's
+    attempt is part of it). Read it after a solve to compute exactly what the default path was
     given, less :func:`last_solve_kept_back_seconds`; 0.0 on a thread that has not
     solved."""
     return _PREWORK.seconds
@@ -6728,7 +6727,7 @@ def last_solve_kept_back_seconds() -> float:
     """The rest of what ``Model.solve`` deducted from the primary's budget on this
     thread (#2723): its work between reading the pre-work clock and calling
     ``solve_model``, plus the time kept back for the work after the search. The
-    primary was given ``(time_limit - prework - fallback reserve) - kept_back``,
+    primary was given ``(time_limit - prework) - kept_back``,
     floored at 0."""
     return _PREWORK.kept_back
 
