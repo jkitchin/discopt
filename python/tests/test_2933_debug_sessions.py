@@ -180,10 +180,13 @@ def test_only_the_person_who_starts_the_server_lets_it_steer(server):
     try:
         start = allowed.start(source=OPEN)
         assert start["steering"] == {"allowed": True, "warning": STEERING}
+        # A point that is no better changes nothing, and is not counted.
         answer = allowed.command(start["session_id"], "inject x=1 y=2 z=0.2")
+        assert answer["ok"] and answer["data"]["accepted"] is False
+        answer = allowed.command(start["session_id"], "hint x")
         assert answer["ok"] and STEERING in " ".join(answer["output"])
         done = allowed.close(start["session_id"])["result"]
-        assert "inject" in done["steered"] and done["warning"] == STEERING, done
+        assert done["steered"] == "hint x" and done["warning"] == STEERING, done
     finally:
         allowed.kill_all()
     # No argument of a tool can ask for it.
@@ -272,6 +275,46 @@ def test_a_child_ends_with_its_server():
         child.kill()
     last = json.loads(out.splitlines()[-1])
     assert last["event"] == "finished" and last["result"]["ok"], last
+
+
+@rust
+def test_a_script_answers_for_all_its_commands(server, tmp_path):
+    """Its commands have no id of their own, so what they said was dropped, and the answer
+    came before the solve had gone on."""
+    file = tmp_path / "look.dbg"
+    file.write_text("print gap\n# not a command\nstep 3\nprint nonsense\nprint node\n")
+    sid = server.start(path=str(DATA / "nvs05.nl"), time_limit=60)["session_id"]
+    ran = server.command(sid, f"source {file}")
+    asked = [e["command"] for e in ran["data"]]
+    assert asked == ["print gap", "step 3", "print nonsense", "print node"], ran
+    assert [e["ok"] for e in ran["data"]] == [True, True, False, True] and not ran["ok"]
+    assert "> print gap" in ran["output"] and ran["outcome"] == "paused"
+    assert ran["at"]["nodes"] == 3, ran
+    # The next answer is that of its own command.
+    assert server.command(sid, "print bound")["output"][0].startswith("bound")
+    file.write_text("continue\n")
+    server.command(sid, f"source {file}", timeout=0.5)
+    assert server.state(sid)["state"] in ("paused", "over")
+
+
+@rust
+def test_odd_arguments_are_answered(server):
+    source = """
+import discopt.modeling as dm
+m = dm.Model("odd")
+x = m.continuous("x" * 5000, lb=-2, ub=2)
+m.minimize(x**3 - dm.sin(3 * x))
+"""
+    sid = server.start(source=source, time_limit=60)["session_id"]
+    # A wait too long for a clock is a long one.
+    assert server.command(sid, "info", timeout=1e300)["ok"]
+    assert server.command(sid, "continue", timeout=float("inf"))["state"] == "over"
+    with pytest.raises(SessionError, match="the solve is over"):
+        server.command(sid, "STEP")
+    said = server.command(sid, "print var " + "x" * 5000)
+    assert max(map(len, said["output"])) <= sessions.LINE_CHARS + 3, said
+    assert "output[]: 1000 characters" in said["truncated"]
+    assert "x" * 5000 in json.loads(Path(said["full"]).read_text())["output"][0]
 
 
 @pytest.mark.unit

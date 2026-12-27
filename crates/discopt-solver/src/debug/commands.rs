@@ -191,7 +191,9 @@ impl Session {
                 let n = match args.first().and_then(|w| w.strip_prefix('+')) {
                     Some(more) => {
                         let n: Result<usize, _> = more.parse();
-                        now + n.map_err(|_| format!("{more:?} is not a whole number"))?
+                        now.saturating_add(
+                            n.map_err(|_| format!("{more:?} is not a whole number"))?,
+                        )
                     }
                     None => whole(0)?,
                 };
@@ -320,6 +322,11 @@ impl Session {
             "source" => {
                 let path = args.join(" ");
                 let text = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
+                let file = std::fs::canonicalize(&path).map_err(|e| format!("{path}: {e}"))?;
+                if self.sources.iter().any(|s| s.0 == file) {
+                    return Err(format!("{path} would run itself without an end"));
+                }
+                self.sources.push((file, self.script.len()));
                 let commands = script(&text);
                 let n = commands.len();
                 for c in commands.into_iter().rev() {
@@ -331,7 +338,10 @@ impl Session {
                 let found = self.complete(&args.join(" "));
                 Reply::say([found.join(" ")]).with(json!({"candidates": found}))
             }
-            other => return Err(format!("unknown command: '{other}' (try 'help')")),
+            other => {
+                let other = discopt_core::text::cut(other, 60);
+                return Err(format!("unknown command: '{other}' (try 'help')"));
+            }
         })
     }
 

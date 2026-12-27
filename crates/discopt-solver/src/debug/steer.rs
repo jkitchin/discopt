@@ -156,6 +156,56 @@ fn completed(
     Err(why)
 }
 
+/// The columns and values of `NAME=VALUE NAME=VALUE ...`. A name can have spaces and `=` in it
+/// (`x[0, 1]`, or whatever a model calls its variables): the longest one that fits is meant.
+fn values(names: &[String], text: &str) -> Result<Vec<(usize, f64)>, String> {
+    let mut known: HashMap<&str, usize> = HashMap::new();
+    for (j, name) in names.iter().enumerate() {
+        known.entry(name.as_str()).or_insert(j);
+    }
+    let mut out: Vec<(usize, f64)> = Vec::new();
+    let mut rest = text.trim_start();
+    while !rest.is_empty() {
+        let ends = rest.char_indices().filter(|e| e.1 == '=').map(|e| e.0);
+        // Up to the first `=` that a value follows; a name with one in it is longer.
+        let mut found = None;
+        for at in ends {
+            let column = known.get(rest[..at].trim_end());
+            found = column.map(|&j| (j, at)).or(found);
+            let mut words = rest[at + 1..].split_whitespace();
+            let value = words.next().is_some_and(|v| v.parse::<f64>().is_ok());
+            if value && !words.next().is_some_and(|w| w.starts_with('=')) {
+                break;
+            }
+        }
+        let Some((j, at)) = found else {
+            let word = rest.split_whitespace().next().unwrap_or_default();
+            return Err(match rest.split_once('=') {
+                Some((name, _)) if !name.trim().is_empty() => {
+                    format!("the model has no variable {:?}", name.trim())
+                }
+                _ => format!("{word:?} is not NAME=VALUE"),
+            });
+        };
+        let behind = rest[at + 1..].trim_start();
+        let end = behind.find(char::is_whitespace).unwrap_or(behind.len());
+        let (value, more) = behind.split_at(end);
+        let name = &names[j];
+        let v: f64 = value
+            .parse()
+            .map_err(|_| format!("{value:?} is not a number"))?;
+        if !v.is_finite() {
+            return Err(format!("{name} needs a finite value"));
+        }
+        if out.iter().any(|o| o.0 == j) {
+            return Err(format!("{name} is given twice"));
+        }
+        out.push((j, v));
+        rest = more.trim_start();
+    }
+    Ok(out)
+}
+
 /// The columns of `names` from a point with the columns `own`, if it has all.
 fn by_name(names: &[String], own: &[String], x: &[f64]) -> Option<Vec<f64>> {
     let there: HashMap<&str, f64> = own
@@ -220,25 +270,7 @@ impl Session {
             .clone()
             .ok_or("this is a trace of a solve that is over")?;
         let names = column_names(&model);
-        let mut given: Vec<(usize, f64)> = Vec::new();
-        for word in args
-            .join(" ")
-            .replace(" =", "=")
-            .replace("= ", "=")
-            .split_whitespace()
-        {
-            let pair = word.split_once('=');
-            let (name, value) = pair.ok_or(format!("{word:?} is not NAME=VALUE"))?;
-            let v: f64 = value
-                .parse()
-                .map_err(|_| format!("{value:?} is not a number"))?;
-            let j = names.iter().position(|n| n == name);
-            let j = j.ok_or(format!("the model has no variable {name:?}"))?;
-            if !v.is_finite() {
-                return Err(format!("{name} needs a finite value"));
-            }
-            given.push((j, v));
-        }
+        let given = values(&names, &args.join(" "))?;
         // The point of the relaxation, by the names it shares with the model.
         let running = self.hear.model().cloned();
         let own = running.as_ref().map_or(Vec::new(), |m| column_names(m));
@@ -319,6 +351,9 @@ impl Session {
             "accepted": better, "objective": value, "moved": moved, "outcome": outcome,
             "point": shown,
         }));
+        if !better {
+            return Ok(reply);
+        }
         let command = format!("inject {}", args.join(" "));
         Ok(self.steers(command.trim().into(), &outcome, reply))
     }

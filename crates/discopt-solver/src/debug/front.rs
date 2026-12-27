@@ -27,22 +27,29 @@ impl Command {
     /// command as it is. `Err` has the id, if the line has one.
     fn read(line: &str) -> Result<Command, Value> {
         let Ok(value) = serde_json::from_str::<Value>(line) else {
-            return Ok(Command::own(line));
+            // Half an object is no command either.
+            return match line.starts_with('{') {
+                true => Err(Value::Null),
+                false => Ok(Command::own(line)),
+            };
         };
         let id = value.get("id").cloned().unwrap_or_default();
         let word = |v: &Value| match v {
-            Value::String(s) => s.clone(),
-            v => v.to_string(),
+            Value::String(s) => Some(s.clone()),
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
         };
         let text = match (&value, value.get("cmd")) {
             (Value::String(s), _) => s.clone(),
             (Value::Object(o), Some(Value::String(cmd))) => {
-                let args = o.get("args").and_then(Value::as_array);
-                let args = args.into_iter().flatten().map(word);
-                std::iter::once(cmd.clone())
-                    .chain(args)
-                    .collect::<Vec<_>>()
-                    .join(" ")
+                let args: Option<Vec<String>> = match o.get("args") {
+                    None | Some(Value::Null) => Some(Vec::new()),
+                    Some(Value::Array(all)) => all.iter().map(word).collect(),
+                    Some(one) => word(one).map(|w| vec![w]),
+                };
+                let Some(args) = args else { return Err(id) };
+                let words = std::iter::once(cmd.clone()).chain(args);
+                words.collect::<Vec<_>>().join(" ")
             }
             _ => return Err(id),
         };
@@ -127,6 +134,19 @@ pub trait Guide {
     fn at(&mut self, stand: Stand, run: &mut dyn FnMut(&str) -> String) -> bool;
 }
 
+/// Lines read ahead from standard input, and commands kept for the next pause. A program
+/// that never stops sending waits at the end of these, and not the solve.
+const AHEAD: usize = 1000;
+
+/// The next line of `from`, without its end; `None` at the end of the input. Bytes that are no
+/// text are shown as such: they are a wrong command, not the end of the session.
+pub(super) fn next_line(from: &mut impl BufRead) -> Option<String> {
+    let mut line = Vec::new();
+    let read = from.read_until(b'\n', &mut line).ok()?;
+    let line = String::from_utf8_lossy(&line);
+    (read > 0).then(|| line.trim_end_matches(['\n', '\r']).to_string())
+}
+
 /// [`Talk`] over standard input and output.
 pub struct Lines {
     #[cfg(not(target_family = "wasm"))]
@@ -138,10 +158,11 @@ impl Lines {
     pub fn new() -> Lines {
         #[cfg(not(target_family = "wasm"))]
         {
-            let (to, from) = std::sync::mpsc::channel();
+            let (to, from) = std::sync::mpsc::sync_channel(AHEAD);
             std::thread::spawn(move || {
-                for line in std::io::stdin().lock().lines() {
-                    if line.is_err() || to.send(line.unwrap_or_default()).is_err() {
+                let mut stdin = std::io::stdin().lock();
+                while let Some(line) = next_line(&mut stdin) {
+                    if to.send(line).is_err() {
                         break;
                     }
                 }
@@ -167,7 +188,7 @@ impl Talk for Lines {
 
     #[cfg(target_family = "wasm")]
     fn next(&mut self) -> Option<String> {
-        std::io::stdin().lock().lines().next()?.ok()
+        next_line(&mut std::io::stdin().lock())
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -190,6 +211,8 @@ pub(crate) struct Json<T> {
     talk: T,
     /// Lines that came while the solve ran, for its next pause.
     later: VecDeque<String>,
+    /// And those that do not wait for one.
+    now: VecDeque<Command>,
     gone: bool,
 }
 
@@ -198,6 +221,7 @@ impl<T: Talk> Json<T> {
         Json {
             talk,
             later: VecDeque::new(),
+            now: VecDeque::new(),
             gone: false,
         }
     }
@@ -218,8 +242,13 @@ impl<T: Talk> Json<T> {
             Ok(command) => Some(command),
             Err(id) => {
                 self.say(&json!({
-                    "event": "result", "request_id": id, "ok": false,
-                    "output": [format!("malformed command: {line}")], "data": null,
+                    "event": "result", "request_id": id, "command": null, "ok": false,
+                    "output": [format!(
+                        "malformed command: {}. Send text, or an object such as \
+                         {{\"cmd\": \"print node 7\", \"id\": 3}}",
+                        discopt_core::text::cut(line, 200)
+                    )],
+                    "data": null, "resumed": false,
                 }));
                 None
             }
@@ -276,13 +305,16 @@ impl<T: Talk> Front for Json<T> {
     fn echo(&mut self, _: &Command) {}
 
     fn meanwhile(&mut self) -> Option<Command> {
-        while let Some(line) = self.talk.waiting() {
-            self.later.push_back(line);
+        while self.later.len() < AHEAD {
+            let Some(line) = self.talk.waiting() else {
+                break;
+            };
+            match Command::read(line.trim()) {
+                Ok(command) if command.is_urgent() => self.now.push_back(command),
+                _ => self.later.push_back(line),
+            }
         }
-        let urgent = |l: &String| Command::read(l.trim()).is_ok_and(|c| c.is_urgent());
-        let at = self.later.iter().position(urgent)?;
-        let line = self.later.remove(at)?;
-        self.command(&line)
+        self.now.pop_front()
     }
 
     fn draws(&self) -> bool {
@@ -300,13 +332,54 @@ mod tests {
 
     #[test]
     fn a_line_is_a_command_in_three_ways() {
-        let read = |l| Command::read(l).map(|c| (c.text, c.id));
+        let read = |l: &str| Command::read(l).map(|c| (c.text, c.id));
         assert_eq!(read("print gap"), Ok(("print gap".into(), Value::Null)));
         assert_eq!(read("\"step 3\""), Ok(("step 3".into(), Value::Null)));
         let line = r#"{"cmd": "print", "args": ["node", 0], "id": "a7"}"#;
         assert_eq!(read(line), Ok(("print node 0".into(), json!("a7"))));
         assert_eq!(read(r#"{"id": 5}"#), Err(json!(5)));
+        // One argument needs no list, and what is no word is not dropped silently.
+        let one = |args: &str| read(&format!(r#"{{"cmd": "print", "args": {args}, "id": 1}}"#));
+        assert_eq!(one(r#""gap""#), Ok(("print gap".into(), json!(1))));
+        assert_eq!(one("null"), Ok(("print".into(), json!(1))));
+        for wrong in [r#"{"a": 1}"#, "[[1]]", "true", r#"["node", null]"#] {
+            assert_eq!(one(wrong), Err(json!(1)), "{wrong}");
+        }
+        assert_eq!(read(r#"{"cmd": "step""#), Err(Value::Null));
         assert_eq!(read("[1]"), Err(Value::Null));
+    }
+
+    #[test]
+    fn bytes_that_are_no_text_do_not_end_the_input() {
+        let mut from = &b"info\r\n\xff\xfe\n\nstep"[..];
+        let all: Vec<String> = std::iter::from_fn(|| next_line(&mut from)).collect();
+        assert_eq!(all, ["info", "\u{fffd}\u{fffd}", "", "step"]);
+    }
+
+    /// Sends the same line without an end.
+    struct Endless(usize);
+
+    impl Talk for Endless {
+        fn next(&mut self) -> Option<String> {
+            self.0 += 1;
+            Some("step".into())
+        }
+
+        fn waiting(&mut self) -> Option<String> {
+            self.next()
+        }
+
+        fn say(&mut self, _: &str) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn a_program_that_never_stops_sending_does_not_hold_the_solve() {
+        let mut front = Json::new(Endless(0));
+        assert_eq!(front.meanwhile(), None);
+        assert_eq!(front.meanwhile(), None);
+        assert_eq!(front.talk.0, AHEAD);
     }
 
     struct Fixed(VecDeque<&'static str>, Vec<String>);

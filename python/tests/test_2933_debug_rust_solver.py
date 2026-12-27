@@ -252,6 +252,21 @@ def test_an_attached_debugger_without_a_tree_is_told_so(monkeypatch):
     assert [w.filename for w in caught if "checkpoints" in str(w.message)] == [__file__]
 
 
+@pytest.mark.requires_highs
+def test_a_debugger_that_changes_the_engine_says_so():
+    """HiGHS has no pauses. The Rust engine solved the model instead, and nobody was told."""
+    m = dm.Model("knapsack")
+    x = m.binary("x", shape=(6,))
+    m.subject_to(dm.sum([w * x[i] for i, w in enumerate([5, 7, 4, 3, 9, 6])]) <= 15)
+    m.maximize(dm.sum([v * x[i] for i, v in enumerate([8, 11, 6, 4, 13, 9])]))
+    plain = m.solve(milp_backend="highs")
+    assert plain.algorithm_route.startswith("highs-milp")
+    with pytest.warns(UserWarning, match="HiGHS has no pauses"):
+        seen = m.solve(milp_backend="highs", debug=debug.DebugSession(None))
+    assert not seen.algorithm_route.startswith("highs")
+    assert seen.objective == pytest.approx(plain.objective)
+
+
 def test_an_attached_session_ends_with_its_block():
     outer, inner = debug.DebugSession(Asked()), debug.DebugSession(Asked())
     with debug.attach(outer):

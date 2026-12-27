@@ -468,6 +468,50 @@ fn a_steered_search_still_proves_its_answer() {
     );
 }
 
+/// Names with spaces and `=` in them can be given a value, each of them once; and a point that
+/// changes nothing leaves a search that no one steered.
+#[test]
+fn a_point_is_read_by_the_names_of_the_model() {
+    let mut m = Model::new();
+    let names = ["a b", "x=1", "x", "y[0, 1]"];
+    let x = names.map(|name| {
+        let v = m.add_var(crate::VarType::Integer, 0.0, 9.0).unwrap();
+        m.set_var_name(v, name).unwrap();
+        v
+    });
+    let zero = crate::Expr::from(0.0);
+    let sum = x.iter().fold(zero, |s, &x| s + x);
+    m.add_constraint(7.0, sum.clone(), f64::INFINITY).unwrap();
+    let odd = x[0] * x[1] + 3.0 * (x[2] * x[3]) + sum;
+    m.set_objective(crate::ObjectiveSense::Minimize, odd).unwrap();
+    let good = "inject a b=0 x=1 = 0 x= 8 y[0, 1] =0";
+    let twice = "inject a b=0 a b=1 x=1=0 x=8 y[0, 1]=0";
+    let says = [
+        good,
+        twice,
+        "inject c d=1",
+        "inject 7",
+        "inject x=1",
+        "inject x=1=nan",
+    ];
+    let (out, heard) = talk(&mut m, &says, Debug::steer);
+    let told = |command: &str| text(answer(&heard, command));
+    assert_eq!(answer(&heard, good)["ok"], true, "{}", told(good));
+    assert!(told(twice).contains("a b is given twice"), "{}", told(twice));
+    assert!(told("inject c d=1").contains("no variable \"c d\""));
+    assert!(told("inject 7").contains("is not NAME=VALUE"));
+    assert!(told("inject x=1=nan").contains("x=1 needs a finite value"));
+    assert_eq!(out.status, SolveStatus::Optimal);
+    assert_eq!(out.objective, Some(7.0));
+
+    // At the end, a point that is no better.
+    let worse = "inject a b=9 x=1=0 x=9 y[0, 1]=0";
+    let (out, heard) = talk(&mut m, &["continue", worse], Debug::steer);
+    let told = text(answer(&heard, worse));
+    assert!(told.contains("it changes nothing"), "{told}");
+    assert!(out.steered.is_empty(), "{:?}", out.steered);
+}
+
 /// A point from a person goes into the search and into the answer.
 #[test]
 fn an_injected_point_counts() {
@@ -604,6 +648,81 @@ fn a_pause_takes_no_time_of_the_solve() {
     assert!(wall.as_millis() >= 2000, "{wall:?}");
     let own = (out.time.as_secs_f64(), wall.as_secs_f64() - 2.0);
     assert!(own.0 <= own.1 + 0.2, "{own:?}, alone {alone:?}");
+}
+
+/// Nor does it show up as time of the solve while it lasts.
+#[test]
+fn time_stands_still_at_a_pause() {
+    struct Slow(VecDeque<&'static str>, Rc<RefCell<Vec<Value>>>);
+    impl Talk for Slow {
+        fn next(&mut self) -> Option<String> {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            self.0.pop_front().map(Into::into)
+        }
+        fn say(&mut self, line: &str) -> bool {
+            (self.1.borrow_mut()).push(serde_json::from_str(line).unwrap());
+            true
+        }
+    }
+    let heard = Rc::<RefCell<Vec<Value>>>::default();
+    let says = ["step", "info", "print time", "info", "step", "info"];
+    let mut m = load("nvs05");
+    m.set_option("max_nodes", 6).unwrap();
+    let how = Debug::over(Slow(says.into(), heard.clone()));
+    let out = solve(&mut m, None, &[], how).unwrap();
+    let mut last = 0.0;
+    let mut seen = 0;
+    for event in heard.borrow().iter() {
+        let metrics = &event["data"]["metrics"]["elapsed"];
+        let Some(t) = event["elapsed"].as_f64().or(metrics.as_f64()) else {
+            continue;
+        };
+        assert!(t >= last, "{t} after {last}: {event}");
+        (last, seen) = (t, seen + 1);
+    }
+    assert!(seen >= 6, "{seen}: {heard:#?}");
+    // Six commands of 0.3 s each are not in it.
+    assert!(last <= out.time.as_secs_f64() + 0.1, "{last} {:?}", out.time);
+}
+
+/// A script that runs itself, or two that run each other, end with an error. One that runs
+/// another twice is fine.
+#[test]
+fn a_script_does_not_run_itself() {
+    let (a, b, c) = (file("a.dbg"), file("b.dbg"), file("c.dbg"));
+    let source = |p: &PathBuf| format!("source {}", p.display());
+    std::fs::write(&a, format!("print gap\n{}\nprint node\n", source(&b))).unwrap();
+    std::fs::write(&b, format!("{}\nprint bound\n", source(&a))).unwrap();
+    std::fs::write(&c, format!("{0}\nprint gap\n{0}\n", source(&b))).unwrap();
+    let mut m = load("nvs05");
+    m.set_option("max_nodes", 3).unwrap();
+    let (_, heard) = talk(&mut m, &[&source(&a), "info", &source(&a)], plain);
+    let bad = heard.iter().filter(|e| e["ok"] == false);
+    let bad: Vec<String> = bad.map(text).collect();
+    assert_eq!(bad.len(), 2, "{bad:?}");
+    assert!(bad.iter().all(|b| b.contains("would run itself")), "{bad:?}");
+    let did = |what: &str| heard.iter().filter(|e| e["command"] == what).count();
+    assert_eq!((did("print gap"), did("print bound")), (2, 2));
+
+    std::fs::write(&b, "print bound\n").unwrap();
+    let (_, heard) = talk(&mut m, &[&source(&c)], plain);
+    assert!(!heard.iter().any(|e| e["ok"] == false), "{heard:#?}");
+    let twice = heard.iter().filter(|e| e["command"] == "print bound");
+    assert_eq!(twice.count(), 2);
+    for f in [a, b, c] {
+        std::fs::remove_file(f).unwrap();
+    }
+}
+
+/// A count too large to add up is as good as no end.
+#[test]
+fn a_number_at_the_limit_does_not_wrap() {
+    let mut m = load("nvs05");
+    m.set_option("max_nodes", 5).unwrap();
+    let most = format!("run +{}", u64::MAX);
+    let (out, heard) = talk(&mut m, &["step 2", &most], plain);
+    assert_eq!(answer(&heard, &most)["ok"], true);
+    assert_eq!(out.nodes, 5);
 }
 
 #[test]

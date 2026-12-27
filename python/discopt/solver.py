@@ -26900,11 +26900,20 @@ def solve_model(
                 # session saw nothing on a pure MILP. The Rust MILP engine below
                 # fires them through its hook, so the debugger skips only HiGHS.
                 _highs_can_take = (
-                    nlp_solver != "simplex"
-                    and not lagrangian_bound
-                    and not _observe_tree
-                    and not _debug_instruments_this_solve()
+                    nlp_solver != "simplex" and not lagrangian_bound and not _observe_tree
                 )
+                if _highs_can_take and _debug_instruments_this_solve():
+                    _highs_can_take = False
+                    if _lpm_backend == "highs":  # asked for: not in silence
+                        import warnings
+
+                        warnings.warn(
+                            "debug: HiGHS has no pauses, so the Rust MILP engine solves this "
+                            "model while a debugger is attached. Its nodes and bound can differ "
+                            "from those of the solve without one.",
+                            UserWarning,
+                            stacklevel=2,
+                        )
                 if _lpm_backend == "highs" and _highs_can_take:
                     with _highs_route_options(presolve=_caller_presolve):
                         _highs_res = _solve_milp_highs(

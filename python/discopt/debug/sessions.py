@@ -24,6 +24,7 @@ import collections
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -46,8 +47,9 @@ COMMAND_S = 30.0
 #: Characters of an answer's data, and entries of a list in it, before the rest goes to a file.
 DATA_CHARS = 8_000
 LIST_ENTRIES = 25
-#: Lines of an answer.
+#: Lines of an answer, and characters of a line.
 OUTPUT_LINES = 60
+LINE_CHARS = 1_000
 
 GUIDE = f"""\
 # Find out why a discopt solve is slow or stuck
@@ -131,6 +133,8 @@ class _Session:
         self.files = 0
         self._asked = 0
         self._answers: dict[int, dict[str, Any]] = {}
+        #: What the commands of a script said: they have no id, for nobody sent them.
+        self._unasked: list[dict[str, Any]] = []
         self._progress = 0
         self._last_progress: Optional[dict[str, Any]] = None
         self._changed = threading.Condition()
@@ -189,7 +193,10 @@ class _Session:
             if event.get("waiting"):
                 self.state = "paused" if kind == "pause" else "over"
         elif kind == "result":
-            self._answers[event["request_id"]] = event
+            if event["request_id"] is None:
+                self._unasked.append(event)
+            else:
+                self._answers[event["request_id"]] = event
             if event.get("resumed"):
                 self.state = "running"
         elif kind == "progress":
@@ -200,8 +207,9 @@ class _Session:
             self.state = "finished"
 
     def _wait(self, done: Any, seconds: float) -> bool:
+        seconds = min(max(0.0, seconds), threading.TIMEOUT_MAX)
         with self._changed:
-            return self._changed.wait_for(lambda: done() or self.ended, max(0.0, seconds))
+            return self._changed.wait_for(lambda: done() or self.ended, seconds)
 
     @property
     def ended(self) -> bool:
@@ -261,12 +269,13 @@ class _Session:
             if not self.can_be_paused:
                 raise SessionError("this solve cannot be paused from outside; debug_state waits")
             return {"ok": True, "outcome": self.settle(0.0)}
-        if self.state == "over" and words[0] in _ON:
+        if self.state == "over" and words[0].lower() in _ON:
             raise SessionError(
                 "the solve is over, so nothing goes on. Commands that look still work; goto N, "
                 "restart and resolve NAME=VALUE solve it again; debug_close ends the session"
             )
         self._progress, self._last_progress = 0, None
+        self._unasked = []
         number = self._ask(text)
         if not self._wait(lambda: number in self._answers, timeout):
             return {"ok": False, "outcome": "no_answer"}  # a long ``inject`` or ``resolve``
@@ -275,9 +284,28 @@ class _Session:
             return {"ok": False, "outcome": self.state}
         found = {"ok": answer["ok"], "output": answer["output"], "data": answer["data"]}
         found["outcome"] = "answered"
+        left = timeout - (time.monotonic() - began)
         if answer.get("resumed"):
-            found["outcome"] = self.settle(timeout - (time.monotonic() - began))
+            found["outcome"] = self.settle(left)
+        elif words[0].lower() == "source" and answer["ok"]:
+            self._script(found, left)
         return found
+
+    def _script(self, found: dict[str, Any], timeout: float) -> None:
+        """Put into ``found`` what the commands of a file say, once the last one is done."""
+        behind = self._ask("info")  # which is read after them
+        if not self._wait(lambda: behind in self._answers, timeout):
+            self.settle(0.0)
+            self._wait(lambda: behind in self._answers, PAUSE_GRACE_S)
+        self._answers.pop(behind, None)
+        with self._changed:
+            did = list(self._unasked)
+        found["ok"] = all(e["ok"] for e in did)
+        for e in did:
+            found["output"] += [f"> {e['command']}", *e["output"]]
+        found["data"] = [{k: e[k] for k in ("command", "ok", "data")} for e in did]
+        if any(e["resumed"] for e in did):
+            found["outcome"] = self.state
 
     def close(self) -> None:
         """End the solve and the process, and leave the result if there is one in time."""
@@ -346,6 +374,8 @@ class Sessions:
         cut: list[str] = []
         if len(lines) > OUTPUT_LINES:
             cut.append(f"output: {OUTPUT_LINES} of {len(lines)}")
+        if any(len(line) > LINE_CHARS for line in lines[:OUTPUT_LINES]):
+            cut.append(f"output[]: {LINE_CHARS} characters")
         small, most = data, LIST_ENTRIES
         while len(json.dumps(small)) > DATA_CHARS and most >= 1:
             small, where = fit(data, most)
@@ -355,10 +385,11 @@ class Sessions:
         if len(json.dumps(small)) > DATA_CHARS:
             small, cut = None, [*cut, "data"]
         if cut:
-            path = session.file(f"{name}.json")
+            path = session.file(f"{re.sub(r'[^\w-]', '_', name)[:40]}.json")
             with open(path, "w", encoding="utf-8") as file:
                 json.dump({"output": lines, "data": data}, file)
-            answer = {**answer, "output": lines[:OUTPUT_LINES], "data": small}
+            shown = [x if len(x) <= LINE_CHARS else x[:LINE_CHARS] + "..." for x in lines]
+            answer = {**answer, "output": shown[:OUTPUT_LINES], "data": small}
             answer.update(truncated=cut, full=path)
         return answer
 
@@ -412,7 +443,7 @@ class Sessions:
         moved = answer["outcome"] != "answered"
         answer = self._sized(session, answer, command.split()[0])
         where = session.report() if moved else {"session_id": session_id, "state": session.state}
-        return {"command": command, **answer, **where}
+        return {"command": command[:LINE_CHARS], **answer, **where}
 
     def viz(
         self, session_id: str, view: str, name: Optional[str] = None, page: bool = False
