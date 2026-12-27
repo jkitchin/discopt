@@ -44,35 +44,34 @@ def test_the_import_asks_for_early_assembly_unless_told():
 
 def test_the_blocks_are_counted(monkeypatch):
     monkeypatch.delenv(TREE, raising=False)
-    a = np.ones((1000, 300))
+    a = np.ones((500, 300))
     a[:, 0] = 0.0
-    rows = dense.rows_of_columns(300, a, None, sp.csr_matrix(a[:5]))
-    assert rows[0] == 0 and set(rows[1:]) == {1005}
-    assert dense.wants_blocks_early(rows)
-    assert not dense.wants_blocks_early(rows[:200])
-    assert not dense.wants_blocks_early(np.full(10**6, 900))  # no heavy leaf
-    cols = np.tile(np.arange(300), 1000)
-    option = dense.tree_options(300, 1000, lambda: cols, {})
-    assert list(option) == ["feral_min_par_flops"]
-    assert dense.tree_options(300, 1000, cols, {"feral_min_par_flops": 1e8}) == {}
+    rows, m = dense.rows_of_columns(300, a, None, sp.csr_matrix(a[:5]))
+    assert m == 505 and rows[0] == 0 and set(rows[1:]) == {505}
+    assert dense.wants_blocks_early(rows, m)
+    assert not dense.wants_blocks_early(rows[:200], m)
+    assert not dense.wants_blocks_early(np.full(10**5, 60), 10**5)  # sparse
+    cols = np.tile(np.arange(300), 500)
+    assert list(dense.tree_options(300, 500, lambda: cols, {})) == ["feral_min_par_flops"]
+    assert dense.tree_options(300, 500, cols, {"feral_min_par_flops": 1e8}) == {}
     assert dense.tree_options(300, 100, None, {}) == {}
     monkeypatch.setenv(TREE, "5")
-    assert dense.tree_options(300, 1000, cols, {}) == {}
+    assert dense.tree_options(300, 500, cols, {}) == {}
 
 
 def test_the_environment_is_given_back(monkeypatch):
     monkeypatch.delenv(TREE, raising=False)
-    heavy = np.full(300, 1000)
-    with dense.blocks_early(heavy[:10]):
+    heavy = np.full(300, 1000), 1000
+    with dense.blocks_early(heavy[0][:10], 1000):
         assert TREE not in os.environ
-    with pytest.raises(KeyError), dense.blocks_early(heavy):
-        with dense.blocks_early(heavy):
+    with pytest.raises(KeyError), dense.blocks_early(*heavy):
+        with dense.blocks_early(*heavy):
             assert int(os.environ[TREE]) > 1e18
         assert TREE in os.environ
         raise KeyError
     assert TREE not in os.environ
     monkeypatch.setenv(TREE, "5")
-    with dense.blocks_early(heavy):
+    with dense.blocks_early(*heavy):
         assert os.environ[TREE] == "5"
     assert os.environ[TREE] == "5"
 
@@ -93,7 +92,6 @@ def test_every_way_to_the_engine_asks(monkeypatch):
     from discopt.solvers import lp_pounce, qp_pounce
 
     monkeypatch.delenv(TREE, raising=False)
-    monkeypatch.setattr(dense, "_LIGHT_COLUMN", 0)
     monkeypatch.setattr(dense, "HELD_BLOCKS_MAX", 0)
     seen = []
 

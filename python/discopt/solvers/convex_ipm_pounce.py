@@ -831,7 +831,7 @@ def _solve(
         try:
             # #2750: native POUNCE time; without the charge the whole IPM solve
             # was reported as ``python_time`` with ``rust_time = pounce_time = 0``.
-            with _timing.charge("pounce"), blocks_early(in_rows):
+            with _timing.charge("pounce"), blocks_early(*in_rows):
                 return _pounce_solve_qp(
                     P=P_eng,
                     c=c_eng,

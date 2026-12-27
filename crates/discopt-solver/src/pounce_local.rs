@@ -483,12 +483,14 @@ fn schedule(nlp: &mut NlTnlp) -> Vec<(&'static str, &'static str)> {
     out
 }
 
-/// Bytes of the blocks that the columns in more than [`LIGHT_COLUMN`] rows leave.
+/// Bytes of the blocks that the columns in a tenth of the rows or more leave, or 0 where they
+/// cannot pass [`HELD_BLOCKS_MAX`].
 fn held_blocks(nlp: &mut NlTnlp) -> f64 {
     let Some(info) = nlp.get_nlp_info() else {
         return 0.0;
     };
-    if info.m as usize <= LIGHT_COLUMN {
+    let (n, m) = (info.n as f64, info.m as f64);
+    if 4.0 * n * m * m <= HELD_BLOCKS_MAX {
         return 0.0;
     }
     let nnz = info.nnz_jac_g as usize;
@@ -500,15 +502,15 @@ fn held_blocks(nlp: &mut NlTnlp) -> f64 {
     if !nlp.eval_jac_g(None, false, ask) {
         return 0.0;
     }
-    let mut rows = vec![0usize; info.n as usize + 1];
-    jcol.iter().for_each(|&c| rows[c as usize] += 1);
-    let heavy = rows.iter().filter(|&&r| r > LIGHT_COLUMN);
-    heavy.map(|&r| 4.0 * (r as f64) * (r as f64)).sum()
+    let mut rows = vec![0.0f64; info.n as usize + 1];
+    jcol.iter().for_each(|&c| rows[c as usize] += 1.0);
+    let dense = rows.iter().filter(|&&r| r >= DENSE_SHARE * m);
+    dense.map(|&r| 4.0 * r * r).sum()
 }
 
 /// See [`schedule`].
-const HELD_BLOCKS_MAX: f64 = (1u64 << 30) as f64;
-const LIGHT_COLUMN: usize = 990;
+const HELD_BLOCKS_MAX: f64 = (1u64 << 28) as f64;
+const DENSE_SHARE: f64 = 0.1;
 
 /// The solution of the last run that converged, and its multipliers.
 struct Last {
@@ -1399,7 +1401,7 @@ mod tests {
         near(&[5.0], &[1], 0.5, [0.5, 3.75f64.sqrt()]);
     }
 
-    /// A column in `m` rows leaves `4 m^2` bytes, which count from some 1,000 rows on.
+    /// A column in `m` rows leaves `4 m^2` bytes, which are counted where they could matter.
     #[test]
     fn the_blocks_of_dense_columns_are_counted() {
         let bytes = |m: usize| {
@@ -1415,7 +1417,7 @@ mod tests {
             let mut local = PounceLocal::new(&parse_nl(&nl).unwrap()).unwrap();
             held_blocks(&mut local.nlp)
         };
-        assert_eq!(bytes(LIGHT_COLUMN), 0.0);
-        assert_eq!(bytes(1000), 2.0 * 4e6);
+        assert_eq!(bytes(1000), 0.0);
+        assert_eq!(bytes(6000), 2.0 * 4.0 * 3.6e7);
     }
 }

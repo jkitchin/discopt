@@ -32774,7 +32774,7 @@ The last column against the one before, in the committed build and with one swit
 
 No bound passes a point of another run in 1,077 comparisons, nor one of the 27 recorded optima. The one gained is `tspn10`, which ends just before the limit. `prolog` ends at 9e-7 instead of 1.06 (its optimum is 0) and is open in all three. Sharing changes the relaxation of 8 of the 74 models, all with fewer columns (`contvar` 955 to 812).
 
-**Memory of dense LPs.** FERAL, POUNCE's linear solver, keeps a block of `r^2 / 2` numbers for each column in `r` rows until the block's parent has all of them, `4 n m^2` bytes for a dense LP: 14 GB for 1,200 rows and 2,500 columns. It has two settings for that, which change no bit of the factors (`solvers/_dense_rows.py`). *Early assembly* adds a block to its parent as it is made; `import discopt` sets it for the process if the user has not. FERAL's driver for heavy leaves (a column in about 1,000 rows) ignores it, and is not used when the blocks would pass 1 GB. The Rust solver does the same for its local solves. On the 59 corpus models that end well inside 15 s the two settings on and off give the same nodes and objectives, but for `nvs13`, `tspn08` and `clay0303hfsg`, whose node counts vary between two runs of one setting as well.
+**Memory of dense LPs.** FERAL, POUNCE's linear solver, keeps a block of `r^2 / 2` numbers for each column in `r` rows until the block's parent has all of them, `4 n m^2` bytes for a dense LP: 14 GB for 1,200 rows and 2,500 columns. It has two settings for that, which change no bit of the factors (`solvers/_dense_rows.py`). *Early assembly* adds a block to its parent as it is made; `import discopt` sets it for the process if the user has not. FERAL's driver for several threads ignores it, and is not used when the blocks of the dense columns (in a tenth of the rows or more) would pass 256 MB. The Rust solver does the same for its local solves. On the 59 corpus models that end well inside 15 s the two settings on and off give the same nodes and objectives, but for `nvs13`, `tspn08` and `clay0303hfsg`, whose node counts vary between two runs of one setting as well.
 
 | dense LP, rows x columns | route | peak before | peak now | wall before | wall now |
 |---|---|---|---|---|---|
@@ -32785,7 +32785,17 @@ No bound passes a point of another run in 1,077 comparisons, nor one of the 27 r
 | 1,200 x 2,500 | `milp_backend="native"` | stopped at 10,500 MB | 1,333 MB | | limit, 60 s |
 | 1,200 x 2,500 | default | | 1,356 MB | | limit, 60 s |
 
-One run each on four cores, so the times are rough. The objectives agree to the last digit. The third row pays for the memory with 10% more time: it is the one that had several threads on its tree. The first two gain, as adding to a block that is in the cache is cheaper than keeping it.
+One run each on four cores, so the times are rough. The objectives agree to the last digit. Three more sizes, old and new settings in turn, three runs each with four threads (the largest spread is 0.4 s):
+
+| dense model, rows x columns | engine | peak before | peak now | wall before | wall now |
+|---|---|---|---|---|---|
+| LP, 200 x 1,700 | nonlinear | 505 MB | 244 MB | 4.7 s | 3.1 s |
+| LP, 300 x 900 | convex | 480 MB | 182 MB | 4.5 s | 3.3 s |
+| `exp` objective, 400 x 800 | nonlinear | 1,270 MB | 250 MB | 8.4 s | 9.2 s |
+
+Adding to a block that is in the cache is cheaper than keeping it, so the wide models gain. Those with more equal sides lose 8 to 10%, as several threads worked on their tree.
+
+*A first version was too narrow.* It left the driver alone below 990 rows a column, where a single column is less work than FERAL gives a thread. FERAL merges columns, so the driver also takes trees of narrower ones, and the third model above stayed at 1.5 GB. The rule asks for no size of a column now.
 
 **What is left.**
 
