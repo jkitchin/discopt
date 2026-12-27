@@ -82,8 +82,8 @@ to the Rust solver.
 ## Keep a solve, and look at it later
 
 ```bash
-discopt-solver model.nl --trace run.jsonl --view run.html   # no pause
-discopt-solver --replay run.jsonl                           # all commands that look
+discopt-solver model.nl --trace run.jsonl --view run.html
+discopt-solver --replay run.jsonl
 ```
 
 ```python
@@ -93,10 +93,13 @@ m.solve(debug=debug.record("run.jsonl", page="run.html"))
 
 trace = debug.Trace("run.jsonl")
 trace.diagnose()  # the findings as data
-trace.show("progress")  # one picture in a notebook; the trace alone shows the whole page
+trace.show("progress")  # one picture, in a notebook
 trace.viz("branching")  # the numbers behind it
 print(trace.run("print node 7"))  # any command
 ```
+
+Neither pauses the solve. A replay has all commands that look. In a notebook, `trace` alone shows the
+whole page.
 
 The page is one HTML file without links to anything else, so it can be sent to someone. It holds
 the names, the formulas and the numbers of your model.

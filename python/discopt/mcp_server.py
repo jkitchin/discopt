@@ -17,8 +17,7 @@ Tools
     Convert between ``.gms``, ``.nl``, ``.mps`` and ``.lp``.
 ``discopt_info``
     Version and install location.
-``debug_start``, ``debug_command``, ``debug_viz``, ``debug_state``, ``debug_sessions``,
-``debug_close``, ``debug_session_guide``
+``debug_start`` and the other ``debug_`` tools
     Look into a solve while it runs, node by node, to find what holds it back (#2933). Each
     session is a process of its own (:mod:`discopt.debug.sessions`).
 
