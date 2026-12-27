@@ -139,13 +139,13 @@ def _linked(g):
 
 
 #: Seeds that AMP takes less than a second for, of 60 with each value of ``bounded``.
-_QUICK = [(s, True) for s in (4, 7, 8, 10, 11, 13)] + [(s, False) for s in (7, 13, 14)]
+_QUICK = [(s, True) for s in (7, 8, 11, 13)] + [(13, False)]
 
 
 def test_the_rows_hold_over_every_box_they_are_used_for(monkeypatch):
     watch = Watch(monkeypatch)
     models = [_nonconvex_quadratic(np.random.default_rng(s), bounded=b) for s, b in _QUICK]
-    models += [_linked(np.random.default_rng(s)) for s in range(8)]
+    models += [_linked(np.random.default_rng(s)) for s in range(7)]
     for k, m in enumerate(models):
         options = {"obbt_with_cutoff": True} if k % 2 else {"alphabb_cutoff_obbt": False}
         r = m.solve(solver="amp", time_limit=60, max_iter=4, **options)

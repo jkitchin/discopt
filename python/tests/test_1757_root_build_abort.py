@@ -20,6 +20,7 @@ from __future__ import annotations
 import time
 
 import discopt._relax.milp_relaxation as MR
+import discopt._relax.term_classifier as TC
 import discopt.modeling as dm
 import discopt.solver as S
 import numpy as np
@@ -67,10 +68,31 @@ def test_spent_grace_aborts_the_base_build_and_reports_no_bound(monkeypatch):
     monkeypatch.setenv("DISCOPT_ROOT_BUILD_ABORT", "1")
     monkeypatch.setattr(S, "_ROOT_BUILD_ABORT_GRACE_S", 0.0)
     raised = _record_aborts(monkeypatch)
+    # The walk over the model's terms before the build has the same deadline, and is
+    # taken to have ended just in time.
+    terms = TC.classify_nonlinear_terms
+    walked = []
+
+    def in_time(model, abort_deadline=None):
+        walked.append(abort_deadline)
+        return terms(model)
+
+    monkeypatch.setattr(TC, "classify_nonlinear_terms", in_time)
     m = _dense_qp()
     lb, ub = _box(m)
     assert _root_relaxation_lower_bound(m, lb, ub, time_limit=0.0) is None
     assert len(raised) == 1 and raised[0] is not None
+    assert walked == raised
+
+
+def test_spent_grace_ends_the_walk_before_the_build(monkeypatch):
+    monkeypatch.setenv("DISCOPT_ROOT_BUILD_DEADLINE", "1")
+    monkeypatch.setenv("DISCOPT_ROOT_BUILD_ABORT", "1")
+    monkeypatch.setattr(S, "_ROOT_BUILD_ABORT_GRACE_S", 0.0)
+    monkeypatch.setattr(MR, "build_milp_relaxation", lambda *a, **k: pytest.fail("built"))
+    m = _dense_qp()
+    lb, ub = _box(m)
+    assert _root_relaxation_lower_bound(m, lb, ub, time_limit=0.0) is None
 
 
 def test_late_build_inside_the_grace_keeps_its_bound(monkeypatch):

@@ -300,6 +300,11 @@ The release procedure that produces these entries is documented in
   arithmetic. A miss that the rounding of a decimal in the model explains is still allowed:
   `0.4*x >= 240000, x <= 600000` stays `optimal`. No model of MINLPLib is affected. The LP route
   reports `unknown` or `feasible` for a point that is refused, no longer `error`.
+- **Integer QPs far from the origin are certified again with a newer POUNCE.** Rows such as
+  `y - c <= 0.1*(z - d)` with `c` and `d` near 1e5 were moved to the origin with the rounding of their
+  constants, about 1e-12. That left nothing of a node where the row holds with equality. A POUNCE from its
+  `main` branch says so, and the search ended without a proof (`meanvarx`, moved by 1e5). The rows are now
+  read off the model at the new origin, as its objective was.
 - **A longer `time_limit` no longer leads `heatexch_gen2` to a worse point (#2928).** The spatial search in
   Rust gave its local solves and its searches near the best point a share of the time left, so another
   limit, or a slower machine, was another search. Their budgets are now counted in work.

@@ -18433,8 +18433,9 @@ def _root_relaxation_lower_bound(
     # constructions ``test_912_wall_budget_inventory.py`` scans for, so this gate
     # stays visible to that ratchet instead of hiding inside a helper.
     _fb_deadline = time.perf_counter() + max(0.0, float(time_limit))
-    # Rule 1 ends here: a producer with no bound in hand gets this much more.
-    _fb_end = _fb_deadline + _ROOT_BUILD_ABORT_GRACE_S
+    # Rule 1 ends here: a producer with no bound in hand gets this much more. With
+    # ``DISCOPT_ROOT_BUILD_ABORT=0`` it gets all it takes.
+    _fb_end = _fb_deadline + (_ROOT_BUILD_ABORT_GRACE_S if _tuning().root_build_abort else math.inf)
 
     def _fb_left(have: "list[float]") -> float:
         return (_fb_deadline if have else _fb_end) - time.perf_counter()
@@ -49576,6 +49577,7 @@ def _miqp_origin_shift(qp_data, lb: np.ndarray, ub: np.ndarray, n_orig: int, mod
     agree with the exact expanded ones to ``1e-9`` relative to the magnitude of the
     expanded terms; a larger disagreement means the extraction and the model
     describe different functions, which is refused loudly rather than solved.
+    ``b'`` is read off the model in the same way (:func:`_read_rows_at`).
 
     Returns ``(s, shifted_qp_data)``, or ``None`` when no column needs a shift
     (every box contains 0, so the solve is bit-identical to the unshifted one) or
@@ -49670,7 +49672,36 @@ def _miqp_origin_shift(qp_data, lb: np.ndarray, ub: np.ndarray, n_orig: int, mod
                 )
             const_new = f_s
             c_new[:n_orig] = g_s
+            _read_rows_at(ev, s, b, b_new, AS, qp_data.row_sense)
     return s, qp_data._replace(c=c_new, b_eq=b_new, obj_const=float(const_new))
+
+
+def _read_rows_at(ev, s: np.ndarray, b: np.ndarray, b_new: np.ndarray, AS, row_sense) -> None:
+    """Put ``rhs - body(s)``, with the body as written, in ``b_new`` (``b - A s``).
+
+    The rows have the rounding the constant of the objective has. ``y - c <= 0.1 (z - d)``
+    is extracted with the constant ``c - 0.1 d``, rounded, and ``b - A s`` then holds an
+    error of an ulp of ``c``. At ``z = d`` the row says ``y - c <= -2e-12`` where the box
+    says ``y >= c``: no point is left. A QP solver that looks at that row in its own units
+    finds the node infeasible, rightly, and the search ends without a proof.
+
+    Nothing is done unless the tape has the same rows in the same order: as many, of the
+    same senses, with values that agree to ``1e-9`` of the terms.
+    """
+    if ev.n_constraints != b.size or b.size == 0:
+        return
+    rhs, sense = np.zeros(b.size), np.zeros(b.size)
+    for start, stop, con in ev.constraint_row_map():
+        rhs[start:stop] = float(con.rhs)
+        sense[start:stop] = {"<=": 1.0, ">=": -1.0}.get(con.sense, 0.0)
+    if row_sense is None or not np.array_equal(sense, row_sense):
+        return
+    read = rhs - ev.evaluate_constraints(s)
+    size = 1.0 + np.abs(b)
+    if AS is not None:
+        size += np.abs(AS) @ np.abs(s[s != 0.0])
+    if np.all(np.abs(read - b_new) <= 1e-9 * size):  # False for NaN
+        b_new[:] = read
 
 
 #: #1928: largest slack block (``min(rows, cols)``) the batched QP wave hands to a

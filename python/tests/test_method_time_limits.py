@@ -261,7 +261,7 @@ def test_the_dense_model_is_refused_at_once():
     begun = time.perf_counter()
     r = _dense_exp().solve(time_limit=1)
     assert time.perf_counter() - begun < 8.0  # 40 s before; 0.9 s here
-    assert r.status == "time_limit" and "derivative set-up" in r.algorithm_route
+    assert r.status == "time_limit" and "no engine ran" in r.algorithm_route
 
 
 @pytest.mark.parametrize("power", ["square", "product"])

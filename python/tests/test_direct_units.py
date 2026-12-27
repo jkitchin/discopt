@@ -401,7 +401,7 @@ def test_derivative_free_refinement_improves_a_zero_gradient_objective():
     s = _DirectSearch(np.full(2, -3.0), np.full(2, 5.0))
     s.run(staircase, max_evals=300)
     before = s.best_feasible_value
-    _refine_derivative_free(s, staircase, s.best_feasible_point, max_fev=400)
+    _refine_derivative_free(s, staircase, s.best_feasible_point, max_fev=400, deadline=np.inf)
     assert s.best_feasible_value <= before + 1e-12, "refinement must never make things worse"
 
 
@@ -416,7 +416,7 @@ def test_derivative_free_refinement_holds_integers_fixed():
     s = _DirectSearch(np.array([0.0, 0.0]), np.array([6.0, 6.0]), integer_mask=mask)
     s.run(objective, max_evals=200)
     start = s.best_feasible_point.copy()
-    _refine_derivative_free(s, objective, start, max_fev=300)
+    _refine_derivative_free(s, objective, start, max_fev=300, deadline=np.inf)
     best = s.best_feasible_point
     assert best[0] == pytest.approx(start[0]), "the integer coordinate must not move"
     assert abs(best[0] - round(best[0])) < 1e-9, "the integer coordinate must stay integral"
@@ -433,7 +433,7 @@ def test_derivative_free_refinement_counts_its_evaluations():
     s = _DirectSearch(np.zeros(2), np.ones(2))
     s.run(objective, max_evals=50)
     before = s.stats.evals
-    _refine_derivative_free(s, objective, s.best_feasible_point, max_fev=60)
+    _refine_derivative_free(s, objective, s.best_feasible_point, max_fev=60, deadline=np.inf)
     assert s.stats.evals > before, "polish evaluations must be counted, not hidden"
 
 

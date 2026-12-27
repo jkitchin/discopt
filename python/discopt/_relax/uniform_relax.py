@@ -2189,17 +2189,18 @@ class _Builder:
         return lb, ub
 
     # -- the recursive representation walk (bottom-up) ---------------------- #
-    def poll_abort(self, what: str, every: int = _ABORT_POLL_STRIDE) -> None:
+    def poll_abort(self, what: str, every: Optional[int] = None) -> None:
         """Raise :class:`RelaxationBuildAborted` once ``abort_deadline`` has passed,
-        reading the clock each ``every``-th call. Polled by ``rep``, by the piecewise
-        refinement of a product (one can take 0.1 s, so ``every=1``) and by
-        the RLT passes, which add rows outside it (#2492: on
+        reading the clock each ``every``-th call (``_ABORT_POLL_STRIDE`` of them). Polled
+        by ``rep``, by the piecewise refinement of a product (one can take 0.1 s, so
+        ``every=1``) and by the RLT passes, which add rows outside it (#2492: on
         nd_netgen-3000-1-1-b-b-ns_7 the linear-equality RLT pass ran 16 s past a
         4.5 s abort deadline, which the one check before the passes could not see)."""
         if self._abort_deadline is None:
             return
         self._abort_polls += 1
-        if self._abort_polls % every == 0 and time.perf_counter() >= self._abort_deadline:
+        stride = _ABORT_POLL_STRIDE if every is None else every
+        if self._abort_polls % stride == 0 and time.perf_counter() >= self._abort_deadline:
             raise RelaxationBuildAborted(
                 f"relaxation build passed its abort deadline after "
                 f"{self._abort_polls} polls ({what})"
