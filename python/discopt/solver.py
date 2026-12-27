@@ -46497,11 +46497,14 @@ def _crate_class_of(model: Model, takes: Collection[str]) -> tuple[str, ...]:
     logarithms, to ``geometric``. A function the caller named with ``register_function`` is
     no reason to leave a model out: the crate sees only its terms, and is still the faster one
     on the family that the envelope of such a function was made for (performance-plan §276).
+    A model with declared blocks (#1370) is not ``continuous``: they are for the linear solver
+    of POUNCE, and the crate's local solve does not take them.
     A model with a constant objective asks for a point and nothing else (#2925), and
     ``spatial`` leaves it to the earlier routes: they end at the first point their finders
     verify, and it would ask for one only after its own search (section 274).
     """
     from discopt._relax.problem_classifier import ProblemClass, classify_problem
+    from discopt.block_structure import has_declaration
     from discopt.gp import classify_gp, implied_positive_gp
     from discopt.modeling.core import _scalar_constant_objective
     from discopt.validation.feasibility import has_declared_logic
@@ -46524,7 +46527,7 @@ def _crate_class_of(model: Model, takes: Collection[str]) -> tuple[str, ...]:
         return tuple(asked)
     if continuous and (classify_gp(model) is not None or implied_positive_gp(model) is not None):
         return ("geometric",) if "geometric" in takes else ()
-    if continuous and "continuous" in takes:
+    if continuous and "continuous" in takes and not has_declaration(model):
         asked.append("continuous")
     if "spatial" in takes and _scalar_constant_objective(model) is None:
         asked.append("spatial")

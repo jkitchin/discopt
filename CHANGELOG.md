@@ -261,6 +261,8 @@ The release procedure that produces these entries is documented in
   - *Reading models.* `dm.loads` refused every model with a `dm.norm`. `from_nl`, `from_lp` and `from_mps` refused a `Path`.
   - *IIS.* `compute_iis(include_integrality=True)` refused a model for its nonlinear objective, on which the
     answer does not depend.
+  - *Declared blocks.* `set_block` was passed over in silence for a continuous model whose rows are all scalar:
+    the Rust solver answered it, whose local solve takes no blocks. Such a model keeps the route that uses them.
 - **Nonconvex models that the Rust crate left open and the earlier route proved (#2925).** Of 24 such MINLPLib models
   20 are certified again at 30 s, and 1 was before. Models with a variable that has no bound got no lower bound at all, proofs were
   withdrawn because a point used up the row tolerance, and a constant objective, which asks for a point only, was searched

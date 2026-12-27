@@ -331,6 +331,21 @@ class TestModelSolvePath:
         assert result.status in ("optimal", SolveStatus.OPTIMAL)
         assert captured.get("var_blocks") == [0, 1, -1]
 
+    def test_the_declaration_is_not_lost_beside_scalar_rows(self, monkeypatch):
+        """The Rust crate has a local solve for these models that takes no blocks."""
+        captured: dict = {}
+        _install_recording_problem(monkeypatch, captured)
+        m = Model("scalar_rows")
+        x = m.continuous("x", shape=(2,), lb=-10, ub=10)
+        s = m.continuous("s", lb=-10, ub=10)
+        m.minimize((x[0] - 1.0) ** 4 + (x[1] - 2.0) ** 4 + 0.5 * s**2)
+        m.subject_to([x[0] + s >= 1.0, x[1] + s >= 2.0])
+        m.set_block(x, [0, 1])
+        m.set_block(s, -1)
+
+        assert m.solve().status == "optimal"
+        assert captured.get("var_blocks") == [0, 1, -1]
+
 
 class TestSerialization:
     def test_declaration_round_trips(self):
