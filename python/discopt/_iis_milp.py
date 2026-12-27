@@ -2759,7 +2759,7 @@ def milp_iis(
     from discopt.decomposition._linear import extract_linear
     from discopt.modeling.core import VarType
 
-    lin = extract_linear(model)
+    lin = extract_linear(model, rows_only=True)
     A = sp.csr_matrix(lin.A)
     b = np.asarray(lin.b, dtype=np.float64)
     m = lin.m

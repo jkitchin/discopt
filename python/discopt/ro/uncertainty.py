@@ -28,6 +28,35 @@ from __future__ import annotations
 import numpy as np
 
 
+def _psd_factor(S: np.ndarray) -> np.ndarray:
+    """``L`` with ``L Lᵀ = S``: the Cholesky factor, or one of lower rank where ``S`` has it.
+
+    A plain Cholesky of a singular ``S`` goes through or fails by a rounding, and where it
+    goes through the last pivot is the square root of that rounding: ``[[2, -2], [-2, 2]]``
+    got a second direction of 2e-8, and a robust row that is tight without it had no point.
+    An eigenvalue (of ``S`` scaled to a unit diagonal) within rounding of 0 is taken as the 0
+    it stands for.
+    ``S`` itself is never changed: a matrix that is not symmetric or not positive
+    semi-definite describes no ellipsoid and is refused.
+    """
+    k = len(S)
+    if not np.all(np.isfinite(S)):
+        raise ValueError("Sigma must be finite")
+    d = np.sqrt(np.maximum(np.diag(S), 0.0))
+    size = np.outer(d, d)
+    if np.any(np.abs(S - S.T) > 1e-8 * size):
+        raise ValueError("Sigma must be symmetric")
+    S = (S + S.T) / 2
+    R = np.divide(S, size, out=np.zeros_like(S), where=size > 0)
+    w, V = np.linalg.eigh(R)
+    if np.any(S[size == 0] != 0) or w[0] < -1e-8:
+        raise ValueError("Sigma must be positive semi-definite")
+    rounding = 4 * k * np.finfo(np.float64).eps
+    if w[0] > rounding:
+        return np.linalg.cholesky(S)
+    return d[:, None] * V * np.sqrt(np.where(w > rounding, w, 0.0))
+
+
 class UncertaintySet:
     """Abstract base for uncertainty sets.
 
@@ -125,8 +154,8 @@ class EllipsoidalUncertaintySet(UncertaintySet):
         conservative solutions.  ``rho=2`` corresponds roughly to a 95%
         confidence region for multivariate Gaussian uncertainty.
     Sigma : array-like or None
-        Positive semi-definite shape matrix of size (k, k). When ``None``
-        the identity is used (isotropic ellipsoid = L2 ball).
+        Symmetric positive semi-definite shape matrix of size (k, k); any other is
+        refused. When ``None`` the identity is used (isotropic ellipsoid = L2 ball).
 
     Notes
     -----
@@ -163,15 +192,7 @@ class EllipsoidalUncertaintySet(UncertaintySet):
             self.Sigma = np.asarray(Sigma, dtype=np.float64)
             if self.Sigma.shape != (k, k):
                 raise ValueError(f"Sigma must be ({k},{k}), got {self.Sigma.shape}")
-        # Precompute Sigma^{1/2} via Cholesky (falls back to eig for PSD). No jitter
-        # on the diagonal: it changed the caller's set, and on a counterpart without
-        # an interior 1e-14 is enough to move the robust optimum (6 became 0.003).
-        try:
-            self._Sigma_sqrt = np.linalg.cholesky(self.Sigma)
-        except np.linalg.LinAlgError:
-            eigvals, eigvecs = np.linalg.eigh(self.Sigma)
-            eigvals = np.maximum(eigvals, 0.0)
-            self._Sigma_sqrt = eigvecs @ np.diag(np.sqrt(eigvals))
+        self._Sigma_sqrt = _psd_factor(self.Sigma)
 
     @property
     def kind(self) -> str:
@@ -179,7 +200,7 @@ class EllipsoidalUncertaintySet(UncertaintySet):
 
     @property
     def Sigma_sqrt(self) -> np.ndarray:
-        """The factor L of Σ = L Lᵀ (Cholesky; eigen-factor for a singular Σ).
+        """The factor L of Σ = L Lᵀ (Cholesky; with zero columns for a singular Σ).
 
         The worst-case penalty of a row with p-coefficient a is ρ‖Lᵀa‖ = ρ·sqrt(aᵀΣa).
         """

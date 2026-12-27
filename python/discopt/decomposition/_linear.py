@@ -255,13 +255,17 @@ def refuse_bulk_rows(model: Model, route: str) -> None:
         )
 
 
-def extract_linear(model: Model, *, algebraic_only: bool = False) -> LinearModel:
+def extract_linear(
+    model: Model, *, algebraic_only: bool = False, rows_only: bool = False
+) -> LinearModel:
     """Extract the native linear rows and a linear objective.
 
     Raises ``NotImplementedError`` for nonlinear constraints/objectives or
     non-algebraic constraints (SOS, indicator, ...). ``algebraic_only=True``
     skips the non-algebraic rows instead (the result then omits them; used only
-    to *ask* about linearity, never to build a solve).
+    to *ask* about linearity, never to build a solve). ``rows_only=True`` leaves the
+    objective unread, whatever its form, and returns a zero one: what a question
+    about feasibility needs (an IIS).
     """
     from discopt._relax.gdp_reformulate import _extract_body_coeffs, _is_linear
 
@@ -366,7 +370,7 @@ def extract_linear(model: Model, *, algebraic_only: bool = False) -> LinearModel
         A = _sp.csr_matrix((0, n)) if _HAVE_SCIPY else np.zeros((0, n))
     b = np.array(b_vals, dtype=np.float64) if b_vals else np.zeros(0)
 
-    obj = model._objective
+    obj = None if rows_only else model._objective
     if obj is None:
         c_vec = np.zeros(n)
         c_off = 0.0

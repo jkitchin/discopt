@@ -596,26 +596,18 @@ class _NLWriter:
     # ── Build flat variable map ──
 
     def _build_var_map(self):
-        """Build flat variable index map. Continuous vars first, then discrete."""
-        continuous: list[tuple[Variable, int]] = []
-        binary: list[tuple[Variable, int]] = []
-        integer: list[tuple[Variable, int]] = []
+        """Build the flat index map in declaration order, as the Rust writer does.
+
+        :meth:`_reorder_vars_canonical` groups the variables and keeps this order within a
+        group. A sort by type here put a nonlinear binary ahead of an integer declared before
+        it, and :func:`nl_column_order` refused every such model.
+        """
 
         for var in self.model._variables:
             size = max(1, int(np.prod(var.shape)))
             for elem in range(size):
-                entry = (var, elem)
-                if var.var_type == VarType.BINARY:
-                    binary.append(entry)
-                elif var.var_type == VarType.INTEGER:
-                    integer.append(entry)
-                else:
-                    continuous.append(entry)
-
-        self._flat_vars = continuous + binary + integer
+                self._flat_vars.append((var, elem))
         self._n_total = len(self._flat_vars)
-        self._n_binary = len(binary)
-        self._n_integer = len(integer)
 
         for idx, (var, elem) in enumerate(self._flat_vars):
             self._var_index[(var.name, elem)] = idx

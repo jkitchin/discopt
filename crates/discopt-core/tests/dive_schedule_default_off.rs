@@ -19,14 +19,15 @@ fn stride_unset_never_dives_away_from_the_root() {
     std::env::remove_var("DISCOPT_MILP_DIVE_STRIDE");
     std::env::set_var("DISCOPT_PROFILE", "1");
 
-    let a: Vec<f64> = vec![2.0; N];
+    let mut a: Vec<f64> = vec![1.0; 2 * N];
+    a[N + N / 2..].fill(-1.0);
     let c: Vec<f64> = vec![1.0; N];
     let l: Vec<f64> = vec![0.0; N];
     let u: Vec<f64> = vec![1.0; N];
-    let b: Vec<f64> = vec![7.0];
+    let b: Vec<f64> = vec![7.0, 0.0];
     let lp = LpView {
         a: &a,
-        m: 1,
+        m: 2,
         n: N,
         c: &c,
         l: &l,

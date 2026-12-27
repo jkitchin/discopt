@@ -24,23 +24,26 @@ use discopt_core::lp::crossover::LpView;
 use discopt_core::lp::simplex::SimplexOptions;
 use discopt_core::profile::{counter, Ctr};
 
-/// `min sum x  s.t.  sum_j 2*x_j = 7,  x binary`.
+/// `min sum x  s.t.  sum_A x + sum_B x = 7,  sum_A x - sum_B x = 0,  x binary`, with
+/// `A` and `B` the two halves of the columns.
 ///
-/// LP-feasible (x = 7/40 componentwise) but integer-**in**feasible: the left side
-/// is even for every integer point and the right side is odd. Parity is invisible
-/// to bound propagation, so the driver cannot fathom it at the root — it has to
-/// branch, which is what gives the schedule several batches to fire in. Nothing
+/// LP-feasible (x = 7/20 componentwise) but integer-**in**feasible: the rows add to
+/// `2 sum_A x = 7`. Each row on its own has integer points, so the one-row divisibility
+/// test at the top of the driver (which decides `sum_j 2*x_j = 7`, the model used here
+/// before it) says nothing, and parity is invisible to bound propagation. The driver has
+/// to branch, which is what gives the schedule several batches to fire in. Nothing
 /// here is keyed to a named instance (CLAUDE.md §2); the property under test is
 /// "the search spends many nodes holding no incumbent", which is the regime the
 /// schedule exists for.
 const N: usize = 20;
 
 fn build() -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
-    let a: Vec<f64> = vec![2.0; N];
+    let mut a: Vec<f64> = vec![1.0; 2 * N];
+    a[N + N / 2..].fill(-1.0);
     let c: Vec<f64> = vec![1.0; N];
     let l: Vec<f64> = vec![0.0; N];
     let u: Vec<f64> = vec![1.0; N];
-    let b: Vec<f64> = vec![7.0];
+    let b: Vec<f64> = vec![7.0, 0.0];
     (a, b, c, l, u)
 }
 
@@ -113,7 +116,7 @@ fn stride_on_fires_the_dive_away_from_the_root_and_stays_capped() {
     let (a, b, c, l, u) = build();
     let lp = LpView {
         a: &a,
-        m: 1,
+        m: 2,
         n: N,
         c: &c,
         l: &l,

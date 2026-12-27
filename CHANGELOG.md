@@ -160,6 +160,18 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **Five defects found by adversarial testing of the whole package.**
+  - *Robust optimisation.* A singular `Sigma` got a tiny direction of risk that it does not have, about 1e-8 of
+    its size, and a robust row that is tight without risk was then certified infeasible. The factor now has the rank of
+    `Sigma`. A `Sigma` that is not symmetric, not positive semi-definite or not finite was used in part
+    without a word, and is refused.
+  - *Integer rows.* A row over integer variables that no integers can meet, such as `x - 3y + 4z = 1/2`, is
+    found infeasible by its divisors. It took 765 to 3,565 nodes with bounds of 1000 and never ended without bounds.
+  - *`.nl` export.* The Rust and the Python writer put nonlinear binaries and integers in different orders, so
+    `nl_column_order` refused 3,343 of 30,147 random models. They agree on all of 18,595 now.
+  - *IIS.* `compute_iis(include_integrality=True)` refused a model for its nonlinear objective, on which the
+    answer does not depend.
+
 - **A point that meets a constraint only because of a rounding is no longer certified (#2927).** For
   `min x, 3*x >= 1e6, x <= 1e6/3`, `Model.solve()` reported `optimal`, though the largest `x` as a double
   leaves the row 6e-11 short and no other column can make up for it. Such rows are now judged in exact
