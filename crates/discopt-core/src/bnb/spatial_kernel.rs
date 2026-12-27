@@ -1214,8 +1214,8 @@ fn assemble_lp_rows(
 
     // Full column bounds: structural (l/u) then slacks. Slack upper bounds are
     // FINITE, derived from row min-activity: `s_r = b_r − (A x)_r <= b_r − min_r`
-    // with `min_r = Σ_j min(a_rj l_j, a_rj u_j)` finite because every structural
-    // bound is. This is load-bearing for certification (quality ratchet,
+    // with `min_r = Σ_j min(a_rj l_j, a_rj u_j)`, wherever every structural bound of
+    // the row is. This is load-bearing for certification (quality ratchet,
     // 2026-07-19): the Neumaier–Shcherbina evaluation returns `None` whenever a
     // nonzero reduced cost meets an infinite (`>= 1e20`) bound, and slacks at
     // `1e20` made a roundoff-level `rc = −y_r ≈ −1e−13` on ANY slack kill the
@@ -1228,11 +1228,7 @@ fn assemble_lp_rows(
         let mut min_act = 0.0f64;
         let mut act_mag = 0.0f64;
         for (c, v) in rc.iter().zip(rcoef.iter()) {
-            let term = if *v > 0.0 {
-                v * lfull[*c]
-            } else {
-                v * ufull[*c]
-            };
+            let term = mc::least_term(*v, lfull[*c], ufull[*c]);
             min_act += term;
             act_mag += mc::bounded_mag(term);
         }
@@ -3291,6 +3287,35 @@ mod tests {
         let (rows_r, _) = lp.sp.col(3);
         assert!(rows_r.is_empty());
         assert!(lp.l[3] <= -1e20 && lp.u[3] >= 1e20);
+    }
+
+    /// `1e20` is no bound, and `1e-6 * 1e20` no activity: a cap of 1e14 on the slack of
+    /// `1e-6 x <= 3` cuts off every `x < -1e20`, which the box holds.
+    #[test]
+    fn a_row_over_an_open_column_leaves_its_slack_open() {
+        let spec = SpatialKernelSpec {
+            n_cols: 1,
+            n_orig: 1,
+            c: vec![1.0],
+            integrality: vec![false],
+            global_lo: vec![-1e20],
+            global_hi: vec![5.0],
+            blf_terms: vec![],
+            uni_terms: vec![],
+            ..pole_chain_spec()
+        };
+        let row = |v: f64| FixedRow {
+            cols: vec![0],
+            coeffs: vec![v],
+            rhs: 3.0,
+        };
+        let cap = |v: f64, lo: f64, hi: f64| {
+            assemble_node_lp_with_cuts(&spec, &[lo], &[hi], &[row(v)]).u[1]
+        };
+        assert_eq!(cap(1e-6, -1e20, 5.0), 1e20);
+        assert_eq!(cap(-1e-6, -5.0, 1e20), 1e20);
+        // A side that is one still caps it, or no node would have a bound.
+        assert!((cap(1e-6, -1e6, 5.0) - 4.0).abs() < 1e-9);
     }
 
     /// `r = exp(t)` with `t >= 60` is above the sentinel, and the column's open upper end
