@@ -121,11 +121,29 @@ def _functions():
     return m
 
 
+def _divisors(poles=False):
+    """Quotients of one divisor, which have the one column for its reciprocal, and with
+    ``poles`` a column for each sum that several powers, or a power and a logarithm, take."""
+    m = dm.Model("divisors")
+    x = [m.continuous(f"x{i}", lb=0.1, ub=3) for i in range(3)]
+    y = m.continuous("y", lb=-1, ub=2)
+    u = x[0] + 0.5 * x[1] - 2
+    m.minimize(x[0] + 2 * x[1] - 0.3 * y)
+    for body in (x[0] / u, x[1] * x[2] / u, 1 / u, 1 / y, x[2] / y, x[0] / y**3):
+        m.subject_to(body <= 7)
+    if poles:
+        for body in (x[1] / u**3, u**-3, dm.log(x[1] + x[2]), x[0] / (x[1] + x[2])):
+            m.subject_to(body <= 5)
+    return m
+
+
 MODELS = {
     "nested": _nested,
     "maximize": _maximize,
     "open": _open_column,
     "functions": _functions,
+    "divisors": _divisors,
+    "poles": partial(_divisors, poles=True),
 }
 NL = ["dispatch", "nvs13", "st_e13", "ex1226", "ex14_1_9", "nvs08", "st_e36", "tspn05"]
 
@@ -153,8 +171,9 @@ def test_equals_the_python_producer(name):
             assert np.all(inside >= -1e-12 * (1 + np.abs(py[side])))
             assert np.sum(inside > 1e-9) <= 1
             py[side] = rs[side].copy()
-    # A power that is no integer goes through ``exp`` in these three.
-    exp = name in ("ex1226", "ex14_1_9", "st_e36")
+    # A power that is no integer goes through ``exp`` in three of these, and ``poles`` has a
+    # logarithm.
+    exp = name in ("ex1226", "ex14_1_9", "st_e36", "poles")
     assert _differing_keys(py, rs, exp) == []
     if name == "functions":
         assert set(rs["term_kind"]) == {1, 2, 3, 4, 5} and "norm_spec" in rs
@@ -215,7 +234,10 @@ def _lift(s, x):
             defs[j] = ([(s["fixed_cols"][q], -s["fixed_coeffs"][q], 0.0)], float)
             continue
         defs[int(w)] = ([row("uni_", k, c)], atoms[int(atom)] or partial(_power, p))
-    assert sorted(defs) == list(range(n, n_cols)), "a lifted column has no definition"
+    for j in set(range(n, n_cols)) - set(defs):  # a sum with a column: rows alone define it
+        r = next(r for r in range(len(s["fixed_rhs"])) if _last(s, r) == (j, 1.0))
+        q = slice(s["fixed_row_ptr"][r], s["fixed_row_ptr"][r + 1] - 1)
+        defs[j] = ([(s["fixed_cols"][q], -s["fixed_coeffs"][q], s["fixed_rhs"][r])], float)
 
     z = np.full(n_cols, np.nan)
     z[:n] = x

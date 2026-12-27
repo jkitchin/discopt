@@ -1,9 +1,12 @@
-"""``verify_point`` across a pole.
+"""``verify_point`` across a pole, and quotients that share their divisor.
 
 The allowance of a row, ``ABS_TOL`` times its scale, is what the row's tangent gains over a
 relative move of ``ABS_TOL``. Across a pole the tangent says nothing: at ``u = -1.5e-7`` the
 slope of ``x1 / u`` is 4e12, and a row that asks for 0.1 was held to -4e6, where the value is
 -6.7e5. ``solver="bb"`` certified 2.0999998 for a model whose optimum is 4.185714 with it.
+
+The models of that kind had no proof either: each quotient had a column of its own for
+``1 / u``, and a relaxation took ``u > 0`` in one and ``u < 0`` in the other.
 """
 
 from fractions import Fraction
@@ -11,6 +14,7 @@ from fractions import Fraction
 import discopt.modeling as dm
 import numpy as np
 import pytest
+from discopt._relax.uniform_relax import build_uniform_relaxation
 from discopt.validation.exact import range_where_defined
 from discopt.validation.feasibility import verify_point
 
@@ -94,16 +98,70 @@ def test_the_range_on_the_side_of_a_point_holds_every_value_there(name):
     assert checked >= 30, checked
 
 
-@pytest.mark.parametrize("route", [{}, {"solver": "bb"}], ids=["default", "bb"])
-def test_no_route_certifies_a_point_across_the_pole(route):
-    """``bb`` certified 2.0999998."""
-    m = dm.Model("across")
+def _shared(name):
+    """``u = x0 + x1 - 2`` below several functions, one of which needs ``u > 0``.
+
+    ``x0 / u <= 0.7`` with ``u > 0`` is ``x0 >= 2.0 + ...``; the optima are where two of the
+    rows meet, by hand: ``x0 = 0.7 u`` and ``x0 + x1 = u + 2``."""
+    m = dm.Model(name)
     x = m.continuous("x", shape=3, lb=0.1, ub=3)
     u = x[0] + x[1] - 2
     m.subject_to(x[0] / u <= 0.7)
-    m.subject_to(x[1] / u >= 0.1)
+    if name == "quotients":
+        m.subject_to(x[1] / u >= 0.1)
+    elif name == "reciprocal":
+        m.subject_to(1 / u >= 0.1)
+    else:
+        m.subject_to(1 / u**3 >= 0.1)
+        m.subject_to(x[1] * x[2] / u >= 0.1)
     m.minimize(x[0] + 2 * x[1])
-    r = m.solve(time_limit=30, max_nodes=300, **route)
-    optimum = 4.1857142857  # x0 = 0.1 and u = 1/7
-    assert r.objective == pytest.approx(optimum, abs=1e-5)
+    return m
+
+
+def _optimum(name):
+    """On a grid of ``u`` and ``x0``, outside the solver."""
+    u, x0 = np.meshgrid(
+        np.r_[-np.geomspace(1e-6, 4, 1500), np.geomspace(1e-6, 4, 6000)], np.linspace(0.1, 3, 2901)
+    )
+    x1 = u + 2 - x0
+    ok = (x1 >= 0.1) & (x1 <= 3) & (x0 / u <= 0.7 + 1e-9)
+    if name == "quotients":
+        ok &= x1 / u >= 0.1
+    elif name == "reciprocal":
+        ok &= 1 / u >= 0.1
+    else:
+        ok &= (u**-3 >= 0.1) & (3 * x1 / u >= 0.1)
+    return (x0 + 2 * x1)[ok].min()
+
+
+@pytest.mark.parametrize(
+    "route",
+    [
+        {},
+        {"lp_spatial": True},
+        {"solver": "bb"},
+        pytest.param({"solver": "rust"}, marks=pytest.mark.requires_rust_solver),
+    ],
+    ids=["default", "lp_spatial", "bb", "rust"],
+)
+@pytest.mark.parametrize("name", ["quotients", "reciprocal", "cube"])
+def test_quotients_that_share_a_divisor_are_proved(name, route):
+    optimum = _optimum(name)
+    r = _shared(name).solve(time_limit=60, max_nodes=2000, **route)
+    assert r.status == "optimal" and r.gap_certified, (r.status, r.objective, r.bound)
+    assert r.objective == pytest.approx(optimum, abs=5e-3)
     assert r.bound <= optimum + 1e-6
+    assert verify_point(_shared(name), np.asarray(r.x["x"])).ok
+
+
+def test_one_column_for_each_reciprocal(monkeypatch):
+    def columns(name):
+        return build_uniform_relaxation(_shared(name)).n_aux
+
+    shared = {n: columns(n) for n in ("quotients", "reciprocal", "cube")}
+    monkeypatch.setenv("DISCOPT_SHARED_POLES", "0")
+    own = {n: columns(n) for n in shared}
+    assert own["quotients"] - shared["quotients"] == 1
+    assert own["reciprocal"] - shared["reciprocal"] == 1
+    # One reciprocal less, and one column more for ``u``, which has two powers.
+    assert own["cube"] == shared["cube"]
