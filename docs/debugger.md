@@ -20,15 +20,18 @@ There are four ways in, all with the same commands:
 ## Start here
 
 ```text
-$ discopt-solver ex8_5_3.nl --debug
-── discopt-dbg ── spatial search · node 0 @iter_start  bound none  best 4.09318e-5  open 0  0.01s
+$ discopt-solver wallfix.nl --debug
+── discopt-dbg ── spatial search · node 0 @iter_start  bound none  best 1  open 0  0.01s
 discopt-dbg> run 200
-── discopt-dbg ── spatial search · node 200 @iter_start  bound none  best 4.09318e-5  open 121  0.22s
+── discopt-dbg ── spatial search · node 200 @iter_start  bound 0  best 1  gap 100.0%  open 193  0.69s
 discopt-dbg> diagnose
-[error] no_bound: No bound is proved after 200 nodes: nothing says how good a point could be.
-    Over the box of the root the objective's part here has no lower end: -log(x2 - x4). It reads
-    x2 in [0.0765923, inf]. A bound on what it reads would give it one.
-    see print objective, print var x2, print var x4
+[warning] bound_stalled: The bound has stood at 0 for the last 199 nodes (0.67 s) with a gap of
+    100.0%; 193 open nodes. The term 1/x0 is the furthest from its function in most relaxations.
+    Tighter bounds on x0 make its relaxation better.
+    see viz progress, viz open, viz terms, print node 8
+[warning] open_variable: 4 variables in nonlinear terms have no finite range at the root: x1, x2,
+    x3, x4. The relaxations of those terms are weak or missing there. Any valid bounds help.
+    see print var x1, viz box
 ```
 
 `diagnose` is the command to know. Each finding rests on numbers from this solve, and names the

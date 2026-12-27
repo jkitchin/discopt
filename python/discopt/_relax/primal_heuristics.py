@@ -1316,13 +1316,13 @@ def _project_to_feasible_until(
     cu: np.ndarray,
     tol: float,
     max_iter: int,
-    deadline: float,
+    deadline: Optional[float] = None,
     rho: float = 1e3,
     sigma: float = 1.0,
     accept_ratio: float = 1e-2,
     max_trials: int = 5,
 ) -> np.ndarray:
-    """``pounce.project_to_feasible`` (pounce-solver 0.15.0) with every QP time-limited.
+    """``pounce.project_to_feasible`` of pounce-solver 0.15.0 to 0.24.1, its QPs time-limited.
 
     Each QP gets ``time_limit = deadline - now`` (#2143). pounce's own function
     takes no time limit and calls back into Python only between QPs, so one QP
@@ -1334,9 +1334,14 @@ def _project_to_feasible_until(
     The algorithm is pounce's, step for step, with the defaults
     :func:`_repair_to_feasible` relies on (``radius=None``, ``margin=0``). A QP that
     stops on its time limit raises :class:`_RepairDeadline`, and so does a deadline
-    that has already passed when a QP is due. While the deadline does not bind, the
-    point returned is the one pounce's function returns.
-    ``test_2143_deadline_adherence`` holds the two to bit-identical output.
+    that has already passed when a QP is due. A deadline that does not bind changes
+    nothing.
+
+    It is not the function of a later pounce. Since its commit ``0672b3d`` that one stops
+    at a distance relative to the size of the point, no longer where every row is within
+    ``tol`` (what :data:`_PUMP_REPAIR_TOL` is for). Measured with ``max_iter=10`` from 276
+    random starts on 69 models of ``python/tests/data/minlplib_nl``: every row within 1e-6
+    from 219 of them with this version, and from 162 with that one.
     """
     import scipy.sparse as sp
     from pounce.qp import solve_qp
@@ -1419,8 +1424,8 @@ def _project_to_feasible_until(
             d_hi = np.maximum(d_hi, d_lo)
             z_lo = np.concatenate([d_lo, np.zeros(n_p + n_q)])
             z_hi = np.concatenate([d_hi, np.full(n_p + n_q, np.inf)])
-            remaining = float(deadline) - _now()
-            if remaining <= 0.0:
+            remaining = None if deadline is None else float(deadline) - _now()
+            if remaining is not None and remaining <= 0.0:
                 raise _RepairDeadline()
             res = solve_qp(
                 P=P,
@@ -1485,7 +1490,7 @@ def _repair_to_feasible(
     returned one on 1 run in 3 (#1153's gate; three reps per rung, statuses
     bit-identical at the large budget).
 
-    ``pounce.project_to_feasible`` minimizes ``½‖x − x0‖²`` subject to a
+    :func:`_project_to_feasible_until` minimizes ``½‖x − x0‖²`` subject to a
     linearization of the rows, elastically relaxed and safeguarded on the TRUE
     nonlinear violation, so it never returns a point whose violation is worse
     than ``x0``'s. It reads no clock — its cost is ``max_iter`` sparse QPs — so
@@ -1506,7 +1511,7 @@ def _repair_to_feasible(
     if deadline is not None and _now() >= deadline:
         return None
     try:
-        import pounce
+        import pounce.qp  # noqa: F401 -- the solver of the repair's QPs
 
         from discopt.solvers.nlp_pounce import _infer_constraint_bounds, _IpoptCallbacks
     except ImportError as exc:
@@ -1521,29 +1526,11 @@ def _repair_to_feasible(
         cu = np.empty(0, dtype=float)
     callbacks: Any = _IpoptCallbacks(evaluator)
     if deadline is not None:
-        # #2143: the deadline reaches inside each QP (``time_limit``), not only
-        # between them (``_DeadlineCallbacks``).
-        try:
-            x_rep = _project_to_feasible_until(
-                _DeadlineCallbacks(callbacks, deadline),
-                np.asarray(x0, dtype=float),
-                lb=np.asarray(lb, dtype=float),
-                ub=np.asarray(ub, dtype=float),
-                cl=np.asarray(cl, dtype=float),
-                cu=np.asarray(cu, dtype=float),
-                tol=_PUMP_REPAIR_TOL,
-                max_iter=_PUMP_REPAIR_OUTER_ITERS,
-                deadline=float(deadline),
-            )
-        except _RepairDeadline:
-            logger.debug("feasibility repair stopped at the caller's deadline")
-            return None
-        except BaseException as exc:
-            logger.debug("feasibility repair failed: %s: %s", type(exc).__name__, exc)
-            return None
-        return np.asarray(x_rep, dtype=float)
+        callbacks = _DeadlineCallbacks(callbacks, deadline)
     try:
-        x_rep, report = pounce.project_to_feasible(
+        # #2143: the deadline reaches inside each QP (``time_limit``), not only between
+        # them (``_DeadlineCallbacks``).
+        x_rep = _project_to_feasible_until(
             callbacks,
             np.asarray(x0, dtype=float),
             lb=np.asarray(lb, dtype=float),
@@ -1552,7 +1539,7 @@ def _repair_to_feasible(
             cu=np.asarray(cu, dtype=float),
             tol=_PUMP_REPAIR_TOL,
             max_iter=_PUMP_REPAIR_OUTER_ITERS,
-            return_report=True,
+            deadline=deadline,
         )
     except _RepairDeadline:
         logger.debug("feasibility repair stopped at the caller's deadline")
@@ -1562,13 +1549,6 @@ def _repair_to_feasible(
         # through PyO3 and can raise PanicException, which is not an Exception.
         logger.debug("feasibility repair failed: %s: %s", type(exc).__name__, exc)
         return None
-    logger.debug(
-        "feasibility repair: violation %.3g -> %.3g in %s outer iters (%s)",
-        report.violation_initial,
-        report.violation_final,
-        report.iterations,
-        report.termination,
-    )
     return np.asarray(x_rep, dtype=float)
 
 

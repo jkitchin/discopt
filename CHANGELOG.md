@@ -182,6 +182,11 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **Nonconvex models that the Rust crate left open and the earlier route proved (#2925).** Of 24 such MINLPLib models
+  20 are certified again at 30 s, and 1 was before. Models with a variable that has no bound got no lower bound at all, proofs were
+  withdrawn because a point used up the row tolerance, and a constant objective, which asks for a point only, was searched
+  as a nonconvex model. On 288 nonconvex models at 10 s it proves 143 where it proved 138, none was lost, and no value was wrong.
+  The options `open_sides` and `near_points` turn their parts off, and `plunge` (off by default) searches a child next.
 - **The bound of `gdp_method="lbb"` could be above the optimum.** A leaf or node closed to within the gap counted as solved exactly,
   so the bound became the incumbent. It is now the least bound of those regions (#2914).
 - **A point that meets a constraint only because of a rounding is no longer certified (#2927).** For

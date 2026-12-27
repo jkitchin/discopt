@@ -261,11 +261,17 @@ fn looking_changes_nothing() {
     }
 }
 
-/// The case that the issue names: what leaves `ex8_5_3` without a bound.
+/// The case that the issue names: what leaves `ex8_5_3` without a bound. The search closes the
+/// open side of `x2` itself since #2925, so that is off here.
 #[test]
 fn a_solve_without_a_bound_is_explained() {
-    let mut m = load("ex8_5_3");
-    m.set_option("max_nodes", 60).unwrap();
+    let stuck = |nodes: i32| {
+        let mut m = load("ex8_5_3");
+        m.set_option("max_nodes", nodes).unwrap();
+        m.set_option("open_sides", false).unwrap();
+        m
+    };
+    let mut m = stuck(60);
     let (out, heard) = talk(&mut m, &["continue", "diagnose"], plain);
     assert_eq!((out.status, out.bound), (SolveStatus::NodeLimit, None));
     let found = &answer(&heard, "diagnose")["data"]["findings"];
@@ -288,8 +294,7 @@ fn a_solve_without_a_bound_is_explained() {
     );
     for f in found.as_array().unwrap() {
         for next in f["next"].as_array().unwrap() {
-            let mut m = load("ex8_5_3");
-            m.set_option("max_nodes", 5).unwrap();
+            let mut m = stuck(5);
             let next = next.as_str().unwrap();
             let (_, heard) = talk(&mut m, &["continue", next], plain);
             assert_eq!(answer(&heard, next)["ok"], true, "{next}");

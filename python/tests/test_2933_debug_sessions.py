@@ -56,45 +56,45 @@ rust = pytest.mark.requires_rust_solver
 
 @rust
 def test_an_agent_finds_what_holds_a_solve_back(server):
-    """MINLPLib's ex8_5_3 with nothing but the answers of the tools: the solve has no bound
-    after any number of nodes, and the first finding names the variable that needs one."""
-    file = DATA / "ex8_5_3.nl"
+    """MINLPLib's wallfix with nothing but the answers of the tools: its bound stays at 0, the
+    findings name the variables that have no end, and a bound on one of them is the cure."""
+    file = DATA / "wallfix.nl"
     start = server.start(path=str(file), time_limit=60)
     assert start["state"] == "paused" and start["engine"] == "rust", start
     assert start["steering"] == {"allowed": False, "why": READ_ONLY}
     sid = start["session_id"]
-    ran = server.command(sid, "run 400")
-    assert ran["outcome"] == "paused" and ran["at"]["nodes"] == 400, ran
-    assert ran["at"]["bound"] is None
-    told = server.command(sid, "diagnose")
-    first = told["data"]["findings"][0]
-    assert first["code"] == "no_bound", told
-    open_ones = [v["name"] for v in first["evidence"]["variables"] if None in v["box"]]
-    assert open_ones == ["x2"], first
-    # It says where to look on, and these commands work.
-    assert first["next"]
-    for command in first["next"]:
-        assert server.command(sid, command)["ok"], command
+    ran = server.command(sid, "run 300")
+    assert ran["outcome"] == "paused" and ran["at"]["nodes"] == 300, ran
+    assert ran["at"]["bound"] == 0.0 and ran["at"]["incumbent"] == pytest.approx(1.0, abs=1e-4)
+    findings = server.command(sid, "diagnose")["data"]["findings"]
+    assert findings[0]["code"] == "bound_stalled", findings
+    (ends,) = [f for f in findings if f["code"] == "open_variable"]
+    assert "x1, x2, x3, x4" in ends["message"], ends
+    # They say where to look on, and these commands work.
+    for finding in findings:
+        assert finding["next"]
+        for command in finding["next"]:
+            assert server.command(sid, command)["ok"], command
     server.close(sid)
-    # The bound that the finding asks for is what the solve lacked.
+    # The equations allow no x1 above 2 (docs/notebooks/debug_stuck_solve.ipynb).
     fixed = f"""
 import numpy as np
 from discopt.modeling.core import from_nl
 m = from_nl({str(file)!r})
-x2 = next(v for v in m._variables if v.name == "x2")
-x2.ub = np.full(np.shape(x2.ub), 100.0)
+x1 = next(v for v in m._variables if v.name == "x1")
+x1.ub = np.full(np.shape(x1.ub), 2.0)
 """
     sid = server.start(source=fixed, time_limit=60)["session_id"]
     end = server.command(sid, "continue", timeout=60)
     assert end["outcome"] == "over" and end["at"]["status"] == "optimal", end
-    assert end["at"]["bound"] == pytest.approx(-0.004135, abs=1e-5)
+    assert end["at"]["bound"] == pytest.approx(1.0000046, abs=1e-6)
     # Nothing goes on from the end: "continue" there would only end the session.
     for command in ("continue", "run +10", "step"):
         with pytest.raises(SessionError, match="the solve is over"):
             server.command(sid, command)
     assert server.command(sid, "info")["ok"]
     done = server.close(sid)
-    assert done["state"] == "finished" and done["result"]["node_count"] < 1000, done
+    assert done["state"] == "finished" and done["result"]["node_count"] < 50, done
 
 
 @rust

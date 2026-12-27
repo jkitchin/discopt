@@ -321,6 +321,7 @@ impl<'a> ProvenConvex<'a> {
             sign: convex.sign,
             offset: 0.0,
             first: opts.first_point.clone(),
+            gap: (opts.rel_gap, opts.abs_gap),
         };
         points.note();
         let mut centre = None;
