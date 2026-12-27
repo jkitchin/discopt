@@ -190,6 +190,9 @@ The release procedure that produces these entries is documented in
   POUNCE solves the nonlinear ones, as by default. `nlp_solver="cyipopt"` in branch and bound was read as POUNCE.
 - **`SolveResult.root_time` is there for models that the Rust solver takes**, and with `solver="rust"` `root_bound` and
   `root_gap` are too. In Rust it is `Solution::root_time`.
+- **Wide models with a few quadratic terms on a busy machine.** A look at the curvature of the objective took the eigenvalues of
+  the matrix of all variables, also of those without a quadratic term. With several processes on the same cores, a model with
+  1,200 linear columns took 34 s of an 8 s limit; it takes 0.9 s now.
 - **Variables without bounds in the Rust solver.** Found with the debugger and by comparing 2,200 random models:
   - *Wrong answers.* `min x` with `0.2 x^4 >= 1` was certified at -1e14 by `discopt-solver`: the marker of an open side,
     1e20, was multiplied like a number. A convex mixed-integer model without a least value was certified at its first point.

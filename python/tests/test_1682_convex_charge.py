@@ -17,6 +17,7 @@ import numpy as np
 import pytest
 from discopt import Model
 from discopt._relax.convexity.certificate import (
+    _charge_can_be_small,
     certify_quadratic_objective_convex,
     convexity_charge_scope,
     quadratic_objective_charge,
@@ -219,3 +220,30 @@ def test_default_is_on(monkeypatch):
         set_charge_scope_abs_gap_tol(1e-6)
         assert certify_quadratic_objective_convex(m) is True
         assert scope.total > 0.0
+
+
+def test_the_look_at_the_curvature_leaves_out_what_has_none(monkeypatch):
+    """Two quadratic terms among 1,205 columns: the eigenvalues of all of them took 6 s a call
+    where processes share the cores, and a solve of 0.5 s ran out of its 8 s."""
+    sizes, real = [], np.linalg.eigvalsh
+    monkeypatch.setattr(np.linalg, "eigvalsh", lambda a: sizes.append(len(a)) or real(a))
+    rng = np.random.default_rng(0)
+    verdicts = []
+    for k in range(60):
+        n = int(rng.integers(1, 5))
+        half = rng.integers(-3, 4, (n, n)).astype(float)
+        part = half @ half.T if k % 2 else half + half.T
+        if k % 3 == 0:  # just past and just within the rounding that is let pass
+            part = part - np.eye(n) * np.max(np.abs(part)) * (2e-8 if k % 2 else 1e-9)
+        at = np.sort(rng.choice(40, n, replace=False))
+        whole = np.zeros((40, 40))
+        whole[np.ix_(at, at)] = part
+        got = _charge_can_be_small(whole)
+        assert got == bool(real(whole)[0] >= -1e-8 * np.max(np.abs(whole)))
+        verdicts.append(got)
+    assert 10 < sum(verdicts) < 50 and max(sizes) <= 4
+    wide = np.zeros((1205, 1205))
+    assert _charge_can_be_small(wide)
+    wide[1200:1202, 1200:1202] = [[2.0, -4.0], [-4.0, 2.0]]
+    sizes.clear()
+    assert not _charge_can_be_small(wide) and sizes == [2]
