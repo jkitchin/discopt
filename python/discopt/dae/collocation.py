@@ -22,6 +22,20 @@ from discopt.dae.polynomials import collocation_matrix
 from discopt.modeling.core import Constant, MatMulExpression
 
 
+class _Times(np.ndarray):
+    """The times that a right-hand side receives: an array of floats. ``value`` is the same
+    as a plain array, as a ``Constant`` has it, which is what a right-hand side received
+    before."""
+
+    @classmethod
+    def of(cls, times: np.ndarray) -> "_Times":
+        return np.asarray(times, dtype=np.float64).view(cls)
+
+    @property
+    def value(self) -> np.ndarray:
+        return np.asarray(self)
+
+
 @dataclass
 class ContinuousSet:
     """A discretized time (or spatial) domain for dynamic optimization.
@@ -539,7 +553,7 @@ class DAEBuilder:
             raise RuntimeError("No ODE RHS set. Call set_ode() or set_second_order_ode().")
 
         tp = self._element_points()  # (nfe, ncp+1)
-        t_arg = np.asarray(tp[:, 1:], dtype=np.float64)  # (nfe, ncp)
+        t_arg = _Times.of(tp[:, 1:])  # (nfe, ncp)
         h_col = Constant(np.asarray(self._h_vec, dtype=np.float64).reshape(-1, 1))  # (nfe, 1)
         A_T = Constant(np.asarray(A, dtype=np.float64).T)  # (ncp+1, ncp)
 
@@ -574,7 +588,7 @@ class DAEBuilder:
         m = self._model
         cs = self._cs
         tp = self._element_points()
-        t_arg = np.asarray(tp[:, 1:], dtype=np.float64)
+        t_arg = _Times.of(tp[:, 1:])
 
         states_vec, alg_vec, ctrl_vec = self._build_vec_dicts()
         residuals = self._alg_rhs(t_arg, states_vec, alg_vec, ctrl_vec)
@@ -1013,7 +1027,7 @@ class DAEBuilder:
             )
 
         derivs = self._ode_rhs(
-            t_chk, as_dict(x_chk, self._states), as_dict(z_chk, self._algebraics), ctrl
+            _Times.of(t_chk), as_dict(x_chk, self._states), as_dict(z_chk, self._algebraics), ctrl
         )
         validate_ode_rhs_keys(derivs.keys(), self._states, builder="collocation ODE")
 
