@@ -182,6 +182,14 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **An option that the algorithm you name does not read is reported (#2949).** With `solver=`, `decomposition=` or
+  `gdp_method=` many options were dropped in silence: about 30 with `solver="rust"`, 40 with `"scip"`, and as many with
+  `"direct"`, `"surrogate"`, `"amp"`, `"gp"`, `"gp-minlp"` and `"sgo"`. A warning now names each one that was set.
+  `solver="gurobi"` with `nlp_bb=True` or `decomposition=` names two algorithms and is an error.
+- **`nlp_solver="simplex"` on a nonlinear model asked for `cyipopt`.** The simplex method solves only the linear programs, so
+  POUNCE solves the nonlinear ones, as by default. `nlp_solver="cyipopt"` in branch and bound was read as POUNCE.
+- **`SolveResult.root_time` is there for models that the Rust solver takes**, and with `solver="rust"` `root_bound` and
+  `root_gap` are too. In Rust it is `Solution::root_time`.
 - **Variables without bounds in the Rust solver.** Found with the debugger and by comparing 2,200 random models:
   - *Wrong answers.* `min x` with `0.2 x^4 >= 1` was certified at -1e14 by `discopt-solver`: the marker of an open side,
     1e20, was multiplied like a number. A convex mixed-integer model without a least value was certified at its first point.

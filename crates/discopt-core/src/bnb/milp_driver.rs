@@ -212,6 +212,8 @@ pub struct MilpResult {
     /// through [`MilpResult::proved_root_bound`]: the wrappers that cap or withdraw
     /// `bound` do not touch this field.
     pub root_bound: f64,
+    /// When the root node was done, `None` where the search never came to one.
+    pub root_at: Option<crate::clock::Instant>,
     /// Total B&B nodes created.
     pub nodes: usize,
     /// Total simplex pivots across all node solves.
@@ -288,6 +290,11 @@ impl MilpResult {
     pub fn proved_root_bound(&self) -> Option<f64> {
         (self.root_bound.is_finite() && self.bound.is_finite())
             .then(|| self.root_bound.min(self.bound))
+    }
+
+    /// [`Self::proved_root_bound`] and when it was known.
+    pub fn proved_root(&self) -> Option<(f64, crate::clock::Instant)> {
+        self.proved_root_bound().zip(self.root_at)
     }
 
     /// How an `Infeasible` verdict was reached (#2900), `None` for any other status:
@@ -9155,6 +9162,7 @@ fn infeasible_result(ns: usize, reduced_nodes: usize, lp_iters: usize) -> MilpRe
         obj: f64::INFINITY,
         bound: f64::INFINITY,
         root_bound: f64::NEG_INFINITY,
+        root_at: None,
         nodes: reduced_nodes,
         lp_iters,
         lazy_calls: 0,
@@ -10128,6 +10136,9 @@ fn search_with_restarts(
     };
     out.bound = restart_bound(pre.bound, r.bound, inc);
     out.root_bound = pre.root_bound.max(r.root_bound);
+    if pre.root_bound >= r.root_bound {
+        out.root_at = pre.root_at;
+    }
     out.status = match r.status {
         MilpStatus::Optimal => MilpStatus::Optimal,
         // No point better than the incumbent: it is optimal.
@@ -12330,6 +12341,7 @@ fn solve_milp_node_search(
             obj: f64::INFINITY,
             bound: f64::INFINITY,
             root_bound: f64::NEG_INFINITY,
+            root_at: None,
             nodes: 0,
             lp_iters: 0,
             lazy_calls: 0,
@@ -14751,10 +14763,9 @@ fn solve_milp_node_search(
     let mut highs_outcome: Option<highs_env::Outcome> = None;
     // #2903: the tree's global bound while the root is its only node, then once more
     // just after the root is branched (its children inherit the root's bound).
-    let mut proved_root = f64::NEG_INFINITY;
-    let mut root_branched = false;
+    let mut root = RootNote::new();
     'search: loop {
-        note_root_bound(&tm, &mut proved_root, &mut root_branched);
+        root.note(&tm);
         if fire_dbg!(MilpCheckpoint::IterStart) {
             // #2223: a hook stop is a limit, never an emptiness proof.
             gap_certified = false;
@@ -15337,7 +15348,7 @@ fn solve_milp_node_search(
                 } else {
                     root_bound
                 };
-                proved_root = proved_root.max(root_bound);
+                root.raise(root_bound);
                 // The batched search's sub-MIP heuristics (RENS without an incumbent,
                 // RINS with one; the HiGHS RENS variant when its base exists), on the
                 // same schedule: due every SUB_MIP_BATCH_STRIDE * 64 nodes, backing
@@ -15559,7 +15570,7 @@ fn solve_milp_node_search(
                 lp_iters,
                 root_cut_rows,
                 milp_depth == 0,
-                proved_root,
+                &root,
             );
         }
         // --- sequential reduce: apply tree mutations in batch order ---
@@ -16609,7 +16620,7 @@ fn solve_milp_node_search(
     let stats = tm.stats();
     let bound = stats.global_lower_bound;
     // A search that stopped inside its first batch never came back to the loop top.
-    note_root_bound(&tm, &mut proved_root, &mut root_branched);
+    root.note(&tm);
     // An all-integer placeholder at an infeasible node can be fathomed by the
     // tree as a sentinel-valued "incumbent"; it never blocks a real (finite)
     // incumbent, so treat obj ≥ the sentinel threshold as "no real solution".
@@ -16655,7 +16666,8 @@ fn solve_milp_node_search(
         x,
         obj,
         bound,
-        root_bound: proved_root,
+        root_bound: root.bound,
+        root_at: root.at,
         nodes: stats.total_nodes,
         lp_iters,
         lazy_calls,
@@ -16697,16 +16709,39 @@ fn solve_milp_node_search(
     res
 }
 
-/// Record the tree's global bound as the root's until the root has been branched
-/// (#2903). Descriptive only: nothing in the search reads it.
-fn note_root_bound(tm: &TreeManager, proved_root: &mut f64, root_branched: &mut bool) {
-    if *root_branched {
-        return;
+/// What the root node proved and when (#2903). Descriptive only: nothing in the search
+/// reads it.
+struct RootNote {
+    bound: f64,
+    at: Option<crate::clock::Instant>,
+    branched: bool,
+}
+
+impl RootNote {
+    fn new() -> Self {
+        RootNote {
+            bound: f64::NEG_INFINITY,
+            at: None,
+            branched: false,
+        }
     }
-    let s = tm.stats();
-    *root_branched = s.total_nodes > 1;
-    if s.global_lower_bound.is_finite() && s.global_lower_bound < INFEAS_SENTINEL - 1.0 {
-        *proved_root = proved_root.max(s.global_lower_bound);
+
+    /// The root proved `bound`, now.
+    fn raise(&mut self, bound: f64) {
+        self.bound = self.bound.max(bound);
+        self.at = Some(crate::clock::Instant::now());
+    }
+
+    /// Take the tree's global bound as the root's until the root has been branched.
+    fn note(&mut self, tm: &TreeManager) {
+        if self.branched {
+            return;
+        }
+        let s = tm.stats();
+        self.branched = s.total_nodes > 1;
+        if s.global_lower_bound.is_finite() && s.global_lower_bound < INFEAS_SENTINEL - 1.0 {
+            self.raise(s.global_lower_bound);
+        }
     }
 }
 
@@ -16747,7 +16782,7 @@ fn highs_search_result(
     lp_iters: usize,
     root_cut_rows: usize,
     top_level: bool,
-    root_bound: f64,
+    root: &RootNote,
 ) -> MilpResult {
     let has_inc = o.best.is_some();
     let (x, tree_v) = match &o.best {
@@ -16809,7 +16844,8 @@ fn highs_search_result(
         x,
         obj,
         bound: o.bound,
-        root_bound,
+        root_bound: root.bound,
+        root_at: root.at,
         nodes: o.nodes as usize,
         lp_iters: lp_iters + o.lp_iters as usize,
         lazy_calls: 0,
@@ -21308,8 +21344,11 @@ mod tests {
         assert_eq!(r.proved_root_bound(), Some(5.0));
         r.bound = 4.0;
         assert_eq!(r.proved_root_bound(), Some(4.0));
+        r.root_at = Some(crate::clock::Instant::now());
+        assert_eq!(r.proved_root(), Some(4.0).zip(r.root_at));
         withdraw_certificate(&mut r, MilpDecert::BoundContradicted);
         assert_eq!(r.proved_root_bound(), None);
+        assert_eq!(r.proved_root(), None);
     }
 
     fn reduced_result(status: MilpStatus, obj: f64, bound: f64) -> MilpResult {
@@ -21322,6 +21361,7 @@ mod tests {
             obj,
             bound,
             root_bound: f64::NEG_INFINITY,
+            root_at: None,
             nodes: 7,
             lp_iters: 11,
             lazy_calls: 0,

@@ -160,7 +160,7 @@ engine has to take the model, it runs that one and keeps the better point and bo
 |--------------------------------|---------------------------------------|---------------------------------------------|
 | `pounce` (default)             | Pure-Rust Ipopt port                  | Local solves of any continuous model or subproblem |
 | `ipopt` / `cyipopt`            | Ipopt via cyipopt                     | The same, with Ipopt's own code; needs `discopt[ipopt]` |
-| `simplex`                      | In-house Rust simplex                 | A MILP, on the engine behind the Rust solver |
+| `simplex`                      | In-house Rust simplex                 | A MILP, on the engine behind the Rust solver; nonlinear subproblems stay on POUNCE |
 | `ipm` / `sparse_ipm`           | Back-compat aliases                   | POUNCE for NLP/MINLP, the simplex for LP/MILP |
 
 `nlp_solver` names the solver of the nonlinear subproblems. LPs, MILPs and the LP of each

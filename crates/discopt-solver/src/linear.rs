@@ -481,6 +481,7 @@ impl Milp {
                 answer.objective = Some(point.objective);
                 answer.bound = Some(self.sign * bound.min(value));
                 answer.root_bound = answer.bound;
+                answer.root_at = Some(Instant::now());
                 answer.x = Some(point.x);
                 answer.solutions = 1;
                 (found.rows, found.reduced) = self.of_the_model(&r.dual);
@@ -524,6 +525,7 @@ impl Milp {
             local_improvements: 0,
             local_iterations: 0,
             root_bound: None,
+            root_at: None,
             infeasible_how: None,
             refuted: None,
             solutions: 0,
@@ -621,6 +623,7 @@ impl Milp {
             if !infeasible {
                 bound = r.bound;
                 answer.root_bound = r.proved_root_bound().map(|v| self.sign * v);
+                answer.root_at = r.root_at;
                 let held = r.obj.is_finite() && r.x.len() >= self.n_struct;
                 if held && r.status != MilpStatus::Unbounded {
                     let point = check.check(&r.x).ok().or_else(|| {

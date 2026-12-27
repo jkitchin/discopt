@@ -343,7 +343,7 @@ def test_a_pause_takes_no_time_of_the_solve():
     # Not the nodes: with a limit, parts of the solve are given shares of the time left.
     assert seen.status == alone.status == "optimal"
     assert seen.objective == pytest.approx(alone.objective)
-    assert seen.wall_time < 1.0
+    assert 0.0 < seen.root_time <= seen.wall_time < 1.0
 
 
 # ── how it goes on ──────────────────────────────────────────────────────────

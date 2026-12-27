@@ -46446,12 +46446,16 @@ def _solve_rust(
         switched=work is not model or bool(model._complementarities),
     )
     bridge = _debug_bridge(debug, work, options)
+    repr_ = _rust.model_to_repr(work, getattr(work, "_builder", None))
+    before = time.perf_counter() - t_start
     with _debug_silenced():
-        raw = solve_model(_rust.model_to_repr(work, getattr(work, "_builder", None)), **options)
+        raw = solve_model(repr_, **options)
     if bridge is not None:
         bridge.absorb(raw["debug"])
         t_start += raw["debug"]["held"]
-    return _rust_result(model, raw, wall_time=time.perf_counter() - t_start, start=start)
+    result = _rust_result(model, raw, wall_time=time.perf_counter() - t_start, start=start)
+    _crate_root(model, raw, result, before)
+    return result
 
 
 class _CrateClass(NamedTuple):
@@ -46821,6 +46825,7 @@ def _solve_by_crate(
             # Once: the crate may search in turns.
             find = functools.cache(functools.partial(_early_point, model, float(time_limit), left))
         held = 0.0 if debug is None else debug.held
+        before = time.perf_counter() - t0
         result = _ask_crate(
             model,
             which,
@@ -46837,6 +46842,8 @@ def _solve_by_crate(
             t0 += debug.held - held  # nobody pays for a pause
         if result is None:
             continue
+        if result.root_time is not None:
+            result.root_time += before  # what the classes asked first took
         if result.x and which in ("linear", "convex"):  # the kernel gives no multipliers either
             x_flat = np.concatenate([np.ravel(result.x[v.name]) for v in model._variables])
             if which == "linear" and np.any(np.abs(x_flat) >= _CRATE_OPEN_SIDE):
@@ -46994,6 +47001,7 @@ def _ask_crate(
     if raw is None:
         return None  # not proven convex
     native_s = time.perf_counter() - called - held
+    began = t0
     t0 += held
     try:
         # It often ends at the limit, and reading what it found must not be cut short.
@@ -47016,11 +47024,7 @@ def _ask_crate(
         result.termination = "presolve" if early else "exhausted"
     if result.bound is not None:
         result.bound_source = "bnb_tree"
-        root = raw["root_bound"]
-        if root is not None:
-            result.root_bound = root
-            if result.objective is not None:
-                result.root_gap = abs(result.objective - root) / max(1.0, abs(result.objective))
+    _crate_root(model, raw, result, asked - began)
     if which == "continuous" and not _crate_single_solve(model, raw, result):
         return None
     if which == "lp" and not _crate_vertex(model, raw, result):
@@ -47185,7 +47189,7 @@ def _crate_vertex(model: Model, raw: Mapping[str, Any], result: SolveResult) -> 
     result.bound_duals_upper = _unpack_bound_duals(model, np.maximum(-reduced, 0.0))
     result.convex_fast_path = True
     result.bound_source = "lp_dual"
-    result.root_bound = result.root_gap = None
+    result.root_bound = result.root_gap = result.root_time = None
     if result.objective is not None and result.bound is not None:
         stats["lp/ns_gap"] = abs(result.objective - result.bound)
     return True
@@ -47361,6 +47365,21 @@ def _rust_result(
         gap_certified=proved,
         **common,
     )
+
+
+def _crate_root(model: Model, raw: Mapping[str, Any], result: SolveResult, before: float) -> None:
+    """Put into ``result`` what the Rust solver proved at the root and when, if ``result``
+    keeps its bound. ``before`` is the time of the solve that had passed when it was asked."""
+    from discopt.modeling.core import objective_sense_sign
+
+    root = raw["root_bound"]
+    if result.bound is None or root is None:
+        return
+    sign = objective_sense_sign(model)
+    result.root_bound = root = sign * min(sign * root, sign * result.bound)
+    result.root_time = before + raw["root_time_s"]
+    if result.objective is not None:
+        result.root_gap = abs(result.objective - root) / max(1.0, abs(result.objective))
 
 
 @dataclasses.dataclass(frozen=True)
