@@ -483,6 +483,7 @@ def test_an_explicit_written_form_engine_gets_the_rows_as_written(monkeypatch):
     assert not _saw(seen, m)  # the detector was never consulted on it
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_the_auto_gp_fast_path_keeps_its_model(monkeypatch):
     seen = _count_pregate(monkeypatch)
     m = _hyperbolic()

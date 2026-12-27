@@ -16,7 +16,9 @@ use discopt_core::bnb::point_check::{CheckedPoint, PointCheck};
 use discopt_core::bnb::pool::SelectionStrategy;
 use discopt_core::bnb::search_memory::RootBasis;
 use discopt_core::bnb::spatial_build::{BuildRefusal, RefusalKind};
-use discopt_core::bnb::spatial_solve::{Monitor, Solution, SolveMethod, SolveOptions, SolveStatus};
+use discopt_core::bnb::spatial_solve::{
+    check_nesting, Monitor, Solution, SolveMethod, SolveOptions, SolveStatus,
+};
 use discopt_core::clock;
 use discopt_core::expr::{ConstraintSense, ModelRepr, ObjectiveSense, VarType};
 use discopt_core::lp::basis::{AT_LOWER, AT_UPPER, BASIC};
@@ -35,8 +37,9 @@ use std::time::{Duration, Instant};
 /// The tolerance and the most pivots of an LP solved to a vertex.
 const VERTEX_TOL: f64 = 1e-9;
 const VERTEX_PIVOTS: usize = 100_000;
-/// A bound past this is one that nobody wrote.
-const OPEN_SIDE: f64 = 1e19;
+/// The bound of a variable that was given none (`DEFAULT_VARIABLE_BOUND` in Python). One below
+/// it was written, and the LP that ignores it can be unbounded where the model is not.
+const OPEN_SIDE: f64 = 9.999e19;
 /// Seconds the root cuts may take: half of the time limit and at most this, and half of
 /// that while there is no feasible point. An hour's limit is for the search.
 const ROOT_CUT_TIME_MAX: f64 = 10.0;
@@ -126,6 +129,9 @@ pub fn solve_lp(model: &ModelRepr, opts: &SolveOptions) -> Result<Option<Vertex>
     if (model.variables.iter()).any(|v| v.var_type != VarType::Continuous) {
         return Ok(None);
     }
+    let folded = (check_nesting(model).is_err()).then(|| crate::rewrite::chains_as_sums(model));
+    let model = folded.as_ref().unwrap_or(model);
+    check_nesting(model)?;
     let Some(lp) = Milp::new(model).transpose()? else {
         return Ok(None);
     };

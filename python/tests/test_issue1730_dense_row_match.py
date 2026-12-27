@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import discopt.modeling as dm
 import numpy as np
+import pytest
 
 
 def _dense_lp(m_rows: int = 300, n: int = 40):
@@ -23,6 +24,7 @@ def _dense_lp(m_rows: int = 300, n: int = 40):
     return m, A, c
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_dense_row_match_is_not_quadratic(monkeypatch):
     m, A, c = _dense_lp()
     import discopt.solver as solver_mod

@@ -182,7 +182,8 @@ def test_a_walk_stops_in_the_middle(crate, phase, monkeypatch):
     """Each walk looks at the clock at least once a row, so a large model does not have to
     reach the end of one. Counted, not timed: the same on any machine."""
     monkeypatch.setenv("DISCOPT_SPATIAL_CRATE", crate)
-    monkeypatch.setenv("DISCOPT_CONTINUOUS_CRATE", "0")  # it would answer before the walk
+    for other in ("CONTINUOUS", "GEOMETRIC"):  # they would answer before the walk
+        monkeypatch.setenv(f"DISCOPT_{other}_CRATE", "0")
     rows = 60
     for name in _POINTS_BEFORE["the search"]:
         monkeypatch.setattr(*name, lambda *a, **k: None)

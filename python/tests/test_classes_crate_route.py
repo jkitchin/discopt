@@ -725,6 +725,26 @@ def test_a_model_with_logic_has_the_multipliers_of_its_own_rows(monkeypatch, cos
 
 
 @needs_crate
+@pytest.mark.parametrize("far", [1e18, 1e19, 5e19, 9.99e19])
+def test_an_lp_keeps_a_far_bound_that_was_written(far):
+    m = Model("far")
+    m.maximize(m.continuous("x", lb=0, ub=far))
+    r = m.solve(time_limit=30)
+    assert r.status == "optimal" and r.objective == pytest.approx(far, rel=1e-9)
+
+
+@needs_crate
+def test_an_lp_with_a_long_chain_of_sums(crate):
+    """Walked link by link it overflowed the stack of the crate's thread."""
+    m = Model("chain")
+    x = m.continuous("x", shape=(3,), lb=0.1, ub=5)
+    m.subject_to(sum(x[i % 3] * float(i + 1) for i in range(12000)) <= 1e9)
+    m.minimize(x[0])
+    r = m.solve(time_limit=30)
+    assert crate == [("lp", "optimal")] and r.objective == pytest.approx(0.1)
+
+
+@needs_crate
 @pytest.mark.parametrize("off", sorted(S._CRATE_CLASSES))
 def test_the_flag_of_a_class_leaves_the_other_classes_on(crate, monkeypatch, off):
     """``DISCOPT_LP_CRATE=0`` must not read as a ``DISCOPT_LP_*`` setting of another route."""
