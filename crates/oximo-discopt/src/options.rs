@@ -88,6 +88,19 @@ impl DiscoptOptions {
         &self.params
     }
 
+    /// The absolute and the relative gap of a solve with these options.
+    pub(crate) fn gaps(&self) -> (f64, f64) {
+        let last = |name: &str| {
+            let found = self.params.iter().rev().find(|(n, _)| n == name);
+            found.and_then(|(_, v)| match v {
+                OptionValue::Number(v) => Some(*v),
+                _ => None,
+            })
+        };
+        let absolute = last("abs_gap").or(self.abs_gap).unwrap_or(1e-6);
+        (absolute, last("rel_gap").or(self.rel_gap).unwrap_or(1e-4))
+    }
+
     /// Give all of them to `native`, with `left` as the time.
     pub(crate) fn apply(
         &self,
@@ -96,11 +109,12 @@ impl DiscoptOptions {
     ) -> Result<(), SolverError> {
         let seconds = left.map_or(f64::INFINITY, |t| t.as_secs_f64());
         let nodes = self.max_nodes.map_or(f64::INFINITY, |n| n as f64);
+        let (absolute, relative) = self.gaps();
         for (name, value) in [
             ("time_limit", seconds),
             ("threads", f64::from(self.universal.threads.unwrap_or(0))),
-            ("rel_gap", self.rel_gap.unwrap_or(1e-4)),
-            ("abs_gap", self.abs_gap.unwrap_or(1e-6)),
+            ("rel_gap", relative),
+            ("abs_gap", absolute),
             ("max_nodes", nodes),
         ] {
             native.set_option(name, value).map_err(backend)?;

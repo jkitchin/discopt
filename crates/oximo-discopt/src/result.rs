@@ -25,6 +25,7 @@ pub(crate) fn collect(
     opts: &DiscoptOptions,
     clock: Clock,
 ) -> Result<SolverResult, SolverError> {
+    use TerminationStatus as T;
     let mut notes: Vec<String> = solved.note.take().into_iter().collect();
     let outcomes = solved.outcomes.clone();
     let (problem, resident) = engine.model_of(&mut solved);
@@ -34,7 +35,23 @@ pub(crate) fn collect(
     result.solver_name = Some(Discopt::NAME.into());
     for outcome in &outcomes {
         if outcome.objective.is_some() && outcome.status != SolveStatus::Unbounded {
-            let (primal, objective) = point(model, resident, outcome, &result)?;
+            let (primal, objective, moved) = point(model, resident, outcome, &result)?;
+            let bound = outcome
+                .bound
+                .filter(|_| moved && result.result_count() == 0);
+            // The solver proved this point optimal by its own value.
+            if let (Some(b), T::Optimal) = (bound, &result.termination) {
+                let (absolute, relative) = opts.gaps();
+                if (objective - b).abs() > absolute.max(relative * objective.abs().max(b.abs())) {
+                    result.termination = T::Feasible;
+                    let own = outcome.objective.unwrap_or(f64::NAN);
+                    notes.push(format!(
+                        "optimal by the solver's own value of the objective, {own}; at the same \
+                         point oximo's is {objective}, by rounding inside it, and that is not \
+                         within the gap of the bound"
+                    ));
+                }
+            }
             result.add_solution(primal, Some(objective));
         }
     }
@@ -98,26 +115,33 @@ fn termination(outcome: &Outcome) -> TerminationStatus {
     }
 }
 
-/// The point of `outcome` with the value that oximo gives the objective there. The two agree,
-/// or the model was not the same.
+/// The point of `outcome` with the value that oximo gives the objective there, and whether that is
+/// the solver's only up to what rounding does on the way to it. Where the two differ by more, the
+/// model was not the same.
 fn point(
     model: &ModelCore,
     resident: &Resident,
     outcome: &Outcome,
     result: &SolverResult,
-) -> Result<(SolutionValues<VarId>, f64), SolverError> {
+) -> Result<(SolutionValues<VarId>, f64, bool), SolverError> {
     let values = resident.vars.iter().map(|&v| outcome.value(v));
     let values: Vec<f64> = values.collect::<Result<_, _>>().map_err(backend)?;
     let own = outcome.objective.expect("the caller looked");
     let Some(e) = model.objective().as_ref().map(|o| o.expr) else {
-        return Ok((SolutionValues::from_dense(values), 0.0));
+        return Ok((SolutionValues::from_dense(values), 0.0, false));
     };
     let primal = SolutionValues::from_dense(values);
     let context = WithParameters::new(&primal, &result.parameters);
     let arena = model.arena();
     let objective = evaluate(&arena, e, &context).map_err(backend)?;
     let near = |room: f64| (objective - own).abs() <= 1e-6 + 1e-6 * own.abs() + room;
-    if !near(0.0) && !near(rounding(&arena, e, &context).map_err(backend)?) {
+    let moved = !near(0.0);
+    let room = match moved {
+        true => rounding(&arena, e, &context).map_err(backend)?,
+        false => 0.0,
+    };
+    // Not a number is near nothing, and there the room is infinite.
+    if room < f64::INFINITY && !near(room) {
         return Err(backend(format!(
             "the objective is {own} in the solver's model and {objective} in oximo's at the same \
              point; please report this"
@@ -125,13 +149,12 @@ fn point(
     }
     // Where a part of it is too large or small for a number, as `log(normcdf(-40))`, oximo has
     // no value and the solver may.
-    let objective = if objective.is_finite() {
-        objective
-    } else {
-        own
+    let (objective, moved) = match objective.is_finite() {
+        true => (objective, moved),
+        false => (own, false),
     };
     drop(arena);
-    Ok((primal, objective))
+    Ok((primal, objective, moved))
 }
 
 fn at(

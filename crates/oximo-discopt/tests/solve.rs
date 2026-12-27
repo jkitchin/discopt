@@ -390,6 +390,59 @@ fn an_objective_that_rounding_moves_is_no_error() {
     assert!(r.objective().unwrap() > 20.0);
 }
 
+/// Nobody knows a digit of `sin(1e40)`, so there is nothing the two could agree on.
+#[test]
+fn an_objective_without_a_digit_is_no_error() {
+    let mut solved = 0;
+    for k in 0..12 {
+        let m = Model::untyped("turns");
+        let end = 10.0 - 0.01 * f64::from(k);
+        variable!(m, 0.0 <= x <= end);
+        objective!(m, Min, -6.0 * x + (x + 0.5).pow(4.06 * x).sin());
+        let opts = DiscoptOptions::default().time_limit(Duration::from_secs(1));
+        let r = Discopt::new().solve(&m, &opts).unwrap();
+        solved += usize::from(r.objective().is_some_and(|v| (v + 6.0 * end).abs() < 1.5));
+    }
+    assert!(solved > 6, "{solved}");
+}
+
+/// The fourth root of a residue of 1e-17 is 6e-5, and `log(0)` is where this one is least. The
+/// result is not optimal if its own objective and bound are further apart than the gap.
+#[test]
+fn an_optimal_result_has_its_gap_closed() {
+    let mut compared = 0;
+    for a in [-4.25, -4.5, -3.75, -5.0, -4.0, -2.25] {
+        let m = Model::untyped("root");
+        variable!(m, -1.0 <= x <= 1.0);
+        variable!(m, 0.0 <= y <= 1.0);
+        constraint!(m, product, x * y <= 2.43);
+        constraint!(m, line, x <= 1.41);
+        constraint!(m, both, -5.0 * x.powi(2) + 1.12 * (x * y) >= -5.79);
+        objective!(
+            m,
+            Min,
+            -y + 6.0 * (0.25 * (a * y + 0.32 * x).ln()).exp() - 3.7
+        );
+        let opts = DiscoptOptions::default().time_limit(Duration::from_secs(1));
+        let r = Discopt::new().solve(&m, &opts).unwrap();
+        let least = 0.32 / a - 3.7;
+        let (v, bound) = (
+            r.objective().unwrap(),
+            r.best_bound.unwrap_or(f64::NEG_INFINITY),
+        );
+        println!("{a}: {:?} {v} {bound} {:?}", r.termination, r.raw_log);
+        assert!(
+            bound <= least + 1e-9 && v >= least - 1e-6,
+            "{a}: {v} and {bound}"
+        );
+        if r.termination == T::Optimal {
+            assert!(v - bound <= 1.01e-4 * v.abs(), "{a}: {v} and {bound}");
+        }
+        compared += 1;
+    }
+    assert_eq!(compared, 6);
+}
+
 /// Each function on an interval, against a fine grid, minimised and maximised.
 #[test]
 fn every_function_is_the_one_oximo_evaluates() {

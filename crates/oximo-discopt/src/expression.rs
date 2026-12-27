@@ -702,6 +702,10 @@ pub(crate) fn rounding(
                 let mut off = DIGITS * value.abs();
                 for (k, part) in parts.iter().enumerate() {
                     let (v, by) = known[part];
+                    if let Some(most) = between(node, k, &at, by) {
+                        off += most;
+                        continue;
+                    }
                     let moved = [v - by, v + by].map(|v| {
                         at[k] = v;
                         (apply(node, &at) - value).abs()
@@ -717,7 +721,26 @@ pub(crate) fn rounding(
         };
         known.insert(id, found);
     }
-    Ok(known[&root].1)
+    let off = known[&root].1;
+    Ok(if off.is_nan() { f64::INFINITY } else { off })
+}
+
+/// What a node can be off by where child `k` is off by `by` and the values at the ends of that
+/// range do not tell: a sine turns in it, or there is a pole inside.
+fn between(node: &ExprNode, k: usize, at: &[f64], by: f64) -> Option<f64> {
+    let v = at[k];
+    let zero_inside = by > 0.0 && v.abs() <= by;
+    let pole = match node {
+        ExprNode::Unary(UnaryOp::Sin | UnaryOp::Cos, _) => return (by >= 1.0).then_some(2.0),
+        // The next pole is no nearer than `|cos v|`.
+        ExprNode::Unary(UnaryOp::Tan, _) => by > 0.0 && v.cos().abs() <= by,
+        ExprNode::Div(..) => k == 1 && zero_inside,
+        ExprNode::Pow(..) | ExprNode::Binary(BinaryOp::SignPow, ..) => {
+            k == 0 && at[1] < 0.0 && zero_inside
+        }
+        _ => false,
+    };
+    pole.then_some(f64::INFINITY)
 }
 
 /// The value of a node that has `children` at the values `at` of those.
@@ -868,5 +891,37 @@ mod tests {
         assert!(off(steep, 1.0, 0.0) < 1e-14);
         assert!(off(steep, 1e-7, 0.0) > 0.01);
         assert_eq!(off(steep, 1e-8, 0.0), f64::INFINITY);
+    }
+
+    /// Two values of a sine at the ends of a long range can be next to each other, and so can
+    /// those of a quotient on both sides of its pole.
+    #[test]
+    fn rounding_sees_what_is_between_the_ends() {
+        let m = Model::untyped("m");
+        variable!(m, x);
+        variable!(m, y);
+        let off = |e: ExprId, x: f64, y: f64| {
+            let at = SolutionValues::<VarId>::from_dense(vec![x, y]);
+            let snapshot = m.arena().parameter_snapshot();
+            rounding(&m.arena(), e, &WithParameters::new(&at, &snapshot)).unwrap()
+        };
+        let turns = [x.sin().id(), x.cos().id()];
+        for e in turns {
+            for k in 0..200 {
+                let x = 1e30 * (1.0 + f64::from(k) / 7.0);
+                assert!(off(e, x, 0.0) >= 2.0, "{x}");
+            }
+            assert!(off(e, 1e3, 0.0) < 1e-11);
+        }
+        let poles = [
+            (x.tan().id(), std::f64::consts::FRAC_PI_2, 0.0),
+            (x.tan().id(), 1e30, 0.0),
+            ((1.0 / (x - y)).id(), 0.3, 0.1 + 0.2),
+            ((x - y).powi(-2).id(), 0.3, 0.1 + 0.2),
+        ];
+        for (e, x, y) in poles {
+            assert_eq!(off(e, x, y), f64::INFINITY, "{e:?}");
+            assert!(off(e, 1.25, 0.5) < 1e-12, "{e:?}");
+        }
     }
 }
