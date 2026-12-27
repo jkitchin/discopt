@@ -60,6 +60,10 @@ const ROUNDING_SAFETY: f64 = 4.0;
 /// Roundings of a function value, whose library is good to a few units in the last place.
 const FUNC_ROUNDINGS: f64 = 8.0;
 
+/// [`PointCheck::cleaned`]: most rows it solves for at once (a dense system), and steps.
+const CLEAN_ROWS: usize = 400;
+const CLEAN_STEPS: usize = 8;
+
 /// A point that passed, with its integers rounded.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CheckedPoint {
@@ -67,6 +71,8 @@ pub struct CheckedPoint {
     pub x: Vec<f64>,
     /// The model's own objective at `x`.
     pub objective: f64,
+    /// The most by which it misses a row or a bound, within the tolerances.
+    pub excess: f64,
 }
 
 /// Judges points of one model. Holds the scratch space, so checking many points
@@ -76,6 +82,8 @@ pub struct PointCheck<'m> {
     lb: Vec<f64>,
     ub: Vec<f64>,
     is_int: Vec<bool>,
+    /// By [`PointCheck::switched`].
+    switched: bool,
     /// Arena ids each root reads, ascending: the arena stores operands before
     /// their operators, so this is an evaluation order. Entry 0 is the objective.
     order: Vec<Vec<usize>>,
@@ -297,6 +305,7 @@ impl<'m> PointCheck<'m> {
             lb,
             ub,
             is_int,
+            switched: false,
             order,
             column,
             val: vec![0.0; n_nodes],
@@ -309,6 +318,15 @@ impl<'m> PointCheck<'m> {
             boxes: Vec::new(),
             scratch: FwdScratch::new(),
         })
+    }
+
+    /// With `on`, a row is judged without the terms of its integers, on the scale of what
+    /// is left once they are fixed. `f(x) + M y <= b + M` stands for `f(x) <= b` where
+    /// `y = 1`, and what a solver is off by there must not grow with `M`. Never looser than
+    /// without.
+    pub fn switched(mut self, on: bool) -> Self {
+        self.switched = on;
+        self
     }
 
     /// What the box `lo..hi`, one end per scalar variable, holds, where that can be said
@@ -549,13 +567,19 @@ impl<'m> PointCheck<'m> {
     /// Largest violation row `r` may carry at `x`, given that its body must move in
     /// direction `-dir`.
     fn allowance(&mut self, r: usize, x: &[f64], rhs: f64, dir: f64) -> f64 {
-        let anchor = ABS_TOL * rhs.abs().max(1.0);
+        let mut rest = rhs;
         let cols = self.gradient(r);
         let (mut scale, mut plain, mut room_sum, mut spacing) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let mut largest = 0.0f64;
         for j in cols {
             let g = self.grad[j];
             if !g.is_finite() {
                 return 0.0;
+            }
+            largest = largest.max(g.abs());
+            if self.switched && self.is_int[j] {
+                rest -= g * x[j];
+                continue;
             }
             plain = plain.max(g.abs());
             scale = scale.max((g * x[j]).abs());
@@ -573,8 +597,12 @@ impl<'m> PointCheck<'m> {
                 }
             }
         }
-        let floor = if plain > 0.0 {
-            ROW_FLOOR.min(DISTANCE_TOL * plain)
+        // A constant `M` can stand on either side of the row.
+        let anchor = ABS_TOL * rhs.abs().min(rest.abs()).max(1.0);
+        // Of a switched row that has integers only, theirs, as without the switch.
+        let slope = if plain > 0.0 { plain } else { largest };
+        let floor = if slope > 0.0 {
+            ROW_FLOOR.min(DISTANCE_TOL * slope)
         } else {
             ROW_FLOOR
         };
@@ -797,8 +825,121 @@ impl<'m> PointCheck<'m> {
         self.judge(x)
     }
 
+    /// The most by which `x`, moved into its bounds and its integers rounded, misses a row,
+    /// relative to `max(1, |body|)`; infinite where a row has no value there.
+    pub fn miss(&mut self, x: &[f64]) -> f64 {
+        let x: Vec<f64> = (0..self.model.n_vars)
+            .map(|j| {
+                let v = x[j].max(self.lb[j]).min(self.ub[j]);
+                if self.is_int[j] {
+                    v.round()
+                } else {
+                    v
+                }
+            })
+            .collect();
+        let mut most = 0.0f64;
+        for i in 0..self.model.constraints.len() {
+            let body = self.value(i + 1, &x);
+            let c = &self.model.constraints[i];
+            let out = match c.sense {
+                ConstraintSense::Le => body - c.rhs,
+                ConstraintSense::Ge => c.rhs - body,
+                ConstraintSense::Eq => (body - c.rhs).abs(),
+            };
+            if !out.is_finite() {
+                return f64::INFINITY;
+            }
+            most = most.max(out / body.abs().max(1.0));
+        }
+        most
+    }
+
+    /// `p` moved onto the rows it misses, or `None` where that is not reached (#2925).
+    ///
+    /// A row may be missed by a tolerance, and a point of the relaxation uses it: its
+    /// objective is then better than that of any point which keeps the rows, by the tolerance
+    /// times the row's multiplier. A search that takes that value for its incumbent stops too
+    /// early for the point it can report, and `Model.solve()`, which repairs the point
+    /// it publishes, had to withdraw proofs for it (`ex8_5_6`: 2.4e-7 of a row, 5.9e-7
+    /// of the objective, a gap of 1e-6 to close).
+    ///
+    /// The steps are those of `discopt.validation.feasibility.repair_point`: Newton's on the
+    /// rows that are missed by more than rounding and on every equality, each the shortest one,
+    /// with the integers fixed and the continuous variables in their bounds. The result
+    /// misses no row by more than rounding.
+    pub fn cleaned(&mut self, p: &CheckedPoint) -> Option<CheckedPoint> {
+        let rows = self.model.constraints.len();
+        let mut x: Vec<f64> = (p.x.iter().zip(self.lb.iter().zip(&self.ub)))
+            .map(|(&v, (&l, &u))| v.max(l).min(u))
+            .collect();
+        let mut free: Vec<bool> = (0..x.len())
+            .map(|j| !self.is_int[j] && self.lb[j] < self.ub[j])
+            .collect();
+        let mut active: Vec<bool> = (self.model.constraints.iter())
+            .map(|c| c.sense == ConstraintSense::Eq)
+            .collect();
+        for step in 0..=CLEAN_STEPS {
+            // The rows to solve for: what their body must change by, and their slopes.
+            let mut system: Vec<(f64, Vec<(usize, f64)>)> = Vec::new();
+            let mut missed = false;
+            for (i, active) in active.iter_mut().enumerate().take(rows) {
+                let (sense, rhs) = {
+                    let c = &self.model.constraints[i];
+                    (c.sense, c.rhs)
+                };
+                let body = self.value(i + 1, &x);
+                let residual = body - rhs;
+                if !residual.is_finite() {
+                    return None;
+                }
+                let out = match sense {
+                    ConstraintSense::Le => residual,
+                    ConstraintSense::Ge => -residual,
+                    ConstraintSense::Eq => residual.abs(),
+                };
+                if out <= 0.0 && !*active {
+                    continue;
+                }
+                let cols = self.gradient(i + 1);
+                let slopes: Vec<(usize, f64)> =
+                    cols.into_iter().map(|j| (j, self.grad[j])).collect();
+                let size: f64 = slopes.iter().map(|&(j, g)| (g * x[j]).abs()).sum();
+                let noise = 16.0 * f64::EPSILON * (size + body.abs() + rhs.abs());
+                if !noise.is_finite() {
+                    return None;
+                }
+                missed |= out > noise;
+                *active |= out > noise;
+                if *active {
+                    let slopes = slopes.into_iter().filter(|e| free[e.0] && e.1 != 0.0);
+                    system.push((-residual, slopes.collect()));
+                }
+            }
+            if !missed {
+                // Nothing to do at the first look: the point is clean as it is.
+                return (step > 0).then(|| self.judge(&x).ok()).flatten();
+            }
+            if step == CLEAN_STEPS || system.len() > CLEAN_ROWS {
+                return None;
+            }
+            for (j, d) in shortest_step(system, x.len()) {
+                let v = x[j] + d;
+                x[j] = v.max(self.lb[j]).min(self.ub[j]);
+                // A variable that would leave its box stays at its bound.
+                free[j] &= x[j] == v;
+            }
+        }
+        None
+    }
+
     /// Whether `x` keeps row `i`, on one value per scalar variable. `Err` says how it fails.
     pub fn row(&mut self, i: usize, x: &[f64]) -> Result<(), String> {
+        self.excess(i, x).map(|_| ())
+    }
+
+    /// The amount by which `x` misses row `i`, where that is allowed.
+    fn excess(&mut self, i: usize, x: &[f64]) -> Result<f64, String> {
         let (sense, rhs) = {
             let c = &self.model.constraints[i];
             (c.sense, c.rhs)
@@ -825,7 +966,7 @@ impl<'m> PointCheck<'m> {
                 ));
             }
         }
-        Ok(())
+        Ok(violation.max(0.0))
     }
 
     /// [`Self::check`] of `x` as it is.
@@ -835,6 +976,7 @@ impl<'m> PointCheck<'m> {
             return Err(format!("the point has {} of {n} values", x.len()));
         }
         let mut x = x[..n].to_vec();
+        let mut excess = 0.0f64;
         for (j, v) in x.iter_mut().enumerate() {
             let (l, u) = (self.lb[j], self.ub[j]);
             if !v.is_finite() {
@@ -853,16 +995,80 @@ impl<'m> PointCheck<'m> {
             {
                 return Err(format!("variable {j} is out of bounds"));
             }
+            excess = excess.max(l - *v).max(*v - u);
         }
         for i in 0..self.model.constraints.len() {
-            self.row(i, &x)?;
+            excess = excess.max(self.excess(i, &x)?);
         }
         let objective = self.value(0, &x) + self.correct(0);
         if !objective.is_finite() {
             return Err("the objective has no finite value".into());
         }
-        Ok(CheckedPoint { x, objective })
+        Ok(CheckedPoint {
+            x,
+            objective,
+            excess,
+        })
     }
+}
+
+/// The shortest `d` with `sum_j a_j d_j = r` for each row `(r, a)`, as column and value: `A' y`
+/// with `A A' y = r` by a Cholesky factorisation that leaves out rows which depend on the
+/// ones before.
+fn shortest_step(rows: Vec<(f64, Vec<(usize, f64)>)>, n: usize) -> Vec<(usize, f64)> {
+    const DEPENDENT: f64 = 1e-12; // the share of a row of length 1 that is new
+    let unit = |(r, a): (f64, Vec<(usize, f64)>)| {
+        let length = a.iter().map(|e| e.1 * e.1).sum::<f64>().sqrt();
+        let scaled = a.into_iter().map(|(j, v)| (j, v / length)).collect();
+        (length > 0.0 && length.is_finite()).then_some((r / length, scaled))
+    };
+    let rows: Vec<(f64, Vec<(usize, f64)>)> = rows.into_iter().filter_map(unit).collect();
+    let k = rows.len();
+    let mut dense = vec![0.0; n];
+    // Row `i` of the factor, up to its diagonal; empty for a row that was left out.
+    let mut factor: Vec<Vec<f64>> = Vec::with_capacity(k);
+    let mut y = vec![0.0; k];
+    for (i, (r, a)) in rows.iter().enumerate() {
+        a.iter().for_each(|&(j, v)| dense[j] = v);
+        let mut own = vec![0.0; i + 1];
+        for (h, (_, other)) in rows.iter().enumerate().take(i + 1) {
+            if h < i && factor[h].is_empty() {
+                continue;
+            }
+            let mut v: f64 = other.iter().map(|&(j, w)| w * dense[j]).sum();
+            let above: &[f64] = if h < i { &factor[h] } else { &own };
+            v -= (0..h).map(|g| own[g] * above[g]).sum::<f64>();
+            own[h] = if h < i { v / factor[h][h] } else { v };
+        }
+        a.iter().for_each(|&(j, _)| dense[j] = 0.0);
+        if own[i] > DEPENDENT {
+            own[i] = own[i].sqrt();
+            y[i] = (r - (0..i).map(|g| own[g] * y[g]).sum::<f64>()) / own[i];
+            factor.push(own);
+        } else {
+            factor.push(Vec::new());
+        }
+    }
+    for i in (0..k).rev() {
+        if factor[i].is_empty() {
+            continue;
+        }
+        y[i] /= factor[i][i];
+        for g in 0..i {
+            y[g] -= factor[i][g] * y[i];
+        }
+    }
+    let mut moved = vec![false; n];
+    for ((_, a), &y) in rows.iter().zip(&y) {
+        for &(j, v) in a {
+            dense[j] += v * y;
+            moved[j] = true;
+        }
+    }
+    (0..n)
+        .filter(|&j| moved[j])
+        .map(|j| (j, dense[j]))
+        .collect()
 }
 
 /// Bounds of element `k` of a variable; a binary is held to `[0, 1]`.
@@ -941,6 +1147,117 @@ mod tests {
         }
     }
 
+    /// The largest miss of the one row `x*y >= 2` at `p`, and the objective there.
+    fn miss(p: &CheckedPoint) -> f64 {
+        2.0 - p.x[0] * p.x[1]
+    }
+
+    #[test]
+    fn a_point_that_uses_the_tolerance_is_moved_onto_its_row() {
+        // min x*y s.t. x*y >= 2: the row's tolerance is worth as much of the objective.
+        let m = model(
+            VarType::Continuous,
+            [(0.0, 4.0), (0.0, 4.0)],
+            ConstraintSense::Ge,
+            2.0,
+            |a, x, y| bin(a, BinOp::Mul, x, y),
+        );
+        let mut c = PointCheck::new(&m).unwrap();
+        let p = c.check(&[1.0, 2.0 - 5e-7]).unwrap();
+        assert!(miss(&p) > 4e-7);
+        let clean = c.cleaned(&p).unwrap();
+        assert!(miss(&clean) <= 1e-14, "{}", miss(&clean));
+        assert!(clean.objective >= 2.0 - 1e-14);
+        // The shortest way there: along the row's gradient (2, 1).
+        let (dx, dy) = (clean.x[0] - 1.0, clean.x[1] - (2.0 - 5e-7));
+        assert!((dx - 2e-7).abs() < 1e-12 && (dy - 1e-7).abs() < 1e-12);
+        // It has nothing left to do for the result, nor for a point inside the row.
+        assert!(c.cleaned(&clean).is_none());
+        let inside = c.check(&[2.0, 2.0]).unwrap();
+        assert!(c.cleaned(&inside).is_none());
+    }
+
+    #[test]
+    fn integers_and_bounds_hold_while_a_point_is_moved() {
+        let product = |a: &mut ExprArena, x, y| bin(a, BinOp::Mul, x, y);
+        let bounds = [(0.0, 1.0), (0.0, 4.0)];
+        // y is an integer, so x moves alone.
+        let m = model(
+            VarType::Integer,
+            [(0.0, 4.0), (0.0, 4.0)],
+            ConstraintSense::Ge,
+            2.0,
+            product,
+        );
+        let mut c = PointCheck::new(&m).unwrap();
+        let p = c.check(&[1.0 - 2e-7, 2.0]).unwrap();
+        let clean = c.cleaned(&p).unwrap();
+        assert_eq!(clean.x[1], 2.0);
+        assert!((clean.x[0] - 1.0).abs() < 1e-14);
+        // x stands on its upper bound, so y moves alone after the first step.
+        let m = model(
+            VarType::Continuous,
+            bounds,
+            ConstraintSense::Ge,
+            2.0,
+            product,
+        );
+        let mut c = PointCheck::new(&m).unwrap();
+        let p = c.check(&[1.0, 2.0 - 5e-7]).unwrap();
+        let clean = c.cleaned(&p).unwrap();
+        assert_eq!(clean.x[0], 1.0);
+        assert!((clean.x[1] - 2.0).abs() < 1e-14);
+        // Where no point keeps the row, there is none to give: x*y < 2 on this box.
+        let tight = [(0.0, 1.0), (0.0, 2.0 - 5e-7)];
+        let m = model(
+            VarType::Continuous,
+            tight,
+            ConstraintSense::Ge,
+            2.0,
+            product,
+        );
+        let mut c = PointCheck::new(&m).unwrap();
+        let p = CheckedPoint {
+            x: vec![1.0, 2.0 - 5e-7],
+            objective: 2.0 - 5e-7,
+            excess: 5e-7,
+        };
+        assert!(c.cleaned(&p).is_none());
+    }
+
+    #[test]
+    fn the_shortest_step_solves_dependent_rows_together() {
+        // x + y = 3 twice (once scaled) and x - z = 1.
+        let rows = vec![
+            (3.0, vec![(0, 1.0), (1, 1.0)]),
+            (30.0, vec![(0, 10.0), (1, 10.0)]),
+            (1.0, vec![(0, 1.0), (2, -1.0)]),
+        ];
+        let mut d = [0.0; 4];
+        for (j, v) in shortest_step(rows, 4) {
+            d[j] = v;
+        }
+        assert!((d[0] + d[1] - 3.0).abs() < 1e-12 && (d[0] - d[2] - 1.0).abs() < 1e-12);
+        // The minimum-norm solution of the two rows, by hand.
+        let want = [4.0 / 3.0, 5.0 / 3.0, 1.0 / 3.0, 0.0];
+        assert!(
+            d.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-12),
+            "{d:?}"
+        );
+        assert!(shortest_step(vec![(1.0, vec![])], 2).is_empty());
+    }
+
+    #[test]
+    fn a_point_says_by_how_much_it_misses_a_row() {
+        let sum = |a: &mut ExprArena, x, y| bin(a, BinOp::Add, x, y);
+        let bounds = [(0.0, 5.0), (0.0, 5.0)];
+        let m = model(VarType::Integer, bounds, ConstraintSense::Le, 3.0, sum);
+        let mut check = PointCheck::new(&m).unwrap();
+        assert_eq!(check.check(&[1.0, 2.0]).unwrap().excess, 0.0);
+        let over = check.check(&[1.0 + 5e-7, 2.0]).unwrap().excess;
+        assert!((over - 5e-7).abs() < 1e-12, "{over}");
+    }
+
     #[test]
     fn integers_are_rounded_before_the_rows_are_judged() {
         // x - 1000 z <= 0 with z = 1e-6: the fraction would buy 1e-3 of slack.
@@ -962,6 +1279,48 @@ mod tests {
         let ok = c.check(&[3.0, 1.0 - 1e-6]).unwrap();
         assert_eq!(ok.x, vec![3.0, 1.0]);
         assert_eq!(ok.objective, 3.0);
+    }
+
+    /// `x + 1e6 y <= 1e6 + 2` is `x <= 2` where `y = 1`: 1e-3 too much is nothing beside
+    /// `1e6`, and is too much for the condition.
+    #[test]
+    fn a_switched_row_is_judged_without_its_switch() {
+        for constant_in_body in [false, true] {
+            let rhs = if constant_in_body { 2.0 } else { 1e6 + 2.0 };
+            let body = |a: &mut ExprArena, x, y| {
+                let m = a.add(ExprNode::Constant(1e6));
+                let on = bin(a, BinOp::Mul, m, y);
+                let sum = bin(a, BinOp::Add, x, on);
+                if constant_in_body {
+                    bin(a, BinOp::Sub, sum, m)
+                } else {
+                    sum
+                }
+            };
+            let bounds = [(0.0, 10.0), (0.0, 1.0)];
+            let m = model(VarType::Binary, bounds, ConstraintSense::Le, rhs, body);
+            let ok = |on, x: f64, y| {
+                let mut check = PointCheck::new(&m).unwrap().switched(on);
+                check.check(&[x, y]).is_ok()
+            };
+            assert!(ok(false, 2.00005, 1.0) && !ok(true, 2.00005, 1.0));
+            assert!(ok(true, 2.0 + 5e-7, 1.0) && ok(true, 10.0, 0.0));
+        }
+    }
+
+    /// `2e-13 y == 0` at `y = 1`: the switch, with no other column, allows no more than without.
+    #[test]
+    fn a_switched_row_of_integers_is_judged_no_looser() {
+        let body = |a: &mut ExprArena, _, y| {
+            let k = a.add(ExprNode::Constant(2e-13));
+            bin(a, BinOp::Mul, k, y)
+        };
+        let bounds = [(0.0, 1.0), (0.0, 1.0)];
+        let m = model(VarType::Binary, bounds, ConstraintSense::Eq, 0.0, body);
+        for on in [false, true] {
+            let mut check = PointCheck::new(&m).unwrap().switched(on);
+            assert!(check.check(&[0.0, 1.0]).is_err(), "switched: {on}");
+        }
     }
 
     #[test]

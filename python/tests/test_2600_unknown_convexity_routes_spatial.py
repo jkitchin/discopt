@@ -182,6 +182,7 @@ def test_unknown_convexity_routes_to_spatial_bb(monkeypatch):
     assert r.status == "optimal" and r.gap_certified
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_unknown_convexity_on_convex_model_still_sound(monkeypatch):
     """A convex model whose classification timed out: the spatial B&B, not the
     convex fast path, but the answer and its certificate are unchanged."""

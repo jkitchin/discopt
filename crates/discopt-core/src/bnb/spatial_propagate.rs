@@ -297,8 +297,16 @@ fn propagate_product(
     let (b_lo, b_hi) =
         clip_form_interval(form_interval(b_cols, b_coeffs, b_const, lo, hi), ranges[1]);
     let mut changed = false;
-    // Forward: w ∈ [A]·[B].
-    if a_lo.is_finite() && a_hi.is_finite() && b_lo.is_finite() && b_hi.is_finite() {
+    // Forward: w ∈ [A]·[B]. An open end still leaves a range: `x y >= 100` for `x >= 1000`
+    // and `y >= 0.1` (#2925). `0 * inf` is NaN and skipped: where the range has a limit
+    // there, another corner has it too. Not beside an end past [`FAR`], which stands for an
+    // open one: it is a coefficient of the node's rows, and with a range on `w` next to it
+    // `min x exp(x) + ...` over a free `x` took 31 times the pivots and lost its proof.
+    let ends = [a_lo, a_hi, b_lo, b_hi];
+    let finite = ends.iter().all(|v| v.is_finite());
+    let near = |v: &f64| v.is_infinite() || v.abs() < FAR;
+    let half_open = || crate::bnb::mccormick_patch::half_open_range_enabled();
+    if finite || (ends.iter().all(near) && half_open()) {
         let (mut plo, mut phi) = (f64::INFINITY, f64::NEG_INFINITY);
         for (x, y) in [(a_lo, b_lo), (a_lo, b_hi), (a_hi, b_lo), (a_hi, b_hi)] {
             let (pl, ph) = (mul_down(x, y), mul_up(x, y));
@@ -789,6 +797,9 @@ fn propagate_spec_fixpoint_tol(
 
 /// The LP layer's infinite bound (`1e20`, never `f64::INFINITY`).
 const SENTINEL: f64 = 1e20;
+/// A bound from here on is no bound to the interior-point method either
+/// (`finite_bound_threshold` in `solvers/lp_pounce.py`).
+const FAR: f64 = 1e15;
 
 fn propagate_fixpoint_rounds(
     spec: &SpatialKernelSpec,
@@ -1054,6 +1065,58 @@ mod tests {
             obbt_candidates: vec![],
             obj_floor: None,
         }
+    }
+
+    /// #2925: a product keeps a range where a factor has an open end, no sampled product
+    /// leaves it, and the ends that have one are found.
+    #[test]
+    fn a_product_with_an_open_factor_has_a_range_2925() {
+        let mut spec = empty_spec(3);
+        spec.terms = vec![EnvTerm::Bilinear { i: 0, j: 1, w: 2 }];
+        let inf = 1e20;
+        let ends = [
+            (-inf, inf),
+            (0.0, inf),
+            (3.0, inf),
+            (-2.0, inf),
+            (-inf, 0.0),
+            (-inf, -3.0),
+            (-inf, 2.0),
+            (0.0, 0.0),
+            (0.5, 4.0),
+            (-1.0, 4.0),
+            (-4.0, -0.5),
+        ];
+        let (mut sampled, mut closed) = (0, 0);
+        for a in ends {
+            for b in ends {
+                let (mut lo, mut hi) = (vec![a.0, b.0, -inf], vec![a.1, b.1, inf]);
+                assert!(propagate_spec_fixpoint(&spec, &mut lo, &mut hi, None, 5));
+                closed += usize::from(lo[2] > -inf) + usize::from(hi[2] < inf);
+                let at = |k: i32| f64::from(k.signum()) * (f64::from(k.abs()) / 3.0).exp_m1();
+                for (x, y) in (-40..=40).flat_map(|i| (-40..=40).map(move |j| (at(i), at(j)))) {
+                    if a.0 <= x && x <= a.1 && b.0 <= y && y <= b.1 {
+                        let w = x * y;
+                        let kept = lo[0] <= x && x <= hi[0] && lo[1] <= y && y <= hi[1];
+                        assert!(kept && lo[2] <= w && w <= hi[2], "{a:?} {b:?}: {x} {y}");
+                        sampled += 1;
+                    }
+                }
+            }
+        }
+        assert!(sampled > 100_000, "{sampled}");
+        assert!(closed > 60, "{closed}");
+        // `x >= 1000`, `0.1 <= y <= 100`, as in MINLPLib chenery.
+        let (mut lo, mut hi) = (vec![1000.0, 0.1, 0.0], vec![inf, 100.0, inf]);
+        assert!(propagate_spec_fixpoint(&spec, &mut lo, &mut hi, None, 5));
+        assert!((99.99..=100.0).contains(&lo[2]), "{}", lo[2]);
+        // So the product cannot be 50.
+        let (mut lo, mut hi) = (vec![1000.0, 0.1, 0.0], vec![inf, 100.0, 50.0]);
+        assert!(!propagate_spec_fixpoint(&spec, &mut lo, &mut hi, None, 5));
+        // Where an end stands for an open one, the product stays as it is.
+        let (mut lo, mut hi) = (vec![1000.0, 0.1, -inf], vec![inf, 9.999e19, inf]);
+        assert!(propagate_spec_fixpoint(&spec, &mut lo, &mut hi, None, 5));
+        assert_eq!((lo[2], hi[2]), (-inf, inf));
     }
 
     /// #2011: a free column carries the `1e20` sentinel. A row in which it is the

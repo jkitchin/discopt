@@ -16,6 +16,7 @@ from __future__ import annotations
 import discopt.modeling as dm
 import discopt.solver as solver_mod
 import numpy as np
+import pytest
 from discopt import Model
 
 
@@ -95,6 +96,7 @@ def _solve_duals(m: Model):
     return r
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_highs_duals_unchanged_and_no_evaluator_built(monkeypatch):
     """Baseline: the evaluator path (affine walk forced to decline). New: the
     affine walk, with every evaluator builder made to raise. Same named duals."""
@@ -136,6 +138,28 @@ def test_highs_duals_unchanged_and_no_evaluator_built(monkeypatch):
     assert {f"{f}_{i}" for f in ("sup", "dem") for i in range(5)} <= set(got)
     for name in want:
         np.testing.assert_allclose(got[name], want[name], rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.requires_rust_solver
+@pytest.mark.parametrize("build", [lambda: _per_element_transport(5), _mixed_with_builder_rows])
+def test_the_default_route_gives_the_same_named_duals(build, monkeypatch):
+    """The crate has the rows of the builder before the others: each multiplier must carry the
+    name, the sign and the shape it has on the earlier route, whatever the sense of its row."""
+    on = _solve_duals(build())
+    assert "discopt-solver" in on.algorithm_route
+    monkeypatch.setenv("DISCOPT_LP_CRATE", "0")
+    off = _solve_duals(build())
+    assert "discopt-solver" not in off.algorithm_route
+    assert on.objective == pytest.approx(off.objective, rel=1e-9)
+    nonzero = 0
+    for side in ("constraint_duals", "bound_duals_lower", "bound_duals_upper"):
+        a, b = getattr(on, side), getattr(off, side)
+        assert set(a) == set(b)
+        for name in b:
+            assert np.shape(a[name]) == np.shape(b[name]), name
+            np.testing.assert_allclose(a[name], b[name], atol=1e-8, err_msg=f"{side} {name}")
+            nonzero += side == "constraint_duals" and bool(np.any(np.abs(b[name]) > 1e-6))
+    assert nonzero >= 2
 
 
 # ---------------------------------------------------------------------------

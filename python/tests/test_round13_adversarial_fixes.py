@@ -645,7 +645,7 @@ def test_a_convex_model_with_kinks_is_solved_as_a_convex_one(name, integers, sen
     (m.minimize if sense == "min" else m.maximize)(goal if sense == "min" else -goal)
     r = m.solve(time_limit=60)
     assert r.status == "optimal" and r.gap_certified
-    assert r.algorithm_route.startswith("rust-convex" if integers else "convex-nlp")
+    assert r.algorithm_route.startswith(("rust-convex", "convex-nlp"))
 
     def value(p):
         return square(p, np) + _kinks(p)[name](_Numpy)
@@ -716,6 +716,28 @@ def test_the_epigraph_form_is_of_the_same_function():
         assert lift_nonsmooth_atoms(m) is m, name
 
 
+@pytest.mark.requires_rust_solver
+@pytest.mark.parametrize("form", ["rows", "matrix", "bulk"])
+def test_the_local_solve_of_the_crate_takes_every_form_of_a_row(form):
+    # Its answer was thrown away for a row ``A @ x`` and for ``add_linear_constraints``.
+    m = dm.Model("rows")
+    x = m.continuous("x", shape=(2,), lb=-5, ub=5)
+    m.minimize(dm.sum((x - 2) ** 2))
+    A, b = np.array([[1.0, 1.0], [1.0, -1.0]]), np.array([1.0, 1.0])
+    if form == "rows":
+        m.subject_to([A[0] @ x <= 1, A[1] @ x <= 1], name="cap")
+    elif form == "matrix":
+        m.subject_to(A @ x <= b, name="cap")
+    else:
+        m.add_linear_constraints(sp.csr_matrix(A), x, "<=", b, name="cap")
+    r = m.solve(time_limit=60)
+    assert r.status == "optimal" and r.objective == pytest.approx(4.5, abs=1e-6)
+    assert r.solver_stats["rust/class"] == "continuous"
+    duals = r.constraint_duals
+    both = duals["cap"] if form != "rows" else [duals["cap_0"], duals["cap_1"]]
+    assert np.allclose(both, [3.0, 0.0], atol=1e-4)
+
+
 def test_a_long_sum_with_kinks_is_solved():
     # Written with ``+`` it nests a level for each term, past Python's recursion limit.
     m = dm.Model("long")
@@ -725,7 +747,7 @@ def test_a_long_sum_with_kinks_is_solved():
         goal = goal + dm.abs(x[i]) + (x[i] - 1) ** 2
     m.minimize(goal)
     r = m.solve(time_limit=60)
-    assert r.status == "optimal" and r.algorithm_route.startswith("convex-nlp")
+    assert r.status == "optimal" and r.algorithm_route.startswith(("rust-convex", "convex-nlp"))
     assert r.objective == pytest.approx(900.0, abs=1e-4)  # 3/4 for each, at 1/2
 
 

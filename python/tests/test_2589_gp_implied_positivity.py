@@ -84,6 +84,7 @@ def test_implied_copy_is_a_gp_with_proved_positive_bounds(monkeypatch):
     assert _lbs(m) == declared
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_auto_solve_routes_to_gp_and_certifies_the_optimum(monkeypatch):
     monkeypatch.delenv(FLAG, raising=False)
     m = _implied_gp()
@@ -156,6 +157,7 @@ def _declared_gp_with_large_offset():
 OPT150 = 2.0 * math.sqrt(150.0 * 1e4)
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_declared_gp_with_offset_is_not_recentred_away_from_the_gp_route():
     assert classify_gp(_declared_gp_with_large_offset()) is not None
     r = _declared_gp_with_large_offset().solve(solver="gp")
@@ -164,6 +166,22 @@ def test_declared_gp_with_offset_is_not_recentred_away_from_the_gp_route():
     r = _declared_gp_with_large_offset().solve(time_limit=60)
     assert r.algorithm_route.startswith("gp: ")
     assert r.objective == pytest.approx(OPT150, rel=1e-6)
+
+
+@pytest.mark.requires_rust_solver
+@pytest.mark.parametrize("build, best", [("implied", OPT), ("offset", OPT150)])
+def test_the_default_route_certifies_both(monkeypatch, build, best):
+    """Whichever route of the crate takes them: positivity only the rows give, and a variable
+    that recentring would move."""
+    monkeypatch.delenv(FLAG, raising=False)
+    m = _implied_gp() if build == "implied" else _declared_gp_with_large_offset()
+    declared = _lbs(m)
+    r = m.solve(time_limit=60)
+    assert "discopt-solver" in r.algorithm_route, r.algorithm_route
+    assert r.status == "optimal" and r.gap_certified
+    assert r.objective == pytest.approx(best, rel=1e-6)
+    assert r.bound <= best * (1 + 1e-9) and r.bound == pytest.approx(best, rel=1e-4)
+    assert _lbs(m) == declared
 
 
 def test_recentre_keep_coordinates_hook():

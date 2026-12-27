@@ -85,6 +85,8 @@ at 30 s. A point also feeds the sublevel box and the cutoff of section 3.
   models that have no point neither names one, on 26 that have one the assignments always contain the tree's optimum and the pump finds a point of 15. No time was measured.
 - **New (2026-12-26):** the nonconvex pump (`nonconvex_pump.rs`, after `_relax/nonconvex_pump.py`; D'Ambrosio, Frangioni, Liberti and Lodi 2010), whose projection is a MILP
   over the relaxation. This file said that nothing was missing here, and it was.
+- **New (#2925):** a node's point that nearly keeps the rows is offered as it is and is solved from with a small barrier (`near_points`, #2894). Undercover tries other values of its cover where the first are refuted. A point is moved onto its rows before its value counts.
+  One child of a node searched next while the gap is wide (`plunge`, #2892) is an option and off: it gives better points and worse bounds.
 - **Python only:** nothing that is known.
 
 ## 5. Convex and linear models
@@ -101,7 +103,7 @@ at 30 s. A point also feeds the sublevel box and the cutoff of section 3.
 
 ## 5a. Bounds, convexity and cuts of `_relax/`, module by module
 
-Each option is a switch of `Model::set_option` and, for `nl_spatial`, of `--with` and `--without`. All but `split_terms` are off by default.
+Each option is a switch of `Model::set_option` and, for `nl_spatial`, of `--with` and `--without`. `split_terms`, `open_sides` and `near_points` are on by default (the last two since #2925, performance-plan section 274). The others are off.
 
 Measured briefly (one run per arm, interleaved, 10 s, 2 at a time on a loaded machine, so only counts and large changes mean something): 46 models drawn from
 MINLPLib and, for `curvature` and `root_cuts`, 80 of its convex families. No proved value was off its reference in 371 comparisons.
@@ -118,7 +120,7 @@ None of that is a clear gain for all models, so they stay off.
 | Python | Rust |
 |---|---|
 | `nonlinear_bound_tightening.py` | Rules on a term that occurs once (sums of squares, monotone functions, reciprocals, powers, squares, domains, defined variables) are what `fbbt.rs` does by walking the expression. The others are in `pattern_bounds.rs`: a quadratic row as an ellipsoid or, over integers, as a list of points; one variable as a polynomial; an angle in one period; the sign of a factor from an LP |
-| `open_factor_bounds.py` | `pattern_bounds.rs`: a row that is linear in the open variable, and an open side that never pays |
+| `open_factor_bounds.py` | `pattern_bounds.rs`: a row that is linear in the open variable, and an open side that never pays. Since #2925 by default where a model has an open side (`open_sides`) |
 | `sublevel_box.py`, `clamp_slabs.py`, `root_reduce.py`, `node_reduce.py`, `obbt.py` | `root_tighten.rs` and the kernel's reduction at nodes |
 | `separable_poly_bound.py` | `obj_floor.rs` |
 | `convexity/rules.py`, `lattice.py`, `patterns.py`, `termwise.py`, `log_lattice.py`, `interval*.py`, `certificate.py`, `quadratic_cone.py`, `monotonicity.py`, `linear_context.py` | the proof in `convex_model.rs`, `cones.rs`; means of any order and log-convex products and sums with `curvature` |
@@ -130,7 +132,7 @@ None of that is a clear gain for all models, so they stay off.
 | `convex_tangent_rows.py` | `root_cuts`: tangents of the convex model at the optimum of its relaxation, in the MILP of its products |
 | `edge_concave.py`, `multilinear_separation.py`, `cycle_cuts.py` | `vertex_cuts.rs` with `root_cuts`: one rule for all three, for up to 8 variables. Python measured the cycles as harmful in the kernel (§166) and mixed in the MILP (§167) |
 | `psd_cuts.py`, `soc_cuts.py`, `soc_outer.py` | `minor_cuts.rs`; tangents of norms; slices measured and left out (§262) |
-| `rlt_cuts.py`, `cmir_cuts.py`, `cover_cuts.py` | `kernel_mip_cuts.rs` and the MILP engine for the last two. Products of a row with a variable or a bound are rows of `spatial_build.rs` |
+| `rlt_cuts.py`, `cmir_cuts.py`, `cover_cuts.py` | `kernel_mip_cuts.rs` and the MILP engine for the last two. Products of a row with a variable or a bound are rows of `spatial_build.rs`, and since #2925 those of an equality with a variable that meets a whole sum (`equality_form_rlt`) |
 | `symbolic/cut_recognizer.py`, `constraint_cuts.py` | `root_cuts`, in general form: the range of a variable in 16 slices, each propagated, and the hull of the boxes. Python knows the chain of a gas pipe by its shape and derives one cut with SymPy |
 | `symbolic/envelope_deriver.py`, `codegen.py`, `runtime.py`, `verification.py` | none: they derive the envelope of a function once, offline, and write Python code. The crate's envelopes are in `elementary.rs` and need no model at hand |
 | `integer_ratio.py` | none needed: gear to gear4 are proved in under 1 s by the search (4,559 nodes for gear4) |

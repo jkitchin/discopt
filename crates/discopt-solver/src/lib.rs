@@ -45,6 +45,7 @@ mod lots;
 mod model;
 mod moments;
 mod nl;
+mod once;
 mod outer;
 mod outer_point;
 mod pieces;
@@ -81,14 +82,17 @@ pub use discopt_core::expr::{ObjectiveSense, VarType};
 pub use discopt_core::operator::{check as check_operator, Operator};
 pub use files::ModelFile;
 pub use formula::Formula;
+pub use geometric::solve_geometric;
+pub use linear::{solve_lp, Vertex};
 pub use model::{Case, Constr, Expr, Function, Model, ModelError, OptionValue, Outcome, Var};
 pub use nl::solve_nl;
+pub use once::{solve_convex_once, OnePoint};
 pub use outer::{OaAnswer, OaEvent};
 pub use outer_point::OaPointOptions;
 pub use pieces::PieceOptions;
 pub use piecewise::Piecewise;
 pub use poly::plainly_nonconvex;
-pub use pounce_local::PounceLocal;
+pub use pounce_local::{Duals, LocalRun, PounceLocal};
 pub use pricing::{
     BlockPricer, BlockRow, DantzigWolfeOptions, PricingAnswer, PricingBlock, PricingOracle,
     PricingProblem, Restriction, Stabilization,
@@ -107,12 +111,12 @@ use crate::rewrite::Rewritten;
 use discopt_core::bnb::convex_solve::{is_convex_with, is_empty, prove_convex_with, ProvenConvex};
 use discopt_core::bnb::in_tree_presolve::one_per_scalar;
 use discopt_core::bnb::outer_approx::{OaHook, OaRound};
-use discopt_core::bnb::pattern_bounds;
+use discopt_core::bnb::pattern_bounds::{self, PatternBounds};
 use discopt_core::bnb::point_check::{CheckedPoint, PointCheck};
 use discopt_core::bnb::root_cuts;
 use discopt_core::bnb::spatial_solve::LocalSolver as _;
 use discopt_core::bnb::spatial_solve::{
-    box_centre, check_nesting, first_point, solve_spatial_with,
+    box_centre, check_nesting, first_point, root_box, solve_spatial_with,
 };
 use discopt_core::bnb::vertex_cuts::Product;
 use discopt_core::clock;
@@ -429,11 +433,17 @@ fn in_pattern_bounds(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution,
         };
         return Ok(answer);
     }
+    let own = within(model, &found, &mut rest.start);
+    search_nonlinear(&own, &rest)
+}
+
+/// `model` on the box of `found`, and `start` moved to where it is in there.
+fn within(model: &ModelRepr, found: &PatternBounds, start: &mut Option<Vec<f64>>) -> ModelRepr {
     let mut own = model.clone();
     for (v, (&l, &u)) in own.variables.iter_mut().zip(found.lo.iter().zip(&found.hi)) {
         (v.lb[0], v.ub[0]) = (v.lb[0].max(l), v.ub[0].min(u));
     }
-    if let Some(x) = &mut rest.start {
+    if let Some(x) = start {
         for &(j, turn) in &found.periods {
             x[j] -= turn * ((x[j] - found.lo[j]) / turn).floor();
         }
@@ -441,7 +451,37 @@ fn in_pattern_bounds(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution,
             x[j] = x[j].clamp(own.variables[j].lb[0], own.variables[j].ub[0]);
         }
     }
-    search_nonlinear(&own, &rest)
+    own
+}
+
+/// The bounds [`pattern_bounds`] has for a model that propagation leaves with an open side,
+/// if they close one (#2925). A term over an open variable has no relaxation on that side,
+/// and one such side is enough to leave the root, and every node below it, without a bound.
+///
+/// `None` where every side is closed or none of these rules closes one: the search then
+/// has the model as it was.
+fn closed_sides(model: &ModelRepr, opts: &SolveOptions) -> Option<PatternBounds> {
+    if !opts.extra.open_sides || opts.extra.pattern_bounds {
+        return None; // off, or done at the start for every model
+    }
+    let deadline = opts.time_limit.map(|t| Instant::now() + t / 10);
+    let (lo, hi) = root_box(model, deadline)?;
+    let open = |v: f64| v.abs() >= 1e20; // the LP layer's infinity
+    if !lo.iter().chain(&hi).any(|&v| open(v)) {
+        return None;
+    }
+    // An expression this has no rule for is no news here: the search may have one.
+    let found = pattern_bounds::tighten(model, deadline).ok()??;
+    let closed = (lo.iter().zip(&found.lo).chain(hi.iter().zip(&found.hi)))
+        .filter(|(&was, &is)| open(was) && !open(is))
+        .count();
+    if found.empty || closed == 0 {
+        return None; // the verdict "infeasible" is the search's, with its tolerances
+    }
+    if let Some(log) = &opts.log {
+        log.line(&format!("{closed} open sides closed by whole rows"));
+    }
+    Some(found)
 }
 
 /// The answer when the time ran out first: the caller's start, if it is a point.
@@ -468,6 +508,7 @@ fn unstarted(model: &ModelRepr, opts: &SolveOptions) -> Solution {
         local_iterations: 0,
         root_bound: None,
         infeasible_how: None,
+        refuted: None,
     }
 }
 
@@ -499,12 +540,40 @@ fn by_method(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRe
         found = Ok(unstarted(model, opts));
     }
     if let (Ok(s), Some(p)) = (&mut found, spare) {
-        if s.x.is_none() && s.status != SolveStatus::Infeasible {
-            (s.x, s.objective) = (Some(p.x), Some(p.objective));
-            s.solutions += 1;
-        }
+        fall_back(s, p, opts);
     }
     found
+}
+
+/// Give an answer without a point the point `p` of the model.
+fn fall_back(s: &mut Solution, p: CheckedPoint, opts: &SolveOptions) {
+    if s.x.is_some() {
+        return;
+    }
+    withdraw_infeasible(s, &p, opts);
+    (s.x, s.objective) = (Some(p.x), Some(p.objective));
+    s.solutions += 1;
+}
+
+/// Take back that the model is infeasible, if `s` says so, as `p` is a point of it. Then
+/// nothing is known of a bound. A point that needs no tolerance shows a wrong proof: a defect
+/// of the method, which a debug build does not survive.
+pub(crate) fn withdraw_infeasible(s: &mut Solution, p: &CheckedPoint, opts: &SolveOptions) {
+    if s.status != SolveStatus::Infeasible {
+        return;
+    }
+    let (method, off) = (s.method.name(), p.excess);
+    let what = format!(
+        "WARNING: the method {method} called the model infeasible, and a point that misses a \
+         row by {off:.1e} at most passes the check: the proof is withdrawn"
+    );
+    if let Some(log) = &opts.log {
+        log.line(&what);
+    }
+    debug_assert!(off > 0.0, "{what}");
+    s.status = SolveStatus::Unresolved;
+    s.refuted = Some(s.method);
+    (s.bound, s.root_bound, s.infeasible_how) = (None, None, None);
 }
 
 /// A point of a nonlinear model of integers with linear rows, by a search for one with those
@@ -521,7 +590,9 @@ fn some_point(model: &ModelRepr, opts: &SolveOptions) -> Option<CheckedPoint> {
             rows.constraints[k].sense = ConstraintSense::Eq;
         }
     }
-    let carriers = rewrite::one_sided(&mut rows);
+    let time = opts.time_limit.map_or(SPARE_MAX, |t| SPARE_MAX.min(t / 20));
+    let started = Instant::now();
+    let carriers = rewrite::one_sided(&mut rows, started.checked_add(time));
     for &(_, k) in &carriers {
         rows.constraints[k].body = rows.arena.add(ExprNode::Constant(0.0));
         (rows.constraints[k].sense, rows.constraints[k].rhs) = (ConstraintSense::Le, 0.0);
@@ -536,9 +607,8 @@ fn some_point(model: &ModelRepr, opts: &SolveOptions) -> Option<CheckedPoint> {
         return None;
     }
     rows.objective = rows.arena.add(ExprNode::Constant(0.0));
-    let time = opts.time_limit.map_or(SPARE_MAX, |t| SPARE_MAX.min(t / 20));
     let own = SolveOptions {
-        time_limit: Some(time),
+        time_limit: Some(time.saturating_sub(started.elapsed())),
         max_nodes: opts.max_nodes,
         interrupt: opts.interrupt.clone(),
         ..SolveOptions::default()
@@ -982,8 +1052,11 @@ fn spatial(
     local: &mut PounceLocal,
 ) -> Result<Solution, BuildRefusal> {
     let started = Instant::now();
+    let mut opts = opts.clone();
+    let smaller = closed_sides(model, &opts).map(|found| within(model, &found, &mut opts.start));
+    let model = smaller.as_ref().unwrap_or(model);
     let half = symmetry::halved(model, opts.time_limit.and_then(|t| started.checked_add(t)));
-    let mut own = remaining(opts, started);
+    let mut own = remaining(&opts, started);
     let Some(half) = half else {
         return solve_spatial_with(model, &own, Some(local));
     };
@@ -1116,6 +1189,47 @@ mod tests {
         }
     }
 
+    /// A point refutes a proof that there is none; it leaves any other answer's bound.
+    #[test]
+    fn a_point_against_a_proof_of_infeasibility() {
+        for (said, bound, then) in [
+            (SolveStatus::Infeasible, None, SolveStatus::Unresolved),
+            (SolveStatus::TimeLimit, Some(-1.0), SolveStatus::TimeLimit),
+        ] {
+            let mut s = unstarted(
+                &crate::kept::Kept::of(&Model::new(), None).split().0,
+                &SolveOptions::default(),
+            );
+            (s.status, s.bound, s.root_bound) = (said, bound, bound);
+            let p = CheckedPoint {
+                x: vec![1.0],
+                objective: 2.0,
+                excess: 5e-7,
+            };
+            let refuted = (said == SolveStatus::Infeasible).then_some(s.method);
+            fall_back(&mut s, p, &SolveOptions::default());
+            assert_eq!(s.refuted, refuted);
+            assert_eq!((s.status, s.bound, s.root_bound), (then, bound, bound));
+            assert_eq!((s.x, s.objective), (Some(vec![1.0]), Some(2.0)));
+        }
+    }
+
+    /// The point needs no tolerance, so the method that says there is none has a defect.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "called the model infeasible")]
+    fn a_wrong_proof_of_infeasibility_is_loud() {
+        let empty = crate::kept::Kept::of(&Model::new(), None).split().0;
+        let mut s = unstarted(&empty, &SolveOptions::default());
+        s.status = SolveStatus::Infeasible;
+        let p = CheckedPoint {
+            x: vec![1.0],
+            objective: 2.0,
+            excess: 0.0,
+        };
+        fall_back(&mut s, p, &SolveOptions::default());
+    }
+
     /// Linear rows alone give a point, whatever the objective is.
     #[test]
     fn a_point_to_fall_back_on() {
@@ -1213,6 +1327,7 @@ mod tests {
             local_iterations: 0,
             root_bound: None,
             infeasible_how: None,
+            refuted: None,
             solutions: usize::from(objective.is_some()),
         }
     }

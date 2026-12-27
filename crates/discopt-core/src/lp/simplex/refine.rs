@@ -710,18 +710,9 @@ pub fn scaled_dual_for_open_columns_csc(
     if !y.iter().all(|v| v.is_finite()) {
         return None;
     }
+    project_open_logicals(&mut y, c, col_ptr, row_idx, vals, n, l, u);
     let open_hi = |j: usize| u[j] >= REFINE_INF;
     let open_lo = |j: usize| l[j] <= -REFINE_INF;
-    for j in 0..n {
-        if col_ptr[j + 1] - col_ptr[j] != 1 || c[j] != 0.0 || open_hi(j) == open_lo(j) {
-            continue;
-        }
-        let p = col_ptr[j];
-        let r_j = -vals[p] * y[row_idx[p]];
-        if (open_hi(j) && r_j < 0.0) || (open_lo(j) && r_j > 0.0) {
-            y[row_idx[p]] = 0.0;
-        }
-    }
     let (mut t_lo, mut t_hi) = (0.0f64, 1.0f64);
     let mut any_open = false;
     for j in 0..n {
@@ -730,13 +721,7 @@ pub fn scaled_dual_for_open_columns_csc(
             continue;
         }
         any_open = true;
-        let (mut g, mut absg) = (0.0f64, 0.0f64);
-        for p in col_ptr[j]..col_ptr[j + 1] {
-            g += vals[p] * y[row_idx[p]];
-            absg += (vals[p] * y[row_idx[p]]).abs();
-        }
-        let nnz = (col_ptr[j + 1] - col_ptr[j]) as f64;
-        let m_j = 8.0 * (nnz + 2.0) * f64::EPSILON * (absg + c[j].abs());
+        let (g, m_j) = priced(&y, c, col_ptr, row_idx, vals, j);
         let c_j = c[j];
         if hi && lo {
             // A free column needs r_j == 0 exactly; scaling cannot arrange that
@@ -769,6 +754,120 @@ pub fn scaled_dual_for_open_columns_csc(
     }
     let t = t_hi.min(1.0);
     Some(y.iter().map(|v| t * v).collect())
+}
+
+/// Step 1 of [`scaled_dual_for_open_columns_csc`]: `y_i = 0` where the logical column of
+/// row `i` has a reduced cost on its open side.
+#[allow(clippy::too_many_arguments)]
+fn project_open_logicals(
+    y: &mut [f64],
+    c: &[f64],
+    col_ptr: &[usize],
+    row_idx: &[usize],
+    vals: &[f64],
+    n: usize,
+    l: &[f64],
+    u: &[f64],
+) {
+    for j in 0..n {
+        let (open_lo, open_hi) = (l[j] <= -REFINE_INF, u[j] >= REFINE_INF);
+        if col_ptr[j + 1] - col_ptr[j] != 1 || c[j] != 0.0 || open_hi == open_lo {
+            continue;
+        }
+        let p = col_ptr[j];
+        let r_j = -vals[p] * y[row_idx[p]];
+        if (open_hi && r_j < 0.0) || (open_lo && r_j > 0.0) {
+            y[row_idx[p]] = 0.0;
+        }
+    }
+}
+
+/// What [`dual_by_nudged_cost`] moves the cost of an open column by, relative to the largest
+/// cost: well above the simplex's dual tolerance of 1e-9, so a moved column ends with a
+/// reduced cost of the right sign.
+const NUDGE: f64 = 1e-6;
+
+/// `(A'y)_j`, and how far its sum may be off in the last bits, with `c_j`'s share.
+fn priced(
+    y: &[f64],
+    c: &[f64],
+    col_ptr: &[usize],
+    row_idx: &[usize],
+    vals: &[f64],
+    j: usize,
+) -> (f64, f64) {
+    let (mut g, mut absg) = (0.0f64, 0.0f64);
+    for p in col_ptr[j]..col_ptr[j + 1] {
+        g += vals[p] * y[row_idx[p]];
+        absg += (vals[p] * y[row_idx[p]]).abs();
+    }
+    let nnz = (col_ptr[j + 1] - col_ptr[j]) as f64;
+    (g, 8.0 * (nnz + 2.0) * f64::EPSILON * (absg + c[j].abs()))
+}
+
+/// A dual of `min c'x, A x = b, l <= x <= u` with the reduced cost of every open column on
+/// its safe side, where neither `y`, the dual of an optimal basis, nor its scaling
+/// ([`scaled_dual_for_open_columns_csc`]) has that (#2925). `None` if this finds none.
+///
+/// A basic column has reduced cost 0 only up to rounding, and one with an open side then
+/// leaves the Neumaier--Shcherbina bound infinite: `max x` over a triangle in `x, y >= 0`
+/// can end with the right optimum and no bound. Scaling cannot repair it when the cost of the
+/// column is itself on the open side, because it takes the reduced cost through 0. So the
+/// cost of these columns is moved to the safe side by a hair ([`NUDGE`]), `solve` solves
+/// that program (its optimal basis is nearly always the one at hand), and its dual is
+/// returned for the *original* cost: there the moved columns have the hair to spare.
+///
+/// Only a candidate. The bound holds for every dual, so this one can only make it weaker,
+/// by the hair times the columns' values. A column open on both sides needs exactly 0 and
+/// is not helped, and one whose reduced cost is 0 without rounding is left as it is: it
+/// may have a ray that any other cost would follow.
+#[allow(clippy::too_many_arguments)]
+pub fn dual_by_nudged_cost(
+    y: &[f64],
+    c: &[f64],
+    col_ptr: &[usize],
+    row_idx: &[usize],
+    vals: &[f64],
+    n: usize,
+    l: &[f64],
+    u: &[f64],
+    solve: impl FnOnce(&[f64]) -> Option<Vec<f64>>,
+) -> Option<Vec<f64>> {
+    let scale = c.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    if !(scale > 0.0 && scale.is_finite()) || !y.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let mut y = y.to_vec();
+    project_open_logicals(&mut y, c, col_ptr, row_idx, vals, n, l, u);
+    let mut cost = c.to_vec();
+    let mut moved = false;
+    for j in 0..n {
+        let (open_lo, open_hi) = (l[j] <= -REFINE_INF, u[j] >= REFINE_INF);
+        // The projection takes care of the logical columns, before and after.
+        let logical = col_ptr[j + 1] - col_ptr[j] == 1 && c[j] == 0.0;
+        if logical || !(open_lo || open_hi) {
+            continue;
+        }
+        let (g, margin) = priced(&y, c, col_ptr, row_idx, vals, j);
+        let reduced = c[j] - g;
+        if open_lo && open_hi {
+            if reduced != 0.0 {
+                return None;
+            }
+        } else if open_hi && reduced < margin {
+            cost[j] -= NUDGE * scale;
+            moved = true;
+        } else if open_lo && reduced > -margin {
+            cost[j] += NUDGE * scale;
+            moved = true;
+        }
+    }
+    if !moved {
+        return None;
+    }
+    let mut y = solve(&cost).filter(|y| y.iter().all(|v| v.is_finite()))?;
+    project_open_logicals(&mut y, c, col_ptr, row_idx, vals, n, l, u);
+    Some(y)
 }
 
 /// The primal-dual solution of a correction subproblem: `x` (length `n`) and the

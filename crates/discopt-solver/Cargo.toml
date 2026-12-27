@@ -19,6 +19,9 @@ discopt-core = { path = "../discopt-core", version = "0.2.0" }
 pounce-nl = "0.24.1"
 # `convex` is its conic solver (semidefinite cones), which `pounce-rs` links in any case.
 pounce-rs = { version = "0.24.1", features = ["convex"] }
+# The document POUNCE's own front ends write of a solve; `pounce-rs` links both in any case.
+pounce-solve-report = "0.24.1"
+serde_json = "1"
 # Exact arithmetic for the ray behind an "unbounded" answer; discopt-core's versions.
 num-rational = { version = "0.4", default-features = false, features = ["num-bigint-std"] }
 num-traits = "0.2"

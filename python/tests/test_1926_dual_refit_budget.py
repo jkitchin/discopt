@@ -82,6 +82,7 @@ def test_a_large_sparse_refit_runs_under_the_iteration_caps(monkeypatch):
     assert kw["max_iter"] == REFIT_MAX_TRF_ITER
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_the_continuous_solve_hands_the_refit_its_deadline(monkeypatch):
     import warnings
 

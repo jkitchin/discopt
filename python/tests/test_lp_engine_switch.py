@@ -181,6 +181,7 @@ def test_explicit_milp_backend_keyword_gets_no_fallback(clean_env):
     assert r.status == "error", (r.status, r.algorithm_route)
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_lp_auto_falls_back_to_highs_when_rust_errors(clean_env):
     import discopt.solver as S
 
@@ -262,6 +263,7 @@ def test_no_fallback_without_highspy(clean_env):
     assert _plain_milp().solve(time_limit=30).status == "error"
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_when_both_engines_error_the_rust_error_is_reported(clean_env):
     import discopt.solver as S
 
@@ -285,6 +287,7 @@ def test_empty_selector_values_mean_unset(clean_env):
     assert _lp_engine_falls_back("DISCOPT_LP_BACKEND", "DISCOPT_LP_MILP_BACKEND")
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_lp_primary_gets_the_caller_gap_tolerances(clean_env):
     import discopt.solver as S
 

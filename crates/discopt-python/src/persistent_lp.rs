@@ -8,9 +8,9 @@ use numpy::{PyArray1, PyReadonlyArray1};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
-use crate::lp_bindings::{
-    build_extended_basis, check_box_not_nan, parse_deadline, warm_lp_options,
-};
+use discopt_core::lp::simplex::one_lp::lp_options;
+
+use crate::lp_bindings::{build_extended_basis, check_box_not_nan, parse_deadline};
 
 #[pyclass(name = "PersistentLp", module = "discopt._rust")]
 pub struct PyPersistentLp {
@@ -91,7 +91,7 @@ impl PyPersistentLp {
                 "PersistentLp.solve: c must be finite, of length n",
             ));
         }
-        let opts = warm_lp_options(tol, max_iter, parse_deadline(time_limit_s)?, false);
+        let opts = lp_options(tol, max_iter, parse_deadline(time_limit_s)?, false);
         let inner = &mut self.inner;
         let sol = py.allow_threads(move || inner.solve(c, &opts));
         self.dual = sol.dual;

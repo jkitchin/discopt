@@ -171,6 +171,7 @@ def _duals_bits(r):
     return {k: np.asarray(v, np.float64).tobytes() for k, v in cd.items()}
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_vectorized_dual_matching_matches_reference_loop(monkeypatch):
     import discopt.solver as S
 

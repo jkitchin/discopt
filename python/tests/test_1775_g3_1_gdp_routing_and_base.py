@@ -95,6 +95,7 @@ def test_gdp_options_must_be_a_mapping():
         _gdp().solve(gdp_method="loa", gdp_options=[("iterlim", 3)], time_limit=10)
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_gdp_options_are_not_dropped_by_the_convex_kernel(monkeypatch):
     """Model.solve's convex-kernel shortcut returns without reaching solve_model;
     it must not take a solve that carries gdp_options (review of #1861). The

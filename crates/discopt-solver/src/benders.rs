@@ -114,6 +114,7 @@ impl<'a> Run<'a> {
             local_iterations: 0,
             root_bound: None,
             infeasible_how: None,
+            refuted: None,
         }
     }
 }
@@ -340,10 +341,12 @@ pub(crate) fn solve(
     first: BTreeSet<usize>,
 ) -> Result<Solution, BuildRefusal> {
     let mut run = Run::new(opts);
-    let mut check = PointCheck::new(model).map_err(|detail| BuildRefusal {
-        kind: RefusalKind::Function,
-        detail,
-    })?;
+    let mut check = PointCheck::new(model)
+        .map_err(|detail| BuildRefusal {
+            kind: RefusalKind::Function,
+            detail,
+        })?
+        .switched(opts.switched);
     let sign = sign(model);
     let split = split(model, &first, &BTreeSet::new()).ok_or_else(arrays)?;
     let mut b = Benders {
