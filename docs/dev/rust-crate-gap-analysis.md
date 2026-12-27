@@ -85,8 +85,8 @@ at 30 s. A point also feeds the sublevel box and the cutoff of section 3.
   models that have no point neither names one, on 26 that have one the assignments always contain the tree's optimum and the pump finds a point of 15. No time was measured.
 - **New (2026-12-26):** the nonconvex pump (`nonconvex_pump.rs`, after `_relax/nonconvex_pump.py`; D'Ambrosio, Frangioni, Liberti and Lodi 2010), whose projection is a MILP
   over the relaxation. This file said that nothing was missing here, and it was.
-- **New (#2925):** what the kernel's hooks did (#2894, #2892), which this file did not list. A node's point that nearly keeps the rows is offered as it is and is solved from with a small barrier (`near_points`); the searches near the best point are asked
-  for every 20 nodes and not at nodes 1, 2, 4, 8, ... alone (`near_often`); the first two of them are the pump's first projection and undercover, whose cover now tries other values where the first are refuted. A point is moved onto its rows before its value counts.
+- **New (#2925):** a node's point that nearly keeps the rows is offered as it is and is solved from with a small barrier (`near_points`, #2894). Undercover tries other values of its cover where the first are refuted. A point is moved onto its rows before its value counts.
+  One child of a node searched next while the gap is wide (`plunge`, #2892) is an option and off: it gives better points and worse bounds.
 - **Python only:** nothing that is known.
 
 ## 5. Convex and linear models
@@ -103,7 +103,7 @@ at 30 s. A point also feeds the sublevel box and the cutoff of section 3.
 
 ## 5a. Bounds, convexity and cuts of `_relax/`, module by module
 
-Each option is a switch of `Model::set_option` and, for `nl_spatial`, of `--with` and `--without`. `split_terms` is on by default, and so are the four of #2925 (`open_sides`, `plunge`, `near_points`, `near_often`, performance-plan section 274). The others are off.
+Each option is a switch of `Model::set_option` and, for `nl_spatial`, of `--with` and `--without`. `split_terms`, `open_sides` and `near_points` are on by default (the last two since #2925, performance-plan section 274). The others are off.
 
 Measured briefly (one run per arm, interleaved, 10 s, 2 at a time on a loaded machine, so only counts and large changes mean something): 46 models drawn from
 MINLPLib and, for `curvature` and `root_cuts`, 80 of its convex families. No proved value was off its reference in 371 comparisons.

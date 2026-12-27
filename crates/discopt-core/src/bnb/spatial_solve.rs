@@ -18,7 +18,7 @@
 
 use crate::bnb::feas_jump::feasibility_jump_rows;
 use crate::bnb::neighborhoods;
-use crate::bnb::nonconvex_pump::{nearest_whole, nonconvex_pump};
+use crate::bnb::nonconvex_pump::nonconvex_pump;
 use crate::bnb::point_check::{declared_bounds, operands, CheckedPoint, PointCheck, Region};
 use crate::bnb::pump::pump;
 use crate::bnb::root_cuts;
@@ -103,9 +103,6 @@ const HUNT_AGAIN_SHARE: f64 = 0.7;
 const NEAR_WORK: u64 = SECOND;
 const NEAR_NODES: usize = 200;
 const NEAR_MAX: Duration = Duration::from_secs(5);
-/// Most time of the one projection of the best point onto the rows, and of the undercover
-/// search that follows it (§274).
-const PROJECT_MAX: Duration = Duration::from_secs(2);
 /// The share of the work for all of them, which each one that finds nothing better halves.
 /// The clock only ends them past `NEAR_TIME` of the time, where the work is not what it is
 /// taken for.
@@ -426,14 +423,11 @@ pub struct Extra {
     /// itself where the model accepts it. Without it the spatial tree searches at nodes 1, 2,
     /// 4, 8, ... alone. On by default, as in the search this one replaced (#2925).
     pub near_points: bool,
-    /// One child of a node is searched next while the gap is wide ([`PlungeRule`], #2892). On
-    /// by default, as in the search this one replaced (#2925).
+    /// One child of a node is searched next while the gap is wide ([`PlungeRule`], #2892). Off
+    /// by default: it finds better points on some models, but the bound at the limit is worse on
+    /// more, and `lip` of MINLPLib loses its proof at 10 s (`docs/dev/performance-plan.md`,
+    /// section 274).
     pub plunge: bool,
-    /// The searches near the best point are asked for every [`NEAR_EVERY`] nodes. Without it
-    /// only where the tree offers a node's point, at nodes 1, 2, 4, 8, ...: two of them in the
-    /// 16,011 nodes and 30 s of `sfacloc2_3_95`. On by default, as in the search this one
-    /// replaced (#2925).
-    pub near_often: bool,
 }
 
 impl Default for Extra {
@@ -446,15 +440,14 @@ impl Default for Extra {
             root_cuts: false,
             log_space: false,
             near_points: true,
-            plunge: true,
-            near_often: true,
+            plunge: false,
         }
     }
 }
 
 impl Extra {
     /// The names of the methods, as options of the solver crate.
-    pub const NAMES: [&'static str; 9] = [
+    pub const NAMES: [&'static str; 8] = [
         "pattern_bounds",
         "open_sides",
         "curvature",
@@ -463,7 +456,6 @@ impl Extra {
         "log_space",
         "near_points",
         "plunge",
-        "near_often",
     ];
 
     /// The switch of the method called `name`.
@@ -477,7 +469,6 @@ impl Extra {
             "log_space" => Some(&mut self.log_space),
             "near_points" => Some(&mut self.near_points),
             "plunge" => Some(&mut self.plunge),
-            "near_often" => Some(&mut self.near_often),
             _ => None,
         }
     }
@@ -702,6 +693,7 @@ impl Points<'_> {
         let better = |p: &CheckedPoint| best.is_none_or(|b| sign * p.objective < b);
         if better(&p) {
             if let Some(clean) = self.check.cleaned(&p) {
+                self.note_tidy(&clean);
                 let size = p.objective.abs();
                 let gap = self.gap.1.max(self.gap.0 * size);
                 let cost = sign * (clean.objective - p.objective);
@@ -712,17 +704,22 @@ impl Points<'_> {
                 }
             }
         }
+        self.note_tidy(&p);
         let value = sign * p.objective - self.offset;
-        let worse = |b: &CheckedPoint| sign * p.objective < sign * b.objective;
-        if p.excess <= TIDY && self.tidy.as_ref().is_none_or(worse) {
-            self.tidy = Some(p.clone());
-        }
         if better(&p) {
             self.best = Some(p);
             self.count += 1;
             self.note();
         }
         Some(value)
+    }
+
+    /// Keep `p` as the tidy point if it is one and the best of them.
+    fn note_tidy(&mut self, p: &CheckedPoint) {
+        let worse = |b: &CheckedPoint| self.sign * p.objective < self.sign * b.objective;
+        if p.excess <= TIDY && self.tidy.as_ref().is_none_or(worse) {
+            self.tidy = Some(p.clone());
+        }
     }
 
     /// Put the tidy point in the place of a better one that owes its lead to a tolerance, if
@@ -765,8 +762,6 @@ pub(super) struct LocalSearch<'a, S: LocalSolver + ?Sized = dyn LocalSolver + 'a
     hunted: bool,
     /// [`Extra::near_points`].
     near_points: bool,
-    /// Whether [`Self::project`] and [`Self::undercover`] have run.
-    projected: bool,
     /// [`Self::hunt_again`] too.
     hunted_again: bool,
     /// Asked at the end of it.
@@ -843,7 +838,6 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
             relaxed: None,
             hunted: false,
             near_points: false,
-            projected: false,
             hunted_again: false,
             finder: None,
             near: Duration::ZERO,
@@ -973,15 +967,7 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
         let end = self
             .deadline
             .map_or(begun + NEAR_MAX, |d| d.min(begun + NEAR_MAX));
-        let once = !std::mem::replace(&mut self.projected, true);
-        let better = if once {
-            // By the clock, as when it was measured (§274): it has no work limit of its own.
-            let left = (self.deadline).map_or(PROJECT_MAX, |d| d.saturating_duration_since(begun));
-            let end = end.min(begun + PROJECT_MAX.min(left.mul_f64(NEAR_SHARE)));
-            let near = self.project(end, points);
-            let linear = self.undercover(end, points);
-            near.into_iter().chain(linear).reduce(f64::min)
-        } else if !self.assignments(x).is_empty() {
+        let better = if !self.assignments(x).is_empty() {
             self.enumerate(x, end, NEAR_WORK, points)
         } else if self.integer.contains(&true) {
             self.sub_search(x, incumbent, end, points)
@@ -993,13 +979,8 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
         let took = begun.elapsed();
         self.spent = spent + took;
         let better = better.is_some_and(|v| v < incumbent);
-        if once {
-            // It has its own time: charged to the others, it delays the first of them.
-            self.improvements += usize::from(better);
-        } else {
-            self.near_work += self.work().saturating_sub(before);
-            self.near_done(took, better);
-        }
+        self.near_work += self.work().saturating_sub(before);
+        self.near_done(took, better);
         if !better {
             return None;
         }
@@ -1248,7 +1229,7 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
             return None;
         }
         self.calls += 1;
-        let found = self.local((x0, lo, hi), effort);
+        let found = self.local((x0, lo, hi), effort, false);
         points.offer(&found?)
     }
 
@@ -1364,15 +1345,6 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
         let mut random = self.random;
         let mut judge = |x: &[f64]| self.complete(x, end, points);
         pump(&spec, &open, &mut || draw(&mut random), stop, &mut judge)
-    }
-
-    /// The integers of the relaxation nearest to the point without integrality, by
-    /// [`nearest_whole`], and a local solve with them.
-    fn project(&mut self, end: Instant, points: &mut Points) -> Option<f64> {
-        let x = self.relaxed.clone()?;
-        let spec = build_spatial_spec(self.model, &self.lo, &self.hi, Some(end));
-        let whole = nearest_whole(&spec.ok()?.spec, &self.unfixed(), &x, end)?;
-        self.complete(&whole, end, points)
     }
 
     /// Integers of the relaxation near the model's rows, by [`nonconvex_pump`], and a local
@@ -1588,7 +1560,7 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
             ..self.effort(now)?
         };
         let (lo, hi) = (self.lo.clone(), self.hi.clone());
-        let x = self.local((&x0, &lo, &hi), effort);
+        let x = self.local((&x0, &lo, &hi), effort, false);
         self.calls += 1;
         self.charge(now, before, false);
         self.relaxed = x.filter(|x| x.iter().all(|v| v.is_finite()));
@@ -1638,7 +1610,7 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
         if (0..x.len()).any(|j| self.integer[j] && !start[j].is_finite()) {
             let (now, before) = (Instant::now(), self.work());
             let effort = self.effort(now)?;
-            let found = self.local((&x, &lo, &hi), effort);
+            let found = self.local((&x, &lo, &hi), effort, false);
             self.calls += 1;
             self.charge(now, before, false);
             let found = found.filter(|y| y.iter().all(|v| v.is_finite()))?;
@@ -1649,14 +1621,8 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
         self.improve_near(&x, false, None, points).map(|(v, _)| v)
     }
 
-    /// One call of the solver from `x0` inside `lo..hi`.
-    fn local(&mut self, call: (&[f64], &[f64], &[f64]), effort: Effort) -> Option<Vec<f64>> {
-        self.local_from(call, effort, false)
-    }
-
-    /// [`Self::local`], from a point that nearly keeps the rows when `near`
-    /// ([`LocalSolver::solve_near`]).
-    fn local_from(
+    /// One call of the solver from `x0` inside `lo..hi`, `near` as [`LocalSolver::solve_near`].
+    fn local(
         &mut self,
         (x0, lo, hi): (&[f64], &[f64], &[f64]),
         effort: Effort,
@@ -1828,8 +1794,9 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
         if near {
             // The point as it is, its integers rounded. It ends the search where the gap is
             // closed, so the local solve still follows: it is the least value beside it.
-            if let Some(value) = points.offer_moved(x).filter(|&v| beats(v, incumbent)) {
-                taken = Some((value, points.best.as_ref()?.x.clone()));
+            // The best point can be one that was found before it, so its value goes with it.
+            if points.offer_moved(x).is_some_and(|v| beats(v, incumbent)) {
+                taken = Some((points.value()?, points.best.as_ref()?.x.clone()));
             }
         }
         if taken.is_some() && self.integer.iter().all(|&i| i) {
@@ -1846,7 +1813,7 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
             (lo[j], hi[j]) = (x0[j], x0[j]);
         }
         self.calls += 1;
-        let found = self.local_from((&x0, &lo, &hi), effort, near);
+        let found = self.local((&x0, &lo, &hi), effort, near);
         let best = taken.as_ref().map(|t| t.0).or(incumbent);
         let better = found.and_then(|y| {
             let value = points.offer(&y)?;
@@ -2199,7 +2166,7 @@ pub fn solve_spatial_with(
         },
         plunge_min_gap: PLUNGE_GAP,
         plunge_max_quot: PLUNGE_QUOT,
-        lns_hook_every: if opts.extra.near_often { NEAR_EVERY } else { 0 },
+        lns_hook_every: NEAR_EVERY,
         deterministic: opts.trial,
         ..default_tree_config(&build.spec)
     };
@@ -2219,9 +2186,7 @@ pub fn solve_spatial_with(
             }
             let s = &mut *s.borrow_mut();
             s.nodes = c.node_count;
-            let mut points = points.borrow_mut();
-            points.best.as_ref()?;
-            s.near_node(c.x, c.incumbent?, &mut points)
+            s.near_node(c.x, c.incumbent?, &mut points.borrow_mut())
         }
     });
     let mut monitor = Monitor::new(opts);
@@ -2787,12 +2752,11 @@ mod tests {
     }
 
     /// All assignments give what the tree proves, and nothing where there is nothing. The
-    /// pump finds a point of more than half of the models, and the integers nearest to a
-    /// point of the relaxation and the cover held near one do for some, and all only of
-    /// those that have one.
+    /// pump finds a point of more than half of the models, and the cover held near a point for
+    /// some, and both only of those that have one.
     #[test]
     fn assignments_and_the_pump_against_the_tree() {
-        let (mut empty, mut found) = (0, [0; 3]);
+        let (mut empty, mut found) = (0, [0; 2]);
         for seed in 1..=60 {
             let m = small(seed);
             let whole = solve(&m);
@@ -2818,14 +2782,13 @@ mod tests {
                 search.relaxed = Some(vec![0.6, 1.0, 1.4, 1.0]);
                 let found = match kind {
                     0 => search.pump(end, end, &mut points),
-                    1 => search.project(end, &mut points),
-                    2 => search.undercover(end, &mut points),
+                    1 => search.undercover(end, &mut points),
                     _ => search.enumerate(&[1.0; 4], end, u64::MAX, &mut points),
                 };
                 assert_eq!(found, points.value());
                 found
             };
-            let (all, others) = (run(3), [run(0), run(1), run(2)]);
+            let (all, others) = (run(2), [run(0), run(1)]);
             match whole.status {
                 SolveStatus::Optimal => {
                     let best = whole.objective.unwrap();
@@ -2843,13 +2806,13 @@ mod tests {
                 }
                 other => {
                     assert_eq!((other, all), (SolveStatus::Infeasible, None));
-                    assert_eq!(others, [None; 3]);
+                    assert_eq!(others, [None; 2]);
                     empty += 1;
                 }
             }
         }
         assert!(empty > 5 && 2 * found[0] > 60 - empty, "{empty} {found:?}");
-        assert!(found[1] > 5 && found[2] > 5, "{found:?}");
+        assert!(found[1] > 5, "{found:?}");
     }
 
     /// #2925: a point the model accepts as it is does not end the search beside it: that of
@@ -3033,7 +2996,7 @@ mod tests {
             let mut search = LocalSearch::new(&m, &mut worker, unit.clone(), None);
             for _ in 0..5 {
                 let effort = search.effort(Instant::now()).unwrap();
-                search.local((&unit.0, &unit.0, &unit.1), effort);
+                search.local((&unit.0, &unit.0, &unit.1), effort, false);
             }
             assert_eq!(worker.asked, expected);
         }
@@ -3114,7 +3077,6 @@ mod tests {
             let mut search = LocalSearch::new(&m, &mut worker, root_box(&m, None).unwrap(), None);
             search.started = Instant::now() - Duration::from_secs(3600);
             search.nodes = 3000;
-            search.projected = true; // the one projection (#2925) is not charged as work
             let at = points.value();
             let found = search.during(&start, at, &mut points);
             assert_eq!(search.near_work > 0, searched, "{start:?} {found:?}");
@@ -3179,7 +3141,6 @@ mod tests {
             search.started = Instant::now() - Duration::from_secs(3600);
             search.nodes = 3000;
             search.near = Duration::from_secs(3600).mul_f64(share);
-            search.projected = true; // the one projection (#2925) is not charged as work
             let at = points.value().unwrap();
             search.near_node(&[0.0; 2], at, &mut points);
             assert_eq!(search.near_work > 0, searched, "{share}");

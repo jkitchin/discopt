@@ -32528,7 +32528,7 @@ No value differs by more than the gap. The infeasible ones take 0.01 to 0.03 s, 
 
 ## 274. #2925: what the route before the crate had and the crate lacked (2026-12-26)
 
-24 MINLPLib models were certified at 30 s with `DISCOPT_SPATIAL_CRATE=0` and open by default. Linux, 4 cores, one thread a solve, three at a time. "Before" is `9284cb1` unless a line says `168eff0`, the `main` that was merged later.
+24 MINLPLib models were certified at 30 s with `DISCOPT_SPATIAL_CRATE=0` and open by default. Linux, 4 cores, one thread a solve, three at a time. "Before" is `main` at `419a1c9`, which has the budgets in work of section 272, unless a line names an older one.
 
 ### 274.1 Causes and fixes
 
@@ -32541,35 +32541,60 @@ No value differs by more than the gap. The infeasible ones take 0.01 to 0.03 s, 
 | A quadratic that is convex but for rounding went to the spatial search | `_convex_but_for_rounding` leaves it to the convex routes | `watercontamination0202r` |
 | No row for an equality times a variable that meets a whole sum | `equality_form_rlt`, as section 231 (W9) has it in Python | `forest` |
 | Products began with any factor | integers first, one column for a pair that begins several products | `sfacloc2_*` |
-| Fewer searches for points, and no plunging | `near_points`, `near_often`, `plunge`, as #2894 and #2892 have them in Python | `kall_diffcircles_6`, `sfacloc2_*` |
+| No search from a node's point because it nearly keeps the rows | `near_points`, as #2894 has it in Python | none by itself, see 274.3 |
 
 ### 274.2 The 24
 
-Through `Model.solve()` at 30 s, on the code merged with `168eff0`: 20 certified, against 1 on `168eff0` itself. Open are `sfacloc2_4_90`, `sfacloc2_3_90`, `wastewater15m2` and `unitcommit2`. On this machine they are open at 30 s with the crate off too, and at 60 s both routes prove
-all four (28 to 57 s; run before the merge). So none of the 24 is open for a reason that the earlier route had solved.
+Through `Model.solve()` at 30 s, on the code rebased on `fafc96c`: 19 certified in one run, and `gastrans582_warm31_95`, open in it, in 21 to 22 s in 3 repeats of 3. `168eff0` certified 1. Open are `sfacloc2_4_90`, `sfacloc2_3_90`, `wastewater15m2` and `unitcommit2`. On this machine they were open at 30 s with the
+crate off too, and at 60 s both routes proved all four (28 to 57 s, measured on `9284cb1` plus this change). So none of the 24 is open for a reason that the earlier route had solved.
 
-### 274.3 Panel
+### 274.3 Panel, option by option
 
-From the command line, before the merge, values compared with `minlplib.solu`:
+From the command line on the merged code, one thread, three at a time, the arms of a model after each other in random order, values and bounds compared with `minlplib.solu`. "Clearly" is by more than 0.01 of the relative gap to the best known value. No arm has a wrong value or bound (273 and 1,047 comparisons, `main` against the branch).
 
-| models | limit | proved: before, now | lost | nodes, now over before, where both prove | mean primal gap | mean bound gap |
-|---|---|---|---|---|---|---|
-| 400 nonconvex ones drawn at random (files under 300 kB) | 10 s | 184, 191 | 1 (`lip`, at the limit in both) | 1.02 | 0.192, 0.175 | 0.284, 0.274 |
-| the 94 whose products change, order of factors only | 15 s | 40, 41 | 0 | 1.01 | 0.157, 0.156 | 0.443, 0.434 |
+| models, limit | proved: `main`, now | lost | mean bound gap | mean primal gap | bound clearly better, worse |
+|---|---|---|---|---|---|
+| 74 in the repo, 10 s | 58, 59 | 0 | 0.082, 0.068 | 0.074, 0.074 | 2, 1 |
+| 288 of the 400 drawn at random (files under 300 kB), 10 s | 138, 143 | 0 | 0.286, 0.269 | 0.161, 0.157 | 10, 3 |
 
-None of 1,766 values and bounds is wrong. The bound at the limit is better on 32 of the 400 and worse on 84: plunging leaves the node with the smallest bound for later, the same trade as in #2892.
+The run over the 400 was ended after 288 for time. An earlier one over all of them, before the budgets of section 272 and against `168eff0`, had 189 and 196 proved, none lost, 23 bounds clearly better and 9 worse.
 
-One option off at a time, first 150 of the 400: 66 proved with all, 63 before. Without `near_points` 67, `near_often` 67, `open_sides` 65, `plunge` 65; the mean primal gap is 0.182 with all, 0.189 to 0.204 without one of them, 0.216 before.
+Each option off in turn (`plunge`, which is off, on in turn). The third column is of 15 models of this issue or its neighbours, at 20 s, and `lip`; `main` proves 6 of these 16 and the branch 15.
 
-**Decision:** on by default. Nothing wrong and one proof lost at the edge of the limit (bar 1), more proved and better points (bar 2). `Model::set_option` turns each of the four options off; the two row rules have their switches, `DISCOPT_RLT_LINEQ_FORMS=0` and `DISCOPT_KERNEL_MULTILINEAR_SPLIT=0`.
+| option | 74 in the repo: proved, bound gap (59 and 0.0679 with the defaults) | proved only with it, of the 16 |
+|---|---|---|
+| `open_sides` off | 58, 0.0825 | `ex8_5_1`, `_2`, `_3`, `_5`, `_6` |
+| dual by a moved cost off (a separate build, it has no switch) | 59, 0.0680 | `st_qpc-m0` |
+| `DISCOPT_KERNEL_MULTILINEAR_SPLIT=0` | 59, 0.0682 | `sfacloc2_3_95` |
+| `DISCOPT_KERNEL_HALF_OPEN_RANGE=0` | 59, 0.0680 | `chenery` |
+| `DISCOPT_RLT_LINEQ_FORMS=0` | 59, 0.0680 | none; `forest` through `Model.solve()`: 17 s with, open at 30 s without, 2 repeats each |
+| `near_points` off | 59, 0.0675 | none |
+| `plunge` on | 59, 0.0723 | none |
+
+**Decision.** `open_sides`, the moved cost and the three switches stay on: each proves models that nothing else here does, and none is worse than the spread. `near_points` is neutral on both sets, but on the 288 without it 141 are proved and not 143 (`crudeoil_lee1_05` and `kall_diffcircles_10`, both after 9 s of 10), with the same bound gap: on, as in the kernel route.
+
+**`plunge` is off.** The first version of this change had it on, and the panel of that version (400 models on `9284cb1`) had 32 bounds better and 84 worse. Those 84 again, on the first merge with `main`:
+
+| 80 of the 84 with a best known value, 10 s | bound clearly better, worse | mean bound gap | mean primal gap |
+|---|---|---|---|
+| `main` | | 0.349 | 0.234 |
+| `main` again | 5, 2 | 0.346 | 0.241 |
+| with `plunge` | 1, 27 | 0.366 | 0.211 |
+| the same again | 3, 25 | 0.364 | 0.202 |
+| without `plunge` | 3, 10 | 0.356 | 0.256 |
+
+So plunging gives better points and pays with the bound, beyond the spread, and `lip` lost its proof at 10 s with it. It was not the whole cause: these 84 were chosen for being worse, and 10 are without it too. On the 400 as a whole that does not show.
+Before the budgets of section 272 `tricp` and `kall_diffcircles_10` were proved only with it; now they are without. It can be the default when its rule for when to stop costs no bound.
 
 ### 274.4 Tried and left out, and retracted
 
+- *Searches near the best point every 20 nodes (`near_often`), and one projection of the pump and one undercover before them.* Section 272 has the first, every 25 nodes, and the second was never measured by itself. Both are gone, and `sfacloc2_3_95`, which they were for, is proved in 12 s without.
 - *Not beside an end that stands for "no bound".* The range of a product with an open factor also took 9.999e19 for a bound. As a coefficient of the node's rows it cost 33,127 pivots instead of 1,074 on `min x exp(x) + cos y + z^3 - z^2`, and the proof. An end from 1e15 on now counts as open.
 - *A gap below the tolerance.* With every point moved onto its rows a gap of 1e-9 cannot be closed: the tree keeps its rows to a tolerance as well. A point counts as it is where the move costs more than such a gap and at most 1e-6.
 - *On `forest`:* more rounds of root probing, probing every column, and the weak safe bound as the cause. The equality rows are the whole difference; an earlier note in this work, that they account for almost nothing, was wrong.
+- *Retracted:* that both first points of `sfacloc2_3_95` came from undercover. Undercover gave 27.1, and the 16.4613 came from the nonconvex pump.
 - *On `sfacloc2`:* the kernel's presolve as the cause of the node gap, a larger share for the searches near the best point, and searches of 50 nodes.
 
 ### 274.5 Not measured
 
-The full corpus was not run again, so the number of models that SCIP proves and discopt does not is still the 75 of `86e3903`. The panel of 274.3 was not repeated after the merge; the test suites and the 24 were.
+The full corpus was not run again, so the number of models that SCIP proves and discopt does not is still the 75 of `86e3903`. The panel of 274.3 was not repeated after the rebase on `fafc96c` (#2934), which changes the routes of LPs and geometric programs; the 24 and the tests were.

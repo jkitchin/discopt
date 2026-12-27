@@ -46405,9 +46405,9 @@ def _crate_class_of(model: Model, takes: Collection[str]) -> tuple[str, ...]:
     others, and these and ``spatial`` leave a geometric program, which is convex in the
     logarithms, to ``geometric``, and a function the caller named with
     ``register_function`` to the relaxation that uses its envelope: the crate sees only its
-    terms. A constant objective asks for a point and nothing else (#2925): the earlier
-    routes end at the first one their finders verify, which ``spatial`` would ask for only
-    after its own search (section 274).
+    terms. A model with a constant objective asks for a point and nothing else (#2925), and
+    ``spatial`` leaves it to the earlier routes: they end at the first point their finders
+    verify, and it would ask for one only after its own search (section 274).
     """
     from discopt._relax.problem_classifier import ProblemClass, classify_problem
     from discopt.gp import classify_gp, implied_positive_gp
@@ -46430,13 +46430,13 @@ def _crate_class_of(model: Model, takes: Collection[str]) -> tuple[str, ...]:
         asked.append("convex")
     if not (continuous and {"continuous", "geometric"} & set(takes) or "spatial" in takes):
         return tuple(asked)
-    if _scalar_constant_objective(model) is not None or _names_a_registered_function(model):
+    if _names_a_registered_function(model):
         return tuple(asked)
     if continuous and (classify_gp(model) is not None or implied_positive_gp(model) is not None):
         return ("geometric",) if "geometric" in takes else ()
     if continuous and "continuous" in takes:
         asked.append("continuous")
-    if "spatial" in takes:
+    if "spatial" in takes and _scalar_constant_objective(model) is None:
         asked.append("spatial")
     return tuple(asked)
 

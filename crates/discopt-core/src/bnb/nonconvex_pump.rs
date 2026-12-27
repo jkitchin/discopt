@@ -185,32 +185,6 @@ pub(super) fn nonconvex_pump<T>(
     None
 }
 
-/// The first projection alone: a point of the relaxation whose `integers` are whole and near
-/// to those of `x`. For a search that has a point already and wants another (#2925).
-pub(super) fn nearest_whole(
-    spec: &SpatialKernelSpec,
-    integers: &[usize],
-    x: &[f64],
-    until: Instant,
-) -> Option<Vec<f64>> {
-    let ends: Vec<(f64, f64)> = (integers.iter())
-        .map(|&j| whole_ends(spec.global_lo[j], spec.global_hi[j]))
-        .collect();
-    if ends.iter().any(|e| e.0 > e.1) {
-        return None;
-    }
-    let own = Integers {
-        at: integers,
-        ends,
-        left_out: Vec::new(),
-        known: HashSet::new(),
-    };
-    let mut y = project(spec, &own, x, until)?;
-    y.truncate(spec.n_orig);
-    integers.iter().for_each(|&j| y[j] = y[j].round());
-    Some(y)
-}
-
 /// The point of the relaxation with whole integers nearest to `x`, by the sum of the
 /// distances, or one that is near.
 fn project(

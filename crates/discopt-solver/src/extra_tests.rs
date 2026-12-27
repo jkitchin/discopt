@@ -417,8 +417,7 @@ const CURVATURE: Extra = Extra {
     root_cuts: false,
     log_space: false,
     near_points: true,
-    plunge: true,
-    near_often: true,
+    plunge: false,
 };
 
 /// Rows that only the Hessian or the set they describe shows to be convex, with integers: the

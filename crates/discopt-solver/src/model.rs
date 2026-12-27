@@ -1620,8 +1620,7 @@ impl Model {
     /// | `root_cuts` | 0 | 1 cuts the relaxation of a nonconvex model before its tree |
     /// | `log_space` | 0 | 1 searches sums of products of powers in the logarithms first |
     /// | `near_points` | 1 | 0 starts no local search because the relaxation's point is nearly feasible |
-    /// | `plunge` | 1 | 0 always goes to the node with the best bound next, in the spatial search |
-    /// | `near_often` | 1 | 0 searches near the best point only at nodes 1, 2, 4, 8, ... of the spatial search |
+    /// | `plunge` | 0 | 1 goes on with a child of the last node while the gap is wide, in the spatial search |
     /// | `relaxation` | `off` | what a nonconvex model is tried with before the search, see below |
     /// | `nlp.NAME` | POUNCE's | the option `NAME` of the NLP solver, a number or a word |
     ///

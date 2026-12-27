@@ -811,6 +811,10 @@ impl PounceLocal {
         for r in defaults {
             r.map_err(|e| e.message)?;
         }
+        if self.near_start.get() {
+            let set = options.set_numeric_value("mu_init", NEAR_MU, true, true);
+            set.map_err(|e| e.message)?;
+        }
         for (name, value) in self.warm.iter().flat_map(|d| warm_options(d.barrier)) {
             let set = options.set_from_text(name, &value, true);
             set.map_err(|e| e.message)?;
@@ -818,10 +822,6 @@ impl PounceLocal {
         if let Some(most) = effort.iterations {
             let most = i32::try_from(most).unwrap_or(i32::MAX);
             let set = options.set_integer_value("max_iter", most, true, true);
-            set.map_err(|e| e.message)?;
-        }
-        if self.near_start.get() {
-            let set = options.set_numeric_value("mu_init", NEAR_MU, true, true);
             set.map_err(|e| e.message)?;
         }
         for (name, value) in &self.options {
