@@ -277,8 +277,10 @@ The release procedure that produces these entries is documented in
     32 instead of 25 of the 74 models in the repository in 8 s, and 21 instead of 3 of 48 random ones in 6 s.
     `DISCOPT_AFFINE_PRODUCT_PARTITION=0` turns the refinement of products off.
 - **Every way of solving a model keeps `time_limit`.** Of 195 runs of 43 methods on models that take longer than their
-  limit, 17 returned more than 1.6 s after a limit of 1 s, the latest after 41 s. Of 1,888 runs at eight
-  limits from 0.1 to 12 s one still did, by 0.03 s, and its cause is fixed as well.
+  limit, 17 returned more than 1.6 s after a limit of 1 s, the latest after 41 s. Of 2,360 runs at eight
+  limits from 0.1 to 12 s one still did, by 0.03 s, and its cause is fixed as well. The presolve of the Rust MILP engine
+  took 1.7 s for 300 dense rows of 3,000 columns, so that `milp_backend="native"` was late from the second solve of a process on.
+  It takes 0.02 s now.
   - Dense models (`exp(A @ x)`, `x @ Q @ x` with hundreds of columns) kept every method busy with their derivatives or their
     matrices. Several are now solved where they only ended late: a convex QP with 2,500 columns in 19 s, two matrices of
     600 rows in 4 s.
