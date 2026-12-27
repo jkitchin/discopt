@@ -971,9 +971,9 @@ fn iv_pow(a: Iv, n: i32) -> Iv {
     }
 }
 
-const EVERYTHING: Iv = (f64::NEG_INFINITY, f64::INFINITY);
+pub(super) const EVERYTHING: Iv = (f64::NEG_INFINITY, f64::INFINITY);
 
-fn iv_exp(a: Iv) -> Iv {
+pub(super) fn iv_exp(a: Iv) -> Iv {
     (lib_down(a.0.exp()).max(0.0), lib_up(a.1.exp()))
 }
 

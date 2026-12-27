@@ -20,6 +20,14 @@
 //! line rejects a point whose small residual sits on a nearly flat row and is
 //! really far from feasible (#1254).
 //!
+//! Both lines read the row off its tangent, and the tangent says nothing at the edge of a
+//! domain or across a pole. At `x + y = 1e-9` the slope of `log(x + y)` is `1e9`, and at
+//! `u = -1e-7` that of `1 / u` is `1e14`: a row that asks for `-1` where the logarithm is
+//! `-20.7`, or for `1 / u >= 0.1`, would hold. A curved row that misses by more than `1e-6`
+//! of its right-hand side is therefore enclosed over the moves of `1e-6 max(1, |x_j|)` on the
+//! point's side of every pole, and fails where all of the enclosure misses
+//! ([`PointCheck::out_of_reach`]; #2942).
+//!
 //! No move repairs a row over integers and fixed columns alone, nor one whose columns are at
 //! the bounds that stop them, and one rounding of `336933.306` is `5.8e-11`: held to `1e-12`,
 //! the solution of `0.2 x == ...` misses its own row, and so does `x = 600000` in
@@ -37,8 +45,14 @@
 //! search and AMPL take it. Floating point goes on past `1 / 0` and `log 0`, to a finite
 //! `max(1 / x, -5)` at `x = 0` that is also another number for `x = -0`.
 
-use crate::bnb::spatial_build::{var_leaf, Func};
-use crate::expr::{BinOp, ConstraintSense, ExprId, ExprNode, MathFunc, ModelRepr, UnOp, VarType};
+use crate::bnb::elementary::{tan_branch_ends, Elementary};
+use crate::bnb::mccormick_patch::Univariate;
+use crate::bnb::spatial_build::{
+    atom_range, iv_add, iv_call, iv_exp, iv_log, iv_mul, iv_power, var_leaf, Func, Iv, EVERYTHING,
+};
+use crate::expr::{
+    BinOp, ConstraintSense, ExprArena, ExprId, ExprNode, MathFunc, ModelRepr, UnOp, VarType,
+};
 use crate::lp::roundoff::{two_prod, two_sum, Sum};
 use crate::presolve::fbbt::{forward_propagate_counted, reduce_count_table, FwdScratch, Interval};
 
@@ -97,6 +111,10 @@ pub struct PointCheck<'m> {
     grad: Vec<f64>,
     /// The roots that hold a node without a value for some operands.
     partial: Vec<usize>,
+    /// Whether a root holds a function, a divisor or a power that is no polynomial.
+    curved: Vec<bool>,
+    /// By [`PointCheck::out_of_reach`].
+    near: Vec<Iv>,
     /// For [`PointCheck::enclosures`].
     counts: Option<Vec<Option<usize>>>,
     boxes: Vec<Interval>,
@@ -193,6 +211,24 @@ fn is_partial(node: &ExprNode) -> bool {
             func,
             Log | Log2 | Log10 | Sqrt | Entropy | Log1p | Atanh | Asin | Acos | Acosh
         ),
+        _ => false,
+    }
+}
+
+/// Whether the node is a function, or a quotient or power that is no polynomial of its operands.
+fn is_curved(arena: &ExprArena, node: &ExprNode) -> bool {
+    let value = |t: ExprId| match arena.get(t) {
+        ExprNode::Constant(v) => Some(*v),
+        ExprNode::ConstantArray(v, _) | ExprNode::Parameter { value: v, .. } => Some(v[0]),
+        _ => None,
+    };
+    match node {
+        ExprNode::BinaryOp { op, right, .. } => match op {
+            BinOp::Div => value(*right).is_none(),
+            BinOp::Pow => value(*right).is_none_or(|p| p < 0.0 || p.fract() != 0.0),
+            _ => false,
+        },
+        ExprNode::FunctionCall { .. } => true,
         _ => false,
     }
 }
@@ -300,6 +336,8 @@ impl<'m> PointCheck<'m> {
         let is = |k: &usize| is_partial(model.arena.get(ExprId(*k)));
         let partial = (0..order.len()).filter(|&r| order[r].iter().any(is));
         let partial = partial.collect();
+        let is = |k: &usize| is_curved(&model.arena, model.arena.get(ExprId(*k)));
+        let curved = order.iter().map(|all| all.iter().any(is)).collect();
         Ok(PointCheck {
             model,
             lb,
@@ -314,6 +352,8 @@ impl<'m> PointCheck<'m> {
             adj: vec![0.0; n_nodes],
             grad: vec![0.0; n],
             partial,
+            curved,
+            near: vec![EVERYTHING; n_nodes],
             counts: None,
             boxes: Vec::new(),
             scratch: FwdScratch::new(),
@@ -431,8 +471,105 @@ impl<'m> PointCheck<'m> {
             let columns = self.gradient(i + 1);
             let terms = columns.into_iter().map(|j| (self.grad[j] * x[j]).abs());
             let scale = terms.fold(rhs.abs().max(1.0), |m, t| if t <= m { m } else { t });
-            missed > ABS_TOL * scale
+            missed > ABS_TOL * scale || self.out_of_reach(i, x)
         })
+    }
+
+    /// Whether row `i` holds at no point near `x`, by the enclosure of its body over the moves
+    /// of `ABS_TOL max(1, |x_j|)` in the bounds, on the side of every pole that `x` is on. The
+    /// row misses by more than `ABS_TOL max(1, |rhs|)` at all of them. Never so for a
+    /// polynomial, whose tangent is right to the size of the move. After [`Self::value`] and
+    /// [`Self::correct`] at `x`.
+    fn out_of_reach(&mut self, i: usize, x: &[f64]) -> bool {
+        let r = i + 1;
+        let c = &self.model.constraints[i];
+        if !self.curved[r] {
+            return false;
+        }
+        for at in 0..self.order[r].len() {
+            let k = self.order[r][at];
+            self.near[k] = match self.column[k] {
+                Some(j) if self.is_int[j] => (x[j], x[j]),
+                Some(j) => {
+                    let move_ = ABS_TOL * x[j].abs().max(1.0);
+                    // In the bounds, or no further out than the point is.
+                    let (l, u) = (self.lb[j].min(x[j]), self.ub[j].max(x[j]));
+                    ((x[j] - move_).max(l), (x[j] + move_).min(u))
+                }
+                None => self.range_near(self.model.arena.get(ExprId(k))),
+            };
+        }
+        let (lo, hi) = self.order[r]
+            .last()
+            .map_or((0.0, 0.0), |&root| self.near[root]);
+        let tol = ABS_TOL * c.rhs.abs().max(1.0);
+        let over = lo - c.rhs > tol;
+        let under = c.rhs - hi > tol;
+        match c.sense {
+            ConstraintSense::Le => over,
+            ConstraintSense::Ge => under,
+            ConstraintSense::Eq => over || under,
+        }
+    }
+
+    /// The range of `node` over those of its operands in [`Self::near`], where it has a value
+    /// and on the side of its pole that the point of [`Self::value`] is on.
+    fn range_near(&self, node: &ExprNode) -> Iv {
+        let of = |t: ExprId| self.near[t.0];
+        // The part of a divisor on the point's side of 0.
+        let beside = |t: ExprId| match (of(t), self.high[t.0]) {
+            ((lo, hi), v) if lo < 0.0 && 0.0 < hi && v > 0.0 => (0.0, hi),
+            ((lo, hi), v) if lo < 0.0 && 0.0 < hi && v < 0.0 => (lo, 0.0),
+            (all, _) => all,
+        };
+        let quotient = |a: Iv, t: ExprId| iv_mul(a, iv_power(beside(t), -1.0));
+        match node {
+            ExprNode::Constant(v) => (*v, *v),
+            ExprNode::ConstantArray(v, _) | ExprNode::Parameter { value: v, .. } => (v[0], v[0]),
+            ExprNode::BinaryOp { op, left, right } => {
+                let (a, b) = (of(*left), of(*right));
+                match op {
+                    BinOp::Add => iv_add(a, b),
+                    BinOp::Sub => iv_add(a, (-b.1, -b.0)),
+                    BinOp::Mul => iv_mul(a, b),
+                    BinOp::Div => quotient(a, *right),
+                    BinOp::Pow if b.0 == b.1 && b.0 < 0.0 => iv_power(beside(*left), b.0),
+                    BinOp::Pow if b.0 == b.1 => iv_power(a, b.0),
+                    BinOp::Pow if a.0 >= 0.0 => iv_exp(iv_mul(b, iv_log(a))),
+                    BinOp::Pow => EVERYTHING,
+                }
+            }
+            ExprNode::UnaryOp { op, operand } => match (op, of(*operand)) {
+                (UnOp::Neg, a) => (-a.1, -a.0),
+                (UnOp::Abs, a) => iv_call(Func::Abs, a),
+            },
+            ExprNode::SumOver { terms } => terms.iter().map(|t| of(*t)).fold((0.0, 0.0), iv_add),
+            ExprNode::FunctionCall { func, args } => match (func, &args[..]) {
+                (MathFunc::Min, _) => (args.iter().map(|t| of(*t)))
+                    .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1)))
+                    .unwrap_or(EVERYTHING),
+                (MathFunc::Max, _) => (args.iter().map(|t| of(*t)))
+                    .reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)))
+                    .unwrap_or(EVERYTHING),
+                (MathFunc::Centropy, [a, b]) => iv_mul(of(*a), iv_log(quotient(of(*a), *b))),
+                (_, [t]) => match Func::of(*func).expect("checked by `operands`").atom() {
+                    atom @ Univariate::Elementary(Elementary::Tan) => {
+                        // `tan` over the branch of the point has any size next to a pole.
+                        let (a, Some(ends)) = (of(*t), tan_branch_ends(self.high[t.0])) else {
+                            return EVERYTHING;
+                        };
+                        let inner = atom_range(atom, (a.0.max(ends.0), a.1.min(ends.1)));
+                        (
+                            if a.0 < ends.0 { EVERYTHING.0 } else { inner.0 },
+                            if a.1 > ends.1 { EVERYTHING.1 } else { inner.1 },
+                        )
+                    }
+                    atom => atom_range(atom, of(*t)),
+                },
+                _ => EVERYTHING,
+            },
+            _ => EVERYTHING,
+        }
     }
 
     /// Value of root `r` at `x`, NaN where a function or a quotient in it has none.
@@ -963,6 +1100,11 @@ impl<'m> PointCheck<'m> {
             if violation > allowed {
                 return Err(format!(
                     "constraint {i} is violated by {violation:.3e} (allowed {allowed:.3e})"
+                ));
+            }
+            if violation > ABS_TOL * rhs.abs().max(1.0) && self.out_of_reach(i, x) {
+                return Err(format!(
+                    "constraint {i} is violated by {violation:.3e}, and holds at no point near"
                 ));
             }
         }
@@ -1937,6 +2079,166 @@ mod tests {
             assert!(c.check(&[-1.0, 0.0]).unwrap_err().contains("finite"));
             assert!(c.check(&[0.5, 0.0]).is_ok());
         }
+    }
+
+    /// Rows of `u = x + y - 2` that miss by a lot next to the edge of a domain or to a pole. The
+    /// tangent is steep there, and by it a move of `1e-6` would do. No such move does: `1 / u`
+    /// is negative as long as `u` is.
+    #[test]
+    fn a_row_out_of_reach_is_not_judged_by_its_tangent_2942() {
+        type Body = fn(&mut ExprArena, ExprId, ExprId) -> ExprId;
+        fn shift(a: &mut ExprArena, x: ExprId, y: ExprId, by: f64) -> ExprId {
+            let sum = bin(a, BinOp::Add, x, y);
+            let by = a.add(ExprNode::Constant(by));
+            bin(a, BinOp::Sub, sum, by)
+        }
+        fn power(a: &mut ExprArena, x: ExprId, y: ExprId, p: f64) -> ExprId {
+            let u = shift(a, x, y, 2.0);
+            let p = a.add(ExprNode::Constant(p));
+            bin(a, BinOp::Pow, u, p)
+        }
+        let quotient: Body = |a, x, y| {
+            let u = shift(a, x, y, 2.0);
+            bin(a, BinOp::Div, x, u)
+        };
+        let log: Body = |a, x, y| {
+            let u = shift(a, x, y, 2.0);
+            call(a, MathFunc::Log, u)
+        };
+        let tan: Body = |a, x, y| {
+            let u = shift(a, x, y, 2.0);
+            call(a, MathFunc::Tan, u)
+        };
+        let half = std::f64::consts::FRAC_PI_2;
+        use ConstraintSense::{Eq, Ge, Le};
+        // The body, sense and right-hand side, `u`, and whether the point is one.
+        let rows: [(&str, Body, ConstraintSense, f64, f64, bool); 14] = [
+            ("x/u >=", quotient, Ge, 0.1, -1e-7, false),
+            ("x/u >=, right side", quotient, Ge, 0.1, 1e-7, true),
+            ("x/u <=", quotient, Le, 0.7, 1e-7, false),
+            ("x/u ==", quotient, Eq, 0.1, -1e-7, false),
+            (
+                "cube",
+                |a, x, y| power(a, x, y, -3.0),
+                Ge,
+                0.1,
+                -1e-7,
+                false,
+            ),
+            (
+                "square",
+                |a, x, y| power(a, x, y, -2.0),
+                Ge,
+                0.1,
+                -1e-7,
+                true,
+            ),
+            ("root", |a, x, y| power(a, x, y, 0.3), Ge, 1.0, 1e-9, false),
+            ("log", log, Ge, -1.01, 1e-9, false),
+            ("log ==", log, Eq, -1.01, 1e-9, false),
+            // The logarithm goes from -13 to -oo in the move.
+            ("log <=", log, Le, -30.0, 1e-9, true),
+            ("tan >=", tan, Ge, 0.1, half + 1e-7, false),
+            ("tan <=", tan, Le, 0.1, half - 1e-7, false),
+            ("tan <=, right side", tan, Le, 0.1, half + 1e-7, true),
+            // A steep tangent that is right to the size of the move.
+            (
+                "smooth",
+                |a, x, y| power(a, x, y, -1.0),
+                Le,
+                1e4,
+                1e-4 * (1.0 - 1e-9),
+                true,
+            ),
+        ];
+        for (name, body, sense, rhs, u, holds) in rows {
+            let ends = [(-3.0, 3.0), (-3.0, 3.0)];
+            let m = model(VarType::Continuous, ends, sense, rhs, body);
+            let mut c = PointCheck::new(&m).unwrap();
+            let at = [1.9, 0.1 + u];
+            let got = c.check(&at);
+            assert_eq!(got.is_ok(), holds, "{name}: {got:?}");
+            // A box of this point only is then empty, not one to look at again.
+            let region = c.region(&at, &at);
+            assert_eq!(region == Region::Empty, !holds, "{name}: {region:?}");
+        }
+    }
+
+    /// Feasible-point sampling of [`PointCheck::out_of_reach`]: no point is refused with one
+    /// near, on its side, that keeps the row.
+    #[test]
+    fn a_row_with_a_point_near_is_never_out_of_reach_2942() {
+        let mut state = 2942u64;
+        let mut unit = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let (mut refused, mut kept) = (0, 0);
+        for k in 0..6000 {
+            let ends = [(-3.0, 3.0), (-3.0, 3.0)];
+            let wrap = k % 6;
+            let body = |a: &mut ExprArena, x: ExprId, y: ExprId| {
+                let u = bin(a, BinOp::Add, x, y);
+                let n = a.add(ExprNode::Constant([-1.0, -3.0, -0.5, 0.3, 1.5, -2.0][wrap]));
+                match wrap {
+                    0 => bin(a, BinOp::Div, x, u),
+                    1 | 5 => bin(a, BinOp::Pow, u, n),
+                    2 => {
+                        let f = call(a, MathFunc::Log, u);
+                        bin(a, BinOp::Mul, f, x)
+                    }
+                    3 => call(a, MathFunc::Sqrt, u),
+                    _ => bin(a, BinOp::Pow, u, n),
+                }
+            };
+            let u = 10f64.powf(-9.0 + 5.0 * unit()) * if unit() < 0.5 { -1.0 } else { 1.0 };
+            let x = -2.0 + 4.0 * unit();
+            let at = [x, u - x];
+            let near = |f: f64, g: f64| {
+                let w = [1e-6 * at[0].abs().max(1.0), 1e-6 * at[1].abs().max(1.0)];
+                [
+                    at[0] + (2.0 * f - 1.0) * w[0],
+                    at[1] + (2.0 * g - 1.0) * w[1],
+                ]
+            };
+            // The row is one that a point near keeps, on the same side of `u = 0`.
+            let q = near(unit(), unit());
+            if (q[0] + q[1]) * (at[0] + at[1]) <= 0.0 {
+                continue;
+            }
+            let m = model(VarType::Continuous, ends, ConstraintSense::Ge, 0.0, body);
+            let mut c = PointCheck::new(&m).unwrap();
+            let (value, here) = (c.value(1, &q), c.value(1, &at));
+            if !value.is_finite() || !here.is_finite() {
+                continue;
+            }
+            for sense in [
+                ConstraintSense::Le,
+                ConstraintSense::Ge,
+                ConstraintSense::Eq,
+            ] {
+                let m = model(VarType::Continuous, ends, sense, value, body);
+                let mut c = PointCheck::new(&m).unwrap();
+                c.value(1, &at);
+                c.correct(1);
+                assert!(!c.out_of_reach(0, &at), "{wrap} at {at:?} near {q:?}");
+                kept += 1;
+            }
+            let far = model(
+                VarType::Continuous,
+                ends,
+                ConstraintSense::Eq,
+                here + 1e30,
+                body,
+            );
+            let mut c = PointCheck::new(&far).unwrap();
+            c.value(1, &at);
+            c.correct(1);
+            refused += usize::from(c.out_of_reach(0, &at));
+        }
+        assert!(kept > 5000 && refused > 1000, "{kept} {refused}");
     }
 
     /// Floating point goes on from a pole to a finite value; the model has none there. A
