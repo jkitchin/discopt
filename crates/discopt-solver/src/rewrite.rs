@@ -195,7 +195,7 @@ impl Rewritten {
             }
             changed = true;
         }
-        let carriers = one_sided(&mut out);
+        let carriers = one_sided(&mut out, deadline);
         for (k, root) in given {
             if k > 0 && off[k] > 0.0 {
                 let row = &mut out.constraints[k - 1];
@@ -1399,12 +1399,17 @@ fn squares(p: &Poly, vars: &[usize]) -> Option<Vec<(Q, Affine)>> {
     Some(out)
 }
 
+/// How far past a bound, relative, the value of an equation still counts as within it.
+const BOUND_ROOM: f64 = 1e-8;
+
 /// Where a linear objective has a variable `t` that one equation defines and nothing else
 /// reads, drop the side of the equation that the objective never pushes `t` against. Returns
 /// each such `t` and its row.
 ///
-/// The end of `t` it is pushed to must be open: against a bound the dropped side counts.
-pub(crate) fn one_sided(model: &mut ModelRepr) -> Vec<(usize, usize)> {
+/// The end of `t` it is pushed to must be open: against a bound the dropped side counts. So is
+/// one with a bound that follows from the rows, as a presolve writes on `t`: the value that
+/// the equation gives never passes it.
+pub(crate) fn one_sided(model: &mut ModelRepr, deadline: Option<Instant>) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     // First, as a long polynomial takes a second to write out.
     if !model.arena.is_linear(model.objective) {
@@ -1418,6 +1423,7 @@ pub(crate) fn one_sided(model: &mut ModelRepr) -> Vec<(usize, usize)> {
     // The variables that may be one, by the way they are pushed.
     let minimize = model.objective_sense == ObjectiveSense::Minimize;
     let mut down = vec![None; model.n_vars];
+    let mut closed = Vec::new();
     for (&t, factor) in objective.terms.iter().filter(|(_, f)| !f.is_zero()) {
         let v = &model.variables[t];
         let falls = factor.is_positive() == minimize;
@@ -1426,8 +1432,11 @@ pub(crate) fn one_sided(model: &mut ModelRepr) -> Vec<(usize, usize)> {
         } else {
             v.ub[0] >= INF
         };
-        if open && v.var_type == VarType::Continuous {
+        if v.var_type == VarType::Continuous {
             down[t] = Some(falls);
+            if !open {
+                closed.push((t, falls));
+            }
         }
     }
     if down.iter().all(Option::is_none) {
@@ -1441,6 +1450,37 @@ pub(crate) fn one_sided(model: &mut ModelRepr) -> Vec<(usize, usize)> {
         };
         for t in read {
             if rows[t].replace(k).is_some() {
+                down[t] = None;
+            }
+        }
+    }
+    // Not worth a look for one that no nonlinear equation defines.
+    closed.retain(|&(t, _)| {
+        let Some(c) = rows[t].map(|k| &model.constraints[k]) else {
+            return false;
+        };
+        c.sense == ConstraintSense::Eq && !model.arena.is_linear(c.body)
+    });
+    if !closed.is_empty() {
+        let mut opened = model.clone();
+        for &(t, falls) in &closed {
+            let v = &mut opened.variables[t];
+            match falls {
+                true => v.lb[0] = f64::NEG_INFINITY,
+                false => v.ub[0] = f64::INFINITY,
+            }
+        }
+        let implied = implied_bounds(&opened, deadline);
+        for (t, falls) in closed {
+            let v = &model.variables[t];
+            // Up to rounding: a side dropped too many only relaxes the model, and the point
+            // is judged by the model as given.
+            let room = |b: f64| BOUND_ROOM * b.abs().max(1.0);
+            let follows = match falls {
+                true => implied[t].0 >= v.lb[0] - room(v.lb[0]),
+                false => implied[t].1 <= v.ub[0] + room(v.ub[0]),
+            };
+            if !follows {
                 down[t] = None;
             }
         }
@@ -1524,8 +1564,36 @@ mod tests {
         crate::kept::Kept::of(m, None).split().0
     }
 
-    /// Two variables of the objective, each with an equation of its own; a third that another
-    /// row reads too, and one whose bound could hold it, keep theirs.
+    /// `max -t` with `t == (x - 1)^2 - 1` and `x` up to 3, or `t == 1 - ...` to be raised: a
+    /// bound that the values of the equation pass holds `t`, one that they do not is none.
+    #[test]
+    fn a_carrier_with_a_bound() {
+        let c = crate::VarType::Continuous;
+        for (bound, held) in [(-1.0, false), (-1.0 + 1e-10, false), (-0.5, true)] {
+            for sign in [1.0, -1.0] {
+                let mut m = Model::new();
+                let x = m.add_var(c, -1.0, 3.0).unwrap();
+                let (lo, hi) = if sign > 0.0 {
+                    (bound, 9.0)
+                } else {
+                    (-9.0, -bound)
+                };
+                let t = m.add_var(c, lo, hi).unwrap();
+                m.add_constraint(-sign, t - sign * (x - 1.0).pow(2.0), -sign)
+                    .unwrap();
+                m.set_objective(ObjectiveSense::Minimize, sign * t).unwrap();
+                let found = one_sided(&mut repr(&m), None);
+                assert_eq!(found.is_empty(), held, "{bound} {sign}");
+                let s = crate::solve(&repr(&m), &SolveOptions::default()).unwrap();
+                let value = s.objective.unwrap();
+                assert!((value - bound.max(-1.0)).abs() < 1e-5, "{bound} {value}");
+                assert!(s.bound.unwrap() <= bound.max(-1.0) + 1e-9);
+            }
+        }
+    }
+
+    /// Three variables of the objective, each with an equation of its own, one of them with a
+    /// bound that its equation keeps; a fourth that another row reads too keeps its equation.
     #[test]
     fn every_carrier_of_the_objective() {
         let mut m = Model::new();
@@ -1547,10 +1615,11 @@ mod tests {
         let cost = t[0] - 3.0 * t[1] + t[2] + t[3];
         m.set_objective(ObjectiveSense::Minimize, cost).unwrap();
         let mut model = repr(&m);
-        assert_eq!(one_sided(&mut model), vec![(1, 0), (2, 1)]);
+        let all = vec![(1, 0), (2, 1), (4, 3)];
+        assert_eq!(one_sided(&mut model, None), all);
         let senses: Vec<_> = model.constraints.iter().map(|c| c.sense).take(4).collect();
         use ConstraintSense::{Eq, Ge, Le};
-        assert_eq!(senses, [Ge, Le, Eq, Eq]);
+        assert_eq!(senses, [Ge, Le, Eq, Ge]);
         let s = crate::solve(&repr(&m), &SolveOptions::default()).unwrap();
         assert_eq!(s.status, SolveStatus::Optimal);
         // The slope of `1 + (x-1)^2 + 1.5 x^2 + e^x + x^4` is 0 here.

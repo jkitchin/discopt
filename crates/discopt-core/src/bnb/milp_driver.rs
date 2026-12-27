@@ -42,7 +42,8 @@ use crate::lp::simplex::scaling::MAX_LINE_RANGE;
 use crate::lp::simplex::sparse::SparseCols;
 use crate::lp::simplex::{
     solve_lp, solve_lp_cols_scaled, solve_lp_warm, solve_lp_warm_scaled_csc,
-    tighten_bounds_csc_relaxed, LpStatus, PreparedDual, ScaledProblem, Scaling, SimplexOptions,
+    tighten_bounds_csc_relaxed, LpSolve, LpStatus, PreparedDual, ScaledProblem, Scaling,
+    SimplexOptions,
 };
 use crate::presolve::directed::{
     add_down, add_up, div_down, div_up, mul_down, mul_up, sub_down, sub_up,
@@ -921,6 +922,27 @@ fn parse_tol_robust(raw: &str) -> Result<bool, String> {
             "DISCOPT_MILP_TOL_ROBUST={other:?} is not recognized (expected 1/true/yes or \
              0/false/no). Refusing rather than silently picking an arm."
         )),
+    }
+}
+
+/// Whether the ray that came with an infeasible LP proves it, by the rule for a node: with
+/// `DISCOPT_MILP_TOL_ROBUST` (the default) it must hold with every row relaxed by its
+/// tolerance, so that no point which passes the checks can stand against it.
+#[allow(clippy::too_many_arguments)]
+pub fn lp_proven_infeasible(
+    y: &[f64],
+    a: &SparseCols,
+    m: usize,
+    n: usize,
+    l: &[f64],
+    u: &[f64],
+    b: &[f64],
+) -> bool {
+    if tol_robust_enabled() {
+        let eps = row_tolerances(a, m, n, b, l, u);
+        farkas_robust_csc(y, a, b, &eps, l, u, m, n)
+    } else {
+        verify_farkas_infeasible_csc(y, a, b, l, u, m, n)
     }
 }
 
@@ -7993,6 +8015,34 @@ fn node_ns_bound(ctx: &NodeCtx, y: &[f64], l: &[f64], u: &[f64], basis: &Basis) 
             .flatten(),
     };
     ns_ladder(&d, y, l, u)
+}
+
+/// A proven lower bound on `min cx, A x = b, l <= x <= u` from its optimal solve `r`, by the
+/// ways a node's bound is proven.
+#[allow(clippy::too_many_arguments)]
+pub fn lp_safe_bound(
+    r: &LpSolve,
+    a: &SparseCols,
+    m: usize,
+    n: usize,
+    c: &[f64],
+    l: &[f64],
+    u: &[f64],
+    b: &[f64],
+) -> Option<f64> {
+    let d = NsData {
+        csc: a,
+        c,
+        b,
+        m,
+        n,
+        is_int_full: &vec![false; n],
+        tol: SimplexOptions::default().tol,
+        inc: Some(r.obj),
+        obj_const: 0.0,
+        basic: basic_mask(&r.basis, n),
+    };
+    ns_ladder(&d, &r.dual, l, u)
 }
 
 /// #1953: the NS safe bound for a node (or, with `DISCOPT_MILP_ROOT_ROUND_LADDER`, a

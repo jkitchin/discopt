@@ -25,8 +25,12 @@ use pounce_rs::pounce_restoration::resto_alg_builder::RestoAlgorithmBuilder;
 use pounce_rs::pounce_restoration::resto_inner_solver::{
     make_default_restoration_factory_provider, InnerBackendFactoryFactory,
 };
-use pounce_rs::{ApplicationReturnStatus, IpoptApplication, TNLP};
+use pounce_rs::{ApplicationReturnStatus, IpoptApplication, SolveStatistics, TNLP};
+use pounce_solve_report::{
+    status_to_solve_result_num, InputDescriptor, ReportBuilder, ReportDetail,
+};
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -49,6 +53,54 @@ pub struct PounceLocal {
     last: RefCell<Option<Last>>,
     /// The problem of the last [`LocalSolver::nearest`], and its variables.
     near: Option<(Vec<usize>, Box<PounceLocal>)>,
+    /// Multipliers to start the runs from, and whether to keep [`Self::record`].
+    warm: Option<Duals>,
+    keep: bool,
+    record: RefCell<Option<LocalRun>>,
+}
+
+/// Multipliers of a local solve, for the objective as it is minimised: `rows` for
+/// `f + rows * body`, positive where the upper side of a constraint holds, and those of the
+/// bounds of the variables, not negative.
+#[derive(Debug, Clone, Default)]
+pub struct Duals {
+    /// One per constraint.
+    pub rows: Vec<f64>,
+    /// One per variable, for its lower bound.
+    pub lower: Vec<f64>,
+    /// The same for its upper bound.
+    pub upper: Vec<f64>,
+    /// POUNCE's barrier parameter at the end.
+    pub barrier: Option<f64>,
+}
+
+/// One run of POUNCE that converged.
+#[derive(Debug, Clone)]
+pub struct LocalRun {
+    /// Its multipliers and barrier parameter.
+    pub duals: Duals,
+    /// Its statistics: the residuals at the end, the counts, the times.
+    pub stats: SolveStatistics,
+    /// POUNCE's own `pounce.solve-report/v1` document of it, as JSON, with every iteration.
+    /// Its objective is the one minimised.
+    pub report: String,
+}
+
+/// The options with which POUNCE begins at a point with multipliers and stays near it, as its
+/// own front ends set them: the barrier parameter is a floor that the residuals there raise.
+fn warm_options(barrier: Option<f64>) -> Vec<(&'static str, String)> {
+    let push = "1e-9".to_string();
+    let mu = (barrier.filter(|m| *m > 0.0)).map_or(1e-6, |m| m.clamp(1e-9, 1e-1));
+    vec![
+        ("warm_start_init_point", "yes".into()),
+        ("mu_init", format!("{mu:e}")),
+        ("warm_start_bound_push", push.clone()),
+        ("warm_start_bound_frac", push.clone()),
+        ("warm_start_slack_bound_push", push.clone()),
+        ("warm_start_slack_bound_frac", push.clone()),
+        ("warm_start_mult_bound_push", push),
+        ("warm_start_recentering", "residual".into()),
+    ]
 }
 
 /// Why POUNCE does not take an option.
@@ -98,6 +150,9 @@ pub(crate) fn check_options(options: &[(String, String)]) -> Result<(), OptionFa
         iterations: Cell::new(0),
         last: RefCell::new(None),
         near: None,
+        warm: None,
+        keep: false,
+        record: RefCell::new(None),
     };
     let case = NlVariation::default();
     match trial.run(&case, Duration::from_secs(1).into()) {
@@ -158,6 +213,9 @@ impl PounceLocal {
             iterations: Cell::new(0),
             last: RefCell::new(None),
             near: None,
+            warm: None,
+            keep: false,
+            record: RefCell::new(None),
         })
     }
 
@@ -426,6 +484,90 @@ impl PounceLocal {
         Some((x, rows.filter(|r| r.iter().all(|v| v.is_finite()))))
     }
 
+    /// [`LocalSolver::solve`] with the record of its run, from the multipliers `from` if it
+    /// has them. `None` where POUNCE did not converge.
+    pub(crate) fn recorded(
+        &mut self,
+        x0: &[f64],
+        (lo, hi): (&[f64], &[f64]),
+        time: Duration,
+        from: Option<&Duals>,
+    ) -> Option<(Vec<f64>, LocalRun)> {
+        let rows = self.nlp.problem().g_l.len();
+        let fits = |d: &&Duals| {
+            let all = [&d.rows, &d.lower, &d.upper];
+            (d.rows.len(), d.lower.len(), d.upper.len()) == (rows, self.n_vars, self.n_vars)
+                && all.into_iter().flatten().all(|v| v.is_finite())
+        };
+        // A caller's operator has rows of its own, for which there are no multipliers.
+        self.warm = (from.filter(|_| self.uses.is_empty()))
+            .filter(fits)
+            .cloned();
+        (self.keep, self.record) = (true, RefCell::new(None));
+        let x = self.solve(x0, lo, hi, time.into());
+        (self.keep, self.warm) = (false, None);
+        let mut run = self.record.take()?;
+        let own = rows - 2 * self.uses.len();
+        run.duals.rows.truncate(own);
+        run.duals.lower.truncate(self.n_vars);
+        run.duals.upper.truncate(self.n_vars);
+        Some((x?, run))
+    }
+
+    /// The slopes of the constraints at `x`, by variable; `None` where one has none, and with
+    /// operators of the caller's own.
+    pub(crate) fn row_slopes(&mut self, x: &[f64]) -> Option<Vec<HashMap<usize, f64>>> {
+        if !self.uses.is_empty() {
+            return None;
+        }
+        let info = self.nlp.get_nlp_info()?;
+        let mut out = vec![HashMap::new(); info.m as usize];
+        let nlp = &mut self.nlp;
+        for (r, c, v) in entries(info.nnz_jac_g, info.index_style, &mut |mode| {
+            nlp.eval_jac_g(Some(x), true, mode)
+        })? {
+            *out[r].entry(c).or_insert(0.0) += v;
+        }
+        Some(out)
+    }
+
+    /// Keep the record of a run that converged.
+    fn keep_record(&self, status: ApplicationReturnStatus, app: &IpoptApplication) {
+        let last = self.last.borrow();
+        let (true, Some(last)) = (self.keep, last.as_ref()) else {
+            return;
+        };
+        let stats = &app.statistics();
+        let count = |n: usize| i32::try_from(n).unwrap_or(i32::MAX);
+        let mut to = ReportBuilder::new(ReportDetail::Full, InputDescriptor::TnlpDirect);
+        to.problem.n_variables = count(last.x.len());
+        to.problem.n_constraints = count(last.rows.len());
+        to.problem.n_objectives = 1;
+        to.solution.engine = "nlp".into();
+        to.solution.status = status;
+        to.solution.solve_result_num = status_to_solve_result_num(status);
+        to.solution.objective = stats.final_objective;
+        to.solution.x.clone_from(&last.x);
+        to.solution.lambda.clone_from(&last.rows);
+        to.ingest_stats(stats);
+        if let Some(factors) = app.linear_solver_summary() {
+            to.set_linear_solver_summary(factors);
+        }
+        let mut report = to.finish();
+        report.fair_metadata.elapsed_seconds = stats.run_wallclock_time_secs;
+        let barrier = stats.iterations.last().map(|i| i.mu);
+        *self.record.borrow_mut() = Some(LocalRun {
+            duals: Duals {
+                rows: last.rows.clone(),
+                lower: last.lower.clone(),
+                upper: last.upper.clone(),
+                barrier,
+            },
+            stats: stats.clone(),
+            report: serde_json::to_string(&report).expect("a report is plain data"),
+        });
+    }
+
     /// The solution in a box from `x`, with its multipliers. POUNCE takes no box without a
     /// free variable, as the integers of a model leave it, so such a one gets a narrow range.
     fn converged(&mut self, x: &[f64], lo: &[f64], hi: &[f64], time: Duration) -> Option<Last> {
@@ -608,10 +750,20 @@ impl PounceLocal {
         case: &NlVariation,
         effort: Effort,
     ) -> Result<(ApplicationReturnStatus, Option<Vec<f64>>), String> {
-        let nlp = self
+        let mut nlp = self
             .nlp
             .variant(case)
             .expect("a case has one entry per variable and row");
+        if let Some(from) = &self.warm {
+            let p = nlp.problem_mut();
+            p.lambda0.clone_from(&from.rows);
+            // The suffixes of an AMPL file, which have the signs of the model as given.
+            let sign = if p.minimize { 1.0 } else { -1.0 };
+            let of = |v: &[f64], s: f64| v.iter().map(|v| s * v).collect::<Vec<_>>();
+            let suffixes = &mut p.suffixes.var_real;
+            suffixes.insert("ipopt_zL_in".into(), of(&from.lower, sign));
+            suffixes.insert("ipopt_zU_in".into(), of(&from.upper, -sign));
+        }
         let mut app = IpoptApplication::new();
         let options = app.options_mut();
         let seconds = effort.time.as_secs_f64().max(1e-3);
@@ -624,6 +776,10 @@ impl PounceLocal {
         ];
         for r in defaults {
             r.map_err(|e| e.message)?;
+        }
+        for (name, value) in self.warm.iter().flat_map(|d| warm_options(d.barrier)) {
+            let set = options.set_from_text(name, &value, true);
+            set.map_err(|e| e.message)?;
         }
         if let Some(most) = effort.iterations {
             let most = i32::try_from(most).unwrap_or(i32::MAX);
@@ -647,6 +803,11 @@ impl PounceLocal {
             app.algorithm_builder_from_options(),
             backend,
         ));
+        // POUNCE's statistics have the iterations only with both.
+        let _iterations = self.keep.then(|| {
+            app.enable_iter_history();
+            pounce_rs::collector_scope()
+        });
         let (status, x) = if self.uses.is_empty() {
             let nlp = Rc::new(RefCell::new(nlp));
             let status = app.optimize_tnlp(Rc::clone(&nlp) as Rc<RefCell<dyn TNLP>>);
@@ -663,6 +824,7 @@ impl PounceLocal {
             let x = nlp.borrow().inner.final_x().map(<[f64]>::to_vec);
             (status, x)
         };
+        self.keep_record(status, &app);
         let steps = usize::try_from(app.statistics().iteration_count).unwrap_or(0);
         self.iterations.set(self.iterations.get() + steps);
         Ok((status, x))

@@ -44,6 +44,7 @@ mod lots;
 mod model;
 mod moments;
 mod nl;
+mod once;
 mod outer;
 mod outer_point;
 mod pieces;
@@ -80,14 +81,17 @@ pub use discopt_core::expr::{ObjectiveSense, VarType};
 pub use discopt_core::operator::{check as check_operator, Operator};
 pub use files::ModelFile;
 pub use formula::Formula;
+pub use geometric::solve_geometric;
+pub use linear::{solve_lp, Vertex};
 pub use model::{Case, Constr, Expr, Function, Model, ModelError, OptionValue, Outcome, Var};
 pub use nl::solve_nl;
+pub use once::{solve_convex_once, OnePoint};
 pub use outer::{OaAnswer, OaEvent};
 pub use outer_point::OaPointOptions;
 pub use pieces::PieceOptions;
 pub use piecewise::Piecewise;
 pub use poly::plainly_nonconvex;
-pub use pounce_local::PounceLocal;
+pub use pounce_local::{Duals, LocalRun, PounceLocal};
 pub use pricing::{
     BlockPricer, BlockRow, DantzigWolfeOptions, PricingAnswer, PricingBlock, PricingOracle,
     PricingProblem, Restriction, Stabilization,
@@ -465,6 +469,7 @@ fn unstarted(model: &ModelRepr, opts: &SolveOptions) -> Solution {
         local_iterations: 0,
         root_bound: None,
         infeasible_how: None,
+        refuted: None,
     }
 }
 
@@ -496,12 +501,40 @@ fn by_method(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRe
         found = Ok(unstarted(model, opts));
     }
     if let (Ok(s), Some(p)) = (&mut found, spare) {
-        if s.x.is_none() && s.status != SolveStatus::Infeasible {
-            (s.x, s.objective) = (Some(p.x), Some(p.objective));
-            s.solutions += 1;
-        }
+        fall_back(s, p, opts);
     }
     found
+}
+
+/// Give an answer without a point the point `p` of the model.
+fn fall_back(s: &mut Solution, p: CheckedPoint, opts: &SolveOptions) {
+    if s.x.is_some() {
+        return;
+    }
+    withdraw_infeasible(s, &p, opts);
+    (s.x, s.objective) = (Some(p.x), Some(p.objective));
+    s.solutions += 1;
+}
+
+/// Take back that the model is infeasible, if `s` says so, as `p` is a point of it. Then
+/// nothing is known of a bound. A point that needs no tolerance shows a wrong proof: a defect
+/// of the method, which a debug build does not survive.
+pub(crate) fn withdraw_infeasible(s: &mut Solution, p: &CheckedPoint, opts: &SolveOptions) {
+    if s.status != SolveStatus::Infeasible {
+        return;
+    }
+    let (method, off) = (s.method.name(), p.excess);
+    let what = format!(
+        "WARNING: the method {method} called the model infeasible, and a point that misses a \
+         row by {off:.1e} at most passes the check: the proof is withdrawn"
+    );
+    if let Some(log) = &opts.log {
+        log.line(&what);
+    }
+    debug_assert!(off > 0.0, "{what}");
+    s.status = SolveStatus::Unresolved;
+    s.refuted = Some(s.method);
+    (s.bound, s.root_bound, s.infeasible_how) = (None, None, None);
 }
 
 /// A point of a nonlinear model of integers with linear rows, by a search for one with those
@@ -518,7 +551,9 @@ fn some_point(model: &ModelRepr, opts: &SolveOptions) -> Option<CheckedPoint> {
             rows.constraints[k].sense = ConstraintSense::Eq;
         }
     }
-    let carriers = rewrite::one_sided(&mut rows);
+    let time = opts.time_limit.map_or(SPARE_MAX, |t| SPARE_MAX.min(t / 20));
+    let started = Instant::now();
+    let carriers = rewrite::one_sided(&mut rows, started.checked_add(time));
     for &(_, k) in &carriers {
         rows.constraints[k].body = rows.arena.add(ExprNode::Constant(0.0));
         (rows.constraints[k].sense, rows.constraints[k].rhs) = (ConstraintSense::Le, 0.0);
@@ -533,9 +568,8 @@ fn some_point(model: &ModelRepr, opts: &SolveOptions) -> Option<CheckedPoint> {
         return None;
     }
     rows.objective = rows.arena.add(ExprNode::Constant(0.0));
-    let time = opts.time_limit.map_or(SPARE_MAX, |t| SPARE_MAX.min(t / 20));
     let own = SolveOptions {
-        time_limit: Some(time),
+        time_limit: Some(time.saturating_sub(started.elapsed())),
         max_nodes: opts.max_nodes,
         interrupt: opts.interrupt.clone(),
         ..SolveOptions::default()
@@ -1111,6 +1145,47 @@ mod tests {
         }
     }
 
+    /// A point refutes a proof that there is none; it leaves any other answer's bound.
+    #[test]
+    fn a_point_against_a_proof_of_infeasibility() {
+        for (said, bound, then) in [
+            (SolveStatus::Infeasible, None, SolveStatus::Unresolved),
+            (SolveStatus::TimeLimit, Some(-1.0), SolveStatus::TimeLimit),
+        ] {
+            let mut s = unstarted(
+                &crate::kept::Kept::of(&Model::new(), None).split().0,
+                &SolveOptions::default(),
+            );
+            (s.status, s.bound, s.root_bound) = (said, bound, bound);
+            let p = CheckedPoint {
+                x: vec![1.0],
+                objective: 2.0,
+                excess: 5e-7,
+            };
+            let refuted = (said == SolveStatus::Infeasible).then_some(s.method);
+            fall_back(&mut s, p, &SolveOptions::default());
+            assert_eq!(s.refuted, refuted);
+            assert_eq!((s.status, s.bound, s.root_bound), (then, bound, bound));
+            assert_eq!((s.x, s.objective), (Some(vec![1.0]), Some(2.0)));
+        }
+    }
+
+    /// The point needs no tolerance, so the method that says there is none has a defect.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "called the model infeasible")]
+    fn a_wrong_proof_of_infeasibility_is_loud() {
+        let empty = crate::kept::Kept::of(&Model::new(), None).split().0;
+        let mut s = unstarted(&empty, &SolveOptions::default());
+        s.status = SolveStatus::Infeasible;
+        let p = CheckedPoint {
+            x: vec![1.0],
+            objective: 2.0,
+            excess: 0.0,
+        };
+        fall_back(&mut s, p, &SolveOptions::default());
+    }
+
     /// Linear rows alone give a point, whatever the objective is.
     #[test]
     fn a_point_to_fall_back_on() {
@@ -1208,6 +1283,7 @@ mod tests {
             local_iterations: 0,
             root_bound: None,
             infeasible_how: None,
+            refuted: None,
             solutions: usize::from(objective.is_some()),
         }
     }

@@ -107,7 +107,8 @@ def test_the_flag_changes_the_route_and_not_the_answer(crate, monkeypatch, name,
         found[arm] = from_nl(str(DATA / f"{name}.nl")).solve(time_limit=60)
         assert found[arm].gap_certified
         assert found[arm].objective == pytest.approx(optimum, rel=2e-4)
-    assert len(crate) == 1, "the other arm asked the crate"
+    # The flags of the other classes are on, and none of them takes a convex model.
+    assert [c is None for c in crate] == [False, True], "another class took the model"
     assert route_of(found["1"]).startswith("rust-convex")
     assert not route_of(found["0"]).startswith("rust")
 
@@ -118,7 +119,7 @@ def test_a_nonconvex_model_is_unchanged(crate, monkeypatch):
         monkeypatch.setenv("DISCOPT_CONVEX_CRATE", arm)
         found.append(_nonconvex().solve(time_limit=30))
     on, off = found
-    assert crate == [None]
+    assert crate == [None, None]
     assert (on.status, on.objective, on.bound, on.node_count, on.algorithm_route) == (
         off.status,
         off.objective,

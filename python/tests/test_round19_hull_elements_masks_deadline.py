@@ -204,6 +204,7 @@ def test_the_lifted_copy_is_pinned_when_its_disjunct_is_off():
 # ----------------------------------------------------------------------------- deadline
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_per_node_bound_tightening_never_gets_a_deadline_past_the_time_limit(monkeypatch):
     """Every sweep's deadline is inside the solve's. The old lowering (both flags off)
     makes a tree whose nodes run the sweep; a 12 s limit used to return after 15 s."""

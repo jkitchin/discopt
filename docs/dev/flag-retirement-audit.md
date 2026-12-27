@@ -178,9 +178,13 @@ in the audit.
 
 **Terminology (PR #2196 review).** A "dual loss" (`d2_flag_panel.py`) is an instance neither arm certified whose ON median final gap at the time limit is worse than OFF's by more than OFF's own run-to-run spread: a performance measure. Bound validity is bar 1 (no bound past the oracle), checked separately.
 
-<!-- live-solver-math-gates: 92 -->
+<!-- live-solver-math-gates: 91 -->
 
-_91 -> 92 (2026-12-26, #2914): `DISCOPT_CONTINUOUS_CRATE` added default OFF, a documented opt-in (its row, at the end)._
+_91 -> 91 (2026-12-26, #2914): `DISCOPT_LP_CRATE` and `DISCOPT_GEOMETRIC_CRATE` were added default ON with their panels, so they never counted (their rows, at the end)._
+
+_91 -> 91 (2026-12-26, #2914): `DISCOPT_LOGIC_CRATE` was added default ON with its panel, so it never counted (its row, at the end)._
+
+_91 -> 92 -> 91 (2026-12-26, #2914): `DISCOPT_CONTINUOUS_CRATE` added default OFF, then graduated (its row, at the end)._
 
 _92 -> 91 (2026-12-26, #2914): `DISCOPT_CONVEX_CRATE` graduated default ON on the owner's decision after its panel (its row, at the end)._
 
@@ -2145,7 +2149,10 @@ both arms at 30 s), orth_d3m6_pl and orth_d4m6_pl about 10 % looser.
 | flag | what | evidence | state |
 |---|---|---|---|
 | `DISCOPT_CONVEX_CRATE` (`solver.py` `_crate_classes_on`, `_solve_by_crate`; Rust `discopt-solver` `solve_if_convex`) | A default `Model.solve()` of an integer model that the Rust crate proves convex is solved by the crate's LP/NLP branch and bound. | Partial panels only, MINLPLib at 10 s, ON against OFF interleaved: 53 of 362 models of the class, 25 against 21 proved, 1 lost (`p_ball_10b_5p_2d_m`), no wrong value or bound; and 23 models with the build committed here, 11 against 11, 1 lost (the same), points 7 better or new and 6 worse. The combined panel of `performance-plan.md` section 263 (30 s, `832c8e9aa`): 23 models, 13 against 16 proved, none gained, 0.61 of the wall on the 13 both prove, no wrong value or bound. The whole class, section 267 (371 models, 30 s, `3eafc37d5`): 282 against 281 proved, 7 gained, 6 lost, 0.72 of the wall, nothing wrong. | **Graduated, default ON 2026-12-26 on the owner's decision.** Bar 2 holds. Bar 1 does not: `p_ball_30b_5p_2d_m`, `rsyn0820m04m` and `rsyn0840m03m` lose their proof in 8 of 9 repeats and in 11 of 15 orders of their rows, which the owner accepted. `=0` opts out. |
-| `DISCOPT_CONTINUOUS_CRATE` (`solver.py` `_crate_classes_on`, `_ask_crate`; Rust `convex_solve.rs` `multiplier_bound`) | A default `Model.solve()` of a continuous model that the Rust crate proves convex is one local solve, certified by a bound from its multipliers. With an open gap the earlier route goes on. | `performance-plan.md` section 268: the 14 such MINLPLib models at 10 s, 10 proved by each side, none lost, 0.77 of the time, nothing wrong; 100 models of other classes, 45 proved by each, 0.96 of the time. | **Kept as a documented opt-in, default OFF (2026-12-26).** The panel passes both bars, but the results of the earlier route, itself one POUNCE solve, have a solve report, KKT residuals and the state of a warm start with multipliers, and those of the crate do not. It can be the default when they do. |
+| `DISCOPT_CONTINUOUS_CRATE` (`solver.py` `_crate_classes_on`, `_ask_crate`; Rust `once.rs` `solve_convex_once`) | A default `Model.solve()` of a continuous model that the Rust crate proves convex is one local solve, certified by a bound from its multipliers. With an open gap the earlier route goes on from its point. | `performance-plan.md` section 269: the 14 such MINLPLib models at 20 s, 12 proved before and 14 with the crate, 0.67 of the time; 120 generated ones, all proved by both, 0.48 of the time; nothing wrong. | **Graduated, default ON (2026-12-26).** `=0` keeps the earlier routes. It was an opt-in (section 268) until its results had the solve report, the KKT residuals and the warm start with multipliers. |
+| `DISCOPT_LOGIC_CRATE` (`solver.py` `_crate_classes_on`, `_logic_as_rows`; Rust `PointCheck::switched`) | A default `Model.solve()` of a model with declared logic or complementarity is solved by the Rust crate on its big-M rows. An answer without a point or a proof goes on to the earlier routes. | `performance-plan.md` section 270: 63 models at 20 s, 61 proved before and 63 with the crate, 0.30 to 0.53 of the time; 20 larger ones at 10 s, 7 and 14; none lost, nothing wrong. One water network of six has no point with the crate. | **Graduated, default ON (2026-12-26).** `=0` keeps the earlier routes. |
+| `DISCOPT_LP_CRATE` (`solver.py` `_crate_classes_on`, `_crate_vertex`; Rust `linear.rs` `solve_lp`) | A default `Model.solve()` of a pure LP is solved by the Rust crate, with the simplex of the earlier route. An answer without a proof goes on to the earlier route. | `performance-plan.md` section 273: 38 MIPLIB relaxations, 38 proved by both with equal values; 12 small LPs with equal multipliers. 0.68 of the time, and a prerequisite of a solver without Python (#2914). | **Graduated, default ON (2026-12-26).** `=0` keeps the earlier route. |
+| `DISCOPT_GEOMETRIC_CRATE` (`solver.py` `_crate_classes_on`; Rust `geometric.rs` `solve_geometric`) | A default `Model.solve()` of a geometric program is solved by the Rust crate in the logarithms of its variables. | `performance-plan.md` section 273: 50 generated models at 10 s, 42 proved before and 49 with the crate, 0.044 of the time, nothing wrong. | **Graduated, default ON (2026-12-26).** `=0` keeps the earlier route. |
 
 ### Rows added 2026-12-25 (#2610: MILPs and nonconvex models in the Rust crate)
 
@@ -2160,3 +2167,6 @@ panel of the three classes is `performance-plan.md` section 263.** Tests `test_c
 **What of the crate a default solve reaches (review of #2907).** The newer sources of bounds are not reached by either flag. Column generation (`columns/`), `solve_by_pieces` and `solve_relaxation` run only through their own calls, which the
 extension does not make. `pattern_bounds`, `curvature`, `root_cuts` (with `vertex_cuts.rs`), `log_space` and `relaxation` are options, off by default, and the extension sets none. `split_terms` is on by default; it writes tangents for the convex method
 only, and its proof of convexity was read again for this. A flag or default that makes one of the others part of a solve needs its own panel and row.
+
+**A step of every crate solve without a flag (review of #2934).** `some_point` (`lib.rs`) looks for a point of a nonlinear model of integers with linear rows, by those rows alone, before the other methods run. It takes at most 1 s and a twentieth of
+the limit, and its point is used only where a method ends without one. It has no switch, so it was never measured by itself. To compare it, make it return `None` in one of two builds.

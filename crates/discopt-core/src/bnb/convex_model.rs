@@ -1339,13 +1339,21 @@ impl ConvexModel {
 
     /// A lower bound on the minimised objective from `weight` on each constraint of the model,
     /// as the multipliers of `minimise f + weight * body`, and the tangents at `x`; `-inf`
-    /// where there is none. It is valid whatever the two are.
+    /// where there is none. It is valid whatever the two are; a weight left out is 0.
     ///
     /// With `k_i >= 0` on `row_i <= rhs_i`, and any `k_i` on an equation, every feasible point
     /// has `cost >= cost + sum k_i (row_i - rhs_i)` (Falk 1969). That is a sum over the
     /// columns, in which an atom of positive weight is no less than its tangent, and what is
     /// left is linear and least at an end of each column.
-    pub(super) fn dual_bound(&self, weight: &[f64], x: &[f64], w: &mut Scratch) -> f64 {
+    ///
+    /// `within` is a smaller box of the variables, for a bound over it.
+    pub(super) fn dual_bound(
+        &self,
+        weight: &[f64],
+        x: &[f64],
+        within: Option<(&[f64], &[f64])>,
+        w: &mut Scratch,
+    ) -> f64 {
         let add = |at: &mut Iv, c: Iv, v: f64| *at = iv_add(*at, iv_mul(c, (v, v)));
         let mut sum = (self.offset, self.offset);
         let mut on = vec![(0.0, 0.0); self.lo.len()];
@@ -1353,7 +1361,9 @@ impl ConvexModel {
             add(&mut on[j], (1.0, 1.0), c);
         }
         for (row, from) in self.rows.iter().zip(&self.from) {
-            let k = from.map_or(0.0, |(i, side)| side * weight[i]);
+            let k = from.map_or(0.0, |(i, side)| {
+                side * weight.get(i).copied().unwrap_or(0.0)
+            });
             let k = if row.eq { k } else { k.max(0.0) };
             if k != 0.0 && k.is_finite() {
                 add(&mut sum, (-k, -k), row.rhs);
@@ -1372,12 +1382,12 @@ impl ConvexModel {
         while let Some(k) = ready.pop() {
             let c = on[self.n_vars + k];
             if c.0 >= 0.0 && c.1 > 0.0 {
-                let Some(cut) = self.tangent(k, x, w) else {
-                    return f64::NEG_INFINITY;
-                };
-                on[self.n_vars + k] = (0.0, 0.0);
-                add(&mut sum, c, cut.constant);
-                cut.slopes.iter().for_each(|&(j, v)| add(&mut on[j], c, v));
+                // Without a slope, as a norm at its tip, it stays: a column with bounds.
+                if let Some(cut) = self.tangent(k, x, w) {
+                    on[self.n_vars + k] = (0.0, 0.0);
+                    add(&mut sum, c, cut.constant);
+                    cut.slopes.iter().for_each(|&(j, v)| add(&mut on[j], c, v));
+                }
             }
             for &p in &self.atoms[k].parts {
                 readers[p] -= 1;
@@ -1387,7 +1397,10 @@ impl ConvexModel {
             }
         }
         for (j, &d) in on.iter().enumerate() {
-            let (l, u) = (self.lo[j], self.hi[j]);
+            let (mut l, mut u) = (self.lo[j], self.hi[j]);
+            if let Some((lo, hi)) = within.filter(|(lo, _)| j < lo.len()) {
+                (l, u) = (l.max(lo[j]), u.min(hi[j]));
+            }
             if d == (0.0, 0.0) {
                 continue;
             }

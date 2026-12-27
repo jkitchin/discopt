@@ -366,6 +366,7 @@ def test_the_in_pass_check_is_coarse_not_per_node():
     )
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_solve_reports_a_pass_abandoned_mid_traversal(monkeypatch, caplog):
     """END TO END. The budget is alive when ``factorable`` starts and gone
     partway through it, which is precisely the case a pass-entry gate cannot

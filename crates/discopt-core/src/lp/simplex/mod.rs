@@ -32,6 +32,7 @@ pub(crate) mod farkas_exact;
 pub(crate) mod hfactor_lu;
 pub mod linsolve;
 pub mod lp_presolve;
+pub mod one_lp;
 pub mod persistent;
 pub mod presolve;
 pub mod primal;

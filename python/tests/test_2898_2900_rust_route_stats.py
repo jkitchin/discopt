@@ -92,6 +92,7 @@ def test_infeasible_lp_names_its_proof_2900():
     assert r.algorithm_route.endswith("; lp/infeasible_provenance=farkas-simplex")
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_presolve_skip_message_names_the_engine_2900(caplog):
     with caplog.at_level(logging.INFO, logger="discopt.solver"):
         _transport().solve()

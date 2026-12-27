@@ -91,6 +91,7 @@ def test_kkt_reported_on_the_single_nlp_route():
     assert r.kkt["barrier_parameter"] > 0.0, r.kkt
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_kkt_error_is_pounces_final_kkt_error(monkeypatch):
     """Acceptance criterion 2: the reported number is POUNCE's, not a re-derivation."""
     captured: list[dict] = []
@@ -130,6 +131,7 @@ def test_kkt_is_absent_on_a_branch_and_bound_route():
 # --------------------------------------------------------------------------- #
 # The warm start itself
 # --------------------------------------------------------------------------- #
+@pytest.mark.usefixtures("other_routes")
 def test_warm_start_beats_a_primal_only_start_after_a_small_change(monkeypatch):
     """Acceptance criterion 1: fewer POUNCE iterations than ``initial_solution``,
     with the same optimum."""
@@ -162,6 +164,7 @@ def test_warm_start_beats_a_primal_only_start_after_a_small_change(monkeypatch):
     assert n_warm < n_primal <= n_cold, (n_cold, n_primal, n_warm)
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_warm_start_forwards_the_duals_and_the_barrier_parameter(monkeypatch):
     """The state POUNCE receives is the previous solve's, not a re-derivation."""
     seen: list[object] = []
