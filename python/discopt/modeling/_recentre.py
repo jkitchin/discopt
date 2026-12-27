@@ -929,15 +929,16 @@ def solve_recentred(outer: Model, rc: Recentring, solve_args: dict[str, Any]) ->
     convex kernel included). Whatever its status, a mapped point is then
     re-verified against the ORIGINAL model with :func:`verify_point`; a point the
     user's model rejects is withheld exactly as the #772 false-primal guard
-    withholds one (``x=None``, ``objective=None``, ``status="error"``,
-    ``incumbent_verification_failed=True``; the bound is untouched). The derived
+    withholds one (``x=None``, ``objective=None``, ``status="error"``, or ``"unknown"``
+    where the inner solve had refused it too, ``incumbent_verification_failed=True``; the
+    bound is untouched). The derived
     reports -- ``sensitivity``, the ``validate`` examiner and the LLM explanation
     -- are switched off for the inner solve; the caller computes them on the
     ORIGINAL model.
     """
     import dataclasses
 
-    from discopt.modeling.core import _withhold_false_primal
+    from discopt.modeling.core import _withhold_mapped_point
     from discopt.validation.feasibility import verify_point
 
     args = dict(solve_args)
@@ -988,7 +989,7 @@ def solve_recentred(outer: Model, rc: Recentring, solve_args: dict[str, Any]) ->
                 "withholding it (false-primal guard, #772)",
                 reason,
             )
-            _withhold_false_primal(
+            _withhold_mapped_point(
                 result,
                 "the incumbent mapped back from the recentred model is infeasible in "
                 f"the original model ({reason}); it was withheld (false-primal guard, #772)",

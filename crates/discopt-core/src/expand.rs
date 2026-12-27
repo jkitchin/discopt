@@ -729,6 +729,27 @@ pub struct RowwiseProgram {
 /// separately whether their body expanded. A node with a failed operand is
 /// never handed to `expand_node`, whose operands must all be filled in.
 pub fn expand_rowwise(repr: &ModelRepr, funcs: FuncSet) -> RowwiseProgram {
+    expand_wanted(repr, funcs, None)
+}
+
+/// [`expand_rowwise`] of these constraints only, by their index: the objective and every
+/// other row are refused, and no node that only they read is expanded.
+pub fn expand_some_rows(repr: &ModelRepr, funcs: FuncSet, constraints: &[usize]) -> RowwiseProgram {
+    let mut wanted = vec![false; repr.arena.len()];
+    for c in constraints.iter().filter_map(|&c| repr.constraints.get(c)) {
+        wanted[c.body.0] = true;
+    }
+    for i in (0..wanted.len()).rev() {
+        if wanted[i] {
+            for c in operands(repr.arena.get(ExprId(i))) {
+                wanted[c.0] = true;
+            }
+        }
+    }
+    expand_wanted(repr, funcs, Some(&wanted))
+}
+
+fn expand_wanted(repr: &ModelRepr, funcs: FuncSet, wanted: Option<&[bool]>) -> RowwiseProgram {
     let arena = &repr.arena;
     let n = arena.len();
     let partial = shapes_of_partial(arena);
@@ -744,6 +765,10 @@ pub fn expand_rowwise(repr: &ModelRepr, funcs: FuncSet) -> RowwiseProgram {
     let mut failed: Vec<Option<ExpandError>> = vec![None; n];
 
     for i in 0..n {
+        if wanted.is_some_and(|w| !w[i]) {
+            failed[i] = Some(ExpandError("not asked for".into()));
+            continue;
+        }
         if let Err(e) = &partial[i] {
             failed[i] = Some(e.clone());
             continue;

@@ -7079,6 +7079,20 @@ def _withhold_false_primal(result: "SolveResult", error: str = _FALSE_PRIMAL_ERR
     result.error = error
 
 
+def _withhold_mapped_point(result: "SolveResult", error: str) -> None:
+    """Withhold a point mapped back from a rewritten model that the declared one rejects.
+
+    An alarm (:func:`_withhold_false_primal`) unless the inner solve had refused the point
+    itself, as ``Model.solve`` flags it (#1561): then the way back is not at fault, the
+    point is only unverified, and nothing is known but the bound (#2927).
+    """
+    refused = float((result.solver_stats or {}).get("certificate/incumbent_unverified", 0.0))
+    _withhold_false_primal(result, error)
+    if refused:
+        result.status = "unknown"
+        result.error = None
+
+
 #: How many ``Model.solve`` calls are on the stack (#1537 C). A ContextVar, not a
 #: thread-local: ``_run_with_deep_recursion`` runs deep solves on a worker thread
 #: inside ``contextvars.copy_context()``, which carries this but not a

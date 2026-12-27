@@ -230,7 +230,7 @@ def try_solve(
     ``infeasible`` (left to the original solve to prove, with the time that is left).
     """
     from discopt._repr_cache import rounds_a_factor
-    from discopt.modeling.core import SolveResult, _withhold_false_primal, model_from_repr
+    from discopt.modeling.core import SolveResult, _withhold_mapped_point, model_from_repr
     from discopt.validation.feasibility import verify_point
 
     # ``presolve=False`` asks for the model as written: this route is a presolve.
@@ -409,7 +409,7 @@ def try_solve(
             FLAG,
             check.reason,
         )
-        _withhold_false_primal(
+        _withhold_mapped_point(
             out,
             "the point lifted from the presolved model is infeasible in the original "
             f"model ({check.reason}); it was withheld (false-primal guard, #772)",

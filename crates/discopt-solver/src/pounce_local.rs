@@ -9,7 +9,7 @@ use crate::lifted::{complete, Lifted, Use};
 use discopt_core::bnb::elementary::Elementary;
 use discopt_core::bnb::point_check::takes_several;
 use discopt_core::bnb::spatial_build::Func;
-use discopt_core::bnb::spatial_solve::LocalSolver;
+use discopt_core::bnb::spatial_solve::{Effort, LocalSolver};
 use discopt_core::expr::{
     BinOp, ConstraintSense, ExprId, ExprNode, MathFunc, ModelRepr, ObjectiveSense, UnOp, VarInfo,
     VarType,
@@ -100,7 +100,7 @@ pub(crate) fn check_options(options: &[(String, String)]) -> Result<(), OptionFa
         near: None,
     };
     let case = NlVariation::default();
-    match trial.run(&case, Duration::from_secs(1)) {
+    match trial.run(&case, Duration::from_secs(1).into()) {
         Err(why) => Err(OptionFault::Value(why)),
         Ok((status, _)) if refused(status) => Err(OptionFault::Value(format!("{status:?}"))),
         Ok(_) => Ok(()),
@@ -176,7 +176,7 @@ impl PounceLocal {
 }
 
 impl LocalSolver for PounceLocal {
-    fn solve(&mut self, x0: &[f64], lo: &[f64], hi: &[f64], time: Duration) -> Option<Vec<f64>> {
+    fn solve(&mut self, x0: &[f64], lo: &[f64], hi: &[f64], effort: Effort) -> Option<Vec<f64>> {
         // POUNCE takes neither an empty box nor one without a free variable. The second
         // holds one point, which the caller judges like any other.
         if lo.iter().zip(hi).any(|(l, h)| l > h) {
@@ -202,7 +202,7 @@ impl LocalSolver for PounceLocal {
             ..NlVariation::default()
         };
         let run = |case: &NlVariation| {
-            self.run(case, time)
+            self.run(case, effort)
                 .unwrap_or_else(|why| panic!("POUNCE rejected an option: {why}"))
         };
         let (mut status, mut x) = run(&case);
@@ -239,7 +239,7 @@ impl LocalSolver for PounceLocal {
         x0: &[f64],
         (at, to): (&[usize], &[f64]),
         (lo, hi): (&[f64], &[f64]),
-        time: Duration,
+        effort: Effort,
     ) -> Option<Vec<f64>> {
         // `to` is fixed columns of one problem, so that it is translated once.
         if self.near.as_ref().is_none_or(|(of, _)| of != at) {
@@ -249,7 +249,7 @@ impl LocalSolver for PounceLocal {
         }
         let (_, near) = self.near.as_mut()?;
         let with = |v: &[f64]| [v, to].concat();
-        let mut x = near.solve(&with(x0), &with(lo), &with(hi), time)?;
+        let mut x = near.solve(&with(x0), &with(lo), &with(hi), effort)?;
         x.truncate(self.n_vars);
         self.iterations
             .set(self.iterations.get() + near.iterations.take());
@@ -420,7 +420,7 @@ impl PounceLocal {
         time: Duration,
     ) -> Option<(Vec<f64>, Option<Vec<f64>>)> {
         self.last = RefCell::new(None);
-        let x = self.solve(x0, lo, hi, time)?;
+        let x = self.solve(x0, lo, hi, time.into())?;
         let own = self.nlp.problem().g_l.len() - 2 * self.uses.len();
         let rows = self.last.take().map(|last| last.rows[..own].to_vec());
         Some((x, rows.filter(|r| r.iter().all(|v| v.is_finite()))))
@@ -435,9 +435,9 @@ impl PounceLocal {
                 let width = |v: &f64| v + sign * EQUALITY_WIDTH * v.abs().max(1.0);
                 lo.iter().map(width).collect::<Vec<_>>()
             };
-            self.solve(x, &by(-1.0), &by(1.0), time)?;
+            self.solve(x, &by(-1.0), &by(1.0), time.into())?;
         } else {
-            self.solve(x, lo, hi, time)?;
+            self.solve(x, lo, hi, time.into())?;
         }
         self.last.take()
     }
@@ -606,7 +606,7 @@ impl PounceLocal {
     fn run(
         &self,
         case: &NlVariation,
-        time: Duration,
+        effort: Effort,
     ) -> Result<(ApplicationReturnStatus, Option<Vec<f64>>), String> {
         let nlp = self
             .nlp
@@ -614,15 +614,21 @@ impl PounceLocal {
             .expect("a case has one entry per variable and row");
         let mut app = IpoptApplication::new();
         let options = app.options_mut();
+        let seconds = effort.time.as_secs_f64().max(1e-3);
         let defaults = [
             options.set_integer_value("print_level", 0, true, true),
             // The point is the product: keep it inside the declared bounds and rows.
             options.set_numeric_value("bound_relax_factor", 0.0, true, true),
             options.set_numeric_value("constr_viol_tol", 1e-8, true, true),
-            options.set_numeric_value("max_wall_time", time.as_secs_f64().max(1e-3), true, true),
+            options.set_numeric_value("max_wall_time", seconds, true, true),
         ];
         for r in defaults {
             r.map_err(|e| e.message)?;
+        }
+        if let Some(most) = effort.iterations {
+            let most = i32::try_from(most).unwrap_or(i32::MAX);
+            let set = options.set_integer_value("max_iter", most, true, true);
+            set.map_err(|e| e.message)?;
         }
         for (name, value) in &self.options {
             let set = options.set_from_text(name, value, true);
@@ -1007,10 +1013,13 @@ mod tests {
         let m = parse_nl(nl).unwrap();
         let mut local = PounceLocal::new(&m).unwrap();
         let second = Duration::from_secs(5);
-        assert_eq!(local.solve(&[1.0], &[3.0], &[3.0], second), Some(vec![3.0]));
+        assert_eq!(
+            local.solve(&[1.0], &[3.0], &[3.0], second.into()),
+            Some(vec![3.0])
+        );
         assert!(local.reduced_costs().is_none(), "POUNCE did not run");
-        assert_eq!(local.solve(&[1.0], &[3.0], &[2.0], second), None);
-        let free = local.solve(&[1.0], &[0.0], &[10.0], second).unwrap();
+        assert_eq!(local.solve(&[1.0], &[3.0], &[2.0], second.into()), None);
+        let free = local.solve(&[1.0], &[0.0], &[10.0], second.into()).unwrap();
         assert!(free[0].abs() < 1e-3, "{free:?}");
     }
 
@@ -1026,7 +1035,7 @@ mod tests {
         let mut check = PointCheck::new(&m).unwrap();
         let second = Duration::from_secs(5);
         let p = local
-            .solve(&[1.0, 1.0], &[0.0; 2], &[10.0; 2], second)
+            .solve(&[1.0, 1.0], &[0.0; 2], &[10.0; 2], second.into())
             .unwrap();
         let at = check.check(&p).unwrap();
         // Stationary: 2(x-3) = 4/x^2, at x = 3.2017...
@@ -1036,7 +1045,7 @@ mod tests {
         );
         assert!((p[0] * p[1] - 4.0).abs() < 1e-6);
         let q = local
-            .solve(&[2.0, 1.0], &[2.0, 0.0], &[2.0, 10.0], second)
+            .solve(&[2.0, 1.0], &[2.0, 0.0], &[2.0, 10.0], second.into())
             .unwrap();
         assert_eq!(q[0], 2.0);
         assert!((q[1] - 2.0).abs() < 1e-6 && check.check(&q).unwrap().objective > at.objective);
@@ -1054,13 +1063,15 @@ mod tests {
         let time = Duration::from_secs(10);
         let hi = [9.0; 2];
         let mut near = |to: &[f64], at: &[usize], low: f64, want: [f64; 2]| {
-            let found = local.nearest(&m, &[0.6, 0.1], (at, to), (&[low, -9.0], &hi), time);
+            let found = local.nearest(&m, &[0.6, 0.1], (at, to), (&[low, -9.0], &hi), time.into());
             let found = found.unwrap();
             assert_eq!(found.len(), 2);
             for (f, w) in found.iter().zip(want) {
                 assert!((f - w).abs() < 1e-4, "{found:?} {want:?}");
             }
-            let own = local.solve(&[0.1, 0.1], &[-9.0; 2], &hi, time).unwrap();
+            let own = local
+                .solve(&[0.1, 0.1], &[-9.0; 2], &hi, time.into())
+                .unwrap();
             assert!((own[0] + 2.0).abs() < 1e-4, "{own:?}");
         };
         near(&[3.0, 4.0], &[0, 1], -9.0, [1.2, 1.6]);

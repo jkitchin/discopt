@@ -160,6 +160,15 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **A point that meets a constraint only because of a rounding is no longer certified (#2927).** For
+  `min x, 3*x >= 1e6, x <= 1e6/3`, `Model.solve()` reported `optimal`, though the largest `x` as a double
+  leaves the row 6e-11 short and no other column can make up for it. Such rows are now judged in exact
+  arithmetic. A miss that the rounding of a decimal in the model explains is still allowed:
+  `0.4*x >= 240000, x <= 600000` stays `optimal`. No model of MINLPLib is affected. The LP route
+  reports `unknown` or `feasible` for a point that is refused, no longer `error`.
+- **A longer `time_limit` no longer leads `heatexch_gen2` to a worse point (#2928).** The spatial search in
+  Rust gave its local solves and its searches near the best point a share of the time left, so another
+  limit, or a slower machine, was another search. Their budgets are now counted in work.
 - **An LP solve no longer ends with a basis that is short of columns (#2914).** Artificial variables left at a rounding error
   stayed in the basis, so the next solve could not start from it and began from nothing. MILPs and convex models with integers
   solve such LPs at every node: `batchs151208m` goes from open at 30 s to 8 s. No result was wrong.

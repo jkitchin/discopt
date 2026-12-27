@@ -676,7 +676,8 @@ fn with_tangents(
         let mut local = PounceLocal::new(model).ok()?;
         let (lo, hi) = proven.bounds();
         let left = deadline.map_or(FIRST_MAX, |d| d.saturating_duration_since(Instant::now()));
-        let x = local.solve(&box_centre(lo, hi), lo, hi, FIRST_MAX.min(left / 4))?;
+        let time = FIRST_MAX.min(left / 4);
+        let x = local.solve(&box_centre(lo, hi), lo, hi, time.into())?;
         // A poor point only gives a weak tangent.
         let x = (x.iter().zip(lo.iter().zip(hi))).map(|(x, (&l, &u))| x.max(l).min(u));
         let x: Vec<f64> = x.collect();
