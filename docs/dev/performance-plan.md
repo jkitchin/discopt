@@ -32366,7 +32366,8 @@ one proved by each route, the crate one point short. `register_function` terms, 
 `min x, 3 x >= 1e6, x <= fl(1e6 / 3)` has no point: `3 * fl(1e6 / 3)` is 6e-11 short of 1e6. In floating point the product is 1e6 exactly, so `verify_point` saw a violation of 0, did not hand the row to the exact judge of #2773, and a default `Model.solve()` was certified.
 
 **What decides now.** Two sizes per row, both from its Jacobian: how far floating point may be off (1024 roundings of the largest term), and what a move of 1e-4 of the columns that have room may make up for (`feasible_distance_cap`). Where the violation as computed is nearer to
-the second than the first, no computed number says whether the row holds, and it is judged on its exact residual. A point outside a bound by a tolerance must also hold with its columns put back at their bounds.
+the second than the first, no computed number says whether the row holds, and it is judged on its exact residual. A point outside a bound by a tolerance is also judged with its columns put back at their bounds, and refused if a row fails there by no more than rounding may be off.
+A larger miss at the bound is what the tolerance is for: the first version refused those too, and two existing tests (`test_2538_fbbt_tolerance_verdict.py`, `test_box_clip_exit_gate.py`) showed that it should not.
 
 **Which numbers may be off.** The model above is infeasible as doubles, but so is `0.4 x >= 240000, x <= 600000`, which holds as written, because the nearest double to 0.4 is another number. The exact judge therefore allows for the rounding of the row's data. Before, that was the
 rounding of every number in a row with a continuous column, the value of the column included, and this allowance is what let `fl(1e6 / 3)` pass. Now it is that of the decimals someone wrote: the coefficients, the right-hand side, and a column's value only where the column

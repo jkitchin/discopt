@@ -128,6 +128,16 @@ def test_random_corners_as_written():
         assert verify_point(m, x).ok, (coefs, ubs, rhs)
 
 
+def test_the_tolerance_of_the_bounds_is_for_a_miss_that_a_computation_sees():
+    """Nowhere in its bounds does ``x`` meet either row. At the bound the first is 2e-6 short,
+    and a tolerance says what to make of that; the second is short by a rounding."""
+    ub = 1e6 / 3
+    for more, ok in [(2e-6, True), (0.0, False)]:
+        m, _ = _model([3.0], [ub], 1e6 + more)
+        assert not verify_point(m, np.array([ub])).ok
+        assert verify_point(m, np.array([ub + 7e-7])).ok is ok
+
+
 def test_no_jacobian_where_every_column_has_room(monkeypatch):
     m = dm.Model("room")
     x = m.continuous("x", shape=(3,), lb=0, ub=10)

@@ -997,17 +997,17 @@ def _every_column_has_room(x: np.ndarray, layout: ColumnLayout) -> bool:
 
 def _rows_that_rounding_decides(
     J, x_flat: np.ndarray, val: np.ndarray, sense_code: np.ndarray, layout: ColumnLayout
-) -> np.ndarray:
-    """Rows whose verdict is within the rounding of their terms at ``x_flat``: their
-    violation, from the residual ``val``, and :func:`feasible_distance_cap` are no further
-    apart than that.
+) -> tuple[np.ndarray, np.ndarray]:
+    """By how much rounding may be off on each row at ``x_flat``, and the rows whose verdict
+    is within that: their violation, from the residual ``val``, and
+    :func:`feasible_distance_cap` are no further apart.
 
     ``2^53 x + z - 2^53 y <= 0`` is 0 at ``x = y = z = 1``, and exactly 1. ``3 x >= 1e6`` is 0
     at ``x = fl(1e6 / 3)``, and exactly ``-6e-11``: with that ``x`` at its upper bound no point
     of the model meets the row (#2927)."""
     decided = np.zeros(val.size, dtype=bool)
     if J.ndim != 2 or J.shape[0] < val.size or 0 in J.shape:
-        return decided
+        return np.zeros(val.size), decided
     scales, _ = _jacobian_row_scales_checked(J[: val.size, :], x_flat)
     with np.errstate(invalid="ignore"):
         off = ROW_ROUNDINGS * _EPS / 2 * scales
@@ -1020,7 +1020,7 @@ def _rows_that_rounding_decides(
         may_rise = (sense_code[rows] == 2) | ((sense_code[rows] == 3) & (val[rows] <= off[rows]))
         cap = np.minimum(np.where(may_fall, falls, np.inf), np.where(may_rise, rises, np.inf))
         decided[rows] = over[rows] > cap
-    return decided
+    return off, decided
 
 
 def _distance_caps(J_rows, x_flat: np.ndarray, layout: ColumnLayout) -> tuple:
@@ -1058,15 +1058,7 @@ def check_constraints(
         return VerifyResult(False, None, verdict.error)
     if not np.any(verdict.failed):
         return VerifyResult(True)
-    bad = np.nonzero(verdict.failed)[0]
-    w = int(bad[int(np.argmax(verdict.viol[bad] - verdict.allowed[bad]))])
-    if not verdict.scaled:
-        return VerifyResult(False, None, f"row {w} violated by {verdict.viol[w]:.3e}")
-    return VerifyResult(
-        False,
-        None,
-        f"row {w} violated by {verdict.viol[w]:.3e} (allowed {verdict.allowed[w]:.3e})",
-    )
+    return verdict.refusal(np.nonzero(verdict.failed)[0])
 
 
 @dataclass(frozen=True)
@@ -1077,7 +1069,8 @@ class _RowVerdicts:
     ``allowed`` the allowance it was judged against (``ABS_TOL * anchor`` for a row
     that never became a suspect). ``error`` is set, and the arrays are empty, when
     the rows could not be judged at all -- a caller must then refuse to vouch.
-    ``scaled`` records whether the scale-aware allowance was computed.
+    ``scaled`` records whether the scale-aware allowance was computed. ``rounding`` is by how
+    much floating point may be off on each row, or ``None`` where that was not asked.
     """
 
     failed: np.ndarray
@@ -1085,6 +1078,13 @@ class _RowVerdicts:
     allowed: np.ndarray
     scaled: bool = False
     error: Optional[str] = None
+    rounding: Optional[np.ndarray] = None
+
+    def refusal(self, bad: np.ndarray) -> VerifyResult:
+        """Names the worst of the rows ``bad``."""
+        w = int(bad[int(np.argmax(self.viol[bad] - self.allowed[bad]))])
+        allowed = f" (allowed {self.allowed[w]:.3e})" if self.scaled else ""
+        return VerifyResult(False, None, f"row {w} violated by {self.viol[w]:.3e}{allowed}")
 
 
 def _row_verdicts(
@@ -1177,7 +1177,7 @@ def _row_verdicts(
         layout = column_layout(model)
     # And the rows whose verdict a rounding could change.
     blind = np.zeros(n_rows, dtype=bool)
-    jacobian = None
+    jacobian = rounding = None
     if n_rows and not _every_column_has_room(x_flat, layout):
         try:
             jacobian = screen_jacobian(evaluator, x_flat)
@@ -1190,10 +1190,11 @@ def _row_verdicts(
                 "rows that hold only because of a rounding are not looked for",
             )
         else:
-            blind = judged & _rows_that_rounding_decides(jacobian, x_flat, val, sense_code, layout)
+            rounding, blind = _rows_that_rounding_decides(jacobian, x_flat, val, sense_code, layout)
+            blind &= judged
     suspect = np.nonzero(~undefined & ((viol > 0.0) | blind))[0]
     if suspect.size == 0:
-        return _RowVerdicts(failed, viol, allowed)
+        return _RowVerdicts(failed, viol, allowed, rounding=rounding)
 
     # Pass 2 — only the suspect rows get the full scale-keyed bound.
     # Copies: ``flat_variable_bounds`` returned fresh arrays here, and the
@@ -1212,7 +1213,7 @@ def _row_verdicts(
         # built on nothing). The rows that fail the plain absolute bound are the
         # rejection, exactly as before the cap existed.
         failed[suspect] = viol[suspect] > allowed[suspect]
-        return _RowVerdicts(failed, viol, allowed)
+        return _RowVerdicts(failed, viol, allowed, rounding=rounding)
     allowed[suspect] = np.minimum(
         ABS_TOL * np.maximum(anchor[suspect], scales),
         feasible_distance_cap(grad_norms, scales, plain_norms),
@@ -1261,7 +1262,7 @@ def _row_verdicts(
         _rejudge_exactly(
             model, x_flat, evaluator, rows, caps, g[rows], noise, failed, viol, allowed
         )
-    return _RowVerdicts(failed, viol, allowed, scaled=True)
+    return _RowVerdicts(failed, viol, allowed, scaled=True, rounding=rounding)
 
 
 def _recentred_reach(evaluator, rows: np.ndarray) -> np.ndarray:
@@ -2056,14 +2057,17 @@ def verify_point(
         res = check_constraints(model, x_flat, evaluator=evaluator, layout=layout)
         if not res.ok:
             return res
-        # A column may be outside its bound by a tolerance, but a row must not hold only
-        # because it is: ``3 x >= 1e6`` holds for ``x`` a hair above its bound
-        # ``fl(1e6 / 3)`` and nowhere in the model (#2927).
+        # A column may be outside its bound by a tolerance, and a row may need that. Not one
+        # that only a rounding tells from one that holds at the bound: ``3 x >= 1e6`` holds
+        # for ``x`` a hair above ``fl(1e6 / 3)``, its bound, and nowhere in the model (#2927).
         inside = np.clip(x_flat, layout.lb, layout.ub) if layout.bounds_match else x_flat
         if not np.array_equal(inside, x_flat):
-            res = check_constraints(model, inside, evaluator=evaluator, layout=layout)
-            if not res.ok:
-                return VerifyResult(False, None, f"{res.reason} (at the point in its bounds)")
+            there = _row_verdicts(model, inside, evaluator, layout=layout)
+            if there.error is None and there.rounding is not None:
+                bad = np.nonzero(there.failed & (there.viol <= there.rounding))[0]
+                if bad.size:
+                    res = there.refusal(bad)
+                    return VerifyResult(False, None, f"{res.reason} (at the point in its bounds)")
         from discopt.validation.domains import domain_check
 
         outside = domain_check(model, evaluator).violated(x_flat, ABS_TOL)
