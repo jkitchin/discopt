@@ -70,6 +70,38 @@ def test_a_disjunction_is_lowered():
 
 
 @built
+def test_a_default_bound_is_no_bound(tmp_path):
+    """A variable without bounds has 9.999e19 in Python and infinity in a ``.nl`` file. The Rust
+    solver took the first for a side of the box, and did not look for a true one: this is
+    MINLPLib's ex8_5_3 with its cubic in nested form, which had no bound after 40 nodes."""
+    m = dm.Model("nested_cubic")
+    x0, x1, z, a, b = (m.continuous(name) for name in ("x0", "x1", "z", "a", "b"))
+    mixing = dm.log(x0) * x0 + dm.log(x1) * x1
+    departure = dm.log(z - b) + dm.log(b / z + 1) * a / b
+    m.minimize(z + 5.04643 * x0 + 0.366877 * x1 + mixing - departure - 1)
+    m.subject_to(z * (z * (z - 1) + a - b - b**2) - a * b == 0)
+    m.subject_to(a == 1.04633 * x0**2 + 1.159644 * x0 * x1 + 0.379615 * x1**2)
+    m.subject_to(b == 0.0771517 * x0 + 0.0765784 * x1)
+    m.subject_to(x0 + x1 == 1)
+    assert m._variables[2].ub == 9.999e19
+    r = m.solve(solver="rust", max_nodes=200)
+    assert -0.0055 < r.bound <= -0.004 <= r.objective + 2e-4
+    assert r.node_count <= 200
+
+    # The same model with one spelling and with the other.
+    wells = dm.Model("wells")
+    x = wells.continuous("x", 2)
+    wells.minimize((x[0] ** 2 - 1) ** 2 + (x[0] * x[1] - 2) ** 2 + 0.1 * x[1] ** 2)
+    file = tmp_path / "wells.nl"
+    wells.to_nl(str(file))
+    again = dm.from_nl(str(file))
+    assert np.isinf(np.concatenate([np.ravel(v.ub) for v in again._variables])).all()
+    default, infinite = (one.solve(solver="rust") for one in (wells, again))
+    assert default.status == infinite.status == "optimal"
+    assert (default.node_count, default.bound) == (infinite.node_count, infinite.bound)
+
+
+@built
 def test_a_python_function_is_refused():
     """The documented error; it was a ``TypeError`` about an "expression type"."""
     m = dm.Model()

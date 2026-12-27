@@ -422,3 +422,22 @@ fn the_option_takes_its_names_only() {
     assert!(m.set_option("relaxation", "tight").is_err());
     assert!(m.set_option("relaxation", 1.0).is_err());
 }
+
+/// MINLPLib's `wallfix`: six equations over variables without an upper end, which the root's
+/// linear programs give all of them. The dual of each was off in its last bits where rows cancel,
+/// so none proved its end, and the bound stood at 0 for as long as the solve had.
+#[test]
+fn an_end_whose_rows_cancel_is_found_at_the_root() {
+    let file = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../python/tests/data/minlplib_nl/wallfix.nl"
+    );
+    let mut m = discopt_solver::ModelFile::read(file).unwrap().model;
+    m.set_option("max_nodes", 200usize).unwrap();
+    let out = m.optimize().unwrap();
+    assert_eq!(out.status, SolveStatus::Optimal);
+    assert!(out.nodes < 20, "{}", out.nodes);
+    let (value, bound) = (out.objective.unwrap(), out.bound.unwrap());
+    assert!((value - 1.0000046575934).abs() < 1e-8, "{value}");
+    assert!(bound <= value && value - bound < 1e-6, "{bound}");
+}

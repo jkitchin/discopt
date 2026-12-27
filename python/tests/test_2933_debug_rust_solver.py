@@ -278,18 +278,12 @@ def test_an_attached_session_ends_with_its_block():
     assert inner.checkpoints_seen == n > 0 and outer.checkpoints_seen > 0
 
 
-def _nested_cubic():
-    """MINLPLib's ex8_5_3 with its cubic in nested form, where the Rust solver finds no upper
-    end for ``z`` and so no bound."""
-    m = dm.Model("nested_cubic")
-    x0, x1, z, a, b = (m.continuous(name) for name in ("x0", "x1", "z", "a", "b"))
-    mixing = dm.log(x0) * x0 + dm.log(x1) * x1
-    departure = dm.log(z - b) + dm.log(b / z + 1) * a / b
-    m.minimize(z + 5.04643 * x0 + 0.366877 * x1 + mixing - departure - 1)
-    m.subject_to(z * (z * (z - 1) + a - b - b**2) - a * b == 0)
-    m.subject_to(a == 1.04633 * x0**2 + 1.159644 * x0 * x1 + 0.379615 * x1**2)
-    m.subject_to(b == 0.0771517 * x0 + 0.0765784 * x1)
-    m.subject_to(x0 + x1 == 1)
+def _no_lower_end():
+    """Goes to minus infinity along ``x y = 2`` with ``x`` to 0 from below. So the Rust solver can
+    only end at a limit and has no bound to give."""
+    m = dm.Model("no_lower_end")
+    x, y = m.continuous("x"), m.continuous("y")
+    m.minimize((x**2 - 1) ** 2 + (x * y - 2) ** 2 + 0.1 * y)
     return m
 
 
@@ -311,7 +305,7 @@ def test_a_route_that_goes_on_is_the_one_without_a_debugger(tmp_path, monkeypatc
     def solved(**kw):
         with warnings.catch_warnings(record=True) as told:
             warnings.simplefilter("always")
-            result = _nested_cubic().solve(max_nodes=40, **kw)
+            result = _no_lower_end().solve(max_nodes=40, **kw)
         return result, [str(w.message) for w in told if "debug" in str(w.message)]
 
     alone, silent = solved()

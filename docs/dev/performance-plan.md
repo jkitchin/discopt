@@ -32598,3 +32598,40 @@ Before the budgets of section 272 `tricp` and `kall_diffcircles_10` were proved 
 ### 274.5 Not measured
 
 The full corpus was not run again, so the number of models that SCIP proves and discopt does not is still the 75 of `86e3903`. The panel of 274.3 was not repeated after the rebase on `fafc96c` (#2934), which changes the routes of LPs and geometric programs; the 24 and the tests were.
+
+## 275. Variables without bounds in the Rust solver: three defects (2026-12-27)
+
+Found with the debugger of #2933 on models that stop at a bound of 0 or have none. `main` below is `e1ce1bb`, which has the same solver as `daf4008` but not its debugger.
+
+### 275.1 Causes and fixes
+
+1. **Python's default bound was a side of the box.** A variable declared without bounds has 9.999e19 in Python and infinity in a `.nl` file. The rules of section 274 for open sides (`open_sides`, `near_points`) took the first for a side and did nothing. So the default route of `Model.solve()` was weaker than `discopt-solver` on the file of the same model. The binding now gives the solver infinity for a default bound.
+2. **Split points of 5e19.** The LP layer writes an open side as 1e20, and the midpoint of such a box was taken for its split point, 5e19. No term has a relaxation in either half, so the children were no better than the node. From 1e19 on, the bound the relaxations use for "none", a side is open for the split too, and the rule for open boxes applies: the split moves out from the LP's point by factors of 3.
+3. **A root bound lost to a reduced cost of 1e-19.** The safe bound needs a reduced cost of exactly 0 for an open column that is basic. Where rows cancel in it, the solve has 1e-19, which meets the open side and leaves no bound. Section 274 moves the cost of such a column and solves again, but a column that is part of a ray follows every cost but 0 without an end. The dual is now first rounded to multiples of 2^-36 of its largest entry (`rounded_dual`), which takes no linear program: the multipliers of such a vertex are plain numbers. The bound holds for every dual, so a wrong guess proves nothing and costs only the look. If that proves nothing, the moved cost is tried as before, and then again from the rounded dual with the columns of zero reduced cost left alone.
+
+`wallfix` needs the third: with the first two alone its bound stays at 0, and with it the model is proved at the root in 1 node and 0.02 s.
+
+### 275.2 Panels
+
+400 MINLPLib models with an open side and at most 200 variables, drawn at random, 3 s each. "Python" is `main` with the sides as Python declares them, "file" is `main` on the file, "now" is this change, for which both are the same. No status, value or bound contradicts the best known value.
+
+| | proved | with a bound | with a point | time |
+|---|---|---|---|---|
+| Python | 199 | 352 | 366 | 651 s |
+| file | 245 | 369 | 379 | 560 s |
+| now | 247 | 368 | 377 | 560 s |
+
+- "file" to "now": `wallfix`, `sssd18-06` and `smallinvDAXr2b050-055` are proved, `smallinvDAXr1b100-110` is not. The last three end within 0.1 s of the limit on either side.
+- `ngone` and `heatexch_gen2` have a point in "file" and none in "now". That was load from a build on the same machine: repeated without it, both agree. The first 200 models ran under that load.
+- Nodes per second, on the 191 models that ran at least 0.5 s: the same (geometric mean of the ratios 0.995).
+- Three models are far slower per node, repeated twice in turn on a quiet machine: `shiporig` (1,500 nodes in 3.6 s, was 0.43 s), `lakes` (69 nodes in 8 s, was 100 in 1.0 s) and `ex8_1_3` (1.3 s, was 0.5 s). The old nodes were cheap because they were empty of content: `shiporig` spent 740 of 763 splits on one variable, at points like 3.3e61, and their linear programs failed at once. What the new ones give: a bound of 72 instead of -0.007 on `lakes`, the optimum 3 instead of 30 on `ex8_1_3`, nothing yet on `shiporig`.
+- The 74 models in the repository, 300 nodes, with a clock that stands still so that no limit in seconds plays a part: 68 have the same status, value, bound, nodes and solution file to the last digit. `wallfix` is solved, `prolog` has a better point, and the bound of `heatexch_gen1` is higher in its 15th digit; all three have open sides. `bchoco07`, `bchoco08` and `hda` did not end in 60 s and were not compared.
+
+### 275.3 Tried and left out, and retracted
+
+- *Bounds on open sides from linear programs over the linear rows*, before the relaxation. On 817 models with an open side it changed the closed sides of 7 and improved one root bound (`st_qpc-m0`, -6 to -5, solved after that). It does nothing for `wallfix`.
+- *Retracted:* that the bound depends on how an equation is written. A test of #2939 said so of the cubic of `ex8_5_3` in nested and in expanded form. The two models differed in their default bounds, one from Python and one from a file. That is the first defect here, and with it fixed both forms are solved.
+
+### 275.4 Not done
+
+`mhw4d` still has no bound: a cube in its objective has no lower end over the open box, and no row gives it one. Two bounds that follow from the equations by hand solve it in 107 nodes (`docs/notebooks/debug_stuck_solve.ipynb`). `shiporig` still splits boxes that lie beyond 1e19.

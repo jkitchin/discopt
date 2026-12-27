@@ -9,7 +9,7 @@
 use crate::debug_bindings::{left, Bridge, Calls, Job};
 use crate::expr_bindings::PyModelRepr;
 use discopt_core::clock::Instant;
-use discopt_core::expr::ModelRepr;
+use discopt_core::expr::{ModelRepr, VarInfo};
 use discopt_solver::debug::{Ended as Over, Report};
 use discopt_solver::{
     is_rounded, solve, solve_convex_once, solve_geometric, solve_if_convex, solve_lp, BuildRefusal,
@@ -19,6 +19,7 @@ use numpy::{PyArray1, PyReadonlyArray1};
 use pyo3::exceptions::{PyKeyboardInterrupt, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
@@ -378,6 +379,27 @@ fn seconds(t: f64) -> PyResult<Option<Duration>> {
     (limit.map(Some)).map_err(|e| PyValueError::new_err(format!("time limit: {e}")))
 }
 
+/// `DEFAULT_VARIABLE_BOUND` in Python, the bound of a variable that was given none.
+const NO_BOUND: f64 = 9.999e19;
+
+/// `model` with an open side where a variable has the default bound. Python documents that
+/// one as no bound, and the solver reads only `1e20` as such: it took the default for a side
+/// of the box, so it looked for no true one (`open_sides`, `near_points`) and split at 5e19.
+fn without_default_bounds(model: &ModelRepr) -> Cow<'_, ModelRepr> {
+    let default = |v: &f64| v.is_finite() && v.abs() >= NO_BOUND;
+    let sides = |v: &VarInfo| v.lb.iter().chain(&v.ub).any(default);
+    if !model.variables.iter().any(sides) {
+        return Cow::Borrowed(model);
+    }
+    let mut own = model.clone();
+    for v in own.variables.iter_mut() {
+        for b in v.lb.iter_mut().chain(&mut v.ub).filter(|b| default(b)) {
+            *b = b.signum() * f64::INFINITY;
+        }
+    }
+    Cow::Owned(own)
+}
+
 /// `work` on the model of `repr` in a thread of its own, while this one does what a debugger
 /// asks of Python and looks at Python's signals. A signal raises `interrupt`; the first Ctrl-C
 /// raises `pause` instead, if there is one.
@@ -392,7 +414,7 @@ fn watched<T: Send>(
         // They stand beside the model: solving it would drop them.
         return Err(PyValueError::new_err("complementarity: lower it first"));
     }
-    let model = repr.model();
+    let model = &*without_default_bounds(repr.model());
     // Pyodide has no threads: there the search runs on this one, without Ctrl-C.
     let threads = discopt_core::parallel::threads_available();
     let (to, jobs) = channel::<Job>();

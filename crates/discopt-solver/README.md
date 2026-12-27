@@ -63,7 +63,8 @@ discopt-solver -f model.nl -s my.set -l run.log -q    flags as those of scip
 discopt-solver stub -AMPL                             AMPL's protocol, as Pyomo calls it: writes stub.sol
 ```
 
-The settings are the options of `Model::set_option`; `discopt-solver --help` lists them.
+The settings are the options of `Model::set_option`. `discopt-solver --help` lists those for a file,
+and the documentation of `Model::set_option` lists all; the command takes them all.
 
 ## Debugger
 
