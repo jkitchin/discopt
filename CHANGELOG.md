@@ -185,7 +185,9 @@ The release procedure that produces these entries is documented in
 - **Variables without bounds in the Rust solver.** Found with the debugger and by comparing 2,200 random models:
   - *Wrong answers.* `min x` with `0.2 x^4 >= 1` was certified at -1e14 by `discopt-solver`: the marker of an open side,
     1e20, was multiplied like a number. A convex mixed-integer model without a least value was certified at its first point.
-    `Model.solve()` certified a small linear model at -19.922 where the optimum is -19.963.
+    A small linear model was certified at -19.922 where the optimum is -19.963: the presolve of a MILP rounded
+    `coefficient * bound` when it summed up a row, and not when the bound moved. That could happen with bounds from 1e12 on,
+    also explicit ones.
   - A variable declared without bounds in Python has 9.999e19 as its bound, and the solver took that for a side of its
     box. The rules for open boxes did not apply, so `Model.solve()` was weaker than `discopt-solver` on the same model as a file.
   - Such a box was split in its middle, at 5e19, where no relaxation says anything. The split now moves out from the
@@ -194,6 +196,7 @@ The release procedure that produces these entries is documented in
     first, at no cost.
   - A convex model with a free variable often had no cuts, and so no bound. The points as good as the first one now get a box.
   - A search whose best point is past every bound it could prove ends as `unresolved`, not at the time limit.
+  - `DISCOPT_OPEN_DEFAULT_BOUNDS=0` and `DISCOPT_LEVEL_BOX=0` turn the second and the fifth of these off.
 
   Of 400 MINLPLib models with an open side, `Model.solve()` proves 252 in 3 s where it proved 213, and none of the values or bounds was wrong.
 - **What an adversarial round found in the debugger.** Names with control characters in a model reached the terminal
