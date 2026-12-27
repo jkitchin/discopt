@@ -174,8 +174,8 @@ Do not guess at options first: the solver's own debugger says what holds a solve
 Do not steer (`inject`, `hint`, `--allow-steer`) to make a solve look better. Steering changes the
 search, can cost time and the proof, and is for a person to turn on.
 
-If the debugger fired no checkpoints, a warning says so (an LP, or a method without a tree). Then,
-or in addition:
+A model that needs no search tree, such as an LP, has one pause, at its end. If the debugger fired
+no checkpoints at all, a warning says so. Then, or in addition:
 - Read layer profiling on the result (`rust_time`, `python_time`, and the
   subsets `pounce_time` and `jax_time`). High rust = tree too big (tighten
   bounds/relaxation), or NLP solves if `pounce_time` is most of it (simplify

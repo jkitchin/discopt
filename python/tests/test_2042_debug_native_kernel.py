@@ -111,8 +111,10 @@ def test_attached_debugger_skips_highs_on_a_pure_milp(monkeypatch):
     assert r.objective == pytest.approx(plain.objective, abs=1e-6)
 
 
-def test_route_without_a_tree_warns_instead_of_staying_silent():
-    """An LP has no tree to step through; the session sees nothing, and is told so."""
+def test_route_without_a_tree_warns_instead_of_staying_silent(monkeypatch):
+    """The LP route in Python has no tree to step through; the session sees nothing, and is
+    told so. (That of the Rust solver pauses at its end, #2933.)"""
+    monkeypatch.setenv("DISCOPT_LP_CRATE", "0")
     m = dm.Model("lp")
     x = m.continuous("x", lb=0, ub=4)
     y = m.continuous("y", lb=0, ub=4)

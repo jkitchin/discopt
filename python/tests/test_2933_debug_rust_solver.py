@@ -124,8 +124,123 @@ def test_the_rust_solver_can_be_named_too():
     assert program.answer("print model")["ok"]
 
 
-def test_an_attached_debugger_without_a_tree_is_told_so():
-    """As for ``debug=`` (#2042): an LP has nothing to step through."""
+def _lp():
+    m = dm.Model("lp")
+    x = m.continuous("x", shape=3, lb=0, ub=10)
+    m.maximize(3 * x[0] + 2 * x[1] + x[2])
+    m.subject_to(x[0] + x[1] + x[2] <= 12, name="cap")
+    m.subject_to(x[0] - x[1] <= 2, name="lead")
+    return m
+
+
+def _infeasible_lp():
+    m = _lp()
+    m.subject_to(m._variables[0][0] + m._variables[0][1] >= 30)
+    return m
+
+
+def _convex():
+    m = dm.Model("convex")
+    x = m.continuous("x", lb=-5, ub=5)
+    y = m.continuous("y", lb=-5, ub=4)
+    m.minimize(x**2 + dm.exp(y) + 7)
+    m.subject_to(x + y >= 1)
+    return m
+
+
+def _geometric():
+    m = dm.Model("geometric")
+    x = m.continuous("x", lb=0.1, ub=10)
+    y = m.continuous("y", lb=0.1, ub=10)
+    m.minimize(x * y + 4 / (x * y**0.5) + x**2)
+    m.subject_to(x * y**2 <= 20)
+    return m
+
+
+def _logic():
+    m = dm.Model("logic")
+    x = m.continuous("x", lb=0, ub=10)
+    y = m.continuous("y", lb=0, ub=10)
+    m.either_or([[x <= 3, y >= 5], [x >= 6, y <= 2]], name="sides")
+    m.minimize((x - 4.4) ** 2 + (y - 3) ** 2)
+    return m
+
+
+#: The classes of the crate that ``MODELS`` leaves out, their routes and their searches.
+OTHERS = {
+    _lp: ("rust-lp", "linear"),
+    _infeasible_lp: ("rust-lp", "linear"),
+    _convex: ("rust-convex", "convex"),
+    _geometric: ("rust-geometric", "convex"),
+    _logic: ("rust-logic", None),
+}
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("build", OTHERS)
+def test_every_class_of_the_crate_is_heard(build, tmp_path):
+    """A method without a tree too: it pauses at its end, with the answer."""
+    route, method = OTHERS[build]
+    plain = build().solve()
+    assert plain.algorithm_route.startswith(route)
+    program = Program("print point", "print model", "diagnose", "viz tree", "continue")
+    trace = tmp_path / "t.jsonl"
+    session = program.session(trace=trace)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        seen = build().solve(debug=session)
+    assert _facts(seen) == _facts(plain)
+    for side in ("constraint_duals", "bound_duals_lower", "bound_duals_upper", "x"):
+        a, b = getattr(seen, side), getattr(plain, side)
+        assert (a is None) == (b is None) and set(a or ()) == set(b or ()), side
+        for name in a or ():
+            np.testing.assert_array_equal(a[name], b[name])
+    assert session.checkpoints_seen > 0
+    for command in ("print model", "diagnose", "viz tree"):
+        assert program.answer(command)["ok"], command
+    assert program.answer("print point")["ok"] == (plain.x is not None)
+    kept = debug.Trace(trace).summary
+    assert (kept["status"], kept["nodes"]) == (plain.status, plain.node_count)
+    began = [e for e in map(json.loads, trace.read_text().splitlines()) if e["event"] == "search"]
+    assert method is None or began[-1]["method"] == method
+
+
+def test_one_local_solve_that_proves_nothing_is_not_shown(monkeypatch, tmp_path):
+    """Another method goes on from its point. The debugger is not told of a solve that is over,
+    and the trace is not said to be written."""
+    from discopt import _rust
+
+    def build():
+        m = dm.Model("open")
+        x = m.continuous("x", lb=-5, ub=5)
+        y = m.continuous("y", lb=-5, ub=4)
+        m.minimize(x**2 + dm.exp(y))
+        m.subject_to(x + y >= 1)
+        return m
+
+    ended, solve = [], _rust.solve_convex_once_py
+
+    def told(*args, **kw):
+        raw = solve(*args, **kw)
+        ended.append((raw["status"], raw["debug"]["steps"]))
+        return raw
+
+    plain = build().solve(gap_tolerance=0.0, abs_gap_tolerance=0.0)
+    monkeypatch.setattr(_rust, "solve_convex_once_py", told)
+    program = Program("continue")
+    with pytest.warns(UserWarning, match="fired no debugger checkpoints"):
+        seen = build().solve(
+            gap_tolerance=0.0,
+            abs_gap_tolerance=0.0,
+            debug=program.session(trace=tmp_path / "t.jsonl"),
+        )
+    assert ended == [("unresolved", 0)]
+    assert _facts(seen) == _facts(plain) and not program.heard
+
+
+def test_an_attached_debugger_without_a_tree_is_told_so(monkeypatch):
+    """As for ``debug=`` (#2042): the LP route in Python has nothing to step through."""
+    monkeypatch.setenv("DISCOPT_LP_CRATE", "0")
     m = dm.Model("lp")
     x = m.continuous("x", lb=0, ub=4)
     m.maximize(x)

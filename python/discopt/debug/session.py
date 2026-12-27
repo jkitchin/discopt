@@ -8,6 +8,7 @@ frontend-agnostic; ``frontend.interact(ctx, session)`` drives the engine.
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING, Optional, Protocol
 
 from .checkpoints import DEFAULT_STOP, Checkpoint
@@ -39,8 +40,8 @@ class DebugSession:
         *,
         enter_on_error: bool = False,
         allow_steer: bool = True,
-        trace: Optional[str] = None,
-        page: Optional[str] = None,
+        trace: "Optional[str | os.PathLike[str]]" = None,
+        page: "Optional[str | os.PathLike[str]]" = None,
     ) -> None:
         self.engine = DebugCommandEngine()
         self.frontend = frontend
@@ -59,8 +60,8 @@ class DebugSession:
         self.allow_steer = allow_steer
         #: Files for what happened in a solve of the Rust solver: a line of JSON per node, and
         #: an HTML page (#2933). ``traced`` says that they were written.
-        self.trace = trace
-        self.page = page
+        self.trace = None if trace is None else os.fspath(trace)
+        self.page = None if page is None else os.fspath(page)
         self.traced = False
         #: How the search that it saw ended, if another route went on from there without it.
         self.stood_back: Optional[str] = None

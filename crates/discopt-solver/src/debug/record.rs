@@ -138,6 +138,15 @@ impl Record {
         if let Some(&(k, since)) = self.parts.last() {
             out[k].seconds += (t - since).max(0.0);
         }
+        for part in &mut out {
+            let mut of = (self.searches.iter()).filter(|s| tree_of(&s.method) == part.name);
+            if let Some(first) = of.next() {
+                let treeless = |s: &Search| s.ended.is_some() && s.no_nodes().is_some();
+                if treeless(first) && of.all(treeless) {
+                    part.name = format!("{} method", first.method);
+                }
+            }
+        }
         out.sort_by(|a, b| b.seconds.total_cmp(&a.seconds));
         out
     }
@@ -316,6 +325,19 @@ pub(crate) fn tree_of(method: &str) -> String {
 }
 
 impl Search {
+    /// What to say of a search without nodes where one is asked for: a linear program and a
+    /// convex one have an answer without a tree.
+    pub(crate) fn no_nodes(&self) -> Option<String> {
+        let id = self.id;
+        match &self.ended {
+            _ if !self.nodes.is_empty() || self.now.nodes > 0 => None,
+            Some((_, how)) => Some(format!(
+                "search {id} had no nodes: it ended ({how}) without a tree"
+            )),
+            None => Some(format!("search {id} has no nodes yet")),
+        }
+    }
+
     /// The name of column `c`.
     pub(crate) fn column(&self, c: Option<usize>) -> String {
         let Some(c) = c else {

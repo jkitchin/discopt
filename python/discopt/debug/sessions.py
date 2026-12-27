@@ -79,8 +79,8 @@ path. A session with `trace=FILE` keeps the solve, and `debug_start(replay=FILE)
 again without solving, also for a file of `discopt-solver --trace`.
 
 A model that another route than the Rust solver takes (`engine: python`) has the smaller
-engine: `step`, `break`, `print`, `watch`. A model without a search tree, such as an LP, ends
-without a pause.
+engine: `step`, `break`, `print`, `watch`. A model that needs no search tree, such as an LP,
+has one pause, at its end, or with that engine none.
 
 ## What it cannot do
 

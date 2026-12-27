@@ -297,6 +297,49 @@ fn a_solve_without_a_bound_is_explained() {
     }
 }
 
+/// A linear program has an answer and no nodes: each command says so, or shows what there is.
+#[test]
+fn a_solve_without_a_tree_has_its_pause_and_its_point() {
+    let mut m = Model::new();
+    let x = m.add_var(crate::VarType::Continuous, 0.0, 10.0).unwrap();
+    let y = m.add_var(crate::VarType::Continuous, 0.0, 10.0).unwrap();
+    m.set_objective(crate::ObjectiveSense::Maximize, 3.0 * x + 2.0 * y)
+        .unwrap();
+    m.add_constraint(f64::NEG_INFINITY, x + y, 12.0).unwrap();
+    let of_nodes = [
+        "viz tree",
+        "viz progress",
+        "viz open",
+        "viz lp",
+        "viz branching",
+        "viz box",
+        "print node",
+        "print nodes",
+        "print path",
+        "print box",
+        "goto 1",
+    ];
+    let others = ["diagnose", "print point", "viz time"];
+    let says: Vec<&str> = of_nodes.iter().chain(&others).copied().collect();
+    let (out, heard) = talk(&mut m, &says, plain);
+    assert_eq!((out.status, out.nodes), (SolveStatus::Optimal, 0));
+    let of = |kind: &str| heard.iter().filter(|e| e["event"] == kind).count();
+    assert_eq!((of("pause"), of("terminated")), (0, 1), "{heard:#?}");
+    for command in of_nodes {
+        let of = answer(&heard, command);
+        let said = format!("{}{}", text(of), of["error"].as_str().unwrap_or(""));
+        // `viz` also says where its data is.
+        let none = "search 1 had no nodes: it ended (optimal) without a tree";
+        assert_eq!(said.lines().next(), Some(none), "{command}");
+    }
+    assert!(text(answer(&heard, "print point")).contains("= 10"));
+    let time = text(answer(&heard, "viz time"));
+    assert!(
+        time.contains("linear method") && !time.contains("tree"),
+        "{time}"
+    );
+}
+
 /// What a trace says is what the session knew.
 #[test]
 fn a_trace_holds_the_whole_solve() {

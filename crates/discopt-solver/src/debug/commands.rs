@@ -19,13 +19,13 @@ const SHOWN: usize = 20;
 const ALL: usize = 2000;
 
 /// Where a command wants the node in hand and there is none.
-const NO_NODE: &str = "no node live at this checkpoint; 'print node N' shows an earlier one";
+pub(crate) const NO_NODE: &str =
+    "no node live at this checkpoint; 'print node N' shows an earlier one";
 
-fn no_such_node(search: usize, known: usize) -> String {
-    match known {
-        0 => format!("search {search} has no nodes yet"),
-        n => format!("search {search} has the nodes 1 to {n}"),
-    }
+fn no_such_node(s: &Search) -> String {
+    let known = s.nodes.len();
+    s.no_nodes()
+        .unwrap_or_else(|| format!("search {} has the nodes 1 to {known}", s.id))
 }
 
 /// The names of the commands.
@@ -251,7 +251,7 @@ impl Session {
                 let s = self.search().ok_or("there was no search")?;
                 let (id, known) = (s.id, s.nodes.len());
                 if n == 0 || (over && n as usize > known) {
-                    return Err(no_such_node(id, known));
+                    return Err(no_such_node(s));
                 }
                 self.rerun(
                     Again {
@@ -546,8 +546,9 @@ impl Session {
                 values(form, &x, most, "the best point")
             }
             "nodes" => {
-                let Ok((s, hand)) = self.in_hand(place) else {
-                    return Ok(Reply::say([NO_NODE]));
+                let (s, hand) = match self.in_hand(place) {
+                    Ok(found) => found,
+                    Err(why) => return Ok(Reply::say([why])),
                 };
                 let row = self.node_data(s, &hand.node);
                 let line = self.node_line(s, &hand.node);
@@ -556,8 +557,9 @@ impl Session {
             "node" => self.print_node(rest, most, place)?,
             "path" => self.print_path(rest)?,
             "created" => {
-                let Ok((s, hand)) = self.in_hand(place) else {
-                    return Ok(Reply::say([NO_NODE]));
+                let (s, hand) = match self.in_hand(place) {
+                    Ok(found) => found,
+                    Err(why) => return Ok(Reply::say([why])),
                 };
                 let Some(discopt_core::debug::Fate::Branched(col, at)) = hand.node.fate else {
                     return Ok(Reply::say(["no children created at this checkpoint"])
@@ -714,7 +716,7 @@ impl Session {
         let hand = self.hand().filter(|_| place.name != OVER);
         match (self.search(), hand) {
             (Some(s), Some(h)) => Ok((s, h)),
-            _ => Err(NO_NODE.into()),
+            (s, _) => Err(s.and_then(Search::no_nodes).unwrap_or(NO_NODE.into())),
         }
     }
 
@@ -760,9 +762,11 @@ impl Session {
                 "in hand".to_string(),
             ));
         }
+        if let (true, None, Some(none)) = (rows.is_empty(), at, s.no_nodes()) {
+            return Ok(Reply::say([none]));
+        }
         while let Some(id) = at {
-            let known = s.nodes.len();
-            let node = s.get(id).ok_or_else(|| no_such_node(s.id, known))?;
+            let node = s.get(id).ok_or_else(|| no_such_node(s))?;
             let split = node.split.as_ref().map(|c| s.cut(c));
             rows.push((id, split, node.bound, node.fate.clone()));
             at = node.parent;
@@ -804,15 +808,16 @@ impl Session {
         }
         let s = self.search().ok_or("there was no search")?;
         let id: u64 = match args {
-            [] | ["0"] if s.nodes.is_empty() => return Ok(Reply::say([NO_NODE])),
+            [] | ["0"] if s.nodes.is_empty() => {
+                return Ok(Reply::say([s.no_nodes().unwrap_or(NO_NODE.into())]))
+            }
             [] | ["0"] => s.nodes.len() as u64,
             [n] => n
                 .parse()
                 .map_err(|_| format!("{n:?} is not a whole number"))?,
             _ => return Err("usage: print node [N]".into()),
         };
-        let known = s.nodes.len();
-        let node = (s.get(id)).ok_or_else(|| no_such_node(s.id, known))?;
+        let node = (s.get(id)).ok_or_else(|| no_such_node(s))?;
         let split = node.split.as_ref().map_or("root".into(), |c| s.cut(c));
         let mut line = Line::new().dim("node ").text(id.to_string());
         line = match node.parent {
@@ -884,7 +889,7 @@ impl Session {
             }
         }
         let (id, whose) = match s.nodes.is_empty() {
-            true => return Err("no node was taken up yet".into()),
+            true => return Err(no_such_node(s)),
             false => (1, "the box of node 1".to_string()),
         };
         let (lo, hi) = s.domain(id).ok_or("its box was not kept")?;

@@ -70,8 +70,9 @@ command that looks still works.
 
 The Rust solver, which takes most models, has all of this, for its three searches: nonconvex,
 convex and mixed-integer linear. A pause there takes nothing from `time_limit`. The searches in
-Python have a smaller engine: `step`, `break`, `print`, `watch`. A model without a search tree, such
-as an LP, ends without a pause.
+Python have a smaller engine: `step`, `break`, `print`, `watch`. A model that the Rust solver answers
+without a search tree, such as an LP, has one pause, at its end. A method in Python without one has
+none, and `solve` warns of it.
 
 In Python, another method can go on where the Rust solver ended without an answer. The debugger has
 then seen only the first search, and `solve` warns of it. `m.solve(solver="rust", debug=...)` keeps

@@ -221,8 +221,8 @@ def make_session(
     frontend: "Optional[Frontend]" = None,
     script: Any = None,
     allow_steer: Optional[bool] = None,
-    trace: Optional[str] = None,
-    page: Optional[str] = None,
+    trace: "Optional[str | os.PathLike[str]]" = None,
+    page: "Optional[str | os.PathLike[str]]" = None,
 ) -> DebugSession:
     """Build a :class:`DebugSession` from a ``debug=`` argument.
 
@@ -260,7 +260,10 @@ def make_session(
     )
 
 
-def record(trace: Optional[str] = None, page: Optional[str] = None) -> DebugSession:
+def record(
+    trace: "Optional[str | os.PathLike[str]]" = None,
+    page: "Optional[str | os.PathLike[str]]" = None,
+) -> DebugSession:
     """A session that never pauses and writes down the solve: ``m.solve(debug=record(...))``.
 
     ``trace`` gets one JSON object per line, a line per node, for :class:`Trace`,
@@ -273,8 +276,8 @@ def record(trace: Optional[str] = None, page: Optional[str] = None) -> DebugSess
     return DebugSession(
         None,
         allow_steer=False,
-        trace=None if trace is None else os.fspath(trace),
-        page=None if page is None else os.fspath(page),
+        trace=trace,
+        page=page,
     )
 
 

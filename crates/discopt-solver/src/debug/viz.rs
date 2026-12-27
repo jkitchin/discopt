@@ -1,7 +1,7 @@
 //! The pictures of a solve. Each is data first, the same for an agent, for the page that
 //! [`view`](super::view) writes and for the drawing in a terminal.
 
-use super::commands::{find_term, gap_data};
+use super::commands::{find_term, gap_data, NO_NODE};
 use super::event::{Cut, Node};
 use super::hear::finite;
 use super::paint::{Line, Tone};
@@ -119,7 +119,7 @@ impl Session {
                 let (id, domain) = match (&here, s.nodes.last()) {
                     (Some((id, d)), _) => (*id, (**d).clone()),
                     (None, Some(n)) => (n.node, s.domain(n.node).ok_or("its box was not kept")?),
-                    _ => return Err("no node was taken up yet".into()),
+                    _ => return Err(s.no_nodes().unwrap_or(NO_NODE.into())),
                 };
                 boxes(s, id, &domain)
             }
@@ -176,7 +176,7 @@ pub(crate) fn draw(record: &Record, view: &str, name: &str, t: f64) -> Result<Pi
         return Ok(time(record, t));
     }
     let s = record.search().ok_or("there was no search yet")?;
-    Ok(match view {
+    let mut picture = match view {
         "tree" => tree(s),
         "progress" => progress(s),
         "terms" => terms(s),
@@ -185,12 +185,19 @@ pub(crate) fn draw(record: &Record, view: &str, name: &str, t: f64) -> Result<Pi
         "open" => open(s),
         "lp" => lp(s),
         "box" => {
-            let last = s.nodes.last().ok_or("no node was taken up yet")?;
+            let none = || s.no_nodes().unwrap_or(NO_NODE.into());
+            let last = s.nodes.last().ok_or_else(none)?;
             let domain = s.domain(last.node).ok_or("its box was not kept")?;
             boxes(s, last.node, &domain)
         }
         _ => return Err(format!("no view {view:?}")),
-    })
+    };
+    let of_nodes = ["tree", "branching", "open", "lp"].contains(&view)
+        || view == "progress" && s.ended.is_some();
+    if let Some(none) = s.no_nodes().filter(|_| of_nodes) {
+        picture.lines = vec![Line::new().dim(none)];
+    }
+    Ok(picture)
 }
 
 /// All pictures of all searches, for the page.

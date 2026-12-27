@@ -1,6 +1,6 @@
 //! One who listens to a solve hears of every node, and changes nothing in it (#2933).
 
-use crate::{solve, Expr, Model};
+use crate::{solve, solve_convex_once, solve_geometric, solve_lp, Expr, Model};
 use discopt_core::bnb::point_check::PointCheck;
 use discopt_core::bnb::spatial_solve::{Solution, SolveOptions};
 use discopt_core::debug::{self, At, Column, Listener, Look, Node, Own, Search, Step};
@@ -352,6 +352,79 @@ fn lots(seed: &mut u64) -> ModelRepr {
     }
     m.set_objective(ObjectiveSense::Minimize, cost).unwrap();
     crate::kept::Kept::of(&m, None).split().0
+}
+
+/// A method without a tree is told of once, with its answer, and only if there is one: another
+/// method takes the rest up.
+#[test]
+fn a_method_without_a_tree_is_told_of_at_its_end() {
+    let inf = f64::INFINITY;
+    let opts = SolveOptions::default();
+    let own = |m: &Model| crate::kept::Kept::of(m, None).split().0;
+    let once = |heard: &[Heard], method, path: &[&str], s: &Solution| {
+        assert_eq!(heard.len(), 1, "{method}");
+        let h = &heard[0];
+        assert_eq!((h.method, &h.path[..]), (method, path));
+        assert_eq!(h.ended.as_deref(), Some(s.status.name()));
+        assert_eq!((h.bound, h.nodes.len()), (s.bound, 0));
+        assert_eq!(h.points, usize::from(s.x.is_some()), "{method}");
+    };
+
+    let lp = |least: f64| {
+        let mut m = Model::new();
+        let x = m.add_var(VarType::Continuous, 0.0, 10.0).unwrap();
+        let y = m.add_var(VarType::Continuous, 0.0, 10.0).unwrap();
+        m.set_objective(ObjectiveSense::Maximize, 3.0 * x + 2.0 * y + 1.0)
+            .unwrap();
+        m.add_constraint(-inf, x + y, 12.0).unwrap();
+        m.add_constraint(least, x + 2.0 * y, inf).unwrap();
+        own(&m)
+    };
+    for (least, value) in [(0.0, Some(35.0)), (16.0, Some(33.0)), (25.0, None)] {
+        let m = lp(least);
+        let plain = solve_lp(&m, &opts).unwrap().unwrap().solution;
+        let (told, heard) = hear(|| solve_lp(&m, &opts).unwrap().unwrap().solution);
+        assert_eq!(answer(&plain), answer(&told));
+        assert_eq!(plain.objective.map(|v| v.round()), value);
+        once(&heard, "linear", &[], &told);
+    }
+
+    // `x^2 + exp(y)`, whose multipliers prove it, and with a gap that no bound closes.
+    let mut m = Model::new();
+    let x = m.add_var(VarType::Continuous, -5.0, 5.0).unwrap();
+    let y = m.add_var(VarType::Continuous, -5.0, 4.0).unwrap();
+    m.set_objective(ObjectiveSense::Minimize, x.pow(2.0) + y.exp())
+        .unwrap();
+    m.add_constraint(1.0, x + y, inf).unwrap();
+    let m = own(&m);
+    let solved = |opts: &SolveOptions| solve_convex_once(&m, opts, None, None).unwrap();
+    let plain = solved(&opts).unwrap().solution;
+    let (told, heard) = hear(|| solved(&opts).unwrap().solution);
+    assert_eq!(answer(&plain), answer(&told));
+    once(&heard, "convex", &[], &told);
+    let open = SolveOptions {
+        rel_gap: 0.0,
+        abs_gap: 0.0,
+        ..SolveOptions::default()
+    };
+    let (told, heard) = hear(|| solved(&open).unwrap().solution);
+    assert_eq!(told.status, crate::SolveStatus::Unresolved);
+    assert!(heard.is_empty());
+
+    // One term alone is linear in the logarithms.
+    let mut m = Model::new();
+    let x = m.add_var(VarType::Continuous, 0.5, 4.0).unwrap();
+    let y = m.add_var(VarType::Continuous, 0.5, 4.0).unwrap();
+    m.set_objective(ObjectiveSense::Minimize, x * y.pow(2.0))
+        .unwrap();
+    m.add_constraint(1.0, x * y, inf).unwrap();
+    let m = own(&m);
+    let plain = solve_geometric(&m, &opts).unwrap().unwrap();
+    let (told, heard) = hear(|| solve_geometric(&m, &opts).unwrap().unwrap());
+    assert_eq!(answer(&plain), answer(&told));
+    let last = heard.last().unwrap();
+    assert_eq!(last.path, [crate::IN_LOGS]);
+    assert_eq!(last.ended.as_deref(), Some("optimal"));
 }
 
 #[test]

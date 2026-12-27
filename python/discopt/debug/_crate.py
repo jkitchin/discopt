@@ -159,7 +159,8 @@ class Bridge:
         session = self.session
         session.held += float(left["held"])
         session.steered += [str(s) for s in left["steered"]]
-        session.traced = session.traced or bool(self.trace or self.page)
+        # A solve that told of nothing left the model to another method.
+        session.traced = session.traced or bool((self.trace or self.page) and left["steps"])
         for why in left["unwritten"]:
             warnings.warn(f"debug: {why}", UserWarning, skip_file_prefixes=(_HERE,))
         if self.kind == "guide":

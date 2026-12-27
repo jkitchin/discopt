@@ -328,7 +328,7 @@ const legend = (keys) => el("div", { class: "legend" }, ...keys.map(([name, colo
 
 function progress(s) {
   const p = s.progress;
-  if (!p.nodes.length) return null;
+  if (p.nodes.length < 2) return null;  // no line between fewer
   const holder = el("div");
   const show = (by) => {
     const xs = by === "Nodes" ? p.nodes : p.seconds;
@@ -345,13 +345,14 @@ function progress(s) {
       lines(xs, [{ name: "open nodes", color: "var(--aqua)", values: p.open }],
         { xName, height: 130, only: 0, format: (v) => whole(Math.round(v)) }));
   };
-  show("Nodes");
+  const first = p.nodes[p.nodes.length - 1] > 0 ? "Nodes" : "Time";
+  show(first);
   const better = p.sense === "maximize" ? "falls" : "rises";
   return card("Progress",
     `The bound ${better} to the best value; the solve is over when they meet.`, holder,
     () => [["nodes", "seconds", "bound", "best", "open"],
       p.nodes.map((n, k) => [n, p.seconds[k], p.bound[k], p.best[k], p.open[k]])],
-    { wide: true, tools: [choice(["Nodes", "Time"], "Nodes", show)] });
+    { wide: true, tools: [choice(["Nodes", "Time"], first, show)] });
 }
 
 const KIND = { branched: "split", open: "open" };

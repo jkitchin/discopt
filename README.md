@@ -461,8 +461,8 @@ call it: `SolverFactory("asl", executable="discopt-solver")`.
 the bounds, and ask `diagnose` what holds a slow solve back. `--trace` and `--view run.html` keep a
 solve to look at later ([docs/debugger.md](docs/debugger.md)).
 
-It always uses the Rust solver, where `discopt solve` sends some classes (an LP, a
-geometric program, products of 0/1 variables) to other methods of the Python package.
+It always uses the Rust solver. `discopt solve` begins with it too, and goes on with other methods
+of the Python package where it gives no answer.
 
 ## Documentation
 
