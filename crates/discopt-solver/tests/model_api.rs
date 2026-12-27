@@ -848,11 +848,48 @@ fn a_domain_inside_the_box() {
     assert_eq!(m.solve().unwrap().status, SolveStatus::Infeasible);
 }
 
+fn xlogx(t: f64) -> f64 {
+    if t == 0.0 {
+        0.0
+    } else {
+        t * t.ln()
+    }
+}
+
+/// `x ln x` and the relative entropy have a value at 0, where `x * log(x)` has none; a
+/// number in either folds, and `evaluate` reads them all.
+#[test]
+fn entropies_are_closed_at_zero() {
+    let mut m = Model::new();
+    let x = m.add_var(Continuous, 0.0, 1.0).unwrap();
+    let y = m.add_var(Continuous, 0.0, 1.0).unwrap();
+    let whole = m.add_constraint(1.0, x + y, 1.0).unwrap();
+    m.set_objective(Maximize, x.xlogx() + y.xlogx()).unwrap();
+    let s = optimal(&m, 0.0);
+    assert!(s.value(x).unwrap().min(s.value(y).unwrap()) < 1e-3);
+    m.set_objective(Maximize, x.centropy(2.0) + y.xlogx())
+        .unwrap();
+    let s = optimal(&m, 0.0);
+    near(&s, x, 0.0);
+    m.set_bounds(x, 0.0, 0.0).unwrap();
+    m.set_sides(whole, 0.5, 0.5).unwrap();
+    let two = Expr::from(2.0);
+    let numbers = two.clone().xlogx() + two.clone().centropy(4.0) + two.log2();
+    m.set_objective(Minimize, numbers.clone() + y.log2() + y.log10())
+        .unwrap();
+    let want = 1.0 + 0.5f64.log2() + 0.5f64.log10();
+    let s = optimal(&m, want);
+    let read = numbers + x.xlogx() + x.centropy(y) + y.log2() + y.log10();
+    assert!((s.evaluate(&read).unwrap() - want).abs() < 1e-6);
+    assert!(s.evaluate(&(y - 1.0).xlogx()).unwrap().is_nan());
+    assert!(s.evaluate(&y.centropy(x)).unwrap().is_nan());
+}
+
 /// Every function the search relaxes by rule, in a product, against a grid.
 #[test]
 fn each_function_is_solved_to_its_grid_optimum() {
     type F = (&'static str, fn(Expr) -> Expr, fn(f64) -> f64, f64, f64);
-    let cases: [F; 16] = [
+    let cases: [F; 20] = [
         ("tan", Expr::tan, f64::tan, -1.2, 1.3),
         ("asin", Expr::asin, f64::asin, -1.0, 0.9),
         ("acos", Expr::acos, f64::acos, -0.9, 1.0),
@@ -878,6 +915,16 @@ fn each_function_is_solved_to_its_grid_optimum() {
             |t| f64::from(i8::from(t > 0.0) - i8::from(t < 0.0)),
             -1.0,
             2.0,
+        ),
+        ("log2", Expr::log2, f64::log2, 0.2, 4.0),
+        ("log10", Expr::log10, f64::log10, 0.2, 4.0),
+        ("xlogx", Expr::xlogx, xlogx, 0.0, 2.0),
+        (
+            "centropy",
+            |x| x.clone().centropy(3.0 - x),
+            |t| xlogx(t) - t * (3.0 - t).ln(),
+            0.0,
+            2.5,
         ),
         ("max", |x| x.max(0.4), |t| t.max(0.4), -1.0, 2.0),
         (
