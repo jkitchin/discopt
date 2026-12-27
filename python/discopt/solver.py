@@ -27201,14 +27201,19 @@ def solve_model(
             ) = _classify_model_convexity(model, failure_label="MIQP convexity detection failed")
             if _root_convexity_known and _root_is_convex:
                 # #748: the convex MIQP B&B (``_solve_miqp_bb``) does not receive
-                # or consult ``lazy_constraints`` / ``incumbent_callback``, so a
-                # callback-rejected or cut-off integer point would be silently
-                # accepted (soundness bug for lazy constraints; API violation for
-                # incumbent rejection). When either callback is present, fall
-                # through (no return) to the spatial McCormick Branch-and-Bound
-                # path below, which honors both (#740) — same as the nonconvex
+                # or consult any callback, so a callback-rejected or cut-off
+                # integer point would be silently accepted (soundness bug for lazy
+                # constraints; API violation for incumbent rejection), and a
+                # ``cut_callback`` or ``node_callback`` would never be called. When
+                # there is one, fall through (no return) to the Branch-and-Bound
+                # below, which honors them (#740) — same as the nonconvex
                 # MIQP branch. Trades speed for correctness (CLAUDE.md §1).
-                if lazy_constraints is None and incumbent_callback is None:
+                if (
+                    lazy_constraints is None
+                    and incumbent_callback is None
+                    and cut_callback is None
+                    and node_callback is None
+                ):
                     # Convex MIQP via discopt's own self-hosted B&B (POUNCE node QP
                     # relaxations) — HiGHS-free by design (issue #359 / pure-Rust
                     # goal). The convex node QP is solved to global optimality, so the
@@ -27230,9 +27235,8 @@ def solve_model(
                         abs_gap_tol=abs_gap_tol,
                     )
                 logger.info(
-                    "Convex MIQP with a lazy_constraints/incumbent_callback — routing "
-                    "to spatial Branch-and-Bound (the convex MIQP engine cannot honor "
-                    "these callbacks; #748)"
+                    "Convex MIQP with a callback — routing to nonlinear or spatial "
+                    "Branch-and-Bound (the convex MIQP engine has no callbacks; #748)"
                 )
                 # Fall through to the spatial/McCormick path below.
             else:

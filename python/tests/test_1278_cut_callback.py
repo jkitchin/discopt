@@ -113,6 +113,30 @@ def test_the_callback_keeps_a_convex_minlp_off_the_route_without_nodes():
     assert result.objective == pytest.approx(0.24, abs=1e-5)
 
 
+@pytest.mark.parametrize("name", ["cut_callback", "node_callback"])
+def test_a_callback_keeps_a_convex_miqp_off_the_engine_without_one(name):
+    """The convex MIQP engine has no callbacks either, and dropped these two in silence."""
+
+    def model():
+        m = dm.Model("miqp")
+        x = m.integer("x", 3, lb=0, ub=5)
+        y = m.continuous("y", lb=0, ub=9)
+        gaps = sum((x[i] - 1.5 * i - 0.6) ** 2 for i in range(3))
+        m.minimize(gaps + (y - x[0]) ** 2 - y)
+        m.subject_to(dm.sum(x) + y >= 6.3)
+        m.subject_to(3 * x[0] + 2 * x[1] + y <= 11)
+        return m
+
+    plain = model().solve(solver="bb")
+    assert plain.algorithm_route.startswith("miqp-bb")
+    assert plain.node_count > 1
+    calls = []
+    seen = model().solve(solver="bb", **{name: lambda ctx, model: calls.append(ctx) or []})
+    assert calls
+    assert plain.status == seen.status == "optimal"
+    assert seen.objective == pytest.approx(plain.objective, abs=1e-4)
+
+
 def test_an_accepted_cut_reaches_the_pool_the_node_relaxations_use():
     """The proof that acceptance is not just bookkeeping.
 

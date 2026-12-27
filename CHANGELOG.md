@@ -193,8 +193,9 @@ The release procedure that produces these entries is documented in
 - **What an adversarial round found in the debugger.** Names with control characters in a model reached the terminal
   as they were. In the Python debugger, malformed JSON lines could end the solve. The MCP sessions took lines of any length,
   and `diagnose` could give an average distance of `nan`. All are fixed, with a test each.
-- **`cut_callback` on a convex mixed-integer model was never called.** Such a model took a route without nodes and passed the
-  callback over in silence. It now goes to a route that calls it.
+- **`cut_callback` on a convex mixed-integer model was never called**, nor was `node_callback` on one with a quadratic objective
+  and linear rows. Such a model took an engine without these callbacks and passed them over in silence. It now goes to
+  one that calls them.
 - **`solver="rust"` with `dm.custom` or `dm.external`** says that these are Python functions, which it cannot take, and no
   longer ends with a `TypeError`.
 - **Defects found by adversarial testing of the whole package.**
