@@ -321,8 +321,11 @@ class DAEBuilder:
             ``rhs(t, states, algebraics, controls) -> dict[str, Expression]``
             where each key is a state name and the value is its time derivative
             expression. ``states``, ``algebraics``, and ``controls`` are dicts
-            mapping variable names to discopt expressions at the current
-            collocation point.
+            mapping variable names to discopt expressions at the
+            collocation points. ``rhs`` is called once for all of them: ``t`` is the
+            array of their times, shape ``(nfe, ncp)``, so ``np.sin(t)``,
+            ``np.interp(t, ...)`` and ``np.where(t < 1, ...)`` give time-dependent
+            coefficients.
         """
         self._ode_rhs = rhs
 
@@ -346,6 +349,8 @@ class DAEBuilder:
             ``rhs(t, positions, velocities, algebraics, controls) -> dict``
             where keys are position state names and values are acceleration
             expressions. The velocity coupling ``dx/dt = v`` is automatic.
+            ``positions`` also holds the first-order states of a mixed system
+            (:meth:`add_state`), and ``velocities`` is keyed by velocity name.
         """
         self._second_order_rhs = rhs
 
@@ -445,9 +450,10 @@ class DAEBuilder:
                 derivs[info.position_name] = states[info.velocity_name]
 
             # Acceleration from user-supplied RHS
-            positions = {
-                info.position_name: states[info.position_name] for info in self._second_order_info
-            }
+            # The first-order states of a mixed system go with the positions: the
+            # acceleration may depend on them.
+            rates = {info.velocity_name for info in self._second_order_info}
+            positions = {name: x for name, x in states.items() if name not in rates}
             velocities = {
                 info.velocity_name: states[info.velocity_name] for info in self._second_order_info
             }
@@ -533,7 +539,7 @@ class DAEBuilder:
             raise RuntimeError("No ODE RHS set. Call set_ode() or set_second_order_ode().")
 
         tp = self._element_points()  # (nfe, ncp+1)
-        t_arg = Constant(np.asarray(tp[:, 1:], dtype=np.float64))  # (nfe, ncp)
+        t_arg = np.asarray(tp[:, 1:], dtype=np.float64)  # (nfe, ncp)
         h_col = Constant(np.asarray(self._h_vec, dtype=np.float64).reshape(-1, 1))  # (nfe, 1)
         A_T = Constant(np.asarray(A, dtype=np.float64).T)  # (ncp+1, ncp)
 
@@ -568,7 +574,7 @@ class DAEBuilder:
         m = self._model
         cs = self._cs
         tp = self._element_points()
-        t_arg = Constant(np.asarray(tp[:, 1:], dtype=np.float64))
+        t_arg = np.asarray(tp[:, 1:], dtype=np.float64)
 
         states_vec, alg_vec, ctrl_vec = self._build_vec_dicts()
         residuals = self._alg_rhs(t_arg, states_vec, alg_vec, ctrl_vec)
@@ -707,6 +713,26 @@ class DAEBuilder:
             result = result + t
         return result
 
+    def _node_times(self, name: str) -> np.ndarray:
+        """The times at which variable ``name`` has a value, one row per element.
+
+        A state has one at the start of the element and at each collocation point, an
+        algebraic variable at the collocation points only. A control has one value per
+        element, given here at its start.
+        """
+        tp = self._element_points()
+        if any(av.name == name for av in self._algebraics):
+            return tp[:, 1:]
+        return tp[:, :1] if self._is_control(name) else tp
+
+    def _is_control(self, name: str) -> bool:
+        return any(cv.name == name for cv in self._controls)
+
+    def _node_value(self, name: str, elem: int, k: int, component: int | None) -> Any:
+        """Variable ``name`` at the ``k``-th of its times (:meth:`_node_times`) in ``elem``."""
+        at = (elem,) if self._is_control(name) else (elem, k)
+        return self._vars[name][at if component is None else (*at, component)]
+
     def extract_solution(self, result, name: str) -> tuple[np.ndarray, np.ndarray]:
         """Extract time series from a solve result.
 
@@ -715,33 +741,25 @@ class DAEBuilder:
         result : SolveResult
             Result from ``model.solve()``.
         name : str
-            State variable name.
+            Name of a state, an algebraic variable or a control.
 
         Returns
         -------
         t : np.ndarray
-            Time points.
+            Time points: of an algebraic variable the collocation points, and of a control,
+            which is constant within an element, the start of each element.
         x : np.ndarray
-            State values at time points.
+            Values at these points.
         """
-        var = self._vars[name]
-        val = result.value(var)
-        tp = self._element_points()
-
-        # Flatten element structure
-        t_list = []
-        x_list = []
-        for i in range(self._cs.nfe):
-            for k in range(self._cs.ncp + 1):
-                if i > 0 and k == 0:
-                    continue  # skip duplicate element boundary
-                t_list.append(tp[i, k])
-                if val.ndim == 2:
-                    x_list.append(val[i, k])
-                else:
-                    x_list.append(val[i, k, ...])
-
-        return np.array(t_list), np.array(x_list)
+        times = self._node_times(name)
+        val = np.asarray(result.value(self._vars[name]))
+        if self._is_control(name):
+            val = val[:, None]
+        # The start of an element is the end of the one before it.
+        first = 1 if times.shape[1] == self._cs.ncp + 1 else 0
+        t = [times[0], *(row[first:] for row in times[1:])]
+        x = [val[0], *(row[first:] for row in val[1:])]
+        return np.concatenate(t), np.concatenate(x)
 
     def state_at(
         self,
@@ -766,7 +784,9 @@ class DAEBuilder:
         Parameters
         ----------
         state_name : str
-            Name of the state variable.
+            Name of the state variable. For an algebraic variable the polynomial goes
+            through its values at the collocation points; a control has the value of the
+            element.
         t : float
             Time at which to evaluate the state. Values outside the domain are
             clamped to the nearest element (the polynomial then extrapolates).
@@ -786,16 +806,13 @@ class DAEBuilder:
         from discopt.dae.polynomials import lagrange_basis
 
         t = float(t)
-        var = self._vars[state_name]
-        tp = self._element_points()  # (nfe, ncp+1)
         elem = self._locate_element(t)
-        nodes = tp[elem]  # (ncp+1,) node times of the containing element
+        nodes = self._node_times(state_name)[elem]  # node times of the containing element
 
         expr = None
-        for k in range(self._cs.ncp + 1):
+        for k in range(nodes.size):
             coeff = float(lagrange_basis(nodes, t, k))
-            x_kc = var[elem, k, component] if component is not None else var[elem, k]
-            term = coeff * x_kc
+            term = coeff * self._node_value(state_name, elem, k, component)
             expr = term if expr is None else expr + term
         return expr
 
@@ -817,7 +834,7 @@ class DAEBuilder:
         Parameters
         ----------
         state_name : str
-            Name of the state variable to fit.
+            Name of the state variable, algebraic variable or control to fit.
         t_data : np.ndarray
             Measurement times, shape ``(n_obs,)``.
         y_data : np.ndarray
@@ -845,24 +862,19 @@ class DAEBuilder:
         t_data = np.asarray(t_data, dtype=np.float64)
         y_data = np.asarray(y_data, dtype=np.float64)
 
-        var = self._vars[state_name]
-
         terms = []
         if interpolate:
             for i in range(len(t_data)):
                 x_expr = self.state_at(state_name, float(t_data[i]), component)
                 terms.append((x_expr - float(y_data[i])) ** 2)
         else:
-            tp = self._element_points()  # (nfe, ncp+1)
-            tp_flat = tp.ravel()
+            tp = self._node_times(state_name)
             for i in range(len(t_data)):
-                idx = int(np.argmin(np.abs(tp_flat - t_data[i])))
-                elem = idx // (self._cs.ncp + 1)
-                node = idx % (self._cs.ncp + 1)
-                if component is not None:
-                    x_expr = var[elem, node, component]
+                if self._is_control(state_name):
+                    elem, node = self._locate_element(float(t_data[i])), 0
                 else:
-                    x_expr = var[elem, node]
+                    elem, node = divmod(int(np.argmin(np.abs(tp - t_data[i]))), tp.shape[1])
+                x_expr = self._node_value(state_name, elem, node, component)
                 terms.append((x_expr - float(y_data[i])) ** 2)
 
         result = terms[0]
@@ -1001,7 +1013,7 @@ class DAEBuilder:
             )
 
         derivs = self._ode_rhs(
-            Constant(t_chk), as_dict(x_chk, self._states), as_dict(z_chk, self._algebraics), ctrl
+            t_chk, as_dict(x_chk, self._states), as_dict(z_chk, self._algebraics), ctrl
         )
         validate_ode_rhs_keys(derivs.keys(), self._states, builder="collocation ODE")
 
@@ -1071,7 +1083,7 @@ class DAEBuilder:
         result : SolveResult
             Result of solving the model this builder discretized.
         name : str
-            State name.
+            State name, or that of an algebraic variable or a control (:meth:`state_at`).
         t : float or array_like
             Times; each is evaluated in the element that contains it (times
             outside the horizon extrapolate the first/last element).
@@ -1090,11 +1102,13 @@ class DAEBuilder:
             raise KeyError(f"Unknown state {name!r}")
         tt = np.asarray(t, dtype=np.float64)
         v = np.asarray(result.value(self._vars[name]), dtype=np.float64)
-        tp = self._element_points()
+        if self._is_control(name):
+            v = v[:, None]
+        tp = self._node_times(name)
         out = []
         for tv in tt.reshape(-1):
             e = self._locate_element(float(tv))
-            w = np.array([lagrange_basis(tp[e], float(tv), k) for k in range(self._cs.ncp + 1)])
+            w = np.array([lagrange_basis(tp[e], float(tv), k) for k in range(tp.shape[1])])
             out.append(np.tensordot(w, v[e], axes=(0, 0)))
         arr = np.array(out)
         return arr.reshape(tt.shape + v.shape[2:])

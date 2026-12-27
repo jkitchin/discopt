@@ -261,6 +261,9 @@ If all five are "yes," `solve()` should return `status="optimal"` with
   body and lose the atom envelope. `dm.registered_names()` lists what is registered.
   This is the mechanism plugins use to hand the relaxer structure they know and
   generic factorable reformulation cannot recover (#1248).
+  The Python spatial tree uses the envelope (`solver="bb"`, or a call with an option that
+  the Rust search does not have). A default solve goes to the Rust search, which reads the
+  terms of the definition: a named composite costs it nothing, and brings it nothing.
 - **Accept a local solution deliberately.** If global is genuinely out of reach,
   read `result.objective` as a high-quality heuristic value and report it as such
   — but check `gap_certified` so you *know* that is what you have.

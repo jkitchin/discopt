@@ -75,7 +75,7 @@ ENDATA
 """,
     # A column name that reappears later is a SECOND column (names cleared); a
     # duplicate (column, row) entry keeps the first value; zeros are dropped; a later
-    # N row is dropped; entries below 1e-9 are dropped by assessLp.
+    # N row is dropped with its RHS; entries below 1e-9 are dropped by assessLp.
     "duplicates_and_dropped": """NAME d
 ROWS
  N  obj
@@ -89,7 +89,7 @@ COLUMNS
     y  c1  1
     x  c2  4
 RHS
-    rhs  c1  1
+    rhs  c1  1  free  7
 ENDATA
 """,
     # BOUNDS: MI/PL/FR/FX/BV, a bound for an unknown column appends it, a second
@@ -148,6 +148,10 @@ def test_rules_without_highs(tmp_path):
     assert list(d["col_ub"]) == [1.0, 5.0, np.inf, np.inf]
     assert list(d["integrality"]) == [1, 1, 1, 0]
     checked += 1
+
+    f.write_text(CASES["duplicates_and_dropped"])
+    assert read_mps(str(f))["offset"] == 0.0
+    checked += 1
     f.write_text(CASES["ranges"])
     d = read_mps(str(f))
     assert list(d["row_lo"]) == [2.0, 4.0, 4.0, 1.0]
@@ -165,7 +169,7 @@ def test_rules_without_highs(tmp_path):
     assert list(d["col_ub"]) == [3.0, np.inf, 2.5, 1.0, -2.0, np.inf, np.inf]
     assert d["row_hi"][0] == 15.0
     checked += 1
-    assert checked == 4
+    assert checked == 5
 
 
 def test_fixed_format_and_errors_are_refused(tmp_path):

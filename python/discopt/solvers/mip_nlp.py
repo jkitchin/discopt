@@ -441,7 +441,7 @@ def _unlift_result(result: SolveResult, source: Model, lifted: Model) -> SolveRe
     maximize = source._objective is not None and source._objective.sense == ObjectiveSense.MAXIMIZE
     if not check.ok or check.objective is None:
         msg = (
-            "MIP-NLP (nonsmooth lifting, #1501): the lifted model's incumbent does not "
+            "nonsmooth lifting (#1501): the lifted model's incumbent does not "
             f"verify on the declared model ({check.reason}); it is dropped and the "
             "result is not certified"
         )
@@ -468,7 +468,7 @@ def _unlift_result(result: SolveResult, source: Model, lifted: Model) -> SolveRe
             # certificate -- and the bound -- rather than publish an incumbent
             # past its own bound.
             msg = (
-                f"MIP-NLP (nonsmooth lifting, #1501): bound {bound!r} passes the verified "
+                f"nonsmooth lifting (#1501): bound {bound!r} passes the verified "
                 f"objective {obj!r}; neither the bound nor a certificate is reported"
             )
             logging.getLogger(__name__).warning(msg)

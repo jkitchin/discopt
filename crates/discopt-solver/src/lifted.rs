@@ -4,6 +4,7 @@
 //! and `y`, and two rows: `argument - t = 0`, which POUNCE's expressions hold in full, and
 //! `y - op(t) = 0`, whose second half is added here. So the derivatives stay exact.
 
+use crate::kinks::Kink;
 use discopt_core::operator::Held;
 use pounce_nl::nl_reader::NlTnlp;
 use pounce_rs::pounce_nlp::tnlp::{
@@ -19,19 +20,45 @@ pub(crate) struct Use {
     pub(crate) t: usize,
     /// The row `argument - t = 0`; `y - op(t) = 0` is the next one.
     pub(crate) row: usize,
+    /// How many added columns stand one inside the other here, this one counted.
+    pub(crate) depth: usize,
 }
 
-/// Fill the operators' columns of `x`, whose other columns are given. The uses are in
-/// the order their arguments need.
-pub(crate) fn complete(nlp: &mut NlTnlp, uses: &[Use], x: &mut [f64], rows: usize) {
+/// What has columns of its own.
+pub(crate) enum Extra {
+    Use(Use),
+    Kink(Kink),
+}
+
+/// Fill the added columns of `x`, whose other columns are given, one evaluation for all of
+/// the same depth.
+pub(crate) fn complete(nlp: &mut NlTnlp, extra: &[Extra], x: &mut [f64], rows: usize) {
     let mut g = vec![0.0; rows];
-    for u in uses {
-        x[u.t] = 0.0;
-        if nlp.eval_g(x, true, &mut g) && g[u.row].is_finite() {
-            x[u.t] = g[u.row];
+    let depth = |e: &Extra| match e {
+        Extra::Use(u) => u.depth,
+        Extra::Kink(k) => k.depth,
+    };
+    for level in 1..=extra.iter().map(depth).max().unwrap_or(0) {
+        let here = || extra.iter().filter(|e| depth(e) == level);
+        for e in here() {
+            match e {
+                Extra::Use(u) => x[u.t] = 0.0,
+                Extra::Kink(k) => x[k.t] = 0.0,
+            }
         }
-        let v = u.op.value(x[u.t]);
-        x[u.t + 1] = if v.is_finite() { v } else { 0.0 };
+        // A row reads as its argument, then.
+        let known = nlp.eval_g(x, true, &mut g);
+        let read = |v: f64| if known && v.is_finite() { v } else { 0.0 };
+        for e in here() {
+            match e {
+                Extra::Use(u) => {
+                    x[u.t] = read(g[u.row]);
+                    let v = u.op.value(x[u.t]);
+                    x[u.t + 1] = if v.is_finite() { v } else { 0.0 };
+                }
+                Extra::Kink(k) => x[k.t] = read(k.value(&g)),
+            }
+        }
     }
 }
 

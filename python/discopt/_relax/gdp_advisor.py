@@ -119,8 +119,16 @@ def recommend_method(
        interval-arithmetic M is loose (max_M > threshold) — LP-based M
        tightening recovers most of the relaxation gap.
     """
-    from discopt._relax.gdp_reformulate import _bound_expression, _collect_variables, _is_linear
+    from discopt._relax.gdp_reformulate import (
+        _bound_expression,
+        _collect_variables,
+        _hull_entry_rows,
+        _is_linear,
+    )
 
+    # The rows the hull works on: ``(A @ x)[0] + y`` is a linear one there, and the
+    # walkers below do not see into it before.
+    dc = _hull_entry_rows(dc)
     name = getattr(dc, "name", None)
     n_disjuncts = len(dc.disjuncts)
 
@@ -248,11 +256,10 @@ def recommend_method(
         )
 
     # Hull is only a candidate when its own coverage guard will accept every body:
-    # the walkers above cannot see inside ``dm.sum``/``A @ x``, so a body like
-    # ``(A @ X)[0] + y`` reads as linear and small, ``auto`` chose hull, and hull
-    # then refused it (``HullVariableCoverageError``) -- ``solve()`` raised on a
-    # model big-M and mbigm solve. Asking hull's own predicate keeps the two from
-    # disagreeing; every model hull accepts today is routed exactly as before.
+    # one too long to write out can hide a variable from the walkers above, read as
+    # linear and small, and make ``auto`` choose a hull that then refuses it
+    # (``HullVariableCoverageError``) on a model big-M and mbigm solve. Asking hull's
+    # own predicate keeps the two from disagreeing.
     from discopt._relax.gdp_reformulate import (
         HullVariableCoverageError,
         _assert_hull_saw_every_variable,

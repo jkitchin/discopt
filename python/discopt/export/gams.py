@@ -314,24 +314,22 @@ class _GamsWriter:
 
     def _generate_sets(self, lines: list[str]):
         """Generate GAMS Set declarations from variable shapes."""
-        # Track unique dimension sizes to avoid duplicate sets
-        dim_sets: dict[int, str] = {}  # size -> set_name
+        # One set per dimension size, and a further one for each repeat of the size
+        # within a variable: GAMS reads ``X.lo(s1, s1) = 0`` as the diagonal of X.
+        dim_sets: dict[tuple[int, int], str] = {}  # (size, repeat) -> set_name
 
         for var in self._written_vars:
             if var.shape == () or var.shape == (1,):
                 continue
             var_set_info: list[tuple[str, list[str]]] = []
             for dim_idx, dim_size in enumerate(var.shape):
-                if dim_size in dim_sets:
-                    set_name = dim_sets[dim_size]
-                    elems = [str(k + 1) for k in range(dim_size)]
-                else:
+                key = (dim_size, var.shape[:dim_idx].count(dim_size))
+                elems = [str(k + 1) for k in range(dim_size)]
+                if key not in dim_sets:
                     self._set_counter += 1
-                    set_name = self._new_name(f"s{self._set_counter}", "s")
-                    elems = [str(k + 1) for k in range(dim_size)]
-                    dim_sets[dim_size] = set_name
-                    elem_str = ", ".join(elems)
-                    lines.append(f"Set {set_name} / {elem_str} /;")
+                    dim_sets[key] = self._new_name(f"s{self._set_counter}", "s")
+                    lines.append(f"Set {dim_sets[key]} / {', '.join(elems)} /;")
+                set_name = dim_sets[key]
                 var_set_info.append((set_name, elems))
             self._var_sets[var.name] = var_set_info
 

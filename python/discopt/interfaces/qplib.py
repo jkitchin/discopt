@@ -598,18 +598,16 @@ def to_model(inst: QplibInstance):
     for i in range(inst.n_vars):
         nm = inst.variable_name(i)
         lo, hi = float(inst.lb[i]), float(inst.ub[i])
-        if inst.vtype[i] == _BINARY:
+        lo = -9.999e19 if lo <= -inf else lo
+        hi = 9.999e19 if hi >= inf else hi
+        if inst.vtype[i] == _CONTINUOUS:
+            xs.append(m.continuous(nm, lb=lo, ub=hi))
+        elif (lo, hi) == (0.0, 1.0):
             xs.append(m.binary(nm))
-        elif inst.vtype[i] == _INTEGER:
-            xs.append(m.integer(nm, lb=lo, ub=hi))
         else:
-            xs.append(
-                m.continuous(
-                    nm,
-                    lb=-9.999e19 if lo <= -inf else lo,
-                    ub=9.999e19 if hi >= inf else hi,
-                )
-            )
+            # Also an integer fixed at 0 or 1, which ``vtype`` calls binary: a binary
+            # variable would leave it free.
+            xs.append(m.integer(nm, lb=lo, ub=hi))
 
     obj_terms = [_QUAD_SCALE * v * xs[i] * xs[j] for i, j, v in inst.obj_quad]
     obj_terms += [

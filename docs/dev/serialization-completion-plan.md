@@ -219,7 +219,7 @@ recording which keys the decoder reads (`serialize._Record`) and refusing the
 rest; a key repeated within one JSON object is refused as well. See the v1.5
 change log for the measurements.
 
-`result_io.SCHEMA_VERSION` (currently 3, integer) stays its own counter: the
+`result_io.SCHEMA_VERSION` (currently 4, integer) stays its own counter: the
 solution subtree is `deserialize_result`'s to version, and `_SCHEMA_MINOR_UNTAGGED_SOLUTION`
 already ties the model minor to the one non-additive change there. WP-2 adds the
 same unknown-key rule to `deserialize_result` (it currently passes unknown keys to

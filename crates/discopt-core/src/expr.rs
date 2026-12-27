@@ -257,6 +257,14 @@ pub enum IndexSpec {
     /// Mixed scalar/slice indexing: `x[i, :]`, `x[:, j]`, etc. The result is
     /// array-valued unless every element is `Scalar`.
     Multi(Vec<IndexElem>),
+    /// Any other numpy index: an integer array, a list or a mask (`x[[0, 2]]`,
+    /// `X[[0, 1], [2, 0]]`). Always array-valued.
+    Gather {
+        /// The row-major slot in the base of each element of the result, in row-major order.
+        slots: Vec<usize>,
+        /// The shape of the result.
+        shape: Vec<usize>,
+    },
 }
 
 impl IndexSpec {
@@ -274,6 +282,10 @@ impl IndexSpec {
     /// Unindexed trailing axes are NOT padded here (callers differ in whether
     /// they want them), and an arity above `rank` is returned as-is for the
     /// caller to refuse.
+    ///
+    /// # Panics
+    ///
+    /// On a `Gather`, which does not go axis by axis: callers read its slots.
     pub fn base_elems(&self, rank: usize) -> Vec<IndexElem> {
         match self {
             IndexSpec::Scalar(i) => vec![IndexElem::Scalar(*i)],
@@ -297,6 +309,7 @@ impl IndexSpec {
                 }
                 out
             }
+            IndexSpec::Gather { .. } => unreachable!("a gather has no index per axis"),
         }
     }
 }
@@ -905,8 +918,12 @@ impl ModelBuilder {
     }
 
     /// Get or create the Index node of flat column `col` of a variable block,
-    /// caching to avoid duplicates (full-arity index on a rank >= 2 block).
+    /// caching to avoid duplicates (full-arity index on a rank >= 2 block). A scalar
+    /// block has no axis to index and is its variable node, as in an expression.
     fn get_index_node(&mut self, var_block_idx: usize, col: usize) -> ExprId {
+        if self.variables[var_block_idx].shape.is_empty() {
+            return self.var_expr_ids[var_block_idx];
+        }
         let key = (var_block_idx, col);
         if let Some(&id) = self.index_cache.get(&key) {
             return id;
@@ -1015,8 +1032,7 @@ impl ModelBuilder {
 
     /// Add linear constraints from CSR data whose columns may belong to different
     /// variable blocks: column `k` of the matrix is element `col_local[k]` of block
-    /// `col_var[k]` (a scalar block is referenced by its variable node, as an
-    /// expression-built row references it). Otherwise exactly
+    /// `col_var[k]`. Otherwise exactly
     /// [`Self::add_linear_constraints_csr`]: one `SumOver` of `coef * x` terms per row
     /// (a coefficient of exactly 1 skips the multiplication), an empty row is the
     /// constant 0.
@@ -1047,11 +1063,7 @@ impl ModelBuilder {
                 let mut terms = Vec::with_capacity(row_end - row_start);
                 for k in row_start..row_end {
                     let (var, local) = (col_var[indices[k]], col_local[indices[k]]);
-                    let x = if self.variables[var].shape.is_empty() {
-                        self.var_expr_ids[var]
-                    } else {
-                        self.get_index_node(var, local)
-                    };
+                    let x = self.get_index_node(var, local);
                     let val = data[k];
                     if val == 1.0 {
                         terms.push(x);
@@ -2319,6 +2331,7 @@ fn index_spec_to_flat(spec: &IndexSpec, shape: &[usize]) -> Option<usize> {
             }
             out
         }
+        IndexSpec::Gather { .. } => return None,
     };
     // A rank-0 or rank-1 base takes one index; a higher rank needs one per axis.
     if indices.len() != shape.len().max(1) {
@@ -2358,6 +2371,7 @@ pub fn index_spec_collect_flat(spec: &IndexSpec, shape: &[usize]) -> Vec<usize> 
         ),
         IndexSpec::Scalar(i) => vec![*i],
         IndexSpec::Tuple(indices) => vec![tuple_to_flat(indices, shape)],
+        IndexSpec::Gather { slots, .. } => slots.clone(),
         IndexSpec::Multi(_) => {
             // `base_elems` drops `NewAxis` and expands `Ellipsis`, so `axis`
             // below is a BASE axis: a `NewAxis` selects nothing and must not

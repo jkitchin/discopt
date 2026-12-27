@@ -253,7 +253,7 @@ def classify_signomial_global(model: Model) -> Optional[SignomialGlobalStructure
     # a posynomial objective with only posynomial ``<=`` rows is a convex GP the
     # exact GP path owns; we abstain and leave it untouched.
     needs_dc = obj_form.is_mixed_sign
-    for c in getattr(model, "_constraints", None) or []:
+    for c in (*model._constraints, *model._builder_linear_constraints()):
         # Only plain relational Constraints are in-class; anything else
         # (indicator, SOS, logical, ...) is out-of-class -> abstain.
         sense = getattr(c, "sense", None)
@@ -1226,7 +1226,6 @@ def solve_signomial_global(
     gap_tolerance: float = 1e-6,
     max_nodes: int = 100000,
     obbt: bool = True,
-    **_ignored,
 ) -> Optional[SolveResult]:
     """Certified global solve of a signomial program (box or box+cons), or ``None``.
 

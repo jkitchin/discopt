@@ -35,6 +35,7 @@ mod formula;
 mod geometric;
 mod interchange;
 mod kept;
+mod kinks;
 mod knapsack;
 mod lifted;
 mod linear;
@@ -268,6 +269,7 @@ fn if_convex(
     let (more, outer) = (opts.extra, how.is_some());
     let solve = |proven: ProvenConvex,
                  model,
+                 opts: &SolveOptions,
                  how: Option<(_, Option<&mut OaHook>)>|
      -> Result<Solution, BuildRefusal> {
         let refusal = |kind| move |detail| BuildRefusal { kind, detail };
@@ -286,7 +288,7 @@ fn if_convex(
         if !outer && as_milp(model, prove_by).is_some() {
             return Ok(None);
         }
-        return solve(proven, model, how).map(Some);
+        return solve(proven, model, opts, how).map(Some);
     }
     if outer && is_empty(model, prove_by) {
         let mut answer = unstarted(model, opts);
@@ -305,6 +307,7 @@ fn if_convex(
     };
     // The columns of the model as given come first, and all its points are points of the
     // other form, so that the hook's rows hold there too.
+    let own = other.with_points(opts.clone());
     let found = match how {
         Some((how, Some(hook))) => {
             let mut hook = |round: &OaRound<'_>| {
@@ -317,9 +320,9 @@ fn if_convex(
                 reply.bound = reply.bound.map(|b| other.shift(b));
                 reply
             };
-            solve(proven, other.model(), Some((how, Some(&mut hook))))?
+            solve(proven, other.model(), &own, Some((how, Some(&mut hook))))?
         }
-        how => solve(proven, other.model(), how)?,
+        how => solve(proven, other.model(), &own, how)?,
     };
     Ok(Some(other.judge(found, opts, deadline)))
 }
@@ -952,7 +955,8 @@ fn search_as_is(
             return spatial(model, &remaining(opts, started), &mut local);
         };
         // A number of the rewritten model may be too large for the search.
-        if let Ok(found) = search_as_is(other.model(), &remaining(opts, started), false) {
+        let rest = other.with_points(remaining(opts, started));
+        if let Ok(found) = search_as_is(other.model(), &rest, false) {
             return Ok(other.judge(found, opts, deadline));
         }
         let rest = remaining(opts, started);
@@ -1012,6 +1016,7 @@ fn as_convex(
     let first = first_point(model, &rest, local).ok();
     let mut rest = remaining(opts, started);
     rest.start = first.and_then(|s| s.x).or(rest.start);
+    let rest = other.with_points(rest);
     let mut local = (PounceLocal::new(form).ok()?)
         .with_options(&opts.local_options)
         .ok()?;

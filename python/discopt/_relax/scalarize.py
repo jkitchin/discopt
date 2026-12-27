@@ -51,6 +51,7 @@ from typing import Optional, cast
 
 import numpy as np
 
+from discopt._flat_index import slots_picked
 from discopt.modeling.core import (
     _ELEMENTWISE_FUNCS,
     BinaryOp,
@@ -148,6 +149,8 @@ def _shape_children(expr: Expression) -> tuple[Expression, ...]:
         return (expr.left, expr.right)
     if isinstance(expr, FunctionCall):
         return tuple(expr.args)
+    if isinstance(expr, SumOverExpression):
+        return tuple(expr.terms)
     return ()
 
 
@@ -303,10 +306,13 @@ def _static_shape_uncached(expr: Expression) -> Optional[tuple[int, ...]]:
         return sum_result_shape(expr)
 
     if isinstance(expr, SumOverExpression):
-        shapes = [static_shape(t) for t in expr.terms]
-        if shapes and all(s == () for s in shapes):
-            return ()
-        return None
+        # ``dm.sum([x, y])`` is ``x + y``: the terms broadcast.
+        total: Optional[tuple[int, ...]] = () if expr.terms else None
+        for term in expr.terms:
+            total = _broadcast(total, static_shape(term))
+            if total is None:
+                return None
+        return total
 
     return _known_shape(expr)
 
@@ -411,8 +417,7 @@ def indexed_scalar(expr: IndexExpression) -> Optional[Expression]:
     if shape is None or int(np.prod(shape)) != 1 or not base_shape:
         return None
     try:
-        picked = np.arange(int(np.prod(base_shape))).reshape(base_shape)[expr.index]
-        flat = int(np.asarray(picked).ravel()[0])
+        flat = int(slots_picked(expr.index, base_shape).ravel()[0])
         return _elem(expr.base, tuple(int(i) for i in np.unravel_index(flat, base_shape)))
     except (_Unscalarizable, IndexError, TypeError, ValueError) as exc:
         logger.debug("scalarize: %s", exc)
@@ -511,7 +516,7 @@ def has_array_operation(expr: Expression) -> bool:
             isinstance(e, IndexExpression) and isinstance(e.base, (Variable, Parameter))
         ):
             return True
-        stack.extend(e.terms if isinstance(e, SumOverExpression) else _shape_children(e))
+        stack.extend(_shape_children(e))
     return False
 
 
@@ -598,8 +603,7 @@ def _elem(expr: Expression, idx: tuple[int, ...]) -> Expression:
         # the same key the evaluator applies, then read off which base element
         # this result element came from.
         try:
-            positions = np.arange(int(np.prod(base_shape))).reshape(base_shape)[expr.index]
-            base_flat = int(np.asarray(positions)[idx])
+            base_flat = int(slots_picked(expr.index, base_shape)[idx])
         except (IndexError, TypeError, ValueError) as exc:
             # #1520: narrowed to numpy's documented indexing failures (an index it
             # cannot resolve statically); anything else is a defect.
@@ -628,6 +632,9 @@ def _elem(expr: Expression, idx: tuple[int, ...]) -> Expression:
 
     if isinstance(expr, SumExpression):
         return _elem_sum(expr, idx)
+
+    if isinstance(expr, SumOverExpression):
+        return SumOverExpression([_elem_broadcast(t, idx) for t in expr.terms])
 
     raise _Unscalarizable(f"cannot scalarize {type(expr).__name__}")
 

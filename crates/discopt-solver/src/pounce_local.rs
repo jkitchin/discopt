@@ -4,8 +4,12 @@
 //! gradients and Hessians; each solve is then the same problem with another box and
 //! another start. Nothing here is trusted: the search checks every returned point on
 //! the model itself.
+//!
+//! An `abs`, `max` or `min` whose own side a solution rests on is a column with linear rows
+//! here ([`crate::kinks`]): Newton's method does not converge at a kink.
 
-use crate::lifted::{complete, Lifted, Use};
+use crate::kinks::{is_abs, lifted, pulls, Kink};
+use crate::lifted::{complete, Extra, Lifted, Use};
 use discopt_core::bnb::elementary::Elementary;
 use discopt_core::bnb::point_check::takes_several;
 use discopt_core::bnb::spatial_build::Func;
@@ -40,9 +44,14 @@ const EQUALITY_WIDTH: f64 = 5e-7;
 /// A model prepared for POUNCE.
 pub struct PounceLocal {
     nlp: NlTnlp,
-    /// Uses of the caller's own operators; their columns and rows follow the model's.
+    /// Uses of the caller's own operators. Their columns and rows follow the model's, as do
+    /// those of the kinks.
     uses: Vec<Use>,
+    /// All that has columns of its own, in the order their arguments need.
+    extra: Vec<Extra>,
+    /// The columns and rows of the model.
     n_vars: usize,
+    n_rows: usize,
     options: Vec<(String, String)>,
     iterations: Cell<usize>,
     /// The multipliers of the last run that converged: rows, lower and upper bounds.
@@ -93,7 +102,9 @@ pub(crate) fn check_options(options: &[(String, String)]) -> Result<(), OptionFa
     let trial = PounceLocal {
         nlp: problem,
         uses: vec![],
+        extra: vec![],
         n_vars: 1,
+        n_rows: 0,
         options: options.to_vec(),
         iterations: Cell::new(0),
         last: RefCell::new(None),
@@ -124,16 +135,16 @@ impl PounceLocal {
             .chain(model.constraints.iter().map(|c| c.body))
             .collect();
         let mut bodies = Vec::new();
-        let mut uses = Vec::new();
-        translate(model, &roots, &mut bodies, &mut uses)?;
+        let mut added = Added::default();
+        translate(model, &roots, &mut bodies, &mut added)?;
         let constraints = bodies.split_off(1);
-        let n = model.n_vars + 2 * uses.len();
+        let n = model.n_vars + added.columns;
         let objective = bodies.pop().expect("one body per root");
         let side = |open: f64, when: fn(ConstraintSense) -> bool| -> Vec<f64> {
             let value = |s, rhs| if when(s) { rhs } else { open };
             (model.constraints.iter())
                 .map(|c| value(c.sense, c.rhs))
-                .chain(std::iter::repeat_n(0.0, 2 * uses.len()))
+                .chain(added.senses.iter().map(|&s| value(s, 0.0)))
                 .collect()
         };
         let problem = NlProblem::from_expressions(NlProblemParts {
@@ -152,8 +163,15 @@ impl PounceLocal {
         })?;
         Ok(PounceLocal {
             nlp: NlTnlp::try_new(problem)?,
-            uses,
+            uses: (added.extra.iter())
+                .filter_map(|e| match e {
+                    Extra::Use(u) => Some(u.clone()),
+                    Extra::Kink(_) => None,
+                })
+                .collect(),
+            extra: added.extra,
             n_vars: model.n_vars,
+            n_rows: model.constraints.len(),
             options: Vec::new(),
             iterations: Cell::new(0),
             last: RefCell::new(None),
@@ -186,19 +204,10 @@ impl LocalSolver for PounceLocal {
             *self.last.borrow_mut() = None;
             return Some(lo.to_vec());
         }
-        let n = self.n_vars + 2 * self.uses.len();
-        let closed = |v: &[f64], open: f64| {
-            let mut v: Vec<f64> = v.iter().map(|b| b.clamp(-OPEN, OPEN)).collect();
-            v.resize(n, open);
-            v
-        };
-        let mut start = closed(x0, 0.0);
-        let rows = self.nlp.problem().g_l.len();
-        complete(&mut self.nlp, &self.uses, &mut start, rows);
         let mut case = NlVariation {
-            x0: Some(start),
-            x_l: Some(closed(lo, -OPEN)),
-            x_u: Some(closed(hi, OPEN)),
+            x0: Some(self.completed(x0)),
+            x_l: Some(self.widened(lo, -OPEN)),
+            x_u: Some(self.widened(hi, OPEN)),
             ..NlVariation::default()
         };
         let run = |case: &NlVariation| {
@@ -267,11 +276,11 @@ impl LocalSolver for PounceLocal {
     }
 
     fn multipliers(&mut self) -> Option<Vec<f64>> {
-        Some(self.last.borrow().as_ref()?.rows.clone())
+        self.row_multipliers()
     }
 
     fn curvature(&mut self) -> Option<Vec<(usize, usize, f64)>> {
-        // The columns of a use of the caller's operator are none of the model.
+        // The operators' part is not in `nlp`.
         if !self.uses.is_empty() {
             return None;
         }
@@ -279,9 +288,30 @@ impl LocalSolver for PounceLocal {
         let last = last.as_ref()?;
         let mut nlp = self.nlp.clone();
         let info = nlp.get_nlp_info()?;
-        entries(info.nnz_h_lag, info.index_style, &mut |mode| {
+        let mut all = entries(info.nnz_h_lag, info.index_style, &mut |mode| {
             nlp.eval_h(Some(&last.x), true, 1.0, Some(&last.rows), true, mode)
-        })
+        })?;
+        // A kink's column stands for no variable, so its curvature is that of none.
+        let own = |e: &(usize, usize, f64)| e.0.max(e.1) < self.n_vars;
+        all.retain(|e| own(e) || e.2 != 0.0);
+        all.iter().all(own).then_some(all)
+    }
+}
+
+impl PounceLocal {
+    /// `v` of the model's variables with `value` for each added column.
+    fn widened(&self, v: &[f64], value: f64) -> Vec<f64> {
+        let mut v: Vec<f64> = v.iter().map(|b| b.clamp(-OPEN, OPEN)).collect();
+        v.resize(self.nlp.problem().n, value);
+        v
+    }
+
+    /// `x` with the added columns at the values it gives them.
+    pub(crate) fn completed(&mut self, x: &[f64]) -> Vec<f64> {
+        let mut x = self.widened(x, 0.0);
+        let rows = self.nlp.problem().g_l.len();
+        complete(&mut self.nlp, &self.extra, &mut x, rows);
+        x
     }
 }
 
@@ -407,7 +437,8 @@ impl PounceLocal {
     /// The multiplier of each row at the solution of the last call, above 0 where the upper
     /// side holds the objective up; none if that did not converge.
     pub(crate) fn row_multipliers(&self) -> Option<Vec<f64>> {
-        self.last.borrow().as_ref().map(|last| last.rows.clone())
+        let last = self.last.borrow();
+        last.as_ref().map(|last| last.rows[..self.n_rows].to_vec())
     }
 
     /// [`LocalSolver::solve`] with the multipliers of the model's rows where it converged:
@@ -421,8 +452,7 @@ impl PounceLocal {
     ) -> Option<(Vec<f64>, Option<Vec<f64>>)> {
         self.last = RefCell::new(None);
         let x = self.solve(x0, lo, hi, time.into())?;
-        let own = self.nlp.problem().g_l.len() - 2 * self.uses.len();
-        let rows = self.last.take().map(|last| last.rows[..own].to_vec());
+        let rows = self.row_multipliers();
         Some((x, rows.filter(|r| r.iter().all(|v| v.is_finite()))))
     }
 
@@ -669,14 +699,23 @@ impl PounceLocal {
     }
 }
 
-/// Append to `out` the expressions of `roots`, then the two rows of every use of a
-/// caller's operator, which `found` lists. A node several parents read becomes one shared
+/// What a translation adds to the model's columns and rows.
+#[derive(Default)]
+struct Added {
+    extra: Vec<Extra>,
+    columns: usize,
+    /// One per row, whose other side is 0.
+    senses: Vec<ConstraintSense>,
+}
+
+/// Append to `out` the expressions of `roots`, then the rows of what is `added`: uses of a
+/// caller's operator and kinks. A node several parents read becomes one shared
 /// subexpression, so a shared DAG stays the size it is.
 fn translate(
     model: &ModelRepr,
     roots: &[ExprId],
     out: &mut Vec<Expr>,
-    found: &mut Vec<Use>,
+    added: &mut Added,
 ) -> Result<(), String> {
     let arena = &model.arena;
     let mut uses = vec![0u32; arena.len()];
@@ -690,6 +729,9 @@ fn translate(
     // The arena stores operands before their operators, so one ascending pass has
     // every operand ready, with no recursion on a long sum.
     let mut done: Vec<Option<Expr>> = vec![None; arena.len()];
+    let pull = pulls(model, false);
+    // How many added columns stand one inside the other in each node.
+    let mut depth = vec![0usize; arena.len()];
     let mut rows = Vec::new();
     for k in 0..arena.len() {
         if uses[k] == 0 {
@@ -703,18 +745,48 @@ fn translate(
             },
             _ => None,
         };
+        depth[k] = (operands(node)?.iter().map(|a| depth[a.0]).max()).unwrap_or(0);
+        let t = model.n_vars + added.columns;
+        let row = model.constraints.len() + added.senses.len();
+        let less = |e| Expr::Unary(PUn::Neg, Box::new(e));
         let e = if let Some((op, argument)) = own {
-            let t = model.n_vars + 2 * found.len();
-            let less = |e| Expr::Unary(PUn::Neg, Box::new(e));
             let argument = take(&mut done, &uses, argument)?;
             rows.push(Expr::Sum(vec![argument, less(Expr::Var(t))]));
             rows.push(Expr::Var(t + 1));
-            found.push(Use {
+            depth[k] += 1;
+            added.extra.push(Extra::Use(Use {
                 op: op.get(),
                 t,
-                row: model.constraints.len() + 2 * found.len(),
-            });
+                row,
+                depth: depth[k],
+            }));
+            added.columns += 2;
+            added.senses.extend([ConstraintSense::Eq; 2]);
             Expr::Var(t + 1)
+        } else if let Some(sense) = lifted(node, pull[k]) {
+            let of = operands(node)?;
+            let mut pieces =
+                (of.iter().map(|&a| take(&mut done, &uses, a))).collect::<Result<Vec<_>, _>>()?;
+            if is_abs(node) {
+                // A linear argument stays one that POUNCE sees as linear.
+                let own = pieces.pop().expect("it takes one");
+                let own = match arena.is_linear(of[0]) {
+                    true => own,
+                    false => Expr::Cse(Arc::new(own)),
+                };
+                pieces.extend([own.clone(), less(own)]);
+            }
+            added.senses.extend(vec![sense; pieces.len()]);
+            rows.extend((pieces.into_iter()).map(|e| Expr::Sum(vec![e, less(Expr::Var(t))])));
+            depth[k] += 1;
+            added.extra.push(Extra::Kink(Kink {
+                t,
+                rows: row..model.constraints.len() + added.senses.len(),
+                most: sense == ConstraintSense::Le,
+                depth: depth[k],
+            }));
+            added.columns += 1;
+            Expr::Var(t)
         } else {
             build(node, model, &mut |id| take(&mut done, &uses, id))?
         };
@@ -743,7 +815,7 @@ fn take(done: &mut [Option<Expr>], uses: &[u32], id: ExprId) -> Result<Expr, Str
     e.ok_or_else(|| "an expression that precedes its operands".into())
 }
 
-fn operands(node: &ExprNode) -> Result<Vec<ExprId>, String> {
+pub(crate) fn operands(node: &ExprNode) -> Result<Vec<ExprId>, String> {
     Ok(match node {
         ExprNode::Constant(_) | ExprNode::Variable { size: 1, .. } => vec![],
         ExprNode::ConstantArray(v, _) | ExprNode::Parameter { value: v, .. } if v.len() == 1 => {
@@ -958,8 +1030,9 @@ mod tests {
             m.objective = m.arena.add(ExprNode::FunctionCall { func, args });
             let mut local = PounceLocal::new(&m).unwrap();
             for x in [0.1, 0.9, 2.3] {
+                let at = local.completed(&[x]);
                 let (f, want) = (
-                    local.nlp.eval_f(&[x], true).unwrap(),
+                    local.nlp.eval_f(&at, true).unwrap(),
                     m.evaluate_objective(&[x]),
                 );
                 assert!(
