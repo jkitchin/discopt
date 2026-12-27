@@ -24,7 +24,7 @@ import sys
 import threading
 import time
 import weakref
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Iterable, Mapping
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -21445,6 +21445,16 @@ def _scoped_role1_deadline(fn: _F) -> _F:
 _EXPLICIT_TUNING: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "discopt_explicit_tuning", default=False
 )
+# Whether a solve scope is open, and whether its tuning is the caller's: an explicit
+# ``tuning=``, one the caller published with ``set_current`` before the outermost solve,
+# or an enclosing scope's that was. The scope publishes an env-default tuning when the
+# caller gave none, so inside it ``solver_tuning._current`` cannot tell the two apart.
+_IN_TUNING_SCOPE: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "discopt_in_tuning_scope", default=False
+)
+_CALLER_TUNING: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "discopt_caller_tuning", default=False
+)
 
 
 def _scoped_tuning(fn: _F) -> _F:
@@ -21469,6 +21479,8 @@ def _scoped_tuning(fn: _F) -> _F:
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
         _explicit = kwargs.pop("tuning", None)
+        caller_token = _CALLER_TUNING.set(_explicit is not None or _solver_tuning_is_set())
+        scope_token = _IN_TUNING_SCOPE.set(True)
         token = _enter_tuning_scope(_explicit)
         # #1615 D-03: the pop above hides ``tuning`` from ``fn``'s ``kwargs``, so
         # ``_native_kernel_bypass_reasons`` could never see it. Record "an explicit
@@ -21479,6 +21491,8 @@ def _scoped_tuning(fn: _F) -> _F:
         finally:
             _EXPLICIT_TUNING.reset(explicit_token)
             _reset_tuning(token)
+            _IN_TUNING_SCOPE.reset(scope_token)
+            _CALLER_TUNING.reset(caller_token)
 
     return cast(_F, wrapper)
 
@@ -23939,6 +23953,37 @@ def solve_model(
             gdp_method=gdp_method,
             debug=_debug_current() if _debug_instruments_this_solve() else None,
         )
+
+    # --- #2610: the Rust crate takes the model first ---
+    # As ``Model.solve`` does, for the callers that come straight here (the sub-solves of the
+    # heuristics, ``differentiable_solve``). Its answer is the solve's; ``None`` (a model in
+    # no class of the crate, or one it refuses) and an option it does not honour leave the
+    # model to the Python routes below. The arms of the lift race re-enter with the options
+    # of a solve that is already on those routes.
+    if (
+        _solver is None
+        and _CRATE_ASKED.get() is not model
+        and _IPX_RACE_ARM.get() is None
+        and not _IPX_CHEAP_FIRST_IN_PROBE.get()
+    ):
+        _crate_opts = {k: v for k, v in _ipx_entry_args.items() if k not in ("model", "kwargs")}
+        _crate_opts.update(_ipx_entry_args.get("kwargs") or {})
+        if _crate_declines(_crate_opts) is None:
+            _crate_direct = _solve_by_crate(
+                model,
+                time_limit=_remaining_budget(),
+                gap_tolerance=gap_tolerance,
+                abs_gap_tolerance=abs_gap_tolerance,
+                # The default is no cap of the crate's, as ``Model.solve`` passes it.
+                max_nodes=None if max_nodes == _DEFAULT_MAX_NODES else max_nodes,
+                initial_point=initial_point,
+                warm_start=warm_start,
+                debug=_debug_current() if _debug_instruments_this_solve() else None,
+                threads=threads,
+                deterministic=deterministic,
+            )
+            if _crate_direct is not None:
+                return _crate_direct
 
     # --- #1933: squared-form second-order cones to their norm form ---
     # ``sum w_i a_i**2 + c <= k t**2`` with ``t >= 0`` on the box is the same set as
@@ -46459,11 +46504,8 @@ def _solve_rust(
 
 
 class _CrateClass(NamedTuple):
-    """A class of models that a default solve can send to the Rust crate (#2610)."""
+    """A class of models that a default solve sends to the Rust crate (#2610)."""
 
-    #: Settings of the routes it stands in for, by the start of their names. One that is
-    #: set names those routes.
-    yields_to: tuple[str, ...]
     #: The function of the extension.
     entry: str
     #: ``algorithm_route`` of its results.
@@ -46474,110 +46516,48 @@ class _CrateClass(NamedTuple):
 _CRATE_CLASSES = {
     # LPs, solved to a vertex and its duals by the simplex method of the route replaced.
     "lp": _CrateClass(
-        yields_to=("DISCOPT_LP_", "DISCOPT_MILP_", "DISCOPT_HIGHS_"),
         entry="solve_lp_model_py",
         route="rust-lp: discopt-solver, simplex to a vertex",
     ),
     # MILPs.
     "linear": _CrateClass(
-        yields_to=("DISCOPT_LP_", "DISCOPT_MILP_", "DISCOPT_HIGHS_"),
         entry="solve_model_py",
         route="rust-linear: discopt-solver MILP engine",
     ),
     # Integer models that the crate proves convex.
     "convex": _CrateClass(
-        yields_to=(
-            "DISCOPT_CONVEX_KERNEL",
-            "DISCOPT_CONVEX_MINLP_ROUTE",
-            "DISCOPT_CONVEX_ROUTE_",
-            "DISCOPT_CVX_",
-            "DISCOPT_LP_NLP_BB_",
-            "DISCOPT_OA_",
-        ),
         entry="solve_if_convex_py",
         route="rust-convex: discopt-solver LP/NLP branch and bound",
     ),
     # Continuous models that it proves convex, where one local solve and its multipliers
-    # close the gap. Any other goes on to the routes replaced.
+    # close the gap. Any other goes on to ``spatial``.
     "continuous": _CrateClass(
-        yields_to=(
-            "DISCOPT_CERT_",
-            "DISCOPT_CONVEX_CHARGE",
-            "DISCOPT_CVX_",
-            "DISCOPT_NLP_",
-            "DISCOPT_QP_",
-        ),
         entry="solve_convex_once_py",
         route="rust-convex: discopt-solver, one local solve proved by its multipliers",
     ),
     # Continuous geometric programs, convex in the logarithms of their variables.
     "geometric": _CrateClass(
-        yields_to=("DISCOPT_CVX_", "DISCOPT_GP_", "DISCOPT_NLP_"),
         entry="solve_geometric_py",
         route="rust-geometric: discopt-solver, in the logarithms of the variables",
     ),
     # Declared logic (indicators, either-or, SOS, formulas) and complementarity, lowered to
     # ordinary rows first, whatever the model is then.
     "logic": _CrateClass(
-        yields_to=("DISCOPT_COMPL_", "DISCOPT_GDP_"),  # and those of the others, below
         entry="solve_model_py",
         route="rust-logic: discopt-solver, on the rows the logic stands for",
     ),
-    # Nonlinear models that are not proved convex, integer or continuous.
+    # Every other model with a nonlinear row or objective, convex or not.
     "spatial": _CrateClass(
-        yields_to=(
-            "DISCOPT_NATIVE_",
-            "DISCOPT_KERNEL_",
-            "DISCOPT_LP_SPATIAL_",
-            "DISCOPT_NLPBB_",
-            "DISCOPT_BINARY_QUADRATIC_MILP",
-            "DISCOPT_BML_",
-            "DISCOPT_BOOLEAN_ELIMINATION",
-            "DISCOPT_HEUR_",
-            "DISCOPT_INTEGER_MULTILINEAR_",
-            "DISCOPT_MULTILINEAR_",
-            "DISCOPT_QUBO_PRIMAL",
-            "DISCOPT_RLT",
-            "DISCOPT_SGO",
-        ),
         entry="solve_model_py",
         route="rust-spatial: discopt-solver",
     ),
 }
 
-# The rows of declared logic can make a model of any of the other classes.
-_CRATE_CLASSES["logic"] = _CRATE_CLASSES["logic"]._replace(
-    yields_to=tuple(sorted({key for kind in _CRATE_CLASSES.values() for key in kind.yields_to}))
+#: The model whose ``Model.solve`` has asked the crate already, so that ``solve_model``,
+#: which asks it for its direct callers, does not ask it twice.
+_CRATE_ASKED: contextvars.ContextVar[Optional[Model]] = contextvars.ContextVar(
+    "_CRATE_ASKED", default=None
 )
-
-
-def _crate_classes_on() -> list[str]:
-    """The classes of :data:`_CRATE_CLASSES` whose flag is on, by default all.
-
-    ``=0`` and an extension without the crate run the routes a class stands in for, which
-    stay. ``convex``: over all 371 such MINLPLib models the crate proves as many as the route
-    it replaces (282 and 281) in 0.72 of the time. Three lose their proof at 30 s in most
-    repeats (``p_ball_30b_5p_2d_m``, ``rsyn0820m04m``, ``rsyn0840m03m``), which the owner
-    accepted. ``spatial`` has the products of 0/1 variables, which lose no proof at 30 s. The
-    benchmarks: sections 265, 267 and 268 of ``docs/dev/performance-plan.md``.
-
-    ``continuous``: one local solve, with its multipliers, residuals and report. It proves all
-    14 such MINLPLib models at 20 s, where the route it stands in for proves 12 (section 269).
-
-    ``lp`` and ``geometric``: section 273.
-
-    ``logic``: declared logic and complementarity, on their big-M rows (section 270).
-    """
-    on = {
-        "lp": _env_flag("DISCOPT_LP_CRATE", default=True),
-        "linear": _env_flag("DISCOPT_LINEAR_CRATE", default=True),
-        "convex": _env_flag("DISCOPT_CONVEX_CRATE", default=True),
-        "continuous": _env_flag("DISCOPT_CONTINUOUS_CRATE", default=True),
-        "geometric": _env_flag("DISCOPT_GEOMETRIC_CRATE", default=True),
-        "logic": _env_flag("DISCOPT_LOGIC_CRATE", default=True),
-        "spatial": _env_flag("DISCOPT_SPATIAL_CRATE", default=True),
-    }
-    return [which for which in _CRATE_CLASSES if on[which]]
 
 
 #: Options the crate honours (``solve_model``'s names). Every other option of
@@ -46594,16 +46574,26 @@ _CRATE_HONOURS = frozenset(
         "warm_start",
         # A debugger shows the solve that runs without it (#2933).
         "debug",
+        # Its MILP trees search with this many threads; ``deterministic`` searches with one.
+        "threads",
+        "deterministic",
+        # Work on the result, which ``Model.solve`` does after any route.
+        "sensitivity",
+        # Recursion guards of the Python heuristics' sub-solves, which the crate has not.
+        "rens",
+        "_lns_enabled",
+        "incumbent_time_extension",
     }
 )
 
 
-def _crate_declines(which: str, options: Mapping[str, Any]) -> Optional[str]:
-    """Why a call with ``options`` keeps the default routes for ``which``, or ``None``.
+def _crate_declines(options: Mapping[str, Any]) -> Optional[str]:
+    """Why a call with ``options`` is not one for the crate, or ``None``.
 
-    ``options`` holds what ``Model.solve`` received, by name. One that is not a parameter
-    of ``solve_model`` belongs to another backend or to ``Model.solve`` itself; it counts
-    as set unless it is ``None`` or ``False``.
+    ``options`` holds what ``Model.solve`` or ``solve_model`` received, by name. One that
+    is not a parameter of ``solve_model`` belongs to another backend or to ``Model.solve``
+    itself; it counts as set unless it is ``None`` or ``False``. A call it declines runs
+    the Python routes that honour the option (the spatial branch and bound by default).
     """
     params = inspect.signature(solve_model).parameters
     for name, value in options.items():
@@ -46615,20 +46605,18 @@ def _crate_declines(which: str, options: Mapping[str, Any]) -> Optional[str]:
         if value is default or (isinstance(value, (bool, int, float, str)) and value == default):
             continue
         return f"option {name}"
-    if _deterministic_active():
-        return "deterministic"
     if _solver_tuning_is_set():
         return "a tuning in scope"
-    for key, value in os.environ.items():
-        if key.endswith("_CRATE"):
-            continue  # the switch of a class, which names no other route
-        if key.startswith(_CRATE_CLASSES[which].yields_to) and value.strip():
-            return key
     return None
 
 
 def _solver_tuning_is_set() -> bool:
-    """Whether the caller published a ``SolverTuning`` around this solve."""
+    """Whether the caller published a ``SolverTuning`` around this solve.
+
+    Inside a solve scope the scope's own env-default tuning does not count.
+    """
+    if _IN_TUNING_SCOPE.get():
+        return _CALLER_TUNING.get()
     from discopt import solver_tuning
 
     return solver_tuning._current.get() is not None
@@ -46637,9 +46625,7 @@ def _solver_tuning_is_set() -> bool:
 #: Time for a proof of convexity: a share of the limit, and at most this many seconds.
 _CRATE_PROOF_SHARE = 0.05
 _CRATE_PROOF_MAX_S = 2.0
-#: The same for the look at a model before the ``spatial`` class is asked. A convex model that
-#: it does not recognise loses its route (squfl030-100persp needs 2.5 s and lost its proof at
-#: 30 s with the shares above).
+#: The same for the ``continuous`` class, which has little left to do once it is proven.
 _CONVEX_LOOK_SHARE = 0.15
 _CONVEX_LOOK_MAX_S = 5.0
 #: A coordinate past this stands on a side the user did not write (the EFFECTIVE_INF of
@@ -46649,8 +46635,8 @@ _CRATE_OPEN_SIDE = 1e19
 _CRATE_NOTHING_FOUND = ("time_limit", "node_limit", "unknown")
 
 
-def _crate_class_of(model: Model, takes: Collection[str]) -> tuple[str, ...]:
-    """The classes of ``takes`` to ask for ``model``, in order.
+def _crate_class_of(model: Model) -> tuple[str, ...]:
+    """The classes of :data:`_CRATE_CLASSES` to ask for ``model``, in order.
 
     ``logic`` alone for a model with rows that need a lowering, and none that a cheap look
     at the model rules out: ``convex`` is for integer models and ``continuous`` for the
@@ -46675,114 +46661,31 @@ def _crate_class_of(model: Model, takes: Collection[str]) -> tuple[str, ...]:
     if has_declared_logic(model) or model._complementarities:
         # A pair kept as a product was asked to be branched on, which the crate does not.
         native = any(p.lowering_in(model) == "native" for p in model._complementarities)
-        return ("logic",) if "logic" in takes and not native else ()
+        return () if native else ("logic",)
     linear = classify_problem(model)
     if linear in (ProblemClass.LP, ProblemClass.MILP):
         which = "linear" if linear == ProblemClass.MILP else "lp"
-        return (which,) if which in takes else ()
+        return (which,)
     continuous = _is_pure_continuous(model)
     asked = []
-    if "convex" in takes and not continuous:
+    if not continuous:
         asked.append("convex")
-    if not (continuous and {"continuous", "geometric"} & set(takes) or "spatial" in takes):
-        return tuple(asked)
     if continuous and (classify_gp(model) is not None or implied_positive_gp(model) is not None):
-        return ("geometric",) if "geometric" in takes else ()
-    if continuous and "continuous" in takes and not has_declaration(model):
+        return ("geometric",)
+    if continuous and not has_declaration(model):
         asked.append("continuous")
-    if "spatial" in takes and _scalar_constant_objective(model) is None:
+    if _scalar_constant_objective(model) is None:
         asked.append("spatial")
     return tuple(asked)
-
-
-def _convex_but_for_rounding(model: Model) -> bool:
-    """Whether every row of ``model`` is linear and its objective quadratic, with a Hessian that
-    is positive semidefinite up to rounding.
-
-    The default routes take such a model for convex and subtract a charge from the bound
-    (#1682). How large a charge they accept depends on the value of a point they hold by then
-    (#2893), and there is none before the crate is asked, so
-    :func:`_proved_convex_here` said no and ``watercontamination0202r`` (least eigenvalue
-    -1.6e-14, largest 53) went to a spatial search (#2925). They judge the model again
-    with their own proof, so a yes here decides who solves it and no more.
-    """
-    from discopt._relax.convexity.certificate import _QP_EXACT_CONVEXITY_MAX_N, _charge_can_be_small
-    from discopt._relax.problem_classifier import (
-        ProblemClass,
-        classify_problem,
-        dense_Q,
-        extract_qp_data,
-    )
-
-    if classify_problem(model) not in (ProblemClass.QP, ProblemClass.MIQP):
-        return False
-    if sum(v.size for v in model._variables) > _QP_EXACT_CONVEXITY_MAX_N:
-        return False
-    hessian = extract_qp_data(model).Q  # with a zero row for each slack
-    if hessian.shape[0] > _QP_EXACT_CONVEXITY_MAX_N:
-        return False
-    return _charge_can_be_small(dense_Q(hessian))
 
 
 #: How the conversion of a model refuses a node or an index that Rust does not have.
 _NO_RUST_FORM = (IndexError, NotImplementedError, RecursionError, TypeError, ValueError)
 
 
-def _plainly_nonconvex(model: Model, time_limit: float) -> bool:
-    """Whether one reading shows that ``model`` is not convex, so that nothing need prove it.
-
-    ``False`` says nothing; a model with a node that Rust does not have is one such, and one
-    that takes longer than ``time_limit`` to read."""
-    from discopt import _rust
-    from discopt._repr_cache import readonly_model_repr
-
-    try:
-        return bool(_rust.plainly_nonconvex_py(readonly_model_repr(model), time_limit))
-    except _NO_RUST_FORM as exc:
-        logger.debug("no early look at the convexity of the model: %s", exc)
-        return False
-
-
-def _proved_convex_here(
-    model: Model, time_limit: float, gap_tolerance: float = 1e-4, abs_gap_tolerance: float = 1e-6
-) -> bool:
-    """Whether the default routes hold ``model`` for convex: the convex kernel by its form,
-    which the classifier misses on perspectives of balls, or a quadratic objective that is
-    convex but for rounding, or the classifier in time, with the allowance for the rounding
-    of an expanded square that they give it (#1682)."""
-    from discopt._relax.convexity.certificate import (
-        convexity_charge_scope,
-        set_charge_scope_abs_gap_tol,
-    )
-    from discopt.solvers._convex_kernel import build_convex_spec, convex_kernel_enabled
-
-    try:
-        if convex_kernel_enabled() and build_convex_spec(model) is not None:
-            return True
-        if _convex_but_for_rounding(model):
-            return True
-        with convexity_charge_scope():
-            set_charge_scope_abs_gap_tol(abs_gap_tolerance, gap_tolerance)
-            return model.convexity(time_limit=time_limit).is_convex is True
-    except Exception as exc:  # as in ``_classify_model_convexity`` (#1520)
-        _warn_fallback_once("Convexity detection failed", exc, "treating convexity as unknown")
-        return False
-
-
-def _crate_left_open(result: SolveResult) -> bool:
-    """Whether the other routes go on from ``result``, a crate's answer without a proof or
-    a budget that ended it. After a spatial search only if it has no point or no bound: with
-    both it would be a second search of the same kind for the same proof."""
-    if (result.solver_stats or {}).get("rust/class") == "spatial":
-        halfway = result.bound is None and result.x is not None
-        return result.status == "unknown" or (halfway and result.status != "time_limit")
-    return result.status in ("feasible", "unknown")
-
-
 @_stamp_layer_timing
 def _solve_by_crate(
     model: Model,
-    takes: Collection[str],
     *,
     time_limit: float,
     gap_tolerance: float,
@@ -46791,18 +46694,27 @@ def _solve_by_crate(
     initial_point: Optional[np.ndarray],
     warm_start: Optional[dict] = None,
     debug: Optional["DebugSession"] = None,
+    threads: int = 1,
+    deterministic: bool = False,
 ) -> Optional[SolveResult]:
-    """Solve ``model`` with the Rust crate if it belongs to a class of ``takes``.
+    """Solve ``model`` with the Rust crate if it belongs to one of its classes.
 
-    ``None`` leaves the model to the other routes: it is in no such class, the extension
-    has no crate, or the crate refuses it or fails. The answer is judged by
-    :func:`_rust_result`; for the caller see :func:`_crate_left_open`.
+    ``None`` leaves the model to the Python routes: it is in no class of the crate
+    (:func:`_crate_class_of`), the extension has no crate, or the crate refuses it or fails.
+    Any other answer, judged by :func:`_rust_result`, is the solve's, proved or not.
+    ``threads`` above one is the number of threads of its MILP trees; otherwise they take
+    :func:`_milp_tree_threads`, and one under ``deterministic``.
     """
     from discopt import _rust
 
-    takes = [which for which in takes if hasattr(_rust, _CRATE_CLASSES[which].entry)]
-    if not takes:
+    if not all(hasattr(_rust, kind.entry) for kind in _CRATE_CLASSES.values()):
         return None
+    if deterministic or _deterministic_active():
+        tree_threads = 1
+    elif int(threads) > 1:
+        tree_threads = int(threads)
+    else:
+        tree_threads = _milp_tree_threads()
     t0 = time.perf_counter()
     abs_gap_tol = _resolve_abs_gap_tolerance(abs_gap_tolerance)
     _GAP_TOLERANCES.append((float(gap_tolerance), abs_gap_tol))
@@ -46813,13 +46725,7 @@ def _solve_by_crate(
     def left() -> float:
         return max(0.0, float(time_limit) - (time.perf_counter() - t0))
 
-    for which in _crate_class_of(model, takes):
-        if which == "spatial":
-            prove = min(_CONVEX_LOOK_SHARE * left(), _CONVEX_LOOK_MAX_S)
-            if not _plainly_nonconvex(model, prove) and _proved_convex_here(
-                model, prove, float(gap_tolerance), abs_gap_tol
-            ):
-                return None  # a convex model has routes of its own, with multipliers
+    for which in _crate_class_of(model):
         find = None
         if which == "spatial" and start is None and warm_start is None:
             # Once: the crate may search in turns.
@@ -46837,6 +46743,7 @@ def _solve_by_crate(
             find,
             warm_start,
             debug,
+            tree_threads,
         )
         if debug is not None:
             t0 += debug.held - held  # nobody pays for a pause
@@ -46929,8 +46836,11 @@ def _ask_crate(
     find: Optional[Callable[[], Optional[list[float]]]] = None,
     warm_start: Optional[dict] = None,
     debug: Optional["DebugSession"] = None,
+    threads: Optional[int] = None,
 ) -> Optional[SolveResult]:
-    """The crate's judged answer for ``model`` as one of the class ``which``, or ``None``."""
+    """The crate's judged answer for ``model`` as one of the class ``which``, or ``None``.
+
+    ``threads`` is that of a MILP tree, :func:`_milp_tree_threads` when ``None``."""
     from discopt import _rust
     from discopt._repr_cache import readonly_model_repr
 
@@ -46968,7 +46878,7 @@ def _ask_crate(
         del options["max_nodes"]  # one local solve
         options["from_duals"] = _crate_start_duals(model, warm_start)
     elif which not in ("geometric", "spatial"):  # a spatial search is serial
-        options["threads"] = _milp_tree_threads()
+        options["threads"] = _milp_tree_threads() if threads is None else threads
     if which == "logic":
         options["switched"] = True
     if which in ("convex", "continuous"):
