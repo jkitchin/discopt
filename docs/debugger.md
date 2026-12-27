@@ -81,6 +81,11 @@ In Python, another method can go on where the Rust solver ended without an answe
 then seen only the first search, and `solve` warns of it. `m.solve(solver="rust", debug=...)` keeps
 to the Rust solver.
 
+Some settings keep a model from the Rust solver, for example any `DISCOPT_HEUR_*` variable. A
+nonconvex model can then go to the native kernel, which has no pauses, so with a debugger attached
+it goes to the search in Python instead. The nodes and the bound can differ from those of the solve
+without a debugger; `algorithm_route` in the result names the search that ran.
+
 `discopt_solver` as a Rust crate has the same debugger as an API, `discopt_solver::debug`.
 
 ## Keep a solve, and look at it later

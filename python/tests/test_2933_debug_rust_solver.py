@@ -278,10 +278,20 @@ def _nested_cubic():
     return m
 
 
-def test_a_route_that_goes_on_is_the_one_without_a_debugger(tmp_path):
+def test_a_route_that_goes_on_is_the_one_without_a_debugger(tmp_path, monkeypatch):
     """The Rust solver gives up on this model at a node limit, with no bound, and the native
     kernel goes on. That one gives way to a debugger that is attached: the solve then ended
     on the Python tree, with another answer than without the debugger."""
+    # Most of the time went to its local solves, on the route that goes on. Its own flag
+    # would take the model away from the Rust solver, and with it what is tested here.
+    from discopt._relax import consensus_multistart
+
+    asked = []
+    monkeypatch.setattr(
+        consensus_multistart,
+        "consensus_multistart_candidates",
+        lambda *args, **kw: asked.append(1) or [],
+    )
 
     def solved(**kw):
         with warnings.catch_warnings(record=True) as told:
@@ -302,6 +312,7 @@ def test_a_route_that_goes_on_is_the_one_without_a_debugger(tmp_path):
         attached, told = solved()
         assert debug.current() is session
     assert _facts(attached) == _facts(alone) and len(told) == 1
+    assert len(asked) >= 3, "the heuristic is called by another name now"
 
 
 def test_a_pause_takes_no_time_of_the_solve():
