@@ -33,13 +33,19 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// POUNCE reads a bound of this size as absent.
 const OPEN: f64 = 1e20;
 /// Half the width an equality gets when POUNCE will not take it as one; half the
 /// smallest violation the point check allows.
 const EQUALITY_WIDTH: f64 = 5e-7;
+
+/// The barrier parameter for a start that is nearly feasible (`_NATIVE_HOOK_NEAR_MU`,
+/// #2894). From the default, 0.1, the method first walks to the centre of the feasible set:
+/// on `kall_diffcircles_6` none of 46 such starts reached the optimum beside them, and 45 do
+/// from here.
+const NEAR_MU: f64 = 1e-4;
 
 /// A model prepared for POUNCE.
 pub struct PounceLocal {
@@ -48,6 +54,8 @@ pub struct PounceLocal {
     uses: Vec<Use>,
     n_vars: usize,
     options: Vec<(String, String)>,
+    /// Whether the start of the run is nearly feasible.
+    near_start: Cell<bool>,
     iterations: Cell<usize>,
     /// The multipliers of the last run that converged: rows, lower and upper bounds.
     last: RefCell<Option<Last>>,
@@ -147,6 +155,7 @@ pub(crate) fn check_options(options: &[(String, String)]) -> Result<(), OptionFa
         uses: vec![],
         n_vars: 1,
         options: options.to_vec(),
+        near_start: Cell::new(false),
         iterations: Cell::new(0),
         last: RefCell::new(None),
         near: None,
@@ -210,6 +219,7 @@ impl PounceLocal {
             uses,
             n_vars: model.n_vars,
             options: Vec::new(),
+            near_start: Cell::new(false),
             iterations: Cell::new(0),
             last: RefCell::new(None),
             near: None,
@@ -234,6 +244,30 @@ impl PounceLocal {
 }
 
 impl LocalSolver for PounceLocal {
+    fn solve_near(
+        &mut self,
+        x0: &[f64],
+        lo: &[f64],
+        hi: &[f64],
+        effort: Effort,
+    ) -> Option<Vec<f64>> {
+        let begun = Instant::now();
+        *self.last.borrow_mut() = None;
+        self.near_start.set(true);
+        let x = self.solve(x0, lo, hi, effort);
+        self.near_start.set(false);
+        if lo == hi || self.last.borrow().is_some() {
+            return x;
+        }
+        // It did not converge, and then its point is about as far from the optimum as
+        // [`NEAR_MU`] says, which may be inside the gap.
+        let rest = Effort {
+            time: effort.time.saturating_sub(begun.elapsed()),
+            ..effort
+        };
+        self.solve(x0, lo, hi, rest).or(x)
+    }
+
     fn solve(&mut self, x0: &[f64], lo: &[f64], hi: &[f64], effort: Effort) -> Option<Vec<f64>> {
         // POUNCE takes neither an empty box nor one without a free variable. The second
         // holds one point, which the caller judges like any other.
@@ -776,6 +810,10 @@ impl PounceLocal {
         ];
         for r in defaults {
             r.map_err(|e| e.message)?;
+        }
+        if self.near_start.get() {
+            let set = options.set_numeric_value("mu_init", NEAR_MU, true, true);
+            set.map_err(|e| e.message)?;
         }
         for (name, value) in self.warm.iter().flat_map(|d| warm_options(d.barrier)) {
             let set = options.set_from_text(name, &value, true);

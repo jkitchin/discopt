@@ -46405,10 +46405,13 @@ def _crate_class_of(model: Model, takes: Collection[str]) -> tuple[str, ...]:
     others, and these and ``spatial`` leave a geometric program, which is convex in the
     logarithms, to ``geometric``, and a function the caller named with
     ``register_function`` to the relaxation that uses its envelope: the crate sees only its
-    terms.
+    terms. A model with a constant objective asks for a point and nothing else (#2925), and
+    ``spatial`` leaves it to the earlier routes: they end at the first point their finders
+    verify, and it would ask for one only after its own search (section 274).
     """
     from discopt._relax.problem_classifier import ProblemClass, classify_problem
     from discopt.gp import classify_gp, implied_positive_gp
+    from discopt.modeling.core import _scalar_constant_objective
     from discopt.validation.feasibility import has_declared_logic
 
     if model._objective is None or model._simplex_lowerings:
@@ -46433,7 +46436,7 @@ def _crate_class_of(model: Model, takes: Collection[str]) -> tuple[str, ...]:
         return ("geometric",) if "geometric" in takes else ()
     if continuous and "continuous" in takes:
         asked.append("continuous")
-    if "spatial" in takes:
+    if "spatial" in takes and _scalar_constant_objective(model) is None:
         asked.append("spatial")
     return tuple(asked)
 
@@ -46459,6 +46462,35 @@ def _names_a_registered_function(model: Model) -> bool:
     return False
 
 
+def _convex_but_for_rounding(model: Model) -> bool:
+    """Whether every row of ``model`` is linear and its objective quadratic, with a Hessian that
+    is positive semidefinite up to rounding.
+
+    The default routes take such a model for convex and subtract a charge from the bound
+    (#1682). How large a charge they accept depends on the value of a point they hold by then
+    (#2893), and there is none before the crate is asked, so
+    :func:`_proved_convex_here` said no and ``watercontamination0202r`` (least eigenvalue
+    -1.6e-14, largest 53) went to a spatial search (#2925). They judge the model again
+    with their own proof, so a yes here decides who solves it and no more.
+    """
+    from discopt._relax.convexity.certificate import _QP_EXACT_CONVEXITY_MAX_N, _charge_can_be_small
+    from discopt._relax.problem_classifier import (
+        ProblemClass,
+        classify_problem,
+        dense_Q,
+        extract_qp_data,
+    )
+
+    if classify_problem(model) not in (ProblemClass.QP, ProblemClass.MIQP):
+        return False
+    if sum(v.size for v in model._variables) > _QP_EXACT_CONVEXITY_MAX_N:
+        return False
+    hessian = extract_qp_data(model).Q  # with a zero row for each slack
+    if hessian.shape[0] > _QP_EXACT_CONVEXITY_MAX_N:
+        return False
+    return _charge_can_be_small(dense_Q(hessian))
+
+
 #: How the conversion of a model refuses a node or an index that Rust does not have.
 _NO_RUST_FORM = (IndexError, NotImplementedError, RecursionError, TypeError, ValueError)
 
@@ -46481,8 +46513,9 @@ def _proved_convex_here(
     model: Model, time_limit: float, gap_tolerance: float = 1e-4, abs_gap_tolerance: float = 1e-6
 ) -> bool:
     """Whether the default routes hold ``model`` for convex: the convex kernel by its form,
-    which the classifier misses on perspectives of balls, or the classifier in time, with
-    the allowance for the rounding of an expanded square that they give it (#1682)."""
+    which the classifier misses on perspectives of balls, or a quadratic objective that is
+    convex but for rounding, or the classifier in time, with the allowance for the rounding
+    of an expanded square that they give it (#1682)."""
     from discopt._relax.convexity.certificate import (
         convexity_charge_scope,
         set_charge_scope_abs_gap_tol,
@@ -46491,6 +46524,8 @@ def _proved_convex_here(
 
     try:
         if convex_kernel_enabled() and build_convex_spec(model) is not None:
+            return True
+        if _convex_but_for_rounding(model):
             return True
         with convexity_charge_scope():
             set_charge_scope_abs_gap_tol(abs_gap_tolerance, gap_tolerance)
