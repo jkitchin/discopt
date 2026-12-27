@@ -288,6 +288,32 @@ The release procedure that produces these entries is documented in
     answer does not depend.
   - *Declared blocks.* `set_block` was passed over in silence for a continuous model whose rows are all scalar:
     the Rust solver answered it, whose local solve takes no blocks. Such a model keeps the route that uses them.
+  - *Points at the edge of a function's domain* (wrong certified answers). A point where `log(u)` or `sqrt(u)` has `u`
+    near 0 could miss its row by any amount and pass: the row was held to the steep slope there. One that misses
+    `sqrt(u)*x + 0.3*y >= 2.26` by 2.6 was certified. Such a row is now also checked over the points near by.
+- **Solves whose bound stood still on small models (#2942, #2943).**
+  - *Functions that leave their domain.* With `log(x + y + 4)` and `x`, `y` in `[-3, 3]` some box always reaches past the
+    edge of the logarithm, where the relaxation said nothing, so the bound never moved. A function is now relaxed over the part of its argument
+    where it has a value, on every route. Of 260 random models the default certifies 254 instead of 243 in 2 s, and
+    `lp_spatial=True` 60 of 60 instead of 47. `DISCOPT_DOMAIN_CLIP=0` gives the older behaviour.
+  - *Products of shifted variables.* `lp_spatial=True` stopped after four nodes with `feasible` on `(z0 - 10)*(z1 - 10)`,
+    because it found no variable to branch on. It now branches until a node is settled, and says which limit stopped it.
+  - *`solver="amp"`* had no refinement for such products, and none for rows that are convex only where they have a value. It now certifies
+    32 instead of 25 of the 74 models in the repository in 8 s, and 21 instead of 3 of 48 random ones in 6 s.
+    `DISCOPT_AFFINE_PRODUCT_PARTITION=0` turns the refinement of products off.
+- **Every way of solving a model keeps `time_limit`.** Of 195 runs of 43 methods on models that take longer than their
+  limit, 17 returned more than 1.6 s after a limit of 1 s, the latest after 41 s. Of 2,360 runs at eight
+  limits from 0.1 to 12 s one still did, by 0.03 s, and its cause is fixed as well. The presolve of the Rust MILP engine
+  took 1.7 s for 300 dense rows of 3,000 columns, so that `milp_backend="native"` was late from the second solve of a process on.
+  It takes 0.02 s now.
+  - Dense models (`exp(A @ x)`, `x @ Q @ x` with hundreds of columns) kept every method busy with their derivatives or their
+    matrices. Several are now solved where they only ended late: a convex QP with 2,500 columns in 19 s, two matrices of
+    600 rows in 4 s.
+  - `solver="amp"`, `"direct"`, `"sgo"`, `"mip-nlp"`, `gdp_method="enumerate"` and the multi-objective methods looked at the clock
+    between steps that could take many times the limit. An engine that starts late gets the time that is left, not the whole limit.
+  - A solve whose time ends in the set-up returns `time_limit` without a point.
+  - `solver="amp"`, `solver="mip-nlp"` and `presolve=False` ended in `RecursionError` on a nonconvex model with a row
+    `A @ x <= b` of about 1,000 columns or more. They solve it now.
 - **Nonconvex models that the Rust crate left open and the earlier route proved (#2925).** Of 24 such MINLPLib models
   20 are certified again at 30 s, and 1 was before. Models with a variable that has no bound got no lower bound at all, proofs were
   withdrawn because a point used up the row tolerance, and a constant objective, which asks for a point only, was searched
@@ -301,6 +327,11 @@ The release procedure that produces these entries is documented in
   arithmetic. A miss that the rounding of a decimal in the model explains is still allowed:
   `0.4*x >= 240000, x <= 600000` stays `optimal`. No model of MINLPLib is affected. The LP route
   reports `unknown` or `feasible` for a point that is refused, no longer `error`.
+- **Integer QPs far from the origin are certified again with a newer POUNCE.** Rows such as
+  `y - c <= 0.1*(z - d)` with `c` and `d` near 1e5 were moved to the origin with the rounding of their
+  constants, about 1e-12. That left nothing of a node where the row holds with equality. A POUNCE from its
+  `main` branch says so, and the search ended without a proof (`meanvarx`, moved by 1e5). The rows are now
+  read off the model at the new origin, as its objective was.
 - **A longer `time_limit` no longer leads `heatexch_gen2` to a worse point (#2928).** The spatial search in
   Rust gave its local solves and its searches near the best point a share of the time left, so another
   limit, or a slower machine, was another search. Their budgets are now counted in work.

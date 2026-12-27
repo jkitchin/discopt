@@ -171,7 +171,7 @@ pub struct ProvenConvex<'a> {
 
 /// `DISCOPT_LEVEL_BOX` (default ON, `=0` opts out): the search of a convex model with a free
 /// column in an atom gets the box that [`level_box`] finds. Without it such a model has no
-/// tangent with a rounded slope. Measured in `docs/dev/performance-plan.md`, section 277.
+/// tangent with a rounded slope. Measured in `docs/dev/performance-plan.md`, section 279.
 fn level_box_enabled() -> bool {
     match std::env::var("DISCOPT_LEVEL_BOX") {
         Err(_) => true,

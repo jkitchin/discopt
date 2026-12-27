@@ -14,6 +14,8 @@ the repro at 1e5/1e6 certifies 0, ``st_miqp3`` at +-1e5/1e6 certifies 15/0/15).
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import discopt.modeling as dm
 import discopt.solver as solver_mod
 import numpy as np
@@ -188,3 +190,55 @@ def test_exact_sum_mixed_infinities_is_nan_not_valueerror():
     non-finite result to the caller's overflow check instead."""
     assert np.isnan(solver_mod._exact_sum([np.inf], [-np.inf], [1.0]))
     assert solver_mod._exact_sum([1e16], [1.0], [-1e16]) == 1.0
+
+
+@pytest.mark.parametrize("sense", ["<=", ">=", "=="])
+def test_shifted_rows_carry_no_rounding_of_the_offsets(sense):
+    """``y - c <= t (z - d)`` holds with equality at the corner ``(c, d)``. Extracted, its
+    constant is ``c - t d``, rounded: after the shift the row missed the corner by an ulp
+    of ``c``, so the QP of a node with ``z = d`` was infeasible (by 2.3e-12 in
+    ``meanvarx`` shifted by 1e5), and a solver that says so ended the proof."""
+    rng = np.random.default_rng(1543)
+    rounded = 0
+    for _ in range(40):
+        c, d = (float(v) for v in np.round(rng.uniform(1e5, 1e6, 2)))
+        t = float(np.round(rng.uniform(0.01, 0.9), 2))
+        m = dm.Model("rows")
+        y = m.continuous("y", lb=c, ub=c + 1)
+        z = m.integer("z", lb=d, ub=d + 1)
+        left, right = y - c, t * (z - d)
+        rows = {"<=": left <= right, ">=": left >= right, "==": left == right}
+        m.subject_to(rows[sense])
+        m.minimize((y - c - 0.5) ** 2 + z)
+        lb, ub = np.array([c, d]), np.array([c + 1, d + 1])
+        qp = extract_qp_data(m)
+        s, shifted = solver_mod._miqp_origin_shift(qp, lb, ub, 2, model=m)
+        assert s.tolist() == [c, d]
+        assert np.asarray(shifted.b_eq).tolist() == [0.0]
+        _, without_model = solver_mod._miqp_origin_shift(qp, lb, ub, 2)
+        rounded += without_model.b_eq[0] != 0.0
+    assert rounded >= 10, rounded
+
+
+def test_rows_that_do_not_match_keep_the_extracted_numbers():
+    """The rows of the tape replace those of the QP only where they are the same rows."""
+
+    def tape(values, senses=("<=", ">=")):
+        rows = [(i, i + 1, SimpleNamespace(rhs=0.0, sense=c)) for i, c in enumerate(senses)]
+        return SimpleNamespace(
+            n_constraints=len(values),
+            constraint_row_map=lambda: rows,
+            evaluate_constraints=lambda x: np.array(values),
+        )
+
+    b, s, AS = np.array([1e5, 2e5]), np.array([1e5]), np.array([[1.0], [2.0]])
+    for rows, expected in (
+        (tape([-1e-12, 0.0]), [1e-12, 0.0]),
+        (tape([0.0, 0.1]), [3e-12, 4e-12]),  # another value
+        (tape([0.0, np.nan]), [3e-12, 4e-12]),
+        (tape([-1e-12, 0.0], (">=", "<=")), [3e-12, 4e-12]),  # other senses
+        (tape([-1e-12]), [3e-12, 4e-12]),  # another number of rows
+    ):
+        shifted = np.array([3e-12, 4e-12])
+        solver_mod._read_rows_at(rows, s, b, shifted, AS, np.array([1.0, -1.0]))
+        assert shifted.tolist() == expected

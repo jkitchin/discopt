@@ -252,7 +252,9 @@ fn convex_only(
     };
     let watching = clock::watch(opts.interrupt.clone());
     let own = with_numbers(&vec![0.0; summed.added], opts.clone());
+    let reading = poly::until(prove_by);
     let answer = if_convex(model, &own, prove_by, deadline, how);
+    drop(reading);
     let interrupted = clock::raised();
     drop(watching);
     let mut answer = match answer {
@@ -553,6 +555,7 @@ fn search(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRefus
 /// [`search`] by the first method that takes the model.
 fn by_method(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRefusal> {
     let started = Instant::now();
+    let _until = poly::until(opts.time_limit.and_then(|t| started.checked_add(t)));
     // What the other methods make of such a model may take all of the time.
     let spare = some_point(model, opts);
     let mut found = search_methods(model, &remaining(opts, started));
@@ -1089,7 +1092,9 @@ fn spatial(
     let mut opts = opts.clone();
     let smaller = closed_sides(model, &opts).map(|found| on_box(model, &found, &mut opts.start));
     let model = smaller.as_ref().unwrap_or(model);
-    let half = symmetry::halved(model, opts.time_limit.and_then(|t| started.checked_add(t)));
+    // The search needs the time more.
+    let share = opts.time_limit.and_then(|t| started.checked_add(t / 10));
+    let half = symmetry::halved(model, share);
     let mut own = remaining(&opts, started);
     let Some(half) = half else {
         return solve_spatial_with(model, &own, Some(local));

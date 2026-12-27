@@ -863,6 +863,10 @@ def _build_fixed_integer_bounds(
     return nlp_lb, nlp_ub
 
 
+#: How far an NLP point may miss a row and still count as holding it.
+_ROW_TOL = 1e-6
+
+
 def _select_best_nlp_candidate(
     candidates: list[np.ndarray],
     model: Model,
@@ -874,9 +878,24 @@ def _select_best_nlp_candidate(
     nlp_solver: str | Sequence[str],
     deadline: Optional[float] = None,
 ) -> tuple[Optional[np.ndarray], Optional[float]]:
-    """Return the best feasible NLP candidate from a prioritized candidate list."""
+    """Return the best feasible NLP candidate from a prioritized candidate list.
+
+    The NLP solver holds the rows to a tolerance after scaling them by their gradient at
+    the start. From a start where ``log(u)`` has ``u`` near 0 that scale is tiny, and the
+    "optimal" point can miss the row by 2e-5 (#2942). Its value is then below what any
+    feasible point has, and once the dual bound is tight the two cross. So such a point is
+    a start for one more solve, where the scale is that of the solution, and a point that
+    holds the rows to :data:`_ROW_TOL` goes before one that does not.
+    """
     best_x: Optional[np.ndarray] = None
     best_obj: Optional[float] = None
+    best_misses = True
+
+    def _miss(x: np.ndarray) -> float:
+        if evaluator.n_constraints == 0:
+            return 0.0
+        g = np.asarray(evaluator.evaluate_constraints(x), dtype=np.float64)
+        return float(max(0.0, np.max(constraint_lb - g), np.max(g - constraint_ub)))
 
     for x0_nlp in candidates:
         remaining = _remaining_wall_time(deadline)
@@ -893,6 +912,18 @@ def _select_best_nlp_candidate(
         )
         if cand_x is None or cand_obj is None:
             continue
+        miss = _miss(cand_x)
+        if miss > 0.1 * _ROW_TOL:
+            again_x, again_obj = _solve_nlp_subproblem(
+                evaluator,
+                cand_x,
+                nlp_lb,
+                nlp_ub,
+                nlp_solver,
+                time_limit=_remaining_wall_time(deadline),
+            )
+            if again_x is not None and again_obj is not None and _miss(again_x) < miss:
+                cand_x, cand_obj, miss = again_x, again_obj, _miss(again_x)
         if not _check_integer_feasible(cand_x, model):
             continue
         if not _check_constraints_with_evaluator(
@@ -904,9 +935,11 @@ def _select_best_nlp_candidate(
             continue
 
         cand_obj_min = float(cand_obj)
-        if best_obj is None or cand_obj_min < best_obj:
+        misses = miss > _ROW_TOL
+        if best_obj is None or (misses, cand_obj_min) < (best_misses, best_obj):
             best_x = cand_x
             best_obj = cand_obj_min
+            best_misses = misses
 
     return best_x, best_obj
 
@@ -1027,9 +1060,19 @@ def _solve_milp_with_oa_recovery(
     convhull_ebd_encoding: str,
     bound_override: Optional[tuple[np.ndarray, np.ndarray]] = None,
     milp_solver: str = "auto",
+    deadline: Optional[float] = None,
+    need_bound: bool = False,
 ):
-    """Retry MILP solves after dropping the oldest half of OA cuts on infeasibility."""
-    from discopt._relax.milp_relaxation import build_milp_relaxation
+    """Retry MILP solves after dropping the oldest half of OA cuts on infeasibility.
+
+    ``need_bound`` says that the caller has no dual bound yet: a partitioned MILP that
+    runs out of time without one gives way to the relaxation without the partition. Past
+    ``deadline`` neither a build goes on nor a solve starts, and the status is
+    ``"time_limit"``.
+    """
+    from discopt._relax.canonical_expr import RelaxationBuildAborted
+    from discopt._relax.discretization import DiscretizationState
+    from discopt._relax.milp_relaxation import MilpRelaxationResult, build_milp_relaxation
 
     active_oa_cuts = list(oa_cuts or [])
     max_retries = max(1, len(active_oa_cuts).bit_length() + 1)
@@ -1037,32 +1080,58 @@ def _solve_milp_with_oa_recovery(
     varmap = None
     mip_solve_count = 0
 
-    for _retry in range(max_retries):
-        milp_model, varmap = build_milp_relaxation(
-            model,
-            terms,
-            disc_state,
-            incumbent,
-            oa_cuts=active_oa_cuts,
-            convhull_formulation=convhull_formulation,
-            convhull_ebd=convhull_ebd,
-            convhull_ebd_encoding=convhull_ebd_encoding,
-            bound_override=bound_override,
-        )
+    def _solve(partition):
+        """The MILP over ``partition`` and its result, which is ``time_limit`` too when the
+        deadline passes before the solve."""
+        nonlocal mip_solve_count, varmap
+        try:
+            milp_model, varmap = build_milp_relaxation(
+                model,
+                terms,
+                partition,
+                incumbent,
+                oa_cuts=active_oa_cuts,
+                convhull_formulation=convhull_formulation,
+                convhull_ebd=convhull_ebd,
+                convhull_ebd_encoding=convhull_ebd_encoding,
+                bound_override=bound_override,
+                abort_deadline=deadline,
+            )
+        except RelaxationBuildAborted:
+            return None, MilpRelaxationResult(status="time_limit")
+        limits = [t for t in (time_limit, _remaining_wall_time(deadline)) if t is not None]
+        if limits and min(limits) <= 0.0:
+            return milp_model, MilpRelaxationResult(status="time_limit")
         # Pass `backend` only when non-default so the default path calls
         # `.solve(time_limit, gap_tolerance)` exactly as before (keeps minimal
         # `.solve` implementations / mocks working).
         _backend_kw: _BackendKw = {} if milp_solver == "auto" else {"backend": milp_solver}
-        milp_result = milp_model.solve(
-            time_limit=time_limit,
+        mip_solve_count += 1
+        return milp_model, milp_model.solve(
+            time_limit=min(limits, default=None),
             gap_tolerance=gap_tolerance,
             **_backend_kw,
         )
-        mip_solve_count += 1
+
+    for _retry in range(max_retries):
+        milp_model, milp_result = _solve(disc_state)
+        if (
+            need_bound
+            and milp_result.bound is None
+            and milp_result.status in ("time_limit", "iteration_limit", "node_limit")
+            and disc_state.partitions
+        ):
+            logger.info("AMP: no bound from the partitioned MILP in its time; solving without")
+            _plain_model, plain_result = _solve(DiscretizationState())
+            if plain_result.bound is not None or plain_result.status == "infeasible":
+                milp_result = plain_result
         # #1351 defect 2: carry out whether the partition-refinement pass that built
         # this relaxation had anything to act on.
         milp_result.partition_refinable_atoms = getattr(
             milp_model, "_partition_refinable_atoms", None
+        )
+        milp_result.partition_unrefined_atoms = getattr(
+            milp_model, "_partition_unrefined_atoms", []
         )
         if milp_result.status != "infeasible" or not active_oa_cuts:
             return milp_result, varmap, active_oa_cuts, mip_solve_count
@@ -1076,7 +1145,6 @@ def _solve_milp_with_oa_recovery(
         active_oa_cuts = active_oa_cuts[drop_count:]
 
     assert milp_result is not None
-    assert varmap is not None
     return milp_result, varmap, active_oa_cuts, mip_solve_count
 
 
@@ -2386,7 +2454,9 @@ def _solve_amp_impl(
         check_partition_convergence,
         initialize_partitions,
     )
-    from discopt._relax.partition_selection import pick_partition_vars
+    from discopt._relax.partition_selection import pick_partition_vars, widen_partition_vars
+    from discopt._relax.presolve_deadline import WalkDeadlineReached
+    from discopt._relax.tangent_rounding import is_affine_expression
     from discopt._relax.term_classifier import classify_nonlinear_terms
     from discopt._tape_nlp_evaluator import make_evaluator
     from discopt.solvers.nlp_ipopt import _infer_constraint_bounds
@@ -2434,7 +2504,9 @@ def _solve_amp_impl(
             from discopt._relax.convexity import classify_model as _classify_convexity
             from discopt.solver import _solve_continuous
 
-            is_convex, _ = _classify_convexity(model, use_certificate=True)
+            is_convex, _ = _classify_convexity(
+                model, use_certificate=True, deadline=t_start + time_limit
+            )
             if is_convex and _routes_to_verified_lp(model):
                 # A pure LP takes the default route's verified LP engine (#1229):
                 # ``DISCOPT_LP_ENGINE`` decides, with the same Rust fallback as
@@ -2577,7 +2649,29 @@ def _solve_amp_impl(
         constraint_lb,
         constraint_ub,
     )
-    oa_convexity = classify_oa_cut_convexity(model, use_certificate=True)
+    # ── Classify nonlinear terms ─────────────────────────────────────────────
+    try:
+        terms = classify_nonlinear_terms(model, abort_deadline=deadline)
+    except WalkDeadlineReached:
+        # Nothing below runs without the terms. The caller's feasible start is a point.
+        logger.info("AMP: the time limit ended the reading of the model's terms")
+        return _finish(
+            SolveResult(
+                status="time_limit" if presolve_incumbent is None else "feasible",
+                objective=(
+                    None
+                    if presolve_incumbent_obj is None
+                    else _from_minimization_space(presolve_incumbent_obj)
+                ),
+                x=None if presolve_incumbent is None else _build_x_dict(presolve_incumbent, model),
+                wall_time=time.perf_counter() - t_start,
+                mip_count=0,
+                gap_certified=False,
+            )
+        )
+    oa_convexity = classify_oa_cut_convexity(
+        model, use_certificate=True, deadline=deadline, on_domain=True
+    )
     # #1297: cut generation indexes the mask, senses and skip reasons per
     # evaluator row, and an array-valued Constraint is several rows. Indexed per
     # object, every direct OA call on such a model raised IndexError below.
@@ -2612,8 +2706,6 @@ def _solve_amp_impl(
             len(oa_rows.convex_mask),
         )
 
-    # ── Classify nonlinear terms ─────────────────────────────────────────────
-    terms = classify_nonlinear_terms(model)
     logger.info(
         "AMP: %d bilinear, %d trilinear, %d multilinear, %d monomial, %d general_nl terms",
         len(terms.bilinear),
@@ -2667,7 +2759,7 @@ def _solve_amp_impl(
         initial_point_arr = np.clip(initial_point_arr, flat_lb, flat_ub)
 
     # ── Select partition variables ───────────────────────────────────────────
-    square_monomial_part_vars: list[int] = []
+    extra_part_vars: list[int] = []
     if apply_partitioning:
         part_vars = _select_partition_vars_with_hook(
             terms,
@@ -2690,11 +2782,11 @@ def _solve_amp_impl(
             },
         )
         if disc_var_pick_hook is None:
-            square_monomial_part_vars = _equality_square_monomial_partition_candidates(
+            extra_part_vars = _equality_square_monomial_partition_candidates(
                 model,
                 terms,
             )
-            part_vars = _merge_partition_vars(part_vars, square_monomial_part_vars)
+            part_vars = _merge_partition_vars(part_vars, extra_part_vars)
     else:
         part_vars = []
 
@@ -2831,16 +2923,70 @@ def _solve_amp_impl(
     _small_int_recovery_attempted = False
 
     def _append_linearized_cuts(cuts) -> int:
+        # How many rows the MILP did not have. The incumbent is often the MILP's own point.
+        known = {(a.tobytes(), b) for a, b in oa_cuts}
         appended = 0
         for cut in cuts:
             if np.linalg.norm(cut.coeffs) < 1e-12:
                 continue
             # <= form for milp_relaxation.py; an equality is two rows, each relaxed
             # by the tangent's rounding error (#2788).
-            le_rows = cut.le_rows()
-            oa_cuts.extend(le_rows)
-            appended += len(le_rows)
+            for a, b in cut.le_rows():
+                if (a.tobytes(), b) not in known:
+                    known.add((a.tobytes(), b))
+                    oa_cuts.append((a, b))
+                    appended += 1
         return appended
+
+    # What is linear is its own tangent, and the MILP has it as it is.
+    _tangent_rows = [
+        k
+        for (start, stop, c) in evaluator.constraint_row_map()
+        if not is_affine_expression(c.body)
+        for k in range(start, stop)
+    ]
+    _tangent_objective = (
+        model._objective is not None
+        and oa_convexity.objective_is_convex
+        and not is_affine_expression(model._objective.expression)
+    )
+
+    def _add_tangents(point: np.ndarray, value: Optional[float] = None) -> int:
+        """Append the tangents at ``point`` of the rows proved convex and of the objective.
+
+        With ``value``, the MILP's own objective at its solution ``point``: only those that
+        cut it off, so that 0 says the MILP has nothing more to learn there (#2942).
+        """
+        from discopt._relax.cutting_planes import (
+            generate_oa_cuts_from_evaluator_report,
+            generate_objective_oa_cut,
+        )
+
+        cuts = []
+        if _tangent_rows:
+            report = generate_oa_cuts_from_evaluator_report(
+                evaluator,
+                point,
+                constraint_senses=oa_rows.senses,
+                convex_mask=oa_rows.convex_mask,
+                skip_reasons=direct_oa_skip_reasons,
+                rows=_tangent_rows,
+            )
+            if report.skipped:
+                logger.debug("AMP: direct OA skipped rows: %s", list(report.skipped))
+            cuts += report.cuts
+        if _tangent_objective:
+            of_objective = generate_objective_oa_cut(evaluator, point, n_orig + 1, z_index=n_orig)
+            if of_objective is not None:
+                cuts.append(of_objective)
+        if value is not None:
+            at = np.append(point, value)
+            cuts = [
+                cut
+                for cut in cuts
+                if any(a @ at[: a.size] > b + 1e-6 * (1.0 + abs(b)) for a, b in cut.le_rows())
+            ]
+        return _append_linearized_cuts(cuts)
 
     def _add_incumbent_oa_cuts_after_cutoff_tightening(
         x_incumbent: np.ndarray,
@@ -2848,32 +2994,18 @@ def _solve_amp_impl(
         state: _AmpCutoffState,
     ) -> tuple[int, _AmpCutoffState]:
         """Append direct OA, run cutoff tightening, then append alpha-BB OA cuts."""
-        if evaluator.n_constraints <= 0:
-            return 0, state
-
         appended = 0
+        if evaluator.n_constraints <= 0:
+            return _add_tangents(x_incumbent[:n_orig]), state
+
         try:
             from discopt._relax.cutting_planes import (
                 generate_alphabb_quadratic_oa_cuts_from_evaluator,
-                generate_oa_cuts_from_evaluator_report,
             )
 
             _x_orig = x_incumbent[:n_orig]
             _senses = oa_rows.senses
-            direct_report = generate_oa_cuts_from_evaluator_report(
-                evaluator,
-                _x_orig,
-                constraint_senses=_senses,
-                convex_mask=oa_rows.convex_mask,
-                skip_reasons=direct_oa_skip_reasons,
-            )
-            if direct_report.skipped:
-                logger.debug(
-                    "AMP iter %d: direct OA skipped rows: %s",
-                    iteration_idx,
-                    list(direct_report.skipped),
-                )
-            appended += _append_linearized_cuts(direct_report.cuts)
+            appended += _add_tangents(_x_orig)
 
             has_nonconvex_oa_row = not all(oa_convexity.constraint_mask)
             had_effectively_unbounded = any(
@@ -3028,7 +3160,7 @@ def _solve_amp_impl(
         # logged at WARNING and turned into ``status="error"``, which hid a
         # ``TypeError`` on integer array variables (#1502) behind an honest-looking
         # status. Let it propagate (CLAUDE.md §3).
-        milp_result, varmap, active_oa_cuts, iter_mip_count = _solve_milp_with_oa_recovery(
+        milp_result, _varmap, active_oa_cuts, iter_mip_count = _solve_milp_with_oa_recovery(
             model=model,
             terms=terms,
             disc_state=disc_state,
@@ -3041,9 +3173,13 @@ def _solve_amp_impl(
             convhull_ebd_encoding=convhull_ebd_encoding,
             bound_override=(flat_lb, flat_ub),
             milp_solver=milp_solver,
+            deadline=deadline,
+            need_bound=not np.isfinite(LB),
         )
         mip_count += iter_mip_count
         oa_cuts = active_oa_cuts
+        _lb_before = LB
+        _new_cuts = 0  # tangents that the MILP above did not have
 
         if milp_result.status in ("infeasible", "error"):
             logger.info(
@@ -3205,6 +3341,8 @@ def _solve_amp_impl(
         if milp_result.x is not None:
             x0 = _extract_orig_solution(milp_result.x, n_orig)
             x0 = np.clip(x0, flat_lb, flat_ub)
+            if milp_result.objective is not None:
+                _new_cuts += _add_tangents(x0, float(milp_result.objective))
         else:
             x0 = _default_nlp_start(flat_lb, flat_ub)
 
@@ -3245,11 +3383,12 @@ def _solve_amp_impl(
                     cutoff_obbt_done,
                     last_obbt_iter,
                 )
-                _, cutoff_state = _add_incumbent_oa_cuts_after_cutoff_tightening(
+                _appended, cutoff_state = _add_incumbent_oa_cuts_after_cutoff_tightening(
                     x_nlp,
                     iteration,
                     cutoff_state,
                 )
+                _new_cuts += _appended
                 flat_lb, flat_ub, part_vars, part_lbs, part_ubs = cutoff_state.bounds_tuple()
                 cutoff_obbt_done = cutoff_state.cutoff_obbt_done
                 last_obbt_iter = cutoff_state.last_obbt_iter
@@ -3354,8 +3493,39 @@ def _solve_amp_impl(
                     break
 
         # ── Step 4: Adaptive partition refinement ────────────────────────────
+        # #2943: where the partitions no longer move the bound, or there are none, ask the
+        # relaxation which of its atoms they cannot refine, and partition for those too.
+        # The initial choice is of the terms the classifier can name, and it names no
+        # product of affine forms such as ``(z0 - 1000) * (z1 - 1000)``.
+        _stalled = (
+            not part_vars
+            or milp_result.partition_refinable_atoms == 0
+            or (np.isfinite(_lb_before) and LB <= _lb_before + 1e-6 * (1.0 + abs(LB)))
+        )
+        if apply_partitioning and disc_var_pick_hook is None and _stalled:
+            _wider = widen_partition_vars(part_vars, milp_result.partition_unrefined_atoms)
+            _wider = [i for i in _wider if flat_ub[i] - flat_lb[i] > disc_abs_width_tol]
+            if _wider:
+                logger.info("AMP: partitioning %d further variables", len(_wider))
+                disc_state.partitions.update(
+                    initialize_partitions(
+                        _wider,
+                        lb=[float(flat_lb[i]) for i in _wider],
+                        ub=[float(flat_ub[i]) for i in _wider],
+                        n_init=n_init_partitions,
+                        scaling_factor=partition_scaling_factor,
+                        abs_width_tol=disc_abs_width_tol,
+                    ).partitions
+                )
+                extra_part_vars = _merge_partition_vars(extra_part_vars, _wider)
+                part_vars = _merge_partition_vars(part_vars, _wider)
+                part_lbs = [float(flat_lb[i]) for i in part_vars]
+                part_ubs = [float(flat_ub[i]) for i in part_vars]
+                milp_result.partition_refinable_atoms = None  # of the smaller partition
+        if not part_vars and _new_cuts:
+            continue  # nothing to refine, but the MILP gains the tangents
         if not part_vars:
-            # No partition variables → single iteration
+            # No partition variables → nothing changes the MILP any more
             if UB < np.inf:
                 gap_certified = False  # no lower bound from partitioning
             break
@@ -3396,7 +3566,7 @@ def _solve_amp_impl(
         # refinable atoms -- refinement is possible there, just not effective -- and
         # are deliberately left alone, since proving ineffectiveness needs the
         # unsafe heuristic above.
-        if milp_result.partition_refinable_atoms == 0:
+        if milp_result.partition_refinable_atoms == 0 and not _new_cuts:
             logger.info(
                 "AMP: partition refinement is structurally inert at iteration %d "
                 "(0 refinable atoms on %d partitioned variable(s)); a finer partition "
@@ -3414,7 +3584,7 @@ def _solve_amp_impl(
         ):
             distance_candidates = _merge_partition_vars(
                 list(terms.partition_candidates),
-                square_monomial_part_vars,
+                extra_part_vars,
             )
             distances = {i: abs(float(incumbent[i]) - float(x0[i])) for i in distance_candidates}
             adaptive_method = (
@@ -3443,7 +3613,7 @@ def _solve_amp_impl(
                 },
             )
             if disc_var_pick_hook is None:
-                adaptive_vars = _merge_partition_vars(adaptive_vars, square_monomial_part_vars)
+                adaptive_vars = _merge_partition_vars(adaptive_vars, extra_part_vars)
             if adaptive_vars or disc_var_pick_hook is not None:
                 should_update_adaptive_vars = set(adaptive_vars) != set(part_vars)
             else:

@@ -2313,7 +2313,7 @@ def obbt_tighten_root(
     # (every step above sound), reported once per solve. Only the constructor is
     # guarded; a defect inside the sweep still propagates (#1520).
     try:
-        relaxer = MccormickLPRelaxer(model, build_incremental=False)
+        relaxer = MccormickLPRelaxer(model, build_incremental=False, terms_deadline=deadline)
     except Exception as exc:  # noqa: BLE001 - see above
         from discopt._relax._fallback import warn_fallback_once
 
@@ -2945,7 +2945,7 @@ def measure_discarded_aux_tightening(
         # (it never calls ``solve_at_node``), so skip the incremental fast-path
         # structure build + its row-for-row validation (a wasted handful of cold
         # builds — they re-derive the relaxation only to validate it).
-        relaxer = MccormickLPRelaxer(model, build_incremental=False)
+        relaxer = MccormickLPRelaxer(model, build_incremental=False, terms_deadline=deadline)
         if not relaxer.has_relaxable_nonlinearity:
             return None
         with perspective_oa_suppressed():  # #1662: the OBBT relaxation

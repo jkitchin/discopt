@@ -26,7 +26,7 @@ import logging
 import math
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from fractions import Fraction
 from typing import Callable, Optional, Union
 
@@ -309,6 +309,9 @@ class MilpRelaxationResult:
     # finer partition yields a bit-identical relaxation; ``None`` means no
     # partitions were supplied (criterion not applicable).
     partition_refinable_atoms: Optional[int] = None
+    # #2943: the atoms that pass left short of exact in the limit, each as the sets of
+    # original columns that would do (``uniform_relax._unrefined_atoms``).
+    partition_unrefined_atoms: list = field(default_factory=list)
 
 
 def _rowless_lp_safe_bound(
@@ -666,6 +669,7 @@ class MilpRelaxationModel:
         # #1351 defect 2: atoms the last partition-refinement pass could act on.
         # ``0`` => that pass was structurally inert. ``None`` => no partitions.
         self._partition_refinable_atoms: Optional[int] = None
+        self._partition_unrefined_atoms: list = []
         # Issue #694 anytime-build provenance, set by ``build_uniform_relaxation``.
         # ``_build_truncated`` is True when the constraint-row loop stopped early on
         # a ``build_deadline`` (the relaxation is still a valid, weaker outer
@@ -2838,6 +2842,48 @@ def _filter_unresolvable_rows(milp: "MilpRelaxationModel") -> int:
     return dropped
 
 
+def _append_tangents(milp: "MilpRelaxationModel", n_orig: int, cuts: list) -> None:
+    """Add outer-approximation tangents ``(a, b)``, each the row ``a @ x <= b``, to ``milp``.
+
+    ``a`` runs over the original columns. One entry more is the coefficient of the
+    objective's value, for a tangent of the objective: ``f(p) + f'(p) (x - p) <= z``. That
+    value gets a column ``z`` of its own, which is then what is minimized. The relaxation's
+    own objective bounds it from below as well, if the relaxation has a valid one.
+    """
+    n = int(np.size(milp._c))
+    rows = [(np.asarray(a, dtype=np.float64), float(b)) for a, b in cuts]
+    of_value = any(a.size == n_orig + 1 for a, _ in rows)
+    own = of_value and milp._objective_bound_valid
+    width = n + of_value
+    block = np.zeros((len(rows) + own, width))
+    rhs = [b for _, b in rows]
+    for k, (a, _) in enumerate(rows):
+        block[k, :n_orig] = a[:n_orig]
+        if a.size > n_orig:
+            block[k, n] = a[n_orig]
+    if own:
+        block[-1, :n], block[-1, n] = milp._c, -1.0
+        rhs.append(-float(milp._obj_offset))
+    if of_value:
+        if milp._A_ub is not None:
+            empty = sp.csr_matrix((milp._A_ub.shape[0], 1))
+            wider = sp.hstack([sp.csr_matrix(milp._A_ub), empty], format="csr")
+            milp._A_ub = wider if sp.issparse(milp._A_ub) else wider.toarray()
+        milp._bounds = [*milp._bounds, (-math.inf, math.inf)]
+        milp._c = np.eye(1, width, n)[0]
+        milp._obj_offset = 0.0
+        milp._objective_bound_valid = True
+        if milp._integrality is not None:
+            milp._integrality = np.append(milp._integrality, 0)
+    new = sp.csr_matrix(block)
+    if milp._A_ub is None or milp._b_ub is None:
+        milp._A_ub, milp._b_ub = new, np.asarray(rhs)
+        return
+    grown = sp.vstack([sp.csr_matrix(milp._A_ub), new], format="csr")
+    milp._A_ub = grown if sp.issparse(milp._A_ub) else grown.toarray()
+    milp._b_ub = np.concatenate([np.asarray(milp._b_ub, dtype=np.float64), rhs])
+
+
 def build_milp_relaxation(
     model: Model,
     terms: NonlinearTerms,
@@ -2861,15 +2907,16 @@ def build_milp_relaxation(
         the uniform factorable engine** (:func:`uniform_relax.build_uniform_relaxation`),
         which relaxes every canonical atom class soundly via the AVM. As a result
         the following parameters are currently **IGNORED** on the default path and
-        kept only for signature compatibility: ``terms``, ``incumbent``, ``oa_cuts``
-        (OA/Kelley tangents are added lazily by the separators at ``solve_at_node``,
-        not pre-seeded here), ``convhull_ebd``/``convhull_ebd_encoding``.
+        kept only for signature compatibility: ``terms``, ``incumbent``,
+        ``convhull_ebd``/``convhull_ebd_encoding``. ``oa_cuts`` was among them until
+        #2942, so AMP computed tangents that no MILP ever had; they are rows again
+        (:func:`_append_tangents`).
         ``disc_state`` is now **consumed** again (#640 S8): its
         partition breakpoints drive sound piecewise-McCormick refinement of every
         bilinear/monomial/univariate atom depending on a partitioned variable, so
         the AMP adaptive-partition loop tightens the node bound as it refines. Only
         ``model``, ``convhull_formulation`` (validated), ``bound_override``,
-        ``disc_state`` and ``rlt_level1`` affect the result. The engine remains a
+        ``disc_state``, ``oa_cuts`` and ``rlt_level1`` affect the result. The engine remains a
         valid outer relaxation by construction, verified ``incorrect_count = 0`` on
         the global50 panel. The docstring below describes the superseded federated
         build and is retained for historical context.
@@ -2943,7 +2990,7 @@ def build_milp_relaxation(
     # losing its `optimal` certificate). Only when a node LP actually breaks down
     # numerically do we drop the float64-intractable rows and re-solve — sound by
     # superset, and byte-identical on every already-solving node.
-    return _uniform_relaxation_delegate(
+    milp, varmap = _uniform_relaxation_delegate(
         model,
         flat_lb,
         flat_ub,
@@ -2956,6 +3003,9 @@ def build_milp_relaxation(
         build_deadline=build_deadline,
         abort_deadline=abort_deadline,
     )
+    if oa_cuts:
+        _append_tangents(milp, n_orig, oa_cuts)
+    return milp, varmap
 
 
 # --------------------------------------------------------------------------- #

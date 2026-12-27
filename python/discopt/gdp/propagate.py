@@ -22,7 +22,7 @@ an implication's own selector) stay unknown, which only weakens the check.
 from __future__ import annotations
 
 import itertools
-from typing import Any, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional
 
 import numpy as np
 
@@ -162,7 +162,7 @@ class LogicChecker:
 
 
 def _subtree_assignments(
-    node: DisjunctionNode, options: Any
+    node: DisjunctionNode, options: Any, poll: Optional[Callable[[], None]]
 ) -> Iterator[tuple[list[DisjunctNode], Assignment]]:
     """For each configuration of ``node``: the selection and every indicator it fixes."""
     columns = options.columns
@@ -176,7 +176,7 @@ def _subtree_assignments(
 
     from discopt.gdp.algorithms.enumerate import _configurations
 
-    for selection in _configurations(node):
+    for selection in _configurations(node, poll):
         chosen = {id(d) for d in selection}
         a: Assignment = {}
 
@@ -196,18 +196,26 @@ def _subtree_assignments(
 
 
 def pruned_configurations(
-    space: Any, checker: Optional[LogicChecker] = None
+    space: Any,
+    checker: Optional[LogicChecker] = None,
+    poll: Optional[Callable[[], None]] = None,
 ) -> Iterator[list[DisjunctNode]]:
     """Every configuration of ``space`` that ``checker`` cannot refute, by a
-    depth-first walk over the roots that abandons a refuted prefix."""
+    depth-first walk over the roots that abandons a refuted prefix.
+
+    ``poll`` is called at each step, since a walk can take long to its next
+    configuration. It ends the walk by raising (``Deadline.check``): one that just
+    stopped would read as "there are no more"."""
     checker = checker if checker is not None else LogicChecker(space)
-    per_root = [list(_subtree_assignments(r, space)) for r in space.tree.disjunctions]
+    per_root = [list(_subtree_assignments(r, space, poll)) for r in space.tree.disjunctions]
 
     def walk(i: int, chosen: list[DisjunctNode], assign: Assignment) -> Iterator[list]:
         if i == len(per_root):
             yield list(chosen)
             return
         for selection, a in per_root[i]:
+            if poll is not None:
+                poll()
             merged = {**assign, **a}
             if checker.refutes(merged):
                 continue
@@ -216,10 +224,15 @@ def pruned_configurations(
     yield from walk(0, [], {})
 
 
-def count_pruned(space: Any, cap: int, checker: Optional[LogicChecker] = None) -> Optional[int]:
+def count_pruned(
+    space: Any,
+    cap: int,
+    checker: Optional[LogicChecker] = None,
+    poll: Optional[Callable[[], None]] = None,
+) -> Optional[int]:
     """The number of unrefuted configurations, or ``None`` once it exceeds ``cap``."""
     n = 0
-    for _ in itertools.islice(pruned_configurations(space, checker), cap + 1):
+    for _ in itertools.islice(pruned_configurations(space, checker, poll), cap + 1):
         n += 1
     return None if n > cap else n
 

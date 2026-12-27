@@ -1543,11 +1543,14 @@ impl Work {
     /// where `cancel_entry` must keep them (an equality has no slack to relax), so the
     /// rules themselves refuse them. Refusing a reduction is always sound.
     fn is_noise(&self, r: usize, a: f64) -> bool {
-        if a.abs() <= SMALL_MATRIX_VALUE {
-            return true;
-        }
+        a.abs() <= SMALL_MATRIX_VALUE || a.abs() <= self.noise_floor(r)
+    }
+
+    /// The largest coefficient of row `r` that [`Self::is_noise`] takes for noise. It
+    /// reads the whole row: a rule that asks for each entry of a row takes it once.
+    fn noise_floor(&self, r: usize) -> f64 {
         let mx = self.rows[r].1.iter().fold(0.0f64, |m, v| m.max(v.abs()));
-        a.abs() <= NOISE_REL * mx
+        SMALL_MATRIX_VALUE.max(NOISE_REL * mx)
     }
 
     /// Entry `pos` of row `q` has just been updated by a substitution and may have
@@ -4312,6 +4315,10 @@ impl Work {
             self.impl_u[j] = (INF, usize::MAX);
         }
         for r in 0..self.rows.len() {
+            // Between rows: each bound found so far holds without the rest.
+            if r % 64 == 0 && self.out_of_time() {
+                break;
+            }
             if !self.row_alive[r] || self.rows[r].0.len() < 2 {
                 continue;
             }
@@ -4319,6 +4326,7 @@ impl Work {
             if nmn > 1 && nmx > 1 {
                 continue;
             }
+            let noise = self.noise_floor(r);
             let (lo, up) = (self.lo[r], self.up[r]);
             let (ri, rv) = self.rows[r].clone();
             // Round-off of the activity sums and of the residual subtraction (#2754):
@@ -4340,7 +4348,7 @@ impl Work {
             }
             let g = 4.0 * f64::EPSILON * (ri.len() as f64 + 4.0);
             for (&j, &a) in ri.iter().zip(&rv) {
-                if a.abs() < 1e-9 || self.is_noise(r, a) || !self.col_alive[j] {
+                if a.abs() < 1e-9 || a.abs() <= noise || !self.col_alive[j] {
                     continue;
                 }
                 let (lj, uj) = (self.l[j], self.u[j]);
@@ -6869,8 +6877,9 @@ impl Work {
                 && self.exact_end_activity(r, false) >= up;
             if force_max || force_min {
                 let (ri, rv) = self.rows[r].clone();
+                let noise = self.noise_floor(r);
                 for (&j, &a) in ri.iter().zip(&rv) {
-                    if self.is_noise(r, a) {
+                    if a.abs() <= noise {
                         // A noise column is not forced (`is_noise`): it stays free, so
                         // removing the row relaxes rather than cuts.
                         continue;
@@ -6916,6 +6925,9 @@ impl Work {
             return changed;
         }
         for j in 0..self.n {
+            if j % 64 == 0 && self.out_of_time() {
+                return changed;
+            }
             if !self.col_alive[j] || self.locked[j] {
                 continue;
             }
@@ -8835,6 +8847,36 @@ mod tests {
             checked += 1;
         }
         assert_eq!(checked, 50);
+    }
+
+    /// Propagation asked for the largest coefficient of a row at each of its entries, and
+    /// did not read the clock: 1.7 s for 300 rows of 3,000 columns, and 24 s here.
+    #[test]
+    fn dense_rows_do_not_hold_presolve_past_its_deadline() {
+        let (m, n) = (100, 20_000);
+        let value = |r: usize, j: usize| 100.0 + ((r * 7 + j * 13) % 900) as f64;
+        let rows: Vec<(Vec<usize>, Vec<f64>)> = (0..m)
+            .map(|r| ((0..n).collect(), (0..n).map(|j| value(r, j)).collect()))
+            .collect();
+        let f = RowForm {
+            n,
+            lo: vec![-INF; m],
+            up: rows
+                .iter()
+                .map(|(_, v)| 0.5 * v.iter().sum::<f64>())
+                .collect(),
+            rows,
+            c: vec![-1.0; n],
+            l: vec![0.0; n],
+            u: vec![1.0; n],
+            is_int: vec![true; n],
+        };
+        let begun = crate::clock::Instant::now();
+        let deadline = begun + std::time::Duration::from_millis(100);
+        let p = presolve_until(&f, 1e-9, 20, true, true, Some(deadline));
+        let took = begun.elapsed().as_secs_f64();
+        assert!(p.stats.deadline_stopped && !p.infeasible);
+        assert!(took < 5.0, "{took} s");
     }
 
     /// A cancellation leftover between 1e-12 and `small_matrix_value` must leave the

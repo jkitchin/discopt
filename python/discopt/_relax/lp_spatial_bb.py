@@ -145,12 +145,14 @@ def _plunge_enabled(*, require_incremental: bool = False) -> bool:
 
 
 class LpSpatialResult(NamedTuple):
-    status: str  # "optimal" | "feasible" | "infeasible" | "time_limit"
+    status: str  # one of ``discopt.status.STATUSES``
     objective: Optional[float]
     bound: Optional[float]
     gap: Optional[float]
     x: Optional[np.ndarray]
     node_count: int
+    #: Why the loop stopped, in the words of ``SolveResult.termination``.
+    termination: Optional[str] = None
 
 
 def _is_in_scope(model: Model, *, mixed: bool = False) -> bool:
@@ -225,6 +227,9 @@ def _integer_mask(model: Model) -> np.ndarray:
 def _relax_bound(model, terms, lb, ub, deadline=None):
     """McCormick LP over [lb,ub]; return (bound, full_x, info) or None.
 
+    ``bound`` is ``inf``, with no point, where the LP is infeasible by a verified Farkas
+    ray: no point of the box is feasible. ``None`` proves nothing.
+
     ``deadline`` (absolute ``time.perf_counter()``) bounds the two uninterruptible
     halves of a cold node: the DAG re-walk (``build_deadline``, which stops adding
     constraint rows and keeps the prefix — a weaker but still valid outer
@@ -282,7 +287,19 @@ def _relax_bound(model, terms, lb, ub, deadline=None):
         if _remaining <= 0.0:
             return None
     res = relax.solve(time_limit=_remaining)
-    if res is None or res.bound is None or res.x is None:
+    if res.status == "infeasible":
+        # The verdict alone may be a numerical one. Ask the simplex for its ray: without it
+        # a node that is empty could not be told from one the LP failed on, and one such
+        # node keeps the whole search from a certificate (#2943).
+        if deadline is not None:
+            _remaining = deadline - time.perf_counter()
+            if _remaining <= 0.0:
+                return None
+        proof = relax.solve(time_limit=_remaining, backend="simplex")
+        if proof.status == "infeasible" and proof.farkas_certified:
+            return float("inf"), None, info
+        return None
+    if res.bound is None or res.x is None:
         return None
     return float(res.bound), np.asarray(res.x, dtype=float), info
 
@@ -319,6 +336,12 @@ def _worst_product_var(x, info, widths, is_int):
         if _spatially_branchable(i, widths, is_int) and viol * (widths[i] + 1) > best:
             best, best_var = viol * (widths[i] + 1), i
     return best_var
+
+
+def _widest_var(columns, widths, is_int):
+    """The branchable one of ``columns`` with the widest box, or None."""
+    can = [k for k in columns if _spatially_branchable(k, widths, is_int)]
+    return max(can, key=lambda k: widths[k], default=None)
 
 
 def _set(a, i, v):
@@ -443,6 +466,7 @@ def solve_lp_spatial_bb(
         return None
 
     from discopt._relax.model_utils import flat_variable_bounds
+    from discopt._relax.sparsity import nonlinear_columns
     from discopt._relax.term_classifier import classify_nonlinear_terms
 
     terms = classify_nonlinear_terms(model)
@@ -461,7 +485,13 @@ def solve_lp_spatial_bb(
         # feasible, and every primal below would clip a point INTO a box that
         # does not exist (``min(max(x, lb), ub)`` lands on ``ub < lb``).
         return LpSpatialResult(
-            status="infeasible", objective=None, bound=None, gap=None, x=None, node_count=0
+            status="infeasible",
+            objective=None,
+            bound=None,
+            gap=None,
+            x=None,
+            node_count=0,
+            termination="exhausted",
         )
     # Minimize-equivalent sign. Both the relaxation builder and ``NLPEvaluator``
     # already negate a MAXIMIZE objective, so every LP bound below is a valid LOWER
@@ -649,7 +679,9 @@ def solve_lp_spatial_bb(
 
         def relax(lb, ub, basis):
             c = _relax_bound(model, terms, lb, ub, deadline=t0 + time_limit)
-            return (c[0], c[1], None, c[2]) if c is not None else (None, None, None, None)
+            if c is None or c[1] is None:
+                return None, None, None, None
+            return c[0], c[1], None, c[2]
 
     # Branch-and-cut: separate integer cuts (GMI + complemented-MIR, product aux
     # vars marked integer) at each node and re-solve, tightening the node bound
@@ -683,13 +715,14 @@ def solve_lp_spatial_bb(
           must fold such a node into ``unresolved_lb`` instead.
         """
         if not cut_enabled:
-            b_, x_, bas, info_ = relax(lb, ub, basis)
-            # Cold path: ``_relax_bound`` collapses every failure mode into ``None``
-            # and cannot prove infeasibility, so the only sound reading is
-            # "unresolved". This is conservative in the safe direction — it can cost
-            # an optimality certificate, never create a false one.
-            verdict = "optimal" if b_ is not None else "unresolved"
-            return b_, x_, bas, (), verdict, info_
+            c = _relax_bound(model, terms, lb, ub, deadline=t0 + time_limit)
+            # Cold path: ``None`` is every failure mode at once, so the only sound
+            # reading of it is "unresolved". An infinite bound is a proven empty LP.
+            if c is None:
+                return None, None, None, (), "unresolved", None
+            if c[1] is None:
+                return None, None, None, (), "fathom", c[2]
+            return c[0], c[1], None, (), "optimal", c[2]
         cuts = list(inherited)
         A, b, bounds = _inc.assemble(lb, ub, cuts)
         # #1009: budget this LP against the engine's own deadline. Without it a
@@ -1021,12 +1054,17 @@ def solve_lp_spatial_bb(
         else:
             heapq.heappush(heap, kids[0])
 
-    status = "infeasible"
+    nonlinear = sorted(nonlinear_columns(model))
+
+    status, termination = "infeasible", None
     # Bound of a node popped but left unexplored by the gap-tolerance exit (#1627).
     exit_open_lb = float("inf")
     while heap or plunge:
-        if (time.perf_counter() - t0) >= time_limit or nodes >= max_nodes:
-            status = "time_limit"
+        if (time.perf_counter() - t0) >= time_limit:
+            status = termination = "time_limit"
+            break
+        if nodes >= max_nodes:
+            status = termination = "node_limit"
             break
         if plunge:
             bound, _, lb, ub, x, basis, ncuts, ninfo = plunge.pop()
@@ -1064,7 +1102,7 @@ def solve_lp_spatial_bb(
             # ``gbound`` collapsed to ``inc_val`` -- a "bound" up to ``gap_tolerance``
             # ABOVE the true optimum, published with ``gap=0.0`` and certified.
             exit_open_lb = bound
-            status = "optimal"
+            status, termination = "optimal", "gap"
             break
         # primal: cheap one-shot rounding every node; the continuous completion (one
         # extra LP, mixed models only) and dive / pump rate-limited so they never
@@ -1095,22 +1133,30 @@ def solve_lp_spatial_bb(
                 _route(_kids, bound)
             continue
         # Integral assignment: spatial-bisect the worst-violated product variable.
-        # ``_worst_product_var`` can only see products present in ``info``; once a
-        # product is lifted elsewhere (univariate-square bilinear post-#636) it
-        # returns None even though the relaxation is NOT tight, so "no branchable
-        # product" is NOT a proof that ``bound`` is exact here. Record a verified
-        # incumbent (exact objective, never the loose ``bound``); the node is a true,
-        # fathomable leaf only when the box is fully fixed (a single point, where every
-        # nonlinear term is determined). Otherwise it is unresolved: keep its valid
-        # lower bound as a global-bound floor so optimality is never claimed over
-        # branching the engine could not perform. The collapse test spans EVERY
-        # variable, continuous ones included -- a mixed node with a live continuous
-        # dimension is never an exact leaf, however tight its products look.
+        # ``_worst_product_var`` can only see products present in ``info``. A product
+        # lifted elsewhere (of affine forms, as ``(z0 - 10) * (z1 - 10)``, or a
+        # function) is not there, so "no branchable product" is NOT a proof that
+        # ``bound`` is exact here. Unless the point itself settles the node, split the
+        # widest column that is in a nonlinear term, then the widest of all (#2943:
+        # the node used to be given up, and with it the certificate). On integers this
+        # ends at a box of one point, where every nonlinear term is determined.
         bv = _worst_product_var(x, ninfo, ub - lb, is_int)
         if bv is None:
             consider(verify(x[:n]))
             if _has_cont:
                 consider(complete(lb, ub, x[:n]))
+            if bound >= inc_val - 1e-9 * (1 + abs(inc_val)):
+                continue
+            bv = _widest_var(nonlinear, ub - lb, is_int)
+            if bv is None:
+                bv = _widest_var(range(n), ub - lb, is_int)
+        # Nothing left to split. The box is a true, fathomable leaf only when it is
+        # fully fixed. Otherwise the node is unresolved: keep its valid lower bound as a
+        # global-bound floor so optimality is never claimed over branching the engine
+        # could not perform. The collapse test spans EVERY variable, continuous ones
+        # included -- a mixed node with a live continuous dimension is never an exact
+        # leaf, however tight its products look.
+        if bv is None:
             if not bool(np.all(ub[:n] - lb[:n] <= _MIN_BRANCH_WIDTH)):
                 unresolved_lb = min(unresolved_lb, bound)
             continue
@@ -1138,17 +1184,19 @@ def solve_lp_spatial_bb(
         # Heap exhausted. Optimal only if the unresolved-node floor does not sit below
         # the incumbent (else there is space the engine could not rule out -> feasible
         # with an honest gap, never a false optimality certificate).
+        termination = "unresolved" if np.isfinite(unresolved_lb) else "exhausted"
         if inc_x is not None and (
             not np.isfinite(unresolved_lb)
             or abs(inc_val - unresolved_lb) <= gap_tolerance * (1 + abs(inc_val))
         ):
             status = "optimal"
+            termination = "gap" if np.isfinite(unresolved_lb) else "exhausted"
         elif inc_x is not None:
             status = "feasible"
         elif np.isfinite(unresolved_lb):
             # Nodes the engine could neither branch nor find a feasible point in were
             # left unresolved: cannot certify infeasibility.
-            status = "time_limit"
+            status = "unknown"
         else:
             status = "infeasible"
 
@@ -1163,8 +1211,6 @@ def solve_lp_spatial_bb(
     gap = None
     if obj is not None and gbound is not None and np.isfinite(gbound):
         gap = abs(obj - gbound) / (1 + abs(obj))
-    if status == "time_limit" and inc_x is None:
-        obj = None
     # Back to the model's own objective sense. Everything above is
     # minimize-equivalent; for a MAXIMIZE model ``gbound`` is a valid lower bound on
     # ``-f``, hence ``-gbound`` is a valid UPPER bound on ``f``, and the
@@ -1182,4 +1228,5 @@ def solve_lp_spatial_bb(
         gap=gap,
         x=inc_x,
         node_count=nodes,
+        termination=termination,
     )

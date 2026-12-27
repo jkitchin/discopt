@@ -4681,11 +4681,17 @@ def _is_linear_model(model: "Model") -> bool:
 
     :func:`~discopt._relax.problem_classifier.classify_problem` is memoised and
     answers NLP/MINLP (never LP/MILP) when it cannot analyse a model, so a model
-    it cannot read keeps the generic diagnostic.
+    it cannot read keeps the generic diagnostic. So does one that is not read at once:
+    1.7 s for the objective of a dense QP, after the time limit.
     """
+    from discopt import _setup_clock
     from discopt._relax.problem_classifier import ProblemClass, classify_problem
 
-    return classify_problem(model) in (ProblemClass.LP, ProblemClass.MILP)
+    try:
+        with _setup_clock.setup_clock(_time.perf_counter()):
+            return classify_problem(model) in (ProblemClass.LP, ProblemClass.MILP)
+    except _setup_clock.SetupExpired:
+        return False
 
 
 def _objective_poles_or_none(model: "Model") -> list:
@@ -7250,9 +7256,9 @@ def _stops_setup_at_deadline(fn):
     Outside :func:`_solve_leaves_model_unchanged`, whose own domain walk is part of the
     set-up and whose exit restores the caller's model.
 
-    Only the default engine (``solver`` unset or ``"bb"``): an explicitly chosen backend
-    applies its own time-limit contract, as in ``solve_model``'s spent-budget exits.
-    ``DISCOPT_PRESOLVE_DEADLINE=0`` turns this off with them.
+    For every ``solver=``: what runs before the engine is the same for all of them, and
+    the clock stops where the engine starts, which applies its own time-limit contract.
+    ``DISCOPT_PRESOLVE_DEADLINE=0`` turns this off.
 
     A nested solve publishes its own deadline. If it returns a point, the enclosing
     solve's clock stops: that point may be its answer, and still has to be checked.
@@ -7268,11 +7274,11 @@ def _stops_setup_at_deadline(fn):
         entry = _SOLVE_ENTRY_T0.get()
         t0 = _time.perf_counter() if entry is None else entry
         given = {**dict(zip(names, (model, *args))), **kwargs}
-        time_limit, stream, solver = (
-            given.get(name, parameters[name].default) for name in ("time_limit", "stream", "solver")
+        time_limit, stream = (
+            given.get(name, parameters[name].default) for name in ("time_limit", "stream")
         )
         deadline = None
-        if solver in (None, "bb") and presolve_deadline_enabled():
+        if presolve_deadline_enabled():
             deadline = _validate_deadline(t0, time_limit, stream)
         try:
             with _setup_clock.setup_clock(deadline):
@@ -16145,6 +16151,7 @@ class Model:
                 checked.add(id(leaf))
                 if not _all_finite(leaf.value):
                     raise ValueError(self._non_finite_leaf_message(leaf))
+                _poll_setup_clock(leaf.value.size)  # ``x @ Q @ x`` is few nodes and much work
             if isinstance(leaf, Constant):
                 continue
             if isinstance(leaf, Parameter):

@@ -195,8 +195,54 @@ def _expr_is_scalar(expr: Expression, model: Model) -> bool:
     return True
 
 
-def _collect_nonlinear_pairs(expr: Expression, model: Model) -> set[tuple[int, int]]:
-    """Collect pairs of variable indices that interact nonlinearly.
+#: Pairs held before :class:`_Pairs` drops the duplicates (128 MB).
+_MAX_PENDING_PAIRS = 16_000_000
+
+
+class _Pairs:
+    """A set of column pairs ``i <= j``, each stored as ``i * n + j``.
+
+    A dense ``x @ Q @ x`` in 2,500 variables is one block of 6,250,000 pairs, which took
+    5 s as a Python set of tuples. Many blocks may overlap, so duplicates go as they pile up.
+    """
+
+    def __init__(self, n_vars: int) -> None:
+        self._n = n_vars
+        self._parts: list[np.ndarray] = []
+        self._pending = 0
+
+    def add(self, i: np.ndarray, j: np.ndarray) -> None:
+        """The pairs ``(i[k], j[k])``, in either order."""
+        self._parts.append((np.minimum(i, j) * self._n + np.maximum(i, j)).ravel())
+        self._pending += self._parts[-1].size
+        if self._pending > _MAX_PENDING_PAIRS:
+            self._parts = [self._distinct()]
+            self._pending = 0
+
+    def _distinct(self) -> np.ndarray:
+        # ``np.unique`` hashes, which took 2.7 s where this takes 0.3 s.
+        codes = np.sort(np.concatenate(self._parts))
+        first = np.ones(codes.size, dtype=bool)
+        np.not_equal(codes[1:], codes[:-1], out=first[1:])
+        return codes[first]
+
+    def add_block(self, left: set[int], right: set[int]) -> None:
+        """Every column of ``left`` with every column of ``right``."""
+        self.add(_index_array(left)[:, None], _index_array(right)[None, :])
+
+    def arrays(self) -> tuple[np.ndarray, np.ndarray]:
+        """The pairs as aligned index arrays, each once, in order."""
+        if not self._parts:
+            return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
+        return np.divmod(self._distinct(), self._n)
+
+
+def _index_array(columns: set[int]) -> np.ndarray:
+    return np.fromiter(columns, dtype=np.int64, count=len(columns))
+
+
+def _collect_nonlinear_pairs(expr: Expression, model: Model, pairs: _Pairs) -> None:
+    """Add to ``pairs`` the variables that interact nonlinearly.
 
     Detects:
     - BinaryOp("*", ...) where both sides contain variables (bilinear)
@@ -204,17 +250,12 @@ def _collect_nonlinear_pairs(expr: Expression, model: Model) -> set[tuple[int, i
     - FunctionCall where arguments contain multiple variables
     - MatMulExpression where both sides contain variables
     """
-    pairs: set[tuple[int, int]] = set()
-
     if isinstance(expr, BinaryOp):
         left_vars = _collect_variable_indices(expr.left, model)
         right_vars = _collect_variable_indices(expr.right, model)
 
         if expr.op == "*" and left_vars and right_vars:
-            for i in left_vars:
-                for j in right_vars:
-                    a, b = min(i, j), max(i, j)
-                    pairs.add((a, b))
+            pairs.add_block(left_vars, right_vars)
 
         if expr.op == "**" and left_vars:
             # A power g(x)**p whose base g is a SCALAR mixing several variables
@@ -229,22 +270,18 @@ def _collect_nonlinear_pairs(expr: Expression, model: Model) -> set[tuple[int, i
             # has a genuinely diagonal Hessian — so emit the dense block only when
             # the base is scalar; otherwise keep the per-variable diagonal.
             if len(left_vars) > 1 and _expr_is_scalar(expr.left, model):
-                for i in left_vars:
-                    for j in left_vars:
-                        a, b = (i, j) if i <= j else (j, i)
-                        pairs.add((a, b))
+                pairs.add_block(left_vars, left_vars)
             else:
-                for i in left_vars:
-                    pairs.add((i, i))
+                diagonal = _index_array(left_vars)
+                pairs.add(diagonal, diagonal)
 
-        pairs |= _collect_nonlinear_pairs(expr.left, model)
-        pairs |= _collect_nonlinear_pairs(expr.right, model)
+        _collect_nonlinear_pairs(expr.left, model, pairs)
+        _collect_nonlinear_pairs(expr.right, model, pairs)
 
     elif isinstance(expr, UnaryOp):
-        operand_vars = _collect_variable_indices(expr.operand, model)
-        for i in operand_vars:
-            pairs.add((i, i))
-        pairs |= _collect_nonlinear_pairs(expr.operand, model)
+        diagonal = _index_array(_collect_variable_indices(expr.operand, model))
+        pairs.add(diagonal, diagonal)
+        _collect_nonlinear_pairs(expr.operand, model, pairs)
 
     elif isinstance(expr, (FunctionCall, CustomCall)):
         # Opaque/nonlinear: assume every pair of argument variables interacts
@@ -253,38 +290,28 @@ def _collect_nonlinear_pairs(expr: Expression, model: Model) -> set[tuple[int, i
         all_vars: set[int] = set()
         for arg in expr.args:
             all_vars |= _collect_variable_indices(arg, model)
-        var_list = sorted(all_vars)
-        for idx, i in enumerate(var_list):
-            for j in var_list[idx:]:
-                pairs.add((i, j))
+        pairs.add_block(all_vars, all_vars)
         for arg in expr.args:
-            pairs |= _collect_nonlinear_pairs(arg, model)
+            _collect_nonlinear_pairs(arg, model, pairs)
 
     elif isinstance(expr, MatMulExpression):
         left_vars = _collect_variable_indices(expr.left, model)
         right_vars = _collect_variable_indices(expr.right, model)
         if left_vars and right_vars:
-            for i in left_vars:
-                for j in right_vars:
-                    a, b = min(i, j), max(i, j)
-                    pairs.add((a, b))
-        pairs |= _collect_nonlinear_pairs(expr.left, model)
-        pairs |= _collect_nonlinear_pairs(expr.right, model)
+            pairs.add_block(left_vars, right_vars)
+        _collect_nonlinear_pairs(expr.left, model, pairs)
+        _collect_nonlinear_pairs(expr.right, model, pairs)
 
     elif isinstance(expr, SumExpression):
-        pairs |= _collect_nonlinear_pairs(expr.operand, model)
+        _collect_nonlinear_pairs(expr.operand, model, pairs)
 
     elif isinstance(expr, SumOverExpression):
         for t in expr.terms:
-            pairs |= _collect_nonlinear_pairs(t, model)
+            _collect_nonlinear_pairs(t, model, pairs)
 
     elif isinstance(expr, IndexExpression):
-        if isinstance(expr.base, Variable):
-            pass
-        else:
-            pairs |= _collect_nonlinear_pairs(expr.base, model)
-
-    return pairs
+        if not isinstance(expr.base, Variable):
+            _collect_nonlinear_pairs(expr.base, model, pairs)
 
 
 def _variable_indices_iterative(expr: Expression, model: Model) -> set[int]:
@@ -449,7 +476,7 @@ def detect_sparsity_dag(model: Model) -> SparsityPattern:
     jac_cols: list[int] = []
 
     # Build Hessian sparsity from nonlinear interactions
-    hess_pairs: set[tuple[int, int]] = set()
+    hess_pairs = _Pairs(n_vars)
 
     for row_idx, con in enumerate(constraints):
         var_indices = _collect_variable_indices(con.body, model)
@@ -458,13 +485,11 @@ def detect_sparsity_dag(model: Model) -> SparsityPattern:
                 jac_rows.append(row_idx)
                 jac_cols.append(col_idx)
 
-        pairs = _collect_nonlinear_pairs(con.body, model)
-        hess_pairs |= pairs
+        _collect_nonlinear_pairs(con.body, model, hess_pairs)
 
     # Also include objective nonlinear pairs
     if model._objective is not None:
-        obj_pairs = _collect_nonlinear_pairs(model._objective.expression, model)
-        hess_pairs |= obj_pairs
+        _collect_nonlinear_pairs(model._objective.expression, model, hess_pairs)
 
     # Build Jacobian CSR
     if jac_rows:
@@ -477,23 +502,13 @@ def detect_sparsity_dag(model: Model) -> SparsityPattern:
         jac_csr = sp.csr_matrix((n_cons, n_vars), dtype=bool)
 
     # Build Hessian CSR (symmetric)
-    if hess_pairs:
-        hess_rows = []
-        hess_cols = []
-        for i, j in hess_pairs:
-            if 0 <= i < n_vars and 0 <= j < n_vars:
-                hess_rows.append(i)
-                hess_cols.append(j)
-                if i != j:
-                    hess_rows.append(j)
-                    hess_cols.append(i)
-        data = np.ones(len(hess_rows), dtype=bool)
-        hess_csr = sp.csr_matrix(
-            (data, (np.array(hess_rows), np.array(hess_cols))),
-            shape=(n_vars, n_vars),
-        )
-    else:
-        hess_csr = sp.csr_matrix((n_vars, n_vars), dtype=bool)
+    rows_i, cols_j = hess_pairs.arrays()
+    off = rows_i != cols_j
+    hess_rows = np.concatenate([rows_i, cols_j[off]])
+    hess_cols = np.concatenate([cols_j, rows_i[off]])
+    hess_csr = sp.csr_matrix(
+        (np.ones(len(hess_rows), dtype=bool), (hess_rows, hess_cols)), shape=(n_vars, n_vars)
+    )
 
     return SparsityPattern(
         jacobian_sparsity=jac_csr,

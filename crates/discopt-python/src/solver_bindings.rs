@@ -340,11 +340,17 @@ pub fn solve_geometric_py<'py>(
 }
 
 /// Whether a polynomial of `repr` has a product that no box makes convex. `False` says
-/// nothing.
+/// nothing, as it does after `time_limit_s`.
 #[pyfunction]
-pub fn plainly_nonconvex_py(py: Python<'_>, repr: &PyModelRepr) -> bool {
+#[pyo3(signature = (repr, time_limit_s=None))]
+pub fn plainly_nonconvex_py(
+    py: Python<'_>,
+    repr: &PyModelRepr,
+    time_limit_s: Option<f64>,
+) -> PyResult<bool> {
+    let limit = time_limit_s.map(seconds).transpose()?.flatten();
     let model = repr.model();
-    py.allow_threads(|| discopt_solver::plainly_nonconvex(model))
+    Ok(py.allow_threads(|| discopt_solver::plainly_nonconvex(model, limit)))
 }
 
 /// A finder that calls `f`. An exception in it is reported and is no point.
@@ -393,7 +399,7 @@ const FAR: f64 = 1e9;
 
 /// `DISCOPT_OPEN_DEFAULT_BOUNDS` (default ON, `=0` opts out): the solver gets no side where a
 /// variable has the default bound of Python ([`without_default_bounds`]). Without it 9.999e19 is
-/// a side like any other. Measured in `docs/dev/performance-plan.md`, section 277.
+/// a side like any other. Measured in `docs/dev/performance-plan.md`, section 279.
 fn open_default_bounds_enabled() -> bool {
     match std::env::var("DISCOPT_OPEN_DEFAULT_BOUNDS") {
         Err(_) => true,

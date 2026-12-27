@@ -2129,8 +2129,8 @@ class SolverTuning:
     nonconvex quadratic objective that walk is nearly the whole build: measured on
     QPLIB_3709 (600 vars, 165,300 products) at ``time_limit=30``, the #654 arm
     granted the fallback its last few seconds and the base build ran 36.7-40.1 s, so
-    the solve returned at 57-60 s. When on, ``abort_deadline`` = grant + one fallback
-    reserve (``solver._ROOT_BUILD_ABORT_GRACE_S``, 3 s) is also passed: past it the
+    the solve returned at 57-60 s. When on, ``abort_deadline`` = grant +
+    ``solver._ROOT_BUILD_ABORT_GRACE_S`` is also passed: past it the
     build raises ``RelaxationBuildAborted``, is discarded whole (never used
     truncated), and the fallback returns ``None``. The grace is measured, not
     defensive: an abort AT the grant dropped casctanks' and hda's bounds at
@@ -2168,9 +2168,9 @@ class SolverTuning:
     certification -- past 135 s.
 
     When on, the root LP probe and the root cut-pool builds get ``abort_deadline`` =
-    their root-setup build deadline + one fallback reserve
-    (``_ROOT_BUILD_ABORT_GRACE_S``), and the node loop's builds get the solve
-    deadline + the same reserve, mirroring ``root_build_abort`` (#1757). Past it the
+    their root-setup build deadline + one fallback reserve, which is the solve's
+    deadline, and the node loop's builds get that deadline +
+    ``_ROOT_BUILD_ABORT_GRACE_S``, mirroring ``root_build_abort`` (#1757). Past it the
     build raises ``RelaxationBuildAborted`` (polled every 256 node relaxations and
     before each curvature sub-box), is discarded whole, and the node reports
     ``status="aborted"`` with no LP bound: a node whose NLP also failed is kept open

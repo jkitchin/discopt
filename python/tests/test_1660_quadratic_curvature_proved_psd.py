@@ -11,6 +11,7 @@ from __future__ import annotations
 import discopt.modeling as dm
 import numpy as np
 import pytest
+import scipy.sparse as sp
 from discopt._relax.convexity import classify_model
 from discopt._relax.convexity.eigenvalue import exact_psd, psd_proved
 from discopt._relax.convexity.lattice import Curvature
@@ -92,3 +93,11 @@ def test_psd_proved_bands():
         n += 1
     assert exact_psd(np.diag([-1e-300, 1.0])) is False
     assert n == 7
+
+
+def test_entries_stored_twice_are_added():
+    """``[[2, 3], [3, 2]]`` in two halves each: the last halves alone are PSD."""
+    row, col = [0, 0, 1, 1, 0, 0, 1, 1], [0, 1, 0, 1, 0, 1, 0, 1]
+    q = sp.coo_matrix(([1.0, 2.5, 2.5, 1.0, 1.0, 0.5, 0.5, 1.0], (row, col)), shape=(2, 2))
+    assert exact_psd(q) is False and exact_psd(q.toarray()) is False
+    assert q.nnz == 8  # the caller's matrix is as it was

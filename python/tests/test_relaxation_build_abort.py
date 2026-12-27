@@ -182,13 +182,13 @@ def test_dcp_expiry_is_the_build_abort(monkeypatch):
     monkeypatch.setattr(C, "classify_expr", expiring)
 
     def model():
-        # #2394: a sum of only distinct-variable products is no longer sent to the
-        # DCP check at all (constant indefinite Hessian), so ``_dense_qp``'s
-        # objective alone never reaches it. One square keeps the objective on the
-        # DCP path this test probes.
+        # #2394: a quadratic sum whose constant Hessian is plainly indefinite is not
+        # sent to the DCP check at all, so ``_dense_qp``'s objective alone never
+        # reaches it. An exponential keeps the objective on the DCP path this test
+        # probes.
         m = _dense_qp()
         x0 = m._variables[0]
-        m.minimize(m._objective.expression + x0 * x0)
+        m.minimize(m._objective.expression + dm.exp(x0))
         return m
 
     U.build_uniform_relaxation(model())
