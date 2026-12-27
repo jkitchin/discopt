@@ -27,6 +27,7 @@ You are an expert on `discopt.mo` — discopt's deterministic multi-objective la
 
 ### Core API
 ```python
+import discopt.modeling as dm
 from discopt.mo import (
     weighted_sum,
     epsilon_constraint,
@@ -112,7 +113,7 @@ Scalarizers mutate the input `Model` (add auxiliary parameters, variables, and c
 - **"Interpret this hypervolume number."** Hypervolume alone is not meaningful — you need a reference point to anchor it. Always report both. Use hypervolume *differences* / *ratios* between methods, not absolute values, when comparing.
 - **"My NBI front has dominated points."** NBI can map the quasi-normal ray into a dominated region for nonconvex fronts. Call `front.filtered()` to drop them, or use NNC (which handles nonconvexity more robustly via normalized constraints).
 - **"k = 5 objectives — can I still use these methods?"** Yes, all five scalarizations generalize. Hypervolume switches to Monte-Carlo (exact is #P-hard for k ≥ 4). Consider evolutionary methods (NSGA-III) or decomposition (MOEA/D) for many-objective; discopt's exact methods remain valid but the grid grows combinatorially.
-- **"Why did AUGMECON2 return fewer points than I asked for?"** Infeasible ε combinations are silently skipped. Check `front.n` vs. the requested grid size; if much lower, your ε grid spans an infeasible region of the nadir–ideal rectangle.
+- **"Why did AUGMECON2 return fewer points than I asked for?"** Two reasons. ε combinations that are proved infeasible are skipped, which is no loss. A subproblem that hit a limit leaves a hole: then `front.incomplete` is true, `front.incomplete_cells` lists the cells with their status, and a warning is given. Give those subproblems more time, or find out why they are slow (→ `minlp-solver-expert`).
 
 ## When to Defer
 

@@ -400,6 +400,7 @@ pub fn solve_spatial_tree_py<'py>(
         spatial_score,
         spatial_pscost_weight,
         spatial_midpull,
+        no_side: f64::INFINITY,
         undecided_unpropagated_retry,
         max_open_nodes: max_open_nodes.unwrap_or(usize::MAX),
         dual_proof_propagation,

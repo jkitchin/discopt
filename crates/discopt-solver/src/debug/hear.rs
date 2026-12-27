@@ -56,6 +56,10 @@ pub(crate) struct Hear {
     pub(crate) record: Record,
     /// `None` where no solve runs.
     begun: Option<Instant>,
+    /// The time of the solve at the step that is looked at. The clock of a solve goes on
+    /// until the end of a pause and only then leaves it out, so what is said in one has to
+    /// take the time from here.
+    still: Option<f64>,
     trace: Option<BufWriter<File>>,
     /// Why the trace is not whole.
     pub(crate) torn: Option<String>,
@@ -275,6 +279,7 @@ impl Hear {
         Hear {
             record,
             begun: None,
+            still: None,
             trace: None,
             torn: None,
             running: Vec::new(),
@@ -306,8 +311,16 @@ impl Hear {
 
     /// Seconds of the solve.
     pub(crate) fn t(&self) -> f64 {
-        self.begun
-            .map_or(self.record.t, |t| t.elapsed().as_secs_f64())
+        match self.begun {
+            Some(begun) => self.still.unwrap_or_else(|| begun.elapsed().as_secs_f64()),
+            None => self.record.t,
+        }
+    }
+
+    /// Let [`t`](Self::t) stand still, or go on.
+    pub(crate) fn hold(&mut self, still: bool) {
+        self.still = None;
+        self.still = still.then(|| self.t());
     }
 
     /// Take in `event`, and write it.

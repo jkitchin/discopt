@@ -191,9 +191,14 @@ class JsonFrontend:
                     {
                         "event": "result",
                         "request_id": req_id,
+                        "command": None,
                         "ok": False,
-                        "output": [f"malformed command: {line!r}"],
+                        "output": [
+                            f"malformed command: {line[:200]!r}. Send text, or an object such as "
+                            '{"cmd": "print node 0", "id": 3}'
+                        ],
                         "data": None,
+                        "resumed": False,
                     }
                 )
                 continue
@@ -218,13 +223,15 @@ def _parse_command(line: str) -> tuple[Optional[str], Any]:
     """Return ``(command_string, request_id)`` from one input line.
 
     Accepts a bare string, a bare JSON string literal, or an object with
-    ``cmd`` (+ optional ``args`` list and ``id``).
+    ``cmd`` (+ optional ``args``, one word or a list of them, and ``id``).
+    ``None`` for the command says that the line is none; nothing raises, for an
+    exception here would end the solve.
     """
     try:
         obj = json.loads(line)
-    except json.JSONDecodeError:
-        # Treat a raw, unquoted line as the command itself.
-        return line, None
+    except (ValueError, RecursionError):  # no JSON, a number too long, or too deep
+        # Treat a raw, unquoted line as the command itself. Half an object is none.
+        return (None if line.startswith("{") else line), None
 
     if isinstance(obj, str):
         return obj, None
@@ -232,10 +239,13 @@ def _parse_command(line: str) -> tuple[Optional[str], Any]:
         cmd = obj.get("cmd")
         if not isinstance(cmd, str):
             return None, obj.get("id")
-        args = obj.get("args") or []
-        if args:
-            cmd = cmd + " " + " ".join(str(a) for a in args)
-        return cmd, obj.get("id")
+        args = obj.get("args")
+        if args is None:
+            args = []
+        words = args if isinstance(args, list) else [args]
+        if any(isinstance(a, bool) or not isinstance(a, (str, int, float)) for a in words):
+            return None, obj.get("id")
+        return " ".join([cmd, *map(str, words)]), obj.get("id")
     return None, None
 
 

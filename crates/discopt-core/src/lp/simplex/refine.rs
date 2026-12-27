@@ -782,6 +782,37 @@ fn project_open_logicals(
     }
 }
 
+/// The steps of [`rounded_dual`], relative to the largest multiplier.
+const DUAL_STEP: f64 = 1.0 / (1u64 << 36) as f64;
+
+/// `y` on multiples of 2^-36 of its largest entry (of the power of two there).
+///
+/// An open column that is basic needs a reduced cost of exactly 0, or its rounding error meets
+/// the infinite side and leaves no bound. Where rows cancel in it, as `x - z = 0` less
+/// `2x - z = 1` in `z`, the multipliers of the vertex are plain numbers that the solve has only
+/// to its last bits, and this finds them. The Neumaier--Shcherbina bound holds for every dual,
+/// so a wrong guess costs nothing but the look.
+#[allow(clippy::too_many_arguments)]
+pub fn rounded_dual(
+    y: &[f64],
+    c: &[f64],
+    col_ptr: &[usize],
+    row_idx: &[usize],
+    vals: &[f64],
+    n: usize,
+    l: &[f64],
+    u: &[f64],
+) -> Option<Vec<f64>> {
+    let top = y.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    if !(top > 0.0 && top.is_finite()) || !y.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let step = top.log2().ceil().exp2() * DUAL_STEP;
+    let mut y: Vec<f64> = y.iter().map(|v| (v / step).round() * step).collect();
+    project_open_logicals(&mut y, c, col_ptr, row_idx, vals, n, l, u);
+    y.iter().all(|v| v.is_finite()).then_some(y)
+}
+
 /// What [`dual_by_nudged_cost`] moves the cost of an open column by, relative to the largest
 /// cost: well above the simplex's dual tolerance of 1e-9, so a moved column ends with a
 /// reduced cost of the right sign.
@@ -819,8 +850,11 @@ fn priced(
 ///
 /// Only a candidate. The bound holds for every dual, so this one can only make it weaker,
 /// by the hair times the columns' values. A column open on both sides needs exactly 0 and
-/// is not helped, and one whose reduced cost is 0 without rounding is left as it is: it
-/// may have a ray that any other cost would follow.
+/// is not helped.
+///
+/// With `rays`, a column whose reduced cost for `y` is 0 to the last bit is left as it is: it
+/// may be part of a ray, `x = z -> inf`, that any other cost would follow without an end. `y`
+/// is then best a [`rounded_dual`], and so is what is made of the answer.
 #[allow(clippy::too_many_arguments)]
 pub fn dual_by_nudged_cost(
     y: &[f64],
@@ -831,6 +865,7 @@ pub fn dual_by_nudged_cost(
     n: usize,
     l: &[f64],
     u: &[f64],
+    rays: bool,
     solve: impl FnOnce(&[f64]) -> Option<Vec<f64>>,
 ) -> Option<Vec<f64>> {
     let scale = c.iter().fold(0.0f64, |m, v| m.max(v.abs()));
@@ -850,6 +885,14 @@ pub fn dual_by_nudged_cost(
         }
         let (g, margin) = priced(&y, c, col_ptr, row_idx, vals, j);
         let reduced = c[j] - g;
+        let zero = || {
+            let sum = |acc: DdEnc, p: usize| acc.add_prod(-vals[p], y[row_idx[p]]);
+            let r = (col_ptr[j]..col_ptr[j + 1]).fold(DdEnc::zero().add_f64(c[j]), sum);
+            r.lower() == 0.0 && r.upper() == 0.0
+        };
+        if rays && reduced.abs() < margin && zero() {
+            continue;
+        }
         if open_lo && open_hi {
             if reduced != 0.0 {
                 return None;

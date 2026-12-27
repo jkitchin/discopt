@@ -8906,6 +8906,8 @@ fn settle_unbounded(
             // The caller's node-bound hook bounds the caller's objective, not this
             // zero-objective feasibility search (review of #2220).
             o.bound_hook = None;
+            // Nor is a cutoff on that objective one here: below 0 it left no point.
+            o.objective_cutoff = None;
             o.max_nodes = o.max_nodes.min(UNBOUNDED_SETTLE_MAX_NODES);
             // #2770: a zero-objective feasibility search, not the caller's: no pool entries.
             let _no_pool = incumbent_pool::Suspend::enter();
@@ -33016,6 +33018,27 @@ mod status_matrix {
             let r = solve_milp(&ok.dense_view(), &ok.b, 0.0, &o);
             assert_eq!(r.status, MilpStatus::Unbounded);
             assert_eq!(r.obj, f64::INFINITY);
+        }
+    }
+
+    /// A cutoff is a value of the caller's objective, and the solve of [`settle_unbounded`]
+    /// has none. With a cutoff below 0 it found the set empty, so an unbounded MILP was
+    /// `Infeasible`, and the search of a convex model took its cutoff for a proven bound.
+    #[test]
+    fn an_unbounded_milp_with_a_cutoff_is_still_unbounded() {
+        // `min 0.96 x0 - 2.5 x2 + x4`, `x3` binary, without a row.
+        let cost = vec![0.96, 0.0, -2.5, 0.0, 1.0];
+        let low = vec![-BIG, -BIG, -BIG, 0.0, 0.0];
+        let high = vec![BIG, BIG, 5.0, 1.0, BIG];
+        let cs = case(vec![], 0, 5, cost, low, high, vec![], 5, vec![3]);
+        for cutoff in [None, Some(-11.5), Some(0.0), Some(11.5)] {
+            let mut o = cs.opts();
+            o.objective_cutoff = cutoff;
+            // They find a point before the cutoff counts.
+            o.heuristics = false;
+            let r = solve_milp(&cs.dense_view(), &cs.b, 0.0, &o);
+            assert_eq!(r.status, MilpStatus::Unbounded, "{cutoff:?}");
+            assert_eq!((r.obj, r.bound), (f64::INFINITY, f64::NEG_INFINITY));
         }
     }
 }

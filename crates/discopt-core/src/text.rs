@@ -155,6 +155,28 @@ pub fn cut(text: &str, most: usize) -> String {
     text.chars().take(keep).chain(MORE.chars()).collect()
 }
 
+/// `text` with the characters that act on a terminal, or that hide what stands there, as
+/// escapes. A name of a model can hold any: one with a line break would forge a line, and
+/// one with an escape sequence would take over the terminal that shows it.
+pub fn visible(text: &str) -> std::borrow::Cow<'_, str> {
+    let acts = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{2069}' | '\u{feff}')
+    };
+    if !text.contains(acts) {
+        return text.into();
+    }
+    let mut out = String::new();
+    for c in text.chars() {
+        match acts(c) {
+            true => out.extend(c.escape_debug()),
+            false => out.push(c),
+        }
+    }
+    out.into()
+}
+
 /// A number with at most six significant digits, short.
 pub fn number(v: f64) -> String {
     digits(v, 6)

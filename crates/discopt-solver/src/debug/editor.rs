@@ -4,8 +4,9 @@
 use super::front::{Command, Front, Screen};
 use super::paint::{Depth, Line, Tone};
 use super::session::Reply;
+use discopt_core::text::visible;
 use serde_json::Value;
-use std::io::{BufRead, IsTerminal, Write};
+use std::io::{IsTerminal, Write};
 
 const PROMPT: &str = "discopt-dbg> ";
 
@@ -134,11 +135,10 @@ impl Front for Terminal {
         } else {
             print!("{}", self.prompt());
             let _ = std::io::stdout().flush();
-            let mut line = String::new();
-            let read = std::io::stdin().lock().read_line(&mut line);
-            let line = read.ok().filter(|&n| n > 0).map(|_| line);
+            let line = super::front::next_line(&mut std::io::stdin().lock());
             // The transcript of a script has the commands in it too.
-            println!("{}", line.as_deref().unwrap_or_default().trim_end());
+            let shown = line.as_deref().unwrap_or_default().trim_end();
+            println!("{}", visible(shown));
             line
         };
         let line = line?.trim().to_string();
@@ -437,6 +437,16 @@ mod raw {
     }
 }
 
+/// `c` in one place of the screen. Completion can put a name of the model into the line that
+/// holds more than text.
+#[cfg(any(unix, test))]
+fn shown(c: char) -> char {
+    match visible(c.encode_utf8(&mut [0; 4])) {
+        std::borrow::Cow::Borrowed(_) => c,
+        std::borrow::Cow::Owned(_) => '·',
+    }
+}
+
 /// Read a line; `None` at the end of the input or for Ctrl-D.
 #[cfg(unix)]
 fn edit(
@@ -447,9 +457,7 @@ fn edit(
     let Some(raw) = raw::Raw::new() else {
         print!("{prompt}");
         let _ = std::io::stdout().flush();
-        let mut line = String::new();
-        let n = std::io::stdin().lock().read_line(&mut line).ok()?;
-        return (n > 0).then_some(line);
+        return super::front::next_line(&mut std::io::stdin().lock());
     };
     let mut typed = Typed::default();
     // The place in the history, and the line that was being typed.
@@ -458,7 +466,8 @@ fn edit(
         let room = raw::width().saturating_sub(PROMPT.len() + 1).max(10);
         // A long line moves under the cursor.
         let from = (typed.at + 1).saturating_sub(room);
-        let seen: String = typed.text[from..].iter().take(room).collect();
+        let seen = typed.text[from..].iter().take(room).copied().map(shown);
+        let seen: String = seen.collect();
         let column = PROMPT.len() + typed.at - from;
         print!("\r{prompt}{seen}\x1b[K\r\x1b[{column}C");
         let _ = std::io::stdout().flush();
@@ -488,6 +497,7 @@ fn edit(
                 let all = complete(&typed.before());
                 if typed.complete(&all) {
                     println!("\r");
+                    let all: Vec<_> = all.iter().map(|w| visible(w)).collect();
                     let wide = all.iter().map(|w| w.chars().count()).max().unwrap_or(1) + 2;
                     let columns = (raw::width() / wide).max(1);
                     for row in all.chunks(columns) {
@@ -515,9 +525,7 @@ fn edit(
 fn edit(prompt: &str, _: &[String], _: &dyn Fn(&str) -> Vec<String>) -> Option<String> {
     print!("{prompt}");
     let _ = std::io::stdout().flush();
-    let mut line = String::new();
-    let n = std::io::stdin().lock().read_line(&mut line).ok()?;
-    (n > 0).then_some(line)
+    super::front::next_line(&mut std::io::stdin().lock())
 }
 
 #[cfg(test)]
@@ -557,5 +565,11 @@ mod tests {
         assert!(!line.complete(&all(&["diagnose"])));
         assert_eq!(line.before(), "diagnose ");
         assert!(!line.complete(&[]));
+    }
+
+    #[test]
+    fn a_completed_name_is_shown_and_does_not_act() {
+        let seen: String = "x\x1b[2J é".chars().map(shown).collect();
+        assert_eq!(seen, "x·[2J é");
     }
 }

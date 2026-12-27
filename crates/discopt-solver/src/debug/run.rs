@@ -236,6 +236,7 @@ impl Debug {
             stops: Stops::default(),
             mode: Some(Go::Step),
             script: self.script.into(),
+            sources: Vec::new(),
             stop,
             wanted,
             asked: false,

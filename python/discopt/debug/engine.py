@@ -145,7 +145,7 @@ class DebugCommandEngine:
         except Exception as exc:
             return CommandResult([f"error: {exc}"], ok=False)
         if handler is None:
-            return CommandResult([f"unknown command: {cmd!r} (try 'help')"], ok=False)
+            return CommandResult([f"unknown command: {cmd[:60]!r} (try 'help')"], ok=False)
         try:
             return handler(self, args, ctx, session)
         except Exception as exc:  # keep the prompt alive on user error
@@ -177,6 +177,23 @@ def _fmt(x) -> str:
     if isinstance(x, float) and not np.isfinite(x):
         return "inf" if x > 0 else "-inf"
     return f"{x:.6g}" if isinstance(x, float) else str(x)
+
+
+def _place(args: list[str], k: int, n: int, usage: str) -> int:
+    """Argument ``k`` as a place in a batch of ``n``."""
+    if len(args) <= k:
+        raise ValueError(f"usage: {usage}")
+    i = _whole(args[k], usage)
+    if not 0 <= i < n:
+        raise ValueError(f"node index {i} out of range (batch has {n})")
+    return i
+
+
+def _whole(word: str, usage: str) -> int:
+    try:
+        return int(word)
+    except ValueError:  # its own words speak of Python's int()
+        raise ValueError(f"{word[:40]!r} is not a whole number; usage: {usage}") from None
 
 
 # Rows printed by ``print nodes`` / ``print created``; ``data`` always has them all.
@@ -258,7 +275,7 @@ def _cmd_detach(engine, args, ctx, session):
 def _cmd_run(engine, args, ctx, session):
     if not args:
         return CommandResult(["usage: run N | +N"], ok=False)
-    n = int(args[0]) + (ctx.iteration if args[0].startswith("+") else 0)
+    n = _whole(args[0], "run N | +N") + (ctx.iteration if args[0].startswith("+") else 0)
     if 0 < ctx.iteration >= n and ctx.checkpoint is not Checkpoint.TERMINATED:
         said = f"iteration {ctx.iteration} is reached already; 'run +100' does 100 more"
         return CommandResult([said], ok=False)
@@ -294,13 +311,16 @@ def _cmd_break(engine, args, ctx, session):
         return CommandResult([f"break if {cond.raw}"])
     if head == "on":
         if not args[1:] or args[1] not in EVENTS:
-            return CommandResult([f"events: {', '.join(sorted(EVENTS))}"])
+            return CommandResult([f"events: {', '.join(sorted(EVENTS))}"], ok=False)
         engine.events.add(args[1])
         return CommandResult([f"break on {args[1]}"])
     if head == "del":
-        engine.iter_breaks.discard(int(args[1]))
-        engine.temp_breaks.discard(int(args[1]))
-        return CommandResult([f"removed break {int(args[1])}"])
+        if not args[1:]:
+            return CommandResult(["usage: break del N"], ok=False)
+        n = _whole(args[1], "break del N")
+        engine.iter_breaks.discard(n)
+        engine.temp_breaks.discard(n)
+        return CommandResult([f"removed break {n}"])
     if head == "clear":
         what = args[1] if len(args) > 1 else "all"
         if what in ("cond", "conditions"):
@@ -313,13 +333,17 @@ def _cmd_break(engine, args, ctx, session):
             engine.conditions.clear()
             engine.events.clear()
         return CommandResult([f"cleared {what} breakpoints"])
-    engine.iter_breaks.add(int(head))
-    return CommandResult([f"break at iteration {int(head)}"])
+    n = _whole(head, "break N | if CONDITION | on EVENT | del N | clear")
+    engine.iter_breaks.add(n)
+    return CommandResult([f"break at iteration {n}"])
 
 
 def _cmd_tbreak(engine, args, ctx, session):
-    engine.temp_breaks.add(int(args[0]))
-    return CommandResult([f"one-shot break at iteration {int(args[0])}"])
+    if not args:
+        return CommandResult(["usage: tbreak N"], ok=False)
+    n = _whole(args[0], "tbreak N")
+    engine.temp_breaks.add(n)
+    return CommandResult([f"one-shot break at iteration {n}"])
 
 
 def _cmd_info(engine, args, ctx, session):
@@ -337,7 +361,7 @@ def _cmd_info(engine, args, ctx, session):
 
 def _cmd_print(engine, args, ctx, session):
     if not args:
-        return CommandResult(["usage: print <target>"])
+        return CommandResult(["usage: print <target>"], ok=False)
     target = args[0].lower()
     if target in ("incumbent", "inc"):
         return CommandResult(
@@ -370,11 +394,7 @@ def _cmd_print(engine, args, ctx, session):
     if target == "node":
         if ctx.batch_ids is None:
             return CommandResult(["no batch live at this checkpoint"])
-        i = int(args[1])
-        if not 0 <= i < ctx.n_batch:
-            return CommandResult(
-                [f"node index {i} out of range (batch has {ctx.n_batch})"], ok=False
-            )
+        i = _place(args, 1, ctx.n_batch, "print node I, its place in the batch")
         lin = ctx.batch_lineage
         names = _var_names(ctx)
         lines = [f"node[{i}] id={int(ctx.batch_ids[i])}"]
@@ -404,9 +424,9 @@ def _cmd_print(engine, args, ctx, session):
             lines.append(f"  ... {len(lin) - _MAX_LISTED} more")
         return CommandResult(lines, data={"created": [lin.row(k, names) for k in range(len(lin))]})
     if target == "relax":
-        i = int(args[1])
         if ctx.result_sols is None:
             return CommandResult(["no relaxation results live at this checkpoint"])
+        i = _place(args, 1, len(ctx.result_sols), "print relax I, its place in the batch")
         sol = np.asarray(ctx.result_sols[i])
         return CommandResult(
             [
@@ -416,7 +436,7 @@ def _cmd_print(engine, args, ctx, session):
             ],
             data={"bound": float(ctx.result_lbs[i]), "x": sol.tolist()},
         )
-    return CommandResult([f"unknown print target: {target!r}"])
+    return CommandResult([f"unknown print target: {target[:60]!r}"], ok=False)
 
 
 def _cmd_watch(engine, args, ctx, session):
@@ -455,7 +475,7 @@ def _cmd_inject(engine, args, ctx, session):
             ],
             ok=False,
         )
-    i = int(args[0])
+    i = _place(args, 0, len(ctx.result_sols), "inject I, a place in the batch")
     sol = np.asarray(ctx.result_sols[i], dtype=np.float64)
     # The candidate is validated against the ORIGINAL problem (integrality,
     # constraints, true objective) — never trusted with its relaxation bound.
@@ -463,6 +483,8 @@ def _cmd_inject(engine, args, ctx, session):
     if obj is None:
         return CommandResult([f"inject node[{i}]: {reason}"])
     result = CommandResult([f"inject node[{i}] obj={_fmt(obj)}: {reason}"])
+    if not adopted:  # then the search is the one it was
+        return result
     return _steered(session, f"inject {i}", ctx, result)
 
 
@@ -477,7 +499,9 @@ def _cmd_hint(engine, args, ctx, session):
         return CommandResult([_read_only()], ok=False)
     if ctx.steer is None:
         return CommandResult(["hint unavailable at this checkpoint"], ok=False)
-    node_id, var = int(args[0]), int(args[1])
+    if len(args) != 2:
+        return CommandResult(["usage: hint NODE_ID VARIABLE_INDEX"], ok=False)
+    node_id, var = (_whole(a, "hint NODE_ID VARIABLE_INDEX") for a in args)
     ctx.steer.hint([node_id], [var])
     result = CommandResult([f"branch hint: node {node_id} -> var {var}"])
     return _steered(session, f"hint {node_id} {var}", ctx, result)

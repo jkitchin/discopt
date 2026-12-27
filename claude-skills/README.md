@@ -56,7 +56,7 @@ not claim) and load `.nl`/GAMS files. It loads when the task needs it.
 | Command | What it does |
 |---------|--------------|
 | `/formulate`        | Natural-language problem → runnable discopt model |
-| `/debug`            | Troubleshoot a broken setup, model, or solve (install/daemon/infeasibility/numerics) |
+| `/debug`            | Find out why a solve is slow, stuck or wrong, with the solver's debugger; also broken setups and models |
 | `/diagnose`         | Interpret a `SolveResult` and recommend next steps |
 | `/reformulate`      | Strengthen relaxations / exploit structure for a faster solve |
 | `/explain-model`    | Generate a formal math write-up of a model |
@@ -64,8 +64,12 @@ not claim) and load `.nl`/GAMS files. It loads when the task needs it.
 | `/estimate`         | Fit model parameters to experimental data |
 | `/benchmark-report` | Narrative performance report from benchmark JSON |
 
-(The dev-only `/adversary` and `/discoptbot` commands ship separately via
-`discopt-dev`, not in the package bundle. The `/discopt-doe` skill and the
+An agent can also look into a running solve without these files: `discopt mcp` is an MCP
+server whose `debug_*` tools start, stop and inspect a solve (`pip install "discopt[mcp]"`,
+see [`docs/mcp.md`](../docs/mcp.md) and [`docs/debugger.md`](../docs/debugger.md)).
+
+(The `/adversary` command, for work on discopt itself, is in this repository's
+`.claude/commands/` and not in the package bundle. The `/discopt-doe` skill and the
 DoE expert agents are provided by the [discopt-doe](https://github.com/jkitchin/discopt-doe)
 plugin: `discopt-doe-install-skill`.)
 
@@ -80,8 +84,8 @@ plugin: `discopt-doe-install-skill`.)
 `presolve-expert`, `robust-opt-expert`, `scip-expert`, and the generalist
 `discopt-expert`.
 
-`discopt-expert` knows the codebase as a whole: where things live, the order
-`solve_model` routes a model, how a result traces back to code, and the rules in
+`discopt-expert` knows the codebase as a whole: where things live, which engine
+`Model.solve()` gives a model to, how a result traces back to code, and the rules in
 `CLAUDE.md`. It routes a question to the specialist that owns it. For POUNCE's own
 internals it points to the `pounce-expert` agent, which ships from
 [pounce](https://github.com/jkitchin/pounce) (`uvx knowhow add jkitchin/pounce --subagent

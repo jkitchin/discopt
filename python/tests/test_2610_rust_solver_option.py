@@ -70,6 +70,167 @@ def test_a_disjunction_is_lowered():
 
 
 @built
+def test_a_default_bound_is_no_bound(tmp_path):
+    """A variable without bounds has 9.999e19 in Python and infinity in a ``.nl`` file. The Rust
+    solver took the first for a side of the box, and did not look for a true one: this is
+    MINLPLib's ex8_5_3 with its cubic in nested form, which had no bound after 40 nodes."""
+    m = dm.Model("nested_cubic")
+    x0, x1, z, a, b = (m.continuous(name) for name in ("x0", "x1", "z", "a", "b"))
+    mixing = dm.log(x0) * x0 + dm.log(x1) * x1
+    departure = dm.log(z - b) + dm.log(b / z + 1) * a / b
+    m.minimize(z + 5.04643 * x0 + 0.366877 * x1 + mixing - departure - 1)
+    m.subject_to(z * (z * (z - 1) + a - b - b**2) - a * b == 0)
+    m.subject_to(a == 1.04633 * x0**2 + 1.159644 * x0 * x1 + 0.379615 * x1**2)
+    m.subject_to(b == 0.0771517 * x0 + 0.0765784 * x1)
+    m.subject_to(x0 + x1 == 1)
+    assert m._variables[2].ub == 9.999e19
+    r = m.solve(solver="rust", max_nodes=200)
+    assert -0.0055 < r.bound <= -0.004 <= r.objective + 2e-4
+    assert r.node_count <= 200
+
+    # The same model with one spelling and with the other.
+    wells = dm.Model("wells")
+    x = wells.continuous("x", 2)
+    wells.minimize((x[0] ** 2 - 1) ** 2 + (x[0] * x[1] - 2) ** 2 + 0.1 * x[1] ** 2)
+    file = tmp_path / "wells.nl"
+    wells.to_nl(str(file))
+    again = dm.from_nl(str(file))
+    assert np.isinf(np.concatenate([np.ravel(v.ub) for v in again._variables])).all()
+    default, infinite = (one.solve(solver="rust") for one in (wells, again))
+    assert default.status == infinite.status == "optimal"
+    assert (default.node_count, default.bound) == (infinite.node_count, infinite.bound)
+
+
+@built
+@pytest.mark.parametrize("options", [{}, {"solver": "rust"}])
+@pytest.mark.parametrize("switch", ["1", "0"])
+def test_no_wrong_proof_without_bounds(options, switch, monkeypatch):
+    """The first model was certified at -19.922: see ``test_a_far_bound_does_not_move_the_optimum``
+    for the cause, which the default bound of 9.999e19 brought out. Read as none, it left a second
+    wrong proof: the point of a convex model without an end was "optimal", because no other one was
+    found that is better. With the switch off, 9.999e19 is a side of both models."""
+    monkeypatch.setenv("DISCOPT_OPEN_DEFAULT_BOUNDS", switch)
+    m = dm.Model("linear")
+    b, x = m.binary("b"), m.continuous("x", lb=0)
+    y, z = m.continuous("y", ub=5), m.continuous("z")
+    m.subject_to(0.5 * b + 1.8 * x <= 5.32)
+    m.subject_to(0.12 * b + 2.8 * y - 2.96 * z >= 0.95)
+    m.subject_to(1.31 * x - 2.25 * z <= -2.4)
+    m.minimize(-1.7 * y - 0.21 * x - 2.45 * z)
+    r = m.solve(**options)
+    assert r.status == "optimal" and r.gap_certified
+    assert r.objective == pytest.approx(-19.963177927927926, abs=1e-6)
+    assert r.bound == pytest.approx(r.objective, abs=1e-6)
+
+    m = dm.Model("endless")
+    b, x = m.binary("b"), m.continuous("x")
+    y, z = m.continuous("y", ub=5), m.continuous("z")
+    m.minimize(dm.exp(0.3 * z) + 0.96 * z - 2.5 * y)
+    r = m.solve(time_limit=20, **options)
+    assert r.status != "optimal" and not r.gap_certified and r.bound is None
+    assert r.wall_time < 10
+
+
+@built
+@pytest.mark.parametrize("options", [{}, {"solver": "rust"}])
+@pytest.mark.parametrize("far", [1e6, 1e12, 1e17, 1e19, 9e19])
+def test_a_far_bound_does_not_move_the_optimum(options, far):
+    """The model above with sides someone wrote. From 1e17 on it was certified at -19.922: the
+    presolve rounded a product of 1e19 when it summed up a row and not when the bound moved, took
+    the row for redundant and fixed ``b``."""
+    m = dm.Model("far")
+    b, x = m.binary("b"), m.continuous("x", lb=0, ub=far)
+    y, z = m.continuous("y", lb=-far, ub=5), m.continuous("z", lb=-far, ub=far)
+    m.subject_to(0.5 * b + 1.8 * x <= 5.32)
+    m.subject_to(0.12 * b + 2.8 * y - 2.96 * z >= 0.95)
+    m.subject_to(1.31 * x - 2.25 * z <= -2.4)
+    m.minimize(-1.7 * y - 0.21 * x - 2.45 * z)
+    r = m.solve(**options)
+    assert r.status == "optimal" and r.gap_certified
+    assert r.objective == pytest.approx(-19.963177927927926, abs=1e-6)
+
+
+@built
+@pytest.mark.parametrize("options", [{}, {"solver": "rust"}])
+def test_no_least_value_at_a_scaled_marker(options):
+    """The slack of a row with ``1e-6 x`` ended at ``1e-6 * 1e20``: the marker of an open side,
+    scaled, is an ordinary number, and -1e14 was the certified least ``x`` of this model."""
+    m = dm.Model("quartic")
+    x, y = m.continuous("x"), m.continuous("y")
+    m.subject_to(0.2 * x**4 >= 1)
+    m.minimize(x + y**2)
+    r = m.solve(time_limit=20, **options)
+    assert r.status != "optimal" and not r.gap_certified and r.bound is None
+
+
+@built
+@pytest.mark.parametrize("options", [{}, {"solver": "rust"}])
+def test_convex_models_without_bounds_are_settled_at_the_root(options):
+    """No tangent holds over a column without sides unless its slope is exact, so these ran to
+    the limit. The points as good as the first one have a box, and in it there are tangents."""
+    m = dm.Model("one")
+    b, x = m.binary("b"), m.continuous("x")
+    m.minimize(0.3 * (x - b) ** 2 - 0.52 * x)
+    n = dm.Model("three")
+    c, y = n.binary("c", shape=(3,)), n.continuous("y", shape=(3,))
+    n.subject_to(dm.sum(c) == 1)
+    n.minimize(dm.sum((y - c) ** 2) + 0.1 * dm.sum(y))
+    for model, value in ((m, -0.52 - 0.52**2 / 1.2), (n, 0.1 - 3 * 0.05**2)):
+        r = model.solve(time_limit=20, **options)
+        assert r.status == "optimal" and r.gap_certified
+        assert r.objective == pytest.approx(value, abs=1e-5)
+        assert r.node_count <= 10
+
+
+@built
+@pytest.mark.parametrize("switch", ["DISCOPT_LEVEL_BOX", "DISCOPT_OPEN_DEFAULT_BOUNDS"])
+def test_the_older_way_without_bounds_is_a_switch_away(switch, monkeypatch):
+    """Both change what is proved, so both can be turned off, and what is claimed stays true."""
+
+    def solved():
+        m = dm.Model("one")
+        b, x = m.binary("b"), m.continuous("x")
+        m.minimize(0.3 * (x - b) ** 2 - 0.52 * x)
+        return m.solve(solver="rust", max_nodes=50, time_limit=20)
+
+    value = -0.52 - 0.52**2 / 1.2
+    now = solved()
+    assert now.gap_certified and now.node_count == 1
+    monkeypatch.setenv(switch, "0")
+    before = solved()
+    assert before.node_count > 1
+    for r in (now, before):
+        assert r.objective == pytest.approx(value, abs=1e-6)
+        assert r.bound is None or r.bound <= value + 1e-6
+
+
+@built
+def test_rows_still_bound_a_variable_from_its_default_bound():
+    """``1.93 y^2 <= 5.1 - 1.77 y`` says nothing term by term where ``y`` has no lower side. From
+    -9.999e19 it gives -1e10, then -1e5, and so on until no point is left. With that side dropped
+    for good the search did not see it, and raised over the size of its own numbers."""
+    m = dm.Model("crossed")
+    x, y = m.continuous("x"), m.continuous("y")
+    m.subject_to(0.3 * (y - x) ** 2 + dm.exp(0.3 * x) - 1.35 * x + 2.3 <= 0)
+    m.subject_to(1.93 * y**2 + 1.77 * y <= 5.1)
+    m.minimize(1.57 * y + 0.21 * x**2 - 2.41 * x)
+    for options in ({}, {"solver": "rust"}):
+        r = m.solve(time_limit=30, **options)
+        assert r.status == "infeasible", options
+
+
+@built
+def test_a_python_function_is_refused():
+    """The documented error; it was a ``TypeError`` about an "expression type"."""
+    m = dm.Model()
+    x = m.continuous("x", 2, lb=0, ub=1)
+    square = dm.external(lambda v: float(v @ v), jac=lambda v: 2 * v, shape=(), name="square")
+    m.minimize(square(x) - x[0])
+    with pytest.raises(ValueError, match="square.* is a Python function"):
+        m.solve(solver="rust")
+
+
+@built
 def test_callbacks_are_refused():
     with pytest.raises(ValueError, match="solver='rust'"):
         _nonconvex().solve(solver="rust", node_callback=lambda *a: None)

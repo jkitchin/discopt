@@ -14,7 +14,7 @@ Tools
 ``model_summary``
     Size and structure of a model, without solving it.
 ``convert_model``
-    Convert between ``.gms``, ``.nl``, ``.mps`` and ``.lp``.
+    Convert a ``.gms`` or ``.nl`` file to ``.gms``, ``.nl``, ``.mps`` or ``.lp``.
 ``discopt_info``
     Version and install location.
 ``debug_start`` and the other ``debug_`` tools

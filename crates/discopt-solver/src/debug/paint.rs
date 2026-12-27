@@ -183,12 +183,13 @@ impl Line {
         Line::default()
     }
 
-    /// With `text` behind it.
+    /// With `text` behind it, [`visible`](discopt_core::text::visible) in all it holds.
     pub fn put(mut self, tone: Tone, text: impl Into<String>) -> Line {
         let text = text.into();
+        let text = discopt_core::text::visible(&text);
         match self.0.last_mut() {
             Some((last, own)) if *last == tone => *own += &text,
-            _ => self.0.push((tone, text)),
+            _ => self.0.push((tone, text.into_owned())),
         }
         self
     }
@@ -291,6 +292,22 @@ mod tests {
             "{seen:?}"
         );
         assert!(line.painted(Depth::Indexed).contains("\x1b[38;5;"));
+    }
+
+    /// The names of a model are data: none can clear the screen, set its title or write a
+    /// line of its own.
+    #[test]
+    fn a_name_cannot_act_on_the_terminal() {
+        let name = "x\x1b[2J\x1b]0;mine\x07\n\u{9b}31m\u{202e}é 1";
+        let line = Line::from("  ").name(name);
+        let want = "  x\\u{1b}[2J\\u{1b}]0;mine\\u{7}\\n\\u{9b}31m\\u{202e}é 1";
+        assert_eq!(line.plain(), want);
+        let seen = line.painted(Depth::True);
+        assert_eq!(
+            seen.matches('\x1b').count(),
+            2,
+            "its own color, and the end of it"
+        );
     }
 
     #[test]

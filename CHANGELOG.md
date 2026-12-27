@@ -182,6 +182,31 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **Variables without bounds in the Rust solver.** Found with the debugger and by comparing 2,200 random models:
+  - *Wrong answers.* `min x` with `0.2 x^4 >= 1` was certified at -1e14 by `discopt-solver`: the marker of an open side,
+    1e20, was multiplied like a number. A convex mixed-integer model without a least value was certified at its first point.
+    A small linear model was certified at -19.922 where the optimum is -19.963: the presolve of a MILP rounded
+    `coefficient * bound` when it summed up a row, and not when the bound moved. That could happen with bounds from 1e12 on,
+    also explicit ones. The bound of a node from its objective and the learned conflicts had the same rounding.
+  - A variable declared without bounds in Python has 9.999e19 as its bound, and the solver took that for a side of its
+    box. The rules for open boxes did not apply, so `Model.solve()` was weaker than `discopt-solver` on the same model as a file.
+  - Such a box was split in its middle, at 5e19, where no relaxation says anything. The split now moves out from the
+    relaxation's point.
+  - A reduced cost of 1e-19 where rows cancel took the bound away from the root's linear programs. The dual is now rounded
+    first, at no cost.
+  - A convex model with a free variable often had no cuts, and so no bound. The points as good as the first one now get a box.
+  - A search whose best point is past every bound it could prove ends as `unresolved`, not at the time limit.
+  - `DISCOPT_OPEN_DEFAULT_BOUNDS=0` and `DISCOPT_LEVEL_BOX=0` turn the second and the fifth of these off.
+
+  Of 400 MINLPLib models with an open side, `Model.solve()` proves 252 in 3 s where it proved 209, and none of the values or bounds was wrong.
+- **What an adversarial round found in the debugger.** Names with control characters in a model reached the terminal
+  as they were. In the Python debugger, malformed JSON lines could end the solve. The MCP sessions took lines of any length,
+  and `diagnose` could give an average distance of `nan`. All are fixed, with a test each.
+- **`cut_callback` on a convex mixed-integer model was never called**, nor was `node_callback` on one with a quadratic objective
+  and linear rows. Such a model took an engine without these callbacks and passed them over in silence. It now goes to
+  one that calls them.
+- **`solver="rust"` with `dm.custom` or `dm.external`** says that these are Python functions, which it cannot take, and no
+  longer ends with a `TypeError`.
 - **Defects found by adversarial testing of the whole package.**
   - *Robust optimisation.* A singular `Sigma` got a tiny direction of risk that it does not have, about 1e-8 of
     its size, and a robust row that is tight without risk was then certified infeasible. The factor now has the rank of
