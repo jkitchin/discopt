@@ -101,19 +101,30 @@ def _flatten_u_inputs(u_inputs: Sequence) -> list:
     depending on the formulation, so this reproduces that flattening on the
     symbolic side: element order within an input, inputs in argument order.
     """
+    from discopt._relax.scalarize import static_shape
+
     flat: list = []
     for expr in u_inputs:
-        shape = tuple(getattr(expr, "shape", ()) or ())
-        size = int(np.prod(shape)) if shape else 1
-        if not shape:
-            flat.append(expr)
-            continue
-        if len(shape) != 1:
+        if isinstance(expr, Expression):
+            # ``.shape`` is missing on ``A @ x``, which then passed for one scalar.
+            known = static_shape(expr)
+            if known is None:
+                raise ValueError(
+                    f"implicit() cannot tell the shape of the input {expr!r}; pass its entries"
+                )
+            shape = known
+        else:
+            expr = np.asarray(expr)  # numbers, or what ``dm.stack`` returns
+            shape = expr.shape
+        if shape == ():
+            flat.append(expr if isinstance(expr, Expression) else expr.item())
+        elif len(shape) == 1:
+            flat.extend(expr[i] for i in range(shape[0]))
+        else:
             raise ValueError(
                 f"implicit(formulation='full_space') supports scalar and 1-D inputs; "
                 f"got an input with shape {shape}"
             )
-        flat.extend(expr[i] for i in range(size))
     return flat
 
 

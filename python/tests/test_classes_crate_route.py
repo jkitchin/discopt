@@ -583,15 +583,26 @@ def test_what_the_local_solve_leaves_open_goes_on(crate, monkeypatch):
     assert crate == [("continuous", None)] * len(crate) and crate
 
 
-def test_a_registered_function_keeps_the_route_that_knows_it(crate):
+def test_a_registered_function_costs_a_model_nothing(crate):
+    """Naming a term kept the model from the crate, and five of these then ended without a
+    certificate where the model written with the term itself has one in seconds."""
     name = "crate_route_atom"
-    f = operators.register_function(name, lambda x: x * (1 - x) * (2 - x), replace=True)
+
+    def body(x):
+        return x * (1 - x) * (12 * x - 12) + dm.xlogx(x) + dm.xlogx(1 - x)
+
+    f = operators.register_function(name, body, replace=True)
     try:
-        m = Model("registered")
-        x = m.continuous("x", lb=0, ub=3)
-        m.minimize(dm.sin(x) + 2 * f(x))
-        r = m.solve(time_limit=30)
-        assert crate == [] and r.gap_certified and f.use_count > 0
+        results = []
+        for term in (body, f):
+            m = Model("registered")
+            xs = [m.continuous(f"x{i}", lb=1e-9, ub=1 - 1e-9) for i in range(5)]
+            m.minimize(dm.sum([term(x) for x in xs]))
+            m.subject_to(dm.sum(xs) == 1.85)
+            results.append(m.solve(time_limit=60))
+        plain, named = results
+        assert len(crate) == 2 and named.status == "optimal"
+        assert (named.objective, named.node_count) == (plain.objective, plain.node_count)
     finally:
         operators._REGISTRY.pop(name, None)
 

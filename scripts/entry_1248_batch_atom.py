@@ -28,12 +28,17 @@ Measured on this file's family (L0=3.0, L1=1.5, RT=1.0), 4 models:
 recorded with in ``test_1248_register_function.py``, so the two arms land exactly
 on the known pair rather than merely differing.
 
+The envelope is that of the Python tree. The Rust solver takes such a model by
+default and has no use for the name, so the script keeps it out: with it the two
+counts agree whether or not the worker has the atom.
+
 Prints an executed-comparison count and exits non-zero if it is zero, or if any
 pair disagrees (CLAUDE.md §6).
 """
 
 from __future__ import annotations
 
+import os
 import sys
 
 import discopt.modeling as dm
@@ -46,6 +51,10 @@ def _rk(x):
     """The Redlich-Kister binary the CALPHAD plugin (#1249) prices phases with."""
     return x * (1 - x) * (3.0 + 1.5 * (2 * x - 1)) + 1.0 * (dm.xlogx(x) + dm.xlogx(1 - x))
 
+
+# In the environment, which a worker inherits.
+for _which in ("CONTINUOUS", "SPATIAL"):
+    os.environ[f"DISCOPT_{_which}_CRATE"] = "0"
 
 # Module level on purpose: this is the registration the spawned worker inherits
 # by re-importing __main__, and the placement is itself part of what is tested.

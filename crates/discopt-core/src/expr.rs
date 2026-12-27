@@ -257,6 +257,14 @@ pub enum IndexSpec {
     /// Mixed scalar/slice indexing: `x[i, :]`, `x[:, j]`, etc. The result is
     /// array-valued unless every element is `Scalar`.
     Multi(Vec<IndexElem>),
+    /// Any other numpy index: an integer array, a list or a mask (`x[[0, 2]]`,
+    /// `X[[0, 1], [2, 0]]`). Always array-valued.
+    Gather {
+        /// The row-major slot in the base of each element of the result, in row-major order.
+        slots: Vec<usize>,
+        /// The shape of the result.
+        shape: Vec<usize>,
+    },
 }
 
 impl IndexSpec {
@@ -274,6 +282,10 @@ impl IndexSpec {
     /// Unindexed trailing axes are NOT padded here (callers differ in whether
     /// they want them), and an arity above `rank` is returned as-is for the
     /// caller to refuse.
+    ///
+    /// # Panics
+    ///
+    /// On a `Gather`, which does not go axis by axis: callers read its slots.
     pub fn base_elems(&self, rank: usize) -> Vec<IndexElem> {
         match self {
             IndexSpec::Scalar(i) => vec![IndexElem::Scalar(*i)],
@@ -297,6 +309,7 @@ impl IndexSpec {
                 }
                 out
             }
+            IndexSpec::Gather { .. } => unreachable!("a gather has no index per axis"),
         }
     }
 }
@@ -905,8 +918,12 @@ impl ModelBuilder {
     }
 
     /// Get or create the Index node of flat column `col` of a variable block,
-    /// caching to avoid duplicates (full-arity index on a rank >= 2 block).
+    /// caching to avoid duplicates (full-arity index on a rank >= 2 block). A scalar
+    /// block has no axis to index and is its variable node, as in an expression.
     fn get_index_node(&mut self, var_block_idx: usize, col: usize) -> ExprId {
+        if self.variables[var_block_idx].shape.is_empty() {
+            return self.var_expr_ids[var_block_idx];
+        }
         let key = (var_block_idx, col);
         if let Some(&id) = self.index_cache.get(&key) {
             return id;
@@ -1015,8 +1032,7 @@ impl ModelBuilder {
 
     /// Add linear constraints from CSR data whose columns may belong to different
     /// variable blocks: column `k` of the matrix is element `col_local[k]` of block
-    /// `col_var[k]` (a scalar block is referenced by its variable node, as an
-    /// expression-built row references it). Otherwise exactly
+    /// `col_var[k]`. Otherwise exactly
     /// [`Self::add_linear_constraints_csr`]: one `SumOver` of `coef * x` terms per row
     /// (a coefficient of exactly 1 skips the multiplication), an empty row is the
     /// constant 0.
@@ -1047,11 +1063,7 @@ impl ModelBuilder {
                 let mut terms = Vec::with_capacity(row_end - row_start);
                 for k in row_start..row_end {
                     let (var, local) = (col_var[indices[k]], col_local[indices[k]]);
-                    let x = if self.variables[var].shape.is_empty() {
-                        self.var_expr_ids[var]
-                    } else {
-                        self.get_index_node(var, local)
-                    };
+                    let x = self.get_index_node(var, local);
                     let val = data[k];
                     if val == 1.0 {
                         terms.push(x);
@@ -1542,6 +1554,19 @@ impl ExprArena {
         max_terms: usize,
         offsets: &VarOffsets,
     ) -> Option<QuadForm> {
+        let vals = self.quadratic_entries(id, max_terms, offsets)?;
+        // An array-valued objective is not a scalar quadratic form.
+        let [q] = vals.as_slice() else { return None };
+        Some(q.clone())
+    }
+
+    /// [`Self::quadratic_form_walk`] for a node of any shape, entry by entry.
+    fn quadratic_entries(
+        &self,
+        id: ExprId,
+        max_terms: usize,
+        offsets: &VarOffsets,
+    ) -> Option<std::rc::Rc<Vec<QuadForm>>> {
         let mut memo: std::collections::HashMap<ExprId, Option<std::rc::Rc<Vec<QuadForm>>>> =
             std::collections::HashMap::new();
         // Static shape of every node combined so far (#1845). The flat value
@@ -1624,12 +1649,7 @@ impl ExprArena {
             }
         }
 
-        let vals = memo.get(&id)?.clone()?;
-        if vals.len() != 1 {
-            // An array-valued objective is not a scalar quadratic form.
-            return None;
-        }
-        Some(vals[0].clone())
+        memo.remove(&id)?
     }
 
     /// Combine a node's already-computed children into its polynomial value.
@@ -1734,8 +1754,23 @@ impl ExprArena {
                 }
             }
             // Every named function is transcendental or piecewise; none is a
-            // quadratic form of its argument.
-            ExprNode::FunctionCall { .. } => return None,
+            // quadratic form of an argument that holds a variable. One of constants
+            // and parameters only is a constant.
+            ExprNode::FunctionCall { func, args } => {
+                let mut operands = Vec::with_capacity(args.len());
+                for a in args {
+                    let v = child(a)?;
+                    if v.iter().any(|q| q.degree() != 0) {
+                        return None;
+                    }
+                    let v: Vec<f64> = v.iter().map(|q| q.constant).collect();
+                    operands.push((v, shape(a)?));
+                }
+                constant_call(*func, &operands, shape(&id)?)?
+                    .into_iter()
+                    .map(QuadForm::constant)
+                    .collect()
+            }
             ExprNode::Index { base, index } => match self.get(*base) {
                 ExprNode::Variable {
                     shape,
@@ -1853,7 +1888,9 @@ impl ExprArena {
                     }
                     BinOp::Pow => {
                         // x^c where c is constant integer
-                        if rd == 0 {
+                        if ld == 0 && rd == 0 {
+                            self.constant_degree(id) // whatever the exponent, `2^p` included
+                        } else if rd == 0 {
                             // Try to extract the constant exponent.
                             if let Some(exp) = self.try_constant_value(*right) {
                                 let exp_int = exp as usize;
@@ -1891,44 +1928,13 @@ impl ExprArena {
                     }
                 }
             },
-            ExprNode::FunctionCall { func, .. } => {
-                match func {
-                    // All transcendental functions are non-polynomial.
-                    MathFunc::Exp
-                    | MathFunc::Log
-                    | MathFunc::Log2
-                    | MathFunc::Log10
-                    | MathFunc::Sqrt
-                    | MathFunc::Sin
-                    | MathFunc::Cos
-                    | MathFunc::Tan
-                    | MathFunc::Atan
-                    | MathFunc::Sinh
-                    | MathFunc::Cosh
-                    | MathFunc::Asin
-                    | MathFunc::Acos
-                    | MathFunc::Tanh
-                    | MathFunc::Asinh
-                    | MathFunc::Acosh
-                    | MathFunc::Atanh
-                    | MathFunc::Erf
-                    | MathFunc::Custom(_)
-                    | MathFunc::Log1p
-                    | MathFunc::Expm1
-                    | MathFunc::Sigmoid
-                    | MathFunc::Softplus
-                    | MathFunc::Entropy
-                    | MathFunc::Centropy
-                    | MathFunc::Norm1
-                    | MathFunc::NormInf
-                    | MathFunc::NormP(_)
-                    | MathFunc::Norm2 => usize::MAX,
-                    // abs, sign: not strictly polynomial but handled specially
-                    MathFunc::Abs | MathFunc::Sign => usize::MAX,
-                    // min/max: non-smooth
-                    MathFunc::Min | MathFunc::Max => usize::MAX,
-                    // prod: depends on arguments
-                    MathFunc::Prod => usize::MAX,
+            // Transcendental or piecewise, so not polynomial in an argument that holds a
+            // variable; a constant when none does.
+            ExprNode::FunctionCall { .. } => {
+                if self.holds_variable(id) {
+                    usize::MAX
+                } else {
+                    self.constant_degree(id)
                 }
             }
             ExprNode::Index { base, .. } => self.max_degree(*base),
@@ -1942,6 +1948,38 @@ impl ExprArena {
                 terms.iter().map(|t| self.max_degree(*t)).max().unwrap_or(0)
             }
         }
+    }
+
+    /// The degree of a node without variables: 0 when its entries are finite numbers. One
+    /// that is not (`log(-1)`) is no polynomial, and no row of an LP can hold it.
+    fn constant_degree(&self, id: ExprId) -> usize {
+        match self.quadratic_entries(id, usize::MAX, &VarOffsets::default()) {
+            Some(vals)
+                if vals
+                    .iter()
+                    .all(|q| q.degree() == 0 && q.constant.is_finite()) =>
+            {
+                0
+            }
+            _ => usize::MAX,
+        }
+    }
+
+    /// Whether a variable occurs below `id`. Each node once, and it stops at the first one.
+    fn holds_variable(&self, id: ExprId) -> bool {
+        let mut seen = std::collections::HashSet::from([id]);
+        let mut left = vec![id];
+        while let Some(node) = left.pop() {
+            if let ExprNode::Variable { .. } = self.get(node) {
+                return true;
+            }
+            for c in crate::expand::operands(self.get(node)) {
+                if seen.insert(c) {
+                    left.push(c);
+                }
+            }
+        }
+        false
     }
 
     /// Try to extract a scalar constant value from a node.
@@ -2293,6 +2331,7 @@ fn index_spec_to_flat(spec: &IndexSpec, shape: &[usize]) -> Option<usize> {
             }
             out
         }
+        IndexSpec::Gather { .. } => return None,
     };
     // A rank-0 or rank-1 base takes one index; a higher rank needs one per axis.
     if indices.len() != shape.len().max(1) {
@@ -2332,6 +2371,7 @@ pub fn index_spec_collect_flat(spec: &IndexSpec, shape: &[usize]) -> Vec<usize> 
         ),
         IndexSpec::Scalar(i) => vec![*i],
         IndexSpec::Tuple(indices) => vec![tuple_to_flat(indices, shape)],
+        IndexSpec::Gather { slots, .. } => slots.clone(),
         IndexSpec::Multi(_) => {
             // `base_elems` drops `NewAxis` and expands `Ellipsis`, so `axis`
             // below is a BASE axis: a `NewAxis` selects nothing and must not
@@ -2873,6 +2913,56 @@ mod tests {
             .quadratic_form(ok, 1_000)
             .expect("x/2 is a quadratic form");
         assert_eq!(f.linear.get(&0).copied(), Some(0.5));
+    }
+
+    /// A function of constants and parameters is a number, of degree 0 -- unless it is not
+    /// finite, or holds a variable.
+    #[test]
+    fn a_function_of_constants_has_degree_zero() {
+        let mut a = ExprArena::new();
+        let x = a.add(ExprNode::Variable {
+            name: "x".into(),
+            index: 0,
+            size: 3,
+            shape: vec![3],
+        });
+        let p = a.add(ExprNode::Parameter {
+            name: "p".into(),
+            shape: vec![3],
+            value: vec![0.5, 1.0, 4.0],
+        });
+        let two = a.add(ExprNode::Constant(2.0));
+        let call = |a: &mut ExprArena, func, arg| {
+            a.add(ExprNode::FunctionCall {
+                func,
+                args: vec![arg],
+            })
+        };
+        let root = call(&mut a, MathFunc::Sqrt, p);
+        let power = bin(&mut a, BinOp::Pow, two, p);
+        let norm = call(&mut a, MathFunc::Norm1, p);
+        for (value, want) in [
+            (root, [0.5f64.sqrt(), 1.0, 2.0]),
+            (power, [2f64.sqrt(), 2.0, 16.0]),
+            (norm, [5.5; 3]),
+        ] {
+            let scaled = bin(&mut a, BinOp::Mul, value, x);
+            assert!(a.is_linear(value) && a.is_linear(scaled));
+            let total = a.add(ExprNode::Sum {
+                operand: scaled,
+                axis: None,
+            });
+            let q = a.quadratic_form(total, 10).unwrap();
+            assert_eq!([0, 1, 2].map(|i| q.linear[&i]), want);
+        }
+        let below = bin(&mut a, BinOp::Sub, p, two);
+        for undefined in [
+            call(&mut a, MathFunc::Log, below),
+            call(&mut a, MathFunc::Sqrt, x),
+        ] {
+            let scaled = bin(&mut a, BinOp::Mul, undefined, x);
+            assert!(!a.is_linear(undefined) && !a.is_linear(scaled));
+        }
     }
 
     #[test]
@@ -4258,6 +4348,48 @@ fn broadcast(
         )?);
     }
     Some(out)
+}
+
+/// The entries of `func` applied to constant `operands` (values and shape each), whose
+/// result has shape `out_shape`. `None` when an entry is not finite (`log(-1)`): the
+/// caller then keeps the call as it is.
+fn constant_call(
+    func: MathFunc,
+    operands: &[(Vec<f64>, &Vec<usize>)],
+    out_shape: &[usize],
+) -> Option<Vec<f64>> {
+    use crate::expand::{broadcast_flat, idx_of, numel};
+    // Each value from the scalar evaluator itself, so the two cannot disagree.
+    let value = |args: Vec<ExprNode>| -> Option<f64> {
+        let mut one = ExprArena::new();
+        let args = args.into_iter().map(|a| one.add(a)).collect();
+        let call = one.add(ExprNode::FunctionCall { func, args });
+        let v = one.evaluate(call, &[]);
+        v.is_finite().then_some(v)
+    };
+    if operands.iter().any(|(v, s)| v.len() != numel(s)) {
+        return None;
+    }
+    if matches!(
+        func,
+        MathFunc::Prod | MathFunc::Norm1 | MathFunc::Norm2 | MathFunc::NormInf | MathFunc::NormP(_)
+    ) {
+        let [(v, s)] = operands else { return None };
+        // A matrix norm is not a fold over the entries.
+        if func != MathFunc::Prod && s.len() != 1 {
+            return None;
+        }
+        let whole = ExprNode::ConstantArray(v.clone(), vec![v.len()]);
+        return Some(vec![value(vec![whole])?]);
+    }
+    (0..numel(out_shape))
+        .map(|k| {
+            let at = idx_of(k, out_shape);
+            let entry =
+                |(v, s): &(Vec<f64>, &Vec<usize>)| ExprNode::Constant(v[broadcast_flat(&at, s)]);
+            value(operands.iter().map(entry).collect())
+        })
+        .collect()
 }
 
 /// Static shapes of the nodes [`ExprArena::quadratic_form`] has combined, keyed

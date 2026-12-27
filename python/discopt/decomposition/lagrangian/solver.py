@@ -100,7 +100,6 @@ def solve_lagrangian(
     nlp_solver: str = "pounce",
     backend: str = "sequential",
     config: LagrangianConfig | None = None,
-    **_ignored,
 ) -> SolveResult:
     """Solve a linear (mixed-integer) model by Lagrangian relaxation.
 

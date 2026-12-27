@@ -39,14 +39,23 @@ def test_gdp_auto_routes_around_hull_it_cannot_take(body):
     assert res.objective == pytest.approx(-40.0, abs=1e-6)
 
 
-def test_advisor_never_recommends_hull_that_hull_refuses():
+@pytest.mark.parametrize("written_out", [True, False])
+def test_advisor_never_recommends_hull_that_hull_refuses(written_out, monkeypatch):
+    from discopt._relax import gdp_reformulate as gr
     from discopt._relax.gdp_advisor import recommend_method
 
+    if not written_out:  # as for a body past MAX_SCALAR_ELEMENTS
+        monkeypatch.setattr(gr, "written_out", lambda expr: expr)
     m = _gdp(lambda x, y: (A @ x)[0] + y)
     dc = next(c for c in m._constraints if type(c).__name__ == "_DisjunctiveConstraint")
     advice = recommend_method(dc, m)
-    assert advice.recommendation in ("big-m", "mbigm")
-    assert "hull cannot see every variable" in advice.rationale
+    if written_out:
+        assert advice.recommendation == "hull" and not advice.has_nonlinear
+        assert m.solve(gdp_method="hull").objective == pytest.approx(-40.0, abs=1e-6)
+    else:
+        assert advice.recommendation in ("big-m", "mbigm")
+        with pytest.raises(ValueError):
+            m.solve(gdp_method="hull")
 
 
 def test_advisor_unchanged_where_hull_sees_everything():

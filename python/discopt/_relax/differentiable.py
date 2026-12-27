@@ -151,6 +151,12 @@ def _compile_parametric_objective(model: Model):
     return raw_fn
 
 
+def _solved_rows(model: Model) -> list[Constraint]:
+    """The constraints whose rows the evaluator has, in its order (#840)."""
+    rows = (*model._constraints, *model._builder_linear_constraints())
+    return [c for c in rows if isinstance(c, Constraint)]
+
+
 def _compile_parametric_constraint(constraint: Constraint, model: Model):
     """Compile a constraint body into f(x_flat, p_flat) -> scalar."""
     return _compile_parametric_node(constraint.body, model)
@@ -296,10 +302,7 @@ def differentiable_solve(
     obj_fn = _compile_parametric_objective(model)
 
     # Collect standard constraints
-    constraint_fns = []
-    for c in model._constraints:
-        if isinstance(c, Constraint):
-            constraint_fns.append(_compile_parametric_constraint(c, model))
+    constraint_fns = [_compile_parametric_constraint(c, model) for c in _solved_rows(model)]
 
     p_flat = _flatten_params(model)
 
@@ -516,10 +519,7 @@ def _compute_sensitivity_at_solution(
 
     # Envelope theorem: dL/dp at (x*, lambda*, p)
     obj_fn = _compile_parametric_objective(model)
-    constraint_fns = []
-    for c in model._constraints:
-        if isinstance(c, Constraint):
-            constraint_fns.append(_compile_parametric_constraint(c, model))
+    constraint_fns = [_compile_parametric_constraint(c, model) for c in _solved_rows(model)]
 
     p_flat = _flatten_params(model)
     x_star_jax = jnp.array(x_star, dtype=jnp.float64)
@@ -669,10 +669,9 @@ def _make_jax_differentiable_solve(
 
     # Pre-compile parametric functions
     obj_fn_parametric = _compile_parametric_objective(model)
-    constraint_fns_parametric = []
-    for c in model._constraints:
-        if isinstance(c, Constraint):
-            constraint_fns_parametric.append(_compile_parametric_constraint(c, model))
+    constraint_fns_parametric = [
+        _compile_parametric_constraint(c, model) for c in _solved_rows(model)
+    ]
 
     def _host_solve(p_np):
         """Host-side NLP solve. Sets parameter values and builds the evaluator
@@ -812,7 +811,7 @@ def find_active_set(
     # with a vector constraint silently lost its L3 sensitivities. It also indexed
     # ``model._constraints[i]`` although ``constraint_fns`` holds only the
     # ``Constraint`` entries, so the two could be misaligned.
-    cons = [c for c in model._constraints if isinstance(c, Constraint)]
+    cons = _solved_rows(model)
     if len(cons) != len(constraint_fns):
         raise ValueError(
             f"find_active_set: {len(constraint_fns)} constraint functions for "
@@ -905,10 +904,7 @@ def implicit_differentiate(
         SensitivityInfo with dx_dp, dlambda_dp, KKT matrix, and intermediate data.
     """
     obj_fn = _compile_parametric_objective(model)
-    constraint_fns = []
-    for c in model._constraints:
-        if isinstance(c, Constraint):
-            constraint_fns.append(_compile_parametric_constraint(c, model))
+    constraint_fns = [_compile_parametric_constraint(c, model) for c in _solved_rows(model)]
 
     n_vars = len(x_star)
     n_params = len(p_flat)
@@ -1381,10 +1377,7 @@ def differentiable_solve_l3(
 
     # Compile parametric functions
     obj_fn = _compile_parametric_objective(model)
-    constraint_fns = []
-    for c in model._constraints:
-        if isinstance(c, Constraint):
-            constraint_fns.append(_compile_parametric_constraint(c, model))
+    constraint_fns = [_compile_parametric_constraint(c, model) for c in _solved_rows(model)]
 
     p_flat = _flatten_params(model)
 

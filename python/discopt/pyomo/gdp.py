@@ -818,7 +818,12 @@ class _Converter:
             boolean = BooleanVar(col)
         else:
             boolean = cast(BooleanVar, self.m.boolean(_name(b)))
-            if binary is not None:
+            if binary is not None and binary.fixed:
+                # Rows read a fixed binary as its value; formulas must agree.
+                self.m.subject_to(
+                    boolean.variable == self._var(binary), name=f"{_name(binary)}_fixed"
+                )
+            elif binary is not None:
                 self._vars[id(binary)] = boolean.variable
                 self._var_objs_add(binary)
         if b.fixed:

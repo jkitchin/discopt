@@ -559,6 +559,13 @@ def _classify_node(
     finally:
         cache[_UNDER_POLY_KEY] = under_poly
 
+    if info.curvature != Curvature.AFFINE:
+        # ``exp(p)``, ``p**2``, ``norm(p)`` of a parameter: the atom rules see a convex
+        # function, but without a variable it is a number.
+        value = _finite_const_value(expr)
+        if value is not None:
+            info = ExprInfo(Curvature.AFFINE, sign_from_value(value))
+
     if maximal_poly and model is not None and info.curvature == Curvature.UNKNOWN:
         from .patterns import quadratic_curvature
 
@@ -827,6 +834,11 @@ def _const_leaf_value(expr: Expression) -> Optional[np.ndarray]:
     with what the evaluator will compute by construction, and refuses — returns
     ``None`` — on anything numpy will not resolve, on a symbolic index, and on a
     non-numeric value. Refusing costs a proof; guessing would *make* one.
+
+    Elementwise arithmetic of such leaves (``2 * p``, ``(p + 1) / 3``) is resolved
+    too: it is the float a modeller who computed the coefficient first would have
+    passed. A function of constants is not, because its last digits depend on who
+    evaluates it; :func:`_const_value` answers for those where only the sign counts.
     """
     if isinstance(expr, (Constant, Parameter)):
         try:
@@ -841,7 +853,94 @@ def _const_leaf_value(expr: Expression) -> Optional[np.ndarray]:
             return np.asarray(base[expr.index], dtype=np.float64)
         except (TypeError, ValueError, IndexError):
             return None
+    if isinstance(expr, (BinaryOp, UnaryOp)):
+        nodes = _constant_nodes(expr)
+        return None if nodes is None else _constant_arithmetic(nodes)
     return None
+
+
+def _constant_nodes(expr: Expression) -> Optional[list[Expression]]:
+    """The nodes of a tree without variables, children first; ``None`` if it has one.
+
+    On an explicit stack, as the DAG depth tracks model size (#1063). It stops at the
+    first variable, or at a node of any type not listed here.
+    """
+    order: list[Expression] = []
+    seen: set[int] = set()
+    stack = [(expr, False)]
+    while stack:
+        node, children_done = stack.pop()
+        if children_done:
+            order.append(node)
+            continue
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        if isinstance(node, IndexExpression):
+            if not _is_static_index(node.index):
+                return None
+            children: tuple[Expression, ...] = (node.base,)
+        elif isinstance(node, (Constant, Parameter)):
+            children = ()
+        else:
+            children = _classify_children(node)
+            if not children:
+                return None
+        stack.append((node, True))
+        stack.extend((c, False) for c in children)
+    return order
+
+
+def _constant_arithmetic(nodes: list[Expression]) -> Optional[np.ndarray]:
+    """The value of the last of ``nodes`` (children first) if all are leaves, static
+    indices and elementwise ``+ - * /``, negations and absolute values; else ``None``."""
+    values: dict[int, np.ndarray] = {}
+    for node in nodes:
+        if isinstance(node, BinaryOp):
+            op = _ARITHMETIC.get(node.op)
+            if op is None:
+                return None
+            try:
+                with np.errstate(all="ignore"):
+                    value = np.asarray(op(values[id(node.left)], values[id(node.right)]))
+            except ValueError:  # shapes that do not broadcast
+                return None
+        elif isinstance(node, UnaryOp) and node.op in ("neg", "abs"):
+            a = values[id(node.operand)]
+            value = np.asarray(-a if node.op == "neg" else np.abs(a))
+        elif isinstance(node, (Constant, Parameter, IndexExpression)):
+            leaf = _const_leaf_value(node)
+            if leaf is None:
+                return None
+            value = leaf
+        else:
+            return None
+        values[id(node)] = value
+    return values[id(nodes[-1])]
+
+
+_ARITHMETIC = {"+": np.add, "-": np.subtract, "*": np.multiply, "/": np.divide}
+
+
+def _const_value(expr: Expression) -> Optional[np.ndarray]:
+    """:func:`_const_leaf_value`, or for a function of constants (``exp(p)``) a value
+    whose entries have the proven signs of the true ones; ``None`` if ``expr`` is not
+    constant or a sign is not proved."""
+    if isinstance(expr, (Constant, Parameter)):
+        return _const_leaf_value(expr)
+    nodes = _constant_nodes(expr)
+    if nodes is None:
+        return None
+    exact = _const_leaf_value(expr)
+    if exact is not None:
+        return exact
+    from .interval_eval import evaluate_interval
+
+    enclosure = evaluate_interval(expr, None)
+    lo, hi = np.asarray(enclosure.lo), np.asarray(enclosure.hi)
+    if not np.all(np.isfinite(lo) & np.isfinite(hi) & ((lo > 0.0) | (hi < 0.0) | (lo == hi))):
+        return None
+    return np.asarray(0.5 * lo + 0.5 * hi)
 
 
 def _is_scalar_const(expr: Expression) -> bool:
@@ -868,10 +967,10 @@ def _scalar_value(expr: Expression) -> float:
 
 
 def _finite_const_value(expr: Expression) -> Optional[np.ndarray]:
-    """The value of a concrete, everywhere-finite constant leaf, or ``None``.
+    """The value of a concrete, everywhere-finite constant, or ``None``.
 
-    ``None`` means *this operand supports no scaling verdict at all* — it is not a
-    ``Constant``/``Parameter``, its value is not coercible to float64, or it holds
+    ``None`` means *this operand supports no scaling verdict at all* — it is not
+    constant, its value is not coercible to float64, or it holds
     an ``inf``/``nan``. Kept separate from :func:`_const_scale_sign`'s "no uniform
     sign" answer because the two demand opposite handling: a mixed-sign constant
     still leaves an affine operand affine, whereas a non-finite one must refuse
@@ -879,7 +978,7 @@ def _finite_const_value(expr: Expression) -> Optional[np.ndarray]:
     a proof). Conflating them made the product rule disagree with
     :func:`_classify_division`, which has always refused non-finite divisors.
     """
-    arr = _const_leaf_value(expr)
+    arr = _const_value(expr)
     if arr is None:
         return None
     if not np.all(np.isfinite(arr)):
@@ -929,7 +1028,7 @@ def _const_divisor_info(expr: Expression) -> Optional[int]:
     concrete constant, holds a non-finite entry, or holds an entry at or within
     ``1e-30`` of zero, matching the scalar guard this generalises.
     """
-    arr = _const_leaf_value(expr)
+    arr = _const_value(expr)
     if arr is None:
         return None
     if not np.all(np.isfinite(arr)) or np.any(np.abs(arr) <= 1e-30):
@@ -1306,7 +1405,7 @@ def _classify_division(
     # finite-element widths); ``1/c`` then has the same uniform sign as ``c``, so
     # the same scaling applies. Every entry must be bounded away from zero —
     # a single zero entry makes the quotient undefined there (#944).
-    if isinstance(expr.right, (Constant, Parameter)) or _const_leaf_value(expr.right) is not None:
+    if isinstance(expr.right, (Constant, Parameter)) or _const_value(expr.right) is not None:
         s = _const_divisor_info(expr.right)
         if s is None:
             # Non-finite, or an entry at/near zero: the quotient is undefined or
@@ -1897,10 +1996,10 @@ def _classify_matmul(expr: MatMulExpression, model: Optional[Model], cache: dict
     # other side's curvature unconditionally, so ``[-1, -1] @ (x**2)`` (concave)
     # was classified CONVEX -- a false convexity proof, which routes a nonconvex
     # model to the convex fast path (#1728 review).
-    lval = _const_leaf_value(expr.left)
+    lval = _const_value(expr.left)
     if lval is not None:
         return ExprInfo(_const_weighted_curvature(lval, right.curvature), Sign.UNKNOWN)
-    rval = _const_leaf_value(expr.right)
+    rval = _const_value(expr.right)
     if rval is not None:
         return ExprInfo(_const_weighted_curvature(rval, left.curvature), Sign.UNKNOWN)
     return ExprInfo(Curvature.UNKNOWN, Sign.UNKNOWN)

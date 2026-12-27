@@ -142,10 +142,12 @@ def _annotated_coupling(model: Model) -> set[int]:
     if not keys:
         return set()
     out: set[int] = set()
+    unknown = {k for k in keys if isinstance(k, str)}
     for i, c in enumerate(model._constraints):
         cname = getattr(c, "name", None)
         if id(c) in keys or (cname is not None and cname in keys):
             out.add(i)
+            unknown.discard(cname)
     # A bulk block is marked by the ``name`` it was added with, or one row of it by
     # ``f"{name}_{r}"``.
     r = 0
@@ -155,7 +157,13 @@ def _annotated_coupling(model: Model) -> set[int]:
             for k in range(rows):
                 if name in keys or f"{name}_{k}" in keys:
                     out.add(bulk_row_id(r + k))
+                    unknown -= {name, f"{name}_{k}"}
         r += rows
+    if unknown:
+        raise ValueError(
+            f"mark_coupling: the model has no row named {', '.join(map(repr, sorted(unknown)))}. "
+            "A list of rows added under one name is named '<name>_0', '<name>_1', ..."
+        )
     return out
 
 
@@ -210,6 +218,12 @@ def detect_decomposition(
     var_names = [v.name for v in model._variables]
     name_to_idx = {nm: i for i, nm in enumerate(var_names)}
     n = len(var_names)
+    staged = set(getattr(model, "_decomp_stages", ())) | set(getattr(model, "_decomp_blocks", ()))
+    if staged - set(var_names):
+        raise ValueError(
+            "a stage or block is set for a variable the model does not have: "
+            f"{', '.join(map(repr, sorted(staged - set(var_names))))}."
+        )
 
     constraint_cliques = [
         _vars_in(getattr(c, "body", None), name_to_idx) for c in model._constraints

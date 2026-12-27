@@ -202,9 +202,10 @@ def test_816_stack_adds_axis():
 def test_816_concatenate_requires_known_shape():
     m = Model()
     a = m.continuous("a", shape=(3,), lb=0.0, ub=1.0)
-    red = dm.sum(a)  # shapeless
-    with pytest.raises(TypeError):
-        dm.concatenate([red, a])
+    with pytest.raises(TypeError, match="statically known"):
+        dm.concatenate([dm.custom(lambda v: v)(a), a])
+    with pytest.raises(ValueError, match="zero-dimensional"):  # as numpy.concatenate
+        dm.concatenate([dm.sum(a), a])
 
 
 @pytest.mark.unit

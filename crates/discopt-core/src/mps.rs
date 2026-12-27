@@ -16,8 +16,8 @@
 //! * section keywords are case-insensitive; NAME / OBJSENSE / QSECTION / QCMATRIX /
 //!   CSECTION count with trailing text, every other keyword only as the sole token
 //!   (`checkFirstWord`, 399-489); a single-character first token is never one;
-//! * ROWS: the first N row is the objective, later N rows are dropped (their
-//!   COLUMNS entries discarded; an RHS on one still sets the offset, 1060-1099);
+//! * ROWS: the first N row is the objective, later N rows are dropped with their
+//!   COLUMNS and RHS entries (1.15.1 took an RHS on one for the objective's offset);
 //! * COLUMNS: a new column whenever the name differs from the previous line's, so a
 //!   name that reappears later is a SECOND column; zero values are dropped; the
 //!   first value of a (column, row) pair and of a cost wins; entries keep file
@@ -636,12 +636,13 @@ pub fn read_mps_str_with(text: &str, large_matrix_value: f64) -> Result<MpsModel
                                 }
                                 has_entry[i] = true;
                             }
-                            RowRef::Obj | RowRef::DroppedN => {
+                            RowRef::Obj => {
                                 if !p.has_obj_entry {
                                     p.offset = -v;
                                     p.has_obj_entry = true;
                                 }
                             }
+                            RowRef::DroppedN => {}
                         }
                     }
                 };
@@ -1001,6 +1002,13 @@ mod tests {
         assert_eq!(m.integrality, vec![1]);
         assert_eq!(m.offset, -3.0);
         assert_eq!(m.row_upper, vec![4.0]);
+        // A second N row is dropped with its RHS, which is no part of the objective.
+        let m = read_mps_str(
+            "NAME t\nROWS\n N obj\n N free\n L c\nCOLUMNS\n x obj 1 c 1\nRHS\n \
+             r free 7 c 4\n r obj 3\nENDATA\n",
+        )
+        .unwrap();
+        assert_eq!((m.offset, m.row_upper), (-3.0, vec![4.0]));
         assert!(matches!(
             read_mps_str("NAME t\nROWS\n N obj\n"),
             Err(MpsError::Parse(_))

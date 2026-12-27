@@ -872,9 +872,24 @@ def _eval_power(
     # The exponent is a point: a Constant, an unranged Parameter at its value,
     # or a ranged one whose box interval is degenerate.
     raw = np.asarray(right.lo if isinstance(expr.right, Parameter) else expr.right.value)
-    if raw.ndim != 0:
-        return _no_rule(_broadcast_shape(left.lo.shape, raw.shape), "power with an array exponent")
-    n = float(raw)
+    if not np.all(np.isfinite(raw)):
+        return _no_rule(_broadcast_shape(left.lo.shape, raw.shape), "power with no finite exponent")
+    if raw.ndim == 0:
+        return _eval_fixed_power(expr.left, left, float(raw), model)
+    # ``x ** [2, 0.5]``: each entry by its own exponent.
+    lo = np.empty(_broadcast_shape(left.lo.shape, raw.shape))
+    hi = np.empty_like(lo)
+    for n in np.unique(raw):
+        entry = _eval_fixed_power(expr.left, left, float(n), model)
+        np.copyto(lo, entry.lo, where=raw == n)
+        np.copyto(hi, entry.hi, where=raw == n)
+    return Interval(lo, hi)
+
+
+def _eval_fixed_power(
+    base: Expression, left: Interval, n: float, model: Optional[Model]
+) -> Interval:
+    """``base ** n`` for one known ``n``, with ``base`` in ``left``."""
     n_int = int(n)
     # Exact only (#2191): ``x**2.0000001`` is not ``x**2``; a near-integer
     # exponent takes the fractional enclosure below.
@@ -885,7 +900,7 @@ def _eval_power(
         return left**n_int
     # Fractional: base must be nonneg; use exp(n log(x)).
     if n > 0:
-        left = _held_to_domain(expr.left, left, (0.0, np.inf), model)
+        left = _held_to_domain(base, left, (0.0, np.inf), model)
     if np.any(left.lo < 0):
         return _unbounded(left.lo.shape)
     return iv.exp(Interval.point(n) * iv.log(left))

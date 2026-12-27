@@ -51,6 +51,7 @@ from typing import Optional, cast
 
 import numpy as np
 
+from discopt._flat_index import slots_picked
 from discopt.modeling.core import (
     _ELEMENTWISE_FUNCS,
     BinaryOp,
@@ -74,6 +75,7 @@ logger = logging.getLogger(__name__)
 _MISS = object()
 
 __all__ = [
+    "has_array_operation",
     "indexed_scalar",
     "scalar_elements",
     "scalar_leaf_value",
@@ -81,6 +83,7 @@ __all__ = [
     "static_shape",
     "sum_result_shape",
     "sum_is_full_reduction",
+    "written_out",
     "MAX_SCALAR_ELEMENTS",
 ]
 
@@ -146,6 +149,8 @@ def _shape_children(expr: Expression) -> tuple[Expression, ...]:
         return (expr.left, expr.right)
     if isinstance(expr, FunctionCall):
         return tuple(expr.args)
+    if isinstance(expr, SumOverExpression):
+        return tuple(expr.terms)
     return ()
 
 
@@ -301,10 +306,13 @@ def _static_shape_uncached(expr: Expression) -> Optional[tuple[int, ...]]:
         return sum_result_shape(expr)
 
     if isinstance(expr, SumOverExpression):
-        shapes = [static_shape(t) for t in expr.terms]
-        if shapes and all(s == () for s in shapes):
-            return ()
-        return None
+        # ``dm.sum([x, y])`` is ``x + y``: the terms broadcast.
+        total: Optional[tuple[int, ...]] = () if expr.terms else None
+        for term in expr.terms:
+            total = _broadcast(total, static_shape(term))
+            if total is None:
+                return None
+        return total
 
     return _known_shape(expr)
 
@@ -409,8 +417,7 @@ def indexed_scalar(expr: IndexExpression) -> Optional[Expression]:
     if shape is None or int(np.prod(shape)) != 1 or not base_shape:
         return None
     try:
-        picked = np.arange(int(np.prod(base_shape))).reshape(base_shape)[expr.index]
-        flat = int(np.asarray(picked).ravel()[0])
+        flat = int(slots_picked(expr.index, base_shape).ravel()[0])
         return _elem(expr.base, tuple(int(i) for i in np.unravel_index(flat, base_shape)))
     except (_Unscalarizable, IndexError, TypeError, ValueError) as exc:
         logger.debug("scalarize: %s", exc)
@@ -447,6 +454,70 @@ def expand_array_node(expr: Expression, limit: int) -> Optional[tuple[Expression
     except (_Unscalarizable, RecursionError) as exc:
         logger.debug("scalarize: %s", exc)
     return None
+
+
+def written_out(expr: Expression, limit: int = MAX_SCALAR_ELEMENTS) -> Expression:
+    """A scalar ``expr`` without sums over arrays, matrix products and elements of
+    composite arrays: ``y + dm.sum(x**2)`` is ``y + (x[0]**2 + x[1]**2)``.
+
+    ``expr`` itself when it has none. One that :func:`expand_array_node` declines, or that
+    would take the nodes built past ``limit``, stays.
+    """
+    if not has_array_operation(expr):
+        return expr
+    left = limit
+    memo: dict[int, tuple[Expression, Expression]] = {}
+
+    def walk(e: Expression) -> Expression:
+        nonlocal left
+        hit = memo.get(id(e))
+        if hit is not None:
+            return hit[1]
+        out = e
+        if isinstance(e, _ARRAY_OPERATIONS):
+            step = expand_array_node(e, left)
+            if step is not None:
+                left -= step[1]
+                out = walk(step[0])
+        elif isinstance(e, BinaryOp):
+            sides = walk(e.left), walk(e.right)
+            if sides[0] is not e.left or sides[1] is not e.right:
+                out = BinaryOp(e.op, *sides)
+        elif isinstance(e, UnaryOp):
+            operand = walk(e.operand)
+            if operand is not e.operand:
+                out = UnaryOp(e.op, operand)
+        elif isinstance(e, FunctionCall):
+            args = [walk(a) for a in e.args]
+            if any(a is not b for a, b in zip(args, e.args)):
+                out = FunctionCall(e.func_name, *args)
+        elif isinstance(e, SumOverExpression):
+            terms = [walk(t) for t in e.terms]
+            if any(a is not b for a, b in zip(terms, e.terms)):
+                out = SumOverExpression(terms)
+        memo[id(e)] = (e, out)
+        return out
+
+    return walk(expr)
+
+
+_ARRAY_OPERATIONS = (SumExpression, MatMulExpression, IndexExpression)
+
+
+def has_array_operation(expr: Expression) -> bool:
+    """Whether ``expr`` holds an operation that :func:`written_out` writes out."""
+    stack, seen = [expr], set()
+    while stack:
+        e = stack.pop()
+        if id(e) in seen:
+            continue
+        seen.add(id(e))
+        if isinstance(e, _ARRAY_OPERATIONS) and not (
+            isinstance(e, IndexExpression) and isinstance(e.base, (Variable, Parameter))
+        ):
+            return True
+        stack.extend(_shape_children(e))
+    return False
 
 
 def _expansion_cost(expr: Expression, top: bool = False) -> int:
@@ -532,8 +603,7 @@ def _elem(expr: Expression, idx: tuple[int, ...]) -> Expression:
         # the same key the evaluator applies, then read off which base element
         # this result element came from.
         try:
-            positions = np.arange(int(np.prod(base_shape))).reshape(base_shape)[expr.index]
-            base_flat = int(np.asarray(positions)[idx])
+            base_flat = int(slots_picked(expr.index, base_shape)[idx])
         except (IndexError, TypeError, ValueError) as exc:
             # #1520: narrowed to numpy's documented indexing failures (an index it
             # cannot resolve statically); anything else is a defect.
@@ -562,6 +632,9 @@ def _elem(expr: Expression, idx: tuple[int, ...]) -> Expression:
 
     if isinstance(expr, SumExpression):
         return _elem_sum(expr, idx)
+
+    if isinstance(expr, SumOverExpression):
+        return SumOverExpression([_elem_broadcast(t, idx) for t in expr.terms])
 
     raise _Unscalarizable(f"cannot scalarize {type(expr).__name__}")
 

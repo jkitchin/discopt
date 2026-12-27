@@ -372,6 +372,7 @@ fn single_element_flat(spec: &IndexSpec, shape: &[usize]) -> Option<usize> {
             }
             v
         }
+        IndexSpec::Gather { .. } => return None,
     };
     // Numpy semantics: an index of lower arity than the rank keeps the trailing
     // axes, i.e. it is array-valued. Only a full-arity index is one element.

@@ -98,16 +98,18 @@ class TrajectoryFit:
             tp = builder._element_points()  # (nfe, ncp+1)
             for name in self.state_names:
                 var = builder.get_state(name)
-                if name in traj.y_data:
-                    y = traj.y_data[name]
-                    x0 = float(traj.initial.get(name, y[0]))
+                if name in traj.y_data and traj.t_data.size:
+                    order = np.argsort(traj.t_data, kind="stable")
+                    t, y = traj.t_data[order], traj.y_data[name][order]
+                    x0 = np.asarray(traj.initial.get(name, y[0]), dtype=np.float64).reshape(1)
                     grid = np.interp(
                         tp,
-                        np.concatenate([[builder._cs.bounds[0]], traj.t_data]),
-                        np.concatenate([[x0], y]),
+                        np.concatenate([[builder._cs.bounds[0]], t]),
+                        np.concatenate([x0, y]),
                     )
                 else:
-                    grid = np.full(tp.shape, float(traj.initial.get(name, 0.0)))
+                    # A vector state has its components on the last axis.
+                    grid = np.full(var.shape, traj.initial.get(name, 0.0), dtype=np.float64)
                 init[var] = grid
         return init
 
@@ -159,15 +161,32 @@ def _weighted_state_lsq(builder, name, t_data, y_data, weight, interpolate):
             f"per-point weights for state '{name}' have shape {w.shape}, expected "
             f"{np.asarray(t_data).shape}"
         )
-    # Per-observation weights: build residuals directly via exact interpolation.
-    terms = []
-    for i in range(len(t_data)):
-        x_expr = builder.state_at(name, float(t_data[i]))
-        terms.append(float(w[i]) * (x_expr - float(y_data[i])) ** 2)
+    # Per-observation weights: one residual at a time.
+    terms = [
+        float(w[i])
+        * builder.least_squares(name, t_data[i : i + 1], y_data[i : i + 1], interpolate=interpolate)
+        for i in range(len(t_data))
+    ]
     out = terms[0]
     for t in terms[1:]:
         out = out + t
     return out
+
+
+def _check_names(k: int, traj: Trajectory, states: set[str], others: set[str]) -> None:
+    """Refuse a name in ``traj`` that the model does not have: it would mean nothing, and
+    the fit would go on with a free initial condition or a weight of 1."""
+    for what, names, known in (
+        ("initial", traj.initial, states),
+        ("y_data", traj.y_data, states | others),
+        ("weights", traj.weights or {}, states | others),
+    ):
+        unknown = sorted(set(names) - known)
+        if unknown:
+            raise ValueError(
+                f"trajectory {k}: {what} names {unknown}, which the model does not have; "
+                f"known names: {sorted(known)}"
+            )
 
 
 def fit_trajectories(
@@ -225,6 +244,9 @@ def fit_trajectories(
     if not trajectories:
         raise ValueError("fit_trajectories requires at least one trajectory")
     state_names = [s[0] for s in states]
+    others = {spec[0] for spec in (*algebraics, *controls)}
+    for k, traj in enumerate(trajectories):
+        _check_names(k, traj, set(state_names), others)
 
     builders: list[DAEBuilder] = []
     for k, traj in enumerate(trajectories):

@@ -565,7 +565,7 @@ pub fn objective_lattice_opts(
 
 /// `v` as an exact rational `p/q` (`q <= MAX_DENOM`): only when the stored float is
 /// that rational bit for bit (#1953's error is then zero, so no drift arises).
-fn exact_rational(v: f64) -> Option<(i64, i64)> {
+pub(crate) fn exact_rational(v: f64) -> Option<(i64, i64)> {
     let (p, q) = rationalize(v)?;
     (rational_error(v, p, q) == 0.0).then_some((p, q))
 }
@@ -598,7 +598,7 @@ fn rat_abs_mul(a: (i64, i64), b: (i64, i64)) -> Option<(i64, i64)> {
 }
 
 /// The largest rational dividing both (`gcd(0, x) = x`).
-fn rat_gcd(a: (i64, i64), b: (i64, i64)) -> Option<(i64, i64)> {
+pub(crate) fn rat_gcd(a: (i64, i64), b: (i64, i64)) -> Option<(i64, i64)> {
     if a.0 == 0 {
         return rat_reduce(b.0.abs(), b.1);
     }

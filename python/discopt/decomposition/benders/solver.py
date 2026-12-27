@@ -182,7 +182,6 @@ def solve_benders(
     max_iterations: int = 100,
     nlp_solver: str = "pounce",
     config: BendersConfig | None = None,
-    **_ignored,
 ) -> SolveResult:
     """Solve a two-stage (mixed-integer) linear program by Benders decomposition.
 

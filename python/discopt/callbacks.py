@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any, Callable, Protocol
 
 import numpy as np
 
+from discopt._flat_index import flat_index_in_shape
 from discopt.modeling.core import Variable
 
 if TYPE_CHECKING:
@@ -318,27 +319,14 @@ def cut_result_to_dense(
                 raise ValueError(f"Variable '{base.name}' not found in model '{model.name}'")
             flat_start = offsets[id(base)]
             idx = key.index
-            # Compute flat index within the variable
-            if isinstance(idx, (int, np.integer)):
-                flat_idx = int(idx)
-            elif isinstance(idx, tuple):
-                # A sliced/partial subscript addresses many scalars; a cut term
-                # key must name exactly one. Refuse loudly rather than let
-                # np.ravel_multi_index raise a bare TypeError.
-                if len(idx) != len(base.shape) or not all(
-                    isinstance(i, (int, np.integer)) for i in idx
-                ):
-                    raise ValueError(
-                        f"Non-scalar subscript {idx!r} on variable '{base.name}' "
-                        f"(shape {base.shape}) cannot be a cut term key; only a "
-                        "single scalar element is allowed."
-                    )
-                flat_idx = int(np.ravel_multi_index(idx, base.shape))
-            else:
-                flat_idx = int(idx)
-            if flat_idx < 0 or flat_idx >= base.size:
+            # A sliced or partial subscript (``M[0]`` of a matrix) addresses many
+            # scalars; a cut term key must name exactly one.
+            flat_idx = flat_index_in_shape(idx, base.shape)
+            if flat_idx is None:
                 raise ValueError(
-                    f"Index {idx} out of bounds for variable '{base.name}' with size {base.size}"
+                    f"Non-scalar subscript {idx!r} on variable '{base.name}' "
+                    f"(shape {base.shape}) cannot be a cut term key; only a "
+                    "single scalar element is allowed."
                 )
             coeffs[flat_start + flat_idx] += coeff
         else:

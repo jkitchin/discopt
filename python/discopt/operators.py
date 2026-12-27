@@ -19,6 +19,10 @@ export, the Rust core, presolve and every other consumer are untouched and need
 no new opcode. What changes is that the *relaxation* layer recognises the named
 atom and envelopes it whole.
 
+That is the relaxation layer of the Python spatial tree (``solver="bb"``, or a call with an
+option that the Rust search lacks). A default solve goes to the Rust search, which reads the
+terms of the lowering, so there a name changes nothing (performance-plan §276).
+
 Measured payoff, and a retraction (CLAUDE.md §11). This module first reported a
 root gap of "4% to 324%" and solves of "131 to 7559 nodes" for the primitive
 spelling. Those numbers were real but they measured something else: ``entropy``

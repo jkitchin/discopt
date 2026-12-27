@@ -1306,7 +1306,7 @@ fn is_element(index: &IndexSpec, rank: usize) -> bool {
     match index {
         IndexSpec::Scalar(_) => rank == 1,
         IndexSpec::Tuple(v) => v.len() == rank,
-        IndexSpec::Multi(_) => false,
+        IndexSpec::Multi(_) | IndexSpec::Gather { .. } => false,
     }
 }
 

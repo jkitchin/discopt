@@ -235,7 +235,6 @@ def solve_gbd(
     gap_tolerance: float = 1e-4,
     max_iterations: int = 100,
     nlp_solver: str = "pounce",
-    **_ignored,
 ) -> SolveResult:
     """Solve a two-stage convex MINLP with nonlinear recourse by GBD.
 

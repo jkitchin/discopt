@@ -190,6 +190,8 @@ class FDBuilder:
             ``rhs(t, positions, velocities, algebraics, controls) -> dict``
             where keys are position state names and values are acceleration
             expressions. The velocity coupling ``dx/dt = v`` is automatic.
+            ``positions`` also holds the first-order states of a mixed system
+            (:meth:`add_state`), and ``velocities`` is keyed by velocity name.
         """
         self._second_order_rhs = rhs
 
@@ -379,11 +381,27 @@ class FDBuilder:
             return np.array(cs.element_boundaries)
         return np.linspace(cs.bounds[0], cs.bounds[1], cs.nfe + 1)
 
+    def _times_of(self, name: str) -> np.ndarray:
+        """The times of the entries of variable ``name``.
+
+        A state has one at each grid point. An algebraic variable has one per interval, at
+        the grid point that :meth:`add_algebraic` tells, and a control, which is constant
+        within an interval, has it here at the start.
+        """
+        tp = self.time_points()
+        if any(cv.name == name for cv in self._controls):
+            return tp[:-1]
+        if any(av.name == name for av in self._algebraics):
+            return tp[:-1] if self._method == "forward" else tp[1:]
+        return tp
+
     def extract_solution(self, result, name: str) -> tuple[np.ndarray, np.ndarray]:
-        """Extract time series from a solve result."""
-        var = self._vars[name]
-        val = result.value(var)
-        return self.time_points(), val
+        """Extract the time series of a state, algebraic variable or control.
+
+        Returns its times and values. The time of a control's value is the start of its
+        interval; for an algebraic variable see :meth:`add_algebraic`.
+        """
+        return self._times_of(name), result.value(self._vars[name])
 
     def least_squares(
         self,
@@ -394,7 +412,8 @@ class FDBuilder:
     ) -> object:
         """Build a sum-of-squared-residuals expression for parameter estimation.
 
-        Maps each measurement time to the nearest grid point and returns
+        Maps each measurement time to the nearest grid point at which the variable has a
+        value, or to the interval of a control, and returns
         ``sum((x[nearest] - y_data[i])^2)`` as a discopt expression.
 
         Must be called after :meth:`discretize`.
@@ -402,7 +421,7 @@ class FDBuilder:
         Parameters
         ----------
         state_name : str
-            Name of the state variable to fit.
+            Name of the state variable, algebraic variable or control to fit.
         t_data : np.ndarray
             Measurement times, shape ``(n_obs,)``.
         y_data : np.ndarray
@@ -423,11 +442,15 @@ class FDBuilder:
         y_data = np.asarray(y_data, dtype=np.float64)
 
         var = self._vars[state_name]
-        tp = self.time_points()
+        tp = self._times_of(state_name)
+        control = any(cv.name == state_name for cv in self._controls)
 
         terms = []
         for i in range(len(t_data)):
-            idx = int(np.argmin(np.abs(tp - t_data[i])))
+            if control:
+                idx = max(int(np.searchsorted(tp, t_data[i], side="right")) - 1, 0)
+            else:
+                idx = int(np.argmin(np.abs(tp - t_data[i])))
             if component is not None:
                 x_expr = var[idx, component]
             else:
@@ -455,9 +478,10 @@ class FDBuilder:
                 derivs[info.position_name] = states[info.velocity_name]
 
             # Acceleration from user-supplied RHS
-            positions = {
-                info.position_name: states[info.position_name] for info in self._second_order_info
-            }
+            # The first-order states of a mixed system go with the positions: the
+            # acceleration may depend on them.
+            rates = {info.velocity_name for info in self._second_order_info}
+            positions = {name: x for name, x in states.items() if name not in rates}
             velocities = {
                 info.velocity_name: states[info.velocity_name] for info in self._second_order_info
             }

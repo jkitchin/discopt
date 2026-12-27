@@ -2,9 +2,19 @@
 
 from __future__ import annotations
 
+from typing import TypeGuard
+
 import numpy as np
 
-from discopt.modeling.core import Model, VarType
+from discopt.modeling.core import Constant, Expression, Model, VarType
+
+
+def is_scalar_constant(expr: Expression) -> TypeGuard[Constant]:
+    """Whether ``expr`` is a 0-d constant, so that ``float(expr.value)`` reads it.
+
+    ``x ** np.array([2.0, 0.7])`` has an array for its exponent: one power per entry.
+    """
+    return isinstance(expr, Constant) and np.ndim(expr.value) == 0
 
 
 def _all_scalar(variables) -> bool:

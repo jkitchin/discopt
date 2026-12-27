@@ -31,7 +31,7 @@ if TYPE_CHECKING:
 # route the problem class — does not pull in JAX. That keeps LP/MILP/MIQP solves
 # free of JAX/XLA cold-start.
 from discopt._flat_index import resolve_scalar_slot
-from discopt._relax.scalarize import sum_is_full_reduction
+from discopt._relax.scalarize import static_shape, sum_is_full_reduction
 from discopt._relax.std_form import logical_block as _logical_block
 from discopt.modeling.core import (
     BinaryOp,
@@ -569,6 +569,30 @@ def _model_repr_or_decline(model: Model, decline: type[Exception]):
         raise decline(f"model has no Rust repr: {type(exc).__name__}: {exc}") from exc
 
 
+def _broadcast_count(node, total: Optional[int]) -> int:
+    """How often a ``dm.sum`` over ``total`` entries counts each entry of ``node``.
+
+    A term smaller than the summed array is broadcast: in ``dm.sum(x + y)`` over three
+    entries a scalar ``y`` counts three times. ``total`` is ``None`` outside a sum.
+    Raises :class:`_NotLinearError` where the shape of ``node`` is not known.
+    """
+    if total is None or total == 1:
+        return 1
+    size = _static_size(node)
+    if size == 0:
+        return 0
+    if total % size:
+        raise _NotLinearError(f"{size} entries do not broadcast to {total}")
+    return total // size
+
+
+def _static_size(node) -> int:
+    shape = static_shape(node)
+    if shape is None:
+        raise _NotLinearError(f"{type(node).__name__} of unknown shape inside a sum")
+    return math.prod(shape)
+
+
 def _extract_linear_coefficients(expr, model: Model, n: int):
     """Walk an expression tree to extract linear coefficients and constant.
 
@@ -613,10 +637,11 @@ def _extract_linear_coefficients_sparse(expr, model: Model, n: int):
             raise _NotLinearError(f"variable slot {i} outside the model's {n} flat slots")
         terms[i] = terms.get(i, 0.0) + v
 
-    def _walk(root, root_scale=1.0, root_allow_array=False):
-        # ``allow_array`` is True only inside a ``sum(...)`` reduction, where a
+    def _walk(root):
+        # ``total`` is the number of entries the enclosing ``sum(...)`` adds, where a
         # size>1 (sub)expression contributes a single scalar row (its element sum
-        # with a *uniform* scale). Outside a sum, encountering a size>1 array node
+        # with a *uniform* scale, times :func:`_broadcast_count`), and None outside
+        # one. Outside a sum, encountering a size>1 array node
         # in scalar position means the whole body is vector-valued: the algebraic
         # extractor would collapse it to one summed row (C-29), certifying an
         # infeasible point. Refuse instead so extract_lp_data() routes the body to
@@ -632,14 +657,14 @@ def _extract_linear_coefficients_sparse(expr, model: Model, n: int):
         # accumulation into ``terms``/``const`` bit-identical (CLAUDE.md §5 regime 1).
         nonlocal const
 
-        stack: list[tuple[object, float, bool]] = [(root, root_scale, root_allow_array)]
+        stack: list[tuple[object, float, Optional[int]]] = [(root, 1.0, None)]
         while stack:
-            node, scale, allow_array = stack.pop()
+            node, scale, total = stack.pop()
 
             if isinstance(node, Constant):
                 val = node.value
                 if val.ndim == 0 or val.size == 1:
-                    const += scale * float(val.reshape(()))
+                    const += scale * _broadcast_count(node, total) * float(val.reshape(()))
                 else:
                     raise _NotLinearError("Array constant in unexpected position")
                 continue
@@ -647,8 +672,9 @@ def _extract_linear_coefficients_sparse(expr, model: Model, n: int):
             if isinstance(node, Variable):
                 offset = _compute_var_offset(node, model)
                 if node.size == 1:
-                    _add(offset, scale)
-                elif allow_array:
+                    _add(offset, scale * _broadcast_count(node, total))
+                elif total is not None:
+                    scale *= _broadcast_count(node, total)
                     # Inside sum(): sum(scale * x) = scale * Σ x_j (uniform scale).
                     for j in range(node.size):
                         _add(offset + j, scale)
@@ -663,7 +689,7 @@ def _extract_linear_coefficients_sparse(expr, model: Model, n: int):
                 # A chained integer index (`x[k][s]`) names one slot too (#2293).
                 chained = resolve_scalar_slot(node, model)
                 if chained is not None and not isinstance(node.base, Variable):
-                    _add(chained, scale)
+                    _add(chained, scale * _broadcast_count(node, total))
                     continue
                 if isinstance(node.base, Variable):
                     # One resolver for every index form (#1952, the #941 pattern):
@@ -677,18 +703,18 @@ def _extract_linear_coefficients_sparse(expr, model: Model, n: int):
                         raise _NotLinearError(
                             f"non-scalar index {node.index!r} on {node.base.name}"
                         )
-                    _add(slot, scale)
+                    _add(slot, scale * _broadcast_count(node, total))
                     continue
                 raise _NotLinearError(f"IndexExpression on non-variable: {type(node.base)}")
 
             if isinstance(node, BinaryOp):
                 if node.op == "+":
-                    stack.append((node.right, scale, allow_array))
-                    stack.append((node.left, scale, allow_array))
+                    stack.append((node.right, scale, total))
+                    stack.append((node.left, scale, total))
                     continue
                 if node.op == "-":
-                    stack.append((node.right, -scale, allow_array))
-                    stack.append((node.left, scale, allow_array))
+                    stack.append((node.right, -scale, total))
+                    stack.append((node.left, scale, total))
                     continue
                 if node.op == "*":
                     # One side must be a scalar constant for linearity. A size>1 array
@@ -697,11 +723,11 @@ def _extract_linear_coefficients_sparse(expr, model: Model, n: int):
                     # extractor rather than collapsing.
                     if _is_const_expr(node.left):
                         cval = _eval_const(node.left)
-                        stack.append((node.right, scale * cval, allow_array))
+                        stack.append((node.right, scale * cval, total))
                         continue
                     if _is_const_expr(node.right):
                         cval = _eval_const(node.right)
-                        stack.append((node.left, scale * cval, allow_array))
+                        stack.append((node.left, scale * cval, total))
                         continue
                     raise _NotLinearError("Product of two variable expressions")
                 if node.op == "/":
@@ -709,20 +735,20 @@ def _extract_linear_coefficients_sparse(expr, model: Model, n: int):
                         cval = _eval_const(node.right)
                         if cval == 0.0:
                             raise _NotLinearError("Division by a constant that evaluates to 0")
-                        stack.append((node.left, scale / cval, allow_array))
+                        stack.append((node.left, scale / cval, total))
                         continue
                     raise _NotLinearError("Division by variable expression")
                 raise _NotLinearError(f"Non-linear operator: {node.op}")
 
             if isinstance(node, UnaryOp):
                 if node.op == "neg":
-                    stack.append((node.operand, -scale, allow_array))
+                    stack.append((node.operand, -scale, total))
                     continue
                 raise _NotLinearError(f"Non-linear unary op: {node.op}")
 
             if isinstance(node, SumOverExpression):
                 for term in reversed(node.terms):
-                    stack.append((term, scale, allow_array))
+                    stack.append((term, scale, total))
                 continue
 
             if isinstance(node, SumExpression):
@@ -734,15 +760,16 @@ def _extract_linear_coefficients_sparse(expr, model: Model, n: int):
                 # <= b``, a strictly larger feasible set certified as the answer
                 # (#1160). Refuse so ``extract_lp_data()`` routes the body to the
                 # tape/autodiff extractor, which fans it out into one row per
-                # element. Under ``allow_array`` an enclosing reduction already
+                # element. Inside a sum an enclosing reduction already
                 # sums every element with this same uniform scale, and summing a
                 # partial sum's elements is summing the operand's, so the collapse
                 # is exact there and stays allowed.
-                if not allow_array and not sum_is_full_reduction(node):
+                if total is None and not sum_is_full_reduction(node):
                     raise _NotLinearError(
                         "axis-reduced sum in scalar position (vector-valued body); "
                         "routing to the per-component extractor"
                     )
+                scale *= _broadcast_count(node, total)
                 # ``dm.sum(C * x)``: one coefficient per entry. The generic descent
                 # below refuses the array ``C`` (a non-uniform scale), which sent
                 # the vectorized form -- and #1712's ``dm.sum`` fold -- to the
@@ -754,7 +781,7 @@ def _extract_linear_coefficients_sparse(expr, model: Model, n: int):
                     for j in range(coefs.size):
                         _add(offset + j, scale * float(coefs[j]))
                     continue
-                stack.append((node.operand, scale, True))
+                stack.append((node.operand, scale, _static_size(node.operand)))
                 continue
 
             if isinstance(node, MatMulExpression):
@@ -773,6 +800,7 @@ def _extract_linear_coefficients_sparse(expr, model: Model, n: int):
                 if mat.ndim != 1 or len(var.shape) != 1 or mat.shape[0] != var.size:
                     raise _NotLinearError("MatMul returning an array in scalar context")
                 offset = _compute_var_offset(var, model)
+                scale *= _broadcast_count(node, total)
                 for j in range(var.size):
                     _add(offset + j, scale * float(mat[j]))
                 continue
@@ -908,12 +936,12 @@ def _extract_quadratic_terms(expr, model: Model, n: int):
             return resolve_scalar_slot(node, model)
         return None
 
-    def _walk(root, root_scale=1.0, root_allow_array=False):
-        # See _extract_linear_coefficients._walk: ``allow_array`` is True only
-        # inside a sum() reduction, where a size>1 array variable legitimately
-        # collapses to a single scalar term. Outside a sum, an array variable in
-        # scalar position means a vector-valued body that must NOT be collapsed to
-        # one row (C-29) — refuse so the caller routes to the autodiff extractor.
+    def _walk(root):
+        # See _extract_linear_coefficients._walk: ``total`` counts the entries of
+        # the enclosing sum() reduction, where a size>1 array variable legitimately
+        # collapses to a single scalar term, and is None outside one. There, an array
+        # variable in scalar position means a vector-valued body that must NOT be
+        # collapsed to one row (C-29) — refuse so the caller routes to the autodiff extractor.
         #
         # **Iterative, not recursive (#1064).** A ``.nl`` objective is a
         # left-leaning ``((((a+b)+c)+d)+...)`` chain one node deep per term, so a
@@ -935,14 +963,14 @@ def _extract_quadratic_terms(expr, model: Model, n: int):
         # why the order still matters here.)
         nonlocal const
 
-        stack: list[tuple[object, float, bool]] = [(root, root_scale, root_allow_array)]
+        stack: list[tuple[object, float, Optional[int]]] = [(root, 1.0, None)]
         while stack:
-            node, scale, allow_array = stack.pop()
+            node, scale, total = stack.pop()
 
             if isinstance(node, Constant):
                 val = node.value
                 if val.ndim == 0 or val.size == 1:
-                    const += scale * float(val.reshape(()))
+                    const += scale * _broadcast_count(node, total) * float(val.reshape(()))
                 else:
                     raise _NotQuadraticError("Array constant in unexpected position")
                 continue
@@ -950,15 +978,16 @@ def _extract_quadratic_terms(expr, model: Model, n: int):
             if isinstance(node, (Variable, IndexExpression)):
                 idx = _get_var_index(node)
                 if idx is not None:
-                    c[idx] += scale
+                    c[idx] += scale * _broadcast_count(node, total)
                     continue
                 if isinstance(node, Variable) and node.size > 1:
-                    if not allow_array:
+                    if total is None:
                         raise _NotQuadraticError(
                             "Array variable in scalar position (vector-valued body); "
                             "routing to the per-component extractor"
                         )
                     offset = _compute_var_offset(node, model)
+                    scale *= _broadcast_count(node, total)
                     for j in range(node.size):
                         c[offset + j] += scale
                     continue
@@ -966,23 +995,24 @@ def _extract_quadratic_terms(expr, model: Model, n: int):
 
             if isinstance(node, BinaryOp):
                 if node.op == "+":
-                    stack.append((node.right, scale, allow_array))
-                    stack.append((node.left, scale, allow_array))
+                    stack.append((node.right, scale, total))
+                    stack.append((node.left, scale, total))
                     continue
                 if node.op == "-":
-                    stack.append((node.right, -scale, allow_array))
-                    stack.append((node.left, scale, allow_array))
+                    stack.append((node.right, -scale, total))
+                    stack.append((node.left, scale, total))
                     continue
                 if node.op == "*":
                     # Check: const * expr, expr * const, or var * var
                     if _is_const_expr(node.left):
                         cval = _eval_const(node.left)
-                        stack.append((node.right, scale * cval, allow_array))
+                        stack.append((node.right, scale * cval, total))
                         continue
                     if _is_const_expr(node.right):
                         cval = _eval_const(node.right)
-                        stack.append((node.left, scale * cval, allow_array))
+                        stack.append((node.left, scale * cval, total))
                         continue
+                    scale *= _broadcast_count(node, total)
                     # var * var => quadratic term
                     # Q is the Hessian: f = 0.5 x'Qx, so d²(c*xi*xj)/dxi dxj = c,
                     # but d²(c*xi²)/dxi² = 2c. We store the Hessian directly.
@@ -1021,7 +1051,7 @@ def _extract_quadratic_terms(expr, model: Model, n: int):
                         cval = _eval_const(node.right)
                         if cval == 0.0:
                             raise _NotQuadraticError("Division by a constant that evaluates to 0")
-                        stack.append((node.left, scale / cval, allow_array))
+                        stack.append((node.left, scale / cval, total))
                         continue
                     raise _NotQuadraticError("Division by variable expression")
                 if node.op == "**":
@@ -1033,26 +1063,27 @@ def _extract_quadratic_terms(expr, model: Model, n: int):
                         if pval == 2.0:
                             idx = _get_var_index(node.left)
                             if idx is not None:
-                                _qadd(idx, idx, 2.0 * scale)  # x^2 = 0.5 * 2 * x^2
+                                # x^2 = 0.5 * 2 * x^2
+                                _qadd(idx, idx, 2.0 * scale * _broadcast_count(node, total))
                                 continue
                         if pval == 1.0:
-                            stack.append((node.left, scale, allow_array))
+                            stack.append((node.left, scale, total))
                             continue
                         if pval == 0.0:
-                            const += scale
+                            const += scale * _broadcast_count(node, total)
                             continue
                     raise _NotQuadraticError(f"Power with exponent {node.right}")
                 raise _NotQuadraticError(f"Unknown binary op: {node.op}")
 
             if isinstance(node, UnaryOp):
                 if node.op == "neg":
-                    stack.append((node.operand, -scale, allow_array))
+                    stack.append((node.operand, -scale, total))
                     continue
                 raise _NotQuadraticError(f"Non-linear unary op: {node.op}")
 
             if isinstance(node, SumOverExpression):
                 for term in reversed(node.terms):
-                    stack.append((term, scale, allow_array))
+                    stack.append((term, scale, total))
                 continue
 
             if isinstance(node, SumExpression):
@@ -1060,11 +1091,12 @@ def _extract_quadratic_terms(expr, model: Model, n: int):
                 # reduction: array-valued, one row per surviving element, so
                 # descending would fold separate rows into one (#1160) — see the
                 # matching guard in ``_extract_linear_coefficients_sparse``.
-                if not allow_array and not sum_is_full_reduction(node):
+                if total is None and not sum_is_full_reduction(node):
                     raise _NotQuadraticError(
                         "axis-reduced sum in scalar position (vector-valued body); "
                         "routing to the per-component extractor"
                     )
+                scale *= _broadcast_count(node, total)
                 # ``dm.sum(C * x)``: see ``_extract_linear_coefficients_sparse``.
                 affine = affine_array_sum(node)
                 if affine is not None:
@@ -1087,7 +1119,7 @@ def _extract_quadratic_terms(expr, model: Model, n: int):
                             _qadd(offset + r, offset + cc, scale * v)
                             _qadd(offset + cc, offset + r, scale * v)
                     continue
-                stack.append((node.operand, scale, True))
+                stack.append((node.operand, scale, _static_size(node.operand)))
                 continue
 
             if isinstance(node, MatMulExpression):
@@ -1102,6 +1134,7 @@ def _extract_quadratic_terms(expr, model: Model, n: int):
                 if mat.ndim != 1 or len(var.shape) != 1 or mat.shape[0] != var.size:
                     raise _NotQuadraticError("MatMul returning an array")
                 offset = _compute_var_offset(var, model)
+                scale *= _broadcast_count(node, total)
                 for j in range(var.size):
                     c[offset + j] += scale * float(mat[j])
                 continue

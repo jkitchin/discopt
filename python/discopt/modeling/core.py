@@ -1011,10 +1011,12 @@ class Expression:
         ``self.sum(axis) / n``, where ``n`` is the number of elements reduced.
         Requires a statically known shape, since ``n`` has to be a literal in the
         DAG; raises :class:`TypeError` rather than guessing when the shape is not
-        known (a matmul result, a custom call, an indexed container).
+        known (a custom call, an indexed container).
         """
+        from discopt._relax.scalarize import static_shape
+
         self._reject_numpy_reduction_kwargs("mean", dtype, out, kwargs)
-        shape = _known_shape(self)
+        shape = static_shape(self)
         if shape is None:
             raise TypeError(
                 f"mean() needs a statically known shape to divide by, and a "
@@ -1132,7 +1134,9 @@ class Expression:
         required: without one there is no element count to index over, and
         guessing would build a model over the wrong number of terms.
         """
-        shape = _known_shape(self)
+        from discopt._relax.scalarize import static_shape
+
+        shape = static_shape(self)
         if shape is None:
             raise TypeError(
                 f"{caller}() needs a statically known shape to reduce over, and a "
@@ -1283,9 +1287,7 @@ class Expression:
         # deliberately builds ``IndexExpression(base, idx)`` with out-of-range,
         # non-integer, or too-many-index values as lazy nodes that it resolves
         # conservatively later, and must never raise on construction. User-facing
-        # ``x[i]`` typos, by contrast, should fail loudly — but only for the
-        # unambiguous integer cases (a plain int, or a full-arity all-int tuple);
-        # slices, ellipsis, wrong-arity, and non-integer indices stay lenient.
+        # ``x[i]`` typos, by contrast, should fail loudly, as they do in numpy.
         base_shape = _known_shape(self)
         if base_shape is not None and len(base_shape) >= 1:
             err = _integer_index_out_of_range(base_shape, idx)
@@ -1294,7 +1296,13 @@ class Expression:
         joined = _join_integer_index_chain(self, idx)
         if joined is not None:
             return joined
-        return IndexExpression(self, idx)
+        node = IndexExpression(self, idx)
+        if base_shape and node._shape is None:
+            # numpy refuses this index: past the end of an axis, a mask of another
+            # length, too many indices. Evaluators need not: one that clamps read
+            # ``X[:, [3]]`` of three columns as the last of them.
+            np.broadcast_to(np.zeros((), dtype=np.int8), base_shape)[node.index]
+        return node
 
     # ── Shape / length / iteration for array-valued expressions (issue #816) ──
 
@@ -3247,7 +3255,7 @@ class _ObjectArrayOperand(ValueError):
     where an extra ``isinstance`` measured +2.7% at 3.0 sigma.
 
     Subclasses :class:`ValueError` on purpose. ``_wrap`` has many callers besides
-    the operators (``dm.sum``, ``dm.prod``, ``Constraint`` bodies), and an
+    the operators and functions (``Constraint`` bodies, ``dm.if_else``), and an
     uncaught escape from one of those should still read as the ``ValueError`` that
     numpy used to raise there -- just with a message that names the operand
     instead of ``setting an array element with a sequence``.
@@ -3405,6 +3413,32 @@ def _call_over(fn: Callable, member, over):
 # ─────────────────────────────────────────────────────────────
 
 
+def _function(name: str, x: Any) -> Expression:
+    """``name(x)``; of an object array (what :func:`stack` returns), element by element.
+
+    The result is an object array too, as that of an operator is
+    (:func:`_object_array_binop`).
+    """
+    try:
+        arg = _wrap(x)
+    except _ObjectArrayOperand:
+        return cast(Expression, _each_element(lambda e: FunctionCall(name, _wrap(e)), x))
+    return FunctionCall(name, arg)
+
+
+def _is_object_array(x: Any) -> bool:
+    return isinstance(x, np.ndarray) and x.dtype == object
+
+
+def _each_element(fn: Callable[..., Expression], *args: Any) -> np.ndarray:
+    """``fn`` of the elements of ``args``, broadcast against each other as numpy does."""
+    grid = np.broadcast(*(_to_expr_object_array(a) for a in args))
+    out = np.empty(grid.size, dtype=object)
+    for i, row in enumerate(grid):
+        out[i] = fn(*row)
+    return out.reshape(grid.shape)
+
+
 def exp(x: Union[Expression, float]) -> Expression:
     """
     Exponential function.
@@ -3419,7 +3453,7 @@ def exp(x: Union[Expression, float]) -> Expression:
     Expression
         Expression representing ``e**x``.
     """
-    return FunctionCall("exp", _wrap(x))
+    return _function("exp", x)
 
 
 def log(x: Union[Expression, float]) -> Expression:
@@ -3436,7 +3470,7 @@ def log(x: Union[Expression, float]) -> Expression:
     Expression
         Expression representing ``ln(x)``.
     """
-    return FunctionCall("log", _wrap(x))
+    return _function("log", x)
 
 
 def log2(x: Union[Expression, float]) -> Expression:
@@ -3452,7 +3486,7 @@ def log2(x: Union[Expression, float]) -> Expression:
     -------
     Expression
     """
-    return FunctionCall("log2", _wrap(x))
+    return _function("log2", x)
 
 
 def log10(x: Union[Expression, float]) -> Expression:
@@ -3468,7 +3502,7 @@ def log10(x: Union[Expression, float]) -> Expression:
     -------
     Expression
     """
-    return FunctionCall("log10", _wrap(x))
+    return _function("log10", x)
 
 
 def sqrt(x: Union[Expression, float]) -> Expression:
@@ -3484,7 +3518,7 @@ def sqrt(x: Union[Expression, float]) -> Expression:
     -------
     Expression
     """
-    return FunctionCall("sqrt", _wrap(x))
+    return _function("sqrt", x)
 
 
 def sin(x: Union[Expression, float]) -> Expression:
@@ -3500,7 +3534,7 @@ def sin(x: Union[Expression, float]) -> Expression:
     -------
     Expression
     """
-    return FunctionCall("sin", _wrap(x))
+    return _function("sin", x)
 
 
 def cos(x: Union[Expression, float]) -> Expression:
@@ -3516,7 +3550,7 @@ def cos(x: Union[Expression, float]) -> Expression:
     -------
     Expression
     """
-    return FunctionCall("cos", _wrap(x))
+    return _function("cos", x)
 
 
 def tan(x: Union[Expression, float]) -> Expression:
@@ -3532,12 +3566,12 @@ def tan(x: Union[Expression, float]) -> Expression:
     -------
     Expression
     """
-    return FunctionCall("tan", _wrap(x))
+    return _function("tan", x)
 
 
 def atan(x: Union[Expression, float]) -> Expression:
     """Inverse tangent (arctan); image in (-π/2, π/2)."""
-    return FunctionCall("atan", _wrap(x))
+    return _function("atan", x)
 
 
 def atan2(y: Union[Expression, float], x: Union[Expression, float]) -> Expression:
@@ -3596,6 +3630,8 @@ def atan2(y: Union[Expression, float], x: Union[Expression, float]) -> Expressio
         classify_atan2,
     )
 
+    if _is_object_array(y) or _is_object_array(x):
+        return cast(Expression, _each_element(atan2, y, x))
     yw, xw = _wrap(y), _wrap(x)
     cls = classify_atan2(yw, xw)
     rewritten = build_rewrite(cls, yw, xw)
@@ -3609,47 +3645,47 @@ def atan2(y: Union[Expression, float], x: Union[Expression, float]) -> Expressio
 
 def asin(x: Union[Expression, float]) -> Expression:
     """Inverse sine (arcsin); domain [-1, 1]."""
-    return FunctionCall("asin", _wrap(x))
+    return _function("asin", x)
 
 
 def acos(x: Union[Expression, float]) -> Expression:
     """Inverse cosine (arccos); domain [-1, 1]."""
-    return FunctionCall("acos", _wrap(x))
+    return _function("acos", x)
 
 
 def sinh(x: Union[Expression, float]) -> Expression:
     """Hyperbolic sine."""
-    return FunctionCall("sinh", _wrap(x))
+    return _function("sinh", x)
 
 
 def cosh(x: Union[Expression, float]) -> Expression:
     """Hyperbolic cosine."""
-    return FunctionCall("cosh", _wrap(x))
+    return _function("cosh", x)
 
 
 def asinh(x: Union[Expression, float]) -> Expression:
     """Inverse hyperbolic sine."""
-    return FunctionCall("asinh", _wrap(x))
+    return _function("asinh", x)
 
 
 def acosh(x: Union[Expression, float]) -> Expression:
     """Inverse hyperbolic cosine (x >= 1)."""
-    return FunctionCall("acosh", _wrap(x))
+    return _function("acosh", x)
 
 
 def atanh(x: Union[Expression, float]) -> Expression:
     """Inverse hyperbolic tangent (-1 < x < 1)."""
-    return FunctionCall("atanh", _wrap(x))
+    return _function("atanh", x)
 
 
 def erf(x: Union[Expression, float]) -> Expression:
     """Gauss error function."""
-    return FunctionCall("erf", _wrap(x))
+    return _function("erf", x)
 
 
 def log1p(x: Union[Expression, float]) -> Expression:
     """Numerically stable log(1 + x) (x > -1)."""
-    return FunctionCall("log1p", _wrap(x))
+    return _function("log1p", x)
 
 
 def expm1(x: Union[Expression, float]) -> Expression:
@@ -3659,7 +3695,7 @@ def expm1(x: Union[Expression, float]) -> Expression:
     ``exp(x)`` is rounded near 1 before the subtraction. Use ``expm1`` where a
     model scales or cancels that difference.
     """
-    return FunctionCall("expm1", _wrap(x))
+    return _function("expm1", x)
 
 
 def tanh(x: Union[Expression, float]) -> Expression:
@@ -3676,7 +3712,7 @@ def tanh(x: Union[Expression, float]) -> Expression:
     Expression
         Expression representing ``tanh(x)``.
     """
-    return FunctionCall("tanh", _wrap(x))
+    return _function("tanh", x)
 
 
 def sigmoid(x: Union[Expression, float]) -> Expression:
@@ -3693,7 +3729,7 @@ def sigmoid(x: Union[Expression, float]) -> Expression:
     Expression
         Expression representing ``sigmoid(x)``, valued in ``(0, 1)``.
     """
-    return FunctionCall("sigmoid", _wrap(x))
+    return _function("sigmoid", x)
 
 
 def softplus(x: Union[Expression, float]) -> Expression:
@@ -3712,7 +3748,7 @@ def softplus(x: Union[Expression, float]) -> Expression:
     Expression
         Expression representing ``softplus(x)``, always positive.
     """
-    return FunctionCall("softplus", _wrap(x))
+    return _function("softplus", x)
 
 
 def xlogx(x: Union[Expression, float]) -> Expression:
@@ -3769,7 +3805,7 @@ def xlogx(x: Union[Expression, float]) -> Expression:
     >>> y = m.continuous("y", lb=0.0, ub=1.0)
     >>> m.minimize(dm.xlogx(y) + dm.xlogx(1 - y))   # binary entropy
     """
-    return FunctionCall("entropy", _wrap(x))
+    return _function("entropy", x)
 
 
 def abs_(x: Union[Expression, float]) -> Expression:
@@ -3787,7 +3823,7 @@ def abs_(x: Union[Expression, float]) -> Expression:
     -------
     Expression
     """
-    return FunctionCall("abs", _wrap(x))
+    return _function("abs", x)
 
 
 def sign(x: Union[Expression, float]) -> Expression:
@@ -3803,7 +3839,7 @@ def sign(x: Union[Expression, float]) -> Expression:
     -------
     Expression
     """
-    return FunctionCall("sign", _wrap(x))
+    return _function("sign", x)
 
 
 def _refuse_unrepresentable(name: str):
@@ -3930,6 +3966,8 @@ def minimum(*args: Union[Expression, float]) -> Expression:
     >>> dm.minimum(x, y, z, w)          # one balanced tree, 2 deep
     >>> dm.minimum(*[c[i] * x[i] for i in range(n)])
     """
+    if len(args) > 1 and any(_is_object_array(a) for a in args):
+        return cast(Expression, _each_element(minimum, *args))
     return _balanced_minmax_fold("min", _minmax_operands("min", args))
 
 
@@ -3948,6 +3986,8 @@ def maximum(*args: Union[Expression, float]) -> Expression:
     --------
     Expression.max : the largest element *of one shaped expression*.
     """
+    if len(args) > 1 and any(_is_object_array(a) for a in args):
+        return cast(Expression, _each_element(maximum, *args))
     return _balanced_minmax_fold("max", _minmax_operands("max", args))
 
 
@@ -4236,6 +4276,18 @@ def custom(fn: Callable, *, name: Optional[str] = None) -> Callable:
 # ─────────────────────────────────────────────────────────────
 
 
+def _sum_of_elements(x: np.ndarray, axis: Any) -> Expression:
+    """``sum(x, axis)`` of an object array: an expression, or an object array of them."""
+    over = sum_axes(axis, x.ndim)
+    kept = tuple(k for k in range(x.ndim) if k not in over)
+    out = np.empty(tuple(x.shape[k] for k in kept), dtype=object)
+    lines = x.transpose(kept + over)
+    for at in np.ndindex(out.shape):
+        terms = [_wrap(t) for t in lines[at].flat] if over else [_wrap(lines[at])]
+        out[at] = _sum_of_terms(terms) if terms else _wrap(0.0)
+    return cast(Expression, out if kept else out[()])
+
+
 def sum(
     x: Union[Expression, list, Callable],
     *,
@@ -4285,6 +4337,8 @@ def sum(
         # list/tuple/generator of terms: dm.sum(x[i] for i in S)
         terms = [_wrap(t) for t in x]
         return _sum_of_terms(terms)
+    if _is_object_array(x):
+        return _sum_of_elements(x, axis)
     return _sum_along(_wrap(x), axis)
 
 
@@ -4537,6 +4591,8 @@ def prod(x: Union[Expression, list, Callable], *, over: Optional[Sequence] = Non
     if isinstance(x, list) or _is_term_iterable(x):
         terms = [_wrap(t) for t in x]
         return _multiply_terms(terms)
+    if _is_object_array(x):
+        return _multiply_terms([_wrap(t) for t in x.flat]) if x.size else _wrap(1.0)
     return FunctionCall("prod", _wrap(x))
 
 
@@ -4562,7 +4618,9 @@ def _to_expr_object_array(a) -> np.ndarray:
     if isinstance(a, np.ndarray):
         return a if a.dtype == object else a.astype(object)
     if isinstance(a, Expression):
-        s = _known_shape(a)
+        from discopt._relax.scalarize import static_shape
+
+        s = static_shape(a)
         if s is None:
             raise TypeError(
                 "concatenate()/stack() need expressions with a statically known "
@@ -4653,6 +4711,19 @@ def _objective_poles_or_none(model: "Model") -> list:
         return []
 
 
+def _as_one_expression(x: np.ndarray) -> Expression:
+    """An object array of scalar expressions as one array-valued expression.
+
+    Element ``i`` times the array that is 1 there and 0 elsewhere, added up.
+    """
+    terms = []
+    for at, element in np.ndenumerate(x):
+        unit = np.zeros(x.shape)
+        unit[at] = 1.0
+        terms.append(BinaryOp("*", Constant(unit), _wrap(element)))
+    return _sum_of_terms(terms)
+
+
 def norm(x: Expression, ord: Union[int, float, str] = 2) -> Expression:
     """
     Vector norm.
@@ -4723,7 +4794,11 @@ def norm(x: Expression, ord: Union[int, float, str] = 2) -> Expression:
                 "||x||_inf <= ||x||_p <= ||x||_1, which hold only for p >= 1)"
             )
         suffix = str(ord)
-    return FunctionCall(f"norm{suffix}", _wrap(x))
+    from discopt._relax.scalarize import static_shape
+
+    x = _as_one_expression(x) if _is_object_array(x) else _wrap(x)
+    # The norm of a number is its absolute value, for every order (as in numpy).
+    return abs(x) if static_shape(x) == () else FunctionCall(f"norm{suffix}", x)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -4803,6 +4878,8 @@ class Constraint:
             "using one in a boolean context (if/while/assert, 'in', bool()) is "
             "almost always a mistake. Add it with m.subject_to(...); to test an "
             "expression's identity use 'is' or a set/dict keyed by the object. "
+            "A numpy array of expressions (np.array([x, y]), dm.stack, dm.concatenate) "
+            "cannot be compared as a whole: add one constraint for each entry. "
             "If you wrote no such test, an array library on the left of the operator "
             "may have (df @ x, xarray * x, masked >= x): convert it with .to_numpy() "
             "(or np.asarray), or put the discopt expression first."
@@ -7051,6 +7128,18 @@ _FALSE_PRIMAL_ERROR = (
     "the incumbent the solver returned is infeasible in the original "
     "model (false-primal guard, #772); it was withheld"
 )
+
+
+def _require_row(method: str, row: Any) -> None:
+    """Refuse a row annotation given anything but one constraint or its name.
+
+    A list would be recorded under its own ``id`` and mark nothing.
+    """
+    if not isinstance(row, (Constraint, str)):
+        raise TypeError(
+            f"{method} takes one Constraint or the name of one, got {type(row).__name__}; "
+            "call it once for each row."
+        )
 
 
 def _withhold_false_primal(result: "SolveResult", error: str = _FALSE_PRIMAL_ERROR) -> None:
@@ -9958,19 +10047,21 @@ class Model:
         base = getattr(var, "base", None)
         if isinstance(base, Variable):
             return base.name
-        try:
+        cause: Optional[Exception] = None
+        if isinstance(var, Expression):
             from discopt._relax.gdp_reformulate import _collect_variables
 
-            names = list(_collect_variables(var).keys())
-        except Exception:
-            names = []
-        if len(names) == 1:
-            return names[0]
+            try:
+                names = list(_collect_variables(var))
+            except Exception as exc:  # a malformed node; told as the cause below
+                names, cause = [], exc
+            if len(names) == 1:
+                return names[0]
         raise TypeError(
             f"Cannot resolve a decomposition variable from {var!r}; pass a Variable "
             "(e.g. model.first_stage(y)). Staging is per whole variable, so an "
             "expression spanning zero or multiple variables is ambiguous."
-        )
+        ) from cause
 
     def set_stage(self, var: "Variable", stage: int) -> "Model":
         """Tag a variable with a decomposition stage.
@@ -10075,7 +10166,7 @@ class Model:
         explicitly to override it — most usefully to push a row that touches only
         shared columns onto the border deliberately.
 
-        Accepts the :class:`Constraint` object returned by :meth:`subject_to`, or
+        Accepts the :class:`Constraint` object given to :meth:`subject_to`, or
         its name. Rows added through the fast builder path
         (:meth:`add_linear_constraints`) are materialized fresh on every read, so
         their object identity does not survive; declare those **by name**.
@@ -10087,6 +10178,7 @@ class Model:
                 f"got dtype {ids.dtype}."
             )
         labels = np.ascontiguousarray(ids, dtype=np.int64).reshape(-1)
+        _require_row("set_constraint_block", constraint)
         if isinstance(constraint, str):
             self._block_labels_con[constraint] = labels
             return self
@@ -10108,13 +10200,13 @@ class Model:
         :func:`from_mps` and :func:`from_lp` name their blocks by sense: ``"le"``,
         ``"ge"`` and ``"eq"``.
         """
+        _require_row("mark_coupling", constraint)
         if isinstance(constraint, str):
             self._coupling_keys.add(constraint)
         else:
             self._coupling_keys.add(id(constraint))
-            cname = getattr(constraint, "name", None)
-            if cname:
-                self._coupling_keys.add(cname)
+            if constraint.name:
+                self._coupling_keys.add(constraint.name)
         return self
 
     def analyze_decomposition(self):
@@ -17936,7 +18028,7 @@ def _attach_repr_initial_point(m: Model, rep) -> None:
     m._initial_point = keyed
 
 
-def from_nl(path: str) -> Model:
+def from_nl(path: Union[str, _os.PathLike[str]]) -> Model:
     """
     Import a model from AMPL .nl format.
 
@@ -17945,7 +18037,7 @@ def from_nl(path: str) -> Model:
 
     Parameters
     ----------
-    path : str
+    path : str or os.PathLike
         Path to the ``.nl`` file.
 
     Returns
@@ -17967,6 +18059,7 @@ def from_nl(path: str) -> Model:
     # Digest the bytes BEFORE parsing: if the file changes in between, the digest
     # describes the old content, and the solver's check below then refuses the file
     # rather than accepting a parse of something else.
+    path = os.fspath(path)
     source_digest = nl_file_sha256(path)
     nl_repr = parse_nl_file(path)
 

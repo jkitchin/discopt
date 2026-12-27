@@ -32598,3 +32598,68 @@ Before the budgets of section 272 `tricp` and `kall_diffcircles_10` were proved 
 ### 274.5 Not measured
 
 The full corpus was not run again, so the number of models that SCIP proves and discopt does not is still the 75 of `86e3903`. The panel of 274.3 was not repeated after the rebase on `fafc96c` (#2934), which changes the routes of LPs and geometric programs; the 24 and the tests were.
+
+## 275. Terms with kinks are solved in their epigraph form (2026-12-27)
+
+Adversarial testing found convex models with `abs`, `max` or `min` that took 6 to 12 s, or ended without a certificate, for want of a local solve that converges. `sum((A x - b)**2) + 3 sum(|x|)` over five or six variables is one.
+
+**Cause.** An interior-point method does not converge to a minimizer at a kink, and there is where the minimizer of a lasso lies. It runs to its limit of 3,000 iterations, 0.6 s each time. A continuous convex model did that 15 times and went on to
+the spatial search. In the Rust crate every local solve of the tree did it. The crate also writes `max(a, b)` as `(a + b + |a - b|)/2`, which is not convex as written where `a` or `b` is a convex function that is not linear: such a model was not
+proven convex, and its relaxation is weak.
+
+**What changed.**
+
+- *Python, continuous and convex* (`DISCOPT_KINK_EPIGRAPH`, default ON). `solver.py::_kink_epigraph_solve` solves the model that `nonsmooth.epigraph` makes, with `t >= u, t >= -u` for `|u|`, and checks the point on the model as given.
+  It answers only if every such term lifts and the lifted model is itself proven convex. The rows of `|x**2|` would not be. `nonsmooth.epigraph` now also lifts within functions that rise (`exp(|u|)`, `(|u| + 1)**3`) and the norms 1 and infinity.
+- *Multipliers at an incumbent* come from the same form.
+- *Crate, local solves* (`kinks.rs`). A kink in a position where it is wanted small, or large for `min`, gets a column and its rows in the local solver's copy of the model. This changes points only, which are judged on the model as before.
+- *Crate, the model itself* (`rewrite.rs`). A `max` or `min` with a piece that is not linear, or with more than two pieces, gets a column and a row for each piece, in such positions only. This changes bounds. The rewrite is exact: the best value of
+  the column is the value of the term. `max` and `min` of two linear pieces and `abs` keep their form.
+
+**Panel.** No `.nl` file in this repository has such a term (0 of 182), so the in-repo corpus is unchanged by construction and says nothing. The panel is 500 random models of 1 to 6 variables, a third of them integers, in five kinds: convex, with sines
+and a product, with the kinks in rows, with nested kinks, and with products of kinks. The limit is 10 s. The tree before these changes ran the first 160.
+
+| 160 models | certified | wall, s | median, s |
+|---|---|---|---|
+| before | 137 | 670 | 3.37 |
+| after | 159 | 31 | 0.06 |
+
+No certificate is lost, and where both sides certify they agree. Of all 500, 499 are certified. On the 487 for which sampling found a feasible point, no bound passes its value and no objective is worse than it. The one left open (seed 86, sines and a
+product) is open on both sides.
+
+The table is from before #2934 made one local solve of the crate the first route of a continuous convex model (section 269). That solve gives its point with such terms too, and the bound from its multipliers where the kinks do not hold the solution. Where they do it leaves the model open and the Python route above answers. The 160 models again after that merge: 159 certified in 37 s beside a test run, the same one open.
+
+**The switch, and nonconvex models.** `DISCOPT_KINK_EPIGRAPH=0` turns the form off on both sides, the crate's included, so the two can be compared in one build. The rewrite of the crate also reaches its nonconvex search, for which the panel above has one kind in five. So 160 more were made with a sine, a product of variables, and a `max` and a `min` whose pieces are themselves not convex, in the objective or in two rows. Limit 10 s, one build, both sides beside other work:
+
+| | certified, on | certified, off | wall, on, s | wall, off, s | median, on, s | median, off, s |
+|---|---|---|---|---|---|---|
+| 160 nonconvex models | 160 | 103 | 38 | 754 | 0.09 | 3.18 |
+| the 160 models above | 159 | 137 | 31 | 635 | 0.06 | 3.02 |
+
+No certificate is lost, no two disagree, and no model takes more than twice as long. No bound of either side passes a sampled feasible point.
+
+**What is left.** A kink where it is wanted large, such as `min -|x|`, has no such form. It keeps its branch, and a local solve there can still stall.
+
+## 276. A registered function no longer keeps a model from the Rust crate (2026-12-27)
+
+`dm.register_function` names a composite, and the Python relaxation layer gives it one envelope (#1248). When the crate became the default search (#2610), a model with such a term was left to the Python tree, because the crate sees only the terms of the definition. That was a guess about which side is faster. Measured on the family the feature was made for, the Redlich-Kister binary `x(1-x)(L0 + L1(2x-1)) + RT(x ln x + (1-x) ln(1-x))`, as a sum over `n` variables with one linear row for `n > 1`, limit 20 s:
+
+| `n` | `(L0, L1, RT)` | terms, crate | named, Python tree |
+|---|---|---|---|
+| 1 | (3, 0, 1) | 31 nodes, 0.12 s | 35 nodes, 0.64 s |
+| 1 | (3, 1.5, 1) | 19 nodes, 0.04 s | 15 nodes, 0.25 s |
+| 1 | (8, -4, 1) | 15 nodes, 0.03 s | 25 nodes, 0.31 s |
+| 1 | (20000, 5000, 8314) | 23 nodes, 0.03 s | 19 nodes, 0.24 s |
+| 2 | (3, 0, 1) | 47 nodes, 0.06 s | 87 nodes, 0.90 s |
+| 2 | (3, 1.5, 1) | 59 nodes, 0.06 s | 247 nodes, 2.18 s |
+| 2 | (8, -4, 1) | 15 nodes, 0.04 s | 95 nodes, 0.96 s |
+| 2 | (20000, 5000, 8314) | 53 nodes, 0.04 s | 279 nodes, 2.49 s |
+| 5 | (3, 0, 1) | 12,309 nodes, 5.9 s | open at 20 s |
+| 5 | (3, 1.5, 1) | 9,033 nodes, 4.5 s | open at 20 s |
+| 5 | (8, -4, 1) | 415 nodes, 0.25 s | open at 20 s |
+
+Of 60 random models with other composites, 6 were certified with the terms written out and open at 10 s with the name.
+
+The table is from before #2925 (section 274) changed the search. After it the three rows of `n = 5` take 10,887, 17,349 and 2,001 nodes (5.4, 12.5 and 1.9 s), with the name and without it.
+
+The crate now gets the model in both cases, so a named term is the same search, node for node, as its definition. The claim that the name reduces the node count (1.1x to 1.5x, in the docstring of `test_1248_register_function.py`) holds for the Python tree at `n = 1` in two of four rows. Whether an envelope of the whole composite would help inside the crate was not measured.

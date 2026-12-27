@@ -249,13 +249,13 @@ def test_newaxis_rows_match_numpy(build, expected):
 
 
 def test_unsupported_index_is_refused_by_name():
-    """Advanced (array) indexing has no IndexSpec form: refused with a message
-    naming it, not pyo3's bare integer-conversion error."""
+    """An index with no IndexSpec form is refused with a message naming it, not
+    pyo3's bare integer-conversion error."""
     from discopt.modeling.core import IndexExpression
 
     m = dm.Model("adv")
     x = m.continuous("x", shape=(3,), lb=0, ub=1)
-    m.minimize(dm.sum(IndexExpression(x, (np.array([0, 2]),))))
+    m.minimize(dm.sum(IndexExpression(x, (1.0,))))
     with pytest.raises(TypeError, match="unsupported index component"):
         model_to_repr(m)
 

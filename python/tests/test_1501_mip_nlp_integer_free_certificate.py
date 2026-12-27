@@ -263,8 +263,9 @@ def test_warm_start_is_completed_for_the_lifted_columns(monkeypatch):
         )
     assert r.status == "optimal" and r.gap_certified
     assert r.objective == pytest.approx(0.0, abs=1e-6)
-    # Two declared columns, two aux columns (one per |.|).
-    assert seen == [(2, 4)]
+    # Two declared columns, two aux columns (one per |.|): for the start, and again for
+    # the solution, whose multipliers come from the lifted model too.
+    assert seen == [(2, 4), (2, 4)]
 
 
 @pytest.mark.parametrize("method, profile", _ALL_METHODS)
