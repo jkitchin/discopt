@@ -77,13 +77,12 @@ result = m.solve(
 | `rust-geometric` | geometric program, in the logarithms of the variables |
 | `rust-spatial` | everything else: spatial branch and bound |
 
-The older routes in `solve_model` (`native-spatial`, `spatial-bb`, `nlp-bb`, `native-milp`, ...) run when:
-- an option is set that the Rust solver does not take. It takes `time_limit`, `gap_tolerance`, `abs_gap_tolerance`, `max_nodes`, `initial_solution`/`initial_point`, `warm_start` and `debug`; `_CRATE_HONOURS` has the list. `rlt=True`, `psd_cuts=True`, `cutting_planes=True`, `threads=4`, `nlp_bb=...` and `gdp_method="hull"` all change the engine, so a comparison with and without one compares two solvers;
-- `deterministic=True` is set. It is NOT the default: it replaces the wall-clock budgets inside the search by work budgets, so that two runs do the same;
-- a `DISCOPT_*` variable steers them (any `DISCOPT_HEUR_*`, for example);
-- the Rust solver declines the model (a term it has no relaxation for) or ends without an answer.
+The Python routes in `solve_model` (`spatial-bb`, `nlp-bb`, `native-milp`, ...) run when:
+- an option is set that the Rust solver does not take. It takes `time_limit`, `gap_tolerance`, `abs_gap_tolerance`, `max_nodes`, `initial_solution`/`initial_point`, `warm_start`, `debug`, `threads` and `deterministic`; `_CRATE_HONOURS` has the list. `rlt=True`, `psd_cuts=True`, `cutting_planes=True`, `nlp_bb=...` and `gdp_method="hull"` all change the engine, so a comparison with and without one compares two solvers;
+- a `SolverTuning` is in scope;
+- the Rust solver cannot represent the model (`dm.custom`, `dm.external`, a native complementarity pair, no objective).
 
-`solver="rust"` pins the Rust solver (route `rust: ...`), and ignores the options it does not know. `solver="bb"`, or `DISCOPT_<CLASS>_CRATE=0` for one class (`DISCOPT_SPATIAL_CRATE=0`), keeps to the older routes. Use these two to see whether a fault belongs to one engine.
+The Rust solver's answer is final: a model it leaves open is not searched again in Python. `solver="rust"` pins the Rust solver (route `rust: ...`), and ignores the options it does not know. `solver="bb"` keeps to the Python routes. Use these two to see whether a fault belongs to one engine.
 
 ## Context: Crucible Knowledge Base
 

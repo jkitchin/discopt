@@ -187,13 +187,11 @@ So `worker.js` also sets
 
 ```js
 os.environ["DISCOPT_LP_MILP_BACKEND"] = "rust"
-os.environ["DISCOPT_CONVEX_MINLP_ROUTE"] = "0"
 ```
 
-The first is discopt's documented opt-out from the #1229 HiGHS route, selecting the
-certified in-house Rust simplex; the second turns off the convex-MINLP OA route, whose
-master is always HiGHS (performance-plan §25.13), so a convex MINLP takes the default
-spatial path. The consequence worth knowing: **the LP and MILP numbers
+That is discopt's documented opt-out from the #1229 HiGHS route, selecting the
+certified in-house Rust simplex. (It also set `DISCOPT_CONVEX_MINLP_ROUTE=0`, whose OA
+master was HiGHS, until that route was deleted on 2026-12-27.) The consequence worth knowing: **the LP and MILP numbers
 this page prints come from the Rust simplex, not from HiGHS.** Both are certified, and
 `python/tests/test_wasm_examples.py` runs the examples with that variable set and with
 the three modules made unimportable, so the page's environment is the tested one.

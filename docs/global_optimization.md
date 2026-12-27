@@ -321,20 +321,16 @@ a local solve, or it does not at all, and then the route begins with `lagrangian
 ### What it honours, and what makes it step aside
 
 These arguments keep a model with the Rust solver: `time_limit`, `gap_tolerance`,
-`abs_gap_tolerance`, `max_nodes`, `initial_solution`, `warm_start` and `debug`. So do those
+`abs_gap_tolerance`, `max_nodes`, `initial_solution`, `warm_start`, `debug`, `threads` and
+`deterministic`. So do those
 that only add to the result or its checks, such as `validate`.
 
 **Any other option of `solve` that differs from its default makes it step aside**, because
-the option belongs to one of the other engines: `threads=2`, `rlt=True`,
+the option belongs to one of the other engines: `rlt=True`,
 `strategy="depth_first"`, `nlp_solver="ipopt"`, `pounce_options={...}`, `gdp_method="hull"`,
-`nlp_bb=True`, `heuristics={...}`, `deterministic=True`, a `SolverTuning`, a callback. An
+`nlp_bb=True`, `heuristics={...}`, a `SolverTuning`, a callback. An
 option changes the engine, then, and not only the thing it is named after. Compare
 `algorithm_route` before you put a change in time or in nodes down to the option.
-
-A `DISCOPT_*` environment variable that belongs to an engine does the same for the models of
-that engine, also when it is set to its default: any `DISCOPT_LP_*` variable for an LP or a
-MILP (`DISCOPT_LP_ENGINE=highs` runs HiGHS), `DISCOPT_CONVEX_MINLP_ROUTE` for a convex model
-with integers, `DISCOPT_NATIVE_SPATIAL_KERNEL` or any `DISCOPT_HEUR_*` for a nonconvex one.
 
 It also leaves a model that it cannot represent, such as one with a `dm.custom` or
 `dm.external` block, and a continuous one with declared blocks (`set_block`), which its local
@@ -342,20 +338,20 @@ solve does not use.
 
 ### What happens then
 
-The engines behind it take the model, each with its own certificate:
+The engines in Python take the model, each with its own certificate:
 
 | Model | Next engine | `algorithm_route` begins with |
 |---|---|---|
 | LP | the same simplex, called from Python; HiGHS if it gives no answer | `rust-lp: discopt LP solve` |
 | MILP | the same MILP engine, called from Python; HiGHS if it gives no answer | `native-milp` |
-| convex, with integers | LP/NLP branch and bound, or NLP branch and bound | `mip-nlp/lp_nlp_bb`, `nlp-bb`, `miqp-bb` |
-| convex, continuous | one POUNCE solve | `convex-nlp`, `convex-qp` |
-| geometric program | the log-space reformulation in Python | `gp` |
-| nonconvex | the native spatial kernel, or the search in Python for options that the kernel does not have | `native-spatial`, `spatial-bb` |
+| convex QP / MIQP | POUNCE, or a convex MIQP branch and bound | `convex-qp`, `miqp-bb` |
+| any other nonlinear model | the spatial branch and bound in Python | `spatial-bb` |
 
-The same engines go on when the Rust solver ends before its time without an answer: with
-nothing found, with a point and no bound, or, for a linear or convex model, with a gap
-that is still open. The point and the bound that it had are kept where they are the better ones.
+An explicit `solver=` (`mip-nlp`, `gp`, `amp`, ...) or `nlp_bb=True` runs that engine instead.
+
+When the Rust solver takes a model, its answer is final: a model it leaves open (a time
+limit with a gap, a point and no bound) comes back as it left it, and no Python engine
+searches after it.
 
 ### Choosing it yourself
 
@@ -364,24 +360,6 @@ that is still open. The point and the bound that it had are kept where they are 
   warning, but `threads` and `gdp_method` (`"big-m"`, `"hull"`, `"mbigm"`, `"auto"`) work, and so does
   the limit `max_nodes`, which is 100,000 here unless you set it. The route begins with `rust: discopt-solver`.
 - `model.solve(solver="bb")` skips it and runs the branch and bound behind it.
-- One environment variable per class sends that class to the next engine:
-
-  | Class | Switch |
-  |---|---|
-  | LP | `DISCOPT_LP_CRATE=0` |
-  | MILP | `DISCOPT_LINEAR_CRATE=0` |
-  | convex, with integers | `DISCOPT_CONVEX_CRATE=0` |
-  | convex, continuous | `DISCOPT_CONTINUOUS_CRATE=0` |
-  | geometric program | `DISCOPT_GEOMETRIC_CRATE=0` |
-  | declared logic | `DISCOPT_LOGIC_CRATE=0` |
-  | nonconvex | `DISCOPT_SPATIAL_CRATE=0` |
-
-  They are for comparing two engines on one model, and a way out if the default fails on yours:
-
-  ```bash
-  DISCOPT_SPATIAL_CRATE=0 python my_model.py
-  ```
-
 ```python
 import discopt.modeling as dm
 
@@ -394,8 +372,8 @@ m.subject_to(x - y >= -3.0)
 
 print(m.solve().algorithm_route)
 # rust-spatial: discopt-solver
-print(m.solve(threads=2).algorithm_route)
-# native-spatial: discopt Rust spatial branch-and-bound kernel
+print(m.solve(strategy="depth_first").algorithm_route)
+# spatial-bb: discopt spatial branch and bound (Python tree)
 print(m.solve(solver="rust").algorithm_route)
 # rust: discopt-solver, spatial
 ```
