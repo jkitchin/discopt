@@ -268,7 +268,7 @@ fn a_solve_without_a_bound_is_explained() {
     let stuck = |nodes: i32| {
         let mut m = load("ex8_5_3");
         m.set_option("max_nodes", nodes).unwrap();
-        m.set_option("open_sides", false).unwrap();
+        m.set_option("open_sides", 0).unwrap();
         m
     };
     let mut m = stuck(60);
