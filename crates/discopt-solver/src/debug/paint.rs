@@ -303,7 +303,11 @@ mod tests {
         let want = "  x\\u{1b}[2J\\u{1b}]0;mine\\u{7}\\n\\u{9b}31m\\u{202e}é 1";
         assert_eq!(line.plain(), want);
         let seen = line.painted(Depth::True);
-        assert_eq!(seen.matches('\x1b').count(), 2, "its own color, and the end of it");
+        assert_eq!(
+            seen.matches('\x1b').count(),
+            2,
+            "its own color, and the end of it"
+        );
     }
 
     #[test]

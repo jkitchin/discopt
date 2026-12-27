@@ -483,7 +483,8 @@ fn a_point_is_read_by_the_names_of_the_model() {
     let sum = x.iter().fold(zero, |s, &x| s + x);
     m.add_constraint(7.0, sum.clone(), f64::INFINITY).unwrap();
     let odd = x[0] * x[1] + 3.0 * (x[2] * x[3]) + sum;
-    m.set_objective(crate::ObjectiveSense::Minimize, odd).unwrap();
+    m.set_objective(crate::ObjectiveSense::Minimize, odd)
+        .unwrap();
     let good = "inject a b=0 x=1 = 0 x= 8 y[0, 1] =0";
     let twice = "inject a b=0 a b=1 x=1=0 x=8 y[0, 1]=0";
     let says = [
@@ -497,7 +498,11 @@ fn a_point_is_read_by_the_names_of_the_model() {
     let (out, heard) = talk(&mut m, &says, Debug::steer);
     let told = |command: &str| text(answer(&heard, command));
     assert_eq!(answer(&heard, good)["ok"], true, "{}", told(good));
-    assert!(told(twice).contains("a b is given twice"), "{}", told(twice));
+    assert!(
+        told(twice).contains("a b is given twice"),
+        "{}",
+        told(twice)
+    );
     assert!(told("inject c d=1").contains("no variable \"c d\""));
     assert!(told("inject 7").contains("is not NAME=VALUE"));
     assert!(told("inject x=1=nan").contains("x=1 needs a finite value"));
@@ -682,7 +687,11 @@ fn time_stands_still_at_a_pause() {
     }
     assert!(seen >= 6, "{seen}: {heard:#?}");
     // Six commands of 0.3 s each are not in it.
-    assert!(last <= out.time.as_secs_f64() + 0.1, "{last} {:?}", out.time);
+    assert!(
+        last <= out.time.as_secs_f64() + 0.1,
+        "{last} {:?}",
+        out.time
+    );
 }
 
 /// A script that runs itself, or two that run each other, end with an error. One that runs
@@ -700,7 +709,10 @@ fn a_script_does_not_run_itself() {
     let bad = heard.iter().filter(|e| e["ok"] == false);
     let bad: Vec<String> = bad.map(text).collect();
     assert_eq!(bad.len(), 2, "{bad:?}");
-    assert!(bad.iter().all(|b| b.contains("would run itself")), "{bad:?}");
+    assert!(
+        bad.iter().all(|b| b.contains("would run itself")),
+        "{bad:?}"
+    );
     let did = |what: &str| heard.iter().filter(|e| e["command"] == what).count();
     assert_eq!((did("print gap"), did("print bound")), (2, 2));
 
@@ -887,4 +899,32 @@ fn a_file_that_is_not_written_is_reported() {
     let left = report.lock().unwrap();
     assert_eq!(left.unwritten.len(), 2, "{left:?}");
     assert!(left.unwritten.iter().all(|w| w.contains("no-such-folder")));
+}
+
+/// A term can be the furthest because its function has no value where the relaxation is, as
+/// `1/x` at 0. That is an infinite distance, and two of them made the average "nan".
+#[test]
+fn a_term_without_a_value_leaves_the_average_of_the_others() {
+    let gap = |column, truth| super::event::Gap {
+        column,
+        at: vec![],
+        value: 1.0,
+        truth,
+    };
+    let node = |a, b| super::event::Node {
+        gaps: vec![gap(4, a), gap(7, b)],
+        ..Default::default()
+    };
+    let mut s = super::record::Search::default();
+    s.nodes = vec![
+        node(None, None),
+        node(Some(3.0), None),
+        node(Some(5.0), None),
+    ];
+    let worst = s.worst();
+    assert_eq!((worst[0].column, worst[0].mean), (4, 3.0));
+    assert_eq!(worst[0].off(), "3 off on average");
+    assert_eq!(worst[0].most, f64::INFINITY);
+    assert_eq!((worst[1].column, worst[1].mean), (7, f64::INFINITY));
+    assert!(worst[1].off().contains("without a value"));
 }

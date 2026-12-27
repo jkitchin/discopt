@@ -1027,9 +1027,9 @@ impl Session {
         }
         if let Some(w) = s.worst().iter().find(|w| w.column == c) {
             lines.push(Line::new().dim("  so far: ").text(format!(
-                "the furthest in {}, {} away on average where it was among the worst, {} at most",
+                "the furthest in {}, {} where it was among the worst, {} at most",
                 count(w.first, "node"),
-                num(w.mean),
+                w.off(),
                 num(w.most)
             )));
             data["worst_in"] = json!(w.first);
