@@ -268,9 +268,30 @@ fn audit(spec: &Spec, c: &Claim, gaps: (f64, f64), proof: &[Vec<f64>], out: &mut
             };
             (0..x.len()).any(|k| near(k, 4.0) || near(k, -4.0))
         };
+        // The solver keeps a point if a move of 1e-6 of itself repairs its rows, and next to the
+        // end of a domain only the end may do: `asin(t) <= -1.5708` at `t = 1e-9 - 1`.
+        let end = || {
+            let after = |k: usize, by: f64| {
+                let mut y = x.clone();
+                y[k] += by * y[k].abs();
+                spec.violation(&y, false)
+            };
+            let one = |k: usize, far: f64| {
+                let (mut inside, mut outside) = (0.0, far);
+                after(k, far) == f64::INFINITY
+                    && (0..60).any(|_| {
+                        let by = 0.5 * (inside + outside);
+                        let v = after(k, by);
+                        *(if v == f64::INFINITY { &mut outside } else { &mut inside }) = by;
+                        v <= POINT
+                    })
+            };
+            (0..x.len()).any(|k| one(k, 1e-6) || one(k, -1e-6))
+        };
         let (weight, kind) = match spec.tells(x) {
             false => (Weight::Soft, "infeasible point past 1e12"),
             true if off == f64::INFINITY && edge() => (Weight::Soft, "a digit out of a domain"),
+            true if POINT < off && off < 1e-3 && end() => (Weight::Soft, "at the end of a domain"),
             true => (Weight::Hard, "infeasible point"),
         };
         if off > POINT {

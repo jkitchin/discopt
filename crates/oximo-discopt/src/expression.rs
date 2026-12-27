@@ -546,16 +546,16 @@ fn loose((low, high): (f64, f64)) -> (f64, f64) {
 }
 
 fn sum(parts: impl Iterator<Item = (f64, f64)>) -> (f64, f64) {
-    let (mut low, mut high, mut size) = (0.0, 0.0, 0.0);
+    // Each end is off by what its own terms are: a sum of parts that are not negative is not
+    // either, however large they can get.
+    let (mut low, mut high, mut sizes) = (0.0, 0.0, (0.0, 0.0));
+    let size = |v: f64| if v.is_finite() { v.abs() } else { 0.0 };
     for (l, h) in parts {
         low += l;
         high += h;
-        let finite = [l, h].into_iter().filter(|v| v.is_finite());
-        size += finite.map(f64::abs).fold(0.0, f64::max);
+        sizes = (sizes.0 + size(l), sizes.1 + size(h));
     }
-    // A sum of parts that are not negative is not either.
-    let below = if low == 0.0 { 0.0 } else { 1e-12 * size };
-    (low - below, high + 1e-12 * size)
+    (low - 1e-12 * sizes.0, high + 1e-12 * sizes.1)
 }
 
 fn times(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {

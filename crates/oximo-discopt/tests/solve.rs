@@ -748,6 +748,21 @@ fn a_disjunction_goes_through_either_reformulation() {
     }
 }
 
+/// `2^(x^4) + 1` is from 2 to 2e24 here. The room for the rounding of the large end was taken off
+/// the small one, and the base was one that "can be negative".
+#[test]
+fn a_base_that_can_be_large_is_not_negative() {
+    let m = Model::untyped("tower");
+    variable!(m, -3.0 <= x <= 0.0);
+    objective!(m, Min, (x.powi(4).exp2() + 1.0).pow(x) + (x + 1.0).powi(2));
+    let r = Discopt::new()
+        .solve(&m, &DiscoptOptions::default())
+        .unwrap();
+    let value = |x: f64| (x.powi(4).exp2() + 1.0).powf(x) + (x + 1.0).powi(2);
+    let grid = (0..=300_000).map(|k| value(-3.0 + 1e-5 * f64::from(k)));
+    close(r.objective().unwrap(), grid.fold(f64::INFINITY, f64::min));
+}
+
 /// The translation is the solver's own model, with the parts in oximo's order.
 #[test]
 fn the_solver_s_model_is_within_reach() {
