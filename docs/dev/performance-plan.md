@@ -32408,7 +32408,9 @@ Models with indicators, either-or, SOS sets, formulas and complementarity were l
 | 63, of them 60 new | 20 s | 61, 63 | 0 | 0.53 (24 models), 0.30 (39) |
 | 20 larger ones | 10 s | 7, 14 | 0 | 0.75 |
 
-No value or bound of one arm contradicts the other in 225 comparisons of the last two rows. Both arms have a point on all 63; on the larger ones the crate has 17 and the earlier routes 16.
+No value or bound of one arm contradicts the other in 225 comparisons of the last two rows. Both arms have a point on all 63; on the larger ones the crate has 16 or 17 and the earlier routes 15.
+
+Run again after the change of the two points and the review of #2934: 60 new models and the three of GDPlib at 20 s, 61 and 63 proved, time 0.44; the 20 larger ones, 7 and 14 again. No contradiction in 235 comparisons.
 
 The 11 MINLPLib models at 20 s: `ampl_box` is proved by both, and four `ampl` models are refused by both, for want of a bound that gives a big M. On the six water networks nothing is proved. The crate has the better bound on five (`waterful2` 352 against 0, `watersym2` 750 against 310) and the better point on two (`watersym1`, `watersym2`); on `waters` it has none where the earlier route has 958.7 (best known 907.0), and on `water3` a worse one (1230.6 against 958.7).
 
@@ -32420,7 +32422,7 @@ Two classes that section 268 left alone. `lp` (`DISCOPT_LP_CRATE`) and `geometri
 
 **LPs.** The earlier route is the simplex of `discopt-core`, called from Python. `linear::solve_lp` calls the same one (`lp/simplex/one_lp.rs`, shared by both), checks the point on the model, and gives the vertex, the multipliers and the reduced costs. The bound is the ladder that a node of the MILP tree uses (`lp_safe_bound`), without which LPs with free columns had none. "Infeasible" needs a Farkas proof and "unbounded" an exact ray with a point. An LP that ends in none of these goes to the earlier route. The gain is one path less that only Python has. It is not speed.
 
-On 12 small LPs every status, value, bound, multiplier and reduced cost is that of the earlier route. On the 38 relaxations of MIPLIB models both prove all 38 with equal values. On a few with several optimal bases the multipliers are those of another one. LP_TIME
+On 12 small LPs every status, value, bound, multiplier and reduced cost is that of the earlier route. On the 38 relaxations of MIPLIB models both prove all 38 with equal values. On a few with several optimal bases the multipliers are those of another one. Time, best of two each, interleaved, one job on a quiet machine: 1.70 s against 2.44 s in all, geometric mean 0.68 of the earlier route.
 
 **Geometric programs.** `geometric.rs` solves the model in the logarithms of its variables, where it is convex, and judges the point in the model itself. New here: an objective of one term is solved by its own logarithm, minimised or maximised, with the gap taken there and the bound rounded outward on the way back; and a model whose rows leave no box is proven infeasible by the look at the root.
 
