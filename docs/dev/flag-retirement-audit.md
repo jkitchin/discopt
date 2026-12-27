@@ -2167,3 +2167,6 @@ panel of the three classes is `performance-plan.md` section 263.** Tests `test_c
 **What of the crate a default solve reaches (review of #2907).** The newer sources of bounds are not reached by either flag. Column generation (`columns/`), `solve_by_pieces` and `solve_relaxation` run only through their own calls, which the
 extension does not make. `pattern_bounds`, `curvature`, `root_cuts` (with `vertex_cuts.rs`), `log_space` and `relaxation` are options, off by default, and the extension sets none. `split_terms` is on by default; it writes tangents for the convex method
 only, and its proof of convexity was read again for this. A flag or default that makes one of the others part of a solve needs its own panel and row.
+
+**A step of every crate solve without a flag (review of #2934).** `some_point` (`lib.rs`) looks for a point of a nonlinear model of integers with linear rows, by those rows alone, before the other methods run. It takes at most 1 s and a twentieth of
+the limit, and its point is used only where a method ends without one. It has no switch, so it was never measured by itself. To compare it, make it return `None` in one of two builds.

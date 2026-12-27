@@ -837,6 +837,7 @@ impl<'a> Master<'_, 'a> {
             solutions: st.points.count,
             root_bound: root.map(own),
             infeasible_how: None,
+            refuted: None,
         }
     }
 

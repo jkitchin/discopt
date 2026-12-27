@@ -81,6 +81,7 @@ pub(crate) fn solve_boolean(model: &ModelRepr, opts: &SolveOptions) -> Option<So
         local_iterations: 0,
         root_bound: None,
         infeasible_how: None,
+        refuted: None,
         solutions: 1,
     })
 }

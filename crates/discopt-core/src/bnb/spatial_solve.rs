@@ -531,6 +531,9 @@ pub struct Solution {
     /// How the MILP engine proved that a linear model has no point: `"presolve"`, `"root"`
     /// or `"tree_exhausted"`.
     pub infeasible_how: Option<&'static str>,
+    /// A method that called the model infeasible, against a point that passed [`PointCheck`].
+    /// The answer is withdrawn. Unless the point only passes by a tolerance, the proof was wrong.
+    pub refuted: Option<SolveMethod>,
 }
 
 /// How well a tidy point keeps the rows and bounds: a tenth of what is allowed.
@@ -1679,6 +1682,7 @@ pub fn first_point(
         local_iterations: counts.2,
         root_bound: None,
         infeasible_how: None,
+        refuted: None,
         solutions: points.count,
     })
 }
@@ -1736,6 +1740,7 @@ pub fn solve_spatial_with(
             local_iterations: 0,
             root_bound: None,
             infeasible_how: None,
+            refuted: None,
         });
     };
     let mut build = build_spatial_spec(model, &lo, &hi, deadline)?;
@@ -1909,6 +1914,7 @@ pub fn solve_spatial_with(
         local_iterations,
         root_bound: root,
         infeasible_how: None,
+        refuted: None,
         solutions,
     })
 }

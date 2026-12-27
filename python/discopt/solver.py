@@ -46614,7 +46614,8 @@ def _early_point(
 def _logic_as_rows(model: Model) -> Optional[Model]:
     """``model`` with its declared logic as ordinary rows, its own columns first.
 
-    ``None`` where that cannot be: the routes that lower it themselves say why.
+    ``None`` where that cannot be: the routes that lower it themselves say why. A defect of
+    the lowering (``RuntimeError``) is raised, as it is there: they call the same one.
     """
     from discopt.transformations import get as _get_transformation
     from discopt.validation.feasibility import has_declared_logic
@@ -46975,6 +46976,15 @@ def _rust_result(
         "rust/local_calls": raw["local_calls"],
         "rust/rejected_points": raw["rejected_points"],
     }
+    if raw.get("refuted"):
+        # Unless the point only passes by a tolerance, a defect of that method.
+        stats["certificate/infeasibility_refuted"] = 1.0
+        stats["rust/refuted"] = raw["refuted"]
+        logger.warning(
+            "the Rust crate's method %r called the model infeasible, and a feasible point of it "
+            "is known. The proof is withdrawn; please file an issue with the model.",
+            raw["refuted"],
+        )
     common: dict[str, Any] = dict(
         wall_time=wall_time,
         node_count=int(raw["nodes"]),
