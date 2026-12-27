@@ -396,13 +396,13 @@ impl Session {
                 self.stops.variables.insert(name.clone());
                 format!("break where the search splits {name}")
             }
-            ["del", n] => {
-                let n = whole_number(n)?;
+            ["del", word] => {
+                let n = whole_number(word)?;
                 let had = stops.nodes.remove(&n) | stops.once.remove(&n);
                 if !had {
-                    return Err(format!("no break at iteration {n}"));
+                    return Err(format!("no break at iteration {word}"));
                 }
-                format!("removed break {n}")
+                format!("removed break {word}")
             }
             ["clear", what @ ..] => {
                 let what = what.first().copied().unwrap_or("all");

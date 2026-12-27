@@ -103,11 +103,13 @@ def test_a_default_bound_is_no_bound(tmp_path):
 
 @built
 @pytest.mark.parametrize("options", [{}, {"solver": "rust"}])
-def test_no_wrong_proof_without_bounds(options):
+@pytest.mark.parametrize("switch", ["1", "0"])
+def test_no_wrong_proof_without_bounds(options, switch, monkeypatch):
     """The first model was certified at -19.922: see ``test_a_far_bound_does_not_move_the_optimum``
     for the cause, which the default bound of 9.999e19 brought out. Read as none, it left a second
     wrong proof: the point of a convex model without an end was "optimal", because no other one was
-    found that is better."""
+    found that is better. With the switch off, 9.999e19 is a side of both models."""
+    monkeypatch.setenv("DISCOPT_OPEN_DEFAULT_BOUNDS", switch)
     m = dm.Model("linear")
     b, x = m.binary("b"), m.continuous("x", lb=0)
     y, z = m.continuous("y", ub=5), m.continuous("z")
