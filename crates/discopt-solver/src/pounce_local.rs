@@ -10,6 +10,7 @@
 
 use crate::kinks::{is_abs, lifted, pulls, Kink};
 use crate::lifted::{complete, Extra, Lifted, Use};
+use crate::linear::{balance, Held};
 use discopt_core::bnb::elementary::Elementary;
 use discopt_core::bnb::point_check::takes_several;
 use discopt_core::bnb::spatial_build::Func;
@@ -489,6 +490,13 @@ struct Last {
 const SAME_POINT: f64 = 1e-3;
 /// By how much the forces on a column may miss their balance, relative to the largest.
 const FORCE_BALANCE: f64 = 1e-2;
+/// Forces this many times the largest slope of the objective cancel each other, and others
+/// are looked for.
+const HUGE_FORCE: f64 = 1e3;
+/// How near a side or a bound a solution is that has a force from it, relative.
+const HOLDS: f64 = 1e-6;
+/// What those others may miss their balance by, relative to the slope of the objective.
+const LEFT_OVER: f64 = 1e-3;
 /// How many times larger one of slack and multiplier must be for the other to count as 0.
 const FAR: f64 = 100.0;
 /// A pivot this small beside the largest entry of its row at the start counts as 0.
@@ -708,7 +716,79 @@ impl PounceLocal {
             }
         };
         let last = last.filter(|l| self.is_stationary(l))?;
+        let left = time.saturating_sub(begun.elapsed());
+        let last = self.settled(last, &x, (&lo, &hi), left)?;
         Some(self.of_the_model(&last, model))
+    }
+
+    /// `last`, or smaller multipliers at `x` where its forces are huge and cancel. Where the
+    /// constraints that hold at `x` depend on each other the multipliers are not unique, and
+    /// may be without limit; the solver ends far out among them (`3e8` and `-1.7e8` on two
+    /// rows with the same slope), and what the forces miss by there is as large as the
+    /// other multipliers. `None` where there are no others and these do not balance at `x`.
+    fn settled(
+        &mut self,
+        last: Last,
+        x: &[f64],
+        (lo, hi): (&[f64], &[f64]),
+        time: Duration,
+    ) -> Option<Last> {
+        let mut nlp = Lifted {
+            inner: self.nlp.clone(),
+            uses: self.uses.clone(),
+        };
+        let x = self.completed(x);
+        let info = nlp.get_nlp_info()?;
+        let mut gradient = vec![0.0; x.len()];
+        nlp.eval_grad_f(&x, true, &mut gradient).then_some(())?;
+        let slopes = entries(info.nnz_jac_g, info.index_style, &mut |mode| {
+            nlp.eval_jac_g(Some(&x), true, mode)
+        })?;
+        let most = |of: &[f64]| of.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        let scale = most(&gradient).max(1.0);
+        let by_rows = slopes.iter().map(|&(r, _, v)| (v * last.rows[r]).abs());
+        let largest = by_rows.fold(most(&last.lower).max(most(&last.upper)), f64::max);
+        if largest <= HUGE_FORCE * scale {
+            return Some(last);
+        }
+        let holds =
+            |v: f64, end: f64| end.abs() < OPEN && (v - end).abs() <= HOLDS * end.abs().max(1.0);
+        let held = |v: &f64, (&l, &u): (&f64, &f64)| Held {
+            lower: holds(*v, l),
+            upper: holds(*v, u),
+        };
+        let mut g = vec![0.0; info.m as usize];
+        nlp.eval_g(&x, true, &mut g).then_some(())?;
+        let (lo, hi) = (self.widened(lo, -OPEN), self.widened(hi, OPEN));
+        let columns: Vec<Held> = (x.iter().zip(lo.iter().zip(&hi)))
+            .map(|(v, ends)| held(v, ends))
+            .collect();
+        let rows: Vec<Held> = {
+            let p = self.nlp.problem();
+            let ends = p.g_l.iter().zip(&p.g_u);
+            g.iter().zip(ends).map(|(v, ends)| held(v, ends)).collect()
+        };
+        if let Some((y, forces)) = balance(&gradient, &columns, &rows, &slopes, time) {
+            let borne = |(r, h): (&f64, &Held)| {
+                (*r > 0.0 && h.lower) || (*r < 0.0 && h.upper) || r.abs() <= LEFT_OVER * scale
+            };
+            if forces.iter().zip(&columns).all(borne) {
+                return Some(Last {
+                    x,
+                    rows: y.iter().map(|v| -v).collect(),
+                    lower: forces.iter().map(|r| r.max(0.0)).collect(),
+                    upper: forces.iter().map(|r| (-r).max(0.0)).collect(),
+                });
+            }
+        }
+        let mut sum = gradient;
+        for &(r, c, v) in &slopes {
+            sum[c] += v * last.rows[r];
+        }
+        let pushes = last.upper.iter().zip(&last.lower).map(|(u, l)| u - l);
+        (sum.iter().zip(pushes))
+            .all(|(s, p)| (s + p).abs() <= FORCE_BALANCE * scale)
+            .then_some(last)
     }
 
     /// Whether the forces of `last` balance with the added columns at the values they stand

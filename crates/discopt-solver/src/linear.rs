@@ -184,6 +184,101 @@ pub(crate) fn multipliers(
     Some(Some((own(rows), own(reduced))))
 }
 
+/// Which ends of a range hold with equality.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Held {
+    pub(crate) lower: bool,
+    pub(crate) upper: bool,
+}
+
+/// How far a step of [`balance`] goes, and what a multiplier costs there, per unit of its
+/// row's largest slope: a millionth of what a force left over does.
+const REACH: f64 = 1e3;
+const MULTIPLIER_PRICE: f64 = 1e-3;
+
+/// Multipliers `y` of `rows` and forces `r = c - A'y` on the columns that balance the
+/// gradient `c` at a point: `y_i >= 0` where the lower side of the row holds, `<= 0` where the
+/// upper one does, 0 where none does. The least sum of forces is left on the columns that no
+/// bound holds, and of the multipliers that leave it the smallest are taken, a basic
+/// solution. `None` where the LP does not end in time.
+///
+/// It is the dual of the best step `d` from the point, `min c'd` over the directions that
+/// the held sides and bounds leave.
+pub(crate) fn balance(
+    c: &[f64],
+    columns: &[Held],
+    rows: &[Held],
+    slopes: &[(usize, usize, f64)],
+    time: Duration,
+) -> Option<(Vec<f64>, Vec<f64>)> {
+    let (n, m) = (c.len(), rows.len());
+    let scale = c.iter().fold(0.0f64, |m, v| m.max(v.abs())).max(1.0);
+    let mut largest = vec![0.0f64; m];
+    let mut entries = vec![BTreeMap::new(); n];
+    for &(i, j, v) in slopes {
+        if !v.is_finite() {
+            return None;
+        }
+        *entries[j].entry(i).or_insert(0.0) += v;
+        largest[i] = largest[i].max(v.abs());
+    }
+    let end = |held: bool, side: f64| if held { 0.0 } else { side * REACH };
+    let mut l: Vec<f64> = columns.iter().map(|h| end(h.lower, -1.0)).collect();
+    let mut u: Vec<f64> = columns.iter().map(|h| end(h.upper, 1.0)).collect();
+    let mut cost: Vec<f64> = c.iter().map(|v| v / scale).collect();
+    let (mut col_ptr, mut row_idx, mut vals) = (vec![0], Vec::new(), Vec::new());
+    for column in entries {
+        for (i, v) in column {
+            row_idx.push(i);
+            vals.push(v);
+        }
+        col_ptr.push(row_idx.len());
+    }
+    // `A d + s = 0`.
+    for (i, held) in rows.iter().enumerate() {
+        let price = MULTIPLIER_PRICE * largest[i];
+        row_idx.push(i);
+        vals.push(1.0);
+        col_ptr.push(row_idx.len());
+        l.push(if held.upper { -price } else { -INF });
+        u.push(if held.lower { price } else { INF });
+        cost.push(0.0);
+    }
+    let options = SimplexOptions {
+        deadline: Instant::now().checked_add(time),
+        ..SimplexOptions::default()
+    };
+    let a = SparseCols::from_csc(col_ptr, row_idx, vals);
+    let r = solve_lp_warm_csc(
+        a.clone(),
+        m,
+        n + m,
+        &cost,
+        &l,
+        &u,
+        &vec![0.0; m],
+        None,
+        &options,
+    );
+    if r.status != LpStatus::Optimal || r.dual.len() != m {
+        return None;
+    }
+    let sided = |(&y, held): (&f64, &Held)| match (held.lower, held.upper) {
+        (true, true) => y,
+        (true, false) => y.max(0.0),
+        (false, true) => y.min(0.0),
+        (false, false) => 0.0,
+    };
+    let y: Vec<f64> = r.dual.iter().zip(rows).map(sided).collect();
+    let force = |j: usize| {
+        let (rows, vals) = a.col(j);
+        let priced: f64 = rows.iter().zip(vals).map(|(&i, a)| y[i] * a).sum();
+        scale * (cost[j] - priced)
+    };
+    let forces = (0..n).map(force).collect();
+    Some((y.iter().map(|v| scale * v).collect(), forces))
+}
+
 /// A finite number as a fraction.
 fn exact(v: f64) -> BigRational {
     BigRational::from_float(v).expect("a finite number")

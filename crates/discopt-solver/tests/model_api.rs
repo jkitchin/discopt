@@ -1,7 +1,8 @@
 //! The model API against optima worked out by hand and by enumeration.
 
 use discopt_solver::{
-    Expr, Log, Model, ModelError, ObjectiveSense, Outcome, RefusalKind, SolveStatus, Var, VarType,
+    Constr, Expr, Log, Model, ModelError, ObjectiveSense, Outcome, RefusalKind, SolveStatus, Var,
+    VarType,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1382,3 +1383,53 @@ fn a_model_without_a_least_value_has_no_bound() {
     }
 }
 
+/// The rates of `m` at its solution `s` as the objective of nearby models has them: every
+/// multiplier lies between the slopes to both sides, `slopes` per constraint.
+fn rates_within(m: &Model, s: &Outcome, rows: &[Constr], slopes: &[(f64, f64)]) {
+    let found = m.multipliers(s).unwrap();
+    for (k, (&c, &(least, most))) in rows.iter().zip(slopes).enumerate() {
+        let y = found.dual(c).unwrap();
+        let tol = 1e-3 * (1.0 + y.abs());
+        assert!(
+            least - tol <= y && y <= most + tol,
+            "constraint {k}: {y} is not in {least} to {most}"
+        );
+    }
+}
+
+/// `-4 y = 2` fixes `y`, the last constraint then holds with equality for `x = 0` alone, with
+/// no slope in `x`: its multiplier and that of the first have no limit. They were `3e8` and
+/// `-1.7e8`, and those that are unique 23 % too large.
+#[test]
+fn multipliers_without_a_limit_leave_the_others_right() {
+    let mut m = Model::new();
+    let x = m.add_var(Continuous, -INF, 0.0).unwrap();
+    let y = m.add_var(Continuous, -1.0, 0.0).unwrap();
+    let sq = |e: Expr| e.pow(2.0);
+    let rows = [
+        m.add_constraint(2.0, -4.0 * y, 2.0),
+        m.add_constraint(-INF, sq(1.0 * y) + 3.0 * x + 4.0 * y, -1.75),
+        m.add_constraint(-INF, sq(2.0 * y) + 0.5 * x, 1.25),
+        m.add_constraint(-INF, sq(1.0 * x) + 1.0 * x, 1.25),
+        m.add_constraint(-INF, sq(-0.25 * x) - 7.0 * y, 3.5),
+    ]
+    .map(Result::unwrap);
+    let objective = -4.0 * x + y + sq(-0.25 * y - 2.0) + 2.0 * sq(-0.5 * y + 1.0);
+    m.set_objective(Minimize, objective).unwrap();
+    let s = optimal(&m, 6.140625);
+    // By hand: at `y` the objective is `6.140625 - 4 x`, and `x <= 0` as `y^2 + 4 y = -1.75`.
+    let free = (-4.0 / 3.0, 0.0);
+    rates_within(
+        &m,
+        &s,
+        &rows,
+        &[(-0.86, INF), free, (0.0, 0.0), (0.0, 0.0), (-INF, 0.0)],
+    );
+    let r = m.multipliers(&s).unwrap();
+    let (rx, y1) = (r.reduced_cost(x).unwrap(), r.dual(rows[1]).unwrap());
+    // What balances: `-4 = 3 y1 + rx`.
+    assert!(
+        (3.0 * y1 + rx + 4.0).abs() < 1e-3 && rx <= 1e-6,
+        "{y1} {rx}"
+    );
+}
