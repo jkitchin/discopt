@@ -374,6 +374,22 @@ fn nonlinear_models() {
     close(best(&m), least.fold(f64::INFINITY, f64::min));
 }
 
+/// Next to the zero of its argument a logarithm changes by more than the tolerance between two
+/// neighbouring numbers, so oximo and the solver may read the same point differently.
+#[test]
+fn an_objective_that_rounding_moves_is_no_error() {
+    let m = Model::untyped("steep");
+    variable!(m, -5.0 <= x <= 5.0);
+    variable!(m, 0.0 <= y <= 3.0);
+    objective!(m, Max, -2.0 * (-3.0 * x + 2.43 * y).ln());
+    // It has no maximum, so the solve ends at its limit.
+    let opts = DiscoptOptions::default().time_limit(Duration::from_secs(1));
+    let r = Discopt::new().solve(&m, &opts).unwrap();
+    assert!(r.has_solution(), "{:?}", r.raw_log);
+    assert_ne!(r.termination, T::Optimal);
+    assert!(r.objective().unwrap() > 20.0);
+}
+
 /// Each function on an interval, against a fine grid, minimised and maximised.
 #[test]
 fn every_function_is_the_one_oximo_evaluates() {

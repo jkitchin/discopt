@@ -1216,6 +1216,33 @@ fn multipliers_are_those_of_the_point_among_many() {
     }
 }
 
+/// `|x|` is a column of its own to the local solver, free at `x = 0` as nothing there depends
+/// on it, and the reduced cost of `x` was whatever that column was: 92.7 for 0.
+#[test]
+fn multipliers_do_not_come_from_a_kink_nobody_feels() {
+    type Shape = fn(Expr) -> Expr;
+    // At a kink any slope between those of the two sides will do.
+    let shapes: [(Shape, f64, f64); 3] = [
+        (|x| x.clone().abs() * x, 0.0, 0.0),
+        (|x| x.clone().abs() * x.clone() + 3.0 * x, 3.0, 3.0),
+        (|x| x.clone().abs() + x.clone().abs() * x.pow(2.0), 0.0, 1.0),
+    ];
+    for (shape, least, most) in shapes {
+        for (sense, sign) in [(Minimize, 1.0), (Maximize, -1.0)] {
+            let mut m = Model::new();
+            let x = m.add_var(Continuous, 0.0, 1.0).unwrap();
+            m.set_objective(sense, sign * shape(x.into())).unwrap();
+            let s = m.solve().unwrap();
+            assert!(s.value(x).unwrap().abs() < 1e-3);
+            let found = sign * m.multipliers(&s).unwrap().reduced_cost(x).unwrap();
+            assert!(
+                (least - 2e-2..=most + 2e-2).contains(&found),
+                "{found} for {least} to {most}"
+            );
+        }
+    }
+}
+
 /// A million points, one solve each: without a common limit this takes hours.
 #[test]
 fn the_time_limit_holds_for_a_whole_pool() {

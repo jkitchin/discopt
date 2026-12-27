@@ -66,6 +66,8 @@ pub struct PounceLocal {
     options: Vec<(String, String)>,
     /// Whether the start of the run is nearly feasible.
     near_start: Cell<bool>,
+    /// The bounds of the added columns, where they have any.
+    added: Option<(Vec<f64>, Vec<f64>)>,
     iterations: Cell<usize>,
     /// The multipliers of the last run that converged: rows, lower and upper bounds.
     last: RefCell<Option<Last>>,
@@ -168,6 +170,7 @@ pub(crate) fn check_options(options: &[(String, String)]) -> Result<(), OptionFa
         n_rows: 0,
         options: options.to_vec(),
         near_start: Cell::new(false),
+        added: None,
         iterations: Cell::new(0),
         last: RefCell::new(None),
         near: None,
@@ -239,6 +242,7 @@ impl PounceLocal {
             n_rows: model.constraints.len(),
             options: Vec::new(),
             near_start: Cell::new(false),
+            added: None,
             iterations: Cell::new(0),
             last: RefCell::new(None),
             near: None,
@@ -303,6 +307,12 @@ impl LocalSolver for PounceLocal {
             x_u: Some(self.widened(hi, OPEN)),
             ..NlVariation::default()
         };
+        if let (Some((below, above)), Some(l), Some(u)) =
+            (&self.added, &mut case.x_l, &mut case.x_u)
+        {
+            l[self.n_vars..].copy_from_slice(below);
+            u[self.n_vars..].copy_from_slice(above);
+        }
         let run = |case: &NlVariation| {
             self.run(case, effort)
                 .unwrap_or_else(|why| panic!("POUNCE rejected an option: {why}"))
@@ -477,6 +487,8 @@ struct Last {
 
 /// How far a second solve may end from the point it began at, relative.
 const SAME_POINT: f64 = 1e-3;
+/// By how much the forces on a column may miss their balance, relative to the largest.
+const FORCE_BALANCE: f64 = 1e-2;
 /// How many times larger one of slack and multiplier must be for the other to count as 0.
 const FAR: f64 = 100.0;
 /// A pivot this small beside the largest entry of its row at the start counts as 0.
@@ -689,27 +701,72 @@ impl PounceLocal {
         let off = |(a, b): (&f64, &f64)| (a - b).abs() > SAME_POINT * b.abs().max(1.0);
         let stayed = |l: &Last| !l.x.iter().zip(&x).any(off);
         let last = match free {
-            Some(l) if stayed(&l) => Some(l),
+            Some(l) if stayed(&l) && self.is_stationary(&l) => Some(l),
             other => {
                 let left = time.saturating_sub(begun.elapsed());
                 self.held(&x, (&lo, &hi), left).or(other)
             }
         };
-        last.map(|last| self.of_the_model(&last, model))
+        let last = last.filter(|l| self.is_stationary(l))?;
+        Some(self.of_the_model(&last, model))
     }
 
-    /// The solution next to `x`, without the forces that hold it there. `None` where those
-    /// count: then `x` is a solution by a tolerance only, and a solve that is free to leave it
+    /// Whether the forces of `last` balance with the added columns at the values they stand
+    /// for. `x |x|` is `x t` with `t >= |x|`, and at 0 any `t` will do: the bound of `x` then
+    /// gets the force `t`, for one of 0.
+    fn is_stationary(&mut self, last: &Last) -> bool {
+        if last.x.len() == self.n_vars {
+            return true;
+        }
+        let x = self.completed(&last.x[..self.n_vars]);
+        let mut nlp = Lifted {
+            inner: self.nlp.clone(),
+            uses: self.uses.clone(),
+        };
+        let mut sum = vec![0.0; x.len()];
+        if !nlp.eval_grad_f(&x, true, &mut sum) {
+            return false;
+        }
+        let mut most: Vec<f64> = sum.iter().map(|v| v.abs()).collect();
+        let mut add = |j: usize, v: f64| {
+            sum[j] += v;
+            most[j] = most[j].max(v.abs());
+        };
+        let Some(info) = nlp.get_nlp_info() else {
+            return false;
+        };
+        let slopes = entries(info.nnz_jac_g, info.index_style, &mut |mode| {
+            nlp.eval_jac_g(Some(&x), true, mode)
+        });
+        for (r, c, v) in slopes.into_iter().flatten() {
+            add(c, v * last.rows[r]);
+        }
+        for (j, (l, u)) in last.lower.iter().zip(&last.upper).enumerate() {
+            add(j, u - l);
+        }
+        // Not so for a NaN.
+        (sum.iter().zip(&most)).all(|(s, m)| s.abs() <= FORCE_BALANCE * m.max(1.0))
+    }
+
+    /// The solution next to `x`, with the added columns next to their values there, and
+    /// without the forces that hold it there. `None` where those count: then `x` is a solution by a tolerance only, and a solve that is free to leave it
     /// knows more.
     fn held(&mut self, x: &[f64], (lo, hi): (&[f64], &[f64]), time: Duration) -> Option<Last> {
         let reach = |v: f64| SAME_POINT * v.abs().max(1.0);
-        let low = x.iter().zip(lo).map(|(&v, &l)| l.max(v - reach(v)));
-        let high = x.iter().zip(hi).map(|(&v, &u)| u.min(v + reach(v)));
+        // The bounds of all columns, and those of a box around `x`.
+        let (lo, hi) = (self.widened(lo, -OPEN), self.widened(hi, OPEN));
+        let at = self.completed(x);
+        let low = at.iter().zip(&lo).map(|(&v, &l)| l.max(v - reach(v)));
+        let high = at.iter().zip(&hi).map(|(&v, &u)| u.min(v + reach(v)));
         let (low, high): (Vec<f64>, Vec<f64>) = (low.collect(), high.collect());
-        let mut last = self.converged(x, &low, &high, time)?;
+        let n = self.n_vars;
+        self.added = Some((low[n..].to_vec(), high[n..].to_vec()));
+        let last = self.converged(x, &low[..n], &high[..n], time);
+        self.added = None;
+        let mut last = last?;
         let mut most = (last.rows.iter()).fold(1.0f64, |m, v| m.max(v.abs()));
         let mut holding = 0.0f64;
-        for (forces, ends, own) in [(&mut last.lower, &low, lo), (&mut last.upper, &high, hi)] {
+        for (forces, ends, own) in [(&mut last.lower, &low, &lo), (&mut last.upper, &high, &hi)] {
             for (force, (end, own)) in forces.iter_mut().zip(ends.iter().zip(own)) {
                 if end == own {
                     most = most.max(force.abs());

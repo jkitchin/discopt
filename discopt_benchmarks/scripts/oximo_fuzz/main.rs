@@ -680,11 +680,6 @@ fn main() {
     let args = arguments();
     // A panic is a finding, reported with its model.
     std::panic::set_hook(Box::new(|_| {}));
-    let jobs: Vec<(String, u64)> = args
-        .seeds
-        .clone()
-        .flat_map(|s| args.families.iter().map(move |f| (f.clone(), s)))
-        .collect();
     let begun = Instant::now();
     let next = AtomicU64::new(0);
     let tallies: Mutex<BTreeMap<String, Tally>> = Mutex::default();
@@ -692,9 +687,14 @@ fn main() {
         if begun.elapsed() > args.budget {
             break;
         }
-        let k = next.fetch_add(1, Ordering::Relaxed) as usize;
-        let Some((family, seed)) = jobs.get(k) else { break };
-        let seed = *seed;
+        // One seed after the other, each for all families.
+        let k = next.fetch_add(1, Ordering::Relaxed);
+        let families = args.families.len() as u64;
+        let seed = args.seeds.start.saturating_add(k / families);
+        if !args.seeds.contains(&seed) {
+            break;
+        }
+        let family = &args.families[(k % families) as usize];
         let spec = generate::model(family, seed);
         if args.show {
             println!("{family} {seed}\n{}", show(&spec));

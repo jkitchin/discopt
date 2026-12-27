@@ -59,7 +59,9 @@ cargo run --release -- --family nlp --seeds 109..110 --show 2>/dev/null
 
 ## What it has found
 
-Each has a regression test in the repo.
+Each has a regression test in the repo. A panic it can still report is a debug assertion of
+`pounce-common` 0.24.1 (`pd_perturbation.rs:495`; `--family allops --seeds 1000546..1000547`),
+which a normal release build does not have.
 
 - A row could be missed by any amount next to a point where a function has an infinite slope:
   `6 sin(sqrt(t)) + ... <= -2.58` at `t = 2e-15` was accepted when off by 2.6, and 1.40
@@ -68,4 +70,6 @@ Each has a regression test in the repo.
   tolerance, gives it one, and that was reported as optimal.
 - `min sin(cosh(x^4))` was -1.3e85.
 - `Model::multipliers` could belong to another optimal solution than the one asked for.
+- The multiplier of a bound could be that of a column the solver adds for `|x|`: 92.7 for 0 in
+  `min x |x|` at 0.
 - `Model::solve_pool` applied the time limit to each solution, not to all of them.
