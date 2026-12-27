@@ -501,6 +501,8 @@ def _branch_priority_integer_vars(model: Model) -> frozenset[int]:
     """
     from discopt._relax.term_classifier import classify_nonlinear_terms
 
+    if all(v.var_type == VarType.CONTINUOUS for v in model._variables):
+        return frozenset()
     n = sum(v.size for v in model._variables)
     is_int = [False] * n
     fi = 0
@@ -7510,7 +7512,13 @@ def _rlt_root_gain(model: "Model") -> Optional[float]:
         )
 
         def _root(rlt: bool) -> Optional[float]:
-            r = MccormickLPRelaxer(model, rlt_cuts=rlt, rlt_level1=rlt, psd_cuts=False)
+            r = MccormickLPRelaxer(
+                model,
+                rlt_cuts=rlt,
+                rlt_level1=rlt,
+                psd_cuts=False,
+                terms_deadline=_role1_deadline(),
+            )
             # #2407: never past the live solve's own end (``None`` outside a solve).
             res = r.solve_at_node(
                 lb,
@@ -7685,11 +7693,12 @@ _LAZY_RESEP_GLB_EPS = 1e-9
 # 2 s -> -64473 (the full bound) — so a smaller pre-deadline slice buys a weaker
 # but still rigorous bound rather than no bound at all.
 _ROOT_FALLBACK_RESERVE_S = 3.0
-# #1757: how far past its grant the root fallback's base build may run before
-# ``root_build_abort`` discards it. One reserve, so a build that finishes a little
-# late keeps its bound while the overrun stays bounded by the same slice the
-# search already withholds for this fallback.
-_ROOT_BUILD_ABORT_GRACE_S = _ROOT_FALLBACK_RESERVE_S
+# #1757: how far past the deadline a relaxation build may run before
+# ``root_build_abort`` / ``node_build_abort`` discard it, and the root fallback start
+# another phase while it has no bound. A bound that is a little late is kept: casctanks
+# and hda at ``time_limit=5`` finish theirs at 5.1-5.2 s. It was one fallback reserve
+# (3 s), twice what ``test_time_limit_contract.py`` allows a whole solve.
+_ROOT_BUILD_ABORT_GRACE_S = 1.0
 # Multistart runs 3 starts per nonconvex node (warm/midpoint/random) and keeps
 # the best — better incumbents on nonconvex models, but ~3x the node-solve cost.
 # Off by default; flip to opt in (or pass multistart=True to _solve_batch_pounce).
@@ -14801,6 +14810,17 @@ def _no_nonlinear_terms(model: Model, abort_deadline: Optional[float] = None) ->
     return structure_memo(model, "no_nonlinear_terms", compute)
 
 
+def _shown_linear(model: Model, abort_deadline: float) -> bool:
+    """:func:`_no_nonlinear_terms` of a reformulation, ``False`` ("not shown") for one that
+    cannot be read by ``abort_deadline``: the model of a surrogate's next point took 3 s."""
+    from discopt._relax.presolve_deadline import WalkDeadlineReached
+
+    try:
+        return _no_nonlinear_terms(model, abort_deadline)
+    except WalkDeadlineReached:
+        return False
+
+
 def _exact_binary_multilinear_milp(
     model: Model, deadline: Optional[float] = None
 ) -> Optional[Model]:
@@ -18369,6 +18389,7 @@ def _root_relaxation_lower_bound(
         build_milp_relaxation,
         sanitize_relaxation_for_conditioning,
     )
+    from discopt._relax.presolve_deadline import WalkDeadlineReached
     from discopt._relax.term_classifier import classify_nonlinear_terms
     from discopt._relax.uniform_relax import RelaxationBuildAborted
 
@@ -18406,22 +18427,25 @@ def _root_relaxation_lower_bound(
     # grant before a checkpoint and has a candidate in hand, so no bound changes.
     # The fallback's own grant as an ABSOLUTE deadline, and the single source of
     # truth for it: rule 2 (``_fb_stop``), the separated-relaxation clamp
-    # (``_fb_left``) and the relaxation build deadlines below all read this one
+    # (``_sep_budget``) and the relaxation build deadlines below all read this one
     # value, which the three of them used to recompute independently. Kept in the
     # ``<clock>() + <budget>`` form on purpose — that is one of the two
     # constructions ``test_912_wall_budget_inventory.py`` scans for, so this gate
     # stays visible to that ratchet instead of hiding inside a helper.
     _fb_deadline = time.perf_counter() + max(0.0, float(time_limit))
+    # Rule 1 ends here: a producer with no bound in hand gets this much more. With
+    # ``DISCOPT_ROOT_BUILD_ABORT=0`` it gets all it takes.
+    _fb_end = _fb_deadline + (_ROOT_BUILD_ABORT_GRACE_S if _tuning().root_build_abort else math.inf)
 
-    def _fb_left() -> float:
-        """Seconds remaining of the fallback's OWN grant (rule 2's anchor)."""
-        return max(0.0, _fb_deadline - time.perf_counter())
+    def _fb_left(have: "list[float]") -> float:
+        return (_fb_deadline if have else _fb_end) - time.perf_counter()
 
     def _fb_stop(have: "list[float]") -> bool:
         """True when this phase should decline to *start* another optional
         tightening: the fallback's own grant is spent AND a valid bound is
-        already in hand (rules 1 and 2 above)."""
-        return bool(have) and _fb_left() <= 0.0
+        already in hand (rules 1 and 2 above). Past the grace there is no next phase,
+        bound or not."""
+        return _fb_left(have) <= 0.0
 
     # Issue #694 anytime build (opt-in, ``DISCOPT_ANYTIME_ROOT_BUILD``, default off).
     # When on, the SEPARATED relaxation build (``sep`` below) stops adding constraint
@@ -18472,23 +18496,22 @@ def _root_relaxation_lower_bound(
     # failure as a status), so an exception is a defect in the relaxation layer --
     # e.g. an expression type the builder mishandles -- and must fail the solve
     # rather than quietly cost it its last-ditch dual bound.
-    terms = classify_nonlinear_terms(model)
     # #1757: ``build_deadline`` truncates constraint ROWS only; the objective walk
     # before them is not interruptible by it, and on a dense quadratic objective
     # that walk IS the build (QPLIB_3709 at ``time_limit=30``: a 36.7-40.1 s base
     # build against a grant of a few seconds, so the solve returned at 57-60 s).
     # ``root_build_abort`` (``DISCOPT_ROOT_BUILD_ABORT``) additionally passes an
     # ``abort_deadline``: past it the build raises and is discarded whole — never
-    # used truncated — and the fallback reports no bound. The abort sits one
-    # fallback reserve PAST the grant, not at it: aborting at the grant itself was
-    # measured to throw away bounds that cost a fraction of a second over it
+    # used truncated — and the fallback reports no bound. The abort sits
+    # ``_ROOT_BUILD_ABORT_GRACE_S`` PAST the grant, not at it: aborting at the grant
+    # itself was measured to throw away bounds that cost a fraction of a second over it
     # (casctanks and hda at ``time_limit=5``: 1.258 and -141697 flag-off at
-    # 5.1-5.2 s, ``None`` at 5.0 s). The grace bounds the overrun to one reserve
-    # while keeping every bound that was merely late.
+    # 5.1-5.2 s, ``None`` at 5.0 s).
     _base_abort_deadline: Optional[float] = None
     if _base_deadline_on and _tuning().root_build_abort:
-        _base_abort_deadline = _fb_deadline + _ROOT_BUILD_ABORT_GRACE_S
+        _base_abort_deadline = _fb_end
     try:
+        terms = classify_nonlinear_terms(model, abort_deadline=_base_abort_deadline)
         relax, _relax_info = build_milp_relaxation(
             model,
             terms,
@@ -18497,7 +18520,7 @@ def _root_relaxation_lower_bound(
             build_deadline=_base_build_deadline,
             abort_deadline=_base_abort_deadline,
         )
-    except RelaxationBuildAborted:
+    except (RelaxationBuildAborted, WalkDeadlineReached):
         logger.info(
             "root relaxation fallback: base build passed its %.2fs grant + %.1fs grace; no bound",
             float(time_limit),
@@ -18649,6 +18672,8 @@ def _root_relaxation_lower_bound(
     # strengthened candidate (PSD/RLT) already landed; with those default-off
     # ``_have`` is empty here, so this gate is inert on the default path and
     # the plain solve always runs (rule 1 — it is then the first candidate).
+    if not _have:
+        budget = min(budget, max(0.0, _fb_left(_have)))
     result = None if _fb_stop(_have) else relax.solve(time_limit=budget, gap_tolerance=1e-6)
     # Only an OPTIMAL relaxation solve yields a valid lower bound. An
     # "unbounded" verdict means the relaxation (e.g. a McCormick envelope over
@@ -18695,7 +18720,7 @@ def _root_relaxation_lower_bound(
 
         # Rule 1 vs rule 2, applied to the SOLVE budget and not just to
         # whether the phase starts. With no candidate in hand this is the
-        # sole bound producer and keeps the full slice. Once ``plain`` (or a
+        # sole bound producer and has the grace too. Once ``plain`` (or a
         # strengthened candidate) has landed it is optional tightening, and
         # it must fit in what is genuinely LEFT of the grant — a phase that
         # merely starts before the checkpoint could otherwise run arbitrarily
@@ -18704,7 +18729,7 @@ def _root_relaxation_lower_bound(
         # A solve stopped on its own deadline still reports the sound
         # Neumaier-Shcherbina floor via ``_time_limit_result``, so the clamp
         # weakens the candidate at worst — it never invalidates one.
-        _sep_budget = min(budget, _fb_left()) if _have else budget
+        _sep_budget = min(budget, _fb_left(_have))
         # Constructor failure is the one decline ``solve_at_node`` cannot return
         # by status. The node loop's relaxer setup treats it as a sound fallback
         # (no relaxer -> the NLP/alphaBB route), so this site does the same:
@@ -18721,7 +18746,9 @@ def _root_relaxation_lower_bound(
             _fb_deadline if _model_deadline is None else min(_fb_deadline, float(_model_deadline))
         )
         try:
-            _sep_relaxer = MccormickLPRelaxer(model, deadline=_sep_struct_deadline)
+            _sep_relaxer = MccormickLPRelaxer(
+                model, deadline=_sep_struct_deadline, terms_deadline=_sep_struct_deadline
+            )
         except Exception as e:
             _warn_fallback_once(
                 "McCormick LP relaxer setup (root bound)", e, "no separated root bound"
@@ -18736,6 +18763,7 @@ def _root_relaxation_lower_bound(
                 root_ub,
                 time_limit=_role2_budget(_sep_budget),
                 build_deadline=_build_deadline,
+                abort_deadline=_base_abort_deadline,
                 rigorous_only=True,
                 # #2407: ``time_limit`` is re-anchored after the cold build, so
                 # optional tightening (rule 2: a candidate is in hand) whose build
@@ -21908,10 +21936,9 @@ def _stamp_layer_timing(fn: _F) -> _F:
             _rr, _rr_is_max = _route_state
             _merged = _merge_route_and_fallback(_rr, result, _rr_is_max)
             if _merged is not result:
-                # The route won. Its ``wall_time`` covers only the routed solve;
-                # the caller was charged for the fallback too, so report the
-                # whole call rather than the winning half of it.
-                _merged.wall_time = elapsed
+                # The route won, and its result carries the routed solve's time. The
+                # caller was charged for the fallback too; ``wall_time`` is set below.
+                _merged.wall_time = 0.0
             result = _merged
             if _route_note is not None:
                 result.algorithm_route = _route_note
@@ -21919,8 +21946,11 @@ def _stamp_layer_timing(fn: _F) -> _F:
         # leave anything that is not a SolveResult untouched rather than guessing.
         if not isinstance(result, SolveResult):
             return result
+        # The caller's wall, not the engine's: an engine that starts its own clock does
+        # not count what this function did before it (2 of 6.9 s of AMP on ``hda``).
+        result.wall_time = max(result.wall_time or 0.0, elapsed)
         spent = _timing.since(before)
-        wall = result.wall_time if result.wall_time else elapsed
+        wall = result.wall_time
 
         # Clamp the measured native time to the wall it was measured inside.
         #
@@ -23219,6 +23249,9 @@ def solve_model(
     _ROUTE_SETUP.seconds = 0.0
 
     def _remaining_budget() -> float:
+        """What is left of ``time_limit``, for an engine whose clock starts at its own
+        entry. Given ``time_limit`` itself, it ends late by all that ran before it: 34 s on
+        GDPlib ``stranded_gas`` (#2079), 2 s for AMP on ``hda``."""
         return max(0.0, float(time_limit) - (time.perf_counter() - _solve_t0))
 
     def _deadline_exhausted(floor: float = _DEADLINE_NODE_FLOOR_S) -> bool:
@@ -23367,8 +23400,8 @@ def solve_model(
     def _setup_abort_deadline() -> Optional[float]:
         """Abort deadline for a root-setup ``solve_at_node`` build (#1924).
 
-        One fallback reserve past :func:`_root_setup_build_deadline` -- the
-        ``root_build_abort`` (#1757) convention: a build that is merely late keeps
+        One fallback reserve past :func:`_root_setup_build_deadline`, which is the
+        solve's own deadline: a build that is merely late keeps
         its bound; one that outlives the reserve is discarded whole, which the root
         probe already treats as sound (no probe -> the ``"none"`` bound source and
         the rigorous root-relaxation fallback). ``None`` (no abort) when
@@ -23377,7 +23410,7 @@ def solve_model(
         if not _tuning().node_build_abort:
             return None
         _bd = _root_setup_build_deadline()
-        return None if _bd is None else _bd + _ROOT_BUILD_ABORT_GRACE_S
+        return None if _bd is None else _bd + _rr_reserve_s
 
     def _root_setup_build_deadline() -> Optional[float]:
         """Absolute deadline for a pre-B&B root-setup relaxation *build* (#1152).
@@ -23500,6 +23533,8 @@ def solve_model(
                 wall_time=time.perf_counter() - _solve_t0,
                 node_count=_lps.node_count,
                 gap_certified=(_lps.status == "optimal"),
+                termination=_lps.termination,
+                algorithm_route="lp-spatial: McCormick LP per node, branching on the integers",
             )
 
     # G-convexity transformation-cut presolve (#181, DISCOPT_G_CONVEX_CUTS,
@@ -24358,6 +24393,13 @@ def solve_model(
             # ``except`` below, so the miss was invisible (#1105).
             and _routed_x
             and getattr(_mip_nlp_result, "constraint_duals", None) is None
+            # The point a method had when its time was over is no solution, so that no
+            # multipliers belong to it, and there is no time to look for some: 0.5 s
+            # for a dense quadratic of 2,500 columns.
+            and (
+                _remaining_budget() > 0.0
+                or _route_result_is_certified(_mip_nlp_result, gap_tolerance)
+            )
         ):
             try:
                 # On the caller's model, not the tightened copy: bound multipliers
@@ -24533,7 +24575,7 @@ def solve_model(
 
         return solve_surrogate(
             model,
-            time_limit=time_limit,
+            time_limit=_remaining_budget(),
             nlp_solver=nlp_solver,
             initial_point=initial_point,
             **surrogate_kwargs,
@@ -24605,7 +24647,7 @@ def solve_model(
         try:
             return solve_direct(
                 model,
-                time_limit=time_limit,
+                time_limit=_remaining_budget(),
                 nlp_solver=nlp_solver,
                 initial_point=initial_point,
                 **direct_kwargs,
@@ -24754,7 +24796,7 @@ def solve_model(
         _declare_route("amp: adaptive multivariate partitioning (MILP relaxation + local NLP)")
         return solve_amp(
             model,
-            time_limit=time_limit,
+            time_limit=_remaining_budget(),
             nlp_solver=nlp_solver,
             skip_convex_check=skip_convex_check,
             **amp_kwargs,
@@ -24807,7 +24849,7 @@ def solve_model(
 
         result = solve_gp(
             _gp_model,
-            time_limit=time_limit,
+            time_limit=_remaining_budget(),
             gap_tolerance=gap_tolerance,
             nlp_solver=nlp_solver,
             ipopt_options=ipopt_options,
@@ -24847,7 +24889,7 @@ def solve_model(
         _warn_abs_gap_ignored("The signomial global engine", abs_gap_tolerance)
         sgo_result = solve_signomial_global(
             model,
-            time_limit=time_limit,
+            time_limit=_remaining_budget(),
             gap_tolerance=gap_tolerance,
             max_nodes=max_nodes if max_nodes else 100000,
         )
@@ -24901,7 +24943,7 @@ def solve_model(
 
         result = solve_gp_minlp(
             model,
-            time_limit=time_limit,
+            time_limit=_remaining_budget(),
             gap_tolerance=gap_tolerance,
             max_nodes=max_nodes,
             nlp_solver=nlp_solver,
@@ -24958,7 +25000,7 @@ def solve_model(
         ):
             gp_result = solve_gp(
                 _gp_model,
-                time_limit=time_limit,
+                time_limit=_remaining_budget(),
                 gap_tolerance=gap_tolerance,
                 nlp_solver=nlp_solver,
                 ipopt_options=ipopt_options,
@@ -25010,7 +25052,7 @@ def solve_model(
         from discopt import _boolean_elimination
 
         if _boolean_elimination.boolean_elimination_enabled():
-            _be_result = _boolean_elimination.solve(model, time_limit=float(time_limit))
+            _be_result = _boolean_elimination.solve(model, time_limit=_remaining_budget())
             if _be_result is not None:
                 _declare_route(_be_result.algorithm_route or "boolean-elimination")
                 return _be_result
@@ -25026,7 +25068,7 @@ def solve_model(
             return solve_benders(
                 model,
                 structure=decomposition_structure,
-                time_limit=time_limit,
+                time_limit=_remaining_budget(),
                 gap_tolerance=gap_tolerance,
                 max_iterations=max_nodes,
                 nlp_solver=nlp_solver,
@@ -25040,7 +25082,7 @@ def solve_model(
             return solve_lagrangian(
                 model,
                 structure=decomposition_structure,
-                time_limit=time_limit,
+                time_limit=_remaining_budget(),
                 gap_tolerance=gap_tolerance,
                 max_iterations=max_nodes,
                 nlp_solver=nlp_solver,
@@ -25053,7 +25095,7 @@ def solve_model(
                 "dantzig_wolfe: discopt branch-price-and-cut (decomposition='dantzig_wolfe')"
             )
             _dw_defaults: dict[str, Any] = dict(
-                time_limit=time_limit, gap_tolerance=gap_tolerance, max_nodes=max_nodes
+                time_limit=_remaining_budget(), gap_tolerance=gap_tolerance, max_nodes=max_nodes
             )
             if abs_gap_tolerance is not None:
                 _dw_defaults["abs_gap_tolerance"] = abs_gap_tolerance
@@ -25082,7 +25124,7 @@ def solve_model(
             if expl.recommendation is not MethodKind.NONE:
                 decomposed = advisor.decompose()
                 result = decomposed.solve(
-                    time_limit=time_limit,
+                    time_limit=_remaining_budget(),
                     gap_tolerance=gap_tolerance,
                     max_iterations=max_nodes,
                     nlp_solver=nlp_solver,
@@ -25167,7 +25209,7 @@ def solve_model(
         return solve_mip_nlp(
             model,
             method=_oa_method,
-            time_limit=time_limit,
+            time_limit=_remaining_budget(),
             gap_tolerance=gap_tolerance,
             max_iterations=max_nodes,
             nlp_solver=nlp_solver,
@@ -25211,10 +25253,6 @@ def solve_model(
             loa_kwargs["algorithm"] = gdp_method
         else:
             _declare_route("gdpopt-loa: logic-based outer approximation (MILP master + NLP)")
-        # #2079: what is LEFT of the budget, not ``time_limit``: the passes above
-        # ran on this solve's clock (34 s of them on GDPlib ``stranded_gas``), and
-        # handing the decomposition a fresh ``time_limit`` let the run overrun by
-        # exactly that much.
         _gdp_result = solve_gdpopt_loa(
             model,
             time_limit=_remaining_budget(),
@@ -25223,9 +25261,6 @@ def solve_model(
             nlp_solver=nlp_solver,
             **loa_kwargs,
         )
-        # The decomposition's clock starts at its own entry; the caller's wall is
-        # this solve's (#2079).
-        _gdp_result.wall_time = time.perf_counter() - _solve_t0
         return _gdp_result
 
     # Capture any modeler-provided GAMS start (``x.l`` -> _gams_initial_values)
@@ -25811,22 +25846,11 @@ def solve_model(
             _iml = _get_transformation("integer.multilinear").apply(model, deadline=_iml_expired)
             if _iml is not model:
                 from discopt._relax.problem_classifier import ProblemClass, classify_problem
-                from discopt._relax.term_classifier import classify_nonlinear_terms
 
                 # Does the reform eliminate *all* nonlinearity (pure MILP)? Then
                 # route to the MILP engine as the bilinear pass does; otherwise
                 # keep the reformed model on the spatial B&B path (still tighter).
-                _iml_nl = classify_nonlinear_terms(_iml)
-                _iml_pure_milp = not (
-                    _iml_nl.bilinear
-                    or _iml_nl.trilinear
-                    or _iml_nl.multilinear
-                    or _iml_nl.monomial
-                    or _iml_nl.fractional_power
-                    or _iml_nl.bilinear_with_fp
-                    or _iml_nl.ratio_of_products
-                    or _iml_nl.general_nl
-                )
+                _iml_pure_milp = _shown_linear(_iml, _solve_t0 + float(time_limit))
                 # Blowup guard for the *spatial-path* case. The big-M/AND auxes
                 # only pay off when they tighten a *binding* dual bound (ex1252:
                 # the objective barrier); on an already-tractable instance they
@@ -26007,7 +26031,6 @@ def solve_model(
         # no benefit — so the reformulation is discarded and the original model
         # is solved unchanged. This keeps the pass a strict improvement.
         from discopt._relax.problem_classifier import ProblemClass, classify_problem
-        from discopt._relax.term_classifier import classify_nonlinear_terms
 
         # Require the reformulation to be a *genuinely* pure MILP: classify_problem
         # is largely extract_lp_data-based and can report MILP while nonlinear
@@ -26016,17 +26039,7 @@ def solve_model(
         # engine would solve a lossy linear projection — falsely unbounded when a
         # dropped nonlinear constraint was what bounded an open variable
         # (carton7, issue #286).
-        _ipx_nl = classify_nonlinear_terms(_ipx) if _ipx is not model else None
-        _ipx_pure_milp = _ipx_nl is not None and not (
-            _ipx_nl.bilinear
-            or _ipx_nl.trilinear
-            or _ipx_nl.multilinear
-            or _ipx_nl.monomial
-            or _ipx_nl.fractional_power
-            or _ipx_nl.bilinear_with_fp
-            or _ipx_nl.ratio_of_products
-            or _ipx_nl.general_nl
-        )
+        _ipx_pure_milp = _ipx is not model and _shown_linear(_ipx, _solve_t0 + float(time_limit))
         _ipx_adopt = _ipx_pure_milp and classify_problem(_ipx) == ProblemClass.MILP
         # #1940: inside a race arm the arm IS the choice -- "lift" takes the legacy
         # adoption below unchanged, "unlifted" declines it.
@@ -26849,11 +26862,13 @@ def solve_model(
             if _pure_continuous:
                 if _pure_continuous_convexity_known and _pure_continuous_is_convex:
                     _declare_route("convex-qp: discopt convex QP solve")
-                    return _solve_qp(model, t_start, prefer_pounce=nlp_solver == "pounce")
+                    return _solve_qp(
+                        model, t_start, time_limit, prefer_pounce=nlp_solver == "pounce"
+                    )
                 _pure_continuous_force_spatial = True
             else:
                 _declare_route("convex-qp: discopt convex QP solve")
-                return _solve_qp(model, t_start, prefer_pounce=nlp_solver == "pounce")
+                return _solve_qp(model, t_start, time_limit, prefer_pounce=nlp_solver == "pounce")
         elif problem_class == ProblemClass.MILP:
             # #748: the specialized MILP engines (``_solve_milp_simplex`` / the
             # HiGHS route) do not receive or consult ``lazy_constraints``
@@ -28689,15 +28704,21 @@ def solve_model(
         # dead-end after the root and a no-incumbent exhaustion would be *falsely*
         # certified (the worst failure class, issue #185), so it falls back to the
         # NLP/alphaBB path below.
+        from discopt._relax.presolve_deadline import WalkDeadlineReached
+
         try:
             _mc_lp_relaxer = MccormickLPRelaxer(
                 model,
                 psd_cuts=psd_cuts,
                 rlt_cuts=_eff_rlt_cuts,
                 rlt_level1=_eff_rlt_level1,
+                terms_deadline=_solve_t0 + float(time_limit),
             )
         except Exception as e:
-            logger.warning("McCormick LP relaxer setup failed: %s", e)
+            if isinstance(e, WalkDeadlineReached):
+                logger.info("McCormick LP relaxer setup ended with the time limit: %s", e)
+            else:
+                logger.warning("McCormick LP relaxer setup failed: %s", e)
             _mc_lp_relaxer = None
             _mc_mode = "none"
         else:
@@ -29579,7 +29600,7 @@ def solve_model(
     # --- B&B loop ---
     iteration = 0
     _deadline = t_start + time_limit
-    # #1924: the node loop's cold relaxation builds abort one fallback reserve past
+    # #1924: the node loop's cold relaxation builds abort ``_ROOT_BUILD_ABORT_GRACE_S`` past
     # the solve deadline (``DISCOPT_NODE_BUILD_ABORT``); see ``_setup_abort_deadline``.
     _node_abort_deadline: Optional[float] = (
         _deadline + _ROOT_BUILD_ABORT_GRACE_S
@@ -39976,7 +39997,7 @@ def _solve_pounce_route(
                 outcome = _solve_lp_matrix(
                     model,
                     t_start,
-                    _remaining(),
+                    time_limit,
                     solve_fn,
                     "POUNCE lp-ipm",
                     strict=True,
@@ -39988,7 +40009,7 @@ def _solve_pounce_route(
                 outcome = _solve_qp_matrix(
                     model,
                     t_start,
-                    _remaining(),
+                    time_limit,
                     solve_fn,
                     "POUNCE qp-ipm",
                     strict=True,
@@ -40019,7 +40040,7 @@ def _solve_pounce_route(
                 outcome = _solve_qp_matrix(
                     model,
                     t_start,
-                    _remaining(),
+                    time_limit,
                     solve_fn,
                     "POUNCE qp-ipm",
                     strict=True,
@@ -40359,7 +40380,9 @@ def _solve_nlp_bb(
         try:
             from discopt._relax.convexity import classify_model as _classify_model
 
-            _model_is_convex, _ = _classify_model(model, use_certificate=True)
+            _model_is_convex, _ = _classify_model(
+                model, use_certificate=True, deadline=t_start + time_limit
+            )
         except Exception as exc:  # noqa: BLE001 - see below
             # #1520: kept as a sound fallback: "not convex" runs NLP-BB in its
             # heuristic (uncertified) mode.
@@ -45157,6 +45180,14 @@ def _solve_lp_gurobi(
     return result
 
 
+def _time_left(t_start: float, time_limit: float | None) -> float | None:
+    """The part of a ``time_limit`` that began at ``t_start`` an engine may still use
+    (``None``: no limit). Never 0, which POUNCE's ``max_wall_time`` refuses."""
+    if time_limit is None:
+        return None
+    return max(float(time_limit) - (time.perf_counter() - t_start), 1e-3)
+
+
 def _solve_lp_matrix(
     model: Model,
     t_start: float,
@@ -45239,7 +45270,7 @@ def _solve_lp_matrix(
             A_eq=A_eq,
             b_eq=b_eq,
             bounds=bounds,
-            time_limit=time_limit,
+            time_limit=_time_left(t_start, time_limit),
         )
     except Exception as e:
         if strict:
@@ -45612,7 +45643,12 @@ def _declared_box_relaxed_to_ipm_inf(bounds) -> bool:
     return bool(np.any((arr >= finite_bound_threshold()) & (arr < 1e20)))
 
 
-def _solve_qp(model: Model, t_start: float, prefer_pounce: bool = False) -> SolveResult:
+def _solve_qp(
+    model: Model,
+    t_start: float,
+    time_limit: float | None = None,
+    prefer_pounce: bool = False,
+) -> SolveResult:
     """Solve a QP with POUNCE, or report an error. There is no second engine.
 
     HiGHS-free by design (issue #359 / pure-Rust goal): a continuous QP is solved
@@ -45654,7 +45690,7 @@ def _solve_qp(model: Model, t_start: float, prefer_pounce: bool = False) -> Solv
     # Collects why a guard refused a returned point, so the terminal `error` can
     # carry the reason programmatically instead of only in the log (#1384).
     reject_reason: list[str] = []
-    result = _solve_qp_pounce(model, t_start, reject_reason=reject_reason)
+    result = _solve_qp_pounce(model, t_start, time_limit, reject_reason=reject_reason)
     if result is not None and result.status != "error":
         return result
 
@@ -45667,7 +45703,7 @@ def _solve_qp(model: Model, t_start: float, prefer_pounce: bool = False) -> Solv
     # guards are unconditional and still gate whatever the retry returns.
     if _declared_box_retry_applies(model):
         with declared_box_honored():
-            retried = _solve_qp_pounce(model, t_start, reject_reason=reject_reason)
+            retried = _solve_qp_pounce(model, t_start, time_limit, reject_reason=reject_reason)
         if retried is not None and retried.status != "error":
             logger.info(
                 "QP re-solved over the declared box (bounds in [1e15, 1e19) that "
@@ -46572,15 +46608,16 @@ def _convex_but_for_rounding(model: Model) -> bool:
 _NO_RUST_FORM = (IndexError, NotImplementedError, RecursionError, TypeError, ValueError)
 
 
-def _plainly_nonconvex(model: Model) -> bool:
+def _plainly_nonconvex(model: Model, time_limit: float) -> bool:
     """Whether one reading shows that ``model`` is not convex, so that nothing need prove it.
 
-    ``False`` says nothing; a model with a node that Rust does not have is one such."""
+    ``False`` says nothing; a model with a node that Rust does not have is one such, and one
+    that takes longer than ``time_limit`` to read."""
     from discopt import _rust
     from discopt._repr_cache import readonly_model_repr
 
     try:
-        return bool(_rust.plainly_nonconvex_py(readonly_model_repr(model)))
+        return bool(_rust.plainly_nonconvex_py(readonly_model_repr(model), time_limit))
     except _NO_RUST_FORM as exc:
         logger.debug("no early look at the convexity of the model: %s", exc)
         return False
@@ -46659,7 +46696,7 @@ def _solve_by_crate(
     for which in _crate_class_of(model, takes):
         if which == "spatial":
             prove = min(_CONVEX_LOOK_SHARE * left(), _CONVEX_LOOK_MAX_S)
-            if not _plainly_nonconvex(model) and _proved_convex_here(
+            if not _plainly_nonconvex(model, prove) and _proved_convex_here(
                 model, prove, float(gap_tolerance), abs_gap_tol
             ):
                 return None  # a convex model has routes of its own, with multipliers
@@ -48480,6 +48517,12 @@ def _solve_qp_matrix(
                 "starting from its primal point only",
                 engine,
             )
+    if time_limit is not None and time.perf_counter() - t_start >= time_limit:
+        # Reading a dense objective took the rest of the limit, and an engine that is
+        # called with nothing left still sets itself up.
+        return SolveResult(
+            status="time_limit", wall_time=time.perf_counter() - t_start, node_count=0
+        )
     try:
         result = solve_qp_fn(
             Q=Q_s,
@@ -48490,7 +48533,7 @@ def _solve_qp_matrix(
             b_eq=b_eq_s,
             bounds=bounds_s,
             integrality=integrality,
-            time_limit=time_limit,
+            time_limit=_time_left(t_start, time_limit),
             gap_tolerance=gap_tolerance,
             **start_kw,
         )
@@ -49534,6 +49577,7 @@ def _miqp_origin_shift(qp_data, lb: np.ndarray, ub: np.ndarray, n_orig: int, mod
     agree with the exact expanded ones to ``1e-9`` relative to the magnitude of the
     expanded terms; a larger disagreement means the extraction and the model
     describe different functions, which is refused loudly rather than solved.
+    ``b'`` is read off the model in the same way (:func:`_read_rows_at`).
 
     Returns ``(s, shifted_qp_data)``, or ``None`` when no column needs a shift
     (every box contains 0, so the solve is bit-identical to the unshifted one) or
@@ -49628,7 +49672,36 @@ def _miqp_origin_shift(qp_data, lb: np.ndarray, ub: np.ndarray, n_orig: int, mod
                 )
             const_new = f_s
             c_new[:n_orig] = g_s
+            _read_rows_at(ev, s, b, b_new, AS, qp_data.row_sense)
     return s, qp_data._replace(c=c_new, b_eq=b_new, obj_const=float(const_new))
+
+
+def _read_rows_at(ev, s: np.ndarray, b: np.ndarray, b_new: np.ndarray, AS, row_sense) -> None:
+    """Put ``rhs - body(s)``, with the body as written, in ``b_new`` (``b - A s``).
+
+    The rows have the rounding the constant of the objective has. ``y - c <= 0.1 (z - d)``
+    is extracted with the constant ``c - 0.1 d``, rounded, and ``b - A s`` then holds an
+    error of an ulp of ``c``. At ``z = d`` the row says ``y - c <= -2e-12`` where the box
+    says ``y >= c``: no point is left. A QP solver that looks at that row in its own units
+    finds the node infeasible, rightly, and the search ends without a proof.
+
+    Nothing is done unless the tape has the same rows in the same order: as many, of the
+    same senses, with values that agree to ``1e-9`` of the terms.
+    """
+    if ev.n_constraints != b.size or b.size == 0:
+        return
+    rhs, sense = np.zeros(b.size), np.zeros(b.size)
+    for start, stop, con in ev.constraint_row_map():
+        rhs[start:stop] = float(con.rhs)
+        sense[start:stop] = {"<=": 1.0, ">=": -1.0}.get(con.sense, 0.0)
+    if row_sense is None or not np.array_equal(sense, row_sense):
+        return
+    read = rhs - ev.evaluate_constraints(s)
+    size = 1.0 + np.abs(b)
+    if AS is not None:
+        size += np.abs(AS) @ np.abs(s[s != 0.0])
+    if np.all(np.abs(read - b_new) <= 1e-9 * size):  # False for NaN
+        b_new[:] = read
 
 
 #: #1928: largest slack block (``min(rows, cols)``) the batched QP wave hands to a

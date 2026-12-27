@@ -214,7 +214,9 @@ def _stage_fbbt_with_cutoff(
     return lb, ub, n_tight, infeasible
 
 
-def _root_lp_bound(model: Model, lb: np.ndarray, ub: np.ndarray) -> Optional[float]:
+def _root_lp_bound(
+    model: Model, lb: np.ndarray, ub: np.ndarray, deadline: Optional[float] = None
+) -> Optional[float]:
     """The McCormick-LP root dual bound over the box, for fixpoint convergence
     detection only (never used as a certificate here). Returns None if no bound."""
     # #1520: ``solve_at_node`` declines by status (a build failure is reported at
@@ -226,7 +228,7 @@ def _root_lp_bound(model: Model, lb: np.ndarray, ub: np.ndarray) -> Optional[flo
     from discopt._relax.mccormick_lp import MccormickLPRelaxer
 
     try:
-        relaxer = MccormickLPRelaxer(model, build_incremental=False)
+        relaxer = MccormickLPRelaxer(model, build_incremental=False, terms_deadline=deadline)
     except Exception as exc:  # noqa: BLE001 - see above
         warn_fallback_once("McCormick LP relaxer setup (root fixpoint)", exc, "no root LP bound")
         return None
@@ -301,7 +303,7 @@ def run_root_fixpoint(
     )
 
     if measure_bound:
-        result.root_bound_before = _root_lp_bound(model, lb, ub)
+        result.root_bound_before = _root_lp_bound(model, lb, ub, deadline)
 
     prev_bound = result.root_bound_before
 
@@ -366,7 +368,7 @@ def run_root_fixpoint(
         if round_tightened == 0:
             break
         if measure_bound:
-            cur_bound = _root_lp_bound(model, lb, ub)
+            cur_bound = _root_lp_bound(model, lb, ub, deadline)
             if (
                 cur_bound is not None
                 and prev_bound is not None
@@ -380,7 +382,7 @@ def run_root_fixpoint(
 
     if measure_bound:
         result.root_bound_after = (
-            _root_lp_bound(model, lb, ub) if prev_bound is None else prev_bound
+            _root_lp_bound(model, lb, ub, deadline) if prev_bound is None else prev_bound
         )
 
     result.lb = lb

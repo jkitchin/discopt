@@ -250,13 +250,19 @@ def test_the_limit_binds_under_deterministic_too(phase, monkeypatch, other_route
 
 
 @pytest.mark.smoke
-@pytest.mark.parametrize("how", ["backend", "opt-out"])
-def test_a_chosen_backend_and_the_opt_out_are_not_stopped(how, monkeypatch):
+def test_the_opt_out_is_not_stopped(monkeypatch):
     _expire_at(monkeypatch, "validating the model")
-    options = {"solver": "pounce"} if how == "backend" else {}
-    if how == "opt-out":
-        monkeypatch.setenv("DISCOPT_PRESOLVE_DEADLINE", "0")
-    assert _chain(4).solve(time_limit=30, **options).x is not None
+    monkeypatch.setenv("DISCOPT_PRESOLVE_DEADLINE", "0")
+    assert _chain(4).solve(time_limit=30).x is not None
+
+
+@pytest.mark.smoke
+def test_the_limit_binds_before_a_chosen_engine_too(monkeypatch):
+    """The set-up is the same for each of them, and no engine starts after the limit."""
+    _expire_at(monkeypatch, "validating the model")
+    for solver in ("bb", "amp", "surrogate", "mip-nlp", "pounce"):
+        r = _chain(4).solve(time_limit=30, solver=solver)
+        assert r.status == "time_limit" and r.x is None, solver
 
 
 @pytest.mark.smoke

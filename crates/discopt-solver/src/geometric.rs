@@ -60,6 +60,21 @@ const INF: f64 = 1e20;
 #[derive(Clone, Default)]
 struct Signomial(BTreeMap<Powers, Q>);
 
+/// What `node` is computed from, or `None` for a node that no signomial has.
+fn operands(node: &ExprNode) -> Option<Vec<ExprId>> {
+    Some(match node {
+        ExprNode::Constant(_) | ExprNode::Variable { size: 1, .. } => Vec::new(),
+        ExprNode::BinaryOp { left, right, .. } => vec![*left, *right],
+        ExprNode::UnaryOp { operand, .. } => vec![*operand],
+        ExprNode::SumOver { terms } => terms.clone(),
+        ExprNode::FunctionCall {
+            func: MathFunc::Sqrt,
+            args,
+        } => args.clone(),
+        _ => return None,
+    })
+}
+
 impl Signomial {
     fn term(powers: Powers, c: Q) -> Self {
         let mut out = Signomial::default();
@@ -131,6 +146,19 @@ impl Signomial {
     /// The body `root`, read for positive variables.
     fn of(model: &ModelRepr, root: ExprId) -> Option<Self> {
         let arena = &model.arena;
+        // How often each node is read, so that the last reader can have its terms: a copy for
+        // each `+` of a long sum took 3 s for the 2,000 terms a body may have.
+        let mut reads: HashMap<usize, usize> = HashMap::from([(root.0, 1)]);
+        let mut walk = vec![root];
+        while let Some(id) = walk.pop() {
+            for t in operands(arena.get(id))? {
+                let n = reads.entry(t.0).or_insert(0);
+                *n += 1;
+                if *n == 1 {
+                    walk.push(t);
+                }
+            }
+        }
         let mut done: HashMap<usize, Signomial> = HashMap::new();
         let mut stack = vec![(root, false)];
         while let Some((id, ready)) = stack.pop() {
@@ -140,22 +168,17 @@ impl Signomial {
             let node = arena.get(id);
             if !ready {
                 stack.push((id, true));
-                match node {
-                    ExprNode::Constant(_) | ExprNode::Variable { size: 1, .. } => {}
-                    ExprNode::BinaryOp { left, right, .. } => {
-                        stack.extend([(*left, false), (*right, false)]);
-                    }
-                    ExprNode::UnaryOp { operand, .. } => stack.push((*operand, false)),
-                    ExprNode::SumOver { terms } => stack.extend(terms.iter().map(|&t| (t, false))),
-                    ExprNode::FunctionCall {
-                        func: MathFunc::Sqrt,
-                        args,
-                    } => stack.extend(args.iter().map(|&t| (t, false))),
-                    _ => return None,
-                }
+                stack.extend(operands(node)?.into_iter().map(|t| (t, false)));
                 continue;
             }
-            let of = |id: &ExprId| &done[&id.0];
+            let mut of = |id: &ExprId| {
+                let left = reads.get_mut(&id.0)?;
+                *left -= 1;
+                match *left {
+                    0 => done.remove(&id.0),
+                    _ => done.get(&id.0).cloned(),
+                }
+            };
             let one = Q::one();
             let own = match node {
                 ExprNode::Constant(v) => Self::default().plus(&number(exact(*v)?), &one)?,
@@ -165,26 +188,26 @@ impl Signomial {
                 ExprNode::UnaryOp {
                     op: UnOp::Neg,
                     operand,
-                } => Self::default().plus(of(operand), &-one)?,
+                } => Self::default().plus(&of(operand)?, &-one)?,
                 ExprNode::SumOver { terms } => {
                     let mut sum = Self::default();
                     for t in terms {
-                        sum = sum.plus(of(t), &one)?;
+                        sum = sum.plus(&of(t)?, &one)?;
                     }
                     sum
                 }
                 ExprNode::BinaryOp { op, left, right } => match op {
-                    BinOp::Add => of(left).clone().plus(of(right), &one)?,
-                    BinOp::Sub => of(left).clone().plus(of(right), &-one)?,
-                    BinOp::Mul => of(left).times(of(right))?,
-                    BinOp::Div => of(left).times(&of(right).power(&-one)?)?,
+                    BinOp::Add => of(left)?.plus(&of(right)?, &one)?,
+                    BinOp::Sub => of(left)?.plus(&of(right)?, &-one)?,
+                    BinOp::Mul => of(left)?.times(&of(right)?)?,
+                    BinOp::Div => of(left)?.times(&of(right)?.power(&-one)?)?,
                     BinOp::Pow => match arena.get(*right) {
-                        ExprNode::Constant(p) => of(left).power(&exact(*p)?)?,
+                        ExprNode::Constant(p) => of(left)?.power(&exact(*p)?)?,
                         _ => return None,
                     },
                 },
                 ExprNode::FunctionCall { args, .. } => {
-                    of(args.first()?).power(&Q::new(1.into(), 2.into()))?
+                    of(args.first()?)?.power(&Q::new(1.into(), 2.into()))?
                 }
                 _ => return None,
             };
@@ -573,6 +596,53 @@ mod tests {
             (v - 2.0).abs() < 2e-4 && b >= 2.0 && b < 2.0 + 4e-4,
             "{v} {b}"
         );
+    }
+
+    /// The last reader of a node takes its terms, and no reader before it.
+    #[test]
+    fn a_node_may_be_read_more_than_once() {
+        let variable = |arena: &mut ExprArena, index: usize| {
+            arena.add(ExprNode::Variable {
+                name: format!("x{index}"),
+                index,
+                size: 1,
+                shape: vec![],
+            })
+        };
+        let mut arena = ExprArena::new();
+        let (x, y) = (variable(&mut arena, 0), variable(&mut arena, 1));
+        let mut op = |op, left, right| arena.add(ExprNode::BinaryOp { op, left, right });
+        // s = x + y, p = x y; s s + s - p p / p + s
+        let (s, p) = (op(BinOp::Add, x, y), op(BinOp::Mul, x, y));
+        let ss = op(BinOp::Mul, s, s);
+        let pp = op(BinOp::Mul, p, p);
+        let ratio = op(BinOp::Div, pp, p);
+        let left = op(BinOp::Add, ss, s);
+        let less = op(BinOp::Sub, left, ratio);
+        let root = op(BinOp::Add, less, s);
+        // A long chain of `+` over the same node.
+        let mut chain = root;
+        for _ in 0..500 {
+            chain = op(BinOp::Add, chain, s);
+        }
+        let mut model = repr(&Model::new());
+        model.arena = arena;
+        let whole = |k: i64| Q::from_integer(k.into());
+        let powers = |a: i64, b: i64| -> Powers {
+            let both = [(0, whole(a)), (1, whole(b))];
+            both.into_iter().filter(|(_, q)| !q.is_zero()).collect()
+        };
+        for (at, each) in [(root, 2), (chain, 502)] {
+            let expected = [
+                (powers(2, 0), whole(1)),
+                (powers(0, 2), whole(1)),
+                (powers(1, 1), whole(1)), // 2 x y - x y
+                (powers(1, 0), whole(each)),
+                (powers(0, 1), whole(each)),
+            ];
+            let read = Signomial::of(&model, at).expect("a signomial");
+            assert_eq!(read.0, expected.into_iter().collect());
+        }
     }
 
     /// Rows that contradict each other are linear in the logarithms.

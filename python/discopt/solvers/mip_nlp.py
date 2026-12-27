@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from typing import Any, Optional, cast
 
+from discopt import _setup_clock
 from discopt.modeling.core import Model, ObjectiveSense, SolveResult
 from discopt.solvers.mip_nlp_options import (
     FP_OPTION_KEYS,
@@ -238,6 +239,7 @@ def _try_direct_nlp(
     solver_module: Any,
 ) -> tuple[SolveResult | None, dict[str, object] | None]:
     strategy = "direct_nlp"
+    t_start = time.perf_counter()
     fallback = _requires_known_convexity(
         model,
         problem_class=problem_class,
@@ -261,7 +263,7 @@ def _try_direct_nlp(
         model,
         time_limit,
         None,
-        time.perf_counter(),
+        t_start,
         nlp_solver,
         initial_point=initial_point,
         # #1501: the model was just proved convex, so ask for the same unscaled
@@ -379,9 +381,12 @@ def _try_integer_free_lp(
     import discopt.solver as solver_module
     from discopt._relax.problem_classifier import ProblemClass, classify_problem
 
-    if classify_problem(model) != ProblemClass.LP:
+    t_start = time.perf_counter()
+    with _setup_clock.setup_clock(t_start + float(time_limit)):
+        problem_class = classify_problem(model)
+    if problem_class != ProblemClass.LP:
         return None
-    result = _solve_lp_like_default_route(model, time.perf_counter(), time_limit, solver_module)
+    result = _solve_lp_like_default_route(model, t_start, time_limit, solver_module)
     ensure_mip_nlp_trace(result, method=method, profile=profile, shot_config=shot_config)
     return _annotate_strategy_trace(
         result,
@@ -583,6 +588,7 @@ def _try_direct_qp(
     solver_module: Any,
 ) -> tuple[SolveResult | None, dict[str, object] | None]:
     strategy = "direct_miqp" if is_miqp else "direct_qp"
+    t_start = time.perf_counter()
     if backend == "simplex":
         return None, _direct_attempt(
             problem_class=problem_class,
@@ -600,7 +606,6 @@ def _try_direct_qp(
     if fallback is not None:
         return None, fallback
 
-    t_start = time.perf_counter()
     result = None
     if backend == "gurobi":
         result = solver_module._solve_qp_gurobi(model, t_start, time_limit, gap_tolerance)
@@ -628,6 +633,7 @@ def _try_direct_qp(
         result = solver_module._solve_qp(
             model,
             t_start,
+            time_limit,
             prefer_pounce=nlp_solver == "pounce",
         )
 
@@ -668,6 +674,7 @@ def _try_direct_qcp(
         "miqcp": "direct_miqcp",
         "miqcqp": "direct_miqcqp",
     }[problem_class]
+    t_start = time.perf_counter()
     if backend != "gurobi":
         return None, _direct_attempt(
             problem_class=problem_class,
@@ -686,7 +693,7 @@ def _try_direct_qcp(
         return None, fallback
     result = solver_module._solve_qcp_gurobi(
         model,
-        time.perf_counter(),
+        t_start,
         time_limit,
         gap_tolerance,
     )
@@ -736,8 +743,10 @@ def _try_solve_shot_direct_strategy(
             "fallback_reason": "external_hooks_requested",
             "external_hooks": requested_hooks,
         }
+    t_start = time.perf_counter()
     try:
-        problem_class = classify_problem(model)
+        with _setup_clock.setup_clock(t_start + float(time_limit)):
+            problem_class = classify_problem(model)
     except Exception as exc:
         return None, {
             "candidate_strategy": "direct",
@@ -745,6 +754,8 @@ def _try_solve_shot_direct_strategy(
             "fallback_reason": f"classification_failed: {type(exc).__name__}",
         }
 
+    # Each direct method starts its own clock.
+    time_limit = max(0.0, float(time_limit) - (time.perf_counter() - t_start))
     problem_value = problem_class.value
     if backend not in _DIRECT_BACKENDS:
         return None, {
@@ -909,6 +920,13 @@ def _solve_mip_nlp_body(
     **kwargs: Any,
 ) -> SolveResult:
     """The body of :func:`solve_mip_nlp`, run inside its abs-gap scope."""
+    end = time.perf_counter() + float(time_limit)
+
+    def left() -> float:
+        """For a method whose clock starts at its own entry. The class of the model is read
+        before, 1.7 s for a dense quadratic of 2,500 columns."""
+        return max(0.0, end - time.perf_counter())
+
     method = _normalize_method(method)
     from discopt._relax.factorable_reform import canonicalize_entropy
 
@@ -968,7 +986,7 @@ def _solve_mip_nlp_body(
                     lifted,
                     method=method,
                     mip_nlp_options=mip_nlp_options,
-                    time_limit=time_limit,
+                    time_limit=left(),
                     gap_tolerance=gap_tolerance,
                     max_iterations=max_iterations,
                     nlp_solver=nlp_solver,
@@ -1017,7 +1035,7 @@ def _solve_mip_nlp_body(
                 options.setdefault("integer_to_binary", True)
             result = solve_lp_nlp_bb(
                 model,
-                time_limit=time_limit,
+                time_limit=left(),
                 gap_tolerance=gap_tolerance,
                 max_iterations=max_iterations,
                 nlp_solver=nlp_solver,
@@ -1041,31 +1059,38 @@ def _solve_mip_nlp_body(
                 backend="gurobi",
             )
 
-        direct_result, direct_attempt = _try_solve_shot_direct_strategy(
-            model,
-            method=method,
-            profile=profile,
-            shot_config=shot_config,
-            options=options,
-            time_limit=time_limit,
-            gap_tolerance=gap_tolerance,
-            max_iterations=max_iterations,
-            nlp_solver=nlp_solver,
-            initial_point=initial_point,
-        )
-        if direct_result is not None:
-            return direct_result
+        try:
+            direct_result, direct_attempt = _try_solve_shot_direct_strategy(
+                model,
+                method=method,
+                profile=profile,
+                shot_config=shot_config,
+                options=options,
+                time_limit=left(),
+                gap_tolerance=gap_tolerance,
+                max_iterations=max_iterations,
+                nlp_solver=nlp_solver,
+                initial_point=initial_point,
+            )
+            if direct_result is not None:
+                return direct_result
 
-        lp_result = _try_integer_free_lp(
-            model,
-            method=method,
-            profile=profile,
-            shot_config=shot_config,
-            options=options,
-            time_limit=time_limit,
-        )
-        if lp_result is not None:
-            return lp_result
+            lp_result = _try_integer_free_lp(
+                model,
+                method=method,
+                profile=profile,
+                shot_config=shot_config,
+                options=options,
+                time_limit=left(),
+            )
+            if lp_result is not None:
+                return lp_result
+        except _setup_clock.SetupExpired as exc:
+            from discopt.solvers.oa import _expired_result
+
+            result = _expired_result(exc, end - float(time_limit))
+            ensure_mip_nlp_trace(result, method=method, profile=profile, shot_config=shot_config)
+            return result
 
         if method == "fp":
             from discopt.solvers.oa import _normalize_init_strategy, solve_feasibility_pump
@@ -1080,7 +1105,7 @@ def _solve_mip_nlp_body(
 
             result = solve_feasibility_pump(
                 model,
-                time_limit=time_limit,
+                time_limit=left(),
                 gap_tolerance=gap_tolerance,
                 max_iterations=max_iterations,
                 nlp_solver=nlp_solver,
@@ -1118,7 +1143,7 @@ def _solve_mip_nlp_body(
 
             result = solve_goa(
                 model,
-                time_limit=time_limit,
+                time_limit=left(),
                 gap_tolerance=gap_tolerance,
                 max_iterations=max_iterations,
                 nlp_solver=nlp_solver,
@@ -1153,7 +1178,7 @@ def _solve_mip_nlp_body(
                     options.setdefault("integer_to_binary", True)
             result = solve_lp_nlp_bb(
                 model,
-                time_limit=time_limit,
+                time_limit=left(),
                 gap_tolerance=gap_tolerance,
                 max_iterations=max_iterations,
                 nlp_solver=nlp_solver,
@@ -1191,7 +1216,7 @@ def _solve_mip_nlp_body(
 
         result = solve_oa(
             model,
-            time_limit=time_limit,
+            time_limit=left(),
             gap_tolerance=gap_tolerance,
             max_iterations=max_iterations,
             nlp_solver=nlp_solver,

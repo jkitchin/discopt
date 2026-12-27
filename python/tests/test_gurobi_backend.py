@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import sys
+import time
 import types
 
+import discopt._relax.uniform_relax  # noqa: F401 -- before a fake extension stands in for the real one
 import discopt.modeling as dm
 import numpy as np
 import pytest
@@ -993,7 +995,7 @@ def test_gurobi_miqp_time_limit_maps_incumbent_bound_and_gap(monkeypatch):
 
     monkeypatch.setattr(gurobi_backend, "solve_qp", fake_solve_qp)
 
-    result = solver._solve_qp_gurobi(m, t_start=0.0, time_limit=1.0)
+    result = solver._solve_qp_gurobi(m, t_start=time.perf_counter(), time_limit=30.0)
 
     assert result.status == "time_limit"
     assert result.objective == pytest.approx(7.0)
@@ -1615,7 +1617,7 @@ def test_gurobi_miqp_optimal_within_tolerance_maps_engine_bound(monkeypatch):
     monkeypatch.setattr(gurobi_backend, "solve_qp", fake_solve_qp)
     monkeypatch.setattr(solver, "_mip_recover_relaxation_duals", lambda *_a, **_k: (None,) * 3)
 
-    result = solver._solve_qp_gurobi(m, t_start=0.0, time_limit=1.0)
+    result = solver._solve_qp_gurobi(m, t_start=time.perf_counter(), time_limit=30.0)
 
     assert result.status == "optimal"
     assert result.objective == pytest.approx(7.0)

@@ -211,8 +211,27 @@ def _resolve_registry_target(nm: str, call: ast.Call) -> tuple[str, str]:
 # are scanned as part of the region. ``_convexity_rewrites`` (#1616 A-01) holds the
 # entropy and objective-epigraph rewrites so ``Model.convexity()`` shares them;
 # ``_exact_binary_multilinear_milp`` (#2487) holds the exact-MILP reforms, cached so
-# the convex route's dispatch and the solve share one.
-_FOLLOWED_HELPERS = ("_convexity_rewrites", "_exact_binary_multilinear_milp")
+# the convex route's dispatch and the solve share one. ``_shown_linear`` asks
+# ``_no_nonlinear_terms`` for the classification of a reformulation, and gives up at the
+# deadline; a helper may be called by one before it in this list.
+_FOLLOWED_HELPERS = (
+    "_convexity_rewrites",
+    "_exact_binary_multilinear_milp",
+    "_shown_linear",
+    "_no_nonlinear_terms",
+)
+
+
+def _followed(tree: ast.Module, fn: ast.FunctionDef, end: int) -> list[ast.FunctionDef]:
+    """The helpers that ``fn`` calls before line ``end``, or that one of them calls."""
+    calls = {_called_name(n) for n in ast.walk(fn) if isinstance(n, ast.Call) and n.lineno < end}
+    out = []
+    for helper in _FOLLOWED_HELPERS:
+        if helper in calls:
+            hfn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == helper)
+            calls |= {_called_name(n) for n in ast.walk(hfn) if isinstance(n, ast.Call)}
+            out.append(hfn)
+    return out
 
 
 def _scan() -> tuple[int, int, set[tuple[str, str]]]:
@@ -247,14 +266,8 @@ def _scan() -> tuple[int, int, set[tuple[str, str]]]:
     # on its behalf (``_FOLLOWED_HELPERS``). A pass moved into such a helper is
     # still a pre-solve pass; not following it would read as the call being gone.
     bodies: list[tuple[ast.FunctionDef, int]] = [(fn, end)]
-    region_calls = {
-        _called_name(n) for n in ast.walk(fn) if isinstance(n, ast.Call) and n.lineno < end
-    }
-    for helper in _FOLLOWED_HELPERS:
-        if helper not in region_calls:
-            continue  # test_followed_helpers_are_called guards the real source
-        hfn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == helper)
-        bodies.append((hfn, hfn.end_lineno + 1))
+    # test_followed_helpers_are_called guards that the real source calls them all.
+    bodies += [(hfn, hfn.end_lineno + 1) for hfn in _followed(tree, fn, end)]
     for body, stop in bodies:
         found |= _collect(body, stop)
     return fn.lineno, end, found
@@ -479,6 +492,13 @@ INVENTORY: tuple[tuple[str, str, str, str], ...] = (
     ("discopt._relax.presolve_pipeline", "run_root_presolve", "wall", "OBBT"),
     ("discopt.solvers._root_presolve", "tighten_root_bounds_with_fbbt", "wall", "root FBBT"),
     # --- trivial: linear in model size by construction ------------------------
+    (
+        "discopt._structure_memo",
+        "structure_memo",
+        "trivial",
+        "one pass over the rows for the key; what it computes here is the row "
+        "``classify_nonlinear_terms`` above, which also has the solve's deadline",
+    ),
     (
         "discopt._relax.convex_tangent_rows",
         "convex_tangent_rows_enabled",
@@ -750,7 +770,7 @@ def test_followed_helpers_are_called():
         n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "solve_model"
     )
     _start, end, _found = _scan()
-    calls = {_called_name(n) for n in ast.walk(fn) if isinstance(n, ast.Call) and n.lineno < end}
+    calls = {hfn.name for hfn in _followed(tree, fn, end)}
     defined = {n.name for n in tree.body if isinstance(n, ast.FunctionDef)}
     checked = 0
     for helper in _FOLLOWED_HELPERS:

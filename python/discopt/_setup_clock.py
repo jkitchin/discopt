@@ -35,9 +35,10 @@ import contextvars
 import time
 from typing import Any, Iterator, Mapping, Optional
 
-#: Work units (expression nodes and rows visited) before the clock is read at all. The
-#: whole set-up takes 60 to 70 us a node (``acopf_caseactivsg25k_qcqp``: 58 s for 871,000),
-#: so a model below this finishes it in well under a second.
+#: Work units (expression nodes, rows and entries of constant arrays visited) before the
+#: clock is read at all. The whole set-up takes 60 to 70 us a node
+#: (``acopf_caseactivsg25k_qcqp``: 58 s for 871,000), so a model below this finishes it in
+#: well under a second.
 FREE_WORK = 10_000
 
 
@@ -91,6 +92,20 @@ def poll(work: int = 1) -> None:
     clock.work += work
     if clock.work > FREE_WORK and time.perf_counter() >= clock.deadline:
         raise SetupExpired(clock.phase, clock.held)
+
+
+def remaining() -> Optional[float]:
+    """The seconds to the published deadline, or ``None`` without one."""
+    clock = _CLOCK.get()
+    if clock is None or clock.deadline is None:
+        return None
+    return clock.deadline - time.perf_counter()
+
+
+def expire(phase: str) -> None:
+    """End the solve now: ``phase`` cannot be interrupted, and would end past the deadline."""
+    clock = _CLOCK.get()
+    raise SetupExpired(phase, None if clock is None else clock.held)
 
 
 def checkpoint(phase: str) -> None:

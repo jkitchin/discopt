@@ -30,10 +30,11 @@ from __future__ import annotations
 
 import logging
 import math
+import operator
 import threading
 from dataclasses import dataclass, field
 from fractions import Fraction
-from typing import Any, Optional
+from typing import Any, Optional, cast
 
 import numpy as np
 
@@ -184,7 +185,7 @@ class NonlinearTerms:
         a distinct-variable product.
     monomial : list of (int, int)
         Each entry is (var_idx, exponent) for x_i^n, n integer ≥ 2.
-    general_nl : list of Expression
+    general_nl : list of Expression, each node once
         Nonlinear expression nodes that are neither bilinear, trilinear,
         higher-order multilinear, nor monomial (e.g., sin, cos, exp, log,
         sqrt, tan, abs).
@@ -1711,6 +1712,11 @@ def _classify_recursion_headroom(model: Model) -> int:
     return min(2000 + 6 * size, 600_000)
 
 
+#: Where :func:`classify_nonlinear_terms` keeps its last answer. The name ends in
+#: ``_cache`` so that a copy or pickle of the model leaves it out.
+_TERMS_ATTR = "_nonlinear_terms_cache"
+
+
 def classify_nonlinear_terms(
     model: Model, abort_deadline: Optional[float] = None
 ) -> NonlinearTerms:
@@ -1732,7 +1738,25 @@ def classify_nonlinear_terms(
     silently lost its whole term catalog.  Run the walk with size-scaled
     headroom on a large stack, reusing the runner proven for the convexity and
     factorable walks (issues #266/#271).
+
+    A solve asks for the terms of one model two to five times, so the last answer is
+    kept with the model and returned while its objective and rows are the same objects.
+    It reads no bound and no parameter value. Callers must not change it.
     """
+    source = [
+        None if model._objective is None else model._objective.expression,
+        *_algebraic_bodies(model._constraints),
+    ]
+    kept = model.__dict__.get(_TERMS_ATTR)
+    if kept is not None:
+        n_variables, bodies, terms, attempt = kept
+        if (
+            n_variables == len(model._variables)
+            and len(bodies) == len(source)
+            and all(map(operator.is_, bodies, source))
+        ):
+            _record_route(attempt)
+            return cast(NonlinearTerms, terms)
 
     # #2492: ``abort_deadline`` (an absolute ``time.perf_counter()`` time) bounds the
     # Python walks; past it ``WalkDeadlineReached`` propagates and nothing is
@@ -1752,7 +1776,7 @@ def classify_nonlinear_terms(
                 return attempt.terms, attempt
         if walk is not None:
             walk.check()
-        return _classify_nonlinear_terms_python(model), attempt
+        return _classify_nonlinear_terms_python(model, walk), attempt
 
     from .convexity.rules import _run_with_deep_recursion
 
@@ -1763,6 +1787,7 @@ def classify_nonlinear_terms(
         _classify, depth_need=_classify_recursion_headroom(model)
     )
     _record_route(attempt)
+    model.__dict__[_TERMS_ATTR] = (len(model._variables), source, terms, attempt)
     return terms
 
 
@@ -1950,7 +1975,42 @@ def _algebraic_bodies(constraints) -> list[Expression]:
     return out
 
 
-def _classify_nonlinear_terms_python(model: Model) -> NonlinearTerms:
+def _matrix_product_columns(expr: Expression, model: Model) -> tuple[list[int], list[int]] | None:
+    """The factors ``x_i, y_j`` of each term of ``x @ Q @ y`` with a constant ``Q``, in the
+    order in which its expansion lists them, or ``None`` for any other expression.
+
+    Expanding the 160,000 terms of a dense ``Q`` of 400 rows took 7 s, only to read these
+    columns back off the products.
+    """
+    if not isinstance(expr, MatMulExpression):
+        return None
+    if isinstance(expr.left, MatMulExpression):
+        x, q, y = expr.left.left, expr.left.right, expr.right
+    elif isinstance(expr.right, MatMulExpression):
+        x, q, y = expr.left, expr.right.left, expr.right.right
+    else:
+        return None
+    if not (isinstance(x, Variable) and isinstance(y, Variable) and isinstance(q, Constant)):
+        return None
+    if x.shape != (q.value.shape[0],) or y.shape != (q.value.shape[-1],) or q.value.ndim != 2:
+        return None
+    # Past the budget the expansion leaves products whole, which is another answer.
+    if q.value.size > _DISTRIBUTE_TERM_BUDGET or not np.all(np.isfinite(q.value)):
+        return None
+    # A zero entry is a term too, as in the expansion.
+    if isinstance(expr.left, MatMulExpression):  # the outer sum is over the columns
+        cols, rows = (a.ravel() for a in np.indices(q.value.T.shape))
+    else:
+        rows, cols = (a.ravel() for a in np.indices(q.value.shape))
+    return (
+        (rows + _compute_var_offset(x, model)).tolist(),
+        (cols + _compute_var_offset(y, model)).tolist(),
+    )
+
+
+def _classify_nonlinear_terms_python(
+    model: Model, walk: WalkDeadline | None = None
+) -> NonlinearTerms:
     """Walk the model's expression DAG and catalog nonlinear term structure.
 
     Scans all constraints and the objective.  Each unique bilinear/trilinear/monomial
@@ -1960,12 +2020,16 @@ def _classify_nonlinear_terms_python(model: Model) -> NonlinearTerms:
     ----------
     model : Model
         A discopt Model with objective and constraints set.
+    walk : WalkDeadline, optional
+        Raises ``WalkDeadlineReached`` between two nodes once its deadline has passed.
 
     Returns
     -------
     NonlinearTerms
         Catalog of nonlinear terms ready for AMP partitioning.
     """
+    if walk is None:
+        walk = WalkDeadline(None)
     result = NonlinearTerms()
 
     # Track seen terms to avoid duplicates
@@ -1975,6 +2039,10 @@ def _classify_nonlinear_terms_python(model: Model) -> NonlinearTerms:
     seen_monomial: set[tuple[int, int]] = set()
     # #1591: variable-free memo for the array-nonlinear test (pure structural).
     vf_memo: _VariableFreeMemo = {}
+    # The nodes classified so far, ``id(node) -> node`` (held for the reason
+    # ``_is_variable_free`` holds them). Distribution shares subtrees: 13,202 distinct
+    # terms of a surrogate's acquisition model were met 551,122 times.
+    classified: dict[int, Expression] = {}
     seen_fractional: set[tuple[int, float]] = set()
     seen_bilinear_fp: set[tuple[int, tuple[int, float]]] = set()
 
@@ -2060,8 +2128,17 @@ def _classify_nonlinear_terms_python(model: Model) -> NonlinearTerms:
         elements, so expanding the node itself covers every enclosing
         ``sum``/index/function.
         """
+        columns = _matrix_product_columns(expr, model)
+        if columns is not None:
+            walk.tick(len(columns[0]))
+            for i, j in zip(*columns):
+                if i == j:
+                    _record_monomial(i, 2)
+                else:
+                    _record_bilinear(i, j)
+            return
         if isinstance(expr, MatMulExpression) and static_shape(expr) == ():
-            contraction = scalar_matmul_contraction(expr)
+            contraction = scalar_matmul_contraction(expr, walk.check)
             elems = None if contraction is None else [contraction]
         else:
             elems = scalar_elements(expr)
@@ -2084,6 +2161,11 @@ def _classify_nonlinear_terms_python(model: Model) -> NonlinearTerms:
 
         if isinstance(expr, Variable):
             return  # bare variable — linear
+
+        if id(expr) in classified:
+            return  # the same node gives the same terms
+        classified[id(expr)] = expr
+        walk.tick()
 
         if _is_array_nonlinear(expr, vf_memo):
             _classify_array_nonlinear(expr)
@@ -2314,6 +2396,7 @@ def _classify_nonlinear_terms_python(model: Model) -> NonlinearTerms:
             rows = [body]
         bodies.extend(rows)
     for dist in distribute_bodies(bodies, pass_name="classify_nonlinear_terms"):
+        walk.check()
         _classify_node(dist)
 
     # ── Build partition_candidates ──

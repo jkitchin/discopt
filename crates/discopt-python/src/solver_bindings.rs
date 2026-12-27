@@ -333,11 +333,17 @@ pub fn solve_geometric_py<'py>(
 }
 
 /// Whether a polynomial of `repr` has a product that no box makes convex. `False` says
-/// nothing.
+/// nothing, as it does after `time_limit_s`.
 #[pyfunction]
-pub fn plainly_nonconvex_py(py: Python<'_>, repr: &PyModelRepr) -> bool {
+#[pyo3(signature = (repr, time_limit_s=None))]
+pub fn plainly_nonconvex_py(
+    py: Python<'_>,
+    repr: &PyModelRepr,
+    time_limit_s: Option<f64>,
+) -> PyResult<bool> {
+    let limit = time_limit_s.map(seconds).transpose()?.flatten();
     let model = repr.model();
-    py.allow_threads(|| discopt_solver::plainly_nonconvex(model))
+    Ok(py.allow_threads(|| discopt_solver::plainly_nonconvex(model, limit)))
 }
 
 /// A finder that calls `f`. An exception in it is reported and is no point.

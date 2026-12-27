@@ -97,8 +97,8 @@ def psd_decision_slack(magnitude: float) -> float:
 EXACT_PSD_MAX_BITS = 2048
 
 #: Deterministic work budget (exact rational multiply-subtract updates) for the
-#: :func:`psd_proved` fallback. An operation count, never a wall-clock limit, so a
-#: verdict does not depend on machine load; exhausting it means "not proved".
+#: :func:`psd_proved` fallback. An operation count, so that a verdict does not depend on
+#: machine load: the clock only ends it with the solve. Exhausting it means "not proved".
 PSD_PROVED_EXACT_BUDGET = 500_000
 
 
@@ -114,35 +114,52 @@ def exact_psd(Q: np.ndarray, budget: Optional[int] = None) -> Optional[bool]:
     keeps sparse elimination sparse.
 
     Returns ``True``/``False`` when decided. With a ``budget`` (exact updates), also
-    returns ``None`` -- undecided -- once the budget or the
-    :data:`EXACT_PSD_MAX_BITS` entry size is exhausted. ``budget=None`` is the
-    unbounded exact test.
+    returns ``None`` -- undecided -- once the budget, the
+    :data:`EXACT_PSD_MAX_BITS` entry size or the ``time_limit`` of the running solve is
+    exhausted: 160,000 updates on a dense matrix of 200 rows take 5 s. ``budget=None`` is
+    the unbounded exact test.
     """
     import heapq
     from fractions import Fraction
 
     import scipy.sparse as sp
 
+    from discopt._relax.deadline import deadline_exceeded
+
     n = Q.shape[0]
-    rows: dict[int, dict[int, Fraction]] = {i: {} for i in range(n)}
     if sp.issparse(Q):
         # #1619 A-22: a scipy-sparse Q is read off its stored entries, never densified.
-        coo = sp.coo_matrix(Q)
-        for i, j, v in zip(coo.row.tolist(), coo.col.tolist(), coo.data.tolist()):
-            if v != 0.0:
-                rows[i][j] = Fraction(float(v))
+        # Entries stored twice are added, as in every other use of the matrix: the row
+        # dicts below would keep the last one.
+        coo = sp.coo_matrix(Q, copy=True)
+        coo.sum_duplicates()
+        ii, jj, vals = coo.row, coo.col, np.asarray(coo.data, dtype=np.float64)
+        stored = vals != 0.0
+        ii, jj, vals = ii[stored], jj[stored], vals[stored]
+        diag = np.asarray(coo.diagonal(), dtype=np.float64)
     else:
         ii, jj = np.nonzero(Q)
-        for i, j in zip(ii.tolist(), jj.tolist()):
-            rows[i][j] = Fraction(float(Q[i, j]))
+        vals = np.asarray(Q, dtype=np.float64)[ii, jj]
+        diag = np.diagonal(Q).astype(np.float64)
+    size = np.bincount(ii, minlength=n)
+    if np.any((diag < 0) | ((diag == 0) & (size > 0))):
+        return False
+    # The first pivot has the fewest neighbours, and costs their square in updates. Where
+    # that alone exceeds the budget there is no use in converting the entries: 8 s for a
+    # dense matrix of 2,500 rows.
+    if budget is not None and np.any(size > 0) and (int(size[size > 0].min()) - 1) ** 2 > budget:
+        return None
+    if budget is not None and deadline_exceeded():
+        return None
+    rows: dict[int, dict[int, Fraction]] = {i: {} for i in range(n)}
+    for i, j, v in zip(ii.tolist(), jj.tolist(), vals.tolist()):
+        rows[i][j] = Fraction(v)
 
     def refuted(i: int) -> bool:
         r = rows[i]
         d = r.get(i, 0)
         return d < 0 or (d == 0 and bool(r))
 
-    if any(refuted(i) for i in rows):
-        return False
     heap = [(len(r), i) for i, r in rows.items() if r]
     heapq.heapify(heap)
     ops = 0
@@ -168,7 +185,7 @@ def exact_psd(Q: np.ndarray, budget: Optional[int] = None) -> Optional[bool]:
                     return None
                 ri[j] = v
             ops += len(nbrs)
-            if budget is not None and ops > budget:
+            if budget is not None and (ops > budget or deadline_exceeded()):
                 return None
         for i, _ in nbrs:
             if refuted(i):

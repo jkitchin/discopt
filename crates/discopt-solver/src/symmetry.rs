@@ -14,7 +14,7 @@
 //!
 //! After `_relax/spatial_symmetry.py` (#2430), which reads the kernel's arrays.
 
-use crate::poly::{exact, Monomial, Poly};
+use crate::poly::{exact, spent, until, Monomial, Poly};
 use crate::rewrite::summands;
 use discopt_core::bnb::point_check::operands;
 use discopt_core::clock;
@@ -65,16 +65,29 @@ fn odd(m: &Monomial) -> Equation {
 }
 
 /// `root` as a polynomial, and the variables of the terms that are none.
-pub(crate) fn split(model: &ModelRepr, root: ExprId) -> Option<(Poly, BTreeSet<usize>)> {
+///
+/// `None` once `work`, of all bodies read with it, is more than one body may take: its
+/// summands would only take that long again, each.
+pub(crate) fn split(
+    model: &ModelRepr,
+    root: ExprId,
+    work: &mut usize,
+) -> Option<(Poly, BTreeSet<usize>)> {
     let plain = |j: usize| Poly::line(j, Q::one(), Q::zero());
-    if let Some(p) = Poly::of(model, root, &plain) {
+    if let Some(p) = Poly::within(model, root, &plain, work) {
         return Some((p, BTreeSet::new()));
+    }
+    if spent(*work) {
+        return None;
     }
     let (mut sum, mut pinned) = (Poly::default(), BTreeSet::new());
     for (s, id) in summands(&model.arena, root) {
-        if let Some(p) = Poly::of(model, id, &plain) {
+        if let Some(p) = Poly::within(model, id, &plain, work) {
             sum = sum.plus(p, &s);
             continue;
+        }
+        if spent(*work) {
+            return None;
         }
         let (mut stack, mut seen) = (vec![id], BTreeSet::new());
         while let Some(id) = stack.pop() {
@@ -114,9 +127,10 @@ pub(crate) fn halved(model: &ModelRepr, deadline: Option<Instant>) -> Option<Hal
     if !(0..n).any(free) {
         return None;
     }
+    let _until = until(deadline);
     let mut equations: Vec<Equation> = Vec::new();
-    let mut terms = 0;
-    let (goal, pinned) = split(model, model.objective)?;
+    let (mut terms, mut work) = (0, 0);
+    let (goal, pinned) = split(model, model.objective, &mut work)?;
     equations.extend(goal.0.keys().map(odd));
     equations.extend(pinned.into_iter().map(|j| Equation::from([j])));
     // The rows of polynomials by what they say of `p`, whose first coefficient is made
@@ -126,7 +140,7 @@ pub(crate) fn halved(model: &ModelRepr, deadline: Option<Instant>) -> Option<Hal
         if clock::over(deadline) {
             return None;
         }
-        let (mut p, pinned) = split(model, c.body)?;
+        let (mut p, pinned) = split(model, c.body, &mut work)?;
         terms += p.0.len();
         if terms > MAX_TERMS {
             return None;
@@ -238,6 +252,22 @@ mod tests {
         let there = h.mirror(vec![-0.1, -0.2, -0.3, -0.4, -0.5, -0.6, 1.0]);
         assert!(h.flips.iter().all(|f| there[f.0] > 0.0));
         assert_eq!(there[6], 1.0);
+    }
+
+    /// 100 squares of sums over 200 variables, and a function that is no polynomial: each
+    /// square is short enough to write out, all of them are not.
+    #[test]
+    fn a_long_objective_is_not_read_to_its_end() {
+        let few = crate::poly::tests::squares(3, 20, |x| x.sin());
+        let mut work = 0;
+        let (_, pinned) = split(&few, few.objective, &mut work).expect("short");
+        assert_eq!(pinned, BTreeSet::from([0]));
+        assert!((3 * 400..3 * 500).contains(&work), "{work}");
+        let model = crate::poly::tests::squares(100, 200, |x| x.sin());
+        let now = Instant::now();
+        assert!(split(&model, model.objective, &mut work).is_none());
+        assert!(spent(work));
+        assert!(halved(&model, Some(now)).is_none());
     }
 
     /// The two sides of `|x + y| <= 1`, written either way round.

@@ -462,6 +462,10 @@ def _scan_carved_slice() -> frozenset[tuple[str, str]]:
 # time that gates nothing. (The gate it feeds, when there is one, is recorded
 # separately in ``KNOWN`` under its own category.)
 KNOWN_SLICES: tuple[tuple[str, str, str], ...] = (
+    # The vertex-cover MILP that picks AMP's partition variables always had a limit of
+    # 30 s. It is the solve's own ``time_limit`` now where less than that is left; a MILP
+    # that it stops leaves the choice to the greedy cover, as the 30 s did.
+    ("_relax/partition_selection.py", "min(30.0, deadline - time.monotonic())", "contract"),
     # The Lagrangian convexity certificate (``DISCOPT_SHOR_CERTIFICATE``) gets a quarter
     # of the limit. All-or-nothing: past it the certificate returns None and the spatial
     # search runs as if it had not been tried. No slice under ``deterministic``.
@@ -650,6 +654,13 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
     (
         "modeling/core.py",
         "_deadline = max(_deadline, _time.perf_counter() + _repair_reserve)",
+        "contract",
+    ),
+    # Where the caller's ``time_limit`` ends, for the method that runs after the routing.
+    # Each took the limit whole and started its own clock.
+    (
+        "solvers/mip_nlp.py",
+        "end = time.perf_counter() + float(time_limit)",
         "contract",
     ),
     # #2895: the presolve route's convexity check on large discrete models, 5% of what is
@@ -965,10 +976,9 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
     # the caller's budget. It is now ``_ROOT_FALLBACK_RESERVE_S``, withheld from the
     # search up front and spent inside ``time_limit``, so the gate answers "have I
     # used up my slice of the caller's budget?" — the ``contract`` role by the
-    # definition above. The arithmetic moved into the ``_fb_left()`` helper, which is
-    # why the recorded line text changed with it: the grant is now materialised once
-    # as an absolute deadline, which ``_fb_left()``/``_fb_stop`` and the two
-    # relaxation build deadlines all read instead of each recomputing it.
+    # definition above. The grant is materialised once as an absolute deadline, which
+    # ``_fb_stop`` and the two relaxation build deadlines all read instead of each
+    # recomputing it.
     (
         "solver.py",
         "_fb_deadline = time.perf_counter() + max(0.0, float(time_limit))",
@@ -1200,11 +1210,6 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
         "contract",
     ),
     (
-        "_relax/lp_spatial_bb.py",
-        "if (time.perf_counter() - t0) >= time_limit or nodes >= max_nodes:",
-        "contract",
-    ),
-    (
         "_relax/mccormick_lp.py",
         # #1520: one line since the enclosing ``try`` was removed and the
         # conditional re-flowed; still suppressed by ``_tuning().deterministic``.
@@ -1408,13 +1413,21 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
     ),
     (
         "_relax/convexity/signomial_global.py",
-        "if time_limit is not None and (time.perf_counter() - t0) > time_limit:",
+        "return time_limit is not None and time.perf_counter() - t0 > time_limit",
         "contract",
     ),
     (
-        "mo/scalarization.py",
-        "if time.perf_counter() - self._t0 >= self.total:",
-        "residual",
+        # Whether a front's solve was cut short by ``total_time_limit``, which it was
+        # given all that was left of.
+        "mo/utils.py",
+        "if not result.gap_certified and time.perf_counter() - t0 >= left:",
+        "contract",
+    ),
+    (
+        # An engine that would start with nothing left of the caller's limit does not.
+        "solver.py",
+        "if time_limit is not None and time.perf_counter() - t_start >= time_limit:",
+        "contract",
     ),
     # #1926: the post-NLP dual refit (``_duals_against_declared_box``) may not START
     # past the solve's own deadline -- the caller's ``time_limit``, whole. It
@@ -1651,8 +1664,10 @@ def test_residual_count_is_visible():
     # 40 -> 41: the #2471 pass again (27 -> 28), asked for by the Rust crate's search
     # (#2610) in place of the call before ``solve_model``, not beside it. The crate is not
     # used under ``deterministic``; see its KNOWN entry.
-    assert len(residual) == 41, (
-        f"the #912 residual inventory changed ({len(residual)} entries, expected 41). "
+    # 41 -> 40: the front solvers' ``total_time_limit`` is the caller's limit. Their clock
+    # sized nothing: it was only read between solves, and now ends the running one.
+    assert len(residual) == 40, (
+        f"the #912 residual inventory changed ({len(residual)} entries, expected 40). "
         "If you converted one, drop it from KNOWN and lower this number; if you added "
         "one, convert it instead. This count is a deliberate resting point, not a "
         "backlog — see the module docstring for the evidence and the condition that "

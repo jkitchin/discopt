@@ -20,17 +20,19 @@ from discopt.mo.scalarization import (
     _add_tracked,
     _collect_objectives_at_x,
     _default_names,
+    _no_sweep,
     _remove_tracked,
     _simplex_lattice,
     _SweepHealth,
     _tag,
-    _TimeBudget,
     _unique_name,
     _warn_large_grid,
 )
 from discopt.mo.utils import (
     ObjectiveEvaluator,
     _as_senses,
+    _BudgetSpent,
+    _TimeBudget,
     _x_to_var_dict,
     ideal_point,
     nadir_point,
@@ -172,6 +174,7 @@ def normal_boundary_intersection(
                 objectives,
                 senses=senses_list,
                 warm_start=warm_start,
+                _budget=budget,
                 **solve_kwargs,
             )
         else:
@@ -240,7 +243,7 @@ def normal_boundary_intersection(
                 kwargs["initial_solution"] = _x_to_var_dict(model, last_x)
 
             t0 = time.perf_counter()
-            result = model.solve(**kwargs)
+            result = budget.solve(model, kwargs)
             wall = time.perf_counter() - t0
 
             if result.x is None:
@@ -262,6 +265,8 @@ def normal_boundary_intersection(
                 )
             )
             last_x = result.x
+    except _BudgetSpent:
+        return _no_sweep("nbi", names, senses_list)
     finally:
         model._objective = saved_obj
         _remove_tracked(model, tracked_cons)
@@ -342,6 +347,7 @@ def normalized_normal_constraint(
                 objectives,
                 senses=senses_list,
                 warm_start=warm_start,
+                _budget=budget,
                 **solve_kwargs,
             )
         else:
@@ -409,7 +415,7 @@ def normalized_normal_constraint(
                 kwargs["initial_solution"] = _x_to_var_dict(model, last_x)
 
             t0 = time.perf_counter()
-            result = model.solve(**kwargs)
+            result = budget.solve(model, kwargs)
             wall = time.perf_counter() - t0
 
             if result.x is None:
@@ -429,6 +435,8 @@ def normalized_normal_constraint(
                 )
             )
             last_x = result.x
+    except _BudgetSpent:
+        return _no_sweep("nnc", names, senses_list)
     finally:
         model._objective = saved_obj
         _remove_tracked(model, tracked_cons)

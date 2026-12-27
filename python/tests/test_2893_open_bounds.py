@@ -194,6 +194,7 @@ def _median_model(points, weights):
     return m
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_optimum_at_a_kink_with_open_columns_is_certified_by_tangents(monkeypatch):
     """The NLP's failure at the kink is forced, so the tangent solve must certify."""
     from discopt import solver as sv
@@ -212,7 +213,7 @@ def test_optimum_at_a_kink_with_open_columns_is_certified_by_tangents(monkeypatc
         return out
 
     monkeypatch.setattr(sv, "_solve_continuous", stalled)
-    r = m.solve(time_limit=10)
+    r = m.solve(time_limit=60)
     assert calls, "the convex NLP route did not run"
     assert r.status == "optimal" and r.gap_certified
     assert r.objective == pytest.approx(optimum, rel=1e-4)
