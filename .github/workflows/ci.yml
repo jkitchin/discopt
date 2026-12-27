@@ -208,6 +208,16 @@ jobs:
       # The backend for the modeling library oximo, no default member either.
       - run: cargo test -p oximo-discopt
       - run: cargo clippy -p oximo-discopt --all-targets -- -D warnings
+      # Random models through it, checked by points of an evaluator of its own. A few seeds, so
+      # that the harness keeps building; without SCIP and HiGHS, which it can also ask.
+      - name: Random oximo models
+        working-directory: discopt_benchmarks/scripts/oximo_fuzz
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: |
+          cp ../../../Cargo.lock .
+          cargo clippy -- -D warnings
+          cargo run -- --seeds 1..4 --time 20 --budget 300 --hard-only
       # Their licenses ask for a notice in the wheel.
       - name: Every crate in the extension is in THIRD_PARTY_NOTICES.md
         run: python3 scripts/update_crate_notices.py --check

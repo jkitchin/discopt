@@ -9,6 +9,8 @@ build/
 
 # Rust
 /target/
+/discopt_benchmarks/scripts/oximo_fuzz/Cargo.lock
+/discopt_benchmarks/scripts/oximo_fuzz/target/
 
 # Caches
 .mypy_cache/

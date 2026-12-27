@@ -1,39 +1,36 @@
 # Random oximo models against the Rust solver's claims
 
 `main.rs` writes random models with oximo, solves them with `crates/oximo-discopt` and tries to
-refute what comes back. It is kept as source, like `../oximo_arm`: it needs SCIP, which the
-repo's Cargo workspace should not. Build it in a scratch crate:
+refute what comes back. It is a crate of its own, outside of the repo's workspace. In this
+directory:
 
 ```bash
-cargo new --bin oximo_fuzz && cd oximo_fuzz
-cargo add oximo-core oximo-solver oximo-highs
-cargo add oximo-scip --no-default-features --features system  # SCIPOPTDIR: a SCIP 9 or 10
-cargo add oximo-discopt --path <repo>/crates/oximo-discopt
-cp <this dir>/*.rs src/
-cat >> Cargo.toml <<'T'
-[profile.release]
-debug-assertions = true   # the solver checks its own shortcuts; its times mean nothing then
-overflow-checks = true
-T
-cargo run --release -- --seeds 0..100000 --budget 60 2>/dev/null
+cp ../../../Cargo.lock .   # the versions that discopt is built with
+cargo run --release -- --seeds 0..100000 --budget 60
 ```
+
+CI runs a few seeds of it. With `--features others` it also asks SCIP and HiGHS, which finds
+more: `SCIPOPTDIR` has to name a SCIP 9 or 10.
 
 SCIP from conda-forge does (`SCIPOPTDIR=$CONDA_PREFIX`, and `LIBCLANG_PATH` for its bindings);
 the `bundled` feature of `oximo-scip` downloads one from GitHub. SCIP writes to the standard error
-stream.
+stream, so `2>/dev/null` helps.
 
 All solvers run in one process, and SCIP can end it: `free(): invalid pointer` or a segmentation
 fault, minutes into a run, in `~SoPlexBase` under `SCIPfree` (10.1 from conda-forge). `--others 0`
 goes without it.
 
-| Flag, with its default | |
-|---|---|
-| `--family a,b` | of `lp milp scaled choices qp cones nlp minlp allops poly tight edits wide bowls`; all by default |
-| `--seeds 0..100` | a model is given by its family and seed |
-| `--budget 60` | seconds after which no new model is taken |
-| `--time 5`, `--others 1` | seconds per solve of discopt and of the others; `--others 0` leaves those out |
-| `--jobs 4` | models at a time |
-| `--show`, `--no-shrink`, `--hard-only` | print the model and the claims; as found; proven defects only |
+The flags, with their defaults:
+
+- `--seeds 0..100`: a model is given by its family and seed.
+- `--family a,b`: some of `lp milp scaled choices qp cones nlp minlp allops poly tight edits
+  wide bowls`. All by default.
+- `--budget 60`: seconds after which no new model is taken.
+- `--time 5`: seconds for a solve of discopt.
+- `--others 1`: seconds for one of SCIP or HiGHS; 0 leaves them out.
+- `--jobs 4`: models at a time.
+- `--show` prints the model and the claims, `--no-shrink` leaves a finding as it is, and
+  `--hard-only` reports proven defects only.
 
 `tight` has rows that hold with equality at a planted point. `edits` changes numbers of one
 model several times and compares the solver that keeps it with a new one. `scaled` has
@@ -59,7 +56,7 @@ something, and the findings. It exits with 2 if nothing was compared. Each findi
 shrunk to the smallest model that still has it. To run one again:
 
 ```bash
-cargo run --release -- --family nlp --seeds 109..110 --show 2>/dev/null
+cargo run --release -- --family nlp --seeds 109..110 --show
 ```
 
 ## What it has found
@@ -86,6 +83,9 @@ and again.
   from its factors, `[-81, 81]` for `t^4` over `[-3, 3]`.
 - `log(normcdf(t))` lost the lower tail, which `(1 + erf) / 2` rounds away: `log10(normcdf(-x))
   <= -20` had no point although it holds from 9.26 up.
+- The adapter compares the objective with the solver's at the same point and returned an error
+  where only rounding was between them: at `log(log(1 + t^2))` near `t = 0`, or at the sine of
+  1e40. And where that rounding left a gap, next to `log(0)`, the result was still "optimal".
 - Multipliers could be off by a fifth where the active constraints depend on each other.
 - A row could be missed by any amount next to a point where a function has an infinite slope:
   `6 sin(sqrt(t)) + ... <= -2.58` at `t = 2e-15` was accepted when off by 2.6, and 1.40

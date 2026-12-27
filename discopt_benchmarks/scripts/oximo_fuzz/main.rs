@@ -2,13 +2,18 @@
 //!
 //! See README.md for how to build and run it and for what the findings mean.
 
+// The models in SCIP's dialect.
+#![cfg_attr(not(feature = "others"), allow(dead_code))]
+
 mod generate;
 mod spec;
 
 use generate::{Dice, FAMILIES};
 use oximo_core::prelude::*;
 use oximo_discopt::{Discopt, DiscoptOptions, DiscoptPersistent};
+#[cfg(feature = "others")]
 use oximo_highs::{Highs, HighsOptions};
+#[cfg(feature = "others")]
 use oximo_scip::{Scip, ScipOptions};
 use oximo_solver::{Solver, SolverError, SolverResult, TerminationStatus as T, UniversalOptionsExt};
 use spec::{Head, Spec, E};
@@ -153,6 +158,13 @@ fn guarded(solve: impl FnOnce() -> Result<SolverResult, SolverError>) -> Result<
 }
 
 /// What the other solvers say, in a model of their dialect.
+#[cfg(not(feature = "others"))]
+fn others(_: &Spec, _: Duration) -> Vec<(&'static str, Claim)> {
+    Vec::new()
+}
+
+/// What the other solvers say, in a model of their dialect.
+#[cfg(feature = "others")]
 fn others(spec: &Spec, time: Duration) -> Vec<(&'static str, Claim)> {
     let mut out = Vec::new();
     if let Some(theirs) = spec.for_scip() {
@@ -247,12 +259,19 @@ fn audit(spec: &Spec, c: &Claim, gaps: (f64, f64), proof: &[Vec<f64>], out: &mut
     let sign = if spec.maximize { -1.0 } else { 1.0 };
     for x in &c.points {
         let off = spec.violation(x, false);
-        // Out there numbers are further apart than the tolerance, and a row of large terms
-        // that cancel has no point that holds it.
-        let far = x.iter().any(|v| v.abs() > 1e12);
-        let (weight, kind) = match far {
-            true => (Weight::Soft, "infeasible point past 1e12"),
-            false => (Weight::Hard, "infeasible point"),
+        // `8 / 3` is no number here, so the least `x` of `sqrt(1.5 x - 4)` has no value.
+        let edge = || {
+            let near = |k: usize, by: f64| {
+                let mut y = x.clone();
+                y[k] += by * f64::EPSILON * y[k].abs();
+                spec.violation(&y, false) <= POINT
+            };
+            (0..x.len()).any(|k| near(k, 4.0) || near(k, -4.0))
+        };
+        let (weight, kind) = match spec.tells(x) {
+            false => (Weight::Soft, "infeasible point past 1e12"),
+            true if off == f64::INFINITY && edge() => (Weight::Soft, "a digit out of a domain"),
+            true => (Weight::Hard, "infeasible point"),
         };
         if off > POINT {
             out.push((weight, kind.into(), format!("{off:e} at {x:?}")));
@@ -271,7 +290,8 @@ fn audit(spec: &Spec, c: &Claim, gaps: (f64, f64), proof: &[Vec<f64>], out: &mut
             (spec.objective.at(&y) - own).abs()
         });
         let room = digits.fold(0.0, |a, b| if b.is_nan() { f64::INFINITY } else { a + b });
-        if (own - v).abs() > 1e-6 * own.abs().max(1.0) + room {
+        let known = !spec.objective.turns(x);
+        if known && (own - v).abs() > 1e-6 * own.abs().max(1.0) + room {
             hard("wrong objective", format!("{v} for {own} at {x:?}"));
         }
     }
@@ -564,7 +584,8 @@ fn shrink(spec: &Spec, seed: u64, time: Duration, kind: &str, ask: Duration) -> 
                 break 'again;
             }
             let mut t = t;
-            if t.planted.as_ref().is_some_and(|p| !(t.violation(p, true) <= STRICT)) {
+            let off = t.planted.as_ref().map_or(0.0, |p| t.violation(p, true));
+            if off.is_nan() || off > STRICT {
                 t.planted = None;
             }
             if examine(&t, seed, time.min(Duration::from_secs(5)), ask).0.iter().any(|f| f.1 == kind) {

@@ -198,6 +198,16 @@ impl E {
         }
     }
 
+    /// Whether a sine at `x` is that of a number past 1e12, of which too few digits are known
+    /// for two programs to agree on the value.
+    pub fn turns(&self, x: &[f64]) -> bool {
+        let here = match self {
+            E::F(F::Sin | F::Cos | F::Tan, a) => a.at(x).abs() > 1e12,
+            _ => false,
+        };
+        here || self.children().iter().any(|c| c.turns(x))
+    }
+
     pub fn size(&self) -> usize {
         1 + self.children().iter().map(|c| c.size()).sum::<usize>()
     }
@@ -397,8 +407,18 @@ pub struct Spec {
 }
 
 impl Spec {
+    /// Whether a violation at `x` says something: past 1e12 numbers are further apart than the
+    /// tolerance, and a row of large terms that cancel has no point that holds it.
+    pub fn tells(&self, x: &[f64]) -> bool {
+        let rows = self.rows.iter().chain(self.switches.iter().map(|(_, _, r)| r));
+        let terms = self.cones.iter().flat_map(|(terms, _)| terms);
+        let mut parts = rows.map(|r| &r.body).chain(terms);
+        x.iter().all(|v| v.abs() <= 1e12) && !parts.any(|e| e.turns(x))
+    }
+
     /// The most that `x` violates anything by. A row counts relative to the largest of 1, its
-    /// side and, unless `strict`, what each variable adds to it, by its slope at `x`. A
+    /// side and, unless `strict`, what a move of the variables by their own size, or 1, would
+    /// change by the slopes at `x`: the solver allows a row what a move of 1e-6 makes of it. A
     /// function without a value is a violation without measure.
     pub fn violation(&self, x: &[f64], strict: bool) -> f64 {
         let slopes = |f: &dyn Fn(&[f64]) -> f64| -> f64 {
@@ -409,9 +429,9 @@ impl Spec {
                 let up = f(&y);
                 y[k] = x[k] - h;
                 let slope = (up - f(&y)) / (2.0 * h);
-                if slope.is_finite() { (slope * x[k]).abs() } else { 0.0 }
+                if slope.is_finite() { slope.abs() * x[k].abs().max(1.0) } else { 0.0 }
             };
-            if strict { 0.0 } else { (0..x.len()).map(one).fold(0.0, f64::max) }
+            if strict { 0.0 } else { (0..x.len()).map(one).sum() }
         };
         let mut worst = 0.0_f64;
         let mut add = |v: f64| {
@@ -714,7 +734,7 @@ pub fn write_bodies<'a>(
     for (k, (most, members)) in spec.sets.iter().enumerate() {
         let kind = if *most == 1 { SosType::Sos1 } else { SosType::Sos2 };
         let members: Vec<_> = members.iter().map(|(j, w)| (xs[*j].clone(), *w)).collect();
-        m.add_sos_constraint(&format!("s{k}"), kind, members);
+        m.add_sos_constraint(format!("s{k}"), kind, members);
     }
     for (k, (switch, when, r)) in spec.switches.iter().enumerate() {
         let body = write(&r.body, xs, number).into_affine().expect("switched rows are affine");
