@@ -79,6 +79,7 @@ fn nothing(status: SolveStatus) -> Solution {
         local_iterations: 0,
         root_bound: None,
         infeasible_how: None,
+        refuted: None,
         solutions: 0,
     }
 }
@@ -94,10 +95,7 @@ fn joined(
     if let Some(p) = point {
         let better = |v: f64| sign * p.objective < sign * v;
         if found.objective.is_none_or(better) {
-            if found.status == SolveStatus::Infeasible {
-                // The point passes the check within its tolerances.
-                (found.status, found.infeasible_how) = (SolveStatus::Unresolved, None);
-            }
+            crate::withdraw_infeasible(&mut found, &p, opts);
             found.objective = Some(p.objective);
             found.x = Some(p.x);
             found.solutions = found.solutions.max(1);
@@ -133,7 +131,7 @@ mod tests {
         let point = || CheckedPoint {
             x: vec![2.0],
             objective: 4.0,
-            excess: 0.0,
+            excess: 5e-7,
         };
         let opts = crate::SolveOptions::default();
         let run = |point| {
@@ -146,6 +144,7 @@ mod tests {
             (SolveStatus::Unresolved, Some(4.0))
         );
         assert_eq!((s.x, s.bound), (Some(vec![2.0]), Some(1.0)));
+        assert_eq!(s.refuted, Some(s.method));
         let s = run(None);
         assert_eq!((s.status, s.bound), (SolveStatus::Infeasible, None));
     }

@@ -114,6 +114,7 @@ impl<'a> Run<'a> {
             local_iterations: 0,
             root_bound: None,
             infeasible_how: None,
+            refuted: None,
         }
     }
 }

@@ -467,6 +467,7 @@ fn unstarted(model: &ModelRepr, opts: &SolveOptions) -> Solution {
         local_iterations: 0,
         root_bound: None,
         infeasible_how: None,
+        refuted: None,
     }
 }
 
@@ -498,23 +499,40 @@ fn by_method(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRe
         found = Ok(unstarted(model, opts));
     }
     if let (Ok(s), Some(p)) = (&mut found, spare) {
-        fall_back(s, p);
+        fall_back(s, p, opts);
     }
     found
 }
 
-/// Give an answer without a point the point `p` of the model. One that says there is none is
-/// refuted by it: that proof is withdrawn, and nothing is known of a bound.
-fn fall_back(s: &mut Solution, p: CheckedPoint) {
+/// Give an answer without a point the point `p` of the model.
+fn fall_back(s: &mut Solution, p: CheckedPoint, opts: &SolveOptions) {
     if s.x.is_some() {
         return;
     }
-    if s.status == SolveStatus::Infeasible {
-        s.status = SolveStatus::Unresolved;
-        (s.bound, s.root_bound, s.infeasible_how) = (None, None, None);
-    }
+    withdraw_infeasible(s, &p, opts);
     (s.x, s.objective) = (Some(p.x), Some(p.objective));
     s.solutions += 1;
+}
+
+/// Take back that the model is infeasible, if `s` says so, as `p` is a point of it. Then
+/// nothing is known of a bound. A point that needs no tolerance shows a wrong proof: a defect
+/// of the method, which a debug build does not survive.
+pub(crate) fn withdraw_infeasible(s: &mut Solution, p: &CheckedPoint, opts: &SolveOptions) {
+    if s.status != SolveStatus::Infeasible {
+        return;
+    }
+    let (method, off) = (s.method.name(), p.excess);
+    let what = format!(
+        "WARNING: the method {method} called the model infeasible, and a point that misses a \
+         row by {off:.1e} at most passes the check: the proof is withdrawn"
+    );
+    if let Some(log) = &opts.log {
+        log.line(&what);
+    }
+    debug_assert!(off > 0.0, "{what}");
+    s.status = SolveStatus::Unresolved;
+    s.refuted = Some(s.method);
+    (s.bound, s.root_bound, s.infeasible_how) = (None, None, None);
 }
 
 /// A point of a nonlinear model of integers with linear rows, by a search for one with those
@@ -1139,12 +1157,30 @@ mod tests {
             let p = CheckedPoint {
                 x: vec![1.0],
                 objective: 2.0,
-                excess: 0.0,
+                excess: 5e-7,
             };
-            fall_back(&mut s, p);
+            let refuted = (said == SolveStatus::Infeasible).then_some(s.method);
+            fall_back(&mut s, p, &SolveOptions::default());
+            assert_eq!(s.refuted, refuted);
             assert_eq!((s.status, s.bound, s.root_bound), (then, bound, bound));
             assert_eq!((s.x, s.objective), (Some(vec![1.0]), Some(2.0)));
         }
+    }
+
+    /// The point needs no tolerance, so the method that says there is none has a defect.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "called the model infeasible")]
+    fn a_wrong_proof_of_infeasibility_is_loud() {
+        let empty = crate::kept::Kept::of(&Model::new(), None).split().0;
+        let mut s = unstarted(&empty, &SolveOptions::default());
+        s.status = SolveStatus::Infeasible;
+        let p = CheckedPoint {
+            x: vec![1.0],
+            objective: 2.0,
+            excess: 0.0,
+        };
+        fall_back(&mut s, p, &SolveOptions::default());
     }
 
     /// Linear rows alone give a point, whatever the objective is.
@@ -1244,6 +1280,7 @@ mod tests {
             local_iterations: 0,
             root_bound: None,
             infeasible_how: None,
+            refuted: None,
             solutions: usize::from(objective.is_some()),
         }
     }

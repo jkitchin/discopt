@@ -427,22 +427,76 @@ def test_the_local_solve_starts_from_an_earlier_answer(monkeypatch):
     assert steps[0] < steps[1] / 2, steps
 
 
-def test_a_box_far_from_zero_and_a_row_without_interior(monkeypatch):
-    """The route it stands in for proves neither (#1319, #849); the bound from the
-    multipliers is rigorous whatever they are."""
-    monkeypatch.setenv("DISCOPT_CONTINUOUS_CRATE", "1")
-    monkeypatch.setenv("DISCOPT_PRESOLVE_APPLY", "0")
-    m = Model("one point")
+def _far_box(m: Model) -> None:
+    x = m.continuous("x", lb=0.0, ub=3.0)
+    y = m.continuous("y", lb=-1e15, ub=1e15)
+    m.minimize((x - 1.0) ** 2 + y)
+
+
+def _no_interior(m: Model) -> None:
     x = m.continuous("x", lb=1.0, ub=10.0)
     m.subject_to((x - 3.0) ** 2 <= 0.0)
     m.minimize(x)
+
+
+def _pole(m: Model) -> None:
+    m.minimize(1 / m.continuous("x", lb=0, ub=5))
+
+
+@needs_crate
+@pytest.mark.parametrize("presolve", [None, "0"])
+@pytest.mark.parametrize("build, best", [(_far_box, -1e15), (_no_interior, 3.0), (_pole, 0.2)])
+def test_a_default_solve_proves_what_the_earlier_route_leaves_open(
+    monkeypatch, build, best, presolve
+):
+    """Their tests of the earlier route are pinned to it (#1319, #849, #1493). The bound from
+    the multipliers is rigorous whatever they are. By default the presolve fixes the column of
+    the second before any method is asked; without it all three are the crate's."""
+    for name in [n for n in os.environ if n.startswith("DISCOPT_")]:
+        monkeypatch.delenv(name)
+    if presolve is not None:
+        monkeypatch.setenv("DISCOPT_PRESOLVE_APPLY", presolve)
+    m = Model("proved")
+    build(m)
     r = m.solve(time_limit=30)
-    assert r.gap_certified and r.bound <= 3.0 + 1e-12 and r.objective == pytest.approx(3, abs=1e-6)
-    m = Model("pole")
-    x = m.continuous("x", lb=0, ub=5)
-    m.minimize(1 / x)
-    r = m.solve(time_limit=30)
-    assert r.gap_certified and r.bound <= 0.2 and r.objective == pytest.approx(0.2, abs=1e-6)
+    settled = presolve is None and build is _no_interior
+    assert ("discopt-solver" in r.algorithm_route) != settled, r.algorithm_route
+    assert r.status == "optimal" and r.gap_certified
+    assert r.objective == pytest.approx(best, rel=1e-9, abs=1e-6)
+    assert r.bound <= best + 1e-9 * abs(best)
+
+
+@pytest.mark.parametrize("arm", ["1", "0"])
+def test_a_defect_of_the_lowering_is_raised_on_both_routes(monkeypatch, arm):
+    from discopt import transformations
+
+    monkeypatch.setenv("DISCOPT_LOGIC_CRATE", arm)
+
+    def broken(self, *args, **kwargs):
+        raise RuntimeError("a guard is missing")
+
+    m = Model("logic")
+    x = m.continuous("x", lb=0, ub=4)
+    m.either_or([[x >= 3], [x <= 1]])
+    m.minimize((x - 2.5) ** 2)
+    monkeypatch.setattr(transformations.Transformation, "apply", broken)
+    with pytest.raises(RuntimeError, match="a guard is missing"):
+        m.solve(time_limit=30)
+
+
+def test_a_refuted_proof_of_infeasibility_is_told(caplog):
+    m = Model("refuted")
+    x = m.integer("x", lb=0, ub=4)
+    m.minimize((x - 2) ** 2)
+    raw = dict(
+        status="unresolved", method="spatial", x=np.array([1.0]), objective=1.0, bound=None,
+        nodes=3, local_calls=0, rejected_points=0, refuted="spatial",
+    )  # fmt: skip
+    with caplog.at_level(logging.WARNING, logger="discopt.solver"):
+        r = S._rust_result(m, raw, wall_time=0.1, start=None)
+    assert r.x is not None and not r.gap_certified
+    assert r.solver_stats["rust/refuted"] == "spatial"
+    assert "called the model infeasible" in caplog.text
 
 
 def test_the_point_of_an_open_local_solve_is_kept(crate, monkeypatch):

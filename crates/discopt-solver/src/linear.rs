@@ -405,6 +405,7 @@ impl Milp {
             local_iterations: 0,
             root_bound: None,
             infeasible_how: None,
+            refuted: None,
             solutions: 0,
         };
         if opts

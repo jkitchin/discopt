@@ -566,11 +566,13 @@ impl<'m> PointCheck<'m> {
         let mut rest = rhs;
         let cols = self.gradient(r);
         let (mut scale, mut plain, mut room_sum, mut spacing) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let mut largest = 0.0f64;
         for j in cols {
             let g = self.grad[j];
             if !g.is_finite() {
                 return 0.0;
             }
+            largest = largest.max(g.abs());
             if self.switched && self.is_int[j] {
                 rest -= g * x[j];
                 continue;
@@ -593,8 +595,10 @@ impl<'m> PointCheck<'m> {
         }
         // A constant `M` can stand on either side of the row.
         let anchor = ABS_TOL * rhs.abs().min(rest.abs()).max(1.0);
-        let floor = if plain > 0.0 {
-            ROW_FLOOR.min(DISTANCE_TOL * plain)
+        // Of a switched row that has integers only, theirs, as without the switch.
+        let slope = if plain > 0.0 { plain } else { largest };
+        let floor = if slope > 0.0 {
+            ROW_FLOOR.min(DISTANCE_TOL * slope)
         } else {
             ROW_FLOOR
         };
@@ -1030,6 +1034,21 @@ mod tests {
             };
             assert!(ok(false, 2.00005, 1.0) && !ok(true, 2.00005, 1.0));
             assert!(ok(true, 2.0 + 5e-7, 1.0) && ok(true, 10.0, 0.0));
+        }
+    }
+
+    /// `2e-13 y == 0` at `y = 1`: the switch, with no other column, allows no more than without.
+    #[test]
+    fn a_switched_row_of_integers_is_judged_no_looser() {
+        let body = |a: &mut ExprArena, _, y| {
+            let k = a.add(ExprNode::Constant(2e-13));
+            bin(a, BinOp::Mul, k, y)
+        };
+        let bounds = [(0.0, 1.0), (0.0, 1.0)];
+        let m = model(VarType::Binary, bounds, ConstraintSense::Eq, 0.0, body);
+        for on in [false, true] {
+            let mut check = PointCheck::new(&m).unwrap().switched(on);
+            assert!(check.check(&[0.0, 1.0]).is_err(), "switched: {on}");
         }
     }
 

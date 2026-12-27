@@ -88,16 +88,23 @@ def test_certified_agreement_with_the_spatial_bb(mk, node_time_limit):
     assert r.bound <= r.objective + 1e-9
 
 
-def test_a_region_closed_within_the_gap_keeps_its_own_bound():
-    """A leaf solved to the gap, or a node pruned by it, may hold a better point: the bound
-    of the run is theirs, not the incumbent. It read -0.44673 here, above the optimum."""
-    best = _quiet(LBB(_mixed(), time_limit=60, gap_tolerance=1e-8).run).objective
-    met = 0
-    for gap in (1e-4, 1e-3, 1e-2):
-        r = _quiet(LBB(_mixed(), time_limit=60, gap_tolerance=gap).run)
-        assert r.gap_certified and r.bound <= best + 1e-7, (gap, r.bound, best)
-        met += r.objective > best + 1e-6
-    assert met, "every run ended on the optimum, so no bound was tested"
+def test_a_region_closed_within_the_gap_keeps_its_own_bound(monkeypatch):
+    """A leaf solved to the gap may hold a better point: the bound of the run is the leaf's,
+    not the incumbent. Every leaf is given a gap here, as some engines close it exactly."""
+    floors = []
+    solve = LBB._solve_node
+
+    def loose(self, node, leaf):
+        r = solve(self, node, leaf)
+        if leaf and r is not None and r.status == "optimal" and r.gap_certified:
+            r.bound = r.bound - 2e-5
+            floors.append(r.bound)
+        return r
+
+    monkeypatch.setattr(LBB, "_solve_node", loose)
+    r = _quiet(LBB(_mixed(), time_limit=60, gap_tolerance=1e-3).run)
+    assert floors and min(floors) < r.objective, "no leaf had a gap, so no bound was tested"
+    assert r.gap_certified and r.bound <= min(floors) + 1e-12
 
 
 def test_the_route():

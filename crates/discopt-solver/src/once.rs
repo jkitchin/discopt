@@ -181,6 +181,7 @@ pub fn solve_convex_once(
         solutions: 1,
         root_bound: bound,
         infeasible_how: None,
+        refuted: None,
     };
     as_given(&mut solution, given, &summed, opts);
     if let Some(detail) = discopt_core::operator::fault(model) {
