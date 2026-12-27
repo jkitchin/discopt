@@ -31,7 +31,7 @@ fn main() {
         is_int: vec![false; m.num_col],
     };
     let nnz: usize = f.rows.iter().map(|r| r.0.len()).sum();
-    let t = std::time::Instant::now();
+    let t = discopt_core::clock::Instant::now();
     let p = presolve(&f, 1e-9, 100);
     let dt = t.elapsed().as_secs_f64();
     let nnz2: usize = p.form.rows.iter().map(|r| r.0.len()).sum();

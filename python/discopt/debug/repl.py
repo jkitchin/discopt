@@ -8,6 +8,7 @@ same command stream can drive scripted tests (as pounce does).
 
 from __future__ import annotations
 
+import os
 import sys
 from typing import TYPE_CHECKING, Callable, Iterable, Optional
 
@@ -30,8 +31,27 @@ class ReplFrontend:
     ) -> None:
         # ``script`` lets tests / ``--debug-script`` feed commands without a TTY.
         self._script = iter(script) if script is not None else None
+        #: Nothing here is the caller's own: then the Rust solver can talk to the terminal
+        #: itself, with completion and a history (#2933).
+        self.asks_the_terminal = script is None and input_fn is None and out is None
         self._input_fn = input_fn or input
         self._out = out or sys.stderr
+        self._banner_shown = False
+
+    @property
+    def color(self) -> bool:
+        """Whether what is written to shows colors: a terminal, or a notebook."""
+        if os.environ.get("NO_COLOR"):
+            return False
+        if type(self._out).__module__.partition(".")[0] == "ipykernel":
+            return True
+        try:
+            return bool(self._out.isatty())
+        except (AttributeError, ValueError):
+            return False
+
+    def greets_again(self) -> None:
+        """Another command engine takes over: say which."""
         self._banner_shown = False
 
     def _emit(self, text: str = "") -> None:

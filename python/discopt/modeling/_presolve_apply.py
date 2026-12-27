@@ -329,7 +329,11 @@ def try_solve(
     for derived in ("llm", "sensitivity", "validate"):
         args[derived] = False
     args["time_limit"] = max(0.0, deadline - time.perf_counter())
+    debug = args.get("debug")
+    held = 0.0 if debug is None else debug.held
     res = reduced.solve(**args)
+    if debug is not None:  # a pause takes no time of the solve
+        t0, deadline = t0 + debug.held - held, deadline + debug.held - held
     if not isinstance(res, SolveResult):
         raise TypeError(f"{FLAG}: expected a SolveResult, got {type(res).__name__}")
     stats = dict(res.solver_stats or {})

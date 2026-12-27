@@ -91,6 +91,7 @@ NOT_A_GATE = {
         "a selector, not a gate"
     ),
     "DISCOPT_DECOMP_STORE": "a filesystem path for the decomposition record store",
+    "DISCOPT_DBG_VIEWER": "the program that the debugger's `viz` opens a picture with (#2933)",
     "DISCOPT_OA_NODE_CUT_CAP": (
         "a row count for the lp_nlp_bb fractional-node ECP budget (SP-4); unset defers to "
         "500, or to DISCOPT_OA_NODE_CUT_CAP_SCALE's object-scaled cap, so there is no "

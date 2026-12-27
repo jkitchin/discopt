@@ -375,7 +375,7 @@ impl GfkSolve {
     pub fn solve<F: FnMut(&mut Vec<SolutionEntry>)>(
         &mut self,
         k: u32,
-        deadline: Option<std::time::Instant>,
+        deadline: Option<crate::clock::Instant>,
         mut report: F,
     ) {
         // std::priority_queue with `a.first > b.first`.
@@ -637,7 +637,7 @@ pub fn separate_modk(
     tl: &mut TransformedLp,
     pool: &mut dyn CutSink,
     cg_seed: i64,
-    deadline: Option<std::time::Instant>,
+    deadline: Option<crate::clock::Instant>,
 ) {
     let num_row = ctx.num_rows();
     let num_col = ctx.num_cols();

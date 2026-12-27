@@ -14,8 +14,8 @@
 //!
 //! After `discopt/solvers/direct.py`.
 
+use discopt_core::clock::Instant;
 use std::collections::{BTreeMap, HashMap};
-use std::time::Instant;
 
 /// How [`crate::Model::solve_direct`] searches.
 #[derive(Clone, Debug)]

@@ -17,9 +17,10 @@ use discopt_core::bnb::spatial_solve::{
     check_nesting, LocalSolver, Solution, SolveMethod, SolveOptions, SolveStatus,
 };
 use discopt_core::clock;
+use discopt_core::clock::Instant;
 use discopt_core::expr::{ConstraintSense, ModelRepr, ObjectiveSense, VarType};
 use std::collections::HashSet;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// A multiplier this small beside the largest says nothing about the side.
 const NO_SIDE: f64 = 1e-6;

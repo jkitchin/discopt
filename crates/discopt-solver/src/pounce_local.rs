@@ -10,6 +10,7 @@ use discopt_core::bnb::elementary::Elementary;
 use discopt_core::bnb::point_check::takes_several;
 use discopt_core::bnb::spatial_build::Func;
 use discopt_core::bnb::spatial_solve::{Effort, LocalSolver};
+use discopt_core::clock::Instant;
 use discopt_core::expr::{
     BinOp, ConstraintSense, ExprId, ExprNode, MathFunc, ModelRepr, ObjectiveSense, UnOp, VarInfo,
     VarType,
@@ -33,7 +34,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// POUNCE reads a bound of this size as absent.
 const OPEN: f64 = 1e20;

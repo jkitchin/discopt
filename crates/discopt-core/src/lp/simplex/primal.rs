@@ -1872,7 +1872,7 @@ pub(crate) fn farkas_ray_certifies_support(
 /// float checks, one pass over the matrix each, always run.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn farkas_ray_certifies_cols(
-    deadline: Option<std::time::Instant>,
+    deadline: Option<crate::clock::Instant>,
     y: &[f64],
     cols: &SparseCols,
     n: usize,
@@ -2342,7 +2342,7 @@ pub(super) struct Simplex<'a> {
     max_iter: usize,
     /// Absolute wall-clock deadline (polled inside the iteration loop); `None`
     /// disables the check. See [`SimplexOptions::deadline`].
-    deadline: Option<std::time::Instant>,
+    deadline: Option<crate::clock::Instant>,
     lu: FeralLU,
     basis: Vec<usize>, // slot -> column (len m)
     slot_of: Vec<i64>, // column -> slot, or -1
@@ -5149,7 +5149,7 @@ mod tests {
         }
         let mut checked = 0usize;
         let past = SimplexOptions {
-            deadline: Some(std::time::Instant::now() - std::time::Duration::from_secs(1)),
+            deadline: Some(crate::clock::Instant::now() - std::time::Duration::from_secs(1)),
             ..SimplexOptions::default()
         };
         let open = SimplexOptions::default();

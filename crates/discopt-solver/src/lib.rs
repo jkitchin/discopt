@@ -23,6 +23,8 @@ mod cases;
 mod certificate;
 mod columns;
 mod cones;
+#[cfg(test)]
+mod debug_tests;
 mod direct;
 mod disjunct;
 mod eliminate;
@@ -69,13 +71,16 @@ mod valid;
 #[cfg(doctest)]
 pub struct Readme;
 
+pub mod cli;
+pub mod debug;
+
 pub use arrays::Array;
 pub use case_search::ChoiceOptions;
 pub use direct::DirectOptions;
 pub use discopt_core::bnb::outer_approx::{OaCuts, OaOptions, OaStart, OaStep};
 pub use discopt_core::bnb::spatial_build::{BuildRefusal, RefusalKind};
 pub use discopt_core::bnb::spatial_solve::{
-    FirstPoint, Log, PointFinder, Solution, SolveMethod, SolveOptions, SolveStatus,
+    FirstPoint, Log, PointFinder, Solution, SolveMethod, SolveOptions, SolveStatus, Standing,
 };
 pub use discopt_core::expr::{ObjectiveSense, VarType};
 pub use discopt_core::operator::{check as check_operator, Operator};
@@ -119,10 +124,16 @@ use discopt_core::bnb::spatial_solve::{
 };
 use discopt_core::bnb::vertex_cuts::Product;
 use discopt_core::clock;
+use discopt_core::clock::Instant;
+use discopt_core::debug::within;
 use discopt_core::expr::{ConstraintSense, ExprNode, ModelRepr, VarInfo};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+/// Parts of a solve that a debugger knows by name.
+pub(crate) const A_POINT: &str = "a point of the linear rows";
+pub(crate) const FIRST_POINT: &str = "a first point";
+pub(crate) const IN_LOGS: &str = "in the logarithms of the variables";
 /// Most time for each of two forms of a model before the choice between them.
 const RACE_MAX: Duration = Duration::from_secs(5);
 /// Most time for a point to fall back on ([`some_point`]), with a twentieth of the whole.
@@ -148,6 +159,7 @@ pub fn solve(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRe
     let model = folded.as_ref().unwrap_or(model);
     let summed = exact_sums(model);
     if let Some((own, numbers)) = summed.inexact.then(|| with_columns(model)).flatten() {
+        let _part = within("rounded numbers as columns");
         let mut found = solve(&own, &with_numbers(&numbers, remaining(opts, started)))?;
         found.x.iter_mut().for_each(|x| x.truncate(model.n_vars));
         return Ok(found);
@@ -335,7 +347,11 @@ fn by_convex(
     local: &mut PounceLocal,
 ) -> Result<Option<Solution>, BuildRefusal> {
     let deadline = opts.time_limit.and_then(|t| Instant::now().checked_add(t));
-    match prove_convex_with(model, opts.extra, deadline)? {
+    let proof = {
+        let _part = within("convexity proof");
+        prove_convex_with(model, opts.extra, deadline)?
+    };
+    match proof {
         Some(proven) => in_order(proven, model, opts, deadline, deadline, local).map(Some),
         None => Ok(None),
     }
@@ -365,6 +381,7 @@ fn in_order(
             own.moved
         ));
     }
+    let _part = within("interchangeable blocks in one order");
     let to = Arc::clone(&own);
     let inner = SolveOptions {
         start: opts.start.clone().map(|x| own.image(x)),
@@ -399,7 +416,10 @@ fn in_pattern_bounds(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution,
     check_nesting(model)?;
     // Most of the time is for the search.
     let deadline = opts.time_limit.and_then(|t| started.checked_add(t / 10));
-    let found = match pattern_bounds::tighten(model, deadline) {
+    let part = within("bounds from whole rows");
+    let tightened = pattern_bounds::tighten(model, deadline);
+    drop(part);
+    let found = match tightened {
         Ok(Some(found)) => found,
         Ok(None) => return search_nonlinear(model, &remaining(opts, started)),
         Err(why) => {
@@ -430,12 +450,12 @@ fn in_pattern_bounds(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution,
         };
         return Ok(answer);
     }
-    let own = within(model, &found, &mut rest.start);
+    let own = on_box(model, &found, &mut rest.start);
     search_nonlinear(&own, &rest)
 }
 
 /// `model` on the box of `found`, and `start` moved to where it is in there.
-fn within(model: &ModelRepr, found: &PatternBounds, start: &mut Option<Vec<f64>>) -> ModelRepr {
+fn on_box(model: &ModelRepr, found: &PatternBounds, start: &mut Option<Vec<f64>>) -> ModelRepr {
     let mut own = model.clone();
     for (v, (&l, &u)) in own.variables.iter_mut().zip(found.lo.iter().zip(&found.hi)) {
         (v.lb[0], v.ub[0]) = (v.lb[0].max(l), v.ub[0].min(u));
@@ -461,6 +481,7 @@ fn closed_sides(model: &ModelRepr, opts: &SolveOptions) -> Option<PatternBounds>
     if !opts.extra.open_sides || opts.extra.pattern_bounds {
         return None; // off, or done at the start for every model
     }
+    let _part = within("open sides from whole rows");
     let deadline = opts.time_limit.map(|t| Instant::now() + t / 10);
     let (lo, hi) = root_box(model, deadline)?;
     let open = |v: f64| v.abs() >= 1e20; // the LP layer's infinity
@@ -610,6 +631,7 @@ fn some_point(model: &ModelRepr, opts: &SolveOptions) -> Option<CheckedPoint> {
         interrupt: opts.interrupt.clone(),
         ..SolveOptions::default()
     };
+    let _part = within(A_POINT);
     let mut x = linear::solve_linear(&rows, &own)?.ok()?.x?;
     rewrite::carry(model, &carriers, &mut x);
     PointCheck::new(model).ok()?.check(&x).ok()
@@ -687,7 +709,9 @@ fn by_milp(
     let deadline = opts.time_limit.and_then(|t| started.checked_add(t));
     let mut inner = remaining(opts, started);
     inner.start = inner.start.map(|s| lowered.extend(s));
+    let part = within("as a MILP");
     let found = linear::solve_linear(lowered.model(), &inner)?.ok()?;
+    drop(part);
     let mut found = lowered.judge(found, opts, deadline);
     if found.x.is_none() && found.status != SolveStatus::Infeasible {
         // A MILP far larger than the model may find nothing where the point 0 will do.
@@ -806,7 +830,9 @@ fn raced(
             (a, b) => a.or(b),
         };
         own.start = (best.as_ref()).and_then(|b| b.x.clone()).or(own.start);
+        let _try = time.map(|_| within("a try"));
         let found = if linear {
+            let _part = within("as a MILP");
             own.start = own.start.map(|s| lowered.extend(s));
             let found = linear::solve_linear(lowered.model(), &own)?.ok()?;
             lowered.judge(found, &own, deadline)
@@ -887,7 +913,9 @@ fn fewer_columns(model: &ModelRepr, opts: &SolveOptions) -> Option<Solution> {
     let less = Arc::new(less);
     let own = with_points_of(&less, remaining(opts, started));
     let own = with_numbers(&vec![0.0; summed.added], own);
+    let part = within("without fixed and equal columns");
     let mut found = search_as_is(&less.model, &own, true).ok()?;
+    drop(part);
     if let Some(x) = found.x.take() {
         // A multiple of a variable may miss its own bounds by more than that one does.
         let point = PointCheck::new(model).ok()?.check(&less.whole(&x)).ok()?;
@@ -1005,7 +1033,10 @@ fn search_as_is(
             }
         }
         if let Some(other) = Rewritten::with_cones(model, deadline) {
-            if let Some(found) = as_convex(model, &other, &mut local, opts, started) {
+            let part = within("with cones");
+            let found = as_convex(model, &other, &mut local, opts, started);
+            drop(part);
+            if let Some(found) = found {
                 let first = other.judge(found, opts, deadline);
                 if first.status != SolveStatus::Unresolved {
                     return Ok(first);
@@ -1022,7 +1053,10 @@ fn search_as_is(
             return spatial(model, &remaining(opts, started), &mut local);
         };
         // A number of the rewritten model may be too large for the search.
-        if let Ok(found) = search_as_is(other.model(), &remaining(opts, started), false) {
+        let part = within("rewritten");
+        let found = search_as_is(other.model(), &remaining(opts, started), false);
+        drop(part);
+        if let Ok(found) = found {
             return Ok(other.judge(found, opts, deadline));
         }
         let rest = remaining(opts, started);
@@ -1049,7 +1083,7 @@ fn spatial(
 ) -> Result<Solution, BuildRefusal> {
     let started = Instant::now();
     let mut opts = opts.clone();
-    let smaller = closed_sides(model, &opts).map(|found| within(model, &found, &mut opts.start));
+    let smaller = closed_sides(model, &opts).map(|found| on_box(model, &found, &mut opts.start));
     let model = smaller.as_ref().unwrap_or(model);
     let half = symmetry::halved(model, opts.time_limit.and_then(|t| started.checked_add(t)));
     let mut own = remaining(&opts, started);
@@ -1060,6 +1094,7 @@ fn spatial(
         true => half.mirror(x),
         false => x,
     });
+    let _part = within("half of the box, the rest is its mirror image");
     solve_spatial_with(&half.model, &own, Some(local))
 }
 
@@ -1082,7 +1117,9 @@ fn as_convex(
     }
     let mut rest = remaining(opts, started);
     rest.time_limit = Some((rest.time_limit).map_or(FIRST_MAX, |t| FIRST_MAX.min(t / 4)));
+    let part = within(FIRST_POINT);
     let first = first_point(model, &rest, local).ok();
+    drop(part);
     let mut rest = remaining(opts, started);
     rest.start = first.and_then(|s| s.x).or(rest.start);
     let mut local = (PounceLocal::new(form).ok()?)

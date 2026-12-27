@@ -21,9 +21,9 @@ use crate::bnb::spatial_kernel::{
     assemble_node_lp_with_cuts, solve_spatial_node_tol, EnvTerm, FixedRow, SpatialKernelSpec,
 };
 use crate::bnb::spatial_propagate::propagate_spec_fixpoint;
+use crate::clock::Instant;
 use crate::lp::simplex::primal::{solve_lp_cols, solve_lp_cols_warm};
 use crate::lp::simplex::{LpStatus, SimplexOptions};
-use std::time::Instant;
 
 /// The LP layer's infinity.
 const LP_INF: f64 = 1e20;

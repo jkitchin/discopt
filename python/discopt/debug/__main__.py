@@ -9,6 +9,13 @@ model as a standalone process — the counterpart to pounce's ``--debug`` /
     python -m discopt.debug model.nl --on-error   # enter only if the solve fails
     python -m discopt.debug model.nl --script cmds.pdbg   # scripted REPL
 
+``--trace`` and ``--view`` keep what happened in a solve of the Rust solver, for later or for
+someone else: see :func:`discopt.debug.record`. A program over ``--json`` only looks, unless
+the person who starts it adds ``--allow-steer`` (#2933).
+
+The command ``discopt-solver`` has the same debugger without Python (``--debug``,
+``--debug-json``). This one is for the solve that ``Model.solve`` does.
+
 In ``--json`` mode the debugger's protocol owns **stdout** (newline-delimited
 JSON); the solver banner and the final result summary go to **stderr** so the
 stream stays machine-parseable.
@@ -19,6 +26,8 @@ from __future__ import annotations
 import argparse
 import sys
 from typing import IO, TYPE_CHECKING, Optional, Sequence, cast
+
+from .steer import STEERING
 
 if TYPE_CHECKING:
     from discopt.modeling.core import SolveResult
@@ -45,6 +54,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--script",
         metavar="FILE",
         help="run debugger commands from FILE at each pause (human REPL mode only)",
+    )
+    p.add_argument(
+        "--allow-steer",
+        action="store_true",
+        help="let a program over --json use inject and hint; " + STEERING,
+    )
+    p.add_argument(
+        "--trace", metavar="FILE", help="write what happens to FILE, one JSON object per line"
+    )
+    p.add_argument(
+        "--view", metavar="FILE", help="write the solve to FILE as an HTML page once it is over"
     )
     p.add_argument(
         "--time-limit",
@@ -107,15 +127,20 @@ def main(argv: Optional[Sequence[str]] = None, *, err: Optional[IO[str]] = None)
         return 2
 
     kind = _resolve_kind(args)
+    files = {"trace": args.trace, "page": args.view}
     if kind == "json":
-        session = _debug.make_session("json")
+        if args.allow_steer:
+            print(f"warning: {STEERING}", file=err)
+        session = _debug.make_session("json", allow_steer=args.allow_steer, **files)
+    elif err is sys.stderr and not args.script:
+        session = _debug.make_session(kind, **files)
     else:
         # Route the REPL onto the same ``err`` stream as the summary, so the
         # whole human-facing session is one stream (and testable via a buffer).
         from discopt.debug.repl import ReplFrontend
 
         frontend = ReplFrontend(script=_read_script(args.script), out=err)
-        session = _debug.make_session(kind, frontend=frontend)
+        session = _debug.make_session(kind, frontend=frontend, **files)
 
     solve_kwargs = {"time_limit": args.time_limit, "debug": session}
     if args.nlp_solver:

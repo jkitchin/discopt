@@ -2292,7 +2292,7 @@ fn cost_perturbed_warm_solve(
         attempt.objective_bound = None;
     }
     if let Some(d) = opts.deadline {
-        let now = std::time::Instant::now();
+        let now = crate::clock::Instant::now();
         let left = d.checked_duration_since(now)?; // already expired: do not start
         attempt.deadline = Some(now + left / 2);
     }
@@ -3156,7 +3156,7 @@ fn warm_or_completed(
     let sol = solve_lp_warm_or_none(sp, m, n, c, l, u, b, start, opts);
     let past = || {
         opts.deadline
-            .is_some_and(|d| std::time::Instant::now() >= d)
+            .is_some_and(|d| crate::clock::Instant::now() >= d)
     };
     if sol.is_some() || !node_lp_basis_completion_enabled() || past() {
         return sol;
@@ -7523,7 +7523,7 @@ mod tests {
             u: &u2,
         };
         let expired = SimplexOptions {
-            deadline: Some(std::time::Instant::now() - std::time::Duration::from_millis(1)),
+            deadline: Some(crate::clock::Instant::now() - std::time::Duration::from_millis(1)),
             bank_deadline_duals: true,
             cold_dual_start: false,
             ..opts()

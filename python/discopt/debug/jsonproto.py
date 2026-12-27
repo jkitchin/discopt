@@ -25,11 +25,14 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import select
 import sys
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from .checkpoints import EVENTS, Checkpoint
 from .engine import Control
+from .steer import READ_ONLY, STEERING
 
 if TYPE_CHECKING:
     from .context import DebugContext
@@ -59,11 +62,12 @@ _COMMANDS = [
 _METRICS = ["nodes", "open", "incumbent", "bound", "gap", "iter", "elapsed"]
 
 
-def _capabilities() -> dict[str, Any]:
+def _capabilities(allow_steer: bool = True) -> dict[str, Any]:
     """What this debugger build can do — clients branch on these, not version."""
     return {
         "inspect": True,
-        "safe_steer": True,  # inject (validated vs original problem) + branch hint
+        # inject (validated vs original problem) + branch hint, if a person allows it
+        "safe_steer": allow_steer,
         "mutate_iterate": False,  # certificate-safe: no node-box/bound edits
         "conditional_breakpoints": "compound_and",  # '&&' only; no '||'/grouping
         "event_breakpoints": True,
@@ -87,9 +91,24 @@ class JsonFrontend:
         *,
         read_fn: Optional[Callable[[], Optional[str]]] = None,
         write_fn: Optional[Callable[[dict], None]] = None,
+        waiting_fn: Optional[Callable[[], Optional[str]]] = None,
     ) -> None:
-        self._read = read_fn or _stdin_reader()
+        if read_fn is None:
+            stdin = _Stdin()
+            read_fn, waiting_fn = stdin.read, stdin.waiting if stdin.overhears else None
+        self._read = read_fn
+        #: The next line if there is one already. With it a program can pause a solve that
+        #: runs, on the routes of the Rust solver (#2933).
+        self._waiting = waiting_fn
         self._write = write_fn or _stdout_writer()
+        self._hello_sent = False
+
+    @property
+    def overhears(self) -> bool:
+        return self._waiting is not None
+
+    def greets_again(self) -> None:
+        """Another command engine takes over: its ``hello`` says what it can do."""
         self._hello_sent = False
 
     # ── event emitters ──
@@ -99,15 +118,20 @@ class JsonFrontend:
         # reject them. Coerce to null so the stream is always RFC-8259 clean.
         self._write(_json_safe(obj))
 
-    def _hello(self) -> dict:
+    def _hello(self, allow_steer: bool = True) -> dict:
+        steering = {"allowed": True, "warning": STEERING}
+        if not allow_steer:
+            steering = {"allowed": False, "why": READ_ONLY}
         return {
             "event": "hello",
             "protocol": PROTOCOL,
+            "engine": "python",
             "checkpoints": [c.value for c in Checkpoint],
             "events": sorted(EVENTS),
             "commands": _COMMANDS,
             "metrics": _METRICS,
-            "capabilities": _capabilities(),
+            "capabilities": _capabilities(allow_steer),
+            "steering": steering,
         }
 
     def _pause_event(self, ctx: "DebugContext") -> dict:
@@ -125,6 +149,7 @@ class JsonFrontend:
             "elapsed": m["elapsed"],
             "n_batch": ctx.n_batch,
             "reason": ctx.extra.get("reason"),
+            "waiting": True,  # for a command, as every event here
         }
         if ctx.batch_lineage is not None:
             payload["batch"] = ctx.batch_lineage.to_dict()
@@ -140,13 +165,15 @@ class JsonFrontend:
             "ok": res.ok,
             "output": res.output,
             "data": res.data,
+            # Whether the solve goes on, so that the next event is a pause or the end.
+            "resumed": res.control is not Control.NONE,
         }
 
     # ── the Frontend protocol ──
 
     def interact(self, ctx: "DebugContext", session: "DebugSession") -> Control:
         if not self._hello_sent:
-            self._emit(self._hello())
+            self._emit(self._hello(session.allow_steer))
             self._hello_sent = True
 
         self._emit(self._pause_event(ctx))
@@ -212,12 +239,56 @@ def _parse_command(line: str) -> tuple[Optional[str], Any]:
     return None, None
 
 
-def _stdin_reader() -> Callable[[], Optional[str]]:
-    def read() -> Optional[str]:
-        line = sys.stdin.readline()
-        return None if line == "" else line
+class _Stdin:
+    """Lines of standard input, and whether one is there without waiting for it.
 
-    return read
+    For the second it reads the file itself, past Python's buffer, which cannot be asked. What
+    was read ahead belongs to the process: a later solve goes on from there.
+    """
+
+    _ahead = b""
+
+    def __init__(self, file: Optional[int] = None) -> None:
+        """``file`` is a descriptor, by default that of ``sys.stdin``."""
+        self._own = file is not None
+        try:
+            self._file: Optional[int] = sys.stdin.fileno() if file is None else file
+        except (AttributeError, OSError, ValueError):  # not a file: a test, or a notebook
+            self._file = None
+        # ``select`` takes pipes and terminals only there.
+        self.overhears = self._file is not None and os.name == "posix"
+        #: Whether the other side has gone.
+        self.ended = False
+
+    @staticmethod
+    def _line() -> Optional[str]:
+        line, end, rest = _Stdin._ahead.partition(b"\n")
+        if not end:
+            return None
+        _Stdin._ahead = rest
+        return line.decode("utf-8", "replace") + "\n"
+
+    def _more(self) -> bool:
+        assert self._file is not None
+        found = os.read(self._file, 1 << 16)
+        _Stdin._ahead += found
+        self.ended = not found
+        return bool(found)
+
+    def read(self) -> Optional[str]:
+        if not self.overhears and not self._own:
+            return sys.stdin.readline() or None
+        while (line := self._line()) is None:
+            if not self._more():
+                rest, _Stdin._ahead = _Stdin._ahead, b""
+                return rest.decode("utf-8", "replace") or None
+        return line
+
+    def waiting(self) -> Optional[str]:
+        line = self._line()
+        while line is None and select.select([self._file], [], [], 0)[0] and self._more():
+            line = self._line()
+        return line
 
 
 def _stdout_writer() -> Callable[[dict], None]:

@@ -20,10 +20,10 @@ use crate::pricing::BlockPricer;
 use crate::{
     ModelError, PricingAnswer, PricingBlock, PricingOracle, PricingProblem, Restriction, Var,
 };
+use discopt_core::clock::Instant;
 use discopt_core::routing::{RouteCut, RouteProblem};
 use discopt_core::routing_ng::{enumerate, price_exact};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::time::Instant;
 
 /// Routes that one call gives, labels it may take, and customers each node remembers first.
 const ROUTES: usize = 20;

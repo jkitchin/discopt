@@ -44,6 +44,7 @@ use crate::bnb::obj_floor::ObjFloor;
 use crate::bnb::spatial_kernel::{
     BlfTerm, EnvTerm, FixedRow, NormTerm, SpatialKernelSpec, UniTerm,
 };
+use crate::clock::Instant;
 use crate::expr::{
     BinOp, ConstraintSense, ExprId, ExprNode, MathFunc, ModelRepr, ObjectiveSense, UnOp, VarType,
 };
@@ -56,7 +57,6 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
-use std::time::Instant;
 
 /// The LP layer's infinity sentinel.
 const LP_INF: f64 = 1e20;

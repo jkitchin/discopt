@@ -27,16 +27,18 @@ use crate::bnb::convex_solve::INF;
 use crate::bnb::convex_terms::{ColMap, ConvexTerms, Sum, Term, TermKind};
 use crate::bnb::curvature::Few;
 use crate::bnb::elementary::Elementary;
-use crate::bnb::mccormick_patch::Curv as Shape;
+use crate::bnb::mccormick_patch::{Curv as Shape, Univariate};
 use crate::bnb::spatial_build::{
     check_deadline, int_exp, iv_add, iv_call, iv_log, iv_mul, iv_power, widen_exact0, BuildRefusal,
     Canon, Func, Iv, Node, NodeId,
 };
+use crate::clock::Instant;
+use crate::debug::{Column, Own, LIFTED_TEXT};
 use crate::expr::{ConstraintSense, ModelRepr, ObjectiveSense, VarType};
 use crate::presolve::directed::{add_down, sub_down};
+use crate::text::{univariate, Text};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::time::Instant;
 
 /// Cut coefficients this much smaller than the largest are folded into the constant.
 const TINY_COEFF: f64 = 1e-9;
@@ -1116,6 +1118,67 @@ impl ConvexModel {
         };
         let there = self.value(k, &y, w)?;
         Some(own.max(share * there + (1.0 - share) * zero))
+    }
+
+    /// The function of each atom, in the `names` of the variables.
+    pub(super) fn lifted(&self, names: &[String]) -> Vec<Own> {
+        let mut texts: Vec<Option<Text>> = names.iter().map(|n| Some(Text::atom(&**n))).collect();
+        texts.resize(self.n_vars + self.atoms.len(), None);
+        let own = self.atoms.iter().enumerate().map(|(k, atom)| {
+            let nodes = atom.order.iter().map(|&id| &self.nodes[id]);
+            let reads = nodes.filter_map(|node| match node {
+                Node::Var(j) => Some(Column::at(*j, self.n_vars)),
+                _ => None,
+            });
+            Own {
+                text: self.text(k, &mut texts).to_string(),
+                reads: reads.collect(),
+            }
+        });
+        own.collect()
+    }
+
+    /// The formula of atom `k`, kept in `texts` behind the names.
+    fn text(&self, k: usize, texts: &mut Vec<Option<Text>>) -> Text {
+        let own = self.n_vars + k;
+        if let Some(text) = &texts[own] {
+            return text.clone();
+        }
+        let atom = &self.atoms[k];
+        for &i in &atom.parts {
+            self.text(i, texts);
+        }
+        let known = |text: Option<&Text>| text.expect("operands come first").clone();
+        let mut at: HashMap<NodeId, Text> = HashMap::new();
+        for &id in &atom.order {
+            let of = |id: &NodeId| known(at.get(id));
+            let text = match &self.nodes[id] {
+                Node::Const(v) => Text::number(*v),
+                Node::Var(j) => known(texts[*j].as_ref()),
+                Node::Pow(base, p) => univariate(Univariate::Pow(*p), &of(base)),
+                Node::Sum(terms, c) => Text::sum(terms.iter().map(|(a, t)| (*a, of(t))), *c),
+                Node::Prod(factors) => {
+                    let (over, under): (Vec<_>, Vec<_>) =
+                        factors.iter().partition(|(_, p)| *p > 0.0);
+                    let power = |(t, p): &(NodeId, f64)| match p.abs() {
+                        1.0 => of(t),
+                        p => of(t).to(&Text::number(p)),
+                    };
+                    let all = |of: Vec<&_>| of.into_iter().map(power).collect::<Vec<_>>();
+                    Text::product(&all(over), &all(under))
+                }
+                Node::Call(f, t) => match f {
+                    Func::Elementary(e) => univariate(Univariate::Elementary(*e), &of(t)),
+                    Func::Custom(_) => Text::call("custom", &[of(t)]),
+                    f => Text::call(&format!("{f:?}").to_lowercase(), &[of(t)]),
+                },
+            };
+            at.insert(id, text.cut(LIFTED_TEXT));
+        }
+        let terms = atom.terms.iter().map(|(a, t)| (*a, known(at.get(t))));
+        let text = Text::sum(terms, 0.0).cut(LIFTED_TEXT);
+        texts[own] = Some(text.clone());
+        text
     }
 
     pub(super) fn n_atoms(&self) -> usize {

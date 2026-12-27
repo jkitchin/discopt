@@ -5,8 +5,8 @@ use super::dual::{milp_lp_members, solve_lp_warm_csc};
 use super::lp_presolve::{lp_presolve_enabled, solve_equality_presolved};
 use super::scaled_problem::cold_dual_csc;
 use super::{LpSolve, SimplexOptions, SparseCols};
+use crate::clock::Instant;
 use crate::profile::{incr, Ctr};
-use std::time::Instant;
 
 /// The options of an LP that is solved for itself, not as a node of a search.
 pub fn lp_options(

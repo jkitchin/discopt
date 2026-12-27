@@ -25,6 +25,8 @@ use crate::bnb::spatial_solve::{
     Solution, SolveMethod, SolveOptions, SolveStatus,
 };
 use crate::bnb::support_cuts::supports;
+use crate::clock::Instant;
+use crate::debug::{self, within};
 use crate::expr::{ConstraintRepr, ConstraintSense, ModelRepr, ObjectiveSense};
 use crate::lp::gomory::GomoryCut;
 use crate::lp::simplex::sparse::SparseCols;
@@ -32,7 +34,7 @@ use crate::lp::simplex::SimplexOptions;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// "No bound" in the LP layer.
 pub(super) const INF: f64 = 1e20;
@@ -276,7 +278,12 @@ impl<'a> ProvenConvex<'a> {
         local: Option<&'a mut (dyn LocalSolver + Send + 'a)>,
         deadline: Option<Instant>,
     ) -> Result<Solution, BuildRefusal> {
-        self.with_master(opts, local, deadline, |master| master.run(opts))
+        let told = debug::search("convex", self.model, true);
+        told.values(self.convex.sign, 0.0);
+        told.columns(self.model, |names| self.convex.lifted(names));
+        let answer = self.with_master(opts, local, deadline, |master| master.run(opts));
+        told.answers(&answer);
+        answer
     }
 
     /// Set the search up, look for a first point, and hand it to `run`.
@@ -318,12 +325,14 @@ impl<'a> ProvenConvex<'a> {
         };
         points.note();
         let mut centre = None;
+        let part = within("first points");
         let search = local.map(|solver| {
             let mut search = LocalSearch::new(model, solver, (lo.clone(), hi.clone()), deadline);
             search.open(start, &mut points);
             centre = search.relaxed.clone();
             search
         });
+        drop(part);
         let centre = centre.or_else(|| points.best.as_ref().map(|b| b.x.clone()));
         let master = Master {
             convex: &convex,
@@ -634,6 +643,8 @@ impl<'a> Master<'_, 'a> {
             }
             st.hunt_at = Some(Instant::now() + self.started.elapsed() / 2);
         }
+        // What another thread found is told of here.
+        st.points.note();
         // The run took the offers that were waiting.
         st.offer = self.lifted_best(&mut st);
     }
@@ -676,7 +687,7 @@ impl<'a> Master<'_, 'a> {
         let flag = crate::clock::watched();
         std::thread::scope(|scope| {
             let run = || {
-                let _flag = crate::clock::watch(flag);
+                let _flag = flag.watch();
                 self.tree(&self.opts, tree)
             };
             let thread = std::thread::Builder::new().stack_size(STACK);
@@ -708,6 +719,7 @@ impl<'a> Master<'_, 'a> {
         let search = |bound: &mut f64, root: &mut Option<f64>, nodes: &mut usize| {
             let mut opts = opts.clone();
             opts.max_nodes = opts.max_nodes.saturating_sub(*nodes);
+            let _tree = debug::tree();
             let res = self.tree(&opts, &Tree::Search);
             *nodes += res.nodes;
             if res.status == MilpStatus::Infeasible {
@@ -852,6 +864,7 @@ impl<'a> Master<'_, 'a> {
                 self.tangents(&mut st, &x);
             }
         }
+        let _part = within("root relaxation");
         self.root_rounds.store(ROOT_ROUNDS, Ordering::Relaxed);
         let res = self.tree(opts, &Tree::Relaxation);
         self.root_rounds.store(0, Ordering::Relaxed);

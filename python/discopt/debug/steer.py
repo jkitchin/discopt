@@ -18,6 +18,10 @@ here are validated before they touch the tree:
 * ``hint`` -> ``PyTreeManager.set_branch_hints``: reorders branching only; it
   cannot change which region is explored, only the order.
 
+A program that speaks JSON gets neither unless a person allows it (``allow_steer``, #2933).
+A person at the prompt does, with a warning of what it can cost (:data:`STEERING`), and the
+result says what was done to the search (``solver_stats["debug/steered"]``).
+
 Neither can loosen a bound or fabricate an incumbent, so no debugger action can
 turn a correct verdict into an incorrect one. Arbitrary node-box/bound edits
 are intentionally *not* offered.
@@ -28,6 +32,20 @@ from __future__ import annotations
 from typing import Any, Callable, Optional
 
 import numpy as np
+
+#: What a change of the search may bring. Said wherever steering is turned on, in the words of
+#: the Rust debugger (``discopt_solver::debug::STEERING``; a test compares them).
+STEERING = (
+    "steering changes the search. It can take longer, end at a limit without a proof of "
+    "optimality, and give another tree than a plain solve, so the run does not show what a "
+    "plain solve does."
+)
+
+#: Why ``inject`` and ``hint`` are refused.
+READ_ONLY = (
+    "this session only looks. A person can start one that may change the search with "
+    "--allow-steer, or allow_steer=True in Python"
+)
 
 #: Validator contract: ``validator(x) -> (feasible, x_validated, obj)`` where
 #: ``x_validated`` has near-integral discrete coordinates snapped to integers

@@ -17,11 +17,11 @@ use crate::poly::{exact, Monomial, Poly};
 use crate::rewrite::summands;
 use crate::tables::Tables;
 use discopt_core::bnb::vertex_cuts::Product;
+use discopt_core::clock::Instant;
 use discopt_core::expr::{ConstraintSense, ExprId, ModelRepr, ObjectiveSense, VarType};
 use num_rational::BigRational;
 use num_traits::{One, Signed, ToPrimitive, Zero};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::time::Instant;
 
 /// Most products written out. A MILP of more is slower than the spatial search.
 const MAX_PRODUCTS: usize = 20_000;

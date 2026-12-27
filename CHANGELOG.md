@@ -12,6 +12,21 @@ The release procedure that produces these entries is documented in
 
 ### Added
 
+- **A debugger for the Rust solver, for people, programs and agents (#2933).** `discopt-solver model.nl
+  --debug`, `m.solve(debug=True)` and `debug.attach()` pause its searches (nonconvex, convex and
+  mixed-integer linear) at each stage of a node, with breakpoints, conditions and `goto` a node. The
+  solve is the one without a debugger: same route, nodes, value and bound. `debug=` used to send such a
+  model to a slower search in Python, and `attach()` was passed over in silence.
+  - *`diagnose`* says what holds a solve back: the term without a bound, the variable that is always
+    split, the constraints no point meets, linear programs that fail. Each finding has its evidence.
+  - *Pictures.* `viz` draws the tree, the bounds, the branching and the relaxations in the terminal,
+    and `--view run.html` writes them as one page with nothing to install. `debug.Trace` shows them in
+    a notebook.
+  - *Traces.* `--trace run.jsonl` or `debug.record("run.jsonl")` keeps a solve without pausing it, and
+    `--replay` answers every command that looks.
+  - *Agents.* `discopt mcp` has seven tools for debug sessions, and `--debug-json` is the same for any
+    program. They only look, unless a person starts them with `--allow-steer`. Steering can cost time
+    and the proof of optimality, so it comes with a warning and the result says that it was used.
 - **A global solver in Rust with no Python: the `discopt-solver` crate (#2610).** It covers products of any
   width, quotients, powers and roots, `min`, `max`, `abs`, exponentials, logarithms, the trigonometric
   and hyperbolic functions and their inverses, nested to any depth and with or without bounds on the

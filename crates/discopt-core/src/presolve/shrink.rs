@@ -45,7 +45,7 @@
 //! Work limits are counts, except `deadline`. Rows and columns are visited in index
 //! order.
 
-use std::time::Instant;
+use crate::clock::Instant;
 
 use super::fbbt::{seed_block_interval, snap_integral_interval, Interval, FEAS_TOL};
 use super::probe_worklist::{PropEnd, WorklistCtx};

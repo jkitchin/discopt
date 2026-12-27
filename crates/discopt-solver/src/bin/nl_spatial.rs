@@ -15,10 +15,11 @@
 //! [`Extra::NAMES`](discopt_core::bnb::spatial_solve::Extra::NAMES).
 
 use discopt_core::bnb::spatial_solve::Extra;
+use discopt_core::clock::Instant;
 use discopt_core::nl_parser::parse_nl_file_full;
 use discopt_solver::{solve_nl, SolveOptions};
 use std::process::ExitCode;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const USAGE: &str =
     "usage: nl_spatial <model.nl> [--time-limit S] [--gap G] [--max-nodes N] [--print-x] \

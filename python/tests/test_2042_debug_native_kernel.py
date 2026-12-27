@@ -4,7 +4,8 @@ A continuous nonconvex model takes the native spatial kernel by default, and the
 kernel fires no debugger checkpoint -- not ``iter_start``, not ``terminated``. An
 attached session therefore recorded nothing while the solve returned ``optimal``
 (measured: 105 nodes, 0 checkpoints). The callbacks already route such a solve to
-the Python tree; an attached debugger now does too.
+the Python tree; an attached debugger now does too. The Rust solver, which takes such
+a model first, has checkpoints of its own (``test_2933_debug_rust_solver.py``).
 """
 
 from __future__ import annotations
@@ -48,6 +49,7 @@ def test_plain_solve_still_takes_the_kernel(monkeypatch):
     assert "native-spatial" in (r.algorithm_route or ""), r.algorithm_route
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_attached_debugger_sees_checkpoints_on_kernel_route(monkeypatch):
     monkeypatch.delenv(KERNEL, raising=False)
     plain = _ncnlp().solve()
@@ -109,8 +111,10 @@ def test_attached_debugger_skips_highs_on_a_pure_milp(monkeypatch):
     assert r.objective == pytest.approx(plain.objective, abs=1e-6)
 
 
-def test_route_without_a_tree_warns_instead_of_staying_silent():
-    """An LP has no tree to step through; the session sees nothing, and is told so."""
+def test_route_without_a_tree_warns_instead_of_staying_silent(monkeypatch):
+    """The LP route in Python has no tree to step through; the session sees nothing, and is
+    told so. (That of the Rust solver pauses at its end, #2933.)"""
+    monkeypatch.setenv("DISCOPT_LP_CRATE", "0")
     m = dm.Model("lp")
     x = m.continuous("x", lb=0, ub=4)
     y = m.continuous("y", lb=0, ub=4)

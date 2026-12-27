@@ -26,7 +26,7 @@
 //! unsorted `HashMap` iteration in the result path). New passes added
 //! later must preserve this.
 
-use std::time::Instant;
+use crate::clock::Instant;
 
 use super::delta::PresolveDelta;
 use super::fbbt::Interval;

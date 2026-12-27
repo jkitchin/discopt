@@ -13,8 +13,8 @@
 //! clear between solves, and [`dump`] to print.
 #![allow(missing_docs)]
 
+use crate::clock::Instant;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Instant;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 

@@ -20,6 +20,8 @@ use discopt_core::bnb::spatial_solve::{
     check_nesting, Monitor, Solution, SolveMethod, SolveOptions, SolveStatus,
 };
 use discopt_core::clock;
+use discopt_core::clock::Instant;
+use discopt_core::debug;
 use discopt_core::expr::{ConstraintSense, ModelRepr, ObjectiveSense, VarType};
 use discopt_core::lp::basis::{AT_LOWER, AT_UPPER, BASIC};
 use discopt_core::lp::simplex::dual::solve_lp_warm_csc;
@@ -32,7 +34,7 @@ use num_traits::{Signed, ToPrimitive, Zero};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// The tolerance and the most pivots of an LP solved to a vertex.
 const VERTEX_TOL: f64 = 1e-9;
@@ -95,11 +97,12 @@ fn solve_hooked(
         kind: RefusalKind::Function,
         detail,
     });
-    Some(
-        check.and_then(|check| {
-            milp.solve(model, check.switched(opts.switched), opts, deadline, hooks)
-        }),
-    )
+    let told = debug::search("linear", model, false);
+    told.values(milp.sign, 0.0);
+    let answer = check
+        .and_then(|check| milp.solve(model, check.switched(opts.switched), opts, deadline, hooks));
+    told.answers(&answer);
+    Some(answer)
 }
 
 /// The answer of [`solve_lp`]: an optimal vertex, or a proof that there is none.
@@ -137,7 +140,11 @@ pub fn solve_lp(model: &ModelRepr, opts: &SolveOptions) -> Result<Option<Vertex>
     };
     let _watching = clock::watch(opts.interrupt.clone());
     let mut check = PointCheck::new(model).map_err(refusal(RefusalKind::Function))?;
-    Ok(lp.vertex(&mut check, opts, deadline))
+    let found = lp.vertex(&mut check, opts, deadline);
+    if let Some(found) = &found {
+        debug::at_once("linear", model, &found.solution);
+    }
+    Ok(found)
 }
 
 /// Whether the MILP engine takes `model`.
@@ -584,6 +591,7 @@ impl Milp {
             let listens = opts.log.is_some() || opts.first_point.is_some();
             let listener = listens.then(|| Box::new(told.clone()) as _);
             let listening = clock::tell(listener);
+            let tree = debug::tree();
             let run = Run {
                 seed,
                 hooks,
@@ -603,7 +611,7 @@ impl Milp {
                     r
                 }
             };
-            drop(listening);
+            drop((listening, tree));
             // The engine may finish before its tree.
             told(r.nodes, 0, r.bound, r.obj.is_finite().then_some(r.obj));
             answer.nodes = r.nodes;

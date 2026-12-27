@@ -21,12 +21,12 @@
 
 use crate::bnb::convex_model::LinearRow;
 use crate::bnb::mode_cuts::selectors;
+use crate::clock::Instant;
 use crate::lp::crossover::LpView;
 use crate::lp::simplex::primal::solve_lp;
 use crate::lp::simplex::{LpStatus, SimplexOptions};
 use crate::presolve::directed::{add_down, add_up, mul_down, mul_up, sub_down, sub_up};
 use std::collections::BTreeSet;
-use std::time::Instant;
 
 /// Sizes beyond which a block is left alone: options, continuous columns, rows.
 const MAX_OPTIONS: usize = 10;

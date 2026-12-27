@@ -6,8 +6,9 @@ containment -- O(N^2), blind to children pruned before selection, and wrong
 whenever bound propagation also tightened a sibling's other coordinates.
 
 Each test records every checkpoint of a real solve and checks the tree the
-debugger reports against the boxes it reports, on the Python tree and on the
-pure-Rust MILP route (whose hook marshals the same fields).
+debugger reports against the boxes it reports, on the Python tree, on the
+pure-Rust MILP route (whose hook marshals the same fields) and on the Rust solver
+(#2933), which numbers a node when it takes it up, so its children have no id yet.
 """
 
 from __future__ import annotations
@@ -26,7 +27,8 @@ class _Recorder:
 
     def __init__(self):
         self.selected: list[tuple[int, int, int, str, float, np.ndarray, np.ndarray]] = []
-        self.created: set[int] = set()
+        # Each child by its id, its parent and its split.
+        self.created: set[tuple[int, int, int, str, float]] = set()
         self.closed: dict[int, str] = {}
         self.n_after_select = 0
         self.n_after_process = 0
@@ -59,7 +61,11 @@ class _Recorder:
             assert ctx.created is not None, "after_process carried no created list"
             for k, nid in enumerate(ctx.created.ids):
                 assert ctx.created.depth[k] >= 1
-                self.created.add(int(nid))
+                row = (ctx.created.parent[k], ctx.created.branch_var[k])
+                at = float(ctx.created.branch_value[k])
+                self.created.add(
+                    (int(nid), int(row[0]), int(row[1]), ctx.created.branch_side[k], at)
+                )
             lin = ctx.batch_lineage
             assert lin is not None, "after_process carried no batch lineage"
             for k, nid in enumerate(lin.ids):
@@ -83,8 +89,10 @@ def _check_tree(rec: _Recorder, branch_vars: dict[int, int]) -> int:
             assert np.all(lb >= p_lb - TOL) and np.all(ub <= p_ub + TOL), (
                 f"node {nid}: box not inside parent {parent}'s"
             )
-            assert nid in rec.created, f"node {nid} was selected but never reported created"
             var = branch_vars[nid]
+            split = (parent, var, side, value)
+            born = {(nid, *split), (-1, *split)}
+            assert born & rec.created, f"node {nid} was selected but never reported created"
             assert side in ("down", "up")
             if side == "down":
                 assert ub[var] <= value + TOL
@@ -136,15 +144,21 @@ def _ncnlp():
     return m
 
 
-# The pure MILP is pinned to the Rust engine, whose hook marshals the lineage; the
-# continuous model takes the Python tree because a debugger is attached (#2042).
+#: Leaves the model to the routes that the Rust solver stands in for.
+NO_CRATE = {f"DISCOPT_{c}_CRATE": "0" for c in ("LINEAR", "CONVEX", "CONTINUOUS", "SPATIAL")}
+
+# The pure MILP is pinned to the Rust engine, whose hook marshals the lineage. The
+# continuous model goes to the Rust solver, and without it to the Python tree, because
+# the native kernel has no checkpoints (#2042).
 CASES = [
     (_market_split, {"DISCOPT_LP_MILP_BACKEND": "rust"}, "native-milp"),
-    (_ncnlp, {}, "Python tree"),
+    (_ncnlp, NO_CRATE, "Python tree"),
+    (_ncnlp, {}, "rust-spatial"),
 ]
+IDS = ["rust-milp", "python-tree", "rust-solver"]
 
 
-@pytest.mark.parametrize("make,env,route", CASES, ids=["rust-milp", "python-tree"])
+@pytest.mark.parametrize("make,env,route", CASES, ids=IDS)
 def test_reported_tree_matches_reported_boxes(make, env, route, monkeypatch):
     for k, v in env.items():
         monkeypatch.setenv(k, v)
@@ -156,11 +170,11 @@ def test_reported_tree_matches_reported_boxes(make, env, route, monkeypatch):
     assert checked > 0, "no non-root node was selected, so nothing was checked"
     # ``created`` covers every selected child (checked per node above) and also the
     # children a route prunes before selecting them, so it can only be larger.
-    n_selected_children = sum(1 for s in rec.selected if s[1] != -1)
-    assert len(rec.created) >= n_selected_children
+    selected = {(s[1], rec.branch_var[s[0]], s[3], s[4]) for s in rec.selected if s[1] != -1}
+    assert len(rec.created) >= len(selected) > 0
 
 
-@pytest.mark.parametrize("make,env,route", CASES, ids=["rust-milp", "python-tree"])
+@pytest.mark.parametrize("make,env,route", CASES, ids=IDS)
 def test_lineage_is_bound_neutral(make, env, route, monkeypatch):
     """Reading lineage is bookkeeping: an attached recorder changes nothing.
 

@@ -595,6 +595,25 @@ impl Presolved {
         map
     }
 
+    /// The `n` original columns as [`Self::column_map`] gives them, those that were taken out
+    /// included: the constant part of one that depends on others is NaN.
+    pub fn kept_columns(&self, n: usize) -> Vec<crate::bnb::convex_terms::ColMap> {
+        let mut map = vec![crate::debug::gone(); n];
+        for op in &self.ops {
+            if let PostOp::Fix(j, v) = *op {
+                map[j].off = v;
+            }
+        }
+        for (k, &j) in self.keep_cols.iter().enumerate() {
+            map[j] = crate::bnb::convex_terms::ColMap {
+                col: k,
+                scale: self.col_scale[k],
+                off: self.col_offset[k],
+            };
+        }
+        map
+    }
+
     /// Original-space point from a reduced-space point.
     pub fn postsolve(&self, x_red: &[f64], n_orig: usize) -> Vec<f64> {
         let mut x = vec![0.0; n_orig];
@@ -1172,7 +1191,7 @@ struct Work {
     /// row being rewritten, so each lookup is O(1) instead of a scan of the row.
     agg_pos: Vec<usize>,
     /// Stop between rows / passes once this passes (`presolve_until`).
-    deadline: Option<std::time::Instant>,
+    deadline: Option<crate::clock::Instant>,
     /// Answer repeat implied-free tests from `implied_free_rejected` (always, outside
     /// the test that checks the cache against the uncached rule).
     cache_implied_free: bool,
@@ -7672,7 +7691,7 @@ pub fn presolve_until(
     max_passes: usize,
     implied_int: bool,
     sparsify: bool,
-    deadline: Option<std::time::Instant>,
+    deadline: Option<crate::clock::Instant>,
 ) -> Presolved {
     presolve_locked(
         f,
@@ -7703,7 +7722,7 @@ pub fn presolve_locked(
     max_passes: usize,
     implied_int: bool,
     sparsify: bool,
-    deadline: Option<std::time::Instant>,
+    deadline: Option<crate::clock::Instant>,
     locked: Option<&[bool]>,
 ) -> Presolved {
     presolve_impl_locked(
@@ -8105,7 +8124,7 @@ fn presolve_impl(
     max_passes: usize,
     implied_int: bool,
     sparsify: bool,
-    deadline: Option<std::time::Instant>,
+    deadline: Option<crate::clock::Instant>,
     cache_implied_free: bool,
     probing: bool,
     probing_dual_fix: bool,
@@ -8135,7 +8154,7 @@ fn presolve_impl_locked(
     max_passes: usize,
     implied_int: bool,
     sparsify: bool,
-    deadline: Option<std::time::Instant>,
+    deadline: Option<crate::clock::Instant>,
     cache_implied_free: bool,
     probing: bool,
     probing_dual_fix: bool,
@@ -8800,7 +8819,7 @@ mod tests {
         let mut checked = 0;
         for _ in 0..50 {
             let f = random_ip(&mut r);
-            let past = std::time::Instant::now();
+            let past = crate::clock::Instant::now();
             let p = presolve_until(&f, 1e-9, 20, true, true, Some(past));
             assert!(p.stats.deadline_stopped);
             assert_eq!(p.stats.passes, 0);
