@@ -4,7 +4,9 @@ A branch-and-bound solve that does not finish says little by itself: the gap is 
 The debugger opens the solve up. It pauses at a node, shows the tree, the relaxations, the boxes
 and the terms behind them, draws them, and says what holds the solve back. On the Rust solver,
 which takes most models, it works on the solve that you would get without it: same nodes, same value,
-same bound. {ref}`which-solves` says what happens on the others.
+same bound. (Under a time limit some searches weigh their work against the time left, so their nodes
+can differ a little from run to run, with the debugger or without.) {ref}`which-solves` says what
+happens on the others.
 
 There are four ways in, all with the same commands:
 

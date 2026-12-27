@@ -38,10 +38,12 @@ pub fn is_rounded_py(py: Python<'_>, repr: &PyModelRepr) -> bool {
 
 /// Solve `repr` with the Rust solver.
 ///
-/// Returns a dict with `status`, `method`, `x`, `objective`, `bound`, `nodes`,
-/// `local_calls`, `rejected_points` and `first_point_s`, the seconds until there was a point. Raises `ValueError` naming what a refused model
-/// holds. `log` is called with each line of the search's progress, and `finder` without
-/// arguments if a spatial search has no point after a while; it returns one, or `None`.
+/// Returns a dict with `status`, `method`, `x`, `objective`, `bound`, `root_bound`, `nodes`,
+/// `local_calls`, `rejected_points`, and the seconds until there was a point,
+/// `first_point_s`, and until `root_bound` was known, `root_time_s`. Raises `ValueError`
+/// naming what a refused model holds. `log` is called with each line of the search's
+/// progress, and `finder` without arguments if a spatial search has no point after a while;
+/// it returns one, or `None`.
 /// `switched` is for a model whose rows stand for conditions that an integer switches on.
 ///
 /// `debug` is a `discopt.debug._crate.Bridge`. The dict has what is left of its session in
@@ -141,10 +143,10 @@ fn answered<'py, T: Send>(
     opts.first_point = Some(first.clone());
     let given = repr.model();
     let limit = opts.time_limit;
+    let called = Instant::now();
     let by = |model: &ModelRepr, opts: &SolveOptions| as_declared(given, model, opts, &by);
-    // With the seconds until there was a point, on the clock of the search.
-    let timed = |model: &ModelRepr, opts: &SolveOptions| {
-        let began = Instant::now();
+    // With its times since `began`, on the clock of the search.
+    let timed = |began: Instant, model: &ModelRepr, opts: &SolveOptions| {
         let Some((found, rest)) = by(model, opts)? else {
             return Ok(None);
         };
@@ -153,17 +155,21 @@ fn answered<'py, T: Send>(
             let at = first.at().map_or(began.elapsed(), |t| t - began);
             at.as_secs_f64()
         });
-        Ok(Some((found, (since, rest))))
+        let times = Times {
+            first_point: since,
+            root: found.root_time(began).map(|t| t.as_secs_f64()),
+        };
+        Ok(Some((found, (times, rest))))
     };
     let Some(debug) = debug else {
         let work = |model: &ModelRepr, _: &Calls| {
             let model = &*without_default_bounds(model, limit);
-            timed(model, &opts).map_err(|e: BuildRefusal| e.to_string())
+            timed(called, model, &opts).map_err(|e: BuildRefusal| e.to_string())
         };
-        let Some((found, (since, rest))) = watched(py, repr, &interrupt, None, work)? else {
+        let Some((found, (times, rest))) = watched(py, repr, &interrupt, None, work)? else {
             return Ok(None);
         };
-        return Ok(Some((as_dict(py, found, since)?, rest)));
+        return Ok(Some((as_dict(py, found, &times)?, rest)));
     };
     let bridge = Bridge::read(&debug)?;
     let report: Arc<Mutex<Report>> = Arc::default();
@@ -171,10 +177,11 @@ fn answered<'py, T: Send>(
         let model = &*without_default_bounds(model, limit);
         let how = bridge.debug(calls, report.clone());
         how.runs(bridge.file.as_deref(), &bridge.settings, |run| {
+            let began = Instant::now();
             let own = run.options(&opts).map_err(|e| e.to_string())?;
             let mut beside = None;
             let found = run.hear(model, &own, |model, opts| {
-                Ok(timed(model, opts)?.map(|(found, own)| {
+                Ok(timed(began, model, opts)?.map(|(found, own)| {
                     beside = Some(own);
                     found
                 }))
@@ -187,10 +194,10 @@ fn answered<'py, T: Send>(
         })
     };
     let pause = bridge.pauses().then_some(&*bridge.wanted);
-    let Some((found, (since, rest))) = watched(py, repr, &interrupt, pause, work)? else {
+    let Some((found, (times, rest))) = watched(py, repr, &interrupt, pause, work)? else {
         return Ok(None);
     };
-    let out = as_dict(py, found, since)?;
+    let out = as_dict(py, found, &times)?;
     out.set_item("debug", left(py, &report)?)?;
     Ok(Some((out, rest)))
 }
@@ -574,10 +581,18 @@ fn watched<T: Send>(
     }
 }
 
-/// `since` is the time in seconds of its first point.
-fn as_dict<'py>(py: Python<'py>, s: Solution, since: Option<f64>) -> PyResult<Bound<'py, PyDict>> {
+/// Seconds from the start of a solve.
+struct Times {
+    /// Until there was a point.
+    first_point: Option<f64>,
+    /// Until the bound of the root was known.
+    root: Option<f64>,
+}
+
+fn as_dict<'py>(py: Python<'py>, s: Solution, times: &Times) -> PyResult<Bound<'py, PyDict>> {
     let out = PyDict::new(py);
-    out.set_item("first_point_s", since)?;
+    out.set_item("first_point_s", times.first_point)?;
+    out.set_item("root_time_s", times.root)?;
     out.set_item("status", s.status.name())?;
     out.set_item("method", s.method.name())?;
     out.set_item("x", s.x.map(|x| PyArray1::from_vec(py, x)))?;

@@ -181,6 +181,7 @@ pub fn solve_convex_once(
         local_iterations: usize::try_from(run.stats.iteration_count).unwrap_or(0),
         solutions: 1,
         root_bound: bound,
+        root_at: Some(Instant::now()),
         infeasible_how: None,
         refuted: None,
     };

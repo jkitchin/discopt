@@ -1850,6 +1850,10 @@ class TestCurrentCodeWeaknesses:
     """Probe existing code for gaps relevant to AMP implementation.
 
     These are diagnostic tests — failures here guide implementation priorities.
+
+    A helper on its own, with the solves replaced, is tested in ``test_amp.py``: a pull
+    request runs that file and not this one. Seven tests stood in both, #2946 changed the
+    helpers and one copy, and the other failed after the merge (#2949).
     """
 
     def test_constraint_check_rejects_eval_failure(self, monkeypatch):
@@ -1945,21 +1949,6 @@ class TestCurrentCodeWeaknesses:
         assert captured["convhull_ebd"] is True
         assert captured["convhull_ebd_encoding"] == "gray"
 
-    def test_integer_rounding_candidates_include_floor_and_ceil(self):
-        """Nearest-integer rounding fallback must try floor and ceil alternatives."""
-        from discopt.solvers import amp as amp_mod
-
-        m = Model("rounding")
-        m.integer("y", lb=0, ub=3, shape=(2,))
-        x0 = np.array([1.49, 1.51], dtype=np.float64)
-
-        candidates = amp_mod._integer_rounding_candidates(x0, m)
-        rounded = {tuple(float(v) for v in cand) for cand in candidates}
-
-        assert (1.0, 2.0) in rounded  # nearest
-        assert (1.0, 1.0) in rounded  # floor on the second variable
-        assert (2.0, 2.0) in rounded  # ceil on the first variable
-
     def test_integer_rounding_candidates_respect_max_candidates(self):
         """The fallback candidate list should stay bounded by max_candidates."""
         from discopt.solvers import amp as amp_mod
@@ -1972,36 +1961,6 @@ class TestCurrentCodeWeaknesses:
 
         assert len(candidates) == 64
         assert tuple(float(v) for v in candidates[0]) == tuple(0.0 for _ in range(100))
-
-    def test_integer_rounding_candidates_enumerate_small_finite_domains(self):
-        """Small finite integer boxes should be enumerated instead of a single rounded point."""
-        from discopt.solvers import amp as amp_mod
-
-        m = Model("rounding_box")
-        m.integer("y", lb=0, ub=4, shape=(2,))
-
-        candidates = amp_mod._integer_rounding_candidates(np.array([4.0, 4.0]), m)
-        rounded = {tuple(float(v) for v in cand) for cand in candidates}
-
-        assert len(candidates) == 25
-        assert (3.0, 2.0) in rounded
-
-    def test_build_fixed_integer_bounds_clamps_to_integer_domain(self):
-        """Rounded fixed bounds should stay within the realizable integer domain."""
-        from discopt.solvers import amp as amp_mod
-
-        m = Model("fixed_bounds_clamp")
-        m.integer("y", lb=0.2, ub=2.6)
-
-        nlp_lb, nlp_ub = amp_mod._build_fixed_integer_bounds(
-            np.array([2.6], dtype=np.float64),
-            m,
-            flat_lb=np.array([0.2], dtype=np.float64),
-            flat_ub=np.array([2.6], dtype=np.float64),
-        )
-
-        assert nlp_lb[0] == pytest.approx(2.0)
-        assert nlp_ub[0] == pytest.approx(2.0)
 
     def test_solve_model_forwards_amp_presolve_bt_option(self, monkeypatch):
         """solve_model should pass the OBBT toggle through to solve_amp."""
@@ -2032,133 +1991,6 @@ class TestCurrentCodeWeaknesses:
         assert amp_mod._default_obbt_time_limit_per_lp(np.inf, 2) == pytest.approx(0.0)
         assert amp_mod._default_obbt_time_limit_per_lp(100.0, 2) == pytest.approx(2.5)
         assert amp_mod._default_obbt_time_limit_per_lp(1.0, 100) == pytest.approx(0.05)
-
-    def test_best_nlp_candidate_chooses_lowest_feasible_objective(self, monkeypatch):
-        """Integer rounding fallback should keep the best feasible NLP candidate."""
-        from discopt.solvers import amp as amp_mod
-
-        m = Model("best_candidate")
-        m.integer("y", lb=0, ub=2)
-
-        candidates = [
-            np.array([0.0], dtype=np.float64),
-            np.array([1.0], dtype=np.float64),
-            np.array([2.0], dtype=np.float64),
-        ]
-        objectives = {0.0: 4.0, 1.0: 1.5, 2.0: 3.0}
-
-        monkeypatch.setattr(
-            amp_mod,
-            "_integer_rounding_candidates",
-            lambda x0, model: [cand.copy() for cand in candidates],
-        )
-        monkeypatch.setattr(
-            amp_mod,
-            "_build_fixed_integer_bounds",
-            lambda x0, model, flat_lb, flat_ub: (flat_lb.copy(), flat_ub.copy()),
-        )
-        monkeypatch.setattr(
-            amp_mod,
-            "_solve_nlp_subproblem",
-            lambda evaluator, x0, lb, ub, nlp_solver, time_limit=None: (
-                x0.copy(),
-                objectives[float(x0[0])],
-            ),
-        )
-        monkeypatch.setattr(
-            amp_mod,
-            "_check_constraints_with_evaluator",
-            lambda evaluator, x, lb_g, ub_g: True,
-        )
-
-        best_x, best_obj = amp_mod._solve_best_nlp_candidate(
-            np.array([0.3], dtype=np.float64),
-            m,
-            evaluator=object(),
-            flat_lb=np.array([0.0], dtype=np.float64),
-            flat_ub=np.array([2.0], dtype=np.float64),
-            constraint_lb=np.array([], dtype=np.float64),
-            constraint_ub=np.array([], dtype=np.float64),
-            nlp_solver="ipm",
-        )
-
-        assert best_x is not None
-        assert float(best_x[0]) == pytest.approx(1.0)
-        assert best_obj == pytest.approx(1.5)
-
-    def test_best_nlp_candidate_prioritizes_incumbent_start_then_model_start_then_milp(
-        self,
-        monkeypatch,
-    ):
-        """AMP local search should try incumbent, model start, then MILP point first."""
-        from discopt.solvers import amp as amp_mod
-
-        m = Model("candidate_priority")
-        m.continuous("x", lb=0.0, ub=10.0)
-        seen_starts = []
-
-        monkeypatch.setattr(
-            amp_mod,
-            "_solve_nlp_subproblem",
-            lambda evaluator, x0, lb, ub, nlp_solver, time_limit=None: (
-                seen_starts.append(float(x0[0])) or (None, None)
-            ),
-        )
-
-        amp_mod._solve_best_nlp_candidate(
-            np.array([6.0], dtype=np.float64),
-            m,
-            evaluator=object(),
-            flat_lb=np.array([0.0], dtype=np.float64),
-            flat_ub=np.array([10.0], dtype=np.float64),
-            constraint_lb=np.array([], dtype=np.float64),
-            constraint_ub=np.array([], dtype=np.float64),
-            nlp_solver="ipm",
-            incumbent=np.array([2.0], dtype=np.float64),
-            initial_point=np.array([4.0], dtype=np.float64),
-        )
-
-        assert seen_starts[:3] == [2.0, 4.0, 6.0]
-
-    def test_best_nlp_candidate_rejects_noninteger_nlp_return(self, monkeypatch):
-        """NLP candidates that violate integrality should be discarded."""
-        from discopt.solvers import amp as amp_mod
-
-        m = Model("noninteger_candidate")
-        m.integer("y", lb=0, ub=2)
-
-        monkeypatch.setattr(
-            amp_mod,
-            "_integer_rounding_candidates",
-            lambda x0, model: [np.array([1.0], dtype=np.float64)],
-        )
-        monkeypatch.setattr(
-            amp_mod,
-            "_build_fixed_integer_bounds",
-            lambda x0, model, flat_lb, flat_ub: (flat_lb.copy(), flat_ub.copy()),
-        )
-        monkeypatch.setattr(
-            amp_mod,
-            "_solve_nlp_subproblem",
-            lambda evaluator, x0, lb, ub, nlp_solver, time_limit=None: (
-                np.array([1.5], dtype=np.float64),
-                1.0,
-            ),
-        )
-
-        best_x, best_obj = amp_mod._solve_best_nlp_candidate(
-            np.array([1.0], dtype=np.float64),
-            m,
-            evaluator=object(),
-            flat_lb=np.array([0.0], dtype=np.float64),
-            flat_ub=np.array([2.0], dtype=np.float64),
-            constraint_lb=np.array([], dtype=np.float64),
-            constraint_ub=np.array([], dtype=np.float64),
-            nlp_solver="ipm",
-        )
-
-        assert best_x is None
-        assert best_obj is None
 
     def test_amp_accepts_feasible_start_as_incumbent(self, monkeypatch):
         """A feasible model start should survive when proof search fails immediately."""
@@ -2920,52 +2752,6 @@ class TestCurrentCodeWeaknesses:
         assert result.gap is None or result.gap >= 0.0
         assert not any("invalid bound ordering" in record.message for record in caplog.records)
 
-    def test_select_best_nlp_candidate_respects_deadline(self, monkeypatch):
-        """Candidate NLP retries should stop when the remaining wall-clock budget is exhausted."""
-        from discopt.solvers import amp as amp_mod
-
-        remaining_limits = []
-        fake_clock = iter([0.0, 0.4, 0.7])
-
-        monkeypatch.setattr(amp_mod.time, "perf_counter", lambda: next(fake_clock))
-        monkeypatch.setattr(
-            amp_mod,
-            "_solve_nlp_subproblem",
-            lambda evaluator, x0, lb, ub, nlp_solver, time_limit=None: (
-                remaining_limits.append(time_limit) or (np.asarray(x0, dtype=np.float64), 1.0)
-            ),
-        )
-        monkeypatch.setattr(
-            amp_mod,
-            "_check_constraints_with_evaluator",
-            lambda *args, **kwargs: True,
-        )
-
-        m = _make_circle()
-        candidates = [
-            np.array([1.0, 1.0], dtype=np.float64),
-            np.array([0.9, 1.1], dtype=np.float64),
-            np.array([0.8, 1.2], dtype=np.float64),
-        ]
-
-        x_best, obj_best = amp_mod._select_best_nlp_candidate(
-            candidates,
-            m,
-            evaluator=None,
-            flat_lb=np.array([0.0, 0.0], dtype=np.float64),
-            flat_ub=np.array([2.0, 2.0], dtype=np.float64),
-            constraint_lb=np.array([], dtype=np.float64),
-            constraint_ub=np.array([], dtype=np.float64),
-            nlp_solver="ipm",
-            deadline=0.6,
-        )
-
-        assert x_best is not None
-        assert obj_best == pytest.approx(1.0)
-        assert len(remaining_limits) == 2
-        assert remaining_limits[0] == pytest.approx(0.6)
-        assert remaining_limits[1] == pytest.approx(0.2)
-
     @pytest.mark.requires_cyipopt
     def test_amp_fallback_enumerates_small_integer_domain_when_milp_relaxation_fails(self):
         """AMP should still recover a bounded integer optimum if the first MILP errors out."""
@@ -3215,67 +3001,6 @@ class TestCurrentCodeWeaknesses:
         assert result.objective is None
         assert result.bound is None
         assert result.gap_certified is False
-
-    def test_oa_cut_recovery_drops_oldest_half(self, monkeypatch):
-        """OA recovery should retry with the oldest half of cuts removed."""
-        from discopt._relax.milp_relaxation import MilpRelaxationResult
-        from discopt.solvers import amp as amp_mod
-
-        call_sizes = []
-
-        class FakeMilpModel:
-            def __init__(self, status):
-                self.status = status
-
-            def solve(self, time_limit=None, gap_tolerance=None):
-                return MilpRelaxationResult(
-                    status=self.status,
-                    objective=0.0,
-                    x=np.zeros(1, dtype=np.float64),
-                )
-
-        def fake_build(
-            model,
-            terms,
-            disc_state,
-            incumbent,
-            oa_cuts=None,
-            convhull_formulation="disaggregated",
-            convhull_ebd=False,
-            convhull_ebd_encoding="gray",
-            bound_override=None,
-        ):
-            del bound_override
-            assert convhull_formulation == "disaggregated"
-            assert convhull_ebd is False
-            assert convhull_ebd_encoding == "gray"
-            size = len(oa_cuts or [])
-            call_sizes.append(size)
-            status = "infeasible" if size >= 4 else "optimal"
-            return FakeMilpModel(status), {"dummy": True}
-
-        monkeypatch.setattr(
-            "discopt._relax.milp_relaxation.build_milp_relaxation",
-            fake_build,
-        )
-
-        result, _, kept_cuts, mip_count = amp_mod._solve_milp_with_oa_recovery(
-            model=None,
-            terms=None,
-            disc_state=None,
-            incumbent=None,
-            oa_cuts=[("c1", 1), ("c2", 2), ("c3", 3), ("c4", 4)],
-            time_limit=1.0,
-            gap_tolerance=1e-4,
-            convhull_formulation="disaggregated",
-            convhull_ebd=False,
-            convhull_ebd_encoding="gray",
-        )
-
-        assert call_sizes == [4, 2]
-        assert kept_cuts == [("c3", 3), ("c4", 4)]
-        assert result.status == "optimal"
-        assert mip_count == 2
 
     def test_obbt_presolve_tightens_bilinear_demo_bounds(self):
         """OBBT should shrink the initial [0, 10]^2 box to the linear hull x + y = 1."""
