@@ -1520,10 +1520,9 @@ pub fn bilinear_aux_bounds(li: f64, ui: f64, lj: f64, uj: f64) -> (f64, f64) {
 /// `mathopt4` returned a certified `optimal` bound of 2.49e-4 on a model whose
 /// optimum is 0.
 ///
-/// `p == 2` is the exact square image; `p >= 3` is repeated interval MULTIPLICATION,
-/// deliberately looser than the exact image (`x^4` over `[-2,3]` is `[-54,81]`, not
-/// `[0,81]`) because reproducing `Interval.__pow__` — not merely being sound — is
-/// what keeps this path bound-neutral against the cold build. Do not tighten it.
+/// It is the range of `x^p`: at the two ends, and for an even `p` down to 0 where 0 is
+/// inside. It must be what `Interval.__pow__` gives, and not merely sound, for this path
+/// to be bound-neutral against the cold build: change them together.
 ///
 /// A non-finite endpoint cannot be reproduced by the closed form (`0 * inf` is `NaN`,
 /// and `Interval` outward-rounds after every step); the producer declines an infinite
@@ -1538,16 +1537,15 @@ pub fn monomial_aux_bounds(li: f64, ui: f64, p: i32) -> (f64, f64) {
     if p == 2 {
         return square_aux_bounds(li, ui);
     }
-    let (mut lo, mut hi) = (li, ui);
-    for _ in 0..(p - 1) {
-        let c = [lo * li, lo * ui, hi * li, hi * ui];
-        let (mut cl, mut ch) = (c[0], c[0]);
-        for &v in &c[1..] {
-            cl = cl.min(v);
-            ch = ch.max(v);
-        }
-        lo = cl;
-        hi = ch;
+    let at = |x: f64| (1..p).fold(x, |r, _| r * x);
+    let (mut lo, mut hi) = (at(li), at(ui));
+    if p % 2 == 0 {
+        let least = if li <= 0.0 && ui >= 0.0 {
+            0.0
+        } else {
+            lo.min(hi)
+        };
+        (lo, hi) = (least, lo.max(hi));
     }
     // #956: widened outward (see `bilinear_aux_bounds`).
     widen(lo, hi)
@@ -3875,6 +3873,26 @@ mod monomial_straddle_tests {
             }
         }
         assert!(checks > 0, "probe executed no comparisons");
+    }
+
+    /// With 0 inside, a power has its own range and not that of the product of its factors as
+    /// intervals: `[-54, 81]` and `[-18, 27]` for the first two.
+    #[test]
+    fn monomial_aux_bounds_are_the_range_of_the_power() {
+        let cases = [
+            (-2.0, 3.0, 4, 0.0, 81.0),
+            (-2.0, 3.0, 3, -8.0, 27.0),
+            (-3.0, 2.0, 5, -243.0, 32.0),
+            (0.0, 2.0, 4, 0.0, 16.0),
+            (-2.0, 0.0, 6, 0.0, 64.0),
+        ];
+        for (li, ui, p, lo, hi) in cases {
+            assert_eq!(
+                monomial_aux_bounds(li, ui, p),
+                widen(lo, hi),
+                "[{li}, {ui}]^{p}"
+            );
+        }
     }
 
     /// Sign-definite boxes are unchanged: the repeated-product form collapses to the

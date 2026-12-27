@@ -31,6 +31,7 @@ build but four exactly-tight — hence vacuous — rows from the fixed-pattern p
 from __future__ import annotations
 
 import itertools
+from fractions import Fraction
 
 import discopt.modeling as dm
 import numpy as np
@@ -163,6 +164,41 @@ def test_monomial_aux_bounds_match_interval_pow(p, box):
         if g == t:  # covers the ±inf endpoints, which approx() cannot compare
             continue
         assert g == pytest.approx(t, rel=1e-9, abs=1e-9)
+
+
+def test_a_power_has_its_own_range():
+    """A power over a box with 0 inside had the range of the product of its factors as
+    intervals: ``[-54, 81]`` for ``x**4`` over ``[-2, 3]``, ``[-18, 27]`` for ``x**3``."""
+    from discopt._relax.convexity.interval import Interval
+
+    lo, hi = np.array([-2.0, -3.0, 0.0, -2.0, 1.0]), np.array([3.0, 2.0, 2.0, 0.0, 3.0])
+    want = {
+        3: ([-8.0, -27.0, 0.0, -8.0, 1.0], [27.0, 8.0, 8.0, 0.0, 27.0]),
+        4: ([0.0, 0.0, 0.0, 0.0, 1.0], [81.0, 81.0, 16.0, 16.0, 81.0]),
+    }
+    for p, (w_lo, w_hi) in want.items():
+        r = Interval(lo, hi) ** p
+        assert r.lo == pytest.approx(w_lo, rel=1e-14, abs=1e-300)
+        assert r.hi == pytest.approx(w_hi, rel=1e-14, abs=1e-300)
+
+    # No value of the power in any box lies outside, and the ends are reached.
+    rng = np.random.default_rng(2948)
+    ends = 10.0 ** rng.uniform(-60, 60, (400, 2)) * rng.choice([-1.0, 1.0], (400, 2))
+    ends[::7, 0] = 0.0
+    lo, hi = ends.min(axis=1), ends.max(axis=1)
+    seen = 0
+    for p in (3, 4, 5):
+        r = Interval(lo, hi) ** p
+        for i in range(len(lo)):
+            box = Fraction(lo[i]), Fraction(hi[i])
+            points = [box[0] + (box[1] - box[0]) * Fraction(k, 6) for k in range(7)]
+            points += [Fraction(0)] if box[0] <= 0 <= box[1] else []
+            values = [x**p for x in points]
+            assert Fraction(r.lo[i]) <= min(values) and max(values) <= Fraction(r.hi[i])
+            assert r.lo[i] == pytest.approx(float(min(values)), rel=1e-12, abs=1e-300)
+            assert r.hi[i] == pytest.approx(float(max(values)), rel=1e-12, abs=1e-300)
+            seen += len(values)
+    assert seen > 8_000
 
 
 @pytest.mark.parametrize("p", [3, 4, 5, 6])
