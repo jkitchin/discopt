@@ -38,19 +38,30 @@ m.subject_to(x + n <= 4)
 """
 
 
+DEBUG_TOOLS = [
+    "debug_close",
+    "debug_command",
+    "debug_session_guide",
+    "debug_sessions",
+    "debug_start",
+    "debug_state",
+    "debug_viz",
+]
+
+
 def _env():
     env = dict(os.environ)
     env["PYTHONPATH"] = REPO_PY + os.pathsep + env.get("PYTHONPATH", "")
     return env
 
 
-def _call_tools(calls):
+def _call_tools(calls, *flags):
     """Spawn ``discopt mcp`` on stdio; return (tool names, [structured results])."""
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
 
     params = StdioServerParameters(
-        command=sys.executable, args=["-m", "discopt.cli", "mcp"], env=_env()
+        command=sys.executable, args=["-m", "discopt.cli", "mcp", *flags], env=_env()
     )
 
     async def go():
@@ -64,7 +75,8 @@ def _call_tools(calls):
                     # `isError` in mcp 1.x, `is_error` in 2.x.
                     assert not getattr(res, "is_error", getattr(res, "isError", None)), res
 
-                    out.append(json.loads(res.content[0].text))
+                    text = res.content[0].text
+                    out.append(json.loads(text) if text.startswith("{") else text)
                 return names, out
 
     return anyio.run(go)
@@ -81,6 +93,7 @@ def test_stdio_end_to_end():
     )
     assert names == [
         "convert_model",
+        *DEBUG_TOOLS,
         "discopt_info",
         "model_summary",
         "solve_file",
@@ -177,3 +190,44 @@ def test_missing_sdk_is_a_loud_install_hint(monkeypatch):
     monkeypatch.setitem(sys.modules, "mcp.server.fastmcp", None)
     with pytest.raises(ImportError, match=r"pip install 'discopt\[mcp\]'"):
         mcp_server.build_server()
+
+
+@pytest.mark.requires_rust_solver
+def test_a_client_debugs_a_solve():
+    """#2933: the ``debug_*`` tools, over the real transport."""
+    one = {"session_id": "s1"}
+    _, said = _call_tools(
+        [
+            ("debug_session_guide", {}),
+            ("debug_start", {"source": DEMO}),
+            ("debug_command", {**one, "command": "print model"}),
+            ("debug_command", {**one, "command": "inject x=1"}),
+            ("debug_command", {**one, "command": "continue", "timeout": 30}),
+            ("debug_viz", {**one, "view": "tree"}),
+            ("debug_state", one),
+            ("debug_sessions", {}),
+            ("debug_close", one),
+            ("debug_command", {**one, "command": "info"}),
+        ]
+    )
+    guide, start, model, steer, end, tree, state, listed, closed, gone = said
+    assert "diagnose" in guide and "--allow-steer" in guide
+    assert start["ok"] and start["session_id"] == "s1" and start["state"] == "paused", start
+    assert model["ok"] and model["output"], model
+    assert not steer["ok"] and "only looks" in steer["output"][0], steer
+    assert end["outcome"] == "over" and end["at"]["status"] == "optimal", end
+    assert tree["data"]["view"] == "tree", tree
+    assert state["state"] == "over" and [s["session_id"] for s in listed["sessions"]] == ["s1"]
+    assert closed["result"]["objective"] == pytest.approx(0.36, abs=1e-6), closed
+    assert closed["result"]["gap_certified"] is True
+    assert gone == {"ok": False, "error": "no session 's1'; there are: none"}
+
+
+@pytest.mark.requires_rust_solver
+def test_a_person_may_let_the_client_steer():
+    """``--allow-steer`` is on the command line of the server and nowhere in its tools."""
+    calls = [("debug_start", {"source": DEMO}), ("debug_close", {"session_id": "s1"})]
+    _, (start, _) = _call_tools(calls, "--allow-steer")
+    assert start["steering"]["allowed"] is True and "proof" in start["steering"]["warning"]
+    assert mcp_server.desktop_config(True)["mcpServers"]["discopt"]["args"][-1] == "--allow-steer"
+    assert "--allow-steer" not in mcp_server.desktop_config()["mcpServers"]["discopt"]["args"]

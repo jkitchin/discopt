@@ -7328,6 +7328,73 @@ def _runs_solve_result_checks(fn):
     return wrapper
 
 
+def _takes_debugger(fn):
+    """Give the caller's own ``Model.solve`` its debugger, and say what it did (#2933).
+
+    ``debug=`` and :func:`discopt.debug.attach` are the same from here on: the solve below
+    gets the session as its ``debug``. An attached one used to be seen only by the routes of
+    ``solve_model``, so a solve of the convex kernel or the Rust solver passed it over
+    without a word. Sub-solves get none but the one that a wrapper of this solve hands on.
+    """
+    at = list(_inspect.signature(fn).parameters).index("debug")
+
+    @_functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        from discopt import debug as _dbg
+
+        given = args[at - 1] if len(args) >= at else kwargs.pop("debug", None)
+        if _SOLVE_DEPTH.get() > 1 and not isinstance(given, _dbg.DebugSession):
+            session = None if given is None or given is False else _dbg.session_of(given)
+        else:
+            session = _dbg.session_of(given)
+        if len(args) >= at:
+            args = (*args[: at - 1], session, *args[at:])
+        else:
+            kwargs["debug"] = session
+        if session is None or _SOLVE_DEPTH.get() > 1:
+            return fn(self, *args, **kwargs)
+        seen, steered, session.traced = session.checkpoints_seen, len(session.steered), False
+        session.stood_back = None
+        with _dbg.kept_attached():
+            result = fn(self, *args, **kwargs)
+        if isinstance(result, SolveResult):
+            _report_debugger(result, session, session.checkpoints_seen > seen, steered)
+        return result
+
+    return wrapper
+
+
+def _report_debugger(result: "SolveResult", session: Any, fired: bool, steered: int) -> None:
+    """Mark ``result`` with what ``session`` did to the search, and warn of a debugger that
+    had nothing to see: it must never be bypassed in silence (#2042)."""
+    from pathlib import Path
+
+    done = session.steered[steered:]
+    if done:
+        result.solver_stats = {**(result.solver_stats or {}), "debug/steered": "; ".join(done)}
+    route = getattr(result, "algorithm_route", None) or "unknown"
+    missing = []
+    if not fired:
+        missing.append(
+            f"debug: this solve fired no debugger checkpoints (route {route!r} has no "
+            "branch-and-bound tree the debugger can step through), so nothing was recorded."
+        )
+    elif (session.trace or session.page) and not session.traced:
+        missing.append(
+            f"debug: no trace of this solve was written: only the Rust solver writes one, and "
+            f"the route was {route!r}."
+        )
+    if session.stood_back is not None:
+        missing.append(
+            f"debug: what the debugger saw is the search of the Rust solver, which ended with "
+            f"{session.stood_back!r}. The route {route!r} went on from there, as it does "
+            "without a debugger, and gave the result."
+        )
+    here = str(Path(__file__).resolve().parents[1])
+    for text in missing:
+        _warnings.warn(text, UserWarning, skip_file_prefixes=(here,))
+
+
 def _counts_solve_depth(fn):
     """Track ``Model.solve`` nesting so a pass meant for the caller's own model
     (recentring) can tell the user's top-level call from the solver's sub-solves."""
@@ -11489,6 +11556,7 @@ class Model:
     @_publishes_heuristic_stats
     @_runs_solve_result_checks
     @_counts_solve_depth
+    @_takes_debugger
     @_stops_setup_at_deadline
     @_solve_leaves_model_unchanged
     def solve(
@@ -11991,16 +12059,17 @@ class Model:
             converge on a large-residual fit, where the dropped term dominates.
         debug : bool, str, or DebugSession, optional
             Attach the interactive branch-and-bound debugger (a "pdb for B&B").
-            ``True`` / ``"repl"`` drops into a human REPL at the first
-            checkpoint; ``"on-error"`` enters only at termination when the
+            ``True`` / ``"repl"`` drops into a prompt at the first
+            checkpoint; ``"json"`` speaks JSON on stdin and stdout for a program;
+            ``"on-error"`` enters only at the end when the
             outcome is not a certified optimum (limit hit, interrupted,
             "unknown", or certified infeasible) — not supported on the
-            pure-Rust MILP fast-path, whose hook carries no final status; a
+            pure-Rust MILP fast-path, whose hook carries no final status;
+            :func:`discopt.debug.record` pauses nowhere and writes a trace; a
             ready-made :class:`discopt.debug.DebugSession` uses a custom
-            frontend. ``None`` (default) leaves the solve untouched —
-            fire-sites short-circuit on a module-global check, so a detached
-            solve is bound-neutral. Currently instruments the spatial-McCormick
-            B&B path (nonconvex MINLP / continuous). See :mod:`discopt.debug`.
+            frontend. ``None`` (default) takes the session of
+            :func:`discopt.debug.attach`, if there is one. A debugger does not
+            change the route or the search (#2933). See :mod:`discopt.debug`.
         \*\*kwargs
             Additional keyword arguments passed to the solver backend.
 
@@ -12100,7 +12169,7 @@ class Model:
             and cut_callback is None
             and solver is None
             and not skip_convex_check
-            and not (llm or sensitivity or validate or debug or nlp_bb)
+            and not (llm or sensitivity or validate or nlp_bb)
             and honours_options(kwargs)
         ):
             from discopt._lagrangian_certificate import solve_by_relaxation
@@ -13244,6 +13313,7 @@ class Model:
             _setup_clock.checkpoint("the look at the model for the Rust crate")
             _spent = _time.perf_counter() - _t_solve0
             _kept = min(_EPILOGUE_RESERVE_PASSES * _declared_pass_s, 0.05 * float(time_limit))
+            _held, _seen = (0.0, 0) if debug is None else (debug.held, debug.checkpoints_seen)
             _crate_res = _solve_by_crate(
                 self,
                 _crate_takes,
@@ -13253,14 +13323,24 @@ class Model:
                 max_nodes=kwargs.get("max_nodes"),
                 initial_point=_x0_flat,
                 warm_start=_warm_start_state,
+                debug=debug,
             )
+            if debug is not None:
+                _t_solve0 += debug.held - _held  # a pause takes no time of the solve
             _crate_s = _time.perf_counter() - _t_solve0 - _spent
             if _crate_res is not None:
                 # Billed below with the rest of the time before ``solve_model``.
                 _ck_rust_elapsed = _crate_res.rust_time
                 _crate_res.wall_time = _crate_res.rust_time = _crate_res.python_time = 0.0
-                if _crate_left_open(_crate_res):
+                # After ``quit`` no other route goes on.
+                _quit = debug is not None and debug.stop_requested
+                if _crate_left_open(_crate_res) and not _quit:
                     _crate_open, _crate_res = _crate_res, None
+            if _crate_res is None and debug is not None and debug.checkpoints_seen > _seen:
+                from discopt.debug import stand_back
+
+                stand_back(debug, "no answer" if _crate_open is None else _crate_open.status)
+                debug = None
 
         # #1346: an EXPLICIT ``solver=`` is a decision, not a hint. Consulting the
         # convex kernel for a route the caller has already ruled out costs them a
@@ -13415,8 +13495,8 @@ class Model:
 
         # Attach the interactive B&B debugger if requested. The fire-sites in
         # the solve loop short-circuit on a module-global ``None`` check, so a
-        # detached solve (``debug=None``) is unaffected. ``debug`` may be True,
-        # "repl", "on-error", or a ready-made ``DebugSession``.
+        # detached solve (``debug=None``) is unaffected. ``@_takes_debugger`` made
+        # ``debug`` the session, whichever way the caller attached it.
         _debug_guard = None
         # From here on the set-up may stop at the deadline only while there is nothing
         # to lose: no bound or point from the kernel, no start that can answer a
@@ -13426,13 +13506,13 @@ class Model:
             _ck_declined_bound is not None
             or _ck_declined_incumbent is not None
             or (_x0_flat is not None and _constant_objective_entry is not None)
-            or (debug is not None and debug is not False)
+            or debug is not None
         ):
             _setup_clock.disarm()
-        if debug is not None and debug is not False:
+        if debug is not None:
             from discopt import debug as _dbg
 
-            _debug_guard = _dbg.attach(_dbg.make_session(debug))
+            _debug_guard = _dbg.attach(debug)
 
         # --- Final-incumbent verification snapshot (#772 guard, default on) ---
         # ``solve_model``'s presolve mutates this model's constraint DAG IN PLACE,
@@ -15202,20 +15282,6 @@ class Model:
             # fixed.
             _stamp_problem_fingerprint(self, result)
             self._last_solve_result = result
-
-        # #2042: an attached debugger must never be bypassed in silence. Routes with
-        # a search tree fire checkpoints (the native kernel and HiGHS defer to ones
-        # that do); a route with no tree to step through -- an LP, a convex QP/NLP,
-        # the convex-MINLP decomposition -- fires none, so say so.
-        if _debug_guard is not None and _debug_guard.session.checkpoints_seen == 0:
-            _route = getattr(result, "algorithm_route", None) or "unknown"
-            _warnings.warn(
-                f"debug: this solve fired no debugger checkpoints (route {_route!r} "
-                "has no branch-and-bound tree the debugger can step through), so "
-                "nothing was recorded.",
-                UserWarning,
-                stacklevel=2,
-            )
 
         return result
 

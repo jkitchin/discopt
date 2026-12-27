@@ -36,6 +36,8 @@ use crate::bnb::spatial_propagate::{
 };
 use crate::bnb::spatial_solve::box_centre;
 use crate::bnb::uni_tangent_cuts::{collect_uni_atoms, UniAtom};
+use crate::clock::Instant;
+use crate::debug::{At, Fate, Look, Miss, Nothing, Progress, Raw, RawFate, RawRelaxed, Tap};
 use crate::lp::basis::Basis;
 use crate::lp::simplex::{LpStatus, SimplexOptions};
 use crate::numeric::clamp_ordered;
@@ -43,7 +45,7 @@ use crate::presolve::directed::{add_down, next_down, next_up};
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// An end of a box beyond this is open.
 const LP_INF: f64 = 1e20;
@@ -1660,6 +1662,8 @@ fn solve_tree(
     // reads `heap` and the node in hand, still sees every open region.
     let mut plunge_next: Option<QNode> = None;
 
+    let tap = Tap::open();
+
     while let Some(QNode {
         pb: parent_bound,
         base,
@@ -1670,14 +1674,67 @@ fn solve_tree(
         parent: parent_id,
         cuts: inherited_cuts,
         side,
-    }) = plunge_next.take().or_else(|| heap.pop())
-    {
+    }) = {
+        let now = || Progress {
+            nodes: node_count,
+            open: heap.len() + usize::from(plunge_next.is_some()),
+            bound: (heap.peek().into_iter().chain(&plunge_next))
+                .fold(global_lb_closed, |b, q| b.min(q.pb))
+                .max(fl.floor),
+            best: incumbent,
+        };
+        if let Some(t) = tap.as_ref().filter(|_| now().open > 0) {
+            t.step(At::IterStart, now(), None, &Nothing);
+        }
+        plunge_next.take().or_else(|| heap.pop())
+    } {
         // The node ends here with this bound (#2610).
         macro_rules! ends {
             ($bound:expr) => {
                 if let Some(r) = record.as_deref_mut() {
                     r.leaf(side, $bound, incumbent);
                 }
+            };
+        }
+        // A debugger hears where the search is with this node and what becomes of it (#2933).
+        macro_rules! tell {
+            ($at:expr, $bound:expr, $relaxed:expr, $fate:expr, $look:expr) => {
+                if let Some(t) = &tap {
+                    let fate: Option<RawFate> = $fate;
+                    let in_hand = if fate.is_none() {
+                        $bound
+                    } else {
+                        f64::INFINITY
+                    };
+                    let next = heap.peek().into_iter().chain(&plunge_next).map(|q| q.pb);
+                    let bound = next.fold(global_lb_closed.min(in_hand), f64::min);
+                    let now = Progress {
+                        nodes: node_count,
+                        open: heap.len() + usize::from(plunge_next.is_some()),
+                        bound: bound.max(fl.floor),
+                        best: incumbent,
+                    };
+                    let node = Raw {
+                        id: node_count as u64,
+                        parent: parent_id.map(|p| p as u64),
+                        split: fix,
+                        bound: $bound,
+                        relaxed: $relaxed,
+                        fate,
+                    };
+                    t.step($at, now, Some(node), &$look);
+                }
+            };
+        }
+        macro_rules! closed {
+            ($fate:expr, $bound:expr, $relaxed:expr, $lo:expr, $hi:expr) => {
+                tell!(
+                    At::AfterProcess,
+                    $bound,
+                    $relaxed,
+                    Some($fate),
+                    Spot(spec, &$lo, &$hi, None)
+                )
             };
         }
         // `region` knows the best value in the box: its only point's, or infinity. The
@@ -1838,12 +1895,25 @@ fn solve_tree(
                 fl.since = Instant::now();
             }
         }
+        // A point that a debugger offers, which the caller's hook checks on the model
+        // before it says anything else (#2933).
+        if tap.as_ref().is_some_and(Tap::is_offered) {
+            if let Some((v, xp)) = hook.as_mut().and_then(|h| h(&[], incumbent)) {
+                if v.is_finite() && incumbent.is_none_or(|inc| v < inc - 1e-12) {
+                    incumbent = Some(v);
+                    incumbent_x = xp;
+                }
+            }
+        }
         // Fathom by the parent bound if the incumbent already dominates it. The
         // region's valid lower bound is `parent_bound`.
         if let Some(inc) = incumbent {
             if gap_closed(parent_bound.max(fl.floor), inc, config) {
                 global_lb_closed = global_lb_closed.min(parent_bound);
                 ends!(parent_bound);
+                if let Some(t) = &tap {
+                    t.drops(parent_id.map(|p| p as u64), fix, parent_bound);
+                }
                 continue;
             }
         }
@@ -1920,6 +1990,13 @@ fn solve_tree(
         // box or its basis, and dropping its `Rc<NodeBox>` frees the sibling's
         // share early.
         let (mut lo, mut hi) = QNode::into_box(base, fix);
+        tell!(
+            At::AfterSelect,
+            parent_bound,
+            None,
+            None,
+            Spot(spec, &lo, &hi, None)
+        );
         // One `Basis` allocation per evaluated node (the `u32` indices are
         // widened back), where the LP used to borrow the shared `Rc<Basis>`:
         // O(n + m), negligible next to the node LP it warm-starts.
@@ -1976,6 +2053,7 @@ fn solve_tree(
                 root_time_s = t_tree_start.elapsed().as_secs_f64();
                 root_status = "propagation_fathom";
             }
+            closed!(RawFate::Is(Fate::Empty), contrib, None, lo, hi);
             continue;
         }
 
@@ -2199,6 +2277,20 @@ fn solve_tree(
             n_uncertified += 1;
         }
 
+        let relaxed = tap.is_some().then(|| RawRelaxed {
+            status: status_name(node.status),
+            bound: node.bound,
+            value: node.obj,
+            iterations: node.n_pivots,
+        });
+        tell!(
+            At::BeforeImport,
+            node.bound.max(parent_bound),
+            relaxed,
+            None,
+            Spot(spec, &lo, &hi, Some(&node))
+        );
+
         // #1869 (c): the separable objective floor over this node's final box. It
         // bounds the TRUE objective on every feasible point of the region, so it is
         // a valid region bound whatever the LP decided; on an open box it is the only
@@ -2257,6 +2349,13 @@ fn solve_tree(
                     root_status = "infeasible";
                 }
                 ends!(f64::INFINITY);
+                closed!(
+                    RawFate::Is(Fate::Infeasible),
+                    f64::INFINITY,
+                    relaxed,
+                    lo,
+                    hi
+                );
                 continue;
             }
             // #927: every OTHER non-Optimal status (`Numerical`, `IterLimit`,
@@ -2296,6 +2395,7 @@ fn solve_tree(
                         root_time_s = t_tree_start.elapsed().as_secs_f64();
                         root_status = "bounded";
                     }
+                    closed!(RawFate::Is(Fate::Bounded), parent_bound, relaxed, lo, hi);
                     continue;
                 }
             }
@@ -2334,6 +2434,7 @@ fn solve_tree(
                     root_status = "infeasible";
                 }
                 ends!(f64::INFINITY);
+                closed!(RawFate::Is(Fate::Empty), f64::INFINITY, relaxed, lo, hi);
                 continue;
             }
             if let Some(v) = region.as_mut().and_then(|f| f(&lo, &hi)) {
@@ -2347,6 +2448,7 @@ fn solve_tree(
                     };
                 }
                 decided!(v, lo);
+                closed!(known(v), v, relaxed, lo, hi);
                 continue;
             }
             // #2773: every integer column fixed, so the integer split is spent and
@@ -2364,6 +2466,7 @@ fn solve_tree(
                             root_status = "infeasible";
                         }
                         ends!(f64::INFINITY);
+                        closed!(RawFate::Is(Fate::Empty), f64::INFINITY, relaxed, lo, hi);
                         continue;
                     }
                 }
@@ -2386,6 +2489,7 @@ fn solve_tree(
                     frontier_basis.clone(),
                     inherited_cuts.clone(),
                 );
+                closed!(RawFate::Is(Fate::Resumed), parent_bound, relaxed, lo, hi);
                 continue;
             }
             let split = widest_original_col(spec, &lo, &hi, &root_w, config.min_box_width);
@@ -2417,11 +2521,13 @@ fn solve_tree(
                         None,
                         record.as_deref_mut().map(|r| (r, side, incumbent)),
                     );
+                    closed!(RawFate::Branched(j, at), parent_bound, relaxed, lo, hi);
                 }
                 None => {
                     global_lb_closed = global_lb_closed.min(parent_bound);
                     ends!(parent_bound);
                     closed_unproven = true;
+                    closed!(RawFate::Is(Fate::Narrow), parent_bound, relaxed, lo, hi);
                 }
             }
             continue;
@@ -2472,6 +2578,7 @@ fn solve_tree(
                 n_obj_floor_prunes += usize::from(obj_floor == bound && node.bound < bound);
                 global_lb_closed = global_lb_closed.min(bound);
                 ends!(bound);
+                closed!(RawFate::Is(Fate::Bounded), bound, relaxed, lo, hi);
                 continue;
             }
         }
@@ -2492,6 +2599,7 @@ fn solve_tree(
             if !order_crossed_box(&mut lo, &mut hi) {
                 global_lb_closed = global_lb_closed.min(node.bound.max(parent_bound));
                 ends!(node.bound.max(parent_bound));
+                closed!(RawFate::Is(Fate::Infeasible), bound, relaxed, lo, hi);
                 continue;
             }
         }
@@ -2934,6 +3042,11 @@ fn solve_tree(
             if gap_closed(bound.max(fl.floor), inc_now, config) {
                 global_lb_closed = global_lb_closed.min(bound);
                 ends!(bound);
+                let fate = match accepted_lp_point {
+                    true => Fate::Solved,
+                    false => Fate::Bounded,
+                };
+                closed!(RawFate::Is(fate), bound, relaxed, lo, hi);
                 continue;
             }
         }
@@ -2957,6 +3070,7 @@ fn solve_tree(
                 basis.map(|b| Rc::new(FrontierBasis::pack(&b))),
                 cuts,
             );
+            closed!(RawFate::Is(Fate::Resumed), bound, relaxed, lo, hi);
             continue;
         }
         // fall through to branching (branch_col may be None: all terms tight — the
@@ -2987,17 +3101,31 @@ fn solve_tree(
         // other columns still open), or with one point left that the LP cannot place.
         if let Some(v) = region.as_mut().and_then(|f| f(&lo, &hi)) {
             decided!(v, lo);
+            closed!(known(v), v, relaxed, lo, hi);
             continue;
         }
         // #2610: the same where the LP takes the point and the caller does not.
         if rejected_lp_point && fixed_box_is_empty(spec, &lo, &hi, config.int_tol) {
             ends!(f64::INFINITY);
+            closed!(RawFate::Is(Fate::Empty), f64::INFINITY, relaxed, lo, hi);
             continue;
         }
         // #1913: only a genuinely fractional pick feeds the pseudocosts; a #1938
         // near-integral column moves ~1e-6, which would inflate its per-unit gain.
-        let int_frac = frac_int.map(|j| x[j] - x[j].floor());
-        let pick = if let Some(j) = frac_int.or(near_int) {
+        let mut int_frac = frac_int.map(|j| x[j] - x[j].floor());
+        // Where a debugger wants the split, if the column has room for one (#2933).
+        let wish = tap.as_ref().and_then(Tap::wish).filter(|&c| {
+            let least = if spec.integrality[c] {
+                1.0
+            } else {
+                config.min_box_width
+            };
+            width(c) >= least && width(c) > 0.0
+        });
+        let pick = if let Some(c) = wish {
+            int_frac = None;
+            Some((c, spatial_split_point(x[c], lo[c], hi[c], config)))
+        } else if let Some(j) = frac_int.or(near_int) {
             Some((j, x[j].floor() + 0.5)) // integer branch: <= floor, >= ceil
         } else if let Some(col) = branch_col.filter(|&c| width(c) > config.min_box_width) {
             // #1970: score the candidates instead of taking the worst term's
@@ -3043,6 +3171,7 @@ fn solve_tree(
             global_lb_closed = global_lb_closed.min(bound);
             ends!(bound);
             closed_unproven = true;
+            closed!(RawFate::Is(Fate::Narrow), bound, relaxed, lo, hi);
             continue;
         };
 
@@ -3084,6 +3213,13 @@ fn solve_tree(
                 (&mut plunge_next, up)
             }),
             record.as_deref_mut().map(|r| (r, side, incumbent)),
+        );
+        closed!(
+            RawFate::Branched(split_col, split_at),
+            bound,
+            relaxed,
+            lo,
+            hi
         );
     }
 
@@ -3213,6 +3349,68 @@ fn solve_tree(
             frontier_capped,
             dual_proof: dp_stats(&dp_pool, &dp_counts),
         },
+    }
+}
+
+/// What a debugger can look at in a node: its box and, once solved, its relaxation.
+struct Spot<'a>(
+    &'a SpatialKernelSpec,
+    &'a [f64],
+    &'a [f64],
+    Option<&'a SpatialNodeResult>,
+);
+
+impl Look for Spot<'_> {
+    fn domain(&self) -> Option<(Vec<f64>, Vec<f64>)> {
+        Some((self.1.to_vec(), self.2.to_vec()))
+    }
+
+    fn point(&self) -> Option<Vec<f64>> {
+        let node = self.3.filter(|r| r.status == LpStatus::Optimal)?;
+        Some(node.x[..self.0.n_cols].to_vec())
+    }
+
+    fn misses(&self) -> Vec<Miss> {
+        let (Some(x), spec) = (self.point(), self.0) else {
+            return Vec::new();
+        };
+        let on = |cols: &[usize], coeffs: &[f64], c: f64| c + dot_form(cols, coeffs, &x);
+        let terms = (spec.terms.iter()).map(|t| (t.aux_col(), term_true_value(t, &x)));
+        let products = spec.blf_terms.iter().map(|t| {
+            let (a, b) = (
+                on(&t.a_cols, &t.a_coeffs, t.a_const),
+                on(&t.b_cols, &t.b_coeffs, t.b_const),
+            );
+            (t.w, Some(a * b))
+        });
+        let atoms = spec.uni_terms.iter().map(|t| (t.w, t.true_value(&x)));
+        let norms = spec.norm_terms.iter().map(|t| (t.w, t.true_value(&x)));
+        let all = terms.chain(products).chain(atoms).chain(norms);
+        all.map(|(w, truth)| Miss {
+            own: w - spec.n_orig,
+            value: x[w],
+            truth: truth.filter(|v| !v.is_nan()),
+        })
+        .collect()
+    }
+}
+
+/// The box's best value is `v`, infinity where it has no point.
+fn known(v: f64) -> RawFate {
+    RawFate::Is(if v.is_finite() {
+        Fate::Solved
+    } else {
+        Fate::Empty
+    })
+}
+
+fn status_name(s: LpStatus) -> &'static str {
+    match s {
+        LpStatus::Optimal => "optimal",
+        LpStatus::Infeasible => "infeasible",
+        LpStatus::Unbounded => "unbounded",
+        LpStatus::IterLimit => "iteration limit",
+        LpStatus::Numerical => "numerical trouble",
     }
 }
 

@@ -25,6 +25,7 @@
 //! ancestry ([`Moved::chain`]).
 
 use super::*;
+use crate::debug::{Kept, Progress};
 use std::sync::{Arc, Barrier, Mutex};
 
 /// Work (`super::super::work_units`, about nanoseconds) of the search's own LPs before it
@@ -62,6 +63,19 @@ struct Moved {
     node: OpenNode,
     /// For the symmetry shadow tree; empty without one.
     chain: Chain,
+    /// For the debugger, if there is one.
+    lineage: Option<NodeLineage>,
+}
+
+impl Moved {
+    fn new(env: &HighsEnv<'_, '_>, node: OpenNode) -> Self {
+        let id = node.ident.id;
+        Moved {
+            node,
+            chain: chain_of(env.shadow.as_ref(), id),
+            lineage: env.dbg.as_ref().map(|d| d.lineage[&id]),
+        }
+    }
 }
 
 /// What a worker shows at a barrier, and what it takes away.
@@ -81,6 +95,8 @@ struct Slot {
     offers: Vec<Moved>,
     gbox: Option<(Vec<f64>, Vec<f64>)>,
     pc: Option<Pseudocost>,
+    /// For the debugger.
+    kept: Kept,
     panic: Option<Box<dyn std::any::Any + Send>>,
     // Taken.
     inbox: Vec<Moved>,
@@ -91,7 +107,7 @@ struct Slot {
 struct Order {
     done: bool,
     best: Option<Arc<(Vec<f64>, f64)>>,
-    gbox: Option<Arc<(Vec<f64>, Vec<f64>)>>,
+    gbox: Option<Arc<crate::debug::Domain>>,
     pc: Option<Arc<Pseudocost>>,
     /// LP iterations each worker may spend.
     budget: i64,
@@ -239,7 +255,7 @@ struct Seed {
     nseen: usize,
     queue_pruned: f64,
     progress: (f64, i64, i64),
-    search_t0: (std::time::Instant, f64),
+    search_t0: (crate::clock::Instant, f64),
     search: (f64, i64, u64),
     num_nodes: i64,
     base: Tally,
@@ -301,7 +317,7 @@ fn clock(env: &HighsEnv<'_, '_>) -> i64 {
 pub(super) fn eligible(env: &HighsEnv<'_, '_>) -> bool {
     let (o, l) = (env.ctx.opts, env.lim);
     o.tree_threads > 1
-        && env.dbg.is_none()
+        && env.dbg.as_ref().is_none_or(|d| d.ear.is_some())
         && env.refp.is_none()
         && o.bound_hook.is_none()
         && l.max_work.is_none()
@@ -373,8 +389,7 @@ fn pop_nodes(env: &mut HighsEnv<'_, '_>, k: usize) -> Vec<Moved> {
         } else {
             env.q.pop_best_node()
         };
-        let chain = chain_of(env.shadow.as_ref(), node.ident.id);
-        out.push(Moved { node, chain });
+        out.push(Moved::new(env, node));
     }
     out
 }
@@ -387,6 +402,9 @@ fn push_node(env: &mut HighsEnv<'_, '_>, m: Moved) {
                 break;
             }
         }
+    }
+    if let (Some(d), Some(l)) = (env.dbg.as_mut(), m.lineage) {
+        d.lineage.insert(m.node.ident.id, l);
     }
     let n = m.node;
     let (slot, w) = env.q.emplace_node(
@@ -512,6 +530,9 @@ fn epoch(
         })
         .flatten();
     s.pc = Some(env.pc.clone());
+    if let Some(ear) = env.dbg.as_ref().and_then(|d| d.ear) {
+        s.kept = ear.take();
+    }
 }
 
 /// Run `f`, keeping a panic for the coordinator: a worker that unwound past a barrier
@@ -534,6 +555,7 @@ fn coordinate(
     pc: &mut Pseudocost,
     start: (i64, i64),
     size: i64,
+    ear: Option<&Ear<'_>>,
 ) -> (Option<End>, Option<Stop>) {
     let t = sh.slots.len();
     let mut slots: Vec<_> = sh.slots.iter().map(|s| s.lock().unwrap()).collect();
@@ -571,7 +593,19 @@ fn coordinate(
     let closed = exhausted || gap_closed(lim, inc, lower.min(inc));
     if !super::super::in_sub_mip() {
         let (n, open) = (nodes.max(0) as usize, active.max(0) as usize);
-        crate::clock::report(n, open, lower.min(inc), inc.is_finite().then_some(inc));
+        let (bound, best) = (lower.min(inc), inc.is_finite().then_some(inc));
+        if let Some(ear) = ear {
+            let now = Progress {
+                nodes: n,
+                open,
+                bound,
+                best,
+            };
+            for s in &mut slots {
+                ear.replay(std::mem::take(&mut s.kept), now);
+            }
+        }
+        crate::clock::report(n, open, bound, best);
     }
     let node_room = i64::try_from(lim.max_nodes)
         .unwrap_or(i64::MAX)
@@ -672,8 +706,7 @@ pub(super) fn run(
     let mut k = 0;
     while !env.q.is_empty() {
         let (_, node) = env.q.pop_best_bound_node();
-        let chain = chain_of(env.shadow.as_ref(), node.ident.id);
-        decks[k % t].push(Moved { node, chain });
+        decks[k % t].push(Moved::new(env, node));
         k += 1;
     }
     let sh = Shared {
@@ -705,6 +738,17 @@ pub(super) fn run(
     let (mut end, mut stop) = (None, None);
     let mut epochs = 0u64;
     let flag = crate::clock::watched();
+    let ear = env.dbg.as_ref().and_then(|d| d.ear);
+    // What the threads do is told at the barriers, by this one.
+    let watched = ear.map(|ear| {
+        let ns = ctx.ns;
+        let dom = &env.eval.dom;
+        let root = (dom.col_lower[..ns].to_vec(), dom.col_upper[..ns].to_vec());
+        let root = Arc::new(root);
+        ear.keep(root.clone());
+        (ear.looks(), root)
+    });
+    let watched = watched.as_ref();
     let tallies: Vec<Tally> = std::thread::scope(|scope| {
         let sh = &sh;
         let handles: Vec<_> = seeds
@@ -717,8 +761,8 @@ pub(super) fn run(
                     .name(format!("milp-tree-{w}"))
                     .stack_size(STACK)
                     .spawn_scoped(scope, move || {
-                        let _f = crate::clock::watch(flag);
-                        worker(ctx, lim, seed, make_sub_mip, sh, w)
+                        let _f = flag.watch();
+                        worker(ctx, lim, seed, make_sub_mip, sh, w, watched)
                     })
                     .expect("spawn a tree worker")
             })
@@ -733,7 +777,7 @@ pub(super) fn run(
             });
             if panicked.is_none() {
                 guarded(sh, 0, || {
-                    (end, stop) = coordinate(lim, &lift, sh, &mut env.pc, start, size);
+                    (end, stop) = coordinate(lim, &lift, sh, &mut env.pc, start, size, ear);
                 });
                 panicked = sh.slots[0]
                     .lock()
@@ -769,6 +813,9 @@ pub(super) fn run(
     }
     env.stop = stop;
     env.shares_tree = false;
+    if let Some(ear) = ear {
+        ear.goes_on();
+    }
     crate::profile::incr(crate::profile::Ctr::HighsTreeForks);
     crate::profile::incr_by(crate::profile::Ctr::HighsTreeEpochs, epochs);
     #[cfg(test)]
@@ -791,14 +838,19 @@ fn worker(
     make_sub_mip: Option<SubMipFactory<'_>>,
     sh: &Shared,
     w: usize,
+    watched: Option<&(bool, Arc<crate::debug::Domain>)>,
 ) -> Tally {
     let _nest = seed.nest.install();
     let mut heur = make_sub_mip.map(|mk| mk());
     let mut hsep = seed.hsep.take();
     let mut state = None;
+    let ear = watched.map(|(looks, root)| Ear::for_worker(*looks, root.clone()));
     guarded(sh, w, || {
         let sm: Option<SubMip<'_>> = heur.as_mut().map(|h| &mut **h as SubMip<'_>);
-        let mut env = HighsEnv::new(ctx, lim, sm, None, None)
+        let dbg = ear
+            .as_ref()
+            .map(|ear| Debugger::for_worker(ear, seed.search_t0.0, seed.best.as_ref()));
+        let mut env = HighsEnv::new(ctx, lim, sm, dbg, None)
             .expect("the calling search built this environment");
         if seed.test_panic {
             std::panic::panic_any("tree worker test panic");
@@ -1112,6 +1164,81 @@ mod tests {
         assert_eq!(on(&|o| o.max_stall_nodes = 1_000_000), 0);
         assert_eq!(on(&|o| o.max_improving_sols = 1_000_000), 0);
         assert_eq!(on(&|o| o.max_work = Some(u64::MAX / 2)), 0);
+    }
+
+    /// One who listens hears of every node of the serial search and of the forked one, and
+    /// neither does anything else for it.
+    #[test]
+    fn a_debugger_hears_of_every_node_2933() {
+        use crate::debug::{tests::heard, At, Fate};
+        let mut seed = 2933u64;
+        let (mut kept, mut nodes, mut reduced) = (0, 0, 0);
+        for k in 0..12 {
+            let p = match k % 3 {
+                0 => knapsacks(&mut seed),
+                1 => fixed_charge(&mut seed),
+                _ => sacks(&mut seed),
+            };
+            for t in [1, 4] {
+                let mut o = bare(p.ns, t);
+                o.presolve = k % 2 == 0;
+                let (r, f) = solve(&p, &o);
+                let ((told, g), h) = heard(p.ns, || solve(&p, &o));
+                assert_eq!((told.nodes, told.lp_iters, g), (r.nodes, r.lp_iters, f));
+                assert_eq!((&told.x, told.bound), (&r.x, r.bound));
+                assert_eq!((h.kept > 0, h.outside), (f > 0, 0), "model {k} on {t}");
+                assert!(h.bound.is_none_or(|b| b <= r.bound.min(r.obj) + 1e-6));
+                let begun = h.steps.get(&At::AfterSelect).copied().unwrap_or(0);
+                assert!(h.nodes.len() <= begun && begun >= r.nodes.min(1));
+                let left = h.nodes.values().filter(|n| n.fate.is_none()).count();
+                assert_eq!(left, 0, "model {k} on {t}: {} nodes", h.nodes.len());
+                for (n, up) in h.nodes.values().filter_map(|n| Some((n, n.parent?))) {
+                    let up = &h.nodes[&up];
+                    assert_eq!(up.depth + 1, n.depth);
+                    assert!(
+                        matches!(up.fate, Some(Fate::Branched(..))),
+                        "{up:?} over {n:?}"
+                    );
+                }
+                if r.obj.is_finite() {
+                    let (v, x) = h.points.last().expect("a point");
+                    assert!((v - r.obj).abs() <= 1e-6 * v.abs().max(1.0));
+                    let own: f64 = p.c.iter().zip(x).map(|(c, x)| c * x).sum();
+                    assert!((own - v).abs() <= 1e-6 * v.abs().max(1.0), "{own} for {v}");
+                }
+                kept += h.kept;
+                nodes += h.nodes.len();
+                reduced += usize::from(o.presolve);
+            }
+        }
+        assert!(kept > 100 && nodes > 500 && reduced > 0, "{kept} {nodes}");
+    }
+
+    /// Columns that presolve takes out, turns round or fixes: `x` below its charge, one
+    /// bought in lots, and one that the others give.
+    fn fixed_charge(seed: &mut u64) -> Milp {
+        let k = rng(seed, 9, 12) as usize;
+        let ns = 3 * k + 1;
+        let mut rows = Vec::new();
+        for i in 0..k {
+            // Units, their charge, and lots of 3 of them.
+            let mut below = vec![0.0; ns];
+            (below[i], below[k + i]) = (1.0, -rng(seed, 7, 15));
+            rows.push((below, false, 0.0));
+            let mut lots = vec![0.0; ns];
+            (lots[i], lots[2 * k + i]) = (1.0, -3.0);
+            rows.push((lots, true, 0.0));
+        }
+        let mut need = vec![0.0; ns];
+        need[..k].fill(-1.0);
+        rows.push((need, false, -rng(seed, 25, 40)));
+        let mut all = vec![0.0; ns];
+        all[..k].fill(1.0);
+        all[3 * k] = -1.0;
+        rows.push((all, true, 0.0));
+        let mut c: Vec<f64> = (0..ns).map(|_| rng(seed, 1, 5)).collect();
+        c[k..2 * k].iter_mut().for_each(|c| *c = rng(seed, 20, 60));
+        milp(&rows, c, vec![15.0; ns])
     }
 
     /// A panicking worker surfaces as the solve's panic instead of a deadlock.

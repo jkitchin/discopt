@@ -35,6 +35,7 @@ use crate::poly::{exact, Monomial, Poly};
 use discopt_core::bnb::point_check::operands;
 use discopt_core::bnb::spatial_solve::{Solution, SolveOptions};
 use discopt_core::clock;
+use discopt_core::clock::Instant;
 use discopt_core::expr::{
     BinOp, ConstraintSense, ExprArena, ExprId, ExprNode, MathFunc, ModelRepr, ObjectiveSense, UnOp,
     VarType,
@@ -43,7 +44,6 @@ use num_rational::BigRational;
 use num_traits::{One, Signed, ToPrimitive, Zero};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
-use std::time::Instant;
 
 /// The most a body may change by coefficients left out because decimal data did not
 /// cancel exactly, as in `8.9 + 1.5 - 10.4`.

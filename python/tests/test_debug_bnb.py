@@ -756,6 +756,20 @@ def test_run_is_one_shot_and_break_del_clears_temp():
 
 
 @pytest.mark.unit
+def test_run_counts_from_the_start_or_from_here():
+    """``run 5`` at iteration 20 would run to the end; it is refused, and ``run +5`` is
+    what was meant (#2933)."""
+    eng = DebugCommandEngine()
+    sess = DebugSession(RecordingFrontend())
+    ctx = DebugContext.build(debug.Checkpoint.ITER_START, tree=FakeTree(), iteration=20)
+    refused = eng.execute("run 5", ctx, sess)
+    assert not refused.ok and refused.control is not Control.CONTINUE and not eng.temp_breaks
+    assert "run +" in refused.output[0]
+    assert eng.execute("run +5", ctx, sess).control is Control.CONTINUE
+    assert eng.temp_breaks == {25}
+
+
+@pytest.mark.unit
 def test_make_session_rejects_unknown_mode():
     """A typo'd debug= string raises instead of silently opening the REPL."""
     with pytest.raises(ValueError, match="unknown mode"):

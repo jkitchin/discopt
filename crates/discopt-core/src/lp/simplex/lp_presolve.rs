@@ -1528,12 +1528,12 @@ pub struct PresolveRun {
 /// the reduced solve gave nothing to start from (the caller solves cold).
 pub fn solve_presolved(lp: &RowLp, opts: &SimplexOptions) -> Option<(LpSolve, PresolveRun)> {
     let mut run = PresolveRun::default();
-    let t = std::time::Instant::now();
+    let t = crate::clock::Instant::now();
     let p = presolve(lp, 1e-9, 100)?;
     run.secs[0] = t.elapsed().as_secs_f64();
     run.stats = p.stats.clone();
     run.reduced = (p.lp.rows.len(), p.lp.n);
-    let t = std::time::Instant::now();
+    let t = crate::clock::Instant::now();
     let (sp, m, n, c, l, u, b) = equality_form(&p.lp);
     let red = cold_dual_csc(&sp, m, n, &c, &l, &u, &b, opts)?;
     run.secs[1] = t.elapsed().as_secs_f64();
@@ -1541,14 +1541,14 @@ pub fn solve_presolved(lp: &RowLp, opts: &SimplexOptions) -> Option<(LpSolve, Pr
     if red.status != LpStatus::Optimal || red.basis.col_status.len() != n {
         return None;
     }
-    let t = std::time::Instant::now();
+    let t = crate::clock::Instant::now();
     let (start, _x, _y) = p.postsolve(lp, &red.x[..p.lp.n], &red.dual, &red.basis);
     run.basics = start.basic_vars.len();
     run.off_bound = (0..lp.n)
         .filter(|&j| start.col_status[j] != BASIC && !near(_x[j], lp.l[j]) && !near(_x[j], lp.u[j]))
         .count();
     run.secs[2] = t.elapsed().as_secs_f64();
-    let t = std::time::Instant::now();
+    let t = crate::clock::Instant::now();
     let (sp, m, n, c, l, u, b) = equality_form(lp);
     let sol = solve_lp_warm_csc(sp, m, n, &c, &l, &u, &b, Some(&start), opts);
     run.secs[3] = t.elapsed().as_secs_f64();
@@ -1635,7 +1635,7 @@ const MIN_REDUCTION: f64 = 0.01;
 /// such a scope; a caller that reaches it from one gets a heuristic verdict, not a proof.
 #[allow(clippy::too_many_arguments)]
 fn certify_mapped(
-    deadline: Option<std::time::Instant>,
+    deadline: Option<crate::clock::Instant>,
     p: &LpPresolved,
     lp: &RowLp,
     y_red: &[f64],
@@ -1685,7 +1685,7 @@ pub fn solve_equality_presolved(
     clean_opts: &SimplexOptions,
 ) -> Option<(LpSolve, PresolveRun)> {
     let mut run = PresolveRun::default();
-    let t = std::time::Instant::now();
+    let t = crate::clock::Instant::now();
     // One slack per row: a zero-cost column with a single entry.
     let mut slack_of = vec![usize::MAX; m];
     let mut is_slack = vec![false; n];
@@ -1747,7 +1747,7 @@ pub fn solve_equality_presolved(
     if over() {
         return None;
     }
-    let t = std::time::Instant::now();
+    let t = crate::clock::Instant::now();
     let (rsp, rm, rn, rc, rl, ru, rb) = equality_form(&p.lp);
     // #2722: anything but `Optimal` is declined just below and the given LP is solved
     // from scratch, so an infeasible verdict on the reduced LP is never used: it gets
@@ -1859,7 +1859,7 @@ pub fn solve_equality_presolved(
     if !red_accepted || red.status != LpStatus::Optimal || red.basis.col_status.len() != rn {
         return None;
     }
-    let t = std::time::Instant::now();
+    let t = crate::clock::Instant::now();
     let (post, _x, _y) = p.postsolve(&lp, &red.x[..p.lp.n], &red.dual, &red.basis);
     // Back to the given LP's columns.
     let ns = lp.n;
@@ -1898,7 +1898,7 @@ pub fn solve_equality_presolved(
         col_status,
         basic_vars,
     };
-    let t = std::time::Instant::now();
+    let t = crate::clock::Instant::now();
     let mut sol = solve_lp_warm_csc(sp.clone(), m, n, c, l, u, b, Some(&start), clean_opts);
     run.secs[3] = t.elapsed().as_secs_f64();
     run.cleanup_iters = sol.iters;

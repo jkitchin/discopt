@@ -35,6 +35,7 @@
 //! a selection other than best-first, `node_propagation = false`, and the off-root
 //! repair dive (`DISCOPT_MILP_DIVE_STRIDE`).
 
+use super::ear::{Ear, NodeRelaxation};
 use super::highs_branch::{BranchConflict, BranchCtx, BranchPseudocost, ChildSelectionRule};
 use super::highs_eval::HighsEval;
 use super::*;
@@ -92,7 +93,7 @@ pub(super) struct Limits {
     /// Open-node cap (`MilpOptions::max_open_nodes`).
     pub max_open_nodes: Option<usize>,
     /// Wall-clock deadline.
-    pub deadline: Option<std::time::Instant>,
+    pub deadline: Option<crate::clock::Instant>,
     /// Relative gap tolerance and its denominator rule, absolute gap tolerance.
     pub gap_tol: f64,
     pub rel_gap_max_abs: bool,
@@ -107,7 +108,7 @@ pub(super) struct Limits {
     /// `MilpOptions::stall_time_s` as an instant: there, a search with no incumbent
     /// stops (uncertified) unless `stall_keeps_searching`, and one with an incumbent
     /// runs the stall re-solve once.
-    pub stall_at: Option<std::time::Instant>,
+    pub stall_at: Option<crate::clock::Instant>,
     /// The caller offered `MilpOptions::extend_no_incumbent_s`: a search with no
     /// incumbent at `stall_at` keeps searching to its deadline (`stall_stops` in `milp_driver.rs`).
     pub stall_keeps_searching: bool,
@@ -745,7 +746,9 @@ pub(super) type OwnedSubMip<'a> = Box<dyn FnMut(HeurCall<'_>) -> Option<(Vec<f64
 /// closed), with its lineage and the nodes created since the last report.
 pub(super) struct Debugger<'a> {
     pub hook: &'a dyn MilpDebugHook,
-    pub t_start: std::time::Instant,
+    /// `hook`, if it only tells one who listens: the search may use several threads.
+    ear: Option<&'a Ear<'a>>,
+    pub t_start: crate::clock::Instant,
     /// The driver's checkpoint counter, continued.
     pub iter: usize,
     /// The root's id; the driver already fired `IterStart`/`AfterSelect` for it.
@@ -775,9 +778,11 @@ pub(super) struct Debugger<'a> {
 }
 
 impl<'a> Debugger<'a> {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         hook: &'a dyn MilpDebugHook,
-        t_start: std::time::Instant,
+        ear: Option<&'a Ear<'a>>,
+        t_start: crate::clock::Instant,
         iter: usize,
         root_id: u64,
         root_box: (Vec<f64>, Vec<f64>),
@@ -800,6 +805,7 @@ impl<'a> Debugger<'a> {
         let open = selected.clone();
         Debugger {
             hook,
+            ear,
             t_start,
             iter,
             root_id,
@@ -817,6 +823,30 @@ impl<'a> Debugger<'a> {
             best: root_relaxation.map(|(b, x)| (root_id, b, x)),
             bound: f64::NEG_INFINITY,
             last_inc,
+        }
+    }
+
+    /// For a worker of a parallel tree, whose nodes come from the search that forked it.
+    fn for_worker(
+        ear: &'a Ear<'a>,
+        t_start: crate::clock::Instant,
+        best: Option<&(Vec<f64>, f64)>,
+    ) -> Self {
+        Debugger {
+            hook: ear,
+            ear: Some(ear),
+            t_start,
+            iter: 0,
+            root_id: 0,
+            lineage: HashMap::new(),
+            created: Vec::new(),
+            selected: HashSet::new(),
+            open: HashSet::new(),
+            fathomed: HashSet::new(),
+            boxes: HashMap::new(),
+            best: None,
+            bound: f64::NEG_INFINITY,
+            last_inc: best.map_or(f64::INFINITY, |b| b.1),
         }
     }
 }
@@ -2035,7 +2065,7 @@ pub(super) struct HighsEnv<'a, 'b> {
     progress: (f64, i64, i64),
     /// When the search started, and this depth's heuristic seconds then
     /// (`DISCOPT_HIGHS_HEUR_TIME_CHARGE`).
-    search_t0: (std::time::Instant, f64),
+    search_t0: (crate::clock::Instant, f64),
     /// Consecutive stall installs (`numStallNodes`).
     stall_nodes: usize,
     /// Strict improvements adopted (`numImprovingSols`).
@@ -2248,10 +2278,69 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
             created,
             batch_best_bound: best.map(|b| b.0),
             batch_best_x: best.map(|b| b.1),
+            incumbent_x: self
+                .best
+                .as_ref()
+                .filter(|_| cp == MilpCheckpoint::IncumbentFound)
+                .map(|(x, _)| &x[..self.ctx.ns.min(x.len())]),
         };
         if matches!(d.hook.checkpoint(&state), MilpDebugControl::Stop) && self.stop.is_none() {
             self.stop = Some(Stop::Debugger);
         }
+    }
+
+    /// Tell the debugger of the relaxation of `node`, solved in `iterations`.
+    fn tell_relaxed(&self, node: &NodeData, r: SearchResult, iterations: i64) {
+        let Some(d) = self.dbg.as_ref() else { return };
+        let ns = self.ctx.ns;
+        let dom = &self.eval.dom;
+        let empty = matches!(
+            r,
+            SearchResult::DomainInfeasible | SearchResult::LpInfeasible
+        );
+        let own = d.best.as_ref().filter(|b| b.0 == node.ident.id);
+        let relaxed = NodeRelaxation {
+            status: match r {
+                _ if empty => "infeasible",
+                SearchResult::BoundExceeding => "past the best value",
+                _ if own.is_some() => "optimal",
+                _ => "no answer",
+            },
+            bound: if empty {
+                f64::INFINITY
+            } else {
+                node.lower_bound
+            },
+            value: if empty {
+                f64::INFINITY
+            } else {
+                node.lp_objective
+            },
+            iterations: iterations.max(0) as usize,
+            domain: (&dom.col_lower[..ns], &dom.col_upper[..ns]),
+            x: own.map(|b| &b.2[..]),
+        };
+        let lineage = [d.lineage[&node.ident.id]];
+        let state = MilpDebugState {
+            checkpoint: MilpCheckpoint::AfterSelect,
+            iteration: d.iter,
+            total_nodes: self.nodes.max(0) as usize,
+            open_nodes: self.q.num_nodes() as usize + self.open_on_stack,
+            incumbent: self.best.as_ref().map(|b| b.1),
+            bound: d.bound,
+            gap: f64::INFINITY,
+            elapsed: d.t_start.elapsed().as_secs_f64(),
+            n_vars: ns,
+            batch_lb: None,
+            batch_ub: None,
+            batch_ids: None,
+            batch_lineage: Some(&lineage),
+            created: None,
+            batch_best_bound: None,
+            batch_best_x: None,
+            incumbent_x: None,
+        };
+        d.hook.relaxed(&state, &[relaxed]);
     }
 
     /// `DISCOPT_HIGHS_SEARCH_CHECK_POINT`: whether the local domain holds the point.
@@ -3751,6 +3840,7 @@ impl SearchEnv for HighsEnv<'_, '_> {
             }
         }
         let r = self.apply_bound_hook(node, r);
+        self.tell_relaxed(node, r, self.eval.lp_iters - iters0);
         self.sync();
         r
     }
@@ -4402,7 +4492,7 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
             refp,
             queue_pruned: 0.0,
             progress: (0.0, 0, 0),
-            search_t0: (std::time::Instant::now(), super::heur_secs_here()),
+            search_t0: (crate::clock::Instant::now(), super::heur_secs_here()),
             stall_nodes: 0,
             improving_sols: 0,
             conf: None,

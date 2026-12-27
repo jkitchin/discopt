@@ -40,13 +40,14 @@ use discopt_core::bnb::spatial_tree::{
     IncumbentPrice, IncumbentValueFn, LnsHook, LnsHookCall, NodeObservation, NodeObserver,
     PlungeRule, PrimalHook, SpatialTreeConfig, TreeStatus,
 };
+use discopt_core::clock::Instant;
 use discopt_core::lp::simplex::LpStatus;
 use discopt_core::lp::simplex::SimplexOptions;
 use numpy::{PyArray1, PyReadonlyArray1};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Solve a spatial-B&B problem with the native Rust kernel.
 ///

@@ -32,6 +32,8 @@ use crate::bnb::spatial_tree::{
     solve_spatial_tree_recorded, solve_spatial_tree_watched, IncumbentPrice, LnsHook, LnsHookCall,
     PlungeRule, PrimalHook, RegionFn, SpatialTreeConfig, TreeProgress, TreeStatus, WatchFn,
 };
+use crate::clock::Instant;
+use crate::debug::{self, within};
 use crate::expr::{ConstraintSense, ExprId, ModelRepr, ObjectiveSense, VarType};
 use crate::lp::simplex::dual::{kernel_dse_exact_start, kernel_perturb_first_default};
 use crate::lp::simplex::SimplexOptions;
@@ -42,7 +44,7 @@ use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// FBBT sweeps and convergence tolerance for the root box.
 const FBBT_SWEEPS: usize = 20;
@@ -226,19 +228,46 @@ pub trait LocalSolver {
     }
 }
 
+type Teller = dyn Fn(&Standing) + Send + Sync;
+
 /// Receives the log, one line per call, without a line end.
 #[derive(Clone)]
-pub struct Log(Arc<dyn Fn(&str) + Send + Sync>);
+pub struct Log {
+    lines: Arc<dyn Fn(&str) + Send + Sync>,
+    standing: Option<Arc<Teller>>,
+}
+
+/// Where a search stands, in the model's own objective.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Standing {
+    /// Nodes taken up.
+    pub nodes: usize,
+    /// Nodes that wait.
+    pub open: usize,
+    /// No point is better than this. Infinite where nothing is proved.
+    pub bound: f64,
+    /// The best value so far.
+    pub best: Option<f64>,
+}
 
 impl Log {
     /// Send every line to `f`.
     pub fn new(f: impl Fn(&str) + Send + Sync + 'static) -> Self {
-        Log(Arc::new(f))
+        Log {
+            lines: Arc::new(f),
+            standing: None,
+        }
+    }
+
+    /// Send where a search stands to `f`, at every node, instead of a line now and then.
+    pub fn with_standing(mut self, f: impl Fn(&Standing) + Send + Sync + 'static) -> Self {
+        self.standing = Some(Arc::new(f));
+        self
     }
 
     /// Write one line.
     pub fn line(&self, text: &str) {
-        (self.0)(text)
+        (self.lines)(text)
     }
 }
 
@@ -309,7 +338,14 @@ impl Monitor {
     /// Report where the search stands; `true` when the caller asked it to stop.
     pub fn step(&mut self, nodes: usize, open: usize, bound: f64, best: Option<f64>) -> bool {
         if let Some(log) = &self.log {
-            if best != self.best || nodes >= self.next {
+            if let Some(standing) = &log.standing {
+                standing(&Standing {
+                    nodes,
+                    open,
+                    bound,
+                    best,
+                });
+            } else if best != self.best || nodes >= self.next {
                 let best = best.map_or("-".into(), |v| format!("{v:.9e}"));
                 log.line(&format!(
                     "node {nodes} open {open} bound {bound:.9e} best {best}"
@@ -657,9 +693,11 @@ pub(super) struct Points<'a> {
 impl Points<'_> {
     /// Say that there is a point, if there is one.
     pub(super) fn note(&self) {
-        if let (Some(_), Some(first)) = (&self.best, &self.first) {
+        let Some(best) = &self.best else { return };
+        if let Some(first) = &self.first {
             first.note();
         }
+        debug::found(best.objective, &best.x);
     }
 
     /// The internal value of the best point.
@@ -2033,6 +2071,18 @@ pub fn solve_spatial_with(
     opts: &SolveOptions,
     local: Option<&mut dyn LocalSolver>,
 ) -> Result<Solution, BuildRefusal> {
+    let told = debug::search("spatial", model, true);
+    let answer = search_spatial(model, opts, local, &told);
+    told.answers(&answer);
+    answer
+}
+
+fn search_spatial(
+    model: &ModelRepr,
+    opts: &SolveOptions,
+    local: Option<&mut dyn LocalSolver>,
+    told: &debug::Scope,
+) -> Result<Solution, BuildRefusal> {
     let deadline = opts.time_limit.and_then(|t| Instant::now().checked_add(t));
     check_nesting(model)?;
     let refusal = |kind, detail| BuildRefusal { kind, detail };
@@ -2061,7 +2111,10 @@ pub fn solve_spatial_with(
             given = Some(p);
         }
     }
-    let Some((lo, hi)) = root_box(model, deadline) else {
+    let part = within("root box");
+    let whole = root_box(model, deadline);
+    drop(part);
+    let Some((lo, hi)) = whole else {
         // A point that passes inside its tolerances leaves "infeasible" unproved.
         return Ok(Solution {
             method: SolveMethod::Spatial,
@@ -2085,6 +2138,7 @@ pub fn solve_spatial_with(
     };
     let mut build = build_spatial_spec(model, &lo, &hi, deadline)?;
     let offset = build.offset;
+    told.values(sign, offset);
     attach_form_row_ranges(&mut build.spec);
     let lp = lp_options();
 
@@ -2119,9 +2173,11 @@ pub fn solve_spatial_with(
     }
     // The search before has looked where this would.
     if let Some(s) = search.as_mut().filter(|_| !goes_on) {
+        let _part = within("first points");
         let found = s.open(start.filter(|_| !accepted), &mut points.borrow_mut());
         incumbent = found.map_or(incumbent, |v| Some(incumbent.map_or(v, |h| h.min(v))));
     }
+    let part = within("root tightening");
     let limit = Instant::now() + tightening_time(deadline);
     let tight = (root_tighten_enabled())
         .then(|| tighten_root(&build.spec, incumbent, &lp, Some(limit)))
@@ -2135,13 +2191,16 @@ pub fn solve_spatial_with(
             }
         }
     }
+    drop(part);
     if opts.extra.root_cuts {
+        let _part = within("root cuts");
         let limit = Instant::now() + tightening_time(deadline);
         let made = root_cuts::add(model, &mut build.spec, &lp, Some(limit));
         if let Some(log) = &opts.log {
             log.line(&format!("{made} cuts of the relaxation"));
         }
     }
+    told.columns(model, |names| build.spec.lifted(names));
     let config = SpatialTreeConfig {
         deadline,
         max_nodes: opts.max_nodes,
@@ -2172,13 +2231,17 @@ pub fn solve_spatial_with(
     };
     let nodes = Cell::new(0);
     let search = search.map(RefCell::new);
-    let mut hook = search.as_ref().map(|s| {
-        |x: &[f64], incumbent: Option<f64>| {
-            let s = &mut *s.borrow_mut();
+    // Where someone listens, also for the points that a debugger offers (#2933).
+    let mut hook =
+        (search.is_some() || debug::is_heard()).then_some(|x: &[f64], incumbent: Option<f64>| {
+            let points = &mut *points.borrow_mut();
+            if let Some(x) = debug::offered() {
+                return points.offer(&x).map(|v| (v, x));
+            }
+            let s = &mut *search.as_ref()?.borrow_mut();
             s.nodes = nodes.get();
-            s.during(x, incumbent, &mut points.borrow_mut())
-        }
-    });
+            s.during(x, incumbent, points)
+        });
     let mut near = search.as_ref().map(|s| {
         |c: &LnsHookCall| {
             if c.node_count == 1 {
@@ -2221,6 +2284,8 @@ pub fn solve_spatial_with(
             Region::Open => None,
         }
     };
+    let tree = debug::tree();
+    debug::takes_steering();
     let r = solve_spatial_tree_recorded(
         &build.spec,
         &config,
@@ -2232,6 +2297,7 @@ pub fn solve_spatial_with(
         record.as_mut(),
         Some(&mut region as &mut RegionFn),
     );
+    drop(tree);
     let (local_calls, local_improvements, local_iterations) = search.map_or((0, 0, 0), |s| {
         let s = s.into_inner();
         (s.calls, s.improvements, s.solver.iterations())

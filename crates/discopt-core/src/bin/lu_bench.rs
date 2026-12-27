@@ -12,10 +12,10 @@
 //! Usage: `lu_bench <reps> <basis files...>`; one TSV line per file, a header first.
 //! Exits non-zero if no file was timed (CLAUDE.md section 6).
 
+use discopt_core::clock::Instant;
 use std::env;
 use std::fs;
 use std::process::ExitCode;
-use std::time::Instant;
 
 use discopt_core::lp::simplex::linsolve::{FeralLU, LinearSolver};
 

@@ -11,6 +11,8 @@ use pyo3::prelude::*;
 mod batch;
 mod bnb_bindings;
 mod convex_bindings;
+#[cfg(feature = "solver")]
+mod debug_bindings;
 mod decomp_bindings;
 mod expr_bindings;
 mod heuristics_bindings;
@@ -84,6 +86,10 @@ fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(solver_bindings::solve_geometric_py, m)?)?;
     #[cfg(feature = "solver")]
     m.add_function(wrap_pyfunction!(solver_bindings::plainly_nonconvex_py, m)?)?;
+    #[cfg(feature = "solver")]
+    m.add_function(wrap_pyfunction!(debug_bindings::replay_trace_py, m)?)?;
+    #[cfg(feature = "solver")]
+    m.add_class::<debug_bindings::Console>()?;
     m.add_function(wrap_pyfunction!(_large_alloc_probe, m)?)?;
     m.add_function(wrap_pyfunction!(kkt_work_bindings::ipm_kkt_work_py, m)?)?;
     m.add_class::<batch::PyBatchDispatcher>()?;

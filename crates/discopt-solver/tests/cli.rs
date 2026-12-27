@@ -1,8 +1,9 @@
 //! The `discopt-solver` command, end to end.
 #![cfg(not(target_family = "wasm"))] // it starts processes
 
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 const LP: &str = "max\n obj: 2 x + 3 y\nst\n c: x + y <= 4\nbounds\n x <= 3\ngeneral\n y\nend\n";
 const MPS: &str = "NAME m\nOBJSENSE\n MAX\nROWS\n N obj\n L c\nCOLUMNS\n x obj 2 c 1\n \
@@ -266,8 +267,6 @@ fn ampl_options_come_from_the_environment() {
 #[cfg(unix)]
 #[test]
 fn an_interrupt_ends_the_search() {
-    use std::io::{BufRead, BufReader, Read};
-    use std::process::Stdio;
     // Minutes from a proof.
     let model = data("minlplib_nl/heatexch_gen3.nl");
     let mut solver = command(&[&model, "time_limit=120"])
@@ -292,4 +291,203 @@ fn an_interrupt_ends_the_search() {
         Some("interrupted"),
         "{text}"
     );
+}
+
+/// Run with `input` on standard input. Both streams apart.
+fn fed(args: &[&str], input: &str) -> (i32, String, String) {
+    let mut solver = command(args);
+    let solver = solver
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut solver = solver.spawn().unwrap();
+    let mut to = solver.stdin.take().unwrap();
+    to.write_all(input.as_bytes()).unwrap();
+    drop(to);
+    let out = solver.wait_with_output().unwrap();
+    let text = |b| String::from_utf8(b).unwrap();
+    (
+        out.status.code().unwrap(),
+        text(out.stdout),
+        text(out.stderr),
+    )
+}
+
+const DEEP: &str = "minlplib_nl/nvs05.nl";
+
+/// The debugger gives the answer of a plain solve, and its script can be read back.
+#[test]
+fn a_script_runs_in_the_debugger() {
+    let dir = Folder::new("script");
+    let script = dir.write("s.txt", "# a comment\n\nstep 2\nprint node\nviz tree\n");
+    let model = data(DEEP);
+    let of = |args: &[&str]| {
+        let (code, text) = run(&[&[model.as_str(), "max_nodes=9", "log=0"], args].concat());
+        assert_eq!(code, 0, "{text}");
+        text
+    };
+    let plain = of(&[]);
+    let text = of(&["--debug-script", &script]);
+    for part in [
+        "discopt-dbg> step 2\n",
+        "discopt-dbg> viz tree\n",
+        "@iter_start",
+        "open",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    for key in ["status", "objective", "bound", "nodes"] {
+        assert_eq!(field(&plain, key), field(&text, key), "{key}");
+    }
+    assert!(!text.contains('\x1b'), "no colors where nobody sees them");
+    let color = of(&["--debug-script", &script, "--color", "always"]);
+    assert!(color.contains("\x1b["), "{color}");
+}
+
+/// What a program sees: JSON alone on standard output, and the end of the solve.
+#[test]
+fn a_program_debugs_over_json() {
+    let says = "{\"cmd\": \"info\", \"id\": 7}\n\"step\"\ninject\nquit\n";
+    let (code, out, err) = fed(&[&data(DEEP), "--debug-json"], says);
+    assert_eq!((code, err.as_str()), (0, ""));
+    let events: Vec<&str> = out.lines().collect();
+    assert!(events.len() >= 8, "{out}");
+    assert!(
+        events
+            .iter()
+            .all(|l| l.starts_with('{') && l.ends_with('}')),
+        "{out}"
+    );
+    assert!(
+        events[0].contains("\"protocol\":\"discopt-dbg/1\""),
+        "{}",
+        events[0]
+    );
+    assert!(events[2].contains("\"request_id\":7"), "{}", events[2]);
+    assert!(out.contains("this session only looks"), "{out}");
+    let last = events.last().unwrap();
+    assert!(last.contains("\"status\":\"interrupted\""), "{last}");
+
+    // One who may steer is told what may come of it, wherever they look.
+    let (_, out, err) = fed(
+        &[&data(DEEP), "--debug-json", "--allow-steer", "max_nodes=3"],
+        "",
+    );
+    assert!(err.contains("without a proof of optimality"), "{err}");
+    assert!(
+        out.lines()
+            .next()
+            .unwrap()
+            .contains("without a proof of optimality"),
+        "{out}"
+    );
+    let help = run(&["--help"]).1;
+    assert!(help
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .contains("It can take longer, end at a limit without a proof of optimality"));
+}
+
+#[test]
+fn a_solve_is_written_down_and_looked_at_later() {
+    let dir = Folder::new("trace");
+    let (trace, page) = (dir.path("t.jsonl"), dir.path("p.html"));
+    let model = data(DEEP);
+    let limits = [model.as_str(), "max_nodes=30", "-q"];
+    let plain = run(&limits).1;
+    let (code, text) = run(&[&limits[..], &["--trace", &trace, "--view", &page]].concat());
+    assert_eq!(code, 0, "{text}");
+    assert_eq!(field(&plain, "bound"), field(&text, "bound"));
+    let lines = std::fs::read_to_string(&trace).unwrap();
+    assert_eq!(lines.matches("\"event\":\"node\"").count(), 30);
+    assert!(std::fs::read_to_string(&page)
+        .unwrap()
+        .starts_with("<!doctype html>"));
+
+    let (code, text, _) = fed(&["--replay", &trace], "print searches\nviz branching\n");
+    assert!(
+        code == 0 && text.contains("30 nodes") && text.contains("splits on"),
+        "{text}"
+    );
+    std::fs::remove_file(&page).unwrap();
+    assert_eq!(
+        run(&["--replay", &trace, "--view", &page]),
+        (0, String::new())
+    );
+    assert!(std::fs::metadata(&page).unwrap().len() > 10_000);
+    // The end of the file is missing, as after a crash.
+    let half = dir.write("half.jsonl", &lines[..lines.len() / 2]);
+    let (code, text, _) = fed(&["--replay", &half], "print searches\n");
+    assert!(
+        code == 0 && text.contains("the trace ends in the middle"),
+        "{text}"
+    );
+}
+
+#[test]
+fn debugger_options_that_do_not_go_together_are_refused() {
+    let model = data(DEEP);
+    for (args, why) in [
+        (vec![model.as_str(), "--allow-steer"], "is for the debugger"),
+        (
+            vec![&model, "--debug-on-error", "--debug-on-interrupt"],
+            "give one",
+        ),
+        (vec![&model, "--replay", "t"], "takes a trace and no model"),
+        (vec!["--replay", "t", "--trace", "u"], "takes no --trace"),
+        (vec![&model, "--color", "red"], "--color is not red"),
+        (vec!["--replay", &model], "not a trace"),
+    ] {
+        let (code, text) = run(&args);
+        assert!(code != 0 && text.contains(why), "{args:?}: {code} {text}");
+    }
+}
+
+/// Ctrl-C pauses a solve that is to pause for it, and the next one too.
+#[test]
+#[cfg(unix)]
+fn ctrl_c_pauses_the_debugger() {
+    let mut solver = command(&[
+        &data(DEEP),
+        "--debug-on-interrupt",
+        "--debug-json",
+        "rel_gap=0",
+    ]);
+    let solver = solver
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut solver = solver.spawn().unwrap();
+    let mut to = solver.stdin.take().unwrap();
+    let mut from = BufReader::new(solver.stdout.take().unwrap());
+    let mut hello = String::new();
+    from.read_line(&mut hello).unwrap();
+    assert!(hello.contains("\"event\":\"hello\""), "{hello}");
+    let mut paused = 0;
+    for _ in 0..2 {
+        let kill = Command::new("kill")
+            .args(["-INT", &solver.id().to_string()])
+            .status();
+        assert!(kill.unwrap().success());
+        let mut line = String::new();
+        while from.read_line(&mut line).unwrap() > 0 {
+            if line.contains("\"event\":\"pause\"") {
+                assert!(line.contains("\"reason\":\"interrupt\""), "{line}");
+                paused += 1;
+                break;
+            }
+            if line.contains("\"event\":\"terminated\"") {
+                break;
+            }
+            line.clear();
+        }
+        writeln!(to, "continue").unwrap();
+    }
+    let _ = writeln!(to, "quit");
+    drop(to);
+    let mut rest = String::new();
+    from.read_to_string(&mut rest).unwrap();
+    assert!(solver.wait().unwrap().success());
+    assert_eq!(paused, 2, "{rest}");
 }

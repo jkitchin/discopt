@@ -14,10 +14,10 @@
 //! relaxation has whole integers already: that relaxation is not the model.
 
 use super::spatial_kernel::{assemble_node_lp, SpatialKernelSpec};
+use crate::clock::Instant;
 use crate::lp::simplex::primal::{solve_lp_cols, solve_lp_cols_warm};
 use crate::lp::simplex::{LpStatus, SimplexOptions};
 use std::collections::BTreeSet;
-use std::time::Instant;
 
 /// Most linear programs, and rounds without fewer broken integers before the end.
 const ROUNDS: usize = 1000;

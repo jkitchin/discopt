@@ -13,6 +13,7 @@ use discopt_core::bnb::point_check::{is_decimal, pole};
 use discopt_core::bnb::search_memory::SearchMemory;
 use discopt_core::bnb::spatial_build::BuildRefusal;
 use discopt_core::bnb::spatial_solve::{Log, Solution, SolveOptions, SolveStatus};
+use discopt_core::clock::Instant;
 use discopt_core::expr::{
     BinOp, ConstraintRepr, ConstraintSense, ExprArena, ExprId, ExprNode, MathFunc, ModelRepr,
     ObjectiveSense, UnOp, VarInfo, VarType,
@@ -25,7 +26,7 @@ use std::fmt;
 use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub, SubAssign};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// The solver reads a number of this size as infinite, so a finite one is refused.
 const INF: f64 = 1e20;
@@ -1160,6 +1161,9 @@ pub struct Model {
     pub(crate) id: u64,
     pub(crate) vars: Vec<Option<VarData>>,
     pub(crate) constraints: Vec<Option<ConstrData>>,
+    /// Names by slot, where one was given.
+    pub(crate) names: HashMap<usize, String>,
+    pub(crate) row_names: HashMap<usize, String>,
     pub(crate) objective: Body,
     pub(crate) sense: ObjectiveSense,
     pub(crate) start: HashMap<usize, f64>,
@@ -1208,6 +1212,8 @@ impl Model {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             vars: Vec::new(),
             constraints: Vec::new(),
+            names: HashMap::new(),
+            row_names: HashMap::new(),
             objective: Body::default(),
             sense: ObjectiveSense::Minimize,
             start: HashMap::new(),
@@ -1779,6 +1785,22 @@ impl Model {
         self.options.log = log;
     }
 
+    /// An empty model with the options `options`.
+    pub(crate) fn with_options(options: SolveOptions) -> Model {
+        Model {
+            options,
+            ..Model::new()
+        }
+    }
+
+    pub(crate) fn into_options(self) -> SolveOptions {
+        self.options
+    }
+
+    pub(crate) fn relaxation(&self) -> First {
+        self.relaxation
+    }
+
     // --- solving ---
 
     /// Solve the model to global optimality.
@@ -1884,6 +1906,7 @@ impl Model {
             edits: self.edits,
             values,
             full,
+            steered: Vec::new(),
         }
     }
 
@@ -1913,6 +1936,32 @@ impl Model {
         }
         let kept = self.kept.get_mut().unwrap_or_else(PoisonError::into_inner);
         kept.iter_mut().for_each(|k| k.touch(part));
+    }
+
+    /// Give `v` a name for messages, the trace and the [debugger](crate::debug); without
+    /// one it is `x` and a number there.
+    pub fn set_var_name(&mut self, v: Var, name: impl Into<String>) -> Result<(), ModelError> {
+        let slot = self.var(v)?;
+        self.names.insert(slot, name.into());
+        self.forget_copy();
+        Ok(())
+    }
+
+    /// As [`set_var_name`](Self::set_var_name), for a constraint.
+    pub fn set_constraint_name(
+        &mut self,
+        c: Constr,
+        name: impl Into<String>,
+    ) -> Result<(), ModelError> {
+        let slot = self.row(c)?;
+        self.row_names.insert(slot, name.into());
+        self.forget_copy();
+        Ok(())
+    }
+
+    /// The next solve writes its working copy anew.
+    fn forget_copy(&mut self) {
+        *self.kept.get_mut().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
     pub(crate) fn var(&self, v: Var) -> Result<usize, ModelError> {
@@ -2240,6 +2289,9 @@ pub struct Outcome {
     pub solutions: usize,
     /// Wall-clock time of the call.
     pub time: Duration,
+    /// Commands with which someone changed the search in the [`debug`](crate::debug)ger. A
+    /// solve that has some does not show what a plain one does.
+    pub steered: Vec<String>,
     pub(crate) model: u64,
     /// By variable slot; `None` where the variable was deleted before the solve.
     pub(crate) values: Option<Vec<Option<f64>>>,

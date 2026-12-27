@@ -16,9 +16,10 @@ use crate::bnb::convex_terms::ConvexTerms;
 use crate::bnb::milp_driver::{solve_milp_hooked, MilpResult, MilpStatus, MilpStop};
 use crate::bnb::spatial_solve::SolveOptions;
 use crate::clock;
+use crate::clock::Instant;
 use crate::lp::simplex::SimplexOptions;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// The tree is asked from this many nodes on, until this share of the time has gone: every
 /// solve starts a tree of its own, and a late one cannot make up for the one it replaces.
@@ -219,8 +220,9 @@ impl Master<'_, '_> {
             };
             let time = left().map(|t| t.saturating_sub(reserve).as_secs_f64());
             let telling = self.listen(opts, nodes + out.nodes, out.bound, value);
+            let tree = crate::debug::tree();
             let found = self.plain(opts, value, time, most, first_point, &terms);
-            drop(telling);
+            drop((telling, tree));
             out.nodes += found.nodes;
             if found.status == MilpStatus::Infeasible && seeking {
                 out.infeasible = true;

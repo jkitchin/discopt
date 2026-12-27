@@ -23,12 +23,14 @@
 
 use crate::bnb::mccormick_patch as mc;
 use crate::bnb::obbt_sweep::{bound_by_nudged_cost, obbt_probe_sweep, ObbtSweepResult};
+use crate::debug::{Column, Own, LIFTED_TEXT};
 use crate::lp::simplex::dual::solve_lp_dual_routes_csc;
 use crate::lp::simplex::refine::{ns_safe_bound_csc, scaled_dual_for_open_columns_csc};
 use crate::lp::simplex::sparse::SparseCols;
 use crate::lp::simplex::{
     dual::solve_lp_warm_csc, primal::solve_lp_cols_scaled, LpStatus, SimplexOptions,
 };
+use crate::text::{univariate, Text};
 
 /// A box-independent linear constraint row `sum(coeffs[k] * x[cols[k]]) <= rhs`
 /// (senses are normalized to `<=` by the Python producer; an `==` row is two `<=`).
@@ -687,6 +689,138 @@ pub struct SpatialKernelSpec {
     /// #1869 (c): separable polynomial floor on the objective, applied per node as
     /// `max(LP bound, floor)`. `None` when the objective has no such minorant.
     pub obj_floor: Option<crate::bnb::obj_floor::ObjFloor>,
+}
+
+impl SpatialKernelSpec {
+    /// The function each lifted column stands for, in the `names` of the original ones.
+    pub(crate) fn lifted(&self, names: &[String]) -> Vec<Own> {
+        let mut at: Vec<Option<Is>> = vec![None; self.n_cols];
+        let mut put = |w: usize, is: Is| {
+            at[w].get_or_insert(is);
+        };
+        (self.terms.iter().enumerate()).for_each(|(i, t)| put(t.aux_col(), Is::Term(i)));
+        (self.blf_terms.iter().enumerate()).for_each(|(i, t)| put(t.w, Is::Product(i)));
+        (self.uni_terms.iter().enumerate()).for_each(|(i, t)| put(t.w, Is::Atom(i)));
+        (self.norm_terms.iter().enumerate()).for_each(|(i, t)| put(t.w, Is::Norm(i)));
+        let mut lifted = Lifted {
+            spec: self,
+            at,
+            texts: names.iter().map(|n| Some(Text::atom(n.as_str()))).collect(),
+            reads: vec![Vec::new(); self.n_cols],
+            begun: vec![false; self.n_cols],
+        };
+        lifted.texts.resize(self.n_cols, None);
+        let own = (self.n_orig..self.n_cols).map(|w| {
+            let text = lifted.text(w).to_string();
+            let mut reads = std::mem::take(&mut lifted.reads[w]);
+            reads.sort_unstable();
+            reads.dedup();
+            let reads = reads.iter().map(|&j| Column::at(j, self.n_orig)).collect();
+            Own { text, reads }
+        });
+        own.collect()
+    }
+}
+
+/// What defines a lifted column: a term by its place in its list.
+#[derive(Clone, Copy)]
+enum Is {
+    Term(usize),
+    Product(usize),
+    Atom(usize),
+    Norm(usize),
+}
+
+/// The formulas of the lifted columns as far as they are written.
+struct Lifted<'a> {
+    spec: &'a SpatialKernelSpec,
+    at: Vec<Option<Is>>,
+    texts: Vec<Option<Text>>,
+    reads: Vec<Vec<usize>>,
+    begun: Vec<bool>,
+}
+
+impl Lifted<'_> {
+    fn text(&mut self, w: usize) -> Text {
+        if let Some(text) = &self.texts[w] {
+            return text.clone();
+        }
+        if std::mem::replace(&mut self.begun[w], true) {
+            return Text::atom("..."); // two that a row ties to each other
+        }
+        let text = match self.at[w] {
+            Some(is) => self.term(w, is),
+            None => self.row(w).unwrap_or_else(|| Text::atom("auxiliary")),
+        };
+        let text = text.cut(LIFTED_TEXT);
+        self.texts[w] = Some(text.clone());
+        text
+    }
+
+    /// `sum coeffs * cols + c`, read by `w`.
+    fn form(&mut self, w: usize, cols: &[usize], coeffs: &[f64], c: f64) -> Text {
+        self.reads[w].extend(cols);
+        let parts = cols.iter().zip(coeffs).map(|(&j, &a)| (a, self.text(j)));
+        Text::sum(parts.collect::<Vec<_>>(), c)
+    }
+
+    fn term(&mut self, w: usize, is: Is) -> Text {
+        use mc::Univariate::{Abs, Pow, Sqrt};
+        let spec = self.spec;
+        match is {
+            Is::Term(i) => {
+                let (of, x, coeff, cst) = match spec.terms[i] {
+                    EnvTerm::Bilinear { i, j, .. } => {
+                        let both = [i, j].map(|j| self.form(w, &[j], &[1.0], 0.0));
+                        return Text::product(&both, &[]);
+                    }
+                    EnvTerm::Monomial { i, p, .. } => (Pow(p.into()), i, 1.0, 0.0),
+                    EnvTerm::AffineSquare { j, coeff, cst, .. } => (Pow(2.0), j, coeff, cst),
+                    EnvTerm::Sqrt { x, coeff, cst, .. } => (Sqrt, x, coeff, cst),
+                    EnvTerm::AffinePow {
+                        x, coeff, cst, p, ..
+                    } => (Pow(p), x, coeff, cst),
+                    EnvTerm::AffineAbs { x, coeff, cst, .. } => (Abs, x, coeff, cst),
+                };
+                univariate(of, &self.form(w, &[x], &[coeff], cst))
+            }
+            Is::Product(i) => {
+                let t = &spec.blf_terms[i];
+                let a = self.form(w, &t.a_cols, &t.a_coeffs, t.a_const);
+                if t.square {
+                    return univariate(Pow(2.0), &a);
+                }
+                let b = self.form(w, &t.b_cols, &t.b_coeffs, t.b_const);
+                Text::product(&[a, b], &[])
+            }
+            Is::Atom(i) => {
+                let t = &spec.uni_terms[i];
+                univariate(t.atom, &self.form(w, &t.cols, &t.coeffs, t.cst))
+            }
+            Is::Norm(i) => {
+                let forms = spec.norm_terms[i].forms.iter();
+                let forms = forms.map(|(cols, coeffs, c)| self.form(w, cols, coeffs, *c));
+                Text::call("norm2", &forms.collect::<Vec<_>>())
+            }
+        }
+    }
+
+    /// The linear function that the shortest equation gives a column without a term.
+    fn row(&mut self, w: usize) -> Option<Text> {
+        let rows = self.spec.fixed_rows.iter();
+        let mine: Vec<&FixedRow> = rows.filter(|r| r.cols.contains(&w)).collect();
+        // An equation is two rows.
+        let turned = |a: &FixedRow, b: &FixedRow| {
+            let mut coeffs = a.coeffs.iter().zip(&b.coeffs);
+            a.cols == b.cols && a.rhs == -b.rhs && coeffs.all(|(p, q)| *p == -*q)
+        };
+        let equal = mine.iter().filter(|a| mine.iter().any(|b| turned(a, b)));
+        let row = equal.min_by_key(|r| r.cols.len())?;
+        let by = -row.coeffs[row.cols.iter().position(|&j| j == w)?];
+        let others = row.cols.iter().zip(&row.coeffs).filter(|(&j, _)| j != w);
+        let (cols, coeffs): (Vec<_>, Vec<_>) = others.map(|(&j, a)| (j, a / by)).unzip();
+        Some(self.form(w, &cols, &coeffs, -row.rhs / by))
+    }
 }
 
 /// The assembled standard-form node LP `[A | I] z = b`, ready for the simplex.
@@ -1912,7 +2046,7 @@ pub fn solve_spatial_node_tol(
         None => None,
     };
     let started_cold_dual = warm.is_none() && start.is_some();
-    let t_lp = std::time::Instant::now();
+    let t_lp = crate::clock::Instant::now();
     let (sol, n_lp_solves, n_pivots, slack_retry) = solve_node_lp(
         &lp.sp,
         lp.m,
@@ -2981,7 +3115,7 @@ mod tests {
         assert_eq!(ample.obj.to_bits(), free.obj.to_bits());
         // Out of time no fallback starts: not one set-up of the whole LP.
         let opts = SimplexOptions {
-            deadline: Some(std::time::Instant::now()),
+            deadline: Some(crate::clock::Instant::now()),
             ..SimplexOptions::default()
         };
         let work = crate::work::lu_tally();

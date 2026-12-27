@@ -12,11 +12,11 @@
 //!
 //! Run: `cargo run --release --example feral_update_cost -p discopt-core`
 
+use discopt_core::clock::Instant;
 use discopt_core::lp::crossover::LpView;
 use discopt_core::lp::simplex::linsolve::{FeralLU, LinearSolver};
 use discopt_core::lp::simplex::sparse::SparseCols;
 use discopt_core::lp::simplex::{solve_lp, SimplexOptions};
-use std::time::Instant;
 
 const INF: f64 = 1e20;
 

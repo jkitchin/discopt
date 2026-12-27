@@ -14,7 +14,7 @@
 //! It prints wall-clock time, total B&B nodes, and total simplex pivots so the
 //! node/pivot counts can be checked identical (correctness) while time drops.
 
-use std::time::Instant;
+use discopt_core::clock::Instant;
 
 use discopt_core::bnb::milp_driver::{solve_milp, MilpOptions, MilpStatus};
 use discopt_core::lp::crossover::LpView;

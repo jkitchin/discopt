@@ -53,8 +53,8 @@
 //! target is chosen by the lower variable-block index when both leaves
 //! are eligible. No `HashMap` iteration on the hot path.
 
+use crate::clock::Instant;
 use std::collections::HashSet;
-use std::time::Instant;
 
 use super::polynomial::try_polynomial;
 use crate::expr::{ConstraintSense, ExprArena, ExprId, ExprNode, ModelRepr, VarInfo, VarType};
@@ -814,7 +814,7 @@ mod tests {
         assert_eq!(stats.variables_aggregated, 1);
 
         // Deadline already passed: bail before any work.
-        let past = std::time::Instant::now();
+        let past = crate::clock::Instant::now();
         let (out, stats) = aggregate_variables_until(&model, Some(past));
         assert_eq!(
             stats.variables_aggregated, 0,
@@ -841,7 +841,7 @@ mod tests {
             n_vars: 2,
         };
         let (a_out, a) = aggregate_variables_until(&model, None);
-        let future = std::time::Instant::now() + std::time::Duration::from_secs(3600);
+        let future = crate::clock::Instant::now() + std::time::Duration::from_secs(3600);
         let (b_out, b) = aggregate_variables_until(&model, Some(future));
         assert_eq!(a.variables_aggregated, b.variables_aggregated);
         assert_eq!(a.equalities_dropped, b.equalities_dropped);

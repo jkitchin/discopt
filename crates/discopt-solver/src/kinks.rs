@@ -25,13 +25,13 @@ use crate::pounce_local::operands;
 use crate::rewrite::moved;
 use discopt_core::bnb::elementary::Elementary;
 use discopt_core::bnb::spatial_build::Func;
+use discopt_core::clock::Instant;
 use discopt_core::expr::{
     BinOp, ConstraintRepr, ConstraintSense, ExprArena, ExprId, ExprNode, MathFunc, ModelRepr,
     ObjectiveSense, UnOp, VarType,
 };
 use discopt_core::presolve::fbbt::{forward_propagate, Interval};
 use std::ops::Range;
-use std::time::Instant;
 
 /// One of them as a column.
 pub(crate) struct Kink {

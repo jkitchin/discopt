@@ -13,9 +13,9 @@
 //! Run: `cargo run --release --example milp_bench -p discopt-core`
 
 use discopt_core::bnb::milp_driver::{solve_milp, MilpOptions, MilpStatus};
+use discopt_core::clock::Instant;
 use discopt_core::lp::crossover::LpView;
 use discopt_core::lp::simplex::SimplexOptions;
-use std::time::Instant;
 
 const INF: f64 = 1e20;
 

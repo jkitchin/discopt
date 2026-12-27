@@ -26,10 +26,10 @@ use crate::logic::{
 use crate::separate::CUT_TOL;
 use discopt_core::bnb::spatial_build::BuildRefusal;
 use discopt_core::bnb::spatial_solve::{Solution, SolveOptions, SolveStatus};
+use discopt_core::clock::Instant;
 use discopt_core::expr::{ModelRepr, VarInfo, VarType};
 use discopt_core::presolve::fbbt::{any_empty_beyond, fbbt_until, Interval, FEAS_TOL};
 use std::collections::{HashSet, VecDeque};
-use std::time::Instant;
 
 /// `model` with the rows that the names of cases keep whatever is chosen: one of a group is
 /// 1, or as many as of the case it is under.

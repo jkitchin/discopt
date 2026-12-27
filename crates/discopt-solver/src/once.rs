@@ -15,10 +15,11 @@ use discopt_core::bnb::spatial_build::{BuildRefusal, RefusalKind};
 use discopt_core::bnb::spatial_solve::{
     check_nesting, Solution, SolveMethod, SolveOptions, SolveStatus,
 };
-use discopt_core::clock;
+use discopt_core::clock::{self, Instant};
+use discopt_core::debug;
 use discopt_core::expr::{ModelRepr, ObjectiveSense, VarInfo, VarType};
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// How far from 0 a coordinate starts that the model leaves open: `exp` and `log` overflow
 /// from far away.
@@ -192,6 +193,10 @@ pub fn solve_convex_once(
     }
     let mut one = OnePoint { solution, run };
     one.narrow(given.n_vars, given.constraints.len());
+    // Another method goes on from a point that is not proved.
+    if one.solution.status == SolveStatus::Optimal {
+        debug::at_once("convex", given, &one.solution);
+    }
     Ok(Some(one))
 }
 

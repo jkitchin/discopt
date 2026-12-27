@@ -762,7 +762,7 @@ pub fn substitute_to_fixpoint(
 pub fn substitute_to_fixpoint_until(
     model: &ModelRepr,
     max_sweeps: usize,
-    deadline: Option<std::time::Instant>,
+    deadline: Option<crate::clock::Instant>,
 ) -> (Vec<ModelRepr>, Vec<SubstitutionStats>) {
     substitute_to_fixpoint_with(model, max_sweeps, deadline, SubstOptions::default())
 }
@@ -772,7 +772,7 @@ pub fn substitute_to_fixpoint_until(
 pub fn substitute_to_fixpoint_with(
     model: &ModelRepr,
     max_sweeps: usize,
-    deadline: Option<std::time::Instant>,
+    deadline: Option<crate::clock::Instant>,
     opts: SubstOptions,
 ) -> (Vec<ModelRepr>, Vec<SubstitutionStats>) {
     let expired = || crate::clock::over(deadline);
@@ -2572,7 +2572,7 @@ mod tests {
     #[test]
     fn an_expired_deadline_runs_no_pass() {
         let m = chain_model();
-        let past = std::time::Instant::now();
+        let past = crate::clock::Instant::now();
         let (models, chain) = substitute_to_fixpoint_until(&m, 4, Some(past));
         assert!(chain.is_empty());
         assert_eq!(models.len(), 1);

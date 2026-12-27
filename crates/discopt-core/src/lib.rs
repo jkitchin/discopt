@@ -7,6 +7,7 @@
 
 pub mod bnb;
 pub mod clock;
+pub mod debug;
 pub mod decomp;
 pub mod exact_rows;
 pub mod expand;
@@ -32,6 +33,7 @@ pub mod routing_ng;
 pub mod sat;
 pub mod tape_plan;
 pub mod term_classifier;
+pub mod text;
 pub mod work;
 
 /// Returns the version string.

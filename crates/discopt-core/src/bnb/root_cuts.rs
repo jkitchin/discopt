@@ -18,11 +18,11 @@ use crate::bnb::spatial_build::{build_spatial_spec, BuildRefusal};
 use crate::bnb::spatial_kernel::{assemble_node_lp_with_cuts, FixedRow, SpatialKernelSpec};
 use crate::bnb::spatial_propagate::propagate_spec_fixpoint;
 use crate::bnb::vertex_cuts::{Product, Vertices};
+use crate::clock::Instant;
 use crate::expr::ModelRepr;
 use crate::lp::simplex::primal::solve_lp_cols;
 use crate::lp::simplex::{LpStatus, SimplexOptions};
 use crate::presolve::directed::{mul_up, next_down, sub_down};
-use std::time::Instant;
 
 /// Rounds of cuts, the most in one of them, and the rounds a cut may be slack.
 const ROUNDS: usize = 12;

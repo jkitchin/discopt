@@ -117,7 +117,9 @@ impl ModelFile {
             } else {
                 model.add_var(ty, lower, upper)?
             };
-            vars.push((name(&f.col_names, j, "x"), v));
+            let name = name(&f.col_names, j, "x");
+            model.set_var_name(v, &name)?;
+            vars.push((name, v));
         }
         let mut rows = vec![Expr::from(0.0); f.num_row];
         let mut objective = Expr::from(f.offset);
@@ -145,7 +147,9 @@ impl ModelFile {
         let mut constraints = Vec::with_capacity(f.num_row);
         for (i, row) in rows.into_iter().enumerate() {
             let c = model.add_constraint(f.row_lower[i], row, f.row_upper[i])?;
-            constraints.push((name(&f.row_names, i, "c"), c));
+            let name = name(&f.row_names, i, "c");
+            model.set_constraint_name(c, &name)?;
+            constraints.push((name, c));
         }
         let sense = match f.maximize {
             true => ObjectiveSense::Maximize,
@@ -199,6 +203,7 @@ impl ModelFile {
             };
             let handle = model.add_constraint(lower, body, upper)?;
             let name = c.name.clone().unwrap_or(format!("c{k}"));
+            model.set_constraint_name(handle, &name)?;
             constraints.push((name, handle));
         }
         for set in sets {
