@@ -464,6 +464,10 @@ solve to look at later ([docs/debugger.md](docs/debugger.md)).
 It always uses the Rust solver. `discopt solve` begins with it too, and goes on with other methods
 of the Python package where it gives no answer.
 
+From Rust, use the crate `discopt-solver` ([its README](crates/discopt-solver/README.md)), or write
+the model with [oximo](https://crates.io/crates/oximo) and solve it with
+[`oximo-discopt`](crates/oximo-discopt/README.md).
+
 ## Documentation
 
 Tutorial notebooks are available in `docs/notebooks/`:

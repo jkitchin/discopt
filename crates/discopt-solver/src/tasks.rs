@@ -305,15 +305,19 @@ impl Model {
     /// is its last entry (`Infeasible` when there are no more).
     ///
     /// An integer variable needs finite bounds, given or implied. The model is as before
-    /// afterwards.
+    /// afterwards. The option `time_limit` holds for all of the solves together, `max_nodes`
+    /// for each.
     pub fn solve_pool(&mut self, count: usize) -> Result<Vec<Outcome>, ModelError> {
         let first_added = self.constraints.len();
         let edits = self.edits;
+        let begun = Instant::now();
+        let time = self.options.time_limit;
         let mut out: Vec<Outcome> = Vec::new();
         let answer = loop {
             if out.len() == count {
                 break Ok(());
             }
+            self.options.time_limit = time.map(|t| t.saturating_sub(begun.elapsed()));
             match self.solve() {
                 Ok(found) => out.push(found),
                 Err(why) => break Err(why),
@@ -336,6 +340,7 @@ impl Model {
             self.touch(Part::Constraint(slot));
         }
         self.edits = edits;
+        self.options.time_limit = time;
         answer.map(|()| out)
     }
 

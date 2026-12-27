@@ -205,6 +205,9 @@ jobs:
       # Not a default workspace member: it links POUNCE, which takes long to build.
       - run: cargo test -p discopt-solver
       - run: cargo clippy -p discopt-solver -- -D warnings
+      # The backend for the modeling library oximo, no default member either.
+      - run: cargo test -p oximo-discopt
+      - run: cargo clippy -p oximo-discopt --all-targets -- -D warnings
       # Their licenses ask for a notice in the wheel.
       - name: Every crate in the extension is in THIRD_PARTY_NOTICES.md
         run: python3 scripts/update_crate_notices.py --check

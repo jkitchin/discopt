@@ -53,6 +53,9 @@ assert_eq!(s.value(n)?, 3.0); // with x = 5/3
 - MPS, CPLEX-LP and `.nl` files as a model to edit (`ModelFile`), and `.nl` files solved
   as they are (`solve_nl`), with complementarity constraints and SOS sets.
 
+Models written with the modeling library [oximo](https://crates.io/crates/oximo) go through
+[`oximo-discopt`](https://github.com/jkitchin/discopt/tree/main/crates/oximo-discopt).
+
 ## Command line
 
 `cargo install --path crates/discopt-solver` puts the command `discopt-solver` on your path:

@@ -1215,3 +1215,25 @@ fn multipliers_are_those_of_the_point_among_many() {
         }
     }
 }
+
+/// A million points, one solve each: without a common limit this takes hours.
+#[test]
+fn the_time_limit_holds_for_a_whole_pool() {
+    let mut m = Model::new();
+    let x = m.add_vars(Integer, 0.0, 9.0, &[6]).unwrap();
+    m.set_objective(Minimize, x.iter().map(|&x| 1.0 * x).sum::<Expr>())
+        .unwrap();
+    m.set_option("time_limit", 0.5).unwrap();
+    let begun = std::time::Instant::now();
+    let pool = m.solve_pool(1_000_000).unwrap();
+    assert!(
+        begun.elapsed().as_secs_f64() < 10.0,
+        "{:?}",
+        begun.elapsed()
+    );
+    let (last, rest) = pool.split_last().unwrap();
+    assert_eq!(last.status, SolveStatus::TimeLimit);
+    assert!(rest.iter().all(|s| s.status == SolveStatus::Optimal));
+    // The limit is the caller's again, and no constraint is left behind.
+    assert_eq!(m.solve().unwrap().objective, Some(0.0));
+}

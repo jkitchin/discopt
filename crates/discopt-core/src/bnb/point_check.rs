@@ -1595,7 +1595,7 @@ mod tests {
         }
         assert!(!judge(Le, -2.6, 6.0, y) && !judge(Ge, 2.6, 6.0, y));
         assert!(judge(Le, 0.0, 6.0, y) && judge(Ge, 0.0, 6.0, y));
-        // 1e8 sqrt(6.2): 1e-6 of its slope times y is 700.
+        // 1e8 sqrt(6.53): 1e-6 of its slope times y is 490.
         let v = 1e8 * ((2.95f64 * 1.2).powi(2) - 6.0).sqrt();
         for off in [1.0, 50.0] {
             assert!(judge(Le, v - off, 1e8, 1.2) && judge(Ge, v + off, 1e8, 1.2));

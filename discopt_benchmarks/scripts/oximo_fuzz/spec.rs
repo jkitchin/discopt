@@ -517,7 +517,9 @@ impl Spec {
             with(&|s| drop(s.sets.remove(k)));
             for j in 0..self.sets[k].1.len() {
                 if self.sets[k].1.len() > 2 {
-                    with(&|s| drop(s.sets[k].1.remove(j)));
+                    with(&|s| {
+                        s.sets[k].1.remove(j);
+                    });
                 }
             }
         }
