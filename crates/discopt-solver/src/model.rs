@@ -15,8 +15,8 @@ use discopt_core::bnb::spatial_build::BuildRefusal;
 use discopt_core::bnb::spatial_solve::{Log, Solution, SolveOptions, SolveStatus};
 use discopt_core::clock::Instant;
 use discopt_core::expr::{
-    BinOp, ConstraintRepr, ConstraintSense, ExprArena, ExprId, ExprNode, MathFunc, ModelRepr,
-    ObjectiveSense, UnOp, VarInfo, VarType,
+    centropy, xlogx, BinOp, ConstraintRepr, ConstraintSense, ExprArena, ExprId, ExprNode, MathFunc,
+    ModelRepr, ObjectiveSense, UnOp, VarInfo, VarType,
 };
 use discopt_core::operator::{Operator, Registration};
 use num_rational::BigRational;
@@ -218,7 +218,7 @@ pub(crate) enum Token {
     Neg,
     Bin(BinOp),
     Call(MathFunc),
-    /// `Min` or `Max` of two.
+    /// A function of two: `Min`, `Max` or `Centropy`.
     Pick(MathFunc),
     /// A function of the caller's. The expression keeps it registered.
     Own(Function),
@@ -408,6 +408,12 @@ macro_rules! functions {
                 self.tokens.extend(other.into().tokens);
                 self.then(Token::Pick(MathFunc::Min))
             }
+            /// `self * ln(self / other)`, the relative entropy, which is 0 where `self` is. It
+            /// has no value where `self` is negative or `other` is not positive.
+            pub fn centropy(mut self, other: impl Into<Expr>) -> Expr {
+                self.tokens.extend(other.into().tokens);
+                self.then(Token::Pick(MathFunc::Centropy))
+            }
             $($(#[$doc])* pub fn $name(self) -> Expr {
                 self.then(Token::Call($func))
             })*
@@ -429,6 +435,10 @@ macro_rules! functions {
             pub fn min(self, other: impl Into<Expr>) -> Expr {
                 Expr::from(self).min(other)
             }
+            /// `self * ln(self / other)`, see [`Expr::centropy`].
+            pub fn centropy(self, other: impl Into<Expr>) -> Expr {
+                Expr::from(self).centropy(other)
+            }
             $($(#[$doc])* pub fn $name(self) -> Expr {
                 Expr::from(self).$name()
             })*
@@ -441,6 +451,12 @@ functions! {
     exp MathFunc::Exp;
     /// The natural logarithm.
     log MathFunc::Log;
+    /// The logarithm to base 2.
+    log2 MathFunc::Log2;
+    /// The logarithm to base 10.
+    log10 MathFunc::Log10;
+    /// `self * ln(self)`, which is 0 at 0. Written as a product it has no value there.
+    xlogx MathFunc::Entropy;
     /// The square root.
     sqrt MathFunc::Sqrt;
     /// The sine.
@@ -502,6 +518,9 @@ fn fold(func: MathFunc, v: f64) -> f64 {
     match func {
         MathFunc::Exp => v.exp(),
         MathFunc::Log => v.ln(),
+        MathFunc::Log2 => v.log2(),
+        MathFunc::Log10 => v.log10(),
+        MathFunc::Entropy => xlogx(v),
         MathFunc::Sqrt => v.sqrt(),
         MathFunc::Sin => v.sin(),
         MathFunc::Cos => v.cos(),
@@ -614,6 +633,9 @@ impl Body {
                 Token::Pick(func) => {
                     let (r, l) = (pop(&mut stack), pop(&mut stack));
                     match (l.number()?, r.number()?) {
+                        (Some(a), Some(b)) if func == MathFunc::Centropy => {
+                            called(l.start, k, centropy(a.value(), b.value()))
+                        }
                         (Some(a), Some(b)) => {
                             let most = func == MathFunc::Max;
                             value(l.start, if a.below(&b) == most { b } else { a })
@@ -2246,6 +2268,7 @@ pub(crate) fn evaluate(
                     // `f64::max` drops a NaN.
                     _ if a.is_nan() || b.is_nan() => f64::NAN,
                     MathFunc::Max => a.max(b),
+                    MathFunc::Centropy => centropy(a, b),
                     _ => a.min(b),
                 }
             }

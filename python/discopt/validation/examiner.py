@@ -26,7 +26,7 @@ import numpy as np
 
 from discopt._dual_recovery import jacobian_for_recovery, recover_multipliers, row_metadata
 from discopt.modeling.core import Model, ObjectiveSense, VarType
-from discopt.validation.feasibility import jacobian_row_scales
+from discopt.validation.feasibility import jacobian_row_scales, moves_repair
 
 PRIMAL_FEAS_TOL = 1e-6
 DUAL_FEAS_TOL = 1e-6
@@ -188,7 +188,7 @@ def examine(
         else np.empty((0, x_flat.size), dtype=float)
     )
     if body.size:
-        viol_unscaled, _signed = _constraint_violations(body, sense_arr, rhs_arr)
+        viol_unscaled, signed = _constraint_violations(body, sense_arr, rhs_arr)
         checks.append(
             _build_check(
                 "primal_con_feas (unscaled)",
@@ -217,8 +217,28 @@ def examine(
         # fix came to be applied in one place and not the other two.
         if jac.size:
             jac_scale = jacobian_row_scales(jac, x_flat)
-            row_scale = np.maximum(np.abs(rhs_arr), jac_scale)
-            row_scale = np.maximum(row_scale, 1.0)
+            plain_scale = np.maximum(np.abs(rhs_arr), 1.0)
+            row_scale = np.maximum(plain_scale, jac_scale)
+            # What passes for its slopes only must be repaired by the move they stand for,
+            # as in ``verify_point``: next to the root's zero a slope of 1e9 passes a miss of 2.6.
+            by_slope = np.flatnonzero(
+                (viol_unscaled > primal_feas_tol * plain_scale)
+                & (viol_unscaled <= primal_feas_tol * row_scale)
+            )
+            if by_slope.size:
+                repaired = moves_repair(
+                    evaluator,
+                    x_flat,
+                    jac[by_slope, :],
+                    by_slope,
+                    rhs_arr[by_slope],
+                    np.sign(signed[by_slope]),
+                    viol_unscaled[by_slope],
+                    primal_feas_tol * plain_scale[by_slope],
+                    primal_feas_tol,
+                )
+                alone = by_slope[~repaired]
+                row_scale[alone] = plain_scale[alone]
             viol_scaled = viol_unscaled / row_scale
             checks.append(
                 _build_check(

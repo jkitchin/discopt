@@ -28,6 +28,7 @@ Cambridge University Press.
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass
 from typing import Callable, Union
 
@@ -486,23 +487,29 @@ class Interval:
             # A square is nonnegative whatever underflowed, so the nudge stops at 0:
             # past it, ``sqrt`` of a sum of squares loses its domain at the origin.
             return Interval(np.maximum(_round_down(lo), 0.0), _round_up(hi))
-        # General integer power. Up to ``_POW_LOOP_MAX`` it is repeated
-        # multiplication, sound because every op outward-rounds; the incremental
-        # engine's ``_monomial_aux_bounds`` reproduces exactly this loop and its
-        # build is gated on parity with it, so the loop stays as it was. Past that
-        # the loop is impractical (it is O(n): ``x**1e19`` hung a solve far past
-        # its ``time_limit``) and the power is taken in closed form: ``t**n`` is
-        # nondecreasing on R for odd ``n`` and a function of ``|t|`` for even
-        # ``n``. ``np.power`` is a libm ``pow``, widened by :data:`LIB_ULPS`; an
-        # underflow to ``0`` is covered by the widening's trailing ``nextafter``.
-        # (The closed form is also tighter for even ``n`` on a box straddling 0,
-        # where the loop gives ``x*x*x*x`` on ``[-1, 1]`` as ``[-1, 1]``. Using it
-        # for small ``n`` is a bound-changing change, out of scope here.)
+        # General integer power: ``t**n`` is nondecreasing on R for odd ``n`` and a
+        # function of ``|t|`` for even ``n``. Up to ``_POW_LOOP_MAX`` it is repeated
+        # multiplication, sound because every op outward-rounds. On a box with 0
+        # inside, the product of the factors as intervals is wider than the range
+        # (``[-1, 5]**4`` had -125 for its lower end), so there an odd power is taken at
+        # the two ends and an even one starts at 0 (:func:`power_range_enabled`).
+        # ``_monomial_aux_bounds``, the
+        # kernel's ``monomial_aux_bounds`` and ``iv_pow`` in Rust give the same range:
+        # change all four together. Past the limit the loop is impractical (it is
+        # O(n): ``x**1e19`` hung a solve far past its ``time_limit``) and ``np.power``
+        # is taken instead, a libm ``pow`` widened by :data:`LIB_ULPS`; an underflow
+        # to ``0`` is covered by the widening's trailing ``nextafter``.
         if n <= _POW_LOOP_MAX:
-            result = self
-            for _ in range(n - 1):
-                result = result * self
-            return result
+            result = _repeated_product(self, n)
+            zero_in = self.contains_zero()
+            if not bool(np.any(zero_in)) or not power_range_enabled():
+                return result
+            if n % 2 == 1:
+                p_lo = _repeated_product(Interval(self.lo, self.lo), n).lo
+                p_hi = _repeated_product(Interval(self.hi, self.hi), n).hi
+            else:
+                p_lo, p_hi = np.zeros_like(self.lo), result.hi
+            return Interval(np.where(zero_in, p_lo, result.lo), np.where(zero_in, p_hi, result.hi))
         lo = np.asarray(self.lo, dtype=np.float64)
         hi = np.asarray(self.hi, dtype=np.float64)
         p = float(n)
@@ -520,6 +527,27 @@ class Interval:
         # An even power is nonnegative: ``0 ** n`` is an exact zero, and a
         # library lower bound below zero is clipped to zero (still sound).
         return Interval(np.maximum(_lib_down(r_lo), 0.0), _lib_up(r_hi))
+
+
+def power_range_enabled() -> bool:
+    """``DISCOPT_POWER_RANGE`` (#2948): a whole power over a box with 0 inside gets its own
+    range. Default ON (performance-plan section 280); ``0`` gives it the product of its
+    factors as intervals, as before: ``[-54, 81]`` and not ``[0, 81]`` for ``x**4`` over
+    ``[-2, 3]``. The kernel and the Rust builder read the same switch
+    (``mccormick_patch::power_range_enabled``), once per process: set it before the first solve.
+    """
+    value = os.environ.get("DISCOPT_POWER_RANGE", "1").strip()
+    if value not in ("", "0", "1"):
+        raise ValueError(f"DISCOPT_POWER_RANGE={value!r} is not recognized (0|1)")
+    return value != "0"
+
+
+def _repeated_product(x: Interval, n: int) -> Interval:
+    """``x * x * ... * x``, ``n`` factors, each taken as an interval of its own."""
+    result = x
+    for _ in range(n - 1):
+        result = result * x
+    return result
 
 
 # ──────────────────────────────────────────────────────────────────────

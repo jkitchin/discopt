@@ -78,6 +78,7 @@ use super::domain::{activity_contribution_min, BoundType, Domain, DomainChange, 
 use super::objective::partition_two_ended;
 use super::random::HighsRandom;
 use super::stdalgo::{pdqsort, pdqsort_branchless};
+use super::transformed_lp::highs_drops;
 use super::vbound::{self, VarBoundStore};
 
 /// `kHighsIInf` for 32-bit `HighsInt`.
@@ -1714,7 +1715,7 @@ impl CliqueTable {
         inds: &[i32],
         vals: &[f64],
         complementation: &[i8],
-        rhs: f64,
+        rhs: CDouble,
         feastol: f64,
     ) {
         let mut perm: Vec<usize> = (0..inds.len()).collect();
@@ -1733,6 +1734,7 @@ impl CliqueTable {
         if nbin <= 1 {
             return;
         }
+        let rhs = rhs.to_f64();
         pdqsort(&mut perm[..nbin], |&p1, &p2| {
             pair_gt((vals[p1], p1), (vals[p2], p2))
         });
@@ -1842,7 +1844,7 @@ impl CliqueTable {
                 if direction * side == INF {
                     continue;
                 }
-                let mut rhs = direction * (side - offset);
+                let mut rhs = CDouble::new(direction * (side - offset));
                 let (mut inds, mut vals, mut compl) = (Vec::new(), Vec::new(), Vec::new());
                 let mut freevar = false;
                 let mut nbin = 0usize;
@@ -1862,7 +1864,7 @@ impl CliqueTable {
                         vals.push(-val);
                         inds.push(col as i32);
                         compl.push(-1i8);
-                        rhs -= val * dom.col_upper()[col];
+                        rhs -= CDouble::prod(val, dom.col_upper()[col]);
                     } else {
                         freevar = dom.col_lower()[col] == -INF;
                         if freevar {
@@ -1871,7 +1873,7 @@ impl CliqueTable {
                         vals.push(val);
                         inds.push(col as i32);
                         compl.push(1i8);
-                        rhs -= val * dom.col_lower()[col];
+                        rhs -= CDouble::prod(val, dom.col_lower()[col]);
                     }
                 }
                 if !freevar && nbin != 0 {
@@ -1919,12 +1921,12 @@ impl CliqueTable {
                 if dom.col_lower()[c] == -INF {
                     return;
                 }
-                minact += vals[i] * dom.col_lower()[c];
+                minact += CDouble::prod(vals[i], dom.col_lower()[c]);
             } else {
                 if dom.col_upper()[c] == INF {
                     return;
                 }
-                minact += vals[i] * dom.col_upper()[c];
+                minact += CDouble::prod(vals[i], dom.col_upper()[c]);
             }
         }
         if rhs - minact < 0.0 {
@@ -1935,12 +1937,16 @@ impl CliqueTable {
             if !dom.integrality()[c] {
                 continue;
             }
-            let bound_val = ((CDouble::new(rhs) - minact) / vals[i]).to_f64();
+            // In `CDouble` to the end: the column's own bound cancels here.
+            let mut bound_val = (CDouble::new(rhs) - minact) / vals[i];
+            if highs_drops() {
+                bound_val = CDouble::new(bound_val.to_f64());
+            }
             if vals[i] > 0.0 {
-                let b = (bound_val + dom.col_lower()[c] + dom.feastol()).floor();
+                let b = ((bound_val + dom.col_lower()[c]).to_f64() + dom.feastol()).floor();
                 dom.change_bound(BoundType::Upper, c, b, CliqueReason::Unspecified);
             } else {
-                let b = (bound_val + dom.col_upper()[c] - dom.feastol()).ceil();
+                let b = ((bound_val + dom.col_upper()[c]).to_f64() - dom.feastol()).ceil();
                 dom.change_bound(BoundType::Lower, c, b, CliqueReason::Unspecified);
             }
             if dom.infeasible() {
@@ -3667,5 +3673,40 @@ mod tests {
             }
         }
         assert!(asked > 500 && found > 1000, "asked {asked}, found {found}");
+    }
+
+    /// The bound a cut implies on an integer column is `(rhs - minact) / v + lb`: the
+    /// column's own lower bound goes in and out again, and one of `3e10` took a rounding
+    /// past the tolerance of the `floor` with it, a whole unit.
+    #[test]
+    fn a_far_end_does_not_round_an_integer_bound_inward() {
+        let tried = |highs: bool| {
+            super::super::transformed_lp::HIGHS_DROPS.with(|c| c.set(highs));
+            let (mut lost, mut set) = (0usize, 0usize);
+            for k in 1..4000u32 {
+                let (p, v) = ((k % 23) as f64 - 11.0, (k % 97 + 1) as f64 / 7.0);
+                let v = if k % 2 == 0 { v } else { -v };
+                let far = 1e7 * (k * k) as f64 + k as f64;
+                let mut d = BoxDomain::new(vec![-far, 0.0], vec![far, 1.0], vec![true, false]);
+                // `v x + y <= rhs`, met by `x = p` and `y = 0`.
+                let rhs = (v * p).next_up();
+                CliqueTable::new(2).extract_cliques_from_cut(
+                    &mut d,
+                    None,
+                    &[0, 1],
+                    &[v, 1.0],
+                    rhs,
+                    1e-6,
+                );
+                set += d.stack.len();
+                lost += usize::from(p < d.lb[0] || d.ub[0] < p);
+            }
+            super::super::transformed_lp::HIGHS_DROPS.with(|c| c.set(false));
+            (lost, set)
+        };
+        let ((highs, _), (ours, set)) = (tried(true), tried(false));
+        eprintln!("points lost: HiGHS {highs}, here {ours} over {set} bounds");
+        assert!(highs > 100, "probe: HiGHS's arithmetic lost {highs} only");
+        assert!(ours == 0 && set > 3_000, "{ours} of {set}");
     }
 }

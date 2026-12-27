@@ -476,6 +476,10 @@ It always uses the Rust solver. `discopt solve` begins with it too, and goes on 
 of the Python package where it gives no answer. The page of the command, with a first run, its
 settings and its exit codes, is [docs/discopt_solver.md](docs/discopt_solver.md).
 
+From Rust, use the crate `discopt-solver` ([its README](crates/discopt-solver/README.md)), or write
+the model with [oximo](https://crates.io/crates/oximo) and solve it with
+[`oximo-discopt`](crates/oximo-discopt/README.md).
+
 ## Documentation
 
 Tutorial notebooks are available in `docs/notebooks/`:

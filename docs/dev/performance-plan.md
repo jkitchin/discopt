@@ -32816,3 +32816,32 @@ Two of the changes have a switch, on by default: `DISCOPT_OPEN_DEFAULT_BOUNDS=0`
 - `mhw4d` still has no bound: a cube in its objective has no lower end over the open box, and no row gives it one. Two bounds that follow from the equations by hand solve it in 107 nodes (`docs/notebooks/debug_stuck_solve.ipynb`). `DISCOPT_OPEN_DEFAULT_BOUNDS=0` solves it too, in 21,093.
 - A convex model with its optimum 1e6 from 0 ends with a gap of 2e-4. A tangent allows for the rounding of its slope times the value of the variable, where the width of the box would do.
 - `shiporig` still splits boxes that lie beyond 1e19. So does the model of 279.2 after its convex search, at 1e20 until the limit: such a box cannot get smaller.
+
+## 280. A whole power has its own range (2026-12-27)
+
+#2948. A power `x^n` over a box with 0 inside had the range of the product of `n` intervals: `[-54, 81]` for `x^4` over `[-2, 3]`, where it is `[0, 81]`, and none below for a box that is open. The range now comes from the two ends, and starts at 0 for an even `n`. Without 0 inside nothing changes, to the bit.
+
+The rule stands in four places that must agree, or the Python and the Rust builder give different problems: `Interval.__pow__`, `_monomial_aux_bounds`, the kernel's `monomial_aux_bounds` and `iv_pow`. `DISCOPT_POWER_RANGE=0` gives the older range in all four.
+
+*Panel.* All 139 in-repo `.nl` models with an entry in `minlplib.solu`, 15 s, three at a time on four cores, the Rust solver on one thread, the Python routes with the Rust crates off. `main` is `52d9a98bc`. On and off are the same build of #2948, which has other fixes too.
+
+| | decided: `main` / off / on | bounds past the published optimum | points that fail the check | time of those that both finish: `main` / on | off / on |
+|---|---|---|---|---|---|
+| Rust solver | 123 / 124 / 124 | 0 of 408 | 0 of 402 | 60.8 / 61.6 s | 74.9 / 74.4 s |
+| Python routes | 120 / 120 / 120 | 0 of 405 | 0 of 408 | 243.4 / 244.1 s | 244.2 / 244.1 s |
+
+Decided counts one model shown infeasible. No arm loses a certificate of another but for `tspn10`, which `main` does not prove in the 15 s. The points were checked by an evaluator that shares no code with discopt; the largest miss of a row is 1.6e-7 of its size.
+
+So the range is neutral on this corpus. The bounds at the limit that differ between off and on differ as much between two orders of the rows. Over shuffled rows on the Python routes at 12 s, six orders for the first three and eight for the others, off and on:
+
+| | off | on |
+|---|---|---|
+| `4stufen` | 101,003 (sd 11) | 101,055 (sd 79) |
+| `st_e35` | 58,497 (sd 2,157) | 58,509 (sd 2,163) |
+| `tspn12` | 243.5 (sd 0.9) | 244.0 (sd 1.7) |
+| `carton7` | 52.7 (sd 4.4) | 52.2 (sd 4.2) |
+| `casctanks` | -60.2 (sd 1.8), two without a bound | -61.6 (sd 3.8), one without |
+
+`cvxnonsep_psig30`, 6,143 nodes off and 1,236 on in the panel, takes about 1,150 in every other order with both. In the Rust solver `casctanks` was 0.4 below `main` in the panel and above it in the next run; over 16 seeds it has 8.56 on `main` and 8.62 now (sd 0.28 and 0.21).
+
+*What it is for.* A power of a form over variables without bounds had no lower end at all. `min (x - 3 y - 4)^4` over free `x` and `y`, alone or times a `z` in `[0.5, 3]`, with `solver="rust"`: off, no bound after 5 s and 94,540 and 22,250 nodes; on, proved in 0.08 and 0.01 s. 180 random polynomials of degree 3 to 6, half of them over free variables, 3 to 4 s: the same 120 proved off and on, with the same values.

@@ -44,6 +44,7 @@ parts:
       - file: browser
       - file: notebooks/quickstart
       - file: notebooks/tutorial_scipy_api
+      - file: oximo
       - file: notebooks/modeling_guide
       - file: notebooks/sets_and_indexing
       - file: notebooks/piecewise_linear

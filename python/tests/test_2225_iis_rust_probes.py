@@ -59,8 +59,14 @@ def _claim(npz: Path, feastol: str | None) -> str:
 @pytest.mark.parametrize("name", ["dell_probe.npz", "kedron_probe.npz"])
 def test_presolve_does_not_claim_a_feasible_probe_infeasible_2225(name):
     npz = DATA / name
-    # The fixture still exercises the bug: the old tolerance makes the false claim.
-    assert _claim(npz, "1e-9") == "infeasible"
+    # ``dell`` still exercises the bug: the old tolerance makes the false claim. ``kedron``
+    # did until #2948, where presolve began to allow for the rounding of integer rows with
+    # large bounds; now neither tolerance claims it.
+    old = _claim(npz, "1e-9")
+    if name.startswith("dell"):
+        assert old == "infeasible"
+    else:
+        assert old in ("optimal", "feasible")
     assert _claim(npz, None) in ("optimal", "feasible")
 
 
