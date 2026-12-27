@@ -41,8 +41,6 @@ for var in (
     "DISCOPT_LP_MILP_BACKEND",
     "DISCOPT_LP_BACKEND",
     "DISCOPT_LP_STD_ENGINE",
-    "DISCOPT_LINEAR_CRATE",
-    "DISCOPT_SPATIAL_CRATE",
 ):
     os.environ.pop(var, None)
 

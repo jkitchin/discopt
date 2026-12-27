@@ -5959,8 +5959,7 @@ class SolveResult:
     # ``None`` means no automatic routing took place — either the caller named a
     # solver explicitly, or the router declined and the default path ran. When
     # populated it is a human-readable reason, e.g.
-    # ``"mip-nlp/lp_nlp_bb: minlp certified convex at the root (DISCOPT_CONVEX_MINLP_ROUTE;
-    # master=highs)"``.
+    # ``"rust-spatial"``.
     algorithm_route: Optional[str] = None
 
     # Why the search stopped (#1585) -- orthogonal to ``status``, which says what
@@ -11588,21 +11587,16 @@ class Model:
             B-02a). Leave it False (default) for a global solve: a model proved
             convex is then solved with a single certified NLP call, and any
             other model gets spatial branch-and-bound. On a model with integer
-            variables the solve is still branch-and-bound; the flag disables the
-            convexity-gated routes (the convex MINLP and GP auto-routes) and the
-            "nonconvex model under NLP-BB" warning.
+            variables the solve is still branch-and-bound (the Python spatial
+            tree), and the "nonconvex model under NLP-BB" warning is off.
         nlp_bb : bool or None, default None
             Nonlinear Branch & Bound mode. When ``None`` (default), the Rust
-            solver takes the model first (see the top). Where it steps aside, a
-            MINLP certified convex at the root is auto-routed to LP/NLP branch and
-            bound (``solver="mip-nlp"``, ``mip_nlp_method="lp_nlp_bb"`` on the
-            in-house simplex master; ``DISCOPT_CONVEX_ROUTE_METHOD=oa`` selects
-            outer approximation, ``DISCOPT_CONVEX_MINLP_ROUTE=0`` opts out); a
-            convex MINLP the route refuses (e.g. the caller set an option the
-            MIP-NLP family ignores) falls back to NLP-BB, and
-            everything else runs spatial B&B. When ``True``, forces NLP-BB
-            (heuristic mode if nonconvex) and suppresses the OA auto-route.
-            When ``False``, forces spatial B&B. Both leave the Rust solver.
+            solver takes the model (see the top), and its answer is final. Where
+            it steps aside (an option only the Python routes have), the Python
+            spatial branch and bound runs. When ``True``, forces NLP-BB
+            (heuristic mode if nonconvex); the convex MINLP route is
+            ``solver="mip-nlp"``. When ``False``, forces spatial B&B. Both leave
+            the Rust solver.
         lazy_constraints : callable, optional
             Lazy constraint callback. Called at integer-feasible nodes.
             Should accept ``(ctx, model)`` and return a list of
