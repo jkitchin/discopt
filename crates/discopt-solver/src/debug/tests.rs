@@ -726,15 +726,30 @@ fn a_script_does_not_run_itself() {
     }
 }
 
-/// A count too large to add up is as good as no end.
+/// A count too large to add up, or to hold on this platform, is as good as no end.
 #[test]
 fn a_number_at_the_limit_does_not_wrap() {
     let mut m = load("nvs05");
     m.set_option("max_nodes", 5).unwrap();
-    let most = format!("run +{}", usize::MAX);
-    let (out, heard) = talk(&mut m, &["step 2", &most], plain);
-    assert_eq!(answer(&heard, &most)["ok"], true);
-    assert_eq!(out.nodes, 5);
+    for most in [usize::MAX as u128, u64::MAX as u128, u128::MAX] {
+        let run = format!("run +{most}");
+        let says = [
+            ("step 2".to_string(), true),
+            (format!("tbreak {most}"), true),
+            (format!("break {most}"), true),
+            (format!("break del {most}"), true),
+            (format!("print node {most}"), false),
+            (run, true),
+        ];
+        let words: Vec<&str> = says.iter().map(|s| s.0.as_str()).collect();
+        let (out, heard) = talk(&mut m, &words, plain);
+        for (said, ok) in &says {
+            let answer = answer(&heard, said);
+            assert_eq!(answer["ok"], *ok, "{answer}");
+            assert!(!text(&answer).contains("whole number"), "{answer}");
+        }
+        assert_eq!(out.nodes, 5);
+    }
 }
 
 #[test]

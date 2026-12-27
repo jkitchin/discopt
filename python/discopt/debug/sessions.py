@@ -305,7 +305,8 @@ class _Session:
             did = list(self._unasked)
         found["ok"] = all(e["ok"] for e in did)
         for e in did:
-            found["output"] += [f"> {e['command']}", *e["output"]]
+            # A line that is no command at all comes back without one.
+            found["output"] += [f"> {e['command'] or '(not a command)'}", *e["output"]]
         found["data"] = [{k: e[k] for k in ("command", "ok", "data")} for e in did]
         if any(e["resumed"] for e in did):
             found["outcome"] = self.state
