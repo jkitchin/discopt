@@ -182,14 +182,20 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
-- **Variables without bounds in the Rust solver.** Three defects, found with the debugger:
+- **Variables without bounds in the Rust solver.** Found with the debugger and by comparing 2,200 random models:
+  - *Wrong answers.* `min x` with `0.2 x^4 >= 1` was certified at -1e14 by `discopt-solver`: the marker of an open side,
+    1e20, was multiplied like a number. A convex mixed-integer model without a least value was certified at its first point.
+    `Model.solve()` certified a small linear model at -19.922 where the optimum is -19.963.
   - A variable declared without bounds in Python has 9.999e19 as its bound, and the solver took that for a side of its
     box. The rules for open boxes did not apply, so `Model.solve()` was weaker than `discopt-solver` on the same model as a file.
   - Such a box was split in its middle, at 5e19, where no relaxation says anything. The split now moves out from the
     relaxation's point.
   - A reduced cost of 1e-19 where rows cancel took the bound away from the root's linear programs. The dual is now rounded
     first, at no cost.
-  Of 400 MINLPLib models with an open side, `Model.solve()` proves 247 in 3 s where it proved 199, and none of the values or bounds was wrong.
+  - A convex model with a free variable often had no cuts, and so no bound. The points as good as the first one now get a box.
+  - A search whose best point is past every bound it could prove ends as `unresolved`, not at the time limit.
+
+  Of 400 MINLPLib models with an open side, `Model.solve()` proves 252 in 3 s where it proved 213, and none of the values or bounds was wrong.
 - **What an adversarial round found in the debugger.** Names with control characters in a model reached the terminal
   as they were. In the Python debugger, malformed JSON lines could end the solve. The MCP sessions took lines of any length,
   and `diagnose` could give an average distance of `nan`. All are fixed, with a test each.

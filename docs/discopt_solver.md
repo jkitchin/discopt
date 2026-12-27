@@ -74,7 +74,7 @@ shows up to 20 variables that are not 0. `-w FILE` writes them all.
 | `infeasible` | no point meets all constraints |
 | `unbounded`, `infeasible_or_unbounded` | the objective improves without end, or would if there were a feasible point; only for linear models |
 | `time_limit`, `node_limit`, `interrupted` | the search was ended early |
-| `unresolved` | nothing was left that could be split, and the gap is still open |
+| `unresolved` | nothing was left that could be split and the gap is still open, or the best point is past every bound the solver could prove: the model may have no least value |
 
 Only the first three rows are proofs. In the others `bound` still holds, and `objective` is the best
 solution that was found, if there is one.

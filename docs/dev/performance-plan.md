@@ -32664,39 +32664,70 @@ The table is from before #2925 (section 274) changed the search. After it the th
 
 The crate now gets the model in both cases, so a named term is the same search, node for node, as its definition. The claim that the name reduces the node count (1.1x to 1.5x, in the docstring of `test_1248_register_function.py`) holds for the Python tree at `n = 1` in two of four rows. Whether an envelope of the whole composite would help inside the crate was not measured.
 
-## 277. Variables without bounds in the Rust solver: three defects (2026-12-27)
+## 277. Variables without bounds in the Rust solver (2026-12-27)
 
-Found with the debugger of #2933 on models that stop at a bound of 0 or have none. `main` below is `e1ce1bb`, which has the same solver as `daf4008` but not its debugger.
+Found with the debugger of #2933 on models that stop at a bound of 0 or have none, and then by comparing 2,200 random models on both versions. `main` below is `5c2243d` for `Model.solve()` and `e1ce1bb` for `discopt-solver`, whose solver is that of `daf4008`.
 
 ### 277.1 Causes and fixes
 
-1. **Python's default bound was a side of the box.** A variable declared without bounds has 9.999e19 in Python and infinity in a `.nl` file. The rules of section 274 for open sides (`open_sides`, `near_points`) took the first for a side and did nothing. So the default route of `Model.solve()` was weaker than `discopt-solver` on the file of the same model. The binding now gives the solver infinity for a default bound and for any larger one. The proof of convexity reads nothing but an infinity as open, so a side given as 1e20 gained too: the cone model of #2894 (`test_2894_cone_row_sign.py`) is now proved convex in Rust and solved in 0.1 s, where the default route went on to the engine in Python.
+1. **Python's default bound was a side of the box.** A variable declared without bounds has 9.999e19 in Python and infinity in a `.nl` file. The rules of section 274 for open sides (`open_sides`, `near_points`) took the first for a side and did nothing. So the default route of `Model.solve()` was weaker than `discopt-solver` on the file of the same model. The binding now gives the solver infinity for a default bound and for any larger one, except where the rows with the default say more than with none: `x^4 <= 5 + y` and `y^2 <= 5 + x` give `x <= 1e5`, then `y <= 317`, and so on to a small box. Such a side stays, twice as far out. The proof of convexity reads nothing but an infinity as open, so a side given as 1e20 gained too: the cone model of #2894 (`test_2894_cone_row_sign.py`) is now proved convex in Rust and solved in 0.1 s, where the default route went on to the engine in Python.
 2. **Split points of 5e19.** The LP layer writes an open side as 1e20, and the midpoint of such a box was taken for its split point, 5e19. No term has a relaxation in either half, so the children were no better than the node. From 1e19 on, the bound the relaxations use for "none", a side is open for the split too, and the rule for open boxes applies: the split moves out from the LP's point by factors of 3.
 3. **A root bound lost to a reduced cost of 1e-19.** The safe bound needs a reduced cost of exactly 0 for an open column that is basic. Where rows cancel in it, the solve has 1e-19, which meets the open side and leaves no bound. Section 274 moves the cost of such a column and solves again, but a column that is part of a ray follows every cost but 0 without an end. The dual is now first rounded to multiples of 2^-36 of its largest entry (`rounded_dual`), which takes no linear program: the multipliers of such a vertex are plain numbers. The bound holds for every dual, so a wrong guess proves nothing and costs only the look. If that proves nothing, the moved cost is tried as before, and then again from the rounded dual with the columns of zero reduced cost left alone.
+4. **No tangents over a free column.** A tangent whose slope is rounded holds only over a column with a side, so `min 0.3 (x - b)^2 - 0.52 x` with `x` free had no cuts, and no bound. The points no worse than the first one are a convex set. Sides are now put up around that point, 1e3, 1e6 and 1e9 away (`level_box`): where propagation leaves none of the set on them, none of it is beyond, and the search runs in the box that is left. Only for a model that is proven convex as it is given, with a free column in a nonlinear term. For every open side it was a loss: `sssd18-08`, where all tangents hold, took 5,161 nodes and not 461.
+5. **A search without an end.** From 1e20 on a number is no bound to the LP layer. A search whose best point is worth more than that ends after 100 nodes as `unresolved`, with the point, and no longer at the time limit.
 
 `wallfix` needs the third: with the first two alone its bound stays at 0, and with it the model is proved at the root in 1 node and 0.02 s.
 
-### 277.2 Panels
+### 277.2 Wrong certificates
 
-400 MINLPLib models with an open side and at most 200 variables, drawn at random, 3 s each. "Python" is `main` with the sides as Python declares them, "file" is `main` on the file, "now" is this change, for which both are the same. No status, value or bound contradicts the best known value.
+All three are in `main`. Each has a test that fails without the fix.
+
+- **`1e-6 * 1e20` as an activity.** The slack of a row in a node's LP is capped at what the row's columns can reach, and the marker of an open side was multiplied like a number. `min x` with `0.2 x^4 >= 1` was `optimal` at -1e14 in `discopt-solver`; `Model.solve()` claimed nothing on `main`, where the default bound was a side, and would have with the first fix alone. The same line was in the kernel for convex models. An open side now leaves the slack open (`least_term`).
+- **A cutoff on another objective.** `settle_unbounded` solves a MILP with no objective to tell unbounded from infeasible, and kept the caller's cutoff. Below 0 that left no point, so an unbounded MILP was infeasible, and a convex model without a least value was `optimal` at its first point. On `main` this happens to files (`discopt-solver`). It also gave right answers there without a proof: `min 0.3 (x - b - 1e6)^2 - 0.52 (x - 1e6)` was `optimal` in 2 nodes, and without the defect the same search has no bound at all.
+- **A side of 9.999e19 in a MILP.** A linear model in 4 variables, three with an open side, was certified at -19.922 by `Model.solve()`; the optimum is -19.963. The first fix above removes the side.
+
+### 277.3 Panels
+
+400 MINLPLib models with an open side and at most 200 variables, drawn at random, 3 s each, four at a time on four cores. `Model.solve()` got the open sides as Python declares them, `discopt-solver` got the file. No status, value or bound of either version contradicts the best known value.
 
 | | proved | with a bound | with a point | time |
 |---|---|---|---|---|
-| Python | 199 | 352 | 366 | 651 s |
-| file | 245 | 369 | 379 | 560 s |
-| now | 247 | 368 | 377 | 560 s |
+| `Model.solve()`, `main` | 213 | 331 | 372 | 674 s |
+| `Model.solve()`, now | 252 | 368 | 373 | 587 s |
+| `discopt-solver`, `main` | 242 | 371 | 380 | 578 s |
+| `discopt-solver`, now | 245 | 372 | 380 | 581 s |
 
-- "file" to "now": `wallfix`, `sssd18-06` and `smallinvDAXr2b050-055` are proved, `smallinvDAXr1b100-110` is not. The last three end within 0.1 s of the limit on either side.
-- `ngone` and `heatexch_gen2` have a point in "file" and none in "now". That was load from a build on the same machine: repeated without it, both agree. The first 200 models ran under that load.
-- Nodes per second, on the 191 models that ran at least 0.5 s: the same (geometric mean of the ratios 0.995).
-- Three models are far slower per node, repeated twice in turn on a quiet machine: `shiporig` (1,500 nodes in 3.6 s, was 0.43 s), `lakes` (69 nodes in 8 s, was 100 in 1.0 s) and `ex8_1_3` (1.3 s, was 0.5 s). The old nodes were cheap because they were empty of content: `shiporig` spent 740 of 763 splits on one variable, at points like 3.3e61, and their linear programs failed at once. What the new ones give: a bound of 72 instead of -0.007 on `lakes`, the optimum 3 instead of 30 on `ex8_1_3`, nothing yet on `shiporig`.
-- The 74 models in the repository, 300 nodes, with a clock that stands still so that no limit in seconds plays a part: 68 have the same status, value, bound, nodes and solution file to the last digit. `wallfix` is solved, `prolog` has a better point, and the bound of `heatexch_gen1` is higher in its 15th digit; all three have open sides. `bchoco07`, `bchoco08` and `hda` did not end in 60 s and were not compared.
+- `Model.solve()`: 43 proofs gained, 25 of them `autocorr_bern` or `sporttournament` and 7 `sssd`, most in less than 1 s. Four are lost: `smallinvDAXr5b100-110`, `smallinvDAXr2b050-055`, `smallinvDAXr4b050-055` and `sssd18-06persp`, which took `main` 2.3 to 2.8 of the 3 s.
+- `discopt-solver`: `wallfix`, `ex1233`, `smallinvDAXr2b200-220` and `smallinvDAXr4b100-110` are proved and `smallinvDAXr5b050-055` is not. All but `wallfix` end within 0.7 s of the limit on either side.
+- Nodes per second, on the 150 models with more than 20 nodes that ran at least 0.5 s: the same (geometric mean of the ratios 0.996).
 
-### 277.3 Tried and left out, and retracted
+2,200 random models with 2 to 4 variables, 0 to 3 rows and about half of the sides open, linear, convex and nonconvex, 1.5 s each, 1,800 by the default route and 400 with `solver="rust"`:
+
+| | |
+|---|---|
+| proved by both, same value | 993, and 339 infeasible in both |
+| proved now only | 96 |
+| proved by `main` only | 16, all nonconvex |
+| wrong certificate of `main` | 1 (above) |
+| ended with an exception, `main` / now | 4 / 0 |
+| time | 515 s, now 430 s |
+
+Each of the 1,727 answers `optimal`, `infeasible` and `unbounded` of the new version was checked against `main` with sides of 10, 1e3 and 1e5 in place of the open ones. None of the 4,149 feasible points is better than a certified optimum, none is feasible for a model called infeasible, and the value runs away with the sides on every model called unbounded.
+
+The 74 models in the repository, 300 nodes, with a clock that stands still so that no limit in seconds plays a part, measured with fixes 1 to 3: 68 have the same status, value, bound, nodes and solution file to the last digit. `wallfix` is solved, `prolog` has a better point, and the bound of `heatexch_gen1` is higher in its 15th digit; all three have open sides. `bchoco07`, `bchoco08` and `hda` did not end in 60 s and were not compared.
+
+Three models are far slower per node, repeated twice in turn on a quiet machine: `shiporig` (1,500 nodes in 3.6 s, was 0.43 s), `lakes` (69 nodes in 8 s, was 100 in 1.0 s) and `ex8_1_3` (1.3 s, was 0.5 s). The old nodes were cheap because they were empty of content: `shiporig` spent 740 of 763 splits on one variable, at points like 3.3e61, and their linear programs failed at once. What the new ones give: a bound of 72 instead of -0.007 on `lakes`, the optimum 3 instead of 30 on `ex8_1_3`, nothing yet on `shiporig`.
+
+### 277.4 Tried and left out, and retracted
 
 - *Bounds on open sides from linear programs over the linear rows*, before the relaxation. On 817 models with an open side it changed the closed sides of 7 and improved one root bound (`st_qpc-m0`, -6 to -5, solved after that). It does nothing for `wallfix`.
 - *Retracted:* that the bound depends on how an equation is written. A test of #2939 said so of the cubic of `ex8_5_3` in nested and in expanded form. The two models differed in their default bounds, one from Python and one from a file. That is the first defect here, and with it fixed both forms are solved.
+- *The first version of fix 1*, which dropped every default bound, was wrong in its own right and never left this branch. A convex model without a least value became `optimal` (the cutoff above), unbounded models ran to the time limit, some infeasible ones raised with `solver="rust"`, and small convex models with a free variable lost their proof. The comparison of random models found all four.
 
-### 277.4 Not done
+### 277.5 Not done
 
-`mhw4d` still has no bound: a cube in its objective has no lower end over the open box, and no row gives it one. Two bounds that follow from the equations by hand solve it in 107 nodes (`docs/notebooks/debug_stuck_solve.ipynb`). `shiporig` still splits boxes that lie beyond 1e19.
+- The 16 proofs that are lost come from a box of 9.999e19 that the tree's cutoff made small. Without a side there is nothing for it to start from, and fix 4 needs a convex model.
+- Powell's function in 4 free variables ends without a proof by the default route. `main` proved it because its local search began at 0, the optimum; with the optimum moved to 0.3 `main` has none either.
+- `mhw4d` still has no bound: a cube in its objective has no lower end over the open box, and no row gives it one. Two bounds that follow from the equations by hand solve it in 107 nodes (`docs/notebooks/debug_stuck_solve.ipynb`).
+- A convex model with its optimum 1e6 from 0 ends with a gap of 2e-4. A tangent allows for the rounding of its slope times the value of the variable, where the width of the box would do.
+- `shiporig` still splits boxes that lie beyond 1e19. So does the model of 277.2 after its convex search, at 1e20 until the limit: such a box cannot get smaller.
