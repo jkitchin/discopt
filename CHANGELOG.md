@@ -182,6 +182,16 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **A wrong certificate beside a pole.** With `x0/u <= 0.7`, `x1/u >= 0.1` and `u = x0 + x1 - 2`, `solver="bb"`
+  certified 2.0999998 where the optimum is 4.185714, at a point with `x1/u` near -7e5. `verify_point` gives a row a tolerance
+  relative to its slope, and beside a pole that is any number. A row is now held to the values that it takes near
+  the point on the same side of the pole. The check of the Rust solver has the same rule, and the one for the edge of a
+  domain (#2942), which it lacked.
+- **Several quotients over one divisor**, as in `x0/u` and `1/u`, ran to the limit without a proof where the divisor can
+  change sign. They share one column for `1/u` now. Of 310 random models of this kind 302 are proved, 206 without that. `DISCOPT_SHARED_POLES=0`
+  opts out. The Rust searches also took the open side of a variable for the number 1e20 when they chose where to split.
+- **Memory of dense linear programs.** With 1,200 rows and 2,500 columns POUNCE took more than 10 GB, and takes 1.2 to 1.4 GB
+  now, with the same result. `import discopt` sets `POUNCE_FERAL_EARLY_ASSEMBLY=wide_parents` unless it is set.
 - **Defects found by adversarial testing of the whole package.**
   - *Robust optimisation.* A singular `Sigma` got a tiny direction of risk that it does not have, about 1e-8 of
     its size, and a robust row that is tight without risk was then certified infeasible. The factor now has the rank of
