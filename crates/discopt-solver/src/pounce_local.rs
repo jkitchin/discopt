@@ -663,6 +663,67 @@ impl PounceLocal {
             return Some((vec![0.0; model.constraints.len()], Vec::new()));
         }
         let last = self.converged(x, &lo, &hi, time)?;
+        Some(self.of_the_model(&last, model))
+    }
+
+    /// [`multipliers`](Self::multipliers) at `x`, a solution, and not at another one. `-x y`
+    /// over `[-1, 0] x [0, 1]` is best wherever one of the two is 0, and from `(-1, 0)` the
+    /// solver goes on to the middle of that edge, where the reduced cost of `y` is 0.49 for 1.
+    /// Where it does not stay at `x` it is held there.
+    pub(crate) fn multipliers_at(
+        &mut self,
+        x: &[f64],
+        model: &ModelRepr,
+        time: Duration,
+    ) -> Option<(Vec<f64>, Vec<f64>)> {
+        let lo: Vec<f64> = model.variables.iter().map(|v| v.lb[0]).collect();
+        let hi: Vec<f64> = model.variables.iter().map(|v| v.ub[0]).collect();
+        if lo.is_empty() {
+            return Some((vec![0.0; model.constraints.len()], Vec::new()));
+        }
+        let x: Vec<f64> = (x.iter().zip(lo.iter().zip(&hi)))
+            .map(|(v, (&l, &u))| v.max(l).min(u))
+            .collect();
+        let begun = Instant::now();
+        let free = self.converged(&x, &lo, &hi, time);
+        let off = |(a, b): (&f64, &f64)| (a - b).abs() > SAME_POINT * b.abs().max(1.0);
+        let stayed = |l: &Last| !l.x.iter().zip(&x).any(off);
+        let last = match free {
+            Some(l) if stayed(&l) => Some(l),
+            other => {
+                let left = time.saturating_sub(begun.elapsed());
+                self.held(&x, (&lo, &hi), left).or(other)
+            }
+        };
+        last.map(|last| self.of_the_model(&last, model))
+    }
+
+    /// The solution next to `x`, without the forces that hold it there. `None` where those
+    /// count: then `x` is a solution by a tolerance only, and a solve that is free to leave it
+    /// knows more.
+    fn held(&mut self, x: &[f64], (lo, hi): (&[f64], &[f64]), time: Duration) -> Option<Last> {
+        let reach = |v: f64| SAME_POINT * v.abs().max(1.0);
+        let low = x.iter().zip(lo).map(|(&v, &l)| l.max(v - reach(v)));
+        let high = x.iter().zip(hi).map(|(&v, &u)| u.min(v + reach(v)));
+        let (low, high): (Vec<f64>, Vec<f64>) = (low.collect(), high.collect());
+        let mut last = self.converged(x, &low, &high, time)?;
+        let mut most = (last.rows.iter()).fold(1.0f64, |m, v| m.max(v.abs()));
+        let mut holding = 0.0f64;
+        for (forces, ends, own) in [(&mut last.lower, &low, lo), (&mut last.upper, &high, hi)] {
+            for (force, (end, own)) in forces.iter_mut().zip(ends.iter().zip(own)) {
+                if end == own {
+                    most = most.max(force.abs());
+                } else {
+                    holding = holding.max(force.abs());
+                    *force = 0.0;
+                }
+            }
+        }
+        (holding <= SAME_POINT * most).then_some(last)
+    }
+
+    /// The multipliers of `last` in the sense of `model`.
+    fn of_the_model(&self, last: &Last, model: &ModelRepr) -> (Vec<f64>, Vec<f64>) {
         let sign = match model.objective_sense {
             ObjectiveSense::Minimize => 1.0,
             ObjectiveSense::Maximize => -1.0,
@@ -671,7 +732,7 @@ impl PounceLocal {
         let rows = last.rows[..model.constraints.len()].iter();
         let rows = rows.map(|v| -sign * v).collect();
         let reduced = last.lower[..self.n_vars].iter().zip(&last.upper);
-        Some((rows, reduced.map(|(l, u)| sign * (l - u)).collect()))
+        (rows, reduced.map(|(l, u)| sign * (l - u)).collect())
     }
 
     /// How the solution of `model`, the one this was made from, moves where it is `x`: the

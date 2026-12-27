@@ -1134,3 +1134,84 @@ fn a_bound_that_a_row_just_misses_is_not_optimal() {
         );
     }
 }
+
+/// The largest cosh here is 1e271, and what it rounds off is far more than a turn.
+#[test]
+fn the_sine_of_a_large_number_is_between_minus_one_and_one() {
+    for sense in [ObjectiveSense::Minimize, ObjectiveSense::Maximize] {
+        let mut m = Model::new();
+        let x = m.add_var(VarType::Continuous, 0.0, 5.0).unwrap();
+        m.set_objective(sense, x.pow(4.0).cosh().sin()).unwrap();
+        let s = m.solve().unwrap();
+        let (v, b) = (s.objective.unwrap(), s.bound.unwrap());
+        assert!(v.abs() <= 1.0 && b.abs() <= 1.0 + 1e-9, "{v}, bound {b}");
+        assert!((v.abs() - 1.0).abs() < 1e-3, "{v}");
+    }
+}
+
+/// A grid of 3.3 million points with every row kept has 1.058 as its best. The solver took
+/// 1.4019 for a point where the third row is off by 2.6: the slope of the root is 1e9 there.
+#[test]
+fn a_root_near_zero_buys_no_slack() {
+    let mut m = Model::new();
+    let x = m.add_var(VarType::Continuous, -2.0, 0.0).unwrap();
+    let y = m.add_var(VarType::Continuous, -2.0, 3.0).unwrap();
+    m.set_objective(ObjectiveSense::Maximize, -3.0 * x - 2.5 * y)
+        .unwrap();
+    let row = -3.0 * x - 2.0 * y;
+    m.add_constraint(f64::NEG_INFINITY, row, 1.8193727070786263)
+        .unwrap();
+    let root = ((4.45 * y - 1.5 * y).pow(2.0) - 6.0).sqrt();
+    let row = x + y - 0.39 * (x * y) + 6.0 * root.sin();
+    m.add_constraint(f64::NEG_INFINITY, row, -2.58).unwrap();
+    let row = -1.0 * x.pow(2.0) + 4.21 * (x * y);
+    m.add_constraint(f64::NEG_INFINITY, row, 11.21).unwrap();
+    let s = m.solve().unwrap();
+    let (v, bound) = (s.objective.unwrap(), s.bound.unwrap());
+    assert!((1.058..1.07).contains(&v), "{v}");
+    assert!((v - 1e-9..v + 1e-3).contains(&bound), "{v}, bound {bound}");
+}
+
+/// `(1 - 3 x) y` is never positive in the box, and is so at `y = -2e-12`.
+#[test]
+fn a_logarithm_with_a_value_outside_the_box_only_has_no_point() {
+    let mut m = Model::new();
+    let x = m.add_var(VarType::Continuous, 1.0, 4.0).unwrap();
+    let y = m.add_var(VarType::Continuous, 0.0, 2.0).unwrap();
+    let value = ((1.0 - 3.0 * x) * (4.0 * y)).log();
+    m.set_objective(ObjectiveSense::Minimize, y - x + x * y - value)
+        .unwrap();
+    let row = (0.25 * (4.89 * x)).exp() - 1.82 * x + 4.7 * y;
+    m.add_constraint(34.29903965983885, row, f64::INFINITY)
+        .unwrap();
+    let s = m.solve().unwrap();
+    assert_eq!(s.status, SolveStatus::Infeasible, "{s:?}");
+}
+
+/// `-x y` over `[-1, 0] x [0, 1]` is 0 at best, at every point of two edges. The multipliers
+/// belong to the one that was found: there the slopes of the objective are `-y` and `-x`.
+#[test]
+fn multipliers_are_those_of_the_point_among_many() {
+    for scale in [1.0, 25.0] {
+        let mut m = Model::new();
+        let x = m.add_var(Continuous, -1.0, 0.0).unwrap();
+        let y = m.add_var(Continuous, 0.0, 1.0).unwrap();
+        m.set_objective(Minimize, -scale * (x * y)).unwrap();
+        for start in [(-1.0, 0.0), (-0.25, 0.0), (0.0, 0.75), (0.0, 1.0)] {
+            m.set_start(&[(x, start.0), (y, start.1)]).unwrap();
+            let s = m.solve().unwrap();
+            let (at_x, at_y) = (s.value(x).unwrap(), s.value(y).unwrap());
+            let found = m.multipliers(&s).unwrap();
+            let own = (
+                found.reduced_cost(x).unwrap(),
+                found.reduced_cost(y).unwrap(),
+            );
+            let want = (-scale * at_y, -scale * at_x);
+            let off = (own.0 - want.0).abs().max((own.1 - want.1).abs());
+            assert!(
+                off <= 3e-3 * scale,
+                "{own:?} for {want:?} at ({at_x}, {at_y})"
+            );
+        }
+    }
+}

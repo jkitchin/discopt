@@ -107,21 +107,41 @@ fn point(
 ) -> Result<(SolutionValues<VarId>, f64), SolverError> {
     let values = resident.vars.iter().map(|&v| outcome.value(v));
     let values: Vec<f64> = values.collect::<Result<_, _>>().map_err(backend)?;
-    let primal = SolutionValues::from_dense(values);
-    let objective = model.objective().as_ref().map(|o| o.expr);
-    let objective = match objective {
-        Some(e) => at(model, e, &primal, result)?,
-        None => 0.0,
-    };
     let own = outcome.objective.expect("the caller looked");
-    let off = (objective - own).abs();
-    if off.is_nan() || off > 1e-6 + 1e-6 * own.abs() {
-        return Err(backend(format!(
-            "the objective is {own} in the solver's model and {objective} in oximo's at the \
-             same point; please report this"
-        )));
+    let Some(e) = model.objective().as_ref().map(|o| o.expr) else {
+        return Ok((SolutionValues::from_dense(values), 0.0));
+    };
+    let value = |values: &[f64]| {
+        at(
+            model,
+            e,
+            &SolutionValues::from_dense(values.to_vec()),
+            result,
+        )
+    };
+    let objective = value(&values)?;
+    let agree = |v: f64, room: f64| (v - own).abs() <= 1e-6 + 1e-6 * own.abs() + room;
+    if !agree(objective, 0.0) {
+        // Near a pole or in the sine of a large number the last digit of a variable is worth
+        // more than that, and the solver keeps digits that oximo rounds away.
+        let mut room = 0.0;
+        for k in 0..values.len() {
+            for by in [-4.0 * f64::EPSILON, 4.0 * f64::EPSILON] {
+                let mut near = values.clone();
+                near[k] += by * near[k];
+                let off = (value(&near)? - objective).abs();
+                // Without a value the point is at the edge of the domain.
+                room += if off.is_nan() { f64::INFINITY } else { off };
+            }
+        }
+        if !agree(objective, room) {
+            return Err(backend(format!(
+                "the objective is {own} in the solver's model and {objective} in oximo's at the \
+                 same point; please report this"
+            )));
+        }
     }
-    Ok((primal, objective))
+    Ok((SolutionValues::from_dense(values), objective))
 }
 
 fn at(

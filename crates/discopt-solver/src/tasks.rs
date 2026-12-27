@@ -107,8 +107,8 @@ impl Model {
     /// The multipliers at the point of `at`, an outcome of this model as it is now.
     ///
     /// A linear model takes them from the LP that is left with the integers fixed, a
-    /// nonlinear one from the local solver started at the point. Where they are not
-    /// unique these are some of them.
+    /// nonlinear one from the local solver started at the point, and held there where it
+    /// would go on to another solution. Where they are not unique these are some of them.
     ///
     /// ```
     /// use discopt_solver::{Model, ObjectiveSense, VarType};
@@ -128,7 +128,7 @@ impl Model {
             Some(found) => found,
             None => self
                 .local(&model)?
-                .multipliers(&x[..model.n_vars], &model, time),
+                .multipliers_at(&x[..model.n_vars], &model, time),
         };
         let (rows, reduced) = found.ok_or(ModelError::NoPoint)?;
         let mut out = Multipliers {
