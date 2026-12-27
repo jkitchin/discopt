@@ -18,6 +18,8 @@
 //! three parts. As a column it has a row per piece. For this the functions above a node have
 //! a value everywhere, so that `t` can be moved to the node's own value: a point of either
 //! model is one of the other, with the same objective or a better one.
+//!
+//! `DISCOPT_CONVEX_SMOOTH_EPIGRAPH=0` leaves all of them as they are ([`enabled`]).
 
 use crate::logic::{implied_bounds, ROOM};
 use crate::model::{add_column, VarData};
@@ -169,12 +171,27 @@ pub(crate) fn as_columns(
     Some((out, nodes))
 }
 
+/// The switch of the Python side for the same form, default on. Its measurement is in
+/// `docs/dev/performance-plan.md`, section 275.
+fn enabled() -> bool {
+    match std::env::var("DISCOPT_CONVEX_SMOOTH_EPIGRAPH") {
+        Err(_) => true,
+        Ok(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        ),
+    }
+}
+
 /// How each node of `model` is wanted. A node nothing reads is wanted neither way. With
 /// `everywhere`, only through functions that have a value for every number, or for those
-/// their argument can be.
+/// their argument can be. All of them neither way when the form is switched off.
 pub(crate) fn pulls(model: &ModelRepr, everywhere: bool) -> Vec<Pull> {
     let arena = &model.arena;
     let mut pull: Vec<Pull> = vec![0; arena.len()];
+    if !enabled() {
+        return pull;
+    }
     pull[model.objective.0] |= match model.objective_sense {
         ObjectiveSense::Minimize => DOWN,
         ObjectiveSense::Maximize => UP,

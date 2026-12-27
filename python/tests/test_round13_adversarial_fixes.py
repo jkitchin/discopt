@@ -763,6 +763,51 @@ def test_the_smooth_form_can_be_switched_off(monkeypatch):
     assert on.objective == pytest.approx(0.09, abs=1e-6) == off.objective
 
 
+def test_the_columns_of_the_crate_can_be_switched_off(monkeypatch):
+    """``max(x**2, y - 1)`` is a convex row as a column, and no convex function to the crate."""
+    m = dm.Model("off")
+    x, y = m.integer("x", lb=-3, ub=3), m.continuous("y", lb=-3, ub=3)
+    m.minimize(dm.maximum((x - 0.4) ** 2 + y, dm.exp(-y)))
+    on = m.solve(time_limit=60, solver="rust")
+    monkeypatch.setenv("DISCOPT_CONVEX_SMOOTH_EPIGRAPH", "0")
+    off = m.solve(time_limit=60, solver="rust")
+    assert on.algorithm_route.endswith("convex") and not off.algorithm_route.endswith("convex")
+    assert on.status == off.status == "optimal"
+    # 0.16 + y = exp(-y)
+    y = 0.49
+    for _ in range(20):
+        y -= (0.16 + y - np.exp(-y)) / (1 + np.exp(-y))
+    assert on.objective == pytest.approx(0.16 + y, abs=1e-5)
+    assert off.objective == pytest.approx(on.objective, abs=1e-4)
+
+
+@pytest.mark.parametrize("sense", ["minimize", "maximize"])
+@pytest.mark.parametrize("bound", [0.0, None])
+def test_a_term_lifted_the_wrong_way_is_no_certificate(sense, bound):
+    """``t`` below ``|x|`` gives the lifted model a better objective than the declared one."""
+    from discopt.modeling.core import SolveResult
+    from discopt.solvers.mip_nlp import _unlift_result
+
+    sign = 1 if sense == "minimize" else -1
+    source, lifted = dm.Model("source"), dm.Model("lifted")
+    getattr(source, sense)(sign * dm.abs(source.continuous("x", lb=-3, ub=3)))
+    lifted.continuous("x", lb=-3, ub=3)
+    t = lifted.continuous("t", lb=0, ub=3)
+    getattr(lifted, sense)(sign * t)
+
+    def unlifted(x, t, gap=1e-4):
+        found = SolveResult(status="optimal", objective=sign * t, bound=bound, gap_certified=True)
+        found.x = {"x": np.array(x), "t": np.array(t)}
+        return _unlift_result(found, source, lifted, gap_tolerance=gap)
+
+    with pytest.warns(RuntimeWarning, match="not certified"):
+        r = unlifted(1.0, 0.0)
+    assert (r.status, r.gap_certified, r.objective) == ("feasible", False, sign * 1.0)
+    assert r.bound == bound  # it holds all the same
+    for good in (unlifted(0.0, 0.0), unlifted(1e-9, 0.0)):
+        assert good.status == "optimal" and good.gap_certified == (bound is not None)
+
+
 def test_bulk_rows_have_multipliers_beside_an_integer():
     m = dm.Model("bulk")
     x = m.continuous("x", shape=(2,), lb=0, ub=5)
@@ -774,6 +819,31 @@ def test_bulk_rows_have_multipliers_beside_an_integer():
     assert r.status == "optimal"
     # e^x per unit of the side at x = (1, 1).
     assert abs(r.constraint_duals["need"][0]) == pytest.approx(np.e, abs=1e-3)
+
+
+SUMS_BY_ELEMENT = {
+    "rows": (lambda m, x, X: [dm.sum([x, X]) >= [5, 7]], lambda x, X: x * x + dm.sum(X**2), 26),
+    "one side": (lambda m, x, X: [dm.sum([x, X]) >= 5], lambda x, X: x * x + dm.sum(X**2), 17),
+    "square": (lambda m, x, X: [x + X[0] >= 2], lambda x, X: dm.sum(dm.sum([x, X]) ** 2), 8),
+    "index": (
+        lambda m, x, X: [x + X[0] >= 2],
+        lambda x, X: dm.sum(lambda i: X * (i + 1) + x, over=range(2))[1],
+        6,
+    ),
+}
+
+
+@pytest.mark.parametrize("solver", [None, "rust"])
+@pytest.mark.parametrize("name", SUMS_BY_ELEMENT)
+def test_a_sum_of_arrays_reaches_the_solver_element_by_element(name, solver):
+    """The sum node of the crate is one number, and ``dm.sum([x, X])`` has the shape of ``X``."""
+    rows, goal, value = SUMS_BY_ELEMENT[name]
+    m = dm.Model("sums")
+    x, X = m.continuous("x", lb=0, ub=4), m.continuous("X", shape=(2,), lb=[1, 2], ub=4)
+    m.subject_to(rows(m, x, X))
+    m.minimize(goal(x, X))
+    r = m.solve(time_limit=60, **({"solver": solver} if solver else {}))
+    assert r.status == "optimal" and r.objective == pytest.approx(value, abs=1e-5)
 
 
 # ------------------------------------------------ arrays made with dm.stack

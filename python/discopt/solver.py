@@ -38493,6 +38493,7 @@ def _convex_norm_slices_enabled() -> bool:
 def _smooth_epigraph_enabled() -> bool:
     """``DISCOPT_CONVEX_SMOOTH_EPIGRAPH`` (default ON, ``=0`` opts out):
     :func:`_smooth_convex_solve`, and the same form for the multipliers at an incumbent.
+    The Rust solver reads it too, for the columns of ``crates/discopt-solver/src/kinks.rs``.
     ``=0`` is the path before: the NLP on the model with its kinks, then the spatial search.
     Measurement: performance-plan.md section 275."""
     return _env_flag("DISCOPT_CONVEX_SMOOTH_EPIGRAPH", default=True)
@@ -38549,7 +38550,9 @@ def _smooth_convex_solve(
         logger.info("Convex NLP on the smooth epigraph form: %s", result.status)
         return None
     duals = (result.constraint_duals, result.bound_duals_lower, result.bound_duals_upper)
-    result = _unlift_result(result, model, lifted)
+    result = _unlift_result(
+        result, model, lifted, gap_tolerance=gap_tolerance, abs_gap_tol=abs_gap_tol
+    )
     if result.status != "optimal":
         return None
     result.constraint_duals, result.bound_duals_lower, result.bound_duals_upper = source_duals(

@@ -32629,6 +32629,15 @@ product) is open on both sides.
 
 The table is from before #2934 made one local solve of the crate the first route of a continuous convex model (section 269). That solve gives its point with such terms too, and the bound from its multipliers where the kinks do not hold the solution. Where they do it leaves the model open and the Python route above answers. The 160 models again after that merge: 159 certified in 37 s beside a test run, the same one open.
 
+**The switch, and nonconvex models.** `DISCOPT_CONVEX_SMOOTH_EPIGRAPH=0` turns the form off on both sides, the crate's included, so the two can be compared in one build. The rewrite of the crate also reaches its nonconvex search, for which the panel above has one kind in five. So 160 more were made with a sine, a product of variables, and a `max` and a `min` whose pieces are themselves not convex, in the objective or in two rows. Limit 10 s, one build, both sides beside other work:
+
+| | certified, on | certified, off | wall, on, s | wall, off, s | median, on, s | median, off, s |
+|---|---|---|---|---|---|---|
+| 160 nonconvex models | 160 | 103 | 38 | 754 | 0.09 | 3.18 |
+| the 160 models above | 159 | 137 | 31 | 635 | 0.06 | 3.02 |
+
+No certificate is lost, no two disagree, and no model takes more than twice as long. No bound of either side passes a sampled feasible point.
+
 **What is left.** A kink where it is wanted large, such as `min -|x|`, has no such form. It keeps its branch, and a local solve there can still stall.
 
 ## 276. A registered function no longer keeps a model from the Rust crate (2026-12-27)
