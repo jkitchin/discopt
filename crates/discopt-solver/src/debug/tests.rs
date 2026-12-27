@@ -731,7 +731,7 @@ fn a_script_does_not_run_itself() {
 fn a_number_at_the_limit_does_not_wrap() {
     let mut m = load("nvs05");
     m.set_option("max_nodes", 5).unwrap();
-    let most = format!("run +{}", u64::MAX);
+    let most = format!("run +{}", usize::MAX);
     let (out, heard) = talk(&mut m, &["step 2", &most], plain);
     assert_eq!(answer(&heard, &most)["ok"], true);
     assert_eq!(out.nodes, 5);
