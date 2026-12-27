@@ -954,6 +954,17 @@ def _known_funcs() -> frozenset:
     return frozenset(_core._ELEMENTWISE_FUNCS) | _EXTRA_FUNCS
 
 
+def _is_norm(name: Any) -> bool:
+    """Whether ``name`` is the node name of a :func:`discopt.modeling.norm`: ``norm2``,
+    ``norminf``, ``norm1.5``."""
+    if not isinstance(name, str) or not name.startswith("norm"):
+        return False
+    try:
+        return float(name[len("norm") :]) >= 1.0
+    except ValueError:
+        return False
+
+
 def _decode_nodes(table: list[dict], variables: Any, params: list[Parameter], minor: int):
     """Rebuild expression objects from the node table.
 
@@ -1021,7 +1032,7 @@ def _decode_nodes(table: list[dict], variables: Any, params: list[Parameter], mi
                 f"node {i} names unknown unary operator {nd.get('o')!r}. Refusing on "
                 "read rather than building a node that fails much later, during a solve."
             )
-        if op == "call" and nd.get("f") not in known_funcs:
+        if op == "call" and nd.get("f") not in known_funcs and not _is_norm(nd.get("f")):
             raise SerializationError(
                 f"node {i} names unknown function {nd.get('f')!r}. Refusing on read "
                 "rather than building a node that fails much later, during a solve."

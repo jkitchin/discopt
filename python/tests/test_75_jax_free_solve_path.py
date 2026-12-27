@@ -818,7 +818,7 @@ print("WORST:" + repr(worst))
 
 
 @pytest.mark.correctness
-def test_vector_valued_constraint_body_solves_without_jax():
+def test_vector_valued_constraint_body_solves_without_jax(other_routes):
     """A DAE collocation solve must not import JAX.
 
     Before `_extract_lp_data_tape` this exact model imported 210 jax modules on a

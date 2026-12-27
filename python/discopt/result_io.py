@@ -5,10 +5,11 @@ daemon returns a result over a socket as JSON, and the CLI renders it (or writes
 it) -- both go through here so there is one implementation and it is testable
 without a socket or a real solve.
 
-``_model`` is dropped -- it is a live object graph, not data. Everything else
-is carried, including the validation report and the infeasibility certificate
-(both have their own sections below, and the certificate's caveat is worth
-reading before using its numbers); numpy arrays become nested lists.
+``_model`` is dropped -- it is a live object graph, not data -- and so are the
+objects in :data:`NOT_CARRIED`. Everything else is carried, including the
+validation report and the infeasibility certificate (both have their own sections
+below, and the certificate's caveat is worth reading before using its numbers);
+numpy arrays become nested lists.
 
 Provenance (#1266)
 ------------------
@@ -120,7 +121,15 @@ from discopt.serialize import (
 #: be told apart from. Documents of version 1 and 2 are still read, with their
 #: ``solve_options`` decoded the old way (their bare tokens are ambiguous in the
 #: file itself, so there is nothing better to recover).
-SCHEMA_VERSION = 3
+#:
+#: Bumped to 4 when the fields a reader had been losing were added: the withheld
+#: ``last_iterate``, ``incumbent_verification_failed``, the root bound and gap, the
+#: solver's counters and reports, and the POUNCE and HiGHS times.
+SCHEMA_VERSION = 4
+
+#: Public fields that are not written: reports built of live model objects, which
+#: only a library call returns (``solve_mpec``, ``solver="pounce"``).
+NOT_CARRIED = frozenset({"mpec_report", "multistart", "pinned_bounds"})
 
 # Scalar SolveResult fields that round-trip as-is.
 _SCALAR_FIELDS = (
@@ -134,6 +143,13 @@ _SCALAR_FIELDS = (
     "rust_time",
     "jax_time",
     "python_time",
+    "pounce_time",
+    "highs_time",
+    "root_bound",
+    "root_gap",
+    "root_time",
+    "incumbent_verification_failed",
+    "last_iterate_violation",
     "convex_fast_path",
     "nlp_bb",
     "gap_certified",
@@ -164,7 +180,11 @@ _DICT_ARRAY_FIELDS = (
     "constraint_duals",
     "bound_duals_lower",
     "bound_duals_upper",
+    "last_iterate",
+    "pounce_qp_iterate",
 )
+#: Free-form JSON trees.
+_TREE_FIELDS = ("mip_nlp_trace", "solver_stats", "solve_report")
 
 #: Scalar fields whose value is text, not a number. They are excluded from float
 #: tag *decoding*: without this, a status or route that happened to read exactly
@@ -189,8 +209,8 @@ _RESULT_KEYS = frozenset(
     | set(_SCALAR_FIELDS)
     | set(_FLOAT_DICT_FIELDS)
     | set(_DICT_ARRAY_FIELDS)
+    | set(_TREE_FIELDS)
     | {
-        "mip_nlp_trace",
         "explanation",
         "validation_report",
         "infeasibility_certificate",
@@ -373,8 +393,10 @@ def serialize_result(
             # Tagged like every other float here: a KKT residual is exactly the
             # kind of number that comes back non-finite from a diverged solve.
             out[name] = {k: _enc_float(float(v)) for k, v in fval.items()}
-    if r.mip_nlp_trace is not None:
-        out["mip_nlp_trace"] = _enc_json_tree(r.mip_nlp_trace)
+    for name in _TREE_FIELDS:
+        tree = getattr(r, name, None)
+        if tree is not None:
+            out[name] = _enc_json_tree(tree)
     expl = getattr(r, "_explanation", None)
     if expl:
         out["explanation"] = str(expl)
@@ -446,12 +468,12 @@ def deserialize_result(d: dict) -> SolveResult:
     for name in _FLOAT_DICT_FIELDS:
         if d.get(name) is not None:
             kwargs[name] = {k: _dec_float(v) for k, v in d[name].items()}
-    if d.get("mip_nlp_trace") is not None:
-        trace = d["mip_nlp_trace"]
-        # Before version 3 the trace was written untagged.
-        # Kept verbatim before version 3: as a plain copy (`_plain`), so it carries
-        # no reader bookkeeping and every key counts as read (#1780).
-        kwargs["mip_nlp_trace"] = _dec_json_tree(trace) if version >= 3 else _plain(trace)
+    for name in _TREE_FIELDS:
+        if d.get(name) is not None:
+            # Before version 3 the trace was written untagged.
+            # Kept verbatim before version 3: as a plain copy (`_plain`), so it carries
+            # no reader bookkeeping and every key counts as read (#1780).
+            kwargs[name] = _dec_json_tree(d[name]) if version >= 3 else _plain(d[name])
     if d.get("validation_report") is not None:
         kwargs["validation_report"] = _dec_validation_report(d["validation_report"])
     if d.get("infeasibility_certificate") is not None:

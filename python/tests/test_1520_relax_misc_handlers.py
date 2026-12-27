@@ -231,20 +231,14 @@ def test_edge_concave_polynomial_defect_propagates(monkeypatch):
 # ── scalarize.py ────────────────────────────────────────────────────────────
 
 
-class _NumpyProxy(types.SimpleNamespace):
-    """``scalarize.np`` stand-in whose ``arange`` raises; everything else is numpy."""
+def _raising(exc_factory, calls):
+    """A ``scalarize.slots_picked`` stand-in that counts its calls and raises."""
 
-    def __init__(self, exc_factory, calls):
-        super().__init__()
-        self._exc_factory = exc_factory
-        self._calls = calls
+    def slots_picked(index, shape):
+        calls.append(1)
+        raise exc_factory()
 
-    def arange(self, *_a, **_k):
-        self._calls.append(1)
-        raise self._exc_factory()
-
-    def __getattr__(self, name):
-        return getattr(np, name)
+    return slots_picked
 
 
 def test_scalarize_index_resolution_narrowed(monkeypatch):
@@ -262,13 +256,13 @@ def test_scalarize_index_resolution_narrowed(monkeypatch):
         return e
 
     calls: list[int] = []
-    monkeypatch.setattr(sc, "np", _NumpyProxy(lambda: _Boom("np"), calls))
+    monkeypatch.setattr(sc, "slots_picked", _raising(lambda: _Boom("np"), calls))
     with pytest.raises(_Boom):
         sc._elem(fresh(), (0,))
     assert calls
 
     declines: list[int] = []
-    monkeypatch.setattr(sc, "np", _NumpyProxy(lambda: IndexError("bad index"), declines))
+    monkeypatch.setattr(sc, "slots_picked", _raising(lambda: IndexError("bad"), declines))
     with pytest.raises(sc._Unscalarizable):
         sc._elem(fresh(), (0,))
     assert declines

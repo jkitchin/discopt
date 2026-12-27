@@ -4,7 +4,7 @@
 //! and exposes evaluation functions for round-trip verification.
 
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PySlice, PyTuple};
+use pyo3::types::{PyBool, PyDict, PyInt, PySequence, PySlice, PyString, PyTuple};
 
 use discopt_core::expr::{
     BinOp, ComplementarityRepr, ConstraintRepr, ConstraintSense, ExprArena, ExprId, ExprNode,
@@ -251,7 +251,7 @@ impl PyModelRepr {
                     let full = match index {
                         IndexSpec::Scalar(_) => rank == 1,
                         IndexSpec::Tuple(v) => v.len() == rank,
-                        IndexSpec::Multi(_) => false,
+                        IndexSpec::Multi(_) | IndexSpec::Gather { .. } => false,
                     };
                     if !full {
                         return false;
@@ -570,6 +570,10 @@ impl PyModelRepr {
                             }
                         }
                         dict.set_item("index_spec", parts)?;
+                    }
+                    IndexSpec::Gather { slots, shape } => {
+                        dict.set_item("gather_slots", slots.clone())?;
+                        dict.set_item("gather_shape", shape.clone())?;
                     }
                 }
             }
@@ -2716,7 +2720,7 @@ fn convert_expr<'py>(
                             // scalar arms are `usize`. Without it every negative index
                             // overflowed the extraction and aborted the whole conversion
                             // (#944).
-                            let base_shape = python_shape(&base);
+                            let base_shape = python_shape(&base)?;
                             let index_spec = convert_index_spec(&py_index, base_shape.as_deref())?;
                             (Pending::Index(index_spec), vec![base])
                         }
@@ -3062,19 +3066,18 @@ fn sum_axes(axis: &Bound<'_, PyAny>) -> PyResult<Option<Vec<usize>>> {
     Ok(Some(axes))
 }
 
-/// Read a Python expression's `.shape` as a list of axis lengths.
+/// The shape of a Python expression, or `None` where it is not known.
 ///
-/// Returns `None` when the attribute is missing or is not a tuple of
-/// non-negative ints -- callers then simply lose negative-index normalization
-/// and report the original out-of-range error, which is the pre-existing
-/// behaviour.
-fn python_shape(obj: &Bound<'_, PyAny>) -> Option<Vec<usize>> {
-    let shape = obj.getattr("shape").ok()?;
-    let dims: Vec<isize> = shape.extract().ok()?;
-    if dims.iter().any(|&d| d < 0) {
-        return None;
+/// `.shape` answers for a variable, a parameter and the element-wise nodes; a matrix
+/// product or a reduction has none, and `static_shape` works it out.
+fn python_shape(obj: &Bound<'_, PyAny>) -> PyResult<Option<Vec<usize>>> {
+    if let Ok(shape) = obj.getattr("shape") {
+        return Ok(Some(shape.extract()?));
     }
-    Some(dims.into_iter().map(|d| d as usize).collect())
+    obj.py()
+        .import("discopt._relax.scalarize")?
+        .call_method1("static_shape", (obj,))?
+        .extract()
 }
 
 /// Normalize one scalar subscript against the length of the axis it indexes.
@@ -3127,20 +3130,58 @@ fn normalize_scalar_index(item: &Bound<'_, PyAny>, axis_len: Option<usize>) -> P
     Ok(shifted as usize)
 }
 
-/// Convert a Python index (int, slice, `None`/`np.newaxis`, `...`, or a tuple
-/// of those) to an IndexSpec.
+/// Whether numpy reads `index`, or a component of it, as an array.
+fn is_gather(index: &Bound<'_, PyAny>) -> PyResult<bool> {
+    fn is_array(item: &Bound<'_, PyAny>) -> PyResult<bool> {
+        if item.is_exact_instance_of::<PyInt>() || item.is_instance_of::<PySlice>() {
+            return Ok(false);
+        }
+        // A bare `True` is refused by `normalize_scalar_index`.
+        if item.is_instance_of::<PyBool>()
+            || item.is_none()
+            || item.is_instance_of::<PyString>()
+            || item.extract::<isize>().is_ok()
+        {
+            return Ok(false);
+        }
+        Ok(item.hasattr("__array__")? || item.downcast::<PySequence>().is_ok())
+    }
+    let Ok(parts) = index.downcast::<PyTuple>() else {
+        return is_array(index);
+    };
+    for part in parts.iter() {
+        if is_array(&part)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Convert a Python index (int, slice, `None`/`np.newaxis`, `...`, an array, or a
+/// tuple of those) to an IndexSpec.
 ///
 /// `base_shape` is the shape of the expression being subscripted, used to turn
 /// Python's negative indices into the non-negative ones `IndexSpec` stores.
 ///
-/// Every form numpy's *basic* indexing admits is represented exactly. Anything
-/// else (integer / boolean arrays -- numpy's advanced indexing -- floats,
+/// Every form numpy's *basic* indexing admits is represented exactly, and an
+/// integer or boolean array, list or range (numpy's advanced indexing) becomes a
+/// [`IndexSpec::Gather`] when the base has a known shape. Anything else (floats,
 /// strings, expressions) is refused with a `TypeError` naming the offending
 /// component. Before #1516 a `None` reached `isize` extraction and failed with
 /// `'NoneType' object cannot be interpreted as an integer`, which every caller
 /// read as "no Rust repr for this model" -- so presolve and FBBT silently never
 /// ran on any collocation model with a control (`u[:, None]`).
 fn convert_index_spec(obj: &Bound<'_, PyAny>, base_shape: Option<&[usize]>) -> PyResult<IndexSpec> {
+    if let Some(shape) = base_shape {
+        if is_gather(obj)? {
+            let (slots, shape) = obj
+                .py()
+                .import("discopt._flat_index")?
+                .call_method1("gathered_slots", (obj, PyTuple::new(obj.py(), shape)?))?
+                .extract()?;
+            return Ok(IndexSpec::Gather { slots, shape });
+        }
+    }
     let axis_len = |axis: usize| base_shape.and_then(|s| s.get(axis).copied());
     let is_tuple = obj.is_instance_of::<PyTuple>();
     let items: Vec<Bound<'_, PyAny>> = if is_tuple {
@@ -3310,6 +3351,7 @@ fn scalar_subscripts(index: &IndexSpec) -> Option<Vec<usize>> {
             }
             out
         }
+        IndexSpec::Gather { .. } => return None,
     })
 }
 

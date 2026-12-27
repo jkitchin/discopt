@@ -206,13 +206,16 @@ def test_the_lifted_copy_is_pinned_when_its_disjunct_is_off():
 
 @pytest.mark.usefixtures("other_routes")
 def test_per_node_bound_tightening_never_gets_a_deadline_past_the_time_limit(monkeypatch):
-    """Every sweep's deadline is inside the solve's. The old lowering (both flags off)
-    makes a tree whose nodes run the sweep; a 12 s limit used to return after 15 s."""
-    import discopt._relax.obbt as obbt
+    """Every sweep's deadline is inside the solve's; a 12 s limit used to return after 15 s.
 
-    monkeypatch.setenv("DISCOPT_HULL_EXACT_PERSPECTIVE", "0")
-    monkeypatch.setenv("DISCOPT_HULL_LIFT_NONCONVEX", "0")
-    limit = 6.0
+    The slice of a node is made longer than the solve, so that every sweep tells, not only
+    one near the end."""
+    import discopt._relax.obbt as obbt
+    import discopt.solver as solver
+
+    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")  # the tree whose nodes run it
+    monkeypatch.setattr(solver, "_PER_NODE_OBBT_PER_NODE_S", 1e4)
+    limit = 60.0
     seen = []
     real = obbt.obbt_tighten_root
 
@@ -224,10 +227,12 @@ def test_per_node_bound_tightening_never_gets_a_deadline_past_the_time_limit(mon
 
     monkeypatch.setattr(obbt, "obbt_tighten_root", spy)
     m = dm.Model("late")
-    x = m.integer("x", shape=(3,), lb=[-2, -1, 0], ub=[1, 3, 2])
-    cond = 2 * dm.exp(0.3 * x[1] - 0.2 * x[0]) <= 3.65
-    m.subject_to(dm.if_else(cond, -2 * x[1] - x[0], x[1] * x[0] * x[2]) <= -3.95)
-    m.minimize(1.5 * x[2] + x[2] * x[0] + 2 * x[1] ** 2)
+    x = m.continuous("x", shape=(2,), lb=0.1, ub=3)
+    y = m.continuous("y", shape=(2,), lb=-50, ub=50)
+    m.subject_to(y[0] == x[0] * x[1] ** 3 - dm.sin(5 * x[0]))
+    m.subject_to(y[1] == dm.exp(x[0]) * x[1] - x[0] ** 2)
+    m.subject_to(x[0] * x[1] >= 0.5)
+    m.minimize(y[0] - y[1])
     t0 = time.perf_counter()
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")

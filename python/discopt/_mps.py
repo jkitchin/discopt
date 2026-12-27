@@ -2,7 +2,7 @@
 HiGHS's ``readModel`` -> ``getLp`` would, without HiGHS.
 
 The parser is Rust (``discopt_core::mps``, exposed as ``discopt._rust.read_mps_text``)
-and reproduces HiGHS 1.15.1's free-format reader quirk for quirk; the contract is an
+and reproduces HiGHS 1.16's free-format reader quirk for quirk; the contract is an
 exact differential against highspy (``python/tests/test_mps_reader.py``). A file
 HiGHS would hand to its legacy fixed-format reader raises ``NotImplementedError``
 rather than being read differently.

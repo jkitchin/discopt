@@ -432,13 +432,16 @@ def detect_sparsity_dag(model: Model) -> SparsityPattern:
     nonlinearly (Hessian sparsity).
 
     Args:
-        model: A Model with constraints set.
+        model: A Model with constraints set. The rows of ``add_linear_constraints`` count,
+            after the others: that is the evaluator's order (#840), and a row without its
+            entries is a constant to the NLP solver.
 
     Returns:
         SparsityPattern with Jacobian and Hessian patterns as scipy CSR matrices.
     """
     n_vars = sum(v.size for v in model._variables)
-    constraints = [c for c in model._constraints if isinstance(c, Constraint)]
+    rows = (*model._constraints, *model._builder_linear_constraints())
+    constraints = [c for c in rows if isinstance(c, Constraint)]
     n_cons = len(constraints)
 
     # Build Jacobian sparsity: for each constraint row, find variable columns

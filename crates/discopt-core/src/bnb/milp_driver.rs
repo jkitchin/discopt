@@ -9139,7 +9139,12 @@ fn trusted_sub_mip_infeasible(
     } else {
         return None;
     }
-    Some(MilpResult {
+    Some(infeasible_result(ns, reduced_nodes, lp_iters))
+}
+
+/// `Infeasible`, decided by presolve or by the search of the reduced problem.
+fn infeasible_result(ns: usize, reduced_nodes: usize, lp_iters: usize) -> MilpResult {
+    MilpResult {
         status: MilpStatus::Infeasible,
         decert: None,
         searched: reduced_nodes > 0 || lp_iters > 0,
@@ -9164,6 +9169,32 @@ fn trusted_sub_mip_infeasible(
         bound_hook_raised: 0,
         incumbent_pool: Vec::new(),
         incumbent_pool_dropped: 0,
+    }
+}
+
+/// Does a row over integer columns alone have no integer point? Its activities are the
+/// multiples of the gcd of its coefficients, and none may lie in its range or near it.
+///
+/// This is a proof on the caller's row, in exact arithmetic, so it needs no search to
+/// confirm it. The search could not: `x - 3 y + 4 z = 1/2` has a fractional LP optimum in
+/// every box, and branching on columns without bounds never ends.
+fn has_indivisible_row(rf: &crate::bnb::milp_presolve::RowForm) -> bool {
+    use crate::bnb::obj_integral::{exact_rational, rat_gcd};
+    rf.rows.iter().enumerate().any(|(r, (cols, coefs))| {
+        let (lo, up) = (rf.lo[r], rf.up[r]);
+        if !(lo.is_finite() && up.is_finite() && cols.iter().all(|&j| rf.is_int[j])) {
+            return false;
+        }
+        let gcd = coefs
+            .iter()
+            .try_fold((0, 1), |g, &a| rat_gcd(g, exact_rational(a)?));
+        let Some((p, q)) = gcd.filter(|g| g.0 > 0) else {
+            return false;
+        };
+        let g = p as f64 / q as f64;
+        // Wider than any tolerance a point is accepted with.
+        let slack = 1e-5 * lo.abs().max(up.abs()).max(1.0);
+        ((lo - slack) / g).ceil() * g > up + slack
     })
 }
 
@@ -9281,6 +9312,9 @@ fn solve_presolved(
     assert_implied_subset(opts);
     let ns = opts.n_struct.min(n);
     let rf = original_row_form(csc, m, n, c, l, u, b, opts)?;
+    if has_indivisible_row(&rf) {
+        return Some(infeasible_result(ns, 0, 0));
+    }
     let nnz_in: usize = rf.rows.iter().map(|r| r.0.len()).sum();
     let presolve_t0 = crate::clock::Instant::now();
     let locked = opts.convex_terms.as_ref().map(|t| {
@@ -31510,6 +31544,36 @@ mod tiny_entry_tests {
             tightened > 100 && kept > 1000 && implied > 1000,
             "{tightened} {kept} {implied}"
         );
+    }
+
+    #[test]
+    fn a_row_no_integer_point_can_meet_is_infeasible_without_a_search() {
+        use crate::bnb::milp_presolve::RowForm;
+        let one = |a: &[f64], lo: f64, up: f64, whole: bool| {
+            let n = a.len();
+            has_indivisible_row(&RowForm {
+                n,
+                rows: vec![((0..n).collect(), a.to_vec())],
+                lo: vec![lo],
+                up: vec![up],
+                c: vec![0.0; n],
+                l: vec![f64::NEG_INFINITY; n],
+                u: vec![f64::INFINITY; n],
+                is_int: (0..n).map(|j| whole || j > 0).collect(),
+            })
+        };
+        assert!(one(&[1.0, -3.0, 4.0], -3.1, -3.1, true));
+        assert!(!one(&[1.0, -3.0, 4.0], -3.1, -3.1, false));
+        assert!(!one(&[1.0, -3.0, 4.0], -3.000001, -3.000001, true));
+        assert!(one(&[4.0, -6.0, 8.0], 5.0, 5.0, true));
+        assert!(one(&[4.0, -6.0, 8.0], 4.5, 5.5, true));
+        assert!(!one(&[4.0, -6.0, 8.0], 4.5, 6.0, true));
+        assert!(!one(&[4.0, -6.0, 8.0], 5.0, f64::INFINITY, true));
+        assert!(one(&[0.5, 0.75], 0.375, 0.375, true));
+        assert!(!one(&[0.5, 0.75], 0.25, 0.25, true));
+        // 0.1 is no decimal as a double: nothing is said about it.
+        assert!(!one(&[0.1, 0.3], 0.25, 0.25, true));
+        assert!(!one(&[0.0, 0.0], 1.0, 1.0, true));
     }
 
     #[test]

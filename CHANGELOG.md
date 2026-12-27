@@ -124,8 +124,8 @@ The release procedure that produces these entries is documented in
 - **`time_to_first_feasible` is told for a solve by the Rust crate (#2914).** `result.solver_stats["heuristics"]` had `None` for it.
 - **`Model.solve()` solves MILPs and nonconvex models with the Rust crate by default (#2610).** On 138 models at 30 s
   (38 of MIPLIB, 100 of MINLPLib) it proves 88 where the earlier routes prove 86, in 0.96 of the time on the linear ones and 0.65 on the others, and
-  no value or bound was wrong. Models with `register_function` terms keep their routes, and so does a
-  call with an option that the crate does not have, such as a callback or `deterministic`. `DISCOPT_LINEAR_CRATE=0` and
+  no value or bound was wrong. A call with an option that the crate does not have, such as a callback or `deterministic`,
+  keeps the earlier routes. `DISCOPT_LINEAR_CRATE=0` and
   `DISCOPT_SPATIAL_CRATE=0` bring the earlier routes back.
 - **Some nonconvex quadratic models are settled without a search.** A continuous model whose objective and
   rows are at most quadratic first gets its semidefinite (Shor) relaxation solved. Its multipliers give a
@@ -197,6 +197,87 @@ The release procedure that produces these entries is documented in
   callback over in silence. It now goes to a route that calls it.
 - **`solver="rust"` with `dm.custom` or `dm.external`** says that these are Python functions, which it cannot take, and no
   longer ends with a `TypeError`.
+- **Defects found by adversarial testing of the whole package.**
+  - *Robust optimisation.* A singular `Sigma` got a tiny direction of risk that it does not have, about 1e-8 of
+    its size, and a robust row that is tight without risk was then certified infeasible. The factor now has the rank of
+    `Sigma`. A `Sigma` that is not symmetric, not positive semi-definite or not finite was used in part
+    without a word, and is refused.
+  - *Integer rows.* A row over integer variables that no integers can meet, such as `x - 3y + 4z = 1/2`, is
+    found infeasible by its divisors. It took 765 to 3,565 nodes with bounds of 1000 and never ended without bounds.
+  - *`.nl` export.* The Rust and the Python writer put nonlinear binaries and integers in different orders, so
+    `nl_column_order` refused 3,343 of 30,147 random models. They agree on all of 18,595 now.
+  - *Disjunctions* (wrong answers). The hull took an element of an array function, such as `exp(x)[0]` or
+    `abs(x)[1]`, for a linear term and imposed its row on every disjunct. The big-M of `x ** [1, 3]` was computed
+    from the smaller exponent alone.
+  - *Disjunctions* (refusals). `m.if_else(c, dm.sum(x), 0)` was refused by default, as was every sum over an array and
+    every `A @ x` in a hull. The hull writes them out now. An array exponent in either and a big-M for `norm` or `prod` work too.
+  - *Vector rows* (wrong answers). Outside the default route, and in every model with a disjunction, one scalar
+    column stood for a nonlinear part such as `x*y` of a row with a vector `x`, so the entries of `x` had to
+    agree. A model with `exp(0.3*x*y) <= 37` was certified at 13 instead of 16. Such a row is now lifted
+    entry by entry.
+  - *Functions of constants.* `cos(t)` with an array `t`, `exp(p)` or `2**p` with a parameter `p`
+    made a linear row nonlinear and a convex one unproven, and the model went to the spatial search. They are read as the
+    numbers they are.
+  - *Array exponents.* `x ** [2, 3]` raised a `TypeError` with `nlp_solver="ipopt"`, with
+    `solver="amp"` and in some default solves.
+  - *`discopt.np.linalg.norm`* of a matrix of expressions gave the norm of its entries as a vector for the orders 1, 2
+    and infinity. It is refused.
+  - *Arrays.* `dm.norm` of a number, such as `dm.norm(x[0])`, raised in the solve; it is the absolute value.
+    `dm.stack([dm.sum(x), x @ x])`, `(A @ x).mean()` and `np.max(A @ x)` were refused.
+  - *Rows of a matrix* (wrong certified answers, wrong files). `m.constraint(I, lambda i: M[i] >= 1)` constrained the
+    first entries of the matrix `M` instead of its rows. The Python `.nl` writer, which `block_structure_file=` uses,
+    wrote the row `M[0] >= 1` for its first entry only, and `to_gams` wrote a file that GAMS refuses. A cut term
+    `M[1]` in a callback meant one entry; it is refused.
+  - *Sums that broadcast* (wrong certified answers in disjunctions and outside the default route). The linear and quadratic
+    readers counted a scalar or a row in `dm.sum(X + y)` or `dm.sum(X + x)` once instead of once for each entry
+    of `X`. With `dm.sum(X + y) >= 3` in a disjunct the answer was -4.5 instead of -9.5.
+  - *Sums of arrays.* `dm.sum([x, X])` had no known shape, so most disjunctions, `dm.maximum` and
+    `dm.stack` refused it or raised in the solve.
+  - *Index arrays.* `x[[0, 2]]`, a mask or a `range` kept a model away from the Rust solver, and
+    `solver="rust"` refused it. An index that numpy refuses, such as `x[np.array([0, 3])]` of three entries, was read as
+    another entry; it raises `IndexError`.
+  - *GAMS bounds* (wrong files). `to_gams` wrote the bounds of a square matrix as `X.lo(s1, s1)`, which sets the
+    diagonal only.
+  - *MPS files* (wrong certified answers). The right-hand side of a second `N` row was subtracted from the objective.
+  - *Pyomo.* `from_pyomo_gdp` left a `BooleanVar` free when its associated binary was fixed.
+  - *Saved results.* `last_iterate`, `incumbent_verification_failed`, `root_bound`, `solver_stats` and six more fields were
+    missing from result files and from `discopt solve` through the daemon.
+  - *Decomposition.* `solve_benders`, `solve_gbd` and `solve_lagrangian` ignored a misspelt option such as
+    `time_limt=5`. `mark_coupling` of a list or of a name that no row has marked nothing, without a word. All raise now.
+  - *`abs`, `max` and `min`.* Local solves do not converge at a kink, so a convex model with such terms ended in
+    a spatial search: 6 to 12 s for a lasso of five variables, or no certificate. Such terms are now written as linear rows
+    where that is exact. Of 160 random models 159 instead of 137 are certified within 10 s, in 31 instead of 670 s.
+    This is an exact form and no smoothing. `DISCOPT_KINK_EPIGRAPH=0` gives the older one.
+  - *Multipliers.* A solve lost all of them when `add_linear_constraints` rows stood beside other rows, or when a
+    kink lay at the solution.
+  - *What `dm.stack` returns* was refused by `dm.sum`, `dm.prod`, `dm.norm`, `dm.maximum`, `dm.minimum` and all functions of
+    one argument.
+  - *Rows of `add_linear_constraints`.* `solver="amp"` and `solver="sgo"` ended with no point, or with one that they could not
+    certify, on models that they solve when the same rows are written as expressions. The proof of infeasibility that precedes
+    every solver, `differentiable_solve` and the NLP-based heuristics did not count these rows either.
+  - *Sensitivities.* `result.gradient(p)` raised, or was wrong, on a model with such rows.
+  - *Registered functions.* A model with a term of `dm.register_function` was kept from the Rust solver. On the family the
+    feature was made for that took 6 to 80 times as long as the same terms unnamed, and a model of five variables lost its
+    certificate at 20 s. The Rust solver now gets it, and naming a term costs nothing.
+  - *Reading GAMS* (wrong models). `a**b**c` was read as `a**(b**c)`. GAMS evaluates it from left to right.
+  - *SymPy.* It was not told that `softplus`, `sigmoid`, `log1p` and four more functions are real, so `abs(exp(softplus(x)))` came back
+    with a `re()` that discopt refuses.
+  - *Differential equations.* `extract_solution`, `state_at` and `least_squares` raised for algebraic variables and controls, or
+    paired their values with the times of the states. The time that a right-hand side receives can now be used in `np.sin(t)` and
+    `np.interp`. `set_second_order_ode` with further first-order states raised a `KeyError`.
+  - *Implicit blocks* (wrong optimum). `implicit_full_space` took an input `A @ x` for one number, so its row held
+    for every entry of the product, and the solve certified a point of that smaller set.
+  - *QPLIB* (wrong models). An integer variable that a file fixes at 0 or 1 was built as a free binary variable.
+  - *`fit_trajectories`.* Weights per observation ignored `interpolate=False`. A misspelt state in a `Trajectory` was
+    dropped without a word, which left its initial condition free. `warm_start` refused vector states and paired
+    measurements that were not in order of time with the wrong values.
+  - *`add_linear_objective` and `add_quadratic_objective`* on a scalar variable raised in `solver="rust"`.
+  - *LaTeX.* `(y**2)**3` was printed as `y^{2}^{3}`, which LaTeX refuses, and `x[-1]` as `x_{-1}`.
+  - *Reading models.* `dm.loads` refused every model with a `dm.norm`. `from_nl`, `from_lp` and `from_mps` refused a `Path`.
+  - *IIS.* `compute_iis(include_integrality=True)` refused a model for its nonlinear objective, on which the
+    answer does not depend.
+  - *Declared blocks.* `set_block` was passed over in silence for a continuous model whose rows are all scalar:
+    the Rust solver answered it, whose local solve takes no blocks. Such a model keeps the route that uses them.
 - **Nonconvex models that the Rust crate left open and the earlier route proved (#2925).** Of 24 such MINLPLib models
   20 are certified again at 30 s, and 1 was before. Models with a variable that has no bound got no lower bound at all, proofs were
   withdrawn because a point used up the row tolerance, and a constant objective, which asks for a point only, was searched

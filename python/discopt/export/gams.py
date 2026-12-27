@@ -24,6 +24,7 @@ from pathlib import Path
 
 import numpy as np
 
+from discopt._flat_index import flat_index_in_shape
 from discopt.constants import DEFAULT_VARIABLE_BOUND, bound_is_open
 from discopt.export import _arrays
 from discopt.export._common import (
@@ -313,24 +314,22 @@ class _GamsWriter:
 
     def _generate_sets(self, lines: list[str]):
         """Generate GAMS Set declarations from variable shapes."""
-        # Track unique dimension sizes to avoid duplicate sets
-        dim_sets: dict[int, str] = {}  # size -> set_name
+        # One set per dimension size, and a further one for each repeat of the size
+        # within a variable: GAMS reads ``X.lo(s1, s1) = 0`` as the diagonal of X.
+        dim_sets: dict[tuple[int, int], str] = {}  # (size, repeat) -> set_name
 
         for var in self._written_vars:
             if var.shape == () or var.shape == (1,):
                 continue
             var_set_info: list[tuple[str, list[str]]] = []
             for dim_idx, dim_size in enumerate(var.shape):
-                if dim_size in dim_sets:
-                    set_name = dim_sets[dim_size]
-                    elems = [str(k + 1) for k in range(dim_size)]
-                else:
+                key = (dim_size, var.shape[:dim_idx].count(dim_size))
+                elems = [str(k + 1) for k in range(dim_size)]
+                if key not in dim_sets:
                     self._set_counter += 1
-                    set_name = self._new_name(f"s{self._set_counter}", "s")
-                    elems = [str(k + 1) for k in range(dim_size)]
-                    dim_sets[dim_size] = set_name
-                    elem_str = ", ".join(elems)
-                    lines.append(f"Set {set_name} / {elem_str} /;")
+                    dim_sets[key] = self._new_name(f"s{self._set_counter}", "s")
+                    lines.append(f"Set {dim_sets[key]} / {', '.join(elems)} /;")
+                set_name = dim_sets[key]
                 var_set_info.append((set_name, elems))
             self._var_sets[var.name] = var_set_info
 
@@ -600,23 +599,7 @@ class _GamsWriter:
         """
         if not isinstance(expr.base, Variable):
             return None
-        idx = expr.index
-        if isinstance(idx, int):
-            return idx if 0 <= idx < expr.base.size else None
-        if isinstance(idx, tuple) and all(isinstance(i, int) for i in idx):
-            shape = expr.base.shape
-            if len(idx) != len(shape):
-                return None
-            flat = 0
-            for dim, i in enumerate(idx):
-                if not 0 <= i < shape[dim]:
-                    return None
-                stride = 1
-                for d2 in range(dim + 1, len(shape)):
-                    stride *= shape[d2]
-                flat += i * stride
-            return flat
-        return None
+        return flat_index_in_shape(expr.index, expr.base.shape)
 
     def _flat_index_ref(self, gidx: int) -> str:
         """Render flat variable index ``gidx`` as a GAMS variable/element reference.
@@ -885,6 +868,11 @@ class _GamsWriter:
 
         if isinstance(expr, IndexExpression):
             base = self._expr_to_gams(expr.base)
+            slot = self._resolve_var_index(expr)
+            if slot is not None and isinstance(expr.base, Variable):
+                if expr.base.name not in self._var_sets:
+                    return base  # declared without a set: one element
+                return f"{base}({self._element_label(expr.base, slot)})"
             # GAMS is 1-based and requires quoted set labels for concrete element
             # references (f_pipe('1'), not f_pipe(1)). Symbolic indices (set/alias
             # names from a loop) are emitted bare via _expr_to_gams.

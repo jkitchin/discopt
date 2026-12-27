@@ -27,6 +27,8 @@ refused rather than guessed.
 
 from __future__ import annotations
 
+import functools
+import math
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -35,6 +37,25 @@ from discopt.modeling.core import IndexExpression, Variable
 
 if TYPE_CHECKING:
     from discopt.modeling.core import Expression, Model
+
+
+@functools.lru_cache(maxsize=16)
+def _slots_of(shape: tuple[int, ...]) -> np.ndarray:
+    slots = np.arange(math.prod(shape)).reshape(shape)
+    slots.flags.writeable = False
+    return slots
+
+
+def slots_picked(index: Any, shape: tuple[int, ...]) -> np.ndarray:
+    """The C-order slots that ``a[index]`` picks out of an array ``a`` of ``shape``, in
+    the shape of ``a[index]``. An index numpy refuses raises numpy's own error."""
+    return np.asarray(_slots_of(shape)[index])
+
+
+def gathered_slots(index: Any, shape: tuple[int, ...]) -> tuple[list[int], tuple[int, ...]]:
+    """:func:`slots_picked` as ``(slots, result shape)``, for the Rust model."""
+    picked = slots_picked(index, shape)
+    return picked.ravel().tolist(), picked.shape
 
 
 def declared_var_offset(model: Model, target: Variable) -> int | None:

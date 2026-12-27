@@ -155,9 +155,9 @@ def _lyophilization_gdp():
         b.flux_pos = pyo.Constraint(b.t, rule=lambda blk, tau: blk.Pw[tau] >= P_ch)
         b.S_ode = pyo.Constraint(
             b.t,
-            rule=lambda blk, tau: pyo.Constraint.Skip
-            if tau == 0
-            else blk.dS[tau] == blk.dur * blk.dSdt[tau],
+            rule=lambda blk, tau: (
+                pyo.Constraint.Skip if tau == 0 else blk.dS[tau] == blk.dur * blk.dSdt[tau]
+            ),
         )
 
         def t_ode(blk, zi, tau):
@@ -222,20 +222,24 @@ def _lyophilization_gdp():
         )
         m.pol[s, "temp_hold"].eq = pyo.Constraint(
             b.t,
-            rule=lambda _, tau, blk=b: pyo.Constraint.Skip
-            if tau == 0
-            else blk.T[n_z - 1, tau] == blk.T[n_z - 1, 0.0],
+            rule=lambda _, tau, blk=b: (
+                pyo.Constraint.Skip if tau == 0 else blk.T[n_z - 1, tau] == blk.T[n_z - 1, 0.0]
+            ),
         )
     m.pol_choice = Disjunction(m.stages, rule=lambda mod, s: [mod.pol[s, p] for p in mod.policies])
     m.link_h = pyo.Constraint(
         m.stages,
-        rule=lambda mod, s: mod.pol[s, "max_heat"].binary_indicator_var
-        == sum(mod.tr[k].binary_indicator_var for k in range(s, S_stages + 1)),
+        rule=lambda mod, s: (
+            mod.pol[s, "max_heat"].binary_indicator_var
+            == sum(mod.tr[k].binary_indicator_var for k in range(s, S_stages + 1))
+        ),
     )
     m.link_t = pyo.Constraint(
         m.stages,
-        rule=lambda mod, s: mod.pol[s, "temp_hold"].binary_indicator_var
-        == sum(mod.tr[k].binary_indicator_var for k in range(0, s)),
+        rule=lambda mod, s: (
+            mod.pol[s, "temp_hold"].binary_indicator_var
+            == sum(mod.tr[k].binary_indicator_var for k in range(0, s))
+        ),
     )
     m.obj = pyo.Objective(expr=m.t_total, sense=pyo.minimize)
     return m

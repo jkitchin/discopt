@@ -301,7 +301,7 @@ impl Reader<'_> {
                         let all: Vec<String> = all.iter().map(usize::to_string).collect();
                         all.join(",")
                     }
-                    IndexSpec::Multi(_) => MORE.into(),
+                    IndexSpec::Multi(_) | IndexSpec::Gather { .. } => MORE.into(),
                 };
                 Text::atom(format!("{base}[{index}]"))
             }

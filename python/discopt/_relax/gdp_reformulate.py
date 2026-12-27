@@ -17,6 +17,7 @@ original model is returned unchanged (zero overhead).
 from __future__ import annotations
 
 import contextvars
+import dataclasses
 import functools
 import math
 import warnings
@@ -28,7 +29,7 @@ import numpy as np
 from discopt._flat_index import resolve_element
 from discopt._relax._numeric import FLOAT_EPS, ROUNDOFF_OPS, is_effectively_finite
 from discopt._relax.function_domains import CLOSED_DOMAINS
-from discopt._relax.model_utils import variable_range
+from discopt._relax.model_utils import is_scalar_constant, variable_range
 from discopt.modeling.core import (
     _BLOCK_ROWS,
     _SELECT_ONE_ROWS,
@@ -71,6 +72,8 @@ from discopt.modeling.core import (
     carry_validation_guards,
 )
 from discopt.mpec import carry_complementarities
+
+from .scalarize import has_array_operation, scalar_elements, static_shape, written_out
 
 _DEFAULT_BIG_M = 1e4
 
@@ -2376,44 +2379,23 @@ def _bound_expression(
                 return memo.put_bound(expr, (min(quotients), max(quotients)))
             return memo.put_bound(expr, (-np.inf, np.inf))
         elif expr.op == "**":
-            fixed = isinstance(expr.right, Constant)
-            if memo.read_parameters and not fixed and np.isfinite(right_lo):
+            powers = None
+            if isinstance(expr.right, Constant):
+                powers = np.asarray(expr.right.value, dtype=np.float64)
+            elif memo.read_parameters and np.isfinite(right_lo) and np.isfinite(right_hi):
                 # An exponent that is a Parameter reads as its value, as a Constant.
-                fixed = right_lo == right_hi and _parameter_value(expr.right) is not None
-            if fixed:
-                p = right_lo
-                if p == int(p) and p > 0:
-                    p_int = int(p)
-                    # #1520: float64 power, so an overflow is a signed inf (a
-                    # valid, looser endpoint) rather than Python's OverflowError.
-                    with np.errstate(over="ignore"):
-                        vals = [
-                            float(np.float64(left_lo) ** p_int),
-                            float(np.float64(left_hi) ** p_int),
-                        ]
-                    if p_int % 2 == 0 and left_lo < 0 < left_hi:
-                        # Even power over a base that straddles 0: x^p is not
-                        # monotone here — its interior minimum is at x=0
-                        # (value 0), which the endpoint evaluations miss.
-                        # The rigorous range is [0, max(lb^p, ub^p)]
-                        # (C-34/FR-1). This generalizes the p==2 case that
-                        # previously handled only the quadratic straddle;
-                        # p>=4 formerly fell to the endpoint-only path below
-                        # and under-approximated the range → invalid box →
-                        # false certified optimum.
-                        return memo.put_bound(expr, (0.0, max(vals)))
-                    # Odd power (monotone on any interval) or one-signed even
-                    # power (monotone on that interval): the range is spanned
-                    # by the endpoints.
-                    return memo.put_bound(expr, (min(vals), max(vals)))
-                frac = _fractional_power_bounds(left_lo, left_hi, p)
-                if frac is not None:
-                    return memo.put_bound(expr, frac)
-            if memo.array_reductions:
-                return memo.put_bound(
-                    expr, _gdp_power_bounds((left_lo, left_hi), (right_lo, right_hi), fixed)
-                )
-            return memo.put_bound(expr, (-np.inf, np.inf))
+                powers = _parameter_value(expr.right)
+            rest = memo.array_reductions
+            if powers is None or not powers.size:
+                both = (-np.inf, np.inf)
+                if rest:
+                    both = _gdp_power_bounds((left_lo, left_hi), (right_lo, right_hi), False)
+                return memo.put_bound(expr, both)
+            # An array holds one power per entry, and the interval must hold them all.
+            ranges = [
+                _fixed_power_bounds((left_lo, left_hi), float(p), rest) for p in np.unique(powers)
+            ]
+            return memo.put_bound(expr, (min(r[0] for r in ranges), max(r[1] for r in ranges)))
 
     if isinstance(expr, UnaryOp):
         arg_lo, arg_hi = _bound_expression(expr.operand, model, memo)
@@ -2456,6 +2438,13 @@ def _bound_expression(
             return memo.put_bound(expr, (-arg_hi, -arg_lo))
 
         if memo.array_reductions:
+            if len(expr.args) == 1 and (
+                expr.func_name == "prod" or expr.func_name.startswith("norm")
+            ):
+                # A reduction: the range of its value depends on how many entries it has.
+                from discopt._relax.convexity.interval_eval import evaluate_interval
+
+                return memo.put_bound(expr, _outward(evaluate_interval(expr, model)))
             boxes = [_bound_expression(a, model, memo) for a in expr.args]
             return memo.put_bound(expr, _gdp_function_bounds(expr, boxes))
 
@@ -2531,9 +2520,8 @@ def _gdp_function_bounds(
     outward-rounded interval library the convexity certificates use.
 
     ``boxes`` holds one interval per argument, enclosing every entry of an array
-    argument. That is enough for a function applied entry by entry; a reduction
-    (``prod``, a norm) also needs its entry count and stays unbounded, as does an
-    argument box that is empty or not a number.
+    argument. That is enough for a function applied entry by entry. An argument box that
+    is empty or not a number stays unbounded.
     """
     from discopt._relax.convexity.interval import Interval
     from discopt._relax.convexity.interval_eval import function_interval
@@ -2542,6 +2530,34 @@ def _gdp_function_bounds(
         return (-np.inf, np.inf)
     box = function_interval(expr.func_name, [Interval.from_bounds(lo, hi) for lo, hi in boxes])
     return (-np.inf, np.inf) if box is None else _outward(box)
+
+
+def _fixed_power_bounds(base: tuple[float, float], p: float, rest: bool) -> tuple[float, float]:
+    """``b ** p`` for one known ``p`` and ``b`` in ``base``; ``rest``: also by the rules
+    of :func:`_gdp_power_bounds`."""
+    lo, hi = base
+    if np.isfinite(p) and p == int(p) and p > 0:
+        p_int = int(p)
+        # #1520: float64 power, so an overflow is a signed inf (a valid, looser
+        # endpoint) rather than Python's OverflowError.
+        with np.errstate(over="ignore"):
+            vals = [float(np.float64(lo) ** p_int), float(np.float64(hi) ** p_int)]
+        if p_int % 2 == 0 and lo < 0 < hi:
+            # Even power over a base that straddles 0: x^p is not monotone here --
+            # its interior minimum is at x=0 (value 0), which the endpoint
+            # evaluations miss. The rigorous range is [0, max(lb^p, ub^p)]
+            # (C-34/FR-1). This generalizes the p==2 case that previously handled
+            # only the quadratic straddle; p>=4 formerly fell to the endpoint-only
+            # path below and under-approximated the range -> invalid box -> false
+            # certified optimum.
+            return 0.0, max(vals)
+        # Odd power (monotone on any interval) or one-signed even power (monotone on
+        # that interval): the range is spanned by the endpoints.
+        return min(vals), max(vals)
+    frac = _fractional_power_bounds(lo, hi, p)
+    if frac is not None:
+        return frac
+    return _gdp_power_bounds(base, (p, p), True) if rest else (-np.inf, np.inf)
 
 
 def _gdp_power_bounds(
@@ -2822,7 +2838,7 @@ def _bound_error(
                     )
                 ),
             )
-        if expr.op == "**" and isinstance(expr.right, Constant):
+        if expr.op == "**" and is_scalar_constant(expr.right):
             p = float(expr.right.value)
             if p == int(p) and p > 0:
                 p_int = int(p)
@@ -3438,6 +3454,7 @@ def _reformulate_disjunction_hull(
         New variables and constraints.
     """
     _require_supported_semantics(dc)
+    dc = _hull_entry_rows(dc)
     n_disjuncts = len(dc.disjuncts)
     new_vars: list[Variable] = []
     new_cons: list[Constraint] = []
@@ -4641,6 +4658,32 @@ def _conic_hull_body(
     return cone
 
 
+def _hull_entry_rows(dc: _DisjunctiveConstraint) -> _DisjunctiveConstraint:
+    """*dc* in the form the hull takes apart: no sum, matrix product or element of a
+    composite array in a body, and one row per entry of a nonlinear array body.
+
+    An array body that is linear and has none of them stays one row. A nested
+    disjunction is left to its own hull call.
+    """
+
+    def rows(con: Constraint) -> list[Constraint]:
+        elements = [con.body]
+        if static_shape(con.body) != () and (
+            has_array_operation(con.body) or not _is_linear(con.body)
+        ):
+            elements = scalar_elements(con.body) or elements
+        bodies = [written_out(e) for e in elements]
+        if len(bodies) == 1 and bodies[0] is con.body:
+            return [con]
+        return [Constraint(b, con.sense, con.rhs, con.name) for b in bodies]
+
+    disjuncts = [
+        [r for c in d for r in ([c] if isinstance(c, _DisjunctiveConstraint) else rows(c))]
+        for d in dc.disjuncts
+    ]
+    return dataclasses.replace(dc, disjuncts=disjuncts)
+
+
 class HullVariableCoverageError(ValueError):
     """A disjunct body holds a variable the hull walkers cannot see.
 
@@ -4990,7 +5033,10 @@ def _hull_linear_substitute(
         if isinstance(expr.base, Variable) and expr.base.name in var_map:
             new_base = var_map[expr.base.name]
             return IndexExpression(new_base, expr.index)
-        return expr
+        if isinstance(expr.base, Variable):
+            return expr
+        # ``(x + y)[0]``
+        return IndexExpression(_hull_linear_substitute(expr.base, var_map, y_k), expr.index)
     if isinstance(expr, BinaryOp):
         if expr.op in ("+", "-"):
             new_left = _hull_linear_substitute(expr.left, var_map, y_k)
@@ -5081,6 +5127,8 @@ def _is_linear(expr: Expression) -> bool:
     # whether its operand needs a lift, at build time, outside any solve-time
     # recursion gate. The predicate is "every node reached passes its local test",
     # so the visiting order cannot change the answer.
+    from discopt.modeling.core import Parameter
+
     stack = [expr]
     seen: set[int] = set()
     while stack:
@@ -5088,7 +5136,12 @@ def _is_linear(expr: Expression) -> bool:
         if id(node) in seen:
             continue
         seen.add(id(node))
-        if isinstance(node, (Variable, Constant, IndexExpression)):
+        if isinstance(node, (Variable, Constant)):
+            continue
+        if isinstance(node, IndexExpression):
+            # An element of ``exp(x)`` is as nonlinear as ``exp(x)``.
+            if not isinstance(node.base, (Variable, Constant, Parameter)):
+                stack.append(node.base)
             continue
         if isinstance(node, UnaryOp):
             if node.op not in ("neg", "-"):

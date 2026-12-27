@@ -114,6 +114,7 @@ def _vertex_optimum(L, U, a, b, w, K):
     return best
 
 
+@pytest.mark.usefixtures("other_routes")  # the tree that has the envelope
 @pytest.mark.parametrize("k", [4, 7])
 def test_separable_concave_knapsack_is_certified_at_the_optimum(k):
     L, U, a, b, w, K = list(_instances(k + 1, 6, 3))[k]

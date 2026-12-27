@@ -15,6 +15,8 @@
 //!   1998), `sqrt(4 q / k + (y - z)^2) <= y + z`. The set is the same and the function is
 //!   convex. Other quadratic rows with one negative eigenvalue ([`crate::cones`]) only
 //!   where that makes the whole model convex: the spatial search does better without.
+//! - A `max` or `min` with a nonlinear piece, as a column with a row per piece
+//!   ([`crate::kinks`]).
 //!
 //! The arithmetic is exact but for two things in the terms with logarithms: `log k` of a
 //! number is a floating-point value, and what decimal data leave where they should cancel
@@ -27,9 +29,11 @@
 //! The points found are judged on the model as it was given.
 
 use crate::cones::{self, Known};
+use crate::kinks::as_columns;
 use crate::logic::{implied_bounds, Lowered};
 use crate::poly::{exact, Monomial, Poly};
 use discopt_core::bnb::point_check::operands;
+use discopt_core::bnb::spatial_solve::{Solution, SolveOptions};
 use discopt_core::clock;
 use discopt_core::clock::Instant;
 use discopt_core::expr::{
@@ -39,6 +43,7 @@ use discopt_core::expr::{
 use num_rational::BigRational;
 use num_traits::{One, Signed, ToPrimitive, Zero};
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
 /// The most a body may change by coefficients left out because decimal data did not
 /// cancel exactly, as in `8.9 + 1.5 - 10.4`.
@@ -125,6 +130,8 @@ pub(crate) struct Rewritten {
     carriers: Vec<(usize, usize)>,
     /// How far the objective as written may be from the given one.
     off: f64,
+    /// What each of the columns after the given ones stands for in the model as given.
+    kinks: Vec<ExprId>,
 }
 
 impl Rewritten {
@@ -142,8 +149,9 @@ impl Rewritten {
         if model.variables.iter().any(|v| v.size != 1) {
             return None;
         }
-        let mut out = model.clone();
-        let mut changed = quotients(&mut out);
+        let (mut out, kinks) =
+            as_columns(model, deadline).unwrap_or_else(|| (model.clone(), Vec::new()));
+        let mut changed = quotients(&mut out) || !kinks.is_empty();
         let bounds = implied_bounds(&out, deadline);
         let roots: Vec<ExprId> = std::iter::once(out.objective)
             .chain(out.constraints.iter().map(|c| c.body))
@@ -214,11 +222,29 @@ impl Rewritten {
             lowered: Lowered::rewritten(model.clone(), out),
             carriers,
             off: off[0],
+            kinks,
         })
     }
 
     pub(crate) fn model(&self) -> &ModelRepr {
         self.lowered.model()
+    }
+
+    /// `opts` for [`Self::model`]: the caller's points with the columns it does not have.
+    pub(crate) fn with_points(&self, opts: SolveOptions) -> SolveOptions {
+        if self.kinks.is_empty() {
+            return opts;
+        }
+        let (base, kinks) = (Arc::new(self.lowered.base().clone()), self.kinks.clone());
+        let to = move |x: &[f64]| {
+            let more = kinks.iter().map(|&id| base.evaluate_expr(id, x));
+            x.iter().copied().chain(more).collect::<Vec<f64>>()
+        };
+        SolveOptions {
+            start: opts.start.map(|x| to(&x)),
+            finder: opts.finder.map(|f| f.then(to)),
+            ..opts
+        }
     }
 
     /// How far below `b`, or above it for a maximum, a bound `b` of the model as given is one
@@ -234,10 +260,10 @@ impl Rewritten {
     /// [`Lowered::judge`], with each carrier at the value its equation gives it.
     pub(crate) fn judge(
         &self,
-        mut found: discopt_core::bnb::spatial_solve::Solution,
-        opts: &discopt_core::bnb::spatial_solve::SolveOptions,
+        mut found: Solution,
+        opts: &SolveOptions,
         deadline: Option<Instant>,
-    ) -> discopt_core::bnb::spatial_solve::Solution {
+    ) -> Solution {
         if let Some(x) = &mut found.x {
             carry(self.lowered.base(), &self.carriers, x);
         }

@@ -412,6 +412,9 @@ class _Run:
         self.model, self.name = model, name
         self.t0 = time.perf_counter()
         self.deadline = _deadline(time_limit)
+        # The heuristics read the rows in ``_constraints``: without those of
+        # ``add_linear_constraints`` they proposed points that the check refuses.
+        model._materialize_builder_linear_rows()
         self.options = dict(options)
         self.evaluator = _evaluator(model)
         self.backend = _backend(self.options)

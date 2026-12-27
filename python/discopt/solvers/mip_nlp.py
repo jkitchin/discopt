@@ -403,7 +403,14 @@ def _answering_lp_engine(result: SolveResult, solver_module: Any) -> str:
     return str(solver_module._lp_backend())
 
 
-def _unlift_result(result: SolveResult, source: Model, lifted: Model) -> SolveResult:
+def _unlift_result(
+    result: SolveResult,
+    source: Model,
+    lifted: Model,
+    *,
+    gap_tolerance: float,
+    abs_gap_tol: float | None = None,
+) -> SolveResult:
     """Map a result on the nonsmooth-lifted model back to *source* (#1501).
 
     The lifting is exact (:mod:`discopt._relax.nonsmooth_lift`), so the lifted
@@ -411,8 +418,10 @@ def _unlift_result(result: SolveResult, source: Model, lifted: Model) -> SolveRe
     projected onto *source*'s columns, re-verified on *source* independently, and
     its objective re-evaluated there: with only ``t >= |u|`` required, the lifted
     objective at a point is an upper estimate (min) of the source objective at the
-    same point. Multipliers and KKT data describe the lifted rows and are dropped
-    rather than misattributed.
+    same point. A source objective that is worse than the lifted one shows a term that
+    was lifted the wrong way; the bound still holds, but *optimal* is not kept unless the
+    two are within ``gap_tolerance`` or ``abs_gap_tol``. Multipliers and KKT data describe
+    the lifted rows and are dropped rather than misattributed.
     """
     import logging
     import warnings
@@ -441,7 +450,7 @@ def _unlift_result(result: SolveResult, source: Model, lifted: Model) -> SolveRe
     maximize = source._objective is not None and source._objective.sense == ObjectiveSense.MAXIMIZE
     if not check.ok or check.objective is None:
         msg = (
-            "MIP-NLP (nonsmooth lifting, #1501): the lifted model's incumbent does not "
+            "nonsmooth lifting (#1501): the lifted model's incumbent does not "
             f"verify on the declared model ({check.reason}); it is dropped and the "
             "result is not certified"
         )
@@ -456,11 +465,13 @@ def _unlift_result(result: SolveResult, source: Model, lifted: Model) -> SolveRe
             result.status = "no_feasible_point"
         return result
     obj = float(check.objective)
+    slack = 1e-6 + 1e-7 * max(1.0, abs(obj))
+    said = result.objective
+    lost = 0.0 if said is None else (float(said) - obj if maximize else obj - float(said))
     result.x = x_src
     result.objective = obj
     if result.bound is not None:
         bound = float(result.bound)
-        slack = 1e-6 + 1e-7 * max(1.0, abs(obj))
         passes = bound < obj - slack if maximize else bound > obj + slack
         if passes:
             # A valid bound never passes a verified point. The two come from
@@ -468,7 +479,7 @@ def _unlift_result(result: SolveResult, source: Model, lifted: Model) -> SolveRe
             # certificate -- and the bound -- rather than publish an incumbent
             # past its own bound.
             msg = (
-                f"MIP-NLP (nonsmooth lifting, #1501): bound {bound!r} passes the verified "
+                f"nonsmooth lifting (#1501): bound {bound!r} passes the verified "
                 f"objective {obj!r}; neither the bound nor a certificate is reported"
             )
             logging.getLogger(__name__).warning(msg)
@@ -489,6 +500,21 @@ def _unlift_result(result: SolveResult, source: Model, lifted: Model) -> SolveRe
         from discopt.solvers._gap import reported_gap
 
         result.gap = reported_gap(obj, bound)  # #1585: the one SolveResult.gap formula
+    if lost > slack and result.status == "optimal":
+        from discopt.solver import _DEFAULT_ABS_GAP_TOL, _gap_values_converged
+
+        ub, lb = (obj, result.bound) if not maximize else (result.bound, obj)
+        within = _DEFAULT_ABS_GAP_TOL if abs_gap_tol is None else abs_gap_tol
+        if ub is None or lb is None or not _gap_values_converged(ub, lb, gap_tolerance, within):
+            msg = (
+                f"nonsmooth lifting (#1501): the declared model's objective {obj!r} is worse "
+                f"than the lifted model's {said!r}, which leaves a gap to the bound; the "
+                "result is not certified"
+            )
+            logging.getLogger(__name__).warning(msg)
+            warnings.warn(msg, RuntimeWarning, stacklevel=3)
+            result.gap_certified = False
+            result.status = "feasible"
     return result
 
 
@@ -933,6 +959,7 @@ def _solve_mip_nlp_body(
             lifted = _get_transformation("nonsmooth.epigraph").apply(model)
             if lifted is not model:
                 from discopt._relax.nonsmooth_lift import complete_lifted_point
+                from discopt.solvers._gap import requested_abs_gap
 
                 lifted_x0 = (
                     None if initial_point is None else complete_lifted_point(lifted, initial_point)
@@ -948,7 +975,13 @@ def _solve_mip_nlp_body(
                     initial_point=lifted_x0,
                     **kwargs,
                 )
-                return _unlift_result(inner, model, lifted)
+                return _unlift_result(
+                    inner,
+                    model,
+                    lifted,
+                    gap_tolerance=gap_tolerance,
+                    abs_gap_tol=requested_abs_gap(),
+                )
 
         if (
             profile == "shot"

@@ -215,6 +215,7 @@ def _tagged(m) -> int:
     return n
 
 
+@pytest.mark.usefixtures("other_routes")  # the tree that has the envelope
 @pytest.mark.parametrize("how", ["clone", "deepcopy", "pickle"])
 def test_a_registered_atom_keeps_its_envelope_through_a_copy(how):
     """Before: the copy duplicated the registration, ``atom_of``'s identity check

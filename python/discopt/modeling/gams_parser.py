@@ -1852,7 +1852,8 @@ class _Parser:
     # depth is the nesting of calls in the source, not the number of terms.
 
     _CMP_OPS = frozenset(("<", ">", "<=", ">=", "=", "<>"))
-    # Binary precedence; ``**`` is right-associative. A prefix sign binds
+    # Binary precedence. Operators on one level are evaluated from left to right,
+    # ``**`` included: ``a**b**c`` is ``(a**b)**c`` in GAMS. A prefix sign binds
     # tighter than ``*`` and looser than ``**`` (``-a**b`` is ``-(a**b)``,
     # ``-a*b`` is ``(-a)*b``).
     _BIN_PREC = {"+": 2, "-": 2, "*": 3, "/": 3, "**": 5, **{op: 1 for op in _CMP_OPS}}
@@ -1888,13 +1889,8 @@ class _Parser:
 
         def push_binary(op: str) -> None:
             p = self._BIN_PREC[op]
-            right_assoc = op == "**"
-            while ops and ops[-1][0] != "(":
-                q = prec(ops[-1])
-                if q > p or (q == p and not right_assoc):
-                    reduce_top()
-                else:
-                    break
+            while ops and ops[-1][0] != "(" and prec(ops[-1]) >= p:
+                reduce_top()
             ops.append(("bin", op))
 
         while True:

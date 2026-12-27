@@ -11,6 +11,7 @@ import discopt.modeling as dm
 import numpy as np
 import pytest
 from discopt._rust import PyModelRepr, model_to_repr
+from discopt.modeling.core import IndexExpression
 from discopt.modeling.examples import (
     example_parametric,
     example_pooling_haverly,
@@ -668,6 +669,8 @@ class TestSliceIndexing:
         """A zero step is invalid (matches Python's `slice` behavior)."""
         m = dm.Model("step_zero")
         a = m.continuous("a", shape=(4,), lb=0, ub=10)
-        m.minimize(dm.sum(a[::0]))
+        with pytest.raises(ValueError, match="step cannot be zero"):
+            a[::0]
+        m.minimize(dm.sum(IndexExpression(a, slice(None, None, 0))))
         with pytest.raises(ValueError, match="step cannot be zero"):
             model_to_repr(m)

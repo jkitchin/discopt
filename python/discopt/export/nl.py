@@ -42,6 +42,7 @@ from typing import Any, Optional, Union, cast
 
 import numpy as np
 
+from discopt._flat_index import flat_index_in_shape
 from discopt.constants import bound_is_open
 from discopt.export import _arrays
 from discopt.export._common import (
@@ -596,26 +597,18 @@ class _NLWriter:
     # ── Build flat variable map ──
 
     def _build_var_map(self):
-        """Build flat variable index map. Continuous vars first, then discrete."""
-        continuous: list[tuple[Variable, int]] = []
-        binary: list[tuple[Variable, int]] = []
-        integer: list[tuple[Variable, int]] = []
+        """Build the flat index map in declaration order, as the Rust writer does.
+
+        :meth:`_reorder_vars_canonical` groups the variables and keeps this order within a
+        group. A sort by type here put a nonlinear binary ahead of an integer declared before
+        it, and :func:`nl_column_order` refused every such model.
+        """
 
         for var in self.model._variables:
             size = max(1, int(np.prod(var.shape)))
             for elem in range(size):
-                entry = (var, elem)
-                if var.var_type == VarType.BINARY:
-                    binary.append(entry)
-                elif var.var_type == VarType.INTEGER:
-                    integer.append(entry)
-                else:
-                    continuous.append(entry)
-
-        self._flat_vars = continuous + binary + integer
+                self._flat_vars.append((var, elem))
         self._n_total = len(self._flat_vars)
-        self._n_binary = len(binary)
-        self._n_integer = len(integer)
 
         for idx, (var, elem) in enumerate(self._flat_vars):
             self._var_index[(var.name, elem)] = idx
@@ -1241,22 +1234,9 @@ class _NLWriter:
         """Resolve x[i] or x[i,j] to a flat variable index."""
         if not isinstance(expr.base, Variable):
             return None
-        var = expr.base
-        idx = expr.index
-        if isinstance(idx, tuple):
-            # Multi-dimensional: flatten to row-major
-            flat = 0
-            for dim, i in enumerate(idx):
-                if not isinstance(i, int):
-                    return None
-                stride = 1
-                for d2 in range(dim + 1, len(var.shape)):
-                    stride *= var.shape[d2]
-                flat += i * stride
-            return self._var_index.get((var.name, flat))
-        if isinstance(idx, int):
-            return self._var_index.get((var.name, idx))
-        return None
+        # ``None`` for ``M[0]`` of a matrix: that is a row, not the element 0.
+        slot = flat_index_in_shape(expr.index, expr.base.shape)
+        return None if slot is None else self._var_index.get((expr.base.name, slot))
 
     # ── Header (10 mandatory lines) ──
 

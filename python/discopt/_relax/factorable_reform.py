@@ -81,6 +81,8 @@ from .gdp_reformulate import (
     _is_linear,
     bound_expression_error,
 )
+from .model_utils import is_scalar_constant
+from .scalarize import scalar_elements, static_shape
 from .term_classifier import (
     DISTRIBUTED_TERMS,
     _affine_atom_key,
@@ -200,7 +202,7 @@ def _liftable_call_power_base(expr: Expression, model: Model) -> tuple[FunctionC
     """
     if not isinstance(expr, BinaryOp) or expr.op != "**":
         return None
-    if not isinstance(expr.right, Constant):
+    if not is_scalar_constant(expr.right):
         return None
     exp_val = float(expr.right.value)
     n = int(exp_val)
@@ -453,7 +455,7 @@ def _leaf_index_and_exp(expr: Expression, model: Model):
     if isinstance(expr, (Variable, IndexExpression)):
         idx = _get_flat_index(expr, model)
         return (expr, idx, 1) if idx is not None else None
-    if isinstance(expr, BinaryOp) and expr.op == "**" and isinstance(expr.right, Constant):
+    if isinstance(expr, BinaryOp) and expr.op == "**" and is_scalar_constant(expr.right):
         p = float(expr.right.value)
         if p == int(p) and int(p) >= 1:
             idx = _get_flat_index(expr.left, model)
@@ -614,6 +616,50 @@ class _LiftAbandoned(Exception):
 _LIFT_DEADLINE_STRIDE = 256
 
 
+def _holds_one_value(expr: Expression) -> bool:
+    """Whether *expr* is known to have one element, so that a scalar aux can equal it.
+
+    ``w == exp(x)`` with a scalar ``w`` and a vector ``x`` forces the entries of ``x``
+    to agree.
+    """
+    shape = static_shape(expr)
+    return shape is not None and int(np.prod(shape)) == 1
+
+
+def _elementwise_rows(body: Expression) -> list[Expression]:
+    """*body* as one expression per element when a lift can act on its elements, else
+    ``[body]``.
+
+    The auxes are scalar, so an array body with a nonlinear elementwise node is taken
+    apart first. Any other array body (``A @ x - b``) stays one node.
+    """
+    if static_shape(body) in ((), None):
+        return [body]
+    stack, seen = [body], set()
+    while stack:
+        node = stack.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        if isinstance(node, FunctionCall):
+            break
+        if isinstance(node, BinaryOp):
+            if node.op == "**" or (
+                node.op in ("*", "/")
+                and not isinstance(node.right, Constant)
+                and not (node.op == "*" and isinstance(node.left, Constant))
+            ):
+                break
+            stack.extend((node.left, node.right))
+        elif isinstance(node, UnaryOp):
+            stack.append(node.operand)
+        elif isinstance(node, SumOverExpression):
+            stack.extend(node.terms)
+    else:
+        return [body]
+    return scalar_elements(body) or [body]
+
+
 class _Lifter:
     """Allocates monomial auxiliary variables ``w == leaf**k`` on *model*,
     deduplicating by (flat_index, exponent)."""
@@ -711,6 +757,8 @@ class _Lifter:
         cached = self._cache.get(key)
         if cached is not None:
             return cached
+        if not _holds_one_value(leaf):
+            return None
         pow_expr = BinaryOp("**", leaf, Constant(float(exp)))
         lo, hi = _bound_expression(pow_expr, self.model)
         if not (np.isfinite(lo) and np.isfinite(hi)) or max(abs(lo), abs(hi)) >= _INF_THRESH:
@@ -759,6 +807,8 @@ class _Lifter:
         cached = self._expr_cache.get(key)
         if cached is not None:
             return cached
+        if not _holds_one_value(expr):
+            return None
         lo, hi = _bound_expression(expr, self.model)
         if lb_floor is not None:
             lo = max(lo, lb_floor)
@@ -794,6 +844,8 @@ class _Lifter:
         for ``p > 0``, decreasing for ``p < 0``); the induced box is taken over the
         endpoints in either case.
         """
+        if not _holds_one_value(base_var):
+            return None
         lo = float(np.min(base_var.lb))
         hi = float(np.max(base_var.ub))
         if not (np.isfinite(lo) and np.isfinite(hi)) or lo < 0.0:
@@ -1441,7 +1493,7 @@ def _lift_objective_atoms(expr: Expression, model: Model, lifter: "_Lifter") -> 
     if isinstance(expr, BinaryOp):
         if (
             expr.op == "**"
-            and isinstance(expr.right, Constant)
+            and is_scalar_constant(expr.right)
             and float(expr.right.value) != int(float(expr.right.value))
         ):
             p = float(expr.right.value)
@@ -2211,7 +2263,7 @@ def _scan_for_liftable_fractional_power(
     if isinstance(expr, BinaryOp):
         if (
             expr.op == "**"
-            and isinstance(expr.right, Constant)
+            and is_scalar_constant(expr.right)
             and float(expr.right.value) != int(float(expr.right.value))
             and not _is_simple_power_base(expr.left, model)
             and len(_collect_variables(expr.left)) >= 1
@@ -2857,6 +2909,36 @@ def _rebuild_and_lift(
     # The bulk rows live only in the source's builder; linear, they need no lift.
     rebuilt: list[Constraint] = model._builder_linear_constraints()
     keep_reciprocals = not clear_only and _reciprocal_atoms_enabled()
+
+    def clear(source: Expression, sense: str) -> tuple[Expression, str] | None:
+        """*source* with its denominators cleared, or ``None`` to keep it as it is."""
+        # A row with a quotient of variables is multiplied through by that denominator,
+        # and an atom in it would only become one more factor of the products (ex7_2_3).
+        body = source
+        if keep_reciprocals and not _has_variable_quotient(source):
+            body = _reciprocal_atoms(source, new_model, lifter)
+        body, new_sense = _clear_divisions(body, sense, new_model)
+        # Soundness gate: clearing multiplies the constraint through by the
+        # denominator, which can pull an unbounded linear term into a
+        # nonlinear product (``x4 * D``) that has no valid finite envelope.
+        # Such a cleared relaxation can exclude feasible points and certify a
+        # false infeasibility (gear4). Keep the original quotient in that case.
+        if (body is not source or new_sense != sense) and _has_unbounded_nonlinear_term(
+            body, new_model
+        ):
+            return None
+        return body, new_sense
+
+    def lift(source: Expression, sense: str) -> tuple[Expression, str]:
+        cleared = clear(source, sense)
+        if cleared is None:
+            return source, sense
+        body = _prelift_call_powers(cleared[0], new_model, lifter)
+        body = _prelift_blowup_products(body, new_model, lifter)
+        body = distribute_products(body)
+        body = _lift_objective_atoms(body, new_model, lifter)
+        return _lift_expr(body, new_model, lifter), cleared[1]
+
     for c in model._constraints:
         # #1456 item 2. Wholesale abandonment: ``new_model`` and everything
         # ``lifter`` has built for it are dropped on the floor, and the
@@ -2867,40 +2949,24 @@ def _rebuild_and_lift(
         if not isinstance(c, Constraint):
             rebuilt.append(c)  # pass through anything exotic untouched
             continue
-        # A row with a quotient of variables is multiplied through by that denominator,
-        # and an atom in it would only become one more factor of the products (ex7_2_3).
-        source = c.body
-        if keep_reciprocals and not _has_variable_quotient(source):
-            source = _reciprocal_atoms(source, new_model, lifter)
-        body, sense = _clear_divisions(source, c.sense, new_model)
-        # Soundness gate: clearing multiplies the constraint through by the
-        # denominator, which can pull an unbounded linear term into a
-        # nonlinear product (``x4 * D``) that has no valid finite envelope.
-        # Such a cleared relaxation can exclude feasible points and certify a
-        # false infeasibility (gear4). Keep the original quotient in that case.
-        if (body is not c.body or sense != c.sense) and _has_unbounded_nonlinear_term(
-            body, new_model
-        ):
-            rebuilt.append(c)
-            continue
         if clear_only:
             # Only touch constraints the clearing actually rewrote; leave
             # everything else byte-for-byte identical so convex structure
             # elsewhere is preserved.
-            if body is c.body and sense == c.sense:
+            cleared = clear(c.body, c.sense)
+            if cleared is None or (cleared[0] is c.body and cleared[1] == c.sense):
                 rebuilt.append(c)
             else:
-                rebuilt.append(Constraint(distribute_products(body), sense, c.rhs, c.name))
+                rebuilt.append(
+                    Constraint(distribute_products(cleared[0]), cleared[1], c.rhs, c.name)
+                )
             continue
-        body = _prelift_call_powers(body, new_model, lifter)
-        body = _prelift_blowup_products(body, new_model, lifter)
-        body = distribute_products(body)
-        body = _lift_objective_atoms(body, new_model, lifter)
-        body = _lift_expr(body, new_model, lifter)
-        if body is c.body and sense == c.sense:
+        elements = _elementwise_rows(c.body)
+        lifted = [lift(e, c.sense) for e in elements]
+        if all(body is e and sense == c.sense for e, (body, sense) in zip(elements, lifted)):
             rebuilt.append(c)
         else:
-            rebuilt.append(Constraint(body, sense, c.rhs, c.name))
+            rebuilt.extend(Constraint(body, sense, c.rhs, c.name) for body, sense in lifted)
 
     # Lift the objective too (it may contain a mixed product or a fractional
     # power of a polynomial base); division clearing is meaningless for an

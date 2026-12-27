@@ -925,6 +925,7 @@ def _has_int_square(expr: Expression, implied) -> bool:
         if (
             expr.op == "**"
             and isinstance(expr.right, Constant)
+            and np.ndim(expr.right.value) == 0
             and abs(float(expr.right.value) - 2.0) < 1e-12
         ):
             ref = _scalar_var_ref(expr.left)

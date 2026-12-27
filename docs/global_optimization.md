@@ -281,8 +281,10 @@ If all five are "yes," expect `status="optimal"` with `gap_certified=True`. If o
   an existing name needs `replace=True`, and expressions already built keep the old
   body and lose the atom envelope. `dm.registered_names()` lists what is registered.
   This is the mechanism plugins use to hand the relaxer structure they know and
-  generic factorable reformulation cannot recover (#1248). Only the search in Python knows
-  the atom, so such a model is solved there ({ref}`choosing-the-engine`).
+  generic factorable reformulation cannot recover (#1248).
+  The Python spatial tree uses the envelope (`solver="bb"`, or a call with an option that
+  the Rust search does not have). A default solve goes to the Rust search, which reads the
+  terms of the definition: a named composite costs it nothing, and brings it nothing.
 - **Look at what holds the solve back.** The {doc}`debugger <debugger>` names the term
   that the relaxation loses most on, or the variable without a range, from the solve
   itself.
@@ -330,8 +332,8 @@ MILP (`DISCOPT_LP_ENGINE=highs` runs HiGHS), `DISCOPT_CONVEX_MINLP_ROUTE` for a 
 with integers, `DISCOPT_NATIVE_SPATIAL_KERNEL` or any `DISCOPT_HEUR_*` for a nonconvex one.
 
 It also leaves a model that it cannot represent, such as one with a `dm.custom` or
-`dm.external` block, and one with a function from `dm.register_function`, whose envelope
-only the Python engine knows.
+`dm.external` block, and a continuous one with declared blocks (`set_block`), which its local
+solve does not use.
 
 ### What happens then
 

@@ -36,7 +36,7 @@ def _optimal_result() -> SolveResult:
 def test_serialize_round_trip_optimal():
     r = _optimal_result()
     d = serialize_result(r)
-    assert d["schema_version"] == 3  # 2: #1266 (provenance / options / report); 3: #1292
+    assert d["schema_version"] == 4  # 2: #1266 (provenance / options / report); 3: #1292
     assert d["status"] == "optimal" and d["objective"] == pytest.approx(4.5796)
     # ndarray -> list/number
     assert d["x"]["x"] == pytest.approx(1.5)
@@ -184,7 +184,7 @@ def _report():
 
 @pytest.mark.smoke
 def test_schema_version_was_bumped_for_the_added_sections():
-    assert serialize_result(_optimal_result())["schema_version"] == 3
+    assert serialize_result(_optimal_result())["schema_version"] == 4
 
 
 @pytest.mark.smoke

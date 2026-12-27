@@ -72,7 +72,7 @@ _DEFAULT_MAX_ROWS = 24
 _P_ADD = 1  # a + b, a - b, unary minus
 _P_MUL = 2  # juxtaposed products, \circ, matrix products, big operators
 _P_FRAC = 3  # \frac: safe inside a product, not as a power base
-_P_POW = 5  # a power base must bind at least this tightly
+_P_POW = 5  # a^b: itself a base only in parentheses, `a^{b}^{c}` is an error in LaTeX
 _P_ATOM = 9
 
 # A written-out sum (one that is not a recovered \sum) longer than this is shown
@@ -210,6 +210,13 @@ def _const_to_latex(value: Any) -> str:
     return rf"\mathbf{{C}}_{{[{shape}]}}"
 
 
+def _const_prec(tex: str) -> int:
+    """How tightly the text of a number binds: ``2.5 \\times 10^{7}`` is a product."""
+    if r"\times 10^{" in tex:
+        return _P_MUL
+    return _P_POW if tex.startswith("10^{") else _P_ATOM
+
+
 # ------------------------------------------------------------------ identifiers
 
 _GREEK = frozenset(
@@ -305,16 +312,23 @@ class _SymIndex:
         self.index = tuple(index)
 
 
-def _norm_index(idx: Any) -> Optional[tuple]:
-    """An index as a tuple of ints / symbolic strings, or ``None`` if it is
+def _from_front(c: int, dim: Optional[int]) -> int:
+    """Element ``c`` of an axis of length ``dim``, counted from its start: Python's ``-1``
+    is the last one, but on paper ``x_{-1}`` is an element that does not exist."""
+    return c + dim if c < 0 and dim is not None else c
+
+
+def _norm_index(idx: Any, base: Any) -> Optional[tuple]:
+    """An index into ``base`` as a tuple of ints / symbolic strings, or ``None`` if it is
     anything else (a slice, a fancy index, ...)."""
     comps = idx if isinstance(idx, tuple) else (idx,)
+    shape = _known_shape(base) or ()
     out: list[int | str] = []
-    for c in comps:
+    for k, c in enumerate(comps):
         if isinstance(c, (bool, np.bool_)):
             return None
         if isinstance(c, (int, np.integer)):
-            out.append(int(c))
+            out.append(_from_front(int(c), shape[k] if k < len(shape) else None))
         elif isinstance(c, str):
             out.append(c)
         else:
@@ -336,7 +350,7 @@ def _signature(node: Any, slots: list) -> Any:
     abstracted into *slots* (in traversal order). Two terms with equal
     signatures differ only in those indices."""
     if isinstance(node, (IndexExpression, _SymIndex)) and _leaf_base(node) is not None:
-        idx = _norm_index(node.index)
+        idx = _norm_index(node.index, node.base)
         if idx is not None:
             slots.append(idx)
             return ("ix", id(node.base), len(idx))
@@ -363,7 +377,7 @@ def _rebuild(node: Any, it: Any) -> Any:
     """Copy *node*, replacing each abstracted element reference (same traversal
     order as :func:`_signature`) with the next index from *it*."""
     if isinstance(node, (IndexExpression, _SymIndex)) and _leaf_base(node) is not None:
-        if _norm_index(node.index) is not None:
+        if _norm_index(node.index, node.base) is not None:
             return _SymIndex(node.base, next(it))
         return node
     if isinstance(node, BinaryOp):
@@ -599,7 +613,8 @@ class _Renderer:
         split off so sums can fold it into their operator (``a - 2b``)."""
         v = _scalar_value(e)
         if v is not None and np.isfinite(v) and v < 0 and isinstance(e, (Constant, float, int)):
-            return True, _const_to_latex(-v), _P_ATOM
+            tex = _const_to_latex(-v)
+            return True, tex, _const_prec(tex)
         if isinstance(e, UnaryOp) and e.op == "neg":
             neg, mag, prec = self.signed(e.operand)
             if neg:
@@ -621,9 +636,11 @@ class _Renderer:
     def _unsigned(self, e: Any) -> tuple[str, int]:
         if isinstance(e, Constant):
             v = _scalar_value(e)
-            return _const_to_latex(e.value), (_P_ATOM if v is None or v >= 0 else _P_ADD)
+            tex = _const_to_latex(e.value)
+            return tex, (_P_ADD if v is not None and v < 0 else _const_prec(tex))
         if _is_number(e):
-            return _fmt_num(e), (_P_ATOM if e >= 0 else _P_ADD)
+            tex = _fmt_num(e)
+            return tex, (_const_prec(tex) if e >= 0 else _P_ADD)
         if isinstance(e, (Variable, Parameter)):
             return _sym(e.name), _P_ATOM
         if isinstance(e, (IndexExpression, _SymIndex)):
@@ -654,7 +671,7 @@ class _Renderer:
             # A 1-D left operand of `@` acts as a row vector: `x^T y`, `x^T A`.
             ls = _known_shape(e.left)
             row = ls is not None and len(ls) == 1
-            left = self.render(e.left, _P_POW if row else _P_MUL)
+            left = self.render(e.left, _P_POW + 1 if row else _P_MUL)
             right = self.render(e.right, _P_MUL + 1)
             if row:
                 return rf"{left}^{{\top}} {right}", _P_MUL
@@ -678,11 +695,20 @@ class _Renderer:
     def _index(self, e: Any) -> str:
         comps = e.index if isinstance(e.index, tuple) else (e.index,)
         base = e.base
-        shape = _known_shape(base)
-        parts = [
-            self._index_part(c, shape[k] if shape and k < len(shape) else None)
-            for k, c in enumerate(comps)
-        ]
+        # The length of the axis that each part picks from: a new axis picks from none, and
+        # the parts after an ellipsis count from the last axis.
+        dims: list[Optional[int]] = list(_known_shape(base) or ())
+        rest = sum(c is not None and c is not Ellipsis for c in comps)
+        parts = []
+        for c in comps:
+            if c is None:
+                parts.append(self._index_part(c, None))
+            elif c is Ellipsis:
+                dims = dims[max(len(dims) - rest, 0) :]
+                parts.append(self._index_part(c, None))
+            else:
+                parts.append(self._index_part(c, dims.pop(0) if dims else None))
+                rest -= 1
         if isinstance(base, (Variable, Parameter)):
             return _sym(base.name, parts)
         # Any other base is grouped so its own subscripts nest validly.
@@ -692,7 +718,7 @@ class _Renderer:
     @staticmethod
     def _index_part(c: Any, dim: Optional[int]) -> str:
         if isinstance(c, (int, np.integer)) and not isinstance(c, bool):
-            return str(int(c))
+            return str(_from_front(int(c), dim))
         if isinstance(c, str):
             return c
         if isinstance(c, slice):
@@ -714,7 +740,7 @@ class _Renderer:
             return r"\ldots"
         arr = np.asarray(c)
         if arr.ndim == 1 and arr.dtype.kind in "iu":
-            vals = [str(int(x)) for x in arr]
+            vals = [str(_from_front(int(x), dim)) for x in arr]
             if len(vals) > 5:
                 vals = vals[:3] + [r"\ldots", vals[-1]]
             return r"\{" + ",".join(vals) + r"\}"
@@ -744,7 +770,8 @@ class _Renderer:
         neg = coeff < 0
         coeff = abs(coeff)
         if not rest:
-            return neg, _fmt_num(coeff), _P_ATOM
+            tex = _fmt_num(coeff)
+            return neg, tex, _const_prec(tex)
         texts = []
         for k, f in enumerate(rest):
             # A leading big operator (\sum) would swallow the factors after it.
@@ -854,9 +881,9 @@ class _Renderer:
             and len(base.args) == 1
         ):
             arg = self.render(base.args[0])
-            return rf"{_FUNC_OPS[base.func_name]}^{{{int(ev)}}}{_delim(arg)}", _P_ATOM
+            return rf"{_FUNC_OPS[base.func_name]}^{{{int(ev)}}}{_delim(arg)}", _P_POW
         exp_tex = _exponent_num(ev) if ev is not None else self.render(ex)
-        return f"{self.render(base, _P_POW)}^{{{exp_tex}}}", _P_POW
+        return f"{self.render(base, _P_POW + 1)}^{{{exp_tex}}}", _P_POW
 
     def _call(self, e: Any) -> tuple[str, int]:
         name = e.func_name

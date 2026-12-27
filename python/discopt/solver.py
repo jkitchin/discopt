@@ -10193,44 +10193,16 @@ def _apply_nonlinear_tightening(
     return tightened_lb, tightened_ub
 
 
-def _infer_constraint_bounds(model: Model, evaluator=None):
-    """Infer (cl, cu) arrays from model constraint senses.
-
-    The NLPEvaluator compiles constraints as `body - rhs`, so:
-      - '<=' constraints: body - rhs <= 0 => cl = -inf, cu = 0
-      - '==' constraints: body - rhs == 0 => cl = 0, cu = 0
-      - '>=' constraints: body - rhs >= 0 => cl = 0, cu = inf
-
-    If an ``evaluator`` is passed, its per-constraint flat sizes are used
-    to expand each source Constraint's bounds to ``flat_size`` rows so
-    vector-valued bodies (e.g. DAEBuilder's vectorized collocation
-    residuals) line up with cyipopt's row count. Without an evaluator,
-    each source Constraint contributes one row (legacy scalar behavior).
+def _infer_constraint_bounds(model: Model, evaluator=None) -> tuple[Any, Any]:
+    """``(cl, cu)`` of every row ``evaluator`` evaluates, as lists: those of
+    :func:`discopt.solvers.nlp_ipopt._infer_constraint_bounds`, which reads them off the
+    evaluator's own constraints. ``model._constraints`` lacks the rows of
+    ``add_linear_constraints``. Without an evaluator, ``model``'s own is used.
     """
-    cl_list = []
-    cu_list = []
-    sizes = None
-    if evaluator is not None and hasattr(evaluator, "_constraint_flat_sizes"):
-        sizes = evaluator._constraint_flat_sizes
+    from discopt.solvers.nlp_ipopt import _infer_constraint_bounds as row_bounds
 
-    k = 0
-    for c in model._constraints:
-        if not isinstance(c, Constraint):
-            continue
-        if c.sense == "<=":
-            lo, hi = -1e20, 0.0
-        elif c.sense == "==":
-            lo, hi = 0.0, 0.0
-        elif c.sense == ">=":
-            lo, hi = 0.0, 1e20
-        else:
-            raise ValueError(f"Unknown constraint sense: {c.sense}")
-        n = int(sizes[k]) if sizes is not None else 1
-        cl_list.extend([lo] * n)
-        cu_list.extend([hi] * n)
-        k += 1
-
-    return cl_list, cu_list
+    cl, cu = row_bounds(evaluator if hasattr(evaluator, "_source_constraints") else model)
+    return cl.tolist(), cu.tolist()
 
 
 def _gams_initial_seed(model, node_lb, node_ub):
@@ -10905,6 +10877,12 @@ def _refuse_on_callback_failure() -> None:
 #: ``incumbent_callback`` (#740, #1365). Every other family is refused up front
 #: when either callback is set (#1500).
 _CALLBACK_ENFORCING_SOLVERS: frozenset = frozenset({None, "bb"})
+
+#: The ``solver=`` selectors that read the rows of a linear or quadratic model in
+#: ``Model._constraints`` only, not those of ``add_linear_constraints`` in the builder.
+_SOLVERS_OF_EXPRESSION_ROWS: frozenset = frozenset(
+    {"amp", "direct", "gp", "gp-minlp", "mip-nlp", "sgo", "surrogate"}
+)
 
 
 def _feasibility_callback_names(lazy_constraints, incumbent_callback) -> list[str]:
@@ -23811,7 +23789,15 @@ def solve_model(
     # linear model the row rules here, and the cuts added below, only cost time (#2793).
     from discopt.modeling.core import _is_fast_linear_quadratic_family
 
-    _dw_linear = decomposition == "dantzig_wolfe" and _is_fast_linear_quadratic_family(model)
+    _fast_family = _is_fast_linear_quadratic_family(model)
+    # The tightening and the solvers below read the rows in ``_constraints`` (#681). The
+    # routes of a linear or convex quadratic model read the others where they are, unless
+    # the caller names a solver that does not.
+    if model._num_builder_constraint_rows() > 0 and (
+        not _fast_family or _solver in _SOLVERS_OF_EXPRESSION_ROWS
+    ):
+        model._materialize_builder_linear_rows()
+    _dw_linear = decomposition == "dantzig_wolfe" and _fast_family
     if _dw_linear:
         _declared_tightening = _declared_box_check(model)
     else:
@@ -27301,6 +27287,18 @@ def solve_model(
         _declare_route(
             f"convex-nlp: single {nlp_solver} NLP solve (continuous model proved convex)"
         )
+        smooth = _kink_epigraph_solve(
+            model,
+            time_limit,
+            t_start,
+            ipopt_options=ipopt_options,
+            nlp_solver=nlp_solver,
+            initial_point=initial_point,
+            gap_tolerance=gap_tolerance,
+            abs_gap_tol=abs_gap_tolerance,
+        )
+        if smooth is not None:
+            return smooth
         _withheld: list = []
 
         def _single_nlp(limit: float) -> SolveResult:
@@ -38504,6 +38502,80 @@ def _convex_norm_slices_enabled() -> bool:
     return _env_flag("DISCOPT_CONVEX_NORM_SLICES", default=True)
 
 
+def _kink_epigraph_enabled() -> bool:
+    """``DISCOPT_KINK_EPIGRAPH`` (default ON, ``=0`` opts out): ``abs``, ``max`` and ``min``
+    as a column and linear rows, ``t >= x, t >= -x`` for ``|x|``, where that is exact.
+    Nothing is approximated. :func:`_kink_epigraph_solve` solves that form, and the
+    multipliers at an incumbent come from it.
+    The Rust solver reads it too, for the columns of ``crates/discopt-solver/src/kinks.rs``.
+    ``=0`` is the path before: the NLP on the model with its kinks, then the spatial search.
+    Measurement: performance-plan.md section 275."""
+    return _env_flag("DISCOPT_KINK_EPIGRAPH", default=True)
+
+
+def _kink_epigraph_solve(
+    model: Model,
+    time_limit: float,
+    t_start: float,
+    *,
+    ipopt_options: Optional[dict],
+    nlp_solver: str,
+    initial_point: Optional[np.ndarray],
+    gap_tolerance: float,
+    abs_gap_tol: Optional[float],
+) -> Optional[SolveResult]:
+    """Solve a convex continuous model with ``abs``, ``max`` or ``min`` in its epigraph form.
+
+    An interior-point solve does not converge to a minimizer at a kink: a lasso of six
+    variables took its 3,000 iterations 15 times over. ``nonsmooth.epigraph`` replaces
+    ``|u|`` by ``t >= u, t >= -u``. One NLP then solves the lifted model, and the result is
+    checked on ``model`` by :func:`discopt.solvers.mip_nlp._unlift_result`.
+
+    ``None``, which leaves ``model`` to the routes after this one, unless every such term
+    lifts, the lifted model is itself proved convex (``max(x**2, -x)`` is, but
+    ``abs(x**2)`` gives the row ``-x**2 <= t``) and the solve ends certified.
+    """
+    if not _kink_epigraph_enabled():
+        return None
+    from discopt._relax.nonsmooth_lift import complete_lifted_point, source_duals
+    from discopt.solvers.mip_nlp import _unlift_result
+    from discopt.transformations import get as _get_transformation
+
+    lifted = _get_transformation("nonsmooth.epigraph").apply(model)
+    if lifted is model or _model_contains_nonsmooth_node(lifted):
+        return None
+    known, convex, _ = _classify_model_convexity(lifted, failure_label="Convex lift check failed")
+    if not (known and convex):
+        return None
+    result = _solve_continuous(
+        lifted,
+        time_limit,
+        ipopt_options,
+        t_start,
+        nlp_solver,
+        initial_point=(
+            None if initial_point is None else complete_lifted_point(lifted, initial_point)
+        ),
+        gap_tolerance=gap_tolerance,
+        certify_convex=True,
+        abs_gap_tol=abs_gap_tol,
+    )
+    if result.status != "optimal":
+        logger.info("Convex NLP on the epigraph form: %s", result.status)
+        return None
+    duals = (result.constraint_duals, result.bound_duals_lower, result.bound_duals_upper)
+    result = _unlift_result(
+        result, model, lifted, gap_tolerance=gap_tolerance, abs_gap_tol=abs_gap_tol
+    )
+    if result.status != "optimal":
+        return None
+    result.constraint_duals, result.bound_duals_lower, result.bound_duals_upper = source_duals(
+        lifted, duals
+    )
+    result.convex_fast_path = True
+    return result
+
+
 def _convex_tangent_resolve(
     model: Model,
     result: SolveResult,
@@ -44205,6 +44277,18 @@ def _recover_nlp_duals_at_incumbent(
         # any multiplier we unpacked would be named after the wrong row (#941).
         return None, None, None
 
+    if _kink_epigraph_enabled() and getattr(model, "_nsl_source_model", None) is None:
+        # At a kink the re-solve ran to its iteration limit, 0.6 s for three variables, and
+        # its multipliers were those of no solution.
+        from discopt._relax.nonsmooth_lift import complete_lifted_point, source_duals
+        from discopt.transformations import get as _get_transformation
+
+        lifted = _get_transformation("nonsmooth.epigraph").apply(model)
+        if lifted is not model:
+            point = complete_lifted_point(lifted, x_flat)
+            duals = _recover_nlp_duals_at_incumbent(lifted, point, time_budget=time_budget)
+            return source_duals(lifted, duals)
+
     evaluator = _make_evaluator(model)
     fix_lb = lb.copy()
     fix_ub = ub.copy()
@@ -46433,13 +46517,17 @@ def _crate_class_of(model: Model, takes: Collection[str]) -> tuple[str, ...]:
     ``logic`` alone for a model with rows that need a lowering, and none that a cheap look
     at the model rules out: ``convex`` is for integer models and ``continuous`` for the
     others, and these and ``spatial`` leave a geometric program, which is convex in the
-    logarithms, to ``geometric``, and a function the caller named with
-    ``register_function`` to the relaxation that uses its envelope: the crate sees only its
-    terms. A model with a constant objective asks for a point and nothing else (#2925), and
+    logarithms, to ``geometric``. A function the caller named with ``register_function`` is
+    no reason to leave a model out: the crate sees only its terms, and is still the faster one
+    on the family that the envelope of such a function was made for (performance-plan §276).
+    A model with declared blocks (#1370) is not ``continuous``: they are for the linear solver
+    of POUNCE, and the crate's local solve does not take them.
+    A model with a constant objective asks for a point and nothing else (#2925), and
     ``spatial`` leaves it to the earlier routes: they end at the first point their finders
     verify, and it would ask for one only after its own search (section 274).
     """
     from discopt._relax.problem_classifier import ProblemClass, classify_problem
+    from discopt.block_structure import has_declaration
     from discopt.gp import classify_gp, implied_positive_gp
     from discopt.modeling.core import _scalar_constant_objective
     from discopt.validation.feasibility import has_declared_logic
@@ -46460,36 +46548,13 @@ def _crate_class_of(model: Model, takes: Collection[str]) -> tuple[str, ...]:
         asked.append("convex")
     if not (continuous and {"continuous", "geometric"} & set(takes) or "spatial" in takes):
         return tuple(asked)
-    if _names_a_registered_function(model):
-        return tuple(asked)
     if continuous and (classify_gp(model) is not None or implied_positive_gp(model) is not None):
         return ("geometric",) if "geometric" in takes else ()
-    if continuous and "continuous" in takes:
+    if continuous and "continuous" in takes and not has_declaration(model):
         asked.append("continuous")
     if "spatial" in takes and _scalar_constant_objective(model) is None:
         asked.append("spatial")
     return tuple(asked)
-
-
-def _names_a_registered_function(model: Model) -> bool:
-    """Whether ``model`` holds a term of :func:`discopt.operators.register_function`."""
-    from discopt.operators import atom_of, registered_names
-    from discopt.serialize import _children
-
-    if not registered_names() or model._objective is None:
-        return False
-    stack: list[Any] = [model._objective.expression]
-    stack += [c.body for c in model._constraints if hasattr(c, "body")]
-    seen: set[int] = set()
-    while stack:
-        node = stack.pop()
-        if id(node) in seen:
-            continue
-        seen.add(id(node))
-        if atom_of(node) is not None:
-            return True
-        stack.extend(_children(node))
-    return False
 
 
 def _convex_but_for_rounding(model: Model) -> bool:
@@ -46880,71 +46945,9 @@ def _debug_bridge(debug: Optional["DebugSession"], model: Model, options: dict[s
     return bridge
 
 
-def _crate_row_layout(model: Model) -> list[tuple[str, str, int]]:
-    """Name, sense and number of rows of each constraint, in the order of the crate's rows and
-    under the names of :func:`_unpack_constraint_duals`."""
-    from discopt.modeling.core import Constraint
-
-    rows = [c for c in model._constraints if isinstance(c, Constraint)]
-    shapes = [np.shape(c.body) if hasattr(c.body, "shape") else () for c in rows]
-    return [
-        (c.name or f"c{i}", c.sense, int(np.prod(shape, dtype=int)))
-        for i, (c, shape) in enumerate(zip(rows, shapes, strict=True))
-    ]
-
-
-def _crate_start_duals(model: Model, warm_start: Optional[dict]) -> Optional[tuple]:
-    """``warm_start``'s multipliers for ``solve_convex_once_py``, or ``None`` without a whole
-    set of them; the point then starts the solve alone, as it does on the earlier route."""
-    if warm_start is None:
-        return None
-    named = warm_start.get("constraint_duals") or {}
-    rows = []
-    for name, _sense, size in _crate_row_layout(model):
-        if np.size(named.get(name, ())) != size:
-            return None
-        rows.append(np.ravel(named[name]))
-    sides = [warm_start.get("bound_duals_lower"), warm_start.get("bound_duals_upper")]
-    if any(side is None for side in sides):
-        return None
-    flat = np.concatenate([np.zeros(0), *rows]).astype(np.float64)
-    lower, upper = (np.asarray(side, dtype=np.float64).ravel().tolist() for side in sides)
-    return flat.tolist(), lower, upper, warm_start.get("barrier_parameter")
-
-
-def _crate_single_solve(model: Model, raw: Mapping[str, Any], result: SolveResult) -> bool:
-    """Put into ``result`` what one local solve has to say of itself: its multipliers,
-    residuals and report, as :func:`_solve_continuous` does.
-
-    ``False`` when the crate's rows are not those of the model.
-    """
-    from discopt.modeling.core import objective_sense_sign
-
-    layout = _crate_row_layout(model)
-    if sum(size for *_, size in layout) != len(raw["rows"]):
-        logger.debug("continuous crate: the rows are not those of the model")
-        return False
-    duals: dict[str, np.ndarray] = {}
-    at = 0
-    for name, _sense, size in layout:
-        part = np.asarray(raw["rows"][at : at + size], dtype=np.float64)
-        duals[name] = part if size > 1 else part.reshape(())
-        at += size
-    result.constraint_duals = duals or None
-    result.bound_duals_lower = _unpack_bound_duals(model, raw["lower"])
-    result.bound_duals_upper = _unpack_bound_duals(model, raw["upper"])
-    result.kkt = {name: float(value) for name, value in raw["kkt"].items()}
-    result.solve_report = json.loads(raw["report"])
-    _report_in_model_sense(result.solve_report, 0.0, objective_sense_sign(model) < 0)
-    result.convex_fast_path = result.status == "optimal"
-    if result.bound is not None:
-        result.bound_source = "convex_proof"
-    return True
-
-
-def _crate_lp_layout(model: Model) -> Optional[list[tuple[str, str, tuple[int, ...]]]]:
-    """Name, sense and shape of each constraint of an LP, in the order of the crate's rows: the
-    rows built in bulk, each by its own name, before the others. ``None`` where a shape is not
+def _crate_row_layout(model: Model) -> Optional[list[tuple[str, str, tuple[int, ...]]]]:
+    """Name, sense and shape of each constraint, in the order of the crate's rows: the rows built
+    in bulk, each by its own name, before the others. ``None`` where a shape is not
     known."""
     from discopt._relax.scalarize import static_shape
     from discopt._repr_cache import readonly_model_repr
@@ -46965,6 +46968,59 @@ def _crate_lp_layout(model: Model) -> Optional[list[tuple[str, str, tuple[int, .
     return layout
 
 
+def _crate_start_duals(model: Model, warm_start: Optional[dict]) -> Optional[tuple]:
+    """``warm_start``'s multipliers for ``solve_convex_once_py``, or ``None`` without a whole
+    set of them; the point then starts the solve alone, as it does on the earlier route."""
+    if warm_start is None:
+        return None
+    named = warm_start.get("constraint_duals") or {}
+    layout = _crate_row_layout(model)
+    if layout is None:
+        return None
+    rows = []
+    for name, _sense, shape in layout:
+        if np.size(named.get(name, ())) != math.prod(shape):
+            return None
+        rows.append(np.ravel(named[name]))
+    sides = [warm_start.get("bound_duals_lower"), warm_start.get("bound_duals_upper")]
+    if any(side is None for side in sides):
+        return None
+    flat = np.concatenate([np.zeros(0), *rows]).astype(np.float64)
+    lower, upper = (np.asarray(side, dtype=np.float64).ravel().tolist() for side in sides)
+    return flat.tolist(), lower, upper, warm_start.get("barrier_parameter")
+
+
+def _crate_single_solve(model: Model, raw: Mapping[str, Any], result: SolveResult) -> bool:
+    """Put into ``result`` what one local solve has to say of itself: its multipliers,
+    residuals and report, as :func:`_solve_continuous` does.
+
+    ``False`` when the crate's rows are not those of the model.
+    """
+    from discopt.modeling.core import objective_sense_sign
+
+    layout = _crate_row_layout(model)
+    if layout is None or sum(math.prod(shape) for *_, shape in layout) != len(raw["rows"]):
+        logger.debug("continuous crate: the rows are not those of the model")
+        return False
+    duals: dict[str, np.ndarray] = {}
+    at = 0
+    for name, _sense, shape in layout:
+        size = math.prod(shape)
+        part = np.asarray(raw["rows"][at : at + size], dtype=np.float64)
+        duals[name] = part if size > 1 else part.reshape(())
+        at += size
+    result.constraint_duals = duals or None
+    result.bound_duals_lower = _unpack_bound_duals(model, raw["lower"])
+    result.bound_duals_upper = _unpack_bound_duals(model, raw["upper"])
+    result.kkt = {name: float(value) for name, value in raw["kkt"].items()}
+    result.solve_report = json.loads(raw["report"])
+    _report_in_model_sense(result.solve_report, 0.0, objective_sense_sign(model) < 0)
+    result.convex_fast_path = result.status == "optimal"
+    if result.bound is not None:
+        result.bound_source = "convex_proof"
+    return True
+
+
 def _crate_vertex(model: Model, raw: Mapping[str, Any], result: SolveResult) -> bool:
     """Put into ``result`` what :func:`_solve_lp_matrix` says of an LP: its pivots and, of an
     optimal vertex, the duals.
@@ -46976,7 +47032,7 @@ def _crate_vertex(model: Model, raw: Mapping[str, Any], result: SolveResult) -> 
     result.termination = None  # an LP has no search to end
     if result.status != "optimal":
         return True
-    layout = _crate_lp_layout(model)
+    layout = _crate_row_layout(model)
     if layout is None or sum(math.prod(shape) for *_, shape in layout) != len(raw["rows"]):
         logger.debug("lp crate: the rows are not those of the model")
         return False

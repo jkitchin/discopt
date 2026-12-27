@@ -508,3 +508,21 @@ def test_constants_fold_to_the_same_truth_table(i):
         assert r.status in ("optimal", "infeasible")
         checked += 1
     assert checked == 8
+
+
+@pytest.mark.parametrize("value", [0, 1])
+def test_a_fixed_associated_binary_fixes_its_boolean(value):
+    m = pyo.ConcreteModel()
+    m.x = pyo.Var(bounds=(0, 5))
+    m.b = pyo.Var(domain=pyo.Binary)
+    m.Y = pyo.BooleanVar()
+    m.Y.associate_binary_var(m.b)
+    m.b.fix(value)
+    m.low = gdp.Disjunct()
+    m.low.c = pyo.Constraint(expr=m.x <= 1)
+    m.high = gdp.Disjunct()
+    m.high.c = pyo.Constraint(expr=m.x >= 2)
+    m.d = gdp.Disjunction(expr=[m.low, m.high])
+    m.link = pyo.LogicalConstraint(expr=m.Y.equivalent_to(m.high.indicator_var))
+    m.o = pyo.Objective(expr=m.x + 10 * m.b, sense=pyo.maximize)
+    assert _solve(from_pyomo_gdp(m)) == pytest.approx([1, 15][value])

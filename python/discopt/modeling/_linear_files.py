@@ -83,7 +83,7 @@ class FileColumns:
         return {name: float(v) for name, v in zip(self.names, vals)}
 
 
-def from_mps(path: str):
+def from_mps(path: str | os.PathLike[str]):
     """Read an MPS file (``.mps`` / ``.mps.gz``, free format) into a vector-form
     :class:`Model`. See the module docstring for the layout and what is refused.
 
@@ -92,6 +92,7 @@ def from_mps(path: str):
     """
     from discopt._mps import read_mps
 
+    path = os.fspath(path)
     d = read_mps(path)
     if d["has_hessian"]:
         raise NotImplementedError(
@@ -102,11 +103,12 @@ def from_mps(path: str):
     return _model_from_arrays(d, _model_name(path), hessian=None)
 
 
-def from_lp(path: str):
+def from_lp(path: str | os.PathLike[str]):
     """Read a CPLEX-LP file (``.lp`` / ``.lp.gz``) into a vector-form :class:`Model`,
     quadratic objective included. See the module docstring."""
     from discopt._lpfile import read_lp
 
+    path = os.fspath(path)
     d = read_lp(path)
     return _model_from_arrays(d, _model_name(path), hessian=d.get("hessian"))
 

@@ -275,6 +275,7 @@ def affine_form(expr):
     products, array nodes, or any reference to a :class:`Parameter` (whose value
     must stay symbolic for sensitivity) or to a second distinct variable.
     """
+    from discopt._flat_index import flat_index_in_shape
     from discopt.modeling.core import (
         BinaryOp,
         Constant,
@@ -292,11 +293,15 @@ def affine_form(expr):
         return a
     if isinstance(expr, IndexExpression):
         base = expr.base
-        if not isinstance(base, Variable) or not isinstance(expr.index, int):
+        if not isinstance(base, Variable) or isinstance(expr.index, tuple):
+            return None
+        # ``None`` for ``M[0]`` of a matrix: that is a row, not the element 0.
+        slot = flat_index_in_shape(expr.index, base.shape)
+        if slot is None:
             return None
         a = _Affine()
         a.var = base
-        a.coeffs = {expr.index: 1.0}
+        a.coeffs = {slot: 1.0}
         return a
     if isinstance(expr, Variable):
         if expr.size != 1:

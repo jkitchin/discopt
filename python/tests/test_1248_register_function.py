@@ -23,6 +23,10 @@ The mechanism still earns its keep — a strict node-count reduction in every ro
 at the same optimum, and it is general (any user composite, not this family) —
 but the honest figure is 1.1x-1.5x, not two orders of magnitude.
 
+All of it is the Python tree's. The Rust solver, which answers such a model by
+default, relaxes the definition term by term and has no use for the name
+(performance-plan.md section 276); a test of the envelope pins the tree.
+
 The mechanism is not new either: it is the secant/tangent envelope the engine
 already emits for a univariate node of known curvature; what registration changes
 is that the whole composite is the node.
@@ -75,6 +79,13 @@ def _clean_registry():
         yield
 
 
+@pytest.fixture(params=["crate", "tree"])
+def either_route(request):
+    """On the Python tree, which has the envelope, and on the Rust solver, which does not."""
+    if request.param == "tree":
+        request.getfixturevalue("other_routes")
+
+
 def _rk_body(x, L0, L1, rt):
     return x * (1 - x) * (L0 + L1 * (2 * x - 1)) + rt * (dm.xlogx(x) + dm.xlogx(1 - x))
 
@@ -108,6 +119,7 @@ def _registered_model(L0, L1, rt, name="rk_binary"):
     "L0,L1,rt",
     [(3.0, 0.0, 1.0), (5.0, 0.0, 1.0), (3.0, 1.5, 1.0), (8.0, -4.0, 1.0), (-6.0, 2.0, 2.5)],
 )
+@pytest.mark.usefixtures("either_route")
 def test_the_registered_envelope_never_cuts_the_optimum(L0, L1, rt):
     """A valid lower bound may not exceed the true minimum, and the incumbent may
     not fall below it. This is the whole risk of enveloping a composite on a
@@ -121,6 +133,7 @@ def test_the_registered_envelope_never_cuts_the_optimum(L0, L1, rt):
     assert r.objective == pytest.approx(truth, abs=1e-4 * scale)
 
 
+@pytest.mark.usefixtures("either_route")
 def test_registered_and_primitive_agree_on_the_optimum():
     for L0, L1, rt in [(3.0, 0.0, 1.0), (8.0, -4.0, 1.0), (20000.0, 5000.0, R_GAS * 1000.0)]:
         a = _primitive_model(L0, L1, rt).solve(time_limit=60)
@@ -185,6 +198,7 @@ def test_the_model_holds_the_lowering_not_an_unknown_opcode():
         assert got == pytest.approx(want, rel=1e-12, abs=1e-12), xv
 
 
+@pytest.mark.usefixtures("either_route")
 def test_a_dropped_registration_degrades_to_term_by_term():
     """A tag whose registration is gone must relax as the plain expression, not
     raise: the lowering is still a complete, valid model."""
@@ -278,6 +292,7 @@ def test_the_engine_really_took_the_registered_envelope():
     assert fn.use_count > 0, "the registered envelope was never consulted"
 
 
+@pytest.mark.usefixtures("either_route")
 def test_a_replaced_registration_never_envelopes_a_model_built_before_it():
     """The model keeps the body it was built with; ``replace=True`` must not hand
     the relaxer the NEW function's envelope for it. Before the fix the replaced

@@ -241,6 +241,13 @@ fn index_axes(
 /// those of the kept base axes -- which is why the Index emission in
 /// [`expand_node`] can enumerate `index_axes` and ignore `NewAxis` entirely.
 fn index_result_shape(spec: &IndexSpec, base_shape: &[usize]) -> Result<Vec<usize>, ExpandError> {
+    if let IndexSpec::Gather { slots, shape } = spec {
+        let n = numel(base_shape);
+        return match slots.iter().find(|s| **s >= n) {
+            Some(s) => err(format!("slot {s} out of range for shape {base_shape:?}")),
+            None => Ok(shape.clone()),
+        };
+    }
     let axes = index_axes(spec, base_shape)?;
     let elems: Vec<IndexElem> = match spec {
         IndexSpec::Multi(v) => v.clone(),
@@ -884,6 +891,10 @@ fn expand_node(
                 ));
             }
         }
+        ExprNode::Index {
+            base,
+            index: IndexSpec::Gather { slots: picked, .. },
+        } => out.extend(picked.iter().map(|&s| slots[base.0][s])),
         ExprNode::Index { base, index } => {
             let bshape = &shapes[base.0];
             let axes = index_axes(index, bshape)?;
@@ -1307,6 +1318,21 @@ mod tests {
         );
         // Two ellipses are refused, as numpy does.
         assert!(index_result_shape(&IndexSpec::Multi(vec![e.clone(), e]), &[3, 2]).is_err());
+    }
+
+    #[test]
+    fn a_gather_has_its_own_shape_and_stays_inside_the_base() {
+        // x[[4, 0]] of five entries, and one slot past the end.
+        let gather = |slot| IndexSpec::Gather {
+            slots: vec![slot, 0],
+            shape: vec![2, 1],
+        };
+        assert_eq!(shape_of(gather(4), &[5]), vec![2, 1]);
+        assert!(index_result_shape(&gather(5), &[5]).is_err());
+        assert_eq!(
+            crate::expr::index_spec_collect_flat(&gather(4), &[5]),
+            vec![4, 0]
+        );
     }
 
     #[test]
