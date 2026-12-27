@@ -168,6 +168,22 @@ def test_declared_gp_with_offset_is_not_recentred_away_from_the_gp_route():
     assert r.objective == pytest.approx(OPT150, rel=1e-6)
 
 
+@pytest.mark.requires_rust_solver
+@pytest.mark.parametrize("build, best", [("implied", OPT), ("offset", OPT150)])
+def test_the_default_route_certifies_both(monkeypatch, build, best):
+    """Whichever route of the crate takes them: positivity only the rows give, and a variable
+    that recentring would move."""
+    monkeypatch.delenv(FLAG, raising=False)
+    m = _implied_gp() if build == "implied" else _declared_gp_with_large_offset()
+    declared = _lbs(m)
+    r = m.solve(time_limit=60)
+    assert "discopt-solver" in r.algorithm_route, r.algorithm_route
+    assert r.status == "optimal" and r.gap_certified
+    assert r.objective == pytest.approx(best, rel=1e-6)
+    assert r.bound <= best * (1 + 1e-9) and r.bound == pytest.approx(best, rel=1e-4)
+    assert _lbs(m) == declared
+
+
 def test_recentre_keep_coordinates_hook():
     m = _declared_gp_with_large_offset()
     assert _recentre.recentre(m, keep_coordinates=lambda: True) is None

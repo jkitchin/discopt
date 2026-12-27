@@ -9,8 +9,8 @@ use crate::separate::Hooks;
 use discopt_core::bnb::branching::BranchRule;
 use discopt_core::bnb::in_tree_presolve::one_per_scalar;
 use discopt_core::bnb::milp_driver::{
-    lp_safe_bound, solve_milp_node_hooked, with_root_basis, MilpLazyHook, MilpNodeHook,
-    MilpOptions, MilpResult, MilpStatus, MilpStop,
+    lp_proven_infeasible, lp_safe_bound, solve_milp_node_hooked, with_root_basis, MilpLazyHook,
+    MilpNodeHook, MilpOptions, MilpResult, MilpStatus, MilpStop,
 };
 use discopt_core::bnb::point_check::{CheckedPoint, PointCheck};
 use discopt_core::bnb::pool::SelectionStrategy;
@@ -473,6 +473,10 @@ impl Milp {
                 (found.rows, found.reduced) = self.of_the_model(&r.dual);
             }
             LpStatus::Infeasible => {
+                // What the simplex gives is a candidate.
+                if !lp_proven_infeasible(&r.dual, &self.a, self.m, self.n, &l, &u, &self.b) {
+                    return None;
+                }
                 answer.status = SolveStatus::Infeasible;
                 answer.infeasible_how = Some("farkas-simplex");
             }
@@ -1005,6 +1009,29 @@ mod tests {
     use super::*;
     use crate::{Expr, Model};
     use discopt_core::bnb::spatial_solve::solve_spatial;
+
+    /// `x + y <= 1` and `x + y >= 1 + off`: rows that miss each other by less than their
+    /// tolerances are no proof that nothing passes them.
+    #[test]
+    fn infeasible_needs_a_ray_that_holds_within_the_tolerances() {
+        for (off, claims) in [(1.0, true), (1e-3, true), (1e-7, false)] {
+            let mut m = Model::new();
+            let x = m.add_var(VarType::Continuous, 0.0, 5.0).unwrap();
+            let y = m.add_var(VarType::Continuous, 0.0, 5.0).unwrap();
+            m.add_constraint(f64::NEG_INFINITY, x + y, 1.0).unwrap();
+            m.add_constraint(1.0 + off, x + y, f64::INFINITY).unwrap();
+            m.set_objective(ObjectiveSense::Minimize, x + 2.0 * y)
+                .unwrap();
+            let (model, _) = crate::kept::Kept::of(&m, None).split();
+            let found = solve_lp(&model, &SolveOptions::default()).unwrap();
+            let status = found.map(|v| v.solution.status);
+            assert_eq!(
+                status == Some(SolveStatus::Infeasible),
+                claims,
+                "{off}: {status:?}"
+            );
+        }
+    }
 
     /// Linear programs solved, edited and solved again: the kept basis leads to the same
     /// optimum in clearly fewer iterations, through presolve and with rows and columns

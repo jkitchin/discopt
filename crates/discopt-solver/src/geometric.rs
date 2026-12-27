@@ -443,6 +443,13 @@ pub(crate) fn solve(
         true => solve_spatial_with(&form, &rest, Some(&mut own)).ok()?,
         false => match solve_convex(&form, &rest, Some(&mut own)).ok()? {
             Some(found) => found,
+            // Single terms alone give an LP. It is not taken for unbounded: a value that goes to
+            // minus infinity here goes to 0 in the model.
+            None if crate::linear::is_linear(&form) => {
+                let lp = crate::linear::solve_lp(&form, &rest).ok()??.solution;
+                let settled = [SolveStatus::Optimal, SolveStatus::Infeasible].contains(&lp.status);
+                settled.then_some(lp)?
+            }
             // It leaves an empty box to the search, whose first look proves it.
             None => {
                 rest.max_nodes = 0;
@@ -590,6 +597,42 @@ mod tests {
     /// The largest box with bounded wall and floor area (Boyd et al. 2007, section 2.4),
     /// as the least `1 / volume`. With the box as wide as it is deep and no bound on the
     /// ratio that holds, `2 h w * 2 + w^2` is all wall and floor.
+    /// Single terms alone: a linear program in the logarithms.
+    #[test]
+    fn single_terms_are_a_linear_program() {
+        // max x y, x y <= 6, x / y <= 3; with x y >= 7 also, nothing is left.
+        for empty in [false, true] {
+            let mut m = Model::new();
+            let v = variables(&mut m, 2, 1e-3, 1e3);
+            let product = || v[0] * v[1];
+            m.add_constraint(f64::NEG_INFINITY, product(), 6.0).unwrap();
+            m.add_constraint(f64::NEG_INFINITY, v[0] / v[1], 3.0)
+                .unwrap();
+            if empty {
+                m.add_constraint(7.0, product(), f64::INFINITY).unwrap();
+            }
+            m.set_objective(ObjectiveSense::Maximize, product())
+                .unwrap();
+            let s = solve_geometric(&repr(&m), &SolveOptions::default());
+            let s = s.unwrap().expect("a geometric program");
+            if empty {
+                assert_eq!((s.status, s.x), (SolveStatus::Infeasible, None));
+                continue;
+            }
+            assert_eq!(s.status, SolveStatus::Optimal);
+            let (value, bound) = (s.objective.unwrap(), s.bound.unwrap());
+            assert!((value - 6.0).abs() < 1e-5, "{value}");
+            assert!(bound >= 6.0 && bound < 6.0 + 1e-3, "{bound}");
+        }
+        // min x / y falls to 0 and has no optimum: it is not unbounded.
+        let mut m = Model::new();
+        let v = variables(&mut m, 2, 1.0, f64::INFINITY);
+        m.set_objective(ObjectiveSense::Minimize, v[0] / v[1])
+            .unwrap();
+        let s = solve_geometric(&repr(&m), &SolveOptions::default()).unwrap();
+        assert!(s.is_none_or(|s| s.status == SolveStatus::Unresolved));
+    }
+
     #[test]
     fn a_box_of_most_volume() {
         let mut m = Model::new();

@@ -925,6 +925,27 @@ fn parse_tol_robust(raw: &str) -> Result<bool, String> {
     }
 }
 
+/// Whether the ray that came with an infeasible LP proves it, by the rule for a node: with
+/// `DISCOPT_MILP_TOL_ROBUST` (the default) it must hold with every row relaxed by its
+/// tolerance, so that no point which passes the checks can stand against it.
+#[allow(clippy::too_many_arguments)]
+pub fn lp_proven_infeasible(
+    y: &[f64],
+    a: &SparseCols,
+    m: usize,
+    n: usize,
+    l: &[f64],
+    u: &[f64],
+    b: &[f64],
+) -> bool {
+    if tol_robust_enabled() {
+        let eps = row_tolerances(a, m, n, b, l, u);
+        farkas_robust_csc(y, a, b, &eps, l, u, m, n)
+    } else {
+        verify_farkas_infeasible_csc(y, a, b, l, u, m, n)
+    }
+}
+
 /// Per-row acceptance tolerance: how far row `i`'s structural residual may be off
 /// for a point the incumbent check accepts. `rows_verified` allows
 /// `ROW_VERIFY_TOL * (1 + |b_i|)` on the row itself, and `bounds_hold` lets each

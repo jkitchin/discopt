@@ -102,7 +102,7 @@ pub fn solve_cold(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bnb::milp_driver::lp_safe_bound;
+    use crate::bnb::milp_driver::{lp_proven_infeasible, lp_safe_bound};
     use crate::lp::simplex::LpStatus;
 
     const INF: f64 = 1e20;
@@ -123,5 +123,30 @@ mod tests {
         assert_eq!(r.status, LpStatus::Optimal);
         let v = lp_safe_bound(&r, &a, 2, 3, &c, &l, &u, &b).expect("a bound");
         assert!(v <= 7.0 / 3.0 && v > 7.0 / 3.0 - 1e-6, "{v}");
+    }
+
+    /// `x + y <= 1, x + y >= 2`: the ray of the solve proves it, any other vector does not.
+    #[test]
+    fn the_ray_of_an_infeasible_lp_is_checked() {
+        let a = SparseCols::from_csc(
+            vec![0, 2, 4, 5, 6],
+            vec![0, 1, 0, 1, 0, 1],
+            vec![1.0, 1.0, 1.0, 1.0, 1.0, -1.0],
+        );
+        let (l, u, b) = ([0.0; 4], [INF; 4], [1.0, 2.0]);
+        let options = lp_options(1e-9, 1000, None, false);
+        let r = solve_cold(a.clone(), 2, 4, &[0.0; 4], &l, &u, &b, &options);
+        assert_eq!(r.status, LpStatus::Infeasible);
+        let proven = |y: &[f64]| lp_proven_infeasible(y, &a, 2, 4, &l, &u, &b);
+        assert!(proven(&r.dual), "{:?}", r.dual);
+        for y in [
+            &[][..],
+            &[0.0, 0.0],
+            &[1.0, 1.0],
+            &[1.0, 0.0],
+            &[f64::NAN, 1.0],
+        ] {
+            assert!(!proven(y), "{y:?}");
+        }
     }
 }

@@ -625,6 +625,36 @@ def test_an_lp_gives_what_its_earlier_route_gave(crate, monkeypatch, kind):
     assert compared >= 6
 
 
+@needs_crate
+@pytest.mark.parametrize("sense", ["min", "max"])
+def test_the_multipliers_of_rows_of_every_sense(crate, monkeypatch, sense):
+    """min 2x + 3y + z, x + y >= 4, x - z == 1, y <= 3 (as a row), z >= 0.5: by hand x = 1.5,
+    y = 2.5, z = 0.5, of value 11, with 3 on the first row, -1 on the second and 0 on the third."""
+
+    def build():
+        m = Model("senses")
+        x, y, z = (m.continuous(n, lb=lb, ub=9) for n, lb in (("x", 0), ("y", 0), ("z", 0.5)))
+        cost = 2 * x + 3 * y + z
+        m.minimize(cost) if sense == "min" else m.maximize(-cost)
+        m.subject_to(x + y >= 4, name="ge")
+        m.subject_to(x - z == 1, name="eq")
+        m.subject_to(y + 0 * x <= 3, name="le")
+        return m
+
+    on = build().solve(time_limit=30)
+    assert crate == [("lp", "optimal")]
+    monkeypatch.setenv("DISCOPT_LP_CRATE", "0")
+    off = build().solve(time_limit=30)
+    assert abs(on.objective) == pytest.approx(11.0) and len(crate) == 1
+    sizes = {name: abs(float(v)) for name, v in on.constraint_duals.items()}
+    assert sizes == pytest.approx({"ge": 3.0, "eq": 1.0, "le": 0.0}, abs=1e-9)
+    for side in ("constraint_duals", "bound_duals_lower", "bound_duals_upper"):
+        a, b = getattr(on, side), getattr(off, side)
+        assert set(a) == set(b)
+        for name in b:
+            np.testing.assert_allclose(a[name], b[name], atol=1e-9, err_msg=f"{side} {name}")
+
+
 def test_the_shor_relaxation_stays_in_front(crate):
     """Its certificate needs no search, so a model it settles never reaches the crate."""
     m = Model("tight")
