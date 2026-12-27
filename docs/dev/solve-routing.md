@@ -36,6 +36,10 @@ result degrades to `feasible`/`time_limit` with `gap_certified=False`.
 | `logic` | indicators, either-or, SOS, formulas, complementarity | `DISCOPT_LOGIC_CRATE` | `rust-logic: discopt-solver, on the rows the logic stands for` |
 | `spatial` | any other nonlinear model | `DISCOPT_SPATIAL_CRATE` | `rust-spatial: discopt-solver` |
 
+One step goes before all of them: the Shor relaxation of an all-quadratic nonconvex continuous model
+(`solve_by_relaxation` in `_lagrangian_certificate.py`, `DISCOPT_SHOR_CERTIFICATE`, default on), with the
+route `lagrangian-convex: ...` where it settles the model.
+
 A class steps aside (`_crate_declines`) when
 
 - an option outside `_CRATE_HONOURS` (`time_limit`, `gap_tolerance`, `abs_gap_tolerance`,

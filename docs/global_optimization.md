@@ -313,6 +313,11 @@ gave the answer:
 A note in brackets can stand before it: `[presolve-apply 12->7 cols]` says that presolve
 took columns out first.
 
+One step goes before it. A nonconvex continuous model in which everything is linear or
+quadratic is first given to its Shor relaxation. That settles the model in about the time of
+a local solve, or it does not at all, and then the route begins with `lagrangian-convex`
+(`DISCOPT_SHOR_CERTIFICATE=0` turns the step off).
+
 ### What it honours, and what makes it step aside
 
 These arguments keep a model with the Rust solver: `time_limit`, `gap_tolerance`,
