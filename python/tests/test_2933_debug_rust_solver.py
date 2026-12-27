@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import re
 import subprocess
 import sys
@@ -94,7 +95,13 @@ class Asked:
 @pytest.mark.smoke
 @pytest.mark.parametrize("name", MODELS)
 def test_a_debugger_shows_the_solve_that_runs_without_it(name, tmp_path):
-    plain = _facts(_load(name).solve(time_limit=60))
+    """Without a time limit: with one, a search weighs its work against the time left, and
+    on a busy machine nvs13 has 15 or 17 nodes by itself (``SolveOptions::trial``)."""
+
+    def solve(**how):
+        return _facts(_load(name).solve(time_limit=math.inf, **how))
+
+    plain = solve()
     assert "rust-" in plain[0], plain
     out = io.StringIO()
     looks = ["print var", "print terms", "diagnose", "viz tree", "stepi"] * 3 + ["continue"]
@@ -105,12 +112,12 @@ def test_a_debugger_shows_the_solve_that_runs_without_it(name, tmp_path):
         "record": debug.record(tmp_path / "t.jsonl", page=tmp_path / "t.html"),
     }
     for way, session in ways.items():
-        assert _facts(_load(name).solve(time_limit=60, debug=session)) == plain, way
+        assert solve(debug=session) == plain, way
         assert session.checkpoints_seen > 0, way
     # ``attach`` is another way to say it, not another debugger.
     program = Program("stepi", "continue")
     with debug.attach(program.session()) as session:
-        assert _facts(_load(name).solve(time_limit=60)) == plain
+        assert solve() == plain
     assert session.checkpoints_seen > 0
     assert program.heard[0]["event"] == "hello"
     assert "diagnose" in out.getvalue() or "viz" in out.getvalue()
