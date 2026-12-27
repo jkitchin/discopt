@@ -32413,3 +32413,24 @@ No value or bound of one arm contradicts the other in 225 comparisons of the las
 The 11 MINLPLib models at 20 s: `ampl_box` is proved by both, and four `ampl` models are refused by both, for want of a bound that gives a big M. On the six water networks nothing is proved. The crate has the better bound on five (`waterful2` 352 against 0, `watersym2` 750 against 310) and the better point on two (`watersym1`, `watersym2`); on `waters` it has none where the earlier route has 958.7 (best known 907.0), and on `water3` a worse one (1230.6 against 958.7).
 
 **Left on the earlier routes.** Pairs lowered with `method="native"`, whose branching on the pair the crate does not have, models lowered with `gdp_method="simplex"`, and any call that names another `gdp_method`.
+
+## 271. #2914: pure LPs and geometric programs on the crate by default (2026-12-26)
+
+Two classes that section 268 left alone. `lp` (`DISCOPT_LP_CRATE`) and `geometric` (`DISCOPT_GEOMETRIC_CRATE`) are ON by default, and `=0` keeps the earlier routes.
+
+**LPs.** The earlier route is the simplex of `discopt-core`, called from Python. `linear::solve_lp` calls the same one (`lp/simplex/one_lp.rs`, shared by both), checks the point on the model, and gives the vertex, the multipliers and the reduced costs. The bound is the ladder that a node of the MILP tree uses (`lp_safe_bound`), without which LPs with free columns had none. "Infeasible" needs a Farkas proof and "unbounded" an exact ray with a point. An LP that ends in none of these goes to the earlier route. The gain is one path less that only Python has. It is not speed.
+
+On 12 small LPs every status, value, bound, multiplier and reduced cost is that of the earlier route. On the 38 relaxations of MIPLIB models both prove all 38 with equal values. On a few with several optimal bases the multipliers are those of another one. LP_TIME
+
+**Geometric programs.** `geometric.rs` solves the model in the logarithms of its variables, where it is convex, and judges the point in the model itself. New here: an objective of one term is solved by its own logarithm, minimised or maximised, with the gap taken there and the bound rounded outward on the way back; and a model whose rows leave no box is proven infeasible by the look at the root.
+
+75 generated models (posynomial and single-term objectives, positivity only implied by the rows, a fifth of them infeasible), 10 s, both arms on one build:
+
+| models | proved: before, crate | time, crate over before |
+|---|---|---|
+| 25 of 3 to 14 variables, before the two changes above | 20, 20 | 0.145 |
+| 50 of 3 to 24 variables | 42, 49 | 0.044 |
+
+No value differs by more than the gap. The infeasible ones take 0.01 to 0.03 s, where the earlier route needs 8 to 10 s and proves 3 of 10. The one left open has an optimum of 1.2e48, past the 1e29 from which a bound counts as none.
+
+**Tests.** Fourteen tests look inside the earlier routes and are pinned to them. One found a loss: checking a point of an LP built an NLP evaluator, which #1743 had removed. The check uses the rows themselves now, for MILPs of the crate as well.
