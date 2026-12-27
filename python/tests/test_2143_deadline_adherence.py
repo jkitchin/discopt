@@ -177,36 +177,41 @@ def _bounds(ev):
     return (np.asarray(v, dtype=float) for v in (lb, ub, cl, cu))
 
 
-@pytest.mark.parametrize("x0", [[3.0, -3.0], [-4.0, 4.5], [0.0, 0.0], [5.0, 5.0]])
-def test_time_limited_projection_matches_pounce(x0):
-    """While the deadline does not bind, the repair is pounce's, bit for bit."""
+#: What ``pounce.project_to_feasible`` of pounce-solver 0.24.1 returns on :func:`_model`. The
+#: repair was bit for bit the same as that function until pounce changed it (its commit
+#: ``0672b3d``), and stays with it: ``_project_to_feasible_until`` has the measurement.
+_PROJECTIONS = [
+    ([3.0, -3.0], [0.9717926416566322, -0.23582247334011044]),
+    ([-4.0, 4.5], [-0.31605934939541497, 0.9485222440063603]),
+    ([0.0, 0.0], [0.10000002387583727, 0.20000004760125523]),
+    ([5.0, 5.0], [0.7068256988336377, 0.7068258025686226]),
+]
+
+
+@pytest.mark.parametrize("x0, want", _PROJECTIONS)
+def test_the_projection_is_the_one_that_was_measured(x0, want):
+    """And a deadline that does not bind changes no bit of it."""
     from discopt.solvers.nlp_pounce import _IpoptCallbacks
 
     ev = make_evaluator(_model())
     lb, ub, cl, cu = _bounds(ev)
-    x0 = np.asarray(x0, dtype=float)
-    ref = pounce.project_to_feasible(
-        _IpoptCallbacks(ev),
-        x0,
-        lb=lb,
-        ub=ub,
-        cl=cl,
-        cu=cu,
-        tol=PH._PUMP_REPAIR_TOL,
-        max_iter=PH._PUMP_REPAIR_OUTER_ITERS,
-    )
-    ours = PH._project_to_feasible_until(
-        _IpoptCallbacks(ev),
-        x0,
-        lb=lb,
-        ub=ub,
-        cl=cl,
-        cu=cu,
-        tol=PH._PUMP_REPAIR_TOL,
-        max_iter=PH._PUMP_REPAIR_OUTER_ITERS,
-        deadline=time.perf_counter() + 1e6,
-    )
-    np.testing.assert_array_equal(ref, ours)
+
+    def project(deadline):
+        return PH._project_to_feasible_until(
+            _IpoptCallbacks(ev),
+            np.asarray(x0),
+            lb=lb,
+            ub=ub,
+            cl=cl,
+            cu=cu,
+            tol=PH._PUMP_REPAIR_TOL,
+            max_iter=PH._PUMP_REPAIR_OUTER_ITERS,
+            deadline=deadline,
+        )
+
+    free = project(None)
+    np.testing.assert_allclose(free, want, rtol=0, atol=1e-7)
+    np.testing.assert_array_equal(free, project(time.perf_counter() + 1e6))
 
 
 def test_slow_repair_qp_gets_the_time_left(monkeypatch):
@@ -234,15 +239,15 @@ def test_slow_repair_qp_gets_the_time_left(monkeypatch):
     assert wall < 1.5, wall
 
 
-def test_repair_without_a_deadline_still_uses_pounce(monkeypatch):
-    called = []
-    real = pounce.project_to_feasible
+def test_the_repair_is_the_same_with_and_without_a_deadline(monkeypatch):
+    """It was pounce's own function without one, which changes with the pounce installed."""
 
-    def spy(*a, **k):
-        called.append(1)
-        return real(*a, **k)
+    def other(*a, **k):
+        raise AssertionError("the repair called the projection of the installed pounce")
 
-    monkeypatch.setattr(pounce, "project_to_feasible", spy)
+    monkeypatch.setattr(pounce, "project_to_feasible", other)
     ev = make_evaluator(_model())
-    assert PH._repair_to_feasible(ev, np.array([3.0, -3.0]), deadline=None) is not None
-    assert called == [1]
+    x0, want = _PROJECTIONS[0]
+    for deadline in (None, time.perf_counter() + 1e6):
+        x = PH._repair_to_feasible(ev, np.array(x0), deadline=deadline)
+        np.testing.assert_allclose(x, want, rtol=0, atol=1e-7)
