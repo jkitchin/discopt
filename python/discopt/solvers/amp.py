@@ -1060,9 +1060,19 @@ def _solve_milp_with_oa_recovery(
     convhull_ebd_encoding: str,
     bound_override: Optional[tuple[np.ndarray, np.ndarray]] = None,
     milp_solver: str = "auto",
+    deadline: Optional[float] = None,
+    need_bound: bool = False,
 ):
-    """Retry MILP solves after dropping the oldest half of OA cuts on infeasibility."""
-    from discopt._relax.milp_relaxation import build_milp_relaxation
+    """Retry MILP solves after dropping the oldest half of OA cuts on infeasibility.
+
+    ``need_bound`` says that the caller has no dual bound yet: a partitioned MILP that
+    runs out of time without one gives way to the relaxation without the partition. Past
+    ``deadline`` neither a build goes on nor a solve starts, and the status is
+    ``"time_limit"``.
+    """
+    from discopt._relax.canonical_expr import RelaxationBuildAborted
+    from discopt._relax.discretization import DiscretizationState
+    from discopt._relax.milp_relaxation import MilpRelaxationResult, build_milp_relaxation
 
     active_oa_cuts = list(oa_cuts or [])
     max_retries = max(1, len(active_oa_cuts).bit_length() + 1)
@@ -1070,28 +1080,51 @@ def _solve_milp_with_oa_recovery(
     varmap = None
     mip_solve_count = 0
 
-    for _retry in range(max_retries):
-        milp_model, varmap = build_milp_relaxation(
-            model,
-            terms,
-            disc_state,
-            incumbent,
-            oa_cuts=active_oa_cuts,
-            convhull_formulation=convhull_formulation,
-            convhull_ebd=convhull_ebd,
-            convhull_ebd_encoding=convhull_ebd_encoding,
-            bound_override=bound_override,
-        )
+    def _solve(partition):
+        """The MILP over ``partition`` and its result, which is ``time_limit`` too when the
+        deadline passes before the solve."""
+        nonlocal mip_solve_count, varmap
+        try:
+            milp_model, varmap = build_milp_relaxation(
+                model,
+                terms,
+                partition,
+                incumbent,
+                oa_cuts=active_oa_cuts,
+                convhull_formulation=convhull_formulation,
+                convhull_ebd=convhull_ebd,
+                convhull_ebd_encoding=convhull_ebd_encoding,
+                bound_override=bound_override,
+                abort_deadline=deadline,
+            )
+        except RelaxationBuildAborted:
+            return None, MilpRelaxationResult(status="time_limit")
+        limits = [t for t in (time_limit, _remaining_wall_time(deadline)) if t is not None]
+        if limits and min(limits) <= 0.0:
+            return milp_model, MilpRelaxationResult(status="time_limit")
         # Pass `backend` only when non-default so the default path calls
         # `.solve(time_limit, gap_tolerance)` exactly as before (keeps minimal
         # `.solve` implementations / mocks working).
         _backend_kw: _BackendKw = {} if milp_solver == "auto" else {"backend": milp_solver}
-        milp_result = milp_model.solve(
-            time_limit=time_limit,
+        mip_solve_count += 1
+        return milp_model, milp_model.solve(
+            time_limit=min(limits, default=None),
             gap_tolerance=gap_tolerance,
             **_backend_kw,
         )
-        mip_solve_count += 1
+
+    for _retry in range(max_retries):
+        milp_model, milp_result = _solve(disc_state)
+        if (
+            need_bound
+            and milp_result.bound is None
+            and milp_result.status in ("time_limit", "iteration_limit", "node_limit")
+            and disc_state.partitions
+        ):
+            logger.info("AMP: no bound from the partitioned MILP in its time; solving without")
+            _plain_model, plain_result = _solve(DiscretizationState())
+            if plain_result.bound is not None or plain_result.status == "infeasible":
+                milp_result = plain_result
         # #1351 defect 2: carry out whether the partition-refinement pass that built
         # this relaxation had anything to act on.
         milp_result.partition_refinable_atoms = getattr(
@@ -1112,7 +1145,6 @@ def _solve_milp_with_oa_recovery(
         active_oa_cuts = active_oa_cuts[drop_count:]
 
     assert milp_result is not None
-    assert varmap is not None
     return milp_result, varmap, active_oa_cuts, mip_solve_count
 
 
@@ -2423,6 +2455,7 @@ def _solve_amp_impl(
         initialize_partitions,
     )
     from discopt._relax.partition_selection import pick_partition_vars, widen_partition_vars
+    from discopt._relax.presolve_deadline import WalkDeadlineReached
     from discopt._relax.tangent_rounding import is_affine_expression
     from discopt._relax.term_classifier import classify_nonlinear_terms
     from discopt._tape_nlp_evaluator import make_evaluator
@@ -2471,7 +2504,9 @@ def _solve_amp_impl(
             from discopt._relax.convexity import classify_model as _classify_convexity
             from discopt.solver import _solve_continuous
 
-            is_convex, _ = _classify_convexity(model, use_certificate=True)
+            is_convex, _ = _classify_convexity(
+                model, use_certificate=True, deadline=t_start + time_limit
+            )
             if is_convex and _routes_to_verified_lp(model):
                 # A pure LP takes the default route's verified LP engine (#1229):
                 # ``DISCOPT_LP_ENGINE`` decides, with the same Rust fallback as
@@ -2614,7 +2649,29 @@ def _solve_amp_impl(
         constraint_lb,
         constraint_ub,
     )
-    oa_convexity = classify_oa_cut_convexity(model, use_certificate=True, on_domain=True)
+    # ── Classify nonlinear terms ─────────────────────────────────────────────
+    try:
+        terms = classify_nonlinear_terms(model, abort_deadline=deadline)
+    except WalkDeadlineReached:
+        # Nothing below runs without the terms. The caller's feasible start is a point.
+        logger.info("AMP: the time limit ended the reading of the model's terms")
+        return _finish(
+            SolveResult(
+                status="time_limit" if presolve_incumbent is None else "feasible",
+                objective=(
+                    None
+                    if presolve_incumbent_obj is None
+                    else _from_minimization_space(presolve_incumbent_obj)
+                ),
+                x=None if presolve_incumbent is None else _build_x_dict(presolve_incumbent, model),
+                wall_time=time.perf_counter() - t_start,
+                mip_count=0,
+                gap_certified=False,
+            )
+        )
+    oa_convexity = classify_oa_cut_convexity(
+        model, use_certificate=True, deadline=deadline, on_domain=True
+    )
     # #1297: cut generation indexes the mask, senses and skip reasons per
     # evaluator row, and an array-valued Constraint is several rows. Indexed per
     # object, every direct OA call on such a model raised IndexError below.
@@ -2649,8 +2706,6 @@ def _solve_amp_impl(
             len(oa_rows.convex_mask),
         )
 
-    # ── Classify nonlinear terms ─────────────────────────────────────────────
-    terms = classify_nonlinear_terms(model)
     logger.info(
         "AMP: %d bilinear, %d trilinear, %d multilinear, %d monomial, %d general_nl terms",
         len(terms.bilinear),
@@ -3105,7 +3160,7 @@ def _solve_amp_impl(
         # logged at WARNING and turned into ``status="error"``, which hid a
         # ``TypeError`` on integer array variables (#1502) behind an honest-looking
         # status. Let it propagate (CLAUDE.md §3).
-        milp_result, varmap, active_oa_cuts, iter_mip_count = _solve_milp_with_oa_recovery(
+        milp_result, _varmap, active_oa_cuts, iter_mip_count = _solve_milp_with_oa_recovery(
             model=model,
             terms=terms,
             disc_state=disc_state,
@@ -3118,6 +3173,8 @@ def _solve_amp_impl(
             convhull_ebd_encoding=convhull_ebd_encoding,
             bound_override=(flat_lb, flat_ub),
             milp_solver=milp_solver,
+            deadline=deadline,
+            need_bound=not np.isfinite(LB),
         )
         mip_count += iter_mip_count
         oa_cuts = active_oa_cuts

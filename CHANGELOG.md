@@ -276,6 +276,17 @@ The release procedure that produces these entries is documented in
   - *`solver="amp"`* had no refinement for such products, and none for rows that are convex only where they have a value. It now certifies
     32 instead of 25 of the 74 models in the repository in 8 s, and 21 instead of 3 of 48 random ones in 6 s.
     `DISCOPT_AFFINE_PRODUCT_PARTITION=0` turns the refinement of products off.
+- **Every way of solving a model keeps `time_limit`.** Of 195 runs of 43 methods on models that take longer than their
+  limit, 17 returned more than 1.6 s after a limit of 1 s, the latest after 41 s. Of 1,888 runs at eight
+  limits from 0.1 to 12 s one still did, by 0.03 s, and its cause is fixed as well.
+  - Dense models (`exp(A @ x)`, `x @ Q @ x` with hundreds of columns) kept every method busy with their derivatives or their
+    matrices. Several are now solved where they only ended late: a convex QP with 2,500 columns in 19 s, two matrices of
+    600 rows in 4 s.
+  - `solver="amp"`, `"direct"`, `"sgo"`, `"mip-nlp"`, `gdp_method="enumerate"` and the multi-objective methods looked at the clock
+    between steps that could take many times the limit. An engine that starts late gets the time that is left, not the whole limit.
+  - A solve whose time ends in the set-up returns `time_limit` without a point.
+  - `solver="amp"`, `solver="mip-nlp"` and `presolve=False` ended in `RecursionError` on a nonconvex model with a row
+    `A @ x <= b` of about 1,000 columns or more. They solve it now.
 - **Nonconvex models that the Rust crate left open and the earlier route proved (#2925).** Of 24 such MINLPLib models
   20 are certified again at 30 s, and 1 was before. Models with a variable that has no bound got no lower bound at all, proofs were
   withdrawn because a point used up the row tolerance, and a constant objective, which asks for a point only, was searched

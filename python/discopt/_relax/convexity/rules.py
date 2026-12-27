@@ -69,7 +69,7 @@ from typing import Any, Optional, TypeVar, cast
 
 import numpy as np
 
-from discopt import _timing
+from discopt import _setup_clock, _timing
 from discopt.modeling.core import (
     BinaryOp,
     Constant,
@@ -374,7 +374,7 @@ def _struct_hash(expr: Expression, hcache: dict) -> int:
         if v.ndim == 0:
             h = hash(("c", float(v)))
         else:
-            h = hash(("c", v.shape, tuple(float(t) for t in v.ravel().tolist())))
+            h = hash(("c", v.shape, (v + 0.0).tobytes()))  # ``-0.0 + 0.0`` is ``0.0``
     elif isinstance(expr, Variable):
         h = hash(("v", expr.name))
     elif isinstance(expr, Parameter):
@@ -1989,6 +1989,12 @@ def _const_weighted_curvature(weights: np.ndarray, curv: Curvature) -> Curvature
     return Curvature.UNKNOWN
 
 
+#: Where a constant matrix keeps the proof that its quadratic form is convex or concave.
+#: Every classification of a solve meets the same node, and the eigenvalues of 2,500 rows
+#: take 1 s. A failed proof is not kept: the end of the solve may have cut it short.
+_PROVED_ATTR = "_quadratic_form_proof"
+
+
 def _quadratic_form_info(
     expr: MatMulExpression, model: Optional[Model], cache: dict
 ) -> Optional[ExprInfo]:
@@ -2018,14 +2024,18 @@ def _quadratic_form_info(
         return None
     if classify_expr_info(u, model, cache).curvature != Curvature.AFFINE:
         return None
-    from .eigenvalue import psd_proved
+    proved = getattr(q_expr, _PROVED_ATTR, None)
+    if proved is None:
+        from .eigenvalue import psd_proved
 
-    S = 0.5 * (Q + Q.T)
-    if psd_proved(S):
-        return ExprInfo(Curvature.CONVEX, Sign.NONNEG)
-    if psd_proved(-S):
-        return ExprInfo(Curvature.CONCAVE, Sign.NONPOS)
-    return None
+        S = 0.5 * (Q + Q.T)
+        if psd_proved(S):
+            proved = ExprInfo(Curvature.CONVEX, Sign.NONNEG)
+        elif psd_proved(-S):
+            proved = ExprInfo(Curvature.CONCAVE, Sign.NONPOS)
+        if proved is not None and isinstance(q_expr, Constant):
+            setattr(q_expr, _PROVED_ATTR, proved)
+    return proved
 
 
 #: Largest ``Q`` the quadratic-form rule runs a dense eigenvalue test on.
@@ -2379,6 +2389,7 @@ def classify_model_parts(
     reported ``False`` instead of raising :class:`ConvexityBudgetExceeded` (#2600).
     Off by default: a per-part report would then name rows it never looked at.
     """
+    _setup_clock.checkpoint("the convexity classification")
     return _run_with_deep_recursion(
         lambda: _classify_model_inner(
             model,

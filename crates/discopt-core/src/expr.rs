@@ -5,6 +5,7 @@
 //! an [`ExprId`] (lightweight index). The arena provides O(1) lookup
 //! and guaranteed memory locality for tree-walking passes.
 
+use crate::clock::{past, Instant};
 use std::fmt;
 
 // ─────────────────────────────────────────────────────────────
@@ -512,6 +513,36 @@ impl std::hash::Hasher for PrehashedHasher {
 
 type PrehashedMap<V> =
     std::collections::HashMap<u64, V, std::hash::BuildHasherDefault<PrehashedHasher>>;
+
+/// A cheap hash for the column indices that key a [`QuadForm`]: most of the time spent on
+/// a dense form went to the default one. The indices are the model's own, so its
+/// protection against chosen keys is not needed.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ColumnHasher(u64);
+
+impl std::hash::Hasher for ColumnHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(u64::from(b));
+        }
+    }
+    fn write_u64(&mut self, v: u64) {
+        // Both halves of the product by an odd constant (2^64 / the golden ratio), so that
+        // every bit of the key reaches the low bits, which choose the bucket.
+        let wide = u128::from(self.0 ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.0 = (wide as u64) ^ ((wide >> 64) as u64);
+    }
+    fn write_usize(&mut self, v: usize) {
+        self.write_u64(v as u64);
+    }
+}
+
+/// Coefficients by column, or by pair of columns, as [`QuadForm`] keeps them.
+pub type Coefficients<K> =
+    std::collections::HashMap<K, f64, std::hash::BuildHasherDefault<ColumnHasher>>;
 
 /// The intern table: structural-key hash -> id of the first node with that key.
 ///
@@ -1423,6 +1454,17 @@ impl ExprArena {
     /// braces can evaluate the returned form against `evaluate` at a random
     /// point; they agree to machine precision by construction.
     pub fn quadratic_form(&self, id: ExprId, max_terms: usize) -> Option<QuadForm> {
+        self.quadratic_form_until(id, max_terms, None)
+    }
+
+    /// [`Self::quadratic_form`], which also ends with `None` once `deadline` has passed: a
+    /// dense `x @ Q @ x` of 2,500 columns takes 1.7 s.
+    pub fn quadratic_form_until(
+        &self,
+        id: ExprId,
+        max_terms: usize,
+        deadline: Option<Instant>,
+    ) -> Option<QuadForm> {
         let offsets = self.var_offset_map();
         // #2706: a flat linear row -- what `add_linear_constraints` and
         // `add_linear_objective` build -- is read off directly. The general walk
@@ -1439,7 +1481,7 @@ impl ExprArena {
         };
         let mut out = match fast {
             Some(q) if q.n_terms() <= max_terms => q,
-            _ => self.quadratic_form_walk(id, max_terms, &offsets)?,
+            _ => self.quadratic_form_walk(id, max_terms, &offsets, deadline)?,
         };
         // Drop exact zeros once, at the end. Pruning inside the accumulation
         // loop would re-scan the whole accumulator per term and reintroduce
@@ -1553,11 +1595,15 @@ impl ExprArena {
         id: ExprId,
         max_terms: usize,
         offsets: &VarOffsets,
+        deadline: Option<Instant>,
     ) -> Option<QuadForm> {
-        let vals = self.quadratic_entries(id, max_terms, offsets)?;
+        let vals = self.quadratic_entries(id, max_terms, offsets, deadline)?;
         // An array-valued objective is not a scalar quadratic form.
-        let [q] = vals.as_slice() else { return None };
-        Some(q.clone())
+        let mut vals = std::rc::Rc::try_unwrap(vals).unwrap_or_else(|shared| (*shared).clone());
+        if vals.len() != 1 {
+            return None;
+        }
+        vals.pop()
     }
 
     /// [`Self::quadratic_form_walk`] for a node of any shape, entry by entry.
@@ -1566,6 +1612,7 @@ impl ExprArena {
         id: ExprId,
         max_terms: usize,
         offsets: &VarOffsets,
+        deadline: Option<Instant>,
     ) -> Option<std::rc::Rc<Vec<QuadForm>>> {
         let mut memo: std::collections::HashMap<ExprId, Option<std::rc::Rc<Vec<QuadForm>>>> =
             std::collections::HashMap::new();
@@ -1617,7 +1664,7 @@ impl ExprArena {
                 }
             } else {
                 shapes.record(self, cur);
-                let v = self.quad_combine(cur, offsets, &memo, &shapes);
+                let v = self.quad_combine(cur, offsets, &memo, &shapes, deadline);
                 if let Some(rc) = v.as_ref() {
                     live += rc.iter().map(|q| q.n_terms()).sum::<usize>();
                     // Declining here keeps a would-be dense `Q` from ever being
@@ -1659,7 +1706,11 @@ impl ExprArena {
         offsets: &std::collections::HashMap<usize, usize>,
         memo: &std::collections::HashMap<ExprId, Option<std::rc::Rc<Vec<QuadForm>>>>,
         shapes: &ShapeMemo,
+        deadline: Option<Instant>,
     ) -> Option<std::rc::Rc<Vec<QuadForm>>> {
+        if deadline.is_some_and(past) {
+            return None;
+        }
         let child = |c: &ExprId| -> Option<std::rc::Rc<Vec<QuadForm>>> { memo.get(c)?.clone() };
         // Operand shapes for the array-aware arms; `None` (decline) when a
         // shape is unknown.
@@ -1823,13 +1874,21 @@ impl ExprArena {
                 let rows = if ls.len() == 1 { 1 } else { ls[0] };
                 let cols = if rs.len() == 1 { 1 } else { rs[1] };
                 let mut out = Vec::with_capacity(rows * cols);
+                let mut unread = 0;
                 for i in 0..rows {
                     for j in 0..cols {
                         let mut acc = QuadForm::default();
                         for p in 0..inner {
                             let lf = if ls.len() == 1 { p } else { i * inner + p };
                             let rf = if rs.len() == 1 { p } else { p * cols + j };
-                            acc.add_assign_scaled(&l[lf].mul(&r[rf])?, 1.0);
+                            acc.add_product(&l[lf], &r[rf])?;
+                            unread += 1 + l[lf].n_terms() + r[rf].n_terms();
+                            if unread > 100_000 {
+                                unread = 0;
+                                if deadline.is_some_and(past) {
+                                    return None;
+                                }
+                            }
                         }
                         out.push(acc);
                     }
@@ -1953,7 +2012,7 @@ impl ExprArena {
     /// The degree of a node without variables: 0 when its entries are finite numbers. One
     /// that is not (`log(-1)`) is no polynomial, and no row of an LP can hold it.
     fn constant_degree(&self, id: ExprId) -> usize {
-        match self.quadratic_entries(id, usize::MAX, &VarOffsets::default()) {
+        match self.quadratic_entries(id, usize::MAX, &VarOffsets::default(), None) {
             Some(vals)
                 if vals
                     .iter()
@@ -2750,7 +2809,7 @@ mod tests {
     /// finiteness check: what `quadratic_form` returned before the #2706 fast path.
     fn walk_form(a: &ExprArena, id: ExprId) -> Option<QuadFormCoo> {
         let offsets = a.var_offset_map();
-        let mut out = a.quadratic_form_walk(id, 20_000_000, &offsets)?;
+        let mut out = a.quadratic_form_walk(id, 20_000_000, &offsets, None)?;
         out.linear.retain(|_, v| *v != 0.0);
         out.quadratic.retain(|_, v| *v != 0.0);
         if !out.is_finite() {
@@ -3162,6 +3221,41 @@ mod tests {
         assert_eq!(qf_eval(&q, &pt), a.evaluate(root, &pt));
     }
 
+    /// A matrix product is one node, so the walk asks for the time inside it too.
+    #[test]
+    fn a_quadratic_form_ends_with_its_deadline() {
+        use std::time::Duration;
+        let n = 500;
+        let mut a = ExprArena::new();
+        let x = a.add(ExprNode::Variable {
+            name: "x".into(),
+            index: 0,
+            size: n,
+            shape: vec![n],
+        });
+        let q = a.add(ExprNode::ConstantArray(
+            (0..n * n).map(|k| 1.0 + k as f64).collect(),
+            vec![n, n],
+        ));
+        let xq = a.add(ExprNode::MatMul { left: x, right: q });
+        let xqx = a.add(ExprNode::MatMul { left: xq, right: x });
+        let begin = Instant::now();
+        let whole = a.quadratic_form(xqx, usize::MAX).unwrap();
+        let full = begin.elapsed();
+        assert_eq!(whole.n_terms(), n * (n + 1) / 2);
+
+        let part = full / 8;
+        let begin = Instant::now();
+        assert!(a
+            .quadratic_form_until(xqx, usize::MAX, Some(begin + part))
+            .is_none());
+        let took = begin.elapsed();
+        assert!(took < full / 2, "{took:?} of {full:?}");
+        // Time enough changes nothing.
+        let late = Some(Instant::now() + Duration::from_secs(3600));
+        assert_eq!(a.quadratic_form_until(xqx, usize::MAX, late), Some(whole));
+    }
+
     #[test]
     fn test_quadratic_form_2d_matmul_follows_numpy_1845() {
         // sum(B * (A @ X)) with X (2, 2): the walk used to contract A's and X's
@@ -3308,6 +3402,80 @@ mod tests {
             checked += 1;
         }
         assert_eq!(checked, 7);
+    }
+
+    /// The two short ways of [`QuadForm::add_product`] give the sums of the long one.
+    #[test]
+    fn adding_a_product_is_adding_what_mul_gives() {
+        let affine = |constant: f64, terms: &[(usize, f64)]| QuadForm {
+            constant,
+            linear: terms.iter().copied().collect(),
+            quadratic: Coefficients::default(),
+            deg: 1,
+        };
+        let mut forms: Vec<QuadForm> = [0.0, -0.0, 1.0, -2.5, f64::INFINITY, f64::NAN]
+            .into_iter()
+            .map(QuadForm::constant)
+            .collect();
+        forms.extend([
+            QuadForm::variable(0),
+            QuadForm::variable(3),
+            affine(0.0, &[(0, -1.5)]),
+            affine(0.0, &[(0, 2.0), (1, -0.5), (3, 1.0)]),
+            affine(4.0, &[(0, 1.0)]),
+            affine(-1.0, &[(1, 1.0), (2, 3.0)]),
+            affine(0.0, &[(2, f64::INFINITY)]),
+        ]);
+        let square = forms[9].mul(&forms[11]).unwrap();
+        forms.push(square.clone());
+        let nonzero = |q: &QuadForm| {
+            let linear = q.linear.iter().filter(|(_, v)| **v != 0.0);
+            let quadratic = q.quadratic.iter().filter(|(_, v)| **v != 0.0);
+            let linear: std::collections::BTreeMap<usize, f64> =
+                linear.map(|(k, v)| (*k, *v)).collect();
+            let quadratic: std::collections::BTreeMap<(usize, usize), f64> =
+                quadratic.map(|(k, v)| (*k, *v)).collect();
+            (q.constant, linear, quadratic, q.deg)
+        };
+        let mut finite = 0;
+        for a in &forms {
+            for b in &forms {
+                let (mut short, mut long) = (square.clone(), square.clone());
+                let product = a.mul(b);
+                assert_eq!(short.add_product(a, b).is_some(), product.is_some());
+                let Some(product) = product else { continue };
+                long.add_assign_scaled(&product, 1.0);
+                assert_eq!(short.is_finite(), long.is_finite(), "{a:?} {b:?}");
+                if long.is_finite() {
+                    assert_eq!(nonzero(&short), nonzero(&long), "{a:?} {b:?}");
+                    finite += 1;
+                }
+            }
+        }
+        assert!(finite > 60, "{finite}");
+    }
+
+    /// The low bits choose the bucket: the columns, their pairs and the columns of a
+    /// wide stride all have to spread over them.
+    #[test]
+    fn the_hash_of_a_column_reaches_its_low_bits() {
+        use std::hash::{BuildHasher, BuildHasherDefault};
+        let of = BuildHasherDefault::<ColumnHasher>::default();
+        let most = |hashes: Vec<u64>| {
+            let mut held = [0usize; 256];
+            for h in &hashes {
+                held[(h % 256) as usize] += 1;
+            }
+            (held.into_iter().max().unwrap(), hashes.len() / 256)
+        };
+        let pairs = (0..256usize).flat_map(|i| (i..256).map(move |j| (i, j)));
+        for (most, mean) in [
+            most((0..32768usize).map(|k| of.hash_one(k)).collect()),
+            most((0..32768usize).map(|k| of.hash_one(k << 20)).collect()),
+            most(pairs.map(|k| of.hash_one(k)).collect()),
+        ] {
+            assert!(most < 3 * mean, "{most} of {mean}");
+        }
     }
 
     #[test]
@@ -4163,9 +4331,9 @@ pub struct QuadForm {
     /// The constant term.
     pub constant: f64,
     /// Linear coefficients, keyed by flat variable index.
-    pub linear: std::collections::HashMap<usize, f64>,
+    pub linear: Coefficients<usize>,
     /// Quadratic coefficients, keyed by `(i, j)` with `i <= j`.
-    pub quadratic: std::collections::HashMap<(usize, usize), f64>,
+    pub quadratic: Coefficients<(usize, usize)>,
     /// Structural degree (0, 1 or 2), carried explicitly.
     ///
     /// It is tracked incrementally rather than read off the maps for two
@@ -4189,12 +4357,12 @@ impl QuadForm {
 
     /// The degree-1 form `x_i`.
     pub fn variable(i: usize) -> Self {
-        let mut linear = std::collections::HashMap::with_capacity(1);
+        let mut linear = Coefficients::default();
         linear.insert(i, 1.0);
         Self {
             constant: 0.0,
             linear,
-            quadratic: std::collections::HashMap::new(),
+            quadratic: Coefficients::default(),
             deg: 1,
         }
     }
@@ -4244,6 +4412,13 @@ impl QuadForm {
         if s == 0.0 {
             return;
         }
+        // Room for all of `other` first: keys that arrive in the order of their hashes
+        // would pile up in a table that is still small.
+        let missing = |have: usize, more: usize| more.saturating_sub(have);
+        let linear = missing(self.linear.len(), other.linear.len());
+        self.linear.reserve(linear);
+        let quadratic = missing(self.quadratic.len(), other.quadratic.len());
+        self.quadratic.reserve(quadratic);
         for (k, v) in &other.linear {
             *self.linear.entry(*k).or_insert(0.0) += v * s;
         }
@@ -4282,6 +4457,36 @@ impl QuadForm {
             }
         }
         Some(out)
+    }
+
+    /// `self += a * b`, or `None` where [`Self::mul`] is.
+    ///
+    /// The same sums as adding that product. Two cases that make up a matrix product are
+    /// added without building it: a factor that is a constant, and one that is a variable.
+    fn add_product(&mut self, a: &Self, b: &Self) -> Option<()> {
+        for (f, g) in [(a, b), (b, a)] {
+            // A zero is left to `mul`, which keeps `0 * inf` a NaN for the caller to see.
+            if f.n_terms() == 0 && f.deg == 0 && f.constant != 0.0 {
+                self.add_assign_scaled(g, f.constant);
+                return Some(());
+            }
+        }
+        for (f, g) in [(a, b), (b, a)] {
+            let Some((&j, &one)) = f.linear.iter().next() else {
+                continue;
+            };
+            let variable = f.n_terms() == 1 && f.constant == 0.0 && one == 1.0;
+            if variable && f.deg == 1 && g.deg == 1 && g.constant == 0.0 {
+                for (&i, v) in &g.linear {
+                    let key = if i <= j { (i, j) } else { (j, i) };
+                    *self.quadratic.entry(key).or_insert(0.0) += v;
+                }
+                self.deg = 2;
+                return Some(());
+            }
+        }
+        self.add_assign_scaled(&a.mul(b)?, 1.0);
+        Some(())
     }
 
     /// The form as sparse COO plus linear and constant parts, ready for the

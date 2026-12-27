@@ -8,8 +8,8 @@ seconds left and its base build ran 36.7-40.1 s, so the solve returned at 57-60 
 Measured directly (``_root_relaxation_lower_bound`` on 3709, 3.0 s grant): 39.93 s
 and bound ``0.0`` flag-off, 3.08 s and ``None`` flag-on.
 
-``DISCOPT_ROOT_BUILD_ABORT`` also passes ``abort_deadline`` = grant + one fallback
-reserve (``_ROOT_BUILD_ABORT_GRACE_S``). These tests pin: past it the abort fires
+``DISCOPT_ROOT_BUILD_ABORT`` also passes ``abort_deadline`` = grant + a grace
+(``_ROOT_BUILD_ABORT_GRACE_S``). These tests pin: past it the abort fires
 and the fallback returns no bound (never a truncated one); a build that is late but
 inside the grace keeps its bound; and a build that finishes in its grant is
 unchanged by the flag.

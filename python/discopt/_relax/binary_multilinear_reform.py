@@ -231,6 +231,13 @@ def _binary_like(var: Variable, elem: int) -> bool:
     return lo > -1.0 and hi < 2.0
 
 
+def _has_binary_like(var: Variable) -> bool:
+    """Whether :func:`_binary_like` holds for some element of ``var``."""
+    if var.var_type != VarType.INTEGER:
+        return var.var_type == VarType.BINARY
+    return bool(np.any((np.asarray(var.lb) > -1.0) & (np.asarray(var.ub) < 2.0)))
+
+
 def _fixed_value(var: Variable, elem: int) -> Optional[float]:
     """The value of ``var[elem]`` when its bounds fix it (``lb == ub``, finite), else
     ``None``. A fixed column is a constant at every point of the model's box, so the
@@ -292,7 +299,9 @@ def _affine_entries(var: Variable, coefs: np.ndarray):
 _MatMulCache = dict[int, tuple[Expression, Optional[Expression]]]
 
 
-def _matmul_contraction(node: MatMulExpression, cache: _MatMulCache) -> Optional[Expression]:
+def _matmul_contraction(
+    node: MatMulExpression, cache: _MatMulCache, walk: Optional[WalkDeadline] = None
+) -> Optional[Expression]:
     """The explicit ``sum_k left[k] * right[k]`` of a scalar-valued ``@`` (#1744).
 
     ``c @ x`` and ``x @ Q @ x`` are the same polynomials as ``dm.sum(c * x)`` and
@@ -306,7 +315,7 @@ def _matmul_contraction(node: MatMulExpression, cache: _MatMulCache) -> Optional
     """
     hit = cache.get(id(node))
     if hit is None:
-        hit = (node, scalar_matmul_contraction(node))
+        hit = (node, scalar_matmul_contraction(node, None if walk is None else walk.check))
         cache[id(node)] = hit
     return hit[1]
 
@@ -330,6 +339,8 @@ def has_binary_multilinear_work(model: Model, abort_deadline: Optional[float] = 
     per node still takes 3-4 s on MINLPLib's ``milinfract``."""
     if model._objective is None:
         return False
+    if not any(_has_binary_like(v) for v in model._variables):
+        return False  # a witness has degree >= 1 in them; 30 s of scan on a dense QP
     bodies = [model._objective.expression]
     for c in model._constraints:
         if isinstance(c, Constraint):
@@ -338,9 +349,11 @@ def has_binary_multilinear_work(model: Model, abort_deadline: Optional[float] = 
     return any(_witness_scan(b, walk) for b in bodies)
 
 
-def _gate_children(node: Expression, mm: _MatMulCache) -> Optional[list[Expression]]:
+def _gate_children(
+    node: Expression, mm: _MatMulCache, walk: Optional[WalkDeadline] = None
+) -> Optional[list[Expression]]:
     if isinstance(node, MatMulExpression):
-        contraction = _matmul_contraction(node, mm)
+        contraction = _matmul_contraction(node, mm, walk)
         return None if contraction is None else [contraction]
     if affine_array_sum(node) is not None:
         return []  # read as its coefficients (``_affine_entries``)
@@ -375,7 +388,7 @@ def _witness_scan(root: Expression, walk: Optional[WalkDeadline] = None) -> bool
         if id(node) in memo:
             stack.pop()
             continue
-        children = _gate_children(node, mm)
+        children = _gate_children(node, mm, walk)
         if children is None:
             memo[id(node)] = (0, True, False)
             stack.pop()
@@ -576,7 +589,7 @@ def _poly_pow(p: dict, k: int, ctx: _ExpandCtx) -> dict:
 
 def _expand_children(node: Expression, ctx: _ExpandCtx) -> list[Expression]:
     if isinstance(node, MatMulExpression):
-        contraction = _matmul_contraction(node, ctx.matmul)
+        contraction = _matmul_contraction(node, ctx.matmul, ctx.walk)
         if contraction is None:
             raise _Unsupported("array-valued or unexpandable matmul")
         return [contraction]

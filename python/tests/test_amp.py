@@ -6,6 +6,7 @@ import os
 import shlex
 import shutil
 import subprocess
+import time
 import warnings
 from pathlib import Path
 from types import SimpleNamespace
@@ -921,7 +922,9 @@ def test_solve_amp_convex_model_delegates_to_continuous_solver(monkeypatch):
     m.minimize((x - 0.25) ** 2)
     captured = {}
 
-    monkeypatch.setattr(convexity_mod, "classify_model", lambda model, use_certificate: (True, {}))
+    monkeypatch.setattr(
+        convexity_mod, "classify_model", lambda model, use_certificate, deadline: (True, {})
+    )
 
     def fake_solve_continuous(
         model,
@@ -2749,8 +2752,9 @@ def test_oa_cut_recovery_drops_oldest_half(monkeypatch):
         convhull_ebd=False,
         convhull_ebd_encoding="gray",
         bound_override=None,
+        abort_deadline=None,
     ):
-        del model, terms, disc_state, incumbent, bound_override
+        del model, terms, disc_state, incumbent, bound_override, abort_deadline
         assert convhull_formulation == "disaggregated"
         assert convhull_ebd is False
         assert convhull_ebd_encoding == "gray"
@@ -2838,6 +2842,7 @@ def test_oa_cut_generation_receives_convex_constraint_mask(monkeypatch):
     m.subject_to(x[0] ** 2 - x[1] >= 0.0)
     m.minimize(x[0] + x[1])
 
+    begun = time.perf_counter()
     result = m.solve(
         solver="amp",
         apply_partitioning=False,
@@ -2848,6 +2853,8 @@ def test_oa_cut_generation_receives_convex_constraint_mask(monkeypatch):
     )
 
     assert result.status in ("optimal", "feasible")
+    # The limit of the solve is that of the convexity test too.
+    assert begun < classify_calls[0].pop("deadline") <= time.perf_counter() + 5
     assert classify_calls == [{"use_certificate": True, "on_domain": True}]
     # Once at the MILP's point and once at the incumbent.
     assert recorded_masks == [[True, False]] * 2

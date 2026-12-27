@@ -23,6 +23,8 @@ senses.
 
 from __future__ import annotations
 
+import math
+import time
 from typing import Iterable, Optional
 
 import numpy as np
@@ -88,6 +90,52 @@ def evaluate_expression(expr, model, x_dict: dict[str, np.ndarray]) -> float:
     return _scalar(evaluate_at(expr, model, x_flat))
 
 
+class _BudgetSpent(Exception):
+    """``total_time_limit`` ended before the anchors were known, so there is no sweep."""
+
+
+class _TimeBudget:
+    """Wall-clock budget for a sweep (MO7): what every solve of the sweep may take.
+
+    ``total=None`` disables the budget. Sweeps that honor it return the partial front
+    collected so far and tag the front method ``"<method>/truncated"`` so callers can tell
+    the sweep did not complete.
+    """
+
+    def __init__(self, total: Optional[float]) -> None:
+        self.total = None if total is None else float(total)
+        self._t0 = time.perf_counter()
+        self.truncated = False
+
+    def _left(self) -> float:
+        if self.total is None:
+            return math.inf
+        return max(0.0, self.total - (time.perf_counter() - self._t0))
+
+    def expired(self) -> bool:
+        if self._left() > 0.0:
+            return False
+        self.truncated = True
+        return True
+
+    def solve(self, model, kwargs: dict, share: int = 1):
+        """``model.solve(**kwargs)`` within the ``share``-th part of what is left.
+
+        The budget used to be read between the solves only, each of which had its own
+        ``time_limit``, an hour by default.
+        """
+        left = self._left() / share
+        own = kwargs.get("time_limit")
+        if left == math.inf or (own is not None and own <= left):
+            return model.solve(**kwargs)
+        t0 = time.perf_counter()
+        result = model.solve(**{**kwargs, "time_limit": left})
+        # Ended by the budget, not by an option of the caller.
+        if not result.gap_certified and time.perf_counter() - t0 >= left:
+            self.truncated = True
+        return result
+
+
 class ObjectiveEvaluator:
     """Lower a fixed list of objective expressions once and reuse them.
 
@@ -139,6 +187,7 @@ def ideal_point(
     *,
     senses: Optional[Iterable[str]] = None,
     warm_start: bool = True,
+    _budget: Optional[_TimeBudget] = None,
     **solve_kwargs,
 ) -> tuple[np.ndarray, list[dict[str, np.ndarray]]]:
     r"""Compute the ideal point and per-objective anchor solutions.
@@ -178,6 +227,7 @@ def ideal_point(
     """
     senses_list = _as_senses(senses, len(objectives))
     saved_objective = model._objective
+    budget = _budget or _TimeBudget(None)
     ideal = np.zeros(len(objectives), dtype=np.float64)
     anchors: list[dict[str, np.ndarray]] = []
     last_x: Optional[dict[str, np.ndarray]] = None
@@ -193,8 +243,11 @@ def ideal_point(
             if warm_start and last_x is not None and "initial_solution" not in kwargs:
                 kwargs["initial_solution"] = _x_to_var_dict(model, last_x)
 
-            result = model.solve(**kwargs)
+            # An even part for each anchor to come, and one for the sweep.
+            result = budget.solve(model, kwargs, share=len(objectives) - i + 1)
             if result.x is None or result.objective is None:
+                if budget.truncated:
+                    raise _BudgetSpent
                 raise RuntimeError(
                     f"ideal-point solve for objective {i} failed: status={result.status}"
                 )
@@ -275,6 +328,7 @@ def lexicographic_payoff(
     senses: Optional[Iterable[str]] = None,
     warm_start: bool = True,
     lex_tol: float = 1e-6,
+    _budget: Optional[_TimeBudget] = None,
     **solve_kwargs,
 ) -> tuple[np.ndarray, np.ndarray, list[dict[str, np.ndarray]]]:
     r"""Lexicographic payoff table (AUGMECON2, Mavrotas & Florios 2013).
@@ -330,6 +384,8 @@ def lexicographic_payoff(
     k = len(objectives)
     signs = [1.0 if s == "min" else -1.0 for s in senses_list]
     saved_objective = model._objective
+    budget = _budget or _TimeBudget(None)
+    n_solved = 0
     tracked_cons: list = []  # lexicographic tolerance constraints, by identity
     # Compile each objective once and reuse across all lexicographic passes and
     # the payoff-table fill (MO5). The lexicographic passes add constraints (not
@@ -349,7 +405,7 @@ def lexicographic_payoff(
     last_x: Optional[dict[str, np.ndarray]] = None
 
     def _solve(expr, sense):
-        nonlocal last_x
+        nonlocal last_x, n_solved
         if sense == "min":
             model.minimize(expr)
         else:
@@ -357,8 +413,11 @@ def lexicographic_payoff(
         kwargs = dict(solve_kwargs)
         if warm_start and last_x is not None and "initial_solution" not in kwargs:
             kwargs["initial_solution"] = _x_to_var_dict(model, last_x)
-        result = model.solve(**kwargs)
+        n_solved += 1
+        result = budget.solve(model, kwargs, share=k * k - n_solved + 2)
         if result.x is None or result.objective is None:
+            if budget.truncated:
+                raise _BudgetSpent
             raise RuntimeError(f"lexicographic payoff solve failed: status={result.status}")
         last_x = result.x
         return result

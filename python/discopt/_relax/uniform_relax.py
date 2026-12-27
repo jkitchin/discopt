@@ -2189,19 +2189,17 @@ class _Builder:
         return lb, ub
 
     # -- the recursive representation walk (bottom-up) ---------------------- #
-    def poll_abort(self, what: str) -> None:
+    def poll_abort(self, what: str, every: int = _ABORT_POLL_STRIDE) -> None:
         """Raise :class:`RelaxationBuildAborted` once ``abort_deadline`` has passed,
-        reading the clock every ``_ABORT_POLL_STRIDE`` calls. Polled by ``rep`` and by
+        reading the clock each ``every``-th call. Polled by ``rep``, by the piecewise
+        refinement of a product (one can take 0.1 s, so ``every=1``) and by
         the RLT passes, which add rows outside it (#2492: on
         nd_netgen-3000-1-1-b-b-ns_7 the linear-equality RLT pass ran 16 s past a
         4.5 s abort deadline, which the one check before the passes could not see)."""
         if self._abort_deadline is None:
             return
         self._abort_polls += 1
-        if (
-            self._abort_polls % _ABORT_POLL_STRIDE == 0
-            and time.perf_counter() >= self._abort_deadline
-        ):
+        if self._abort_polls % every == 0 and time.perf_counter() >= self._abort_deadline:
             raise RelaxationBuildAborted(
                 f"relaxation build passed its abort deadline after "
                 f"{self._abort_polls} polls ({what})"
@@ -2295,7 +2293,7 @@ class _Builder:
             return False  # univariate composites are a separate class/stage
         kind = node.kind
         if kind == "sum":
-            return not is_affine(node) and not self._constant_indefinite_bilinear_sum(node)
+            return not is_affine(node) and not self._constant_indefinite_sum(node)
         if kind == "callN":
             return True
         if kind == "call":
@@ -2321,56 +2319,102 @@ class _Builder:
             # ~7 ms each and ran the root relaxation build to many minutes past
             # the time limit. Bound-neutral: the node falls through to McCormick
             # exactly as it did after the failed certificate.
-            if (
-                len(node.children) == 2
-                and all(c.kind == "var" for c in node.children)
-                and tuple(node.payload[0]) == (1, 1)
-            ):
-                return False
+            if len(node.children) == 2 and tuple(node.payload[0]) == (1, 1):
+                if all(c.kind == "var" for c in node.children):
+                    return False
+                return not self._indefinite_affine_product(node)
             return True
         return False  # prod (bilinear) / opaque
 
-    def _constant_indefinite_bilinear_sum(self, node: CNode) -> bool:
-        """Whether ``node`` is a sum whose curvature proof can only abstain: affine
-        terms plus products ``x_i * x_j`` of two distinct variables (#2394).
+    def _indefinite_affine_product(self, node: CNode) -> bool:
+        """Whether the two factors of ``node`` are affine and their product has no
+        curvature to prove: the bare bilinear exclusion for ``(a.x + p) * (b.x + q)``.
 
-        Its Hessian is the constant symmetric matrix ``C`` of the products' combined
-        coefficients, with a zero diagonal. When some ``|C_ij|`` exceeds twice the
-        certificate tolerance, ``C`` is nonzero with trace 0, so it is indefinite on
-        every box; DCP cannot call a product of two free columns convex or concave,
-        and the interval-Hessian proof abstains on every sub-box (the Gershgorin
-        bound of row ``i`` is ``0 ∓ Σ_j |C_ij|``). This is the bare-bilinear
-        exclusion below (#1662), extended to the multilinear split's defining rows
-        ``w - x*y`` and to objectives that sum such products. On autocorr_bern55-41's
-        split every one of the 33,209 curvature proofs of a build was such a row.
-
-        Kept on the proving path, unchanged: a product with a factor of zero width in
-        the box (it is affine there), and coefficients that cancel or sit within the
-        tolerance, where the Gershgorin bound can pass.
+        Its Hessian ``a b' + b a'`` is constant, with extreme eigenvalues
+        ``a.b -/+ |a||b|``: of both signs unless ``a`` and ``b`` are parallel. ``a`` and
+        ``b`` are over the columns free in the box, since the product is affine in the
+        fixed ones. Parallel up to rounding, or within the certificate's tolerance of a
+        semidefinite matrix, stays on the proving path. The proofs that this saves took 9
+        of the 11.5 s of the build for a dense quadratic objective in 200 columns.
         """
         from discopt._relax.milp_relaxation import _COMPOSITE_CURV_TOL
 
-        coeffs = node.payload[0]
+        a, b = map(self._free_affine, node.children)
+        if a is None or b is None:
+            return False
+        norms = math.hypot(*a.values()) * math.hypot(*b.values())
+        dot = math.fsum(c * b[j] for j, c in a.items() if j in b)
+        return norms - abs(dot) > max(2.0 * _COMPOSITE_CURV_TOL, 1e-9 * norms)
+
+    def _free_affine(self, node: CNode) -> Optional[dict[int, float]]:
+        """The coefficients of an affine ``node`` over the columns free in the box."""
+        if not is_affine(node):
+            return None
+        coeffs = self.rep(node).coeffs
+        return {j: c for j, c in coeffs.items() if self.col_ub[j] > self.col_lb[j]}
+
+    def _constant_indefinite_sum(self, node: CNode) -> bool:
+        """Whether ``node`` is a quadratic sum whose curvature proof can only abstain:
+        affine terms, products of two affine factors, and squares of one (#2394).
+
+        Its Hessian is a constant matrix ``C``. A principal 2x2 minor of ``C`` with
+        eigenvalues of both signs, each beyond twice the certificate tolerance, makes
+        ``C`` indefinite on every box (interlacing), so neither DCP nor the
+        interval-Hessian proof can succeed. This is the bare-bilinear exclusion of
+        :meth:`_lift_eligible` (#1662), extended to the multilinear split's defining rows
+        ``w - x*y`` (on autocorr_bern55-41 every one of the 33,209 curvature proofs of a
+        build was such a row) and to a dense quadratic objective.
+
+        Everything else stays on the proving path: any other term, a Hessian with no such
+        minor (it may still be indefinite), and one too large to write out.
+        """
+        from discopt._relax.milp_relaxation import _COMPOSITE_CURV_TOL
+
         pairs: dict[tuple[int, int], float] = {}
-        for child, coef in zip(node.children, coeffs):
-            if child.kind == "prod":
-                if (
-                    len(child.children) != 2
-                    or tuple(child.payload[0]) != (1, 1)
-                    or not all(c.kind == "var" for c in child.children)
-                ):
-                    return False
-                i, j = (int(c.payload) for c in child.children)
-                if i == j:
-                    return False
-                for col in (i, j):
-                    if not (0 <= col < self.n_orig) or not (self.col_ub[col] > self.col_lb[col]):
-                        return False
-                key = (i, j) if i < j else (j, i)
-                pairs[key] = pairs.get(key, 0.0) + float(coef)
-            elif not is_affine(child):
+        forms: list[tuple[dict[int, float], dict[int, float], float]] = []
+        for child, coef in zip(node.children, node.payload[0]):
+            if is_affine(child):
+                continue
+            if child.kind == "prod" and tuple(child.payload[0]) == (1, 1):
+                left, right = child.children
+            elif child.kind == "pow" and float(child.payload) == 2.0:
+                left = right = child.children[0]
+            else:
                 return False
-        return any(abs(c) > 2.0 * _COMPOSITE_CURV_TOL for c in pairs.values())
+            if left.kind == "var" and right.kind == "var" and left is not right:
+                i, j = int(left.payload), int(right.payload)
+                if self.col_ub[i] > self.col_lb[i] and self.col_ub[j] > self.col_lb[j]:
+                    key = (i, j) if i < j else (j, i)
+                    pairs[key] = pairs.get(key, 0.0) + float(coef)
+                continue
+            a, b = self._free_affine(left), self._free_affine(right)
+            if a is None or b is None:
+                return False
+            forms.append((a, b, float(coef)))
+        tol = 2.0 * _COMPOSITE_CURV_TOL
+        if not forms:  # the diagonal is zero: each entry is a minor of eigenvalues -/+ |c|
+            return any(abs(c) > tol for c in pairs.values())
+        cols = sorted({j for f in forms for form in f[:2] for j in form}.union(*pairs))
+        if len(cols) > _MAX_HESSIAN_COLUMNS:
+            return False
+        at = {j: k for k, j in enumerate(cols)}
+        hess = np.zeros((len(cols), len(cols)))
+        for a, b, coef in forms:
+            rows = np.fromiter((at[j] for j in a), dtype=np.intp, count=len(a))
+            others = np.fromiter((at[j] for j in b), dtype=np.intp, count=len(b))
+            hess[np.ix_(rows, others)] += coef * np.multiply.outer(
+                list(a.values()), list(b.values())
+            )
+        for (i, j), c in pairs.items():
+            hess[at[i], at[j]] += c
+        hess = hess + hess.T
+        diag = np.diag(hess)
+        # Eigenvalues of [[p, r], [r, q]]: (p + q)/2 -/+ sqrt(((p - q)/2)**2 + r**2). Beyond
+        # rounding too, for a sum of squares whose minors are 0 in exact arithmetic.
+        tol = max(tol, 1e-9 * float(np.max(np.abs(hess), initial=0.0)))
+        mean = (diag[:, None] + diag[None, :]) / 2.0
+        radius = np.hypot((diag[:, None] - diag[None, :]) / 2.0, hess)
+        return bool(np.any(radius - np.abs(mean) > tol))
 
     def _lift_certificate(self, node: CNode) -> "Optional[tuple]":
         """The curvature certificate ``_try_convex_lift`` lifts on: ``(curvature,
@@ -5664,6 +5708,8 @@ def _clamped_breakpoints(
     return dedup
 
 
+#: The largest Hessian that :meth:`_Builder._constant_indefinite_sum` writes out (32 MB).
+_MAX_HESSIAN_COLUMNS = 2000
 _MAX_PIECEWISE_CELLS = 144  # cap on grid cells per bilinear (cost guard)
 
 
@@ -5757,15 +5803,24 @@ def _linform_product_axes(
 
     The product is exact in the limit once every column of one factor is refined, so the
     factor with the fewest columns comes first. A column that would take the grid past
-    ``_MAX_PIECEWISE_CELLS`` is left on its full box. An interval of an integer column
-    shrinks to the integers in it, and goes if it has none.
+    ``_MAX_PIECEWISE_CELLS`` is left on its full box. Where the partition covers the first
+    factor, the other is refined only if all its columns fit too: 200 products
+    ``x_i * (q_i.x)`` are 400 cells over the ``x_i`` and 28,800 over all their columns, and
+    AMP had no bound from those in 20 s. An interval of an integer column shrinks to the
+    integers in it, and goes if it has none.
     """
+
+    def _partitioned(v: int) -> bool:
+        return v < ctx.n_orig and v in parts
+
     axes: list[tuple[int, list[tuple[float, float]]]] = []
     cells = 1
     seen: set[int] = set()
-    for form in sorted((la, lb_), key=len):
+    refined = False  # a factor is, in all its columns
+    for form in sorted((la, lb_), key=lambda form: (not all(map(_partitioned, form)), len(form))):
+        before, whole = len(axes), all(map(_partitioned, form))
         for v in sorted(form):
-            if v in seen or v >= ctx.n_orig or v not in parts or form[v] == 0.0:
+            if v in seen or not _partitioned(v) or form[v] == 0.0:
                 continue
             seen.add(v)
             pts = _clamped_breakpoints(
@@ -5777,11 +5832,16 @@ def _linform_product_axes(
                 continue
             ivs = list(zip(pts[:-1], pts[1:]))
             if ctx.integrality[v]:
-                whole = {(float(math.ceil(lo)), float(math.floor(hi))) for lo, hi in ivs}
-                ivs = sorted((lo, hi) for lo, hi in whole if lo <= hi)
+                rounded = {(float(math.ceil(lo)), float(math.floor(hi))) for lo, hi in ivs}
+                ivs = sorted((lo, hi) for lo, hi in rounded if lo <= hi)
             if ivs and cells * len(ivs) <= _MAX_PIECEWISE_CELLS:
                 cells *= len(ivs)
                 axes.append((v, ivs))
+            else:
+                whole = False
+        if refined and not whole:
+            del axes[before:]
+        refined = whole
     return axes
 
 
@@ -5805,22 +5865,28 @@ def _add_piecewise_linform_product(
     which satisfies every row. The rows of ``w`` over the whole box remain.
     """
 
-    def _range(form: dict[int, float], const: float, cell: dict[int, tuple[float, float]]):
+    def _plus(lo: float, hi: float, c: float, jl: float, jh: float) -> tuple[float, float]:
+        low, high = (jl, jh) if c >= 0.0 else (jh, jl)
+        lo = _directed.add_down(lo, _directed.mul_down(c, low))
+        return lo, _directed.add_up(hi, _directed.mul_up(c, high))
+
+    def _ranges(form: dict[int, float], const: float):
+        """The range of the form over each cell: the columns of no axis are summed once."""
+        split = {v for v, _ in axes}
         lo = hi = const
         for j, c in form.items():
-            jl, jh = cell.get(j, (float(ctx.col_lb[j]), float(ctx.col_ub[j])))
-            low, high = (jl, jh) if c >= 0.0 else (jh, jl)
-            lo = _directed.add_down(lo, _directed.mul_down(c, low))
-            hi = _directed.add_up(hi, _directed.mul_up(c, high))
-        return lo, hi
+            if j not in split:
+                lo, hi = _plus(lo, hi, c, float(ctx.col_lb[j]), float(ctx.col_ub[j]))
+        ranges = [(lo, hi)]
+        for v, intervals in axes:
+            c = form.get(v, 0.0)
+            ranges = [_plus(*r, c, *iv) for r in ranges for iv in intervals]
+        return ranges
 
-    cells = []
-    for ivs in itertools.product(*(intervals for _, intervals in axes)):
-        cell = {v: iv for (v, _), iv in zip(axes, ivs)}
-        a, b = _range(la, const_a, cell), _range(lb_, const_b, cell)
-        if not _finite(*a, *b):
-            return
-        cells.append((ivs, a, b))
+    grid = itertools.product(*(intervals for _, intervals in axes))
+    cells = list(zip(grid, _ranges(la, const_a), _ranges(lb_, const_b)))
+    if not all(_finite(*a, *b) for _, a, b in cells):
+        return
 
     def _copies(ranges: list[tuple[float, float]]) -> list[int]:
         return [ctx.new_aux(min(0.0, lo), max(0.0, hi)) for lo, hi in ranges]
@@ -6236,6 +6302,7 @@ def _apply_partition_refinement(ctx: "_Builder", disc_state: object) -> None:
             _add_piecewise_bilinear(ctx, b, a, w, b_pts, None)
 
     for _product in _products:
+        ctx.poll_abort("partition refinement", every=1)
         _add_piecewise_linform_product(ctx, *_product)
 
     for fname, w, v, coeff, const in list(ctx.univariate_atom_specs):

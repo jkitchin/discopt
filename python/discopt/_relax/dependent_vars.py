@@ -107,6 +107,11 @@ _VISIT_BUDGET_FLOOR = 10_000
 # 9.2M, keeps 2.2x headroom.
 _SCAN_WORK_BUDGET = 20_000_000
 
+#: Units charged for a node built when an array row is written out: building takes 0.7 to
+#: 3 us a node. 20M units are 1.6 s on dense rows ``tanh(A @ x)`` with it and 2.8 s on
+#: collocation rows, inside the range above; without it, 12 s and 45 s.
+_BUILD_WORK = 32
+
 
 def _isolated_affine_coeffs(expr, index=None, work=None):
     """Isolated affine coefficients of *every* variable in ``expr``, in one pass.
@@ -719,14 +724,15 @@ def _stream_rows(body, work):
     a dense ``(n, n)`` ``A`` it builds ``n^2`` nodes before one is charged (2.2 s
     at n = 200, 15 s at n = 400, out of memory at n = 800, measured on this
     branch before the change). Here each element is built only when the caller
-    asks for it, so the construction is at most one row ahead of the charges the
-    caller's walk makes. A plainly scalar body never reaches ``static_shape``,
-    whose recursion overflows on MINLPLib-depth sum chains. Raises
-    :class:`_Opaque` when the body has no static per-element form.
+    asks for it, and :data:`_BUILD_WORK` units a node are charged before it is. A
+    plainly scalar body never reaches ``static_shape``, whose recursion overflows on
+    MINLPLib-depth sum chains. Raises :class:`_Opaque` when the body has no static
+    per-element form.
     """
     from discopt._relax.scalarize import (
         MAX_SCALAR_ELEMENTS,
         _elem,
+        _expansion_cost,
         _Unscalarizable,
         static_shape,
     )
@@ -743,11 +749,14 @@ def _stream_rows(body, work):
         raise _Opaque("too many elements to expand")
 
     def rows():
-        for idx in np.ndindex(*shape):
-            try:
+        try:
+            cost = _BUILD_WORK * _expansion_cost(body)
+            for idx in np.ndindex(*shape):
+                if not work.spend(cost):
+                    raise _OverBudget
                 yield _elem(body, idx)
-            except _Unscalarizable as exc:
-                raise _Opaque(str(exc)) from exc
+        except _Unscalarizable as exc:
+            raise _Opaque(str(exc)) from exc
 
     return n, rows()
 
@@ -819,8 +828,8 @@ def find_defined_variables(
                 raise _OverBudget
             try:
                 n_rows, rows = _stream_rows(c.body, work)
+                before = work.spent
                 for k, row in enumerate(rows):
-                    before = work.spent
                     visit(c.sense, row)
                     walker.forget()
                     if work.exhausted:

@@ -32694,3 +32694,44 @@ Two reports against 0.18.0 with models of two variables that never end (#2942, #
 No certificate is lost. On the default route 61 corpus models are identical to the last bit. Of the other 13, ten stop at the limit, `clay0303hfsg` is identical in four repeats on a quiet machine, `tspn08` varies as much between two runs with the switch off, and `ex8_5_3` differs in the 13th digit. Over the 59 certified by both the wall time is 15.9 s off and 16.5 s on. The bound of AMP on `nvs12` and `tspn12` is weaker at 8 s, as each round costs more.
 
 **What is left.** `x0/u` and `1/u` in one model get a column for `1/u` each, so what one row says of it does not reach the other, and `x0/u <= 0.7, x1/u >= 0.1` still does not end. Models whose least value is approached but not attained, as in `log(u) x0 >= c` with `u -> 0`, are certified only as fast as points near the edge are found; five of the six open random models are such or lack a point.
+
+## 278. Every solve method keeps its time limit (2026-12-27)
+
+The contract of `test_time_limit_contract.py` is that `solve(time_limit=T)` returns within `1.1 T + 1.5` s. It was measured on a few routes. Here it is measured on 43 ways to call the solver (every `solver=`, `nlp_solver=`, `mip_nlp_method=`, `gdp_method=`, `decomposition=` and `milp_backend=`, and the switches that change the search), each on the models of its class. The 45 models are large or hard enough that most methods still run at the limit. One process per run, `OPENBLAS_NUM_THREADS=1`, two at a time on four cores.
+
+| tree | limit | runs | late | most over the limit |
+|---|---|---|---|---|
+| before | 1 s | 195 | 17 | 39.7 s |
+| before | 5 s | 195 | 11 | 44.4 s |
+| after | 0.1 s | 236 | 1 | 1.5 s |
+| after | 1 s | 236 | 0 | 1.4 s |
+| after | 5 s | 236 | 0 | 1.2 s |
+
+"Before" had 31 of the models; the others came in while the causes were looked for, and most were late when they did. The median run is 0.04 to 0.05 s over in every row. The one late run is AMP on a dense quadratic of 1,000 variables, by 0.03 s. Its convexity test got the deadline after this sweep, and it is now 1.1 s over the limit in three of three runs.
+
+A slow step shows only if the limit falls inside it. The search for integer products below took 3 s, at limits from 5.3 to 6.5 s only, and the sweep above missed it: a test did not. So the sweep was run again at 0.5, 2, 3, 8 and 12 s, 1,180 runs with everything below but the budget of the scan for defined variables: none is late, the most over the limit is 1.9 s at 12 s, and one was killed for its memory (below).
+
+**What was late.** A check of the clock between steps does not help when one step is long. These were:
+
+- *Second derivatives of dense terms.* `min sum(exp(A @ x))` in 1,000 variables returned 37 to 44 s after the limit from every method. POUNCE works out the second derivatives of each operation over the variables below it in one call. What it will take is now estimated first (`_tape_build_cost`), and a build that would end past the deadline is not started. With the expression trees kept, a square of a dense affine form builds 12 times faster, so they are kept from a size on.
+- *The Hessian of a dense quadratic.* One sweep of the tape for each colour: 4.7 s at every point for two matrices of 600 rows. It is constant, and is now read off the matrices (`_dense_quadratic`), 0.0005 s a point. Such a model used to end at the limit and is now certified in 4.2 s; a convex QP of 400 columns takes 1.4 s instead of 6.8, and one of 2,500 is solved in 19 s where 60 s were not enough.
+- *Reading the matrices.* `A @ x <= b` went to the tape (2 s for 300 dense rows of 3,000 columns) before the sparse walk (0.1 s) was asked. Both give the same rows, to the bit. The reading of one dense objective (1.7 s for 2,500 columns) stops at the deadline.
+- *Products of sums in the Rust command.* The tests for a polynomial, for symmetry and for a plainly nonconvex model multiplied `sum((A @ x - b)^2)` out for 20 s. They count their work now and end with the deadline.
+- *Scans that find nothing*: for products of binaries in a model without one (30 s), for a pivot in exact arithmetic whose budget is over at the first (8 s), for the priority of branching variables where all are continuous.
+- *AMP*: the reading of the terms, the convexity of the rows (6 to 13 s on `casctanks`), the MILP that chooses the partition, and a partitioned MILP that ended without a bound and was then repeated.
+- *Engines that got `time_limit` and not what was left of it.* An engine starts its own clock, so everything before it was added. The convex QP route gave its engine no limit at all, and a Pareto sweep gave each of its solves an hour.
+- *`gdp_method="enumerate"`* counted the configurations up to the most it may solve before it looked at the clock: 1.8 s to refuse 10,000, 15 s for 100,000. A count that the time ends is no refusal but `time_limit`, and a walk that stops early is never read as the end of the configurations, which would certify the best of those solved.
+- *The search for products with an integer factor* walked a shared subexpression again at every reference: 15.8 million visits, 5 s, for a body that takes 0.34 s to write out (the model of a surrogate's next point). It visits each node once now, and looks at the clock inside a body. The rewrite after it stops as soon as its size limit is passed (`st_e36`: 23 s to 1.5 s, the result is discarded either way). On the 74 models of the repository and 400 random ones the answers, the counts and the rewritten models are the same as before.
+- *Rows `A @ x`* were written out as a chain of additions, 1,000 deep for 1,000 columns, and a nonconvex model with such a row ended in `RecursionError` with `solver="amp"`, `solver="mip-nlp"` and `presolve=False`. The terms are added in pairs now, in the same order: on 300 random models with matrix products the relaxation has the same rows and entries, to 2e-13. Such a row is also cheaper to walk, so the scan for defined variables no longer gave up on dense networks and took 7 s; building a row is charged to its work budget now, and it decides as before.
+- *SciPy.* The polish of `solver="direct"` without derivatives and the root of `solver="sgo"` (eight local solves, two for each bound of each variable) end by an exception out of the function they call.
+
+**What it costs.** A model whose set-up does not end in time returns `time_limit` without a point, where it returned one late: `decomposition="auto"` on a nonlinear facility location model at 1 s (0.94 s over before), and the dense `exp` model, whose status was `time_limit` before too. Of the 388 runs that both sweeps have, 11 end in a better status than before (most with a point where there was none) and three in a worse one: the facility location model; `nlp_bb=True` on `trigmi300` at 1 s, which has the same point and calls it `time_limit`; and `decomposition="auto"` on an assignment model at 5 s, whose proof takes 4.85 s and fell on the other side of the limit in one of two sweeps.
+
+`DISCOPT_ROOT_BUILD_ABORT` and `DISCOPT_NODE_BUILD_ABORT` let a relaxation build run 1 s past the deadline instead of 3 s. The bounds that the grace is there for, `casctanks` and `hda` at 5 s, arrive 0.1 to 0.2 s late.
+
+**What is left.**
+
+- A dense LP of 1,200 rows and 2,500 columns takes POUNCE's interior point method more memory than 14 GB (`solver="pounce"`), and 7 to 12 GB in 12 s with `milp_backend="native"`, before this work too. One run of the second sweep was killed for it.
+- `solver="rust"` refuses a model that its instruction budget (250,000) does not hold, before it looks at the clock. A dense quadratic of 400 columns is one.
+- `gdp.cuttingplane` has a time limit for each of its solves, as its documentation says, and none for the whole.
+- A call into POUNCE that sets up the derivatives of a dense model which is expected to end in time can still end late: 1.1 s for two matrices of 600 rows.

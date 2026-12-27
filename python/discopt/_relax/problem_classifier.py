@@ -13,7 +13,7 @@ import contextvars
 import logging
 import math
 from enum import Enum
-from typing import TYPE_CHECKING, Any, NamedTuple, Optional, cast
+from typing import TYPE_CHECKING, Any, Callable, NamedTuple, Optional, cast
 
 import numpy as np
 
@@ -118,7 +118,7 @@ def _classify_problem_uncached(model: Model) -> ProblemClass:
     # degree 2 and an LP left for the QP route. The exact arena walk already sums
     # the literal coefficients; a quadratic form whose Q has no entries is linear.
     if obj_quadratic and not obj_linear:
-        obj_linear = _quadratic_form_is_linear(repr.objective_quadratic_form())
+        obj_linear = _quadratic_form_is_linear(_objective_quadratic_form(model, repr))
     nonlinear_rows = [i for i in range(repr.n_constraints) if not repr.is_constraint_linear(i)]
     if hasattr(repr, "is_constraint_quadratic"):
         all_constraints_quadratic = all(repr.is_constraint_quadratic(i) for i in nonlinear_rows)
@@ -163,6 +163,10 @@ def _quadratic_form_is_linear(form) -> bool:
 # variables whose objective touches 101) cannot hold (n, n) float64 at all -- that
 # is 91 GB. 256 MB corresponds to n ~= 5,657.
 _QP_DENSE_Q_MAX_BYTES = 256 * 1024 * 1024
+
+#: Seconds that reading the objective may take whatever the time limit is, so that no small
+#: model, which the set-up clock lets pass, is ended here.
+_QUICK_READ_S = 0.25
 
 # Dense-constraint-matrix budget, the exact counterpart for A_eq / A_ub (#863).
 # ``watercontamination0202`` is 107,209 rows x 106,711 columns; (m, n) float64 there
@@ -2014,7 +2018,7 @@ def _extract_qp_data_symbolic(model: Model) -> QPData:
     repr_ = _model_repr_or_decline(model, _NotQuadraticError)
     n_orig = repr_.n_vars
 
-    form = repr_.objective_quadratic_form()
+    form = _objective_quadratic_form(model, repr_)
     if form is None:
         raise _NotQuadraticError(
             "the objective is not representable as a quadratic form by the "
@@ -2023,6 +2027,28 @@ def _extract_qp_data_symbolic(model: Model) -> QPData:
         )
     Q, c_vec, obj_const = _quadratic_form_to_coefficients(form, n_orig)
     return _assemble_qp_from_repr(model, repr_, n_orig, Q, c_vec, obj_const)
+
+
+def _objective_quadratic_form(model: Model, repr_):
+    """``repr_.objective_quadratic_form()``, read once for the model as it stands: 1.7 s
+    for a dense matrix of 2,500 rows, which :func:`classify_problem` and
+    :func:`extract_qp_data` both ask for. Past the time limit it ends the solve."""
+    from discopt import _setup_clock
+    from discopt._structure_memo import structure_memo
+
+    def read(model: Model):
+        # A form of few variables is as quick as the rest of a small model's set-up, which
+        # is never stopped. Few nodes say nothing: ``sum(x)**2`` is three.
+        small = sum(v.size for v in model._variables) ** 2 <= _setup_clock.FREE_WORK
+        left = None if small else _setup_clock.remaining()
+        if left is None:
+            return repr_.objective_quadratic_form()
+        try:
+            return repr_.objective_quadratic_form(time_limit_s=max(left, _QUICK_READ_S))
+        except TimeoutError:
+            _setup_clock.expire("reading the objective")
+
+    return structure_memo(model, "objective_quadratic_form", read)
 
 
 def _quadratic_form_to_coefficients(form, n: int):
@@ -2201,7 +2227,14 @@ def _assemble_qp_from_repr(model, repr_, n_orig: int, Q, c_vec, d: float) -> QPD
     # the arena walk would refuse to read that one as linear. See _lp_rows_from_repr.
     # ``for_qp``: the IPM consumer takes ``A x = b`` and wants no zero-fixed
     # logical per equality row (discopt._relax.std_form).
-    rows = _lp_rows_from_repr(model, repr_, for_qp=True)
+    try:
+        rows = _lp_rows_from_repr(model, repr_, for_qp=True)
+    except _NotQuadraticError:
+        # An array-valued row (``A @ x <= b``), which the arena reads as one scalar row.
+        vectorized = _lp_rows_vectorized(model, {}, for_qp=True)
+        if vectorized is None:
+            raise
+        rows = vectorized
     n_slack = rows.n_slack
 
     if n_slack > 0:
@@ -2494,25 +2527,108 @@ def extract_lp_data(model: Model, *, for_qp: bool = False) -> LPData:
     except _EXTRACTION_DECLINES as exc:
         logger.debug("LP algebraic extraction declined: %s: %s", type(exc).__name__, exc)
 
-    # #75: the last JAX-free rung. The three above all reduce a constraint to one
-    # scalar row, so a vector-valued body (DAE collocation residual, MOL spatial
-    # stencil) reached `_extract_lp_data_autodiff` and imported JAX on a default
-    # solve. The tape fans such a body out into one row per component, which is
-    # the only thing `jax.jacobian` was still being used for here.
-    _tape_lp = _extract_lp_data_tape(model, for_qp=for_qp)
-    if _tape_lp is not None:
-        return _tape_lp
-
-    # #1720: the tape declines a body too dense for its node budget
-    # (``_MAX_TAPE_NODES``) -- exactly the array-native form (``sum(C * x)``,
-    # ``sum(x, axis=k) <= v``) that is cheapest to read sparsely. The array-affine
-    # walk reads it as sparse matrices in O(nnz). It sits *after* the tape so that
-    # every model an earlier rung already handled is extracted exactly as before.
+    # The rungs above reduce a constraint to one scalar row. An array-valued body, such
+    # as ``A @ x <= b`` or ``sum(x, axis=k) <= v``, is read as sparse matrices in O(nnz)
+    # (#1720). The tape below gives the same rows, in 2 s where this takes 0.1 s (300 x
+    # 3000, dense), and it declines a body over its node budget (``_MAX_TAPE_NODES``).
     _vec_lp = _extract_lp_data_vectorized(model, for_qp=for_qp)
     if _vec_lp is not None:
         return _vec_lp
 
+    # #75: the last JAX-free rung, for a vector-valued body the affine walk declines. It
+    # fans such a body out into one row per component, which is the only thing
+    # `jax.jacobian` was still being used for here.
+    _tape_lp = _extract_lp_data_tape(model, for_qp=for_qp)
+    if _tape_lp is not None:
+        return _tape_lp
+
     return _extract_lp_data_autodiff(model, for_qp=for_qp)
+
+
+def _var_offsets(model: Model) -> Callable[[Variable], int]:
+    return lambda var: _compute_var_offset(var, model)
+
+
+def _lp_rows_vectorized(model: Model, memo: dict, *, for_qp: bool = False) -> _LPRows | None:
+    """The constraint half of :func:`_extract_lp_data_vectorized`, which any linear
+    row can use whatever the objective is. ``memo`` is shared with the objective's walk
+    (#1987): the bodies share their variable and element nodes."""
+    from discopt._relax.affine_array import NotAffineError, affine_of
+
+    n_orig = sum(v.size for v in model._variables)
+    if getattr(model, "_builder_linear_blocks", None):
+        # Builder-resident rows (#840) are not in ``model._constraints``; walking
+        # only that list would silently drop them -- a larger feasible set.
+        logger.debug("LP vectorized extraction declined: model has builder-resident rows")
+        return None
+    eq_blocks: list[tuple[Any, str]] = []
+    ineq_blocks: list[tuple[Any, str]] = []
+    try:
+        for con in model._constraints:
+            if not isinstance(con, Constraint):
+                continue
+            if con.sense not in ("==", "<=", ">="):
+                logger.debug("LP vectorized extraction declined: unsupported sense %r", con.sense)
+                return None
+            aff = affine_of(con.body, _var_offsets(model), n_orig, memo=memo)
+            (eq_blocks if con.sense == "==" else ineq_blocks).append((aff, con.sense))
+    except NotAffineError as exc:
+        logger.debug("LP vectorized extraction declined: %s", exc)
+        return None
+
+    import scipy.sparse as _sp
+
+    def _rows(aff) -> Any:
+        if aff.M is None:
+            return _sp.csr_matrix((aff.size, n_orig), dtype=np.float64)
+        return aff.M
+
+    blocks = eq_blocks + ineq_blocks
+    if blocks:
+        A_orig = _sp.vstack([_rows(aff) for aff, _ in blocks], format="csr")
+        body0 = np.concatenate([aff.b for aff, _ in blocks])
+    else:
+        A_orig = _sp.csr_matrix((0, n_orig), dtype=np.float64)
+        body0 = np.zeros(0, dtype=np.float64)
+
+    # NaN/inf coefficients are a defect in the data, not something to hand an LP
+    # solver; decline so the fallback (and its own checks) sees the model.
+    if not (np.all(np.isfinite(A_orig.data)) and np.all(np.isfinite(body0))):
+        logger.debug("LP vectorized extraction declined: non-finite coefficient")
+        return None
+
+    n_eq = sum(aff.size for aff, _ in eq_blocks)
+    senses = ["eq"] * n_eq + [
+        "le" if sense == "<=" else "ge" for aff, sense in ineq_blocks for _ in range(aff.size)
+    ]
+    m_rows = len(senses)
+    block = _logical_block(
+        senses,
+        n_orig,
+        eq_logicals=False if for_qp else None,
+        inf_value=np.inf,
+    )
+
+    # body <= 0 becomes body + s = 0; body >= 0 becomes body - s = 0; s >= 0.
+    # An equality's logical (row-logical layout only) is fixed at 0 by its box.
+    coo = A_orig.tocoo()
+    slack_rows, slack_cols, slack_vals = block.entries()
+    A_eq = _materialise_A(
+        np.concatenate([coo.row, slack_rows]),  # type: ignore[arg-type]
+        np.concatenate([coo.col, slack_cols]),  # type: ignore[arg-type]
+        np.concatenate([coo.data, slack_vals]),  # type: ignore[arg-type]
+        m_rows,
+        n_orig + block.n_logical,
+    )
+    x_l_orig, x_u_orig = _get_variable_bounds(model)
+    return _LPRows(
+        A_eq=A_eq,
+        b_eq=-body0,
+        x_l=np.concatenate([x_l_orig, block.lb]),
+        x_u=np.concatenate([x_u_orig, block.ub]),
+        n_slack=block.n_logical,
+        row_sense=block.row_sense,
+    )
 
 
 def _extract_lp_data_vectorized(model: Model, *, for_qp: bool = False) -> LPData | None:
@@ -2540,100 +2656,29 @@ def _extract_lp_data_vectorized(model: Model, *, for_qp: bool = False) -> LPData
 
     n_orig = sum(v.size for v in model._variables)
     assert model._objective is not None
-    if getattr(model, "_builder_linear_blocks", None):
-        # Builder-resident rows (#840) are not in ``model._constraints``; walking
-        # only that list would silently drop them -- a larger feasible set.
-        logger.debug("LP vectorized extraction declined: model has builder-resident rows")
-        return None
-
-    def _offset(var: Variable) -> int:
-        return _compute_var_offset(var, model)
-
-    # One memo across the objective and every row (#1987): the bodies share their
-    # variable and element nodes.
     memo: dict = {}
     try:
-        obj = affine_of(model._objective.expression, _offset, n_orig, memo=memo)
-        if obj.size != 1:
-            logger.debug("LP vectorized extraction declined: objective has shape %s", obj.shape)
-            return None
-        eq_blocks: list[tuple[Any, str]] = []
-        ineq_blocks: list[tuple[Any, str]] = []
-        for con in model._constraints:
-            if not isinstance(con, Constraint):
-                continue
-            if con.sense not in ("==", "<=", ">="):
-                logger.debug("LP vectorized extraction declined: unsupported sense %r", con.sense)
-                return None
-            aff = affine_of(con.body, _offset, n_orig, memo=memo)
-            (eq_blocks if con.sense == "==" else ineq_blocks).append((aff, con.sense))
+        obj = affine_of(model._objective.expression, _var_offsets(model), n_orig, memo=memo)
     except NotAffineError as exc:
         logger.debug("LP vectorized extraction declined: %s", exc)
         return None
-
-    import scipy.sparse as _sp
-
-    def _rows(aff) -> Any:
-        if aff.M is None:
-            return _sp.csr_matrix((aff.size, n_orig), dtype=np.float64)
-        return aff.M
-
-    blocks = eq_blocks + ineq_blocks
-    if blocks:
-        A_orig = _sp.vstack([_rows(aff) for aff, _ in blocks], format="csr")
-        body0 = np.concatenate([aff.b for aff, _ in blocks])
-    else:
-        A_orig = _sp.csr_matrix((0, n_orig), dtype=np.float64)
-        body0 = np.zeros(0, dtype=np.float64)
+    if obj.size != 1:
+        logger.debug("LP vectorized extraction declined: objective has shape %s", obj.shape)
+        return None
     c_vec = (
         np.zeros(n_orig, dtype=np.float64)
         if obj.M is None
         else np.asarray(obj.M.toarray(), dtype=np.float64).reshape(-1)
     )
     obj_const = float(obj.b[0])
-
-    # NaN/inf coefficients are a defect in the data, not something to hand an LP
-    # solver; decline so the fallback (and its own checks) sees the model.
-    if not (
-        np.all(np.isfinite(A_orig.data))
-        and np.all(np.isfinite(body0))
-        and np.all(np.isfinite(c_vec))
-        and math.isfinite(obj_const)
-    ):
+    if not (np.all(np.isfinite(c_vec)) and math.isfinite(obj_const)):
         logger.debug("LP vectorized extraction declined: non-finite coefficient")
         return None
 
-    n_eq = sum(aff.size for aff, _ in eq_blocks)
-    senses = ["eq"] * n_eq + [
-        "le" if sense == "<=" else "ge" for aff, sense in ineq_blocks for _ in range(aff.size)
-    ]
-    m_rows = len(senses)
-    block = _logical_block(
-        senses,
-        n_orig,
-        eq_logicals=False if for_qp else None,
-        inf_value=np.inf,
-    )
-    n_slack = block.n_logical
-    n_total = n_orig + n_slack
-
-    # body <= 0 becomes body + s = 0; body >= 0 becomes body - s = 0; s >= 0.
-    # An equality's logical (row-logical layout only) is fixed at 0 by its box.
-    coo = A_orig.tocoo()
-    slack_rows, slack_cols, slack_vals = block.entries()
-    A_eq = _materialise_A(
-        np.concatenate([coo.row, slack_rows]),  # type: ignore[arg-type]
-        np.concatenate([coo.col, slack_cols]),  # type: ignore[arg-type]
-        np.concatenate([coo.data, slack_vals]),  # type: ignore[arg-type]
-        m_rows,
-        n_total,
-    )
-    b_eq = -body0
-
-    x_l_orig, x_u_orig = _get_variable_bounds(model)
-    c_full = np.concatenate([c_vec, np.zeros(n_slack, dtype=np.float64)])
-    x_l = np.concatenate([x_l_orig, block.lb])
-    x_u = np.concatenate([x_u_orig, block.ub])
+    rows = _lp_rows_vectorized(model, memo, for_qp=for_qp)
+    if rows is None:
+        return None
+    c_full = np.concatenate([c_vec, np.zeros(rows.n_slack, dtype=np.float64)])
 
     # Handle objective sense: negate for maximization (solvers always minimize).
     if model._objective.sense == ObjectiveSense.MAXIMIZE:
@@ -2642,12 +2687,12 @@ def _extract_lp_data_vectorized(model: Model, *, for_qp: bool = False) -> LPData
 
     return LPData(
         c=c_full,  # type: ignore[arg-type]
-        A_eq=A_eq,  # type: ignore[arg-type]
-        b_eq=b_eq,  # type: ignore[arg-type]
-        x_l=x_l,  # type: ignore[arg-type]
-        x_u=x_u,  # type: ignore[arg-type]
+        A_eq=rows.A_eq,  # type: ignore[arg-type]
+        b_eq=rows.b_eq,  # type: ignore[arg-type]
+        x_l=rows.x_l,  # type: ignore[arg-type]
+        x_u=rows.x_u,  # type: ignore[arg-type]
         obj_const=obj_const,
-        row_sense=block.row_sense,
+        row_sense=rows.row_sense,
     )
 
 

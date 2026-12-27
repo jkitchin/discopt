@@ -762,13 +762,18 @@ class _DirectSearch:
 # ══════════════════════════════════════════════════════════════════════════════
 
 
+class _PolishDeadline(Exception):
+    """The solve's time is over inside a SciPy minimizer, which has no time limit."""
+
+
 def _refine_derivative_free(
     search: "_DirectSearch",
     oracle: Callable[[np.ndarray], tuple[float, float]],
     start: np.ndarray,
     max_fev: int,
+    deadline: float,
 ) -> None:
-    """Derivative-free polish with Powell, integers held fixed.
+    """Derivative-free polish with Powell, integers held fixed, until ``deadline``.
 
     The gradient path (:func:`_refine_locally`) is the better refiner when the
     objective really is differentiable, and a ``dm.custom`` body is JAX-traceable
@@ -799,6 +804,8 @@ def _refine_derivative_free(
     base = np.asarray(start, dtype=np.float64).copy()
 
     def objective(z: np.ndarray) -> float:
+        if time.perf_counter() >= deadline:
+            raise _PolishDeadline  # the incumbent has every point so far
         x = base.copy()
         x[free] = np.clip(z, lo, hi)
         fval, viol = oracle(x)
@@ -814,6 +821,8 @@ def _refine_derivative_free(
             bounds=list(zip(lo, hi)),
             options={"maxfev": int(max(1, max_fev)), "xtol": 1e-8, "ftol": 1e-10},
         )
+    except _PolishDeadline:
+        logger.debug("DIRECT: derivative-free refinement ended with the time limit")
     except Exception as exc:
         # Reported, never swallowed: a polish that cannot run must not read as
         # "the hybrid ran and did not help" (CLAUDE.md §7).
@@ -1096,6 +1105,7 @@ def solve_direct(
                     oracle,
                     search.best_feasible_point,
                     max_fev=min(budget_left, 200 * max(1, int((~integer_mask).sum()))),
+                    deadline=deadline,
                 )
                 if (
                     before is not None

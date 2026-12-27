@@ -21,6 +21,8 @@ Theory:
 
 from __future__ import annotations
 
+import time
+
 from discopt._relax.term_classifier import NonlinearTerms
 
 #: Up to this many variables, ``"auto"`` partitions all of them.
@@ -120,9 +122,22 @@ def _solve_vertex_cover_milp(
 
     Routed through ``get_milp_solver`` so it runs on HiGHS or the POUNCE
     self-hosted B&B — whichever is installed — and falls back to a greedy
-    cover if neither is available or the MILP does not solve to optimality.
+    cover if neither is available or the MILP does not solve to optimality, which
+    includes the end of the running solve's ``time_limit``.
     """
     import numpy as np
+    import scipy.sparse as sp
+
+    from discopt._relax.deadline import get_deadline
+
+    deadline = get_deadline()
+
+    def _left() -> float:
+        return 30.0 if deadline is None else min(30.0, deadline - time.monotonic())
+
+    every = list(dict.fromkeys(candidates))  # a cover that takes no work
+    if _left() <= 0.0:
+        return every
 
     n = len(candidates)
     var_to_col = {v: i for i, v in enumerate(candidates)}
@@ -134,12 +149,13 @@ def _solve_vertex_cover_milp(
     if m_rows == 0:
         return []
 
-    # Coefficients for the covering constraints: A @ y >= 1
-    A = np.zeros((m_rows, n), dtype=np.float64)
-    for row_idx, term in enumerate(valid_terms):
-        for v in term:
-            if v in var_to_col:
-                A[row_idx, var_to_col[v]] = 1.0
+    # Coefficients for the covering constraints: A @ y >= 1. Sparse: a dense quadratic
+    # objective in 1,000 variables has 500,000 terms, 4 GB as a full matrix.
+    pattern = [sorted({var_to_col[v] for v in term if v in var_to_col}) for term in valid_terms]
+    starts = np.cumsum([0, *map(len, pattern)])
+    A = sp.csr_matrix(
+        (np.ones(starts[-1]), np.concatenate(pattern).astype(np.int64), starts), shape=(m_rows, n)
+    )
 
     # Objective: minimize sum(y) or a weighted cover objective.
     c: np.ndarray
@@ -165,8 +181,9 @@ def _solve_vertex_cover_milp(
     b_le = -np.ones(m_rows, dtype=np.float64)
 
     def _greedy_fallback() -> list[int]:
-        greedy = _greedy_vertex_cover(candidates, valid_terms, weights=weights)
-        return greedy if greedy else list(dict.fromkeys(candidates))
+        if _left() <= 0.0:
+            return every
+        return _greedy_vertex_cover(candidates, valid_terms, weights=weights) or every
 
     # Solve the covering MILP through the backend selector so it runs on either
     # HiGHS or POUNCE (the self-hosted B&B) — whichever is installed.
@@ -184,7 +201,7 @@ def _solve_vertex_cover_milp(
         b_ub=b_le,
         integrality=np.ones(n, dtype=np.float64),
         bounds=[(0.0, 1.0)] * n,
-        time_limit=30.0,
+        time_limit=max(_left(), 0.0),
     )
     if result.status != SolveStatus.OPTIMAL or result.x is None:
         return _greedy_fallback()
@@ -208,41 +225,29 @@ def _greedy_vertex_cover(
 ) -> list[int]:
     """Greedy vertex cover: repeatedly pick the variable covering the most uncovered terms.
 
-    O(n * m) but good approximation for small instances.
+    The first of ``candidates`` among equals. Good approximation for small instances.
     """
-    selected = []
+    where: dict[int, list[int]] = {v: [] for v in candidates}
     term_set = [set(t) for t in terms]
-    n_terms = len(term_set)
-    uncovered = set(range(n_terms))
-
-    while uncovered:
-        # Find variable with most coverage
-        best_var = None
-        best_score = -1.0
-        for v in candidates:
-            if v in selected:
-                continue
-            count = sum(1 for idx in uncovered if v in term_set[idx])
-            if count <= 0:
-                continue
-
-            if weights is None:
-                score = float(count)
-            else:
-                dist = abs(float(weights.get(v, 0.0)))
-                weight = max(dist, 1e-6)
-                score = float(count) * weight
-
-            if score > best_score:
-                best_score = score
-                best_var = v
-        if best_var is None or best_score <= 0.0:
-            break
+    for idx, term in enumerate(term_set):
+        for v in term & where.keys():
+            where[v].append(idx)
+    count = {v: len(rows) for v, rows in where.items()}
+    worth = {
+        v: 1.0 if weights is None else max(abs(float(weights.get(v, 0.0))), 1e-6) for v in where
+    }
+    covered = [False] * len(term_set)
+    selected: list[int] = []
+    while True:
+        best_var = max(where, key=lambda v: count[v] * worth[v], default=None)
+        if best_var is None or count[best_var] == 0:
+            return selected
         selected.append(best_var)
-        newly_covered = {idx for idx in uncovered if best_var in term_set[idx]}
-        uncovered -= newly_covered
-
-    return selected
+        for idx in where[best_var]:
+            if not covered[idx]:
+                covered[idx] = True
+                for v in term_set[idx] & where.keys():
+                    count[v] -= 1
 
 
 def widen_partition_vars(
