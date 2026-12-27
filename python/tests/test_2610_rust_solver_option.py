@@ -70,6 +70,17 @@ def test_a_disjunction_is_lowered():
 
 
 @built
+def test_a_python_function_is_refused():
+    """The documented error; it was a ``TypeError`` about an "expression type"."""
+    m = dm.Model()
+    x = m.continuous("x", 2, lb=0, ub=1)
+    square = dm.external(lambda v: float(v @ v), jac=lambda v: 2 * v, shape=(), name="square")
+    m.minimize(square(x) - x[0])
+    with pytest.raises(ValueError, match="square.* is a Python function"):
+        m.solve(solver="rust")
+
+
+@built
 def test_callbacks_are_refused():
     with pytest.raises(ValueError, match="solver='rust'"):
         _nonconvex().solve(solver="rust", node_callback=lambda *a: None)

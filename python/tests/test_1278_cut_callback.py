@@ -97,6 +97,22 @@ def test_the_callback_fires_at_spatial_nodes_with_each_node_s_own_box():
     assert strict_subboxes >= 2, f"only {strict_subboxes} boxes were strict subboxes"
 
 
+def test_the_callback_keeps_a_convex_minlp_off_the_route_without_nodes():
+    """A convex MINLP goes to outer approximation, which has no cut hook: the callback was
+    never called, and nothing said so."""
+    m = dm.Model("convex")
+    x = m.continuous("x", 3, lb=0, ub=10)
+    y = m.integer("y", 3, lb=0, ub=5)
+    m.minimize(sum((x[i] - 1.3 * i - 0.4) ** 2 + (y[i] - 0.5 * i - 0.7) ** 2 for i in range(3)))
+    m.subject_to(dm.exp(x[0]) + y[1] <= 9)
+    m.subject_to(x[0] + x[1] + y[2] >= 4.3)
+    calls = []
+    result = m.solve(cut_callback=lambda ctx, model: calls.append(ctx) or [])
+    assert calls
+    assert result.status == "optimal"
+    assert result.objective == pytest.approx(0.24, abs=1e-5)
+
+
 def test_an_accepted_cut_reaches_the_pool_the_node_relaxations_use():
     """The proof that acceptance is not just bookkeeping.
 

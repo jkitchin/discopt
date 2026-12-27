@@ -14471,6 +14471,8 @@ _MIP_NLP_IGNORED_OPTIONS: tuple[tuple[str, Callable[[Any], bool]], ...] = (
     ("lazy_constraints", lambda v: v is not None),
     ("incumbent_callback", lambda v: v is not None),
     ("node_callback", lambda v: v is not None),
+    # The family has no cut hook: a callback that came here was never called.
+    ("cut_callback", lambda v: v is not None),
     ("presolve", lambda v: v is not True),
     ("presolve_polynomial", lambda v: v is not False),
     ("presolve_reverse_ad", lambda v: v is not False),
@@ -23574,6 +23576,7 @@ def solve_model(
         "lazy_constraints": lazy_constraints,
         "incumbent_callback": incumbent_callback,
         "node_callback": node_callback,
+        "cut_callback": cut_callback,
         "presolve": presolve,
         "presolve_polynomial": presolve_polynomial,
         "presolve_reverse_ad": presolve_reverse_ad,
@@ -46198,6 +46201,11 @@ def _solve_rust(
         )
     work = _get_transformation("gdp").apply(model, method=gdp_method)
     refuse_non_algebraic_relations(work, "The Rust solver")
+    if (call := next(_model_custom_calls(work), None)) is not None:
+        raise ValueError(
+            f"solver='rust' solves a model from its formulas, and {call!r} is a Python function "
+            "(dm.custom or dm.external). Use the default solver."
+        )
     n_decl = sum(int(v.size) for v in model._variables)
     n_work = sum(int(v.size) for v in work._variables)
     if [id(v) for v in work._variables[: len(model._variables)]] != [
