@@ -146,17 +146,21 @@ def test_version_eviction(sock, monkeypatch):
     assert d.ping(sock) is None
 
 
-def test_handle_serves_then_stops_on_version_mismatch(sock):
-    # Server-side backstop for older clients that do NOT pre-check: a solve
-    # request carrying a mismatched version is served, then the daemon exits.
-    srv = d.DaemonServer(socket_path=sock, solve_fn=lambda cf, sysdir=None: 0)
+def test_handle_refuses_then_stops_on_version_mismatch(sock):
+    # Server-side backstop for a client that did not pre-check, or lost a race to
+    # another client: a solve request carrying a mismatched version is refused, not
+    # served (it would run with this daemon's code and flags), and the daemon exits.
+    called = []
+    srv = d.DaemonServer(socket_path=sock, solve_fn=lambda cf, sysdir=None: called.append(cf) or 0)
     t = _start(srv)
     resp = d._request(
         sock, {"cmd": "solve", "control_file": "x", "sysdir": None, "version": "0.0.0"}
     )
-    assert resp is not None and resp.get("rc") == 0
+    assert resp is not None and resp.get("stale") is True and resp.get("ok") is False
+    assert resp.get("version") == srv.version
     t.join(timeout=5)
     assert not t.is_alive()
+    assert called == []  # the solve never ran
 
 
 def test_client_fallback_when_no_daemon(sock, monkeypatch):
@@ -244,8 +248,10 @@ def test_source_fingerprint_is_stable_and_edit_sensitive(tmp_path):
     fp = d._source_fingerprint()
     assert fp == d._source_fingerprint()  # deterministic across calls
     assert fp.startswith(d.__version__)  # carries the package version
-    # A fresh DaemonServer stamps the fingerprint as its handshake version.
-    assert d.DaemonServer(socket_path=tmp_path / "x.sock").version == d._FINGERPRINT
+    # A fresh DaemonServer stamps the fingerprint (and its solver flags) as its
+    # handshake version.
+    assert d.DaemonServer(socket_path=tmp_path / "x.sock").version == d.current_version()
+    assert d.current_version().startswith(d._FINGERPRINT)
     # Bumping a discopt source file's mtime changes the fingerprint -> recycle.
     src = os.path.join(os.path.dirname(discopt.__file__), "gams", "daemon.py")
     os.utime(src, None)

@@ -2,8 +2,9 @@
 
 This is the engine shared by the GAMS solver link (:mod:`discopt.gams.daemon`)
 and the general ``discopt solve`` CLI (:mod:`discopt.daemon`). Both keep a single
-long-lived Python+JAX process warm so a solve is a thin socket round-trip instead
-of re-paying the multi-second import + first-JIT warmup every invocation.
+long-lived Python process warm so a solve is a thin socket round-trip instead of
+re-paying the import of discopt and its compiled extensions (about 0.55 s) on
+every invocation.
 
 The core is solver-agnostic: a :class:`DaemonServer` is parameterized by a
 ``solve_fn(request_dict) -> reply_dict`` callback and an env-var ``prefix`` for
@@ -11,6 +12,15 @@ its recycle guards. Everything else -- the length-prefixed JSON-line protocol,
 the per-user unix socket, idle/lifetime/solve-count/RSS recycling, the
 source-fingerprint staleness handshake, stale-socket reaping, and lazy
 auto-spawn with in-process fallback -- is generic and lives here.
+
+**A daemon solves with the environment it was spawned with.** A request carries a
+file and options, not the client's environment, so the handshake ``version`` is
+:func:`current_version`: the source fingerprint plus a digest of the variables that
+configure a solve (:data:`_SOLVE_ENV_PREFIXES`). A client whose solver flags differ
+from the running daemon's (``DISCOPT_SPATIAL_CRATE=0``, say) evicts it and spawns
+one with its own, exactly as a client built from edited source does. Before this
+the daemon solved with whatever flags its first client had, and a flag A/B run
+through it measured nothing.
 """
 
 from __future__ import annotations
@@ -66,10 +76,45 @@ def _source_fingerprint() -> str:
         return __version__
 
 
-# Computed once at import. A daemon stamps this as its version when it spawns; a
-# client built from a newer source tree computes a different value and the version
-# handshake recycles the stale daemon (see _source_fingerprint).
+# Computed once at import. A daemon stamps this (with its environment, see
+# current_version) as its version when it spawns; a client built from a newer
+# source tree computes a different value and the version handshake recycles the
+# stale daemon (see _source_fingerprint).
 _FINGERPRINT = _source_fingerprint()
+
+#: Environment variables that configure a solve, by prefix: discopt's own flags, the
+#: POUNCE NLP solver's, and the size of the Rust thread pool.
+_SOLVE_ENV_PREFIXES = ("DISCOPT_", "POUNCE_", "RAYON_NUM_THREADS")
+#: Variables under those prefixes that configure the daemons and the GAMS link, not a
+#: solve: their sockets, recycle guards and on/off switch. The socket variable in
+#: particular differs between a client and the daemon it spawns (``spawn_daemon``
+#: sets it in the child), so counting it would make every client evict every daemon.
+_DAEMON_ENV_PREFIXES = ("DISCOPT_SOLVE_", "DISCOPT_GAMS_")
+
+
+def solve_environment(environ: dict[str, str] | None = None) -> dict[str, str]:
+    """The variables of ``environ`` (default ``os.environ``) that configure a solve."""
+    env = os.environ if environ is None else environ
+    return {
+        k: v
+        for k, v in env.items()
+        if k.startswith(_SOLVE_ENV_PREFIXES) and not k.startswith(_DAEMON_ENV_PREFIXES)
+    }
+
+
+def current_version(environ: dict[str, str] | None = None) -> str:
+    """The handshake version of a daemon spawned now: :data:`_FINGERPRINT` plus a digest
+    of :func:`solve_environment`, or the fingerprint alone when no such variable is set.
+
+    Read at each call, not at import: a benchmark driver may change a flag between
+    solves in one process, and each solve must run with the flags in force when it was
+    asked for.
+    """
+    env = solve_environment(environ)
+    if not env:
+        return _FINGERPRINT
+    blob = json.dumps(sorted(env.items())).encode()
+    return f"{_FINGERPRINT}+env:{hashlib.sha256(blob).hexdigest()[:16]}"
 
 
 def _env_flag(name: str) -> bool:
@@ -163,9 +208,10 @@ class _DeadlineWatchdog:
     unless cancelled. The killer is a separate process, so it stops even a solve
     wedged deep in a C extension (XLA / Rust) that no in-process signal or thread
     could interrupt -- making the deadline hard and independent of the solver.
+    (XLA is the legacy JAX evaluator's, loaded only for a model that needs it.)
 
-    The child only sleeps, checks parentage, and kills (no JAX/locks touched), so
-    forking it from the warm JAX process is safe. On normal completion the daemon
+    The child only sleeps, checks parentage, and kills (no locks touched), so
+    forking it from the warm solver process is safe. On normal completion the daemon
     cancels it (``__exit__``); on overrun the child kills the daemon, its socket
     drops, and the client falls back. ``deadline <= 0`` (or no ``os.fork``) is a
     no-op -- the default, so there is no hard limit unless one is requested.
@@ -212,6 +258,39 @@ class _DeadlineWatchdog:
                 pass
 
 
+def _file_id(path) -> tuple[int, int, int] | None:
+    """(device, inode, ctime) of ``path``, or ``None`` if it is gone. The inode alone
+    does not tell two files apart: Linux hands a file created right after another was
+    removed the same inode number. The ctime does, since a daemon sets it with the
+    ``chmod`` after its bind."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_ctime_ns)
+
+
+#: The watchdogs a solve armed through :func:`arm_solve_deadline`, while a daemon
+#: serves a request; ``None`` outside one. A daemon serves one request at a time.
+_REQUEST_WATCHDOGS: list[_DeadlineWatchdog] | None = None
+
+
+def arm_solve_deadline(seconds: float) -> bool:
+    """From inside a solve a daemon is serving, kill the daemon if the solve is still
+    running ``seconds`` from now. Returns whether a watchdog was armed.
+
+    For a ``solve_fn`` that learns its own budget only after it has read the request,
+    as the GAMS link does (its ``reslim`` is in the control file). The watchdog is
+    cancelled when the request ends. Outside a daemon this does nothing: an
+    in-process solve must never kill the process it runs in.
+    """
+    if _REQUEST_WATCHDOGS is None or not (seconds > 0):
+        return False
+    wd = _DeadlineWatchdog(seconds).__enter__()
+    _REQUEST_WATCHDOGS.append(wd)
+    return wd.pid is not None
+
+
 def _recv_line(conn: socket.socket) -> bytes:
     chunks: list[bytes] = []
     while True:
@@ -240,7 +319,7 @@ class DaemonServer:
         solve_fn: Callable[[dict], dict],
         *,
         env_prefix: str,
-        version: str = _FINGERPRINT,
+        version: str | None = None,
         idle_timeout: float | None = None,
         max_lifetime: float | None = None,
         max_solves: int | None = None,
@@ -262,9 +341,12 @@ class DaemonServer:
         self.max_solves = _resolve(max_solves, f"{env_prefix}_MAX_SOLVES", 0 if bench else 500, int)
         self.max_rss_mb = _resolve(max_rss_mb, f"{env_prefix}_MAX_RSS_MB", 0, int)
         self.jax_clear_every = _resolve(jax_clear_every, f"{env_prefix}_JAX_CLEAR_EVERY", 0, int)
-        self.version = version
+        # The daemon process's own environment, which every solve it serves runs with.
+        self.version = current_version() if version is None else version
         self.solves = 0
         self._sock: socket.socket | None = None
+        # (device, inode, ctime) of the socket file this daemon bound; see _cleanup.
+        self._sock_id: tuple[int, int, int] | None = None
 
     def _bind(self) -> None:
         # The actual bind/connect address (short fallback when the logical path
@@ -277,6 +359,7 @@ class DaemonServer:
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         s.bind(addr)
         os.chmod(addr, 0o600)
+        self._sock_id = _file_id(addr)
         s.listen(16)
         self._sock = s
         _pid_path(self.socket_path).write_text(str(os.getpid()))
@@ -335,9 +418,13 @@ class DaemonServer:
             self._reply(conn, {"ok": True})
             return True
         if cmd == "solve":
-            # A client built against a different discopt evicts the daemon so the
-            # upgrade takes effect; it serves this request first.
-            stop = req.get("version") not in (None, self.version)
+            # A client built against a different discopt, or asking for other solver
+            # flags, evicts the daemon so its own takes effect. The request is refused,
+            # not served: served, it would run with this daemon's flags and be reported
+            # as if it had run with the client's. The client respawns and asks again.
+            if req.get("version") not in (None, self.version):
+                self._reply(conn, {"ok": False, "stale": True, "version": self.version})
+                return True
             # Optional daemon-side hard deadline (default: none -> no limit). A
             # forked watchdog SIGKILLs the daemon if this solve overruns, enforcing
             # the limit independently of the solver AND of any waiting client.
@@ -345,14 +432,21 @@ class DaemonServer:
                 deadline = float(req.get("hard_deadline") or 0.0)
             except (TypeError, ValueError):
                 deadline = 0.0
+            global _REQUEST_WATCHDOGS
+            armed: list[_DeadlineWatchdog] = []
+            _REQUEST_WATCHDOGS = armed
             try:
                 with _DeadlineWatchdog(deadline):
                     reply = self._solve_fn(req)
             except Exception as exc:  # never let one model take the daemon down
                 reply = {"ok": False, "error": repr(exc)}
+            finally:
+                _REQUEST_WATCHDOGS = None
+                for wd in armed:
+                    wd.__exit__(None, None, None)
             self._reply(conn, reply)
             self.solves += 1
-            return stop
+            return False
         self._reply(conn, {"ok": False, "error": f"unknown cmd {cmd!r}"})
         return False
 
@@ -367,12 +461,26 @@ class DaemonServer:
         if self._sock is not None:
             self._sock.close()
         # Remove the bound socket (possibly the short fallback address), the
-        # logical socket path, and the pid file.
-        for p in (
-            Path(_bind_address(self.socket_path)),
-            self.socket_path,
-            _pid_path(self.socket_path),
-        ):
+        # logical socket path, and the pid file -- but only while they are still
+        # this daemon's. A client that evicts a stale daemon spawns its successor
+        # at once, and the successor may bind the same path before this one gets
+        # here; removing its socket would leave it running but unreachable.
+        try:
+            owner = int(_pid_path(self.socket_path).read_text())
+        except (OSError, ValueError):
+            owner = None
+        if owner not in (None, os.getpid()):
+            return
+        # The pid file can still be this daemon's while the successor's socket is
+        # already bound (it writes its pid after binding), so the socket goes only
+        # if it is the very file this daemon bound.
+        addr = Path(_bind_address(self.socket_path))
+        paths = [_pid_path(self.socket_path)]
+        if addr != self.socket_path:
+            paths.append(self.socket_path)
+        if self._sock_id is not None and _file_id(addr) == self._sock_id:
+            paths.append(addr)
+        for p in paths:
             try:
                 p.unlink()
             except OSError:
@@ -387,11 +495,19 @@ class SolveTimeout(Exception):
     so one hang blocks every other client too)."""
 
 
+class DaemonDropped(Exception):
+    """The daemon took the request and closed the connection without replying: it
+    died during the solve (a crash, or its deadline watchdog killed it). Distinct from
+    an unreachable daemon, which a client may spawn and retry: a retry here would run
+    the same solve, which may wedge or crash it again, for as long again."""
+
+
 def request(
     socket_path: Path,
     payload: dict,
     timeout: float = _CONNECT_TIMEOUT,
     recv_timeout: float | None = None,
+    raise_on_drop: bool = False,
 ) -> dict | None:
     """Send one request to a daemon socket, return its reply (or ``None``).
 
@@ -400,21 +516,32 @@ def request(
     default, used by fast ping/stop) blocks indefinitely; a value raises
     :class:`SolveTimeout` if no reply arrives in time -- distinct from an
     unreachable daemon -- so a stuck solve can be killed instead of hanging.
+    ``raise_on_drop`` raises :class:`DaemonDropped` when the daemon accepted the
+    request and closed the connection without a reply.
     """
+    sent = False
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.settimeout(timeout)
             s.connect(_bind_address(socket_path))
             s.sendall((json.dumps(payload) + "\n").encode())
             s.settimeout(recv_timeout)  # None -> block; else bound the solve wait
+            sent = True
             try:
                 data = _recv_line(s)
             except socket.timeout:
                 raise SolveTimeout() from None
+        if not data and raise_on_drop:
+            raise DaemonDropped()
         return json.loads(data.decode()) if data else None
-    except SolveTimeout:
+    except (SolveTimeout, DaemonDropped):
         raise
-    except (OSError, ValueError):
+    except OSError:
+        # A reset after the request went out is the daemon dying mid-solve too.
+        if raise_on_drop and sent:
+            raise DaemonDropped() from None
+        return None
+    except ValueError:
         return None
 
 

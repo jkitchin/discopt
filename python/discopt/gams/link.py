@@ -237,6 +237,28 @@ def _read_gams_options(gev, gev_h) -> dict:
 #: call open.
 OPTCA_ZERO_RESOLUTION = 1e-9
 
+#: Seconds past ``reslim`` after which the warm daemon kills a solve it is serving
+#: (:func:`discopt._daemon_core.arm_solve_deadline`): room for the epilogue, the
+#: polishing and the status file, which the solve's own time limit does not cover.
+#: The same allowance the ``discopt solve`` client gives a solve
+#: (:data:`discopt.daemon._SOLVE_GRACE`).
+DAEMON_DEADLINE_GRACE = 120.0
+#: A ``reslim`` at or above this arms no watchdog: GAMS's default ``reslim`` (1e10)
+#: means "no limit", and a solve without one has no point at which it is wedged.
+DAEMON_DEADLINE_NO_LIMIT = 1e9
+
+
+def _arm_daemon_deadline(reslim: float) -> bool:
+    """In the warm daemon, kill it if this solve outlives ``reslim`` by
+    :data:`DAEMON_DEADLINE_GRACE`. In-process (``DISCOPT_GAMS_NO_DAEMON=1``, or the
+    fallback) this does nothing. Returns whether a watchdog was armed."""
+    if not reslim < DAEMON_DEADLINE_NO_LIMIT:
+        return False
+    from discopt._daemon_core import arm_solve_deadline
+
+    return arm_solve_deadline(reslim + DAEMON_DEADLINE_GRACE)
+
+
 #: ``max_nodes`` for GAMS ``nodlim=0`` (no limit): GAMS's own limit infinity,
 #: kept within a 32-bit int for every backend that takes a node budget.
 NODLIM_INFINITY = 2147483647
@@ -482,6 +504,7 @@ def solve_from_control_file(
         t0 = time.perf_counter()
         notes = _unhonored_gams_options(gev, gev_h, gmo, gmo_h)
         solve_opts = _read_gams_options(gev, gev_h)
+        _arm_daemon_deadline(solve_opts["time_limit"])
         if int(gmo.gmoOptFile(gmo_h)) > 0:
             opt_path = str(gmo.gmoNameOptFile(gmo_h))
             try:
@@ -833,7 +856,7 @@ def main(argv: list[str] | None = None) -> int:
     <name>``).
 
     By default the solve is routed through a warm :mod:`discopt.gams.daemon`
-    (spawned on demand) to avoid per-solve Python/JAX startup; set
+    (spawned on demand) to avoid per-solve Python start-up; set
     ``DISCOPT_GAMS_NO_DAEMON=1`` to always solve in-process.  If the daemon is
     unreachable and cannot be started, this falls back to an in-process solve so
     correctness never depends on the daemon.
