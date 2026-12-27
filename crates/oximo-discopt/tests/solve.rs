@@ -461,6 +461,48 @@ fn every_function_is_the_one_oximo_evaluates() {
     }
 }
 
+/// `(1 + erf) / 2` has no digits left in the lower tail: it is 0 at -8.4, where the function
+/// is 2e-17, and "infeasible" was the answer to a row that holds from -9.3 down.
+#[test]
+fn the_tail_of_the_normal_distribution_is_there() {
+    let m = Model::untyped("row");
+    variable!(m, 0.0 <= x <= 30.0);
+    constraint!(m, tail, (-x).norm_cdf().log10() <= -20.0);
+    objective!(m, Min, x);
+    let got = best(&m);
+    assert!((got - 9.262_340).abs() < 1e-3, "{got}");
+
+    let m = Model::untyped("objective");
+    variable!(m, 0.0 <= x <= 3.0);
+    objective!(m, Min, (-4.0 * x - 5.0).norm_cdf().log10() + 2.0 * x);
+    let got = best(&m);
+    // log10 of 4.1e-65 at -17, and 6.
+    assert!((got - -58.386_58).abs() < 1e-2, "{got}");
+
+    // As `(1 + erf) / 2` this was least at 8.375, with 0.0419.
+    let m = Model::untyped("power");
+    variable!(m, 0.0 <= x <= 20.0);
+    objective!(m, Min, (-x).norm_cdf().powf(0.1) + 0.005 * x);
+    let got = best(&m);
+    assert!((got - 0.054_877).abs() < 1e-4, "{got}");
+
+    // The other form is 0 here.
+    let m = Model::untyped("large factor");
+    variable!(m, 9.0 <= x <= 9.0);
+    objective!(m, Min, 1e8 * (x + 1e8 * (-x).norm_cdf()) - 9e8);
+    let got = best(&m);
+    assert!((got - 1.128_588e-3).abs() < 1e-6, "{got}");
+
+    // `normcdf(-40)` is too small for a number, its logarithm is not.
+    let m = Model::untyped("too small");
+    variable!(m, 0.0 <= x <= 40.0);
+    objective!(m, Min, (-x).norm_cdf().ln());
+    let r = solve(&m);
+    let (value, bound) = (r.objective().unwrap(), r.best_bound.unwrap());
+    assert!((value - -804.608_442).abs() < 1e-4, "{value}");
+    assert!(bound <= value && value - bound < 0.1, "{bound}");
+}
+
 #[test]
 fn what_cannot_be_said_exactly_is_refused_with_the_reason() {
     for (name, f) in [

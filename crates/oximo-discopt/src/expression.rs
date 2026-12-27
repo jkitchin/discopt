@@ -3,14 +3,15 @@
 //! A list can be compared with the one of an earlier solve, which an [`Expr`] cannot. It holds
 //! numbers where the arena has parameters.
 
+use crate::normal_cdf::LogNormalCdf;
 use crate::signed_power::SignedPower;
 use discopt_solver::{Expr, Function, Var};
-use oximo_expr::{evaluate, EvalContext, WithParameters, CENTROPY_Z};
+use oximo_expr::{evaluate, EvalContext, EvalError, WithParameters, CENTROPY_Z};
 use oximo_expr::{
     BinaryOp, ExprArena, ExprId, ExprNode, ParamId, ParameterSnapshot, UnaryOp, VarId,
 };
 use std::collections::HashMap;
-use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, LN_2};
+use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, LN_10, LN_2};
 
 /// Most steps of one expression once its shared parts are written out. An arena is a graph and
 /// the solver takes a tree, so nested sharing grows exponentially.
@@ -41,6 +42,8 @@ pub(crate) enum Step {
     /// `t ln(t)`
     TimesLog,
     Erf,
+    /// The logarithm of the normal distribution's function.
+    LogNormalCdf,
     Of(UnaryOp),
 }
 
@@ -71,8 +74,16 @@ impl EvalContext for Constants {
 
 enum Work {
     Read(ExprId),
+    /// The same for a part of which only sums, multiples and products are taken: an error of it
+    /// is at most this many times as large in the whole expression.
+    Part(ExprId, f64),
     Write(Step),
 }
+
+/// From here down `(1 + erf) / 2` has few digits of its own, or none. Its error is 1e-16.
+const TAIL: f64 = -5.0;
+/// The most that error may grow by.
+const GROWTH: f64 = 1e6;
 
 impl<'a> Reader<'a> {
     pub(crate) fn new(arena: &'a ExprArena, ranges: &'a [(f64, f64)]) -> Self {
@@ -95,29 +106,33 @@ impl<'a> Reader<'a> {
             ));
         }
         let mut out = Vec::with_capacity(steps as usize);
-        let mut work = vec![Work::Read(root)];
+        let mut work = vec![Work::Part(root, 1.0)];
         let mut next = Vec::new();
         while let Some(item) = work.pop() {
-            match item {
-                Work::Write(step) => out.push(step),
-                Work::Read(id) => {
-                    self.expand(id, &mut next)?;
-                    work.extend(next.drain(..).rev());
+            let (id, growth) = match item {
+                Work::Write(step) => {
+                    out.push(step);
+                    continue;
                 }
-            }
+                Work::Read(id) => (id, f64::INFINITY),
+                Work::Part(id, growth) => (id, growth),
+            };
+            self.expand(id, growth, &mut next)?;
+            work.extend(next.drain(..).rev());
         }
         Ok(out)
     }
 
-    /// What to do for the node `id`, in order.
-    fn expand(&mut self, id: ExprId, out: &mut Vec<Work>) -> Result<(), String> {
+    /// What to do for the node `id`, in order; `growth` is that of [`Work::Part`].
+    fn expand(&mut self, id: ExprId, growth: f64, out: &mut Vec<Work>) -> Result<(), String> {
         use Work::{Read, Write};
         let arena = self.arena;
+        let part = |id| Work::Part(id, growth);
         match arena.get(id) {
             ExprNode::Const(v) => out.push(Write(number(*v)?)),
             ExprNode::Param(p) => out.push(Write(number(arena.param_value(*p))?)),
             ExprNode::Var(v) => out.push(Write(self.variable(*v)?)),
-            ExprNode::Add(parts) => fold(out, parts.iter().map(|&p| vec![Read(p)]), Step::Add, 0.0),
+            ExprNode::Add(parts) => fold(out, parts.iter().map(|&p| vec![part(p)]), Step::Add, 0.0),
             ExprNode::Mul(parts) => {
                 // A repeated factor becomes a power, which is convex where a product is not.
                 let mut factors: Vec<(ExprId, u32)> = Vec::with_capacity(parts.len());
@@ -127,18 +142,26 @@ impl<'a> Reader<'a> {
                         None => factors.push((part, 1)),
                     }
                 }
-                let factors = factors.into_iter().map(|(part, times)| match times {
-                    1 => vec![Read(part)],
-                    _ => vec![Read(part), Write(Step::Power(f64::from(times)))],
-                });
+                let sizes: Vec<f64> = factors.iter().map(|f| self.size(f.0)).collect();
+                let others = |k: usize| {
+                    let sizes = sizes.iter().enumerate().filter(|(i, _)| *i != k);
+                    sizes.map(|(_, size)| size).product::<f64>()
+                };
+                let factors = factors
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &(id, times))| match times {
+                        1 => vec![Work::Part(id, growth * others(k))],
+                        _ => vec![Read(id), Write(Step::Power(f64::from(times)))],
+                    });
                 fold(out, factors, Step::Multiply, 1.0);
             }
             ExprNode::Min(parts) if !parts.is_empty() => {
-                fold(out, parts.iter().map(|&p| vec![Read(p)]), Step::Least, 0.0)
+                fold(out, parts.iter().map(|&p| vec![part(p)]), Step::Least, 0.0)
             }
             ExprNode::Max(parts) if !parts.is_empty() => fold(
                 out,
-                parts.iter().map(|&p| vec![Read(p)]),
+                parts.iter().map(|&p| vec![part(p)]),
                 Step::Greatest,
                 0.0,
             ),
@@ -167,11 +190,21 @@ impl<'a> Reader<'a> {
                 }
                 fold(out, terms.into_iter(), Step::Add, 0.0);
             }
-            ExprNode::Div(a, b) => out.extend([Read(*a), Read(*b), Write(Step::Divide)]),
+            ExprNode::Div(a, b) => match self.tail_of(*b) {
+                Some(t) => {
+                    out.push(Read(*a));
+                    out.extend(tail_to(t, -1.0));
+                    out.push(Write(Step::Multiply));
+                }
+                None => out.extend([Read(*a), Read(*b), Write(Step::Divide)]),
+            },
             ExprNode::Pow(base, power) => match self.constant(*power) {
                 Some(p) => {
                     number(p)?;
-                    out.extend([Read(*base), Write(Step::Power(p))]);
+                    match self.tail_of(*base) {
+                        Some(t) => out.extend(tail_to(t, p)),
+                        None => out.extend([Read(*base), Write(Step::Power(p))]),
+                    }
                 }
                 None if self.range(*base).0 >= 0.0 => {
                     out.extend([Read(*base), Read(*power), Write(Step::PowerOf)]);
@@ -185,7 +218,26 @@ impl<'a> Reader<'a> {
                 }
             },
             ExprNode::Atan2(y, x) => self.angle(id, *y, *x, out)?,
-            ExprNode::Unary(op, t) => self.unary(*op, *t, out)?,
+            ExprNode::Unary(UnaryOp::Neg, t) => out.extend([part(*t), Write(Step::Negate)]),
+            ExprNode::Unary(UnaryOp::NormCdf, t) => match self.tail_of(id) {
+                Some(t) if growth > GROWTH || growth.is_nan() => out.extend(tail_to(t, 1.0)),
+                _ => self.unary(UnaryOp::NormCdf, *t, out)?,
+            },
+            ExprNode::Unary(op, t) => {
+                let logarithm = |t| [Read(t), Write(Step::LogNormalCdf)];
+                let over = |v| [Write(Step::Number(v)), Write(Step::Divide)];
+                match (op, self.tail_of(*t)) {
+                    (UnaryOp::Log, Some(t)) => out.extend(logarithm(t)),
+                    (UnaryOp::Log2, Some(t)) => {
+                        out.extend(logarithm(t).into_iter().chain(over(LN_2)))
+                    }
+                    (UnaryOp::Log10, Some(t)) => {
+                        out.extend(logarithm(t).into_iter().chain(over(LN_10)))
+                    }
+                    (UnaryOp::Sqrt, Some(t)) => out.extend(tail_to(t, 0.5)),
+                    _ => self.unary(*op, *t, out)?,
+                }
+            }
             ExprNode::Binary(BinaryOp::SignPow, t, p) => match self.constant(*p) {
                 Some(p) if p > 0.0 && p.is_finite() => self.signed_power(*t, p, out),
                 _ => return Err("a signed power needs a constant positive exponent".into()),
@@ -207,7 +259,6 @@ impl<'a> Reader<'a> {
         use Work::{Read, Write};
         let number = |v| Write(Step::Number(v));
         match op {
-            UnaryOp::Neg => out.extend([Read(t), Write(Step::Negate)]),
             UnaryOp::Cbrt => self.signed_power(t, 1.0 / 3.0, out),
             UnaryOp::Exp2 => out.extend([
                 number(LN_2),
@@ -235,6 +286,20 @@ impl<'a> Reader<'a> {
             _ => out.extend([Read(t), Write(Step::Of(op))]),
         }
         Ok(())
+    }
+
+    /// `t` where `id` is `normcdf(t)` and that reaches into the tail.
+    fn tail_of(&mut self, id: ExprId) -> Option<ExprId> {
+        match self.arena.get(id) {
+            ExprNode::Unary(UnaryOp::NormCdf, t) if self.range(*t).0 < TAIL => Some(*t),
+            _ => None,
+        }
+    }
+
+    /// The largest absolute value of an expression, by [`Self::range`].
+    fn size(&mut self, id: ExprId) -> f64 {
+        let (low, high) = self.range(id);
+        low.abs().max(high.abs())
     }
 
     /// `sign(t) |t|^p`, as a power where the sign of `t` is known.
@@ -337,25 +402,9 @@ impl<'a> Reader<'a> {
         evaluate(self.arena, id, &context).ok()
     }
 
-    /// The nodes under `root` that `known` does not have, each after its children.
-    fn order(&self, root: ExprId, known: impl Fn(&ExprId) -> bool) -> Vec<ExprId> {
-        let mut out = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        let mut work = vec![(root, false)];
-        while let Some((id, ready)) = work.pop() {
-            if ready {
-                out.push(id);
-            } else if !known(&id) && seen.insert(id) {
-                work.push((id, true));
-                work.extend(children(self.arena.get(id)).into_iter().map(|c| (c, false)));
-            }
-        }
-        out
-    }
-
     /// The steps the expression at `root` takes, or a little more.
     fn count(&mut self, root: ExprId) -> u64 {
-        for id in self.order(root, |id| self.steps.contains_key(id)) {
+        for id in order(self.arena, root, |id| self.steps.contains_key(id)) {
             let node = self.arena.get(id);
             let own = match node {
                 ExprNode::Linear { coeffs, .. } => 4 * coeffs.len() as u64 + 2,
@@ -376,7 +425,7 @@ impl<'a> Reader<'a> {
     /// variables. It is for choosing a form, so functions that no choice rests on are given
     /// the range of all reals.
     fn range(&mut self, root: ExprId) -> (f64, f64) {
-        for id in self.order(root, |id| self.found.contains_key(id)) {
+        for id in order(self.arena, root, |id| self.found.contains_key(id)) {
             let range = self.range_of(self.arena.get(id));
             let known = !range.0.is_nan() && !range.1.is_nan();
             self.found.insert(id, if known { range } else { ALL });
@@ -589,9 +638,126 @@ fn children(node: &ExprNode) -> Vec<ExprId> {
     }
 }
 
-/// The signed powers of a model, one function for each exponent.
+/// The nodes under `root` that `known` does not have, each after its children.
+fn order(arena: &ExprArena, root: ExprId, known: impl Fn(&ExprId) -> bool) -> Vec<ExprId> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut work = vec![(root, false)];
+    while let Some((id, ready)) = work.pop() {
+        if ready {
+            out.push(id);
+        } else if !known(&id) && seen.insert(id) {
+            work.push((id, true));
+            work.extend(children(arena.get(id)).into_iter().map(|c| (c, false)));
+        }
+    }
+    out
+}
+
+/// How far the value of the expression at `root` can be off because every number on the way to
+/// it, the variables' values included, is off by a few last digits. In `log(log(1 + t^2))` for a
+/// small `t` that is much, and where some function has no value a digit further it is infinite.
+pub(crate) fn rounding(
+    arena: &ExprArena,
+    root: ExprId,
+    context: &impl EvalContext,
+) -> Result<f64, EvalError> {
+    const DIGITS: f64 = 4.0 * f64::EPSILON;
+    // The value of each node and what it is off by.
+    let mut known: HashMap<ExprId, (f64, f64)> = HashMap::new();
+    for id in order(arena, root, |_| false) {
+        let node = arena.get(id);
+        let size = |v: VarId| context.var(v).map(f64::abs).ok_or(EvalError::UnboundVar(v));
+        let linear = |terms: &[(VarId, f64)], constant: f64| {
+            let mut sum = constant.abs();
+            for &(v, c) in terms {
+                sum += c.abs() * size(v)?;
+            }
+            Ok(sum)
+        };
+        let found = match node {
+            ExprNode::Const(_) | ExprNode::Param(_) => (evaluate(arena, id, context)?, 0.0),
+            ExprNode::Var(v) => (evaluate(arena, id, context)?, DIGITS * size(*v)?),
+            ExprNode::Linear { coeffs, constant } => {
+                let sum = linear(coeffs, *constant)?;
+                (evaluate(arena, id, context)?, 2.0 * DIGITS * sum)
+            }
+            ExprNode::Quadratic(q) => {
+                let mut sum = linear(q.linear(), q.constant())?;
+                for &(a, b, c) in q.quadratic() {
+                    sum += c.abs() * size(a)? * size(b)?;
+                }
+                (evaluate(arena, id, context)?, 3.0 * DIGITS * sum)
+            }
+            ExprNode::Add(parts) => {
+                let parts = parts.iter().map(|p| known[p]);
+                parts.fold((0.0, 0.0), |(sum, off), (v, by)| {
+                    (sum + v, off + by + DIGITS * v.abs())
+                })
+            }
+            _ => {
+                let parts = children(node);
+                let mut at: Vec<f64> = parts.iter().map(|p| known[p].0).collect();
+                let value = apply(node, &at);
+                let mut off = DIGITS * value.abs();
+                for (k, part) in parts.iter().enumerate() {
+                    let (v, by) = known[part];
+                    let moved = [v - by, v + by].map(|v| {
+                        at[k] = v;
+                        (apply(node, &at) - value).abs()
+                    });
+                    at[k] = v;
+                    off += match moved.iter().any(|m| m.is_nan()) {
+                        true => f64::INFINITY,
+                        false => moved[0].max(moved[1]),
+                    };
+                }
+                (value, off)
+            }
+        };
+        known.insert(id, found);
+    }
+    Ok(known[&root].1)
+}
+
+/// The value of a node that has `children` at the values `at` of those.
+fn apply(node: &ExprNode, at: &[f64]) -> f64 {
+    match node {
+        ExprNode::Mul(_) => at.iter().product(),
+        ExprNode::Min(_) => at.iter().copied().fold(f64::INFINITY, f64::min),
+        ExprNode::Max(_) => at.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+        ExprNode::Div(..) => at[0] / at[1],
+        ExprNode::Pow(..) => at[0].powf(at[1]),
+        ExprNode::Atan2(..) => at[0].atan2(at[1]),
+        ExprNode::Unary(op, _) => op.apply(at[0]),
+        ExprNode::Binary(op, ..) => op.apply(at[0], at[1]),
+        ExprNode::Add(_)
+        | ExprNode::Const(_)
+        | ExprNode::Param(_)
+        | ExprNode::Var(_)
+        | ExprNode::Linear { .. }
+        | ExprNode::Quadratic(_) => unreachable!("the caller has these"),
+    }
+}
+
+/// `normcdf(t)^p`
+fn tail_to(t: ExprId, p: f64) -> [Work; 5] {
+    [
+        Work::Read(t),
+        Work::Write(Step::LogNormalCdf),
+        Work::Write(Step::Number(p)),
+        Work::Write(Step::Multiply),
+        Work::Write(Step::Of(UnaryOp::Exp)),
+    ]
+}
+
+/// The functions of a model that the solver does not have.
 #[derive(Default)]
-pub(crate) struct Functions(HashMap<u64, Function>);
+pub(crate) struct Functions {
+    /// Signed powers, by exponent.
+    powers: HashMap<u64, Function>,
+    log_normal: Option<Function>,
+}
 
 impl Functions {
     /// `body` over the variables `vars`.
@@ -606,9 +772,14 @@ impl Functions {
                 Step::Power(p) => pop().pow(p),
                 Step::SignedPower(p) => {
                     let argument = pop();
-                    let known = self.0.entry(p.to_bits());
+                    let known = self.powers.entry(p.to_bits());
                     let function = known.or_insert_with(|| Function::new(SignedPower::new(p)));
                     function.of(argument)
+                }
+                Step::LogNormalCdf => {
+                    let log = &mut self.log_normal;
+                    let log = log.get_or_insert_with(|| Function::new(LogNormalCdf));
+                    log.of(pop())
                 }
                 Step::TimesLog => pop().xlogx(),
                 Step::Erf => pop().erf(),
@@ -661,5 +832,41 @@ fn called(op: UnaryOp, t: Expr) -> Expr {
         UnaryOp::Acosh => t.acosh(),
         UnaryOp::Atanh => t.atanh(),
         _ => unreachable!("the reader writes {op} in other steps"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oximo_core::prelude::*;
+    use oximo_solver::SolutionValues;
+
+    /// Large next to a pole and small elsewhere, so that a wrong translation still shows.
+    #[test]
+    fn rounding_is_small_but_next_to_a_pole() {
+        let m = Model::untyped("m");
+        variable!(m, x);
+        variable!(m, y);
+        let off = |e: ExprId, x: f64, y: f64| {
+            let at = SolutionValues::<VarId>::from_dense(vec![x, y]);
+            let snapshot = m.arena().parameter_snapshot();
+            rounding(&m.arena(), e, &WithParameters::new(&at, &snapshot)).unwrap()
+        };
+        let all = [
+            (x * y + 3.0 * x.sin() - (x / (y + 4.0)).exp()).id(),
+            (x.powi(3) + y.powi(2) * x + 2.0 * y - 7.0).id(),
+            ((x + 5.0).ln() * (y - 2.0).abs() + (x - y).atan()).id(),
+            ((x + 3.0).pow(y) + x.atan2(y + 9.0)).id(),
+        ];
+        for e in all {
+            for (x, y) in [(0.0, 0.0), (1.5, -2.0), (-2.75, 3.25), (4.0, 1e-9)] {
+                let off = off(e, x, y);
+                assert!(off < 1e-11, "{e:?} at {x}, {y}: {off}");
+            }
+        }
+        let steep = (x.powi(2) + 1.0).ln().ln().id();
+        assert!(off(steep, 1.0, 0.0) < 1e-14);
+        assert!(off(steep, 1e-7, 0.0) > 0.01);
+        assert_eq!(off(steep, 1e-8, 0.0), f64::INFINITY);
     }
 }

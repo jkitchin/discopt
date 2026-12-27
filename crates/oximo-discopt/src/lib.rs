@@ -3,6 +3,7 @@
 
 mod expression;
 mod iis;
+mod normal_cdf;
 mod options;
 mod persistent;
 mod result;
@@ -53,7 +54,7 @@ impl Discopt {
     }
 
     /// The solver's own model of `model`, to use what [`native::Model`] can do and oximo cannot
-    /// ask for: writing files, decompositions, the debugger, sensitivities and more.
+    /// ask for: complementarity, decompositions, the debugger, sensitivities and more.
     ///
     /// # Errors
     /// For a model that [`validate_model`](Solver::validate_model) does not accept.

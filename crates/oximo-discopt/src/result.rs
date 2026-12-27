@@ -1,5 +1,6 @@
 //! Outcomes of the solver as a result of oximo.
 
+use crate::expression::rounding;
 use crate::solve::{Clock, Engine, Solved};
 use crate::translate::{Problem, Resident};
 use crate::{backend, Discopt, DiscoptOptions};
@@ -111,37 +112,26 @@ fn point(
     let Some(e) = model.objective().as_ref().map(|o| o.expr) else {
         return Ok((SolutionValues::from_dense(values), 0.0));
     };
-    let value = |values: &[f64]| {
-        at(
-            model,
-            e,
-            &SolutionValues::from_dense(values.to_vec()),
-            result,
-        )
-    };
-    let objective = value(&values)?;
-    let agree = |v: f64, room: f64| (v - own).abs() <= 1e-6 + 1e-6 * own.abs() + room;
-    if !agree(objective, 0.0) {
-        // Near a pole or in the sine of a large number the last digit of a variable is worth
-        // more than that, and the solver keeps digits that oximo rounds away.
-        let mut room = 0.0;
-        for k in 0..values.len() {
-            for by in [-4.0 * f64::EPSILON, 4.0 * f64::EPSILON] {
-                let mut near = values.clone();
-                near[k] += by * near[k];
-                let off = (value(&near)? - objective).abs();
-                // Without a value the point is at the edge of the domain.
-                room += if off.is_nan() { f64::INFINITY } else { off };
-            }
-        }
-        if !agree(objective, room) {
-            return Err(backend(format!(
-                "the objective is {own} in the solver's model and {objective} in oximo's at the \
-                 same point; please report this"
-            )));
-        }
+    let primal = SolutionValues::from_dense(values);
+    let context = WithParameters::new(&primal, &result.parameters);
+    let arena = model.arena();
+    let objective = evaluate(&arena, e, &context).map_err(backend)?;
+    let near = |room: f64| (objective - own).abs() <= 1e-6 + 1e-6 * own.abs() + room;
+    if !near(0.0) && !near(rounding(&arena, e, &context).map_err(backend)?) {
+        return Err(backend(format!(
+            "the objective is {own} in the solver's model and {objective} in oximo's at the same \
+             point; please report this"
+        )));
     }
-    Ok((SolutionValues::from_dense(values), objective))
+    // Where a part of it is too large or small for a number, as `log(normcdf(-40))`, oximo has
+    // no value and the solver may.
+    let objective = if objective.is_finite() {
+        objective
+    } else {
+        own
+    };
+    drop(arena);
+    Ok((primal, objective))
 }
 
 fn at(

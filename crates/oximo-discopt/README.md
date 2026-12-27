@@ -114,9 +114,25 @@ constraint, and is an error where a limit leaves one of them open.
 ## The rest of the solver
 
 `Discopt::new().translate(&m)` gives the `discopt_solver::Model` and its variables and constraints
-in oximo's order, for what oximo has no words for: writing `.nl` and MPS files,
-decompositions, sensitivities, lazy constraints and the debugger. `oximo_discopt::native` is that
-crate.
+in oximo's order, for what oximo has no words for: complementarity, decompositions,
+sensitivities, lazy constraints and the debugger. `oximo_discopt::native` is that crate.
+
+```rust
+use oximo_core::prelude::*;
+use oximo_discopt::Discopt;
+
+let m = Model::untyped("contact");
+variable!(m, 0.0 <= gap <= 6.0);
+variable!(m, 0.0 <= force <= 2.0);
+constraint!(m, load, gap + 2.0 * force >= 5.0);
+objective!(m, Min, gap + force);
+let mut t = Discopt::new().translate(&m).unwrap();
+assert!((t.model.solve().unwrap().objective.unwrap() - 3.0).abs() < 1e-6);
+let (gap, force) = (t.variables[0], t.variables[1]);
+// gap >= 0, force >= 0 and gap * force = 0.
+t.model.add_complementarity(0.0, gap, f64::INFINITY, force).unwrap();
+assert!((t.model.solve().unwrap().objective.unwrap() - 5.0).abs() < 1e-6);
+```
 
 ## Tests
 
