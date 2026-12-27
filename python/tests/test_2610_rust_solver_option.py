@@ -104,9 +104,10 @@ def test_a_default_bound_is_no_bound(tmp_path):
 @built
 @pytest.mark.parametrize("options", [{}, {"solver": "rust"}])
 def test_no_wrong_proof_without_bounds(options):
-    """A side of 9.999e19 is no number for the linear programs of a MILP: this one was certified
-    at -19.922. Read as none, it left a second wrong proof: the point of a convex model without
-    an end was "optimal", because no other one was found that is better."""
+    """The first model was certified at -19.922: see ``test_a_far_bound_does_not_move_the_optimum``
+    for the cause, which the default bound of 9.999e19 brought out. Read as none, it left a second
+    wrong proof: the point of a convex model without an end was "optimal", because no other one was
+    found that is better."""
     m = dm.Model("linear")
     b, x = m.binary("b"), m.continuous("x", lb=0)
     y, z = m.continuous("y", ub=5), m.continuous("z")
@@ -126,6 +127,25 @@ def test_no_wrong_proof_without_bounds(options):
     r = m.solve(time_limit=20, **options)
     assert r.status != "optimal" and not r.gap_certified and r.bound is None
     assert r.wall_time < 10
+
+
+@built
+@pytest.mark.parametrize("options", [{}, {"solver": "rust"}])
+@pytest.mark.parametrize("far", [1e6, 1e12, 1e17, 1e19, 9e19])
+def test_a_far_bound_does_not_move_the_optimum(options, far):
+    """The model above with sides someone wrote. From 1e17 on it was certified at -19.922: the
+    presolve rounded a product of 1e19 when it summed up a row and not when the bound moved, took
+    the row for redundant and fixed ``b``."""
+    m = dm.Model("far")
+    b, x = m.binary("b"), m.continuous("x", lb=0, ub=far)
+    y, z = m.continuous("y", lb=-far, ub=5), m.continuous("z", lb=-far, ub=far)
+    m.subject_to(0.5 * b + 1.8 * x <= 5.32)
+    m.subject_to(0.12 * b + 2.8 * y - 2.96 * z >= 0.95)
+    m.subject_to(1.31 * x - 2.25 * z <= -2.4)
+    m.minimize(-1.7 * y - 0.21 * x - 2.45 * z)
+    r = m.solve(**options)
+    assert r.status == "optimal" and r.gap_certified
+    assert r.objective == pytest.approx(-19.963177927927926, abs=1e-6)
 
 
 @built

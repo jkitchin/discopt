@@ -75,9 +75,8 @@ const SMALL_MATRIX_VALUE: f64 = 1e-9;
 /// propagation was written against.)
 ///
 /// A bound derived from entry `a` is `(rhs - residual activity) / a`, and the
-/// residual activity carries the round-off of the incremental activity updates
-/// (`newbound - oldbound` is rounded before it is accumulated, even into a
-/// `CDouble`), of order `eps` times the row's magnitudes. Dividing that by a
+/// residual activity carries the round-off of the row's activity (then a sum of rounded
+/// products, see [`activity_contribution_min`]), of order `eps` times the row's magnitudes. Dividing that by a
 /// cancellation residue amplifies it beyond any tolerance. Measured (#2362): a
 /// permuted MIPLIB 2122 kept `5.55e-17 x_516` in an equality whose other columns
 /// were all fixed at 0 under a probe; the residual activity read `6.9e-12` instead
@@ -266,32 +265,24 @@ impl DomainModel {
     }
 }
 
-fn activity_contribution_min(coef: f64, lb: f64, ub: f64) -> f64 {
-    if coef < 0.0 {
-        if ub == INF {
-            return -INF;
-        }
-        coef * ub
-    } else {
-        if lb == -INF {
-            return -INF;
-        }
-        coef * lb
-    }
+/// What a column adds to the least activity of a row (`activityContributionMin`), and `None`
+/// where that is minus infinity.
+///
+/// Divergence from HiGHS, which rounds `coef * bound` to a double here and then takes the
+/// product off again unrounded, in [`compute_delta`], when the bound moves. The rounding stays
+/// in the activity: 1e-4 for a bound of 1e12, and hundreds for 1e18. A row whose largest
+/// activity was 5.82 stood at -438 for that and was called redundant, a binary was fixed for
+/// it, and a MILP was certified at -19.922 where the optimum is -19.963. Unrounded on both
+/// sides, a bound that is gone leaves nothing.
+pub(crate) fn activity_contribution_min(coef: f64, lb: f64, ub: f64) -> Option<CDouble> {
+    let (bound, open) = if coef < 0.0 { (ub, INF) } else { (lb, -INF) };
+    (bound != open).then(|| CDouble::from(bound) * coef)
 }
 
-fn activity_contribution_max(coef: f64, lb: f64, ub: f64) -> f64 {
-    if coef < 0.0 {
-        if lb == -INF {
-            return INF;
-        }
-        coef * lb
-    } else {
-        if ub == INF {
-            return INF;
-        }
-        coef * ub
-    }
+/// The same for the largest activity and infinity.
+fn activity_contribution_max(coef: f64, lb: f64, ub: f64) -> Option<CDouble> {
+    let (bound, open) = if coef < 0.0 { (lb, -INF) } else { (ub, INF) };
+    (bound != open).then(|| CDouble::from(bound) * coef)
 }
 
 fn compute_delta(val: f64, oldbound: f64, newbound: f64, inf: f64, numinfs: &mut i32) -> CDouble {
@@ -2125,10 +2116,9 @@ impl Domain {
             let col = self.model.ar_index[k];
             let (lb, ub) = self.bounds_for_activity(col);
             let c = activity_contribution_min(self.model.ar_value[k], lb, ub);
-            if c == -INF {
-                ninf += 1;
-            } else {
-                act += c;
+            match c {
+                None => ninf += 1,
+                Some(c) => act += c,
             }
         }
         act.renormalize();
@@ -2142,10 +2132,9 @@ impl Domain {
         for (&col, &val) in inds.iter().zip(vals) {
             let (lb, ub) = self.bounds_for_activity(col);
             let c = activity_contribution_min(val, lb, ub);
-            if c == -INF {
-                ninf += 1;
-            } else {
-                act += c;
+            match c {
+                None => ninf += 1,
+                Some(c) => act += c,
             }
         }
         act.renormalize();
@@ -2160,10 +2149,9 @@ impl Domain {
             let col = self.model.ar_index[k];
             let (lb, ub) = self.bounds_for_activity(col);
             let c = activity_contribution_max(self.model.ar_value[k], lb, ub);
-            if c == INF {
-                ninf += 1;
-            } else {
-                act += c;
+            match c {
+                None => ninf += 1,
+                Some(c) => act += c,
             }
         }
         act.renormalize();
@@ -2262,13 +2250,10 @@ impl Domain {
                 continue;
             }
             let contrib = activity_contribution_min(val, self.col_lower[col], self.col_upper[col]);
-            let minresact = if ninfmin == 1 {
-                if contrib != -INF {
-                    continue;
-                }
-                minactivity
-            } else {
-                minactivity - contrib
+            let minresact = match (contrib, ninfmin) {
+                (Some(contrib), 0) => minactivity - contrib,
+                (None, 1) => minactivity,
+                _ => continue,
             };
             let bound_val = (rupper - minresact) / val;
             if (bound_val.to_f64() * K_HIGHS_TINY).abs() > self.feastol {
@@ -2311,13 +2296,10 @@ impl Domain {
                 continue;
             }
             let contrib = activity_contribution_max(val, self.col_lower[col], self.col_upper[col]);
-            let maxresact = if ninfmax == 1 {
-                if contrib != INF {
-                    continue;
-                }
-                maxactivity
-            } else {
-                maxactivity - contrib
+            let maxresact = match (contrib, ninfmax) {
+                (Some(contrib), 0) => maxactivity - contrib,
+                (None, 1) => maxactivity,
+                _ => continue,
             };
             let bound_val = (rlower - maxresact) / val;
             if (bound_val.to_f64() * K_HIGHS_TINY).abs() > self.feastol {
@@ -4837,6 +4819,48 @@ mod tests {
         d.dfp_recompute_locks(&[-1.0, -1.0]);
         let dfp = d.dfp.as_ref().expect("dfp state");
         assert!(dfp.redundant_flags[1], "exactly redundant row not flagged");
+    }
+
+    /// A bound that is gone leaves nothing behind in the activities, however large it was. Each
+    /// product was rounded where the activity was summed up and not where the bound moved, so
+    /// the largest activity of `1.8 x + 0.5 b`, 5.82, stood at -438 after `x <= 1e19` was, and
+    /// dual-fix probing took the row `<= 5.32` for redundant.
+    #[test]
+    fn an_old_bound_leaves_nothing_in_the_activities() {
+        let rows = vec![
+            (vec![0usize, 1], vec![1.8, 0.5]),
+            (vec![0, 1], vec![-1.31, 0.7]),
+        ];
+        let (low, up) = (vec![-1e3, -1e3], vec![5.32, 1e3]);
+        let model = Arc::new(DomainModel::from_rows(2, &rows, low, up, vec![false, true]));
+        let mut checked = 0;
+        for far in [1e6, 1e9, 1e12, 1e15, 1e17, 1e19, 9.999e19] {
+            let near = 5.32 / 1.8;
+            let mut d = Domain::new(Arc::clone(&model), &[-far, 0.0], &[far, 1.0], 1e-6, 1e-9);
+            d.dfp_recompute_locks(&[-1.0, -1.0]);
+            for (boundval, boundtype) in [(near, BoundType::Upper), (0.1, BoundType::Lower)] {
+                let to = DomainChange {
+                    boundval,
+                    column: 0,
+                    boundtype,
+                };
+                d.change_bound(to, Reason::Unspecified);
+            }
+            let fresh = Domain::new(Arc::clone(&model), &[0.1, 0.0], &[near, 1.0], 1e-6, 1e-9);
+            for row in 0..2 {
+                for (kept, new) in [
+                    (d.activitymin[row], fresh.activitymin[row]),
+                    (d.activitymax[row], fresh.activitymax[row]),
+                ] {
+                    let off = (kept - new).to_f64().abs();
+                    assert!(off <= 1e-12, "{far:e}, row {row}: {off:e}");
+                    checked += 1;
+                }
+            }
+            let dfp = d.dfp.as_ref().expect("dfp state");
+            assert!(!dfp.redundant_flags[1], "{far:e}: the row binds");
+        }
+        assert_eq!(checked, 28);
     }
 
     /// A random small integer program, its feasible points by enumeration.
