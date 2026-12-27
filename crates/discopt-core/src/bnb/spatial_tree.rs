@@ -1752,11 +1752,12 @@ fn solve_tree(
             stalled = gb <= root_bound + 1e-9 * root_bound.abs().max(1.0);
         }
         let stopped = watch.as_mut().is_some_and(|w| {
-            // Best-bound order: this node's inherited bound is the frontier's minimum.
+            // The heap's first node has its smallest bound; a plunge searches others (#2925).
+            let frontier = heap.peek().map_or(f64::INFINITY, |n| n.pb);
             w(&TreeProgress {
                 node_count,
                 open_nodes: heap.len() + 1,
-                bound: global_lb_closed.min(parent_bound),
+                bound: global_lb_closed.min(parent_bound).min(frontier),
                 incumbent,
             })
         });
@@ -7120,6 +7121,39 @@ mod gap_criterion_tests {
         };
         assert!(!plunge_on(95.0, 95.0, Some(100.0), &shifted));
         assert!(!plunge_on(90.0, 90.0, None, &SpatialTreeConfig::default()));
+    }
+
+    /// #2925: a plunge leaves the node with the smallest bound open, so what a watched search
+    /// reports as its bound is that node's, not the one of the node it is at: the bound never
+    /// falls, and is never above the optimum.
+    #[test]
+    fn a_plunge_reports_the_bound_of_the_whole_search_2925() {
+        let spec = three_term_spec();
+        let config = SpatialTreeConfig {
+            plunge: PlungeRule::Narrower,
+            plunge_min_gap: 0.0,
+            plunge_max_quot: 1e9,
+            max_nodes: 20_000,
+            ..SpatialTreeConfig::default()
+        };
+        let mut seen: Vec<f64> = Vec::new();
+        let mut watch = |p: &TreeProgress| {
+            seen.push(p.bound);
+            false
+        };
+        let r = solve_spatial_tree_watched(
+            &spec,
+            &config,
+            &SimplexOptions::default(),
+            None,
+            None,
+            Some(&mut watch as &mut WatchFn),
+        );
+        assert_eq!(r.status, TreeStatus::Optimal);
+        let best = r.incumbent.unwrap();
+        assert!(seen.len() > 20, "{}", seen.len());
+        assert!(seen.iter().all(|&b| b <= best + 1e-9));
+        assert!(seen.windows(2).all(|w| w[1] >= w[0] - 1e-9), "{seen:?}");
     }
 
     /// A nonconvex box-constrained problem with several lifted terms that needs a

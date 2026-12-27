@@ -1948,6 +1948,23 @@ convertible one; ex7_3_6 is reference-infeasible.
   stops on its time limit on 30 of its 40 calls, so the phase's time,
   not the NLP alone, bounds this family. Not built.
 
+- **2026-12-26, #2925, G1: is the convex rows' gap a weak root?** The 17 `SCIP_ONLY` rows on
+  `mip-nlp/lp_nlp_bb`, discopt's bound at 30 s against SCIP's root bound, one thread, three at a
+  time, on `9284cb1` plus the nonconvex changes of `performance-plan.md` section 274.
+  - *Ten layout models* (`clay0205hfsg`, `clay0305hfsg`, `flay05m`, `fo7_*`, `fo8_*`, `no7_*`):
+    the bound at 30 s is far above SCIP's root (`fo7_ar2_1` 20.86 against 15.47, `clay0205hfsg`
+    5,964 against 1,010, `no7_ar5_1` 44.3 against 21.0). What is left is tree search.
+  - *Four `p_ball`:* the root bound is 0 in both solvers, as SP-9 found.
+  - *Three where the master is slow or weak:* `portfol_shortfall050_68` (-1.09883 after 152 nodes;
+    SCIP's root -1.0985, optimal in 4.2 s), `portfol_robust100_09` (-1.0 after 0 nodes; SCIP's root
+    -0.108) and `nd_netgen-3000-1-1-b-b-ns_7` (15,000 variables, no root LP within the limit).
+
+  Falsified: a weak root explains 3 of 17 at most. Decision: nothing built for G1. The layout rows
+  are node throughput and branching (section 8), and SP-4 and SP-12 already falsified separators.
+  Since #2914 these models go to the crate's convex method first, so the three outliers need a
+  new measurement there before any work. The `SCIP_ONLY` count was not re-measured: the last one
+  is 75, on `86e390372` (issue #2925), so section 5 has no new row.
+
 ## 7. Standing gates (every PR from this plan)
 
 - `incorrect_count = 0` on every panel, both arms.

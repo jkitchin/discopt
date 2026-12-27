@@ -120,3 +120,19 @@ def test_solve_hands_the_repair_its_deadline(monkeypatch):
     for d in seen:
         assert d is not None
         assert t0 + 20.0 <= d <= t1 + 20.0
+
+
+@pytest.mark.parametrize("more, better", [(1e-9, True), (1e-3, False)])
+def test_two_repairs_with_the_same_excess_are_judged_by_their_value(monkeypatch, more, better):
+    """#2925: where rows contradict each other in their last digits, both repairs end at that
+    floor, and the one at the bound was dropped for being 1e-16 above the other. The solve of
+    ``maxmineig2`` published 0.39738 instead of its optimum, 0.39551."""
+    m = dm.Model("floor")
+    x = m.continuous("x", shape=(2,), lb=0, ub=10)
+    m.subject_to(x[0] + x[1] == 1)
+    m.minimize(x[0])
+    first, second = np.array([0.4, 0.6]), np.array([0.0, 1.0])
+    answers = [(first, 5e-9, 1, None), (second, 5e-9 * (1 + more), 1, None)]
+    monkeypatch.setattr(F, "_newton_repair", lambda *a, **k: answers.pop(0))
+    rep = F.repair_point(m, np.array([0.001, 0.5]), evaluator=make_evaluator(m))
+    assert answers == [] and np.array_equal(rep.x, second if better else first)

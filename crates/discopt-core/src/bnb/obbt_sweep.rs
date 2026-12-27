@@ -25,7 +25,7 @@
 //! profiled node LP) but already captures the dominant marshaling win.
 
 use crate::lp::basis::Basis;
-use crate::lp::simplex::refine::ns_safe_bound_csc;
+use crate::lp::simplex::refine::{dual_by_nudged_cost, ns_safe_bound_csc, REFINE_INF};
 use crate::lp::simplex::sparse::SparseCols;
 use crate::lp::simplex::{primal::solve_lp_cols_warm, LpSolve, LpStatus, SimplexOptions};
 
@@ -57,6 +57,69 @@ pub(super) fn probe_safe_bound(
         .filter(|v| v.is_finite())
 }
 
+/// The bound that `sol`, the optimum of `min c'x` over the LP, proves by
+/// [`dual_by_nudged_cost`], and the linear programs it took. For where neither the dual of
+/// `sol` nor its scaling proves any.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn bound_by_nudged_cost(
+    sol: &LpSolve,
+    sp: &SparseCols,
+    c: &[f64],
+    m: usize,
+    n_total: usize,
+    b: &[f64],
+    l: &[f64],
+    u: &[f64],
+    opts: &SimplexOptions,
+) -> (Option<f64>, usize) {
+    if sol.status != LpStatus::Optimal || sol.dual.len() != m || crate::clock::over(opts.deadline) {
+        return (None, 0);
+    }
+    let (col_ptr, row_idx, vals) = sp.raw();
+    let mut solves = 0;
+    let dual = dual_by_nudged_cost(
+        &sol.dual,
+        c,
+        col_ptr,
+        row_idx,
+        vals,
+        n_total,
+        l,
+        u,
+        |cost| {
+            solves += 1;
+            let again = solve_lp_cols_warm(sp.clone(), m, n_total, cost, l, u, b, &sol.basis, opts);
+            (again.status == LpStatus::Optimal).then_some(again.dual)
+        },
+    );
+    let bound = dual
+        .and_then(|y| ns_safe_bound_csc(&y, c, col_ptr, row_idx, vals, m, n_total, b, l, u))
+        // Past the LP's infinity it says nothing.
+        .filter(|v| v.abs() < REFINE_INF);
+    (bound, solves)
+}
+
+/// [`probe_safe_bound`], and where rounding leaves the probe's own dual without a bound that
+/// of [`bound_by_nudged_cost`]; with the linear programs that took. Scaling the dual cannot
+/// help a probe: the probed column is itself open.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn certified_probe(
+    sol: &LpSolve,
+    sp: &SparseCols,
+    c: &[f64],
+    m: usize,
+    n_total: usize,
+    b: &[f64],
+    l: &[f64],
+    u: &[f64],
+    opts: &SimplexOptions,
+) -> (Option<f64>, usize) {
+    match probe_safe_bound(sol, sp, c, m, n_total, b, l, u) {
+        Some(v) => (Some(v), 0),
+        None => bound_by_nudged_cost(sol, sp, c, m, n_total, b, l, u, opts),
+    }
+}
+
 /// Outcome of an OBBT probe sweep.
 #[derive(Clone, Debug)]
 pub struct ObbtSweepResult {
@@ -66,7 +129,8 @@ pub struct ObbtSweepResult {
     /// probe that does not solve to optimality, or whose duals do not certify a
     /// finite bound, leaves that side at the incoming bound.
     pub bounds: Vec<(f64, f64)>,
-    /// Total LP solves performed (`<= 2 * candidates.len()`).
+    /// Total LP solves performed: two per candidate, and one more for each side that
+    /// `certified_probe` had to solve again.
     pub n_solves: usize,
 }
 
@@ -111,7 +175,8 @@ pub fn obbt_probe_sweep(
         let lo = {
             let sol = solve_lp_cols_warm(sp.clone(), m, n_total, &c, l, u, b, &warm, opts);
             n_solves += 1;
-            let safe = probe_safe_bound(&sol, sp, &c, m, n_total, b, l, u);
+            let (safe, extra) = certified_probe(&sol, sp, &c, m, n_total, b, l, u, opts);
+            n_solves += extra;
             if sol.status == LpStatus::Optimal {
                 warm = sol.basis;
             }
@@ -125,7 +190,8 @@ pub fn obbt_probe_sweep(
             let sol = solve_lp_cols_warm(sp.clone(), m, n_total, &c, l, u, b, &warm, opts);
             n_solves += 1;
             // `min -xₖ >= safe`, so `xₖ <= -safe`.
-            let safe = probe_safe_bound(&sol, sp, &c, m, n_total, b, l, u);
+            let (safe, extra) = certified_probe(&sol, sp, &c, m, n_total, b, l, u, opts);
+            n_solves += extra;
             if sol.status == LpStatus::Optimal {
                 warm = sol.basis;
             }
@@ -166,6 +232,64 @@ mod tests {
         let l = vec![0.0, 0.0, 0.0, 0.0];
         let u = vec![5.0, 5.0, 1e20, 1e20];
         (sp, m, n_total, b, l, u)
+    }
+
+    /// The greatest `x_j` over random triangles in `x >= 0` with no upper bound given
+    /// (#2925). In exact arithmetic the dual of each proves its optimum; rounded, many
+    /// prove nothing, and the nudged cost then proves it. What is proven holds at every
+    /// point of the triangle.
+    #[test]
+    fn an_open_basic_column_does_not_lose_the_probes_bound() {
+        let mut seed = 11u64;
+        let mut unit = || {
+            seed = (seed.wrapping_mul(6364136223846793005)).wrapping_add(1442695040888963407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let opts = SimplexOptions::default();
+        let (mut lost, mut points) = (0, 0);
+        for _ in 0..400 {
+            // `-p x + y <= r`, `x - q y <= s` with `p q < 1`: a bounded cone's end. The third
+            // column is in no such row, open, and has a ray: its cost must stay.
+            let (p, q) = (0.9 * unit(), 0.9 * unit());
+            let (r, s) = (0.1 + 9.0 * unit(), 0.1 + 9.0 * unit());
+            let sp = SparseCols::from_csc(
+                vec![0, 2, 5, 6, 7, 8, 9],
+                vec![0, 1, 0, 1, 2, 2, 0, 1, 2],
+                vec![-p, 1.0, 1.0, -q, 1.0, -1.0, 1.0, 1.0, 1.0],
+            );
+            let (m, n) = (3, 6);
+            let b = [r, s, 0.0];
+            let (l, u) = ([0.0; 6], [1e20; 6]);
+            for j in 0..2 {
+                let mut c = [0.0; 6];
+                c[j] = -1.0;
+                let sol = solve_lp_cols(sp.clone(), m, n, &c, &l, &u, &b, &opts);
+                assert_eq!(sol.status, LpStatus::Optimal);
+                let own = probe_safe_bound(&sol, &sp, &c, m, n, &b, &l, &u);
+                let (safe, solves) = certified_probe(&sol, &sp, &c, m, n, &b, &l, &u, &opts);
+                assert_eq!(solves, usize::from(own.is_none()));
+                lost += solves;
+                let most = -safe.expect("a proven end");
+                let corner = [s + q * r, r + p * s].map(|v| v / (1.0 - p * q));
+                assert!(
+                    (most - corner[j]).abs() <= 1e-4 * (1.0 + corner[j]),
+                    "{most} {corner:?}"
+                );
+                for _ in 0..20 {
+                    let x = corner.map(|v| v * (1.0 - 1e-9 * unit()));
+                    let x = if unit() < 0.5 {
+                        x
+                    } else {
+                        x.map(|v| v * unit())
+                    };
+                    if -p * x[0] + x[1] <= r && x[0] - q * x[1] <= s {
+                        assert!(x[j] <= most, "{x:?} {most}");
+                        points += 1;
+                    }
+                }
+            }
+        }
+        assert!(lost > 50 && points > 2000, "{lost} {points}");
     }
 
     /// The sweep's tightened bounds must equal independent cold min/max solves of
