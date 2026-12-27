@@ -624,7 +624,7 @@ fn sampled(model: &ModelRepr, opts: &SolveOptions, how: &How) -> Result<Solution
             (l[j], u[j]) = (x[j], x[j]);
         }
         calls += 1;
-        local.as_mut()?.solve(x, &l, &u, left.min(LOCAL_MAX))
+        local.as_mut()?.solve(x, &l, &u, left.min(LOCAL_MAX).into())
     };
     let interrupted =
         || (opts.interrupt.as_ref()).is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed));
@@ -669,5 +669,6 @@ fn sampled(model: &ModelRepr, opts: &SolveOptions, how: &How) -> Result<Solution
         local_iterations: 0,
         root_bound: None,
         infeasible_how: None,
+        refuted: None,
     })
 }

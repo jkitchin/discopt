@@ -255,6 +255,7 @@ def test_linear_model_skips_entropy_and_domain_rules(integer, monkeypatch):
     assert seen["rules"] == [()]
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_nonlinear_model_keeps_entropy_and_domain_rules(monkeypatch):
     """The skips are linear-only: an entropy objective still gets both."""
     seen = _record_linear_skips(monkeypatch)

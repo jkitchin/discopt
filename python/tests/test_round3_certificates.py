@@ -58,6 +58,7 @@ def test_unsizable_terms_fail_closed(monkeypatch, p, q, h, ub):
         assert r.bound >= 0.5 * ub - 1e-6
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_unsizable_terms_leave_an_ordinary_certificate(monkeypatch):
     import discopt._row_term_scale as R
 

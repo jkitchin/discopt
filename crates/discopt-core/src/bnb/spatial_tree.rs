@@ -1069,8 +1069,8 @@ pub struct LnsHookCall<'a> {
     pub incumbent_x: &'a [f64],
     /// The tree's global lower bound at this node: the min of the closed regions'
     /// bounds, the frontier's and this node's parent bound (internal units). The
-    /// caller uses it for its objective cutoff only.
-    pub global_bound: f64,
+    /// caller uses it for its objective cutoff only. It costs a look at every open node.
+    pub global_bound: &'a dyn Fn() -> f64,
 }
 
 /// The caller's large-neighbourhood search (#2441 item 7: DINS, GINS, crossover,
@@ -1358,7 +1358,7 @@ pub fn solve_spatial_tree_watched(
     value_fn: Option<&mut IncumbentValueFn<'_>>,
     watch: Option<&mut WatchFn<'_>>,
 ) -> SpatialTreeResult {
-    solve_spatial_tree_recorded(spec, config, opts, hook, value_fn, None, watch, None, None)
+    solve_spatial_tree_recorded(spec, config, opts, hook, None, value_fn, watch, None, None)
 }
 
 /// [`solve_spatial_tree_watched`] that writes its splits and leaves to `record` (#2610). If
@@ -1371,8 +1371,8 @@ pub(crate) fn solve_spatial_tree_recorded(
     config: &SpatialTreeConfig,
     opts: &SimplexOptions,
     hook: Option<&mut PrimalHook<'_>>,
-    value_fn: Option<&mut IncumbentValueFn<'_>>,
     lns_hook: Option<&mut LnsHook<'_>>,
+    value_fn: Option<&mut IncumbentValueFn<'_>>,
     watch: Option<&mut WatchFn<'_>>,
     record: Option<&mut Record>,
     region: Option<&mut RegionFn<'_>>,
@@ -1682,8 +1682,8 @@ fn solve_tree(
         }
         // `region` knows the best value in the box: its only point's, or infinity. The
         // lifted columns of `incumbent_x` are then the box's lower corner, not the point's.
-        // Only `solve_spatial_tree_recorded` has a `region`: no LNS hook reads them there,
-        // and its caller keeps the points itself.
+        // Only `solve_spatial_tree_recorded` has a `region`: its caller keeps the points
+        // itself, and its LNS hook does not read them.
         macro_rules! decided {
             ($value:expr, $lo:expr) => {
                 let value: f64 = $value;
@@ -2907,9 +2907,11 @@ fn solve_tree(
                     x,
                     incumbent,
                     incumbent_x: &incumbent_x,
-                    global_bound: global_lb_closed
-                        .min(heap.peek().map_or(f64::INFINITY, |n| n.pb))
-                        .min(parent_bound),
+                    global_bound: &|| {
+                        global_lb_closed
+                            .min(heap.iter().map(|n| n.pb).fold(f64::INFINITY, f64::min))
+                            .min(parent_bound)
+                    },
                 };
                 if let Some((v, xp)) = h(&call) {
                     if v.is_finite() && incumbent.map(|inc| v < inc - 1e-12).unwrap_or(true) {
@@ -6843,7 +6845,7 @@ mod gap_criterion_tests {
         let mut bounds_ok = true;
         let mut nothing = |c: &LnsHookCall<'_>| -> Option<(f64, Vec<f64>)> {
             seen.push(c.node_count);
-            bounds_ok &= c.global_bound <= -2.25 + 1e-6
+            bounds_ok &= (c.global_bound)() <= -2.25 + 1e-6
                 && c.incumbent
                     .map(|v| v >= -2.25 - 1e-9)
                     .unwrap_or(c.node_count == 1);

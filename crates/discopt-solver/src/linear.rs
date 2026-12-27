@@ -7,19 +7,23 @@
 
 use crate::separate::Hooks;
 use discopt_core::bnb::branching::BranchRule;
+use discopt_core::bnb::in_tree_presolve::one_per_scalar;
 use discopt_core::bnb::milp_driver::{
-    solve_milp_node_hooked, with_root_basis, MilpLazyHook, MilpNodeHook, MilpOptions, MilpResult,
-    MilpStatus, MilpStop,
+    lp_proven_infeasible, lp_safe_bound, solve_milp_node_hooked, with_root_basis, MilpLazyHook,
+    MilpNodeHook, MilpOptions, MilpResult, MilpStatus, MilpStop,
 };
 use discopt_core::bnb::point_check::{CheckedPoint, PointCheck};
 use discopt_core::bnb::pool::SelectionStrategy;
 use discopt_core::bnb::search_memory::RootBasis;
 use discopt_core::bnb::spatial_build::{BuildRefusal, RefusalKind};
-use discopt_core::bnb::spatial_solve::{Monitor, Solution, SolveMethod, SolveOptions, SolveStatus};
+use discopt_core::bnb::spatial_solve::{
+    check_nesting, Monitor, Solution, SolveMethod, SolveOptions, SolveStatus,
+};
 use discopt_core::clock;
 use discopt_core::expr::{ConstraintSense, ModelRepr, ObjectiveSense, VarType};
 use discopt_core::lp::basis::{AT_LOWER, AT_UPPER, BASIC};
 use discopt_core::lp::simplex::dual::solve_lp_warm_csc;
+use discopt_core::lp::simplex::one_lp::{lp_options, solve_cold};
 use discopt_core::lp::simplex::{LpStatus, SimplexOptions, SparseCols};
 use discopt_core::presolve::extract_linear_rows;
 use discopt_core::presolve::obbt::extract_linear_coeffs;
@@ -30,6 +34,12 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+/// The tolerance and the most pivots of an LP solved to a vertex.
+const VERTEX_TOL: f64 = 1e-9;
+const VERTEX_PIVOTS: usize = 100_000;
+/// The bound of a variable that was given none (`DEFAULT_VARIABLE_BOUND` in Python). One below
+/// it was written, and the LP that ignores it can be unbounded where the model is not.
+const OPEN_SIDE: f64 = 9.999e19;
 /// Seconds the root cuts may take: half of the time limit and at most this, and half of
 /// that while there is no feasible point. An hour's limit is for the search.
 const ROOT_CUT_TIME_MAX: f64 = 10.0;
@@ -85,7 +95,49 @@ fn solve_hooked(
         kind: RefusalKind::Function,
         detail,
     });
-    Some(check.and_then(|check| milp.solve(model, check, opts, deadline, hooks)))
+    Some(
+        check.and_then(|check| {
+            milp.solve(model, check.switched(opts.switched), opts, deadline, hooks)
+        }),
+    )
+}
+
+/// The answer of [`solve_lp`]: an optimal vertex, or a proof that there is none.
+#[derive(Debug, Clone)]
+pub struct Vertex {
+    /// The point and the bound that its duals prove, or an ending without a point.
+    pub solution: Solution,
+    /// The dual of each constraint, and the reduced cost of each variable, for the objective
+    /// as it is minimised. Empty without an optimal point.
+    pub rows: Vec<f64>,
+    /// See `rows`.
+    pub reduced: Vec<f64>,
+    /// Simplex pivots.
+    pub pivots: usize,
+}
+
+/// Solve a linear program by the simplex method, to a vertex and its duals.
+///
+/// `Ok(None)` for a model that is not one, and where a check fails: of the point against the
+/// model, of the bound of the duals against the gaps of `opts`, or of the ray of an unbounded
+/// one. [`crate::solve`] has other ways to go on. A start in `opts` is not used.
+pub fn solve_lp(model: &ModelRepr, opts: &SolveOptions) -> Result<Option<Vertex>, BuildRefusal> {
+    let refusal = |kind| move |detail| BuildRefusal { kind, detail };
+    let expanded = (one_per_scalar(model).transpose()).map_err(refusal(RefusalKind::Array))?;
+    let model = expanded.as_ref().unwrap_or(model);
+    let deadline = opts.time_limit.and_then(|t| Instant::now().checked_add(t));
+    if (model.variables.iter()).any(|v| v.var_type != VarType::Continuous) {
+        return Ok(None);
+    }
+    let folded = (check_nesting(model).is_err()).then(|| crate::rewrite::chains_as_sums(model));
+    let model = folded.as_ref().unwrap_or(model);
+    check_nesting(model)?;
+    let Some(lp) = Milp::new(model).transpose()? else {
+        return Ok(None);
+    };
+    let _watching = clock::watch(opts.interrupt.clone());
+    let mut check = PointCheck::new(model).map_err(refusal(RefusalKind::Function))?;
+    Ok(lp.vertex(&mut check, opts, deadline))
 }
 
 /// Whether the MILP engine takes `model`.
@@ -119,26 +171,10 @@ pub(crate) fn multipliers(
     if r.status != LpStatus::Optimal || r.dual.len() != lp.m {
         return Some(None);
     }
+    let (rows, reduced) = lp.of_the_model(&r.dual);
     let own = |v: f64| if v == 0.0 { 0.0 } else { lp.sign * v };
-    let reduced = (0..lp.n_struct)
-        .map(|j| {
-            let (rows, vals) = lp.a.col(j);
-            let priced: f64 = rows.iter().zip(vals).map(|(&i, a)| r.dual[i] * a).sum();
-            own(lp.c[j] - priced)
-        })
-        .collect();
-    // A row that reads no variable is not in the LP.
-    let mut duals = r.dual.iter();
-    let rows = (lp.kept.iter())
-        .map(|&kept| {
-            if kept {
-                own(*duals.next().expect("one per row"))
-            } else {
-                0.0
-            }
-        })
-        .collect();
-    Some(Some((rows, reduced)))
+    let own = |v: Vec<f64>| v.into_iter().map(own).collect();
+    Some(Some((own(rows), own(reduced))))
 }
 
 /// A finite number as a fraction.
@@ -380,15 +416,96 @@ impl Milp {
         }
     }
 
-    fn solve(
+    /// The dual of each constraint of the model and the reduced cost of each variable from the
+    /// duals `y` of the rows here. A row that reads no variable is not among those.
+    fn of_the_model(&self, y: &[f64]) -> (Vec<f64>, Vec<f64>) {
+        let reduced = (0..self.n_struct).map(|j| {
+            let (rows, vals) = self.a.col(j);
+            let priced: f64 = rows.iter().zip(vals).map(|(&i, a)| y[i] * a).sum();
+            self.c[j] - priced
+        });
+        let mut y = y.iter();
+        let mut next = || *y.next().expect("one per row");
+        let rows = (self.kept.iter()).map(|&kept| if kept { next() } else { 0.0 });
+        (rows.collect(), reduced.collect())
+    }
+
+    /// The LP that this is without integers, solved to a vertex; `None` where a check fails.
+    fn vertex(
         &self,
-        model: &ModelRepr,
-        mut check: PointCheck,
+        check: &mut PointCheck,
         opts: &SolveOptions,
         deadline: Option<Instant>,
-        hooks: Option<&Hooks>,
-    ) -> Result<Solution, BuildRefusal> {
-        let mut answer = Solution {
+    ) -> Option<Vertex> {
+        if self.empty {
+            return None;
+        }
+        // Rounding a cost times a bound of 1e20 proves nothing.
+        let far = |v: &f64, side: f64| if v.abs() >= OPEN_SIDE { side } else { *v };
+        let l: Vec<f64> = self.l.iter().map(|v| far(v, -INF)).collect();
+        let u: Vec<f64> = self.u.iter().map(|v| far(v, INF)).collect();
+        let options = lp_options(VERTEX_TOL, VERTEX_PIVOTS, deadline, false);
+        let a = self.a.clone();
+        let r = solve_cold(a, self.m, self.n, &self.c, &l, &u, &self.b, &options);
+        let mut found = Vertex {
+            solution: self.nothing_yet(),
+            rows: Vec::new(),
+            reduced: Vec::new(),
+            pivots: r.iters,
+        };
+        let answer = &mut found.solution;
+        match r.status {
+            LpStatus::Optimal if r.dual.len() == self.m => {
+                let (a, m, n) = (&self.a, self.m, self.n);
+                let bound = lp_safe_bound(&r, a, m, n, &self.c, &l, &u, &self.b)?;
+                let bound = bound + self.constant;
+                // The vertex may stand a rounding outside its box, which the declared model does
+                // not forgive where a row holds only for that (#2927).
+                let sides = l.iter().zip(&u);
+                let x: Vec<f64> = (r.x.iter().zip(sides))
+                    .map(|(x, (l, u))| x.max(*l).min(*u))
+                    .collect();
+                let point = check.check(&x).ok()?;
+                let value = self.sign * point.objective;
+                if !bound.is_finite() || !gap_closed(value.max(bound), bound, opts) {
+                    return None;
+                }
+                answer.status = SolveStatus::Optimal;
+                answer.objective = Some(point.objective);
+                answer.bound = Some(self.sign * bound.min(value));
+                answer.root_bound = answer.bound;
+                answer.x = Some(point.x);
+                answer.solutions = 1;
+                (found.rows, found.reduced) = self.of_the_model(&r.dual);
+            }
+            LpStatus::Infeasible => {
+                // What the simplex gives is a candidate.
+                if !lp_proven_infeasible(&r.dual, &self.a, self.m, self.n, &l, &u, &self.b) {
+                    return None;
+                }
+                answer.status = SolveStatus::Infeasible;
+                answer.infeasible_how = Some("farkas-simplex");
+            }
+            LpStatus::Unbounded if r.ray.len() >= self.n_struct => {
+                let side = |v: f64| if v.abs() >= INF { v.signum() } else { 0.0 };
+                let l: Vec<f64> = l.into_iter().map(side).collect();
+                let u: Vec<f64> = u.into_iter().map(side).collect();
+                if !self.is_ray(&r.ray, &l, &u, deadline) {
+                    return None;
+                }
+                let point = self.any_point(check, opts, deadline)?;
+                answer.status = SolveStatus::Unbounded;
+                answer.objective = Some(point.objective);
+                answer.x = Some(point.x);
+                answer.solutions = 1;
+            }
+            _ => return None,
+        }
+        Some(found)
+    }
+
+    fn nothing_yet(&self) -> Solution {
+        Solution {
             method: SolveMethod::Linear,
             status: SolveStatus::Unresolved,
             x: None,
@@ -401,8 +518,20 @@ impl Milp {
             local_iterations: 0,
             root_bound: None,
             infeasible_how: None,
+            refuted: None,
             solutions: 0,
-        };
+        }
+    }
+
+    fn solve(
+        &self,
+        model: &ModelRepr,
+        mut check: PointCheck,
+        opts: &SolveOptions,
+        deadline: Option<Instant>,
+        hooks: Option<&Hooks>,
+    ) -> Result<Solution, BuildRefusal> {
+        let mut answer = self.nothing_yet();
         if opts
             .start
             .as_ref()
@@ -412,6 +541,15 @@ impl Milp {
                 kind: RefusalKind::BadBox,
                 detail: "the start has not one value per variable".into(),
             });
+        }
+        // A kept basis starts the engine's root, and rows written on demand need its search.
+        if self.integer.is_empty() && hooks.is_none() && opts.memory.is_none() {
+            if let Some(found) = self.vertex(&mut check, opts, deadline) {
+                if let (Some(_), Some(first)) = (&found.solution.x, &opts.first_point) {
+                    first.note();
+                }
+                return Ok(found.solution);
+            }
         }
         let mut best = opts
             .start
@@ -877,6 +1015,29 @@ mod tests {
     use super::*;
     use crate::{Expr, Model};
     use discopt_core::bnb::spatial_solve::solve_spatial;
+
+    /// `x + y <= 1` and `x + y >= 1 + off`: rows that miss each other by less than their
+    /// tolerances are no proof that nothing passes them.
+    #[test]
+    fn infeasible_needs_a_ray_that_holds_within_the_tolerances() {
+        for (off, claims) in [(1.0, true), (1e-3, true), (1e-7, false)] {
+            let mut m = Model::new();
+            let x = m.add_var(VarType::Continuous, 0.0, 5.0).unwrap();
+            let y = m.add_var(VarType::Continuous, 0.0, 5.0).unwrap();
+            m.add_constraint(f64::NEG_INFINITY, x + y, 1.0).unwrap();
+            m.add_constraint(1.0 + off, x + y, f64::INFINITY).unwrap();
+            m.set_objective(ObjectiveSense::Minimize, x + 2.0 * y)
+                .unwrap();
+            let (model, _) = crate::kept::Kept::of(&m, None).split();
+            let found = solve_lp(&model, &SolveOptions::default()).unwrap();
+            let status = found.map(|v| v.solution.status);
+            assert_eq!(
+                status == Some(SolveStatus::Infeasible),
+                claims,
+                "{off}: {status:?}"
+            );
+        }
+    }
 
     /// Linear programs solved, edited and solved again: the kept basis leads to the same
     /// optimum in clearly fewer iterations, through presolve and with rows and columns

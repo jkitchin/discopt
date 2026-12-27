@@ -99,7 +99,7 @@ impl Model {
             let local = (PounceLocal::new(model).map_err(refuse)?)
                 .with_options(&opts.local_options)
                 .map_err(refuse)?;
-            let check = PointCheck::new(model).map_err(refuse)?;
+            let check = (PointCheck::new(model).map_err(refuse)?).switched(opts.switched);
             let _watching = clock::watch(opts.interrupt.clone());
             let deadline = opts.time_limit.and_then(|t| Instant::now().checked_add(t));
             Search::new(model, opts, how, local, check, deadline).run()
@@ -254,6 +254,7 @@ impl<'m> Search<'m> {
             local_iterations: self.local.iterations(),
             root_bound: None,
             infeasible_how: None,
+            refuted: None,
             solutions: self.points,
         })
     }
@@ -279,7 +280,7 @@ impl<'m> Search<'m> {
 
     fn nlp(&mut self, x: &[f64], lo: &[f64], hi: &[f64]) -> Option<Vec<f64>> {
         self.calls += 1;
-        self.local.solve(x, lo, hi, self.left())
+        self.local.solve(x, lo, hi, self.left().into())
     }
 
     /// The NLP with the integers of `x`, the cuts at its last point, feasible or not, and

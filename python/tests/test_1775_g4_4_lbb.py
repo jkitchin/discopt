@@ -79,11 +79,32 @@ MODELS = [
 @pytest.mark.parametrize("mk", MODELS)
 @pytest.mark.parametrize("node_time_limit", [None, TINY])
 def test_certified_agreement_with_the_spatial_bb(mk, node_time_limit):
-    ref = _quiet(mk().solve, gdp_method="big-m", time_limit=60)
-    r = _quiet(LBB(mk(), time_limit=60, node_time_limit=node_time_limit).run)
+    # As close as the comparison: the default gap is wider.
+    ref = _quiet(mk().solve, gdp_method="big-m", time_limit=60, gap_tolerance=1e-6)
+    lbb = LBB(mk(), time_limit=60, node_time_limit=node_time_limit, gap_tolerance=1e-6)
+    r = _quiet(lbb.run)
     assert ref.status == "optimal" and r.status == "optimal" and r.gap_certified
     assert r.objective == pytest.approx(ref.objective, abs=1e-5)
     assert r.bound <= r.objective + 1e-9
+
+
+def test_a_region_closed_within_the_gap_keeps_its_own_bound(monkeypatch):
+    """A leaf solved to the gap may hold a better point: the bound of the run is the leaf's,
+    not the incumbent. Every leaf is given a gap here, as some engines close it exactly."""
+    floors = []
+    solve = LBB._solve_node
+
+    def loose(self, node, leaf):
+        r = solve(self, node, leaf)
+        if leaf and r is not None and r.status == "optimal" and r.gap_certified:
+            r.bound = r.bound - 2e-5
+            floors.append(r.bound)
+        return r
+
+    monkeypatch.setattr(LBB, "_solve_node", loose)
+    r = _quiet(LBB(_mixed(), time_limit=60, gap_tolerance=1e-3).run)
+    assert floors and min(floors) < r.objective, "no leaf had a gap, so no bound was tested"
+    assert r.gap_certified and r.bound <= min(floors) + 1e-12
 
 
 def test_the_route():
@@ -139,6 +160,7 @@ def test_an_infeasible_gdp_is_certified_infeasible(node_time_limit):
     assert r.status == "infeasible" and r.gap_certified and r.x is None
 
 
+@pytest.mark.usefixtures("other_routes")  # the crate refutes the root itself
 def test_children_the_logic_refutes_are_never_solved():
     """``y0 & y1`` over an exactly-one disjunction: undecided at the root (nothing
     assigned), refuted in both children. The proof of infeasibility is the

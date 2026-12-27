@@ -126,6 +126,7 @@ def _min_reciprocal():
     return m
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_min_reciprocal_on_a_pole_touching_box_is_uncertified(monkeypatch):
     """The Python tree's enclosure: no bound, uncertified."""
     monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")

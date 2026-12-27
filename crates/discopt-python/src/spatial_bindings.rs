@@ -609,7 +609,7 @@ pub fn solve_spatial_tree_py<'py>(
                 let x = PyArray1::from_slice(py, c.x);
                 let xi = PyArray1::from_slice(py, c.incumbent_x);
                 match cb
-                    .call1(py, (c.node_count, x, c.incumbent, xi, c.global_bound))
+                    .call1(py, (c.node_count, x, c.incumbent, xi, (c.global_bound)()))
                     .and_then(|r| r.extract::<Option<(f64, Vec<f64>)>>(py))
                 {
                     Ok(v) => v,

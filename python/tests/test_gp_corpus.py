@@ -34,6 +34,7 @@ import warnings
 from dataclasses import dataclass
 from typing import Callable
 
+import numpy as np
 import pytest
 from discopt._relax.convexity import classify_model
 from discopt.gp import classify_gp, is_log_convex, solve_gp
@@ -149,6 +150,7 @@ def test_corpus_is_not_x_space_convex(case: GPCase) -> None:
 # ──────────────────────────────────────────────────────────────────────
 
 
+@pytest.mark.usefixtures("other_routes")
 @pytest.mark.parametrize("case", CORPUS, ids=_ids(CORPUS))
 def test_corpus_auto_routes_to_gp_fast_path(case: GPCase) -> None:
     """A plain ``model.solve()`` auto-routes a GP through the exact log solve.
@@ -165,6 +167,25 @@ def test_corpus_auto_routes_to_gp_fast_path(case: GPCase) -> None:
     assert result.convex_fast_path is True
     assert result.bound == pytest.approx(result.objective, abs=1e-9)
     assert result.gap == pytest.approx(0.0, abs=1e-12)
+
+
+@pytest.mark.requires_rust_solver
+@pytest.mark.parametrize("case", CORPUS, ids=_ids(CORPUS))
+def test_corpus_on_the_default_route(case: GPCase) -> None:
+    """The crate solves it in the logarithms too: a proven closed-form optimum, whose bound is
+    on the right side of it, and a point that passes the check of the model."""
+    model = case.build()
+    maximize = case.name == "box_volume"
+    result = model.solve()
+    assert result.algorithm_route.startswith("rust-geometric")
+    assert result.status == "optimal" and result.gap_certified
+    assert result.convex_fast_path is True
+    assert result.objective == pytest.approx(case.optimum, abs=1e-4)
+    sign = -1.0 if maximize else 1.0
+    assert sign * result.bound <= sign * case.optimum + 1e-9
+    assert result.bound == pytest.approx(case.optimum, rel=1e-4)
+    x = np.concatenate([np.ravel(result.x[v.name]) for v in model._variables])
+    assert feasibility.verify_point(model, x).ok
 
 
 @pytest.mark.parametrize("case", CORPUS, ids=_ids(CORPUS))

@@ -103,7 +103,7 @@ at 30 s. A point also feeds the sublevel box and the cutoff of section 3.
 
 ## 5a. Bounds, convexity and cuts of `_relax/`, module by module
 
-Each option is a switch of `Model::set_option` and, for `nl_spatial`, of `--with` and `--without`. `split_terms` is on by default, and so are the four of #2925 (`open_sides`, `plunge`, `near_points`, `near_often`, performance-plan section 269). The others are off.
+Each option is a switch of `Model::set_option` and, for `nl_spatial`, of `--with` and `--without`. `split_terms` is on by default, and so are the four of #2925 (`open_sides`, `plunge`, `near_points`, `near_often`, performance-plan section 274). The others are off.
 
 Measured briefly (one run per arm, interleaved, 10 s, 2 at a time on a loaded machine, so only counts and large changes mean something): 46 models drawn from
 MINLPLib and, for `curvature` and `root_cuts`, 80 of its convex families. No proved value was off its reference in 371 comparisons.

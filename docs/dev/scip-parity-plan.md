@@ -1950,7 +1950,7 @@ convertible one; ex7_3_6 is reference-infeasible.
 
 - **2026-12-26, #2925, G1: is the convex rows' gap a weak root?** The 17 `SCIP_ONLY` rows on
   `mip-nlp/lp_nlp_bb`, discopt's bound at 30 s against SCIP's root bound, one thread, three at a
-  time, on `9284cb1` plus the nonconvex changes of `performance-plan.md` section 269.
+  time, on `9284cb1` plus the nonconvex changes of `performance-plan.md` section 274.
   - *Ten layout models* (`clay0205hfsg`, `clay0305hfsg`, `flay05m`, `fo7_*`, `fo8_*`, `no7_*`):
     the bound at 30 s is far above SCIP's root (`fo7_ar2_1` 20.86 against 15.47, `clay0205hfsg`
     5,964 against 1,010, `no7_ar5_1` 44.3 against 21.0). What is left is tree search.

@@ -211,6 +211,7 @@ def test_attach_requires_exactly_one_call():
     assert two.solve_report is None
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_missing_report_warns_and_is_none(monkeypatch, caplog):
     """A report POUNCE did not write must not fail the solve, and must not be silent."""
     import pounce

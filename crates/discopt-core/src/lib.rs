@@ -8,6 +8,7 @@
 pub mod bnb;
 pub mod clock;
 pub mod decomp;
+pub mod exact_rows;
 pub mod expand;
 pub mod expr;
 pub mod highs_config;

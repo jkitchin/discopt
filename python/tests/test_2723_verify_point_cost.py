@@ -207,7 +207,7 @@ def test_row_verdicts_equal_the_per_row_loop(case, undefined_is_violated, monkey
     ev = _FakeEvaluator(g, row_map)
     seen = {}
 
-    def no_jacobian(evaluator, x, suspect, box):
+    def no_jacobian(evaluator, x, suspect, box, jacobian):
         seen["suspect"], seen["box"] = suspect, box
         return None, None, None
 
@@ -249,8 +249,9 @@ def _corpus_points(m):
         yield rng.uniform(lb, ub)
 
 
+@pytest.mark.parametrize("in_one_pass", [False, True])
 @pytest.mark.parametrize("name", _CORPUS)
-def test_corpus_row_verdicts_and_directions_equal_the_loop(name, monkeypatch):
+def test_corpus_row_verdicts_and_directions_equal_the_loop(name, in_one_pass, monkeypatch):
     path = os.path.join(DATA, f"{name}.nl")
     if not os.path.exists(path):
         pytest.skip(f"{name}.nl not in the corpus")
@@ -260,15 +261,33 @@ def test_corpus_row_verdicts_and_directions_equal_the_loop(name, monkeypatch):
     real = F._row_scales_and_gradients
     seen: list = []
 
-    def spy(evaluator, x, suspect, box):
+    def spy(evaluator, x, suspect, box, jacobian):
         seen.append((suspect.copy(), None if box is None else box[3].copy()))
-        return real(evaluator, x, suspect, box)
+        return real(evaluator, x, suspect, box, jacobian)
 
     monkeypatch.setattr(F, "_row_scales_and_gradients", spy)
+    exact_judge, judged = F._rejudge_exactly, []
+
+    def judge(model, x, evaluator, rows, *rest):
+        judged.extend(rows.tolist())
+        return exact_judge(model, x, evaluator, rows, *rest)
+
+    monkeypatch.setattr(F, "_rejudge_exactly", judge)
+    one_pass = F._rows_that_hold
+
+    def first(model, x, row_map, rows, *rest):
+        held, over, most = one_pass(model, x, row_map, rows, *rest)
+        judged.extend(rows[held].tolist())
+        return held, over, most
+
+    monkeypatch.setattr(F, "_rows_that_hold", first)
+    if in_one_pass:
+        monkeypatch.setattr(F, "ENTRY_COST", 10**9)
     compared = 0
     for x in _corpus_points(m):
         g = np.asarray(ev.evaluate_constraints(x), dtype=np.float64)
         seen.clear()
+        judged.clear()
         got = F._row_verdicts(m, x, ev)
         ref = _reference_pass1(g, row_map, False)
         if isinstance(ref[0], str):
@@ -276,15 +295,26 @@ def test_corpus_row_verdicts_and_directions_equal_the_loop(name, monkeypatch):
             compared += 1
             continue
         viol, direction, anchor, _undef = ref
-        np.testing.assert_array_equal(got.viol, viol)
+        # A row that rounding decides has the numbers of its exact residual (#2927), quiet
+        # or not; every other row has the loop's.
+        by_loop = ~np.isin(np.arange(viol.size), judged)
+        assert by_loop.sum() >= viol.size - 2
+        np.testing.assert_array_equal(got.viol[by_loop], viol[by_loop])
+        np.testing.assert_allclose(got.viol[~by_loop], viol[~by_loop], rtol=1e-12, atol=1e-12)
+        np.testing.assert_array_equal(
+            got.failed[~by_loop], got.viol[~by_loop] > got.allowed[~by_loop]
+        )
         quiet = ~((viol > F.ABS_TOL * anchor) | (viol > 0.0))
-        np.testing.assert_array_equal(got.allowed[quiet], F.ABS_TOL * anchor[quiet])
+        same = quiet & by_loop
+        np.testing.assert_array_equal(got.allowed[same], F.ABS_TOL * anchor[same])
         assert not got.failed[quiet].any()
         if seen:
             suspect, dirn = seen[0]
-            np.testing.assert_array_equal(suspect, np.flatnonzero(~quiet))
+            assert set(np.flatnonzero(~quiet)) <= set(suspect.tolist())
+            assert set(suspect.tolist()) <= set(np.flatnonzero(~quiet)) | set(judged)
             if dirn is not None:
-                np.testing.assert_array_equal(dirn, direction[suspect])
+                loud = ~quiet[suspect]
+                np.testing.assert_array_equal(dirn[loud], direction[suspect][loud])
         compared += 1
     assert compared == 6
 

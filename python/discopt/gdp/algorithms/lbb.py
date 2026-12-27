@@ -116,6 +116,8 @@ class LBB(GDPAlgorithm):
         self._heap: list[tuple[float, int, _Node]] = []
         #: Unresolved leaves: id -> their bound (minimization convention; -inf if none).
         self.open_leaves: dict[int, float] = {}
+        #: Least bound of a region closed to within the gap, which may hold a better point.
+        self.closed_floor = math.inf
         self.n_nodes = 0
         self.n_logic_pruned = 0
         self.n_bound_pruned = 0
@@ -195,6 +197,7 @@ class LBB(GDPAlgorithm):
         if self._closes(node.lb):
             # Best-first: every open node is at least this one, so all close.
             self.n_bound_pruned += 1 + len(self._heap)
+            self.closed_floor = min(self.closed_floor, node.lb)
             self._heap.clear()
             self._finish()
             return False
@@ -222,12 +225,14 @@ class LBB(GDPAlgorithm):
         if leaf and r.status == "optimal" and certified and valid:
             # A leaf's model is its configuration exactly: it is solved.
             self.n_closed += 1
+            self.closed_floor = min(self.closed_floor, lb)
             self._publish()
             return True
         if not leaf and self._closes(lb):
             # The relaxation's bound cannot beat the incumbent (which its own
             # optimum, verified above, may just have become).
             self.n_closed += 1
+            self.closed_floor = min(self.closed_floor, lb)
             self._publish()
             return True
         if leaf:
@@ -259,6 +264,7 @@ class LBB(GDPAlgorithm):
             )
             if self._closes(child.lb):
                 self.n_bound_pruned += 1
+                self.closed_floor = min(self.closed_floor, child.lb)
                 continue
             self._push(child)
 
@@ -269,17 +275,15 @@ class LBB(GDPAlgorithm):
         for key, lb in list(self.open_leaves.items()):
             if self._closes(lb):
                 del self.open_leaves[key]
+                self.closed_floor = min(self.closed_floor, lb)
                 self.mark_solved(key)
 
     def _publish(self) -> None:
         self._resolve_leaves()
         floors = [lb for lb, _, _ in self._heap] + list(self.open_leaves.values())
-        if floors:
-            lb = min(floors)
-            if math.isfinite(lb):
-                self.offer_bound(min(lb, self.ub))
-        elif self.incumbent is not None:
-            self.offer_bound(self.ub)
+        lb = min([*floors, self.closed_floor, self.ub])
+        if math.isfinite(lb):
+            self.offer_bound(lb)
 
     def _finish(self) -> None:
         self._publish()

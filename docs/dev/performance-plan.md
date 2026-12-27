@@ -32359,13 +32359,178 @@ of convexity has cost at most 15 % of the time. `torsion50` 6.1 to 1.9 s and `to
 quadratic parts of more than 500 variables, and `var_offset`, quadratic in the number of variables. Not closed, and left to the earlier route: the `emfl` models, whose cone rows are rewritten and so have no multipliers of the model's own, and `arki0019` to `21`, not proved convex.
 
 **What stays on the earlier routes.** Pure LPs: the crate solves one to the gap, not to a vertex, and its duals need a second solve. Geometric programs: three models in MINLPLib, both routes prove all three, too few for a decision. Declared logic and complementarity: 11 models,
+
+one proved by each route, the crate one point short (on the crate since section 270). `register_function` terms, and calls with an option the crate does not have.
+
+## 269. #2914: continuous convex models on the crate by default (2026-12-26)
+
+Section 268 left this class an opt-in, as its results had less than those of the route it stands in for: 57 tests failed with it on. The crate has these pieces now, and `DISCOPT_CONTINUOUS_CRATE` is ON by default; `=0` keeps the earlier routes, which also go on from every model that the crate leaves open.
+
+**What was added.** `solve_convex_once` is one POUNCE solve of the model as declared. It gives the multipliers of the rows and bounds, the KKT residuals, the solve report with its iterations, and takes the multipliers and barrier parameter of an earlier answer (on a small equilibrium model 2 or 3 iterations against 6 cold, as before). Then, in the order the panel asked for them:
+
+- *Long sums* are flattened before the look at the nesting, and a function of numbers has a column, as in `solve`. The first left all `torsion` models out.
+- *Another form for the proof, the given one for the solve.* A cone is convex as a norm only. The multiplier of its row is carried over by the ratio of the two slopes.
+- *A bound where variables have none.* The slopes cancel only up to rounding, times an infinite range. Only points better than the one found matter, and the rows bound the variables of those. A multiplier 1e-9 of the largest is taken for 0 if that is what is left.
+- *A function without a slope at the point*, a norm at its tip, counts with its least value.
+- *A variable that carries a part of the objective* may have a bound if its equation implies it. Presolve writes such bounds, and `torsion25` was not proved convex for that.
+- *The point rests on its bounds* where the multipliers say so: a QP at -0.001953125 had come back 4e-9 off.
+- *An open answer is kept.* Its point was thrown away before: `emfl100_5_5` ended at 28160 where the crate had held 32.638.
+
+**Panel.** The 14 continuous convex models of MINLPLib (all 555 continuous nonlinear ones were asked), both arms on one build, interleaved, one at a time, 20 s, values compared with `minlplib.solu`:
+
+| | before | crate |
+|---|---|---|
+| proved | 12 | 14 |
+| total time without `torsion100` | 74.2 s | 49.8 s |
+| `torsion25`, `torsion50`, `torsion75` | 3.8, 9.8, over 20 s | 1.5, 1.6, 2.5 s |
+| `torsion100` | killed at 15 GB | 3.3 s, 0.24 GB |
+
+`torsion75` is at the limit for the earlier route: proved in 19.7 s in one of three runs. The four `emfl` and two `arki` models are answered by the earlier route in both arms, 1 to 1.7 s later for the `emfl` ones. And 120 generated models (convex quadratic, exponential, a ball, dense quadratic; 2 to 80 variables, boxes of 5 and 2000, one in five to maximise): both prove all, no value or bound disagrees, 0.48 of the time (geometric mean).
+
+**Tests.** 21 tests spy on parts of the earlier routes or name them, and are pinned to them (`other_routes`). On three of those the crate proves what the earlier route does not: a QP with a box of 1e15, a row whose only point has no interior, `1/x` on `[0, 5]` without the kernel. Its bound from any multipliers is valid, so it needs no regularity.
+
+**From the review of the products.** A verified point now refutes a method that reports `Infeasible`: the answer is unresolved, with the point. The products' time ratio, measured again in three interleaved rounds on the 83 models both prove: 0.714, standard deviation 0.003. `chimera_mis-02` is at the limit for both routes (2 of 3 before, 1 of 3 with the crate). Four models have a point at 10 s in every round before and in none with the crate: `pedigree_sim400`, `pedigree_sp_top5_250`, `routingdelay_proj`, `telecomsp_pacbell`.
+
+## 270. #2914: declared logic and complementarity on the crate by default (2026-12-26)
+
+Models with indicators, either-or, SOS sets, formulas and complementarity were left on the earlier routes in section 268, from the 11 MINLPLib models that have any. That is no population for a class people write with the modelling API. The class `logic` (`DISCOPT_LOGIC_CRATE`, default ON, `=0` opts out) lowers such a model to its big-M rows, as the earlier routes do by default, and gives the crate the result whatever it is then: linear, convex or neither. The point is judged by `verify_point` on the model as declared.
+
+**What was missing.** Section 268 named better first points. That was wrong. The crate ended on a point of the lowered rows that failed the disjunction, 5 times past what `verify_point` allows: a row may be off by 1e-6 of its largest term, and in a big-M row that is `M`. `PointCheck::switched` judges a row without the terms of its integers, on the scale of what is left once they are fixed. Then the search refuses the point itself and polishes it. It is never looser than before, and only this class and `solver="rust"` on a lowered model ask for it. The multipliers of the rows, which the earlier linear and convex routes give, are given here too.
+
+**Two points that close the gap.** A point may miss a row by up to 1e-6, and one that does so can have a slightly better objective than the true optimum. On 20 random box complementarity problems lowered to SOS1 sets six answers were off by 1e-6 to 1.4e-5 in the objective, and one failed `verify_point` and went back to the earlier route. The convex and the spatial method now also keep the best point that holds every row to 1e-7 and report that one if it closes the gap too. All 20 are then exact to 1e-14 and stay on the crate. The panels below are from before this change, which is made when the search is over: it cannot change a proof or a node count.
+
+**Big-M or the automatic choice.** 63 models, 8 s: 63 proved with big-M, 61 with `auto` (hull on some), 1.2 to 1.7 times the time.
+
+**Panels.** Both arms on one build through the default `Model.solve()`, interleaved in alternating order, one core each. The models: `jobshop`, `ex1_linan_2023` and `small_batch` of GDPlib, and generated ones of ten kinds (one machine with linear and quadratic cost, strip packing, rectangles in one of two discs, a choice of process units, indicators with convex rows, SOS1 and SOS2 with a bilinear cost, logical rows, complementarity with linear, quadratic and bilinear cost).
+
+| models | limit | proved: before, crate | lost | time, crate over before, geometric mean where both prove |
+|---|---|---|---|---|
+| 63 used while the class was built | 8 s | 60, 63 | 0 | not measured on a quiet machine |
+| 63, of them 60 new | 20 s | 61, 63 | 0 | 0.53 (24 models), 0.30 (39) |
+| 20 larger ones | 10 s | 7, 14 | 0 | 0.75 |
+
+No value or bound of one arm contradicts the other in 225 comparisons of the last two rows. Both arms have a point on all 63; on the larger ones the crate has 16 or 17 and the earlier routes 15.
+
+Run again after the change of the two points and the review of #2934: 60 new models and the three of GDPlib at 20 s, 61 and 63 proved, time 0.44; the 20 larger ones, 7 and 14 again. No contradiction in 235 comparisons.
+
+The 11 MINLPLib models at 20 s: `ampl_box` is proved by both, and four `ampl` models are refused by both, for want of a bound that gives a big M. On the six water networks nothing is proved. The crate has the better bound on five (`waterful2` 352 against 0, `watersym2` 750 against 310) and the better point on two (`watersym1`, `watersym2`); on `waters` it has none where the earlier route has 958.7 (best known 907.0), and on `water3` a worse one (1230.6 against 958.7).
+
+**Left on the earlier routes.** Pairs lowered with `method="native"`, whose branching on the pair the crate does not have, models lowered with `gdp_method="simplex"`, and any call that names another `gdp_method`.
+
 one proved by each route, the crate one point short. `register_function` terms, and calls with an option the crate does not have.
 
-## 269. #2925: what the route before the crate had and the crate lacked (2026-12-26)
+## 271. #2927: a row that holds only by a rounding is judged exactly (2026-12-26)
+
+`min x, 3 x >= 1e6, x <= fl(1e6 / 3)` has no point: `3 * fl(1e6 / 3)` is 6e-11 short of 1e6. In floating point the product is 1e6 exactly, so `verify_point` saw a violation of 0, did not hand the row to the exact judge of #2773, and a default `Model.solve()` was certified.
+
+**What decides now.** Two sizes per row, both from its Jacobian: how far floating point may be off (1024 roundings of the largest term), and what a move of 1e-4 of the columns that have room may make up for (`feasible_distance_cap`). Where the violation as computed is nearer to
+the second than the first, no computed number says whether the row holds, and it is judged on its exact residual. A point outside a bound by a tolerance is also judged with its columns put back at their bounds, and refused if a row fails there by no more than rounding may be off.
+A larger miss at the bound is what the tolerance is for: the first version refused those too, and two existing tests (`test_2538_fbbt_tolerance_verdict.py`, `test_box_clip_exit_gate.py`) showed that it should not.
+
+**Which numbers may be off.** The model above is infeasible as doubles, but so is `0.4 x >= 240000, x <= 600000`, which holds as written, because the nearest double to 0.4 is another number. The exact judge therefore allows for the rounding of the row's data. Before, that was the
+rounding of every number in a row with a continuous column, the value of the column included, and this allowance is what let `fl(1e6 / 3)` pass. Now it is that of the decimals someone wrote: the coefficients, the right-hand side, and a column's value only where the column
+is fixed or at a bound of at most twelve digits. `fl(1e6 / 3) = 333333.3333333333` has sixteen. Past 1e12, where doubles are further apart than the verifier's 1e-4, a free column also has half a step of room.
+In one place this allows more than before: a decimal inside a function, as in `exp(0.1 k)`, now counts in a row of integers and fixed columns too. It counted only in rows with a free column, and the same upper limit holds.
+
+*This is a rule about what a double stands for, and it can be wrong*: a bound computed by the caller that happens to have twelve digits or fewer passes for a written one. Of quotients like `1e6 / 3` one in about ten thousand does.
+
+**Entry measurement: whose verdict changes.** Old and new code on every point that a solve verified, in the same process.
+
+| models | limit | points verified | stricter | looser |
+|---|---|---|---|---|
+| 132 in the repo, default route | 4 s | 369 | 0 | 0 |
+| the same, older routes | 4 s | 4,768 | 0 | 0 |
+| 240 of MINLPLib, default route | 5 s | 795 | 0 | 0 |
+
+So no certificate of a model from the library rests on the old rule, and none is lost by the new one. What it is for had to be generated:
+
+| 180 models each, linear and nonlinear rows at a corner of the box | before | after |
+|---|---|---|
+| infeasible by a rounding, certified `optimal` | 180 | 0 |
+| feasible as written, not certified | 1 | 1, the same |
+
+**Cost.** One Jacobian per check, shared with the scales of #2723, and none where every column has 1e-4 of room on both sides and is under 9e8 in size. On the 107 saved points of the library the check takes 140 ms in all against 103, with the same verdicts; the
+largest change is `heatexch_gen2`, 1.4 to 3.7 ms.
+
+That library has few models with many tight rows of integers, where no column has room and every row goes to the exact judge. The judge walks one row at a time in rational arithmetic, so the first version took 0.75 to 1.0 s a check on 2,000 rows of five integers (3 ms before), and
+1.5 s on `A @ x <= b` with 200, where each row walks the whole product. `crates/discopt-core/src/exact_rows.rs` now evaluates all of them first, in one pass over the model with twice the digits of a double and a bound on its own error, and passes the rows that hold with that error
+counted against them. What is left goes to the exact judge as before: a row that fails, has a function in it or was recentred. The same two take 16 and 12 ms. A dense 1000 x 1000 product takes 0.4 s.
+The pass only ever accepts, and only what the judge accepts: on 10,926 random rows it took 10,409, and the judge refuses none of those (`test_one_pass_passes_no_row_that_the_exact_judge_refuses`).
+
+**On the way.** The Rust simplex route returned `error` where the verifier refused its point. A refused point is now unverified, no more: the status is `unknown`, or `feasible` where the bound stands (`_withhold_mapped_point`).
+
+## 272. #2928: the spatial search shares its work out by work, not by the clock (2026-12-26)
+
+With a longer time limit `heatexch_gen2` could end with a worse point: 4 of the 5 repeats in the issue did, and at 10 s `main` ends anywhere from 641339 to 837120.
+
+**Cause.** What `LocalSearch` may do was a share of the time: a local solve ended after 1 s, a search near the best point after a tenth of the time left (2 s at most), and the turn for the next came by the seconds spent. So each limit, and each run
+of the same limit, was another search. A longer one did not begin with what a shorter one does.
+
+**What changed.** The same budgets are counted in work: the entries that the factorizations of the LPs touch, plus a price per node and per iteration of the local solver (`spatial_solve.rs`, `SECOND`). A unit is 10 ns on the machine this was
+measured on. The clock is kept only as an upper limit. A local solve has 300 iterations, doubled after one that needed them all: of 275 calls on 74 models the 22 that went on past 300 took 62 % of the time, and none gave a better point.
+The first call, which leaves the integers free, has all its work allows. A search near the best point is looked at every 25 nodes, besides the nodes where `main` looks (1, 2, 4, 8, ... after a local solve that found nothing).
+
+| `heatexch_gen2`, default route | 5 s | 10 s | 20 s |
+|---|---|---|---|
+| before, 3 repeats | 824137 to 830282 | 641339 to 837120 | |
+| after | 824756 or 830282 | 824756 | 824756 |
+
+The new panel case of `test_1153_budget_monotonicity.py` passed 8 times of 8, 6 of them at once on 4 cores. The solve no longer finds 641339, which `main` did in one repeat of three at 10 s.
+
+**Three mistakes on the way, each found by tracing models that got worse.** The first version had 7 points better and 15 worse on 210 pairs of model and limit.
+
+- *It looked near the best point at node 1 and every 25 nodes, and no longer where `main` does.* On `blend852` the two trees are the same up to node 8, where `main` finds -43.63 this way.
+- *An iteration of the local solver was priced at twice what it takes* (55 models, median 2.1, from 0.9 to 10), so that calls were cut short and the searches near the best point waited too long. The price is now 20,000 + 100 per node of the
+  expressions, and the median 1.1.
+- *On a large model a call had fewer iterations than any solve needs, and one call used up the ration of those before the search.* `squfl020-150persp` (100,000 nodes) had 14 iterations where it needs 43, and lost its point at 10 s in 4 runs of 4.
+  A call now has at least 50 (of 2763 calls that found a point 69 % needed no more), and the ration is two calls, whatever a call costs. This concerns models past 30,000 nodes. On 43 such models that no panel had used, 33 had no point before
+  this, 31 after it and 31 on `main`. At least 100 iterations were no better than 50.
+
+Before that, a share of the work by how often such a search had paid was tried and dropped: `nvs24`, which races two forms of the model, took 12.8 instead of 3.1 s at 30 s. The rule of `main`, half the share after each failure, is kept.
+Budgets of a search near the best point that grow with the work so far, and calls twice as long at the old price, changed as many points for the worse as for the better on 70 models.
+
+**Panel.** One thread, three solves at a time, the two builds alternating on the second set. That set was solved with the design before the third point above, which came out of it, and the models it can concern, those of both sets with more than 8,000 nodes, were then solved again on both sides.
+
+| | certified: before, after | no point | wall, s | points better, worse | a longer limit ends worse |
+|---|---|---|---|---|---|
+| 70 models that neither certifies, 5 and 10 s | 0, 1 | 55, 52 | 1131, 1130 | 11, 5 | 2, 1 |
+| 120 others, 10 and 30 s | 114, 114 | 35, 35 | 2777, 2757 | 7, 7 | 2, 3 |
+
+No certificate contradicts another. One is lost and one gained, both at the limit. `gastrans582_mild11` is certified by the point it finds: `main` has it after 10.7 s and this after 11.8 s, because the first local solve now ends by itself after 95
+iterations where the clock stopped it at 1 s. So a limit of 10 or 11 s is too short for it, and 12 s is enough on both sides. The same opening costs `supplychainr1_053050` its point at 10 s, but not at 20 s.
+Of the points of the second set that changed, three are better in each of three more runs (`knp4-24`, `ndcc13`, `csched1a`) and two worse (`multiplants_mtg1a` at 30 s, `transswitch0009r`). The others are within the spread of `main`
+or on the MILP route, which this does not touch. So the points are others, and neither better nor worse as a whole.
+
+**The older routes are not monotone and are not changed.** The issue supposed that undercover misses its point at 20 s for want of time. It does not: at 15 and 20 s it finds one, and that is 1032993. It fixes its cover where the relaxation stands, and
+the 750019 of the 10 s runs came from an iterate that the clock had cut off early. That is luck, and no schedule brings it back. `heatexch_gen2` is therefore in the panel of `test_1153_budget_monotonicity.py` for the crate only; the older routes keep the
+bound of 900000 at 20 s, which 6 solves at once on 4 cores miss in 16 runs of 18, before and after.
+
+## 273. #2914: pure LPs and geometric programs on the crate by default (2026-12-26)
+
+Two classes that section 268 left alone. `lp` (`DISCOPT_LP_CRATE`) and `geometric` (`DISCOPT_GEOMETRIC_CRATE`) are ON by default, and `=0` keeps the earlier routes.
+
+**LPs.** The earlier route is the simplex of `discopt-core`, called from Python. `linear::solve_lp` calls the same one (`lp/simplex/one_lp.rs`, shared by both), checks the point on the model, and gives the vertex, the multipliers and the reduced costs. The bound is the ladder that a node of the MILP tree uses (`lp_safe_bound`), without which LPs with free columns had none. "Infeasible" needs a Farkas ray that holds with every row relaxed by its tolerance, the rule for a node of the MILP tree (`lp_proven_infeasible`), and "unbounded" an exact ray with a point. An LP that ends in none of these goes to the earlier route. The aim is one path less that only Python has.
+
+On 12 small LPs every status, value, bound, multiplier and reduced cost is that of the earlier route. On the 38 relaxations of MIPLIB models both prove all 38 with equal values. On a few with several optimal bases the multipliers are those of another one. Time, best of two each, interleaved, one job on a quiet machine: 1.70 s against 2.44 s in all, geometric mean 0.68 of the earlier route.
+
+**Geometric programs.** `geometric.rs` solves the model in the logarithms of its variables, where it is convex, and judges the point in the model itself. New here: an objective of one term is solved by its own logarithm, minimised or maximised, with the gap taken there and the bound rounded outward on the way back; a model whose rows leave no box is proven infeasible by the look at the root; and a program of single terms alone, which is an LP in the logarithms, goes to the simplex above.
+
+75 generated models (posynomial and single-term objectives, positivity only implied by the rows, a fifth of them infeasible), 10 s, both arms on one build:
+
+| models | proved: before, crate | time, crate over before |
+|---|---|---|
+| 25 of 3 to 14 variables, before the two changes above | 20, 20 | 0.145 |
+| 50 of 3 to 24 variables | 42, 49 | 0.044 |
+
+No value differs by more than the gap. The infeasible ones take 0.01 to 0.03 s, where the earlier route needs 8 to 10 s and proves 3 of 10. The one left open has an optimum of 1.2e48, past the 1e29 from which a bound counts as none.
+
+**Tests.** Fourteen tests look inside the earlier routes and are pinned to them. One found a loss: checking a point of an LP built an NLP evaluator, which #1743 had removed. The check uses the rows themselves now, for MILPs of the crate as well.
+
+## 274. #2925: what the route before the crate had and the crate lacked (2026-12-26)
 
 24 MINLPLib models were certified at 30 s with `DISCOPT_SPATIAL_CRATE=0` and open by default. Linux, 4 cores, one thread a solve, three at a time. "Before" is `9284cb1` unless a line says `168eff0`, the `main` that was merged later.
 
-### 269.1 Causes and fixes
+### 274.1 Causes and fixes
 
 | cause | fix | models |
 |---|---|---|
@@ -32378,12 +32543,12 @@ one proved by each route, the crate one point short. `register_function` terms, 
 | Products began with any factor | integers first, one column for a pair that begins several products | `sfacloc2_*` |
 | Fewer searches for points, and no plunging | `near_points`, `near_often`, `plunge`, as #2894 and #2892 have them in Python | `kall_diffcircles_6`, `sfacloc2_*` |
 
-### 269.2 The 24
+### 274.2 The 24
 
 Through `Model.solve()` at 30 s, on the code merged with `168eff0`: 20 certified, against 1 on `168eff0` itself. Open are `sfacloc2_4_90`, `sfacloc2_3_90`, `wastewater15m2` and `unitcommit2`. On this machine they are open at 30 s with the crate off too, and at 60 s both routes prove
 all four (28 to 57 s; run before the merge). So none of the 24 is open for a reason that the earlier route had solved.
 
-### 269.3 Panel
+### 274.3 Panel
 
 From the command line, before the merge, values compared with `minlplib.solu`:
 
@@ -32398,13 +32563,13 @@ One option off at a time, first 150 of the 400: 66 proved with all, 63 before. W
 
 **Decision:** on by default. Nothing wrong and one proof lost at the edge of the limit (bar 1), more proved and better points (bar 2). `Model::set_option` turns each of the four options off; the two row rules have their switches, `DISCOPT_RLT_LINEQ_FORMS=0` and `DISCOPT_KERNEL_MULTILINEAR_SPLIT=0`.
 
-### 269.4 Tried and left out, and retracted
+### 274.4 Tried and left out, and retracted
 
 - *Not beside an end that stands for "no bound".* The range of a product with an open factor also took 9.999e19 for a bound. As a coefficient of the node's rows it cost 33,127 pivots instead of 1,074 on `min x exp(x) + cos y + z^3 - z^2`, and the proof. An end from 1e15 on now counts as open.
 - *A gap below the tolerance.* With every point moved onto its rows a gap of 1e-9 cannot be closed: the tree keeps its rows to a tolerance as well. A point counts as it is where the move costs more than such a gap and at most 1e-6.
 - *On `forest`:* more rounds of root probing, probing every column, and the weak safe bound as the cause. The equality rows are the whole difference; an earlier note in this work, that they account for almost nothing, was wrong.
 - *On `sfacloc2`:* the kernel's presolve as the cause of the node gap, a larger share for the searches near the best point, and searches of 50 nodes.
 
-### 269.5 Not measured
+### 274.5 Not measured
 
-The full corpus was not run again, so the number of models that SCIP proves and discopt does not is still the 75 of `86e3903`. The panel of 269.3 was not repeated after the merge; the test suites and the 24 were.
+The full corpus was not run again, so the number of models that SCIP proves and discopt does not is still the 75 of `86e3903`. The panel of 274.3 was not repeated after the merge; the test suites and the 24 were.

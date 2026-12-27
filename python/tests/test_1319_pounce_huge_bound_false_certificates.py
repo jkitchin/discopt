@@ -309,6 +309,7 @@ def test_bounded_qp_over_huge_bounds_solves_to_its_analytic_optimum(monkeypatch,
     assert r.objective == pytest.approx(-L, rel=1e-9)
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_bounded_qp_is_never_reported_unbounded_with_the_legacy_box(monkeypatch):
     """Legacy-box arm (the default): the first attempt still discards
     ``y >= -1e15``, so its verdict describes a larger box than the declared one
