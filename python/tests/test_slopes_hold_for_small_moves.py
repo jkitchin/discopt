@@ -12,19 +12,24 @@ import discopt.modeling as dm
 import numpy as np
 import pytest
 from discopt._tape_nlp_evaluator import make_evaluator
+from discopt.modeling.core import Constraint
 from discopt.validation import feasibility as F
 from discopt.validation.examiner import examine
 from discopt.validation.feasibility import moves_repair, verify_point
 
 
-def _root_model():
+def _root_model(row="<="):
     """The best is 1.0599 at (-1.619, 1.519); a grid of 3.3 million points has none above."""
     m = dm.Model("root")
     x = m.continuous("x", lb=-2, ub=0)
     y = m.continuous("y", lb=-2, ub=3)
     m.maximize(-3 * x - 2.5 * y)
     m.subject_to(-3 * x - 2 * y <= 1.8193727070786263)
-    m.subject_to(x + y - 0.39 * x * y + 6 * dm.sin(dm.sqrt((2.95 * y) ** 2 - 6)) <= -2.58)
+    root = x + y - 0.39 * x * y + 6 * dm.sin(dm.sqrt((2.95 * y) ** 2 - 6))
+    m.subject_to(root <= -2.58)
+    if row != "<=":  # as ``from_nl`` has them; ``subject_to`` turns every row to ``<=``
+        body = -root if row == ">=" else root
+        m._constraints[1] = Constraint(body=body, sense=row, rhs=2.58 if row == ">=" else -2.58)
     m.subject_to(-(x**2) + 4.21 * x * y <= 11.21)
     return m
 
@@ -33,16 +38,19 @@ def _root_model():
 MISSED = np.array([-1.1592378640789696, 0.8303355060281961])
 
 
-def test_a_slope_that_holds_nowhere_allows_nothing():
-    m = _root_model()
+@pytest.mark.parametrize("row", ["<=", ">=", "=="])
+def test_a_slope_that_holds_nowhere_allows_nothing(row):
+    m = _root_model(row)
     ev = make_evaluator(m)
     scale = F.jacobian_row_scales(F.screen_jacobian(ev, MISSED), MISSED)[1]
     miss = ev.evaluate_constraints(MISSED)[1] - float(m._constraints[1].rhs)
+    miss = -miss if row == ">=" else miss
     assert miss > 2.5 and scale > 1e6 * miss  # what the slope alone would allow
     verdict = verify_point(m, MISSED)
     assert not verdict.ok
     assert "no small move repairs it" in verdict.reason
-    assert verify_point(m, [-1.61905504, 1.5188962]).ok
+    if row != "==":
+        assert verify_point(m, [-1.61905504, 1.5188962]).ok
 
 
 def test_the_examiner_does_not_pass_it_either():
