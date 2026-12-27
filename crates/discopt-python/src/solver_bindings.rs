@@ -382,9 +382,10 @@ fn seconds(t: f64) -> PyResult<Option<Duration>> {
 /// `DEFAULT_VARIABLE_BOUND` in Python, the bound of a variable that was given none.
 const NO_BOUND: f64 = 9.999e19;
 
-/// `model` with an open side where a variable has the default bound. Python documents that
-/// one as no bound, and the solver reads only `1e20` as such: it took the default for a side
-/// of the box, so it looked for no true one (`open_sides`, `near_points`) and split at 5e19.
+/// `model` with an open side where a variable has the default bound or a larger one. Python
+/// documents that as no bound. The solver took the default for a side of the box, so it
+/// looked for no true one (`open_sides`, `near_points`) and split at 5e19, and its proof of
+/// convexity reads nothing but an infinity as open.
 fn without_default_bounds(model: &ModelRepr) -> Cow<'_, ModelRepr> {
     let default = |v: &f64| v.is_finite() && v.abs() >= NO_BOUND;
     let sides = |v: &VarInfo| v.lb.iter().chain(&v.ub).any(default);
