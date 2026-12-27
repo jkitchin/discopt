@@ -199,10 +199,13 @@ Each release redraws the performance and data profiles in
 for m in solve wall; do
   python discopt_benchmarks/scripts/minlplib_profiles.py --out <out> \
       --solu $M/minlplib.solu --sense-csv $M/instancedata.csv \
-      --arm <discopt arm> --metric $m
+      --arm <discopt arm> --metric $m [--baron-from <baron out>/results.jsonl]
 done
 ```
 
+- With `--baron-from`, BARON is a third curve (§8), and `--cli-from` adds the
+  `discopt-solver` command (§9). Without them the figures are
+  discopt and SCIP only.
 - Scoring is `classify` from the harness, so the curves end at `analyze`'s solved
   counts; a `wrong` answer is never plotted as solved.
 - `solve` uses each solver's own clock and leaves out interpreter start-up,
@@ -211,3 +214,81 @@ done
   0.37 s per instance for discopt and 0.10 s for SCIP, which dominates the ratios on
   easy instances. Show both.
 - `--scip-from` takes SCIP rows from an earlier run when this one reused them.
+
+## 8. BARON on the full corpus
+
+BARON does not go through the panel. The AMPL `baron` binary is demo-licensed (10
+variables, 10 constraints) and refuses anything larger. The full license is the
+one inside GAMS, and GAMS reads `.gms`, not `.nl`. The driver for the full corpus
+is `discopt_benchmarks/scripts/minlplib_baron_panel.py`:
+
+```bash
+python -u discopt_benchmarks/scripts/minlplib_baron_panel.py --out <baron out> \
+    --corpus $M/minlplib/nl --time-limit 30 --fetch
+```
+
+What it does:
+- runs `gams <name>.gms minlp=baron optcr=1e-4 optca=1e-6 reslim=30 threads=1`
+  per instance. Those are the panel's SCIP gap settings, so both solvers stop on
+  the same gap.
+- reads the GAMS trace record and writes panel rows (`arm="baron"`). Model status
+  1 is `optimal`; 4, 10 and 19 are `infeasible`. Anything else keeps its point
+  and bound but claims nothing.
+- checks every listing for the full license and stops (exit 3) on the demo
+  license, so a size-biased run cannot pass for a result.
+- runs serially, because each job takes a seat of the floating network license.
+  Rerunning with the same `--out` resumes.
+
+The `.gms` sources come from `minlplib.org/gms/<name>.gms` and are cached in
+`reports/gms_cache/` (ignored by git). `--fetch` downloads missing ones with
+the User-Agent `discopt-bench`; set `DISCOPT_BENCH_UA` to add a contact. Never
+hardcode a personal address in a script.
+
+To score it, pass `--baron-from <baron out>/results.jsonl` to
+`minlplib_profiles.py` (§7). It scores BARON with the same `classify` as the
+other arms, so a bound past the oracle counts as `wrong` for BARON too.
+
+Timing caveats:
+- BARON's `wall` includes GAMS start-up and compilation. `solve_wall` is
+  BARON's own `SolverTime`.
+- The discopt and SCIP rows and the BARON rows usually come from different
+  runs. Record the load of each, and do not read small time differences
+  between them as results.
+
+
+## 9. The `discopt-solver` command on the full corpus
+
+The command (`crates/discopt-solver`, the Python-free Rust solver) does not go through
+the panel either. It is one process per instance, timed as SCIP is, by
+`discopt_benchmarks/scripts/minlplib_cli_panel.py`:
+
+```bash
+cargo build --release -p discopt-solver --target-dir <target>
+python -u discopt_benchmarks/scripts/minlplib_cli_panel.py \
+    --bin <target>/release/discopt-solver --corpus $M/minlplib/nl \
+    --out <cli out> --time-limit 30 --workers 3 --commit $(git rev-parse HEAD)
+```
+
+What it does:
+- runs `discopt-solver -q <name>.nl time_limit=30 threads=1 rel_gap=1e-4` and
+  reads the result block (`status:`, `objective:`, `bound:`, `nodes:`, `time:`)
+  into panel rows (`arm="cli"`). `solve_wall` is the `time:` line.
+- kills a process 30 s past the limit (`--grace`) and keeps the row as
+  `killed`; a run with no `status:` line is an `error` row with stderr's tail.
+- appends each row as it ends; rerunning with the same `--out` resumes.
+
+Build the binary from the commit under test, outside `maturin develop`, and pass
+that commit: the label in the figures is the first nine characters of it.
+
+Pass `--cli-from <cli out>/results.jsonl` to `minlplib_profiles.py` (§7). With
+`--arm cli` the command is the discopt curve; with `--arm rust` it is a fourth
+curve beside the Python route. Either way a `wrong` command row makes the script
+exit 1, as a wrong discopt row does. The release figures are drawn with
+`--arm cli --cli-from ... --baron-from ...`.
+
+Measured 2026-12-26 at 30 s on `fafc96c88` (3 workers, 2.2 h; load 5–7 as it ended):
+- the command solved 865 of 1610, 1 wrong (`p_ball_30b_5p_2d_m`, an incumbent
+  inside the row tolerance taken as optimal; it certifies the true optimum on
+  `e1ce1bb3f`), median solve time over solved 0.14 s;
+- the Python route (`--arm rust`, discopt 0.18.0) solved 823, 0 wrong;
+- SCIP solved 833 (8 wrong) and BARON 795 (10 wrong).

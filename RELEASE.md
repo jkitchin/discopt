@@ -150,7 +150,13 @@ certificates and bounds (#2573, #2574, #2579, #2585, #2593, #2598, #2624, #2627,
             --arm <discopt arm> --metric $m
       done
       ```
-      Labels come from the rows (`discopt_version`, `scip_version`), so check the
+      To add BARON, run `minlplib_baron_panel.py` (runbook §8, about 6-8 h serial)
+      and pass `--baron-from <baron out>/results.jsonl`. The docs show the
+      `discopt-solver` command as the discopt curve: run `minlplib_cli_panel.py`
+      (runbook §9, about 2.5 h with 3 workers) on the release commit and pass
+      `--arm cli --cli-from <cli out>/results.jsonl`.
+      Labels come from the rows (`discopt_version`, `scip_version`, the command's
+      `solver_commit`), so check the
       legend names this release. The solved counts it prints must equal `analyze`'s,
       and it exits non-zero on zero rows or a discopt `wrong`. Commit the PNGs only;
       `results.jsonl` stays out of the repo. Update the commit and counts in the
