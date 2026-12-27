@@ -28,6 +28,7 @@ Cambridge University Press.
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass
 from typing import Callable, Union
 
@@ -491,7 +492,8 @@ class Interval:
         # multiplication, sound because every op outward-rounds. On a box with 0
         # inside, the product of the factors as intervals is wider than the range
         # (``[-1, 5]**4`` had -125 for its lower end), so there an odd power is taken at
-        # the two ends and an even one starts at 0. ``_monomial_aux_bounds``, the
+        # the two ends and an even one starts at 0 (:func:`power_range_enabled`).
+        # ``_monomial_aux_bounds``, the
         # kernel's ``monomial_aux_bounds`` and ``iv_pow`` in Rust give the same range:
         # change all four together. Past the limit the loop is impractical (it is
         # O(n): ``x**1e19`` hung a solve far past its ``time_limit``) and ``np.power``
@@ -500,7 +502,7 @@ class Interval:
         if n <= _POW_LOOP_MAX:
             result = _repeated_product(self, n)
             zero_in = self.contains_zero()
-            if not bool(np.any(zero_in)):
+            if not bool(np.any(zero_in)) or not power_range_enabled():
                 return result
             if n % 2 == 1:
                 p_lo = _repeated_product(Interval(self.lo, self.lo), n).lo
@@ -525,6 +527,19 @@ class Interval:
         # An even power is nonnegative: ``0 ** n`` is an exact zero, and a
         # library lower bound below zero is clipped to zero (still sound).
         return Interval(np.maximum(_lib_down(r_lo), 0.0), _lib_up(r_hi))
+
+
+def power_range_enabled() -> bool:
+    """``DISCOPT_POWER_RANGE`` (#2948): a whole power over a box with 0 inside gets its own
+    range. Default ON (performance-plan section 280); ``0`` gives it the product of its
+    factors as intervals, as before: ``[-54, 81]`` and not ``[0, 81]`` for ``x**4`` over
+    ``[-2, 3]``. The kernel and the Rust builder read the same switch
+    (``mccormick_patch::power_range_enabled``), once per process: set it before the first solve.
+    """
+    value = os.environ.get("DISCOPT_POWER_RANGE", "1").strip()
+    if value not in ("", "0", "1"):
+        raise ValueError(f"DISCOPT_POWER_RANGE={value!r} is not recognized (0|1)")
+    return value != "0"
 
 
 def _repeated_product(x: Interval, n: int) -> Interval:

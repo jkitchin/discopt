@@ -31,6 +31,9 @@ build but four exactly-tight — hence vacuous — rows from the fixed-pattern p
 from __future__ import annotations
 
 import itertools
+import os
+import subprocess
+import sys
 from fractions import Fraction
 
 import discopt.modeling as dm
@@ -199,6 +202,38 @@ def test_a_power_has_its_own_range():
             assert r.hi[i] == pytest.approx(float(max(values)), rel=1e-12, abs=1e-300)
             seen += len(values)
     assert seen > 8_000
+
+
+_OLD_RANGES = """
+import numpy as np
+from discopt._relax.convexity.interval import Interval
+from discopt._relax.incremental_mccormick import _monomial_aux_bounds
+
+boxes = [(-2.0, 3.0, 4, -54.0, 81.0), (-2.0, 3.0, 3, -18.0, 27.0), (-3.0, 2.0, 5, -243.0, 162.0)]
+seen = 0
+for lo, hi, p, least, most in boxes:
+    cold = Interval(np.array(lo), np.array(hi)) ** p
+    for got in ((float(cold.lo), float(cold.hi)), _monomial_aux_bounds(lo, hi, p)):
+        np.testing.assert_allclose(got, (least, most), rtol=1e-12)
+        seen += 1
+print("SEEN", seen)
+"""
+
+
+def test_power_range_off_gives_the_older_ranges():
+    """``DISCOPT_POWER_RANGE=0``. The two builders on it: ``test_2610_rust_spatial_build.py``."""
+    env = dict(os.environ, DISCOPT_POWER_RANGE="0")
+    run = [sys.executable, "-c", _OLD_RANGES]
+    out = subprocess.run(run, env=env, capture_output=True, text=True, timeout=120)
+    assert out.returncode == 0 and "SEEN 6" in out.stdout, out.stdout + out.stderr
+
+
+def test_an_unknown_power_range_is_refused(monkeypatch):
+    from discopt._relax.convexity.interval import Interval
+
+    monkeypatch.setenv("DISCOPT_POWER_RANGE", "off")
+    with pytest.raises(ValueError, match="DISCOPT_POWER_RANGE"):
+        Interval(np.array(-2.0), np.array(3.0)) ** 4
 
 
 @pytest.mark.parametrize("p", [3, 4, 5, 6])

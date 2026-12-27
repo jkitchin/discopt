@@ -935,6 +935,22 @@ pub(crate) fn domain_clip_enabled() -> bool {
     })
 }
 
+/// `DISCOPT_POWER_RANGE` (#2948): a whole power over a box with 0 inside gets its own range.
+/// Default ON (performance-plan section 280); `0` gives it the product of its factors as
+/// intervals, as before: `[-54, 81]` and not `[0, 81]` for `x^4` over `[-2, 3]`. Python reads the
+/// same switch (`convexity/interval.py`): the builders of both must give the same problem.
+pub(crate) fn power_range_enabled() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| match std::env::var("DISCOPT_POWER_RANGE") {
+        Err(_) => true,
+        Ok(v) => match v.trim() {
+            "" | "1" => true,
+            "0" => false,
+            other => panic!("DISCOPT_POWER_RANGE={other:?} is not recognized (0|1)"),
+        },
+    })
+}
+
 /// #2421: aux bounds of `w = atom(t)` for `t in [t_lo, t_hi]`, outward widened.
 /// `(-inf, inf)` where the image is not finite or `t` leaves the atom's domain;
 /// the caller intersects only finite ends.
@@ -1555,7 +1571,7 @@ pub fn bilinear_aux_bounds(li: f64, ui: f64, lj: f64, uj: f64) -> (f64, f64) {
 /// optimum is 0.
 ///
 /// It is the range of `x^p`: at the two ends, and for an even `p` down to 0 where 0 is
-/// inside. It must be what `Interval.__pow__` gives, and not merely sound, for this path
+/// inside ([`power_range_enabled`]). It must be what `Interval.__pow__` gives, and not merely sound, for this path
 /// to be bound-neutral against the cold build: change them together.
 ///
 /// A non-finite endpoint cannot be reproduced by the closed form (`0 * inf` is `NaN`,
@@ -1571,6 +1587,9 @@ pub fn monomial_aux_bounds(li: f64, ui: f64, p: i32) -> (f64, f64) {
     if p == 2 {
         return square_aux_bounds(li, ui);
     }
+    if li <= 0.0 && ui >= 0.0 && !power_range_enabled() {
+        return product_aux_bounds(li, ui, p);
+    }
     let at = |x: f64| (1..p).fold(x, |r, _| r * x);
     let (mut lo, mut hi) = (at(li), at(ui));
     if p % 2 == 0 {
@@ -1581,6 +1600,18 @@ pub fn monomial_aux_bounds(li: f64, ui: f64, p: i32) -> (f64, f64) {
         };
         (lo, hi) = (least, lo.max(hi));
     }
+    // #956: widened outward (see `bilinear_aux_bounds`).
+    widen(lo, hi)
+}
+
+/// Those of the product of `p` intervals `[li, ui]`: [`monomial_aux_bounds`] without
+/// [`power_range_enabled`].
+fn product_aux_bounds(li: f64, ui: f64, p: i32) -> (f64, f64) {
+    let (lo, hi) = (1..p).fold((li, ui), |(lo, hi), _| {
+        let c = [lo * li, lo * ui, hi * li, hi * ui];
+        let ends = |f: fn(f64, f64) -> f64| c[1..].iter().fold(c[0], |a, &b| f(a, b));
+        (ends(f64::min), ends(f64::max))
+    });
     // #956: widened outward (see `bilinear_aux_bounds`).
     widen(lo, hi)
 }
@@ -3929,6 +3960,23 @@ mod monomial_straddle_tests {
                 widen(lo, hi),
                 "[{li}, {ui}]^{p}"
             );
+        }
+    }
+
+    /// The range without `DISCOPT_POWER_RANGE`.
+    #[test]
+    fn product_aux_bounds_are_those_of_the_factors() {
+        assert_eq!(product_aux_bounds(-2.0, 3.0, 4), widen(-54.0, 81.0));
+        assert_eq!(product_aux_bounds(-2.0, 3.0, 3), widen(-18.0, 27.0));
+        assert_eq!(product_aux_bounds(-3.0, 2.0, 5), widen(-243.0, 162.0));
+        // Without 0 inside they are the same to the bit.
+        for (li, ui) in [(1.1, 7.3), (-7.3, -1.1)] {
+            for p in 3..=8 {
+                assert_eq!(
+                    product_aux_bounds(li, ui, p),
+                    monomial_aux_bounds(li, ui, p)
+                );
+            }
         }
     }
 
