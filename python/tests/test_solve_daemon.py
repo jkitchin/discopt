@@ -54,7 +54,7 @@ def test_make_server_uses_solve_prefix_and_socket(monkeypatch):
     monkeypatch.setenv("DISCOPT_SOLVE_MAX_SOLVES", "7")
     srv = d.make_server(Path("/tmp/probe.sock"))
     assert isinstance(srv, core.DaemonServer)
-    assert srv.version == core._FINGERPRINT
+    assert srv.version == core.current_version()
     assert srv.max_solves == 7  # the DISCOPT_SOLVE_* prefix resolved
 
 
@@ -125,7 +125,9 @@ def test_request_recv_timeout_raises_solvetimeout(sock):
     t = _start(srv)
     try:
         with pytest.raises(core.SolveTimeout):
-            core.request(sock, {"cmd": "solve", "version": core._FINGERPRINT}, recv_timeout=0.2)
+            core.request(
+                sock, {"cmd": "solve", "version": core.current_version()}, recv_timeout=0.2
+            )
     finally:
         core.stop_daemon(sock)
         t.join(timeout=5)
@@ -199,7 +201,9 @@ def test_handle_arms_watchdog_with_request_deadline(sock, monkeypatch):
     )
     t = _start(srv)
     try:
-        core.request(sock, {"cmd": "solve", "version": core._FINGERPRINT, "hard_deadline": 12.5})
+        core.request(
+            sock, {"cmd": "solve", "version": core.current_version(), "hard_deadline": 12.5}
+        )
         assert armed.get("deadline") == 12.5
     finally:
         core.stop_daemon(sock)
@@ -209,7 +213,7 @@ def test_handle_arms_watchdog_with_request_deadline(sock, monkeypatch):
 def test_solve_via_daemon_sends_hard_deadline(monkeypatch):
     sent = {}
 
-    def fake_request(path, payload, timeout=5.0, recv_timeout=None):
+    def fake_request(path, payload, timeout=5.0, recv_timeout=None, raise_on_drop=False):
         if payload.get("cmd") == "solve":
             sent.update(payload)
             sent["_recv_timeout"] = recv_timeout
