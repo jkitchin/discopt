@@ -32684,33 +32684,37 @@ All three are in `main`. Each has a test that fails without the fix.
 
 - **`1e-6 * 1e20` as an activity.** The slack of a row in a node's LP is capped at what the row's columns can reach, and the marker of an open side was multiplied like a number. `min x` with `0.2 x^4 >= 1` was `optimal` at -1e14 in `discopt-solver`; `Model.solve()` claimed nothing on `main`, where the default bound was a side, and would have with the first fix alone. The same line was in the kernel for convex models. An open side now leaves the slack open (`least_term`).
 - **A cutoff on another objective.** `settle_unbounded` solves a MILP with no objective to tell unbounded from infeasible, and kept the caller's cutoff. Below 0 that left no point, so an unbounded MILP was infeasible, and a convex model without a least value was `optimal` at its first point. On `main` this happens to files (`discopt-solver`). It also gave right answers there without a proof: `min 0.3 (x - b - 1e6)^2 - 0.52 (x - 1e6)` was `optimal` in 2 nodes, and without the defect the same search has no bound at all.
-- **A rounded product in the presolve of a MILP.** A linear model in 4 variables, three with an open side, was certified at -19.922 by `Model.solve()`; the optimum is -19.963. The activity of a row was summed up from products `coefficient * bound` rounded to a double (as HiGHS does), and when a bound moved the product was taken off again unrounded. The rounding stayed in the activity: with a bound of 1e19 the largest activity of `1.8 x + 0.5 b` stood at -438 where it was 5.82. Dual-fix probing took the row for redundant and fixed `b` at the wrong value. The products are now unrounded on both sides (`activity_contribution_min`, `lp/highs_cutgen/domain.rs`; the same sum in `clique.rs`). The first version of this branch only took Python's default bound away and called that the fix. The review of #2945 asked what an explicit bound does, and it was still wrong from 1e17 on, in files too. On 484 random MILPs with 1 to 3 binaries, each with its open sides at 1e6, 1e9, 1e12, 1e15, 1e17, 1e19 and 9.9e19, against an enumeration of the binaries with HiGHS's LPs: 28 wrong answers in 3,388 before, from 1e12 on, and none now. Ten models are left out of these two counts, because the reference was wrong for them: nine by a mistake in the script, and one LP without a least value that HiGHS calls infeasible. On 250 integer models of MINLPLib, 3 s: 120 proved before and now, two gained and two lost at the limit, 98 of the 118 that both prove with the same nodes and values to the last digit, no wrong value.
+- **A rounded product in the presolve of a MILP.** A linear model in 4 variables, three with an open side, was certified at -19.922 by `Model.solve()`; the optimum is -19.963. The activity of a row was summed up from products `coefficient * bound` rounded to a double (as HiGHS does), and when a bound moved the product was taken off again unrounded. The rounding stayed in the activity: with a bound of 1e19 the largest activity of `1.8 x + 0.5 b` stood at -438 where it was 5.82. Dual-fix probing took the row for redundant and fixed `b` at the wrong value. The products are now unrounded on both sides (`activity_contribution_min`, `lp/highs_cutgen/domain.rs`; the same sum in `clique.rs`). The first version of this branch only took Python's default bound away and called that the fix. The review of #2945 asked what an explicit bound does, and it was still wrong from 1e17 on, in files too. Two more places had the same mistake, which the next round of that review pointed at. The least objective over a node's box, which is also the node's bound, was a sum of rounded products: `0.1 x + 0.1 y` with `x >= 1e17 + 16` and `y >= -1e17` came to 2 where it is 1.6, past a cutoff of 1.7. And conflict analysis took the least activity as one double: from `1.8 x + c + 3 a + 3 b <= 5` with `x >= -1e17` it learned that `x >= 0` and `c >= -5` cannot both hold, which cuts off feasible points (`the_least_objective_is_not_past_the_truth_at_far_bounds`, `a_conflict_over_a_far_bound_names_every_reason`). No model of the panels showed either of the two.
+- *What the three were checked on*, at `d25acb8`: 620 random MILPs with 1 to 3 binaries, each with its open sides at 1e6, 1e9, 1e12, 1e15, 1e17, 1e19 and 9.9e19, against an enumeration of the binaries with HiGHS's LPs. `main` has 43 wrong answers in 4,340, the first at 1e12, and now there are none. Eleven more models are left out of both counts, because the reference was wrong for them: ten by a mistake in the script, and one LP without a least value that HiGHS calls infeasible. On 250 integer models of MINLPLib at 3 s the last two fixes change nothing beyond the noise: 129 proved before and 128 after, 127 by both, 114 of these with the same nodes and values to the last digit, no wrong value.
 
 ### 277.3 Panels
 
-400 MINLPLib models with an open side and at most 200 variables, drawn at random, 3 s each, four at a time on four cores. `Model.solve()` got the open sides as Python declares them, `discopt-solver` got the file. No status, value or bound of either version contradicts the best known value.
+400 MINLPLib models with an open side and at most 200 variables, drawn at random, 3 s each, four at a time on four cores, at commit `d25acb8`. `Model.solve()` got the open sides as Python declares them, `discopt-solver` got the file. No status, value or bound of any version contradicts the best known value.
 
 | | proved | with a bound | with a point | time |
 |---|---|---|---|---|
-| `Model.solve()`, `main` | 213 | 331 | 372 | 674 s |
-| `Model.solve()`, now | 252 | 368 | 373 | 587 s |
-| `discopt-solver`, `main` | 242 | 371 | 380 | 578 s |
-| `discopt-solver`, now | 245 | 372 | 380 | 581 s |
+| `Model.solve()`, `main` | 209 | 332 | 373 | 685 s |
+| `Model.solve()`, `DISCOPT_OPEN_DEFAULT_BOUNDS=0` | 211 | 333 | 372 | 682 s |
+| `Model.solve()`, now | 252 | 369 | 374 | 598 s |
+| `discopt-solver`, `main` | 246 | 374 | 380 | 561 s |
+| `discopt-solver`, now | 251 | 373 | 380 | 560 s |
 
-- `Model.solve()`: 43 proofs gained, 25 of them `autocorr_bern` or `sporttournament` and 7 `sssd`, most in less than 1 s. Four are lost: `smallinvDAXr5b100-110`, `smallinvDAXr2b050-055`, `smallinvDAXr4b050-055` and `sssd18-06persp`, which took `main` 2.3 to 2.8 of the 3 s.
-- `discopt-solver`: `wallfix`, `ex1233`, `smallinvDAXr2b200-220` and `smallinvDAXr4b100-110` are proved and `smallinvDAXr5b050-055` is not. All but `wallfix` end within 0.7 s of the limit on either side.
-- Nodes per second, on the 150 models with more than 20 nodes that ran at least 0.5 s: the same (geometric mean of the ratios 0.996).
+- `Model.solve()`, `main` against now: 47 proofs gained and four lost: `smallinvDAXr1b050-055`, `smallinvDAXr4b050-055`, `smallinvDAXr5b050-055` and `csched1`, which took `main` 1.9 to 2.8 of the 3 s. Alone on the machine all four are proved now too, in 1.0 to 3.0 s.
+- The switch alone, off against on: 48 gained and seven lost. Six are `smallinvDAX` at the limit, proved in 1.0 to 1.7 s alone on the machine. The seventh is `mhw4d`: off, it is proved in 21,093 nodes and 1.5 s, and on, it is not proved in 60 s. Neither does `main` prove it in 60 s.
+- `discopt-solver`: `wallfix` is proved at once. The five others gained and the one lost end within 0.4 s of the limit on either side.
+- An earlier commit of the branch gave 213 and 252 for `Model.solve()`, 43 gained and four lost, and 242 and 245 for `discopt-solver`: the counts of one version move by about four between runs.
 
-2,200 random models with 2 to 4 variables, 0 to 3 rows and about half of the sides open, linear, convex and nonconvex, 1.5 s each, 1,800 by the default route and 400 with `solver="rust"`:
+2,200 random models with 2 to 4 variables, 0 to 3 rows and about half of the sides open, linear, convex and nonconvex, 1.5 s each, 1,800 by the default route and 400 with `solver="rust"`, at `d25acb8`:
 
 | | |
 |---|---|
-| proved by both, same value | 993, and 339 infeasible in both |
+| proved by both, same value | 994, and 338 infeasible in both |
+| unbounded in both | 279 |
 | proved now only | 96 |
 | proved by `main` only | 16, all nonconvex |
 | wrong certificate of `main` | 1 (above) |
 | ended with an exception, `main` / now | 4 / 0 |
-| time | 515 s, now 430 s |
+| time | 517 s, now 436 s |
 
 Each of the 1,727 answers `optimal`, `infeasible` and `unbounded` of the new version was checked against `main` with sides of 10, 1e3 and 1e5 in place of the open ones. None of the 4,149 feasible points is better than a certified optimum, none is feasible for a model called infeasible, and the value runs away with the sides on every model called unbounded.
 
@@ -32718,7 +32722,7 @@ The 74 models in the repository, 300 nodes, with a clock that stands still so th
 
 Three models are far slower per node, repeated twice in turn on a quiet machine: `shiporig` (1,500 nodes in 3.6 s, was 0.43 s), `lakes` (69 nodes in 8 s, was 100 in 1.0 s) and `ex8_1_3` (1.3 s, was 0.5 s). The old nodes were cheap because they were empty of content: `shiporig` spent 740 of 763 splits on one variable, at points like 3.3e61, and their linear programs failed at once. What the new ones give: a bound of 72 instead of -0.007 on `lakes`, the optimum 3 instead of 30 on `ex8_1_3`, nothing yet on `shiporig`.
 
-Two of the changes have a switch, on by default: `DISCOPT_OPEN_DEFAULT_BOUNDS=0` gives the solver Python's default bounds as sides again, and `DISCOPT_LEVEL_BOX=0` leaves out the box around the first point. The first brings back all 16 proofs that are lost on the random models, the second none of them.
+Two of the changes have a switch, on by default: `DISCOPT_OPEN_DEFAULT_BOUNDS=0` gives the solver Python's default bounds as sides again, and `DISCOPT_LEVEL_BOX=0` leaves out the box around the first point. The first brings back all 16 proofs that are lost on the random models, the second none of them. CLAUDE.md section 5 asks that a flag loses no proof when it goes on by default, and the first does not meet that. The owner was asked about the lost proofs for #2945 and sees it as net positive to leave it on (2026-12-27).
 
 ### 277.4 Tried and left out, and retracted
 
@@ -32730,6 +32734,6 @@ Two of the changes have a switch, on by default: `DISCOPT_OPEN_DEFAULT_BOUNDS=0`
 
 - The 16 proofs that are lost come from a box of 9.999e19 that the tree's cutoff made small. Without a side there is nothing for it to start from, and fix 4 needs a convex model.
 - Powell's function in 4 free variables ends without a proof by the default route. `main` proved it because its local search began at 0, the optimum; with the optimum moved to 0.3 `main` has none either.
-- `mhw4d` still has no bound: a cube in its objective has no lower end over the open box, and no row gives it one. Two bounds that follow from the equations by hand solve it in 107 nodes (`docs/notebooks/debug_stuck_solve.ipynb`).
+- `mhw4d` still has no bound: a cube in its objective has no lower end over the open box, and no row gives it one. Two bounds that follow from the equations by hand solve it in 107 nodes (`docs/notebooks/debug_stuck_solve.ipynb`). `DISCOPT_OPEN_DEFAULT_BOUNDS=0` solves it too, in 21,093.
 - A convex model with its optimum 1e6 from 0 ends with a gap of 2e-4. A tangent allows for the rounding of its slope times the value of the variable, where the width of the box would do.
 - `shiporig` still splits boxes that lie beyond 1e19. So does the model of 277.2 after its convex search, at 1e20 until the limit: such a box cannot get smaller.

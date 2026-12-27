@@ -187,7 +187,7 @@ The release procedure that produces these entries is documented in
     1e20, was multiplied like a number. A convex mixed-integer model without a least value was certified at its first point.
     A small linear model was certified at -19.922 where the optimum is -19.963: the presolve of a MILP rounded
     `coefficient * bound` when it summed up a row, and not when the bound moved. That could happen with bounds from 1e12 on,
-    also explicit ones.
+    also explicit ones. The bound of a node from its objective and the learned conflicts had the same rounding.
   - A variable declared without bounds in Python has 9.999e19 as its bound, and the solver took that for a side of its
     box. The rules for open boxes did not apply, so `Model.solve()` was weaker than `discopt-solver` on the same model as a file.
   - Such a box was split in its middle, at 5e19, where no relaxation says anything. The split now moves out from the
@@ -198,7 +198,7 @@ The release procedure that produces these entries is documented in
   - A search whose best point is past every bound it could prove ends as `unresolved`, not at the time limit.
   - `DISCOPT_OPEN_DEFAULT_BOUNDS=0` and `DISCOPT_LEVEL_BOX=0` turn the second and the fifth of these off.
 
-  Of 400 MINLPLib models with an open side, `Model.solve()` proves 252 in 3 s where it proved 213, and none of the values or bounds was wrong.
+  Of 400 MINLPLib models with an open side, `Model.solve()` proves 252 in 3 s where it proved 209, and none of the values or bounds was wrong.
 - **What an adversarial round found in the debugger.** Names with control characters in a model reached the terminal
   as they were. In the Python debugger, malformed JSON lines could end the solve. The MCP sessions took lines of any length,
   and `diagnose` could give an average distance of `nan`. All are fixed, with a test each.
