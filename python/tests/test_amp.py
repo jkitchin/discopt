@@ -2340,6 +2340,53 @@ def test_build_fixed_integer_bounds_clamps_to_integer_domain():
     assert nlp_ub[0] == pytest.approx(2.0)
 
 
+def test_select_best_nlp_candidate_respects_deadline(monkeypatch):
+    """Candidate NLP retries should stop when the remaining wall-clock budget is exhausted."""
+    from discopt.solvers import amp as amp_mod
+
+    remaining_limits = []
+    fake_clock = iter([0.0, 0.4, 0.7])
+
+    monkeypatch.setattr(amp_mod.time, "perf_counter", lambda: next(fake_clock))
+    monkeypatch.setattr(
+        amp_mod,
+        "_solve_nlp_subproblem",
+        lambda evaluator, x0, lb, ub, nlp_solver, time_limit=None: (
+            remaining_limits.append(time_limit) or (np.asarray(x0, dtype=np.float64), 1.0)
+        ),
+    )
+    monkeypatch.setattr(
+        amp_mod,
+        "_check_constraints_with_evaluator",
+        lambda *args, **kwargs: True,
+    )
+
+    m = _make_circle()
+    candidates = [
+        np.array([1.0, 1.0], dtype=np.float64),
+        np.array([0.9, 1.1], dtype=np.float64),
+        np.array([0.8, 1.2], dtype=np.float64),
+    ]
+
+    x_best, obj_best = amp_mod._select_best_nlp_candidate(
+        candidates,
+        m,
+        evaluator=SimpleNamespace(n_constraints=0),
+        flat_lb=np.array([0.0, 0.0], dtype=np.float64),
+        flat_ub=np.array([2.0, 2.0], dtype=np.float64),
+        constraint_lb=np.array([], dtype=np.float64),
+        constraint_ub=np.array([], dtype=np.float64),
+        nlp_solver="ipm",
+        deadline=0.6,
+    )
+
+    assert x_best is not None
+    assert obj_best == pytest.approx(1.0)
+    assert len(remaining_limits) == 2
+    assert remaining_limits[0] == pytest.approx(0.6)
+    assert remaining_limits[1] == pytest.approx(0.2)
+
+
 def test_best_nlp_candidate_chooses_lowest_feasible_objective(monkeypatch):
     """Integer rounding fallback should keep the best feasible NLP candidate."""
     from discopt.solvers import amp as amp_mod

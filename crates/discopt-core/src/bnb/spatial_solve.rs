@@ -664,12 +664,24 @@ pub struct Solution {
     pub solutions: usize,
     /// The bound before the first branch, where the method keeps it.
     pub root_bound: Option<f64>,
+    /// When `root_bound` was known. Read it by [`Self::root_time`]: what withdraws the bound
+    /// leaves this.
+    pub root_at: Option<Instant>,
     /// How the MILP engine proved that a linear model has no point: `"presolve"`, `"root"`
     /// or `"tree_exhausted"`.
     pub infeasible_how: Option<&'static str>,
     /// A method that called the model infeasible, against a point that passed [`PointCheck`].
     /// The answer is withdrawn. Unless the point only passes by a tolerance, the proof was wrong.
     pub refuted: Option<SolveMethod>,
+}
+
+impl Solution {
+    /// The time from `began` until [`Self::root_bound`] was known, `None` without one.
+    pub fn root_time(&self, began: Instant) -> Option<Duration> {
+        self.root_bound
+            .and(self.root_at)
+            .map(|at| at.duration_since(began))
+    }
 }
 
 /// How well a tidy point keeps the rows and bounds: a tenth of what is allowed.
@@ -2062,6 +2074,7 @@ pub fn first_point(
         local_improvements: counts.1,
         local_iterations: counts.2,
         root_bound: None,
+        root_at: None,
         infeasible_how: None,
         refuted: None,
         solutions: points.count,
@@ -2135,6 +2148,7 @@ fn search_spatial(
             local_improvements: 0,
             local_iterations: 0,
             root_bound: None,
+            root_at: None,
             infeasible_how: None,
             refuted: None,
         });
@@ -2293,6 +2307,7 @@ fn search_spatial(
     };
     let tree = debug::tree();
     debug::takes_steering();
+    let began = Instant::now();
     let r = solve_spatial_tree_recorded(
         &build.spec,
         &config,
@@ -2368,6 +2383,7 @@ fn search_spatial(
         local_improvements,
         local_iterations,
         root_bound: root,
+        root_at: Some(began + Duration::from_secs_f64(r.root_time_s)),
         infeasible_how: None,
         refuted: None,
         solutions,

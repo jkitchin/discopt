@@ -674,6 +674,7 @@ fn sampled(model: &ModelRepr, opts: &SolveOptions, how: &How) -> Result<Solution
         local_improvements: 0,
         local_iterations: 0,
         root_bound: None,
+        root_at: None,
         infeasible_how: None,
         refuted: None,
     })

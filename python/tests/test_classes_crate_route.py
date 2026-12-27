@@ -11,6 +11,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import discopt.modeling as dm
@@ -259,6 +260,44 @@ def test_the_root_bound_of_a_spatial_search_is_there(crate):
     r = _nonconvex().solve(time_limit=30)
     assert crate == [("spatial", "optimal")]
     assert r.root_bound <= r.bound + 1e-9 and r.root_gap >= 0.0
+
+
+@needs_crate
+@pytest.mark.parametrize("engine", [None, "rust"])
+@pytest.mark.parametrize("sense", ["min", "max"])
+@pytest.mark.parametrize(
+    "build, which",
+    [
+        (lambda sense: _milp(sense), "linear"),
+        (lambda sense: _convex(), "convex"),
+        (lambda sense: _continuous(sense), "continuous"),
+        (lambda sense: _geometric(sense), "geometric"),
+        (lambda sense: _nonconvex(sense), "spatial"),
+    ],
+    ids=["linear", "convex", "continuous", "geometric", "spatial"],
+)
+def test_the_time_of_the_root_is_there(crate, monkeypatch, build, which, sense, engine):
+    monkeypatch.setenv(f"DISCOPT_{which.upper()}_CRATE", "1")
+    r = build(sense).solve(time_limit=30, solver=engine)
+    assert r.gap_certified and crate == ([] if engine else [(which, "optimal")])
+    sign = objective_sense_sign(build(sense))
+    assert sign * r.root_bound <= sign * r.bound <= sign * r.objective
+    assert r.root_gap >= 0.0
+    assert 0.0 < r.root_time <= r.wall_time
+
+
+@needs_crate
+def test_the_time_of_the_root_counts_from_the_start_of_the_solve(crate, monkeypatch):
+    """The crate is asked for a convex method first, which takes a while and has none."""
+
+    def slow(*args, **kwargs):
+        time.sleep(0.3)
+
+    monkeypatch.setenv("DISCOPT_CONVEX_CRATE", "1")
+    monkeypatch.setattr(_rust, "solve_if_convex_py", slow)
+    r = _nonconvex().solve(time_limit=30)
+    assert crate == [("convex", None), ("spatial", "optimal")]
+    assert 0.3 <= r.root_time <= r.wall_time
 
 
 @needs_crate
@@ -996,6 +1035,7 @@ def _faked(monkeypatch, **answer):
         "objective": None,
         "bound": None,
         "root_bound": None,
+        "root_time_s": None,
         "nodes": 1,
         "local_calls": 0,
         "rejected_points": 0,

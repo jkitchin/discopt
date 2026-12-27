@@ -535,6 +535,9 @@ impl<'a> ProvenConvex<'a> {
 /// A cut's atom, columns and rounded slopes.
 type CutKey = (usize, Vec<(usize, i64)>);
 
+/// A bound that holds before any branching, in the MILP's units, and when it was known.
+pub(super) type Root = Option<(f64, Instant)>;
+
 pub(super) struct State<'a> {
     /// Judges every point on the model and keeps the best, in the MILP's units.
     pub(super) points: Points<'a>,
@@ -863,21 +866,27 @@ impl<'a> Master<'_, 'a> {
 
     fn run(&self, opts: &SolveOptions) -> Solution {
         // The bound of one NLP ends most models without integers.
-        let first = self.multiplier_bound();
-        let mut bound = first.unwrap_or(f64::NEG_INFINITY);
+        let first = self.multiplier_bound().map(|b| (b, Instant::now()));
+        let mut bound = first.map_or(f64::NEG_INFINITY, |(b, _)| b);
         if self.settled(bound) {
             let mut st = self.lock();
-            return self.answer(&mut st, SolveStatus::Optimal, first, first, 0);
+            return self.answer(&mut st, SolveStatus::Optimal, Some(bound), first, 0);
         }
         if opts.max_nodes == 0 && self.convex.integer.is_empty() {
             // The caller has another method for what this one does not close.
             let mut st = self.lock();
-            return self.answer(&mut st, SolveStatus::NodeLimit, first, first, 0);
+            return self.answer(
+                &mut st,
+                SolveStatus::NodeLimit,
+                first.map(|(b, _)| b),
+                first,
+                0,
+            );
         }
         self.root(opts);
         let mut root = None;
         let (mut nodes, mut infeasible) = (0, false);
-        let search = |bound: &mut f64, root: &mut Option<f64>, nodes: &mut usize| {
+        let search = |bound: &mut f64, root: &mut Root, nodes: &mut usize| {
             let mut opts = opts.clone();
             opts.max_nodes = opts.max_nodes.saturating_sub(*nodes);
             let _tree = debug::tree();
@@ -888,13 +897,13 @@ impl<'a> Master<'_, 'a> {
             }
             if res.bound.is_finite() {
                 *bound = bound.max(res.bound);
-                *root = root.or_else(|| res.proved_root_bound());
+                *root = root.or_else(|| res.proved_root());
             }
             false
         };
         let mut done = false;
         if let Some(end) = self.begin(opts) {
-            (bound, nodes, root) = (bound.max(end.bound), end.nodes, end.root_bound);
+            (bound, nodes, root) = (bound.max(end.bound), end.nodes, end.root);
             infeasible = end.infeasible;
             done = infeasible || self.settled(bound);
         }
@@ -911,7 +920,7 @@ impl<'a> Master<'_, 'a> {
         if open(infeasible, bound, nodes) {
             let end = self.finish(opts, bound, nodes);
             (bound, nodes) = (bound.max(end.bound), nodes + end.nodes);
-            root = root.or(end.root_bound);
+            root = root.or(end.root);
             infeasible = end.infeasible;
             if gone && open(infeasible, bound, nodes) {
                 // Nothing new came of the plain solves. The tree can cut off a choice of the
@@ -990,7 +999,7 @@ impl<'a> Master<'_, 'a> {
         st: &mut State,
         status: SolveStatus,
         bound: Option<f64>,
-        root: Option<f64>,
+        root: Root,
         nodes: usize,
     ) -> Solution {
         let value = st.points.value();
@@ -1009,7 +1018,8 @@ impl<'a> Master<'_, 'a> {
             local_improvements: st.search.as_ref().map_or(0, |s| s.improvements),
             local_iterations: st.search.as_ref().map_or(0, |s| s.solver.iterations()),
             solutions: st.points.count,
-            root_bound: root.map(own),
+            root_bound: root.map(|(b, _)| own(b)),
+            root_at: root.map(|(_, at)| at),
             infeasible_how: None,
             refuted: None,
         }

@@ -259,9 +259,13 @@ def test_a_derivative_build_that_cannot_end_in_time_is_not_started(monkeypatch):
 
 
 def test_the_dense_model_is_refused_at_once(monkeypatch):
+    """The limit leaves time for all that comes before the derivatives: 0.5 s, and over 1 s,
+    the limit this had, on CI's coverage lane."""
     import pounce
+    from discopt import _tape_build_cost
 
-    build, sizes = pounce.build_nl_problem, []
+    build, sizes, rates = pounce.build_nl_problem, [], []
+    measure = _tape_build_cost._seconds_per_square
 
     def small_only(n, *args, **kwargs):
         sizes.append(n)
@@ -269,10 +273,17 @@ def test_the_dense_model_is_refused_at_once(monkeypatch):
             raise RuntimeError("the build of the dense model has started")
         return build(n, *args, **kwargs)
 
+    def at_least(module):
+        rates.append(measure(module))
+        return max(rates[-1], 6e-8)  # a fast machine would have the time
+
     monkeypatch.setattr(pounce, "build_nl_problem", small_only)
-    r = _dense_exp().solve(time_limit=1)
-    assert max(sizes) == 200  # the measurement of the machine's speed
-    assert r.status == "time_limit" and "no engine ran" in r.algorithm_route
+    monkeypatch.setattr(_tape_build_cost, "_seconds_per_square", at_least)
+    begun = time.perf_counter()
+    r = _dense_exp().solve(time_limit=10)
+    assert time.perf_counter() - begun < 10  # and it does not wait for the limit
+    assert max(sizes) == 200 and max(rates) > 0  # the machine's speed was measured
+    assert r.status == "time_limit" and "derivative set-up" in r.algorithm_route
 
 
 @pytest.mark.parametrize("power", ["square", "product"])

@@ -36,6 +36,12 @@ import discopt.modeling as dm
 import pytest
 from discopt.modeling.core import _lp_spatial_fallback_enabled
 
+#: The seconds that may pass between the solve reading its clock and a test reading its own,
+#: which counts as an overrun here. 1.09 to 1.39 ms on CI's coverage lane, against a tolerance
+#: of 1 ms before, and more where the process is not running. The overruns tested are 0.5 s
+#: and longer.
+_BETWEEN = 0.1
+
 
 @pytest.fixture
 def fb(monkeypatch):
@@ -189,15 +195,13 @@ def test_fallback_budget_never_runs_past_the_callers_time_limit(fb, monkeypatch)
 
     monkeypatch.setattr(solver_mod, "solve_model", overrunning_primary)
     monkeypatch.setattr(lsb, "solve_lp_spatial_bb", recording_engine)
-    # Build before reading the clock: the solve's own clock starts at its entry, so
-    # a model built inside the timed window shifts the grant later by the build
-    # time -- up to 1.4 ms measured under coverage, past the 1 ms tolerance.
+    # Build before reading the clock: the solve's own clock starts at its entry.
     model = _pure_integer_min()
     t_start[0] = time.perf_counter()
     model.solve(time_limit=t_limit)
     assert len(granted) == 1, "the fallback never ran: the probe measured nothing"
     budget, at = granted[0]
-    assert at + budget <= t_start[0] + t_limit + 1e-3
+    assert at + budget <= t_start[0] + t_limit + _BETWEEN
 
 
 def test_solve_clock_starts_before_the_solve_decorators(fb, monkeypatch):
@@ -245,7 +249,7 @@ def test_solve_clock_starts_before_the_solve_decorators(fb, monkeypatch):
     model.solve(time_limit=t_limit)
     assert len(granted) == 1, "the fallback never ran: the probe measured nothing"
     budget, at = granted[0]
-    assert at + budget <= t_start[0] + t_limit + 1e-3
+    assert at + budget <= t_start[0] + t_limit + _BETWEEN
 
 
 def test_nested_unwrapped_solve_starts_its_own_clock():
@@ -299,7 +303,7 @@ def test_engine_budget_clock_starts_at_entry(monkeypatch):
     t_entry = time.perf_counter()
     lsb.solve_lp_spatial_bb(model, time_limit=2.0)
     assert len(seen) == 1 and seen[0] is not None, "the engine never built: nothing measured"
-    assert seen[0] <= t_entry + 2.0 + 1e-3
+    assert seen[0] <= t_entry + 2.0 + _BETWEEN
 
 
 def test_the_route_names_the_fallback_when_it_answers(fb, monkeypatch):
