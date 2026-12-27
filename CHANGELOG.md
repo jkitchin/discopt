@@ -232,7 +232,7 @@ The release procedure that produces these entries is documented in
   - *`abs`, `max` and `min`.* Local solves do not converge at a kink, so a convex model with such terms ended in
     a spatial search: 6 to 12 s for a lasso of five variables, or no certificate. Such terms are now written as linear rows
     where that is exact. Of 160 random models 159 instead of 137 are certified within 10 s, in 31 instead of 670 s.
-    `DISCOPT_CONVEX_SMOOTH_EPIGRAPH=0` gives the older form.
+    This is an exact form and no smoothing. `DISCOPT_KINK_EPIGRAPH=0` gives the older one.
   - *Multipliers.* A solve lost all of them when `add_linear_constraints` rows stood beside other rows, or when a
     kink lay at the solution.
   - *What `dm.stack` returns* was refused by `dm.sum`, `dm.prod`, `dm.norm`, `dm.maximum`, `dm.minimum` and all functions of

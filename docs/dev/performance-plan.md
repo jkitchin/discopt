@@ -32599,7 +32599,7 @@ Before the budgets of section 272 `tricp` and `kall_diffcircles_10` were proved 
 
 The full corpus was not run again, so the number of models that SCIP proves and discopt does not is still the 75 of `86e3903`. The panel of 274.3 was not repeated after the rebase on `fafc96c` (#2934), which changes the routes of LPs and geometric programs; the 24 and the tests were.
 
-## 275. Terms with kinks are solved as smooth ones (2026-12-27)
+## 275. Terms with kinks are solved in their epigraph form (2026-12-27)
 
 Adversarial testing found convex models with `abs`, `max` or `min` that took 6 to 12 s, or ended without a certificate, for want of a local solve that converges. `sum((A x - b)**2) + 3 sum(|x|)` over five or six variables is one.
 
@@ -32609,7 +32609,7 @@ proven convex, and its relaxation is weak.
 
 **What changed.**
 
-- *Python, continuous and convex* (`DISCOPT_CONVEX_SMOOTH_EPIGRAPH`, default ON). `solver.py::_smooth_convex_solve` solves the model that `nonsmooth.epigraph` makes, with `t >= u, t >= -u` for `|u|`, and checks the point on the model as given.
+- *Python, continuous and convex* (`DISCOPT_KINK_EPIGRAPH`, default ON). `solver.py::_kink_epigraph_solve` solves the model that `nonsmooth.epigraph` makes, with `t >= u, t >= -u` for `|u|`, and checks the point on the model as given.
   It answers only if every such term lifts and the lifted model is itself proven convex. The rows of `|x**2|` would not be. `nonsmooth.epigraph` now also lifts within functions that rise (`exp(|u|)`, `(|u| + 1)**3`) and the norms 1 and infinity.
 - *Multipliers at an incumbent* come from the same form.
 - *Crate, local solves* (`kinks.rs`). A kink in a position where it is wanted small, or large for `min`, gets a column and its rows in the local solver's copy of the model. This changes points only, which are judged on the model as before.
@@ -32629,7 +32629,7 @@ product) is open on both sides.
 
 The table is from before #2934 made one local solve of the crate the first route of a continuous convex model (section 269). That solve gives its point with such terms too, and the bound from its multipliers where the kinks do not hold the solution. Where they do it leaves the model open and the Python route above answers. The 160 models again after that merge: 159 certified in 37 s beside a test run, the same one open.
 
-**The switch, and nonconvex models.** `DISCOPT_CONVEX_SMOOTH_EPIGRAPH=0` turns the form off on both sides, the crate's included, so the two can be compared in one build. The rewrite of the crate also reaches its nonconvex search, for which the panel above has one kind in five. So 160 more were made with a sine, a product of variables, and a `max` and a `min` whose pieces are themselves not convex, in the objective or in two rows. Limit 10 s, one build, both sides beside other work:
+**The switch, and nonconvex models.** `DISCOPT_KINK_EPIGRAPH=0` turns the form off on both sides, the crate's included, so the two can be compared in one build. The rewrite of the crate also reaches its nonconvex search, for which the panel above has one kind in five. So 160 more were made with a sine, a product of variables, and a `max` and a `min` whose pieces are themselves not convex, in the objective or in two rows. Limit 10 s, one build, both sides beside other work:
 
 | | certified, on | certified, off | wall, on, s | wall, off, s | median, on, s | median, off, s |
 |---|---|---|---|---|---|---|

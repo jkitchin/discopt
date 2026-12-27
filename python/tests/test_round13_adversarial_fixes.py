@@ -751,12 +751,12 @@ def test_a_long_sum_with_kinks_is_solved():
     assert r.objective == pytest.approx(900.0, abs=1e-4)  # 3/4 for each, at 1/2
 
 
-def test_the_smooth_form_can_be_switched_off(monkeypatch):
+def test_the_epigraph_form_can_be_switched_off(monkeypatch):
     m = dm.Model("off")
     x = m.continuous("x", lb=-3, ub=3)
     m.minimize((x - 0.3) ** 2 + dm.abs(x))
     on = m.solve(time_limit=60)
-    monkeypatch.setenv("DISCOPT_CONVEX_SMOOTH_EPIGRAPH", "0")
+    monkeypatch.setenv("DISCOPT_KINK_EPIGRAPH", "0")
     # The route is under test. To the end it takes 11 s: the next test has a value from it.
     off = m.solve(time_limit=1)
     assert on.algorithm_route.startswith("convex-nlp")
@@ -771,7 +771,7 @@ def test_the_columns_of_the_crate_can_be_switched_off(monkeypatch):
     x = m.continuous("x", lb=-1, ub=2)
     m.minimize(dm.maximum(x**2, dm.exp(-x)))
     on = m.solve(time_limit=60, solver="rust")
-    monkeypatch.setenv("DISCOPT_CONVEX_SMOOTH_EPIGRAPH", "0")
+    monkeypatch.setenv("DISCOPT_KINK_EPIGRAPH", "0")
     off = m.solve(time_limit=60, solver="rust")
     assert on.algorithm_route.endswith("convex") and not off.algorithm_route.endswith("convex")
     assert on.status == off.status == "optimal"

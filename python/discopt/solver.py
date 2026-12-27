@@ -27275,7 +27275,7 @@ def solve_model(
         _declare_route(
             f"convex-nlp: single {nlp_solver} NLP solve (continuous model proved convex)"
         )
-        smooth = _smooth_convex_solve(
+        smooth = _kink_epigraph_solve(
             model,
             time_limit,
             t_start,
@@ -38490,16 +38490,18 @@ def _convex_norm_slices_enabled() -> bool:
     return _env_flag("DISCOPT_CONVEX_NORM_SLICES", default=True)
 
 
-def _smooth_epigraph_enabled() -> bool:
-    """``DISCOPT_CONVEX_SMOOTH_EPIGRAPH`` (default ON, ``=0`` opts out):
-    :func:`_smooth_convex_solve`, and the same form for the multipliers at an incumbent.
+def _kink_epigraph_enabled() -> bool:
+    """``DISCOPT_KINK_EPIGRAPH`` (default ON, ``=0`` opts out): ``abs``, ``max`` and ``min``
+    as a column and linear rows, ``t >= x, t >= -x`` for ``|x|``, where that is exact.
+    Nothing is approximated. :func:`_kink_epigraph_solve` solves that form, and the
+    multipliers at an incumbent come from it.
     The Rust solver reads it too, for the columns of ``crates/discopt-solver/src/kinks.rs``.
     ``=0`` is the path before: the NLP on the model with its kinks, then the spatial search.
     Measurement: performance-plan.md section 275."""
-    return _env_flag("DISCOPT_CONVEX_SMOOTH_EPIGRAPH", default=True)
+    return _env_flag("DISCOPT_KINK_EPIGRAPH", default=True)
 
 
-def _smooth_convex_solve(
+def _kink_epigraph_solve(
     model: Model,
     time_limit: float,
     t_start: float,
@@ -38510,7 +38512,7 @@ def _smooth_convex_solve(
     gap_tolerance: float,
     abs_gap_tol: Optional[float],
 ) -> Optional[SolveResult]:
-    """Solve a convex continuous model with ``abs``, ``max`` or ``min`` as a smooth one.
+    """Solve a convex continuous model with ``abs``, ``max`` or ``min`` in its epigraph form.
 
     An interior-point solve does not converge to a minimizer at a kink: a lasso of six
     variables took its 3,000 iterations 15 times over. ``nonsmooth.epigraph`` replaces
@@ -38521,7 +38523,7 @@ def _smooth_convex_solve(
     lifts, the lifted model is itself proved convex (``max(x**2, -x)`` is, but
     ``abs(x**2)`` gives the row ``-x**2 <= t``) and the solve ends certified.
     """
-    if not _smooth_epigraph_enabled():
+    if not _kink_epigraph_enabled():
         return None
     from discopt._relax.nonsmooth_lift import complete_lifted_point, source_duals
     from discopt.solvers.mip_nlp import _unlift_result
@@ -38547,7 +38549,7 @@ def _smooth_convex_solve(
         abs_gap_tol=abs_gap_tol,
     )
     if result.status != "optimal":
-        logger.info("Convex NLP on the smooth epigraph form: %s", result.status)
+        logger.info("Convex NLP on the epigraph form: %s", result.status)
         return None
     duals = (result.constraint_duals, result.bound_duals_lower, result.bound_duals_upper)
     result = _unlift_result(
@@ -44263,7 +44265,7 @@ def _recover_nlp_duals_at_incumbent(
         # any multiplier we unpacked would be named after the wrong row (#941).
         return None, None, None
 
-    if _smooth_epigraph_enabled() and getattr(model, "_nsl_source_model", None) is None:
+    if _kink_epigraph_enabled() and getattr(model, "_nsl_source_model", None) is None:
         # At a kink the re-solve ran to its iteration limit, 0.6 s for three variables, and
         # its multipliers were those of no solution.
         from discopt._relax.nonsmooth_lift import complete_lifted_point, source_duals

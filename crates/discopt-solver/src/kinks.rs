@@ -19,7 +19,7 @@
 //! a value everywhere, so that `t` can be moved to the node's own value: a point of either
 //! model is one of the other, with the same objective or a better one.
 //!
-//! `DISCOPT_CONVEX_SMOOTH_EPIGRAPH=0` leaves all of them as they are ([`enabled`]).
+//! `DISCOPT_KINK_EPIGRAPH=0` leaves all of them as they are ([`enabled`]).
 
 use crate::logic::{implied_bounds, ROOM};
 use crate::model::{add_column, VarData};
@@ -174,7 +174,7 @@ pub(crate) fn as_columns(
 /// The switch of the Python side for the same form, default on. Its measurement is in
 /// `docs/dev/performance-plan.md`, section 275.
 fn enabled() -> bool {
-    match std::env::var("DISCOPT_CONVEX_SMOOTH_EPIGRAPH") {
+    match std::env::var("DISCOPT_KINK_EPIGRAPH") {
         Err(_) => true,
         Ok(v) => !matches!(
             v.trim().to_ascii_lowercase().as_str(),
