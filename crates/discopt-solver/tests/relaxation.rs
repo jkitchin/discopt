@@ -441,3 +441,63 @@ fn an_end_whose_rows_cancel_is_found_at_the_root() {
     assert!((value - 1.0000046575934).abs() < 1e-8, "{value}");
     assert!(bound <= value && value - bound < 1e-6, "{bound}");
 }
+
+/// `min x - z^2` with `z x <= 3` and `x` free goes down without end. The search held a point
+/// worth -1e20 after a few nodes and went on for as long as it had, though no number past 1e20
+/// is a bound to its linear programs. A finite side as far out as 9.9e19 still has its bound.
+#[test]
+fn a_search_ends_where_no_bound_can_follow_its_point() {
+    let solve = |low: f64| {
+        let mut m = Model::new();
+        let x = m.add_var(Continuous, low, INF).unwrap();
+        let z = m.add_var(Continuous, -2.0, 2.0).unwrap();
+        m.add_constraint(-INF, z * x, 3.0).unwrap();
+        m.set_objective(Minimize, x - z * z).unwrap();
+        m.set_option("max_nodes", 50_000).unwrap();
+        m.solve().unwrap()
+    };
+    let out = solve(-INF);
+    assert_eq!(out.status, SolveStatus::Unresolved);
+    assert!(out.objective.unwrap() <= -1e19 && out.bound.is_none());
+    assert!(out.nodes < 1000, "{}", out.nodes);
+    let out = solve(-9.9e19);
+    assert_eq!(out.status, SolveStatus::Optimal);
+    assert!((out.bound.unwrap() / -9.9e19 - 1.0).abs() < 1e-6);
+}
+
+/// `min x` with `0.2 x^4 >= 1` has no least value. A row of the linear program that holds `x`
+/// with a coefficient of 1e-6 had its slack capped at `1e-6 * 1e20`, the marker of an open
+/// side read as a number, and -1e14 was the proven optimum.
+#[test]
+fn an_open_side_scaled_by_a_small_coefficient_is_still_open() {
+    for (least, curved) in [(1.0, false), (1.0, true), (-3.0, true)] {
+        let mut m = Model::new();
+        let x = m.add_var(Continuous, -INF, INF).unwrap();
+        let y = m.add_var(Continuous, -INF, INF).unwrap();
+        m.add_constraint(least, 0.2 * x.pow(4.0), INF).unwrap();
+        let bowl = if curved { 1.0 } else { 0.0 };
+        m.set_objective(Minimize, x + bowl * y.pow(2.0)).unwrap();
+        m.set_option("max_nodes", 2_000).unwrap();
+        let out = m.solve().unwrap();
+        assert_eq!(out.status, SolveStatus::Unresolved, "{out:?}");
+        assert!(out.objective.unwrap() < -1e18 && out.bound.is_none());
+    }
+}
+
+/// No tangent holds over a column without sides unless its slope is exact: this bowl ran to the
+/// limit. The points as good as the first one have a box, and in it there are tangents.
+#[test]
+fn a_convex_model_without_bounds_is_settled_at_the_root() {
+    for far in [0.0, 1e3, -1e5] {
+        let mut m = Model::new();
+        let b = m.add_var(Binary, 0.0, 1.0).unwrap();
+        let x = m.add_var(Continuous, -INF, INF).unwrap();
+        let bowl = 0.3 * (x - b - far).pow(2.0) - 0.52 * (x - far);
+        m.set_objective(Minimize, bowl).unwrap();
+        m.set_option("max_nodes", 2_000).unwrap();
+        let out = m.solve().unwrap();
+        assert_eq!(out.status, SolveStatus::Optimal, "{far}: {out:?}");
+        assert!((out.objective.unwrap() + 0.52 + 0.52 * 0.52 / 1.2).abs() < 1e-4);
+        assert!(out.nodes <= 10, "{far}: {}", out.nodes);
+    }
+}

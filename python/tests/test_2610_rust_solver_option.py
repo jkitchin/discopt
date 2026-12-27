@@ -102,6 +102,80 @@ def test_a_default_bound_is_no_bound(tmp_path):
 
 
 @built
+@pytest.mark.parametrize("options", [{}, {"solver": "rust"}])
+def test_no_wrong_proof_without_bounds(options):
+    """A side of 9.999e19 is no number for the linear programs of a MILP: this one was certified
+    at -19.922. Read as none, it left a second wrong proof: the point of a convex model without
+    an end was "optimal", because no other one was found that is better."""
+    m = dm.Model("linear")
+    b, x = m.binary("b"), m.continuous("x", lb=0)
+    y, z = m.continuous("y", ub=5), m.continuous("z")
+    m.subject_to(0.5 * b + 1.8 * x <= 5.32)
+    m.subject_to(0.12 * b + 2.8 * y - 2.96 * z >= 0.95)
+    m.subject_to(1.31 * x - 2.25 * z <= -2.4)
+    m.minimize(-1.7 * y - 0.21 * x - 2.45 * z)
+    r = m.solve(**options)
+    assert r.status == "optimal" and r.gap_certified
+    assert r.objective == pytest.approx(-19.963177927927926, abs=1e-6)
+    assert r.bound == pytest.approx(r.objective, abs=1e-6)
+
+    m = dm.Model("endless")
+    b, x = m.binary("b"), m.continuous("x")
+    y, z = m.continuous("y", ub=5), m.continuous("z")
+    m.minimize(dm.exp(0.3 * z) + 0.96 * z - 2.5 * y)
+    r = m.solve(time_limit=20, **options)
+    assert r.status != "optimal" and not r.gap_certified and r.bound is None
+    assert r.wall_time < 10
+
+
+@built
+@pytest.mark.parametrize("options", [{}, {"solver": "rust"}])
+def test_no_least_value_at_a_scaled_marker(options):
+    """The slack of a row with ``1e-6 x`` ended at ``1e-6 * 1e20``: the marker of an open side,
+    scaled, is an ordinary number, and -1e14 was the certified least ``x`` of this model."""
+    m = dm.Model("quartic")
+    x, y = m.continuous("x"), m.continuous("y")
+    m.subject_to(0.2 * x**4 >= 1)
+    m.minimize(x + y**2)
+    r = m.solve(time_limit=20, **options)
+    assert r.status != "optimal" and not r.gap_certified and r.bound is None
+
+
+@built
+@pytest.mark.parametrize("options", [{}, {"solver": "rust"}])
+def test_convex_models_without_bounds_are_settled_at_the_root(options):
+    """No tangent holds over a column without sides unless its slope is exact, so these ran to
+    the limit. The points as good as the first one have a box, and in it there are tangents."""
+    m = dm.Model("one")
+    b, x = m.binary("b"), m.continuous("x")
+    m.minimize(0.3 * (x - b) ** 2 - 0.52 * x)
+    n = dm.Model("three")
+    c, y = n.binary("c", shape=(3,)), n.continuous("y", shape=(3,))
+    n.subject_to(dm.sum(c) == 1)
+    n.minimize(dm.sum((y - c) ** 2) + 0.1 * dm.sum(y))
+    for model, value in ((m, -0.52 - 0.52**2 / 1.2), (n, 0.1 - 3 * 0.05**2)):
+        r = model.solve(time_limit=20, **options)
+        assert r.status == "optimal" and r.gap_certified
+        assert r.objective == pytest.approx(value, abs=1e-5)
+        assert r.node_count <= 10
+
+
+@built
+def test_rows_still_bound_a_variable_from_its_default_bound():
+    """``1.93 y^2 <= 5.1 - 1.77 y`` says nothing term by term where ``y`` has no lower side. From
+    -9.999e19 it gives -1e10, then -1e5, and so on until no point is left. With that side dropped
+    for good the search did not see it, and raised over the size of its own numbers."""
+    m = dm.Model("crossed")
+    x, y = m.continuous("x"), m.continuous("y")
+    m.subject_to(0.3 * (y - x) ** 2 + dm.exp(0.3 * x) - 1.35 * x + 2.3 <= 0)
+    m.subject_to(1.93 * y**2 + 1.77 * y <= 5.1)
+    m.minimize(1.57 * y + 0.21 * x**2 - 2.41 * x)
+    for options in ({}, {"solver": "rust"}):
+        r = m.solve(time_limit=30, **options)
+        assert r.status == "infeasible", options
+
+
+@built
 def test_a_python_function_is_refused():
     """The documented error; it was a ``TypeError`` about an "expression type"."""
     m = dm.Model()

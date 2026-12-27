@@ -426,7 +426,7 @@ mod tests {
             let s = prove_convex(&m, None)
                 .unwrap()
                 .expect("convex")
-                .with_master(&opts, None, None, |master| {
+                .with_master(&opts, None, None, true, |master| {
                     master.root(&opts);
                     let first = master.begin(&opts);
                     let end = master.finish(&opts, f64::NEG_INFINITY, 0);
@@ -463,7 +463,7 @@ mod tests {
         prove_convex(&m, None)
             .unwrap()
             .expect("convex")
-            .with_master(&opts, None, None, |master| {
+            .with_master(&opts, None, None, true, |master| {
                 let end = master.finish(&opts, f64::NEG_INFINITY, 0);
                 assert!(end.nodes > 0);
                 let mut st = master.lock();
@@ -490,7 +490,7 @@ mod tests {
             prove_convex(m, None)
                 .unwrap()
                 .expect("convex")
-                .with_master(&opts, None, None, |master| {
+                .with_master(&opts, None, None, true, |master| {
                     let end = master.finish(&opts, f64::NEG_INFINITY, 0);
                     seen = Some((end.infeasible, end.nodes));
                     let mut st = master.lock();
