@@ -32651,4 +32651,6 @@ The table is from before #2934 made one local solve of the crate the first route
 
 Of 60 random models with other composites, 6 were certified with the terms written out and open at 10 s with the name.
 
+The table is from before #2925 (section 274) changed the search. After it the three rows of `n = 5` take 10,887, 17,349 and 2,001 nodes (5.4, 12.5 and 1.9 s), with the name and without it.
+
 The crate now gets the model in both cases, so a named term is the same search, node for node, as its definition. The claim that the name reduces the node count (1.1x to 1.5x, in the docstring of `test_1248_register_function.py`) holds for the Python tree at `n = 1` in two of four rows. Whether an envelope of the whole composite would help inside the crate was not measured.
