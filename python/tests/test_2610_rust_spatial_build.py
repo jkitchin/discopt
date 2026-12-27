@@ -5,7 +5,8 @@ quotients, powers and functions into the kernel's input with no Python.
 Two independent checks:
 
 * it equals what ``_relax/spatial_producer.py`` builds on the same box, array for
-  array, so a run from Rust searches the problem ``Model.solve()`` searches;
+  array but for a few tighter column ranges, so a run from Rust searches the problem
+  ``Model.solve()`` searches;
 * with the lifted columns filled in from their descriptors, its cost and rows take the
   model's own values at random points. This one does not use the Python builder.
 
@@ -153,6 +154,14 @@ def test_equals_the_python_producer(name):
             assert np.all(inside >= -1e-12 * (1 + np.abs(py[side])))
             assert np.sum(inside > 1e-9) <= 1
             py[side] = rs[side].copy()
+    # A power from 3 up over a box with 0 inside has its own lower end, where Python has that
+    # of the product of its factors: 0 and not -125 for ``x**4`` over ``[-1, 5]``.
+    powers = {"nested": 2, "open": 1}.get(name, 0)
+    if powers:
+        own, product = (np.asarray(s["global_lo"]) for s in (rs, py))
+        differs = own != product
+        assert np.sum(differs) == powers and np.all(own[differs] > product[differs])
+        py["global_lo"] = own.copy()
     # A power that is no integer goes through ``exp`` in these three.
     exp = name in ("ex1226", "ex14_1_9", "st_e36")
     assert _differing_keys(py, rs, exp) == []

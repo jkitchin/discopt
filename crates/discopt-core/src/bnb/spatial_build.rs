@@ -954,7 +954,18 @@ fn iv_pow(a: Iv, n: i32) -> Iv {
         return (1.0, 1.0);
     }
     if n != 2 {
-        return (1..n).fold(a, |r, _| iv_mul(r, a));
+        if a.0.is_nan() || a.1.is_nan() {
+            return EVERYTHING;
+        }
+        // Not the product of `n` intervals where 0 is inside, which has `[-3, 3]^4` in
+        // `[-81, 81]`: a term over variables without bounds had no lower bound at all then.
+        let of = |a: Iv| (1..n).fold(a, |r, _| iv_mul(r, a));
+        if n % 2 == 1 {
+            return (of((a.0, a.0)).0, of((a.1, a.1)).1);
+        }
+        let (lo, hi) = of(a);
+        let holds_zero = a.0 <= 0.0 && a.1 >= 0.0;
+        return (if holds_zero { 0.0 } else { lo.max(0.0) }, hi);
     }
     let (l2, h2) = (a.0 * a.0, a.1 * a.1);
     let lo = if a.0 <= 0.0 && a.1 >= 0.0 {
@@ -3142,6 +3153,42 @@ mod tests {
             }
         }
         assert!(compared > 3000, "{compared}");
+    }
+
+    /// The ends of a power are its values at an end of the box or at 0, up to rounding.
+    #[test]
+    fn a_whole_power_has_its_own_range() {
+        let inf = f64::INFINITY;
+        let boxes = [
+            (-3.0, 3.0),
+            (-2.0, 3.0),
+            (-3.0, 0.5),
+            (-inf, 2.0),
+            (-inf, inf),
+            (0.1, 7.0),
+            (-7.0, -0.1),
+            (0.0, 2.0),
+            (-2.0, 0.0),
+            (-1e-200, 1e-200),
+            (-1e200, 1e-3),
+        ];
+        let mut compared = 0;
+        for (lo, hi) in boxes {
+            for n in [2, 3, 4, 5, 6, 7, 8, 40] {
+                let (a, b) = (f64::powi(lo, n), f64::powi(hi, n));
+                let holds_zero = n % 2 == 0 && lo <= 0.0 && hi >= 0.0;
+                let least = if holds_zero { 0.0 } else { a.min(b) };
+                let (l, h) = iv_power((lo, hi), f64::from(n));
+                let near = |v: f64, w: f64| v == w || (v - w).abs() <= 1e-13 * w.abs() + 1e-300;
+                let largest = |v: f64| v.clamp(-f64::MAX, f64::MAX); // rounded inwards of inf
+                let told = format!("[{lo}, {hi}]^{n}: [{l}, {h}] for [{least}, {}]", a.max(b));
+                assert!(l <= least && a.max(b) <= h, "{told}");
+                assert!(near(largest(l), largest(least)), "{told}");
+                assert!(near(largest(h), largest(a.max(b))), "{told}");
+                compared += 1;
+            }
+        }
+        assert_eq!(compared, 88);
     }
 
     #[test]
