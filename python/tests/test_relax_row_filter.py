@@ -94,7 +94,8 @@ def test_hda_certifies_a_tight_bound_at_default(monkeypatch):
     """End-to-end at DEFAULT settings (#671 graduated the filter ON): hda's node
     LPs solve cleanly and the reported dual bound is the tight root-relaxation
     value (≈ −6.47e4 or better via branching) instead of candidate A's −1.80e10,
-    while staying sound."""
+    while staying sound. The Rust solver takes hda by default now; what the Python
+    tree's root LP certifies is in ``test_row_filter_loose_bound.py``."""
     monkeypatch.delenv(_FLAG, raising=False)  # rely on the graduated default (ON)
     r = dm.from_nl(os.path.join(_NL_DATA, "hda.nl")).solve(time_limit=60)
     assert r.bound is not None and math.isfinite(r.bound), f"no finite bound: {r.bound}"
@@ -105,25 +106,6 @@ def test_hda_certifies_a_tight_bound_at_default(monkeypatch):
     assert r.bound >= -7e4, f"bound {r.bound:.6g} not the tight root value"
 
 
-@pytest.mark.slow
-def test_hda_optout_restores_loose_candidate_a_floor(monkeypatch):
-    """The ``=0`` opt-out restores the legacy no-filter path: hda's ill-conditioned
-    root LP falls back to a looser bound than the filtered ``>= -7e4`` value above.
-    Proves the legacy path is intact and the graduated behavior is genuinely gated
-    (not hardcoded). Before #1229 that bound was candidate A's floor (≪ −1e7); the
-    #1229 ``dual_slack_basis`` fix lets the legacy path reach −141697 (measured),
-    still sound and still looser than the filtered root value."""
-    monkeypatch.setenv(_FLAG, "0")
-    r = dm.from_nl(os.path.join(_NL_DATA, "hda.nl")).solve(time_limit=60)
-    # Sound either way; the point is the bound is looser without the filter.
-    if r.bound is not None and math.isfinite(r.bound):
-        assert r.bound <= _HDA_OPT + 1e-2, f"UNSOUND: bound {r.bound:.6g} > opt {_HDA_OPT}"
-        assert r.bound < -7e4, (
-            f"opt-out bound {r.bound:.6g} is as tight as the filtered root value — "
-            "the opt-out is not reaching the legacy no-filter path"
-        )
-
-
 # Instances whose *whole solve* is a valid ON/OFF comparison: under
 # ``deterministic=True`` they terminate on WORK with real slack against the wall
 # limit, which is the precondition #1116 attaches to reproducibility
@@ -132,43 +114,21 @@ def test_hda_optout_restores_loose_candidate_a_floor(monkeypatch):
 # across arms, 3/3.
 _WORK_TERMINATING = ["alan", "ex1221", "nvs09"]
 
-# Instances on which the whole-solve comparison is NOT affordably valid, so only
-# the *mechanism* claim is tested — see
-# ``test_failure_triggered_never_fires_on_solving_instances``. Two distinct
-# reasons, both measured:
-#   * bchoco07, beuster: cannot terminate on work at all within a budget this
-#     suite can spend (bchoco07 reached 3 nodes in 120 s, beuster 5-9), so both
-#     arms end on ``time_limit`` and are truncated at machine-speed-dependent
-#     points.
-#   * casctanks: DOES terminate on work and is byte-identical 6/6 under
-#     ``deterministic=True`` -- but each arm costs ~321 s (against the 120 s
-#     ``time_limit`` it was given; that 2.7x role-1 overrun is #1039 bucket B,
-#     tracked separately), so a two-arm comparison exceeds the suite's 300 s
-#     per-test timeout.
-_NOT_AFFORDABLY_COMPARABLE = ["bchoco07", "beuster", "casctanks"]
-
-# The instances that actually PROVOKE the failure-triggered branch. Measured by
-# sweeping all 66 vendored ``.nl`` instances with the #1039
-# ``row_filter/invocations`` counter (``scratchpad/issue1039/probe_bucketA.py``);
-# exactly three open it, and every other instance reports zero:
+# The instances whose root LP provokes the filter, with their best known values
+# (minlplib.solu). Measured by a sweep of the root LP of all 66 vendored ``.nl``
+# instances (``MccormickLPRelaxer.solve_at_node`` on the declared box): it drops rows
+# on five, 4stufen 24, beuster 32, wallfix 4 (whose root LP is unbounded), contvar 148
+# (12 s) and bchoco07 271.
 #
-#     bchoco07  2 invocations / 158 rows dropped
-#     bchoco08  2 invocations / 144 rows dropped
-#     hda       2 invocations / 356 rows dropped
-#
-# This is the re-pointing target the issue's own bucket-A retraction comment
-# asked for. That comment measured ``filter_invocations=0`` in BOTH arms on hda
-# and concluded the mechanism was dormant; with the counter surfaced through
-# ``solver_stats`` the count on hda is 2, not 0, and the two arms are far apart
-# (FLAG=0 -> -13992288065.86, FLAG=1 -> -64509.85, 2 reps interleaved,
-# ``probe_hda_arms.py``). The opt-out is live and load-bearing here.
-_FILTER_FIRES = ["bchoco07", "bchoco08", "hda"]
+# These replace bchoco07, bchoco08 and hda, which were read off a *whole solve*. That no
+# longer reaches the filter: the Rust solver takes all three, and on the Python tree hda's
+# loose root LP is gone since its products are distributed (#2896). A root call is also
+# not at the mercy of a time budget, on which that measurement depended.
+_FILTER_FIRES = {"4stufen": 116329.67057, "beuster": 116329.67057}
 
-# The complement: vendored instances whose node LPs all certify, so the branch
-# never opens. Derived from the same sweep rather than hand-listed.
-_FILTER_DORMANT = [
-    n for n in _WORK_TERMINATING + _NOT_AFFORDABLY_COMPARABLE if n not in _FILTER_FIRES
-]
+# Instances whose node LPs all certify, so the branch never opens, on a tree that gets to
+# them. Not alan: it has no McCormick LP on any route, and no counter to read.
+_FILTER_DORMANT = ["ex1221", "nvs09", "casctanks"]
 
 _DETERMINISTIC_KW = {"deterministic": True, "max_nodes": 25, "time_limit": 120}
 
@@ -220,8 +180,7 @@ def test_failure_triggered_is_byte_identical_on_solving_instances(name, monkeypa
     for arm, r in (("OFF", off), ("ON", on)):
         assert r.status != "time_limit", (
             f"{name}: the {arm} arm terminated on time_limit, so this ON/OFF "
-            "comparison is not valid -- raise the budget or move the instance to "
-            "_NOT_AFFORDABLY_COMPARABLE"
+            "comparison is not valid -- raise the budget or drop the instance"
         )
 
     assert off.status == on.status, f"{name}: status changed {off.status} -> {on.status}"
@@ -236,22 +195,15 @@ def test_failure_triggered_never_fires_on_solving_instances(name, monkeypatch):
     """The mechanism claim, asserted directly: the filter never fires on these.
 
     #1039. The byte-identical comparison above is an *indirect* test of "the
-    filter never fires" -- and it is unavailable on the three instances that
-    cannot finish on work (beuster, casctanks), because a truncated search is not
-    comparable to another truncated search. Counting invocations tests the same
-    claim directly and truncation cannot invalidate it: whether or not the tree
-    finished, the filter either opened its branch or it did not.
-
-    So coverage of those instances is retained here rather than dropped with the
-    invalid comparison. Note bchoco07 is deliberately NOT in this list: the
-    corpus sweep shows it fires twice, so it was never an "already-solving
-    instance" and asserting zero on it was asserting a false premise. It is
-    covered by ``test_row_filter_fires_where_the_corpus_says_it_does`` instead.
+    filter never fires" -- and it is unavailable on casctanks, which cannot finish
+    on work, because a truncated search is not comparable to another truncated
+    search. Counting invocations tests the same claim directly and truncation
+    cannot invalidate it: whether or not the tree finished, the filter either
+    opened its branch or it did not.
 
     ``row_filter/invocations`` is surfaced by
-    ``MccormickLPRelaxer._row_filter_stats`` (#1039) and is only present when
-    non-zero; the two positive controls below mean a zero here reads as "never
-    fired" rather than "never wired".
+    ``MccormickLPRelaxer._row_filter_stats`` (#1039); the two positive controls
+    below mean a zero here reads as "never fired" rather than "never wired".
     """
     path = os.path.join(_NL_DATA, f"{name}.nl")
     if not os.path.exists(path):
@@ -266,94 +218,55 @@ def test_failure_triggered_never_fires_on_solving_instances(name, monkeypatch):
     r = dm.from_nl(path).solve(time_limit=20)
     stats = r.solver_stats or {}
 
-    # "The filter stayed dormant" has to be a POSITIVE observation. Asserting
-    # only `stats.get("row_filter/invocations", 0) == 0` passes identically when
-    # the counter was never wired up AND when the relaxer never ran at all --
-    # the §6 "probe never fired" shape. There are two honest ways to be dormant
-    # and each is asserted on its own terms:
-    #
-    #   (a) the McCormick-LP path ran and the failure branch never opened, so
-    #       the counter is present and zero; or
-    #   (b) the solve never reached that path, because it was routed to the
-    #       convex mip-nlp/oa algorithm, which has no McCormick LP relaxer to
-    #       filter rows for. `alan` is this case -- it emits NO solver_stats at
-    #       all, so before this assertion it was passing vacuously.
-    #
-    # Since #1614 every route is named, the default B&B path included (case (a));
-    # only the `mip-nlp/oa` route can excuse a missing counter.
-    route = r.algorithm_route
-    if "row_filter/invocations" in stats:
-        assert stats["row_filter/invocations"] == 0, (
-            f"{name}: the failure-triggered filter fired "
-            f"{stats['row_filter/invocations']} time(s) on an already-solving "
-            "instance; its node LPs are supposed to certify without it"
-        )
-    else:
-        assert route is not None and "mip-nlp/oa" in route, (
-            f"{name}: row_filter/invocations is absent but the solve was not "
-            f"routed away from the McCormick-LP path (algorithm_route={route!r}). "
-            "That is an unwired counter, not a dormant mechanism."
-        )
-        assert not stats, (
-            f"{name}: routed to mip-nlp/oa yet solver_stats is non-empty "
-            f"({sorted(stats)[:5]}); the row-filter counter should have been "
-            "emitted alongside them"
-        )
+    # "The filter stayed dormant" has to be a POSITIVE observation: a counter that was
+    # never wired up, or a relaxer that never ran, has no zero to show.
+    assert "row_filter/invocations" in stats, (
+        f"{name}: row_filter/invocations is absent (algorithm_route="
+        f"{r.algorithm_route!r}): this solve says nothing about the filter"
+    )
+    assert stats["row_filter/invocations"] == 0, (
+        f"{name}: the failure-triggered filter fired "
+        f"{stats['row_filter/invocations']} time(s) on an already-solving "
+        "instance; its node LPs are supposed to certify without it"
+    )
 
 
-@pytest.mark.slow
 @pytest.mark.parametrize("name", _FILTER_FIRES)
 def test_row_filter_fires_where_the_corpus_says_it_does(name, monkeypatch):
-    """The other half of the mechanism claim: on the instances that DO provoke an
-    uncertified node LP, the filter opens its branch and drops rows.
+    """The other half of the mechanism claim: on the instances that DO provoke it, the
+    filter opens its branch and drops rows, and ``=0`` keeps it from doing so.
 
     #1039. Without this, ``test_failure_triggered_never_fires_on_solving_instances``
-    is a one-sided test -- a mechanism deleted outright would pass every one of
-    its cases. It is also the direct rebuttal of the issue's bucket-A retraction
-    comment, which measured zero invocations on hda and concluded the branch
-    never opens: it opens twice.
-
-    This is a *real-instance* control, so unlike the monkeypatched one below it
+    is a one-sided test -- a mechanism deleted outright would pass every one of its
+    cases. It is a *real-instance* control, so unlike the monkeypatched one below it
     also proves the provoking condition still exists in the corpus. If a future
-    numerics improvement makes all three of these certify cleanly, this test
-    fails and says so, instead of the mechanism quietly losing its last live
-    exercise the way #517's did.
-
-    The budget is pinned at the sweep's ``time_limit=15`` deliberately, because
-    whether the branch opens is itself budget-dependent -- a #1116-shaped role-2
-    effect, measured in ``probe_bchoco_tl.py``:
-
-        bchoco07  tl=15 -> 2 inv   tl=30 -> 2 inv   tl=60 -> 0 inv (status flips
-                  to ``feasible``, and the bound goes from 1.0000000000002498 to
-                  the LOOSER 0.9999909424984251)
-        bchoco08  tl=15 -> 2 inv   tl=30 -> 2 inv   tl=60 -> 2 inv
-        hda       tl=15 -> 2 inv   tl=30 -> 2 inv   tl=60 -> 2 inv
-
-    ``deterministic=True`` does not remove the dependence, it moves it: under it
-    bchoco07 reaches 0 nodes at tl<=60 and only opens the branch at tl=120. So a
-    larger budget is not a safer choice here, and 15s sits inside a plateau all
-    three instances share (15 and 30 agree for every one of them).
+    numerics improvement makes both of these certify cleanly, this test fails and says
+    so, instead of the mechanism quietly losing its last live exercise.
     """
-    path = os.path.join(_NL_DATA, f"{name}.nl")
-    if not os.path.exists(path):
-        pytest.skip(f"{name}.nl not vendored")
+    from discopt._relax.mccormick_lp import MccormickLPRelaxer
 
-    monkeypatch.setenv(_FLAG, "1")
-    r = dm.from_nl(path).solve(time_limit=15)
-    stats = r.solver_stats or {}
-    assert stats.get("row_filter/invocations", 0) >= 1, (
-        f"{name}: the failure-triggered filter did not fire at time_limit=15, but "
-        "the corpus sweep recorded 2 invocations there -- either the branch "
-        "condition changed, the instance now certifies cleanly, or this machine "
-        "sits at a different point on the budget curve in the docstring; re-point "
-        "this test rather than deleting it"
+    model = dm.from_nl(os.path.join(_NL_DATA, f"{name}.nl"))
+    lb, ub = (
+        np.concatenate([np.ravel(np.asarray(getattr(v, side), float)) for v in model._variables])
+        for side in ("lb", "ub")
     )
-    assert stats.get("row_filter/rows_dropped", 0) >= 1, (
-        f"{name}: the filter was invoked but dropped no rows"
+    bound, stats = {}, {}
+    for flag in ("0", "1"):
+        monkeypatch.setenv(_FLAG, flag)
+        relaxer = MccormickLPRelaxer(model, backend="simplex")
+        result = relaxer.solve_at_node(lb, ub)
+        assert result.status == "optimal", (flag, result.status)
+        bound[flag], stats[flag] = result.lower_bound, dict(relaxer._row_filter_stats)
+
+    assert stats["0"] == {"invocations": 0, "rows_dropped": 0}, "=0 does not opt out"
+    assert stats["1"]["invocations"] >= 1, (
+        f"{name}: the filter did not fire -- either the branch condition changed or the "
+        "root LP certifies cleanly now; re-point this test rather than deleting it"
     )
-    # Soundness is never conditional on which path produced the bound.
-    if r.bound is not None:
-        assert math.isfinite(r.bound), f"{name}: non-finite bound {r.bound}"
+    assert stats["1"]["rows_dropped"] >= 1, f"{name}: the filter dropped no rows"
+    # Sound with and without, and the better of the two bounds is kept.
+    best = _FILTER_FIRES[name]
+    assert bound["0"] <= bound["1"] <= best, (bound, best)
 
 
 def test_row_filter_counter_moves_when_the_branch_opens(monkeypatch):

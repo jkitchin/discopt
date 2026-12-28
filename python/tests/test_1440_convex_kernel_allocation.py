@@ -17,6 +17,13 @@ consuming essentially all of it -- the exact harmed-class signature -- and only
 certifies at 16 s. So the class IS reproducible here, on the very instance #911
 cites to foreclose a fractional cap.
 
+**The subject has moved.** The kernel now certifies ``clay0303hfsg`` in 0.3 s, so a budget
+of seconds is no longer consumed there and the tests of a declined attempt had nothing to
+look at: three failed and three skipped. ``rsyn0805m`` (``data/issue_2588``) is the decliner
+now: eligible, 2.4 s to its certificate in the kernel alone and 1.6 s behind the presolve of
+``Model.solve``, and at 0.5 s declined after 0.51 s. The tests of a recovered incumbent stay
+on ``clay0303hfsg`` and look for a budget that ends just before the certificate.
+
 These tests pin the **soundness invariants** that must hold however #1440 is
 eventually settled, plus one characterization of the current allocation that is
 labelled as such. They deliberately assert structure rather than wall-clock
@@ -37,11 +44,15 @@ from discopt.solvers import _convex_kernel as ck
 _NL = os.path.join(os.path.dirname(__file__), "data", "minlplib_nl", "clay0303hfsg.nl")
 
 
-def _reference_optimum() -> float:
+#: The instance on which an attempt declines after spending its budget.
+_DECLINER = os.path.join(os.path.dirname(__file__), "data", "issue_2588", "rsyn0805m.nl")
+
+
+def _reference_optimum(name: str = "clay0303hfsg") -> float:
     """Read the optimum from the shared registry -- never a transcribed literal."""
     from _optima import known_optimum
 
-    return float(known_optimum("clay0303hfsg"))
+    return float(known_optimum(name))
 
 
 #: ``known_optima.toml``: the exact optimum at 1e-9 feasibility, 26669.1095724859
@@ -52,21 +63,40 @@ def _reference_optimum() -> float:
 #: from the commit that added it. The registry entry records the evidence.
 REFERENCE_OPTIMUM = _reference_optimum()
 
-#: Budget at which the decline is robust. Measured: declines at 2, 4, 6, 8, 10 and
-#: 12 s, consuming ~100% of each; certifies at 16 s using 99.6% of it.
-TIGHT = 2.0
+#: A maximization: a valid bound is at or ABOVE this.
+DECLINER_OPTIMUM = _reference_optimum("rsyn0805m")
 
-#: Budget at which the declined attempt reliably HOLDS a feasible point (#1440).
-#: The kernel's work is back-loaded -- its first incumbent arrives essentially at
-#: convergence -- so this is measured, not guessed: 5 replicates each gave 0/5 at
-#: 10 s, 4/5 at 12 s and 5/5 at 14 s, always the same point (47287.5613). The
-#: tests that use it skip rather than fail when nothing was published, since a
-#: slower machine legitimately reaches convergence later.
-RECOVERY_BUDGET = 14.0
+#: Budget at which the decline is robust on ``rsyn0805m``: a third or less of what either
+#: way to its certificate takes. Measured: declines at 0.25, 0.5, 0.8, 1.0, 1.3, 1.6, 1.9,
+#: 2.1 and 2.3 s, consuming ~100% of each.
+TIGHT = 0.5
+
+#: Shares of the time to the certificate at which to look for a declined attempt that HOLDS
+#: a feasible point (#1440). The kernel's work is back-loaded, so its first incumbent
+#: arrives essentially at convergence: with a certificate at 0.33 s an attempt at 0.30 s
+#: held one and those at 0.25 s and below did not.
+RECOVERY_SHARES = (0.95, 0.9, 0.85, 0.8, 0.98, 0.92, 0.88)
 
 
 def _fresh():
     return from_nl(_NL)
+
+
+def _decliner():
+    return from_nl(_DECLINER)
+
+
+def _declined_with_an_incumbent(attempt):
+    """Run ``attempt(time_limit)`` at budgets that end just before the certificate until one
+    declines and publishes a point; ``(what it returned, the point)``, or ``None``."""
+    attempt(60.0)
+    needed = ck.last_attempt_seconds()
+    for share in RECOVERY_SHARES:
+        result = attempt(share * needed)
+        published = ck.last_declined_incumbent()
+        if published is not None:
+            return result, published
+    return None
 
 
 #: Applied per class rather than module-wide: the adoption guards below drive the
@@ -97,7 +127,7 @@ class TestTheHarmedClassIsPresentInThisRepository:
         the whole budget, SHOULD break this test, and the replacement should
         assert the new allocation.
         """
-        result = ck.try_convex_solve(_fresh(), time_limit=TIGHT, gap_tolerance=1e-4)
+        result = ck.try_convex_solve(_decliner(), time_limit=TIGHT, gap_tolerance=1e-4)
         assert result is None, "expected a decline at a tight budget"
         spent = ck.last_attempt_seconds()
         assert spent >= 0.5 * TIGHT, (
@@ -112,13 +142,13 @@ class TestTheSoundnessInvariantsAnyFixMustKeep:
     @pytest.mark.slow
     def test_a_recovered_declined_bound_never_exceeds_the_optimum(self):
         """#1429 adopts a declined attempt's bound; it must stay a valid bound."""
-        ck.try_convex_solve(_fresh(), time_limit=TIGHT, gap_tolerance=1e-4)
+        ck.try_convex_solve(_decliner(), time_limit=TIGHT, gap_tolerance=1e-4)
         bound = ck.last_declined_bound()
         if bound is None:
             pytest.skip("no bound was published at this budget on this machine")
-        assert bound <= REFERENCE_OPTIMUM + 1e-6, (
-            f"recovered declined bound {bound!r} exceeds the reference optimum "
-            f"{REFERENCE_OPTIMUM!r} -- this is a FALSE bound"
+        assert bound >= DECLINER_OPTIMUM - 1e-6, (
+            f"recovered declined bound {bound!r} is below the reference maximum "
+            f"{DECLINER_OPTIMUM!r} -- this is a FALSE bound"
         )
 
     @pytest.mark.slow
@@ -128,28 +158,33 @@ class TestTheSoundnessInvariantsAnyFixMustKeep:
         Before #1426 this read as a 4 ms solve that timed out, which poisoned the
         benchmark runner's median-time and total-wall columns.
         """
-        m = _fresh()
-        r = m.solve(time_limit=TIGHT, gap_tolerance=1e-4)
-        assert r.wall_time >= 0.5 * TIGHT, (
-            f"reported wall_time {r.wall_time:.3f}s is far below the {TIGHT}s "
-            f"budget the solve actually consumed -- the kernel attempt is not "
-            f"being billed (#1426 regression)"
+        r = _decliner().solve(time_limit=TIGHT, gap_tolerance=1e-4)
+        spent = ck.last_attempt_seconds()
+        assert spent >= 0.5 * TIGHT, f"the attempt spent {spent:.3f}s: nothing to bill"
+        assert r.wall_time >= spent, (
+            f"reported wall_time {r.wall_time:.3f}s is below the {spent:.3f}s that the "
+            f"kernel attempt alone took -- it is not being billed (#1426 regression)"
         )
 
     @pytest.mark.slow
     def test_the_solve_never_reports_a_bound_above_the_optimum(self):
         """Whatever the allocation, the reported bound must remain sound."""
-        for tl in (TIGHT, 2 * TIGHT):
-            r = _fresh().solve(time_limit=tl, gap_tolerance=1e-4)
-            if r.bound is not None and np.isfinite(r.bound):
-                assert r.bound <= REFERENCE_OPTIMUM + 1e-6, (
-                    f"tl={tl}: bound {r.bound!r} exceeds the reference optimum"
-                )
-            if r.objective is not None:
-                assert r.objective >= REFERENCE_OPTIMUM - 1e-3, (
-                    f"tl={tl}: incumbent {r.objective!r} is BELOW the reference "
-                    f"optimum {REFERENCE_OPTIMUM!r} -- a false primal"
-                )
+        # clay0303hfsg is minimized, rsyn0805m maximized: +1 where a bound lies below.
+        for fresh, optimum, sign in (
+            (_fresh, REFERENCE_OPTIMUM, 1.0),
+            (_decliner, DECLINER_OPTIMUM, -1.0),
+        ):
+            for tl in (TIGHT, 2 * TIGHT, 4 * TIGHT):
+                r = fresh().solve(time_limit=tl, gap_tolerance=1e-4)
+                if r.bound is not None and np.isfinite(r.bound):
+                    assert sign * (r.bound - optimum) <= 1e-6, (
+                        f"tl={tl}: bound {r.bound!r} is past the reference optimum {optimum!r}"
+                    )
+                if r.objective is not None:
+                    assert sign * (r.objective - optimum) >= -1e-3, (
+                        f"tl={tl}: incumbent {r.objective!r} is better than the reference "
+                        f"optimum {optimum!r} -- a false primal"
+                    )
 
 
 @needs_nl
@@ -199,15 +234,12 @@ class TestTheDeclinedAttemptsIncumbentIsRecovered:
         """
         from discopt.validation.feasibility import verify_point
 
-        ck.try_convex_solve(_fresh(), time_limit=RECOVERY_BUDGET, gap_tolerance=1e-4)
-        published = ck.last_declined_incumbent()
-        if published is None:
-            pytest.skip(
-                f"no incumbent was published at {RECOVERY_BUDGET}s on this machine; "
-                f"the kernel's first incumbent arrives essentially at convergence, so "
-                f"a slower machine legitimately has none to recover"
-            )
-        obj, xd = published
+        found = _declined_with_an_incumbent(
+            lambda tl: ck.try_convex_solve(_fresh(), time_limit=tl, gap_tolerance=1e-4)
+        )
+        if found is None:
+            pytest.skip("no attempt that ended just before the certificate held a point")
+        obj, xd = found[1]
         m = _fresh()
         flat = np.concatenate(
             [np.atleast_1d(np.asarray(xd[v.name], dtype=float)).ravel() for v in m._variables]
@@ -229,18 +261,21 @@ class TestTheDeclinedAttemptsIncumbentIsRecovered:
         time. With the kernel off the solve reports an incumbent but a bound of
         -0.0 (a 100% gap), so neither configuration reported a usable pair.
         """
-        m = _fresh()
-        r = m.solve(time_limit=RECOVERY_BUDGET, gap_tolerance=1e-4)
-        published = ck.last_declined_incumbent()
-        if published is None:
-            pytest.skip(f"no incumbent was published at {RECOVERY_BUDGET}s on this machine")
+        found = _declined_with_an_incumbent(
+            lambda tl: _fresh().solve(time_limit=tl, gap_tolerance=1e-4)
+        )
+        if found is None:
+            pytest.skip("no attempt that ended just before the certificate held a point")
+        r, published = found
         if r.gap_certified:
             pytest.skip("this machine certified within the budget; nothing was declined")
         assert r.objective is not None, (
             f"the declined attempt published a verified incumbent {published[0]!r} "
             f"and the solve still reported none -- the recovery is not wired up"
         )
-        assert r.objective == pytest.approx(published[0], rel=1e-9), (
+        # The result's own repair moves the point onto its rows, and says what that costs.
+        shift = (r.solver_stats or {}).get("certificate/repair_objective_shift", 0.0)
+        assert r.objective == pytest.approx(published[0] + shift, rel=1e-9), (
             f"reported {r.objective!r} against the published {published[0]!r}"
         )
         assert r.x, "an objective was adopted without the point it came from"
@@ -487,21 +522,30 @@ class TestTheReserveReachesTheAttempt:
     def test_the_attempt_is_shortened_by_the_reserve(self, monkeypatch):
         """The knob has to move the ATTEMPT, not just compute a number.
 
-        Measured on the harmed instance, which consumes 100% of every budget from
-        1 s to 16 s: without the reserve the attempt spends ~the whole budget, with
-        it the attempt stops a reserve short and the default path gets that slice.
+        On an instance that consumes 100% of the budget: without the reserve the attempt
+        gets the whole of it, with it the attempt stops a reserve short and the default
+        path gets that slice. The budget is read where the attempt receives it, and the
+        attempt has to have used it.
         """
-        monkeypatch.setenv("DISCOPT_CONVEX_KERNEL_RESERVE_FRAC", "0.25")
-        monkeypatch.setenv("DISCOPT_CONVEX_KERNEL_RESERVE_CAP", "2.0")
-        _fresh().solve(time_limit=8.0, gap_tolerance=1e-4)
-        spent = ck.last_attempt_seconds()
-        assert spent <= 6.0 + 1.0, (
-            f"the attempt spent {spent:.3f}s of an 8s budget with a 2s reserve set; "
-            f"the reserve is not reaching try_convex_solve"
-        )
-        assert spent >= 3.0, (
-            f"the attempt spent only {spent:.3f}s -- the reserve has taken far more "
-            f"than it was asked for, which would disable the kernel by stealth"
+        handed = []
+        real = ck.try_convex_solve
+
+        def spy(model, *, time_limit, **kw):
+            handed.append(time_limit)
+            return real(model, time_limit=time_limit, **kw)
+
+        monkeypatch.setattr(ck, "try_convex_solve", spy)
+        monkeypatch.setenv("DISCOPT_CONVEX_KERNEL_RESERVE_FRAC", "0.4")
+        for cap in ("2.0", "0.0"):
+            monkeypatch.setenv("DISCOPT_CONVEX_KERNEL_RESERVE_CAP", cap)
+            _decliner().solve(time_limit=1.0, gap_tolerance=1e-4)
+            spent = ck.last_attempt_seconds()
+            assert spent >= 0.5 * handed[-1], f"used {spent:.3f}s of {handed[-1]:.3f}s"
+        # What the set-up took is off both.
+        short, whole = handed
+        assert short <= 0.6 < whole <= 1.0, (
+            f"of a 1 s budget the attempt was handed {short:.3f}s with a reserve of 40% and "
+            f"{whole:.3f}s without: the reserve is not reaching try_convex_solve"
         )
 
 

@@ -1102,7 +1102,15 @@ impl<'m> PointCheck<'m> {
     /// The steps are those of `discopt.validation.feasibility.repair_point`: Newton's on the
     /// rows that are missed by more than rounding and on every equality, each the shortest one,
     /// with the integers fixed and the continuous variables in their bounds. The result
-    /// misses no row by more than rounding.
+    /// misses no row by more than rounding. Where more steps gain nothing (a variable at its
+    /// bound can hold a row open), it is the step that misses its worst row by the least, and by
+    /// less than `p` does. `repair_point` would move such a point too, and it was published at
+    /// another value than the one the search stopped at (`cstr_nt5_hull_0008`: 2e-5 of the
+    /// objective, a gap of 1e-5).
+    ///
+    /// There is none while the steps still gain. Next to a point where the slopes of its rows
+    /// vanish or depend on each other, a miss of 3e-8 can be worth 4e-4 of the objective. The
+    /// tree misses rows by that much too, and would never prove the value of the point moved.
     pub fn cleaned(&mut self, p: &CheckedPoint) -> Option<CheckedPoint> {
         let rows = self.model.constraints.len();
         let mut x: Vec<f64> = (p.x.iter().zip(self.lb.iter().zip(&self.ub)))
@@ -1114,10 +1122,17 @@ impl<'m> PointCheck<'m> {
         let mut active: Vec<bool> = (self.model.constraints.iter())
             .map(|c| c.sense == ConstraintSense::Eq)
             .collect();
+        // The step that misses its worst row by the least, and by how much beyond rounding.
+        let mut best: Option<Vec<f64>> = None;
+        let mut least = f64::INFINITY;
+        let mut ended = false; // whether one of the later steps gained nothing
+                               // The last step: its columns and its largest component, to which each is exact.
+        let mut moved = vec![false; x.len()];
+        let mut stride = 0.0f64;
         for step in 0..=CLEAN_STEPS {
             // The rows to solve for: what their body must change by, and their slopes.
             let mut system: Vec<(f64, Vec<(usize, f64)>)> = Vec::new();
-            let mut missed = false;
+            let mut worst = 0.0f64;
             for (i, active) in active.iter_mut().enumerate().take(rows) {
                 let (sense, rhs) = {
                     let c = &self.model.constraints[i];
@@ -1139,33 +1154,54 @@ impl<'m> PointCheck<'m> {
                 let cols = self.gradient(i + 1);
                 let slopes: Vec<(usize, f64)> =
                     cols.into_iter().map(|j| (j, self.grad[j])).collect();
-                let size: f64 = slopes.iter().map(|&(j, g)| (g * x[j]).abs()).sum();
+                // Without what the step was rounded by, a row at zero (`w - v = 0` of a
+                // disjunct that is off) has no noise, and is missed at 1e-28 (#2001).
+                let own = |&(j, g): &(usize, f64)| {
+                    (g * x[j]).abs() + if moved[j] { g.abs() * stride } else { 0.0 }
+                };
+                let size: f64 = slopes.iter().map(own).sum();
                 let noise = 16.0 * f64::EPSILON * (size + body.abs() + rhs.abs());
                 if !noise.is_finite() {
                     return None;
                 }
-                missed |= out > noise;
+                worst = worst.max(out - noise);
                 *active |= out > noise;
                 if *active {
                     let slopes = slopes.into_iter().filter(|e| free[e.0] && e.1 != 0.0);
                     system.push((-residual, slopes.collect()));
                 }
             }
-            if !missed {
-                // Nothing to do at the first look: the point is clean as it is.
-                return (step > 0).then(|| self.judge(&x).ok()).flatten();
+            // Newton's steps to a root leave `(1 - 1/m)^m` of a miss where it has order `m`:
+            // 0 at a simple one and never more than `1/e`.
+            // Rounding goes up and down, so one step says little.
+            ended |= step > CLEAN_STEPS / 2 && worst > 0.5 * least;
+            if step == 0 {
+                if worst <= 0.0 {
+                    return None; // the point is clean as it is
+                }
+                least = worst;
+            } else if worst < least {
+                least = worst;
+                best = Some(x.clone());
+            }
+            if worst <= 0.0 || step == CLEAN_STEPS && ended {
+                break;
             }
             if step == CLEAN_STEPS || system.len() > CLEAN_ROWS {
                 return None;
             }
+            moved.fill(false);
+            stride = 0.0;
             for (j, d) in shortest_step(system, x.len()) {
                 let v = x[j] + d;
                 x[j] = v.max(self.lb[j]).min(self.ub[j]);
                 // A variable that would leave its box stays at its bound.
                 free[j] &= x[j] == v;
+                moved[j] = d != 0.0;
+                stride = stride.max(d.abs());
             }
         }
-        None
+        self.judge(&best?).ok()
     }
 
     /// Whether `x` keeps row `i`, on one value per scalar variable. `Err` says how it fails.
@@ -1461,6 +1497,116 @@ mod tests {
             x: vec![1.0, 2.0 - 5e-7],
             objective: 2.0 - 5e-7,
             excess: 5e-7,
+        };
+        assert!(c.cleaned(&p).is_none());
+    }
+
+    /// `min x0  s.t.  a x = b` for each row `(a, b)`, over continuous variables.
+    fn equalities(bounds: &[(f64, f64)], rows: &[(Vec<f64>, f64)]) -> ModelRepr {
+        let mut arena = ExprArena::new();
+        let x: Vec<ExprId> = (0..bounds.len())
+            .map(|index| {
+                arena.add(ExprNode::Variable {
+                    name: format!("v{index}"),
+                    index,
+                    size: 1,
+                    shape: vec![],
+                })
+            })
+            .collect();
+        let mut constraints = Vec::new();
+        for (a, rhs) in rows {
+            let mut body = arena.add(ExprNode::Constant(0.0));
+            for (&x, &a) in x.iter().zip(a).filter(|e| *e.1 != 0.0) {
+                let a = arena.add(ExprNode::Constant(a));
+                let term = bin(&mut arena, BinOp::Mul, a, x);
+                body = bin(&mut arena, BinOp::Add, body, term);
+            }
+            constraints.push(ConstraintRepr {
+                body,
+                sense: ConstraintSense::Eq,
+                rhs: *rhs,
+                name: None,
+            });
+        }
+        let info = |(i, &(lo, hi)): (usize, &(f64, f64))| VarInfo {
+            name: format!("v{i}"),
+            var_type: VarType::Continuous,
+            offset: i,
+            size: 1,
+            shape: vec![],
+            lb: vec![lo],
+            ub: vec![hi],
+        };
+        ModelRepr {
+            arena,
+            objective: x[0],
+            objective_sense: ObjectiveSense::Minimize,
+            constraints,
+            variables: bounds.iter().enumerate().map(info).collect(),
+            n_vars: bounds.len(),
+        }
+    }
+
+    /// A row that holds a variable at zero, as those of a disjunct that is off do, is kept when
+    /// nothing but the rounding of the last step is left in it. The rows it shares the variable
+    /// with never come out exact, so every step leaves some 1e-17 there.
+    #[test]
+    fn rows_at_zero_are_kept_up_to_the_rounding_of_the_step() {
+        let mut state = 7u64;
+        let mut draw = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 33) as f64 / (1u64 << 31) as f64
+        };
+        for k in 0..200 {
+            let a: Vec<f64> = (0..9).map(|_| 0.1 + 3.0 * draw()).collect();
+            let at = [1.1, 0.7, 0.0, 0.0];
+            let row = |c: [f64; 4]| (c.to_vec(), c.iter().zip(at).map(|(c, v)| c * v).sum());
+            let rows = [
+                row([a[0], a[1], 0.0, 0.0]),
+                row([0.0, 0.0, a[2], 0.0]),
+                row([a[3], 0.0, a[4], a[5]]),
+                row([0.0, a[6], a[7], a[8]]),
+            ];
+            let m = equalities(&[(-9.0, 9.0); 4], &rows);
+            let mut c = PointCheck::new(&m).unwrap();
+            let p = c.check(&at.map(|v| v + 1e-7 * (draw() - 0.5))).unwrap();
+            let clean = c.cleaned(&p);
+            let clean = clean.unwrap_or_else(|| panic!("model {k}: {a:?}"));
+            assert!(clean.excess <= 1e-14, "model {k}: {}", clean.excess);
+        }
+    }
+
+    /// Where two rows cannot both be kept, a point is moved to where they are missed by the
+    /// least, and not left where it was (#2580).
+    #[test]
+    fn rows_that_exclude_each_other_are_missed_by_less() {
+        let rows = [(vec![1.0, 1.0], 2.0), (vec![1.0, 1.0], 2.0 + 8e-9)];
+        let m = equalities(&[(0.0, 5.0); 2], &rows);
+        let mut c = PointCheck::new(&m).unwrap();
+        let p = c.check(&[1.0 - 5e-7, 1.0]).unwrap();
+        assert!(p.excess > 5e-7);
+        let clean = c.cleaned(&p).unwrap();
+        assert!((clean.excess - 8e-9).abs() < 1e-14, "{}", clean.excess);
+        assert!(c.cleaned(&clean).is_none(), "nothing more can be done");
+    }
+
+    /// `x^2 <= 0` holds at 0 alone, where its slope is 0: every step halves what is left of
+    /// `x`, and a miss of 3e-8 is 1.7e-4 of `x`. Such a point stays as it is.
+    #[test]
+    fn a_point_that_is_still_on_its_way_is_not_moved() {
+        let square = |a: &mut ExprArena, x, y| {
+            let two = a.add(ExprNode::Constant(2.0));
+            let (xx, yy) = (bin(a, BinOp::Pow, x, two), bin(a, BinOp::Pow, y, two));
+            bin(a, BinOp::Add, xx, yy)
+        };
+        let ends = [(-3.0, 3.0), (-3.0, 3.0)];
+        let m = model(VarType::Continuous, ends, ConstraintSense::Le, 0.0, square);
+        let mut c = PointCheck::new(&m).unwrap();
+        let p = CheckedPoint {
+            x: vec![1.7e-4, 0.0],
+            objective: 0.0,
+            excess: 1.7e-4 * 1.7e-4,
         };
         assert!(c.cleaned(&p).is_none());
     }
