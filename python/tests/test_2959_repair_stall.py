@@ -160,3 +160,35 @@ def test_the_same_certified_optimum_at_both_scales(monkeypatch, scale, route):
     assert r.bound <= r.objective + 1e-12
     assert r.bound == pytest.approx(TRUE_OPT, rel=1e-4)
     assert float(np.asarray(r.x["d"])) >= float(np.asarray(r.x["x"])) - 1e-9
+
+
+@pytest.mark.parametrize("sense", [1.0, -1.0])
+def test_a_crossing_point_on_either_side_of_the_step_refutes(sense):
+    """With ``d`` in ``[-1, 1]`` the second-order step lands at ``d = +-1e-4``.
+
+    Minimizing ``+-d``, one landing point has objective ``1e-4`` and the other
+    ``-1e-4``, on opposite sides of the false bound ``1e-5``, and both satisfy the rows
+    exactly. Keeping only the one with the least excess threw away the crossing one
+    for ``sense = +1`` and cleared the false bound ("tolerance"). Any crossing point
+    refutes.
+    """
+    m = dm.Model("both_sides")
+    x = m.continuous("x", lb=0, ub=1)
+    d = m.continuous("d", lb=-1, ub=1)
+    m.subject_to(x == 1e-4)
+    m.subject_to(x * x <= d * d)
+    m.minimize(sense * d)
+    bound = 1e-5  # false: the optimum is -1
+    verdict, moved, obj = _judge_contradiction(
+        m, dict(SEED), lambda v: bound - v > 1e-12, infeasible=False
+    )
+    assert verdict == "refuted"
+    assert obj is not None and obj < bound  # the crossing point, exactly on the rows
+    assert _excess(m, moved) <= 0.0
+    from discopt._affine_evaluator import post_solve_evaluator
+
+    rep = F.repair_point(m, _flat(SEED), evaluator=post_solve_evaluator(m), second_order=True)
+    # Landing points on both sides reach float noise and are reported, not only the best.
+    landed = [q for q in (rep.x, *rep.alternatives) if q is not None]
+    assert any(float(q[1]) < 0 for q in landed) and any(float(q[1]) > 0 for q in landed)
+    assert all(_excess(m, {"x": q[0], "d": q[1]}) <= 0.0 for q in landed)
