@@ -44,7 +44,8 @@ A class steps aside (`_crate_declines`) when
 
 - an option outside `_CRATE_HONOURS` (`time_limit`, `gap_tolerance`, `abs_gap_tolerance`,
   `max_nodes`, `initial_point`, `warm_start`, `debug`, `threads`) differs from its default: it belongs to
-  one of the engines below. That includes `solver=`, `deterministic`, a tuning and every callback. A
+  one of the engines below. That includes `solver=`, `deterministic`, a tuning and every callback but
+  `node_callback`, which the classes with a tree take (`_CRATE_TREES`: `linear`, `convex`, `logic`, `spatial`). A
   `gdp_method` of `_CRATE_GDP_METHODS` (`"big-m"`, `"hull"`, `"mbigm"`, `"auto"`) writes the rows of the
   `logic` class and changes nothing for a model without declared logic; any other names an engine below;
 - a `DISCOPT_*` variable of the engine that it stands in for is set, whatever its value (the
@@ -55,6 +56,15 @@ A class steps aside (`_crate_declines`) when
 
 `threads` above 1 is the number of the crate's MILP engine. 1 is the default of `Model.solve` and asks for
 nothing: the engine takes `DISCOPT_MILP_THREADS`, or one per CPU up to four. A spatial search is serial.
+
+`node_callback` is a listener of the search, like the debugger (`discopt_core::debug`, `src/nodes.rs` of the
+crate), so the crate does the same with it as without. The crate often searches another form of the
+model. Whatever rewrites a model says how the form's points and bounds read for the one before
+(`debug::stands_for`), and a search of a model that nobody spoke for (a help to find a point, one case of the
+model) is not reported. **A new rewriting in the crate must register itself**: without it the callback hears
+nothing, and `nodes_tests.rs` fails if a search of the corpus models is not registered. With a callback `Model.solve` still
+leaves out the Shor certificate, presolve-apply and the recentring before the crate is asked. When the crate leaves a
+model open, the engine below calls the callback too, with `node_count` from the start.
 
 The result is checked like one of any other route: the point on the declared model, the bound
 against its objective. `_crate_left_open` says when the engines below go on: after `unknown`; after

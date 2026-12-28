@@ -65,14 +65,17 @@ class CallbackContext:
     elapsed_time : float
         Wall-clock seconds since solve started.
     x_relaxation : numpy.ndarray or None
-        Current node's relaxation solution (flat vector). Every route reports
+        Current node's relaxation solution (flat vector), in the variables of the
+        declared model. Every route reports
         one; the native MILP tree does not call the callback for a batch whose
         nodes produced none (all infeasible, unsettled, or stopped once their
         LP's dual objective proved them worse than the incumbent). The type
         keeps ``None`` for compatibility.
     node_bound : float or None
-        Current node's lower bound from the relaxation; present whenever
-        ``x_relaxation`` is.
+        Current node's bound from the relaxation; present whenever ``x_relaxation``
+        is. The default solver gives this and ``incumbent_obj`` in the sense of the
+        model, like ``best_bound``. The Python spatial tree and NLP branch and bound
+        give both for the minimization, so with the opposite sign for a MAXIMIZE.
     """
 
     node_count: int

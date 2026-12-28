@@ -11860,11 +11860,13 @@ class Model:
             that node's bound; otherwise it reports ``feasible`` with the
             node's bound kept in ``bound`` (#1964).
         node_callback : callable, optional
-            Node callback. Called after each batch of nodes is processed.
-            Should accept ``(ctx, model)``; the return value is ignored. A MILP with a
-            node callback runs on the in-house MILP engine and never on HiGHS
+            Node callback. Should accept ``(ctx, model)``; the return value is ignored.
+            It watches the search of the default solver without changing it, and is
+            called after each node whose relaxation has a point; the other engines call
+            it after each batch of nodes. A MILP with a node callback never runs on HiGHS
             (which exposes no nodes), so the callback sees real nodes. An LP has
-            no tree; the callback is not called and a warning says so.
+            no tree, and presolve or the root can settle other models: where the
+            callback is not called for that, a warning says so.
         cut_callback : callable, optional
             Cut callback, invoked at **every** node — spatial ones included,
             unlike ``lazy_constraints``, which fires only at integer-feasible
@@ -13387,6 +13389,7 @@ class Model:
                 debug=debug,
                 threads=threads,
                 gdp_method=kwargs.get("gdp_method"),
+                node_callback=node_callback,
             )
             if debug is not None:
                 _t_solve0 += debug.held - _held  # a pause takes no time of the solve

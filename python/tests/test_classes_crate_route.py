@@ -931,7 +931,6 @@ def test_a_condition_is_met_as_it_is_written():
         ("sensitivity", True),
         ("lazy_constraints", lambda ctx, model: []),
         ("incumbent_callback", lambda ctx, model, sol: True),
-        ("node_callback", lambda ctx, model: None),
         ("cut_callback", lambda ctx, model: []),
         ("solution_pool", True),
         ("solution_pool_capacity", 5),
@@ -971,7 +970,7 @@ def test_a_setting_of_the_other_routes_names_them(monkeypatch, which, key):
 @pytest.mark.parametrize(
     "options",
     [
-        {"node_callback": lambda ctx, model: None},
+        {"cut_callback": lambda ctx, model: []},
         {"deterministic": True},
         {"tuning": SolverTuning()},
     ],

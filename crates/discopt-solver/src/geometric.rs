@@ -32,6 +32,7 @@ use discopt_core::bnb::spatial_solve::{
     check_nesting, first_point, solve_spatial_with, Solution, SolveOptions, SolveStatus,
 };
 use discopt_core::clock::{self, Instant};
+use discopt_core::debug;
 use discopt_core::expr::{
     BinOp, ConstraintRepr, ConstraintSense, ExprArena, ExprId, ExprNode, MathFunc, ModelRepr,
     ObjectiveSense, UnOp, VarInfo, VarType,
@@ -461,7 +462,27 @@ pub(crate) fn solve(
     if logarithm {
         (rest.rel_gap, rest.abs_gap) = (0.0, (0.5 * opts.rel_gap).clamp(1e-9, 1.0));
     }
-    let part = discopt_core::debug::within(crate::IN_LOGS);
+    let room = match model.objective_sense {
+        ObjectiveSense::Minimize => -ROOM,
+        ObjectiveSense::Maximize => ROOM,
+    };
+    // The objective is its logarithm there, if at all.
+    let out = move |b: f64| match logarithm {
+        true => (b + room * b.abs().max(1.0)).exp(),
+        false => b,
+    };
+    let ends: Vec<(f64, f64)> = (model.variables.iter())
+        .map(|v| (v.lb[0], v.ub[0]))
+        .collect();
+    let point = move |u: Vec<f64>, _| {
+        (u.iter().zip(&ends))
+            .map(|(u, &(l, h))| u.exp().clamp(l, h))
+            .collect()
+    };
+    let part = (
+        debug::within(crate::IN_LOGS),
+        debug::stands_for(&form, model, point, out),
+    );
     let mut found = match signed {
         true => solve_spatial_with(&form, &rest, Some(&mut own)).ok()?,
         false => match solve_convex(&form, &rest, Some(&mut own)).ok()? {
@@ -483,11 +504,6 @@ pub(crate) fn solve(
     };
     drop(part);
     if logarithm {
-        let room = match model.objective_sense {
-            ObjectiveSense::Minimize => -ROOM,
-            ObjectiveSense::Maximize => ROOM,
-        };
-        let out = |b: f64| (b + room * b.abs().max(1.0)).exp();
         found.bound = found.bound.map(out).filter(|b| b.is_finite());
         found.root_bound = found.root_bound.map(out).filter(|b| b.is_finite());
     }
@@ -543,12 +559,14 @@ pub fn solve_geometric(
     }
     let refusal = |kind| move |detail| BuildRefusal { kind, detail };
     let expanded = (one_per_scalar(model).transpose()).map_err(refusal(RefusalKind::Array))?;
-    let model = expanded.as_ref().unwrap_or(model);
-    if crate::linear::is_linear(model) {
+    let own = expanded.as_ref().unwrap_or(model);
+    if crate::linear::is_linear(own) {
         return Ok(None);
     }
-    let folded = (check_nesting(model).is_err()).then(|| crate::rewrite::chains_as_sums(model));
-    let model = folded.as_ref().unwrap_or(model);
+    let folded = (check_nesting(own).is_err()).then(|| crate::rewrite::chains_as_sums(own));
+    let own = folded.as_ref().unwrap_or(own);
+    let _written_out = debug::stands_as_it_is(own, model);
+    let model = own;
     check_nesting(model)?;
     let _watching = clock::watch(opts.interrupt.clone());
     let mut local = PounceLocal::new(model)

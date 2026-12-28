@@ -1,4 +1,4 @@
-//! What a debugger is told of a solve (#2933).
+//! What a debugger (#2933) or a caller who watches the nodes (#2610) is told of a solve.
 //!
 //! A [`Listener`] on the calling thread hears of each search, of the nodes it takes up and
 //! of what becomes of them, in the columns and the units of the model that search was
@@ -17,6 +17,7 @@ use crate::bnb::spatial_solve::Solution;
 use crate::expr::{ModelRepr, ObjectiveSense};
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::marker::PhantomData;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -102,6 +103,45 @@ pub struct Search<'a> {
     pub model: &'a ModelRepr,
     /// How that form came about, outermost first ([`within`]).
     pub path: Vec<&'static str>,
+    /// How what it says reads for the model of the solve ([`given`]). `None` where nobody said
+    /// that `model` stands for that one ([`stands_for`]): it may be a part of it, or a help to
+    /// find a point.
+    pub back: Option<Back>,
+}
+
+/// Which point of a form is asked for in the columns of the model ([`Back::point`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PointOf {
+    /// One that meets the form: what the form leaves open gets the value the model has for it.
+    Form,
+    /// The optimal one of a relaxation, as it is.
+    Relaxation,
+}
+
+type OfPoint = Rc<dyn Fn(Vec<f64>, PointOf) -> Vec<f64>>;
+type OfBound = Rc<dyn Fn(f64) -> f64>;
+
+/// The way from a form of a model back to the model.
+#[derive(Clone, Default)]
+pub struct Back(Vec<(OfPoint, OfBound)>);
+
+impl Back {
+    /// A point of the form in the columns of the model.
+    pub fn point(&self, x: Vec<f64>, of: PointOf) -> Vec<f64> {
+        self.0.iter().fold(x, |x, (point, _)| point(x, of))
+    }
+
+    /// What a bound of the form proves for the model.
+    pub fn bound(&self, b: f64) -> f64 {
+        self.0.iter().fold(b, |b, (_, bound)| bound(b))
+    }
+}
+
+/// The model at the address `is`.
+struct Form {
+    is: usize,
+    /// The one it stands for and the way there; `None` for the model of the solve.
+    of: Option<(usize, OfPoint, OfBound)>,
 }
 
 /// `column <= at` if `upper`, else `column >= at`.
@@ -347,40 +387,145 @@ struct Frame {
 }
 
 thread_local! {
-    static LISTENER: RefCell<Option<Box<dyn Listener>>> = const { RefCell::new(None) };
+    static LISTENERS: RefCell<Vec<Box<dyn Listener>>> = const { RefCell::new(Vec::new()) };
     static FRAMES: RefCell<Vec<Frame>> = const { RefCell::new(Vec::new()) };
     static PATH: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+    static FORMS: RefCell<Vec<Form>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Ends what [`listen`] began.
-#[must_use = "it lasts only while this lives"]
-pub struct Listening(Option<Box<dyn Listener>>, Vec<Frame>, Vec<&'static str>);
+/// What another solve on this thread, which waits for this one, had there.
+struct Before {
+    listeners: Vec<Box<dyn Listener>>,
+    frames: Vec<Frame>,
+    path: Vec<&'static str>,
+    forms: Vec<Form>,
+}
 
-/// Have `listener` hear of the searches that start on this thread from now on.
+/// Ends what [`listen`] or [`listen_too`] began.
+#[must_use = "it lasts only while this lives"]
+pub struct Listening(Option<Before>);
+
+/// Have `listener` alone hear of the searches that start on this thread from now on.
 pub fn listen(listener: Box<dyn Listener>) -> Listening {
-    Listening(LISTENER.replace(Some(listener)), FRAMES.take(), PATH.take())
+    Listening(Some(Before {
+        listeners: LISTENERS.replace(vec![listener]),
+        frames: FRAMES.take(),
+        path: PATH.take(),
+        forms: FORMS.take(),
+    }))
+}
+
+/// [`listen`], beside those who hear of them already.
+pub fn listen_too(listener: Box<dyn Listener>) -> Listening {
+    if !is_heard() {
+        return listen(listener);
+    }
+    LISTENERS.with_borrow_mut(|l| l.push(listener));
+    Listening(None)
 }
 
 impl Drop for Listening {
     fn drop(&mut self) {
-        LISTENER.set(self.0.take());
-        FRAMES.set(std::mem::take(&mut self.1));
-        PATH.set(std::mem::take(&mut self.2));
+        match self.0.take() {
+            None => drop(LISTENERS.with_borrow_mut(Vec::pop)),
+            Some(before) => {
+                LISTENERS.set(before.listeners);
+                FRAMES.set(before.frames);
+                PATH.set(before.path);
+                FORMS.set(before.forms);
+            }
+        }
     }
 }
 
 /// Whether someone listens on this thread. Not while they are being told something: a solve
 /// they start then is their own.
 pub fn is_heard() -> bool {
-    LISTENER.with_borrow(Option::is_some)
+    LISTENERS.with_borrow(|l| !l.is_empty())
 }
 
-/// `f` with the listener, outside of the solver's time.
-fn told<T>(f: impl FnOnce(&mut dyn Listener) -> T) -> Option<T> {
-    let mut listener = LISTENER.take()?;
-    let out = crate::clock::hold(|| f(&mut *listener));
-    LISTENER.set(Some(listener));
-    Some(out)
+/// `f` with each listener, outside of the solver's time. `false` where there is none.
+fn told(mut f: impl FnMut(&mut dyn Listener)) -> bool {
+    let mut listeners = LISTENERS.take();
+    if listeners.is_empty() {
+        return false;
+    }
+    crate::clock::hold(|| listeners.iter_mut().for_each(|l| f(&mut **l)));
+    LISTENERS.set(listeners);
+    true
+}
+
+/// Ends what [`given`] or [`stands_for`] began. The models are known by their addresses, so it
+/// borrows them: they can neither move nor go while it lives.
+#[must_use = "it lasts only while this lives"]
+pub struct Stands<'m>(bool, PhantomData<&'m ModelRepr>);
+
+impl Drop for Stands<'_> {
+    fn drop(&mut self) {
+        if self.0 {
+            FORMS.with_borrow_mut(|f| f.pop());
+        }
+    }
+}
+
+fn address(model: &ModelRepr) -> usize {
+    std::ptr::from_ref(model) as usize
+}
+
+/// A listener wants to know what a search says of `model` ([`Search::back`]).
+pub fn given(model: &ModelRepr) -> Stands<'_> {
+    let is = address(model);
+    FORMS.with_borrow_mut(|f| f.push(Form { is, of: None }));
+    Stands(true, PhantomData)
+}
+
+/// Say that the optimal value of `form` is that of `model`, as far as `bound` tells: it makes
+/// a bound of `form` one of `model`. `point` gives the columns of `model` at a point of `form`.
+pub fn stands_for<'m>(
+    form: &'m ModelRepr,
+    model: &'m ModelRepr,
+    point: impl Fn(Vec<f64>, PointOf) -> Vec<f64> + 'static,
+    bound: impl Fn(f64) -> f64 + 'static,
+) -> Stands<'m> {
+    let news = is_heard() && !std::ptr::eq(form, model);
+    if news {
+        let of = Some((address(model), Rc::new(point) as _, Rc::new(bound) as _));
+        let is = address(form);
+        FORMS.with_borrow_mut(|f| f.push(Form { is, of }));
+    }
+    Stands(news, PhantomData)
+}
+
+/// [`stands_for`] with the columns of `model` first, and its bounds.
+pub fn stands_as_it_is<'m>(form: &'m ModelRepr, model: &'m ModelRepr) -> Stands<'m> {
+    stands_for(form, model, first(model.n_vars), |b| b)
+}
+
+/// The first `n` columns of a point.
+pub fn first(n: usize) -> impl Fn(Vec<f64>, PointOf) -> Vec<f64> + 'static {
+    move |mut x, _| {
+        x.truncate(n);
+        x
+    }
+}
+
+/// The way from `model` to the [`given`] one.
+fn way_back(model: &ModelRepr) -> Option<Back> {
+    let mut at = address(model);
+    let mut way = Vec::new();
+    FORMS.with_borrow(|forms| {
+        for form in forms.iter().rev() {
+            if form.is != at {
+                continue;
+            }
+            let Some((of, point, bound)) = &form.of else {
+                return Some(Back(way));
+            };
+            way.push((point.clone(), bound.clone()));
+            at = *of;
+        }
+        None
+    })
 }
 
 /// Ends what [`within`] began.
@@ -389,7 +534,7 @@ pub struct Within(Option<&'static str>);
 
 /// Name a part of the solve that begins here.
 pub fn within(part: &'static str) -> Within {
-    let heard = told(|l| l.enters(part)).is_some();
+    let heard = told(|l| l.enters(part));
     if heard {
         PATH.with_borrow_mut(|p| p.push(part));
     }
@@ -463,6 +608,7 @@ pub fn search(method: &'static str, model: &ModelRepr, checks: bool) -> Scope {
         method,
         model,
         path: PATH.with_borrow(Clone::clone),
+        back: way_back(model),
     };
     told(|l| l.begins(&search));
     Scope {
@@ -513,7 +659,7 @@ impl Scope {
             f.to = (0..n).map(whole).collect();
             f.back = (0..n).map(Some).collect();
         });
-        told(|l| l.columns(own));
+        told(|l| l.columns(own.clone()));
     }
 
     /// The search is over, with this answer.
@@ -879,7 +1025,9 @@ impl Tap {
 
     /// Whether boxes and points will be asked for.
     pub(crate) fn looks(&self) -> bool {
-        told(|l| l.looks()).unwrap_or(false)
+        let mut looks = false;
+        told(|l| looks |= l.looks());
+        looks
     }
 
     pub(crate) fn step(&self, at: At, now: Progress, node: Option<Raw>, look: &dyn Look) {
