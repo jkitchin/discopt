@@ -88,17 +88,19 @@ def test_flag_is_default_on(monkeypatch):
     [52, pytest.param(114, marks=[pytest.mark.slow, pytest.mark.correctness])],  # 114: ~27 s
 )
 def test_default_hull_certifies_battery_seed(monkeypatch, seed):
-    """The default path (no flag set). Seed 52: with ``=0`` the hull search hits the
-    node budget (1,170 nodes and a 60 s time limit on the panel, bound -2.5705 against
-    the optimum -2.53219); by default it certifies in 7 nodes. Seed 114 is the
-    certification the flag once lost (29 nodes either way on the panel)."""
+    """The default path (no flag set), the Rust crate's logic route. Seed 52: with ``=0``
+    the hull search ran out of time (2,475 nodes in 120 s; 1,170 nodes and 60 s on the
+    Python tree's panel, bound -2.5705 against the optimum -2.53219); by default it
+    certifies in 7 nodes and 0.3 s. Seed 114 is the certification the flag once lost
+    (16 nodes ON, 45 OFF on the crate). ``deterministic=True`` would decline the crate
+    and measure the Python tree (25 nodes, 32 s on CI)."""
     import test_1858_disjunct_rhs as T
 
     monkeypatch.delenv(FLAG, raising=False)
     m = T._battery_model(seed, raw=False)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        r = m.solve(gdp_method="hull", max_nodes=60, deterministic=True, time_limit=120)
+        r = m.solve(gdp_method="hull", max_nodes=60, time_limit=120)
     assert r.status == "optimal", (r.status, r.node_count, r.bound)
 
 

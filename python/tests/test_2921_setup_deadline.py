@@ -100,6 +100,8 @@ def test_expiry_in_any_phase_ends_the_solve_without_an_engine(phase, monkeypatch
     assert rows == [(id(c), c.sense) for c in m._constraints]
     for v, (lo, hi) in zip(m._variables, bounds, strict=True):
         assert np.array_equal(v.lb, lo) and np.array_equal(v.ub, hi)
+    # On any route: the default one takes 0.03 s, the Python tree 2.5 s (15 s on CI).
+    monkeypatch.undo()
     assert m.solve(time_limit=30).x is not None
 
 
