@@ -22,7 +22,6 @@ DATA = pathlib.Path(__file__).parent / "data" / "minlplib"
 
 
 def _solve(name, monkeypatch, flag, tl):
-    monkeypatch.setenv("DISCOPT_KERNEL_DECLINE_EXACT", flag)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         return from_nl(str(DATA / f"{name}.nl")).solve(time_limit=tl)

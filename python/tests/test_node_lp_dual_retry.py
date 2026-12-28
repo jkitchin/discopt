@@ -65,9 +65,6 @@ def _solve(retry: str) -> dict:
         DISCOPT_NODE_LP_DUAL_RETRY=retry,
         DISCOPT_LP_DUAL_DSE="0",
         DISCOPT_PROFILE="1",
-        DISCOPT_KERNEL_UNI_TANGENT_CUTS="0",  # see the module docstring
-        DISCOPT_KERNEL_CONVEX_CUT_SPLIT="0",  # likewise
-        DISCOPT_KERNEL_PROPAGATION_ROBUST="0",  # likewise
     )
     env.pop("DISCOPT_LU_ENGINE", None)  # the default LU, hfactor
     out = subprocess.run(

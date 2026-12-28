@@ -107,7 +107,6 @@ def _pin_python_tree(monkeypatch):
     multi-column square (``DISCOPT_KERNEL_LINFORM_SQUARE``, #2419) this dispersion
     model routes to the kernel by default and never reaches it, so pin the Python
     tree with the kernel's documented opt-out."""
-    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
 
 
 def _assert_python_tree(r):

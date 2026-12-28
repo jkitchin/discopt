@@ -59,7 +59,6 @@ _UNTESTED_FINDERS = {
 def _solve_recording(monkeypatch, on: bool):
     """Solve the small GDP; record each constructor call (its ``dive`` argument,
     how many points it returned, and whether an incumbent existed when it began)."""
-    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
     monkeypatch.setenv("DISCOPT_GDP_LOA_PROPOSER", "0")
     monkeypatch.setenv("DISCOPT_GDP_CONFIG_PREROOT", "1" if on else "0")
     calls: list[dict] = []

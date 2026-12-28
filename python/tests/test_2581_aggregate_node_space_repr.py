@@ -89,7 +89,6 @@ def _solve(monkeypatch, flag):
     monkeypatch.setenv("DISCOPT_NODE_SPACE_REPR", flag)
     # The Python spatial loop, where in-tree presolve runs per node; the native
     # kernel takes this model by default (and, since #2584, with pounce_options too).
-    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
     return _issue_model().solve(time_limit=60.0, max_nodes=200, deterministic=True)
 
 

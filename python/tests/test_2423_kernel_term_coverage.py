@@ -87,7 +87,6 @@ CASES = [_st_e09_like, _ratio, _trilinear, _aux_square, _linform_sqrt]
 def default_flags(monkeypatch):
     for k in [k for k in os.environ if k.startswith("DISCOPT_KERNEL_")]:
         monkeypatch.delenv(k)
-    monkeypatch.delenv("DISCOPT_NATIVE_SPATIAL_KERNEL", raising=False)
     return monkeypatch
 
 

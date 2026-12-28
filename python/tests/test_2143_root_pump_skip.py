@@ -247,7 +247,6 @@ def test_on_runs_the_pumps_without_an_incumbent(monkeypatch, caplog):
     from discopt.modeling.core import from_nl
 
     monkeypatch.setenv(_FLAG, "1")
-    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
     calls: list[int] = []
     real_pump = PH.round_and_fix
 

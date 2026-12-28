@@ -202,7 +202,6 @@ def test_pounce_batch_end_to_end_wide_bilinear(monkeypatch):
     documented opt-out to reach the unit under test.
     """
     monkeypatch.setattr(S, "_POUNCE_BATCH_MIN_VARS", 0)
-    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
 
     sizes: list[int] = []
     orig = S._solve_batch_pounce

@@ -274,7 +274,6 @@ def test_a_callback_returning_nothing_leaves_the_solve_byte_identical(monkeypatc
     presence alone would be a confound in any measurement using it."""
     # #2015: the native kernel now takes the callback-free baseline, while a cut
     # callback keeps a solve on the Python tree; compare like with like.
-    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
     m, _x, _y = _hyperbola_model()
     baseline = m.solve(time_limit=60)
 

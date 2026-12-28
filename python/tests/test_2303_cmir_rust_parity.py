@@ -88,8 +88,6 @@ def test_a_real_root_cut_stage_gets_the_reference_rows(monkeypatch):
     import discopt.solvers._root_cuts as RC
     from discopt.modeling.core import from_nl
 
-    monkeypatch.setenv("DISCOPT_CONVEX_KERNEL", "0")
-    monkeypatch.setenv("DISCOPT_CONVEX_MINLP_ROUTE", "0")
     counts = {"rows": 0, "cuts": 0, "stage": 0}
     real_rows = R.cmir_rows_py
 

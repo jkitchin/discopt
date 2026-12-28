@@ -159,7 +159,6 @@ def _assert_pq_certified(r):
 def test_slack_off_certifies_on_either_root_arm(monkeypatch):
     """With the slack off, the real solve is sound whichever arm the platform's root
     LP takes; a bound-less root is closed by the #933 fallback."""
-    monkeypatch.setenv("DISCOPT_KERNEL_CUTOFF_OBBT_SLACK", "0")
     r = _quiet_solve(pq_pooling(), max_nodes=200, time_limit=120)
     _assert_pq_certified(r)
     if r.solver_stats["root/status"] == "undecided":
@@ -174,7 +173,6 @@ def test_fallback_bound_that_closes_the_gap_certifies(monkeypatch, caplog):
     bound meets the incumbent, which is a proof, and the log names the real exit."""
     import discopt._rust as R
 
-    monkeypatch.setenv("DISCOPT_KERNEL_CUTOFF_OBBT_SLACK", "0")
     real_tree = R.solve_spatial_tree_py
     injected = []
 

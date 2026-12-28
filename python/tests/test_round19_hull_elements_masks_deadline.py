@@ -213,7 +213,6 @@ def test_per_node_bound_tightening_never_gets_a_deadline_past_the_time_limit(mon
     import discopt._relax.obbt as obbt
     import discopt.solver as solver
 
-    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")  # the tree whose nodes run it
     monkeypatch.setattr(solver, "_PER_NODE_OBBT_PER_NODE_S", 1e4)
     limit = 60.0
     seen = []

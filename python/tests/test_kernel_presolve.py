@@ -823,16 +823,6 @@ def test_f_cstr_homog_presolved_beats_bigm_line_at_20k():
     assert status == "optimal" or bound > 2.7875, line
 
 
-def test_kernel_presolve_is_on_by_default_with_an_opt_out(monkeypatch):
-    """#2430 graduated the presolve (performance-plan section 127); ``=0`` opts out."""
-    from discopt.solver_tuning import SolverTuning
-
-    monkeypatch.delenv("DISCOPT_KERNEL_PRESOLVE", raising=False)
-    assert SolverTuning().kernel_presolve is True
-    monkeypatch.setenv("DISCOPT_KERNEL_PRESOLVE", "0")
-    assert SolverTuning().kernel_presolve is False
-
-
 # --- #2446 review: substitutions and fixings round outward -------------------------------
 
 

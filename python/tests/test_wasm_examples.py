@@ -97,10 +97,6 @@ def browser_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     certified in-house simplex -- not a relaxation of anything.
     """
     monkeypatch.setenv("DISCOPT_LP_MILP_BACKEND", "rust")
-    # And the convex-MINLP route, whose OA master is always HiGHS (the in-house
-    # master was retired) and raises the same ``HighsUnavailable``: worker.js
-    # turns the route off, so a convex MINLP takes the default spatial path.
-    monkeypatch.setenv("DISCOPT_CONVEX_MINLP_ROUTE", "0")
     _block_imports(monkeypatch)
     _emulate_wasm32_repeat(monkeypatch)
 

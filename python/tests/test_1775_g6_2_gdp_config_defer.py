@@ -108,7 +108,6 @@ def test_the_deferred_call_runs_with_the_rest_of_the_grant(build, monkeypatch):
     # the root/deferred call sites, so the pre-root wave is pinned off.
     monkeypatch.setenv("DISCOPT_GDP_CONFIG_PREROOT", "0")
     # #2015: the native kernel now takes this model; the test is about the Python tree.
-    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
     calls: list[tuple[float, float]] = []
     real = PH.one_hot_config_subnlp
 
@@ -146,7 +145,6 @@ def test_opt_out_is_one_full_grant(build, monkeypatch):
     # the root/deferred call sites, so the pre-root wave is pinned off.
     monkeypatch.setenv("DISCOPT_GDP_CONFIG_PREROOT", "0")
     # #2015: the native kernel now takes this model; the test is about the Python tree.
-    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
     calls: list[float] = []
     real = PH.one_hot_config_subnlp
 

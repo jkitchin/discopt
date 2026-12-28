@@ -32,7 +32,6 @@ def _model() -> Model:
 
 
 def _solve(monkeypatch, flag: str):
-    monkeypatch.setenv("DISCOPT_KERNEL_UNI_TANGENT_CUTS", flag)
     r = _model().solve(time_limit=60)
     assert "native-spatial" in str(r.algorithm_route), r.algorithm_route
     assert r.status == "optimal"
@@ -58,7 +57,6 @@ def test_root_tangents_run_past_30_rounds_while_they_pay(monkeypatch):
     """#2893 (MINLPLib gilbert): a separable convex objective over many atoms needs more
     than the old flat cap of 30 root rounds; the kernel goes on while the bound rises.
     At a cap of 30 this root stops at 347.30 of 347.64, uncertified."""
-    monkeypatch.delenv("DISCOPT_KERNEL_UNI_CUT_ROUNDS_ROOT", raising=False)
     n = 300
     r = np.random.default_rng(0)
     c = r.uniform(-2, 2, n)

@@ -311,7 +311,6 @@ def test_skip_convex_check_docstring_states_local_solve():
 
 
 def _kernel_gap_solve(monkeypatch, **kw):
-    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "1")
     with warnings.catch_warnings(record=True) as rec:
         warnings.simplefilter("always")
         r = _haverly().solve(time_limit=60, **kw)

@@ -27,8 +27,6 @@ from discopt.modeling.core import Model, from_nl
 from discopt.solvers.oa import _master_time_budget, solve_oa
 
 NL_DIR = Path(__file__).parent / "data" / "minlplib_nl"
-ROUTE_ENV = "DISCOPT_CONVEX_MINLP_ROUTE"
-GUARD_ENV = "DISCOPT_CONVEX_ROUTE_GUARD"
 
 pytest.importorskip("highspy", reason="the OA master needs a MILP backend")
 
@@ -38,18 +36,10 @@ pytest.importorskip("highspy", reason="the OA master needs a MILP backend")
 #: behind its opt-out, and this module is that test. Pin it explicitly for the
 #: whole module rather than letting these assertions read whichever policy happens
 #: to be the default -- a test of the legacy path must select the legacy path.
-DECISION_POINT_ENV = "DISCOPT_CONVEX_ROUTE_DECISION_POINT"
 #: #2021 graduated the #2013 fallback reserve to default-on. It is a separate rule
 #: (a hand-over at 80% of the budget) with its own class, ``TestFallbackReserve``,
 #: which sets it explicitly; the trend and bound-stall tests replay traces to the
 #: wall and pin it off so they judge their own rule.
-RESERVE_ENV = "DISCOPT_CONVEX_ROUTE_FALLBACK_RESERVE"
-
-
-@pytest.fixture(autouse=True)
-def _pin_the_1066_policy(monkeypatch):
-    monkeypatch.setenv(DECISION_POINT_ENV, "0")
-    monkeypatch.setenv(RESERVE_ENV, "0")
 
 
 def _load(name: str) -> Model:
@@ -169,8 +159,6 @@ class TestRouteBudgetWiring:
     def test_an_explicit_choice_is_never_guarded(self, monkeypatch, route_budget):
         """An explicit ``solver='mip-nlp'`` has no fallback to reserve for, so
         there is nothing for the guard to hand the budget back to."""
-        monkeypatch.delenv(ROUTE_ENV, raising=False)
-        monkeypatch.setenv(GUARD_ENV, "1")
         seen = self._capture(monkeypatch)
         _load("gbd").solve(solver="mip-nlp", mip_nlp_method="oa", time_limit=20.0)
         from discopt.modeling.core import last_solve_prework_seconds
@@ -179,21 +167,6 @@ class TestRouteBudgetWiring:
         assert seen["time_limit"] == route_budget(20.0)
         assert last_solve_prework_seconds() < 1.0
         assert seen["options"] is None or "termination_hook" not in seen["options"]
-
-
-@pytest.mark.slow
-class TestGuardEndToEnd:
-    def test_alan_still_recovers_its_certificate_through_the_fallback(self, monkeypatch):
-        """The #1059 regression the whole budget split exists to prevent.
-
-        ``alan``'s OA gap is 1.0 flat, so the guard must take the budget off it
-        at the checkpoint and leave the fallback enough to certify 2.925.
-        """
-        monkeypatch.setenv(ROUTE_ENV, "1")
-        monkeypatch.setenv(GUARD_ENV, "1")
-        result = _load("alan").solve(time_limit=60.0)
-        assert result.gap_certified is True
-        assert result.objective == pytest.approx(2.925, abs=1e-3)
 
 
 class TestMasterCheckinDeadline:

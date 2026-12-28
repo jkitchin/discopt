@@ -34,7 +34,8 @@ pytest.importorskip("pounce")
 TAPE_ENV: dict = {}
 # The Rust crate (#2610) takes the nonconvex models by default and has no JAX arm, so an
 # opt-out is asked for on the route that reads it.
-PYTHON_ROUTE = {"DISCOPT_SPATIAL_CRATE": "0", "DISCOPT_LINEAR_CRATE": "0"}
+# The Python routes in a child process: deterministic= steps the crate aside.
+PYTHON_ROUTE = {"DISCOPT_DETERMINISTIC": "1"}
 JAX_ENV = {"DISCOPT_NLP_EVAL": "jax", "DISCOPT_SEPGRAD": "jax", **PYTHON_ROUTE}
 
 # The plan asks for "a set spanning all 10 ProblemClass values". The original

@@ -93,7 +93,6 @@ def _assert_published_pair_meets_zero_optca(r, optcr: float) -> None:
 @pytest.mark.parametrize("sense", ["min", "max"])
 @pytest.mark.parametrize("native", ["1", "0"], ids=["native-kernel", "python-tree"])
 def test_zero_optca_solves_on_spatial_routes(monkeypatch, sense, native):
-    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", native)
     options = _gams_options(1e-4, 0.0)
     r = _bilinear(sense).solve(
         time_limit=60, gap_tolerance=options["gap"], abs_gap_tolerance=options["abs_gap"]

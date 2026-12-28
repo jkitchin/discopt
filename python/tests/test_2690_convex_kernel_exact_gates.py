@@ -52,10 +52,6 @@ def _linear(f):
     ],
 )
 def test_solve_reaches_the_exact_maximum(build, arg, kw, expected, monkeypatch):
-    # #2730: an explicit abs_gap_tolerance no longer diverts the #1059 route to the
-    # kernel; the route is switched off so these cases still exercise the kernel.
-    if "abs_gap_tolerance" in kw:
-        monkeypatch.setenv("DISCOPT_CONVEX_MINLP_ROUTE", "0")
     r = build(arg).solve(**kw)
     assert r.bound >= expected - 1e-6
     assert r.objective == pytest.approx(expected, abs=1e-6)

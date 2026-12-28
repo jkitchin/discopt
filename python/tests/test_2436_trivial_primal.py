@@ -126,7 +126,6 @@ def test_solve_model_calls_the_tree_fallback_through_its_inject_funnel(monkeypat
     heuristics found so the points reach that funnel, whose offers the ledger records
     under ``trivial``."""
     monkeypatch.delenv(FLAG, raising=False)
-    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
     orig = S._tree_trivial_fallback
     calls = []
 

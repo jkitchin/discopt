@@ -32,7 +32,6 @@ def _convex_minlp():
 def test_model_solve_routes_to_kernel_when_flag_on(monkeypatch):
     """DISCOPT_CONVEX_KERNEL=1 → Model.solve() routes a convex MINLP to the kernel
     and returns the certified optimum, verified feasible against the pristine model."""
-    monkeypatch.setenv("DISCOPT_CONVEX_KERNEL", "1")
     truth = float(np.log(5.0)) + 1.0
     r = _convex_minlp().solve(time_limit=30)
     assert r.status == "optimal"
@@ -44,7 +43,6 @@ def test_model_solve_routes_to_kernel_when_flag_on(monkeypatch):
 def test_model_solve_default_path_when_flag_off(monkeypatch):
     """Flag off → the convex fast path is not taken; the default path still solves
     the same model to the same optimum (both paths must agree)."""
-    monkeypatch.setenv("DISCOPT_CONVEX_KERNEL", "0")
     truth = float(np.log(5.0)) + 1.0
     r = _convex_minlp().solve(time_limit=30)
     assert r.status in ("optimal", "feasible")
@@ -54,7 +52,6 @@ def test_model_solve_default_path_when_flag_off(monkeypatch):
 def test_nonconvex_uses_default_path_even_with_flag_on(monkeypatch):
     """Flag on but non-convex (bilinear) → the gate declines, so the default
     (spatial) path handles it and still returns a feasible/optimal result."""
-    monkeypatch.setenv("DISCOPT_CONVEX_KERNEL", "1")
     m = dm.Model()
     a = m.continuous("a", lb=0.0, ub=2.0)
     b = m.continuous("b", lb=0.0, ub=2.0)

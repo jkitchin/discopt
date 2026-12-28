@@ -34,7 +34,6 @@ def _model(sense, s_ub, form="le"):
 def test_solve_reaches_the_optimum(sense, s_ub, monkeypatch):
     # #2730: an explicit abs_gap_tolerance no longer diverts the #1059 route to the
     # kernel; the route is switched off so these cases still exercise the kernel.
-    monkeypatch.setenv("DISCOPT_CONVEX_MINLP_ROUTE", "0")
     r = _model(sense, s_ub).solve(abs_gap_tolerance=1e-6)
     want = 1.25 if sense == "max" else -1.25
     if sense == "max":

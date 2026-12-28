@@ -210,7 +210,6 @@ def test_a_big_m_covers_every_exponent_of_an_array():
 )
 def test_a_vector_row_is_lifted_entry_by_entry(row, monkeypatch):
     """One scalar column stood for ``x * y`` with a vector ``x``, so its entries had to agree."""
-    monkeypatch.setenv("DISCOPT_SPATIAL_CRATE", "0")
     m = dm.Model("vector")
     x, y = m.integer("x", shape=(2,), lb=0, ub=4), m.integer("y", lb=0, ub=3)
     m.subject_to(row(dm, x, y))
@@ -242,7 +241,6 @@ T = np.array([0.3, 1.2, 2.0])
 def test_a_function_of_constants_is_a_number(value, monkeypatch):
     """Such a coefficient made a linear row nonlinear and a convex one unproven."""
     for crate in ("1", "0"):
-        monkeypatch.setenv("DISCOPT_LINEAR_CRATE", crate)
         for kind in ("linear", "integer", "convex"):
             m = dm.Model("coefficient")
             x = m.continuous("x", shape=(3,), lb=0, ub=5)

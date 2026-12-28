@@ -123,7 +123,6 @@ def _refuse_first_terminal_verdict(monkeypatch):
 
 
 def _solve(monkeypatch, fallback):
-    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
     monkeypatch.setenv("DISCOPT_INCUMBENT_REPAIR", "0")
     monkeypatch.setenv("DISCOPT_EXIT_VERIFIED_FALLBACK", fallback)
     seen = _refuse_first_terminal_verdict(monkeypatch)
@@ -177,7 +176,6 @@ def test_a_cutoff_emptied_root_is_not_an_infeasibility_proof(monkeypatch):
 
     from discopt.solvers import SolveStatus
 
-    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
     monkeypatch.setenv("DISCOPT_INCUMBENT_REPAIR", "0")
     # FBBT proves x >= 2 and y >= 1, so this model is a geometric program and the
     # #2589 GP route would solve it exactly before the spatial exit gate is reached.

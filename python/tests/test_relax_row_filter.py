@@ -262,7 +262,6 @@ def test_failure_triggered_never_fires_on_solving_instances(name, monkeypatch):
     # ex1221's ``x**1.5`` atoms are a native-kernel term, so the kernel (which has
     # no such relaxer) would certify it and the counter could never appear; pin
     # the solve to the tree so the observation below stays a positive one.
-    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
     r = dm.from_nl(path).solve(time_limit=20)
     stats = r.solver_stats or {}
 

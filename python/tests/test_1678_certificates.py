@@ -91,6 +91,5 @@ def _bypass_warnings(**kw):
 
 def test_kernel_opt_out_does_not_warn(monkeypatch):
     # With the kernel disabled the Python tree is what the user asked for.
-    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
     _, msgs = _bypass_warnings(strategy="depth_first")
     assert msgs == []

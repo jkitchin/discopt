@@ -311,10 +311,6 @@ def _bilinear_binary_minlp():
     return m
 
 
-def _with_kernel_on(monkeypatch):
-    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "1")
-
-
 @pytest.mark.parametrize(
     "kwargs",
     [
@@ -335,7 +331,6 @@ def test_kernel_feature_safe_declines_return_correct_optimum(monkeypatch, kwargs
     """#789: with the kernel ON, a solve requesting a Python-engine feature the
     kernel does not honour must route to the Python engine and still certify the
     true optimum (obj 2.0) — never a withheld/None result."""
-    _with_kernel_on(monkeypatch)
     m = _bilinear_binary_minlp()
     res = m.solve(time_limit=120.0, **kwargs)
     assert res.status in ("optimal", "feasible"), res.status
@@ -348,7 +343,6 @@ def test_kernel_verifies_final_incumbent_and_declines_false_primal(monkeypatch):
     incumbent and decline (route to the Python engine), so the reported result
     is the true optimum — not the #779-withheld None. A plain (feature-safe)
     solve exercises the verification path directly."""
-    _with_kernel_on(monkeypatch)
     m = _bilinear_binary_minlp()
     res = m.solve(time_limit=120.0)
     assert res.objective is not None, "withheld/None: false primal escaped kernel verification"

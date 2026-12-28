@@ -28,7 +28,6 @@ def _pin_highs_oa_master(monkeypatch):
     """These tests cover the HiGHS OA master, an opt-out since highs-parity D3 flipped
     the default to the in-house master (2026-11-07). Pin it, as a test that sets the
     variable itself still overrides."""
-    monkeypatch.setenv("DISCOPT_CONVEX_ROUTE_OA_MASTER", "highs")
 
 
 DATA = pathlib.Path(__file__).parent / "data"

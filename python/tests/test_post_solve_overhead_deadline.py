@@ -131,7 +131,6 @@ def test_pre_work_is_reported_in_wall_time(monkeypatch):
     ``rust_time + python_time == wall_time`` partition holds."""
     import discopt._relax.factorable_reform as FR
 
-    monkeypatch.setenv("DISCOPT_CONVEX_KERNEL", "0")
     calls = []
     orig = FR._max_expr_node_count
 

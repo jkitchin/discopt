@@ -132,7 +132,6 @@ def _synthesis_gdp() -> dm.Model:
 
 
 def test_synthesis_gdp_root_stage_reads_the_simplex_basis(monkeypatch):
-    monkeypatch.setenv("DISCOPT_CONVEX_KERNEL", "0")
     monkeypatch.delenv("DISCOPT_NLPBB_ROOT_CUTS_ENGINE", raising=False)
     monkeypatch.setenv("DISCOPT_NLPBB_ROOT_GMI_LP_BASIS", "1")  # a default-OFF opt-in
     got = {}

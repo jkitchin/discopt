@@ -155,7 +155,6 @@ def test_gdp_2303_certifies_the_same_optimum_with_the_exit_on(monkeypatch):
     No round count or stop reason is asserted: those depend on the BLAS kernel (on
     Haswell-class kernels the loop already stops on ``stall`` at 49 rounds).
     """
-    monkeypatch.setenv("DISCOPT_CONVEX_KERNEL", "0")
     monkeypatch.setenv("DISCOPT_NLPBB_ROOT_CUTS_TAILOFF", "1")
     stages = []
     real = RC.generate_root_cuts

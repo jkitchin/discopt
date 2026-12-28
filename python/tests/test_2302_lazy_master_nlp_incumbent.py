@@ -200,7 +200,6 @@ def test_gate_sizing_master_prunes_on_the_nlp_incumbent(monkeypatch, request):
     ``test_gate_sizing_on_the_default_pricing``)."""
     if rerun_with_env(request, LP_DEVEX):
         return
-    monkeypatch.delenv("DISCOPT_CONVEX_ROUTE_OA_MASTER", raising=False)
     monkeypatch.delenv("DISCOPT_OA_MASTER_NLP_INCUMBENT", raising=False)
     r = _gate_sizing().solve(**_ROUTE)
     assert r.status == "optimal" and r.gap_certified
@@ -235,7 +234,6 @@ def test_gate_sizing_on_the_default_pricing(monkeypatch):
     same optimum. Whether Devex spends fewer fixed NLPs is a question for a
     multi-instance panel, not for one instance. What this test pins is that the
     default reaches the engine as Devex and that both pricings certify the optimum."""
-    monkeypatch.delenv("DISCOPT_CONVEX_ROUTE_OA_MASTER", raising=False)
     monkeypatch.delenv("DISCOPT_OA_MASTER_NLP_INCUMBENT", raising=False)
     monkeypatch.delenv("DISCOPT_OA_MASTER_DUAL_PRICING", raising=False)
     # #2481: the bar measures pricing. The master's own heuristics (default ON) each
@@ -283,7 +281,6 @@ def test_master_pricing_opt_out_follows_the_engine(monkeypatch):
     """``DISCOPT_OA_MASTER_DUAL_PRICING=default`` hands the master the engine's
     process-wide pricing (DSE since #2413): still certified at the same optimum,
     and the stats say no pin was sent. Measured 2026-12-03: 53 fixed NLPs."""
-    monkeypatch.delenv("DISCOPT_CONVEX_ROUTE_OA_MASTER", raising=False)
     monkeypatch.delenv("DISCOPT_OA_MASTER_NLP_INCUMBENT", raising=False)
     monkeypatch.setenv("DISCOPT_OA_MASTER_DUAL_PRICING", "default")
     r = _gate_sizing().solve(**_ROUTE)
@@ -356,7 +353,6 @@ def test_lazy_entry_dual_pricing_is_validated_and_reported():
 
 
 def test_opt_out_wires_no_offer(monkeypatch):
-    monkeypatch.delenv("DISCOPT_CONVEX_ROUTE_OA_MASTER", raising=False)
     monkeypatch.setenv("DISCOPT_OA_MASTER_NLP_INCUMBENT", "0")
     r = _gate_sizing().solve(**_ROUTE)
     assert r.status == "optimal" and r.gap_certified

@@ -32,7 +32,6 @@ HAVERLY_OPT = -400.0
 def _solve(monkeypatch, flag: str, time_limit: float):
     monkeypatch.setenv("DISCOPT_ROOT_PROBE_KEEP_ON_TIMEOUT", flag)
     # The probe under test belongs to the Python spatial tree.
-    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
     orig = MccormickLPRelaxer.solve_at_node
     calls: list[float] = []
 

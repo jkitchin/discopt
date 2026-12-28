@@ -99,7 +99,6 @@ def test_maxmineig2_certifies_within_tolerance(monkeypatch):
     # The Python LP route is what this test pins. Since #2649 the native kernel
     # applies the same rule and solves maxmineig2 itself, so the Python node LPs
     # never run by default (that route: test_box_clip_exit_gate).
-    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
     MS.FARKAS_OUTCOMES.clear()
     m = from_nl(os.path.join(_DATA, "maxmineig2_box.nl"))
     r = m.solve(time_limit=120.0, max_nodes=50, deterministic=True)

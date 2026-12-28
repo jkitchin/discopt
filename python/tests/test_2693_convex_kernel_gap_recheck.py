@@ -38,10 +38,6 @@ CASES = [
 @pytest.mark.parametrize("maximize", [True, False])
 @pytest.mark.parametrize("scale,shift,opts,best", CASES)
 def test_certified_pair_closes_the_requested_gap(scale, shift, opts, best, maximize, monkeypatch):
-    # #2730: an explicit abs_gap_tolerance no longer diverts the #1059 route to the
-    # kernel; the route is switched off so these cases still exercise the kernel.
-    if "abs_gap_tolerance" in opts:
-        monkeypatch.setenv("DISCOPT_CONVEX_MINLP_ROUTE", "0")
     r = _model(scale, shift, maximize).solve(**opts)
     sign = 1.0 if maximize else -1.0
     if r.gap_certified:
