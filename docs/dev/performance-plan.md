@@ -32986,7 +32986,7 @@ A round of adversarial testing on `main` at `37f457a`: metamorphic pairs, compar
 
 **The edge of a domain** (`once.rs`). `min (x - .5)^2 + (y - 1)^2` with `u ln u <= 5`, `u = x / 2 - 1`, has its optimum at `u = 0`. The local solve had the box as declared, whose steps go around points without a value: 3,000 iterations, 2.3 s, and then a tree. It now has the end of the domain, as a bound for one variable and as a row `u >= 0` for more, and ends in under 100 iterations. The multiplier found is that of the domain, which is no constraint of the model, so none are reported there and a warning says why. `main` reports none there either.
 
-**Entropies** (`DISCOPT_ENTROPY_FORMS`, default ON). `1.2 * x * ln(x)` is read `(1.2 x) ln(x)`: a product of two unrelated factors, without a lower bound where `x` can be 0. Both canonicalisers now see `c t ln(d t)` in every order, with `log2` and `log10`. `x ln(x / s)` is taken for convex with `s >= 0` and not only `s > 0`, and propagation gives `t ln t` its own range, from `-1/e` on, also where a file has the sum `t` twice.
+**Entropies** (`DISCOPT_ENTROPY_FORMS`, default ON). `1.2 * x * ln(x)` is read `(1.2 x) ln(x)`: a product of two unrelated factors, without a lower bound where `x` can be 0. Both canonicalisers now see `c t ln(d t)` in every order, with `log2` and `log10`. `x ln(x / s)` is taken for convex with `s >= 0` and not only `s > 0`, and propagation gives `t ln t` its own range, from `-1/e` on, also where a file has the sum `t` twice. The Gibbs energy of a reformer, `sum n_i (g_i + ln(n_i / sum n))` with element balances (`test_1616_pole_excluded_by_constraints.py`), had no bound on any route as written. One local solve proves it now, at the value of the model with a column for the sum.
 
 **Crashes and a refusal.** `1 / x` over `[0, 5e-324]` raised `OverflowError` in Python. The Rust builder refused a model if a column that it had added itself had an end past 1e20, or if propagation had moved an end there. Such an end now stops short of the infinity of the LP, or stays the declared one; for a variable that the model declares past it the refusal stands. A model with a term wholly past 1e20 has no envelope of it at any node: `k (x - 1)^2 / (k (1 + x^2))` with `k = 2^-70` ran for 30 s with a bound of -1.5 once it was no longer refused, where another route of `Model.solve()` proves 0.1 in under a second (`test_2421_kernel_admission_flags.py` found this). So the crate still refuses such a model if a caller has another method (`SolveOptions::others_follow`), and with `solver="rust"` gives its best point without a proof.
 
@@ -32994,17 +32994,18 @@ A round of adversarial testing on `main` at `37f457a`: metamorphic pairs, compar
 
 | 300 models each | certified, `main` | now | lost | time, `main` | now |
 |---|---|---|---|---|---|
-| convex, over open variables | 189 | 299 | 0 | 109.2 s | 7.2 s |
-| with entropies | 192 | 205 | 0 | 109.6 s | 98.2 s |
-| nonconvex, over open variables | 268 | 270 | 0 | 44.5 s | 41.8 s |
+| convex, over open variables | 189 | 299 | 0 | 113.7 s | 10.7 s |
+| with entropies | 191 | 206 | 0 | 116.5 s | 105.0 s |
+| nonconvex, over open variables | 266 | 268 | 0 | 51.6 s | 48.8 s |
 
-No bound passes a point of the other run in 918 comparisons, and three `OverflowError`s are gone.
+No bound passes a point of the other run in 918 comparisons, and three `OverflowError`s are gone. The generators of the round with new seeds on the final build: 3,635 checks, among them 696 against SCIP, and `oximo_fuzz` 480 models of six families, without a wrong answer.
 
 *Real models.* No answer of one build contradicts one of the other. Certified, `main` and now:
 
 | | `Model.solve()` | `discopt-solver` |
 |---|---|---|
 | 74 in-repo models, 5 s | 60 and 60 | 60 and 60 of 79 |
+| the other 86 in-repo models, 5 s | | 80 and 80 |
 | 424 small MINLPLib models, 3 s | 385 and 386 | 386 and 385 |
 
 The three models in which the last cell differs end within half a second of the limit. Two of them alone at 15 s, and four others that had differed in earlier runs, three rounds in turn: the same nodes, objectives and bounds in both builds. `ex1252`, which seemed 7% slower next to other jobs, takes 6.48 s (sd 0.11) on `main` and 6.38 s (sd 0.15) now, five runs each in turn.

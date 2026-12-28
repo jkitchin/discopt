@@ -194,7 +194,8 @@ The release procedure that produces these entries is documented in
   iterations and about 2 s. It takes under 100 now. The multipliers are left out there, with a warning: they belong to the
   domain and to no constraint of the model.
 - **An entropy with a factor before it**, `1.2*x*log(x)`, `x*log(x/3)` or `2*x*log10(x)`, had no lower bound where `x` can be 0, and
-  neither had `x*log(x/s)` where `s` can be 0. `DISCOPT_ENTROPY_FORMS=0` gives the older reading.
+  neither had `x*log(x/s)` where `s` can be 0. The equilibrium of a reformer written with `n*log(n/sum(n))` is now proved as it
+  stands, without a variable for the sum that is kept above 0. `DISCOPT_ENTROPY_FORMS=0` gives the older reading.
 - **`OverflowError` out of `Model.solve()`** for the reciprocal of a variable with a range of about 1e-300, and a `ValueError` with
   `solver="rust"` where an intermediate value or a propagated bound went past 1e20.
 - **Wrong certificates beside a pole**, on every route. With `x0/u <= 0.7`, `x1/u >= 0.1` and `u = x0 + x1 - 2`, `solver="bb"`
