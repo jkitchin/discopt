@@ -391,10 +391,17 @@ def _charge_can_be_small(hessian: np.ndarray) -> bool:
 
     Work control only: a clearly indefinite objective (most nonconvex QPs) is refused
     without propagating its rows.
+
+    A variable without a quadratic term only adds an eigenvalue of 0. The matrix of a wide
+    model with two such terms has 1,205 rows, and where processes compete for the cores the
+    threads of its eigenvalues wait for each other: 6 s for one call that takes 0.06 s alone.
     """
     sym = 0.5 * (hessian + hessian.T)
-    scale = float(np.max(np.abs(sym), initial=0.0))
-    return bool(np.linalg.eigvalsh(sym)[0] >= -1e-8 * scale)
+    active = np.flatnonzero(np.any(sym != 0.0, axis=1))
+    if active.size == 0:
+        return True
+    sym = sym[np.ix_(active, active)]
+    return bool(np.linalg.eigvalsh(sym)[0] >= -1e-8 * float(np.max(np.abs(sym))))
 
 
 def _oa_convexity_certificate_enabled() -> bool:

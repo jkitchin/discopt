@@ -832,6 +832,9 @@ pub(super) type RowCut = (f64, Vec<(usize, f64)>, f64);
 impl ConvexModel {
     /// The model over the box `lo..hi`, if it is proven convex there and is not
     /// linear. `Err` only for what the canonical form itself refuses.
+    ///
+    /// `Ok(None)` too for a column wholly past the infinity of the LP layer: its other end is cut
+    /// off there, and the LP over such a crossed box is empty, whatever the model is.
     pub(super) fn prove(
         model: &ModelRepr,
         lo: &[f64],
@@ -840,6 +843,9 @@ impl ConvexModel {
         deadline: Option<Instant>,
     ) -> Result<Option<Self>, BuildRefusal> {
         let n = model.n_vars;
+        if lo.iter().any(|&l| l >= INF) || hi.iter().any(|&h| h <= -INF) {
+            return Ok(None);
+        }
         let mut canon = Canon::new(model, deadline);
         let objective = canon.canon(model.objective, 0)?;
         let bodies = (model.constraints.iter())

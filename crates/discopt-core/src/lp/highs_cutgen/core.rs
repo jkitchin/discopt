@@ -20,13 +20,14 @@
 //! here each buffer is an owned `Vec` truncated to `rowlen`, which is equivalent
 //! because HiGHS never reads past `rowlen`.
 
-use super::cdouble::CDouble;
+use super::cdouble::{CDouble, ROUNDING_DROPPED};
 use super::domain::OpenNodeCounts;
 use super::integers::{frexp_exp, integral_scale, is_integral, nearest_integer};
 use super::random::{hash_pair_i32, HighsRandom};
 use super::stdalgo::{
     partial_sort, partition, pdqsort, pdqsort_branchless, pdqsort_f64, upper_bound,
 };
+use super::transformed_lp::highs_drops;
 
 /// `kHighsTiny`.
 pub const K_HIGHS_TINY: f64 = 1e-14;
@@ -43,7 +44,7 @@ pub struct BaseRow {
     /// Coefficient per position.
     pub vals: Vec<f64>,
     /// Right-hand side.
-    pub rhs: f64,
+    pub rhs: CDouble,
     /// Transformed upper bound per position (`kHighsInf` when unbounded).
     pub upper: Vec<f64>,
     /// Transformed LP solution value per position.
@@ -115,6 +116,8 @@ pub struct CutGenCore {
     rhs: CDouble,
     integral_support: bool,
     integral_coefficients: bool,
+    /// See [`CutGenCore::coef_err`].
+    coef_err: f64,
     rowlen: usize,
     initial_scale: f64,
     integerinds: Vec<usize>,
@@ -122,6 +125,26 @@ pub struct CutGenCore {
     /// Step budget of the mixed-integer cover lifting (`MAX_LIFT_WORK`; tests lower
     /// it to drive the refusal branch).
     lift_work_limit: u64,
+}
+
+/// The upper end of a column's shifted range, `gl + (gu - gl)` with the width as the `f64`
+/// the generator complements by: `gu` itself unless that width was rounded.
+fn upper_end(gl: f64, gu: f64) -> CDouble {
+    if gl == -K_HIGHS_INF {
+        return CDouble::new(gu);
+    }
+    let mut end = CDouble::new(gl) + (gu - gl);
+    end.renormalize();
+    end
+}
+
+/// `c * v`, by [`CDouble::prod`] when `c` is a plain `f64`.
+fn times(c: CDouble, v: f64) -> CDouble {
+    if c.lo == 0.0 {
+        CDouble::prod(c.hi, v)
+    } else {
+        c * v
+    }
 }
 
 /// `2^52`: every `f64` at or above it in magnitude is already an integer.
@@ -210,6 +233,7 @@ impl CutGenCore {
             rhs: CDouble::new(0.0),
             integral_support: false,
             integral_coefficients: false,
+            coef_err: 0.0,
             rowlen: 0,
             initial_scale: 1.0,
             integerinds: Vec::new(),
@@ -241,13 +265,20 @@ impl CutGenCore {
         self.path
     }
 
+    /// A bound on the relative error of the coefficients of the last cut: `0` for an exact
+    /// one, the rounding of each to `f64`, or more where c-MIR took a coefficient within
+    /// `1e-14` of an integer for that integer.
+    pub fn coef_err(&self) -> f64 {
+        self.coef_err
+    }
+
     // ---------------------------------------------------------------- helpers
 
     fn flip_complementation(&mut self, index: usize) {
         debug_assert!(self.upper[index] != K_HIGHS_INF);
         self.complementation[index] = 1 - self.complementation[index];
         self.solval[index] = self.upper[index] - self.solval[index];
-        self.rhs -= self.upper[index] * self.vals[index];
+        self.rhs -= CDouble::prod(self.upper[index], self.vals[index]);
         self.vals[index] = -self.vals[index];
     }
 
@@ -255,10 +286,23 @@ impl CutGenCore {
         if self.complementation.is_empty() {
             return;
         }
+        let mut shifted = 0.0f64;
         for i in 0..self.rowlen {
             if self.complementation[i] != 0 {
+                shifted += (self.upper[i] * self.vals[i]).abs();
                 self.flip_complementation(i);
             }
+        }
+        self.relax_for_shifts(shifted);
+    }
+
+    /// Relax the side of a cut whose columns are shifted back, `shifted` being the sum of
+    /// `|coefficient * shift|`: the coefficients' error ([`CutGenCore::coef_err`]) becomes one
+    /// of the side by it.
+    fn relax_for_shifts(&mut self, shifted: f64) {
+        let slack = self.coef_err * shifted;
+        if slack > ROUNDING_DROPPED && !highs_drops() {
+            self.rhs += slack;
         }
     }
 
@@ -329,7 +373,7 @@ impl CutGenCore {
                         if self.upper[i] == K_HIGHS_INF {
                             return false;
                         }
-                        self.rhs -= self.vals[i] * self.upper[i];
+                        self.rhs -= CDouble::prod(self.vals[i], self.upper[i]);
                     }
                     num_zeros += 1;
                     self.vals[i] = 0.0;
@@ -374,7 +418,7 @@ impl CutGenCore {
             }
             for &j in cancel_nzs.iter().take(num_cancel) {
                 if self.vals[j] < 0.0 {
-                    self.rhs -= self.vals[j] * self.upper[j];
+                    self.rhs -= CDouble::prod(self.vals[j], self.upper[j]);
                 } else {
                     maxact -= self.vals[j] * self.upper[j];
                 }
@@ -483,7 +527,7 @@ impl CutGenCore {
             });
             for i in 0..coversize {
                 let j = self.cover[i];
-                self.coverweight += vals[j] * upper[j];
+                self.coverweight += CDouble::prod(vals[j], upper[j]);
             }
             pdqsort(
                 &mut self.cover[coversize..max_cover_size],
@@ -517,7 +561,7 @@ impl CutGenCore {
                 break;
             }
             let j = self.cover[coversize];
-            self.coverweight += self.vals[j] * self.upper[j];
+            self.coverweight += CDouble::prod(self.vals[j], self.upper[j]);
             coversize += 1;
         }
         if coversize == 0 {
@@ -920,6 +964,8 @@ impl CutGenCore {
         };
 
         let mut rhs = (CDouble::new(upperl) - eta) * r - lambda;
+        // The cover's own coefficients, each rounded to `f64`, times the bounds they are at.
+        let mut shifted = 0.0f64;
         let mut integral_support = true;
         let mut newvals = std::mem::take(&mut self.vals);
         for i in 0..self.rowlen {
@@ -936,7 +982,8 @@ impl CutGenCore {
             }
             if coverflag[i] != 0 {
                 newvals[i] = -phi_l(-newvals[i]);
-                rhs += newvals[i] * upper[i];
+                rhs += CDouble::prod(newvals[i], upper[i]);
+                shifted += (newvals[i] * upper[i]).abs();
             } else {
                 newvals[i] = gamma_l(newvals[i]);
             }
@@ -952,6 +999,8 @@ impl CutGenCore {
             return false;
         }
         self.rhs = rhs;
+        self.coef_err = f64::EPSILON;
+        self.relax_for_shifts(shifted);
         self.integral_support = integral_support;
         self.integral_coefficients = false;
         true
@@ -1133,9 +1182,15 @@ impl CutGenCore {
         let scalrhs = self.rhs * scale;
         let downrhs = scalrhs.to_f64().floor();
         let f0 = scalrhs - downrhs;
+        // The trials above read `f0` off an `f64`, which on a side of `1e9` and a small
+        // scale is not this one: the bounds they enforce must hold here.
+        if !(0.5 * F0MIN..=1.0 - 0.5 * (1.0 - F0MAX)).contains(&f0.to_f64()) {
+            return false;
+        }
         let oneoveroneminusf0 = 1.0 / (1.0 - f0);
 
-        self.rhs = CDouble::new(downrhs * bestdelta);
+        self.rhs = CDouble::prod(downrhs, bestdelta);
+        self.coef_err = f64::EPSILON;
         self.integral_support = true;
         self.integral_coefficients = false;
         for j in 0..self.rowlen {
@@ -1156,6 +1211,10 @@ impl CutGenCore {
                 let mut aj = CDouble::new(downaj);
                 if fj > f0 {
                     aj += (fj - f0) * oneoveroneminusf0;
+                } else if fj < 0.0 {
+                    // Taken for the integer just above it: too large by `-fj / (1 - f0)`.
+                    let over = (-fj * oneoveroneminusf0).to_f64() / downaj.abs().max(1.0);
+                    self.coef_err = self.coef_err.max(over + f64::EPSILON);
                 }
                 self.vals[j] = (aj * bestdelta).to_f64();
             }
@@ -1189,6 +1248,7 @@ impl CutGenCore {
         let mut success = false;
         let mut save_integral_support = false;
         let mut save_integral_coefficients = false;
+        let mut save_coef_err = 0.0;
         let mut lifted_path = CutPath::None;
         if self.determine_cover(nodes) {
             if !has_continuous && !has_general_ints {
@@ -1206,6 +1266,13 @@ impl CutGenCore {
         if success {
             save_integral_support = self.integral_support;
             save_integral_coefficients = self.integral_coefficients;
+            // A knapsack cover's coefficients are integers, exactly; the others are each
+            // rounded once.
+            save_coef_err = if save_integral_coefficients {
+                0.0
+            } else {
+                f64::EPSILON
+            };
             let mut violation = -self.rhs.to_f64();
             let mut sqrnorm = 0.0f64;
             for i in 0..self.rowlen {
@@ -1237,6 +1304,7 @@ impl CutGenCore {
             self.inds = lifted_inds;
             self.integral_support = save_integral_support;
             self.integral_coefficients = save_integral_coefficients;
+            self.coef_err = save_coef_err;
             true
         } else {
             false
@@ -1251,12 +1319,13 @@ impl CutGenCore {
         only_initial_cmir_scale: bool,
     ) -> Option<CoreCut> {
         self.path = CutPath::None;
+        self.coef_err = 0.0;
         self.rowlen = row.inds.len();
         self.inds = row.inds.clone();
         self.vals = row.vals.clone();
         self.upper = row.upper.clone();
         self.solval = row.solval.clone();
-        self.rhs = CDouble::new(row.rhs);
+        self.rhs = row.rhs;
         self.complementation.clear();
         self.isintegral.clear();
         let mut has_unbounded_ints = false;
@@ -1336,6 +1405,7 @@ impl CutGenCore {
         nodes: &dyn OpenNodeCounts,
     ) -> Option<CoreCut> {
         self.path = CutPath::None;
+        self.coef_err = 0.0;
         self.rowlen = inds.len();
         self.inds = inds.to_vec();
         self.vals = vals.to_vec();
@@ -1359,12 +1429,12 @@ impl CutGenCore {
                 gl.max(llb[i])
             };
             if self.vals[i] < 0.0 && gu != K_HIGHS_INF {
-                self.rhs -= gu * self.vals[i];
+                self.rhs -= times(upper_end(gl, gu), self.vals[i]);
                 self.vals[i] = -self.vals[i];
                 self.complementation[i] = 1;
                 sv = gu - sv;
             } else {
-                self.rhs -= gl * self.vals[i];
+                self.rhs -= CDouble::prod(gl, self.vals[i]);
                 self.complementation[i] = 0;
                 sv -= gl;
             }
@@ -1402,15 +1472,21 @@ impl CutGenCore {
             return None;
         }
         if !self.complementation.is_empty() {
+            // As in `TransformedLp::untransform`: the coefficients' error times the shifts.
+            let mut shifted = 0.0f64;
             for i in 0..self.rowlen {
                 let (gl, gu) = gbounds[&self.inds[i]];
-                if self.complementation[i] != 0 {
-                    self.rhs -= gu * self.vals[i];
+                let shift = if self.complementation[i] != 0 {
+                    let s = times(upper_end(gl, gu), self.vals[i]);
                     self.vals[i] = -self.vals[i];
+                    -s
                 } else {
-                    self.rhs += gl * self.vals[i];
-                }
+                    CDouble::prod(gl, self.vals[i])
+                };
+                self.rhs += shift;
+                shifted += shift.hi.abs();
             }
+            self.relax_for_shifts(shifted);
         }
         self.inds.truncate(self.rowlen);
         self.vals.truncate(self.rowlen);
@@ -1478,13 +1554,13 @@ impl CutGenCore {
                     if u == K_HIGHS_INF {
                         return None;
                     }
-                    self.rhs -= u * self.vals[i];
+                    self.rhs -= CDouble::prod(u, self.vals[i]);
                 } else {
                     let l = lb(self.inds[i]);
                     if l == -K_HIGHS_INF {
                         return None;
                     }
-                    self.rhs -= l * self.vals[i];
+                    self.rhs -= CDouble::prod(l, self.vals[i]);
                 }
                 self.vals[i] = 0.0;
                 continue;
@@ -1514,13 +1590,13 @@ impl CutGenCore {
                         if u == K_HIGHS_INF {
                             return None;
                         }
-                        self.rhs -= delta * u;
+                        self.rhs -= CDouble::prod(delta, u);
                     } else {
                         let l = lb(self.inds[i]);
                         if l == -K_HIGHS_INF {
                             return None;
                         }
-                        self.rhs -= delta * l;
+                        self.rhs -= CDouble::prod(delta, l);
                     }
                 }
                 self.rhs = (self.rhs + feastol).floor();
@@ -1805,7 +1881,7 @@ mod tests {
             let row = BaseRow {
                 inds: (0..n as i32).collect(),
                 vals: vals.clone(),
-                rhs,
+                rhs: rhs.into(),
                 upper: upper.clone(),
                 solval,
                 col_integral: vec![true; n],
@@ -1880,7 +1956,7 @@ mod tests {
         let row = BaseRow {
             inds: (0..n as i32).collect(),
             vals: vals.to_vec(),
-            rhs,
+            rhs: rhs.into(),
             upper: upper.to_vec(),
             solval: solval.to_vec(),
             col_integral: vec![true; n],

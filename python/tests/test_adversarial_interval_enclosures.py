@@ -119,16 +119,66 @@ def test_interval_pow_closed_form_is_fast_and_sound():
     assert mp.mpf(float(r.lo)) <= -(mp.mpf(1.1) ** 65) and float(r.hi) >= 1.0
 
 
-def test_interval_pow_small_n_is_unchanged_repeated_multiplication():
-    # The incremental engine's monomial aux bounds reproduce this loop and its
-    # build is gated on parity with it (a tighter closed form broke that parity
-    # and silently disabled the engine on Rosenbrock).
-    x = I.Interval.from_bounds(-10.0, 5.0)
+def _repeated(x, n):
     loop = x
-    for _ in range(3):
+    for _ in range(n - 1):
         loop = loop * x
-    r = x**4
-    assert float(r.lo) == float(loop.lo) and float(r.hi) == float(loop.hi)
+    return float(loop.lo), float(loop.hi)
+
+
+def test_interval_pow_small_n_is_repeated_multiplication(monkeypatch):
+    # Without 0 inside, and over any box with ``DISCOPT_POWER_RANGE=0``.
+    over_zero = I.Interval.from_bounds(-10.0, 5.0)
+    for x in (I.Interval.from_bounds(-10.0, -5.0), I.Interval.from_bounds(0.3, 5.0)):
+        for n in (3, 4, 5):
+            r = x**n
+            assert (float(r.lo), float(r.hi)) == _repeated(x, n)
+    assert float((over_zero**4).lo) == 0.0 > _repeated(over_zero, 4)[0]
+    monkeypatch.setenv("DISCOPT_POWER_RANGE", "0")
+    r = over_zero**4
+    assert (float(r.lo), float(r.hi)) == _repeated(over_zero, 4)
+
+
+def _engines_of_a_rosenbrock_solve(monkeypatch):
+    """Whether each incremental engine that the solve built was accepted, and why not."""
+    from discopt._relax.incremental_mccormick import IncrementalMcCormickLP as Engine
+
+    built, init = [], Engine.__init__
+
+    def recorded(self, *args, **kwargs):
+        init(self, *args, **kwargs)
+        built.append((self.ok, self.decline_reason))
+
+    monkeypatch.setattr(Engine, "__init__", recorded)
+    for route in ("DISCOPT_SPATIAL_CRATE", "DISCOPT_CONVEX_CRATE", "DISCOPT_NATIVE_SPATIAL_KERNEL"):
+        monkeypatch.setenv(route, "0")
+    m = dm.Model("rosenbrock")
+    x = m.continuous("x", lb=-10, ub=5)
+    y = m.continuous("y", lb=-10, ub=10)
+    m.minimize(100 * (y - x**2) ** 2 + (1 - x) ** 2)
+    m.solve(max_nodes=3, time_limit=60)
+    return built
+
+
+@pytest.mark.parametrize("power_range", ["0", "1"])
+def test_the_incremental_engine_takes_a_power_over_zero(monkeypatch, power_range):
+    # The engine's monomial aux bounds must be those of ``Interval.__pow__``: its build is
+    # gated on that. A closed form in ``__pow__`` alone once disabled the engine on
+    # Rosenbrock without a word.
+    monkeypatch.setenv("DISCOPT_POWER_RANGE", power_range)
+    built = _engines_of_a_rosenbrock_solve(monkeypatch)
+    assert built and all(ok for ok, _ in built), built
+
+
+def test_a_power_range_on_one_side_only_is_noticed(monkeypatch):
+    from discopt._relax import incremental_mccormick as inc
+
+    def older(li, ui, p):
+        return _repeated(I.Interval.from_bounds(li, ui), p)
+
+    monkeypatch.setattr(inc, "_monomial_aux_bounds", older)
+    built = _engines_of_a_rosenbrock_solve(monkeypatch)
+    assert built and not any(ok for ok, _ in built), built
 
 
 _LIB_CASES = [

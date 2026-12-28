@@ -42,6 +42,7 @@ import time
 import numpy as np
 import scipy.sparse as sp
 
+from discopt._relax.convexity.interval import power_range_enabled
 from discopt._relax.model_utils import flat_variable_bounds
 from discopt._relax.outward_rounding import (
     envelope_1d_slack,
@@ -357,34 +358,22 @@ def _monomial_aux_bounds(li, ui, p):
 
     * ``p == 2``: the exact square image ``[0, max(li^2,ui^2)]`` when the box
       straddles zero, else ``[min, max]`` of the endpoint squares;
-    * ``p >= 3``: repeated interval MULTIPLICATION by ``[li,ui]`` (``p-1`` times),
-      whose corner min/max is reproduced below. That is deliberately *looser* than
-      the exact image on a straddling box (e.g. ``x**4`` over ``[-2,3]`` encloses
-      ``[-54, 81]``, not ``[0, 81]``) — matching it exactly is what keeps the fast
-      path bound-NEUTRAL. Do not "tighten" this: a tighter aux bound here is a
+    * ``p >= 3``: the range of ``x**p`` as well, taken at the two ends and, for an even
+      ``p``, down to 0 on a box with 0 inside. (With ``DISCOPT_POWER_RANGE=0``, as until
+      #2948, both are the product of ``p`` intervals, ``[-54, 81]`` for ``x**4`` over
+      ``[-2, 3]``.) Do not change one of them alone: a different aux bound here is a
       different relaxation, which is precisely what the incremental path may not be.
 
-    A NON-FINITE endpoint delegates to ``Interval.__pow__`` itself rather than being
-    reproduced here, because the closed form below cannot match it there. Two ways it
-    diverges, both load-bearing:
-
-    * ``0 * ±inf`` is ``NaN`` in IEEE and a bare ``min``/``max`` propagates it,
-      collapsing the enclosure to ``[NaN, NaN]``. That is worse than a wide bound: it
-      reaches the LP, and ``NaN <= incumbent`` is always ``False``, so it can
-      silently disable fathoming. ``Interval.__mul__`` maps that corner to 0 (C-36 /
-      #723).
-    * ``Interval`` outward-rounds after *every* step, and on an unbounded box that
-      changes the answer rather than the last ulp: ``[0,inf]**2`` rounds its lower
-      end to ``-5e-324``, which at the next multiply gives ``-inf`` instead of a
-      NaN-to-zero corner — so ``[0,inf]**3`` is ``[-inf, inf]``, not ``[0, inf]``.
-      Reporting the tighter one would make the patched aux TIGHTER than the cold
-      build, which this function's whole contract forbids.
+    A NON-FINITE endpoint delegates to ``Interval.__pow__`` itself: ``0 * ±inf`` is
+    ``NaN`` in IEEE, which ``Interval.__mul__`` maps to 0 (C-36 / #723) and the closed
+    form below does not. A ``NaN`` is worse than a wide bound: it reaches the LP, and
+    ``NaN <= incumbent`` is always ``False``, so it can silently disable fathoming.
 
     Delegating costs ~65 us versus ~2 us for the loop, so it is confined to the
     non-finite case; a finite box (every real node box, and every box the corpus
-    exercises) keeps the fast path, where the loop reproduces ``Interval.__pow__``
-    to well within the comparison tolerance (its per-step rounding is a 1-ulp
-    effect there, not a change of value).
+    exercises) keeps the fast path, which gives what ``Interval.__pow__`` gives to well
+    within the comparison tolerance (its per-step rounding is a 1-ulp effect there, not
+    a change of value).
 
     The old form (``min/max`` of the two endpoint powers) was correct only on a
     sign-definite box, where ``x**p`` is monotone; it was UNSOUND on a straddling box
@@ -403,9 +392,15 @@ def _monomial_aux_bounds(li, ui, p):
     if p == 2:
         return _square_aux_bounds(li, ui)  # already widened there
     lo, hi = li, ui
-    for _ in range(p - 1):
-        corners = (lo * li, lo * ui, hi * li, hi * ui)
-        lo, hi = min(corners), max(corners)
+    if li <= 0.0 <= ui and not power_range_enabled():
+        for _ in range(p - 1):
+            corners = (lo * li, lo * ui, hi * li, hi * ui)
+            lo, hi = min(corners), max(corners)
+    else:
+        for _ in range(p - 1):
+            lo, hi = lo * li, hi * ui
+        if p % 2 == 0:
+            lo, hi = (0.0 if li <= 0.0 <= ui else min(lo, hi)), max(lo, hi)
     # #956: widened outward. This stays within the `rel=1e-9` parity the cold
     # build's `Interval.__pow__` is pinned to (the guard is ~3.6e-15 relative),
     # and `Interval` already outward-rounds every step of its own product — this

@@ -12,6 +12,10 @@ The release procedure that produces these entries is documented in
 
 ### Added
 
+- **discopt as a solver of the Rust modeling library [oximo](https://crates.io/crates/oximo) (#2948).** The crate
+  `crates/oximo-discopt` has oximo's `Solver`, `PersistentSolver` and `InfeasibilityDiagnosis` over the Rust
+  solver, with nonlinear rows, SOS, cones, indicators, GDP, multipliers and solution pools. No Python is
+  involved. `docs/oximo.md` goes through six examples.
 - **A debugger for the Rust solver, for people, programs and agents (#2933).** `discopt-solver model.nl
   --debug`, `m.solve(debug=True)` and `debug.attach()` pause its searches (nonconvex, convex and
   mixed-integer linear) at each stage of a node, with breakpoints, conditions and `goto` a node. The
@@ -182,6 +186,16 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **What random models through oximo found in the solvers (#2948).** Checked against SCIP, HiGHS and sampled points:
+  - *Wrong answers.* A row off by 2.6 passed the check of a point next to the end of a root's domain, in Rust and in
+    Python, where a model was certified at 2.2345 and its best value is 1.0599. The presolve of a MILP could list a row
+    twice for a column and give a reduced cost the wrong sign: 8.398 for 7.804. Cuts and integer rows were rounded on
+    columns with bounds around 1e9: 452 for 430.
+  - A whole power over an interval with 0 inside has its own range, `[0, 81]` for `x^4` over `[-2, 3]`, and no longer that
+    of the product, `[-54, 81]`. `DISCOPT_POWER_RANGE=0` gives the older range.
+  - Multipliers were wrong at a kink such as that of `|x|`, and where the active constraints depend on each other.
+  - `solve_pool` keeps its time limit for all of its solves together, and presolve no longer looks at each pair of
+    columns of a long row (8,000 columns: over 10 s, now 0.05 s).
 - **An option that the algorithm you name does not read is reported (#2949).** With `solver=`, `decomposition=` or
   `gdp_method=` many options were dropped in silence: about 30 with `solver="rust"`, 40 with `"scip"`, and as many with
   `"direct"`, `"surrogate"`, `"amp"`, `"gp"`, `"gp-minlp"` and `"sgo"`. A warning now names each one that was set.
@@ -190,6 +204,9 @@ The release procedure that produces these entries is documented in
   POUNCE solves the nonlinear ones, as by default. `nlp_solver="cyipopt"` in branch and bound was read as POUNCE.
 - **`SolveResult.root_time` is there for models that the Rust solver takes**, and with `solver="rust"` `root_bound` and
   `root_gap` are too. In Rust it is `Solution::root_time`.
+- **Wide models with a few quadratic terms on a busy machine.** A look at the curvature of the objective took the eigenvalues of
+  the matrix of all variables, also of those without a quadratic term. With several processes on the same cores, a model with
+  1,200 linear columns took 34 s of an 8 s limit; it takes 0.9 s now.
 - **Variables without bounds in the Rust solver.** Found with the debugger and by comparing 2,200 random models:
   - *Wrong answers.* `min x` with `0.2 x^4 >= 1` was certified at -1e14 by `discopt-solver`: the marker of an open side,
     1e20, was multiplied like a number. A convex mixed-integer model without a least value was certified at its first point.

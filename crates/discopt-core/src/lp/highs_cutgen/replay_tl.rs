@@ -26,6 +26,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 
+use super::cdouble::CDouble;
 use super::replay::parse_hex_f64 as hx;
 use super::separators::{
     CutSink, LpAggregator, PathSeparator, SepContext, TableauContext, TableauSeparator,
@@ -744,8 +745,8 @@ pub(crate) fn replay(text: &str, tag: &str, s: &mut TlStats) {
                             if bits(&r.solval) != bits(&ws) {
                                 bad.push("solval".into());
                             }
-                            if r.rhs.to_bits() != w_rhs.to_bits() {
-                                bad.push(format!("rhs {:e} vs {:e}", r.rhs, w_rhs));
+                            if r.rhs.to_f64().to_bits() != w_rhs.to_bits() {
+                                bad.push(format!("rhs {:e} vs {:e}", r.rhs.to_f64(), w_rhs));
                             }
                             if r.integers_positive != w_intspos {
                                 bad.push("intspos".into());
@@ -796,7 +797,9 @@ pub(crate) fn replay(text: &str, tag: &str, s: &mut TlStats) {
                 let out: Vec<&str> = lines[k].split_ascii_whitespace().collect();
                 assert_eq!(out[0], "UT_OUT");
                 s.ut += 1;
-                let got = lv.tl.untransform(&lv.ctx, &inds, &vals, rhs, integral);
+                let got =
+                    lv.tl
+                        .untransform(&lv.ctx, &inds, &vals, CDouble::new(rhs), integral, 0.0);
                 let mut bad = Vec::new();
                 if out[1] == "1" {
                     let w_rhs = hx(kv(&out, "rhs"));
@@ -812,6 +815,7 @@ pub(crate) fn replay(text: &str, tag: &str, s: &mut TlStats) {
                             if bits(gv) != bits(&wv) {
                                 bad.push("vals".into());
                             }
+                            let gr = gr.to_f64();
                             if gr.to_bits() != w_rhs.to_bits() {
                                 bad.push(format!("rhs {gr:e} vs {w_rhs:e}"));
                             }

@@ -28359,6 +28359,69 @@ pub(crate) mod sparse_milp_diff {
         assert_eq!(checked, 2);
     }
 
+    /// Models that fall without end along column 0 are never `Infeasible`, whatever cutoff
+    /// the caller has: that would be a proof that nothing is below it. The search for a
+    /// point behind `Unbounded` has an objective of zero, and took the cutoff for one on it.
+    #[test]
+    fn an_unbounded_milp_under_a_cutoff_is_not_infeasible() {
+        let (mut unbounded, mut models) = (0, 0);
+        for seed in 0..40u64 {
+            let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            let mut below = |n: u64| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 20) % n
+            };
+            // Column 0 costs, and is in rows that a fall of it only helps.
+            let (n, m) = (2 + below(4) as usize, below(3) as usize);
+            let mut a = vec![0.0; m * (n + m)];
+            for i in 0..m {
+                a[i * (n + m)] = below(4) as f64;
+                for j in 1..n {
+                    a[i * (n + m) + j] = below(7) as f64 - 3.0;
+                }
+                a[i * (n + m) + n + i] = 1.0;
+            }
+            let mut case = Case {
+                name: "falls",
+                a,
+                m,
+                n: n + m,
+                c: vec![0.0; n + m],
+                l: vec![0.0; n + m],
+                u: vec![INF; n + m],
+                b: (0..m).map(|_| below(5) as f64).collect(),
+                ns: n,
+                int_cols: (1..n).filter(|_| below(2) == 0).collect(),
+            };
+            case.c[0] = 1.36;
+            case.l[0] = -INF;
+            for j in 1..n {
+                case.c[j] = below(2) as f64;
+                if below(2) == 0 && case.c[j] == 0.0 {
+                    case.l[j] = -INF;
+                }
+                case.u[j] = if below(2) == 0 { 4.0 } else { INF };
+            }
+            for cutoff in [None, Some(3.0), Some(-4.0), Some(-4e11)] {
+                let mut o = case.opts();
+                o.objective_cutoff = cutoff;
+                // A heuristic's point hides it.
+                o.heuristics = seed % 4 == 0;
+                let r = solve_milp(&case.dense_view(), &case.b, 0.0, &o);
+                let told = format!("{seed} {cutoff:?}: {:?} {}", r.status, r.bound);
+                assert_ne!(r.status, MilpStatus::Infeasible, "{told}");
+                assert_ne!(r.status, MilpStatus::Optimal, "{told}");
+                assert_eq!(r.bound, f64::NEG_INFINITY, "{told}");
+                unbounded += usize::from(r.status == MilpStatus::Unbounded);
+                models += 1;
+            }
+        }
+        assert_eq!(models, 160);
+        assert!(unbounded > 130, "{unbounded}");
+    }
+
     #[test]
     fn dense_panel_reference_values() {
         for case in panel() {
