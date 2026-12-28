@@ -51,6 +51,7 @@ import itertools
 import logging
 import math
 import os
+import sys
 import time
 from typing import Any, Callable, Iterable, Optional, cast
 
@@ -4439,11 +4440,19 @@ def _neg_pow_touching_zero(lo: float, hi: float, e: float) -> Optional[tuple[flo
     (a non-integer ``e`` has no real value there). The finite end is rounded
     outward. ``None`` for any other box (the interval library's answer stands)."""
     integral = float(e).is_integer()
+
+    def power(t: float) -> float:
+        # Past the largest number for a ``t`` near 0. That number is still an end: the power
+        # lies beyond it.
+        try:
+            return float(t**e)
+        except OverflowError:
+            return -sys.float_info.max if t < 0.0 and int(e) % 2 else sys.float_info.max
+
     if lo == 0.0 and hi > 0.0 and math.isfinite(hi):
-        v = hi**e
-        return (math.nextafter(v, -math.inf), math.inf)
+        return (math.nextafter(power(hi), -math.inf), math.inf)
     if hi == 0.0 and lo < 0.0 and math.isfinite(lo) and integral:
-        v = lo**e
+        v = power(lo)
         if int(e) % 2 == 0:
             return (math.nextafter(v, -math.inf), math.inf)
         return (-math.inf, math.nextafter(v, math.inf))

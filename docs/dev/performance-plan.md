@@ -32976,7 +32976,49 @@ Most of the difference is `tspn10` (17.5 s, sd 1.8, and 13.2 s, sd 0.4), whose t
 
 *The other ten tests.* `test_relax_row_filter.py` reads the filter off the root LP, where `4stufen` and `beuster` drop 24 and 32 rows. The budget tests of the convex kernel moved from `clay0303hfsg`, which it now certifies in 0.3 s, to `rsyn0805m`; three more there had been skipping for the same reason and run again. The absolute gap of a MILP is now tested on each of its three routes, and the `cstr` test on both of its own.
 
-## 284. No first point on `gastrans582_*`: integers from the MILP relaxation, and the second look measured (2026-12-28, #2953)
+## 284. Convex models over open variables, entropies with a factor, and the edge of a domain (2026-12-28)
+
+A round of adversarial testing on `main` at `37f457a`: metamorphic pairs, comparisons with SCIP, KKT checks and new generators of small `.nl` models, about 6,000 checks. None found a wrong certificate. They found proofs that were not given, two crashes and a refusal.
+
+**No bound over an open variable.** The bound from the multipliers of one local solve sums `slope * column` over the box. The slopes cancel at the optimum up to rounding, and over a variable without a bound what rounding leaves is worth minus infinity. `level_box` (section 279) puts sides up around the point first, but only in the tree, and its narrowest one was 1e6 wide, where `exp` is no number. Now the one local solve does it as well (`bound_nearby`), from a width of 10 on. The model is proved again on the smaller box, where an atom that had no tangent has one. Any weights give a valid bound, so this can only fail to prove.
+
+**A rewritten row had no multiplier.** `sqrt(E) <= 5` and `log(E) <= c` are proved as `E <= 25` and `E <= e^c`. Two things were lost by it. Such a row was not taken for convex with any other side, which `level_box` needs: it is, unless `E` can leave the domain (`Wrapped::any_side`). And its multiplier was dropped, so the bound missed one term: 1.66088 for 1.66557 in one model. It is now multiplied by the slope of the function where the row holds with equality (`Wrapped::factor`).
+
+**The edge of a domain** (`once.rs`). `min (x - .5)^2 + (y - 1)^2` with `u ln u <= 5`, `u = x / 2 - 1`, has its optimum at `u = 0`. The local solve had the box as declared, whose steps go around points without a value: 3,000 iterations, 2.3 s, and then a tree. It now has the end of the domain, as a bound for one variable and as a row `u >= 0` for more, and ends in under 100 iterations. The multiplier found is that of the domain, which is no constraint of the model, so none are reported there and a warning says why. `main` reports none there either.
+
+**Entropies** (`DISCOPT_ENTROPY_FORMS`, default ON). `1.2 * x * ln(x)` is read `(1.2 x) ln(x)`: a product of two unrelated factors, without a lower bound where `x` can be 0. Both canonicalisers now see `c t ln(d t)` in every order, with `log2` and `log10`. A sum is a multiple of another only if one of the two is, bit for bit, the node that the other has times a number. An earlier form of the rule allowed a difference of `4 eps` in each coefficient, which puts a function in the place of another one near it: what is left over stands before a `ln u` without an end (found in review). `x ln(x / s)` is taken for convex with `s >= 0` and not only `s > 0`, and propagation gives `t ln t` its own range, from `-1/e` on, also where a file has the sum `t` twice. The Gibbs energy of a reformer, `sum n_i (g_i + ln(n_i / sum n))` with element balances (`test_1616_pole_excluded_by_constraints.py`), had no bound on any route as written. One local solve proves it now, at the value of the model with a column for the sum.
+
+**Crashes and a refusal.** `1 / x` over `[0, 5e-324]` raised `OverflowError` in Python. The Rust builder refused a model if a column that it had added itself had an end past 1e20, or if propagation had moved an end there. Such an end now stops short of the infinity of the LP, or stays the declared one; for a variable that the model declares past it the refusal stands. A model with a term wholly past 1e20 has no envelope of it at any node: `k (x - 1)^2 / (k (1 + x^2))` with `k = 2^-70` ran for 30 s with a bound of -1.5 once it was no longer refused, where another route of `Model.solve()` proves 0.1 in under a second (`test_2421_kernel_admission_flags.py` found this). So the crate still refuses such a model if a caller has another method (`SolveOptions::others_follow`), and with `solver="rust"` gives its best point without a proof.
+
+*Random models*, `main` against this tree. The default route at 1 s:
+
+| 300 models each | certified, `main` | now | lost | time, `main` | now |
+|---|---|---|---|---|---|
+| convex, over open variables | 189 | 299 | 0 | 113.7 s | 7.6 s |
+| with entropies | 191 | 205 | 0 | 116.5 s | 101.9 s |
+| nonconvex, over open variables | 266 | 268 | 0 | 51.6 s | 46.1 s |
+
+No bound passes a point of the other run in 918 comparisons, and three `OverflowError`s are gone. The generators of the round with new seeds on the final build: 3,635 checks, among them 696 against SCIP, and `oximo_fuzz` 480 models of six families, without a wrong answer.
+
+*Real models.* No answer of one build contradicts one of the other. Certified, `main` and now:
+
+| | `Model.solve()` | `discopt-solver` |
+|---|---|---|
+| 74 in-repo models, 5 s | 60 and 60 | 60 and 60 of 79 |
+| the other 86 in-repo models, 5 s | | 80 and 80 |
+| 424 small MINLPLib models, 3 s | 385 and 386 | 386 and 385 |
+
+The three models in which the last cell differs end within half a second of the limit. Two of them alone at 15 s, and four others that had differed in earlier runs, three rounds in turn: the same nodes, objectives and bounds in both builds. `ex1252`, which seemed 7% slower next to other jobs, takes 6.48 s (sd 0.11) on `main` and 6.38 s (sd 0.15) now, five runs each in turn.
+
+*The switch*, off against on in one build, on the 45 of these models that have a logarithm, 5 s: default route 37 and 37 certified, 84 comparisons of a bound with a point without a conflict, 42 of 42 points verified. Python route with the kernel 37 and 36, 82 comparisons, 41 of 41 points. The one is `ex6_2_6`, at 20 s and in three rounds the same 15,317 nodes in both, 4.6 and 4.7 s. So it is neutral on MINLPLib, which writes its entropies plainly: in 455 models of the corpus no factor of a logarithm is a multiple of its argument. On the 300 random models with entropies the switch alone takes the certified ones from 192 to 205, none lost, and the time from 110.2 to 99.6 s. That is why it is on: harmless on the corpus and a help where a user writes such a term. SCIP 10.01 does the same by default, `1.2 x ln(x)` is `1.2 entropy(x)` in its transformed problem.
+
+*Fixed boxes* (section 5 of `CLAUDE.md`). 1,680 random entropies in one or two variables, each minimised, maximised and as a row on either side, on a box of its own. The bounds of the uniform relaxation's LP and of a node of the kernel, with the switch and without it, against 5,776 points of the box: 10,936 bounds, none above the value of a feasible point and none looser than without the switch by more than 1e-6 of it. 2,297 are tighter, 137 of them where a node had none. One more run had a node's bound 3e-6 lower for a `log10`, where the two LPs have one optimum and the margin for rounding differs. `test_entropy_forms_fixed_boxes.py` is a small version.
+
+*A column next to the infinity of the LP.* `model_api.rs` has `k / x` with `x` up to 1e-19, 1e-20, 9e-21, 1e-30 and 1e-160 in six bodies: the bound of the root is at or below the value of every feasible point of a grid. With the clamp moved from 9.99e19 to 9.99e18 the test fails.
+
+**What is left.** `c t ln(d t)` with a sum `t` and two factors other than 1 rounds twice, and one in three such terms is no exact multiple then (`t / 700 * ln(8.314 t)`, `g_ent032`). It is read as before, without a bound where `t` can be 0. The envelopes know the natural logarithm only: `t log10(t)` is one term to the proof of convexity, but a product to a node. Over two open variables the start of the local solve can lie where the function has no value. The tree then proves the model, in 0.03 to 0.35 s in the cases tried, but there are no multipliers.
+
+## 285. No first point on `gastrans582_*`: integers from the MILP relaxation, and the second look measured (2026-12-28, #2953)
 
 The `discopt-solver` command finds no point in 60 s on the 17 feasible `gastrans582_*` models (SCIP: 3-10 s). The dual bound is already -1e-12 against an optimum of 0, so any verified point would certify. The two `freezing27` models are infeasible. Measured on `origin/main` `4546081ca`, CLI only, `time_limit=60` unless stated. The Python `lp_dive` of section 147 is a different route and was not re-run.
 
@@ -32990,7 +33032,7 @@ The `discopt-solver` command finds no point in 60 s on the 17 feasible `gastrans
 - `cold13` with `plunge=1`: node 512 at 80 s.
 - `cool14`, `mild10` and `cool12_95` have none at 200 s with `plunge=1`.
 
-Each find is `improve_near` at a power-of-two hook node at the end of one long dive. In `warm31`'s trace the integer LP points begin at node 289, depth 42, and the find comes at depth 223. On the way there `improve_near` is called 11 times, and `fix_integers` refutes 8 of those by propagation. With the dumps on, the last two assignments of that run are the only feasible ones (SCIP: optimal, 0.11 s). The first of them hit the 72-iteration cap, and the next solve from the same assignment succeeded in 64 iterations. The hook runs once per power-of-two interval; probing it at every untried integral point while there was no incumbent changed nothing at 60 s.
+Each find is `improve_near` at a power-of-two hook node at the end of one long dive. In `warm31`'s trace the integer LP points begin at node 289, depth 42, and the find comes at depth 223. On the way there `improve_near` is called 11 times, and `fix_integers` refutes 8 of those by propagation. With the dumps on, the last two assignments of that run are the only feasible ones (SCIP: optimal, 0.11 s). The first of them hit the 72-iteration cap, and the next solve from the same assignment succeeded in 64 iterations. The hook runs once per power-of-two interval. A temporary patch that kept it armed at every untried integral point while there was no incumbent changed nothing at 60 s: `discopt-solver <model>.nl time_limit=60 plunge=0` on `warm31`, `cold13`, `cool14` and `mild10`, with and without the second look, found 0 of 4 in that arm and 1 of 4 (`cold13`, 57 s) without the second look as well.
 
 **Where 60 s goes, without a point.** About 9 s of set-up; root tightening ends at about 20.6 s (`tightening_time`, at most 20 s). Then `hunt` runs at `min(10 s, 0.25 T)` for `min(10 s, 0.15 × left)`. Then `hunt_again` (#2914) runs at `0.5 T` for `0.7 × left`, which is about 21 s of a 60 s limit. Those two durations come from the constants, not from a trace. That leaves the tree about 10 s, and it reaches 131-306 nodes, against the 512 it reached by 49 s at 200 s.
 
