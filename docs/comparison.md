@@ -348,8 +348,9 @@ The wrong answers:
     have a known optimum.
   - `waterno2_03`: claimed optimal at 130.84 against 115.00, a 12% miss.
   - `ex1252a`: stopped at the gap limit at 131453 against 128894, a 1.9% miss.
-  - `ex8_5_4`, `ex8_5_3`, `emfl050_5_5`, `st_qpc-m3b`: misses of 1e-6 to 5e-6
-    absolute, at or just past the tolerance.
+  - `ex8_5_4`, `ex8_5_3`, `st_qpc-m3b`: misses of 1e-6 to 5e-6 absolute, at or
+    just past the tolerance.
+  - `emfl050_5_5`: claimed optimal at 18.9136 against 18.9117, relative 1e-4.
 - **BARON**
   - `hda`: claimed infeasible, but it has a known optimum.
   - `ex1252`, `ex7_3_5`, `nvs05`: misses of 42%, 39% and 7%. SCIP run through GAMS on
@@ -383,3 +384,41 @@ which is why the solve-time figures come first:
 ![Performance profile, wall time](_static/benchmarks/minlplib_performance_profile_wall.png)
 
 ![Data profile, wall time](_static/benchmarks/minlplib_data_profile_wall.png)
+
+### At 60 s
+
+The same three solvers, binaries, machine and settings, with a 60 s limit (and so a
+kill at 90 s for discopt and SCIP). Every instance ran again from scratch; nothing was
+carried over from the 30 s run.
+
+Solved, of 1,610 (60 s):
+
+- **discopt-solver**: 912, with no wrong answer. Median solve time over the solved
+  instances was 0.18 s.
+- **SCIP**: 877, with 10 wrong. Median 0.44 s.
+- **BARON**: 828, with 13 wrong. Median 0.21 s.
+
+The wrong answers are those of the 30 s run, plus three of BARON's:
+
+- **SCIP**: the same ten.
+- **BARON**: the same ten, and `product` (claimed optimal, relative miss 1.7e-3),
+  `qspp_0_12_0_1_10_1` and `qspp_0_14_0_1_10_1` (the bound reported at the time
+  limit crosses the reference by 15–18%).
+
+![Instances each solver solves, 60 s](_static/benchmarks/minlplib_60s/minlplib_venn.png)
+
+All three solve 691, and together they solve 1,027. The exclusive wins are the same
+families as at 30 s: `autocorr_bern` for discopt, `gastrans` and `squfl` for SCIP,
+`crudeoil_lee` and `arki` for BARON. The instances SCIP or BARON proves and discopt
+does not are tracked, by class, in issue #2953.
+
+![Performance profile, solve time, 60 s](_static/benchmarks/minlplib_60s/minlplib_performance_profile_solve.png)
+
+![Data profile, solve time, 60 s](_static/benchmarks/minlplib_60s/minlplib_data_profile_solve.png)
+
+The median of wall minus solve time was 0.006 s for discopt-solver, 0.04 s for SCIP
+and 0.38 s for BARON:
+
+![Performance profile, wall time, 60 s](_static/benchmarks/minlplib_60s/minlplib_performance_profile_wall.png)
+
+![Data profile, wall time, 60 s](_static/benchmarks/minlplib_60s/minlplib_data_profile_wall.png)
