@@ -27,7 +27,7 @@ use crate::bnb::convex_solve::INF;
 use crate::bnb::convex_terms::{ColMap, ConvexTerms, Sum, Term, TermKind};
 use crate::bnb::curvature::Few;
 use crate::bnb::elementary::Elementary;
-use crate::bnb::mccormick_patch::{Curv as Shape, Univariate};
+use crate::bnb::mccormick_patch::{entropy_forms_enabled, Curv as Shape, Univariate};
 use crate::bnb::spatial_build::{
     check_deadline, int_exp, iv_add, iv_call, iv_log, iv_mul, iv_power, widen_exact0, BuildRefusal,
     Canon, Func, Iv, Node, NodeId,
@@ -427,7 +427,11 @@ impl<'a> Rules<'a> {
             return k;
         }
         for (i, &(b, e)) in factors.iter().enumerate() {
-            if e != 1.0 || !self.affine[b] || self.range[b].0 <= 0.0 {
+            // At `b = 0` the function has no value, or is the limit of its values: what holds
+            // for `b > 0` holds there.
+            let (lo, hi) = self.range[b];
+            let positive = lo > 0.0 || lo == 0.0 && hi > 0.0 && entropy_forms_enabled();
+            if e != 1.0 || !self.affine[b] || !positive {
                 continue;
             }
             let mut rest = factors.to_vec();
@@ -778,11 +782,11 @@ pub(super) struct ConvexModel {
     pub(super) hi: Vec<f64>,
     pub(super) integer: Vec<usize>,
     pub(super) rows: Vec<LinearRow>,
-    /// The constraint of the model that each of the first rows is, and its factor there;
-    /// `None` for one that was rewritten.
+    /// The constraint of the model that each of the first rows is, and what a multiplier of
+    /// that one is times for this ([`Wrapped::factor`]); `None` where that is not known.
     pub(super) from: Vec<Option<(usize, f64)>>,
-    /// Whether the proof is of the rows and the objective as they are and exact, so that they
-    /// stay convex with any other side.
+    /// Whether the proof is exact and of the rows with any side: of those as they are, or
+    /// rewritten so that it does not matter ([`Wrapped::any_side`]).
     pub(super) as_given: bool,
     pub(super) cost: Vec<(usize, f64)>,
     pub(super) offset: f64,
@@ -876,6 +880,7 @@ impl ConvexModel {
 
         // A second pass, if the first replaced rows.
         let mut known: Vec<(NodeId, Curv)> = Vec::new();
+        let mut any_side = true;
         let (atoms, cost, offset, mut rows) = loop {
             let mut rules = Rules::new(&nodes, lo, hi);
             (rules.more, rules.deadline) = (how.more, deadline);
@@ -942,8 +947,10 @@ impl ConvexModel {
                     node => node,
                 }));
                 known.push((nodes.len() - 1, w.curv));
+                any_side &= w.any_side;
                 given[i] = (nodes.len() - 1, w.sign, w.rhs, false);
-                from[i] = None;
+                let factor = from[i].zip(w.factor);
+                from[i] = factor.map(|((row, side), by)| (row, side * by));
             }
             for i in left.into_iter().rev() {
                 given.remove(i);
@@ -1025,9 +1032,7 @@ impl ConvexModel {
             hi,
             integer: (0..n).filter(|&j| whole[j]).collect(),
             rows,
-            as_given: !how.more
-                && from.iter().all(Option::is_some)
-                && atoms.list.iter().all(|a| a.slack == 0.0),
+            as_given: !how.more && any_side && atoms.list.iter().all(|a| a.slack == 0.0),
             from,
             cost,
             offset,
@@ -1430,6 +1435,11 @@ impl ConvexModel {
         w: &mut Scratch,
     ) -> f64 {
         let add = |at: &mut Iv, c: Iv, v: f64| *at = iv_add(*at, iv_mul(c, (v, v)));
+        // The atoms are convex on the box, and a solve may end a rounding error outside of it.
+        let ends = self.lo.iter().zip(&self.hi);
+        let x: Vec<f64> = (x.iter().zip(ends))
+            .map(|(v, (&l, &u))| v.max(l).min(u))
+            .collect();
         let mut sum = (self.offset, self.offset);
         let mut on = vec![(0.0, 0.0); self.lo.len()];
         for &(j, c) in &self.cost {
@@ -1458,7 +1468,7 @@ impl ConvexModel {
             let c = on[self.n_vars + k];
             if c.0 >= 0.0 && c.1 > 0.0 {
                 // Without a slope, as a norm at its tip, it stays: a column with bounds.
-                if let Some(cut) = self.tangent(k, x, w) {
+                if let Some(cut) = self.tangent(k, &x, w) {
                     on[self.n_vars + k] = (0.0, 0.0);
                     add(&mut sum, c, cut.constant);
                     cut.slopes.iter().for_each(|&(j, v)| add(&mut on[j], c, v));
@@ -1920,6 +1930,12 @@ struct Wrapped {
     curv: Curv,
     sign: f64,
     rhs: f64,
+    /// Whether the row before is a convex set with any other side too.
+    any_side: bool,
+    /// What a multiplier of the row before is times for this one: the slope of the one in the
+    /// other where both hold with equality, as only a row at its side has a multiplier. `None`
+    /// where it is not the same at all of those points.
+    factor: Option<f64>,
 }
 
 /// A row of the same points as `side * body <= rhs`, which is not proven convex, that is. Its
@@ -1945,6 +1961,8 @@ fn wrapped(rules: &mut Rules, body: NodeId, side: f64, rhs: f64) -> Option<Wrapp
                 curv: Concave,
                 sign: -1.0,
                 rhs: -iv_log((-r.1, -r.1)).0,
+                any_side: false,
+                factor: Some(c * r.1),
             });
         }
         let factors = match &nodes[p] {
@@ -1975,6 +1993,8 @@ fn wrapped(rules: &mut Rules, body: NodeId, side: f64, rhs: f64) -> Option<Wrapp
                     curv: Convex,
                     sign: 1.0,
                     rhs: 0.0,
+                    any_side: false,
+                    factor: None,
                 });
             }
         }
@@ -1989,6 +2009,8 @@ fn wrapped(rules: &mut Rules, body: NodeId, side: f64, rhs: f64) -> Option<Wrapp
         curv: Convex,
         sign: 1.0,
         rhs: 1.0,
+        any_side: false,
+        factor: Some(1.0 / w),
     })
 }
 
@@ -2027,13 +2049,18 @@ fn undone(rules: &mut Rules, body: NodeId, side: f64, rhs: f64) -> Option<Wrappe
             room - at.0
         }
     };
-    let (b, at) = match &nodes[p] {
+    // With `g'` where `g(b) = v`.
+    let (b, at, slope) = match &nodes[p] {
         Node::Pow(b, e) if *e > 0.0 && rules.range[*b].0 >= 0.0 && v.0 > 0.0 => {
-            (*b, iv_power(v, 1.0 / e))
+            let at = iv_power(v, 1.0 / e);
+            (*b, at, e * v.0 / at.0)
         }
-        Node::Call(Func::Sqrt, b) if v.0 > 0.0 => (*b, iv_power(v, 2.0)),
-        Node::Call(Func::Exp, b) if v.0 > 0.0 => (*b, iv_log(v)),
-        Node::Call(Func::Log, b) => (*b, iv_call(Func::Exp, v)),
+        Node::Call(Func::Sqrt, b) if v.0 > 0.0 => (*b, iv_power(v, 2.0), 0.5 / v.0),
+        Node::Call(Func::Exp, b) if v.0 > 0.0 => (*b, iv_log(v), v.0),
+        Node::Call(Func::Log, b) => {
+            let at = iv_call(Func::Exp, v);
+            (*b, at, 1.0 / at.0)
+        }
         Node::Prod(factors) if sign < 0.0 && v.0 > 0.0 => {
             let fit = |r: &mut Rules, &(b, e): &(NodeId, f64)| {
                 e > 0.0 && r.range[b].0 >= 0.0 && r.curv(b, None).cave()
@@ -2050,6 +2077,8 @@ fn undone(rules: &mut Rules, body: NodeId, side: f64, rhs: f64) -> Option<Wrappe
                 curv: Concave,
                 sign,
                 rhs: side_of(iv_log(v)),
+                any_side: true,
+                factor: Some(c.abs() * v.0),
             });
         }
         _ => return None,
@@ -2058,12 +2087,17 @@ fn undone(rules: &mut Rules, body: NodeId, side: f64, rhs: f64) -> Option<Wrappe
     let rhs = side_of(at);
     // A linear row would leave a model without a term that is one nowhere.
     let fit = curv != Affine && curv.scaled(sign).vex() && rhs.is_finite();
+    // `log(b) <= r` is `0 < b <= e^r`, which is no convex set where `b` falls below 0.
+    let ends_at_0 = matches!(nodes[p], Node::Call(Func::Log | Func::Sqrt, _));
+    let any_side = sign < 0.0 || !ends_at_0 || rules.range[b].0 >= 0.0;
     // A copy, so that the row is a sum and not one term.
     fit.then(|| Wrapped {
         added: vec![nodes[b].clone()],
         curv,
         sign,
         rhs,
+        any_side,
+        factor: Some(c.abs() * slope),
     })
 }
 
@@ -2874,6 +2908,38 @@ mod tests {
                 "{name} must not be proven"
             );
         }
+    }
+
+    /// `log(h) <= r` is read as `h <= e^r`. That is a convex set for every `r`, and the row one
+    /// too where `h` has no value below 0: `log(x^2 - 1) <= r` has a gap from -1 to 1.
+    #[test]
+    fn a_rewritten_row_is_convex_with_any_side_where_its_function_has_a_value() {
+        let split = Proof {
+            split: true,
+            ..Proof::default()
+        };
+        let as_given = |f: &F, s| {
+            let m = ConvexModel::prove(&f.model(s), &LO, &HI, split, None).unwrap();
+            m.expect("convex").as_given
+        };
+        let (x, y) = (|| X(0), || X(1));
+        let sum = || call(Exp, x() - y()) + call(Exp, C(0.0) - x());
+        for f in [
+            call(Log, sum()) - C(1.0),
+            call(Sqrt, x().pow(2.0) + y().pow(2.0)) - C(3.0),
+            call(Exp, x() * x() - y()) - C(2.0),
+        ] {
+            assert!(as_given(&f, ConstraintSense::Le));
+        }
+        for f in [
+            call(Log, x().pow(2.0) - C(1.0)) - C(1.0),
+            call(Sqrt, sum() - C(3.0)) - C(1.0),
+        ] {
+            assert!(!as_given(&f, ConstraintSense::Le));
+        }
+        // From below the function has a value wherever the row holds.
+        let f = call(Sqrt, C(3.0) - x().pow(2.0)) - C(0.5);
+        assert!(as_given(&f, ConstraintSense::Ge));
     }
 
     /// Random sums of terms in two variables: whatever is proven passes the comparisons at

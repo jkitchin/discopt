@@ -11526,8 +11526,10 @@ def _duals_against_declared_box(
     # Integer columns are excluded: their bound multipliers price the *fixing*
     # of the integer, not bound activity in the declared model, and the callers
     # already zero them (the examiner likewise drops them from stationarity).
-    cs_lb = np.where(is_continuous, np.abs(lam_lb) * np.abs(x_flat - declared_lb), 0.0)
-    cs_ub = np.where(is_continuous, np.abs(lam_ub) * np.abs(declared_ub - x_flat), 0.0)
+    # A multiplier of 0 on an infinite bound gives NaN, which is past no tolerance.
+    with np.errstate(invalid="ignore"):
+        cs_lb = np.where(is_continuous, np.abs(lam_lb) * np.abs(x_flat - declared_lb), 0.0)
+        cs_ub = np.where(is_continuous, np.abs(lam_ub) * np.abs(declared_ub - x_flat), 0.0)
     bad_lb = cs_lb > _DECLARED_DUAL_CS_TOL
     bad_ub = cs_ub > _DECLARED_DUAL_CS_TOL
     if not (bad_lb.any() or bad_ub.any()):
@@ -47045,6 +47047,8 @@ def _ask_crate(
         options["threads"] = threads if threads > 1 else _milp_tree_threads()
     if which == "logic":
         options["switched"] = True
+    if which in ("logic", "spatial"):
+        options["others_follow"] = True
     if which in ("convex", "continuous"):
         share, most = _CRATE_PROOF_SHARE, _CRATE_PROOF_MAX_S
         if which == "continuous":  # little is left to do once it is proven
@@ -47203,6 +47207,15 @@ def _crate_start_duals(model: Model, warm_start: Optional[dict]) -> Optional[tup
     return flat.tolist(), lower, upper, warm_start.get("barrier_parameter")
 
 
+def _flat_variable_name(model: Model, j: int) -> str:
+    """The name of column ``j``, with its place in the variable if that is an array."""
+    for v in model._variables:
+        if j < int(v.size):
+            return f"{v.name}[{j}]" if int(v.size) > 1 else v.name
+        j -= int(v.size)
+    raise IndexError(f"the model has no column {j} past its last")
+
+
 def _crate_single_solve(model: Model, raw: Mapping[str, Any], result: SolveResult) -> bool:
     """Put into ``result`` what one local solve has to say of itself: its multipliers,
     residuals and report, as :func:`_solve_continuous` does.
@@ -47225,6 +47238,14 @@ def _crate_single_solve(model: Model, raw: Mapping[str, Any], result: SolveResul
     result.constraint_duals = duals or None
     result.bound_duals_lower = _unpack_bound_duals(model, raw["lower"])
     result.bound_duals_upper = _unpack_bound_duals(model, raw["upper"])
+    if raw["at_domain_end"] is not None:
+        # The multiplier is of ``x >= 2`` for a ``log(x - 2)``, which the model has nowhere.
+        logger.warning(
+            "Duals withheld (#1037): variable %s is at the end of a function's domain and not at "
+            "a bound of its own, and no multipliers of the model as declared are known there.",
+            _flat_variable_name(model, raw["at_domain_end"]),
+        )
+        result.constraint_duals = result.bound_duals_lower = result.bound_duals_upper = None
     result.kkt = {name: float(value) for name, value in raw["kkt"].items()}
     result.solve_report = json.loads(raw["report"])
     _report_in_model_sense(result.solve_report, 0.0, objective_sense_sign(model) < 0)

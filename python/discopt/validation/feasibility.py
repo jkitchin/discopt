@@ -2345,6 +2345,11 @@ class RepairResult:
     excess_after: float
     iterations: int
     reason: str = ""
+    #: Other points on the rows to float noise (excess ``<= 0``) the repair reached,
+    #: besides ``x`` (#2959). Only ``second_order`` fills it: its starts can land on
+    #: different points, and a caller judging a bound must see them all, since the one
+    #: with the least excess need not be the one that crosses the bound.
+    alternatives: tuple = ()
 
 
 def _row_senses_and_rhs(evaluator):
@@ -2474,7 +2479,9 @@ def absolute_feasibility_excess(model, x_flat, *, evaluator, variables=None):
     return excess, where, n_compared
 
 
-def repair_point(model, x_flat, *, evaluator, variables=None, deadline=None) -> RepairResult:
+def repair_point(
+    model, x_flat, *, evaluator, variables=None, deadline=None, second_order=False
+) -> RepairResult:
     """Project ``x_flat`` onto its own rows, in the units the model is written in (#1537 E).
 
     Why. :func:`verify_point` allows a row ``ABS_TOL * max(1, |rhs|, max_j |J_ij x_j|)``,
@@ -2526,6 +2533,11 @@ def repair_point(model, x_flat, *, evaluator, variables=None, deadline=None) -> 
     gastrans582_warm31_95 one LSQR solve ran to its iteration cap, 5-10 s, after
     the limit. A deadline overrun is now at most ``_LSQR_CLOCK_EVERY`` products, or one
     factorization of at most :data:`REPAIR_DIRECT_NONZEROS` nonzeros.
+
+    ``second_order`` (#2959): when the Newton loop leaves the point short of float
+    noise, try :func:`_curvature_repair` too, which steps along the negative curvature
+    the violated rows have where their first derivatives vanish, then runs the same
+    Newton loop. Only the contradiction judge asks for it (``_judge_contradiction``).
     """
     if _past(deadline):
         return RepairResult(None, math.inf, math.inf, 0, "deadline")
@@ -2598,6 +2610,14 @@ def repair_point(model, x_flat, *, evaluator, variables=None, deadline=None) -> 
     best_x, best_excess, it, reason = _newton_repair(
         rows_ctx, x, r, viol, J, frozen, excess0, deadline
     )
+    exact: tuple = ()
+    if second_order and (best_x is None or best_excess > 0.0) and not _past(deadline):
+        curved_x, curved_excess, it_c, exact = _curvature_repair(
+            rows_ctx, x, frozen, excess0, deadline
+        )
+        it += it_c
+        if curved_x is not None and (best_x is None or curved_excess < best_excess):
+            best_x, best_excess = curved_x, curved_excess
     if best_x is None:
         return RepairResult(None, excess0, excess0, it, reason)
 
@@ -2627,8 +2647,8 @@ def repair_point(model, x_flat, *, evaluator, variables=None, deadline=None) -> 
                 f_a = float(evaluator.evaluate_objective(best_x))
                 f_b = float(evaluator.evaluate_objective(snap_x))
                 if math.isfinite(f_b) and (not math.isfinite(f_a) or f_b < f_a):
-                    return RepairResult(snap_x, excess0, snap_excess, it + it_s)
-    return RepairResult(best_x, excess0, best_excess, it)
+                    return RepairResult(snap_x, excess0, snap_excess, it + it_s, "", exact)
+    return RepairResult(best_x, excess0, best_excess, it, "", exact)
 
 
 #: The share by which two excesses may differ and count as equal in :func:`repair_point`.
@@ -2915,6 +2935,118 @@ def _newton_repair(rows_ctx, x, r, viol, J, frozen, excess0, deadline=None):
     if best_x is None:
         return None, excess0, it, declined
     return best_x, best_excess, it, ""
+
+
+#: Most columns :func:`_curvature_repair` forms the dense Lagrangian Hessian over.
+REPAIR_CURVATURE_MAX_COLS = 2000
+#: The multiples of the second-order step length :func:`_curvature_repair` tries. ``1``
+#: zeroes the weighted violation on the quadratic model; ``2`` is for when higher-order
+#: terms or several rows leave that step short, and overshooting costs little, since an
+#: inequality's slack absorbs it and the Newton loop after it restores the equalities.
+_CURVATURE_STEPS = (1.0, 2.0)
+
+
+def _curvature_repair(rows_ctx, x, frozen, excess0, deadline=None):
+    """A repair from ``x`` that starts with a second-order step (#2959).
+
+    Returns ``(best_x, best_excess, iterations, exact)`` on :func:`_newton_repair`'s
+    terms (``best_x`` is ``None`` when no candidate qualified). ``exact`` holds every
+    qualifying candidate that reached float noise (excess ``<= 0``), ``best_x`` among
+    them when it did: the starts can reach different points, and which has the least
+    excess says nothing about which side of a bound it lies on.
+
+    Why. The Newton loop moves only along the rows' first derivatives. Where a
+    violated row is stationary in the direction that would satisfy it, the
+    minimum-norm step cannot move that way. Measured on ``x == 1e-4, x*x <= d*d``
+    from ``(1e-4, 0)``: the row's derivative in ``d`` is 0 at ``d = 0``, the step
+    moved only ``x``, which the equality pins, and eight iterations took the excess
+    from 1.0e-8 to 9.99999960e-9. The contradiction judge then could not settle a
+    correct bound and withdrew it.
+
+    The step. ``N`` spans the null space of the active rows' Jacobian over the free
+    columns, so moving along it changes no active row to first order. Each violated
+    row ``i`` is weighted ``s_i / viol_i`` (``s_i`` the sign that reduces it), which
+    is invariant under a row rescale, and ``u`` is the eigenvector of the most
+    negative eigenvalue ``mu`` of ``N^T (sum_i w_i H_i) N``. Along ``u`` the weighted
+    violation falls by ``t^2 |mu| / 2``, which is ``1`` (every violated row fixed, on
+    average) at ``t = sqrt(2 / |mu|)``. Steps ``k t u`` for each ``k`` in
+    :data:`_CURVATURE_STEPS` and both signs (the eigenvector's sign is arbitrary) are
+    clipped into the box, and the Newton
+    loop runs from each. The candidate is accepted on the loop's own test: no row
+    worse than at ``x``, beyond noise, and the excess strictly below ``excess0``. It
+    is a point only; the caller still verifies it.
+
+    It declines (``None``) when the evaluator has no Lagrangian Hessian (an affine
+    or a logic-stacked evaluator), when there are more than
+    :data:`REPAIR_CURVATURE_MAX_COLS` columns, when the null space is empty, or when
+    it has no negative curvature. Deterministic: no clock is read beyond
+    ``deadline``, which the judge does not pass.
+    """
+    evaluator, senses, rhs, lb, ub, viol0, noise0 = rows_ctx
+    hessian = getattr(evaluator, "evaluate_lagrangian_hessian", None)
+    n = x.size
+    if hessian is None or n > REPAIR_CURVATURE_MAX_COLS:
+        return None, excess0, 0, ()
+    r, viol = _signed_rows(evaluator, x, senses, rhs)
+    J = _dense_jacobian(evaluator, x)
+    noise = _noise_floor(J, x, r, rhs)
+    bad = viol > noise
+    cols = np.nonzero(~frozen & (ub > lb))[0]
+    if not np.any(bad) or cols.size == 0:
+        return None, excess0, 0, ()
+    active = (senses == "==") | bad
+    A = J[np.nonzero(active)[0]][:, cols].toarray()
+    if not np.all(np.isfinite(A)):
+        return None, excess0, 0, ()
+    _u, sv, vt = np.linalg.svd(A, full_matrices=True)
+    tol = max(A.shape) * _EPS * float(np.max(sv, initial=0.0))
+    rank = int(np.sum(sv > tol))
+    N = vt[rank:].T
+    if N.shape[1] == 0:
+        return None, excess0, 0, ()
+    sign = np.where(senses == "<=", 1.0, np.where(senses == ">=", -1.0, np.sign(r)))
+    lam = np.zeros(r.size, dtype=np.float64)
+    lam[bad] = sign[bad] / viol[bad]
+    H = np.asarray(hessian(x, 0.0, lam), dtype=np.float64)
+    if H.shape != (n, n) or not np.all(np.isfinite(H)):
+        return None, excess0, 0, ()
+    M = N.T @ H[np.ix_(cols, cols)] @ N
+    w, V = np.linalg.eigh(0.5 * (M + M.T))
+    mu = float(w[0])
+    if not mu < 0.0:
+        return None, excess0, 0, ()
+    u = N @ V[:, 0]
+    t = math.sqrt(2.0 / -mu)
+    best_x, best_excess, its = None, excess0, 0
+    exact: list = []
+    for k in _CURVATURE_STEPS:
+        for direction in (1.0, -1.0):
+            if _past(deadline):
+                return best_x, best_excess, its, tuple(exact)
+            xs = x.copy()
+            xs[cols] += direction * k * t * u
+            xs = np.clip(xs, lb, ub)
+            rs, vs = _signed_rows(evaluator, xs, senses, rhs)
+            if not np.all(np.isfinite(rs)):
+                continue
+            Js = _dense_jacobian(evaluator, xs)
+            noise_s = _noise_floor(Js, xs, rs, rhs)
+            excess_s = float(np.max(np.maximum(vs - noise_s, 0.0), initial=0.0))
+            cap = np.maximum(viol0, np.maximum(noise0, noise_s))
+            if excess_s < excess0 and bool(np.all(vs <= np.maximum(cap, excess_s + noise_s))):
+                if excess_s < best_excess:
+                    best_x, best_excess = xs, excess_s
+                if excess_s <= 0.0:
+                    exact.append(xs)
+                    continue
+            nx, ne, it, _ = _newton_repair(rows_ctx, xs, rs, vs, Js, frozen, excess0, deadline)
+            its += it
+            if nx is not None:
+                if ne < best_excess:
+                    best_x, best_excess = nx, ne
+                if ne <= 0.0:
+                    exact.append(nx)
+    return best_x, best_excess, its, tuple(exact)
 
 
 def incumbent_repair_enabled() -> bool:
