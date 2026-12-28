@@ -31,6 +31,7 @@ def _nonconvex_model(n=60):
     return m
 
 
+@pytest.mark.usefixtures("python_routes")
 def test_interval_bound_not_started_past_deadline(monkeypatch):
     """The deadline falls inside a batch's enclosure loop; the rest of the batch is skipped.
 

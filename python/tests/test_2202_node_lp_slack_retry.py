@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import os
 import sys
-import warnings
 from pathlib import Path
 
 import discopt.modeling as dm
@@ -32,7 +31,6 @@ import serialize_builder_cases as cases  # noqa: E402
 pytestmark = pytest.mark.usefixtures("python_routes")
 
 FLAG = "DISCOPT_NODE_LP_SLACK_RETRY"
-PROP_FLAG = "DISCOPT_KERNEL_UNDECIDED_RETRY"
 NOUS1 = Path(__file__).parent / "data" / "issue_1871" / "nous1.nl"
 NOUS1_OPT = 1.56707203257682
 
@@ -49,44 +47,6 @@ def test_the_kernel_default_is_off():
     """The Rust default is the tree before the retry; only the solver turns it on."""
     sig = _rust.solve_spatial_tree_py.__text_signature__ or ""
     assert "node_lp_slack_retry=False" in sig, sig
-
-
-@pytest.mark.smoke
-def test_slack_retry_alone_decides_the_sliver_node(monkeypatch, request):
-    """With #1995's pre-propagation re-solve OFF, the slack-basis re-solve on its own
-    decides the sliver node LP and the lowering certifies; with both OFF the legacy
-    stall is intact and nothing is counted. Run with the #2212 engine stage off: with
-    it on, the engine decides the node LP and neither retry fires."""
-    # #2430: with the kernel presolve on, this sliver is removed at the root (1 node)
-    # and neither retry is reached; it is pinned off to test THIS mechanism.
-    monkeypatch.setenv("DISCOPT_KERNEL_PRESOLVE", "0")
-    # #2441 item 2: undercover's seed is the optimum, so the root certifies
-    # with no node LP and neither retry is reached; pinned off for the same reason.
-    monkeypatch.setenv("DISCOPT_HEUR_UNDERCOVER", "0")
-    if rerun_with_lp_rescue_off(request):
-        return
-    monkeypatch.setenv(PROP_FLAG, "0")
-    monkeypatch.delenv(FLAG, raising=False)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        r = _either_or().solve(time_limit=30)
-    stats = r.solver_stats or {}
-    assert r.status == "optimal" and r.gap_certified, (r.status, r.node_count, r.bound)
-    assert abs(r.objective - 5.0) <= 1e-6
-    assert r.bound <= 5.0 + 1e-6
-    assert stats.get("tree/prop_retries") == 0.0, stats
-    assert stats.get("tree/slack_retry_decided", 0) >= 1, stats  # it fired (§6)
-    assert stats["tree/slack_retry_decided"] <= stats["tree/slack_retries"]
-    # #2202 also surfaced the kernel's dual-proof counters in ``solver_stats``.
-    for k in ("rays", "global_lps", "learned", "tightenings", "fathoms"):
-        assert f"tree/dual_proof_{k}" in stats, sorted(stats)
-
-    monkeypatch.setenv(FLAG, "0")
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        off = _either_or().solve(time_limit=3)
-    assert off.status != "optimal", (off.status, off.node_count)
-    assert (off.solver_stats or {}).get("tree/slack_retries") == 0.0
 
 
 def _permute_rows(kwargs: dict, seed: int) -> dict:
@@ -170,24 +130,3 @@ def test_permuted_nous1_has_no_undecided_nodes(monkeypatch, request):
         # stage, default ON), so 0 undecided holds with the kernel's retry never firing.
         assert sum(d for _, _, d, _ in runs) == 0, runs
     assert all(b <= NOUS1_OPT + 1e-6 for _, _, _, b in runs), runs
-
-
-@pytest.mark.smoke
-def test_the_engine_decides_the_sliver_node_without_either_retry(monkeypatch):
-    """#2212: with both caller-side retries OFF, the LP engine's own logical-basis dual
-    stage (``DISCOPT_LP_LOGICAL_DUAL_RESCUE``, default ON) decides the sliver node LP
-    and the lowering certifies -- the stall the two retries were written for no longer
-    reaches them. (Skipped where the stage is switched off.)"""
-    import os
-
-    if os.environ.get("DISCOPT_LP_LOGICAL_DUAL_RESCUE") == "0":
-        pytest.skip("the #2212 engine stage is off in this process")
-    monkeypatch.setenv(PROP_FLAG, "0")
-    monkeypatch.setenv(FLAG, "0")
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        r = _either_or().solve(time_limit=30)
-    stats = r.solver_stats or {}
-    assert r.status == "optimal" and r.gap_certified, (r.status, r.node_count, r.bound)
-    assert abs(r.objective - 5.0) <= 1e-6
-    assert stats.get("tree/prop_retries") == 0.0 and stats.get("tree/slack_retries") == 0.0

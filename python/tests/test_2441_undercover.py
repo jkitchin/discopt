@@ -365,31 +365,3 @@ class TestRegression:
         m = from_nl(str(_CORPUS / f"{name}.nl"))
         r = heuristics.undercover(m, time_limit=30, deterministic=True)
         assert r.status == "found" and r.verified, r.reason
-
-
-class TestInSolve:
-    def _model(self):
-        from discopt.modeling import from_nl
-
-        return from_nl(str(_CORPUS / "tspn05.nl"))
-
-    @pytest.mark.usefixtures("python_routes")
-    def test_default_on(self):
-        """Graduated on its §5 panel: a plain solve calls it and attributes it."""
-        r = self._model().solve(time_limit=30, max_nodes=5)
-        h = (r.solver_stats or {}).get("heuristics", {}).get("undercover")
-        assert h is not None and h["calls"] >= 1
-
-    def test_off_opts_out(self):
-        r = self._model().solve(time_limit=30, max_nodes=5, heuristics={"undercover": False})
-        h = (r.solver_stats or {}).get("heuristics") or {}
-        # The ledger is there and recorded the seed stage's other heuristics, so
-        # the absence below is a real "not called", not a missing ledger (§6).
-        assert "incumbent_source" in h and "linear_shift_repair" in h, sorted(h)
-        assert "undercover" not in h
-
-    def test_on_is_called_and_attributed(self):
-        r = self._model().solve(time_limit=30, max_nodes=5, heuristics={"undercover": True})
-        h = (r.solver_stats or {}).get("heuristics", {}).get("undercover")
-        assert h is not None and h["calls"] >= 1 and h["found"] >= 1
-        assert h["offered"] >= 1 and h["rejected"] == 0

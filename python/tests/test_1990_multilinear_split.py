@@ -18,8 +18,6 @@ from discopt._relax.model_utils import flat_variable_bounds
 
 pytestmark = pytest.mark.usefixtures("python_routes")
 
-_FLAG = "DISCOPT_KERNEL_MULTILINEAR_SPLIT"
-
 
 def _model():
     m = dm.Model("ml")
@@ -40,9 +38,9 @@ def _box(m):
     return np.asarray(lb, dtype=np.float64), np.asarray(ub, dtype=np.float64)
 
 
-@pytest.mark.parametrize("flag", ["0", "1"])
-def test_solve_matches_and_routes(monkeypatch, flag):
-    monkeypatch.setenv(_FLAG, flag)
+def test_solve_matches():
+    """The default path's answer. The split this compared ON and OFF lived in the
+    deleted native-kernel producer, so the two arms are gone."""
     r = _model().solve(time_limit=60)
     assert r.status == "optimal"
     # min over the box: a*b*g with g = -2 and a*b = 9 needs y = 1, f >= 3 -> f = 3
@@ -50,12 +48,6 @@ def test_solve_matches_and_routes(monkeypatch, flag):
     assert r.objective == pytest.approx(0.25, abs=1e-5)
     assert math.isfinite(r.bound) and r.bound <= r.objective + 1e-6
     assert set(r.x) == {"a", "b", "y", "f", "g"}
-    split = (r.solver_stats or {}).get("tree/multilinear_split_cols")
-    if flag == "1":
-        assert r.algorithm_route.startswith("native-spatial")
-        assert split == 5.0
-    else:
-        assert split is None
 
 
 @pytest.mark.slow
@@ -64,16 +56,16 @@ def test_ex1252a_certifies_by_default(monkeypatch):
     """#1990's Done criterion: ex1252a certifies at 120 s on the default path.
 
     Before: the Python tree, bound 19,389 (incumbent 131,124) at 120 s. After: the
-    kernel on the split, with the integral-point primal step, about 20 s here.
+    kernel on the split, with the integral-point primal step, about 20 s here. The
+    kernel was deleted with the Python routes; the default path is now the crate.
     """
     import os
 
-    for flag in (_FLAG, "DISCOPT_NATIVE_NLP_PRIMAL", "DISCOPT_HOOK_INTEGRAL_POINTS"):
-        monkeypatch.delenv(flag, raising=False)
+    monkeypatch.delenv("DISCOPT_HOOK_INTEGRAL_POINTS", raising=False)
     path = os.path.join(os.path.dirname(__file__), "data", "minlplib", "ex1252a.nl")
     r = dm.from_nl(path).solve(time_limit=120)
     opt = 128893.741
     assert r.status == "optimal", (r.status, r.objective, r.bound)
     assert r.objective == pytest.approx(opt, rel=1e-4)
     assert r.bound <= opt * (1 + 1e-6)
-    assert r.algorithm_route.startswith("native-spatial")
+    assert r.algorithm_route.startswith("rust-spatial"), r.algorithm_route

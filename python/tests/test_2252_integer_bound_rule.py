@@ -304,6 +304,8 @@ _ROW_CASES = [
     ("highs_milp", _y_fixed_linear(lambda x: x), 0.0, 2.0, 2.0),
 ]
 
+_OA_BUILDS = [c[1] for c in _ROW_CASES if c[0].startswith("oa_")]
+
 
 @pytest.mark.parametrize(
     ("build", "lb", "x_star", "f_star"),
@@ -315,7 +317,11 @@ def test_integer_point_off_a_row_by_a_sliver_is_not_the_answer(build, lb, x_star
     # The premise: x = 1 is refused by the arbiter, x* is accepted.
     assert not verify_point(m, [1.0] + extra).ok
     assert verify_point(m, [x_star] + extra).ok
-    r = m.solve(time_limit=30)
+    # The oa_* cases ran the automatic convex-MINLP (OA) route on main; it was removed
+    # with the duplicate Python routes, so they name the same route explicitly.
+    oa = build in _OA_BUILDS
+    kw = {"solver": "mip-nlp", "mip_nlp_method": "lp_nlp_bb"} if oa else {}
+    r = m.solve(time_limit=30, **kw)
     assert r.status == "optimal" and r.gap_certified, (r.status, r.algorithm_route)
     xv = float(np.ravel(r.x["x"])[0])
     assert xv == x_star, (xv, r.algorithm_route)
@@ -534,3 +540,23 @@ def test_spatial_bb_reports_the_objective_its_point_attains(seed, monkeypatch):
     assert v.ok, v.reason
     assert r.objective == v.objective, (r.objective, v.objective)
     assert r.bound <= r.objective + 1e-6
+
+
+@pytest.mark.parametrize(
+    "case",
+    [c for c in _ROW_CASES if c[0] in ("oa_sqrt_xx", "oa_log_xx", "oa_linear_xx")],
+    ids=lambda c: c[0],
+)
+@pytest.mark.xfail(
+    strict=True,
+    reason="What the default path lost: on main the automatic convex-MINLP route "
+    "certified these (x* = 2, objective 4). The discopt-solver crate (rust-convex) "
+    "ends feasible and uncertified on oa_sqrt_xx and oa_log_xx, and with status "
+    "unknown and no incumbent on oa_linear_xx (measured on this branch).",
+)
+def test_default_path_certifies_the_convex_rows(case, monkeypatch):
+    monkeypatch.undo()  # off the module's python_routes: this is the default path
+    m, _ = _row_model(case[1], case[2])
+    r = m.solve(time_limit=30)
+    assert r.status == "optimal" and r.gap_certified, (r.status, r.algorithm_route)
+    assert r.objective == pytest.approx(case[4], abs=1e-9)

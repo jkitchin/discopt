@@ -143,7 +143,7 @@ def test_synthesis_gdp_root_stage_reads_the_simplex_basis(monkeypatch):
 
     monkeypatch.setattr(RC, "generate_root_cuts", spy)
     before = dict(RC.GMI_BASIS_STATS)
-    r = _synthesis_gdp().solve(gdp_method="big-m")
+    r = _synthesis_gdp().solve(gdp_method="big-m", nlp_bb=True)
     assert r.status == "optimal" and r.gap_certified
     assert r.objective == pytest.approx(487.7362, abs=1e-3)
     assert "r" in got, "the root-cut stage never ran (CLAUDE.md §6)"

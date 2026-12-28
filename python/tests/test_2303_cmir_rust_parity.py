@@ -108,7 +108,7 @@ def test_a_real_root_cut_stage_gets_the_reference_rows(monkeypatch):
 
     monkeypatch.setattr(R, "cmir_rows_py", checked)
     monkeypatch.setattr(RC, "generate_root_cuts", stage)
-    r = from_nl(str(DATA / "flay02m.nl")).solve(time_limit=60)
+    r = from_nl(str(DATA / "flay02m.nl")).solve(time_limit=60, nlp_bb=True)
     assert counts["stage"] >= 1, "the root-cut stage never ran"
     assert counts["rows"] > 1000 and counts["cuts"] > 0, counts
     assert r.status == "optimal" and r.gap_certified

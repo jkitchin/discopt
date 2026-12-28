@@ -86,24 +86,25 @@ def _refuse_at_exit(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "build, stat",
+    "build, stat, kw",
     [
-        (_spatial_gdp, "spatial/exit_gate_refused"),
-        (_convex_gdp, "nlpbb/integral_incumbent_unverified"),
+        (_spatial_gdp, "spatial/exit_gate_refused", {}),
+        # NLP-BB is now reached only on request: the automatic pick was deleted.
+        (_convex_gdp, "nlpbb/integral_incumbent_unverified", {"nlp_bb": True}),
     ],
 )
-def test_a_refused_incumbent_is_withdrawn(build, stat, monkeypatch):
+def test_a_refused_incumbent_is_withdrawn(build, stat, kw, monkeypatch):
     """The repair is switched off, so nothing can verify the refused point."""
     # #2015: the native kernel now takes this model; the test is about the Python tree.
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        ok = build().solve(time_limit=30)
+        ok = build().solve(time_limit=30, **kw)
     assert ok.status == "optimal" and ok.x is not None  # the unforced control
     calls = _refuse_at_exit(monkeypatch)
     monkeypatch.setenv("DISCOPT_INCUMBENT_REPAIR", "0")
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        r = build().solve(time_limit=30)
+        r = build().solve(time_limit=30, **kw)
     assert calls, "the exit gate never ran"
     stats = r.solver_stats or {}
     assert stats.get(stat) == 1.0 and stats.get("certificate/incumbent_withdrawn") == 1.0, stats

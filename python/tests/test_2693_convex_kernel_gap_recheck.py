@@ -50,11 +50,9 @@ def test_certified_pair_closes_the_requested_gap(scale, shift, opts, best, maxim
     assert sign * r.bound >= best - 1e-9
 
 
-def test_absolute_termination_is_kept_on_the_kernel(monkeypatch):
-    # #2730: pin the kernel (an explicit abs_gap_tolerance no longer diverts the
-    # #1059 route to it).
-    monkeypatch.setenv("DISCOPT_CONVEX_MINLP_ROUTE", "0")
+def test_absolute_termination_is_kept_on_the_default_path():
+    # The convex kernel this pinned was deleted; the default path must keep the
+    # absolute-gap termination it certified.
     r = _model(256, 1.0, True).solve(abs_gap_tolerance=1e-6, gap_tolerance=1e-9)
     assert r.gap_certified
-    assert r.algorithm_route.startswith("convex-kernel")
     assert r.gap == 0.0

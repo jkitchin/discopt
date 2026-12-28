@@ -193,24 +193,6 @@ def test_opt_out_runs_no_phase(monkeypatch):
     assert sum(S.HEUR_FIRST_STATS.values()) == before
 
 
-def test_flag_on_certifies_same_optimum_on_the_kernel(monkeypatch):
-    """The point reaches the native kernel as a seed candidate and does not move the
-    solve onto the Python tree (passing it as ``initial_point`` did)."""
-    import discopt.solver as S
-
-    monkeypatch.setenv("DISCOPT_HEUR_FIRST", "0")
-    off = _small_minlp().solve(time_limit=60)
-    monkeypatch.setenv("DISCOPT_HEUR_FIRST", "1")
-    checked = S.HEUR_FIRST_STATS["kernel_seed_checked"]
-    on = _small_minlp().solve(time_limit=60)
-    assert off.status == on.status == "optimal"
-    assert on.objective == pytest.approx(off.objective, rel=1e-6, abs=1e-6)
-    assert on.algorithm_route == off.algorithm_route
-    assert "Python tree" not in (on.algorithm_route or "")
-    assert S.HEUR_FIRST_STATS["kernel_seed_checked"] == checked + 1
-    assert S._HEUR_FIRST_SEED.get() is None, "the seed is scoped to the solve"
-
-
 def test_flag_on_reports_point_when_solve_has_none(monkeypatch):
     """A limit exit with no point takes the phase's verified point; the bound stays."""
     import discopt.solver as S

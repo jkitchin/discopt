@@ -63,11 +63,8 @@ def test_flag_admits_only_the_wide_floor(monkeypatch):
     assert build_spatial_kernel_spec(_wide(), bounds=BOX) is not None
 
 
-@pytest.mark.parametrize("flag", ["0", "1"])
-def test_solve_agrees_on_both_arms(monkeypatch, flag):
-    monkeypatch.setenv("DISCOPT_KERNEL_WIDE_FLOOR", flag)
+def test_solve_certifies_on_the_default_path():
     r = _wide().solve(time_limit=30)
-    assert r.algorithm_route.startswith("native-spatial") == (flag == "1")
     assert r.status == "optimal"
     assert r.objective == pytest.approx(OPT, abs=1e-6)
     assert r.bound <= OPT + 1e-9

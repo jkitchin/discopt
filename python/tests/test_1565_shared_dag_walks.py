@@ -344,6 +344,7 @@ def test_collect_variables_on_shared_dag_equals_unshared():
         assert list(a) == list(b) and [id(v) for v in a.values()] == [id(v) for v in b.values()]
 
 
+@pytest.mark.usefixtures("python_routes")
 def test_in_loop_incumbent_obbt_deadline_never_exceeds_time_limit(monkeypatch):
     """The in-B&B incumbent-cutoff OBBT (Phase C) is clamped to the solve's clock.
 

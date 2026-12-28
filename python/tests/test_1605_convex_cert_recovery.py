@@ -61,9 +61,9 @@ def _no_recentre(monkeypatch):
     monkeypatch.setenv("DISCOPT_RECENTRE", "0")
 
 
-def _solve(pid: str, variant: str):
+def _solve(pid: str, variant: str, **kw):
     m = _VARIANTS[variant](MINLPTESTS_CVX_BY_ID[pid].build_fn())
-    return m.solve(time_limit=30)
+    return m.solve(time_limit=30, **kw)
 
 
 def _assert_certified_and_sound(r, exact: Decimal) -> None:
@@ -97,7 +97,10 @@ def test_support_point_incumbent_must_be_as_feasible_as_the_backend_point():
     """rows x1e-4: a Newton support point violating a row by the old 1e-9 floor
     (1e-5 in the user's units) was adopted as a super-optimal incumbent, so the
     valid bound exceeded it and the premise check withheld the certificate."""
-    _assert_certified_and_sound(_solve("nlp_cvx_103_013", "rows1e-4"), _EXACT["nlp_cvx_103_013"])
+    # The Newton support point belongs to the convex certificate, which the default
+    # path no longer runs; AMP's continuous solve does.
+    r = _solve("nlp_cvx_103_013", "rows1e-4", solver="amp")
+    _assert_certified_and_sound(r, _EXACT["nlp_cvx_103_013"])
 
 
 @pytest.mark.usefixtures("python_routes")
@@ -271,7 +274,6 @@ def test_qp_route_refreshes_reduced_costs_after_adopting_a_better_point(monkeypa
     np.testing.assert_allclose(r.x["x"], 0.75)
 
 
-@pytest.mark.usefixtures("python_routes")
 def test_certificate_shape_errors_are_raised(monkeypatch):
     """A shape mismatch inside the certificate is a bug, not "no certificate": it
     must reach the caller instead of being swallowed by the route's fallback."""
@@ -291,7 +293,7 @@ def test_certificate_shape_errors_are_raised(monkeypatch):
     m.minimize((x - 1) ** 4 + math.e * y)
     m.subject_to(x * x + y * y <= 4)
     with pytest.raises(S._CertificateShapeError):
-        m.solve(time_limit=30)
+        m.solve(time_limit=30, solver="amp")
     assert calls["n"] >= 1
 
 
@@ -380,3 +382,15 @@ def test_amp_takes_the_verified_lp_route_on_a_pure_lp(monkeypatch):
         assert r.algorithm_route is not None and r.algorithm_route.startswith(route)
         assert r.bound is not None and r.bound <= r.objective
         assert abs(r.objective - inst.expected_obj) <= 1e-6 + 1e-4 * abs(inst.expected_obj)
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "what the default path lost: main's automatic convex-NLP route certified "
+        "nlp_cvx_103_013 rows x1e-4; the crate (rust-convex) ends feasible at "
+        "-0.25000 with bound -0.25010 (measured 2026-12-27)"
+    ),
+)
+def test_support_point_variant_certifies_on_the_default_path():
+    _assert_certified_and_sound(_solve("nlp_cvx_103_013", "rows1e-4"), _EXACT["nlp_cvx_103_013"])

@@ -1,4 +1,8 @@
-"""#844: no-incumbent fallback to the LP-per-node spatial engine (default ON).
+"""#844: no-incumbent fallback to the LP-per-node spatial engine.
+
+The fallback itself was deleted with the automatic Python routes (a default solve
+returns the crate's answer); what is left here tests the engine's scope gate and its
+clocks, which the explicit routes still use. The history below is kept for the record.
 
 A class of pure-integer MINLPs returns NO incumbent from the default NLP-per-node
 path while the LP-per-node engine finds one. #826 concluded "no tractable general
@@ -33,24 +37,12 @@ decline to build, which degraded the engine to the per-node cold build. See
 from __future__ import annotations
 
 import discopt.modeling as dm
-import pytest
 
 #: The seconds that may pass between the solve reading its clock and a test reading its own,
 #: which counts as an overrun here. 1.09 to 1.39 ms on CI's coverage lane, against a tolerance
 #: of 1 ms before, and more where the process is not running. The overruns tested are 0.5 s
 #: and longer.
 _BETWEEN = 0.1
-
-
-@pytest.fixture
-def fb(monkeypatch):
-    def _set(value):
-        if value is None:
-            monkeypatch.delenv("DISCOPT_LP_SPATIAL_FALLBACK", raising=False)
-        else:
-            monkeypatch.setenv("DISCOPT_LP_SPATIAL_FALLBACK", value)
-
-    return _set
 
 
 def _pure_integer_min() -> dm.Model:
@@ -77,50 +69,6 @@ def _mixed() -> dm.Model:
     return m
 
 
-def _pure_continuous() -> dm.Model:
-    """Out of the engine's scope under EITHER flag: no integer variable at all."""
-    m = dm.Model("pure_cont")
-    a = m.continuous("a", lb=0, ub=5)
-    b = m.continuous("b", lb=0, ub=5)
-    m.minimize(3 * a + b)
-    m.subject_to(a + b >= 2)
-    return m
-
-
-@pytest.mark.parametrize("flag", ["0", "1"])
-def test_solve_with_an_incumbent_is_unchanged(fb, flag):
-    """The fallback must not touch a solve that already found an incumbent — this is
-    the property that makes the four nvs certification regressions impossible."""
-    fb(flag)
-    r = _pure_integer_min().solve(time_limit=60)
-    assert r.objective == pytest.approx(6.0, abs=1e-6)
-    if r.bound is not None:
-        assert r.bound <= r.objective + 1e-6, "UNSOUND: bound above incumbent"
-
-
-@pytest.mark.parametrize("flag", ["0", "1"])
-def test_out_of_scope_model_is_unaffected(fb, flag):
-    """A model with no integer variable can never reach the engine under either
-    flag, so its result and its full time budget are untouched. Optimum 2.0."""
-    fb(flag)
-    r = _pure_continuous().solve(time_limit=60)
-    assert r.objective == pytest.approx(2.0, abs=1e-4)
-
-
-@pytest.mark.parametrize("flag", ["0", "1"])
-@pytest.mark.parametrize("mixed", ["0", "1"])
-def test_mixed_model_result_is_unchanged_by_the_860_flag(fb, monkeypatch, flag, mixed):
-    """#860: turning the mixed flag on may change *how* a mixed model is solved (the
-    default path hands 35% of its budget to the fallback) but never *what* it
-    returns. Optimum is 2.0 at x=0, c=2; the dual bound must never cross it."""
-    fb(flag)
-    monkeypatch.setenv("DISCOPT_LP_SPATIAL_MIXED", mixed)
-    r = _mixed().solve(time_limit=60)
-    assert r.objective == pytest.approx(2.0, abs=1e-4)
-    if r.bound is not None:
-        assert r.bound <= r.objective + 1e-6, "UNSOUND: bound above incumbent"
-
-
 def test_the_mixed_widening_is_declined_by_default_and_available_on_request():
     """The #860 widening reaches the default path only through this flag, which is off
     until its graduation panel.
@@ -141,15 +89,6 @@ def test_the_mixed_widening_is_declined_by_default_and_available_on_request():
     assert _is_in_scope(m, mixed=True) is True  # capability, on request
     assert _is_in_scope(m, mixed=False) is False  # pre-#860 gate
     assert _is_in_scope(m) is False  # the default, and now the only production gate
-
-
-def test_fallback_never_breaks_a_solve(fb):
-    """Even enabled, a fallback failure must surface as a warning and keep the
-    default-path result — never raise. (A bare ``except`` here previously turned a
-    hard TypeError into an invisible no-op.)"""
-    fb("1")
-    r = _pure_integer_min().solve(time_limit=60)
-    assert r.objective is not None
 
 
 def test_nested_unwrapped_solve_starts_its_own_clock():
