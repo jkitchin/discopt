@@ -6987,8 +6987,10 @@ def _duals_against_declared_box(
     # Integer columns are excluded: their bound multipliers price the *fixing*
     # of the integer, not bound activity in the declared model, and the callers
     # already zero them (the examiner likewise drops them from stationarity).
-    cs_lb = np.where(is_continuous, np.abs(lam_lb) * np.abs(x_flat - declared_lb), 0.0)
-    cs_ub = np.where(is_continuous, np.abs(lam_ub) * np.abs(declared_ub - x_flat), 0.0)
+    # A multiplier of 0 on an infinite bound gives NaN, which is past no tolerance.
+    with np.errstate(invalid="ignore"):
+        cs_lb = np.where(is_continuous, np.abs(lam_lb) * np.abs(x_flat - declared_lb), 0.0)
+        cs_ub = np.where(is_continuous, np.abs(lam_ub) * np.abs(declared_ub - x_flat), 0.0)
     bad_lb = cs_lb > _DECLARED_DUAL_CS_TOL
     bad_ub = cs_ub > _DECLARED_DUAL_CS_TOL
     if not (bad_lb.any() or bad_ub.any()):
@@ -24535,6 +24537,8 @@ def solve_model(
                 multistart=_POUNCE_BATCH_MULTISTART,
                 convex=_model_is_convex,
                 excl_out=_exclusion_mask,
+                # #2956: the live limit, so an incumbent extension already taken counts.
+                solve_deadline=t_start + time_limit,
             )
             # A convex node whose relaxation objective is not KKT-valid (and
             # could not be polished) is not a valid lower bound; decertify the
@@ -35060,6 +35064,8 @@ def _solve_nlp_bb(
                 multistart=_POUNCE_BATCH_MULTISTART,
                 convex=_model_is_convex,
                 excl_out=result_excl,
+                # #2956: the refresh above is floored at 0.1 s; the cap is not.
+                solve_deadline=t_start + time_limit,
             )
             # Convex MINLP: the NLP objective is the node lower bound. A node
             # whose relaxation did not reach KKT (and could not be polished) is
@@ -37135,6 +37141,7 @@ def _solve_batch_pounce(
     multistart=False,
     convex=False,
     excl_out=None,
+    solve_deadline=None,
 ):
     """Solve a batch of node NLP relaxations in parallel with POUNCE.
 
@@ -37168,6 +37175,16 @@ def _solve_batch_pounce(
     reach the caller as a bare sentinel indistinguishable from a restoration
     failure, and would be demoted — losing real certificates (#1141 measured 60
     of 401 convex OA subproblems arriving as code 2).
+
+    ``solve_deadline``, when given, is the caller's absolute ``time.perf_counter()``
+    solve deadline (including any incumbent extension already taken). The batch's
+    deadline is ``now + max_wall_time`` capped by it, and every POUNCE call made
+    here -- the wave's chunks, the serial fallback and the convex polish re-solve --
+    starts only before it and is granted at most what is left of it (#2956). The
+    caller's ``max_wall_time`` was read before node preparation and carries a
+    floor, so without the cap a wave could start after the solve had expired. A
+    node that never starts reports what an unstarted wave instance reports: its
+    start point, the failure sentinel and no exclusion, so it stays open.
 
     Starting points per node:
 
@@ -37219,6 +37236,14 @@ def _solve_batch_pounce(
     # The caller's ``max_wall_time`` is what is left of its budget; the whole
     # wave, not each instance, must end by then.
     _batch_deadline = time.perf_counter() + caller_limit
+    if solve_deadline is not None:
+        # #2956: ``caller_limit`` was read at the top of the caller's iteration,
+        # before node preparation, and is floored; ``now + caller_limit`` alone
+        # can land past the solve deadline.
+        _batch_deadline = min(_batch_deadline, float(solve_deadline))
+
+    def _left_s() -> float:
+        return float(_batch_deadline - time.perf_counter())
 
     # Multistart only helps escape weak local minima on nonconvex nodes.
     do_multistart = bool(multistart) and not convex
@@ -37250,12 +37275,13 @@ def _solve_batch_pounce(
             _hess_est = float(_est_fn()) if _est_fn is not None else 0.0
         except Exception:  # pragma: no cover - defensive
             _hess_est = 0.0
-        if _hess_est > 0.0 and float(caller_limit) < _hess_est:
+        _grant = min(float(caller_limit), _left_s())
+        if _hess_est > 0.0 and _grant < _hess_est:
             logger.debug(
                 "batch node NLP declined (#966): first sparse-Hessian compile "
                 "estimate %.1fs exceeds the remaining grant %.1fs",
                 _hess_est,
-                float(caller_limit),
+                _grant,
             )
             result_ids = np.asarray(batch_ids, dtype=np.int64).copy()
             result_lbs = np.full(n_batch, _INFEASIBILITY_SENTINEL, dtype=np.float64)
@@ -37363,13 +37389,20 @@ def _solve_batch_pounce(
             warm0 = x0s[i * n_starts]
             if native_base is not None:
                 warm0 = native_base.to_eval_order(warm0)
+            # #2956: the serial retries honour the batch deadline too. A node that
+            # cannot start gets what an unstarted wave instance gets (start point,
+            # failure sentinel, no exclusion) rather than ``np.empty`` garbage.
+            _left = _left_s()
+            if _left <= 0.0:
+                result_sols[i] = np.asarray(warm0, dtype=np.float64)
+                continue
             res = _solve_node_nlp_pounce(
                 evaluator,
                 warm0,
                 node_lb,
                 node_ub,
                 constraint_bounds,
-                options,
+                {**options, "max_wall_time": min(float(caller_limit), _left)},
                 convex=convex,
             )
             result_sols[i] = np.asarray(res.x, dtype=np.float64)
@@ -37428,16 +37461,28 @@ def _solve_batch_pounce(
             # giving up trust (P0.3 polish-retry); only OPTIMAL restores it.
             if convex and best_status != SolveStatus.OPTIMAL:
                 node_lb_i, node_ub_i = node_bounds[i]
-                polish = _solve_node_nlp_pounce(
-                    evaluator,
-                    np.clip(best_x, node_lb_i, node_ub_i),
-                    node_lb_i,
-                    node_ub_i,
-                    constraint_bounds,
-                    {**options, "max_iter": max(3 * int(options.get("max_iter") or 1000), 3000)},
+                # #2956: no polish starts past the deadline; an unpolished
+                # non-KKT objective stays untrusted, as a failed polish does.
+                _left = _left_s()
+                polish = (
+                    _solve_node_nlp_pounce(
+                        evaluator,
+                        np.clip(best_x, node_lb_i, node_ub_i),
+                        node_lb_i,
+                        node_ub_i,
+                        constraint_bounds,
+                        {
+                            **options,
+                            "max_iter": max(3 * int(options.get("max_iter") or 1000), 3000),
+                            "max_wall_time": min(float(caller_limit), _left),
+                        },
+                    )
+                    if _left > 0.0
+                    else None
                 )
                 if (
-                    polish.status == SolveStatus.OPTIMAL
+                    polish is not None
+                    and polish.status == SolveStatus.OPTIMAL
                     and polish.objective is not None
                     and np.isfinite(polish.objective)
                 ):
@@ -40850,6 +40895,8 @@ def _ask_crate(
         options["threads"] = _milp_tree_threads() if threads is None else threads
     if which == "logic":
         options["switched"] = True
+    if which in ("logic", "spatial"):
+        options["others_follow"] = True
     if which in ("convex", "continuous"):
         share, most = _CRATE_PROOF_SHARE, _CRATE_PROOF_MAX_S
         if which == "continuous":  # little is left to do once it is proven
@@ -41008,6 +41055,15 @@ def _crate_start_duals(model: Model, warm_start: Optional[dict]) -> Optional[tup
     return flat.tolist(), lower, upper, warm_start.get("barrier_parameter")
 
 
+def _flat_variable_name(model: Model, j: int) -> str:
+    """The name of column ``j``, with its place in the variable if that is an array."""
+    for v in model._variables:
+        if j < int(v.size):
+            return f"{v.name}[{j}]" if int(v.size) > 1 else v.name
+        j -= int(v.size)
+    raise IndexError(f"the model has no column {j} past its last")
+
+
 def _crate_single_solve(model: Model, raw: Mapping[str, Any], result: SolveResult) -> bool:
     """Put into ``result`` what one local solve has to say of itself: its multipliers,
     residuals and report, as :func:`_solve_continuous` does.
@@ -41030,6 +41086,14 @@ def _crate_single_solve(model: Model, raw: Mapping[str, Any], result: SolveResul
     result.constraint_duals = duals or None
     result.bound_duals_lower = _unpack_bound_duals(model, raw["lower"])
     result.bound_duals_upper = _unpack_bound_duals(model, raw["upper"])
+    if raw["at_domain_end"] is not None:
+        # The multiplier is of ``x >= 2`` for a ``log(x - 2)``, which the model has nowhere.
+        logger.warning(
+            "Duals withheld (#1037): variable %s is at the end of a function's domain and not at "
+            "a bound of its own, and no multipliers of the model as declared are known there.",
+            _flat_variable_name(model, raw["at_domain_end"]),
+        )
+        result.constraint_duals = result.bound_duals_lower = result.bound_duals_upper = None
     result.kkt = {name: float(value) for name, value in raw["kkt"].items()}
     result.solve_report = json.loads(raw["report"])
     _report_in_model_sense(result.solve_report, 0.0, objective_sense_sign(model) < 0)

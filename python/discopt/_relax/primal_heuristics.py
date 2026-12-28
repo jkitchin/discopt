@@ -57,6 +57,7 @@ from discopt.validation.feasibility import (
     jacobian_row_gradient_norms,
     recentred_rows_hold,
     screen_jacobian,
+    verify_point,
 )
 
 logger = logging.getLogger(__name__)
@@ -393,6 +394,14 @@ def _is_nlp_feasible(result: NLPResult) -> bool:
 # be weakening a check rather than relocating one.
 _PUMP_ACCEPT_STATUSES = (SolveStatus.OPTIMAL, SolveStatus.TIME_LIMIT)
 
+# Statuses whose iterate ``round_and_fix`` keeps IN RESERVE (#2957): never a
+# round's candidate, so the repair below still runs, and returned only when the
+# pump would otherwise return ``None``. #1435 is why ITERATION_LIMIT is not in
+# ``_PUMP_ACCEPT_STATUSES``: promoting it there skips the repair, which on the
+# #2957 lb=0 variant found 0.1600000001 where the iterate held 0.160604. Kept
+# only after :func:`_reserve_pump_point` verifies it.
+_PUMP_RESERVE_STATUSES = (SolveStatus.ITERATION_LIMIT,)
+
 
 def _is_integer_feasible(
     x: np.ndarray,
@@ -581,9 +590,13 @@ def round_and_fix(
             The evaluator reads variable bounds from the model on each solve, so
             the integer-pinning below is honoured regardless of which evaluator
             is used. If None, a fresh one is constructed.
-        stats: Optional dict counting rounds ``posed`` (an NLP ran) and
+        stats: Optional dict counting rounds ``posed`` (an NLP ran),
             ``screened`` (refuted before any solve under
-            ``DISCOPT_HEUR_FIXING_SCREEN``, #2143).
+            ``DISCOPT_HEUR_FIXING_SCREEN``, #2143), ``memo_skipped`` (an
+            objective projection identical to one this call already saw fail,
+            not re-solved; #2958, see :func:`_pump_failure_key`) and ``reserve``
+            = 1 when the returned point is a verified ITERATION_LIMIT iterate
+            (#2957).
 
     Returns:
         An integer-feasible solution vector, or None if not found.
@@ -606,6 +619,14 @@ def round_and_fix(
     rng = np.random.default_rng(42)
     repairs_left = _PUMP_REPAIR_ATTEMPTS
     screen = _heur_fixing_screen_enabled()
+    # #2957: the best verified non-converged iterate, returned only if no round
+    # produces a candidate. ``(min-sense objective, point)``.
+    reserve: Optional[tuple[float, np.ndarray]] = None
+    # #2958: projections this call already saw fail, under the same screen flag as
+    # the #2143 memo. Only for a built-in (deterministic) backend.
+    failed_poses: Optional[set[bytes]] = (
+        set() if screen and _is_builtin_nlp_backend(backend) else None
+    )
 
     for round_idx in range(max_rounds):
         # Always run the first round (a feasible incumbent is the primary goal,
@@ -671,8 +692,6 @@ def round_and_fix(
                 if stats is not None:
                     stats["stopped_after_screen"] = stats.get("stopped_after_screen", 0) + 1
                 break
-            if stats is not None:
-                stats["posed"] = stats.get("posed", 0) + 1
             solve_opts = dict(opts)
             _wall_cap = _deadline_wall_cap(deadline)
             if _wall_cap is not None:
@@ -682,8 +701,18 @@ def round_and_fix(
                 # launched just under the deadline ran seconds past it (#966). An
                 # explicit caller ``max_wall_time`` still wins (setdefault).
                 solve_opts.setdefault("max_wall_time", _wall_cap)
+            pose_key = (
+                _pump_failure_key(model, x0, solve_opts) if failed_poses is not None else None
+            )
+            # #2958: the same deterministic solve already ran this call and gave no
+            # verified point; it would again. Skip only the solve: the round, its
+            # RNG draws and the repair below are unchanged.
+            memo_hit = failed_poses is not None and pose_key in failed_poses
+            if stats is not None:
+                counter = "memo_skipped" if memo_hit else "posed"
+                stats[counter] = stats.get(counter, 0) + 1
             try:
-                nlp_result = backend(evaluator, x0, options=solve_opts)
+                nlp_result = None if memo_hit else backend(evaluator, x0, options=solve_opts)
             except BaseException as exc:
                 # Some NLP backends (pounce via PyO3) raise PanicException, which
                 # is not a subclass of Exception; treat any failure as this round
@@ -698,6 +727,29 @@ def round_and_fix(
                 and nlp_result.x is not None
             ):
                 x_cand = _verified_pump_point(evaluator, nlp_result.x, int_mask)
+            elif (
+                nlp_result is not None
+                and nlp_result.status in _PUMP_RESERVE_STATUSES
+                and nlp_result.x is not None
+            ):
+                # Judged here, inside ``saved_bounds``, so the pinned integers are
+                # the bounds ``verify_point`` holds the point to: the fixing is
+                # checked, not assumed.
+                kept = _reserve_pump_point(model, evaluator, nlp_result.x, int_mask)
+                if kept is not None and (reserve is None or kept[0] < reserve[0]):
+                    reserve = kept
+            if (
+                failed_poses is not None
+                and pose_key is not None
+                and x_cand is None
+                and nlp_result is not None
+                and nlp_result.status != SolveStatus.TIME_LIMIT
+            ):
+                # A completed solve that gave nothing (no exception, not stopped by
+                # a clock). Remembered only to skip re-solving it: a local failure
+                # proves nothing about the fixing and is never used to prune or to
+                # claim infeasibility.
+                failed_poses.add(pose_key)
 
             if x_cand is None and repairs_left > 0:
                 # #1435: second candidate from the SAME pinned subproblem, a
@@ -713,7 +765,82 @@ def round_and_fix(
         if x_cand is not None:
             return x_cand
 
+    if reserve is not None:
+        if stats is not None:
+            stats["reserve"] = stats.get("reserve", 0) + 1
+        return reserve[1]
     return None
+
+
+def _reserve_pump_point(
+    model: Model,
+    evaluator: NLPEvaluator,
+    x: np.ndarray,
+    int_mask: np.ndarray,
+) -> Optional[tuple[float, np.ndarray]]:
+    """``(min-sense objective, point)`` for a non-converged pump iterate, or ``None``.
+
+    Called with the round's integers pinned on ``model``. The iterate is kept only
+    if it passes :func:`~discopt.validation.feasibility.verify_point` as returned
+    (finite coordinates, bounds and hence the fixing, integrality, rows, domains,
+    declared logic), then the pump's own gate (:func:`_verified_pump_point`:
+    integers snapped, rows under the heuristic's strict tolerance), and has a
+    finite objective. #1435 measured an ITERATION_LIMIT iterate that was
+    genuinely infeasible; this is what keeps such a point out.
+    """
+    x_arr = np.asarray(x, dtype=float)
+    if x_arr.shape != int_mask.shape or not np.all(np.isfinite(x_arr)):
+        return None
+    # The raw iterate first: ``verify_point`` tests integrality and the fixing
+    # before it snaps, where ``_verified_pump_point`` would round any value.
+    if not verify_point(model, x_arr, evaluator=evaluator).ok:
+        return None
+    x_cand = _verified_pump_point(evaluator, x_arr, int_mask)
+    if x_cand is None:
+        return None
+    obj = float(evaluator.evaluate_objective(x_cand))
+    if not math.isfinite(obj):
+        return None
+    return obj, x_cand
+
+
+def _is_builtin_nlp_backend(backend: Callable) -> bool:
+    """Whether ``backend`` is a built-in ``solve_nlp`` (POUNCE or cyipopt), by identity (#2958).
+
+    Those are deterministic for an identical pose (the assumption the #2143
+    :class:`_FixingMemo` already makes). A user callable may be stateful or
+    randomized, so it is never memoised; a ``functools.wraps`` wrapper is not
+    identical to the module function and is treated as a user callable too.
+    """
+    import sys
+
+    for name in ("discopt.solvers.nlp_pounce", "discopt.solvers.nlp_ipopt"):
+        mod = sys.modules.get(name)
+        if mod is not None and backend is getattr(mod, "solve_nlp", None):
+            return True
+    return False
+
+
+def _pump_failure_key(model: Model, x0: np.ndarray, solve_opts: dict) -> Optional[bytes]:
+    """The identity of one :func:`round_and_fix` projection, or ``None`` if not memoisable.
+
+    Called inside the round's pinned bounds, so the key is the full start, the full
+    (pinned) variable box and the solver options: everything the backend reads
+    besides the evaluator, which is fixed for the call. ``None`` when the options
+    carry a ``max_wall_time``: a wall cap makes the outcome a function of machine
+    speed (and a deadline-derived cap changes every round), so such a solve is
+    always re-posed (#2958).
+    """
+    if "max_wall_time" in solve_opts:
+        return None
+    lb, ub = _get_variable_bounds(model)
+    parts = [
+        (np.asarray(x0, dtype=np.float64) + 0.0).tobytes(),
+        (np.asarray(lb, dtype=np.float64) + 0.0).tobytes(),
+        (np.asarray(ub, dtype=np.float64) + 0.0).tobytes(),
+        repr(sorted(solve_opts.items(), key=lambda kv: str(kv[0]))).encode(),
+    ]
+    return b"\x00|\x00".join(parts)
 
 
 def _verified_pump_point(
@@ -2288,7 +2415,11 @@ def _heur_fixing_screen_enabled() -> bool:
     * :func:`round_and_fix` screens each round's fixing with the same two
       refutations ``subnlp`` runs (:func:`_refuted_by_integer_rows`,
       :func:`_implied_box`) before its NLP and before :func:`_repair_to_feasible`;
-      a refuted round solves nothing and does not spend the repair.
+      a refuted round solves nothing and does not spend the repair. With a
+      built-in NLP backend and no wall cap it also skips an objective projection
+      identical (start, pinned box, options) to one that already completed without
+      a point in the same call (#2958); the round, its draws and the repair run as
+      before.
 
     Measured on GDPlib ``syngas`` under hull (#2143 diagnosis): the root ILS posed
     7 sub-NLPs on ONE fixing at 3.5-4.2 s each (30.2 s); every one of the pump's

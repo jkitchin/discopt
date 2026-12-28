@@ -7448,6 +7448,12 @@ class _TightenedRows:
         return np.asarray(self._ev.evaluate_constraints(x), dtype=np.float64) + self._shift
 
 
+#: Where a solve's unsoundness diagnostics ask for the model. Not a numbered issue: the
+#: issues these checks were added under are closed, and a report posted on one (#2471,
+#: now tracked as #2959) is easy to miss.
+_REPORT_ISSUES_AT = "https://github.com/jkitchin/discopt/issues"
+
+
 def _judge_contradiction(model: "Model", x: dict, crosses, *, infeasible: bool, declared=None):
     """Does the verified point ``x`` refute a proof? ``(verdict, x, obj)``.
 
@@ -7467,7 +7473,15 @@ def _judge_contradiction(model: "Model", x: dict, crosses, *, infeasible: bool, 
       succeeds and stops crossing, so a failure supports neither side.
 
     The repairs run without a clock, on ``repair_point``'s own iteration caps: a
-    deadline would let machine speed decide whether a certificate stands (#912).
+    deadline would let machine speed decide whether a certificate stands (#912). They
+    take the second-order step when the first-order one stalls (#2959): a repair that
+    only moves along first derivatives could not leave a point where the violated row
+    is stationary, and a correct bound was withdrawn as "unresolved". A move that
+    reaches float noise is judged here like any other, so it can refute a bound as
+    well as clear one. Its starts can reach several such points, on both sides of the
+    bound: the verdict is ``"refuted"`` if ANY of them refutes, and ``"tolerance"`` only
+    if every one clears (otherwise ``"unresolved"``). Keeping only the point with the
+    least excess would let a crossing point be discarded for one that does not cross.
 
     ``x`` and ``obj`` come back moved only on ``"refuted"``. ``declared`` is the
     ``(evaluator, variables, logic)`` snapshot of the declared model, or ``None`` to
@@ -7494,21 +7508,25 @@ def _judge_contradiction(model: "Model", x: dict, crosses, *, infeasible: bool, 
         rows_ev = logic.realised_evaluator(view, start, ev) if logic else ev
 
         def onto_rows(rows, p):
-            """``(point on the rows to float noise or None, gave up without a verdict)``."""
+            """``(points on the rows to float noise, gave up without a verdict)``.
+
+            Empty when the repair reached none. More than one when the second-order step's
+            starts reached different points (#2959): every one is judged, since the one with
+            the least excess need not be the one that crosses the bound.
+            """
             excess, _where, _n = _fz.absolute_feasibility_excess(
                 model, p, evaluator=rows, variables=variables
             )
             if excess <= 0.0:
-                return p, False
-            rep = _fz.repair_point(model, p, evaluator=rows, variables=variables)
-            if (
-                rep.x is not None
-                and rep.excess_after <= 0.0
-                and np.all(rep.x >= lb)
-                and np.all(rep.x <= ub)
-            ):
-                return rep.x, False
-            return None, not math.isfinite(rep.excess_before)
+                return [p], False
+            # #2959: with the second-order step, so a row stationary in the direction
+            # that satisfies it (``x*x <= d*d`` at ``d = 0``) does not stall the repair
+            # and leave a correct bound unresolved.
+            rep = _fz.repair_point(model, p, evaluator=rows, variables=variables, second_order=True)
+            found = [rep.x] if rep.x is not None and rep.excess_after <= 0.0 else []
+            found += list(rep.alternatives)
+            found = [q for q in found if np.all(q >= lb) and np.all(q <= ub)]
+            return found, (not found and not math.isfinite(rep.excess_before))
 
         def value(p) -> Optional[float]:
             res = _fz.verify_point(
@@ -7516,29 +7534,43 @@ def _judge_contradiction(model: "Model", x: dict, crosses, *, infeasible: bool, 
             )
             return float(res.objective) if res.ok and res.objective is not None else None
 
-        pt, gave_up = onto_rows(rows_ev, start)
-        if pt is None:
+        def judge_at(pt) -> tuple:
+            """``(verdict, obj)`` for one point on the rows to float noise."""
+            obj = value(pt)
+            if obj is None:
+                return "unresolved", None
+            # The objective's own evaluation noise, charged against the point.
+            grad = np.abs(np.asarray(ev.evaluate_gradient(pt), dtype=np.float64).ravel())
+            noise = _fz.REPAIR_NOISE_ULPS * _fz._EPS * (float(grad @ np.abs(pt)) + abs(obj))
+            worse = objective_sense_sign(model) * (noise if math.isfinite(noise) else 0.0)
+            if not crosses(obj + worse):
+                return "tolerance", None
+            if rows_ev.n_constraints > 0:
+                senses, rhs, _problem = _fz._row_senses_and_rhs(rows_ev)
+                r, _viol = _fz._signed_rows(rows_ev, pt, senses, rhs)
+                # Twice the noise: the repair itself stops one noise floor short.
+                margin = 2.0 * _fz._noise_floor(_fz._dense_jacobian(rows_ev, pt), pt, r, rhs)
+                insides, _ = onto_rows(_TightenedRows(rows_ev, senses, margin), pt)
+                objs_in = [value(q) for q in insides]
+                if any(o is not None and crosses(o + worse) for o in objs_in):
+                    return "refuted", obj
+                if not objs_in or any(o is None for o in objs_in):
+                    return "unresolved", None
+                return "tolerance", None
+            return "refuted", obj
+
+        pts, gave_up = onto_rows(rows_ev, start)
+        if not pts:
             return ("tolerance" if infeasible and not gave_up else "unresolved"), x, None
-        obj = value(pt)
-        if obj is None:
-            return "unresolved", x, None
-        # The objective's own evaluation noise, charged against the point.
-        grad = np.abs(np.asarray(ev.evaluate_gradient(pt), dtype=np.float64).ravel())
-        noise = _fz.REPAIR_NOISE_ULPS * _fz._EPS * (float(grad @ np.abs(pt)) + abs(obj))
-        worse = objective_sense_sign(model) * (noise if math.isfinite(noise) else 0.0)
-        if not crosses(obj + worse):
-            return "tolerance", x, None
-        if rows_ev.n_constraints > 0:
-            senses, rhs, _problem = _fz._row_senses_and_rhs(rows_ev)
-            r, _viol = _fz._signed_rows(rows_ev, pt, senses, rhs)
-            # Twice the noise: the repair itself stops one noise floor short.
-            margin = 2.0 * _fz._noise_floor(_fz._dense_jacobian(rows_ev, pt), pt, r, rhs)
-            inside, _ = onto_rows(_TightenedRows(rows_ev, senses, margin), pt)
-            obj_in = None if inside is None else value(inside)
-            if obj_in is None:
-                return "unresolved", x, None
-            if not crosses(obj_in + worse):
-                return "tolerance", x, None
+        # Refuted if ANY point on the rows refutes; cleared only if every one clears.
+        verdicts = []
+        for pt in pts:
+            verdict, obj = judge_at(pt)
+            if verdict == "refuted":
+                break
+            verdicts.append(verdict)
+        else:
+            return ("unresolved" if "unresolved" in verdicts else "tolerance"), x, None
     except Exception as exc:  # the judge failed: say so, and vouch for neither side
         _logging.getLogger("discopt.solver").warning(
             "a verified point contradicting the result could not be judged (%s: %s)",
@@ -7622,7 +7654,9 @@ def _adopt_verified_incumbent(
         _logging.getLogger("discopt.solver").error(
             "%s %.12g — this model's objective cannot be evaluated at the point, so it "
             "cannot be checked against the CERTIFIED result. Keeping the default path's "
-            "result unchanged. Please report this against %s with the model.",
+            "result unchanged (%s). Please open a new issue with the model at "
+            + _REPORT_ISSUES_AT
+            + ".",
             what,
             float(obj),
             issue,
@@ -7687,7 +7721,7 @@ def _adopt_verified_incumbent(
         _ci_log.error(
             "%s: a verified feasible point with objective %.12g contradicts this solve: %s. "
             "%s Withdrawing the certificate and bound, and reporting the point uncertified. "
-            "Please report this against %s with the model.",
+            "(%s) Please open a new issue with the model at " + _REPORT_ISSUES_AT + ".",
             adopted_log,
             float(obj),
             _ci_claim,
@@ -13911,8 +13945,8 @@ class Model:
                 _crate_log.getLogger("discopt.solver").error(
                     "Rust crate: DISCARDING its dual bound %.12g — it crosses the "
                     "incumbent %.12g this solve found, so one of the two is unsound. "
-                    "Keeping the other routes' result unchanged. Please report this "
-                    "against #2610 with the model.",
+                    "Keeping the other routes' result unchanged. Please open a new issue "
+                    "with the model at " + _REPORT_ISSUES_AT + ".",
                     _cb,
                     float(_obj),
                 )

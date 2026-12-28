@@ -1235,6 +1235,9 @@ fn eval_node_interval(
                 }
                 BinOp::Mul => {
                     let generic = interval_mul(&l, &r);
+                    if let Some(own) = scaled_entropy_image(arena, *left, *right, node_bounds) {
+                        return own.intersect(&generic);
+                    }
                     match signed_square_enabled()
                         .then(|| signed_square_match(arena, *left, *right))
                         .flatten()
@@ -1717,6 +1720,134 @@ fn signed_square_match(arena: &ExprArena, p: ExprId, q: ExprId) -> Option<(ExprI
         }
     }
     None
+}
+
+/// Image of `c * t * ln(t)`, with `ln`, `log2` or `log10`, if `p * q` is that (`p` and `q` in
+/// either order, a number before either). The product of the two images reaches down to `-inf`
+/// where `t` can be 0, and the function has no value below that. `None` where it is another
+/// product, or `t` has no part in the domain.
+fn scaled_entropy_image(
+    arena: &ExprArena,
+    p: ExprId,
+    q: ExprId,
+    node_bounds: &[Interval],
+) -> Option<Interval> {
+    if !crate::bnb::mccormick_patch::entropy_forms_enabled() {
+        return None;
+    }
+    let near = |v: f64| Interval::new(next_down(v), next_up(v));
+    let (p, q) = (unscaled(arena, p), unscaled(arena, q));
+    for ((t, a), (log, b)) in [(p, q), (q, p)] {
+        let ExprNode::FunctionCall { func, args } = arena.get(log) else {
+            continue;
+        };
+        let base = match func {
+            MathFunc::Log => Interval::point(1.0),
+            MathFunc::Log2 => near(std::f64::consts::LN_2),
+            MathFunc::Log10 => near(std::f64::consts::LN_10),
+            _ => continue,
+        };
+        let [arg] = args[..] else { continue };
+        // `t ln(2 t)` is half of `2 t ln(2 t)`.
+        let (own, scale) = unscaled(arena, arg);
+        let mut left = SAME_TREE_MAX;
+        if (scale.lo <= 0.0 && scale.hi >= 0.0) || !same_tree(arena, own, t, &mut left) {
+            continue;
+        }
+        let of = node_bounds[arg.0];
+        if of.lo.is_nan() || of.hi.is_nan() || of.hi <= 0.0 {
+            return None;
+        }
+        let image = entropy_interval(&Interval::new(of.lo.max(0.0), of.hi));
+        let c = interval_div(&interval_mul(&a, &b), &interval_mul(&scale, &base));
+        return Some(interval_mul(&image, &c));
+    }
+    None
+}
+
+/// Most nodes that [`same_tree`] compares. An affine argument of 30 columns has about 90.
+const SAME_TREE_MAX: usize = 256;
+
+/// Whether two scalar expressions are written alike, so that they have one value at every
+/// point: a file has the `u` of `u ln(u)` twice. `left` is how many nodes may still be compared.
+fn same_tree(arena: &ExprArena, a: ExprId, b: ExprId, left: &mut usize) -> bool {
+    if same_scalar_operand(arena, a, b) {
+        return true;
+    }
+    if *left == 0 {
+        return false;
+    }
+    *left -= 1;
+    match (arena.get(a), arena.get(b)) {
+        (ExprNode::Constant(v), ExprNode::Constant(w)) => v.to_bits() == w.to_bits(),
+        (
+            ExprNode::BinaryOp { op, left: l, right },
+            ExprNode::BinaryOp {
+                op: of,
+                left: m,
+                right: r,
+            },
+        ) => op == of && same_tree(arena, *l, *m, left) && same_tree(arena, *right, *r, left),
+        (
+            ExprNode::UnaryOp { op, operand },
+            ExprNode::UnaryOp {
+                op: of,
+                operand: other,
+            },
+        ) => op == of && same_tree(arena, *operand, *other, left),
+        (ExprNode::SumOver { terms }, ExprNode::SumOver { terms: others }) => {
+            terms.len() == others.len()
+                && (terms.iter().zip(others)).all(|(t, o)| same_tree(arena, *t, *o, left))
+        }
+        (
+            ExprNode::FunctionCall { func, args },
+            ExprNode::FunctionCall {
+                func: of,
+                args: others,
+            },
+        ) => {
+            func == of
+                && args.len() == others.len()
+                && (args.iter().zip(others)).all(|(t, o)| same_tree(arena, *t, *o, left))
+        }
+        (
+            ExprNode::Index { base, index },
+            ExprNode::Index {
+                base: other,
+                index: at,
+            },
+        ) => match (arena.get(*base), arena.get(*other)) {
+            (ExprNode::Variable { index: i, .. }, ExprNode::Variable { index: j, .. }) => {
+                i == j && index == at
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// `(e, c)` where `id` is `e` times a number in `c`: all the numbers written before `e`.
+fn unscaled(arena: &ExprArena, mut id: ExprId) -> (ExprId, Interval) {
+    let number = |e: ExprId| match arena.get(e) {
+        ExprNode::Constant(v) => Some(Interval::point(*v)),
+        _ => None,
+    };
+    let mut c = Interval::point(1.0);
+    loop {
+        match arena.get(id) {
+            ExprNode::UnaryOp {
+                op: UnOp::Neg,
+                operand,
+            } => (id, c) = (*operand, interval_neg(&c)),
+            ExprNode::BinaryOp { op, left, right } => match (op, number(*left), number(*right)) {
+                (BinOp::Mul, Some(k), None) => (id, c) = (*right, interval_mul(&c, &k)),
+                (BinOp::Mul, None, Some(k)) => (id, c) = (*left, interval_mul(&c, &k)),
+                (BinOp::Div, None, Some(k)) => (id, c) = (*left, interval_div(&c, &k)),
+                _ => return (id, c),
+            },
+            _ => return (id, c),
+        }
+    }
 }
 
 /// Outward image of `g(x) = x |x|` over `x` (monotone increasing).
@@ -8261,6 +8392,162 @@ mod reduce_table_tests {
         let out = fbbt(&model, 50, 1e-12);
         SIGNED_SQUARE_FORCE.with(|f| f.set(None));
         out[0]
+    }
+
+    /// `s = c t ln(d t)`, in the ways to write it: every value of the function is in the box of
+    /// `s`, which has an end where the factors as two intervals give none.
+    #[test]
+    fn a_scaled_entropy_has_its_own_range() {
+        let build = |shape: usize, (c, d): (f64, f64), (xl, xu): (f64, f64)| {
+            let mut arena = ExprArena::new();
+            for index in 0..2 {
+                arena.add(ExprNode::Variable {
+                    name: format!("x{index}"),
+                    index,
+                    size: 1,
+                    shape: vec![],
+                });
+            }
+            let (t, s) = (ExprId(0), ExprId(1));
+            let k = arena.add(ExprNode::Constant(c));
+            let by = arena.add(ExprNode::Constant(1.0 / c));
+            let own = arena.add(ExprNode::Constant(d));
+            let mut two = |op, left, right| arena.add(ExprNode::BinaryOp { op, left, right });
+            let arg = if d == 1.0 { t } else { two(BinOp::Mul, own, t) };
+            let before = match shape % 4 {
+                0 => two(BinOp::Mul, k, t),
+                1 => two(BinOp::Mul, t, k),
+                2 => two(BinOp::Div, t, by),
+                _ => t,
+            };
+            let func = [MathFunc::Log, MathFunc::Log2, MathFunc::Log10][shape / 4];
+            let args = vec![arg];
+            let log = arena.add(ExprNode::FunctionCall { func, args });
+            let mut two = |op, left, right| arena.add(ExprNode::BinaryOp { op, left, right });
+            let body = match shape % 4 {
+                3 => {
+                    let log = two(BinOp::Mul, log, k);
+                    two(BinOp::Mul, log, before)
+                }
+                _ => two(BinOp::Mul, before, log),
+            };
+            let row = two(BinOp::Sub, body, s);
+            let var = |j: usize, lb: f64, ub: f64| VarInfo {
+                name: format!("x{j}"),
+                var_type: VarType::Continuous,
+                offset: j,
+                size: 1,
+                shape: vec![],
+                lb: vec![lb],
+                ub: vec![ub],
+            };
+            let model = ModelRepr {
+                arena,
+                objective: t,
+                objective_sense: ObjectiveSense::Minimize,
+                constraints: vec![ConstraintRepr {
+                    body: row,
+                    sense: ConstraintSense::Eq,
+                    rhs: 0.0,
+                    name: None,
+                }],
+                variables: vec![var(0, xl, xu), var(1, f64::NEG_INFINITY, f64::INFINITY)],
+                n_vars: 2,
+            };
+            (fbbt(&model, 20, 1e-9)[1], model, body)
+        };
+        let (mut checked, mut closed) = (0, 0);
+        for shape in 0..12 {
+            for (c, d) in [
+                (1.0, 1.0),
+                (1.2, 1.0),
+                (-0.3, 2.0),
+                (700.0, 1e-3),
+                (-1e-9, 1.0),
+            ] {
+                for (xl, xu) in [
+                    (0.0, 5.0),
+                    (0.0, f64::INFINITY),
+                    (f64::NEG_INFINITY, 0.25),
+                    (-3.0, 1e4),
+                    (0.4, 0.5),
+                ] {
+                    let (s, model, body) = build(shape, (c, d), (xl, xu));
+                    // `t ln t` is at least `-1 / e`.
+                    let end = if c > 0.0 { s.lo } else { -s.hi };
+                    assert!(end.is_finite(), "{shape} {c} {d} {xl}..{xu}: {s:?}");
+                    let base = [1.0, 2.0f64.ln(), 10.0f64.ln()][shape / 4];
+                    let least = -(c / d / base).abs() / std::f64::consts::E;
+                    assert!(end >= least * (1.0 + 1e-9), "{s:?} for {least}");
+                    closed += 1;
+                    for k in 0..=200 {
+                        let (l, u) = (xl.max(0.0), xu.min(1e6));
+                        let near = (f64::from(k) / 200.0).powi(if k % 2 == 0 { 1 } else { 9 });
+                        let t = l + (u - l) * near;
+                        let v = model.arena.evaluate(body, &[t, 0.0]);
+                        if t > 0.0 && v.is_finite() {
+                            assert!(s.lo <= v && v <= s.hi, "{v} at {t} is not in {s:?}");
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 10_000 && closed == 300, "{checked} {closed}");
+    }
+
+    /// As in a file, where the `u` of `1.7 u ln(u)` is written twice.
+    #[test]
+    fn an_entropy_of_a_sum_that_is_written_twice_has_its_own_range() {
+        let least = |ours: (f64, f64), logs: (f64, f64), vector: bool| {
+            let mut arena = ExprArena::new();
+            let mut column = |arena: &mut ExprArena, j: usize| match vector {
+                true => {
+                    let base = arena.add(ExprNode::Variable {
+                        name: "x".into(),
+                        index: 0,
+                        size: 2,
+                        shape: vec![2],
+                    });
+                    let index = IndexSpec::Scalar(j);
+                    arena.add(ExprNode::Index { base, index })
+                }
+                false => arena.add(ExprNode::Variable {
+                    name: format!("x{j}"),
+                    index: j,
+                    size: 1,
+                    shape: vec![],
+                }),
+            };
+            let mut sum = |arena: &mut ExprArena, (a, b): (f64, f64)| {
+                let (x, y) = (column(arena, 0), column(arena, 1));
+                let (a, b) = (
+                    arena.add(ExprNode::Constant(a)),
+                    arena.add(ExprNode::Constant(b)),
+                );
+                let (op, left, right) = (BinOp::Mul, a, y);
+                let y = arena.add(ExprNode::BinaryOp { op, left, right });
+                let terms = vec![x, y, b];
+                arena.add(ExprNode::SumOver { terms })
+            };
+            let (u, v) = (sum(&mut arena, ours), sum(&mut arena, logs));
+            assert_ne!(u, v);
+            let (func, args) = (MathFunc::Log, vec![v]);
+            let log = arena.add(ExprNode::FunctionCall { func, args });
+            let c = arena.add(ExprNode::Constant(1.7));
+            let (op, left, right) = (BinOp::Mul, c, u);
+            let left = arena.add(ExprNode::BinaryOp { op, left, right });
+            let right = log;
+            let body = arena.add(ExprNode::BinaryOp { op, left, right });
+            let open = vec![Interval::entire(); 2];
+            forward_propagate(&arena, body, &open)[body.0].lo
+        };
+        let (ours, near) = ((-2.0, 0.4), (-2.0, next_up(0.4)));
+        for vector in [false, true] {
+            let lo = least(ours, ours, vector);
+            assert!((lo + 1.7 * (-1.0f64).exp()).abs() < 1e-12, "{lo}");
+            assert_eq!(least(ours, near, vector), f64::NEG_INFINITY);
+        }
     }
 
     #[test]

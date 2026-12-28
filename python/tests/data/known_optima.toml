@@ -225,3 +225,11 @@ source = "BARON via GAMS at 1e-9 feasibility (bound 26669.109572486082) on minlp
 functions = ["sqr"]
 status = "certifies"
 note = """Minimization. Certified by the convex LP-OA kernel (#879) at 26669.1096 in 211 nodes with `DISCOPT_CONVEX_KERNEL=1`, and by the default NLP-BB path (python/tests/test_nlp_bb_lns_layer.py). Incumbents come from tolerance-feasible OA vertices, so compare with a relative tolerance rather than exactly."""
+
+# In ``data/issue_2588``, not in the vendored MINLPLib directory.
+[rsyn0805m]
+optimum = 1296.120603
+source = "MINLPLib =opt= (minlplib.solu)"
+functions = ["log"]
+status = "certifies"
+note = "Maximization. The instance on which an attempt of the convex kernel spends a tight budget and declines (test_1440_convex_kernel_allocation.py)."

@@ -44,12 +44,13 @@ pub fn is_rounded_py(py: Python<'_>, repr: &PyModelRepr) -> bool {
 /// naming what a refused model holds. `log` is called with each line of the search's
 /// progress, and `finder` without arguments if a spatial search has no point after a while;
 /// it returns one, or `None`.
-/// `switched` is for a model whose rows stand for conditions that an integer switches on.
+/// `switched` is for a model whose rows stand for conditions that an integer switches on, and
+/// `others_follow` for a caller with another method for a model that this one refuses.
 ///
 /// `debug` is a `discopt.debug._crate.Bridge`. The dict has what is left of its session in
 /// `debug` then.
 #[pyfunction]
-#[pyo3(signature = (repr, time_limit_s=None, rel_gap=1e-4, abs_gap=1e-6, max_nodes=None, threads=1, start=None, log=None, finder=None, switched=false, debug=None))]
+#[pyo3(signature = (repr, time_limit_s=None, rel_gap=1e-4, abs_gap=1e-6, max_nodes=None, threads=1, start=None, log=None, finder=None, switched=false, others_follow=false, debug=None))]
 #[allow(clippy::too_many_arguments)]
 pub fn solve_model_py<'py>(
     py: Python<'py>,
@@ -63,6 +64,7 @@ pub fn solve_model_py<'py>(
     log: Option<PyObject>,
     finder: Option<PyObject>,
     switched: bool,
+    others_follow: bool,
     debug: Option<Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let opts = SolveOptions {
@@ -77,6 +79,7 @@ pub fn solve_model_py<'py>(
         log: log.map(lines_to),
         finder: finder.map(points_from),
         switched,
+        others_follow,
         ..SolveOptions::default()
     };
     let by = |model: &ModelRepr, opts: &SolveOptions| solve(model, opts).map(|s| Some((s, ())));
@@ -207,7 +210,9 @@ fn answered<'py, T: Send>(
 /// `None` when it is not proven so within `prove_time_s`, or when the solve does not close
 /// it; otherwise the dict of [`solve_model_py`] and, of that solve, `rows`, `lower` and
 /// `upper`, the multipliers of the scalar constraints and of the bounds, for the objective as
-/// it is minimised; `kkt`, its residuals; and `report`, POUNCE's document of it as JSON.
+/// it is minimised; `at_domain_end`, a variable at the end of a function's domain, whose
+/// multiplier is of no bound of the model, or `None`; `kkt`, its residuals; and `report`,
+/// POUNCE's document of it as JSON.
 /// `from_duals` is `(rows, lower, upper, barrier)` of an earlier solve, to begin with.
 /// `debug` is as for [`solve_if_convex_py`].
 #[pyfunction]
@@ -244,9 +249,16 @@ pub fn solve_convex_once_py<'py>(
     });
     let by = |model: &ModelRepr, opts: &SolveOptions| {
         let found = solve_convex_once(model, opts, prove_time, from.as_ref())?;
-        Ok(found.map(|OnePoint { solution, run }| (solution, run)))
+        Ok(found.map(|one| {
+            let OnePoint {
+                solution,
+                run,
+                at_domain_end,
+            } = one;
+            (solution, (run, at_domain_end))
+        }))
     };
-    let Some((out, run)) = answered(py, repr, opts, debug, by)? else {
+    let Some((out, (run, at_domain_end))) = answered(py, repr, opts, debug, by)? else {
         return Ok(None);
     };
     let kkt = PyDict::new(py);
@@ -273,6 +285,7 @@ pub fn solve_convex_once_py<'py>(
     out.set_item("rows", PyArray1::from_vec(py, run.duals.rows))?;
     out.set_item("lower", PyArray1::from_vec(py, run.duals.lower))?;
     out.set_item("upper", PyArray1::from_vec(py, run.duals.upper))?;
+    out.set_item("at_domain_end", at_domain_end)?;
     out.set_item("report", run.report)?;
     Ok(Some(out))
 }
