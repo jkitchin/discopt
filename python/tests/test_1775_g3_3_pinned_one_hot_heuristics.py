@@ -77,14 +77,8 @@ def test_one_hot_search_has_nothing_to_flip(pin):
 
 
 @pytest.mark.parametrize("pin", ["row", "bound"])
-@pytest.mark.xfail(
-    strict=True,
-    reason="regression of the route removal: the Rust convex route's one local solve "
-    "bounds 4.3 against 4.6 ('feasible'); main certified it on the Python convex-NLP route",
-)
 def test_a_pinned_model_on_the_default_path_certifies(pin, monkeypatch):
-    # The default-path companion of the test above (#2387 review): with the cone
-    # detector on, the same model must still certify the same optimum.
+    # #2387 review: with the cone detector on, the pinned model must certify its optimum.
     monkeypatch.delenv("DISCOPT_QUAD_CONE_DETECT", raising=False)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
