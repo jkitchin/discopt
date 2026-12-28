@@ -476,7 +476,11 @@ impl<'m> PointCheck<'m> {
             let columns = self.gradient(i + 1);
             let terms = columns.into_iter().map(|j| (self.grad[j] * x[j]).abs());
             let scale = terms.fold(rhs.abs().max(1.0), |m, t| if t <= m { m } else { t });
-            missed > ABS_TOL * scale || self.out_of_reach(i, x)
+            if missed > ABS_TOL * scale {
+                return true;
+            }
+            self.correct(i + 1); // the sides of the poles
+            self.out_of_reach(i, x)
         })
     }
 
@@ -2378,6 +2382,44 @@ mod tests {
             let region = c.region(&at, &at);
             assert_eq!(region == Region::Empty, !holds, "{name}: {region:?}");
         }
+    }
+
+    /// The side of a pole is that of the point looked at, also where a row before it ends the
+    /// check of the point: the last point with a value there may be on the other side.
+    #[test]
+    fn the_side_of_a_pole_is_not_that_of_the_point_before() {
+        let quotient = |a: &mut ExprArena, x, y| {
+            let sum = bin(a, BinOp::Add, x, y);
+            let two = a.add(ExprNode::Constant(2.0));
+            let u = bin(a, BinOp::Sub, sum, two);
+            bin(a, BinOp::Div, x, u)
+        };
+        // `x / u >= 1.9e7 + 100` holds at `x = 1.9` for a `u` a little below 1e-7.
+        let ends = [(-3.0, 3.0), (-3.0, 3.0)];
+        let (at, rhs) = ([1.9, 0.1 + 1e-7], 1.9e7 + 100.0);
+        let mut m = model(
+            VarType::Continuous,
+            ends,
+            ConstraintSense::Ge,
+            rhs,
+            quotient,
+        );
+        let ExprNode::BinaryOp { left: x, .. } = *m.arena.get(m.constraints[0].body) else {
+            unreachable!()
+        };
+        // `x / 1000 <= 0.0019 - 5e-7`: missed at 1.9, by less than what settles a box.
+        let slope = m.arena.add(ExprNode::Constant(1e-3));
+        let first = ConstraintRepr {
+            body: bin(&mut m.arena, BinOp::Mul, slope, x),
+            sense: ConstraintSense::Le,
+            rhs: 1.9e-3 - 5e-7,
+            name: None,
+        };
+        m.constraints.insert(0, first);
+        let mut c = PointCheck::new(&m).unwrap();
+        assert_eq!(c.region(&at, &at), Region::Open);
+        assert!(c.check(&[1.8, 0.2 - 1e-7]).is_err()); // on the other side
+        assert_eq!(c.region(&at, &at), Region::Open);
     }
 
     /// Feasible-point sampling of [`PointCheck::out_of_reach`]: no point is refused with one
