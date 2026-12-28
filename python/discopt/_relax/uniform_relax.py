@@ -1012,6 +1012,7 @@ class _ModelAnalysisCache:
         "linear_rows",
         "implied_by_box",
         "box_bytes",
+        "met_twice",
     )
 
     def __init__(self, model: Model, dag: CanonicalDAG):
@@ -1046,6 +1047,38 @@ class _ModelAnalysisCache:
         # Full-box bytes, canonicalized: one shared object per distinct box.
         # See ``_shared_box_bytes``.
         self.box_bytes: dict[bytes, bytes] = {}
+        # ``_met_twice(dag)``, made when the first function with a pole asks.
+        self.met_twice: Optional[frozenset[int]] = None
+
+
+#: The functions, a negative power aside, that are infinite at a finite argument.
+_LOGS = ("log", "log2", "log10")
+
+
+def _met_twice(dag: CanonicalDAG) -> frozenset[int]:
+    """The ``id`` of each sum that two or more different functions with a pole have as their
+    argument: ``u`` of ``x / u`` and ``log(u)``, not of ``x / u`` and ``y / u``, which have the
+    one reciprocal (Rust: ``met_twice``, ``spatial_build.rs``)."""
+    first: dict[int, object] = {}
+    out, seen = set(), set()
+    stack = [*dag.constraints, *([] if dag.objective is None else [dag.objective])]
+    while stack:
+        node = stack.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        stack.extend(node.children)
+        if node.kind == "prod":
+            functions = node.payload[0]
+        elif node.kind == "pow" or (node.kind == "call" and node.payload in _LOGS):
+            functions = (node.payload,)
+        else:
+            continue
+        for f, base in zip(functions, node.children):
+            pole = f in _LOGS or float(f) < 0.0
+            if pole and base.kind == "sum" and first.setdefault(id(base), f) != f:
+                out.add(id(base))
+    return frozenset(out)
 
 
 def _get_analysis_cache(
@@ -1237,6 +1270,11 @@ class _Builder:
         self.rows = PyRowBuffer()
         # id(CNode) -> LinForm (memoized rep; CSE: shared subexpr relaxed once)
         self._rep: dict[int, LinForm] = {}
+        # The column of ``base ** e``, ``e < 0``, with its range, by ``(id(base), e)``: every
+        # quotient over ``base`` and ``1 / base`` itself have the one (:func:`_poles_share`).
+        self.reciprocals: dict[tuple[int, float], tuple[int, tuple[float, float]]] = {}
+        # The column of a sum that :meth:`pole_argument` gave one, by ``id``.
+        self.argument_cols: dict[int, int] = {}
         # id(CNode) -> (lo, hi) sound interval enclosure
         self._bounds: dict[int, tuple[float, float]] = {}
         self.coverage: dict[int, tuple[str, bool]] = {}
@@ -2206,6 +2244,38 @@ class _Builder:
                 f"{self._abort_polls} polls ({what})"
             )
 
+    def pole_argument(self, node: CNode) -> LinForm:
+        """:meth:`rep` of the argument of a function with a pole. A sum that several such
+        functions take (:func:`_met_twice`) is a column of its own: what one of them proves of
+        its sign is lost to the others while no column holds it. That of one shifted variable is
+        no exception: the pole of ``3 x - 0.7`` is no number, so no split of ``x`` has it at its
+        end. On every box, the columns of two builds being the same."""
+        form = self.rep(node)
+        if (len(form.coeffs) < 2 and form.const == 0.0) or not _poles_share():
+            return form
+        twice = self._analysis.met_twice
+        if twice is None:
+            twice = self._analysis.met_twice = _met_twice(self._analysis.dag)
+        if id(node) not in twice:
+            return form
+        t = self.argument_cols.get(id(node))
+        if t is None:
+            t = self.argument_cols[id(node)] = self.new_aux(*self.bounds(node))
+            if self.track_aux_exprs:
+                self.aux_expr[t] = self._expr(node)
+            self.add_row({**form.coeffs, t: -1.0}, -form.const)
+            self.add_row({**{j: -c for j, c in form.coeffs.items()}, t: 1.0}, form.const)
+        return LinForm.col(t)
+
+    def reciprocal(self, base: CNode, e: float) -> Optional[tuple[int, tuple[float, float]]]:
+        """The column that holds ``base ** e`` already, with its range, if one does."""
+        return self.reciprocals.get((id(base), float(e)))
+
+    def share(self, base: CNode, e: float, w: int, bounds: tuple[float, float]) -> None:
+        """``w = base ** e``, within ``bounds``, is there for whatever else has it."""
+        if e < 0.0 and _poles_share():
+            self.reciprocals[id(base), float(e)] = (w, bounds)
+
     def rep(self, node: CNode) -> LinForm:
         cached = self._rep.get(id(node))
         if cached is not None:
@@ -2596,6 +2666,11 @@ class _Builder:
                 for j, c in lf.coeffs.items():
                     acc_coeffs[j] = acc_coeffs.get(j, 0.0) + c * s
             return LinForm({j: c for j, c in acc_coeffs.items() if c != 0.0}, acc_const)
+        made = self.reciprocal(node.children[0], node.payload) if node.kind == "pow" else None
+        if made is not None:
+            _emit_logspace_band(self, made[0], node)
+            self.coverage[id(node)] = ("power", True)
+            return LinForm.col(made[0])
         # Every remaining kind is a nonlinear atom: allocate an aux with the sound
         # interval floor, then let its builder add tighter sound rows.
         lo, hi = self.bounds(node)
@@ -3368,7 +3443,7 @@ def _build_univariate_call(ctx: _Builder, node: CNode, w: int) -> Envelope:
         if _nt is not None and _emit_norm(ctx, w, _nt):
             return Envelope(rows=[], tight=False)
     arg = node.children[0]
-    lt = ctx.rep(arg)
+    lt = ctx.pole_argument(arg) if fname in _LOGS else ctx.rep(arg)
     lo, hi = ctx.bounds(arg)
     # Record ``w = fname(coeff*x_i + const)`` for the piecewise-partition refinement
     # (#640 S8 AMP ``disc_state`` recovery) when the argument is affine in a single
@@ -4090,7 +4165,7 @@ def _build_power(ctx: _Builder, node: CNode, w: int) -> Envelope:
     """
     p = float(node.payload)
     base = node.children[0]
-    lt = ctx.rep(base)
+    lt = ctx.pole_argument(base) if p < 0.0 else ctx.rep(base)
     lo, hi = ctx.denominator_bounds(base) if p < 0.0 else ctx.bounds(base)
     # Exact finite-domain trig-square selector table (#640 Bucket 1): a
     # ``sin/cos(int-affine)**2`` over a small integer domain relaxes EXACTLY via
@@ -4135,6 +4210,7 @@ def _build_power(ctx: _Builder, node: CNode, w: int) -> Envelope:
             # ``UniTerm`` emits the same hull in its first 2 slots and 2 empty ones.
             if ctx.keep_curv_shape and len(ctx.rows) - n0 == 4 and int(p) >= 3:
                 _record_linform_uni(ctx, w, lt, 0, p, n0)
+    ctx.share(base, p, w, (ctx.col_lb[w], ctx.col_ub[w]))
     # A power of a positive product ``(∏ xⱼ)**p`` also admits the (tighter) log-space
     # signomial band directly over the original factors (additive, sound).
     if _emit_logspace_band(ctx, w, node):
@@ -4251,14 +4327,18 @@ def _factor_value(
     Relaxes the power into its own 1-D aux when ``e != 1`` (AVM). The third return
     is the modeling Expression for that factor (validation tracking only).
     """
-    lb_base = ctx.rep(base)
+    lb_base = ctx.pole_argument(base) if e < 0.0 else ctx.rep(base)
     bb = ctx.denominator_bounds(base) if e < 0.0 else ctx.bounds(base)
     base_expr = ctx._expr(base) if ctx.track_aux_exprs else None
     if e == 1.0:
         return lb_base, bb, base_expr
+    made = ctx.reciprocal(base, e)
+    if made is not None:
+        return LinForm.col(made[0]), made[1], ctx.aux_expr.get(made[0])
     # Relax base**e as its own 1-D power atom into a fresh aux (AVM).
     lo, hi = _pow_bounds(bb[0], bb[1], e)
     aux = ctx.new_aux(lo, hi)
+    ctx.share(base, e, aux, (lo, hi))
     factor_expr: object = None
     if ctx.track_aux_exprs and base_expr is not None:
         factor_expr = base_expr**e
@@ -4304,6 +4384,18 @@ def _factor_value(
     if bi is not None and float(e).is_integer() and int(e) >= 2:
         ctx.register_power(bi, int(e), aux)
     return LinForm.col(aux), (lo, hi), factor_expr
+
+
+def _poles_share() -> bool:
+    """``DISCOPT_SHARED_POLES``: ``x / u``, ``y / u`` and ``1 / u`` have one column for
+    ``1 / u``, and a sum ``u`` that several functions with a pole take has one for itself.
+    Default ON, ``0`` gives each quotient a reciprocal of its own.
+
+    With their own columns a relaxation satisfies ``x / u <= 0.7`` with ``u > 0`` and
+    ``y / u >= 0.1`` with ``u < 0`` in one point, and no split of ``x``, ``y`` or either
+    reciprocal ends that. The same switch as in Rust (``poles_share``, ``spatial_build.rs``);
+    ``docs/dev/performance-plan.md`` section 281 has the measurement."""
+    return os.environ.get("DISCOPT_SHARED_POLES", "1").strip() != "0"
 
 
 def _pow_bounds(lo: float, hi: float, e: float) -> tuple[float, float]:

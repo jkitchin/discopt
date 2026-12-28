@@ -186,6 +186,22 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **Wrong certificates beside a pole**, on every route. With `x0/u <= 0.7`, `x1/u >= 0.1` and `u = x0 + x1 - 2`, `solver="bb"`
+  certified 2.0999998 where the optimum is 4.185714, at a point with `x1/u` near -7e5. `verify_point` gives a row a tolerance
+  relative to its slope, and beside a pole that is any number. A row is now held to the values that it takes near
+  the point on the same side of the pole. The check of the Rust solver has the same rule, and the one for the edge of a
+  domain (#2942), which it lacked.
+- **A wrong certificate for rows with large coefficients.** `syn05hfsg` with its constraints multiplied by 1e6 was certified
+  at 698.777 with `solver="rust"` and at 837.445 by default; the maximum is 837.732. Propagation in the MILP engine moved a
+  bound that came within 1e-9 of the opposite one on to it, and a coefficient of 1e6 made that a violated row, so the
+  branch with the optimum was dropped as infeasible. A bound no longer goes past what its row proves.
+- **Several quotients over one divisor**, as in `x0/u` and `1/u`, ran to the limit without a proof where the divisor can
+  change sign. They share one column for `1/u` now, and the search splits the range of `u` at the pole. Of 230 random models of this kind 229 are proved, 185 before. `DISCOPT_SHARED_POLES=0`
+  opts out. The Rust searches also took the open side of a variable for the number 1e20 when they chose where to split.
+- **The convex kernel keeps the bound of a node** where a row over a variable without a bound left its slack open and
+  rounding took the bound away: it proves 64 of 120 random models with an epigraph variable, 33 before.
+- **Memory of dense linear programs.** With 1,200 rows and 2,500 columns POUNCE took more than 10 GB, and takes 1.2 to 1.4 GB
+  now, with the same result. `import discopt` sets `POUNCE_FERAL_EARLY_ASSEMBLY=wide_parents` unless it is set.
 - **What random models through oximo found in the solvers (#2948).** Checked against SCIP, HiGHS and sampled points:
   - *Wrong answers.* A row off by 2.6 passed the check of a point next to the end of a root's domain, in Rust and in
     Python, where a model was certified at 2.2345 and its best value is 1.0599. The presolve of a MILP could list a row

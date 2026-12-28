@@ -1248,7 +1248,8 @@ fn assemble_lp_rows(
     // nonzero reduced cost meets an infinite (`>= 1e20`) bound, and slacks at
     // `1e20` made a roundoff-level `rc = −y_r ≈ −1e−13` on ANY slack kill the
     // whole certificate — measured 51 % of tanksize nodes uncertified. A finite
-    // slack range keeps the NS term bounded and the certificate finite.
+    // slack range keeps the NS term bounded and the certificate finite; for an open
+    // one [`ns_bound_with_repair`] sets such a `y_r` to zero.
     let mut lfull = l;
     let mut ufull = u;
     lfull.extend(std::iter::repeat_n(0.0, m));
@@ -1437,7 +1438,7 @@ fn node_safe_bound(
 /// The NS bound of the node LP from the dual `y`, then (with `repair`) from its
 /// open-column repair; `-inf` when neither certifies. See [`kernel_ns_repair_enabled`].
 #[allow(clippy::too_many_arguments)]
-fn ns_bound_with_repair(
+pub(crate) fn ns_bound_with_repair(
     y: &[f64],
     sp: &SparseCols,
     m: usize,

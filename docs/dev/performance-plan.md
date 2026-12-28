@@ -32697,7 +32697,7 @@ No certificate is lost. On the default route 61 corpus models are identical to t
 
 *The linear rows of AMP.* They are rows of its MILP, so each has to hold over the box of every MILP it is used in, also after a later round has narrowed the box or refined the partitions. All of them were compared with their functions at 120 to 300 points of each such box, in 440 solves (120 random models, 160 `.nl` files without and with bound tightening by the cutoff). None cuts a point. `test_amp_linear_rows_hold.py` keeps a small part of this.
 
-**What is left.** `x0/u` and `1/u` in one model get a column for `1/u` each, so what one row says of it does not reach the other, and `x0/u <= 0.7, x1/u >= 0.1` still does not end. Models whose least value is approached but not attained, as in `log(u) x0 >= c` with `u -> 0`, are certified only as fast as points near the edge are found; five of the six open random models are such or lack a point.
+**What is left.** `x0/u` and `1/u` in one model got a column for `1/u` each, and `x0/u <= 0.7, x1/u >= 0.1` did not end; section 281 has the repair. Models whose least value is approached but not attained, as in `log(u) x0 >= c` with `u -> 0`, are certified only as fast as points near the edge are found; five of the six open random models are such or lack a point.
 
 ## 278. Every solve method keeps its time limit (2026-12-27)
 
@@ -32738,7 +32738,7 @@ Both sweeps solved one model in each process, and that hid a late step. A first 
 
 **What is left.**
 
-- A dense LP of 1,200 rows and 2,500 columns takes POUNCE's interior point method more memory than 14 GB (`solver="pounce"`), and 7 to 12 GB in 12 s with `milp_backend="native"`, before this work too. One run of the second sweep was killed for it.
+- A dense LP of 1,200 rows and 2,500 columns took POUNCE's interior point method more memory than 14 GB (`solver="pounce"`), and 7 to 12 GB in 12 s with `milp_backend="native"`, before this work too. One run of the second sweep was killed for it. Section 281 brings it to 1.4 GB.
 - `solver="rust"` refuses a model that its instruction budget (250,000) does not hold, before it looks at the clock. A dense quadratic of 400 columns is one.
 - `gdp.cuttingplane` has a time limit for each of its solves, as its documentation says, and none for the whole.
 - A call into POUNCE that sets up the derivatives of a dense model which is expected to end in time can still end late: 1.1 s for two matrices of 600 rows.
@@ -32845,3 +32845,107 @@ So the range is neutral on this corpus. The bounds at the limit that differ betw
 `cvxnonsep_psig30`, 6,143 nodes off and 1,236 on in the panel, takes about 1,150 in every other order with both. In the Rust solver `casctanks` was 0.4 below `main` in the panel and above it in the next run; over 16 seeds it has 8.56 on `main` and 8.62 now (sd 0.28 and 0.21).
 
 *What it is for.* A power of a form over variables without bounds had no lower end at all. `min (x - 3 y - 4)^4` over free `x` and `y`, alone or times a `z` in `[0.5, 3]`, with `solver="rust"`: off, no bound after 5 s and 94,540 and 22,250 nodes; on, proved in 0.08 and 0.01 s. 180 random polynomials of degree 3 to 6, half of them over free variables, 3 to 4 s: the same 120 proved off and on, with the same values.
+
+## 281. Quotients over one divisor, a wrong certificate beside a pole, and the memory of dense LPs (2026-12-27)
+
+The two points that sections 277 and 278 left open. The first one had a wrong certificate behind it.
+
+**A wrong certificate.** `min x0 + 2 x1, x0/u <= 0.7, x1/u >= 0.1, u = x0 + x1 - 2` over `[0.1, 3]^2` has the optimum 4.185714 (`u = 1/7`). `solver="bb"` certified 2.0999998, at `u = -1.5e-7`, where `x1/u` is -7e5. `verify_point` allows a row a miss of 1e-6 times its scale, and the scale beside a pole is any number. Section 277 has the same mistake at the edge of a domain. The remedy there, to enclose the row over the box of the moves that the allowance stands for, did not see this one: the box reaches across the pole, and on the other side the row holds. The moves now stay on the point's side of every pole (division, negative powers, `tan`). The judge of the Rust search, `PointCheck`, had neither rule and has both, next to the rule of #2948 (a small move must repair the row), which does not see a pole. Without it the default route is wrong too: `aa31f12` certifies -0.3567 for `min x0 - 0.2 x1 + 0.1 x2, 1/u <= 0.85, x1/u <= 2.4, x2/u^3 >= 1.4, u = 3 x0 - 0.7`, whose optimum is 0.2888. On the corpus runs below the check judged 325 points and refused none.
+
+**Quotients over one divisor** (`DISCOPT_SHARED_POLES`, default ON). Each of `x0/u`, `x1/u` and `1/u` had a column of its own for `1/u`. The envelopes of a reciprocal across its pole are empty, so nothing tied these columns to `u` or to each other, and a relaxation had `u > 0` in one row and `u < 0` in the other. Splitting `x0`, `x1` or either column does not end that.
+
+- All quotients over one divisor and exponent share the reciprocal.
+- A sum that two different functions with a pole take (`1/u` and `1/u^2`, or `log(u)`) has a column too, so the tree can split it. That is read off the model and not off a box, so every relaxation of a model has the same columns.
+
+**A split at the pole.** With both changes 3 of 174 random models stayed open: the box of `u` was halved down to 1e-10 around 0, and one half always kept the pole and knew no more than its parent. A column is now split at the pole of a function of that column alone while the pole is inside its box, which happens at most once on a path (`pole_inside`, `spatial_tree.rs`). The three are proved in 3 nodes, before that not in 20,000. The pole of `3 x - 0.7` is no floating-point number, so a shifted variable that several functions with a pole take has a column of its own, as sums have. This has no switch: the two halves cover the box wherever it is split.
+
+Measured on the merge with `aa31f12`, 20,000 nodes and 4 s, with a fourth family where `u` is one shifted variable:
+
+| | `main` (`aa31f12`) | this tree |
+|---|---|---|
+| random models, default route, certified | 185 of 230 | 229 of 230 |
+| random models, `solver="bb"`, certified | 39 of 45 | 45 of 45 |
+| certified points with a row missed by more than 1e-3, at 60 digits, all routes | 14 of 242 | 0 of 237 |
+| corpus, 74 models at 8 s, default route and `bb`, certified | 60 and 55 | 60 and 55 |
+
+Seven of the 14 are on the default route. No bound passes a point of another run in the 539 comparisons of the corpus. The one model left open has a least value that it approaches at the pole and does not attain.
+
+**An open side read as a number.** The random models found this one. An open column has the end `1e20` in the boxes of the Rust kernel, and three rules of the tree read it as a number. (`main` found the same in the split point and opened every side from 1e19 on for the Rust solver, section 279; the two are one function now, `sides`.) The split of `[1, 1e20]` was at 3.75e19. The widest side of a root box was 2e20. The score of a branching variable is a gain divided by a distance, and one open column made the total so large that every other score was rounded to nothing: a column 3e-9 wide was split 672 times. The ends are open in these rules now. MINLPLib `ex8_1_6` without the ranges of half-open arguments (`DISCOPT_KERNEL_HALF_OPEN_RANGE=0`) takes 17 nodes, where 1,000 did not prove it; with them it takes 3, as before. This has no switch, as the earlier reading has no use.
+
+| three quotients over one sum, 20,000 nodes | certified before | with the open ends | and shared poles |
+|---|---|---|---|
+| Rust route, `x/u`, `1/u`, `x y/u` | 72 of 148 | 75 | 148 |
+| Rust route, also `1/u^2`, `y/u^3`, `log u` | 114 of 155 | 129 | 148 |
+
+The last column against the one before, in the committed build and with one switch: Rust route 206 and 302 of 310 random models, `solver="bb"` 52 and 72 of 76, `lp_spatial=True` 41 and 55 of 58. None is lost and none of 886 comparisons of a bound with a point is wrong. The optima of three models that the switch alone lost before the open ends were repaired were confirmed on a grid.
+
+*Corpus*, 74 models at 15 s, the merged `main` (`0625691`) against this tree with the switch off and on, the three runs of a model one after the other:
+
+| | `main` | off | on |
+|---|---|---|---|
+| default route, certified | 59 | 60 | 60 |
+| default route, wall | 251.5 s | 252.2 s | 252.0 s |
+| Python route with the kernel, certified | | 60 | 60 |
+| `solver="bb"`, the 24 models that have a shared divisor or an open column | 11 | 11 | 11 |
+
+No bound passes a point of another run in 1,077 comparisons, nor one of the 27 recorded optima. The one gained is `tspn10`, which ends just before the limit. `prolog` ends at 9e-7 instead of 1.06 (its optimum is 0) and is open in all three. Sharing changes the relaxation of 8 of the 74 models, all with fewer columns (`contvar` 955 to 812).
+
+*Fixed boxes.* 296 boxes (the root and three random ones of each model): sharing changes 32 LPs of 8 models. Most of them have coefficients up to 1e17, and what an engine makes of such an LP depends on its tolerance: HiGHS gives 0.99146 for a root of `nvs05` at 1e-7 and 0.99097 at 1e-9, with shared columns and without. In 75 boxes of the six models of that kind the node bound was looser by more than 1e-6 with sharing in 6 and tighter in 14, and one setting proved a box empty and the other not in 15. The control is a setting against itself with the box 1e-10 wider: 16 or 15 such boxes, 5 to 9 looser, 9 to 13 tighter. So these differences are not the change's. The certified root bound of `hda` is 3.5e-7 lower with sharing, at the same value of the LP (-7062.846159230443): the rounding in another set of duals. `test_2427_cold_dual_repair.py` had the bound as its reference and now has one for each LP, and the LP's value.
+
+**The slack of a row over an open column.** With the repaired splits, `test_kernel_obj_floor.py` found a dual bound of -1.05e20 where nothing proves one. The node LP gives the slack of a row the upper end "right-hand side less the least activity", and took `1e20` in that sum as a number: `9.9999e19` for `364500 x - w <= b`, and 1e17 for `x - 1e-3 z <= 0`, which then read as finite ends. The sum was tested for infinity, which it never is. The end of the column is tested now (`least_term`, section 279, which `main` found at the same time), in the spatial kernel and at the two places in the convex one. No wrong result is known from it: 27 solves of three models with their optimum at powers past 1e20 were right before and after. The convex kernel lost a node's bound to the least rounding in the reduced cost of such a slack, and has the repair of the spatial one (`ns_bound_with_repair`) now:
+
+| before and after the change of the slack | certified before | now |
+|---|---|---|
+| corpus, 74 models at 15 s, default route | 60 | 60 |
+| corpus, `solver="bb"` | 58 | 58 |
+| convex kernel alone, the 5 corpus models that it takes | 4 | 4 |
+| convex kernel alone, 120 random mixed-integer models with an epigraph column | 33 | 64 |
+
+The corpus models that end inside the limit have the same nodes, but for `tspn10`. The 64 agree with the certified optimum of the default route. In 28 of the 33 the kernel had ended with a bound between 0.01% and 32% below its point, which `try_convex_solve` does not take for a proof; of the 64 two do, by 0.6% and 1.5%. The other 56 have open columns in the convex rows, where the kernel has no bound, as before, and leaves the model to the other routes.
+
+**Memory of dense LPs.** FERAL, POUNCE's linear solver, keeps a block of `r^2 / 2` numbers for each column in `r` rows until the block's parent has all of them, `4 n m^2` bytes for a dense LP: 14 GB for 1,200 rows and 2,500 columns. It has two settings for that, which change no bit of the factors (`solvers/_dense_rows.py`). *Early assembly* adds a block to its parent as it is made; `import discopt` sets it for the process if the user has not. FERAL's driver for several threads ignores it, and is not used when the blocks of the dense columns (in a tenth of the rows or more) would pass 256 MB. The Rust solver does the same for its local solves. On the 59 corpus models that end well inside 15 s the two settings on and off give the same nodes and objectives, but for `nvs13`, `tspn08` and `clay0303hfsg`, whose node counts vary between two runs of one setting as well.
+
+| dense LP, rows x columns | route | peak before | peak now | wall before | wall now |
+|---|---|---|---|---|---|
+| 450 x 937 | `solver="pounce"` | 2,400 MB | 241 MB | 10.5 s | 7.2 s |
+| 600 x 1,250 | `solver="pounce"` | 3,780 MB | 345 MB | 23.5 s | 16.8 s |
+| 1,010 x 1,100 | `solver="pounce"` | 4,910 MB | 538 MB | 37.7 s | 41.4 s |
+| 1,200 x 2,500 | `solver="pounce"` | stopped at 9,400 MB | 1,193 MB | | 130 s |
+| 1,200 x 2,500 | `milp_backend="native"` | stopped at 10,500 MB | 1,333 MB | | limit, 60 s |
+| 1,200 x 2,500 | default | | 1,356 MB | | limit, 60 s |
+
+One run each on four cores, so the times are rough. The objectives agree to the last digit. Three more sizes, old and new settings in turn, three runs each with four threads (the largest spread is 0.4 s):
+
+| dense model, rows x columns | engine | peak before | peak now | wall before | wall now |
+|---|---|---|---|---|---|
+| LP, 200 x 1,700 | nonlinear | 505 MB | 244 MB | 4.7 s | 3.1 s |
+| LP, 300 x 900 | convex | 480 MB | 182 MB | 4.5 s | 3.3 s |
+| `exp` objective, 400 x 800 | nonlinear | 1,270 MB | 250 MB | 8.4 s | 9.2 s |
+
+Adding to a block that is in the cache is cheaper than keeping it, so the wide models gain. Those with more equal sides lose 8 to 10%, as several threads worked on their tree.
+
+*A first version was too narrow.* It left the driver alone below 990 rows a column, where a single column is less work than FERAL gives a thread. FERAL merges columns, so the driver also takes trees of narrower ones, and the third model above stayed at 1.5 GB. The rule asks for no size of a column now.
+
+**What is left.**
+
+- `solver="amp"` has no relaxation of a reciprocal across its pole, with shared columns or without, and proves none of the five models that this section began with. It returns their optimum as `feasible`.
+- The simplex engine does not end a dense LP of 1,200 rows and 2,500 columns in 60 s, and hands what is left of the limit to POUNCE.
+
+## 282. A bound that is moved on to the opposite one, and a branch lost by it (2026-12-27)
+
+`test_1537_invariance.py` (slow lane) failed on `main` for `syn05hfsg` with its rows times 1e6: the same model, but `solver="rust"` certified 698.777 and the default route 837.445. The maximum is 837.732.
+
+**Cause.** Every row was right, the tangents too. The port of HiGHS's `adjustedLb` and `adjustedUb` in `highs_cutgen/domain.rs` moves the new bound of a continuous column on to the opposite one when the two are within 1e-9. Root probing of `x7 = 1` proved `t >= -1.4e-11`, made that `4.26e-12`, which was the upper end of `t`, and the row `1e6 t <= 0` then missed by 4.26e-6, where 1e-6 is allowed. The probe was "infeasible", and `x7 = 0` was fixed everywhere. HiGHS scales the coefficients to 1 before (`scaleMIP`), where 1e-9 in a bound is 1e-9 in a row. The MILP of the convex route has lazy rows and skips that presolve.
+
+**Change.** A bound goes back to the opposite one only from beyond it, where that loosens it. It never goes past what its row proves, so the rule needs no scale. The replays of HiGHS's propagation in `cargo test -p discopt-core` agree as before.
+
+**Measured**, builds before and after, 8 s: the 64 `.mps` files and the `.nl` models of the repository, the latter with `solver="rust"` and also with their rows times 1e6 and 1e-4.
+
+| | before | after |
+|---|---|---|
+| solves | 288 | 288 |
+| certified | 239 | 239 |
+| certified wrong | 1 | 0 |
+| wall | 447 s | 454 s |
+
+915 pairs of certificates of one model were compared: the 5 that disagree all have the old `syn05hfsg` in them. 7 of the 239 have another node count or bound. A further 342 solves with a random unit from 1e-4 to 1e7 for each row have no wrong certificate. The old build has none there either, so that run says nothing about this defect, only that it found no other.

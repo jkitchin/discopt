@@ -992,9 +992,9 @@ fn iv_pow_of(a: Iv, n: i32, own: bool) -> Iv {
     }
 }
 
-const EVERYTHING: Iv = (f64::NEG_INFINITY, f64::INFINITY);
+pub(super) const EVERYTHING: Iv = (f64::NEG_INFINITY, f64::INFINITY);
 
-fn iv_exp(a: Iv) -> Iv {
+pub(super) fn iv_exp(a: Iv) -> Iv {
     (lib_down(a.0.exp()).max(0.0), lib_up(a.1.exp()))
 }
 
@@ -1182,6 +1182,11 @@ struct Lift<'c, 'm> {
     ranges: Option<FormRanges>,
     /// The column of a form that [`Lift::off_the_pole`] gave one.
     ranged: HashMap<NodeId, usize>,
+    /// The column of `base ^ e`, `e < 0`, by its base and the bits of `e`: every quotient
+    /// over `base` and `1 / base` itself have the one ([`poles_share`]).
+    reciprocals: HashMap<(NodeId, u64), usize>,
+    /// The arguments of two or more different functions with a pole.
+    met_twice: HashSet<NodeId>,
     n_orig: usize,
     /// 0 for a variable with two whole values, 1 for another integer, 2 for the rest.
     kind: Vec<u8>,
@@ -1320,6 +1325,12 @@ impl Lift<'_, '_> {
     /// The argument `form` of `atom` with its range. Where only the model's rows keep it off
     /// the pole ([`Lift::argument`]) it becomes a column of its own with that range: the kernel
     /// bounds a form from the box of its columns alone.
+    ///
+    /// So does a sum that several functions with a pole have as argument (`x / u` with
+    /// `log(u)`, or with `1 / u^2`), on every box as Python's columns must not depend on it:
+    /// what one of them proves of the sign of `u` is lost to the others while no column holds
+    /// it. That of one shifted variable is no exception: the pole of `3 x - 0.7` is no number, so
+    /// no split of `x` has it at its end.
     fn off_the_pole(
         &mut self,
         node: NodeId,
@@ -1327,8 +1338,12 @@ impl Lift<'_, '_> {
         form: Rc<Form>,
     ) -> Result<(Rc<Form>, Iv), BuildRefusal> {
         let whole = self.bounds(node);
-        let Some(range) = self.narrowed(node, atom, whole) else {
-            return Ok((form, whole));
+        let sum = form.terms.len() >= 2 || form.cst != 0.0;
+        let own = has_pole(atom) && sum && self.met_twice.contains(&node);
+        let range = match self.narrowed(node, atom, whole) {
+            Some(range) => range,
+            None if own => whole,
+            None => return Ok((form, whole)),
         };
         let t = match self.ranged.get(&node) {
             Some(&t) => t,
@@ -1377,6 +1392,11 @@ impl Lift<'_, '_> {
                     cst,
                 }
             }
+            Node::Pow(b, p) if self.reciprocals.contains_key(&(*b, p.to_bits())) => {
+                let w = self.reciprocals[&(*b, p.to_bits())];
+                self.log_space(w, node)?;
+                Form::col(w)
+            }
             Node::Pow(b, p) => {
                 check_deadline(self.deadline)?;
                 let bounds = self.bounds(node);
@@ -1384,6 +1404,7 @@ impl Lift<'_, '_> {
                 let base = self.form(*b)?;
                 let (base, _) = self.off_the_pole(*b, Univariate::Pow(*p), base)?;
                 self.power(w, &base, *p);
+                self.share(*b, *p, w);
                 self.log_space(w, node)?;
                 if *p == 0.5 {
                     self.norm(w, *b)?;
@@ -1479,8 +1500,15 @@ impl Lift<'_, '_> {
         }
     }
 
-    /// `base ^ e` as a factor of a product, in a column of its own.
-    fn factor(&mut self, base: &Form, b: Iv, e: f64) -> (Form, Iv) {
+    /// `w = base ^ e` is there for whatever else has it.
+    fn share(&mut self, base: NodeId, e: f64, w: usize) {
+        if e < 0.0 && poles_share() {
+            self.reciprocals.insert((base, e.to_bits()), w);
+        }
+    }
+
+    /// `base ^ e` as a factor of a product, in a column of its own, with its range.
+    fn factor(&mut self, base: &Form, b: Iv, e: f64) -> (usize, Iv) {
         let b = iv_power(b, e);
         let w = self.new_aux(b);
         self.atoms.push((w, base.clone(), Univariate::Pow(e)));
@@ -1496,7 +1524,7 @@ impl Lift<'_, '_> {
             }
             None => {}
         }
-        (Form::col(w), b)
+        (w, b)
     }
 
     /// `w = sqrt(arg)` with `arg = sum c_i L_i^2 + c0`, no `c` negative, is a
@@ -1583,10 +1611,15 @@ impl Lift<'_, '_> {
             let f = self.form(ch)?;
             if quotient {
                 let (f, b) = self.off_the_pole(ch, Univariate::Pow(e), f)?;
+                let made = self.reciprocals.get(&(ch, e.to_bits()));
                 parts.push(if e == 1.0 {
                     ((*f).clone(), b)
+                } else if let Some(&t) = made {
+                    (Form::col(t), (self.lo[t], self.hi[t]))
                 } else {
-                    self.factor(&f, b, e)
+                    let (t, b) = self.factor(&f, b, e);
+                    self.share(ch, e, t);
+                    (Form::col(t), b)
                 });
                 continue;
             }
@@ -1614,7 +1647,8 @@ impl Lift<'_, '_> {
                 parts.push(if n == 1 {
                     (Form::col(j), b)
                 } else {
-                    self.factor(&Form::col(j), b, f64::from(n))
+                    let (t, b) = self.factor(&Form::col(j), b, f64::from(n));
+                    (Form::col(t), b)
                 });
             }
             for (ch, f, e) in general {
@@ -1622,7 +1656,8 @@ impl Lift<'_, '_> {
                 parts.push(if e == 1.0 {
                     ((*f).clone(), b)
                 } else {
-                    self.factor(&f, b, e)
+                    let (t, b) = self.factor(&f, b, e);
+                    (Form::col(t), b)
                 });
             }
         }
@@ -1774,6 +1809,41 @@ impl Lift<'_, '_> {
             .push((w, Form::col(s), Univariate::ScaledExp(coef)));
         Ok(())
     }
+}
+
+/// The nodes under `roots` that two or more different functions with a pole have as their
+/// argument: `u` of `x / u` and `log(u)`, not of `x / u` and `y / u`, which have the one
+/// reciprocal.
+fn met_twice(canon: &Canon<'_>, roots: Vec<NodeId>) -> HashSet<NodeId> {
+    let (mut first, mut out) = (HashMap::new(), HashSet::new());
+    let mut meet = |node: NodeId, atom: Univariate| {
+        if has_pole(atom) && *first.entry(node).or_insert(atom) != atom {
+            out.insert(node);
+        }
+    };
+    let (mut seen, mut stack) = (vec![false; canon.nodes.len()], roots);
+    while let Some(id) = stack.pop() {
+        if std::mem::replace(&mut seen[id], true) {
+            continue;
+        }
+        match &canon.nodes[id] {
+            Node::Var(_) | Node::Const(_) => {}
+            Node::Sum(terms, _) => stack.extend(terms.iter().map(|t| t.1)),
+            Node::Pow(b, p) => {
+                meet(*b, Univariate::Pow(*p));
+                stack.push(*b);
+            }
+            Node::Prod(factors) => {
+                (factors.iter()).for_each(|&(b, e)| meet(b, Univariate::Pow(e)));
+                stack.extend(factors.iter().map(|f| f.0));
+            }
+            Node::Call(f, a) => {
+                meet(*a, f.atom());
+                stack.push(*a);
+            }
+        }
+    }
+    out
 }
 
 /// `t` when the factors are `t ln t`.
@@ -2147,6 +2217,12 @@ pub fn build_spatial_spec(
         linear: &linear,
         ranges: None,
         ranged: HashMap::new(),
+        reciprocals: HashMap::new(),
+        met_twice: if poles_share() {
+            met_twice(&canon, bodies.iter().copied().chain([obj]).collect())
+        } else {
+            HashSet::new()
+        },
         n_orig: n,
         kind,
         root: (lo, hi),
@@ -2359,6 +2435,21 @@ fn long_products_share() -> bool {
     *F.get_or_init(|| match std::env::var("DISCOPT_KERNEL_MULTILINEAR_SPLIT") {
         Err(_) => true,
         Ok(v) => not_zero("DISCOPT_KERNEL_MULTILINEAR_SPLIT", &v),
+    })
+}
+
+/// `DISCOPT_SHARED_POLES`: `x / u`, `y / u` and `1 / u` have one column for `1 / u`,
+/// and a sum `u` that several functions with a pole take has one for itself. Default ON, `0`
+/// gives each quotient a reciprocal of its own. With their own columns a relaxation satisfies
+/// `x / u <= 0.7` with `u > 0` and `y / u >= 0.1` with `u < 0` in one point, and no split of
+/// `x`, `y` or either reciprocal ends that. The same switch as in Python (without the prefix
+/// `DISCOPT_KERNEL_`, which keeps a solve from the crate); performance-plan section 281 has
+/// the measurement.
+fn poles_share() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| match std::env::var("DISCOPT_SHARED_POLES") {
+        Err(_) => true,
+        Ok(v) => not_zero("DISCOPT_SHARED_POLES", &v),
     })
 }
 
@@ -3346,6 +3437,55 @@ mod tests {
         let b = build(&e.model(obj, &[])).unwrap();
         assert_eq!(b.spec.n_cols, 4);
         assert_eq!(b.spec.c, vec![0.0, 0.0, 0.0, 2.0]);
+    }
+
+    /// `x / u`, `z / u` and `1 / u` read one reciprocal, whichever comes first, and a sum has
+    /// a column where different functions with a pole take it.
+    #[test]
+    fn quotients_of_one_divisor_share_its_reciprocal() {
+        // The columns of the reciprocals, and those of sums that a row defines.
+        let spec = |parts: &[fn(&mut E, ExprId) -> ExprId]| {
+            let mut e = E::new();
+            let sum = e.add(X, Y);
+            let parts: Vec<_> = parts.iter().map(|part| part(&mut e, sum)).collect();
+            let rows: Vec<_> = (parts.into_iter())
+                .map(|body| (body, ConstraintSense::Le, 7.0))
+                .collect();
+            build(&e.model(Z, &rows)).unwrap().spec
+        };
+        let powers = |s: &SpatialKernelSpec, e: f64| {
+            let is = |t: &&UniTerm| t.atom == Univariate::Pow(e);
+            s.uni_terms.iter().filter(is).count()
+        };
+        let x: fn(&mut E, ExprId) -> ExprId = |e, u| e.op(BinOp::Div, X, u);
+        let z: fn(&mut E, ExprId) -> ExprId = |e, u| e.op(BinOp::Div, Z, u);
+        let one: fn(&mut E, ExprId) -> ExprId = |e, u| e.pow(u, -1.0);
+        let cube: fn(&mut E, ExprId) -> ExprId = |e, u| e.pow(u, -3.0);
+        let log: fn(&mut E, ExprId) -> ExprId = |e, u| e.call(MathFunc::Log, u);
+        // One reciprocal and the products: no column for `x + y`.
+        for (parts, n_cols) in [
+            (vec![x, z], 6),
+            (vec![x, one], 5),
+            (vec![one, x], 5),
+            (vec![one, z, x], 6),
+        ] {
+            let s = spec(&parts);
+            assert_eq!((s.n_cols, powers(&s, -1.0)), (n_cols, 1));
+            assert!(s.uni_terms.iter().all(|t| t.cols == [0, 1]));
+        }
+        // With another function of `x + y`, a column for it that both read.
+        for (other, cols) in [(cube, 7), (log, 7)] {
+            for parts in [vec![x, one, other], vec![other, one, x]] {
+                let s = spec(&parts);
+                assert_eq!((s.n_cols, powers(&s, -1.0)), (cols, 1), "{s:?}");
+                let own = s.uni_terms[0].cols[0];
+                assert!(own >= 3 && s.uni_terms.iter().all(|t| t.cols == [own]));
+                let defines = |r: &&FixedRow| r.cols.contains(&own);
+                assert_eq!(s.fixed_rows.iter().filter(defines).count(), 2);
+            }
+        }
+        // The square of `x + y` has no pole.
+        assert_eq!(spec(&[x, |e, u| e.pow(u, 2.0)]).n_cols, 6);
     }
 
     #[test]

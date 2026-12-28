@@ -10,10 +10,12 @@ import itertools
 import math
 import warnings
 from fractions import Fraction
+from pathlib import Path
 
 import discopt.modeling as dm
 import numpy as np
 import pytest
+from _invariance import rescale_rows
 
 rust_solver = pytest.mark.requires_rust_solver
 both_routes = pytest.mark.parametrize("solver", ["rust", None], ids=["rust", "default"])
@@ -1455,3 +1457,18 @@ def test_a_home_is_not_a_pole_where_an_atom_has_no_rule():
     assert no_rule and undefined  # both, and the point nearest 0 was taken
     home = _defined_home(row, {"t": t, "p": p}, {})
     assert home is not None and home["t"] != 0.0
+
+
+@rust_solver
+@both_routes
+@pytest.mark.parametrize("scale", [1e6, 1e7])
+def test_the_unit_of_a_row_does_not_change_the_optimum(solver, scale):
+    # The rows times 1e6 are the same model. Propagation in the MILP engine moved a bound that
+    # came within 1e-9 of the opposite one on to it, `t >= -1.4e-11` to 4e-12, and called the
+    # branch with the optimum empty by `1e6 t <= 0`: 698.777 (rust) and 837.445 were certified.
+    path = Path(__file__).parent / "data" / "minlplib_nl" / "syn05hfsg.nl"
+    m = rescale_rows(dm.from_nl(str(path)), scale)
+    r = m.solve(solver=solver, time_limit=60)
+    assert r.status == "optimal" and r.gap_certified, r
+    assert r.objective == pytest.approx(837.7324009, rel=1e-4)
+    assert r.bound >= 837.7324009 * (1 - 1e-9)

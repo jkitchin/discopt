@@ -116,8 +116,11 @@ def test_hda_root_bound_is_not_the_loose_safe_bound(monkeypatch, request):
         return
     # The filter's subject is a loose LP, and distributed products (default ON since
     # #2896) remove it here: both arms certify -7062.85, see
-    # ``test_distributed_products_keep_the_hda_root_tight``.
+    # ``test_distributed_products_keep_the_hda_root_tight``. So do shared reciprocals (default
+    # ON, performance-plan section 281): with them the unfiltered LP does not fail in this
+    # configuration either, and both arms certify -7062.8513.
     monkeypatch.setenv("DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS", "0")
+    monkeypatch.setenv("DISCOPT_SHARED_POLES", "0")
     # Both arms without the cut rounds, and always the SAME setting on both: the bar is
     # relational, and a separated filtered bound against an unseparated unfiltered one
     # would clear it with an inert filter (measured in this env: unfiltered -1.6155e6
@@ -196,30 +199,38 @@ def test_dual_cleanup_decides_the_unfiltered_root_lp(monkeypatch, request):
 _HDA_ROOT_CLEANUP_OFF = -7062.847167439391
 #: The same root with distributed affine products, another LP (#2896).
 _HDA_ROOT_DISTRIBUTED = -7062.851341697054
+#: And with one column for the reciprocals of one divisor (``DISCOPT_SHARED_POLES``), measured
+#: with the clean-up off as well: the same LP value, another rounding allowance.
+_HDA_ROOT_SHARED = -7062.85384208896
 
 
 # slow + correctness: one hda relaxation build (~30 s); validates against hda's optimum.
 @pytest.mark.slow
 @pytest.mark.correctness
 @pytest.mark.parametrize(
-    "distribute,reference",
+    "distribute,shared,reference",
     [
-        # The shipped LP: distributed products are default ON (#2896).
-        pytest.param(None, _HDA_ROOT_DISTRIBUTED, id="shipped"),
+        # The shipped LP: distributed products are default ON (#2896), as are shared columns.
+        pytest.param(None, None, _HDA_ROOT_SHARED, id="shipped"),
+        pytest.param(None, "0", _HDA_ROOT_DISTRIBUTED, id="own_reciprocals"),
         # The LP the #2236 reference was measured on.
-        pytest.param("0", _HDA_ROOT_CLEANUP_OFF, id="undistributed"),
+        pytest.param("0", "0", _HDA_ROOT_CLEANUP_OFF, id="undistributed"),
         # The same LP on the default pivot rule (#2894): another dual vertex, whose safe
-        # bound is the shipped LP's, 7e-7 relative below the reference above.
-        pytest.param("0", _HDA_ROOT_DISTRIBUTED, id="undistributed_default_pivots"),
+        # bound is that of `own_reciprocals`, 7e-7 relative below the reference above.
+        pytest.param("0", "0", _HDA_ROOT_DISTRIBUTED, id="undistributed_default_pivots"),
     ],
 )
 def test_cleanup_root_is_not_looser_than_the_failed_lp_path(
-    monkeypatch, request, distribute, reference
+    monkeypatch, request, distribute, shared, reference
 ):
     """Fails before #2236's early-trigger change (-7062.951): the clean-up decided hda's
     root LP ``optimal`` with an unusable NS bound, so the #671 filter did not fire. With
     the row filter at its default, the certified root is no looser than the clean-up-OFF
     path's, and sound."""
+    if shared is None:
+        monkeypatch.delenv("DISCOPT_SHARED_POLES", raising=False)
+    else:
+        monkeypatch.setenv("DISCOPT_SHARED_POLES", shared)
     if distribute is None:
         monkeypatch.delenv("DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS", raising=False)
     else:

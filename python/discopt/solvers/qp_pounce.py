@@ -38,6 +38,7 @@ import scipy.sparse as sp
 
 from discopt import _timing
 from discopt.solvers import QPResult, SolveStatus, pounce_option_defaults
+from discopt.solvers._dense_rows import tree_options
 from discopt.solvers.lp_pounce import (
     _INF,
     _LP_STATUS_MAP,
@@ -413,9 +414,9 @@ def solve_qp_kkt(
     if options:
         opts.update(options)
 
-    problem = pounce.Problem(
-        n=n, m=m, problem_obj=_QPCallbacks(Q_arr, c_arr, A_arr), lb=lb, ub=ub, cl=cl, cu=cu
-    )
+    callbacks = _QPCallbacks(Q_arr, c_arr, A_arr)
+    opts.update(tree_options(n, m, callbacks.jacobianstructure()[1], opts))
+    problem = pounce.Problem(n=n, m=m, problem_obj=callbacks, lb=lb, ub=ub, cl=cl, cu=cu)
     for key, value in opts.items():
         try:
             if isinstance(value, (np.floating, float)):
@@ -469,9 +470,9 @@ def _solve_qp_core(
 
     n = len(c)
     m = A.shape[0]
-    problem = pounce.Problem(
-        n=n, m=m, problem_obj=_QPCallbacks(Q, c, A), lb=lb, ub=ub, cl=cl, cu=cu
-    )
+    callbacks = _QPCallbacks(Q, c, A)
+    opts = {**opts, **tree_options(n, m, callbacks.jacobianstructure()[1], opts)}
+    problem = pounce.Problem(n=n, m=m, problem_obj=callbacks, lb=lb, ub=ub, cl=cl, cu=cu)
     for key, value in opts.items():
         try:
             if isinstance(value, (np.floating, float)):
