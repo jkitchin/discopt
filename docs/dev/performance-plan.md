@@ -33054,3 +33054,25 @@ Then the same two builds (60 s, default options) on a broader panel: the integer
 **Verdict.** Taking time from the second look buys at most 2 of 17 on `gastrans` and costs other models their only point. It is not a fix, and no flag was added. The class needs a cheaper way to the *right integers*, not more time for the tree: a dive that propagates after every fix and backtracks on refutation (SCIP's finders here are `alns` on 7 models, `pscostdiving` on 3, `conflictdiving` on 2, then `fracdiving`, `adaptivediving` and `rens`), or an ALNS neighbourhood once a near point exists. The entry bar for either: a verified point on at least half of the 17 at 60 s, with the second look left in place.
 
 *Commands.* `discopt-solver <model>.nl time_limit=60 plunge=0|1` (at 200 s for the long runs). For the fixed assignments, `scip -c 'read <fixed>.nl opt quit'`. The scripts and logs stay in the scratchpad, per the repository rule.
+
+## 286. A primal simplex that cycles on noise, and ten slow tests that no longer ran what they test (2026-12-28)
+
+The `slow and correctness` lane had 11 failures on `8205332`. None is a wrong answer. Eight tests expected an older route, or a defect that a newer default avoids: the Rust solver answers these models since #2610, and the tests now name the route they want and run the default beside it. Two found defects.
+
+**The cycle (fixed, `DISCOPT_LP_PRIMAL_CYCLE_STOP`, default ON).** `maxmineig2` on the Python route with `deterministic=True` spent its whole 120 s in root OBBT. Two of the probe LPs (1,398 x 494) took 7.9 s and 38.0 s alone. In the first, one primal loop took 50,564 pivots over 14 vertices, with reduced costs between 1e-9 and 2e-7 against an objective of 4.5e6. The switch to Bland's rule never came: it counts pivots with a step of at most `tol`, EXPAND's smallest step is longer than that, and the next exact `x_B` takes the step back. Such a loop ran to its iteration limit, and the retries then solved the LP.
+
+A loop that stands on one vertex at three of its refactorizations now ends there, with the status it ended with before. Its objective does not increase, so a vertex that returns means that nothing was gained since, and no tolerance is needed. Same optimum to the last bit:
+
+| LP | off | on |
+|---|---|---|
+| probe 111 | 7.9 s | 0.8 s |
+| probe 115 | 38.0 s | 1.3 s |
+| probe 115 reduced to 5 x 5 with 12 nonzeros (the unit test) | 14,369,031 work units | 36,083 |
+
+*Is a repeated vertex ever harmless?* In 350 solves of the in-repo corpus (default and Python routes, 4 s each) 3 of 62,028 primal loops came back to a vertex, and all 3 went on to the iteration limit (`prolog` twice, `nvs16` on the Python route). *Panel:* 183 models at 8 s, 152 certified. A stop fires in `prolog` and `hda` only, so every other solve is identical by construction. Those two at 20 s, two interleaved runs per arm: same status, incumbent and bound, and `prolog` does 10,678 and 14,282 nodes against 4,274 and 2,025.
+
+**The multilinear reform and declared binaries (fixed; `DISCOPT_INTEGER_MULTILINEAR_REFORM`, still default OFF).** The reform declines when the budget is too short for its payoff, which it decides by the 0/1 indicators among the factors (#732). It knew an *implied* binary as one and took a *declared* one for a second continuous factor. Root presolve replaces the implied binaries of `ex1252` by the declared ones they are equal to, so the reform found no indicator and was adopted at 120 s (44 -> 92 columns). A declared binary beside an integer factor is now a factor with the range 0..1. In a small model of the same structure at 100 s, the flags changed the bound after 7 nodes from 18.6 to 53.7 before the fix and change nothing now.
+
+**What `deterministic` costs in root OBBT (not changed).** The phase has no work limit of its own there, only the time limit of the solve: 400 LPs and 90 s on `maxmineig2`, where the clocked phase stops after 9 s and the solve certifies in 18 s. The default route certifies the model in 8.5 s.
+
+**The pivot refusal on these LPs (not changed).** 16 of the probe LPs, one core: 14.5 s with `DISCOPT_LP_PRIMAL_PIVOT_REFUSAL` and 0.6 s without. It refuses 5.7 columns per pivot here, each at the price of a column solve and a pricing sweep, against 0.05 to 0.13 on the `crudeoil` models it was made for. An allowance (a loop may refuse 64 columns plus one per pivot, then goes on without the rule) gives 6.1 s and the same objectives. It was not kept in this change, which has no panel for it. Heavy refusing is not rare: in the 8 s panel `beuster` refuses 4.1 columns per pivot, `4stufen` 3.3, `bchoco06` 2.5 and `nvs22` 6.4.

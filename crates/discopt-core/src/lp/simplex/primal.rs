@@ -14,7 +14,8 @@
 //!
 //! This is the correctness-first cold solver (roadmap P1). It recomputes the
 //! basic solution by `ftran` each iteration (clear over fast) and uses Dantzig
-//! pricing with a Bland's-rule fallback after a stall to prevent cycling.
+//! pricing with a Bland's-rule fallback after a stall to prevent cycling. A loop that
+//! cycles all the same is stopped ([`primal_cycle_stop`]).
 //! Warm-start (dual simplex) and performance pricing/factorization come later.
 //!
 // Several simplex loops index `cost`/`stat`/columns by the same index `j`, so a
@@ -479,6 +480,83 @@ fn parse_primal_pivot_refusal(raw: &str) -> Result<bool, String> {
         t => Err(format!(
             "DISCOPT_LP_PRIMAL_PIVOT_REFUSAL={t:?} is not recognized; use 1 or 0"
         )),
+    }
+}
+
+/// Times a primal loop may stand on one vertex, counted at its refactorizations, before
+/// it is cycling (`DISCOPT_LP_PRIMAL_CYCLE_STOP`).
+const CYCLE_VISITS: u32 = 3;
+
+/// Whether a primal loop that keeps coming back to one vertex stops there
+/// (`DISCOPT_LP_PRIMAL_CYCLE_STOP`, read once; **default ON**, `=0` lets it run to its
+/// iteration limit as before).
+///
+/// The switch to Bland's rule counts pivots whose step is at most `tol`. EXPAND's
+/// smallest step is longer than that, and the next exact `x_B` takes the step back, so a
+/// cycle through such pivots never counts as a stall. On an OBBT probe of MINLPLib
+/// `maxmineig2` (reduced costs that are rounding noise, 1e-9 against an objective of
+/// 4.5e6) one loop took 50,564 pivots over 14 vertices.
+///
+/// No tolerance is needed to tell a cycle: the objective of a primal loop does not
+/// increase, so a vertex that returns means that nothing was gained since. The loop ends
+/// as [`LpStatus::IterLimit`], which is how it ended before, and the same retries follow.
+/// Measured on two such probes: the same optimum to the last bit, in 0.8 s for 7.9 s and
+/// 1.3 s for 38.0 s. In the solves of the in-repo corpus 3 of 62,028 primal loops came
+/// back to a vertex, and each of the 3 went on to the iteration limit
+/// (`docs/dev/performance-plan.md` §286).
+fn primal_cycle_stop() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("DISCOPT_LP_PRIMAL_CYCLE_STOP").unwrap_or_default();
+        parse_primal_cycle_stop(&raw).unwrap_or_else(|e| panic!("{e}"))
+    })
+}
+
+fn parse_primal_cycle_stop(raw: &str) -> Result<bool, String> {
+    match raw.trim() {
+        "0" => Ok(false),
+        "" | "1" => Ok(true),
+        t => Err(format!(
+            "DISCOPT_LP_PRIMAL_CYCLE_STOP={t:?} is not recognized; use 1 or 0"
+        )),
+    }
+}
+
+/// The vertices that one primal loop refactorized on, and how often ([`primal_cycle_stop`]).
+struct VertexVisits {
+    on: bool,
+    /// Visits by the hash of the column statuses, which determine the vertex.
+    seen: std::collections::HashMap<u64, u32>,
+    /// Pivots of the solve at the last visit: a second refactorization before the next
+    /// pivot is the same visit.
+    at: Option<usize>,
+}
+
+impl VertexVisits {
+    fn new(on: bool) -> Self {
+        VertexVisits {
+            on,
+            seen: std::collections::HashMap::new(),
+            at: None,
+        }
+    }
+
+    /// Record a refactorization after `pivots` pivots; true once the loop is cycling.
+    fn cycling(&mut self, stat: &[i8], pivots: usize) -> bool {
+        use std::hash::{Hash, Hasher};
+        if !self.on || self.at.replace(pivots) == Some(pivots) {
+            return false;
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        stat.hash(&mut h);
+        let n = self.seen.entry(h.finish()).or_insert(0);
+        *n += 1;
+        let cycling = *n >= CYCLE_VISITS;
+        if cycling {
+            crate::profile::incr(crate::profile::Ctr::PrimalCycleStops);
+        }
+        cycling
     }
 }
 
@@ -2235,6 +2313,30 @@ fn skip_fixed_forced_for_test() -> Option<bool> {
 #[inline(always)]
 fn skip_fixed_forced_for_test() -> Option<bool> {
     None
+}
+
+// Test-only override of `primal_cycle_stop` for one thread.
+#[cfg(test)]
+thread_local! {
+    static CYCLE_STOP_FORCED: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+#[cfg(test)]
+fn cycle_stop_forced_for_test() -> Option<bool> {
+    CYCLE_STOP_FORCED.with(|c| c.get())
+}
+#[cfg(not(test))]
+#[inline(always)]
+fn cycle_stop_forced_for_test() -> Option<bool> {
+    None
+}
+/// Run `f` with [`primal_cycle_stop`] pinned to `on` on this thread.
+#[cfg(test)]
+fn with_cycle_stop<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    let outer = CYCLE_STOP_FORCED.replace(Some(on));
+    let out = f();
+    CYCLE_STOP_FORCED.set(outer);
+    out
 }
 
 // Test-only override of `primal_pivot_refusal` for one thread.
@@ -4028,6 +4130,8 @@ impl<'a> Simplex<'a> {
         let mut refused: Vec<usize> = Vec::new();
         let mut is_refused = vec![false; if refuse_pivots { self.na } else { 0 }];
         let mut take_any = false;
+        let mut visits =
+            VertexVisits::new(cycle_stop_forced_for_test().unwrap_or_else(primal_cycle_stop));
         for _iter in 0..self.max_iter {
             // #2705: the ticks of this pivot's solves HiGHS's primal charges to its
             // refactorization clock (`HEkkPrimal::update`): the entering column's
@@ -4147,6 +4251,9 @@ impl<'a> Simplex<'a> {
                     updates = 0;
                     since_xb_refresh = 0;
                     refac_work_budget = self.lu.factor_nnz();
+                    if visits.cycling(&self.stat, self.total_pivots) {
+                        return Err(LpStatus::IterLimit);
+                    }
                 } else {
                     if !is_phase1 && self.refused_cannot_matter(&refused, cost, &y, &xb, art_sign) {
                         crate::profile::incr(crate::profile::Ctr::PrimalRefusedOptimal);
@@ -4471,6 +4578,9 @@ impl<'a> Simplex<'a> {
                         updates = 0;
                         since_xb_refresh = 0;
                         refac_work_budget = self.lu.factor_nnz();
+                        if visits.cycling(&self.stat, self.total_pivots) {
+                            return Err(LpStatus::IterLimit);
+                        }
                         continue;
                     }
                 }
@@ -4755,6 +4865,9 @@ impl<'a> Simplex<'a> {
                         updates = 0;
                         since_xb_refresh = 0;
                         refac_work_budget = self.lu.factor_nnz();
+                        if visits.cycling(&self.stat, self.total_pivots) {
+                            return Err(LpStatus::IterLimit);
+                        }
                     } else if xb_refresh_every > 0 && since_xb_refresh >= xb_refresh_every {
                         // #956 T2': re-derive x_B from the basis mid-window. The
                         // ratio test decides which variable leaves and by how much
@@ -5314,6 +5427,108 @@ mod tests {
         let off = tiny_pivot_lp(false, -1e-8, 1.0, 1.0);
         assert_eq!(off.status, super::LpStatus::Optimal);
         assert!(off.iters > 0, "the old rule was expected to pivot");
+    }
+
+    /// `DISCOPT_LP_PRIMAL_CYCLE_STOP`: default ON, `=0` opts out, anything else refused.
+    #[test]
+    fn primal_cycle_stop_parse_table() {
+        assert_eq!(super::parse_primal_cycle_stop(""), Ok(true));
+        assert_eq!(super::parse_primal_cycle_stop(" 1 "), Ok(true));
+        assert_eq!(super::parse_primal_cycle_stop("0"), Ok(false));
+        assert!(super::parse_primal_cycle_stop("on").is_err());
+    }
+
+    /// Five rows and columns of an OBBT probe of MINLPLib `maxmineig2`, `max x0`, with a
+    /// slack per row. Row 0 blocks `x0` with the pivot 1e-8, so EXPAND's smallest step
+    /// moves it by 0.1, and the next exact `x_B` takes that back.
+    fn cycling_lp(stop: bool) -> super::LpSolve {
+        let cols = super::SparseCols::from_csc(
+            vec![0, 2, 4, 7, 9, 12, 13, 14, 15, 16, 17],
+            vec![0, 1, 3, 4, 2, 3, 4, 3, 4, 0, 1, 2, 0, 1, 2, 3, 4],
+            vec![
+                1e-8,
+                -1.0,
+                -0.05,
+                -0.5,
+                -1.0,
+                1.0,
+                -1.0,
+                -0.05,
+                -0.5,
+                -1.0,
+                0.022222225760988156,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+            ],
+        );
+        let mut c = [0.0; 10];
+        c[0] = -1.0;
+        let lb = [
+            0.01,
+            1.03e-8,
+            3e-10,
+            1.05e-8,
+            9.999999999999999e-11,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        ];
+        let ub = [
+            44999992.834000126,
+            0.9999998800000014,
+            0.44999992854000115,
+            0.9999998802000007,
+            2024999355.060063,
+            INF,
+            INF,
+            INF,
+            INF,
+            INF,
+        ];
+        let b = [7.194342911481519e-06, -0.009999680255819755, 0.0, 0.0, -0.5];
+        super::with_cycle_stop(stop, || {
+            super::super::dual::solve_lp_warm_csc(
+                cols,
+                5,
+                10,
+                &c,
+                &lb,
+                &ub,
+                &b,
+                None,
+                &super::SimplexOptions {
+                    tol: 1e-9,
+                    max_iter: 100_000,
+                    ..Default::default()
+                },
+            )
+        })
+    }
+
+    /// A loop that keeps coming back to one vertex is ended there, and the retries that
+    /// follow a loop at its iteration limit find the same optimum.
+    #[test]
+    fn primal_stops_a_loop_that_comes_back_to_one_vertex() {
+        let work = |stop| {
+            let before = crate::work::lu_tally();
+            (cycling_lp(stop), crate::work::lu_tally() - before)
+        };
+        let ((on, w_on), (off, w_off)) = (work(true), work(false));
+        assert_eq!(on.status, super::LpStatus::Optimal);
+        // max x0 = 1e8 (x4 + b0) with x4 <= x2 <= 0.05 (x1 + x3), all at their bounds.
+        assert!((on.obj + 10_000_718.235).abs() < 1e-2, "obj {}", on.obj);
+        assert_eq!(
+            (on.status, on.obj.to_bits()),
+            (off.status, off.obj.to_bits())
+        );
+        // 36,083 units against 14,369,031: without the stop the loops run to `max_iter`.
+        assert!(w_on > 0 && w_off > 100 * w_on, "work {w_on} vs {w_off}");
     }
 
     /// #2236: `DISCOPT_LP_PRIMAL_DUAL_CLEANUP` graduated default ON; `=0` opts out and a

@@ -186,6 +186,11 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **A primal simplex that cycled ran to its iteration limit.** On linear programs whose reduced costs are rounding noise, one
+  loop took 50,000 pivots over 14 vertices; it now stops when it keeps coming back to one of them. Two such programs take 0.8 s
+  and 1.3 s where they took 7.9 s and 38 s, with the same optimum. `DISCOPT_LP_PRIMAL_CYCLE_STOP=0` gives the old behaviour.
+- **`DISCOPT_INTEGER_MULTILINEAR_REFORM`** (off by default) read a declared binary in `c*n*s*y` as a continuous factor, so it left the
+  product with `y` as it was, and it was adopted in solves too short for it. It treats declared and implied binaries alike now.
 - **Convex models over variables without bounds lost their proof.** With `log`, `sqrt`, a power, `exp` or an entropy of a sum of
   such variables the optimum was found and reported as `feasible`, or the solve ran to the limit. Of 300 random models of
   this kind `Model.solve()` proves 299 in 1 s each, 189 before. A row such as `log(E) <= c` or `sqrt(E) <= c`, which is proved
