@@ -186,6 +186,18 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **Convex models over variables without bounds lost their proof.** With `log`, `sqrt`, a power, `exp` or an entropy of a sum of
+  such variables the optimum was found and reported as `feasible`, or the solve ran to the limit. Of 300 random models of
+  this kind `Model.solve()` proves 299 in 1 s each, 189 before. A row such as `log(E) <= c` or `sqrt(E) <= c`, which is proved
+  as a row for `E`, now keeps its multiplier too.
+- **An optimum at the end of a function's domain**, as at `u = 0` for `u*log(u)` or `u**1.5`, took a local solve of 3,000
+  iterations and about 2 s. It takes under 100 now. The multipliers are left out there, with a warning: they belong to the
+  domain and to no constraint of the model.
+- **An entropy with a factor before it**, `1.2*x*log(x)`, `x*log(x/3)` or `2*x*log10(x)`, had no lower bound where `x` can be 0, and
+  neither had `x*log(x/s)` where `s` can be 0. The equilibrium of a reformer written with `n*log(n/sum(n))` is now proved as it
+  stands, without a variable for the sum that is kept above 0. `DISCOPT_ENTROPY_FORMS=0` gives the older reading.
+- **`OverflowError` out of `Model.solve()`** for the reciprocal of a variable with a range of about 1e-300, and a `ValueError` with
+  `solver="rust"` where an intermediate value or a propagated bound went past 1e20.
 - **Wrong certificates beside a pole**, on every route. With `x0/u <= 0.7`, `x1/u >= 0.1` and `u = x0 + x1 - 2`, `solver="bb"`
   certified 2.0999998 where the optimum is 4.185714, at a point with `x1/u` near -7e5. `verify_point` gives a row a tolerance
   relative to its slope, and beside a pole that is any number. A row is now held to the values that it takes near
