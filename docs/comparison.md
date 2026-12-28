@@ -295,21 +295,77 @@ Key differences from discopt:
 
 ## Performance on MINLPLib
 
-discopt against SCIP 10.0 and BARON 25.12.10 on all 1,610 MINLPLib instances, 30 s
+discopt-solver against SCIP 10.0.2 and BARON 25.12.10 on all 1,610 MINLPLib instances, 30 s
 each, one thread, relative gap `1e-4`. An instance counts as solved when the solver
 proves it optimal (or infeasible) and the answer agrees with `minlplib.solu`; a wrong
 answer counts as unsolved.
 
-- **discopt** is the `discopt-solver` command, the Python-free Rust solver
-  (`crates/discopt-solver`), built at `fafc96c88`, one process per instance. It solved
-  865 with 1 wrong answer, `p_ball_30b_5p_2d_m`: a point inside the row tolerance and
-  4.6e-4 below the optimum, taken as optimal. On `e1ce1bb3f` (#2935) the same command
-  proves the optimum there. The Python `Model.solve()` of discopt 0.18.0 solved 823 with
-  no wrong answer.
-- **SCIP** 10.0 solved 833 with 8 wrong.
-- **BARON** 25.12.10, full license, run through GAMS on the `.gms` sources with the same
-  gap settings, solved 795 with 10 wrong. Its clock counts in hundredths of a second,
-  hence the steps at the left of the data profile.
+Software and machine, as run (each figure carries the same list as a footnote):
+
+- **discopt-solver** 0.1.0 (the `discopt-solver` crate), built with `cargo --release`
+  from this repository at `5c2243d95` (discopt 0.18.1.dev0, POUNCE 0.24.1).
+- **SCIP** 10.0.2 (git `b8eaf989f9`), its own `scip` binary from Homebrew, with SoPlex
+  8.0.1 as the LP solver, PaPILO 3.0.0, Ipopt 3.14.19, CppAD 20180000.0 and Nauty
+  2.8.8.
+- **BARON** 25.12.10 (built 2025-12-10) under GAMS 53.2.0, floating network license.
+  Its subsolvers are those GAMS ships with it: CLP/CBC and CPLEX for LP/MIP; MINOS,
+  SNOPT, IPOPT and FILTERSQP for NLP.
+- **Machine**: Apple M4 Pro (14 cores), 64 GB, macOS 26.6.2. All three are native
+  arm64 binaries, run with one thread.
+
+How the three were run, and why it is set up this way:
+
+- **discopt and SCIP are paired.** For each instance one worker runs both commands
+  back to back, in an order drawn per instance from a fixed seed, so the two see the
+  same machine load (`discopt_benchmarks/scripts/minlplib_paired_panel.py`). Both read
+  the same `.nl` file in a fresh process, with one thread, a 30 s limit, relative gap
+  `1e-4` and absolute gap `1e-6`. Both are killed at 60 s or past 8 GB of memory, and
+  nothing else is set: each runs its defaults otherwise. Four pairs ran at once.
+- **SCIP is its own binary**, not called through Python, so neither solver pays an
+  interpreter's start-up.
+- **BARON runs alone through GAMS**, one instance at a time, on the MINLPLib `.gms`
+  source of each instance, with `optcr=1e-4`, `optca=1e-6` and `reslim=30`. The
+  standalone BARON binary has only a demo license, which refuses models over 10
+  variables, so GAMS is the only way to run it in full. It therefore did not share the
+  machine load in the same way. Its clock counts in hundredths of a second, hence the
+  steps at the left of its curves.
+- **Every answer is scored the same way**, against `minlplib.solu` with
+  `scip_parity_panel.classify`. A proof that disagrees with the reference counts as
+  wrong, however small the miss. The wrong rows are listed below with the size of the
+  miss, so a miss at the tolerance can be told from a real error.
+
+Solved, of 1,610 (30 s):
+
+- **discopt-solver**: 876, with no wrong answer. Median solve time over the solved
+  instances was 0.15 s.
+- **SCIP**: 836, with 10 wrong. Median 0.34 s.
+- **BARON**: 795, with 10 wrong. Median 0.19 s.
+
+The wrong answers:
+
+- **SCIP**
+  - `glider50`, `glider100`, `glider200`, `glider400`: claimed infeasible, but they
+    have a known optimum.
+  - `waterno2_03`: claimed optimal at 130.84 against 115.00, a 12% miss.
+  - `ex1252a`: stopped at the gap limit at 131453 against 128894, a 1.9% miss.
+  - `ex8_5_4`, `ex8_5_3`, `emfl050_5_5`, `st_qpc-m3b`: misses of 1e-6 to 5e-6
+    absolute, at or just past the tolerance.
+- **BARON**
+  - `hda`: claimed infeasible, but it has a known optimum.
+  - `ex1252`, `ex7_3_5`, `nvs05`: misses of 42%, 39% and 7%. SCIP run through GAMS on
+    the same `.gms` files proves the reference optimum on all three, so the source is
+    not the cause.
+  - `ibs2`, `gasnet`, `maxmineig2`, `ex8_5_3`, `gear2`: misses of 2e-6 to 6e-4
+    relative.
+  - `emfl050_5_5`: a bound that crosses the reference at the time limit.
+
+Which instances each solves:
+
+![Instances each solver solves](_static/benchmarks/minlplib_venn.png)
+
+All three solve 655 instances, and together they solve 995. The ones only one of them
+solves are mostly whole model families: `autocorr_bern` and `sssd` for discopt,
+`gastrans` and `squfl` for SCIP, `crudeoil_lee` and `arki` for BARON.
 
 The figures are redrawn at each release (`docs/dev/minlplib-benchmark-runbook.md` §7–§9).
 
@@ -319,8 +375,10 @@ Solve time, from each solver's own clock:
 
 ![Data profile, solve time](_static/benchmarks/minlplib_data_profile_solve.png)
 
-Process wall time, which also charges start-up and the model read (for BARON, GAMS
-itself):
+Process wall time, which also charges start-up and the model read. The median of wall
+minus solve time was 0.006 s for discopt-solver, 0.04 s for SCIP and 0.42 s for BARON,
+whose wall includes GAMS itself. On easy instances that difference decides the ratio,
+which is why the solve-time figures come first:
 
 ![Performance profile, wall time](_static/benchmarks/minlplib_performance_profile_wall.png)
 

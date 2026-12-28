@@ -292,3 +292,60 @@ Measured 2026-12-26 at 30 s on `fafc96c88` (3 workers, 2.2 h; load 5–7 as it e
   `e1ce1bb3f`), median solve time over solved 0.14 s;
 - the Python route (`--arm rust`, discopt 0.18.0) solved 823, 0 wrong;
 - SCIP solved 833 (8 wrong) and BARON 795 (10 wrong).
+
+## 10. The fair three-way comparison
+
+The figures in `docs/comparison.md` come from this procedure. It replaces §9's
+separate runs of the command and of SCIP, which ran at different times under different
+loads and called SCIP through PySCIPOpt.
+
+discopt-solver and SCIP's own binary, paired:
+
+```bash
+cargo build --release -p discopt-solver --target-dir <target>
+python -u discopt_benchmarks/scripts/minlplib_paired_panel.py \
+    --bin <target>/release/discopt-solver --corpus $M/minlplib/nl \
+    --out <paired out> --time-limit 30 --workers 4 --commit $(git rev-parse HEAD)
+```
+
+Each worker takes one instance and runs both solvers back to back, in an order drawn
+from `--seed` and the instance name. The pair therefore shares whatever load the
+machine has, and neither solver always runs first.
+
+Both get the same rules:
+- the same `.nl` file;
+- one fresh process;
+- one thread;
+- the time limit, relative gap `1e-4` and absolute gap `1e-6`;
+- a kill at the limit plus `--grace`, or past `--rss-cap-mb`.
+
+The script writes `scip.set` (time, gaps and threads, nothing else) into the output
+directory, so the settings SCIP ran with are kept with its rows. Rows record
+`cli_version` and `scip_version`.
+
+BARON runs separately (§8). Its full license lives only inside GAMS, so it reads the
+`.gms` source, not the `.nl`, and runs serially. That difference is stated next to
+the figures; it cannot be removed.
+
+Drawing the figures:
+- **Profiles.**
+  `minlplib_profiles.py --out <paired out> --arm cli --baron-from <baron out>/results.jsonl`
+  with `--metric solve` and `--metric wall`. Pass `--versions "<text>"` to print the
+  software and machine as a footnote.
+- **Venn diagram.**
+  `minlplib_venn.py --arm discopt-solver=<paired>/results.jsonl:cli`
+  `--arm SCIP=<paired>/results.jsonl:scip --arm BARON=<baron>/results.jsonl:baron`
+  `--solu $M/minlplib.solu --meta <instancedata.csv> --versions "<text>"`.
+  It also prints every `wrong` row with the size of its miss. Copy those into
+  `comparison.md`: none is dropped, and the scoring is not loosened to clear one.
+
+Measured 2026-12-27 at 30 s on `5c2243d95`:
+- **Load.** Four workers, with the load average between 6 and 14 on 14 cores, about
+  3.5 h. A serial BARON run shared the machine.
+- **discopt-solver**: 876 solved, 0 wrong, median solve time 0.15 s; 4 runs killed
+  at the grace.
+- **SCIP 10.0.2**: 836 solved, 10 wrong, median 0.34 s; 6 runs killed at the grace and
+  2 at the memory cap.
+- **BARON 25.12.10** at 30 s (§8): 795 solved, 10 wrong.
+- **Start-up.** The median of wall minus solve time was 0.006 s for the command, 0.04 s
+  for SCIP and 0.42 s for BARON under GAMS.
