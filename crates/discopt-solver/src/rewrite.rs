@@ -17,6 +17,8 @@
 //!   where that makes the whole model convex: the spatial search does better without.
 //! - A `max` or `min` with a nonlinear piece, as a column with a row per piece
 //!   ([`crate::kinks`]).
+//! - Complementarity, `min(f, g) = 0` and its form for a variable with two ends, over a column
+//!   per side ([`crate::complementarity`]).
 //!
 //! The arithmetic is exact but for two things in the terms with logarithms: `log k` of a
 //! number is a floating-point value, and what decimal data leave where they should cancel
@@ -28,6 +30,7 @@
 //! as a caller's own decimal data are rounded, and the bound does not account for it.
 //! The points found are judged on the model as it was given.
 
+use crate::complementarity::as_pairs;
 use crate::cones::{self, Known};
 use crate::kinks::as_columns;
 use crate::logic::{implied_bounds, Lowered};
@@ -130,8 +133,10 @@ pub(crate) struct Rewritten {
     carriers: Vec<(usize, usize)>,
     /// How far the objective as written may be from the given one.
     off: f64,
-    /// What each of the columns after the given ones stands for in the model as given.
-    kinks: Vec<ExprId>,
+    /// What each of the columns after the given ones stands for, over the columns before it,
+    /// and a model with these nodes.
+    more: Vec<ExprId>,
+    whole: Arc<ModelRepr>,
 }
 
 impl Rewritten {
@@ -149,9 +154,12 @@ impl Rewritten {
         if model.variables.iter().any(|v| v.size != 1) {
             return None;
         }
+        let (whole, mut more) = as_pairs(model).unwrap_or_else(|| (model.clone(), Vec::new()));
+        let paired = whole.arena.len() > model.arena.len();
         let (mut out, kinks) =
-            as_columns(model, deadline).unwrap_or_else(|| (model.clone(), Vec::new()));
-        let mut changed = quotients(&mut out) || !kinks.is_empty();
+            as_columns(&whole, deadline).unwrap_or_else(|| (whole.clone(), Vec::new()));
+        let mut changed = quotients(&mut out) || paired || !kinks.is_empty();
+        more.extend(kinks);
         let bounds = implied_bounds(&out, deadline);
         let roots: Vec<ExprId> = std::iter::once(out.objective)
             .chain(out.constraints.iter().map(|c| c.body))
@@ -222,7 +230,8 @@ impl Rewritten {
             lowered: Lowered::rewritten(model.clone(), out),
             carriers,
             off: off[0],
-            kinks,
+            more,
+            whole: Arc::new(whole),
         })
     }
 
@@ -232,13 +241,16 @@ impl Rewritten {
 
     /// `opts` for [`Self::model`]: the caller's points with the columns it does not have.
     pub(crate) fn with_points(&self, opts: SolveOptions) -> SolveOptions {
-        if self.kinks.is_empty() {
+        if self.more.is_empty() {
             return opts;
         }
-        let (base, kinks) = (Arc::new(self.lowered.base().clone()), self.kinks.clone());
+        let (whole, more) = (Arc::clone(&self.whole), self.more.clone());
         let to = move |x: &[f64]| {
-            let more = kinks.iter().map(|&id| base.evaluate_expr(id, x));
-            x.iter().copied().chain(more).collect::<Vec<f64>>()
+            let mut x = x.to_vec();
+            for &id in &more {
+                x.push(whole.evaluate_expr(id, &x));
+            }
+            x
         };
         SolveOptions {
             start: opts.start.map(|x| to(&x)),

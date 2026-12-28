@@ -11,6 +11,7 @@
 use crate::kinks::{is_abs, lifted, pulls, Kink};
 use crate::lifted::{complete, Extra, Lifted, Use};
 use crate::linear::{balance, Held};
+use discopt_core::bnb::complement;
 use discopt_core::bnb::elementary::Elementary;
 use discopt_core::bnb::point_check::takes_several;
 use discopt_core::bnb::spatial_build::Func;
@@ -198,8 +199,11 @@ fn refused(status: ApplicationReturnStatus) -> bool {
 }
 
 impl PounceLocal {
-    /// Translate `model`. `Err` names an expression that has no translation here.
+    /// Translate `model`. `Err` names an expression that has no translation here. A
+    /// complementarity row goes in as a product ([`complement::as_products`]).
     pub fn new(model: &ModelRepr) -> Result<Self, String> {
+        let products = complement::as_products(model);
+        let model = products.as_ref().unwrap_or(model);
         let roots: Vec<ExprId> = std::iter::once(model.objective)
             .chain(model.constraints.iter().map(|c| c.body))
             .collect();

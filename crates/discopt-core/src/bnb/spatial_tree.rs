@@ -18,6 +18,7 @@
 //!   `lo = p` for a split point `p in [lo,hi]`), whose union is the parent — so no
 //!   feasible point is ever lost.
 
+use crate::bnb::complement::Complement;
 use crate::bnb::convex_quad_cuts::{
     detect_convex_quad_forms, separate_round, truncate_by_group, ConvexQuadForm,
 };
@@ -1605,6 +1606,30 @@ fn solve_tree(
     // their observation counts. Read only under `config.pseudocost_branching`.
     let mut pc_sum = [vec![0.0f64; spec.n_cols], vec![0.0f64; spec.n_cols]];
     let mut pc_cnt = [vec![0usize; spec.n_cols], vec![0usize; spec.n_cols]];
+    // The same for the columns of `spec.complements`, per unit of the value that goes to 0:
+    // sums and counts. Not with the integers', whose mean stands in for a side never seen.
+    let mut zero_gain = vec![
+        (0.0f64, 0usize);
+        if spec.complements.is_empty() {
+            0
+        } else {
+            spec.n_cols
+        }
+    ];
+    // The products that `spec.complements` has: the row judges those and not their gap.
+    let mut held_by_pair = vec![
+        None;
+        if spec.complements.is_empty() {
+            0
+        } else {
+            spec.n_cols
+        }
+    ];
+    for (k, p) in spec.complements.iter().enumerate() {
+        if let Some(w) = p.w {
+            held_by_pair[w] = Some(k);
+        }
+    }
     // #2847: what propagation closed after branching each column, per side.
     let use_inference =
         config.pseudocost_branching && config.run_propagation && config.inference_weight > 0.0;
@@ -2560,9 +2585,15 @@ fn solve_tree(
         };
         if let Some((col, up, dist)) = br {
             if node.bound.is_finite() && parent_bound.is_finite() && dist > 0.0 {
-                let d = usize::from(up);
-                pc_sum[d][col] += (node.bound - parent_bound).max(0.0) / dist;
-                pc_cnt[d][col] += 1;
+                let gain = (node.bound - parent_bound).max(0.0) / dist;
+                if spec.integrality[col] {
+                    let d = usize::from(up);
+                    pc_sum[d][col] += gain;
+                    pc_cnt[d][col] += 1;
+                } else {
+                    zero_gain[col].0 += gain;
+                    zero_gain[col].1 += 1;
+                }
             }
         }
         if let Some((col, up, dist)) = sbr {
@@ -2708,7 +2739,13 @@ fn solve_tree(
         // A held `UniTerm` (`uni_branch_gap`) outranks every term that is not.
         let mut worst_held = false;
         let mut branch_col: Option<usize> = None;
+        // The gap of the product of a complementarity row says nothing the row does not:
+        // at `x_i = 1e-9` and `x_j = 1e5` it is 1e-4, and no split of `x_j` would help.
+        let of_a_pair = |w: usize| held_by_pair.get(w).is_some_and(|k| k.is_some());
         for t in &spec.terms {
+            if of_a_pair(t.aux_col()) {
+                continue;
+            }
             let (gap, col) = term_gap_and_branch_col(t, x, &choice_width);
             worst_gap = worst_gap.max(gap);
             let score = choice_gap(gap, t.aux_col());
@@ -2718,6 +2755,9 @@ fn solve_tree(
             }
         }
         for t in &spec.blf_terms {
+            if of_a_pair(t.w) {
+                continue;
+            }
             let a_val = t.a_const + dot_form(&t.a_cols, &t.a_coeffs, x);
             let b_val = t.b_const + dot_form(&t.b_cols, &t.b_coeffs, x);
             let gap = (x[t.w] - a_val * b_val).abs();
@@ -2758,7 +2798,9 @@ fn solve_tree(
                 branch_col = best;
             }
         }
-        let terms_tight = worst_gap <= config.mccormick_tol;
+        let pair = pair_pick(spec, x, &hi, &zero_gain, config.mccormick_tol);
+        let missed_pair = pair.filter(|p| p.1 > config.mccormick_tol);
+        let terms_tight = worst_gap <= config.mccormick_tol && missed_pair.is_none();
 
         let mut accepted_lp_point = false;
         // #1938: the caller's pricer rejected this point (see below).
@@ -3132,6 +3174,39 @@ fn solve_tree(
             };
             width(c) >= least && width(c) > 0.0
         });
+        // One of the two columns of a complementarity row is 0: a side for each. A miss
+        // within the tolerance is only split where nothing else is left to split.
+        let nothing_else = || branch_col.is_none_or(|c| width(c) <= config.min_box_width);
+        let split_pair = pair.filter(|_| frac_int.or(near_int).is_none() && wish.is_none());
+        if let Some((p, _)) = split_pair.filter(|_| missed_pair.is_some() || nothing_else()) {
+            let (child_cuts, child_basis) = binding_cuts(
+                spec.n_cols,
+                &node_cuts,
+                node.basis,
+                config.warm_start_children,
+            );
+            let basis = child_basis.map(|b| Rc::new(FrontierBasis::pack(&b)));
+            let sides = (record.as_deref_mut()).map_or((0, 0), |r| r.split_pair(side, p.i, p.j));
+            let base = Rc::new(NodeBox {
+                lo: lo.clone(),
+                hi: hi.clone(),
+            });
+            for (col, side) in [(p.i, sides.0), (p.j, sides.1)] {
+                heap.push(QNode {
+                    pb: bound,
+                    base: base.clone(),
+                    fix: Some((col, true, 0.0)),
+                    br: Some((col, false, x[col])),
+                    sbr: None,
+                    basis: basis.clone(),
+                    parent: Some(node_count),
+                    cuts: child_cuts.clone(),
+                    side,
+                });
+            }
+            closed!(RawFate::Branched(p.i, 0.0), bound, relaxed, lo, hi);
+            continue;
+        }
         let pick = if let Some(c) = wish {
             int_frac = None;
             Some((c, column_split_point(spec, c, x, &lo, &hi, config)))
@@ -4299,6 +4374,49 @@ fn inference_init(
 /// #2847: pseudocosts that expect some candidate to close this share of the open gap
 /// (geometric mean of its two sides) are informative, and the inference score stays out.
 const INFORMATIVE_GAP_SHARE: f64 = 0.01;
+
+/// The complementarity row of `spec` to split at `x`, and by how much `x` misses it: of
+/// those missed by more than `tol` the one whose two sides are expected to raise the bound the
+/// most, by the product rule of [`pseudocost_ranking`], else the one missed by the most. `None`
+/// where `x` misses none that is still open in the box below `hi`.
+///
+/// `gain` has per column the gains seen when it went to 0, per unit of its value. A column
+/// without one takes their mean, or 1 before the first.
+fn pair_pick(
+    spec: &SpatialKernelSpec,
+    x: &[f64],
+    hi: &[f64],
+    gain: &[(f64, usize)],
+    tol: f64,
+) -> Option<(Complement, f64)> {
+    const EPS: f64 = 1e-6;
+    let missed = (spec.complements.iter()).filter(|p| p.open(hi) && p.miss(x) > 0.0);
+    let mut missed = missed.map(|p| (*p, p.miss(x))).peekable();
+    missed.peek()?;
+    let seen = gain.iter().filter(|g| g.1 > 0);
+    let (sum, n) = seen.fold((0.0, 0), |(s, n), g| (s + g.0 / g.1 as f64, n + 1));
+    let mean = if n > 0 { sum / n as f64 } else { 1.0 };
+    let side = |j: usize| {
+        let per_unit = match gain[j] {
+            (_, 0) => mean,
+            (sum, n) => sum / n as f64,
+        };
+        (x[j] * per_unit).max(EPS)
+    };
+    let score = |&(p, miss): &(Complement, f64)| match miss > tol {
+        true => (true, side(p.i) * side(p.j)),
+        false => (false, miss),
+    };
+    // Ties to the first.
+    missed.reduce(|a, b| {
+        let (own, other) = (score(&a), score(&b));
+        if (other.0, other.1) > (own.0, own.1) {
+            b
+        } else {
+            a
+        }
+    })
+}
 
 /// #1913: the fractional integer columns by decreasing pseudocost product score
 /// `max(f_down * pc_down, eps) * max(f_up * pc_up, eps)` (Achterberg, Koch & Martin
@@ -5643,6 +5761,7 @@ mod tests {
             }],
             terms: vec![EnvTerm::Bilinear { i: 0, j: 1, w: 2 }],
             norm_terms: vec![],
+            complements: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![0, 1],
@@ -5946,6 +6065,7 @@ mod tests {
             ],
             terms: vec![EnvTerm::Bilinear { i: 0, j: 1, w: 2 }],
             norm_terms: vec![],
+            complements: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![0, 1],
@@ -6055,6 +6175,7 @@ mod tests {
             fixed_rows: vec![],
             terms: vec![],
             norm_terms: vec![],
+            complements: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
@@ -6085,6 +6206,7 @@ mod tests {
             fixed_rows: vec![],
             terms: vec![],
             norm_terms: vec![],
+            complements: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
@@ -6134,6 +6256,7 @@ mod tests {
             fixed_rows: vec![],
             terms: vec![],
             norm_terms: vec![],
+            complements: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
@@ -6209,6 +6332,7 @@ mod tests {
                 .collect(),
             terms: vec![],
             norm_terms: vec![],
+            complements: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
@@ -6257,6 +6381,7 @@ mod tests {
                 EnvTerm::Bilinear { i: 3, j: 4, w: 7 },
             ],
             norm_terms: vec![],
+            complements: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
@@ -6468,6 +6593,7 @@ mod tests {
                 EnvTerm::Bilinear { i: 1, j: 2, w: 4 },
             ],
             norm_terms: vec![],
+            complements: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
@@ -7041,6 +7167,7 @@ mod gap_criterion_tests {
             }],
             terms: vec![EnvTerm::Bilinear { i: 0, j: 1, w: 2 }],
             norm_terms: vec![],
+            complements: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![0, 1],
@@ -7159,6 +7286,7 @@ mod gap_criterion_tests {
             ],
             terms: vec![EnvTerm::Bilinear { i: 3, j: 4, w: 5 }],
             norm_terms: vec![],
+            complements: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
@@ -7584,6 +7712,7 @@ mod gap_criterion_tests {
                 },
             ],
             norm_terms: vec![],
+            complements: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
@@ -7799,6 +7928,7 @@ mod gap_criterion_tests {
                 },
             ],
             norm_terms: vec![],
+            complements: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
@@ -7839,6 +7969,7 @@ mod gap_criterion_tests {
                 },
             ],
             norm_terms: vec![],
+            complements: vec![],
             uni_terms: vec![],
             blf_terms: vec![BlfTerm {
                 a_cols: vec![0],
@@ -7874,6 +8005,7 @@ mod gap_criterion_tests {
             fixed_rows: vec![],
             terms: vec![],
             norm_terms: vec![],
+            complements: vec![],
             uni_terms: vec![],
             blf_terms: vec![BlfTerm {
                 a_cols: vec![0, 1],
@@ -8029,6 +8161,7 @@ mod gap_criterion_tests {
                 })
                 .collect(),
             norm_terms: vec![],
+            complements: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
@@ -8434,6 +8567,7 @@ mod local_cut_proof_tests {
                 },
             ],
             norm_terms: vec![],
+            complements: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],

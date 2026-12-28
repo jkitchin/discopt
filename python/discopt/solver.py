@@ -1870,6 +1870,11 @@ def _gdp_loa_root_proposal(
     ):
         logger.info("GDP LOA proposer (root): source variables are not a prefix of the model's")
         return None
+    for k, c in enumerate(src._constraints):
+        if getattr(c, "_complementarity", False) and k not in (selector_names or {}):
+            # Lowered as ``min(f, g) == 0`` for want of a big-M, which LOA needs too.
+            logger.info("GDP LOA proposer (root): %r has no selector binaries", c.name)
+            return None
     logger.info("GDP LOA proposer (root): LOA on the source GDP, %.1f s", budget)
     token = _IN_GDP_LOA_PROPOSER.set(True)
     try:
@@ -46716,7 +46721,7 @@ def _crate_class_of(model: Model, takes: Collection[str]) -> tuple[str, ...]:
     if model._objective is None or model._simplex_lowerings:
         return ()  # a row that is off may have no value (see ``_solve_rust``)
     if has_declared_logic(model) or model._complementarities:
-        # A pair kept as a product was asked to be branched on, which the crate does not.
+        # A pair kept as a product was asked for the branching of the tree here.
         native = any(p.lowering_in(model) == "native" for p in model._complementarities)
         return ("logic",) if "logic" in takes and not native else ()
     linear = classify_problem(model)

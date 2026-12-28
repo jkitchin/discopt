@@ -38,6 +38,7 @@
 //! lifted columns; add the level-1 RLT rows of the linear constraints over products
 //! that already have a column (Sherali & Adams 1990).
 
+use crate::bnb::complement::{self, Complement};
 use crate::bnb::elementary::Elementary;
 use crate::bnb::mccormick_patch::{py_finite, Univariate, NO_FORM_RANGE};
 use crate::bnb::obj_floor::ObjFloor;
@@ -674,6 +675,12 @@ impl<'m> Canon<'m> {
         } else {
             self.sum(vec![(coef, node)])
         }
+    }
+
+    /// `x_i x_j` for two columns.
+    fn product_of(&mut self, i: usize, j: usize) -> Result<NodeId, BuildRefusal> {
+        let [a, b] = [i, j].map(|j| self.mk(Key::Var(j), Node::Var(j)));
+        self.prod(vec![(b, 1.0), (a, 1.0)])
     }
 
     pub(super) fn canon(&mut self, id: ExprId, depth: usize) -> Result<NodeId, BuildRefusal> {
@@ -2189,11 +2196,17 @@ pub fn build_spatial_spec(
     let mut canon = Canon::new(model, deadline);
     let obj = canon.canon(model.objective, 0)?;
     let mut bodies = Vec::with_capacity(model.constraints.len());
-    for con in &model.constraints {
+    // The next one is that of the next row that has one.
+    let pairs = complement::pairs(model);
+    let mut next = pairs.iter().peekable();
+    for (k, con) in model.constraints.iter().enumerate() {
         if !con.rhs.is_finite() {
             return refuse(RefusalKind::NonFinite, "a constraint has no finite rhs");
         }
-        bodies.push(canon.canon(con.body, 0)?);
+        bodies.push(match next.next_if(|p| p.row == k) {
+            Some(p) => canon.product_of(p.i, p.j)?,
+            None => canon.canon(con.body, 0)?,
+        });
     }
 
     let linear: Vec<_> = model
@@ -2264,8 +2277,20 @@ pub fn build_spatial_spec(
         return refuse(RefusalKind::NonFinite, "the objective is not finite");
     }
 
-    for (con, &body) in model.constraints.iter().zip(&bodies) {
+    let mut complements = Vec::with_capacity(pairs.len());
+    let mut next = pairs.iter().peekable();
+    for (k, (con, &body)) in model.constraints.iter().zip(&bodies).enumerate() {
         let f = lift.form(body)?;
+        if let Some(p) = next.next_if(|p| p.row == k) {
+            // It is not negative as it is.
+            push_row(&mut lift.rows, f.terms.iter().copied(), -f.cst)?;
+            complements.push(Complement {
+                i: p.i,
+                j: p.j,
+                w: f.bare(),
+            });
+            continue;
+        }
         if con.sense != ConstraintSense::Ge {
             push_row(&mut lift.rows, f.terms.iter().copied(), con.rhs - f.cst)?;
         }
@@ -2281,7 +2306,8 @@ pub fn build_spatial_spec(
     }
     inequality_rlt(model, &linear, &lift, &mut rows)?;
 
-    finish(model, &canon, lift, rows, (obj, &cost, sense_sign, offset))
+    let goal = (obj, &*cost, sense_sign, offset);
+    finish(model, &canon, lift, rows, goal, complements)
 }
 
 /// `t >= 0` for each affine `t` over two or more variables whose logarithm, root or
@@ -2454,7 +2480,7 @@ fn poles_share() -> bool {
 }
 
 /// Whether `value`, that of the switch `name`, is empty or `1`, and not `0`.
-fn not_zero(name: &str, value: &str) -> bool {
+pub(super) fn not_zero(name: &str, value: &str) -> bool {
     match value.trim() {
         "" | "1" => true,
         "0" => false,
@@ -2658,6 +2684,7 @@ fn finish(
     lift: Lift<'_, '_>,
     fixed_rows: Vec<FixedRow>,
     (obj, cost, sense_sign, offset): (NodeId, &Form, f64, f64),
+    complements: Vec<Complement>,
 ) -> Result<SpatialBuild, BuildRefusal> {
     let n = lift.n_orig;
     let n_cols = lift.lo.len();
@@ -2790,6 +2817,7 @@ fn finish(
             blf_terms,
             uni_terms,
             norm_terms: lift.norms,
+            complements,
             obbt_candidates,
             obj_floor,
         },

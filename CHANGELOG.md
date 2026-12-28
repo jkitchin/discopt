@@ -12,6 +12,11 @@ The release procedure that produces these entries is documented in
 
 ### Added
 
+- **Complementarity needs no bounds on its sides.** `Model.complementarity`, `Model.mcp` and models from `from_nl` used to be
+  refused by `solve()` where a side had no finite bound, which is so for the multipliers of most KKT systems: all of 127 MacMPEC
+  models. The search now branches on which side is 0. At 10 s, `Model.solve()` with no options proves 81 of them and has a point
+  for 126; SCIP proves 85 with products. `gdp` and `scholtes` of `discopt.mpec` take unbounded functions too, `sos1` still asks for a
+  bound. `DISCOPT_PAIR_BRANCHING=0` turns the branching off.
 - **discopt as a solver of the Rust modeling library [oximo](https://crates.io/crates/oximo) (#2948).** The crate
   `crates/oximo-discopt` has oximo's `Solver`, `PersistentSolver` and `InfeasibilityDiagnosis` over the Rust
   solver, with nonlinear rows, SOS, cones, indicators, GDP, multipliers and solution pools. No Python is
@@ -186,6 +191,10 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **An infeasible model over free variables could run to its time limit.** The second check of the proof was in floating point, where a
+  variable without a bound needs an exact zero. Three contradictory equations under a convex objective take 3 nodes now.
+- **Models with declared logic and a shifted term, such as `(x - 1004)**2`, went to the slower earlier routes** instead of the Rust
+  solver, because recentring declines them.
 - **Wrong certificates beside a pole**, on every route. With `x0/u <= 0.7`, `x1/u >= 0.1` and `u = x0 + x1 - 2`, `solver="bb"`
   certified 2.0999998 where the optimum is 4.185714, at a point with `x1/u` near -7e5. `verify_point` gives a row a tolerance
   relative to its slope, and beside a pole that is any number. A row is now held to the values that it takes near

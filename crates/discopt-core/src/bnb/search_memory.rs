@@ -363,11 +363,21 @@ impl Record {
 
     /// The two sides of a split of `side` at `down` and `up`.
     pub(crate) fn split(&mut self, side: u32, col: usize, down: f64, up: f64) -> (u32, u32) {
+        self.sides_of(side, [(col, true, down), (col, false, up)])
+    }
+
+    /// The two sides `x_i <= 0` and `x_j <= 0` of a complementarity row: together they have
+    /// every point of the model, if not every point of the box.
+    pub(crate) fn split_pair(&mut self, side: u32, i: usize, j: usize) -> (u32, u32) {
+        self.sides_of(side, [(i, true, 0.0), (j, true, 0.0)])
+    }
+
+    fn sides_of(&mut self, side: u32, two: [(usize, bool, f64); 2]) -> (u32, u32) {
         let k = self.sides.len() as u32;
         if self.sides.len() + 2 > self.most {
             return (side, side);
         }
-        for (upper, at) in [(true, down), (false, up)] {
+        for (col, upper, at) in two {
             self.sides.push(Side {
                 parent: side,
                 col: col as u32,
@@ -924,6 +934,40 @@ mod tests {
             other.constraints = vec![row];
             assert_eq!(old.within(&shape(&other)).is_some(), stays);
         }
+    }
+
+    /// The two sides of a complementarity row leave out points of the box, and none of the
+    /// model: with splits of both kinds each point that has a zero keeps a leaf.
+    #[test]
+    fn a_pair_split_keeps_every_point_with_a_zero() {
+        let state = &mut 5u64;
+        let (mut kept, mut left_out) = (0, 0);
+        for _ in 0..40 {
+            let mut r = Record::new();
+            let mut open = vec![0u32];
+            for step in 0..12 {
+                let side = open.swap_remove(dice(state, open.len() as u64) as usize);
+                let at = dice(state, 9) as f64;
+                let (a, b) = match step % 3 {
+                    0 => r.split_pair(side, 0, 2),
+                    _ => r.split(side, dice(state, 3) as usize, at, at),
+                };
+                open.extend([a, b]);
+            }
+            for side in open {
+                r.leaf(side, dice(state, 50) as f64, None);
+            }
+            let short = condensed(&r.sides, 4, Some);
+            for _ in 0..50 {
+                let mut x: Vec<f64> = (0..3).map(|_| dice(state, 19) as f64 / 2.0).collect();
+                left_out += usize::from(known(&r.sides, &x) == f64::INFINITY);
+                x[[0, 2][dice(state, 2) as usize]] = 0.0;
+                let bound = known(&r.sides, &x);
+                assert!(bound < f64::INFINITY && known(&short, &x) <= bound);
+                kept += 1;
+            }
+        }
+        assert!(kept == 2000 && left_out > 0, "{kept} {left_out}");
     }
 
     #[test]

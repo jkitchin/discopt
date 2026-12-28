@@ -459,6 +459,7 @@ mod tests {
             blf_terms: Vec::new(),
             uni_terms: Vec::new(),
             norm_terms: Vec::new(),
+            complements: Vec::new(),
             obbt_candidates: Vec::new(),
             obj_floor: None,
         }

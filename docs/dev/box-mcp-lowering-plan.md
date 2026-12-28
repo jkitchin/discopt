@@ -15,6 +15,10 @@ Entry-experiment results in this document are **measured** on this tree
 (Rust extension built from `677af90`, Linux, `pounce-solver` installed) unless a
 paragraph says **proposed**. The scripts are reproduced in Appendix B.
 
+> **Update (2026-12-28).** §3.5 (3) and the refusal test of §6.10 now hold for `"sos1"` only.
+> `"gdp"` lowers a side without a finite big-M as the row `min(f, g) == 0`, so a two-sided box
+> with an unbounded residual is solved; Scholtes takes it too. See
+> `docs/complementarity_semantics.md` §2 and `performance-plan.md` §284.
 
 > **Erratum (2026-10-31, #2056 — read this before §2.1 H2, §4 commit 5, §6.5 N1–N4,
 > Appendix A).** This plan took the `.nl` type-5 flag bits from discopt's importer as it

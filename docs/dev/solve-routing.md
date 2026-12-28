@@ -48,8 +48,8 @@ A class steps aside (`_crate_declines`) when
 - a `DISCOPT_*` variable of the engine that it stands in for is set, whatever its value (the
   `yields_to` prefixes of the class);
 - the model has something with no Rust form: a `dm.custom` or `dm.external` body, a
-  complementarity pair lowered natively, a model lowered with `gdp_method="simplex"`; or it is continuous
-  and has declared blocks (`set_block`).
+  complementarity pair lowered natively (`solve_mpec(method="native")`, for the tree in Python), a
+  model lowered with `gdp_method="simplex"`; or it is continuous and has declared blocks (`set_block`).
 
 The result is checked like one of any other route: the point on the declared model, the bound
 against its objective. `_crate_left_open` says when the engines below go on: after `unknown`; after

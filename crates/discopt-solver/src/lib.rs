@@ -22,6 +22,7 @@ mod case_search;
 mod cases;
 mod certificate;
 mod columns;
+mod complementarity;
 mod cones;
 #[cfg(test)]
 mod debug_tests;

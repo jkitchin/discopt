@@ -16,6 +16,7 @@
 //! search proved every region empty. Every other status still reports a valid
 //! `bound`, and an `x` that passed the check if there is one.
 
+use crate::bnb::complement::{self, Pair};
 use crate::bnb::feas_jump::feasibility_jump_rows;
 use crate::bnb::neighborhoods;
 use crate::bnb::nonconvex_pump::nonconvex_pump;
@@ -136,6 +137,9 @@ const MOVE_COST: f64 = 1e-6;
 /// The largest miss of a term or a row, relative, of a point that is nearly feasible
 /// (`_NATIVE_HOOK_NEAR_TOL`, #2894).
 const NEAR_TOL: f64 = 1e-2;
+/// How far from the nearer side of a complementarity row a local solve may end without a
+/// second one on that side: well inside the tolerance the row is judged with.
+const PAIR_TOL: f64 = 1e-7;
 /// The gap above which the search plunges, and the share of it a child may have used:
 /// `_KERNEL_PLUNGE_KWARGS` (#2892).
 const PLUNGE_GAP: f64 = 1e-3;
@@ -792,6 +796,8 @@ pub(super) struct LocalSearch<'a, S: LocalSolver + ?Sized = dyn LocalSolver + 'a
     lo: Vec<f64>,
     hi: Vec<f64>,
     integer: Vec<bool>,
+    /// [`complement::pairs`] of the model.
+    pairs: Vec<Pair>,
     deadline: Option<Instant>,
     started: Instant,
     /// Time in all calls, and time and work in those since the last that improved.
@@ -875,6 +881,7 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
             integer: (model.variables.iter())
                 .flat_map(|v| std::iter::repeat_n(integer(v), v.size))
                 .collect(),
+            pairs: complement::pairs(model),
             deadline,
             started: Instant::now(),
             spent: Duration::ZERO,
@@ -1680,15 +1687,48 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
         effort: Effort,
         near: bool,
     ) -> Option<Vec<f64>> {
-        let before = self.solver.iterations();
-        let found = match near {
+        let (begun, before) = (Instant::now(), self.solver.iterations());
+        let mut found = match near {
             true => self.solver.solve_near(x0, lo, hi, effort),
             false => self.solver.solve(x0, lo, hi, effort),
         };
+        // It had `x_i x_j <= 0` and ends near one side of the row. On that side the row is
+        // exact, and the model one that keeps a constraint qualification if it has one.
+        let at = found.as_deref().unwrap_or(x0);
+        if let Some(hi) = self.sides_near(at, lo, hi) {
+            let rest = Effort {
+                time: effort.time.saturating_sub(begun.elapsed()),
+                ..effort
+            };
+            let start: Vec<f64> = at.iter().zip(&hi).map(|(x, h)| x.min(*h)).collect();
+            found = self.solver.solve(&start, lo, &hi, rest).or(found);
+        }
         if self.solver.iterations().saturating_sub(before) >= self.iterations {
             self.iterations = (2 * self.iterations).min(LOCAL_ITERATIONS_MAX);
         }
         found
+    }
+
+    /// `hi` with the smaller column of each complementarity row at 0, where `x` misses one of
+    /// them; `None` where it misses none, or a column cannot be 0.
+    fn sides_near(&self, x: &[f64], lo: &[f64], hi: &[f64]) -> Option<Vec<f64>> {
+        let miss = |p: &Pair| x[p.i].min(x[p.j]);
+        if !self.pairs.iter().any(|p| miss(p) > PAIR_TOL) {
+            return None;
+        }
+        let mut out = hi.to_vec();
+        for p in &self.pairs {
+            if out[p.i] <= 0.0 || out[p.j] <= 0.0 {
+                continue; // by an earlier row, or by the box
+            }
+            let first = lo[p.j] > 0.0 || (lo[p.i] <= 0.0 && x[p.i] <= x[p.j]);
+            let k = if first { p.i } else { p.j };
+            if lo[k] > 0.0 {
+                return None;
+            }
+            out[k] = 0.0;
+        }
+        Some(out)
     }
 
     /// What one call may take, if there is any time left.

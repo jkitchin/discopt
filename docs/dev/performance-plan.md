@@ -32975,3 +32975,51 @@ Most of the difference is `tspn10` (17.5 s, sd 1.8, and 13.2 s, sd 0.4), whose t
 *Random models* (`oximo_fuzz`, without SCIP and HiGHS). 4,800 models of ten families: the same number decided and the same findings before and now, none of them a wrong answer.
 
 *The other ten tests.* `test_relax_row_filter.py` reads the filter off the root LP, where `4stufen` and `beuster` drop 24 and 32 rows. The budget tests of the convex kernel moved from `clay0303hfsg`, which it now certifies in 0.3 s, to `rsyn0805m`; three more there had been skipping for the same reason and run again. The absolute gap of a MILP is now tested on each of its three routes, and the `cstr` test on both of its own.
+
+## 284. Complementarity without a bound on its sides (2026-12-28)
+
+`Model.solve()` refused every one of 127 MacMPEC models read by `from_nl` ("Add a finite bound to the variable(s) in this disjunct"). `f(x) = 0 or g(x) = 0` was lowered by big-M, and the multipliers of a KKT system, which are most of what is complementary in that library, have no bound. The way around it was to write each pair by hand as two columns and a product.
+
+**Change.**
+
+- *The row `min(x_i, x_j) = 0`* over two columns that are not negative is how a pair reaches the Rust solver (`bnb/complement.rs`). The relaxation has `w = x_i x_j <= 0`. The tree splits a pair that its point misses into `x_i <= 0` and `x_j <= 0`, which needs no bound and is exact at the end of a branch. The local solver gets the product, then the model again with the smaller column of each pair at 0.
+- *Expressions* get a column per side (`discopt-solver/src/complementarity.rs`), and so does a variable between two ends, `min(p, max(q, f)) = 0`.
+- *The GDP pass* writes a complementarity this way where a side has no finite big-M, and as before where both have one. Other disjunctions without a big-M are still refused: they do not have this form.
+- *`mpec.reformulate_gdp` and `reformulate_scholtes`* no longer ask for a finite range of the function of a two-sided box. `sos1` still does.
+
+A point is judged on `min(f, g)`, not on the product. `f = g = 1e-3` meets `f g <= 1e-6` and is a thousand tolerances from the row; for `scholtes4` the product certifies -2.0e-4 where the optimum is 0.
+
+**Two defects that this met**, neither of them about complementarity:
+
+- *An empty node over free columns stayed open for good.* The solver checks a Farkas ray again on a box wider by the tolerance, in floating point only. Over a free column a ray proves something only where its reduced cost is 0, and it came out as 1e-17. A convex QP over four free columns with three contradictory equations ran to every limit; it now ends in 3 nodes. The check takes the exact rung that the simplex already had for its own verdict (`ray_robustly_certifies`).
+- *A model that recentring declines went to the earlier routes.* It is solved as it is by a nested call, and only a call at depth 1 asked the Rust crate. Every model with declared logic and a shifted term was one. `hakonsen` ended without a bound and is now certified.
+
+**Measured.** MacMPEC, 127 of 167 models (the other 40 are below), 10 s, four at a time, `Model.solve()` with no options:
+
+| | certified | with a point |
+|---|---|---|
+| before | 0 (all refused) | 0 |
+| now | 81 | 126 |
+| the pairs rewritten by hand, `solver="rust"` | 79 | 124 |
+| SCIP 10, products | 85 | 122 |
+| SCIP 10, SOS1 | 81 | 101 |
+
+281 pairs of certificates of one model were compared and none disagree. Every point misses its complementarity by less than 1e-6.
+
+The other 40 are mostly the `-16` and `-32` meshes of the packing and incidence sets. 29 were refused before and the rest ended without a point. Now none is refused, 2 are certified (`tap-15`, `flp4-4`) and 16 have a point. `solve_mpec(method="scholtes")` has a point for 31, a better one on 13 of the 16 and a worse one on none, but it runs past the limit on 8. So for a point of a large model that local method is still the one to use.
+
+The command line, which had read these models before, at 5 s, in one run of three arms:
+
+| | certified | with a point | wall |
+|---|---|---|---|
+| before | 47 | 122 | 404 s |
+| now | 78 | 127 | 265 s |
+| now, `DISCOPT_PAIR_BRANCHING=0` | 47 | 122 | 404 s |
+
+None is lost. Of the 47 that both prove, `flp4-1`, `-2`, `-3` take 1.0, 1.7 and 2.9 s for 0.1, 0.3 and 0.7 s, and `qpec2` 1.9 s for 0.4 s.
+
+*The Farkas check* on the 183 `.nl` files in the repository, 5 s, before and now: 157 certified with either, none changed, no value apart. `ampl_base` takes 3 nodes for 7; the other node counts that differ also differ between runs of one build.
+
+*Random models.* 40 QPs with one to three relations over free columns, two-sided and one-sided, have the value of the best of their cases (`tests/complementarity.rs`).
+
+**What is left.** The `gnash` models (20 of the 46 open ones) have a point and no bound: their objective has `5000 x0 / (x0 + ... + x4)`, and the sum can be 0. SCIP does not prove them either. The `pack-rig` and `design-cent` models are open for SCIP too. A solve with an option that the Rust solver does not have, such as `gdp_method="hull"` or a callback, goes to the Python tree, which has no split of a pair: it has the row as a `min` and proves much less.

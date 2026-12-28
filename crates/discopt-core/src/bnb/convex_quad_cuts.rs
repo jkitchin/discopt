@@ -587,6 +587,7 @@ mod tests {
                 },
             ],
             norm_terms: vec![],
+            complements: vec![],
             uni_terms: vec![],
             blf_terms: vec![blf(0, 1, 4)],
             obbt_candidates: vec![],
@@ -682,6 +683,7 @@ mod tests {
                 })
                 .collect(),
             norm_terms: vec![],
+            complements: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],

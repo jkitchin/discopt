@@ -25,6 +25,7 @@ use crate::bnb::mccormick_patch as mc;
 use crate::bnb::obbt_sweep::{bound_by_nudged_cost, obbt_probe_sweep, ObbtSweepResult};
 use crate::debug::{Column, Own, LIFTED_TEXT};
 use crate::lp::simplex::dual::solve_lp_dual_routes_csc;
+use crate::lp::simplex::farkas_exact::{farkas_exact_open_by, farkas_exact_open_enabled};
 use crate::lp::simplex::refine::{ns_safe_bound_csc, scaled_dual_for_open_columns_csc};
 use crate::lp::simplex::sparse::SparseCols;
 use crate::lp::simplex::{
@@ -712,6 +713,10 @@ pub struct SpatialKernelSpec {
     pub uni_terms: Vec<UniTerm>,
     /// #2421: Euclidean norms of affine forms (rows regenerated per box).
     pub norm_terms: Vec<NormTerm>,
+    /// Pairs of columns, neither negative, of which one is 0. The tree splits one that its
+    /// point misses into `x_i <= 0` and `x_j <= 0` ([`crate::bnb::complement`]). Empty but
+    /// for a model with such rows.
+    pub complements: Vec<crate::bnb::complement::Complement>,
     /// Structural columns to probe with OBBT (empty disables the sweep).
     pub obbt_candidates: Vec<usize>,
     /// #1869 (c): separable polynomial floor on the objective, applied per node as
@@ -1811,14 +1816,29 @@ fn clip_to_node_edges(x: f64, lo: f64, hi: f64) -> f64 {
     crate::numeric::clamp_ordered(x, lo, hi)
 }
 
-/// Whether `sol`'s Farkas ray proves `lp`'s box empty beyond the feasibility
-/// tolerance, i.e. on [`farkas_widened_std_box`]. The floating-point rungs only
-/// (raw, then the #1355 noise cleanup): each is a sound proof or a refusal.
-fn ray_robustly_certifies(sol: &crate::lp::simplex::LpSolve, lp: &AssembledLp) -> bool {
-    let (wl, wu) = farkas_widened_std_box(lp, FARKAS_ROBUST_TOL);
-    crate::lp::simplex::primal::farkas_ray_certifies_cols_float(
-        &sol.dual, &lp.sp, lp.n_total, lp.m, &lp.b, &wl, &wu,
-    )
+/// Whether the Farkas ray `y` proves the box `(wl, wu)` of
+/// [`farkas_widened_std_box`] empty: beyond the feasibility tolerance, that is. The
+/// floating-point rungs first (raw, then the #1355 noise cleanup), then, over an open
+/// column, the exact one: each is a sound proof or a refusal.
+///
+/// Over a column without a bound a ray proves something only where its reduced cost
+/// is 0, and in floating point it is 1e-17. The simplex took the exact rung for its own
+/// verdict and this check did not, so a node that was empty over free columns stayed open
+/// for good: three contradictory equations over four free columns under a convex
+/// objective ran to every time limit. With it they end in one node.
+fn ray_robustly_certifies(
+    y: &[f64],
+    lp: &AssembledLp,
+    (wl, wu): (&[f64], &[f64]),
+    opts: &SimplexOptions,
+) -> bool {
+    let (sp, n, m, b) = (&lp.sp, lp.n_total, lp.m, &lp.b);
+    if crate::lp::simplex::primal::farkas_ray_certifies_cols_float(y, sp, n, m, b, wl, wu) {
+        return true;
+    }
+    let open = wl.iter().any(|v| *v <= -LP_SENTINEL) || wu.iter().any(|v| *v >= LP_SENTINEL);
+    open && farkas_exact_open_enabled()
+        && farkas_exact_open_by(opts.deadline, y, sp, n, m, b, wl, wu)
 }
 
 /// The verdict for a node LP that came back `Infeasible` (#2649, the kernel port of
@@ -1857,7 +1877,8 @@ fn tolerance_robust_verdict(
     opts: &SimplexOptions,
 ) -> (crate::lp::simplex::LpSolve, f64, usize, usize, bool) {
     use crate::profile::{incr, Ctr};
-    if ray_robustly_certifies(&sol, lp) {
+    let (wl, wu) = farkas_widened_std_box(lp, FARKAS_ROBUST_TOL);
+    if ray_robustly_certifies(&sol.dual, lp, (&wl, &wu), opts) {
         incr(Ctr::NodeLpFarkasRobust);
         return (sol, f64::NEG_INFINITY, 0, 0, true);
     }
@@ -1868,14 +1889,10 @@ fn tolerance_robust_verdict(
     // rows unresolved: on maxmineig2 after the kernel presolve two rows still summed
     // to `x199 <= 0` against `x199 >= 9e-10` and the re-solve stayed empty. Same rows
     // with looser bounds is a superset of the node polytope, so its bound is valid.
-    let (wl, wu) = farkas_widened_std_box(lp, FARKAS_ROBUST_TOL);
     let mut wc = spec.c.clone();
     wc.resize(lp.n_total, 0.0);
-    let certifies = |w: &crate::lp::simplex::LpSolve| {
-        crate::lp::simplex::primal::farkas_ray_certifies_cols_float(
-            &w.dual, &lp.sp, lp.n_total, lp.m, &lp.b, &wl, &wu,
-        )
-    };
+    let certifies =
+        |w: &crate::lp::simplex::LpSolve| ray_robustly_certifies(&w.dual, lp, (&wl, &wu), opts);
     let decided = |w: &crate::lp::simplex::LpSolve| match w.status {
         LpStatus::Optimal => true,
         LpStatus::Infeasible => certifies(w),
@@ -2242,6 +2259,7 @@ mod tests {
             fixed_rows: vec![],
             terms: vec![EnvTerm::Bilinear { i: 0, j: 1, w: 2 }],
             norm_terms: vec![],
+            complements: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![0, 1],
@@ -2409,6 +2427,7 @@ mod tests {
             }],
             terms: vec![],
             norm_terms: vec![],
+            complements: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
@@ -2467,8 +2486,9 @@ mod tests {
         assert!(crate::lp::simplex::primal::farkas_ray_certifies_cols_float(
             &sol.dual, &lp.sp, lp.n_total, lp.m, &lp.b, &lp.l, &lp.u
         ));
-        assert!(!ray_robustly_certifies(&sol, &lp));
         let opts = SimplexOptions::default();
+        let (wl, wu) = farkas_widened_std_box(&lp, FARKAS_ROBUST_TOL);
+        assert!(!ray_robustly_certifies(&sol.dual, &lp, (&wl, &wu), &opts));
         let (res, bound, solves, _, over_node) =
             tolerance_robust_verdict(&spec, &lo, &hi, &lp, sol, &opts);
         assert_eq!(
@@ -2520,6 +2540,7 @@ mod tests {
             ],
             terms: vec![],
             norm_terms: vec![],
+            complements: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
@@ -2551,8 +2572,9 @@ mod tests {
         assert!(crate::lp::simplex::primal::farkas_ray_certifies_cols_float(
             &sol.dual, &lp.sp, lp.n_total, lp.m, &lp.b, &lp.l, &lp.u
         ));
-        assert!(!ray_robustly_certifies(&sol, &lp));
         let opts = SimplexOptions::default();
+        let (wl, wu) = farkas_widened_std_box(&lp, FARKAS_ROBUST_TOL);
+        assert!(!ray_robustly_certifies(&sol.dual, &lp, (&wl, &wu), &opts));
         let (res, bound, _, _, over_node) =
             tolerance_robust_verdict(&spec, &lo, &hi, &lp, sol, &opts);
         assert_eq!(
@@ -2658,6 +2680,7 @@ mod tests {
             ],
             terms: vec![EnvTerm::Bilinear { i: 0, j: 1, w: 2 }],
             norm_terms: vec![],
+            complements: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![0, 1],
@@ -2786,6 +2809,7 @@ mod tests {
             fixed_rows: vec![],
             terms: vec![],
             norm_terms: vec![],
+            complements: vec![],
             uni_terms: vec![],
             blf_terms: vec![BlfTerm {
                 a_cols: vec![0],
@@ -2882,6 +2906,7 @@ mod tests {
                 hold_big: true,
             }],
             norm_terms: vec![],
+            complements: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
@@ -3287,6 +3312,7 @@ mod tests {
                 clip_by_aux: false,
             }],
             norm_terms: vec![],
+            complements: vec![],
             uni_terms: vec![UniTerm {
                 cols: vec![0, 1],
                 coeffs: vec![1.0, 1.0],
@@ -3537,6 +3563,7 @@ mod tests {
             fixed_rows: vec![row(&[0, 1], &[1.0, -1.0], 0.0), row(&[2], &[-1.0], -1.0)],
             terms: vec![],
             norm_terms: vec![],
+            complements: vec![],
             uni_terms: vec![],
             blf_terms: vec![BlfTerm {
                 a_cols: vec![0, 1],
