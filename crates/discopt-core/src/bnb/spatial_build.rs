@@ -712,8 +712,11 @@ impl<'m> Canon<'m> {
         None
     }
 
-    /// `c` with `a = c u`, up to the rounding of a sum that was multiplied out. `None` for `a`
-    /// itself.
+    /// `c` with `a = c u`. `None` for `a` itself.
+    ///
+    /// One of the two has to be the very node that [`Self::sum`] makes of the other times a
+    /// number, bit for bit, so nothing is taken for a multiple that is only close to one: what a
+    /// coefficient is off by would stand before a `ln u` without an end.
     fn multiple(&self, a: NodeId, u: NodeId) -> Option<f64> {
         if a == u {
             return None;
@@ -723,12 +726,25 @@ impl<'m> Canon<'m> {
             _ => (vec![(1.0, id)], 0.0),
         };
         let ((of_a, ka), (of_u, ku)) = (parts(a), parts(u));
-        let c = of_a.first()?.0 / of_u.first()?.0;
-        let near = |v: f64, w: f64| (v - c * w).abs() <= 4.0 * f64::EPSILON * v.abs();
-        let same = of_a.len() == of_u.len()
-            && near(ka, ku)
-            && (of_a.iter().zip(&of_u)).all(|(v, w)| v.1 == w.1 && near(v.0, w.0));
-        (same && c.is_finite() && c != 0.0).then_some(c)
+        let alike = of_a.len() == of_u.len() && of_a.iter().zip(&of_u).all(|(v, w)| v.1 == w.1);
+        if !alike {
+            return None;
+        }
+        let pairs: Vec<(f64, f64)> = (of_a.iter().zip(&of_u).map(|(v, w)| (v.0, w.0)))
+            .chain([(ka, ku)])
+            .collect();
+        // `v = c w` and the quotient are rounded once each: `c` is within two steps of it.
+        let factor = |pairs: &[(f64, f64)]| {
+            let &(v, w) = pairs.first()?;
+            let q = v / w;
+            let (down, up) = (next_down(q), next_up(q));
+            [q, down, up, next_down(down), next_up(up)]
+                .into_iter()
+                .find(|c| pairs.iter().all(|&(v, w)| c * w == v))
+        };
+        let swapped: Vec<(f64, f64)> = pairs.iter().map(|&(v, w)| (w, v)).collect();
+        (factor(&pairs).or_else(|| Some(1.0 / factor(&swapped)?)))
+            .filter(|c| c.is_finite() && *c != 0.0)
     }
 
     pub(super) fn canon(&mut self, id: ExprId, depth: usize) -> Result<NodeId, BuildRefusal> {

@@ -43,7 +43,6 @@ import itertools
 import math
 import operator
 import os
-import sys
 import time
 from typing import Any, Callable, Optional
 
@@ -540,25 +539,40 @@ class _Canonicalizer:
 
     @staticmethod
     def _multiple(a: CNode, u: CNode) -> Optional[float]:
-        """``c`` with ``a = c * u``, up to the rounding of a sum that was multiplied out;
-        ``None`` for ``a`` itself."""
+        """``c`` with ``a = c * u``; ``None`` for ``a`` itself.
+
+        One of the two has to be the very node that :meth:`_sum` makes of the other times a
+        number, bit for bit, so nothing is taken for a multiple that is only close to one: what
+        a coefficient is off by would stand before a ``log(u)`` without an end.
+        """
         if a is u:
             return None
 
-        def parts(node: CNode) -> tuple[tuple[float, ...], float, tuple[CNode, ...]]:
+        def parts(node: CNode) -> tuple[tuple[float, ...], tuple[CNode, ...]]:
             if node.kind == "sum":
-                return node.payload[0], node.payload[1], node.children
-            return (1.0,), 0.0, (node,)
+                return (*node.payload[0], node.payload[1]), node.children
+            return (1.0, 0.0), (node,)
 
-        (of_a, ka, xs), (of_u, ku, ys) = parts(a), parts(u)
-        if not of_a or len(of_a) != len(of_u) or any(x is not y for x, y in zip(xs, ys)):
+        (of_a, xs), (of_u, ys) = parts(a), parts(u)
+        if not xs or len(xs) != len(ys) or any(x is not y for x, y in zip(xs, ys)):
             return None
-        c = of_a[0] / of_u[0]
-        near = all(
-            abs(v - c * w) <= 4.0 * sys.float_info.epsilon * abs(v)
-            for v, w in zip((*of_a, ka), (*of_u, ku))
-        )
-        return c if near and math.isfinite(c) and c != 0.0 else None
+
+        def factor(of: tuple[float, ...], by: tuple[float, ...]) -> Optional[float]:
+            # ``v = c * w`` and the quotient are rounded once each: ``c`` is within two steps.
+            q = of[0] / by[0]
+            down, up = math.nextafter(q, -math.inf), math.nextafter(q, math.inf)
+            for c in (q, down, up, math.nextafter(down, -math.inf), math.nextafter(up, math.inf)):
+                if all(c * w == v for v, w in zip(of, by)):
+                    return c
+            return None
+
+        c = factor(of_a, of_u)
+        if c is None:
+            c = factor(of_u, of_a)
+            if not c:
+                return None
+            c = 1.0 / c
+        return c if math.isfinite(c) and c != 0.0 else None
 
     def _var_pair_prod(self, factors: list[tuple[CNode, float]]) -> Optional[CNode]:
         """``x_i * x_j`` for two distinct variables at exponent 1, else ``None`` (#2469).

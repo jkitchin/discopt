@@ -545,6 +545,18 @@ def test_a_factor_before_an_entropy_stands_outside_of_it(monkeypatch):
         ((c, node),) = entropies(body)
         log = next(ch for ch in node.children if ch.kind == "call")
         assert all(ch is not log.children[0] for ch in node.children)
+    # Nor is a sum with one coefficient in its last place off.
+    for near in (math.nextafter(0.3, 0.0), math.nextafter(0.3, 1.0)):
+        for t in (x + near * y + 0.1, 49 * x + 49 * near * y + 4.9):
+            ((_, node),) = entropies(t * dm.log(u))
+            log = next(ch for ch in node.children if ch.kind == "call")
+            assert all(ch is not log.children[0] for ch in node.children)
+    # The factor may be on either side.
+    for d in (3.0, 0.7, 49.0, 1.1):
+        for t, log in ((u, dm.log(d * u)), (u, dm.log(u / d)), (d * u, dm.log(u))):
+            ((_, node),) = entropies(t * log)
+            log = next(ch for ch in node.children if ch.kind == "call")
+            assert any(ch is log.children[0] for ch in node.children), (d, node.key)
     monkeypatch.setenv("DISCOPT_ENTROPY_FORMS", "0")
     plain, other = entropies(u * dm.log(u), 1.2 * u * dm.log(u))
     assert other[1] is not plain[1]

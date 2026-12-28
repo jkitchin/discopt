@@ -1458,6 +1458,74 @@ fn a_reciprocal_past_the_lp_infinity_is_no_refusal() {
     }
 }
 
+/// A lifted column past the infinity of the LP is held just short of it, at 9.99e19, and the
+/// envelopes that read it have entries of that size. On a fixed box the bound of the root, and
+/// of a few nodes, stays at or below the value of every feasible point.
+#[test]
+fn a_column_held_short_of_the_lp_infinity_leaves_the_bound_below_every_point() {
+    let mut compared = 0;
+    let ends = [1e-19, 1e-20, 9e-21, 1e-30, 1e-160];
+    for (case, end) in (0..6).flat_map(|c| ends.map(|e| (c, e))) {
+        // The square of `1 / x` is no number there. Cases 1 and 3 fall without end where `x` can
+        // be 0, and have a bound at no size of the box that is worth its time.
+        let at = end == 9e-21;
+        if case == 5 && end < 1e-150 || matches!(case, 1 | 3) && !at {
+            continue;
+        }
+        for (box_lo, nodes) in [(0.0, 1), (0.1, 1), (0.0, 20), (0.1, 20)] {
+            if nodes > 1 && !at {
+                continue;
+            }
+            let lo = box_lo * end;
+            // `k / x` is of size 1 near the upper end, whatever the size of `x`.
+            let k = end * 0.5;
+            let row = |x: f64, y: f64| match case {
+                0 => k * (1.0 / x) + y.powi(3),
+                1 => k * (y / x) + y,
+                2 => k * ((y - 0.3).powi(2) / x) - y,
+                3 => y.powi(3) - k * (1.0 / x),
+                4 => (y - 0.3).powi(2) + k * ((1.0 + y) / x),
+                _ => k * k * (1.0 / x).powi(2) + y,
+            };
+            let mut m = Model::new();
+            let x = m.add_var(Continuous, lo, end).unwrap();
+            let y = m.add_var(Continuous, -1.0, 1.0).unwrap();
+            let body = match case {
+                0 => k * (1.0 / x) + y.pow(3.0),
+                1 => k * (y / x) + y,
+                2 => k * ((y - 0.3).pow(2.0) / x) - y,
+                3 => y.pow(3.0) - k * (1.0 / x),
+                4 => (y - 0.3).pow(2.0) + k * ((1.0 + y) / x),
+                _ => k * k * (1.0 / x).pow(2.0) + y,
+            };
+            m.set_objective(Minimize, body.clone()).unwrap();
+            m.add_constraint(-INF, body, 40.0).unwrap();
+            m.set_option("max_nodes", nodes).unwrap();
+            let s = m
+                .solve()
+                .unwrap_or_else(|e| panic!("{case} {end:e}: {e:?}"));
+            assert_ne!(s.status, SolveStatus::Infeasible, "{case} {end:e}: {s:?}");
+            let grid = |l: f64, u: f64, i: i32| l + (u - l) * f64::from(i) / 40.0;
+            let least = (0..=40)
+                .flat_map(|i| (0..=40).map(move |j| (i, j)))
+                .map(|(i, j)| (grid(lo, end, i), grid(-1.0, 1.0, j)))
+                .filter(|&(x, _)| x > 0.0)
+                .map(|(x, y)| row(x, y))
+                .filter(|v| *v <= 40.0)
+                .fold(f64::INFINITY, f64::min);
+            assert!(least.is_finite());
+            if let Some(bound) = s.bound {
+                assert!(
+                    bound <= least + 1e-6,
+                    "{case} {end:e} {nodes}: {bound} above {least}, {s:?}"
+                );
+                compared += 1;
+            }
+        }
+    }
+    assert!(compared >= 30, "{compared}");
+}
+
 /// `x` falls without end. A row with a coefficient below 1 on it gave the relaxation a bound
 /// near -1e20, and the models were "optimal" there.
 #[test]
@@ -1560,6 +1628,11 @@ fn a_point_past_the_lp_infinity_is_no_box() {
     let y = m.add_var(Continuous, -1.0, 1.0).unwrap();
     m.add_constraint(-INF, 1e-12 * x + y, -1e10).unwrap();
     m.set_objective(Minimize, (y - 0.3).pow(2.0)).unwrap();
+    // With `y` in a fixed box the first relaxation is below the optimum too.
+    m.set_option("max_nodes", 1).unwrap();
+    let s = m.solve().unwrap();
+    assert!(s.bound.is_none_or(|b| b <= 1e-9), "{s:?}");
+    m.set_option("max_nodes", 200).unwrap();
     // It was refused. An end of the box past 1e20 is left out of the LP, where `x` is free.
     let s = optimal(&m, 0.0);
     assert!(s.objective.unwrap() < 1e-6, "{s:?}");
