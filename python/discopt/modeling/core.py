@@ -7652,6 +7652,12 @@ class _TightenedRows:
         return np.asarray(self._ev.evaluate_constraints(x), dtype=np.float64) + self._shift
 
 
+#: Where a solve's unsoundness diagnostics ask for the model. Not a numbered issue: the
+#: issues these checks were added under are closed, and a report posted on one (#2471,
+#: now tracked as #2959) is easy to miss.
+_REPORT_ISSUES_AT = "https://github.com/jkitchin/discopt/issues"
+
+
 def _judge_contradiction(model: "Model", x: dict, crosses, *, infeasible: bool, declared=None):
     """Does the verified point ``x`` refute a proof? ``(verdict, x, obj)``.
 
@@ -7671,7 +7677,12 @@ def _judge_contradiction(model: "Model", x: dict, crosses, *, infeasible: bool, 
       succeeds and stops crossing, so a failure supports neither side.
 
     The repairs run without a clock, on ``repair_point``'s own iteration caps: a
-    deadline would let machine speed decide whether a certificate stands (#912).
+    deadline would let machine speed decide whether a certificate stands (#912). They
+    take the second-order step when the first-order one stalls (#2959): a repair that
+    only moves along first derivatives could not leave a point where the violated row
+    is stationary, and a correct bound was withdrawn as "unresolved". A move that
+    reaches float noise is judged here like any other, so it can refute a bound as
+    well as clear one.
 
     ``x`` and ``obj`` come back moved only on ``"refuted"``. ``declared`` is the
     ``(evaluator, variables, logic)`` snapshot of the declared model, or ``None`` to
@@ -7704,7 +7715,10 @@ def _judge_contradiction(model: "Model", x: dict, crosses, *, infeasible: bool, 
             )
             if excess <= 0.0:
                 return p, False
-            rep = _fz.repair_point(model, p, evaluator=rows, variables=variables)
+            # #2959: with the second-order step, so a row stationary in the direction
+            # that satisfies it (``x*x <= d*d`` at ``d = 0``) does not stall the repair
+            # and leave a correct bound unresolved.
+            rep = _fz.repair_point(model, p, evaluator=rows, variables=variables, second_order=True)
             if (
                 rep.x is not None
                 and rep.excess_after <= 0.0
@@ -7826,7 +7840,9 @@ def _adopt_verified_incumbent(
         _logging.getLogger("discopt.solver").error(
             "%s %.12g — this model's objective cannot be evaluated at the point, so it "
             "cannot be checked against the CERTIFIED result. Keeping the default path's "
-            "result unchanged. Please report this against %s with the model.",
+            "result unchanged (%s). Please open a new issue with the model at "
+            + _REPORT_ISSUES_AT
+            + ".",
             what,
             float(obj),
             issue,
@@ -7891,7 +7907,7 @@ def _adopt_verified_incumbent(
         _ci_log.error(
             "%s: a verified feasible point with objective %.12g contradicts this solve: %s. "
             "%s Withdrawing the certificate and bound, and reporting the point uncertified. "
-            "Please report this against %s with the model.",
+            "(%s) Please open a new issue with the model at " + _REPORT_ISSUES_AT + ".",
             adopted_log,
             float(obj),
             _ci_claim,
@@ -14765,8 +14781,8 @@ class Model:
                 _logging.getLogger("discopt.solver").error(
                     "convex kernel or Rust crate: DISCARDING its dual bound %.12g — it "
                     "crosses the incumbent %.12g this solve found, so one of the two is "
-                    "unsound. Keeping the default path's result unchanged. Please report "
-                    "this against #1422 with the model.",
+                    "unsound. Keeping the default path's result unchanged (#1422). Please "
+                    "open a new issue with the model at " + _REPORT_ISSUES_AT + ".",
                     float(_ck_declined_bound),
                     float(_obj),
                 )
