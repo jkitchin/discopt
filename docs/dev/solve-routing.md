@@ -43,13 +43,18 @@ route `lagrangian-convex: ...` where it settles the model.
 A class steps aside (`_crate_declines`) when
 
 - an option outside `_CRATE_HONOURS` (`time_limit`, `gap_tolerance`, `abs_gap_tolerance`,
-  `max_nodes`, `initial_point`, `warm_start`, `debug`) differs from its default: it belongs to one
-  of the engines below. That includes `solver=`, `threads`, `deterministic`, a tuning and every callback;
+  `max_nodes`, `initial_point`, `warm_start`, `debug`, `threads`) differs from its default: it belongs to
+  one of the engines below. That includes `solver=`, `deterministic`, a tuning and every callback. A
+  `gdp_method` of `_CRATE_GDP_METHODS` (`"big-m"`, `"hull"`, `"mbigm"`, `"auto"`) writes the rows of the
+  `logic` class and changes nothing for a model without declared logic; any other names an engine below;
 - a `DISCOPT_*` variable of the engine that it stands in for is set, whatever its value (the
   `yields_to` prefixes of the class);
 - the model has something with no Rust form: a `dm.custom` or `dm.external` body, a
   complementarity pair lowered natively, a model lowered with `gdp_method="simplex"`; or it is continuous
   and has declared blocks (`set_block`).
+
+`threads` above 1 is the number of the crate's MILP engine. 1 is the default of `Model.solve` and asks for
+nothing: the engine takes `DISCOPT_MILP_THREADS`, or one per CPU up to four. A spatial search is serial.
 
 The result is checked like one of any other route: the point on the declared model, the bound
 against its objective. `_crate_left_open` says when the engines below go on: after `unknown`; after

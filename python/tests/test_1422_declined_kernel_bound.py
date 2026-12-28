@@ -119,6 +119,7 @@ def no_default_bound(monkeypatch):
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_declined_bound_is_adopted_when_the_default_path_proved_nothing(
     declining_attempt, no_default_bound
 ):
@@ -132,6 +133,7 @@ def test_declined_bound_is_adopted_when_the_default_path_proved_nothing(
     )
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_the_adopted_bound_carries_a_valid_claim(declining_attempt, no_default_bound):
     """#1244: ``bound`` travels with ``bound_valid``/``bound_source`` or buys nothing.
 
@@ -146,6 +148,7 @@ def test_the_adopted_bound_carries_a_valid_claim(declining_attempt, no_default_b
     assert res.bound_source == "bnb_tree"
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_the_flag_off_arm_adopts_nothing(declining_attempt, no_default_bound, monkeypatch):
     """``DISCOPT_CONVEX_KERNEL_KEEP_BOUND=0`` restores the pre-fix behaviour exactly."""
     monkeypatch.setenv("DISCOPT_CONVEX_KERNEL_KEEP_BOUND", "0")
@@ -156,6 +159,7 @@ def test_the_flag_off_arm_adopts_nothing(declining_attempt, no_default_bound, mo
     assert res.bound_valid is False
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_no_published_bound_leaves_the_result_untouched(declining_attempt, no_default_bound):
     """Most declines publish nothing (5 of 20 on the panel); that path must be inert."""
     declining_attempt(None)
@@ -207,6 +211,7 @@ def test_a_looser_bound_never_displaces_a_tighter_one(declining_attempt):
     )
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_the_merge_is_sense_aware_for_a_maximize_model(declining_attempt, no_default_bound):
     """#860's lesson: on a maximize the dual bound is an UPPER bound.
 

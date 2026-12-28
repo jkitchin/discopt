@@ -141,7 +141,6 @@ def test_an_extension_without_the_crate_runs_the_other_routes(crate, monkeypatch
 
 #: What the crate does not honour, one call per option of ``Model.solve``.
 _DECLINED = {
-    "threads": 2,
     "sensitivity": True,
     "deterministic": True,
     "partitions": 2,
@@ -171,6 +170,7 @@ def test_every_option_of_model_solve_is_honoured_or_declined():
         "abs_gap_tolerance",
         "initial_solution",
         "warm_start",
+        "threads",
         "llm",
         "validate",
         "verify_incumbent",
