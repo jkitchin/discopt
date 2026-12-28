@@ -57,6 +57,7 @@ from discopt.validation.feasibility import (
     jacobian_row_gradient_norms,
     recentred_rows_hold,
     screen_jacobian,
+    verify_point,
 )
 
 logger = logging.getLogger(__name__)
@@ -393,6 +394,14 @@ def _is_nlp_feasible(result: NLPResult) -> bool:
 # be weakening a check rather than relocating one.
 _PUMP_ACCEPT_STATUSES = (SolveStatus.OPTIMAL, SolveStatus.TIME_LIMIT)
 
+# Statuses whose iterate ``round_and_fix`` keeps IN RESERVE (#2957): never a
+# round's candidate, so the repair below still runs, and returned only when the
+# pump would otherwise return ``None``. #1435 is why ITERATION_LIMIT is not in
+# ``_PUMP_ACCEPT_STATUSES``: promoting it there skips the repair, which on the
+# #2957 lb=0 variant found 0.1600000001 where the iterate held 0.160604. Kept
+# only after :func:`_reserve_pump_point` verifies it.
+_PUMP_RESERVE_STATUSES = (SolveStatus.ITERATION_LIMIT,)
+
 
 def _is_integer_feasible(
     x: np.ndarray,
@@ -583,7 +592,8 @@ def round_and_fix(
             is used. If None, a fresh one is constructed.
         stats: Optional dict counting rounds ``posed`` (an NLP ran) and
             ``screened`` (refuted before any solve under
-            ``DISCOPT_HEUR_FIXING_SCREEN``, #2143).
+            ``DISCOPT_HEUR_FIXING_SCREEN``, #2143), and ``reserve`` = 1 when the
+            returned point is a verified ITERATION_LIMIT iterate (#2957).
 
     Returns:
         An integer-feasible solution vector, or None if not found.
@@ -606,6 +616,9 @@ def round_and_fix(
     rng = np.random.default_rng(42)
     repairs_left = _PUMP_REPAIR_ATTEMPTS
     screen = _heur_fixing_screen_enabled()
+    # #2957: the best verified non-converged iterate, returned only if no round
+    # produces a candidate. ``(min-sense objective, point)``.
+    reserve: Optional[tuple[float, np.ndarray]] = None
 
     for round_idx in range(max_rounds):
         # Always run the first round (a feasible incumbent is the primary goal,
@@ -698,6 +711,17 @@ def round_and_fix(
                 and nlp_result.x is not None
             ):
                 x_cand = _verified_pump_point(evaluator, nlp_result.x, int_mask)
+            elif (
+                nlp_result is not None
+                and nlp_result.status in _PUMP_RESERVE_STATUSES
+                and nlp_result.x is not None
+            ):
+                # Judged here, inside ``saved_bounds``, so the pinned integers are
+                # the bounds ``verify_point`` holds the point to: the fixing is
+                # checked, not assumed.
+                kept = _reserve_pump_point(model, evaluator, nlp_result.x, int_mask)
+                if kept is not None and (reserve is None or kept[0] < reserve[0]):
+                    reserve = kept
 
             if x_cand is None and repairs_left > 0:
                 # #1435: second candidate from the SAME pinned subproblem, a
@@ -713,7 +737,43 @@ def round_and_fix(
         if x_cand is not None:
             return x_cand
 
+    if reserve is not None:
+        if stats is not None:
+            stats["reserve"] = stats.get("reserve", 0) + 1
+        return reserve[1]
     return None
+
+
+def _reserve_pump_point(
+    model: Model,
+    evaluator: NLPEvaluator,
+    x: np.ndarray,
+    int_mask: np.ndarray,
+) -> Optional[tuple[float, np.ndarray]]:
+    """``(min-sense objective, point)`` for a non-converged pump iterate, or ``None``.
+
+    Called with the round's integers pinned on ``model``. The iterate is kept only
+    if it passes :func:`~discopt.validation.feasibility.verify_point` as returned
+    (finite coordinates, bounds and hence the fixing, integrality, rows, domains,
+    declared logic), then the pump's own gate (:func:`_verified_pump_point`:
+    integers snapped, rows under the heuristic's strict tolerance), and has a
+    finite objective. #1435 measured an ITERATION_LIMIT iterate that was
+    genuinely infeasible; this is what keeps such a point out.
+    """
+    x_arr = np.asarray(x, dtype=float)
+    if x_arr.shape != int_mask.shape or not np.all(np.isfinite(x_arr)):
+        return None
+    # The raw iterate first: ``verify_point`` tests integrality and the fixing
+    # before it snaps, where ``_verified_pump_point`` would round any value.
+    if not verify_point(model, x_arr, evaluator=evaluator).ok:
+        return None
+    x_cand = _verified_pump_point(evaluator, x_arr, int_mask)
+    if x_cand is None:
+        return None
+    obj = float(evaluator.evaluate_objective(x_cand))
+    if not math.isfinite(obj):
+        return None
+    return obj, x_cand
 
 
 def _verified_pump_point(
