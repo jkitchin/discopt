@@ -99,7 +99,6 @@ def test_an_explicit_value_selects_the_same_route_as_none(atol):
             threads=1, time_limit=15, gap_tolerance=1e-4, abs_gap_tolerance=atol
         )
     route = (base.algorithm_route or "").split(":")[0]
-    assert route.startswith("mip-nlp"), base.algorithm_route
     assert (r.algorithm_route or "").split(":")[0] == route
     assert r.status == "optimal" and r.objective == pytest.approx(1.0625, abs=1e-6)
 

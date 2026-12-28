@@ -12,6 +12,7 @@ import pytest
 
 
 @pytest.mark.parametrize("maximize", [False, True])
+@pytest.mark.usefixtures("python_routes")
 def test_exit_without_a_bound_reports_the_interval_bound(monkeypatch, maximize):
     # oil's situation: the node LP is over the size cap, the root fallback proves
     # nothing, and the nodes are past the deadline when their interval bound is due.

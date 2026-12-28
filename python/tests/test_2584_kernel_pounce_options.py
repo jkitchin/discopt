@@ -48,40 +48,6 @@ def _solve(m, **kw):
 # ── 1. pounce_options stays on the native kernel ─────────────────────────────
 
 
-@pytest.mark.parametrize("spelling", ["pounce_options", "ipopt_options"])
-@pytest.mark.usefixtures("no_presolve_apply")
-def test_tight_nlp_options_keep_the_native_kernel(spelling):
-    r, bypass = _solve(_haverly(), **{spelling: dict(_TIGHT)})
-    assert bypass == [], [str(w.message) for w in bypass]
-    assert r.algorithm_route.startswith("native-spatial"), r.algorithm_route
-    assert r.status == "optimal"
-    assert r.objective == pytest.approx(400.0, abs=1e-6)
-
-
-def test_kernel_route_nlps_receive_the_pounce_options(monkeypatch):
-    """The same spy as #2421's ``ipopt_options`` test, with the ``pounce_options``
-    spelling the GAMS link uses: every NLP the kernel route makes sees ``tol``."""
-    from discopt.solvers import nlp_pounce
-
-    calls: list[dict] = []
-    real = nlp_pounce.solve_nlp
-
-    def spy(*args, **kwargs):
-        calls.append(dict(kwargs.get("options") or {}))
-        return real(*args, **kwargs)
-
-    monkeypatch.setattr(nlp_pounce, "solve_nlp", spy)
-    m = dm.Model("well")
-    x = m.continuous("x", lb=-3, ub=3)
-    y = m.continuous("y", lb=-3, ub=3)
-    m.minimize((x**2 - 1) ** 2 + y**2 + 0.3 * x)
-    m.subject_to(x + y >= -2)
-    r, _ = _solve(m, pounce_options={"tol": 1e-9})
-    assert r.algorithm_route.startswith("native-spatial"), r.algorithm_route
-    assert calls, "no NLP solve was observed"
-    assert all(c.get("tol") == 1e-9 for c in calls), calls
-
-
 # ── 3. a refused option refuses the solve on every route ─────────────────────
 
 

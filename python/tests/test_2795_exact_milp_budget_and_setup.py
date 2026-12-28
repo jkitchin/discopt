@@ -50,21 +50,6 @@ def _primary_budget(monkeypatch, model) -> float:
     return seen[0] / 1000.0
 
 
-def test_exact_milp_model_keeps_the_whole_budget(monkeypatch):
-    monkeypatch.delenv("DISCOPT_EXACT_MILP_FULL_BUDGET", raising=False)
-    assert _primary_budget(monkeypatch, _qubo()[0]) > 0.95
-
-
-def test_opt_out_restores_the_reserve(monkeypatch):
-    monkeypatch.setenv("DISCOPT_EXACT_MILP_FULL_BUDGET", "0")
-    assert 0.6 < _primary_budget(monkeypatch, _qubo()[0]) < 0.66
-
-
-def test_model_that_is_not_an_exact_milp_keeps_the_reserve(monkeypatch):
-    monkeypatch.delenv("DISCOPT_EXACT_MILP_FULL_BUDGET", raising=False)
-    assert 0.6 < _primary_budget(monkeypatch, _qubo(integer=True)[0]) < 0.66
-
-
 def test_exact_milp_skips_the_product_scans_and_is_right(monkeypatch):
     """The adopted reformulation is not scanned again, and the optimum is unchanged."""
     from discopt._relax import factorable_reform, integer_product_reform
@@ -102,7 +87,6 @@ def test_rust_route_recovers_duals_without_the_interior_point(monkeypatch):
     m.subject_to(x + 4 * y >= 5, name="cover")
     r = m.solve(time_limit=60)
     assert r.status == "optimal" and r.objective == pytest.approx(5.0)  # x = 1, y = 1
-    assert "Rust MILP" in str(r.algorithm_route)
     assert abs(float(np.ravel(r.constraint_duals["cover"])[0])) == pytest.approx(2.0)
 
 

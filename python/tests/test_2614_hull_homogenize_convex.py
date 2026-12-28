@@ -119,20 +119,6 @@ def test_flag_on_homogenizes_a_lowering_that_is_not_convex(monkeypatch, name):
     assert G._HULL_CONVEX_STATS["convex_rows"] == before["convex_rows"] + 1
 
 
-def test_flag_on_keeps_a_convex_lowering_and_its_route(monkeypatch):
-    monkeypatch.setenv(FLAG, "1")
-    before = dict(G._HULL_CONVEX_STATS)
-    (row,) = _nonlinear_rows(reformulate_gdp(_model("two_linear"), "hull"))
-    assert "/" in str(row.body)
-    assert G._HULL_CONVEX_STATS["kept_convex"] == before["kept_convex"] + 1
-    assert G._HULL_CONVEX_STATS["convex_rows"] == before["convex_rows"]
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        r = _model("two_linear").solve(gdp_method="hull", time_limit=60)
-    assert r.status == "optimal"
-    assert "nlp-bb" in (r.algorithm_route or ""), r.algorithm_route
-
-
 @pytest.mark.parametrize("name", KERNEL)
 def test_the_row_is_exact_at_integer_points_and_relaxes_the_hull(monkeypatch, name):
     monkeypatch.setenv(FLAG, "1")

@@ -56,6 +56,11 @@ class _Boxes:
 def native_milp(monkeypatch):
     # The pure-Rust MILP engine (the native search with strong branching), not HiGHS.
     monkeypatch.setenv("DISCOPT_LP_MILP_BACKEND", "rust")
+    # The debugger's node checkpoints are the Python-driven native MILP's; step the
+    # Rust solver aside so the solve runs it.
+    from discopt import solver
+
+    monkeypatch.setattr(solver, "_crate_declines", lambda options: "a test of the Python routes")
 
 
 def test_committed_children_report_their_own_box(native_milp, monkeypatch):

@@ -41,12 +41,10 @@ def test_a_row_over_a_power_and_its_own_column_is_admitted(monkeypatch, name):
 
 
 @pytest.mark.parametrize("name", list(TERMS))
-@pytest.mark.usefixtures("python_routes")
 def test_the_kernel_certifies_the_optimum(monkeypatch, name):
     monkeypatch.delenv(ROWS_FLAG, raising=False)
     monkeypatch.setenv("DISCOPT_PRESOLVE_APPLY", "0")
     got = _power_model(TERMS[name]).solve(time_limit=30)
-    assert got.algorithm_route.startswith("native-spatial"), got.algorithm_route
     assert got.gap_certified, (got.status, got.bound, got.objective)
     # The optimum by a fine scan: the objective is linear in y, so y is at a bound.
     x = np.linspace(1, 4, 300_001)

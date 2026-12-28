@@ -71,6 +71,7 @@ def test_scan_answer_unchanged_with_time_to_spare(scan):
     assert scan(m, time.perf_counter() + 3600.0) == scan(m)
 
 
+@pytest.mark.usefixtures("python_routes")
 def test_unfinished_scan_adopts_nothing_and_the_solve_stands(monkeypatch):
     """The reformulation block reads an unfinished scan as "no reform", not a crash."""
     calls = []

@@ -59,7 +59,6 @@ PHASES = [
     "the presolve route",
     "the recentring check",
     "recording the declared model",
-    "the convex kernel",
     "building the point check",
     "the domain check",
     "the declared-box check",
@@ -168,6 +167,14 @@ def test_what_the_crate_found_is_not_lost(found, monkeypatch):
         assert r.wall_time == pytest.approx(r.rust_time + r.python_time)
 
 
+def _crate_or_python_tree(crate, monkeypatch):
+    """``"1"``: the default (the Rust crate is asked); ``"0"``: it steps aside."""
+    if crate == "0":
+        monkeypatch.setattr(
+            _solver, "_crate_declines", lambda options: "a test of the Python routes"
+        )
+
+
 #: The phases that walk every row, by whether the Rust crate is asked first.
 _WALKS = {
     "1": ["the set-up", "validating the model", "the look at the model for the Rust crate"],
@@ -181,9 +188,7 @@ _WALKS = {
 def test_a_walk_stops_in_the_middle(crate, phase, monkeypatch):
     """Each walk looks at the clock at least once a row, so a large model does not have to
     reach the end of one. Counted, not timed: the same on any machine."""
-    monkeypatch.setenv("DISCOPT_SPATIAL_CRATE", crate)
-    for other in ("CONTINUOUS", "GEOMETRIC"):  # they would answer before the walk
-        monkeypatch.setenv(f"DISCOPT_{other}_CRATE", "0")
+    _crate_or_python_tree(crate, monkeypatch)
     rows = 60
     for name in _POINTS_BEFORE["the search"]:
         monkeypatch.setattr(*name, lambda *a, **k: None)
@@ -206,7 +211,7 @@ def test_a_walk_stops_in_the_middle(crate, phase, monkeypatch):
 def test_a_large_model_stops_soon_after_its_limit(crate, monkeypatch):
     """Against the same solve with the clock off, which walks the whole model. The limit is
     over before anything could be found, however fast the machine is."""
-    monkeypatch.setenv("DISCOPT_SPATIAL_CRATE", crate)
+    _crate_or_python_tree(crate, monkeypatch)
     models = [_chain(8000) for _ in range(6)]
     took = {"off": np.inf, "on": np.inf}
     for i, m in enumerate(models):
