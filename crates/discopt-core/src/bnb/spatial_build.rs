@@ -950,11 +950,32 @@ pub(super) fn iv_mul(a: Iv, b: Iv) -> Iv {
 
 /// `a ^ n` for `0 <= n <= POW_LOOP_MAX`.
 fn iv_pow(a: Iv, n: i32) -> Iv {
+    // Only where 0 is inside does it matter.
+    let own = a.0 > 0.0 || a.1 < 0.0 || crate::bnb::mccormick_patch::power_range_enabled();
+    iv_pow_of(a, n, own)
+}
+
+/// [`iv_pow`], for `own` the range of the power and not of the product of its factors.
+fn iv_pow_of(a: Iv, n: i32, own: bool) -> Iv {
     if n == 0 {
         return (1.0, 1.0);
     }
     if n != 2 {
-        return (1..n).fold(a, |r, _| iv_mul(r, a));
+        if a.0.is_nan() || a.1.is_nan() {
+            return EVERYTHING;
+        }
+        // Not the product of `n` intervals where 0 is inside, which has `[-3, 3]^4` in
+        // `[-81, 81]`: a term over variables without bounds had no lower bound at all then.
+        let of = |a: Iv| (1..n).fold(a, |r, _| iv_mul(r, a));
+        if !own {
+            return of(a);
+        }
+        if n % 2 == 1 {
+            return (of((a.0, a.0)).0, of((a.1, a.1)).1);
+        }
+        let (lo, hi) = of(a);
+        let holds_zero = a.0 <= 0.0 && a.1 >= 0.0;
+        return (if holds_zero { 0.0 } else { lo.max(0.0) }, hi);
     }
     let (l2, h2) = (a.0 * a.0, a.1 * a.1);
     let lo = if a.0 <= 0.0 && a.1 >= 0.0 {
@@ -1308,7 +1329,8 @@ impl Lift<'_, '_> {
     /// So does a sum that several functions with a pole have as argument (`x / u` with
     /// `log(u)`, or with `1 / u^2`), on every box as Python's columns must not depend on it:
     /// what one of them proves of the sign of `u` is lost to the others while no column holds
-    /// it.
+    /// it. That of one shifted variable is no exception: the pole of `3 x - 0.7` is no number, so
+    /// no split of `x` has it at its end.
     fn off_the_pole(
         &mut self,
         node: NodeId,
@@ -1316,7 +1338,8 @@ impl Lift<'_, '_> {
         form: Rc<Form>,
     ) -> Result<(Rc<Form>, Iv), BuildRefusal> {
         let whole = self.bounds(node);
-        let own = has_pole(atom) && form.terms.len() >= 2 && self.met_twice.contains(&node);
+        let sum = form.terms.len() >= 2 || form.cst != 0.0;
+        let own = has_pole(atom) && sum && self.met_twice.contains(&node);
         let range = match self.narrowed(node, atom, whole) {
             Some(range) => range,
             None if own => whole,
@@ -2420,7 +2443,7 @@ fn long_products_share() -> bool {
 /// gives each quotient a reciprocal of its own. With their own columns a relaxation satisfies
 /// `x / u <= 0.7` with `u > 0` and `y / u >= 0.1` with `u < 0` in one point, and no split of
 /// `x`, `y` or either reciprocal ends that. The same switch as in Python (without the prefix
-/// `DISCOPT_KERNEL_`, which keeps a solve from the crate); performance-plan section 279 has
+/// `DISCOPT_KERNEL_`, which keeps a solve from the crate); performance-plan section 281 has
 /// the measurement.
 fn poles_share() -> bool {
     static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -3231,6 +3254,53 @@ mod tests {
             }
         }
         assert!(compared > 3000, "{compared}");
+    }
+
+    /// The ends of a power are its values at an end of the box or at 0, up to rounding.
+    #[test]
+    fn a_whole_power_has_its_own_range() {
+        let inf = f64::INFINITY;
+        let boxes = [
+            (-3.0, 3.0),
+            (-2.0, 3.0),
+            (-3.0, 0.5),
+            (-inf, 2.0),
+            (-inf, inf),
+            (0.1, 7.0),
+            (-7.0, -0.1),
+            (0.0, 2.0),
+            (-2.0, 0.0),
+            (-1e-200, 1e-200),
+            (-1e200, 1e-3),
+        ];
+        let mut compared = 0;
+        for (lo, hi) in boxes {
+            for n in [2, 3, 4, 5, 6, 7, 8, 40] {
+                let (a, b) = (f64::powi(lo, n), f64::powi(hi, n));
+                let holds_zero = n % 2 == 0 && lo <= 0.0 && hi >= 0.0;
+                let least = if holds_zero { 0.0 } else { a.min(b) };
+                let (l, h) = iv_power((lo, hi), f64::from(n));
+                let near = |v: f64, w: f64| v == w || (v - w).abs() <= 1e-13 * w.abs() + 1e-300;
+                let largest = |v: f64| v.clamp(-f64::MAX, f64::MAX); // rounded inwards of inf
+                let told = format!("[{lo}, {hi}]^{n}: [{l}, {h}] for [{least}, {}]", a.max(b));
+                assert!(l <= least && a.max(b) <= h, "{told}");
+                assert!(near(largest(l), largest(least)), "{told}");
+                assert!(near(largest(h), largest(a.max(b))), "{told}");
+                compared += 1;
+            }
+        }
+        assert_eq!(compared, 88);
+
+        // `DISCOPT_POWER_RANGE=0`: that of the product.
+        for (n, lo, hi) in [(3, -18.0, 27.0), (4, -54.0, 81.0), (2, 0.0, 9.0)] {
+            let (l, h) = iv_pow_of((-2.0, 3.0), n, false);
+            assert!(l <= lo && hi <= h && (l - lo).abs() + (h - hi).abs() < 1e-12);
+        }
+        for a in [(0.1, 7.0), (-7.0, -0.1)] {
+            for n in 1..=8 {
+                assert_eq!(iv_pow_of(a, n, false), iv_pow_of(a, n, true), "{a:?}^{n}");
+            }
+        }
     }
 
     #[test]

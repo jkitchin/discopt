@@ -117,7 +117,7 @@ def test_hda_root_bound_is_not_the_loose_safe_bound(monkeypatch, request):
     # The filter's subject is a loose LP, and distributed products (default ON since
     # #2896) remove it here: both arms certify -7062.85, see
     # ``test_distributed_products_keep_the_hda_root_tight``. So do shared reciprocals (default
-    # ON, performance-plan section 279): with them the unfiltered LP does not fail in this
+    # ON, performance-plan section 281): with them the unfiltered LP does not fail in this
     # configuration either, and both arms certify -7062.8513.
     monkeypatch.setenv("DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS", "0")
     monkeypatch.setenv("DISCOPT_SHARED_POLES", "0")

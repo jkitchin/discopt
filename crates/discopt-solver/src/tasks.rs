@@ -107,8 +107,8 @@ impl Model {
     /// The multipliers at the point of `at`, an outcome of this model as it is now.
     ///
     /// A linear model takes them from the LP that is left with the integers fixed, a
-    /// nonlinear one from the local solver started at the point. Where they are not
-    /// unique these are some of them.
+    /// nonlinear one from the local solver started at the point, and held there where it
+    /// would go on to another solution. Where they are not unique these are some of them.
     ///
     /// ```
     /// use discopt_solver::{Model, ObjectiveSense, VarType};
@@ -128,7 +128,7 @@ impl Model {
             Some(found) => found,
             None => self
                 .local(&model)?
-                .multipliers(&x[..model.n_vars], &model, time),
+                .multipliers_at(&x[..model.n_vars], &model, time),
         };
         let (rows, reduced) = found.ok_or(ModelError::NoPoint)?;
         let mut out = Multipliers {
@@ -305,15 +305,19 @@ impl Model {
     /// is its last entry (`Infeasible` when there are no more).
     ///
     /// An integer variable needs finite bounds, given or implied. The model is as before
-    /// afterwards.
+    /// afterwards. The option `time_limit` holds for all of the solves together, `max_nodes`
+    /// for each.
     pub fn solve_pool(&mut self, count: usize) -> Result<Vec<Outcome>, ModelError> {
         let first_added = self.constraints.len();
         let edits = self.edits;
+        let begun = Instant::now();
+        let time = self.options.time_limit;
         let mut out: Vec<Outcome> = Vec::new();
         let answer = loop {
             if out.len() == count {
                 break Ok(());
             }
+            self.options.time_limit = time.map(|t| t.saturating_sub(begun.elapsed()));
             match self.solve() {
                 Ok(found) => out.push(found),
                 Err(why) => break Err(why),
@@ -336,6 +340,7 @@ impl Model {
             self.touch(Part::Constraint(slot));
         }
         self.edits = edits;
+        self.options.time_limit = time;
         answer.map(|()| out)
     }
 
@@ -669,6 +674,7 @@ fn sampled(model: &ModelRepr, opts: &SolveOptions, how: &How) -> Result<Solution
         local_improvements: 0,
         local_iterations: 0,
         root_bound: None,
+        root_at: None,
         infeasible_how: None,
         refuted: None,
     })

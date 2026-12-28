@@ -366,12 +366,12 @@ fn same_term(s: &Search) -> Option<Finding> {
         code: "same_term",
         severity: "info",
         message: format!(
-            "The term {} is the furthest from its function in {} of {}, {} off on average. \
+            "The term {} is the furthest from its function in {} of {}, {}. \
              Tighter bounds on {} make its relaxation better.",
             term.text,
             w.first,
             count(nodes, "relaxation"),
-            num(w.mean),
+            w.off(),
             listed(&of)
         ),
         evidence: json!({

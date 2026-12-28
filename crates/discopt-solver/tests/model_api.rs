@@ -1,7 +1,8 @@
 //! The model API against optima worked out by hand and by enumeration.
 
 use discopt_solver::{
-    Expr, Log, Model, ModelError, ObjectiveSense, Outcome, RefusalKind, SolveStatus, Var, VarType,
+    Constr, Expr, Log, Model, ModelError, ObjectiveSense, Outcome, RefusalKind, SolveStatus, Var,
+    VarType,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -848,11 +849,48 @@ fn a_domain_inside_the_box() {
     assert_eq!(m.solve().unwrap().status, SolveStatus::Infeasible);
 }
 
+fn xlogx(t: f64) -> f64 {
+    if t == 0.0 {
+        0.0
+    } else {
+        t * t.ln()
+    }
+}
+
+/// `x ln x` and the relative entropy have a value at 0, where `x * log(x)` has none; a
+/// number in either folds, and `evaluate` reads them all.
+#[test]
+fn entropies_are_closed_at_zero() {
+    let mut m = Model::new();
+    let x = m.add_var(Continuous, 0.0, 1.0).unwrap();
+    let y = m.add_var(Continuous, 0.0, 1.0).unwrap();
+    let whole = m.add_constraint(1.0, x + y, 1.0).unwrap();
+    m.set_objective(Maximize, x.xlogx() + y.xlogx()).unwrap();
+    let s = optimal(&m, 0.0);
+    assert!(s.value(x).unwrap().min(s.value(y).unwrap()) < 1e-3);
+    m.set_objective(Maximize, x.centropy(2.0) + y.xlogx())
+        .unwrap();
+    let s = optimal(&m, 0.0);
+    near(&s, x, 0.0);
+    m.set_bounds(x, 0.0, 0.0).unwrap();
+    m.set_sides(whole, 0.5, 0.5).unwrap();
+    let two = Expr::from(2.0);
+    let numbers = two.clone().xlogx() + two.clone().centropy(4.0) + two.log2();
+    m.set_objective(Minimize, numbers.clone() + y.log2() + y.log10())
+        .unwrap();
+    let want = 1.0 + 0.5f64.log2() + 0.5f64.log10();
+    let s = optimal(&m, want);
+    let read = numbers + x.xlogx() + x.centropy(y) + y.log2() + y.log10();
+    assert!((s.evaluate(&read).unwrap() - want).abs() < 1e-6);
+    assert!(s.evaluate(&(y - 1.0).xlogx()).unwrap().is_nan());
+    assert!(s.evaluate(&y.centropy(x)).unwrap().is_nan());
+}
+
 /// Every function the search relaxes by rule, in a product, against a grid.
 #[test]
 fn each_function_is_solved_to_its_grid_optimum() {
     type F = (&'static str, fn(Expr) -> Expr, fn(f64) -> f64, f64, f64);
-    let cases: [F; 16] = [
+    let cases: [F; 20] = [
         ("tan", Expr::tan, f64::tan, -1.2, 1.3),
         ("asin", Expr::asin, f64::asin, -1.0, 0.9),
         ("acos", Expr::acos, f64::acos, -0.9, 1.0),
@@ -878,6 +916,16 @@ fn each_function_is_solved_to_its_grid_optimum() {
             |t| f64::from(i8::from(t > 0.0) - i8::from(t < 0.0)),
             -1.0,
             2.0,
+        ),
+        ("log2", Expr::log2, f64::log2, 0.2, 4.0),
+        ("log10", Expr::log10, f64::log10, 0.2, 4.0),
+        ("xlogx", Expr::xlogx, xlogx, 0.0, 2.0),
+        (
+            "centropy",
+            |x| x.clone().centropy(3.0 - x),
+            |t| xlogx(t) - t * (3.0 - t).ln(),
+            0.0,
+            2.5,
         ),
         ("max", |x| x.max(0.4), |t| t.max(0.4), -1.0, 2.0),
         (
@@ -1086,4 +1134,330 @@ fn a_bound_that_a_row_just_misses_is_not_optimal() {
             "{s:?}"
         );
     }
+}
+
+/// The largest cosh here is 1e271, and what it rounds off is far more than a turn.
+#[test]
+fn the_sine_of_a_large_number_is_between_minus_one_and_one() {
+    for sense in [ObjectiveSense::Minimize, ObjectiveSense::Maximize] {
+        let mut m = Model::new();
+        let x = m.add_var(VarType::Continuous, 0.0, 5.0).unwrap();
+        m.set_objective(sense, x.pow(4.0).cosh().sin()).unwrap();
+        let s = m.solve().unwrap();
+        let (v, b) = (s.objective.unwrap(), s.bound.unwrap());
+        assert!(v.abs() <= 1.0 && b.abs() <= 1.0 + 1e-9, "{v}, bound {b}");
+        assert!((v.abs() - 1.0).abs() < 1e-3, "{v}");
+    }
+}
+
+/// A grid of 3.3 million points with every row kept has 1.058 as its best. The solver took
+/// 1.4019 for a point where the third row is off by 2.6: the slope of the root is 1e9 there.
+#[test]
+fn a_root_near_zero_buys_no_slack() {
+    let mut m = Model::new();
+    let x = m.add_var(VarType::Continuous, -2.0, 0.0).unwrap();
+    let y = m.add_var(VarType::Continuous, -2.0, 3.0).unwrap();
+    m.set_objective(ObjectiveSense::Maximize, -3.0 * x - 2.5 * y)
+        .unwrap();
+    let row = -3.0 * x - 2.0 * y;
+    m.add_constraint(f64::NEG_INFINITY, row, 1.8193727070786263)
+        .unwrap();
+    let root = ((4.45 * y - 1.5 * y).pow(2.0) - 6.0).sqrt();
+    let row = x + y - 0.39 * (x * y) + 6.0 * root.sin();
+    m.add_constraint(f64::NEG_INFINITY, row, -2.58).unwrap();
+    let row = -1.0 * x.pow(2.0) + 4.21 * (x * y);
+    m.add_constraint(f64::NEG_INFINITY, row, 11.21).unwrap();
+    let s = m.solve().unwrap();
+    let (v, bound) = (s.objective.unwrap(), s.bound.unwrap());
+    assert!((1.058..1.07).contains(&v), "{v}");
+    assert!((v - 1e-9..v + 1e-3).contains(&bound), "{v}, bound {bound}");
+}
+
+/// `(1 - 3 x) y` is never positive in the box, and is so at `y = -2e-12`.
+#[test]
+fn a_logarithm_with_a_value_outside_the_box_only_has_no_point() {
+    let mut m = Model::new();
+    let x = m.add_var(VarType::Continuous, 1.0, 4.0).unwrap();
+    let y = m.add_var(VarType::Continuous, 0.0, 2.0).unwrap();
+    let value = ((1.0 - 3.0 * x) * (4.0 * y)).log();
+    m.set_objective(ObjectiveSense::Minimize, y - x + x * y - value)
+        .unwrap();
+    let row = (0.25 * (4.89 * x)).exp() - 1.82 * x + 4.7 * y;
+    m.add_constraint(34.29903965983885, row, f64::INFINITY)
+        .unwrap();
+    let s = m.solve().unwrap();
+    assert_eq!(s.status, SolveStatus::Infeasible, "{s:?}");
+}
+
+/// `-x y` over `[-1, 0] x [0, 1]` is 0 at best, at every point of two edges. The multipliers
+/// belong to the one that was found: there the slopes of the objective are `-y` and `-x`.
+#[test]
+fn multipliers_are_those_of_the_point_among_many() {
+    for scale in [1.0, 25.0] {
+        let mut m = Model::new();
+        let x = m.add_var(Continuous, -1.0, 0.0).unwrap();
+        let y = m.add_var(Continuous, 0.0, 1.0).unwrap();
+        m.set_objective(Minimize, -scale * (x * y)).unwrap();
+        for start in [(-1.0, 0.0), (-0.25, 0.0), (0.0, 0.75), (0.0, 1.0)] {
+            m.set_start(&[(x, start.0), (y, start.1)]).unwrap();
+            let s = m.solve().unwrap();
+            let (at_x, at_y) = (s.value(x).unwrap(), s.value(y).unwrap());
+            let found = m.multipliers(&s).unwrap();
+            let own = (
+                found.reduced_cost(x).unwrap(),
+                found.reduced_cost(y).unwrap(),
+            );
+            let want = (-scale * at_y, -scale * at_x);
+            let off = (own.0 - want.0).abs().max((own.1 - want.1).abs());
+            assert!(
+                off <= 3e-3 * scale,
+                "{own:?} for {want:?} at ({at_x}, {at_y})"
+            );
+        }
+    }
+}
+
+/// `|x|` is a column of its own to the local solver, free at `x = 0` as nothing there depends
+/// on it, and the reduced cost of `x` was whatever that column was: 92.7 for 0.
+#[test]
+fn multipliers_do_not_come_from_a_kink_nobody_feels() {
+    type Shape = fn(Expr) -> Expr;
+    // At a kink any slope between those of the two sides will do.
+    let shapes: [(Shape, f64, f64); 3] = [
+        (|x| x.clone().abs() * x, 0.0, 0.0),
+        (|x| x.clone().abs() * x.clone() + 3.0 * x, 3.0, 3.0),
+        (|x| x.clone().abs() + x.clone().abs() * x.pow(2.0), 0.0, 1.0),
+    ];
+    for (shape, least, most) in shapes {
+        for (sense, sign) in [(Minimize, 1.0), (Maximize, -1.0)] {
+            let mut m = Model::new();
+            let x = m.add_var(Continuous, 0.0, 1.0).unwrap();
+            m.set_objective(sense, sign * shape(x.into())).unwrap();
+            let s = m.solve().unwrap();
+            assert!(s.value(x).unwrap().abs() < 1e-3);
+            let found = sign * m.multipliers(&s).unwrap().reduced_cost(x).unwrap();
+            assert!(
+                (least - 2e-2..=most + 2e-2).contains(&found),
+                "{found} for {least} to {most}"
+            );
+        }
+    }
+}
+
+/// A million points, one solve each: without a common limit this takes hours.
+#[test]
+fn the_time_limit_holds_for_a_whole_pool() {
+    let mut m = Model::new();
+    let x = m.add_vars(Integer, 0.0, 9.0, &[6]).unwrap();
+    m.set_objective(Minimize, x.iter().map(|&x| 1.0 * x).sum::<Expr>())
+        .unwrap();
+    m.set_option("time_limit", 0.5).unwrap();
+    let begun = std::time::Instant::now();
+    let pool = m.solve_pool(1_000_000).unwrap();
+    assert!(
+        begun.elapsed().as_secs_f64() < 10.0,
+        "{:?}",
+        begun.elapsed()
+    );
+    let (last, rest) = pool.split_last().unwrap();
+    assert_eq!(last.status, SolveStatus::TimeLimit);
+    assert!(rest.iter().all(|s| s.status == SolveStatus::Optimal));
+    // The limit is the caller's again, and no constraint is left behind.
+    assert_eq!(m.solve().unwrap().objective, Some(0.0));
+}
+
+/// A cut is derived on columns shifted by their bounds. Two of these are 1e9 and one is
+/// infinite: the shifts' rounding stayed in the cut, a restart rounded it to integers, and
+/// the solve proved 452.
+#[test]
+fn large_bounds_keep_the_optimum() {
+    let mut m = Model::new();
+    let boxes = [
+        (0.0, INF),
+        (-INF, 1e6),
+        (0.0, INF),
+        (1.0, 1e9),
+        (1.0, 50.0),
+        (0.0, 1e9),
+        (1.0, 1000.0),
+    ];
+    let x: Vec<Var> = boxes
+        .iter()
+        .map(|&(l, u)| m.add_var(Integer, l, u).unwrap())
+        .collect();
+    let row = |c: [f64; 7]| x.iter().zip(c).map(|(&x, c)| c * x).sum::<Expr>();
+    m.add_constraint(
+        -273.0,
+        row([-5.0, 11.0, 13.0, 0.0, 0.0, 101.0, -5.0]),
+        -273.0,
+    )
+    .unwrap();
+    m.add_constraint(
+        -264.0,
+        row([10.0, 0.0, 17.0, -9.0, 13.0, 0.0, 13.0]),
+        -262.0,
+    )
+    .unwrap();
+    m.add_constraint(-191.5, 1.0 * x[5], 24.5).unwrap();
+    m.set_objective(Minimize, row([3.0, -8.0, -1.0, 6.0, 6.0, 9.0, 7.0]))
+        .unwrap();
+    let s = optimal(&m, 430.0);
+    for (&x, v) in x.iter().zip([1.0, -23.0, 0.0, 36.0, 1.0, 0.0, 3.0]) {
+        near(&s, x, v);
+    }
+}
+
+/// Convex models over variables without bounds had their optimum at once and no bound of it,
+/// however long they ran: a slope with a rounding error is no tangent on such a variable.
+#[test]
+fn convex_models_without_bounds_are_certified() {
+    let free = |m: &mut Model| m.add_var(Continuous, -INF, INF).unwrap();
+    let solved = |mut m: Model, objective: Expr, want: f64| {
+        m.set_objective(Minimize, objective).unwrap();
+        m.set_option("max_nodes", 2000).unwrap();
+        let s = optimal(&m, want);
+        let bound = s.bound.expect("a bound");
+        assert!((bound - want).abs() < 1e-3, "{bound} for {want}");
+    };
+
+    let mut m = Model::new();
+    let (x, y) = (free(&mut m), free(&mut m));
+    solved(m, (x + y).pow(2.0) + y.pow(2.0) - x - y, -0.25);
+
+    let mut m = Model::new();
+    let (x, y) = (free(&mut m), free(&mut m));
+    let bent = (x + y).exp() + (x - y).pow(2.0) - x;
+    // `u = x + y`, `v = x - y`: `exp(u) - u / 2` and `v^2 - v / 2`.
+    let want = 0.5 - 0.5 * 0.5f64.ln() - 1.0 / 16.0;
+    solved(m, bent, want);
+
+    // Every `x = 3 y + 4` is optimal: no box holds those.
+    let mut m = Model::new();
+    let (x, y) = (free(&mut m), free(&mut m));
+    solved(m, (x - 3.0 * y - 4.0).pow(4.0), 0.0);
+
+    // With a row that holds, and a variable that only the row bounds.
+    let mut m = Model::new();
+    let (x, y, t) = (free(&mut m), free(&mut m), free(&mut m));
+    let square = (x - 2.0 * y).pow(2.0) + (x + y - 3.0).pow(2.0);
+    m.add_constraint(-INF, square - t, 0.0).unwrap();
+    m.add_constraint(-INF, x + y, 1.0).unwrap();
+    solved(m, 1.0 * t, 4.0);
+
+    // With an integer.
+    let mut m = Model::new();
+    let (x, y) = (free(&mut m), free(&mut m));
+    let k = m.add_var(Integer, -3.0, 3.0).unwrap();
+    let square = (x + y - k).pow(2.0) + (x - y).pow(2.0) + (2.0 * k - 2.6).pow(2.0) + x;
+    // `x + y = k - 1/4` and `x - y = -1/4` leave `k / 2 - 1/8`, and `k` is 1.
+    solved(m, square, 0.735);
+}
+
+/// `x` falls without end. A row with a coefficient below 1 on it gave the relaxation a bound
+/// near -1e20, and the models were "optimal" there.
+#[test]
+fn a_model_without_a_least_value_has_no_bound() {
+    for case in 0..12 {
+        let mut m = Model::new();
+        let x = m.add_var(Continuous, -INF, 4.0).unwrap();
+        let y = m
+            .add_var(Continuous, if case % 4 < 2 { -3.0 } else { -INF }, 4.0)
+            .unwrap();
+        let bent = |k: i32| match k {
+            0 => y.exp(),
+            _ => (y - 1.0).pow(2.0),
+        };
+        // From 4 on with an integer, from 8 on one that is unbounded too.
+        let least = if case < 8 { 0.0 } else { -INF };
+        let k = if case < 4 { Continuous } else { Integer };
+        let k = m.add_var(k, least, 3.0).unwrap();
+        m.add_constraint(-INF, bent(0) + 0.25 * x - 1.5 * k, 4.0)
+            .unwrap();
+        m.set_objective(Minimize, 0.5 * x + 0.75 * k + bent(case % 2))
+            .unwrap();
+        m.set_option("max_nodes", 500).unwrap();
+        let s = m.solve().unwrap();
+        assert_ne!(s.status, SolveStatus::Optimal, "{case}: {s:?}");
+        assert_ne!(s.status, SolveStatus::Infeasible, "{case}: {s:?}");
+        assert!(s.bound.is_none(), "{case}: {s:?}");
+    }
+}
+
+/// The rates of `m` at its solution `s` as the objective of nearby models has them: every
+/// multiplier lies between the slopes to both sides, `slopes` per constraint.
+fn rates_within(m: &Model, s: &Outcome, rows: &[Constr], slopes: &[(f64, f64)]) {
+    let found = m.multipliers(s).unwrap();
+    for (k, (&c, &(least, most))) in rows.iter().zip(slopes).enumerate() {
+        let y = found.dual(c).unwrap();
+        let tol = 1e-3 * (1.0 + y.abs());
+        assert!(
+            least - tol <= y && y <= most + tol,
+            "constraint {k}: {y} is not in {least} to {most}"
+        );
+    }
+}
+
+/// `-4 y = 2` fixes `y`, the last constraint then holds with equality for `x = 0` alone, with
+/// no slope in `x`: its multiplier and that of the first have no limit. They were `3e8` and
+/// `-1.7e8`, and those that are unique 23 % too large.
+#[test]
+fn multipliers_without_a_limit_leave_the_others_right() {
+    let mut m = Model::new();
+    let x = m.add_var(Continuous, -INF, 0.0).unwrap();
+    let y = m.add_var(Continuous, -1.0, 0.0).unwrap();
+    let sq = |e: Expr| e.pow(2.0);
+    let rows = [
+        m.add_constraint(2.0, -4.0 * y, 2.0),
+        m.add_constraint(-INF, sq(1.0 * y) + 3.0 * x + 4.0 * y, -1.75),
+        m.add_constraint(-INF, sq(2.0 * y) + 0.5 * x, 1.25),
+        m.add_constraint(-INF, sq(1.0 * x) + 1.0 * x, 1.25),
+        m.add_constraint(-INF, sq(-0.25 * x) - 7.0 * y, 3.5),
+    ]
+    .map(Result::unwrap);
+    let objective = -4.0 * x + y + sq(-0.25 * y - 2.0) + 2.0 * sq(-0.5 * y + 1.0);
+    m.set_objective(Minimize, objective).unwrap();
+    let s = optimal(&m, 6.140625);
+    // By hand: at `y` the objective is `6.140625 - 4 x`, and `x <= 0` as `y^2 + 4 y = -1.75`.
+    let free = (-4.0 / 3.0, 0.0);
+    rates_within(
+        &m,
+        &s,
+        &rows,
+        &[(-0.86, INF), free, (0.0, 0.0), (0.0, 0.0), (-INF, 0.0)],
+    );
+    let r = m.multipliers(&s).unwrap();
+    let (rx, y1) = (r.reduced_cost(x).unwrap(), r.dual(rows[1]).unwrap());
+    // What balances: `-4 = 3 y1 + rx`.
+    assert!(
+        (3.0 * y1 + rx + 4.0).abs() < 1e-3 && rx <= 1e-6,
+        "{y1} {rx}"
+    );
+}
+
+/// The first point of a model without a least value may lie past 1e20, the infinity of the LP.
+/// The box of the points as good as that one was `[-1e20, -8.6e23]` there, and the LP empty.
+#[test]
+fn a_point_past_the_lp_infinity_is_no_box() {
+    let mut m = Model::new();
+    let x = m.add_var(Continuous, -INF, INF).unwrap();
+    let y = m.add_var(Continuous, -INF, -1.0).unwrap();
+    m.add_constraint(-INF, x + y + x.exp(), -1.0).unwrap();
+    m.set_objective(Minimize, 1.0 * x).unwrap();
+    m.set_option("max_nodes", 200).unwrap();
+    let s = m.solve().unwrap();
+    eprintln!("{s:?}");
+    let claims = [SolveStatus::Optimal, SolveStatus::Infeasible];
+    assert!(!claims.contains(&s.status) && s.bound.is_none(), "{s:?}");
+
+    // `x <= -1e22`, by the rows.
+    let mut m = Model::new();
+    let x = m.add_var(Continuous, -INF, INF).unwrap();
+    let y = m.add_var(Continuous, -1.0, 1.0).unwrap();
+    m.add_constraint(-INF, 1e-12 * x + y, -1e10).unwrap();
+    m.set_objective(Minimize, (y - 0.3).pow(2.0)).unwrap();
+    let refused = m.solve().unwrap_err();
+    assert!(
+        format!("{refused:?}").contains("PastSentinel"),
+        "{refused:?}"
+    );
 }

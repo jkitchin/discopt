@@ -21,10 +21,10 @@
 //! hash tree whose iteration order is not reproduced here (insertion order is), so
 //! `getBestVub`/`getBestVlb` can break exact ties differently.
 
-use super::cdouble::CDouble;
+use super::cdouble::{CDouble, ROUNDING_DROPPED};
 use super::domain::{is_noise_coef, OpenNodeCounts};
 use super::stdalgo::partition;
-use super::transformed_lp::{VarBound, VbEntry};
+use super::transformed_lp::{highs_drops, VarBound, VbEntry};
 
 const INF: f64 = f64::INFINITY;
 const K_HIGHS_TINY: f64 = 1e-14;
@@ -74,6 +74,38 @@ pub(crate) fn strengthen(vb: &mut VarBound, multiplier: f64) {
     let fj = -multiplier * vb.coef - downaj;
     vb.constant = multiplier * downrhs;
     vb.coef = -multiplier * (downaj + (fj - f0).max(0.0) / (1.0 - f0));
+}
+
+/// `coef * y + constant` as `f64`s, rounded so that it still bounds the column at `y = 0` and
+/// at `y = 1`: up for a VUB (`upper`), down for a VLB, and nearest, as HiGHS does, where that
+/// is off by no more than [`ROUNDING_DROPPED`]. `x <= (3.3 - 1e9) y + 1e9` is `x <= 3.3` at
+/// `y = 1`, and the coefficient's nearest `f64` can miss that by `6e-8`.
+fn outward(coef: CDouble, constant: CDouble, upper: bool) -> (f64, f64) {
+    let (mut c0, mut c1) = (constant.to_f64(), coef.to_f64());
+    if highs_drops() {
+        return (c1, c0);
+    }
+    let short = |exact: CDouble, have: CDouble| {
+        let d = (exact - have).to_f64();
+        (if upper { d } else { -d }) > ROUNDING_DROPPED
+    };
+    let step = |v: f64| if upper { v.next_up() } else { v.next_down() };
+    if short(constant, CDouble::new(c0)) {
+        c0 = step(c0);
+    }
+    if short(coef + constant, CDouble::new(c0) + c1) {
+        c1 = step(c1);
+    }
+    (c1, c0)
+}
+
+/// `a / v`, with HiGHS's rounding of `a` only for the replays.
+fn quotient(a: CDouble, v: f64) -> CDouble {
+    if highs_drops() {
+        CDouble::new(a.to_f64() / v)
+    } else {
+        a / v
+    }
 }
 
 impl VarBoundStore {
@@ -202,7 +234,7 @@ impl VarBoundStore {
         inds: &[i32],
         vals: &[f64],
         complementation: &[i8],
-        rhs: f64,
+        rhs: CDouble,
     ) {
         let feastol = self.feastol;
         let mut perm: Vec<usize> = (0..inds.len()).collect();
@@ -213,7 +245,7 @@ impl VarBoundStore {
         }
         for i in 0..nbin {
             let bincol = inds[perm[i]];
-            let impliedub = CDouble::new(rhs) - vals[perm[i]];
+            let impliedub = rhs - vals[perm[i]];
             if self.too_many() {
                 break;
             }
@@ -238,10 +270,12 @@ impl VarBoundStore {
                     };
                     if complementation[perm[j]] == -1 {
                         constant -= d.ub[col];
-                        self.add_vlb(d, col, bincol, -coef.to_f64(), -constant.to_f64());
+                        let (coef, constant) = outward(-coef, -constant, false);
+                        self.add_vlb(d, col, bincol, coef, constant);
                     } else {
                         constant += d.lb[col];
-                        self.add_vub(d, col, bincol, coef.to_f64(), constant.to_f64());
+                        let (coef, constant) = outward(coef, constant, true);
+                        self.add_vub(d, col, bincol, coef, constant);
                     }
                 }
             }
@@ -263,7 +297,7 @@ impl VarBoundStore {
             if direction * bound == INF {
                 continue;
             }
-            let mut rhs = direction * bound;
+            let mut rhs = CDouble::new(direction * bound);
             let (mut ci, mut cv, mut cc) = (Vec::new(), Vec::new(), Vec::new());
             let mut freevar = false;
             let mut nbin = 0usize;
@@ -284,7 +318,7 @@ impl VarBoundStore {
                     cv.push(-val);
                     ci.push(col);
                     cc.push(-1i8);
-                    rhs -= val * d.ub[c];
+                    rhs -= CDouble::prod(val, d.ub[c]);
                 } else {
                     if d.lb[c] == -INF {
                         freevar = true;
@@ -293,7 +327,7 @@ impl VarBoundStore {
                     cv.push(val);
                     ci.push(col);
                     cc.push(1i8);
-                    rhs -= val * d.lb[c];
+                    rhs -= CDouble::prod(val, d.lb[c]);
                 }
             }
             if !freevar && nbin != 0 {
@@ -316,12 +350,12 @@ impl VarBoundStore {
                 if d.lb[c] == -INF {
                     return;
                 }
-                minact += v * d.lb[c];
+                minact += CDouble::prod(v, d.lb[c]);
             } else {
                 if d.ub[c] == INF {
                     return;
                 }
-                minact += v * d.ub[c];
+                minact += CDouble::prod(v, d.ub[c]);
             }
         }
         if rhs - minact < 0.0 {
@@ -348,35 +382,39 @@ impl VarBoundStore {
                     continue;
                 }
                 if vj > 0.0 {
-                    let mut implcolub = (implied_activity + vj * d.lb[col]).to_f64() / vj;
+                    let own = CDouble::prod(vj, d.lb[col]);
+                    let mut implcolub = quotient(implied_activity + own, vj);
                     if d.is_int[col] {
-                        implcolub = (implcolub + feastol).floor();
+                        implcolub = CDouble::new((implcolub.to_f64() + feastol).floor());
                     }
                     if implcolub < d.ub[col] - feastol {
-                        let (coef, constant) = if vals[perm[i]] < 0.0 {
-                            (d.ub[col] - implcolub, implcolub)
+                        let (at0, at1) = if vals[perm[i]] < 0.0 {
+                            (implcolub, CDouble::new(d.ub[col]))
                         } else {
                             if d.ub[col] == INF {
                                 continue;
                             }
-                            (implcolub - d.ub[col], d.ub[col])
+                            (CDouble::new(d.ub[col]), implcolub)
                         };
+                        let (coef, constant) = outward(at1 - at0, at0, true);
                         self.add_vub(d, col, bincol, coef, constant);
                     }
                 } else {
-                    let mut implcollb = (implied_activity + vj * d.ub[col]).to_f64() / vj;
+                    let own = CDouble::prod(vj, d.ub[col]);
+                    let mut implcollb = quotient(implied_activity + own, vj);
                     if d.is_int[col] {
-                        implcollb = (implcollb - feastol).ceil();
+                        implcollb = CDouble::new((implcollb.to_f64() - feastol).ceil());
                     }
                     if implcollb > d.lb[col] + feastol {
-                        let (coef, constant) = if vals[perm[i]] < 0.0 {
-                            (d.lb[col] - implcollb, implcollb)
+                        let (at0, at1) = if vals[perm[i]] < 0.0 {
+                            (implcollb, CDouble::new(d.lb[col]))
                         } else {
                             if d.lb[col] == -INF {
                                 continue;
                             }
-                            (implcollb - d.lb[col], d.lb[col])
+                            (CDouble::new(d.lb[col]), implcollb)
                         };
+                        let (coef, constant) = outward(at1 - at0, at0, false);
                         self.add_vlb(d, col, bincol, coef, constant);
                     }
                 }
@@ -446,6 +484,85 @@ mod tests {
             }
         }
         assert_eq!(checked, 8);
+    }
+
+    /// The furthest any variable bound of random rows `a0 y0 + a1 y1 + a x <= up` lies inside
+    /// the row's own bound on `x`, with `y0` at 0 or 1, `y1` where it helps most and `x` in a
+    /// box with ends up to 4e9; and the bounds checked.
+    fn furthest_inside(highs: bool) -> (f64, usize) {
+        super::super::transformed_lp::HIGHS_DROPS.with(|c| c.set(highs));
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut int = |lo: i64, hi: i64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (lo + (state % (hi - lo + 1) as u64) as i64) as f64
+        };
+        let (mut worst, mut checked) = (0.0f64, 0usize);
+        for k in 0..20_000 {
+            let far = int(1_000_000, 4_000_000_000);
+            let (lb, ub) = if k % 2 == 0 { (0.0, far) } else { (-far, 40.0) };
+            let (lb, ub) = ([0.0, 0.0, lb], [1.0, 1.0, ub]);
+            let is_int = [true, true, false];
+            let d = Domain {
+                lb: &lb,
+                ub: &ub,
+                is_int: &is_int,
+            };
+            let mut nz = |hi: i64| int(1, hi) * if int(0, 1) == 0.0 { 1.0 } else { -1.0 };
+            let a = nz(40) / 7.0;
+            // The first makes `x`'s large end the row's own at one value of `y0`.
+            let a0 = if k % 3 == 0 { nz(9) } else { nz(40) * 2.5e7 };
+            let vals = [a0, nz(9) / 3.0, a];
+            let up = int(-90, 90) / 7.0 + if k % 5 == 0 { a * far } else { 0.0 };
+            let mut store = VarBoundStore::new(3, 1e-6);
+            if k % 4 < 2 {
+                store.extract_from_cut(&d, &[0, 1, 2], &vals, up);
+            } else {
+                store.extract_from_model_row(&d, &[0, 1, 2], &vals, -INF, up, 1e-9);
+            }
+            for e in store.vubs(2).into_iter().chain(store.vlbs(2)) {
+                for y in [0.0, 1.0] {
+                    let side = CDouble::new(up)
+                        - vals[e.col as usize] * y
+                        - vals[1 - e.col as usize].min(0.0);
+                    let row = side / a;
+                    let bound = CDouble::new(e.vb.coef) * y + e.vb.constant;
+                    let inside = if a > 0.0 {
+                        (if row > ub[2] {
+                            CDouble::new(ub[2])
+                        } else {
+                            row
+                        }) - bound
+                    } else {
+                        bound
+                            - if row < lb[2] {
+                                CDouble::new(lb[2])
+                            } else {
+                                row
+                            }
+                    };
+                    worst = worst.max(inside.to_f64());
+                    checked += 1;
+                }
+            }
+        }
+        super::super::transformed_lp::HIGHS_DROPS.with(|c| c.set(false));
+        (worst, checked)
+    }
+
+    /// `x <= (3.3 - 1e9) y + 1e9`: the rounding of the large end stays at `y = 1`, where `x`
+    /// is small.
+    #[test]
+    fn a_large_end_does_not_round_a_variable_bound_inward() {
+        let ((highs, _), (ours, checked)) = (furthest_inside(true), furthest_inside(false));
+        eprintln!("HiGHS {highs:e}, here {ours:e} over {checked} checks");
+        assert!(checked > 5_000, "{checked}");
+        assert!(
+            highs > 1e-8,
+            "probe: HiGHS's arithmetic is off by {highs:e} only"
+        );
+        assert!(ours <= 1e-9, "a variable bound is {ours:e} inside its row");
     }
 
     /// Every derived bound must hold at every integer point of a small box that

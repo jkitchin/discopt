@@ -97,6 +97,46 @@ def test_the_callback_fires_at_spatial_nodes_with_each_node_s_own_box():
     assert strict_subboxes >= 2, f"only {strict_subboxes} boxes were strict subboxes"
 
 
+def test_the_callback_keeps_a_convex_minlp_off_the_route_without_nodes():
+    """A convex MINLP goes to outer approximation, which has no cut hook: the callback was
+    never called, and nothing said so."""
+    m = dm.Model("convex")
+    x = m.continuous("x", 3, lb=0, ub=10)
+    y = m.integer("y", 3, lb=0, ub=5)
+    m.minimize(sum((x[i] - 1.3 * i - 0.4) ** 2 + (y[i] - 0.5 * i - 0.7) ** 2 for i in range(3)))
+    m.subject_to(dm.exp(x[0]) + y[1] <= 9)
+    m.subject_to(x[0] + x[1] + y[2] >= 4.3)
+    calls = []
+    result = m.solve(cut_callback=lambda ctx, model: calls.append(ctx) or [])
+    assert calls
+    assert result.status == "optimal"
+    assert result.objective == pytest.approx(0.24, abs=1e-5)
+
+
+@pytest.mark.parametrize("name", ["cut_callback", "node_callback"])
+def test_a_callback_keeps_a_convex_miqp_off_the_engine_without_one(name):
+    """The convex MIQP engine has no callbacks either, and dropped these two in silence."""
+
+    def model():
+        m = dm.Model("miqp")
+        x = m.integer("x", 3, lb=0, ub=5)
+        y = m.continuous("y", lb=0, ub=9)
+        gaps = sum((x[i] - 1.5 * i - 0.6) ** 2 for i in range(3))
+        m.minimize(gaps + (y - x[0]) ** 2 - y)
+        m.subject_to(dm.sum(x) + y >= 6.3)
+        m.subject_to(3 * x[0] + 2 * x[1] + y <= 11)
+        return m
+
+    plain = model().solve(solver="bb")
+    assert plain.algorithm_route.startswith("miqp-bb")
+    assert plain.node_count > 1
+    calls = []
+    seen = model().solve(solver="bb", **{name: lambda ctx, model: calls.append(ctx) or []})
+    assert calls
+    assert plain.status == seen.status == "optimal"
+    assert seen.objective == pytest.approx(plain.objective, abs=1e-4)
+
+
 def test_an_accepted_cut_reaches_the_pool_the_node_relaxations_use():
     """The proof that acceptance is not just bookkeeping.
 

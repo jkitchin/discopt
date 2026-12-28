@@ -576,3 +576,17 @@ def test_no_rust_read_is_left_unclassified(rust_sites):
         "the consumer shape (and add a snippet to RUST_SNIPPETS), or spell the read in "
         "one of the shapes it knows."
     )
+
+
+def test_a_brace_in_a_literal_ends_no_test_module():
+    """It ended one early, and the reads of the tests after it counted as gates."""
+    src = (
+        "#[cfg(test)]\nmod tests {\n"
+        '    const OPEN: &str = "{\\"cmd\\": "; const END: char = \'}\';\n'
+        '    const RAW: &str = r#"}"}"#;\n'
+        '    fn f() { std::env::var("DISCOPT_IN_A_TEST").ok(); }\n'
+        '}\nfn g() { std::env::var("DISCOPT_A_GATE").ok(); }\n'
+    )
+    text = _rust_strip(src)
+    assert "DISCOPT_IN_A_TEST" not in text and "DISCOPT_A_GATE" in text
+    assert len(text) == len(src)

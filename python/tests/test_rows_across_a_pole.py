@@ -134,7 +134,7 @@ def _optimum(name):
     return (x0 + 2 * x1)[ok].min()
 
 
-@pytest.mark.parametrize(
+_ROUTES = pytest.mark.parametrize(
     "route",
     [
         {},
@@ -144,6 +144,9 @@ def _optimum(name):
     ],
     ids=["default", "lp_spatial", "bb", "rust"],
 )
+
+
+@_ROUTES
 @pytest.mark.parametrize("name", ["quotients", "reciprocal", "cube"])
 def test_quotients_that_share_a_divisor_are_proved(name, route):
     optimum = _optimum(name)
@@ -152,6 +155,50 @@ def test_quotients_that_share_a_divisor_are_proved(name, route):
     assert r.objective == pytest.approx(optimum, abs=5e-3)
     assert r.bound <= optimum + 1e-6
     assert verify_point(_shared(name), np.asarray(r.x["x"])).ok
+
+
+def _beside(name):
+    """Two functions of ``u`` whose rows hold for ``u >= 1 / 0.85`` alone, and an objective that
+    is best near ``u = 0``."""
+    m = dm.Model(name)
+    x = m.continuous("x", shape=3, lb=0.1, ub=3)
+    u = x[0] + 0.5 * x[1] - 2.2 if name == "sum" else 3 * x[0] - 0.7
+    m.subject_to(1 / u <= 0.85)
+    m.subject_to(x[1] / u <= 2.4)
+    m.subject_to(x[2] / u**3 >= 1.4)
+    if name == "sum":
+        m.minimize(-0.4 * x[0] - 0.9 * x[1] + 0.4 * x[2])
+    else:
+        m.minimize(x[0] - 0.2 * x[1] + 0.1 * x[2])
+    return m
+
+
+def _least_beside(name):
+    """``x1 <= 2.4 u`` and ``x2 >= 1.4 u^3``, so for each ``u`` the best point is at hand."""
+    u = np.linspace(1 / 0.85, 2.3, 400_001)
+    x2 = np.maximum(1.4 * u**3, 0.1)
+    if name == "sum":  # -0.4 x0 - 0.9 x1 = -0.4 (u + 2.2) - 0.7 x1, and x0 <= 3
+        x1 = np.minimum(np.minimum(2.4 * u, 3), 2 * (u + 2.2 - 0.1))
+        x0 = u + 2.2 - 0.5 * x1
+        value = -0.4 * x0 - 0.9 * x1 + 0.4 * x2
+    else:
+        x0, x1 = (u + 0.7) / 3, np.minimum(2.4 * u, 3)
+        value = x0 - 0.2 * x1 + 0.1 * x2
+    return value[(x2 <= 3) & (x0 >= 0.1) & (x0 <= 3)].min()
+
+
+@_ROUTES
+@pytest.mark.parametrize("name", ["sum", "variable"])
+def test_a_box_is_split_at_the_pole(name, route):
+    """Halving the box of ``u`` leaves the pole in one half for ever: 20,000 nodes did not prove
+    these. The default route had certified -0.357 for the second, whose optimum is 0.289, at a
+    point where ``x2 / u^3`` was past 1e30 on the wrong side."""
+    least = _least_beside(name)
+    r = _beside(name).solve(time_limit=60, max_nodes=200, **route)
+    assert r.status == "optimal" and r.gap_certified, (r.status, r.objective, r.bound)
+    assert r.objective == pytest.approx(least, abs=1e-5)
+    assert r.bound <= least + 1e-6
+    assert r.node_count < 50, r.node_count
 
 
 def test_one_column_for_each_reciprocal(monkeypatch):

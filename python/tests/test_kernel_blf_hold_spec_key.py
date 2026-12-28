@@ -17,7 +17,7 @@ The decision is now the spec key ``monomial_hold_big`` (emitted only when the fl
 OFF, so the default spec is unchanged), and the kernel never reads the env.
 
 That model no longer tells the two apart: since the tree splits an open column at a number
-the size of the others (performance-plan section 279), no node of it has a power past
+the size of the others (performance-plan section 281), no node of it has a power past
 ``_BIG``, and both relaxations are the same LP at every node. The tests take the model over
 a box that has one from the start, and compare the node LPs, not only the outcome.
 """

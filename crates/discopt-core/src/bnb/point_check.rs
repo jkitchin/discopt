@@ -20,6 +20,11 @@
 //! line rejects a point whose small residual sits on a nearly flat row and is
 //! really far from feasible (#1254).
 //!
+//! A slope says this of a small move only. That of `sqrt(t)` at `t = 1e-15` is 1.6e7, and no
+//! move repairs what it promises. A miss that only a slope allows is therefore tried: the row
+//! must hold once every variable has moved by `1e-6` of itself, or by less
+//! ([`PointCheck::repaired`]). In a linear row that is what the slopes say.
+//!
 //! Both lines read the row off its tangent, and the tangent says nothing at the edge of a
 //! domain or across a pole. At `x + y = 1e-9` the slope of `log(x + y)` is `1e9`, and at
 //! `u = -1e-7` that of `1 / u` is `1e14`: a row that asks for `-1` where the logarithm is
@@ -703,7 +708,9 @@ impl<'m> PointCheck<'m> {
 
     /// Largest violation row `r` may carry at `x`, given that its body must move in
     /// direction `-dir`.
-    fn allowance(&mut self, r: usize, x: &[f64], rhs: f64, dir: f64) -> f64 {
+    ///
+    /// The second number is what it may carry whatever its slopes are.
+    fn allowance(&mut self, r: usize, x: &[f64], rhs: f64, dir: f64) -> (f64, f64) {
         let mut rest = rhs;
         let cols = self.gradient(r);
         let (mut scale, mut plain, mut room_sum, mut spacing) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
@@ -711,7 +718,7 @@ impl<'m> PointCheck<'m> {
         for j in cols {
             let g = self.grad[j];
             if !g.is_finite() {
-                return 0.0;
+                return (0.0, 0.0);
             }
             largest = largest.max(g.abs());
             if self.switched && self.is_int[j] {
@@ -746,7 +753,65 @@ impl<'m> PointCheck<'m> {
         let miss = anchor
             .max(ABS_TOL * scale)
             .min(DISTANCE_TOL * room_sum.min(plain) + floor);
-        miss + spacing + self.unresolved(r, rhs)
+        let data = spacing + self.unresolved(r, rhs);
+        (miss + data, anchor + data)
+    }
+
+    /// Whether a small move of `x` takes row `i` from `violation` to `within`: every variable
+    /// by `1e-6` of itself, the way its slope of the last [`Self::gradient`] says, or by a part
+    /// of that where the function turns or ends before, up to that end: `sqrt(t) <= 0` holds
+    /// nowhere else.
+    fn repaired(&mut self, i: usize, x: &[f64], dir: f64, violation: f64, within: f64) -> bool {
+        /// The least part of the move that changes a number.
+        const PARTS: i32 = 16;
+        /// How often the way to where the function ends is halved.
+        const HALVINGS: usize = 45;
+        let slopes: Vec<(usize, f64)> = (self.gradient(i + 1).into_iter())
+            .map(|j| (j, self.grad[j]))
+            .filter(|&(_, g)| g != 0.0)
+            .collect();
+        // The sum of a linear row is exact but for rounding.
+        let within = within.max(0.01 * violation);
+        let mut moved = x.to_vec();
+        // `None` past the end of a domain, where there is no residual.
+        let mut holds = |part: f64| {
+            for &(j, g) in &slopes {
+                moved[j] = x[j] - part * ABS_TOL * x[j].abs() * (g * dir).signum();
+            }
+            self.residual(i, &moved).map(|r| r * dir <= within)
+        };
+        let mut end = None;
+        for k in 0..=PARTS {
+            let part = 0.25f64.powi(k);
+            match holds(part) {
+                Some(true) => return true,
+                Some(false) => {}
+                None => end = Some(part),
+            }
+        }
+        let Some(mut high) = end else { return false };
+        let mut low = high / 4.0;
+        for _ in 0..HALVINGS {
+            let part = (low + high) / 2.0;
+            match holds(part) {
+                Some(true) => return true,
+                Some(false) => low = part,
+                None => high = part,
+            }
+        }
+        false
+    }
+
+    /// The body of row `i` at `x` less its right-hand side, to 106 bits.
+    fn residual(&mut self, i: usize, x: &[f64]) -> Option<f64> {
+        let rhs = self.model.constraints[i].rhs;
+        let value = self.value(i + 1, x);
+        if !(value - rhs).is_finite() {
+            return None;
+        }
+        let (residual, off) = two_sum(value, -rhs);
+        let residual = residual + (off + self.correct(i + 1));
+        residual.is_finite().then_some(residual)
     }
 
     /// What the data of root `r` leaves open of its residual: roundings of its decimal numbers
@@ -925,6 +990,21 @@ impl<'m> PointCheck<'m> {
                     }
                 }
                 (_, [t]) if pole(*func, of(t).0) => (f64::NAN, 0.0),
+                // What a large argument rounds off is not small for these: a slope would add
+                // 1e85 to the sine of a number of 1e101. By the addition formulas.
+                (MathFunc::Sin | MathFunc::Cos | MathFunc::Tan, [t]) => {
+                    let (a, da) = of(t);
+                    let ((s, c), turn) = (a.sin_cos(), da.sin());
+                    let short = -2.0 * (0.5 * da).sin().powi(2); // cos(da) - 1
+                    match func {
+                        MathFunc::Sin => (s, s * short + c * turn),
+                        MathFunc::Cos => (c, c * short - s * turn),
+                        _ => {
+                            let (t, d) = (a.tan(), da.tan());
+                            (t, (1.0 + t * t) * d / (1.0 - t * d))
+                        }
+                    }
+                }
                 (_, [t]) => {
                     let atom = Func::of(*func).expect("checked by `operands`").atom();
                     let (a, da) = of(t);
@@ -944,7 +1024,8 @@ impl<'m> PointCheck<'m> {
     ///
     /// A value just outside its bounds is moved onto them where the rows allow it: near a
     /// pole the value there is another (`atanh` at `-1 + 6e-15` for a bound of `-1 + 1e-13`:
-    /// -16.7 against -15.3).
+    /// -16.7 against -15.3). Where it has no value there, `x` is not in the model: `log(-x)` at
+    /// `x = -2e-12` for a bound of 0 owes its value to the tolerance alone.
     pub fn check(&mut self, x: &[f64]) -> Result<CheckedPoint, String> {
         let boxed: Vec<f64> = (x.iter().zip(self.lb.iter().zip(&self.ub)))
             .map(|(&v, (&l, &u))| v.max(l).min(u))
@@ -957,9 +1038,22 @@ impl<'m> PointCheck<'m> {
                 if let Ok(p) = self.judge(&boxed) {
                     return Ok(p);
                 }
+                if !self.has_value(boxed) {
+                    return Err("a function has no value inside the bounds".into());
+                }
             }
         }
         self.judge(x)
+    }
+
+    /// Whether the objective and every row have a value at `x`, with its integers rounded.
+    fn has_value(&mut self, mut x: Vec<f64>) -> bool {
+        for (v, _) in x.iter_mut().zip(&self.is_int).filter(|e| *e.1) {
+            *v = v.round();
+        }
+        let objective = self.value(0, &x);
+        (objective + self.correct(0)).is_finite()
+            && (0..self.model.constraints.len()).all(|i| self.residual(i, &x).is_some())
     }
 
     /// The most by which `x`, moved into its bounds and its integers rounded, misses a row,
@@ -1081,25 +1175,25 @@ impl<'m> PointCheck<'m> {
             let c = &self.model.constraints[i];
             (c.sense, c.rhs)
         };
-        let value = self.value(i + 1, x);
-        if !(value - rhs).is_finite() {
+        let Some(residual) = self.residual(i, x) else {
             return Err(format!("constraint {i} has no finite value"));
-        }
-        let (residual, off) = two_sum(value, -rhs);
-        let residual = residual + (off + self.correct(i + 1));
-        if !residual.is_finite() {
-            return Err(format!("constraint {i} has no finite value"));
-        }
+        };
         let violation = match sense {
             ConstraintSense::Le => residual,
             ConstraintSense::Ge => -residual,
             ConstraintSense::Eq => residual.abs(),
         };
         if violation > 0.0 {
-            let allowed = self.allowance(i + 1, x, rhs, residual.signum());
+            let dir = residual.signum();
+            let (allowed, always) = self.allowance(i + 1, x, rhs, dir);
             if violation > allowed {
                 return Err(format!(
                     "constraint {i} is violated by {violation:.3e} (allowed {allowed:.3e})"
+                ));
+            }
+            if violation > always && !self.repaired(i, x, dir, violation, always) {
+                return Err(format!(
+                    "constraint {i} is violated by {violation:.3e}, and no small move repairs it"
                 ));
             }
             if violation > ABS_TOL * rhs.abs().max(1.0) && self.out_of_reach(i, x) {
@@ -1598,6 +1692,128 @@ mod tests {
             use ConstraintSense::{Ge, Le};
             assert!(at(Le, value + 1e-9) && at(Ge, value - 1e-9), "{k}");
             assert!(!at(Le, value - 1e-5) && !at(Ge, value + 1e-5), "{k}");
+        }
+    }
+
+    /// `log(-y) <= 100` with `y >= 0`, and `y (y - 1) >= 0`, which has a value everywhere.
+    #[test]
+    fn a_value_outside_the_bounds_only_is_none() {
+        let judge = |of: fn(&mut ExprArena, ExprId) -> ExprId, sense, rhs, y: f64| {
+            let ends = [(0.0, 1.0), (0.0, 1.0)];
+            let m = model(VarType::Continuous, ends, sense, rhs, |a, _, v| of(a, v));
+            PointCheck::new(&m).unwrap().check(&[0.0, y]).is_ok()
+        };
+        let log: fn(&mut ExprArena, ExprId) -> ExprId = |a, y| {
+            let t = a.add(ExprNode::UnaryOp {
+                op: UnOp::Neg,
+                operand: y,
+            });
+            a.add(ExprNode::FunctionCall {
+                func: MathFunc::Log,
+                args: vec![t],
+            })
+        };
+        for y in [-1e-7, -2.4e-12, 0.0, 1e-9] {
+            assert!(!judge(log, ConstraintSense::Le, 100.0, y), "{y}");
+        }
+        let product: fn(&mut ExprArena, ExprId) -> ExprId = |a, y| {
+            let one = a.add(ExprNode::Constant(1.0));
+            let t = bin(a, BinOp::Sub, y, one);
+            bin(a, BinOp::Mul, y, t)
+        };
+        for y in [-1e-7, 0.0, 1.0, 1.0 + 1e-7] {
+            assert!(judge(product, ConstraintSense::Ge, 0.0, y), "{y}");
+        }
+    }
+
+    /// `6 sin(sqrt((2.95 y)^2 - 6)) + z <= -2.58` at an argument of 2e-15 has a slope of 1e9, and
+    /// was off by 2.6. A row that a small move does repair keeps what its scale allows.
+    #[test]
+    fn a_slope_that_holds_nowhere_allows_nothing() {
+        use ConstraintSense::{Ge, Le};
+        let root = |a: &mut ExprArena, y| {
+            let (c, six) = (
+                a.add(ExprNode::Constant(2.95)),
+                a.add(ExprNode::Constant(6.0)),
+            );
+            let t = bin(a, BinOp::Mul, c, y);
+            let t = bin(a, BinOp::Mul, t, t);
+            let t = bin(a, BinOp::Sub, t, six);
+            a.add(ExprNode::FunctionCall {
+                func: MathFunc::Sqrt,
+                args: vec![t],
+            })
+        };
+        let ends = [(0.0, 1.0), (0.0, 3.0)];
+        let judge = |sense, rhs: f64, factor: f64, y: f64| {
+            let m = model(VarType::Continuous, ends, sense, rhs, |a, _, v| {
+                let (f, s) = (a.add(ExprNode::Constant(factor)), root(a, v));
+                bin(a, BinOp::Mul, f, s)
+            });
+            PointCheck::new(&m).unwrap().check(&[0.0, y]).is_ok()
+        };
+        // The first number with a root, and one well inside.
+        let mut y = (6f64.sqrt() / 2.95).next_down().next_down();
+        while (2.95 * y) * (2.95 * y) - 6.0 <= 0.0 {
+            y = y.next_up();
+        }
+        assert!(!judge(Le, -2.6, 6.0, y) && !judge(Ge, 2.6, 6.0, y));
+        assert!(judge(Le, 0.0, 6.0, y) && judge(Ge, 0.0, 6.0, y));
+        // The end itself is within the move of 8.3e-7, and the root is 0 there only.
+        for beyond in [1e-10, 3e-10, 1e-9, 2e-8, 3e-7] {
+            let near = 6f64.sqrt() / 2.95 + beyond;
+            assert!(judge(Le, 0.0, 1.0, near), "{beyond}");
+            assert!(!judge(Le, -1e-4, 1.0, near), "{beyond}");
+        }
+        assert!(!judge(Le, 0.0, 1.0, 6f64.sqrt() / 2.95 + 2e-6));
+        // 1e8 sqrt(6.53): 1e-6 of its slope times y is 490.
+        let v = 1e8 * ((2.95f64 * 1.2).powi(2) - 6.0).sqrt();
+        for off in [1.0, 50.0] {
+            assert!(judge(Le, v - off, 1e8, 1.2) && judge(Ge, v + off, 1e8, 1.2));
+        }
+        assert!(!judge(Le, v - 1e5, 1e8, 1.2) && !judge(Ge, v + 1e5, 1e8, 1.2));
+    }
+
+    /// `2^80 + 3 2^20 + 1` rounds off as much as many turns of the circle. The values are those
+    /// of 50 digits, and within the rounding of the sum that is left at 106 bits.
+    #[test]
+    fn the_sine_of_a_large_number_is_that_of_its_exact_value() {
+        let two = |e: i32| 2f64.powi(e);
+        let sums = [
+            (
+                [two(53), 1.0, 0.0],
+                [-0.9034039880133538, 0.4287904318447045, -2.106866014073142],
+            ),
+            (
+                [two(80), 3.0 * two(20), 1.0],
+                [0.8296829166928482, 0.5582349485190338, 1.4862611502449836],
+            ),
+        ];
+        for (parts, want) in sums {
+            let calls = [MathFunc::Sin, MathFunc::Cos, MathFunc::Tan];
+            for (func, want) in calls.into_iter().zip(want) {
+                for (rhs, ok) in [(want + 1e-9, true), (want - 1e-3, false)] {
+                    let bounds = [(0.0, 1.0), (1.0, 1.0)];
+                    let m = model(
+                        VarType::Integer,
+                        bounds,
+                        ConstraintSense::Le,
+                        rhs,
+                        |a, _, y| {
+                            let parts = parts.map(|v| a.add(ExprNode::Constant(v)));
+                            let first = bin(a, BinOp::Mul, parts[0], y);
+                            let sum = bin(a, BinOp::Add, first, parts[1]);
+                            let sum = bin(a, BinOp::Add, sum, parts[2]);
+                            a.add(ExprNode::FunctionCall {
+                                func,
+                                args: vec![sum],
+                            })
+                        },
+                    );
+                    let found = PointCheck::new(&m).unwrap().check(&[0.0, 1.0]);
+                    assert_eq!(found.is_ok(), ok, "{func:?} {parts:?} {rhs}: {found:?}");
+                }
+            }
         }
     }
 

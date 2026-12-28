@@ -685,6 +685,7 @@ pub fn separate_modk(
         let Some(t) = tl.transform(ctx, epsilon, ri.to_vec(), vals, rhs, false, true) else {
             continue;
         };
+        let t_rhs = t.rhs.to_f64();
         let rowlen = t.inds.len();
         if rowlen > max_int_row_len {
             let mut int_row_len = 0usize;
@@ -694,7 +695,7 @@ pub fn separate_modk(
                 }
                 int_row_len += 1;
             }
-            if int_row_len > max_int_row_len || (int_row_len == 0 && t.rhs.abs() <= epsilon) {
+            if int_row_len > max_int_row_len || (int_row_len == 0 && t_rhs.abs() <= epsilon) {
                 continue;
             }
         }
@@ -710,8 +711,8 @@ pub fn separate_modk(
                     scale_vals.push(t.vals[i]);
                 }
             }
-            if t.rhs.abs() > epsilon {
-                scale_vals.push(-t.rhs);
+            if t_rhs.abs() > epsilon {
+                scale_vals.push(-t_rhs);
             }
             if scale_vals.is_empty() {
                 continue;
@@ -720,7 +721,7 @@ pub fn separate_modk(
             if intscale == 0.0 || intscale > 1e6 {
                 continue;
             }
-            intrhs = super::integers::nearest_integer(intscale * t.rhs);
+            intrhs = super::integers::nearest_integer(intscale * t_rhs);
             for i in 0..rowlen {
                 if is_continuous(t.inds[i]) {
                     continue;
@@ -732,7 +733,7 @@ pub fn separate_modk(
             }
         } else {
             intscale = 1.0;
-            intrhs = super::integers::nearest_integer(t.rhs);
+            intrhs = super::integers::nearest_integer(t_rhs);
             for i in 0..rowlen {
                 if t.solval[i] > feastol {
                     int_index.push(t.inds[i]);

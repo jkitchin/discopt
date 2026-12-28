@@ -15,7 +15,7 @@ schedule and no bit of the factors.
   take more than :data:`HELD_BLOCKS_MAX` bytes (:func:`wants_blocks_early`). The other driver
   still divides the large front among the threads. An LP of 1,010 rows and 1,100 columns took
   538 MB instead of 4,910 MB, and 41.4 s instead of 37.7 s on four threads (performance-plan
-  section 279).
+  section 281).
 
 The NLP engine takes the second one as an option of the solve (:func:`tree_options`), and
 ``pounce.qp.solve_qp`` only from the environment (:func:`blocks_early`). A value the user set

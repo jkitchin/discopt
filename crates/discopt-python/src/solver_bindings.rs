@@ -8,8 +8,9 @@
 
 use crate::debug_bindings::{left, Bridge, Calls, Job};
 use crate::expr_bindings::PyModelRepr;
+use discopt_core::bnb::spatial_solve::root_box;
 use discopt_core::clock::Instant;
-use discopt_core::expr::ModelRepr;
+use discopt_core::expr::{ModelRepr, VarInfo};
 use discopt_solver::debug::{Ended as Over, Report};
 use discopt_solver::{
     is_rounded, solve, solve_convex_once, solve_geometric, solve_if_convex, solve_lp, BuildRefusal,
@@ -19,6 +20,7 @@ use numpy::{PyArray1, PyReadonlyArray1};
 use pyo3::exceptions::{PyKeyboardInterrupt, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
@@ -36,10 +38,12 @@ pub fn is_rounded_py(py: Python<'_>, repr: &PyModelRepr) -> bool {
 
 /// Solve `repr` with the Rust solver.
 ///
-/// Returns a dict with `status`, `method`, `x`, `objective`, `bound`, `nodes`,
-/// `local_calls`, `rejected_points` and `first_point_s`, the seconds until there was a point. Raises `ValueError` naming what a refused model
-/// holds. `log` is called with each line of the search's progress, and `finder` without
-/// arguments if a spatial search has no point after a while; it returns one, or `None`.
+/// Returns a dict with `status`, `method`, `x`, `objective`, `bound`, `root_bound`, `nodes`,
+/// `local_calls`, `rejected_points`, and the seconds until there was a point,
+/// `first_point_s`, and until `root_bound` was known, `root_time_s`. Raises `ValueError`
+/// naming what a refused model holds. `log` is called with each line of the search's
+/// progress, and `finder` without arguments if a spatial search has no point after a while;
+/// it returns one, or `None`.
 /// `switched` is for a model whose rows stand for conditions that an integer switches on.
 ///
 /// `debug` is a `discopt.debug._crate.Bridge`. The dict has what is left of its session in
@@ -137,9 +141,12 @@ fn answered<'py, T: Send>(
     let (interrupt, first) = (Arc::new(AtomicBool::new(false)), FirstPoint::default());
     opts.interrupt = Some(interrupt.clone());
     opts.first_point = Some(first.clone());
-    // With the seconds until there was a point, on the clock of the search.
-    let timed = |model: &ModelRepr, opts: &SolveOptions| {
-        let began = Instant::now();
+    let given = repr.model();
+    let limit = opts.time_limit;
+    let called = Instant::now();
+    let by = |model: &ModelRepr, opts: &SolveOptions| as_declared(given, model, opts, &by);
+    // With its times since `began`, on the clock of the search.
+    let timed = |began: Instant, model: &ModelRepr, opts: &SolveOptions| {
         let Some((found, rest)) = by(model, opts)? else {
             return Ok(None);
         };
@@ -148,26 +155,33 @@ fn answered<'py, T: Send>(
             let at = first.at().map_or(began.elapsed(), |t| t - began);
             at.as_secs_f64()
         });
-        Ok(Some((found, (since, rest))))
+        let times = Times {
+            first_point: since,
+            root: found.root_time(began).map(|t| t.as_secs_f64()),
+        };
+        Ok(Some((found, (times, rest))))
     };
     let Some(debug) = debug else {
         let work = |model: &ModelRepr, _: &Calls| {
-            timed(model, &opts).map_err(|e: BuildRefusal| e.to_string())
+            let model = &*without_default_bounds(model, limit);
+            timed(called, model, &opts).map_err(|e: BuildRefusal| e.to_string())
         };
-        let Some((found, (since, rest))) = watched(py, repr, &interrupt, None, work)? else {
+        let Some((found, (times, rest))) = watched(py, repr, &interrupt, None, work)? else {
             return Ok(None);
         };
-        return Ok(Some((as_dict(py, found, since)?, rest)));
+        return Ok(Some((as_dict(py, found, &times)?, rest)));
     };
     let bridge = Bridge::read(&debug)?;
     let report: Arc<Mutex<Report>> = Arc::default();
     let work = |model: &ModelRepr, calls: &Calls| {
+        let model = &*without_default_bounds(model, limit);
         let how = bridge.debug(calls, report.clone());
         how.runs(bridge.file.as_deref(), &bridge.settings, |run| {
+            let began = Instant::now();
             let own = run.options(&opts).map_err(|e| e.to_string())?;
             let mut beside = None;
             let found = run.hear(model, &own, |model, opts| {
-                Ok(timed(model, opts)?.map(|(found, own)| {
+                Ok(timed(began, model, opts)?.map(|(found, own)| {
                     beside = Some(own);
                     found
                 }))
@@ -180,10 +194,10 @@ fn answered<'py, T: Send>(
         })
     };
     let pause = bridge.pauses().then_some(&*bridge.wanted);
-    let Some((found, (since, rest))) = watched(py, repr, &interrupt, pause, work)? else {
+    let Some((found, (times, rest))) = watched(py, repr, &interrupt, pause, work)? else {
         return Ok(None);
     };
-    let out = as_dict(py, found, since)?;
+    let out = as_dict(py, found, &times)?;
     out.set_item("debug", left(py, &report)?)?;
     Ok(Some((out, rest)))
 }
@@ -384,6 +398,118 @@ fn seconds(t: f64) -> PyResult<Option<Duration>> {
     (limit.map(Some)).map_err(|e| PyValueError::new_err(format!("time limit: {e}")))
 }
 
+/// `DEFAULT_VARIABLE_BOUND` in Python, the bound of a variable that was given none.
+const NO_BOUND: f64 = 9.999e19;
+
+/// A side that the rows leave further out than this says no more than that there is none.
+const FAR: f64 = 1e9;
+
+/// `DISCOPT_OPEN_DEFAULT_BOUNDS` (default ON, `=0` opts out): the solver gets no side where a
+/// variable has the default bound of Python ([`without_default_bounds`]). Without it 9.999e19 is
+/// a side like any other. Measured in `docs/dev/performance-plan.md`, section 279.
+fn open_default_bounds_enabled() -> bool {
+    match std::env::var("DISCOPT_OPEN_DEFAULT_BOUNDS") {
+        Err(_) => true,
+        Ok(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        ),
+    }
+}
+
+/// `model` with an open side where a variable has the default bound or a larger one. Python
+/// documents that as no bound. The solver took the default for a side of the box, so it
+/// looked for no true one (`open_sides`, `near_points`) and split at 5e19, and its proof of
+/// convexity reads nothing but an infinity as open.
+///
+/// The rows can still say more with the default than with none: `x^4 <= 5 + y` and
+/// `y^2 <= 5 + x` give `x <= 1e5`, then `y <= 317`, and so on to a small box, or to none. A side
+/// that only comes from there stays in the model, twice as far out: the search tightens it
+/// again, and it takes no multiplier from the rows.
+fn without_default_bounds(model: &ModelRepr, limit: Option<Duration>) -> Cow<'_, ModelRepr> {
+    let default = |v: f64| v.is_finite() && v.abs() >= NO_BOUND;
+    let sides = |v: &VarInfo| v.lb.iter().chain(&v.ub).any(|&b| default(b));
+    if !model.variables.iter().any(sides) || !open_default_bounds_enabled() {
+        return Cow::Borrowed(model);
+    }
+    let end = limit.and_then(|t| Instant::now().checked_add(t));
+    let Some((low, high)) = root_box(model, end) else {
+        return Cow::Borrowed(model); // the search says so
+    };
+    let mut own = model.clone();
+    let mut near = Vec::new();
+    for (i, v) in own.variables.iter_mut().enumerate() {
+        let at = v.offset..v.offset + v.size;
+        for (ends, found) in [(&mut v.lb, &low[at.clone()]), (&mut v.ub, &high[at])] {
+            for (k, (b, &found)) in ends.iter_mut().zip(found).enumerate() {
+                if !default(*b) {
+                    continue;
+                }
+                if found.abs() <= FAR {
+                    near.push((i, k, b.signum(), found));
+                }
+                *b = b.signum() * f64::INFINITY;
+            }
+        }
+    }
+    if near.is_empty() {
+        return Cow::Owned(own);
+    }
+    let Some((low, high)) = root_box(&own, end) else {
+        return Cow::Owned(own);
+    };
+    for (i, k, sign, found) in near {
+        let v = &mut own.variables[i];
+        let (ends, open) = if sign < 0.0 {
+            (&mut v.lb, low[v.offset + k])
+        } else {
+            (&mut v.ub, high[v.offset + k])
+        };
+        if open.abs() > FAR {
+            ends[k] = found + sign * (1.0 + found.abs());
+        }
+    }
+    Cow::Owned(own)
+}
+
+/// The answer of `by` for `open`, which is `given` [`without_default_bounds`]. A point of it past
+/// a default bound is none of `given`, which is unbounded or as good as that: then the answer
+/// is that for `given`, from that point moved to the bound. Its box is what a default bound
+/// means for a point in Python, which says so and claims nothing there.
+fn as_declared<T>(
+    given: &ModelRepr,
+    open: &ModelRepr,
+    opts: &SolveOptions,
+    by: impl Fn(&ModelRepr, &SolveOptions) -> Result<Option<(Solution, T)>, BuildRefusal>,
+) -> Result<Option<(Solution, T)>, BuildRefusal> {
+    let began = Instant::now();
+    let found = by(open, opts)?;
+    let Some((answer, _)) = &found else {
+        return Ok(None);
+    };
+    let Some(x) = &answer.x else {
+        return Ok(found);
+    };
+    let sides = (given.variables.iter()).flat_map(|v| v.lb.iter().zip(&v.ub));
+    let within: Vec<f64> = (x.iter().zip(sides))
+        .map(|(&x, (&l, &u))| match x {
+            _ if x < l && -l >= NO_BOUND => l,
+            _ if x > u && u >= NO_BOUND => u,
+            _ => x,
+        })
+        .collect();
+    if within == *x {
+        return Ok(found);
+    }
+    let rest = SolveOptions {
+        time_limit: opts.time_limit.map(|t| t.saturating_sub(began.elapsed())),
+        max_nodes: opts.max_nodes.saturating_sub(answer.nodes).max(1),
+        start: Some(within),
+        ..opts.clone()
+    };
+    by(given, &rest)
+}
+
 /// `work` on the model of `repr` in a thread of its own, while this one does what a debugger
 /// asks of Python and looks at Python's signals. A signal raises `interrupt`; the first Ctrl-C
 /// raises `pause` instead, if there is one.
@@ -455,10 +581,18 @@ fn watched<T: Send>(
     }
 }
 
-/// `since` is the time in seconds of its first point.
-fn as_dict<'py>(py: Python<'py>, s: Solution, since: Option<f64>) -> PyResult<Bound<'py, PyDict>> {
+/// Seconds from the start of a solve.
+struct Times {
+    /// Until there was a point.
+    first_point: Option<f64>,
+    /// Until the bound of the root was known.
+    root: Option<f64>,
+}
+
+fn as_dict<'py>(py: Python<'py>, s: Solution, times: &Times) -> PyResult<Bound<'py, PyDict>> {
     let out = PyDict::new(py);
-    out.set_item("first_point_s", since)?;
+    out.set_item("first_point_s", times.first_point)?;
+    out.set_item("root_time_s", times.root)?;
     out.set_item("status", s.status.name())?;
     out.set_item("method", s.method.name())?;
     out.set_item("x", s.x.map(|x| PyArray1::from_vec(py, x)))?;

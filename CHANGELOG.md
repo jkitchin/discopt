@@ -12,6 +12,10 @@ The release procedure that produces these entries is documented in
 
 ### Added
 
+- **discopt as a solver of the Rust modeling library [oximo](https://crates.io/crates/oximo) (#2948).** The crate
+  `crates/oximo-discopt` has oximo's `Solver`, `PersistentSolver` and `InfeasibilityDiagnosis` over the Rust
+  solver, with nonlinear rows, SOS, cones, indicators, GDP, multipliers and solution pools. No Python is
+  involved. `docs/oximo.md` goes through six examples.
 - **A debugger for the Rust solver, for people, programs and agents (#2933).** `discopt-solver model.nl
   --debug`, `m.solve(debug=True)` and `debug.attach()` pause its searches (nonconvex, convex and
   mixed-integer linear) at each stage of a node, with breakpoints, conditions and `goto` a node. The
@@ -182,7 +186,7 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
-- **A wrong certificate beside a pole.** With `x0/u <= 0.7`, `x1/u >= 0.1` and `u = x0 + x1 - 2`, `solver="bb"`
+- **Wrong certificates beside a pole**, on every route. With `x0/u <= 0.7`, `x1/u >= 0.1` and `u = x0 + x1 - 2`, `solver="bb"`
   certified 2.0999998 where the optimum is 4.185714, at a point with `x1/u` near -7e5. `verify_point` gives a row a tolerance
   relative to its slope, and beside a pole that is any number. A row is now held to the values that it takes near
   the point on the same side of the pole. The check of the Rust solver has the same rule, and the one for the edge of a
@@ -192,14 +196,58 @@ The release procedure that produces these entries is documented in
   bound that came within 1e-9 of the opposite one on to it, and a coefficient of 1e6 made that a violated row, so the
   branch with the optimum was dropped as infeasible. A bound no longer goes past what its row proves.
 - **Several quotients over one divisor**, as in `x0/u` and `1/u`, ran to the limit without a proof where the divisor can
-  change sign. They share one column for `1/u` now. Of 310 random models of this kind 302 are proved, 206 without that. `DISCOPT_SHARED_POLES=0`
+  change sign. They share one column for `1/u` now, and the search splits the range of `u` at the pole. Of 230 random models of this kind 229 are proved, 185 before. `DISCOPT_SHARED_POLES=0`
   opts out. The Rust searches also took the open side of a variable for the number 1e20 when they chose where to split.
-- **Rows over a variable without a bound.** The linear program of a node gave such a row a limit computed from `1e20`,
-  the solver's sign for "no bound", as if that were a number, and could report a lower bound that nothing proves. No wrong
-  result is known from it. The convex kernel also keeps the bound of a node in this case: it proves 64 of 120 random
-  models with an epigraph variable, 33 before.
+- **The convex kernel keeps the bound of a node** where a row over a variable without a bound left its slack open and
+  rounding took the bound away: it proves 64 of 120 random models with an epigraph variable, 33 before.
 - **Memory of dense linear programs.** With 1,200 rows and 2,500 columns POUNCE took more than 10 GB, and takes 1.2 to 1.4 GB
   now, with the same result. `import discopt` sets `POUNCE_FERAL_EARLY_ASSEMBLY=wide_parents` unless it is set.
+- **What random models through oximo found in the solvers (#2948).** Checked against SCIP, HiGHS and sampled points:
+  - *Wrong answers.* A row off by 2.6 passed the check of a point next to the end of a root's domain, in Rust and in
+    Python, where a model was certified at 2.2345 and its best value is 1.0599. The presolve of a MILP could list a row
+    twice for a column and give a reduced cost the wrong sign: 8.398 for 7.804. Cuts and integer rows were rounded on
+    columns with bounds around 1e9: 452 for 430.
+  - A whole power over an interval with 0 inside has its own range, `[0, 81]` for `x^4` over `[-2, 3]`, and no longer that
+    of the product, `[-54, 81]`. `DISCOPT_POWER_RANGE=0` gives the older range.
+  - Multipliers were wrong at a kink such as that of `|x|`, and where the active constraints depend on each other.
+  - `solve_pool` keeps its time limit for all of its solves together, and presolve no longer looks at each pair of
+    columns of a long row (8,000 columns: over 10 s, now 0.05 s).
+- **An option that the algorithm you name does not read is reported (#2949).** With `solver=`, `decomposition=` or
+  `gdp_method=` many options were dropped in silence: about 30 with `solver="rust"`, 40 with `"scip"`, and as many with
+  `"direct"`, `"surrogate"`, `"amp"`, `"gp"`, `"gp-minlp"` and `"sgo"`. A warning now names each one that was set.
+  `solver="gurobi"` with `nlp_bb=True` or `decomposition=` names two algorithms and is an error.
+- **`nlp_solver="simplex"` on a nonlinear model asked for `cyipopt`.** The simplex method solves only the linear programs, so
+  POUNCE solves the nonlinear ones, as by default. `nlp_solver="cyipopt"` in branch and bound was read as POUNCE.
+- **`SolveResult.root_time` is there for models that the Rust solver takes**, and with `solver="rust"` `root_bound` and
+  `root_gap` are too. In Rust it is `Solution::root_time`.
+- **Wide models with a few quadratic terms on a busy machine.** A look at the curvature of the objective took the eigenvalues of
+  the matrix of all variables, also of those without a quadratic term. With several processes on the same cores, a model with
+  1,200 linear columns took 34 s of an 8 s limit; it takes 0.9 s now.
+- **Variables without bounds in the Rust solver.** Found with the debugger and by comparing 2,200 random models:
+  - *Wrong answers.* `min x` with `0.2 x^4 >= 1` was certified at -1e14 by `discopt-solver`: the marker of an open side,
+    1e20, was multiplied like a number. A convex mixed-integer model without a least value was certified at its first point.
+    A small linear model was certified at -19.922 where the optimum is -19.963: the presolve of a MILP rounded
+    `coefficient * bound` when it summed up a row, and not when the bound moved. That could happen with bounds from 1e12 on,
+    also explicit ones. The bound of a node from its objective and the learned conflicts had the same rounding.
+  - A variable declared without bounds in Python has 9.999e19 as its bound, and the solver took that for a side of its
+    box. The rules for open boxes did not apply, so `Model.solve()` was weaker than `discopt-solver` on the same model as a file.
+  - Such a box was split in its middle, at 5e19, where no relaxation says anything. The split now moves out from the
+    relaxation's point.
+  - A reduced cost of 1e-19 where rows cancel took the bound away from the root's linear programs. The dual is now rounded
+    first, at no cost.
+  - A convex model with a free variable often had no cuts, and so no bound. The points as good as the first one now get a box.
+  - A search whose best point is past every bound it could prove ends as `unresolved`, not at the time limit.
+  - `DISCOPT_OPEN_DEFAULT_BOUNDS=0` and `DISCOPT_LEVEL_BOX=0` turn the second and the fifth of these off.
+
+  Of 400 MINLPLib models with an open side, `Model.solve()` proves 252 in 3 s where it proved 209, and none of the values or bounds was wrong.
+- **What an adversarial round found in the debugger.** Names with control characters in a model reached the terminal
+  as they were. In the Python debugger, malformed JSON lines could end the solve. The MCP sessions took lines of any length,
+  and `diagnose` could give an average distance of `nan`. All are fixed, with a test each.
+- **`cut_callback` on a convex mixed-integer model was never called**, nor was `node_callback` on one with a quadratic objective
+  and linear rows. Such a model took an engine without these callbacks and passed them over in silence. It now goes to
+  one that calls them.
+- **`solver="rust"` with `dm.custom` or `dm.external`** says that these are Python functions, which it cannot take, and no
+  longer ends with a `TypeError`.
 - **Defects found by adversarial testing of the whole package.**
   - *Robust optimisation.* A singular `Sigma` got a tiny direction of risk that it does not have, about 1e-8 of
     its size, and a robust row that is tight without risk was then certified infeasible. The factor now has the rank of

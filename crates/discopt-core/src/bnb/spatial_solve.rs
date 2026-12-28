@@ -31,6 +31,7 @@ use crate::bnb::spatial_kernel::{attach_form_row_ranges, SpatialKernelSpec};
 use crate::bnb::spatial_tree::{
     solve_spatial_tree_recorded, solve_spatial_tree_watched, IncumbentPrice, LnsHook, LnsHookCall,
     PlungeRule, PrimalHook, RegionFn, SpatialTreeConfig, TreeProgress, TreeStatus, WatchFn,
+    NO_SIDE,
 };
 use crate::clock::Instant;
 use crate::debug::{self, within};
@@ -564,7 +565,8 @@ pub enum SolveStatus {
     NodeLimit,
     /// The caller's interrupt flag came first.
     Interrupted,
-    /// The search ran out of regions it could split without closing the gap.
+    /// The search ran out of regions it could split without closing the gap, or its point is
+    /// worth more than any bound it could prove.
     Unresolved,
     /// A point from a local search alone ([`first_point`]); nothing is claimed about others.
     Feasible,
@@ -662,12 +664,24 @@ pub struct Solution {
     pub solutions: usize,
     /// The bound before the first branch, where the method keeps it.
     pub root_bound: Option<f64>,
+    /// When `root_bound` was known. Read it by [`Self::root_time`]: what withdraws the bound
+    /// leaves this.
+    pub root_at: Option<Instant>,
     /// How the MILP engine proved that a linear model has no point: `"presolve"`, `"root"`
     /// or `"tree_exhausted"`.
     pub infeasible_how: Option<&'static str>,
     /// A method that called the model infeasible, against a point that passed [`PointCheck`].
     /// The answer is withdrawn. Unless the point only passes by a tolerance, the proof was wrong.
     pub refuted: Option<SolveMethod>,
+}
+
+impl Solution {
+    /// The time from `began` until [`Self::root_bound`] was known, `None` without one.
+    pub fn root_time(&self, began: Instant) -> Option<Duration> {
+        self.root_bound
+            .and(self.root_at)
+            .map(|at| at.duration_since(began))
+    }
 }
 
 /// How well a tidy point keeps the rows and bounds: a tenth of what is allowed.
@@ -1904,6 +1918,7 @@ pub fn default_tree_config(spec: &SpatialKernelSpec) -> SpatialTreeConfig {
         spatial_score: true,
         spatial_pscost_weight: 0.9,
         spatial_midpull: 0.75,
+        no_side: NO_SIDE,
         undecided_unpropagated_retry: true,
         node_lp_slack_retry: true,
         held_width_share: true,
@@ -2059,6 +2074,7 @@ pub fn first_point(
         local_improvements: counts.1,
         local_iterations: counts.2,
         root_bound: None,
+        root_at: None,
         infeasible_how: None,
         refuted: None,
         solutions: points.count,
@@ -2132,6 +2148,7 @@ fn search_spatial(
             local_improvements: 0,
             local_iterations: 0,
             root_bound: None,
+            root_at: None,
             infeasible_how: None,
             refuted: None,
         });
@@ -2253,10 +2270,14 @@ fn search_spatial(
         }
     });
     let mut monitor = Monitor::new(opts);
-    let stopped = Cell::new(false);
+    let (stopped, endless) = (Cell::new(false), Cell::new(false));
     let watched = !monitor.is_idle();
     let mut watch = |p: &TreeProgress| {
         nodes.set(p.node_count);
+        if is_endless(p) {
+            endless.set(true);
+            return true;
+        }
         if !watched {
             return false;
         }
@@ -2286,6 +2307,7 @@ fn search_spatial(
     };
     let tree = debug::tree();
     debug::takes_steering();
+    let began = Instant::now();
     let r = solve_spatial_tree_recorded(
         &build.spec,
         &config,
@@ -2298,6 +2320,9 @@ fn search_spatial(
         Some(&mut region as &mut RegionFn),
     );
     drop(tree);
+    if let Some(log) = opts.log.as_ref().filter(|_| endless.get()) {
+        log.line("the search ends: a point is worth more than any bound it could prove");
+    }
     let (local_calls, local_improvements, local_iterations) = search.map_or((0, 0, 0), |s| {
         let s = s.into_inner();
         (s.calls, s.improvements, s.solver.iterations())
@@ -2331,6 +2356,7 @@ fn search_spatial(
         // that passes inside its tolerances would leave "infeasible" unproved.
         TreeStatus::Infeasible if best.is_some() => SolveStatus::Unresolved,
         TreeStatus::Infeasible => SolveStatus::Infeasible,
+        TreeStatus::TimeLimit if endless.get() => SolveStatus::Unresolved,
         TreeStatus::TimeLimit if stopped.get() => SolveStatus::Interrupted,
         TreeStatus::TimeLimit => SolveStatus::TimeLimit,
         TreeStatus::NodeLimit => SolveStatus::NodeLimit,
@@ -2357,10 +2383,21 @@ fn search_spatial(
         local_improvements,
         local_iterations,
         root_bound: root,
+        root_at: Some(began + Duration::from_secs_f64(r.root_time_s)),
         infeasible_how: None,
         refuted: None,
         solutions,
     })
+}
+
+/// Whether the best point is worth more than any bound the search could still prove: from 1e20
+/// on a number is no bound to the LP layer. The objective of such a model has no end, or none
+/// that a relaxation can show, and every further node only finds a point further out.
+///
+/// Not in the first nodes: a side the user wrote can be as far out as 9.9e19, and then a bound
+/// comes with the first splits.
+fn is_endless(p: &TreeProgress) -> bool {
+    p.node_count >= 100 && p.bound <= -1e20 && p.incumbent.is_some_and(|v| v <= -1e19)
 }
 
 #[cfg(test)]

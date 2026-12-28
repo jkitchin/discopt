@@ -981,34 +981,6 @@ pub(crate) fn open_box(lo: &[f64], hi: &[f64]) -> (Vec<f64>, Vec<f64>) {
     (l, h)
 }
 
-/// The least activity of the row `cols, coeffs` over the box `[l, u]`, with the sum of its
-/// terms' magnitudes, or `None` where an open end leaves it none.
-///
-/// The end is what is tested, not the product or the sum: `-w` for `w <= 1e20` is `-1e20`, and
-/// with the row's other terms `-9.9999e19`, an ordinary number to whatever reads it next. The
-/// slack of such a row had that as its upper end, and the node a dual bound of `-1.05e20` that
-/// nothing proves.
-pub(crate) fn least_activity(
-    cols: &[usize],
-    coeffs: &[f64],
-    l: &[f64],
-    u: &[f64],
-) -> Option<(f64, f64)> {
-    let (mut sum, mut mag) = (0.0f64, 0.0f64);
-    for (&j, &v) in cols.iter().zip(coeffs) {
-        if v == 0.0 {
-            continue;
-        }
-        let end = if v > 0.0 { l[j] } else { u[j] };
-        if end.abs() >= LP_SENTINEL {
-            return None;
-        }
-        sum += v * end;
-        mag += mc::bounded_mag(v * end);
-    }
-    sum.is_finite().then_some((sum, mag))
-}
-
 /// Magnitude below which a node-LP coefficient is a candidate for
 /// [`drop_tiny_coeffs`]. HiGHS drops entries below 1e-9 (`small_matrix_value`) whatever
 /// they do to the row; here [`TINY_COEFF_LOSS`] bounds that, so the size can be larger.
@@ -1268,29 +1240,42 @@ fn assemble_lp_rows(
     }
     let sp = SparseCols::from_csc(col_ptr, row_idx, vals);
 
-    // Full column bounds: structural (l/u) then slacks. The upper bound of a slack is
-    // derived from the row's least activity, `s_r = b_r - (A x)_r <= b_r - min_r`, and
-    // open where that is ([`least_activity`]). A finite one is load-bearing for
-    // certification (quality ratchet, 2026-07-19): the Neumaier-Shcherbina evaluation
-    // returns `None` whenever a nonzero reduced cost meets an open end, and a
-    // roundoff-level `rc = -y_r ~ -1e-13` on any open slack ends it: 51 % of tanksize
-    // nodes were uncertified. For the open ones [`ns_bound_with_repair`] sets such a
-    // `y_r` to zero.
+    // Full column bounds: structural (l/u) then slacks. Slack upper bounds are
+    // FINITE, derived from row min-activity: `s_r = b_r − (A x)_r <= b_r − min_r`
+    // with `min_r = Σ_j min(a_rj l_j, a_rj u_j)`, wherever every structural bound of
+    // the row is. This is load-bearing for certification (quality ratchet,
+    // 2026-07-19): the Neumaier–Shcherbina evaluation returns `None` whenever a
+    // nonzero reduced cost meets an infinite (`>= 1e20`) bound, and slacks at
+    // `1e20` made a roundoff-level `rc = −y_r ≈ −1e−13` on ANY slack kill the
+    // whole certificate — measured 51 % of tanksize nodes uncertified. A finite
+    // slack range keeps the NS term bounded and the certificate finite; for an open
+    // one [`ns_bound_with_repair`] sets such a `y_r` to zero.
     let mut lfull = l;
     let mut ufull = u;
     lfull.extend(std::iter::repeat_n(0.0, m));
     for (r, (rc, rcoef, rhs)) in rows.iter().enumerate() {
-        // #956: the cap makes the least activity a LOWER limit on the row's (`s_r <= cap`
-        // is `a.x >= rhs - cap`), and it is itself a rounded sum over box endpoints.
-        // Rounded the wrong way it cuts the very point that attains the minimum, so round
-        // it OUTWARD (down) by the same ulp-scaled guard the envelope rows use. Guarding
-        // the row rhs alone would make this worse, not better: raising `rhs` without
-        // raising `cap` raises the row's lower limit too.
-        let cap = least_activity(rc, rcoef, &lfull, &ufull).map_or(LP_SENTINEL, |(act, mag)| {
-            (rhs - (act - mc::outward_slack(mag))).max(0.0)
-        });
+        let mut min_act = 0.0f64;
+        let mut act_mag = 0.0f64;
+        for (c, v) in rc.iter().zip(rcoef.iter()) {
+            let term = mc::least_term(*v, lfull[*c], ufull[*c]);
+            min_act += term;
+            act_mag += mc::bounded_mag(term);
+        }
+        // #956: `cap` turns `min_act` into a LOWER limit on the row activity
+        // (`s_r <= cap` is `a·x >= rhs − cap = min_act`), and `min_act` is itself a
+        // rounded sum over box endpoints. Rounded the wrong way it cuts the very
+        // point that attains the minimum — so round it OUTWARD (down) by the same
+        // ulp-scaled guard the envelope rows use. Guarding the row rhs alone would
+        // make this worse, not better: raising `rhs` without raising `cap` raises
+        // the row's lower limit too.
+        let min_act = min_act - mc::outward_slack(act_mag);
+        let cap = if min_act.is_finite() {
+            (rhs - min_act).max(0.0)
+        } else {
+            1e20
+        };
         debug_assert_eq!(ufull.len(), n_cols + r);
-        ufull.push(cap.min(LP_SENTINEL));
+        ufull.push(cap.min(1e20));
     }
 
     AssembledLp {
@@ -2262,40 +2247,6 @@ mod tests {
             obbt_candidates: vec![0, 1],
             obj_floor: None,
         }
-    }
-
-    /// The slack of a row over an open column is open. `1e20` in its place gave the slack
-    /// of `x - 1e-3 z <= 0` the end 1e17, and the unbounded `min -1e-17 z` the bound -1000.
-    #[test]
-    fn the_slack_of_a_row_over_an_open_column_is_open() {
-        let mut spec = bilinear_spec();
-        spec.terms.clear();
-        spec.obbt_candidates.clear();
-        spec.c = vec![0.0, 0.0, -1e-17];
-        spec.fixed_rows = [1.0, 1e5]
-            .map(|a| FixedRow {
-                cols: vec![0, 1, 2],
-                coeffs: vec![a, 0.0, -1e-3],
-                rhs: 0.0,
-            })
-            .to_vec();
-        let (lo, hi) = ([1.0, -1e20, 0.0], [2.0, 1e20, 1e20]);
-        let lp = assemble_node_lp(&spec, &lo, &hi);
-        assert_eq!(lp.u[3..], [1e20, 1e20]);
-        let opts = SimplexOptions::default();
-        let start = cold_dual_start_basis(&[0.0; 5], &lp.l, &lp.u, lp.m, lp.n_total);
-        for warm in [None, start.as_ref()] {
-            let res = solve_spatial_node_from(&spec, &lo, &hi, false, &opts, warm);
-            assert_eq!(res.bound, f64::NEG_INFINITY, "{:?}", res.status);
-        }
-        // With an end for `z` the slack has one, rounded outward.
-        let lp = assemble_node_lp(&spec, &lo, &[2.0, 1e20, 5.0]);
-        assert!(lp.u[3] >= 0.0 && lp.u[3] < 1e-12, "{}", lp.u[3]);
-        let act = |l: f64, u: f64| least_activity(&[0, 1], &[2.0, -3.0], &[1.0, l], &[4.0, u]);
-        assert_eq!(act(-1e20, 5.0), Some((-13.0, 17.0)));
-        assert_eq!(act(0.0, 1e20), None);
-        assert_eq!(act(0.0, f64::INFINITY), None);
-        assert_eq!(act(0.0, 9e19).map(|a| a.0), Some(2.0 - 3.0 * 9e19));
     }
 
     /// #2430: a basic `<=` slack whose reduced cost is rounding noise on its open
@@ -3365,6 +3316,35 @@ mod tests {
         let (rows_r, _) = lp.sp.col(3);
         assert!(rows_r.is_empty());
         assert!(lp.l[3] <= -1e20 && lp.u[3] >= 1e20);
+    }
+
+    /// `1e20` is no bound, and `1e-6 * 1e20` no activity: a cap of 1e14 on the slack of
+    /// `1e-6 x <= 3` cuts off every `x < -1e20`, which the box holds.
+    #[test]
+    fn a_row_over_an_open_column_leaves_its_slack_open() {
+        let spec = SpatialKernelSpec {
+            n_cols: 1,
+            n_orig: 1,
+            c: vec![1.0],
+            integrality: vec![false],
+            global_lo: vec![-1e20],
+            global_hi: vec![5.0],
+            blf_terms: vec![],
+            uni_terms: vec![],
+            ..pole_chain_spec()
+        };
+        let row = |v: f64| FixedRow {
+            cols: vec![0],
+            coeffs: vec![v],
+            rhs: 3.0,
+        };
+        let cap = |v: f64, lo: f64, hi: f64| {
+            assemble_node_lp_with_cuts(&spec, &[lo], &[hi], &[row(v)]).u[1]
+        };
+        assert_eq!(cap(1e-6, -1e20, 5.0), 1e20);
+        assert_eq!(cap(-1e-6, -5.0, 1e20), 1e20);
+        // A side that is one still caps it, or no node would have a bound.
+        assert!((cap(1e-6, -1e6, 5.0) - 4.0).abs() < 1e-9);
     }
 
     /// `r = exp(t)` with `t >= 60` is above the sentinel, and the column's open upper end

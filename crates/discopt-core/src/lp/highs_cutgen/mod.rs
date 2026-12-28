@@ -73,6 +73,8 @@ pub mod transformed_lp;
 pub mod vbound;
 
 #[cfg(test)]
+mod large_bounds;
+#[cfg(test)]
 pub(crate) mod replay;
 #[cfg(test)]
 mod replay_pool;

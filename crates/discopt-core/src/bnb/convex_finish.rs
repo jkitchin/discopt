@@ -11,7 +11,7 @@
 //! sections 233 and 234 of `docs/dev/performance-plan.md`).
 
 use crate::bnb::convex_model::Tangent;
-use crate::bnb::convex_solve::{milp_options, working_form, Master, State, INF, VIOLATION};
+use crate::bnb::convex_solve::{milp_options, working_form, Master, Root, State, INF, VIOLATION};
 use crate::bnb::convex_terms::ConvexTerms;
 use crate::bnb::milp_driver::{solve_milp_hooked, MilpResult, MilpStatus, MilpStop};
 use crate::bnb::spatial_solve::SolveOptions;
@@ -64,7 +64,7 @@ pub(super) struct Finish {
     /// No point is better, in the MILP's units.
     pub(super) bound: f64,
     /// One that holds before any branching.
-    pub(super) root_bound: Option<f64>,
+    pub(super) root: Root,
     pub(super) nodes: usize,
     /// The model has no point.
     pub(super) infeasible: bool,
@@ -188,7 +188,7 @@ impl Master<'_, '_> {
         let n = self.convex.n_vars;
         let mut out = Finish {
             bound,
-            root_bound: None,
+            root: None,
             nodes: 0,
             infeasible: false,
         };
@@ -238,8 +238,8 @@ impl Master<'_, '_> {
             if own.is_finite() {
                 out.bound = out.bound.max(own);
             }
-            if out.root_bound.is_none() {
-                out.root_bound = found.proved_root_bound().filter(|b| *b <= out.bound);
+            if out.root.is_none() {
+                out.root = found.proved_root().filter(|(b, _)| *b <= out.bound);
             }
             let has_point = found.status != MilpStatus::Infeasible
                 && found.x.len() >= self.convex.lo.len()
@@ -426,7 +426,7 @@ mod tests {
             let s = prove_convex(&m, None)
                 .unwrap()
                 .expect("convex")
-                .with_master(&opts, None, None, |master| {
+                .with_master(&opts, None, None, true, |master| {
                     master.root(&opts);
                     let first = master.begin(&opts);
                     let end = master.finish(&opts, f64::NEG_INFINITY, 0);
@@ -463,7 +463,7 @@ mod tests {
         prove_convex(&m, None)
             .unwrap()
             .expect("convex")
-            .with_master(&opts, None, None, |master| {
+            .with_master(&opts, None, None, true, |master| {
                 let end = master.finish(&opts, f64::NEG_INFINITY, 0);
                 assert!(end.nodes > 0);
                 let mut st = master.lock();
@@ -490,7 +490,7 @@ mod tests {
             prove_convex(m, None)
                 .unwrap()
                 .expect("convex")
-                .with_master(&opts, None, None, |master| {
+                .with_master(&opts, None, None, true, |master| {
                     let end = master.finish(&opts, f64::NEG_INFINITY, 0);
                     seen = Some((end.infeasible, end.nodes));
                     let mut st = master.lock();

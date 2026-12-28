@@ -27,7 +27,8 @@
 //! reference so any divergence is caught.
 
 use crate::bnb::branching::Pseudocosts;
-use crate::bnb::spatial_kernel::{kernel_ns_repair_enabled, least_activity, ns_bound_with_repair};
+use crate::bnb::mccormick_patch::least_term;
+use crate::bnb::spatial_kernel::{kernel_ns_repair_enabled, ns_bound_with_repair};
 use crate::lp::basis::{Basis, BASIC};
 use crate::lp::cover::separate_cover_csc;
 use crate::lp::crossover::LpView;
@@ -592,14 +593,6 @@ fn node_bound(
     ns_bound_with_repair(y, sp, m, n_total, c, l, u, b, kernel_ns_repair_enabled())
 }
 
-/// The upper end of the slack of a `<=` row over the box: finite where the row's least activity
-/// is, which keeps the Neumaier-Shcherbina bound finite, and `1e20` (open) where an open column
-/// leaves the row none.
-fn slack_cap(row: &AsmRow, l: &[f64], u: &[f64]) -> f64 {
-    least_activity(&row.cols, &row.coeffs, l, u)
-        .map_or(1e20, |(act, _)| (row.rhs - act).clamp(0.0, 1e20))
-}
-
 /// Assemble the standard-form node LP `[A | I] z = b` over the box `(lo, hi)`.
 ///
 /// Every row gets an explicit slack: `≤` rows a slack in `[0, cap]` (cap from row
@@ -645,8 +638,17 @@ fn assemble(
             u.push(0.0); // slack fixed at 0 → equality
             continue;
         }
-        let cap = slack_cap(row, &l, &u);
-        u.push(cap);
+        // ≤ row: finite slack cap from min-activity (keeps NS bound finite).
+        let mut min_act = 0.0f64;
+        for (c, v) in row.cols.iter().zip(row.coeffs.iter()) {
+            min_act += least_term(*v, l[*c], u[*c]);
+        }
+        let cap = if min_act.is_finite() {
+            (row.rhs - min_act).max(0.0)
+        } else {
+            1e20
+        };
+        u.push(cap.min(1e20));
     }
     (sp, m, n_total, b, l, u)
 }
@@ -2260,7 +2262,15 @@ impl W0WarmLp {
         if row.is_eq {
             return 0.0;
         }
-        slack_cap(row, lo, hi)
+        let mut min_act = 0.0f64;
+        for (c, v) in row.cols.iter().zip(row.coeffs.iter()) {
+            min_act += least_term(*v, lo[*c], hi[*c]);
+        }
+        if min_act.is_finite() {
+            (row.rhs - min_act).clamp(0.0, 1e20)
+        } else {
+            1e20
+        }
     }
 
     /// Roll node-local cuts (and any post-cut tangents) off the shared LP back to
@@ -2767,29 +2777,6 @@ mod tests {
             substitute_slacks(&exact, &[row], 2, &[0.0; 2], &[1e20, 1.0]).is_some(),
             "exact, open"
         );
-    }
-
-    /// The slack of a row over an open column is open, not `1e20` less the row's other terms,
-    /// and the bound survives rounding in that slack's reduced cost.
-    #[test]
-    fn a_row_over_an_open_column_has_an_open_slack() {
-        let row = |v: f64| AsmRow {
-            cols: vec![0, 1],
-            coeffs: vec![2.0, v],
-            rhs: 8.0,
-            is_eq: false,
-        };
-        let (l, u) = ([1.0, 0.0], [4.0, 1e20]);
-        assert_eq!(slack_cap(&row(-1e-3), &l, &u), 1e20);
-        assert_eq!(slack_cap(&row(1e-3), &l, &u), 6.0);
-        assert_eq!(slack_cap(&row(-1e-3), &l, &[4.0, 1e3]), 7.0);
-        let (sp, m, n, b, l, u) = assemble(2, &l, &u, &[row(-1e-3)]);
-        assert_eq!(u[2], 1e20);
-        // min x0: 1 for every dual, and for one that rounding left on the wrong side.
-        for y in [0.0, 1e-17, -1e-17] {
-            let bound = node_bound(&[y], &sp, m, n, &[1.0, 0.0, 0.0], &l, &u, &b);
-            assert!(bound <= 1.0 && bound > 1.0 - 1e-9, "{y}: {bound}");
-        }
     }
 
     /// Rewriting a cut from slacks to variables must not tighten it at any point, also
@@ -3811,6 +3798,42 @@ mod tests {
         let g = row.gradient_dense(&x, N);
         assert!((g[0] - (-0.3)).abs() < 1e-15);
         assert!((g[2] - 1.0).abs() < 1e-15);
+    }
+
+    /// `1e20` is no bound, and `1e-6 * 1e20` no activity: a cap of 1e14 on the slack of
+    /// `1e-6 x <= 3` cuts off every `x < -1e20`, which the box holds.
+    #[test]
+    fn a_row_over_an_open_column_leaves_its_slack_open() {
+        for open in [1e20, f64::INFINITY] {
+            for (v, lo, hi) in [(1e-6, -open, 5.0), (-1e-6, -5.0, open)] {
+                let row = AsmRow {
+                    cols: vec![0],
+                    coeffs: vec![v],
+                    rhs: 3.0,
+                    is_eq: false,
+                };
+                let u = assemble(1, &[lo], &[hi], &[row]).5;
+                assert_eq!(u[1], 1e20, "{v} * [{lo}, {hi}]");
+            }
+        }
+    }
+
+    /// The bound of a node with an open slack survives rounding in that slack's reduced cost.
+    #[test]
+    fn a_node_with_an_open_slack_keeps_its_bound() {
+        let row = AsmRow {
+            cols: vec![0, 1],
+            coeffs: vec![2.0, -1e-3],
+            rhs: 8.0,
+            is_eq: false,
+        };
+        let (sp, m, n, b, l, u) = assemble(2, &[1.0, 0.0], &[4.0, 1e20], &[row]);
+        assert_eq!(u[2], 1e20);
+        // min x0: 1 for every dual, and for one that rounding left on the wrong side.
+        for y in [0.0, 1e-17, -1e-17] {
+            let bound = node_bound(&[y], &sp, m, n, &[1.0, 0.0, 0.0], &l, &u, &b);
+            assert!(bound <= 1.0 && bound > 1.0 - 1e-9, "{y}: {bound}");
+        }
     }
 
     // ── a discarded subtree must never yield a certificate (#871) ─────────────

@@ -75,10 +75,9 @@ const SMALL_MATRIX_VALUE: f64 = 1e-9;
 /// propagation was written against.)
 ///
 /// A bound derived from entry `a` is `(rhs - residual activity) / a`, and the
-/// residual activity carries the round-off of the incremental activity updates
-/// (`newbound - oldbound` is rounded before it is accumulated, even into a
-/// `CDouble`), of order `eps` times the row's magnitudes. Dividing that by a
-/// cancellation residue amplifies it beyond any tolerance. Measured (#2362): a
+/// residual activity carries the round-off of the row's activity (then a sum of rounded
+/// products, see [`activity_contribution_min`]), of order `eps` times the row's
+/// magnitudes. Dividing that by a cancellation residue amplifies it beyond any tolerance. Measured (#2362): a
 /// permuted MIPLIB 2122 kept `5.55e-17 x_516` in an equality whose other columns
 /// were all fixed at 0 under a probe; the residual activity read `6.9e-12` instead
 /// of 0, so the row "implied" `x_516 <= -124557` against `x_516 >= 0`, the probe was
@@ -266,32 +265,29 @@ impl DomainModel {
     }
 }
 
-fn activity_contribution_min(coef: f64, lb: f64, ub: f64) -> f64 {
-    if coef < 0.0 {
-        if ub == INF {
-            return -INF;
-        }
-        coef * ub
-    } else {
-        if lb == -INF {
-            return -INF;
-        }
-        coef * lb
-    }
+/// What a column adds to the least activity of a row (`activityContributionMin`), and `None`
+/// where that is minus infinity.
+///
+/// Divergence from HiGHS, which rounds `coef * bound` to a double here and then takes the
+/// product off again unrounded, in [`compute_delta`], when the bound moves. The rounding stays
+/// in the activity: 1e-4 for a bound of 1e12, and hundreds for 1e18. A row whose largest
+/// activity was 5.82 stood at -438 for that and was called redundant, a binary was fixed for
+/// it, and a MILP was certified at -19.922 where the optimum is -19.963. Unrounded on both
+/// sides, a bound that is gone leaves nothing.
+pub(crate) fn activity_contribution_min(coef: f64, lb: f64, ub: f64) -> Option<CDouble> {
+    let (bound, open) = if coef < 0.0 { (ub, INF) } else { (lb, -INF) };
+    (bound != open).then(|| CDouble::from(bound) * coef)
 }
 
-fn activity_contribution_max(coef: f64, lb: f64, ub: f64) -> f64 {
-    if coef < 0.0 {
-        if lb == -INF {
-            return INF;
-        }
-        coef * lb
-    } else {
-        if ub == INF {
-            return INF;
-        }
-        coef * ub
-    }
+/// The same for the largest activity and infinity.
+fn activity_contribution_max(coef: f64, lb: f64, ub: f64) -> Option<CDouble> {
+    let (bound, open) = if coef < 0.0 { (lb, -INF) } else { (ub, INF) };
+    (bound != open).then(|| CDouble::from(bound) * coef)
+}
+
+/// `val * (to - from)`, unrounded.
+fn moved(val: f64, from: f64, to: f64) -> CDouble {
+    (CDouble::from(to) - from) * val
 }
 
 fn compute_delta(val: f64, oldbound: f64, newbound: f64, inf: f64, numinfs: &mut i32) -> CDouble {
@@ -302,7 +298,7 @@ fn compute_delta(val: f64, oldbound: f64, newbound: f64, inf: f64, numinfs: &mut
         *numinfs += 1;
         CDouble::from(-oldbound) * val
     } else {
-        (CDouble::from(newbound) - CDouble::from(oldbound)) * val
+        moved(val, oldbound, newbound)
     }
 }
 
@@ -1011,12 +1007,12 @@ impl Domain {
     }
 
     /// `getMinCutActivity(cutpool, cut)`.
-    pub fn min_cut_activity(&self, pool: usize, cut: usize) -> f64 {
+    pub fn min_cut_activity(&self, pool: usize, cut: usize) -> CDouble {
         let cp = &self.cutpools[pool];
         if cut < cp.flags.len() && cp.flags[cut] & 2 == 0 && cp.activity_inf[cut] == 0 {
-            cp.activity[cut].to_f64()
+            cp.activity[cut]
         } else {
-            -INF
+            CDouble::from(-INF)
         }
     }
 
@@ -1311,20 +1307,20 @@ impl Domain {
     }
 
     /// `getMinActivity(row)`.
-    pub fn min_activity(&self, row: usize) -> f64 {
+    pub fn min_activity(&self, row: usize) -> CDouble {
         if self.activitymininf[row] == 0 {
-            self.activitymin[row].to_f64()
+            self.activitymin[row]
         } else {
-            -INF
+            CDouble::from(-INF)
         }
     }
 
     /// `getMaxActivity(row)`.
-    pub fn max_activity(&self, row: usize) -> f64 {
+    pub fn max_activity(&self, row: usize) -> CDouble {
         if self.activitymaxinf[row] == 0 {
-            self.activitymax[row].to_f64()
+            self.activitymax[row]
         } else {
-            INF
+            CDouble::from(INF)
         }
     }
 
@@ -1415,7 +1411,7 @@ impl Domain {
             proofinds,
             proofvals,
             proofrhs,
-            activitymin.to_f64(),
+            activitymin,
         ) {
             return Vec::new();
         }
@@ -1502,16 +1498,9 @@ impl Domain {
             }
         }
         for &col in &nz[starts[np]..] {
-            if cost[col] > 0.0 {
-                if self.col_lower[col] == -INF {
-                    op.num_inf_obj_lower += 1;
-                } else {
-                    op.objective_lower += self.col_lower[col] * cost[col];
-                }
-            } else if self.col_upper[col] == INF {
-                op.num_inf_obj_lower += 1;
-            } else {
-                op.objective_lower += self.col_upper[col] * cost[col];
+            match activity_contribution_min(cost[col], self.col_lower[col], self.col_upper[col]) {
+                None => op.num_inf_obj_lower += 1,
+                Some(c) => op.objective_lower += c,
             }
         }
         self.obj_prop = Some(Box::new(op));
@@ -1651,16 +1640,8 @@ impl Domain {
         let partition_pos = op.obj.col_partition_pos(col);
         let mut infeasible = false;
         if partition_pos == -1 {
-            if oldbound == inf {
-                op.num_inf_obj_lower -= 1;
-            } else {
-                op.objective_lower -= oldbound * cost;
-            }
-            if newbound == inf {
-                op.num_inf_obj_lower += 1;
-            } else {
-                op.objective_lower += newbound * cost;
-            }
+            op.objective_lower +=
+                compute_delta(cost, oldbound, newbound, inf, &mut op.num_inf_obj_lower);
             let loosened = if lower {
                 newbound < oldbound
             } else {
@@ -1907,14 +1888,14 @@ impl Domain {
                         self.check_change_bound(
                             BoundType::Upper,
                             col,
-                            (capacity + self.col_lower[col] * cost[col]) / cost[col],
+                            (capacity + CDouble::from(self.col_lower[col]) * cost[col]) / cost[col],
                             Reason::Objective,
                         )
                     } else {
                         self.check_change_bound(
                             BoundType::Lower,
                             col,
-                            (capacity + self.col_upper[col] * cost[col]) / cost[col],
+                            (capacity + CDouble::from(self.col_upper[col]) * cost[col]) / cost[col],
                             Reason::Objective,
                         )
                     };
@@ -2125,10 +2106,9 @@ impl Domain {
             let col = self.model.ar_index[k];
             let (lb, ub) = self.bounds_for_activity(col);
             let c = activity_contribution_min(self.model.ar_value[k], lb, ub);
-            if c == -INF {
-                ninf += 1;
-            } else {
-                act += c;
+            match c {
+                None => ninf += 1,
+                Some(c) => act += c,
             }
         }
         act.renormalize();
@@ -2142,10 +2122,9 @@ impl Domain {
         for (&col, &val) in inds.iter().zip(vals) {
             let (lb, ub) = self.bounds_for_activity(col);
             let c = activity_contribution_min(val, lb, ub);
-            if c == -INF {
-                ninf += 1;
-            } else {
-                act += c;
+            match c {
+                None => ninf += 1,
+                Some(c) => act += c,
             }
         }
         act.renormalize();
@@ -2160,10 +2139,9 @@ impl Domain {
             let col = self.model.ar_index[k];
             let (lb, ub) = self.bounds_for_activity(col);
             let c = activity_contribution_max(self.model.ar_value[k], lb, ub);
-            if c == INF {
-                ninf += 1;
-            } else {
-                act += c;
+            match c {
+                None => ninf += 1,
+                Some(c) => act += c,
             }
         }
         act.renormalize();
@@ -2271,13 +2249,10 @@ impl Domain {
                 continue;
             }
             let contrib = activity_contribution_min(val, self.col_lower[col], self.col_upper[col]);
-            let minresact = if ninfmin == 1 {
-                if contrib != -INF {
-                    continue;
-                }
-                minactivity
-            } else {
-                minactivity - contrib
+            let minresact = match (contrib, ninfmin) {
+                (Some(contrib), 0) => minactivity - contrib,
+                (None, 1) => minactivity,
+                _ => continue,
             };
             let bound_val = (rupper - minresact) / val;
             if (bound_val.to_f64() * K_HIGHS_TINY).abs() > self.feastol {
@@ -2320,13 +2295,10 @@ impl Domain {
                 continue;
             }
             let contrib = activity_contribution_max(val, self.col_lower[col], self.col_upper[col]);
-            let maxresact = if ninfmax == 1 {
-                if contrib != INF {
-                    continue;
-                }
-                maxactivity
-            } else {
-                maxactivity - contrib
+            let maxresact = match (contrib, ninfmax) {
+                (Some(contrib), 0) => maxactivity - contrib,
+                (None, 1) => maxactivity,
+                _ => continue,
             };
             let bound_val = (rlower - maxresact) / val;
             if (bound_val.to_f64() * K_HIGHS_TINY).abs() > self.feastol {
@@ -3645,7 +3617,7 @@ type Frontier = BTreeMap<i64, DomainChange>;
 /// `ConflictSet::ResolveCandidate`.
 #[derive(Clone, Copy, Debug, Default)]
 struct ResolveCandidate {
-    delta: f64,
+    delta: CDouble,
     base_bound: f64,
     prio: f64,
     bound_pos: i64,
@@ -3771,14 +3743,14 @@ impl<'a> ConflictSet<'a> {
         inds: &[usize],
         vals: &[f64],
         rhs: f64,
-        max_act: f64,
+        max_act: CDouble,
     ) -> bool {
         if max_act == INF {
             return false;
         }
         let mut domchg_val = 0.0;
         self.resolve_buffer.clear();
-        let mut m = CDouble::from(max_act);
+        let mut m = max_act;
         for i in 0..inds.len() {
             let col = inds[i];
             if col == domchg.1.column {
@@ -3799,7 +3771,7 @@ impl<'a> ConflictSet<'a> {
                 if let Some(fd) = current_frontier.get(&bp) {
                     cand.base_bound = fd.boundval;
                     if cand.base_bound != gub {
-                        m += vals[i] * (cand.base_bound - gub);
+                        m += moved(vals[i], gub, cand.base_bound);
                     }
                     if cand.base_bound <= ub {
                         continue;
@@ -3807,7 +3779,7 @@ impl<'a> ConflictSet<'a> {
                 } else {
                     cand.base_bound = gub;
                 }
-                cand.delta = vals[i] * (ub - cand.base_bound);
+                cand.delta = moved(vals[i], cand.base_bound, ub);
                 cand.prio = compute_prio(vals[i], ub, gub, self.nodes.num_nodes_down(col));
             } else {
                 let (lb, bp) = self.localdom.col_lower_pos(col, domchg.0);
@@ -3819,7 +3791,7 @@ impl<'a> ConflictSet<'a> {
                 if let Some(fd) = current_frontier.get(&bp) {
                     cand.base_bound = fd.boundval;
                     if cand.base_bound != glb {
-                        m += vals[i] * (cand.base_bound - glb);
+                        m += moved(vals[i], glb, cand.base_bound);
                     }
                     if cand.base_bound >= lb {
                         continue;
@@ -3827,7 +3799,7 @@ impl<'a> ConflictSet<'a> {
                 } else {
                     cand.base_bound = glb;
                 }
-                cand.delta = vals[i] * (lb - cand.base_bound);
+                cand.delta = moved(vals[i], cand.base_bound, lb);
                 cand.prio = compute_prio(vals[i], lb, glb, self.nodes.num_nodes_up(col));
             }
             self.resolve_buffer.push(cand);
@@ -3853,12 +3825,11 @@ impl<'a> ConflictSet<'a> {
         } else {
             b0 += self.epsilon();
         }
-        b0 *= domchg_val;
-        let mupper = rhs - b0;
+        let mupper = CDouble::from(rhs) - CDouble::from(b0) * domchg_val;
         if domchg_val < 0.0 {
-            m -= domchg_val * self.globaldom.col_lower[col];
+            m -= CDouble::from(self.globaldom.col_lower[col]) * domchg_val;
         } else {
-            m -= domchg_val * self.globaldom.col_upper[col];
+            m -= CDouble::from(self.globaldom.col_upper[col]) * domchg_val;
         }
         self.resolve_linear_geq(m, mupper, vals)
     }
@@ -3871,14 +3842,14 @@ impl<'a> ConflictSet<'a> {
         inds: &[usize],
         vals: &[f64],
         rhs: f64,
-        min_act: f64,
+        min_act: CDouble,
     ) -> bool {
         if min_act == -INF {
             return false;
         }
         let mut domchg_val = 0.0;
         self.resolve_buffer.clear();
-        let mut m = CDouble::from(min_act);
+        let mut m = min_act;
         for i in 0..inds.len() {
             let col = inds[i];
             if col == domchg.1.column {
@@ -3899,7 +3870,7 @@ impl<'a> ConflictSet<'a> {
                 if let Some(fd) = current_frontier.get(&bp) {
                     cand.base_bound = fd.boundval;
                     if cand.base_bound != glb {
-                        m += vals[i] * (cand.base_bound - glb);
+                        m += moved(vals[i], glb, cand.base_bound);
                     }
                     if cand.base_bound >= lb {
                         continue;
@@ -3907,7 +3878,7 @@ impl<'a> ConflictSet<'a> {
                 } else {
                     cand.base_bound = glb;
                 }
-                cand.delta = vals[i] * (lb - cand.base_bound);
+                cand.delta = moved(vals[i], cand.base_bound, lb);
                 cand.prio = compute_prio(vals[i], lb, glb, self.nodes.num_nodes_up(col));
             } else {
                 let (ub, bp) = self.localdom.col_upper_pos(col, domchg.0);
@@ -3919,7 +3890,7 @@ impl<'a> ConflictSet<'a> {
                 if let Some(fd) = current_frontier.get(&bp) {
                     cand.base_bound = fd.boundval;
                     if cand.base_bound != gub {
-                        m += vals[i] * (cand.base_bound - gub);
+                        m += moved(vals[i], gub, cand.base_bound);
                     }
                     if cand.base_bound <= ub {
                         continue;
@@ -3927,7 +3898,7 @@ impl<'a> ConflictSet<'a> {
                 } else {
                     cand.base_bound = gub;
                 }
-                cand.delta = vals[i] * (ub - cand.base_bound);
+                cand.delta = moved(vals[i], cand.base_bound, ub);
                 cand.prio = compute_prio(vals[i], ub, gub, self.nodes.num_nodes_down(col));
             }
             self.resolve_buffer.push(cand);
@@ -3952,12 +3923,11 @@ impl<'a> ConflictSet<'a> {
         } else {
             b0 += self.epsilon();
         }
-        b0 *= domchg_val;
-        let mlower = rhs - b0;
+        let mlower = CDouble::from(rhs) - CDouble::from(b0) * domchg_val;
         if domchg_val < 0.0 {
-            m -= domchg_val * self.globaldom.col_upper[col];
+            m -= CDouble::from(self.globaldom.col_upper[col]) * domchg_val;
         } else {
-            m -= domchg_val * self.globaldom.col_lower[col];
+            m -= CDouble::from(self.globaldom.col_lower[col]) * domchg_val;
         }
         self.resolve_linear_leq(m, mlower, vals)
     }
@@ -3984,7 +3954,7 @@ impl<'a> ConflictSet<'a> {
     }
 
     /// `resolveLinearGeq(M, Mupper, vals)`.
-    fn resolve_linear_geq(&mut self, mut m: CDouble, mupper: f64, vals: &[f64]) -> bool {
+    fn resolve_linear_geq(&mut self, mut m: CDouble, mupper: CDouble, vals: &[f64]) -> bool {
         self.resolved_domain_changes.clear();
         let ft = self.feastol();
         let eps = self.epsilon();
@@ -4034,7 +4004,7 @@ impl<'a> ConflictSet<'a> {
                         // instead only makes the explanation stronger, so it stays
                         // valid; where the invariant held, nothing changes.
                         let dropped = m - cand.delta;
-                        let relaxed = m + vals[i] * (relax_lb - lb);
+                        let relaxed = m + moved(vals[i], lb, relax_lb);
                         if relax_lb - glb <= eps && (dropped - mupper).to_f64() <= ft {
                             // Dropped from the explanation altogether.
                             let last = self.resolved_domain_changes.len() - 1;
@@ -4066,7 +4036,7 @@ impl<'a> ConflictSet<'a> {
                             continue;
                         }
                         let dropped = m - cand.delta;
-                        let relaxed = m + vals[i] * (relax_ub - ub);
+                        let relaxed = m + moved(vals[i], ub, relax_ub);
                         if relax_ub - gub >= -eps && (dropped - mupper).to_f64() <= ft {
                             let last = self.resolved_domain_changes.len() - 1;
                             self.resolved_domain_changes.swap(last, ku);
@@ -4095,7 +4065,7 @@ impl<'a> ConflictSet<'a> {
     }
 
     /// `resolveLinearLeq(M, Mlower, vals)`.
-    fn resolve_linear_leq(&mut self, mut m: CDouble, mlower: f64, vals: &[f64]) -> bool {
+    fn resolve_linear_leq(&mut self, mut m: CDouble, mlower: CDouble, vals: &[f64]) -> bool {
         self.resolved_domain_changes.clear();
         let ft = self.feastol();
         let eps = self.epsilon();
@@ -4137,7 +4107,7 @@ impl<'a> ConflictSet<'a> {
                         // As in `resolve_linear_geq`: only when the explanation still
                         // covers `mlower` afterwards (`covered >= -ft`).
                         let dropped = m - cand.delta;
-                        let relaxed = m + vals[i] * (relax_lb - lb);
+                        let relaxed = m + moved(vals[i], lb, relax_lb);
                         if relax_lb - glb <= eps && (dropped - mlower).to_f64() >= -ft {
                             let last = self.resolved_domain_changes.len() - 1;
                             self.resolved_domain_changes.swap(last, ku);
@@ -4168,7 +4138,7 @@ impl<'a> ConflictSet<'a> {
                             continue;
                         }
                         let dropped = m - cand.delta;
-                        let relaxed = m + vals[i] * (relax_ub - ub);
+                        let relaxed = m + moved(vals[i], ub, relax_ub);
                         if relax_ub - gub >= -eps && (dropped - mlower).to_f64() >= -ft {
                             let last = self.resolved_domain_changes.len() - 1;
                             self.resolved_domain_changes.swap(last, ku);
@@ -4239,7 +4209,7 @@ impl<'a> ConflictSet<'a> {
                 if ninfmin > 0 {
                     return false;
                 }
-                self.explain_infeasibility_leq(&inds, &vals, rhs, min_act.to_f64())
+                self.explain_infeasibility_leq(&inds, &vals, rhs, min_act)
             }
             Reason::Cut(pool, cut) => {
                 let (inds, vals, rhs) = self.cut_row(pool, cut);
@@ -4312,7 +4282,7 @@ impl<'a> ConflictSet<'a> {
         inds: &[usize],
         vals: &[f64],
         rhs: f64,
-        max_act: f64,
+        max_act: CDouble,
     ) -> bool {
         if max_act == INF {
             return false;
@@ -4332,7 +4302,7 @@ impl<'a> ConflictSet<'a> {
                 if cand.base_bound <= ub || bp == -1 {
                     continue;
                 }
-                cand.delta = vals[i] * (ub - cand.base_bound);
+                cand.delta = moved(vals[i], cand.base_bound, ub);
                 cand.prio = compute_prio(
                     vals[i],
                     ub,
@@ -4346,7 +4316,7 @@ impl<'a> ConflictSet<'a> {
                 if cand.base_bound >= lb || bp == -1 {
                     continue;
                 }
-                cand.delta = vals[i] * (lb - cand.base_bound);
+                cand.delta = moved(vals[i], cand.base_bound, lb);
                 cand.prio = compute_prio(
                     vals[i],
                     lb,
@@ -4358,7 +4328,7 @@ impl<'a> ConflictSet<'a> {
         }
         pdqsort(&mut self.resolve_buffer, candidate_less);
         let mupper = rhs - 10.0f64.max(rhs.abs()) * self.feastol();
-        self.resolve_linear_geq(CDouble::from(max_act), mupper, vals)
+        self.resolve_linear_geq(max_act, CDouble::from(mupper), vals)
     }
 
     /// `explainInfeasibilityLeq(inds, vals, len, rhs, minActivity)`.
@@ -4367,7 +4337,7 @@ impl<'a> ConflictSet<'a> {
         inds: &[usize],
         vals: &[f64],
         rhs: f64,
-        min_act: f64,
+        min_act: CDouble,
     ) -> bool {
         if min_act == -INF {
             return false;
@@ -4387,7 +4357,7 @@ impl<'a> ConflictSet<'a> {
                 if cand.base_bound >= lb || bp == -1 {
                     continue;
                 }
-                cand.delta = vals[i] * (lb - cand.base_bound);
+                cand.delta = moved(vals[i], cand.base_bound, lb);
                 cand.prio = compute_prio(
                     vals[i],
                     lb,
@@ -4401,7 +4371,7 @@ impl<'a> ConflictSet<'a> {
                 if cand.base_bound <= ub || bp == -1 {
                     continue;
                 }
-                cand.delta = vals[i] * (ub - cand.base_bound);
+                cand.delta = moved(vals[i], cand.base_bound, ub);
                 cand.prio = compute_prio(
                     vals[i],
                     ub,
@@ -4413,7 +4383,7 @@ impl<'a> ConflictSet<'a> {
         }
         pdqsort(&mut self.resolve_buffer, candidate_less);
         let mlower = rhs + 10.0f64.max(rhs.abs()) * self.feastol();
-        self.resolve_linear_leq(CDouble::from(min_act), mlower, vals)
+        self.resolve_linear_leq(min_act, CDouble::from(mlower), vals)
     }
 
     /// `explainBoundChange(currentFrontier, domchg)`.
@@ -4466,14 +4436,7 @@ impl<'a> ConflictSet<'a> {
                 if ninfmin >= 1 {
                     return false;
                 }
-                self.explain_bound_change_leq(
-                    current_frontier,
-                    domchg,
-                    &inds,
-                    &vals,
-                    rhs,
-                    min_act.to_f64(),
-                )
+                self.explain_bound_change_leq(current_frontier, domchg, &inds, &vals, rhs, min_act)
             }
             Reason::Cut(pool, cut) => {
                 let (inds, vals, rhs) = self.cut_row(pool, cut);
@@ -4783,7 +4746,7 @@ impl<'a> ConflictSet<'a> {
         if ninfmin != 0 {
             return;
         }
-        if !self.explain_infeasibility_leq(proofinds, proofvals, proofrhs, activitymin.to_f64()) {
+        if !self.explain_infeasibility_leq(proofinds, proofvals, proofrhs, activitymin) {
             return;
         }
         self.analyse_depths(pool, scores);
@@ -4894,6 +4857,135 @@ mod tests {
         d.propagate();
         assert!(!d.infeasible());
         assert_eq!((d.col_lower[1], d.col_upper[1]), (0.0, 0.0));
+    }
+
+    /// A bound that is gone leaves nothing behind in the activities, however large it was. Each
+    /// product was rounded where the activity was summed up and not where the bound moved, so
+    /// the largest activity of `1.8 x + 0.5 b`, 5.82, stood at -438 after `x <= 1e19` was, and
+    /// dual-fix probing took the row `<= 5.32` for redundant.
+    #[test]
+    fn an_old_bound_leaves_nothing_in_the_activities() {
+        let rows = vec![
+            (vec![0usize, 1], vec![1.8, 0.5]),
+            (vec![0, 1], vec![-1.31, 0.7]),
+        ];
+        let (low, up) = (vec![-1e3, -1e3], vec![5.32, 1e3]);
+        let model = Arc::new(DomainModel::from_rows(2, &rows, low, up, vec![false, true]));
+        let mut checked = 0;
+        for far in [1e6, 1e9, 1e12, 1e15, 1e17, 1e19, 9.999e19] {
+            let near = 5.32 / 1.8;
+            let mut d = Domain::new(Arc::clone(&model), &[-far, 0.0], &[far, 1.0], 1e-6, 1e-9);
+            d.dfp_recompute_locks(&[-1.0, -1.0]);
+            for (boundval, boundtype) in [(near, BoundType::Upper), (0.1, BoundType::Lower)] {
+                let to = DomainChange {
+                    boundval,
+                    column: 0,
+                    boundtype,
+                };
+                d.change_bound(to, Reason::Unspecified);
+            }
+            let fresh = Domain::new(Arc::clone(&model), &[0.1, 0.0], &[near, 1.0], 1e-6, 1e-9);
+            for row in 0..2 {
+                for (kept, new) in [
+                    (d.activitymin[row], fresh.activitymin[row]),
+                    (d.activitymax[row], fresh.activitymax[row]),
+                ] {
+                    let off = (kept - new).to_f64().abs();
+                    assert!(off <= 1e-12, "{far:e}, row {row}: {off:e}");
+                    checked += 1;
+                }
+            }
+            let dfp = d.dfp.as_ref().expect("dfp state");
+            assert!(!dfp.redundant_flags[1], "{far:e}: the row binds");
+        }
+        assert_eq!(checked, 28);
+    }
+
+    /// Two huge terms of the objective that cancel: `0.1 x + 0.1 y` is 1.6 at least, and rounded
+    /// products made it 2, past the cutoff of 1.7.
+    #[test]
+    fn the_least_objective_is_not_past_the_truth_at_far_bounds() {
+        let model = Arc::new(DomainModel::from_rows(
+            2,
+            &[],
+            vec![],
+            vec![],
+            vec![false; 2],
+        ));
+        let far = 1e17;
+        for sign in [1.0, -1.0] {
+            // `sign = -1` is the same with every column mirrored.
+            let sides = |lo: f64, hi: f64| if sign > 0.0 { (lo, hi) } else { (-hi, -lo) };
+            let (x, y) = (sides(far + 16.0, far + 64.0), sides(-far, 0.0));
+            let (lb, ub) = ([x.0, y.0], [x.1, y.1]);
+            let obj = ObjectiveFunction::new(&[0.1 * sign; 2], &[false; 2], &lb, &ub);
+            let mut d = Domain::new(Arc::clone(&model), &lb, &ub, 1e-6, 1e-9);
+            d.set_upper_limit(1.7);
+            d.setup_objective_propagation(Arc::new(obj));
+            assert!(
+                d.propagate(),
+                "sign {sign}: x and y at these sides are worth 1.6"
+            );
+            let (least, open) = d.objective_lower().unwrap();
+            assert!((least - 1.6).abs() < 1e-9 && open == 0, "{least}");
+            // Moved away and seen anew, it is the same number.
+            let (boundval, boundtype) = if sign > 0.0 {
+                (-3.0, BoundType::Lower)
+            } else {
+                (3.0, BoundType::Upper)
+            };
+            let to = DomainChange {
+                boundval,
+                column: 1,
+                boundtype,
+            };
+            d.set_upper_limit(INF);
+            d.change_bound(to, Reason::Branching);
+            assert!(check_objective_lower(&d).0 < 1e-9);
+        }
+    }
+
+    /// `1.8 x + c + 3 a + 3 b <= 5` with `x >= -far`: with `x >= 0` and `c >= 0` it takes both
+    /// binaries at 1 to break it. The activity as a rounded number has lost the -10 of `c`, and
+    /// the conflict was explained without the binaries, which cuts off `x = c = a = b = 0`.
+    #[test]
+    fn a_conflict_over_a_far_bound_names_every_reason() {
+        let vals = [1.8, 1.0, 3.0, 3.0];
+        for (far, sign) in [1e3, 1e9, 1e15, 1e17, 1e19]
+            .into_iter()
+            .flat_map(|far| [(far, 1.0), (far, -1.0)])
+        {
+            let row = (vec![0usize, 1, 2, 3], vals.map(|v| v * sign).to_vec());
+            let sides = if sign > 0.0 { (-INF, 5.0) } else { (-5.0, INF) };
+            let is_int = vec![false, false, true, true];
+            let model = DomainModel::from_rows(4, &[row], vec![sides.0], vec![sides.1], is_int);
+            let (lb, ub) = ([-far, -10.0, 0.0, 0.0], [far, 10.0, 1.0, 1.0]);
+            let mut global = Domain::new(Arc::new(model), &lb, &ub, 1e-6, 1e-9);
+            let mut local = global.clone();
+            for (column, boundval) in [(0, 0.0), (1, 0.0), (2, 1.0), (3, 1.0)] {
+                let to = DomainChange {
+                    boundval,
+                    column,
+                    boundtype: BoundType::Lower,
+                };
+                local.change_bound(to, Reason::Branching);
+            }
+            local.propagate();
+            assert!(local.infeasible());
+            let links = ConflictLinks {
+                local: None,
+                global: None,
+            };
+            let mut cs = ConflictSet::new(&mut local, &mut global, links, &NoOpenNodes);
+            assert!(cs.explain_infeasibility(), "{far:e}");
+            let mut low = lb;
+            for (_, d) in &cs.resolved_domain_changes {
+                assert_eq!(d.boundtype, BoundType::Lower);
+                low[d.column] = low[d.column].max(d.boundval);
+            }
+            let least: f64 = vals.iter().zip(low).map(|(v, l)| v * l).sum();
+            assert!(least > 5.0, "{far:e}, {sign}: {low:?} allow {least}");
+        }
     }
 
     /// A random small integer program, its feasible points by enumeration.
@@ -5012,12 +5104,12 @@ mod tests {
         for &c in &nz[starts[np]..] {
             if cost[c] > 0.0 {
                 if d.col_lower[c] > -INF {
-                    lower += d.col_lower[c] * cost[c];
+                    lower += CDouble::from(d.col_lower[c]) * cost[c];
                 } else {
                     ninf += 1;
                 }
             } else if d.col_upper[c] < INF {
-                lower += d.col_upper[c] * cost[c];
+                lower += CDouble::from(d.col_upper[c]) * cost[c];
             } else {
                 ninf += 1;
             }
@@ -5467,14 +5559,14 @@ mod tests {
             // ahead of x1 (priority 1).
             cs.resolve_buffer = vec![
                 ResolveCandidate {
-                    delta: vals[0] * x0_lb,
+                    delta: moved(vals[0], 0.0, x0_lb),
                     base_bound: 0.0,
                     prio: (vals[0] * x0_lb).abs(),
                     bound_pos: 0,
                     value_pos: 0,
                 },
                 ResolveCandidate {
-                    delta: vals[1],
+                    delta: CDouble::from(vals[1]),
                     base_bound: 0.0,
                     prio: 1.0,
                     bound_pos: 1,
@@ -5482,10 +5574,11 @@ mod tests {
                 },
             ];
             let target = sign * (rhs + 10.0 * 1e-6);
+            let (none, to) = (CDouble::from(0.0), CDouble::from(target));
             let ok = if sign > 0.0 {
-                cs.resolve_linear_leq(CDouble::from(0.0), target, &vals)
+                cs.resolve_linear_leq(none, to, &vals)
             } else {
-                cs.resolve_linear_geq(CDouble::from(0.0), target, &vals)
+                cs.resolve_linear_geq(none, to, &vals)
             };
             assert!(ok);
             // The explanation's activity, every column at its explained bound (the

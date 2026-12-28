@@ -25,6 +25,7 @@
 //! mod-k (§12.24) and the clique separator (#2225, `separateCliques` over the ported
 //! clique table, root rounds only) are ported behind their levers.
 
+use super::cdouble::CDouble;
 use super::clique::{CliqueDomain, CliqueReason, CliqueRows, CliqueTable};
 use super::domain::{BoundType, Domain as PropDomain, DomainModel};
 use super::pool::{CutPool, NoObserver};
@@ -557,15 +558,21 @@ impl PoolSink<'_> {
     ) -> i32 {
         if let Some(xr) = self.probe {
             self.checked += 1;
-            let act: f64 = inds
-                .iter()
-                .zip(vals)
-                .map(|(&j, &v)| v * xr[j as usize])
-                .sum();
-            if act > rhs + 1e-6 * (1.0 + rhs.abs()) {
+            // Judged to the rounding of the sum, not to a feasibility tolerance: scaling and
+            // rounding, here and after a restart, turn a cut 6e-7 too strong into one that
+            // is off by a whole unit. The point must be as exact as that.
+            let mut over = CDouble::new(-rhs);
+            let mut most = rhs.abs().max(1.0);
+            for (&j, &v) in inds.iter().zip(vals) {
+                let term = CDouble::new(v) * xr[j as usize];
+                most = most.max(term.to_f64().abs());
+                over += term;
+            }
+            let over = over.to_f64();
+            if over > 1e-9 * most {
                 self.violated += 1;
                 eprintln!(
-                    "HIGHS_SEPA_INVALID source={} len={} act={act:e} rhs={rhs:e} integral={integral}",
+                    "HIGHS_SEPA_INVALID source={} len={} over={over:e} rhs={rhs:e} integral={integral}",
                     self.source,
                     inds.len()
                 );

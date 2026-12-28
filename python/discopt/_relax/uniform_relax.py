@@ -2247,10 +2247,11 @@ class _Builder:
     def pole_argument(self, node: CNode) -> LinForm:
         """:meth:`rep` of the argument of a function with a pole. A sum that several such
         functions take (:func:`_met_twice`) is a column of its own: what one of them proves of
-        its sign is lost to the others while no column holds it. On every box, the columns of
-        two builds being the same."""
+        its sign is lost to the others while no column holds it. That of one shifted variable is
+        no exception: the pole of ``3 x - 0.7`` is no number, so no split of ``x`` has it at its
+        end. On every box, the columns of two builds being the same."""
         form = self.rep(node)
-        if len(form.coeffs) < 2 or not _poles_share():
+        if (len(form.coeffs) < 2 and form.const == 0.0) or not _poles_share():
             return form
         twice = self._analysis.met_twice
         if twice is None:
@@ -4393,7 +4394,7 @@ def _poles_share() -> bool:
     With their own columns a relaxation satisfies ``x / u <= 0.7`` with ``u > 0`` and
     ``y / u >= 0.1`` with ``u < 0`` in one point, and no split of ``x``, ``y`` or either
     reciprocal ends that. The same switch as in Rust (``poles_share``, ``spatial_build.rs``);
-    ``docs/dev/performance-plan.md`` section 279 has the measurement."""
+    ``docs/dev/performance-plan.md`` section 281 has the measurement."""
     return os.environ.get("DISCOPT_SHARED_POLES", "1").strip() != "0"
 
 

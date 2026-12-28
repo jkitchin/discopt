@@ -781,6 +781,9 @@ pub(super) struct ConvexModel {
     /// The constraint of the model that each of the first rows is, and its factor there;
     /// `None` for one that was rewritten.
     pub(super) from: Vec<Option<(usize, f64)>>,
+    /// Whether the proof is of the rows and the objective as they are and exact, so that they
+    /// stay convex with any other side.
+    pub(super) as_given: bool,
     pub(super) cost: Vec<(usize, f64)>,
     pub(super) offset: f64,
     /// `minimised = sign * objective`.
@@ -829,6 +832,9 @@ pub(super) type RowCut = (f64, Vec<(usize, f64)>, f64);
 impl ConvexModel {
     /// The model over the box `lo..hi`, if it is proven convex there and is not
     /// linear. `Err` only for what the canonical form itself refuses.
+    ///
+    /// `Ok(None)` too for a column wholly past the infinity of the LP layer: its other end is cut
+    /// off there, and the LP over such a crossed box is empty, whatever the model is.
     pub(super) fn prove(
         model: &ModelRepr,
         lo: &[f64],
@@ -837,6 +843,9 @@ impl ConvexModel {
         deadline: Option<Instant>,
     ) -> Result<Option<Self>, BuildRefusal> {
         let n = model.n_vars;
+        if lo.iter().any(|&l| l >= INF) || hi.iter().any(|&h| h <= -INF) {
+            return Ok(None);
+        }
         let mut canon = Canon::new(model, deadline);
         let objective = canon.canon(model.objective, 0)?;
         let bodies = (model.constraints.iter())
@@ -1016,6 +1025,9 @@ impl ConvexModel {
             hi,
             integer: (0..n).filter(|&j| whole[j]).collect(),
             rows,
+            as_given: !how.more
+                && from.iter().all(Option::is_some)
+                && atoms.list.iter().all(|a| a.slack == 0.0),
             from,
             cost,
             offset,
@@ -1628,6 +1640,16 @@ impl ConvexModel {
         let linear = self.rows[i].terms.iter().map(|t| t.0);
         out.extend(linear.filter(|&j| j < self.n_vars));
         Some(out)
+    }
+
+    /// Whether an atom reads a column that has no side at all. A tangent over it holds only if its
+    /// slope is exact ([`Self::rounded`]).
+    pub(super) fn reads_free_column(&self) -> bool {
+        let free = |id: &NodeId| match self.nodes[*id] {
+            Node::Var(j) => !self.lo[j].is_finite() && !self.hi[j].is_finite(),
+            _ => false,
+        };
+        self.atoms.iter().any(|a| a.order.iter().any(free))
     }
 
     /// Those of [`Self::curved_row`] that its atoms read.

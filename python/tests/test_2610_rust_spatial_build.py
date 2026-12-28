@@ -14,6 +14,9 @@ A model outside the covered families is refused with a reason.
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 from functools import partial
 from pathlib import Path
 
@@ -23,7 +26,7 @@ import pytest
 from discopt._relax.model_utils import flat_variable_bounds
 from discopt._relax.spatial_producer import build_spatial_kernel_spec
 from discopt._repr_cache import readonly_model_repr
-from discopt._rust import build_spatial_spec_py
+from discopt._rust import build_spatial_spec_py, solve_spatial_node_py
 from discopt.modeling.core import from_nl
 
 pytestmark = pytest.mark.smoke
@@ -123,7 +126,8 @@ def _functions():
 
 def _divisors(poles=False):
     """Quotients of one divisor, which have the one column for its reciprocal, and with
-    ``poles`` a column for each sum that several powers, or a power and a logarithm, take."""
+    ``poles`` a column for each sum that several powers, or a power and a logarithm, take; a
+    shifted variable is such a sum."""
     m = dm.Model("divisors")
     x = [m.continuous(f"x{i}", lb=0.1, ub=3) for i in range(3)]
     y = m.continuous("y", lb=-1, ub=2)
@@ -133,6 +137,9 @@ def _divisors(poles=False):
         m.subject_to(body <= 7)
     if poles:
         for body in (x[1] / u**3, u**-3, dm.log(x[1] + x[2]), x[0] / (x[1] + x[2])):
+            m.subject_to(body <= 5)
+        v = 3 * y - 0.7
+        for body in (1 / v, x[0] / v**3):
             m.subject_to(body <= 5)
     return m
 
@@ -181,6 +188,60 @@ def test_equals_the_python_producer(name):
     # The comparison sees a change in the last bit of any one array, a box's inward.
     rs["global_hi"] = np.append(rs["global_hi"][:-1], np.nextafter(py["global_hi"][-1], -9e99))
     assert _differing_keys(py, rs, exp) == ["global_hi"]
+
+
+def _node_bound_of_a_fourth_power():
+    """The kernel's bound of ``x**4`` over ``[-2, 3]``, from a problem that leaves the column of
+    the power open below: what is left is the range that the node gives it."""
+    m = dm.Model("m")
+    x = m.continuous("x", lb=-2, ub=3)
+    m.minimize(x**4)
+    s = build_spatial_kernel_spec(m, bounds=_box(m))
+    (out,) = s["term_out"]
+    s["global_lo"][out] = -1e3
+    none = {"cut_ptr": np.zeros(1, np.int64), "cut_cols": np.zeros(0, np.int64)}
+    none |= {"cut_coeffs": np.zeros(0), "cut_rhs": np.zeros(0)}
+    s = {k: v for k, v in s.items() if not k.startswith("meta_")}
+    lo, hi = s["global_lo"].copy(), s["global_hi"].copy()
+    return solve_spatial_node_py(**s, lo=lo, hi=hi, **none)["bound"]
+
+
+def test_a_node_gives_a_power_its_own_range():
+    assert _node_bound_of_a_fourth_power() == pytest.approx(0.0, abs=1e-9)
+
+
+_WITHOUT_POWER_RANGE = """
+import numpy as np
+import test_2610_rust_spatial_build as t
+
+assert -54.1 < t._node_bound_of_a_fourth_power() < -0.5, t._node_bound_of_a_fourth_power()
+for name in [*t.MODELS, *t.NL]:
+    t.test_equals_the_python_producer(name)
+m = t.dm.Model("m")
+x, y = m.continuous("x", lb=-2, ub=3), m.continuous("y", lb=-1, ub=1)
+m.minimize(x**4 + y * x)
+lo, hi = t._box(m)
+py = t.build_spatial_kernel_spec(m, bounds=(lo, hi))
+rs, why = t.build_spatial_spec_py(t.readonly_model_repr(m), lo, hi)
+assert why is None, why
+lows = [float(np.min(np.abs(np.asarray(s["global_lo"]) + 54.0))) for s in (py, rs)]
+assert max(lows) < 1e-9, lows
+print("COMPARED", len(t.MODELS) + len(t.NL) + 1)
+"""
+
+
+def test_the_kernel_and_both_producers_read_the_power_range_switch():
+    """``DISCOPT_POWER_RANGE=0``: ``x**4`` over ``[-2, 3]`` has -54 for its lower end in both.
+
+    In a process of its own: the extension reads the switch once.
+    """
+    here = str(Path(__file__).parent)
+    env = dict(os.environ, DISCOPT_POWER_RANGE="0")
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, [here, env.get("PYTHONPATH")]))
+    run = [sys.executable, "-c", _WITHOUT_POWER_RANGE]
+    out = subprocess.run(run, env=env, capture_output=True, text=True, timeout=240)
+    assert out.returncode == 0, out.stdout + out.stderr
+    assert f"COMPARED {len(MODELS) + len(NL) + 1}" in out.stdout
 
 
 def _power(p, t):
@@ -318,7 +379,9 @@ def test_covers_variable_powers_and_extremes():
 
 def test_the_crate_searches_with_the_options_of_the_default_solve(monkeypatch):
     """``default_tree_config`` is a copy of what ``solver.py`` passes to the kernel; four
-    options moved in Python and not there (#2610)."""
+    options moved in Python and not there (#2610). ``no_side`` differs on purpose: with it the
+    kernel route ends with a bound of -1e12 where it had none, and then does not try the
+    relaxation of its root that proves the model (``test_issue1043_incumbent_crossover``)."""
     import os
     import re
 
@@ -344,6 +407,7 @@ def test_the_crate_searches_with_the_options_of_the_default_solve(monkeypatch):
         "int_fix_probe": s._kernel_int_probe_enabled(),
         **s._kernel_spatial_branching_kwargs(),
     }
+    assert rust.pop("no_side") == "NO_SIDE"
     got = {k: {"true": True, "false": False}.get(v) for k, v in rust.items()}
     got = {k: float(rust[k]) if v is None else v for k, v in got.items()}
     assert {k: got.get(k) for k in python} == python

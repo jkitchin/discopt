@@ -14,12 +14,14 @@
 
 use std::collections::HashMap;
 
-use super::cdouble::CDouble;
+use super::cdouble::{CDouble, ROUNDING_DROPPED};
 use super::core::{CoreCut, CutGenCore, CutGenParams};
 use super::random::{pair_hash, HighsRandom};
 use super::sparse_vec::SparseVectorSum;
 use super::stdalgo::{pdqsort, pdqsort_branchless};
-use super::transformed_lp::{drop_with_bound, TlContext, TransformedLp};
+use super::transformed_lp::{
+    drop_with_bound, highs_drops, relax_for_rest, TlContext, TransformedLp,
+};
 
 const INF: f64 = f64::INFINITY;
 const K_HIGHS_TINY: f64 = 1e-14;
@@ -84,8 +86,8 @@ pub struct LpAggregator {
     vectorsum: SparseVectorSum,
     /// Entries `current_aggregation` removed from `vectorsum` as small, since the last
     /// `clear()`: the aggregation is `vectorsum + dropped`, which every later call must
-    /// still account for (HiGHS forgets them).
-    dropped: Vec<(i32, f64)>,
+    /// still account for (HiGHS forgets them). Each with its `SparseVectorSum::rest`.
+    dropped: Vec<(i32, f64, f64)>,
 }
 
 impl LpAggregator {
@@ -100,7 +102,7 @@ impl LpAggregator {
     pub fn add_row(&mut self, ctx: &dyn TlContext, row: i32, weight: f64) {
         let (ri, rv) = ctx.row(row);
         for i in 0..ri.len() {
-            self.vectorsum.add(ri[i], weight * rv[i]);
+            self.vectorsum.add_prod(ri[i], weight, rv[i]);
         }
         self.vectorsum.add(ctx.num_cols() as i32 + row, -weight);
     }
@@ -131,9 +133,9 @@ impl LpAggregator {
         let droptol = ctx.small_matrix_value();
         let num_col = ctx.num_cols() as i32;
         let dropped = &mut self.dropped;
-        self.vectorsum.cleanup(|col, val| {
+        self.vectorsum.cleanup_rest(|col, val, rest| {
             if col < num_col && val.abs() <= droptol {
-                dropped.push((col, val));
+                dropped.push((col, val, rest));
                 true
             } else {
                 false
@@ -141,12 +143,16 @@ impl LpAggregator {
         });
         let sign = if negate { -1.0 } else { 1.0 };
         let mut inds = self.vectorsum.nonzeros().to_vec();
+        let mut rhs = CDouble::new(0.0);
         let mut vals: Vec<f64> = inds
             .iter()
-            .map(|&i| sign * self.vectorsum.value(i))
+            .map(|&i| {
+                relax_for_rest(ctx, i, sign * self.vectorsum.rest(i), &mut rhs);
+                sign * self.vectorsum.value(i)
+            })
             .collect();
-        let mut rhs = CDouble::new(0.0);
-        for &(col, val) in &self.dropped {
+        for &(col, val, rest) in &self.dropped {
+            relax_for_rest(ctx, col, sign * rest, &mut rhs);
             let v = sign * val;
             if !drop_with_bound(ctx, col, v, &mut rhs) {
                 match inds.iter().position(|&c| c == col) {
@@ -204,13 +210,13 @@ pub fn tighten_coefficients_with(
             if u == INF {
                 return;
             }
-            maxactivity += u * vals[i];
+            maxactivity += CDouble::prod(u, vals[i]);
         } else {
             let l = col_lower(inds[i]);
             if l == -INF {
                 return;
             }
-            maxactivity += l * vals[i];
+            maxactivity += CDouble::prod(l, vals[i]);
         }
     }
     let maxabscoef = maxactivity - *rhs;
@@ -320,15 +326,20 @@ impl CutGenerator {
         let Some(cut) = self.core.generate_cut_core(&base, only_initial_cmir_scale) else {
             return false;
         };
-        let Some((ui, uv, urhs)) =
-            tl.untransform(ctx, &cut.inds, &cut.vals, cut.rhs.to_f64(), false)
-        else {
+        let Some((ui, uv, urhs)) = tl.untransform(
+            ctx,
+            &cut.inds,
+            &cut.vals,
+            cut.rhs.handed_on(),
+            false,
+            self.core.coef_err(),
+        ) else {
             return false;
         };
         let cut = CoreCut {
             inds: ui,
             vals: uv,
-            rhs: CDouble::new(urhs),
+            rhs: urhs,
             integral_support: cut.integral_support,
             integral_coefficients: cut.integral_coefficients,
         };
@@ -342,7 +353,7 @@ impl CutGenerator {
         pool: &mut dyn CutSink,
         mut inds: Vec<i32>,
         mut vals: Vec<f64>,
-        rhs: f64,
+        rhs: CDouble,
     ) -> bool {
         let mut integral_support = true;
         let mut rowlen = inds.len();
@@ -362,7 +373,7 @@ impl CutGenerator {
         let cut = CoreCut {
             inds,
             vals,
-            rhs: CDouble::new(rhs),
+            rhs,
             integral_support,
             integral_coefficients: false,
         };
@@ -793,7 +804,7 @@ impl PathSeparator {
         }
     }
 
-    fn path_mixing_cut(
+    pub(super) fn path_mixing_cut(
         &mut self,
         ctx: &dyn SepContext,
         tl: &mut TransformedLp,
@@ -812,30 +823,34 @@ impl PathSeparator {
         let mut is_integral: Vec<bool> = Vec::new();
         // Each aggregation's own right-hand side (0 in HiGHS; nonzero here only where
         // `current_aggregation` relaxed it for a dropped entry).
-        let mut rhs: Vec<f64> = aggregated_path[..*path_len].iter().map(|a| a.2).collect();
+        let mut rhs: Vec<CDouble> = aggregated_path[..*path_len]
+            .iter()
+            .map(|a| CDouble::new(a.2))
+            .collect();
         let mut delta = 1.0f64;
         let n0 = *path_len;
         for k in 0..n0 {
             let (ai, av) = (aggregated_path[k].0.clone(), aggregated_path[k].1.clone());
-            let Some(row) = tl.transform(ctx, epsilon, ai, av, rhs[k], false, false) else {
+            let Some(row) = tl.transform(ctx, epsilon, ai, av, rhs[k].to_f64(), false, false)
+            else {
                 *path_len = k;
                 break;
             };
-            aggregated_path[k] = (row.inds.clone(), row.vals.clone(), row.rhs);
+            aggregated_path[k] = (row.inds.clone(), row.vals.clone(), row.rhs.to_f64());
             rhs[k] = row.rhs;
             if k == 0 {
-                if rhs[k] > K_HIGHS_TINY {
+                if rhs[k].to_f64() > K_HIGHS_TINY {
                     *path_len = k;
                     break;
                 }
-                if rhs[k] >= -feastol {
-                    rhs[k] = 0.0;
+                if rhs[k].to_f64() >= -feastol {
+                    rhs[k] = CDouble::new(0.0);
                 }
-            } else if rhs[k] >= rhs[k - 1] - feastol {
+            } else if rhs[k].to_f64() >= rhs[k - 1].to_f64() - feastol {
                 *path_len = k;
                 break;
             }
-            delta = rhs[k].abs().max(delta);
+            delta = rhs[k].to_f64().abs().max(delta);
             for j in 0..row.inds.len() {
                 let index = row.inds[j];
                 let pos = index_pos.entry(index).or_insert(0);
@@ -862,13 +877,15 @@ impl PathSeparator {
         let mut cut_rhs = CDouble::new(0.0);
         let mut cut_vals = vec![0.0f64; num_inds];
         let mut max_frac = vec![0.0f64; num_inds];
+        // `max_frac` before its rounding to `f64` (not HiGHS's; see below).
+        let mut max_frac_exact = vec![CDouble::new(0.0); num_inds];
         let mut down_sum = vec![CDouble::new(0.0); num_inds];
         let mut f_sum = vec![CDouble::new(0.0); num_inds];
-        let mut f_last = 0.0f64;
+        let mut f_last = CDouble::new(0.0);
         let mut scale = -1.0 / delta;
         for k in 0..path_len {
             let f = rhs[k] * scale;
-            let f_diff = CDouble::new(f) - f_last;
+            let f_diff = f - f_last;
             cut_rhs += f_diff;
             for j in 0..aggregated_path[k].0.len() {
                 let i = index_pos[&aggregated_path[k].0[j]] - 1;
@@ -879,6 +896,10 @@ impl PathSeparator {
                     let gjdown = gj.floor();
                     let hj = gj - gjdown;
                     max_frac[i] = max_frac[i].max(hj);
+                    let hj_exact = CDouble::new(gj) - gjdown;
+                    if (hj_exact - max_frac_exact[i]).to_f64() > 0.0 {
+                        max_frac_exact[i] = hj_exact;
+                    }
                     down_sum[i] += f_diff * gjdown;
                     f_sum[i] += f_diff;
                     cut_vals[i] = if f_sum[i] < max_frac[i] {
@@ -895,8 +916,20 @@ impl PathSeparator {
                 }
                 viol *= delta;
                 if viol > 10.0 * feastol {
+                    // A fraction just below 1 rounds to 1, an absolute error the column's
+                    // shift multiplies whatever the size of the coefficient.
+                    for j in 0..num_inds {
+                        if !is_integral[j] || f_sum[j] < max_frac[j] || highs_drops() {
+                            continue;
+                        }
+                        let exact = down_sum[j] + max_frac_exact[j];
+                        let off = (exact - cut_vals[j]).to_f64().abs() * delta;
+                        if off * tl.reach(ctx, inds[j]) > ROUNDING_DROPPED {
+                            cut_vals[j] = exact.to_f64();
+                        }
+                    }
                     scale = -delta;
-                    let r = cut_rhs.to_f64() * scale;
+                    let r = (cut_rhs * scale).handed_on();
                     for v in cut_vals.iter_mut() {
                         *v *= scale;
                     }
@@ -911,7 +944,9 @@ impl PathSeparator {
                     }
                     cut_vals.truncate(num_inds);
                     inds.truncate(num_inds);
-                    if let Some((ui, uv, ur)) = tl.untransform(ctx, &inds, &cut_vals, r, false) {
+                    if let Some((ui, uv, ur)) =
+                        tl.untransform(ctx, &inds, &cut_vals, r, false, f64::EPSILON)
+                    {
                         success |= cut_gen.finalize_and_add_cut(ctx, pool, ui, uv, ur);
                     }
                     break;

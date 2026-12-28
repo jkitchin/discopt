@@ -170,18 +170,13 @@ def test_inject_out_of_range_is_error_and_tree_untouched():
 
 
 @pytest.mark.unit
-def test_inject_negative_index_does_not_crash():
-    """numpy would resolve -1 to the last node; document that it stays safe
-    (validated like any candidate) and does not crash."""
+def test_inject_negative_index_is_refused():
+    """numpy would resolve -1 to the last node."""
     tree = FakeTree()
-    eng = DebugCommandEngine()
-    sess = DebugSession(QuitFrontend())
     ctx = _batch_ctx(tree, validator=_ok_validator, n_nodes=2)
-    res = eng.execute("inject -1", ctx, sess)
-    assert res.output  # some outcome reported, no exception
-    inc = tree.incumbent()
-    if inc is not None:  # if adopted, it must carry the validated objective
-        assert inc[1] == pytest.approx(3.9)
+    res = DebugCommandEngine().execute("inject -1", ctx, DebugSession(QuitFrontend()))
+    assert not res.ok and "out of range" in res.output[0]
+    assert tree.incumbent() is None
 
 
 # ── JSON protocol fuzzing (unit) ─────────────────────────────────────────────
@@ -233,11 +228,53 @@ def test_json_frontend_survives_malformed_stream():
 
 @pytest.mark.unit
 def test_json_string_args_do_not_crash():
-    """args as a bare string (agent bug) must not crash the frontend."""
+    """One argument needs no list. A string was split into its letters, and a number raised
+    out of the frontend, which ended the solve."""
     from discopt.debug.jsonproto import _parse_command
 
-    cmd, _ = _parse_command('{"cmd": "print", "args": "bound"}')
-    assert isinstance(cmd, str)  # mangled is tolerable; crashing is not
+    assert _parse_command('{"cmd": "print", "args": "bound", "id": 1}') == ("print bound", 1)
+    assert _parse_command('{"cmd": "break", "args": 5}') == ("break 5", None)
+    assert _parse_command('{"cmd": "info", "args": null}') == ("info", None)
+    for args in ('{"k": 1}', "true", '["a", [1]]', "[null]"):
+        assert _parse_command(f'{{"cmd": "print", "args": {args}, "id": 2}}') == (None, 2)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "line",
+    ["[" * 200_000, '{"cmd": "break", "args": [' + "9" * 5000 + "]}", '{"cmd": "info"', "7"],
+    ids=["deep", "long number", "half an object", "a number"],
+)
+def test_no_line_raises_out_of_the_frontend(line):
+    """An exception there would end the solve. Every answer has all the fields."""
+    from discopt.debug.jsonproto import JsonFrontend
+
+    lines, events = iter([line, "info"]), []
+    fe = JsonFrontend(read_fn=lambda: next(lines, None), write_fn=events.append)
+    fe.interact(_batch_ctx(FakeTree()), DebugSession(fe))
+    wrong, right = [e for e in events if e["event"] == "result"]
+    assert not wrong["ok"] and wrong["resumed"] is False and len(wrong["output"][0]) < 400
+    assert set(wrong) == set(right) and right["ok"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("command", ["print nonsense", "print", "print node", "print relax 7"])
+def test_what_cannot_be_shown_is_no_success(command):
+    ctx, sess = _batch_ctx(FakeTree()), DebugSession(QuitFrontend())
+    res = DebugCommandEngine().execute(command, ctx, sess)
+    assert not res.ok
+    assert "list index" not in res.output[0] and "int()" not in res.output[0]
+
+
+@pytest.mark.unit
+def test_only_a_point_that_is_taken_steers():
+    """A point that is no better changes nothing, so the solve is not one that was steered."""
+    tree, sess = FakeTree(), DebugSession(QuitFrontend(), allow_steer=True)
+    ctx, engine = _batch_ctx(tree, validator=_ok_validator), DebugCommandEngine()
+    assert engine.execute("inject 0", ctx, sess).ok and sess.steered == ["inject 0"]
+    again = engine.execute("inject 0", ctx, sess)
+    assert again.ok and "not strictly improving" in again.output[0]
+    assert sess.steered == ["inject 0"]
 
 
 # ── lifecycle abuse: quit-early status validity (e2e) ────────────────────────

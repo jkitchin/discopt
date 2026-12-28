@@ -5,7 +5,8 @@ For each variable x_i, solves two LPs to find the tightest possible bounds:
   min x_i  subject to linear constraints  -> tightened lower bound
   max x_i  subject to linear constraints  -> tightened upper bound
 
-Uses the HiGHS LP solver with warm-starting for efficiency.
+The LPs go to an exact oracle, the in-house Rust simplex
+(``discopt.solvers.lp_backend``).
 """
 
 from __future__ import annotations

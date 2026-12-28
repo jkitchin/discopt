@@ -79,6 +79,17 @@ def test_the_other_sheet_is_not_cut_off(monkeypatch):
     assert r.bound is None or r.bound <= 2.04 + 1e-6
 
 
+@pytest.mark.requires_rust_solver
+def test_the_rust_solver_proves_the_model_convex_by_itself():
+    """``z`` has no bounds (given as 1e20): the linear rows sign it, once they are read so."""
+    r = _netgen().solve(time_limit=30)
+    assert r.status == "optimal" and r.gap_certified, r.status
+    assert r.objective == pytest.approx(17.0, abs=1e-3)
+    assert r.bound <= 17.0 + 1e-4
+    assert r.algorithm_route.startswith("rust-convex"), r.algorithm_route
+
+
+@pytest.mark.usefixtures("other_routes")
 def test_the_solve_takes_the_convex_route_and_is_right(monkeypatch):
     # b = 0: 12 + s**2/4 <= s**2/4 is empty, so b = 1 and s >= 12.
     for on in ("1", "0"):
