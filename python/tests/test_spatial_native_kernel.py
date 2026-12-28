@@ -146,36 +146,6 @@ def test_unsupported_atom_returns_none():
     assert spec is None
 
 
-def test_solver_flag_on_matches_flag_off():
-    """The DISCOPT_NATIVE_SPATIAL_KERNEL flag (solver.py hand-off) gives the same
-    optimum as the default path on a covered model, and OFF is the default."""
-    import os
-
-    def build():
-        m = Model()
-        x = m.continuous("x", lb=0.0, ub=2.0)
-        y = m.continuous("y", lb=0.0, ub=2.0)
-        m.subject_to(x + y >= 3)
-        m.minimize(x * y)
-        return m
-
-    prev = os.environ.get("DISCOPT_NATIVE_SPATIAL_KERNEL")
-    try:
-        os.environ.pop("DISCOPT_NATIVE_SPATIAL_KERNEL", None)
-        off = build().solve(time_limit=30)
-        os.environ["DISCOPT_NATIVE_SPATIAL_KERNEL"] = "1"
-        on = build().solve(time_limit=30)
-    finally:
-        if prev is None:
-            os.environ.pop("DISCOPT_NATIVE_SPATIAL_KERNEL", None)
-        else:
-            os.environ["DISCOPT_NATIVE_SPATIAL_KERNEL"] = prev
-    assert off.status == "optimal" and on.status == "optimal"
-    assert abs(off.objective - on.objective) < 1e-3
-    # OFF must not exceed the true optimum; ON must agree.
-    assert abs(on.objective - 2.0) < 1e-3
-
-
 def test_native_seed_verify_point_accepts_and_rejects():
     """#764 Task 1: the seed verifier accepts a genuinely feasible point (returning its
     TRUE objective) and rejects an infeasible one. This is the soundness gate that
@@ -211,10 +181,10 @@ def test_native_seed_verify_point_respects_integrality():
 
 
 def test_driver_seeded_incumbent_is_feasibility_verified():
-    """#764 Task 1: with the flag ON the driver seeds the native kernel from a verified
-    feasible point; the reported incumbent must itself be independently
-    feasibility-verifiable against the original model, and match the true optimum."""
-    import os
+    """#764 Task 1: the reported incumbent must itself be independently
+    feasibility-verifiable against the original model, and match the true optimum.
+    (This ran the native kernel's seeded route under ``DISCOPT_NATIVE_SPATIAL_KERNEL``;
+    that Python entry was removed, so it now checks the default path.)"""
 
     import discopt.solver as S
 
@@ -226,15 +196,7 @@ def test_driver_seeded_incumbent_is_feasibility_verified():
         m.minimize(x * y)
         return m
 
-    prev = os.environ.get("DISCOPT_NATIVE_SPATIAL_KERNEL")
-    try:
-        os.environ["DISCOPT_NATIVE_SPATIAL_KERNEL"] = "1"
-        r = build().solve(time_limit=30)
-    finally:
-        if prev is None:
-            os.environ.pop("DISCOPT_NATIVE_SPATIAL_KERNEL", None)
-        else:
-            os.environ["DISCOPT_NATIVE_SPATIAL_KERNEL"] = prev
+    r = build().solve(time_limit=30)
     assert r.status == "optimal"
     assert abs(r.objective - 2.0) < 1e-4
     assert r.bound <= r.objective + 1e-9  # certificate invariant (min sense)
