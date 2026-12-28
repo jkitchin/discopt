@@ -7,6 +7,7 @@ error isolation, version eviction, and the client's spawn/fallback behaviour.
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 from pathlib import Path
@@ -236,13 +237,11 @@ def test_jax_clear_every_is_safe_without_jax(sock):
         t.join(timeout=5)
 
 
-def test_source_fingerprint_is_stable_and_edit_sensitive(tmp_path):
+def test_source_fingerprint_is_stable_and_edit_sensitive(tmp_path, monkeypatch):
     """The daemon's staleness key (its handshake ``version``) is stable across
     calls but changes when a discopt source file is edited -- so a warm daemon
     spawned from an editable install is recycled after an edit instead of serving
     stale code. Socket-free (no AF_UNIX bind)."""
-    import os
-
     import discopt
 
     fp = d._source_fingerprint()
@@ -252,7 +251,16 @@ def test_source_fingerprint_is_stable_and_edit_sensitive(tmp_path):
     # handshake version.
     assert d.DaemonServer(socket_path=tmp_path / "x.sock").version == d.current_version()
     assert d.current_version().startswith(d._FINGERPRINT)
-    # Bumping a discopt source file's mtime changes the fingerprint -> recycle.
-    src = os.path.join(os.path.dirname(discopt.__file__), "gams", "daemon.py")
-    os.utime(src, None)
-    assert d._source_fingerprint() != fp
+    # A newer file anywhere in the package changes the fingerprint -> recycle. The edit is
+    # made in a package of its own: touching the installed one changed the version under
+    # every test process already running, and a daemon that one of them spawned then refused
+    # its solve (test_daemon_environment.py, at random under -n).
+    src = tmp_path / "discopt" / "gams" / "daemon.py"
+    src.parent.mkdir(parents=True)
+    src.touch()
+    os.utime(src, (1_000, 1_000))
+    monkeypatch.setattr(discopt, "__file__", str(tmp_path / "discopt" / "__init__.py"))
+    before = d._source_fingerprint()
+    assert before == d._source_fingerprint() != fp
+    os.utime(src, (2_000, 2_000))
+    assert d._source_fingerprint() != before
