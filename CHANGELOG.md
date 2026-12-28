@@ -172,6 +172,12 @@ The release procedure that produces these entries is documented in
 
 ### Changed
 
+- **`threads` and `gdp_method` no longer take a model away from the Rust solver (#2610).** `solve(threads=2)`,
+  and `gdp_method="hull"`, `"mbigm"` or `"auto"`, sent the model to the older engines, which do not read
+  `threads` at all. Now the Rust solver takes both: `threads` above 1 is the number of threads of its search of
+  a linear model and of the linear problems under a convex one, and `gdp_method` writes the rows of declared
+  logic. Without them nothing changes. A `threads` that is not a whole number of at least 0 is a `ValueError`;
+  it was ignored. `solver="bb"` still runs the older engines.
 - **More models with an "objective constraint" are solved as convex (#2921).** `min z` with `z == g(x)` and
   `g` convex was already read as `z >= g(x)`. That now also works when the objective uses several such
   variables, and when presolve has given them bounds the equality implies anyway. MINLPLib
@@ -186,6 +192,8 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **A long row inside a disjunct, or a long logical formula, crashed a default solve** with a `RecursionError`:
+  the lowering for the Rust solver ran ahead of the guard for deep expressions (#1808, #2610).
 - **Wrong certificates beside a pole**, on every route. With `x0/u <= 0.7`, `x1/u >= 0.1` and `u = x0 + x1 - 2`, `solver="bb"`
   certified 2.0999998 where the optimum is 4.185714, at a point with `x1/u` near -7e5. `verify_point` gives a row a tolerance
   relative to its slope, and beside a pole that is any number. A row is now held to the values that it takes near

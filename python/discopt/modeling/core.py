@@ -11635,7 +11635,11 @@ class Model:
             search; the key is absent when neither did (a ``time_limit`` /
             ``node_limit`` stop, or an exhausted tree).
         threads : int, default 1
-            Number of CPU threads for Rust components.
+            Threads of the tree search of a linear model, and of the MILPs that a convex
+            model with integers is solved by. The default leaves the number to the solver:
+            one per CPU, at most four (``DISCOPT_MILP_THREADS``). The search of a nonconvex
+            model has one thread. The tree is the same on every run with one number and
+            differs between two.
         llm : bool, default False
             Enable LLM explanation of results.
         sensitivity : bool, default False
@@ -13347,6 +13351,8 @@ class Model:
                 initial_point=_x0_flat,
                 warm_start=_warm_start_state,
                 debug=debug,
+                threads=threads,
+                gdp_method=kwargs.get("gdp_method"),
             )
             if debug is not None:
                 _t_solve0 += debug.held - _held  # a pause takes no time of the solve

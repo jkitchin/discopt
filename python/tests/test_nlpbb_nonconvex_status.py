@@ -102,6 +102,7 @@ def test_feasible_nonconvex_instances_are_not_reported_infeasible(name):
 
 
 @pytest.mark.correctness
+@pytest.mark.usefixtures("other_routes")
 def test_fallback_after_an_early_primary_gets_the_unspent_budget(monkeypatch):
     """A primary that returns early with no incumbent leaves its budget unspent."""
     from discopt._relax import lp_spatial_bb as L
@@ -137,6 +138,7 @@ def test_fallback_after_an_early_primary_gets_the_unspent_budget(monkeypatch):
 
 
 @pytest.mark.correctness
+@pytest.mark.usefixtures("other_routes")
 def test_fallback_keeps_its_reserve_after_a_primary_that_spent_its_budget(monkeypatch):
     """Control: the #917 sizing is unchanged when the primary used its share."""
     from discopt._relax import lp_spatial_bb as L

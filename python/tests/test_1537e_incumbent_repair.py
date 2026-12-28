@@ -188,6 +188,7 @@ def _publish(monkeypatch, result):
     monkeypatch.setattr(solver, "solve_model", lambda model, **kw: result)
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_a_repaired_point_past_the_bound_withdraws_certificate_and_bound(monkeypatch, no_kernel):
     """``min -1000 x`` s.t. ``x + y == 1``: a route certifies ``obj = bound = -500``
     at ``y = 0.5 - 8e-7``. Repaired, the point verifies at ``-500.0004`` -- past the

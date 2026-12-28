@@ -119,6 +119,7 @@ def test_flag_on_homogenizes_a_lowering_that_is_not_convex(monkeypatch, name):
     assert G._HULL_CONVEX_STATS["convex_rows"] == before["convex_rows"] + 1
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_flag_on_keeps_a_convex_lowering_and_its_route(monkeypatch):
     monkeypatch.setenv(FLAG, "1")
     before = dict(G._HULL_CONVEX_STATS)
