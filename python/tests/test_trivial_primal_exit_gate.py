@@ -13,8 +13,12 @@ from __future__ import annotations
 
 import discopt.modeling as dm
 import numpy as np
-from discopt import solver as S
-from discopt._relax.nlp_evaluator import NLPEvaluator
+import pytest
+
+pytest.importorskip("jax")  # NLPEvaluator is the JAX evaluator
+
+from discopt import solver as S  # noqa: E402
+from discopt._relax.nlp_evaluator import NLPEvaluator  # noqa: E402
 
 
 def _offer(model):

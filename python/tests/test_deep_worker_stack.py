@@ -111,6 +111,10 @@ _CAPPED = textwrap.dedent(
     import resource, sys, threading
     sys.path.insert(0, {tests!r})
     from test_deep_worker_stack import _wide_lp
+    import discopt.solver as _solver
+    # The python_routes fixture, in this process: the worker measured is the Python
+    # LP route's, which the crate's final answer would otherwise skip.
+    _solver._crate_declines = lambda options: "a test of the Python routes"
     m = _wide_lp(20_000, 40)
     size = next(int(l.split()[1]) for l in open("/proc/self/status") if l.startswith("VmSize"))
     cap = (size + 384 * 1024) * 1024  # 384 MiB of address space over the built model
