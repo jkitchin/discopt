@@ -344,7 +344,6 @@ def test_collect_variables_on_shared_dag_equals_unshared():
         assert list(a) == list(b) and [id(v) for v in a.values()] == [id(v) for v in b.values()]
 
 
-@pytest.mark.usefixtures("python_routes")
 def test_in_loop_incumbent_obbt_deadline_never_exceeds_time_limit(monkeypatch):
     """The in-B&B incumbent-cutoff OBBT (Phase C) is clamped to the solve's clock.
 
@@ -369,9 +368,11 @@ def test_in_loop_incumbent_obbt_deadline_never_exceeds_time_limit(monkeypatch):
         return orig(*args, **kwargs)
 
     monkeypatch.setattr(ob, "obbt_tighten_root", _spy)
-    # On ex1222 the seed already closes the gap against the probe's root bound, so
-    # since #2649 the kernel skips its incumbent-cutoff OBBT; keep it running so
-    # there is a deadline to check.
+    # On ex1222 the gap closes in the iteration the incumbent improves, so since #2649
+    # the Python tree skips its incumbent-cutoff OBBT; keep it running so there is a
+    # deadline to check. (This used to pin the native kernel's twin of the phase,
+    # whose Python entry was removed.)
+    monkeypatch.setenv("DISCOPT_PERIODIC_OBBT_GAP_GATE", "0")
     nl = Path(__file__).parent / "data" / "minlplib_nl" / "ex1222.nl"
     m = dm.from_nl(str(nl))
     T = 3.0
