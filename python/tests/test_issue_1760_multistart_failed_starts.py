@@ -127,9 +127,9 @@ def _heuristic_order(monkeypatch, flag):
     # here at 5.3 s with 2.9 s, after the pump -- which is not the double root call
     # this order test guards against; ``test_1775_g6_2_gdp_config_defer`` covers it.
     monkeypatch.setenv("DISCOPT_GDP_CONFIG_DEFER", "0")
-    # Since #2421 the native kernel takes this model, which runs neither root
-    # heuristic; the order is the Python tree's, so pin the solve there.
-    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
+    # The crate takes this model by default and runs neither root heuristic; the
+    # order is the Python tree's, so pin the solve there.
+    monkeypatch.setattr(S, "_crate_declines", lambda options: "the Python tree")
     # #2469's heuristics-first phase calls round_and_fix before the tree starts.
     monkeypatch.setenv("DISCOPT_HEUR_FIRST", "0")
     order: list[str] = []

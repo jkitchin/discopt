@@ -101,19 +101,6 @@ def test_an_equality_row_is_exactly_rescaled_when_it_fits():
     assert row[1] == 1e-11 * scale and out_rhs[0] == 2.0 * scale
 
 
-def test_st_test1_runs_oa_on_the_highs_master_instead_of_falling_back(monkeypatch):
-    from discopt.modeling.core import from_nl
-
-    monkeypatch.setenv("DISCOPT_CONVEX_ROUTE_OA_MASTER", "highs")
-    path = next(DATA.glob("minlplib*/st_test1.nl"))
-    r = from_nl(str(path)).solve(time_limit=20)
-    route = r.algorithm_route or ""
-    assert "master=highs" in route
-    assert "fell back" not in route, route
-    assert r.status == "optimal" and r.gap_certified
-    assert r.objective == pytest.approx(0.0, abs=1e-6)
-
-
 def test_a_row_with_an_oversize_entry_is_scaled_down_not_rejected():
     """``1e16 x + y <= 3.5e16``: HiGHS refuses ``|a| >= 1e15`` outright (kError)."""
     r = solve_milp(

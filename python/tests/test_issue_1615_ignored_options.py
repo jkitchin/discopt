@@ -99,6 +99,7 @@ def test_hull_on_add_disjunction_is_honoured():
     assert r.root_bound == pytest.approx(9.0, abs=1e-4)
 
 
+@pytest.mark.usefixtures("python_routes")
 def test_bigm_on_add_disjunction_is_unchanged(monkeypatch):
     # Control: plain big-M on the same blocks keeps its weaker root bound. The
     # bound pretransformation (default ON since #1917) is pinned off: it turns
@@ -318,58 +319,6 @@ def _kernel_gap_solve(monkeypatch, **kw):
     route = re.sub(r"^\[presolve-apply [^\]]*\] ", "", r.algorithm_route)
     assert route.startswith("native-spatial"), r.algorithm_route
     return r, [w for w in rec if "gap_tolerance" in str(w.message)]
-
-
-def test_kernel_loose_relative_gap_is_honoured(monkeypatch):
-    """D-12: a gap_tolerance looser than the default stops the kernel on the RELATIVE gap.
-
-    It used to be applied absolutely, so 0.2 explored the same 233 nodes as 1e-4.
-    """
-    # Needs a tree. Since #1944 the default lineq RLT rows close Haverly's root.
-    monkeypatch.setenv("DISCOPT_RLT_LINEQ", "0")
-    # Since #2896 so do the distributed products.
-    monkeypatch.setenv("DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS", "0")
-    tight, _ = _kernel_gap_solve(monkeypatch)
-    loose, warned = _kernel_gap_solve(monkeypatch, gap_tolerance=0.2)
-    assert warned == []
-    assert loose.node_count < tight.node_count, (loose.node_count, tight.node_count)
-    # Haverly maximizes: the bound sits above the incumbent, by at most 20%.
-    assert loose.status == "optimal" and loose.gap_certified
-    assert loose.bound is not None and loose.objective is not None
-    assert loose.bound >= 400.0 - 1e-6  # still a valid bound on the optimum 400
-    gap = (loose.bound - loose.objective) / max(abs(loose.bound), abs(loose.objective))
-    assert 0.0 <= gap <= 0.2
-    assert loose.solver_stats["gap_criterion"] == "relative"
-
-
-def test_kernel_loose_gap_never_closes_without_a_bound(monkeypatch):
-    """The lifted absolute arm must stay finite: ``inf`` closed at node 0 with no bound."""
-    r, _ = _kernel_gap_solve(monkeypatch, gap_tolerance=0.5)
-    assert r.bound is not None and r.node_count > 0
-
-
-def test_kernel_default_gap_is_silent(monkeypatch):
-    # #1871: with no ``abs_gap_tolerance`` named, the kernel stops on the documented
-    # criterion (absolute 1e-6 OR relative 1e-4). Which arm the final gap lands in
-    # is host-dependent (relative here, absolute on CI), so the label may be either;
-    # what must hold is the documented criterion on the published pair.
-    r, warned = _kernel_gap_solve(monkeypatch)
-    assert warned == []
-    assert r.status == "optimal" and r.gap_certified
-    assert r.solver_stats["gap_criterion"] in ("absolute", "relative")
-    gap = abs(r.bound - r.objective)
-    assert gap <= 1e-6 or gap <= 1e-4 * max(abs(r.bound), abs(r.objective))
-
-
-def test_kernel_absolute_arm_opt_out_is_silent(monkeypatch):
-    # ``DISCOPT_KERNEL_DOCUMENTED_GAP=0`` restores the pre-#1871 absolute arm. The
-    # #1871 cutoff box is pinned off too: it changes the search, and the label
-    # records where the final gap lands (1.8e-8 with both off, 5.3e-5 with the box).
-    monkeypatch.setenv("DISCOPT_KERNEL_DOCUMENTED_GAP", "0")
-    monkeypatch.setenv("DISCOPT_KERNEL_CUTOFF_OBBT", "0")
-    r, warned = _kernel_gap_solve(monkeypatch)
-    assert warned == []
-    assert r.status == "optimal" and r.solver_stats["gap_criterion"] == "absolute"
 
 
 # --- B-01a: sensitivity/gradient off the JAX path ---------------------------

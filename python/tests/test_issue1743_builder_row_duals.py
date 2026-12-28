@@ -147,7 +147,9 @@ def test_the_default_route_gives_the_same_named_duals(build, monkeypatch):
     name, the sign and the shape it has on the earlier route, whatever the sense of its row."""
     on = _solve_duals(build())
     assert "discopt-solver" in on.algorithm_route
-    monkeypatch.setenv("DISCOPT_LP_CRATE", "0")
+    from discopt import solver as _solver
+
+    monkeypatch.setattr(_solver, "_crate_declines", lambda options: "the Python tree")
     off = _solve_duals(build())
     assert "discopt-solver" not in off.algorithm_route
     assert on.objective == pytest.approx(off.objective, rel=1e-9)

@@ -92,6 +92,10 @@ def test_run1_node_limit_with_a_verified_incumbent_is_kept(monkeypatch):
     """Run 1 hits a node budget holding a real point: under the flag the point is
     reported (uncertified, ``termination="node_limit"``) instead of deferring."""
     monkeypatch.setenv(FLAG, "1")
+    # The #1940 lift race needs 15 s left; on main Model.solve withheld a fallback
+    # reserve from the 20 s, so the race never ran here. With the reserve gone it runs,
+    # and its un-lifted arm certifies on the Python tree, hiding the engine's answer.
+    monkeypatch.setenv("DISCOPT_IPX_RACE", "0")
 
     def script(n, out, a, kw):
         assert np.isfinite(out[2]), "precondition: the real engine found an incumbent"

@@ -500,7 +500,7 @@ def test_the_single_tree_stops_when_its_own_bound_certifies_the_incumbent():
     # whether highspy happened to be installed. The whole module already
     # ``importorskip``s highspy, so pinning it here changes no coverage.
     res = _separator_outlives_the_certificate().solve(
-        time_limit=60, mip_nlp_method="lp_nlp_bb", milp_solver="highs"
+        time_limit=60, solver="mip-nlp", mip_nlp_method="lp_nlp_bb", milp_solver="highs"
     )
     stats = res.mip_nlp_trace["summary"]["callback_stats"]
 
@@ -540,7 +540,9 @@ def test_the_early_exit_stays_out_of_the_way_when_the_separator_finishes_first(m
     here is a model the separator finishes first, which is the bare master.
     """
     monkeypatch.setenv("DISCOPT_HIGHS_MASTER_LP_CUTS", "0")
-    res = _toy_convex_minlp().solve(time_limit=30, mip_nlp_method="lp_nlp_bb", milp_solver="highs")
+    res = _toy_convex_minlp().solve(
+        time_limit=30, solver="mip-nlp", mip_nlp_method="lp_nlp_bb", milp_solver="highs"
+    )
     stats = res.mip_nlp_trace["summary"]["callback_stats"]
     assert stats["dual_bound_observations"] > 0
     assert stats["converged_early"] is False, "nothing should have been cut short"

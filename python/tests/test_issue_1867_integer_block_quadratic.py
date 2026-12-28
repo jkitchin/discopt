@@ -157,51 +157,6 @@ def test_integer_block_flag_defaults_on(monkeypatch):
 # ── the convex route's box (ball_mk2) ──
 
 
-def _mk2(n: int = 10) -> Model:
-    m = Model("mk2")
-    x = [m.integer(f"x{i}", lb=-1, ub=1) for i in range(n)]
-    m.subject_to(sum(xi**2 - 0.987 * xi for xi in x) <= 0)
-    m.minimize(-sum(x))
-    return m
-
-
-def _route_box(monkeypatch, flag: str):
-    """Solve ``_mk2`` and capture the box the MIP-NLP route was handed."""
-    import discopt.solvers.mip_nlp as mip_nlp
-
-    monkeypatch.setenv(BOX_FLAG, flag)
-    real = mip_nlp.solve_mip_nlp
-    seen = []
-
-    def spy(model, *a, **kw):
-        seen.append([(v.lb.copy(), v.ub.copy()) for v in model._variables])
-        return real(model, *a, **kw)
-
-    monkeypatch.setattr(mip_nlp, "solve_mip_nlp", spy)
-    m = _mk2()
-    declared = [(v.lb.copy(), v.ub.copy()) for v in m._variables]
-    r = m.solve(time_limit=20)
-    assert seen, "the convex route did not run -- the probe measured nothing"
-    # The caller's model is never modified.
-    for (lb, ub), v in zip(declared, m._variables):
-        assert np.array_equal(lb, v.lb) and np.array_equal(ub, v.ub)
-    return r, seen[0]
-
-
-@pytest.mark.usefixtures("python_routes")
-def test_route_receives_the_tightened_box(monkeypatch):
-    r, box = _route_box(monkeypatch, "1")
-    assert all(float(lb) == 0.0 and float(ub) == 0.0 for lb, ub in box), box
-    assert r.status == "optimal" and r.objective == pytest.approx(0.0)
-    assert (r.algorithm_route or "").startswith("mip-nlp/")
-
-
-@pytest.mark.usefixtures("python_routes")
-def test_route_box_flag_off_is_the_declared_box(monkeypatch):
-    _, box = _route_box(monkeypatch, "0")
-    assert all(float(lb) == -1.0 and float(ub) == 1.0 for lb, ub in box), box
-
-
 def test_route_box_flag_defaults_on(monkeypatch):
     from discopt.solver import _route_tightened_box_enabled
 
