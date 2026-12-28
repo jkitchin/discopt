@@ -49,6 +49,7 @@ def _solve(monkeypatch, flag: str, time_limit: float):
     return r, calls, S.ROOT_PROBE_TIMEOUT_STATS["kept"] - before
 
 
+@pytest.mark.usefixtures("python_routes")
 def test_timed_out_probe_keeps_the_relaxer(monkeypatch):
     r, calls, kept = _solve(monkeypatch, "1", 30)
     assert kept == 1
@@ -58,6 +59,7 @@ def test_timed_out_probe_keeps_the_relaxer(monkeypatch):
     assert r.bound <= HAVERLY_OPT + 1e-6
 
 
+@pytest.mark.usefixtures("python_routes")
 def test_opt_out_drops_the_relaxer(monkeypatch):
     # Without the relaxer haverly does not certify, so the solve runs to its wall
     # limit; this arm only checks that the relaxer was dropped and the bound is sound.

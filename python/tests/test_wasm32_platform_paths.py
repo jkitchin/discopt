@@ -55,6 +55,7 @@ def _cardinality_portfolio():
     return m
 
 
+@pytest.mark.usefixtures("python_routes")
 def test_serial_miqp_node_bound_certifies_without_highs(monkeypatch):
     """No threads and no HiGHS verifier, as under Pyodide: the serial node path
     must still bound tightly enough to certify. Exact optimum: assets 2 and 3 at
@@ -74,7 +75,6 @@ def test_serial_miqp_node_bound_certifies_without_highs(monkeypatch):
     monkeypatch.setitem(sys.modules, "highspy", None)
     monkeypatch.setattr(S, "_convex_qp_node_lower_bound", counting)
     monkeypatch.setenv("DISCOPT_LP_MILP_BACKEND", "rust")
-    monkeypatch.setenv("DISCOPT_CONVEX_MINLP_ROUTE", "0")
     r = _cardinality_portfolio().solve(time_limit=60)
     assert calls["serial"] > 0, "the serial node path never ran; the test exercises nothing"
     assert r.status == "optimal"

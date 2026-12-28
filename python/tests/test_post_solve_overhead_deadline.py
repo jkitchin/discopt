@@ -97,6 +97,7 @@ def test_affine_evaluator_does_not_decompose_builder_rows():
     assert decomposed == []
 
 
+@pytest.mark.usefixtures("python_routes")
 def test_affine_evaluator_is_built_inside_the_budget(monkeypatch):
     """Built before ``solve_model`` starts (charged to ``time_limit``), not after it."""
     import discopt._affine_evaluator as AE

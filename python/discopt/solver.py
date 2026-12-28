@@ -30356,9 +30356,9 @@ def _pounce_midpath_continuation(
 def _kink_epigraph_enabled() -> bool:
     """``DISCOPT_KINK_EPIGRAPH`` (default ON, ``=0`` opts out): ``abs``, ``max`` and ``min``
     as a column and linear rows, ``t >= x, t >= -x`` for ``|x|``, where that is exact.
-    Nothing is approximated. :func:`_kink_epigraph_solve` solves that form, and the
-    multipliers at an incumbent come from it.
-    The Rust solver reads it too, for the columns of ``crates/discopt-solver/src/kinks.rs``.
+    Nothing is approximated. The Rust solver solves that form (the columns of
+    ``crates/discopt-solver/src/kinks.rs``); on the Python side only
+    :func:`_recover_nlp_duals_at_incumbent` reads it, for the multipliers at an incumbent.
     ``=0`` is the path before: the NLP on the model with its kinks, then the spatial search.
     Measurement: performance-plan.md section 275."""
     return _env_flag("DISCOPT_KINK_EPIGRAPH", default=True)

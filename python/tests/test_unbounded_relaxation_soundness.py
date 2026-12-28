@@ -191,13 +191,13 @@ def test_467_free_variable_root_not_falsely_optimal_nlp_route():
         )
 
 
+@pytest.mark.usefixtures("python_routes")
 def test_467_free_variable_root_refuses_with_the_1869_bounds_off(monkeypatch):
-    """The legacy refusal stays pinned: with #1869's unbounded branching and
-    separable-polynomial bound off, nothing bounds the outer pieces and the solve
-    must not certify."""
+    """The legacy refusal stays pinned on the Python tree: with #1869's unbounded
+    branching and separable-polynomial bound off, nothing bounds the outer pieces and
+    the solve must not certify. (The crate certifies the true optimum 0.)"""
     monkeypatch.setenv("DISCOPT_UNBOUNDED_BRANCH", "0")
     monkeypatch.setenv("DISCOPT_SEPARABLE_POLY_BOUND", "0")
-    monkeypatch.setenv("DISCOPT_KERNEL_SUBLEVEL_BOX", "0")
     r = _camel_semiinfinite(-5.0, float("inf"), float("-inf"), 5.0, "c467_off").solve(
         time_limit=6.0
     )
@@ -205,6 +205,7 @@ def test_467_free_variable_root_refuses_with_the_1869_bounds_off(monkeypatch):
 
 
 @pytest.mark.smoke
+@pytest.mark.usefixtures("python_routes")
 def test_467_free_variable_root_not_falsely_optimal_lp_route(monkeypatch):
     """#467: one var finite (x1=[-5,5]), one semi-infinite (x0=[-5,inf]).
 
@@ -215,10 +216,9 @@ def test_467_free_variable_root_not_falsely_optimal_lp_route(monkeypatch):
     This exercises the second (LP) route into the same Rust fathom/collapse. The
     verdict must NOT be a certified optimal.
 
-    The #2610 sublevel box makes the box finite and proves the true optimum before
-    this route runs, so it is pinned off here; the next test covers it.
+    On the Python tree; the crate (the default path) certifies the true optimum 0,
+    which the next test covers.
     """
-    monkeypatch.setenv("DISCOPT_KERNEL_SUBLEVEL_BOX", "0")
     r = _camel_semiinfinite(-5.0, float("inf"), -5.0, 5.0, "c467_lp").solve(time_limit=6.0)
     assert r.status != "optimal", (
         f"semi-infinite root falsely certified optimal (LP route): status={r.status} "

@@ -356,6 +356,7 @@ def test_row_filter_fires_where_the_corpus_says_it_does(name, monkeypatch):
         assert math.isfinite(r.bound), f"{name}: non-finite bound {r.bound}"
 
 
+@pytest.mark.usefixtures("python_routes")
 def test_row_filter_counter_moves_when_the_branch_opens(monkeypatch):
     """Positive control for the #1039 counter (CLAUDE.md §6).
 

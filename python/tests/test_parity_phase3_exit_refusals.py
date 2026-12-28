@@ -134,6 +134,7 @@ def _solve(monkeypatch, fallback):
     return r, seen
 
 
+@pytest.mark.usefixtures("python_routes")
 @pytest.mark.smoke
 def test_refused_final_incumbent_falls_back_to_an_exit_verified_one(monkeypatch):
     r, seen = _solve(monkeypatch, "1")
@@ -152,6 +153,7 @@ def test_refused_final_incumbent_falls_back_to_an_exit_verified_one(monkeypatch)
     assert not r.gap_certified and r.status != "optimal", (r.status, r.gap_certified)
 
 
+@pytest.mark.usefixtures("python_routes")
 @pytest.mark.smoke
 def test_fallback_opt_out_restores_the_withdrawal(monkeypatch):
     r, _ = _solve(monkeypatch, "0")

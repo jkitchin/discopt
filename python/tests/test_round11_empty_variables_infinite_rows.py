@@ -245,6 +245,7 @@ def test_a_parameter_as_divisor_or_exponent_stays_linear(monkeypatch, engine, fo
     assert r.gap_certified
 
 
+@pytest.mark.usefixtures("python_routes")
 def test_analytic_separation_gradients_on_a_model_with_an_array(monkeypatch):
     # The probe point had one entry per variable instead of one per column, so ``s``,
     # declared after the arrays, was read past its end: ``IndexError`` out of ``solve``.

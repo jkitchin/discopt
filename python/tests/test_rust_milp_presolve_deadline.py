@@ -63,7 +63,7 @@ def test_rust_milp_solve_stays_near_the_time_limit(monkeypatch):
     t0 = time.perf_counter()
     res = m.solve(time_limit=tl)
     wall = time.perf_counter() - t0
-    assert "native-milp" in (res.algorithm_route or ""), res.algorithm_route
+    assert "rust-linear" in (res.algorithm_route or ""), res.algorithm_route
     assert res.status in ("time_limit", "optimal", "feasible"), res.status
     # A backstop against a gross overrun, not the regression gate (see the module
     # docstring). Locally 1.02 s; the slack covers a CI runner's ~3x fixed cost.
