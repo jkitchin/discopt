@@ -32975,3 +32975,40 @@ Most of the difference is `tspn10` (17.5 s, sd 1.8, and 13.2 s, sd 0.4), whose t
 *Random models* (`oximo_fuzz`, without SCIP and HiGHS). 4,800 models of ten families: the same number decided and the same findings before and now, none of them a wrong answer.
 
 *The other ten tests.* `test_relax_row_filter.py` reads the filter off the root LP, where `4stufen` and `beuster` drop 24 and 32 rows. The budget tests of the convex kernel moved from `clay0303hfsg`, which it now certifies in 0.3 s, to `rsyn0805m`; three more there had been skipping for the same reason and run again. The absolute gap of a MILP is now tested on each of its three routes, and the `cstr` test on both of its own.
+
+## 284. No first point on `gastrans582_*`: integers from the MILP relaxation, and the second look measured (2026-12-28, #2953)
+
+The `discopt-solver` command finds no point in 60 s on the 17 feasible `gastrans582_*` models (SCIP: 3-10 s). The dual bound is already -1e-12 against an optimum of 0, so any verified point would certify. The two `freezing27` models are infeasible. Measured on `origin/main` `4546081ca`, CLI only, `time_limit=60` unless stated. The Python `lp_dive` of section 147 is a different route and was not re-run.
+
+**Hypothesis H, falsified.** *Integers taken from an integer-feasible point of the MILP relaxation, held fixed, leave an NLP that POUNCE solves to a verified point.* Kill criterion: fewer than half verify. Entry: `build_milp_relaxation` + `scipy.optimize.milp` with a zero objective, in two arms (the whole relaxation, and only the rows over the original columns). The integers were fixed, then `solve_nlp_from_model` with `max_iter=3000`, then `check_constraints`. Models: `warm31`, `cool12_95`, `warm15`, `cold13`, `mild11`. **0 of 10 verify.** All ten NLPs end in `ERROR` after 223-584 iterations, and the assignments are 48-100 integers away from the reference point. SCIP proves the three it was given (`cold13` lin, `mild11` lin and relax) infeasible in presolve, 0.03 s each. The command does the same on the fixed `.nl` in 0.22 s. The relaxation's integers are not a near miss. They are refuted by propagation, as section 147 found for its samples.
+
+**The tree's assignments are wrong too, not POUNCE.** I dumped every assignment the tree's local solves were given in a 60 s run, 16 of them. SCIP proves all 16 infeasible: 3 in about 0.01 s and 13 in about 1.3 s. Even an unlimited POUNCE (3,000 iterations, 30 s a call) finds nothing: 12 of 18 calls end `InfeasibleProblemDetected`. With the reference integers fixed, POUNCE finds 0 in 344-1,307 iterations. It needs more than the default cap of 72 iterations at this size, but only after the right integers are fixed.
+
+**Where the finds come from.** Given more time, the tree does find points:
+- `warm31` at 200 s with `plunge=1`: the point appears at node 512 at 49 s.
+- `warm31` without plunge: node 1,024 at 188 s.
+- `cold13` with `plunge=1`: node 512 at 80 s.
+- `cool14`, `mild10` and `cool12_95` have none at 200 s with `plunge=1`.
+
+Each find is `improve_near` at a power-of-two hook node at the end of one long dive. In `warm31`'s trace the integer LP points begin at node 289, depth 42, and the find comes at depth 223. On the way there `improve_near` is called 11 times, and `fix_integers` refutes 8 of those by propagation. With the dumps on, the last two assignments of that run are the only feasible ones (SCIP: optimal, 0.11 s). The first of them hit the 72-iteration cap, and the next solve from the same assignment succeeded in 64 iterations. The hook runs once per power-of-two interval; probing it at every untried integral point while there was no incumbent changed nothing at 60 s.
+
+**Where 60 s goes, without a point.** About 9 s of set-up; root tightening ends at about 20.6 s (`tightening_time`, at most 20 s). Then `hunt` runs at `min(10 s, 0.25 T)` for `min(10 s, 0.15 × left)`. Then `hunt_again` (#2914) runs at `0.5 T` for `0.7 × left`, which is about 21 s of a 60 s limit. Those two durations come from the constants, not from a trace. That leaves the tree about 10 s, and it reaches 131-306 nodes, against the 512 it reached by 49 s at 200 s.
+
+**The second look, measured.** #2914 recorded no measurement for `hunt_again`. Probe: a temporary patch (never committed) that returns from `during` before `hunt_again`. There were three arms run at once on each model, all 20 `gastrans582_*` models, 60 s, load 6-15 (the machine was shared):
+
+| arm | points (of 17) | nodes |
+|---|---|---|
+| as on `main` | 0 | 99-318 |
+| no second look | 0 | 131-1,142 (1.3-3.8x) |
+| no second look, `plunge=1` | 2 | 51-683 |
+
+The two found are `mild11_95` (59.7 s) and `warm15` (42.8 s). Neither `freezing27` model got a point or a false claim in any arm.
+
+Then the same two builds (60 s, default options) on a broader panel: the integer models of `problems_medium.txt` (first 50 by name, `gastrans` excluded) and the 59 integer models of `python/tests/data/minlplib_nl`, two models at a time. It was stopped after 17 of 109 at its kill criterion, *the second look supplies the only point on more than a couple of models*:
+- **Lost points.** The second look gave the only point of `crudeoil_lee1_08`, `_09` and `_10` (79.75, 79.35 and 79.75 against a bound of 80) and of `crudeoil_lee2_05` (94.26). Without it, none of the four has a point at 60 s.
+- **No certificate lost.** `clay0205hfsg` certified only without the second look. The other 12 models have the same status and objective in both arms.
+- **Load caveat.** Load was 45-78 over the last five rows, partly from a build of mine. The four losses are point against no point, not a timing margin, so the verdict stands, but the node counts there mean little.
+
+**Verdict.** Taking time from the second look buys at most 2 of 17 on `gastrans` and costs other models their only point. It is not a fix, and no flag was added. The class needs a cheaper way to the *right integers*, not more time for the tree: a dive that propagates after every fix and backtracks on refutation (SCIP's finders here are `alns` on 7 models, `pscostdiving` on 3, `conflictdiving` on 2, then `fracdiving`, `adaptivediving` and `rens`), or an ALNS neighbourhood once a near point exists. The entry bar for either: a verified point on at least half of the 17 at 60 s, with the second look left in place.
+
+*Commands.* `discopt-solver <model>.nl time_limit=60 plunge=0|1` (at 200 s for the long runs). For the fixed assignments, `scip -c 'read <fixed>.nl opt quit'`. The scripts and logs stay in the scratchpad, per the repository rule.
