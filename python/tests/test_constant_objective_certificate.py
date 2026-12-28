@@ -80,6 +80,8 @@ def _route_returns(monkeypatch, x, status="time_limit", objective=0.0):
         )
 
     monkeypatch.setattr(solver_mod, "solve_model", _fake)
+    # The route replaced is the Python one, so the Rust solver must not answer first.
+    monkeypatch.setattr(solver_mod, "_crate_declines", lambda options: "the Python routes")
     return calls
 
 

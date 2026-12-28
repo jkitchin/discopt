@@ -591,11 +591,6 @@ KNOWN_SLICES: tuple[tuple[str, str, str], ...] = (
     ),
     (
         "solver.py",
-        "min(4.0, deadline - time.perf_counter())",
-        "residual",
-    ),
-    (
-        "solver.py",
         "min(5.0, time_limit - (time.perf_counter() - t_start))",
         "residual",
     ),
@@ -824,9 +819,9 @@ def test_carved_slice_residual_count_is_visible():
     ``deterministic`` too; see its KNOWN_SLICES entry.
     """
     residual = sorted(k for k, c in _SLICE_CATEGORY.items() if c == "residual")
-    assert len(residual) == 11, (
+    assert len(residual) == 10, (
         f"the carved-slice residual inventory changed ({len(residual)} entries, "
-        "expected 11). If you routed one through _role2_*, drop it from "
+        "expected 10). If you routed one through _role2_*, drop it from "
         "KNOWN_SLICES and lower this number; if you added one, route it "
         "instead.\n" + "\n".join(f"  {p}: {s}" for p, s in residual)
     )

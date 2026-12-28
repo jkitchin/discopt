@@ -200,8 +200,9 @@ def test_only_the_person_who_starts_the_server_lets_it_steer(server):
 
 
 def test_the_python_engine_is_served_too(server, monkeypatch):
-    for which in ("SPATIAL", "CONTINUOUS"):
-        monkeypatch.setenv(f"DISCOPT_{which}_CRATE", "0")
+    # The solve runs in a child process. DISCOPT_DETERMINISTIC is the environment's way to
+    # step the Rust solver aside (it has no clock-free tree), so the Python routes answer.
+    monkeypatch.setenv("DISCOPT_DETERMINISTIC", "1")
     start = server.start(source=OPEN, time_limit=30)
     assert start["state"] == "paused" and start["engine"] == "python", start
     sid = start["session_id"]
@@ -226,7 +227,9 @@ def test_a_solve_without_a_tree_waits_at_its_end(server, monkeypatch):
 
 
 def test_a_route_that_tells_nothing_ends_at_once(server, monkeypatch):
-    monkeypatch.setenv("DISCOPT_LP_CRATE", "0")
+    # The solve runs in a child process. DISCOPT_DETERMINISTIC is the environment's way to
+    # step the Rust solver aside (it has no clock-free tree), so the Python routes answer.
+    monkeypatch.setenv("DISCOPT_DETERMINISTIC", "1")
     start = server.start(source=LP)
     assert start["state"] == "finished" and "no search tree" in start["note"], start
     assert start["result"]["status"] == "optimal"

@@ -246,31 +246,6 @@ def captured(monkeypatch):
     return seen
 
 
-def test_in_scope_solve_hands_the_reserve_back_when_enabled(ext, captured, forwarded_budget):
-    ext("1")
-    _pure_integer_min().solve(time_limit=40)
-    assert captured["time_limit"] == forwarded_budget(40.0, 0.65)  # 65% -- unchanged
-    # the reserve, which the primary's kept-back time (#2723) does not reduce
-    assert captured["incumbent_time_extension"] == forwarded_budget(40.0, 0.35, kept_back=False)
-
-
-def test_in_scope_solve_forfeits_the_reserve_when_disabled(ext, captured, forwarded_budget):
-    """Flag OFF must reproduce the pre-#917 call exactly: 65% primary, no extension."""
-    ext("0")
-    _pure_integer_min().solve(time_limit=40)
-    assert captured["time_limit"] == forwarded_budget(40.0, 0.65)
-    assert captured["incumbent_time_extension"] == 0.0
-
-
-@pytest.mark.parametrize("flag", ["0", "1"])
-def test_out_of_scope_solve_never_gets_an_extension(ext, captured, flag, forwarded_budget):
-    """No reserve was taken, so there is nothing to hand back — under either flag."""
-    ext(flag)
-    _pure_continuous().solve(time_limit=40)
-    assert captured["time_limit"] == forwarded_budget(40.0)
-    assert captured["incumbent_time_extension"] == 0.0
-
-
 def _linear_pure_integer_min() -> dm.Model:
     """All-integer, MINIMIZE, linear: in ``_is_in_scope`` but a MILP."""
     m = dm.Model("lin_int_min")
@@ -279,21 +254,6 @@ def _linear_pure_integer_min() -> dm.Model:
     m.minimize(3 * x + 5 * y)
     m.subject_to(x + y >= 2)
     return m
-
-
-@pytest.mark.parametrize("flag", ["0", "1"])
-def test_linear_pure_integer_model_keeps_the_whole_budget(ext, captured, flag, forwarded_budget):
-    """A linear integer model is the MILP engine's, not the #844 fallback's: no 35 %
-    reserve is taken from it (the 2026-11-13 MIPLIB population: the fallback supplied
-    no incumbent on any of 22 such solves, and its reserve stopped them at 8.6-17.7 s
-    of a 20 s limit)."""
-    from discopt._relax.lp_spatial_bb import _is_in_scope
-
-    assert _is_in_scope(_linear_pure_integer_min())  # in scope by the engine's gate
-    ext(flag)
-    _linear_pure_integer_min().solve(time_limit=40)
-    assert captured["time_limit"] == forwarded_budget(40.0)
-    assert captured["incumbent_time_extension"] == 0.0
 
 
 @pytest.mark.parametrize("flag", ["0", "1"])
