@@ -64,7 +64,9 @@ model. Whatever rewrites a model says how the form's points and bounds read for 
 model) is not reported. **A new rewriting in the crate must register itself**: without it the callback hears
 nothing, and `nodes_tests.rs` fails if a search of the corpus models is not registered. With a callback `Model.solve` still
 leaves out the Shor certificate, presolve-apply and the recentring before the crate is asked. When the crate leaves a
-model open, the engine below calls the callback too, with `node_count` from the start.
+model open, the engine below calls the callback too, with `node_count` from the start and values in the sense
+of the model, as every engine gives them to it (`_tell_node_callback` for the two search loops in Python). Its time
+counts as the solve's: only a debugger holds the clock (`clock::holdable`).
 
 The result is checked like one of any other route: the point on the declared model, the bound
 against its objective. `_crate_left_open` says when the engines below go on: after `unknown`; after

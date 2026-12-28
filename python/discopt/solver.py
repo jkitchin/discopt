@@ -10584,6 +10584,49 @@ def _yield_keeps_node_open(
     return True
 
 
+def _tell_node_callback(
+    node_callback: Callable,
+    model: Model,
+    tree: Any,
+    lbs: np.ndarray,
+    sols: np.ndarray,
+    tree_bound_valid: bool,
+    t_start: float,
+) -> None:
+    """Call ``node_callback`` for a batch of the Python search loops (spatial and NLP-BB).
+
+    The node reported is the one of the batch with the lowest bound. The tree minimizes, so
+    the values of a MAXIMIZE are turned back here: they have the sense of the model, as those
+    of the Rust routes have, and a solve that goes on here from one of them does not change
+    the sign halfway (review of #2970). A callback that raises is logged and the search goes on."""
+    from discopt.callbacks import CallbackContext
+    from discopt.modeling.core import objective_sense_sign
+
+    try:
+        sign = objective_sense_sign(model)
+        stats = tree.stats()
+        found = tree.incumbent()
+        best = None if found is None or found[1] >= _SENTINEL_THRESHOLD else sign * float(found[1])
+        bound = _certified_callback_bound(
+            stats.get("global_lower_bound"), tree_bound_valid, sign < 0
+        )
+        i = min(range(len(lbs)), key=lbs.__getitem__)
+        ctx = CallbackContext(
+            node_count=stats["total_nodes"],
+            incumbent_obj=best,
+            best_bound=bound,
+            # A2: no certified bound -> no meaningful gap (the raw gap was derived from the
+            # same non-bound). See the pre-import site.
+            gap=(stats.get("gap") if bound is not None else None),
+            elapsed_time=time.perf_counter() - t_start,
+            x_relaxation=sols[i].copy(),
+            node_bound=sign * float(lbs[i]),
+        )
+        node_callback(ctx, model)
+    except Exception as e:  # a user callback must not abort the solve
+        logger.warning("Node callback raised an exception: %s", e)
+
+
 def _certified_callback_bound(
     global_lower_bound: Optional[float],
     tree_bound_valid: bool,
@@ -33647,41 +33690,15 @@ def solve_model(
 
         # --- Node callback: notify user after each batch ---
         if node_callback is not None:
-            try:
-                stats_snap = tree.stats()
-                incumbent_info_cb = tree.incumbent()
-                inc_obj_cb = None
-                if incumbent_info_cb is not None:
-                    _, inc_obj_cb = incumbent_info_cb
-                    if inc_obj_cb >= _SENTINEL_THRESHOLD:
-                        inc_obj_cb = None
-                best_idx = 0
-                for i in range(n_batch):
-                    if result_lbs[i] < result_lbs[best_idx]:
-                        best_idx = i
-                from discopt.callbacks import CallbackContext
-                from discopt.modeling.core import ObjectiveSense as _ObjSense
-
-                _cb_is_max = (
-                    model._objective is not None and model._objective.sense == _ObjSense.MAXIMIZE
-                )
-                _cb_bound = _certified_callback_bound(
-                    stats_snap.get("global_lower_bound"), _gap_certified, _cb_is_max
-                )
-                ctx = CallbackContext(
-                    node_count=stats_snap["total_nodes"],
-                    incumbent_obj=inc_obj_cb,
-                    best_bound=_cb_bound,
-                    # A2: no certified bound -> no meaningful gap (the raw gap was
-                    # derived from the same non-bound). See the pre-import site.
-                    gap=(stats_snap.get("gap") if _cb_bound is not None else None),
-                    elapsed_time=time.perf_counter() - t_start,
-                    x_relaxation=result_sols[best_idx].copy(),
-                    node_bound=float(result_lbs[best_idx]),
-                )
-                node_callback(ctx, model)
-            except Exception as e:
-                logger.warning("Node callback raised an exception: %s", e)
+            _tell_node_callback(
+                node_callback,
+                model,
+                tree,
+                result_lbs[:n_batch],
+                result_sols[:n_batch],
+                _gap_certified,
+                t_start,
+            )
 
         # Root-node certification snapshot (cert:T0.1). After the root batch has
         # been processed but before the first branch, the tree's global lower
@@ -41824,41 +41841,15 @@ def _solve_nlp_bb(
 
         # --- Node callback ---
         if node_callback is not None:
-            try:
-                stats_snap = tree.stats()
-                incumbent_info_cb = tree.incumbent()
-                inc_obj_cb = None
-                if incumbent_info_cb is not None:
-                    _, inc_obj_cb = incumbent_info_cb
-                    if inc_obj_cb >= _SENTINEL_THRESHOLD:
-                        inc_obj_cb = None
-                best_idx = 0
-                for i in range(n_batch):
-                    if result_lbs[i] < result_lbs[best_idx]:
-                        best_idx = i
-                from discopt.callbacks import CallbackContext
-                from discopt.modeling.core import ObjectiveSense as _ObjSense
-
-                _cb_is_max = (
-                    model._objective is not None and model._objective.sense == _ObjSense.MAXIMIZE
-                )
-                _cb_bound = _certified_callback_bound(
-                    stats_snap.get("global_lower_bound"), _gap_certified, _cb_is_max
-                )
-                ctx = CallbackContext(
-                    node_count=stats_snap["total_nodes"],
-                    incumbent_obj=inc_obj_cb,
-                    best_bound=_cb_bound,
-                    # A2: no certified bound -> no meaningful gap (the raw gap was
-                    # derived from the same non-bound). See the pre-import site.
-                    gap=(stats_snap.get("gap") if _cb_bound is not None else None),
-                    elapsed_time=time.perf_counter() - t_start,
-                    x_relaxation=result_sols[best_idx].copy(),
-                    node_bound=float(result_lbs[best_idx]),
-                )
-                node_callback(ctx, model)
-            except Exception as e:
-                logger.warning("Node callback raised an exception: %s", e)
+            _tell_node_callback(
+                node_callback,
+                model,
+                tree,
+                result_lbs[:n_batch],
+                result_sols[:n_batch],
+                _gap_certified,
+                t_start,
+            )
 
         # --- LNS primal-improvement layer (RINS + local branching) ---
         # Runs at non-root nodes when an incumbent exists and the gap is still

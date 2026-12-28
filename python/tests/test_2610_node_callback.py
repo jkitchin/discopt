@@ -228,3 +228,61 @@ def test_a_debugger_and_a_callback_both_look():
     assert {"iter_start", "terminated"} <= steps.kinds
     assert [c.node_count for c in seen] == sorted(c.node_count for c in seen) and len(seen) > 1
     assert (r.objective, r.bound, r.node_count) == (plain.objective, plain.bound, plain.node_count)
+
+
+def _concave_maximum() -> dm.Model:
+    """A convex problem written as a maximum, whose value is far from 0."""
+    rng = np.random.default_rng(1)
+    m = dm.Model()
+    x = m.integer("x", 8, lb=0, ub=9)
+    m.maximize(
+        100 - dm.sum([(x[i] - c) ** 2 for i, c in enumerate(rng.uniform(0, 9, 8))]) - x[0] ** 4
+    )
+    for row in rng.integers(2, 12, (3, 8)):
+        m.subject_to(dm.sum([int(w) * x[i] for i, w in enumerate(row)]) <= 2 * int(row.sum()))
+    return m
+
+
+def _has_the_sense_of(seen, objective):
+    """Whether every value and bound told of for a maximum lies on its side of ``objective``."""
+    room = 1e-4 * abs(objective)
+    best = [c.incumbent_obj for c in seen if c.incumbent_obj is not None]
+    bounds = [c.best_bound for c in seen if c.best_bound is not None]
+    assert best and bounds
+    assert all(0 < v <= objective + room for v in best)
+    assert all(b >= objective - room for b in bounds)
+    assert max(c.node_bound for c in seen) >= objective - room
+
+
+@pytest.mark.parametrize(
+    "build, route",
+    [(_milp, "native-milp"), (_concave_maximum, "nlp-bb"), (_array, "spatial-bb")],
+    ids=["linear", "convex", "spatial"],
+)
+def test_the_engines_behind_the_crate_give_the_sense_of_the_model_too(monkeypatch, build, route):
+    for which in ("LINEAR", "CONVEX", "SPATIAL"):
+        monkeypatch.setenv(f"DISCOPT_{which}_CRATE", "0")
+    seen = []
+    r = build().solve(time_limit=120, node_callback=lambda ctx, model: seen.append(ctx))
+    assert r.algorithm_route.startswith(route) and r.status == "optimal"
+    _has_the_sense_of(seen, r.objective)
+
+
+def test_the_sign_stays_when_another_engine_goes_on(monkeypatch):
+    """The review of #2970: the crate leaves a maximum open and NLP-BB calls the same callback."""
+    seen, from_the_crate = [], []
+    ask = S._ask_crate
+
+    def left_open(*args, **kwargs):
+        result = ask(*args, **kwargs)
+        from_the_crate.append(len(seen))
+        return result
+
+    monkeypatch.setattr(S, "_ask_crate", left_open)
+    monkeypatch.setattr(S, "_crate_left_open", lambda result: True)
+    r = _concave_maximum().solve(time_limit=120, node_callback=lambda ctx, model: seen.append(ctx))
+    assert "nlp-bb" in r.algorithm_route and r.status == "optimal"
+    told = from_the_crate[-1]
+    assert 0 < told < len(seen)  # both engines called it
+    _has_the_sense_of(seen[:told], r.objective)
+    _has_the_sense_of(seen[told:], r.objective)

@@ -11863,7 +11863,9 @@ class Model:
             Node callback. Should accept ``(ctx, model)``; the return value is ignored.
             It watches the search of the default solver without changing it, and is
             called after each node whose relaxation has a point; the other engines call
-            it after each batch of nodes. A MILP with a node callback never runs on HiGHS
+            it after each batch of nodes. The time it takes counts against
+            ``time_limit``, so with a slow callback the search gets less far. Values
+            and bounds have the sense of the model. A MILP with a node callback never runs on HiGHS
             (which exposes no nodes), so the callback sees real nodes. An LP has
             no tree, and presolve or the root can settle other models: where the
             callback is not called for that, a warning says so.

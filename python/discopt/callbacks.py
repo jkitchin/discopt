@@ -73,9 +73,13 @@ class CallbackContext:
         keeps ``None`` for compatibility.
     node_bound : float or None
         Current node's bound from the relaxation; present whenever ``x_relaxation``
-        is. The default solver gives this and ``incumbent_obj`` in the sense of the
-        model, like ``best_bound``. The Python spatial tree and NLP branch and bound
-        give both for the minimization, so with the opposite sign for a MAXIMIZE.
+        is.
+
+    In a ``node_callback`` every value has the sense of the model, whichever engine
+    calls it. A solve can go on in a second engine, which counts its nodes from the
+    start. ``lazy_constraints`` and ``incumbent_callback`` get ``incumbent_obj`` and
+    ``node_bound`` from the Python spatial tree in its own sense, a minimization: with
+    the opposite sign for a MAXIMIZE. ``best_bound`` has the sense of the model there too.
     """
 
     node_count: int
@@ -374,7 +378,8 @@ class NodeCutContext:
         would normally be asked to cut off.
     node_bound : float
         The node's relaxation objective, in the solver's INTERNAL (minimize)
-        sense — the same convention :attr:`CallbackContext.node_bound` uses, so
+        sense — as :attr:`CallbackContext.node_bound` in ``lazy_constraints`` and
+        ``incumbent_callback``, but not in ``node_callback`` — so
         a maximize model reports the negated value. ``incumbent_obj`` and
         ``best_bound`` are in the model's own sense.
     incumbent_obj : float or None

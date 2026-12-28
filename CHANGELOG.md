@@ -178,8 +178,8 @@ The release procedure that produces these entries is documented in
   nonconvex models, and also with `solver="rust"`, which refused it. That search is the same with the callback as
   without. A few steps before it, such as taking out columns, are still left out with a callback. It is called after each
   node instead of each batch, and what it gets is for the model as declared, whatever form of it is searched. **For a
-  maximum, `incumbent_obj` and `node_bound` now have the sign of the objective**, like `best_bound`; the search in Python
-  gives them with the opposite sign. A `UserWarning` says so if a solve ends without a node to report. `solver="bb"`
+  maximum, `node_callback` now gets `incumbent_obj` and `node_bound` with the sign of the objective on every engine**, like
+  `best_bound`; the searches in Python gave them with the opposite sign. A `UserWarning` says so if a solve ends without a node to report. `solver="bb"`
   still runs the older engines.
 - **`threads` and `gdp_method` no longer take a model away from the Rust solver (#2610).** `solve(threads=2)`,
   and `gdp_method="hull"`, `"mbigm"` or `"auto"`, sent the model to the older engines, which do not read

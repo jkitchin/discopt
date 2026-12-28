@@ -1,8 +1,9 @@
 //! What a caller who watches a solve is told of its nodes (#2610): the `node_callback` of
 //! Python.
 //!
-//! It is a [`Listener`] like the debugger, so the search does the same with it as without, and
-//! the time it takes counts as the solve's. A search may run on another form of the model, on
+//! It is a [`Listener`] like the debugger, so the search does the same with it as without. The
+//! time it takes counts as the solve's, unless a debugger holds the clock: with a time limit a
+//! slow one leaves the search less. A search may run on another form of the model, on
 //! several of them after each other, or on a part of one that only helps to find a point. The
 //! first two are told of in the columns and the units of the model as given, by what each
 //! rewriting said of itself ([`debug::stands_for`]). Of any other nothing is said: its bound

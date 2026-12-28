@@ -444,7 +444,9 @@ pub fn is_heard() -> bool {
     LISTENERS.with_borrow(|l| !l.is_empty())
 }
 
-/// `f` with each listener, outside of the solver's time. `false` where there is none.
+/// `f` with each listener. `false` where there is none. It is outside of the solver's time
+/// only under [`crate::clock::holdable`], which a debugger asks for; the time of any other
+/// listener counts as the solve's.
 fn told(mut f: impl FnMut(&mut dyn Listener)) -> bool {
     let mut listeners = LISTENERS.take();
     if listeners.is_empty() {

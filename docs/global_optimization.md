@@ -330,10 +330,12 @@ problems that a convex one with integers is solved by. Without it, or with `thre
 default, the solver takes one per CPU and at most four; `DISCOPT_MILP_THREADS=1` asks for one.
 The search of a nonconvex model has one thread.
 
-`node_callback` watches the search and changes nothing in it. It is called after each node, with
-the bound, the value and the node's point for the model as you wrote it. A few steps that come
-before the solver, such as taking out columns, are left out with a callback, so a solve with one
-can still differ from a solve without.
+`node_callback` watches the search and does not steer it. It is called after each node, with
+the bound, the value and the node's point for the model as you wrote it. A solve with one can still
+differ from a solve without, for two reasons. A few steps that come before the solver, such as
+taking out columns, are left out with a callback. And its time counts against `time_limit`: a call
+costs about 0.05 to 0.1 ms and what your function takes, which shows on a small model with many
+nodes (a knapsack with 20,000 calls took 2.9 s instead of 1.8 s).
 
 **Any other option of `solve` that differs from its default makes it step aside**, because
 the option belongs to one of the other engines: `rlt=True`,
