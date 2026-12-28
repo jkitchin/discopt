@@ -25,6 +25,8 @@ from discopt._relax import binary_multilinear_reform as bml
 from discopt._relax import disjunctive_config_bound as dcb
 from discopt._relax import integer_product_reform as ipr
 
+pytestmark = pytest.mark.usefixtures("python_routes")
+
 
 class _Boom(RuntimeError):
     """The injected defect; a distinct type so the assertion cannot match by luck."""
@@ -73,7 +75,7 @@ def _counting_raiser(exc_factory, calls):
 # ── binary.multilinear ─────────────────────────────────────────────────────
 
 
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_binary_multilinear_defect_fails_the_solve(monkeypatch):
     calls: list[int] = []
     monkeypatch.setattr(
@@ -84,7 +86,7 @@ def test_binary_multilinear_defect_fails_the_solve(monkeypatch):
     assert calls, "the binary-multilinear pass was never reached; the test proves nothing"
 
 
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_binary_multilinear_unsupported_still_skips(monkeypatch):
     calls: list[int] = []
     monkeypatch.setattr(
@@ -100,7 +102,7 @@ def test_binary_multilinear_unsupported_still_skips(monkeypatch):
 # ── integer.bilinear ───────────────────────────────────────────────────────
 
 
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_integer_bilinear_defect_fails_the_solve(monkeypatch):
     calls: list[int] = []
     monkeypatch.setattr(
@@ -111,7 +113,7 @@ def test_integer_bilinear_defect_fails_the_solve(monkeypatch):
     assert calls, "the integer-bilinear pass was never reached; the test proves nothing"
 
 
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_integer_bilinear_not_applicable_still_skips(monkeypatch):
     calls: list[int] = []
     monkeypatch.setattr(
@@ -130,7 +132,7 @@ def test_integer_bilinear_not_applicable_still_skips(monkeypatch):
 # ── integer.multilinear (flag-gated, DISCOPT_INTEGER_MULTILINEAR_REFORM) ────
 
 
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_integer_multilinear_defect_fails_the_solve(monkeypatch):
     monkeypatch.setenv("DISCOPT_INTEGER_MULTILINEAR_REFORM", "1")
     calls: list[int] = []
@@ -142,7 +144,7 @@ def test_integer_multilinear_defect_fails_the_solve(monkeypatch):
     assert calls, "the integer-multilinear pass was never reached; the test proves nothing"
 
 
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_integer_multilinear_not_applicable_still_skips(monkeypatch):
     monkeypatch.setenv("DISCOPT_INTEGER_MULTILINEAR_REFORM", "1")
     calls: list[int] = []
@@ -189,7 +191,7 @@ def _trilinear_with_continuous_residual() -> dm.Model:
     return m
 
 
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_disjunctive_config_bound_defect_fails_the_solve(monkeypatch):
     monkeypatch.setenv("DISCOPT_INTEGER_MULTILINEAR_REFORM", "1")
     monkeypatch.setenv("DISCOPT_DISJUNCTIVE_CONFIG_BOUND", "1")
@@ -208,7 +210,7 @@ def test_disjunctive_config_bound_defect_fails_the_solve(monkeypatch):
     assert reform_calls and calls, "the config-bound pass was never reached"
 
 
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_disjunctive_config_bound_engagement_skip_is_still_silent(monkeypatch):
     """The ``_DcbSkip`` engagement gate is a decision, not an error: under a short
     budget the pass is declined and the solve proceeds exactly as before."""
@@ -274,7 +276,7 @@ def _always(_a, _k):
         ("discopt.solvers._root_presolve", "tighten_root_bounds_with_fbbt", _always, {}),
     ],
 )
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_structure_pass_defect_fails_the_solve(monkeypatch, module, attr, is_site, env):
     import importlib
 

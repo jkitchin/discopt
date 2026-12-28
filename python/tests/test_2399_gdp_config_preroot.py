@@ -20,6 +20,8 @@ import discopt.solver as SV
 import pytest
 from discopt._relax import primal_heuristics as PH
 
+pytestmark = pytest.mark.usefixtures("python_routes")
+
 
 def test_default_on_and_opt_out(monkeypatch):
     monkeypatch.delenv("DISCOPT_GDP_CONFIG_PREROOT", raising=False)

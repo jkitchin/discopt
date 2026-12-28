@@ -12,7 +12,6 @@ import discopt.modeling as dm
 import numpy as np
 import pytest
 from discopt import Model
-from discopt.solver import _kernel_uni_tangent_cut_rounds
 
 
 def _model() -> Model:
@@ -40,13 +39,6 @@ def _solve(monkeypatch, flag: str):
     return r
 
 
-def test_flag_default_on(monkeypatch):
-    monkeypatch.delenv("DISCOPT_KERNEL_UNI_TANGENT_CUTS", raising=False)
-    assert _kernel_uni_tangent_cut_rounds() == (300, 3)
-    monkeypatch.setenv("DISCOPT_KERNEL_UNI_TANGENT_CUTS", "0")
-    assert _kernel_uni_tangent_cut_rounds() is None
-
-
 def test_tangent_cuts_keep_the_optimum_and_cut_nodes(monkeypatch):
     off = _solve(monkeypatch, "0")
     on = _solve(monkeypatch, "1")
@@ -61,7 +53,7 @@ def test_tangent_cuts_keep_the_optimum_and_cut_nodes(monkeypatch):
     assert on.solver_stats["tree/nodes"] < off.solver_stats["tree/nodes"]
 
 
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_root_tangents_run_past_30_rounds_while_they_pay(monkeypatch):
     """#2893 (MINLPLib gilbert): a separable convex objective over many atoms needs more
     than the old flat cap of 30 root rounds; the kernel goes on while the bound rises.

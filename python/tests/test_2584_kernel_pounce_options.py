@@ -195,18 +195,6 @@ def _convex_minlp():
     return m
 
 
-def test_nlp_options_declining_the_convex_route_are_reported():
-    import discopt.solver as solver_mod
-
-    assert solver_mod._convex_minlp_auto_route(_convex_minlp())[0] is not None
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        r = _convex_minlp().solve(time_limit=60, pounce_options={"tol": 1e-9})
-    hits = [w for w in caught if "MIP-NLP route" in str(w.message)]
-    assert len(hits) == 1, [str(w.message) for w in caught]
-    assert r.objective == pytest.approx(min(1.5**2, 3.0), abs=1e-6)
-
-
 @pytest.mark.parametrize(
     ("build", "kw"),
     [

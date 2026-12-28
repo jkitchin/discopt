@@ -46,7 +46,7 @@ def _clean_env(monkeypatch):
     monkeypatch.delenv("DISCOPT_LP_ENGINE", raising=False)
 
 
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_lp_defaults_to_rust_and_highs_is_one_switch_away(monkeypatch):
     """#2868: the pure-LP default is the Rust engine; ``DISCOPT_LP_ENGINE=highs`` opts in."""
     assert S._lp_backend() == "rust"

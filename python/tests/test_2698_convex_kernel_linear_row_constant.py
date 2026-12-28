@@ -5,10 +5,8 @@
 and the kernel certified 1 on a maximum of 1.25.
 """
 
-import numpy as np
 import pytest
 from discopt import Model
-from discopt.solvers._convex_kernel import build_convex_spec
 
 
 def _model(sense, s_ub, form="le"):
@@ -29,15 +27,6 @@ def _model(sense, s_ub, form="le"):
     else:
         m.minimize(-(t + b))
     return m
-
-
-@pytest.mark.parametrize("s_ub", [None, 1e18])
-@pytest.mark.parametrize("form", ["le", "ge", "eq"])
-def test_builder_preserves_the_row_constant(s_ub, form):
-    spec = build_convex_spec(_model("max", s_ub, form))
-    assert spec is not None
-    rhs = np.concatenate([np.asarray(spec["le_rhs"]), np.asarray(spec["eq_rhs"])])
-    assert np.any(np.isclose(np.abs(rhs), 0.25, rtol=0, atol=1e-15)), rhs
 
 
 @pytest.mark.parametrize("sense", ["max", "min"])

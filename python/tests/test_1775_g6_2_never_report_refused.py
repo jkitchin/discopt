@@ -22,7 +22,7 @@ import discopt.solver as SV
 import numpy as np
 import pytest
 
-pytestmark = pytest.mark.smoke
+pytestmark = [pytest.mark.smoke, pytest.mark.usefixtures("python_routes")]
 
 
 def test_status_without_incumbent():

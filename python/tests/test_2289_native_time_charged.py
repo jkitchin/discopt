@@ -31,7 +31,7 @@ import pytest
 from discopt import _timing
 from discopt.modeling.core import from_nl
 
-pytestmark = pytest.mark.usefixtures("no_shor_step")
+pytestmark = [pytest.mark.usefixtures("no_shor_step"), pytest.mark.usefixtures("python_routes")]
 
 CORPUS = Path(__file__).parent / "data" / "minlplib_nl"
 
@@ -45,7 +45,7 @@ CALLBACK_FREE = (
 )
 
 
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_native_lp_time_is_charged_to_rust(monkeypatch):
     spent = {"calls": 0, "seconds": 0.0}
 
@@ -177,7 +177,7 @@ def _gap_milp():
     return m
 
 
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_every_native_solve_is_charged_and_every_callback_is_wrapped(monkeypatch):
     """Structural form of the guard, with no timing in it, so it cannot flake.
 

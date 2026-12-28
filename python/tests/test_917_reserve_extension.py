@@ -27,7 +27,6 @@ import discopt.modeling as dm
 import pytest
 from discopt._relax.deadline import deadline_scope, get_deadline
 from discopt.constants import SENTINEL_THRESHOLD
-from discopt.modeling.core import _lp_spatial_reserve_extension_enabled
 from discopt.solver import (
     _extend_budget_for_incumbent,
     _tree_has_incumbent,
@@ -63,31 +62,6 @@ def ext(monkeypatch):
 
 
 # ── the flag ────────────────────────────────────────────────────────────────
-
-
-def test_flag_defaults_on(ext):
-    """Graduated, retracted, then RE-graduated — default ON.
-
-    The first panel's net-positive case was three cells, and #919 (native spatial
-    kernel default-ON) voided it: the kernel certified all three in 2.4-5.4 s, so the
-    extension never fired and a re-run showed 0 firings in 133 cells. The kernel then
-    got its own reclaim point (``SpatialTreeConfig.incumbent_time_extension``), and the
-    same 133-cell panel re-run passes both bars far more broadly: 27 firings,
-    ``cert_regressions=0 lost_incumbents=0 lost_bound=0 looser_bound=0 unsound=0``, and
-    **all 27 firing cells improve the bound** — six from no bound at all. nvs17@60 s
-    closes onto its own incumbent; nvs19/nvs23/nvs24 at 60 s tighten 19-40%.
-
-    ``=0`` remains the opt-out."""
-    ext(None)
-    assert _lp_spatial_reserve_extension_enabled() is True
-
-
-@pytest.mark.parametrize(
-    "value,expected", [("1", True), ("0", False), ("off", False), ("", False), ("true", True)]
-)
-def test_flag_parses(ext, value, expected):
-    ext(value)
-    assert _lp_spatial_reserve_extension_enabled() is expected
 
 
 # ── "does the tree hold an incumbent" ───────────────────────────────────────

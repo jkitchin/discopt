@@ -45,31 +45,11 @@ class TestBudgetSizing:
         monkeypatch.delenv("DISCOPT_FRONTIER_MEMORY_MB", raising=False)
         assert solver._frontier_memory_bytes() == 2 << 30
 
-    def test_zero_means_no_budget(self, monkeypatch):
-        monkeypatch.setenv("DISCOPT_FRONTIER_MEMORY_MB", "0")
-        assert solver._frontier_memory_bytes() is None
-        assert solver._tree_max_open_nodes(100) is None
-        spec = {"n_cols": 10, "fixed_row_ptr": [0, 1], "term_kind": [0]}
-        assert solver._kernel_max_open_nodes(spec) is None
-
     @pytest.mark.parametrize("raw", ["-1", "lots", "1.5"])
     def test_a_bad_value_is_refused_not_ignored(self, monkeypatch, raw):
         monkeypatch.setenv("DISCOPT_FRONTIER_MEMORY_MB", raw)
         with pytest.raises(ValueError, match="DISCOPT_FRONTIER_MEMORY_MB"):
             solver._frontier_memory_bytes()
-
-    def test_caps_follow_the_per_node_estimates(self, monkeypatch):
-        monkeypatch.setenv("DISCOPT_FRONTIER_MEMORY_MB", "100")
-        budget = 100 << 20
-        # kernel: 9 n + 3 m + 256, m = fixed rows + 4 per lifted term
-        spec = {"n_cols": 523, "fixed_row_ptr": list(range(301)), "term_kind": [0] * 200}
-        m = 300 + 4 * 200
-        assert solver._kernel_max_open_nodes(spec) == budget // (9 * 523 + 3 * m + 256)
-        # Python tree: 16 n + 256
-        assert solver._tree_max_open_nodes(300) == budget // (16 * 300 + 256)
-        # never below 1000 nodes, so a tiny budget cannot stop a solve at the root
-        monkeypatch.setenv("DISCOPT_FRONTIER_MEMORY_MB", "1")
-        assert solver._tree_max_open_nodes(10**6) == 1000
 
 
 def _optimum():
@@ -78,29 +58,9 @@ def _optimum():
     return float(res.objective)
 
 
-@pytest.mark.usefixtures("other_routes")
-def test_kernel_stops_on_the_frontier_cap_with_a_valid_bound(monkeypatch):
-    opt = _optimum()
-    monkeypatch.setattr(solver, "_kernel_max_open_nodes", lambda spec: 2)
-    res = _bilinear_model().solve(time_limit=120)
-    assert res.algorithm_route.startswith("native-spatial"), res.algorithm_route
-    assert res.solver_stats["tree/frontier_capped"] == 1.0
-    assert res.status != "optimal" and not res.gap_certified
-    assert res.bound is None or res.bound <= opt + 1e-6, (res.bound, opt)
-
-
-@pytest.mark.usefixtures("other_routes")
-def test_kernel_cap_absent_by_default(monkeypatch):
-    monkeypatch.delenv("DISCOPT_FRONTIER_MEMORY_MB", raising=False)
-    res = _bilinear_model().solve(time_limit=120)
-    assert res.algorithm_route.startswith("native-spatial")
-    assert res.solver_stats["tree/frontier_capped"] == 0.0
-    assert res.status == "optimal"
-
-
+@pytest.mark.usefixtures("python_routes")
 def test_python_tree_stops_on_the_frontier_cap_with_a_valid_bound(monkeypatch, caplog):
     opt = _optimum()
-    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
     monkeypatch.setattr(solver, "_tree_max_open_nodes", lambda n_vars: 3)
     with caplog.at_level(logging.WARNING, logger="discopt.solver"):
         res = _bilinear_model().solve(time_limit=120)

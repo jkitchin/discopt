@@ -25,7 +25,6 @@ from __future__ import annotations
 import os
 
 import discopt.modeling as dm
-import discopt.solver as SV
 import numpy as np
 import pytest
 from discopt.gams import link
@@ -43,33 +42,6 @@ def _hyperbola():
     m.subject_to(x * y == 2.0)
     m.minimize(x + y)
     return m
-
-
-@pytest.mark.unit
-def test_pricer_prices_and_keeps_the_repaired_point():
-    m = _hyperbola()
-    x0 = np.array([1.4, 2.0 / 1.4 - 4e-7])  # inside verify_point's allowance
-    assert verify_point(m, x0).ok
-    price = SV._native_kernel_incumbent_value(m, None, 1.0, 0.0, 2)
-    v = price(x0, float(x0.sum()))
-    assert isinstance(v, float)
-    rep = price.repaired[x0.tobytes()]
-    assert abs(rep[0] * rep[1] - 2.0) <= 4 * np.finfo(float).eps * 2.0
-    assert v == pytest.approx(float(rep.sum()), abs=0, rel=1e-15)
-    assert v > float(x0.sum())  # the residual had bought objective
-
-
-@pytest.mark.unit
-def test_noise_repair_keeps_a_certificate_only_when_the_gap_still_closes():
-    m = _hyperbola()
-    x0 = np.array([np.sqrt(2.0), np.sqrt(2.0) - 4e-7])
-    opt = 2.0 * np.sqrt(2.0)
-    out = SV._native_kernel_noise_repair(m, x0, None, opt - 1e-9, 1e-6, None)
-    assert out is not None
-    x_rep, obj = out
-    assert verify_point(m, x_rep).ok and obj == pytest.approx(opt, abs=1e-6)
-    # a bound the repaired objective does not close against: no certificate
-    assert SV._native_kernel_noise_repair(m, x0, None, opt - 1e-3, 1e-6, None) is None
 
 
 @pytest.mark.unit

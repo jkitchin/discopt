@@ -12,6 +12,8 @@ import discopt.solver as S
 import numpy as np
 import pytest
 
+pytestmark = pytest.mark.usefixtures("python_routes")
+
 
 @pytest.fixture(autouse=True)
 def _no_early_primal(monkeypatch):

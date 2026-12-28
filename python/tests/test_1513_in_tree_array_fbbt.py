@@ -19,6 +19,8 @@ import pytest
 from discopt._rust import model_to_repr
 from discopt.tightening import probe_box
 
+pytestmark = pytest.mark.usefixtures("python_routes")
+
 
 def _x0_plus_x1_le_5_array():
     m = dm.Model("arr")

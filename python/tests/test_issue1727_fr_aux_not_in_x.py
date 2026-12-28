@@ -20,7 +20,7 @@ def _goldstein_price(extra_name: str | None = None):
     return m
 
 
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_lift_columns_are_recorded_and_projected_out(monkeypatch):
     import discopt._relax.factorable_reform as fr
 

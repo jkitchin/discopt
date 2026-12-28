@@ -35,6 +35,8 @@ from discopt._relax.mccormick_lp import MccormickLPRelaxer
 from discopt._relax.symbolic import cut_recognizer as cr
 from discopt.symbolic import SymbolicTranslationError
 
+pytestmark = pytest.mark.usefixtures("python_routes")
+
 
 class _Boom(RuntimeError):
     """The injected defect; a distinct type so an assertion cannot match by luck."""

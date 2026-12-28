@@ -55,7 +55,7 @@ def test_stack_rule_floor_per_node_and_ceiling():
     assert f(10**9) == 512 * MIB
 
 
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_wide_lp_worker_gets_a_depth_sized_stack(monkeypatch):
     m = _wide_lp(20_000, 40)
     depth = _max_expr_node_count(m)

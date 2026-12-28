@@ -102,20 +102,6 @@ def test_default_producer_admits(default_flags, factory):
     assert build_spatial_kernel_spec(factory()) is not None
 
 
-@pytest.mark.parametrize("factory", CASES, ids=[f.__name__.lstrip("_") for f in CASES])
-@pytest.mark.usefixtures("other_routes")
-def test_kernel_matches_python_tree(default_flags, factory):
-    got = _solve(factory())
-    assert got.algorithm_route.startswith("native-spatial"), got.algorithm_route
-    assert got.gap_certified, (got.status, got.bound, got.objective)
-    default_flags.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
-    ref = _solve(factory())
-    assert not ref.algorithm_route.startswith("native-spatial"), ref.algorithm_route
-    assert ref.gap_certified, (ref.status, ref.algorithm_route)
-    assert got.objective == pytest.approx(ref.objective, abs=1e-5, rel=1e-5)
-    assert got.bound <= ref.objective + 1e-6 * (1 + abs(ref.objective))
-
-
 # ---------------------------------------------------------------------------
 # The three classes PR #2428 still declined, each behind its own flag (graduated
 # default ON; ``=0`` restores the decline).
@@ -171,23 +157,6 @@ def test_default_admits_and_opt_out_declines(default_flags, factory, flag):
     assert build_spatial_kernel_spec(factory()) is not None
     default_flags.setenv(flag, "0")
     assert build_spatial_kernel_spec(factory()) is None
-
-
-@pytest.mark.parametrize(("factory", "flag"), FLAGGED, ids=FLAGGED_IDS)
-@pytest.mark.usefixtures("other_routes")
-def test_flagged_kernel_matches_python_tree(default_flags, factory, flag):
-    # The fixtures' terms are the subject (a pinned base, a square row): the
-    # presolve-apply route would substitute them away before the kernel sees them.
-    default_flags.setenv("DISCOPT_PRESOLVE_APPLY", "0")
-    got = _solve(factory())
-    assert got.algorithm_route.startswith("native-spatial"), got.algorithm_route
-    assert got.gap_certified, (got.status, got.bound, got.objective)
-    default_flags.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
-    ref = _solve(factory())
-    assert not ref.algorithm_route.startswith("native-spatial"), ref.algorithm_route
-    assert ref.gap_certified, (ref.status, ref.algorithm_route)
-    assert got.objective == pytest.approx(ref.objective, abs=1e-5, rel=1e-5)
-    assert got.bound <= ref.objective + 1e-6 * (1 + abs(ref.objective))
 
 
 def test_build_records_held_and_square_slots():

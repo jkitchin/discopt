@@ -41,14 +41,3 @@ def test_convex_kernel_reports_the_rounded_point_and_its_value(monkeypatch):
     assert r.objective == pytest.approx(vr.objective, abs=1e-12)
     assert r.objective == pytest.approx(TRUTH, abs=1e-9)
     assert r.bound >= TRUTH - 1e-9
-
-
-def test_claimed_incumbent_snaps_and_revalues():
-    """The Python boundary alone: a fractional structural point is reported snapped."""
-    from discopt.solvers._convex_kernel import _claimed_incumbent
-
-    m = _model()
-    obj, x_dict, struct = _claimed_incumbent(m, np.array([0.0, E]))
-    assert float(x_dict["b"]) == 0.0
-    assert struct[1] == 0.0
-    assert obj == pytest.approx(0.0, abs=1e-15)

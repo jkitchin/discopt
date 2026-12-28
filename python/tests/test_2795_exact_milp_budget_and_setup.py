@@ -65,17 +65,6 @@ def test_model_that_is_not_an_exact_milp_keeps_the_reserve(monkeypatch):
     assert 0.6 < _primary_budget(monkeypatch, _qubo(integer=True)[0]) < 0.66
 
 
-def test_garbage_is_refused(monkeypatch):
-    monkeypatch.setenv("DISCOPT_EXACT_MILP_FULL_BUDGET", "maybe")
-    with pytest.raises(ValueError, match="DISCOPT_EXACT_MILP_FULL_BUDGET"):
-        S._exact_milp_full_budget(_qubo()[0], None)
-
-
-def test_expired_probe_answers_no():
-    assert S._exact_milp_full_budget(_qubo()[0], deadline=0.0) is False
-    assert S._exact_milp_full_budget(_qubo()[0], deadline=None) is True
-
-
 def test_exact_milp_skips_the_product_scans_and_is_right(monkeypatch):
     """The adopted reformulation is not scanned again, and the optimum is unchanged."""
     from discopt._relax import factorable_reform, integer_product_reform

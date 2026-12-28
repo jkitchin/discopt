@@ -157,23 +157,6 @@ def test_heuristic_only_tuning_keeps_the_kernel_route():
     assert route == (base.algorithm_route or "").split(":")[0]
 
 
-def test_tuning_with_a_non_heuristic_field_is_still_explicit(monkeypatch):
-    seen = []
-    real = S._native_kernel_bypass_reasons
-
-    def spy(*a, **kw):
-        out = real(*a, **kw)
-        seen.append(list(out))
-        return out
-
-    monkeypatch.setattr(S, "_native_kernel_bypass_reasons", spy)
-    _small_minlp().solve(time_limit=20, tuning=SolverTuning(root_fixpoint=False))
-    assert seen and all("tuning" in r for r in seen)
-    seen.clear()
-    _small_minlp().solve(time_limit=20, tuning=SolverTuning(heur_lp_dive="off"))
-    assert seen and all("tuning" not in r for r in seen)
-
-
 def test_tuning_scope_does_not_leak():
     before = st.current()
     _small_minlp().solve(time_limit=20, tuning=SolverTuning(heur_lp_dive="off"))

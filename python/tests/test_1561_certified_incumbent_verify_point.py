@@ -36,7 +36,6 @@ issue), so it asserts the invariant rather than a particular path.
 
 from __future__ import annotations
 
-import dataclasses
 import os
 from pathlib import Path
 
@@ -84,14 +83,6 @@ def _certified(x, y, *, bound=4.0):
     return r
 
 
-@pytest.fixture
-def no_kernel(monkeypatch):
-    """Keep the convex kernel out of the way, so ``solve_model`` is what returns."""
-    import discopt.solvers._convex_kernel as ck
-
-    monkeypatch.setattr(ck, "try_convex_solve", lambda *a, **k: None)
-
-
 def _publish(monkeypatch, result):
     import discopt.solver as solver
 
@@ -110,88 +101,6 @@ def test_the_fixture_point_fails_verify_point():
     assert not bad.ok, bad
     assert "row 0" in str(bad.reason), bad
     assert verify_point(m, np.array([4.0, 1.0])).ok
-
-
-@pytest.mark.parametrize("nonlinear", [True, False], ids=["snapshot", "no-snapshot"])
-@pytest.mark.usefixtures("no_presolve_apply")
-def test_a_certified_point_that_fails_verify_point_is_decertified(
-    monkeypatch, no_kernel, nonlinear
-):
-    m = _model(nonlinear)
-    _publish(monkeypatch, _certified(FRAC_X, FRAC_Y))
-    res = m.solve(time_limit=5.0)
-
-    assert res.status == "feasible", res.status
-    assert res.gap_certified is False
-    assert (res.solver_stats or {}).get("certificate/incumbent_unverified") == 1.0
-    # Not a withhold: the loose #772 screen passes this point; only the
-    # certificate is withdrawn. The dual bound stands.
-    assert res.x is not None and res.objective is not None
-    assert res.bound == pytest.approx(4.0)
-
-
-@pytest.mark.parametrize("nonlinear", [True, False], ids=["snapshot", "no-snapshot"])
-def test_an_integral_certified_point_keeps_its_certificate(monkeypatch, no_kernel, nonlinear):
-    m = _model(nonlinear)
-    _publish(monkeypatch, _certified(4.0, 1.0))
-    res = m.solve(time_limit=5.0)
-
-    assert res.status == "optimal" and res.gap_certified is True
-    assert "certificate/incumbent_unverified" not in (res.solver_stats or {})
-
-
-@pytest.mark.usefixtures("no_presolve_apply")
-@pytest.mark.usefixtures("other_routes")
-def test_the_convex_kernel_return_is_checked_too(monkeypatch):
-    """The kernel returns before ``solve_model`` and the #772 screen; the
-    backstop must run on that return as well."""
-    import discopt.solvers._convex_kernel as ck
-
-    m = _model(nonlinear=True)
-    bad = _certified(FRAC_X, FRAC_Y)
-    monkeypatch.setattr(ck, "try_convex_solve", lambda *a, **k: bad)
-    res = m.solve(time_limit=5.0)
-
-    assert res is bad, "the stub did not take the kernel's early return"
-    assert res.status == "feasible" and res.gap_certified is False
-    assert (res.solver_stats or {}).get("certificate/incumbent_unverified") == 1.0
-
-
-@pytest.mark.parametrize("producer", ["solve_model", "convex_kernel"])
-def test_the_presolve_route_does_not_certify_a_point_the_original_refuses(monkeypatch, producer):
-    """The default path (#2892): ``x`` is substituted out, so the reduced model holds the
-    fractional ``y`` and the row it breaks is gone. The point the caller gets must hold on
-    the original, and the stub's certificate must not reach the caller."""
-    import discopt.solver as solver
-    import discopt.solvers._convex_kernel as ck
-
-    monkeypatch.delenv("DISCOPT_PRESOLVE_APPLY", raising=False)
-    m = _model(nonlinear=True)
-    real, stubbed = solver.solve_model, []
-
-    def stub(model, *a, **kw):
-        if not getattr(model, "_presolve_reduced", False):
-            return None if producer == "convex_kernel" else real(model, *a, **kw)
-        stubbed.append([v.name for v in model._variables])
-        bad = _certified(FRAC_X, FRAC_Y)
-        return dataclasses.replace(bad, x={n: bad.x[n] for n in stubbed[-1]})
-
-    _publish(monkeypatch, None)
-    monkeypatch.setattr(solver, "solve_model", stub if producer == "solve_model" else real)
-    monkeypatch.setattr(
-        ck, "try_convex_solve", stub if producer == "convex_kernel" else lambda *a, **k: None
-    )
-    res = m.solve(time_limit=30.0)
-
-    assert stubbed == [["y"]], "the reduced model was not what the stub answered"
-    # The stub claims 5.0; the optimum is 1.0 at ``y = 0``. Either the original was solved,
-    # or the integral realisation ``(4, 1)`` is reported without a certificate.
-    if res.gap_certified:
-        assert res.objective == pytest.approx(1.0, abs=1e-6)
-    else:
-        assert res.status == "feasible"
-        assert res.objective == pytest.approx(5.0, abs=1e-6)
-    assert verify_point(m, np.array([float(res.x["x"]), float(res.x["y"])])).ok
 
 
 def test_verify_point_judges_the_rows_of_the_evaluator_it_is_given():
@@ -285,35 +194,6 @@ def _extending_route(monkeypatch, result, *, aux_in_x: bool):
 
     monkeypatch.setattr(solver, "solve_model", _solve_model)
     return fired
-
-
-@pytest.mark.parametrize("aux_in_x", [True, False], ids=["aux-in-x", "aux-not-in-x"])
-@pytest.mark.usefixtures("no_presolve_apply")
-def test_a_solve_that_appends_variables_keeps_a_valid_certificate(monkeypatch, no_kernel, aux_in_x):
-    m = _model(nonlinear=True)
-    n_declared = len(m._variables)
-    fired = _extending_route(monkeypatch, _certified(4.0, 1.0), aux_in_x=aux_in_x)
-    res = m.solve(time_limit=5.0)
-
-    assert fired == [n_declared + 1], "the stub did not extend the model"
-    # #1610: the extension is the solve's working state, not the caller's model.
-    assert len(m._variables) == n_declared
-    assert res.status == "optimal" and res.gap_certified is True, (
-        res.status,
-        res.solver_stats,
-    )
-    assert "certificate/incumbent_unverified" not in (res.solver_stats or {})
-
-
-@pytest.mark.usefixtures("no_presolve_apply")
-def test_an_extended_solve_still_decertifies_a_bad_declared_point(monkeypatch, no_kernel):
-    """Judging the declared columns must not become judging nothing."""
-    m = _model(nonlinear=True)
-    _extending_route(monkeypatch, _certified(FRAC_X, FRAC_Y), aux_in_x=True)
-    res = m.solve(time_limit=5.0)
-
-    assert res.status == "feasible" and res.gap_certified is False
-    assert (res.solver_stats or {}).get("certificate/incumbent_unverified") == 1.0
 
 
 def test_verify_point_judges_the_declared_variables_it_is_given():

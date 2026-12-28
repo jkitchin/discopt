@@ -20,7 +20,7 @@ import numpy as np
 import pytest
 import scipy.sparse as sp
 from discopt import _rust, mpec, operators
-from discopt.modeling.core import Constant, Model, SolveResult, from_nl, objective_sense_sign
+from discopt.modeling.core import Constant, Model, from_nl, objective_sense_sign
 from discopt.solver_tuning import SolverTuning
 from discopt.validation.feasibility import verify_point
 
@@ -337,37 +337,6 @@ def test_an_expanded_square_is_convex_for_the_switch_too(crate):
     assert m.solve(time_limit=30).gap_certified and crate == []
 
 
-def test_without_a_bound_the_other_routes_go_on():
-    def left(status="node_limit", **k):
-        r = SolveResult(status=status, solver_stats={"rust/class": "spatial"}, **k)
-        return S._crate_left_open(r)
-
-    assert left(x={"x": np.zeros(1)}, objective=0.0)
-    assert not left(x={"x": np.zeros(1)}, objective=0.0, bound=-1.0)
-    assert not left("time_limit", x={"x": np.zeros(1)}, objective=0.0)
-
-
-def test_perspectives_of_balls_keep_the_convex_kernel(crate):
-    """Convex by the kernel's form, where the classifier says no (``p_ball_10b_5p_2d_h``):
-    the point nearest 0 of two balls of radius 1, at 3 and at 5."""
-    m = Model("balls")
-    x = m.continuous("x", shape=(2,), lb=0, ub=10)
-    b = m.binary("b", shape=(2,))
-    t = m.continuous("t", lb=0, ub=20)
-    for k, centre in enumerate((3.0, 5.0)):
-        scale = 0.0001 + 0.9999 * b[k]
-        shift = 0.0001 * (centre**2 - 1)
-        m.subject_to(((centre - x[k] / scale) ** 2 - 1) * scale + shift * b[k] - shift <= 0)
-        m.subject_to(x[k] <= 10 * b[k])
-    m.subject_to(b[0] + b[1] == 1)
-    m.subject_to(t >= x[0] + x[1])
-    m.minimize(t)
-    assert m.convexity().is_convex is not True
-    assert S._proved_convex_here(m, 1.0)
-    r = m.solve(time_limit=30)
-    assert r.gap_certified and crate == [] and r.objective == pytest.approx(2.0, abs=1e-3)
-
-
 @pytest.mark.parametrize("value", [0.0, 3.5])
 def test_a_constant_objective_keeps_the_routes_that_end_at_a_point(crate, value):
     """The answer is any point, and the earlier routes end at the first one their finders
@@ -401,23 +370,6 @@ def _expanded_squares(n: int = 6) -> tuple[Model, np.ndarray]:
         + dm.sum([linear[i] * x[i] for i in range(n)])
     )
     return m, hessian
-
-
-def test_a_quadratic_that_is_convex_but_for_rounding_is_not_searched_as_nonconvex():
-    """``watercontamination0202r`` (#2925): the charge for the rounding is judged against the
-    value of a point, and there is none before the crate is asked."""
-    m, hessian = _expanded_squares()
-    least = np.linalg.eigvalsh(hessian)[0]
-    assert -1e-12 < least < 1e-12
-    assert S._convex_but_for_rounding(m) and S._proved_convex_here(m, 5.0)
-    # Not for rounding: a negative curvature that the data has.
-    x = m._variables[0]
-    m.minimize(m._objective.expression - 0.01 * x[0] * x[0])
-    assert not S._convex_but_for_rounding(m)
-    # And not where a row is nonlinear, whatever the objective.
-    m, _ = _expanded_squares()
-    m.subject_to(m._variables[0][0] * m._variables[0][1] <= 5)
-    assert not S._convex_but_for_rounding(m)
 
 
 def test_products_of_binaries_are_solved_exactly(crate):

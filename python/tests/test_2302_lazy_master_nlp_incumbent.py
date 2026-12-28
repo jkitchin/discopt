@@ -21,8 +21,9 @@ from conftest import LP_DEVEX, rerun_with_env
 from discopt.solvers import SolveStatus
 from discopt.solvers.milp_simplex import solve_milp_with_lazy_cuts
 
-# These look inside the convex route that the Rust crate stands in for (#2914).
-pytestmark = pytest.mark.usefixtures("other_routes")
+#: The convex single tree on the in-house master, named explicitly: the automatic
+#: convex-MINLP route that used to pick it is gone (the Rust solver answers instead).
+_ROUTE = dict(solver="mip-nlp", mip_nlp_method="lp_nlp_bb", milp_solver="simplex")
 
 # ── the driver hook ──────────────────────────────────────────────────────────
 
@@ -201,7 +202,7 @@ def test_gate_sizing_master_prunes_on_the_nlp_incumbent(monkeypatch, request):
         return
     monkeypatch.delenv("DISCOPT_CONVEX_ROUTE_OA_MASTER", raising=False)
     monkeypatch.delenv("DISCOPT_OA_MASTER_NLP_INCUMBENT", raising=False)
-    r = _gate_sizing().solve()
+    r = _gate_sizing().solve(**_ROUTE)
     assert r.status == "optimal" and r.gap_certified
     assert math.exp(r.objective) == pytest.approx(106.26, abs=5e-3)
     tr = r.mip_nlp_trace
@@ -249,7 +250,7 @@ def test_gate_sizing_on_the_default_pricing(monkeypatch):
     # #2892: with a column per term of the separable rows, the rounds before the tree find
     # the optimum, so the tree has no NLP incumbent to adopt.
     monkeypatch.setenv("DISCOPT_OA_SEPARABLE_ROWS", "0")
-    r = _gate_sizing().solve()
+    r = _gate_sizing().solve(**_ROUTE)
     n = 0
     assert r.status == "optimal" and r.gap_certified
     n += 1
@@ -266,7 +267,7 @@ def test_gate_sizing_on_the_default_pricing(monkeypatch):
     n += 1
     # The engine default certifies the same optimum (no count: see the docstring).
     monkeypatch.setenv("DISCOPT_OA_MASTER_DUAL_PRICING", "default")
-    ctl = _gate_sizing().solve()
+    ctl = _gate_sizing().solve(**_ROUTE)
     assert ctl.status == "optimal" and ctl.gap_certified
     n += 1
     assert math.exp(ctl.objective) == pytest.approx(106.26, abs=5e-3)
@@ -285,7 +286,7 @@ def test_master_pricing_opt_out_follows_the_engine(monkeypatch):
     monkeypatch.delenv("DISCOPT_CONVEX_ROUTE_OA_MASTER", raising=False)
     monkeypatch.delenv("DISCOPT_OA_MASTER_NLP_INCUMBENT", raising=False)
     monkeypatch.setenv("DISCOPT_OA_MASTER_DUAL_PRICING", "default")
-    r = _gate_sizing().solve()
+    r = _gate_sizing().solve(**_ROUTE)
     assert r.status == "optimal" and r.gap_certified
     assert math.exp(r.objective) == pytest.approx(106.26, abs=5e-3)
     assert r.mip_nlp_trace["summary"]["callback_stats"]["dual_pricing"] == "default"
@@ -357,7 +358,7 @@ def test_lazy_entry_dual_pricing_is_validated_and_reported():
 def test_opt_out_wires_no_offer(monkeypatch):
     monkeypatch.delenv("DISCOPT_CONVEX_ROUTE_OA_MASTER", raising=False)
     monkeypatch.setenv("DISCOPT_OA_MASTER_NLP_INCUMBENT", "0")
-    r = _gate_sizing().solve()
+    r = _gate_sizing().solve(**_ROUTE)
     assert r.status == "optimal" and r.gap_certified
     cs = r.mip_nlp_trace["summary"]["callback_stats"]
     assert cs["nlp_incumbent_offer_wired"] is False
@@ -369,7 +370,7 @@ def test_gate_sizing_on_the_direct_rounds():
     """The same solve as the route runs it since #2895: plain MILP rounds, no lazy tree.
     The incumbent's value is what those rounds get as a cutoff, so few fixed NLPs are
     needed here too (4 measured; 15 on the lazy tree)."""
-    r = _gate_sizing().solve()
+    r = _gate_sizing().solve(**_ROUTE)
     assert r.status == "optimal" and r.gap_certified
     assert math.exp(r.objective) == pytest.approx(106.26, abs=5e-3)
     summary = r.mip_nlp_trace["summary"]

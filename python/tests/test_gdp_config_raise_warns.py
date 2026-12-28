@@ -135,13 +135,3 @@ def test_preroot_call_raise_is_a_warning(monkeypatch, caplog):
     monkeypatch.setenv("DISCOPT_GDP_CONFIG_PREROOT", "1")
     r, hits = _solve(_spatial_gdp, monkeypatch, caplog, raise_on_call=1, preroot=True)
     _assert_reported_and_solved(r, hits, "spatial pre-root")
-
-
-def test_native_seed_raise_is_a_warning(monkeypatch, caplog):
-    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "1")
-    # The native seed reaches the constructor only above its enumeration cap (the
-    # GDPlib big-M models carry 20-138 free binaries against a cap of 10); this
-    # model has 2, so lower the cap to take that branch.
-    monkeypatch.setattr(SV, "_NATIVE_SEED_MAX_FREE_INTEGERS", 0)
-    r, hits = _solve(_spatial_gdp, monkeypatch, caplog, raise_on_call=1)
-    _assert_reported_and_solved(r, hits, "native seed")

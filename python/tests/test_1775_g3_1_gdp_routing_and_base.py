@@ -95,33 +95,6 @@ def test_gdp_options_must_be_a_mapping():
         _gdp().solve(gdp_method="loa", gdp_options=[("iterlim", 3)], time_limit=10)
 
 
-@pytest.mark.usefixtures("other_routes")
-def test_gdp_options_are_not_dropped_by_the_convex_kernel(monkeypatch):
-    """Model.solve's convex-kernel shortcut returns without reaching solve_model;
-    it must not take a solve that carries gdp_options (review of #1861). The
-    kernel is stubbed to certify, which is what it does on its own class
-    (clay0303hfsg, syn05hfsg) -- the small models here it declines."""
-    import discopt.solvers._convex_kernel as ck
-    from discopt.modeling.core import SolveResult
-
-    calls = []
-
-    def certify(model, **kw):
-        calls.append(1)
-        return SolveResult(status="optimal", objective=0.0, bound=0.0, x={"x": np.array(1.0)})
-
-    monkeypatch.setattr(ck, "try_convex_solve", certify)
-    m = dm.Model("convex")
-    x = m.continuous("x", lb=-5, ub=5)
-    m.minimize((x - 1) ** 2)
-    assert m.solve(time_limit=10).status == "optimal" and calls == [1]  # the stub is live
-    refusals = (({"iterlmi": 5}, "Unknown gdp_options key"), ({"iterlim": 5}, "reads none"))
-    for options, match in refusals:
-        with pytest.raises(ValueError, match=match):
-            m.solve(gdp_options=options, time_limit=10)
-    assert calls == [1]
-
-
 def test_empty_gdp_options_with_a_reformulation_is_fine():
     r = _gdp().solve(gdp_method="hull", gdp_options={}, time_limit=30)
     assert r.status == "optimal" and r.objective == pytest.approx(1.0, abs=1e-5)

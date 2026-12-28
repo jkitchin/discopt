@@ -31,8 +31,10 @@ from __future__ import annotations
 import os
 
 import pytest
-from conftest import rerun_with_env
 from discopt.modeling.core import from_nl
+
+# The gate is a knob of the Python spatial tree; the Rust solver answers a default solve.
+pytestmark = pytest.mark.usefixtures("python_routes")
 
 DATA = os.path.join(os.path.dirname(__file__), "data")
 CORPORA = (
@@ -113,15 +115,11 @@ def _solve(name, monkeypatch, gate, time_limit=60.0):
 
 @pytest.mark.smoke
 @pytest.mark.parametrize("name,unlifted_nodes", sorted(LIFT_DECLINED.items()))
-def test_gate_declines_a_lift_the_unlifted_path_does_not_need(
-    name, unlifted_nodes, monkeypatch, request
-):
-    # Pinned to the fixed 48-update refactorization path: on HiGHS's clock (#2705,
-    # default ON 2026-12-20) the lifted nvs14 certifies in 2 nodes against 3 un-lifted,
-    # same certified objective -40358.1547693, so the gate no longer wins there. The
-    # clock is a Rust ``OnceLock`` read once per process, hence a fresh interpreter.
-    if rerun_with_env(request, {"DISCOPT_LP_REFAC_SYNTHETIC_CLOCK": "0"}):
-        return
+def test_gate_declines_a_lift_the_unlifted_path_does_not_need(name, unlifted_nodes, monkeypatch):
+    # The un-lifted arm was the native spatial kernel, whose entry was deleted with the
+    # other Python duplicates of the Rust solver (2026-12-27); its node count
+    # (``unlifted_nodes``) is no longer reachable. What the gate decides is still pinned:
+    # ON declines the lift (the solve is not the lifted MILP), at the same certified optimum.
     off = _solve(name, monkeypatch, gate=False)
     on = _solve(name, monkeypatch, gate=True)
 
@@ -131,13 +129,10 @@ def test_gate_declines_a_lift_the_unlifted_path_does_not_need(
     assert abs(on.objective - off.objective) <= 1e-6 * max(1.0, abs(off.objective)), (
         f"{name}: the gate changed the certified objective {off.objective!r} -> {on.objective!r}"
     )
-    assert on.node_count == unlifted_nodes, (
-        f"{name}: gate ON explored {on.node_count} nodes, not the un-lifted "
-        f"path's {unlifted_nodes} -- the lift was not declined"
-    )
-    assert on.node_count < off.node_count, (
-        f"{name}: gate ON ({on.node_count}) is no better than OFF "
-        f"({off.node_count}); this instance no longer belongs in this list"
+    assert (off.algorithm_route or "").startswith("native-milp"), off.algorithm_route
+    assert not (on.algorithm_route or "").startswith("native-milp"), (
+        f"{name}: gate ON still solved the lifted MILP ({on.algorithm_route!r}) -- the lift "
+        "was not declined"
     )
 
 

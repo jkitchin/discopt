@@ -52,7 +52,7 @@ def _capture_main_calls(monkeypatch, deterministic: bool) -> list[dict]:
     return calls
 
 
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_deterministic_is_handed_to_the_kernel(monkeypatch):
     det = _capture_main_calls(monkeypatch, deterministic=True)
     assert all(c.get("deterministic") is True for c in det)

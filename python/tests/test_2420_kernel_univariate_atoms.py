@@ -199,19 +199,6 @@ def test_kernel_node_lp_is_the_cold_build_lp_on_sub_boxes(monkeypatch):
     assert n_cmp >= 8 and n_infeas >= 1, (n_cmp, n_infeas)
 
 
-def test_kernel_certifies_the_model(monkeypatch):
-    monkeypatch.setenv(FLAG, "1")
-    res = sp.solve_with_native_kernel(_model(), max_nodes=20000, time_limit_s=60.0)
-    assert res is not None and res["status"] == "optimal"
-    assert res["bound"] <= OPT + 1e-6
-    assert res["incumbent"] == pytest.approx(OPT, abs=1e-5)
-    r = _model().solve(time_limit=60)
-    assert "native-spatial" in str(r.algorithm_route)
-    assert r.status == "optimal"
-    assert r.objective == pytest.approx(OPT, abs=1e-6)
-    assert r.bound <= OPT + 1e-6
-
-
 def test_log_argument_touching_its_pole_is_sound(monkeypatch):
     """#2420 declined a ``log`` argument touching 0; #2421's pole hold
     (``DISCOPT_KERNEL_POLE_AUX``) admits it, with no rows until a node box lies
@@ -242,74 +229,6 @@ def test_binding_rejects_malformed_uni_arrays(monkeypatch):
     ptr[-1] = len(spec["uni_cols"]) + 5
     with pytest.raises(ValueError, match="out of range"):
         _rust.solve_spatial_tree_py(**dict(spec, uni_ptr=ptr), **kw)
-
-
-def test_row_over_a_saturated_enclosure_is_not_taken_as_fixed(monkeypatch):
-    """ex8_1_2's shape: ``cos(x)`` is ``[-1, 1]`` on the probe box and on the real box
-    (both wider than its period), so the powers of ``10.8 - 4.2 cos(x)`` built over it
-    have the same rows in both builds. Taken as fixed rows they were frozen at their
-    root values and never refined (ex8_1_2: 100,000 nodes, bound -6.66, optimum
-    -1.07). The narrow sub-box build moves the enclosure and the producer declines.
-    On the merged producer the powers are kernel ``UniTerm``s over the ``cos``
-    column instead, regenerated per node: taken, and certified."""
-    monkeypatch.setenv(FLAG, "1")
-
-    def saturated():
-        m = dm.Model("saturated_cos")
-        x = m.continuous("x", lb=0.0, ub=6.28318)
-        t = 10.8095 - 4.21479 * dm.cos(x)
-        m.minimize(600800.0 / t**6 - 1071.5 / t**3)
-        return m
-
-    monkeypatch.setenv(FLAG, "0")
-    assert sp.build_spatial_kernel_spec(saturated()) is None
-    monkeypatch.setenv(FLAG, "1")
-    spec = _spec(saturated())
-    terms = _uni_terms(spec)
-    (cos_w,) = [w for w, atom, *_ in terms if atom == COS]
-    pows = sorted((p, tuple(form)) for _w, atom, p, form, _c in terms if atom == POW)
-    assert pows == [(-6.0, (cos_w,)), (-3.0, (cos_w,))]
-    assert bool(spec["uni_branch_through"])
-    xs = np.linspace(0.0, 6.28318, 2_000_001)
-    ts = 10.8095 - 4.21479 * np.cos(xs)
-    opt = float(np.min(600800.0 / ts**6 - 1071.5 / ts**3))
-    r = saturated().solve(time_limit=60)
-    assert "native-spatial" in str(r.algorithm_route)
-    assert r.status == "optimal" and r.gap_certified
-    assert r.objective == pytest.approx(opt, abs=1e-6)
-    assert r.bound <= opt + 1e-6
-    # The cos atom alone, under a linear row, is still taken.
-    m = dm.Model("plain_cos")
-    x = m.continuous("x", lb=0.0, ub=6.28318)
-    y = m.continuous("y", lb=-2.0, ub=2.0)
-    m.subject_to(y >= dm.cos(x) + 0.1 * x)
-    m.minimize(y)
-    assert sp.build_spatial_kernel_spec(m) is not None
-
-
-@pytest.mark.usefixtures("other_routes")
-def test_spatial_split_of_an_integer_column_makes_progress():
-    """A spatial pick on an integer column carried a real split point that
-    ``push_children`` read as ``floor + 0.5``: at 0.375 in ``[0, 1]`` one child was
-    empty and the other the parent box, re-solved to the node limit (100,000 nodes,
-    ``node_limit``). Here ``sin(1.7 x0)`` has no curvature verdict on ``x0 in [0, 1]``
-    (the sound enclosure's margin crosses 0), so the kernel splits ``x0`` spatially."""
-    import math
-
-    m = dm.Model("int_sin")
-    x0 = m.integer("x0", lb=-2, ub=3)
-    x1 = m.integer("x1", lb=-5, ub=7)
-    m.minimize(-dm.sin(1.7 * x0) + 0.03 * x0 - dm.sin(0.5 * x1) + 0.03 * x1)
-    opt = sum(
-        min(-math.sin(a * k) + 0.03 * k for k in range(lo, hi + 1))
-        for lo, hi, a in [(-2, 3, 1.7), (-5, 7, 0.5)]
-    )
-    r = m.solve(time_limit=60)
-    assert "native-spatial" in str(r.algorithm_route)
-    assert r.status == "optimal" and r.gap_certified, (r.status, r.node_count)
-    assert r.node_count < 1000
-    assert r.objective == pytest.approx(opt, abs=1e-9)
-    assert r.bound <= opt + 1e-6
 
 
 # --- #2420 fixed row slots: a power block keeps its 4 rows on every box -------
@@ -343,23 +262,6 @@ def _odd_cube_opt():
     return float(best.fun)
 
 
-@pytest.mark.usefixtures("other_routes")
-def test_odd_power_straddling_zero_reaches_the_kernel(monkeypatch):
-    """Before #2420 the probe build's 4 rows against the real build's 2 shifted every
-    later row index and the producer declined (mathopt5_1). The merged producer
-    takes the term as a kernel monomial (#2421's odd-power hull), which regenerates
-    the two-facet hull per box."""
-    spec = _spec(_odd_cube_model())
-    pows = [int(p) for k, p in zip(spec["term_kind"], spec["term_p"]) if int(k) == 1]
-    assert 3 in pows, pows
-    opt = _odd_cube_opt()
-    r = _odd_cube_model().solve(time_limit=60)
-    assert "native-spatial" in str(r.algorithm_route)
-    assert r.status == "optimal" and r.gap_certified
-    assert r.objective == pytest.approx(opt, abs=1e-6)
-    assert r.bound <= opt + 1e-6
-
-
 def test_power_of_a_fixed_column_keeps_its_slots(monkeypatch):
     """``z**2`` with ``z`` fixed: ``_emit_1d`` emits nothing on the real box
     (``width < _MIN_WIDTH``) and 4 rows on the probe box. The merged producer takes
@@ -377,29 +279,6 @@ def test_power_of_a_fixed_column_keeps_its_slots(monkeypatch):
     assert r.status == "optimal" and r.gap_certified
     assert r.objective == pytest.approx(2.25, abs=1e-6)  # x = 1, z = 1
     assert r.bound <= 2.25 + 1e-6
-
-
-@pytest.mark.usefixtures("other_routes")
-def test_a_shadowed_monomial_column_is_claimed(monkeypatch):
-    """``x*x*y`` and ``x**2``: before #2420 one lifted ``x**2`` column's envelope
-    rows were taken for fixed rows and the producer declined. The merged producer
-    claims every lifted power, so no envelope row is left to the fixed rows."""
-
-    def model():
-        m = dm.Model("shadow")
-        x = m.continuous("x", lb=-2.0, ub=3.0)
-        y = m.continuous("y", lb=-1.0, ub=2.0)
-        m.minimize(x * x * y + y)
-        m.subject_to(x**2 + y <= 3.0)
-        return m
-
-    _spec(model())
-    # y (x^2 + 1) is least at y = -1 and the largest x^2 the constraint allows, 4.
-    r = model().solve(time_limit=60)
-    assert "native-spatial" in str(r.algorithm_route)
-    assert r.status == "optimal" and r.gap_certified
-    assert r.objective == pytest.approx(-5.0, abs=1e-6)
-    assert r.bound <= -5.0 + 1e-6
 
 
 # -- composition: atoms whose argument holds lifted columns -------------------------
@@ -464,15 +343,6 @@ def test_composed_node_lp_admits_every_sampled_point(monkeypatch):
     assert checks >= 90, checks
 
 
-def test_kernel_certifies_the_composed_model(monkeypatch):
-    monkeypatch.setenv(FLAG, "1")
-    r = _composed_model().solve(time_limit=60)
-    assert "native-spatial" in str(r.algorithm_route)
-    assert r.status == "optimal" and r.gap_certified
-    assert r.objective == pytest.approx(COMPOSED_OPT, abs=1e-6)
-    assert r.bound <= COMPOSED_OPT + 1e-6
-
-
 POW_BOX = ((-1.5, 2.0), (0.2, 1.8))
 # SLSQP multistart (2000 starts, ftol 1e-14) at the corner (x, y) = (-1.5, 0.2).
 POW_OPT = -17.896234067442737
@@ -534,16 +404,3 @@ def test_power_form_node_lp_is_the_cold_build_lp_on_sub_boxes(monkeypatch):
         t_lo, t_hi = box[0][0] + 2 * box[1][0] - 1.5, box[0][1] + 2 * box[1][1] - 1.5
         n_hull += t_lo < 0.0 < t_hi
     assert n_cmp >= 20 and n_hull >= 3, (n_cmp, n_hull)
-
-
-def test_kernel_certifies_the_power_form_model(monkeypatch):
-    monkeypatch.setenv(FLAG, "0")
-    ref = _pow_form_model().solve(time_limit=60)
-    assert "native-spatial" not in str(ref.algorithm_route)
-    monkeypatch.setenv(FLAG, "1")
-    r = _pow_form_model().solve(time_limit=60)
-    assert "native-spatial" in str(r.algorithm_route)
-    assert ref.gap_certified and r.status == "optimal" and r.gap_certified
-    assert ref.objective == pytest.approx(POW_OPT, abs=1e-5)
-    assert r.objective == pytest.approx(POW_OPT, abs=1e-5)
-    assert r.bound <= POW_OPT + 1e-6

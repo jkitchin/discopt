@@ -18,6 +18,8 @@ import pytest
 from discopt import heuristics as H
 from discopt.modeling.core import BinaryOp
 
+pytestmark = pytest.mark.usefixtures("python_routes")
+
 
 @pytest.fixture(autouse=True)
 def _no_early_primal(monkeypatch):

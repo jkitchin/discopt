@@ -27,7 +27,7 @@ from discopt import solver
 from discopt._tape_nlp_evaluator import build_evaluator
 from scipy.optimize import minimize
 
-pytestmark = pytest.mark.usefixtures("no_shor_step")
+pytestmark = [pytest.mark.usefixtures("no_shor_step"), pytest.mark.usefixtures("python_routes")]
 
 _WARN = "convex-quadratic objective test failed"
 

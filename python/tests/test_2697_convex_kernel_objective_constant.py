@@ -7,7 +7,6 @@ bound 1.000000000002 on a maximum of 1.25.
 
 import pytest
 from discopt import Model
-from discopt.solvers._convex_kernel import build_convex_spec
 
 
 def _model(sense, s_ub, const=0.25):
@@ -38,11 +37,3 @@ def test_kernel_keeps_the_constant(sense, s_ub, monkeypatch):
         assert r.bound >= 1.25 - 1e-9
     else:
         assert r.bound <= -1.25 + 1e-9
-
-
-@pytest.mark.parametrize("sense", ["max", "min"])
-def test_spec_constant_is_exact(sense):
-    spec = build_convex_spec(_model(sense, None))
-    assert spec is not None
-    want = 0.25 if sense == "max" else -0.25
-    assert abs(spec["obj_const"]) == pytest.approx(abs(want), abs=0.0)

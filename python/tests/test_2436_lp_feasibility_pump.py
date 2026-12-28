@@ -11,7 +11,6 @@ from __future__ import annotations
 import time
 
 import discopt.modeling as dm
-import discopt.solver as S
 import numpy as np
 import pytest
 from discopt._relax.lp_feasibility_pump import (
@@ -80,60 +79,6 @@ def test_pump_without_integers_yields_nothing():
     m.minimize(x)
     lb, ub = _get_variable_bounds(m)
     assert list(lp_feasibility_pump(m, lb, ub, _get_integer_mask(m), time.perf_counter() + 5)) == []
-
-
-def _seed_candidates(monkeypatch, flag: str):
-    monkeypatch.setenv(FLAG, flag)
-    m = _cardinality_model()
-    lb, ub = _get_variable_bounds(m)
-    S.LP_PUMP_STATS.clear()
-    origin: list = []
-    gen = S._native_kernel_seed_candidates(
-        m, lb, ub, lb.shape[0], time.perf_counter() + 20.0, origin=origin
-    )
-    # All candidates, not the first: since #2441 item 3 the nonconvex pump runs
-    # ahead of the LP pump, and it must not keep the LP pump from running.
-    cands = list(gen)
-    return m, cands
-
-
-def test_seed_runs_the_pump_first_on_many_free_integers(monkeypatch):
-    """12 free binaries exceed the seed's enumeration cap (10), so before #2436 the
-    seed's candidate came from the NLP relaxation's rounding sub-NLP. The LP pump
-    now runs there and supplies one (after the nonconvex pump of #2441 item 3, whose
-    points do not close its gate).
-
-    Undercover's LP reference is off here: since #2492 graduated it, undercover finds
-    this model's point in the seed and closes the gate (as #2456 measured undercover
-    should); ``test_seed_undercover_lp_reference_closes_the_pump_gate`` pins that."""
-    monkeypatch.setenv("DISCOPT_UNDERCOVER_LP_REF", "0")
-    m, cands = _seed_candidates(monkeypatch, "1")
-    assert S.LP_PUMP_STATS["fired"] == 1 and S.LP_PUMP_STATS["found"] == 1
-    assert cands and any(verify_point(m, c).ok for c in cands)
-
-    _m, _cands = _seed_candidates(monkeypatch, "0")
-    assert S.LP_PUMP_STATS["fired"] == 0
-
-
-def test_seed_undercover_lp_reference_closes_the_pump_gate(monkeypatch):
-    """#2492: with undercover's LP reference (default ON) the seed's undercover yields a
-    verified point on this model, so the LP pump's "nothing found yet" gate stays shut."""
-    monkeypatch.delenv("DISCOPT_UNDERCOVER_LP_REF", raising=False)
-    m, cands = _seed_candidates(monkeypatch, "1")
-    assert cands and verify_point(m, cands[0]).ok
-    assert S.LP_PUMP_STATS["fired"] == 0
-
-
-def test_seed_skips_the_pump_when_enumeration_applies(monkeypatch):
-    monkeypatch.delenv(FLAG, raising=False)
-    m = _cardinality_model(n=8)  # 8 free binaries: within the enumeration cap
-    lb, ub = _get_variable_bounds(m)
-    S.LP_PUMP_STATS.clear()
-    gen = S._native_kernel_seed_candidates(m, lb, ub, lb.shape[0], time.perf_counter() + 10.0)
-    next(gen, None)
-    gen.close()
-    assert S.LP_PUMP_STATS["fired"] == 0
-    assert np.all(np.isfinite(lb))
 
 
 def test_pump_stops_at_its_round_cap_with_no_clock():
@@ -259,36 +204,3 @@ def test_pump_sub_nlp_cap_bounds_its_refutation(monkeypatch):
     pump.close()
     assert kw_seen, "the pump ran no sub-NLP"
     assert all(k.get("bound_refutation") is True and k.get("time_budget") for k in kw_seen)
-
-
-def test_seed_pump_is_charged_to_the_ledger_and_switched(monkeypatch):
-    """#2441 ledger: the seed's pump call is ``lp_feasibility_pump``; inside a solve
-    switched off it declines without running."""
-    from discopt import _heuristic_ledger as ledger
-    from discopt import solver_tuning
-    from discopt._relax import lp_feasibility_pump as P
-    from discopt.solver_tuning import SolverTuning
-
-    ran = []
-
-    def fake_pump(*a, **k):
-        ran.append(1)
-        yield np.zeros(2)
-        yield np.ones(2)
-
-    monkeypatch.setattr(P, "lp_feasibility_pump", fake_pump)
-    args = (None, np.zeros(2), np.ones(2), np.ones(2, dtype=bool), float("inf"))
-    kw = dict(evaluator=None, backend=None, nlp_options=None)
-    with ledger.scope() as led:
-        px = S._lp_pump_first_point(*args, **kw)
-    np.testing.assert_array_equal(px, np.zeros(2))
-    assert led.per["lp_feasibility_pump"]["calls"] == 1
-    assert led.per["lp_feasibility_pump"]["found"] == 1
-    tok = solver_tuning.set_current(SolverTuning(heur_lp_feasibility_pump="off"))
-    try:
-        with ledger.scope() as led:
-            assert S._lp_pump_first_point(*args, **kw) is None
-        assert "lp_feasibility_pump" not in led.per
-    finally:
-        solver_tuning.reset_current(tok)
-    assert ran == [1]

@@ -55,7 +55,7 @@ def test_only_single_variable_affine_rows_qualify():
     assert vals == pytest.approx({0: 1.0, 3: 2.0})
 
 
-def test_the_continuous_solve_starts_the_end_columns_at_their_values(other_routes, monkeypatch):
+def test_the_continuous_solve_starts_the_end_columns_at_their_values(python_routes, monkeypatch):
     n = 40
     starts = []
     orig = nlp_pounce.solve_nlp

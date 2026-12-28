@@ -52,7 +52,7 @@ from discopt._relax.presolve_deadline import (
     presolve_deadline_enabled,
 )
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("python_routes")]
 
 # Every pass name the reformulation block gates, in the order it gates them.
 # Hardcoded rather than derived so that a pass losing its gate is a FAILURE here
@@ -150,7 +150,7 @@ def test_no_pass_is_skipped_when_the_budget_is_ample(caplog):
     assert not gave_up, f"passes abstained with a 60 s budget on a 4-variable model: {gave_up}"
 
 
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_a_pass_that_eats_the_budget_stops_the_ones_after_it(monkeypatch, caplog):
     """THE REGRESSION. Before the fix nothing in this block checked a deadline,
     so all five passes ran however long the first one took — the mechanism
@@ -366,7 +366,7 @@ def test_the_in_pass_check_is_coarse_not_per_node():
     )
 
 
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_solve_reports_a_pass_abandoned_mid_traversal(monkeypatch, caplog):
     """END TO END. The budget is alive when ``factorable`` starts and gone
     partway through it, which is precisely the case a pass-entry gate cannot

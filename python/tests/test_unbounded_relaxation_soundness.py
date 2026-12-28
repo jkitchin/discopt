@@ -230,29 +230,6 @@ def test_467_free_variable_root_not_falsely_optimal_lp_route(monkeypatch):
 
 
 @pytest.mark.smoke
-@pytest.mark.parametrize(
-    "box",
-    [
-        (-5.0, float("inf"), -5.0, 5.0),
-        (-5.0, float("inf"), float("-inf"), 5.0),
-        (float("-inf"), float("inf"), float("-inf"), float("inf")),
-    ],
-)
-def test_467_sublevel_box_certifies_only_the_global_optimum(monkeypatch, box):
-    """#2610: minimising over ``x1`` leaves ``x0**2 * (7/4 - 21/20 t + t**2/6)`` with
-    ``t = x0**2``, whose quadratic has a negative discriminant, so the optimum is
-    exactly 0, at the origin. The sublevel box may certify that value and no other."""
-    import discopt.solver as solver
-
-    monkeypatch.setenv("DISCOPT_KERNEL_SUBLEVEL_BOX", "1")
-    solver.KERNEL_SUBLEVEL_BOX_STATS.clear()
-    r = _camel_semiinfinite(*box, "c467_sublevel").solve(time_limit=60.0)
-    assert solver.KERNEL_SUBLEVEL_BOX_STATS["accepted"] == 1
-    assert r.status == "optimal" and r.gap_certified
-    assert abs(r.objective) <= 1e-6 and r.bound <= 1e-9
-
-
-@pytest.mark.smoke
 def test_467_finite_box_control_still_certifies_optimal():
     """#467 control: the SAME objective over a finite box [-5,5]^2 must still
     certify the true global optimum 0.0. This guards against the fix

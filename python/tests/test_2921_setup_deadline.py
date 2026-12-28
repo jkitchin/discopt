@@ -84,7 +84,7 @@ _POINTS_BEFORE = {
 
 @pytest.mark.smoke
 @pytest.mark.parametrize("phase", PHASES)
-def test_expiry_in_any_phase_ends_the_solve_without_an_engine(phase, monkeypatch, other_routes):
+def test_expiry_in_any_phase_ends_the_solve_without_an_engine(phase, monkeypatch, python_routes):
     m = _chain(4)
     rows = [(id(c), c.sense) for c in m._constraints]
     bounds = [(v.lb.copy(), v.ub.copy()) for v in m._variables]
@@ -105,7 +105,7 @@ def test_expiry_in_any_phase_ends_the_solve_without_an_engine(phase, monkeypatch
 
 
 @pytest.mark.smoke
-def test_the_phases_are_the_ones_a_solve_goes_through(monkeypatch, other_routes):
+def test_the_phases_are_the_ones_a_solve_goes_through(monkeypatch, python_routes):
     seen: set = set()
     for name in _POINTS_BEFORE["the search"]:
         monkeypatch.setattr(*name, lambda *a, **k: None)
@@ -240,7 +240,7 @@ def test_a_small_model_is_never_stopped(monkeypatch):
 
 @pytest.mark.smoke
 @pytest.mark.parametrize("phase", ["validating the model", "the search"])
-def test_the_limit_binds_under_deterministic_too(phase, monkeypatch, other_routes):
+def test_the_limit_binds_under_deterministic_too(phase, monkeypatch, python_routes):
     """It is the caller's ``time_limit``, which that mode keeps (#1371); the shares of it
     that size a step are what the mode drops."""
     _expire_at(monkeypatch, phase)

@@ -15,6 +15,8 @@ import pytest
 import scipy.sparse as sp
 from discopt._dual_recovery import REFIT_LSMR_MAXITER, REFIT_MAX_TRF_ITER, recover_multipliers
 
+pytestmark = pytest.mark.usefixtures("python_routes")
+
 
 def _problem(n=40, m=30, seed=0):
     rng = np.random.default_rng(seed)
@@ -82,7 +84,7 @@ def test_a_large_sparse_refit_runs_under_the_iteration_caps(monkeypatch):
     assert kw["max_iter"] == REFIT_MAX_TRF_ITER
 
 
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_the_continuous_solve_hands_the_refit_its_deadline(monkeypatch):
     import warnings
 

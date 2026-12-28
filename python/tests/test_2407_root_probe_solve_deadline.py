@@ -25,6 +25,8 @@ import discopt._relax.mccormick_lp as mlp
 import pytest
 from discopt.modeling.core import from_nl
 
+pytestmark = pytest.mark.usefixtures("python_routes")
+
 DATA = os.path.join(os.path.dirname(__file__), "data", "minlplib_nl")
 PKG = Path(mlp.__file__).resolve().parents[1]
 

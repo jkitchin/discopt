@@ -660,7 +660,7 @@ print("LEAKED:" + ",".join(leaked[:6]))
 
 @pytest.mark.usefixtures("no_shor_step")
 @pytest.mark.correctness
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_unlowerable_node_abstains_instead_of_importing_jax():
     """A node the tape cannot lower must abstain, not fall through to JAX.
 
@@ -817,7 +817,7 @@ print("WORST:" + repr(worst))
 
 
 @pytest.mark.correctness
-def test_vector_valued_constraint_body_solves_without_jax(other_routes):
+def test_vector_valued_constraint_body_solves_without_jax(python_routes):
     """A DAE collocation solve must not import JAX.
 
     This exact model once imported 210 jax modules on a default `solve()`: the

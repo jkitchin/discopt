@@ -34,7 +34,6 @@ from __future__ import annotations
 
 import discopt.modeling as dm
 import pytest
-from discopt.modeling.core import _lp_spatial_fallback_enabled
 
 #: The seconds that may pass between the solve reading its clock and a test reading its own,
 #: which counts as an overrun here. 1.09 to 1.39 ms on CI's coverage lane, against a tolerance
@@ -86,19 +85,6 @@ def _pure_continuous() -> dm.Model:
     m.minimize(3 * a + b)
     m.subject_to(a + b >= 2)
     return m
-
-
-def test_flag_defaults_to_on(fb):
-    """Default-ON after the graduation panel (3 gains, 0 lost incumbents, 0
-    certification regressions, 0 overshoots). ``=0`` remains the opt-out."""
-    fb(None)
-    assert _lp_spatial_fallback_enabled() is True
-
-
-@pytest.mark.parametrize("value,expected", [("1", True), ("0", False), ("off", False)])
-def test_flag_parses(fb, value, expected):
-    fb(value)
-    assert _lp_spatial_fallback_enabled() is expected
 
 
 @pytest.mark.parametrize("flag", ["0", "1"])

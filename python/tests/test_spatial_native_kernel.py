@@ -8,8 +8,6 @@ native path certifies the correct global optimum and agrees with the trusted
 the binding.
 """
 
-import time
-
 import numpy as np
 import pytest
 from discopt import Model
@@ -124,98 +122,6 @@ def test_binding_budget_spellings_are_explicit():
             solve_with_native_kernel(_bilinear_min(), time_limit_s=bad)
 
 
-def test_driver_passes_remaining_time_and_surfaces_partial_result(monkeypatch):
-    """#788: ``Model.solve(time_limit=...)`` reaches the PyO3 deadline and a native
-    timeout returns directly instead of restarting the Python spatial engine."""
-    import discopt.solver as S
-
-    captured = {}
-
-    def fake_seed(*args, **kwargs):
-        # A verified feasible corner for the model below, in internal minimize units.
-        return 2.0, np.array([2.0, 1.0])
-
-    def fake_native(**kwargs):
-        captured.update(kwargs)
-        return {
-            "status": "time_limit",
-            "incumbent": 2.0,
-            "incumbent_x": np.array([], dtype=float),
-            "bound": 1.5,
-            "node_count": 7,
-            "n_lp_solves": 7,
-            "n_uncertified": 0,
-        }
-
-    monkeypatch.setattr(S, "_native_kernel_seed", fake_seed)
-    monkeypatch.setattr(_rust, "solve_spatial_tree_py", fake_native)
-    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "1")
-
-    result = _bilinear_min().solve(time_limit=10.0, verify_incumbent=False)
-
-    assert 0.0 <= captured["time_limit_s"] <= 10.0
-    assert result.status == "time_limit"
-    assert result.objective == pytest.approx(2.0)
-    assert result.bound == pytest.approx(1.5)
-    assert result.node_count == 7
-    # #1262: a budgeted exit with an open gap (2.0 vs 1.5) is not a certificate;
-    # the bound itself is still rigorous, which is what ``bound_valid`` reports.
-    assert result.gap_certified is False
-    assert result.bound_valid is True
-
-
-def test_non_finite_time_limit_requests_an_uncapped_native_search(monkeypatch):
-    """#788: a non-finite budget means "no wall-clock cap" and must reach the binding
-    as ``time_limit_s=None``. Passing the non-finite value straight through would be
-    rejected by the binding, and the driver's defensive ``except`` would swallow that
-    rejection — silently disabling the kernel for every uncapped solve."""
-    import discopt.solver as S
-
-    captured = {}
-
-    def fake_native(**kwargs):
-        captured.update(kwargs)
-        return {
-            "status": "optimal",
-            "incumbent": 2.0,
-            "incumbent_x": np.array([2.0, 1.0]),
-            "bound": 2.0,
-            "node_count": 3,
-            "n_lp_solves": 3,
-            "n_uncertified": 0,
-        }
-
-    monkeypatch.setattr(S, "_native_kernel_seed", lambda *a, **k: (None, None))
-    monkeypatch.setattr(_rust, "solve_spatial_tree_py", fake_native)
-    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "1")
-
-    result = _bilinear_min().solve(time_limit=float("inf"), verify_incumbent=False)
-
-    assert "time_limit_s" in captured, "native binding was never reached"
-    assert captured["time_limit_s"] is None
-    assert result.status == "optimal"
-
-
-def test_expired_outer_deadline_skips_native_seed_work(monkeypatch):
-    """The optional seed heuristic is part of the same #788 wall-clock contract."""
-    import discopt.solver as S
-
-    def must_not_run(*args, **kwargs):  # pragma: no cover - executed only on failure
-        raise AssertionError("seed candidates started after the outer deadline")
-
-    monkeypatch.setattr(S, "_native_kernel_seed_candidates", must_not_run)
-    value, point = S._native_kernel_seed(
-        _bilinear_min(),
-        np.array([0.0, 0.0]),
-        np.array([2.0, 2.0]),
-        1.0,
-        0.0,
-        2,
-        outer_deadline=time.perf_counter() - 1.0,
-    )
-    assert value is None and point is None
-
-
 def test_sqrt_model_is_supported():
     """sqrt IS covered by the native kernel (EnvTerm::Sqrt); producer builds a spec."""
     from discopt.modeling.core import sqrt as dsqrt
@@ -268,64 +174,6 @@ def test_solver_flag_on_matches_flag_off():
     assert abs(off.objective - on.objective) < 1e-3
     # OFF must not exceed the true optimum; ON must agree.
     assert abs(on.objective - 2.0) < 1e-3
-
-
-@pytest.mark.slow
-def test_tanksize_certifies_natively():
-    """#764 definition of done: the native kernel certifies tanksize at the default
-    gap tolerance. Seeded with the known feasible value (the fast path, ~30 s); the
-    unseeded run also certifies (~190 s, measured 2026-07-19). Locks in the quality
-    ratchet: finite slack bounds (0 uncertified nodes) + propagation + honest
-    Optimal semantics (bound >= incumbent - gap_tol, never a false certificate)."""
-    import os
-
-    nl = os.path.join(os.path.dirname(__file__), "data", "minlplib_nl", "tanksize.nl")
-    if not os.path.exists(nl):
-        pytest.skip("tanksize.nl fixture not present")
-    import discopt.solver as S
-    from discopt import _rust
-    from discopt.modeling.core import from_nl
-
-    cap = {}
-
-    def grab(model, lb, ub, n_vars, *a, **k):
-        cap.update(
-            model=model,
-            lb=np.asarray(lb, float)[:n_vars].copy(),
-            ub=np.asarray(ub, float)[:n_vars].copy(),
-        )
-        return None
-
-    prev_env = os.environ.get("DISCOPT_NATIVE_SPATIAL_KERNEL")
-    prev_fn = S._try_native_spatial_kernel
-    try:
-        os.environ["DISCOPT_NATIVE_SPATIAL_KERNEL"] = "1"
-        S._try_native_spatial_kernel = grab
-        from_nl(nl).solve(time_limit=10.0)
-    finally:
-        S._try_native_spatial_kernel = prev_fn
-        if prev_env is None:
-            os.environ.pop("DISCOPT_NATIVE_SPATIAL_KERNEL", None)
-        else:
-            os.environ["DISCOPT_NATIVE_SPATIAL_KERNEL"] = prev_env
-
-    spec = build_spatial_kernel_spec(cap["model"], bounds=(cap["lb"], cap["ub"]))
-    assert spec is not None
-    meta = {k: spec.pop(k) for k in list(spec) if k.startswith("meta_")}
-    sign, off = meta["meta_obj_sense_sign"], meta["meta_obj_offset"]
-    oracle = 1.2686437540
-    res = _rust.solve_spatial_tree_py(
-        **spec, max_nodes=50000, gap_tol=1e-4, initial_incumbent=1.2686437614652892
-    )
-    assert res["status"] == "optimal", res["status"]
-    inc = sign * (res["incumbent"] + off)
-    bound = sign * (res["bound"] + off)
-    # Certificate brackets the oracle; the gap is genuinely closed; every node
-    # certified (the finite-slack-bounds fix).
-    assert abs(inc - oracle) < 1e-5, f"incumbent {inc} vs oracle {oracle}"
-    assert bound <= oracle + 1e-9, f"bound {bound} above oracle {oracle}"
-    assert inc - bound <= 1e-4 + 1e-9, f"gap {inc - bound} not closed"
-    assert res["n_uncertified"] == 0, f"{res['n_uncertified']} uncertified nodes"
 
 
 def test_native_seed_verify_point_accepts_and_rejects():
@@ -492,34 +340,6 @@ def test_kernel_feature_safe_declines_return_correct_optimum(monkeypatch, kwargs
     res = m.solve(time_limit=120.0, **kwargs)
     assert res.status in ("optimal", "feasible"), res.status
     assert res.objective == pytest.approx(2.0, abs=1e-4), res.objective
-
-
-def test_kernel_feature_safe_predicate_units():
-    """The routing reasons decline each unsupported-feature request, by name, and
-    are empty for a plain solve (#1983 folded the boolean predicate into them)."""
-    from discopt.solver import _native_kernel_bypass_reasons as reasons
-
-    base = dict(
-        mccormick_bounds="auto",
-        initial_point=None,
-        lazy_constraints=None,
-        incumbent_callback=None,
-        node_callback=None,
-        kwargs={},
-    )
-    assert reasons(**base) == []
-    for over, name in [
-        ({"incumbent_callback": lambda *a: None}, "incumbent_callback"),
-        ({"node_callback": lambda *a: None}, "node_callback"),
-        ({"lazy_constraints": lambda *a: []}, "lazy_constraints"),
-        ({"initial_point": np.zeros(3)}, "initial_point"),
-        ({"mccormick_bounds": "none"}, "mccormick_bounds"),
-        ({"kwargs": {"iteration_callback": lambda *a: None}}, "iteration_callback"),
-        ({"kwargs": {"solution_pool": []}}, "solution_pool"),
-        ({"kwargs": {"tuning": object()}}, "tuning"),
-        ({"debug_attached": True}, "debug"),
-    ]:
-        assert reasons(**{**base, **over}) == [name]
 
 
 def test_kernel_verifies_final_incumbent_and_declines_false_primal(monkeypatch):

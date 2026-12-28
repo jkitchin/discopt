@@ -70,20 +70,6 @@ def test_amp_names_its_route():
     assert r.algorithm_route is not None and r.algorithm_route.startswith("amp"), r.algorithm_route
 
 
-def test_convex_kernel_names_its_route():
-    from discopt.solvers._convex_kernel import _attempt_convex_solve, build_convex_spec
-
-    m = dm.Model("ck_route")
-    x = m.integer("x", lb=-5, ub=5)
-    z = m.continuous("z", lb=-10, ub=10)
-    m.subject_to(z >= (x - 1.3) ** 2)
-    m.minimize(z + 0.1 * x)
-    assert build_convex_spec(m) is not None, "not kernel-eligible -- repro drifted"
-    r = _attempt_convex_solve(m, time_limit=30.0, gap_tolerance=1e-4)
-    assert r is not None, "the kernel declined, so this test measures nothing"
-    assert r.algorithm_route is not None and r.algorithm_route.startswith("convex-kernel")
-
-
 def _bilinear() -> dm.Model:
     # A model the native kernel takes (#1983: the previous one, ``x * y >= -1`` over
     # [-2, 2]^2, is declined by the kernel's producer, so a plain solve never reached
@@ -101,24 +87,6 @@ def _bypass_warnings(**kw):
         warnings.simplefilter("always")
         r = _bilinear().solve(time_limit=30, **kw)
     return r, [str(i.message) for i in w if "native spatial" in str(i.message)]
-
-
-def test_strategy_moving_solve_to_python_tree_warns(monkeypatch):
-    monkeypatch.delenv("DISCOPT_NATIVE_SPATIAL_KERNEL", raising=False)
-    r, msgs = _bypass_warnings(strategy="depth_first")
-    assert msgs, "strategy= moved the solve off the native kernel without a warning"
-    assert "strategy" in msgs[0] and "Python spatial tree" in msgs[0]
-    assert r.algorithm_route is not None and "Python tree" in r.algorithm_route
-
-
-@pytest.mark.usefixtures("other_routes")
-def test_plain_solve_does_not_warn(monkeypatch):
-    monkeypatch.delenv("DISCOPT_NATIVE_SPATIAL_KERNEL", raising=False)
-    r, msgs = _bypass_warnings()
-    assert msgs == []
-    # The premise of the strategy test above: without the option this model IS on
-    # the kernel, so moving it off is something to say.
-    assert r.algorithm_route is not None and r.algorithm_route.startswith("native-spatial")
 
 
 def test_kernel_opt_out_does_not_warn(monkeypatch):

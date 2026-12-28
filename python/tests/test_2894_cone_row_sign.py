@@ -89,7 +89,7 @@ def test_the_rust_solver_proves_the_model_convex_by_itself():
     assert r.algorithm_route.startswith("rust-convex"), r.algorithm_route
 
 
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_the_solve_takes_the_convex_route_and_is_right(monkeypatch):
     # b = 0: 12 + s**2/4 <= s**2/4 is empty, so b = 1 and s >= 12.
     for on in ("1", "0"):

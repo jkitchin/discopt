@@ -128,7 +128,7 @@ class TestNlpBbConvex:
         assert result.nlp_bb is True
         assert result.status == "optimal"
 
-    @pytest.mark.usefixtures("other_routes")
+    @pytest.mark.usefixtures("python_routes")
     def test_the_route_takes_precedence_by_default(self):
         """The other side of the pair: by default the #1059 route wins.
 

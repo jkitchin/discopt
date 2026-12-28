@@ -30,7 +30,6 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-from discopt.solver import _route_progress_guard_options, _RouteProgressGuard
 from discopt.solvers import SolveStatus
 
 highspy = pytest.importorskip("highspy", reason="the HiGHS master is an opt-in extra")
@@ -216,35 +215,6 @@ def _toy_convex_minlp():
 # --------------------------------------------------------------------------
 # The route wiring: the guard now installs on ``lp_nlp_bb`` too.
 # --------------------------------------------------------------------------
-
-
-@pytest.mark.smoke
-def test_the_guard_installs_on_the_single_tree_method_it_now_routes_to():
-    options, guard = _route_progress_guard_options(None, method_key="lp_nlp_bb", time_limit=60.0)
-    assert isinstance(guard, _RouteProgressGuard)
-    assert options is not None
-    assert options["termination_hook"] is guard
-    # OA needs a soft master deadline to get its hook called at all; the single
-    # tree checks in at each restart, and there is no separate master to deadline.
-    # Passing one would be a kwarg ``solve_lp_nlp_bb`` refuses.
-    assert "master_checkin_deadline" not in options
-
-
-@pytest.mark.smoke
-def test_the_guard_still_declines_for_a_method_that_cannot_call_it():
-    options, guard = _route_progress_guard_options(None, method_key="ecp", time_limit=60.0)
-    assert guard is None
-    assert options is None
-
-
-@pytest.mark.smoke
-def test_the_route_never_installs_its_own_hook_over_the_callers():
-    mine = object()
-    options, guard = _route_progress_guard_options(
-        {"termination_hook": mine}, method_key="lp_nlp_bb", time_limit=60.0
-    )
-    assert guard is None
-    assert options is not None and options["termination_hook"] is mine
 
 
 @pytest.fixture

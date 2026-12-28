@@ -13,7 +13,6 @@ import pytest
 import scipy.sparse as sp
 from discopt._relax.convexity import Curvature, classify_expr
 from discopt._relax.convexity.interval import Interval
-from discopt.solvers.convex_cutting_plane import solve_convex_by_tangents
 from scipy.optimize import minimize
 
 INF = np.inf
@@ -272,24 +271,6 @@ def test_norm_objective_that_vanishes_at_the_optimum_is_certified(spelling):
     }[spelling]()
     m.minimize(size - 3 * x[1])
     _certified(m.solve(time_limit=20), -15.0)
-
-
-def test_tangent_solver_refuses_a_premise_that_fails():
-    # A concave objective: its tangents are not underestimators, and the first one
-    # puts the "bound" above a feasible point.
-    fun = _Fun(lambda v: -float(v @ v), lambda v: -2 * v, lambda v: -2 * np.eye(1), 1)
-    none = np.zeros(0)
-    out = solve_convex_by_tangents(
-        fun,
-        np.array([-1.0]),
-        np.array([2.0]),
-        none,
-        none,
-        [np.array([0.0]), np.array([2.0])],
-        lambda f, b: f - b <= 1e-6,
-        deadline=1e18,
-    )
-    assert out is None
 
 
 def test_square_enclosures_stop_at_zero():

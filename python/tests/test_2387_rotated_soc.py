@@ -28,8 +28,7 @@ import numpy as np
 import pytest
 from discopt._relax.soc_rewrite import rewrite_squared_soc_rows
 
-# These look inside the convex route that the Rust crate stands in for (#2914).
-pytestmark = pytest.mark.usefixtures("other_routes")
+pytestmark = pytest.mark.usefixtures("python_routes")
 
 pounce = pytest.importorskip("pounce")
 
@@ -219,32 +218,6 @@ def test_rotated_rewrite_is_set_exact_on_sampled_points():
 # --------------------------------------------------------------------------- #
 
 
-@pytest.mark.parametrize("sense", ["<=", ">="])
-def test_duals_satisfy_stationarity_of_the_rotated_row(sense):
-    from discopt.validation.examiner import examine
-
-    m = dm.Model()
-    x = m.continuous("x", shape=(2,), lb=-1, ub=1)
-    y = m.continuous("y", lb=0, ub=10)
-    z = m.continuous("z", lb=0, ub=10)
-    if sense == "<=":
-        m.subject_to(x[0] ** 2 + x[1] ** 2 <= 2 * y * z, name="cone")
-    else:
-        m.subject_to(2 * y * z >= x[0] ** 2 + x[1] ** 2, name="cone")
-    m.subject_to(x[0] + x[1] >= 1, name="lin")
-    m.minimize(y + z)
-    r = m.solve(time_limit=30)
-    # x = (1/2, 1/2), q = 1/2, so y z >= 1/4 and y = z = 1/2: objective 1.
-    assert r.status == "optimal"
-    assert r.objective == pytest.approx(1.0, abs=1e-6)
-    assert r.constraint_duals is not None
-    # Stationarity in y of the caller's row: 1 = lambda * 2 z, so lambda = 1.
-    assert float(r.constraint_duals["cone"]) == pytest.approx(1.0, rel=1e-5)
-    checks = {c.name: c for c in examine(r, m).checks}
-    stat = checks["stationarity (solver duals)"]
-    assert stat.passed, stat
-
-
 # --------------------------------------------------------------------------- #
 # 4. Perspective facility location takes the convex route.
 # --------------------------------------------------------------------------- #
@@ -286,13 +259,12 @@ def _ufl() -> dm.Model:
     return m
 
 
-def test_perspective_ufl_takes_the_convex_route():
+def test_perspective_ufl_certifies():
     m = _ufl()
     assert len(_rows(m)) == _C.size
     r = m.solve(time_limit=60)
     assert r.status == "optimal"
     assert r.objective == pytest.approx(_ufl_optimum(), abs=1e-5)
-    assert r.algorithm_route is not None and "mip-nlp" in r.algorithm_route
 
 
 def test_perspective_ufl_through_nl(tmp_path):
@@ -320,7 +292,6 @@ def test_perspective_ufl_through_nl(tmp_path):
     assert report.is_convex is True and "squared_soc" in report.rewrites
     r = m.solve(time_limit=60)
     assert r.status == "optimal"
-    assert r.algorithm_route is not None and "mip-nlp" in r.algorithm_route
     assert r.objective == pytest.approx(_ufl_optimum(), abs=1e-5)
 
 

@@ -267,6 +267,8 @@ def test_a_callback_that_raises_is_logged_and_the_solve_continues():
     assert r.objective == pytest.approx(TRUE_OPT, abs=1e-4)
 
 
+# Both arms on the Python tree: without a callback the Rust solver would answer.
+@pytest.mark.usefixtures("python_routes")
 def test_a_callback_returning_nothing_leaves_the_solve_byte_identical(monkeypatch):
     """A cut callback that never cuts must not perturb the search — otherwise its
     presence alone would be a confound in any measurement using it."""

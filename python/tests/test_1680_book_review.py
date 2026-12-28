@@ -147,51 +147,6 @@ def test_block_duals_fail_closed_on_ambiguous_names():
 # ── convex-kernel probe: refuses builder/vector rows instead of IndexError ──
 
 
-def test_convex_kernel_refuses_rows_that_do_not_map_onto_constraints():
-    from discopt.solvers._convex_kernel import build_convex_spec
-
-    m = Model("v")
-    x = m.continuous("x", shape=(2,), lb=-5, ub=5)
-    y = m.integer("y", lb=0, ub=5)
-    m.subject_to(x <= np.array([1.0, 2.0]), name="vec")  # one constraint, two rows
-    m.subject_to(x[0] + x[1] >= -3, name="ge")
-    m.subject_to(dm.exp(x[0]) <= y + 1, name="nl")
-    m.minimize(x[0] + x[1] + y)
-    assert build_convex_spec(m) is None  # was IndexError (swallowed by Model.solve)
-    r = m.solve()
-    assert r.status == "optimal"
-    assert r.objective == pytest.approx(-3.0, abs=1e-5)
-
-
-def test_convex_kernel_probe_takes_no_jacobian_of_a_continuous_model(monkeypatch):
-    from discopt import _tape_nlp_evaluator as tape
-    from discopt.solvers._convex_kernel import build_convex_spec
-
-    calls = []
-    real = tape.make_evaluator
-
-    def spy(*a, **k):
-        ev = real(*a, **k)
-        for name in ("evaluate_jacobian", "evaluate_sparse_jacobian"):
-            fn = getattr(ev, name, None)
-            if fn is not None:
-
-                def wrapped(*aa, _fn=fn, _name=name, **kk):
-                    calls.append(_name)
-                    return _fn(*aa, **kk)
-
-                try:
-                    setattr(ev, name, wrapped)
-                except AttributeError:
-                    pytest.skip("evaluator does not allow attribute patching")
-        return ev
-
-    monkeypatch.setattr(tape, "make_evaluator", spy)
-    m, _ = _bulk_chain(50)
-    assert build_convex_spec(m) is None
-    assert calls == []
-
-
 # ── 4. solve_lagrangian ───────────────────────────────────────────────────────
 
 

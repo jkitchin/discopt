@@ -18,6 +18,8 @@ from discopt import _heuristic_ledger as ledger
 from discopt import _rust, heuristics
 from discopt.solver_tuning import HEURISTIC_KEYS, SolverTuning
 
+pytestmark = pytest.mark.usefixtures("python_routes")
+
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 NL = os.path.join(REPO, "python", "tests", "data", "minlplib_nl")
 

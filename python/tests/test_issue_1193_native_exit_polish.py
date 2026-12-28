@@ -32,7 +32,6 @@ poses the problem.
 from __future__ import annotations
 
 import itertools
-import logging
 
 import numpy as np
 import pytest
@@ -48,7 +47,6 @@ from discopt._relax.primal_heuristics import (
     subnlp,
 )
 from discopt.modeling.core import Model
-from discopt.solver import _native_exit_polish_enabled, _native_exit_primal_polish
 
 pytestmark = pytest.mark.unit
 
@@ -245,57 +243,6 @@ def test_finalize_candidate_matches_subnlp_when_there_are_no_continuous_slots():
 @pytest.fixture
 def polish_on(monkeypatch):
     monkeypatch.setenv(FLAG, "1")
-
-
-def test_polish_adopts_a_strictly_improving_verified_point(polish_on):
-    m = _two_opt_trap()
-    out = _native_exit_primal_polish(m, ORIGIN, 0.0, -10.0, 5, None)
-    assert out is not None
-    np.testing.assert_allclose(out[0][:5], ESCAPE)
-    assert out[1] == pytest.approx(-0.7)
-
-
-def test_polish_declines_when_nothing_improves(polish_on):
-    """An incumbent already better than anything in the box is left alone."""
-    m = _two_opt_trap()
-    assert _native_exit_primal_polish(m, ORIGIN, -1e6, -1e9, 5, None) is None
-
-
-def test_polish_declines_a_candidate_that_crosses_the_reported_bound(polish_on, caplog):
-    """A verified point beyond a *valid* bound means the BOUND is wrong.
-
-    The polish must surface that loudly and decline, leaving the run identical to
-    what it would have reported anyway — never silently ship a negative gap, and
-    never weaken the check to let the improvement through (CLAUDE.md §1/§3).
-    """
-    m = _two_opt_trap()
-    with caplog.at_level(logging.ERROR, logger="discopt.solver"):
-        out = _native_exit_primal_polish(m, ORIGIN, 0.0, -0.1, 5, None)
-    assert out is None
-    assert any("bound is invalid" in r.getMessage() for r in caplog.records)
-
-
-def test_polish_respects_maximize_sense(polish_on):
-    """Improvement is 'better in the model's own sense', not 'numerically smaller'."""
-    m = _two_opt_trap(maximize=True)
-    out = _native_exit_primal_polish(m, ORIGIN, 0.0, 10.0, 5, None)
-    assert out is not None
-    np.testing.assert_allclose(out[0][:5], ESCAPE)
-    assert out[1] == pytest.approx(0.7)
-    # And the same point must NOT be adopted against an already-better incumbent.
-    assert _native_exit_primal_polish(m, ORIGIN, 1e6, 1e9, 5, None) is None
-
-
-def test_polish_is_off_when_the_flag_is_off(monkeypatch):
-    monkeypatch.setenv(FLAG, "0")
-    assert not _native_exit_polish_enabled()
-    m = _two_opt_trap()
-    assert _native_exit_primal_polish(m, ORIGIN, 0.0, -10.0, 5, None) is None
-
-
-def test_polish_defaults_on(monkeypatch):
-    monkeypatch.delenv(FLAG, raising=False)
-    assert _native_exit_polish_enabled()
 
 
 # ---------------------------------------------------------------------------

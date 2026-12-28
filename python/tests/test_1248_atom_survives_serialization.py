@@ -81,7 +81,7 @@ def test_a_registered_atom_keeps_its_envelope_across_a_round_trip():
         assert _fires(m2, fn), "the envelope did not fire on the ROUND-TRIPPED model"
 
 
-@pytest.mark.usefixtures("other_routes")  # the tree that has the envelope
+@pytest.mark.usefixtures("python_routes")  # the tree that has the envelope
 def test_a_replaced_registration_never_envelopes_a_round_tripped_model():
     """The soundness arm: a name is not an identity.
 
@@ -115,7 +115,7 @@ def test_a_replaced_registration_never_envelopes_a_round_tripped_model():
         assert new.use_count == uses_before, "the replaced envelope was consulted anyway"
 
 
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_a_name_not_registered_in_this_process_loads_term_by_term():
     """A worker that never imported the registration still gets a valid model.
 

@@ -34,7 +34,7 @@ from discopt.validation.feasibility import verify_point
 sys.path.insert(0, os.path.dirname(__file__))
 import serialize_builder_cases as cases  # noqa: E402
 
-pytestmark = pytest.mark.smoke
+pytestmark = [pytest.mark.smoke, pytest.mark.usefixtures("python_routes")]
 
 FLAG = "DISCOPT_KERNEL_UNDECIDED_RETRY"
 # #2202's slack-basis re-solve also decides this sliver LP (at the first solve, before
@@ -105,15 +105,6 @@ def test_the_lowered_either_or_certifies_with_the_retry(monkeypatch, request):
     assert r.bound <= 5.0 + 1e-6
     stats = r.solver_stats or {}
     assert stats.get("tree/prop_retry_decided", 0) >= 1, stats  # the retry fired (§6)
-
-
-def test_the_retry_is_on_by_default_and_zero_opts_out(monkeypatch):
-    from discopt.solver import _kernel_undecided_retry_enabled
-
-    monkeypatch.delenv(FLAG, raising=False)
-    assert _kernel_undecided_retry_enabled()
-    monkeypatch.setenv(FLAG, "0")
-    assert not _kernel_undecided_retry_enabled()
 
 
 def test_the_opt_out_is_the_tree_before_the_retry(monkeypatch, request):

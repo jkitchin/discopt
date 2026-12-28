@@ -24,7 +24,7 @@ import numpy as np
 import pytest
 from discopt._tape_nlp_evaluator import make_evaluator
 
-pytestmark = pytest.mark.smoke
+pytestmark = [pytest.mark.smoke, pytest.mark.usefixtures("python_routes")]
 
 M = 4.5
 

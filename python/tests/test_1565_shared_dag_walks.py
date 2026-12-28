@@ -23,6 +23,8 @@ from discopt._relax import factorable_reform as fr
 from discopt._relax import gdp_reformulate as g
 from discopt.modeling.core import BinaryOp, FunctionCall, UnaryOp
 
+pytestmark = pytest.mark.usefixtures("python_routes")
+
 
 def _children(node):
     if isinstance(node, BinaryOp):

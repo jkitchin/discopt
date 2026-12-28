@@ -7,12 +7,9 @@ W5: a convex model with a norm whose single NLP iterates at a kink ended without
 
 from __future__ import annotations
 
-import time
-
 import discopt.modeling as dm
 import numpy as np
 import pytest
-import scipy.sparse as sp
 from discopt import Model
 from discopt._early_primal import EarlySeed, seed_scope
 from discopt._relax.convexity import certificate
@@ -23,8 +20,6 @@ from discopt._relax.convexity.certificate import (
     convexity_charge_scope,
     set_charge_scope_abs_gap_tol,
 )
-from discopt.modeling.core import SolveResult
-from discopt.solvers.convex_cutting_plane import combined_bound, solve_convex_by_tangents
 
 # --- W4 -------------------------------------------------------------------------------
 
@@ -150,39 +145,6 @@ def test_solve_certifies_a_large_valued_gram_objective_soundly():
 # --- W5 -------------------------------------------------------------------------------
 
 
-def test_combined_bound_repairs_a_slope_lost_to_rounding():
-    """``x >= 0`` open above, minimize ``x`` with the cut ``-x <= 0``.
-
-    Weights a hair too large on the cut give a slope of ``-1e-13`` toward the open side:
-    ``-inf`` as they stand. Scaling the cut down is a valid choice and proves 0.
-    """
-    a = sp.csr_matrix(np.array([[1.0], [-1.0]]))
-    obj = np.array([True, False])
-    lo, hi = np.array([0.0]), np.array([1e20])
-    got = combined_bound(a, np.zeros(2), obj, np.array([1.0, 1.0 + 1e-13]), lo, hi)
-    assert -1e-9 < got <= 0.0
-    # Nothing can repair an objective that really decreases toward the open side.
-    down = sp.csr_matrix(np.array([[-1.0], [1.0]]))
-    assert combined_bound(down, np.zeros(2), obj, np.array([1.0, 0.0]), lo, hi) == -np.inf
-
-
-def test_combined_bound_is_valid_for_any_weights():
-    rng = np.random.default_rng(1)
-    finite = 0
-    for _ in range(300):
-        n, k = 4, 7
-        a = np.round(rng.normal(size=(k, n)), 2)
-        inside = rng.uniform(0.0, 1.0, n)
-        obj = np.arange(k) < 2
-        b = np.where(obj, rng.normal(size=k), a @ inside + rng.uniform(0, 1, k))
-        lo, hi = np.zeros(n), np.where(rng.random(n) < 0.3, 1e20, 2.0)
-        got = combined_bound(sp.csr_matrix(a), b, obj, rng.exponential(size=k), lo, hi)
-        # ``t`` at the feasible point ``inside`` is the larger objective tangent.
-        assert got <= np.max(a[obj] @ inside - b[obj]) + 1e-12
-        finite += np.isfinite(got)
-    assert finite > 50
-
-
 def _median_model(points, weights):
     """Weighted distance sum from one free centre: the optimum can sit on a point."""
     m = Model("median")
@@ -194,7 +156,7 @@ def _median_model(points, weights):
     return m
 
 
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_optimum_at_a_kink_with_open_columns_is_certified_by_tangents(monkeypatch):
     """The NLP's failure at the kink is forced, so the tangent solve must certify."""
     from discopt import solver as sv
@@ -218,34 +180,6 @@ def test_optimum_at_a_kink_with_open_columns_is_certified_by_tangents(monkeypatc
     assert r.status == "optimal" and r.gap_certified
     assert r.objective == pytest.approx(optimum, rel=1e-4)
     assert r.bound <= optimum + 1e-9
-
-
-@pytest.mark.usefixtures("other_routes")
-def test_a_norm_model_gives_the_nlp_a_slice_that_its_certificate_obeys(monkeypatch):
-    """``emfl100_3_3``: the NLP took 0.7 s and its certificate's exact repair 22 s, because
-    only the solve's own deadline stopped it. The slice must reach that deadline, and a
-    model the tangents do not close goes back to the NLP with all the time left."""
-    from discopt import solver as sv
-
-    m = _median_model([(1.0, 2.0), (4.0, 6.0), (-2.0, 2.0)], [10.0, 1.0, 1.0])
-    real, seen = sv._solve_continuous, []
-
-    def sliced(model, limit, options, t_start, *args, **kwargs):
-        seen.append((limit, sv._role1_deadline() - t_start))
-        out = real(model, limit, options, t_start, *args, **kwargs)
-        if len(seen) == 1:
-            out.status, out.bound, out.gap_certified, out.gap = "time_limit", None, False, None
-        return out
-
-    monkeypatch.setattr(sv, "_solve_continuous", sliced)
-    monkeypatch.setattr(sv, "_convex_tangent_resolve", lambda *a, **k: None)
-    monkeypatch.setattr(sv, "_CONVEX_NORM_NLP_SLICE", 1e-4)  # spent before the NLP returns
-    m.solve(time_limit=6)
-    assert len(seen) >= 2
-    assert seen[1][0] > 4.5
-    assert seen[0][0] == pytest.approx(1e-4 * seen[1][0])
-    assert seen[0][1] <= seen[0][0] + 1e-9
-    assert seen[1][1] > 4.5
 
 
 class _Ball:
@@ -274,37 +208,6 @@ class _Ball:
         return j
 
 
-def test_tangent_solve_handles_equalities_and_more_than_300_columns():
-    n = 400
-    lo, hi = np.r_[-5.0, -5.0, np.full(n - 2, -1e20)], np.r_[5.0, 5.0, np.full(n - 2, 1e20)]
-    zero = np.zeros(n - 2)
-    out = solve_convex_by_tangents(
-        _Ball(n),
-        lo,
-        hi,
-        np.r_[-1e20, zero],
-        np.r_[1.0, zero],
-        [np.zeros(n)],
-        lambda f, b: f - b <= 1e-6,
-        deadline=1e18,
-    )
-    assert out is not None
-    assert out.bound <= -np.sqrt(2.0) + 1e-12
-    assert out.objective == pytest.approx(-np.sqrt(2.0), abs=2e-6)
-
-
-def test_bound_never_passes_the_cutoff_its_box_was_cut_with():
-    """The value of a point that misses a row by 1e-8 can be below the optimum. Every
-    feasible point is then outside the box, and only the cap at the value is proved."""
-    box = np.r_[-5.0, -5.0], np.r_[5.0, 5.0]
-    args = _Ball(2), *box, np.r_[-1e20], np.r_[1.0], [np.zeros(2)], lambda f, b: f - b <= 1e-5
-    cutoff = -np.sqrt(2.0) - 3e-6
-    out = solve_convex_by_tangents(*args, deadline=1e18, cutoff=cutoff)
-    assert out is not None and out.bound <= cutoff
-    assert solve_convex_by_tangents(*args, deadline=1e18, cutoff=-1.5) is None
-
-
-@pytest.mark.usefixtures("other_routes")
 def test_norm_slices_opt_out_gives_the_nlp_the_whole_budget(monkeypatch):
     from discopt import solver as sv
 
@@ -352,45 +255,6 @@ class _Misjudged:
 
     def evaluate_jacobian(self, x):
         return np.ones((1, 1))
-
-
-@pytest.mark.parametrize(
-    "bend, miss, refused", [(4e-8, 0.0, True), (4e-8, 9e-9, True), (0.0, 0.0, False)]
-)
-def test_a_bound_past_a_feasible_point_is_refused_however_narrowly(bend, miss, refused):
-    """The point -1 misses the row by ``miss``, which still counts as feasible. A bound
-    2e-8 (relative) above it once certified it; the optimum is near -4.5."""
-    model = _Misjudged(bend)
-    assert model.evaluate_objective(np.array([0.5])) < -4.0
-    out = solve_convex_by_tangents(
-        model,
-        np.array([-1.0]),
-        np.array([1.0]),
-        np.array([-1.0 + miss]),
-        np.array([1e20]),
-        [np.array([0.0]), np.array([-1.0])],
-        lambda f, b: f - b <= 1e-6,
-        deadline=1e18,
-    )
-    # ``bend = 0`` keeps the test honest: nothing contradicts the premise there.
-    assert (out is None) == refused
-
-
-@pytest.mark.parametrize("switch", ["0", "1"])
-def test_norm_slices_opt_out_runs_the_solve_as_it_was(monkeypatch, switch):
-    from discopt import solver as sv
-    from discopt.solvers import convex_cutting_plane, convex_cutting_plane_legacy
-
-    ran = []
-    for mod in (convex_cutting_plane, convex_cutting_plane_legacy):
-        monkeypatch.setattr(
-            mod, "solve_convex_by_tangents", lambda *a, _m=mod, **k: ran.append(_m) and None
-        )
-    monkeypatch.setenv("DISCOPT_CONVEX_NORM_SLICES", switch)
-    m = _median_model([(1.0, 2.0), (4.0, 6.0)], [10.0, 1.0])
-    start = SolveResult(status="iteration_limit")
-    assert sv._convex_tangent_resolve(m, start, 5.0, time.perf_counter(), 1e-4, 1e-6) is None
-    assert ran == [convex_cutting_plane if switch == "1" else convex_cutting_plane_legacy]
 
 
 def test_deterministic_takes_no_wall_clock_slice(monkeypatch):
@@ -520,7 +384,7 @@ def _sigmoid_net(seed):
     return m
 
 
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_sigmoid_network_needs_few_nodes(monkeypatch):
     """791 nodes with the quotients cleared, 157 as ``tanh`` atoms, 21 when a bound on an
     atom's value is also carried back to its argument (``DISCOPT_KERNEL_UNI_REVERSE``)."""

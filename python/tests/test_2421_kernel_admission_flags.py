@@ -24,10 +24,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import discopt.modeling as dm
-import numpy as np
 import pytest
-from discopt._relax.clamp_slabs import clamped_box, relaxation_floor
-from discopt._relax.spatial_producer import build_spatial_kernel_spec
 from discopt.modeling.core import from_nl
 
 FLAGS = (
@@ -53,19 +50,6 @@ def flags_off(monkeypatch):
         monkeypatch.setenv(f, "0")
     monkeypatch.delenv("DISCOPT_KERNEL_POLE_AUX", raising=False)
     return monkeypatch
-
-
-def _box(m):
-    lb = np.concatenate([np.asarray(v.lb, dtype=float).ravel() for v in m._variables])
-    ub = np.concatenate([np.asarray(v.ub, dtype=float).ravel() for v in m._variables])
-    if np.isinf(lb).any() or np.isinf(ub).any():
-        return clamped_box(lb, ub)
-    return lb, ub
-
-
-def _admitted(make, box=None) -> bool:
-    m = make()
-    return build_spatial_kernel_spec(m, bounds=_box(m) if box is None else box) is not None
 
 
 def _xlogx():
@@ -182,110 +166,6 @@ def _admit_arms():
             for f in flags:
                 rest = tuple(g for g in flags if g != f)
                 yield pytest.param(make, rest, False, id=f"{name}-without_{f}")
-
-
-@pytest.mark.parametrize("make,on,admits", list(_admit_arms()))
-def test_each_flag_admits_its_class(flags_off, make, on, admits):
-    """Declined with every flag off, admitted with the named flags on, and (for a
-    class that needs several) declined with any one of them off again. A
-    single-flag class's "without" arm is its all-off arm."""
-    for f in on:
-        flags_off.setenv(f, "1")
-    assert _admitted(make) is admits, (on, admits)
-
-
-def test_var_power_odd_hull_tightens_soundly(flags_off):
-    box = (np.array([-2.0, 0.5]), np.array([1.5, 2.0]))
-    off = relaxation_floor(_odd_product(), *box)
-    flags_off.setenv("DISCOPT_VAR_POWER_ODD_HULL", "1")
-    on = relaxation_floor(_odd_product(), *box)
-    assert off is not None and on is not None
-    # Measured: -16.0 off, -10.5625 on; the true minimum is -9.75.
-    assert on > off + 1.0
-    assert on <= -9.75 + 1e-9
-
-
-@pytest.mark.parametrize(
-    "make,flags,opt",
-    [
-        (_xlogx, ("DISCOPT_KERNEL_XLOGX",), None),
-        (_abs_form, ("DISCOPT_KERNEL_ABS_FORM",), -5.1),
-        # ex8_5_3 needs all three: a ratio of originals, ``x log x``, and cost on a
-        # pole column. MINLPLib optimum -0.00413543.
-        (
-            lambda: from_nl(str(CORPUS / "ex8_5_3.nl")),
-            ("DISCOPT_KERNEL_POLE_COST", "DISCOPT_KERNEL_RATIO", "DISCOPT_KERNEL_XLOGX"),
-            -0.0041354299,
-        ),
-    ],
-    ids=["xlogx", "abs_form", "ex8_5_3"],
-)
-def test_kernel_route_certifies_soundly(flags_off, make, flags, opt):
-    for f in flags:
-        flags_off.setenv(f, "1")
-    r = make().solve(time_limit=20)
-    assert r.algorithm_route.startswith("native-spatial"), r.algorithm_route
-    assert r.status == "optimal"
-    assert r.bound <= r.objective + 1e-9
-    if opt is not None:
-        assert r.objective == pytest.approx(opt, abs=1e-6)
-        assert r.bound <= opt + 1e-6
-
-
-def test_norm_spec_packs_the_forms_of_the_lift(flags_off):
-    """``sqrt(0.25 (x0 + x2)**2 + 0.0625 x1**2)``: two forms, scaled by ``sqrt(c_i)``."""
-    from discopt._relax.spatial_producer import _pack_norms
-
-    m = _norm()
-    flags_off.setenv("DISCOPT_KERNEL_NORM_OA", "1")
-    spec = build_spatial_kernel_spec(m, bounds=_box(m))
-    assert spec is not None and "norm_spec" in spec
-    packed = spec["norm_spec"]
-    assert packed[0] == 1.0 and packed[2] == 2.0
-    # Round trip on a hand-built term.
-    assert list(_pack_norms([(5, [({0: 0.5, 2: 0.5}, 0.0), ({1: 0.25}, 0.1)])])) == [
-        1.0, 5.0, 2.0, 2.0, 0.0, 2.0, 0.5, 0.5, 0.0, 1.0, 1.0, 0.25, 0.1,
-    ]  # fmt: skip
-    flags_off.setenv("DISCOPT_KERNEL_NORM_OA", "0")
-    assert build_spatial_kernel_spec(m, bounds=_box(m)) is None
-
-
-def test_norm_oa_certifies_nvs05(flags_off):
-    """nvs05: uncertified at 30 s on the Python tree (bound 5.4546); the kernel with
-    its norm rows certifies the MINLPLib optimum 5.47093411."""
-    for f in FLAGS:
-        flags_off.delenv(f, raising=False)
-    flags_off.setenv("DISCOPT_KERNEL_NORM_OA", "1")
-    # #2441 item 7: GINS and ALNS run by default; on nvs05 ALNS makes one 2 s call that
-    # finds nothing (359 nodes and the optimum either way, measured), which took this
-    # test over the fast lane's 15 s budget. The claim here is the norm rows'.
-    flags_off.setenv("DISCOPT_HEUR_GINS", "0")
-    flags_off.setenv("DISCOPT_HEUR_ALNS", "0")
-    # Likewise #2469's heuristics-first phase (CI: 17.1 s with it, against 15 s).
-    flags_off.setenv("DISCOPT_HEUR_FIRST", "0")
-    r = from_nl(str(CORPUS / "nvs05.nl")).solve(time_limit=30)
-    assert r.algorithm_route.startswith("native-spatial"), r.algorithm_route
-    assert r.status == "optimal"
-    assert r.objective == pytest.approx(5.470934108, abs=1e-5)
-    assert r.bound <= 5.470934108 + 1e-6
-
-
-def test_a_column_wholly_past_the_sentinel_declines(monkeypatch):
-    """#2192's reproducer: ``1/(k (1 + x**2))`` with ``k = 2**-1000`` is >= 1e300 on
-    every box, so the kernel reads it as open at every node and no envelope over it
-    ever forms. ``DISCOPT_KERNEL_BLF_HOLD`` admitted it and the kernel spun to
-    100,000 nodes at bound -1.5; it must decline, and the solve certify 0.1."""
-    for f in FLAGS:
-        monkeypatch.delenv(f, raising=False)
-    k = 2.0**-1000
-    m = dm.Model("tiny_denominator")
-    x = m.continuous("x", lb=-3.0, ub=3.0)
-    m.minimize(k * ((x - 1.0) ** 2 / (k * (1.0 + x**2))) + 0.5 * x)
-    assert build_spatial_kernel_spec(m, bounds=_box(m)) is None
-    r = m.solve(time_limit=30)
-    assert r.status == "optimal"
-    assert r.objective == pytest.approx(0.1, abs=1e-3)
-    assert r.bound <= 0.1 + 1e-4
 
 
 def test_defaults_are_on(monkeypatch):

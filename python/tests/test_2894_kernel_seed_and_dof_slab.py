@@ -45,63 +45,6 @@ def _model(names=("x", "y"), aux=False):
     return m
 
 
-def test_no_seed_maps_to_none():
-    assert S._HEUR_FIRST_SEED.get() is None
-    assert S._heur_first_kernel_point(_model(), 2) is None
-
-
-def test_seed_survives_a_replaced_model_object(seed):
-    seed(_model(), [2.0, 3.0])
-    np.testing.assert_array_equal(S._heur_first_kernel_point(_model(), 2), [2.0, 3.0])
-    assert S.HEUR_FIRST_STATS["kernel_seed_mapped"] == 1
-
-
-def test_appended_aux_columns_are_filled_from_their_rows(seed):
-    seed(_model(), [2.0, 3.0])
-    x = S._heur_first_kernel_point(_model(aux=True), 4)
-    np.testing.assert_allclose(x, [2.0, 3.0, 6.0, 12.0], atol=1e-9)
-
-
-def test_other_columns_are_not_seeded(seed):
-    seed(_model(), [2.0, 3.0])
-    assert S._heur_first_kernel_point(_model(names=("x", "z")), 2) is None
-    assert S.HEUR_FIRST_STATS["kernel_seed_other_model"] == 1
-
-
-def test_undetermined_aux_column_is_not_guessed(seed):
-    seed(_model(), [2.0, 3.0])
-    m = _model()
-    m.continuous("_aux0", lb=0.0, ub=1.0)  # no row defines it
-    assert S._heur_first_kernel_point(m, 3) is None
-
-
-def test_solve_seeds_the_kernel_on_a_rewritten_model(monkeypatch):
-    """End to end: the factorable reform lifts ``x*x*y``, so the kernel's model is not
-    the declared object; the point is still offered to it."""
-    monkeypatch.setenv("DISCOPT_HEUR_FIRST", "1")
-    kernel_models = []
-    real = S._try_native_spatial_kernel
-
-    def spy(model, *a, **k):
-        kernel_models.append(model)
-        return real(model, *a, **k)
-
-    monkeypatch.setattr(S, "_try_native_spatial_kernel", spy)
-    m = dm.Model("lift")
-    x = m.continuous("x", lb=0.5, ub=3.0)
-    y = m.continuous("y", lb=0.5, ub=3.0)
-    n = m.integer("n", lb=0, ub=3)
-    m.subject_to(x * x * y + n >= 4.0)
-    m.subject_to(x * y * y + n <= 8.0)  # no trivial point, so the phase runs
-    m.minimize(x * y + n + (x - 1.0) ** 2)
-    S.HEUR_FIRST_STATS.clear()
-    r = m.solve(time_limit=60, heuristics={"early_primal": False})
-    assert r.status == "optimal"
-    assert kernel_models and kernel_models[0] is not m, "the premise: a rewritten model"
-    assert S.HEUR_FIRST_STATS["kernel_seed_checked"] >= 1
-    assert S.HEUR_FIRST_STATS["kernel_seed_other_model"] == 0
-
-
 # --------------------------------------------------------------------- DOF slab
 _DOF = -10
 

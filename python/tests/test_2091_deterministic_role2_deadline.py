@@ -12,57 +12,13 @@ exactly what ``deterministic=True`` excludes. Both sites now use
 
 from __future__ import annotations
 
-import dataclasses
 import time
 from unittest import mock
 
 import discopt.modeling as dm
-import numpy as np
 import pytest
-from discopt import solver as S
 
 pytestmark = pytest.mark.smoke
-
-
-def _seed_with(deterministic: bool, role1_deadline):
-    m = dm.Model()
-    x = m.continuous("x", lb=0, ub=1)
-    m.minimize(x)
-    seen: list = []
-
-    def candidates(model, lb, ub, n_orig, deadline, **_kw):
-        seen.append(deadline)
-        yield np.array([0.5])
-
-    token = S._ROLE1_DEADLINE.set(role1_deadline)
-    tuning = dataclasses.replace(S._tuning(), deterministic=deterministic)
-    try:
-        with (
-            mock.patch.object(S, "_native_kernel_seed_candidates", candidates),
-            mock.patch.object(S, "_tuning", lambda: tuning),
-        ):
-            out = S._native_kernel_seed(m, np.array([0.0]), np.array([1.0]), 1.0, 0.0, 1)
-    finally:
-        S._ROLE1_DEADLINE.reset(token)
-    return out, seen
-
-
-@pytest.mark.parametrize("deterministic", [False, True])
-def test_native_seed_deadline_is_absolute(deterministic):
-    now = time.perf_counter()
-    (obj, point), seen = _seed_with(deterministic, now + 45.0)
-    assert len(seen) == 1, "the seed must reach its candidate generator"
-    # An absolute perf_counter() deadline in the future, not a duration.
-    assert seen[0] > now
-    assert obj == pytest.approx(0.5)
-    np.testing.assert_allclose(point, [0.5])
-
-
-def test_native_seed_deterministic_without_role1_clock_runs():
-    """No role-1 deadline: ``_role2_deadline`` is ``None`` -> no clock, still runs."""
-    (obj, _), seen = _seed_with(True, None)
-    assert len(seen) == 1 and seen[0] == float("inf")
-    assert obj == pytest.approx(0.5)
 
 
 def test_root_multistart_deadline_is_absolute_in_deterministic_mode():

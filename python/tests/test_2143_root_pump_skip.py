@@ -33,7 +33,7 @@ def _pin_python_route(monkeypatch):
     monkeypatch.setenv("DISCOPT_HEUR_FIRST", "0")
 
 
-pytestmark = pytest.mark.smoke
+pytestmark = [pytest.mark.smoke, pytest.mark.usefixtures("python_routes")]
 
 _FLAG = "DISCOPT_ROOT_PUMP_SKIP_WITH_INCUMBENT"
 _SKIP_LOG = "Feasibility pump (root): skipped, "

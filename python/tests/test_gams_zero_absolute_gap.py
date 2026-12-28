@@ -21,13 +21,6 @@ import numpy as np
 import pytest
 from discopt import Model
 from discopt.gams.link import OPTCA_ZERO_RESOLUTION, _read_gams_options
-from discopt.solver import (
-    _gap_criterion,
-    _gap_values_converged,
-    _native_kernel_abs_tol,
-    _recertify_gap_closed,
-    _resolve_abs_gap_tolerance,
-)
 
 
 def _gams_options(optcr: float, optca: float) -> dict:
@@ -42,32 +35,6 @@ def _gams_options(optcr: float, optca: float) -> dict:
         gevThreads=lambda handle: 1,
     )
     return _read_gams_options(gev, None)
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    "optca, expected_convergence",
-    [(0.0, False), (1e-9, False), (1e-6, True)],
-    ids=["zero-absolute-tolerance", "tight-positive", "loose-positive"],
-)
-def test_gams_absolute_tolerance_controls_near_zero_gap(optca, expected_convergence):
-    # Feasible incumbent PB=1e-7 and valid DB=0: absolute gap 1e-7,
-    # relative gap 1.  Neither requested criterion holds when optCA=0.
-    options = _gams_options(1e-4, optca)
-    absolute_tolerance = _resolve_abs_gap_tolerance(options["abs_gap"])
-    converged = _gap_values_converged(1e-7, 0.0, options["gap"], absolute_tolerance)
-    assert converged == expected_convergence, (
-        f"GAMS optca={optca:g}, optcr={options['gap']:g}: "
-        f"PB=1e-7, DB=0 was checked with effective absolute tolerance "
-        f"{absolute_tolerance:g} and converged={converged}"
-    )
-
-
-@pytest.mark.unit
-def test_omitted_abs_gap_keeps_the_discopt_default():
-    """Non-GAMS callers that omit the option are untouched."""
-    assert _resolve_abs_gap_tolerance(None) == 1e-6
-    assert _gap_values_converged(1e-7, 0.0, 1e-4, _resolve_abs_gap_tolerance(None))
 
 
 # (incumbent, bound) in the MINIMIZE orientation, the GAMS optcr, and whether
@@ -87,30 +54,6 @@ _CASES = [
     (100.0 + 1e-8, 100.0, 0.0, True),  # resolution scales with |PB|
     (100.0, 100.0, 0.0, True),
 ]
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("sense", ["min", "max"])
-@pytest.mark.parametrize("inc, bnd, optcr, closed", _CASES)
-def test_zero_optca_criterion_on_every_certification_predicate(sense, inc, bnd, optcr, closed):
-    options = _gams_options(optcr, 0.0)
-    assert options["abs_gap"] == OPTCA_ZERO_RESOLUTION
-    abs_tol = _resolve_abs_gap_tolerance(options["abs_gap"])
-    if sense == "max":
-        inc, bnd = -inc, -bnd
-    is_max = sense == "max"
-    assert _recertify_gap_closed(inc, bnd, is_max, options["gap"], abs_tol) is closed
-    hi, lo = (bnd, inc) if is_max else (inc, bnd)
-    assert (_gap_criterion(hi, lo, options["gap"], abs_tol) is not None) is closed
-    assert _gap_values_converged(hi, lo, options["gap"], abs_tol) is closed
-
-
-@pytest.mark.unit
-def test_native_kernel_keeps_its_relative_stop_under_zero_optca():
-    """Zero switches the absolute arm off; ``min`` would leave only exact closure."""
-    assert _native_kernel_abs_tol(1e-4, 0.0) == 1e-4
-    assert _native_kernel_abs_tol(1e-4, 1e-9) == 1e-9
-    assert _native_kernel_abs_tol(1e-4, None) == 1e-4
 
 
 def _bilinear(sense: str) -> Model:

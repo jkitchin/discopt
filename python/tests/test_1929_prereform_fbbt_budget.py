@@ -25,7 +25,7 @@ def _model():
 
 
 @pytest.mark.unit
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_prereform_fbbt_receives_the_remaining_budget(monkeypatch):
     seen = []
     real = rp.tighten_root_bounds_with_fbbt
@@ -43,7 +43,7 @@ def test_prereform_fbbt_receives_the_remaining_budget(monkeypatch):
 
 
 @pytest.mark.unit
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_an_uncapped_solve_passes_no_cap(monkeypatch):
     seen = []
     real = rp.tighten_root_bounds_with_fbbt

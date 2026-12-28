@@ -16,8 +16,6 @@ budget, a node limit, or a tree whose bound reads as unproved), not by machine l
 
 from __future__ import annotations
 
-import time
-
 import discopt as do
 import discopt.solver as solver_mod
 import pytest
@@ -45,62 +43,6 @@ def _assert_root_bound_is_the_bound(r):
     assert r.root_bound is not None, "root-box bound reported in bound but not root_bound"
     assert r.root_bound == r.bound
     assert r.root_time is not None and 0.0 <= r.root_time <= r.wall_time
-
-
-@pytest.mark.requires_pounce
-@pytest.mark.parametrize("sense", ["min", "max"])
-@pytest.mark.usefixtures("other_routes")
-def test_654_early_exit_reports_root_bound(monkeypatch, sense):
-    """The #654 short-circuit: the kernel hand-off is replaced by a sleep that ends
-    inside the root-fallback reserve and declines, so the solve reaches the
-    short-circuit with time left for the fallback alone."""
-    fired = []
-
-    def _spend_to_reserve(model, lb, ub, n_vars, gap_tol, max_nodes, time_limit, t_start, *a, **k):
-        reserve = min(solver_mod._ROOT_FALLBACK_RESERVE_S, 0.30 * float(time_limit))
-        target = t_start + float(time_limit) - 0.9 * reserve
-        fired.append(target - time.perf_counter())
-        time.sleep(max(0.0, target - time.perf_counter()))
-        return None  # decline: the Python tree path continues
-
-    monkeypatch.setattr(solver_mod, "_try_native_spatial_kernel", _spend_to_reserve)
-    r = _model(sense).solve(time_limit=4.0)
-
-    assert len(fired) == 1, "the budget-spending hook never ran"
-    # #2896: the maximum's root bound equals the verified early point's objective, so the
-    # adopted point is certified; the minimum's does not.
-    assert r.status == ("optimal" if sense == "max" else "time_limit")
-    assert r.node_count == 0, "the search ran: the #654 short-circuit was not taken"
-    _assert_root_bound_is_the_bound(r)
-    # The short-circuit itself has no incumbent; ``Model.solve`` may then adopt the
-    # verified early primal seed (#2471), and ``root_gap`` must follow it.
-    if r.objective is None:
-        assert r.root_gap is None
-    else:
-        assert r.root_gap == pytest.approx(
-            abs(r.objective - r.root_bound) / max(1.0, abs(r.objective))
-        )
-
-
-def test_native_kernel_fallback_reports_root_bound(monkeypatch):
-    """The kernel's #933 arm: ``max_nodes=0`` stops it before node 1, so its own root
-    bound is unproved and the reported bound is the root-relaxation fallback."""
-    seen = []
-    orig = solver_mod._try_native_spatial_kernel
-
-    def _spy(*a, **k):
-        res = orig(*a, **k)
-        seen.append(res is not None)
-        return res
-
-    monkeypatch.setattr(solver_mod, "_try_native_spatial_kernel", _spy)
-    r = _model().solve(time_limit=30.0, max_nodes=0)
-
-    assert seen == [True], "the native kernel did not produce the result"
-    assert (r.solver_stats or {}).get("root/status") == "not_reached"
-    _assert_root_bound_is_the_bound(r)
-    assert r.objective is not None
-    assert r.root_gap == pytest.approx(abs(r.objective - r.root_bound) / max(1.0, abs(r.objective)))
 
 
 class _UnprovedBoundTree:

@@ -46,7 +46,7 @@ def _param_times_sum(form: str, pval: float):
 
 @pytest.mark.parametrize("pval,expected", [(1.0, 6.0), (0.5, 12.0)])
 @pytest.mark.parametrize("form", ["factored", "distributed"])
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_c1_parameter_times_sum_goes_to_the_milp_route(form, pval, expected):
     m = _param_times_sum(form, pval)
     assert classify_nonlinear_terms(m).general_nl == [], "p*(x+y) is linear in x, y"
@@ -187,27 +187,6 @@ def _convex_minlp():
     return m
 
 
-@pytest.mark.usefixtures("other_routes")
-def test_e01c_auto_route_engine_failure_warns(monkeypatch):
-    """A routed engine that RAISES falls back soundly -- and says so out loud."""
-    import discopt.solvers.mip_nlp as mip_nlp
-
-    calls = []
-
-    def broken(*args, **kwargs):
-        calls.append(1)
-        raise RuntimeError("simulated master failure")
-
-    monkeypatch.setattr(mip_nlp, "solve_mip_nlp", broken)
-    with pytest.warns(RuntimeWarning, match="simulated master failure"):
-        r = _convex_minlp().solve(time_limit=60)
-    assert calls, "the auto-route never ran; the test measured nothing"
-    assert r.status == "optimal"
-    # z0=0 (x0=1, cost .25), z1=1 (x1=2.5, cost 1), z2=1 (x2=3.5, cost 1)
-    assert r.objective == pytest.approx(2.25, abs=1e-4)
-    assert "fell back" in _route(r)
-
-
 # ── A-21: a quadratic form whose Q is exactly zero is linear ──
 
 
@@ -234,7 +213,7 @@ def _zero_q_model(form: str, where: str, integer: bool):
 @pytest.mark.parametrize("where", ["objective", "constraint"])
 @pytest.mark.parametrize("form", ["zero_sum_sq", "zero_bilinear", "cancelled_sq"])
 @pytest.mark.parametrize("integer", [False, True])
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_a21_zero_quadratic_coefficient_is_linear(form, where, integer):
     from discopt._relax.problem_classifier import ProblemClass, classify_problem
 

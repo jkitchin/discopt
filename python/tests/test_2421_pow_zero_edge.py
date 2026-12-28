@@ -132,16 +132,3 @@ def test_band_zero_model_is_admitted_with_both_flags(monkeypatch):
     assert sp.build_spatial_kernel_spec(m) is None  # free x**0.5 aux
     monkeypatch.setenv(EDGE, "1")
     assert sp.build_spatial_kernel_spec(m) is not None
-
-
-def test_solve_agrees_on_either_arm(monkeypatch):
-    out = {}
-    for arm in ("0", "1"):
-        monkeypatch.setenv(EDGE, arm)
-        monkeypatch.setenv(UNI, arm)
-        r = _band_zero_model().solve(time_limit=60)
-        assert r.status == "optimal", (arm, r.status)
-        out[arm] = r
-    assert out["1"].algorithm_route.startswith("native-spatial"), out["1"].algorithm_route
-    assert out["0"].objective == pytest.approx(out["1"].objective, abs=1e-5)
-    assert out["1"].objective <= _true_min(_band_zero_model()) + 1e-6

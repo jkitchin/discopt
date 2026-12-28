@@ -115,7 +115,7 @@ _PROPAGATE_KEYS = {
 }  # fmt: skip
 
 
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_kernel_certifies_the_squared_distance_model(monkeypatch):
     """Default (flag ON): the native kernel certifies d* = 0.25 (measured 27 nodes).
     With ``=0`` the model stays on the Python tree (measured uncertified after 9991

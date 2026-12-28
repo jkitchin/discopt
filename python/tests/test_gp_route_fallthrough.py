@@ -65,7 +65,7 @@ def _declared_gp():
     return m
 
 
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_time_limited_gp_result_is_returned(monkeypatch):
     calls = []
     _stub("time_limit", monkeypatch, calls)
@@ -75,7 +75,7 @@ def test_time_limited_gp_result_is_returned(monkeypatch):
     assert r.status == "time_limit"
 
 
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_iteration_limited_gp_result_falls_through(monkeypatch):
     calls = []
     _stub("iteration_limit", monkeypatch, calls)
@@ -86,7 +86,7 @@ def test_iteration_limited_gp_result_falls_through(monkeypatch):
     assert r.objective == pytest.approx(2.0, abs=1e-4)
 
 
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_sum_built_posynomial_is_recognised():
     # ``sum()`` prepends ``0 +``; an exactly-zero term must not make it a signomial.
     from discopt._relax.convexity.posynomial import is_posynomial

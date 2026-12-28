@@ -18,7 +18,7 @@ import pytest
 from discopt import solver as S
 from discopt._relax import primal_heuristics as PH
 
-pytestmark = pytest.mark.smoke
+pytestmark = [pytest.mark.smoke, pytest.mark.usefixtures("python_routes")]
 
 _FLAG = "DISCOPT_ROOT_WARMSTART_FIRST"
 _START = (1.2, 1.1, 1.0)
@@ -70,7 +70,7 @@ def test_flag_is_default_on(monkeypatch):
     assert S._root_warm_start_first_enabled() is True
 
 
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_legacy_poses_the_warm_start_after_the_pumps(monkeypatch):
     events, r = _solve(monkeypatch, "0")
     assert events.count("warm_start") == 1

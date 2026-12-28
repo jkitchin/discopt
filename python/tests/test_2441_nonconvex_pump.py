@@ -27,6 +27,8 @@ from discopt._tape_nlp_evaluator import make_evaluator
 from discopt.modeling import from_nl
 from discopt.validation.feasibility import verify_point
 
+pytestmark = pytest.mark.usefixtures("python_routes")
+
 CORPUS = os.path.join(os.path.dirname(__file__), "data", "minlplib_nl")
 
 
@@ -436,79 +438,3 @@ def test_a_nested_solves_heuristic_record_survives_the_outer_milp_totals(monkeyp
     assert pump is not None and pump["calls"] >= 1, h
     assert _rust.milp_driver_top_level_solves() > before
     assert any(k in h for k in ("milp_feasibility_jump", "milp_trivial")), h
-
-
-def test_the_pumps_points_do_not_close_the_seeds_fallback_gates(monkeypatch):
-    # Measured on supplychainr1_022020 (30 s, 4/4 runs per arm): the pump's 4.25e6
-    # point counted as a seed yield and closed the ``_seed_yielded == 0`` gate of the
-    # LP pump, whose point (3.66e6) was the OFF arm's incumbent, so ON ended worse.
-    # The pump is an extra source: with it yielding, the LP pump must still run.
-    import discopt._relax.primal_heuristics as ph_mod
-    import discopt._relax.undercover as uc
-    import discopt.solver as S
-
-    # Scalar variables: the native kernel covers the scalar subset (flat index ==
-    # variable index), and the LP pump runs only past 10 free integers.
-    m = dm.Model("gate")
-    y = [m.binary(f"y{i}") for i in range(12)]
-    x = m.continuous("x", lb=0.0, ub=4.0)
-    m.subject_to(x * x + sum(y) >= 2.5)
-    m.minimize(x + sum(y))
-    n = 13
-    pump_yields = []
-    lp_pump_calls = []
-
-    def fake_pump(*a, **k):
-        pump_yields.append(1)
-        return [np.zeros(n)]
-
-    def fake_lp_pump(*a, **k):
-        lp_pump_calls.append(1)
-        return None
-
-    monkeypatch.setattr(ncp, "nonconvex_pump_candidates", fake_pump)
-    # The other sources that count as seed yields are stubbed empty, so only the
-    # pump's point can close the gate.
-    monkeypatch.setattr(uc, "undercover_candidates", lambda *a, **k: [])
-    monkeypatch.setattr(ph_mod, "linear_shift_candidate", lambda *a, **k: None)
-    monkeypatch.setattr(S, "_lp_pump_first_point", fake_lp_pump)
-    lb = np.zeros(n)
-    ub = np.array([1.0] * 12 + [4.0])
-    cands = list(
-        S._native_kernel_seed_candidates(m, lb, ub, n, time.perf_counter() + 30.0, origin=[])
-    )
-    assert pump_yields == [1], "the pump never ran: the probe measured nothing"
-    assert any(np.array_equal(c[:n], np.zeros(n)) for c in cands)
-    assert lp_pump_calls == [1]
-
-
-@pytest.mark.parametrize("n_bin", [0, 4, 12])
-def test_every_seed_candidate_carries_its_source(n_bin):
-    # #2456: the consumer records an offer only for a candidate whose source is on
-    # ``origin``. The LP pump's seed point had none, so supplychainr1_022020's
-    # incumbent read as "tree" and hid the gate that suppressed the LP pump. 0, 4
-    # and 12 integers reach the continuous multistart, the enumeration, and the
-    # path past the enumeration cap (GDP config, rounding sub-NLP, LP pump, ILS).
-    import discopt.solver as S
-    from discopt._relax.primal_heuristics import _get_variable_bounds
-
-    m = dm.Model("origin")
-    y = [m.binary(f"y{i}") for i in range(n_bin)]
-    x = [m.continuous(f"x{i}", lb=0, ub=2) for i in range(max(n_bin, 2))]
-    if n_bin:
-        m.subject_to(sum(y) == n_bin // 2)
-        for i in range(n_bin):
-            m.subject_to(x[i] <= 2 * y[i])
-    m.subject_to(sum(xi * xi for xi in x) >= 1.5 * len(x))
-    m.minimize(sum(x) + sum(dm.exp(xi) * 0.01 for xi in x))
-    lb, ub = _get_variable_bounds(m)
-    origin: list = []
-    seen = []
-    gen = S._native_kernel_seed_candidates(
-        m, lb, ub, lb.shape[0], time.perf_counter() + 20.0, origin=origin
-    )
-    for _c in gen:
-        seen.append(origin[-1] if origin else None)
-    assert seen, "no seed candidate: the probe measured nothing"
-    assert None not in seen, seen
-    assert origin == []

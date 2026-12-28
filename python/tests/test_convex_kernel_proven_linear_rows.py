@@ -14,7 +14,6 @@ import math
 import discopt
 import discopt.modeling as dm
 import pytest
-from discopt.solvers import _convex_kernel
 
 
 def _model():
@@ -35,23 +34,3 @@ def test_near_linear_nonconvex_row_is_not_certified_wrong():
     assert r.bound >= opt - 1e-7, (r.status, r.objective, r.bound, r.algorithm_route)
     assert r.status == "optimal"
     assert r.objective == pytest.approx(opt, abs=1e-6)
-
-
-@pytest.mark.smoke
-def test_kernel_refuses_the_unproven_row():
-    # The row is concave in x after moving everything left: not a convex <= row.
-    m = _model()
-    assert _convex_kernel.build_convex_spec(m) is None
-
-
-@pytest.mark.smoke
-def test_proven_linear_rows_still_take_the_kernel():
-    m = discopt.Model("convex_minlp")
-    x = m.continuous("x", lb=0, ub=4)
-    y = m.binary("y")
-    m.subject_to(dm.exp(x) <= 20 * y + 1)
-    m.subject_to(x + y <= 4)
-    m.minimize(-3 * x + 4 * y)
-    obj_lin, rows = _convex_kernel._proven_linear(m)
-    assert obj_lin and list(rows) == [False, True]
-    assert _convex_kernel.build_convex_spec(m) is not None

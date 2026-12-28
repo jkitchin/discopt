@@ -20,7 +20,6 @@ import numpy as np
 from discopt._relax.incremental_mccormick import IncrementalMcCormickLP
 from discopt._relax.mccormick_lp import MccormickLPRelaxer
 from discopt._relax.model_utils import flat_variable_bounds
-from discopt._relax.multilinear_split import split_multilinear_products
 
 
 def _trilinear():
@@ -44,58 +43,11 @@ def _structure_builds(model, **kw) -> int:
     return fb.call_count
 
 
-def test_split_model_takes_the_solve_clocks():
-    # ``solve_model`` carries the clocks onto the split with ``_carry_solve_clocks``,
-    # the helper every reformulation that returns a new model uses.
-    from discopt.solver import _carry_solve_clocks
-
-    m = _trilinear()
-    m._solve_deadline = time.perf_counter() - 1.0
-    m._convexity_time_budget = 3.5
-    out = split_multilinear_products(m, *_box(m))
-    assert out is not None
-    sm = out[0]
-    assert sm is not m
-    _carry_solve_clocks(m, sm)
-    assert sm._solve_deadline == m._solve_deadline
-    assert sm._convexity_time_budget == 3.5
-    # The deadline has passed: the relaxer on the split model builds nothing.
-    assert _structure_builds(sm) == 0
-
-
-def test_split_without_clocks_sets_none():
-    m = _trilinear()
-    sm = split_multilinear_products(m, *_box(m))[0]
-    assert getattr(sm, "_solve_deadline", None) is None
-    assert getattr(sm, "_convexity_time_budget", None) is None
-
-
 def test_relaxer_deadline_argument_bounds_structure_builds():
     m = _trilinear()
     assert getattr(m, "_solve_deadline", None) is None
     assert _structure_builds(m) > 0  # the probe fires: builds happen with no deadline
     assert _structure_builds(m, deadline=time.perf_counter() - 1.0) == 0
-
-
-def test_solve_hands_kernel_a_split_model_with_deadline(monkeypatch):
-    import discopt.solver as S
-
-    # An unconstrained multilinear box objective: the exact Boolean elimination
-    # route would solve it before the path under test, so pin that route off.
-    monkeypatch.setenv("DISCOPT_BOOLEAN_ELIMINATION", "0")
-
-    seen: dict = {}
-    kernel = S._try_native_spatial_kernel
-
-    def spy(model, *args, **kwargs):
-        seen["split"] = hasattr(model, "_mls_aux_spec")
-        seen["deadline"] = getattr(model, "_solve_deadline", None)
-        return kernel(model, *args, **kwargs)
-
-    with patch.object(S, "_try_native_spatial_kernel", spy):
-        _trilinear().solve(time_limit=5.0)
-    assert seen["split"] is True
-    assert seen["deadline"] is not None
 
 
 def test_root_fallback_passes_its_grant_to_the_relaxer(monkeypatch):

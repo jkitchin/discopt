@@ -19,6 +19,8 @@ from discopt.solvers import _root_cuts as RC
 from discopt.solvers.lp_milp_highs import StdForm
 from discopt.solvers.lp_std_engine import RustEngine
 
+pytestmark = pytest.mark.usefixtures("python_routes")
+
 
 def _small_ip_lp():
     # max x0 + x1 s.t. 2 x0 + 2 x1 <= 3, x0 - x1 <= 0.5, x >= 0 (standard form with

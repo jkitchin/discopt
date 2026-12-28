@@ -99,17 +99,6 @@ def test_probe_without_deadline_unchanged():
     assert solver._exact_binary_multilinear_milp(_model()) is not None
 
 
-def test_convex_route_declines_with_reason(monkeypatch):
-    monkeypatch.setenv("DISCOPT_CONVEX_ROUTE_EXACT_MILP_FIRST", "1")
-    # The nonsmooth scan ahead of the probe has the same deadline (#2833): let it finish.
-    monkeypatch.setattr(solver, "_model_contains_nonsmooth_node", lambda *a: False)
-    m = _model()
-    m._solve_deadline = time.perf_counter() - 1.0
-    method, reason, opts = solver._convex_minlp_auto_route(m)
-    assert method is None and opts == {}
-    assert "time limit ran out in the exact pure-MILP probe" in reason
-
-
 def test_solve_with_ample_time_unchanged():
     """End to end: with time to spare the probe still finds the exact MILP."""
     r = _model().solve(time_limit=60.0)

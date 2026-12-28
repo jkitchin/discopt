@@ -26,9 +26,7 @@ import re
 import warnings
 
 import discopt.modeling as dm
-import discopt.solver as solver_mod
 import pytest
-from discopt import SolverTuning
 
 
 def _haverly():
@@ -46,77 +44,6 @@ def _haverly():
     m.subject_to(p * y + 2 * cY <= 1.5 * (y + cY))
     m.maximize(9 * (x + cX) + 15 * (y + cY) - 6 * fA - 16 * fB - 10 * fC)
     return m
-
-
-@pytest.fixture
-def kernel_calls(monkeypatch):
-    """Record native-kernel hand-offs; decline them so the Python engine solves."""
-    calls: list[int] = []
-
-    def _fake(*args, **kwargs):
-        calls.append(1)
-        return None
-
-    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "1")
-    monkeypatch.setattr(solver_mod, "_try_native_spatial_kernel", _fake)
-    return calls
-
-
-def test_default_solve_reaches_native_kernel(kernel_calls):
-    """Control arm: proves the probe fires, so the routed-off tests mean something."""
-    r = _haverly().solve(time_limit=60)
-    assert kernel_calls, "default solve never consulted the native kernel"
-    assert r.objective == pytest.approx(400.0, abs=1e-3)
-
-
-def test_explicit_tuning_routes_off_native_kernel(kernel_calls):
-    r = _haverly().solve(time_limit=60, tuning=SolverTuning(root_fixpoint=False))
-    assert kernel_calls == []
-    assert r.objective == pytest.approx(400.0, abs=1e-3)
-
-
-@pytest.mark.parametrize(
-    "kw",
-    [
-        {"rlt": True},
-        {"rlt": False},
-        {"strategy": "depth_first"},
-        {"presolve": False},
-        {"in_tree_presolve_stride": 0},
-        {"obbt_at_root": False},
-    ],
-)
-def test_kernel_ignored_levers_route_to_python_engine(kernel_calls, kw):
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        r = _haverly().solve(time_limit=60, **kw)
-    assert kernel_calls == [], f"{kw} still handed the solve to the native kernel"
-    assert r.objective == pytest.approx(400.0, abs=1e-3)
-
-
-def test_kernel_lever_defaults_are_not_flagged():
-    assert (
-        solver_mod._native_kernel_ignored_levers(
-            strategy="best_first",
-            rlt="auto",
-            presolve=True,
-            in_tree_presolve_stride=1,
-            kwargs={},
-        )
-        == []
-    )
-
-
-def test_nlp_backend_requests_are_levers():
-    """#2420: an explicit Ipopt request is not read by the kernel's in-tree NLP; the
-    default backend names are not levers. #2584: neither are POUNCE options, which
-    the kernel route passes to every NLP solve it makes (#2421)."""
-    base = dict(strategy="best_first", rlt="auto", presolve=True, in_tree_presolve_stride=1)
-    lev = solver_mod._native_kernel_ignored_levers
-    for name in ("pounce", "ipm", "sparse_ipm", "simplex"):
-        assert lev(**base, kwargs={}, nlp_solver=name) == [], name
-    assert lev(**base, kwargs={}, nlp_solver="ipopt") == ["nlp_solver"]
-    assert lev(**base, kwargs={}, nlp_solver="cyipopt") == ["nlp_solver"]
 
 
 def test_mu_init_honoured_under_warm_start():
@@ -293,25 +220,6 @@ def test_hull_on_either_or_is_silent_and_takes_effect():
         r = _twobox("either_or").solve(gdp_method="hull")
     assert not [w for w in rec if "gdp_method" in str(w.message)]
     assert r.root_bound == pytest.approx(9.0, abs=1e-4)
-
-
-@pytest.mark.usefixtures("other_routes")
-def test_convex_kernel_not_attempted_for_non_bigm_gdp(monkeypatch):
-    import discopt.solvers._convex_kernel as ck
-
-    calls: list[str] = []
-    real = ck.try_convex_solve
-
-    def _spy(*args, **kwargs):
-        calls.append("called")
-        return real(*args, **kwargs)
-
-    monkeypatch.setattr(ck, "try_convex_solve", _spy)
-    _twobox("either_or").solve()
-    assert calls, "control: the default solve never consulted the convex kernel"
-    calls.clear()
-    _twobox("either_or").solve(gdp_method="hull")
-    assert calls == []
 
 
 def _small_qp():

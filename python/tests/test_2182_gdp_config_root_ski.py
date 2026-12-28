@@ -19,7 +19,7 @@ import discopt.solver as SV
 import pytest
 from discopt._relax import primal_heuristics as PH
 
-pytestmark = pytest.mark.smoke
+pytestmark = [pytest.mark.smoke, pytest.mark.usefixtures("python_routes")]
 
 
 def test_default_on_and_opt_out(monkeypatch):

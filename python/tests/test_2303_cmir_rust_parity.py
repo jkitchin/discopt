@@ -17,6 +17,8 @@ import pytest
 from discopt._relax import cmir_cuts as C
 from discopt._rust import cmir_rows_py
 
+pytestmark = pytest.mark.usefixtures("python_routes")
+
 DATA = Path(__file__).parent / "data" / "minlplib_nl"
 
 
