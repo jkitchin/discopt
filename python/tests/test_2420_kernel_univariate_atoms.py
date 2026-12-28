@@ -244,14 +244,17 @@ def test_binding_rejects_malformed_uni_arrays(monkeypatch):
         _rust.solve_spatial_tree_py(**dict(spec, uni_ptr=ptr), **kw)
 
 
-def test_row_over_a_saturated_enclosure_is_not_taken_as_fixed(monkeypatch):
+@pytest.mark.parametrize("shared", [True, False])
+def test_row_over_a_saturated_enclosure_is_not_taken_as_fixed(monkeypatch, shared):
     """ex8_1_2's shape: ``cos(x)`` is ``[-1, 1]`` on the probe box and on the real box
     (both wider than its period), so the powers of ``10.8 - 4.2 cos(x)`` built over it
     have the same rows in both builds. Taken as fixed rows they were frozen at their
     root values and never refined (ex8_1_2: 100,000 nodes, bound -6.66, optimum
     -1.07). The narrow sub-box build moves the enclosure and the producer declines.
-    On the merged producer the powers are kernel ``UniTerm``s over the ``cos``
-    column instead, regenerated per node: taken, and certified."""
+    On the merged producer the powers are kernel ``UniTerm``s instead, regenerated per
+    node: taken, and certified. They read the ``cos`` column, or with
+    ``DISCOPT_SHARED_POLES`` one column that two exact rows tie to it."""
+    monkeypatch.setenv("DISCOPT_SHARED_POLES", str(int(shared)))
     monkeypatch.setenv(FLAG, "1")
 
     def saturated():
@@ -268,7 +271,19 @@ def test_row_over_a_saturated_enclosure_is_not_taken_as_fixed(monkeypatch):
     terms = _uni_terms(spec)
     (cos_w,) = [w for w, atom, *_ in terms if atom == COS]
     pows = sorted((p, tuple(form)) for _w, atom, p, form, _c in terms if atom == POW)
-    assert pows == [(-6.0, (cos_w,)), (-3.0, (cos_w,))]
+    base = cos_w
+    if shared:
+        ((base,),) = {form for _p, form in pows}
+        rows = [
+            (dict(zip(spec["fixed_cols"][a:b].tolist(), spec["fixed_coeffs"][a:b])), float(rhs))
+            for a, b, rhs in zip(
+                spec["fixed_row_ptr"][:-1], spec["fixed_row_ptr"][1:], spec["fixed_rhs"]
+            )
+        ]
+        up = ({cos_w: -4.21479, base: -1.0}, -10.8095)
+        assert base != cos_w and up in rows
+        assert ({j: -a for j, a in up[0].items()}, -up[1]) in rows
+    assert pows == [(-6.0, (base,)), (-3.0, (base,))]
     assert bool(spec["uni_branch_through"])
     xs = np.linspace(0.0, 6.28318, 2_000_001)
     ts = 10.8095 - 4.21479 * np.cos(xs)
