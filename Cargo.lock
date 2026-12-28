@@ -174,7 +174,7 @@ checksum = "930c7171c8df9fb1782bdf9b918ed9ed2d33d1d22300abb754f9085bc48bf8e8"
 name = "discopt-core"
 version = "0.2.0"
 dependencies = [
- "feral",
+ "feral 0.29.0",
  "libc",
  "libm",
  "num-bigint",
@@ -328,6 +328,24 @@ name = "feral"
 version = "0.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "86ad2a5e6b18b3266668eec4c267892acb10fae3d093899a05c2e23bc2765b77"
+dependencies = [
+ "feral-amd",
+ "feral-amf",
+ "feral-kahip",
+ "feral-metis",
+ "feral-ordering-core",
+ "feral-scotch",
+ "pulp",
+ "rayon",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "feral"
+version = "0.29.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8575cfa75941ac6f59bae091e232be56a6b99cea81bbca13d37cfd6c9b5a631d"
 dependencies = [
  "feral-amd",
  "feral-amf",
@@ -990,7 +1008,7 @@ version = "0.24.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5557c20aaf9a19a15dee8c4546c742e5ee909ee4681a33e2d22f75f7475a675e"
 dependencies = [
- "feral",
+ "feral 0.27.0",
  "pounce-common",
  "pounce-feral",
  "pounce-linalg",
@@ -1009,7 +1027,7 @@ version = "0.24.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f890f61023801713eb2f7d68adb83607a1344527a320adbb300ea9c82e83545e"
 dependencies = [
- "feral",
+ "feral 0.27.0",
  "pounce-common",
  "pounce-linsol",
  "rayon",
