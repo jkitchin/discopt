@@ -148,6 +148,7 @@ from discopt._relax.convexity import eigenvalue as _eig
 from discopt._relax.convexity.eigenvalue import exact_psd as _exact_psd  # noqa: F401 (re-export)
 from discopt._relax.convexity.eigenvalue import psd_certified
 from discopt.solvers import LPResult, QPResult, SolveStatus
+from discopt.solvers._dense_rows import blocks_early, rows_of_columns
 from discopt.solvers.lp_pounce import (
     _INF,
     PHASE1_FEASIBLE,
@@ -824,11 +825,13 @@ def _solve(
             f"Drop the warm start or the option."
         )
 
+    in_rows = rows_of_columns(len(c), A, G)
+
     def _run(tol_eng, warm, budget):
         try:
             # #2750: native POUNCE time; without the charge the whole IPM solve
             # was reported as ``python_time`` with ``rust_time = pounce_time = 0``.
-            with _timing.charge("pounce"):
+            with _timing.charge("pounce"), blocks_early(*in_rows):
                 return _pounce_solve_qp(
                     P=P_eng,
                     c=c_eng,

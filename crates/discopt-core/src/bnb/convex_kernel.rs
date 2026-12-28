@@ -28,6 +28,7 @@
 
 use crate::bnb::branching::Pseudocosts;
 use crate::bnb::mccormick_patch::least_term;
+use crate::bnb::spatial_kernel::{kernel_ns_repair_enabled, ns_bound_with_repair};
 use crate::lp::basis::{Basis, BASIC};
 use crate::lp::cover::separate_cover_csc;
 use crate::lp::crossover::LpView;
@@ -35,7 +36,6 @@ use crate::lp::cut_select::select_cuts;
 use crate::lp::gomory::{separate_gomory_cols, GomoryCut};
 use crate::lp::mir::separate_mir;
 use crate::lp::roundoff::{add_prod_err, finite_reach, two_prod, two_sum, NEGLIGIBLE};
-use crate::lp::simplex::refine::ns_safe_bound_csc;
 use crate::lp::simplex::sparse::SparseCols;
 use crate::lp::simplex::{
     primal::solve_lp_cols_scaled, solve_lp_warm_scaled_csc, LpStatus, SimplexOptions,
@@ -576,6 +576,23 @@ struct AsmRow {
     is_eq: bool,
 }
 
+/// The Neumaier-Shcherbina bound of the node LP (minimized), `-inf` where the dual proves none.
+/// With the repair of the spatial kernel: the slack of a row over an open column is open, and
+/// the least rounding in its reduced cost would leave the node without a bound.
+#[allow(clippy::too_many_arguments)]
+fn node_bound(
+    y: &[f64],
+    sp: &SparseCols,
+    m: usize,
+    n_total: usize,
+    c: &[f64],
+    l: &[f64],
+    u: &[f64],
+    b: &[f64],
+) -> f64 {
+    ns_bound_with_repair(y, sp, m, n_total, c, l, u, b, kernel_ns_repair_enabled())
+}
+
 /// Assemble the standard-form node LP `[A | I] z = b` over the box `(lo, hi)`.
 ///
 /// Every row gets an explicit slack: `≤` rows a slack in `[0, cap]` (cap from row
@@ -875,15 +892,7 @@ impl ConvexKernelSpec {
             basis = Some(sol.basis.clone());
             last_x.copy_from_slice(&sol.x[..self.n]);
             last_raw = sign * sol.obj;
-            let (col_ptr, row_idx, vals) = sp.raw();
-            let safe_min = ns_safe_bound_csc(
-                &sol.dual, &c, col_ptr, row_idx, vals, m, n_total, &b, &l, &u,
-            );
-            last_bound = match safe_min {
-                Some(v) => sign * v,
-                None if self.sense_max => f64::INFINITY,
-                None => f64::NEG_INFINITY,
-            };
+            last_bound = sign * node_bound(&sol.dual, &sp, m, n_total, &c, &l, &u, &b);
 
             // 1. OA tangents for violated convex rows at this vertex (append), while
             // the node relaxation is still within its size cap.
@@ -2401,15 +2410,8 @@ impl W0WarmLp {
             let x: Vec<f64> = sol.x[..self.n].to_vec();
             last_x.copy_from_slice(&x);
             last_raw = self.sign * sol.obj;
-            let (col_ptr, row_idx, vals) = self.sp.raw();
-            let ns = ns_safe_bound_csc(
-                &sol.dual, &c, col_ptr, row_idx, vals, m, n_total, &self.b, &l, &u,
-            );
-            last_bound = match ns {
-                Some(v) => self.sign * v,
-                None if spec.sense_max => f64::INFINITY,
-                None => f64::NEG_INFINITY,
-            };
+            last_bound =
+                self.sign * node_bound(&sol.dual, &self.sp, m, n_total, &c, &l, &u, &self.b);
             // 1. OA tangents for still-violated convex rows (globally valid → persist).
             let mut added = false;
             for row in &spec.nl_rows {
@@ -3813,6 +3815,24 @@ mod tests {
                 let u = assemble(1, &[lo], &[hi], &[row]).5;
                 assert_eq!(u[1], 1e20, "{v} * [{lo}, {hi}]");
             }
+        }
+    }
+
+    /// The bound of a node with an open slack survives rounding in that slack's reduced cost.
+    #[test]
+    fn a_node_with_an_open_slack_keeps_its_bound() {
+        let row = AsmRow {
+            cols: vec![0, 1],
+            coeffs: vec![2.0, -1e-3],
+            rhs: 8.0,
+            is_eq: false,
+        };
+        let (sp, m, n, b, l, u) = assemble(2, &[1.0, 0.0], &[4.0, 1e20], &[row]);
+        assert_eq!(u[2], 1e20);
+        // min x0: 1 for every dual, and for one that rounding left on the wrong side.
+        for y in [0.0, 1e-17, -1e-17] {
+            let bound = node_bound(&[y], &sp, m, n, &[1.0, 0.0, 0.0], &l, &u, &b);
+            assert!(bound <= 1.0 && bound > 1.0 - 1e-9, "{y}: {bound}");
         }
     }
 

@@ -48,6 +48,9 @@ MAX_NODES = 4096
 MAX_POW = 64
 #: The least positive double: no argument of a function is nearer to the end of its domain.
 _LEAST = math.ulp(0.0)
+#: How far inside a branch of ``tan`` it is enclosed, relative to the pole: twice what
+#: :func:`discopt._relax.convexity.interval.tan` keeps.
+POLE_MARGIN = 8 * sys.float_info.epsilon
 
 _Interval = tuple[Fraction, Fraction]
 
@@ -484,12 +487,13 @@ def row_count(body) -> Optional[int]:
 
 
 def _enclose(
-    model, body, lo, hi, with_grad: bool, row: int = 0, shift=None, defined: bool = False
+    model, body, lo, hi, with_grad: bool, row: int = 0, shift=None, defined: bool = False, at=None
 ) -> Optional[_Node]:
     """The :class:`_Node` of element ``row`` (C order) of ``body`` over the flat box
     ``[lo, hi]`` (``+ shift``, exactly, when given: see :class:`RowSource`), or
     ``None`` when it is not evaluated here (see the module note). With ``defined``, over
-    the points of the box where the body has a value, and with no error bound."""
+    the points of the box where the body has a value, and with no error bound; with ``at``
+    too, a point of the box, over those on its side of every pole."""
     from discopt._relax.convexity.interval import Interval
     from discopt._relax.function_domains import CLOSED_DOMAINS
     from discopt.modeling.core import (
@@ -582,6 +586,44 @@ def _enclose(
         if iv[0] > iv[1]:
             raise _NotExact  # nowhere
         return _Node(iv, a.err, a.mag, a.grad, a.data)
+
+    def here(e, idx) -> Optional[_Interval]:
+        """The value at the point ``at`` of ``e`` at the element for position ``idx``."""
+        if at is None:
+            return None
+        s = _shape_of(e)
+        own = tuple(0 if d == 1 else i for i, d in zip(idx[len(idx) - len(s) :], s))
+        k = int(np.ravel_multi_index(own, s)) if s else 0
+        node = _enclose(model, e, at, at, with_grad=False, row=k, shift=shift)
+        return None if node is None else node.iv
+
+    def beside(a: _Node, e, idx) -> _Node:
+        """``a``, the divisor ``e``, on the side of 0 that the point ``at`` is on."""
+        if a.iv[0] < 0 < a.iv[1] and (v := here(e, idx)) is not None:
+            if v[0] > 0:
+                return within(a, _LEAST, a.iv[1])
+            if v[1] < 0:
+                return within(a, a.iv[0], -_LEAST)
+        return a
+
+    def tangent(a: _Node, e, idx) -> _Node:
+        """``tan(a)`` over the branch that the point ``at`` is on. Next to a pole it has any
+        size."""
+        v = here(e, idx)
+        if v is None:
+            return func("tan", a)
+        k = round(float(v[0]) / math.pi)
+        # Inside the margin that the enclosure of ``tan`` keeps from the two poles.
+        ends = [(k + side) * math.pi for side in (-0.5, 0.5)]
+        ends = [end + s * POLE_MARGIN * abs(end) for end, s in zip(ends, (1, -1))]
+        inner = within(a, *ends)
+        if not inner.iv[0] <= v[0] <= v[1] <= inner.iv[1]:
+            raise _NotExact  # the point is in the margin
+        t = func("tan", inner)
+        big = _frac(sys.float_info.max)
+        low = -big if a.iv[0] < inner.iv[0] else t.iv[0]
+        high = big if a.iv[1] > inner.iv[1] else t.iv[1]
+        return _Node((low, high), t.err, big, t.grad, t.data)
 
     def nonzero(a: _Node) -> _Node:
         """A divisor of one sign where it is not 0."""
@@ -758,13 +800,13 @@ def _enclose(
             if e.op == "*":
                 return mul(a, b)
             if e.op == "/":
-                return div(a, b)
+                return div(a, beside(b, e.right, idx))
             if e.op == "**":
                 k = b.iv[0]
                 if k == b.iv[1] and k.denominator == 1:
                     if abs(k.numerator) > MAX_POW:
                         raise _NotExact
-                    return power(a, k.numerator)
+                    return power(beside(a, e.left, idx) if k < 0 else a, k.numerator)
                 return real_power(a, b)
             raise _NotExact
         if t is UnaryOp:
@@ -825,6 +867,8 @@ def _enclose(
                 raise _NotExact
             if name == "abs":
                 return absolute(args[0])
+            if name == "tan" and defined:
+                return tangent(args[0], e.args[0], idx)
             if name in _func_table():
                 return func(name, args[0])
         raise _NotExact
@@ -851,11 +895,16 @@ def exact_interval(model, body, lo, hi, row: int = 0, shift=None) -> Optional[_I
     return None if node is None else node.iv
 
 
-def range_where_defined(model, body, lo, hi, row: int = 0, shift=None) -> Optional[_Interval]:
+def range_where_defined(
+    model, body, lo, hi, row: int = 0, shift=None, at=None
+) -> Optional[_Interval]:
     """:func:`exact_interval` over the points of the box where ``body`` has a value, taken
     for arguments that are doubles: ``log`` ends at the logarithm of the least positive one.
-    ``None`` also where a divisor has either sign, so that the quotient has any size."""
-    node = _enclose(model, body, lo, hi, with_grad=False, row=row, shift=shift, defined=True)
+    ``None`` also where a divisor has either sign, so that the quotient has any size. With
+    ``at``, a point of the box, only over the points on its side of every pole (a zero of a
+    divisor, an end of a branch of ``tan``): ``1/u`` is negative over all of them where it is
+    negative at ``at``, however close to 0 that ``u`` is."""
+    node = _enclose(model, body, lo, hi, with_grad=False, row=row, shift=shift, defined=True, at=at)
     return None if node is None else node.iv
 
 

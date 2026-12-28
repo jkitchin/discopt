@@ -1540,6 +1540,10 @@ def _refuse_out_of_reach(
     (:func:`~discopt.validation.exact.range_where_defined`), and fails if the whole
     enclosure misses. A row that cannot be enclosed keeps its verdict, and so does a
     polynomial, whose tangent is right to the size of the move.
+
+    The move stays on the point's side of a pole. At ``u = -1.5e-7`` the rows ``x0/u <= 0.7``
+    and ``x1/u >= 0.1`` ask for the two sides, and each holds within a move of ``1e-6``, but
+    never both: that point was certified optimal at half of the true minimum.
     """
     from bisect import bisect_right
     from fractions import Fraction
@@ -1570,7 +1574,7 @@ def _refuse_out_of_reach(
         if not curved[at]:
             continue
         src = _resolve(model, con)
-        near = range_where_defined(src[0], src[1], lo, hi, r - start, src[2])
+        near = range_where_defined(src[0], src[1], lo, hi, r - start, src[2], at=x)
         tol = Fraction(ABS_TOL * float(anchor[r]))
         # A body that presolve has rewritten is not the evaluator's (see _rejudge_exactly).
         if near is None or not near[0] - tol <= Fraction(float(g[r])) <= near[1] + tol:

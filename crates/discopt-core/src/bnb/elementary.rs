@@ -304,6 +304,15 @@ fn tan_branch(lo: f64, hi: f64) -> Option<(f64, f64)> {
     (lo > c - FRAC_PI_2 + gap && hi < c + FRAC_PI_2 - gap).then_some((c, gap))
 }
 
+/// The arguments on the branch of `tan` that `at` is on, but for those too near its poles for
+/// [`Elementary::range`]. `None` where `at` is one of these.
+pub(crate) fn tan_branch_ends(at: f64) -> Option<(f64, f64)> {
+    let c = tan_branch(at, at)?.0;
+    let gap = 2.0 * TAN_MARGIN * (1.0 + c.abs() + FRAC_PI_2);
+    let ends = (c - FRAC_PI_2 + gap, c + FRAC_PI_2 - gap);
+    (ends.0 <= at && at <= ends.1).then_some(ends)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

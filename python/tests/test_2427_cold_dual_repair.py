@@ -28,6 +28,12 @@ _HDA = Path(__file__).parent / "data" / "minlplib_nl" / "hda.nl"
 _HDA_ROOT_TODAY = -7062.8463598416365
 #: The same root with distributed affine products, another LP (#2896).
 _HDA_ROOT_DISTRIBUTED = -7062.851341697054
+#: The shipped root, where quotients share their reciprocal (``DISCOPT_SHARED_POLES``): 24 rows
+#: and 6 columns fewer. The LP's value is that of the other two, :data:`_HDA_LP`, and the safe
+#: bound takes 0.0077 off it for the rounding in the duals instead of 0.0052.
+_HDA_ROOT_SHARED = -7062.85384208896
+#: The value of all of these LPs.
+_HDA_LP = -7062.846159230443
 #: hda's global optimum (minlplib.solu); every root bound must sit at or below it.
 _HDA_OPT = -5964.534
 
@@ -123,21 +129,25 @@ def test_repair_never_exceeds_the_lp_optimum_on_random_lps():
 
 @pytest.mark.skipif(not _HDA.exists(), reason="hda.nl not in the corpus")
 @pytest.mark.parametrize(
-    "distribute,reference",
+    "distribute,shared,reference",
     [
-        # The shipped LP: distributed products are default ON (#2896).
-        pytest.param(None, _HDA_ROOT_DISTRIBUTED, id="shipped"),
+        # The shipped LP: distributed products are default ON (#2896), shared reciprocals too.
+        pytest.param(None, None, _HDA_ROOT_SHARED, id="shipped"),
+        pytest.param(None, "0", _HDA_ROOT_DISTRIBUTED, id="own_reciprocals"),
         # The LP the #2427 reference was measured on.
-        pytest.param("0", _HDA_ROOT_TODAY, id="undistributed"),
+        pytest.param("0", "0", _HDA_ROOT_TODAY, id="undistributed"),
         # The same LP on the default pivot rule (#2894): the same optimum at another dual
         # vertex, whose safe bound is the shipped LP's, 7e-7 relative below that.
-        pytest.param("0", _HDA_ROOT_DISTRIBUTED, id="undistributed_default_pivots"),
+        pytest.param("0", "0", _HDA_ROOT_DISTRIBUTED, id="undistributed_default_pivots"),
     ],
 )
-def test_hda_root_is_fast_and_no_looser_by_default(monkeypatch, request, distribute, reference):
+def test_hda_root_is_fast_and_no_looser_by_default(
+    monkeypatch, request, distribute, shared, reference
+):
     """Fails before the change: hda's root ran the cold primal's 51k+ phase-1 pivots
     (25.8 s) and certified -7062.8463598416."""
     from discopt._relax.mccormick_lp import MccormickLPRelaxer
+    from discopt._relax.milp_relaxation import MilpRelaxationModel
     from discopt._rust import profile_counters_py, profile_reset_py
     from discopt.modeling.core import from_nl
 
@@ -150,6 +160,19 @@ def test_hda_root_is_fast_and_no_looser_by_default(monkeypatch, request, distrib
         if rerun_with_env(request, {"DISCOPT_LP_PRIMAL_PIVOT_REFUSAL": refusal}):
             return
         monkeypatch.setenv("DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS", distribute)
+    if shared is None:
+        monkeypatch.delenv("DISCOPT_SHARED_POLES", raising=False)
+    else:
+        monkeypatch.setenv("DISCOPT_SHARED_POLES", shared)
+    values = []
+    solve = MilpRelaxationModel.solve
+
+    def seen(self, *args, **kwargs):
+        res = solve(self, *args, **kwargs)
+        values.append(res.objective)
+        return res
+
+    monkeypatch.setattr(MilpRelaxationModel, "solve", seen)
     m = from_nl(str(_HDA))
     lb = np.concatenate([np.asarray(v.lb, dtype=np.float64).ravel() for v in m._variables])
     ub = np.concatenate([np.asarray(v.ub, dtype=np.float64).ravel() for v in m._variables])
@@ -161,6 +184,8 @@ def test_hda_root_is_fast_and_no_looser_by_default(monkeypatch, request, distrib
     assert r.lower_bound is not None
     assert r.lower_bound <= _HDA_OPT
     assert r.lower_bound >= reference - 1e-9 * abs(reference), r.lower_bound
+    # The relaxation itself is no looser on any of them.
+    assert values and values[-1] == pytest.approx(_HDA_LP, rel=1e-9)
     assert MS.SAFE_BOUND_OUTCOMES["ns_repaired"] > before.get("ns_repaired", 0)
     assert pivots < 5000, f"{pivots} cold-primal phase-1 pivots: the cold dual did not run"
 
