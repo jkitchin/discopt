@@ -45,12 +45,6 @@ def _offset_model(how, rhs=49999.9999):
 
 
 @pytest.mark.parametrize("how", ROWS)
-@pytest.mark.xfail(
-    strict=True,
-    reason="regression of the route removal: the Rust solver has no recentring "
-    "(discopt.modeling._recentre) and finds no point ('unknown', bound 50001, the optimum); "
-    "main certified these on routes that solve the recentred model",
-)
 def test_optimum_far_from_zero_is_certified(how):
     r = _offset_model(how).solve(time_limit=60)
     assert r.status == "optimal" and r.gap_certified

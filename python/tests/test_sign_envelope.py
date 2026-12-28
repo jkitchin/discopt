@@ -206,19 +206,7 @@ def _build(name):
     return m
 
 
-#: Measured on the branch that removed the Python routes: the Rust solver ends
-#: ``equality_at_jump`` with no point after 65 nodes ('unknown', bound 1.0, the optimum);
-#: main certified it on the Python tree.
-_NO_POINT = pytest.mark.xfail(
-    strict=True,
-    reason="regression of the route removal: the Rust solver finds no point on sign(x) == 0",
-)
-
-
-@pytest.mark.parametrize(
-    "name",
-    [pytest.param(n, marks=_NO_POINT) if n == "equality_at_jump" else n for n in sorted(CASES)],
-)
+@pytest.mark.parametrize("name", sorted(CASES))
 def test_sign_models_certify_and_the_bound_never_crosses_the_optimum(name):
     """Before: ``bound=None`` (or a time-limit run). After: certified, with the
     certificate invariant ``bound <= true optimum <= objective`` (min sense).

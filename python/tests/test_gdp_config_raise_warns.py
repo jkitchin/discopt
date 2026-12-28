@@ -111,14 +111,7 @@ def test_root_call_raise_is_a_warning(build, site, monkeypatch, caplog):
     "build, site",
     [
         (_spatial_gdp, "spatial deferred"),
-        pytest.param(
-            _convex_gdp,
-            "nlp-bb deferred",
-            # The automatic NLP-BB pick for a convex model reached this site; it is
-            # removed, and with ``nlp_bb=True`` the injected raise lands on the spatial
-            # root site instead (measured 2026-12-27). Leaves the site untested.
-            marks=pytest.mark.xfail(strict=True, reason="the nlp-bb deferred site is not reached"),
-        ),
+        (_convex_gdp, "nlp-bb deferred"),
     ],
 )
 def test_deferred_call_raise_is_a_warning(build, site, monkeypatch, caplog):

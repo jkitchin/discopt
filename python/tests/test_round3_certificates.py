@@ -33,19 +33,9 @@ def _cone(p, q, h, lo, ub, form):
     return m
 
 
-# What the default path lost (2026-12-27): on (70, 168, 182) rust-convex ends ``feasible``
-# at 2.1118 (optimum 2.5, bound 377.5, uncertified); main's Python route found 2.5. A worse
-# incumbent with an honest status, not a false certificate.
-_CONE_LOST = pytest.mark.xfail(strict=True, reason="rust-convex stops at 2.1118 of 2.5")
-
-
 @pytest.mark.parametrize("form", ["scalar", "sqrt", "norm"])
 @pytest.mark.parametrize(
-    "p,q,h,lo,ub",
-    [
-        pytest.param(70.0, 168.0, 182.0, 0.0, 5.0, marks=_CONE_LOST),
-        (24e3, 1e4, 26e3, -1.0, 1.5),
-    ],
+    "p,q,h,lo,ub", [(70.0, 168.0, 182.0, 0.0, 5.0), (24e3, 1e4, 26e3, -1.0, 1.5)]
 )
 def test_cancelled_slope_does_not_certify_a_wrong_optimum(p, q, h, lo, ub, form):
     r = _cone(p, q, h, lo, ub, form).solve(time_limit=30)
@@ -56,21 +46,19 @@ def test_cancelled_slope_does_not_certify_a_wrong_optimum(p, q, h, lo, ub, form)
 
 @pytest.mark.parametrize("p,q,h,ub", [(70.0, 168.0, 182.0, 5.0), (24e3, 1e4, 26e3, 1.5)])
 def test_unsizable_terms_fail_closed(monkeypatch, p, q, h, ub):
-    """Without term sizes the noisy multiplier still supports no bound.
-
-    The charge is in the convex certificate of ``_solve_continuous``, which the
-    automatic convex-NLP route ran; AMP's single NLP (``certify_convex=True``) still does."""
+    """Without term sizes the noisy multiplier still supports no bound."""
     import discopt._row_term_scale as R
 
     calls = []
     monkeypatch.setattr(R, "row_term_sizes", lambda *a: calls.append(1))
-    r = _cone(p, q, h, 0.0, ub, "scalar").solve(time_limit=30, solver="amp")
+    r = _cone(p, q, h, 0.0, ub, "scalar").solve(time_limit=30)
     assert calls, "the charge was never reached; the test proved nothing"
     assert r.objective == pytest.approx(0.5 * ub, abs=1e-4)
     if r.bound is not None:
         assert r.bound >= 0.5 * ub - 1e-6
 
 
+@pytest.mark.usefixtures("python_routes")
 def test_unsizable_terms_leave_an_ordinary_certificate(monkeypatch):
     import discopt._row_term_scale as R
 
@@ -80,7 +68,7 @@ def test_unsizable_terms_leave_an_ordinary_certificate(monkeypatch):
     x = m.continuous("x", shape=(2,), lb=-10, ub=10)
     m.subject_to(dm.exp(x[0]) + x[1] ** 2 <= 2)
     m.minimize(x[0] + x[1])
-    r = m.solve(time_limit=30, solver="amp")  # see test_unsizable_terms_fail_closed
+    r = m.solve(time_limit=30)
     assert calls and r.gap_certified
 
 

@@ -547,13 +547,6 @@ def test_spatial_bb_reports_the_objective_its_point_attains(seed, monkeypatch):
     [c for c in _ROW_CASES if c[0] in ("oa_sqrt_xx", "oa_log_xx", "oa_linear_xx")],
     ids=lambda c: c[0],
 )
-@pytest.mark.xfail(
-    strict=True,
-    reason="What the default path lost: on main the automatic convex-MINLP route "
-    "certified these (x* = 2, objective 4). The discopt-solver crate (rust-convex) "
-    "ends feasible and uncertified on oa_sqrt_xx and oa_log_xx, and with status "
-    "unknown and no incumbent on oa_linear_xx (measured on this branch).",
-)
 def test_default_path_certifies_the_convex_rows(case, monkeypatch):
     monkeypatch.undo()  # off the module's python_routes: this is the default path
     m, _ = _row_model(case[1], case[2])

@@ -31,11 +31,6 @@ def _bilinear_binary_model():
     return m, x, y, b
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="regression of the route removal: the Rust convex route's one local solve "
-    "bounds -2.0 against 0 ('feasible'); main certified it on the Python convex-NLP route",
-)
 def test_nonsmooth_abs_objective_routes_and_certifies():
     # Regression probe for #739 (fixed on main): the sampled linearity check
     # must not misroute abs() models to the LP fast path.

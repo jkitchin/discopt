@@ -78,20 +78,7 @@ def test_verify_point_rejects_the_infeasible_point():
 
 
 @pytest.mark.smoke
-@pytest.mark.parametrize(
-    "opts",
-    [
-        pytest.param(
-            {},
-            marks=pytest.mark.xfail(
-                strict=True,
-                reason="regression of the route removal: the Rust convex route answers "
-                "'unknown'; main's continuation certified it on the LP/NLP-BB route",
-            ),
-        ),
-        {"pounce_options": {"constr_viol_tol": 1e-10}},
-    ],
-)
+@pytest.mark.parametrize("opts", [{}, {"pounce_options": {"constr_viol_tol": 1e-10}}])
 @pytest.mark.filterwarnings("ignore:ipopt_options/pounce_options keep")
 def test_certified_optimum_is_feasible(opts):
     r = _model().solve(threads=1, time_limit=30, **opts)

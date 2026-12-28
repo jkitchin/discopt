@@ -296,13 +296,9 @@ def test_a_panic_of_the_crate_leaves_the_model_to_the_other_routes(monkeypatch, 
     "name, optimum",
     [("st_miqp2", 2.0), ("st_miqp3", -6.0), ("st_miqp4", -4574.0), ("st_testgr3", -20.59)],
 )
-def test_a_translated_model_keeps_its_certificate(name, optimum, offset, monkeypatch, request):
+def test_a_translated_model_keeps_its_certificate(name, optimum, offset, monkeypatch):
     """#1543 on the route that is the default now: with the box far from 0, the earlier
     route once certified wrong values here."""
-    if offset == 1e6 and name in ("st_miqp2", "st_miqp3"):
-        # rust-convex ends 'feasible' at gap ~1e-3 (2.0 / 1.99806, -6.0 / -6.00252, measured
-        # 2026-12-27); the continuation that closed it on the Python routes is removed.
-        request.applymarker(pytest.mark.xfail(strict=True, reason="the crate leaves it open"))
     from test_1543_real_instance_shift import _path, _translate
 
     monkeypatch.setenv("DISCOPT_RECENTRE", "0")

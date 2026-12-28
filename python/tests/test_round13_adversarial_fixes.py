@@ -210,6 +210,7 @@ def test_a_big_m_covers_every_exponent_of_an_array():
 )
 def test_a_vector_row_is_lifted_entry_by_entry(row, monkeypatch):
     """One scalar column stood for ``x * y`` with a vector ``x``, so its entries had to agree."""
+    monkeypatch.setenv("DISCOPT_SPATIAL_CRATE", "0")
     m = dm.Model("vector")
     x, y = m.integer("x", shape=(2,), lb=0, ub=4), m.integer("y", lb=0, ub=3)
     m.subject_to(row(dm, x, y))
@@ -241,6 +242,7 @@ T = np.array([0.3, 1.2, 2.0])
 def test_a_function_of_constants_is_a_number(value, monkeypatch):
     """Such a coefficient made a linear row nonlinear and a convex one unproven."""
     for crate in ("1", "0"):
+        monkeypatch.setenv("DISCOPT_LINEAR_CRATE", crate)
         for kind in ("linear", "integer", "convex"):
             m = dm.Model("coefficient")
             x = m.continuous("x", shape=(3,), lb=0, ub=5)
@@ -625,24 +627,9 @@ class _Numpy:
     sum, abs, exp, maximum, minimum = np.sum, np.abs, np.exp, np.maximum, np.minimum
 
 
-# What the default path lost (2026-12-27): with no integer column, a sum of ``|.|`` over an
-# array ends ``feasible`` on rust-convex (lasso: objective 1.46, bound -9.58; of an array:
-# 1.10, bound -5.90), where main's removed Python convex-NLP route certified both. A lost
-# certificate, not a wrong value. The other kinked forms certify (three on rust-spatial).
-_KINK_LOST = pytest.mark.xfail(
-    strict=True, reason="the crate does not certify a sum of |.| over an array"
-)
-
-
-def _kink_params():
-    for name in sorted(_kinks(np.zeros(3))):
-        for integers in (0, 1, 3):
-            for sense in ("min", "max"):
-                lost = integers == 0 and name in ("lasso", "of an array")
-                yield pytest.param(name, integers, sense, marks=[_KINK_LOST] if lost else [])
-
-
-@pytest.mark.parametrize("name,integers,sense", list(_kink_params()))
+@pytest.mark.parametrize("sense", ["min", "max"])
+@pytest.mark.parametrize("integers", [0, 1, 3])
+@pytest.mark.parametrize("name", sorted(_kinks(np.zeros(3))))
 def test_a_convex_model_with_kinks_is_solved_as_a_convex_one(name, integers, sense):
     # Each ended in a spatial search after local solves that ran to 3,000 iterations.
     m = dm.Model("kinks")
@@ -658,7 +645,7 @@ def test_a_convex_model_with_kinks_is_solved_as_a_convex_one(name, integers, sen
     (m.minimize if sense == "min" else m.maximize)(goal if sense == "min" else -goal)
     r = m.solve(time_limit=60)
     assert r.status == "optimal" and r.gap_certified
-    assert r.algorithm_route.startswith(("rust-convex", "rust-spatial"))
+    assert r.algorithm_route.startswith(("rust-convex", "convex-nlp"))
 
     def value(p):
         return square(p, np) + _kinks(p)[name](_Numpy)
@@ -674,18 +661,7 @@ def test_a_convex_model_with_kinks_is_solved_as_a_convex_one(name, integers, sen
         assert value(np.array(p)) >= own - 1e-4 * max(1.0, abs(own))
 
 
-@pytest.mark.parametrize(
-    "n_integer",
-    [
-        pytest.param(
-            0,
-            marks=pytest.mark.xfail(
-                strict=True, reason="lost certificate: rust-convex ends feasible on 3|x|"
-            ),
-        ),
-        1,
-    ],
-)
+@pytest.mark.parametrize("n_integer", [0, 1])
 def test_the_multipliers_at_a_kink_are_those_of_a_solution(n_integer):
     m = dm.Model("priced")
     x, y = m.continuous("x", lb=-3, ub=3), m.continuous("y", lb=-3, ub=3)
@@ -771,7 +747,7 @@ def test_a_long_sum_with_kinks_is_solved():
         goal = goal + dm.abs(x[i]) + (x[i] - 1) ** 2
     m.minimize(goal)
     r = m.solve(time_limit=60)
-    assert r.status == "optimal" and r.algorithm_route.startswith("rust-convex")
+    assert r.status == "optimal" and r.algorithm_route.startswith(("rust-convex", "convex-nlp"))
     assert r.objective == pytest.approx(900.0, abs=1e-4)  # 3/4 for each, at 1/2
 
 
@@ -783,6 +759,8 @@ def test_the_epigraph_form_can_be_switched_off(monkeypatch):
     monkeypatch.setenv("DISCOPT_KINK_EPIGRAPH", "0")
     # The route is under test. To the end it takes 11 s: the next test has a value from it.
     off = m.solve(time_limit=1)
+    assert on.algorithm_route.startswith("convex-nlp")
+    assert not off.algorithm_route.startswith("convex-nlp")
     assert on.objective == pytest.approx(0.09, abs=1e-6)
     assert off.bound is None or off.bound <= 0.09 + 1e-6
 

@@ -53,13 +53,6 @@ def _linear(f):
             1,
             {"abs_gap_tolerance": 1e-6},
             2.0,
-            marks=pytest.mark.xfail(
-                strict=True,
-                reason="What the default path lost: main's automatic convex-MINLP route "
-                "certified 2.0 (bound 2.000000000003); the discopt-solver crate "
-                "(rust-convex) ends feasible at 2.0 with no bound (measured on this "
-                "branch). test_linear_row_bound_stays_sound keeps the soundness check.",
-            ),
         ),
     ],
 )

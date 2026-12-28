@@ -214,19 +214,7 @@ def test_uncertain_objective_matches_worst_case(name, sense):
     assert float(r.objective) == pytest.approx(truth, abs=1e-5)
 
 
-#: Measured on the branch that removed the Python routes: the Rust convex route takes the
-#: robust counterpart and its one local solve bounds the maximum by x's upper bound 20 against
-#: 2.6623 ('feasible'); main certified it on the native kernel.
-_RC_LOST = pytest.mark.xfail(
-    strict=True,
-    reason="regression of the route removal: the Rust convex route bounds 20 against 2.6623",
-)
-
-
-@pytest.mark.parametrize(
-    "name",
-    [pytest.param(n, marks=_RC_LOST) if n == "sq_x_plus_p_indef" else n for n in sorted(H)],
-)
+@pytest.mark.parametrize("name", sorted(H))
 def test_row_with_variable_inside_matches_grid_oracle(name):
     h, pbar, delta = H[name]
     _check_row(lambda x, p: h(x, p, DM) <= 0, lambda x, p: h(x, p, NP), pbar, delta)

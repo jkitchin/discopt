@@ -308,15 +308,6 @@ def test_an_infeasible_milp_names_its_proof(crate):
     assert r.algorithm_route.endswith("; milp/infeasible_provenance=" + how[27:].replace("_", "-"))
 
 
-# The automatic convex-QP route of the Python side, which allowed for the rounding
-# (#1682), was removed with the routes the crate duplicates; the crate's own search of
-# this model ends open at 30 s (time_limit, gap 0.99, measured 2026-12-27).
-_CRATE_LEAVES_OPEN = pytest.mark.xfail(
-    strict=True, reason="the crate leaves it open; the Python route that closed it is removed"
-)
-
-
-@_CRATE_LEAVES_OPEN
 def test_an_expanded_square_is_convex_for_the_switch_too(crate):
     """Convex but for the rounding of its coefficients, which the QP route allows for
     (#1682): the search of the crate had no use for that and stayed open."""
@@ -524,7 +515,6 @@ def test_a_refuted_proof_of_infeasibility_is_told(caplog):
     assert "called the model infeasible" in caplog.text
 
 
-@_CRATE_LEAVES_OPEN
 def test_the_point_of_an_open_local_solve_is_kept(crate, monkeypatch):
     """Three points in the plane, one of them the best place: the norm there has no slope, so
     the multipliers prove little, and the other route goes on from the point."""
@@ -962,7 +952,6 @@ def test_an_open_spatial_search_with_a_point_is_not_followed_by_another(monkeypa
     assert (r.status, r.objective, r.bound) == ("feasible", -3.0, -20.0)
 
 
-@_CRATE_LEAVES_OPEN
 def test_a_model_without_an_answer_from_the_crate_gets_one():
     """``sign(x) == 0`` holds at one point, which the crate's search does not close on."""
     m = Model("sign")

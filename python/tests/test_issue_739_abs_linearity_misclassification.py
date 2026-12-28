@@ -89,11 +89,6 @@ def test_plain_linear_model_still_classified_lp():
 
 
 @pytest.mark.smoke
-@pytest.mark.xfail(
-    strict=True,
-    reason="regression of the route removal: the Rust convex route's one local solve "
-    "bounds -2.0 against 0 ('feasible'); main certified it on the Python convex-NLP route",
-)
 def test_abs_objective_solves_to_true_optimum():
     """min |x| over [-1, 2]: true optimum 0 at x=0 (pre-fix: -1.0 at x=-1)."""
     m = Model("absmin")
