@@ -951,6 +951,23 @@ pub(crate) fn power_range_enabled() -> bool {
     })
 }
 
+/// `DISCOPT_ENTROPY_FORMS`: `t ln t` is seen where a factor stands before it, as in
+/// `1.2 * x * ln(x)`, which is read `(1.2 x) ln(x)`; `x ln(x / s)` is convex for `s >= 0` and not
+/// only for `s > 0`; and propagation gives `t ln t` its own range, `-1/e` and up. Default ON
+/// (performance-plan section 284); `0` restores the product of two unrelated factors, which has
+/// no lower bound where `t` can be 0. Python reads the same switch (`canonical_expr.py`).
+pub(crate) fn entropy_forms_enabled() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| match std::env::var("DISCOPT_ENTROPY_FORMS") {
+        Err(_) => true,
+        Ok(v) => match v.trim() {
+            "" | "1" => true,
+            "0" => false,
+            other => panic!("DISCOPT_ENTROPY_FORMS={other:?} is not recognized (0|1)"),
+        },
+    })
+}
+
 /// #2421: aux bounds of `w = atom(t)` for `t in [t_lo, t_hi]`, outward widened.
 /// `(-inf, inf)` where the image is not finite or `t` leaves the atom's domain;
 /// the caller intersects only finite ends.

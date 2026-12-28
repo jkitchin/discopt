@@ -42,6 +42,8 @@ import dataclasses
 import itertools
 import math
 import operator
+import os
+import sys
 import time
 from typing import Any, Callable, Optional
 
@@ -83,6 +85,19 @@ __all__ = [
     "var_support",
     "is_affine",
 ]
+
+
+def entropy_forms_enabled() -> bool:
+    """``DISCOPT_ENTROPY_FORMS``: ``1.2 * x * log(x)`` has the relaxation of ``x * log(x)``.
+
+    Default ON (performance-plan section 284); ``0`` leaves it a product of ``1.2 * x`` and
+    ``log(x)``. The Rust solver reads the same switch (``bnb/mccormick_patch.rs``), for this and
+    for two rules of its own.
+    """
+    value = os.environ.get("DISCOPT_ENTROPY_FORMS", "1").strip()
+    if value not in ("", "0", "1"):
+        raise ValueError(f"DISCOPT_ENTROPY_FORMS={value!r} is not recognized (0|1)")
+    return value != "0"
 
 
 class RelaxationBuildAborted(Exception):
@@ -474,6 +489,7 @@ class _Canonicalizer:
             (base, e) for e, base in merged.values() if e != 0.0
         ]
         factor_list.extend(unmerged)
+        coef_acc *= self._as_entropy(factor_list)
         if coef_acc == 0.0:
             return self._const(0.0)
         if not factor_list:
@@ -497,6 +513,52 @@ class _Canonicalizer:
         if coef_acc == 1.0:
             return prod_node
         return self._sum([(coef_acc, prod_node)], 0.0)
+
+    def _as_entropy(self, factors: list[tuple[CNode, float]]) -> float:
+        """``a * log(u)`` with ``a = c * u`` as ``c`` times ``u * log(u)``: the other factor
+        becomes ``u`` in ``factors``, and ``c`` is returned (1.0 where it is another product).
+
+        ``1.2 * x * log(x)`` is read ``(1.2 * x) * log(x)``. As a product of two unrelated
+        factors it has no lower bound where ``x`` can be 0. ``u`` may also be a product with
+        such a factor, as in ``2 * x * log(x / s)``. The builder in Rust
+        does the same (``Canon::as_entropy`` in ``bnb/spatial_build.rs``).
+        """
+        if len(factors) != 2 or not entropy_forms_enabled():
+            return 1.0
+        if any(e != 1.0 for _, e in factors):
+            return 1.0
+        for i in (0, 1):
+            log = factors[1 - i][0]
+            if log.kind == "call" and log.payload in ("log", "log2", "log10"):
+                u = log.children[0]
+                for w in (u, *(u.children if u.kind == "prod" else ())):
+                    c = self._multiple(factors[i][0], w)
+                    if c is not None:
+                        factors[i] = (w, 1.0)
+                        return c
+        return 1.0
+
+    @staticmethod
+    def _multiple(a: CNode, u: CNode) -> Optional[float]:
+        """``c`` with ``a = c * u``, up to the rounding of a sum that was multiplied out;
+        ``None`` for ``a`` itself."""
+        if a is u:
+            return None
+
+        def parts(node: CNode) -> tuple[tuple[float, ...], float, tuple[CNode, ...]]:
+            if node.kind == "sum":
+                return node.payload[0], node.payload[1], node.children
+            return (1.0,), 0.0, (node,)
+
+        (of_a, ka, xs), (of_u, ku, ys) = parts(a), parts(u)
+        if not of_a or len(of_a) != len(of_u) or any(x is not y for x, y in zip(xs, ys)):
+            return None
+        c = of_a[0] / of_u[0]
+        near = all(
+            abs(v - c * w) <= 4.0 * sys.float_info.epsilon * abs(v)
+            for v, w in zip((*of_a, ka), (*of_u, ku))
+        )
+        return c if near and math.isfinite(c) and c != 0.0 else None
 
     def _var_pair_prod(self, factors: list[tuple[CNode, float]]) -> Optional[CNode]:
         """``x_i * x_j`` for two distinct variables at exponent 1, else ``None`` (#2469).

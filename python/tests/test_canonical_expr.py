@@ -512,3 +512,42 @@ def test_out_of_domain_constant_call_not_folded_to_nan():
     # log(-1) is nan; folding must abstain (leave the call), never a nan const.
     node = canonicalize(dm.Model()).cnode_of(dm.log(Constant(-1.0)))
     assert node.kind != "const" or math.isfinite(node.payload)
+
+
+def test_a_factor_before_an_entropy_stands_outside_of_it(monkeypatch):
+    """``c * t * log(d * t)`` is ``c / d`` times ``(d t) log(d t)``, however it is written, and
+    ``c * x * log(x / s)`` is ``c`` times ``x log(x / s)``: the same nodes."""
+    m = dm.Model("entropy")
+    x, y = m.continuous("x", lb=0, ub=5), m.continuous("y", lb=0, ub=5)
+    u, s = x + 0.3 * y + 0.1, x + y
+
+    def entropies(*bodies):
+        for body in bodies:
+            m.subject_to(body <= 1)
+        roots = canonicalize(m).constraints[-len(bodies) :]
+        return [(r.payload[0][0], r.children[0]) if r.kind == "sum" else (1.0, r) for r in roots]
+
+    for t in (x, u):
+        plain, *others = entropies(
+            t * dm.log(t),
+            1.2 * t * dm.log(t),
+            t / 3 * dm.log(t),
+            t * 1.2 * dm.log(t),
+            -t * -dm.log(t),
+        )
+        assert plain[0] == 1.0 and plain[1].kind == "prod"
+        assert all(node is plain[1] for _, node in others)
+        assert [c for c, _ in others] == pytest.approx([1.2, 1 / 3, 1.2, 1.0], rel=1e-15)
+    plain, other = entropies(x * dm.log(x / s), 2 * x * dm.log(x / s))
+    assert other[1] is plain[1] and other[0] == 2.0
+    # Another constant or another variable is no multiple.
+    for body in ((1.2 * x + 0.5) * dm.log(x + 0.5), 1.2 * u * dm.log(u + 1e-9), 2 * x * dm.log(y)):
+        ((c, node),) = entropies(body)
+        log = next(ch for ch in node.children if ch.kind == "call")
+        assert all(ch is not log.children[0] for ch in node.children)
+    monkeypatch.setenv("DISCOPT_ENTROPY_FORMS", "0")
+    plain, other = entropies(u * dm.log(u), 1.2 * u * dm.log(u))
+    assert other[1] is not plain[1]
+    monkeypatch.setenv("DISCOPT_ENTROPY_FORMS", "off")
+    with pytest.raises(ValueError, match="DISCOPT_ENTROPY_FORMS"):
+        entropies(1.2 * x * dm.log(x))
