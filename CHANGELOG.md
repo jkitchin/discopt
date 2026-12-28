@@ -192,6 +192,10 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **A linear model with more than 1,000 integer columns in one row could end without a point (#2610).** `min sum(x)` over
+  `sum(x) >= 1` with 1,001 binaries used up any time limit, and with 5,000 it ran for 36 s at a limit of 15 s: presolve
+  scanned the row for every pair of columns to see that a domination tightens nothing. It reads that off the sums of the
+  row now, with the same reductions, and takes 0.1 s for 5,000 columns. The pass also keeps to the time limit.
 - **A long row inside a disjunct, or a long logical formula, crashed a default solve** with a `RecursionError`:
   the lowering for the Rust solver ran ahead of the guard for deep expressions (#1808, #2610).
 - **Convex models over variables without bounds lost their proof.** With `log`, `sqrt`, a power, `exp` or an entropy of a sum of
