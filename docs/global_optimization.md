@@ -321,14 +321,14 @@ a local solve, or it does not at all, and then the route begins with `lagrangian
 ### What it honours, and what makes it step aside
 
 These arguments keep a model with the Rust solver: `time_limit`, `gap_tolerance`,
-`abs_gap_tolerance`, `max_nodes`, `initial_solution`, `warm_start`, `debug`, `threads` and
-`deterministic`. So do those
-that only add to the result or its checks, such as `validate`.
+`abs_gap_tolerance`, `max_nodes`, `initial_solution`, `warm_start`, `debug` and `threads`.
+So do those that only add to the result or its checks, such as `validate`.
 
 **Any other option of `solve` that differs from its default makes it step aside**, because
 the option belongs to one of the other engines: `rlt=True`,
 `strategy="depth_first"`, `nlp_solver="ipopt"`, `pounce_options={...}`, `gdp_method="hull"`,
-`nlp_bb=True`, `heuristics={...}`, a `SolverTuning`, a callback. An
+`nlp_bb=True`, `heuristics={...}`, `deterministic=True` (the Rust solver's tree still
+depends on the clock), a `SolverTuning`, a callback. An
 option changes the engine, then, and not only the thing it is named after. Compare
 `algorithm_route` before you put a change in time or in nodes down to the option.
 

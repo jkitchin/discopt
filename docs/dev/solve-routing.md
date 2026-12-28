@@ -45,8 +45,8 @@ The crate steps aside (`_crate_declines`, `_crate_class_of`) when
 
 - an option outside `_CRATE_HONOURS` differs from its default. The crate honours
   `time_limit`, `gap_tolerance`, `abs_gap_tolerance`, `max_nodes`, `initial_point`,
-  `warm_start`, `debug`, `threads`, `deterministic` and `sensitivity`. Any other option
-  (`solver=`, `nlp_bb`, `decomposition`, `gdp_method`, `highs_options`, `milp_backend`, a
+  `warm_start`, `debug`, `threads` and `sensitivity`. Any other option
+  (`deterministic`, whose tree the crate cannot make independent of the clock, `solver=`, `nlp_bb`, `decomposition`, `gdp_method`, `highs_options`, `milp_backend`, a
   callback, `solution_pool`, a knob of the spatial tree, ...) belongs to a Python route;
 - a `SolverTuning` of the caller is in scope;
 - the model has no objective, a row lowered with `gdp_method="simplex"`, a complementarity

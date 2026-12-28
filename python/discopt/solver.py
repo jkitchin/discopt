@@ -38286,9 +38286,13 @@ _CRATE_HONOURS = frozenset(
         "warm_start",
         # A debugger shows the solve that runs without it (#2933).
         "debug",
-        # Its MILP trees search with this many threads; ``deterministic`` searches with one.
+        # Its MILP trees search with this many threads.
         "threads",
-        "deterministic",
+        # Not ``deterministic``: the crate has no mode that makes its tree independent of
+        # the clock. Measured 2026-12-27 on nvs13 at machine load ~12, three
+        # ``deterministic=True`` solves in one process explored [17, 23, 17] nodes on the
+        # crate (4 of 6 runs of test_1236_determinism_contract disagreed) and 17 every time
+        # on the Python tree (6 of 6 agreed). Such a call runs the Python tree.
         # Work on the result, which ``Model.solve`` does after any route.
         "sensitivity",
         # Recursion guards of the Python heuristics' sub-solves, which the crate has not.
@@ -38317,9 +38321,25 @@ def _crate_declines(options: Mapping[str, Any]) -> Optional[str]:
         if value is default or (isinstance(value, (bool, int, float, str)) and value == default):
             continue
         return f"option {name}"
+    if _deterministic_active():
+        return "deterministic"
     if _solver_tuning_is_set():
         return "a tuning in scope"
     return None
+
+
+def _highs_engine_named(which: str) -> bool:
+    """Whether the engine switches name HiGHS for the class ``which`` of the crate.
+
+    ``DISCOPT_LP_ENGINE=highs``, ``DISCOPT_LP_BACKEND=highs`` (an LP) and
+    ``DISCOPT_LP_MILP_BACKEND=highs`` (an LP or a MILP, also one a lowering of logic makes)
+    are opt-ins for HiGHS, which only the Python LP / MILP routes run.
+    """
+    if which == "lp":
+        return _lp_backend() == "highs"
+    if which in ("linear", "logic"):
+        return _lp_milp_backend() == "highs"
+    return False
 
 
 def _solver_tuning_is_set() -> bool:
@@ -38438,6 +38458,8 @@ def _solve_by_crate(
         return max(0.0, float(time_limit) - (time.perf_counter() - t0))
 
     for which in _crate_class_of(model):
+        if _highs_engine_named(which):
+            continue  # the caller asked for HiGHS, an engine the crate does not have
         find = None
         if which == "spatial" and start is None and warm_start is None:
             # Once: the crate may search in turns.
