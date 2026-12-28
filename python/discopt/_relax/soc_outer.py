@@ -97,6 +97,35 @@ def soc_outer_enabled() -> bool:
     return _env_flag("DISCOPT_OA_SOC_OUTER", default=True)
 
 
+def soc_outer_route_highs_enabled() -> bool:
+    """``DISCOPT_CONVEX_ROUTE_SOC_HIGHS``: on the convex-MINLP route, run the
+    ``lp_nlp_bb`` master on HiGHS when the #2059 block is built, and on the in-house
+    lazy master otherwise (#2237).
+
+    **Graduated (default ON, #2237); ``=0`` keeps every routed model on the in-house
+    master, where the block is not built.** The route's default master is the
+    in-house one (highs-parity D3): #2237 measured a HiGHS default failing bar 2 on
+    syn/rsyn, none of which has a norm-ball row. The block is built on the HiGHS
+    master only; on the in-house master it was measured harmful (its batched search
+    finds integer points late or never on the denser master; performance-plan
+    section 135), so the master follows the model's structure, never its name. Acts
+    only when the route picked its master itself (``DISCOPT_CONVEX_ROUTE_OA_MASTER``
+    unset, no caller ``milp_solver``) and ``highspy`` imports. Evidence, flag OFF ->
+    ON, every incumbent verified, no bound past its reference:
+
+    * the 102 routed MINLPLib instances, 30 s, interleaved: 612 checks, 0 problems;
+      switched on the 6 with a ball (ball_mk2_10/30, nvs10/11/12,
+      portfol_classical050_1), certified unchanged, total wall 392.4 -> 386.2 s;
+    * the portfol family at 120 s, 2 reps: classical050_1 uncertified (fallback) ->
+      **certified on the route, 52.6 s**; robust050_34 4.4 -> 8.3 s; robust100_09
+      uncertified in both, the optimum found in both;
+    * the 47 routed syn/rsyn instances: no norm-ball row, the master never switches.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_CONVEX_ROUTE_SOC_HIGHS", default=True)
+
+
 @dataclass
 class NormBallRow:
     """``||L x + v|| <= rho``: leaves ``u_k = L_idx[k] . x + v[k]``."""

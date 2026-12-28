@@ -13056,7 +13056,11 @@ class Model:
         # a route's. ``None`` (a model in no class of the crate, or one it refuses) and an
         # option it does not honour leave the model to the Python routes of ``solve_model``.
         _crate_res: Optional[SolveResult] = None
-        from discopt.solver import _crate_declines, _solve_by_crate
+        #: A crate answer with no proof and a budget left (``_crate_left_open``): the Python
+        #: routes it does not replace yet go on, and its checked point and bound are merged
+        #: into their result below.
+        _crate_open: Optional[SolveResult] = None
+        from discopt.solver import _crate_declines, _crate_left_open, _solve_by_crate
 
         _crate_asked = {
             **kwargs,
@@ -13098,10 +13102,14 @@ class Model:
                 # Billed below with the rest of the time before ``solve_model``.
                 _ck_rust_elapsed = _crate_res.rust_time
                 _crate_res.wall_time = _crate_res.rust_time = _crate_res.python_time = 0.0
-            elif debug is not None and debug.checkpoints_seen > _seen:
+                # After ``quit`` no other route goes on.
+                _quit = debug is not None and debug.stop_requested
+                if _crate_left_open(_crate_res) and not _quit:
+                    _crate_open, _crate_res = _crate_res, None
+            if _crate_res is None and debug is not None and debug.checkpoints_seen > _seen:
                 from discopt.debug import stand_back
 
-                stand_back(debug, "no answer")
+                stand_back(debug, "no answer" if _crate_open is None else _crate_open.status)
                 debug = None
 
         # The certificate of the relaxation (``solve_by_relaxation`` above) skips
@@ -13814,6 +13822,21 @@ class Model:
             if _verify_snap is None or _verify_snap_vars is None
             else (_verify_snap[0], _verify_snap_vars, _verify_snap_logic)
         )
+        # What the crate held when it left the model open: its checked point here, its
+        # bound after the early seed below.
+        if _crate_open is not None and _crate_open.objective is not None and _crate_open.x:
+            _adopt_verified_incumbent(
+                self,
+                result,
+                float(_crate_open.objective),
+                dict(_crate_open.x),
+                abs_gap_tolerance,
+                what="Rust crate: DISCARDING its verified point",
+                issue="#2610",
+                adopted_log="Rust crate: adopted its verified point",
+                declared=_declared_snap,
+            )
+
         # --- Adopt the early primal seed over no incumbent or a worse one (#2471) #
         # The cheap pre-setup pass (``discopt._early_primal``) found a point that
         # ``verify_point`` accepted on the declared model, and the route reported no
@@ -13855,6 +13878,51 @@ class Model:
                     _ep_internal = objective_sense_sign(self) * float(_early_seed.objective)
                     _ep_led.record_offer(
                         _ep_mod.KEY, accepted=True, improved=True, obj=_ep_internal
+                    )
+
+        # --- The open crate answer's dual bound ------------------------------------ #
+        # The crate proved it over its own search; the routes after it ran on the rest of
+        # the budget. Never used to prune: it lands on a finished result. Guard 1: if it
+        # crosses an incumbent this solve found, one of the two is unsound and nothing
+        # here can tell which, so the result is left as it is and the conflict reported.
+        # Guard 2: adopted only when strictly tighter than what the routes proved.
+        if (
+            _crate_open is not None
+            and _crate_open.bound is not None
+            and isinstance(result, SolveResult)
+            and result.status != "error"
+        ):
+            from discopt.solvers._gap import (
+                bound_inversion_tolerance as _bound_inversion_tolerance,
+            )
+            from discopt.solvers._gap import reported_gap as _reported_gap
+
+            _cb = float(_crate_open.bound)
+            _s = objective_sense_sign(self)
+            _cand = _s * _cb
+            _obj = result.objective
+            _cur = result.bound
+            _inv_tol = _bound_inversion_tolerance(
+                _cand, _s * float(_obj) if _obj is not None else _cand
+            )
+            if _obj is not None and _cand - _s * float(_obj) > _inv_tol:
+                import logging as _crate_log
+
+                _crate_log.getLogger("discopt.solver").error(
+                    "Rust crate: DISCARDING its dual bound %.12g — it crosses the "
+                    "incumbent %.12g this solve found, so one of the two is unsound. "
+                    "Keeping the other routes' result unchanged. Please report this "
+                    "against #2610 with the model.",
+                    _cb,
+                    float(_obj),
+                )
+            elif _cur is None or _cand > _s * float(_cur):
+                result._set_bound(_cb, valid=True, source="bnb_tree")
+                if _obj is not None:
+                    result.gap = _reported_gap(
+                        float(_obj),
+                        _cb,
+                        abs_tol=_post_solve_abs_gap_tol(result, abs_gap_tolerance),
                     )
 
         # --- #2469: the heuristics-first point and the early trivial point --------

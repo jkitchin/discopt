@@ -9346,6 +9346,40 @@ def _model_any_node(
     return False
 
 
+def _model_contains_norm(model: Model) -> bool:
+    """True if a body contains ``||A x + b||``, written as ``norm`` or as a square root.
+
+    Smooth everywhere but where its argument vanishes, so one NLP normally solves it;
+    a minimizer on that point is the exception :func:`_convex_tangent_resolve` serves.
+    """
+    from discopt._relax.convexity import Curvature, classify_expr
+    from discopt.modeling.core import FunctionCall
+
+    def _norm_here(expr) -> bool:
+        if not isinstance(expr, FunctionCall):
+            return False
+        if expr.func_name.startswith("norm"):
+            return True
+        return expr.func_name == "sqrt" and classify_expr(expr, model) == Curvature.CONVEX
+
+    return _model_any_node(model, _norm_here)
+
+
+def _model_contains_log_sum_exp(model: Model) -> bool:
+    """True if a body contains the logarithm of a sum with an exponential in it."""
+    from discopt._relax.convexity.rules import is_log_convex_in_x
+    from discopt.modeling.core import FunctionCall
+
+    def _lse_here(expr) -> bool:
+        return (
+            isinstance(expr, FunctionCall)
+            and expr.func_name in ("log", "log2", "log10", "log1p")
+            and is_log_convex_in_x(expr.args[0], model)
+        )
+
+    return _model_any_node(model, _lse_here)
+
+
 def _convexity_rewrites(
     model: Model,
     *,
@@ -9470,6 +9504,82 @@ def _classify_model_convexity(
     return result
 
 
+#: Problem classes the convex-MINLP auto-route (#1059) considers. Discrete AND
+#: nonlinear: a MILP has nothing for a MIP-NLP decomposition to decompose, and a
+#: continuous model is already served by the convex NLP fast path in
+#: ``solve_model``. MIQP/MIQCP/MIQCQP are included because a convex quadratic
+#: MINLP is exactly the class OA/LP-NLP-BB were designed for; whether the route
+#: actually pays there is what the §5 panel measures (see #1064).
+_CONVEX_MINLP_ROUTE_CLASSES = frozenset({"miqp", "miqcp", "miqcqp", "minlp"})
+
+
+#: Options :func:`solve_model` accepts that the MIP-NLP solver family cannot
+#: honour, paired with the predicate that decides whether the caller actually
+#: set one. Single source of truth for two consumers: the ``solver="mip-nlp"``
+#: block warns about every entry it is about to drop, and the #1059 auto-route
+#: *refuses to fire at all* when any entry is set.
+#:
+#: The route needs this because "the caller expressed no preference" is a
+#: stronger condition than ``solver is None``. ``m.solve(nlp_bb=True,
+#: node_callback=cb)`` names an engine and asks to observe its nodes; silently
+#: routing it to a decomposition that does neither answers a question the caller
+#: did not ask. Under an explicit ``solver="mip-nlp"`` the same drop is the
+#: caller's own trade and only warrants a warning -- hence one table, two
+#: severities.
+_MIP_NLP_IGNORED_OPTIONS: tuple[tuple[str, Callable[[Any], bool]], ...] = (
+    ("threads", lambda v: v != 1),
+    ("deterministic", lambda v: bool(v)),
+    ("batch_size", lambda v: v != 16),
+    ("strategy", lambda v: v != "best_first"),
+    # #2732: an EMPTY dict requests nothing, under either spelling.
+    ("ipopt_options", lambda v: bool(v)),
+    ("sparse", lambda v: v is not None),
+    ("cutting_planes", lambda v: v is not False),
+    ("psd_cuts", lambda v: v is not False),
+    ("rlt_cuts", lambda v: v is not False),
+    ("rlt", lambda v: v != "auto"),
+    ("cuts", lambda v: v != "auto"),
+    ("mccormick_bounds", lambda v: v != "auto"),
+    ("decomposition", lambda v: v is not None),
+    ("lagrangian_bound", lambda v: v is not False),
+    ("lagrangian_frequency", lambda v: v != 1),
+    ("skip_convex_check", lambda v: v is not False),
+    ("nlp_bb", lambda v: v is not None),
+    ("lazy_constraints", lambda v: v is not None),
+    ("incumbent_callback", lambda v: v is not None),
+    ("node_callback", lambda v: v is not None),
+    # The family has no cut hook: a callback that came here was never called.
+    ("cut_callback", lambda v: v is not None),
+    ("presolve", lambda v: v is not True),
+    ("presolve_polynomial", lambda v: v is not False),
+    ("presolve_reverse_ad", lambda v: v is not False),
+    # PF1 (#632): default is now 1; treat only an override as caller intent, so
+    # a default solve on the mip-nlp path stays quiet and stays routable.
+    ("in_tree_presolve_stride", lambda v: v != 1),
+    ("eigenvalue_root_bound", lambda v: v is not False),
+    ("subnlp_enabled", lambda v: v is not True),
+    ("subnlp_backend", lambda v: v != "auto"),
+    ("subnlp_frequency", lambda v: v != 20),
+    ("subnlp_max_calls", lambda v: v != 200),
+    ("subnlp_options", lambda v: v is not None),
+    ("root_cut_rounds", lambda v: v is not None),
+    ("root_cut_max", lambda v: v is not None),
+    # ``abs_gap_tolerance`` is NOT listed (#2730). #1323 listed it because every
+    # method in the family converged on the relative gap alone; ``oa``, ``ecp``
+    # and ``lp_nlp_bb`` now read the request in every stopping test
+    # (``_gap.requested_abs_gap``), and the auto-route picks only those. The
+    # methods and masters that still cannot honour it are named by
+    # ``_mip_nlp_abs_gap_unhonoured``, which the explicit ``solver="mip-nlp"``
+    # path warns with, as #1323 requires.
+    # A native GDP method (``gdp_method="loa"``, ...) names an engine, like
+    # ``nlp_bb=``. The family refuses it outright (solve-routing §4 rule 1), so
+    # auto-routing such a call raised a conflict the caller never created: every
+    # convexity-certified model with ``gdp_method="loa"`` and no ``solver=`` was
+    # rejected. Listed here, the route declines and the native engine runs.
+    ("gdp_method", lambda v: v in NATIVE_GDP_METHODS),
+)
+
+
 _RETIRED_RELAXATION_DOC = "docs/dev/nlp-mccormick-route-retirement.md"
 
 
@@ -9568,6 +9678,204 @@ def _mip_nlp_abs_gap_unhonoured(
         return True
     profile = mip_nlp_kwargs.get("mip_nlp_profile", "default")
     return profile not in (None, "default")
+
+
+def _mip_nlp_ignored_options(values: Mapping[str, Any]) -> list[str]:
+    """Which of ``values`` would the MIP-NLP family silently drop?
+
+    ``values`` maps option name -> the value the caller passed to
+    :func:`solve_model`. Names absent from the mapping are not consulted, so a
+    caller can ask about a subset.
+    """
+    return [
+        name for name, is_set in _MIP_NLP_IGNORED_OPTIONS if name in values and is_set(values[name])
+    ]
+
+
+def _convex_minlp_route_enabled() -> bool:
+    """Is the #1059 convexity-certified MINLP auto-route switched on?
+
+    **Default ON since the #1059 graduation panel.** Routing a model to a
+    different algorithm is bound-changing under CLAUDE.md §5 regime 2, so it
+    shipped default-OFF until a corpus-wide differential panel cleared both
+    bars. It did, over 75 instances at a 60 s limit -- the in-repo MINLPLib
+    corpus plus a ``syn``/``rsyn`` supplement, because the in-repo corpus holds
+    exactly one ``syn`` instance and no ``rsyn``, i.e. it does not exercise the
+    class the route exists for. Control arm = the shipping default; test arm =
+    the shipping default plus the route:
+
+    ==========================  ==================
+    criterion                   result
+    ==========================  ==================
+    unsound bounds                               0
+    certification regressions                    0
+    dual bound tighter / looser              8 / 3
+    nodes fewer / more                      27 / 1
+    incumbent gained / lost                  2 / 0
+    objective better / worse                 6 / 2
+    total wall OFF / ON            1561.6 / 1469.6
+    ==========================  ==================
+
+    Cert-clean AND net-positive, so it graduates. The wins are not marginal:
+    ``rsyn0805m`` 1206.21 -> 1296.1206 (the oracle optimum), ``syn15m03m``
+    2035.37 -> 3850.1818 (optimum 3850.181775), ``syn20m02m`` 636.72 ->
+    1752.1332 (optimum 1752.133203), and new incumbents on ``squfl020-150`` and
+    ``squfl025-040``, which had returned nothing at all after 600 s (#1064).
+
+    All three "looser bound" rows were ``squfl``, and all three were the merge
+    discarding the fallback's tighter-but-uncertified bound -- fixed separately
+    in :func:`_merge_route_and_fallback` (``squfl025-040``: 76.87 -> 127.07),
+    so the graduated configuration is strictly better on that column than the
+    panel that cleared it.
+
+    ``DISCOPT_CONVEX_MINLP_ROUTE=0`` is the opt-out, and the spatial
+    branch-and-bound path is left untouched beneath it either way. Read per
+    call, not cached at import, so a test can flip it without reloading the
+    module.
+    """
+    raw = os.environ.get("DISCOPT_CONVEX_MINLP_ROUTE")
+    if raw is None:
+        return True
+    return raw.strip() != "0"
+
+
+def _convex_route_oa_master() -> str:
+    """The MILP engine for the routed OA master: ``"simplex"`` (default) or ``"highs"``.
+
+    ``DISCOPT_CONVEX_ROUTE_OA_MASTER`` decides: unset (or blank, per
+    :func:`_env_selector`) or ``simplex`` is the in-house lazy master
+    (``milp_simplex.solve_milp_with_lazy_cuts``); ``highs`` is the HiGHS
+    separate-and-restart master (``milp_highs.solve_milp_with_lazy_cuts``; needs
+    ``highspy`` and raises :class:`~discopt._optional_highs.MissingHighsError`
+    without it). Any other value raises: ``auto`` was retired on 2026-10-04 and stays
+    retired, so a typo cannot run an engine nobody asked for. ``DISCOPT_LP_ENGINE``
+    does not govern this master, as it does not govern the decomposition masters.
+
+    **``=highs`` is a documented opt-in (CLAUDE.md §5), not a stalled graduation.**
+    Why it is not the default: #2237 measured a HiGHS default against the in-house
+    master on the 47 routed syn/rsyn MINLPLib instances (30 s, three arms rotated per
+    instance, load 5-10; 156 bound checks, 0 violations) and it failed bar 2:
+    certified 31 (in-house) / 32 (HiGHS with SCIP) / 30 (HiGHS without SCIP), total
+    wall 537 / 624 / 640 s; without SCIP it loses the certificate on
+    ``rsyn0805m02m`` (in-house 13.4 s, HiGHS uncertified at 30 s, reproduced), and
+    the HiGHS master is 2-4x slower on small certifying instances (``syn40m03m``
+    20.2 s vs 8.2 s, ``syn40m02m`` 10.8 vs 2.7). What would change the default: a
+    panel where the HiGHS master is at or ahead of the in-house one on syn/rsyn. The
+    record is ``docs/dev/highs-parity-plan.md`` (D3, #2237) and
+    ``docs/dev/flag-retirement-audit.md``.
+
+    **The #2059 SOC outer block is the structural exception (#2237).** It is built
+    on the HiGHS master only: carried to the in-house master it was measured harmful
+    (performance-plan section 135; ``DISCOPT_OA_SOC_OUTER_INHOUSE`` retired). So with
+    this selector unset the route asks ``solve_lp_nlp_bb`` (``soc_outer_master``) to
+    move the master to HiGHS for a model the block applies to, which is decided after
+    the decomposition and named in the result's ``master=`` label
+    (``DISCOPT_CONVEX_ROUTE_SOC_HIGHS``, default ON; ``portfol_classical050_1``
+    certifies on the route in 52.6 s where the in-house master fell back uncertified
+    at 120 s). An explicit ``=simplex`` or ``milp_solver=`` is never switched.
+
+    History: HiGHS was the default from performance-plan §25.13 (``auto``, the
+    in-house master of #1141, retired 2026-10-04 after losing or tying HiGHS on every
+    panel then measured) until highs-parity D3 (2026-11-07, PR #2196) made the
+    in-house master the default with the three D3 levers on (P5.1 panels in
+    ``docs/dev/data/highs-parity/p5.1/d3_up_*``). #2237 re-measured a HiGHS default
+    with the SOC block in play and kept D3 (numbers above), then moved only the
+    models the block applies to.
+
+    The master's bound is HiGHS's ``mip_dual_bound``, never its incumbent
+    (``milp_highs``), and OA reads only ``master_result.bound``. Re-read on every
+    call so tests and panels can flip it in-process.
+    """
+    val = _env_selector("DISCOPT_CONVEX_ROUTE_OA_MASTER")
+    if val is None or val == "simplex":
+        return "simplex"
+    if val != "highs":
+        raise ValueError(
+            f"DISCOPT_CONVEX_ROUTE_OA_MASTER={val!r}: the routed OA master is 'simplex' "
+            "(the in-house lazy master, the default) or 'highs'. 'auto' stays retired. "
+            "To keep a convex MINLP off this route, set DISCOPT_CONVEX_MINLP_ROUTE=0."
+        )
+    from discopt.solvers.lp_milp_highs import require_highspy
+
+    require_highspy()
+    return "highs"
+
+
+def _convex_route_requires_syntactic_objective() -> bool:
+    """``DISCOPT_CONVEX_ROUTE_SYNTACTIC_OBJECTIVE``: route to OA only when the
+    objective is convex by the syntactic rules (default ON, ``=0`` opts out).
+
+    See :func:`_objective_syntactically_convex` for the measurement.
+    """
+    return os.environ.get("DISCOPT_CONVEX_ROUTE_SYNTACTIC_OBJECTIVE", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _objective_syntactically_convex(model: Model) -> bool:
+    """Is the objective convex by the syntactic rules alone, without the
+    interval-Hessian certificate or the exact-QP route (#1352)?
+
+    The route's own convexity test (:func:`_classify_model_convexity`) accepts
+    the certificate, which is what proves a PSD quadratic written with
+    ``dm.sum`` convex. On that class OA is correct but slower than the default
+    path: on 24 seeded ``dm.sum`` cardinality-Markowitz models, routing them to
+    OA took 50.0 s total wall against 23.9 s on the default path (interleaved
+    panel, docs/dev/performance-plan.md §73). The route therefore also requires
+    a syntactically convex objective; opt out with
+    ``DISCOPT_CONVEX_ROUTE_SYNTACTIC_OBJECTIVE=0``. Explicit OA
+    (``solve_oa``/``mip_nlp_method``) is unaffected and certifies these models.
+
+    A classification failure refuses the route (the sound default path).
+    """
+    try:
+        from discopt._relax.convexity import classify_oa_cut_convexity
+
+        return bool(classify_oa_cut_convexity(model, use_certificate=False).objective_is_convex)
+    except Exception as exc:  # noqa: BLE001 - classification failure => stay put
+        # #1520: kept as a sound fallback (refusing the route keeps the default).
+        _warn_fallback_once(
+            "convex-MINLP route: objective convexity", exc, "not routing to convex MINLP"
+        )
+        return False
+
+
+def _exact_milp_full_budget(model: Model, deadline: Optional[float]) -> bool:
+    """Whether *model* is solved as an exact pure MILP (#187), so ``Model.solve`` must
+    not withhold the #844 no-incumbent reserve from it (#2795).
+
+    The reserve pays for an LP-per-node B&B that branches on integer products. A linear
+    integer model was already exempt, because that fallback is weaker than the MILP
+    engine it takes 35 % of the budget from; a model whose products all linearize
+    exactly is the same case, one reformulation later. Measured at ``time_limit=30``:
+    graphpart_3pm-0344-0344 stopped at 19.5 s holding the optimum and bound -53, and the
+    re-entry that spent the rest restarted from the root and reached only -55.
+
+    The probe is the one ``solve_model`` asks (cached on the model), so this moves its
+    cost rather than adding to it. ``deadline`` is an absolute ``perf_counter`` time; a
+    probe it stops answers "no". ``DISCOPT_EXACT_MILP_FULL_BUDGET=0`` restores the
+    reserve on these models, for an A/B."""
+    raw = os.environ.get("DISCOPT_EXACT_MILP_FULL_BUDGET", "1").strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        return False
+    if raw not in ("1", "true", "yes", "on", ""):
+        raise ValueError(
+            f"DISCOPT_EXACT_MILP_FULL_BUDGET={raw!r} is not recognized (expected 1 or 0)"
+        )
+    from discopt._relax.binary_multilinear_reform import has_binary_multilinear_work
+    from discopt._relax.finite_domain_substitution import has_finite_domain_work
+    from discopt._relax.presolve_deadline import WalkDeadlineReached
+
+    abort = deadline if deadline is not None else getattr(model, "_solve_deadline", None)
+    try:
+        if not (has_binary_multilinear_work(model, abort) or has_finite_domain_work(model, abort)):
+            return False
+        return _exact_binary_multilinear_milp(model, deadline=deadline) is not None
+    except WalkDeadlineReached:
+        return False
 
 
 def _no_nonlinear_terms(model: Model, abort_deadline: Optional[float] = None) -> bool:
@@ -9670,6 +9978,685 @@ def _exact_binary_multilinear_milp(
     return result
 
 
+def _convex_route_exact_milp_first_enabled() -> bool:
+    """``DISCOPT_CONVEX_ROUTE_EXACT_MILP_FIRST`` (#2487, default ON).
+
+    A convex model whose every nonlinear term is a product or power of
+    binary-valued (or fixed) columns has an exact pure-MILP linearization (#187).
+    The convex-MINLP auto-route used to claim such a model before the
+    linearization was asked, and solved it by LP/NLP-BB, where the fixed NLP at an
+    integer point is only a yes/no evaluation of that point. ON, the route steps
+    aside and the model is solved as the exact MILP. ``=0`` restores the old
+    routing, kept so the two can be A/B'd. Panel: ``performance-plan.md`` section
+    140."""
+    return os.environ.get("DISCOPT_CONVEX_ROUTE_EXACT_MILP_FIRST", "1") != "0"
+
+
+def _warn_convex_route_declined_for_nlp_options(caller_set: list[str], model) -> None:
+    """Say so when NLP options keep a convex MINLP off the #1059 route (#2584).
+
+    The MIP-NLP family runs its NLP subproblems at its own options, so a caller's
+    ``ipopt_options`` / ``pounce_options`` keeps the model on NLP branch-and-bound,
+    which honours them. That is the right call, but nothing said it: the route
+    label read ``nlp-bb ... (convex MINLP, auto-selected)``. Measured on the
+    in-repo ``fac2`` with ``pounce_options={"tol": 1e-9, "constr_viol_tol": 1e-9}``
+    (the #2584 panel, 30 s): ``feasible``, uncertified, in 4.5 s, against
+    ``optimal`` and certified in 1.6 s on the convex route without the options. A
+    GAMS ``discopt.opt`` carrying ``tol`` triggers it. Silent when the model would
+    not have been routed anyway, and for the other options in the list, which
+    name an engine (``nlp_bb=True``, ``strategy``, a callback) and so already are
+    the caller's choice of route.
+    """
+    if "ipopt_options" not in caller_set:
+        return
+    if _convex_minlp_auto_route(model)[0] is None:
+        return
+    import warnings
+
+    warnings.warn(
+        "ipopt_options/pounce_options keep this convexity-certified MINLP off the "
+        "MIP-NLP route (#1059), whose NLP subproblems run at their own options; it is "
+        "solved by NLP branch-and-bound, which honours them but may not certify the "
+        "global optimum the MIP-NLP route would. Drop the NLP options to use that "
+        "route, or pass solver='mip-nlp' to use it with the options ignored.",
+        stacklevel=3,
+    )
+
+
+def _convex_minlp_auto_route(model: Model) -> tuple[Optional[str], str, dict[str, Any]]:
+    """Decide whether ``model`` should be solved by the MIP-NLP family (#1059).
+
+    Returns ``(method, reason, options)`` where ``method`` is the
+    ``mip_nlp_method`` to use, or ``None`` to leave the model on the default
+    spatial/NLP branch-and-bound, and ``options`` are the extra MIP-NLP kwargs the
+    route picked with it (empty when there are none). ``reason`` always explains
+    the verdict and is surfaced on ``SolveResult.algorithm_route`` so the decision
+    is never invisible.
+
+    Why this exists: discopt certifies models like the MINLPLib ``syn``/``rsyn``
+    family fully convex at the root in hundredths of a second (286/286
+    constraints on ``rsyn0805m``) and then discards the certificate, because
+    ``solver="mip-nlp"`` is reachable only through an explicit kwarg. The
+    default solve therefore runs the *spatial global* algorithm on a convex
+    MINLP — sound, but with a near-vacuous factorable relaxation (root bound
+    1833.9 against an optimum of 67.71 on ``syn40m``, 27x). Measured at 60 s per
+    instance, only the algorithm changed:
+
+    ==============  ======================  ====================
+    instance        default spatial path    ``mip_nlp_method="oa"``
+    ==============  ======================  ====================
+    ``rsyn0805m``   feasible, 13.9% off     optimal, 9.8 s
+    ``syn40m``      feasible, 51.0% off     optimal, 59.2 s
+    ``syn20m02m``   feasible, 63.7% off     optimal, 23.5 s
+    ==============  ======================  ====================
+
+    The target used to be ``"oa"``, "because ``lp_nlp_bb`` hard-requires a Gurobi
+    license — see #1060, which must land before that becomes selectable
+    automatically". #1060 landed on 2026-08-20 and brought a free HiGHS master
+    with it, so that reason expired and the target moved to ``lp_nlp_bb``.
+    Measured 2026-08-29 at the default 60 s on the #1066 rows the ``"oa"`` target
+    did not close, reference optimum in brackets:
+
+    ==========================  =====================  ========================
+    instance                    ``"oa"``               ``lp_nlp_bb``
+    ==========================  =====================  ========================
+    ``rsyn0830m`` [510.072]     feasible, 60.2 s       **optimal, 4.9 s**
+    ``rsyn0840m`` [325.555]     feasible, 62.7 s       **optimal, 8.4 s**
+    ``rsyn0820m02m`` [1092.09]  feasible 102% off      **optimal, 39.3 s**
+    ==========================  =====================  ========================
+
+    **The target is back to ``"oa"`` (#1141, 2026-08-31).** Between 2026-08-29
+    and 2026-08-31 this route pinned ``{"milp_solver": "highs"}``. That was wrong
+    on **policy**: HiGHS is an opt-in optional dependency and the default route
+    must never depend on one. :func:`_resolve_lp_nlp_bb_backend` says so in as
+    many words -- ``"auto"`` deliberately does not pick HiGHS, "routing it there
+    would make the default depend on an optional package" -- and this function
+    overrode it from above. The visible symptom: the default *algorithm* for a
+    whole problem class changed with whether ``highspy`` happened to be
+    installed, with a silent fall back to ``"oa"`` when it was not.
+
+    Which discopt-native target replaces it was decided by measurement, not by
+    reverting. Five arms on the 26 instances this router actually diverts, plain
+    ``solve(time_limit=30)`` with no kwargs so the progress guard, the budget
+    reserve and the spatial fallback all participate, interleaved per instance,
+    215 soundness checks / 0 violations (``scratchpad/1141/panel_route_default.py``;
+    ``docs/dev/performance-plan.md`` §25.11):
+
+    =========================  ============  ==========  ==========
+    arm                        certificates  incumbents  total wall
+    =========================  ============  ==========  ==========
+    ``pre`` (route -> highs)   26            26          35.6 s
+    ``lp_nlp_bb`` in-house     23            25          174.2 s
+    ...same, guard off         24            25          162.3 s
+    **``oa``**                 **24**        **26**      118.7 s
+    ...in-house, no reserve    20            25          200.7 s
+    =========================  ============  ==========  ==========
+
+    ``"oa"`` is the best target available without an optional dependency: it
+    loses two certificates against the HiGHS route (``clay0303hfsg``, ``tls2``)
+    and **no incumbent at all**, where every ``lp_nlp_bb`` variant loses more of
+    both. It is also exactly what an install *without* ``highspy`` already got,
+    so for the default install this is a no-op; only callers who had ``highspy``
+    present are affected, and ``mip_nlp_method="lp_nlp_bb", milp_solver="highs"``
+    opts them straight back in.
+
+    Two things this measurement overturned, recorded because both were published
+    first (CLAUDE.md §11). A master-only panel had ranked ``"oa"`` **worst** of
+    the native options; running the same instances end to end through the route
+    inverts it, because the #1066 guard's ``master_checkin_deadline`` limb was
+    built for ``"oa"``, while ``lp_nlp_bb`` on the in-house master is truncated by
+    a budget policy calibrated on a master that certified in a fraction of it.
+    And the hypothesis that the fixed 50% fallback *reserve* was the binding
+    constraint is **falsified**: removing it entirely is the worst arm of the
+    five (20 certificates), because the spatial fallback rescues rows rather than
+    stealing from them.
+
+    **The master engine moved to HiGHS (2026-10-04)** -- the target is still
+    ``"oa"``; only ``milp_solver`` changed. #1141's policy reason expired when
+    #1229 made ``highspy`` a core dependency; see :func:`_convex_route_oa_master`
+    for the panel that retired the in-house master.
+
+    **The target moved to ``lp_nlp_bb`` (#1658, 2026-10-06).** Both of #1141's
+    reasons for ``"oa"`` have expired: HiGHS is a core dependency, and the
+    ``lp_nlp_bb`` deficit #1141 measured was on the in-house master. Three
+    LP/NLP-BB defects were fixed on the way: stale-tree offers judged by the
+    HiGHS lazy master, absolute violation tests on scaled rows, and unverified
+    fixed-NLP incumbents (``docs/dev/performance-plan.md`` §76.1-76.3). Panel
+    (§76.4): plain ``solve(time_limit=30)``, arms interleaved, the 26 in-repo
+    instances the router diverts at row-scale spans 0/3/6 plus 16 #1658
+    portfolios, 498 bound checks / 0 violations: ``lp_nlp_bb`` 92/94 optimal, 10
+    fallbacks, 339.5 s; ``"oa"`` 91/94, 22 fallbacks, 342.0 s; no certificate
+    lost. ``DISCOPT_CONVEX_ROUTE_METHOD=oa`` restores the old target.
+
+    Every gate below is a *refusal* to route: an unknown convexity verdict, a
+    nonconvex model, a missing MILP backend, or an opaque ``dm.custom`` body all
+    leave the model on the sound default path. The route never fires on a model
+    whose convexity is merely unproven.
+    """
+    if not _convex_minlp_route_enabled():
+        return None, "disabled (DISCOPT_CONVEX_MINLP_ROUTE unset)", {}
+
+    if _is_pure_continuous(model):
+        # A convex *continuous* model is already served by solve_model's convex
+        # NLP fast path; there is no integrality for a decomposition to exploit.
+        return None, "not routed: model is pure continuous", {}
+
+    if _model_contains_custom_call(model):
+        # dm.custom is an opaque AD-only callable; the MILP master cannot
+        # linearize what it cannot read.
+        return None, "not routed: model contains an opaque dm.custom body", {}
+
+    # #2833: the walks below visit every node of the model, seconds on a large one, so
+    # they stop at the solve's deadline (``None`` outside a solve). An unfinished walk
+    # is not an answer: the route declines.
+    from discopt._relax.presolve_deadline import WalkDeadlineReached
+
+    abort = getattr(model, "_solve_deadline", None)
+    try:
+        nonsmooth = _model_contains_nonsmooth_node(model, abort)
+    except WalkDeadlineReached:
+        return None, "not routed: the time limit ran out in the nonsmooth-node scan", {}
+    if nonsmooth:
+        # #1297: OA's convergence proof needs differentiable rows. At an abs/min/
+        # max kink the tangent is one subgradient, the master re-proposes the same
+        # assignment, and the route never certifies (measured: 40+ iterations at a
+        # fixed UB on a 3-row max model). The spatial B&B relaxes these nodes
+        # exactly and certifies the same models in ~1.5 s.
+        return None, "not routed: model contains a nonsmooth abs/min/max node", {}
+
+    # #1520: no ``except``. ``classify_problem`` already falls back to the
+    # always-valid NLP/MINLP class internally; a raise is a defect.
+    from discopt._relax.problem_classifier import ProblemClass, classify_problem
+
+    problem_class = classify_problem(model)
+
+    if not isinstance(problem_class, ProblemClass):  # pragma: no cover - defensive
+        return None, "not routed: problem classification returned an unknown value", {}
+    if problem_class.value not in _CONVEX_MINLP_ROUTE_CLASSES:
+        return None, f"not routed: problem class {problem_class.value} is not a discrete NLP", {}
+
+    if _convex_route_exact_milp_first_enabled():
+        from discopt._relax.binary_multilinear_reform import has_binary_multilinear_work
+        from discopt._relax.finite_domain_substitution import has_finite_domain_work
+
+        try:
+            exact = (
+                has_binary_multilinear_work(model, abort) or has_finite_domain_work(model, abort)
+            ) and _exact_binary_multilinear_milp(model) is not None
+        except WalkDeadlineReached:
+            return (
+                None,
+                "not routed: the time limit ran out in the exact pure-MILP probe "
+                "(binary multilinear, #187)",
+                {},
+            )
+        if exact:
+            return (
+                None,
+                "not routed: the model has an exact pure-MILP linearization (binary "
+                "multilinear, #187); DISCOPT_CONVEX_ROUTE_EXACT_MILP_FIRST=0 routes it here",
+                {},
+            )
+
+    known, is_convex, _mask = _classify_model_convexity(
+        model, failure_label="convex-MINLP route convexity detection failed"
+    )
+    if not known:
+        return None, "not routed: model convexity is unproven", {}
+    if not is_convex:
+        return None, "not routed: model is not convex", {}
+
+    if _convex_route_requires_syntactic_objective() and not _objective_syntactically_convex(model):
+        return (
+            None,
+            "not routed: objective convexity is proven only by the numerical certificate (#1352)",
+            {},
+        )
+
+    # The OA master is a MILP. Refuse to route when no MILP backend can be
+    # loaded rather than routing into an import error (CLAUDE.md §3: a loud
+    # refusal beats a silent approximation, and staying on B&B is the sound
+    # answer here, not an approximation at all).
+    #
+    # This asks the selector the question directly. It used to `import highspy`,
+    # which was the wrong instrument: `get_milp_solver("auto")` has not touched
+    # highspy since #356, so the gate tested a package the master would never
+    # load. It happened to be conservative (a refusal, never a false route), but
+    # it refused on machines whose master was perfectly available and routed on
+    # machines whose master was not.
+    try:
+        from discopt.solvers.lp_backend import get_milp_solver
+
+        get_milp_solver()
+    except ImportError:
+        return None, "not routed: no MILP backend available for the OA master", {}
+
+    # Not a capability probe: a missing highspy raises there (a broken install,
+    # since #1229), and it never silently changes the algorithm -- the #1141
+    # defect.
+    master = _convex_route_oa_master()
+    method = _convex_route_method()
+    route_options: dict[str, Any] = {"milp_solver": master}
+    if method == "lp_nlp_bb" and _env_selector("DISCOPT_CONVEX_ROUTE_OA_MASTER") is None:
+        from discopt._optional_highs import highs_available
+        from discopt._relax.soc_outer import soc_outer_route_highs_enabled
+
+        if soc_outer_route_highs_enabled() and highs_available():
+            # #2237: the master is still the in-house one; ``solve_lp_nlp_bb``
+            # moves it to HiGHS only if the #2059 block is built, and its trace
+            # names the master that ran, which relabels this reason (#2301). No
+            # default path needs HiGHS: without ``highspy`` nothing is asked.
+            route_options["soc_outer_master"] = "highs"
+    return (
+        method,
+        (
+            f"mip-nlp/{method}: {problem_class.value} certified convex at the root "
+            f"(DISCOPT_CONVEX_MINLP_ROUTE; master={master})"
+        ),
+        route_options,
+    )
+
+
+def _relabel_convex_route_master(reason: str, engine: Any) -> str:
+    """Rewrite the ``master=<engine>`` suffix of a convex-route reason (#2301).
+
+    :func:`_convex_minlp_auto_route` labels the reason with the master *it* picked
+    (``DISCOPT_CONVEX_ROUTE_OA_MASTER``), but ``solve_model`` merges the route's
+    options with ``setdefault``, so an explicit ``milp_solver=`` runs instead. The
+    label must name the engine that ran -- ``algorithm_route`` is what callers and
+    benchmark scripts read to tell which master produced a number. Raises when the
+    suffix is missing: a reason this helper cannot relabel is a format drift that
+    would otherwise silently leave a wrong label in place.
+    """
+    head, sep, tail = reason.rpartition("master=")
+    if not sep or not tail.endswith(")") or ")" in tail[:-1]:
+        raise ValueError(f"convex-route reason has no trailing 'master=...)': {reason!r}")
+    label = str(engine).strip().lower() if engine is not None else "auto"
+    return f"{head}master={label or 'auto'})"
+
+
+#: The MIP-NLP methods the convex-MINLP route may target (#1658).
+_CONVEX_ROUTE_METHODS = ("oa", "lp_nlp_bb")
+
+
+def _convex_route_method() -> str:
+    """The convex-MINLP route's MIP-NLP method (``DISCOPT_CONVEX_ROUTE_METHOD``).
+
+    See ``docs/dev/performance-plan.md`` §76 for the panel this default rests on.
+    Any value outside :data:`_CONVEX_ROUTE_METHODS` raises rather than being
+    silently replaced: a typo must not run an algorithm nobody asked for.
+    """
+    raw = os.environ.get("DISCOPT_CONVEX_ROUTE_METHOD", "lp_nlp_bb").strip().lower()
+    if raw not in _CONVEX_ROUTE_METHODS:
+        raise ValueError(
+            f"DISCOPT_CONVEX_ROUTE_METHOD={raw!r} is not one of {_CONVEX_ROUTE_METHODS}"
+        )
+    return raw
+
+
+def _convex_kernel_defers_to_route_enabled() -> bool:
+    """``DISCOPT_CONVEX_KERNEL_DEFER_TO_ROUTE`` opt-out (default-ON, #1624).
+
+    ``Model.solve`` runs the native convex kernel *before* ``solve_model``, with
+    ``min(time_limit, DISCOPT_CONVEX_KERNEL_BUDGET)`` -- the whole budget for any
+    ``time_limit <= 120``. On a model the #1059 convex-MINLP router would divert,
+    a kernel that cannot certify therefore leaves ``solve_model`` ~0 s; the
+    router's convexity proof then hits an expired deadline and the route never
+    fires. On MINLPLib ``syn``/``rsyn`` that left 30 of 51 instances with no
+    incumbent at all, where the route finds one on every instance.
+
+    With this on, the kernel stands aside for any model the router would divert
+    (see :func:`_convex_route_preempts_kernel`); models the router declines keep
+    the kernel attempt exactly as before. ``=0`` restores the old order.
+    Graduated on introduction on the #1624 panel (see the PR), which measured the
+    routed, kernel-eligible models flag-ON vs flag-OFF.
+    """
+    return os.environ.get("DISCOPT_CONVEX_KERNEL_DEFER_TO_ROUTE", "1") not in (
+        "0",
+        "",
+        "false",
+        "False",
+    )
+
+
+def _convex_route_preempts_kernel(
+    model: Model, option_values: Mapping[str, Any], time_limit: Optional[float] = None
+) -> Optional[str]:
+    """The route reason when ``solve_model`` would divert ``model`` (#1624), else None.
+
+    ``option_values`` are the caller's options as ``Model.solve`` received them;
+    any option the MIP-NLP family would drop makes ``solve_model`` refuse the
+    route, so it refuses the deferral too and the kernel runs as before.
+
+    The router is the same function ``solve_model`` consults. It runs here on the
+    declared model, before ``solve_model``'s declared-bound tightening; a verdict
+    that differs there costs the kernel attempt, never soundness, because the
+    kernel's result is only ever used when certified.
+
+    A raise inside the router is a defect, not a verdict: it is logged loudly and
+    the kernel runs (the pre-#1624 order), rather than skipping the kernel on the
+    strength of a check that did not complete.
+
+    ``time_limit`` is the caller's. The router's convexity classification is held
+    to the budget ``solve_model`` would give it (``min(max(0.2*T, 0.5), 20)`` s and
+    the ``T`` deadline), so the probe cannot overrun ``time_limit`` on its default
+    15 s cap nor prove a verdict ``solve_model``'s own, shorter classification
+    could not reach (review of #1650). The model's budget, deadline and
+    classification memo are restored, so the probe leaves no trace on what follows.
+    """
+    if not _convex_kernel_defers_to_route_enabled():
+        return None
+    if _mip_nlp_ignored_options(option_values):
+        return None
+    if _convex_minlp_route_enabled():
+        # #1658 review B3: a misconfigured route is the caller's error, not a
+        # router defect. Read both settings before the ``except`` below, which
+        # would otherwise log ``DISCOPT_CONVEX_ROUTE_METHOD=ecp`` (or a retired
+        # ``DISCOPT_CONVEX_ROUTE_OA_MASTER``) as a fallback, run the kernel, and
+        # answer ``optimal`` -- while the same setting raises on any model the
+        # kernel does not take.
+        _convex_route_method()
+        _convex_route_oa_master()
+    saved = {
+        a: getattr(model, a, _PROBE_UNSET)
+        for a in (
+            "_convexity_time_budget",
+            "_solve_deadline",
+            # A classification abandoned under the probe's clamp is memoized as
+            # convexity-unknown; it must not outlive the probe.
+            "_convexity_classification_cache",
+        )
+    }
+    if time_limit is not None:
+        model._convexity_time_budget = min(max(0.2 * float(time_limit), 0.5), 20.0)
+        model._solve_deadline = time.perf_counter() + float(time_limit)
+    try:
+        # #2892: this probe runs before ``solve_model``'s ``_scoped_deep_recursion``,
+        # so a deep expression needs the same headroom here. On ibs2 the objective's
+        # convexity walk raised ``RecursionError``, which reads as "not proven convex":
+        # the kernel was not deferred, took the whole time limit and solved no node.
+        method, reason, _opts = _run_deep_if_needed(model, lambda: _convex_minlp_auto_route(model))
+    except Exception as exc:  # noqa: BLE001 - logged; falls back to the old order
+        _warn_fallback_once(
+            "convex kernel: route pre-check", exc, "running the convex kernel first"
+        )
+        return None
+    finally:
+        for a, v in saved.items():
+            if v is _PROBE_UNSET:
+                if hasattr(model, a):
+                    delattr(model, a)
+            else:
+                setattr(model, a, v)
+    return reason if method is not None else None
+
+
+_PROBE_UNSET = object()
+
+
+#: Fraction of the caller's time limit at which the #1059 auto-route is judged.
+#: Under the #1066 guard (:class:`_RouteProgressGuard`) this is the *checkpoint*
+#: -- the route is untouched before it and must show progress after it. With
+#: ``DISCOPT_CONVEX_ROUTE_GUARD=0``, or for a routed method that carries no
+#: ``termination_hook``, it is the older hard wall it was introduced as.
+#:
+#: The paragraph below is the #1059 rationale, kept because it still explains
+#: why the route is judged at all. Its ``alan`` evidence has since expired:
+#: measured 2026-08-21, ``alan``'s OA arm returns in **0.5 s** with
+#: ``bound=None``, not after the whole budget. And its claim that the class the
+#: route exists for "certifies well inside" the split is what #1066 falsified --
+#: ``syn40m`` certifies at 43.5 s of 60, i.e. outside it, which is why the wall
+#: became a progress test rather than a bigger fraction.
+#:
+#: Original #1059 rationale -- the §5 graduation panel measured the failure this
+#: bounds:
+#: on ``alan`` (a 9-variable convex MIQP) the routed OA path burned the ENTIRE
+#: 180 s budget and returned an uncertified 3.000, where the default spatial path
+#: certifies 2.925 in 0.18 s -- reproducibly, 3/3 reps. Handing OA the whole
+#: budget leaves nothing to recover with, so the route is budgeted and the
+#: remainder is reserved for the path that is known to certify. Half is the split
+#: because the same panel's Arm B -- the ``syn``/``rsyn`` class the route exists
+#: for -- certifies through OA well inside it (``syn40m`` 59.2 s, ``syn20m02m``
+#: 23.5 s, ``rsyn0805m`` 9.8 s, all measured at a 60 s limit).
+_CONVEX_ROUTE_BUDGET_FRACTION = 0.5
+
+#: Below this many seconds a fallback solve cannot do anything useful, so the
+#: routed (uncertified) result is returned as-is rather than being replaced by a
+#: fallback that is itself out of time.
+_CONVEX_ROUTE_FALLBACK_FLOOR_S = 1.0
+
+#: How much the routed solve's relative gap must shrink across one look-back
+#: window for the route to keep running past the checkpoint (#1066).
+_CONVEX_ROUTE_MIN_GAP_IMPROVEMENT = 0.25
+
+#: That look-back window, as a fraction of the checkpoint.
+_CONVEX_ROUTE_PROGRESS_WINDOW_FRACTION = 0.5
+
+#: #2013: the dual bound is *stalled* across the look-back window when it moved by
+#: no more than this fraction of the route's current absolute gap. Scale-free on
+#: purpose: what matters is whether the bound is closing the gap the certificate
+#: needs closed, not its movement in the model's units. Measured on
+#: ``cvxnonsep_pcon30`` (30 s): the master's dual bound moves < 1e-7 over 20 s
+#: against an absolute gap of ~0.2 -- six orders of magnitude below this.
+_CONVEX_ROUTE_BOUND_STALL_FRACTION = 1e-3
+
+#: #1143: the *decision point*, as a fraction of the caller's limit, used instead
+#: of :data:`_CONVEX_ROUTE_BUDGET_FRACTION` when the early-decision policy is on.
+#:
+#: 0.10 is measured, not chosen. Across 24 classified instances the route either
+#: certifies FAST or not at all: every one of the 19 rows it certifies it certifies
+#: within 2.96 s of a 60 s limit (``syn20m02m`` 2.91 s is the slowest; ``syn40m``
+#: 2.05 s, ``syn15m03m`` 0.90 s, ``rsyn0805m`` 0.82 s), while every abstain costs
+#: >= 28 s. The win distribution and the waste are separated by an order of
+#: magnitude, so the decision does not need a model property or a gap trend -- it
+#: needs to be taken early.
+#:
+#: The fraction is bounded on BOTH sides by measurement, which is why it is not
+#: smaller: at 0.05 (3.0 s) the cut lands *inside* the win distribution and
+#: ``syn20m02m`` loses its certificate outright (optimal 2.91 s -> feasible 60.4 s),
+#: while ``tls2`` regresses 30.3 s -> 57.6 s. At 0.10 both recover (2.96 s optimal,
+#: 29.7 s) and the savings survive nearly intact. See #1143 and the falsification
+#: record in ``docs/dev/performance-plan.md``.
+_CONVEX_ROUTE_DECISION_POINT_FRACTION = 0.10
+
+#: Absolute floor under the #1143 decision point, in seconds.
+#:
+#: The fraction alone is unsound on a short budget, and the in-repo corpus cannot
+#: see it: a route's win time is ABSOLUTE (``syn20m02m`` certifies in ~2.9 s at
+#: every limit) while a fraction SHRINKS with the limit. At a 20 s budget the bare
+#: fraction gives 2.0 s, which cuts inside the win distribution -- measured,
+#: ``syn20m02m`` goes optimal 3.16 s -> feasible 20.12 s. The 61-instance in-repo
+#: panel is blind to this because it holds no ``syn``/``rsyn`` instance, which is
+#: the class the route exists for.
+#:
+#: 5.0 s clears the slowest measured win (2.96 s) with margin. The decision point
+#: is additionally capped at :data:`_CONVEX_ROUTE_BUDGET_FRACTION` of the limit, so
+#: on a budget too short for the floor the policy degrades to the #1066 behavior it
+#: replaces rather than to something worse.
+_CONVEX_ROUTE_DECISION_POINT_FLOOR_S = 5.0
+
+
+def _convex_route_decision_point_enabled() -> bool:
+    """Is the #1143 early-decision policy switched on? **Default ON since #1143.**
+
+    Changing when the route hands over changes the bounds that come back, so this
+    is CLAUDE.md §5 regime 2: it shipped default-off and graduated on the panel
+    below. ``DISCOPT_CONVEX_ROUTE_DECISION_POINT=0`` restores the #1066
+    half-budget policy, which is kept intact and tested. Read per call, not cached
+    at import, so a test can flip it without reloading.
+
+    Graduation panel (2026-08-31, 14-core box, idle, extension rebuilt from the
+    tree under test and asserted at import): the 61-instance in-repo corpus at
+    20 s, OFF/ON interleaved per instance (66 pairs), scored on both bars --
+
+    ==============================  ==================
+    criterion                       result
+    ==============================  ==================
+    certificates lost                                0
+    certificates gained              1 (clay0303hfsg)
+    objective vs oracle beyond tol                   0
+    total wall OFF / ON               417.9 / 407.9 s
+    materially faster / slower                   3 / 1
+    ==============================  ==================
+
+    Cert-clean AND net-positive. The in-repo corpus holds no ``syn``/``rsyn``
+    instance -- the class the route exists for -- so it was supplemented, as the
+    #1059 graduation was, with ``syn20m02m``/``syn40m``/``syn15m03m``/
+    ``rsyn0805m``/``rsyn0840m``/``rsyn0820m02m``/``rsyn0830m``/``syn30m03m``/
+    ``squfl015-060`` at 20 s and 60 s: no route win lost at either budget. At 60 s
+    the targeted rows move ``cvxnonsep_nsig30`` 29.7 -> 6.7 s, ``fac2``
+    35.8 -> 14.7 s, ``clay0303hfsg`` 43.2 -> 22.2 s and ``squfl015-060``
+    60.2 -> 40.1 s, all still ``optimal``.
+
+    The one materially slower row is ``bchoco08`` (20.01 -> 20.96 s), which
+    certifies in neither arm at a 20 s limit -- a wall difference between two
+    time-limited runs, not a lost result.
+
+    **What it changes.** The #1066 guard cannot fire before
+    :data:`_CONVEX_ROUTE_BUDGET_FRACTION` (half the limit) by construction, so an
+    abstaining route always costs at least that much -- routinely 3-8x the whole
+    unrouted solve (#1143). With this on, the checkpoint moves to
+    :data:`_CONVEX_ROUTE_DECISION_POINT_FRACTION` and the verdict there becomes
+    unconditional: reaching the decision point *is* the verdict, because the route
+    has not certified by the time every measured win had.
+
+    The gap-trend test is deliberately not consulted at the decision point. It is
+    what kept ``cvxnonsep_nsig30`` running for 28.2 s -- its gap improves steadily
+    the whole way (0.298 -> 0.0013) and it still never certifies, so "is it
+    improving?" is the wrong question and answering it correctly still costs the
+    budget. "Has it finished?" is the right one. The convergence branch is kept:
+    a route whose gap has closed is owned by the loop's own termination test.
+    """
+    # Graduated to default-on; "0" is the preserved opt-out, the same spelling and
+    # direction as the #1066 guard's `DISCOPT_CONVEX_ROUTE_GUARD=0` just below.
+    return os.environ.get("DISCOPT_CONVEX_ROUTE_DECISION_POINT", "1") != "0"
+
+
+def _convex_route_progress_guard_enabled() -> bool:
+    """Is the #1066 progress-gated route budget switched on?
+
+    Changing how much budget the route gets changes the bounds that come back,
+    so this is CLAUDE.md §5 regime 2. It graduated to default-on by the panel
+    below; ``DISCOPT_CONVEX_ROUTE_GUARD=0`` still restores the fixed
+    :data:`_CONVEX_ROUTE_BUDGET_FRACTION` split, and that path is kept intact
+    and tested. Read per call, not cached at import, so a test can flip it
+    without reloading the module.
+
+    Graduation panel (2026-08-22): 79 instances -- the #1066 reporter's 15 at
+    their reported limits, plus the 64 in-repo corpus instances at 20 s -- run
+    OFF/ON back to back per instance behind a load gate, scored against
+    ``minlplib.solu`` in each model's own sense
+    (``scratchpad/issue1066/grad_panel_v2.json``):
+
+    ==========================  =========  =========
+    criterion                   OFF        ON
+    ==========================  =========  =========
+    certified                   55 / 79    **56 / 79**
+    total wall                  1817.3 s   **1799.5 s**
+    certificates lost           --         0
+    incumbents worse            --         0
+    dual bounds tighter/looser  --         6 / 3
+    ==========================  =========  =========
+
+    290 soundness checks executed, 0 violations: no incumbent beat its reference
+    optimum, no dual bound crossed one, and no row lost a dual bound it had. The
+    certificate gained is ``syn40m``, the row #1066 was opened about; the guard
+    fired on 11 instances across the syn/rsyn/squfl/portfol/clay/cvxnonsep/tls
+    families, so what it buys is not confined to that row.
+    """
+    return os.environ.get("DISCOPT_CONVEX_ROUTE_GUARD", "1") != "0"
+
+
+def _convex_route_single_tree_trend_enabled() -> bool:
+    """``DISCOPT_CONVEX_ROUTE_SINGLE_TREE_TREND``: the #1066 guard judges the
+    ``lp_nlp_bb`` route by its DUAL BOUND alone, not by the 25% gap-shrink rule (#2432).
+
+    **Why.** The trend rule requires the relative gap to shrink by
+    :data:`_CONVEX_ROUTE_MIN_GAP_IMPROVEMENT` across the trailing window. A single
+    tree that is still proving bound on a weak big-M relaxation moves its gap slowly
+    (the gap's denominator is the incumbent, and the bound climbs a few percent per
+    window), so the rule handed such routes to the NLP-BB fallback at the
+    checkpoint, and on that class the fallback contributed nothing: no incumbent in
+    either arm of the #2432 review, and a lower bound on every row
+    (``performance-plan.md`` section 124.5).
+
+    **What.** With this on and the #2013 bound-stall test on, an ``lp_nlp_bb`` guard
+    that has passed its checkpoint, its two-observation test and the fallback
+    reserve returns the #2013 verdict instead: it keeps the budget while the dual
+    bound moved by more than :data:`_CONVEX_ROUTE_BOUND_STALL_FRACTION` of the
+    absolute gap in the trailing window, and hands over when it did not. The
+    reserve still leaves the fallback its share, which is what keeps
+    ``squfl015-060``'s fallback certificate. OA (and its #1143 decision point) is
+    untouched: the measurement is on the single-tree route only.
+
+    *Retracted for the current tree (#2470):* ``squfl015-060``'s fallback
+    certificate no longer reproduces. At 30 s and at 60 s neither arm certifies with
+    the reserve on, and the fallback's bound is below the route's (152.5 against
+    311.0 at 30 s); given the whole budget, the route certified it at 28.8 s of 30.
+    On the in-house master the reserve is now skipped (``_convex_route_simplex_hold_enabled``).
+
+    **Graduated default-ON** on its CLAUDE.md section 5 panel (30 s, OFF/ON
+    interleaved over #2432's 27, the guard's own evidence set of 11 and the in-repo
+    corpus): 658 checks, 0 problems, 0 of 186 bounds above a ``.solu`` optimum at 1e-6
+    relative; certified 68 -> 69 (``squfl015-060``), none lost; no point lost and no
+    incumbent worse; bound tighter on 24 rows, looser on 3 (two on the native spatial
+    route, which this flag never reaches, and ``tls6``, which has no incumbent).
+    ``=0`` restores the 25% gap rule. Read per call. Audit row in
+    ``docs/dev/flag-retirement-audit.md``.
+    """
+    return os.environ.get("DISCOPT_CONVEX_ROUTE_SINGLE_TREE_TREND", "1").strip().lower() not in (
+        "0",
+        "",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _convex_route_bound_stall_enabled() -> bool:
+    """Does the #1066 guard also require the DUAL BOUND to move (#2013)?
+
+    The #1066 trend test reads the relative gap, and incumbents move the gap as
+    well as the bound. A route whose master bound is stuck can therefore keep
+    "earning" its budget on primal improvements alone -- improvements that can
+    never certify unless the stuck bound already is the optimum. With this on,
+    the trend verdict additionally abandons a route whose dual bound moved by at
+    most :data:`_CONVEX_ROUTE_BOUND_STALL_FRACTION` of the absolute gap across the
+    trailing window. It only acts where the trend test would have said continue,
+    so it can only hand over *earlier*, never later; and it only acts on the
+    #1066 trend policy (the ``lp_nlp_bb`` route, or OA with
+    ``DISCOPT_CONVEX_ROUTE_DECISION_POINT=0``), since the #1143 decision point
+    consults no trend.
+
+    Measured on ``cvxnonsep_pcon30`` (30 s): the dual bound sits at -36.156283
+    for the whole route in both ``DISCOPT_HIGHS_MASTER_LP_CUTS`` arms. With the
+    LP cuts on, incumbents arrive slowly enough to keep passing the 25% gap test,
+    the guard never fires and the solve ends ``feasible``; with them off the gap
+    test fires at ~20.5 s and the fallback certifies. Read per call.
+
+    **Default ON since #2013;** ``DISCOPT_CONVEX_ROUTE_BOUND_STALL=0`` restores the
+    gap-only verdict. Panel over the 102 proven MINLPLib instances the router
+    sends to the route (``issue1913_pseudocost_panel.py --flag
+    DISCOPT_CONVEX_ROUTE_BOUND_STALL``, 30 s, interleaved, LP cuts off): 612
+    checks, 0 problems, certified 94 -> 94. The rule fired on exactly one
+    instance, cvxnonsep_pcon30 (25.0 -> 20.7 s, both optimal); every other
+    instance's guard verdict was unchanged. On its own it is close to neutral.
+    What it buys is the graduation of ``DISCOPT_HIGHS_MASTER_LP_CUTS``, whose
+    only lost certificate was this failure: with both on, the routed set's total
+    wall drops 735.2 -> 488.5 s and no certificate is lost. performance-plan
+    section 103.2.
+    """
+    return os.environ.get("DISCOPT_CONVEX_ROUTE_BOUND_STALL", "1") != "0"
+
+
+#: #2013: the share of the caller's limit the #1066 trend policy keeps for the
+#: fallback under ``DISCOPT_CONVEX_ROUTE_FALLBACK_RESERVE``. Measured: on
+#: p_ball_10b_5p_4d_m (30 s) a fallback handed 4.3 s or less produced no dual
+#: bound in 6/6 runs and one handed 5.3 s produced its root bound, so 0.2 (6 s)
+#: clears it; portfol_classical050_1 bounds with 2.4 s.
+_CONVEX_ROUTE_FALLBACK_RESERVE_FRACTION = 0.2
+
+
 class _RouteSetupClock(threading.local):
     seconds: float = 0.0
 
@@ -9683,6 +10670,433 @@ def last_route_setup_seconds() -> float:
     ``time_limit`` ``solve_model`` received. 0.0 on a thread whose last solve did
     not reach the route."""
     return _ROUTE_SETUP.seconds
+
+
+def _convex_route_simplex_hold_enabled() -> bool:
+    """``DISCOPT_CONVEX_ROUTE_SIMPLEX_HOLD`` (#2470): an ``lp_nlp_bb`` route on the
+    in-house master keeps its budget until its dual bound stalls.
+
+    **Why.** The #1066 guard hands the route to the default-path fallback on four
+    verdicts: no trend (fewer than two gap observations), the #2013 fallback reserve,
+    no observation in the trailing window, and the #2013 bound stall. Over the 90
+    MINLPLib instances of #2470 (30 s), the fallback ran on 84 and improved the dual
+    bound on **none**, the incumbent on 3 (all after a bound-stall hand-over). The
+    first three verdicts fire on routes that are still proving bound:
+
+    * *No trend* fires on routes with no incumbent, whose master reported a finite
+      bound at every check-in (``fo9``: 24 of them). The fallback found no point on
+      any of the 15 such rows either.
+    * *The reserve* exists for the HiGHS master: run to the wall, its #1634
+      presolve-free cross-check gets no time and its bound is withdrawn
+      (``portfol_robust100_09`` measured it again here). The in-house master has no
+      cross-check and keeps its running bound at a limit exit.
+    * *No observation in the window* is a master between check-ins
+      (``batchs121208m`` went 16 s without one), not a stalled one.
+
+    **What.** With this on, a guard whose ``lp_nlp_bb`` master reports ``simplex``
+    skips those three verdicts and hands over only on the bound-stall verdict, and
+    only when the tree's frontier grew across the window (open and processed node
+    counts both up). The stall verdict is the one the fallback earns:
+    ``cvxnonsep_nsig30`` / ``cvxnonsep_psig30`` sit on a flat bound while their open
+    nodes climb 258 -> 638, and the fallback certifies both; keeping even that
+    budget (a measured variant that never handed over) lost those two certificates.
+    But a flat bound over a shrinking frontier is a tree about to close (rsyn0830m,
+    open nodes 380 -> 127, certified 0.9 s after the old verdict), and a flat bound
+    with no new nodes is a master separating at its root (squfl010-080). A route
+    on the HiGHS master, and the OA route, are untouched. Read per call.
+    """
+    return os.environ.get("DISCOPT_CONVEX_ROUTE_SIMPLEX_HOLD", "1").strip().lower() not in (
+        "0",
+        "",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _convex_route_fallback_reserve_enabled() -> bool:
+    """Does the #1066 trend policy keep a reserve for the fallback (#2013)?
+
+    A route that keeps earning its budget can run to the wall. There the #1634
+    presolve-free cross-solve has no time, so the route's bound is withdrawn, and
+    with less than :data:`_CONVEX_ROUTE_FALLBACK_FLOOR_S` left no fallback runs: the
+    solve returns with **no dual bound at all**. A guard that hands over late
+    (after a stalled window) does the same thing more slowly: the fallback gets a
+    few seconds and produces none. Both were measured on p_ball_10b_5p_4d_m at
+    30 s: route to the wall (panel row, ``DISCOPT_OA_SUPPORT_CUTS=1``), and forced
+    handovers at 25-29 s in both support-cut arms. With this on, from the checkpoint
+    on, the guard hands over once the remaining budget falls to
+    :data:`_CONVEX_ROUTE_FALLBACK_RESERVE_FRACTION` of the limit, unless the route
+    has converged. It can only hand over earlier, and only under the #1066 trend
+    policy. Read per call.
+
+    **Graduated (2026-10-28, #2021) with ``DISCOPT_OA_SUPPORT_CUTS``: default ON;
+    ``=0`` opts out.** Alone it is cert-clean and neutral on the 102 routed
+    instances (30 s: 612 checks, 0 problems, 95 -> 95, total wall 562.4 -> 562.0 s);
+    its job is to keep the bound the support cuts would otherwise lose on
+    p_ball_10b_5p_4d_m, so it graduates with them: the pair's 60 s panel certified
+    99 -> 100, none lost, total wall 377.6 -> 313.0 s. The cost it carries: a route
+    that would certify in the last 20% of the budget is handed over first. None did
+    on that panel; the guard fired on two instances in either arm (tls4,
+    portfol_classical050_1), both by the trend rule, not the reserve.
+    performance-plan sections 103.6 and 103.8.
+    """
+    return os.environ.get("DISCOPT_CONVEX_ROUTE_FALLBACK_RESERVE", "1") != "0"
+
+
+class _RouteProgressGuard:
+    """Stop the #1059 auto-route once it stops making progress -- not on a clock.
+
+    :data:`_CONVEX_ROUTE_BUDGET_FRACTION` cuts the route off at a fixed half of
+    the budget no matter what it is doing. That wall is blind in both
+    directions, and both failures were measured on the #1066 reporter panel
+    (15 convex MINLPLib instances, default settings, 60 s; 600 s on two rows):
+
+    * It cuts off a route that is converging. ``syn40m``'s relative gap falls
+      0.770 -> 0.391 -> 0.147 and OA certifies the oracle optimum
+      67.713256 at **43.5 s** -- but the wall lands at 30 s, so the panel
+      reported ``feasible`` 58.210 and the fallback could not certify either.
+    * It lets a dead route run to the wall. ``portfol_classical050_1`` sits at
+      relative gap 0.0045 from iteration 30 through 33 -- identical bounds,
+      154 cuts per iteration buying nothing -- and still holds its budget for
+      the full 30 s. ``alan`` holds a gap of 1.0 flat.
+
+    So the discriminator is *progress*, not gap level, and not the clock. This
+    guard is a ``termination_hook``: it never fires before the checkpoint (so
+    behaviour up to it is exactly the fixed split's), and from the checkpoint
+    on it lets the route continue only while the route keeps *earning* the
+    budget -- the relative gap must have shrunk by
+    :data:`_CONVEX_ROUTE_MIN_GAP_IMPROVEMENT` across the trailing window.
+
+    **Insufficient evidence is abandon, not continue.** A route that has not
+    produced two finite dual bounds by the checkpoint has shown the router
+    nothing, and the fallback is the known-certifying path. This is not
+    hypothetical: on ``rsyn0830m``/``rsyn0840m``/``rsyn0820m02m``/``rsyn0820m``
+    at 60 s the OA loop completes exactly **two** iterations, so it offers one
+    finite gap observation and no trend at all. Treating that as progress would
+    hand the whole budget to a loop that cannot iterate and leave the fallback
+    nothing -- ``rsyn0840m`` would lose the 151.97 incumbent it reports today.
+
+    **Abandoning is not enough; it has to happen on time.** Those same two-iteration
+    ``rsyn`` rows are why this guard also needs :func:`~discopt.solvers.oa.solve_oa`'s
+    ``master_checkin_deadline``. A ``termination_hook`` only runs at the top of an OA
+    iteration, and OA's first master expands to fill the budget it is handed, so
+    simply widening the route from half the limit to all of it pushed the guard's
+    second call from ~30 s out to ~55 s of a 60 s limit. It still said abandon --
+    too late to leave the fallback its reserve, and ``rsyn0840m``'s incumbent
+    collapsed from 151.97 to -11.41 on a maximization model. The checkpoint is
+    therefore passed to OA as a soft master deadline as well as being the instant
+    this hook starts judging. See ``docs/dev/performance-plan.md`` §22.4.
+
+    Replaying this guard against every recorded trace on that panel
+    (``scratchpad/issue1066/charac.json``, 15 instances x 2 arms; the replay is
+    exact, because up to the instant the guard fires the run it judges *is* the
+    recorded full-budget run):
+
+    ======================  ==========  ==========
+    criterion               fixed 50%   guarded
+    ======================  ==========  ==========
+    certified               7 / 15      **8 / 15**
+    total wall              1388.2 s    **1376.4 s**
+    rows left with no dual bound     0  0
+    ======================  ==========  ==========
+
+    That replay scored certificates and wall only -- it never scored incumbent
+    quality, which is exactly why it missed the ``rsyn0840m`` collapse above and
+    why graduation is decided on a live A/B panel rather than on it. Handing the
+    route the whole budget unconditionally was measured too and is *worse*: it
+    loses ``squfl015-060``, where OA burns all 600 s uncertified and the fallback
+    certifies in 37.0 s.
+    """
+
+    def __init__(
+        self,
+        time_limit: float,
+        *,
+        check_fraction: Optional[float] = None,
+        min_improvement: Optional[float] = None,
+        window_fraction: Optional[float] = None,
+        decision_point_eligible: bool = True,
+        single_tree_trend: bool = False,
+        single_tree: bool = False,
+    ) -> None:
+        self.time_limit = float(time_limit)
+        #: #2470: the route is ``lp_nlp_bb``, whose hook context names its master.
+        self.single_tree = bool(single_tree)
+        #: The master the single tree reported at its last check-in.
+        self.master: Optional[str] = None
+        #: ``(elapsed, open_nodes, nodes)`` of the single tree's current tree, at
+        #: every check-in that reported them (#2470).
+        self.frontier: list[tuple[float, int, int]] = []
+        #: #2470: skip the no-trend, reserve and empty-window verdicts on the
+        #: in-house master (see `_convex_route_simplex_hold_enabled`).
+        self.simplex_hold = self.single_tree and _convex_route_simplex_hold_enabled()
+        limit = self.time_limit
+        #: #1143: reaching the checkpoint *is* the verdict when this is on.
+        #:
+        #: Scoped to the OA route, because that is the whole of the evidence: every
+        #: instance in the #1143 measurement routed to ``mip-nlp/oa``. ``lp_nlp_bb``
+        #: is a different mechanism -- a single tree that checks in at every master
+        #: restart rather than a sequence of masters -- and the #1066 record says
+        #: plainly that cutting it early is what cost ``rsyn0820m02m``, which
+        #: certifies at 37.5 s of a 60 s limit. Applying an unmeasured policy to it
+        #: on the strength of measurements from the other path is exactly the
+        #: single-problem generalisation CLAUDE.md §2 forbids.
+        self.decision_point = (
+            decision_point_eligible
+            and check_fraction is None
+            and _convex_route_decision_point_enabled()
+        )
+        default_fraction = (
+            _CONVEX_ROUTE_DECISION_POINT_FRACTION
+            if self.decision_point
+            else _CONVEX_ROUTE_BUDGET_FRACTION
+        )
+        fraction = default_fraction if check_fraction is None else float(check_fraction)
+        point = limit * fraction
+        if self.decision_point:
+            # Never cut inside the measured win distribution (the absolute floor),
+            # and never spend MORE than the policy this replaces (the cap). On a
+            # budget too short for the floor the cap wins and the behavior is the
+            # #1066 half-budget split, not something worse.
+            point = min(
+                max(point, _CONVEX_ROUTE_DECISION_POINT_FLOOR_S),
+                limit * _CONVEX_ROUTE_BUDGET_FRACTION,
+            )
+        # The same expression the fixed split used, so "never fires before the
+        # checkpoint" means "never fires before the old wall". The fallback floor
+        # still applies under #1143: below it a fallback cannot do anything useful,
+        # so handing over early would trade a routed result for nothing.
+        self.checkpoint = max(point, min(limit, _CONVEX_ROUTE_FALLBACK_FLOOR_S))
+        self.window = self.checkpoint * (
+            _CONVEX_ROUTE_PROGRESS_WINDOW_FRACTION
+            if window_fraction is None
+            else float(window_fraction)
+        )
+        self.min_improvement = (
+            _CONVEX_ROUTE_MIN_GAP_IMPROVEMENT if min_improvement is None else float(min_improvement)
+        )
+        #: ``(elapsed, relative_gap)`` for every iteration that had a finite gap.
+        self.history: list[tuple[float, float]] = []
+        #: ``(elapsed, dual_bound, primal_bound)`` alongside ``history`` (#2013).
+        self.bound_history: list[tuple[float, float, float]] = []
+        self.bound_stall = _convex_route_bound_stall_enabled()
+        #: #2432: judge by the dual bound alone (``lp_nlp_bb`` only; see
+        #: `_convex_route_single_tree_trend_enabled`). Inert without ``bound_stall``.
+        self.single_tree_trend = bool(single_tree_trend)
+        self.fallback_reserve = (
+            limit * _CONVEX_ROUTE_FALLBACK_RESERVE_FRACTION
+            if _convex_route_fallback_reserve_enabled()
+            else None
+        )
+        self.fired_at: Optional[float] = None
+        self.reason: Optional[str] = None
+        self.call_count = 0
+        #: Check-ins that carried a finite dual bound, with or without an incumbent
+        #: (``history`` needs both). Tells "no bound" apart from "no incumbent".
+        self.dual_observations = 0
+
+    def __call__(self, context: Mapping[str, Any]) -> bool:
+        # Deliberately unguarded: this hook reads a context this package builds,
+        # so a missing key is our bug and must surface (CLAUDE.md §7). The OA
+        # driver wraps a raising hook into a RuntimeError rather than losing it.
+        self.call_count += 1
+        elapsed = float(context["elapsed"])
+        gap = context["relative_gap"]
+        if context["current_dual_bound"] is not None:
+            self.dual_observations += 1
+        if self.single_tree:
+            self.master = str(context["milp_backend"])
+            open_nodes, nodes = context["open_nodes"], context["nodes"]
+            if open_nodes is not None and nodes is not None:
+                self.frontier.append((elapsed, int(open_nodes), int(nodes)))
+        if (
+            gap is not None
+            and context["current_dual_bound"] is not None
+            and context["current_primal_bound"] is not None
+        ):
+            self.history.append((elapsed, float(gap)))
+            self.bound_history.append(
+                (
+                    elapsed,
+                    float(context["current_dual_bound"]),
+                    float(context["current_primal_bound"]),
+                )
+            )
+        if elapsed < self.checkpoint:
+            return False
+        stop, reason = self._verdict(elapsed)
+        if stop:
+            self.fired_at = elapsed
+            self.reason = reason
+            logger.info(
+                "Convex MINLP route stopped at %.1fs of %.1fs (%s); "
+                "handing the remaining budget to the fallback",
+                elapsed,
+                self.time_limit,
+                reason,
+            )
+        return stop
+
+    def _verdict(self, now: float) -> tuple[bool, Optional[str]]:
+        """Has the route earned the rest of the budget as of ``now``?"""
+        if self.decision_point:
+            # #1143: arriving here means the route has not certified by the time
+            # every measured win had, so hand over. The gap trend is deliberately
+            # not consulted -- see `_convex_route_decision_point_enabled`.
+            if self.history and self.history[-1][1] <= 0.0:
+                # Converged; the loop's own termination test owns this, exactly as
+                # in the trend policy below. Stopping here would discard a result
+                # that is about to be returned anyway.
+                return False, None
+            return True, (
+                f"not certified by the {self.checkpoint:.2f}s decision point "
+                f"of a {self.time_limit:.1f}s budget (#1143)"
+            )
+        hold = self.simplex_hold and self.master == "simplex"
+        if len(self.history) < 2:
+            if hold:
+                return False, None
+            if self.dual_observations > len(self.history):
+                # #2470: the bound was there; the incumbent was not. Saying "no
+                # finite dual bound" here sent the diagnosis after the master's
+                # bound on fo9/tls4/pedigree, which reported one at every check-in.
+                return True, (
+                    f"no incumbent by {now:.1f}s ({self.dual_observations} finite "
+                    f"dual bound(s), {len(self.history)} gap observation(s)) -- no "
+                    f"trend to judge"
+                )
+            return True, (
+                f"only {len(self.history)} finite dual-bound observation(s) by "
+                f"{now:.1f}s -- no trend to judge"
+            )
+        latest_gap = self.history[-1][1]
+        if latest_gap <= 0.0:
+            # Converged; the loop's own termination test owns this.
+            return False, None
+        if (
+            not hold
+            and self.fallback_reserve is not None
+            and self.time_limit - now <= self.fallback_reserve
+        ):
+            return True, (
+                f"{self.time_limit - now:.1f}s left of {self.time_limit:.1f}s -- the "
+                f"fallback's {self.fallback_reserve:.1f}s reserve (#2013)"
+            )
+        cutoff = now - self.window
+        earlier = [gap for when, gap in self.history[:-1] if when >= cutoff]
+        if not earlier:
+            if hold:
+                # No observation to measure a stall against: the master is between
+                # check-ins (batchs121208m went 16 s without one), not stalled.
+                return False, None
+            return True, f"no gap observation inside the trailing {self.window:.1f}s window"
+        if self.single_tree_trend and self.bound_stall:
+            # #2432: a single tree still proving bound keeps the budget whatever
+            # the gap's percentage trend; one whose bound stalled hands over.
+            stop, reason = self._bound_stall_verdict(cutoff)
+            if stop and hold and not self._frontier_grew(cutoff):
+                # #2470: a flat bound is a stall only while the search is growing
+                # a frontier under it. A shrinking frontier is a tree about to
+                # close (rsyn0830m certified 0.9 s after this verdict used to hand
+                # it over); no new nodes is a master busy separating at its root
+                # (squfl010-080: 61 nodes for 7 s, then the bound jumped).
+                return False, None
+            return stop, reason
+        reference = max(earlier)
+        if latest_gap <= (1.0 - self.min_improvement) * reference:
+            if self.bound_stall:
+                return self._bound_stall_verdict(cutoff)
+            return False, None
+        return True, (
+            f"relative gap {latest_gap:.4g} vs {reference:.4g} over the trailing "
+            f"{self.window:.1f}s -- under the {self.min_improvement:.0%} improvement "
+            f"the route must show to keep the budget"
+        )
+
+    def _frontier_grew(self, cutoff: float) -> bool:
+        """Did the single tree's open-node count AND processed-node count both rise
+        across the trailing window (#2470)?
+
+        True means the search is expanding a frontier under a flat bound: the
+        signature of a stuck tree (``cvxnonsep_nsig30``: open nodes 258 -> 638 over
+        the window, bound unchanged, and the fallback certifies). With fewer than
+        two observations in the window, or none reported, the answer is True, so the
+        #2013 stall verdict stands exactly as before.
+        """
+        window = [obs for obs in self.frontier if obs[0] >= cutoff]
+        if len(window) < 2:
+            return True
+        (_, open0, nodes0), (_, open1, nodes1) = window[0], window[-1]
+        return open1 > open0 and nodes1 > nodes0
+
+    def _bound_stall_verdict(self, cutoff: float) -> tuple[bool, Optional[str]]:
+        """#2013: the gap shrank, but did the DUAL BOUND move inside the window?"""
+        in_window = [dual for when, dual, _ in self.bound_history if when >= cutoff]
+        _, latest_dual, latest_primal = self.bound_history[-1]
+        moved = max(in_window) - min(in_window)
+        abs_gap = abs(latest_primal - latest_dual)
+        if moved > _CONVEX_ROUTE_BOUND_STALL_FRACTION * abs_gap:
+            return False, None
+        return True, (
+            f"dual bound moved {moved:.3g} over the trailing {self.window:.1f}s against "
+            f"an absolute gap of {abs_gap:.4g} -- only incumbents are closing the gap, "
+            f"which cannot certify (#2013)"
+        )
+
+
+def _route_progress_guard_options(
+    mip_nlp_options: Optional[Mapping[str, Any]],
+    *,
+    method_key: Any,
+    time_limit: float,
+) -> tuple[Optional[Mapping[str, Any]], Optional["_RouteProgressGuard"]]:
+    """Install the #1066 guard for an auto-routed solve, or decline to.
+
+    Returns ``(options, guard)``. A ``guard`` of ``None`` means the caller keeps
+    the fixed :data:`_CONVEX_ROUTE_BUDGET_FRACTION` split -- the guard declines
+    when it is switched off, when the routed method is not the one that carries
+    a ``termination_hook``, or when the caller supplied a termination hook of
+    their own (theirs wins; two hooks racing to stop the same loop is not a
+    contract worth having). The caller's mapping is never mutated.
+    """
+    if not _convex_route_progress_guard_enabled():
+        return mip_nlp_options, None
+    if method_key not in ("oa", "lp_nlp_bb"):
+        return mip_nlp_options, None
+    if mip_nlp_options is not None and mip_nlp_options.get("termination_hook") is not None:
+        return mip_nlp_options, None
+    # #1143 applies to the OA route only -- see `_RouteProgressGuard.decision_point`.
+    guard = _RouteProgressGuard(
+        time_limit,
+        decision_point_eligible=(method_key == "oa"),
+        single_tree_trend=(method_key == "lp_nlp_bb" and _convex_route_single_tree_trend_enabled()),
+        single_tree=(method_key == "lp_nlp_bb"),
+    )
+    options = dict(mip_nlp_options or {})
+    options["termination_hook"] = guard
+    if method_key == "lp_nlp_bb":
+        # The single-tree method checks in at every master restart, so it needs no
+        # deadline to get the hook called -- and has no separate master to give one
+        # to. The fixed split cost it ``rsyn0820m02m``, which certifies at 37.5s of
+        # a 60s limit and was cut at the 30s wall (measured 2026-08-29, both arms
+        # back to back). [#2470: the squfl015-060 claim below no longer reproduces;
+        # see `_convex_route_single_tree_trend_enabled`.] The reserve is not waste,
+        # though: ``squfl015-060`` is
+        # certified by the FALLBACK, not the route, and giving the route the whole
+        # limit loses it (optimal -> feasible in the same panel). Progress is what
+        # separates those two rows; the clock cannot.
+        return options, guard
+    # A hook that only runs at the top of an OA iteration cannot budget anything
+    # unless the loop actually gets back there. OA's first master expands to fill
+    # whatever budget it is handed (``_MASTER_NO_INCUMBENT_BUDGET_FRAC``), so
+    # widening the route from half the limit to all of it also widened the master
+    # -- on ``rsyn0840m`` the guard's second call arrived at 55.1s of a 60s limit
+    # and abandoning there left the fallback ~5s, which cost the row its incumbent
+    # (151.97 -> -11.41 on a maximization model). Telling OA when we intend to
+    # look restores the reserve without capping masters in general.
+    options["master_checkin_deadline"] = guard.checkpoint
+    return options, guard
 
 
 def _route_result_is_certified(result, gap_tolerance: float) -> bool:
@@ -14611,6 +16025,20 @@ def solve_model_accepted_kwargs(solver: Optional[str] = None) -> frozenset[str]:
 #: solve (``Model.solve`` runs ``solve_model`` more than once).
 _ROUTE_FALLBACK_NOTE: list[str] = []
 
+#: Companion rail to :data:`_ROUTE_FALLBACK_NOTE`: the result the #1059
+#: auto-route produced before it handed over, as ``(SolveResult, is_maximize)``.
+#:
+#: The fallback runs on the remaining budget only, so it can come back with a
+#: worse incumbent or a looser bound than the route already had.
+#: :func:`_merge_route_and_fallback` returns the better of the two; this rail is
+#: how the routed result reaches it, since the fallback falls through to the
+#: default path's ~67 return sites and can reach none of them. Same
+#: list-not-scalar discipline as the note: the wrapper restores the exact depth
+#: it entered at, so a raised exception cannot leak state into the next solve.
+# ``None`` is a real state here: an auto-route that RAISED has no result to
+# carry forward, and ``_merge_route_and_fallback`` returns the fallback for it.
+_ROUTE_FALLBACK_STATE: list[tuple[Optional["SolveResult"], bool]] = []
+
 #: #1614 D-14/B-02b: the engine the dispatcher handed the solve to, for the
 #: decorator below to stamp onto ``SolveResult.algorithm_route`` when the engine
 #: itself left it ``None``. Same rail as :data:`_ROUTE_FALLBACK_NOTE` and for the
@@ -14656,6 +16084,7 @@ def _stamp_layer_timing(fn: _F) -> _F:
         _probe_nodes_tok = _IPX_PROBE_NODES.set(0)
         _route_depth = len(_ROUTE_FALLBACK_NOTE)
         _name_depth = len(_ROUTE_NAME)
+        _state_depth = len(_ROUTE_FALLBACK_STATE)
         _gap_depth = len(_GAP_TOLERANCES)
         from discopt._relax.convexity.certificate import convexity_charge_scope
 
@@ -14673,6 +16102,12 @@ def _stamp_layer_timing(fn: _F) -> _F:
             del _ROUTE_FALLBACK_NOTE[_route_depth:]
             _route_name = _ROUTE_NAME[-1] if len(_ROUTE_NAME) > _name_depth else None
             del _ROUTE_NAME[_name_depth:]
+            _route_state = (
+                _ROUTE_FALLBACK_STATE[_state_depth]
+                if len(_ROUTE_FALLBACK_STATE) > _state_depth
+                else None
+            )
+            del _ROUTE_FALLBACK_STATE[_state_depth:]
             _gap_tols = _GAP_TOLERANCES[_gap_depth] if len(_GAP_TOLERANCES) > _gap_depth else None
             del _GAP_TOLERANCES[_gap_depth:]
             _probe_nodes = _IPX_PROBE_NODES.get()
@@ -14691,6 +16126,19 @@ def _stamp_layer_timing(fn: _F) -> _F:
             and result.algorithm_route is None
         ):
             result.algorithm_route = _route_name
+        # #1059: the fallback must never be worse than the route it replaced.
+        # Done here rather than at the fallback site for the same reason as the
+        # note: the fallback falls through to the default path's return sites.
+        if _route_state is not None and isinstance(result, SolveResult):
+            _rr, _rr_is_max = _route_state
+            _merged = _merge_route_and_fallback(_rr, result, _rr_is_max)
+            if _merged is not result:
+                # The route won, and its result carries the routed solve's time. The
+                # caller was charged for the fallback too; ``wall_time`` is set below.
+                _merged.wall_time = 0.0
+            result = _merged
+            if _route_note is not None:
+                result.algorithm_route = _route_note
         # ``stream=True`` yields an iterator of SolveUpdate, not a SolveResult;
         # leave anything that is not a SolveResult untouched rather than guessing.
         if not isinstance(result, SolveResult):
@@ -16649,7 +18097,7 @@ def solve_model(
                 threads=threads,
                 deterministic=deterministic,
             )
-            if _crate_direct is not None:
+            if _crate_direct is not None and not _crate_left_open(_crate_direct):
                 return _crate_direct
 
     # --- #1933: squared-form second-order cones to their norm form ---
@@ -16744,6 +18192,74 @@ def solve_model(
             groups=_svc_groups,
         )
         _carry_solve_clocks(_svc_src, model)
+
+    # --- #1059: auto-route a convexity-certified MINLP to the MIP-NLP family ---
+    # Only when the caller expressed no preference -- neither an explicit
+    # solver= (including solver="bb"), nor any option this family would drop.
+    _auto_route_reason: Optional[str] = None
+    if _solver is None:
+        # "No preference" is stronger than ``solver is None``. ``nlp_bb=True``
+        # names an engine; ``node_callback=`` asks to watch that engine's nodes;
+        # ``subnlp_frequency=`` tunes a heuristic only the spatial path runs. The
+        # MIP-NLP family honours none of them, so routing such a call silently
+        # answers a different question than the one asked -- CLAUDE.md §3. Found
+        # by the smoke suite the moment this route went default-ON: nine tests
+        # that pass ``nlp_bb=True``/``node_callback=`` got routed away from the
+        # loop they were written to exercise, and their callbacks never fired.
+        _caller_set = _mip_nlp_ignored_options(_mip_nlp_option_values)
+        # An explicit node cap has no meaning on the route: ``lp_nlp_bb`` reads it
+        # as ``max_iterations``, which caps only its feasibility-pump initializer,
+        # and ``oa`` as an OA iteration count. Routed, ``solve(max_nodes=20)`` ran
+        # the single tree to its own end (found measuring #2588 on rsyn0805m). Not
+        # in the shared table: under an explicit ``solver="mip-nlp"`` the iteration
+        # reading is the documented mapping, not an option it drops.
+        if max_nodes != _DEFAULT_MAX_NODES:
+            _caller_set = [*_caller_set, "max_nodes"]
+        if _caller_set:
+            _auto_route_method = None
+            _auto_route_reason = (
+                "not routed: caller set options the MIP-NLP family ignores ("
+                + ", ".join(_caller_set)
+                + ")"
+            )
+            _warn_convex_route_declined_for_nlp_options(_caller_set, model)
+        else:
+            _spent = _budget_spent_result("the convex-MINLP auto-route")
+            if _spent is not None:
+                return _spent
+            (
+                _auto_route_method,
+                _auto_route_reason,
+                _auto_route_options,
+            ) = _convex_minlp_auto_route(model)
+        if _auto_route_method is not None:
+            logger.info("Convex MINLP auto-route: %s", _auto_route_reason)
+            _solver = "mip-nlp"
+            kwargs.setdefault("mip_nlp_method", _auto_route_method)
+            # setdefault, not assignment: an explicit milp_solver= from the caller
+            # outranks the route's pick, and with it the #2237 structural switch,
+            # which only refines a master the route picked itself.
+            _caller_master = "milp_solver" in kwargs
+            for _route_opt, _route_val in _auto_route_options.items():
+                if _route_opt == "soc_outer_master" and _caller_master:
+                    continue
+                kwargs.setdefault(_route_opt, _route_val)
+            # #2301: the reason was labelled with the route's pick; label it with
+            # the master the MIP-NLP call actually receives.
+            # A value the selector does not know is left for the MIP-NLP call to
+            # reject; the label then names the request.
+            if (
+                "milp_solver" in _auto_route_options
+                and kwargs.get("milp_solver") != _auto_route_options["milp_solver"]
+            ):
+                from discopt.solvers.lp_backend import resolve_milp_backend
+
+                _requested = str(kwargs.get("milp_solver")).strip().lower()
+                try:
+                    _received = resolve_milp_backend(_requested)
+                except (ValueError, ImportError):
+                    _received = _requested
+                _auto_route_reason = _relabel_convex_route_master(_auto_route_reason, _received)
 
     # --- MIP-NLP decomposition solver family ---
     if _solver == "mip-nlp":
@@ -16842,9 +18358,14 @@ def solve_model(
                 f"Unknown gdp_method={gdp_method!r} for solver='mip-nlp'. Choose one of: {allowed}."
             )
 
-        # Every entry the caller set is dropped by this family; under an explicit
-        # solver='mip-nlp' that is the caller's own trade, so warn.
-        ignored_mip_nlp_options = _options_ignored_by("mip-nlp", _ipx_entry_args)
+        # Every entry the caller set is dropped by this family. Under an
+        # explicit solver='mip-nlp' that is the caller's own trade, so warn;
+        # the #1059 auto-route consults the same table and refuses instead.
+        if _auto_route_reason is None:
+            ignored_mip_nlp_options = _options_ignored_by("mip-nlp", _ipx_entry_args)
+        else:
+            ignored_mip_nlp_options = _mip_nlp_ignored_options(_mip_nlp_option_values)
+            ignored_mip_nlp_options += sorted(kwargs)
         _abs_gap_dropped = _mip_nlp_abs_gap_unhonoured(
             abs_gap_tolerance, mip_nlp_method, {**(mip_nlp_options or {}), **mip_nlp_kwargs}
         )
@@ -16859,11 +18380,14 @@ def solve_model(
 
         from discopt.transformations import get as _get_transformation
 
-        # The caller's model: the duals below refer to the box it declared.
+        # #1059 fallback: keep the caller's model. ``reformulate_gdp`` is what the
+        # MIP-NLP family needs, but if the route does not certify we hand the
+        # remaining budget back to the default path, and that path must see the
+        # model it was called with rather than a big-M reformulation of it.
         _pre_route_model = model
         # #1867: the route solves over the declared-box tightening computed above
-        # (``_model_with_tightened_box``), on a copy so the caller keeps the box it
-        # declared. Same variables by name, so the result maps
+        # (``_model_with_tightened_box``), on a copy so the fallback and the caller
+        # keep the box they declared. Same variables by name, so the result maps
         # back unchanged.
         _route_box_model = _model_with_tightened_box(model, _declared_tightening) or model
         model = _get_transformation("gdp").apply(_route_box_model, method=resolved_gdp_method)
@@ -16874,29 +18398,118 @@ def solve_model(
         # ``solve_mip_nlp`` got a short vector and raised ``NLP initial point has
         # shape (1,); expected (3,)`` out of a GDP model that solves fine with no
         # warm start at all. Complete it against the model this route will solve.
+        # Into a LOCAL name, never over ``initial_point``: when the auto-route does
+        # not certify, line ~9213 restores ``_pre_route_model`` and hands the rest
+        # of the budget to the default path, which must see the caller's own point
+        # and complete it against its own reformulation.
         from discopt.warm_start import prepare_warm_start as _prepare_warm_start
 
         _mip_nlp_x0 = _prepare_warm_start(model, initial_point, route="MIP-NLP")
 
+        # An EXPLICIT solver="mip-nlp" gets the whole budget: the caller chose the
+        # algorithm and there is no fallback to reserve for. Only the auto-route
+        # is budgeted.
+        #
+        # #1066: the auto-route is budgeted by PROGRESS where it can be. The
+        # guard gets the whole limit and gives back whatever it has not earned,
+        # which both lets a converging route finish (``syn40m`` certifies at
+        # 43.5 s of 60) and takes the budget off a stalled one before the old
+        # 50% wall would have (``portfol_classical050_1`` at 30.5 s). When the
+        # guard declines -- flag off, non-OA method, caller's own hook -- the
+        # fixed split stands exactly as before.
+        #
         # #2470: the budget is what is LEFT of the caller's limit, not the limit.
-        # Everything before this point (cone rewrites, the box tightening, the GDP
-        # lowering) already ran on the caller's clock.
+        # Everything before this point (cone rewrites, the convexity certificate,
+        # the box tightening, the GDP lowering) already ran on the caller's clock.
+        # Handing the route ``time_limit`` let it run past the wall by exactly that
+        # much: ``squfl030-100persp`` (``time_limit=30``) reached the route at 13 s,
+        # called its master at 18.9 s with 23.4 s to go, and returned at 43.6 s.
+        # The guard's hand-over hid it while the guard still handed over at the
+        # reserve.
         _ROUTE_SETUP.seconds = time.perf_counter() - _solve_t0
         _route_budget = max(0.0, float(time_limit) - _ROUTE_SETUP.seconds)
-        _mip_nlp_result = solve_mip_nlp(
-            model,
-            method=mip_nlp_method,
-            mip_nlp_options=mip_nlp_options,
-            time_limit=_route_budget,
-            gap_tolerance=gap_tolerance,
-            max_iterations=max_nodes,
-            nlp_solver=nlp_solver,
-            initial_point=_mip_nlp_x0,
-            abs_gap_tolerance=None if _abs_gap_dropped else abs_gap_tolerance,
-            **mip_nlp_kwargs,
-        )
+        _route_guard: Optional[_RouteProgressGuard] = None
+        if _auto_route_reason is not None:
+            mip_nlp_options, _route_guard = _route_progress_guard_options(
+                mip_nlp_options,
+                method_key=mip_nlp_method_key,
+                time_limit=_route_budget,
+            )
+            if _route_guard is None:
+                _route_budget = max(
+                    (time_limit - _ROUTE_SETUP.seconds) * _CONVEX_ROUTE_BUDGET_FRACTION,
+                    min(_route_budget, _CONVEX_ROUTE_FALLBACK_FLOOR_S),
+                )
+        _route_t0 = time.perf_counter()
+        _route_raised: Optional[BaseException] = None
+        try:
+            _mip_nlp_result = solve_mip_nlp(
+                model,
+                method=mip_nlp_method,
+                mip_nlp_options=mip_nlp_options,
+                time_limit=_route_budget,
+                gap_tolerance=gap_tolerance,
+                max_iterations=max_nodes,
+                nlp_solver=nlp_solver,
+                initial_point=_mip_nlp_x0,
+                abs_gap_tolerance=None if _abs_gap_dropped else abs_gap_tolerance,
+                **mip_nlp_kwargs,
+            )
+        except Exception as _route_exc:  # noqa: BLE001 - see below
+            # #1066: a route the *router* chose is a decision, not a promise. The
+            # decomposition can refuse a model outright -- the HiGHS master
+            # rejects a lazy cut whose coefficients it cannot represent on an
+            # unbounded column, and raises rather than silently dropping terms
+            # (which is right: CLAUDE.md §3). But an auto-routed refusal must not
+            # become the caller's answer when the default path solves the model:
+            # ``st_test1`` and ``st_test5`` are ``optimal`` on the default path
+            # and raised ``HiGHS rejected the master model`` once the retarget
+            # sent them to the single-tree master (measured on the 104-instance
+            # route panel, 2026-08-29). Treat it exactly like a route that did
+            # not certify and spend the rest of the budget on the fallback.
+            #
+            # Narrow by construction, not by exception type: this arm is reached
+            # only when ``_auto_route_reason is not None``. An explicit
+            # ``solver="mip-nlp"`` re-raises, because the caller chose the
+            # algorithm and there is no fallback to reserve for.
+            if _auto_route_reason is None:
+                raise
+            _route_raised = _route_exc
+            _mip_nlp_result = None
+            logger.info(
+                "Convex MINLP auto-route raised %s: %s; falling back to the default path",
+                type(_route_exc).__name__,
+                _route_exc,
+            )
+            # #1614 E-01(c): an engine *failure* is not the designed "did not
+            # certify" hand-over. The fallback is still the sound answer, but the
+            # caller must hear that the routed engine broke, not only find it in
+            # ``algorithm_route`` after the fact.
+            warnings.warn(
+                f"{_auto_route_reason}: the routed solve raised "
+                f"{type(_route_exc).__name__}: {_route_exc}; falling back to the "
+                "default path (see SolveResult.algorithm_route)",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        _route_elapsed = time.perf_counter() - _route_t0
+        # #1059: record WHY this algorithm ran. Only set on the auto-route, so an
+        # explicit solver="mip-nlp" leaves the field None (the caller already
+        # knows what they asked for) and the field reads as "the router chose
+        # this" wherever it is populated.
+        if _auto_route_reason is not None and _mip_nlp_result is not None:
+            # #2301: where the method resolved the request to a concrete master
+            # (``lp_nlp_bb`` maps ``"auto"`` to ``"simplex"``) and traced it, that
+            # is the engine that ran; name it.
+            _ran_master = (_mip_nlp_result.mip_nlp_trace or {}).get("milp_backend")
+            if _ran_master is not None and _auto_route_reason.startswith("mip-nlp/"):
+                _auto_route_reason = _relabel_convex_route_master(_auto_route_reason, _ran_master)
+            _mip_nlp_result.algorithm_route = _auto_route_reason
+
         # #1059: this family returns no multipliers, but every other exit in this
-        # module does. Recover them at the incumbent. Strictly additive:
+        # module does -- so without this a convex MINLP that used to come back
+        # with ``constraint_duals`` silently comes back with ``None`` once the
+        # route is default-ON. Recover them at the incumbent. Strictly additive:
         # only fields that are ``None`` are filled, so the point, objective,
         # bound and node count are untouched.
         #
@@ -16905,9 +18518,10 @@ def solve_model(
         # against the caller's model would be named after the wrong row (#941).
         # That leaves GDP models exactly where they were -- no duals -- rather
         # than giving them wrong ones.
-        _routed_x = getattr(_mip_nlp_result, "x", None)
+        _routed_x = getattr(_mip_nlp_result, "x", None) if _mip_nlp_result is not None else None
         if (
-            model is _route_box_model
+            _mip_nlp_result is not None
+            and model is _route_box_model
             # Truth-tested, not ``is not None``: an empty dict is a no-incumbent
             # result, and recovering duals "at the incumbent" of a solve that has
             # none is meaningless -- it only raised a KeyError into the debug-level
@@ -16943,16 +18557,80 @@ def solve_model(
             except Exception as _dual_exc:  # pragma: no cover - reporting only
                 logger.debug("MIP-NLP dual recovery skipped: %s", _dual_exc)
 
-        # #2734: a method that resolved its own stopping pair (GOA: ``rel_gap``
-        # and ``abs_tol`` on AMP, ``rel_gap`` and the request on convex OA)
-        # is judged by it, as direct AMP is; ``None`` keeps this solve's abs.
-        _eff = getattr(_mip_nlp_result, "_effective_gap_tolerances", None)
-        if _eff is not None:
-            _GAP_TOLERANCES[-1] = (
-                float(_eff[0]),
-                _GAP_TOLERANCES[-1][1] if _eff[1] is None else float(_eff[1]),
+        # #2470: measured on the caller's clock, like the route's own budget.
+        _route_remaining = _remaining_budget()
+        if _route_raised is None and (
+            _auto_route_reason is None
+            or _route_result_is_certified(_mip_nlp_result, gap_tolerance)
+            or _route_remaining < _CONVEX_ROUTE_FALLBACK_FLOOR_S
+        ):
+            assert _mip_nlp_result is not None  # only a raise leaves this None
+            # #2734: a method that resolved its own stopping pair (GOA: ``rel_gap``
+            # and ``abs_tol`` on AMP, ``rel_gap`` and the request on convex OA)
+            # is judged by it, as direct AMP is; ``None`` keeps this solve's abs.
+            _eff = getattr(_mip_nlp_result, "_effective_gap_tolerances", None)
+            if _eff is not None:
+                _GAP_TOLERANCES[-1] = (
+                    float(_eff[0]),
+                    _GAP_TOLERANCES[-1][1] if _eff[1] is None else float(_eff[1]),
+                )
+            return _mip_nlp_result
+        # A route that RAISED has no result to return, so the floor above cannot
+        # apply to it -- returning ``None`` from ``solve_model`` would turn a
+        # solvable model into an ``AttributeError`` at the call site.
+
+        # --- #1059: the auto-route did not certify -- fall back to the default path ---
+        #
+        # The route is a *decision*, not a commitment. When it comes back without
+        # a certificate the caller is left holding an uncertified point that the
+        # spatial path would often have proven optimal (the panel: ``alan``
+        # uncertified 3.000 after 180 s vs certified 2.925 in 0.18 s). So spend
+        # the remainder of the budget on the path that certifies, and return the
+        # better of the two -- see ``_merge_route_and_fallback`` for why the
+        # route deliberately does NOT warm-start the fallback any more.
+        logger.info(
+            "Convex MINLP auto-route did not certify (status=%s, gap_certified=%s) "
+            "after %.2f s; falling back to the default path with %.2f s remaining",
+            getattr(_mip_nlp_result, "status", None),
+            getattr(_mip_nlp_result, "gap_certified", None),
+            _route_elapsed,
+            _route_remaining,
+        )
+        model = _pre_route_model
+        _solver = None
+        # ``time_limit`` is deliberately NOT reduced. The default path measures
+        # its own elapsed from ``_solve_t0`` (``t_start = _solve_t0``), which was
+        # taken before the route ran, and ``model._solve_deadline`` is anchored
+        # there too -- so the route's wall is already charged against the
+        # caller's budget. Subtracting it a second time double-charges: measured
+        # on ``alan`` at a 60 s limit, the fallback saw 30 s elapsed against a
+        # 29.9 s limit and returned ``time_limit`` after 1 node with no
+        # incumbent, which is the failure this whole change exists to remove.
+        _ROUTE_FALLBACK_NOTE.append(
+            f"{_auto_route_reason}; "
+            + (
+                f"raised {type(_route_raised).__name__}: {_route_raised}"
+                if _route_raised is not None
+                else f"did not certify in {_route_elapsed:.2f}s "
+                f"(status={getattr(_mip_nlp_result, 'status', None)})"
             )
-        return _mip_nlp_result
+            + f" -> fell back to the default path with {_route_remaining:.2f}s"
+        )
+        # #1059: hand the routed result forward so the wrapper can return the
+        # better of the two. This is the "never worse than the route" contract;
+        # ``_merge_route_and_fallback`` documents why it is a merge rather than a
+        # warm start. Carried on the same rail as the note, for the same reason:
+        # the fallback cannot reach the default path's ~67 return sites.
+        from discopt.modeling.core import ObjectiveSense as _RouteObjSense
+
+        _ROUTE_FALLBACK_STATE.append(
+            (
+                _mip_nlp_result,
+                _pre_route_model._objective is not None
+                and _pre_route_model._objective.sense == _RouteObjSense.MAXIMIZE,
+            )
+        )
+        # Fall through to the default spatial / NLP branch-and-bound below.
 
     # --- Surrogate (model-based) derivative-free search (no certificate) ---
     #
@@ -19617,6 +21295,215 @@ def solve_model(
     if nlp_solver in ("ipm", "sparse_ipm", "simplex"):
         nlp_solver = "pounce"
 
+    # --- Convex NLP fast path: skip B&B for convex continuous problems ---
+    if (
+        _pure_continuous
+        and _pure_continuous_convexity_known
+        and _pure_continuous_is_convex
+        and not _callbacks_force_bb  # #1500: see the entry-route note above
+    ):
+        logger.info("Convex NLP detected — solving with single NLP (global optimality guaranteed)")
+        _declare_route(
+            f"convex-nlp: single {nlp_solver} NLP solve (continuous model proved convex)"
+        )
+        smooth = _kink_epigraph_solve(
+            model,
+            time_limit,
+            t_start,
+            ipopt_options=ipopt_options,
+            nlp_solver=nlp_solver,
+            initial_point=initial_point,
+            gap_tolerance=gap_tolerance,
+            abs_gap_tol=abs_gap_tolerance,
+        )
+        if smooth is not None:
+            return smooth
+        _withheld: list = []
+
+        def _single_nlp(limit: float) -> SolveResult:
+            # The certificate's exact repair stops on the role-1 deadline alone, so a
+            # slice has to reach it there (emfl100_3_3: NLP 0.7 s, repair 22 s).
+            _stop = _ROLE1_DEADLINE.get()
+            if limit < time_limit:
+                _stop = min(t_start + limit, math.inf if _stop is None else _stop)
+            _token = _ROLE1_DEADLINE.set(_stop)
+            try:
+                return _solve_continuous(
+                    model,
+                    limit,
+                    ipopt_options,
+                    t_start,
+                    nlp_solver,
+                    initial_point=initial_point,
+                    warm_start=warm_start,
+                    gap_tolerance=gap_tolerance,
+                    certify_convex=True,
+                    withheld_out=_withheld,
+                    abs_gap_tol=abs_gap_tolerance,
+                )
+            finally:
+                _ROLE1_DEADLINE.reset(_token)
+
+        _has_norm = _model_contains_norm(model)
+        # The slices are wall-clock, so ``deterministic`` keeps the order without them.
+        _slices = _has_norm and _convex_norm_slices_enabled() and not _tuning().deterministic
+        if _slices:
+            # #2893: at a kink of a norm the NLP can iterate to the end of its budget. It
+            # gets a slice, then the tangent planes do, and only a model neither closed
+            # goes back to the NLP with all the time left. Both slices saturate (#1153).
+            _nlp_slice = _role2_saturate(
+                _CONVEX_NORM_NLP_SLICE * time_limit, _CONVEX_NORM_NLP_SLICE
+            )
+            result = _single_nlp(_nlp_slice)
+            if result.status != "optimal":
+                _tangent_slice = _role2_saturate(
+                    _CONVEX_NORM_TANGENT_SLICE * time_limit, _CONVEX_NORM_TANGENT_SLICE
+                )
+                _so_far = time.perf_counter() - t_start
+                by_tangents = _convex_tangent_resolve(
+                    model,
+                    result,
+                    min(time_limit, _so_far + _tangent_slice),
+                    t_start,
+                    gap_tolerance,
+                    abs_gap_tolerance,
+                )
+                if by_tangents is not None:
+                    return by_tangents
+                if _so_far >= 0.9 * _nlp_slice:  # the slice, not the NLP, ended it
+                    result = _single_nlp(time_limit)
+        else:
+            result = _single_nlp(time_limit)
+        result.convex_fast_path = True
+        if result.status == "optimal":
+            return result
+        polished = _convex_polish_resolve(
+            model,
+            result,
+            time_limit,
+            ipopt_options,
+            t_start,
+            nlp_solver,
+            gap_tolerance,
+            withheld_reason=_withheld[-1] if _withheld else None,
+            abs_gap_tol=abs_gap_tolerance,
+        )
+        if polished is not None:
+            return polished
+        if _has_norm and not _slices:
+            by_tangents = _convex_tangent_resolve(
+                model, result, time_limit, t_start, gap_tolerance, abs_gap_tolerance
+            )
+            if by_tangents is not None:
+                return by_tangents
+        # The convex NLP may fail to certify for two reasons handled here.
+        from discopt._relax.factorable_reform import has_clearable_denominator
+
+        # #1565: the denominator clear below is the same per-constraint rewrite
+        # as the presolve factorable pass and is bounded by the same clock. On
+        # expiry it returns the model untouched (its "nothing to clear" answer),
+        # so this branch is not taken; the abstention is logged here because the
+        # once-per-solve presolve summary has already been written.
+        _clear_hook = _presolve_deadline.abandon_hook("factorable-clear")
+        _clear_logged: set[str] = set()
+
+        def _clear_expired() -> bool:
+            if not _clear_hook():
+                return False
+            if "factorable-clear" not in _clear_logged:
+                _clear_logged.add("factorable-clear")
+                logger.info(
+                    "denominator clearing abandoned mid-traversal: time limit spent; "
+                    "the model is left unchanged (#1565)"
+                )
+            return True
+
+        if _model_contains_nonsmooth_node(model):
+            # (1) Non-smooth objective/constraints (abs/min/max): a smooth
+            # gradient-based solver oscillates at the kink (e.g. min |x| over
+            # [-1, 1] returns ~0.99 with iteration_limit). The spatial McCormick
+            # B&B has an *exact* piecewise relaxation for these nodes and
+            # certifies them, so fall back to it rather than returning the
+            # unconverged point.
+            logger.info(
+                "Convex NLP did not certify (status=%s) on a non-smooth model; "
+                "retrying via spatial B&B (exact piecewise relaxation)",
+                result.status,
+            )
+            _pure_continuous_is_convex = False
+            _root_is_convex = False
+            _pure_continuous_force_spatial = True
+            # Fall through to the spatial B&B below.
+        elif has_clearable_denominator(model) and (
+            (cleared := factorable_reformulate(model, clear_only=True, deadline=_clear_expired))
+            is not model
+        ):
+            # (2) An ill-conditioned division whose denominator reaches toward
+            # zero (like st_e17's 0.2458*x0**2/x1 with x1 down to 1e-5). If the
+            # model has a sign-definite non-constant denominator — which the
+            # relaxation otherwise drops to general_nl — clear it (exact,
+            # value-preserving) and fall back to the sound spatial B&B, which can
+            # certify it. Only clearing is applied (no convexity-destroying
+            # mixed-product lift).
+            logger.info(
+                "Convex NLP did not certify (status=%s); clearing sign-definite "
+                "denominator and retrying via spatial B&B",
+                result.status,
+            )
+            model = cleared
+            _pure_continuous_is_convex = False
+            _root_is_convex = False
+            _root_constraint_mask = None  # stale: cleared constraint is nonconvex
+            try:
+                from discopt._rust import model_to_repr
+
+                _model_repr = model_to_repr(model, getattr(model, "_builder", None))
+            except Exception as exc:  # noqa: BLE001 - same fallback as the first repr
+                # #1520: kept as a sound fallback, like the solve's first repr
+                # (#1516): no repr only disables FBBT/presolve.
+                _warn_fallback_once(
+                    "Rust model repr (cleared model)", exc, "FBBT/presolve disabled"
+                )
+                _model_repr = None
+            # Fall through to the spatial B&B below (rebuilt from `model`).
+        elif result.status == "error" and result.x is None:
+            # (3) #1507: the single NLP failed outright and left no verified
+            # point. The typical cause on a convex model is Ipopt's code 2
+            # (``Infeasible_Problem_Detected``), which ``_IPOPT_STATUS_MAP`` maps
+            # to ``error`` because a local-infeasibility verdict is not itself a
+            # proof. Returning that bare ``error`` abandons the question; the
+            # spatial B&B's relaxation is a sound outer approximation that can
+            # prove infeasibility (an empty relaxation) or find and certify a
+            # point, so hand the model to it -- the same fall-through the
+            # convexity-unknown route takes on an NLP error (#266). The convex
+            # shortcut is dropped (``_root_is_convex = False``) so NLP-BB does
+            # not re-run the same failing NLP; only an extra sound search is
+            # added, never a verdict.
+            logger.info(
+                "Convex NLP failed (status=error) with no verified point; "
+                "retrying via spatial B&B for a sound verdict (issue #1507)"
+            )
+            _pure_continuous_is_convex = False
+            _root_is_convex = False
+            _pure_continuous_force_spatial = True
+            # Fall through to the spatial B&B below.
+        elif _model_contains_log_sum_exp(model):
+            # (4) ``log(1 + exp(u))`` in unbounded variables may have no minimizer, or
+            # no curvature to bound one with. The tree still bounds it.
+            logger.info(
+                "Convex NLP did not certify (status=%s) on a log-sum-exp model; "
+                "retrying via spatial B&B",
+                result.status,
+            )
+            _pure_continuous_is_convex = False
+            _root_is_convex = False
+            _pure_continuous_force_spatial = True
+        else:
+            # Nothing clearable, the model is smooth, and the NLP left a verified
+            # point or stopped on a limit: return the NLP result unchanged (no
+            # regression).
+            return result
+
     # --- Pure continuous: one local NLP, only when the caller asked for it ---
     # #2600: only ``skip_convex_check=True`` takes this route. A classifier that
     # abstained (timed out or failed) used to send the model here as well, so a
@@ -19661,7 +21548,9 @@ def solve_model(
         if _cont_result.status != "error":
             # C-33/SC-1 (P0): reaching this route means convexity was NOT
             # established -- the user set skip_convex_check (#2600: a classifier
-            # abstention no longer comes here).
+            # abstention no longer comes here). The KNOWN-convex case already
+            # returned via the convex fast path above, so a *convex* certificate
+            # can never be lost here.
             # On a nonconvex model the single NLP finds only a LOCAL optimum, which
             # is not global — emitting it with gap_certified=True (and bound set to
             # the local objective) is a FALSE optimality certificate (a nonconvex
@@ -30353,6 +32242,99 @@ def _pounce_midpath_continuation(
     return second, second.raw_status == 0 and not _pounce_midpath(second, tol)
 
 
+def _convex_polish_resolve(
+    model: Model,
+    result: SolveResult,
+    time_limit: float,
+    ipopt_options: Optional[dict],
+    t_start: float,
+    nlp_solver: str,
+    gap_tolerance: float,
+    withheld_reason: Optional[str] = None,
+    abs_gap_tol: Optional[float] = None,
+) -> Optional[SolveResult]:
+    """One tight re-solve of a convex NLP whose certificate was withheld (#2389).
+
+    The free-column repair (:func:`_exact_free_repair_bound`) certifies a point
+    whose slopes toward unbounded sides are rounding residue, but not one where
+    they are real: arki0012's pounce point stopped at stationarity 1.2e-9, with
+    slopes up to 2.4e-8 facing ``+inf``, and no sign-feasible multiplier exists
+    there (a deletion filter on the repair LP leaves a 74-row conflict, infeasible
+    by 1.7e-10). A warm-started re-solve at the endgame polish's tolerances
+    (``_ENDGAME_POLISH_NLP_OPTIONS``, #1869) moved it to slopes of 3.2e-15, where
+    the repair certifies with a gap of 1.2e-10. The re-solve runs the same
+    certificate, so it only ever replaces the result with a certified one; any
+    other outcome returns ``None`` and the caller continues as before. Under the
+    repair's flag, with the remaining time, and only on a model with an unbounded
+    variable side (the repair's class).
+    """
+    if not _free_repair_enabled() or result.x is None:
+        return None
+    if result.status not in ("iteration_limit", "feasible"):
+        return None
+    # Only when the certificate was withheld for the repair's reason: the residual
+    # gates passed and the tangent bound failed on slopes facing an unbounded side.
+    # A refusal by #849's residual gate (empty interior, multipliers not to be
+    # trusted) must stand: ``min x s.t. (x-3)^2 <= 0`` with ``x >= 1`` free above
+    # was certified by a re-solve before this gate (PR #2393 review).
+    if withheld_reason != "free-slope":
+        return None
+    # Only the class the repair is for: a model with an unbounded (or default-box)
+    # variable side. Elsewhere a withheld certificate is a deliberate refusal this
+    # re-solve must not second-guess: ``(x-3)^2 <= 0`` on a finite box has a
+    # single feasible point, #849's guard withholds it, and test_945 pins that.
+    far = False
+    for v in model._variables:
+        lo_v = np.asarray(v.lb, dtype=np.float64)
+        hi_v = np.asarray(v.ub, dtype=np.float64)
+        if np.any(~(lo_v > -_FREE_REPAIR_FAR)) or np.any(~(hi_v < _FREE_REPAIR_FAR)):
+            far = True
+            break
+    if not far:
+        return None
+    # No wall-clock gate here (#912: a clock may decide when to stop, not how much
+    # work to do): the re-solve runs on the caller's own ``time_limit``, and
+    # ``_solve_continuous`` caps it at what is left of that deadline.
+    from discopt.warm_start import primal_point_from_result
+
+    x0 = primal_point_from_result(model, result)
+    opts = dict(ipopt_options or {})
+    opts.update(_ENDGAME_POLISH_NLP_OPTIONS)
+    logger.info("Convex NLP certificate withheld; one polish re-solve at tol 1e-12 (#2389)")
+    polished = _solve_continuous(
+        model,
+        time_limit,
+        opts,
+        t_start,
+        nlp_solver,
+        initial_point=x0,
+        gap_tolerance=gap_tolerance,
+        certify_convex=True,
+        abs_gap_tol=abs_gap_tol,
+    )
+    if polished.status != "optimal":
+        return None
+    polished.convex_fast_path = True
+    return polished
+
+
+#: Parts of ``time_limit`` a convex model with a norm gives its first NLP and then the
+#: tangent-plane solve (#2893); what is left goes back to the NLP if neither closed it.
+_CONVEX_NORM_NLP_SLICE = 0.25
+_CONVEX_NORM_TANGENT_SLICE = 0.5
+
+
+def _convex_norm_slices_enabled() -> bool:
+    """``DISCOPT_CONVEX_NORM_SLICES`` (default ON, ``=0`` opts out; #2893): a convex model
+    with a norm gives the NLP and the tangent planes a slice each, and the tangent planes
+    work in the box of the points no worse than a known one. ``=0`` is the path before: the
+    NLP with the whole budget, then
+    :mod:`discopt.solvers.convex_cutting_plane_legacy` in the declared box.
+    ``deterministic=True`` keeps that order too (a slice is a wall-clock limit), with the
+    new tangent-plane solve. Measurement: performance-plan.md section 231, W5."""
+    return _env_flag("DISCOPT_CONVEX_NORM_SLICES", default=True)
+
+
 def _kink_epigraph_enabled() -> bool:
     """``DISCOPT_KINK_EPIGRAPH`` (default ON, ``=0`` opts out): ``abs``, ``max`` and ``min``
     as a column and linear rows, ``t >= x, t >= -x`` for ``|x|``, where that is exact.
@@ -30362,6 +32344,167 @@ def _kink_epigraph_enabled() -> bool:
     ``=0`` is the path before: the NLP on the model with its kinks, then the spatial search.
     Measurement: performance-plan.md section 275."""
     return _env_flag("DISCOPT_KINK_EPIGRAPH", default=True)
+
+
+def _kink_epigraph_solve(
+    model: Model,
+    time_limit: float,
+    t_start: float,
+    *,
+    ipopt_options: Optional[dict],
+    nlp_solver: str,
+    initial_point: Optional[np.ndarray],
+    gap_tolerance: float,
+    abs_gap_tol: Optional[float],
+) -> Optional[SolveResult]:
+    """Solve a convex continuous model with ``abs``, ``max`` or ``min`` in its epigraph form.
+
+    An interior-point solve does not converge to a minimizer at a kink: a lasso of six
+    variables took its 3,000 iterations 15 times over. ``nonsmooth.epigraph`` replaces
+    ``|u|`` by ``t >= u, t >= -u``. One NLP then solves the lifted model, and the result is
+    checked on ``model`` by :func:`discopt.solvers.mip_nlp._unlift_result`.
+
+    ``None``, which leaves ``model`` to the routes after this one, unless every such term
+    lifts, the lifted model is itself proved convex (``max(x**2, -x)`` is, but
+    ``abs(x**2)`` gives the row ``-x**2 <= t``) and the solve ends certified.
+    """
+    if not _kink_epigraph_enabled():
+        return None
+    from discopt._relax.nonsmooth_lift import complete_lifted_point, source_duals
+    from discopt.solvers.mip_nlp import _unlift_result
+    from discopt.transformations import get as _get_transformation
+
+    lifted = _get_transformation("nonsmooth.epigraph").apply(model)
+    if lifted is model or _model_contains_nonsmooth_node(lifted):
+        return None
+    known, convex, _ = _classify_model_convexity(lifted, failure_label="Convex lift check failed")
+    if not (known and convex):
+        return None
+    result = _solve_continuous(
+        lifted,
+        time_limit,
+        ipopt_options,
+        t_start,
+        nlp_solver,
+        initial_point=(
+            None if initial_point is None else complete_lifted_point(lifted, initial_point)
+        ),
+        gap_tolerance=gap_tolerance,
+        certify_convex=True,
+        abs_gap_tol=abs_gap_tol,
+    )
+    if result.status != "optimal":
+        logger.info("Convex NLP on the epigraph form: %s", result.status)
+        return None
+    duals = (result.constraint_duals, result.bound_duals_lower, result.bound_duals_upper)
+    result = _unlift_result(
+        result, model, lifted, gap_tolerance=gap_tolerance, abs_gap_tol=abs_gap_tol
+    )
+    if result.status != "optimal":
+        return None
+    result.constraint_duals, result.bound_duals_lower, result.bound_duals_upper = source_duals(
+        lifted, duals
+    )
+    result.convex_fast_path = True
+    return result
+
+
+def _convex_tangent_resolve(
+    model: Model,
+    result: SolveResult,
+    time_limit: float,
+    t_start: float,
+    gap_tolerance: float,
+    abs_gap_tol: Optional[float],
+) -> Optional[SolveResult]:
+    """Solve a convex model the single NLP left uncertified by tangent planes.
+
+    For a model with a norm (:func:`_model_contains_norm`), whose minimizer may sit
+    where the norm has no gradient. ``None`` unless it closes the gap: see
+    :mod:`discopt.solvers.convex_cutting_plane`.
+
+    With a feasible point in hand (the early primal seed, or the NLP's), the box is
+    the one of the points no worse than it (#2893). That closes most open columns of a
+    distance model such as ``emfl050_3_3``, and loses nothing: a point outside it is
+    worse than the incumbent, and the bound published is never above the incumbent.
+
+    ``DISCOPT_CONVEX_NORM_SLICES=0`` runs the solve as it was, without that box.
+    """
+    from discopt._early_primal import current_seed
+    from discopt.modeling.core import ObjectiveSense
+    from discopt.solvers import convex_cutting_plane, convex_cutting_plane_legacy
+    from discopt.warm_start import primal_point_from_result
+
+    objective_spec = model._objective
+    if objective_spec is None:
+        return None
+    evaluator = _make_evaluator(model)
+    n = int(evaluator.n_variables)
+    refuse, region = _termwise_certificate_region(model, n)
+    if refuse:
+        return None
+    lb = np.concatenate([np.asarray(v.lb, dtype=np.float64).ravel() for v in model._variables])
+    ub = np.concatenate([np.asarray(v.ub, dtype=np.float64).ravel() for v in model._variables])
+    if lb.size != n:
+        return None
+    cl, cu = _infer_constraint_bounds(model, evaluator)
+    cl, cu = np.asarray(cl, dtype=np.float64), np.asarray(cu, dtype=np.float64)
+    starts = [np.zeros(n)]
+    if result.x is not None:
+        starts.insert(0, primal_point_from_result(model, result))
+    rewritten = _convex_norm_slices_enabled()
+    seed = current_seed() if rewritten else None
+    if (
+        seed is not None
+        and np.asarray(seed.x).size == n
+        and tuple(v.name for v in model._variables) == seed.names
+    ):
+        starts.insert(0, np.asarray(seed.x, dtype=np.float64))
+    # The point may miss a row by ``_FEAS_TOL``, so its value may be below the optimum.
+    # The solve therefore never returns a bound above it.
+    cutoff = None
+    if rewritten:
+        cutoff = convex_cutting_plane.feasible_value(evaluator, starts, lb, ub, cl, cu)
+    incumbent = cutoff
+    if cutoff is not None and objective_spec.sense == ObjectiveSense.MAXIMIZE:
+        incumbent = -cutoff
+    implied = _fbbt_implied_box(model, n, incumbent=incumbent)
+    if implied is not None:
+        lb, ub = np.maximum(lb, implied[0]), np.minimum(ub, implied[1])
+        if np.any(lb > ub):
+            return None
+    abs_tol = _DEFAULT_ABS_GAP_TOL if abs_gap_tol is None else float(abs_gap_tol)
+
+    def closed(obj: float, bound: float) -> bool:
+        return _gap_values_converged(obj, bound, gap_tolerance, abs_tol)
+
+    in_region = (lambda _p: True) if region is None else region.contains
+    args = (evaluator, lb, ub, cl, cu, starts, closed, t_start + time_limit, in_region)
+    out: Any
+    if rewritten:
+        out = convex_cutting_plane.solve_convex_by_tangents(
+            *args, cutoff=math.inf if cutoff is None else cutoff
+        )
+    else:
+        out = convex_cutting_plane_legacy.solve_convex_by_tangents(*args)
+    if out is None:
+        return None
+    logger.info("Convex model with a norm solved by tangent planes: %d LPs", out.iterations)
+    sign = -1.0 if objective_spec.sense == ObjectiveSense.MAXIMIZE else 1.0
+    objective, bound = sign * out.objective, sign * out.bound
+    return SolveResult(
+        status="optimal",
+        objective=objective,
+        bound=bound,
+        bound_valid=True,
+        bound_source="convex_proof",
+        gap=_relative_gap_from_objective_bound(objective, bound),
+        gap_certified=True,
+        x=_unpack_solution(model, out.x),
+        wall_time=time.perf_counter() - t_start,
+        node_count=0,
+        convex_fast_path=True,
+    )
 
 
 #: Below this much of ``time_limit`` left, a stalled ``gauss_newton="auto"`` solve
@@ -38272,6 +40415,20 @@ _CRATE_ASKED: contextvars.ContextVar[Optional[Model]] = contextvars.ContextVar(
 )
 
 
+def _crate_left_open(result: SolveResult) -> bool:
+    """Whether the Python routes go on from ``result``, a crate's answer without a proof or
+    a budget that ended it. After a spatial search only if it has no point or no bound: with
+    both it would be a second search of the same kind for the same proof.
+
+    The routes that go on are the ones the crate does not replace yet (#2936): measured on
+    MINLPLib at 30 s, a final crate answer lost 14 certificates main held (arki0019, the
+    ball_mk4 and ndcc persp models, sssd22-08persp, watercontamination0202r/0303r, emfl)."""
+    if (result.solver_stats or {}).get("rust/class") == "spatial":
+        halfway = result.bound is None and result.x is not None
+        return result.status == "unknown" or (halfway and result.status != "time_limit")
+    return result.status in ("feasible", "unknown")
+
+
 #: Options the crate honours (``solve_model``'s names). Every other option of
 #: ``solve_model`` keeps a call on the default routes when it is set, so an option added
 #: later does too until the crate honours it.
@@ -38415,6 +40572,72 @@ def _crate_class_of(model: Model) -> tuple[str, ...]:
 _NO_RUST_FORM = (IndexError, NotImplementedError, RecursionError, TypeError, ValueError)
 
 
+def _convex_but_for_rounding(model: Model) -> bool:
+    """Whether every row of ``model`` is linear and its objective quadratic, with a Hessian that
+    is positive semidefinite up to rounding.
+
+    The default routes take such a model for convex and subtract a charge from the bound
+    (#1682). How large a charge they accept depends on the value of a point they hold by then
+    (#2893), and there is none before the crate is asked, so
+    :func:`_proved_convex_here` said no and ``watercontamination0202r`` (least eigenvalue
+    -1.6e-14, largest 53) went to a spatial search (#2925). They judge the model again
+    with their own proof, so a yes here decides who solves it and no more.
+    """
+    from discopt._relax.convexity.certificate import _QP_EXACT_CONVEXITY_MAX_N, _charge_can_be_small
+    from discopt._relax.problem_classifier import (
+        ProblemClass,
+        classify_problem,
+        dense_Q,
+        extract_qp_data,
+    )
+
+    if classify_problem(model) not in (ProblemClass.QP, ProblemClass.MIQP):
+        return False
+    if sum(v.size for v in model._variables) > _QP_EXACT_CONVEXITY_MAX_N:
+        return False
+    hessian = extract_qp_data(model).Q  # with a zero row for each slack
+    if hessian.shape[0] > _QP_EXACT_CONVEXITY_MAX_N:
+        return False
+    return _charge_can_be_small(dense_Q(hessian))
+
+
+def _plainly_nonconvex(model: Model, time_limit: float) -> bool:
+    """Whether one reading shows that ``model`` is not convex, so that nothing need prove it.
+
+    ``False`` says nothing; a model with a node that Rust does not have is one such, and one
+    that takes longer than ``time_limit`` to read."""
+    from discopt import _rust
+    from discopt._repr_cache import readonly_model_repr
+
+    try:
+        return bool(_rust.plainly_nonconvex_py(readonly_model_repr(model), time_limit))
+    except _NO_RUST_FORM as exc:
+        logger.debug("no early look at the convexity of the model: %s", exc)
+        return False
+
+
+def _proved_convex_here(
+    model: Model, time_limit: float, gap_tolerance: float = 1e-4, abs_gap_tolerance: float = 1e-6
+) -> bool:
+    """Whether the default routes hold ``model`` for convex: a quadratic objective that is
+    convex but for rounding, or the classifier in time, with the allowance for the rounding
+    of an expanded square that they give it (#1682)."""
+    from discopt._relax.convexity.certificate import (
+        convexity_charge_scope,
+        set_charge_scope_abs_gap_tol,
+    )
+
+    try:
+        if _convex_but_for_rounding(model):
+            return True
+        with convexity_charge_scope():
+            set_charge_scope_abs_gap_tol(abs_gap_tolerance, gap_tolerance)
+            return model.convexity(time_limit=time_limit).is_convex is True
+    except Exception as exc:  # as in ``_classify_model_convexity`` (#1520)
+        _warn_fallback_once("Convexity detection failed", exc, "treating convexity as unknown")
+        return False
+
+
 @_stamp_layer_timing
 # ``Model.solve`` asks the crate before ``solve_model``, whose wrapper is the only other
 # place the record of fallback warnings is reset: without this, one warning of a crate
@@ -38464,6 +40687,14 @@ def _solve_by_crate(
     for which in _crate_class_of(model):
         if _highs_engine_named(which):
             continue  # the caller asked for HiGHS, an engine the crate does not have
+        if which == "spatial":
+            # A convex model keeps the convex routes, which certify it by its multipliers;
+            # the spatial search spends the whole limit on arki0019 and the ndcc perspectives.
+            prove = min(_CONVEX_LOOK_SHARE * left(), _CONVEX_LOOK_MAX_S)
+            if not _plainly_nonconvex(model, prove) and _proved_convex_here(
+                model, prove, float(gap_tolerance), abs_gap_tol
+            ):
+                return None
         find = None
         if which == "spatial" and start is None and warm_start is None:
             # Once: the crate may search in turns.
