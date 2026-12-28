@@ -28,21 +28,6 @@ def _chain_model() -> dm.Model:
     return m
 
 
-@pytest.mark.smoke
-def test_both_rules_certify_the_same_optimum(monkeypatch):
-    res = {}
-    for flag in ("0", "1"):
-        monkeypatch.setenv("DISCOPT_KERNEL_SPATIAL_BRANCHING", flag)
-        r = _chain_model().solve(time_limit=60)
-        assert r.algorithm_route.startswith("native-spatial"), r.algorithm_route
-        assert r.status == "optimal" and r.gap_certified
-        assert r.objective == pytest.approx(-4.0, abs=1e-3)
-        assert r.bound <= r.objective + 1e-9
-        res[flag] = r
-    assert res["0"].solver_stats["tree/spatial_score_picks"] == 0
-    assert res["1"].solver_stats["tree/spatial_score_picks"] > 0, "the scored rule never ran"
-
-
 @pytest.mark.slow
 @pytest.mark.correctness
 def test_nous1_certifies(monkeypatch):

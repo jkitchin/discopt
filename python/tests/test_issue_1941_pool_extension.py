@@ -87,6 +87,7 @@ def _rosenbrock():
     return m
 
 
+@pytest.mark.usefixtures("python_routes")
 @pytest.mark.parametrize("on", ["0", "1"])
 def test_switch_fires_and_keeps_the_bound_sound(monkeypatch, on):
     # #2015: the native kernel now takes this model; the test is about the Python tree.

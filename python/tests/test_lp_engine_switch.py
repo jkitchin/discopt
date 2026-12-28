@@ -196,8 +196,12 @@ def test_lp_auto_falls_back_to_highs_when_rust_errors(clean_env):
 _UNDECIDED = """
 import sys
 sys.path.insert(0, sys.argv[1])
-from discopt import Model
+from discopt import Model, solver
 from discopt.ml.predictor import add_predictor
+
+# The fallback is the Python MILP route's; the crate answers a MILP first (it says
+# infeasible here, as HiGHS does).
+solver._crate_declines = lambda options: "the Python tree"
 from test_np_tree_decomposition_defects import _stump_ensemble
 
 m = Model()
@@ -241,6 +245,7 @@ def test_milp_auto_falls_back_to_highs_when_rust_errors(clean_env):
     assert r.solver_stats["lp/engine_fallback"] == 1
 
 
+@pytest.mark.usefixtures("python_routes")
 @pytest.mark.parametrize(
     "pin", [("DISCOPT_LP_ENGINE", "rust"), ("DISCOPT_LP_MILP_BACKEND", "rust")]
 )

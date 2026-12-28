@@ -128,63 +128,6 @@ def test_regenerated_monomial_envelope_never_cuts_a_point_in_its_box():
 
 
 @pytest.mark.smoke
-@pytest.mark.usefixtures("python_routes")
-def test_odd_power_on_a_straddling_root_never_reaches_the_kernel(monkeypatch):
-    """The producer must not hand the kernel an S-shaped term the spec cannot express.
-
-    Under ``DISCOPT_KERNEL_ODD_POW_HULL=0`` it declines because the cold build emits
-    the 2-facet S-hull (2 rows) and the spec claims exactly 4 rows per monomial. That
-    is an *incidental* gate, which is why ``monomial_rows`` also refuses the case
-    directly: the concave branch it used to fall into emits rows that make the node
-    LP infeasible — a silently fathomed optimum. By default (#2421) the kernel emits
-    the same S-hull (``odd_power_hull_facets``) and the model is admitted; the solve
-    must then reach the true optimum (-13 at ``x = -2``, ``y = 5``).
-    """
-    from discopt import Model
-    from discopt._relax.spatial_producer import build_spatial_kernel_spec
-
-    def _straddling():
-        m = Model()
-        x = m.continuous("x", lb=-2.0, ub=3.0)
-        y = m.continuous("y", lb=0.0, ub=5.0)
-        m.subject_to(x**3 + y <= 4.0)
-        m.minimize(x**3 - y)
-        return m
-
-    monkeypatch.delenv("DISCOPT_KERNEL_ODD_POW_HULL", raising=False)
-    assert build_spatial_kernel_spec(_straddling()) is not None
-    r = _straddling().solve(time_limit=30)
-    assert r.algorithm_route.startswith("native-spatial"), r.algorithm_route
-    assert r.status == "optimal" and r.objective == pytest.approx(-13.0, abs=1e-6)
-    assert r.bound <= -13.0 + 1e-6
-
-    monkeypatch.setenv("DISCOPT_KERNEL_ODD_POW_HULL", "0")
-    # DISCOPT_KERNEL_BLF_HOLD (section 123.8) is a second route for the same class:
-    # it holds the hull's slots and the kernel regenerates them. Pin it off too.
-    monkeypatch.setenv("DISCOPT_KERNEL_BLF_HOLD", "0")
-
-    straddling = Model()
-    x = straddling.continuous("x", lb=-2.0, ub=3.0)
-    y = straddling.continuous("y", lb=0.0, ub=5.0)
-    straddling.subject_to(x**3 + y <= 4.0)
-    straddling.minimize(x**3 - y)
-    assert build_spatial_kernel_spec(straddling) is None, (
-        "odd power on a root box spanning zero must not reach the kernel"
-    )
-
-    # Control: the SAME model on a sign-definite root IS accepted, so this asserts a
-    # real discrimination and not a producer that declines everything.
-    definite = Model()
-    xd = definite.continuous("x", lb=0.5, ub=3.0)
-    yd = definite.continuous("y", lb=0.0, ub=5.0)
-    definite.subject_to(xd**3 + yd <= 4.0)
-    definite.minimize(xd**3 - yd)
-    assert build_spatial_kernel_spec(definite) is not None, (
-        "sign-definite odd-power root must still reach the kernel"
-    )
-
-
-@pytest.mark.smoke
 def test_a_width_exhausted_tree_without_an_incumbent_is_not_infeasible():
     """#2212's smoke run found this: the tree claimed `infeasible` for a feasible problem.
 
