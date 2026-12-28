@@ -69,8 +69,9 @@ def test_cli_runs_scripted_repl_solve(tmp_path, monkeypatch):
     # fires and the scripted REPL never starts. That is a better solve, not a
     # worse one; it just leaves this test with no subject. Pin the path whose
     # tree the debugger exists to inspect rather than trusting a model to keep
-    # being slow enough to have one.
-    monkeypatch.setenv("DISCOPT_CONVEX_MINLP_ROUTE", "0")
+    # being slow enough to have one: DISCOPT_DETERMINISTIC=1 steps the Rust crate aside
+    # for the Python spatial tree (the crate has no clock-free mode).
+    monkeypatch.setenv("DISCOPT_DETERMINISTIC", "1")
     script = tmp_path / "cmds.pdbg"
     script.write_text("info\nbreak if nodes>=1\ncontinue\nprint bound\ncontinue\n")
     err = io.StringIO()

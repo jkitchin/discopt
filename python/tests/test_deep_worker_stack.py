@@ -147,6 +147,7 @@ def test_deep_solve_runs_under_an_address_space_cap():
     assert int(workers) > 0
 
 
+@pytest.mark.usefixtures("python_routes")
 def test_deep_solve_native_time_is_carried_back_once(monkeypatch):
     """The solve's deep worker is the thread ``_run_with_deep_recursion`` starts, which
     carries its timing back (#2750). A second carry-back in ``_scoped_deep_recursion``
