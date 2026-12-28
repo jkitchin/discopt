@@ -79,7 +79,7 @@ def test_cstr_certifies_on_the_repaired_incumbent(name, objective, route, reques
     reach a 1e-6 gap there; 1e-5 still exercises the relative criterion under an
     explicit ``abs_gap_tolerance=1e-9`` (#2000 item 2)."""
     if route == "python":
-        request.getfixturevalue("other_routes")
+        request.getfixturevalue("python_routes")
     m = parse_gams_file(os.path.join(DATA, name))
     r = m.solve(time_limit=120, gap_tolerance=1e-5, abs_gap_tolerance=1e-9, threads=1)
     stats = r.solver_stats or {}

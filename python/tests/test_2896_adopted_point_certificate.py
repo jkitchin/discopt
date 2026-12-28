@@ -62,9 +62,8 @@ def _solve(monkeypatch, *, maximize=False, seed=0.0, **route):
 
 @pytest.mark.parametrize("maximize", [False, True])
 @pytest.mark.parametrize("status", ["feasible", "time_limit", "node_limit"])
-def test_adopted_point_that_meets_the_bound_is_certified(
-    monkeypatch, maximize, status, python_routes
-):
+@pytest.mark.usefixtures("python_routes")
+def test_adopted_point_that_meets_the_bound_is_certified(monkeypatch, maximize, status):
     r = _solve(monkeypatch, maximize=maximize, status=status)
     assert r.objective == pytest.approx(0.0, abs=1e-9)
     assert r.bound == pytest.approx(0.0, abs=1e-9)
@@ -82,13 +81,15 @@ def test_adopted_point_that_meets_the_bound_is_certified(
         ("exit gate refused", {"solver_stats": {"spatial/exit_gate_refused": 1.0}}),
     ],
 )
-def test_no_certificate_without_a_proved_closed_gap(monkeypatch, why, route, python_routes):
+@pytest.mark.usefixtures("python_routes")
+def test_no_certificate_without_a_proved_closed_gap(monkeypatch, why, route):
     r = _solve(monkeypatch, **route)
     assert not r.gap_certified and r.status != "optimal", why
     assert "certificate/adopted_point" not in (r.solver_stats or {}), why
 
 
-def test_a_route_pair_with_no_adoption_is_left_alone(monkeypatch, python_routes):
+@pytest.mark.usefixtures("python_routes")
+def test_a_route_pair_with_no_adoption_is_left_alone(monkeypatch):
     """The route's own verdict stands: it may withhold a certificate for a reason only
     it knows, so a closed pair it reported uncertified is not upgraded here."""
     r = _solve(
@@ -102,7 +103,8 @@ def test_a_route_pair_with_no_adoption_is_left_alone(monkeypatch, python_routes)
 
 
 @pytest.mark.parametrize("tols,certified", [((1e-4, 1e-6), False), ((1e-4, 1e-2), True)])
-def test_the_gap_is_judged_at_the_routes_tolerances(monkeypatch, tols, certified, python_routes):
+@pytest.mark.usefixtures("python_routes")
+def test_the_gap_is_judged_at_the_routes_tolerances(monkeypatch, tols, certified):
     """The tolerances the route was judged at decide, not the caller's: the pair is 5e-3
     apart, which only the looser absolute tolerance closes."""
     r = _solve(monkeypatch, bound=-5e-3, _judged_gap_tolerances=tols)
@@ -110,7 +112,8 @@ def test_the_gap_is_judged_at_the_routes_tolerances(monkeypatch, tols, certified
     assert ("certificate/adopted_point" in (r.solver_stats or {})) is certified
 
 
-def test_a_point_that_fails_verification_is_not_certified(monkeypatch, python_routes):
+@pytest.mark.usefixtures("python_routes")
+def test_a_point_that_fails_verification_is_not_certified(monkeypatch):
     """The adopted point is verified again before it certifies anything. The second check
     is made to fail, and nothing else changes from the certified case."""
     import discopt.modeling.core as core

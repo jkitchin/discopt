@@ -39,7 +39,8 @@ def _small_nonconvex():
     return m
 
 
-def test_model_solve_charges_its_pre_work(monkeypatch, python_routes):
+@pytest.mark.usefixtures("python_routes")
+def test_model_solve_charges_its_pre_work(monkeypatch):
     """Fails before: ``solve_model`` got the full limit after 1 s of pre-work."""
     import discopt._tape_nlp_evaluator as tne
 
@@ -67,7 +68,8 @@ def test_model_solve_charges_its_pre_work(monkeypatch, python_routes):
     assert seen[0] <= 19.0, seen
 
 
-def test_sizing_walk_is_charged(monkeypatch, python_routes):
+@pytest.mark.usefixtures("python_routes")
+def test_sizing_walk_is_charged(monkeypatch):
     """Fails before: the recursion gate's sizing walk ran before ``solve_model``
     started its clock and was charged to nothing. ``Model.solve`` now sizes the
     model itself (a cache hit for the gate) and deducts the walk."""

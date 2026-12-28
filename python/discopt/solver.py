@@ -16776,7 +16776,9 @@ def solve_model(
         ``(UB-LB)/max(|UB|,|LB|,1e-10)`` is itself large, so the absolute arm
         is the one that binds.
     threads : int, default 1
-        Number of CPU threads (reserved for future use).
+        Threads of the tree search of ``solver="rust"`` and ``solver="gurobi"``. The engines
+        of this function do not read it: their MILP engine takes ``DISCOPT_MILP_THREADS``.
+        :meth:`Model.solve` passes a number above 1 to the Rust solver that it asks first.
     deterministic : bool, default False
         Make the search a function of the model rather than of machine speed, by
         rendering every **role-2** wall budget inert (see
@@ -40369,7 +40371,7 @@ def _solve_rust(
             "solver='rust' needs the extension built with it: "
             "maturin develop --release --features solver (Rust 1.89 or newer)."
         )
-    if gdp_method not in ("big-m", "hull", "mbigm", "auto"):
+    if gdp_method not in _CRATE_GDP_METHODS:
         raise ValueError(
             f"gdp_method={gdp_method!r} is not available with solver='rust'; pass 'big-m', "
             "'hull', 'mbigm' or 'auto'."
@@ -40506,7 +40508,8 @@ _CRATE_HONOURS = frozenset(
         "warm_start",
         # A debugger shows the solve that runs without it (#2933).
         "debug",
-        # Its MILP trees search with this many threads.
+        # Threads of the MILP engine's tree, alone and under a convex or a linearized
+        # model. Every other search of the crate is serial, and no route behind it reads this.
         "threads",
         # Not ``deterministic``: the crate has no mode that makes its tree independent of
         # the clock. Measured 2026-12-27 on nvs13 at machine load ~12, three
@@ -40522,6 +40525,11 @@ _CRATE_HONOURS = frozenset(
     }
 )
 
+#: The values of ``gdp_method`` that write declared logic as ordinary rows the crate can take.
+#: ``"simplex"`` and ``"binary_multiplication"`` write products for the routes behind it, and
+#: every other value names an algorithm.
+_CRATE_GDP_METHODS = frozenset({"big-m", "hull", "mbigm", "auto"})
+
 
 def _crate_declines(options: Mapping[str, Any]) -> Optional[str]:
     """Why a call with ``options`` is not one for the crate, or ``None``.
@@ -40534,6 +40542,8 @@ def _crate_declines(options: Mapping[str, Any]) -> Optional[str]:
     params = inspect.signature(solve_model).parameters
     for name, value in options.items():
         if name in _CRATE_HONOURS or value is None:
+            continue
+        if name == "gdp_method" and isinstance(value, str) and value in _CRATE_GDP_METHODS:
             continue
         default = params[name].default if name in params else False
         if isinstance(value, dict) and not value:
@@ -40716,27 +40726,27 @@ def _solve_by_crate(
     initial_point: Optional[np.ndarray],
     warm_start: Optional[dict] = None,
     debug: Optional["DebugSession"] = None,
-    threads: int = 1,
+    threads: Optional[int] = None,
     deterministic: bool = False,
+    gdp_method: Optional[str] = None,
 ) -> Optional[SolveResult]:
     """Solve ``model`` with the Rust crate if it belongs to one of its classes.
 
     ``None`` leaves the model to the Python routes: it is in no class of the crate
     (:func:`_crate_class_of`), the extension has no crate, or the crate refuses it or fails.
     Any other answer, judged by :func:`_rust_result`, is the solve's, proved or not.
-    ``threads`` above one is the number of threads of its MILP trees; otherwise they take
-    :func:`_milp_tree_threads`, and one under ``deterministic``.
+
+    ``threads`` above 1 is the number the crate's MILP engine takes. 1 is the default of
+    ``Model.solve``, so it asks for nothing: the engine takes :func:`_milp_tree_threads`, as
+    it does for 0, and one under ``deterministic``. ``gdp_method`` is one of
+    :data:`_CRATE_GDP_METHODS`.
     """
     from discopt import _rust
 
+    asked_threads = 1 if threads is None else _whole_option("threads", threads)
+    deterministic = bool(deterministic or _deterministic_active())
     if not all(hasattr(_rust, kind.entry) for kind in _CRATE_CLASSES.values()):
         return None
-    if deterministic or _deterministic_active():
-        tree_threads = 1
-    elif int(threads) > 1:
-        tree_threads = int(threads)
-    else:
-        tree_threads = _milp_tree_threads()
     t0 = time.perf_counter()
     abs_gap_tol = _resolve_abs_gap_tolerance(abs_gap_tolerance)
     _GAP_TOLERANCES.append((float(gap_tolerance), abs_gap_tol))
@@ -40775,7 +40785,9 @@ def _solve_by_crate(
             find,
             warm_start,
             debug,
-            tree_threads,
+            asked_threads,
+            gdp_method or "big-m",
+            deterministic,
         )
         if debug is not None:
             t0 += debug.held - held  # nobody pays for a pause
@@ -40827,9 +40839,10 @@ def _early_point(
     return None if seed is None else np.asarray(seed.x, dtype=np.float64).tolist()
 
 
-def _logic_as_rows(model: Model) -> Optional[Model]:
+def _logic_as_rows(model: Model, method: str = "big-m") -> Optional[Model]:
     """``model`` with its declared logic as ordinary rows, its own columns first.
 
+    ``method`` is the ``gdp_method`` that writes them.
     ``None`` where that cannot be: the routes that lower it themselves say why. A defect of
     the lowering (``RuntimeError``) is raised, as it is there: they call the same one.
     """
@@ -40839,7 +40852,11 @@ def _logic_as_rows(model: Model) -> Optional[Model]:
     if not has_declared_logic(model):
         return model  # a complementarity is lowered where it is declared
     try:
-        work = _get_transformation("gdp").apply(model, method="big-m")
+        # Ahead of ``solve_model``'s ``_scoped_deep_recursion``, and the lowering recurses
+        # once per level of a row: a disjunct with a long sum ended in a ``RecursionError``.
+        work = _run_deep_if_needed(
+            model, lambda: _get_transformation("gdp").apply(model, method=method)
+        )
     except (NotImplementedError, TypeError, ValueError) as exc:
         logger.debug("logic crate: no rows for the declared logic (%s)", exc)
         return None
@@ -40868,11 +40885,11 @@ def _ask_crate(
     find: Optional[Callable[[], Optional[list[float]]]] = None,
     warm_start: Optional[dict] = None,
     debug: Optional["DebugSession"] = None,
-    threads: Optional[int] = None,
+    threads: int = 1,
+    gdp_method: str = "big-m",
+    deterministic: bool = False,
 ) -> Optional[SolveResult]:
-    """The crate's judged answer for ``model`` as one of the class ``which``, or ``None``.
-
-    ``threads`` is that of a MILP tree, :func:`_milp_tree_threads` when ``None``."""
+    """The crate's judged answer for ``model`` as one of the class ``which``, or ``None``."""
     from discopt import _rust
     from discopt._repr_cache import readonly_model_repr
 
@@ -40880,7 +40897,7 @@ def _ask_crate(
     t0 = time.perf_counter()
     work = model
     if which == "logic":
-        rows = _logic_as_rows(model)
+        rows = _logic_as_rows(model, gdp_method)
         if rows is None:
             return None
         work = rows
@@ -40909,8 +40926,14 @@ def _ask_crate(
     elif which == "continuous":
         del options["max_nodes"]  # one local solve
         options["from_duals"] = _crate_start_duals(model, warm_start)
-    elif which not in ("geometric", "spatial"):  # a spatial search is serial
-        options["threads"] = _milp_tree_threads() if threads is None else threads
+    elif which == "spatial":
+        if threads > 1 and not deterministic:  # serial, but products may be a MILP
+            options["threads"] = threads
+    elif which != "geometric":
+        if deterministic:
+            options["threads"] = 1
+        else:
+            options["threads"] = threads if threads > 1 else _milp_tree_threads()
     if which == "logic":
         options["switched"] = True
     if which in ("logic", "spatial"):

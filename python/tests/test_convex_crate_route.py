@@ -150,6 +150,7 @@ def test_every_option_of_model_solve_is_honoured_or_declined():
         "abs_gap_tolerance",
         "initial_solution",
         "warm_start",
+        "threads",
         "llm",
         "validate",
         "verify_incumbent",

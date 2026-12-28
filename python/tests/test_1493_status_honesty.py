@@ -170,7 +170,8 @@ def test_single_nlp_error_names_the_backend_return_code():
 
 
 @pytest.mark.unit
-def test_error_status_always_carries_a_reason(monkeypatch, python_routes):
+@pytest.mark.usefixtures("python_routes")
+def test_error_status_always_carries_a_reason(monkeypatch):
     """Backstop in ``Model.solve``: a route that returns a bare ``error`` gets a reason."""
 
     def _bare_error(*args, **kwargs):
@@ -186,7 +187,8 @@ def test_error_status_always_carries_a_reason(monkeypatch, python_routes):
 
 
 @pytest.mark.unit
-def test_backstop_keeps_a_route_supplied_reason(monkeypatch, python_routes):
+@pytest.mark.usefixtures("python_routes")
+def test_backstop_keeps_a_route_supplied_reason(monkeypatch):
     def _reasoned_error(*args, **kwargs):
         return SolveResult(status="error", error="specific cause")
 

@@ -205,6 +205,7 @@ def test_nested_cone_rows_are_passed_up_unchanged(monkeypatch):
 
 
 @pytest.mark.parametrize("builder", ["nested", "flat"])
+@pytest.mark.usefixtures("python_routes")
 def test_solves_agree_with_big_m_on_the_convex_route(monkeypatch, builder):
     monkeypatch.setenv(FLAG, "1")
 

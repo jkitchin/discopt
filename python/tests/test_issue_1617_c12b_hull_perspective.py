@@ -216,8 +216,13 @@ def _solve(monkeypatch, flag, method="hull", **box):
     return build_synthesis_nl(**box).solve(gdp_method=method, time_limit=600)
 
 
+@pytest.mark.usefixtures("python_routes")
 def test_hull_root_bound_is_the_perspective_relaxation(monkeypatch):
-    r = _solve(monkeypatch, "1")
+    # The convex-MINLP auto-pick of NLP-BB is gone (the crate takes such a model), so the
+    # route this measured is asked for by name. The Python spatial tree's root bound on
+    # it is -502.9947, sound but 0.005 short of the hull relaxation.
+    monkeypatch.setenv(FLAG, "1")
+    r = build_synthesis_nl().solve(gdp_method="hull", nlp_bb=True, time_limit=600)
     assert r.status == "optimal"
     assert r.objective == pytest.approx(SYNTH_OPT, abs=1e-3)
     assert r.root_bound is not None

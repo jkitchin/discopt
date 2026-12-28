@@ -45,14 +45,21 @@ The crate steps aside (`_crate_declines`, `_crate_class_of`) when
 
 - an option outside `_CRATE_HONOURS` differs from its default. The crate honours
   `time_limit`, `gap_tolerance`, `abs_gap_tolerance`, `max_nodes`, `initial_point`,
-  `warm_start`, `debug`, `threads` and `sensitivity`. Any other option
-  (`deterministic`, whose tree the crate cannot make independent of the clock, `solver=`, `nlp_bb`, `decomposition`, `gdp_method`, `highs_options`, `milp_backend`, a
+  `warm_start`, `debug`, `threads` and `sensitivity`. A `gdp_method` of
+  `_CRATE_GDP_METHODS` (`"big-m"`, `"hull"`, `"mbigm"`, `"auto"`) writes the rows of the
+  `logic` class and changes nothing for a model without declared logic. Any other option
+  (`deterministic`, whose tree the crate cannot make independent of the clock, `solver=`,
+  `nlp_bb`, `decomposition`, any other `gdp_method`, `highs_options`, `milp_backend`, a
   callback, `solution_pool`, a knob of the spatial tree, ...) belongs to a Python route;
 - a `SolverTuning` of the caller is in scope;
 - the model has no objective, a row lowered with `gdp_method="simplex"`, a complementarity
   pair kept native, or a node with no Rust form (`dm.custom`, `dm.external`). A model with a
   constant objective is not offered to `spatial`, and a continuous model with declared
   blocks is not offered to `continuous`.
+
+`threads` above 1 is the number of the crate's MILP engine. 1 is the default of
+`Model.solve` and asks for nothing: the engine takes `DISCOPT_MILP_THREADS`, or one per CPU
+up to four. A spatial search is serial.
 
 A test of the Python spatial tree forces it with the `python_routes` fixture
 (`python/tests/conftest.py`), which makes `_crate_declines` refuse every call.

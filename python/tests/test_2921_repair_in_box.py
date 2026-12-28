@@ -176,7 +176,8 @@ def test_a_large_system_nothing_cheap_solves_is_declined(why, monkeypatch):
     assert rep.x is None and "too large" in rep.reason
 
 
-def test_a_search_that_overran_does_not_cancel_the_repair(monkeypatch, python_routes):
+@pytest.mark.usefixtures("python_routes")
+def test_a_search_that_overran_does_not_cancel_the_repair(monkeypatch):
     """The solve keeps time back for the repair, and it gets it after an overrun too."""
     limit = 3.0
     left = []

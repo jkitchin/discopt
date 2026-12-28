@@ -321,12 +321,18 @@ a local solve, or it does not at all, and then the route begins with `lagrangian
 ### What it honours, and what makes it step aside
 
 These arguments keep a model with the Rust solver: `time_limit`, `gap_tolerance`,
-`abs_gap_tolerance`, `max_nodes`, `initial_solution`, `warm_start`, `debug` and `threads`.
-So do those that only add to the result or its checks, such as `validate`.
+`abs_gap_tolerance`, `max_nodes`, `initial_solution`, `warm_start`, `debug`, `threads` and
+`gdp_method` as `"big-m"`, `"hull"`, `"mbigm"` or `"auto"`. So do those that only add to the
+result or its checks, such as `validate`.
+
+`threads` is the number of threads of the search of a linear model, and of the linear
+problems that a convex one with integers is solved by. Without it, or with `threads=1`, the
+default, the solver takes one per CPU and at most four; `DISCOPT_MILP_THREADS=1` asks for one.
+The search of a nonconvex model has one thread.
 
 **Any other option of `solve` that differs from its default makes it step aside**, because
 the option belongs to one of the other engines: `rlt=True`,
-`strategy="depth_first"`, `nlp_solver="ipopt"`, `pounce_options={...}`, `gdp_method="hull"`,
+`strategy="depth_first"`, `nlp_solver="ipopt"`, `pounce_options={...}`, `gdp_method="loa"`,
 `nlp_bb=True`, `heuristics={...}`, `deterministic=True` (the Rust solver's tree still
 depends on the clock), a `SolverTuning`, a callback. An
 option changes the engine, then, and not only the thing it is named after. Compare

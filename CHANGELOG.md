@@ -172,6 +172,12 @@ The release procedure that produces these entries is documented in
 
 ### Changed
 
+- **`threads` and `gdp_method` no longer take a model away from the Rust solver (#2610).** `solve(threads=2)`,
+  and `gdp_method="hull"`, `"mbigm"` or `"auto"`, sent the model to the older engines, which do not read
+  `threads` at all. Now the Rust solver takes both: `threads` above 1 is the number of threads of its search of
+  a linear model and of the linear problems under a convex one, and `gdp_method` writes the rows of declared
+  logic. Without them nothing changes. A `threads` that is not a whole number of at least 0 is a `ValueError`;
+  it was ignored. `solver="bb"` still runs the older engines.
 - **More models with an "objective constraint" are solved as convex (#2921).** `min z` with `z == g(x)` and
   `g` convex was already read as `z >= g(x)`. That now also works when the objective uses several such
   variables, and when presolve has given them bounds the equality implies anyway. MINLPLib
@@ -186,6 +192,12 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **A linear model with more than 1,000 integer columns in one row could end without a point (#2610).** `min sum(x)` over
+  `sum(x) >= 1` with 1,001 binaries used up any time limit, and with 5,000 it ran for 36 s at a limit of 15 s: presolve
+  scanned the row for every pair of columns to see that a domination tightens nothing. It reads that off the sums of the
+  row now, with the same reductions, and takes 0.1 s for 5,000 columns. The pass also keeps to the time limit.
+- **A long row inside a disjunct, or a long logical formula, crashed a default solve** with a `RecursionError`:
+  the lowering for the Rust solver ran ahead of the guard for deep expressions (#1808, #2610).
 - **Convex models over variables without bounds lost their proof.** With `log`, `sqrt`, a power, `exp` or an entropy of a sum of
   such variables the optimum was found and reported as `feasible`, or the solve ran to the limit. Of 300 random models of
   this kind `Model.solve()` proves 299 in 1 s each, 189 before. A row such as `log(E) <= c` or `sqrt(E) <= c`, which is proved
