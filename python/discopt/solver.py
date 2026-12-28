@@ -38416,6 +38416,10 @@ _NO_RUST_FORM = (IndexError, NotImplementedError, RecursionError, TypeError, Val
 
 
 @_stamp_layer_timing
+# ``Model.solve`` asks the crate before ``solve_model``, whose wrapper is the only other
+# place the record of fallback warnings is reset: without this, one warning of a crate
+# failure silenced the same site for every later solve in the process.
+@_scoped_fallback_warnings
 def _solve_by_crate(
     model: Model,
     *,
