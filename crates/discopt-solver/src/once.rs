@@ -11,7 +11,7 @@ use crate::{as_given, linear, remaining, rewrite, with_numbers};
 use discopt_core::bnb::convex_solve::prove_convex_with;
 use discopt_core::bnb::in_tree_presolve::one_per_scalar;
 use discopt_core::bnb::point_check::PointCheck;
-use discopt_core::bnb::spatial_build::{BuildRefusal, RefusalKind};
+use discopt_core::bnb::spatial_build::{domain_box, with_domain_rows, BuildRefusal, RefusalKind};
 use discopt_core::bnb::spatial_solve::{
     check_nesting, Solution, SolveMethod, SolveOptions, SolveStatus,
 };
@@ -35,6 +35,10 @@ pub struct OnePoint {
     /// The run it is from. Its multipliers are those of the constraints as given, one per
     /// scalar row in their order, and of the bounds as declared.
     pub run: LocalRun,
+    /// A variable that rests where a function of it ends, as at 2 for `sqrt(x - 2)`, and not at
+    /// a bound of its own. No multipliers of the model as declared are known then: `run` has
+    /// one for that end.
+    pub at_domain_end: Option<usize>,
 }
 
 /// Solve a continuous model that is proven convex within `prove_time` by one local solve, from
@@ -61,11 +65,44 @@ pub fn solve_convex_once(
     }
     let folded = (check_nesting(model).is_err()).then(|| rewrite::chains_as_sums(model));
     let model = folded.as_ref().unwrap_or(model);
+    let opts = remaining(opts, started);
+    let mut found = match with_domain_rows(model) {
+        // As the box in [`on_rows`], for an argument of more than one variable.
+        Some((own, columns)) => {
+            let from = from.map(|d| Duals {
+                rows: [&d.rows[..], &vec![0.0; columns.len()]].concat(),
+                ..d.clone()
+            });
+            let mut found = on_rows(&own, &opts, prove_time, from.as_ref())?;
+            if let Some(one) = &mut found {
+                one.leave_rows(&own, &columns);
+            }
+            found
+        }
+        None => on_rows(model, &opts, prove_time, from)?,
+    };
+    // Another method goes on from a point that is not proved.
+    if let Some(one) = (found.as_mut()).filter(|one| one.solution.status == SolveStatus::Optimal) {
+        debug::at_once("convex", model, &one.solution);
+    }
+    Ok(found)
+}
+
+/// [`solve_convex_once`] on a `model` with one variable per column, whose nesting is no more
+/// than the walks of it allow.
+fn on_rows(
+    model: &ModelRepr,
+    opts: &SolveOptions,
+    prove_time: Option<Duration>,
+    from: Option<&Duals>,
+) -> Result<Option<OnePoint>, BuildRefusal> {
+    let started = Instant::now();
+    let refusal = |kind| move |detail| BuildRefusal { kind, detail };
     let summed = exact_sums(model);
     if let Some((own, numbers)) = summed.inexact.then(|| with_columns(model)).flatten() {
         // The columns and rows of the model as given come first. Multipliers to start from
         // have none for the new columns.
-        let mut found = solve_convex_once(
+        let mut found = on_rows(
             &own,
             &with_numbers(&numbers, remaining(opts, started)),
             prove_time,
@@ -123,9 +160,13 @@ pub fn solve_convex_once(
     let declared = |of: fn(&VarInfo) -> &Vec<f64>| -> Vec<f64> {
         model.variables.iter().flat_map(|v| of(v).clone()).collect()
     };
-    let (lo, hi) = (declared(|v| &v.lb), declared(|v| &v.ub));
+    let own_box = (declared(|v| &v.lb), declared(|v| &v.ub));
+    // And where a function ends: nothing else keeps an interior point method, whose steps go
+    // around a point that is not there, inside of `log(x - 2)` if the optimum is at 2.
+    let (mut lo, mut hi) = own_box.clone();
+    domain_box(model, &mut lo, &mut hi);
     let from = from.filter(|_| summed.added == 0);
-    let Some((x, run)) = local.recorded(&start, (&lo, &hi), time, from) else {
+    let Some((x, mut run)) = local.recorded(&start, (&lo, &hi), time, from) else {
         return Ok(None);
     };
     let mut check = PointCheck::new(model).map_err(refusal(RefusalKind::Function))?;
@@ -143,6 +184,7 @@ pub fn solve_convex_once(
             point = p;
         }
     }
+    let at_domain_end = without_domain_ends(&x, &mut run.duals, (&lo, &hi), &own_box);
     let weight = match form {
         Some(form) => weights_of(model, form.model(), &mut local, &run.duals.rows, &x),
         None => Some(run.duals.rows.clone()),
@@ -192,22 +234,38 @@ pub fn solve_convex_once(
     if solution.x.is_none() {
         return Ok(None);
     }
-    let mut one = OnePoint { solution, run };
+    let mut one = OnePoint {
+        solution,
+        run,
+        at_domain_end,
+    };
     one.narrow(given.n_vars, given.constraints.len());
-    // Another method goes on from a point that is not proved.
-    if one.solution.status == SolveStatus::Optimal {
-        debug::at_once("convex", given, &one.solution);
-    }
     Ok(Some(one))
 }
 
 impl OnePoint {
+    /// Without the last rows of `own`, which say where a function ends, one for each of
+    /// `columns`.
+    fn leave_rows(&mut self, own: &ModelRepr, columns: &[usize]) {
+        let first = own.constraints.len() - columns.len();
+        let x = self.solution.x.as_deref().unwrap_or_default();
+        let ends = own.constraints[first..].iter().zip(columns);
+        // As in [`without_domain_ends`]: the multiplier of a row that holds the point is more
+        // than its distance from there.
+        let resting = ends
+            .zip(&self.run.duals.rows[first..])
+            .find(|((c, _), dual)| dual.abs() > (own.arena.evaluate(c.body, x) - c.rhs).abs());
+        self.at_domain_end = self.at_domain_end.or(resting.map(|((_, &j), _)| j));
+        self.narrow(own.n_vars, first);
+    }
+
     /// Without the columns and rows past the first `cols` and `rows`.
     fn narrow(&mut self, cols: usize, rows: usize) {
         (self.solution.x.iter_mut()).for_each(|x| x.truncate(cols));
         self.run.duals.lower.truncate(cols);
         self.run.duals.upper.truncate(cols);
         self.run.duals.rows.truncate(rows);
+        self.at_domain_end = self.at_domain_end.filter(|&j| j < cols);
     }
 }
 
@@ -221,6 +279,33 @@ fn resting(x: &[f64], duals: &Duals, (lo, hi): (&[f64], &[f64])) -> Vec<f64> {
         _ => v,
     };
     x.iter().enumerate().map(on).collect()
+}
+
+/// Take out the multipliers of the ends in `lo..hi` that are not those of `own`, the box as
+/// declared. The first variable that rests on one, whose multiplier is then no rounding: the
+/// others are 0 up to the accuracy of the solve.
+fn without_domain_ends(
+    x: &[f64],
+    duals: &mut Duals,
+    (lo, hi): (&[f64], &[f64]),
+    own: &(Vec<f64>, Vec<f64>),
+) -> Option<usize> {
+    let mut resting = None;
+    for (j, v) in x.iter().enumerate() {
+        for (at, declared, dual) in [
+            (lo[j], own.0[j], &mut duals.lower[j]),
+            (hi[j], own.1[j], &mut duals.upper[j]),
+        ] {
+            if at == declared {
+                continue;
+            }
+            match dual.abs() > (v - at).abs() {
+                true => resting = resting.or(Some(j)),
+                false => *dual = 0.0,
+            }
+        }
+    }
+    resting
 }
 
 /// The multipliers `rows` of `model` at `x` for the rows of `form`, the same model written
@@ -284,7 +369,7 @@ fn beginning(start: Option<&[f64]>, (lo, hi): (&[f64], &[f64])) -> Vec<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Model, ObjectiveSense::*};
+    use crate::{Expr, Model, ObjectiveSense::*, Var};
 
     const INF: f64 = f64::INFINITY;
 
@@ -303,6 +388,110 @@ mod tests {
         m.add_constraint(1.0, x + y, INF).unwrap();
         m.add_constraint(b, x - y, b).unwrap();
         repr(&m)
+    }
+
+    /// `min (x - a)^2` with `u ln u <= 5`, `u = x / 2 - 1`: at 2, where the logarithm ends, for
+    /// `a` below that. The solve had the box as declared and took 3,000 iterations there.
+    #[test]
+    fn an_optimum_where_a_function_ends_is_found_at_once() {
+        for (a, own, at_end) in [
+            (0.5, -INF, Some(0)),
+            (0.5, 2.0, None),
+            (0.5, -7.0, Some(0)),
+            (3.0, -INF, None),
+        ] {
+            let mut m = Model::new();
+            let x = m.add_var(VarType::Continuous, own, INF).unwrap();
+            let y = m.add_var(VarType::Continuous, -INF, INF).unwrap();
+            let u = 0.5 * x - 1.0;
+            m.add_constraint(-INF, u.clone() * u.log(), 5.0).unwrap();
+            m.set_objective(Minimize, (x - a).pow(2.0) + (y - 1.0).pow(2.0))
+                .unwrap();
+            let one = solve_convex_once(&repr(&m), &SolveOptions::default(), None, None);
+            let one = one.unwrap().unwrap();
+            let s = &one.solution;
+            let (best, want) = (a.max(2.0), (a.max(2.0) - a).powi(2));
+            assert_eq!(s.status, SolveStatus::Optimal, "{s:?}");
+            assert!((s.x.as_ref().unwrap()[0] - best).abs() < 1e-5, "{s:?}");
+            assert!((s.objective.unwrap() - want).abs() < 1e-6, "{s:?}");
+            assert!(s.local_iterations < 100, "{s:?}");
+            assert_eq!(one.at_domain_end, at_end, "{own} {:?}", one.run.duals);
+            let slope = 2.0 * (best - a);
+            let lower = one.run.duals.lower[0];
+            assert!((lower - slope).abs() < 1e-5, "{lower} for {slope}");
+        }
+    }
+
+    /// The same for `u = -0.3 x - 0.7 y - 2` and `v = 2 x + 0.4`, both at 0 or above it: the
+    /// solve goes around for 3 s without the rows `u >= 0` and `v >= 0`.
+    #[test]
+    fn an_optimum_where_a_function_of_two_variables_ends_is_found_at_once() {
+        for (a, at_end) in [(-1.0, true), (-9.0, false)] {
+            let mut m = Model::new();
+            let x = m.add_var(VarType::Continuous, -INF, INF).unwrap();
+            let y = m.add_var(VarType::Continuous, -INF, INF).unwrap();
+            let (u, v) = (-0.3 * x - 0.7 * y - 2.0, 2.0 * x + 0.4);
+            m.add_constraint(-INF, u.clone() * u.log(), 9.0).unwrap();
+            let f = 0.5 * (x + 1.0).pow(2.0) + (y - a).pow(2.0) + 2.0 * v.pow(1.5);
+            m.set_objective(Minimize, f).unwrap();
+            let one = solve_convex_once(&repr(&m), &SolveOptions::default(), None, None);
+            let one = one.unwrap().unwrap();
+            let s = &one.solution;
+            assert_eq!(s.status, SolveStatus::Optimal, "{s:?}");
+            assert!(s.local_iterations < 100, "{s:?}");
+            let (x, d) = (s.x.as_ref().unwrap(), &one.run.duals);
+            assert_eq!((x.len(), d.rows.len(), d.lower.len()), (2, 1, 2));
+            // `x` is at its own end in both, and `y` at that of the logarithm in the first.
+            let on = (-0.3 * x[0] - 0.7 * x[1] - 2.0).abs() < 1e-5;
+            assert!((x[0] + 0.2).abs() < 1e-5 && on == at_end, "{x:?}");
+            assert_eq!(one.at_domain_end, Some(0));
+        }
+    }
+
+    /// Rows that the proof is of in another form: `sqrt(E) <= 3` as `E <= 9`. The multiplier
+    /// was left out of the bound then, and each of these went on to a tree.
+    #[test]
+    fn a_rewritten_row_keeps_its_multiplier() {
+        type Row = fn(Var, Var) -> Expr;
+        let below: [(&str, Row, f64); 5] = [
+            ("sqrt", |x, y| (x.pow(2.0) + y.pow(2.0) + 1.0).sqrt(), 2.0),
+            (
+                "scaled",
+                |x, y| 3.0 * (x.pow(2.0) + y.pow(4.0) + 1.0).sqrt(),
+                5.0,
+            ),
+            ("log", |x, y| (x.pow(2.0) + y.exp()).log(), 1.0),
+            ("exp", |x, y| (x.pow(2.0) + y.pow(2.0) - x).exp(), 4.0),
+            ("power", |x, y| (x.pow(2.0) + y.exp()).pow(0.7), 2.0),
+        ];
+        let above: [(&str, Row, f64); 2] = [
+            ("product", |x, y| x * y, 2.0),
+            (
+                "root",
+                |x, y| 5.0 * (-x.pow(2.0) - y.pow(2.0) + 4.0).sqrt(),
+                3.0,
+            ),
+        ];
+        let ways = below.map(|r| (r, true)).into_iter();
+        for ((name, row, side), le) in ways.chain(above.map(|r| (r, false))) {
+            for scale in [1.0, 40.0] {
+                let mut m = Model::new();
+                let x = m.add_var(VarType::Continuous, 0.01, 6.0).unwrap();
+                let y = m.add_var(VarType::Continuous, 0.01, 6.0).unwrap();
+                let (lo, hi) = if le { (-INF, side) } else { (side, INF) };
+                m.add_constraint(lo, row(x, y), hi).unwrap();
+                let sense = if le || name == "root" {
+                    Maximize
+                } else {
+                    Minimize
+                };
+                m.set_objective(sense, scale * (x + 2.0 * y)).unwrap();
+                let one = solve_convex_once(&repr(&m), &SolveOptions::default(), None, None);
+                let one = one.unwrap().expect(name);
+                assert_eq!(one.solution.status, SolveStatus::Optimal, "{name} {one:?}");
+                assert!(one.run.duals.rows[0].abs() > 0.1, "{name}: not at its side");
+            }
+        }
     }
 
     #[test]

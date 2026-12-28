@@ -47,6 +47,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+/// The infinity of the LP.
+const LP_INF: f64 = 1e20;
+
 /// FBBT sweeps and convergence tolerance for the root box.
 const FBBT_SWEEPS: usize = 20;
 const FBBT_TOL: f64 = 1e-8;
@@ -425,6 +428,10 @@ pub struct SolveOptions {
     /// Rows of the model stand for a condition where an integer switches them on, and points
     /// are judged by the condition ([`PointCheck::switched`]).
     pub switched: bool,
+    /// Another method takes the model if this one refuses it, as in `Model.solve()` of the
+    /// Python package. The spatial search then refuses a model with a term past the infinity
+    /// of the LP, `1 / (1e-30 (1 + x^2))`, whose bound does not move however long it runs.
+    pub others_follow: bool,
     /// Methods that are off by default.
     pub extra: Extra,
     /// What the last solve left for this one, and where this one leaves its own. `None`
@@ -540,6 +547,7 @@ impl Default for SolveOptions {
             local_options: Vec::new(),
             trial: false,
             switched: false,
+            others_follow: false,
             extra: Extra::default(),
             memory: None,
         }
@@ -2005,6 +2013,21 @@ pub fn root_box(model: &ModelRepr, deadline: Option<Instant>) -> Option<(Vec<f64
             (lo[j], hi[j]) = (before.0[j], before.1[j]);
         }
     }
+    // `x^2 + 2 x + 3 <= 0` has no point, and each sweep only moves the upper end of `x` further
+    // out. An end past the infinity of the LP is none that the LP can hold: the declared one
+    // stays.
+    for v in &model.variables {
+        for k in 0..v.size {
+            let (l, u) = declared_bounds(v, k);
+            let j = v.offset + k;
+            if lo[j] >= LP_INF && l < LP_INF {
+                lo[j] = l;
+            }
+            if hi[j] <= -LP_INF && u > -LP_INF {
+                hi[j] = u;
+            }
+        }
+    }
     Some((lo, hi))
 }
 
@@ -2154,6 +2177,12 @@ fn search_spatial(
         });
     };
     let mut build = build_spatial_spec(model, &lo, &hi, deadline)?;
+    if let Some(j) = build.past.filter(|_| opts.others_follow) {
+        return Err(BuildRefusal {
+            kind: RefusalKind::PastSentinel,
+            detail: format!("column {j} lies wholly past the LP infinity"),
+        });
+    }
     let offset = build.offset;
     told.values(sign, offset);
     attach_form_row_ranges(&mut build.spec);
