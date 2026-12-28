@@ -338,28 +338,42 @@ def _knapsack(seed: int = 3, n: int = 60) -> Model:
 
 
 @pytest.mark.slow
-def test_the_highs_milp_route_honors_the_absolute_tolerance():
-    """#1258 made the verified HiGHS route the DEFAULT for pure MILP.
+@pytest.mark.parametrize(
+    "engine, route",
+    [
+        pytest.param(None, "rust-linear", marks=pytest.mark.requires_rust_solver),
+        pytest.param("rust", "native-milp"),
+        pytest.param("highs", "highs-milp", marks=pytest.mark.requires_highs),
+    ],
+)
+def test_every_milp_route_honors_the_absolute_tolerance(engine, route, monkeypatch):
+    """The default MILP route is ``rust-linear`` (the Rust solver); ``DISCOPT_LP_ENGINE``
+    pins the in-process Rust engine or HiGHS.
 
-    That route hardcoded ``("mip_abs_gap", 1e-6)`` with no caller parameter, so
-    ``abs_gap_tolerance`` was silently ignored on the most common linear path --
-    reintroducing exactly the constant #1243 exists to remove, on a new route.
+    The HiGHS route once hardcoded ``("mip_abs_gap", 1e-6)`` with no caller parameter
+    (#1258), so ``abs_gap_tolerance`` was silently ignored there -- the constant #1243
+    exists to remove, on a new route. Every route is one place where that can recur.
 
-    Proven by a LOOSE tolerance rather than a tight one: if the value never
-    reached HiGHS's termination test, both arms would close the gap identically.
-    A loose arm that stops early can only happen if the number arrived.
+    Proven by a LOOSE tolerance rather than a tight one: if the value never reached the
+    engine's termination test, both arms would close the gap identically. A loose arm that
+    stops early can only happen if the number arrived. Measured: 1384 tight on all three,
+    and 1365 (Rust) or 1366 (HiGHS) against a bound of 1385 loose.
     """
+    if engine is None:
+        monkeypatch.delenv("DISCOPT_LP_ENGINE", raising=False)
+    else:
+        monkeypatch.setenv("DISCOPT_LP_ENGINE", engine)
     tight = _knapsack().solve(time_limit=60, gap_tolerance=1e-9)
     loose = _knapsack().solve(time_limit=60, gap_tolerance=1e-9, abs_gap_tolerance=50.0)
 
     for r in (tight, loose):
-        assert r.algorithm_route and "highs-milp" in r.algorithm_route, r.algorithm_route
+        assert r.algorithm_route and route in r.algorithm_route, r.algorithm_route
         assert r.bound is not None
 
     tight_gap = abs(tight.objective - tight.bound)
     loose_gap = abs(loose.objective - loose.bound)
     assert loose_gap > tight_gap + 1e-9, (
-        f"the loose absolute tolerance did not reach HiGHS: tight gap {tight_gap}, "
+        f"the loose absolute tolerance did not reach the engine: tight gap {tight_gap}, "
         f"loose gap {loose_gap}"
     )
     assert loose_gap <= 50.0 + 1e-6

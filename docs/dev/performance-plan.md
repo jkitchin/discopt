@@ -32949,3 +32949,29 @@ Adding to a block that is in the cache is cheaper than keeping it, so the wide m
 | wall | 447 s | 454 s |
 
 915 pairs of certificates of one model were compared: the 5 that disagree all have the old `syn05hfsg` in them. 7 of the 239 have another node count or bound. A further 342 solves with a random unit from 1e-4 to 1e7 for each row have no wrong certificate. The old build has none there either, so that run says nothing about this defect, only that it found no other.
+
+## 283. A point repaired as Python repairs it: certificates withdrawn at the last step (2026-12-28)
+
+Twelve slow tests failed on `main` (`aa31f121b`). Ten had lost their subject: the Rust solver or a faster kernel took the models before the code under test saw them. The two on `cstr_nt5` had not. At a gap of 1e-5 the Rust solver said `optimal` after 1.3 and 1.0 s of 60, Python moved the point onto its rows, and the certificate went with it (`cstr_nt5_hull_0008`: 3.0088522735 became 3.0088719922, against a bound of 3.0088240333). That is #2000 again, on the route that has since become the default.
+
+`PointCheck::cleaned` is there to price a point after that repair, and returned nothing, for two reasons that `repair_point` in Python had already met:
+
+- *A row at zero* (`w - v = 0` of a disjunct that is off) had no rounding of its own to be judged by. It was missed by 1e-16 to 1e-28 and allowed 1e-30 to 1e-42, so no point was ever clean. The rounding of the last step now counts, as in Python since #2001.
+- *A row held open by a bound* stayed 8e-9 off, and the whole repair was dropped for it. The step that misses its worst row by the least is now kept, if that is less than before (#2580).
+
+Python's third rule, that no row may get worse than it was, follows from the second and was not ported.
+
+*A repair that is still under way does not count.* The second rule alone made a solve endless: one of the reference models of `combined_disjunctions_have_the_same_solutions` (three variables, no limit, at most 40 nodes before) passed 3,000 nodes. Its optimum lies where two rows touch, so a miss of 3e-8 is worth 4e-4 of the objective and each step only halves what is left. The point of the last step was priced at 2.499998, and the tree, which allows its rows the same miss, stays at 2.4997. A partial repair is therefore kept only where the later steps gain nothing (one of the last four leaves more than half of the least miss so far), which a row held open by a bound does and such a point does not. Without the last-four rule, one step of rounding up decided it, and `cstr_nt5` lost its certificate again.
+
+*Panel* (against `16acd1d`). 134 in-repo models, one thread, 12 s, at a gap of 1e-4 and of 1e-6. No certified value is off its reference by 1e-3 of its size, and all points pass `verify_point`. Certified: 118 and 113 with either. Withdrawn certificates: 2 before, 0 now, both `cstr_nt5` at 1e-6. They go on to the time limit instead of stopping after 1 s with `feasible`, and section 190 says for the hull model that no sound bound can follow there. The 41 models that take over 0.25 s, 40 s limit, three rounds, the arms in turn:
+
+| | before | now |
+|---|---|---|
+| certified | 120 of 123 | 120 of 123 |
+| time of a round | 105.3, 104.1, 103.8 s | 98.9, 100.3, 100.0 s |
+
+Most of the difference is `tspn10` (17.5 s, sd 1.8, and 13.2 s, sd 0.4), whose tree varies between rounds of one arm. So the change is neutral but for the certificates it is for. Against `aa31f121b` an earlier form of the rule had also proved `ex1233` in 3.7 s; now neither arm does in 40 s, so that was no gain of the rule.
+
+*Random models* (`oximo_fuzz`, without SCIP and HiGHS). 4,800 models of ten families: the same number decided and the same findings before and now, none of them a wrong answer.
+
+*The other ten tests.* `test_relax_row_filter.py` reads the filter off the root LP, where `4stufen` and `beuster` drop 24 and 32 rows. The budget tests of the convex kernel moved from `clay0303hfsg`, which it now certifies in 0.3 s, to `rsyn0805m`; three more there had been skipping for the same reason and run again. The absolute gap of a MILP is now tested on each of its three routes, and the `cstr` test on both of its own.

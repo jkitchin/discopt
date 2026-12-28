@@ -202,6 +202,9 @@ The release procedure that produces these entries is documented in
   rounding took the bound away: it proves 64 of 120 random models with an epigraph variable, 33 before.
 - **Memory of dense linear programs.** With 1,200 rows and 2,500 columns POUNCE took more than 10 GB, and takes 1.2 to 1.4 GB
   now, with the same result. `import discopt` sets `POUNCE_FERAL_EARLY_ASSEMBLY=wide_parents` unless it is set.
+- **A proof of optimality is no longer withdrawn at the end of a solve because its point had to be moved a little.** The
+  Rust solver priced some points before they were moved exactly onto their constraints, and the last check then found the
+  gap open: `optimal` became `feasible` with most of the time limit left (`cstr_nt5_hull_0008` at a gap of 1e-5).
 - **What random models through oximo found in the solvers (#2948).** Checked against SCIP, HiGHS and sampled points:
   - *Wrong answers.* A row off by 2.6 passed the check of a point next to the end of a root's domain, in Rust and in
     Python, where a model was certified at 2.2345 and its best value is 1.0599. The presolve of a MILP could list a row
