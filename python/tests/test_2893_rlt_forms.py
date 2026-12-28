@@ -123,7 +123,7 @@ def test_unknown_flag_value_is_refused(monkeypatch):
 
 
 @pytest.mark.correctness
-def test_blending_model_certifies_in_fewer_nodes(monkeypatch):
+def test_blending_model_certifies_in_fewer_nodes(monkeypatch, python_routes):
     results = {}
     for forms in ("0", "1"):
         monkeypatch.setenv("DISCOPT_RLT_LINEQ_FORMS", forms)

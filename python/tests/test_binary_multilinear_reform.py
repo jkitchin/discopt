@@ -310,7 +310,7 @@ def test_deterministic_rebuild():
 # ---------------------------------------------------------------------------
 
 
-def test_autocorr_end_to_end_certifies_within_budget(caplog, monkeypatch):
+def test_autocorr_end_to_end_certifies_within_budget(caplog, monkeypatch, python_routes):
     """Issue #187 acceptance shape: an autocorr instance certifies quickly on
     a default solve. Before the pass this model burned the whole budget on the
     spatial/JAX path (n=8 dense: >60 s, no certificate); with it, the MILP

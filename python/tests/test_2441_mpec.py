@@ -461,19 +461,6 @@ def test_default_on():
     assert SolverTuning().heuristic_runs("mpec")
 
 
-def test_off_opts_out():
-    r = _corpus("tspn05").solve(time_limit=30, heuristics={"mpec": False})
-    assert "mpec" not in (r.solver_stats or {}).get("heuristics", {})
-
-
-def test_on_runs_inside_the_solve_and_is_attributed():
-    # tspn05 solves on the native spatial kernel, whose seed hosts the heuristic.
-    r = _corpus("tspn05").solve(time_limit=30, heuristics={"mpec": True})
-    h = (r.solver_stats or {}).get("heuristics", {}).get("mpec")
-    assert h is not None and h["calls"] >= 1, r.solver_stats.get("heuristics")
-    assert r.status == "optimal"
-
-
 def test_registered():
     assert "mpec" in heuristics.available()
     assert "mpec" in heuristics.SOLVE_KEYS

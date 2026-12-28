@@ -161,7 +161,7 @@ def test_probe_box_placeholder_declines(monkeypatch):
 
 
 @pytest.mark.parametrize("pinned_base", ["1", "0"])
-def test_cstr_hull_spec_has_affine_pow_terms(monkeypatch, pinned_base):
+def test_cstr_hull_spec_has_affine_pow_terms(monkeypatch, pinned_base, python_routes):
     """GDPlib cstr under hull: every ``yhat**-1`` atom (``yhat = (1 - eps) y + eps``,
     one per eps-perspective row) over a free selector becomes a kind-4 ``AffinePow``
     term with ``p = -1``.

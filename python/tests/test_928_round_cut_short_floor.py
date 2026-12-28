@@ -168,7 +168,7 @@ class _RootRoundRan(Exception):
         self.result = result
 
 
-def test_root_round_is_never_declined_by_the_admission_check(monkeypatch):
+def test_root_round_is_never_declined_by_the_admission_check(monkeypatch, python_routes):
     """#966's round admission must not decline the ROOT round (rule 1).
 
     A branched node always carries its parent's bound, so declining its round

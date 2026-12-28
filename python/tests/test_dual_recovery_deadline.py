@@ -79,7 +79,10 @@ def test_rust_milp_route_wall_time_includes_dual_recovery(monkeypatch):
 
 
 @pytest.mark.usefixtures("python_routes")
-def test_miqp_route_wall_time_includes_dual_recovery(monkeypatch):
+def test_miqp_route_wall_time_includes_dual_recovery(monkeypatch, python_routes):
+    # The convex-MINLP route takes this model by default; its opt-out reaches the
+    # convex MIQP branch and bound.
+    monkeypatch.setenv("DISCOPT_CONVEX_MINLP_ROUTE", "0")
     rec, route = [], []
     _slow_recovery(monkeypatch, rec)
     _count(monkeypatch, "_solve_miqp_bb", route)

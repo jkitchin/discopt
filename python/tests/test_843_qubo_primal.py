@@ -115,7 +115,7 @@ def test_843_degree_cap_and_linear_are_not_qubo():
     assert qubo_local_search(ml, deadline=None) is None
 
 
-def test_843_small_qubo_full_solve_seeds_incumbent_by_default(monkeypatch, caplog):
+def test_843_small_qubo_full_solve_seeds_incumbent_by_default(monkeypatch, caplog, python_routes):
     """End-to-end at the graduated DEFAULT (env unset): the QUBO primal seeds the
     incumbent and the solve certifies the optimum — soundly (obj <= optimum)."""
     monkeypatch.delenv("DISCOPT_QUBO_PRIMAL", raising=False)
@@ -142,7 +142,7 @@ def test_843_small_qubo_full_solve_seeds_incumbent_by_default(monkeypatch, caplo
     )
 
 
-def test_843_optout_restores_legacy_path(monkeypatch):
+def test_843_optout_restores_legacy_path(monkeypatch, python_routes):
     """DISCOPT_QUBO_PRIMAL=0 is the graduation opt-out: the search is never invoked."""
     import discopt.qubo_primal as qp
 

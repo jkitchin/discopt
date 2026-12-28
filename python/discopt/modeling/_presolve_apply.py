@@ -237,6 +237,12 @@ def try_solve(
     reason = (
         "presolve=False" if solve_args.get("presolve", True) is False else _decline_reason(model)
     )
+    if reason is None and solve_args.get("decomposition") not in (None, "none"):
+        # ``model_from_repr`` drops ``first_stage``/``set_stage``/``add_block``: a
+        # decomposition of the reduced model would run without them (and with no
+        # first-stage column at all once presolve fixes one).
+        if getattr(model, "_decomp_stages", None) or getattr(model, "_decomp_blocks", None):
+            reason = "decomposition stages or blocks, which the reduced model drops"
     if reason is not None:
         logger.info("%s: not reducing %r (%s)", FLAG, model.name, reason)
         return None

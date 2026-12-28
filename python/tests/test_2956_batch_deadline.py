@@ -52,7 +52,9 @@ def _spatial_model():
     return m
 
 
-def test_spatial_wave_does_not_start_after_preparation_spends_the_budget(monkeypatch):
+def test_spatial_wave_does_not_start_after_preparation_spends_the_budget(
+    monkeypatch, python_routes
+):
     """End to end through ``solve_model``'s batch branch (Python spatial path)."""
     monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
     clock = _Clock()

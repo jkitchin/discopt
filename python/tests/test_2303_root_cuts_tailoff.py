@@ -149,7 +149,7 @@ def _gdp_2303():
 
 
 @pytest.mark.correctness
-def test_gdp_2303_certifies_the_same_optimum_with_the_exit_on(monkeypatch):
+def test_gdp_2303_certifies_the_same_optimum_with_the_exit_on(monkeypatch, python_routes):
     """The issue's model, flag ON: the stage runs, and the answer is unchanged.
 
     No round count or stop reason is asserted: those depend on the BLAS kernel (on
@@ -165,7 +165,8 @@ def test_gdp_2303_certifies_the_same_optimum_with_the_exit_on(monkeypatch):
         return r
 
     monkeypatch.setattr(RC, "generate_root_cuts", spy)
-    r = _gdp_2303().solve(gdp_method="big-m", time_limit=60)
+    # NLP-BB's root stage: the convex-MINLP auto-pick that sent this model there is gone.
+    r = _gdp_2303().solve(gdp_method="big-m", nlp_bb=True, time_limit=60)
     assert len(stages) == 1  # rule 6: the stage fired
     assert r.status == "optimal" and r.gap_certified
     assert r.objective == pytest.approx(487.7362, abs=1e-3)

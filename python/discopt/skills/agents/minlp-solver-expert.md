@@ -78,7 +78,7 @@ result = m.solve(
 | `rust-spatial` | everything else: spatial branch and bound |
 
 The Python routes in `solve_model` (`spatial-bb`, `nlp-bb`, `native-milp`, ...) run when:
-- an option is set that the Rust solver does not take. It takes `time_limit`, `gap_tolerance`, `abs_gap_tolerance`, `max_nodes`, `initial_solution`/`initial_point`, `warm_start`, `debug` and `threads` (not `deterministic`: the crate's tree depends on the clock, so `deterministic=True` runs the Python tree); `_CRATE_HONOURS` has the list. `rlt=True`, `psd_cuts=True`, `cutting_planes=True`, `nlp_bb=...` and `gdp_method="hull"` all change the engine, so a comparison with and without one compares two solvers;
+- an option is set that the Rust solver does not take. It takes `time_limit`, `gap_tolerance`, `abs_gap_tolerance`, `max_nodes`, `initial_solution`/`initial_point`, `warm_start`, `debug` and `threads` (not `deterministic`: the crate's tree depends on the clock, so `deterministic=True`, which is NOT the default, runs the Python tree); `_CRATE_HONOURS` has the list. `rlt=True`, `psd_cuts=True`, `cutting_planes=True`, `nlp_bb=...` and `gdp_method="hull"` all change the engine, so a comparison with and without one compares two solvers;
 - a `SolverTuning` is in scope;
 - the Rust solver cannot represent the model (`dm.custom`, `dm.external`, a native complementarity pair, no objective).
 

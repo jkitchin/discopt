@@ -14,12 +14,12 @@ On ``nvs17``/``nvs23`` the same false verdict came back in 0.3 s. ``Model.solve`
 then ran the #844 LP-spatial fallback on its 35% reserve only (7 s of a 20 s
 budget) although 12.7 s were unspent, so the fallback's own limit surfaced as
 ``time_limit`` after 7.4 s, and ``wall_time`` still read the primary's 0.3 s.
+That fallback was removed with the duplicate Python routes, and its test with it.
 """
 
 from __future__ import annotations
 
 import os
-import time
 
 import discopt.modeling as dm
 import numpy as np
@@ -98,38 +98,3 @@ def test_local_infeasible_verdict_still_proves_on_a_convex_model(monkeypatch):
 def test_feasible_nonconvex_instances_are_not_reported_infeasible(name):
     r = from_nl(os.path.join(DATA, f"{name}.nl")).solve(time_limit=20, nlp_bb=True)
     assert r.status != "infeasible", f"{name}: feasible instance reported infeasible"
-
-
-@pytest.mark.correctness
-def test_fallback_after_an_early_primary_gets_the_unspent_budget(monkeypatch):
-    """A primary that returns early with no incumbent leaves its budget unspent."""
-    from discopt._relax import lp_spatial_bb as L
-    from discopt.modeling.core import SolveResult
-
-    budgets = []
-    real = L.solve_lp_spatial_bb
-
-    def spy(model, *, time_limit, **kw):
-        budgets.append(time_limit)
-        return real(model, time_limit=time_limit, **kw)
-
-    def early_primary(model, **kw):
-        # What NLP-BB returned on nvs17 before the fix: no incumbent, 0.3 s.
-        time.sleep(0.3)
-        return SolveResult(status="unknown", wall_time=0.3, python_time=0.3)
-
-    monkeypatch.setattr(L, "solve_lp_spatial_bb", spy)
-    monkeypatch.setattr(S, "solve_model", early_primary)
-    limit = 6.0
-    m = from_nl(os.path.join(DATA, "nvs17.nl"))
-    t = time.perf_counter()
-    r = m.solve(time_limit=limit)
-    wall = time.perf_counter() - t
-    assert len(budgets) == 1, "the #844 fallback did not run"
-    # Nearly all of the budget, not the 35% reserve (2.1 s).
-    assert budgets[0] > 0.85 * limit, budgets
-    # wall_time covers the fallback too.
-    assert abs(r.wall_time - wall) < 0.25 + 0.05 * wall, (r.wall_time, wall)
-    assert r.wall_time <= r.rust_time + r.python_time + 1e-9
-    if r.status == "time_limit":
-        assert wall >= 0.9 * limit, (r.status, wall)

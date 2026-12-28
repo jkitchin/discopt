@@ -39,7 +39,7 @@ def _small_nonconvex():
     return m
 
 
-def test_model_solve_charges_its_pre_work(monkeypatch):
+def test_model_solve_charges_its_pre_work(monkeypatch, python_routes):
     """Fails before: ``solve_model`` got the full limit after 1 s of pre-work."""
     import discopt._tape_nlp_evaluator as tne
 
@@ -67,7 +67,7 @@ def test_model_solve_charges_its_pre_work(monkeypatch):
     assert seen[0] <= 19.0, seen
 
 
-def test_sizing_walk_is_charged(monkeypatch):
+def test_sizing_walk_is_charged(monkeypatch, python_routes):
     """Fails before: the recursion gate's sizing walk ran before ``solve_model``
     started its clock and was charged to nothing. ``Model.solve`` now sizes the
     model itself (a cache hit for the gate) and deducts the walk."""
@@ -120,7 +120,7 @@ def test_mandatory_phases_stop_once_the_budget_is_gone(monkeypatch):
     assert not res.gap_certified
 
 
-def test_checkpoints_follow_the_presolve_deadline_opt_out(monkeypatch):
+def test_checkpoints_follow_the_presolve_deadline_opt_out(monkeypatch, python_routes):
     """``DISCOPT_PRESOLVE_DEADLINE=0`` turns the checkpoints off with the rest of
     the pre-solve deadline, so the default can be A/B'd in one process."""
     monkeypatch.setenv("DISCOPT_PRESOLVE_DEADLINE", "0")

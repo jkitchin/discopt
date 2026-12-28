@@ -632,6 +632,9 @@ logging.basicConfig(level=logging.WARNING, stream=sys.stderr)
 import discopt._nl_expr_compiler as nlc
 import discopt.modeling as dm
 from discopt._relax import uniform_relax as ur
+import discopt.solver as _S
+# The Python routes (the python_routes fixture, in the child process).
+_S._crate_declines = lambda options: "a test of the Python routes"
 
 refusals = []
 def _refuse(*a, **k):
@@ -661,7 +664,6 @@ print("LEAKED:" + ",".join(leaked[:6]))
 
 @pytest.mark.usefixtures("no_shor_step")
 @pytest.mark.correctness
-@pytest.mark.usefixtures("python_routes")
 def test_unlowerable_node_abstains_instead_of_importing_jax():
     """A node the tape cannot lower must abstain, not fall through to JAX.
 
@@ -737,6 +739,9 @@ _VECTOR_SOLVE_DRIVER = (
     """
 import sys
 import discopt._relax.problem_classifier as pc
+import discopt.solver as _S
+# The Python routes (the python_routes fixture, in the child process).
+_S._crate_declines = lambda options: "a test of the Python routes"
 
 _reached = []
 _answered = []
@@ -818,7 +823,7 @@ print("WORST:" + repr(worst))
 
 
 @pytest.mark.correctness
-def test_vector_valued_constraint_body_solves_without_jax(python_routes):
+def test_vector_valued_constraint_body_solves_without_jax():
     """A DAE collocation solve must not import JAX.
 
     This exact model once imported 210 jax modules on a default `solve()`: the

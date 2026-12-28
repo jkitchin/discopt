@@ -65,7 +65,7 @@ def test_snapshot_immune_to_real_presolve(instance):
     ), "held snapshot disagrees with a fresh original model — not immune to presolve"
 
 
-def test_guard_withholds_injected_false_primal(monkeypatch):
+def test_guard_withholds_injected_false_primal(monkeypatch, python_routes):
     """If solve_model ever returned an incumbent infeasible in the original problem
     (a false primal — the #770 failure mode), the guard must withhold it, null the
     objective, decertify, and flag. Injected via monkeypatch since correct solver
@@ -100,7 +100,7 @@ def test_guard_withholds_injected_false_primal(monkeypatch):
     assert r.gap_certified is False
 
 
-def test_verify_incumbent_false_still_withholds_false_primal(monkeypatch):
+def test_verify_incumbent_false_still_withholds_false_primal(monkeypatch, python_routes):
     """#822: ``verify_incumbent=False`` no longer disables the soundness withhold.
 
     Returning an incumbent infeasible in the ORIGINAL model is the cardinal error

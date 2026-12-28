@@ -2265,6 +2265,15 @@ def _tree_trivial_points_injected(
             continue
         if cl_list and not _check_constraint_feasibility(evaluator, pt, cl_list, cu_list):
             continue
+        # The tree's exit gate (#1659) holds its incumbent to the term-scaled 1e-6, not
+        # the 1e-4 above. A trivial point is never refined, so one that passes 1e-4 and
+        # fails the gate would prune the tree against a cutoff it is bound to refuse at
+        # exit (measured: a RENS sub-solve of portfol_roundlot adopted a bound point
+        # 4.4e-5 outside a row, closed at the root, and returned nothing usable).
+        if cl_list and _nonlinear_point_excess(evaluator, pt, cl_list, cu_list)[0] > (
+            _NLPBB_EXIT_ABS_TOL
+        ):
+            continue
         if inject(pt, obj, source="trivial"):
             TRIVIAL_PRIMAL_STATS["accepted"] += 1
             accepted.append((pt, obj))
@@ -35475,6 +35484,15 @@ def _solve_nlp_bb(
                                 rens=False,
                             )
                             if sub.objective is None or sub.x is None:
+                                return None
+                            # A point the sub-solve's own exit gate refused (#1659) is
+                            # marked and returned for ``Model.solve`` to withdraw; this
+                            # nested ``solve_model`` call bypasses that withdrawal, so
+                            # honour the mark here. The check below is looser (1e-4) and
+                            # let a refused point prune this tree (portfol_roundlot).
+                            from discopt.modeling.core import _ROUTE_REFUSAL_STATS
+
+                            if any((sub.solver_stats or {}).get(k) for k in _ROUTE_REFUSAL_STATS):
                                 return None
                             return _pack_solution(_restricted, sub.x, n_vars), float(sub.objective)
 

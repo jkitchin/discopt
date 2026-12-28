@@ -105,7 +105,7 @@ def test_converged_point_on_a_large_row_is_not_a_false_primal(monkeypatch):
     assert r.status == "optimal"
 
 
-def test_a_violation_large_relative_to_the_row_is_still_refused(monkeypatch):
+def test_a_violation_large_relative_to_the_row_is_still_refused(monkeypatch, python_routes):
     """The relative leg is not a blank cheque: a residual that is large *in the
     row's own units* still trips the screen, on the very same large-scale row."""
     resid = 10.0  # rel = 9.3e-5, ~93x the relative leg
@@ -120,7 +120,7 @@ def test_a_violation_large_relative_to_the_row_is_still_refused(monkeypatch):
     assert r.status == "error"
 
 
-def test_a_gross_violation_is_still_refused(monkeypatch):
+def test_a_gross_violation_is_still_refused(monkeypatch, python_routes):
     """The #770 failure mode (violations 0.4–17.6) is untouched."""
     r, calls = _solve_with_injected_point(monkeypatch, _X, 0.0)  # residual 27000
 
