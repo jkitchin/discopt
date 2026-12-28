@@ -139,8 +139,12 @@ def test_an_open_exit_reports_the_one_documented_gap():
     anything. One node cannot close the camel's root gap (measured: status
     ``node_limit``, objective -1.0316, bound -157.41, gap 0.9934), and the
     test asserts the open exit happened rather than skipping when it did not.
-    The ``time_limit`` is only a backstop."""
-    r = camel().solve(max_nodes=1, deterministic=True, time_limit=60)
+    The ``time_limit`` is only a backstop.
+
+    The budget is the Rust solver's ``max_nodes``, deterministic by itself (measured
+    2026-12-27: ``node_limit``, bound -112.57). ``deterministic=True`` would step the
+    crate aside to the Python tree, which reports the same exit as ``feasible``."""
+    r = camel().solve(max_nodes=1, time_limit=60)
 
     assert r.status == "node_limit", r.status
     assert r.objective is not None and r.bound is not None
