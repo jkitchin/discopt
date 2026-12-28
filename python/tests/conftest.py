@@ -48,14 +48,15 @@ else:
 
 
 @pytest.fixture
-def other_routes(monkeypatch):
-    """Keep ``Model.solve`` on the routes the Rust crate stands in for (#2610).
+def python_routes(monkeypatch):
+    """Keep ``Model.solve`` and ``solve_model`` off the Rust crate, on the Python routes.
 
-    For a test of one of those routes: its name in ``algorithm_route``, its tree, a spy on
-    its parts. They stay the fallback and the ``=0`` side of ``DISCOPT_*_CRATE``.
+    For a test of the Python spatial branch and bound or the class dispatch in front of it,
+    which a call with no Python-only option no longer reaches: the crate's answer is final.
     """
-    for which in ("LP", "LINEAR", "CONVEX", "CONTINUOUS", "GEOMETRIC", "LOGIC", "SPATIAL"):
-        monkeypatch.setenv(f"DISCOPT_{which}_CRATE", "0")
+    import discopt.solver as _solver
+
+    monkeypatch.setattr(_solver, "_crate_declines", lambda options: "a test of the Python routes")
 
 
 @pytest.fixture
@@ -98,71 +99,6 @@ def heterogeneous_array_bounds():
         return m, x, lb_arr.ravel(), ub_arr.ravel()
 
     return make
-
-
-# The convex kernel's per-instance solve budget in the correctness lane. It was
-# 300 s, chosen when clay0303hfsg measured 194 s there. The feral 0.16.0 bump
-# (#1025, threshold-Markowitz pivoting) moved that instance's rounding trajectory
-# -- measured locally as 141 -> 207 nodes (+47%) and 7.00 s -> 9.03 s (+29%),
-# sound in both (bound 26669.109557 / 26669.109563, optimum 26669.1095724859) --
-# and 194 s became >=300 s, i.e. the budget itself started deciding the result.
-# CI is ~30-40x this machine on this instance (9.4 s local vs 194 s pre-bump; the
-# docstring in test_convex_kernel_perspective_865 records a 40x spread), so 600 s
-# restores roughly 2x margin over the ~250-350 s the bumped solve should now take.
-# This is a wall budget, not a correctness threshold: every caller still asserts
-# `optimal`/`exhausted` and full bound soundness, and none of those assertions
-# changes with a larger budget.
-CONVEX_KERNEL_BUDGET_S = 600.0
-
-
-@pytest.fixture(scope="session")
-def convex_kernel_solve():
-    """One convex-kernel solve per instance, shared across the correctness lane.
-
-    Three tests in two files each ran ``build_convex_spec`` + ``solve_convex_tree``
-    on clay0303hfsg with identical arguments, so the correctness lane paid for the
-    same tree three times -- 900 s of a 1353 s lane once the solves started hitting
-    their budget. ``test_convex_kernel_perspective_865`` already learned this lesson
-    within one file ("an earlier split into two tests re-solved the same instance and
-    added 251 s for nothing"); this extends it across files.
-
-    Sharing is information-neutral only because the solve is deterministic, which is
-    measured rather than assumed: three repeats returned byte-identical
-    ``status='optimal'``, bound 26669.109563083734, incumbent 26669.109572474063 and
-    207 nodes (8 executed comparisons; wall 9.37 s +/- 0.33 s). The env var
-    ``DISCOPT_CONVEX_KERNEL`` does not enter into it -- it gates ``try_convex_solve``
-    on the ``Model.solve()`` path, not these direct calls, which is why the 865 test
-    reaches the same tree without the ``kernel_on`` fixture.
-
-    Returns
-    -------
-    callable
-        ``solve(name) -> {"model", "spec", "result"}`` for ``<name>.nl`` in the
-        vendored MINLPLib corpus, memoized for the session. ``spec`` may be ``None``
-        (callers assert kernel-eligibility themselves). The returned objects are
-        shared: read them, do not mutate them.
-    """
-    import discopt.modeling as dm
-    from discopt.solvers._convex_kernel import build_convex_spec, solve_convex_tree
-
-    data_dir = os.path.join(os.path.dirname(__file__), "data", "minlplib_nl")
-    cache: dict[str, dict] = {}
-
-    def solve(name: str) -> dict:
-        if name not in cache:
-            model = dm.from_nl(os.path.join(data_dir, f"{name}.nl"))
-            spec = build_convex_spec(model)
-            result = (
-                None
-                if spec is None
-                else solve_convex_tree(
-                    spec, initial_incumbent=None, time_limit_s=CONVEX_KERNEL_BUDGET_S
-                )
-            )
-            cache[name] = {"model": model, "spec": spec, "result": result}
-        return cache[name]
-
-    return solve
 
 
 def pytest_addoption(parser):
@@ -457,28 +393,14 @@ def no_shor_step(monkeypatch):
 
 @pytest.fixture
 def forwarded_budget():
-    """Expected ``time_limit`` reaching the default path, net of the #1346 convex check.
+    """Expected ``time_limit`` reaching the default path, net of ``Model.solve``'s pre-work.
 
-    ``DISCOPT_CONVEX_KERNEL`` graduated default-ON, so ``Model.solve`` consults the
-    convex kernel before the default path on every **auto-routed** solve, and #911
-    deducts that attempt's wall from the budget it forwards -- deliberately: the spec
-    build *is* the convexity classification, and on the instances that hazard bites it
-    is ~1 s. Every downstream share is therefore a fraction of ``limit - spent``, not
-    of ``limit``.
-
-    A test that hardcodes ``fraction * limit`` is asserting "nothing runs ahead of the
-    default path", which stopped being true at graduation. Use this instead of widening
-    a tolerance: the proportion stays pinned exactly, and the deduction stays visible
-    rather than being absorbed into slack that would also hide a real regression.
-
-    Since the large-instance sweep after #1921-#1929, ``Model.solve`` deducts all of
-    its pre-work measured from its entry (evaluator build, snapshot, recursion
-    sizing), of which the kernel attempt is one part; ``last_solve_prework_seconds``
-    reports exactly what was deducted before the split, and (#2723)
-    ``last_solve_kept_back_seconds`` what was deducted after it.
-
-    (An **explicit** ``solver=`` skips the kernel check, so those tests expect the
-    whole limit less the pre-work alone, ``limit - last_solve_prework_seconds()``.)
+    ``Model.solve`` deducts all of its pre-work measured from its entry (evaluator build,
+    snapshot, recursion sizing); ``last_solve_prework_seconds`` reports exactly what was
+    deducted before the split, and (#2723) ``last_solve_kept_back_seconds`` what was
+    deducted after it. Every downstream share is therefore a fraction of
+    ``limit - spent``, not of ``limit``. Use this instead of widening a tolerance: the
+    proportion stays pinned exactly.
 
     Call it after the solve::
 
@@ -490,19 +412,9 @@ def forwarded_budget():
         """``kept_back=False`` for a share the primary's deduction does not reach
         (the #917 incumbent extension is the fallback's reserve)."""
         from discopt.modeling.core import last_solve_kept_back_seconds, last_solve_prework_seconds
-        from discopt.solvers._convex_kernel import last_attempt_seconds
 
-        attempt = last_attempt_seconds()
-        assert attempt < 0.10 * limit, (
-            f"the convex-kernel check cost {attempt:.3f}s of a {limit}s budget; it is a "
-            "classification on an auto-routed solve, not a solve"
-        )
-        # ``Model.solve`` deducts ALL of its pre-work (the kernel attempt included),
-        # measured from its entry, not only the attempt.
         spent = last_solve_prework_seconds()
-        assert attempt <= spent < 0.10 * limit + attempt
-        # #2723: and what it keeps back after splitting (its later set-up, and the
-        # time for the work after the search), also reported exactly.
+        assert 0.0 <= spent < 0.10 * limit
         kept = last_solve_kept_back_seconds()
         assert 0.0 <= kept < 0.10 * limit
         return pytest.approx(fraction * (limit - spent) - (kept if kept_back else 0.0), rel=1e-6)
@@ -512,7 +424,7 @@ def forwarded_budget():
 
 @pytest.fixture
 def route_budget():
-    """Expected ``time_limit`` reaching the convex-MINLP route (#2470).
+    """Expected ``time_limit`` reaching an explicit ``solver="mip-nlp"`` route (#2470).
 
     ``forwarded_budget`` less the wall ``solve_model`` spent before the route:
     since #2470 the route is handed what is left of the limit, not the limit
@@ -520,17 +432,13 @@ def route_budget():
     after the solve, as ``forwarded_budget``.
     """
 
-    def _expected(limit: float, fraction: float = 1.0, *, kernel_check: bool = True):
+    def _expected(limit: float, fraction: float = 1.0):
         from discopt.modeling.core import last_solve_kept_back_seconds, last_solve_prework_seconds
         from discopt.solver import last_route_setup_seconds
 
         setup = last_route_setup_seconds()
         assert 0.0 < setup < 0.25 * limit, setup
         spent = last_solve_prework_seconds()
-        if kernel_check:
-            from discopt.solvers._convex_kernel import last_attempt_seconds
-
-            assert last_attempt_seconds() <= spent
         kept = last_solve_kept_back_seconds()
         return pytest.approx(fraction * (limit - spent - kept - setup), rel=1e-6)
 
