@@ -47,7 +47,7 @@ evaluator on each supported node type.
 from __future__ import annotations
 
 import logging
-from typing import Optional, cast
+from typing import Callable, Optional, cast
 
 import numpy as np
 
@@ -333,7 +333,9 @@ def _broadcast(
         return None
 
 
-def scalar_matmul_contraction(expr: MatMulExpression) -> Optional[Expression]:
+def scalar_matmul_contraction(
+    expr: MatMulExpression, poll: Optional[Callable[[], None]] = None
+) -> Optional[Expression]:
     """Explicit contraction ``sum_k left[k] * right[k]`` of a *scalar-valued* ``@``.
 
     :func:`scalar_elements` returns a scalar expression unchanged (identity), so
@@ -347,6 +349,9 @@ def scalar_matmul_contraction(expr: MatMulExpression) -> Optional[Expression]:
 
     ``None`` when the node is not provably scalar-valued or cannot be expanded —
     the caller keeps its conservative path, never "assume scalar".
+
+    ``poll`` is called before each ``k`` and raises to stop: ``x @ Q @ x`` with a dense
+    ``Q`` of 1,000 rows is 3 s of building nodes.
     """
     if static_shape(expr) != ():
         return None
@@ -364,10 +369,12 @@ def scalar_matmul_contraction(expr: MatMulExpression) -> Optional[Expression]:
     # one flat ``SumOverExpression`` rather than ``_elem_matmul``'s left-nested
     # ``+`` chain, so a long contraction does not become a recursion-depth hazard
     # for the recursive walkers that consume it.
+    terms: list[Expression] = []
     try:
-        terms: list[Expression] = [
-            BinaryOp("*", _elem(expr.left, (k,)), _elem(expr.right, (k,))) for k in range(inner)
-        ]
+        for k in range(inner):
+            if poll is not None:
+                poll()
+            terms.append(BinaryOp("*", _elem(expr.left, (k,)), _elem(expr.right, (k,))))
     except _Unscalarizable as exc:
         logger.debug("scalarize: %s", exc)
         return None
@@ -748,10 +755,13 @@ def _elem_matmul(expr: MatMulExpression, idx: tuple[int, ...]) -> Expression:
             pos = (k, int(idx[-1]))
         return _elem(expr.right, pos)
 
-    acc: Optional[Expression] = None
-    for k in range(int(inner)):
-        term = BinaryOp("*", left_at(k), right_at(k))
-        acc = term if acc is None else BinaryOp("+", acc, term)
-    if acc is None:  # inner dimension 0 — an empty contraction is exactly zero
+    level: list[Expression] = [BinaryOp("*", left_at(k), right_at(k)) for k in range(int(inner))]
+    if not level:  # inner dimension 0 — an empty contraction is exactly zero
         return Constant(0.0)
-    return acc
+    # Added in pairs, the terms in their order. As a chain, a row of ``A @ x`` with 1,000
+    # columns was 1,000 deep, and the recursive walkers ended in ``RecursionError``: the
+    # room they are given is measured on the model, where the row is one node.
+    while len(level) > 1:
+        pairs: list[Expression] = [BinaryOp("+", a, b) for a, b in zip(level[::2], level[1::2])]
+        level = pairs + level[2 * len(pairs) :]
+    return level[0]

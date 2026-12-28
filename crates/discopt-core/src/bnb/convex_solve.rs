@@ -27,7 +27,7 @@ use crate::bnb::spatial_solve::{
 use crate::bnb::support_cuts::supports;
 use crate::clock::Instant;
 use crate::debug::{self, within};
-use crate::expr::{ConstraintRepr, ConstraintSense, ModelRepr, ObjectiveSense};
+use crate::expr::{ConstraintRepr, ConstraintSense, ModelRepr, ObjectiveSense, VarType};
 use crate::lp::gomory::GomoryCut;
 use crate::lp::simplex::sparse::SparseCols;
 use crate::lp::simplex::SimplexOptions;
@@ -152,12 +152,156 @@ const CUTOFF_SLACK: f64 = 1e-9;
 /// A multiplier this small beside the largest is taken for that of a slack row.
 const MULTIPLIER_NOISE: f64 = 1e-9;
 
+/// How far from a point [`level_box`] looks for a side of an open column, relative to its value
+/// there.
+const LEVEL_WIDTHS: [f64; 3] = [1e3, 1e6, 1e9];
+/// Tries at each: one that finds no side for some columns is repeated without those.
+const LEVEL_TRIES: usize = 4;
+/// More than the evaluation of a row is off, relative.
+const LEVEL_SLACK: f64 = 1e-7;
+
 /// A nonlinear model proven convex on its root box.
 pub struct ProvenConvex<'a> {
     model: &'a ModelRepr,
+    how: Proof,
     lo: Vec<f64>,
     hi: Vec<f64>,
     convex: ConvexModel,
+}
+
+/// `DISCOPT_LEVEL_BOX` (default ON, `=0` opts out): the search of a convex model with a free
+/// column in an atom gets the box that [`level_box`] finds. Without it such a model has no
+/// tangent with a rounded slope. Measured in `docs/dev/performance-plan.md`, section 279.
+fn level_box_enabled() -> bool {
+    match std::env::var("DISCOPT_LEVEL_BOX") {
+        Err(_) => true,
+        Ok(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        ),
+    }
+}
+
+/// `model` with a row for the points that are no worse than `value`.
+fn no_worse(model: &ModelRepr, value: f64) -> ModelRepr {
+    let slack = CUTOFF_SLACK * value.abs().max(1.0);
+    let (sense, rhs) = match model.objective_sense {
+        ObjectiveSense::Minimize => (ConstraintSense::Le, value + slack),
+        ObjectiveSense::Maximize => (ConstraintSense::Ge, value - slack),
+    };
+    let mut out = model.clone();
+    out.constraints.push(ConstraintRepr {
+        body: model.objective,
+        sense,
+        rhs,
+        name: None,
+    });
+    out
+}
+
+/// A box of the points of `model` that are no worse than `value`, with fewer open sides than
+/// `lo..hi`, on which it is proven convex [`ConvexModel::as_given`]. `p` is one of its points.
+/// `None` where no side is found.
+///
+/// Propagation bounds a column by what it has for the others, and by what it has for the
+/// column itself: `0.3 (x - y)^2 - 0.5 x <= 1` says something of `x` only where `x` has a side
+/// to begin with. So sides are put up around `p`. The points no worse than `p` that miss no row
+/// by more than it does are a convex set, and `p` is one of them. If propagation leaves none of
+/// them on the sides put up, then there is none beyond: the segment from there to `p` is in the
+/// set and crosses one of the sides.
+///
+/// A column that has no side costs more than a wide box. A tangent over it holds only if its
+/// slope is exact, and one that is rounded is no cut at all.
+fn level_box(
+    model: &ModelRepr,
+    (lo, hi): (&[f64], &[f64]),
+    p: &[f64],
+    value: f64,
+    deadline: Option<Instant>,
+) -> Option<(Vec<f64>, Vec<f64>)> {
+    let sides = |lo: &[f64], hi: &[f64]| -> Vec<(usize, bool)> {
+        (0..lo.len())
+            .flat_map(|j| [(lo[j] <= -INF, (j, true)), (hi[j] >= INF, (j, false))])
+            .filter_map(|(open, side)| open.then_some(side))
+            .collect()
+    };
+    let open = sides(lo, hi).len();
+    if open == 0 || p.len() != lo.len() {
+        return None;
+    }
+    let boxed: Vec<f64> = (p.iter().zip(lo.iter().zip(hi)))
+        .map(|(v, (&l, &u))| v.max(l).min(u))
+        .collect();
+    let p = PointCheck::new(model).ok()?.check(&boxed).ok()?;
+    if (p.x.iter().zip(lo.iter().zip(hi))).any(|(v, (l, u))| v < l || v > u) {
+        return None;
+    }
+    let value = match model.objective_sense {
+        ObjectiveSense::Minimize => value.max(p.objective),
+        ObjectiveSense::Maximize => value.min(p.objective),
+    };
+    let mut near = no_worse(model, value);
+    let mut below = Vec::new();
+    for c in &mut near.constraints {
+        let miss = 2.0 * p.excess + LEVEL_SLACK * c.rhs.abs().max(1.0);
+        if c.sense == ConstraintSense::Eq {
+            below.push(ConstraintRepr {
+                sense: ConstraintSense::Ge,
+                rhs: c.rhs - miss,
+                ..c.clone()
+            });
+            c.sense = ConstraintSense::Le;
+        }
+        c.rhs += match c.sense {
+            ConstraintSense::Ge => -miss,
+            _ => miss,
+        };
+    }
+    near.constraints.extend(below);
+    // The integers alone are no convex set.
+    let mut whole = vec![false; lo.len()];
+    for v in &mut near.variables {
+        whole[v.offset..v.offset + v.size].fill(v.var_type != VarType::Continuous);
+        v.var_type = VarType::Continuous;
+    }
+    let (mut lo, mut hi) = (lo.to_vec(), hi.to_vec());
+    for width in LEVEL_WIDTHS {
+        let far = |j: usize| width * p.x[j].abs().max(1.0);
+        let mut put = sides(&lo, &hi);
+        for _ in 0..LEVEL_TRIES {
+            if put.is_empty() {
+                break;
+            }
+            let (mut l, mut u) = (lo.clone(), hi.clone());
+            for &(j, lower) in &put {
+                match lower {
+                    true => l[j] = p.x[j] - far(j),
+                    false => u[j] = p.x[j] + far(j),
+                }
+            }
+            for v in &mut near.variables {
+                v.lb.copy_from_slice(&l[v.offset..v.offset + v.size]);
+                v.ub.copy_from_slice(&u[v.offset..v.offset + v.size]);
+            }
+            let (l, u) = root_box(&near, deadline)?;
+            let tried = put.len();
+            put.retain(|&(j, lower)| match lower {
+                true => l[j] > p.x[j] - 0.99 * far(j),
+                false => u[j] < p.x[j] + 0.99 * far(j),
+            });
+            if put.len() == tried {
+                (lo, hi) = (l, u);
+                break;
+            }
+        }
+    }
+    if sides(&lo, &hi).len() == open {
+        return None;
+    }
+    for j in (0..lo.len()).filter(|&j| whole[j]) {
+        (lo[j], hi[j]) = ((lo[j] - LEVEL_SLACK).ceil(), (hi[j] + LEVEL_SLACK).floor());
+    }
+    Some((lo, hi))
 }
 
 /// Prove `model` convex by `deadline`. `Ok(None)` if it is not proven so, if it is linear,
@@ -187,6 +331,7 @@ pub fn prove_convex_with(
     let convex = ConvexModel::prove(model, &lo, &hi, how, deadline)?;
     Ok(convex.map(|convex| ProvenConvex {
         model,
+        how,
         lo,
         hi,
         convex,
@@ -246,17 +391,10 @@ impl<'a> ProvenConvex<'a> {
         if bound.is_finite() {
             return Some(sign * bound);
         }
-        let mut better = self.model.clone();
-        better.constraints.push(ConstraintRepr {
-            body: self.model.objective,
-            sense: match self.model.objective_sense {
-                ObjectiveSense::Minimize => ConstraintSense::Le,
-                ObjectiveSense::Maximize => ConstraintSense::Ge,
-            },
-            rhs: value + sign * CUTOFF_SLACK * value.abs().max(1.0),
-            name: None,
-        });
-        let (lo, hi) = root_box(&better, deadline)?;
+        let closed = (self.convex.as_given && level_box_enabled())
+            .then(|| level_box(self.model, self.bounds(), x, value, deadline))
+            .flatten();
+        let (lo, hi) = closed.or_else(|| root_box(&no_worse(self.model, value), deadline))?;
         let within = Some((lo.as_slice(), hi.as_slice()));
         let mut bound = self.convex.dual_bound(weight, x, within, &mut w);
         if !bound.is_finite() {
@@ -281,24 +419,28 @@ impl<'a> ProvenConvex<'a> {
         let told = debug::search("convex", self.model, true);
         told.values(self.convex.sign, 0.0);
         told.columns(self.model, |names| self.convex.lifted(names));
-        let answer = self.with_master(opts, local, deadline, |master| master.run(opts));
+        let answer = self.with_master(opts, local, deadline, true, |master| master.run(opts));
         told.answers(&answer);
         answer
     }
 
-    /// Set the search up, look for a first point, and hand it to `run`.
+    /// Set the search up, look for a first point, and hand it to `run`. With `level` only
+    /// points at least as good as that one are in the box of the search, where an atom reads a
+    /// column without a side ([`level_box`]): not for a caller that may refuse the point.
     pub(super) fn with_master(
         self,
         opts: &SolveOptions,
         local: Option<&'a mut (dyn LocalSolver + Send + 'a)>,
         deadline: Option<Instant>,
+        level: bool,
         run: impl FnOnce(&Master<'_, 'a>) -> Solution,
     ) -> Result<Solution, BuildRefusal> {
         let ProvenConvex {
             model,
-            lo,
-            hi,
-            convex,
+            how,
+            mut lo,
+            mut hi,
+            mut convex,
         } = self;
         let refusal = |kind, detail| BuildRefusal { kind, detail };
         let check =
@@ -334,6 +476,25 @@ impl<'a> ProvenConvex<'a> {
         });
         drop(part);
         let centre = centre.or_else(|| points.best.as_ref().map(|b| b.x.clone()));
+        let level = level && convex.as_given && convex.reads_free_column() && level_box_enabled();
+        if let Some(best) = points.best.as_ref().filter(|_| level) {
+            let closed = level_box(model, (&lo, &hi), &best.x, best.objective, deadline);
+            if let Some((l, u)) = closed {
+                if let Ok(Some(smaller)) = ConvexModel::prove(model, &l, &u, how, deadline) {
+                    if let Some(log) = &opts.log {
+                        let open = |lo: &[f64], hi: &[f64]| {
+                            lo.iter().chain(hi).filter(|v| v.abs() >= INF).count()
+                        };
+                        let (before, after) = (open(&lo, &hi), open(&l, &u));
+                        log.line(&format!(
+                            "{} of {before} open sides closed for the points as good as the first",
+                            before - after
+                        ));
+                    }
+                    (lo, hi, convex) = (l, u, smaller);
+                }
+            }
+        }
         let master = Master {
             convex: &convex,
             opts: opts.clone(),
@@ -373,6 +534,9 @@ impl<'a> ProvenConvex<'a> {
 
 /// A cut's atom, columns and rounded slopes.
 type CutKey = (usize, Vec<(usize, i64)>);
+
+/// A bound that holds before any branching, in the MILP's units, and when it was known.
+pub(super) type Root = Option<(f64, Instant)>;
 
 pub(super) struct State<'a> {
     /// Judges every point on the model and keeps the best, in the MILP's units.
@@ -702,21 +866,27 @@ impl<'a> Master<'_, 'a> {
 
     fn run(&self, opts: &SolveOptions) -> Solution {
         // The bound of one NLP ends most models without integers.
-        let first = self.multiplier_bound();
-        let mut bound = first.unwrap_or(f64::NEG_INFINITY);
+        let first = self.multiplier_bound().map(|b| (b, Instant::now()));
+        let mut bound = first.map_or(f64::NEG_INFINITY, |(b, _)| b);
         if self.settled(bound) {
             let mut st = self.lock();
-            return self.answer(&mut st, SolveStatus::Optimal, first, first, 0);
+            return self.answer(&mut st, SolveStatus::Optimal, Some(bound), first, 0);
         }
         if opts.max_nodes == 0 && self.convex.integer.is_empty() {
             // The caller has another method for what this one does not close.
             let mut st = self.lock();
-            return self.answer(&mut st, SolveStatus::NodeLimit, first, first, 0);
+            return self.answer(
+                &mut st,
+                SolveStatus::NodeLimit,
+                first.map(|(b, _)| b),
+                first,
+                0,
+            );
         }
         self.root(opts);
         let mut root = None;
         let (mut nodes, mut infeasible) = (0, false);
-        let search = |bound: &mut f64, root: &mut Option<f64>, nodes: &mut usize| {
+        let search = |bound: &mut f64, root: &mut Root, nodes: &mut usize| {
             let mut opts = opts.clone();
             opts.max_nodes = opts.max_nodes.saturating_sub(*nodes);
             let _tree = debug::tree();
@@ -727,13 +897,13 @@ impl<'a> Master<'_, 'a> {
             }
             if res.bound.is_finite() {
                 *bound = bound.max(res.bound);
-                *root = root.or_else(|| res.proved_root_bound());
+                *root = root.or_else(|| res.proved_root());
             }
             false
         };
         let mut done = false;
         if let Some(end) = self.begin(opts) {
-            (bound, nodes, root) = (bound.max(end.bound), end.nodes, end.root_bound);
+            (bound, nodes, root) = (bound.max(end.bound), end.nodes, end.root);
             infeasible = end.infeasible;
             done = infeasible || self.settled(bound);
         }
@@ -750,7 +920,7 @@ impl<'a> Master<'_, 'a> {
         if open(infeasible, bound, nodes) {
             let end = self.finish(opts, bound, nodes);
             (bound, nodes) = (bound.max(end.bound), nodes + end.nodes);
-            root = root.or(end.root_bound);
+            root = root.or(end.root);
             infeasible = end.infeasible;
             if gone && open(infeasible, bound, nodes) {
                 // Nothing new came of the plain solves. The tree can cut off a choice of the
@@ -829,7 +999,7 @@ impl<'a> Master<'_, 'a> {
         st: &mut State,
         status: SolveStatus,
         bound: Option<f64>,
-        root: Option<f64>,
+        root: Root,
         nodes: usize,
     ) -> Solution {
         let value = st.points.value();
@@ -848,7 +1018,8 @@ impl<'a> Master<'_, 'a> {
             local_improvements: st.search.as_ref().map_or(0, |s| s.improvements),
             local_iterations: st.search.as_ref().map_or(0, |s| s.solver.iterations()),
             solutions: st.points.count,
-            root_bound: root.map(own),
+            root_bound: root.map(|(b, _)| own(b)),
+            root_at: root.map(|(_, at)| at),
             infeasible_how: None,
             refuted: None,
         }
@@ -1428,5 +1599,165 @@ mod tests {
         let s = s.unwrap().unwrap();
         assert_eq!(s.status, SolveStatus::Interrupted, "{s:?}");
         assert!(s.bound.is_none_or(|b| b <= 37.9474));
+    }
+
+    /// Points no worse than the given one, far out in every direction, are in its box; where
+    /// they go on without an end it has no side.
+    #[test]
+    fn a_level_box_holds_every_point_that_is_no_worse() {
+        use crate::expr::{BinOp, ExprArena, ExprId, ExprNode, MathFunc, VarInfo};
+        let mut state = 0x2933u64;
+        let mut draw = move |lo: i32, hi: i32| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            f64::from(lo) + ((state >> 9) % (hi - lo + 1) as u64) as f64
+        };
+        let (mut closed, mut open, mut points, mut far) = (0, 0, 0, 0);
+        for case in 0..300 {
+            let mut a = ExprArena::new();
+            let x: Vec<ExprId> = (0..3)
+                .map(|index| {
+                    a.add(ExprNode::Variable {
+                        name: format!("x{index}"),
+                        index,
+                        size: 1,
+                        shape: vec![],
+                    })
+                })
+                .collect();
+            let sum = |a: &mut ExprArena, terms: &[(f64, ExprId)]| {
+                let mut all = a.add(ExprNode::Constant(0.0));
+                for &(c, right) in terms {
+                    let left = a.add(ExprNode::Constant(c));
+                    let op = BinOp::Mul;
+                    let right = a.add(ExprNode::BinaryOp { op, left, right });
+                    let (op, left) = (BinOp::Add, all);
+                    all = a.add(ExprNode::BinaryOp { op, left, right });
+                }
+                all
+            };
+            let mut terms = Vec::new();
+            for _ in 0..1 + case % 3 {
+                let form: Vec<(f64, ExprId)> = x.iter().map(|&x| (draw(-2, 2), x)).collect();
+                let left = sum(&mut a, &form);
+                let right = a.add(ExprNode::Constant(2.0));
+                let op = BinOp::Pow;
+                let square = a.add(ExprNode::BinaryOp { op, left, right });
+                terms.push((0.1 * draw(1, 9), square));
+            }
+            if case % 4 == 0 {
+                let args = vec![sum(&mut a, &[(0.1 * draw(-9, 9), x[case / 4 % 2])])];
+                let func = MathFunc::Exp;
+                terms.push((1.0, a.add(ExprNode::FunctionCall { func, args })));
+            }
+            let maximize = case % 5 == 0;
+            let sign = if maximize { -1.0 } else { 1.0 };
+            terms.extend(x.iter().map(|&x| (0.1 * draw(-9, 9), x)));
+            terms.iter_mut().for_each(|t| t.0 *= sign);
+            let objective = sum(&mut a, &terms);
+            let row: Vec<(f64, ExprId)> = x.iter().map(|&x| (draw(-1, 1), x)).collect();
+            let body = sum(&mut a, &row);
+            let sense = [
+                ConstraintSense::Le,
+                ConstraintSense::Ge,
+                ConstraintSense::Eq,
+            ][case % 3];
+            let whole = case % 2 == 0;
+            let end = if whole { 1.0 } else { f64::INFINITY };
+            let p: Vec<f64> = (0..3)
+                .map(|j| {
+                    if j == 2 {
+                        draw(0, 1)
+                    } else {
+                        0.5 * draw(-6, 6)
+                    }
+                })
+                .collect();
+            let kind = |j| match (whole, j) {
+                (true, 2) => VarType::Binary,
+                _ => VarType::Continuous,
+            };
+            let mut m = ModelRepr {
+                objective,
+                objective_sense: match maximize {
+                    true => ObjectiveSense::Maximize,
+                    false => ObjectiveSense::Minimize,
+                },
+                constraints: vec![ConstraintRepr {
+                    body,
+                    sense,
+                    rhs: a.evaluate(body, &p),
+                    name: None,
+                }],
+                variables: (0..3)
+                    .map(|j| VarInfo {
+                        name: format!("x{j}"),
+                        var_type: kind(j),
+                        offset: j,
+                        size: 1,
+                        shape: vec![],
+                        lb: vec![if j == 2 { 0.0 } else { f64::NEG_INFINITY }],
+                        ub: vec![if j == 2 { end } else { f64::INFINITY }],
+                    })
+                    .collect(),
+                arena: a,
+                n_vars: 3,
+            };
+            m.constraints.truncate(case % 7);
+            let Some(proven) = prove_convex(&m, None).unwrap() else {
+                continue; // a square may have no variable
+            };
+            assert!(proven.parts().as_given);
+            let value = m.evaluate_objective(&p);
+            let Some((lo, hi)) = level_box(&m, proven.bounds(), &p, value, None) else {
+                open += 1;
+                continue;
+            };
+            closed += 1;
+            let inside = |x: &[f64]| {
+                let row = m.constraints.iter().all(|c| {
+                    let v = m.evaluate_expr(c.body, x) - c.rhs;
+                    match c.sense {
+                        ConstraintSense::Le => v <= 0.0,
+                        ConstraintSense::Ge => v >= 0.0,
+                        ConstraintSense::Eq => v.abs() <= 1e-9,
+                    }
+                });
+                row && sign * m.evaluate_objective(x) <= sign * value && x[2] >= 0.0 && x[2] <= end
+            };
+            for _ in 0..200 {
+                let mut d: Vec<f64> = (0..3).map(|_| draw(-9, 9)).collect();
+                if whole {
+                    d[2] = 0.0;
+                }
+                let at =
+                    |t: f64| -> Vec<f64> { p.iter().zip(&d).map(|(p, d)| p + t * d).collect() };
+                // The last point of the ray that is no worse, or one far out.
+                let (mut near, mut out) = (0.0, 1e8);
+                if inside(&at(out)) {
+                    near = out;
+                    far += 1;
+                }
+                for _ in 0..100 {
+                    let mid = 0.5 * near + 0.5 * out;
+                    if inside(&at(mid)) {
+                        near = mid;
+                    } else {
+                        out = mid;
+                    }
+                }
+                for (j, v) in at(near).into_iter().enumerate() {
+                    let tol = 1e-6 * v.abs().max(1.0);
+                    assert!(
+                        lo[j] - tol <= v && v <= hi[j] + tol,
+                        "{case} {j} {v} {lo:?} {hi:?}"
+                    );
+                }
+                points += usize::from(near > 0.0);
+            }
+        }
+        assert!(closed > 50 && open > 20, "{closed} {open}");
+        assert!(points > 5000 && far > 50, "{points} {far}");
     }
 }

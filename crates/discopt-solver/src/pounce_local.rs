@@ -10,6 +10,7 @@
 
 use crate::kinks::{is_abs, lifted, pulls, Kink};
 use crate::lifted::{complete, Extra, Lifted, Use};
+use crate::linear::{balance, Held};
 use discopt_core::bnb::elementary::Elementary;
 use discopt_core::bnb::point_check::takes_several;
 use discopt_core::bnb::spatial_build::Func;
@@ -66,6 +67,8 @@ pub struct PounceLocal {
     options: Vec<(String, String)>,
     /// Whether the start of the run is nearly feasible.
     near_start: Cell<bool>,
+    /// The bounds of the added columns, where they have any.
+    added: Option<(Vec<f64>, Vec<f64>)>,
     iterations: Cell<usize>,
     /// The multipliers of the last run that converged: rows, lower and upper bounds.
     last: RefCell<Option<Last>>,
@@ -168,6 +171,7 @@ pub(crate) fn check_options(options: &[(String, String)]) -> Result<(), OptionFa
         n_rows: 0,
         options: options.to_vec(),
         near_start: Cell::new(false),
+        added: None,
         iterations: Cell::new(0),
         last: RefCell::new(None),
         near: None,
@@ -239,6 +243,7 @@ impl PounceLocal {
             n_rows: model.constraints.len(),
             options: Vec::new(),
             near_start: Cell::new(false),
+            added: None,
             iterations: Cell::new(0),
             last: RefCell::new(None),
             near: None,
@@ -303,6 +308,12 @@ impl LocalSolver for PounceLocal {
             x_u: Some(self.widened(hi, OPEN)),
             ..NlVariation::default()
         };
+        if let (Some((below, above)), Some(l), Some(u)) =
+            (&self.added, &mut case.x_l, &mut case.x_u)
+        {
+            l[self.n_vars..].copy_from_slice(below);
+            u[self.n_vars..].copy_from_slice(above);
+        }
         let run = |case: &NlVariation| {
             self.run(case, effort)
                 .unwrap_or_else(|why| panic!("POUNCE rejected an option: {why}"))
@@ -477,6 +488,15 @@ struct Last {
 
 /// How far a second solve may end from the point it began at, relative.
 const SAME_POINT: f64 = 1e-3;
+/// By how much the forces on a column may miss their balance, relative to the largest.
+const FORCE_BALANCE: f64 = 1e-2;
+/// Forces this many times the largest slope of the objective cancel each other, and others
+/// are looked for.
+const HUGE_FORCE: f64 = 1e3;
+/// How near a side or a bound a solution is that has a force from it, relative.
+const HOLDS: f64 = 1e-6;
+/// What those others may miss their balance by, relative to the slope of the objective.
+const LEFT_OVER: f64 = 1e-3;
 /// How many times larger one of slack and multiplier must be for the other to count as 0.
 const FAR: f64 = 100.0;
 /// A pivot this small beside the largest entry of its row at the start counts as 0.
@@ -663,6 +683,184 @@ impl PounceLocal {
             return Some((vec![0.0; model.constraints.len()], Vec::new()));
         }
         let last = self.converged(x, &lo, &hi, time)?;
+        Some(self.of_the_model(&last, model))
+    }
+
+    /// [`multipliers`](Self::multipliers) at `x`, a solution, and not at another one. `-x y`
+    /// over `[-1, 0] x [0, 1]` is best wherever one of the two is 0, and from `(-1, 0)` the
+    /// solver goes on to the middle of that edge, where the reduced cost of `y` is 0.49 for 1.
+    /// Where it does not stay at `x` it is held there.
+    pub(crate) fn multipliers_at(
+        &mut self,
+        x: &[f64],
+        model: &ModelRepr,
+        time: Duration,
+    ) -> Option<(Vec<f64>, Vec<f64>)> {
+        let lo: Vec<f64> = model.variables.iter().map(|v| v.lb[0]).collect();
+        let hi: Vec<f64> = model.variables.iter().map(|v| v.ub[0]).collect();
+        if lo.is_empty() {
+            return Some((vec![0.0; model.constraints.len()], Vec::new()));
+        }
+        let x: Vec<f64> = (x.iter().zip(lo.iter().zip(&hi)))
+            .map(|(v, (&l, &u))| v.max(l).min(u))
+            .collect();
+        let begun = Instant::now();
+        let free = self.converged(&x, &lo, &hi, time);
+        let off = |(a, b): (&f64, &f64)| (a - b).abs() > SAME_POINT * b.abs().max(1.0);
+        let stayed = |l: &Last| !l.x.iter().zip(&x).any(off);
+        let last = match free {
+            Some(l) if stayed(&l) && self.is_stationary(&l) => Some(l),
+            other => {
+                let left = time.saturating_sub(begun.elapsed());
+                self.held(&x, (&lo, &hi), left).or(other)
+            }
+        };
+        let last = last.filter(|l| self.is_stationary(l))?;
+        let left = time.saturating_sub(begun.elapsed());
+        let last = self.settled(last, &x, (&lo, &hi), left)?;
+        Some(self.of_the_model(&last, model))
+    }
+
+    /// `last`, or smaller multipliers at `x` where its forces are huge and cancel. Where the
+    /// constraints that hold at `x` depend on each other the multipliers are not unique, and
+    /// may be without limit; the solver ends far out among them (`3e8` and `-1.7e8` on two
+    /// rows with the same slope), and what the forces miss by there is as large as the
+    /// other multipliers. `None` where there are no others and these do not balance at `x`.
+    fn settled(
+        &mut self,
+        last: Last,
+        x: &[f64],
+        (lo, hi): (&[f64], &[f64]),
+        time: Duration,
+    ) -> Option<Last> {
+        let mut nlp = Lifted {
+            inner: self.nlp.clone(),
+            uses: self.uses.clone(),
+        };
+        let x = self.completed(x);
+        let info = nlp.get_nlp_info()?;
+        let mut gradient = vec![0.0; x.len()];
+        nlp.eval_grad_f(&x, true, &mut gradient).then_some(())?;
+        let slopes = entries(info.nnz_jac_g, info.index_style, &mut |mode| {
+            nlp.eval_jac_g(Some(&x), true, mode)
+        })?;
+        let most = |of: &[f64]| of.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        let scale = most(&gradient).max(1.0);
+        let by_rows = slopes.iter().map(|&(r, _, v)| (v * last.rows[r]).abs());
+        let largest = by_rows.fold(most(&last.lower).max(most(&last.upper)), f64::max);
+        if largest <= HUGE_FORCE * scale {
+            return Some(last);
+        }
+        let holds =
+            |v: f64, end: f64| end.abs() < OPEN && (v - end).abs() <= HOLDS * end.abs().max(1.0);
+        let held = |v: &f64, (&l, &u): (&f64, &f64)| Held {
+            lower: holds(*v, l),
+            upper: holds(*v, u),
+        };
+        let mut g = vec![0.0; info.m as usize];
+        nlp.eval_g(&x, true, &mut g).then_some(())?;
+        let (lo, hi) = (self.widened(lo, -OPEN), self.widened(hi, OPEN));
+        let columns: Vec<Held> = (x.iter().zip(lo.iter().zip(&hi)))
+            .map(|(v, ends)| held(v, ends))
+            .collect();
+        let rows: Vec<Held> = {
+            let p = self.nlp.problem();
+            let ends = p.g_l.iter().zip(&p.g_u);
+            g.iter().zip(ends).map(|(v, ends)| held(v, ends)).collect()
+        };
+        if let Some((y, forces)) = balance(&gradient, &columns, &rows, &slopes, time) {
+            let borne = |(r, h): (&f64, &Held)| {
+                (*r > 0.0 && h.lower) || (*r < 0.0 && h.upper) || r.abs() <= LEFT_OVER * scale
+            };
+            if forces.iter().zip(&columns).all(borne) {
+                return Some(Last {
+                    x,
+                    rows: y.iter().map(|v| -v).collect(),
+                    lower: forces.iter().map(|r| r.max(0.0)).collect(),
+                    upper: forces.iter().map(|r| (-r).max(0.0)).collect(),
+                });
+            }
+        }
+        let mut sum = gradient;
+        for &(r, c, v) in &slopes {
+            sum[c] += v * last.rows[r];
+        }
+        let pushes = last.upper.iter().zip(&last.lower).map(|(u, l)| u - l);
+        (sum.iter().zip(pushes))
+            .all(|(s, p)| (s + p).abs() <= FORCE_BALANCE * scale)
+            .then_some(last)
+    }
+
+    /// Whether the forces of `last` balance with the added columns at the values they stand
+    /// for. `x |x|` is `x t` with `t >= |x|`, and at 0 any `t` will do: the bound of `x` then
+    /// gets the force `t`, for one of 0.
+    fn is_stationary(&mut self, last: &Last) -> bool {
+        if last.x.len() == self.n_vars {
+            return true;
+        }
+        let x = self.completed(&last.x[..self.n_vars]);
+        let mut nlp = Lifted {
+            inner: self.nlp.clone(),
+            uses: self.uses.clone(),
+        };
+        let mut sum = vec![0.0; x.len()];
+        if !nlp.eval_grad_f(&x, true, &mut sum) {
+            return false;
+        }
+        let mut most: Vec<f64> = sum.iter().map(|v| v.abs()).collect();
+        let mut add = |j: usize, v: f64| {
+            sum[j] += v;
+            most[j] = most[j].max(v.abs());
+        };
+        let Some(info) = nlp.get_nlp_info() else {
+            return false;
+        };
+        let slopes = entries(info.nnz_jac_g, info.index_style, &mut |mode| {
+            nlp.eval_jac_g(Some(&x), true, mode)
+        });
+        for (r, c, v) in slopes.into_iter().flatten() {
+            add(c, v * last.rows[r]);
+        }
+        for (j, (l, u)) in last.lower.iter().zip(&last.upper).enumerate() {
+            add(j, u - l);
+        }
+        // Not so for a NaN.
+        (sum.iter().zip(&most)).all(|(s, m)| s.abs() <= FORCE_BALANCE * m.max(1.0))
+    }
+
+    /// The solution next to `x`, with the added columns next to their values there, and
+    /// without the forces that hold it there. `None` where those count: then `x` is a solution by a tolerance only, and a solve that is free to leave it
+    /// knows more.
+    fn held(&mut self, x: &[f64], (lo, hi): (&[f64], &[f64]), time: Duration) -> Option<Last> {
+        let reach = |v: f64| SAME_POINT * v.abs().max(1.0);
+        // The bounds of all columns, and those of a box around `x`.
+        let (lo, hi) = (self.widened(lo, -OPEN), self.widened(hi, OPEN));
+        let at = self.completed(x);
+        let low = at.iter().zip(&lo).map(|(&v, &l)| l.max(v - reach(v)));
+        let high = at.iter().zip(&hi).map(|(&v, &u)| u.min(v + reach(v)));
+        let (low, high): (Vec<f64>, Vec<f64>) = (low.collect(), high.collect());
+        let n = self.n_vars;
+        self.added = Some((low[n..].to_vec(), high[n..].to_vec()));
+        let last = self.converged(x, &low[..n], &high[..n], time);
+        self.added = None;
+        let mut last = last?;
+        let mut most = (last.rows.iter()).fold(1.0f64, |m, v| m.max(v.abs()));
+        let mut holding = 0.0f64;
+        for (forces, ends, own) in [(&mut last.lower, &low, &lo), (&mut last.upper, &high, &hi)] {
+            for (force, (end, own)) in forces.iter_mut().zip(ends.iter().zip(own)) {
+                if end == own {
+                    most = most.max(force.abs());
+                } else {
+                    holding = holding.max(force.abs());
+                    *force = 0.0;
+                }
+            }
+        }
+        (holding <= SAME_POINT * most).then_some(last)
+    }
+
+    /// The multipliers of `last` in the sense of `model`.
+    fn of_the_model(&self, last: &Last, model: &ModelRepr) -> (Vec<f64>, Vec<f64>) {
         let sign = match model.objective_sense {
             ObjectiveSense::Minimize => 1.0,
             ObjectiveSense::Maximize => -1.0,
@@ -671,7 +869,7 @@ impl PounceLocal {
         let rows = last.rows[..model.constraints.len()].iter();
         let rows = rows.map(|v| -sign * v).collect();
         let reduced = last.lower[..self.n_vars].iter().zip(&last.upper);
-        Some((rows, reduced.map(|(l, u)| sign * (l - u)).collect()))
+        (rows, reduced.map(|(l, u)| sign * (l - u)).collect())
     }
 
     /// How the solution of `model`, the one this was made from, moves where it is `x`: the

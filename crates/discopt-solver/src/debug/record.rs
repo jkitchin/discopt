@@ -517,13 +517,18 @@ impl Search {
                     column: g.column,
                     first: 0,
                     nodes: 0,
-                    mean: 0.0,
+                    valued: 0,
+                    mean: f64::INFINITY,
                     most: 0.0,
                 });
                 w.first += usize::from(k == 0);
                 w.nodes += 1;
-                w.mean += (g.size() - w.mean) / w.nodes as f64;
                 w.most = w.most.max(g.size());
+                if g.size().is_finite() {
+                    let before = if w.valued == 0 { 0.0 } else { w.mean };
+                    w.valued += 1;
+                    w.mean = before + (g.size() - before) / w.valued as f64;
+                }
             }
         }
         let mut out: Vec<Worst> = all.into_values().collect();
@@ -544,8 +549,20 @@ pub(crate) struct Worst {
     pub(crate) column: usize,
     pub(crate) first: usize,
     pub(crate) nodes: usize,
+    /// In how many of these the function had a value at the relaxation's point.
+    pub(crate) valued: usize,
+    /// Over those, infinite if there is none.
     pub(crate) mean: f64,
     pub(crate) most: f64,
+}
+
+impl Worst {
+    pub(crate) fn off(&self) -> String {
+        match self.valued {
+            0 => "without a value where the relaxation is".into(),
+            _ => format!("{} off on average", super::num(self.mean)),
+        }
+    }
 }
 
 /// The relative gap between a bound and the best value, as the solver has it.

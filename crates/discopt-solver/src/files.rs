@@ -61,8 +61,9 @@ impl ModelFile {
         }
     }
 
-    /// Read the text of an MPS file in free format, as HiGHS does. One with a quadratic
-    /// objective is refused.
+    /// Read the text of an MPS file in free format, as HiGHS does: an integer column between
+    /// markers with no bounds of its own is in `[0, 1]`. One with a quadratic objective is
+    /// refused.
     pub fn from_mps(text: &str) -> Result<ModelFile, ModelError> {
         let f = read_mps_str(text).map_err(bad)?;
         if f.has_hessian {

@@ -525,7 +525,7 @@ fn terms(s: &Search) -> Picture {
     }
     let rows: Vec<_> = (all.iter().take(ROWS))
         .map(|w| {
-            let note = format!("{} off on average", num(w.mean));
+            let note = w.off();
             (
                 s.column(Some(w.column)),
                 w.first as f64,

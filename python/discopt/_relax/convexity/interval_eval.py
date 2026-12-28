@@ -55,6 +55,8 @@ def evaluate_interval(
     model: Optional[Model],
     box: Optional[dict] = None,
     _cache: Optional[dict] = None,
+    *,
+    where_defined: bool = False,
 ) -> Interval:
     """Return an interval enclosure of ``expr`` over ``box``.
 
@@ -78,6 +80,10 @@ def evaluate_interval(
             over that interval (the robust counterpart's worst case over an
             uncertainty box, #1836).
         _cache: Memoization dict keyed by ``id(expr)``.
+        where_defined: Leave out the points of the box where ``expr`` has no value
+            (#2942). Otherwise ``u * log(u)`` has no enclosure on a box with ``u < 0`` in
+            it, which says to a proof of convexity that there is something wrong there.
+            For a bound on feasible points only, and with a ``_cache`` of its own.
 
     Returns:
         An :class:`Interval` that contains ``expr(x)`` for every ``x``
@@ -85,7 +91,13 @@ def evaluate_interval(
     """
     if _cache is None:
         _cache = {}
+    if where_defined:
+        _cache[_WHERE_DEFINED] = True
     return _eval(expr, model, box or {}, _cache)
+
+
+#: Marks the cache of an evaluation with ``where_defined``; the other keys are ``id``s.
+_WHERE_DEFINED = "where_defined"
 
 
 class _IntervalTrace:
@@ -163,9 +175,14 @@ _CLOSED_DOMAIN = {
 
 
 def _held_to_domain(
-    arg: Expression, enc: Interval, domain: tuple[float, float], model: Optional[Model]
+    arg: Expression,
+    enc: Interval,
+    domain: tuple[float, float],
+    model: Optional[Model],
+    where_defined: bool,
 ) -> Interval:
-    """``enc``, the enclosure of ``arg``, cut at ``domain`` where the exact value lies in it.
+    """``enc``, the enclosure of ``arg``, cut at ``domain`` where the exact value lies in it,
+    or anywhere with ``where_defined``.
 
     ``sqrt((x - 1) + 2)`` has the value 0 at ``x = -1``, and outward rounding encloses its
     argument by ``[-4e-16, 4e-16]``: past the domain, so an unbounded enclosure of a
@@ -174,12 +191,17 @@ def _held_to_domain(
     the rounding, so an argument that cancels large terms still has its error.
     """
     trace = _NO_RULE_TRACE.get()
-    if trace is None or trace.point is None:
+    if not where_defined and (trace is None or trace.point is None):
         return enc
     first, last = domain
     over = ((enc.lo < first) & (enc.hi >= first)) | ((enc.hi > last) & (enc.lo <= last))
     if not np.any(over):
         return enc
+    if where_defined:
+        return Interval(
+            np.where(over, np.maximum(enc.lo, first), enc.lo),
+            np.where(over, np.minimum(enc.hi, last), enc.hi),
+        )
     from discopt.validation.exact import exact_interval, row_count
 
     if row_count(arg) != enc.lo.size:
@@ -407,7 +429,7 @@ def _eval_impl(expr: Expression, model: Optional[Model], box: dict, cache: dict)
         if expr.op == "/":
             return left / right
         if expr.op == "**":
-            return _eval_power(expr, left, right, model)
+            return _eval_power(expr, left, right, model, _WHERE_DEFINED in cache)
         return _no_rule(_broadcast_shape(left.lo.shape, right.lo.shape), f"binary {expr.op!r}")
 
     # --- Function calls --------------------------------------------
@@ -845,7 +867,11 @@ def _unbounded(shape) -> Interval:
 
 
 def _eval_power(
-    expr: BinaryOp, left: Interval, right: Interval, model: Optional[Model] = None
+    expr: BinaryOp,
+    left: Interval,
+    right: Interval,
+    model: Optional[Model] = None,
+    where_defined: bool = False,
 ) -> Interval:
     """Handle ``base ** exponent`` — constant exponent only for v1."""
     if not isinstance(expr.right, (Constant, Parameter)):
@@ -875,19 +901,19 @@ def _eval_power(
     if not np.all(np.isfinite(raw)):
         return _no_rule(_broadcast_shape(left.lo.shape, raw.shape), "power with no finite exponent")
     if raw.ndim == 0:
-        return _eval_fixed_power(expr.left, left, float(raw), model)
+        return _eval_fixed_power(expr.left, left, float(raw), model, where_defined)
     # ``x ** [2, 0.5]``: each entry by its own exponent.
     lo = np.empty(_broadcast_shape(left.lo.shape, raw.shape))
     hi = np.empty_like(lo)
     for n in np.unique(raw):
-        entry = _eval_fixed_power(expr.left, left, float(n), model)
+        entry = _eval_fixed_power(expr.left, left, float(n), model, where_defined)
         np.copyto(lo, entry.lo, where=raw == n)
         np.copyto(hi, entry.hi, where=raw == n)
     return Interval(lo, hi)
 
 
 def _eval_fixed_power(
-    base: Expression, left: Interval, n: float, model: Optional[Model]
+    base: Expression, left: Interval, n: float, model: Optional[Model], where_defined: bool
 ) -> Interval:
     """``base ** n`` for one known ``n``, with ``base`` in ``left``."""
     n_int = int(n)
@@ -899,8 +925,8 @@ def _eval_fixed_power(
             return Interval.point(1.0) / left ** (-n_int)
         return left**n_int
     # Fractional: base must be nonneg; use exp(n log(x)).
-    if n > 0:
-        left = _held_to_domain(base, left, (0.0, np.inf), model)
+    if n > 0 or where_defined:
+        left = _held_to_domain(base, left, (0.0, np.inf), model, where_defined)
     if np.any(left.lo < 0):
         return _unbounded(left.lo.shape)
     return iv.exp(Interval.point(n) * iv.log(left))
@@ -1013,7 +1039,7 @@ def _eval_function_call(
     args = [_eval(a, model, box, cache) for a in expr.args]
     domain = _CLOSED_DOMAIN.get(expr.func_name)
     if domain is not None:
-        args[0] = _held_to_domain(expr.args[0], args[0], domain, model)
+        args[0] = _held_to_domain(expr.args[0], args[0], domain, model, _WHERE_DEFINED in cache)
 
     known = function_interval(expr.func_name, args)
     if known is not None:

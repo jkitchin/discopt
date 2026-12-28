@@ -501,6 +501,8 @@ def _branch_priority_integer_vars(model: Model) -> frozenset[int]:
     """
     from discopt._relax.term_classifier import classify_nonlinear_terms
 
+    if all(v.var_type == VarType.CONTINUOUS for v in model._variables):
+        return frozenset()
     n = sum(v.size for v in model._variables)
     is_int = [False] * n
     fi = 0
@@ -7510,7 +7512,13 @@ def _rlt_root_gain(model: "Model") -> Optional[float]:
         )
 
         def _root(rlt: bool) -> Optional[float]:
-            r = MccormickLPRelaxer(model, rlt_cuts=rlt, rlt_level1=rlt, psd_cuts=False)
+            r = MccormickLPRelaxer(
+                model,
+                rlt_cuts=rlt,
+                rlt_level1=rlt,
+                psd_cuts=False,
+                terms_deadline=_role1_deadline(),
+            )
             # #2407: never past the live solve's own end (``None`` outside a solve).
             res = r.solve_at_node(
                 lb,
@@ -7685,11 +7693,12 @@ _LAZY_RESEP_GLB_EPS = 1e-9
 # 2 s -> -64473 (the full bound) — so a smaller pre-deadline slice buys a weaker
 # but still rigorous bound rather than no bound at all.
 _ROOT_FALLBACK_RESERVE_S = 3.0
-# #1757: how far past its grant the root fallback's base build may run before
-# ``root_build_abort`` discards it. One reserve, so a build that finishes a little
-# late keeps its bound while the overrun stays bounded by the same slice the
-# search already withholds for this fallback.
-_ROOT_BUILD_ABORT_GRACE_S = _ROOT_FALLBACK_RESERVE_S
+# #1757: how far past the deadline a relaxation build may run before
+# ``root_build_abort`` / ``node_build_abort`` discard it, and the root fallback start
+# another phase while it has no bound. A bound that is a little late is kept: casctanks
+# and hda at ``time_limit=5`` finish theirs at 5.1-5.2 s. It was one fallback reserve
+# (3 s), twice what ``test_time_limit_contract.py`` allows a whole solve.
+_ROOT_BUILD_ABORT_GRACE_S = 1.0
 # Multistart runs 3 starts per nonconvex node (warm/midpoint/random) and keeps
 # the best — better incumbents on nonconvex models, but ~3x the node-solve cost.
 # Off by default; flip to opt in (or pass multistart=True to _solve_batch_pounce).
@@ -14449,6 +14458,8 @@ _MIP_NLP_IGNORED_OPTIONS: tuple[tuple[str, Callable[[Any], bool]], ...] = (
     ("lazy_constraints", lambda v: v is not None),
     ("incumbent_callback", lambda v: v is not None),
     ("node_callback", lambda v: v is not None),
+    # The family has no cut hook: a callback that came here was never called.
+    ("cut_callback", lambda v: v is not None),
     ("presolve", lambda v: v is not True),
     ("presolve_polynomial", lambda v: v is not False),
     ("presolve_reverse_ad", lambda v: v is not False),
@@ -14799,6 +14810,17 @@ def _no_nonlinear_terms(model: Model, abort_deadline: Optional[float] = None) ->
         )
 
     return structure_memo(model, "no_nonlinear_terms", compute)
+
+
+def _shown_linear(model: Model, abort_deadline: float) -> bool:
+    """:func:`_no_nonlinear_terms` of a reformulation, ``False`` ("not shown") for one that
+    cannot be read by ``abort_deadline``: the model of a surrogate's next point took 3 s."""
+    from discopt._relax.presolve_deadline import WalkDeadlineReached
+
+    try:
+        return _no_nonlinear_terms(model, abort_deadline)
+    except WalkDeadlineReached:
+        return False
 
 
 def _exact_binary_multilinear_milp(
@@ -18369,6 +18391,7 @@ def _root_relaxation_lower_bound(
         build_milp_relaxation,
         sanitize_relaxation_for_conditioning,
     )
+    from discopt._relax.presolve_deadline import WalkDeadlineReached
     from discopt._relax.term_classifier import classify_nonlinear_terms
     from discopt._relax.uniform_relax import RelaxationBuildAborted
 
@@ -18406,22 +18429,25 @@ def _root_relaxation_lower_bound(
     # grant before a checkpoint and has a candidate in hand, so no bound changes.
     # The fallback's own grant as an ABSOLUTE deadline, and the single source of
     # truth for it: rule 2 (``_fb_stop``), the separated-relaxation clamp
-    # (``_fb_left``) and the relaxation build deadlines below all read this one
+    # (``_sep_budget``) and the relaxation build deadlines below all read this one
     # value, which the three of them used to recompute independently. Kept in the
     # ``<clock>() + <budget>`` form on purpose — that is one of the two
     # constructions ``test_912_wall_budget_inventory.py`` scans for, so this gate
     # stays visible to that ratchet instead of hiding inside a helper.
     _fb_deadline = time.perf_counter() + max(0.0, float(time_limit))
+    # Rule 1 ends here: a producer with no bound in hand gets this much more. With
+    # ``DISCOPT_ROOT_BUILD_ABORT=0`` it gets all it takes.
+    _fb_end = _fb_deadline + (_ROOT_BUILD_ABORT_GRACE_S if _tuning().root_build_abort else math.inf)
 
-    def _fb_left() -> float:
-        """Seconds remaining of the fallback's OWN grant (rule 2's anchor)."""
-        return max(0.0, _fb_deadline - time.perf_counter())
+    def _fb_left(have: "list[float]") -> float:
+        return (_fb_deadline if have else _fb_end) - time.perf_counter()
 
     def _fb_stop(have: "list[float]") -> bool:
         """True when this phase should decline to *start* another optional
         tightening: the fallback's own grant is spent AND a valid bound is
-        already in hand (rules 1 and 2 above)."""
-        return bool(have) and _fb_left() <= 0.0
+        already in hand (rules 1 and 2 above). Past the grace there is no next phase,
+        bound or not."""
+        return _fb_left(have) <= 0.0
 
     # Issue #694 anytime build (opt-in, ``DISCOPT_ANYTIME_ROOT_BUILD``, default off).
     # When on, the SEPARATED relaxation build (``sep`` below) stops adding constraint
@@ -18472,23 +18498,22 @@ def _root_relaxation_lower_bound(
     # failure as a status), so an exception is a defect in the relaxation layer --
     # e.g. an expression type the builder mishandles -- and must fail the solve
     # rather than quietly cost it its last-ditch dual bound.
-    terms = classify_nonlinear_terms(model)
     # #1757: ``build_deadline`` truncates constraint ROWS only; the objective walk
     # before them is not interruptible by it, and on a dense quadratic objective
     # that walk IS the build (QPLIB_3709 at ``time_limit=30``: a 36.7-40.1 s base
     # build against a grant of a few seconds, so the solve returned at 57-60 s).
     # ``root_build_abort`` (``DISCOPT_ROOT_BUILD_ABORT``) additionally passes an
     # ``abort_deadline``: past it the build raises and is discarded whole — never
-    # used truncated — and the fallback reports no bound. The abort sits one
-    # fallback reserve PAST the grant, not at it: aborting at the grant itself was
-    # measured to throw away bounds that cost a fraction of a second over it
+    # used truncated — and the fallback reports no bound. The abort sits
+    # ``_ROOT_BUILD_ABORT_GRACE_S`` PAST the grant, not at it: aborting at the grant
+    # itself was measured to throw away bounds that cost a fraction of a second over it
     # (casctanks and hda at ``time_limit=5``: 1.258 and -141697 flag-off at
-    # 5.1-5.2 s, ``None`` at 5.0 s). The grace bounds the overrun to one reserve
-    # while keeping every bound that was merely late.
+    # 5.1-5.2 s, ``None`` at 5.0 s).
     _base_abort_deadline: Optional[float] = None
     if _base_deadline_on and _tuning().root_build_abort:
-        _base_abort_deadline = _fb_deadline + _ROOT_BUILD_ABORT_GRACE_S
+        _base_abort_deadline = _fb_end
     try:
+        terms = classify_nonlinear_terms(model, abort_deadline=_base_abort_deadline)
         relax, _relax_info = build_milp_relaxation(
             model,
             terms,
@@ -18497,7 +18522,7 @@ def _root_relaxation_lower_bound(
             build_deadline=_base_build_deadline,
             abort_deadline=_base_abort_deadline,
         )
-    except RelaxationBuildAborted:
+    except (RelaxationBuildAborted, WalkDeadlineReached):
         logger.info(
             "root relaxation fallback: base build passed its %.2fs grant + %.1fs grace; no bound",
             float(time_limit),
@@ -18649,6 +18674,8 @@ def _root_relaxation_lower_bound(
     # strengthened candidate (PSD/RLT) already landed; with those default-off
     # ``_have`` is empty here, so this gate is inert on the default path and
     # the plain solve always runs (rule 1 — it is then the first candidate).
+    if not _have:
+        budget = min(budget, max(0.0, _fb_left(_have)))
     result = None if _fb_stop(_have) else relax.solve(time_limit=budget, gap_tolerance=1e-6)
     # Only an OPTIMAL relaxation solve yields a valid lower bound. An
     # "unbounded" verdict means the relaxation (e.g. a McCormick envelope over
@@ -18695,7 +18722,7 @@ def _root_relaxation_lower_bound(
 
         # Rule 1 vs rule 2, applied to the SOLVE budget and not just to
         # whether the phase starts. With no candidate in hand this is the
-        # sole bound producer and keeps the full slice. Once ``plain`` (or a
+        # sole bound producer and has the grace too. Once ``plain`` (or a
         # strengthened candidate) has landed it is optional tightening, and
         # it must fit in what is genuinely LEFT of the grant — a phase that
         # merely starts before the checkpoint could otherwise run arbitrarily
@@ -18704,7 +18731,7 @@ def _root_relaxation_lower_bound(
         # A solve stopped on its own deadline still reports the sound
         # Neumaier-Shcherbina floor via ``_time_limit_result``, so the clamp
         # weakens the candidate at worst — it never invalidates one.
-        _sep_budget = min(budget, _fb_left()) if _have else budget
+        _sep_budget = min(budget, _fb_left(_have))
         # Constructor failure is the one decline ``solve_at_node`` cannot return
         # by status. The node loop's relaxer setup treats it as a sound fallback
         # (no relaxer -> the NLP/alphaBB route), so this site does the same:
@@ -18721,7 +18748,9 @@ def _root_relaxation_lower_bound(
             _fb_deadline if _model_deadline is None else min(_fb_deadline, float(_model_deadline))
         )
         try:
-            _sep_relaxer = MccormickLPRelaxer(model, deadline=_sep_struct_deadline)
+            _sep_relaxer = MccormickLPRelaxer(
+                model, deadline=_sep_struct_deadline, terms_deadline=_sep_struct_deadline
+            )
         except Exception as e:
             _warn_fallback_once(
                 "McCormick LP relaxer setup (root bound)", e, "no separated root bound"
@@ -18736,6 +18765,7 @@ def _root_relaxation_lower_bound(
                 root_ub,
                 time_limit=_role2_budget(_sep_budget),
                 build_deadline=_build_deadline,
+                abort_deadline=_base_abort_deadline,
                 rigorous_only=True,
                 # #2407: ``time_limit`` is re-anchored after the cold build, so
                 # optional tightening (rule 2: a candidate is in hand) whose build
@@ -21908,10 +21938,9 @@ def _stamp_layer_timing(fn: _F) -> _F:
             _rr, _rr_is_max = _route_state
             _merged = _merge_route_and_fallback(_rr, result, _rr_is_max)
             if _merged is not result:
-                # The route won. Its ``wall_time`` covers only the routed solve;
-                # the caller was charged for the fallback too, so report the
-                # whole call rather than the winning half of it.
-                _merged.wall_time = elapsed
+                # The route won, and its result carries the routed solve's time. The
+                # caller was charged for the fallback too; ``wall_time`` is set below.
+                _merged.wall_time = 0.0
             result = _merged
             if _route_note is not None:
                 result.algorithm_route = _route_note
@@ -21919,8 +21948,11 @@ def _stamp_layer_timing(fn: _F) -> _F:
         # leave anything that is not a SolveResult untouched rather than guessing.
         if not isinstance(result, SolveResult):
             return result
+        # The caller's wall, not the engine's: an engine that starts its own clock does
+        # not count what this function did before it (2 of 6.9 s of AMP on ``hda``).
+        result.wall_time = max(result.wall_time or 0.0, elapsed)
         spent = _timing.since(before)
-        wall = result.wall_time if result.wall_time else elapsed
+        wall = result.wall_time
 
         # Clamp the measured native time to the wall it was measured inside.
         #
@@ -22762,7 +22794,8 @@ def solve_model(
         POUNCE; the JAX IPM they named is retired), and ``"simplex"``, which
         sends a pure MILP to the monolithic Rust warm-started-simplex MILP
         engine. That is the default engine since #2868; naming it here also rules
-        out HiGHS under ``DISCOPT_LP_ENGINE=highs``.
+        out HiGHS under ``DISCOPT_LP_ENGINE=highs``. The simplex method solves no
+        NLP: with ``"simplex"`` a nonlinear model's NLPs run on POUNCE.
     sparse : bool or None, default None
         Force sparse (True) or dense (False) Jacobian evaluation.
         If None, auto-selects based on problem size and density.
@@ -23046,6 +23079,8 @@ def solve_model(
     # #1940: the arguments exactly as received, before anything below rebinds one.
     # The lift race re-enters ``solve_model`` with these, so each of its arms is
     # the same solve the caller asked for, differing only in its time limit.
+    # A ``solver=`` route names the options it ignores from them
+    # (:func:`_options_ignored_by`).
     _ipx_entry_args = dict(locals())
     # #2723: the clock ``_starts_solve_model_clock`` started at entry (read after
     # the line above, which must capture only the arguments).
@@ -23157,6 +23192,9 @@ def solve_model(
                 name="cyipopt",
             )
         check_openmp_compatible("cyipopt", feature=f"nlp_solver={nlp_solver!r}")
+        # One name for the backend from here on. Several routes test for ``"ipopt"``
+        # alone, so ``"cyipopt"`` ran POUNCE at the nodes of a branch and bound.
+        nlp_solver = "ipopt"
 
     # C-18: the "midpoint" mode returned the McCormick underestimator's VALUE at
     # the box midpoint, u(mid), and fed it into the node lower bound as if it were
@@ -23219,6 +23257,9 @@ def solve_model(
     _ROUTE_SETUP.seconds = 0.0
 
     def _remaining_budget() -> float:
+        """What is left of ``time_limit``, for an engine whose clock starts at its own
+        entry. Given ``time_limit`` itself, it ends late by all that ran before it: 34 s on
+        GDPlib ``stranded_gas`` (#2079), 2 s for AMP on ``hda``."""
         return max(0.0, float(time_limit) - (time.perf_counter() - _solve_t0))
 
     def _deadline_exhausted(floor: float = _DEADLINE_NODE_FLOOR_S) -> bool:
@@ -23319,7 +23360,7 @@ def solve_model(
                 f"solver='pounce' got unsupported options {sorted(kwargs)}; pass "
                 "POUNCE settings through pounce_options."
             )
-        _pounce_ignored = _pounce_route_ignored(locals())
+        _pounce_ignored = _options_ignored_by("pounce", _ipx_entry_args)
         return _solve_pounce_route(
             model,
             time_limit=time_limit,
@@ -23367,8 +23408,8 @@ def solve_model(
     def _setup_abort_deadline() -> Optional[float]:
         """Abort deadline for a root-setup ``solve_at_node`` build (#1924).
 
-        One fallback reserve past :func:`_root_setup_build_deadline` -- the
-        ``root_build_abort`` (#1757) convention: a build that is merely late keeps
+        One fallback reserve past :func:`_root_setup_build_deadline`, which is the
+        solve's own deadline: a build that is merely late keeps
         its bound; one that outlives the reserve is discarded whole, which the root
         probe already treats as sound (no probe -> the ``"none"`` bound source and
         the rigorous root-relaxation fallback). ``None`` (no abort) when
@@ -23377,7 +23418,7 @@ def solve_model(
         if not _tuning().node_build_abort:
             return None
         _bd = _root_setup_build_deadline()
-        return None if _bd is None else _bd + _ROOT_BUILD_ABORT_GRACE_S
+        return None if _bd is None else _bd + _rr_reserve_s
 
     def _root_setup_build_deadline() -> Optional[float]:
         """Absolute deadline for a pre-B&B root-setup relaxation *build* (#1152).
@@ -23500,6 +23541,8 @@ def solve_model(
                 wall_time=time.perf_counter() - _solve_t0,
                 node_count=_lps.node_count,
                 gap_certified=(_lps.status == "optimal"),
+                termination=_lps.termination,
+                algorithm_route="lp-spatial: McCormick LP per node, branching on the integers",
             )
 
     # G-convexity transformation-cut presolve (#181, DISCOPT_G_CONVEX_CUTS,
@@ -23552,6 +23595,7 @@ def solve_model(
         "lazy_constraints": lazy_constraints,
         "incumbent_callback": incumbent_callback,
         "node_callback": node_callback,
+        "cut_callback": cut_callback,
         "presolve": presolve,
         "presolve_polynomial": presolve_polynomial,
         "presolve_reverse_ad": presolve_reverse_ad,
@@ -23597,6 +23641,12 @@ def solve_model(
         raise ValueError(
             f"Unknown solver={_solver!r}. Choose one of None, 'amp', 'gurobi', 'scip', "
             "'rust', 'mip-nlp', 'gp', 'gp-minlp', 'sgo', 'bb', 'direct', 'surrogate', 'pounce'."
+        )
+    if _solver == "gurobi" and (decomposition is not None or nlp_bb is True):
+        # Both are dispatched ahead of Gurobi, which then never ran.
+        _other = "nlp_bb=True" if decomposition is None else f"decomposition={decomposition!r}"
+        raise ValueError(
+            f"{_other} and solver='gurobi' name different algorithms; pass one or the other."
         )
 
     # #1535: resolve the LP/MILP engine once. An explicit ``milp_backend`` names an
@@ -23828,8 +23878,6 @@ def solve_model(
     # discopt-side transformation below: SCIP receives the model the user built,
     # with only the GDP lowering applied, and does its own presolve.
     if _solver == "scip":
-        import warnings
-
         if node_callback is not None or cut_callback is not None:
             raise ValueError(
                 "solver='scip' hands the whole model to SCIP, which runs its own "
@@ -23840,27 +23888,12 @@ def solve_model(
                 f"decomposition={decomposition!r} and solver='scip' name different "
                 "algorithms; pass one or the other."
             )
-        _ignored_scip = [
-            name
-            for name, differs in (
-                ("threads", threads != 1),  # SCIP's default solve is sequential
-                ("cutting_planes", cutting_planes is not False),
-                ("mccormick_bounds", mccormick_bounds != "auto"),
-                ("nlp_bb", nlp_bb is not None),
-                ("strategy", strategy != "best_first"),
-            )
-            if differs
-        ]
-        _declare_strategy_ignored(_ignored_scip)
-        if _ignored_scip:
-            warnings.warn(
-                "solver='scip' ignores "
-                + ", ".join(sorted(_ignored_scip))
-                + ": they steer discopt's own search, which this route bypasses. "
-                "Pass SCIP parameters through scip_options={...}.",
-                UserWarning,
-                stacklevel=2,
-            )
+        _warn_options_ignored(
+            "solver='scip'",
+            _options_ignored_by("scip", _ipx_entry_args),
+            "they steer discopt's own search, which this route bypasses. "
+            "Pass SCIP parameters through scip_options={...}.",
+        )
         return _solve_scip(
             model,
             t_start=_solve_t0,
@@ -23889,35 +23922,11 @@ def solve_model(
                 f"decomposition={decomposition!r} and solver='rust' name different "
                 "algorithms; pass one or the other."
             )
-        _ignored_rust = [
-            name
-            for name, differs in (
-                ("deterministic", deterministic),
-                ("strategy", strategy != "best_first"),
-                ("cutting_planes", cutting_planes is not False),
-                ("cuts", cuts != "auto"),
-                ("mccormick_bounds", mccormick_bounds != "auto"),
-                ("nlp_bb", nlp_bb is not None),
-                ("nlp_solver", nlp_solver != "pounce"),
-                ("ipopt_options", bool(ipopt_options)),
-                ("pounce_options", bool(pounce_options)),
-                ("presolve", presolve is not True),
-                ("milp_backend", milp_backend is not None),
-                ("branching_rule", branching_rule is not None),
-                ("highs_options", bool(highs_options)),
-            )
-            if differs
-        ]
-        if _ignored_rust:
-            import warnings
-
-            warnings.warn(
-                "solver='rust' ignores "
-                + ", ".join(_ignored_rust)
-                + ": they steer the default solver's search, which this route bypasses.",
-                UserWarning,
-                stacklevel=2,
-            )
+        _warn_options_ignored(
+            "solver='rust'",
+            _options_ignored_by("rust", _ipx_entry_args),
+            "they steer the default solver's search, which this route bypasses.",
+        )
         return _solve_rust(
             model,
             t_start=_solve_t0,
@@ -24192,15 +24201,16 @@ def solve_model(
         # Every entry the caller set is dropped by this family. Under an
         # explicit solver='mip-nlp' that is the caller's own trade, so warn;
         # the #1059 auto-route consults the same table and refuses instead.
-        ignored_mip_nlp_options = _mip_nlp_ignored_options(_mip_nlp_option_values)
+        if _auto_route_reason is None:
+            ignored_mip_nlp_options = _options_ignored_by("mip-nlp", _ipx_entry_args)
+        else:
+            ignored_mip_nlp_options = _mip_nlp_ignored_options(_mip_nlp_option_values)
+            ignored_mip_nlp_options += sorted(kwargs)
         _abs_gap_dropped = _mip_nlp_abs_gap_unhonoured(
             abs_gap_tolerance, mip_nlp_method, {**(mip_nlp_options or {}), **mip_nlp_kwargs}
         )
         if _abs_gap_dropped:
             ignored_mip_nlp_options.append("abs_gap_tolerance")
-        if kwargs:
-            ignored_mip_nlp_options.extend(sorted(kwargs))
-        _declare_strategy_ignored(ignored_mip_nlp_options)
         if ignored_mip_nlp_options:
             warnings.warn(
                 "MIP-NLP solver ignores solve_model options: "
@@ -24358,6 +24368,13 @@ def solve_model(
             # ``except`` below, so the miss was invisible (#1105).
             and _routed_x
             and getattr(_mip_nlp_result, "constraint_duals", None) is None
+            # The point a method had when its time was over is no solution, so that no
+            # multipliers belong to it, and there is no time to look for some: 0.5 s
+            # for a dense quadratic of 2,500 columns.
+            and (
+                _remaining_budget() > 0.0
+                or _route_result_is_certified(_mip_nlp_result, gap_tolerance)
+            )
         ):
             try:
                 # On the caller's model, not the tightened copy: bound multipliers
@@ -24464,8 +24481,6 @@ def solve_model(
     # expensive. Placed with the DIRECT block, BEFORE the CustomCall gate further
     # down, for the same reason: reaching it is the point of the selector.
     if _solver == "surrogate":
-        import warnings
-
         from discopt.solvers.surrogate import solve_surrogate
 
         surrogate_kwargs: dict[str, Any] = {}
@@ -24499,41 +24514,19 @@ def solve_model(
         # Same warning discipline as the DIRECT block: a user who set
         # gap_tolerance on a method with no dual bound has a wrong mental model,
         # and saying so costs less than letting them read a meaningless result.
-        _ignored_surrogate = [
-            name
-            for name, differs in (
-                ("threads", threads != 1),
-                ("cutting_planes", cutting_planes is not False),
-                ("mccormick_bounds", mccormick_bounds != "auto"),
-                ("nlp_bb", nlp_bb is not None),
-                ("node_callback", node_callback is not None),
-                ("max_nodes", max_nodes != 100_000),
-                ("strategy", strategy != "best_first"),
-                ("gap_tolerance", gap_tolerance != 1e-4),
-                # #1330: a route with no dual bound cannot honour EITHER gap
-                # criterion, and #1323's promise ("honoured or declared, never
-                # silently inert") covers the absolute one too.
-                ("abs_gap_tolerance", abs_gap_tolerance is not None),
-            )
-            if differs
-        ]
-        _declare_strategy_ignored(_ignored_surrogate)
-        if _ignored_surrogate:
-            warnings.warn(
-                "solver='surrogate' ignores "
-                + ", ".join(sorted(_ignored_surrogate))
-                + ": it is a model-based sampling search with no branch-and-bound "
-                "tree over the original problem and no dual bound. Its cost control "
-                "is max_evals, and it never reports a gap or a certificate. (The "
-                "acquisition subproblem it solves internally IS certified, but that "
-                "certifies where to sample next, not the answer.)",
-                UserWarning,
-                stacklevel=2,
-            )
+        _warn_options_ignored(
+            "solver='surrogate'",
+            _options_ignored_by("surrogate", _ipx_entry_args),
+            "it is a model-based sampling search with no branch-and-bound "
+            "tree over the original problem and no dual bound. Its cost control "
+            "is max_evals, and it never reports a gap or a certificate. (The "
+            "acquisition subproblem it solves internally IS certified, but that "
+            "certifies where to sample next, not the answer.)",
+        )
 
         return solve_surrogate(
             model,
-            time_limit=time_limit,
+            time_limit=_remaining_budget(),
             nlp_solver=nlp_solver,
             initial_point=initial_point,
             **surrogate_kwargs,
@@ -24547,8 +24540,6 @@ def solve_model(
     # NLP (continuous) or raises outright (with integers). Reaching DIRECT is the
     # whole point of the selector, so it must not be blocked by that gate.
     if _solver == "direct":
-        import warnings
-
         from discopt.solvers.direct import solve_direct
 
         direct_kwargs: dict[str, Any] = {}
@@ -24572,40 +24563,18 @@ def solve_model(
         # than accept silently: a user who set gap_tolerance on a method with no
         # dual bound has a wrong mental model, and saying so is cheaper than
         # letting them read a meaningless result.
-        _ignored_direct = [
-            name
-            for name, differs in (
-                ("threads", threads != 1),  # DIRECT parallelism is n_jobs, not threads
-                ("cutting_planes", cutting_planes is not False),
-                ("mccormick_bounds", mccormick_bounds != "auto"),
-                ("nlp_bb", nlp_bb is not None),
-                ("node_callback", node_callback is not None),
-                ("max_nodes", max_nodes != 100_000),
-                ("strategy", strategy != "best_first"),
-                ("gap_tolerance", gap_tolerance != 1e-4),
-                # #1330: a route with no dual bound cannot honour EITHER gap
-                # criterion, and #1323's promise ("honoured or declared, never
-                # silently inert") covers the absolute one too.
-                ("abs_gap_tolerance", abs_gap_tolerance is not None),
-            )
-            if differs
-        ]
-        _declare_strategy_ignored(_ignored_direct)
-        if _ignored_direct:
-            warnings.warn(
-                "solver='direct' ignores "
-                + ", ".join(sorted(_ignored_direct))
-                + ": DIRECT is a derivative-free sampling search with no "
-                "branch-and-bound tree and no dual bound. Its cost control is "
-                "max_evals, and it never reports a gap or a certificate.",
-                UserWarning,
-                stacklevel=2,
-            )
+        _warn_options_ignored(
+            "solver='direct'",
+            _options_ignored_by("direct", _ipx_entry_args),
+            "DIRECT is a derivative-free sampling search with no "
+            "branch-and-bound tree and no dual bound. Its cost control is "
+            "max_evals, and it never reports a gap or a certificate.",
+        )
 
         try:
             return solve_direct(
                 model,
-                time_limit=time_limit,
+                time_limit=_remaining_budget(),
                 nlp_solver=nlp_solver,
                 initial_point=initial_point,
                 **direct_kwargs,
@@ -24680,29 +24649,11 @@ def solve_model(
         for key in amp_option_keys:
             if key in kwargs:
                 amp_kwargs[key] = kwargs.pop(key)
-        ignored_amp_options = []
-
-        def _note_ignored(name: str, should_warn: bool) -> None:
-            if should_warn:
-                ignored_amp_options.append(name)
-
-        _note_ignored("threads", threads != 1)
-        _note_ignored("deterministic", bool(deterministic))
-        _note_ignored("batch_size", batch_size != 16)
-        _note_ignored("strategy", strategy != "best_first")
-        _note_ignored("max_nodes", max_nodes != 100_000)
-        _note_ignored("ipopt_options", ipopt_options is not None)
-        _note_ignored("sparse", sparse is not None)
-        _note_ignored("cutting_planes", cutting_planes is not False)
-        _note_ignored("mccormick_bounds", mccormick_bounds != "auto")
-        _note_ignored("nlp_bb", nlp_bb is not None)
-        _note_ignored("node_callback", node_callback is not None)
+        ignored_amp_options = _options_ignored_by("amp", _ipx_entry_args)
         amp_gdp_methods = {"big-m", "hull", "mbigm", "auto"}
         amp_gdp_method = gdp_method if gdp_method in amp_gdp_methods else "big-m"
-        _note_ignored("gdp_method", gdp_method not in amp_gdp_methods)
-        if kwargs:
-            ignored_amp_options.extend(sorted(kwargs))
-        _declare_strategy_ignored(ignored_amp_options)
+        if gdp_method not in amp_gdp_methods:
+            ignored_amp_options.append("gdp_method")
         if ignored_amp_options:
             warnings.warn(
                 "AMP ignores solve_model options: "
@@ -24754,7 +24705,7 @@ def solve_model(
         _declare_route("amp: adaptive multivariate partitioning (MILP relaxation + local NLP)")
         return solve_amp(
             model,
-            time_limit=time_limit,
+            time_limit=_remaining_budget(),
             nlp_solver=nlp_solver,
             skip_convex_check=skip_convex_check,
             **amp_kwargs,
@@ -24778,26 +24729,7 @@ def solve_model(
                 "See discopt.gp.classify_gp for the exact preconditions."
             )
 
-        ignored_gp_options = []
-
-        def _note_ignored_gp(name: str, should_warn: bool) -> None:
-            if should_warn:
-                ignored_gp_options.append(name)
-
-        _note_ignored_gp("threads", threads != 1)
-        _note_ignored_gp("deterministic", bool(deterministic))
-        _note_ignored_gp("batch_size", batch_size != 16)
-        _note_ignored_gp("strategy", strategy != "best_first")
-        _note_ignored_gp("max_nodes", max_nodes != 100_000)
-        _note_ignored_gp("mccormick_bounds", mccormick_bounds != "auto")
-        _note_ignored_gp("gdp_method", gdp_method != "big-m")
-        _note_ignored_gp("cutting_planes", cutting_planes is not False)
-        _note_ignored_gp("nlp_bb", nlp_bb is not None)
-        _note_ignored_gp("node_callback", node_callback is not None)
-        _note_ignored_gp("abs_gap_tolerance", abs_gap_tolerance is not None)
-        if kwargs:
-            ignored_gp_options.extend(sorted(kwargs))
-        _declare_strategy_ignored(ignored_gp_options)
+        ignored_gp_options = _options_ignored_by("gp", _ipx_entry_args)
         if ignored_gp_options:
             warnings.warn(
                 "GP fast path ignores solve_model options: "
@@ -24807,7 +24739,7 @@ def solve_model(
 
         result = solve_gp(
             _gp_model,
-            time_limit=time_limit,
+            time_limit=_remaining_budget(),
             gap_tolerance=gap_tolerance,
             nlp_solver=nlp_solver,
             ipopt_options=ipopt_options,
@@ -24844,10 +24776,15 @@ def solve_model(
                 "classify_signomial_global for the exact preconditions."
             )
 
-        _warn_abs_gap_ignored("The signomial global engine", abs_gap_tolerance)
+        _warn_options_ignored(
+            "solver='sgo'",
+            _options_ignored_by("sgo", _ipx_entry_args),
+            "the signomial global engine runs its own search and stops on the "
+            "relative gap, time_limit and max_nodes only.",
+        )
         sgo_result = solve_signomial_global(
             model,
-            time_limit=time_limit,
+            time_limit=_remaining_budget(),
             gap_tolerance=gap_tolerance,
             max_nodes=max_nodes if max_nodes else 100000,
         )
@@ -24873,25 +24810,7 @@ def solve_model(
                 "preconditions."
             )
 
-        ignored_gp_minlp_options = []
-
-        def _note_ignored_gp_minlp(name: str, should_warn: bool) -> None:
-            if should_warn:
-                ignored_gp_minlp_options.append(name)
-
-        _note_ignored_gp_minlp("threads", threads != 1)
-        _note_ignored_gp_minlp("deterministic", bool(deterministic))
-        _note_ignored_gp_minlp("batch_size", batch_size != 16)
-        _note_ignored_gp_minlp("strategy", strategy != "best_first")
-        _note_ignored_gp_minlp("mccormick_bounds", mccormick_bounds != "auto")
-        _note_ignored_gp_minlp("gdp_method", gdp_method != "big-m")
-        _note_ignored_gp_minlp("cutting_planes", cutting_planes is not False)
-        _note_ignored_gp_minlp("nlp_bb", nlp_bb is not None)
-        _note_ignored_gp_minlp("node_callback", node_callback is not None)
-        _note_ignored_gp_minlp("abs_gap_tolerance", abs_gap_tolerance is not None)
-        if kwargs:
-            ignored_gp_minlp_options.extend(sorted(kwargs))
-        _declare_strategy_ignored(ignored_gp_minlp_options)
+        ignored_gp_minlp_options = _options_ignored_by("gp-minlp", _ipx_entry_args)
         if ignored_gp_minlp_options:
             warnings.warn(
                 "GP-MINLP fast path ignores solve_model options: "
@@ -24901,7 +24820,7 @@ def solve_model(
 
         result = solve_gp_minlp(
             model,
-            time_limit=time_limit,
+            time_limit=_remaining_budget(),
             gap_tolerance=gap_tolerance,
             max_nodes=max_nodes,
             nlp_solver=nlp_solver,
@@ -24958,7 +24877,7 @@ def solve_model(
         ):
             gp_result = solve_gp(
                 _gp_model,
-                time_limit=time_limit,
+                time_limit=_remaining_budget(),
                 gap_tolerance=gap_tolerance,
                 nlp_solver=nlp_solver,
                 ipopt_options=ipopt_options,
@@ -25010,7 +24929,7 @@ def solve_model(
         from discopt import _boolean_elimination
 
         if _boolean_elimination.boolean_elimination_enabled():
-            _be_result = _boolean_elimination.solve(model, time_limit=float(time_limit))
+            _be_result = _boolean_elimination.solve(model, time_limit=_remaining_budget())
             if _be_result is not None:
                 _declare_route(_be_result.algorithm_route or "boolean-elimination")
                 return _be_result
@@ -25019,6 +24938,17 @@ def solve_model(
     if decomposition is not None:
         if decomposition != "dantzig_wolfe":  # it honours the option
             _warn_abs_gap_ignored(f"decomposition={decomposition!r}", abs_gap_tolerance)
+
+        def _warn_ignored_by_decomposition() -> None:
+            who = f"decomposition={decomposition!r}"
+            _warn_options_ignored(
+                who,
+                _options_ignored_by(who, _ipx_entry_args),
+                "they steer the default solver's search, which a decomposition replaces.",
+            )
+
+        if decomposition in ("benders", "lagrangian", "dantzig_wolfe"):
+            _warn_ignored_by_decomposition()
         if decomposition == "benders":
             from discopt.decomposition.benders import solve_benders
 
@@ -25026,7 +24956,7 @@ def solve_model(
             return solve_benders(
                 model,
                 structure=decomposition_structure,
-                time_limit=time_limit,
+                time_limit=_remaining_budget(),
                 gap_tolerance=gap_tolerance,
                 max_iterations=max_nodes,
                 nlp_solver=nlp_solver,
@@ -25040,7 +24970,7 @@ def solve_model(
             return solve_lagrangian(
                 model,
                 structure=decomposition_structure,
-                time_limit=time_limit,
+                time_limit=_remaining_budget(),
                 gap_tolerance=gap_tolerance,
                 max_iterations=max_nodes,
                 nlp_solver=nlp_solver,
@@ -25053,7 +24983,7 @@ def solve_model(
                 "dantzig_wolfe: discopt branch-price-and-cut (decomposition='dantzig_wolfe')"
             )
             _dw_defaults: dict[str, Any] = dict(
-                time_limit=time_limit, gap_tolerance=gap_tolerance, max_nodes=max_nodes
+                time_limit=_remaining_budget(), gap_tolerance=gap_tolerance, max_nodes=max_nodes
             )
             if abs_gap_tolerance is not None:
                 _dw_defaults["abs_gap_tolerance"] = abs_gap_tolerance
@@ -25080,9 +25010,10 @@ def solve_model(
             expl = advisor.recommendation()
             logger.info("decomposition='auto' recommendation:\n%s", expl.render("text"))
             if expl.recommendation is not MethodKind.NONE:
+                _warn_ignored_by_decomposition()
                 decomposed = advisor.decompose()
                 result = decomposed.solve(
-                    time_limit=time_limit,
+                    time_limit=_remaining_budget(),
                     gap_tolerance=gap_tolerance,
                     max_iterations=max_nodes,
                     nlp_solver=nlp_solver,
@@ -25157,6 +25088,11 @@ def solve_model(
         _oa_abs_dropped = _mip_nlp_abs_gap_unhonoured(abs_gap_tolerance, _oa_method, mip_nlp_kwargs)
         if _oa_abs_dropped:
             _warn_abs_gap_ignored("gdp_method='oa' (MINLP outer approximation)", abs_gap_tolerance)
+        _warn_options_ignored(
+            "gdp_method='oa'",
+            _options_ignored_by("gdp_method='oa'", _ipx_entry_args),
+            "they steer the default solver's search, which outer approximation replaces.",
+        )
 
         from discopt.transformations import get as _get_transformation
 
@@ -25167,7 +25103,7 @@ def solve_model(
         return solve_mip_nlp(
             model,
             method=_oa_method,
-            time_limit=time_limit,
+            time_limit=_remaining_budget(),
             gap_tolerance=gap_tolerance,
             max_iterations=max_nodes,
             nlp_solver=nlp_solver,
@@ -25184,6 +25120,11 @@ def solve_model(
         loa_kwargs = {}
         if "milp_solver" in kwargs:
             loa_kwargs["milp_solver"] = kwargs.pop("milp_solver")
+        _warn_options_ignored(
+            f"gdp_method={gdp_method!r}",
+            _options_ignored_by("native gdp_method", _ipx_entry_args),
+            "they steer the default solver's search, which this decomposition replaces.",
+        )
         # gdp_options' Pyomo name for the iteration limit (#1775 G3.1); without it
         # the iteration cap stays max_nodes, as before.
         loa_max_iter = int(_gdp_opts.get("iterlim", max_nodes))
@@ -25211,10 +25152,6 @@ def solve_model(
             loa_kwargs["algorithm"] = gdp_method
         else:
             _declare_route("gdpopt-loa: logic-based outer approximation (MILP master + NLP)")
-        # #2079: what is LEFT of the budget, not ``time_limit``: the passes above
-        # ran on this solve's clock (34 s of them on GDPlib ``stranded_gas``), and
-        # handing the decomposition a fresh ``time_limit`` let the run overrun by
-        # exactly that much.
         _gdp_result = solve_gdpopt_loa(
             model,
             time_limit=_remaining_budget(),
@@ -25223,9 +25160,6 @@ def solve_model(
             nlp_solver=nlp_solver,
             **loa_kwargs,
         )
-        # The decomposition's clock starts at its own entry; the caller's wall is
-        # this solve's (#2079).
-        _gdp_result.wall_time = time.perf_counter() - _solve_t0
         return _gdp_result
 
     # Capture any modeler-provided GAMS start (``x.l`` -> _gams_initial_values)
@@ -25811,22 +25745,11 @@ def solve_model(
             _iml = _get_transformation("integer.multilinear").apply(model, deadline=_iml_expired)
             if _iml is not model:
                 from discopt._relax.problem_classifier import ProblemClass, classify_problem
-                from discopt._relax.term_classifier import classify_nonlinear_terms
 
                 # Does the reform eliminate *all* nonlinearity (pure MILP)? Then
                 # route to the MILP engine as the bilinear pass does; otherwise
                 # keep the reformed model on the spatial B&B path (still tighter).
-                _iml_nl = classify_nonlinear_terms(_iml)
-                _iml_pure_milp = not (
-                    _iml_nl.bilinear
-                    or _iml_nl.trilinear
-                    or _iml_nl.multilinear
-                    or _iml_nl.monomial
-                    or _iml_nl.fractional_power
-                    or _iml_nl.bilinear_with_fp
-                    or _iml_nl.ratio_of_products
-                    or _iml_nl.general_nl
-                )
+                _iml_pure_milp = _shown_linear(_iml, _solve_t0 + float(time_limit))
                 # Blowup guard for the *spatial-path* case. The big-M/AND auxes
                 # only pay off when they tighten a *binding* dual bound (ex1252:
                 # the objective barrier); on an already-tractable instance they
@@ -26007,7 +25930,6 @@ def solve_model(
         # no benefit — so the reformulation is discarded and the original model
         # is solved unchanged. This keeps the pass a strict improvement.
         from discopt._relax.problem_classifier import ProblemClass, classify_problem
-        from discopt._relax.term_classifier import classify_nonlinear_terms
 
         # Require the reformulation to be a *genuinely* pure MILP: classify_problem
         # is largely extract_lp_data-based and can report MILP while nonlinear
@@ -26016,17 +25938,7 @@ def solve_model(
         # engine would solve a lossy linear projection — falsely unbounded when a
         # dropped nonlinear constraint was what bounded an open variable
         # (carton7, issue #286).
-        _ipx_nl = classify_nonlinear_terms(_ipx) if _ipx is not model else None
-        _ipx_pure_milp = _ipx_nl is not None and not (
-            _ipx_nl.bilinear
-            or _ipx_nl.trilinear
-            or _ipx_nl.multilinear
-            or _ipx_nl.monomial
-            or _ipx_nl.fractional_power
-            or _ipx_nl.bilinear_with_fp
-            or _ipx_nl.ratio_of_products
-            or _ipx_nl.general_nl
-        )
+        _ipx_pure_milp = _ipx is not model and _shown_linear(_ipx, _solve_t0 + float(time_limit))
         _ipx_adopt = _ipx_pure_milp and classify_problem(_ipx) == ProblemClass.MILP
         # #1940: inside a race arm the arm IS the choice -- "lift" takes the legacy
         # adoption below unchanged, "unlifted" declines it.
@@ -26609,7 +26521,8 @@ def solve_model(
         )
         _force_reduced_space = True
 
-    if nlp_solver == "pounce":
+    if nlp_solver in ("pounce", "simplex"):
+        # ``"simplex"`` names the LP/MILP engine, so an NLP still goes to POUNCE.
         logger.info("Using POUNCE (pure-Rust Ipopt port)")
     elif nlp_solver in ("sparse_ipm", "ipm"):
         # The JAX IPM (and its sparse variant) was retired; these names are
@@ -26718,6 +26631,15 @@ def solve_model(
                 "solver='gurobi' requires problem classification and currently "
                 "supports LP, MILP, QP, MIQP, QCP, QCQP, MIQCP, and MIQCQP models only."
             )
+        _ignored_gurobi = _options_ignored_by("gurobi", _ipx_entry_args)
+        if problem_class == ProblemClass.LP and "abs_gap_tolerance" in _ignored_gurobi:
+            _ignored_gurobi.remove("abs_gap_tolerance")  # the LP's certificate reads it
+        _warn_options_ignored(
+            "solver='gurobi'",
+            _ignored_gurobi,
+            "they steer discopt's own search, which this route bypasses. "
+            "Pass Gurobi parameters through gurobi_options={...}.",
+        )
         if problem_class == ProblemClass.LP:
             return _solve_lp_gurobi(
                 model,
@@ -26849,11 +26771,13 @@ def solve_model(
             if _pure_continuous:
                 if _pure_continuous_convexity_known and _pure_continuous_is_convex:
                     _declare_route("convex-qp: discopt convex QP solve")
-                    return _solve_qp(model, t_start, prefer_pounce=nlp_solver == "pounce")
+                    return _solve_qp(
+                        model, t_start, time_limit, prefer_pounce=nlp_solver == "pounce"
+                    )
                 _pure_continuous_force_spatial = True
             else:
                 _declare_route("convex-qp: discopt convex QP solve")
-                return _solve_qp(model, t_start, prefer_pounce=nlp_solver == "pounce")
+                return _solve_qp(model, t_start, time_limit, prefer_pounce=nlp_solver == "pounce")
         elif problem_class == ProblemClass.MILP:
             # #748: the specialized MILP engines (``_solve_milp_simplex`` / the
             # HiGHS route) do not receive or consult ``lazy_constraints``
@@ -26886,11 +26810,20 @@ def solve_model(
                 # session saw nothing on a pure MILP. The Rust MILP engine below
                 # fires them through its hook, so the debugger skips only HiGHS.
                 _highs_can_take = (
-                    nlp_solver != "simplex"
-                    and not lagrangian_bound
-                    and not _observe_tree
-                    and not _debug_instruments_this_solve()
+                    nlp_solver != "simplex" and not lagrangian_bound and not _observe_tree
                 )
+                if _highs_can_take and _debug_instruments_this_solve():
+                    _highs_can_take = False
+                    if _lpm_backend == "highs":  # asked for: not in silence
+                        import warnings
+
+                        warnings.warn(
+                            "debug: HiGHS has no pauses, so the Rust MILP engine solves this "
+                            "model while a debugger is attached. Its nodes and bound can differ "
+                            "from those of the solve without one.",
+                            UserWarning,
+                            stacklevel=2,
+                        )
                 if _lpm_backend == "highs" and _highs_can_take:
                     with _highs_route_options(presolve=_caller_presolve):
                         _highs_res = _solve_milp_highs(
@@ -27189,14 +27122,19 @@ def solve_model(
             ) = _classify_model_convexity(model, failure_label="MIQP convexity detection failed")
             if _root_convexity_known and _root_is_convex:
                 # #748: the convex MIQP B&B (``_solve_miqp_bb``) does not receive
-                # or consult ``lazy_constraints`` / ``incumbent_callback``, so a
-                # callback-rejected or cut-off integer point would be silently
-                # accepted (soundness bug for lazy constraints; API violation for
-                # incumbent rejection). When either callback is present, fall
-                # through (no return) to the spatial McCormick Branch-and-Bound
-                # path below, which honors both (#740) — same as the nonconvex
+                # or consult any callback, so a callback-rejected or cut-off
+                # integer point would be silently accepted (soundness bug for lazy
+                # constraints; API violation for incumbent rejection), and a
+                # ``cut_callback`` or ``node_callback`` would never be called. When
+                # there is one, fall through (no return) to the Branch-and-Bound
+                # below, which honors them (#740) — same as the nonconvex
                 # MIQP branch. Trades speed for correctness (CLAUDE.md §1).
-                if lazy_constraints is None and incumbent_callback is None:
+                if (
+                    lazy_constraints is None
+                    and incumbent_callback is None
+                    and cut_callback is None
+                    and node_callback is None
+                ):
                     # Convex MIQP via discopt's own self-hosted B&B (POUNCE node QP
                     # relaxations) — HiGHS-free by design (issue #359 / pure-Rust
                     # goal). The convex node QP is solved to global optimality, so the
@@ -27218,9 +27156,8 @@ def solve_model(
                         abs_gap_tol=abs_gap_tol,
                     )
                 logger.info(
-                    "Convex MIQP with a lazy_constraints/incumbent_callback — routing "
-                    "to spatial Branch-and-Bound (the convex MIQP engine cannot honor "
-                    "these callbacks; #748)"
+                    "Convex MIQP with a callback — routing to nonlinear or spatial "
+                    "Branch-and-Bound (the convex MIQP engine has no callbacks; #748)"
                 )
                 # Fall through to the spatial/McCormick path below.
             else:
@@ -27261,7 +27198,9 @@ def solve_model(
     # POUNCE routing (gated by _pounce_only == "pounce") is unaffected. JAX
     # remains the autodiff substrate (McCormick relaxations + differentiable
     # layers). "ipm" is the historical default, so this resolution is silent.
-    if nlp_solver in ("ipm", "sparse_ipm"):
+    # "simplex" is here for another reason: it names the engine of a pure MILP and
+    # no NLP backend, so a nonlinear model still needs the default one.
+    if nlp_solver in ("ipm", "sparse_ipm", "simplex"):
         nlp_solver = "pounce"
 
     # --- Convex NLP fast path: skip B&B for convex continuous problems ---
@@ -28689,15 +28628,21 @@ def solve_model(
         # dead-end after the root and a no-incumbent exhaustion would be *falsely*
         # certified (the worst failure class, issue #185), so it falls back to the
         # NLP/alphaBB path below.
+        from discopt._relax.presolve_deadline import WalkDeadlineReached
+
         try:
             _mc_lp_relaxer = MccormickLPRelaxer(
                 model,
                 psd_cuts=psd_cuts,
                 rlt_cuts=_eff_rlt_cuts,
                 rlt_level1=_eff_rlt_level1,
+                terms_deadline=_solve_t0 + float(time_limit),
             )
         except Exception as e:
-            logger.warning("McCormick LP relaxer setup failed: %s", e)
+            if isinstance(e, WalkDeadlineReached):
+                logger.info("McCormick LP relaxer setup ended with the time limit: %s", e)
+            else:
+                logger.warning("McCormick LP relaxer setup failed: %s", e)
             _mc_lp_relaxer = None
             _mc_mode = "none"
         else:
@@ -29579,7 +29524,7 @@ def solve_model(
     # --- B&B loop ---
     iteration = 0
     _deadline = t_start + time_limit
-    # #1924: the node loop's cold relaxation builds abort one fallback reserve past
+    # #1924: the node loop's cold relaxation builds abort ``_ROOT_BUILD_ABORT_GRACE_S`` past
     # the solve deadline (``DISCOPT_NODE_BUILD_ABORT``); see ``_setup_abort_deadline``.
     _node_abort_deadline: Optional[float] = (
         _deadline + _ROOT_BUILD_ABORT_GRACE_S
@@ -38803,9 +38748,11 @@ def _solve_continuous(
     # terminate at a non-KKT point and report OPTIMAL (false optimality).
     # B&B subproblems tolerate this because the tree catches it, but single
     # solves don't, so promote the default ipm -> a KKT-valid solver (POUNCE,
-    # falling back to cyipopt). Users who explicitly requested
-    # ipm/pounce/sparse_ipm still get what they asked for.
-    if nlp_solver == "ipm":
+    # falling back to cyipopt). The same holds for every other name that is no NLP
+    # backend: the retired "sparse_ipm", and "simplex", which selects the MILP
+    # engine. DIRECT, the surrogate search and the GP route come here with the
+    # caller's name; both used to fall through to the cyipopt branch below.
+    if nlp_solver not in ("pounce", "ipopt", "cyipopt"):
         nlp_solver = _default_nlp_solver()
 
     evaluator = _make_evaluator(model)
@@ -38985,8 +38932,7 @@ def _solve_continuous(
             problem_scaling=pounce_scaling,
         )
     else:
-        # "ipm"/"sparse_ipm" resolve to POUNCE upstream (the JAX IPM is retired);
-        # only "ipopt"/"cyipopt" reach this branch.
+        # Only "ipopt"/"cyipopt" reach this branch: every other name was resolved above.
         from discopt.solvers.nlp_ipopt import solve_nlp
 
         nlp_result = solve_nlp(
@@ -39680,29 +39626,214 @@ _POUNCE_ROUTE_HONOURED = frozenset(
         "incumbent_callback",
         "solver",
         "pounce_scaling",
+        "incumbent_time_extension",
         "kwargs",
     }
 )
 
+#: ``solve_model`` parameters that no route below has to name.
+_SETTLED_BEFORE_ROUTES = frozenset(
+    {
+        "model",
+        "time_limit",
+        "solver",
+        "kwargs",
+        "incumbent_time_extension",  # set by ``Model.solve``, not by the caller
+        "gdp_options",  # refused when the ``gdp_method`` does not read them
+        "structure_cuts",  # ``True`` is refused, and ``False`` is what every route does
+        "highs_options",  # named by ``_scoped_highs_options``
+    }
+)
+_GIVEN_POINT = frozenset({"initial_point", "warm_start"})
+_DECOMPOSITION = frozenset(
+    {
+        "gap_tolerance",
+        "abs_gap_tolerance",
+        "max_nodes",
+        "decomposition",
+        "decomposition_structure",
+        "tuning",
+    }
+)
 
-def _pounce_route_ignored(values: Mapping[str, Any]) -> list[str]:
-    """The ``solve_model`` parameters set to non-default values that the route ignores."""
-    import inspect
+#: What each algorithm that a caller names acts on, besides :data:`_SETTLED_BEFORE_ROUTES`:
+#: the ``solver=`` routes, then those of ``decomposition=`` and ``gdp_method=``. All that is
+#: not here is named in a warning when the caller sets it (:func:`_options_ignored_by`).
+#: ``"gauss_newton"``, ``"heuristics"`` and ``"tuning"`` are no parameters of
+#: ``solve_model``: ``Model.solve`` leaves them on the model and in the ambient tuning.
+_ROUTE_HONOURS: dict[str, frozenset[str]] = {
+    "pounce": _POUNCE_ROUTE_HONOURED | {"gauss_newton", "tuning"},
+    "rust": _GIVEN_POINT
+    | {"gap_tolerance", "abs_gap_tolerance", "max_nodes", "threads", "gdp_method"},
+    "scip": _GIVEN_POINT | {"gap_tolerance", "abs_gap_tolerance", "max_nodes", "gdp_method"},
+    "gurobi": frozenset(
+        {
+            "gap_tolerance",
+            "threads",
+            "gdp_method",
+            # the root presolve runs first, and is the caller's to switch off
+            "presolve",
+            "presolve_polynomial",
+            "presolve_reverse_ad",
+            "skip_convex_check",
+            "tuning",
+        }
+    ),
+    "direct": _GIVEN_POINT | {"nlp_solver", "gauss_newton", "tuning"},
+    # Its acquisition problems are solves of their own, which read the ambient settings.
+    "surrogate": _GIVEN_POINT
+    | {"nlp_solver", "gauss_newton", "tuning", "heuristics", "deterministic"},
+    "amp": _GIVEN_POINT
+    | {
+        "gap_tolerance",
+        "abs_gap_tolerance",
+        "nlp_solver",
+        "skip_convex_check",
+        "gdp_method",  # but for the methods that it names itself
+        "gauss_newton",
+        "tuning",
+    },
+    "mip-nlp": _GIVEN_POINT
+    | {
+        "gap_tolerance",
+        "abs_gap_tolerance",  # but for the methods of ``_mip_nlp_abs_gap_unhonoured``
+        "max_nodes",
+        "nlp_solver",
+        "gdp_method",
+        "gauss_newton",
+        "tuning",
+    },
+    # These two solve a model of the logarithms with ``Model.solve``.
+    "gp": frozenset(
+        {
+            "gap_tolerance",
+            "nlp_solver",
+            "ipopt_options",
+            "pounce_options",
+            "tuning",
+            "heuristics",
+        }
+    ),
+    "gp-minlp": frozenset(
+        {
+            "gap_tolerance",
+            "max_nodes",
+            "nlp_solver",
+            "ipopt_options",
+            "pounce_options",
+            "tuning",
+            "heuristics",
+        }
+    ),
+    "sgo": frozenset({"gap_tolerance", "max_nodes", "tuning"}),
+    # ``abs_gap_tolerance`` is here where ``_warn_abs_gap_ignored`` speaks for the route.
+    "decomposition='benders'": _DECOMPOSITION | {"nlp_solver", "gauss_newton"},
+    "decomposition='lagrangian'": _DECOMPOSITION | {"nlp_solver", "lagrangian_method"},
+    # Its pricing problems are solves of their own, like the surrogate's.
+    "decomposition='dantzig_wolfe'": _DECOMPOSITION
+    | {"dantzig_wolfe_options", "heuristics", "deterministic"},
+    "decomposition='auto'": (_DECOMPOSITION - {"decomposition_structure"})
+    | {"nlp_solver", "record_decomposition"},
+    "gdp_method='oa'": frozenset(
+        {
+            "gap_tolerance",
+            "abs_gap_tolerance",
+            "max_nodes",
+            "nlp_solver",
+            "gdp_method",
+            "gauss_newton",
+            "tuning",
+        }
+    ),
+    "native gdp_method": frozenset(
+        {
+            "gap_tolerance",
+            "abs_gap_tolerance",
+            "max_nodes",
+            "nlp_solver",
+            "gdp_method",
+            "heuristics",
+            "tuning",
+        }
+    ),
+}
+#: The names under which the caller passed what ``solve_model`` calls otherwise.
+_CALLERS_NAME = {"initial_point": "initial_solution"}
 
-    ignored = []
-    for name, param in inspect.signature(solve_model).parameters.items():
-        if name in _POUNCE_ROUTE_HONOURED or name not in values:
-            continue
-        val, default = values[name], param.default
-        if val is default:
-            continue
-        try:
-            same = type(val) is type(default) and bool(val == default)
-        except (TypeError, ValueError):
-            same = False
-        if not same:
-            ignored.append(name)
+
+def _asks_nothing(value: Any, default: Any) -> bool:
+    """Whether an option's ``value`` is its default, or an empty mapping (#2732)."""
+    if value is default or (default is None and isinstance(value, Mapping) and not value):
+        return True
+    try:
+        return bool(value == default)
+    except (TypeError, ValueError):
+        return False
+
+
+def _options_ignored_by(route: str, given: Mapping[str, Any]) -> list[str]:
+    """The options the caller set that ``route`` of :data:`_ROUTE_HONOURS` ignores, by name.
+
+    ``given`` holds the parameters of :func:`solve_model` as the caller passed them; what
+    the route left in ``given["kwargs"]`` is ignored too. An option that does nothing has
+    to say so (CLAUDE.md section 3). The names come from the signature, so a parameter
+    added later is reported until a route is said to act on it. Each route used to have a
+    list of its own, written by hand, and all of them had fallen behind.
+    """
+    honours = _ROUTE_HONOURS[route]
+    if route != "pounce":
+        honours = honours | _SETTLED_BEFORE_ROUTES
+    ignored = [
+        _CALLERS_NAME.get(name, name)
+        for name, param in inspect.signature(solve_model).parameters.items()
+        if name not in honours and name in given and not _asks_nothing(given[name], param.default)
+    ]
+    if given.get("warm_start") is not None and "initial_solution" in ignored:
+        ignored.remove("initial_solution")  # it is the point of ``warm_start``
+    if "gauss_newton" not in honours and getattr(given["model"], "_gauss_newton_hessian", False):
+        ignored.append("gauss_newton")
+    if "heuristics" not in honours or "tuning" not in honours:
+        ignored += [n for n in _ambient_tuning_asks() if n not in honours]
+    ignored += sorted(given["kwargs"])
+    _declare_strategy_ignored(ignored)
     return ignored
+
+
+def _warn_options_ignored(who: str, ignored: Sequence[str], why: str) -> None:
+    """Warn that ``who`` ignores the options ``ignored``; silent when there are none."""
+    if ignored:
+        import warnings
+
+        warnings.warn(f"{who} ignores {', '.join(ignored)}: {why}", UserWarning, stacklevel=3)
+
+
+def _ambient_tuning_asks() -> list[str]:
+    """``"heuristics"`` and ``"tuning"``, each when the caller of this solve set it.
+
+    The two switches of the MILP engines are left to ``_heuristic_ledger``, which warns
+    about them on every route.
+    """
+    from discopt import solver_tuning
+    from discopt._heuristic_ledger import MILP_ENGINE_KEYS, _differs_only_in_heuristics
+
+    published = solver_tuning._current.get()
+    if published is None:
+        return []
+    # What the environment asks for. ``solve(deterministic=True)`` is published as a field of
+    # the tuning, and has a name of its own.
+    default = dataclasses.replace(
+        solver_tuning.SolverTuning(), deterministic=published.deterministic
+    )
+    asks = []
+    if any(
+        published.heuristic_mode(key) != default.heuristic_mode(key)
+        for key in solver_tuning.HEURISTIC_KEYS
+        if key not in MILP_ENGINE_KEYS
+    ):
+        asks.append("heuristics")
+    if not _differs_only_in_heuristics(published, default):
+        asks.append("tuning")
+    return asks
 
 
 #: The statuses a ``solver="pounce"`` result may carry a dual bound under.
@@ -39976,7 +40107,7 @@ def _solve_pounce_route(
                 outcome = _solve_lp_matrix(
                     model,
                     t_start,
-                    _remaining(),
+                    time_limit,
                     solve_fn,
                     "POUNCE lp-ipm",
                     strict=True,
@@ -39988,7 +40119,7 @@ def _solve_pounce_route(
                 outcome = _solve_qp_matrix(
                     model,
                     t_start,
-                    _remaining(),
+                    time_limit,
                     solve_fn,
                     "POUNCE qp-ipm",
                     strict=True,
@@ -40019,7 +40150,7 @@ def _solve_pounce_route(
                 outcome = _solve_qp_matrix(
                     model,
                     t_start,
-                    _remaining(),
+                    time_limit,
                     solve_fn,
                     "POUNCE qp-ipm",
                     strict=True,
@@ -40359,7 +40490,9 @@ def _solve_nlp_bb(
         try:
             from discopt._relax.convexity import classify_model as _classify_model
 
-            _model_is_convex, _ = _classify_model(model, use_certificate=True)
+            _model_is_convex, _ = _classify_model(
+                model, use_certificate=True, deadline=t_start + time_limit
+            )
         except Exception as exc:  # noqa: BLE001 - see below
             # #1520: kept as a sound fallback: "not convex" runs NLP-BB in its
             # heuristic (uncertified) mode.
@@ -45157,6 +45290,14 @@ def _solve_lp_gurobi(
     return result
 
 
+def _time_left(t_start: float, time_limit: float | None) -> float | None:
+    """The part of a ``time_limit`` that began at ``t_start`` an engine may still use
+    (``None``: no limit). Never 0, which POUNCE's ``max_wall_time`` refuses."""
+    if time_limit is None:
+        return None
+    return max(float(time_limit) - (time.perf_counter() - t_start), 1e-3)
+
+
 def _solve_lp_matrix(
     model: Model,
     t_start: float,
@@ -45239,7 +45380,7 @@ def _solve_lp_matrix(
             A_eq=A_eq,
             b_eq=b_eq,
             bounds=bounds,
-            time_limit=time_limit,
+            time_limit=_time_left(t_start, time_limit),
         )
     except Exception as e:
         if strict:
@@ -45612,7 +45753,12 @@ def _declared_box_relaxed_to_ipm_inf(bounds) -> bool:
     return bool(np.any((arr >= finite_bound_threshold()) & (arr < 1e20)))
 
 
-def _solve_qp(model: Model, t_start: float, prefer_pounce: bool = False) -> SolveResult:
+def _solve_qp(
+    model: Model,
+    t_start: float,
+    time_limit: float | None = None,
+    prefer_pounce: bool = False,
+) -> SolveResult:
     """Solve a QP with POUNCE, or report an error. There is no second engine.
 
     HiGHS-free by design (issue #359 / pure-Rust goal): a continuous QP is solved
@@ -45654,7 +45800,7 @@ def _solve_qp(model: Model, t_start: float, prefer_pounce: bool = False) -> Solv
     # Collects why a guard refused a returned point, so the terminal `error` can
     # carry the reason programmatically instead of only in the log (#1384).
     reject_reason: list[str] = []
-    result = _solve_qp_pounce(model, t_start, reject_reason=reject_reason)
+    result = _solve_qp_pounce(model, t_start, time_limit, reject_reason=reject_reason)
     if result is not None and result.status != "error":
         return result
 
@@ -45667,7 +45813,7 @@ def _solve_qp(model: Model, t_start: float, prefer_pounce: bool = False) -> Solv
     # guards are unconditional and still gate whatever the retry returns.
     if _declared_box_retry_applies(model):
         with declared_box_honored():
-            retried = _solve_qp_pounce(model, t_start, reject_reason=reject_reason)
+            retried = _solve_qp_pounce(model, t_start, time_limit, reject_reason=reject_reason)
         if retried is not None and retried.status != "error":
             logger.info(
                 "QP re-solved over the declared box (bounds in [1e15, 1e19) that "
@@ -46236,18 +46382,19 @@ def _solve_rust(
     gdp_method: str,
     debug: Optional["DebugSession"] = None,
 ) -> SolveResult:
-    """Solve the whole model with the Python-free Rust solver (#2610).
+    """Solve the whole model with the Python-free Rust solver (#2610): ``solver="rust"``.
 
-    ``crates/discopt-solver`` is the crate behind the ``nl_spatial`` command. The
-    extension has it only when built with ``maturin develop --release --features
-    solver``. It does its own presolve, relaxation, search and local solves, so none of
-    the passes of this module run apart from the lowering of disjunctions. Its bounds are
-    outward rounded and its points are checked on the lowered model; :func:`_rust_result`
-    judges the point again on the declared one. A model with a node the crate does not
-    cover raises ``ValueError``.
+    ``crates/discopt-solver`` is the crate behind the ``discopt-solver`` command. Every
+    wheel has it, and so does ``maturin develop --release``: ``[tool.maturin] features`` in
+    ``pyproject.toml`` turns it on. It does its own presolve, relaxation, search and local
+    solves, so none of the passes of this module run apart from the lowering of
+    disjunctions. Its bounds are outward rounded and its points are checked on the lowered
+    model; :func:`_rust_result` judges the point again on the declared one. A model with a
+    node the crate does not cover raises ``ValueError``.
 
-    Not the default: ``docs/dev/rust-crate-gap-analysis.md`` lists the classes where the
-    default solver still proves more.
+    A default solve asks the same crate first, class by class, in :func:`_solve_by_crate`,
+    and goes on with the other engines where it gives no answer. This function does not.
+    ``docs/dev/rust-crate-gap-analysis.md`` compares the two.
     """
     from discopt import _rust
     from discopt.export._common import refuse_non_algebraic_relations
@@ -46273,6 +46420,11 @@ def _solve_rust(
         )
     work = _get_transformation("gdp").apply(model, method=gdp_method)
     refuse_non_algebraic_relations(work, "The Rust solver")
+    if (call := next(_model_custom_calls(work), None)) is not None:
+        raise ValueError(
+            f"solver='rust' solves a model from its formulas, and {call!r} is a Python function "
+            "(dm.custom or dm.external). Use the default solver."
+        )
     n_decl = sum(int(v.size) for v in model._variables)
     n_work = sum(int(v.size) for v in work._variables)
     if [id(v) for v in work._variables[: len(model._variables)]] != [
@@ -46294,12 +46446,16 @@ def _solve_rust(
         switched=work is not model or bool(model._complementarities),
     )
     bridge = _debug_bridge(debug, work, options)
+    repr_ = _rust.model_to_repr(work, getattr(work, "_builder", None))
+    before = time.perf_counter() - t_start
     with _debug_silenced():
-        raw = solve_model(_rust.model_to_repr(work, getattr(work, "_builder", None)), **options)
+        raw = solve_model(repr_, **options)
     if bridge is not None:
         bridge.absorb(raw["debug"])
         t_start += raw["debug"]["held"]
-    return _rust_result(model, raw, wall_time=time.perf_counter() - t_start, start=start)
+    result = _rust_result(model, raw, wall_time=time.perf_counter() - t_start, start=start)
+    _crate_root(model, raw, result, before)
+    return result
 
 
 class _CrateClass(NamedTuple):
@@ -46572,15 +46728,16 @@ def _convex_but_for_rounding(model: Model) -> bool:
 _NO_RUST_FORM = (IndexError, NotImplementedError, RecursionError, TypeError, ValueError)
 
 
-def _plainly_nonconvex(model: Model) -> bool:
+def _plainly_nonconvex(model: Model, time_limit: float) -> bool:
     """Whether one reading shows that ``model`` is not convex, so that nothing need prove it.
 
-    ``False`` says nothing; a model with a node that Rust does not have is one such."""
+    ``False`` says nothing; a model with a node that Rust does not have is one such, and one
+    that takes longer than ``time_limit`` to read."""
     from discopt import _rust
     from discopt._repr_cache import readonly_model_repr
 
     try:
-        return bool(_rust.plainly_nonconvex_py(readonly_model_repr(model)))
+        return bool(_rust.plainly_nonconvex_py(readonly_model_repr(model), time_limit))
     except _NO_RUST_FORM as exc:
         logger.debug("no early look at the convexity of the model: %s", exc)
         return False
@@ -46659,7 +46816,7 @@ def _solve_by_crate(
     for which in _crate_class_of(model, takes):
         if which == "spatial":
             prove = min(_CONVEX_LOOK_SHARE * left(), _CONVEX_LOOK_MAX_S)
-            if not _plainly_nonconvex(model) and _proved_convex_here(
+            if not _plainly_nonconvex(model, prove) and _proved_convex_here(
                 model, prove, float(gap_tolerance), abs_gap_tol
             ):
                 return None  # a convex model has routes of its own, with multipliers
@@ -46668,6 +46825,7 @@ def _solve_by_crate(
             # Once: the crate may search in turns.
             find = functools.cache(functools.partial(_early_point, model, float(time_limit), left))
         held = 0.0 if debug is None else debug.held
+        before = time.perf_counter() - t0
         result = _ask_crate(
             model,
             which,
@@ -46684,6 +46842,8 @@ def _solve_by_crate(
             t0 += debug.held - held  # nobody pays for a pause
         if result is None:
             continue
+        if result.root_time is not None:
+            result.root_time += before  # what the classes asked first took
         if result.x and which in ("linear", "convex"):  # the kernel gives no multipliers either
             x_flat = np.concatenate([np.ravel(result.x[v.name]) for v in model._variables])
             if which == "linear" and np.any(np.abs(x_flat) >= _CRATE_OPEN_SIDE):
@@ -46841,6 +47001,7 @@ def _ask_crate(
     if raw is None:
         return None  # not proven convex
     native_s = time.perf_counter() - called - held
+    began = t0
     t0 += held
     try:
         # It often ends at the limit, and reading what it found must not be cut short.
@@ -46863,11 +47024,7 @@ def _ask_crate(
         result.termination = "presolve" if early else "exhausted"
     if result.bound is not None:
         result.bound_source = "bnb_tree"
-        root = raw["root_bound"]
-        if root is not None:
-            result.root_bound = root
-            if result.objective is not None:
-                result.root_gap = abs(result.objective - root) / max(1.0, abs(result.objective))
+    _crate_root(model, raw, result, asked - began)
     if which == "continuous" and not _crate_single_solve(model, raw, result):
         return None
     if which == "lp" and not _crate_vertex(model, raw, result):
@@ -47032,7 +47189,7 @@ def _crate_vertex(model: Model, raw: Mapping[str, Any], result: SolveResult) -> 
     result.bound_duals_upper = _unpack_bound_duals(model, np.maximum(-reduced, 0.0))
     result.convex_fast_path = True
     result.bound_source = "lp_dual"
-    result.root_bound = result.root_gap = None
+    result.root_bound = result.root_gap = result.root_time = None
     if result.objective is not None and result.bound is not None:
         stats["lp/ns_gap"] = abs(result.objective - result.bound)
     return True
@@ -47208,6 +47365,21 @@ def _rust_result(
         gap_certified=proved,
         **common,
     )
+
+
+def _crate_root(model: Model, raw: Mapping[str, Any], result: SolveResult, before: float) -> None:
+    """Put into ``result`` what the Rust solver proved at the root and when, if ``result``
+    keeps its bound. ``before`` is the time of the solve that had passed when it was asked."""
+    from discopt.modeling.core import objective_sense_sign
+
+    root = raw["root_bound"]
+    if result.bound is None or root is None:
+        return
+    sign = objective_sense_sign(model)
+    result.root_bound = root = sign * min(sign * root, sign * result.bound)
+    result.root_time = before + raw["root_time_s"]
+    if result.objective is not None:
+        result.root_gap = abs(result.objective - root) / max(1.0, abs(result.objective))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -48480,6 +48652,12 @@ def _solve_qp_matrix(
                 "starting from its primal point only",
                 engine,
             )
+    if time_limit is not None and time.perf_counter() - t_start >= time_limit:
+        # Reading a dense objective took the rest of the limit, and an engine that is
+        # called with nothing left still sets itself up.
+        return SolveResult(
+            status="time_limit", wall_time=time.perf_counter() - t_start, node_count=0
+        )
     try:
         result = solve_qp_fn(
             Q=Q_s,
@@ -48490,7 +48668,7 @@ def _solve_qp_matrix(
             b_eq=b_eq_s,
             bounds=bounds_s,
             integrality=integrality,
-            time_limit=time_limit,
+            time_limit=_time_left(t_start, time_limit),
             gap_tolerance=gap_tolerance,
             **start_kw,
         )
@@ -49534,6 +49712,7 @@ def _miqp_origin_shift(qp_data, lb: np.ndarray, ub: np.ndarray, n_orig: int, mod
     agree with the exact expanded ones to ``1e-9`` relative to the magnitude of the
     expanded terms; a larger disagreement means the extraction and the model
     describe different functions, which is refused loudly rather than solved.
+    ``b'`` is read off the model in the same way (:func:`_read_rows_at`).
 
     Returns ``(s, shifted_qp_data)``, or ``None`` when no column needs a shift
     (every box contains 0, so the solve is bit-identical to the unshifted one) or
@@ -49628,7 +49807,36 @@ def _miqp_origin_shift(qp_data, lb: np.ndarray, ub: np.ndarray, n_orig: int, mod
                 )
             const_new = f_s
             c_new[:n_orig] = g_s
+            _read_rows_at(ev, s, b, b_new, AS, qp_data.row_sense)
     return s, qp_data._replace(c=c_new, b_eq=b_new, obj_const=float(const_new))
+
+
+def _read_rows_at(ev, s: np.ndarray, b: np.ndarray, b_new: np.ndarray, AS, row_sense) -> None:
+    """Put ``rhs - body(s)``, with the body as written, in ``b_new`` (``b - A s``).
+
+    The rows have the rounding the constant of the objective has. ``y - c <= 0.1 (z - d)``
+    is extracted with the constant ``c - 0.1 d``, rounded, and ``b - A s`` then holds an
+    error of an ulp of ``c``. At ``z = d`` the row says ``y - c <= -2e-12`` where the box
+    says ``y >= c``: no point is left. A QP solver that looks at that row in its own units
+    finds the node infeasible, rightly, and the search ends without a proof.
+
+    Nothing is done unless the tape has the same rows in the same order: as many, of the
+    same senses, with values that agree to ``1e-9`` of the terms.
+    """
+    if ev.n_constraints != b.size or b.size == 0:
+        return
+    rhs, sense = np.zeros(b.size), np.zeros(b.size)
+    for start, stop, con in ev.constraint_row_map():
+        rhs[start:stop] = float(con.rhs)
+        sense[start:stop] = {"<=": 1.0, ">=": -1.0}.get(con.sense, 0.0)
+    if row_sense is None or not np.array_equal(sense, row_sense):
+        return
+    read = rhs - ev.evaluate_constraints(s)
+    size = 1.0 + np.abs(b)
+    if AS is not None:
+        size += np.abs(AS) @ np.abs(s[s != 0.0])
+    if np.all(np.abs(read - b_new) <= 1e-9 * size):  # False for NaN
+        b_new[:] = read
 
 
 #: #1928: largest slack block (``min(rows, cols)``) the batched QP wave hands to a

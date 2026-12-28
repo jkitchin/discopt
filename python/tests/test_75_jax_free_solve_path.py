@@ -739,22 +739,21 @@ import discopt._relax.problem_classifier as pc
 
 _reached = []
 _answered = []
-_orig = pc._extract_lp_data_tape
+_orig = pc._lp_rows_vectorized
 
 
-def _counting(model, **kwargs):
-    # Forward **kwargs verbatim: this stub only counts, so it must stay
-    # transparent to the real signature (it grew ``for_qp`` when the two LP
-    # marshalers were consolidated). Pinning the arity here would make an
+def _counting(*args, **kwargs):
+    # Forward the arguments verbatim: this stub only counts, so it must stay
+    # transparent to the real signature. Pinning the arity here would make an
     # unrelated signature change look like a jax leak.
     _reached.append(1)
-    out = _orig(model, **kwargs)
+    out = _orig(*args, **kwargs)
     if out is not None:
         _answered.append(1)
     return out
 
 
-pc._extract_lp_data_tape = _counting
+pc._lp_rows_vectorized = _counting
 """
     + _DAE_MODEL
     + """
@@ -821,9 +820,9 @@ print("WORST:" + repr(worst))
 def test_vector_valued_constraint_body_solves_without_jax(other_routes):
     """A DAE collocation solve must not import JAX.
 
-    Before `_extract_lp_data_tape` this exact model imported 210 jax modules on a
-    default `solve()`; the collocation residuals are array-valued, which every
-    other JAX-free extractor declines.
+    This exact model once imported 210 jax modules on a default `solve()`: the
+    collocation residuals are array-valued, and no extractor read them without JAX.
+    `_lp_rows_vectorized` does now, and `_extract_lp_data_tape` where that declines.
     """
     res = _run_raw(_VECTOR_SOLVE_DRIVER)
     # Vacuity control: if the new rung was never reached the jax count below says

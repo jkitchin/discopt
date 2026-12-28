@@ -174,6 +174,21 @@ fn box_finite(v: f64) -> bool {
     v.is_finite() && v.abs() < INF_SENTINEL
 }
 
+/// The least value of `c * x` over `[lo, hi]`, minus infinity where the side it is at is open.
+///
+/// The sentinel is no number: `1e-6 * 1e20` is an ordinary 1e14. As the end of a row's activity
+/// that capped the slack, and `min x` with `x^4 >= 5` was cut off at -1e14 and proved optimal
+/// there.
+#[inline]
+pub fn least_term(c: f64, lo: f64, hi: f64) -> f64 {
+    let end = if c > 0.0 { lo } else { hi };
+    if box_finite(end) {
+        c * end
+    } else {
+        f64::NEG_INFINITY
+    }
+}
+
 /// The outward slack for a row rhs / bound whose terms have total magnitude
 /// `mag_sum` (issue #956). Always `>= 0`, so adding it to a `<=` rhs (or to the
 /// high side of a bound, negated on the low side) can only ever *relax*.
@@ -905,6 +920,37 @@ pub(crate) fn half_open_range_enabled() -> bool {
     })
 }
 
+/// `DISCOPT_DOMAIN_CLIP` (#2942): relax an atom of a form over the part of the form's
+/// range where it has a value. Default ON (performance-plan section 277); `0` gives it no
+/// envelope and no range on a box that reaches past the edge, as before.
+pub(crate) fn domain_clip_enabled() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| match std::env::var("DISCOPT_DOMAIN_CLIP") {
+        Err(_) => true,
+        Ok(v) => match v.trim() {
+            "" | "1" => true,
+            "0" => false,
+            other => panic!("DISCOPT_DOMAIN_CLIP={other:?} is not recognized (0|1)"),
+        },
+    })
+}
+
+/// `DISCOPT_POWER_RANGE` (#2948): a whole power over a box with 0 inside gets its own range.
+/// Default ON (performance-plan section 280); `0` gives it the product of its factors as
+/// intervals, as before: `[-54, 81]` and not `[0, 81]` for `x^4` over `[-2, 3]`. Python reads the
+/// same switch (`convexity/interval.py`): the builders of both must give the same problem.
+pub(crate) fn power_range_enabled() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| match std::env::var("DISCOPT_POWER_RANGE") {
+        Err(_) => true,
+        Ok(v) => match v.trim() {
+            "" | "1" => true,
+            "0" => false,
+            other => panic!("DISCOPT_POWER_RANGE={other:?} is not recognized (0|1)"),
+        },
+    })
+}
+
 /// #2421: aux bounds of `w = atom(t)` for `t in [t_lo, t_hi]`, outward widened.
 /// `(-inf, inf)` where the image is not finite or `t` leaves the atom's domain;
 /// the caller intersects only finite ends.
@@ -973,6 +1019,10 @@ pub fn univariate_t_aux_bounds(t_lo: f64, t_hi: f64, atom: Univariate) -> (f64, 
         _ => true,
     };
     if !dom_lo {
+        // Up to the edge, where the logarithm falls without end, it still has its largest value.
+        if t_lo == 0.0 && t_hi > 0.0 && domain_clip_enabled() {
+            return crate::bnb::spatial_build::atom_range(atom, (t_lo, t_hi));
+        }
         return open;
     }
     // Every atom here is monotone on its domain: the image is the endpoints'.
@@ -1520,10 +1570,9 @@ pub fn bilinear_aux_bounds(li: f64, ui: f64, lj: f64, uj: f64) -> (f64, f64) {
 /// `mathopt4` returned a certified `optimal` bound of 2.49e-4 on a model whose
 /// optimum is 0.
 ///
-/// `p == 2` is the exact square image; `p >= 3` is repeated interval MULTIPLICATION,
-/// deliberately looser than the exact image (`x^4` over `[-2,3]` is `[-54,81]`, not
-/// `[0,81]`) because reproducing `Interval.__pow__` — not merely being sound — is
-/// what keeps this path bound-neutral against the cold build. Do not tighten it.
+/// It is the range of `x^p`: at the two ends, and for an even `p` down to 0 where 0 is
+/// inside ([`power_range_enabled`]). It must be what `Interval.__pow__` gives, and not merely sound, for this path
+/// to be bound-neutral against the cold build: change them together.
 ///
 /// A non-finite endpoint cannot be reproduced by the closed form (`0 * inf` is `NaN`,
 /// and `Interval` outward-rounds after every step); the producer declines an infinite
@@ -1538,17 +1587,31 @@ pub fn monomial_aux_bounds(li: f64, ui: f64, p: i32) -> (f64, f64) {
     if p == 2 {
         return square_aux_bounds(li, ui);
     }
-    let (mut lo, mut hi) = (li, ui);
-    for _ in 0..(p - 1) {
-        let c = [lo * li, lo * ui, hi * li, hi * ui];
-        let (mut cl, mut ch) = (c[0], c[0]);
-        for &v in &c[1..] {
-            cl = cl.min(v);
-            ch = ch.max(v);
-        }
-        lo = cl;
-        hi = ch;
+    if li <= 0.0 && ui >= 0.0 && !power_range_enabled() {
+        return product_aux_bounds(li, ui, p);
     }
+    let at = |x: f64| (1..p).fold(x, |r, _| r * x);
+    let (mut lo, mut hi) = (at(li), at(ui));
+    if p % 2 == 0 {
+        let least = if li <= 0.0 && ui >= 0.0 {
+            0.0
+        } else {
+            lo.min(hi)
+        };
+        (lo, hi) = (least, lo.max(hi));
+    }
+    // #956: widened outward (see `bilinear_aux_bounds`).
+    widen(lo, hi)
+}
+
+/// Those of the product of `p` intervals `[li, ui]`: [`monomial_aux_bounds`] without
+/// [`power_range_enabled`].
+fn product_aux_bounds(li: f64, ui: f64, p: i32) -> (f64, f64) {
+    let (lo, hi) = (1..p).fold((li, ui), |(lo, hi), _| {
+        let c = [lo * li, lo * ui, hi * li, hi * ui];
+        let ends = |f: fn(f64, f64) -> f64| c[1..].iter().fold(c[0], |a, &b| f(a, b));
+        (ends(f64::min), ends(f64::max))
+    });
     // #956: widened outward (see `bilinear_aux_bounds`).
     widen(lo, hi)
 }
@@ -2574,7 +2637,8 @@ mod tests {
 
     /// Where `_emit_1d` emits nothing (no curvature verdict, a degenerate box, an
     /// endpoint outside the domain or past `_BIG`), so does the kernel; and the
-    /// aux enclosure refuses a box the atom is undefined on.
+    /// aux enclosure refuses a box that reaches out of the atom's domain, which
+    /// `UniTerm::t_interval` has cut off by then.
     #[test]
     fn kind5_atoms_decline_where_emit_1d_does() {
         // tanh straddling its inflection: `_curv_by_sign` abstains.
@@ -2587,7 +2651,9 @@ mod tests {
         assert!(univariate_rows(0, 1, 1.0, 0.0, 0.0, 50.0, Univariate::Exp).is_none());
         // pinned box.
         assert!(univariate_rows(0, 1, 1.0, 0.0, 2.0, 2.0, Univariate::Exp).is_none());
-        assert!(aux1(Univariate::Log, 1.0, 0.0, 0.0, 2.0).is_none());
+        // The logarithm has no least value on `[0, 2]`, but a largest one (#2942).
+        let (lo, hi) = aux1(Univariate::Log, 1.0, 0.0, 0.0, 2.0).unwrap();
+        assert!(lo == f64::NEG_INFINITY && hi >= 2f64.ln() && hi < 2f64.ln() + 1e-12);
         assert!(aux1(Univariate::XLogX, 1.0, 0.0, -0.5, 2.0).is_none());
         // A half-open box has no rows, but it has a range (#2610).
         let (lo, hi) = aux1(Univariate::Exp, 1.0, 0.0, f64::NEG_INFINITY, 1.0).unwrap();
@@ -3875,6 +3941,43 @@ mod monomial_straddle_tests {
             }
         }
         assert!(checks > 0, "probe executed no comparisons");
+    }
+
+    /// With 0 inside, a power has its own range and not that of the product of its factors as
+    /// intervals: `[-54, 81]` and `[-18, 27]` for the first two.
+    #[test]
+    fn monomial_aux_bounds_are_the_range_of_the_power() {
+        let cases = [
+            (-2.0, 3.0, 4, 0.0, 81.0),
+            (-2.0, 3.0, 3, -8.0, 27.0),
+            (-3.0, 2.0, 5, -243.0, 32.0),
+            (0.0, 2.0, 4, 0.0, 16.0),
+            (-2.0, 0.0, 6, 0.0, 64.0),
+        ];
+        for (li, ui, p, lo, hi) in cases {
+            assert_eq!(
+                monomial_aux_bounds(li, ui, p),
+                widen(lo, hi),
+                "[{li}, {ui}]^{p}"
+            );
+        }
+    }
+
+    /// The range without `DISCOPT_POWER_RANGE`.
+    #[test]
+    fn product_aux_bounds_are_those_of_the_factors() {
+        assert_eq!(product_aux_bounds(-2.0, 3.0, 4), widen(-54.0, 81.0));
+        assert_eq!(product_aux_bounds(-2.0, 3.0, 3), widen(-18.0, 27.0));
+        assert_eq!(product_aux_bounds(-3.0, 2.0, 5), widen(-243.0, 162.0));
+        // Without 0 inside they are the same to the bit.
+        for (li, ui) in [(1.1, 7.3), (-7.3, -1.1)] {
+            for p in 3..=8 {
+                assert_eq!(
+                    product_aux_bounds(li, ui, p),
+                    monomial_aux_bounds(li, ui, p)
+                );
+            }
+        }
     }
 
     /// Sign-definite boxes are unchanged: the repeated-product form collapses to the

@@ -494,6 +494,23 @@ def _frozen_cached(frozen):
     return fg
 
 
+class _Late(Exception):
+    """The time limit ended a local solve; every bound is as valid at its start point."""
+
+
+def _in_time(value, late):
+    """``value``, a function of ``u``, that raises :class:`_Late` once ``late()``."""
+    if late is None:
+        return value
+
+    def timed(u):
+        if late():
+            raise _Late
+        return value(u)
+
+    return timed
+
+
 def _node_lower_bound(sig, log_c, exps, u_lb, u_ub):
     """Rigorous dual bound on ``min_box S`` plus an incumbent candidate.
 
@@ -536,7 +553,7 @@ def _node_lower_bound(sig, log_c, exps, u_lb, u_ub):
 
 
 def _constrained_node_bound(
-    obj_pack, con_packs, u_lb, u_ub, *, tighten=False, u_hint=None, u_start=None
+    obj_pack, con_packs, u_lb, u_ub, *, tighten=False, u_hint=None, u_start=None, late=None
 ):
     """Rigorous dual bound on ``min S(x)  s.t.  s_i(x) <= 0`` over the ``u``-box.
 
@@ -590,7 +607,7 @@ def _constrained_node_bound(
     def solve_from(start):
         try:
             res = minimize(
-                lambda u: f_obj(u)[0],
+                _in_time(lambda u: f_obj(u)[0], late),
                 start,
                 jac=lambda u: f_obj(u)[1],
                 method="SLSQP",
@@ -599,6 +616,8 @@ def _constrained_node_bound(
                 options=dict(maxiter=80, ftol=1e-10),
             )
             return np.clip(res.x, u_lb, u_ub), bool(res.success)
+        except _Late:
+            return np.clip(start, u_lb, u_ub), False
         except Exception as exc:  # noqa: BLE001 - external SciPy solver; see below
             # #1520: kept as a sound fallback. SLSQP is external (Fortran) code with
             # no documented failure mode; it only picks the point ``certify`` builds
@@ -653,7 +672,7 @@ def _constrained_node_bound(
         u0 = np.clip(u_start, u_lb, u_ub)
     u_star, ok = solve_from(u0)
     lb = certify(u_star)
-    if tighten and not ok and u_hint is not None:
+    if tighten and not ok and u_hint is not None and not (late is not None and late()):
         # A failed convex solve leaves an arbitrary point whose KKT fit (and so
         # the hyperplane) can be very loose; retry from the hint and keep the
         # better CERTIFIED bound (both are valid, so max is valid).
@@ -764,7 +783,7 @@ def _corner_lagrangian_bound(obj_val, obj_grad, con_vals, con_grads, u_lb, u_ub,
     return L_val + float(np.sum(corner))
 
 
-def _cert_min_linear(w, con_specs, u_lb, u_ub):
+def _cert_min_linear(w, con_specs, u_lb, u_ub, late=None):
     """Certified lower bound on ``min w . u`` over the convex relaxed set.
 
     ``con_specs`` is a list of ``(pack, rhs)`` rows meaning ``cv_pack(u) <= rhs``
@@ -788,7 +807,7 @@ def _cert_min_linear(w, con_specs, u_lb, u_ub):
     u0 = 0.5 * (u_lb + u_ub)
     try:
         res = minimize(
-            lambda u: float(w @ u),
+            _in_time(lambda u: float(w @ u), late),
             u0,
             jac=lambda u: w,
             method="SLSQP",
@@ -797,6 +816,8 @@ def _cert_min_linear(w, con_specs, u_lb, u_ub):
             options=dict(maxiter=15, ftol=1e-8),
         )
         u_star = np.clip(res.x, u_lb, u_ub)
+    except _Late:
+        u_star = u0
     except Exception as exc:  # noqa: BLE001 - external SciPy solver; see below
         # #1520: kept as a sound fallback. SLSQP is external code and only picks the
         # linearization point; a hyperplane at any point of the box stays valid.
@@ -825,7 +846,7 @@ _OBBT_MARGIN = 1e-9
 _OBBT_MIN_SHRINK = 0.05
 
 
-def _obbt_tighten(obj_pack, con_packs, u_lb, u_ub, incumbent, *, rounds):
+def _obbt_tighten(obj_pack, con_packs, u_lb, u_ub, incumbent, *, rounds, late=None):
     """Certified optimality/feasibility-based bound tightening of the ``u``-box.
 
     For each coordinate solves ``min +/- u_i`` over the node's convex DC
@@ -842,7 +863,7 @@ def _obbt_tighten(obj_pack, con_packs, u_lb, u_ub, incumbent, *, rounds):
     tightened ``(u_lb, u_ub)``, or ``None`` when some coordinate's certified
     range is empty: a rigorous proof that the node holds no feasible point with
     objective ``<= incumbent`` (no feasible point at all when the incumbent is
-    infinite), so the node may be pruned.
+    infinite), so the node may be pruned. Once ``late()``, the box as tightened so far.
     """
     lb = u_lb.copy()
     ub = u_ub.copy()
@@ -850,6 +871,8 @@ def _obbt_tighten(obj_pack, con_packs, u_lb, u_ub, incumbent, *, rounds):
     for _ in range(max(rounds, 0)):
         best_shrink = 0.0
         for i in range(n):
+            if late is not None and late():
+                return lb, ub
             width0 = ub[i] - lb[i]
             if width0 < 1e-6:
                 continue
@@ -860,7 +883,7 @@ def _obbt_tighten(obj_pack, con_packs, u_lb, u_ub, incumbent, *, rounds):
             for sign in (1.0, -1.0):
                 w = np.zeros(n)
                 w[i] = sign
-                cert = _cert_min_linear(w, con_specs, lb, ub)
+                cert = _cert_min_linear(w, con_specs, lb, ub, late)
                 if sign > 0:
                     cand = cert - _OBBT_MARGIN * max(1.0, abs(cert))
                     if cand > lb[i]:
@@ -979,7 +1002,7 @@ def _declared_point(model, struct, u) -> dict[str, np.ndarray]:
     return point
 
 
-def _true_feasible_value(obj_pack, con_packs, u_lb, u_ub, u_init, accept=None):
+def _true_feasible_value(obj_pack, con_packs, u_lb, u_ub, u_init, accept=None, late=None):
     """Find a genuinely feasible incumbent by a local solve of the TRUE problem.
 
     Runs a local NLP solve (SLSQP) of the *exact* (non-relaxed) signomial program
@@ -995,6 +1018,7 @@ def _true_feasible_value(obj_pack, con_packs, u_lb, u_ub, u_init, accept=None):
     small (``1/(x*y) <= 1e-4``) passes it at a point well outside the feasible set.
     A point refused there is polished once with every row divided by its largest
     term, where the local solver's absolute stopping test means the same on each.
+    Once ``late()`` there is no point to find.
     """
     from scipy.optimize import minimize
 
@@ -1047,7 +1071,7 @@ def _true_feasible_value(obj_pack, con_packs, u_lb, u_ub, u_init, accept=None):
     def attempt(start, cons=scipy_cons, polish=True):
         try:
             res = minimize(
-                f,
+                _in_time(f, late),
                 start,
                 jac=gf,
                 method="SLSQP",
@@ -1067,7 +1091,7 @@ def _true_feasible_value(obj_pack, con_packs, u_lb, u_ub, u_init, accept=None):
         return f(u), u
 
     val, u = attempt(u_init)
-    if u is None:
+    if u is None and not (late is not None and late()):
         # Retry from a phase-1 restoration point: on small-feasible-region
         # instances the direct local solve routinely stalls infeasible. The
         # returned incumbent is still independently feasibility-verified above.
@@ -1180,7 +1204,9 @@ def _integer_split_coord(alb, aub, integer_coords):
     return best_j, best_mid
 
 
-def _integer_incumbent(obj_pack, con_packs, alb, aub, integer_coords, u_hint, accept=None):
+def _integer_incumbent(
+    obj_pack, con_packs, alb, aub, integer_coords, u_hint, accept=None, late=None
+):
     """Recover a genuinely integer-feasible incumbent by fixing + local solve.
 
     Each integer coordinate is fixed to an enclosed integer (the one nearest the
@@ -1203,7 +1229,7 @@ def _integer_incumbent(obj_pack, con_packs, alb, aub, integer_coords, u_hint, ac
         val = min(max(val, lo), hi)
         falb[j] = faub[j] = math.log(val)
     start = np.clip(u_hint, falb, faub) if u_hint is not None else 0.5 * (falb + faub)
-    return _true_feasible_value(obj_pack, con_packs, falb, faub, start, accept)
+    return _true_feasible_value(obj_pack, con_packs, falb, faub, start, accept, late)
 
 
 # OBBT effort: the root box is tightened to a fixpoint (secants tighten as the
@@ -1251,11 +1277,14 @@ def solve_signomial_global(
     relaxation exactly (the differential-test reference). Box-only programs are
     untouched by the flag either way.
     """
+    t0 = time.perf_counter()
     struct = classify_signomial_global(model)
     if struct is None:
         return None
 
-    t0 = time.perf_counter()
+    def late() -> bool:
+        return time_limit is not None and time.perf_counter() - t0 > time_limit
+
     sig, log_c, exps = _pack(struct.terms)
     obj_pack = (sig, log_c, exps)
     u_lb0, u_ub0 = struct.u_lb, struct.u_ub
@@ -1308,9 +1337,9 @@ def solve_signomial_global(
         """
         if has_int:
             return _integer_incumbent(
-                obj_pack, con_packs, alb, aub, integer_coords, u_hint, declared_ok
+                obj_pack, con_packs, alb, aub, integer_coords, u_hint, declared_ok, late
             )
-        return _true_feasible_value(obj_pack, con_packs, alb, aub, u_hint, declared_ok)
+        return _true_feasible_value(obj_pack, con_packs, alb, aub, u_hint, declared_ok, late)
 
     def eval_node(alb, aub):
         """Box-only *continuous* rigorous node bound (:func:`_node_lower_bound`),
@@ -1345,7 +1374,9 @@ def solve_signomial_global(
                     return math.inf, None, None, None, False
             if do_obbt:
                 rounds = _OBBT_ROOT_ROUNDS if parent_lb is None else _OBBT_NODE_ROUNDS
-                tightened = _obbt_tighten(obj_pack, relax_packs, alb, aub, incumbent, rounds=rounds)
+                tightened = _obbt_tighten(
+                    obj_pack, relax_packs, alb, aub, incumbent, rounds=rounds, late=late
+                )
                 if tightened is None:
                     if math.isfinite(incumbent):
                         cut = incumbent + _OBBT_MARGIN * max(1.0, abs(incumbent))
@@ -1364,7 +1395,7 @@ def solve_signomial_global(
             alb, aub = rounded
         hint = inc_u if (obbt and inc_u is not None) else None
         lb, u_star = _constrained_node_bound(
-            obj_pack, relax_packs, alb, aub, tighten=obbt, u_hint=hint, u_start=u_start
+            obj_pack, relax_packs, alb, aub, tighten=obbt, u_hint=hint, u_start=u_start, late=late
         )
         if obbt:
             # Certified floor + monotone inheritance (child box ⊆ parent box, so
@@ -1387,6 +1418,8 @@ def solve_signomial_global(
         # the gap close; a valid dual bound holds regardless of finding one).
         rng = np.random.default_rng(0)
         for _ in range(8):
+            if late():
+                break
             start = u_lb0 + rng.random(u_lb0.shape[0]) * (u_ub0 - u_lb0)
             val, u_feas = try_incumbent(u_lb0, u_ub0, start)
             if u_feas is not None:
@@ -1433,7 +1466,7 @@ def solve_signomial_global(
             min_fathomed = min(min_fathomed, lb)
             heap.clear()
             break
-        if time_limit is not None and (time.perf_counter() - t0) > time_limit:
+        if late():
             status = "time_limit"
             limit_open_lb = lb  # this node stays an (unbranched) open leaf
             break

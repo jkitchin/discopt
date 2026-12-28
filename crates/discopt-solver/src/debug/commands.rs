@@ -160,9 +160,7 @@ impl Session {
 
     fn command(&mut self, name: &str, args: &[&str], place: &Place<'_>) -> Result<Reply, String> {
         let whole = |k: usize| -> Result<usize, String> {
-            let word = args.get(k).ok_or("a number is missing")?;
-            word.parse()
-                .map_err(|_| format!("{word:?} is not a whole number"))
+            whole_number(args.get(k).ok_or("a number is missing")?)
         };
         let over = place.name == OVER;
         let flow = |go: Go| Reply::default().go(go);
@@ -189,10 +187,7 @@ impl Session {
             "run" => {
                 let now = self.iter();
                 let n = match args.first().and_then(|w| w.strip_prefix('+')) {
-                    Some(more) => {
-                        let n: Result<usize, _> = more.parse();
-                        now + n.map_err(|_| format!("{more:?} is not a whole number"))?
-                    }
+                    Some(more) => now.saturating_add(whole_number(more)?),
                     None => whole(0)?,
                 };
                 if n <= now && !over && now > 0 {
@@ -320,6 +315,11 @@ impl Session {
             "source" => {
                 let path = args.join(" ");
                 let text = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
+                let file = std::fs::canonicalize(&path).map_err(|e| format!("{path}: {e}"))?;
+                if self.sources.iter().any(|s| s.0 == file) {
+                    return Err(format!("{path} would run itself without an end"));
+                }
+                self.sources.push((file, self.script.len()));
                 let commands = script(&text);
                 let n = commands.len();
                 for c in commands.into_iter().rev() {
@@ -331,7 +331,10 @@ impl Session {
                 let found = self.complete(&args.join(" "));
                 Reply::say([found.join(" ")]).with(json!({"candidates": found}))
             }
-            other => return Err(format!("unknown command: '{other}' (try 'help')")),
+            other => {
+                let other = discopt_core::text::cut(other, 60);
+                return Err(format!("unknown command: '{other}' (try 'help')"));
+            }
         })
     }
 
@@ -393,15 +396,13 @@ impl Session {
                 self.stops.variables.insert(name.clone());
                 format!("break where the search splits {name}")
             }
-            ["del", n] => {
-                let n: usize = n
-                    .parse()
-                    .map_err(|_| format!("{n:?} is not a whole number"))?;
+            ["del", word] => {
+                let n = whole_number(word)?;
                 let had = stops.nodes.remove(&n) | stops.once.remove(&n);
                 if !had {
-                    return Err(format!("no break at iteration {n}"));
+                    return Err(format!("no break at iteration {word}"));
                 }
-                format!("removed break {n}")
+                format!("removed break {word}")
             }
             ["clear", what @ ..] => {
                 let what = what.first().copied().unwrap_or("all");
@@ -425,7 +426,7 @@ impl Session {
                 format!("cleared {what} breakpoints")
             }
             [n] => {
-                let n: usize = (n.parse()).map_err(|_| format!("{n:?}: see 'help break'"))?;
+                let n = whole_number(n).map_err(|_| format!("{n:?}: see 'help break'"))?;
                 stops.nodes.insert(n);
                 format!("break at iteration {n}")
             }
@@ -746,10 +747,7 @@ impl Session {
         let mut at = match (args, hand) {
             ([], Some(h)) => h.node.parent,
             ([], None) => s.nodes.last().map(|n| n.node),
-            ([n], _) => Some(
-                n.parse()
-                    .map_err(|_| format!("{n:?} is not a whole number"))?,
-            ),
+            ([n], _) => Some(whole_number(n)? as u64),
             _ => return Err("usage: print path [N]".into()),
         };
         let mut rows = Vec::new();
@@ -812,9 +810,7 @@ impl Session {
                 return Ok(Reply::say([s.no_nodes().unwrap_or(NO_NODE.into())]))
             }
             [] | ["0"] => s.nodes.len() as u64,
-            [n] => n
-                .parse()
-                .map_err(|_| format!("{n:?} is not a whole number"))?,
+            [n] => whole_number(n)? as u64,
             _ => return Err("usage: print node [N]".into()),
         };
         let node = (s.get(id)).ok_or_else(|| no_such_node(s))?;
@@ -1017,9 +1013,9 @@ impl Session {
         }
         if let Some(w) = s.worst().iter().find(|w| w.column == c) {
             lines.push(Line::new().dim("  so far: ").text(format!(
-                "the furthest in {}, {} away on average where it was among the worst, {} at most",
+                "the furthest in {}, {} where it was among the worst, {} at most",
                 count(w.first, "node"),
-                num(w.mean),
+                w.off(),
                 num(w.most)
             )));
             data["worst_in"] = json!(w.first);
@@ -1124,10 +1120,7 @@ impl Session {
 
     fn diff(&self, args: &[&str]) -> Result<Reply, String> {
         let s = self.search().ok_or("there was no search")?;
-        let number = |w: &str| -> Result<u64, String> {
-            w.parse()
-                .map_err(|_| format!("{w:?} is not a whole number"))
-        };
+        let number = |w: &str| whole_number(w).map(|n| n as u64);
         let last = self.hand().map_or(s.nodes.len() as u64, |h| h.node.id);
         let parent = |id: u64| {
             let live = self.hand().filter(|h| h.node.id == id);
@@ -1373,6 +1366,16 @@ pub(crate) fn find_term(s: &Search, name: &str) -> Result<usize, String> {
             ))
         }
     }
+}
+
+/// The whole number that `word` is. One past the largest count of the platform, which is 2^32
+/// on wasm32, is as good as that count: no search gets there.
+fn whole_number(word: &str) -> Result<usize, String> {
+    word.parse()
+        .or_else(|e: std::num::ParseIntError| match e.kind() {
+            std::num::IntErrorKind::PosOverflow => Ok(usize::MAX),
+            _ => Err(format!("{word:?} is not a whole number")),
+        })
 }
 
 fn more(lines: &mut Vec<Line>, all: usize, shown: usize) {

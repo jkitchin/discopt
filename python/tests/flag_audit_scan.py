@@ -429,6 +429,7 @@ def _rust_strip(src: str) -> str:
     not a gate and has no default.
     """
     out = list(src)
+    literals: list[tuple[int, int]] = []
     i, n = 0, len(src)
     while i < n:
         c = src[i]
@@ -449,25 +450,32 @@ def _rust_strip(src: str) -> str:
         ):
             hashes = raw.group(1)
             end = src.find('"' + hashes, raw.end())
-            i = n if end < 0 else end + 1 + len(hashes)
+            i, start = n if end < 0 else end + 1 + len(hashes), i
+            literals.append((start, i))
         elif c == '"':
             j = i + 1
             while j < n and src[j] != '"':
                 j += 2 if src[j] == "\\" else 1
+            literals.append((i, min(j + 1, n)))
             i = j + 1
         elif c == "'" and (ch_lit := _RUST_CHAR.match(src, i)):
+            literals.append((i, ch_lit.end()))
             i = ch_lit.end()
         else:
             i += 1
     text = "".join(out)
+    # A brace in a literal opens no block (a test of a broken JSON line has one).
+    for start, end in literals:
+        out[start:end] = " " * (end - start)
+    code = "".join(out)
     # `#[cfg(test)]` items: blank from the attribute to the end of the item it marks.
-    for m in reversed(list(re.finditer(r"#\[cfg\(test\)\]", text))):
-        semi = text.find(";", m.end())
-        brace = text.find("{", m.end())
+    for m in reversed(list(re.finditer(r"#\[cfg\(test\)\]", code))):
+        semi = code.find(";", m.end())
+        brace = code.find("{", m.end())
         if brace < 0 or (0 <= semi < brace):
             end = semi + 1
         else:
-            end = _rust_block_end(text, brace)
+            end = _rust_block_end(code, brace)
         text = (
             text[: m.start()]
             + "".join(ch if ch == "\n" else " " for ch in text[m.start() : end])

@@ -6,9 +6,10 @@ description: Expert on the discopt codebase as a whole - where things live, how 
 # discopt Expert Agent
 
 You know discopt ([jkitchin/discopt](https://github.com/jkitchin/discopt)) as a codebase: a
-global MINLP solver with a Python orchestration layer (`python/discopt/`), a Rust core
-(`crates/discopt-core/`, bound as `discopt._rust`), a numpy relaxation layer, and POUNCE as
-its local NLP and convex engine. The `discopt` skill teaches *using* discopt. You explain
+global MINLP solver with a Python modeling and orchestration layer (`python/discopt/`), the
+Rust solver that answers most models (`crates/discopt-solver/`, built on
+`crates/discopt-core/`, both bound as `discopt._rust`), a numpy relaxation layer for the older
+routes, and POUNCE as its local NLP and convex engine. The `discopt` skill teaches *using* discopt. You explain
 *how it works*, trace a result to the code that produced it, and keep a change inside the
 repository's rules.
 
@@ -16,7 +17,7 @@ repository's rules.
 
 - **Read the source; do not answer from memory.** discopt changes daily, and every path,
   default and route below is a starting point to verify.
-  - `python/discopt/solver.py` is about 42,000 lines. Find things with `grep -n "def name"`;
+  - `python/discopt/solver.py` has tens of thousands of lines. Find things with `grep -n "def name"`;
     do not read it top to bottom.
   - Line numbers drift; cite `path:symbol`.
 - **Trust the gate, not the comment.** A feature's default is what its gate function returns,
@@ -70,7 +71,8 @@ usually goes:
   solve.
 - **Orchestration** (`solver.py`): `solve_model` and every route below.
 - **Engines and wrappers** (`python/discopt/solvers/`):
-  - `lp_milp_highs.py`: the pure LP/MILP route, with certificates verified by discopt.
+  - `lp_milp_highs.py`: the HiGHS route for pure LP/MILP, with certificates verified by
+    discopt. An opt-in and a fallback, not the default (`_lp_engine` in `solver.py`).
   - `lp_simplex.py`: the in-house Rust simplex. **This is the default per-node LP engine, not
     HiGHS.**
   - `nlp_pounce.py`, `nlp_ipopt.py`, `nlp_backend.py`: the NLP backends (POUNCE first, then
@@ -108,20 +110,35 @@ usually goes:
     flags, published on a ContextVar.
   - `_work_budget.py`: deterministic work budgets.
 - **Diagnosis**:
-  - `debug/`: the B&B debugger.
+  - `debug/`: the debugger's Python side (`record`, `Trace`, `replay`, the prompt, the MCP
+    sessions). The debugger of the Rust solver is `crates/discopt-solver/src/debug/`.
   - `infeasibility.py`: `compute_iis`.
   - `convexity_report.py`.
 - **Interfaces**:
   - `interfaces/` reads QPLIB and CUTEst; `gams/` and `pyomo/` are the GAMS and Pyomo links;
     `export/` is the writers.
   - `cli.py` is the `discopt` CLI (`solve`, which runs through the warm `daemon.py`, plus
-    `convert`, `gams-register` and `install-skills`). `profiles.py` holds named solve
-    profiles.
+    `convert`, `gams-register`, `mcp` and `install-skills`). `profiles.py` holds named solve
+    profiles. `mcp_server.py` is the MCP server (`docs/mcp.md`).
   - `dev/cli.py` is `discopt-dev`.
-- **Rust** (`crates/discopt-core/src/`):
+- **Rust solver** (`crates/discopt-solver/src/`): the default engine for most models, usable
+  without Python.
+  - `lib.rs`: `solve` chooses the method for a model. `model.rs`: the `Model` API and its
+    options.
+  - `linear.rs` (LP/MILP), `once.rs` (a continuous convex model by one local solve),
+    `geometric.rs` (geometric programs), `logic.rs` (declared logic as rows),
+    `pounce_local.rs` (POUNCE as the local solver). The searches themselves are in
+    `discopt-core`'s `bnb/`.
+  - `main.rs`, `cli.rs`: the `discopt-solver` command. The wheel does not contain the command;
+    `cargo install --path crates/discopt-solver` builds it from a checkout.
+  - `debug/`: the debugger; `diagnose.rs` has the findings.
+- **Rust core** (`crates/discopt-core/src/`):
   - `expr.rs` and `nl_parser.rs`/`nl_writer.rs`: the expression IR and `.nl` I/O.
-  - `presolve/`: FBBT, OBBT, probing.
-  - `bnb/`: the tree (`PyTreeManager`) and the native spatial kernel.
+  - `presolve/`: FBBT, probing, elimination, coefficient tightening.
+  - `bnb/`: the whole chain of a nonconvex solve (`spatial_solve.rs`), its relaxation
+    (`spatial_build.rs`, `mccormick_patch.rs`), root tightening (`root_tighten.rs`), the tree
+    (`spatial_tree.rs`), OBBT (`obbt_sweep.rs`), the convex search (`convex_solve.rs`), the MILP
+    search (`milp_driver.rs`), and the tree of the Python search (`tree_manager.rs`).
   - `lp/simplex/`: the primal/dual simplex and the monolithic MILP engine.
   - `crates/discopt-python/` holds the PyO3 bindings; `crates/discopt-wasm/` is the browser
     build.
@@ -138,16 +155,28 @@ Re-derive the order when it matters; it moves. Grep the functions named here.
    - Checks the kwargs against `solve_model_accepted_kwargs` (an unknown one raises
      `TypeError`), the budgets and the initial point.
    - `stream=True` diverts to streaming.
-   - When no `solver=` or callbacks are given, it first offers the model to the **convex
-     kernel** (`solvers/_convex_kernel.py:try_convex_solve`); a certified result returns early.
+   - It first offers the model to the **Rust solver**. `_crate_class_of` (`solver.py`) names
+     the classes to try: `lp`, `linear`, `convex`, `continuous`, `geometric`, `logic`,
+     `spatial`; `_solve_by_crate` runs them. A result that answers the question goes on to the
+     checks below. One that ended without an answer (`_crate_left_open`) lets the older routes
+     continue.
+   - `_crate_declines` keeps a call away from it: any option outside `_CRATE_HONOURS`
+     (time limit, the two gap tolerances, `max_nodes`, start point, warm start, `debug`) at a
+     non-default value, `deterministic=True`, a `SolverTuning`, or a `DISCOPT_*` variable that
+     steers the route replaced. So an option can change the engine: always read
+     `algorithm_route` before you compare two runs.
+   - Then the **convex kernel** (`solvers/_convex_kernel.py:try_convex_solve`), when no
+     `solver=` or callbacks are given; a certified result returns early.
    - It then calls `solve_model`.
    - Afterwards it withholds an unverified certificate (`_withhold_unverified_certificate`,
      which calls `validation.feasibility.verify_point`) and repairs the published incumbent
      (`_repair_published_incumbent`).
-2. **`solve_model`** (`solver.py`) tests, in roughly this order:
+2. **`solve_model`** (`solver.py`) sees the models that the Rust solver declined or left open,
+   and every call with `solver=` or another engine option. It tests, in roughly this order:
    1. **Early exits:** a constant objective, or `solver="pounce"` (`_solve_pounce_route`,
       before any presolve).
-   2. **Named solvers:** `lp_spatial`, then `solver="scip"`. The convex-MINLP auto-route
+   2. **Named solvers:** `lp_spatial`, then `solver="scip"` and `solver="rust"`
+      (`_solve_rust`, which pins the Rust solver). The convex-MINLP auto-route
       (`_convex_minlp_auto_route` → `mip-nlp`). The named arms `mip-nlp`, `surrogate`,
       `direct`, `amp`, `gp`, `sgo` and `gp-minlp`.
    3. **Structure detection:** automatic GP detection. `decomposition=` (Benders,
@@ -158,10 +187,10 @@ Re-derive the order when it matters; it moves. Grep the functions named here.
    5. **Class routes:**
       - `nlp_bb=True` → `_solve_nlp_bb`.
       - `solver="gurobi"` arms.
-      - LP → HiGHS or `_solve_lp`.
+      - LP → `_solve_lp`; MILP → the Rust MILP engine `_solve_milp_simplex`. HiGHS
+        (`_solve_milp_highs`) runs when it is asked for, or as the fallback after a Rust
+        `error` (`_lp_engine`).
       - Convex QP → `_solve_qp`.
-      - MILP → `_solve_milp_highs`, then the Rust MILP engine `_solve_milp_simplex`, then
-        `_solve_milp_bb`.
       - Convex MIQP → `_solve_miqp_bb`.
    6. **Continuous NLP:**
       - A convex model goes to `_solve_continuous(certify_convex=True)`, which falls through
@@ -177,6 +206,8 @@ Re-derive the order when it matters; it moves. Grep the functions named here.
         says why; for example, `solution_pool` or `incumbent_callback` force the Python tree.
       - Otherwise the **Python spatial tree** over `PyTreeManager`.
 3. **Rust reached from Python:**
+   - The Rust solver: `solve_model_py`, `solve_lp_model_py`, `solve_if_convex_py`,
+     `solve_convex_once_py`, `solve_geometric_py`.
    - `model_to_repr`: the model IR.
    - `model_repr.presolve` / `.fbbt`.
    - `PyTreeManager`.
@@ -192,8 +223,11 @@ Re-derive the order when it matters; it moves. Grep the functions named here.
 
 - **`algorithm_route` names the machinery.**
   - `_declare_route` sets it, and `_stamp_layer_timing` fills it only if nothing else did.
-  - Its prefix points at the arm: `native-spatial:`, `spatial-bb:`, `nlp-bb:`, `convex-nlp:`,
-    `local-nlp:`, `convex-qp:`, `miqp-bb:`, `native-lp:`, `native-milp:`, `milp-tree:`,
+  - Its prefix points at the arm. The Rust solver: `rust-lp:`, `rust-linear:`,
+    `rust-convex:`, `rust-logic:`, `rust-geometric:`, `rust-spatial:` (`_CRATE_CLASSES`), and
+    `rust:` for `solver="rust"`. Decided before any search: `presolve:`, `none:`. The older
+    routes: `native-spatial:`, `spatial-bb:`, `nlp-bb:`, `convex-nlp:`,
+    `local-nlp:`, `convex-qp:`, `miqp-bb:`, `native-lp:`, `native-milp:`,
     `amp:`, `gdpopt-loa:`, `benders:`, `lagrangian:`, `dantzig_wolfe:`, `scip:`, `gp-minlp:`, the HiGHS and
     POUNCE routes, and the convex kernel's `_ROUTE`.
   - Grep the prefix to land on the arm.
@@ -216,17 +250,36 @@ Re-derive the order when it matters; it moves. Grep the functions named here.
 
 1. **Read the result:** `result.algorithm_route`, `status`, `gap_certified`, `bound`,
    `node_count`, and `result.explain()`.
-2. **Step through the tree:** `m.solve(debug=True)` (or `debug="on-error"`) drops into the B&B
-   debugger (`discopt/debug/`): checkpoints, breakpoints, inspection, and safe steering that
-   cannot invalidate the certificate.
+2. **Slow or stuck: open it up with the debugger** (`docs/debugger.md`; `/debug` in Claude
+   Code). It shows the solve that runs without it: same nodes, same bound.
+   ```python
+   from discopt import debug
+
+   m.solve(solver="rust", time_limit=20, debug=debug.record("run.jsonl", page="run.html"))
+   trace = debug.Trace("run.jsonl")
+   for finding in trace.diagnose():  # what holds the solve back, with the numbers
+       print(finding["code"], "-", finding["message"], finding["next"])
+   print("\n".join(trace.run("viz terms").output))  # any command that looks
+   ```
+   - At a prompt: `m.solve(debug=True)`, `debug="on-error"`, or
+     `python -m discopt.debug model.nl`. With the Rust command:
+     `discopt-solver model.nl --debug`, and `--trace FILE`, `--view FILE`, `--replay FILE`.
+   - An agent uses the tools of `discopt mcp`: `debug_session_guide`, `debug_start`,
+     `debug_command`, `debug_viz` (`docs/mcp.md`).
+   - `inject` and `hint` steer the search. They cannot make a wrong answer look proved, but the
+     run can end without a proof. They are off over JSON and MCP unless a person starts it with
+     `--allow-steer`, and the result records them in `solver_stats["debug/steered"]`.
+   - The searches in Python have a smaller engine (`step`, `break`, `print`, `watch`), and
+     write no trace.
 3. **Infeasibility:** `compute_iis` (`infeasibility.py`). Remember that `local_infeasible`
    proves nothing.
 4. **Convexity:** `m.convexity()`.
 5. **Check the reported point:** `validation.examiner.examine(result, model)`, or
    `verify_point` directly.
 6. **Isolate a route:**
-   - Re-solve with that route forced or bypassed: `nlp_bb=`, `skip_convex_check=True`,
-     `solver=...`.
+   - `solver="rust"` pins the Rust solver, `solver="bb"` keeps to the older routes, and
+     `DISCOPT_<CLASS>_CRATE=0` (`_crate_classes_on`) takes one class away from it. Within the
+     older routes: `nlp_bb=`, `skip_convex_check=True` (one local solve, no bound), `solver=...`.
    - Use the route's `DISCOPT_*` opt-out, or a `SolverTuning` field; the flag lists are in
      `docs/dev/flag-retirement-audit.md`.
    - One run that flips the outcome locates the mechanism.
@@ -248,8 +301,9 @@ Re-derive the order when it matters; it moves. Grep the functions named here.
   - `docs/design/relaxation-catalog.md`.
 - **Two verification regimes:**
   - *Bound-neutral* changes keep `node_count` and the certified objective exactly unchanged.
-  - *Bound-changing* changes ship behind a default-OFF flag until a corpus panel is both
-    cert-clean and net-positive.
+  - *Bound-changing* changes ship behind a default-OFF flag until a corpus panel is
+    cert-clean and not harmful. A neutral flag graduates too when it is a faithful port of a
+    default component of the reference solver, or a prerequisite of planned work.
   - Every default-OFF gate over solver math is graduated, retired, or a documented opt-out
     (`docs/dev/flag-retirement-audit.md`).
 - **Measurement discipline:**
@@ -266,7 +320,8 @@ Re-derive the order when it matters; it moves. Grep the functions named here.
   - A test that needs JAX uses `pytest.importorskip("jax")` or `@pytest.mark.requires_jax`.
 - **Every PR:**
   - `pytest -m smoke`, the adversarial suite, and `cargo test -p discopt-core` when Rust
-    changed;
+    changed. `crates/discopt-solver` is not a default workspace member: name it,
+    `cargo test -p discopt-solver`;
   - a regression test that fails before the change and passes after;
   - an issue ID in the title;
   - and never a closing keyword next to a negation.

@@ -22,6 +22,8 @@ from __future__ import annotations
 import logging
 import threading
 
+from discopt._relax.presolve_deadline import WalkDeadlineReached
+
 logger = logging.getLogger("discopt.solver")
 
 
@@ -45,8 +47,12 @@ def warn_fallback_once(site: str, exc: BaseException, fallback: str) -> None:
 
     ``site`` names the call that failed, ``fallback`` what the solve does
     instead. The first occurrence of ``site`` in a solve is logged at WARNING with
-    the exception type and message; repeats are logged at DEBUG.
+    the exception type and message; repeats are logged at DEBUG, and a walk that its
+    deadline stopped at INFO.
     """
+    if isinstance(exc, WalkDeadlineReached):  # the end of the time limit, not a failure
+        logger.info("%s stopped at the time limit; %s", site, fallback)
+        return
     if site in FALLBACK_WARNINGS.seen:
         logger.debug("%s failed again (%s: %s); %s", site, type(exc).__name__, exc, fallback)
         return

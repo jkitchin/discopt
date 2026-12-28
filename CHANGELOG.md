@@ -12,6 +12,10 @@ The release procedure that produces these entries is documented in
 
 ### Added
 
+- **discopt as a solver of the Rust modeling library [oximo](https://crates.io/crates/oximo) (#2948).** The crate
+  `crates/oximo-discopt` has oximo's `Solver`, `PersistentSolver` and `InfeasibilityDiagnosis` over the Rust
+  solver, with nonlinear rows, SOS, cones, indicators, GDP, multipliers and solution pools. No Python is
+  involved. `docs/oximo.md` goes through six examples.
 - **A debugger for the Rust solver, for people, programs and agents (#2933).** `discopt-solver model.nl
   --debug`, `m.solve(debug=True)` and `debug.attach()` pause its searches (nonconvex, convex and
   mixed-integer linear) at each stage of a node, with breakpoints, conditions and `goto` a node. The
@@ -182,6 +186,52 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **What random models through oximo found in the solvers (#2948).** Checked against SCIP, HiGHS and sampled points:
+  - *Wrong answers.* A row off by 2.6 passed the check of a point next to the end of a root's domain, in Rust and in
+    Python, where a model was certified at 2.2345 and its best value is 1.0599. The presolve of a MILP could list a row
+    twice for a column and give a reduced cost the wrong sign: 8.398 for 7.804. Cuts and integer rows were rounded on
+    columns with bounds around 1e9: 452 for 430.
+  - A whole power over an interval with 0 inside has its own range, `[0, 81]` for `x^4` over `[-2, 3]`, and no longer that
+    of the product, `[-54, 81]`. `DISCOPT_POWER_RANGE=0` gives the older range.
+  - Multipliers were wrong at a kink such as that of `|x|`, and where the active constraints depend on each other.
+  - `solve_pool` keeps its time limit for all of its solves together, and presolve no longer looks at each pair of
+    columns of a long row (8,000 columns: over 10 s, now 0.05 s).
+- **An option that the algorithm you name does not read is reported (#2949).** With `solver=`, `decomposition=` or
+  `gdp_method=` many options were dropped in silence: about 30 with `solver="rust"`, 40 with `"scip"`, and as many with
+  `"direct"`, `"surrogate"`, `"amp"`, `"gp"`, `"gp-minlp"` and `"sgo"`. A warning now names each one that was set.
+  `solver="gurobi"` with `nlp_bb=True` or `decomposition=` names two algorithms and is an error.
+- **`nlp_solver="simplex"` on a nonlinear model asked for `cyipopt`.** The simplex method solves only the linear programs, so
+  POUNCE solves the nonlinear ones, as by default. `nlp_solver="cyipopt"` in branch and bound was read as POUNCE.
+- **`SolveResult.root_time` is there for models that the Rust solver takes**, and with `solver="rust"` `root_bound` and
+  `root_gap` are too. In Rust it is `Solution::root_time`.
+- **Wide models with a few quadratic terms on a busy machine.** A look at the curvature of the objective took the eigenvalues of
+  the matrix of all variables, also of those without a quadratic term. With several processes on the same cores, a model with
+  1,200 linear columns took 34 s of an 8 s limit; it takes 0.9 s now.
+- **Variables without bounds in the Rust solver.** Found with the debugger and by comparing 2,200 random models:
+  - *Wrong answers.* `min x` with `0.2 x^4 >= 1` was certified at -1e14 by `discopt-solver`: the marker of an open side,
+    1e20, was multiplied like a number. A convex mixed-integer model without a least value was certified at its first point.
+    A small linear model was certified at -19.922 where the optimum is -19.963: the presolve of a MILP rounded
+    `coefficient * bound` when it summed up a row, and not when the bound moved. That could happen with bounds from 1e12 on,
+    also explicit ones. The bound of a node from its objective and the learned conflicts had the same rounding.
+  - A variable declared without bounds in Python has 9.999e19 as its bound, and the solver took that for a side of its
+    box. The rules for open boxes did not apply, so `Model.solve()` was weaker than `discopt-solver` on the same model as a file.
+  - Such a box was split in its middle, at 5e19, where no relaxation says anything. The split now moves out from the
+    relaxation's point.
+  - A reduced cost of 1e-19 where rows cancel took the bound away from the root's linear programs. The dual is now rounded
+    first, at no cost.
+  - A convex model with a free variable often had no cuts, and so no bound. The points as good as the first one now get a box.
+  - A search whose best point is past every bound it could prove ends as `unresolved`, not at the time limit.
+  - `DISCOPT_OPEN_DEFAULT_BOUNDS=0` and `DISCOPT_LEVEL_BOX=0` turn the second and the fifth of these off.
+
+  Of 400 MINLPLib models with an open side, `Model.solve()` proves 252 in 3 s where it proved 209, and none of the values or bounds was wrong.
+- **What an adversarial round found in the debugger.** Names with control characters in a model reached the terminal
+  as they were. In the Python debugger, malformed JSON lines could end the solve. The MCP sessions took lines of any length,
+  and `diagnose` could give an average distance of `nan`. All are fixed, with a test each.
+- **`cut_callback` on a convex mixed-integer model was never called**, nor was `node_callback` on one with a quadratic objective
+  and linear rows. Such a model took an engine without these callbacks and passed them over in silence. It now goes to
+  one that calls them.
+- **`solver="rust"` with `dm.custom` or `dm.external`** says that these are Python functions, which it cannot take, and no
+  longer ends with a `TypeError`.
 - **Defects found by adversarial testing of the whole package.**
   - *Robust optimisation.* A singular `Sigma` got a tiny direction of risk that it does not have, about 1e-8 of
     its size, and a robust row that is tight without risk was then certified infeasible. The factor now has the rank of
@@ -263,6 +313,32 @@ The release procedure that produces these entries is documented in
     answer does not depend.
   - *Declared blocks.* `set_block` was passed over in silence for a continuous model whose rows are all scalar:
     the Rust solver answered it, whose local solve takes no blocks. Such a model keeps the route that uses them.
+  - *Points at the edge of a function's domain* (wrong certified answers). A point where `log(u)` or `sqrt(u)` has `u`
+    near 0 could miss its row by any amount and pass: the row was held to the steep slope there. One that misses
+    `sqrt(u)*x + 0.3*y >= 2.26` by 2.6 was certified. Such a row is now also checked over the points near by.
+- **Solves whose bound stood still on small models (#2942, #2943).**
+  - *Functions that leave their domain.* With `log(x + y + 4)` and `x`, `y` in `[-3, 3]` some box always reaches past the
+    edge of the logarithm, where the relaxation said nothing, so the bound never moved. A function is now relaxed over the part of its argument
+    where it has a value, on every route. Of 260 random models the default certifies 254 instead of 243 in 2 s, and
+    `lp_spatial=True` 60 of 60 instead of 47. `DISCOPT_DOMAIN_CLIP=0` gives the older behaviour.
+  - *Products of shifted variables.* `lp_spatial=True` stopped after four nodes with `feasible` on `(z0 - 10)*(z1 - 10)`,
+    because it found no variable to branch on. It now branches until a node is settled, and says which limit stopped it.
+  - *`solver="amp"`* had no refinement for such products, and none for rows that are convex only where they have a value. It now certifies
+    32 instead of 25 of the 74 models in the repository in 8 s, and 21 instead of 3 of 48 random ones in 6 s.
+    `DISCOPT_AFFINE_PRODUCT_PARTITION=0` turns the refinement of products off.
+- **Every way of solving a model keeps `time_limit`.** Of 195 runs of 43 methods on models that take longer than their
+  limit, 17 returned more than 1.6 s after a limit of 1 s, the latest after 41 s. Of 2,360 runs at eight
+  limits from 0.1 to 12 s one still did, by 0.03 s, and its cause is fixed as well. The presolve of the Rust MILP engine
+  took 1.7 s for 300 dense rows of 3,000 columns, so that `milp_backend="native"` was late from the second solve of a process on.
+  It takes 0.02 s now.
+  - Dense models (`exp(A @ x)`, `x @ Q @ x` with hundreds of columns) kept every method busy with their derivatives or their
+    matrices. Several are now solved where they only ended late: a convex QP with 2,500 columns in 19 s, two matrices of
+    600 rows in 4 s.
+  - `solver="amp"`, `"direct"`, `"sgo"`, `"mip-nlp"`, `gdp_method="enumerate"` and the multi-objective methods looked at the clock
+    between steps that could take many times the limit. An engine that starts late gets the time that is left, not the whole limit.
+  - A solve whose time ends in the set-up returns `time_limit` without a point.
+  - `solver="amp"`, `solver="mip-nlp"` and `presolve=False` ended in `RecursionError` on a nonconvex model with a row
+    `A @ x <= b` of about 1,000 columns or more. They solve it now.
 - **Nonconvex models that the Rust crate left open and the earlier route proved (#2925).** Of 24 such MINLPLib models
   20 are certified again at 30 s, and 1 was before. Models with a variable that has no bound got no lower bound at all, proofs were
   withdrawn because a point used up the row tolerance, and a constant objective, which asks for a point only, was searched
@@ -276,6 +352,11 @@ The release procedure that produces these entries is documented in
   arithmetic. A miss that the rounding of a decimal in the model explains is still allowed:
   `0.4*x >= 240000, x <= 600000` stays `optimal`. No model of MINLPLib is affected. The LP route
   reports `unknown` or `feasible` for a point that is refused, no longer `error`.
+- **Integer QPs far from the origin are certified again with a newer POUNCE.** Rows such as
+  `y - c <= 0.1*(z - d)` with `c` and `d` near 1e5 were moved to the origin with the rounding of their
+  constants, about 1e-12. That left nothing of a node where the row holds with equality. A POUNCE from its
+  `main` branch says so, and the search ended without a proof (`meanvarx`, moved by 1e5). The rows are now
+  read off the model at the new origin, as its objective was.
 - **A longer `time_limit` no longer leads `heatexch_gen2` to a worse point (#2928).** The spatial search in
   Rust gave its local solves and its searches near the best point a share of the time left, so another
   limit, or a slower machine, was another search. Their budgets are now counted in work.

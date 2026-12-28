@@ -12,6 +12,7 @@
 //! `two_product`), `f64 - CDouble` is computed as `(-b) + a`, and so on. Do not
 //! "simplify" any of these; the replay tests in `core.rs` fail if the bits change.
 
+use super::transformed_lp::highs_drops;
 use std::cmp::Ordering;
 use std::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 
@@ -42,7 +43,7 @@ fn split(a: f64) -> (f64, f64) {
 }
 
 #[inline(always)]
-fn two_product(a: f64, b: f64) -> (f64, f64) {
+pub(super) fn two_product(a: f64, b: f64) -> (f64, f64) {
     let x = a * b;
     let (a1, a2) = split(a);
     let (b1, b2) = split(b);
@@ -50,7 +51,44 @@ fn two_product(a: f64, b: f64) -> (f64, f64) {
     (x, y)
 }
 
+/// A rounding error up to this is dropped, as HiGHS drops every one; a larger one is kept.
+/// It is far inside every feasibility tolerance, also after a cut has been scaled up.
+///
+/// **Deliberate deviation from HiGHS**, which forms every product in `f64` and hands each
+/// right-hand side on as an `f64`. A cut is derived on columns shifted by their bounds, and
+/// the shift enters the right-hand side as `coefficient * bound`. With a bound near `1e9`
+/// that rounds by `1e-7`, and the error stays when the shift is taken back, at points where
+/// every column is small. On a 7-column model a tableau cut came out `6.4e-7` too strong,
+/// scaling and rounding made that a whole unit, and the solve certified 452 against an
+/// optimum of 430 (`large_bounds` checks the cuts, `large_bounds_keep_the_optimum` in
+/// `discopt-solver` the model).
+pub const ROUNDING_DROPPED: f64 = f64::EPSILON * EXACT_ABOVE;
+
+/// Below this magnitude an `f64`'s rounding is at most [`ROUNDING_DROPPED`].
+const EXACT_ABOVE: f64 = 4096.0;
+
 impl CDouble {
+    /// `a * b`: exact where the product's rounding can matter, HiGHS's `f64` product below
+    /// ([`EXACT_ABOVE`]), so the port's bits are HiGHS's wherever the difference is nil.
+    #[inline(always)]
+    pub fn prod(a: f64, b: f64) -> Self {
+        let p = a * b;
+        if p.abs() <= EXACT_ABOVE || !p.is_finite() || highs_drops() {
+            return CDouble::new(p);
+        }
+        let (hi, lo) = two_product(a, b);
+        CDouble { hi, lo }
+    }
+    /// The value handed from one stage of the cut generation to the next: rounded to `f64`,
+    /// as HiGHS does, where the rounding is nil ([`EXACT_ABOVE`]).
+    pub fn handed_on(self) -> Self {
+        let v = self.to_f64();
+        if v.abs() <= EXACT_ABOVE || highs_drops() {
+            CDouble::new(v)
+        } else {
+            self
+        }
+    }
     /// `HighsCDouble(double)`.
     #[inline(always)]
     pub const fn new(v: f64) -> Self {

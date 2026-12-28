@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/discopt-core", "crates/discopt-python", "crates/discopt-solver"]
+members = ["crates/discopt-core", "crates/discopt-python", "crates/discopt-solver", "crates/oximo-discopt"]
 # `cargo build` at the root leaves `discopt-solver` out, which saves building POUNCE. The wheel
 # has it: `[tool.maturin] features` in pyproject.toml turns on discopt-python's `solver`.
 default-members = ["crates/discopt-core", "crates/discopt-python"]

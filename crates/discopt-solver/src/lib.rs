@@ -252,7 +252,9 @@ fn convex_only(
     };
     let watching = clock::watch(opts.interrupt.clone());
     let own = with_numbers(&vec![0.0; summed.added], opts.clone());
+    let reading = poly::until(prove_by);
     let answer = if_convex(model, &own, prove_by, deadline, how);
+    drop(reading);
     let interrupted = clock::raised();
     drop(watching);
     let mut answer = match answer {
@@ -528,6 +530,7 @@ fn unstarted(model: &ModelRepr, opts: &SolveOptions) -> Solution {
         local_improvements: 0,
         local_iterations: 0,
         root_bound: None,
+        root_at: None,
         infeasible_how: None,
         refuted: None,
     }
@@ -553,6 +556,7 @@ fn search(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRefus
 /// [`search`] by the first method that takes the model.
 fn by_method(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRefusal> {
     let started = Instant::now();
+    let _until = poly::until(opts.time_limit.and_then(|t| started.checked_add(t)));
     // What the other methods make of such a model may take all of the time.
     let spare = some_point(model, opts);
     let mut found = search_methods(model, &remaining(opts, started));
@@ -1089,7 +1093,9 @@ fn spatial(
     let mut opts = opts.clone();
     let smaller = closed_sides(model, &opts).map(|found| on_box(model, &found, &mut opts.start));
     let model = smaller.as_ref().unwrap_or(model);
-    let half = symmetry::halved(model, opts.time_limit.and_then(|t| started.checked_add(t)));
+    // The search needs the time more.
+    let share = opts.time_limit.and_then(|t| started.checked_add(t / 10));
+    let half = symmetry::halved(model, share);
     let mut own = remaining(&opts, started);
     let Some(half) = half else {
         return solve_spatial_with(model, &own, Some(local));
@@ -1251,6 +1257,47 @@ mod tests {
         }
     }
 
+    /// Every method says when it knew the bound of its root, and none after its end.
+    #[test]
+    fn the_time_of_the_root_is_known() {
+        let sin = |x: Var| (3.0 * x).sin();
+        for (method, integer, curved, wavy) in [
+            (SolveMethod::Linear, false, 0.0, 0.0),
+            (SolveMethod::Linear, true, 0.0, 0.0),
+            (SolveMethod::Convex, false, 1.0, 0.0),
+            (SolveMethod::Convex, true, 1.0, 0.0),
+            (SolveMethod::Spatial, false, 0.0, 1.0),
+            (SolveMethod::Spatial, true, 0.0, 1.0),
+        ] {
+            let mut m = Model::new();
+            let kind = match integer {
+                true => VarType::Integer,
+                false => VarType::Continuous,
+            };
+            let x = m.add_var(kind, -5.0, 5.0).unwrap();
+            let y = m.add_var(VarType::Continuous, -5.0, 5.0).unwrap();
+            m.add_constraint(0.7, x + 2.0 * y, 3.4).unwrap();
+            let e = match (curved, wavy) {
+                (0.0, 0.0) => x + y,
+                (0.0, _) => sin(x) * y,
+                _ => (x - 0.4) * (x - 0.4) + y.exp(),
+            };
+            m.set_objective(ObjectiveSense::Minimize, e).unwrap();
+            let model = crate::kept::Kept::of(&m, None).split().0;
+            let began = Instant::now();
+            let mut s = solve(&model, &SolveOptions::default()).unwrap();
+            let all = began.elapsed();
+            assert_eq!((s.method, s.status), (method, SolveStatus::Optimal));
+            let time = s.root_time(began).expect("a bound of the root");
+            assert!(
+                time <= all,
+                "{method:?}, integers {integer}: {time:?} of {all:?}"
+            );
+            s.root_bound = None; // as when a proof is withdrawn
+            assert_eq!(s.root_time(began), None);
+        }
+    }
+
     /// The point needs no tolerance, so the method that says there is none has a defect.
     #[test]
     #[cfg(debug_assertions)]
@@ -1363,6 +1410,7 @@ mod tests {
             local_improvements: 0,
             local_iterations: 0,
             root_bound: None,
+            root_at: None,
             infeasible_how: None,
             refuted: None,
             solutions: usize::from(objective.is_some()),

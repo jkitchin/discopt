@@ -6,6 +6,7 @@ import os
 import shlex
 import shutil
 import subprocess
+import time
 import warnings
 from pathlib import Path
 from types import SimpleNamespace
@@ -921,7 +922,9 @@ def test_solve_amp_convex_model_delegates_to_continuous_solver(monkeypatch):
     m.minimize((x - 0.25) ** 2)
     captured = {}
 
-    monkeypatch.setattr(convexity_mod, "classify_model", lambda model, use_certificate: (True, {}))
+    monkeypatch.setattr(
+        convexity_mod, "classify_model", lambda model, use_certificate, deadline: (True, {})
+    )
 
     def fake_solve_continuous(
         model,
@@ -2337,6 +2340,53 @@ def test_build_fixed_integer_bounds_clamps_to_integer_domain():
     assert nlp_ub[0] == pytest.approx(2.0)
 
 
+def test_select_best_nlp_candidate_respects_deadline(monkeypatch):
+    """Candidate NLP retries should stop when the remaining wall-clock budget is exhausted."""
+    from discopt.solvers import amp as amp_mod
+
+    remaining_limits = []
+    fake_clock = iter([0.0, 0.4, 0.7])
+
+    monkeypatch.setattr(amp_mod.time, "perf_counter", lambda: next(fake_clock))
+    monkeypatch.setattr(
+        amp_mod,
+        "_solve_nlp_subproblem",
+        lambda evaluator, x0, lb, ub, nlp_solver, time_limit=None: (
+            remaining_limits.append(time_limit) or (np.asarray(x0, dtype=np.float64), 1.0)
+        ),
+    )
+    monkeypatch.setattr(
+        amp_mod,
+        "_check_constraints_with_evaluator",
+        lambda *args, **kwargs: True,
+    )
+
+    m = _make_circle()
+    candidates = [
+        np.array([1.0, 1.0], dtype=np.float64),
+        np.array([0.9, 1.1], dtype=np.float64),
+        np.array([0.8, 1.2], dtype=np.float64),
+    ]
+
+    x_best, obj_best = amp_mod._select_best_nlp_candidate(
+        candidates,
+        m,
+        evaluator=SimpleNamespace(n_constraints=0),
+        flat_lb=np.array([0.0, 0.0], dtype=np.float64),
+        flat_ub=np.array([2.0, 2.0], dtype=np.float64),
+        constraint_lb=np.array([], dtype=np.float64),
+        constraint_ub=np.array([], dtype=np.float64),
+        nlp_solver="ipm",
+        deadline=0.6,
+    )
+
+    assert x_best is not None
+    assert obj_best == pytest.approx(1.0)
+    assert len(remaining_limits) == 2
+    assert remaining_limits[0] == pytest.approx(0.6)
+    assert remaining_limits[1] == pytest.approx(0.2)
+
+
 def test_best_nlp_candidate_chooses_lowest_feasible_objective(monkeypatch):
     """Integer rounding fallback should keep the best feasible NLP candidate."""
     from discopt.solvers import amp as amp_mod
@@ -2378,7 +2428,7 @@ def test_best_nlp_candidate_chooses_lowest_feasible_objective(monkeypatch):
     best_x, best_obj = amp_mod._solve_best_nlp_candidate(
         np.array([0.3], dtype=np.float64),
         m,
-        evaluator=object(),
+        evaluator=SimpleNamespace(n_constraints=0),
         flat_lb=np.array([0.0], dtype=np.float64),
         flat_ub=np.array([2.0], dtype=np.float64),
         constraint_lb=np.array([], dtype=np.float64),
@@ -2495,7 +2545,7 @@ def test_best_nlp_candidate_rejects_noninteger_nlp_return(monkeypatch):
     best_x, best_obj = amp_mod._solve_best_nlp_candidate(
         np.array([1.0], dtype=np.float64),
         m,
-        evaluator=object(),
+        evaluator=SimpleNamespace(n_constraints=0),
         flat_lb=np.array([0.0], dtype=np.float64),
         flat_ub=np.array([2.0], dtype=np.float64),
         constraint_lb=np.array([], dtype=np.float64),
@@ -2749,8 +2799,9 @@ def test_oa_cut_recovery_drops_oldest_half(monkeypatch):
         convhull_ebd=False,
         convhull_ebd_encoding="gray",
         bound_override=None,
+        abort_deadline=None,
     ):
-        del model, terms, disc_state, incumbent, bound_override
+        del model, terms, disc_state, incumbent, bound_override, abort_deadline
         assert convhull_formulation == "disaggregated"
         assert convhull_ebd is False
         assert convhull_ebd_encoding == "gray"
@@ -2838,6 +2889,7 @@ def test_oa_cut_generation_receives_convex_constraint_mask(monkeypatch):
     m.subject_to(x[0] ** 2 - x[1] >= 0.0)
     m.minimize(x[0] + x[1])
 
+    begun = time.perf_counter()
     result = m.solve(
         solver="amp",
         apply_partitioning=False,
@@ -2848,9 +2900,12 @@ def test_oa_cut_generation_receives_convex_constraint_mask(monkeypatch):
     )
 
     assert result.status in ("optimal", "feasible")
-    assert classify_calls == [{"use_certificate": True}]
-    assert recorded_masks == [[True, False]]
-    assert recorded_reasons == [[None, "opposite_curvature_for_direct_oa"]]
+    # The limit of the solve is that of the convexity test too.
+    assert begun < classify_calls[0].pop("deadline") <= time.perf_counter() + 5
+    assert classify_calls == [{"use_certificate": True, "on_domain": True}]
+    # Once at the MILP's point and once at the incumbent.
+    assert recorded_masks == [[True, False]] * 2
+    assert recorded_reasons == [[None, "opposite_curvature_for_direct_oa"]] * 2
 
 
 def test_amp_oa_classification_uses_tightened_bounds_for_reciprocal_rows(monkeypatch):
@@ -2909,7 +2964,7 @@ def test_amp_oa_classification_uses_tightened_bounds_for_reciprocal_rows(monkeyp
     )
 
     assert result.status in ("optimal", "feasible")
-    assert recorded_masks == [[True, True, False]]
+    assert recorded_masks == [[True, True, False]] * 2
 
 
 def _unwrap_minlptests_case(case):
@@ -3736,17 +3791,18 @@ def test_amp_appends_alphabb_cut_for_issue_63_quadratic(monkeypatch):
     )
 
     assert result.status in ("optimal", "feasible")
-    assert len(captured_cuts) == 1
-    coeffs, rhs = captured_cuts[0]
-    assert np.linalg.norm(coeffs) > 1e-12
-    assert np.isfinite(rhs)
+    # The tangent of the objective, which is convex for z >= 0, has a column for its value.
+    # Its point is both the MILP's and the incumbent, and it is there once.
+    assert sorted(len(coeffs) for coeffs, _ in captured_cuts) == [3, 4]
+    for coeffs, rhs in captured_cuts:
+        assert np.linalg.norm(coeffs) > 1e-12
+        assert np.isfinite(rhs)
 
 
 @pytest.mark.memory_heavy
 def test_amp_keeps_direct_oa_when_alphabb_generation_fails(monkeypatch):
     """Alpha-BB failures should not suppress already generated convex OA cuts."""
     import discopt._relax.cutting_planes as cutting_planes
-    from discopt._relax.cutting_planes import LinearCut
     from discopt._relax.milp_relaxation import MilpRelaxationResult
     from discopt.solvers import amp as amp_mod
 
@@ -3771,13 +3827,6 @@ def test_amp_keeps_direct_oa_when_alphabb_generation_fails(monkeypatch):
         "_solve_best_nlp_candidate",
         lambda *args, **kwargs: (np.array([1.0], dtype=np.float64), 1.0),
     )
-    monkeypatch.setattr(
-        cutting_planes,
-        "generate_oa_cuts_from_evaluator",
-        lambda *args, **kwargs: [
-            LinearCut(coeffs=np.array([1.0], dtype=np.float64), rhs=2.0, sense="<=")
-        ],
-    )
 
     def fail_alphabb(*args, **kwargs):
         del args, kwargs
@@ -3797,7 +3846,7 @@ def test_amp_keeps_direct_oa_when_alphabb_generation_fails(monkeypatch):
 
     m = Model("direct_oa_survives_alphabb_failure")
     x = m.continuous("x", lb=0.0, ub=2.0)
-    m.subject_to(x <= 2.0)
+    m.subject_to(x**2 <= 4.0)  # AMP keeps the tangents of rows that are not linear
     m.minimize(x)
 
     result = m.solve(
@@ -3811,9 +3860,9 @@ def test_amp_keeps_direct_oa_when_alphabb_generation_fails(monkeypatch):
 
     assert result.status in ("optimal", "feasible")
     assert len(captured_cuts) == 1
-    coeffs, rhs = captured_cuts[0]
-    np.testing.assert_allclose(coeffs, np.array([1.0], dtype=np.float64))
-    assert rhs == pytest.approx(2.0)
+    coeffs, rhs = captured_cuts[0]  # the tangent at x = 1
+    np.testing.assert_allclose(coeffs, np.array([2.0], dtype=np.float64))
+    assert rhs == pytest.approx(5.0)
 
 
 @pytest.mark.memory_heavy

@@ -274,6 +274,7 @@ def _faked(monkeypatch, **changes):
         "objective": 1.25,
         "bound": 1.25,
         "root_bound": 1.0,
+        "root_time_s": 0.0,
         "nodes": 1,
         "local_calls": 0,
         "rejected_points": 0,

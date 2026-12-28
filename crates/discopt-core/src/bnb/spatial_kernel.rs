@@ -346,7 +346,8 @@ pub(super) fn merged_form(cols: &[usize], coeffs: &[f64]) -> Vec<(usize, f64)> {
 /// feasible point satisfies every fixed row. Each bound is widened outward by `1e-9
 /// (1 + |bound|)` for the rounding of `lam * rhs`, plus `|lam|` times the tolerance a
 /// point may miss the row by (#2826, `propagation_tol`), and a multiple is accepted only
-/// when every ratio agrees to `1e-12` relative. Returns how many terms got a range.
+/// when every ratio agrees to `1e-12` relative. An operand that is also the argument of an
+/// atom has the range of the atom's domain (#2942). Returns how many terms got a range.
 pub fn attach_form_row_ranges(spec: &mut SpatialKernelSpec) -> usize {
     use std::collections::HashMap;
     let mut by_cols: HashMap<Vec<usize>, Vec<(Vec<f64>, f64)>> = HashMap::new();
@@ -357,6 +358,18 @@ pub fn attach_form_row_ranges(spec: &mut SpatialKernelSpec) -> usize {
         }
         let (cols, coeffs): (Vec<usize>, Vec<f64>) = m.into_iter().unzip();
         by_cols.entry(cols).or_default().push((coeffs, fr.rhs));
+    }
+    // The arguments of atoms with a domain, which no point leaves by any tolerance: at an end
+    // of 0 the product with an open factor (`t log t`) has a bound, and just past it none.
+    type Argument = (Vec<f64>, f64, (f64, f64));
+    let mut arguments: HashMap<Vec<usize>, Vec<Argument>> = HashMap::new();
+    for t in &spec.uni_terms {
+        let domain = t.atom.domain();
+        if domain != mc::NO_FORM_RANGE && mc::domain_clip_enabled() {
+            let (cols, coeffs) = merged_form(&t.cols, &t.coeffs).into_iter().unzip();
+            let own = arguments.entry(cols).or_default();
+            own.push((coeffs, t.cst, domain));
+        }
     }
     let row_tol = crate::bnb::spatial_propagate::propagation_tol();
     let mut n_attached = 0usize;
@@ -372,11 +385,8 @@ pub fn attach_form_row_ranges(spec: &mut SpatialKernelSpec) -> usize {
                 continue;
             }
             let (fcols, fco): (Vec<usize>, Vec<f64>) = m.into_iter().unzip();
-            let Some(rows) = by_cols.get(&fcols) else {
-                continue;
-            };
             let (mut lo, mut hi) = mc::NO_FORM_RANGE;
-            for (rco, rhs) in rows {
+            for (rco, rhs) in by_cols.get(&fcols).into_iter().flatten() {
                 let lam = fco[0] / rco[0];
                 if !lam.is_finite() || lam == 0.0 {
                     continue;
@@ -396,6 +406,11 @@ pub fn attach_form_row_ranges(spec: &mut SpatialKernelSpec) -> usize {
                     hi = hi.min(bound + slack);
                 } else {
                     lo = lo.max(bound - slack);
+                }
+            }
+            for (own, c, (least, most)) in arguments.get(&fcols).into_iter().flatten() {
+                if (own, *c) == (&fco, cst) {
+                    (lo, hi) = (lo.max(*least), hi.min(*most));
                 }
             }
             ranges[side] = (lo, hi);
@@ -447,9 +462,22 @@ impl UniTerm {
                 .sum::<f64>()
     }
 
-    /// The base form's interval over the box (outward rounded).
+    /// The base form's interval over the box (outward rounded), less what lies outside the
+    /// domain of the atom ([`mc::Univariate::domain`]). All of it where nothing is left: that such a
+    /// box is empty is for the domain's own rows to say. Of a box that only touches the edge the
+    /// edge is left, `[0, 0]` for `log` over `[-1, 0]`, where the atom may have no value: the
+    /// callers leave out a bound or a row that is not finite.
+    ///
+    /// The box of `x0` and `x1` cannot follow the line `x0 + x1 + 4 = 0`, so boxes on it reach
+    /// past the edge of `log(x0 + x1 + 4)` however small they are. The atom said nothing
+    /// there, and the bound stood still (#2942).
     pub fn t_interval(&self, lo: &[f64], hi: &[f64]) -> (f64, f64) {
-        mc::affine_form_interval(&self.cols, &self.coeffs, self.cst, lo, hi)
+        let (l, h) = mc::affine_form_interval(&self.cols, &self.coeffs, self.cst, lo, hi);
+        let (least, most) = self.atom.domain();
+        if (l < least || h > most) && l <= most && h >= least && mc::domain_clip_enabled() {
+            return (l.max(least), h.min(most));
+        }
+        (l, h)
     }
 
     /// `atom(t)` at the point `x`; `None` where it is not finite. A base form a
@@ -1214,8 +1242,8 @@ fn assemble_lp_rows(
 
     // Full column bounds: structural (l/u) then slacks. Slack upper bounds are
     // FINITE, derived from row min-activity: `s_r = b_r − (A x)_r <= b_r − min_r`
-    // with `min_r = Σ_j min(a_rj l_j, a_rj u_j)` finite because every structural
-    // bound is. This is load-bearing for certification (quality ratchet,
+    // with `min_r = Σ_j min(a_rj l_j, a_rj u_j)`, wherever every structural bound of
+    // the row is. This is load-bearing for certification (quality ratchet,
     // 2026-07-19): the Neumaier–Shcherbina evaluation returns `None` whenever a
     // nonzero reduced cost meets an infinite (`>= 1e20`) bound, and slacks at
     // `1e20` made a roundoff-level `rc = −y_r ≈ −1e−13` on ANY slack kill the
@@ -1228,11 +1256,7 @@ fn assemble_lp_rows(
         let mut min_act = 0.0f64;
         let mut act_mag = 0.0f64;
         for (c, v) in rc.iter().zip(rcoef.iter()) {
-            let term = if *v > 0.0 {
-                v * lfull[*c]
-            } else {
-                v * ufull[*c]
-            };
+            let term = mc::least_term(*v, lfull[*c], ufull[*c]);
             min_act += term;
             act_mag += mc::bounded_mag(term);
         }
@@ -3293,6 +3317,35 @@ mod tests {
         assert!(lp.l[3] <= -1e20 && lp.u[3] >= 1e20);
     }
 
+    /// `1e20` is no bound, and `1e-6 * 1e20` no activity: a cap of 1e14 on the slack of
+    /// `1e-6 x <= 3` cuts off every `x < -1e20`, which the box holds.
+    #[test]
+    fn a_row_over_an_open_column_leaves_its_slack_open() {
+        let spec = SpatialKernelSpec {
+            n_cols: 1,
+            n_orig: 1,
+            c: vec![1.0],
+            integrality: vec![false],
+            global_lo: vec![-1e20],
+            global_hi: vec![5.0],
+            blf_terms: vec![],
+            uni_terms: vec![],
+            ..pole_chain_spec()
+        };
+        let row = |v: f64| FixedRow {
+            cols: vec![0],
+            coeffs: vec![v],
+            rhs: 3.0,
+        };
+        let cap = |v: f64, lo: f64, hi: f64| {
+            assemble_node_lp_with_cuts(&spec, &[lo], &[hi], &[row(v)]).u[1]
+        };
+        assert_eq!(cap(1e-6, -1e20, 5.0), 1e20);
+        assert_eq!(cap(-1e-6, -5.0, 1e20), 1e20);
+        // A side that is one still caps it, or no node would have a bound.
+        assert!((cap(1e-6, -1e6, 5.0) - 4.0).abs() < 1e-9);
+    }
+
     /// `r = exp(t)` with `t >= 60` is above the sentinel, and the column's open upper end
     /// is the sentinel: neither the propagation nor the node LP may read that as empty,
     /// or as a column fixed at 1e20.
@@ -3528,6 +3581,105 @@ mod tests {
             spec.blf_terms[0].form_ranges,
             [crate::bnb::mccormick_patch::NO_FORM_RANGE; 2]
         );
+    }
+
+    /// #2942: an operand that is also the argument of an atom starts at 0 exactly, where the
+    /// domain does; one with another constant is another form.
+    #[test]
+    fn an_operand_has_the_domain_of_its_atom_2942() {
+        let mut spec = ordered_square_spec();
+        spec.fixed_rows.clear();
+        spec.blf_terms[0].square = false;
+        spec.blf_terms[0].b_const = 1.0;
+        spec.uni_terms.push(UniTerm {
+            cols: vec![1, 0],
+            coeffs: vec![-1.0, 1.0],
+            cst: 0.0,
+            w: 2,
+            atom: mc::Univariate::Log,
+            branch_through: false,
+        });
+        assert_eq!(attach_form_row_ranges(&mut spec), 1);
+        assert_eq!(
+            spec.blf_terms[0].form_ranges,
+            [(0.0, f64::INFINITY), mc::NO_FORM_RANGE]
+        );
+    }
+
+    /// #2942 feasible-point sampling: on boxes that reach past the edge of the domain, the
+    /// range and the rows of `w = f(x0 + x1 + 4)` hold at every point of the box that has a
+    /// value. The range is that of the valid part, so that it shrinks with the box; the
+    /// term said nothing there before.
+    #[test]
+    fn atoms_past_the_edge_of_their_domain_keep_their_points_2942() {
+        use crate::bnb::elementary::Elementary::{Asin, Log1p};
+        use mc::Univariate as U;
+        let (mut checked, mut rows_seen, mut ends) = (0usize, 0usize, 0usize);
+        for (atom, edge) in [
+            (U::Log, 0.0),
+            (U::Log2, 0.0),
+            (U::Log10, 0.0),
+            (U::Sqrt, 0.0),
+            (U::XLogX, 0.0),
+            (U::Pow(1.5), 0.0),
+            (U::Pow(0.3), 0.0),
+            (U::Pow(-0.5), 0.0),
+            (U::Elementary(Log1p), -1.0),
+            (U::Elementary(Asin), -1.0),
+        ] {
+            let t = UniTerm {
+                cols: vec![0, 1],
+                coeffs: vec![1.0, 1.0],
+                cst: 4.0 + edge,
+                w: 2,
+                atom,
+                branch_through: false,
+            };
+            for half in [1.0, 1e-3, 1e-7] {
+                // A square around a point of the line `x0 + x1 + 4 = 0`.
+                let (lo, hi) = ([-1.0 - half, -3.0 - half], [-1.0 + half, -3.0 + half]);
+                let (t_lo, t_hi) = t.t_interval(&lo, &hi);
+                assert!(t_lo == edge && t_hi > edge);
+                let (w_lo, w_hi) = mc::univariate_t_aux_bounds(t_lo, t_hi, atom);
+                ends += usize::from(w_lo.is_finite()) + usize::from(w_hi.is_finite());
+                let mut rows = Vec::new();
+                let (cols, coeffs) = (&t.cols, &t.coeffs);
+                mc::univariate_form_rows(cols, coeffs, t.cst, 2, t_lo, t_hi, atom, &mut rows);
+                rows_seen += rows.len();
+                for k in 0..=60 {
+                    for l in 0..=60 {
+                        let at = |j: usize, n: i32| lo[j] + (hi[j] - lo[j]) * f64::from(n) / 60.0;
+                        let (x0, x1) = (at(0, k), at(1, l));
+                        let arg = t.arg(&[x0, x1]);
+                        let w = atom.f(arg);
+                        if arg < edge || !w.is_finite() {
+                            continue;
+                        }
+                        assert!(w_lo <= w && w <= w_hi, "{atom:?}: {w} not in the range");
+                        for (rc, rv, rhs) in &rows {
+                            let x = [x0, x1, w];
+                            let sum: f64 = rc.iter().zip(rv).map(|(&c, &v)| v * x[c]).sum();
+                            assert!(sum <= *rhs + 1e-9, "{atom:?} {half}: cut by {}", sum - rhs);
+                        }
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        // Logarithms and the negative power are open at one end.
+        assert_eq!(ends, 3 * (5 * 2 + 5));
+        assert!(checked > 50_000 && rows_seen >= 40, "{checked} {rows_seen}");
+        // Clear of the domain altogether, nothing changes.
+        let t = UniTerm {
+            cols: vec![0],
+            coeffs: vec![1.0],
+            cst: 0.0,
+            w: 1,
+            atom: U::Log,
+            branch_through: false,
+        };
+        assert_eq!(t.t_interval(&[-3.0], &[-2.0]), (-3.0, -2.0));
+        assert_eq!(t.t_interval(&[1.0], &[2.0]), (1.0, 2.0));
     }
 
     #[test]

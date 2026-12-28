@@ -24,6 +24,8 @@ from discopt.mo.pareto import ParetoFront, ParetoPoint
 from discopt.mo.utils import (
     ObjectiveEvaluator,
     _as_senses,
+    _BudgetSpent,
+    _TimeBudget,
     _x_to_var_dict,
     evaluate_expression,
     ideal_point,
@@ -115,28 +117,6 @@ def _warn_large_grid(n_subproblems: int, method: str) -> None:
         )
 
 
-class _TimeBudget:
-    """Wall-clock budget for a sweep; ``expired()`` once ``total`` s elapse (MO7).
-
-    ``total=None`` disables the budget (``expired()`` always False). Sweeps that
-    honor it return the partial front collected so far and tag the front method
-    ``"<method>/truncated"`` so callers can tell the sweep did not complete.
-    """
-
-    def __init__(self, total: Optional[float]) -> None:
-        self.total = None if total is None else float(total)
-        self._t0 = time.perf_counter()
-        self.truncated = False
-
-    def expired(self) -> bool:
-        if self.total is None:
-            return False
-        if time.perf_counter() - self._t0 >= self.total:
-            self.truncated = True
-            return True
-        return False
-
-
 class _SweepHealth:
     """Records sweep cells that produced no point for an *inconclusive* reason (#1442).
 
@@ -181,6 +161,13 @@ def _tag(method: str, budget: "_TimeBudget", health: "Optional[_SweepHealth]" = 
     if health is not None and health.incomplete:
         method = f"{method}/incomplete"
     return method
+
+
+def _no_sweep(method: str, names: list[str], senses: list[str]) -> ParetoFront:
+    """The front of a sweep whose budget ended before its anchors were known."""
+    return ParetoFront(
+        points=[], method=f"{method}/truncated", objective_names=names, senses=senses
+    )
 
 
 def _add_tracked(model, constraint, name, tracked: list) -> None:
@@ -297,9 +284,9 @@ def weighted_sum(
     total_time_limit : float, optional
         Wall-clock budget in seconds for the *whole* sweep. When exceeded, the
         sweep stops and returns the partial front collected so far, with the
-        front method tagged ``"weighted_sum/truncated"`` (MO7). ``None``
-        (default) means no overall budget — note each subproblem still has its
-        own per-solve ``time_limit``.
+        front method tagged ``"weighted_sum/truncated"`` (MO7). A solve of the
+        sweep takes at most what is left of it, or its own ``time_limit`` if
+        that is less. ``None`` (default) means no overall budget.
     \*\*solve_kwargs : dict
         Forwarded to :meth:`discopt.modeling.Model.solve`.
     """
@@ -324,6 +311,7 @@ def weighted_sum(
                 objectives,
                 senses=senses_list,
                 warm_start=warm_start,
+                _budget=budget,
                 **solve_kwargs,
             )
         else:
@@ -385,7 +373,7 @@ def weighted_sum(
                 kwargs["initial_solution"] = _x_to_var_dict(model, last_x)
 
             t0 = time.perf_counter()
-            result = model.solve(**kwargs)
+            result = budget.solve(model, kwargs)
             wall = time.perf_counter() - t0
 
             if result.x is None:
@@ -406,6 +394,8 @@ def weighted_sum(
                 )
             )
             last_x = result.x
+    except _BudgetSpent:
+        return _no_sweep("weighted_sum", names, senses_list)
     finally:
         model._objective = saved_obj
 
@@ -524,6 +514,7 @@ def epsilon_constraint(
                 objectives,
                 senses=senses_list,
                 warm_start=warm_start,
+                _budget=budget,
                 **solve_kwargs,
             )
             if ideal is not None:
@@ -540,6 +531,7 @@ def epsilon_constraint(
                     objectives,
                     senses=senses_list,
                     warm_start=warm_start,
+                    _budget=budget,
                     **solve_kwargs,
                 )
             else:
@@ -636,7 +628,7 @@ def epsilon_constraint(
             if warm_start and last_x is not None and "initial_solution" not in kwargs:
                 kwargs["initial_solution"] = _x_to_var_dict(model, last_x)
             t0 = time.perf_counter()
-            result = model.solve(**kwargs)
+            result = budget.solve(model, kwargs)
             wall = time.perf_counter() - t0
             if result.x is None:
                 # #1442: hand the status back. "infeasible" is a proof the
@@ -710,6 +702,8 @@ def epsilon_constraint(
                     inner_pos += max(jump, 0) + 1
                 else:
                     inner_pos += 1
+    except _BudgetSpent:
+        return _no_sweep("augmecon2" if augmented else "epsilon_constraint", names, senses_list)
     finally:
         model._objective = saved_obj
         # Remove exactly the constraints we added, by identity (MO8); leaves aux
@@ -791,6 +785,7 @@ def weighted_tchebycheff(
                 objectives,
                 senses=senses_list,
                 warm_start=warm_start,
+                _budget=budget,
                 **solve_kwargs,
             )
         else:
@@ -862,7 +857,7 @@ def weighted_tchebycheff(
                 kwargs["initial_solution"] = _x_to_var_dict(model, last_x)
 
             t0 = time.perf_counter()
-            result = model.solve(**kwargs)
+            result = budget.solve(model, kwargs)
             wall = time.perf_counter() - t0
 
             if result.x is None:
@@ -881,6 +876,8 @@ def weighted_tchebycheff(
                 )
             )
             last_x = result.x
+    except _BudgetSpent:
+        return _no_sweep("weighted_tchebycheff", names, senses_list)
     finally:
         model._objective = saved_obj
         _remove_tracked(model, tracked_cons)

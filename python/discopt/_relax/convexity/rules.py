@@ -58,6 +58,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import hashlib
 import logging
 import os
 import sys
@@ -69,7 +70,7 @@ from typing import Any, Optional, TypeVar, cast
 
 import numpy as np
 
-from discopt import _timing
+from discopt import _setup_clock, _timing
 from discopt.modeling.core import (
     BinaryOp,
     Constant,
@@ -116,6 +117,19 @@ _T = TypeVar("_T")
 
 _LINEAR_CONTEXT_KEY = "__linear_context__"
 
+#: Set in the ``cache`` of a classification that is asked for where the expression has a
+#: value, and not on the whole box (``classify_oa_cut_convexity(on_domain=True)``).
+_ON_DOMAIN_KEY = "__on_domain__"
+#: What a function's domain says of the sign of its argument.
+_DOMAIN_SIGN = {
+    "log": Sign.POS,
+    "log2": Sign.POS,
+    "log10": Sign.POS,
+    "acosh": Sign.POS,
+    "sqrt": Sign.NONNEG,
+    "entropy": Sign.NONNEG,
+}
+
 # Deadline (a ``time.perf_counter()`` timestamp) and a shared mutable visit
 # counter, stashed in the classification ``cache`` by :func:`classify_model`.
 # Checking the deadline inside :func:`classify_expr_info` — not merely between
@@ -132,6 +146,33 @@ _DEADLINE_CHECK_STRIDE = 2048
 def _get_linear_context(cache: dict) -> Optional[LinearContext]:
     """Return the cached linear context, if one was stashed."""
     return cache.get(_LINEAR_CONTEXT_KEY) if cache else None
+
+
+def _sign_on_domain(info: ExprInfo, sign: Sign, domain: Optional[Sign], cache: dict) -> Sign:
+    """``sign``, sharpened by the domain of the function applied to it.
+
+    Only with :data:`_ON_DOMAIN_KEY` set, and for an affine or concave argument ``h``: then
+    ``{h > 0}`` and ``{h >= 0}`` are convex sets, and a verdict that rests on the sign holds
+    over the part of the box where the function has a value.
+    """
+    if domain is None or not cache.get(_ON_DOMAIN_KEY):
+        return sign
+    if info.curvature not in (Curvature.AFFINE, Curvature.CONCAVE):
+        return sign
+    if sign == Sign.UNKNOWN or (sign == Sign.NONNEG and domain == Sign.POS):
+        return domain
+    return sign
+
+
+def _nonzero_on_domain(info: ExprInfo, sign: Sign, cache: dict) -> Sign:
+    """``sign`` of an affine divisor where the quotient has a value: not zero.
+
+    With :data:`_ON_DOMAIN_KEY`, as in :func:`_sign_on_domain`: ``{h >= 0}`` less
+    ``{h = 0}`` is the convex set ``{h > 0}``. A divisor of either sign stays as it is.
+    """
+    if not cache.get(_ON_DOMAIN_KEY) or info.curvature != Curvature.AFFINE:
+        return sign
+    return {Sign.NONNEG: Sign.POS, Sign.NONPOS: Sign.NEG}.get(sign, sign)
 
 
 def _refine_sign(
@@ -334,7 +375,7 @@ def _struct_hash(expr: Expression, hcache: dict) -> int:
         if v.ndim == 0:
             h = hash(("c", float(v)))
         else:
-            h = hash(("c", v.shape, tuple(float(t) for t in v.ravel().tolist())))
+            h = hash(("c", v.shape, (v + 0.0).tobytes()))  # ``-0.0 + 0.0`` is ``0.0``
     elif isinstance(expr, Variable):
         h = hash(("v", expr.name))
     elif isinstance(expr, Parameter):
@@ -1432,6 +1473,7 @@ def _classify_division(
     right_sign = right.sign
     if _is_scalar_const(expr.left) and not is_strict(right_sign):
         right_sign = _refine_sign(expr.right, model, cache, right_sign)
+        right_sign = _nonzero_on_domain(right, right_sign, cache)
     if _is_scalar_const(expr.left) and is_strict(right_sign):
         c = _scalar_value(expr.left)
         recip_curv = Curvature.CONVEX if is_pos(right_sign) else Curvature.CONCAVE
@@ -1543,6 +1585,11 @@ def _classify_power(
         (is_int and n_int < 0) or (not is_int and (n < 0 or 0 < n < 1 or n > 1))
     ):
         base = ExprInfo(base.curvature, _refine_sign(expr.left, model, cache, base.sign))
+    if not is_int:
+        domain = Sign.POS if n < 0 else Sign.NONNEG
+        base = ExprInfo(base.curvature, _sign_on_domain(base, base.sign, domain, cache))
+    elif n_int < 0:
+        base = ExprInfo(base.curvature, _nonzero_on_domain(base, base.sign, cache))
 
     # Trivial exponents.
     if n == 0.0:
@@ -1710,6 +1757,7 @@ def _classify_function_call(expr: FunctionCall, model: Optional[Model], cache: d
     )
     if name in _sign_refined_atoms and not is_strict(arg_sign):
         arg_sign = _refine_sign(expr.args[0], model, cache, arg_sign)
+    arg_sign = _sign_on_domain(arg_info, arg_sign, _DOMAIN_SIGN.get(name), cache)
     profile: Optional[AtomProfile] = unary_atom_profile(name, arg_sign)
 
     # sqrt(x'Qx) with Q PSD is a norm — convex even though the inner
@@ -1942,6 +1990,13 @@ def _const_weighted_curvature(weights: np.ndarray, curv: Curvature) -> Curvature
     return Curvature.UNKNOWN
 
 
+#: Where a constant matrix keeps the proof that its quadratic form is convex or concave.
+#: Every classification of a solve meets the same node, and the eigenvalues of 2,500 rows
+#: take 1 s. It is kept with a digest of the entries, so a matrix that was changed in place
+#: is proved again. A failed proof is not kept: the end of the solve may have cut it short.
+_PROVED_ATTR = "_quadratic_form_proof"
+
+
 def _quadratic_form_info(
     expr: MatMulExpression, model: Optional[Model], cache: dict
 ) -> Optional[ExprInfo]:
@@ -1971,14 +2026,20 @@ def _quadratic_form_info(
         return None
     if classify_expr_info(u, model, cache).curvature != Curvature.AFFINE:
         return None
-    from .eigenvalue import psd_proved
+    entries = hashlib.sha256(np.ascontiguousarray(Q)).digest()
+    kept, proved = getattr(q_expr, _PROVED_ATTR, (None, None))
+    if kept != entries:
+        proved = None
+        from .eigenvalue import psd_proved
 
-    S = 0.5 * (Q + Q.T)
-    if psd_proved(S):
-        return ExprInfo(Curvature.CONVEX, Sign.NONNEG)
-    if psd_proved(-S):
-        return ExprInfo(Curvature.CONCAVE, Sign.NONPOS)
-    return None
+        S = 0.5 * (Q + Q.T)
+        if psd_proved(S):
+            proved = ExprInfo(Curvature.CONVEX, Sign.NONNEG)
+        elif psd_proved(-S):
+            proved = ExprInfo(Curvature.CONCAVE, Sign.NONPOS)
+        if proved is not None and isinstance(q_expr, Constant):
+            setattr(q_expr, _PROVED_ATTR, (entries, proved))
+    return proved
 
 
 #: Largest ``Q`` the quadratic-form rule runs a dense eigenvalue test on.
@@ -2332,6 +2393,7 @@ def classify_model_parts(
     reported ``False`` instead of raising :class:`ConvexityBudgetExceeded` (#2600).
     Off by default: a per-part report would then name rows it never looked at.
     """
+    _setup_clock.checkpoint("the convexity classification")
     return _run_with_deep_recursion(
         lambda: _classify_model_inner(
             model,
@@ -2516,6 +2578,7 @@ def classify_oa_cut_convexity(
     *,
     use_certificate: Optional[bool] = None,
     deadline: Optional[float] = None,
+    on_domain: bool = False,
 ) -> OACutConvexity:
     """Return the convexity information needed to generate sound OA cuts.
 
@@ -2547,6 +2610,13 @@ def classify_oa_cut_convexity(
     counts the rows proved that way (including those the Taylor-form pre-test of
     ``DISCOPT_OA_CONVEXITY_TAYLOR``, default ON since #2062, proves). Only with the
     certificate route on.
+
+    ``on_domain`` retries what is refused over the part of the box where it has a value
+    (#2942). ``log(x + y + 4) >= 1.5`` over a box that lets the argument reach -2 is not
+    concave there, it is nothing there; but the points at which a row has no value are
+    infeasible, and ``log`` is concave at the rest, which form a convex set. So a tangent
+    taken where the row has a value and a gradient is valid at every feasible point. The
+    caller must take no other tangent, and must not read the verdict as one over the box.
     """
     from discopt._relax.tangent_rounding import is_affine_expression
 
@@ -2577,6 +2647,14 @@ def classify_oa_cut_convexity(
         exact_qp=use_certificate and certificate_route,
     )
 
+    domain_cache: dict = {_ON_DOMAIN_KEY: True}
+    if ctx is not None:
+        domain_cache[_LINEAR_CONTEXT_KEY] = ctx
+    if on_domain and not obj_convex:
+        obj_convex = _objective_is_convex(
+            model, domain_cache, use_certificate=False, exact_qp=False
+        )
+
     constraint_mask: list[bool] = []
     truncated = 0
     subdivide = _oa_convexity_subdivision_enabled()
@@ -2596,6 +2674,10 @@ def classify_oa_cut_convexity(
                 cert = certify_convex_subdivided(c.body, model, deadline=deadline)
                 convex = cert is not None and _constraint_convex_from_curvature(cert, c.sense)
                 subdivided += convex
+            if not convex and on_domain:
+                convex = _constraint_convex_from_curvature(
+                    classify_expr(c.body, model, domain_cache), c.sense
+                )
             constraint_mask.append(convex)
         else:
             constraint_mask.append(False)

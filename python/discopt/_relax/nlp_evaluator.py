@@ -17,7 +17,7 @@ NMPC-style closed-loop workloads.
 from __future__ import annotations
 
 import logging
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from discopt._optional_jax import jax_available, missing_jax_error
 
@@ -70,6 +70,9 @@ from discopt._relax.dag_compiler import (
     compile_objective_params,
 )
 from discopt.modeling.core import Constraint, Model, ObjectiveSense
+
+if TYPE_CHECKING:
+    from discopt._dense_quadratic import QuadraticHessian
 
 logger = logging.getLogger(__name__)
 
@@ -1185,6 +1188,9 @@ class NLPEvaluator:
         Lagrangian Hessian is evaluated and projected onto the COO pattern.
         """
         self._ensure_coo_cache()
+        quadratic = self._quadratic_hessian()
+        if quadratic is not None:
+            return quadratic.values(float(obj_factor), np.asarray(lambda_, dtype=np.float64))
         values_fn = self._ensure_sparse_hess_values_fn()
         if values_fn is not None:
             x64 = np.asarray(x, dtype=np.float64)
@@ -1198,6 +1204,17 @@ class NLPEvaluator:
         h = self.evaluate_lagrangian_hessian(x, obj_factor, lambda_)
         self._hessian_compiled = True
         return h[self._hess_rows, self._hess_cols].astype(np.float64)
+
+    def _quadratic_hessian(self) -> Optional["QuadraticHessian"]:
+        """The Hessian of a dense quadratic model, which needs no XLA kernel."""
+        if not hasattr(self, "_quadratic"):
+            from discopt import _dense_quadratic
+
+            # The value of a parameter may change between two calls.
+            fixed = not self._parameters and not self._gauss_newton
+            dense = _dense_quadratic.worth_reading(self._n_variables, self._hess_rows.size)
+            self._quadratic = _dense_quadratic.read(self) if fixed and dense else None
+        return self._quadratic
 
     def _use_sparse_hessian(self) -> bool:
         """True when colored-HVP Hessian recovery is expected to pay off.

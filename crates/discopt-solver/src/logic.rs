@@ -653,8 +653,9 @@ pub(crate) fn has_values(arena: &ExprArena, id: ExprId, ranges: &[Interval]) -> 
                     | MathFunc::Abs
                     | MathFunc::Min
                     | MathFunc::Max => true,
-                    MathFunc::Log => of(args[0]).lo > 0.0,
-                    MathFunc::Sqrt => of(args[0]).lo >= 0.0,
+                    MathFunc::Log | MathFunc::Log2 | MathFunc::Log10 => of(args[0]).lo > 0.0,
+                    MathFunc::Sqrt | MathFunc::Entropy => of(args[0]).lo >= 0.0,
+                    MathFunc::Centropy => of(args[0]).lo >= 0.0 && of(args[1]).lo > 0.0,
                     _ => Elementary::of(*func).is_some_and(|e| {
                         let (lo, hi) = e.domain();
                         let t = of(args[0]);

@@ -212,6 +212,8 @@ pub struct MilpResult {
     /// through [`MilpResult::proved_root_bound`]: the wrappers that cap or withdraw
     /// `bound` do not touch this field.
     pub root_bound: f64,
+    /// When the root node was done, `None` where the search never came to one.
+    pub root_at: Option<crate::clock::Instant>,
     /// Total B&B nodes created.
     pub nodes: usize,
     /// Total simplex pivots across all node solves.
@@ -288,6 +290,11 @@ impl MilpResult {
     pub fn proved_root_bound(&self) -> Option<f64> {
         (self.root_bound.is_finite() && self.bound.is_finite())
             .then(|| self.root_bound.min(self.bound))
+    }
+
+    /// [`Self::proved_root_bound`] and when it was known.
+    pub fn proved_root(&self) -> Option<(f64, crate::clock::Instant)> {
+        self.proved_root_bound().zip(self.root_at)
     }
 
     /// How an `Infeasible` verdict was reached (#2900), `None` for any other status:
@@ -8906,6 +8913,8 @@ fn settle_unbounded(
             // The caller's node-bound hook bounds the caller's objective, not this
             // zero-objective feasibility search (review of #2220).
             o.bound_hook = None;
+            // Nor is a cutoff on that objective one here: below 0 it left no point.
+            o.objective_cutoff = None;
             o.max_nodes = o.max_nodes.min(UNBOUNDED_SETTLE_MAX_NODES);
             // #2770: a zero-objective feasibility search, not the caller's: no pool entries.
             let _no_pool = incumbent_pool::Suspend::enter();
@@ -9153,6 +9162,7 @@ fn infeasible_result(ns: usize, reduced_nodes: usize, lp_iters: usize) -> MilpRe
         obj: f64::INFINITY,
         bound: f64::INFINITY,
         root_bound: f64::NEG_INFINITY,
+        root_at: None,
         nodes: reduced_nodes,
         lp_iters,
         lazy_calls: 0,
@@ -10126,6 +10136,9 @@ fn search_with_restarts(
     };
     out.bound = restart_bound(pre.bound, r.bound, inc);
     out.root_bound = pre.root_bound.max(r.root_bound);
+    if pre.root_bound >= r.root_bound {
+        out.root_at = pre.root_at;
+    }
     out.status = match r.status {
         MilpStatus::Optimal => MilpStatus::Optimal,
         // No point better than the incumbent: it is optimal.
@@ -12328,6 +12341,7 @@ fn solve_milp_node_search(
             obj: f64::INFINITY,
             bound: f64::INFINITY,
             root_bound: f64::NEG_INFINITY,
+            root_at: None,
             nodes: 0,
             lp_iters: 0,
             lazy_calls: 0,
@@ -14749,10 +14763,9 @@ fn solve_milp_node_search(
     let mut highs_outcome: Option<highs_env::Outcome> = None;
     // #2903: the tree's global bound while the root is its only node, then once more
     // just after the root is branched (its children inherit the root's bound).
-    let mut proved_root = f64::NEG_INFINITY;
-    let mut root_branched = false;
+    let mut root = RootNote::new();
     'search: loop {
-        note_root_bound(&tm, &mut proved_root, &mut root_branched);
+        root.note(&tm);
         if fire_dbg!(MilpCheckpoint::IterStart) {
             // #2223: a hook stop is a limit, never an emptiness proof.
             gap_certified = false;
@@ -15335,7 +15348,7 @@ fn solve_milp_node_search(
                 } else {
                     root_bound
                 };
-                proved_root = proved_root.max(root_bound);
+                root.raise(root_bound);
                 // The batched search's sub-MIP heuristics (RENS without an incumbent,
                 // RINS with one; the HiGHS RENS variant when its base exists), on the
                 // same schedule: due every SUB_MIP_BATCH_STRIDE * 64 nodes, backing
@@ -15557,7 +15570,7 @@ fn solve_milp_node_search(
                 lp_iters,
                 root_cut_rows,
                 milp_depth == 0,
-                proved_root,
+                &root,
             );
         }
         // --- sequential reduce: apply tree mutations in batch order ---
@@ -16607,7 +16620,7 @@ fn solve_milp_node_search(
     let stats = tm.stats();
     let bound = stats.global_lower_bound;
     // A search that stopped inside its first batch never came back to the loop top.
-    note_root_bound(&tm, &mut proved_root, &mut root_branched);
+    root.note(&tm);
     // An all-integer placeholder at an infeasible node can be fathomed by the
     // tree as a sentinel-valued "incumbent"; it never blocks a real (finite)
     // incumbent, so treat obj ≥ the sentinel threshold as "no real solution".
@@ -16653,7 +16666,8 @@ fn solve_milp_node_search(
         x,
         obj,
         bound,
-        root_bound: proved_root,
+        root_bound: root.bound,
+        root_at: root.at,
         nodes: stats.total_nodes,
         lp_iters,
         lazy_calls,
@@ -16695,16 +16709,39 @@ fn solve_milp_node_search(
     res
 }
 
-/// Record the tree's global bound as the root's until the root has been branched
-/// (#2903). Descriptive only: nothing in the search reads it.
-fn note_root_bound(tm: &TreeManager, proved_root: &mut f64, root_branched: &mut bool) {
-    if *root_branched {
-        return;
+/// What the root node proved and when (#2903). Descriptive only: nothing in the search
+/// reads it.
+struct RootNote {
+    bound: f64,
+    at: Option<crate::clock::Instant>,
+    branched: bool,
+}
+
+impl RootNote {
+    fn new() -> Self {
+        RootNote {
+            bound: f64::NEG_INFINITY,
+            at: None,
+            branched: false,
+        }
     }
-    let s = tm.stats();
-    *root_branched = s.total_nodes > 1;
-    if s.global_lower_bound.is_finite() && s.global_lower_bound < INFEAS_SENTINEL - 1.0 {
-        *proved_root = proved_root.max(s.global_lower_bound);
+
+    /// The root proved `bound`, now.
+    fn raise(&mut self, bound: f64) {
+        self.bound = self.bound.max(bound);
+        self.at = Some(crate::clock::Instant::now());
+    }
+
+    /// Take the tree's global bound as the root's until the root has been branched.
+    fn note(&mut self, tm: &TreeManager) {
+        if self.branched {
+            return;
+        }
+        let s = tm.stats();
+        self.branched = s.total_nodes > 1;
+        if s.global_lower_bound.is_finite() && s.global_lower_bound < INFEAS_SENTINEL - 1.0 {
+            self.raise(s.global_lower_bound);
+        }
     }
 }
 
@@ -16745,7 +16782,7 @@ fn highs_search_result(
     lp_iters: usize,
     root_cut_rows: usize,
     top_level: bool,
-    root_bound: f64,
+    root: &RootNote,
 ) -> MilpResult {
     let has_inc = o.best.is_some();
     let (x, tree_v) = match &o.best {
@@ -16807,7 +16844,8 @@ fn highs_search_result(
         x,
         obj,
         bound: o.bound,
-        root_bound,
+        root_bound: root.bound,
+        root_at: root.at,
         nodes: o.nodes as usize,
         lp_iters: lp_iters + o.lp_iters as usize,
         lazy_calls: 0,
@@ -21306,8 +21344,11 @@ mod tests {
         assert_eq!(r.proved_root_bound(), Some(5.0));
         r.bound = 4.0;
         assert_eq!(r.proved_root_bound(), Some(4.0));
+        r.root_at = Some(crate::clock::Instant::now());
+        assert_eq!(r.proved_root(), Some(4.0).zip(r.root_at));
         withdraw_certificate(&mut r, MilpDecert::BoundContradicted);
         assert_eq!(r.proved_root_bound(), None);
+        assert_eq!(r.proved_root(), None);
     }
 
     fn reduced_result(status: MilpStatus, obj: f64, bound: f64) -> MilpResult {
@@ -21320,6 +21361,7 @@ mod tests {
             obj,
             bound,
             root_bound: f64::NEG_INFINITY,
+            root_at: None,
             nodes: 7,
             lp_iters: 11,
             lazy_calls: 0,
@@ -28317,6 +28359,69 @@ pub(crate) mod sparse_milp_diff {
         assert_eq!(checked, 2);
     }
 
+    /// Models that fall without end along column 0 are never `Infeasible`, whatever cutoff
+    /// the caller has: that would be a proof that nothing is below it. The search for a
+    /// point behind `Unbounded` has an objective of zero, and took the cutoff for one on it.
+    #[test]
+    fn an_unbounded_milp_under_a_cutoff_is_not_infeasible() {
+        let (mut unbounded, mut models) = (0, 0);
+        for seed in 0..40u64 {
+            let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            let mut below = |n: u64| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 20) % n
+            };
+            // Column 0 costs, and is in rows that a fall of it only helps.
+            let (n, m) = (2 + below(4) as usize, below(3) as usize);
+            let mut a = vec![0.0; m * (n + m)];
+            for i in 0..m {
+                a[i * (n + m)] = below(4) as f64;
+                for j in 1..n {
+                    a[i * (n + m) + j] = below(7) as f64 - 3.0;
+                }
+                a[i * (n + m) + n + i] = 1.0;
+            }
+            let mut case = Case {
+                name: "falls",
+                a,
+                m,
+                n: n + m,
+                c: vec![0.0; n + m],
+                l: vec![0.0; n + m],
+                u: vec![INF; n + m],
+                b: (0..m).map(|_| below(5) as f64).collect(),
+                ns: n,
+                int_cols: (1..n).filter(|_| below(2) == 0).collect(),
+            };
+            case.c[0] = 1.36;
+            case.l[0] = -INF;
+            for j in 1..n {
+                case.c[j] = below(2) as f64;
+                if below(2) == 0 && case.c[j] == 0.0 {
+                    case.l[j] = -INF;
+                }
+                case.u[j] = if below(2) == 0 { 4.0 } else { INF };
+            }
+            for cutoff in [None, Some(3.0), Some(-4.0), Some(-4e11)] {
+                let mut o = case.opts();
+                o.objective_cutoff = cutoff;
+                // A heuristic's point hides it.
+                o.heuristics = seed % 4 == 0;
+                let r = solve_milp(&case.dense_view(), &case.b, 0.0, &o);
+                let told = format!("{seed} {cutoff:?}: {:?} {}", r.status, r.bound);
+                assert_ne!(r.status, MilpStatus::Infeasible, "{told}");
+                assert_ne!(r.status, MilpStatus::Optimal, "{told}");
+                assert_eq!(r.bound, f64::NEG_INFINITY, "{told}");
+                unbounded += usize::from(r.status == MilpStatus::Unbounded);
+                models += 1;
+            }
+        }
+        assert_eq!(models, 160);
+        assert!(unbounded > 130, "{unbounded}");
+    }
+
     #[test]
     fn dense_panel_reference_values() {
         for case in panel() {
@@ -33016,6 +33121,27 @@ mod status_matrix {
             let r = solve_milp(&ok.dense_view(), &ok.b, 0.0, &o);
             assert_eq!(r.status, MilpStatus::Unbounded);
             assert_eq!(r.obj, f64::INFINITY);
+        }
+    }
+
+    /// A cutoff is a value of the caller's objective, and the solve of [`settle_unbounded`]
+    /// has none. With a cutoff below 0 it found the set empty, so an unbounded MILP was
+    /// `Infeasible`, and the search of a convex model took its cutoff for a proven bound.
+    #[test]
+    fn an_unbounded_milp_with_a_cutoff_is_still_unbounded() {
+        // `min 0.96 x0 - 2.5 x2 + x4`, `x3` binary, without a row.
+        let cost = vec![0.96, 0.0, -2.5, 0.0, 1.0];
+        let low = vec![-BIG, -BIG, -BIG, 0.0, 0.0];
+        let high = vec![BIG, BIG, 5.0, 1.0, BIG];
+        let cs = case(vec![], 0, 5, cost, low, high, vec![], 5, vec![3]);
+        for cutoff in [None, Some(-11.5), Some(0.0), Some(11.5)] {
+            let mut o = cs.opts();
+            o.objective_cutoff = cutoff;
+            // They find a point before the cutoff counts.
+            o.heuristics = false;
+            let r = solve_milp(&cs.dense_view(), &cs.b, 0.0, &o);
+            assert_eq!(r.status, MilpStatus::Unbounded, "{cutoff:?}");
+            assert_eq!((r.obj, r.bound), (f64::INFINITY, f64::NEG_INFINITY));
         }
     }
 }

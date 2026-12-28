@@ -121,20 +121,20 @@ This is the fundamental difference. discopt is a **solver** with an integrated m
 ### discopt: Integrated Solver Stack
 
 ```
-Python modeling API
+Python modeling API  /  discopt-solver command (.nl, .lp, .mps)
     │
-    ├──→ Rust AD tape (POUNCE) → grad, Jacobian, Lagrangian Hessian
+    ├──→ Rust solver (asked first, for LP to nonconvex MINLP)
+    │        ├──→ presolve, FBBT / OBBT (bound tightening)
+    │        ├──→ convexity proof, McCormick relaxations, cuts
+    │        ├──→ in-house simplex (LPs) and MILP engine
+    │        ├──→ branch and bound, primal heuristics
+    │        └──→ POUNCE (local NLP solves, AD tape)
     │
-    ├──→ numpy relaxation layer
-    │        │
-    │        ├──→ McCormick / alphaBB relaxations
-    │        └──→ Convexity detection → bypass / per-constraint OA
-    │
-    └──→ Rust backend (PyO3)
-             ├──→ B&B tree (node pool, branching, pruning)
-             ├──→ FBBT / OBBT (bound tightening)
-             ├──→ .nl parser (AMPL interop)
-             └──→ Expression IR (structure detection)
+    └──→ engines behind it, for options and models it does not take
+             ├──→ numpy relaxation layer (McCormick / alphaBB / RLT)
+             ├──→ native spatial kernel, spatial B&B in Python
+             ├──→ MIP-NLP decomposition, AMP, NLP-BB
+             └──→ HiGHS (LP/MILP fallback)
 ```
 
 The solver owns the entire pipeline: the expression DAG, derivative computation, convex relaxations, bound tightening, branching, cutting planes, and primal heuristics. This tight integration enables features that are impossible when modeling and solving are separated (differentiable solving, solver-aware relaxations and cuts).
@@ -169,7 +169,7 @@ The modeling layer constructs a problem representation and passes it to an exter
 BARON is the gold standard for deterministic global optimization of nonconvex MINLPs. It uses range reduction (FBBT/OBBT), convex relaxations (McCormick, alphaBB), and a branch-and-reduce algorithm. BARON is a closed-source commercial solver accessed through GAMS or AMPL.
 
 Key differences from discopt:
-- BARON uses Fortran/C internals; discopt uses Rust (plus HiGHS for pure LP/MILP)
+- BARON uses Fortran/C internals; discopt uses Rust (plus HiGHS as the fallback for a pure LP or MILP)
 - BARON has 25+ years of algorithmic refinement; discopt is newer
 - BARON provides no differentiability; discopt provides implicit KKT differentiation
 - BARON requires a commercial license; discopt is open source
@@ -207,7 +207,7 @@ Key differences from discopt:
 | Solver-agnostic models | No (integrated) | Yes (80+ solvers) | Yes (80+ solvers) | No | Yes (15+ solvers) | No |
 | .nl file import | Yes | Yes | Yes | Yes | No | No |
 | LLM integration | Yes | No | No | No | No | No |
-| Streaming solve updates | Yes | Limited | No | Callbacks | No | Callbacks |
+| Progress during a solve | Log, callbacks, debugger | Limited | No | Callbacks | No | Callbacks |
 | Sensitivity analysis | Built-in (KKT) | Via suffixes | Via duals | Via duals | Via layers | Via duals |
 | **Practical** |
 | License | Open source | Commercial (BARON) | Commercial (BARON) | Apache 2.0 | Apache 2.0 | Commercial |

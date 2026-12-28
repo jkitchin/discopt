@@ -32663,3 +32663,185 @@ Of 60 random models with other composites, 6 were certified with the terms writt
 The table is from before #2925 (section 274) changed the search. After it the three rows of `n = 5` take 10,887, 17,349 and 2,001 nodes (5.4, 12.5 and 1.9 s), with the name and without it.
 
 The crate now gets the model in both cases, so a named term is the same search, node for node, as its definition. The claim that the name reduces the node count (1.1x to 1.5x, in the docstring of `test_1248_register_function.py`) holds for the Python tree at `n = 1` in two of four rows. Whether an envelope of the whole composite would help inside the crate was not measured.
+
+## 277. Bounds that stood still: functions past their domain, products of shifted variables (2026-12-27)
+
+Two reports against 0.18.0 with models of two variables that never end (#2942, #2943). The cause differs for each route, and one wrong certificate came out on the way.
+
+**Functions past their domain (#2942).** `min x + 2y, log(x + y + 4) >= 1.5` over `[-3, 3]^2` stayed at its first bound, -7. A box in `x` and `y` cannot follow the line `x + y + 4 = 0`, so some box always reaches past the edge of the logarithm. There the function got no envelope and its column no range. A point past the edge is infeasible whatever else the model says, so the function may be relaxed over the rest of the box.
+
+- *Rust kernel and Python relaxation* (`DISCOPT_DOMAIN_CLIP`, default ON). `UniTerm::t_interval` ends at the domain. The Python enclosures of the relaxation leave out points without a value (`evaluate_interval(where_defined=True)`); those of a convexity proof do not. `t log t` starts at 0, and a factor that is also the argument of an atom has the atom's domain.
+- *A pole within the box.* `-0.2 <= 1/u <= 0.7` holds nowhere in a small box around `u = 0`, which was split without end. Propagation now drops it.
+- *AMP* took tangents only of rows that are convex over the whole box. Such a row is convex where it has a value, and only that is needed (`classify_oa_cut_convexity(on_domain=True)`). The tangents are rows of its MILP and it repeats while they are new.
+
+**Tried and left out.** The same step in propagation can also narrow `u` where the box is not empty. On `4stufen` it gives `u >= 3e-6`, which is right, and the root bound falls from 100,953 to 100,068: the envelope of `1/u` has slopes of 1e11 there. Only the test for an empty box stayed.
+
+**Products of shifted variables (#2943).** `lp_spatial=True` looked for a variable to branch on among products of two plain variables, found none in `(z0 - 10) * (z1 - 10)`, and gave the node up. It now splits the widest nonlinear variable, then the widest of all, until the point settles the node, and counts a node as empty only by a verified Farkas ray. The bare status `time_limit` for "nothing left to split" is gone. AMP had no piecewise relaxation for products of affine forms, their quotients or powers. It has one now (`DISCOPT_AFFINE_PRODUCT_PARTITION`, default ON), and it adds variables to its partition when the bound stalls.
+
+**A wrong certificate.** Random models of the first kind had points certified that miss their row by 2.5 and more, on the tree before this change too. `verify_point` allows a row a miss of 1e-6 times its scale, which holds `|J_ij x_j|`, because a move of `1e-6 x_j` closes such a miss by the tangent. At `u = 1e-16` the slope of `sqrt(u)` is 1e8, and the tangent says nothing. A row that passes only by its scale is now also enclosed over the box of those moves, where it has a value, and fails if the whole enclosure misses it. Polynomials, and rows that cannot be enclosed, keep their verdict. On the 74 corpus models at 8 s over five routes (default, `lp_spatial`, `bb`, `amp`, `rust`; 370 solves) the check looked at 504 rows of 244 points and refused none, so no result there depends on it.
+
+**Panels.** Corpus: the 74 `.nl` files of the repository. Random: `log(u) x0`, `u log(u) - x1^2`, `sqrt(u) x0`, `u^p x1`, `log(x0 x1 + c)` and `sqrt(x0 x1 + c) - sqrt(u)` in a row, with `u` affine in 2 or 3 variables, a fifth of them integer, against 400,000 sampled points. The switch on and off in one build, except AMP, which is against the commit before.
+
+| | limit | certified, off | certified, on | wrong |
+|---|---|---|---|---|
+| default, corpus | 8 s | 59 of 74 | 59 | 0 of 138 checks |
+| `lp_spatial`, corpus | 5 s | 55 of 74 | 55 | 0 of 136 |
+| default, random | 2 s | 243 of 260 | 254 | 0 |
+| `lp_spatial`, random | 3 s | 47 of 60 | 60 | 0 |
+| AMP, corpus | 8 s | 25 of 74 | 32 | 0 of 165 |
+| AMP, random, shifted by up to 1e4 | 6 s | 3 of 48 | 21 | 0 |
+
+No certificate is lost. On the default route 61 corpus models are identical to the last bit. Of the other 13, ten stop at the limit, `clay0303hfsg` is identical in four repeats on a quiet machine, `tspn08` varies as much between two runs with the switch off, and `ex8_5_3` differs in the 13th digit. Over the 59 certified by both the wall time is 15.9 s off and 16.5 s on. The bound of AMP on `nvs12` and `tspn12` is weaker at 8 s, as each round costs more.
+
+*`DISCOPT_AFFINE_PRODUCT_PARTITION` alone.* The AMP rows above hold the tangents as well. The switch on and off in one build (`bd1d64c`, with section 278), the two runs of a model at the same time: the corpus at 8 s goes from 28 to 31 certified (`st_e11`, `st_e29`, `ex1224`), the 48 random models at 6 s from 3 to 21, none lost, 0 wrong of 287 checks. Of 74 corpus bounds 12 are better and 2 worse (`cvxnonsep_psig30` 66.6 to 65.6, `cvxnonsep_nsig30` 110.2 to 108.3); of the random ones 45 are better and none worse. `nvs12` is the same with both and `tspn12` a little better with it, so neither loss above is due to this switch in the present tree. A grid of 1,201 points a side put the optimum of one random model at -56.929; AMP certified -57.0439, and 60 local solves agree with AMP.
+
+*The linear rows of AMP.* They are rows of its MILP, so each has to hold over the box of every MILP it is used in, also after a later round has narrowed the box or refined the partitions. All of them were compared with their functions at 120 to 300 points of each such box, in 440 solves (120 random models, 160 `.nl` files without and with bound tightening by the cutoff). None cuts a point. `test_amp_linear_rows_hold.py` keeps a small part of this.
+
+**What is left.** `x0/u` and `1/u` in one model get a column for `1/u` each, so what one row says of it does not reach the other, and `x0/u <= 0.7, x1/u >= 0.1` still does not end. Models whose least value is approached but not attained, as in `log(u) x0 >= c` with `u -> 0`, are certified only as fast as points near the edge are found; five of the six open random models are such or lack a point.
+
+## 278. Every solve method keeps its time limit (2026-12-27)
+
+The contract of `test_time_limit_contract.py` is that `solve(time_limit=T)` returns within `1.1 T + 1.5` s. It was measured on a few routes. Here it is measured on 43 ways to call the solver (every `solver=`, `nlp_solver=`, `mip_nlp_method=`, `gdp_method=`, `decomposition=` and `milp_backend=`, and the switches that change the search), each on the models of its class. The 45 models are large or hard enough that most methods still run at the limit. One process per run, `OPENBLAS_NUM_THREADS=1`, two at a time on four cores.
+
+| tree | limit | runs | late | most over the limit |
+|---|---|---|---|---|
+| before | 1 s | 195 | 17 | 39.7 s |
+| before | 5 s | 195 | 11 | 44.4 s |
+| after | 0.1 s | 236 | 1 | 1.5 s |
+| after | 1 s | 236 | 0 | 1.4 s |
+| after | 5 s | 236 | 0 | 1.2 s |
+
+"Before" had 31 of the models; the others came in while the causes were looked for, and most were late when they did. The median run is 0.04 to 0.05 s over in every row. The one late run is AMP on a dense quadratic of 1,000 variables, by 0.03 s. Its convexity test got the deadline after this sweep, and it is now 1.1 s over the limit in three of three runs.
+
+A slow step shows only if the limit falls inside it. The search for integer products below took 3 s, at limits from 5.3 to 6.5 s only, and the sweep above missed it: a test did not. So the sweep was run again at 0.5, 2, 3, 8 and 12 s, 1,180 runs with everything below but the budget of the scan for defined variables: none is late, the most over the limit is 1.9 s at 12 s, and one was killed for its memory (below).
+
+Both sweeps solved one model in each process, and that hid a late step. A first solve pays for imports, so less of the limit is left for what comes after them: `milp_backend="native"` with 3,000 binaries and 300 dense rows returned after 1.3 s from a limit of 1 s the first time, and after 2.6 to 2.8 s every time after that. The slow test found it, because it runs its cases in one process. With that step repaired (below) the sweep was run once more at 1 and 3 s with every model solved twice in its process and the second solve timed: 472 runs, none late, the most over the limit is 1.5 s.
+
+**What was late.** A check of the clock between steps does not help when one step is long. These were:
+
+- *Second derivatives of dense terms.* `min sum(exp(A @ x))` in 1,000 variables returned 37 to 44 s after the limit from every method. POUNCE works out the second derivatives of each operation over the variables below it in one call. What it will take is now estimated first (`_tape_build_cost`), and a build that would end past the deadline is not started. With the expression trees kept, a square of a dense affine form builds 12 times faster, so they are kept from a size on.
+- *The Hessian of a dense quadratic.* One sweep of the tape for each colour: 4.7 s at every point for two matrices of 600 rows. It is constant, and is now read off the matrices (`_dense_quadratic`), 0.0005 s a point. Such a model used to end at the limit and is now certified in 4.2 s; a convex QP of 400 columns takes 1.4 s instead of 6.8, and one of 2,500 is solved in 19 s where 60 s were not enough.
+- *Reading the matrices.* `A @ x <= b` went to the tape (2 s for 300 dense rows of 3,000 columns) before the sparse walk (0.1 s) was asked. Both give the same rows, to the bit. The reading of one dense objective (1.7 s for 2,500 columns) stops at the deadline.
+- *Products of sums in the Rust command.* The tests for a polynomial, for symmetry and for a plainly nonconvex model multiplied `sum((A @ x - b)^2)` out for 20 s. They count their work now and end with the deadline.
+- *Scans that find nothing*: for products of binaries in a model without one (30 s), for a pivot in exact arithmetic whose budget is over at the first (8 s), for the priority of branching variables where all are continuous.
+- *AMP*: the reading of the terms, the convexity of the rows (6 to 13 s on `casctanks`), the MILP that chooses the partition, and a partitioned MILP that ended without a bound and was then repeated.
+- *Engines that got `time_limit` and not what was left of it.* An engine starts its own clock, so everything before it was added. The convex QP route gave its engine no limit at all, and a Pareto sweep gave each of its solves an hour.
+- *`gdp_method="enumerate"`* counted the configurations up to the most it may solve before it looked at the clock: 1.8 s to refuse 10,000, 15 s for 100,000. A count that the time ends is no refusal but `time_limit`, and a walk that stops early is never read as the end of the configurations, which would certify the best of those solved.
+- *The search for products with an integer factor* walked a shared subexpression again at every reference: 15.8 million visits, 5 s, for a body that takes 0.34 s to write out (the model of a surrogate's next point). It visits each node once now, and looks at the clock inside a body. The rewrite after it stops as soon as its size limit is passed (`st_e36`: 23 s to 1.5 s, the result is discarded either way). On the 74 models of the repository and 400 random ones the answers, the counts and the rewritten models are the same as before.
+- *Rows `A @ x`* were written out as a chain of additions, 1,000 deep for 1,000 columns, and a nonconvex model with such a row ended in `RecursionError` with `solver="amp"`, `solver="mip-nlp"` and `presolve=False`. The terms are added in pairs now, in the same order: on 300 random models with matrix products the relaxation has the same rows and entries, to 2e-13. Such a row is also cheaper to walk, so the scan for defined variables no longer gave up on dense networks and took 7 s; building a row is charged to its work budget now, and it decides as before.
+- *The presolve of the Rust MILP engine.* Bound propagation asked whether a coefficient is noise next to the largest one of its row, and looked for that one again at each entry: 1.7 s for 300 rows of 3,000 columns, and no look at the clock. The largest is found once a row now (0.02 s), and propagation and the dual fixing look at the clock.
+- *SciPy.* The polish of `solver="direct"` without derivatives and the root of `solver="sgo"` (eight local solves, two for each bound of each variable) end by an exception out of the function they call.
+
+**What it costs.** A model whose set-up does not end in time returns `time_limit` without a point, where it returned one late: `decomposition="auto"` on a nonlinear facility location model at 1 s (0.94 s over before), and the dense `exp` model, whose status was `time_limit` before too. Of the 388 runs that both sweeps have, 11 end in a better status than before (most with a point where there was none) and three in a worse one: the facility location model; `nlp_bb=True` on `trigmi300` at 1 s, which has the same point and calls it `time_limit`; and `decomposition="auto"` on an assignment model at 5 s, whose proof takes 4.85 s and fell on the other side of the limit in one of two sweeps.
+
+`DISCOPT_ROOT_BUILD_ABORT` and `DISCOPT_NODE_BUILD_ABORT` let a relaxation build run 1 s past the deadline instead of 3 s. The bounds that the grace is there for, `casctanks` and `hda` at 5 s, arrive 0.1 to 0.2 s late. The two values were compared in one build. On the 74 models of the repository at 1, 3 and 5 s (222 pairs of runs, default route) no run ends more than 0.3 s late with either, so the grace is not reached; the certificates and the runs without a bound are the same in number. It is reached on the models of this section. Of 24 pairs there (nine models, `solver="bb"`, `lp_spatial=True`, `nlp_solver="ipopt"` and the default, 1 and 3 s) six have a root bound with 3 s and none with 1 s: `sig60` and `trigmi300` twice came 1.8 to 2.2 s after a limit of 1 s, later than the contract allows, and `trig400` at 1 s and `trigmi300` twice at 3 s came 1.1 to 1.3 s after it, which it would allow. No bound differs otherwise. With 3 s two more runs came 3.3 s late and had no bound for it (`ncqp1000`, `psdqp400`).
+
+**What is left.**
+
+- A dense LP of 1,200 rows and 2,500 columns takes POUNCE's interior point method more memory than 14 GB (`solver="pounce"`), and 7 to 12 GB in 12 s with `milp_backend="native"`, before this work too. One run of the second sweep was killed for it.
+- `solver="rust"` refuses a model that its instruction budget (250,000) does not hold, before it looks at the clock. A dense quadratic of 400 columns is one.
+- `gdp.cuttingplane` has a time limit for each of its solves, as its documentation says, and none for the whole.
+- A call into POUNCE that sets up the derivatives of a dense model which is expected to end in time can still end late: 1.1 s for two matrices of 600 rows.
+
+## 279. Variables without bounds in the Rust solver (2026-12-27)
+
+Found with the debugger of #2933 on models that stop at a bound of 0 or have none, and then by comparing 2,200 random models on both versions. `main` below is `5c2243d` for `Model.solve()` and `e1ce1bb` for `discopt-solver`, whose solver is that of `daf4008`.
+
+### 279.1 Causes and fixes
+
+1. **Python's default bound was a side of the box.** A variable declared without bounds has 9.999e19 in Python and infinity in a `.nl` file. The rules of section 274 for open sides (`open_sides`, `near_points`) took the first for a side and did nothing. So the default route of `Model.solve()` was weaker than `discopt-solver` on the file of the same model. The binding now gives the solver infinity for a default bound and for any larger one, except where the rows with the default say more than with none: `x^4 <= 5 + y` and `y^2 <= 5 + x` give `x <= 1e5`, then `y <= 317`, and so on to a small box. Such a side stays, twice as far out. The proof of convexity reads nothing but an infinity as open, so a side given as 1e20 gained too: the cone model of #2894 (`test_2894_cone_row_sign.py`) is now proved convex in Rust and solved in 0.1 s, where the default route went on to the engine in Python.
+2. **Split points of 5e19.** The LP layer writes an open side as 1e20, and the midpoint of such a box was taken for its split point, 5e19. No term has a relaxation in either half, so the children were no better than the node. From 1e19 on, the bound the relaxations use for "none", a side is open for the split too, and the rule for open boxes applies: the split moves out from the LP's point by factors of 3. Only in the Rust solver (`SpatialTreeConfig::no_side`). On the kernel route of `Model.solve()` the same rule proved one more of 400 random models at 2 s and lost none, but it lost `x exp(x) + cos(y) + z^3 - z^2` with `x` and `y` free, which CI found (`test_issue1043_incumbent_crossover.py`): that route tries the root's own relaxation only when the kernel ends without a bound, and now it ended with -1e12. It splits as before.
+3. **A root bound lost to a reduced cost of 1e-19.** The safe bound needs a reduced cost of exactly 0 for an open column that is basic. Where rows cancel in it, the solve has 1e-19, which meets the open side and leaves no bound. Section 274 moves the cost of such a column and solves again, but a column that is part of a ray follows every cost but 0 without an end. The dual is now first rounded to multiples of 2^-36 of its largest entry (`rounded_dual`), which takes no linear program: the multipliers of such a vertex are plain numbers. The bound holds for every dual, so a wrong guess proves nothing and costs only the look. If that proves nothing, the moved cost is tried as before, and then again from the rounded dual with the columns of zero reduced cost left alone.
+4. **No tangents over a free column.** A tangent whose slope is rounded holds only over a column with a side, so `min 0.3 (x - b)^2 - 0.52 x` with `x` free had no cuts, and no bound. The points no worse than the first one are a convex set. Sides are now put up around that point, 1e3, 1e6 and 1e9 away (`level_box`): where propagation leaves none of the set on them, none of it is beyond, and the search runs in the box that is left. Only for a model that is proven convex as it is given, with a free column in a nonlinear term. For every open side it was a loss: `sssd18-08`, where all tangents hold, took 5,161 nodes and not 461.
+5. **A search without an end.** From 1e20 on a number is no bound to the LP layer. A search whose best point is worth more than that ends after 100 nodes as `unresolved`, with the point, and no longer at the time limit.
+
+`wallfix` needs the third: with the first two alone its bound stays at 0, and with it the model is proved at the root in 1 node and 0.02 s.
+
+### 279.2 Wrong certificates
+
+All three are in `main`. Each has a test that fails without the fix.
+
+- **`1e-6 * 1e20` as an activity.** The slack of a row in a node's LP is capped at what the row's columns can reach, and the marker of an open side was multiplied like a number. `min x` with `0.2 x^4 >= 1` was `optimal` at -1e14 in `discopt-solver`; `Model.solve()` claimed nothing on `main`, where the default bound was a side, and would have with the first fix alone. The same line was in the kernel for convex models. An open side now leaves the slack open (`least_term`).
+- **A cutoff on another objective.** `settle_unbounded` solves a MILP with no objective to tell unbounded from infeasible, and kept the caller's cutoff. Below 0 that left no point, so an unbounded MILP was infeasible, and a convex model without a least value was `optimal` at its first point. On `main` this happens to files (`discopt-solver`). It also gave right answers there without a proof: `min 0.3 (x - b - 1e6)^2 - 0.52 (x - 1e6)` was `optimal` in 2 nodes, and without the defect the same search has no bound at all.
+- **A rounded product in the presolve of a MILP.** A linear model in 4 variables, three with an open side, was certified at -19.922 by `Model.solve()`; the optimum is -19.963. The activity of a row was summed up from products `coefficient * bound` rounded to a double (as HiGHS does), and when a bound moved the product was taken off again unrounded. The rounding stayed in the activity: with a bound of 1e19 the largest activity of `1.8 x + 0.5 b` stood at -438 where it was 5.82. Dual-fix probing took the row for redundant and fixed `b` at the wrong value. The products are now unrounded on both sides (`activity_contribution_min`, `lp/highs_cutgen/domain.rs`; the same sum in `clique.rs`). The first version of this branch only took Python's default bound away and called that the fix. The review of #2945 asked what an explicit bound does, and it was still wrong from 1e17 on, in files too. Two more places had the same mistake, which the next round of that review pointed at. The least objective over a node's box, which is also the node's bound, was a sum of rounded products: `0.1 x + 0.1 y` with `x >= 1e17 + 16` and `y >= -1e17` came to 2 where it is 1.6, past a cutoff of 1.7. And conflict analysis took the least activity as one double: from `1.8 x + c + 3 a + 3 b <= 5` with `x >= -1e17` it learned that `x >= 0` and `c >= -5` cannot both hold, which cuts off feasible points (`the_least_objective_is_not_past_the_truth_at_far_bounds`, `a_conflict_over_a_far_bound_names_every_reason`). No model of the panels showed either of the two.
+- *What the three were checked on*, at `d25acb8`: 620 random MILPs with 1 to 3 binaries, each with its open sides at 1e6, 1e9, 1e12, 1e15, 1e17, 1e19 and 9.9e19, against an enumeration of the binaries with HiGHS's LPs. `main` has 43 wrong answers in 4,340, the first at 1e12, and now there are none. Eleven more models are left out of both counts, because the reference was wrong for them: ten by a mistake in the script, and one LP without a least value that HiGHS calls infeasible. On 250 integer models of MINLPLib at 3 s the last two fixes change nothing beyond the noise: 129 proved before and 128 after, 127 by both, 114 of these with the same nodes and values to the last digit, no wrong value.
+
+### 279.3 Panels
+
+400 MINLPLib models with an open side and at most 200 variables, drawn at random, 3 s each, four at a time on four cores, at commit `d25acb8`. `Model.solve()` got the open sides as Python declares them, `discopt-solver` got the file. No status, value or bound of any version contradicts the best known value.
+
+| | proved | with a bound | with a point | time |
+|---|---|---|---|---|
+| `Model.solve()`, `main` | 209 | 332 | 373 | 685 s |
+| `Model.solve()`, `DISCOPT_OPEN_DEFAULT_BOUNDS=0` | 211 | 333 | 372 | 682 s |
+| `Model.solve()`, now | 252 | 369 | 374 | 598 s |
+| `discopt-solver`, `main` | 246 | 374 | 380 | 561 s |
+| `discopt-solver`, now | 251 | 373 | 380 | 560 s |
+
+- `Model.solve()`, `main` against now: 47 proofs gained and four lost: `smallinvDAXr1b050-055`, `smallinvDAXr4b050-055`, `smallinvDAXr5b050-055` and `csched1`, which took `main` 1.9 to 2.8 of the 3 s. Alone on the machine all four are proved now too, in 1.0 to 3.0 s.
+- The switch alone, off against on: 48 gained and seven lost. Six are `smallinvDAX` at the limit, proved in 1.0 to 1.7 s alone on the machine. The seventh is `mhw4d`: off, it is proved in 21,093 nodes and 1.5 s, and on, it is not proved in 60 s. Neither does `main` prove it in 60 s.
+- `discopt-solver`: `wallfix` is proved at once. The five others gained and the one lost end within 0.4 s of the limit on either side.
+- An earlier commit of the branch gave 213 and 252 for `Model.solve()`, 43 gained and four lost, and 242 and 245 for `discopt-solver`: the counts of one version move by about four between runs.
+
+2,200 random models with 2 to 4 variables, 0 to 3 rows and about half of the sides open, linear, convex and nonconvex, 1.5 s each, 1,800 by the default route and 400 with `solver="rust"`, at `d25acb8`:
+
+| | |
+|---|---|
+| proved by both, same value | 994, and 338 infeasible in both |
+| unbounded in both | 279 |
+| proved now only | 96 |
+| proved by `main` only | 16, all nonconvex |
+| wrong certificate of `main` | 1 (above) |
+| ended with an exception, `main` / now | 4 / 0 |
+| time | 517 s, now 436 s |
+
+Each of the 1,727 answers `optimal`, `infeasible` and `unbounded` of the new version was checked against `main` with sides of 10, 1e3 and 1e5 in place of the open ones. None of the 4,149 feasible points is better than a certified optimum, none is feasible for a model called infeasible, and the value runs away with the sides on every model called unbounded.
+
+The 74 models in the repository, 300 nodes, with a clock that stands still so that no limit in seconds plays a part, measured with fixes 1 to 3: 68 have the same status, value, bound, nodes and solution file to the last digit. `wallfix` is solved, `prolog` has a better point, and the bound of `heatexch_gen1` is higher in its 15th digit; all three have open sides. `bchoco07`, `bchoco08` and `hda` did not end in 60 s and were not compared.
+
+Three models are far slower per node, repeated twice in turn on a quiet machine: `shiporig` (1,500 nodes in 3.6 s, was 0.43 s), `lakes` (69 nodes in 8 s, was 100 in 1.0 s) and `ex8_1_3` (1.3 s, was 0.5 s). The old nodes were cheap because they were empty of content: `shiporig` spent 740 of 763 splits on one variable, at points like 3.3e61, and their linear programs failed at once. What the new ones give: a bound of 72 instead of -0.007 on `lakes`, the optimum 3 instead of 30 on `ex8_1_3`, nothing yet on `shiporig`.
+
+Two of the changes have a switch, on by default: `DISCOPT_OPEN_DEFAULT_BOUNDS=0` gives the solver Python's default bounds as sides again, and `DISCOPT_LEVEL_BOX=0` leaves out the box around the first point. The first brings back all 16 proofs that are lost on the random models, the second none of them. CLAUDE.md section 5 asks that a flag loses no proof when it goes on by default, and the first does not meet that. The owner was asked about the lost proofs for #2945 and sees it as net positive to leave it on (2026-12-27).
+
+### 279.4 Tried and left out, and retracted
+
+- *Bounds on open sides from linear programs over the linear rows*, before the relaxation. On 817 models with an open side it changed the closed sides of 7 and improved one root bound (`st_qpc-m0`, -6 to -5, solved after that). It does nothing for `wallfix`.
+- *Retracted:* that the bound depends on how an equation is written. A test of #2939 said so of the cubic of `ex8_5_3` in nested and in expanded form. The two models differed in their default bounds, one from Python and one from a file. That is the first defect here, and with it fixed both forms are solved.
+- *The first version of fix 1*, which dropped every default bound, was wrong in its own right and never left this branch. A convex model without a least value became `optimal` (the cutoff above), unbounded models ran to the time limit, some infeasible ones raised with `solver="rust"`, and small convex models with a free variable lost their proof. The comparison of random models found all four.
+
+### 279.5 Not done
+
+- The 16 proofs that are lost come from a box of 9.999e19 that the tree's cutoff made small. Without a side there is nothing for it to start from, and fix 4 needs a convex model.
+- Powell's function in 4 free variables ends without a proof by the default route. `main` proved it because its local search began at 0, the optimum; with the optimum moved to 0.3 `main` has none either.
+- `mhw4d` still has no bound: a cube in its objective has no lower end over the open box, and no row gives it one. Two bounds that follow from the equations by hand solve it in 107 nodes (`docs/notebooks/debug_stuck_solve.ipynb`). `DISCOPT_OPEN_DEFAULT_BOUNDS=0` solves it too, in 21,093.
+- A convex model with its optimum 1e6 from 0 ends with a gap of 2e-4. A tangent allows for the rounding of its slope times the value of the variable, where the width of the box would do.
+- `shiporig` still splits boxes that lie beyond 1e19. So does the model of 279.2 after its convex search, at 1e20 until the limit: such a box cannot get smaller.
+
+## 280. A whole power has its own range (2026-12-27)
+
+#2948. A power `x^n` over a box with 0 inside had the range of the product of `n` intervals: `[-54, 81]` for `x^4` over `[-2, 3]`, where it is `[0, 81]`, and none below for a box that is open. The range now comes from the two ends, and starts at 0 for an even `n`. Without 0 inside nothing changes, to the bit.
+
+The rule stands in four places that must agree, or the Python and the Rust builder give different problems: `Interval.__pow__`, `_monomial_aux_bounds`, the kernel's `monomial_aux_bounds` and `iv_pow`. `DISCOPT_POWER_RANGE=0` gives the older range in all four.
+
+*Panel.* All 139 in-repo `.nl` models with an entry in `minlplib.solu`, 15 s, three at a time on four cores, the Rust solver on one thread, the Python routes with the Rust crates off. `main` is `52d9a98bc`. On and off are the same build of #2948, which has other fixes too.
+
+| | decided: `main` / off / on | bounds past the published optimum | points that fail the check | time of those that both finish: `main` / on | off / on |
+|---|---|---|---|---|---|
+| Rust solver | 123 / 124 / 124 | 0 of 408 | 0 of 402 | 60.8 / 61.6 s | 74.9 / 74.4 s |
+| Python routes | 120 / 120 / 120 | 0 of 405 | 0 of 408 | 243.4 / 244.1 s | 244.2 / 244.1 s |
+
+Decided counts one model shown infeasible. No arm loses a certificate of another but for `tspn10`, which `main` does not prove in the 15 s. The points were checked by an evaluator that shares no code with discopt; the largest miss of a row is 1.6e-7 of its size.
+
+So the range is neutral on this corpus. The bounds at the limit that differ between off and on differ as much between two orders of the rows. Over shuffled rows on the Python routes at 12 s, six orders for the first three and eight for the others, off and on:
+
+| | off | on |
+|---|---|---|
+| `4stufen` | 101,003 (sd 11) | 101,055 (sd 79) |
+| `st_e35` | 58,497 (sd 2,157) | 58,509 (sd 2,163) |
+| `tspn12` | 243.5 (sd 0.9) | 244.0 (sd 1.7) |
+| `carton7` | 52.7 (sd 4.4) | 52.2 (sd 4.2) |
+| `casctanks` | -60.2 (sd 1.8), two without a bound | -61.6 (sd 3.8), one without |
+
+`cvxnonsep_psig30`, 6,143 nodes off and 1,236 on in the panel, takes about 1,150 in every other order with both. In the Rust solver `casctanks` was 0.4 below `main` in the panel and above it in the next run; over 16 seeds it has 8.56 on `main` and 8.62 now (sd 0.28 and 0.21).
+
+*What it is for.* A power of a form over variables without bounds had no lower end at all. `min (x - 3 y - 4)^4` over free `x` and `y`, alone or times a `z` in `[0.5, 3]`, with `solver="rust"`: off, no bound after 5 s and 94,540 and 22,250 nodes; on, proved in 0.08 and 0.01 s. 180 random polynomials of degree 3 to 6, half of them over free variables, 3 to 4 s: the same 120 proved off and on, with the same values.

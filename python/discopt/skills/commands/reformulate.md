@@ -1,5 +1,5 @@
 ---
-description: Analyze a discopt model and suggest reformulations that strengthen relaxations, tighten bounds, exploit structure, or speed up the solve — big-M, bilinear/McCormick, RLT, PSD/SOC, GDP hull, geometric programming, decomposition, FBBT. Use to make an existing model solve faster or close the gap.
+description: Analyze a discopt model and suggest reformulations that strengthen relaxations, tighten bounds, exploit structure, or speed up the solve - big-M, bilinear/McCormick, RLT, PSD/SOC, GDP hull, geometric programming, decomposition, FBBT. Use to make an existing model solve faster or close the gap.
 argument-hint: '[discopt model code or file path]'
 allowed-tools: Read, Grep, Glob, Bash
 ---
@@ -25,24 +25,44 @@ If no model is given, ask the user to paste their model code or provide a file p
 
 1. **Read the model code** carefully. If a file path is provided, read that file. Also read `python/discopt/modeling/core.py` for the full API reference.
 
-2. **Analyze for these optimization opportunities** (check each one):
+2. **For a model that solves slowly, find the weak place first.** Record 20 s of the solve
+   and read what holds the bound back:
+   ```python
+   from discopt import debug
+
+   m.solve(solver="rust", time_limit=20, debug=debug.record("run.jsonl"))
+   trace = debug.Trace("run.jsonl")
+   for finding in trace.diagnose():
+       print(finding["code"], "-", finding["message"])
+   print("\n".join(trace.run("viz terms").output))
+   ```
+   `open_variable` names variables that need a bound. `bound_stalled`, `same_term` and
+   `viz terms` name the terms worth another form. Work on those, not on every term.
+   See `docs/debugger.md`.
+
+3. **Analyze for these optimization opportunities** (check each one):
 
 ### Big-M Detection
 - Look for constraints like `expr <= M * y` where M is a large constant
 - If M > 100x the natural range, flag it as an oversized big-M
-- Suggest replacing with `m.if_then(y, [expr <= 0], name=...)` which lets the solver choose the tightest formulation automatically
+- `expr <= M * y` says "if `y` is 0, then `expr <= 0`", so the indicator is `1 - y`:
+  `m.if_then(1 - y, [expr <= 0], name=...)`. discopt then takes the smallest M that the
+  variable bounds allow. (`m.if_then(y, [...])` is the opposite: it enforces the rows when
+  `y` is 1.)
 - **Before**: `m.subject_to(x <= 1000 * y, name="linking")`
-- **After**: `m.if_then(y, [x <= 0], name="linking")`
+- **After**: `m.if_then(1 - y, [x <= 0], name="linking")`
+- This helps only if the variables have tight finite bounds; M comes from them. A body
+  without a finite bound is refused.
 
 ### Bilinear / Quadratic Terms
 - Look for `x * y` where both are continuous variables
 - Suggest adaptive McCormick partitioning: `m.solve(solver="amp")` for a stubborn gap
   (`partitions=k` was retired in #1873 and raises -- do not suggest it)
-- Suggest `m.solve(rlt=True)` — Reformulation-Linearization-Technique level-1 cuts
-  (constraint×bound and constraint×constraint products) that tighten the McCormick
-  LP; sound regardless of setting. Default is `rlt="auto"` (structure-gated per-node).
-- For QCQP / quadratic structure, suggest `m.solve(psd_cuts=True)` (eigenvalue/PSD
-  cuts) and second-order-cone cuts.
+- `m.solve(rlt=True)` adds Reformulation-Linearization level-1 cuts (constraint×bound and
+  constraint×constraint products), and `m.solve(psd_cuts=True)` adds eigenvalue cuts for
+  quadratic models. Both are sound, but each one, like `solver="amp"`, moves the solve from
+  the default Rust solver to an older engine, and can be slower overall. Compare with the
+  default solve before you recommend it.
 - If one variable has known bounds, suggest tightening those bounds
 - If the bilinear term can be reformulated (e.g., x*y with y binary is just indicator), suggest the reformulation
 - For quality-blending / pooling structure (bilinear product = quality × flow),
@@ -57,7 +77,7 @@ If no model is given, ask the user to paste their model code or provide a file p
 
 ### Convex Substructure
 - Identify convex objectives/constraints (quadratic with PSD structure, sums of convex functions)
-- If the entire problem is convex (no integer variables, convex objective and constraints), note that the QP/NLP path will be used automatically
+- `m.convexity().is_convex` says whether discopt can prove the model convex. A model that is proved convex takes a convex path by itself (`algorithm_route` `rust-convex`): one local solve without integers, an LP/NLP branch and bound with them
 - Suggest reformulating non-convex expressions into convex equivalents where possible
 
 ### Variable Bound Tightening
@@ -65,7 +85,7 @@ If no model is given, ask the user to paste their model code or provide a file p
   NLP safe-threshold warning (~1e15)
 - Suggest tighter bounds derivable from constraint structure
 - Example: if `x[i] >= 0` and `sum(x) <= 100` with `n=5` variables, then `x[i] <= 100`
-- Tighter bounds directly strengthen McCormick relaxations
+- Tighter bounds directly strengthen the relaxations
 - For automatic tightening, point to the public FBBT API:
   ```python
   from discopt import tightening
@@ -80,20 +100,24 @@ If no model is given, ask the user to paste their model code or provide a file p
 - Look for disjunctions expressed as big-M that should use `m.either_or()`
 
 ### GDP Reformulation Strategy
-- If the model uses `m.if_then()` or `m.either_or()`, it contains GDP (Generalized Disjunctive Programming) constraints
+- If the model uses `m.if_then()`, `m.either_or()` or `m.add_disjunction()`, it contains GDP (Generalized Disjunctive Programming) constraints
 - By default, discopt uses big-M reformulation (`gdp_method="big-m"`)
-- Suggest `m.solve(gdp_method="hull")` for tighter convex relaxations, especially when:
+- For `either_or` and complete `add_disjunction` blocks, suggest the hull reformulation, `m.solve(solver="rust", gdp_method="hull")`, especially when:
   - The B&B tree is large (many nodes explored)
   - The root relaxation gap is wide
   - The model has many disjunctive constraints
-- Hull reformation adds auxiliary variables but produces significantly tighter LP relaxations
+- The hull adds auxiliary variables and gives a relaxation at least as tight as big-M. Whether that pays depends on the model: compare
+- `if_then` rows always take big-M; `solve` warns that the hull does not apply to them
+- `solver="rust"` keeps the default engine. `gdp_method="hull"` alone moves the solve to an older route
 - For models with `m.implies()` or `m.iff()`, these are linearized directly and are unaffected by `gdp_method`
 
 ### Special-Structure Reformulations
 - **Geometric program**: posynomial/monomial objective and constraints (products
-  of powers with positive coefficients) → `discopt.gp.classify_gp(m)` detects it
-  and `discopt.gp.solve_gp(m)` solves the convex log-space transform exactly.
-  Recommend this over spatial B&B whenever the model is a GP.
+  of powers with positive coefficients) → a plain `m.solve()` recognises it and solves the
+  convex log-space form (`algorithm_route` `rust-geometric`), so there is nothing to change.
+  `discopt.gp.classify_gp(m)` returns the structure, or `None` for a model that is not a GP as
+  written (it wants a positive lower bound on every variable). `discopt.gp.solve_gp(m)` is
+  the explicit call.
 - **Complementarity / MPEC** (`0 ≤ f ⊥ g ≥ 0`, KKT-in-constraints, equilibrium):
   use `m.complementarity(f, g)` (GDP disjunction by default) instead of an
   ad-hoc big-M product. The `discopt.mpec` module also offers Scholtes
@@ -133,7 +157,12 @@ If no model is given, ask the user to paste their model code or provide a file p
 - Check for constraints implied by variable bounds
 - Check for dominated constraints (one constraint strictly implies another)
 
-3. **For each suggestion**, provide:
+4. **Measure before you recommend.** Solve the model before and after under the same
+   `time_limit`, and compare `status`, `bound`, `node_count`, `wall_time` and
+   `algorithm_route`. An option that makes the bound worse or the solve slower is not a
+   suggestion.
+
+5. **For each suggestion**, provide:
    - What the issue is and why it matters for solver performance
    - The current code (before)
    - The improved code (after)
