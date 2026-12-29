@@ -394,6 +394,7 @@ def test_norm_slices_opt_out_runs_the_solve_as_it_was(monkeypatch, switch):
 
 
 def test_deterministic_takes_no_wall_clock_slice(monkeypatch):
+    LIMIT = 30.0
     from discopt import solver as sv
 
     m = _median_model([(1.0, 2.0), (4.0, 6.0)], [10.0, 1.0])
@@ -405,13 +406,14 @@ def test_deterministic_takes_no_wall_clock_slice(monkeypatch):
 
     monkeypatch.setattr(sv, "_solve_continuous", spy)
     start = time.perf_counter()
-    m.solve(time_limit=5, deterministic=True)
+    m.solve(time_limit=LIMIT, deterministic=True)
     assert seen
     lim, spent = seen[0]
     # The whole remainder of the limit, not a share of it. Since #2972 the Rust crate is
     # asked first under ``deterministic`` and declines this model after its convexity
-    # proof (~1.8 s here), so the remainder is what is left after that, not ~5 s.
-    assert lim >= 5.0 - spent - 0.05, (lim, spent)
+    # proof (~1.8 s idle, past 5 s on a loaded machine, so the limit is generous), and the
+    # remainder is what is left after that. Without the mode the share is about a quarter.
+    assert lim >= LIMIT - spent - 0.05, (lim, spent)
 
 
 def test_incumbent_cutoff_box_keeps_the_points_at_least_as_good():
