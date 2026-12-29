@@ -212,7 +212,12 @@ fn the_best_point_that_is_not_refused_is_found_and_proven() {
                 true => Verdict::Keep,
                 false => Verdict::Refuse,
             };
-            let (found, seen) = judged(&m, &opts(), false, keeps);
+            // The word of the caller has to reach the threads of a search as well.
+            let own = SolveOptions {
+                threads: if seed % 3 == 0 { 4 } else { 1 },
+                ..opts()
+            };
+            let (found, seen) = judged(&m, &own, false, keeps);
             agrees(&format!("{kind:?} {seed}"), &found, truth);
             assert_eq!(found.refused, seen.iter().filter(|s| !s.2).count());
             // Nobody is asked twice about a point.

@@ -19,7 +19,7 @@ use discopt_solver::{
     Row, SoFar, Solution, SolveOptions, SolveStatus, Verdict, Vertex,
 };
 use numpy::{PyArray1, PyReadonlyArray1};
-use pyo3::exceptions::{PyKeyboardInterrupt, PyRuntimeError, PyValueError};
+use pyo3::exceptions::{PyIndexError, PyKeyboardInterrupt, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use std::borrow::Cow;
@@ -526,7 +526,8 @@ fn asks(f: &Arc<PyObject>, calls: &Calls) -> impl FnMut(&SoFar, &[f64]) -> Verdi
             let mut rows = Vec::new();
             for (columns, coefficients, lower, upper) in said.extract::<Vec<Written>>(py)? {
                 if columns.len() != coefficients.len() || columns.iter().any(|&j| j >= n) {
-                    return Err(PyValueError::new_err("on_point: a row of other columns"));
+                    // No `ValueError`, which says that the model is refused.
+                    return Err(PyIndexError::new_err("on_point: a row of other columns"));
                 }
                 rows.push(Row {
                     terms: columns.into_iter().zip(coefficients).collect(),

@@ -44,7 +44,7 @@ pub struct SoFar {
 /// `lower <= terms x <= upper`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row {
-    /// Columns and coefficients.
+    /// Columns, which must be among those of the model, and coefficients.
     pub terms: Vec<(usize, f64)>,
     /// `-inf` for none.
     pub lower: f64,

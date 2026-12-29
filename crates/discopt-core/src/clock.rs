@@ -153,55 +153,65 @@ pub fn raised() -> bool {
 }
 
 thread_local! {
-    /// Whether [`stop`] was called, `None` where nobody has said [`stoppable`].
-    static STOP: Cell<Option<bool>> = const { Cell::new(None) };
+    /// Whether [`stop`] was called, `None` where nobody has said [`stoppable`]. Shared by the
+    /// threads of a solve.
+    static STOP: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
 }
 
 /// Ends what [`stoppable`] began.
 #[must_use = "a stop is heard only while this lives"]
-pub struct Stoppable(Option<bool>);
+pub struct Stoppable(Option<Arc<AtomicBool>>);
 
-/// Let what the searches of this thread call back end them with [`stop`]. It is apart from the
-/// flag of [`watch`], which is the caller's: that one is raised for good, and a search that is
+/// Let what the searches of this thread, and of those it starts, call back end them with
+/// [`stop`]. It is apart from the flag of [`watch`], which is the caller's: that one is raised for good, and a search that is
 /// begun anew after a stop would take it back.
 pub fn stoppable() -> Stoppable {
-    Stoppable(STOP.replace(Some(false)))
+    Stoppable(STOP.replace(Some(Arc::default())))
 }
 
 impl Drop for Stoppable {
     fn drop(&mut self) {
-        STOP.set(self.0);
+        STOP.set(self.0.take());
     }
 }
 
-/// End the searches that run on this thread, as a raised flag does.
+/// End the searches that are [`stoppable`] here, as a raised flag does.
 pub fn stop() {
-    if STOP.get().is_some() {
-        STOP.set(Some(true));
-    }
+    STOP.with_borrow(|s| {
+        if let Some(s) = s {
+            s.store(true, Ordering::Relaxed);
+        }
+    });
 }
 
 /// Whether [`stop`] was called.
 pub fn stopped() -> bool {
-    STOP.get() == Some(true)
+    STOP.with_borrow(|s| s.as_ref().is_some_and(|s| s.load(Ordering::Relaxed)))
 }
 
-/// The flag this thread watches and its [`Holdable`] time, for a thread it starts.
+/// The flag this thread watches, its [`Holdable`] time and whether it is [`stopped`], for a
+/// thread it starts.
 #[derive(Clone, Debug)]
-pub struct Watched(Option<Arc<AtomicBool>>, Option<Arc<AtomicU64>>);
+pub struct Watched {
+    flag: Option<Arc<AtomicBool>>,
+    held: Option<Arc<AtomicU64>>,
+    stop: Option<Arc<AtomicBool>>,
+}
 
 /// What a thread started here has to [`Watched::watch`].
 pub fn watched() -> Watched {
-    Watched(
-        FLAG.with_borrow(Clone::clone),
-        HELD.with_borrow(Clone::clone),
-    )
+    Watched {
+        flag: FLAG.with_borrow(Clone::clone),
+        held: HELD.with_borrow(Clone::clone),
+        stop: STOP.with_borrow(Clone::clone),
+    }
 }
 
 impl Watched {
-    /// [`watch`] the same flag on this thread, in the same time.
-    pub fn watch(self) -> (Watch, Holdable) {
-        (watch(self.0), Holdable(HELD.replace(self.1)))
+    /// [`watch`] the same flag on this thread, in the same time and with the same [`stop`].
+    pub fn watch(self) -> (Watch, Holdable, Stoppable) {
+        let time = Holdable(HELD.replace(self.held));
+        (watch(self.flag), time, Stoppable(STOP.replace(self.stop)))
     }
 }
 
@@ -318,5 +328,38 @@ mod tests {
         assert!(std::thread::spawn(move || !past(far)).join().unwrap());
         drop(outer);
         assert!(!past(far) && !over(None) && over(Some(Instant::now())));
+    }
+
+    #[test]
+    fn a_stop_is_heard_by_all_threads_of_a_solve() {
+        stop(); // nobody is stoppable here
+        assert!(!stopped() && !over(None));
+        let whole = stoppable();
+        let (first, second) = (watched(), watched());
+        let there = std::thread::spawn(move || {
+            let _same = first.watch();
+            let before = over(None);
+            stop();
+            (before, over(None))
+        });
+        assert_eq!(there.join().unwrap(), (false, true));
+        assert!(
+            stopped() && over(None),
+            "a thread that it started has stopped it"
+        );
+        let there = std::thread::spawn(move || {
+            let same = second.watch();
+            let heard = over(None);
+            drop(same);
+            (heard, over(None))
+        });
+        assert_eq!(there.join().unwrap(), (true, false));
+        {
+            let _anew = stoppable();
+            assert!(!over(None), "the next search begins anew");
+        }
+        assert!(over(None));
+        drop(whole);
+        assert!(!over(None));
     }
 }

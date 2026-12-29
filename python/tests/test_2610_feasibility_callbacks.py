@@ -287,7 +287,7 @@ def test_a_callback_that_raises_refuses_the_result(name, which, options):
     assert m.solve(time_limit=60).status == "optimal"
 
 
-@pytest.mark.parametrize("which", ["convex", "spatial"])
+@pytest.mark.parametrize("which", ENGINES)
 def test_a_malformed_cut_is_an_error(which):
     m, _, _ = ENGINES[which]()
     other = dm.Model()
@@ -297,7 +297,29 @@ def test_a_malformed_cut_is_an_error(which):
         CutResult(terms=[(m._variables[0][0], math.nan)], sense="<=", rhs=0.0),
     ):
         with pytest.raises(ValueError, match="not found|not finite"):
-            m.solve(time_limit=60, lazy_constraints=lambda ctx, model, cut=cut: [cut])
+            # With the other callback also a linear model is one for the crate's own search.
+            m.solve(
+                time_limit=60,
+                lazy_constraints=lambda ctx, model, cut=cut: [cut],
+                incumbent_callback=lambda c, m, s: True,
+            )
+
+
+def test_a_row_of_other_columns_does_not_read_as_a_refused_model():
+    """The extension refuses a model with a ``ValueError``, after which another engine solves
+    it (the review of #2971)."""
+    from discopt import _rust
+
+    repr_ = _rust.model_to_repr(_knapsack()[0], None)
+    asked = []
+
+    def on_point(nodes, bound, best, value, x):
+        asked.append(x)
+        return [([x.size], [1.0], None, 0.0)]
+
+    with pytest.raises(IndexError, match="a row of other columns"):
+        _rust.solve_model_py(repr_, on_point=on_point, writes_rows=True)
+    assert len(asked) == 1
 
 
 @pytest.mark.parametrize("which", ENGINES)
