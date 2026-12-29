@@ -186,27 +186,29 @@ The release procedure that produces these entries is documented in
 
 ### Changed
 
+- **Behaviour change: with a `cut_callback`, `optimal` can now come back as `feasible`, and `infeasible` as `unknown`.
+  Pass the new `trust_cuts=True` to `Model.solve` to keep the old status (#2610).** A wrong cut can remove the optimum,
+  and no check against known points rules that out, yet the result claimed a proof. Now a solve certifies nothing that
+  rests on cuts that were not proven valid: the solution is the same, `gap_certified` and `bound_valid` are `False`,
+  `root_bound` is `None`, and a warning says why. With `trust_cuts=True`, your word that the cuts hold, nothing changes;
+  a cut that excludes a verified point still raises. Without it a solve keeps its certificate only where every cut it
+  used was proven. **`solver="bb"` proves none**, so every solve there that takes a cut is affected. The Rust solver
+  proves as many as it can in a quarter of its time, or half a second if that is more, which depends on the machine;
+  with `deterministic=True` it counts work instead, so the same cuts are proven on every machine. The ReLU cuts of
+  `NNFormulation(..., ideal_cuts=True)` are discopt's own and need nothing.
 - **`cut_callback` no longer takes a model away from the Rust solver, and its cuts now raise the bound of a nonconvex
   model (#2610).** It sent every model to the search in Python, where on a nonconvex one the cuts helped the local
   solves and not the bound. Now the Rust solver asks for cuts at each open node, for linear models, convex ones with
   integers, declared logic and nonconvex models, and puts them into the relaxation there. `solver="rust"` takes the
   callback too; it refused it. Where a cut moved the relaxation solution the callback is asked again at the same node.
   **Cuts are checked in both directions**: each against the feasible points known so far, and each new point against
-  the cuts so far. **After the search it looks for a better solution that breaks a cut**, for a quarter of the solve's
-  time or half a second at most. A wrong cut that no point had shown until then ends the solve with the same
+  the cuts so far. **After the search it looks for a better solution that breaks a cut**, for at most a quarter of the
+  solve's time, or half a second if that is more. A wrong cut that no point had shown until then ends the solve with the same
   `CutValidationError`, and `solver_stats["cut_validation/proven"]` and `["cut_validation/unproven"]` count the cuts
   that the answer is proven not to rest on and the others. A valid cut is no longer refused because a point within the tolerances of a model
   without interior, such as `(x - y)**2 <= 0`, breaks it. A solve that ends without calling it, or `node_callback`,
   says so in a `UserWarning`, also for a geometric program or a convex model without integers. The ReLU separator of
   `discopt.ml` keeps its own route on the same engine. `solver="bb"` still runs the older engines.
-- **A solve certifies nothing that rests on unproven cuts of a `cut_callback`, unless you pass the new
-  `trust_cuts=True` (#2610).** A wrong cut can remove the optimum, and no check against known points rules that out, yet
-  the result claimed a proof. Now `optimal` becomes `feasible` with the same solution, `infeasible` becomes `unknown`,
-  `gap_certified` and `bound_valid` are `False`, `root_bound` is `None`, and a warning says so. **If you know that your
-  cuts hold, pass `trust_cuts=True` to `Model.solve`** and nothing changes; a cut that excludes a verified point still
-  raises. Without it a solve keeps its certificate only where every cut it used was proven, which depends on the time
-  that takes, and `solver="bb"` never proves one. The ReLU cuts of `NNFormulation(..., ideal_cuts=True)` are discopt's own
-  and need nothing.
 - **`incumbent_callback` and `lazy_constraints` no longer take a model away from the Rust solver (#2610).** They sent
   every nonlinear model, and with `incumbent_callback` every linear one, to the search in Python. Now the Rust solver
   asks them about each point that would be the best one, for linear models, convex ones with integers, declared logic

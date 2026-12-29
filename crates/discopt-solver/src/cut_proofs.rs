@@ -11,20 +11,20 @@
 //! by one. None is a proof that the answer does not rest on the row. A solution shows that the row is
 //! wrong, and the answer with it. Neither comes where the time is over, and the report says so.
 
-use crate::cuts::{Kept, Shared};
+use crate::cuts::{Kept, Look, Shared};
 use crate::separate::CUT_TOL;
 use crate::verdict::{sum_of, write};
 use crate::{Row, Solution, SolveOptions, SolveStatus};
 use discopt_core::bnb::convex_solve::is_empty;
 use discopt_core::bnb::point_check::PointCheck;
-use discopt_core::clock::{self, Instant};
+use discopt_core::clock;
 use discopt_core::expr::{ConstraintRepr, ConstraintSense, ModelRepr, ObjectiveSense, VarType};
-use std::time::Duration;
 
 /// A solution breaks a row if it does so by more than this, relative to the row's numbers, and is
 /// better than a bound if it is so by more. Ten times what a point may miss a row by.
 const MARGIN: f64 = 10.0 * CUT_TOL;
-/// The part of the time for the look for any better solution, before the rows one by one.
+/// The part of the time that is left for the look for any better solution, before the rows one by
+/// one.
 const WHOLE: f64 = 0.25;
 /// Nodes of the first look at a row. Each later one has ten times as many.
 const FIRST_NODES: usize = 100;
@@ -33,18 +33,16 @@ const SHARE: f64 = 4.0;
 /// Most rows that a look takes with it, the ones proved last.
 const TAKEN_ALONG: usize = 200;
 
-/// Look at the rows of `shared` that the search was given, for the claim of `answer`, in at most
-/// `most`. `other` solves another model for its solutions, as the caller counts them.
+/// Look at the rows of `shared` that the search was given, for the claim of `answer`, for as long as
+/// `look` allows. `other` solves another model for its solutions, as the caller counts them.
 pub(crate) fn prove(
     shared: &Shared,
     answer: &Solution,
     opts: &SolveOptions,
-    most: Duration,
+    look: &Look,
     other: impl Fn(&ModelRepr, &SolveOptions) -> Option<Solution>,
 ) {
-    let deadline = Instant::now() + most;
     let _watching = clock::watch(opts.interrupt.clone());
-    let is_over = || clock::raised() || Instant::now() >= deadline;
     let empty = answer.status == SolveStatus::Infeasible;
     if !empty && answer.bound.is_none_or(|b| !b.is_finite()) {
         return; // nothing is claimed
@@ -67,27 +65,35 @@ pub(crate) fn prove(
     let Ok(mut check) = PointCheck::new(&given).map(|c| c.switched(opts.switched)) else {
         return;
     };
-    let own = |nodes: usize, time: Duration| SolveOptions {
-        time_limit: Some(time.max(Duration::from_millis(5))),
-        max_nodes: nodes.min(opts.max_nodes),
-        threads: opts.threads,
-        rel_gap: 0.5,
-        interrupt: opts.interrupt.clone(),
-        local_options: opts.local_options.clone(),
-        trial: true,
-        switched: opts.switched,
-        extra: opts.extra,
-        ..SolveOptions::default()
+    let solve = |m: &ModelRepr, nodes: usize, part: f64| {
+        let (time, most) = look.share(part);
+        let own = SolveOptions {
+            time_limit: Some(time),
+            max_nodes: nodes.min(most).min(opts.max_nodes),
+            threads: opts.threads,
+            deterministic: opts.deterministic,
+            rel_gap: 0.5,
+            interrupt: opts.interrupt.clone(),
+            local_options: opts.local_options.clone(),
+            trial: true,
+            switched: opts.switched,
+            extra: opts.extra,
+            ..SolveOptions::default()
+        };
+        let found = other(m, &own);
+        look.spent.count(found.as_ref().map_or(0, |f| f.nodes));
+        found
     };
     let mut proved: Vec<Row> = Vec::new();
     // Bounds alone prove a cover of a knapsack row: with 100 variables this took 0.6 ms for each,
     // and a search 7 ms.
     let mut open = Vec::new();
     for (k, row) in shared.to_prove() {
-        if is_over() {
+        if look.is_over() {
             return;
         }
-        if is_empty(&broken(&base, &row, &[]), Some(deadline)) {
+        look.spent.count(1);
+        if is_empty(&broken(&base, &row, &[]), Some(look.deadline())) {
             shared.is_proved(k);
             proved.push(Sides::of(&row, &given).kept());
         } else {
@@ -96,9 +102,9 @@ pub(crate) fn prove(
     }
     // No better solution at all breaks no row, not even one that is not kept any more. For no
     // solution at all, that was tried.
-    if !empty && (!open.is_empty() || shared.has_forgotten()) && !is_over() {
+    if !empty && (!open.is_empty() || shared.has_forgotten()) && !look.is_over() {
         let share = if open.is_empty() { 1.0 } else { WHOLE };
-        let found = other(&base, &own(usize::MAX, most.mul_f64(share)));
+        let found = solve(&base, usize::MAX, share);
         if found
             .as_ref()
             .is_some_and(|f| f.status == SolveStatus::Infeasible)
@@ -116,13 +122,12 @@ pub(crate) fn prove(
         let mut later = Vec::new();
         let n = open.len();
         for (i, (k, row)) in open.into_iter().enumerate() {
-            if is_over() {
+            if look.is_over() {
                 return;
             }
-            let left = deadline.saturating_duration_since(Instant::now());
-            let share = left.mul_f64((SHARE / (n - i) as f64).min(1.0));
+            let share = (SHARE / (n - i) as f64).min(1.0);
             let along = &proved[proved.len().saturating_sub(TAKEN_ALONG)..];
-            let Some(found) = other(&broken(&base, &row, along), &own(nodes, share)) else {
+            let Some(found) = solve(&broken(&base, &row, along), nodes, share) else {
                 continue;
             };
             if found.status == SolveStatus::Infeasible {

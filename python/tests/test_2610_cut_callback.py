@@ -661,6 +661,43 @@ def test_a_direct_call_of_the_solver_judges_too(looked):
     assert r.status == "optimal" and r.gap_certified
 
 
+@pytest.mark.smoke
+@pytest.mark.parametrize("which", [*ENGINES, "ring"])
+def test_a_deterministic_solve_proves_the_same_cuts_on_every_machine(which):
+    """The look after the search ends on its work then and not on the clock, so whether a result
+    is certified can be asserted without ``trust_cuts``."""
+
+    def solve():
+        if which == "ring":
+            m, x = _ring()
+            cut = lambda ctx, model: [_facet(x, i) for i in range(9)]  # noqa: E731
+        else:
+            m, points, _ = ENGINES[which]()
+
+            def cut(ctx, model):
+                found = _separates(points, ctx.x_relaxation)
+                x = m._variables[0]
+                return found and [
+                    CutResult([(x[j], a) for j, a in enumerate(found[0])], "<=", found[1])
+                ]
+
+        return m.solve(time_limit=600, deterministic=True, cut_callback=cut)
+
+    first, second = solve(), solve()
+    assert "discopt-solver" in first.algorithm_route
+    assert first.status == "optimal" and first.gap_certified and first.bound_valid
+    assert first.solver_stats["cut_validation/proven"] > 0
+    tally = [f"cut_validation/{k}" for k in ("cuts", "proven", "unproven", "witness_checks")]
+    for r in (first, second):
+        r.tally = [r.solver_stats.get(k, 0) for k in tally]
+    assert first.tally == second.tally
+    assert (first.node_count, first.objective, first.bound) == (
+        second.node_count,
+        second.objective,
+        second.bound,
+    )
+
+
 def test_trust_is_a_yes_or_a_no():
     m, x = _ring()
     with pytest.raises(TypeError, match="trust_cuts must be True or False"):

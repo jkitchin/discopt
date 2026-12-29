@@ -20,11 +20,13 @@ use crate::{BuildRefusal, Row, Solution, SolveOptions, SolveStatus};
 use discopt_core::bnb::in_tree_presolve::one_per_scalar;
 use discopt_core::bnb::point_check::{CheckedPoint, PointCheck, Settled};
 use discopt_core::bnb::spatial_kernel::FixedRow;
+use discopt_core::bnb::spatial_solve::{node_work, work_time};
 use discopt_core::caller_cuts::{self, Cutter, Cutting, Place};
 use discopt_core::clock::{self, Instant, Stoppable};
 use discopt_core::debug;
 use discopt_core::expr::ModelRepr;
-use std::cell::{OnceCell, RefCell};
+use discopt_core::work::lu_tally;
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -40,9 +42,11 @@ const ROWS_PER_ROUND: usize = 200;
 /// leaves a point out only if it misses it by more than this many times its excess.
 const MAGNIFIED: f64 = 1e4;
 /// The time for the look at the rows after a solve, as a part of what the solve took, and the
-/// least there is.
+/// least there is. With `deterministic` both are counted in work ([`Spent`]).
 const LOOK_SHARE: f64 = 0.25;
 const LEAST_LOOK: Duration = Duration::from_millis(500);
+/// Nodes that a solve of the look may take however little work is left.
+const LEAST_NODES: usize = 100;
 
 /// Where a solve asks for rows, in the variables and the units of the model as given.
 #[derive(Clone, Debug, PartialEq)]
@@ -106,10 +110,87 @@ pub struct CutsAtNodes<'m> {
     shared: Arc<Shared>,
     /// [`LEAST_LOOK`]. A test of what is proved gives more, for a slow machine.
     pub(crate) least: Duration,
+    /// Of the model's expressions, for [`Spent`].
+    size: usize,
     _cutting: Cutting,
     _current: Current,
     _watching: Watching<'m>,
     _stoppable: Stoppable,
+}
+
+/// The time since this began: with `deterministic`, the time that the work done on this thread
+/// mostly takes, so that what is decided by it does not depend on the machine.
+pub(crate) struct Spent {
+    began: Instant,
+    tally: u64,
+    /// Nodes since then, and the work of one apart from its factorizations.
+    nodes: Cell<u64>,
+    node: u64,
+}
+
+impl Spent {
+    /// `size` is that of the model's expressions.
+    fn on(size: usize) -> Self {
+        Spent {
+            began: Instant::now(),
+            tally: lu_tally(),
+            nodes: Cell::new(0),
+            node: node_work(size as u64),
+        }
+    }
+
+    /// A solve took so many nodes; one that needed none counts as one.
+    pub(crate) fn count(&self, nodes: usize) {
+        self.nodes.set(self.nodes.get() + nodes.max(1) as u64);
+    }
+
+    pub(crate) fn time(&self) -> Duration {
+        match clock::is_deterministic() {
+            true => work_time(lu_tally().wrapping_sub(self.tally) + self.nodes.get() * self.node),
+            false => self.began.elapsed(),
+        }
+    }
+}
+
+/// The time and the nodes for a solve that may take `time`, where a node mostly takes `node`:
+/// with `deterministic` the nodes end it, and otherwise the time.
+fn share(time: Duration, node: Duration) -> (Duration, usize) {
+    let nodes = match clock::is_deterministic() {
+        true => (time.as_secs_f64() / node.as_secs_f64().max(1e-9)) as usize,
+        false => usize::MAX,
+    };
+    (clock::budget(time), nodes.max(LEAST_NODES))
+}
+
+/// How long the look at the rows may take.
+pub(crate) struct Look {
+    /// The end by the clock.
+    deadline: Instant,
+    most: Duration,
+    /// What a node of the solve before took.
+    node: Duration,
+    pub(crate) spent: Spent,
+}
+
+impl Look {
+    pub(crate) fn is_over(&self) -> bool {
+        clock::past(self.deadline) || self.left().is_zero()
+    }
+
+    pub(crate) fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
+    fn left(&self) -> Duration {
+        self.most.saturating_sub(self.spent.time())
+    }
+
+    /// The time and the nodes for a solve that may take `part` of what is left.
+    pub(crate) fn share(&self, part: f64) -> (Duration, usize) {
+        let (time, nodes) = share(self.left().mul_f64(part), self.node);
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        (time.min(left).max(Duration::from_millis(5)), nodes)
+    }
 }
 
 impl CutsAtNodes<'_> {
@@ -117,8 +198,10 @@ impl CutsAtNodes<'_> {
     /// rows. For each row that a search was given it is asked whether a better solution than the
     /// answer breaks it, by `other`, which solves another model for its solutions. A solution ends
     /// the solve like one that a search finds, and none proves that the answer holds without the row
-    /// ([`CutReport::proved`]). This takes a quarter of the time of `by` or half a second at most,
-    /// and nothing past the time limit.
+    /// ([`CutReport::proved`]). This takes at most a quarter of the time of `by`, or half a second
+    /// if that is more, and nothing past the time limit. With `deterministic` it is a quarter of the
+    /// work that `by` did, or what is mostly done in half a second: the same rows are proved on
+    /// every machine.
     ///
     /// If `by` says that there is no solution, it is asked once more without the rows before: a
     /// row with the wrong sign leaves nothing over. If it proves the same then or finds a point,
@@ -130,11 +213,14 @@ impl CutsAtNodes<'_> {
         by: impl Fn(&SolveOptions) -> Result<Option<T>, BuildRefusal>,
         other: impl Fn(&ModelRepr, &SolveOptions) -> Option<Solution>,
     ) -> Result<Option<T>, BuildRefusal> {
-        let began = Instant::now();
+        let _determined = clock::determine(opts.deterministic, opts.time_limit);
+        let (began, spent) = (Instant::now(), Spent::on(self.size));
         let Some(first) = by(opts)? else {
             return Ok(None);
         };
-        let took = began.elapsed();
+        spent.count(solution(&first).nodes);
+        let took = spent.time();
+        let node = took / u32::try_from(solution(&first).nodes.max(1)).unwrap_or(u32::MAX);
         let left =
             || (opts.time_limit).map_or(Duration::MAX, |t| t.saturating_sub(began.elapsed()));
         let report = self.report();
@@ -144,8 +230,10 @@ impl CutsAtNodes<'_> {
         let _nobody = caller_cuts::cut_by(None);
         let empty = |t: &T| solution(t).status == SolveStatus::Infeasible;
         if empty(&first) {
+            let (time_limit, max_nodes) = share(2 * took.max(self.least), node);
             let again = SolveOptions {
-                time_limit: Some(left().min(2 * took.max(self.least))),
+                time_limit: Some(left().min(time_limit)),
+                max_nodes: max_nodes.min(opts.max_nodes),
                 ..opts.clone()
             };
             if let Some(second) = by(&again)? {
@@ -157,8 +245,14 @@ impl CutsAtNodes<'_> {
         }
         let _current = Current(CURRENT.replace(None));
         let _unheard = debug::listen_to_none();
-        let most = left().min(took.mul_f64(LOOK_SHARE).max(self.least));
-        cut_proofs::prove(&self.shared, solution(&first), opts, most, other);
+        let most = took.mul_f64(LOOK_SHARE).max(self.least);
+        let look = Look {
+            deadline: Instant::now() + left().min(clock::budget(most)),
+            most,
+            node,
+            spent: Spent::on(self.size),
+        };
+        cut_proofs::prove(&self.shared, solution(&first), opts, &look, other);
         if let Some(log) = &opts.log {
             let CutReport {
                 proved, unproved, ..
@@ -243,6 +337,7 @@ pub fn cut_at_nodes<'m>(
     });
     CutsAtNodes {
         least: LEAST_LOOK,
+        size: model.arena.len(),
         _cutting: caller_cuts::cut_by(Some(Arc::clone(&shared) as _)),
         _current: Current(CURRENT.replace(Some(Arc::clone(&shared)))),
         _watching: watching,

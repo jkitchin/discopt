@@ -11972,15 +11972,16 @@ class Model:
             there is no subtree-scoped pool to hold such a cut.
 
             After the search the default solver and ``solver="rust"`` look for a
-            solution that is better than the answer and breaks a cut, for a
-            quarter of the solve's time or half a second at most. One that is
-            found raises the same error. Where it is proved that there is none,
+            solution that is better than the answer and breaks a cut, for at most
+            a quarter of the solve's time, or half a second if that is more. One
+            that is found raises the same error. Where it is proved that there is none,
             the answer does not rest on the cut, and
             ``SolveResult.solver_stats["cut_validation/proven"]`` counts it.
             ``["cut_validation/unproven"]`` counts the others that a relaxation
             used. With any of these the result certifies nothing, unless
             ``trust_cuts=True``. How many are proved in that time depends on the
-            speed of the machine. ``solver="bb"`` has no such look, so there
+            speed of the machine, unless ``deterministic=True``: then the look
+            ends on the work it did. ``solver="bb"`` has no such look, so there
             every cut stays unproven.
         trust_cuts : bool, default False
             Your word that every feasible point of the model satisfies every cut

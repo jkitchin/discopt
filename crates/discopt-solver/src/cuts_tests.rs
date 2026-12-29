@@ -666,6 +666,33 @@ fn a_wrong_row_that_no_search_met_is_found_after_it() {
     );
 }
 
+/// A nonconvex quadratic on a ball, with `x <= y` and `y <= x` as one row: `(x - y)^power <= 0`.
+fn on_a_line(seed: u64, power: u32) -> ModelRepr {
+    let mut r = Random(seed * 104_729);
+    let mut m = Model::new();
+    let x: Vec<Var> = (0..4)
+        .map(|_| m.add_var(VarType::Continuous, -2.0, 2.0).unwrap())
+        .collect();
+    let mut goal = Expr::from(0.0);
+    for i in 0..4 {
+        for j in 0..i {
+            goal += r.within(-9, 9) / 4.0 * x[i] * x[j];
+        }
+        goal += r.within(-9, 9) / 4.0 * x[i];
+    }
+    let off = x[0] - x[1];
+    let square = off.clone() * off;
+    let row = match power {
+        2 => square,
+        _ => square.clone() * square,
+    };
+    m.add_constraint(-INF, row, 0.0).unwrap();
+    let ball: Expr = x.iter().map(|&x| x * x).sum();
+    m.add_constraint(-INF, ball, 5.0).unwrap();
+    m.set_objective(ObjectiveSense::Minimize, goal).unwrap();
+    whole(&m)
+}
+
 /// `(x - y)^m <= 0` is `x = y`, but a point within the tolerance has `x` and `y` further apart.
 /// It does not show that `x <= y` is wrong, and that `x <= y - 0.2` is wrong is still seen.
 #[test]
@@ -676,28 +703,7 @@ fn a_row_that_holds_is_not_refused_for_a_tolerance() {
     for seed in 1..=12 {
         for power in [2, 4] {
             for by in [0.0, 0.2] {
-                let mut r = Random(seed * 104_729);
-                let mut m = Model::new();
-                let x: Vec<Var> = (0..4)
-                    .map(|_| m.add_var(VarType::Continuous, -2.0, 2.0).unwrap())
-                    .collect();
-                let mut goal = Expr::from(0.0);
-                for i in 0..4 {
-                    for j in 0..i {
-                        goal += r.within(-9, 9) / 4.0 * x[i] * x[j];
-                    }
-                    goal += r.within(-9, 9) / 4.0 * x[i];
-                }
-                let off = x[0] - x[1];
-                let square = off.clone() * off;
-                let row = match power {
-                    2 => square,
-                    _ => square.clone() * square,
-                };
-                m.add_constraint(-INF, row, 0.0).unwrap();
-                let ball: Expr = x.iter().map(|&x| x * x).sum();
-                m.add_constraint(-INF, ball, 5.0).unwrap();
-                m.set_objective(ObjectiveSense::Minimize, goal).unwrap();
+                let m = on_a_line(seed, power);
                 let rows = move |_: &CutNode| -> Vec<Row> {
                     let row = |sign: f64| Row {
                         terms: vec![(0, sign), (1, -sign)],
@@ -709,7 +715,7 @@ fn a_row_that_holds_is_not_refused_for_a_tolerance() {
                         false => vec![row(1.0)],
                     }
                 };
-                let (found, report, _) = cut_within(short, &whole(&m), &opts(), rows);
+                let (found, report, _) = cut_within(short, &m, &opts(), rows);
                 let what = format!("{seed} {power} {by} {found:?} {report:?}");
                 if by == 0.0 {
                     assert!(report.excluded.is_none(), "{what}");
@@ -806,4 +812,56 @@ fn a_row_that_is_forgotten_is_not_proved() {
     // That there is no better solution at all proves them as well.
     let (_, report, _) = cut(&m, &opts(), rounds());
     assert_eq!(report.unproved, 0, "{report:?}");
+}
+
+/// With `deterministic` a slow machine proves the same rows as a fast one (#2610). The least look
+/// is short here, so that it is what ends the look at some models.
+#[test]
+fn a_slow_clock_leaves_the_look_at_the_rows_as_it_was() {
+    type Write = Arc<dyn Fn(&CutNode) -> Vec<Row> + Send + Sync>;
+    let mut models: Vec<(String, ModelRepr, Write)> = Vec::new();
+    models.push((
+        "hyperbolas".into(),
+        hyperbolas(None),
+        Arc::new(|_| facets(None)),
+    ));
+    for (k, kind) in KINDS.into_iter().enumerate() {
+        for seed in 1..=4 {
+            let (m, all) = random(&mut Random(seed * 7919 + k as u64), kind, true);
+            let write = move |at: &CutNode| separates(&all, &at.x).into_iter().collect();
+            models.push((format!("{kind:?} {seed}"), m, Arc::new(write)));
+        }
+    }
+    let row = |sign: f64| Row {
+        terms: vec![(0, sign), (1, -sign)],
+        lower: -INF,
+        upper: 0.0,
+    };
+    for seed in 1..=3 {
+        let write = move |_: &CutNode| vec![row(1.0), row(-1.0)];
+        models.push((format!("line {seed}"), on_a_line(seed, 2), Arc::new(write)));
+    }
+    let run = |m: &ModelRepr, write: &Write, slower: f64| {
+        let own = SolveOptions {
+            deterministic: true,
+            time_limit: None,
+            ..opts()
+        };
+        let write = Arc::clone(write);
+        let _slow = discopt_core::clock::hasten(slower);
+        let (found, report, _) =
+            cut_within(Duration::from_millis(50), m, &own, move |at| write(at));
+        let bits = |v: Option<f64>| v.map(f64::to_bits);
+        let (value, bound) = (bits(found.objective), bits(found.bound));
+        (found.status, found.nodes, value, bound, report)
+    };
+    let (mut proved, mut unproved) = (0, 0);
+    for (what, m, write) in &models {
+        let fast = run(m, write, 1.0);
+        assert_eq!(run(m, write, 100.0), fast, "{what}");
+        proved += fast.4.proved;
+        unproved += fast.4.unproved;
+    }
+    println!("{proved} rows proved, {unproved} not");
+    assert!(proved > 20 && unproved > 0);
 }

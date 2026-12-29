@@ -1292,7 +1292,7 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
         let nodes = (self.nodes + self.part_nodes) as u64;
         let iterations = self.solver.iterations() as u64;
         crate::work::lu_tally().wrapping_sub(self.tally)
-            + nodes * (NODE + NODE_SIZE * self.size)
+            + nodes * node_work(self.size)
             + iterations * self.iteration()
     }
 
@@ -2460,8 +2460,14 @@ fn tightening_work() -> u64 {
     (time.as_secs_f64() * SECOND as f64) as u64
 }
 
+/// The work of a node of a model whose expressions have `size` nodes, apart from the
+/// factorizations of its LPs ([`crate::work::lu_tally`]).
+pub fn node_work(size: u64) -> u64 {
+    NODE + NODE_SIZE * size
+}
+
 /// The time `work` would take at [`SECOND`] units a second.
-fn work_time(work: u64) -> Duration {
+pub fn work_time(work: u64) -> Duration {
     Duration::from_nanos(work.saturating_mul(1_000_000_000 / SECOND))
 }
 

@@ -113,10 +113,11 @@ After the search the rows that a relaxation was given are looked at (`cut_proofs
 breaks one and is better than the bound of the answer, by more than 1e-5 relative? Bound propagation is asked first,
 then the model for any better solution, and then the model once for each row. A solution ends the solve with the
 same error. None is a proof that the bound does not rest on the row (`CutReport::proved`,
-`solver_stats["cut_validation/proven"]`). This takes a quarter of the time of the search or half a second at most, and
-what is still open then is `unproven`, as is a row that is not kept any more (`KEPT_ROWS`) unless there is no better
+`solver_stats["cut_validation/proven"]`). This takes at most a quarter of the time of the search, or half a second if that
+is more, and what is still open then is `unproven`, as is a row that is not kept any more (`KEPT_ROWS`) unless there is no better
 solution at all. A model that is infeasible with rows is solved once more without them before
-that, for at most 1 s or twice the time so far. **With one of the two callbacks above a row may
+that, for at most twice the time so far, or 1 s if that is more. With `deterministic` all of these are counted in
+work and nodes (`Spent`, `Look` in `cuts.rs`), so the same rows are proved on every machine. **With one of the two callbacks above a row may
 take a point that they would refuse**, so such a solve uses only methods that leave out no point from the
 start (`solve_judged`).
 
