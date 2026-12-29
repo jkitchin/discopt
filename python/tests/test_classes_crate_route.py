@@ -928,8 +928,6 @@ def test_a_condition_is_met_as_it_is_written():
         ("gdp_method", "binary_multiplication"),
         ("gdp_method", "loa"),
         ("sensitivity", True),
-        ("lazy_constraints", lambda ctx, model: []),
-        ("incumbent_callback", lambda ctx, model, sol: True),
         ("cut_callback", lambda ctx, model: []),
         ("solution_pool", True),
         ("solution_pool_capacity", 5),

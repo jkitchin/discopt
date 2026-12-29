@@ -172,6 +172,18 @@ The release procedure that produces these entries is documented in
 
 ### Changed
 
+- **`incumbent_callback` and `lazy_constraints` no longer take a model away from the Rust solver (#2610).** They sent
+  every nonlinear model, and with `incumbent_callback` every linear one, to the search in Python. Now the Rust solver
+  asks them about each point that would be the best one, for linear models, convex ones with integers, declared logic
+  and nonconvex models, and also with `solver="rust"`, which refused them. A callback that keeps every point leaves
+  that search as it is, but as with `node_callback` a few steps before it are left out. **With only integer variables
+  the best point that is kept is now proven optimal**; the search in Python often ended as `feasible`. With continuous
+  variables a refusal is about one point, so the result is still `feasible` unless a point as good is kept. **For a
+  maximum, `incumbent_obj` and `node_bound` now have the sign of the objective in these two callbacks as well, on every
+  engine**, like `best_bound`. They had the opposite sign in the Python search, so a callback that turned the sign back
+  has to stop doing so. `cut_callback` still sends a model to the older engines, and so does either callback on an LP
+  or a continuous convex model. `lazy_constraints` alone on a linear model keeps its route, which is on the same
+  engine.
 - **`node_callback` no longer takes a model away from the Rust solver (#2610).** It sent the model to the older
   engines: a nonconvex one to the search in Python, a linear one to the MILP engine without its presolve. Now it
   watches the Rust solver's own search, for linear models, convex ones with integers, declared logic and

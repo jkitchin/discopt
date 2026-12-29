@@ -72,14 +72,14 @@ class CallbackContext:
         LP's dual objective proved them worse than the incumbent). The type
         keeps ``None`` for compatibility.
     node_bound : float or None
-        Current node's bound from the relaxation; present whenever ``x_relaxation``
-        is.
+        In a ``node_callback``, the current node's bound from the relaxation; present
+        whenever ``x_relaxation`` is. ``lazy_constraints`` and ``incumbent_callback`` are
+        asked about a point: this is its objective, or in the older engines the bound of
+        the node that it is the relaxation's solution of, and ``None`` where neither is
+        known.
 
-    In a ``node_callback`` every value has the sense of the model, whichever engine
-    calls it. A solve can go on in a second engine, which counts its nodes from the
-    start. ``lazy_constraints`` and ``incumbent_callback`` get ``incumbent_obj`` and
-    ``node_bound`` from the Python spatial tree in its own sense, a minimization: with
-    the opposite sign for a MAXIMIZE. ``best_bound`` has the sense of the model there too.
+    Every value has the sense of the model, whichever engine calls. A solve can go on in a
+    second engine, which counts its nodes from the start.
     """
 
     node_count: int
@@ -140,9 +140,12 @@ class CutResult:
 class LazyConstraintCallback(Protocol):
     """Protocol for lazy constraint (cut) callbacks.
 
-    Called at each integer-feasible node. Return a list of
+    Called for each integer-feasible point that would be accepted. Return a list of
     :class:`CutResult` objects to add as linear constraints, or an
-    empty list to accept the solution.
+    empty list to accept the solution. The rows are constraints of the problem:
+    every solution has to keep them. A row that the point keeps does not say what is
+    wrong with it, so where all of them are of that kind the point is refused, and the
+    solve proves no bound better than its objective.
     """
 
     def __call__(
@@ -378,8 +381,7 @@ class NodeCutContext:
         would normally be asked to cut off.
     node_bound : float
         The node's relaxation objective, in the solver's INTERNAL (minimize)
-        sense — as :attr:`CallbackContext.node_bound` in ``lazy_constraints`` and
-        ``incumbent_callback``, but not in ``node_callback`` — so
+        sense — unlike :attr:`CallbackContext.node_bound` — so
         a maximize model reports the negated value. ``incumbent_obj`` and
         ``best_bound`` are in the model's own sense.
     incumbent_obj : float or None

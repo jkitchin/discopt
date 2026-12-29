@@ -69,6 +69,7 @@ mod symmetry;
 mod tables;
 mod tasks;
 mod valid;
+mod verdict;
 
 /// The README's example is a test.
 #[doc = include_str!("../README.md")]
@@ -84,7 +85,8 @@ pub use direct::DirectOptions;
 pub use discopt_core::bnb::outer_approx::{OaCuts, OaOptions, OaStart, OaStep};
 pub use discopt_core::bnb::spatial_build::{BuildRefusal, RefusalKind};
 pub use discopt_core::bnb::spatial_solve::{
-    FirstPoint, Log, PointFinder, Solution, SolveMethod, SolveOptions, SolveStatus, Standing,
+    FirstPoint, Log, PointFinder, PointJudge, PointVerdict, Solution, SolveMethod, SolveOptions,
+    SolveStatus, Standing,
 };
 pub use discopt_core::expr::{ObjectiveSense, VarType};
 pub use discopt_core::operator::{check as check_operator, Operator};
@@ -112,6 +114,7 @@ pub use separate::{Point, Rows, Separator};
 pub use structure::Structure;
 pub use surrogate::{Surrogate, SurrogateOptions};
 pub use tasks::{InfeasibleSubsystem, Moved, Multipliers, Sensitivity};
+pub use verdict::{solve_judged, Caller, Judge, JudgedAnswer, OnNode, Row, SoFar, Verdict};
 
 use crate::eliminate::Shrunk;
 use crate::exact_sums::{exact_sums, with_columns};
@@ -578,6 +581,9 @@ fn search(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRefus
 fn by_method(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRefusal> {
     let started = Instant::now();
     let _until = poly::until(opts.time_limit.and_then(|t| started.checked_add(t)));
+    if opts.judge.is_some() {
+        return every_point(model, opts);
+    }
     // What the other methods make of such a model may take all of the time.
     let spare = some_point(model, opts);
     let mut found = search_methods(model, &remaining(opts, started));
@@ -589,6 +595,33 @@ fn by_method(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRe
         fall_back(s, p, opts);
     }
     found
+}
+
+/// The methods that leave no point of the model out because another one is as good, for a caller
+/// who may refuse that one ([`SolveOptions::judge`]): no bound from the objective alone, no half
+/// of a symmetric box, no order among equal blocks, and no point found beside the search.
+fn every_point(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRefusal> {
+    let started = Instant::now();
+    if let Some(answer) = linear::solve_linear(model, opts) {
+        return answer;
+    }
+    check_nesting(model)?;
+    let deadline = opts.time_limit.and_then(|t| started.checked_add(t));
+    if let Some(lowered) = products::linearized(model, deadline) {
+        let mut inner = remaining(opts, started);
+        inner.start = inner.start.map(|s| lowered.extend(s));
+        let _part = within("as a MILP");
+        let _form = stands_as_it_is(lowered.model(), model);
+        if let Some(Ok(found)) = linear::solve_linear(lowered.model(), &inner) {
+            return Ok(lowered.judge(found, opts, deadline));
+        }
+    }
+    let refusal = |kind| move |detail| BuildRefusal { kind, detail };
+    let mut local = PounceLocal::new(model)
+        .map_err(refusal(RefusalKind::Function))?
+        .with_options(&opts.local_options)
+        .map_err(refusal(RefusalKind::Option))?;
+    solve_spatial_with(model, &remaining(opts, started), Some(&mut local))
 }
 
 /// Give an answer without a point the point `p` of the model.
