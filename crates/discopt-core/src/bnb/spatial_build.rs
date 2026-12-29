@@ -40,14 +40,15 @@
 
 use crate::bnb::complement::{self, Complement};
 use crate::bnb::elementary::Elementary;
-use crate::bnb::mccormick_patch::{py_finite, Univariate, NO_FORM_RANGE};
+use crate::bnb::mccormick_patch::{entropy_forms_enabled, py_finite, Univariate, NO_FORM_RANGE};
 use crate::bnb::obj_floor::ObjFloor;
 use crate::bnb::spatial_kernel::{
     BlfTerm, EnvTerm, FixedRow, NormTerm, SpatialKernelSpec, UniTerm,
 };
 use crate::clock::Instant;
 use crate::expr::{
-    BinOp, ConstraintSense, ExprId, ExprNode, MathFunc, ModelRepr, ObjectiveSense, UnOp, VarType,
+    BinOp, ConstraintRepr, ConstraintSense, ExprId, ExprNode, MathFunc, ModelRepr, ObjectiveSense,
+    UnOp, VarType,
 };
 use crate::operator::OperatorId;
 use crate::presolve::directed::{
@@ -89,7 +90,9 @@ pub enum RefusalKind {
     Array,
     /// A row, cost or constant is not a usable number.
     NonFinite,
-    /// A column's whole interval lies past the LP infinity sentinel.
+    /// The whole box of a variable lies past the LP infinity sentinel, or, with
+    /// [`SolveOptions::others_follow`](crate::bnb::spatial_solve::SolveOptions), that of a
+    /// lifted column.
     PastSentinel,
     /// The box is empty or has the wrong length.
     BadBox,
@@ -159,6 +162,9 @@ pub struct SpatialBuild {
     pub sense_sign: f64,
     /// Model objective = `sense_sign * (kernel objective + offset)`.
     pub offset: f64,
+    /// A lifted column whose whole range lies past the LP infinity. It is open at every node,
+    /// so nothing that reads it has an envelope there.
+    pub past: Option<usize>,
 }
 
 // ---------------------------------------------------------------------------
@@ -652,6 +658,9 @@ impl<'m> Canon<'m> {
             }
         }
         merged.extend(unmerged);
+        if let Some(c) = self.as_entropy(&mut merged) {
+            coef *= c;
+        }
         if coef == 0.0 || merged.is_empty() {
             return self.constant(coef);
         }
@@ -681,6 +690,68 @@ impl<'m> Canon<'m> {
     fn product_of(&mut self, i: usize, j: usize) -> Result<NodeId, BuildRefusal> {
         let [a, b] = [i, j].map(|j| self.mk(Key::Var(j), Node::Var(j)));
         self.prod(vec![(b, 1.0), (a, 1.0)])
+    }
+
+    /// `a ln u` with `a = c u` as `c` times `u ln u`: the other factor becomes `u` and `c` is
+    /// returned. As a product of two factors it has no lower bound where `u` can be 0. The same
+    /// where `u` is a product with such a factor: `2 x ln(x / s)`.
+    fn as_entropy(&self, factors: &mut [(NodeId, f64)]) -> Option<f64> {
+        let &mut [(f, 1.0), (g, 1.0)] = factors else {
+            return None;
+        };
+        if !entropy_forms_enabled() {
+            return None;
+        }
+        for (i, a, log) in [(0, f, g), (1, g, f)] {
+            if let Node::Call(Func::Log | Func::Log2 | Func::Log10, u) = self.nodes[log] {
+                let within: &[_] = match &self.nodes[u] {
+                    Node::Prod(of) => of,
+                    _ => &[],
+                };
+                for w in std::iter::once(u).chain(within.iter().map(|w| w.0)) {
+                    if let Some(c) = self.multiple(a, w) {
+                        factors[i].0 = w;
+                        return Some(c);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// `c` with `a = c u`. `None` for `a` itself.
+    ///
+    /// One of the two has to be the very node that [`Self::sum`] makes of the other times a
+    /// number, bit for bit, so nothing is taken for a multiple that is only close to one: what a
+    /// coefficient is off by would stand before a `ln u` without an end.
+    fn multiple(&self, a: NodeId, u: NodeId) -> Option<f64> {
+        if a == u {
+            return None;
+        }
+        let parts = |id: NodeId| match &self.nodes[id] {
+            Node::Sum(terms, c) => (terms.clone(), *c),
+            _ => (vec![(1.0, id)], 0.0),
+        };
+        let ((of_a, ka), (of_u, ku)) = (parts(a), parts(u));
+        let alike = of_a.len() == of_u.len() && of_a.iter().zip(&of_u).all(|(v, w)| v.1 == w.1);
+        if !alike {
+            return None;
+        }
+        let pairs: Vec<(f64, f64)> = (of_a.iter().zip(&of_u).map(|(v, w)| (v.0, w.0)))
+            .chain([(ka, ku)])
+            .collect();
+        // `v = c w` and the quotient are rounded once each: `c` is within two steps of it.
+        let factor = |pairs: &[(f64, f64)]| {
+            let &(v, w) = pairs.first()?;
+            let q = v / w;
+            let (down, up) = (next_down(q), next_up(q));
+            [q, down, up, next_down(down), next_up(up)]
+                .into_iter()
+                .find(|c| pairs.iter().all(|&(v, w)| c * w == v))
+        };
+        let swapped: Vec<(f64, f64)> = pairs.iter().map(|&(v, w)| (w, v)).collect();
+        (factor(&pairs).or_else(|| Some(1.0 / factor(&swapped)?)))
+            .filter(|c| c.is_finite() && *c != 0.0)
     }
 
     pub(super) fn canon(&mut self, id: ExprId, depth: usize) -> Result<NodeId, BuildRefusal> {
@@ -2325,8 +2396,57 @@ fn domain_rows(model: &ModelRepr, rows: &mut Vec<FixedRow>) -> Result<(), BuildR
     Ok(())
 }
 
+/// `model` with a row `t >= 0` for each affine `t` over two or more variables whose logarithm,
+/// root or fractional power it takes and that its box lets fall below 0, and a column of each
+/// of those rows, which are the last. The feasible points are the same: the rows say to a
+/// local solve and to a proof where the model is defined. One variable's domain is in its
+/// bounds, by [`domain_box`]. `None` without such a `t`, or with a variable that is an array.
+pub fn with_domain_rows(model: &ModelRepr) -> Option<(ModelRepr, Vec<usize>)> {
+    if model.variables.iter().any(|v| v.size != 1) {
+        return None;
+    }
+    let mut done: HashSet<(Vec<(usize, u64)>, u64)> = HashSet::new();
+    let mut rows = Vec::new();
+    for (mut terms, cst) in domain_arguments(model) {
+        terms.sort_by_key(|e| e.0);
+        let end = |&(j, a): &(usize, f64)| match (a > 0.0, &model.variables[j]) {
+            (true, v) => a * v.lb[0],
+            (false, v) => a * v.ub[0],
+        };
+        let below = terms.iter().map(end).sum::<f64>() + cst < 0.0;
+        let key = terms.iter().map(|&(j, a)| (j, bits(a))).collect();
+        if terms.len() >= 2 && below && done.insert((key, bits(cst))) {
+            rows.push((terms, cst));
+        }
+    }
+    let mut own = (!rows.is_empty()).then(|| model.clone())?;
+    let mut columns = Vec::with_capacity(rows.len());
+    for (terms, cst) in rows {
+        columns.push(terms[0].0);
+        let mut products = Vec::with_capacity(terms.len());
+        for (index, a) in terms {
+            let right = own.arena.add(ExprNode::Variable {
+                name: own.variables[index].name.clone(),
+                index,
+                size: 1,
+                shape: own.variables[index].shape.clone(),
+            });
+            let left = own.arena.add(ExprNode::Constant(a));
+            let op = BinOp::Mul;
+            products.push(own.arena.add(ExprNode::BinaryOp { op, left, right }));
+        }
+        own.constraints.push(ConstraintRepr {
+            body: own.arena.add(ExprNode::SumOver { terms: products }),
+            sense: ConstraintSense::Ge,
+            rhs: -cst,
+            name: None,
+        });
+    }
+    Some((own, columns))
+}
+
 /// Tighten the box to where each one-variable affine argument is defined.
-pub(super) fn domain_box(model: &ModelRepr, lo: &mut [f64], hi: &mut [f64]) {
+pub fn domain_box(model: &ModelRepr, lo: &mut [f64], hi: &mut [f64]) {
     for (terms, cst) in domain_arguments(model) {
         let [(j, a)] = terms[..] else { continue };
         // a x + c >= 0, rounded away from the side that is left
@@ -2781,7 +2901,15 @@ fn finish(
             LP_INF
         };
     }
-    if let Some(j) = (0..n_cols).find(|&j| global_lo[j] >= LP_INF || global_hi[j] <= -LP_INF) {
+    // A lifted column past the sentinel, `1 / u` for `u <= 1e-21`, stops just short of it, as
+    // its bounds do at every node (`assemble_node_lp`).
+    let end = crate::presolve::directed::next_down(LP_INF);
+    let past = (n..n_cols).find(|&j| global_lo[j] >= LP_INF || global_hi[j] <= -LP_INF);
+    for j in n..n_cols {
+        global_lo[j] = global_lo[j].min(end);
+        global_hi[j] = global_hi[j].max(-end);
+    }
+    if let Some(j) = (0..n).find(|&j| global_lo[j] >= LP_INF || global_hi[j] <= -LP_INF) {
         return refuse(
             RefusalKind::PastSentinel,
             format!("column {j} lies wholly past the LP infinity"),
@@ -2824,6 +2952,7 @@ fn finish(
         },
         sense_sign,
         offset,
+        past,
     })
 }
 

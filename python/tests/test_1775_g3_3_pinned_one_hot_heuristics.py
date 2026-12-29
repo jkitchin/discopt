@@ -86,6 +86,9 @@ def test_a_pinned_model_costs_few_sub_nlps(pin, monkeypatch):
     # The sub-NLPs counted here are the kernel seed's; with the #2421 probe hook the
     # root probe supplies the seed and the seed search (and its sub-NLPs) is skipped.
     monkeypatch.setenv("DISCOPT_KERNEL_PROBE_HOOK", "0")
+    # Presolve leaves two continuous columns, and one local solve of the Rust crate proves
+    # that model since it keeps the multiplier of ``x * y >= 3`` (performance-plan 284).
+    monkeypatch.setenv("DISCOPT_CONTINUOUS_CRATE", "0")
     calls = []
     real = ph.subnlp
     monkeypatch.setattr(ph, "subnlp", lambda *a, **k: calls.append(1) or real(*a, **k))

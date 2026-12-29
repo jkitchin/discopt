@@ -264,7 +264,7 @@ fn contradictory_rows_over_free_columns() {
 /// `membrane.nl` is a membrane on a mesh of 6 by 6, pressed onto a flat obstacle, that has to
 /// touch it in the middle, and the least thickness for that: at each of 36 places the gap or
 /// the force is 0. The least thickness that the bounds allow does it. A local solve on
-/// `gap * force <= 0` ended at 0.559, and a tree of one node with it (performance-plan §285).
+/// `gap * force <= 0` ended at 0.559, and a tree of one node with it (performance-plan §287).
 #[test]
 fn a_local_solve_finds_the_optimum_of_a_contact_problem() {
     let text = include_str!("data/membrane.nl");

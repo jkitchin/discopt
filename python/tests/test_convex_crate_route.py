@@ -141,15 +141,11 @@ def test_an_extension_without_the_crate_runs_the_other_routes(crate, monkeypatch
 
 #: What the crate does not honour, one call per option of ``Model.solve``.
 _DECLINED = {
-    "threads": 2,
     "sensitivity": True,
     "deterministic": True,
     "partitions": 2,
     "skip_convex_check": True,
     "nlp_bb": True,
-    "lazy_constraints": lambda ctx, model: [],
-    "incumbent_callback": lambda ctx, model, sol: True,
-    "node_callback": lambda ctx, model: None,
     "cut_callback": lambda ctx, model: [],
     "gauss_newton": True,
     "tuning": SolverTuning(),
@@ -171,6 +167,7 @@ def test_every_option_of_model_solve_is_honoured_or_declined():
         "abs_gap_tolerance",
         "initial_solution",
         "warm_start",
+        "threads",
         "llm",
         "validate",
         "verify_incumbent",
@@ -178,8 +175,12 @@ def test_every_option_of_model_solve_is_honoured_or_declined():
         # ``heuristics`` arrives as a tuning.
         "stream",
         "heuristics",
-        # The debugger listens to the crate's search (#2933).
+        # The debugger listens to the crate's search (#2933), and so do the callbacks
+        # (test_2610_node_callback.py, test_2610_feasibility_callbacks.py).
         "debug",
+        "node_callback",
+        "lazy_constraints",
+        "incumbent_callback",
         "self",
         "kwargs",
     }
@@ -191,6 +192,8 @@ def test_every_option_of_solve_model_declines_when_it_is_set():
     for name, p in inspect.signature(S.solve_model).parameters.items():
         if name in S._CRATE_HONOURS or p.default is inspect.Parameter.empty:
             continue
+        if name in ("node_callback", "lazy_constraints", "incumbent_callback"):
+            continue  # the convex class has a tree to call them from
         other = (not p.default) if isinstance(p.default, bool) else "something else"
         assert S._crate_declines("convex", {name: p.default}) is None, name
         assert S._crate_declines("convex", {name: other}) == f"option {name}"
@@ -212,7 +215,7 @@ def test_a_setting_of_the_other_routes_names_them(monkeypatch, key):
 @pytest.mark.parametrize(
     "options",
     [
-        {"incumbent_callback": lambda ctx, model, sol: True},
+        {"cut_callback": lambda ctx, model: []},
         {"deterministic": True},
         {"heuristics": {}},
         {"rens": False},

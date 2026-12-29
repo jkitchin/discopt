@@ -310,7 +310,7 @@ pub enum TreeStatus {
 /// 0.02735 it is 3.6e-3, and `_refuse_unclosed_published_pair` (#1536) withdrew
 /// the certificate the kernel had stopped on. The gap itself is offset-invariant.
 #[inline]
-fn gap_closed(bound: f64, inc: f64, config: &SpatialTreeConfig) -> bool {
+pub(crate) fn gap_closed(bound: f64, inc: f64, config: &SpatialTreeConfig) -> bool {
     // An unknown bound closes nothing. With `gap_tol = inf` every test below reads
     // `inf <= inf` on it, and a root holding an initial incumbent came back
     // `Optimal` after 0 nodes (#2610).
@@ -1399,10 +1399,19 @@ pub(crate) fn solve_spatial_tree_recorded(
 /// the caller merely failed to find one. A `false` costs nothing but the call.
 pub type BoxProofFn<'a> = dyn FnMut(&[f64], &[f64]) -> bool + 'a;
 
-/// The caller's knowledge of a node box, given every column of the spec: the best value of
-/// the caller's model in it, infinity where it has no point, or `None` where neither is
-/// known.
-pub(crate) type RegionFn<'a> = dyn FnMut(&[f64], &[f64]) -> Option<f64> + 'a;
+/// The caller's knowledge of a node box, if it has any, given every column of the spec and a
+/// valid lower bound over the box.
+pub(crate) type RegionFn<'a> = dyn FnMut(&[f64], &[f64], f64) -> Option<Known> + 'a;
+
+/// What a [`RegionFn`] knows.
+pub(crate) enum Known {
+    /// The best value of the caller's model in the box, infinity where it has no point.
+    Value(f64),
+    /// Nothing but the bound, and that it is as much as the caller wants to know.
+    Enough,
+    /// An integer column to split first, and where: between two integers of the box.
+    Split(usize, f64),
+}
 
 /// What a [`FloorHook`] call returns (#2894).
 #[derive(Clone, Debug, Default)]
@@ -1782,6 +1791,15 @@ fn solve_tree(
                 }
                 global_lb_closed = global_lb_closed.min(value);
                 ends!(value);
+            };
+        }
+        // The box is done with, and nothing is proven of it but its bound.
+        macro_rules! enough {
+            ($bound:expr, $relaxed:expr, $lo:expr, $hi:expr) => {
+                global_lb_closed = global_lb_closed.min($bound);
+                ends!($bound);
+                closed_unproven = true;
+                closed!(RawFate::Is(Fate::Narrow), $bound, $relaxed, $lo, $hi);
             };
         }
         // The search ends here and leaves this node and the others open.
@@ -2470,7 +2488,12 @@ fn solve_tree(
                 closed!(RawFate::Is(Fate::Empty), f64::INFINITY, relaxed, lo, hi);
                 continue;
             }
-            if let Some(v) = region.as_mut().and_then(|f| f(&lo, &hi)) {
+            let known_of = region.as_mut().and_then(|f| f(&lo, &hi, parent_bound));
+            if let Some(Known::Enough) = known_of {
+                enough!(parent_bound, relaxed, lo, hi);
+                continue;
+            }
+            if let Some(Known::Value(v)) = known_of {
                 if node_count == 1 {
                     root_bound = v;
                     root_time_s = t_tree_start.elapsed().as_secs_f64();
@@ -2560,10 +2583,7 @@ fn solve_tree(
                     closed!(RawFate::Branched(j, at), parent_bound, relaxed, lo, hi);
                 }
                 None => {
-                    global_lb_closed = global_lb_closed.min(parent_bound);
-                    ends!(parent_bound);
-                    closed_unproven = true;
-                    closed!(RawFate::Is(Fate::Narrow), parent_bound, relaxed, lo, hi);
+                    enough!(parent_bound, relaxed, lo, hi);
                 }
             }
             continue;
@@ -3152,11 +3172,19 @@ fn solve_tree(
         // What is left of the box may be known without a split, and splits of the lifted
         // columns alone need not end: where the model has no value (`log(x)` at `x = 0` with
         // other columns still open), or with one point left that the LP cannot place.
-        if let Some(v) = region.as_mut().and_then(|f| f(&lo, &hi)) {
-            decided!(v, lo);
-            closed!(known(v), v, relaxed, lo, hi);
-            continue;
-        }
+        let first_split = match region.as_mut().and_then(|f| f(&lo, &hi, bound)) {
+            Some(Known::Value(v)) => {
+                decided!(v, lo);
+                closed!(known(v), v, relaxed, lo, hi);
+                continue;
+            }
+            Some(Known::Enough) => {
+                enough!(bound, relaxed, lo, hi);
+                continue;
+            }
+            Some(Known::Split(j, at)) => Some((j, at)),
+            None => None,
+        };
         // #2610: the same where the LP takes the point and the caller does not.
         if rejected_lp_point && fixed_box_is_empty(spec, &lo, &hi, config.int_tol) {
             ends!(f64::INFINITY);
@@ -3211,6 +3239,9 @@ fn solve_tree(
         let pick = if let Some(c) = wish {
             int_frac = None;
             Some((c, column_split_point(spec, c, x, &lo, &hi, config)))
+        } else if first_split.is_some() {
+            int_frac = None;
+            first_split
         } else if let Some(j) = frac_int.or(near_int) {
             Some((j, x[j].floor() + 0.5)) // integer branch: <= floor, >= ceil
         } else if let Some(col) = branch_col.filter(|&c| width(c) > config.min_box_width) {
@@ -3254,10 +3285,7 @@ fn solve_tree(
         let Some((split_col, split_at)) = pick else {
             // No branchable column: close with the honest rigorous bound. The region
             // is NOT shown empty (its LP was feasible), only too narrow to split.
-            global_lb_closed = global_lb_closed.min(bound);
-            ends!(bound);
-            closed_unproven = true;
-            closed!(RawFate::Is(Fate::Narrow), bound, relaxed, lo, hi);
+            enough!(bound, relaxed, lo, hi);
             continue;
         };
 
@@ -4735,7 +4763,7 @@ const CUT_ACCURACY: f64 = 1e-4;
 const CUT_UNIT_LEAST: f64 = 1e-3;
 
 /// `DISCOPT_CUT_UNIT`: [`cut_unit`] is asked. Default ON, `0` opts out;
-/// `docs/dev/performance-plan.md`, section 286, has the measurement.
+/// `docs/dev/performance-plan.md`, section 288, has the measurement.
 fn cut_unit_enabled() -> bool {
     static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *F.get_or_init(|| match std::env::var("DISCOPT_CUT_UNIT") {

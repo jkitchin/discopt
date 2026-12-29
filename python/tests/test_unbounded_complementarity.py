@@ -64,9 +64,30 @@ def test_every_lowering_of_the_disjunction_takes_it(method):
 def test_the_tree_in_python_reads_the_row():
     """An option the Rust solver does not take keeps the solve in Python, which has no split
     for the row: slower, and still never the value of a point off it."""
-    r = _solve(_scholtes4(), gdp_method="hull")
+    r = _solve(_scholtes4(), solver="bb")
     assert "Python" in r.algorithm_route
     assert r.objective == pytest.approx(0.0, abs=5e-6)
+
+
+def test_a_callback_and_a_gdp_method_keep_the_split():
+    """Both go to the Rust solver (#2610). The callback sees points of the pair alone, and what
+    it refuses, here the best one (3, 0), leaves the next best."""
+    r = _solve(_scholtes4(), gdp_method="hull")
+    assert "rust" in r.algorithm_route and r.objective == pytest.approx(0.0, abs=5e-6)
+
+    m = dm.Model("refused")
+    x, y = m.integer("x", lb=0), m.integer("y", lb=0)
+    m.minimize((x - 3) ** 2 + (y - 2) ** 2)
+    m.complementarity(x, y)
+    seen = []
+
+    def keep(_ctx, _model, solution):
+        seen.append((round(float(solution["x"])), round(float(solution["y"]))))
+        return seen[-1] != (3, 0)
+
+    r = _solve(m, incumbent_callback=keep)
+    assert "rust" in r.algorithm_route and r.objective == pytest.approx(5.0, abs=1e-4)
+    assert (3, 0) in seen and all(a * b == 0 for a, b in seen), seen
 
 
 def test_other_disjunctions_without_a_big_m_are_still_refused():

@@ -225,5 +225,5 @@ non-ReLU panel). What would change that: the dichotomy implemented in
 isolation script and H2. The flag's docstring and the audit row say so.
 
 **Update (2026-12-28).** `bnb/spatial_tree.rs` has a dichotomy now, for rows of the form
-`min(x_i, x_j) = 0` (performance-plan section 284). The native lowering here writes a product,
+`min(x_i, x_j) = 0` (performance-plan section 286). The native lowering here writes a product,
 which the kernel does not read as such a row, so the flag's verdict stands and the scripts were not run again.

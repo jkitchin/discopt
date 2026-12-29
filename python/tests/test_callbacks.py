@@ -793,6 +793,80 @@ class TestCertifiedCallbackBound:
         assert _certified_callback_bound(None, True, False) is None
 
 
+class TestFeasibilityCallbacksOfAMaximum:
+    """The review of #2971: the search in Python tells ``incumbent_callback`` and
+    ``lazy_constraints`` of a maximum in the sense of the model, as the Rust solver does. Two
+    functions ask them, for the points of nodes and for those of heuristics."""
+
+    ASK = ("_invoke_pre_import_callbacks", "_screen_heuristic_incumbent")
+
+    @staticmethod
+    def _maximum(seed):
+        """An indefinite quadratic maximum in integers, whose values are all far above 0."""
+        import discopt.modeling as dm
+
+        rng = np.random.default_rng(seed)
+        q, c = rng.integers(-6, 7, (5, 5)), rng.integers(1, 9, 5)
+
+        def goal(v):
+            squares = sum(int(q[i, j]) * v[i] * v[j] for i in range(5) for j in range(i, 5))
+            return 200 + sum(int(c[i]) * v[i] for i in range(5)) + squares
+
+        m = dm.Model()
+        x = m.integer("x", 5, lb=0, ub=3)
+        m.subject_to(dm.sum([x[i] for i in range(5)]) <= 8)
+        m.maximize(goal(x))
+        return m, goal
+
+    @pytest.mark.parametrize("name", ["incumbent_callback", "lazy_constraints"])
+    def test_values_have_the_sign_of_the_objective(self, monkeypatch, name):
+        from discopt import solver
+
+        # Else the products are written as rows, and that model has a route of its own.
+        monkeypatch.setenv("DISCOPT_MILP_LAZY_NATIVE", "0")
+        told = {ask: [] for ask in self.ASK}
+        asking = []
+
+        def noting(ask):
+            real = getattr(solver, ask)
+
+            def noted(*args, **kwargs):
+                asking.append(ask)
+                try:
+                    return real(*args, **kwargs)
+                finally:
+                    asking.pop()
+
+            monkeypatch.setattr(solver, ask, noted)
+
+        for ask in self.ASK:
+            noting(ask)
+        for seed in (1, 5):
+            m, goal = self._maximum(seed)
+            here = []
+
+            def keep(ctx, *_, here=here):
+                here.append((asking[-1], ctx))
+                return True if name == "incumbent_callback" else []
+
+            r = m.solve(solver="bb", time_limit=60, **{name: keep})
+            assert r.status == "optimal"
+            for ask, ctx in here:
+                value = float(goal(ctx.x_relaxation))
+                assert value > 100
+                if ask == "_screen_heuristic_incumbent":
+                    assert ctx.node_bound == pytest.approx(value, abs=1e-3)
+                else:  # what the relaxation of its node allows
+                    assert ctx.node_bound >= value - 1e-3
+                if ctx.incumbent_obj is not None:
+                    assert 100 < ctx.incumbent_obj <= r.objective + 1e-3
+                if ctx.best_bound is not None:
+                    assert ctx.best_bound >= r.objective - 1e-3
+                told[ask].append(ctx)
+        for ask, seen in told.items():
+            assert any(ctx.incumbent_obj is not None for ctx in seen), ask
+
+
 class TestCallbackBoundSoundness:
     """A1 regression: the callback's ``best_bound`` is a *certified* global dual
     bound. It must (1) be on the correct side of the objective for the sense and

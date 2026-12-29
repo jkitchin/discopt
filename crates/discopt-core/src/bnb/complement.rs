@@ -62,7 +62,7 @@ impl Complement {
 }
 
 /// `DISCOPT_PAIR_BRANCHING`: complementarity rows are read as this module says. Default ON,
-/// `0` opts out; `docs/dev/performance-plan.md`, section 284, has the measurement.
+/// `0` opts out; `docs/dev/performance-plan.md`, section 286, has the measurement.
 pub fn enabled() -> bool {
     static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *F.get_or_init(|| match std::env::var("DISCOPT_PAIR_BRANCHING") {

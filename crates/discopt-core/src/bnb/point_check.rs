@@ -458,7 +458,7 @@ impl<'m> PointCheck<'m> {
     }
 
     /// The box `lo..hi` with the integers' ends whole.
-    fn ends(&self, lo: &[f64], hi: &[f64]) -> Vec<(f64, f64)> {
+    pub(super) fn ends(&self, lo: &[f64], hi: &[f64]) -> Vec<(f64, f64)> {
         // An integer's own box may stop short of it by a rounding.
         let ends = |j: usize| match self.is_int[j] {
             true => ((lo[j] - INT_TOL).ceil(), (hi[j] + INT_TOL).floor()),

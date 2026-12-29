@@ -41,7 +41,7 @@ const FACTORS: usize = 64;
 /// is less than `t^p` in floating point does.
 const ULPS: f64 = 4.0;
 
-/// The switch, default on. Its measurement is in `docs/dev/performance-plan.md`, section 286.
+/// The switch, default on. Its measurement is in `docs/dev/performance-plan.md`, section 288.
 pub(crate) fn enabled() -> bool {
     match std::env::var("DISCOPT_SHARE_COLUMNS") {
         Err(_) => true,

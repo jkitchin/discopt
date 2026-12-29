@@ -1353,6 +1353,179 @@ fn convex_models_without_bounds_are_certified() {
     solved(m, square, 0.735);
 }
 
+/// The same with functions whose slopes are always rounded, some of them 0 or infinite a
+/// thousand away, and with rows of them.
+#[test]
+fn rounded_slopes_over_open_variables_have_a_bound() {
+    type Bent = fn(Expr, Expr) -> Expr;
+    let ln2 = 2f64.ln();
+    let cases: [(&str, Bent, f64); 7] = [
+        (
+            "log",
+            |u, v| 0.5 * u.clone() - (u + 3.0).log() + v.pow(2.0),
+            -0.5 - ln2,
+        ),
+        (
+            "sqrt",
+            |u, v| 0.25 * u.clone() - (u + 3.0).sqrt() + v.pow(2.0),
+            -1.75,
+        ),
+        (
+            "power",
+            |u, v| (u.clone() + 3.0).pow(1.5) - 3.0 * u + v.pow(2.0),
+            5.0,
+        ),
+        (
+            "entropy",
+            |u, v| u.clone() * u.log() + v.pow(2.0),
+            -(-1f64).exp(),
+        ),
+        (
+            "with a factor",
+            |u, v| 1.2 * u.clone() * u.log() + v.pow(2.0),
+            -1.2 * (-1f64).exp(),
+        ),
+        (
+            "divided",
+            |u, v| u.clone() / 3.0 * u.log() + v.pow(2.0),
+            -(-1f64).exp() / 3.0,
+        ),
+        (
+            "exponentials",
+            |u, v| (u.clone().exp() + v.clone().exp()).log() + u.pow(2.0) + v.pow(2.0),
+            // `u = v = -1/4`
+            ln2 - 0.125,
+        ),
+    ];
+    for (name, bent, want) in cases {
+        let mut m = Model::new();
+        let x = m.add_var(Continuous, -INF, INF).unwrap();
+        let y = m.add_var(Continuous, -INF, INF).unwrap();
+        m.set_objective(Minimize, bent(2.0 * x - 0.6, 0.3 * x - y))
+            .unwrap();
+        m.set_option("max_nodes", 200).unwrap();
+        eprintln!("{name}");
+        optimal(&m, want);
+    }
+
+    // `u = v = 1 + ln 2`, and the row is read as `exp(-u) + exp(-v) <= 1 / e`.
+    let mut m = Model::new();
+    let x = m.add_var(Continuous, -INF, INF).unwrap();
+    let y = m.add_var(Continuous, -INF, INF).unwrap();
+    let (u, v) = (0.3 * x + 0.1 * y, x - y);
+    let row = ((-1.0 * u.clone()).exp() + (-1.0 * v.clone()).exp()).log();
+    m.add_constraint(-INF, row, -1.0).unwrap();
+    m.set_objective(Minimize, u.pow(2.0) + v.pow(2.0)).unwrap();
+    m.set_option("max_nodes", 200).unwrap();
+    optimal(&m, 2.0 * (1.0 + ln2).powi(2));
+}
+
+/// Rows without a point, over variables without bounds. Propagation moved one end of the box
+/// past 1e20 and the model was refused: "column 0 lies wholly past the LP infinity".
+#[test]
+fn rows_without_a_point_over_open_variables_are_infeasible() {
+    let rows: [fn(Expr) -> Expr; 4] = [
+        |x| ((0.5 * x.clone() + 1.0).pow(2.0) + 0.3 * x + 1.0).sqrt() - 0.2,
+        |x| x.clone().pow(2.0) + 2.0 * x + 3.0,
+        |x| 2.0 * ((0.5 * x.clone()).pow(2.0) + x + 1.0).exp() - 0.2,
+        |x| ((-1.0 * x.clone()).exp() + 1.0).pow(3.0) + x + 1.0,
+    ];
+    for (k, row) in rows.into_iter().enumerate() {
+        let mut m = Model::new();
+        let x = m.add_var(Continuous, -INF, INF).unwrap();
+        m.add_constraint(-INF, row(1.0 * x), 0.0).unwrap();
+        m.set_objective(Minimize, (x - 2.0).pow(2.0)).unwrap();
+        m.set_option("max_nodes", 200).unwrap();
+        let s = m.solve().unwrap_or_else(|e| panic!("row {k}: {e:?}"));
+        // The last one is out of reach of the tangents: a cube of an exponential.
+        let proven = s.status == SolveStatus::Infeasible;
+        assert!(proven || k == 3 && s.objective.is_none(), "row {k}: {s:?}");
+    }
+}
+
+/// `1 / x` for `x` up to 1e-21 lies past the infinity of the LP. The model was refused.
+#[test]
+fn a_reciprocal_past_the_lp_infinity_is_no_refusal() {
+    for (k, end) in [1e-21, 1e-160, 5e-324].into_iter().enumerate() {
+        let mut m = Model::new();
+        let x = m.add_var(Continuous, 0.0, end).unwrap();
+        let y = m.add_var(Continuous, -1.0, 1.0).unwrap();
+        m.add_constraint(-INF, 1.0 / x + y * y * y, 7.0).unwrap();
+        m.set_objective(Minimize, 1.0 * y).unwrap();
+        m.set_option("max_nodes", 50).unwrap();
+        let s = m.solve().unwrap_or_else(|e| panic!("{k}: {e:?}"));
+        assert!(s.objective.is_none(), "{k}: {s:?}");
+    }
+}
+
+/// A lifted column past the infinity of the LP is held just short of it, at 9.99e19, and the
+/// envelopes that read it have entries of that size. On a fixed box the bound of the root, and
+/// of a few nodes, stays at or below the value of every feasible point.
+#[test]
+fn a_column_held_short_of_the_lp_infinity_leaves_the_bound_below_every_point() {
+    let mut compared = 0;
+    let ends = [1e-19, 1e-20, 9e-21, 1e-30, 1e-160];
+    for (case, end) in (0..6).flat_map(|c| ends.map(|e| (c, e))) {
+        // The square of `1 / x` is no number there. Cases 1 and 3 fall without end where `x` can
+        // be 0, and have a bound at no size of the box that is worth its time.
+        let at = end == 9e-21;
+        if case == 5 && end < 1e-150 || matches!(case, 1 | 3) && !at {
+            continue;
+        }
+        for (box_lo, nodes) in [(0.0, 1), (0.1, 1), (0.0, 20), (0.1, 20)] {
+            if nodes > 1 && !at {
+                continue;
+            }
+            let lo = box_lo * end;
+            // `k / x` is of size 1 near the upper end, whatever the size of `x`.
+            let k = end * 0.5;
+            let row = |x: f64, y: f64| match case {
+                0 => k * (1.0 / x) + y.powi(3),
+                1 => k * (y / x) + y,
+                2 => k * ((y - 0.3).powi(2) / x) - y,
+                3 => y.powi(3) - k * (1.0 / x),
+                4 => (y - 0.3).powi(2) + k * ((1.0 + y) / x),
+                _ => k * k * (1.0 / x).powi(2) + y,
+            };
+            let mut m = Model::new();
+            let x = m.add_var(Continuous, lo, end).unwrap();
+            let y = m.add_var(Continuous, -1.0, 1.0).unwrap();
+            let body = match case {
+                0 => k * (1.0 / x) + y.pow(3.0),
+                1 => k * (y / x) + y,
+                2 => k * ((y - 0.3).pow(2.0) / x) - y,
+                3 => y.pow(3.0) - k * (1.0 / x),
+                4 => (y - 0.3).pow(2.0) + k * ((1.0 + y) / x),
+                _ => k * k * (1.0 / x).pow(2.0) + y,
+            };
+            m.set_objective(Minimize, body.clone()).unwrap();
+            m.add_constraint(-INF, body, 40.0).unwrap();
+            m.set_option("max_nodes", nodes).unwrap();
+            let s = m
+                .solve()
+                .unwrap_or_else(|e| panic!("{case} {end:e}: {e:?}"));
+            assert_ne!(s.status, SolveStatus::Infeasible, "{case} {end:e}: {s:?}");
+            let grid = |l: f64, u: f64, i: i32| l + (u - l) * f64::from(i) / 40.0;
+            let least = (0..=40)
+                .flat_map(|i| (0..=40).map(move |j| (i, j)))
+                .map(|(i, j)| (grid(lo, end, i), grid(-1.0, 1.0, j)))
+                .filter(|&(x, _)| x > 0.0)
+                .map(|(x, y)| row(x, y))
+                .filter(|v| *v <= 40.0)
+                .fold(f64::INFINITY, f64::min);
+            assert!(least.is_finite());
+            if let Some(bound) = s.bound {
+                assert!(
+                    bound <= least + 1e-6,
+                    "{case} {end:e} {nodes}: {bound} above {least}, {s:?}"
+                );
+                compared += 1;
+            }
+        }
+    }
+    assert!(compared >= 30, "{compared}");
+}
+
 /// `x` falls without end. A row with a coefficient below 1 on it gave the relaxation a bound
 /// near -1e20, and the models were "optimal" there.
 #[test]
@@ -1455,9 +1628,13 @@ fn a_point_past_the_lp_infinity_is_no_box() {
     let y = m.add_var(Continuous, -1.0, 1.0).unwrap();
     m.add_constraint(-INF, 1e-12 * x + y, -1e10).unwrap();
     m.set_objective(Minimize, (y - 0.3).pow(2.0)).unwrap();
-    let refused = m.solve().unwrap_err();
-    assert!(
-        format!("{refused:?}").contains("PastSentinel"),
-        "{refused:?}"
-    );
+    // With `y` in a fixed box the first relaxation is below the optimum too.
+    m.set_option("max_nodes", 1).unwrap();
+    let s = m.solve().unwrap();
+    assert!(s.bound.is_none_or(|b| b <= 1e-9), "{s:?}");
+    m.set_option("max_nodes", 200).unwrap();
+    // It was refused. An end of the box past 1e20 is left out of the LP, where `x` is free.
+    let s = optimal(&m, 0.0);
+    assert!(s.objective.unwrap() < 1e-6, "{s:?}");
+    near(&s, y, 0.3);
 }

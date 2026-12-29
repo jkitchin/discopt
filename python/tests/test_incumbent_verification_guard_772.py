@@ -65,6 +65,7 @@ def test_snapshot_immune_to_real_presolve(instance):
     ), "held snapshot disagrees with a fresh original model — not immune to presolve"
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_guard_withholds_injected_false_primal(monkeypatch):
     """If solve_model ever returned an incumbent infeasible in the original problem
     (a false primal — the #770 failure mode), the guard must withhold it, null the
@@ -100,6 +101,7 @@ def test_guard_withholds_injected_false_primal(monkeypatch):
     assert r.gap_certified is False
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_verify_incumbent_false_still_withholds_false_primal(monkeypatch):
     """#822: ``verify_incumbent=False`` no longer disables the soundness withhold.
 

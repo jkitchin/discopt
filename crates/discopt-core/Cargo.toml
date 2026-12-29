@@ -246,7 +246,7 @@ description = "Core MINLP solver: B&B engine, expression IR, presolve"
 #   (307 of 307 refactors in place);
 # - `cargo test -p discopt-core --lib` 1151 passed. The struct-literal break in
 #   0.23 (`NumericParams`, #231) is on the multifrontal side discopt does not use.
-# 0.27.0 is the current pin (2026-12-20, #2708). It adds `LuPivoting::MarkowitzSuhl`
+# 0.27.0 was the pin before 0.29.0 (2026-12-20, #2708). It adds `LuPivoting::MarkowitzSuhl`
 # (jkitchin/feral#232): the same threshold-Markowitz rule organised as Suhl and Suhl
 # (1990) do for LP bases, faster per factorization with a different pivot order.
 # `Markowitz` itself is held bit-identical to 0.22 by feral, so the bump alone moves
@@ -257,7 +257,22 @@ description = "Core MINLP solver: B&B engine, expression IR, presolve"
 # gate and the `natural`-symbolic shortcut test `is_markowitz()` so either rule keeps
 # them. The `feral-ordering-core` 0.3.0 move (new `OrderingError::Interrupted`) is on
 # the ordering side discopt does not match on.
-feral = "0.27.0"
+# 0.29.0 is the current pin (2026-12-28). 0.28.0 raised feral's MSRV to 1.89 (the
+# workspace's already), added public fields to `SupernodeParams`, `WorkEstimate` and
+# `SymbolicFactorization` (kkt_work.rs builds only `SupernodeParams::default()`, so
+# no literal breaks), AVX-512 front kernels and a zero-fill supernode merge rule,
+# fixed in 0.28.1; 0.29.0 adds `EarlyAssembly::Auto` as the multifrontal default,
+# with factors bit-identical to 0.28.1. All of that is on the multifrontal side;
+# the LU layer the simplex uses is not named in either changelog. It lands with
+# POUNCE 0.25.0, whose pounce-feral and pounce-convex require feral ^0.29.0: feral's
+# C API exports unmangled symbols (`feral_factor`, ...), so two feral copies fail to
+# link (rust-lld: duplicate symbol), and the two bumps must move together. Measured
+# against 0.27.0 (on POUNCE 0.24.1, macOS, where the link passed), the same source
+# built both ways: `cargo test -p discopt-core --release` 2021 passed; on 11 in-repo
+# corpus instances (deterministic, 120 s) status, objective, bound and node count are
+# identical; bchoco06 at a 1500-node budget gives the same two bounds in both arms
+# over 4 interleaved reps each (a spread that is not the bump's), wall 98-111 s both.
+feral = "0.29.0"
 # rayon: data-parallel iterators. Used (behind the `parallel` feature) to solve
 # the independent per-node LP relaxations of a B&B batch concurrently. The `1.10`
 # requirement is a caret range, so the lockfile resolves 1.12 and the old

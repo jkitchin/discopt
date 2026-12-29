@@ -109,6 +109,15 @@ def test_negative_power_touching_zero_is_one_sided():
     assert lo == -math.inf and hi >= -0.5 and hi < -0.4999999
     lo, hi = _neg_pow_touching_zero(-2.0, 0.0, -2.0)
     assert hi == math.inf and lo <= 0.25
+    # Past the largest number, which is still an end.
+    top = np.finfo(float).max
+    for t, e in ((5e-324, -1.0), (1e-200, -2.0), (1e-160, -2.5)):
+        lo, hi = _neg_pow_touching_zero(0.0, t, e)
+        assert 0.99 * top < lo < top and hi == np.inf
+    lo, hi = _neg_pow_touching_zero(-1e-200, 0.0, -3.0)
+    assert lo == -np.inf and -top < hi < -0.99 * top
+    lo, hi = _neg_pow_touching_zero(-1e-200, 0.0, -2.0)
+    assert 0.99 * top < lo < top and hi == np.inf
     assert _neg_pow_touching_zero(-1.0, 2.0, -1.0) is None  # straddles: no claim
     assert _neg_pow_touching_zero(-2.0, 0.0, -0.5) is None  # no real value there
 

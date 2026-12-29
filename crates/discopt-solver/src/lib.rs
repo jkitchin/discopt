@@ -48,6 +48,9 @@ mod lots;
 mod model;
 mod moments;
 mod nl;
+mod nodes;
+#[cfg(test)]
+mod nodes_tests;
 mod once;
 mod outer;
 mod outer_point;
@@ -68,6 +71,7 @@ mod symmetry;
 mod tables;
 mod tasks;
 mod valid;
+mod verdict;
 
 /// The README's example is a test.
 #[doc = include_str!("../README.md")]
@@ -83,7 +87,8 @@ pub use direct::DirectOptions;
 pub use discopt_core::bnb::outer_approx::{OaCuts, OaOptions, OaStart, OaStep};
 pub use discopt_core::bnb::spatial_build::{BuildRefusal, RefusalKind};
 pub use discopt_core::bnb::spatial_solve::{
-    FirstPoint, Log, PointFinder, Solution, SolveMethod, SolveOptions, SolveStatus, Standing,
+    FirstPoint, Log, PointFinder, PointJudge, PointVerdict, Solution, SolveMethod, SolveOptions,
+    SolveStatus, Standing,
 };
 pub use discopt_core::expr::{ObjectiveSense, VarType};
 pub use discopt_core::operator::{check as check_operator, Operator};
@@ -93,6 +98,7 @@ pub use geometric::solve_geometric;
 pub use linear::{solve_lp, Vertex};
 pub use model::{Case, Constr, Expr, Function, Model, ModelError, OptionValue, Outcome, Var};
 pub use nl::solve_nl;
+pub use nodes::{watch_nodes, NodeDone, Watching};
 pub use once::{solve_convex_once, OnePoint};
 pub use outer::{OaAnswer, OaEvent};
 pub use outer_point::OaPointOptions;
@@ -110,6 +116,7 @@ pub use separate::{Point, Rows, Separator};
 pub use structure::Structure;
 pub use surrogate::{Surrogate, SurrogateOptions};
 pub use tasks::{InfeasibleSubsystem, Moved, Multipliers, Sensitivity};
+pub use verdict::{solve_judged, Caller, Judge, JudgedAnswer, OnNode, Row, SoFar, Verdict};
 
 use crate::eliminate::Shrunk;
 use crate::exact_sums::{exact_sums, with_columns};
@@ -128,7 +135,7 @@ use discopt_core::bnb::spatial_solve::{
 use discopt_core::bnb::vertex_cuts::Product;
 use discopt_core::clock;
 use discopt_core::clock::Instant;
-use discopt_core::debug::within;
+use discopt_core::debug::{first, stands_as_it_is, stands_for, within, Stands};
 use discopt_core::expr::{ConstraintSense, ExprNode, ModelRepr, VarInfo};
 use std::sync::Arc;
 use std::time::Duration;
@@ -151,24 +158,27 @@ const FIRST_MAX: Duration = Duration::from_secs(10);
 ///
 /// A model with an [`Operator`] is refused if the solve found its answers to contradict
 /// each other.
-pub fn solve(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRefusal> {
+pub fn solve(whole: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRefusal> {
     let started = Instant::now();
-    let expanded = one_per_scalar(model).transpose().map_err(|detail| {
+    let expanded = one_per_scalar(whole).transpose().map_err(|detail| {
         let kind = RefusalKind::Array;
         BuildRefusal { kind, detail }
     })?;
-    let model = expanded.as_ref().unwrap_or(model);
+    let model = expanded.as_ref().unwrap_or(whole);
     let folded = (check_nesting(model).is_err()).then(|| rewrite::chains_as_sums(model));
     let model = folded.as_ref().unwrap_or(model);
+    let _written_out = stands_as_it_is(model, whole);
     let summed = exact_sums(model);
     if let Some((own, numbers)) = summed.inexact.then(|| with_columns(model)).flatten() {
         let _part = within("rounded numbers as columns");
+        let _form = stands_as_it_is(&own, model);
         let mut found = solve(&own, &with_numbers(&numbers, remaining(opts, started)))?;
         found.x.iter_mut().for_each(|x| x.truncate(model.n_vars));
         return Ok(found);
     }
     let given = model;
     let model = summed.model.as_ref().unwrap_or(model);
+    let _form = stands_for_given(model, given, &summed);
     let watching = clock::watch(opts.interrupt.clone());
     let own = with_numbers(&vec![0.0; summed.added], remaining(opts, started));
     let mut answer = search(model, &own);
@@ -220,24 +230,26 @@ pub fn solve_if_convex(
 /// [`solve_if_convex`], or with `how` outer approximation, which takes the models with
 /// another exact method too.
 fn convex_only(
-    model: &ModelRepr,
+    whole: &ModelRepr,
     opts: &SolveOptions,
     prove_time: Option<Duration>,
     how: Option<(&OaOptions, Option<&mut OaHook>)>,
 ) -> Result<Option<Solution>, BuildRefusal> {
     let started = Instant::now();
-    let expanded = one_per_scalar(model).transpose().map_err(|detail| {
+    let expanded = one_per_scalar(whole).transpose().map_err(|detail| {
         let kind = RefusalKind::Array;
         BuildRefusal { kind, detail }
     })?;
-    let model = expanded.as_ref().unwrap_or(model);
+    let model = expanded.as_ref().unwrap_or(whole);
     if linear::is_linear(model) {
         return Ok(None);
     }
     let folded = (check_nesting(model).is_err()).then(|| rewrite::chains_as_sums(model));
     let model = folded.as_ref().unwrap_or(model);
+    let _written_out = stands_as_it_is(model, whole);
     let summed = exact_sums(model);
     if let Some((own, numbers)) = summed.inexact.then(|| with_columns(model)).flatten() {
+        let _form = stands_as_it_is(&own, model);
         // The columns of the model as given come first, for the hook too.
         let opts = with_numbers(&numbers, remaining(opts, started));
         let mut found = convex_only(&own, &opts, prove_time, how)?;
@@ -252,6 +264,7 @@ fn convex_only(
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     };
+    let _form = stands_for_given(model, given, &summed);
     let watching = clock::watch(opts.interrupt.clone());
     let own = with_numbers(&vec![0.0; summed.added], opts.clone());
     let reading = poly::until(prove_by);
@@ -328,6 +341,7 @@ fn if_convex(
     // The columns of the model as given come first, and all its points are points of the
     // other form, so that the hook's rows hold there too.
     let own = other.with_points(opts.clone());
+    let _form = other.stands_for(model);
     let found = match how {
         Some((how, Some(hook))) => {
             let mut hook = |round: &OaRound<'_>| {
@@ -389,6 +403,7 @@ fn in_order(
         ));
     }
     let _part = within("interchangeable blocks in one order");
+    let _form = stands_as_it_is(&own.model, model);
     let to = Arc::clone(&own);
     let inner = SolveOptions {
         start: opts.start.clone().map(|x| own.image(x)),
@@ -458,6 +473,7 @@ fn in_pattern_bounds(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution,
         return Ok(answer);
     }
     let own = on_box(model, &found, &mut rest.start);
+    let _form = stands_as_it_is(&own, model);
     search_nonlinear(&own, &rest)
 }
 
@@ -559,6 +575,9 @@ fn search(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRefus
 fn by_method(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRefusal> {
     let started = Instant::now();
     let _until = poly::until(opts.time_limit.and_then(|t| started.checked_add(t)));
+    if opts.judge.is_some() {
+        return every_point(model, opts);
+    }
     // What the other methods make of such a model may take all of the time.
     let spare = some_point(model, opts);
     let mut found = search_methods(model, &remaining(opts, started));
@@ -570,6 +589,33 @@ fn by_method(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRe
         fall_back(s, p, opts);
     }
     found
+}
+
+/// The methods that leave no point of the model out because another one is as good, for a caller
+/// who may refuse that one ([`SolveOptions::judge`]): no bound from the objective alone, no half
+/// of a symmetric box, no order among equal blocks, and no point found beside the search.
+fn every_point(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRefusal> {
+    let started = Instant::now();
+    if let Some(answer) = linear::solve_linear(model, opts) {
+        return answer;
+    }
+    check_nesting(model)?;
+    let deadline = opts.time_limit.and_then(|t| started.checked_add(t));
+    if let Some(lowered) = products::linearized(model, deadline) {
+        let mut inner = remaining(opts, started);
+        inner.start = inner.start.map(|s| lowered.extend(s));
+        let _part = within("as a MILP");
+        let _form = stands_as_it_is(lowered.model(), model);
+        if let Some(Ok(found)) = linear::solve_linear(lowered.model(), &inner) {
+            return Ok(lowered.judge(found, opts, deadline));
+        }
+    }
+    let refusal = |kind| move |detail| BuildRefusal { kind, detail };
+    let mut local = PounceLocal::new(model)
+        .map_err(refusal(RefusalKind::Function))?
+        .with_options(&opts.local_options)
+        .map_err(refusal(RefusalKind::Option))?;
+    solve_spatial_with(model, &remaining(opts, started), Some(&mut local))
 }
 
 /// Give an answer without a point the point `p` of the model.
@@ -718,7 +764,7 @@ fn by_milp(
     let deadline = opts.time_limit.and_then(|t| started.checked_add(t));
     let mut inner = remaining(opts, started);
     inner.start = inner.start.map(|s| lowered.extend(s));
-    let part = within("as a MILP");
+    let part = (within("as a MILP"), stands_as_it_is(lowered.model(), model));
     let found = linear::solve_linear(lowered.model(), &inner)?.ok()?;
     drop(part);
     let mut found = lowered.judge(found, opts, deadline);
@@ -842,6 +888,7 @@ fn raced(
         let _try = time.map(|_| within("a try"));
         let found = if linear {
             let _part = within("as a MILP");
+            let _form = stands_as_it_is(lowered.model(), model);
             own.start = own.start.map(|s| lowered.extend(s));
             let found = linear::solve_linear(lowered.model(), &own)?.ok()?;
             lowered.judge(found, &own, deadline)
@@ -922,7 +969,16 @@ fn fewer_columns(model: &ModelRepr, opts: &SolveOptions) -> Option<Solution> {
     let less = Arc::new(less);
     let own = with_points_of(&less, remaining(opts, started));
     let own = with_numbers(&vec![0.0; summed.added], own);
-    let part = within("without fixed and equal columns");
+    let (whole, given) = (Arc::clone(&less), model.objective_sense);
+    let part = (
+        within("without fixed and equal columns"),
+        stands_for(
+            &less.model,
+            model,
+            move |x, _| whole.whole(&x),
+            weaker(summed.off, given),
+        ),
+    );
     let mut found = search_as_is(&less.model, &own, true).ok()?;
     drop(part);
     if let Some(x) = found.x.take() {
@@ -968,6 +1024,26 @@ fn as_given(
             found.status = SolveStatus::Unresolved;
         }
     }
+}
+
+/// `b - off` for a minimum, `b + off` for a maximum: a bound of a model whose objective may be
+/// `off` away from that of the bound `b`.
+fn weaker(off: f64, sense: ObjectiveSense) -> impl Fn(f64) -> f64 + 'static {
+    move |b| match sense {
+        _ if off == 0.0 => b,
+        ObjectiveSense::Minimize => (b - off).next_down(),
+        ObjectiveSense::Maximize => (b + off).next_up(),
+    }
+}
+
+/// `model`, the one of `summed` or `given` itself, stands for `given`.
+fn stands_for_given<'m>(
+    model: &'m ModelRepr,
+    given: &'m ModelRepr,
+    summed: &exact_sums::Folded,
+) -> Stands<'m> {
+    let bound = weaker(summed.off, given.objective_sense);
+    stands_for(model, given, first(given.n_vars), bound)
 }
 
 /// `opts` for a model with `numbers` as fixed columns after the others.
@@ -1042,7 +1118,7 @@ fn search_as_is(
             }
         }
         if let Some(other) = Rewritten::with_cones(model, deadline) {
-            let part = within("with cones");
+            let part = (within("with cones"), other.stands_for(model));
             let found = as_convex(model, &other, &mut local, opts, started);
             drop(part);
             if let Some(found) = found {
@@ -1063,7 +1139,7 @@ fn search_as_is(
         };
         // A number of the rewritten model may be too large for the search.
         let rest = other.with_points(remaining(opts, started));
-        let part = within("rewritten");
+        let part = (within("rewritten"), other.stands_for(model));
         let found = search_as_is(other.model(), &rest, false);
         drop(part);
         if let Ok(found) = found {
@@ -1094,6 +1170,7 @@ fn spatial(
     let started = Instant::now();
     let mut opts = opts.clone();
     let smaller = closed_sides(model, &opts).map(|found| on_box(model, &found, &mut opts.start));
+    let _form = smaller.as_ref().map(|own| stands_as_it_is(own, model));
     let model = smaller.as_ref().unwrap_or(model);
     // The search needs the time more.
     let share = opts.time_limit.and_then(|t| started.checked_add(t / 10));
@@ -1107,6 +1184,7 @@ fn spatial(
         false => x,
     });
     let _part = within("half of the box, the rest is its mirror image");
+    let _form = stands_as_it_is(&half.model, model);
     solve_spatial_with(&half.model, &own, Some(local))
 }
 

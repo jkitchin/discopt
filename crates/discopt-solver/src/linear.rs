@@ -10,20 +10,22 @@ use discopt_core::bnb::branching::BranchRule;
 use discopt_core::bnb::in_tree_presolve::one_per_scalar;
 use discopt_core::bnb::milp_driver::{
     lp_proven_infeasible, lp_safe_bound, solve_milp_node_hooked, with_root_basis, MilpLazyHook,
-    MilpNodeHook, MilpOptions, MilpResult, MilpStatus, MilpStop,
+    MilpLazyVerdict, MilpNodeHook, MilpOptions, MilpResult, MilpStatus, MilpStop,
 };
 use discopt_core::bnb::point_check::{CheckedPoint, PointCheck};
 use discopt_core::bnb::pool::SelectionStrategy;
 use discopt_core::bnb::search_memory::RootBasis;
 use discopt_core::bnb::spatial_build::{BuildRefusal, RefusalKind};
 use discopt_core::bnb::spatial_solve::{
-    check_nesting, Monitor, Solution, SolveMethod, SolveOptions, SolveStatus,
+    check_nesting, Monitor, PointJudge, PointVerdict, Solution, SolveMethod, SolveOptions,
+    SolveStatus,
 };
 use discopt_core::clock;
 use discopt_core::clock::Instant;
 use discopt_core::debug;
 use discopt_core::expr::{ConstraintSense, ModelRepr, ObjectiveSense, VarType};
 use discopt_core::lp::basis::{AT_LOWER, AT_UPPER, BASIC};
+use discopt_core::lp::gomory::GomoryCut;
 use discopt_core::lp::simplex::dual::solve_lp_warm_csc;
 use discopt_core::lp::simplex::one_lp::{lp_options, solve_cold};
 use discopt_core::lp::simplex::{LpStatus, SimplexOptions, SparseCols};
@@ -34,6 +36,7 @@ use num_traits::{Signed, ToPrimitive, Zero};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 /// The tolerance and the most pivots of an LP solved to a vertex.
@@ -80,13 +83,17 @@ pub(crate) fn solve_separated(
     opts: &SolveOptions,
     hooks: &Hooks,
 ) -> Option<Result<Solution, BuildRefusal>> {
-    solve_hooked(model, opts, Some(hooks))
+    let asked = Asked {
+        points: hooks,
+        cuts: Some(hooks),
+    };
+    solve_hooked(model, opts, Some(asked))
 }
 
 fn solve_hooked(
     model: &ModelRepr,
     opts: &SolveOptions,
-    hooks: Option<&Hooks>,
+    hooks: Option<Asked>,
 ) -> Option<Result<Solution, BuildRefusal>> {
     let deadline = opts.time_limit.and_then(|t| Instant::now().checked_add(t));
     let milp = match Milp::new(model)? {
@@ -99,10 +106,132 @@ fn solve_hooked(
     });
     let told = debug::search("linear", model, false);
     told.values(milp.sign, 0.0);
-    let answer = check
-        .and_then(|check| milp.solve(model, check.switched(opts.switched), opts, deadline, hooks));
+    let answer = check.and_then(|check| {
+        let check = check.switched(opts.switched);
+        let Some(judge) = opts.judge.as_ref().filter(|_| hooks.is_none()) else {
+            return milp.solve(model, check, opts, deadline, hooks);
+        };
+        let judged = Judged::new(model, judge, &milp, opts)?;
+        let asked = Asked {
+            points: &judged,
+            cuts: None,
+        };
+        let mut found = milp.solve(model, check, opts, deadline, Some(asked))?;
+        judged.has_the_last_word(&mut found, opts);
+        Ok(found)
+    });
     told.answers(&answer);
     Some(answer)
+}
+
+/// What the engine asks of a caller while it searches.
+#[derive(Clone, Copy)]
+struct Asked<'a> {
+    points: &'a dyn MilpLazyHook,
+    cuts: Option<&'a dyn MilpNodeHook>,
+}
+
+/// [`SolveOptions::judge`] as the engine asks it.
+struct Judged<'a> {
+    judge: &'a PointJudge,
+    integer: &'a [usize],
+    sign: f64,
+    kept: Mutex<Kept<'a>>,
+}
+
+/// The model's own check, and the best point that both it and the judge keep.
+struct Kept<'a> {
+    check: PointCheck<'a>,
+    best: Option<CheckedPoint>,
+}
+
+impl<'a> Judged<'a> {
+    fn new(
+        model: &'a ModelRepr,
+        judge: &'a PointJudge,
+        milp: &'a Milp,
+        opts: &SolveOptions,
+    ) -> Result<Self, BuildRefusal> {
+        let kind = RefusalKind::Function;
+        let check = PointCheck::new(model).map_err(|detail| BuildRefusal { kind, detail })?;
+        Ok(Judged {
+            judge,
+            integer: &milp.integer,
+            sign: milp.sign,
+            kept: Mutex::new(Kept {
+                check: check.switched(opts.switched),
+                best: None,
+            }),
+        })
+    }
+
+    /// Give `found` the best point that was kept: the one the engine ends with may be another
+    /// solution of the same LP, which nobody was asked about.
+    fn has_the_last_word(self, found: &mut Solution, opts: &SolveOptions) {
+        let kept = self
+            .kept
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        if (found.x.as_ref()).is_some_and(|x| !self.judge.keeps(x, found.objective)) {
+            (found.x, found.objective) = (None, None);
+        }
+        let ahead = |p: &CheckedPoint| {
+            (found.objective).is_none_or(|v| self.sign * p.objective < self.sign * v)
+        };
+        if let Some(p) = kept.best.filter(ahead) {
+            (found.x, found.objective) = (Some(p.x), Some(p.objective));
+            found.solutions = found.solutions.max(1);
+        }
+        let closed = (found.objective.zip(found.bound)).is_some_and(|(v, b)| {
+            let v = self.sign * v;
+            gap_closed(v.max(self.sign * b), self.sign * b, opts)
+        });
+        found.status = match found.status {
+            _ if closed => SolveStatus::Optimal,
+            SolveStatus::Optimal => SolveStatus::Unresolved,
+            SolveStatus::Infeasible if found.x.is_some() => SolveStatus::Unresolved,
+            other => other,
+        };
+    }
+}
+
+impl MilpLazyHook for Judged<'_> {
+    fn separate(&self, x: &[f64]) -> MilpLazyVerdict {
+        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        let (n, mut x) = (x.len(), x.to_vec());
+        for &j in self.integer {
+            x[j] = x[j].round();
+        }
+        let point = kept.check.check(&x).ok();
+        let (x, value) = match &point {
+            Some(p) => (&p.x, Some(p.objective)),
+            None => (&x, None),
+        };
+        match self.judge.ask(x, value) {
+            PointVerdict::Keep => {
+                if let Some(p) = point {
+                    let ahead =
+                        |b: &CheckedPoint| self.sign * p.objective < self.sign * b.objective;
+                    if kept.best.as_ref().is_none_or(ahead) {
+                        kept.best = Some(p);
+                    }
+                }
+                MilpLazyVerdict::Accept
+            }
+            PointVerdict::Refuse => MilpLazyVerdict::Refuse {
+                whole: self.judge.is_whole(),
+            },
+            PointVerdict::Breaks(rows) => MilpLazyVerdict::Reject(
+                (rows.into_iter())
+                    .map(|(terms, rhs)| {
+                        let mut coeffs = vec![0.0; n];
+                        terms.into_iter().for_each(|(j, a)| coeffs[j] += a);
+                        GomoryCut { coeffs, rhs }
+                    })
+                    .collect(),
+            ),
+        }
+    }
 }
 
 /// The answer of [`solve_lp`]: an optimal vertex, or a proof that there is none.
@@ -324,7 +453,7 @@ struct Run<'a> {
     max_nodes: usize,
     time: Option<Duration>,
     seed: Option<Vec<f64>>,
-    hooks: Option<&'a Hooks<'a>>,
+    hooks: Option<Asked<'a>>,
 }
 
 /// Rounds of the caller's cuts at one node, and rows they may add.
@@ -633,7 +762,7 @@ impl Milp {
         mut check: PointCheck,
         opts: &SolveOptions,
         deadline: Option<Instant>,
-        hooks: Option<&Hooks>,
+        hooks: Option<Asked>,
     ) -> Result<Solution, BuildRefusal> {
         let mut answer = self.nothing_yet();
         if opts
@@ -1084,7 +1213,10 @@ impl Milp {
             initial_incumbent: run.seed,
             objective_cutoff: None,
             // As many as `Model.solve()` gives its callback.
-            node_hook_rounds: if run.hooks.is_some() { HOOK_ROUNDS } else { 0 },
+            node_hook_rounds: match run.hooks.and_then(|h| h.cuts) {
+                Some(_) => HOOK_ROUNDS,
+                None => 0,
+            },
             node_hook_cut_cap: HOOK_ROWS,
             root_cut_time_s: Some(cut_time),
             root_cut_noinc_time_s: Some((0.5 * cut_time).max(0.5)),
@@ -1097,8 +1229,8 @@ impl Milp {
             simplex: SimplexOptions::default(),
             convex_terms: None,
         };
-        let lazy = run.hooks.map(|h| h as &dyn MilpLazyHook);
-        let node = run.hooks.map(|h| h as &dyn MilpNodeHook);
+        let lazy = run.hooks.map(|h| h.points);
+        let node = run.hooks.and_then(|h| h.cuts);
         solve_milp_node_hooked(
             self.a.clone(),
             self.m,
