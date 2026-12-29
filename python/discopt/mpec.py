@@ -1039,7 +1039,8 @@ class DerivedBound:
     * ``"split_pos"`` / ``"split_neg"`` -- ``w⁺ <= max(0, hi F)`` /
       ``w⁻ <= max(0, -lo F)`` of a two-sided box (:func:`_box_decomposition`),
       ``F`` enclosed over the box narrowed by the relation's own ``[l, u]`` on
-      ``z`` (``zbox``). A non-finite enclosure is a refusal.
+      ``z`` (``zbox``). A non-finite enclosure is a refusal where the method needs a
+      finite one (``finite``), and no bound otherwise.
     * ``"sos1_aux"`` -- ``0 <= aux <= hi expr`` (:func:`reformulate_sos1`).
     * ``"gdp_lift"`` -- ``u`` enclosing a nonlinear GDP operand
       (:func:`_gdp_operand`, via ``Model._branch_bounds``).
@@ -1048,7 +1049,7 @@ class DerivedBound:
     the model's own memo, so a clone's entry points at the clone's variables.
     """
 
-    __slots__ = ("var", "expr", "kind", "zbox", "relation")
+    __slots__ = ("var", "expr", "kind", "zbox", "relation", "finite")
 
     def __init__(
         self,
@@ -1057,7 +1058,9 @@ class DerivedBound:
         kind: str,
         relation: Complementarity,
         zbox: Optional[tuple] = None,
+        finite: bool = True,
     ):
+        self.finite = finite
         self.var = var
         self.expr = expr
         self.kind = kind
@@ -1074,7 +1077,7 @@ class DerivedBound:
     def bounds(self, model: Model) -> tuple[float, float]:
         """The ``(lb, ub)`` the lowering would give this aux over the model's current box."""
         if self.kind in ("split_pos", "split_neg"):
-            flo, fhi = _split_enclosure(model, self.expr, self.relation, self.zbox)
+            flo, fhi = _split_enclosure(model, self.expr, self.relation, self.zbox, self.finite)
             return (0.0, max(0.0, fhi)) if self.kind == "split_pos" else (0.0, max(0.0, -flo))
         if self.kind == "sos1_aux":
             return 0.0, _aux_upper_bound(model, self.expr)
@@ -1125,14 +1128,20 @@ def _zbox_override(zbox: Optional[tuple]) -> Optional[dict]:
 
 
 def _split_enclosure(
-    model: Model, expr: Expression, p: Complementarity, zbox: Optional[tuple]
+    model: Model,
+    expr: Expression,
+    p: Complementarity,
+    zbox: Optional[tuple],
+    finite: bool = True,
 ) -> tuple[float, float]:
-    """A finite enclosure of the residual of a two-sided box, or a loud ``ValueError``.
+    """An enclosure of the residual of a two-sided box, or a loud ``ValueError``.
 
-    The split auxiliaries ``w⁺``/``w⁻`` need finite upper bounds for an exact
-    big-M/SOS1 encoding. A fabricated bound could cut the optimum, so a non-finite
-    enclosure is a refusal. An exception from the interval evaluator is re-raised
-    as part of that refusal, with its text (CLAUDE.md §7).
+    With ``finite``, the split auxiliaries ``w⁺``/``w⁻`` need finite upper bounds for
+    the method's encoding (:data:`FINITE_SPLIT_METHODS`). A fabricated bound could cut
+    the optimum, so a non-finite enclosure is a refusal. Without it an infinite end is
+    returned as it is, and that auxiliary has no upper bound. An exception from the
+    interval evaluator is re-raised as part of the refusal, with its text (CLAUDE.md
+    §7), in either case.
     """
     where = (
         "over the declared box with z restricted to the relation's [l, u]"
@@ -1147,12 +1156,13 @@ def _split_enclosure(
             f"evaluation raised {type(exc).__name__}: {exc}. The split auxiliaries "
             "w+/w- need a finite bound."
         ) from exc
-    if not (np.isfinite(lo) and np.isfinite(hi)):
+    if finite and not (np.isfinite(lo) and np.isfinite(hi)):
         raise ValueError(
             f"cannot bound the residual F of {p.describe()} {where} (enclosure "
             f"[{lo:g}, {hi:g}]). The split auxiliaries w+/w- of a two-sided box need a "
-            "finite bound, and a fabricated big-M could cut the optimum. Declare finite "
-            "bounds on the variables F reads."
+            "finite bound with this method, and a fabricated one could cut the optimum. "
+            "Declare finite bounds on the variables F reads, or use method='gdp', which "
+            "needs none."
         )
     return lo, hi
 
@@ -1476,15 +1486,16 @@ def _shift(z: Expression, lb: float) -> Expression:
     return z if lb == 0.0 else z - lb
 
 
-def _validate_relation(model: Model, p: Complementarity) -> Optional[tuple]:
+def _validate_relation(model: Model, p: Complementarity, finite: bool) -> Optional[tuple]:
     """Everything about scalar relation ``p`` that can refuse, with no row emitted.
 
     ``None`` for the symmetric pair (the NCP emitters handle it as they always
     have); for a box, ``(l, u, zbox)`` where ``zbox`` (:func:`_relation_zbox`) is
     the narrowing of ``z`` the split's enclosure of ``F`` uses, and ``False`` when
     the box needs no split (not two-sided, or ``l == u``). The enclosure itself is
-    computed here, so a non-finite one refuses before any row is emitted, and
-    again at every solve boundary (:func:`refresh_lowering_bounds`).
+    computed here, so a non-finite one refuses before any row is emitted where the
+    method needs it ``finite``, and again at every solve boundary
+    (:func:`refresh_lowering_bounds`).
     """
     if p.is_symmetric_nonnegative:
         return None
@@ -1492,7 +1503,7 @@ def _validate_relation(model: Model, p: Complementarity) -> Optional[tuple]:
     if not (np.isfinite(lb) and np.isfinite(ub) and lb < ub):
         return lb, ub, False
     zbox = _relation_zbox(p, lb, ub)
-    _split_enclosure(model, p.f, p, zbox)
+    _split_enclosure(model, p.f, p, zbox, finite)
     return lb, ub, zbox
 
 
@@ -1503,6 +1514,7 @@ def _box_decomposition(
     operand_lifts: Optional[list[tuple[Variable, Expression]]],
     derived: list,
     box_rows: set,
+    finite: bool,
 ) -> list[Complementarity]:
     r"""Emit the box rows of a scalar box-MCP relation; return its NCP halves.
 
@@ -1522,7 +1534,8 @@ def _box_decomposition(
     ``F = 0``; ``z = l < u`` forces ``w⁻ = 0`` so ``F = w⁺ >= 0``; ``z = u`` gives
     ``F = -w⁻ <= 0``. Conversely ``w± = max(±F, 0)`` satisfies every row at an MCP
     point, and the bounds ``w⁺ <= max(0, hi F)``, ``w⁻ <= max(0, -lo F)`` from a
-    valid enclosure of ``F`` cut none of them.
+    valid enclosure of ``F`` cut none of them. Without ``finite`` an infinite end of
+    the enclosure leaves its ``w±`` with no upper bound.
 
     The box rows on ``z`` are emitted even when ``z`` is a variable whose declared
     bounds imply them: the relation's box may be narrower than the variable's, and
@@ -1553,13 +1566,13 @@ def _box_decomposition(
     if lb == ub:  # B0
         return []
     if zbox is not False:  # B1
-        flo, fhi = _split_enclosure(model, F, p, zbox)
+        flo, fhi = _split_enclosure(model, F, p, zbox, finite)
         model._aux_counter += 1
         wp = model.continuous(f"_{tag}_wp_{model._aux_counter}", lb=0.0, ub=max(0.0, fhi))
         model._aux_counter += 1
         wm = model.continuous(f"_{tag}_wm_{model._aux_counter}", lb=0.0, ub=max(0.0, -flo))
-        derived.append(DerivedBound(wp, F, "split_pos", p, zbox))
-        derived.append(DerivedBound(wm, F, "split_neg", p, zbox))
+        derived.append(DerivedBound(wp, F, "split_pos", p, zbox, finite))
+        derived.append(DerivedBound(wm, F, "split_neg", p, zbox, finite))
         model.subject_to(F == wp - wm, name=f"{tag}_split")
         if operand_lifts is not None:
             operand_lifts.append((wp, maximum(F, 0.0)))
@@ -1581,6 +1594,7 @@ def _emit_relation(
     operand_lifts: Optional[list[tuple[Variable, Expression]]],
     derived: list,
     box_rows: set,
+    finite: bool,
 ) -> None:
     """Lower one validated scalar relation with a method's NCP emitter.
 
@@ -1593,22 +1607,30 @@ def _emit_relation(
     if plan is None:
         emit_ncp(p, derived)
         return
-    for half in _box_decomposition(model, p, plan, operand_lifts, derived, box_rows):
+    for half in _box_decomposition(model, p, plan, operand_lifts, derived, box_rows, finite):
         emit_ncp(half, derived)
 
 
 # ─────────────────────────── reformulations ───────────────────────────
 
 
-def _validate_all(model: Model, todo: list[Complementarity]) -> None:
-    """Run every refusal a lowering of ``todo`` can raise, emitting and naming nothing."""
+#: The lowerings that need a finite bound on the residual of a two-sided box. "sos1"
+#: turns a side off with a big-M of its own; "gdp" writes ``min(f, g) == 0`` where a side
+#: has no bound, and "scholtes" multiplies the sides.
+FINITE_SPLIT_METHODS = frozenset({"sos1"})
+
+
+def _validate_all(model: Model, todo: list[Complementarity], method: str) -> None:
+    """Run every refusal a lowering of ``todo`` by ``method`` can raise, emitting and
+    naming nothing."""
+    finite = method in FINITE_SPLIT_METHODS
     for parent in todo:
         ops = _element_operands(model, parent)
         if ops is None:
-            _validate_relation(model, parent)
+            _validate_relation(model, parent, finite)
             continue
         for fk, gk, idx in ops:
-            _validate_relation(model, _element_of(parent, fk, gk, parent.name or "", idx))
+            _validate_relation(model, _element_of(parent, fk, gk, parent.name or "", idx), finite)
 
 
 def _lower_each(
@@ -1653,15 +1675,16 @@ def _lower_each(
     which is a *measured* answer and distinct from the untracked ``None`` a
     rebuilding pass leaves behind.
     """
-    _validate_all(model, todo)
+    _validate_all(model, todo, method)
+    finite = method in FINITE_SPLIT_METHODS
     for parent in todo:
         start = len(model._constraints)
         elems = _scalarize_pairs(model, [parent])
         derived: list = []
         box_rows: set = set()
         for elem in elems:
-            plan = _validate_relation(model, elem)
-            _emit_relation(model, elem, plan, emit_ncp, operand_lifts, derived, box_rows)
+            plan = _validate_relation(model, elem, finite)
+            _emit_relation(model, elem, plan, emit_ncp, operand_lifts, derived, box_rows, finite)
         parent.mark_lowered(model, method, list(model._constraints[start:]), derived=derived)
 
 
@@ -1834,7 +1857,9 @@ def reformulate_gdp(
     selector binary by the GDP pass at solve time, so branch-and-bound branches
     on the finite either/or choice and the integrality-aware FBBT can infer one
     side is zero when the other is bounded away from zero (the backward
-    complementarity rule).
+    complementarity rule). Where a side has no finite bound there is no big-M, and the
+    pass writes the disjunction as the row ``min(f, g) == 0`` instead, whose two sides
+    the Rust solver branches on directly.
 
     Nonlinear operands are lifted into a scalar auxiliary variable
     ``u == expr`` (with finite interval bounds) so the disjunct ``u == 0`` stays
@@ -1859,9 +1884,10 @@ def reformulate_gdp(
         gv = _gdp_operand(model, p.g, tag, "g", _operand_lifts, derived, p)
         model.subject_to(fv >= 0, name=f"{tag}_f_nonneg")
         model.subject_to(gv >= 0, name=f"{tag}_g_nonneg")
-        model.either_or(
+        either = model.either_or(
             [[_gdp_zero_row(p, fv, tag, "f")], [_gdp_zero_row(p, gv, tag, "g")]], name=tag
         )
+        either._complementarity = True
 
     _lower_each(model, todo, "gdp", emit, _operand_lifts)
 
@@ -2219,7 +2245,7 @@ def solve_mpec(
     # actually solved rather than an empty list.
     # Validated first: a relation the lowering will refuse must not be registered
     # on the model on its way to the refusal (#2061 review).
-    _validate_all(model, _pending(model, list(pairs) or list(model._complementarities)))
+    _validate_all(model, _pending(model, list(pairs) or list(model._complementarities)), method)
     register_relations(model, list(pairs))
     report_pairs = list(pairs) if pairs else list(model._complementarities)
     snapshot = _source_snapshot(model)
@@ -2912,7 +2938,7 @@ def solve_mpec_multistart(
     if not starts:
         raise ValueError("solve_mpec_multistart needs at least one start")
     pairs = list(pairs)
-    _validate_all(model, _pending(model, pairs or list(model._complementarities)))
+    _validate_all(model, _pending(model, pairs or list(model._complementarities)), "scholtes")
     register_relations(model, pairs)
     report_pairs = pairs if pairs else list(model._complementarities)
     snapshot = _source_snapshot(model)

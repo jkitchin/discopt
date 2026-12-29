@@ -112,7 +112,7 @@ def test_maxmineig2_certifies_within_tolerance(monkeypatch, request):
     # Under ``deterministic`` OBBT has no clock of its own, and here it took the whole
     # limit (400 LPs, 90 s): the relaxation is empty by 1e-8, so its LPs are as hard as
     # LPs get. With four columns: 8 s, the same incumbent and the same 25 declines as
-    # with three full sweeps (measured 2026-12-28; docs/dev/performance-plan.md §286).
+    # with three full sweeps (measured 2026-12-28; docs/dev/performance-plan.md §289).
     full_obbt, tightened = obbt.obbt_tighten_root, []
 
     def _four_columns(*args, **kwargs):

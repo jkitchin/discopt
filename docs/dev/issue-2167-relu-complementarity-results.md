@@ -223,3 +223,7 @@ route, and the route costs +27-34% median wall on ReLU nets (0.70× on the
 non-ReLU panel). What would change that: the dichotomy implemented in
 `bnb/spatial_tree.rs`, so the flag no longer moves the solve; then re-run the
 isolation script and H2. The flag's docstring and the audit row say so.
+
+**Update (2026-12-28).** `bnb/spatial_tree.rs` has a dichotomy now, for rows of the form
+`min(x_i, x_j) = 0` (performance-plan section 286). The native lowering here writes a product,
+which the kernel does not read as such a row, so the flag's verdict stands and the scripts were not run again.

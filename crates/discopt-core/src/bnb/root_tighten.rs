@@ -565,6 +565,8 @@ mod tests {
         let row = |cols: Vec<usize>, coeffs: Vec<f64>, rhs| FixedRow { cols, coeffs, rhs };
         let n_cols = w + n;
         let spec = SpatialKernelSpec {
+            complements: vec![],
+            zeros: vec![],
             n_cols,
             n_orig: w,
             c: (0..n_cols).map(|j| f64::from(u8::from(j >= w))).collect(),

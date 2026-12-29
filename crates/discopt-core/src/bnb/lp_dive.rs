@@ -335,6 +335,8 @@ mod tests {
             rhs: sign * sum,
         };
         SpatialKernelSpec {
+            complements: vec![],
+            zeros: vec![],
             n_cols: 3,
             n_orig: 2,
             c: vec![0.0; 3],

@@ -66,7 +66,9 @@ pub(super) fn solve(
     let r = solve_milp_hooked(lp.sp, lp.m, lp.n_total, &cost, l, u, b, 0.0, &options, None);
     let bound = match r.status {
         _ if r.decert.is_some() => None,
-        // Without a cutoff that says that the model has no point, which is for the tree to
+        // No point is below the cutoff: a search without a point of its own prunes at the
+        // cutoff and not a gap before it, so this is no looser than the cutoff (to 1e-9).
+        // Without a cutoff it says that the model has no point, which is for the tree to
         // prove: its infeasible programs are checked with a margin for rounded rows.
         MilpStatus::Infeasible => cutoff,
         _ => Some(r.bound).filter(|b| b.is_finite()),
@@ -117,6 +119,9 @@ mod tests {
                 None,
                 Some(value + 1.0),
                 Some(value + room),
+                // Closer than the gap that the MILP may leave.
+                Some(value + 0.5 * room),
+                Some(value + 0.05 * room),
                 Some(value - 1.0),
             ] {
                 let until = Instant::now() + Duration::from_secs(20);
@@ -126,7 +131,7 @@ mod tests {
                 bounds += 1;
                 let least = cutoff.map_or(bound, |c| bound.min(c));
                 assert!(
-                    least <= value + room,
+                    least <= value + 1e-3 * room,
                     "{name} {cutoff:?}: {bound} over {value}"
                 );
                 closed += usize::from(cutoff.is_some_and(|c| bound >= c));

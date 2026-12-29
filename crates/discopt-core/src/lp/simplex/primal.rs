@@ -503,7 +503,7 @@ const CYCLE_VISITS: u32 = 3;
 /// Measured on two such probes: the same optimum to the last bit, in 0.8 s for 7.9 s and
 /// 1.3 s for 38.0 s. In the solves of the in-repo corpus 3 of 62,028 primal loops came
 /// back to a vertex, and each of the 3 went on to the iteration limit
-/// (`docs/dev/performance-plan.md` §286).
+/// (`docs/dev/performance-plan.md` §289).
 fn primal_cycle_stop() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
