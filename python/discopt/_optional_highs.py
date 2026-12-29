@@ -214,7 +214,7 @@ def wrap_callback(h: Any, fn: Callable[..., Any]) -> Callable[..., Any]:
     return _wrapped
 
 
-def run_checked(h: Any) -> Any:
+def run_checked(h: Any, *, mip: bool = False) -> Any:
     """``h.run()``, re-raising the first exception a :func:`wrap_callback` callback raised.
 
     The record is cleared before the run, so an exception from an earlier run of the
@@ -229,9 +229,10 @@ def run_checked(h: Any) -> Any:
 
     The run is charged to the ``highs`` timing bucket (#2766), like :func:`run_highs`.
 
-    ``kError`` without a run for a model of :func:`mip_refusal`.
+    ``mip=True`` for a model with integer columns: one of :func:`mip_refusal` gets ``kError``
+    without a run.
     """
-    if _refused(h):
+    if mip and _refused(h):
         return require_highspy("a HiGHS run").HighsStatus.kError
     errors = getattr(h, _CALLBACK_ERRORS_ATTR, None)
     if errors is not None:
@@ -266,8 +267,7 @@ def run_highs(h: Any, *, mip: bool = False) -> Any:
     """``h.run()`` charged to the ``highs`` timing bucket; returns its ``HighsStatus``.
 
     For a run that takes no Python callback. A run with a :func:`wrap_callback`
-    callback uses :func:`run_checked`, which is charged the same way. ``mip=True`` for a model
-    with integer columns: a model of :func:`mip_refusal` gets ``kError`` without a run.
+    callback uses :func:`run_checked`, which is charged the same way and takes the same ``mip``.
     """
     if mip and _refused(h):
         return require_highspy("a HiGHS run").HighsStatus.kError

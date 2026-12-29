@@ -247,8 +247,9 @@ The release procedure that produces these entries is documented in
   one that it cannot split leaves the result without a proof. Of 600 random models 6 crashed, and none does now.
 - **HiGHS 1.16.1 can crash the Python process.** Its MIP solver scales a row with a wide range of coefficients to entries of 1e15 and
   more, and then ends in a segmentation fault or in a false `infeasible`. discopt checks the scaled matrix first and ends such a solve
-  with an error that names the cause. Only the opt-in HiGHS engine is concerned, not the default one. Of 5,600 random models
-  31 crashed; all are caught, and 50 others are refused too.
+  with an error that names the cause. This concerns HiGHS where it is chosen, and the masters that run on
+  it, not the default engine. A master whose second solve, without presolve, is the one refused gets it from discopt's own engine,
+  and keeps its proof. Of 5,600 random models 31 crashed; all are caught, and 50 others are refused too.
 - **A solve no longer depends on a pause of the machine at its start.** Two of the steps that look for a first point ended after half
   a second by the clock, so a machine that stood still for that long found another point, or none. They now end after a fixed
   amount of work.

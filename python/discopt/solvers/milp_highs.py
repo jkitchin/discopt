@@ -98,7 +98,12 @@ def _drop_negligible_enabled() -> bool:
 
 
 from discopt._optional_highs import MissingHighsError as HighsBackendUnavailable  # noqa: E402, F401
-from discopt._optional_highs import run_checked, run_highs, wrap_callback  # noqa: E402
+from discopt._optional_highs import (  # noqa: E402
+    last_refusal,
+    run_checked,
+    run_highs,
+    wrap_callback,
+)
 
 
 def _require_highspy():
@@ -813,8 +818,13 @@ def _solve_milp_once(
     presolve: bool,
     max_nodes: Optional[int] = None,
     refuse_scaling_hazard: bool = False,
+    ref: Optional[float] = None,
 ) -> MILPResult:
     """One HiGHS MILP solve; ``presolve=False`` is the #1634 cross-solve, not an option.
+
+    A model that HiGHS must not get without presolve (``_optional_highs.mip_refusal``) is
+    cross-solved by :func:`_solve_in_house`; ``ref`` is the scale of its gap, the value the
+    first solve found.
 
     ``refuse_scaling_hazard`` raises :class:`HighsRowRefusal`, before HiGHS sees the
     model, when :func:`_mip_row_scaling_hazard` flags a row.
@@ -911,6 +921,9 @@ def _solve_milp_once(
 
     run_highs(h, mip=True)  # #2766: charged to the ``highs`` timing bucket
     wall = time.time() - t0
+    if not presolve and last_refusal(h) is not None:
+        left = None if time_limit is None else float(time_limit) - wall
+        return _solve_in_house(h, highspy, left, gap_tolerance, max_nodes, mip_start, ref)
 
     model_status = h.getModelStatus()
     status = _status_map(highspy).get(model_status, SolveStatus.ERROR)
@@ -970,6 +983,37 @@ def _solve_milp_once(
         iterations=int(info.simplex_iteration_count),
         wall_time=wall,
     )
+
+
+def _solve_in_house(
+    h,
+    highspy,
+    time_limit: Optional[float],
+    gap_tolerance: float,
+    max_nodes: Optional[int],
+    mip_start: Optional[np.ndarray],
+    ref: Optional[float],
+) -> MILPResult:
+    """The MIP that ``h`` holds on discopt's own engine, whose rows can have any scale."""
+    from discopt.solvers import milp_simplex
+
+    t0 = time.time()
+    if time_limit is not None and time_limit <= 0.0:
+        return MILPResult(status=SolveStatus.TIME_LIMIT, wall_time=0.0)
+    arrays = _lp_as_arrays(h.getLp(), highspy)
+    arrays.pop("offset")  # none in a model of :func:`_solve_milp_once`
+    res = milp_simplex.solve_milp(
+        **arrays,
+        time_limit=time_limit,
+        gap_tolerance=_engine_gap(gap_tolerance, ref),
+        max_nodes=1_000_000 if max_nodes is None else int(max_nodes),
+        mip_start=mip_start,
+        batched_search=True,  # as in :func:`_run_simplex_engine`
+    )
+    # Its ``objective`` is the engine's dual bound.
+    res.objective = None if res.x is None else float(arrays["c"] @ res.x)
+    res.wall_time = time.time() - t0
+    return res
 
 
 def _verified_objective(kw: dict, x: Optional[np.ndarray]) -> Optional[float]:
@@ -1063,7 +1107,8 @@ def _cross_check_presolve(
         remaining = float(time_limit) - (time.time() - t0)
         if remaining <= 0.0:
             return _withdraw("no time budget left for the presolve-free cross-solve")
-    cross = _solve_milp_once(time_limit=remaining, presolve=False, **kw)
+    ref = primary.bound if primary.objective is None else primary.objective
+    cross = _solve_milp_once(time_limit=remaining, presolve=False, ref=ref, **kw)
     diag.update(ran=True, cross_status=cross.status.value, cross_bound=cross.bound)
     primary.node_count += cross.node_count
     primary.iterations += cross.iterations
@@ -1221,13 +1266,21 @@ def _cross_check_lazy_master(
 
         g.setCallback(wrap_callback(g, _stop_at_claim), None)
         g.startCallback(highspy.cb.HighsCallbackType.kCallbackMipInterrupt)
-    run_checked(g)  # #2221: highspy >= 1.16 swallows a callback's exception
+    run_checked(g, mip=True)  # #2221: highspy >= 1.16 swallows a callback's exception
     if not infeasible:
         g.stopCallback(highspy.cb.HighsCallbackType.kCallbackMipInterrupt)
         g.clearCallbacks()
+    refusal = last_refusal(g)
+    if refusal is not None:
+        # HiGHS must not get this model without presolve, so another engine checks the claim.
+        status, bound, found = _confirm_lazy_master_independently(
+            h, highspy, status, bound, time_left, objective, None, float(rel_gap)
+        )
+        return status, bound, {**diag, **found, "refused": refusal}
     cstatus = _status_map(highspy).get(g.getModelStatus(), SolveStatus.ERROR)
     raw = float(g.getInfo().mip_dual_bound)
-    cbound = raw if np.isfinite(raw) else None
+    # A run that failed claims nothing: ``mip_dual_bound`` is then a stale 0.0 (#1759).
+    cbound = raw if np.isfinite(raw) and cstatus != SolveStatus.ERROR else None
     diag.update(
         ran=True,
         cross_status=cstatus.value,
@@ -1979,7 +2032,7 @@ def solve_milp_with_lazy_cuts(
             for key, val in (("solve_relaxation", True),):
                 if h.setOptionValue(key, val) != highspy.HighsStatus.kOk:
                     raise RuntimeError(f"HiGHS rejected option {key}={val!r}")
-            run_checked(h)
+            run_checked(h, mip=False)  # an LP
             if h.setOptionValue("solve_relaxation", False) != highspy.HighsStatus.kOk:
                 raise RuntimeError("HiGHS rejected option solve_relaxation=False")
             counts["mipnode_calls"] += 1
@@ -2045,7 +2098,7 @@ def solve_milp_with_lazy_cuts(
         pending.clear()
         if node_callback is not None:
             _lp_relaxation_rounds()
-        run_checked(h)
+        run_checked(h, mip=True)
 
         info = h.getInfo()
         nodes += int(info.mip_node_count)

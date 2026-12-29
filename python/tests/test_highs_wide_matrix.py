@@ -9,10 +9,13 @@ presolve calls it infeasible.
 
 from __future__ import annotations
 
+import ast
 import os
 import subprocess
 import sys
+from pathlib import Path
 
+import discopt
 import discopt.modeling as dm
 import numpy as np
 import pytest
@@ -21,6 +24,7 @@ from discopt.validation.feasibility import verify_point
 pytestmark = pytest.mark.requires_highs
 
 K = 93744523383.4917
+_RUNS = ("run_checked", "run_highs")
 
 
 def _model(k: float = K):
@@ -105,13 +109,13 @@ def test_a_refused_run_leaves_no_answer_behind():
     import highspy
     from discopt._optional_highs import last_refusal, run_checked, run_highs
 
-    for run in (run_checked, lambda h: run_highs(h, mip=True)):
+    for run in (run_checked, run_highs):
         h = _highs(k=10.0)
-        assert run(h) == highspy.HighsStatus.kOk
+        assert run(h, mip=True) == highspy.HighsStatus.kOk
         assert h.getModelStatus() == highspy.HighsModelStatus.kOptimal
         assert last_refusal(h) is None
         h.changeCoeff(0, 1, -K)
-        assert run(h) == highspy.HighsStatus.kError
+        assert run(h, mip=True) == highspy.HighsStatus.kError
         assert h.getModelStatus() == highspy.HighsModelStatus.kNotset
         assert not h.getInfo().valid
         assert "1e+15" in last_refusal(h)
@@ -162,3 +166,83 @@ def test_a_failed_run_gives_the_lazy_master_no_bound():
     )
     assert res.status == SolveStatus.ERROR
     assert res.bound is None and res.x is None
+
+
+def test_every_run_says_whether_its_model_has_integers():
+    """Where a model can have an integer column, ``run_checked`` and ``run_highs`` get ``mip``:
+    without it a new call would not look at the matrix."""
+    package = Path(discopt.__file__).parent
+    checked, silent = 0, []
+    for path in sorted(package.rglob("*.py")):
+        source = path.read_text()
+        if "kInteger" not in source or path.name == "_optional_highs.py":
+            continue
+        for node in ast.walk(ast.parse(source)):
+            if isinstance(node, ast.Call) and getattr(node.func, "id", "") in _RUNS:
+                checked += 1
+                if [k.arg for k in node.keywords] != ["mip"]:
+                    silent.append(f"{path.relative_to(package)}:{node.lineno}")
+    assert checked >= 10, f"found only {checked} runs"
+    assert not silent
+
+
+# ``min -x`` over ``1e16 x + y <= 3.5e16``: HiGHS may have it with presolve, which removes the
+# row, and not without.
+_ONE_ROW = dict(
+    c=np.array([-1.0, 0.0]),
+    A_ub=np.array([[1e16, 1.0]]),
+    b_ub=np.array([3.5e16]),
+    bounds=[(0, 10), (0, 5)],
+    integrality=np.array([1, 0]),
+)
+
+
+def test_the_in_house_engine_checks_what_highs_must_not_solve_without_presolve():
+    from discopt.solvers import SolveStatus
+    from discopt.solvers.milp_highs import solve_milp, solve_milp_with_lazy_cuts
+
+    res = solve_milp(**_ONE_ROW)
+    assert (res.status, res.objective) == (SolveStatus.OPTIMAL, -3.0)
+    assert res.bound == pytest.approx(-3.0, abs=1e-9) and res.bound <= -3.0
+    none = solve_milp(**{**_ONE_ROW, "bounds": [(4, 10), (0, 5)]})
+    assert none.status == SolveStatus.INFEASIBLE
+
+    res = solve_milp_with_lazy_cuts(**_ONE_ROW, lazy_callback=lambda x: [])
+    assert (res.status, res.objective) == (SolveStatus.OPTIMAL, -3.0)
+    check = res.callback_stats["presolve_cross_check"]
+    assert "1e+15" in check["refused"] and check["confirmed_by"] == "simplex"
+
+
+def test_a_refused_second_solve_confirms_no_false_bound():
+    """Its ``mip_dual_bound`` is a stale 0.0, which agrees with any claim below 0."""
+    import highspy
+    from discopt.solvers import SolveStatus
+    from discopt.solvers.milp_highs import _cross_check_lazy_master, _lp_as_arrays
+
+    h = highspy.Highs()
+    h.setOptionValue("output_flag", False)
+    h.addVar(0.0, 10.0)
+    h.addVar(0.0, 5.0)
+    h.changeColCost(0, -1.0)
+    h.changeColIntegrality(0, highspy.HighsVarType.kInteger)
+    h.addRow(
+        -highspy.kHighsInf, 3.5e13, 2, np.array([0, 1], dtype=np.int32), np.array([1e13, 1e-3])
+    )
+    assert _lp_as_arrays(h.getLp(), highspy)["integrality"].tolist() == [1, 0]
+    status, bound, check = _cross_check_lazy_master(
+        h, highspy, SolveStatus.OPTIMAL, -2.0, 20.0, -2.0
+    )
+    assert status == SolveStatus.ITERATION_LIMIT
+    assert bound == pytest.approx(-3.0, abs=1e-9) and "refused" in check
+
+
+def test_the_reduction_of_an_iis_has_no_proof_then():
+    from discopt._iis_reduce import _highs_reduced
+    from scipy.sparse import csr_matrix
+
+    row = csr_matrix(np.array([[1e13, 1e-3]]))
+    lo, hi = np.array([4.0, 0.0]), np.array([10.0, 5.0])
+    for scale, proved in ((1e-13, True), (1.0, None)):
+        sides = np.array([-np.inf]), np.array([3.5e13 * scale])
+        ints = np.array([True, False])
+        assert _highs_reduced(row * scale, *sides, lo, hi, ints, 20.0, None, None) is proved
