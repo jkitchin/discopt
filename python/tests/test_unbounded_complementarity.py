@@ -18,6 +18,13 @@ from discopt.mpec_report import _flat_from_result, source_residual_report
 pytestmark = [pytest.mark.smoke, pytest.mark.requires_rust_solver]
 
 
+@pytest.fixture(autouse=True)
+def _the_crate(monkeypatch):
+    # A lane of CI names a route of its own.
+    for name in ("DISCOPT_LP_ENGINE", "DISCOPT_LP_MILP_BACKEND", "DISCOPT_LP_BACKEND"):
+        monkeypatch.delenv(name, raising=False)
+
+
 def _solve(m, **kw):
     r = m.solve(time_limit=60.0, **kw)
     assert r.status == "optimal" and r.gap_certified, r.status
