@@ -191,6 +191,9 @@ The release procedure that produces these entries is documented in
   bounds are tightened with one factorization for all probes, some hundred of them in the time that three took. The
   `discopt-solver` command, `solver="rust"` and oximo also remove implied columns and rows first, as `Model.solve()` did
   (`shrink=0`). On 395 MINLPLib models at 30 s the command proves 222 where it proved 203.
+- **14 of the 24 `crudeoil_lee` models are proved in 60 s, where 3 were (#2953).** The Rust solver now solves the relaxation of a
+  nonconvex model with integers and an objective as a MILP once, beside its search: for a bound, and for points near those of
+  the MILP (`relaxation_milp=0` leaves it out).
 - **A primal simplex that cycled ran to its iteration limit.** On linear programs whose reduced costs are rounding noise, one
   loop took 50,000 pivots over 14 vertices; it now stops when it keeps coming back to one of them. Two such programs take 0.8 s
   and 1.3 s where they took 7.9 s and 38 s, with the same optimum. `DISCOPT_LP_PRIMAL_CYCLE_STOP=0` gives the old behaviour.

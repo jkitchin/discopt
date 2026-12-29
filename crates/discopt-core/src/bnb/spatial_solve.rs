@@ -30,10 +30,11 @@ use crate::bnb::spatial_build::{
 };
 use crate::bnb::spatial_kernel::{attach_form_row_ranges, SpatialKernelSpec};
 use crate::bnb::spatial_tree::{
-    solve_spatial_tree_recorded, solve_spatial_tree_watched, IncumbentPrice, LnsHook, LnsHookCall,
-    PlungeRule, PrimalHook, RegionFn, SpatialTreeConfig, TreeProgress, TreeStatus, WatchFn,
-    NO_SIDE,
+    solve_spatial_tree_recorded, solve_spatial_tree_watched, FloorHook, FloorHookReply,
+    IncumbentPrice, LnsHook, LnsHookCall, PlungeRule, PrimalHook, RegionFn, SpatialTreeConfig,
+    TreeProgress, TreeStatus, WatchFn, NO_SIDE,
 };
+use crate::bnb::{relaxation_milp, slp};
 use crate::clock::Instant;
 use crate::debug::{self, within};
 use crate::expr::{ConstraintSense, ExprId, ModelRepr, ObjectiveSense, VarType};
@@ -110,6 +111,16 @@ const DIVE_SHARE: f64 = 0.7;
 /// limit, and its share of the time that is left then. Without a time limit there is none.
 const HUNT_AGAIN: f64 = 0.5;
 const HUNT_AGAIN_SHARE: f64 = 0.7;
+/// The MILP of the relaxation comes when the first look does. Its time: at most this share of
+/// what is left, and this many times what is gone, so that no model that the tree nearly has
+/// waits long for it. If that was too little, it is tried again after this many times as much
+/// of the tree.
+const MILP_SHARE: f64 = 0.25;
+const MILP_GONE: f64 = 2.0;
+const MILP_REST: f64 = 4.0;
+/// The time for points near those of the MILP, as a share of its own, and the least.
+const MILP_NEAR: f64 = 0.5;
+const MILP_NEAR_MIN: Duration = Duration::from_secs(1);
 /// Work, nodes and most time of one search near the best point.
 const NEAR_WORK: u64 = SECOND;
 const NEAR_NODES: usize = 200;
@@ -483,6 +494,9 @@ pub struct Extra {
     /// Where a model with integers has no point after the first look for one, a dive through
     /// the relaxation's linear programs ([`crate::bnb::lp_dive`], #2953).
     pub lp_dive: bool,
+    /// The relaxation with its integers as a MILP, during the search, for its bound and for
+    /// points near its own ([`crate::bnb::relaxation_milp`], #2894, #2953).
+    pub relaxation_milp: bool,
 }
 
 impl Default for Extra {
@@ -498,13 +512,14 @@ impl Default for Extra {
             plunge: false,
             shrink: true,
             lp_dive: true,
+            relaxation_milp: true,
         }
     }
 }
 
 impl Extra {
     /// The names of the methods, as options of the solver crate.
-    pub const NAMES: [&'static str; 10] = [
+    pub const NAMES: [&'static str; 11] = [
         "pattern_bounds",
         "open_sides",
         "curvature",
@@ -515,6 +530,7 @@ impl Extra {
         "plunge",
         "shrink",
         "lp_dive",
+        "relaxation_milp",
     ];
 
     /// The switch of the method called `name`.
@@ -530,6 +546,7 @@ impl Extra {
             "plunge" => Some(&mut self.plunge),
             "shrink" => Some(&mut self.shrink),
             "lp_dive" => Some(&mut self.lp_dive),
+            "relaxation_milp" => Some(&mut self.relaxation_milp),
             _ => None,
         }
     }
@@ -858,6 +875,8 @@ pub(super) struct LocalSearch<'a, S: LocalSolver + ?Sized = dyn LocalSolver + 'a
     assignments: Option<Vec<Vec<f64>>>,
     /// The dive through the relaxation's linear programs, while it has something left to do.
     relaxation: Option<(LpDive, Option<Log>)>,
+    /// The MILP of the relaxation is to come, and the first look during the search after it.
+    after_milp: bool,
 }
 
 /// The values to hold a variable at that is `v` in the relaxation, the best first: `v`, the
@@ -928,6 +947,7 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
             cover: None,
             assignments: None,
             relaxation: None,
+            after_milp: false,
         }
     }
 
@@ -962,11 +982,7 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
             let best = points.best.as_ref()?;
             return Some((points.value()?, best.x.clone()));
         }
-        let wait = self.deadline.map_or(HUNT_AT, |d| {
-            let whole = d.saturating_duration_since(self.started);
-            HUNT_AT.min(whole.mul_f64(HUNT_AFTER))
-        });
-        if self.started.elapsed() < wait {
+        if self.after_milp || self.started.elapsed() < hunt_after(self.started, self.deadline) {
             return None;
         }
         self.hunt(points)?;
@@ -2257,6 +2273,7 @@ fn search_spatial(
             IncumbentPrice::Reject
         }
     };
+    let started = Instant::now();
     let mut search =
         local.map(|solver| LocalSearch::new(model, solver, (lo.clone(), hi.clone()), deadline));
     if let Some(s) = search.as_mut() {
@@ -2327,6 +2344,12 @@ fn search_spatial(
         ..default_tree_config(&build.spec)
     };
     let nodes = Cell::new(0);
+    // Without an objective there is no bound to raise.
+    let priced = build.spec.c.iter().any(|&c| c != 0.0);
+    let milp = opts.extra.relaxation_milp && priced && build.spec.integrality.contains(&true);
+    if let Some(s) = search.as_mut() {
+        s.after_milp = milp;
+    }
     let search = search.map(RefCell::new);
     // Where someone listens, also for the points that a debugger offers (#2933).
     let mut hook =
@@ -2385,6 +2408,48 @@ fn search_spatial(
             Region::Open => None,
         }
     };
+    let mut solve_milp = |incumbent: Option<f64>, _: f64| -> FloorHookReply {
+        let points = &mut *points.borrow_mut();
+        let mut search = search.as_ref().map(|s| s.borrow_mut());
+        let cutoff = points.value().into_iter().chain(incumbent).reduce(f64::min);
+        let begun = Instant::now();
+        let left = deadline.map_or(Duration::MAX, |d| d.saturating_duration_since(begun));
+        let most = left.as_secs_f64() * MILP_SHARE;
+        let time = Duration::from_secs_f64(most.min(started.elapsed().as_secs_f64() * MILP_GONE));
+        let found = relaxation_milp::solve(&build.spec, opts, cutoff, begun + time);
+        let near = Instant::now() + time.mul_f64(MILP_NEAR).max(MILP_NEAR_MIN);
+        let near = deadline.map_or(near, |d| near.min(d));
+        for x in &found.points {
+            if let Some(x) = slp::solve(&build.spec, x, &lp, near) {
+                points.offer(&x[..lo.len()]);
+            }
+        }
+        if let Some(log) = &opts.log {
+            let bound = found.bound.map_or("no bound".into(), |b| {
+                format!("bound {}", sign * (b + offset))
+            });
+            log.line(&format!(
+                "MILP of the relaxation: {bound}, {} nodes, {} points",
+                found.nodes,
+                found.points.len()
+            ));
+        }
+        if let Some(s) = search.as_mut() {
+            s.after_milp = false;
+            if points.best.is_none() && !s.hunted {
+                s.hunt(points);
+            }
+        }
+        let best = points.best.as_ref().map(|p| p.x.clone());
+        FloorHookReply {
+            // It holds for what is better than the cutoff, which the reply's point can be.
+            floor: (found.bound).map(|b| cutoff.map_or(b, |c| b.min(c))),
+            point: points.value().zip(best),
+            next_after_s: (!found.ended).then_some(time.as_secs_f64() * MILP_REST),
+        }
+    };
+    let milp = milp.then_some(&mut solve_milp as &mut FloorHook);
+    let milp_after = hunt_after(started, deadline).saturating_sub(started.elapsed());
     let tree = debug::tree();
     debug::takes_steering();
     let began = Instant::now();
@@ -2395,6 +2460,8 @@ fn search_spatial(
         hook.as_mut().map(|h| h as &mut PrimalHook),
         near.as_mut().map(|h| h as &mut LnsHook),
         Some(&mut price),
+        milp,
+        milp_after.as_secs_f64(),
         Some(&mut watch as &mut WatchFn),
         record.as_mut(),
         Some(&mut region as &mut RegionFn),
@@ -2467,6 +2534,14 @@ fn search_spatial(
         infeasible_how: None,
         refuted: None,
         solutions,
+    })
+}
+
+/// How long a search that began at `started` goes on before it looks for what it lacks.
+fn hunt_after(started: Instant, deadline: Option<Instant>) -> Duration {
+    deadline.map_or(HUNT_AT, |d| {
+        let whole = d.saturating_duration_since(started);
+        HUNT_AT.min(whole.mul_f64(HUNT_AFTER))
     })
 }
 
@@ -3271,6 +3346,38 @@ mod tests {
             assert!(found.is_some() && Instant::now() < end, "{name}");
             assert_eq!(found, points.value(), "{name}");
             assert!(search.relaxation.is_none(), "{name}");
+        }
+    }
+
+    /// Without a local solver the tree has no point of these after a few seconds. The MILP of
+    /// the relaxation is solved once the first look is due, and near its points are some of
+    /// the model (#2953). Its bound is on the right side of the optimum.
+    #[test]
+    fn the_milp_of_the_relaxation_finds_points() {
+        use std::sync::Mutex;
+        for (name, optimum) in [("tanksize", 1.26864377), ("tspn08", 290.56685300)] {
+            let lines = Arc::new(Mutex::new(Vec::new()));
+            let seen = lines.clone();
+            let mut opts = SolveOptions {
+                time_limit: Some(Duration::from_secs(8)),
+                log: Some(Log::new(move |line: &str| {
+                    seen.lock().unwrap().push(line.to_owned());
+                })),
+                ..SolveOptions::default()
+            };
+            let s = solve_spatial(&load(name), &opts).unwrap();
+            let room = 1e-3 * optimum;
+            let found = s.objective.expect(name);
+            assert!(found >= optimum - room, "{name} {found}");
+            assert!(s.bound.expect(name) <= optimum + room, "{name} {s:?}");
+            let milp = |line: &String| line.starts_with("MILP of the relaxation: ");
+            assert!(lines.lock().unwrap().iter().any(milp), "{name}");
+
+            lines.lock().unwrap().clear();
+            opts.extra.relaxation_milp = false;
+            opts.time_limit = Some(Duration::from_secs(1));
+            solve_spatial(&load(name), &opts).unwrap();
+            assert!(!lines.lock().unwrap().iter().any(milp), "{name}");
         }
     }
 

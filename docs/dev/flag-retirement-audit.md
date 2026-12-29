@@ -2210,3 +2210,11 @@ Options of the crate, as above. The panel is `performance-plan.md` section 287: 
 |---|---|---|---|
 | `shrink` (`discopt-solver` `shrink.rs`, over `presolve/shrink.rs`) | A nonlinear model is searched without the columns and rows that follow from others. `Model.solve()` has done so before the crate. | The panel, together with the other two. `infeasible` is never read off the smaller model. Tests `a_smaller_model_has_the_listed_optimum_2953` and `points_go_to_the_smaller_model_and_back_2953`. | **Graduated, default ON** (2026-12-29); `shrink = 0` opts out. |
 | `lp_dive` (`bnb/lp_dive.rs`, `LocalSearch::dive_relaxation`) | A dive through the relaxation's linear programs where the first look for a point during the search found none. Changes points, not bounds. |  37 models without a point at that moment, 60 s: 9 proved against 5, 24 points against 20. Before the tree it was harmful (29 against 38 of 103). | **Graduated, default ON** (2026-12-29); `lp_dive = 0` opts out. |
+
+### Rows added 2026-12-29 (#2953: `crudeoil_lee`)
+
+An option of the crate, as above. The measurements are in `performance-plan.md` section 288.
+
+| option | what | evidence | state |
+|---|---|---|---|
+| `relaxation_milp` (`bnb/relaxation_milp.rs`, `bnb/slp.rs`) | The relaxation with its integers, solved as a MILP once the first look for a point is due, where there is an objective: a floor for the bound, and points near its own by successive linear programs. | 24 `crudeoil_lee` at 60 s: 14 proved against 3. 148 other models that get that far, 60 s: 34 proved and 130 with a point in both arms, no wrong value or bound, no certificate lost. Tests `the_bound_is_below_the_optimum` and `the_milp_of_the_relaxation_finds_points`. | **Graduated, default ON** (2026-12-29); `relaxation_milp = 0` opts out. |

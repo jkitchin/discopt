@@ -88,6 +88,7 @@ at 30 s. A point also feeds the sublevel box and the cutoff of section 3.
 - **New (#2925):** a node's point that nearly keeps the rows is offered as it is and is solved from with a small barrier (`near_points`, #2894). Undercover tries other values of its cover where the first are refuted. A point is moved onto its rows before its value counts.
   One child of a node searched next while the gap is wide (`plunge`, #2892) is an option and off: it gives better points and worse bounds.
 - **New (#2953):** a dive through the relaxation's linear programs (`lp_dive.rs`, after `_lp_dive.py`), where the first look for a point finds none (`lp_dive`). A nonlinear model is searched
+- **New (#2953):** the relaxation with its integers is solved as a MILP beside the tree (`relaxation_milp.rs`, after `solvers/piecewise_milp.py`, #2894), for a bound under the tree's and for points, by successive linear programs with the integers fixed (`slp.rs`). Not here: the pieces, which tighten the products.
   without the columns and rows that follow from others (`shrink`, `presolve/shrink.rs`, which `Model.solve()` had for itself). The probes of the root box share one factorization.
 - **Python only:** nothing that is known.
 
@@ -105,7 +106,7 @@ at 30 s. A point also feeds the sublevel box and the cutoff of section 3.
 
 ## 5a. Bounds, convexity and cuts of `_relax/`, module by module
 
-Each option is a switch of `Model::set_option` and, for `nl_spatial`, of `--with` and `--without`. `split_terms`, `open_sides`, `near_points`, `shrink` and `lp_dive` are on by default (the second and third since #2925, performance-plan section 274, the last two since #2953, section 287). The others are off.
+Each option is a switch of `Model::set_option` and, for `nl_spatial`, of `--with` and `--without`. `split_terms`, `open_sides`, `near_points`, `shrink`, `lp_dive` and `relaxation_milp` are on by default (the second and third since #2925, performance-plan section 274, the last three since #2953, sections 287 and 288). The others are off.
 
 Measured briefly (one run per arm, interleaved, 10 s, 2 at a time on a loaded machine, so only counts and large changes mean something): 46 models drawn from
 MINLPLib and, for `curvature` and `root_cuts`, 80 of its convex families. No proved value was off its reference in 371 comparisons.
