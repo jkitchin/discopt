@@ -19,6 +19,7 @@ from discopt.export._common import (
     builder_objective,
     iter_builder_linear_rows,
     legal_unique_names,
+    number_text,
     refuse_non_algebraic_relations,
     refuse_result_checks,
 )
@@ -110,19 +111,19 @@ def to_lp(model: Model, path: str | Path | None = None) -> str | None:
     lines.append(f"  obj: {obj_str}")
 
     # Quadratic objective
+    obj_quad = {key: coeff for key, coeff in obj_quad.items() if coeff != 0.0}
     if obj_quad:
         lines.append("  + [ ")
         q_terms: list[str] = []
         for (i, j), coeff in sorted(obj_quad.items()):
-            if coeff == 0.0:
-                continue
             # LP format quadratic section: coefficients are doubled
             # because the form is 0.5 * x'Qx, so we write 2*coeff
             c = 2.0 * coeff
             vi = var_names[i]
             vj = var_names[j]
             if i == j:
-                q_terms.append(_format_coeff(c, len(q_terms) == 0) + f" {vi} ^ 2")
+                # SCIP refuses a file with `^ 2`
+                q_terms.append(_format_coeff(c, len(q_terms) == 0) + f" {vi} ^2")
             else:
                 q_terms.append(_format_coeff(c, len(q_terms) == 0) + f" {vi} * {vj}")
         lines.append("    " + " ".join(q_terms))
@@ -157,7 +158,7 @@ def to_lp(model: Model, path: str | Path | None = None) -> str | None:
     for con_name, lin, sense_str, rhs in rows:
         expr_str = _format_linear_expr(lin, var_names, 0.0)
         if not expr_str:
-            expr_str = "0"
+            expr_str = f"0 {var_names[0]}"  # SCIP refuses a row without a variable
         if sense_str == "<=":
             lp_sense = "<="
         elif sense_str == ">=":
@@ -166,27 +167,31 @@ def to_lp(model: Model, path: str | Path | None = None) -> str | None:
             lp_sense = "="
         else:
             raise ValueError(f"Unknown constraint sense: {sense_str}")
-        lines.append(f"  {con_name}: {expr_str} {lp_sense} {_fmt_val(rhs)}")
+        lines.append(f"  {con_name}: {expr_str} {lp_sense} {number_text(rhs)}")
 
     lines.append("")
 
     # Bounds section
     lines.append("Bounds")
-    for vname, (_raw_name, vtype, _shape, lb, ub) in zip(var_names, flat_vars):
-        if vtype == VarType.BINARY and binary_box_is_default(lb, ub):
+    linear = (obj_linear, *(row[1] for row in rows))
+    used = {idx for coeffs in linear for idx, c in coeffs.items() if c != 0.0}
+    used.update(idx for pair in obj_quad for idx in pair)
+    for idx, (vname, (_raw_name, vtype, _shape, lb, ub)) in enumerate(zip(var_names, flat_vars)):
+        if vtype == VarType.BINARY and binary_box_is_default(lb, ub) and idx in used:
             # Binary bounds are implicit (0 <= x <= 1) only while the box is
             # the declared one. A pinned binary falls through and gets an
             # explicit bound line, which overrides the `Binaries` listing's
-            # implicit 0-1 (EX-3).
+            # implicit 0-1 (EX-3). So does one that is in no row and not in the
+            # objective: SCIP refuses a name that it first sees under `Binaries`.
             continue
         if bound_is_open(lb) and bound_is_open(ub):
             lines.append(f"  {vname} Free")
         elif bound_is_open(lb):
-            lines.append(f"  -Inf <= {vname} <= {_fmt_val(ub)}")
+            lines.append(f"  -Inf <= {vname} <= {number_text(ub)}")
         elif bound_is_open(ub):
-            lines.append(f"  {_fmt_val(lb)} <= {vname} <= +Inf")
+            lines.append(f"  {number_text(lb)} <= {vname} <= +Inf")
         else:
-            lines.append(f"  {_fmt_val(lb)} <= {vname} <= {_fmt_val(ub)}")
+            lines.append(f"  {number_text(lb)} <= {vname} <= {number_text(ub)}")
 
     lines.append("")
 
@@ -272,7 +277,7 @@ def _format_linear_expr(
 
     # Constant first if nonzero
     if constant != 0.0:
-        parts.append(_fmt_val(constant))
+        parts.append(number_text(constant))
 
     for idx in sorted(coeffs.keys()):
         c = coeffs[idx]
@@ -291,19 +296,12 @@ def _format_coeff(c: float, is_first: bool) -> str:
             return ""
         if c == -1.0:
             return "-"
-        return _fmt_val(c)
+        return number_text(c)
     else:
         if c == 1.0:
             return "+"
         if c == -1.0:
             return "-"
         if c > 0:
-            return f"+ {_fmt_val(c)}"
-        return f"- {_fmt_val(abs(c))}"
-
-
-def _fmt_val(value: float) -> str:
-    """Format a numeric value for LP output."""
-    if value == int(value) and abs(value) < 1e15:
-        return str(int(value))
-    return f"{value:.15g}"
+            return f"+ {number_text(c)}"
+        return f"- {number_text(abs(c))}"

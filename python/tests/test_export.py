@@ -378,7 +378,7 @@ class TestLPExport:
     def test_qp_quadratic_section(self):
         m, _, _ = _simple_qp()
         lp = m.to_lp()
-        assert "^ 2" in lp or "*" in lp
+        assert "^2" in lp or "*" in lp
 
     def test_equality_constraint(self):
         m = _equality_constraint_model()

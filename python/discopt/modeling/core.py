@@ -1289,7 +1289,12 @@ class Expression:
         # conservatively later, and must never raise on construction. User-facing
         # ``x[i]`` typos, by contrast, should fail loudly, as they do in numpy.
         base_shape = _known_shape(self)
-        if base_shape is not None and len(base_shape) >= 1:
+        if base_shape is None:
+            from discopt._relax.scalarize import static_shape
+
+            base_shape = static_shape(self)  # it knows a product and a reduction too
+        # An index on a scalar is refused by :meth:`Model.validate`, not here (#816).
+        if base_shape:
             err = _integer_index_out_of_range(base_shape, idx)
             if err is not None:
                 raise err
@@ -1389,10 +1394,10 @@ class Expression:
     # ── Matrix operations ──
 
     def __matmul__(self, other):
-        return MatMulExpression(self, _wrap(other))
+        return _checked_matmul(self, _wrap(other))
 
     def __rmatmul__(self, other):
-        return MatMulExpression(_wrap(other), self)
+        return _checked_matmul(_wrap(other), self)
 
     def _repr_latex_(self):
         """Jupyter/IPython LaTeX rendering."""
@@ -2487,6 +2492,25 @@ def _integer_index_out_of_range(base_shape: tuple[int, ...], idx):
     return None
 
 
+def _check_scalar_index(node: "IndexExpression") -> None:
+    """Refuse ``y[0]`` or ``y[:]`` of a scalar ``y``, which building it lets pass (#816).
+
+    ``y[()]``, ``y[...]`` and ``y[None]`` are the indices that a scalar has, as in numpy.
+    With any other, a solve ended deep in an evaluation, as a ``MissingJaxError`` where JAX
+    is not installed.
+    """
+    from discopt._relax.scalarize import static_shape
+
+    if static_shape(node.base) != ():
+        return
+    try:
+        np.zeros((), dtype=np.int8)[node.index]
+    except IndexError:
+        name = str(node.base)
+        name = name if len(name) <= 60 else f"a {type(node.base).__name__}"
+        raise ValueError(f"{name} is a scalar: it has no index {node.index!r}") from None
+
+
 def _own_index(index):
     """``index`` with its arrays and lists copied, so the caller may reuse them."""
     if isinstance(index, tuple):
@@ -2993,6 +3017,33 @@ class MatMulExpression(Expression):
 
     def __repr__(self):
         return _expr_str(self, MatMulExpression)
+
+
+def _checked_matmul(left: Expression, right: Expression) -> MatMulExpression:
+    """``left @ right``, refused where numpy refuses the two shapes.
+
+    Shapes that are not known are left to the evaluation.
+    """
+    from discopt._relax.scalarize import static_shape
+
+    a, b = static_shape(left), static_shape(right)
+    if a == () or b == ():
+        raise ValueError("matmul: an operand of @ is a scalar; use * to multiply by a scalar")
+    if a is not None and b is not None:
+        n, k = a[-1], b[-2 if len(b) > 1 else 0]
+        if n != k:
+            raise ValueError(
+                f"matmul: the shapes {a} and {b} do not fit: the last axis of the left operand "
+                f"has {n} elements, the matching axis of the right one {k}"
+            )
+        try:
+            np.broadcast_shapes(a[:-2], b[:-2])
+        except ValueError:
+            raise ValueError(
+                f"matmul: the shapes {a} and {b} do not fit: the axes before the last two do "
+                "not broadcast"
+            ) from None
+    return MatMulExpression(left, right)
 
 
 class SumExpression(Expression):
@@ -4015,7 +4066,7 @@ def _find_owning_model(*exprs: Expression) -> Optional["Model"]:
     return None
 
 
-def _iter_model_leaves(*exprs: Expression, constants: bool = False):
+def _iter_model_leaves(*exprs: Expression, constants: bool = False, indices: bool = False):
     """Yield every ``Variable`` / ``Parameter`` leaf reachable from *exprs*.
 
     Walks the expression DAG(s) and surfaces the model-owning leaf nodes
@@ -4025,7 +4076,8 @@ def _iter_model_leaves(*exprs: Expression, constants: bool = False):
     walker never trips on legitimate constants. Used by the cross-model
     ownership guard (finding M3) to detect a variable/parameter that belongs to
     a different :class:`Model` than the one it is being solved in. With
-    ``constants=True`` the ``Constant`` leaves are yielded as well.
+    ``constants=True`` the ``Constant`` leaves are yielded as well, and with
+    ``indices=True`` the index expressions whose base is not an array variable or parameter.
 
     Each node is expanded once (by identity): a DAG that reuses a subexpression
     has exponentially many root-to-leaf paths but only linearly many nodes.
@@ -4041,6 +4093,8 @@ def _iter_model_leaves(*exprs: Expression, constants: bool = False):
             yield node
         elif isinstance(node, IndexExpression):
             stack.append(node.base)
+            if indices and not (isinstance(node.base, (Variable, Parameter)) and node.base.shape):
+                yield node
         elif isinstance(node, BinaryOp):
             stack.extend((node.left, node.right))
         elif isinstance(node, UnaryOp):
@@ -16190,21 +16244,23 @@ class Model:
 
     # ── Validation ──
 
-    def _iter_owned_leaves(self, constants: bool = False):
+    def _iter_owned_leaves(self, constants: bool = False, indices: bool = False):
         """Yield every ``Variable``/``Parameter`` leaf referenced by this model.
 
         Walks the objective expression and every constraint body (including the
         indicator/disjunctive/SOS/logical constraint families) so the ownership
         guard (M3) sees the same leaves the solver will eventually lower to the
         flat Rust variable vector. ``constants=True`` yields the ``Constant``
-        leaves of the objective and the rows too.
+        leaves of the objective and the rows too, and ``indices=True`` the index
+        expressions that :func:`_iter_model_leaves` names.
         """
+        also = {"constants": constants, "indices": indices}
         if self._objective is not None:
-            yield from _iter_model_leaves(self._objective.expression, constants=constants)
+            yield from _iter_model_leaves(self._objective.expression, **also)
 
         def _from_constraint(c):
             if isinstance(c, Constraint):
-                yield from _iter_model_leaves(c.body, constants=constants)
+                yield from _iter_model_leaves(c.body, **also)
             elif isinstance(c, _IndicatorConstraint):
                 yield from _iter_model_leaves(c.indicator)
                 yield from _from_constraint(c.constraint)
@@ -16259,7 +16315,10 @@ class Model:
         param_ids = {id(p) for p in self._parameters}
         n_vars = len(self._variables)
         checked: set[int] = set()
-        for leaf in self._iter_owned_leaves(constants=finite):
+        for leaf in self._iter_owned_leaves(constants=finite, indices=True):
+            if isinstance(leaf, IndexExpression):
+                _check_scalar_index(leaf)
+                continue
             if finite and isinstance(leaf, (Constant, Parameter)) and id(leaf) not in checked:
                 checked.add(id(leaf))
                 if not _all_finite(leaf.value):
@@ -18066,42 +18125,27 @@ def _linear_rows_of_repr(rep):
     """``(A, senses, rhs)`` when ``rep`` is an LP/MILP -- a linear objective and every
     constraint linear -- else ``None``.
 
-    Each row is read off the arena's exact quadratic decomposition (as
-    ``extract_lp_data``'s repr rung reads it): linear exactly when its quadratic map
-    is empty; the row's constant moves to the right-hand side. ``A`` is CSR over the
-    model's flat columns, rows in ``rep``'s order, exact zeros dropped.
+    Each row is read off the arena's quadratic decomposition (as ``extract_lp_data``'s
+    repr rung reads it): linear exactly when its quadratic map is empty; the row's
+    constant moves to the right-hand side. ``A`` is CSR over the model's flat columns,
+    rows in ``rep``'s order, exact zeros dropped.
+
+    That decomposition adds up like terms in floating point. A model where this loses
+    digits that a row needs gives ``None`` too: its rows stay expressions, and
+    :meth:`Model.validate` collects those exactly (#2090).
     """
     import scipy.sparse as sp
 
-    m = rep.n_constraints
     # LP/MILP only: a quadratic or nonlinear objective goes down routes (QP, spatial,
     # the arena tape) that treat builder-resident rows differently.
-    if m == 0 or not rep.is_objective_linear():
+    if rep.n_constraints == 0 or not rep.is_objective_linear():
         return None
-    indptr = [0]
-    cols: list = []
-    vals: list = []
-    senses: list[str] = []
-    rhs = np.empty(m, dtype=np.float64)
-    for i in range(m):
-        form = rep.constraint_quadratic_form(i)
-        if form is None or len(form[0]) != 0:
-            return None
-        ci, cd, const = form[3], form[4], float(form[5])
-        for j, v in zip(ci, cd):
-            if v != 0.0:
-                cols.append(int(j))
-                vals.append(float(v))
-        indptr.append(len(cols))
-        senses.append(rep.constraint_sense(i))
-        rhs[i] = float(rep.constraint_rhs(i)) - const
-    if any(s not in ("<=", ">=", "==") for s in senses):
+    rows = rep.constraint_linear_rows(exact=True)
+    if rows is None:
         return None
-    A = sp.csr_matrix(
-        (np.asarray(vals, dtype=np.float64), np.asarray(cols, dtype=np.int64), indptr),
-        shape=(m, rep.n_vars),
-    )
-    return A, senses, rhs
+    indptr, cols, vals, const, sense, rhs = rows
+    A = sp.csr_matrix((vals, cols, indptr), shape=(rep.n_constraints, rep.n_vars))
+    return A, [("==", "<=", ">=")[s] for s in sense], rhs - const
 
 
 def _add_linear_rows_as_blocks(m: "Model", A, senses: list, rhs: np.ndarray) -> None:

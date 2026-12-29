@@ -408,7 +408,7 @@ fn on_finite_bounds(mut start: Basis, l: &[f64], u: &[f64]) -> Basis {
 /// `start` made a nonsingular basis of `sp`: its dependent columns leave to a bound, and a
 /// logical (a column with one entry) enters on every row left without a pivot. `None` when
 /// a row that needs a logical has none outside the basis.
-pub(super) fn completed_start(
+pub(crate) fn completed_start(
     sp: &SparseCols,
     m: usize,
     n: usize,

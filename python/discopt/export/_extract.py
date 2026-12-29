@@ -11,6 +11,7 @@ from __future__ import annotations
 import numpy as np
 
 from discopt._flat_index import flat_index_in_shape
+from discopt.export._common import Total, add_exactly, one_number
 from discopt.modeling.core import (
     BinaryOp,
     Constant,
@@ -173,9 +174,9 @@ def extract_linear_terms(
         # Must be provided; fall back to extracting from a model
         raise ValueError("model_vars must be provided")
 
-    coeffs: dict[int, float] = {}
+    coeffs: dict[int, Total] = {}
     const = _extract_linear_recursive(expr, coeffs, 1.0, flat_vars, _VarOffsets(model_vars))
-    return coeffs, const
+    return _numbers(coeffs, flat_vars), one_number(const)
 
 
 def _scalar_constant(value: np.ndarray, context: str) -> float:
@@ -273,22 +274,33 @@ def _flatten_additive(expr: Expression, multiplier: float) -> list:
     return out
 
 
+def _add(coeffs: dict[int, Total], idx: int, value: float) -> None:
+    """Add ``value`` to the coefficient of flat column ``idx``."""
+    coeffs[idx] = add_exactly(coeffs.get(idx, 0.0), value)
+
+
+def _numbers(coeffs: dict[int, Total], flat_vars: list) -> dict[int, float]:
+    """The sums of ``coeffs`` as the numbers of a file."""
+    return {idx: one_number(total, flat_vars[idx][0]) for idx, total in coeffs.items()}
+
+
 def _extract_linear_recursive(
     expr: Expression,
-    coeffs: dict[int, float],
+    coeffs: dict[int, Total],
     multiplier: float,
     flat_vars: list,
     model_vars: _VarOffsets,
-) -> float:
+) -> Total:
     """Extract linear terms. Returns the constant contribution.
 
     The `+`/`-` spine is walked iteratively (see :func:`_flatten_additive`); every
     other node type recurses as before.
     """
     if isinstance(expr, BinaryOp) and expr.op in ("+", "-"):
-        total = 0.0
+        total: Total = 0.0
         for leaf, mult in _flatten_additive(expr, multiplier):
-            total += _extract_linear_recursive(leaf, coeffs, mult, flat_vars, model_vars)
+            c = _extract_linear_recursive(leaf, coeffs, mult, flat_vars, model_vars)
+            total = add_exactly(total, c)
         return total
 
     if isinstance(expr, Constant):
@@ -296,7 +308,7 @@ def _extract_linear_recursive(
 
     if isinstance(expr, Variable) or isinstance(expr, IndexExpression):
         idx = _var_index(expr, flat_vars, model_vars)
-        coeffs[idx] = coeffs.get(idx, 0.0) + multiplier
+        _add(coeffs, idx, multiplier)
         return 0.0
 
     if isinstance(expr, UnaryOp):
@@ -313,12 +325,12 @@ def _extract_linear_recursive(
         if expr.op == "+":
             c1 = _extract_linear_recursive(expr.left, coeffs, multiplier, flat_vars, model_vars)
             c2 = _extract_linear_recursive(expr.right, coeffs, multiplier, flat_vars, model_vars)
-            return c1 + c2
+            return add_exactly(c1, c2)
 
         if expr.op == "-":
             c1 = _extract_linear_recursive(expr.left, coeffs, multiplier, flat_vars, model_vars)
             c2 = _extract_linear_recursive(expr.right, coeffs, -multiplier, flat_vars, model_vars)
-            return c1 + c2
+            return add_exactly(c1, c2)
 
         if expr.op == "*":
             # One side must be constant for linearity
@@ -360,11 +372,10 @@ def _extract_linear_recursive(
         raise ValueError(f"Unknown binary operation '{expr.op}'.")
 
     if isinstance(expr, SumOverExpression):
-        total_const = 0.0
+        total_const: Total = 0.0
         for term in expr.terms:
-            total_const += _extract_linear_recursive(
-                term, coeffs, multiplier, flat_vars, model_vars
-            )
+            c = _extract_linear_recursive(term, coeffs, multiplier, flat_vars, model_vars)
+            total_const = add_exactly(total_const, c)
         return total_const
 
     if isinstance(expr, SumExpression):
@@ -415,28 +426,29 @@ def extract_quadratic_terms(
         raise ValueError("model_vars must be provided")
 
     quad: dict[tuple[int, int], float] = {}
-    linear: dict[int, float] = {}
+    linear: dict[int, Total] = {}
     const = _extract_quad_recursive(expr, quad, linear, 1.0, flat_vars, _VarOffsets(model_vars))
-    return quad, linear, const
+    return quad, _numbers(linear, flat_vars), one_number(const)
 
 
 def _extract_quad_recursive(
     expr: Expression,
     quad: dict[tuple[int, int], float],
-    linear: dict[int, float],
+    linear: dict[int, Total],
     multiplier: float,
     flat_vars: list,
     model_vars: _VarOffsets,
-) -> float:
+) -> Total:
     """Extract quadratic and linear terms. Returns the constant contribution.
 
     The `+`/`-` spine is walked iteratively (see :func:`_flatten_additive`); every
     other node type recurses as before.
     """
     if isinstance(expr, BinaryOp) and expr.op in ("+", "-"):
-        total = 0.0
+        total: Total = 0.0
         for leaf, mult in _flatten_additive(expr, multiplier):
-            total += _extract_quad_recursive(leaf, quad, linear, mult, flat_vars, model_vars)
+            c = _extract_quad_recursive(leaf, quad, linear, mult, flat_vars, model_vars)
+            total = add_exactly(total, c)
         return total
 
     if isinstance(expr, Constant):
@@ -444,7 +456,7 @@ def _extract_quad_recursive(
 
     if isinstance(expr, (Variable, IndexExpression)):
         idx = _var_index(expr, flat_vars, model_vars)
-        linear[idx] = linear.get(idx, 0.0) + multiplier
+        _add(linear, idx, multiplier)
         return 0.0
 
     if isinstance(expr, UnaryOp):
@@ -460,14 +472,14 @@ def _extract_quad_recursive(
             c2 = _extract_quad_recursive(
                 expr.right, quad, linear, multiplier, flat_vars, model_vars
             )
-            return c1 + c2
+            return add_exactly(c1, c2)
 
         if expr.op == "-":
             c1 = _extract_quad_recursive(expr.left, quad, linear, multiplier, flat_vars, model_vars)
             c2 = _extract_quad_recursive(
                 expr.right, quad, linear, -multiplier, flat_vars, model_vars
             )
-            return c1 + c2
+            return add_exactly(c1, c2)
 
         if expr.op == "*":
             if _is_constant(expr.left):
@@ -509,10 +521,10 @@ def _extract_quad_recursive(
             # var * const terms
             for i, ci in left_lin.items():
                 if right_const != 0.0:
-                    linear[i] = linear.get(i, 0.0) + multiplier * ci * right_const
+                    _add(linear, i, multiplier * ci * right_const)
             for j, cj in right_lin.items():
                 if left_const != 0.0:
-                    linear[j] = linear.get(j, 0.0) + multiplier * cj * left_const
+                    _add(linear, j, multiplier * cj * left_const)
 
             # const * const
             return multiplier * left_const * right_const
@@ -556,7 +568,7 @@ def _extract_quad_recursive(
                                 quad[key] = quad.get(key, 0.0) + multiplier * coeff
                     for i, ci in items:
                         if base_const != 0.0:
-                            linear[i] = linear.get(i, 0.0) + multiplier * 2.0 * ci * base_const
+                            _add(linear, i, multiplier * 2.0 * ci * base_const)
                     return multiplier * base_const * base_const
                 if power == 1.0:
                     return _extract_quad_recursive(
@@ -579,7 +591,8 @@ def _extract_quad_recursive(
     if isinstance(expr, SumOverExpression):
         total = 0.0
         for term in expr.terms:
-            total += _extract_quad_recursive(term, quad, linear, multiplier, flat_vars, model_vars)
+            c = _extract_quad_recursive(term, quad, linear, multiplier, flat_vars, model_vars)
+            total = add_exactly(total, c)
         return total
 
     if isinstance(expr, SumExpression):
@@ -607,7 +620,10 @@ def _extract_linear_from_quad(
 
     Same as _extract_linear_recursive but raises if quadratic terms appear.
     """
-    return _extract_linear_recursive(expr, coeffs, multiplier, flat_vars, model_vars)
+    sums: dict[int, Total] = {}
+    const = _extract_linear_recursive(expr, sums, multiplier, flat_vars, model_vars)
+    coeffs.update(_numbers(sums, flat_vars))
+    return one_number(const)
 
 
 def _is_constant(expr: Expression) -> bool:

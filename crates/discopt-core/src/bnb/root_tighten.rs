@@ -22,7 +22,7 @@ use crate::bnb::spatial_kernel::{
 };
 use crate::bnb::spatial_propagate::propagate_spec_fixpoint;
 use crate::clock::Instant;
-use crate::lp::simplex::primal::{solve_lp_cols, solve_lp_cols_warm};
+use crate::lp::simplex::persistent::PersistentLp;
 use crate::lp::simplex::{LpStatus, SimplexOptions};
 
 /// The LP layer's infinity.
@@ -56,8 +56,11 @@ pub(super) fn root_tighten_enabled() -> bool {
 }
 
 /// A sweep ends after this many probes in a row that moved no bound by [`GAIN`] of its
-/// width: on a model where the relaxation holds nothing, more of them find nothing.
+/// width, or after this part of all: on a model where the relaxation holds nothing, more of
+/// them find nothing. (The sides near a point come first, and those are the ones that gain
+/// least.)
 const IDLE_PROBES: usize = 12;
+const IDLE_SHARE: usize = 4;
 const GAIN: f64 = 0.01;
 
 /// What [`tighten_root`] did.
@@ -228,93 +231,69 @@ impl Work<'_> {
 
     /// One sweep of probes. `Some(share)` is the mean share of the widths it took off;
     /// `None` when nothing is left.
+    ///
+    /// The probes differ in their cost alone, so one factorization serves them all
+    /// ([`PersistentLp`]), and the next is the open side nearest the last point (Gleixner et
+    /// al. 2017), whose optimum is then a few pivots away.
     fn sweep(&mut self, b: &mut Bounds, columns: &[usize]) -> Option<f64> {
         let lp = assemble_node_lp_with_cuts(self.spec, &b.0, &b.1, &self.cuts);
+        let mut kept = PersistentLp::new(lp.sp.clone(), lp.m, lp.n_total, &lp.b, &lp.l, &lp.u);
         let mut c = vec![0.0; lp.n_total];
-        let solve = |sol: crate::lp::simplex::LpSolve| (sol.status, sol.x, sol.basis);
-        let opts = &self.lp;
-        let (status, x, mut basis) = solve(solve_lp_cols(
-            lp.sp.clone(),
-            lp.m,
-            lp.n_total,
-            &c,
-            &lp.l,
-            &lp.u,
-            &lp.b,
-            opts,
-        ));
+        let first = kept.solve(&c, &self.lp);
         self.done.lps += 1;
-        if status != LpStatus::Optimal {
+        if first.status != LpStatus::Optimal {
             return Some(0.0);
         }
-        // How far any point seen so far reaches: a probe cannot pass it.
-        let (mut least, mut most) = (x.clone(), x);
         let before = b.clone();
+        let width = |j: usize| lp.u[j] - lp.l[j];
+        // A bound inside (0, 1) does little for a binary that branching does not.
+        let binary = |j: usize| self.spec.integrality[j] && width(j) <= 1.0;
+        let thin = |j: usize| width(j) <= 1e-6 * lp.l[j].abs().max(lp.u[j].abs()).max(1.0);
+        let mut sides: Vec<(usize, f64)> = (columns.iter())
+            .filter(|&&j| !binary(j) && !thin(j))
+            .flat_map(|&j| [(j, 1.0), (j, -1.0)])
+            .collect();
+        // How much of the width lies between a point and a side: a probe cannot pass it.
+        let room = |x: &[f64], (j, sign): (usize, f64)| match sign > 0.0 {
+            true => (x[j] - lp.l[j]) / width(j),
+            false => (lp.u[j] - x[j]) / width(j),
+        };
+        let most_idle = IDLE_PROBES.max(sides.len() / IDLE_SHARE);
+        let mut x = first.x;
         let mut idle = 0;
-        for &j in columns {
-            let (l, u) = (lp.l[j], lp.u[j]);
-            // A bound inside (0, 1) does little for a binary that branching does not.
-            let binary = self.spec.integrality[j] && u - l <= 1.0;
-            if binary || u - l <= 1e-6 * l.abs().max(u.abs()).max(1.0) {
-                continue;
-            }
-            if idle >= IDLE_PROBES {
+        loop {
+            sides.retain(|&s| room(&x, s) > 1e-3);
+            let nearest =
+                (0..sides.len()).min_by(|&p, &q| room(&x, sides[p]).total_cmp(&room(&x, sides[q])));
+            let Some(p) = nearest.filter(|_| idle < most_idle && !self.late()) else {
                 break;
+            };
+            let (j, sign) = sides.swap_remove(p);
+            c[j] = sign;
+            let sol = kept.solve(&c, &self.lp);
+            let (safe, extra) = certified_probe(
+                &sol, &lp.sp, &c, lp.m, lp.n_total, &lp.b, &lp.l, &lp.u, &self.lp,
+            );
+            c[j] = 0.0;
+            self.done.lps += 1 + extra;
+            let was = b.1[j] - b.0[j];
+            match safe {
+                Some(v) if sign > 0.0 => b.0[j] = b.0[j].max(v),
+                Some(v) => b.1[j] = b.1[j].min(-v),
+                None => {}
             }
-            let near = 1e-3 * (u - l);
-            for sign in [1.0, -1.0] {
-                if self.late() {
-                    break;
-                }
-                let reached = if sign > 0.0 {
-                    least[j] <= l + near
-                } else {
-                    most[j] >= u - near
-                };
-                if reached {
-                    continue;
-                }
-                c[j] = sign;
-                let sol = solve_lp_cols_warm(
-                    lp.sp.clone(),
-                    lp.m,
-                    lp.n_total,
-                    &c,
-                    &lp.l,
-                    &lp.u,
-                    &lp.b,
-                    &basis,
-                    opts,
-                );
-                self.done.lps += 1;
-                let (safe, extra) = certified_probe(
-                    &sol, &lp.sp, &c, lp.m, lp.n_total, &lp.b, &lp.l, &lp.u, opts,
-                );
-                self.done.lps += extra;
-                c[j] = 0.0;
-                if sol.status == LpStatus::Optimal {
-                    for k in 0..self.spec.n_orig {
-                        least[k] = least[k].min(sol.x[k]);
-                        most[k] = most[k].max(sol.x[k]);
-                    }
-                    basis = sol.basis;
-                }
-                let was = b.1[j] - b.0[j];
-                match safe {
-                    Some(v) if sign > 0.0 => b.0[j] = b.0[j].max(v),
-                    Some(v) => b.1[j] = b.1[j].min(-v),
-                    None => {}
-                }
-                idle = if b.1[j] - b.0[j] < (1.0 - GAIN) * was {
-                    0
-                } else {
-                    idle + 1
-                };
-            }
+            idle = if b.1[j] - b.0[j] < (1.0 - GAIN) * was {
+                0
+            } else {
+                idle + 1
+            };
             if b.0[j] > b.1[j] {
                 // Rounding can cross the two by a hair; more would be a proof that
                 // nothing is left, which the tree finds for itself.
                 (b.0[j], b.1[j]) = (before.0[j], before.1[j]);
+            }
+            if sol.status == LpStatus::Optimal {
+                x = sol.x;
             }
         }
         if !self.propagate(b) {
@@ -573,5 +552,61 @@ mod tests {
         let lp = SimplexOptions::default();
         let got = tighten_root(&b.spec, None, &lp, None);
         assert!(got.is_none_or(|(_, hi, _)| hi[0].is_infinite()));
+    }
+
+    /// Twenty squared variables that nothing holds come first, then sixty that the rows
+    /// `y + t <= 1`, `y <= t` hold to a half, which propagation does not see. The sweep once
+    /// ended after a dozen probes without a gain and left all sixty (#2953).
+    #[test]
+    fn a_sweep_goes_on_past_the_columns_that_nothing_holds_2953() {
+        let (free, held) = (20, 60);
+        let n = free + held;
+        let (t, w) = (n, n + 1);
+        let row = |cols: Vec<usize>, coeffs: Vec<f64>, rhs| FixedRow { cols, coeffs, rhs };
+        let n_cols = w + n;
+        let spec = SpatialKernelSpec {
+            complements: vec![],
+            zeros: vec![],
+            n_cols,
+            n_orig: w,
+            c: (0..n_cols).map(|j| f64::from(u8::from(j >= w))).collect(),
+            integrality: vec![false; n_cols],
+            global_lo: vec![0.0; n_cols],
+            global_hi: vec![1.0; n_cols],
+            fixed_rows: (free..n)
+                .flat_map(|j| {
+                    [
+                        row(vec![j, t], vec![1.0, 1.0], 1.0),
+                        row(vec![j, t], vec![1.0, -1.0], 0.0),
+                    ]
+                })
+                .collect(),
+            terms: (0..n)
+                .map(|i| EnvTerm::Monomial {
+                    i,
+                    s: w + i,
+                    p: 2,
+                    hold_big: false,
+                })
+                .collect(),
+            norm_terms: vec![],
+            uni_terms: vec![],
+            blf_terms: vec![],
+            obbt_candidates: vec![],
+            obj_floor: None,
+        };
+        let (lo, hi, did) =
+            tighten_root(&spec, None, &SimplexOptions::default(), None).expect("a gain");
+        assert!(did.lps > free, "{did:?}");
+        for j in 0..n {
+            let most = if j < free { 1.0 } else { 0.5 };
+            assert!(
+                lo[j] == 0.0 && (hi[j] - most).abs() < 1e-6,
+                "{j}: {}",
+                hi[j]
+            );
+        }
+        // Valid: 0.5 itself is a point of each.
+        assert!((free..n).all(|j| hi[j] >= 0.5), "{hi:?}");
     }
 }

@@ -24,8 +24,10 @@
 use crate::bnb::mccormick_patch as mc;
 use crate::bnb::obbt_sweep::{bound_by_nudged_cost, obbt_probe_sweep, ObbtSweepResult};
 use crate::debug::{Column, Own, LIFTED_TEXT};
+use crate::lp::basis::Basis;
 use crate::lp::simplex::dual::solve_lp_dual_routes_csc;
 use crate::lp::simplex::farkas_exact::{farkas_exact_open_by, farkas_exact_open_enabled};
+use crate::lp::simplex::persistent::completed_start;
 use crate::lp::simplex::refine::{ns_safe_bound_csc, scaled_dual_for_open_columns_csc};
 use crate::lp::simplex::sparse::SparseCols;
 use crate::lp::simplex::{
@@ -918,6 +920,8 @@ pub struct SpatialNodeResult {
     pub basis: crate::lp::basis::Basis,
     /// Whether the solve was started from the caller's `warm` basis.
     pub warm_started: bool,
+    /// Where each block of rows of the node LP begins ([`AssembledLp::block_start`]).
+    pub blocks: Vec<usize>,
     /// The caller passed a `warm` basis whose dimensions differ from this node's LP
     /// (an envelope generator emitted a different number of rows than at the
     /// parent), so the node was solved without it.
@@ -1542,7 +1546,7 @@ fn cold_dual_start_basis(
     m: usize,
     n_total: usize,
 ) -> Option<crate::lp::basis::Basis> {
-    use crate::lp::basis::{Basis, AT_LOWER, AT_UPPER, BASIC};
+    use crate::lp::basis::{AT_LOWER, AT_UPPER, BASIC};
     const INF: f64 = 1e20;
     if m == 0 || n_total != l.len() || n_total != u.len() || c.len() != n_total {
         return None;
@@ -2055,6 +2059,35 @@ pub fn solve_spatial_node_tol(
     slack_retry: bool,
     tol_robust: bool,
 ) -> SpatialNodeResult {
+    let warm = warm.map(|b| (b, None));
+    solve_spatial_node_blocks(
+        spec,
+        lo,
+        hi,
+        run_obbt,
+        opts,
+        warm,
+        cuts,
+        slack_retry,
+        tol_robust,
+    )
+}
+
+/// [`solve_spatial_node_tol`] from a basis with the [`SpatialNodeResult::blocks`] of its LP.
+/// If a term has another number of rows on this box, the rows that both have keep their
+/// status ([`carried_basis`]); without the blocks such a basis is dropped.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_spatial_node_blocks(
+    spec: &SpatialKernelSpec,
+    lo: &[f64],
+    hi: &[f64],
+    run_obbt: bool,
+    opts: &SimplexOptions,
+    warm: Option<(&crate::lp::basis::Basis, Option<&[usize]>)>,
+    cuts: &[FixedRow],
+    slack_retry: bool,
+    tol_robust: bool,
+) -> SpatialNodeResult {
     let lp = assemble_node_lp_with_cuts(spec, lo, hi, cuts);
     // Objective padded with zeros over the slack columns.
     let mut c = spec.c.clone();
@@ -2078,6 +2111,10 @@ pub fn solve_spatial_node_tol(
     let warm_fits = |b: &crate::lp::basis::Basis| {
         b.col_status.len() == lp.n_total && b.basic_vars.len() == lp.m
     };
+    let carried = warm
+        .filter(|(b, _)| !warm_fits(b))
+        .and_then(|(b, blocks)| carried_basis(b, blocks?, &lp));
+    let warm = carried.as_ref().or(warm.map(|(b, _)| b));
     let warm_shape_mismatch = warm.is_some_and(|b| !warm_fits(b));
     let warm = warm.filter(|b| warm_fits(b));
     let warm_started = warm.is_some();
@@ -2192,9 +2229,51 @@ pub fn solve_spatial_node_tol(
         obj: sol.obj,
         basis: sol.basis,
         warm_started,
+        blocks: lp.block_start,
         warm_shape_mismatch,
         slack_retry,
     }
+}
+
+/// `basis` of an LP with the same columns whose blocks of rows begin at `blocks`, for the rows
+/// of `lp`: a row that both have, by its block and place in there, keeps the status of its
+/// slack, and the slack of a new one is basic. The set is made a basis where a row that went
+/// was tight. `None` where that fails.
+///
+/// The relaxation of a term has another number of rows on a box where one of its cases ends.
+/// On the `gastrans582` models of MINLPLib that is a quarter of all nodes, and each was solved
+/// from nothing (#2796).
+fn carried_basis(basis: &Basis, blocks: &[usize], lp: &AssembledLp) -> Option<Basis> {
+    use crate::lp::basis::BASIC;
+    let n = lp.n_total - lp.m;
+    let old_m = basis.col_status.len().checked_sub(n)?;
+    if blocks.len() != lp.block_start.len() || basis.basic_vars.len() != old_m {
+        return None;
+    }
+    let ends = |b: &[usize], m: usize| -> Vec<usize> {
+        b.iter().skip(1).copied().chain([m]).collect::<Vec<_>>()
+    };
+    let (old_ends, new_ends) = (ends(blocks, old_m), ends(&lp.block_start, lp.m));
+    let mut col_status = basis.col_status[..n].to_vec();
+    for (k, (&start, &end)) in lp.block_start.iter().zip(&new_ends).enumerate() {
+        for i in 0..end - start {
+            let old = blocks[k] + i;
+            let had = old < old_ends[k];
+            col_status.push(if had {
+                basis.col_status[n + old]
+            } else {
+                BASIC
+            });
+        }
+    }
+    let start = Basis {
+        dse: None,
+        basic_vars: (0..lp.n_total)
+            .filter(|&j| col_status[j] == BASIC)
+            .collect(),
+        col_status,
+    };
+    completed_start(&lp.sp, lp.m, lp.n_total, &lp.l, &lp.u, &start)
 }
 
 #[cfg(test)]
@@ -2269,6 +2348,81 @@ mod tests {
             obbt_candidates: vec![0, 1],
             obj_floor: None,
         }
+    }
+
+    /// The first of two squares has a row for each end of `1 <= x + y <= 3` that the box does
+    /// not give already, so none, one or two. The basis of a box is a start for the others all
+    /// the same, and the answer is the one from nothing (#2953).
+    #[test]
+    fn a_basis_is_carried_to_a_box_with_another_number_of_rows_2953() {
+        let square = |b: f64, w, range| BlfTerm {
+            a_cols: vec![0, 1],
+            a_coeffs: vec![1.0, b],
+            a_const: 0.0,
+            b_cols: vec![0, 1],
+            b_coeffs: vec![1.0, b],
+            b_const: 0.0,
+            w,
+            square: true,
+            form_ranges: [range; 2],
+            clip_by_aux: false,
+        };
+        let row = |sign: f64, rhs| FixedRow {
+            cols: vec![0, 1],
+            coeffs: vec![sign, sign],
+            rhs,
+        };
+        let spec = SpatialKernelSpec {
+            n_cols: 4,
+            c: vec![0.0, 0.1, 1.0, -1.0],
+            integrality: vec![false; 4],
+            global_lo: vec![0.0, 0.0, -1e20, -1e20],
+            global_hi: vec![2.0, 2.0, 1e20, 1e20],
+            fixed_rows: vec![row(1.0, 3.0), row(-1.0, -1.0)],
+            terms: vec![],
+            blf_terms: vec![
+                square(1.0, 2, (1.0, 3.0)),
+                square(-1.0, 3, mc::NO_FORM_RANGE),
+            ],
+            ..bilinear_spec()
+        };
+        let opts = SimplexOptions::default();
+        let boxes = [
+            ([0.0, 0.0], [2.0, 2.0]),
+            ([0.0, 0.0], [1.0, 1.0]),
+            ([1.0, 0.5], [2.0, 2.0]),
+            ([0.75, 0.75], [1.25, 1.25]),
+        ];
+        let solve = |(lo, hi): ([f64; 2], [f64; 2]), warm: Option<(&Basis, Option<&[usize]>)>| {
+            let lo = [lo[0], lo[1], -1e20, -1e20];
+            let hi = [hi[0], hi[1], 1e20, 1e20];
+            solve_spatial_node_blocks(&spec, &lo, &hi, false, &opts, warm, &[], false, false)
+        };
+        let mut carried = 0;
+        for from in boxes {
+            let above = solve(from, None);
+            assert_eq!(above.status, LpStatus::Optimal);
+            for to in boxes {
+                let cold = solve(to, None);
+                if cold.basis.col_status.len() == above.basis.col_status.len() {
+                    continue;
+                }
+                let plain = solve(to, Some((&above.basis, None)));
+                assert!(plain.warm_shape_mismatch && !plain.warm_started);
+                let warm = solve(to, Some((&above.basis, Some(&above.blocks))));
+                assert!(warm.warm_started && !warm.warm_shape_mismatch);
+                assert_eq!(warm.status, LpStatus::Optimal);
+                assert!(
+                    (warm.obj - cold.obj).abs() < 1e-7,
+                    "{} {}",
+                    warm.obj,
+                    cold.obj
+                );
+                assert!(warm.bound <= cold.obj + 1e-7, "{} {}", warm.bound, cold.obj);
+                carried += 1;
+            }
+        }
+        assert_eq!(carried, 10);
     }
 
     /// #2430: a basic `<=` slack whose reduced cost is rounding noise on its open
