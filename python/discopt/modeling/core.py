@@ -7196,6 +7196,12 @@ _SOLVE_DEPTH: _contextvars.ContextVar[int] = _contextvars.ContextVar(
     "discopt_model_solve_depth", default=0
 )
 
+#: The :data:`_SOLVE_DEPTH` at which a model that could not be recentred is solved as it is.
+#: That solve is nested, and is the caller's own all the same.
+_UNRECENTRED_DEPTH: _contextvars.ContextVar[int] = _contextvars.ContextVar(
+    "discopt_unrecentred_solve_depth", default=0
+)
+
 
 #: Whether a result-check boundary (:func:`_runs_solve_result_checks`) is already
 #: on the stack. A ContextVar for the same reason as :data:`_SOLVE_DEPTH`.
@@ -10743,8 +10749,10 @@ class Model:
             branch-and-bound branches on the finite either/or choice and the
             integrality-aware FBBT infers the partner is zero when one side is
             bounded away from zero — markedly fewer nodes than the bilinear
-            encoding. ``"sos1"`` encodes the pair as a Special Ordered Set of
-            type 1. For the Scholtes regularization homotopy (a *solve-time*
+            encoding. A side without a finite bound has no big-M; the pair is then
+            the row ``min(x, y) == 0``, which the Rust solver branches on. ``"sos1"``
+            encodes the pair as a Special Ordered Set of type 1, and needs finite
+            bounds. For the Scholtes regularization homotopy (a *solve-time*
             algorithm, not a static reformulation), use
             :func:`discopt.mpec.solve_mpec` with ``method="scholtes"``.
         name : str, optional
@@ -10829,8 +10837,9 @@ class Model:
 
         * both bounds finite, ``l < u``: ``F = w⁺ − w⁻`` with
           ``0 <= w⁺ ⊥ z − l >= 0`` and ``0 <= w⁻ ⊥ u − z >= 0``. ``w±`` are
-          bounded by the interval enclosure of ``F``; if that enclosure is not
-          finite the declaration is refused (declare finite bounds on the
+          bounded by the interval enclosure of ``F``. Where that enclosure is not
+          finite they have no upper bound with ``method="gdp"``, and
+          ``method="sos1"`` refuses the declaration (declare finite bounds on the
           variables ``F`` reads);
         * ``u = +inf``: ``0 <= F ⊥ z − l >= 0``; ``l = -inf``:
           ``0 <= −F ⊥ u − z >= 0``;
@@ -10875,9 +10884,9 @@ class Model:
         Raises
         ------
         ValueError
-            For an empty box, array ``lb``/``ub``, an unknown method, or a
-            two-sided box whose residual has no finite interval enclosure. A
-            refused declaration leaves the model unchanged.
+            For an empty box, array ``lb``/``ub``, an unknown method, or, with
+            ``method="sos1"``, a two-sided box whose residual has no finite interval
+            enclosure. A refused declaration leaves the model unchanged.
 
         Examples
         --------
@@ -12417,9 +12426,13 @@ class Model:
                     self.name,
                 )
                 _solve_args["time_limit"] = _left_of_limit()
-                _unrecentred = cast(
-                    Union[SolveResult, Iterator[SolveUpdate]], self.solve(**_solve_args)
-                )
+                _own = _UNRECENTRED_DEPTH.set(_SOLVE_DEPTH.get() + 1)
+                try:
+                    _unrecentred = cast(
+                        Union[SolveResult, Iterator[SolveUpdate]], self.solve(**_solve_args)
+                    )
+                finally:
+                    _UNRECENTRED_DEPTH.reset(_own)
                 if isinstance(_unrecentred, SolveResult):
                     if _unrecentred.solver_stats is None:
                         _unrecentred.solver_stats = {}
@@ -13350,7 +13363,7 @@ class Model:
             _crate_takes
             and _relaxation_res is None
             and (
-                _SOLVE_DEPTH.get() == 1
+                _SOLVE_DEPTH.get() in (1, _UNRECENTRED_DEPTH.get())
                 or getattr(self, "_recentre_inner", False)
                 or getattr(self, "_presolve_reduced", False)
             )
@@ -17085,6 +17098,14 @@ class _DisjunctiveConstraint:
     # (``deepcopy`` keeps it), so ``Model.solve`` can tell whether a lowering read
     # them; see :func:`discopt.gdp.user_big_m.record_use`.
     _big_m_key: Optional[int] = field(default=None, compare=False, repr=False)
+    # ``True`` on the ``(f == 0) or (g == 0)`` of a complementarity lowered with
+    # method "gdp", whose rows ``f >= 0`` and ``g >= 0`` are in the model too. The GDP
+    # pass writes it as ``min(f, g) == 0`` where a side has no finite big-M; any other
+    # disjunction is refused there. Not written by ``save``: the loader sets it again
+    # from the relation's recorded rows.
+    _complementarity: bool = field(
+        default=False, compare=False, repr=False, metadata={"canon": False}
+    )
 
     def __repr__(self) -> str:
         # Short on purpose: ``Model.either_or`` returns this object, so a bare call
@@ -18319,9 +18340,8 @@ def _add_nl_complementarity(
     :meth:`Model.mcp`, which splits them into NCP halves (#2058):
 
     * ``flag == 3`` (``lb <= x <= ub``): ``body ⊥ x in [lb, ub]``. The split
-      needs a finite interval enclosure of ``body``; without one the row is
-      refused (AMPL omits a body variable's bound the relation implies, so a
-      file may need bounds restored before it can be lowered);
+      needs no bound on ``body`` (AMPL omits a body variable's bound the relation
+      implies, so a file often has none);
     * ``flag == 0`` (``x`` free): ``body == 0``.
 
     A flag that disagrees with the variable's finite bounds is a malformed file

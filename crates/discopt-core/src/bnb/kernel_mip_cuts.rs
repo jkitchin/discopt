@@ -292,6 +292,8 @@ mod tests {
                 EnvTerm::Bilinear { i: 7, j: 4, w: 10 },
             ],
             norm_terms: vec![],
+            complements: vec![],
+            zeros: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],

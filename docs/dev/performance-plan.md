@@ -33054,3 +33054,167 @@ Then the same two builds (60 s, default options) on a broader panel: the integer
 **Verdict.** Taking time from the second look buys at most 2 of 17 on `gastrans` and costs other models their only point. It is not a fix, and no flag was added. The class needs a cheaper way to the *right integers*, not more time for the tree: a dive that propagates after every fix and backtracks on refutation (SCIP's finders here are `alns` on 7 models, `pscostdiving` on 3, `conflictdiving` on 2, then `fracdiving`, `adaptivediving` and `rens`), or an ALNS neighbourhood once a near point exists. The entry bar for either: a verified point on at least half of the 17 at 60 s, with the second look left in place.
 
 *Commands.* `discopt-solver <model>.nl time_limit=60 plunge=0|1` (at 200 s for the long runs). For the fixed assignments, `scip -c 'read <fixed>.nl opt quit'`. The scripts and logs stay in the scratchpad, per the repository rule.
+
+## 286. Complementarity without a bound on its sides (2026-12-28)
+
+`Model.solve()` refused every one of 127 MacMPEC models read by `from_nl` ("Add a finite bound to the variable(s) in this disjunct"). `f(x) = 0 or g(x) = 0` was lowered by big-M, and the multipliers of a KKT system, which are most of what is complementary in that library, have no bound. The way around it was to write each pair by hand as two columns and a product.
+
+**Change.**
+
+- *The row `min(x_i, x_j) = 0`* over two columns that are not negative is how a pair reaches the Rust solver (`bnb/complement.rs`). The relaxation has `w = x_i x_j <= 0`. The tree splits a pair that its point misses into `x_i <= 0` and `x_j <= 0`, which needs no bound and is exact at the end of a branch. The local solver gets the product, then the model again with the smaller column of each pair at 0.
+- *Expressions* get a column per side (`discopt-solver/src/complementarity.rs`), and so does a variable between two ends, `min(p, max(q, f)) = 0`.
+- *The GDP pass* writes a complementarity this way where a side has no finite big-M, and as before where both have one. Other disjunctions without a big-M are still refused: they do not have this form.
+- *`mpec.reformulate_gdp` and `reformulate_scholtes`* no longer ask for a finite range of the function of a two-sided box. `sos1` still does.
+
+A point is judged on `min(f, g)`, not on the product. `f = g = 1e-3` meets `f g <= 1e-6` and is a thousand tolerances from the row; for `scholtes4` the product certifies -2.0e-4 where the optimum is 0.
+
+**Two defects that this met**, neither of them about complementarity:
+
+- *An empty node over free columns stayed open for good.* The solver checks a Farkas ray again on a box wider by the tolerance, in floating point only. Over a free column a ray proves something only where its reduced cost is 0, and it came out as 1e-17. A convex QP over four free columns with three contradictory equations ran to every limit; it now ends in 3 nodes. The check takes the exact rung that the simplex already had for its own verdict (`ray_robustly_certifies`).
+- *A model that recentring declines went to the earlier routes.* It is solved as it is by a nested call, and only a call at depth 1 asked the Rust crate. Every model with declared logic and a shifted term was one. `hakonsen` ended without a bound and is now certified.
+
+**Measured.** MacMPEC, 127 of 167 models (the other 40 are below), 10 s, four at a time, `Model.solve()` with no options:
+
+| | certified | with a point |
+|---|---|---|
+| before | 0 (all refused) | 0 |
+| now | 81 | 126 |
+| the pairs rewritten by hand, `solver="rust"` | 79 | 124 |
+| SCIP 10, products | 85 | 122 |
+| SCIP 10, SOS1 | 81 | 101 |
+
+281 pairs of certificates of one model were compared and none disagree. Every point misses its complementarity by less than 1e-6.
+
+The other 40 are mostly the `-16` and `-32` meshes of the packing and incidence sets. 29 were refused before and the rest ended without a point. Now none is refused, 2 are certified (`tap-15`, `flp4-4`) and 16 have a point. `solve_mpec(method="scholtes")` has a point for 31, a better one on 13 of the 16 and a worse one on none, but it runs past the limit on 8. So for a point of a large model that local method is still the one to use. *Since section 287 the default solve finds most of these values itself, and its points meet `min(f, g) = 0` to 1e-6. Those of this method miss it by up to 1e-4, so small differences in value are slack: its 0.5978 for `pack-comp1p-8` is below the proven bound of 0.6.*
+
+The command line, which had read these models before, at 5 s, in one run of three arms:
+
+| | certified | with a point | wall |
+|---|---|---|---|
+| before | 47 | 122 | 404 s |
+| now | 78 | 127 | 265 s |
+| now, `DISCOPT_PAIR_BRANCHING=0` | 47 | 122 | 404 s |
+
+None is lost. Of the 47 that both prove, `flp4-1`, `-2`, `-3` take 1.0, 1.7 and 2.9 s for 0.1, 0.3 and 0.7 s, and `qpec2` 1.9 s for 0.4 s.
+
+*The Farkas check* on the 183 `.nl` files in the repository, 5 s, before and now: 157 certified with either, none changed, no value apart. `ampl_base` takes 3 nodes for 7; the other node counts that differ also differ between runs of one build.
+
+*Random models.* 40 QPs with one to three relations over free columns, two-sided and one-sided, have the value of the best of their cases (`tests/complementarity.rs`).
+
+**What is left.** The `gnash` models (20 of the 46 open ones) have a point and no bound: their objective has `5000 x0 / (x0 + ... + x4)`, and the sum can be 0. SCIP does not prove them either. *Section 288 proves all 20.* The `pack-rig` and `design-cent` models are open for SCIP too. A solve with an option that the Rust solver does not have, such as `solver="bb"` or a `cut_callback`, goes to the Python tree, which has no split of a pair: it has the row as a `min` and proves much less.
+
+## 287. Room for a complementarity row in the local solves (2026-12-28)
+
+The points of section 286 were poor on large models, and most of the 40 had none. The reason is the local solver: `x_i x_j <= 0` has no interior, so an interior-point method has no central path to follow.
+
+**Causes found:**
+
+- A local solve was stopped at 50 iterations, the least that a call has, while the product form was far from converged.
+- With `x_i x_j <= t`, `t = 1e-2` and then `1e-4`, each solve from the point of the last one, and then the smaller column of each pair at 0, `pack-comp1c-16` went from 0.945 to 0.623 and `incid-set2-16` from 0.056 to 0.0030.
+- Propagation gives columns of these models upper ends such as 3e20. The middle of that box is no start: POUNCE gave up after one iteration on `pack-rig1-32`.
+- At `t = 1e-4` both columns of a pair can be about 1e-2, and fixing the smaller one can leave no point. With less room the choice is clear for most pairs, not for all: on `pack-comp1c-8` no solve on all sides converged, down to `t = 1e-8`. With the clear pairs fixed (the smaller column at most a tenth of the other) and room only in the 6 others, those settled by themselves.
+
+**Change** (`spatial_solve.rs`, `LocalSearch::through_room`, `quick_point`; `LocalSolver::solve_with_room`). Before the search, a local solve of a model with pairs goes through `t = 1e-2, 1e-4, 1e-6, 1e-8` (Scholtes 2001), the last with the clear pairs fixed. From `1e-4` on it then fixes the smaller column of each pair at 0 and solves again, and stops when that converges. If none does, the solve of section 286 follows. It starts at the point of the box nearest 0, and columns that a given start leaves out begin at the middle of the part within 10 of 0. Each solve has at least 200 iterations and at most half of the time that the call has left, and a call has half of the time that is left, 60 s at most. The solves in the search are as before, and so is every model without a pair. Points are judged as before, on `min(x_i, x_j)`; no bound depends on any of this. `DISCOPT_PAIR_BRANCHING=0` turns it off with the rest.
+
+**What the first versions lost.**
+
+- They replaced the solve of section 286, and `ralphmod`, `pack-comp1p-16` and `pack-comp1p-32` had no point after 10 s where they had one before. (A prototype's -682.98 on `ralphmod` was luck: the same binary found nothing in 20 or 40 s.) So that short solve comes first now, from the caller's start and, if that gives nothing, from the middle of the box. What it takes is not held against the longer ones: counted as a fruitless call, it kept them from running at all.
+- They also went through the rooms at every node. A solve with room forgets where it starts: on a membrane of 3 by 3 the node's solve gave the first point again, 0.0005, and the one without room gives 0.0002. So room is for the solves before the search only.
+- `bard1`, stated with `Model.complementarity`, was proved optimal at 17.0003 for 17: within the gap, and far from what a local solve should give. `f >= 0` is a row of that model too, and with `f` fixed at 0 it has no interior. Its multiplier grew to 1e8, and POUNCE, which scales its error by the multipliers, stopped with an unscaled complementarity of 9.9e-5, just inside its default of 1e-4. A solve with a column of every pair at 0 now ends at 1e-6 (`PAIR_COMPL_TOL`). For all solves of these models it cost points on the largest ones, and the others are only starts. (Taken first for the product row `0 <= 0`; giving that one room changed nothing.)
+
+**Measured** on the command line, one thread, four at a time, the build of section 286 against this one, interleaved, nothing else on the machine.
+
+| | time | points before | points now | proved before | now |
+|---|---|---|---|---|---|
+| 127 smaller models | 10 s | 127 | 127 | 80 | 81 |
+| 40 large models | 10 s | 13 | 19 | 2 | 2 |
+| the 20 largest of them | 60 s | 2 | 17 | 0 | 1 |
+
+No point and no proof was lost, and no two proofs disagree. The points before come and go by one or two from run to run (13 or 14, and 2 or 3), those now did not. On the large models no value is worse. Of the 13 that had a point at 10 s, 9 have a better one, `pack-comp1c-16` 0.623 for 0.945 and `pack-rig1p-16` 0.826 for 1.583 among them. On the smaller ones 6 values are better (`pack-comp1p-8` 0.633 for 0.775) and one is worse, `water-net` (918 for 909).
+
+`Model.solve()` on the 40 large ones, 10 s: 16 had a point and 19 have one, none is lost or worse and 11 are better.
+
+The 183 `.nl` files of the repository, 5 s: 172 have a point in both builds, and no proof is lost. Four without a pair finished with other node counts (`ex1252`, `nous1`, `nvs23`, `tspn08`). That is the clock: with 30 s both builds give the same status, value, bound and node count, 4 runs of each.
+
+Against `solve_mpec(method="scholtes")` at 60 s, on the 20 largest: it has a point for 13, and this has one for all of these, 10 of them within 1e-3 of its value, and for 4 more. Two are clearly worse, `pack-comp2p-32` (0.971, 0.781) and `pack-comp1c-32` (0.910, 0.661), and more time does not settle it: alone on the machine for 150 s they end at 0.930 and 0.720. At 10 s two of the `-16` meshes are worse as well, `pack-comp1p-16` (0.893, 0.615) and `incid-set2-16` (0.056, 0.0030). The first is a matter of time: alone it reaches 0.617 in 10 s. `pack-rig2-32`, `pack-rig2c-32` and `pack-comp1-32` have no point with either method.
+
+## 288. Two bounds that complementarity models were missing: shares of a sum, and cuts for a small objective (2026-12-29)
+
+After section 287 all of the 127 smaller MacMPEC models had a point and 46 had no proof. Their bounds were looked at one family at a time.
+
+**Causes found:**
+
+- *`gnash` (20 models), no bound at any node.* Demand is `a Q^-e` with `Q` the sum of the firms' output, so the rows have `x_i Q^-(1+e)`, and `Q = 0` is in the box. No relaxation of a negative power has a bound on a box that holds its pole. With `x_0 >= 0.01` added by hand nearly all of them closed in under 0.5 s.
+- *`portfl-i` (4 models), a bound that stops.* The objective is a sum of 86 squares, 1.5e-5 at its best point. A cut had to be violated by 1e-6 to be added, so each square could stay that far below its value, and a round of cuts that gained less than 1e-6 was the last. The objective times 128 was proved in 1 to 3 nodes.
+
+**Change 1: shares** (`crates/discopt-solver/src/shares.rs`, `DISCOPT_SHARE_COLUMNS`). For `t = sum k_i x_i` with `k_i > 0` and `x_i >= 0`, the product `x_i t^-q` becomes `r_i t^(1-q)` over the share `r_i = x_i / t`, with `r_i t = x_i`, `sum k_i r_i = 1` and `0 <= r_i <= 1/k_i`. One power of the pole is gone, and for `q = 1` the term is linear. It is the step from the p- to the pq-formulation of pooling (Tawarmalani and Sahinidis 2002). `t` may be a sum written out or a variable with a row that defines it. Where the pole is outside the box nothing changes, nor for `x^2 / t`, which is convex.
+
+The rows allow more at `t = 0` than the model does, which has no value there. Three defects came from that, all found with random models and not with MacMPEC:
+
+- *Points at the pole.* At `t = 1e-7` the row `r t = x` holds within the tolerance for every `r`. The search took such points, the model as given refused them, and the solve ended with a bound and no point (8 of 30 models with two variables). Points are now judged with each share at the value that `x` and `t` give it (`Completion` in `point_check.rs`).
+- *A free share of a variable at 0.* On the branch `x_i = 0` the row leaves `r_i` free as long as `t = 0` is in the box, and the branch stays open. Of 160 random models it lost 22 proofs, 20 of them with an integer in the sum. Propagation now has `r_i = 0` where `x_i = 0` (`SpatialKernelSpec::zeros`). A tree that is kept for the next solve of a model says so too, since its proofs rest on more than the rows.
+- *Splits of shares.* A node whose LP has no bound splits its widest column. With four shares among the candidates one model took 6,353 nodes, and 31 when shares come last.
+
+And one from rounding: `-1.9090909090909092 + 1` is not the model's `-0.9090909090909091`. The two powers got a column each, with nothing between them, and `gnash11` and `gnash16` stayed open. Powers within four roundings are now one.
+
+**Change 2: the unit of a cut** (`cut_unit` in `spatial_tree.rs`, `DISCOPT_CUT_UNIT`). The thresholds of the separation rounds (a violation of 1e-6, a gain of 1e-6 for a round and of 1e-5 for the tail) are scaled by the accuracy asked for over 1e-4, between 1e-3 and 1. That accuracy is the larger of the absolute gap and the relative gap times the size of the objective. An objective of 1 or more has the thresholds it had.
+
+The first version took the size from the incumbent alone, and `nvs24` lost its proof at 5 s, in 12 runs of 12. Its first point has the value 0, with a bound of -1038, and 2.3 s went into cuts at the root for an accuracy of 1e-6. The size is now the larger of the incumbent and its distance to the LP value, and `nvs24` has its 263 nodes again.
+
+**Measured** on the command line, one thread, four at a time, the build of section 287 against this one, interleaved, nothing else on the machine.
+
+| | time | proved before | proved now | with a point, before and now |
+|---|---|---|---|---|
+| 127 smaller MacMPEC models | 10 s | 81 | 105 | 127, 127 |
+| 40 large ones | 10 s | 2 | 2 | 19, 19 |
+| 183 `.nl` files of the repository | 5 s | 157 | 158 | 172, 172 |
+
+No proof and no point was lost. SCIP 10 proves 85 of the 127 in 10 s, taking for each model the better of its forms with products and with SOS1, and `pack-comp1p-8` is the only one of these that is open here. *That one is no solution*: SCIP gives 0.5977 for the form with products, at a point where a pair has the sides 0.0035 and 0.0023, and its own bound for the SOS1 form is 0.6, as is the one here. A product within 1e-6 of 0 lets both sides be 1e-3. For the same reason its products give 0.9998 for `scale4` and -2e-4 for `scholtes4`, where its SOS1 form and this solver prove 1 and 0. No other value of SCIP is past a bound proved here, in 219 comparisons. 245 pairs of proofs of one model were compared and none disagree. The wall time of the 127 went from 497 to 266 s.
+
+- *`gnash`*: all 20 proved, in 9 to 57 nodes and 0.4 to 0.9 s. Before, none, and none by SCIP.
+- *`portfl-i-1` to `-4`*: proved in 1 to 3 nodes and 0.2 to 0.3 s. `portfl-i-6`, proved before in 2,893 nodes and 4.4 s, takes 1 node and 0.5 s.
+- The other 80 that were proved before have the same number of nodes.
+- *The `.nl` files.* `ex8_5_3`, `ex8_5_4`, `ex4_1_5` and `mathopt5_8` have an objective below 1, so the unit changes their cuts: 369 and 365 nodes, 713 and 729, 53 and 53, 35 and 35. `ex1252`, `nvs23`, `tspn08`, `nous1` and `clay0303hfsg` differ between runs of one build too. With both switches at 0 the proofs are those of the build before.
+- *Two values were worse in one of the runs*, `pack-comp1p-8` (0.633 for 0.620) and `pack-comp1p-16` (0.944 for 0.893). In six more runs of each build both had the same value every time.
+
+*Random models* with two to four variables, powers from 0.5 to 2, integers, a pair, `t` written out or a variable, 320 of them at 1.5 s through `Model.solve(solver="rust")`, with `DISCOPT_SHARE_COLUMNS` at 0 and 1:
+
+| | 0 | 1 |
+|---|---|---|
+| proved optimal | 165 | 211 |
+| proved infeasible | 8 | 13 |
+| with a bound | 195 | 237 |
+| wrong points | 13 | 0 |
+
+Each answer was held against up to 200,000 sampled points and its own value computed again in numpy, 1,902 checks in all. No bound of either form is wrong. The 13 points have a `t` between 2e-11 and 1.4e-6, where the row that defines it holds within the tolerance and the quotient is another. Four of them were given for models that have no point.
+
+Six proofs were lost for 52 won. Three of these models have a least value that is only approached at `t = 0`. The other three have an integer in the sum, are proved in 3 to 25 nodes given 6 s, and spend the first 2 s in one local solve: the one with the integers free, which goes on for the pole. That solve is not new. With 6 s, on the first 120 of these models, it takes more than a second in 8 of them without shares and in 4 with them. It is not changed here, as a lower limit for it would change the first point of every model with integers.
+
+**Not a way to the packing models** (`pack-rig*`, `pack-comp*`, `incid-set*`). It looked as if better bounds on their state variables were the next step. With the 46 to 49 states boxed within 1 % of the best known point, the bound after 10 s is 0.632 for a value of 0.788 (`pack-rig1-8`), 0.633 for 0.735 (`pack-rig3-8`) and 0.660 for 0.673 (`pack-comp2c-8`); `incid-set2-8` stays at 0. With boxes of 100 % it is 0.6, as without. So no tightening of bounds proves them with this relaxation, and SCIP is stuck at 0.6 too.
+
+**What is left** of the 127: 13 packing and incidence models, the 6 `design-cent` (a maximisation whose objective has no upper bound in the relaxation, for SCIP as well), `ralphmod`, `taxmcp` and `water-net`. Where the least value is only approached, at `t = 0`, the bound is right and the search runs to its limit for a point that is near enough. The long first local solve above stays too. `solver="bb"` and the other Python routes have neither change.
+
+**After the merge** with `main` (sections 284 and 285, the callbacks on the Rust search), sections 286 to 288 together against `main` alone, same lists and limits, interleaved:
+
+| | proved by `main` | proved now | with a point |
+|---|---|---|---|
+| 127 smaller MacMPEC models | 47 | 105 | 122, 127 |
+| 40 large ones | 2 | 2 | 6, 20 |
+| 183 `.nl` files | 158 | 158 | 172, 172 |
+
+Nothing that `main` proves is lost and no two proofs disagree. The 105 have the node counts they had before the merge.
+
+*Each switch alone*, on the merged build, off against on, interleaved, one thread, four at a time:
+
+| | all on | `DISCOPT_CUT_UNIT=0` | `DISCOPT_SHARE_COLUMNS=0` |
+|---|---|---|---|
+| 127 smaller MacMPEC models, 10 s, proved | 105 | 101 | 85 |
+| the same, wall | 262 s | 305 s | 450 s |
+| 183 `.nl` files, 5 s, proved | 157 | 157 | 157 |
+| the same, with a point | 172 | 173 | 172 |
+
+Neither switch loses a proof on either list when it is on. The cut unit proves `portfl-i-1` to `4`, the shares the 20 `gnash` models. On the `.nl` files both are neutral: with and without the cut unit six models that are proved have another tree (`nvs23` 184 and 144 nodes, `ex1252` 1,953 and 1,941, `ex8_5_4` 729 and 713), and the one point fewer is `heatexch_gen1` at the clock. (157 and not 158 as above: `kall_circles_c8a` was proved at 4.8 s of the 5 there.) Against `minlplib.solu`, 492 bounds, none wrong. Each of the 514 points passes `verify_point` on the file as `from_nl` reads it; two complementarity files could not be checked that way.
+
+**A point near a pole, still open.** Shares take a sum with positive weights over variables with the lower bound 0. For any other `t` that a row defines, `z / t >= 2` with `z <= t` by the rows, which has no solution, is still answered with `t = 6e-14` and `z = 1e-13`: each row holds within its tolerance, the quotient of the point is 2.2, and that of the `t` its row gives is 1. The tree in Python and `DISCOPT_SHARE_COLUMNS=0` do the same for a sum that shares do take. It was so before the shares.
+
+**Models that recentring declines** are the caller's own solve now (`_UNRECENTRED_DEPTH`), and go to the Rust solver whatever their logic is. 79 models (those of `serialize_builder_cases.py`, the native GDPlib, 24 random disjunctive ones with an offset of 1e3 to 1e5), with `DISCOPT_RECENTRE_RATIO=1e-9` so that any offset asks for recentring: 26 were declined, all 26 are proved either way with the same values, 3.8 s against 16.1 s, and each point passes `verify_point`. The other 53 did not change.

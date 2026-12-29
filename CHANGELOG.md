@@ -12,6 +12,20 @@ The release procedure that produces these entries is documented in
 
 ### Added
 
+- **Complementarity needs no bounds on its sides.** `Model.complementarity`, `Model.mcp` and models from `from_nl` used to be
+  refused by `solve()` where a side had no finite bound, which is so for the multipliers of most KKT systems: all of 127 MacMPEC
+  models. The search now branches on which side is 0. At 10 s, `Model.solve()` with no options proves 81 of them and has a point
+  for 126; SCIP proves 85 with products. `gdp` and `scholtes` of `discopt.mpec` take unbounded functions too, `sos1` still asks for a
+  bound. `DISCOPT_PAIR_BRANCHING=0` turns the branching off.
+- **Good points for large complementarity models.** The default solve now looks for a point as `solve_mpec(method="scholtes")` does,
+  with room in each pair that shrinks, and ends exactly on one side of each. Of the 20 largest models
+  of the MacMPEC set, 17 have a point after 60 s where 2 had one; of 40 large ones, 19 after 10 s where 13 had one, and none is
+  worse. On two of the largest, `pack-comp2p-32` and `pack-comp1c-32`, `solve_mpec` still finds a better one.
+- **Bounds for quotients over a sum that can be 0, and for small objectives.** A term such as `x1/(x1 + x2 + x3)` or a demand
+  curve `a*Q**-e`, with variables that can all be 0, used to leave a model without a bound. It is now written over shares of the sum.
+  Cuts are now as fine as the gap asks for, where an objective of 1e-5 used to be lost in their tolerance. Of the 127 smaller
+  MacMPEC models 105 are proved in 10 s where 81 were, all 20 `gnash` models among the new ones; SCIP proves 85.
+  `DISCOPT_SHARE_COLUMNS=0` and `DISCOPT_CUT_UNIT=0` turn them off.
 - **discopt as a solver of the Rust modeling library [oximo](https://crates.io/crates/oximo) (#2948).** The crate
   `crates/oximo-discopt` has oximo's `Solver`, `PersistentSolver` and `InfeasibilityDiagnosis` over the Rust
   solver, with nonlinear rows, SOS, cones, indicators, GDP, multipliers and solution pools. No Python is
@@ -213,6 +227,10 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **An infeasible model over free variables could run to its time limit.** The second check of the proof was in floating point, where a
+  variable without a bound needs an exact zero. Three contradictory equations under a convex objective take 3 nodes now.
+- **Models with declared logic and a shifted term, such as `(x - 1004)**2`, went to the slower earlier routes** instead of the Rust
+  solver, because recentring declines them.
 - **A linear model with more than 1,000 integer columns in one row could end without a point (#2610).** `min sum(x)` over
   `sum(x) >= 1` with 1,001 binaries used up any time limit, and with 5,000 it ran for 36 s at a limit of 15 s: presolve
   scanned the row for every pair of columns to see that a domination tightens nothing. It reads that off the sums of the

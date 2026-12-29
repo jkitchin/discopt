@@ -22,6 +22,7 @@ mod case_search;
 mod cases;
 mod certificate;
 mod columns;
+mod complementarity;
 mod cones;
 #[cfg(test)]
 mod debug_tests;
@@ -63,6 +64,7 @@ mod relaxation;
 mod rewrite;
 mod routes;
 mod separate;
+mod shares;
 mod structure;
 mod surrogate;
 mod symmetry;

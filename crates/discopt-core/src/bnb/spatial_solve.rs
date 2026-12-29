@@ -16,10 +16,13 @@
 //! search proved every region empty. Every other status still reports a valid
 //! `bound`, and an `x` that passed the check if there is one.
 
+use crate::bnb::complement::{self, Pair};
 use crate::bnb::feas_jump::feasibility_jump_rows;
 use crate::bnb::neighborhoods;
 use crate::bnb::nonconvex_pump::nonconvex_pump;
-use crate::bnb::point_check::{declared_bounds, operands, CheckedPoint, PointCheck, Region};
+use crate::bnb::point_check::{
+    declared_bounds, operands, CheckedPoint, Completion, PointCheck, Region,
+};
 use crate::bnb::pump::pump;
 use crate::bnb::root_cuts;
 use crate::bnb::root_tighten::{root_tighten_enabled, tighten_root};
@@ -140,6 +143,31 @@ const MOVE_COST: f64 = 1e-6;
 /// The largest miss of a term or a row, relative, of a point that is nearly feasible
 /// (`_NATIVE_HOOK_NEAR_TOL`, #2894).
 const NEAR_TOL: f64 = 1e-2;
+/// How far from the nearer side of a complementarity row a local solve may end without a
+/// second one on that side: well inside the tolerance the row is judged with.
+const PAIR_TOL: f64 = 1e-7;
+/// The room the complementarity rows of a model have in one local solve after another, each
+/// from the point of the one before (Scholtes 2001). Without room `x_i x_j <= 0` has no
+/// interior, and an interior-point solver ends anywhere in it (§287). The last is the model as
+/// it is, from the start: it finds points where the others, too close together, do not.
+const PAIR_ROOM: [f64; 5] = [1e-2, 1e-4, 1e-6, 1e-8, 0.0];
+/// How many of them come before the first solve on the sides of the rows. Later ones follow
+/// only where that one did not converge.
+const PAIR_ROOM_ONLY: usize = 1;
+/// The first of them where the rows that are clear, whose smaller column is at most the share
+/// `PAIR_CLEAR` of the other, keep that side: which one is right for a row that is not depends
+/// on the others. On `pack-comp1c-8` of MacMPEC no solve on all sides converged, and with 43 of
+/// the 49 rows fixed the point was exact.
+const PAIR_ROOM_CLEAR: usize = 3;
+const PAIR_CLEAR: f64 = 0.1;
+/// The least iterations of each of these solves: one of 700 to 3,900 columns that is stopped
+/// at `LOCAL_ITERATIONS_LEAST` ends too far away for the next.
+const PAIR_ITERATIONS_LEAST: usize = 200;
+/// How far from 0 a start of the caller's is at most where it leaves a column of such a model
+/// open: propagation gives some of them ends like 3e20, whose middle is no start.
+const PAIR_REACH: f64 = 10.0;
+/// The most time one call may have for all its solves, and half of what is left.
+const PAIR_CALL_MAX: Duration = Duration::from_secs(60);
 /// The gap above which the search plunges, and the share of it a child may have used:
 /// `_KERNEL_PLUNGE_KWARGS` (#2892).
 const PLUNGE_GAP: f64 = 1e-3;
@@ -159,6 +187,16 @@ pub struct Effort {
     pub time: Duration,
     /// In iterations, `None` for the solver's own limit.
     pub iterations: Option<usize>,
+}
+
+impl Effort {
+    /// What is left of it for the next of the solves that began at `begun`.
+    fn since(self, begun: Instant) -> Self {
+        Effort {
+            time: self.time.saturating_sub(begun.elapsed()),
+            ..self
+        }
+    }
 }
 
 impl From<Duration> for Effort {
@@ -188,6 +226,19 @@ pub trait LocalSolver {
         x0: &[f64],
         lo: &[f64],
         hi: &[f64],
+        effort: Effort,
+    ) -> Option<Vec<f64>> {
+        self.solve(x0, lo, hi, effort)
+    }
+
+    /// [`Self::solve`] with `room` in each complementarity row `min(x_i, x_j) = 0`: its columns
+    /// only need `x_i x_j <= room`. Its answer is a start for the next call. A solver that has
+    /// no way to say so solves the model as it is, as here.
+    fn solve_with_room(
+        &mut self,
+        x0: &[f64],
+        (lo, hi): (&[f64], &[f64]),
+        _room: f64,
         effort: Effort,
     ) -> Option<Vec<f64>> {
         self.solve(x0, lo, hi, effort)
@@ -489,6 +540,9 @@ pub struct SolveOptions {
     /// Rows of the model stand for a condition where an integer switches them on, and points
     /// are judged by the condition ([`PointCheck::switched`]).
     pub switched: bool,
+    /// Columns that others determine. The spatial search judges its points with these at the
+    /// values that this gives them. For [`Self::start`] and [`Self::finder`] too.
+    pub completion: Option<Completion>,
     /// Another method takes the model if this one refuses it, as in `Model.solve()` of the
     /// Python package. The spatial search then refuses a model with a term past the infinity
     /// of the LP, `1 / (1e-30 (1 + x^2))`, whose bound does not move however long it runs.
@@ -609,6 +663,7 @@ impl Default for SolveOptions {
             local_options: Vec::new(),
             trial: false,
             switched: false,
+            completion: None,
             others_follow: false,
             extra: Extra::default(),
             memory: None,
@@ -975,6 +1030,11 @@ pub(super) struct LocalSearch<'a, S: LocalSolver + ?Sized = dyn LocalSolver + 'a
     lo: Vec<f64>,
     hi: Vec<f64>,
     integer: Vec<bool>,
+    /// [`complement::pairs`] of the model.
+    pairs: Vec<Pair>,
+    /// Whether a local solve goes [`Self::through_room`]: before the search. It forgets the
+    /// point it starts from, so in the search every node would give the same one.
+    room: bool,
     deadline: Option<Instant>,
     started: Instant,
     /// Time in all calls, and time and work in those since the last that improved.
@@ -1058,6 +1118,8 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
             integer: (model.variables.iter())
                 .flat_map(|v| std::iter::repeat_n(integer(v), v.size))
                 .collect(),
+            pairs: complement::pairs(model),
+            room: false,
             deadline,
             started: Instant::now(),
             spent: Duration::ZERO,
@@ -1089,12 +1151,12 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
     /// Before the search: from the caller's `start`, if the model did not accept it as
     /// it is, and from the middle of the box. Returns the better internal value.
     pub(super) fn open(&mut self, start: Option<&[f64]>, points: &mut Points) -> Option<f64> {
+        let quick = self.quick_point(start, points);
+        self.room = !self.pairs.is_empty();
         let given = start.and_then(|s| self.complete_start(s, points));
         let first = self.first_point(points);
-        match (given, first) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        self.room = false;
+        [quick, given, first].into_iter().flatten().reduce(f64::min)
     }
 
     /// During the search: [`Self::improve_near`] `x`; if that finds nothing, a search near the
@@ -1775,12 +1837,25 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
             .collect()
     }
 
+    /// The middle of the box, or where the model has complementarity rows that of its part
+    /// within `reach` of 0. At 0 all of them hold.
+    fn middle(&self, reach: f64) -> Vec<f64> {
+        if self.pairs.is_empty() {
+            return box_centre(&self.lo, &self.hi);
+        }
+        let near = |v: f64, (l, u): (f64, f64)| v.max(l).min(u);
+        (self.lo.iter().zip(&self.hi))
+            .map(|(&l, &u)| 0.5 * near(-reach, (l, u)) + 0.5 * near(reach, (l, u)))
+            .collect()
+    }
+
     /// Before the search: solve with the integers free, then from that point.
     fn first_point(&mut self, points: &mut Points) -> Option<f64> {
-        let x0 = box_centre(&self.lo, &self.hi);
+        let x0 = self.middle(0.0);
         if !self.integer.contains(&true) {
             let found = self.improve_near(&x0, false, None, points).map(|(v, _)| v);
             return found.or_else(|| {
+                self.room = false;
                 let (lo, hi) = (self.lo.clone(), self.hi.clone());
                 let end = self.few_starts_end();
                 self.starts_within((&lo, &hi), end, FEW_STARTS_ITERATIONS, points)
@@ -1806,6 +1881,7 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
         if let Some((v, _)) = found {
             return Some(v);
         }
+        self.room = false;
         let end = self.few_starts_end();
         let fixed = self.fix_integers(&near.unwrap_or(x0), end)?;
         let (mut lo, mut hi) = (self.lo.clone(), self.hi.clone());
@@ -1813,6 +1889,43 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
             (lo[j], hi[j]) = (fixed[j], fixed[j]);
         }
         self.starts_within((&lo, &hi), end, FEW_STARTS_ITERATIONS, points)
+    }
+
+    /// The value of a point by a short solve of a model with complementarity rows as it is:
+    /// from the caller's `start`, and if that has none from the middle of the box. Solves with
+    /// room in the rows end at better points, but take so much longer that a model of 100
+    /// columns had none after 10 s (§287). What these take is not held against those.
+    fn quick_point(&mut self, start: Option<&[f64]>, points: &mut Points) -> Option<f64> {
+        if self.pairs.is_empty() || self.integer.contains(&true) {
+            return None;
+        }
+        let (lo, hi) = (self.lo.clone(), self.hi.clone());
+        let centre = box_centre(&lo, &hi);
+        let given = start.map(|s| -> Vec<f64> {
+            (0..centre.len())
+                .map(|j| match s[j].is_finite() {
+                    true => s[j].clamp(lo[j], hi[j]),
+                    false => centre[j],
+                })
+                .collect()
+        });
+        for x0 in given.iter().chain([&centre]) {
+            let now = Instant::now();
+            // Its iterations end it: 50 of 1,955 columns and as many on the sides take 4 s.
+            let time = self.pair_call_max(now);
+            let effort = Effort {
+                time,
+                ..self.effort(now)?
+            };
+            let found = self.local((x0, &lo, &hi), effort, false);
+            self.calls += 1;
+            self.spent += now.elapsed();
+            if let Some(v) = found.and_then(|x| points.offer(&x)) {
+                self.improvements += 1;
+                return Some(v);
+            }
+        }
+        None
     }
 
     /// The end of the starts made before the search. The box is tightened with their
@@ -1830,7 +1943,7 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
     /// Its integers are fixed; missing ones come from a solve that leaves them free.
     fn complete_start(&mut self, start: &[f64], points: &mut Points) -> Option<f64> {
         let (mut lo, mut hi) = (self.lo.clone(), self.hi.clone());
-        let mut x = box_centre(&self.lo, &self.hi);
+        let mut x = self.middle(PAIR_REACH);
         for j in (0..x.len()).filter(|&j| start[j].is_finite()) {
             let v = if self.integer[j] {
                 start[j].round()
@@ -1864,35 +1977,167 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
         near: bool,
     ) -> Option<Vec<f64>> {
         let before = self.solver.iterations();
-        let found = match near {
-            true => self.solver.solve_near(x0, lo, hi, effort),
-            false => self.solver.solve(x0, lo, hi, effort),
+        let found = match self.room && !near {
+            true => self.through_room((x0, lo, hi), effort),
+            false => self.without_room((x0, lo, hi), effort, near),
         };
-        if self.solver.iterations().saturating_sub(before) >= self.iterations {
+        let calls = self.solves() as usize;
+        if self.solver.iterations().saturating_sub(before) >= calls * self.iterations {
             self.iterations = (2 * self.iterations).min(LOCAL_ITERATIONS_MAX);
         }
         found
     }
 
+    /// [`Self::local`] of the model as it is, whose complementarity rows are `x_i x_j <= 0`,
+    /// and then on the sides of these rows that it ends near.
+    fn without_room(
+        &mut self,
+        (x0, lo, hi): (&[f64], &[f64], &[f64]),
+        effort: Effort,
+        near: bool,
+    ) -> Option<Vec<f64>> {
+        let begun = Instant::now();
+        let found = match near {
+            true => self.solver.solve_near(x0, lo, hi, effort),
+            false => self.solver.solve(x0, lo, hi, effort),
+        };
+        let (at, rest) = (found.as_deref().unwrap_or(x0), effort.since(begun));
+        self.on_sides(at, (lo, hi), rest).flatten().or(found)
+    }
+
+    /// [`Self::local`] of a model with complementarity rows: with less and less room in them
+    /// ([`PAIR_ROOM`]), until a solve on the sides they end near converges. With much room both
+    /// columns of a row can be near 0, and the smaller one can be the wrong one to fix.
+    fn through_room(
+        &mut self,
+        (x0, lo, hi): (&[f64], &[f64], &[f64]),
+        effort: Effort,
+    ) -> Option<Vec<f64>> {
+        let begun = Instant::now();
+        let (mut at, mut found) = (x0.to_vec(), None);
+        for (k, &room) in PAIR_ROOM.iter().enumerate() {
+            // No solve takes more time than it leaves to those after it.
+            let half = || {
+                let rest = effort.since(begun);
+                let time = rest.time / 2;
+                Effort { time, ..rest }
+            };
+            let mut clear = None;
+            if room == 0.0 {
+                at = x0.to_vec();
+            } else if k >= PAIR_ROOM_CLEAR {
+                // The rows whose side is clear by now keep it, which settles the others.
+                clear = self.sides_near(&at, (lo, hi), PAIR_CLEAR);
+            }
+            let hi = clear.as_deref().unwrap_or(hi);
+            let x = match room > 0.0 {
+                true => (self.solver).solve_with_room(&at, (lo, hi), room, half()),
+                false => self.solver.solve(&at, lo, hi, half()),
+            };
+            if let Some(x) = x.filter(|x| x.iter().all(|v| v.is_finite())) {
+                at = x;
+            }
+            if k < PAIR_ROOM_ONLY {
+                continue;
+            }
+            let converged = self.solver.multipliers().is_some();
+            self.solver.reduced_costs(); // those of the call above
+            match self.on_sides(&at, (lo, hi), half()) {
+                Some(x) => found = x.or(found),
+                None if converged => return Some(at),
+                // One that was stopped can meet these rows and miss others.
+                None => found = Some(at.clone()),
+            }
+            if self.solver.multipliers().is_some() {
+                break;
+            }
+        }
+        found.or(Some(at))
+    }
+
+    /// The answer of a solve from `x` with the smaller column of each complementarity row at 0:
+    /// there the row is exact, and the model one that keeps a constraint qualification if it
+    /// has one. `None` where [`Self::sides_near`] is.
+    fn on_sides(
+        &mut self,
+        x: &[f64],
+        (lo, hi): (&[f64], &[f64]),
+        effort: Effort,
+    ) -> Option<Option<Vec<f64>>> {
+        let hi = self.sides_near(x, (lo, hi), 1.0)?;
+        let start: Vec<f64> = x.iter().zip(&hi).map(|(x, h)| x.min(*h)).collect();
+        Some(self.solver.solve(&start, lo, &hi, effort))
+    }
+
+    /// `hi` with the smaller column of each complementarity row at 0, if it is no more than
+    /// `share` of the other, where `x` misses one of them; `None` where it misses none, or a
+    /// column cannot be 0.
+    fn sides_near(&self, x: &[f64], (lo, hi): (&[f64], &[f64]), share: f64) -> Option<Vec<f64>> {
+        let miss = |p: &Pair| x[p.i].min(x[p.j]);
+        if !self.pairs.iter().any(|p| miss(p) > PAIR_TOL) {
+            return None;
+        }
+        let mut out = hi.to_vec();
+        for p in &self.pairs {
+            if out[p.i] <= 0.0 || out[p.j] <= 0.0 {
+                continue; // by an earlier row, or by the box
+            }
+            let first = lo[p.j] > 0.0 || (lo[p.i] <= 0.0 && x[p.i] <= x[p.j]);
+            let (k, other) = if first { (p.i, p.j) } else { (p.j, p.i) };
+            if lo[k] > 0.0 {
+                return None;
+            }
+            if lo[other] <= 0.0 && x[k] > share * x[other] {
+                continue;
+            }
+            out[k] = 0.0;
+        }
+        Some(out)
+    }
+
     /// What one call may take, if there is any time left.
     fn effort(&self, now: Instant) -> Option<Effort> {
-        let left = self
-            .deadline
-            .map_or(LOCAL_CALL_MAX, |d| d.saturating_duration_since(now));
+        let left = (self.deadline).map_or(Duration::MAX, |d| d.saturating_duration_since(now));
+        let most = match self.room {
+            true => self.pair_call_max(now),
+            false => LOCAL_CALL_MAX,
+        };
         (!left.is_zero()).then_some(Effort {
-            time: left.min(LOCAL_CALL_MAX),
+            time: left.min(most),
             iterations: Some(self.iterations.min(self.most_iterations())),
         })
     }
 
+    /// The most time of a call before the search of a model with complementarity rows.
+    fn pair_call_max(&self, now: Instant) -> Duration {
+        let left = (self.deadline).map_or(Duration::MAX, |d| d.saturating_duration_since(now));
+        (left / 2).clamp(LOCAL_CALL_MAX, PAIR_CALL_MAX).min(left)
+    }
+
     /// The iterations [`LOCAL_CALL_WORK`] has room for.
     fn most_iterations(&self) -> usize {
-        ((LOCAL_CALL_WORK / self.iteration()) as usize).max(LOCAL_ITERATIONS_LEAST)
+        ((LOCAL_CALL_WORK / self.iteration()) as usize).max(self.least_iterations())
+    }
+
+    fn least_iterations(&self) -> usize {
+        match self.room {
+            true => PAIR_ITERATIONS_LEAST,
+            false => LOCAL_ITERATIONS_LEAST,
+        }
+    }
+
+    /// The solves of one call that ends with the first sides it tries.
+    fn solves(&self) -> u64 {
+        match self.room {
+            true => PAIR_ROOM_ONLY as u64 + 2,
+            false => 1,
+        }
     }
 
     /// The work of [`LOCAL_FREE_CALLS`].
     fn free_work(&self) -> u64 {
-        LOCAL_FREE_CALLS * LOCAL_CALL_WORK.max(LOCAL_ITERATIONS_LEAST as u64 * self.iteration())
+        let least = self.solves() * self.least_iterations() as u64 * self.iteration();
+        LOCAL_FREE_CALLS * LOCAL_CALL_WORK.max(least)
     }
 
     /// The work of an iteration of the local solver.
@@ -2225,7 +2470,8 @@ pub fn first_point(
             kind: RefusalKind::Function,
             detail,
         })?
-        .switched(opts.switched);
+        .switched(opts.switched)
+        .completed(opts.completion.clone());
     let start = opts.start.as_deref();
     let given = start.and_then(|s| check.check(s).ok());
     let bounds = root_box(model, deadline);
@@ -2302,7 +2548,7 @@ fn search_spatial(
     check_nesting(model)?;
     let refusal = |kind, detail| BuildRefusal { kind, detail };
     let check = PointCheck::new(model).map_err(|detail| refusal(RefusalKind::Function, detail))?;
-    let mut check = check.switched(opts.switched);
+    let mut check = (check.switched(opts.switched)).completed(opts.completion.clone());
     let start = opts.start.as_deref();
     if start.is_some_and(|s| s.len() != model.n_vars) {
         let detail = "the start has not one value per variable".into();
@@ -2318,7 +2564,8 @@ fn search_spatial(
             .as_ref()
             .is_none_or(|j| j.keeps(&p.x, Some(p.objective)))
     });
-    let shape = (opts.memory.as_ref()).and_then(|m| Some((m, Shape::of(model)?)));
+    let zeros = opts.completion.as_ref().map_or(&[][..], |c| c.zeros());
+    let shape = (opts.memory.as_ref()).and_then(|m| Some((m, Shape::of(model)?.with_zeros(zeros))));
     let before = shape.as_ref().and_then(|(m, shape)| m.tree(shape));
     let last = (before.as_ref().zip(shape.as_ref()))
         .and_then(|((tree, column), (_, shape))| tree.point(shape, column, model))
@@ -2357,6 +2604,7 @@ fn search_spatial(
         });
     };
     let mut build = build_spatial_spec(model, &lo, &hi, deadline)?;
+    build.spec.zeros = zeros.to_vec();
     if let Some(j) = build.past.filter(|_| opts.others_follow) {
         return Err(BuildRefusal {
             kind: RefusalKind::PastSentinel,
@@ -2414,6 +2662,7 @@ fn search_spatial(
         if let Ok(mut tight) = build_spatial_spec(model, &lo, &hi, deadline) {
             if (tight.sense_sign, tight.offset) == (sign, offset) {
                 attach_form_row_ranges(&mut tight.spec);
+                tight.spec.zeros = zeros.to_vec();
                 build = tight;
             }
         }
@@ -3357,6 +3606,226 @@ mod tests {
             search.first_point(&mut points);
             assert_eq!(worker.asked[0], first);
         }
+    }
+
+    /// The rooms and sides that a local solve of a model with a complementarity row goes
+    /// through, from where: a solver that converges on the sides once the room was `enough`.
+    struct Rooms {
+        enough: f64,
+        room: f64,
+        converged: bool,
+        /// The room, the upper bounds and the start.
+        asked: Vec<(f64, Vec<f64>, Vec<f64>)>,
+    }
+
+    impl LocalSolver for Rooms {
+        fn solve(&mut self, x0: &[f64], _: &[f64], hi: &[f64], _: Effort) -> Option<Vec<f64>> {
+            self.converged = hi.contains(&0.0) && self.room <= self.enough;
+            self.asked.push((0.0, hi.to_vec(), x0.to_vec()));
+            Some(x0.to_vec())
+        }
+
+        fn solve_with_room(
+            &mut self,
+            x0: &[f64],
+            (_, hi): (&[f64], &[f64]),
+            room: f64,
+            _: Effort,
+        ) -> Option<Vec<f64>> {
+            (self.room, self.converged) = (room, true);
+            self.asked.push((room, hi.to_vec(), x0.to_vec()));
+            Some(vec![room.sqrt(), 1.0]) // the first column is nearer to 0
+        }
+
+        fn reduced_costs(&mut self) -> Option<Vec<f64>> {
+            std::mem::take(&mut self.converged).then(Vec::new)
+        }
+
+        fn multipliers(&mut self) -> Option<Vec<f64>> {
+            self.converged.then(Vec::new)
+        }
+    }
+
+    /// `min x + y` with `min(x, y) = 0` over `[0, 1e20]^2`.
+    fn one_pair() -> ModelRepr {
+        let nl = "g3 1 1 0\n 2 1 1 0 1\n 1 0\n 0 0\n 2 0 0\n 0 0 0 1\n 0 0 0 0 0\n 2 2\n 0 0\n \
+                  0 0 0 0 0\nC0\no11\n2\nv0\nv1\nO0 0\nn0\nr\n4 0\nb\n2 0\n2 0\nk1\n1\n\
+                  J0 2\n0 0\n1 0\nG0 2\n0 1\n1 1\n";
+        parse_nl(nl).unwrap()
+    }
+
+    #[test]
+    fn a_pair_has_less_room_until_its_side_is_solved() {
+        let m = one_pair();
+        let start = vec![3.0, 5.0];
+        let ends = (vec![0.0; 2], vec![9.0; 2]);
+        let (open, fixed) = (vec![9.0; 2], vec![0.0, 9.0]);
+        let rooms = [1e-2f64, 1e-4, 1e-6, 1e-8];
+        for (enough, tried) in [(1e-2, 2), (1e-4, 2), (1e-6, 3), (1e-8, 4), (0.0, 4)] {
+            let mut solver = Rooms {
+                enough,
+                room: f64::INFINITY,
+                converged: false,
+                asked: vec![],
+            };
+            let mut search = LocalSearch::new(&m, &mut solver, ends.clone(), None);
+            search.room = true;
+            let effort = search.effort(Instant::now()).unwrap();
+            assert!(effort.iterations >= Some(PAIR_ITERATIONS_LEAST));
+            search.local((&start, &ends.0, &ends.1), effort, false);
+            let mut expected = Vec::new();
+            for (k, &room) in rooms[..tried].iter().enumerate() {
+                let from = match k {
+                    0 => start.clone(),
+                    _ => vec![rooms[k - 1].sqrt(), 1.0],
+                };
+                // At last the side is clear before the solve.
+                let ends = if k < 3 { &open } else { &fixed };
+                expected.push((room, ends.clone(), from));
+                if k > 0 {
+                    expected.push((0.0, fixed.clone(), vec![0.0, 1.0]));
+                }
+            }
+            if enough == 0.0 {
+                // The model as it is, from the start.
+                expected.push((0.0, open.clone(), start.clone()));
+                expected.push((0.0, fixed.clone(), vec![0.0, 5.0]));
+            }
+            assert_eq!(solver.asked, expected, "{enough}");
+        }
+    }
+
+    /// Every solve ends at `at`, which converged or was stopped.
+    struct Ends {
+        at: [f64; 2],
+        converged: bool,
+        /// The room and the start of each solve.
+        asked: Vec<(f64, Vec<f64>)>,
+    }
+
+    impl LocalSolver for Ends {
+        fn solve(&mut self, x0: &[f64], lo: &[f64], hi: &[f64], e: Effort) -> Option<Vec<f64>> {
+            self.solve_with_room(x0, (lo, hi), 0.0, e)
+        }
+
+        fn solve_with_room(
+            &mut self,
+            x0: &[f64],
+            _: (&[f64], &[f64]),
+            room: f64,
+            _: Effort,
+        ) -> Option<Vec<f64>> {
+            self.asked.push((room, x0.to_vec()));
+            Some(self.at.to_vec())
+        }
+
+        fn multipliers(&mut self) -> Option<Vec<f64>> {
+            self.converged.then(Vec::new)
+        }
+    }
+
+    /// One that was stopped can have a 0 in each pair and miss the other rows.
+    #[test]
+    fn a_solve_with_room_that_was_stopped_is_not_the_last() {
+        let m = one_pair();
+        let (lo, hi) = (vec![0.0; 2], vec![9.0; 2]);
+        for (converged, room, rooms) in [
+            (true, true, vec![1e-2, 1e-4]),
+            (false, true, PAIR_ROOM.to_vec()),
+            (false, false, vec![0.0]),
+        ] {
+            let (at, asked) = ([0.0, 1.0], vec![]);
+            let mut solver = Ends {
+                at,
+                converged,
+                asked,
+            };
+            let mut search = LocalSearch::new(&m, &mut solver, (lo.clone(), hi.clone()), None);
+            search.room = room;
+            let effort = search.effort(Instant::now()).unwrap();
+            let found = search.local((&[1.0; 2], &lo, &hi), effort, false);
+            assert_eq!(found, Some(at.to_vec()));
+            let asked: Vec<f64> = solver.asked.iter().map(|a| a.0).collect();
+            assert_eq!(asked, rooms);
+        }
+    }
+
+    /// No call before the search takes more than what is left, or half of it where that is much.
+    #[test]
+    fn a_call_of_a_model_with_a_pair_keeps_the_deadline() {
+        let m = one_pair();
+        let ends = (vec![0.0; 2], vec![8.0; 2]);
+        let now = Instant::now();
+        for (left, most) in [(1, 1), (4, 3), (20, 10), (900, 60)] {
+            let mut worker = Worker::new(1, Duration::ZERO);
+            let deadline = Some(now + Duration::from_secs(left));
+            let mut search = LocalSearch::new(&m, &mut worker, ends.clone(), deadline);
+            let most = Duration::from_secs(most);
+            assert_eq!(search.pair_call_max(now), most);
+            search.room = true;
+            assert_eq!(search.effort(now).unwrap().time, most);
+        }
+    }
+
+    /// Short solves of the model as it is come first, from the caller's start and from the
+    /// middle. What they take without a point leaves the others their share.
+    #[test]
+    fn a_model_with_a_pair_is_first_solved_as_it_is() {
+        let m = one_pair();
+        let ends = (vec![0.0; 2], vec![8.0; 2]);
+        for (at, starts) in [([0.0, 1.0], 1), ([1.0, 1.0], 2)] {
+            let mut points = Points {
+                tidy: None,
+                check: PointCheck::new(&m).unwrap(),
+                best: None,
+                count: 0,
+                sign: 1.0,
+                offset: 0.0,
+                judge: None,
+                first: None,
+                gap: (1e-4, 1e-6),
+            };
+            let mut solver = Ends {
+                at,
+                converged: false,
+                asked: vec![],
+            };
+            let mut search = LocalSearch::new(&m, &mut solver, ends.clone(), None);
+            let found = search.quick_point(Some(&[3.0, f64::NAN]), &mut points);
+            assert_eq!(found, (starts == 1).then_some(1.0));
+            assert_eq!(
+                (search.fruitless, search.fruitless_work),
+                (Duration::ZERO, 0)
+            );
+            assert_eq!(search.calls, starts);
+            search.open(None, &mut points);
+            // In the search a solve starts where it is told to.
+            let last = search.solver.asked.len();
+            search.improve_near(&[0.25, 0.5], false, None, &mut points);
+            assert_eq!(solver.asked[last..][0], (0.0, vec![0.25, 0.5]));
+            let asked = &solver.asked[..last];
+            assert_eq!(asked[0], (0.0, vec![3.0, 4.0]));
+            let middle = asked
+                .iter()
+                .position(|a| *a == (0.0, vec![4.0; 2]))
+                .unwrap();
+            let room = asked.iter().position(|a| a.0 > 0.0).unwrap();
+            assert!(middle < room, "{asked:?}");
+        }
+    }
+
+    /// Ends of 1e19 have no middle to start from; a model without such a row keeps its own.
+    #[test]
+    fn a_model_with_a_pair_starts_near_0() {
+        let far = (vec![0.0; 2], vec![1e19; 2]);
+        let mut worker = Worker::new(1, Duration::ZERO);
+        let (pair, other) = (one_pair(), load("nvs13"));
+        let search = LocalSearch::new(&pair, &mut worker, far, None);
+        assert_eq!(search.middle(0.0), [0.0; 2]);
+        assert_eq!(search.middle(PAIR_REACH), [5.0; 2]);
+        let ends = (vec![-4.0; other.n_vars], vec![2e3; other.n_vars]);
+        let search = LocalSearch::new(&other, &mut worker, ends, None);
+        assert_eq!(search.middle(0.0), vec![998.0; other.n_vars]);
     }
 
     /// However much work a call is, the ones before the search leave room for one in it.
