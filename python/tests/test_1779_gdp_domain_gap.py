@@ -95,7 +95,7 @@ def test_an_operand_big_m_cannot_split_still_refuses(method):
 @pytest.mark.parametrize("build", [_sqrt_disjunction, _wrapped_power_disjunction])
 def test_hull_and_auto_find_the_true_optimum(build, method):
     """Was: hull raised in ``DeclaredLogic``; auto returned a false optimum."""
-    r = build().solve(gdp_method=method, time_limit=60)
+    r = build().solve(gdp_method=method, time_limit=60, gap_tolerance=1e-8)
     assert r.status == "optimal"
     assert r.objective == pytest.approx(-1.0, abs=1e-6)
 

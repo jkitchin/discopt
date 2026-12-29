@@ -90,14 +90,26 @@ def test_solve_warning_names_the_implied_range_not_a_box_pole(caplog):
     # No route bounds it (every leaf touching a face ``n_i = 0`` keeps
     # ``n_i log(n_i / S)`` open), and the kernel searched to the 30 s limit (27 s,
     # 51,445 nodes) where the Python tree stops at its root. The warning is the
-    # subject here, so a node budget ends the search deterministically.
+    # subject here, so a node budget ends the search deterministically. The default route
+    # certifies the model (next test), so the tree is asked for by name.
     with caplog.at_level(logging.WARNING, logger="discopt.solver"):
-        r = _reformer().solve(time_limit=30, max_nodes=200)
+        r = _reformer().solve(time_limit=30, max_nodes=200, solver="bb")
     assert r.bound is None  # unchanged: the diagnostic changes no bound
     (msg,) = _pole_warnings(caplog)
     assert "linear constraints keep it away from 0" in msg
     assert "pole inside the variable box" not in msg
     assert "[3, 5]" in msg
+
+
+def test_the_model_as_written_certifies(caplog):
+    """``n log(n / S)`` is convex down to ``n = S = 0``, so the default route needs no bound on
+    ``S`` for a proof (performance-plan section 284). It had none on any route."""
+    with caplog.at_level(logging.WARNING, logger="discopt.solver"):
+        r = _reformer().solve(time_limit=30)
+    assert r.status == "optimal" and r.gap_certified
+    assert r.objective == pytest.approx(-52.3860634764, abs=1e-6)
+    assert r.objective - 1e-3 <= r.bound <= r.objective
+    assert not _pole_warnings(caplog)
 
 
 def test_genuine_pole_keeps_the_pole_warning(caplog):
@@ -110,9 +122,10 @@ def test_genuine_pole_keeps_the_pole_warning(caplog):
 
 def test_the_advised_reformulation_certifies():
     """The advice is measured, not hoped: N with the implied bound certifies."""
-    # ``max_nodes``: the plain model has no bound on any route and the native kernel
-    # (#2421) would search it to the time limit; see the test above.
-    plain = _reformer().solve(time_limit=30, max_nodes=200)
+    # ``max_nodes``: this route has no bound for the plain model and the native kernel
+    # (#2421) would search it to the time limit; see the tests above.
+    plain = _reformer().solve(time_limit=30, max_nodes=200, solver="bb")
+    assert plain.bound is None
     lifted = _reformer(aux_lb=3.0).solve(time_limit=30)
     assert lifted.status == "optimal" and lifted.gap_certified
     assert lifted.bound <= lifted.objective + 1e-6

@@ -34,7 +34,7 @@ pub(crate) struct Calls {
 
 impl Calls {
     /// `f` there, or `None` if it raises.
-    fn call<T: Send + 'static>(
+    pub(crate) fn call<T: Send + 'static>(
         &self,
         f: impl FnOnce(Python<'_>) -> PyResult<T> + Send + 'static,
     ) -> Option<T> {

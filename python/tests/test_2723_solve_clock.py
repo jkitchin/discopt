@@ -17,6 +17,7 @@ import time
 
 import discopt.modeling as dm
 import discopt.solver as S
+import pytest
 
 # The deadline tests inject ``_DELAY_S`` into the stretch they guard and allow half of
 # it. The slack covers a runner pausing the process between the budget's clock read and
@@ -60,6 +61,7 @@ def test_solve_model_clock_is_unset_outside_a_call():
     assert S._SOLVE_MODEL_ENTRY_T0.get() is None
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_model_solve_charges_work_after_prework_to_the_primary(monkeypatch):
     """The primary's limit ends no later than ``Model.solve``'s own deadline.
 
@@ -96,6 +98,7 @@ def test_model_solve_charges_work_after_prework_to_the_primary(monkeypatch):
     assert t_call + primary_tl <= t0 + tl + _SLACK_S
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_work_before_the_primary_starts_is_charged_to_it(monkeypatch):
     """The scopes ``Model.solve`` enters between sizing the primary's limit and calling
     it are charged too (about 1.5 ms there on PR #2782's CI).
@@ -156,6 +159,7 @@ def test_dependent_variable_scans_abstain_past_the_solve_deadline():
         assert find(_dependent_model(), deadline=expired) == set()
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_solve_raises_the_gc_threshold_once_and_restores_it(monkeypatch):
     """The outermost solve holds gen-0 at ``_BULK_GC_MULTIPLIER`` x; a nested
     solve does not multiply it again; the caller's thresholds come back, also
@@ -193,6 +197,7 @@ def test_solve_raises_the_gc_threshold_once_and_restores_it(monkeypatch):
     assert gc.get_threshold() == before
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_the_primary_keeps_back_time_for_the_work_after_the_search(monkeypatch):
     """The primary's limit ends ``_EPILOGUE_RESERVE_PASSES`` declared passes before
     the caller's deadline; the pass is timed on the model (here made

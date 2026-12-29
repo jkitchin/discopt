@@ -124,6 +124,26 @@ def _functions():
     return m
 
 
+def _entropies():
+    """``c * t * log(d * t)`` in the ways to write it, and relative entropies: one atom each."""
+    m = dm.Model("entropies")
+    x, y = m.continuous("x", lb=0.5, ub=3), m.continuous("y", lb=0.1, ub=4)
+    m.minimize(1.2 * x * dm.log(x) - 0.5 * y)
+    for body in (
+        x * 1.2 * dm.log(x),
+        x / 3 * dm.log(x),
+        -x * -dm.log(x),
+        2 * x * dm.log10(3 * x) + y * dm.log2(0.7 * y),
+        -2 * x * dm.log(x / (x + y)),
+        3 * x * dm.log(y / (0.5 * x)),
+        # Not a multiple: another constant, another variable.
+        (1.2 * x + 0.5) * dm.log(x + 0.5),
+        2 * x * dm.log(y),
+    ):
+        m.subject_to(body <= 50)
+    return m
+
+
 def _divisors(poles=False):
     """Quotients of one divisor, which have the one column for its reciprocal, and with
     ``poles`` a column for each sum that several powers, or a power and a logarithm, take; a
@@ -149,6 +169,7 @@ MODELS = {
     "maximize": _maximize,
     "open": _open_column,
     "functions": _functions,
+    "entropies": _entropies,
     "divisors": _divisors,
     "poles": partial(_divisors, poles=True),
 }
@@ -170,13 +191,13 @@ def test_equals_the_python_producer(name):
     fp, fr = (np.asarray(s.pop("obj_floor", [])) for s in (py, rs))
     np.testing.assert_allclose(fr, fp, rtol=1e-12)
     assert (fp.size > 0) == (name in ("open", "ex14_1_9"))
-    if name == "functions":
+    if name in ("functions", "entropies"):
         # `t ln t` has a tighter enclosure than Python's product, and `log2`, `sin`, ...
         # round the last bit differently.
         for side, sign in (("global_lo", 1), ("global_hi", -1)):
             inside = sign * (np.asarray(rs[side]) - np.asarray(py[side]))
             assert np.all(inside >= -1e-12 * (1 + np.abs(py[side])))
-            assert np.sum(inside > 1e-9) <= 1
+            assert np.sum(inside > 1e-9) <= (1 if name == "functions" else 4)
             py[side] = rs[side].copy()
     # A power that is no integer goes through ``exp`` in three of these, and ``poles`` has a
     # logarithm.
@@ -242,6 +263,31 @@ def test_the_kernel_and_both_producers_read_the_power_range_switch():
     out = subprocess.run(run, env=env, capture_output=True, text=True, timeout=240)
     assert out.returncode == 0, out.stdout + out.stderr
     assert f"COMPARED {len(MODELS) + len(NL) + 1}" in out.stdout
+
+
+_WITHOUT_ENTROPY_FORMS = """
+import test_2610_rust_spatial_build as t
+
+t.test_equals_the_python_producer("entropies")
+m = t._entropies()
+lo, hi = t._box(m)
+own = t.build_spatial_kernel_spec(m, bounds=(lo, hi))
+print("PRODUCTS", len(own["blf_w"]))
+"""
+
+
+def test_both_producers_read_the_entropy_forms_switch():
+    """``DISCOPT_ENTROPY_FORMS=0``: ``1.2 * x`` times ``log(x)`` is a product of two columns."""
+    here = str(Path(__file__).parent)
+    products = []
+    for on in "01":
+        env = dict(os.environ, DISCOPT_ENTROPY_FORMS=on)
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, [here, env.get("PYTHONPATH")]))
+        run = [sys.executable, "-c", _WITHOUT_ENTROPY_FORMS]
+        out = subprocess.run(run, env=env, capture_output=True, text=True, timeout=240)
+        assert out.returncode == 0, out.stdout + out.stderr
+        products.append(int(out.stdout.split("PRODUCTS")[1]))
+    assert products[0] > products[1], products
 
 
 def _power(p, t):

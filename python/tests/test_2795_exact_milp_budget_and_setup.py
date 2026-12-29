@@ -50,16 +50,19 @@ def _primary_budget(monkeypatch, model) -> float:
     return seen[0] / 1000.0
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_exact_milp_model_keeps_the_whole_budget(monkeypatch):
     monkeypatch.delenv("DISCOPT_EXACT_MILP_FULL_BUDGET", raising=False)
     assert _primary_budget(monkeypatch, _qubo()[0]) > 0.95
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_opt_out_restores_the_reserve(monkeypatch):
     monkeypatch.setenv("DISCOPT_EXACT_MILP_FULL_BUDGET", "0")
     assert 0.6 < _primary_budget(monkeypatch, _qubo()[0]) < 0.66
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_model_that_is_not_an_exact_milp_keeps_the_reserve(monkeypatch):
     monkeypatch.delenv("DISCOPT_EXACT_MILP_FULL_BUDGET", raising=False)
     assert 0.6 < _primary_budget(monkeypatch, _qubo(integer=True)[0]) < 0.66

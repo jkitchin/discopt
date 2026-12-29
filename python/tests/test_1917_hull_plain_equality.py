@@ -188,6 +188,7 @@ def _cstr_hull_first_kernel_spec(monkeypatch):
 
 
 @pytest.mark.slow  # ~13 s locally (presolve before the producer); ~3x that on CI
+@pytest.mark.usefixtures("other_routes")
 def test_cstr_hull_reaches_the_native_kernel(monkeypatch):
     """#2142, the DEFAULT path: the homogenized hull (``DISCOPT_HULL_EXACT_PERSPECTIVE``,
     default ON since performance-plan section 116) gives the kernel a division-free
@@ -203,6 +204,7 @@ def test_cstr_hull_reaches_the_native_kernel(monkeypatch):
 
 
 @pytest.mark.slow
+@pytest.mark.usefixtures("other_routes")
 def test_cstr_eps_hull_reaches_the_native_kernel(monkeypatch):
     """#2142, the ``=0`` opt-out: on the real box the eps-perspective's ``yc**-1``
     chains reach ``_BIG`` and ``_emit_mccormick`` drops 44 rows the probe box keeps;

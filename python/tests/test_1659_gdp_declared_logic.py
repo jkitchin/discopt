@@ -58,6 +58,7 @@ def test_reported_point_meets_its_disjunct(method):
 # test (#1915): kept out of the fast and coverage lanes, run by the slow lane.
 @pytest.mark.slow
 @pytest.mark.correctness
+@pytest.mark.usefixtures("other_routes")
 def test_backstop_decertifies_and_repairs_an_infeasible_disjunct(monkeypatch):
     """The route certifies the issue's point (``y`` short of ``exp(x) - 1`` by
     5.9e-5); the declared-model check must withhold the certificate and the repair

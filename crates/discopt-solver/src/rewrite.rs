@@ -36,6 +36,7 @@ use discopt_core::bnb::point_check::operands;
 use discopt_core::bnb::spatial_solve::{Solution, SolveOptions};
 use discopt_core::clock;
 use discopt_core::clock::Instant;
+use discopt_core::debug::{self, PointOf, Stands};
 use discopt_core::expr::{
     BinOp, ConstraintSense, ExprArena, ExprId, ExprNode, MathFunc, ModelRepr, ObjectiveSense, UnOp,
     VarType,
@@ -250,11 +251,23 @@ impl Rewritten {
     /// How far below `b`, or above it for a maximum, a bound `b` of the model as given is one
     /// of [`Self::model`], and the other way round.
     pub(crate) fn shift(&self, b: f64) -> f64 {
-        match self.model().objective_sense {
-            _ if self.off == 0.0 => b,
-            ObjectiveSense::Minimize => (b - self.off).next_down(),
-            ObjectiveSense::Maximize => (b + self.off).next_up(),
-        }
+        crate::weaker(self.off, self.model().objective_sense)(b)
+    }
+
+    /// Say to who listens that this stands for `model`, the one it was written from.
+    pub(crate) fn stands_for<'m>(&'m self, model: &'m ModelRepr) -> Stands<'m> {
+        let bound = crate::weaker(self.off, model.objective_sense);
+        let carried = debug::is_heard() && !self.carriers.is_empty();
+        let carried = carried.then(|| (self.lowered.base().clone(), self.carriers.clone()));
+        let first = debug::first(model.n_vars);
+        let point = move |x, of| {
+            let mut x = first(x, of);
+            if let (Some((base, carriers)), PointOf::Form) = (&carried, of) {
+                carry(base, carriers, &mut x);
+            }
+            x
+        };
+        debug::stands_for(self.model(), model, point, bound)
     }
 
     /// [`Lowered::judge`], with each carrier at the value its equation gives it.

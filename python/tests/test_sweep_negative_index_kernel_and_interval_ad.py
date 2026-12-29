@@ -33,8 +33,10 @@ def _kernel_model(neg):
 
 @pytest.mark.smoke
 @pytest.mark.parametrize("neg", [False, True], ids=["x[1]", "x[-1]"])
+@pytest.mark.usefixtures("other_routes")
 def test_convex_kernel_resolves_negative_index(neg):
-    r = _kernel_model(neg).solve(time_limit=30, threads=2)
+    r = _kernel_model(neg).solve(time_limit=30, threads=2)  # keeps the MIP-NLP route away
+    assert (r.algorithm_route or "").startswith("convex-kernel"), r.algorithm_route
     assert r.bound <= -10 + 1e-6, (r.status, r.objective, r.bound, r.algorithm_route)
     assert r.objective == pytest.approx(-10.0, abs=1e-6)
 

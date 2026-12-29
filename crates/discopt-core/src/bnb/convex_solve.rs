@@ -153,8 +153,8 @@ const CUTOFF_SLACK: f64 = 1e-9;
 const MULTIPLIER_NOISE: f64 = 1e-9;
 
 /// How far from a point [`level_box`] looks for a side of an open column, relative to its value
-/// there.
-const LEVEL_WIDTHS: [f64; 3] = [1e3, 1e6, 1e9];
+/// there. `exp` is 0 or infinite a thousand away, and `log(exp(x) + exp(y))` has no range then.
+const LEVEL_WIDTHS: [f64; 5] = [10.0, 100.0, 1e3, 1e6, 1e9];
 /// Tries at each: one that finds no side for some columns is repeated without those.
 const LEVEL_TRIES: usize = 4;
 /// More than the evaluation of a row is off, relative.
@@ -388,25 +388,50 @@ impl<'a> ProvenConvex<'a> {
         let mut w = Scratch::default();
         let sign = self.convex.sign;
         let bound = self.convex.dual_bound(weight, x, None, &mut w);
-        if bound.is_finite() {
+        // A bound may be that of an atom that lost its tangent to a column without a side.
+        let open = (self.lo.iter().chain(&self.hi)).any(|v| v.abs() >= INF);
+        let least = sign * value;
+        if bound.is_finite() && (!open || least - bound <= LEVEL_SLACK * least.abs().max(1.0)) {
             return Some(sign * bound);
         }
+        self.bound_nearby(weight, x, value, deadline)
+            .into_iter()
+            .chain(bound.is_finite().then_some(bound))
+            .max_by(f64::total_cmp)
+            .map(|b| sign * b)
+    }
+
+    /// [`Self::bound_from`] over a box of the points no worse than `value`, of the objective as
+    /// it is minimised.
+    fn bound_nearby(
+        &self,
+        weight: &[f64],
+        x: &[f64],
+        value: f64,
+        deadline: Option<Instant>,
+    ) -> Option<f64> {
         let closed = (self.convex.as_given && level_box_enabled())
             .then(|| level_box(self.model, self.bounds(), x, value, deadline))
             .flatten();
         let (lo, hi) = closed.or_else(|| root_box(&no_worse(self.model, value), deadline))?;
+        // Over a column without a side an atom has no tangent with a rounded slope. In the
+        // smaller box it has.
+        let smaller = ConvexModel::prove(self.model, &lo, &hi, self.how, deadline);
+        let smaller = smaller.ok().flatten();
+        let convex = smaller.as_ref().unwrap_or(&self.convex);
         let within = Some((lo.as_slice(), hi.as_slice()));
-        let mut bound = self.convex.dual_bound(weight, x, within, &mut w);
+        let mut w = Scratch::default();
+        let mut bound = convex.dual_bound(weight, x, within, &mut w);
         if !bound.is_finite() {
             // An interior point method leaves a trace of a multiplier on each slack row, and
             // one is enough where a variable has no bound and no cost.
             let least = MULTIPLIER_NOISE * weight.iter().fold(0.0f64, |m, v| m.max(v.abs()));
             let clean = |&v: &f64| if v.abs() > least { v } else { 0.0 };
             let weight: Vec<f64> = weight.iter().map(clean).collect();
-            bound = self.convex.dual_bound(&weight, x, within, &mut w);
+            bound = convex.dual_bound(&weight, x, within, &mut w);
         }
         // No other point is better than `value`.
-        (bound.is_finite()).then(|| sign * bound.min(sign * value))
+        (bound.is_finite()).then(|| bound.min(self.convex.sign * value))
     }
 
     /// The convex method; it ends by `deadline`, whatever `opts.time_limit` says.

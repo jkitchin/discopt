@@ -101,6 +101,7 @@ def _patched_solve(monkeypatch, *, kernel_on: bool, attempt_s: float, model_fn=N
     return seen["time_limit"], calls["spec"]
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_declined_attempt_is_deducted_from_the_default_path_budget(monkeypatch):
     """The wall a declined attempt spent is gone from the caller's budget."""
     forwarded, attempts = _patched_solve(monkeypatch, kernel_on=True, attempt_s=_FAKE_ATTEMPT_S)
@@ -116,6 +117,7 @@ def test_declined_attempt_is_deducted_from_the_default_path_budget(monkeypatch):
     )
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_flag_off_deducts_exactly_zero(monkeypatch):
     """Flag-off must forward the caller's budget bit-identically."""
     forwarded, attempts = _patched_solve(monkeypatch, kernel_on=False, attempt_s=_FAKE_ATTEMPT_S)

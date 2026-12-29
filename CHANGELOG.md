@@ -172,6 +172,21 @@ The release procedure that produces these entries is documented in
 
 ### Changed
 
+- **`node_callback` no longer takes a model away from the Rust solver (#2610).** It sent the model to the older
+  engines: a nonconvex one to the search in Python, a linear one to the MILP engine without its presolve. Now it
+  watches the Rust solver's own search, for linear models, convex ones with integers, declared logic and
+  nonconvex models, and also with `solver="rust"`, which refused it. That search is the same with the callback as
+  without. A few steps before it, such as taking out columns, are still left out with a callback. It is called after each
+  node instead of each batch, and what it gets is for the model as declared, whatever form of it is searched. **For a
+  maximum, `node_callback` now gets `incumbent_obj` and `node_bound` with the sign of the objective on every engine**, like
+  `best_bound`; the searches in Python gave them with the opposite sign. A `UserWarning` says so if a solve ends without a node to report. `solver="bb"`
+  still runs the older engines.
+- **`threads` and `gdp_method` no longer take a model away from the Rust solver (#2610).** `solve(threads=2)`,
+  and `gdp_method="hull"`, `"mbigm"` or `"auto"`, sent the model to the older engines, which do not read
+  `threads` at all. Now the Rust solver takes both: `threads` above 1 is the number of threads of its search of
+  a linear model and of the linear problems under a convex one, and `gdp_method` writes the rows of declared
+  logic. Without them nothing changes. A `threads` that is not a whole number of at least 0 is a `ValueError`;
+  it was ignored. `solver="bb"` still runs the older engines.
 - **More models with an "objective constraint" are solved as convex (#2921).** `min z` with `z == g(x)` and
   `g` convex was already read as `z >= g(x)`. That now also works when the objective uses several such
   variables, and when presolve has given them bounds the equality implies anyway. MINLPLib
@@ -186,6 +201,24 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **A linear model with more than 1,000 integer columns in one row could end without a point (#2610).** `min sum(x)` over
+  `sum(x) >= 1` with 1,001 binaries used up any time limit, and with 5,000 it ran for 36 s at a limit of 15 s: presolve
+  scanned the row for every pair of columns to see that a domination tightens nothing. It reads that off the sums of the
+  row now, with the same reductions, and takes 0.1 s for 5,000 columns. The pass also keeps to the time limit.
+- **A long row inside a disjunct, or a long logical formula, crashed a default solve** with a `RecursionError`:
+  the lowering for the Rust solver ran ahead of the guard for deep expressions (#1808, #2610).
+- **Convex models over variables without bounds lost their proof.** With `log`, `sqrt`, a power, `exp` or an entropy of a sum of
+  such variables the optimum was found and reported as `feasible`, or the solve ran to the limit. Of 300 random models of
+  this kind `Model.solve()` proves 299 in 1 s each, 189 before. A row such as `log(E) <= c` or `sqrt(E) <= c`, which is proved
+  as a row for `E`, now keeps its multiplier too.
+- **An optimum at the end of a function's domain**, as at `u = 0` for `u*log(u)` or `u**1.5`, took a local solve of 3,000
+  iterations and about 2 s. It takes under 100 now. The multipliers are left out there, with a warning: they belong to the
+  domain and to no constraint of the model.
+- **An entropy with a factor before it**, `1.2*x*log(x)`, `x*log(x/3)` or `2*x*log10(x)`, had no lower bound where `x` can be 0, and
+  neither had `x*log(x/s)` where `s` can be 0. The equilibrium of a reformer written with `n*log(n/sum(n))` is now proved as it
+  stands, without a variable for the sum that is kept above 0. `DISCOPT_ENTROPY_FORMS=0` gives the older reading.
+- **`OverflowError` out of `Model.solve()`** for the reciprocal of a variable with a range of about 1e-300, and a `ValueError` with
+  `solver="rust"` where an intermediate value or a propagated bound went past 1e20.
 - **Wrong certificates beside a pole**, on every route. With `x0/u <= 0.7`, `x1/u >= 0.1` and `u = x0 + x1 - 2`, `solver="bb"`
   certified 2.0999998 where the optimum is 4.185714, at a point with `x1/u` near -7e5. `verify_point` gives a row a tolerance
   relative to its slope, and beside a pole that is any number. A row is now held to the values that it takes near
