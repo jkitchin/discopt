@@ -173,7 +173,7 @@ def test_node_callback_fires_with_values_in_the_users_sense(maximize):
 
 
 @pytest.mark.parametrize("maximize", [True, False])
-def test_node_callback_on_the_engine_reports_the_same_payload(monkeypatch, maximize):
+def test_node_callback_on_the_engine_reports_the_same_payload(monkeypatch, python_routes, maximize):
     """Python-MILP-tree retirement: on the Rust engine the callback is fed from the
     driver's batch checkpoint, with the tree's payload in the user's sense: the batch's
     best relaxation (``node_bound`` / ``x_relaxation``) and a dual bound (``best_bound``)
@@ -347,14 +347,14 @@ def test_branching_rule_refused_on_an_lp():
         ("0", "native-milp"),
     ],
 )
-def test_node_callback_on_a_default_milp_runs_the_engine(monkeypatch, crate, route):
+def test_node_callback_on_a_default_milp_runs_the_engine(monkeypatch, request, crate, route):
     """Previously the HiGHS route returned with the callback never called. Now the Rust
     crate's search calls it (#2610), and behind it the Rust engine's batch checkpoint
     (``_milp_node_callback_hook``); never the Python tree."""
     monkeypatch.delenv("DISCOPT_LP_MILP_BACKEND", raising=False)
     highs = _spy(monkeypatch, "_solve_milp_highs")
     if crate == "0":
-        monkeypatch.setenv("DISCOPT_LINEAR_CRATE", "0")
+        request.getfixturevalue("python_routes")  # the engine behind the crate
     seen = []
     ref = _tree_knapsack().solve()
     highs.clear()
