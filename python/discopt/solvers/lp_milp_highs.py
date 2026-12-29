@@ -187,7 +187,7 @@ _LIMIT_STATUSES = ("kTimeLimit", "kIterationLimit", "kSolutionLimit", "kInterrup
 
 from discopt import _timing  # noqa: E402
 from discopt._optional_highs import MissingHighsError as HighsUnavailable  # noqa: E402, F401
-from discopt._optional_highs import run_checked, wrap_callback  # noqa: E402
+from discopt._optional_highs import last_refusal, run_checked, wrap_callback  # noqa: E402
 from discopt.solvers import lp_duplicate_columns as _lp_dup_cols  # noqa: E402
 
 
@@ -3624,6 +3624,10 @@ def _near_integral_infeasible_guard(sf: StdForm, out: HighsOutcome) -> HighsOutc
 #: Largest term ``a_ij * x_j`` that HiGHS's MIP can place on a row: at this size the
 #: distance between two doubles is a tenth of its absolute row tolerance.
 _RESOLVED_TERM = 0.1 * HIGHS_MIP_FEAS_TOL / float(np.finfo(np.float64).eps)
+#: Seconds the in-house engine has at least for :func:`_large_term_infeasible_guard`, and
+#: how many times what HiGHS took, both within the caller's limit.
+_OWN_PROOF_LEAST = 10.0
+_OWN_PROOF_TIMES = 3.0
 
 
 def _large_term_infeasible_guard(
@@ -3639,15 +3643,14 @@ def _large_term_infeasible_guard(
     3,600 small models with a column fixed at up to 1e8 and a factor of up to 3e6 on it:
     11 false ``infeasible``, each with a term above 1e10 at every point of the relaxation.
 
-    The test is one LP: the relaxation with each column held where its terms are at most
-    :data:`_RESOLVED_TERM`, after bound propagation with integer rounding (``x = 1e11 z``
-    leaves a binary ``z`` only 0 there). If that has a point, HiGHS could place one and the
-    label stands. That step is a heuristic and no proof: the relaxation can have a small
-    point where every integer point has a large term that propagation does not see
-    (``x = K w``, ``w >= |2 z - 1|``). On 1,500 random models of that form no label was false.
-    If the box is empty, or the LP does not settle it, the label is declined. No
-    LP is needed where the declared box is inside already, or where propagation empties
-    that box too: then it is not the large terms that leave no point.
+    HiGHS could place every point where the declared box allows no larger term than
+    :data:`_RESOLVED_TERM`, so the label stands there, and where bound propagation with
+    integer rounding empties the box, which needs no HiGHS. Else it stands only if the
+    in-house engine proves the model empty too: its nodes end by a Farkas ray that holds
+    with every row relaxed by its tolerance. Without that proof in its time the label is
+    declined. An LP over the small terms alone cannot replace it: the relaxation can have
+    such a point where every integer point has a large term (``x = K w``,
+    ``w >= |2 z - 1|``).
     """
     if not (out.status == "infeasible" and out.gap_certified):
         return out
@@ -3671,24 +3674,36 @@ def _large_term_infeasible_guard(
     )
     if (lo > hi).any():
         return out
-    lo, hi = np.maximum(lo, -reach), np.minimum(hi, reach)
-    if (lo <= hi).all():
-        lo, hi = _propagated_box(sf, lo, hi, integers=sf.int_idx)
-    if (lo <= hi).all():
-        out.stats["milp/large_term_check_ran"] = 1.0
-        if time_limit is None or time_limit > 0.0:
-            small = solve_lp_std(
-                dataclasses.replace(sf, c=np.zeros(sf.n), obj_const=0.0, xl=lo, xu=hi),
-                time_limit=time_limit,
-            )
-            if small.status in ("optimal", "feasible"):
-                return out
+    left = max(_OWN_PROOF_LEAST, _OWN_PROOF_TIMES * out.wall_time)
+    if time_limit is not None:
+        left = min(left, time_limit)
+    out.stats["milp/large_term_check_ran"] = 1.0
+    if left > 0.0 and _in_house_infeasible(sf, left):
+        return out
     why = (
-        f"no point of the relaxation is known whose row terms are all below "
-        f"{_RESOLVED_TERM:.2g}, and HiGHS's row tolerance is less than the rounding of "
-        "larger ones"
+        f"a point may have a row term above {_RESOLVED_TERM:.2g}, whose rounding is more "
+        "than HiGHS's row tolerance, and the in-house engine did not prove the model empty"
     )
     return _decline_infeasible_label(out, why, "large_term")
+
+
+def _in_house_infeasible(sf: StdForm, time_limit: float) -> bool:
+    """Whether the Rust MILP engine proves within ``time_limit`` that ``sf`` has no point."""
+    from discopt.solvers import SolveStatus
+    from discopt.solvers.milp_simplex import solve_milp
+
+    integrality = np.zeros(sf.n)
+    integrality[sf.int_idx] = 1.0
+    found = solve_milp(
+        np.zeros(sf.n),
+        A_eq=sf.A,
+        b_eq=sf.b,
+        bounds=list(zip(sf.xl.tolist(), sf.xu.tolist())),
+        integrality=integrality,
+        time_limit=time_limit,
+        max_improving_sols=1,
+    )
+    return found.status == SolveStatus.INFEASIBLE
 
 
 def _infeasible_guards(sf: StdForm, out: HighsOutcome, time_limit: Optional[float]) -> HighsOutcome:
@@ -5234,10 +5249,9 @@ def _solve_milp_std(
     stats["lp/iters"] = float(iters)
     stats["lp/driver_nodes"] = float(nodes)
     if finished and run_st == highspy.HighsStatus.kError:
+        failure = last_refusal(h) or f"HiGHS run() error ({name})"
         return done(
-            HighsOutcome(
-                "error", message=f"HiGHS run() error ({name})", highs_status=name, node_count=nodes
-            )
+            HighsOutcome("error", message=failure, highs_status=name, node_count=max(nodes, 0))
         )
 
     x = None

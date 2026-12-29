@@ -156,11 +156,11 @@ const INTEGRAL_TOL: f64 = 1e-12;
 /// residual, and be dropped, when it is at most this fraction of the summed
 /// magnitudes that produced it: SCIP drops an aggregated coefficient that
 /// `SCIPisZero` (`numerics/epsilon`, absolute 1e-9); this is the relative,
-/// round-off-sized form of the same rule. It is one only if it is round-off, or
-/// moves the row by no more than [`RESIDUAL_ROOM`]: `3e12 - 2` less `3e12` is `-2`.
+/// round-off-sized form of the same rule. It is one only if it moves the row by no
+/// more than [`RESIDUAL_ROOM`]: `3e12 - 2` less `3e12` is `-2`.
 const CANCEL_REL: f64 = 1e-12;
-/// Most that a dropped coefficient may move its row by when that is not round-off,
-/// below the absolute feasibility tolerance (1e-6) whatever the row's scale.
+/// Most that a dropped coefficient, or what a constant lost, may move its row by: below
+/// the absolute feasibility tolerance (1e-6) whatever the row's scale.
 const RESIDUAL_ROOM: f64 = 1e-7;
 /// Why a pass whose rows would have a factor that is no floating-point number is not made.
 const ROUNDED: &str = "a merged factor would be rounded";
@@ -439,8 +439,11 @@ pub fn substitute_variables_with(
         }
         let mut rterms: Vec<(usize, f64)> =
             (merged.iter().map(|(root, p)| (*root, p.factor()))).collect();
-        let r = c.rhs - lhs_const.number();
-        if !r.is_finite() || !row_max.is_finite() {
+        // Taken off before the sum is rounded, as in [`cancelled_row`].
+        lhs_const.add(-1.0, c.rhs);
+        let r = -lhs_const.number();
+        let lost = lhs_const.unwritable() && lhs_const.exact.lo.abs() > RESIDUAL_ROOM;
+        if !r.is_finite() || !row_max.is_finite() || lost {
             stats.pivots_rejected += 1;
             continue;
         }
@@ -1703,8 +1706,9 @@ struct CleanRow {
     residuals: usize,
     /// With no terms left: whether the constant relation `0 sense rhs` holds.
     satisfied: bool,
-    /// A factor of whole numbers is no floating-point number, and what rounding takes
-    /// from it may move the row: `2^53·x + y` at `y = x`. There is no such row to write.
+    /// A factor of whole numbers, or their constant, is no floating-point number, and what
+    /// rounding takes from it may move the row: `2^53·x + y` at `y = x`. Or a factor is
+    /// round-off that matters. There is no such row to write.
     rounded: bool,
 }
 
@@ -1714,7 +1718,9 @@ struct CleanRow {
 /// `b = 0.95·a`, `c = 0.05·a` substituted became `(1 - 0.95 - 0.05)·a == 0`,
 /// i.e. `4.2e-17·a == 0`, which FBBT read, exactly, as `a = 0`, cutting off
 /// every feasible point. Such a residual is what the decimal numbers leave open
-/// ([`Parts::open`]), and is dropped; points are verified on the original.
+/// ([`Parts::open`]), and is dropped; points are verified on the original. Where the
+/// column has no bounds the row could move with it, so the pass is not made: it is as
+/// wrong to read the residual as it is to drop it. None of 1549 MINLPLib models has one.
 ///
 /// `(3e12 - 2)·x - 3e12·y - 2·z <= -3.5` at `y = x` has the same ratio and is
 /// `-2·x - 2·z <= -3.5`: with the term dropped as one, `min z` was certified a
@@ -1765,7 +1771,11 @@ fn cancelled_row(
     let mut residuals = 0usize;
     // Whether the parts lose digits when they are added up as written.
     let mut lossy = constant.cancels();
-    let mut rounded = false;
+    let tol = FEAS_TOL * (1.0 + constant.size.max(c.rhs.abs()));
+    // Taken off before the sum is rounded: `2^53 - (2^53 + 3)` is not -4.
+    constant.add(-1.0, c.rhs);
+    lossy |= constant.rounds() > RESIDUAL_ROOM;
+    let mut rounded = constant.unwritable() && constant.exact.lo.abs() > RESIDUAL_ROOM;
     let mut terms: Vec<(usize, f64)> = Vec::with_capacity(acc.len());
     for (b, parts) in acc {
         let a = parts.factor();
@@ -1779,11 +1789,11 @@ fn cancelled_row(
             let reach = finite_reach(v.lb[0].max(lb[b]), v.ub[0].min(ub[b]));
             by != 0.0 && reach.is_none_or(|r| by.abs() * r > RESIDUAL_ROOM)
         };
-        if a.abs() <= CANCEL_REL * parts.size && (a.abs() <= parts.open() || !matters(a)) {
+        if a.abs() <= CANCEL_REL * parts.size && !matters(a) {
             residuals += 1;
             continue;
         }
-        rounded |= parts.unwritable() && matters(parts.exact.lo);
+        rounded |= a.abs() <= parts.open() || parts.unwritable() && matters(parts.exact.lo);
         // Survivors are renumbered by `block_map`; `linear_expr` takes old ids.
         debug_assert!(block_map[b].is_some(), "a resolved term must be a survivor");
         terms.push((b, a));
@@ -1794,8 +1804,7 @@ fn cancelled_row(
     if residuals == 0 && !lossy && !rounded && !terms.is_empty() {
         return None;
     }
-    let rhs = c.rhs - constant.number();
-    let tol = FEAS_TOL * (1.0 + constant.size.max(c.rhs.abs()));
+    let rhs = -constant.number();
     let satisfied = match c.sense {
         ConstraintSense::Eq => rhs.abs() <= tol,
         ConstraintSense::Le => rhs >= -tol,
@@ -3070,6 +3079,99 @@ mod tests {
         // Where the column stays at 0, nothing is lost.
         let (_, _, st) = linked([big, 1.0, -2.0], 5.0, 0.0);
         assert_eq!((st.aborted, st.variables_eliminated), (None, 1));
+    }
+
+    /// `2^53·x + 3·y + z <= rhs` with `x = y = 1` by their bounds, or by rows of their own.
+    fn constant_of_whole_numbers(rhs: f64, small: f64) -> (Vec<(usize, f64)>, f64, Option<String>) {
+        let mut arena = ExprArena::new();
+        let vars = ["x", "y", "z"];
+        let ids: Vec<ExprId> = (0..3).map(|k| scalar_var(&mut arena, vars[k], k)).collect();
+        let sum = [(2f64.powi(53), ids[0]), (small, ids[1]), (1.0, ids[2])];
+        let mut constraints = vec![row(&mut arena, &sum, ConstraintSense::Le, rhs)];
+        for &v in &ids[..2] {
+            constraints.push(row(&mut arena, &[(1.0, v)], ConstraintSense::Eq, 1.0));
+        }
+        let m = ModelRepr {
+            objective: lin(&mut arena, &[(-1.0, ids[2])]),
+            arena,
+            objective_sense: ObjectiveSense::Minimize,
+            constraints,
+            variables: finalize(
+                vars.iter()
+                    .map(|v| vinfo(v, -50.0, 50.0, VarType::Continuous))
+                    .collect(),
+            ),
+            n_vars: 3,
+        };
+        let (red, st) = substitute_variables(&m);
+        let (l2b, _, _) = scalar_leaf_maps(&red);
+        let left = linear_row(&red, &red.constraints[0], &l2b).expect("a linear row");
+        (
+            left.terms,
+            red.constraints[0].rhs - left.constant,
+            st.aborted,
+        )
+    }
+
+    #[test]
+    fn a_constant_is_taken_off_before_it_is_rounded() {
+        let big = 2f64.powi(53);
+        for small in [1.0, 3.0, 5.0] {
+            // `2^53 + 3` is no floating-point number: rounded first, this was `z <= -4`.
+            let (terms, rhs, aborted) = constant_of_whole_numbers(big, small);
+            assert_eq!((terms, rhs, aborted), (vec![(0, 1.0)], -small, None));
+        }
+        // What is left cannot be written either.
+        let (terms, _, aborted) = constant_of_whole_numbers(-big, 3.0);
+        assert_eq!((terms.len(), aborted.as_deref()), (3, Some(ROUNDED)));
+    }
+
+    /// An equality that fixes a column by such a constant: `2^53·x + 3·y + z == 2^53`.
+    #[test]
+    fn a_column_is_fixed_at_the_exact_difference() {
+        let mut arena = ExprArena::new();
+        let ids: Vec<ExprId> = (0..3)
+            .map(|k| scalar_var(&mut arena, ["x", "y", "z"][k], k))
+            .collect();
+        let big = 2f64.powi(53);
+        let mut constraints: Vec<ConstraintRepr> = ids[..2]
+            .iter()
+            .map(|&v| row(&mut arena, &[(1.0, v)], ConstraintSense::Eq, 1.0))
+            .collect();
+        let sum = [(big, ids[0]), (3.0, ids[1]), (big, ids[2])];
+        constraints.push(row(&mut arena, &sum, ConstraintSense::Eq, 3.0));
+        let m = ModelRepr {
+            objective: lin(&mut arena, &[(1.0, ids[2])]),
+            arena,
+            objective_sense: ObjectiveSense::Minimize,
+            constraints,
+            variables: finalize(vec![
+                vinfo("x", -50.0, 50.0, VarType::Continuous),
+                vinfo("y", -50.0, 50.0, VarType::Continuous),
+                vinfo("z", -50.0, 50.0, VarType::Continuous),
+            ]),
+            n_vars: 3,
+        };
+        let (_, st) = substitute_variables(&m);
+        let z = st.records.iter().find(|r| r.eliminated_block == 2);
+        assert_eq!(z.expect("z is fixed").def, SubstDef::Fixed(-1.0));
+    }
+
+    /// The balance of [`splitter_model`] without a bound on `a`: `4.2e-17·a` may be anything.
+    #[test]
+    fn a_residual_on_a_column_without_bounds_stops_the_pass() {
+        let mut m = splitter_model(true, 1.0);
+        for v in &mut m.variables[..3] {
+            v.ub[0] = 1e20;
+        }
+        let (_, st) = substitute_variables(&m);
+        assert_eq!(st.aborted.as_deref(), Some(ROUNDED), "{st:?}");
+        // One of 1e9 cannot move the row by more than its tolerance.
+        for v in &mut m.variables[..3] {
+            v.ub[0] = 1e9;
+        }
+        let (_, st) = substitute_variables(&m);
+        assert_eq!((st.aborted, st.residuals_dropped), (None, 1));
     }
 
     #[test]

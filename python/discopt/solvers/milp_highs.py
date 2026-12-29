@@ -909,7 +909,7 @@ def _solve_milp_once(
         # validates it itself -- but it must not pass unnoticed either.
         h.setSolution(sol)
 
-    run_highs(h)  # #2766: charged to the ``highs`` timing bucket
+    run_highs(h, mip=True)  # #2766: charged to the ``highs`` timing bucket
     wall = time.time() - t0
 
     model_status = h.getModelStatus()
@@ -2051,7 +2051,9 @@ def solve_milp_with_lazy_cuts(
         nodes += int(info.mip_node_count)
         iters += int(info.simplex_iteration_count)
         raw_bound = float(info.mip_dual_bound)
-        if np.isfinite(raw_bound):
+        # A run that failed claims nothing: ``mip_dual_bound`` is then a stale 0.0 (#1759).
+        failed = _status_map(highspy).get(h.getModelStatus()) in (None, SolveStatus.ERROR)
+        if np.isfinite(raw_bound) and not failed:
             bound = raw_bound if bound is None else max(bound, raw_bound)
 
         if stop[0]:

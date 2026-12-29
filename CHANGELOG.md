@@ -239,6 +239,21 @@ The release procedure that produces these entries is documented in
 - **A primal simplex that cycled ran to its iteration limit.** On linear programs whose reduced costs are rounding noise, one
   loop took 50,000 pivots over 14 vertices; it now stops when it keeps coming back to one of them. Two such programs take 0.8 s
   and 1.3 s where they took 7.9 s and 38 s, with the same optimum. `DISCOPT_LP_PRIMAL_CYCLE_STOP=0` gives the old behaviour.
+- **Linear programs in which every column left has a tiny pivot.** The primal simplex factorized the basis again, and looked at all
+  of these columns again, for each pivot. One factorization serves them now. The disjunctive bound of `ex1252` takes 13,000
+  where it took 171,000, and about 25% less time.
+- **A badly scaled integer QP ended `Model.solve()` with a `RuntimeError`.** The search in Python took a point that is integral only
+  within the tolerance for the end of a node, and found no true one beside it, as under `x <= 1e7*z`. It now splits such a node, and
+  one that it cannot split leaves the result without a proof. Of 600 random models 6 crashed, and none does now.
+- **HiGHS 1.16.1 can crash the Python process.** Its MIP solver scales a row with a wide range of coefficients to entries of 1e15 and
+  more, and then ends in a segmentation fault or in a false `infeasible`. discopt checks the scaled matrix first and ends such a solve
+  with an error that names the cause. Only the opt-in HiGHS engine is concerned, not the default one. Of 5,600 random models
+  31 crashed; all are caught, and 50 others are refused too.
+- **A solve no longer depends on a pause of the machine at its start.** Two of the steps that look for a first point ended after half
+  a second by the clock, so a machine that stood still for that long found another point, or none. They now end after a fixed
+  amount of work.
+- **A constant of 2**53 and more in a constraint.** With `x = y = 1`, `2**53*x + 3*y + z <= 2**53` became `z <= -4` in the presolve of
+  the Rust solver, for `2**53 + 3` was rounded before the right-hand side was taken off. It is `z <= -3`.
 - **Large like terms that cancel no longer take a small one with them.** Terms that become alike only when a column is
   substituted were added up in floating point: `-2*x*y + 2**60*x - 2*z - 2**60*x <= -3.5` with `y` fixed at 1, or
   `(3e12 - 2)*x - 3e12*y - 2*z <= -3.5` with `y == x`, lost `-2*x`, and the default solve and `solver="rust"` certified an
@@ -246,7 +261,7 @@ The release procedure that produces these entries is documented in
   is. The `.nl` writers lost such a term too, also where the sum is written in one row.
 - **A feasible model with terms of 1e10 and more was certified `infeasible`.** HiGHS holds the rows of a mixed-integer model to an
   absolute 1e-6, less than the rounding of such terms, so it refuses each point and answers that there is none. Its answer
-  now counts only where the model could have a point with smaller terms. The Rust engine took a slack past 1e20 for a contradiction.
+  now counts only where no term can be that large, or where discopt's own engine proves it too. The Rust engine took a slack past 1e20 for a contradiction.
   Of 3,600 random models with such terms 11 were wrong with HiGHS, 8 of them on the default route too; none is now, nor of 5,000 others.
 - **MPS, LP and GAMS files had 15 digits of each number**, so `0.1 + 0.2` came back as `0.3`, and an MPS file fixed a
   variable whose bounds are close for their size: `[1000000, 1000005]` became `1000000`. They have all digits now, and the

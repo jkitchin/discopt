@@ -44,7 +44,9 @@ use crate::expr::{ConstraintSense, ExprId, ModelRepr, ObjectiveSense, VarType};
 use crate::lp::simplex::dual::{kernel_dse_exact_start, kernel_perturb_first_default};
 use crate::lp::simplex::SimplexOptions;
 use crate::presolve::extract_linear_rows;
-use crate::presolve::fbbt::{any_empty_beyond, fbbt_from_until, fbbt_until, Interval};
+use crate::presolve::fbbt::{
+    any_empty_beyond, fbbt_from_until, fbbt_until, nodes_visited, Interval,
+};
 use crate::presolve::nl_dive::{nl_dive, NlDiveOptions};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -96,10 +98,13 @@ const NODE: u64 = 30_000;
 const NODE_SIZE: u64 = 75;
 const ITERATION: u64 = 20_000;
 const ITERATION_SIZE: u64 = 100;
-/// Time fixing the integers for one local solve may take, and the propagation sweeps
-/// after each batch of them.
-const FIX_MAX: Duration = Duration::from_millis(500);
+/// Work of fixing the integers for one local solve, the propagation sweeps after each batch of
+/// them, and what these are per node of an expression they evaluate, and per node of the model
+/// for each batch: 170 ns on the 18 of 75 models where it takes longest, by a factor of 0.7 to
+/// 1.6. By the clock, a machine that stood still for half a second lost the point.
+const FIX_WORK: u64 = SECOND;
 const FIX_SWEEPS: usize = 3;
+const FIX_NODE: u64 = 17;
 /// Time, and share of the time limit, to look for a first point where the search has
 /// none after `HUNT_AFTER` of its time, or `HUNT_AT` if that is sooner. Looking before
 /// the search costs the models that find one in it (§261).
@@ -190,10 +195,10 @@ const PLUNGE_GAP: f64 = 1e-3;
 const PLUNGE_QUOT: f64 = 0.25;
 /// Local solves of a continuous model from points spread over its box.
 const MAX_STARTS: usize = 20;
-/// The iterations and the time for them before the search, where the middle of the box led to
-/// no point.
+/// The iterations and the work of them before the search, where the middle of the box led to
+/// no point, and their share of the time.
 const FEW_STARTS_ITERATIONS: usize = 300;
-const FEW_STARTS_MAX: Duration = Duration::from_millis(500);
+const FEW_STARTS_WORK: u64 = SECOND / 2;
 const FEW_STARTS_SHARE: f64 = 0.1;
 
 /// How long one call of a [`LocalSolver`] may take.
@@ -1920,7 +1925,7 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
                 self.room = false;
                 let (lo, hi) = (self.lo.clone(), self.hi.clone());
                 let end = self.few_starts_end();
-                self.starts_within((&lo, &hi), end, FEW_STARTS_ITERATIONS, points)
+                self.starts_within((&lo, &hi), end, self.few_starts(), points)
             });
         }
         let now = Instant::now();
@@ -1950,7 +1955,7 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
         for j in (0..fixed.len()).filter(|&j| self.integer[j]) {
             (lo[j], hi[j]) = (fixed[j], fixed[j]);
         }
-        self.starts_within((&lo, &hi), end, FEW_STARTS_ITERATIONS, points)
+        self.starts_within((&lo, &hi), end, self.few_starts(), points)
     }
 
     /// The value of a point by a short solve of a model with complementarity rows as it is:
@@ -1994,11 +1999,16 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
     /// point, so one now is worth more than one the search finds later.
     fn few_starts_end(&self) -> Instant {
         let now = Instant::now();
-        let time = self.deadline.map_or(FEW_STARTS_MAX, |d| {
+        let time = self.deadline.map_or(LOCAL_CALL_MAX, |d| {
             let left = d.saturating_duration_since(now);
-            FEW_STARTS_MAX.min(left.mul_f64(FEW_STARTS_SHARE))
+            LOCAL_CALL_MAX.min(left.mul_f64(FEW_STARTS_SHARE))
         });
         now + time
+    }
+
+    /// Their iterations.
+    fn few_starts(&self) -> usize {
+        FEW_STARTS_ITERATIONS.min((FEW_STARTS_WORK / self.iteration()) as usize)
     }
 
     /// Before the search: complete the caller's `start`, NaN where it says nothing.
@@ -2223,7 +2233,7 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
     /// Fix every integer near `x`, the ones closest to an integer first, letting each
     /// batch's bound propagation move the rest. A batch that empties the box is undone
     /// and halved; a single integer that does is tried on its other side. `None` when
-    /// both sides fail or the time is up.
+    /// both sides fail, or [`FIX_WORK`] or the time is up.
     fn fix_integers(&self, x: &[f64], deadline: Instant) -> Option<Vec<f64>> {
         let vars = &self.model.variables;
         // Propagation works on whole variables; `.nl` models have one entry each.
@@ -2267,10 +2277,13 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
             (!any_empty_beyond(&to, CROSSED_TOL)).then_some(to)
         };
         let (mut done, mut size) = (0, order.len());
+        let (before, mut nodes) = (nodes_visited(), 0);
         while done < order.len() {
-            if crate::clock::past(deadline) {
+            let seen = nodes_visited().wrapping_sub(before) + nodes;
+            if seen * FIX_NODE >= FIX_WORK || crate::clock::past(deadline) {
                 return None;
             }
+            nodes += self.size;
             let batch = &order[done..(done + size).min(order.len())];
             let fixed: Option<Vec<(usize, f64)>> =
                 batch.iter().map(|&j| Some((j, value(j, &at)?))).collect();
@@ -2346,7 +2359,7 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
             return taken;
         }
         let from = taken.as_ref().map_or(x, |(_, x)| x);
-        let Some(x0) = self.fix_integers(from, now + effort.time.min(FIX_MAX)) else {
+        let Some(x0) = self.fix_integers(from, now + effort.time.min(LOCAL_CALL_MAX)) else {
             self.charge(now, before, taken.is_some());
             return taken;
         };
@@ -3703,6 +3716,49 @@ mod tests {
             }
             assert_eq!(worker.asked, expected);
         }
+    }
+
+    /// How many solves there are before the search is not a matter of how fast they are. By the
+    /// clock, a machine that stood still for half a second had another first point.
+    #[test]
+    fn the_few_starts_end_by_work_not_by_time() {
+        let m = load("ex7_3_1");
+        let run = |pause: u64, size: u64| {
+            let mut points = Points {
+                check: PointCheck::new(&m).unwrap(),
+                best: None,
+                tidy: None,
+                count: 0,
+                sign: 1.0,
+                offset: 0.0,
+                judge: None,
+                first: None,
+                gap: (1e-4, 1e-6),
+            };
+            let mut worker = Worker::new(20, Duration::from_millis(pause));
+            let mut search = LocalSearch::new(&m, &mut worker, root_box(&m, None).unwrap(), None);
+            search.size = size;
+            assert!(search.first_point(&mut points).is_none());
+            worker.asked.len()
+        };
+        assert_eq!(run(0, 100), 1 + FEW_STARTS_ITERATIONS / 20);
+        assert_eq!(run(50, 100), run(0, 100));
+        // A large model has fewer.
+        assert_eq!(run(0, 10_000), 1 + 3);
+    }
+
+    #[test]
+    fn fixing_the_integers_ends_by_its_work() {
+        let m = load("tspn08");
+        let (lo, hi) = root_box(&m, None).unwrap();
+        let x: Vec<f64> = lo.iter().zip(&hi).map(|(l, h)| 0.5 * (l + h)).collect();
+        let mut worker = Worker::new(20, Duration::ZERO);
+        let mut search = LocalSearch::new(&m, &mut worker, (lo, hi), None);
+        let far = Instant::now() + Duration::from_secs(3600);
+        assert!(search.fix_integers(&x, far).is_some());
+        assert!(search.fix_integers(&x, Instant::now()).is_none());
+        search.size = FIX_WORK / FIX_NODE + 1; // one batch
+        assert!(search.fix_integers(&x, far).is_none());
     }
 
     /// A call has less than its iterations where each of them is much work, but enough to find

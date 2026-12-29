@@ -188,8 +188,11 @@ fn answer(s: &Solution) -> String {
     )
 }
 
-/// Solve `m` with and without one who listens; what was heard.
+/// Solve `m` with and without one who listens; what was heard. The solver's time stands still:
+/// some of its searches begin after so many seconds, and a machine that pauses in one of the
+/// two solves would make them differ.
 fn same(name: &str, m: &ModelRepr) -> Vec<Heard> {
+    let _still = discopt_core::clock::still();
     let opts = SolveOptions {
         max_nodes: 300,
         ..SolveOptions::default()

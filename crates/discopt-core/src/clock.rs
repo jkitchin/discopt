@@ -14,16 +14,18 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-thread_local! {
-    /// Nanoseconds for which this solve was held, shared by its threads.
-    static HELD: RefCell<Option<Arc<AtomicU64>>> = const { RefCell::new(None) };
+/// How the time of a solve differs from the wall clock's.
+#[derive(Debug, Default)]
+struct Held {
+    /// Nanoseconds for which it was held.
+    nanos: AtomicU64,
+    /// Where it stands still.
+    still: Option<std::time::Instant>,
 }
 
-fn held() -> Duration {
-    HELD.with_borrow(|h| match h {
-        Some(h) => Duration::from_nanos(h.load(Ordering::Relaxed)),
-        None => Duration::ZERO,
-    })
+thread_local! {
+    /// Shared by the threads of a solve.
+    static HELD: RefCell<Option<Arc<Held>>> = const { RefCell::new(None) };
 }
 
 /// A moment in the solver's time: [`std::time::Instant`] without what a debugger held.
@@ -34,7 +36,11 @@ impl Instant {
     /// This moment.
     pub fn now() -> Self {
         let now = std::time::Instant::now();
-        Instant(now.checked_sub(held()).unwrap_or(now))
+        Instant(HELD.with_borrow(|h| {
+            let Some(h) = h else { return now };
+            let held = Duration::from_nanos(h.nanos.load(Ordering::Relaxed));
+            h.still.or(now.checked_sub(held)).unwrap_or(now)
+        }))
     }
 
     /// The time since.
@@ -97,11 +103,22 @@ impl Sub for Instant {
 
 /// Ends what [`holdable`] began. Time goes on where the wall clock is.
 #[must_use = "time can be held only while this lives"]
-pub struct Holdable(Option<Arc<AtomicU64>>);
+pub struct Holdable(Option<Arc<Held>>);
 
 /// Let this thread, and those it starts, [`hold`] the solver's time.
 pub fn holdable() -> Holdable {
-    Holdable(HELD.replace(Some(Arc::new(AtomicU64::new(0)))))
+    Holdable(HELD.replace(Some(Arc::default())))
+}
+
+/// Have the solver's time stand still on this thread and those it starts. What a search does
+/// is then the same however slow the machine is, so two of them can be compared. For tests:
+/// a time limit would never be reached.
+pub fn still() -> Holdable {
+    let held = Held {
+        still: Some(std::time::Instant::now()),
+        ..Held::default()
+    };
+    Holdable(HELD.replace(Some(Arc::new(held))))
 }
 
 impl Drop for Holdable {
@@ -117,7 +134,7 @@ pub fn hold<T>(f: impl FnOnce() -> T) -> T {
     let took = u64::try_from(from.elapsed().as_nanos()).unwrap_or(u64::MAX);
     HELD.with_borrow(|h| {
         if let Some(h) = h {
-            h.fetch_add(took, Ordering::Relaxed);
+            h.nanos.fetch_add(took, Ordering::Relaxed);
         }
     });
     out
@@ -194,7 +211,7 @@ pub fn stopped() -> bool {
 #[derive(Clone, Debug)]
 pub struct Watched {
     flag: Option<Arc<AtomicBool>>,
-    held: Option<Arc<AtomicU64>>,
+    held: Option<Arc<Held>>,
     stop: Option<Arc<AtomicBool>>,
 }
 
@@ -307,6 +324,22 @@ mod tests {
         assert!(there.duration_since(start) < nap / 2 && start.elapsed() < nap / 2);
         drop(whole);
         assert!(start.elapsed() >= 2 * nap);
+    }
+
+    #[test]
+    fn time_can_stand_still() {
+        let nap = Duration::from_millis(40);
+        let still = still();
+        let start = Instant::now();
+        std::thread::sleep(nap);
+        let same = watched();
+        let there = std::thread::spawn(move || {
+            let _same = same.watch();
+            Instant::now()
+        });
+        assert!(there.join().unwrap() == start && Instant::now() == start);
+        drop(still);
+        assert!(start.elapsed() >= nap);
     }
 
     #[test]

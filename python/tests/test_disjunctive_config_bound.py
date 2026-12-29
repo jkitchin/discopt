@@ -151,11 +151,13 @@ def test_ex1252_spatial_recursion_clears_721_bar(monkeypatch):
     breaks the ~48k plateau — the original #721 acceptance bar ("global dual
     climbs materially above ~48k") — with no incumbent and no tree.
 
-    Measured 63080 at a 120-leaf budget (48-leaf behavior is byte-identical to
-    Stage 2: counts are still splittable there, so the spatial extension only
-    engages deeper).
+    Measured 63080 at a 120-leaf budget, 56141 at 90, 54311 at 75 and 46076 at 60
+    (48-leaf behavior is byte-identical to Stage 2: counts are still splittable
+    there, so the spatial extension only engages deeper). The bound never falls with
+    more leaves, so to clear the same bar with 80 of them asks for no less than with
+    120, in two thirds of the time.
     """
-    budget, deadline_s = 120, 1500.0
+    budget, deadline_s = 80, 1500.0
     r = _reformed(monkeypatch)
     lb, ub = flat_variable_bounds(r)
     res = compute_disjunctive_config_bound(
