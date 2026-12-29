@@ -4783,9 +4783,12 @@ fn try_central_rounding(
     }
     let _t = crate::profile::Timer::new(crate::profile::Phase::CentralRounding);
     crate::profile::incr(crate::profile::Ctr::CentralRoundingRuns);
-    let local = deadline.map(|d| {
-        let left = d.saturating_duration_since(crate::clock::Instant::now());
-        crate::clock::Instant::now() + left.mul_f64(CENTRAL_ROUNDING_TIME_SHARE)
+    let local = deadline.map(|d| match crate::clock::is_deterministic() {
+        true => d, // a share (role 2): under `determine` it ends on its iterations
+        false => {
+            let left = d.saturating_duration_since(crate::clock::Instant::now());
+            crate::clock::Instant::now() + left.mul_f64(CENTRAL_ROUNDING_TIME_SHARE)
+        }
     });
     let center = crate::lp::analytic_center::analytic_center(
         &base.csc,
@@ -4936,9 +4939,12 @@ fn try_feasibility_pump(
     seed: u64,
 ) -> Option<(Vec<f64>, f64)> {
     crate::profile::incr(crate::profile::Ctr::FeasPumpRuns);
-    let local = deadline.map(|d| {
-        let left = d.saturating_duration_since(crate::clock::Instant::now());
-        crate::clock::Instant::now() + left.mul_f64(FEASIBILITY_PUMP_TIME_SHARE)
+    let local = deadline.map(|d| match crate::clock::is_deterministic() {
+        true => d, // a share (role 2): under `determine` it ends on its rounds
+        false => {
+            let left = d.saturating_duration_since(crate::clock::Instant::now());
+            crate::clock::Instant::now() + left.mul_f64(FEASIBILITY_PUMP_TIME_SHARE)
+        }
     });
     let feastol = opts.simplex.tol.max(1e-6);
     let ints: Vec<usize> = (0..ns).filter(|&j| is_int[j]).collect();
@@ -5247,7 +5253,10 @@ fn fix_and_complete(
         if left.is_zero() {
             return Err(FixFail::NoTime);
         }
-        simplex.deadline = Some(crate::clock::Instant::now() + left.mul_f64(0.25));
+        simplex.deadline = Some(match crate::clock::is_deterministic() {
+            true => d, // a share (role 2): under `determine` the LP ends on its iterations
+            false => crate::clock::Instant::now() + left.mul_f64(0.25),
+        });
     }
     // HiGHS `tryRoundedPoint`: the completion LP gets `max(10000, 2 *
     // firstrootlpiters)` iterations and, when fewer than a fifth of the columns are
@@ -8754,6 +8763,10 @@ fn solve_milp_node_hooked_at(
 /// fewer automorphisms; it never adds an unverified one.
 fn symmetry_detection_budget(time_limit_s: Option<f64>) -> std::time::Duration {
     let cap = SYMMETRY_DETECTION_CAP;
+    if crate::clock::is_deterministic() {
+        // A cap (role 2): under `determine` detection ends on its tries and rounds.
+        return crate::clock::budget(cap);
+    }
     match time_limit_s {
         Some(t) if t.is_finite() && t >= 0.0 => cap.min(std::time::Duration::from_secs_f64(t)),
         _ => cap,
@@ -8873,7 +8886,8 @@ fn solve_milp_node_search_sym(
             [dc, dl, du, db],
             [is_int, implied.clone()],
             want,
-            (SYMMETRY_DETECTION_CAP, solve_end),
+            // A cap (role 2), read here: the detection may run on a thread of the tree.
+            (crate::clock::budget(SYMMETRY_DETECTION_CAP), solve_end),
         )
     };
     if !lex && !orb && !choose {
@@ -11899,9 +11913,12 @@ fn probed_box(
 ) -> Option<(Vec<f64>, Vec<f64>)> {
     let (col_ptr, row_idx, vals) = csc.raw();
     let t0 = crate::clock::Instant::now();
+    // A share (role 2): under `determine` the probe ends on its count of probes.
     let late = || {
-        opts.time_limit_s
-            .is_some_and(|t| t0.elapsed().as_secs_f64() >= NOISE_PROBE_TIME_SHARE * t)
+        !crate::clock::is_deterministic()
+            && opts
+                .time_limit_s
+                .is_some_and(|t| t0.elapsed().as_secs_f64() >= NOISE_PROBE_TIME_SHARE * t)
     };
     let first = fbbt_rows(csc, m, n, l, u, b, is_int, opts.simplex.tol);
     if first.infeasible {

@@ -483,6 +483,7 @@ class TestDefinedVariablesV2:
 
 
 @pytest.mark.unit
+@pytest.mark.usefixtures("other_routes")  # the detector is on the Python routes
 def test_full_space_solves_like_the_per_neuron_build(monkeypatch):
     """With the flag on, the two builds of one tanh net run the same search."""
     monkeypatch.setenv("DISCOPT_DEFINED_VARS", "1")

@@ -158,7 +158,8 @@ impl Master<'_, '_> {
         let share = (self.deadline).map(|_| self.left().mul_f64(share));
         let limits = Limits {
             nodes: opts.max_nodes,
-            end: share.map(|t| Instant::now() + t),
+            // A share (role 2): under `determine` the rounds end on their nodes and repeats.
+            end: share.map(|t| crate::clock::stage_end(Instant::now() + t)),
         };
         let found = self.rounds(opts, f64::NEG_INFINITY, 0, &limits);
         self.lock().forget(grid);
@@ -196,7 +197,10 @@ impl Master<'_, '_> {
             let end = limits.end?;
             Some(end.saturating_duration_since(Instant::now()))
         };
-        let reserve = left().unwrap_or(Duration::ZERO).mul_f64(RESERVE);
+        let reserve = match crate::clock::is_deterministic() {
+            true => Duration::ZERO, // a share (role 2); the deadline is the caller's
+            false => left().unwrap_or(Duration::ZERO).mul_f64(RESERVE),
+        };
         let (terms, all) = match self.convex.engine_terms() {
             Some((terms, all)) => (Some(Arc::new(terms)), all),
             None => (None, false),

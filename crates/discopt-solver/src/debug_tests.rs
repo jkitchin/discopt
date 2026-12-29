@@ -192,7 +192,7 @@ fn answer(s: &Solution) -> String {
 /// some of its searches begin after so many seconds, and a machine that pauses in one of the
 /// two solves would make them differ.
 fn same(name: &str, m: &ModelRepr) -> Vec<Heard> {
-    let _still = discopt_core::clock::still();
+    let _still = discopt_core::clock::hasten(0.0);
     let opts = SolveOptions {
         max_nodes: 300,
         ..SolveOptions::default()

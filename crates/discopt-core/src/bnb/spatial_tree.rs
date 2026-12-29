@@ -2693,8 +2693,12 @@ fn solve_tree(
         if config.pseudocost_branching && frac_int.is_some() {
             let search_time = || t_tree_start.elapsed().saturating_sub(mip_cut_time);
             // Strong branching amortises only over a long tree: see
-            // `strong_branching_affordable`.
+            // `strong_branching_affordable`. Under `clock::determine` it is affordable in
+            // every tree, the short ones a search runs near its best point included, whose
+            // configs do not set `deterministic` (#2610: a clock 40x as slow changed
+            // tspn08's objective in its last bits through such a tree).
             let affordable = config.deterministic
+                || crate::clock::is_deterministic()
                 || deadline.is_none_or(|d| {
                     strong_branching_affordable(
                         search_time(),
@@ -5150,7 +5154,9 @@ const MIP_MIN_GAIN: f64 = 1e-4;
 /// Pivots the loop may spend, as a multiple of the first root LP's rows and columns. A
 /// deterministic budget, so the search stays reproducible.
 const MIP_PIVOT_FACTOR: usize = 2;
-/// Share of the time left the loop may spend, unless the search is `deterministic`.
+/// Share of the time left the loop may spend, unless the search is `deterministic`: then it
+/// ends on its rounds and pivots, and on the deadline only (role 1). Without that end a
+/// deterministic MINLPLib watercontamination0202r spent 113 s of a 10 s limit here.
 const MIP_TIME_SHARE: f64 = 0.1;
 /// Share of the root gap (to the incumbent) the cuts must close to be kept. The rows cost
 /// every node LP and re-steer branching, and a root they barely move does not pay for that
@@ -5159,6 +5165,23 @@ const MIP_TIME_SHARE: f64 = 0.1;
 const MIP_MIN_GAP_SHARE: f64 = 0.2;
 /// The same without an incumbent, as a share of the root objective's size.
 const MIP_MIN_REL_GAIN: f64 = 0.01;
+
+/// How long [`mip_cut_loop`] may run from `start`: [`MIP_TIME_SHARE`] of the time to the
+/// deadline; no end when the tree is `deterministic` (a `trial`, whose deadline is a slice,
+/// not the caller's) or has no deadline; and under [`crate::clock::determine`] the whole
+/// time to the deadline, which is then the caller's (role 1).
+fn mip_time_cap(
+    deadline: Option<Instant>,
+    start: Instant,
+    deterministic: bool,
+) -> Option<Duration> {
+    let left = deadline?.saturating_duration_since(start);
+    match (crate::clock::is_deterministic(), deterministic) {
+        (true, _) => Some(left),
+        (false, true) => None,
+        (false, false) => Some(left.mul_f64(MIP_TIME_SHARE)),
+    }
+}
 
 /// #2904: separate c-MIR cuts of the root LP ([`crate::bnb::kernel_mip_cuts`]).
 ///
@@ -5190,10 +5213,7 @@ fn mip_cut_loop(
     strong_branch_probe::delay();
     let budget = MIP_PIVOT_FACTOR.saturating_mul(node.basis.col_status.len());
     let t_start = Instant::now();
-    let time_cap = opts
-        .deadline
-        .filter(|_| !config.deterministic)
-        .map(|d| d.saturating_duration_since(t_start).mul_f64(MIP_TIME_SHARE));
+    let time_cap = mip_time_cap(opts.deadline, t_start, config.deterministic);
     let mut spent = 0usize;
     let mut best_bound = node.bound;
     let before = (node.clone(), inherited.clone());
@@ -5529,6 +5549,25 @@ fn open_split_point(p: f64, lo: f64, hi: f64) -> f64 {
 mod tests {
     use super::*;
     use crate::bnb::spatial_kernel::FixedRow;
+
+    /// A deterministic cut loop gives up its share of the time, not the deadline (#2610):
+    /// without one it ran 113 s of a 10 s limit on MINLPLib watercontamination0202r. A
+    /// `trial` tree, whose deadline is a slice of a race, keeps no cap (as before #2610).
+    #[test]
+    fn a_deterministic_cut_loop_still_ends_at_the_deadline() {
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(10);
+        let cap = |trial| mip_time_cap(Some(deadline), start, trial);
+        assert_eq!(cap(false), Some(Duration::from_secs(1)));
+        assert_eq!(cap(true), None, "a trial has no cap");
+        {
+            let _det = crate::clock::determine(true, Some(Duration::from_secs(10)));
+            assert_eq!(cap(true), Some(Duration::from_secs(10)));
+            assert_eq!(cap(false), Some(Duration::from_secs(10)));
+            assert_eq!(mip_time_cap(None, start, true), None);
+        }
+        assert_eq!(mip_time_cap(None, start, false), None);
+    }
 
     /// #2911: a pass pays once 128 more nodes fit in the time left, not 512. MINLPLib
     /// cecil_13 (30 s) averages about 0.1 s a node over its first nodes, primal hooks

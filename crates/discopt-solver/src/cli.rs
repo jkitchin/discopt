@@ -63,6 +63,7 @@ before discopt_options.
   abs_gap=1e-6        absolute gap that is enough by itself
   max_nodes=inf       nodes of the search
   threads=0           threads for linear and convex models; 0 is one per CPU, at most 4
+  deterministic=0     1 for the same path on any machine: shares of time become counts
   random_seed=0       another whole number shuffles variables and constraints
   log=1               0 for no progress on the screen
   relaxation=off      shor, linear or cycles: a relaxation to try before the search
