@@ -14,14 +14,15 @@ description = "Global solver for LP, MILP, NLP and nonconvex MINLP models in pur
 [dependencies]
 discopt-core = { path = "../discopt-core", version = "0.2.0" }
 # POUNCE (EPL-2.0, as discopt) is a pure-Rust interior-point NLP solver; `pounce-nl`
-# supplies exact first and second derivatives of an expression model. POUNCE 0.24.1
-# requires feral ^0.27.0 while discopt-core pins 0.29.0, so two feral copies are
-# linked until a POUNCE release moves (see discopt-core's Cargo.toml).
-pounce-nl = "0.24.1"
+# supplies exact first and second derivatives of an expression model. POUNCE 0.25.0
+# requires feral ^0.29.0, the release discopt-core pins, so one linear algebra
+# library is linked. feral's C API exports unmangled symbols, so two copies cannot be
+# linked at all: a POUNCE bump and a feral bump land together.
+pounce-nl = "0.25.0"
 # `convex` is its conic solver (semidefinite cones), which `pounce-rs` links in any case.
-pounce-rs = { version = "0.24.1", features = ["convex"] }
+pounce-rs = { version = "0.25.0", features = ["convex"] }
 # The document POUNCE's own front ends write of a solve; `pounce-rs` links both in any case.
-pounce-solve-report = "0.24.1"
+pounce-solve-report = "0.25.0"
 # Exact arithmetic for the ray behind an "unbounded" answer; discopt-core's versions.
 num-rational = { version = "0.4", default-features = false, features = ["num-bigint-std"] }
 num-traits = "0.2"

@@ -263,10 +263,11 @@ description = "Core MINLP solver: B&B engine, expression IR, presolve"
 # no literal breaks), AVX-512 front kernels and a zero-fill supernode merge rule,
 # fixed in 0.28.1; 0.29.0 adds `EarlyAssembly::Auto` as the multifrontal default,
 # with factors bit-identical to 0.28.1. All of that is on the multifrontal side;
-# the LU layer the simplex uses is not named in either changelog. POUNCE 0.24.1
-# still requires feral ^0.27.0, so until a POUNCE release moves, two feral copies
-# are linked into discopt-solver and the extension: 0.29.0 for discopt-core, 0.27.0
-# behind pounce-feral and pounce-convex. Measured against 0.27.0, the same source
+# the LU layer the simplex uses is not named in either changelog. It lands with
+# POUNCE 0.25.0, whose pounce-feral and pounce-convex require feral ^0.29.0: feral's
+# C API exports unmangled symbols (`feral_factor`, ...), so two feral copies fail to
+# link (rust-lld: duplicate symbol), and the two bumps must move together. Measured
+# against 0.27.0 (on POUNCE 0.24.1, macOS, where the link passed), the same source
 # built both ways: `cargo test -p discopt-core --release` 2021 passed; on 11 in-repo
 # corpus instances (deterministic, 120 s) status, objective, bound and node count are
 # identical; bchoco06 at a 1500-node budget gives the same two bounds in both arms
