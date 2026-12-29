@@ -138,14 +138,13 @@ def test_a_callback_keeps_a_convex_miqp_off_the_engine_without_one(name):
 
 
 def test_an_accepted_cut_reaches_the_pool_the_node_relaxations_use():
-    """The proof that acceptance is not just bookkeeping.
+    """The proof that acceptance is not just bookkeeping, on the Python tree of ``solver="bb"``.
 
-    A bound comparison is the obvious test and is brittle here: this engine
-    already closes these models exactly at the root, so there is no headroom for a
-    valid cut to show up in ``root_bound`` (measured: -3.3333333333333885 with and
-    without the cut). What can be asserted without ambiguity is the structural
-    fact — the cut lands in ``_cut_pool``, which ``_AugmentedEvaluator`` applies at
-    every node, with the coefficients, sense and rhs the callback returned.
+    That tree gives the cut to the local solver and not to the relaxation, so no bound shows
+    it. What can be asserted is that the cut lands in ``_cut_pool``, which
+    ``_AugmentedEvaluator`` applies at every node, as the callback returned it. In the Rust
+    solver, where a default solve goes, the bound rises:
+    ``test_2610_cut_callback.py::test_a_cut_raises_the_bound_of_a_nonconvex_model``.
     """
     from discopt._relax.cutting_planes import CutPool
 
@@ -161,9 +160,11 @@ def test_an_accepted_cut_reaches_the_pool_the_node_relaxations_use():
     try:
         r = m.solve(
             time_limit=60,
+            solver="bb",
             cut_callback=lambda ctx, model: [
                 CutResult(terms=[(x, 1.0), (y, 1.0)], sense="<=", rhs=10.0 / 3.0)
             ],
+            trust_cuts=True,
         )
     finally:
         CutPool.add = original_add
@@ -175,13 +176,59 @@ def test_an_accepted_cut_reaches_the_pool_the_node_relaxations_use():
     assert (r.solver_stats or {}).get("cut_validation/cuts", 0) >= 1
 
 
+def test_the_python_tree_certifies_nothing_with_cuts_that_nobody_vouches_for():
+    """It has no look for a proof of them, and its claims stood as if there were no cut."""
+    m, x, y = _hyperbola_model()
+
+    def solve(**options):
+        return m.solve(
+            time_limit=60,
+            solver="bb",
+            cut_callback=lambda ctx, model: [
+                CutResult(terms=[(x, 1.0), (y, 1.0)], sense="<=", rhs=10.0 / 3.0)
+            ],
+            **options,
+        )
+
+    with pytest.warns(UserWarning, match="not proved valid, so the status is 'feasible'"):
+        r = solve()
+    trusted = solve(trust_cuts=True)
+    assert (r.status, r.gap_certified, r.bound_valid) == ("feasible", False, False)
+    assert trusted.status == "optimal" and trusted.gap_certified and trusted.bound_valid
+    assert (r.objective, r.bound) == (trusted.objective, trusted.bound)
+    for stats in (r.solver_stats, trusted.solver_stats):
+        assert stats["cut_validation/unproven"] == stats["cut_validation/cuts"] > 0
+
+
+def test_nor_a_bound_where_the_python_tree_stops_early():
+    m, v = _spatial_model()
+
+    def solve(**options):
+        return m.solve(
+            time_limit=60,
+            max_nodes=5,
+            solver="bb",
+            cut_callback=lambda ctx, model: [
+                CutResult(terms=[(v[0], 1.0), (v[1], 1.0), (v[2], 1.0)], sense="<=", rhs=4.0)
+            ],
+            **options,
+        )
+
+    with pytest.warns(UserWarning, match="not proved valid, so the bound is not certified"):
+        r = solve()
+    trusted = solve(trust_cuts=True)
+    assert r.status == trusted.status != "optimal"
+    assert r.bound == trusted.bound is not None
+    assert (r.bound_valid, trusted.bound_valid) == (False, True)
+
+
 def test_a_valid_cut_does_not_move_the_optimum():
     m, x, y = _hyperbola_model()
 
     def cb(ctx, model):
         return [CutResult(terms=[(x, 1.0), (y, 1.0)], sense="<=", rhs=10.0 / 3.0)]
 
-    with_cut = m.solve(time_limit=60, cut_callback=cb)
+    with_cut = m.solve(time_limit=60, cut_callback=cb, trust_cuts=True)
     m2, _x2, _y2 = _hyperbola_model()
     without = m2.solve(time_limit=60)
     assert with_cut.status == without.status == "optimal"

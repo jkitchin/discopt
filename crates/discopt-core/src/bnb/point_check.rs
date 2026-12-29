@@ -83,6 +83,9 @@ const FUNC_ROUNDINGS: f64 = 8.0;
 /// [`PointCheck::cleaned`]: most rows it solves for at once (a dense system), and steps.
 const CLEAN_ROWS: usize = 400;
 const CLEAN_STEPS: usize = 8;
+/// How many times the next step the point that keeps the rows can be away
+/// ([`PointCheck::settled`]). At a root of order `m` it is `m` times.
+const STILL_TO_GO: f64 = 10.0;
 
 /// A point that passed, with its integers rounded.
 #[derive(Clone, Debug, PartialEq)]
@@ -93,6 +96,28 @@ pub struct CheckedPoint {
     pub objective: f64,
     /// The most by which it misses a row or a bound, within the tolerances.
     pub excess: f64,
+}
+
+/// See [`PointCheck::settled`].
+#[derive(Clone, Debug)]
+pub struct Settled {
+    /// It passed as well, and mostly misses the rows by less than the one it was made of.
+    pub point: CheckedPoint,
+    /// How far from it, in each column, a point can be that keeps the rows.
+    pub off: f64,
+}
+
+/// What the body of a row must change by, and its slopes.
+type Miss = (f64, Vec<(usize, f64)>);
+
+/// Newton's steps from a point to one that keeps the rows.
+struct Way {
+    /// Where they lead, `None` if the point misses no row by more than rounding.
+    x: Option<Vec<f64>>,
+    /// The rows that some step was for.
+    active: Vec<bool>,
+    /// Whether nothing is left to gain there.
+    ended: bool,
 }
 
 /// How to work out columns of a model that others determine: of a point with one value per
@@ -1168,7 +1193,87 @@ impl<'m> PointCheck<'m> {
     /// vanish or depend on each other, a miss of 3e-8 can be worth 4e-4 of the objective. The
     /// tree misses rows by that much too, and would never prove the value of the point moved.
     pub fn cleaned(&mut self, p: &CheckedPoint) -> Option<CheckedPoint> {
-        let rows = self.model.constraints.len();
+        let way = self.steps(p)?;
+        let x = way.x.filter(|_| way.ended)?;
+        self.judge(&x).ok()
+    }
+
+    /// The point near `p` that keeps the rows, or the way there: as [`Self::cleaned`], and
+    /// with the last step where that has none, and how much of the way is left. `x^4 <= 0` holds
+    /// at 0 alone and passes at 1e-4 too. From there the steps lead to 1e-5, and it says that at most
+    /// 2.5e-5 is left. `None` where there is no telling.
+    pub fn settled(&mut self, p: &CheckedPoint) -> Option<Settled> {
+        let mut way = self.steps(p)?;
+        let point = match way.x {
+            Some(x) => self.judge(&x).ok()?,
+            None => p.clone(),
+        };
+        let free: Vec<bool> = (0..point.x.len())
+            .map(|j| !self.is_int[j] && self.lb[j] < self.ub[j])
+            .collect();
+        let still = (vec![false; point.x.len()], 0.0);
+        let (rows, _) = self.missed(&point.x, &mut way.active, &free, &still)?;
+        let next = shortest_step(rows, point.x.len());
+        let next = next.iter().fold(0.0f64, |m, d| m.max(d.1.abs()));
+        let off = STILL_TO_GO * next;
+        off.is_finite().then_some(Settled { point, off })
+    }
+
+    /// The rows that are `active` or that `x` misses by more than rounding, which become so: what
+    /// the body of each must change by, and its slopes in the columns that are `free`. And by how much
+    /// `x` misses the worst one beyond rounding. `last` has the columns of the step that led to `x`
+    /// and its largest component.
+    fn missed(
+        &mut self,
+        x: &[f64],
+        active: &mut [bool],
+        free: &[bool],
+        last: &(Vec<bool>, f64),
+    ) -> Option<(Vec<Miss>, f64)> {
+        let (moved, stride) = last;
+        let mut system: Vec<Miss> = Vec::new();
+        let mut worst = 0.0f64;
+        for (i, active) in active.iter_mut().enumerate() {
+            let (sense, rhs) = {
+                let c = &self.model.constraints[i];
+                (c.sense, c.rhs)
+            };
+            let body = self.value(i + 1, x);
+            let residual = body - rhs;
+            if !residual.is_finite() {
+                return None;
+            }
+            let out = match sense {
+                ConstraintSense::Le => residual,
+                ConstraintSense::Ge => -residual,
+                ConstraintSense::Eq => residual.abs(),
+            };
+            if out <= 0.0 && !*active {
+                continue;
+            }
+            let cols = self.gradient(i + 1);
+            let slopes: Vec<(usize, f64)> = cols.into_iter().map(|j| (j, self.grad[j])).collect();
+            // Without what the step was rounded by, a row at zero (`w - v = 0` of a
+            // disjunct that is off) has no noise, and is missed at 1e-28 (#2001).
+            let own = |&(j, g): &(usize, f64)| {
+                (g * x[j]).abs() + if moved[j] { g.abs() * stride } else { 0.0 }
+            };
+            let size: f64 = slopes.iter().map(own).sum();
+            let noise = 16.0 * f64::EPSILON * (size + body.abs() + rhs.abs());
+            if !noise.is_finite() {
+                return None;
+            }
+            worst = worst.max(out - noise);
+            *active |= out > noise;
+            if *active {
+                let slopes = slopes.into_iter().filter(|e| free[e.0] && e.1 != 0.0);
+                system.push((-residual, slopes.collect()));
+            }
+        }
+        Some((system, worst))
+    }
+
+    fn steps(&mut self, p: &CheckedPoint) -> Option<Way> {
         let mut x: Vec<f64> = (p.x.iter().zip(self.lb.iter().zip(&self.ub)))
             .map(|(&v, (&l, &u))| v.max(l).min(u))
             .collect();
@@ -1183,81 +1288,44 @@ impl<'m> PointCheck<'m> {
         let mut least = f64::INFINITY;
         let mut ended = false; // whether one of the later steps gained nothing
                                // The last step: its columns and its largest component, to which each is exact.
-        let mut moved = vec![false; x.len()];
-        let mut stride = 0.0f64;
+        let mut last = (vec![false; x.len()], 0.0f64);
         for step in 0..=CLEAN_STEPS {
-            // The rows to solve for: what their body must change by, and their slopes.
-            let mut system: Vec<(f64, Vec<(usize, f64)>)> = Vec::new();
-            let mut worst = 0.0f64;
-            for (i, active) in active.iter_mut().enumerate().take(rows) {
-                let (sense, rhs) = {
-                    let c = &self.model.constraints[i];
-                    (c.sense, c.rhs)
-                };
-                let body = self.value(i + 1, &x);
-                let residual = body - rhs;
-                if !residual.is_finite() {
-                    return None;
-                }
-                let out = match sense {
-                    ConstraintSense::Le => residual,
-                    ConstraintSense::Ge => -residual,
-                    ConstraintSense::Eq => residual.abs(),
-                };
-                if out <= 0.0 && !*active {
-                    continue;
-                }
-                let cols = self.gradient(i + 1);
-                let slopes: Vec<(usize, f64)> =
-                    cols.into_iter().map(|j| (j, self.grad[j])).collect();
-                // Without what the step was rounded by, a row at zero (`w - v = 0` of a
-                // disjunct that is off) has no noise, and is missed at 1e-28 (#2001).
-                let own = |&(j, g): &(usize, f64)| {
-                    (g * x[j]).abs() + if moved[j] { g.abs() * stride } else { 0.0 }
-                };
-                let size: f64 = slopes.iter().map(own).sum();
-                let noise = 16.0 * f64::EPSILON * (size + body.abs() + rhs.abs());
-                if !noise.is_finite() {
-                    return None;
-                }
-                worst = worst.max(out - noise);
-                *active |= out > noise;
-                if *active {
-                    let slopes = slopes.into_iter().filter(|e| free[e.0] && e.1 != 0.0);
-                    system.push((-residual, slopes.collect()));
-                }
-            }
+            let (system, worst) = self.missed(&x, &mut active, &free, &last)?;
             // Newton's steps to a root leave `(1 - 1/m)^m` of a miss where it has order `m`:
             // 0 at a simple one and never more than `1/e`.
             // Rounding goes up and down, so one step says little.
             ended |= step > CLEAN_STEPS / 2 && worst > 0.5 * least;
             if step == 0 {
                 if worst <= 0.0 {
-                    return None; // the point is clean as it is
+                    break; // the point is clean as it is
                 }
                 least = worst;
             } else if worst < least {
                 least = worst;
                 best = Some(x.clone());
             }
-            if worst <= 0.0 || step == CLEAN_STEPS && ended {
+            ended |= worst <= 0.0;
+            if worst <= 0.0 || step == CLEAN_STEPS {
                 break;
             }
-            if step == CLEAN_STEPS || system.len() > CLEAN_ROWS {
+            if system.len() > CLEAN_ROWS {
                 return None;
             }
-            moved.fill(false);
-            stride = 0.0;
+            last = (vec![false; x.len()], 0.0);
             for (j, d) in shortest_step(system, x.len()) {
                 let v = x[j] + d;
                 x[j] = v.max(self.lb[j]).min(self.ub[j]);
                 // A variable that would leave its box stays at its bound.
                 free[j] &= x[j] == v;
-                moved[j] = d != 0.0;
-                stride = stride.max(d.abs());
+                last.0[j] = d != 0.0;
+                last.1 = last.1.max(d.abs());
             }
         }
-        self.judge(&best?).ok()
+        Some(Way {
+            x: best,
+            active,
+            ended,
+        })
     }
 
     /// Whether `x` keeps row `i`, on one value per scalar variable. `Err` says how it fails.
@@ -1355,7 +1423,7 @@ impl<'m> PointCheck<'m> {
 /// The shortest `d` with `sum_j a_j d_j = r` for each row `(r, a)`, as column and value: `A' y`
 /// with `A A' y = r` by a Cholesky factorisation that leaves out rows which depend on the
 /// ones before.
-fn shortest_step(rows: Vec<(f64, Vec<(usize, f64)>)>, n: usize) -> Vec<(usize, f64)> {
+fn shortest_step(rows: Vec<Miss>, n: usize) -> Vec<(usize, f64)> {
     const DEPENDENT: f64 = 1e-12; // the share of a row of length 1 that is new
     let unit = |(r, a): (f64, Vec<(usize, f64)>)| {
         let length = a.iter().map(|e| e.1 * e.1).sum::<f64>().sqrt();
@@ -1673,6 +1741,43 @@ mod tests {
             excess: 1.7e-4 * 1.7e-4,
         };
         assert!(c.cleaned(&p).is_none());
+        let there = c.settled(&p).unwrap();
+        assert!(there.point.x[0] < 1e-6 && there.point.x[0] > 0.0);
+        assert!(there.off > there.point.x[0], "{there:?}");
+    }
+
+    /// What is left of the way to the only point of `x^m + y^m <= 0` is never more than it says,
+    /// from as far away as the tolerance allows and from much nearer.
+    #[test]
+    fn it_says_how_far_the_rows_are_from_a_point_on_its_way() {
+        let mut told = 0;
+        for m in [2.0, 4.0, 6.0, 8.0, 10.0] {
+            let power = |a: &mut ExprArena, x, y| {
+                let of = a.add(ExprNode::Constant(m));
+                let (x, y) = (bin(a, BinOp::Pow, x, of), bin(a, BinOp::Pow, y, of));
+                bin(a, BinOp::Add, x, y)
+            };
+            let ends = [(-3.0, 3.0), (-3.0, 3.0)];
+            let row = model(VarType::Continuous, ends, ConstraintSense::Le, 0.0, power);
+            let mut c = PointCheck::new(&row).unwrap();
+            for far in [1e-4, 1e-5, 1e-6] {
+                let p = c.check(&[far, -far]).unwrap();
+                let there = c.settled(&p).unwrap();
+                let (x, off) = (&there.point.x, there.off);
+                assert!(x[0] < 0.5 * far, "{m} {far}: {there:?}");
+                assert!(x[0] <= off * (1.0 + 1e-9), "{m} {far}: {there:?}");
+                told += 1;
+            }
+        }
+        assert_eq!(told, 15);
+        // A row with a slope is reached.
+        let sum = |a: &mut ExprArena, x, y| bin(a, BinOp::Add, x, y);
+        let ends = [(-3.0, 3.0), (-3.0, 3.0)];
+        let m = model(VarType::Continuous, ends, ConstraintSense::Le, 0.0, sum);
+        let mut c = PointCheck::new(&m).unwrap();
+        let p = c.check(&[4e-7, 4e-7]).unwrap();
+        let there = c.settled(&p).unwrap();
+        assert!(there.off < 1e-15 && there.point.excess < 1e-15, "{there:?}");
     }
 
     #[test]

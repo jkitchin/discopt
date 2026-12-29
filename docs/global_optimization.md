@@ -351,8 +351,7 @@ engines behind when it is linear or convex.
 **Any other option of `solve` that differs from its default makes it step aside**, because
 the option belongs to one of the other engines: `rlt=True`,
 `strategy="depth_first"`, `nlp_solver="ipopt"`, `pounce_options={...}`, `gdp_method="loa"`,
-`nlp_bb=True`, `heuristics={...}`, `deterministic=True`, a `SolverTuning`,
-`cut_callback`. An option changes the engine, then, and not only the thing it is named after. Compare
+`nlp_bb=True`, `heuristics={...}`, `deterministic=True`, a `SolverTuning`. An option changes the engine, then, and not only the thing it is named after. Compare
 `algorithm_route` before you put a change in time or in nodes down to the option.
 
 A `DISCOPT_*` environment variable that belongs to an engine does the same for the models of
@@ -384,7 +383,7 @@ that is still open. The point and the bound that it had are kept where they are 
 ### Choosing it yourself
 
 - `model.solve(solver="rust")` uses the Rust solver and nothing else. A model that it does not
-  cover, or a `cut_callback`, is an error. Options that steer the other engines are ignored with a
+  cover is an error. Options that steer the other engines are ignored with a
   warning, but `threads` and `gdp_method` (`"big-m"`, `"hull"`, `"mbigm"`, `"auto"`) work, and so does
   the limit `max_nodes`, which is 100,000 here unless you set it. The route begins with `rust: discopt-solver`.
 - `model.solve(solver="bb")` skips it and runs the branch and bound behind it.

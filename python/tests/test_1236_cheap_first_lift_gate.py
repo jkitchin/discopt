@@ -237,6 +237,10 @@ _EXEMPT = {
         "#1620: refused unless solver='pounce', whose route returns at the top of "
         "solve_model, before any reformulation or probe runs"
     ),
+    "trust_cuts": (
+        "speaks of the cuts of cut_callback, which declines the probe; the entry the "
+        "caller called judges the finished result by it"
+    ),
 }
 
 

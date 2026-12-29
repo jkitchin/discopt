@@ -42,7 +42,7 @@ use discopt_core::bnb::point_check::{operands, Completion};
 use discopt_core::bnb::spatial_solve::{Solution, SolveOptions};
 use discopt_core::clock;
 use discopt_core::clock::Instant;
-use discopt_core::debug::{self, PointOf, Stands};
+use discopt_core::debug::{self, Columns, PointOf, Stands};
 use discopt_core::expr::{
     BinOp, ConstraintSense, ExprArena, ExprId, ExprNode, MathFunc, ModelRepr, ObjectiveSense, UnOp,
     VarType,
@@ -321,7 +321,7 @@ impl Rewritten {
             }
             x
         };
-        debug::stands_for(self.model(), model, point, bound)
+        debug::stands_for(self.model(), model, Columns::First, point, bound)
     }
 
     /// [`Lowered::judge`], with each carrier at the value its equation gives it.

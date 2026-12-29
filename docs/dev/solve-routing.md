@@ -44,10 +44,12 @@ A class steps aside (`_crate_declines`) when
 
 - an option outside `_CRATE_HONOURS` (`time_limit`, `gap_tolerance`, `abs_gap_tolerance`,
   `max_nodes`, `initial_point`, `warm_start`, `debug`, `threads`) differs from its default: it belongs to
-  one of the engines below. That includes `solver=`, `deterministic`, a tuning and `cut_callback`. The
-  classes with a tree (`_CRATE_TREES`: `linear`, `convex`, `logic`, `spatial`) take the other three
-  callbacks, but `lazy_constraints` alone on a MILP goes to `_solve_milp_lazy_native`, which is on the same
-  engine and repairs the points it breaks. A
+  one of the engines below. That includes `solver=`, `deterministic` and a tuning. The
+  classes with a tree (`_CRATE_TREES`: `linear`, `convex`, `logic`, `spatial`) take the four
+  callbacks, but two of them go to a route of their own on a MILP, on the same engine:
+  `lazy_constraints` alone to `_solve_milp_lazy_native`, which repairs the points it breaks, and a
+  `cut_callback` alone that has a `native_milp_spec` (the ReLU separator, #2157) to
+  `_solve_milp_simplex(relu_cuts=...)`, which needs no Python at a node. A
   `gdp_method` of `_CRATE_GDP_METHODS` (`"big-m"`, `"hull"`, `"mbigm"`, `"auto"`) writes the rows of the
   `logic` class and changes nothing for a model without declared logic; any other names an engine below;
 - a `DISCOPT_*` variable of the engine that it stands in for is set, whatever its value (the
@@ -90,6 +92,42 @@ point keeps refuse it as well, as on every engine, but no bound better than its 
 (`Verdict::Doubt`).
 A callback that raises ends the solve with `FeasibilityCallbackError`. LPs and continuous convex models
 with one of the two go to Subtree A (#1500).
+
+`cut_callback` writes rows for the relaxations (`on_cut`, `src/cuts.rs` of the crate; the rounds at a node are
+`caller_cuts.rs` of discopt-core). A search asks at each open node, with the node's point and box in the
+columns of the model as given, and again while the rows move that point: at most 30 rounds at the root and 3
+below it. A row that the solve has is written again wherever a point breaks it, in each of its searches, so
+the caller is asked about a point that keeps all of them. The rows say something about every solution, so they also hold
+for a form of the model that keeps one best solution of each kind (`debug::stands_for`): the columns that
+the form took out are read back from the point. A search in the logarithms of the variables, and one that
+nobody spoke for, are not asked. A linear model with a cutter goes to the tree with node hooks, without
+the presolve in the design of HiGHS, and a convex one starts without the plain start. An empty callback
+leaves a nonconvex search as it is.
+
+A row is the caller's word. Each one is checked against the points that the solve has verified, and each new point
+against the rows (`CutReport`). A row that leaves one out ends the solve with `CutValidationError`. A point may miss a
+row of the model by a tolerance, so it is first moved onto the rows (`PointCheck::settled`): `(x - y)^2 <= 0` passes
+at `x - y = 1e-4`, which says nothing against `x <= y`.
+
+After the search the rows that a relaxation was given are looked at (`cut_proofs.rs`): is there a solution that
+breaks one and is better than the bound of the answer, by more than 1e-5 relative? Bound propagation is asked first,
+then the model for any better solution, and then the model once for each row. A solution ends the solve with the
+same error. None is a proof that the bound does not rest on the row (`CutReport::proved`,
+`solver_stats["cut_validation/proven"]`). This takes at most a quarter of the time of the search, or half a second if that
+is more, and what is still open then is `unproven`, as is a row that is not kept any more (`KEPT_ROWS`) unless there is no better
+solution at all. A model that is infeasible with rows is solved once more without them before
+that, for at most twice the time so far, or 1 s if that is more. With `deterministic` all of these are counted in
+work and nodes (`Spent`, `Look` in `cuts.rs`), so the same rows are proved on every machine. **With one of the two callbacks above a row may
+take a point that they would refuse**, so such a solve uses only methods that leave out no point from the
+start (`solve_judged`).
+
+**If a row is still open, the solve certifies nothing** (`discopt/_cut_trust.py`): `optimal` becomes `feasible`,
+`infeasible` becomes `unknown`, `gap_certified` and `bound_valid` are off, `root_bound` goes, and a warning says so.
+`Model.solve(trust_cuts=True)` is the caller's word for the rows and keeps the result. This is settled once, on the
+finished result at the entry that the caller called, since later steps close gaps and carry the crate's bound to
+the engines below. The count of open rows goes with the callback through all of them (`note_unproven_cuts`). The
+Python tree of `solver="bb"` looks for no proof, so each of its cuts is open. The ReLU separator says
+`cuts_are_theorems` of itself and needs no word; an object of the caller's with a `native_milp_spec` does.
 
 The result is checked like one of any other route: the point on the declared model, the bound
 against its objective. `_crate_left_open` says when the engines below go on: after `unknown`; after
@@ -184,7 +222,8 @@ classify_problem(model)                                   [_relax/problem_classi
   │                                   most_fractional | least_fractional | strong), milp_cuts
   │        node_callback ─────────────► _solve_milp_simplex (HiGHS shows no nodes)
   │        lazy_constraints alone ────► LP branch-and-cut (_solve_milp_lazy_native; route "native-milp-lazy")
-  │        incumbent_callback / cut_callback (the first only where the Rust solver of §0
+  │        cut_callback with a native_milp_spec ► _solve_milp_simplex(relu_cuts=...) (#2157)
+  │        incumbent_callback / cut_callback (only where the Rust solver of §0
   │        steps aside), or any of the three with milp_backend="native"
   │                                   ► Subtree A (#748, #1535: no MILP engine screens them).
   │                                   nlp_bb=True + cut_callback raises.
