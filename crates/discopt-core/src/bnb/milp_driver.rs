@@ -6018,9 +6018,13 @@ fn try_rens_highs(
     if left <= 0.0 {
         return None;
     }
+    // A share of the time left, at most a second (role 2): under `clock::determine` the
+    // caller's deadline, and the dive ends on its own counts (a fixing step per free
+    // integer, the simplex's `max_iter`). #2610: on a clock 10000 times as slow the second
+    // ended clay0303hfsg's dives early and changed its value in the last bits.
     let dive_window = |now: crate::clock::Instant| {
         let left = deadline.map_or(10.0, |d| d.saturating_duration_since(now).as_secs_f64());
-        now + std::time::Duration::from_secs_f64((0.1 * left).min(1.0))
+        crate::clock::stage_end(now + std::time::Duration::from_secs_f64((0.1 * left).min(1.0)))
     };
     let mut dive_deadline = dive_window(t0);
     crate::profile::incr(crate::profile::Ctr::SubMipRensRun);
@@ -15271,12 +15275,13 @@ fn solve_milp_node_search(
                         d.saturating_duration_since(crate::clock::Instant::now())
                             .as_secs_f64()
                     });
-                    Some(
+                    // Role 2: under `clock::determine` the caller's deadline (#2610).
+                    Some(crate::clock::stage_end(
                         crate::clock::Instant::now()
                             + std::time::Duration::from_secs_f64(
                                 (left * ROOT_DIVE_SHARE).min(ROOT_DIVE_MAX_S),
                             ),
-                    )
+                    ))
                 } else {
                     None
                 },
@@ -20129,7 +20134,9 @@ fn try_dive_repair(
         });
         let share = ROOT_DIVE_SHARE;
         let cap = ROOT_DIVE_MAX_S;
-        now + std::time::Duration::from_secs_f64((left * share).min(cap))
+        // Role 2: under `clock::determine` the caller's deadline, and the dive ends on its
+        // steps and the LP's iterations (#2610: a clock 10000 times as slow cut it short).
+        crate::clock::stage_end(now + std::time::Duration::from_secs_f64((left * share).min(cap)))
     });
     let mut dive_simplex = match dive_deadline {
         Some(d) => {
