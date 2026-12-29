@@ -555,6 +555,7 @@ fn unstarted(model: &ModelRepr, opts: &SolveOptions) -> Solution {
         root_at: None,
         infeasible_how: None,
         refuted: None,
+        bound_contradicted: false,
     }
 }
 
@@ -1339,6 +1340,8 @@ fn combine(first: Solution, mut second: Solution, sense: ObjectiveSense) -> Solu
             second.bound = first.bound;
         }
     }
+    // #1296: either search's bounds were found wrong; the other's proof stands, and this is said.
+    second.bound_contradicted |= first.bound_contradicted;
     second.nodes += first.nodes;
     second.rejected_points += first.rejected_points;
     second.local_calls += first.local_calls;
@@ -1580,6 +1583,7 @@ mod tests {
             root_at: None,
             infeasible_how: None,
             refuted: None,
+            bound_contradicted: false,
             solutions: usize::from(objective.is_some()),
         }
     }

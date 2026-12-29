@@ -6875,6 +6875,14 @@ def _try_native_spatial_kernel(
         _native_stats[f"tree/dual_proof_{_k}"] = float(int(_dp.get(_k) or 0))
     # #2092: the search stopped on the frontier memory budget (status node_limit).
     _native_stats["tree/frontier_capped"] = float(bool(res.get("frontier_capped")))
+    # #1296: a point the kernel accepted lies below a bound it proved for a region holding
+    # the point. The kernel withdrew its bound (``-inf``) and never says ``optimal`` then.
+    if res.get("bound_contradicted"):
+        _native_stats["tree/bound_contradicted"] = 1.0
+        logger.warning(
+            "the native spatial kernel accepted a point below a bound it proved for a region "
+            "holding it; the search's bounds are withdrawn (#1296)"
+        )
 
     # #1236: root-node certification metrics, mapped out of the kernel's internal
     # minimize convention with the same ``sign * (value + offset)`` the incumbent
@@ -47660,6 +47668,17 @@ def _rust_result(
             "is known. The proof is withdrawn; please file an issue with the model.",
             raw["refuted"],
         )
+    # #1296: the spatial search found a point below a bound it proved for a region holding the
+    # point. The crate withdraws its bound and its "optimal"; neither is taken here either.
+    contradicted = bool(raw.get("bound_contradicted"))
+    if contradicted:
+        stats["tree/bound_contradicted"] = 1.0
+        bound = None
+        logger.warning(
+            "the Rust crate's search accepted a point below a bound it proved for a region "
+            "holding it, so one of its bounds is wrong; nothing is certified (#1296). Please "
+            "file an issue with the model."
+        )
     common: dict[str, Any] = dict(
         wall_time=wall_time,
         node_count=int(raw["nodes"]),
@@ -47733,7 +47752,7 @@ def _rust_result(
             )
         if excess > 0.0:
             bound = objective  # the two evaluations round differently: weaken the bound
-    proved = status == "optimal"
+    proved = status == "optimal" and not contradicted
     return SolveResult(
         status="optimal" if proved else limit or "feasible",
         objective=objective,

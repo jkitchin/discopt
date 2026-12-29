@@ -832,6 +832,10 @@ pub struct Solution {
     /// A method that called the model infeasible, against a point that passed [`PointCheck`].
     /// The answer is withdrawn. Unless the point only passes by a tolerance, the proof was wrong.
     pub refuted: Option<SolveMethod>,
+    /// #1296: the spatial search accepted a point whose value lies below a bound it proved for
+    /// a region that holds the point, so one of its bounds was wrong. It proves nothing then:
+    /// `status` is no better than a point's, and `bound` and `root_bound` are `None`.
+    pub bound_contradicted: bool,
 }
 
 impl Solution {
@@ -2584,6 +2588,7 @@ pub fn first_point(
         root_at: None,
         infeasible_how: None,
         refuted: None,
+        bound_contradicted: false,
         solutions: points.count,
     })
 }
@@ -2663,6 +2668,7 @@ fn search_spatial(
             root_at: None,
             infeasible_how: None,
             refuted: None,
+            bound_contradicted: false,
         });
     };
     let mut build = build_spatial_spec(model, &lo, &hi, deadline)?;
@@ -2925,7 +2931,22 @@ fn search_spatial(
         ..
     } = points.into_inner();
 
-    if let (Some((memory, shape)), Some(record)) = (shape, &record) {
+    // #1296: the tree's own tests (`beats`), and the best checked point against the bound of
+    // the root, which holds for every point of the model.
+    let contradicted = r.bound_contradicted
+        || best.as_ref().is_some_and(|p| {
+            crate::bnb::spatial_tree::beats(sign * p.objective - offset, r.root_bound)
+        });
+    if contradicted {
+        if let Some(log) = opts.log.as_ref() {
+            log.line(
+                "WARNING: a point of the model lies below a bound the search proved for it; \
+                 the search proves nothing (#1296)",
+            );
+        }
+    }
+    // The leaves of a contradicted tree hold no proof for the next search.
+    if let (Some((memory, shape)), Some(record), false) = (shape, &record, contradicted) {
         // The least value that anything was cut off with.
         let value = best.as_ref().map(|p| sign * p.objective - offset);
         let value = [value, incumbent, r.incumbent].into_iter().flatten();
@@ -2936,6 +2957,7 @@ fn search_spatial(
     }
 
     let status = match r.status {
+        TreeStatus::Optimal if contradicted => SolveStatus::Unresolved,
         TreeStatus::Optimal => SolveStatus::Optimal,
         // The tree does not say this while it holds a point. If it ever did, a point
         // that passes inside its tolerances would leave "infeasible" unproved.
@@ -2952,7 +2974,7 @@ fn search_spatial(
     // can sit inside the gap below it, never the other way round for a reader.
     let own = |b: f64| sign * objective.map_or(b + offset, |o| (b + offset).min(sign * o));
     // Past the infinity of the LP layer a bound says nothing.
-    let bound = (r.bound.abs() < 1e20).then(|| own(r.bound));
+    let bound = (r.bound.abs() < 1e20 && !contradicted).then(|| own(r.bound));
     // Infinite where the root region had nothing better than the incumbent.
     let root =
         bound.and((r.root_bound > f64::NEG_INFINITY).then(|| own(r.root_bound.min(r.bound))));
@@ -2971,6 +2993,7 @@ fn search_spatial(
         root_at: Some(began + Duration::from_secs_f64(r.root_time_s)),
         infeasible_how: None,
         refuted: None,
+        bound_contradicted: contradicted,
         solutions,
     })
 }
@@ -3050,6 +3073,77 @@ mod tests {
             assert_eq!(on_the_row(offer(false).unwrap()), moved);
             assert_eq!(offer(true).is_some_and(on_the_row), moved);
         }
+    }
+
+    /// #1296: a root bound raised above the optimum certifies nothing once a point below it is
+    /// found. Before the tree compared its points with its bounds, both came back `Optimal` at
+    /// their optimum, with the bound clamped to it at the end, which hid that it was wrong.
+    ///
+    /// `nvs13` again with the bounds of the nodes below its root raised instead, to the same
+    /// value: the root is honest, and its descendants are wrong.
+    #[test]
+    fn a_contradicted_tree_certifies_nothing_1296() {
+        use crate::bnb::spatial_tree::wrong_bound;
+        use std::cell::Cell;
+        use std::rc::Rc;
+        let mut asserted = 0usize;
+        for (name, root_only) in [("nvs13", true), ("st_e13", true), ("nvs13", false)] {
+            let m = load(name);
+            let honest = solve(&m);
+            assert_eq!(honest.status, SolveStatus::Optimal, "{name}");
+            assert!(!honest.bound_contradicted, "{name}");
+            let (opt, root) = (honest.objective.unwrap(), honest.root_bound.unwrap());
+            // In the tree's units, which differ by a constant: 1e-3 over the optimum.
+            let delta = opt - root + 1e-3;
+            let at_root = Rc::new(Cell::new(f64::NAN));
+            let seen = at_root.clone();
+            wrong_bound::arm(move |node, bound, _| {
+                if node == 1 {
+                    seen.set(bound);
+                }
+                match (node == 1, root_only) {
+                    (true, true) => bound + delta,
+                    (false, false) => bound.max(seen.get() + delta),
+                    _ => bound,
+                }
+            });
+            let s = solve(&m);
+            let raised = wrong_bound::disarm();
+            assert!(
+                at_root.get().is_finite(),
+                "{name}: the root was not bounded"
+            );
+            match root_only {
+                true => assert_eq!(raised, 1, "{name}: the root's bound was not raised"),
+                false => assert!(raised > 0, "{name}: no bound below the root was raised"),
+            }
+            assert!(s.bound_contradicted, "{name} {s:?}");
+            assert_ne!(s.status, SolveStatus::Optimal, "{name} {s:?}");
+            assert_eq!((s.bound, s.root_bound), (None, None), "{name} {s:?}");
+            // The point is kept, and it is a point of the model.
+            let x = s.x.unwrap();
+            assert_eq!(PointCheck::new(&m).unwrap().check(&x).unwrap().x, x);
+            asserted += 1;
+        }
+        assert_eq!(asserted, 3);
+    }
+
+    /// #1296, what the test cannot see: a wrong bound that no point found lies below. On
+    /// `dispatch` the root's bound raised to 1e-3 over the optimum (3155.5582) leaves the
+    /// search with a point at 3155.628, above it, and it certifies that point within its gap.
+    /// The point that would show the bound wrong is never found, so nothing contradicts it.
+    #[test]
+    fn a_wrong_bound_that_no_point_lies_below_is_not_seen_1296() {
+        use crate::bnb::spatial_tree::wrong_bound;
+        let m = load("dispatch");
+        let honest = solve(&m);
+        let (opt, root) = (honest.objective.unwrap(), honest.root_bound.unwrap());
+        let delta = opt - root + 1e-3;
+        wrong_bound::arm(move |node, bound, _| if node == 1 { bound + delta } else { bound });
+        let s = solve(&m);
+        assert_eq!(wrong_bound::disarm(), 1);
+        assert!(s.objective.unwrap() > opt + 1e-3, "{s:?}");
+        assert!(!s.bound_contradicted, "{s:?}");
     }
 
     /// `minlplib.solu` optima.
