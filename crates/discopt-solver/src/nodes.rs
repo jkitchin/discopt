@@ -11,7 +11,7 @@
 
 use crate::{ObjectiveSense, SolveOptions};
 use discopt_core::bnb::in_tree_presolve::one_per_scalar;
-use discopt_core::bnb::point_check::PointCheck;
+use discopt_core::bnb::point_check::{CheckedPoint, PointCheck};
 use discopt_core::debug::{
     self, At, Back, Fate, Listener, Listening, PointOf, Search, Stands, Step,
 };
@@ -52,7 +52,29 @@ pub struct Watching<'m> {
 pub fn watch_nodes<'m>(
     model: &'m ModelRepr,
     opts: &SolveOptions,
-    f: impl FnMut(&NodeDone) + 'static,
+    mut f: impl FnMut(&NodeDone) + 'static,
+) -> Watching<'m> {
+    watch(model, opts, move |now| {
+        if let Now::Node(done) = now {
+            f(done);
+        }
+        true
+    })
+}
+
+/// What [`watch`] tells of.
+pub(crate) enum Now<'a> {
+    Node(&'a NodeDone),
+    /// A point of the model that is better than those before it, and the nodes and the bound
+    /// so far.
+    Point(&'a CheckedPoint, usize, Option<f64>),
+}
+
+/// [`watch_nodes`], and of the points: `f` says whether one counts.
+pub(crate) fn watch<'m>(
+    model: &'m ModelRepr,
+    opts: &SolveOptions,
+    f: impl FnMut(&Now<'_>) -> bool + 'static,
 ) -> Watching<'m> {
     let own = one_per_scalar(model).and_then(Result::ok);
     let mut watcher = Watcher {
@@ -92,6 +114,8 @@ struct Running {
     back: Back,
     /// Variables of its model; its own columns come after them.
     n: usize,
+    /// Its nodes so far.
+    nodes: usize,
     /// The points of the relaxations of the nodes in hand.
     points: HashMap<u64, Vec<f64>>,
 }
@@ -111,7 +135,7 @@ impl Running {
     }
 }
 
-impl<F> Watcher<F> {
+impl<F: FnMut(&Now<'_>) -> bool> Watcher<F> {
     /// The lower one of two values of a minimum, the higher one of a maximum.
     fn lower(&self, a: f64, b: f64) -> f64 {
         match self.model.objective_sense {
@@ -129,20 +153,29 @@ impl<F> Watcher<F> {
         let checked = (PointCheck::new(&self.model).ok())
             .filter(|_| x.len() == self.model.n_vars)
             .and_then(|check| check.switched(self.switched).check(x).ok());
-        if let Some(p) = checked {
-            self.best = Some(
-                self.best
-                    .map_or(p.objective, |v| self.lower(v, p.objective)),
-            );
+        let Some(p) = checked else { return };
+        if (self.best).is_some_and(|v| self.lower(v, p.objective) == v) {
+            return;
+        }
+        let nodes = self.before
+            + self
+                .running
+                .iter()
+                .flatten()
+                .map(|s| s.nodes)
+                .sum::<usize>();
+        if (self.f)(&Now::Point(&p, nodes, self.bound)) {
+            self.best = Some(p.objective);
         }
     }
 }
 
-impl<F: FnMut(&NodeDone)> Listener for Watcher<F> {
+impl<F: FnMut(&Now<'_>) -> bool> Listener for Watcher<F> {
     fn begins(&mut self, search: &Search<'_>) {
         self.running.push(search.back.clone().map(|back| Running {
             back,
             n: search.model.n_vars,
+            nodes: 0,
             points: HashMap::new(),
         }));
     }
@@ -157,6 +190,7 @@ impl<F: FnMut(&NodeDone)> Listener for Watcher<F> {
             }
             return;
         };
+        search.nodes = step.nodes;
         match (step.at, &step.node) {
             (At::BeforeImport, Some(node)) => {
                 if let Some(x) = step.look.point() {
@@ -191,7 +225,7 @@ impl<F: FnMut(&NodeDone)> Listener for Watcher<F> {
                     node_bound,
                     x,
                 };
-                (self.f)(&done);
+                (self.f)(&Now::Node(&done));
             }
             (At::Terminated, _) => {
                 self.before += step.nodes;

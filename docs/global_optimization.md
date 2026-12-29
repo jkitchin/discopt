@@ -337,11 +337,22 @@ taking out columns, are left out with a callback. And its time counts against `t
 costs about 0.05 to 0.1 ms and what your function takes, which shows on a small model with many
 nodes (a knapsack with 20,000 calls took 2.9 s instead of 1.8 s).
 
+`incumbent_callback` and `lazy_constraints` say which points are solutions. The solver asks about
+each point that would be the best one so far, and its answer is the best of those you keep. While
+you keep every point, the search is the one without a callback. After a refusal it goes on with
+methods that skip no solution, which can take longer. If a model has continuous variables, a refusal is
+about one point only: other values of them with the same integers may still be good, and nobody asked you
+about them. The result is then `feasible`, with a valid bound, unless a point as good as the bound was
+kept. Where a linear constraint can say what is wrong with a point, return it from
+`lazy_constraints`: that has no such gap. Return only constraints that the point breaks: one
+that it keeps refuses it too, but the solver then proves no bound better than its objective. A model with continuous variables only goes to the
+engines behind when it is linear or convex.
+
 **Any other option of `solve` that differs from its default makes it step aside**, because
 the option belongs to one of the other engines: `rlt=True`,
 `strategy="depth_first"`, `nlp_solver="ipopt"`, `pounce_options={...}`, `gdp_method="loa"`,
-`nlp_bb=True`, `heuristics={...}`, `deterministic=True`, a `SolverTuning`, a callback other
-than `node_callback`. An option changes the engine, then, and not only the thing it is named after. Compare
+`nlp_bb=True`, `heuristics={...}`, `deterministic=True`, a `SolverTuning`,
+`cut_callback`. An option changes the engine, then, and not only the thing it is named after. Compare
 `algorithm_route` before you put a change in time or in nodes down to the option.
 
 A `DISCOPT_*` environment variable that belongs to an engine does the same for the models of
@@ -373,7 +384,7 @@ that is still open. The point and the bound that it had are kept where they are 
 ### Choosing it yourself
 
 - `model.solve(solver="rust")` uses the Rust solver and nothing else. A model that it does not
-  cover, or a callback other than `node_callback`, is an error. Options that steer the other engines are ignored with a
+  cover, or a `cut_callback`, is an error. Options that steer the other engines are ignored with a
   warning, but `threads` and `gdp_method` (`"big-m"`, `"hull"`, `"mbigm"`, `"auto"`) work, and so does
   the limit `max_nodes`, which is 100,000 here unless you set it. The route begins with `rust: discopt-solver`.
 - `model.solve(solver="bb")` skips it and runs the branch and bound behind it.

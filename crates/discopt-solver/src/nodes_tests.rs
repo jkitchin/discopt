@@ -131,7 +131,7 @@ fn few_nodes() -> SolveOptions {
     }
 }
 
-fn whole(m: &Model) -> ModelRepr {
+pub(crate) fn whole(m: &Model) -> ModelRepr {
     crate::kept::Kept::of(m, None).split().0
 }
 

@@ -11845,7 +11845,7 @@ class Model:
             (heuristic mode if nonconvex) and suppresses the OA auto-route.
             When ``False``, forces spatial B&B. Both leave the Rust solver.
         lazy_constraints : callable, optional
-            Lazy constraint callback. Called at integer-feasible nodes.
+            Lazy constraint callback. Called with integer-feasible points.
             Should accept ``(ctx, model)`` and return a list of
             :class:`~discopt.callbacks.CutResult`. If cuts are returned,
             the solution is not accepted as incumbent until it satisfies
@@ -11853,12 +11853,13 @@ class Model:
         incumbent_callback : callable, optional
             Incumbent callback. Called when a new incumbent is about to
             be accepted. Should accept ``(ctx, model, solution)`` and
-            return ``True`` to accept or ``False`` to reject. A rejection
-            prunes the node that produced the point without proving the rest
-            of its box holds no acceptable point, so the solve is certified
+            return ``True`` to accept or ``False`` to reject. A model whose
+            variables are all integer is solved to the best point that is
+            accepted. With continuous variables a rejection says nothing of the
+            other points with the same integers, so the solve is certified
             ``optimal`` only if the accepted incumbent is within tolerance of
-            that node's bound; otherwise it reports ``feasible`` with the
-            node's bound kept in ``bound`` (#1964).
+            the bound there; otherwise it reports ``feasible`` with that bound
+            in ``bound`` (#1964).
         node_callback : callable, optional
             Node callback. Should accept ``(ctx, model)``; the return value is ignored.
             It watches the search of the default solver without changing it, and is
@@ -13392,6 +13393,8 @@ class Model:
                 threads=threads,
                 gdp_method=kwargs.get("gdp_method"),
                 node_callback=node_callback,
+                lazy_constraints=lazy_constraints,
+                incumbent_callback=incumbent_callback,
             )
             if debug is not None:
                 _t_solve0 += debug.held - _held  # a pause takes no time of the solve

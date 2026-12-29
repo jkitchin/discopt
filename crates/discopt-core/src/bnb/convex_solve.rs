@@ -21,7 +21,7 @@ use crate::bnb::mode_cuts::Modes;
 use crate::bnb::point_check::PointCheck;
 use crate::bnb::spatial_build::{BuildRefusal, RefusalKind};
 use crate::bnb::spatial_solve::{
-    box_centre, check_nesting, root_box, Extra, LocalSearch, LocalSolver, Monitor, Points,
+    box_centre, check_nesting, root_box, Extra, Judged, LocalSearch, LocalSolver, Monitor, Points,
     Solution, SolveMethod, SolveOptions, SolveStatus,
 };
 use crate::bnb::support_cuts::supports;
@@ -487,6 +487,7 @@ impl<'a> ProvenConvex<'a> {
             tidy: None,
             sign: convex.sign,
             offset: 0.0,
+            judge: opts.judge.clone().map(Judged::new),
             first: opts.first_point.clone(),
             gap: (opts.rel_gap, opts.abs_gap),
         };
