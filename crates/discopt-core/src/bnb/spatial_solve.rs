@@ -30,9 +30,9 @@ use crate::bnb::spatial_build::{
 };
 use crate::bnb::spatial_kernel::{attach_form_row_ranges, SpatialKernelSpec};
 use crate::bnb::spatial_tree::{
-    solve_spatial_tree_recorded, solve_spatial_tree_watched, FloorHook, FloorHookReply,
-    IncumbentPrice, LnsHook, LnsHookCall, PlungeRule, PrimalHook, RegionFn, SpatialTreeConfig,
-    TreeProgress, TreeStatus, WatchFn, NO_SIDE,
+    gap_closed, solve_spatial_tree_recorded, solve_spatial_tree_watched, FloorHook, FloorHookReply,
+    IncumbentPrice, Known, LnsHook, LnsHookCall, PlungeRule, PrimalHook, RegionFn,
+    SpatialTreeConfig, TreeProgress, TreeStatus, WatchFn, NO_SIDE,
 };
 use crate::bnb::{relaxation_milp, slp};
 use crate::clock::Instant;
@@ -44,6 +44,7 @@ use crate::presolve::extract_linear_rows;
 use crate::presolve::fbbt::{any_empty_beyond, fbbt_from_until, fbbt_until, Interval};
 use crate::presolve::nl_dive::{nl_dive, NlDiveOptions};
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -329,6 +330,64 @@ impl fmt::Debug for PointFinder {
     }
 }
 
+/// What a [`PointJudge`] says of a point.
+#[derive(Clone, Debug)]
+pub enum PointVerdict {
+    /// It is one.
+    Keep,
+    /// It is none, and no row says so.
+    Refuse,
+    /// It breaks a row `a x >= b` that every solution keeps, one of these.
+    Breaks(Vec<(Vec<(usize, f64)>, f64)>),
+}
+
+/// The caller's word on every point that the model accepts, before it counts (#2610). The bound
+/// is then one of the points that are left. Only the linear and the spatial search ask, and of
+/// the ways around them that the solver crate knows only those that keep every solution.
+#[derive(Clone)]
+pub struct PointJudge {
+    whole: bool,
+    says: Arc<Says>,
+}
+
+type Says = dyn Fn(&[f64], Option<f64>) -> PointVerdict + Send + Sync;
+
+impl PointJudge {
+    /// Ask `f`, with the values of the variables and of any columns a rewriting put after them,
+    /// and the objective there if it is known. `whole`: the integer variables are all that `f`
+    /// looks at, as there are no others.
+    pub fn new(
+        whole: bool,
+        f: impl Fn(&[f64], Option<f64>) -> PointVerdict + Send + Sync + 'static,
+    ) -> Self {
+        PointJudge {
+            whole,
+            says: Arc::new(f),
+        }
+    }
+
+    /// What is said of `x`, where the objective is `value`.
+    pub fn ask(&self, x: &[f64], value: Option<f64>) -> PointVerdict {
+        (self.says)(x, value)
+    }
+
+    /// Whether `x` counts.
+    pub fn keeps(&self, x: &[f64], value: Option<f64>) -> bool {
+        matches!(self.ask(x, value), PointVerdict::Keep)
+    }
+
+    /// Whether what is said of a point holds for all with its values of the integers.
+    pub fn is_whole(&self) -> bool {
+        self.whole
+    }
+}
+
+impl fmt::Debug for PointJudge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PointJudge")
+    }
+}
+
 /// Watches one search for its caller: logs its progress and answers whether to stop.
 /// Lines come at nodes 1, 2, 4, 8, ... and at every new best objective, all in the
 /// model's own objective.
@@ -426,6 +485,8 @@ pub struct SolveOptions {
     pub start: Option<Vec<f64>>,
     /// Where the spatial search asks for a point when it finds none itself.
     pub finder: Option<PointFinder>,
+    /// Asked about every point before it counts.
+    pub judge: Option<PointJudge>,
     /// Told of the first point.
     pub first_point: Option<FirstPoint>,
     /// Setting this to `true` ends the search at its next node with
@@ -575,6 +636,7 @@ impl Default for SolveOptions {
             threads: 0,
             start: None,
             finder: None,
+            judge: None,
             first_point: None,
             interrupt: None,
             log: None,
@@ -726,6 +788,104 @@ impl Solution {
     }
 }
 
+/// How often the box of one refused choice of the integers is split in a row, and how many
+/// nodes that choice gets in all. On models of MINLPLib, with callers who look at the integers
+/// and with callers who look at the others, 4 splits without the second limit ran into the
+/// time in 15 of 23 cases. 100 nodes found no better points than 30, and one split found
+/// worse ones than two.
+const REFUSED_SPLITS: usize = 2;
+const REFUSED_NODES: usize = 30;
+
+/// A [`PointJudge`] and the points it refused.
+///
+/// Where a refused point is as good as the bound of a box, the bound says no more: only a
+/// solution elsewhere in the box can. What the caller has against a point is often in its
+/// integers, and then no split of the other columns ends. So the integers are split first,
+/// until the box is of that point's integers alone, and such boxes get a few nodes. Then they
+/// are closed with the bound they have.
+pub(super) struct Judged {
+    judge: PointJudge,
+    /// The points with their internal values, the best one first.
+    refused: Vec<(f64, Vec<f64>)>,
+    /// By the integers of a refused point.
+    choices: HashMap<Vec<i64>, Refused>,
+    /// The least bound that a box was closed with. The search proves no more than that.
+    closed_at: f64,
+}
+
+/// What was done for one choice of the integers.
+#[derive(Default)]
+struct Refused {
+    nodes: usize,
+    /// The boxes that were split.
+    split: Vec<Vec<(f64, f64)>>,
+}
+
+impl Judged {
+    pub(super) fn new(judge: PointJudge) -> Self {
+        Judged {
+            judge,
+            refused: Vec::new(),
+            choices: HashMap::new(),
+            closed_at: f64::INFINITY,
+        }
+    }
+
+    fn refused(&mut self, value: f64, x: Vec<f64>) {
+        let from = self.refused.partition_point(|p| p.0 < value);
+        let same = self.refused[from..].iter().take_while(|p| p.0 == value);
+        if !same.into_iter().any(|p| p.1 == x) {
+            self.refused.insert(from, (value, x));
+        }
+    }
+
+    /// What to do with the box `ends`, whose bound is `bound`.
+    fn known(
+        &mut self,
+        ends: &[(f64, f64)],
+        is_int: &[bool],
+        bound: f64,
+        config: &SpatialTreeConfig,
+    ) -> Option<Known> {
+        if self.judge.is_whole() || self.refused.is_empty() {
+            return None; // where all are integers, the box of one point is found to be empty
+        }
+        let integers = || (0..ends.len()).filter(|&j| is_int[j]);
+        let free = integers().find(|&j| ends[j].0 < ends[j].1);
+        let key: Vec<i64> = integers().map(|j| ends[j].0 as i64).collect();
+        if let (None, Some(choice)) = (free, self.choices.get_mut(&key)) {
+            choice.nodes += 1;
+            if choice.nodes > REFUSED_NODES && bound >= self.closed_at {
+                return Some(Known::Enough);
+            }
+        }
+
+        // The refused points of the box that are as good as its bound.
+        let below = |p: &(f64, Vec<f64>)| p.0 < bound && !gap_closed(p.0, bound, config);
+        let from = self.refused.partition_point(below);
+        let inside = |x: &[f64]| x.iter().zip(ends).all(|(x, e)| e.0 <= *x && *x <= e.1);
+        let (_, x) = self.refused[from..]
+            .iter()
+            .take_while(|p| p.0 <= bound || gap_closed(bound, p.0, config))
+            .find(|p| inside(&p.1))?;
+        if let Some(j) = free {
+            let side = if x[j] < ends[j].1 { 0.5 } else { -0.5 };
+            return Some(Known::Split(j, x[j] + side));
+        }
+        let choice = self.choices.entry(key).or_default();
+        let around = |b: &&Vec<(f64, f64)>| {
+            let mut both = b.iter().zip(ends);
+            both.all(|(b, e)| b.0 <= e.0 && e.1 <= b.1)
+        };
+        if choice.split.iter().filter(around).count() >= REFUSED_SPLITS {
+            self.closed_at = self.closed_at.min(bound);
+            return Some(Known::Enough);
+        }
+        choice.split.push(ends.to_vec());
+        None
+    }
+}
+
 /// How well a tidy point keeps the rows and bounds: a tenth of what is allowed.
 const TIDY: f64 = 1e-7;
 
@@ -740,6 +900,8 @@ pub(super) struct Points<'a> {
     /// `internal = sign * objective - offset`, the kernel's minimise units.
     pub(super) sign: f64,
     pub(super) offset: f64,
+    /// Asked about a point before it is `best`.
+    pub(super) judge: Option<Judged>,
     /// Told when there is a first one.
     pub(super) first: Option<FirstPoint>,
     /// The gap that ends the search, relative and absolute.
@@ -787,7 +949,9 @@ impl Points<'_> {
         let better = |p: &CheckedPoint| best.is_none_or(|b| sign * p.objective < b);
         if better(&p) {
             if let Some(clean) = self.check.cleaned(&p) {
-                self.note_tidy(&clean);
+                if self.judge.is_none() {
+                    self.note_tidy(&clean);
+                }
                 let size = p.objective.abs();
                 let gap = self.gap.1.max(self.gap.0 * size);
                 let cost = sign * (clean.objective - p.objective);
@@ -798,7 +962,18 @@ impl Points<'_> {
                 }
             }
         }
-        self.note_tidy(&p);
+        if better(&p) {
+            if let Some(judge) = &mut self.judge {
+                if !judge.judge.keeps(&p.x, Some(p.objective)) {
+                    judge.refused(sign * p.objective - self.offset, p.x);
+                    return None;
+                }
+            }
+        }
+        // One that is not the best was not asked about.
+        if self.judge.is_none() || better(&p) {
+            self.note_tidy(&p);
+        }
         let value = sign * p.objective - self.offset;
         if better(&p) {
             self.best = Some(p);
@@ -2126,6 +2301,7 @@ pub fn first_point(
             ObjectiveSense::Maximize => -1.0,
         },
         offset: 0.0,
+        judge: opts.judge.clone().map(Judged::new),
         first: opts.first_point.clone(),
         gap: (opts.rel_gap, opts.abs_gap),
     };
@@ -2199,7 +2375,11 @@ fn search_spatial(
         ObjectiveSense::Maximize => -1.0,
     };
     // A complete start the model accepts. NaN never passes the check.
-    let mut given = start.and_then(|s| check.check(s).ok());
+    let mut given = (start.and_then(|s| check.check(s).ok())).filter(|p| {
+        opts.judge
+            .as_ref()
+            .is_none_or(|j| j.keeps(&p.x, Some(p.objective)))
+    });
     let shape = (opts.memory.as_ref()).and_then(|m| Some((m, Shape::of(model)?)));
     let before = shape.as_ref().and_then(|(m, shape)| m.tree(shape));
     let last = (before.as_ref().zip(shape.as_ref()))
@@ -2261,6 +2441,7 @@ fn search_spatial(
         tidy: None,
         sign,
         offset,
+        judge: opts.judge.clone().map(Judged::new),
         first: opts.first_point.clone(),
         gap: (opts.rel_gap, opts.abs_gap),
     });
@@ -2400,12 +2581,20 @@ fn search_spatial(
         }
         old.unwrap_or_else(Record::new)
     });
-    let mut region = |lo: &[f64], hi: &[f64]| {
+    let mut region = |lo: &[f64], hi: &[f64], bound: f64| {
         let points = &mut *points.borrow_mut();
         match points.check.region(lo, hi) {
-            Region::Empty => Some(f64::INFINITY),
-            Region::Point(p) => points.offer(&p.x),
-            Region::Open => None,
+            Region::Empty => Some(Known::Value(f64::INFINITY)),
+            // A refused point leaves the box with none.
+            Region::Point(p) => {
+                let nothing = points.judge.is_some().then_some(f64::INFINITY);
+                points.offer(&p.x).or(nothing).map(Known::Value)
+            }
+            Region::Open => {
+                let judge = points.judge.as_mut()?;
+                let ends = points.check.ends(lo, hi);
+                judge.known(&ends, &build.spec.integrality, bound, &config)
+            }
         }
     };
     let mut solve_milp = |incumbent: Option<f64>, _: f64| -> FloorHookReply {
@@ -2597,6 +2786,7 @@ mod tests {
                     count: 0,
                     sign: 1.0,
                     offset: 0.0,
+                    judge: None,
                     first: None,
                     gap,
                     tidy: None,
@@ -2812,6 +3002,7 @@ mod tests {
             offset: 0.0,
             best: Some(poor.clone()),
             tidy: None,
+            judge: None,
             first: None,
             gap: (1e-4, 1e-6),
         };
@@ -2855,6 +3046,7 @@ mod tests {
                 offset: 0.0,
                 best: Some(lead.clone()),
                 tidy: Some(tidy.clone()),
+                judge: None,
                 first: None,
                 gap: (1e-4, 1e-6),
             };
@@ -2887,6 +3079,7 @@ mod tests {
                 offset: 0.0,
                 best: None,
                 tidy: None,
+                judge: None,
                 first: None,
                 gap: (1e-4, 1e-6),
             };
@@ -3033,6 +3226,7 @@ mod tests {
                     count: 0,
                     sign: 1.0,
                     offset: 0.0,
+                    judge: None,
                     first: None,
                     gap: (1e-4, 1e-6),
                 };
@@ -3099,6 +3293,7 @@ mod tests {
                     count: 0,
                     sign: 1.0,
                     offset: 0.0,
+                    judge: None,
                     first: None,
                     gap: (1e-4, 1e-6),
                     tidy: None,
@@ -3193,6 +3388,7 @@ mod tests {
             count: 0,
             sign: 1.0,
             offset: 0.0,
+            judge: None,
             first: None,
             gap: (1e-4, 1e-6),
         };
@@ -3280,6 +3476,7 @@ mod tests {
                 count: 0,
                 sign: 1.0,
                 offset: 0.0,
+                judge: None,
                 first: None,
                 gap: (1e-4, 1e-6),
             };
@@ -3304,6 +3501,7 @@ mod tests {
                 count: 0,
                 sign: 1.0,
                 offset: 0.0,
+                judge: None,
                 first: None,
                 gap: (1e-4, 1e-6),
             };
@@ -3329,6 +3527,7 @@ mod tests {
                 count: 0,
                 sign: 1.0,
                 offset: 0.0,
+                judge: None,
                 first: None,
                 gap: (1e-4, 1e-6),
             };
@@ -3381,6 +3580,37 @@ mod tests {
         }
     }
 
+    /// A caller who refuses points is asked about those near the MILP's too, and one that is
+    /// refused is no value to stop at: without it there are others as good (#2610, #2953).
+    #[test]
+    fn points_near_the_milp_are_for_the_judge() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Mutex;
+        let optimum = 290.56685300;
+        let asked = Arc::new(AtomicUsize::new(0));
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let (count, seen) = (asked.clone(), lines.clone());
+        let opts = SolveOptions {
+            time_limit: Some(Duration::from_secs(6)),
+            judge: Some(PointJudge::new(false, move |_, _| {
+                count.fetch_add(1, Ordering::Relaxed);
+                PointVerdict::Refuse
+            })),
+            log: Some(Log::new(move |line: &str| {
+                seen.lock().unwrap().push(line.to_owned());
+            })),
+            ..SolveOptions::default()
+        };
+        let s = solve_spatial(&load("tspn08"), &opts).unwrap();
+        let milp = |line: &String| line.starts_with("MILP of the relaxation: ");
+        assert!(lines.lock().unwrap().iter().any(milp));
+        // Without the step there is no point to ask about.
+        assert!(asked.load(Ordering::Relaxed) > 0);
+        assert!(s.x.is_none() && s.objective.is_none(), "{s:?}");
+        assert_eq!(s.status, SolveStatus::TimeLimit);
+        assert!(s.bound.is_some_and(|b| b <= optimum * 1.001), "{s:?}");
+    }
+
     /// The tree asks for both at its 1st, 2nd, 4th node and so on (#2928).
     #[test]
     fn a_local_solve_that_finds_nothing_leads_to_a_search_near_the_best_point() {
@@ -3395,6 +3625,7 @@ mod tests {
                 sign: 1.0,
                 offset: 0.0,
                 best: Some(best),
+                judge: None,
                 first: None,
                 gap: (1e-4, 1e-6),
             };
@@ -3423,6 +3654,7 @@ mod tests {
                 sign: 1.0,
                 offset: 0.0,
                 best: Some(start),
+                judge: None,
                 first: None,
                 gap: (1e-4, 1e-6),
             };
@@ -3458,6 +3690,7 @@ mod tests {
                 sign: 1.0,
                 offset: 0.0,
                 best: Some(start),
+                judge: None,
                 first: None,
                 gap: (1e-4, 1e-6),
             };

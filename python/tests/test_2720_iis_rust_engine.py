@@ -221,6 +221,8 @@ def test_a_model_with_no_objective_goes_straight_to_the_search():
     for seed in range(3):
         code = _FEASIBILITY.replace("SEED", str(seed))
         zero, cost = code.replace("COST", "0.0"), code.replace("COST", "1.0")
+        # The rule is decided before the search, and that took a third of the time of the test.
+        cost = cost.replace("time_limit=60", "time_limit=60, max_nodes=1")
         out, ctr = _solve_counted(zero)
         assert out[0] == "optimal" and out[1] <= 1e-6
         assert ctr["FeasibilitySearchFirst"] == 1
