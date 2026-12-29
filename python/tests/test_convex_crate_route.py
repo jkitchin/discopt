@@ -148,7 +148,6 @@ _DECLINED = {
     "nlp_bb": True,
     "lazy_constraints": lambda ctx, model: [],
     "incumbent_callback": lambda ctx, model, sol: True,
-    "node_callback": lambda ctx, model: None,
     "cut_callback": lambda ctx, model: [],
     "gauss_newton": True,
     "tuning": SolverTuning(),
@@ -178,8 +177,10 @@ def test_every_option_of_model_solve_is_honoured_or_declined():
         # ``heuristics`` arrives as a tuning.
         "stream",
         "heuristics",
-        # The debugger listens to the crate's search (#2933).
+        # The debugger listens to the crate's search (#2933), and so does the callback
+        # (test_2610_node_callback.py).
         "debug",
+        "node_callback",
         "self",
         "kwargs",
     }
@@ -190,6 +191,8 @@ def test_every_option_of_solve_model_declines_when_it_is_set():
     checked = 0
     for name, p in inspect.signature(S.solve_model).parameters.items():
         if name in S._CRATE_HONOURS or p.default is inspect.Parameter.empty:
+            continue
+        if name == "node_callback":  # the convex class has a tree to call it from
             continue
         other = (not p.default) if isinstance(p.default, bool) else "something else"
         assert S._crate_declines("convex", {name: p.default}) is None, name

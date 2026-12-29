@@ -330,11 +330,18 @@ problems that a convex one with integers is solved by. Without it, or with `thre
 default, the solver takes one per CPU and at most four; `DISCOPT_MILP_THREADS=1` asks for one.
 The search of a nonconvex model has one thread.
 
+`node_callback` watches the search and does not steer it. It is called after each node, with
+the bound, the value and the node's point for the model as you wrote it. A solve with one can still
+differ from a solve without, for two reasons. A few steps that come before the solver, such as
+taking out columns, are left out with a callback. And its time counts against `time_limit`: a call
+costs about 0.05 to 0.1 ms and what your function takes, which shows on a small model with many
+nodes (a knapsack with 20,000 calls took 2.9 s instead of 1.8 s).
+
 **Any other option of `solve` that differs from its default makes it step aside**, because
 the option belongs to one of the other engines: `rlt=True`,
 `strategy="depth_first"`, `nlp_solver="ipopt"`, `pounce_options={...}`, `gdp_method="loa"`,
-`nlp_bb=True`, `heuristics={...}`, `deterministic=True`, a `SolverTuning`, a callback. An
-option changes the engine, then, and not only the thing it is named after. Compare
+`nlp_bb=True`, `heuristics={...}`, `deterministic=True`, a `SolverTuning`, a callback other
+than `node_callback`. An option changes the engine, then, and not only the thing it is named after. Compare
 `algorithm_route` before you put a change in time or in nodes down to the option.
 
 A `DISCOPT_*` environment variable that belongs to an engine does the same for the models of
@@ -366,7 +373,7 @@ that is still open. The point and the bound that it had are kept where they are 
 ### Choosing it yourself
 
 - `model.solve(solver="rust")` uses the Rust solver and nothing else. A model that it does not
-  cover, or a callback, is an error. Options that steer the other engines are ignored with a
+  cover, or a callback other than `node_callback`, is an error. Options that steer the other engines are ignored with a
   warning, but `threads` and `gdp_method` (`"big-m"`, `"hull"`, `"mbigm"`, `"auto"`) work, and so does
   the limit `max_nodes`, which is 100,000 here unless you set it. The route begins with `rust: discopt-solver`.
 - `model.solve(solver="bb")` skips it and runs the branch and bound behind it.
