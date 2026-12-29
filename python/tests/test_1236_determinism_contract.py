@@ -34,8 +34,9 @@ from discopt.modeling.core import from_nl
 
 DATA = os.path.join(os.path.dirname(__file__), "data", "minlplib_nl")
 
-#: Instances that certify quickly, one per engine family the issue exercised:
-#: the MILP driver via the integer-bilinear lift, and the native spatial kernel.
+#: Instances that certify quickly. All three are solved by the Rust crate's spatial search,
+#: which honours ``deterministic`` (#2610): before it did, such a call left the crate for the
+#: Python routes, and on the crate nvs13 explored 17, 23 and 17 nodes in three solves.
 CERTIFYING = ("nvs02", "nvs14", "nvs13")
 
 REPEATS = 3
@@ -115,6 +116,13 @@ def test_a_certifying_solve_explores_the_same_tree_every_time(name):
             f"{name} exited {r.status!r}, not `optimal` -- this test asserts the "
             "CERTIFYING contract and cannot run against a budgeted exit"
         )
+
+    # The contract is the crate's to keep: a deterministic call is not sent elsewhere.
+    for r in runs:
+        assert (r.solver_stats or {}).get("rust/class") == "spatial", (
+            f"{name} was not solved by the crate: route {r.algorithm_route!r}"
+        )
+        assert r.algorithm_route.startswith("rust-spatial"), r.algorithm_route
 
     nodes = {r.node_count for r in runs}
     assert len(nodes) == 1, (

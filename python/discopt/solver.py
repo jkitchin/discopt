@@ -46738,6 +46738,12 @@ _CRATE_HONOURS = frozenset(
         # Threads of the MILP engine's tree, alone and under a convex or a linearized
         # model. Every other search of the crate is serial, and no route behind it reads this.
         "threads",
+        # The crate's option of that name: each share of the time a stage is given becomes
+        # the counts it stops at, only the time limit is read from the clock, and every tree
+        # is serial. Before it, three crate solves of nvs13 explored 17, 23 and 17 nodes; on
+        # the 62 in-repo models the crate proves in 60 s, solved 5 times each beside two busy
+        # loops, 2 disagreed (nvs13 and tspn12), and none with it.
+        "deterministic",
     }
 )
 
@@ -46787,8 +46793,6 @@ def _crate_declines(which: str, options: Mapping[str, Any]) -> Optional[str]:
         if value is default or (isinstance(value, (bool, int, float, str)) and value == default):
             continue
         return f"option {name}"
-    if _deterministic_active():
-        return "deterministic"
     if _solver_tuning_is_set():
         return "a tuning in scope"
     for key, value in os.environ.items():
@@ -46972,6 +46976,7 @@ def _solve_by_crate(
     lazy_constraints: Optional[Callable] = None,
     incumbent_callback: Optional[Callable] = None,
     cut_callback: Optional[Callable] = None,
+    deterministic: bool = False,
 ) -> Optional[SolveResult]:
     """Solve ``model`` with the Rust crate if it belongs to a class of ``takes``.
 
@@ -46982,9 +46987,15 @@ def _solve_by_crate(
     ``threads`` above 1 is the number the crate's MILP engine takes. 1 is the default of
     ``Model.solve``, so it asks for nothing: the engine takes :func:`_milp_tree_threads`, as
     it does for 0. ``gdp_method`` is one of :data:`_CRATE_GDP_METHODS`.
+
+    ``deterministic`` (or a scope with it on) is the crate's option of that name. The
+    shares of the time this function gives (the look for convexity, the proof) are then the
+    whole time left, and no Python heuristic is offered to the search: their ends were read
+    from the clock.
     """
     from discopt import _rust
 
+    deterministic = bool(deterministic or _deterministic_active())
     asked_threads = 1 if threads is None else _whole_option("threads", threads)
     takes = [which for which in takes if hasattr(_rust, _CRATE_CLASSES[which].entry)]
     if not takes:
@@ -47023,13 +47034,15 @@ def _solve_by_crate(
             continue  # with both the crate has one search for every nonlinear model
         # The routes of a convex MINLP ask no callback about its points or for cuts.
         if which == "spatial" and not (steers and not _is_pure_continuous(model)):
-            prove = min(_CONVEX_LOOK_SHARE * left(), _CONVEX_LOOK_MAX_S)
+            prove = left()
+            if not deterministic:
+                prove = min(_CONVEX_LOOK_SHARE * prove, _CONVEX_LOOK_MAX_S)
             if not _plainly_nonconvex(model, prove) and _proved_convex_here(
                 model, prove, float(gap_tolerance), abs_gap_tol
             ):
                 return None  # a convex model has routes of its own, with multipliers
         find = None
-        if which == "spatial" and start is None and warm_start is None:
+        if which == "spatial" and start is None and warm_start is None and not deterministic:
             # Once: the crate may search in turns.
             find = functools.cache(functools.partial(_early_point, model, float(time_limit), left))
         held = 0.0 if debug is None else debug.held
@@ -47052,6 +47065,7 @@ def _solve_by_crate(
                 on_point if judged else None,
                 lazy_constraints is not None,
                 None if cut_callback is None else on_cut,
+                deterministic,
             )
         if debug is not None:
             t0 += debug.held - held  # nobody pays for a pause
@@ -47164,11 +47178,13 @@ def _ask_crate(
     on_point: Optional[Callable[[Model], Any]] = None,
     writes_rows: bool = False,
     on_cut: Optional[Callable[[Model], Any]] = None,
+    deterministic: bool = False,
 ) -> Optional[SolveResult]:
     """The crate's judged answer for ``model`` as one of the class ``which``, or ``None``.
 
     ``on_node``, ``on_point`` and ``on_cut`` give the crate's arguments of these names for the
-    model it is asked about."""
+    model it is asked about. ``deterministic`` is the crate's option of that name, with one
+    thread for every tree."""
     from discopt import _rust
     from discopt._repr_cache import readonly_model_repr
 
@@ -47199,6 +47215,8 @@ def _ask_crate(
     )
     if find is not None:
         options["finder"] = _timing.as_interpreted(find)
+    if deterministic:
+        options["deterministic"] = True
     if which == "lp":
         for name in ("max_nodes", "start", "log"):
             del options[name]  # there is no search, and the simplex starts by itself
@@ -47210,6 +47228,8 @@ def _ask_crate(
             options["threads"] = threads
     elif which != "geometric":
         options["threads"] = threads if threads > 1 else _milp_tree_threads()
+    if deterministic and "threads" in options:
+        options["threads"] = 1  # the crate makes every tree serial anyway
     if which == "logic":
         options["switched"] = True
     if which in ("logic", "spatial"):
@@ -47220,7 +47240,7 @@ def _ask_crate(
         share, most = _CRATE_PROOF_SHARE, _CRATE_PROOF_MAX_S
         if which == "continuous":  # little is left to do once it is proven
             share, most = _CONVEX_LOOK_SHARE, _CONVEX_LOOK_MAX_S
-        options["prove_time_s"] = min(share * seconds, most)
+        options["prove_time_s"] = seconds if deterministic else min(share * seconds, most)
     if on_node is not None:
         options["on_node"] = on_node(work)
     if on_point is not None:

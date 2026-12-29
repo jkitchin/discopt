@@ -275,7 +275,12 @@ fn least(terms: &Terms, deadline: Option<Instant>) -> Option<HashMap<usize, bool
         });
     }
     let (order, cells) = best_order(&whole, &meets, deadline)?;
-    let left = deadline.map(|d| d.saturating_duration_since(Instant::now()).as_secs_f64());
+    // Under `determine`, measured against the caller's whole limit, not the time left: what
+    // is left depends on how fast the machine was until now.
+    let left = match clock::is_deterministic() {
+        true => clock::limit().map(|t| t.as_secs_f64()),
+        false => deadline.map(|d| d.saturating_duration_since(Instant::now()).as_secs_f64()),
+    };
     if left.is_some_and(|t| cells as f64 / CELLS_PER_SECOND > 0.5 * t) {
         return None;
     }

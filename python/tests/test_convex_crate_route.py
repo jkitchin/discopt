@@ -142,7 +142,6 @@ def test_an_extension_without_the_crate_runs_the_other_routes(crate, monkeypatch
 #: What the crate does not honour, one call per option of ``Model.solve``.
 _DECLINED = {
     "sensitivity": True,
-    "deterministic": True,
     "partitions": 2,
     "skip_convex_check": True,
     "nlp_bb": True,
@@ -170,6 +169,8 @@ def test_every_option_of_model_solve_is_honoured_or_declined():
         "llm",
         "validate",
         "verify_incumbent",
+        # One thread and work caps for the crate's role-2 clocks (#2610).
+        "deterministic",
         # A streaming solve leaves ``Model.solve`` before the crate is asked;
         # ``heuristics`` arrives as a tuning.
         "stream",
@@ -217,7 +218,6 @@ def test_a_setting_of_the_other_routes_names_them(monkeypatch, key):
 @pytest.mark.parametrize(
     "options",
     [
-        {"deterministic": True},
         {"heuristics": {}},
         {"rens": False},
         {"tuning": SolverTuning()},
@@ -229,6 +229,16 @@ def test_such_a_solve_does_not_ask_the_crate(crate, options):
     assert crate == []
     assert not route_of(r).startswith("rust")
     assert r.objective == pytest.approx(1.25, abs=1e-4)
+
+
+@needs_crate
+def test_deterministic_reaches_the_crate(crate):
+    """#2610: the crate honours ``deterministic`` and answers such a solve itself."""
+    r = _model().solve(time_limit=30, deterministic=True)
+    (_, kwargs) = crate[0]
+    assert kwargs["deterministic"] is True
+    assert route_of(r).startswith("rust") and r.gap_certified
+    assert r.objective == pytest.approx(1.25, abs=1e-5)
 
 
 @needs_crate

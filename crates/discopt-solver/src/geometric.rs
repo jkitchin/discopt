@@ -553,6 +553,7 @@ pub fn solve_geometric(
     model: &ModelRepr,
     opts: &SolveOptions,
 ) -> Result<Option<Solution>, BuildRefusal> {
+    let _determined = discopt_core::clock::determine(opts.deterministic, opts.time_limit);
     let started = Instant::now();
     if (model.variables.iter()).any(|v| v.var_type != VarType::Continuous) {
         return Ok(None);

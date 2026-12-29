@@ -430,9 +430,14 @@ impl Lowered {
         let extra = opts
             .time_limit
             .map_or(SETTLE_MIN, |t| SETTLE_MIN.min(t / 10));
+        // `extra` is a share (role 2): under `determine` the settling ends on its own caps, or
+        // at the caller's deadline. After an interrupt it stays as short as it is.
         let left = match found.status {
             SolveStatus::Interrupted => Some(extra),
-            _ => deadline.map(|d| d.saturating_duration_since(Instant::now()).max(extra)),
+            _ => deadline.map(|d| {
+                let left = d.saturating_duration_since(Instant::now()).max(extra);
+                discopt_core::clock::budget(left)
+            }),
         };
         let settling = SolveOptions {
             start: None,

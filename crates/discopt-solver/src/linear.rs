@@ -275,6 +275,7 @@ pub struct Vertex {
 /// model, of the bound of the duals against the gaps of `opts`, or of the ray of an unbounded
 /// one. [`crate::solve`] has other ways to go on. A start in `opts` is not used.
 pub fn solve_lp(model: &ModelRepr, opts: &SolveOptions) -> Result<Option<Vertex>, BuildRefusal> {
+    let _determined = discopt_core::clock::determine(opts.deterministic, opts.time_limit);
     let refusal = |kind| move |detail| BuildRefusal { kind, detail };
     let expanded = (one_per_scalar(model).transpose()).map_err(refusal(RefusalKind::Array))?;
     let model = expanded.as_ref().unwrap_or(model);
@@ -980,7 +981,9 @@ impl Milp {
             l[j] = start[j].round().clamp(self.l[j], self.u[j]);
             u[j] = l[j];
         }
-        let time = opts.time_limit.map(|t| t.mul_f64(START_SHARE));
+        let time = opts
+            .time_limit
+            .map(|t| clock::budget(t.mul_f64(START_SHARE)));
         let r = self.run(
             Run {
                 l: &l,
@@ -1239,8 +1242,10 @@ impl Milp {
                 None => 0,
             },
             node_hook_cut_cap: HOOK_ROWS,
-            root_cut_time_s: Some(cut_time),
-            root_cut_noinc_time_s: Some((0.5 * cut_time).max(0.5)),
+            // Shares of the time (role 2): a deterministic root ends on its round counts.
+            root_cut_time_s: (!clock::is_deterministic()).then_some(cut_time),
+            root_cut_noinc_time_s: (!clock::is_deterministic())
+                .then_some((0.5 * cut_time).max(0.5)),
             relaxable_rows: None,
             caller_rechecks_points: false,
             presolve_infeasible_claim: false,
