@@ -627,7 +627,7 @@ def test_refresh_tracks_a_narrowing_and_an_unbounded_widening(method):
     m.mcp(x - z, z, lb=0, ub=10, method=method)
     assert _ub(m, "_compl0_wp_") == [pytest.approx(4.0)]
     x.ub = 2.0
-    assert refresh_lowering_bounds(m, context="t") >= 1
+    assert refresh_lowering_bounds(m, context="t") == 1
     assert _ub(m, "_compl0_wp_") == [pytest.approx(2.0)]
     x.ub = np.inf
     m.minimize((x - 20) ** 2)
@@ -640,7 +640,7 @@ def test_refresh_tracks_a_narrowing_and_an_unbounded_widening(method):
     assert r.status == "optimal" and r.objective == pytest.approx(0.0, abs=_TOL)
     assert float(r.x["z"]) == pytest.approx(0.0, abs=1e-5)
     assert float(r.x["_compl0_wp_1"]) == pytest.approx(20.0, abs=1e-5)
-    assert refresh_lowering_bounds(m, context="t") >= 1
+    assert refresh_lowering_bounds(m, context="t") == 1
     assert _ub(m, "_compl0_wp_") == [np.inf]
 
 

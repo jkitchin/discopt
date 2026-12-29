@@ -33203,3 +33203,18 @@ Six proofs were lost for 52 won. Three of these models have a least value that i
 | 183 `.nl` files | 158 | 158 | 172, 172 |
 
 Nothing that `main` proves is lost and no two proofs disagree. The 105 have the node counts they had before the merge.
+
+*Each switch alone*, on the merged build, off against on, interleaved, one thread, four at a time:
+
+| | all on | `DISCOPT_CUT_UNIT=0` | `DISCOPT_SHARE_COLUMNS=0` |
+|---|---|---|---|
+| 127 smaller MacMPEC models, 10 s, proved | 105 | 101 | 85 |
+| the same, wall | 262 s | 305 s | 450 s |
+| 183 `.nl` files, 5 s, proved | 157 | 157 | 157 |
+| the same, with a point | 172 | 173 | 172 |
+
+Neither switch loses a proof on either list when it is on. The cut unit proves `portfl-i-1` to `4`, the shares the 20 `gnash` models. On the `.nl` files both are neutral: with and without the cut unit six models that are proved have another tree (`nvs23` 184 and 144 nodes, `ex1252` 1,953 and 1,941, `ex8_5_4` 729 and 713), and the one point fewer is `heatexch_gen1` at the clock. (157 and not 158 as above: `kall_circles_c8a` was proved at 4.8 s of the 5 there.) Against `minlplib.solu`, 492 bounds, none wrong. Each of the 514 points passes `verify_point` on the file as `from_nl` reads it; two complementarity files could not be checked that way.
+
+**A point near a pole, still open.** Shares take a sum with positive weights over variables with the lower bound 0. For any other `t` that a row defines, `z / t >= 2` with `z <= t` by the rows, which has no solution, is still answered with `t = 6e-14` and `z = 1e-13`: each row holds within its tolerance, the quotient of the point is 2.2, and that of the `t` its row gives is 1. The tree in Python and `DISCOPT_SHARE_COLUMNS=0` do the same for a sum that shares do take. It was so before the shares.
+
+**Models that recentring declines** are the caller's own solve now (`_UNRECENTRED_DEPTH`), and go to the Rust solver whatever their logic is. 79 models (those of `serialize_builder_cases.py`, the native GDPlib, 24 random disjunctive ones with an offset of 1e3 to 1e5), with `DISCOPT_RECENTRE_RATIO=1e-9` so that any offset asks for recentring: 26 were declined, all 26 are proved either way with the same values, 3.8 s against 16.1 s, and each point passes `verify_point`. The other 53 did not change.
