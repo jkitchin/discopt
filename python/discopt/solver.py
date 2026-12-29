@@ -47821,6 +47821,9 @@ def _rust_result(
     the declared model. A point that fails is not returned, and neither is a bound beside
     it, because the crate checks its points too: a disagreement is a bug on one side.
     ``infeasible`` is refused when the caller's ``start`` passes.
+
+    The crate has a bound only where it proved one (``Solution::bound``), so one that is kept
+    is claimed valid however the search ended (#1244).
     """
     from discopt._affine_evaluator import _affine_evaluator
     from discopt.modeling.core import ObjectiveSense
@@ -47868,7 +47871,13 @@ def _rust_result(
         return SolveResult(status="infeasible", gap_certified=True, **common)
     limit = status if status in ("time_limit", "node_limit") else None
     if raw["x"] is None:
-        return SolveResult(status=limit or "unknown", bound=bound, gap_certified=False, **common)
+        return SolveResult(
+            status=limit or "unknown",
+            bound=bound,
+            bound_valid=bound is not None,
+            gap_certified=False,
+            **common,
+        )
     x = np.asarray(raw["x"][:n_decl], dtype=np.float64)
     verdict = verify_point(model, x, with_objective=True, evaluator=rows)
     if not verdict.ok:
@@ -47923,6 +47932,7 @@ def _rust_result(
         status="optimal" if proved else limit or "feasible",
         objective=objective,
         bound=bound,
+        bound_valid=bound is not None,
         gap=_relative_gap_from_objective_bound(objective, bound),
         x=_unpack_solution(model, x),
         gap_certified=proved,

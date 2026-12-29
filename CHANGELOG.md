@@ -249,6 +249,11 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **`bound_valid` is `True` for the bound of a solve that a limit ended (#1244).** The Rust solver, the default for most
+  models, gives a bound only where it proved one, but the result said so at `optimal` only: at `time_limit`, `node_limit` and
+  `feasible` it had the bound with `bound_valid=False`, against its documentation. The bound itself was right. What reads the
+  flag passed such a bound over: the results of the Pyomo interface had none. With cuts of a `cut_callback` that are not
+  proved the flag stays `False`.
 - **The 18 feasible `gastrans582` models are solved (#2953).** The Rust solver found no point for them in 60 s. It now dives
   through the linear programs of the relaxation where its first look finds none (`lp_dive=0` leaves it out), and the root
   bounds are tightened with one factorization for all probes, some hundred of them in the time that three took. The
