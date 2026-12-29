@@ -26,7 +26,7 @@ use crate::bnb::point_check::{
 };
 use crate::bnb::pump::pump;
 use crate::bnb::root_cuts;
-use crate::bnb::root_tighten::{root_tighten_enabled, tighten_root};
+use crate::bnb::root_tighten::{root_tighten_enabled, tighten_root_within};
 use crate::bnb::search_memory::{KeptTree, Record, SearchMemory, Shape};
 use crate::bnb::spatial_build::{
     build_spatial_spec, domain_box, var_leaf, BuildRefusal, RefusalKind,
@@ -2450,6 +2450,15 @@ fn tightening_time(deadline: Option<Instant>) -> Duration {
     }))
 }
 
+/// Under `determine`, the work the root's tightening may take in place of
+/// [`tightening_time`]: its share of the caller's limit at [`SECOND`] units a second.
+/// Measured on pooling_foulds4stp, whose sweeps without it took 21 s of a 60 s limit
+/// (6 s with the share): 1.2e8 units of the LU's work a second.
+fn tightening_work() -> u64 {
+    let time = crate::clock::limit().map_or(TIGHTEN_MAX, |l| (l / 10).min(TIGHTEN_MAX));
+    (time.as_secs_f64() * SECOND as f64) as u64
+}
+
 /// The time `work` would take at [`SECOND`] units a second.
 fn work_time(work: u64) -> Duration {
     Duration::from_nanos(work.saturating_mul(1_000_000_000 / SECOND))
@@ -2793,8 +2802,9 @@ fn search_spatial(
     }
     let part = within("root tightening");
     let limit = Instant::now() + tightening_time(deadline);
+    let work = is_deterministic().then(tightening_work);
     let tight = (root_tighten_enabled())
-        .then(|| tighten_root(&build.spec, incumbent, &lp, Some(limit)))
+        .then(|| tighten_root_within(&build.spec, incumbent, &lp, Some(limit), work))
         .flatten();
     if let Some((lo, hi, _)) = tight {
         // The rows that depend on the box are built again on the smaller one.
