@@ -21,6 +21,11 @@ The release procedure that produces these entries is documented in
   with room in each pair that shrinks, and ends exactly on one side of each. Of the 20 largest models
   of the MacMPEC set, 17 have a point after 60 s where 2 had one; of 40 large ones, 19 after 10 s where 13 had one, and none is
   worse. On two of the largest, `pack-comp2p-32` and `pack-comp1c-32`, `solve_mpec` still finds a better one.
+- **Bounds for quotients over a sum that can be 0, and for small objectives.** A term such as `x1/(x1 + x2 + x3)` or a demand
+  curve `a*Q**-e`, with variables that can all be 0, used to leave a model without a bound. It is now written over shares of the sum.
+  Cuts are now as fine as the gap asks for, where an objective of 1e-5 used to be lost in their tolerance. Of the 127 smaller
+  MacMPEC models 105 are proved in 10 s where 81 were, all 20 `gnash` models among the new ones; SCIP proves 85.
+  `DISCOPT_SHARE_COLUMNS=0` and `DISCOPT_CUT_UNIT=0` turn them off.
 - **discopt as a solver of the Rust modeling library [oximo](https://crates.io/crates/oximo) (#2948).** The crate
   `crates/oximo-discopt` has oximo's `Solver`, `PersistentSolver` and `InfeasibilityDiagnosis` over the Rust
   solver, with nonlinear rows, SOS, cones, indicators, GDP, multipliers and solution pools. No Python is

@@ -717,6 +717,9 @@ pub struct SpatialKernelSpec {
     /// point misses into `x_i <= 0` and `x_j <= 0` ([`crate::bnb::complement`]). Empty but
     /// for a model with such rows.
     pub complements: Vec<crate::bnb::complement::Complement>,
+    /// Pairs `(x, r)` of columns, neither negative, for which `r` is 0 wherever `x` is
+    /// ([`crate::bnb::point_check::Completion::with_zeros`]). Only propagation reads them.
+    pub zeros: Vec<(usize, usize)>,
     /// Structural columns to probe with OBBT (empty disables the sweep).
     pub obbt_candidates: Vec<usize>,
     /// #1869 (c): separable polynomial floor on the objective, applied per node as
@@ -2260,6 +2263,7 @@ mod tests {
             terms: vec![EnvTerm::Bilinear { i: 0, j: 1, w: 2 }],
             norm_terms: vec![],
             complements: vec![],
+            zeros: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![0, 1],
@@ -2428,6 +2432,7 @@ mod tests {
             terms: vec![],
             norm_terms: vec![],
             complements: vec![],
+            zeros: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
@@ -2541,6 +2546,7 @@ mod tests {
             terms: vec![],
             norm_terms: vec![],
             complements: vec![],
+            zeros: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
@@ -2681,6 +2687,7 @@ mod tests {
             terms: vec![EnvTerm::Bilinear { i: 0, j: 1, w: 2 }],
             norm_terms: vec![],
             complements: vec![],
+            zeros: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![0, 1],
@@ -2810,6 +2817,7 @@ mod tests {
             terms: vec![],
             norm_terms: vec![],
             complements: vec![],
+            zeros: vec![],
             uni_terms: vec![],
             blf_terms: vec![BlfTerm {
                 a_cols: vec![0],
@@ -2907,6 +2915,7 @@ mod tests {
             }],
             norm_terms: vec![],
             complements: vec![],
+            zeros: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
@@ -3313,6 +3322,7 @@ mod tests {
             }],
             norm_terms: vec![],
             complements: vec![],
+            zeros: vec![],
             uni_terms: vec![UniTerm {
                 cols: vec![0, 1],
                 coeffs: vec![1.0, 1.0],
@@ -3564,6 +3574,7 @@ mod tests {
             terms: vec![],
             norm_terms: vec![],
             complements: vec![],
+            zeros: vec![],
             uni_terms: vec![],
             blf_terms: vec![BlfTerm {
                 a_cols: vec![0, 1],

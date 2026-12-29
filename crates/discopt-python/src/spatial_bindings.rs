@@ -1475,6 +1475,7 @@ fn build_spec(
         blf_terms,
         norm_terms: build_norm_terms(uni.norm, n_cols)?,
         complements: Vec::new(),
+        zeros: Vec::new(),
         uni_terms: build_uni_terms(&uni, n_cols)?,
         obbt_candidates: obbt_candidates
             .as_slice()?

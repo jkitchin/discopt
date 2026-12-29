@@ -293,6 +293,7 @@ mod tests {
             ],
             norm_terms: vec![],
             complements: vec![],
+            zeros: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],

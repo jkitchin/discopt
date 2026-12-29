@@ -275,3 +275,31 @@ fn a_local_solve_finds_the_optimum_of_a_contact_problem() {
     let value = s.objective.unwrap();
     assert!((value - 0.5).abs() < 1e-4, "{value}");
 }
+
+/// `min sum (x_j - to_j)^2` for a sum of `x` that is `n d` more than that of `to`: `n d^2`, here
+/// 7e-6. So many squares, each allowed to miss by 1e-6, hid it, and the bound stayed below 1e-7.
+#[test]
+fn a_small_objective_is_solved() {
+    let (n, d) = (30, 5e-4);
+    let mut m = Model::new();
+    let x: Vec<Var> = (0..n)
+        .map(|_| m.add_var(Continuous, 0.0, 1.0).unwrap())
+        .collect();
+    // The first two are a pair, and one is to be 0.
+    let to = |j: usize| {
+        if j == 0 {
+            0.0
+        } else {
+            (1 + j % 7) as f64 / (4 * n) as f64
+        }
+    };
+    m.add_complementarity(0.0, x[0], INF, 1.0 * x[1]).unwrap();
+    let sum = (x.iter().skip(1)).fold(Expr::from(0.0), |s, &x| s + x);
+    let total = (1..n).map(|j| to(j) + d).sum::<f64>();
+    m.add_constraint(total, sum, total).unwrap();
+    let off = (x.iter().enumerate()).fold(Expr::from(0.0), |s, (j, &x)| s + (x - to(j)).pow(2.0));
+    m.set_objective(Minimize, off).unwrap();
+    m.set_option("max_nodes", 100.0).unwrap();
+    let s = m.solve().unwrap();
+    assert_eq!(s.status, SolveStatus::Optimal);
+}

@@ -2818,6 +2818,7 @@ fn finish(
             uni_terms,
             norm_terms: lift.norms,
             complements,
+            zeros: Vec::new(),
             obbt_candidates,
             obj_floor,
         },

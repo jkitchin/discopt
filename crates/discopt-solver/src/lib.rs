@@ -61,6 +61,7 @@ mod relaxation;
 mod rewrite;
 mod routes;
 mod separate;
+mod shares;
 mod structure;
 mod surrogate;
 mod symmetry;

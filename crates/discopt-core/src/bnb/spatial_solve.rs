@@ -20,7 +20,9 @@ use crate::bnb::complement::{self, Pair};
 use crate::bnb::feas_jump::feasibility_jump_rows;
 use crate::bnb::neighborhoods;
 use crate::bnb::nonconvex_pump::nonconvex_pump;
-use crate::bnb::point_check::{declared_bounds, operands, CheckedPoint, PointCheck, Region};
+use crate::bnb::point_check::{
+    declared_bounds, operands, CheckedPoint, Completion, PointCheck, Region,
+};
 use crate::bnb::pump::pump;
 use crate::bnb::root_cuts;
 use crate::bnb::root_tighten::{root_tighten_enabled, tighten_root};
@@ -474,6 +476,9 @@ pub struct SolveOptions {
     /// Rows of the model stand for a condition where an integer switches them on, and points
     /// are judged by the condition ([`PointCheck::switched`]).
     pub switched: bool,
+    /// Columns that others determine. The spatial search judges its points with these at the
+    /// values that this gives them. For [`Self::start`] and [`Self::finder`] too.
+    pub completion: Option<Completion>,
     /// Methods that are off by default.
     pub extra: Extra,
     /// What the last solve left for this one, and where this one leaves its own. `None`
@@ -589,6 +594,7 @@ impl Default for SolveOptions {
             local_options: Vec::new(),
             trial: false,
             switched: false,
+            completion: None,
             extra: Extra::default(),
             memory: None,
         }
@@ -2266,7 +2272,8 @@ pub fn first_point(
             kind: RefusalKind::Function,
             detail,
         })?
-        .switched(opts.switched);
+        .switched(opts.switched)
+        .completed(opts.completion.clone());
     let start = opts.start.as_deref();
     let given = start.and_then(|s| check.check(s).ok());
     let bounds = root_box(model, deadline);
@@ -2342,7 +2349,7 @@ fn search_spatial(
     check_nesting(model)?;
     let refusal = |kind, detail| BuildRefusal { kind, detail };
     let check = PointCheck::new(model).map_err(|detail| refusal(RefusalKind::Function, detail))?;
-    let mut check = check.switched(opts.switched);
+    let mut check = (check.switched(opts.switched)).completed(opts.completion.clone());
     let start = opts.start.as_deref();
     if start.is_some_and(|s| s.len() != model.n_vars) {
         let detail = "the start has not one value per variable".into();
@@ -2354,7 +2361,8 @@ fn search_spatial(
     };
     // A complete start the model accepts. NaN never passes the check.
     let mut given = start.and_then(|s| check.check(s).ok());
-    let shape = (opts.memory.as_ref()).and_then(|m| Some((m, Shape::of(model)?)));
+    let zeros = opts.completion.as_ref().map_or(&[][..], |c| c.zeros());
+    let shape = (opts.memory.as_ref()).and_then(|m| Some((m, Shape::of(model)?.with_zeros(zeros))));
     let before = shape.as_ref().and_then(|(m, shape)| m.tree(shape));
     let last = (before.as_ref().zip(shape.as_ref()))
         .and_then(|((tree, column), (_, shape))| tree.point(shape, column, model))
@@ -2393,6 +2401,7 @@ fn search_spatial(
         });
     };
     let mut build = build_spatial_spec(model, &lo, &hi, deadline)?;
+    build.spec.zeros = zeros.to_vec();
     let offset = build.offset;
     told.values(sign, offset);
     attach_form_row_ranges(&mut build.spec);
@@ -2443,6 +2452,7 @@ fn search_spatial(
         if let Ok(mut tight) = build_spatial_spec(model, &lo, &hi, deadline) {
             if (tight.sense_sign, tight.offset) == (sign, offset) {
                 attach_form_row_ranges(&mut tight.spec);
+                tight.spec.zeros = zeros.to_vec();
                 build = tight;
             }
         }

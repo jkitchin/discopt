@@ -91,6 +91,8 @@ pub struct Shape {
     objective: u32,
     sense: ObjectiveSense,
     rows: Vec<(u32, ConstraintSense, f64)>,
+    /// By [`Shape::with_zeros`].
+    zeros: Vec<(usize, usize)>,
 }
 
 impl Shape {
@@ -180,7 +182,17 @@ impl Shape {
             rows: (model.constraints.iter())
                 .map(|c| (name[c.body.0], c.sense, c.rhs))
                 .collect(),
+            zeros: Vec::new(),
         })
+    }
+
+    /// With what a search of the model knows besides its rows
+    /// ([`crate::bnb::point_check::Completion::with_zeros`]).
+    pub fn with_zeros(self, zeros: &[(usize, usize)]) -> Shape {
+        Shape {
+            zeros: zeros.to_vec(),
+            ..self
+        }
     }
 
     /// If every point of `new` is one of this model with the same objective: the column of
@@ -231,7 +243,8 @@ impl Shape {
             (sense == ConstraintSense::Le || lo >= rhs)
                 && (sense == ConstraintSense::Ge || hi <= rhs)
         };
-        self.rows.iter().all(kept).then_some(column)
+        let zero = |&(x, r): &(usize, usize)| new.zeros.contains(&(column[x], column[r]));
+        (self.rows.iter().all(kept) && self.zeros.iter().all(zero)).then_some(column)
     }
 
     /// The node of `new` that is the same as each of this model's, if there is one.
@@ -934,6 +947,26 @@ mod tests {
             other.constraints = vec![row];
             assert_eq!(old.within(&shape(&other)).is_some(), stays);
         }
+    }
+
+    /// A proof that knew more than the rows holds only where that is known too.
+    #[test]
+    fn what_was_known_besides_the_rows_has_to_hold() {
+        let shape = |names, zeros: &[(usize, usize)]| {
+            let m = model(names, 0.0, 3.0, false);
+            Shape::of(&m).unwrap().with_zeros(zeros)
+        };
+        let (plain, old) = (
+            shape(["x", "y", "z"], &[]),
+            shape(["x", "y", "z"], &[(0, 1)]),
+        );
+        assert_eq!(old.within(&plain), None);
+        assert_eq!(old.within(&old), Some(vec![0, 1, 2]));
+        assert!(plain.within(&old).is_some());
+        // By the names, in another order.
+        let moved = |zeros| old.within(&shape(["z", "x", "y"], zeros));
+        assert_eq!(moved(&[(1, 2)]), Some(vec![1, 2, 0]));
+        assert_eq!(moved(&[(0, 1)]), None);
     }
 
     /// The two sides of a complementarity row leave out points of the box, and none of the
