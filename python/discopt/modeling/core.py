@@ -18052,42 +18052,27 @@ def _linear_rows_of_repr(rep):
     """``(A, senses, rhs)`` when ``rep`` is an LP/MILP -- a linear objective and every
     constraint linear -- else ``None``.
 
-    Each row is read off the arena's exact quadratic decomposition (as
-    ``extract_lp_data``'s repr rung reads it): linear exactly when its quadratic map
-    is empty; the row's constant moves to the right-hand side. ``A`` is CSR over the
-    model's flat columns, rows in ``rep``'s order, exact zeros dropped.
+    Each row is read off the arena's quadratic decomposition (as ``extract_lp_data``'s
+    repr rung reads it): linear exactly when its quadratic map is empty; the row's
+    constant moves to the right-hand side. ``A`` is CSR over the model's flat columns,
+    rows in ``rep``'s order, exact zeros dropped.
+
+    That decomposition adds up like terms in floating point. A model where this loses
+    digits that a row needs gives ``None`` too: its rows stay expressions, and
+    :meth:`Model.validate` collects those exactly (#2090).
     """
     import scipy.sparse as sp
 
-    m = rep.n_constraints
     # LP/MILP only: a quadratic or nonlinear objective goes down routes (QP, spatial,
     # the arena tape) that treat builder-resident rows differently.
-    if m == 0 or not rep.is_objective_linear():
+    if rep.n_constraints == 0 or not rep.is_objective_linear():
         return None
-    indptr = [0]
-    cols: list = []
-    vals: list = []
-    senses: list[str] = []
-    rhs = np.empty(m, dtype=np.float64)
-    for i in range(m):
-        form = rep.constraint_quadratic_form(i)
-        if form is None or len(form[0]) != 0:
-            return None
-        ci, cd, const = form[3], form[4], float(form[5])
-        for j, v in zip(ci, cd):
-            if v != 0.0:
-                cols.append(int(j))
-                vals.append(float(v))
-        indptr.append(len(cols))
-        senses.append(rep.constraint_sense(i))
-        rhs[i] = float(rep.constraint_rhs(i)) - const
-    if any(s not in ("<=", ">=", "==") for s in senses):
+    rows = rep.constraint_linear_rows(exact=True)
+    if rows is None:
         return None
-    A = sp.csr_matrix(
-        (np.asarray(vals, dtype=np.float64), np.asarray(cols, dtype=np.int64), indptr),
-        shape=(m, rep.n_vars),
-    )
-    return A, senses, rhs
+    indptr, cols, vals, const, sense, rhs = rows
+    A = sp.csr_matrix((vals, cols, indptr), shape=(rep.n_constraints, rep.n_vars))
+    return A, [("==", "<=", ">=")[s] for s in sense], rhs - const
 
 
 def _add_linear_rows_as_blocks(m: "Model", A, senses: list, rhs: np.ndarray) -> None:

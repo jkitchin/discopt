@@ -363,13 +363,18 @@ impl PyModelRepr {
     /// one call instead of one Python round trip per row.
     ///
     /// `None` when any row is not linear (its walk declines or has a quadratic
-    /// term): the caller then uses the per-row path, which names the row.
-    #[pyo3(signature = (max_terms = 20_000_000))]
+    /// term): the caller then uses the per-row path, which names the row. With
+    /// `exact`, `None` too when adding up the like terms of a row loses digits
+    /// that it needs ([`QuadForm::keeps_its_digits`]).
+    ///
+    /// [`QuadForm::keeps_its_digits`]: discopt_core::expr::QuadForm::keeps_its_digits
+    #[pyo3(signature = (max_terms = 20_000_000, exact = false))]
     #[allow(clippy::type_complexity)]
     fn constraint_linear_rows<'py>(
         &self,
         py: Python<'py>,
         max_terms: usize,
+        exact: bool,
     ) -> Option<(
         Bound<'py, numpy::PyArray1<i64>>,
         Bound<'py, numpy::PyArray1<i64>>,
@@ -387,10 +392,24 @@ impl PyModelRepr {
         let mut sense: Vec<i8> = Vec::with_capacity(m);
         let mut rhs: Vec<f64> = Vec::with_capacity(m);
         indptr.push(0);
+        // How far each flat column goes from 0.
+        let far = |(l, u): (&f64, &f64)| l.abs().max(u.abs());
+        let ends = |v: &VarInfo| v.lb.iter().zip(&v.ub).map(far).collect::<Vec<f64>>();
+        let reach: Vec<f64> = if exact {
+            self.inner.variables.iter().flat_map(ends).collect()
+        } else {
+            Vec::new()
+        };
         for c in &self.inner.constraints {
             let q = self.inner.arena.quadratic_form(c.body, max_terms)?;
             if !q.quadratic.is_empty() {
                 return None;
+            }
+            if exact {
+                let of = |j: &usize| reach.get(*j).copied().unwrap_or(f64::INFINITY);
+                if !q.keeps_its_digits(q.linear.keys().map(of).fold(0.0, f64::max)) {
+                    return None;
+                }
             }
             let (_, _, _, ci, cd, constant) = q.to_coo();
             indices.extend(ci.iter().map(|&j| j as i64));
