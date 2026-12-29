@@ -194,6 +194,15 @@ def _int_factor_range(
     return lo_i, hi_i
 
 
+def _is_free_binary(var: Variable, elem: int) -> bool:
+    """Whether ``var[elem]`` is a declared binary that no bound fixes."""
+    return (
+        var.var_type == VarType.BINARY
+        and float(np.asarray(var.lb).flat[elem]) <= 0.0
+        and float(np.asarray(var.ub).flat[elem]) >= 1.0
+    )
+
+
 class IntegerProductNotApplicable(ValueError):
     """The documented reasons this pass abstains mid-rewrite (#1497).
 
@@ -643,7 +652,14 @@ def _classify_multilinear_factors(node: BinaryOp, exp: _Expander):
     columns are created** — this is a pure inspection so a term that fails the
     reformability guard leaves the model untouched. Returns ``None`` when a factor
     is not a scalar variable / constant, or there are fewer than three variable
-    factors (the bilinear/square cases are handled elsewhere)."""
+    factors (the bilinear/square cases are handled elsewhere).
+
+    A declared binary next to an integer factor is an integer factor with the range 0..1,
+    like an implied one. (Counted as continuous, it made a second continuous factor, so
+    ``c * n1 * n2 * y`` was linearized without ``y``, whose indicator was then unknown to the
+    budget gate and the disjunctive bound. ``ex1252`` has implied binaries there, which root
+    presolve replaces by the declared ones they are equal to.) Without an integer factor the
+    binaries stay with the continuous factors: such products are not this pass's."""
     factors = _collect_mul_factors(node)
     const = 1.0
     var_refs: list[tuple[Expression, Variable, int]] = []
@@ -664,8 +680,11 @@ def _classify_multilinear_factors(node: BinaryOp, exp: _Expander):
         return None
     int_refs: list[tuple[Variable, int, int, int]] = []
     cont_factors: list[tuple[Expression, float, float]] = []
+    has_integer = any(_int_factor_range(v, el, exp.implied) for _, v, el in var_refs)
     for e, v, el in var_refs:
         rng = _int_factor_range(v, el, exp.implied)
+        if rng is None and has_integer and _is_free_binary(v, el):
+            rng = (0, 1)
         if rng is not None:
             int_refs.append((v, el, rng[0], rng[1]))
         else:
@@ -1028,14 +1047,18 @@ def _is_int_square(expr: Expression, implied) -> bool:
 def _is_int_multilinear(expr: Expression, implied) -> bool:
     """True if *expr* is an *integer-multilinear* product this pass can exactly
     linearize: a ``*`` term with >=3 scalar-variable factors, at least one
-    integer-valued (declared or *implied*) and at most one continuous factor. (Two
+    integer-valued (declared or *implied*) and at most one that is neither integer nor
+    binary. (Two
     continuous factors is a genuine continuous nonlinearity; fewer than three
     variable factors is the bilinear/square case handled separately.)"""
     refs = _scalar_factors(expr)
     if refs is None or len(refs) < 3:
         return False
     n_int = sum(1 for (vi, eli) in refs if _int_factor_range(vi, eli, implied))
-    return n_int >= 1 and len(refs) - n_int <= 1
+    n_bin = sum(
+        1 for (vi, eli) in refs if (vi._index, eli) not in implied and _is_free_binary(vi, eli)
+    )
+    return n_int >= 1 and len(refs) - n_int - n_bin <= 1
 
 
 def has_integer_product_work(

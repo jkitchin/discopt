@@ -490,14 +490,15 @@ def test_box_mcp_check_on_copy(name):
 # ── §6.10 refusals ───────────────────────────────────────────────────────────
 
 
-@pytest.mark.parametrize("method", METHODS)
-def test_refuses_unbounded_residual_in_two_sided_box(method):
+def test_sos1_refuses_unbounded_residual_in_two_sided_box():
+    """SOS1 turns a side off with a big-M of its own; "gdp" needs none
+    (``test_unbounded_complementarity.py``)."""
     m = dm.Model("unbounded")
     z = m.continuous("z", lb=-1, ub=1)
     y = m.continuous("y", lb=-np.inf, ub=np.inf)
     m.minimize(z)
     with pytest.raises(ValueError, match="cannot bound the residual"):
-        m.mcp(y, z, method=method, name="c")
+        m.mcp(y, z, method="sos1", name="c")
     assert m._constraints == []
     assert [v.name for v in m._variables] == ["z", "y"]
     assert m._complementarities == []
@@ -512,7 +513,7 @@ def test_vector_refusal_leaves_no_rows_from_earlier_elements():
     m.minimize(q[0])
     F = q * 0.0 + np.array([1.0, 0.0]) + y * np.array([0.0, 1.0])
     with pytest.raises(ValueError, match="cannot bound the residual"):
-        m.mcp(F, q, lb=0.0, ub=1.0, name="c")
+        m.mcp(F, q, lb=0.0, ub=1.0, name="c", method="sos1")
     assert m._constraints == []
     assert m._complementarities == []
     assert not _aux(m)
@@ -618,19 +619,29 @@ def test_refresh_is_a_no_op_on_an_unchanged_model():
     assert refresh_lowering_bounds(m, context="t") == 0
 
 
-def test_refresh_tracks_a_narrowing_and_refuses_an_unbounded_widening():
+@pytest.mark.parametrize("method", METHODS)
+def test_refresh_tracks_a_narrowing_and_an_unbounded_widening(method):
     m = dm.Model("narrow")
     x = m.continuous("x", lb=0, ub=4)
     z = m.continuous("z", lb=0, ub=10)
-    m.mcp(x - z, z, lb=0, ub=10)
+    m.mcp(x - z, z, lb=0, ub=10, method=method)
     assert _ub(m, "_compl0_wp_") == [pytest.approx(4.0)]
     x.ub = 2.0
     assert refresh_lowering_bounds(m, context="t") == 1
     assert _ub(m, "_compl0_wp_") == [pytest.approx(2.0)]
     x.ub = np.inf
-    m.minimize(-x)
-    with pytest.raises(ValueError, match="cannot bound the residual"):
-        m.solve()
+    m.minimize((x - 20) ** 2)
+    if method == "sos1":
+        with pytest.raises(ValueError, match="cannot bound the residual"):
+            m.solve()
+        return
+    # x = 20 needs z = 0 and w+ = 20: the bound of 2 would cut it off.
+    r = m.solve(time_limit=30.0)
+    assert r.status == "optimal" and r.objective == pytest.approx(0.0, abs=_TOL)
+    assert float(r.x["z"]) == pytest.approx(0.0, abs=1e-5)
+    assert float(r.x["_compl0_wp_1"]) == pytest.approx(20.0, abs=1e-5)
+    assert refresh_lowering_bounds(m, context="t") == 1
+    assert _ub(m, "_compl0_wp_") == [np.inf]
 
 
 @pytest.mark.parametrize("how", ["clone", "pickle"])
@@ -683,8 +694,10 @@ def test_refuses_residual_enclosure_on_default_sentinel_bounds():
     y = m.continuous("y", lb=0, ub=1)
     n = len(m._constraints)
     with pytest.raises(ValueError, match="cannot bound the residual"):
-        m.mcp(y - z, y, lb=0, ub=1)
+        m.mcp(y - z, y, lb=0, ub=1, method="sos1")
     assert len(m._constraints) == n
+    m.mcp(y - z, y, lb=0, ub=1, method="gdp")
+    assert _ub(m, "_compl0_w") == [np.inf, np.inf]
 
 
 @pytest.mark.parametrize("pin", [np.inf, -np.inf])
@@ -708,8 +721,7 @@ def test_refuses_a_box_pinned_at_infinity(pin):
     assert not m._constraints
 
 
-@pytest.mark.parametrize("method", METHODS)
-def test_multi_relation_refusal_leaves_no_rows_from_earlier_relations(method):
+def test_multi_relation_refusal_leaves_no_rows_from_earlier_relations():
     m = dm.Model("multi")
     a = m.continuous("a", lb=0, ub=1)
     b = m.continuous("b")
@@ -718,11 +730,11 @@ def test_multi_relation_refusal_leaves_no_rows_from_earlier_relations(method):
     r2 = box_mcp(b - w, w, 0, 2, name="r2")
     nv = len(m._variables)
     with pytest.raises(ValueError, match="cannot bound the residual"):
-        (reformulate_gdp if method == "gdp" else reformulate_sos1)(m, [r1, r2])
+        reformulate_sos1(m, [r1, r2])
     assert not m._constraints and len(m._variables) == nv
     assert not r1.is_lowered_into(m)
     with pytest.raises(ValueError, match="cannot bound the residual"):
-        solve_mpec(m, [r1, r2], method=method)
+        solve_mpec(m, [r1, r2], method="sos1")
     assert not m._constraints and not m._complementarities
 
 
@@ -763,17 +775,14 @@ def test_vector_residual_against_scalar_z_emits_box_rows_once():
     assert sum(n.endswith("_z_ub") for n in names) == 1
 
 
-def test_gdp_refusal_on_an_unbounded_z_names_the_relation():
-    # #2061 review leftover: z declared free, box [0, 1] enforced only by rows. The
-    # GDP big-M cannot read rows, so the solve refuses -- and now says which
-    # relation, and why -- not just "constraint '<unnamed>'".
+def test_gdp_solves_an_unbounded_z():
+    # z declared free, box [0, 1] enforced only by rows, which a big-M cannot read. The
+    # solve refused until a side without a big-M became a row the solver branches on.
     m = dm.Model()
     z = m.continuous("z")
     m.mcp(z - 2, z, lb=0.0, ub=1.0, method="gdp", name="cap")
     m.minimize(z)
-    hint = r"\(g == 0\) comes from complementarity 'cap_lo'.*own lb/ub"
-    with pytest.raises(ValueError, match=hint):
-        m.solve(time_limit=30)
-    # Declaring z's own bounds is the fix the message names.
+    assert m.solve(time_limit=30).objective == pytest.approx(1.0, abs=1e-6)
+    # And with bounds, by the big-M.
     z.lb, z.ub = 0.0, 1.0
     assert m.solve(time_limit=30).objective == pytest.approx(1.0, abs=1e-6)

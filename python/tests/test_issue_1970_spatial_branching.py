@@ -71,12 +71,21 @@ def test_flag_parsing(monkeypatch):
 
 @pytest.mark.slow
 @pytest.mark.correctness
-def test_nous1_certifies(monkeypatch):
+@pytest.mark.parametrize("crate", [pytest.param("1", marks=pytest.mark.requires_rust_solver), "0"])
+def test_nous1_certifies(monkeypatch, crate):
     """The issue's probe: OFF ends at the time limit (bound ~1.21 after ~64k nodes
-    at 120 s); ON (the default) certifies in ~12k nodes, ~33 s on a dev machine."""
+    at 120 s); ON (the default) certifies in ~12k nodes, ~33 s on a dev machine.
+
+    The default is the Rust solver since #2610, and ``DISCOPT_SPATIAL_CRATE=0`` keeps the
+    kernel, whose branching score this file is about. Measured 2026-12-28, one core: 3,080
+    nodes in 8.8 s, and 2,895 nodes in 20.1 s with 1,445 picks by the score."""
     monkeypatch.delenv("DISCOPT_KERNEL_SPATIAL_BRANCHING", raising=False)
+    monkeypatch.setenv("DISCOPT_SPATIAL_CRATE", crate)
     r = dm.from_nl(str(NOUS1)).solve(time_limit=150, gap_tolerance=1e-4)
-    assert r.solver_stats["tree/spatial_score_picks"] > 0
+    if crate == "1":
+        assert "rust-spatial" in r.algorithm_route, r.algorithm_route
+    else:
+        assert r.solver_stats["tree/spatial_score_picks"] > 0
     assert r.bound <= NOUS1_OPT + 1e-6
     assert r.status == "optimal" and r.gap_certified
     assert r.objective == pytest.approx(NOUS1_OPT, rel=1e-4)

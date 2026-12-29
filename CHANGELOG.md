@@ -12,6 +12,20 @@ The release procedure that produces these entries is documented in
 
 ### Added
 
+- **Complementarity needs no bounds on its sides.** `Model.complementarity`, `Model.mcp` and models from `from_nl` used to be
+  refused by `solve()` where a side had no finite bound, which is so for the multipliers of most KKT systems: all of 127 MacMPEC
+  models. The search now branches on which side is 0. At 10 s, `Model.solve()` with no options proves 81 of them and has a point
+  for 126; SCIP proves 85 with products. `gdp` and `scholtes` of `discopt.mpec` take unbounded functions too, `sos1` still asks for a
+  bound. `DISCOPT_PAIR_BRANCHING=0` turns the branching off.
+- **Good points for large complementarity models.** The default solve now looks for a point as `solve_mpec(method="scholtes")` does,
+  with room in each pair that shrinks, and ends exactly on one side of each. Of the 20 largest models
+  of the MacMPEC set, 17 have a point after 60 s where 2 had one; of 40 large ones, 19 after 10 s where 13 had one, and none is
+  worse. On two of the largest, `pack-comp2p-32` and `pack-comp1c-32`, `solve_mpec` still finds a better one.
+- **Bounds for quotients over a sum that can be 0, and for small objectives.** A term such as `x1/(x1 + x2 + x3)` or a demand
+  curve `a*Q**-e`, with variables that can all be 0, used to leave a model without a bound. It is now written over shares of the sum.
+  Cuts are now as fine as the gap asks for, where an objective of 1e-5 used to be lost in their tolerance. Of the 127 smaller
+  MacMPEC models 105 are proved in 10 s where 81 were, all 20 `gnash` models among the new ones; SCIP proves 85.
+  `DISCOPT_SHARE_COLUMNS=0` and `DISCOPT_CUT_UNIT=0` turn them off.
 - **discopt as a solver of the Rust modeling library [oximo](https://crates.io/crates/oximo) (#2948).** The crate
   `crates/oximo-discopt` has oximo's `Solver`, `PersistentSolver` and `InfeasibilityDiagnosis` over the Rust
   solver, with nonlinear rows, SOS, cones, indicators, GDP, multipliers and solution pools. No Python is
@@ -213,6 +227,50 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **The 18 feasible `gastrans582` models are solved (#2953).** The Rust solver found no point for them in 60 s. It now dives
+  through the linear programs of the relaxation where its first look finds none (`lp_dive=0` leaves it out), and the root
+  bounds are tightened with one factorization for all probes, some hundred of them in the time that three took. The
+  `discopt-solver` command, `solver="rust"` and oximo also remove implied columns and rows first, as `Model.solve()` did
+  (`shrink=0`). On 395 MINLPLib models at 30 s the command proves 222 where it proved 203. The dive follows the order of the
+  variables: with four other orders of four of the `gastrans582` models, 5 of 16 runs find a point in 60 s.
+- **13 to 14 of the 24 `crudeoil_lee` models are proved in 60 s, where 3 were (#2953).** The Rust solver now solves the relaxation of a
+  nonconvex model with integers and an objective as a MILP once, beside its search: for a bound, and for points near those of
+  the MILP (`relaxation_milp=0` leaves it out).
+- **A primal simplex that cycled ran to its iteration limit.** On linear programs whose reduced costs are rounding noise, one
+  loop took 50,000 pivots over 14 vertices; it now stops when it keeps coming back to one of them. Two such programs take 0.8 s
+  and 1.3 s where they took 7.9 s and 38 s, with the same optimum. `DISCOPT_LP_PRIMAL_CYCLE_STOP=0` gives the old behaviour.
+- **Large like terms that cancel no longer take a small one with them.** Terms that become alike only when a column is
+  substituted were added up in floating point: `-2*x*y + 2**60*x - 2*z - 2**60*x <= -3.5` with `y` fixed at 1, or
+  `(3e12 - 2)*x - 3e12*y - 2*z <= -3.5` with `y == x`, lost `-2*x`, and the default solve and `solver="rust"` certified an
+  optimum of 1.0 where it is 0.5. They are added up exactly now, and a model whose sum has no floating-point value is left as it
+  is. The `.nl` writers lost such a term too, also where the sum is written in one row.
+- **A feasible model with terms of 1e10 and more was certified `infeasible`.** HiGHS holds the rows of a mixed-integer model to an
+  absolute 1e-6, less than the rounding of such terms, so it refuses each point and answers that there is none. Its answer
+  now counts only where the model could have a point with smaller terms. The Rust engine took a slack past 1e20 for a contradiction.
+  Of 3,600 random models with such terms 11 were wrong with HiGHS, 8 of them on the default route too; none is now, nor of 5,000 others.
+- **MPS, LP and GAMS files had 15 digits of each number**, so `0.1 + 0.2` came back as `0.3`, and an MPS file fixed a
+  variable whose bounds are close for their size: `[1000000, 1000005]` became `1000000`. They have all digits now, and the
+  bounds as they are.
+- **A sum of coefficients that no floating-point number is, such as `2**60*x + x`,** was rounded in every file format, and the file
+  was another model. `to_nl`, `to_mps`, `to_lp` and `to_gams` refuse it and name the variable.
+- **LP files that SCIP could not read**: a square is written `x ^2` (SCIP refuses `x ^ 2`), a quadratic part of zeros is left
+  out, a row without a variable is written as `0 x <= -1`, and a binary that nothing uses has its bounds.
+- **`incumbent_callback` was asked about points that are no solutions.** For a nonconvex model solved with callbacks, the Python
+  tree passed it points of the relaxation that violate the constraints, and gave up a node when it accepted one. It is asked
+  about feasible points only.
+- **The default solve ignored the options of other solvers in silence.** `m.solve(rel_gap=0.01)` ran to the default gap:
+  `rel_gap` is the name that `solver="amp"` has for `gap_tolerance`. Such options of AMP, MIP-NLP and the wrapped solvers
+  now give a warning that names them, and `gap_tolerance` or `abs_gap_tolerance` where that is what was meant.
+- **`y[0]` of a scalar `y`, and `A @ x` of shapes that do not fit,** ended in an error deep in an evaluation, as a `MissingJaxError`
+  where JAX is not installed. The product is refused where it is written, the index when the model is validated, both with the
+  shapes in the message.
+- **`discopt --version` and `discopt-dev --version`** exist, and `discopt-solver --help` names six settings that it left out.
+- **`DISCOPT_INTEGER_MULTILINEAR_REFORM`** (off by default) read a declared binary in `c*n*s*y` as a continuous factor, so it left the
+  product with `y` as it was, and it was adopted in solves too short for it. It treats declared and implied binaries alike now.
+- **An infeasible model over free variables could run to its time limit.** The second check of the proof was in floating point, where a
+  variable without a bound needs an exact zero. Three contradictory equations under a convex objective take 3 nodes now.
+- **Models with declared logic and a shifted term, such as `(x - 1004)**2`, went to the slower earlier routes** instead of the Rust
+  solver, because recentring declines them.
 - **A linear model with more than 1,000 integer columns in one row could end without a point (#2610).** `min sum(x)` over
   `sum(x) >= 1` with 1,001 binaries used up any time limit, and with 5,000 it ran for 36 s at a limit of 15 s: presolve
   scanned the row for every pair of columns to see that a domination tightens nothing. It reads that off the sums of the

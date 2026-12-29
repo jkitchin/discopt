@@ -1650,6 +1650,9 @@ impl Model {
     /// | `log_space` | 0 | 1 searches sums of products of powers in the logarithms first |
     /// | `near_points` | 1 | 0 starts no local search because the relaxation's point is nearly feasible |
     /// | `plunge` | 0 | 1 goes on with a child of the last node while the gap is wide, in the spatial search |
+    /// | `shrink` | 1 | 0 searches a nonlinear model as it is, without fixed and implied columns and rows taken out first |
+    /// | `lp_dive` | 1 | 0 leaves out the dive through the relaxation's linear programs, for a model with integers that has no point after the first look for one |
+    /// | `relaxation_milp` | 1 | 0 leaves out the MILP of the relaxation, which a search with integers and an objective solves beside its tree for a bound and points |
     /// | `relaxation` | `off` | what a nonconvex model is tried with before the search, see below |
     /// | `nlp.NAME` | POUNCE's | the option `NAME` of the NLP solver, a number or a word |
     ///
@@ -1685,7 +1688,9 @@ impl Model {
     /// A stage with no count of its own (the logarithmic form of `log_space`, which then
     /// takes all of the time) runs to the time limit; the reductions before the search
     /// (rows over products, bounds from whole rows, the halving by symmetry, one-sided rows)
-    /// end on their rounds and sizes.
+    /// end on their rounds and sizes. The MILP of the relaxation that a nonconvex search
+    /// solves beside its tree (`relaxation_milp`) and the dive of the relaxation after a
+    /// look for a point are left out, as they end on shares of the time and nothing else.
     /// A solve then takes the same path on a slow machine or a loaded one, up to its time
     /// limit; it may take longer than without, as a stage no longer gives up early.
     ///

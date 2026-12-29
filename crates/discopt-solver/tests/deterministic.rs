@@ -27,11 +27,13 @@ fn solve(
     (out.status, out.nodes, bits(out.objective), bits(out.bound))
 }
 
-/// The models of the tests below: two spatial ones, and a convex one with integer variables.
+/// The models of the tests below: three spatial ones, and a convex one with integer variables.
 /// Without `deterministic` a clock 40 times as slow changes the path of each (#2610,
 /// measured: clay0303hfsg 307 vs 335 nodes, nvs13 23 vs 15 with the hour's limit, tspn08's
-/// objective in its last bits); `fac2`, which no clock changed, was left out.
-const MODELS: [&str; 3] = ["nvs13", "tspn08", "clay0303hfsg"];
+/// objective in its last bits); `fac2`, which no clock changed, was left out. tspn10 is the
+/// one whose path the MILP of the relaxation (#2894) changed under `deterministic` while it
+/// was still in: its objective in the last bits at 40 times as slow.
+const MODELS: [&str; 4] = ["nvs13", "tspn08", "clay0303hfsg", "tspn10"];
 
 /// nvs13 has a search near its best point that takes a share of the time spent, and on a
 /// loaded machine three solves explored 17, 23 and 17 nodes. With `deterministic` a machine 40

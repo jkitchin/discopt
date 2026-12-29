@@ -12,8 +12,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import numpy as np
-
 from discopt.constants import bound_is_open
 from discopt.export._arrays import scalarize_body, scalarize_objective
 from discopt.export._common import (
@@ -21,6 +19,7 @@ from discopt.export._common import (
     builder_objective,
     iter_builder_linear_rows,
     legal_unique_names,
+    number_text,
     refuse_non_algebraic_relations,
     refuse_result_checks,
 )
@@ -182,11 +181,11 @@ def to_mps(model: Model, path: str | Path | None = None) -> str | None:
 
         # Objective coefficient
         if j in obj_linear and obj_linear[j] != 0.0:
-            lines.append(f"    {vname}  {obj_row_name}  {_fmt(obj_linear[j])}")
+            lines.append(f"    {vname}  {obj_row_name}  {number_text(obj_linear[j])}")
 
         # Constraint coefficients
         for i, coeff in col_entries.get(j, ()):
-            lines.append(f"    {vname}  {constraint_row_names[i]}  {_fmt(coeff)}")
+            lines.append(f"    {vname}  {constraint_row_names[i]}  {number_text(coeff)}")
 
     # Close integer marker if still open
     if int_marker_open:
@@ -196,12 +195,12 @@ def to_mps(model: Model, path: str | Path | None = None) -> str | None:
     lines.append("RHS")
     for i, (_lin, rhs) in enumerate(con_data):
         if rhs != 0.0:
-            lines.append(f"    RHS  {constraint_row_names[i]}  {_fmt(rhs)}")
+            lines.append(f"    RHS  {constraint_row_names[i]}  {number_text(rhs)}")
 
     # Objective constant as RHS of OBJ row (negated, since MPS convention
     # treats it as obj_row - RHS_obj = 0, i.e. offset)
     if obj_const != 0.0:
-        lines.append(f"    RHS  {obj_row_name}  {_fmt(-obj_const)}")
+        lines.append(f"    RHS  {obj_row_name}  {number_text(-obj_const)}")
 
     # RANGES (not needed for our models)
 
@@ -223,17 +222,17 @@ def to_mps(model: Model, path: str | Path | None = None) -> str | None:
         elif bound_is_open(lb_val):
             # Only upper bound
             lines.append(f" MI BND  {vname}")
-            lines.append(f" UP BND  {vname}  {_fmt(ub_val)}")
+            lines.append(f" UP BND  {vname}  {number_text(ub_val)}")
         elif bound_is_open(ub_val):
             # Only lower bound
-            lines.append(f" LO BND  {vname}  {_fmt(lb_val)}")
-        elif np.isclose(lb_val, ub_val, atol=1e-12):
+            lines.append(f" LO BND  {vname}  {number_text(lb_val)}")
+        elif lb_val == ub_val:
             # Fixed variable
-            lines.append(f" FX BND  {vname}  {_fmt(lb_val)}")
+            lines.append(f" FX BND  {vname}  {number_text(lb_val)}")
         else:
             # Both bounds
-            lines.append(f" LO BND  {vname}  {_fmt(lb_val)}")
-            lines.append(f" UP BND  {vname}  {_fmt(ub_val)}")
+            lines.append(f" LO BND  {vname}  {number_text(lb_val)}")
+            lines.append(f" UP BND  {vname}  {number_text(ub_val)}")
 
     # QUADOBJ (for QP problems)
     if has_quad:
@@ -266,13 +265,13 @@ def to_mps(model: Model, path: str | Path | None = None) -> str | None:
             vi = var_names[i]
             vj = var_names[j]
             if i == j:
-                lines.append(f"    {vi}  {vj}  {_fmt(2.0 * coeff)}")
+                lines.append(f"    {vi}  {vj}  {number_text(2.0 * coeff)}")
             else:
                 # Only emit upper triangle (i <= j)
                 if i <= j:
-                    lines.append(f"    {vi}  {vj}  {_fmt(coeff)}")
+                    lines.append(f"    {vi}  {vj}  {number_text(coeff)}")
                 else:
-                    lines.append(f"    {vj}  {vi}  {_fmt(coeff)}")
+                    lines.append(f"    {vj}  {vi}  {number_text(coeff)}")
 
     lines.append("ENDATA")
 
@@ -299,10 +298,3 @@ def to_mps(model: Model, path: str | Path | None = None) -> str | None:
         Path(path).write_text(mps_str)
         return None
     return mps_str
-
-
-def _fmt(value: float) -> str:
-    """Format a float for MPS output."""
-    if value == int(value) and abs(value) < 1e15:
-        return str(int(value))
-    return f"{value:.15g}"

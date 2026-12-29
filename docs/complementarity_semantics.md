@@ -80,9 +80,35 @@ Exactness of B1: an interior `z` makes both slacks positive, so `w⁺ = w⁻ = 0
 and `F = 0`; `z = l < u` forces `w⁻ = 0`, so `F = w⁺ >= 0`; `z = u` gives
 `F = −w⁻ <= 0`. Conversely `w± = max(±F, 0)` satisfies every row at any point of
 the relation. `w±` are bounded by the interval enclosure of `F`, which is a valid
-bound and cuts nothing; when that enclosure is not finite the lowering **refuses**
-(`ValueError`) rather than fabricate a big-M. The box rows on `z` are always
+bound and cuts nothing. Where that enclosure is not finite, `w±` has no upper bound under
+`"gdp"` and Scholtes, and `"sos1"` **refuses** (`ValueError`), since it needs a big-M
+of its own and none is fabricated. The box rows on `z` are always
 emitted, because the relation's box may be narrower than `z`'s declared bounds.
+
+#### Sides without a bound
+
+A big-M turns a side off with a bound on it. Many models have none: no variable of
+MacMPEC's `bard1` has an upper bound. The GDP pass lowers `f = 0 or g = 0` with a selector
+binary where both sides have a finite big-M, and otherwise as the row
+
+```
+min(f, g) == 0
+```
+
+which says the same with no bound and no binary. The Rust solver reads it as the pair it is
+(`crates/discopt-core/src/bnb/complement.rs`): the relaxation has `f·g <= 0`, and a node
+whose point misses the row is split into `f <= 0` and `g <= 0`. A point is judged on the
+row, never on the product: `f·g <= 1e-6` holds at `f = g = 1e-3`, and a solver that
+accepts that point can certify a value better than the optimum.
+
+The first points come from local solves with `f·g <= t` for `t = 1e-2, 1e-4, ...`, each from the point
+of the one before (Scholtes 2001), and then one with the smaller side of each pair fixed at 0.
+So `Model.solve()` starts as `solve_mpec(method="scholtes")` does, and ends on the row itself
+instead of within `t` of it. `DISCOPT_PAIR_BRANCHING=0` turns all of this off; the row stays,
+as the function it is.
+
+Only a declared complementarity is lowered this way. Any other disjunction without a finite
+big-M is refused as before.
 
 All three lowerings accept the box: `Model.mcp(..., method="gdp" | "sos1")` lowers
 on declaration, and `solve_mpec(model, [mpec.box_mcp(...)], method="scholtes")`

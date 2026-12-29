@@ -72,6 +72,12 @@ before discopt_options.
   split_terms=1       0 leaves a function of a sum in one piece in the convex method
   root_cuts=0         1 cuts the relaxation of a nonconvex model before its tree
   log_space=0         1 searches sums of products of powers in the logarithms first
+  shrink=1            0 keeps the fixed and implied variables and constraints in the search
+  open_sides=1        0 looks for no bounds of a variable that has none on one side
+  lp_dive=1           0 leaves out the dive for a first solution through linear programs
+  relaxation_milp=1   0 leaves out the MILP that a nonconvex search solves beside its tree
+  near_points=1       0 starts no local search from a point that is nearly feasible
+  plunge=0            1 goes on with a child of the last node while the gap is wide
   nlp.NAME            the option NAME of the NLP solver POUNCE, such as nlp.max_iter=500
 
 Ctrl-C ends the search with the best solution and bound so far, or pauses it in the

@@ -2321,6 +2321,9 @@ def _dec_complementarities(doc: Optional[dict], model: Model, nodes: list, minor
         if rel in lowered:
             raise SerializationError(f"{rel.describe()} is marked lowered twice")
         lowered[rel] = LoweringRecord(method=method, rows=positions)
+        for row in positions or () if method == "gdp" else ():
+            if type(row) is _DisjunctiveConstraint:
+                row._complementarity = True
     model._lowered_complementarities = lowered
     from discopt.mpec import snapshot_lowering_baseline
 

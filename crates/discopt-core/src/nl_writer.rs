@@ -34,6 +34,7 @@ use crate::expand::{
     OP_NEG, OP_POW, OP_SUB, OP_SUMOVER, OP_VAR,
 };
 use crate::expr::{ConstraintSense, ModelRepr, ObjectiveSense, VarType};
+use crate::lp::roundoff::Parts;
 
 // `.nl` opcodes (Gay, "Writing .nl Files", 2005, Tables 3-4). Kept in step with
 // `python/discopt/export/nl.py`, which this mirrors.
@@ -203,10 +204,15 @@ impl ScalarProgram {
 /// `sum()` of many terms is a deep chain, and the nonlinear output is
 /// order-sensitive because it is folded into a sum afterwards, so children are
 /// pushed reversed to preserve left-to-right pre-order.
-fn split(prog: &mut ScalarProgram, root: i64) -> Split {
-    let mut linear: BTreeMap<usize, f64> = BTreeMap::new();
+///
+/// Refused where the parts of a coefficient or of the constant cancel: with the digits
+/// that floating point loses then (`2^60·x + 2·x - 2^60·x`) the file would be another
+/// model. The Python writer collects such rows exactly first (`export/nl.py`), and refuses a
+/// sum that no number is.
+fn split(prog: &mut ScalarProgram, root: i64) -> Result<Split, ExpandError> {
+    let mut linear: BTreeMap<usize, Parts> = BTreeMap::new();
     let mut nonlinear: Vec<(f64, i64)> = Vec::new();
-    let mut constant = 0.0f64;
+    let mut constant = Parts::default();
     let mut stack: Vec<(i64, f64)> = vec![(root, 1.0)];
 
     while let Some((node, c)) = stack.pop() {
@@ -216,12 +222,12 @@ fn split(prog: &mut ScalarProgram, root: i64) -> Split {
             OP_CONST => {
                 let v = prog.k[i];
                 if v != 0.0 {
-                    constant += v * c;
+                    constant.add(v, c);
                 }
             }
             OP_VAR => {
                 let slot = prog.k[i] as usize;
-                *linear.entry(slot).or_insert(0.0) += c;
+                linear.entry(slot).or_default().add(c, 1.0);
             }
             OP_ADD => {
                 stack.push((prog.b[i], c));
@@ -270,11 +276,15 @@ fn split(prog: &mut ScalarProgram, root: i64) -> Split {
         }
         Some(acc)
     };
-    Split {
-        linear,
-        nonlinear: nl,
-        constant,
+    let lost = |p: &Parts| p.cancels() || p.unwritable();
+    if lost(&constant) || linear.values().any(lost) {
+        return Err(ExpandError("the like terms of a row lose digits".into()));
     }
+    Ok(Split {
+        linear: linear.into_iter().map(|(j, p)| (j, p.written())).collect(),
+        nonlinear: nl,
+        constant: constant.written(),
+    })
 }
 
 /// Row permutation `[nonlinear | linear]`, stable within each group: entry `i`
@@ -571,7 +581,7 @@ pub fn write_nl_with_row_order(
 
     // ── split every row and the objective
     let obj_root = prog.objective_root;
-    let mut obj_split = split(&mut prog, obj_root);
+    let mut obj_split = split(&mut prog, obj_root)?;
     // A constraint carries its split-out constant in the `r`-section bound, but
     // an objective has no bound to carry it -- so it goes back into the body, as
     // `export/nl.py::_attach_const` does. Dropping it silently shifts the
@@ -589,7 +599,7 @@ pub fn write_nl_with_row_order(
     let row_roots = prog.row_roots.clone();
     let mut rows: Vec<Split> = Vec::with_capacity(row_roots.len());
     for r in &row_roots {
-        rows.push(split(&mut prog, *r));
+        rows.push(split(&mut prog, *r)?);
     }
 
     // `row_source[r]` is the index in `repr.constraints` that scalar row `r` came
@@ -881,6 +891,11 @@ pub fn write_nl_with_row_order(
         for (row, &ci) in rows.iter().zip(&row_source) {
             let c = &repr.constraints[ci];
             let rhs = c.rhs - row.constant;
+            let mut parts = Parts::of(c.rhs, 1.0);
+            parts.add(row.constant, -1.0);
+            if parts.unwritable() {
+                return Err(ExpandError("the constants of a row lose digits".into()));
+            }
             match c.sense {
                 ConstraintSense::Le => out.push_str(&format!("1 {}\n", py_float(rhs))),
                 ConstraintSense::Ge => out.push_str(&format!("2 {}\n", py_float(rhs))),
@@ -1028,6 +1043,55 @@ J0 2\n0 1.0\n1 1.0\nJ1 2\n0 0.0\n1 -1.0\nJ2 2\n0 1.0\n1 -1.0\nG0 2\n0 1.0\n1 2.0
             once, again,
             "a nonlinear-first file must round-trip unchanged"
         );
+    }
+}
+
+#[cfg(test)]
+mod like_term_tests {
+    use super::*;
+    use crate::nl_parser::parse_nl;
+
+    /// `sum of factors * x0 + constants <= rhs`, the sums written out as a nonlinear body,
+    /// so that the writer collects them.
+    fn row(factors: &[&str], constants: &[&str], rhs: &str) -> Result<String, ExpandError> {
+        let n = factors.len() + constants.len();
+        let mut body = format!("C0\no54\n{n}\n");
+        factors
+            .iter()
+            .for_each(|f| body += &format!("o2\nn{f}\nv0\n"));
+        constants.iter().for_each(|c| body += &format!("n{c}\n"));
+        let text = format!(
+            "g3 1 1 0\n 1 1 1 0 0\n 1 0\n 0 0\n 1 0 0\n 0 0 0 1 0\n 0 0 0 0 0\n 1 1\n 0 0\n \
+0 0 0 0 0\n{body}O0 0\nn0\nr\n1 {rhs}\nb\n0 0.0 4.0\nk0\nJ0 1\n0 0.0\nG0 1\n0 1.0\n"
+        );
+        write_nl(&parse_nl(&text).expect("parse"), "row", 0, &[])
+    }
+
+    const BIG: &str = "1152921504606846976"; // 2^60
+    const LESS: &str = "-1152921504606846976";
+
+    #[test]
+    fn a_row_that_loses_digits_is_refused() {
+        // Parts that cancel, and whole numbers whose sum no number is.
+        for (factors, constants, rhs) in [
+            (&[BIG, "2", LESS][..], &["0.5"][..], "7"),
+            (&[BIG, "1"], &["0.5"], "7"),
+            (&["3"], &[BIG, "1"], "7"),
+            (&["3"], &["1"], BIG),
+        ] {
+            let written = row(factors, constants, rhs);
+            assert!(written.is_err(), "{factors:?} {constants:?} {rhs}");
+        }
+    }
+
+    #[test]
+    fn other_sums_are_written() {
+        // 2^53 + 1 + 1 is a number, where floating point stays at 2^53.
+        let text = row(&["9007199254740992", "1", "1"], &["0.5"], "7").expect("write");
+        assert!(text.contains("0 9007199254740994.0"), "{text}");
+        assert!(text.contains("\n1 6.5\n"), "{text}");
+        // Decimals have a rounding of their own.
+        assert!(row(&["0.1", "0.2"], &["0.3"], "0.7").is_ok());
     }
 }
 

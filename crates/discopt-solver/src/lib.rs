@@ -22,6 +22,7 @@ mod case_search;
 mod cases;
 mod certificate;
 mod columns;
+mod complementarity;
 mod cones;
 #[cfg(test)]
 mod debug_tests;
@@ -63,6 +64,8 @@ mod relaxation;
 mod rewrite;
 mod routes;
 mod separate;
+mod shares;
+mod shrink;
 mod structure;
 mod surrogate;
 mod symmetry;
@@ -120,6 +123,7 @@ use crate::eliminate::Shrunk;
 use crate::exact_sums::{exact_sums, with_columns};
 use crate::logic::{Lowered, Writer};
 use crate::rewrite::Rewritten;
+use crate::shrink::Small;
 use discopt_core::bnb::convex_solve::{is_convex_with, is_empty, prove_convex_with, ProvenConvex};
 use discopt_core::bnb::in_tree_presolve::one_per_scalar;
 use discopt_core::bnb::outer_approx::{OaHook, OaRound};
@@ -179,7 +183,9 @@ pub fn solve(whole: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRe
     let model = summed.model.as_ref().unwrap_or(model);
     let _form = stands_for_given(model, given, &summed);
     let watching = clock::watch(opts.interrupt.clone());
-    let own = with_numbers(&vec![0.0; summed.added], remaining(opts, started));
+    let mut own = with_numbers(&vec![0.0; summed.added], remaining(opts, started));
+    // A substitution adds factors up in floating point, which is what this model is not for.
+    own.extra.shrink &= !summed.loose && summed.off == 0.0;
     let mut answer = search(model, &own);
     if let Ok(s) = &mut answer {
         as_given(s, given, &summed, opts);
@@ -952,10 +958,93 @@ fn corner(model: &ModelRepr) -> Option<CheckedPoint> {
 
 fn search_nonlinear(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRefusal> {
     let started = Instant::now();
+    if let Some(first) = made_smaller(model, opts) {
+        if first.status != SolveStatus::Unresolved {
+            return Ok(first);
+        }
+        let mut rest = remaining(opts, started);
+        (rest.start, rest.extra.shrink) = (first.x.clone().or(rest.start), false);
+        let second = search_nonlinear(model, &rest);
+        return Ok(second.map_or(first.clone(), |s| combine(first, s, model.objective_sense)));
+    }
+    let opts = &remaining(opts, started);
     if let Some(found) = fewer_columns(model, opts) {
         return Ok(found);
     }
     search_as_is(model, &remaining(opts, started), true)
+}
+
+/// The search on the model that [`Small`] makes of it; `None` where it makes none, or where the
+/// answer is not one for `model`.
+///
+/// The answer is open ([`SolveStatus::Unresolved`]) where the best point of the smaller model
+/// misses a row of the given one, which happens as a row's tolerance grows by a factor of the
+/// substitution. The bound holds.
+fn made_smaller(model: &ModelRepr, opts: &SolveOptions) -> Option<Solution> {
+    if !opts.extra.shrink || opts.switched {
+        return None; // the conditions that rows stand for do not survive a substitution
+    }
+    let started = Instant::now();
+    check_nesting(model).ok()?;
+    let part = within("a smaller model");
+    let share = |t: Duration| started.checked_add(t.mul_f64(shrink::SHARE));
+    let mut small = Small::of(model, opts.time_limit.and_then(share))?;
+    drop(part);
+    let mut summed = exact_sums(&small.model);
+    if summed.inexact || summed.loose || summed.off > 0.0 {
+        return None;
+    }
+    if let Some(own) = summed.model.take() {
+        small.model = own;
+    }
+    if let Some(log) = &opts.log {
+        log.line(&format!(
+            "smaller model: {} of {} columns and {} of {} rows left",
+            small.model.n_vars,
+            model.n_vars,
+            small.model.constraints.len(),
+            model.constraints.len()
+        ));
+    }
+    let small = Arc::new(small);
+    let mut own = remaining(opts, started);
+    own.extra.shrink = false;
+    own.start = own.start.map(|x| small.part(&x));
+    let to = Arc::clone(&small);
+    own.finder = own.finder.map(|f| f.then(move |x| to.part(x)));
+    let to = Arc::clone(&small);
+    let part = (
+        within("smaller model"),
+        stands_for(
+            &small.model,
+            model,
+            // `Small::of` has taken one back, and only the lengths can be wrong.
+            move |x, _| to.whole(&x).expect("a point of the smaller model"),
+            |b| b,
+        ),
+    );
+    let mut found = search_nonlinear(&small.model, &own).ok()?;
+    drop(part);
+    if found.status == SolveStatus::Infeasible {
+        return None; // for the given model to prove, as `modeling/_presolve_apply.py` has it
+    }
+    if let Some(x) = found.x.take() {
+        let of_small = found.objective.take()?;
+        let judged = (small.whole(&x)).and_then(|x| PointCheck::new(model).ok()?.check(&x).ok());
+        match judged {
+            Some(p) if shrink::same(p.objective, of_small) => {
+                (found.x, found.objective) = (Some(p.x), Some(p.objective));
+            }
+            Some(_) => return None, // not the same model
+            None => found.status = SolveStatus::Unresolved,
+        }
+    }
+    let closed = |(v, b)| linear::gap_closed(v, b, opts);
+    if found.status == SolveStatus::Optimal && !found.objective.zip(found.bound).is_some_and(closed)
+    {
+        found.status = SolveStatus::Unresolved;
+    }
+    Some(found)
 }
 
 /// The search on the model without the columns that are another one or a number. `None`

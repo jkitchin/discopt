@@ -897,37 +897,18 @@ def certify_lp_dual(
     return ns, provenance, why
 
 
-def fbbt_box(sf: StdForm, k: Optional[int] = None, open_limit: float = INF) -> StdForm:
-    """``sf`` with the open bound sides of its first ``k`` columns (default: all) replaced
-    by finite sides implied by ``A[:, :k] x = b`` and the declared box.
-
-    A side is *open* when its magnitude is at least ``open_limit``. The default is the
-    ``1e20`` sentinel, which every certificate caller uses. #1678 passes
-    ``READBACK_LIMIT``, so a declared huge finite side such as the default
-    ``±9.999e19`` box also counts as open. Such a side is then left out of the
-    activity sums, which only loosens them. It is replaced only by a strictly tighter
-    derived side.
-
-    With ``k = n`` the box contains ``{A x = b, xl <= x <= xu}``, so an NS bound or a
-    Farkas proof over it holds for the declared problem. With ``k < n`` it contains the
-    first ``k`` coordinates of every point of ``A[:, :k] x = b`` in the box: the phase-1
-    use, where the trailing columns are the row violations.
-
-    A derived side ``(b_i - rest)/a_ij`` is widened outward by a bound on its whole
-    floating-point error, ``(nnz_i + 8)·eps·(Σ|terms| + |b_i|)/|a_ij| + 8·eps·|side|``, so
-    it holds in exact arithmetic on the data. This matters where a term is huge: ``rest``
-    is a row total minus the column's own term, and at ``|term| ~ 1e20`` that cancellation
-    alone is off by ~1e4, which a relative widening does not cover.
-    """
-    kk = sf.n if k is None else int(k)
+def _propagated_box(
+    sf: StdForm, lb: np.ndarray, ub: np.ndarray, integers: Optional[np.ndarray] = None
+) -> tuple[np.ndarray, np.ndarray]:
+    """``[lb, ub]``, a box over the first columns of ``sf`` with infinite open sides, after
+    up to :data:`FBBT_ROUNDS` sweeps of bound propagation over its rows (:func:`fbbt_box`).
+    The bounds of ``integers`` are rounded to integers in each sweep."""
+    kk = lb.size
     A = sf.A[:, :kk].tocoo()
     rows, cols, vals = A.row, A.col, A.data
     if vals.size == 0:
-        return sf
+        return lb, ub
     m = sf.m
-    lim = float(open_limit)
-    lb = np.where(sf.xl[:kk] <= -lim, -np.inf, sf.xl[:kk])
-    ub = np.where(sf.xu[:kk] >= lim, np.inf, sf.xu[:kk])
     pos = vals > 0.0
     b_r = sf.b[rows]
     slack_r = (np.bincount(rows, minlength=m)[rows] + 8.0) * _EPS
@@ -962,6 +943,9 @@ def fbbt_box(sf: StdForm, k: Optional[int] = None, open_limit: float = INF) -> S
         np.minimum.at(cand_hi, cols[hi_ok], hi_c[hi_ok])
         new_lb = np.maximum(lb, cand_lo)
         new_ub = np.minimum(ub, cand_hi)
+        if integers is not None:
+            new_lb[integers] = np.ceil(new_lb[integers] - INT_TOL)
+            new_ub[integers] = np.floor(new_ub[integers] + INT_TOL)
         with np.errstate(invalid="ignore"):
             moved = np.isfinite(new_lb) & ~np.isfinite(lb)
             moved |= np.isfinite(new_ub) & ~np.isfinite(ub)
@@ -970,6 +954,36 @@ def fbbt_box(sf: StdForm, k: Optional[int] = None, open_limit: float = INF) -> S
         lb, ub = new_lb, new_ub
         if not moved.any():
             break
+    return lb, ub
+
+
+def fbbt_box(sf: StdForm, k: Optional[int] = None, open_limit: float = INF) -> StdForm:
+    """``sf`` with the open bound sides of its first ``k`` columns (default: all) replaced
+    by finite sides implied by ``A[:, :k] x = b`` and the declared box.
+
+    A side is *open* when its magnitude is at least ``open_limit``. The default is the
+    ``1e20`` sentinel, which every certificate caller uses. #1678 passes
+    ``READBACK_LIMIT``, so a declared huge finite side such as the default
+    ``±9.999e19`` box also counts as open. Such a side is then left out of the
+    activity sums, which only loosens them. It is replaced only by a strictly tighter
+    derived side.
+
+    With ``k = n`` the box contains ``{A x = b, xl <= x <= xu}``, so an NS bound or a
+    Farkas proof over it holds for the declared problem. With ``k < n`` it contains the
+    first ``k`` coordinates of every point of ``A[:, :k] x = b`` in the box: the phase-1
+    use, where the trailing columns are the row violations.
+
+    A derived side ``(b_i - rest)/a_ij`` is widened outward by a bound on its whole
+    floating-point error, ``(nnz_i + 8)·eps·(Σ|terms| + |b_i|)/|a_ij| + 8·eps·|side|``, so
+    it holds in exact arithmetic on the data. This matters where a term is huge: ``rest``
+    is a row total minus the column's own term, and at ``|term| ~ 1e20`` that cancellation
+    alone is off by ~1e4, which a relative widening does not cover.
+    """
+    kk = sf.n if k is None else int(k)
+    lim = float(open_limit)
+    lb = np.where(sf.xl[:kk] <= -lim, -np.inf, sf.xl[:kk])
+    ub = np.where(sf.xu[:kk] >= lim, np.inf, sf.xu[:kk])
+    lb, ub = _propagated_box(sf, lb, ub)
     xl, xu = sf.xl.copy(), sf.xu.copy()
     # A sentinel side takes any finite derived side (the certificate callers' rule); a
     # declared huge finite side only a tighter one.
@@ -3097,8 +3111,10 @@ def _coefficient_tightening_rescue(
     # The primary's user start is a point of ``sf`` and so of the tightened form too.
     ct = _certified_milp(sf_ct, kw2)
     # #2156: the tightened solve's infeasible label is a HiGHS label too.
-    ct = _sub_tolerance_infeasible_guard(sf_ct, ct)
-    ct = _near_integral_infeasible_guard(sf_ct, ct)
+    left = None
+    if kw["time_limit"] is not None:
+        left = float(kw["time_limit"]) - (time.monotonic() - t0)
+    ct = _infeasible_guards(sf_ct, ct, left)
     if ct.gap_certified and ct.status == "optimal":
         ct = _tighten_feasibility_artefact(sf_ct, ct, kw2, time.monotonic())
     out.stats["milp/coef_tighten_ran"] = 1.0
@@ -3271,8 +3287,8 @@ def _solve_milp_std_route(
         and out.labels.get("milp/infeasible_provenance") == "highs"
     ):
         out = _cross_form_infeasible_check(sf, out, kw, t0)
-    out = _sub_tolerance_infeasible_guard(sf, out)
-    out = _near_integral_infeasible_guard(sf, out)
+    left = None if time_limit is None else float(time_limit) - (time.monotonic() - t0)
+    out = _infeasible_guards(sf, out, left)
     if out.gap_certified and out.status == "optimal":
         out = _tighten_feasibility_artefact(sf, out, kw, t0)
     if (
@@ -3603,6 +3619,81 @@ def _near_integral_infeasible_guard(sf: StdForm, out: HighsOutcome) -> HighsOutc
         )
         return _decline_infeasible_label(out, why, "cancelling_doubleton")
     return out
+
+
+#: Largest term ``a_ij * x_j`` that HiGHS's MIP can place on a row: at this size the
+#: distance between two doubles is a tenth of its absolute row tolerance.
+_RESOLVED_TERM = 0.1 * HIGHS_MIP_FEAS_TOL / float(np.finfo(np.float64).eps)
+
+
+def _large_term_infeasible_guard(
+    sf: StdForm, out: HighsOutcome, time_limit: Optional[float]
+) -> HighsOutcome:
+    """Withdraw a HiGHS-only ``infeasible`` where every point has a term too large for
+    HiGHS's row tolerance.
+
+    HiGHS's MIP holds each row to an absolute 1e-6. A term of 1e11 is rounded by 1e-5,
+    so it refuses the points it finds and ends with ``kInfeasible``: with all integers of
+    such a model fixed, its MIP says infeasible and its LP optimal (highspy 1.16.1). The
+    cross-checks rerun the same MIP code and agree. Measured against exact enumeration on
+    3,600 small models with a column fixed at up to 1e8 and a factor of up to 3e6 on it:
+    11 false ``infeasible``, each with a term above 1e10 at every point of the relaxation.
+
+    The test is one LP: the relaxation with each column held where its terms are at most
+    :data:`_RESOLVED_TERM`, after bound propagation with integer rounding (``x = 1e11 z``
+    leaves a binary ``z`` only 0 there). If that has a point, HiGHS could place one and the
+    label stands. If it is empty, or the LP does not settle it, the label is declined. No
+    LP is needed where the declared box is inside already, or where propagation empties
+    that box too: then it is not the large terms that leave no point.
+    """
+    if not (out.status == "infeasible" and out.gap_certified):
+        return out
+    if out.labels.get("milp/infeasible_provenance") not in (
+        "highs",
+        "highs-root-feasible",
+        "integer-feasibility-probe",
+    ):
+        return out
+    factor = np.zeros(sf.n)
+    np.maximum.at(factor, np.repeat(np.arange(sf.n), np.diff(sf.A.indptr)), np.abs(sf.A.data))
+    reach = np.full(sf.n, INF)
+    np.divide(_RESOLVED_TERM, factor, out=reach, where=factor > 0.0)
+    if (np.maximum(np.abs(sf.xl), np.abs(sf.xu)) <= reach).all():
+        return out
+    lo, hi = _propagated_box(
+        sf,
+        np.where(sf.xl <= -INF, -np.inf, sf.xl),
+        np.where(sf.xu >= INF, np.inf, sf.xu),
+        integers=sf.int_idx,
+    )
+    if (lo > hi).any():
+        return out
+    lo, hi = np.maximum(lo, -reach), np.minimum(hi, reach)
+    if (lo <= hi).all():
+        lo, hi = _propagated_box(sf, lo, hi, integers=sf.int_idx)
+    if (lo <= hi).all():
+        out.stats["milp/large_term_check_ran"] = 1.0
+        if time_limit is None or time_limit > 0.0:
+            small = solve_lp_std(
+                dataclasses.replace(sf, c=np.zeros(sf.n), obj_const=0.0, xl=lo, xu=hi),
+                time_limit=time_limit,
+            )
+            if small.status in ("optimal", "feasible"):
+                return out
+    why = (
+        f"no point of the relaxation is known whose row terms are all below "
+        f"{_RESOLVED_TERM:.2g}, and HiGHS's row tolerance is less than the rounding of "
+        "larger ones"
+    )
+    return _decline_infeasible_label(out, why, "large_term")
+
+
+def _infeasible_guards(sf: StdForm, out: HighsOutcome, time_limit: Optional[float]) -> HighsOutcome:
+    """Every test that a HiGHS-only ``infeasible`` label has to pass. ``out`` is the answer
+    to ``sf``, whichever form of the model that is."""
+    out = _sub_tolerance_infeasible_guard(sf, out)
+    out = _near_integral_infeasible_guard(sf, out)
+    return _large_term_infeasible_guard(sf, out, time_limit)
 
 
 def _concurrent_cross_enabled() -> bool:
