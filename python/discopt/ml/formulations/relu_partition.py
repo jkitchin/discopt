@@ -397,9 +397,9 @@ class AndersonCutSeparator:
     same inequalities natively in Rust (#2157): on the monolithic Rust MILP engine
     (the default) at every fractional node; on the opt-in HiGHS route over repeated
     root LP solves, the violated rows then handed to HiGHS with the MILP. Any other
-    ``cut_callback`` -- including this object wrapped in a function -- still
-    moves the MILP onto discopt's spatial branch and bound, which calls it from
-    Python at every node.
+    ``cut_callback`` -- including this object wrapped in a function -- is called
+    from Python at the nodes of the Rust solver's search (#2610), which finds the
+    same optimum and is slower.
 
     Parameters
     ----------
@@ -409,6 +409,9 @@ class AndersonCutSeparator:
         Minimum violation ``y* - rhs(x*, q*)`` for a cut to be returned,
         relative to ``max(1, |rhs|)``.
     """
+
+    #: The solve needs no ``trust_cuts=True`` for them (``discopt._cut_trust``).
+    cuts_are_theorems = True
 
     def __init__(self, layers: Sequence[ReluLayerRecord], tol: float = 1e-6) -> None:
         self._layers = list(layers)

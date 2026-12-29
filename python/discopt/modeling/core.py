@@ -63,6 +63,7 @@ from typing import (
 
 import numpy as np
 
+from discopt._cut_trust import withholds_what_rests_on_unproven_cuts
 from discopt._early_primal import seed_scope as _early_seed_scope
 from discopt._heuristic_ledger import publishes_heuristic_stats as _publishes_heuristic_stats
 from discopt._setup_clock import poll as _poll_setup_clock
@@ -6044,6 +6045,9 @@ class SolveResult:
                            not carry a bound (see ``__post_init__``).
         =================  ==================================================
 
+        False with every status if the search used cuts of a ``cut_callback``
+        that were not proved valid, unless the solve had ``trust_cuts=True``.
+
         The convex fast path (``convex_fast_path=True``) reports
         ``bound = objective`` with ``bound_source="convex_proof"``: valid
         because the convexity proof is rigorous, which is the same premise that
@@ -11662,6 +11666,7 @@ class Model:
     @_solve_under_raised_gc_threshold
     @_publishes_heuristic_stats
     @_runs_solve_result_checks
+    @withholds_what_rests_on_unproven_cuts
     @_counts_solve_depth
     @_takes_debugger
     @_stops_setup_at_deadline
@@ -11692,6 +11697,7 @@ class Model:
         tuning: Optional["SolverTuning"] = None,
         debug: Any = None,
         heuristics: Optional[dict] = None,
+        trust_cuts: bool = False,
         **kwargs,
     ) -> Union[SolveResult, Iterator["SolveUpdate"]]:
         r"""
@@ -11938,27 +11944,59 @@ class Model:
             no tree, and presolve or the root can settle other models: where the
             callback is not called for that, a warning says so.
         cut_callback : callable, optional
-            Cut callback, invoked at **every** node — spatial ones included,
-            unlike ``lazy_constraints``, which fires only at integer-feasible
-            nodes. Accepts ``(ctx, model)`` where ``ctx`` is a
-            :class:`~discopt.callbacks.NodeCutContext` carrying the node's BOX,
-            its relaxation solution and the incumbent, and returns a list of
-            :class:`~discopt.callbacks.CutResult` (possibly empty).
-            Runs on discopt's spatial branch and bound: a MILP with a cut
-            callback leaves the MILP engines, which have no cut
-            hook, and ``nlp_bb=True`` with a cut callback is refused.
+            Cut callback, invoked at each node whose relaxation a cut can still
+            help, spatial ones included, unlike ``lazy_constraints``, which fires
+            only at integer-feasible nodes. Accepts ``(ctx, model)`` where ``ctx``
+            is a :class:`~discopt.callbacks.NodeCutContext` carrying the node's
+            BOX, its relaxation solution and the incumbent, and returns a list of
+            :class:`~discopt.callbacks.CutResult` (possibly empty). Where they
+            move the relaxation solution it is called again for the same node, up
+            to 30 times at the root and 3 times below it, whichever tree the
+            Rust solver uses. A convex model first has up to 30 rounds on its
+            relaxation alone, before the tree and its root. At a node whose
+            relaxation solution is integer it is not called in a linear or a
+            convex model.
+            The default solver and ``solver="rust"`` put the cuts into the node's
+            relaxation, so they raise its bound, also in a nonconvex model. A
+            linear or a convex model with a cut callback runs on the search that
+            can ask it, without some of the shortcuts of a plain solve; the
+            answer has the same proof. An LP, a continuous convex model and a
+            geometric program are solved without a tree. Where the callback is
+            not called for that, or because the model was settled first, a
+            warning says so. ``nlp_bb=True`` with a cut callback is refused.
 
             **Every returned cut is validated before it is accepted.** A cut the
             solver derives is a theorem; one you hand it is an assertion, and
             discopt applies its cut pool at every node — so an invalid cut
             removes the optimum from the whole tree and the solve can report a
             false ``optimal``. Each cut is therefore checked against the points
-            this solve has already verified feasible, and a violator raises
+            this solve verifies as feasible, before and after it, and a violator raises
             :class:`~discopt.callbacks.CutValidationError` rather than being
             quietly dropped. ``CutResult(scope="local")`` is refused outright:
-            there is no subtree-scoped pool to hold such a cut. The gate is a
-            filter, not a proof — ``SolveResult.solver_stats["cut_validation/*"]``
-            reports how many points it actually tested.
+            there is no subtree-scoped pool to hold such a cut.
+
+            After the search the default solver and ``solver="rust"`` look for a
+            solution that is better than the answer and breaks a cut, for at most
+            a quarter of the solve's time, or half a second if that is more. One
+            that is found raises the same error. Where it is proved that there is none,
+            the answer does not rest on the cut, and
+            ``SolveResult.solver_stats["cut_validation/proven"]`` counts it.
+            ``["cut_validation/unproven"]`` counts the others that a relaxation
+            used. With any of these the result certifies nothing, unless
+            ``trust_cuts=True``. How many are proved in that time depends on the
+            speed of the machine, unless ``deterministic=True``: then the look
+            ends on the work it did. ``solver="bb"`` has no such look, so there
+            every cut stays unproven.
+        trust_cuts : bool, default False
+            Your word that every feasible point of the model satisfies every cut
+            of ``cut_callback``. Without it, cuts that were not proved valid take
+            the certificate from the result: ``optimal`` becomes ``feasible``
+            with the same solution, ``infeasible`` becomes ``unknown``,
+            ``gap_certified`` and ``bound_valid`` are ``False``, ``root_bound``
+            is ``None``, and a warning says so. Pass ``True`` for cuts that you
+            have derived and know to hold; a cut that excludes a verified point
+            still raises. The cuts of ``NNFormulation(..., ideal_cuts=True)`` are
+            discopt's own and need no word of yours.
         solver : str, optional
             Optional backend selector.
 
@@ -13530,6 +13568,7 @@ class Model:
                 node_callback=node_callback,
                 lazy_constraints=lazy_constraints,
                 incumbent_callback=incumbent_callback,
+                cut_callback=cut_callback,
                 deterministic=bool(deterministic),
             )
             if debug is not None:

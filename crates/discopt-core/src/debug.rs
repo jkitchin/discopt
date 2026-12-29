@@ -119,7 +119,19 @@ pub enum PointOf {
 }
 
 type OfPoint = Rc<dyn Fn(Vec<f64>, PointOf) -> Vec<f64>>;
-type OfBound = Rc<dyn Fn(f64) -> f64>;
+pub(crate) type OfBound = Arc<dyn Fn(f64) -> f64 + Send + Sync>;
+
+/// What the columns of a model are in a form of it ([`stands_for`]), for who writes rows
+/// ([`crate::caller_cuts`]).
+#[derive(Clone, Debug)]
+pub enum Columns {
+    /// The first ones of the form.
+    First,
+    /// Each one of these.
+    Are(Vec<ColMap>),
+    /// Something else: functions of the form's that are not linear, or sums of several.
+    Curved,
+}
 
 /// The way from a form of a model back to the model.
 #[derive(Clone, Default)]
@@ -140,8 +152,17 @@ impl Back {
 /// The model at the address `is`.
 struct Form {
     is: usize,
+    /// Columns of the model.
+    n: usize,
     /// The one it stands for and the way there; `None` for the model of the solve.
-    of: Option<(usize, OfPoint, OfBound)>,
+    of: Option<Of>,
+}
+
+struct Of {
+    is: usize,
+    columns: Columns,
+    point: OfPoint,
+    bound: OfBound,
 }
 
 /// `column <= at` if `upper`, else `column >= at`.
@@ -401,14 +422,23 @@ struct Before {
     forms: Vec<Form>,
 }
 
-/// Ends what [`listen`] or [`listen_too`] began.
+/// Ends what [`listen`], [`listen_too`] or [`listen_to_none`] began.
 #[must_use = "it lasts only while this lives"]
 pub struct Listening(Option<Before>);
 
 /// Have `listener` alone hear of the searches that start on this thread from now on.
 pub fn listen(listener: Box<dyn Listener>) -> Listening {
+    instead(vec![listener])
+}
+
+/// Have nobody hear of the searches that start on this thread from now on.
+pub fn listen_to_none() -> Listening {
+    instead(Vec::new())
+}
+
+fn instead(listeners: Vec<Box<dyn Listener>>) -> Listening {
     Listening(Some(Before {
-        listeners: LISTENERS.replace(vec![listener]),
+        listeners: LISTENERS.replace(listeners),
         frames: FRAMES.take(),
         path: PATH.take(),
         forms: FORMS.take(),
@@ -476,31 +506,39 @@ fn address(model: &ModelRepr) -> usize {
 
 /// A listener wants to know what a search says of `model` ([`Search::back`]).
 pub fn given(model: &ModelRepr) -> Stands<'_> {
-    let is = address(model);
-    FORMS.with_borrow_mut(|f| f.push(Form { is, of: None }));
+    let (is, n) = (address(model), model.n_vars);
+    FORMS.with_borrow_mut(|f| f.push(Form { is, n, of: None }));
     Stands(true, PhantomData)
 }
 
 /// Say that the optimal value of `form` is that of `model`, as far as `bound` tells: it makes
-/// a bound of `form` one of `model`. `point` gives the columns of `model` at a point of `form`.
+/// a bound of `form` one of `model`. `point` gives the columns of `model` at a point of `form`,
+/// and `columns` says what they are there: a row that every solution of `model` keeps then
+/// leaves `form` a point of that value.
 pub fn stands_for<'m>(
     form: &'m ModelRepr,
     model: &'m ModelRepr,
+    columns: Columns,
     point: impl Fn(Vec<f64>, PointOf) -> Vec<f64> + 'static,
-    bound: impl Fn(f64) -> f64 + 'static,
+    bound: impl Fn(f64) -> f64 + Send + Sync + 'static,
 ) -> Stands<'m> {
-    let news = is_heard() && !std::ptr::eq(form, model);
+    let news = (is_heard() || crate::caller_cuts::is_on()) && !std::ptr::eq(form, model);
     if news {
-        let of = Some((address(model), Rc::new(point) as _, Rc::new(bound) as _));
-        let is = address(form);
-        FORMS.with_borrow_mut(|f| f.push(Form { is, of }));
+        let of = Some(Of {
+            is: address(model),
+            columns,
+            point: Rc::new(point),
+            bound: Arc::new(bound),
+        });
+        let (is, n) = (address(form), form.n_vars);
+        FORMS.with_borrow_mut(|f| f.push(Form { is, n, of }));
     }
     Stands(news, PhantomData)
 }
 
 /// [`stands_for`] with the columns of `model` first, and its bounds.
 pub fn stands_as_it_is<'m>(form: &'m ModelRepr, model: &'m ModelRepr) -> Stands<'m> {
-    stands_for(form, model, first(model.n_vars), |b| b)
+    stands_for(form, model, Columns::First, first(model.n_vars), |b| b)
 }
 
 /// The first `n` columns of a point.
@@ -511,23 +549,59 @@ pub fn first(n: usize) -> impl Fn(Vec<f64>, PointOf) -> Vec<f64> + 'static {
     }
 }
 
-/// The way from `model` to the [`given`] one.
-fn way_back(model: &ModelRepr) -> Option<Back> {
+/// `step` with each form on the way from `model` to the [`given`] one, whose number of columns
+/// this returns. `None` where the way does not lead there.
+fn on_the_way(model: &ModelRepr, mut step: impl FnMut(&Of)) -> Option<usize> {
     let mut at = address(model);
-    let mut way = Vec::new();
     FORMS.with_borrow(|forms| {
         for form in forms.iter().rev() {
             if form.is != at {
                 continue;
             }
-            let Some((of, point, bound)) = &form.of else {
-                return Some(Back(way));
+            let Some(of) = &form.of else {
+                return Some(form.n);
             };
-            way.push((point.clone(), bound.clone()));
-            at = *of;
+            step(of);
+            at = of.is;
         }
         None
     })
+}
+
+/// The way from `model` to the [`given`] one.
+fn way_back(model: &ModelRepr) -> Option<Back> {
+    let mut way = Vec::new();
+    on_the_way(model, |of| way.push((of.point.clone(), of.bound.clone())))?;
+    Some(Back(way))
+}
+
+/// The columns of the [`given`] model from those of `model`, and the way of a bound.
+pub(crate) fn way_of_columns(model: &ModelRepr) -> Option<(Vec<ColMap>, Vec<OfBound>)> {
+    let mut bounds = Vec::new();
+    let mut at: Option<Vec<ColMap>> = Some((0..model.n_vars).map(whole).collect());
+    let n = on_the_way(model, |of| {
+        bounds.push(of.bound.clone());
+        at = at.take().and_then(|at| match &of.columns {
+            Columns::First => Some(at),
+            Columns::Are(columns) => Some(columns.iter().map(|c| after(c, &at)).collect()),
+            Columns::Curved => None,
+        });
+    })?;
+    let mut at = at?;
+    at.truncate(n);
+    (at.len() == n).then_some((at, bounds))
+}
+
+/// `outer` of the columns that `inner` gives.
+fn after(outer: &ColMap, inner: &[ColMap]) -> ColMap {
+    match outer.col {
+        NONE => *outer,
+        col => ColMap {
+            col: inner[col].col,
+            scale: outer.scale * inner[col].scale,
+            off: outer.scale * inner[col].off + outer.off,
+        },
+    }
 }
 
 /// Ends what [`within`] began.
@@ -999,7 +1073,7 @@ fn lifted(lifts: &[Lift], x: Vec<f64>) -> Vec<f64> {
 }
 
 /// The LP layer's infinity is one here too.
-fn scaled(c: &ColMap, v: f64) -> f64 {
+pub(crate) fn scaled(c: &ColMap, v: f64) -> f64 {
     match v.abs() >= 1e20 {
         true => v.signum() * c.scale.signum() * f64::INFINITY,
         false => c.scale * v + c.off,
