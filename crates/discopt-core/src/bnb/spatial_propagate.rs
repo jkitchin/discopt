@@ -951,6 +951,13 @@ fn propagate_fixpoint_rounds(
                 Some(c) => changed |= c,
             }
         }
+        // 4b. columns that are 0 wherever another is.
+        for &(x, r) in &spec.zeros {
+            if hi[x] <= 0.0 && hi[r] > 0.0 {
+                hi[r] = 0.0;
+                changed = true;
+            }
+        }
         // 5. integer rounding.
         for (j, &is_int) in spec.integrality.iter().enumerate() {
             if !is_int {
@@ -1046,6 +1053,8 @@ mod tests {
             fixed_rows: vec![],
             terms: vec![],
             norm_terms: vec![],
+            complements: vec![],
+            zeros: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
@@ -1078,6 +1087,8 @@ mod tests {
             fixed_rows: vec![],
             terms: vec![],
             norm_terms: vec![],
+            complements: vec![],
+            zeros: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
@@ -1216,6 +1227,27 @@ mod tests {
         assert!(propagate_spec_fixpoint(&spec, &mut lo, &mut hi, None, 10));
         assert!(hi[1] <= 1.0 + 1e-6, "y hi {} not tightened to 1", hi[1]);
         assert!(hi[0] <= 3.0 + 1e-6, "x hi {} not tightened to 3", hi[0]);
+    }
+
+    /// Column 1 is 0 wherever column 0 is, and with a row that needs it above 0 nothing is
+    /// left there.
+    #[test]
+    fn a_column_is_zero_where_another_is() {
+        let mut spec = empty_spec(3);
+        spec.zeros = vec![(0, 1)];
+        let ends = |spec: &SpatialKernelSpec, first: f64| {
+            let (mut lo, mut hi) = (vec![0.0; 3], vec![first, 0.5, 1.0]);
+            propagate_spec_fixpoint(spec, &mut lo, &mut hi, None, 10).then_some(hi)
+        };
+        assert_eq!(ends(&spec, 0.0), Some(vec![0.0, 0.0, 1.0]));
+        assert_eq!(ends(&spec, 1e-9), Some(vec![1e-9, 0.5, 1.0]));
+        spec.fixed_rows = vec![FixedRow {
+            cols: vec![1],
+            coeffs: vec![-1.0],
+            rhs: -0.1,
+        }];
+        assert_eq!(ends(&spec, 0.0), None);
+        assert!(ends(&spec, 1.0).is_some());
     }
 
     #[test]

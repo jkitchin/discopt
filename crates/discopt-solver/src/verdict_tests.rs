@@ -250,6 +250,47 @@ fn the_best_point_that_is_not_refused_is_found_and_proven() {
     println!("{refused} refused, {empty} without a point");
 }
 
+/// Columns that a rewriting adds, the shares of a sum and the two sides of a pair, are none of
+/// the caller's business, and what the caller refuses is no more of a point with them.
+#[test]
+fn a_model_with_shares_and_a_pair_is_judged_by_its_own_variables() {
+    let mut r = Random(288);
+    let (mut refused, mut proven) = (0, 0);
+    for seed in 0..10 {
+        let mut m = Model::new();
+        let x: Vec<Var> = (0..3)
+            .map(|_| m.add_var(VarType::Integer, 0.0, 3.0).unwrap())
+            .collect();
+        let t = || x[0] + x[1] + x[2];
+        let q = [0.5, 1.0, 1.5][r.below(3) as usize];
+        let term = |c: f64, d: f64, x: Var| c * x * t().pow(-q) + d * x;
+        let goal: Expr = (x.iter())
+            .map(|&x| term(r.within(-4, 4), r.within(-1, 3) / 4.0, x))
+            .sum();
+        m.set_objective(ObjectiveSense::Minimize, goal).unwrap();
+        m.add_constraint(0.2, x[2] / t(), INF).unwrap();
+        m.add_complementarity(0.0, x[0], INF, x[1]).unwrap();
+        let m = whole(&m);
+        let keeps = move |x: &[f64]| !rule(seed, x);
+        let truth = best(&m, &points(&m, 3), keeps);
+        // Next to `t = 0` a local solve runs to its limit.
+        let few = vec![("max_iter".to_string(), "50".to_string())];
+        let opts = SolveOptions {
+            local_options: few,
+            ..opts()
+        };
+        let (found, seen) = judged(&m, &opts, false, move |x| match keeps(x) {
+            true => Verdict::Keep,
+            false => Verdict::Refuse,
+        });
+        assert!(seen.iter().all(|(_, x, _)| x.len() == 3));
+        agrees(&format!("model {seed}"), &found, truth);
+        refused += found.refused;
+        proven += 1;
+    }
+    assert!(refused >= 5 && proven == 10, "{refused} {proven}");
+}
+
 #[test]
 fn a_caller_who_keeps_every_point_changes_nothing() {
     let mut compared = 0;

@@ -1870,6 +1870,11 @@ def _gdp_loa_root_proposal(
     ):
         logger.info("GDP LOA proposer (root): source variables are not a prefix of the model's")
         return None
+    for k, c in enumerate(src._constraints):
+        if getattr(c, "_complementarity", False) and k not in (selector_names or {}):
+            # Lowered as ``min(f, g) == 0`` for want of a big-M, which LOA needs too.
+            logger.info("GDP LOA proposer (root): %r has no selector binaries", c.name)
+            return None
     logger.info("GDP LOA proposer (root): LOA on the source GDP, %.1f s", budget)
     token = _IN_GDP_LOA_PROPOSER.set(True)
     try:
@@ -11006,6 +11011,7 @@ def _invoke_pre_import_callbacks(
     exclusion_mask=None,
     node_boxes=None,
     veto_branches=None,
+    is_solution=None,
 ):
     """Check lazy constraints and incumbent callbacks before importing results.
 
@@ -11037,6 +11043,13 @@ def _invoke_pre_import_callbacks(
        decertified; only a node with every integer fixed falls back to the
        non-rigorous fathom. Before this, a convex model whose integral root
        point was vetoed fathomed the whole tree and reported ``unknown``.
+       ``is_solution(x)`` says whether a point keeps the model's rows; a point that
+       does not is no solution, and the callback is not asked about it. A caller
+       passes it when its tree takes no incumbent from a node's own point (the
+       nonconvex mode, where that point solves a relaxation and every incumbent
+       comes through :func:`_screen_heuristic_incumbent`). Without it the callback
+       got points that break the model, and a refusal of one fathomed its node,
+       which cost the certificate.
 
     Returns the number of nodes rejected (by a lazy cut or an incumbent-callback
     ``False``). A rejection sentinels a node whose relaxation is genuinely
@@ -11154,6 +11167,8 @@ def _invoke_pre_import_callbacks(
 
         # --- Incumbent callback ---
         if incumbent_callback is not None:
+            if is_solution is not None and not is_solution(result_sols[i]):
+                continue
             solution = _unpack_solution(model, result_sols[i])
             # Only the user callback may fail softly; the rejection that acts on
             # its verdict is our code and stays OUTSIDE the swallow (INT-1, #413).
@@ -21707,6 +21722,10 @@ _GENERIC_PASSTHROUGH_KWARGS: frozenset[str] = frozenset(
 )
 
 
+#: Those of :data:`_GENERIC_PASSTHROUGH_KWARGS` that the default route acts on.
+_DEFAULT_ROUTE_KWARGS: frozenset[str] = frozenset({"obbt_at_root"})
+
+
 def _withhold_local_optimality_certificate(result: SolveResult) -> SolveResult:
     """Downgrade an UNCERTIFIED single-NLP result in place (C-33/SC-1, C-42, #998).
 
@@ -24878,6 +24897,23 @@ def solve_model(
         if result is None:  # pragma: no cover - guarded by classify_gp_minlp above
             raise RuntimeError("GP-MINLP reformulation failed unexpectedly.")
         return result
+
+    # The keywords of AMP, MIP-NLP and the wrapped solvers pass the check of option names
+    # for every ``solver=``. What is left of them here is read by no route below, except
+    # by the GDP decompositions, which take their own and report the rest.
+    if _solver in (None, "bb") and gdp_method != "oa" and gdp_method not in NATIVE_GDP_METHODS:
+        _warn_options_ignored(
+            "the default solver" if _solver is None else f"solver={_solver!r}",
+            sorted(
+                name
+                for name, value in kwargs.items()
+                if name in _GENERIC_PASSTHROUGH_KWARGS - _DEFAULT_ROUTE_KWARGS
+                and value is not None
+                and value is not False
+                and not (isinstance(value, str) and value == "auto")
+            ),
+            "only other solvers have such options, for example solver='amp' and solver='mip-nlp'.",
+        )
 
     # --- Auto GP fast path: a recognised geometric program solves exactly via
     # its log-space convex reformulation (y = log x), which is strictly better
@@ -28278,6 +28314,18 @@ def solve_model(
     # A1 taint gate exactly like the batch path.
     _inj_arb: list = [None]  # the #1659 row arbiter, built on first injection
 
+    def _incumbent_arbiter():
+        if _inj_arb[0] is None:
+            _inj_arb[0] = _spatial_row_arbiter(
+                evaluator, cl_list, cu_list, _prereform_model, _prereform_nvars
+            )
+        return _inj_arb[0]
+
+    def _relaxation_point_is_solution(x_rel) -> bool:
+        """Whether a relaxation's integral point keeps the rows, as an incumbent has to."""
+        x_int, _ = _round_incumbent_integers(x_rel, int_offsets, int_sizes)
+        return _passes_exit_gate(_incumbent_arbiter(), x_int)
+
     def _inject_incumbent(x_cand, obj_cand, *, source="unattributed"):
         # #2441 step 0: attribute the offer to ``source`` in the solve's heuristic
         # ledger. Bookkeeping only; the gate below decides exactly as before.
@@ -28355,11 +28403,7 @@ def solve_model(
         # faithful encoding but a poor ruler (#1659): judged on them, the cap refused
         # nvs09's optimum -43.1343, which ``verify_point`` accepts on the declared
         # model, and the solve lost its certificate.
-        if _inj_arb[0] is None:
-            _inj_arb[0] = _spatial_row_arbiter(
-                evaluator, cl_list, cu_list, _prereform_model, _prereform_nvars
-            )
-        _ia = _inj_arb[0]
+        _ia = _incumbent_arbiter()
         if (
             _moved_into_box
             and _arb_has_rows(_ia)
@@ -30201,16 +30245,11 @@ def solve_model(
             return
         _exit_verified_inc[1] = _o_i
         _x_i = np.array(_x_i, dtype=np.float64)
-        if _inj_arb[0] is None:
-            _inj_arb[0] = _spatial_row_arbiter(
-                evaluator, cl_list, cu_list, _prereform_model, _prereform_nvars
-            )
+        _ra = _incumbent_arbiter()
         _x_r, _ = _round_incumbent_integers(_x_i, int_offsets, int_sizes)
-        if _passes_exit_gate(_inj_arb[0], _x_r) and (
-            not _arb_has_rows(_inj_arb[0])
-            or _check_constraint_feasibility(
-                _inj_arb[0].evaluator, _inj_arb[0].view(_x_r), _inj_arb[0].cl, _inj_arb[0].cu
-            )
+        if _passes_exit_gate(_ra, _x_r) and (
+            not _arb_has_rows(_ra)
+            or _check_constraint_feasibility(_ra.evaluator, _ra.view(_x_r), _ra.cl, _ra.cu)
         ):
             _exit_verified_inc[0] = (_x_r, _o_i)
 
@@ -33205,6 +33244,7 @@ def solve_model(
                 exclusion_mask=_exclusion_mask,
                 node_boxes=(batch_lb, batch_ub),
                 veto_branches=_veto_branches,
+                is_solution=None if _model_is_convex else _relaxation_point_is_solution,
             )
             if _veto_branches:
                 tree.set_branch_hints(
@@ -39843,12 +39883,18 @@ def _options_ignored_by(route: str, given: Mapping[str, Any]) -> list[str]:
     return ignored
 
 
+#: AMP's names of the two gap options, and the names that every route reads.
+_GAP_NAMES = {"rel_gap": "gap_tolerance", "abs_tol": "abs_gap_tolerance"}
+
+
 def _warn_options_ignored(who: str, ignored: Sequence[str], why: str) -> None:
     """Warn that ``who`` ignores the options ``ignored``; silent when there are none."""
     if ignored:
         import warnings
 
-        warnings.warn(f"{who} ignores {', '.join(ignored)}: {why}", UserWarning, stacklevel=3)
+        gaps = [f"{b} for {a}" for a, b in _GAP_NAMES.items() if a in ignored]
+        hint = f" Use {' and '.join(gaps)}." if gaps else ""
+        warnings.warn(f"{who} ignores {', '.join(ignored)}: {why}{hint}", UserWarning, stacklevel=3)
 
 
 def _ambient_tuning_asks() -> list[str]:
@@ -46787,7 +46833,7 @@ def _crate_class_of(model: Model, takes: Collection[str]) -> tuple[str, ...]:
     if model._objective is None or model._simplex_lowerings:
         return ()  # a row that is off may have no value (see ``_solve_rust``)
     if has_declared_logic(model) or model._complementarities:
-        # A pair kept as a product was asked to be branched on, which the crate does not.
+        # A pair kept as a product was asked for the branching of the tree here.
         native = any(p.lowering_in(model) == "native" for p in model._complementarities)
         return ("logic",) if "logic" in takes and not native else ()
     linear = classify_problem(model)
@@ -47154,6 +47200,8 @@ def _ask_crate(
         options["switched"] = True
     if which in ("logic", "spatial"):
         options["others_follow"] = True
+    if which == "spatial":
+        options["shrink"] = False  # `_presolve_apply.try_solve` has looked for a smaller model
     if which in ("convex", "continuous"):
         share, most = _CRATE_PROOF_SHARE, _CRATE_PROOF_MAX_S
         if which == "continuous":  # little is left to do once it is proven

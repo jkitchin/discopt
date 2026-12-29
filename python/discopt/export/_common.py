@@ -17,8 +17,10 @@ The builder-block decomposition mirrors ``export/nl.py:_decompose_builder_blocks
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
-from typing import Any
+from fractions import Fraction
+from typing import Any, TypeAlias
 
 import numpy as np
 
@@ -126,6 +128,57 @@ def block_flat_columns(x, offsets: dict[int, int]) -> np.ndarray:
         starts.append(base)
     cols: np.ndarray = np.asarray(starts, dtype=np.int64)[pos] + local
     return cols
+
+
+def number_text(value: float) -> str:
+    """``value`` with all its digits: the shortest text that is read as the same number."""
+    if value == int(value) and abs(value) < 1e15:
+        return str(int(value))
+    return repr(float(value))
+
+
+#: What a series of :func:`add_exactly` has come to.
+Total: TypeAlias = float | Fraction
+
+
+def _is_decimal(v: float) -> bool:
+    """Whether ``v`` is the nearest number to another one, as ``0.1`` is. A whole number or
+    a short fraction is what it says (``bnb::point_check::is_decimal`` in Rust)."""
+    return not v.is_integer() and v.as_integer_ratio()[0].bit_length() > 53 - 20
+
+
+def add_exactly(a: Total, b: Total) -> Total:
+    """``a + b``: a float, or a fraction where the two are exact and no float is their sum.
+
+    A decimal such as ``0.1`` is rounded itself, and so is its sum. :func:`one_number` takes
+    the end of a series of sums, which can be a float where one on the way was none.
+    """
+    if not (isinstance(a, Fraction) or isinstance(b, Fraction)):
+        total = a + b
+        back = total - a
+        if (a - (total - back)) + (b - back) == 0.0 or not math.isfinite(total):
+            return total
+    if any(not math.isfinite(v) or _is_decimal(float(v)) for v in (a, b)):
+        return float(a) + float(b)
+    exact = Fraction(a) + Fraction(b)
+    return float(exact) if float(exact) == exact else exact
+
+
+def one_number(total: Total, name: object = None) -> float:
+    """``total``, the coefficient of the column ``name`` (or a constant), as the one number
+    that a file has for it; refused where no float is that.
+
+    A model keeps ``2**60*x + x`` as two terms, and with ``2**60`` the row is another one.
+    """
+    if isinstance(total, Fraction):
+        what = "the constants" if name is None else f"the coefficients of {name}"
+        raise ValueError(
+            f"{what} in one row (or the objective) add up to {float(total)!r} and "
+            f"{float(total - Fraction(float(total)))!r}, which no 64-bit floating-point number "
+            "is, so a file cannot hold the row. Scale the row, or give one of the terms a "
+            "column of its own."
+        )
+    return total
 
 
 class _BuilderBlockRows:

@@ -129,7 +129,7 @@ pub enum Columns {
     First,
     /// Each one of these.
     Are(Vec<ColMap>),
-    /// No linear functions of the form's.
+    /// Something else: functions of the form's that are not linear, or sums of several.
     Curved,
 }
 

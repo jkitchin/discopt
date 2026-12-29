@@ -173,6 +173,7 @@ fn every_form_of_a_model_is_told_of_as_the_model() {
     let reached = |part| all.iter().any(|(p, n)| p.contains(&part) && n.0 > 0);
     for part in [
         "without fixed and equal columns",
+        "smaller model",
         "as a MILP",
         "a try",
         crate::IN_LOGS,

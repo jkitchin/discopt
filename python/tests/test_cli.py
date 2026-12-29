@@ -166,3 +166,15 @@ class TestMainDispatch:
             with pytest.raises(SystemExit) as exc_info:
                 main()
             assert exc_info.value.code == 2
+
+
+@pytest.mark.parametrize("command", ["discopt", "discopt-dev"])
+def test_version_option(command, capsys):
+    """``--version`` was "the following arguments are required: command"."""
+    import discopt
+    from discopt.dev.cli import main as dev_main
+
+    with patch.object(sys, "argv", [command, "--version"]), pytest.raises(SystemExit) as end:
+        (main if command == "discopt" else dev_main)()
+    assert end.value.code == 0
+    assert capsys.readouterr().out == f"discopt {discopt.__version__}\n"

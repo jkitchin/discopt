@@ -46,6 +46,9 @@ from discopt._flat_index import flat_index_in_shape
 from discopt.constants import bound_is_open
 from discopt.export import _arrays
 from discopt.export._common import (
+    Total,
+    add_exactly,
+    one_number,
     refuse_non_algebraic_relations,
     refuse_result_checks,
     variable_flat_offsets,
@@ -191,6 +194,7 @@ def _to_nl_with_block_structure(
 
     refuse_non_algebraic_relations(model, ".nl")
     model.validate(for_solve=False)
+    model._canonicalize_like_terms()  # as the writer does, for the same Jacobian
 
     structure = block_structure_for_model(model, make_evaluator(model), required=True)
     assert structure is not None  # required=True raises otherwise
@@ -287,9 +291,9 @@ def nl_column_order(model: Model) -> np.ndarray:
     """
     refuse_non_algebraic_relations(model, ".nl")
     model.validate(for_solve=False)
+    rust = _rust_nl_text(model, None)
     writer = _NLWriter(model)
     text = writer.write()
-    rust = _rust_nl_text(model, None)
     if rust is not None and rust != text:
         raise RuntimeError(
             "nl_column_order: the Rust and Python .nl writers disagree on this model, so "
@@ -515,6 +519,10 @@ def _keyed_initial_point(model: Model, initial_point: dict) -> dict[tuple[str, i
 class _NLWriter:
     def __init__(self, model: Model, initial_point: Union[dict, None] = None):
         self.model = model
+        # This writer adds up coefficients in floating point. The rows where that
+        # loses digits are collected exactly first, as before a solve (#2090); the
+        # Rust writer declines them.
+        model._canonicalize_like_terms()
         # (name, element) -> initial value, for the optional x section. Empty
         # means no x section is written (the pre-#1222 behaviour, which was the
         # only behaviour). ``None`` falls back to the point attached to the
@@ -915,11 +923,12 @@ class _NLWriter:
             return bnd
         btype, lb, ub = bnd
         if btype == 1:  # <= ub
-            return (btype, lb, ub - const_offset)
+            return (btype, lb, one_number(add_exactly(ub, -const_offset)))
         if btype == 2:  # >= lb
-            return (btype, lb - const_offset, ub)
+            return (btype, one_number(add_exactly(lb, -const_offset)), ub)
         if btype in (0, 4):  # range / equality: both bounds carry rhs
-            return (btype, lb - const_offset, ub - const_offset)
+            low, high = (one_number(add_exactly(v, -const_offset)) for v in (lb, ub))
+            return (btype, low, high)
         return bnd  # free: nothing to shift
 
     def _decompose_builder_objective(self):
@@ -1081,11 +1090,15 @@ class _NLWriter:
         ASL convention (nonlinear constraints must be the first ``n_nl_cons``
         and carry the only non-``n0`` bodies).
         """
-        linear: dict[int, float] = {}
+        sums: dict[int, Total] = {}
         nonlinear_terms: list[Expression] = []
-        const_acc: list[float] = [0.0]
-        self._collect_linear(expr, 1.0, linear, nonlinear_terms, const_acc)
-        const_offset = const_acc[0]
+        const_acc: list[Total] = [0.0]
+        self._collect_linear(expr, 1.0, sums, nonlinear_terms, const_acc)
+        linear = {
+            i: total if isinstance(total, float) else one_number(total, self._column_name(i))
+            for i, total in sums.items()
+        }
+        const_offset = one_number(const_acc[0])
         if nonlinear_terms:
             if len(nonlinear_terms) == 1:
                 nl_expr = nonlinear_terms[0]
@@ -1096,13 +1109,17 @@ class _NLWriter:
             return linear, nl_expr, const_offset
         return linear, None, const_offset
 
+    def _column_name(self, idx: int) -> str:
+        var, elem = self._flat_vars[idx]
+        return str(var.name if var.shape == () else var[np.unravel_index(elem, var.shape)])
+
     def _collect_linear(
         self,
         expr: Expression,
         coeff: float,
-        linear: dict[int, float],
+        linear: dict[int, Total],
         nonlinear: list[Expression],
-        const_acc: list[float],
+        const_acc: list[Total],
     ):
         """Collect linear terms ``{var_idx: coeff}`` and segregate nonlinear ones.
 
@@ -1132,7 +1149,7 @@ class _NLWriter:
                 # and `nl_row_order` mapped `.sol` duals onto the wrong rows (PR
                 # #1578 review).
                 if pval != 0.0:
-                    const_acc[0] += pval * c
+                    const_acc[0] = add_exactly(const_acc[0], pval * c)
                 continue
 
             if isinstance(node, Constant):
@@ -1141,14 +1158,14 @@ class _NLWriter:
                     # A nonzero constant contributes a constant offset. Keep it
                     # out of the nonlinear body: callers fold it into the
                     # r-section rhs so a constant-only body stays ``n0``.
-                    const_acc[0] += val * c
+                    const_acc[0] = add_exactly(const_acc[0], val * c)
                 continue
 
             if isinstance(node, Variable):
                 if node.shape == () or node.shape == (1,):
                     idx = self._var_index.get((node.name, 0))
                     if idx is not None:
-                        linear[idx] = linear.get(idx, 0.0) + c
+                        linear[idx] = add_exactly(linear.get(idx, 0.0), c)
                         continue
                 # Array variable without indexing - treat as nonlinear
                 nonlinear.append(node if c == 1.0 else BinaryOp("*", Constant(c), node))
@@ -1157,7 +1174,7 @@ class _NLWriter:
             if isinstance(node, IndexExpression):
                 var_idx = self._resolve_var_index(node)
                 if var_idx is not None:
-                    linear[var_idx] = linear.get(var_idx, 0.0) + c
+                    linear[var_idx] = add_exactly(linear.get(var_idx, 0.0), c)
                     continue
                 nonlinear.append(node if c == 1.0 else BinaryOp("*", Constant(c), node))
                 continue

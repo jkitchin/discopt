@@ -29,6 +29,7 @@ from discopt.constants import DEFAULT_VARIABLE_BOUND, bound_is_open
 from discopt.export import _arrays
 from discopt.export._common import (
     binary_box_is_default,
+    number_text,
     refuse_non_algebraic_relations,
     refuse_result_checks,
 )
@@ -690,9 +691,7 @@ class _GamsWriter:
 
     @staticmethod
     def _fmt_num(value: float) -> str:
-        if value == int(value) and abs(value) < 1e15:
-            return str(int(value))
-        return f"{value:.15g}"
+        return number_text(value)
 
     def _write_model_solve(self, lines: list[str]):
         """Write Model and Solve statements."""

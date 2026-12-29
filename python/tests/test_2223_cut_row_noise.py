@@ -133,17 +133,30 @@ def test_clay0303hfsg_certifies_on_the_route(monkeypatch):
 
 @pytest.mark.slow
 @pytest.mark.correctness
-def test_clay0303hfsg_certifies_on_the_default_route(monkeypatch):
-    """The default route (support-point probe skipped on integer slices, #2391)
-    still certifies clay0303hfsg's optimum without the noise mask firing."""
+@pytest.mark.parametrize(
+    ("crate", "expected"),
+    [
+        pytest.param("1", "rust-convex", marks=pytest.mark.requires_rust_solver),
+        ("0", "lp_nlp_bb"),
+    ],
+)
+def test_clay0303hfsg_certifies_on_the_default_route(monkeypatch, crate, expected):
+    """The route without a flag of its own (support-point probe skipped on integer
+    slices, #2391) still certifies clay0303hfsg's optimum without the noise mask firing.
+
+    The default is the Rust solver since #2610; ``DISCOPT_CONVEX_CRATE=0`` keeps the MIP-NLP
+    route with the in-house master, which this file is about. Measured 2026-12-28, one
+    core: 205 nodes in 4.8 s, and 200 nodes in 7.3 s."""
     from discopt.modeling import from_nl
+
+    monkeypatch.setenv("DISCOPT_CONVEX_CRATE", crate)
 
     monkeypatch.delenv("DISCOPT_OA_SUPPORT_INTEGER_SLICE", raising=False)
     monkeypatch.delenv("DISCOPT_OA_MASTER_RELAX_CUT_NOISE", raising=False)
-    # 60 s is a backstop over the ~4 s measured, not the quality bar.
+    # 60 s is a backstop over the time measured, not the quality bar.
     res = from_nl(str(DATA / "clay0303hfsg.nl")).solve(time_limit=60)
     route = str(res.algorithm_route)
-    assert "lp_nlp_bb" in route and "fell back" not in route, route
+    assert expected in route and "fell back" not in route, route
     assert res.status == "optimal" and res.gap_certified, (res.status, route)
     assert res.objective == pytest.approx(CLAY_REF, rel=1e-6)
     assert res.bound is not None and res.bound <= CLAY_REF + 1e-6 * abs(CLAY_REF)
