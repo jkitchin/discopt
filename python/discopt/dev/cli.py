@@ -306,6 +306,9 @@ def main():
         prog="discopt-dev",
         description="Developer-only commands for the discopt source tree.",
     )
+    from discopt.cli import _version
+
+    parser.add_argument("--version", action="version", version=f"discopt {_version()}")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     p_arxiv = subparsers.add_parser("search-arxiv", help="Search arXiv API")

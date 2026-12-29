@@ -37,6 +37,16 @@ import sys
 from pathlib import Path
 
 
+def _version() -> str:
+    """The installed version, read without importing the solver where that is possible."""
+    try:
+        return importlib.metadata.version("discopt")
+    except importlib.metadata.PackageNotFoundError:
+        import discopt
+
+        return str(discopt.__version__)
+
+
 def _cmd_about(_args):
     import discopt
 
@@ -709,6 +719,7 @@ def _cli_plugin_entry_points():
 
 def main():
     parser = argparse.ArgumentParser(prog="discopt", description="discopt CLI")
+    parser.add_argument("--version", action="version", version=f"discopt {_version()}")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     p_about = subparsers.add_parser("about", help="Show version and installation info")

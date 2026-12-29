@@ -350,7 +350,8 @@ class TestCallbackExceptionHandling:
         # Solver should still produce a result
         assert result.status in ("optimal", "feasible", "infeasible", "node_limit")
 
-    def test_lazy_callback_exception_refuses_the_result(self, caplog):
+    @pytest.mark.parametrize("options", [{}, {"solver": "bb"}], ids=["default", "bb"])
+    def test_lazy_callback_exception_refuses_the_result(self, caplog, options):
         """A lazy constraint callback that raises must not yield a certificate (#1436).
 
         This test previously asserted ``status in ("optimal", "feasible",
@@ -363,8 +364,9 @@ class TestCallbackExceptionHandling:
         ``status="optimal"``, ``objective=-6.0``, ``gap_certified=True`` at
         ``x = y = 3`` — a point the callback itself excludes.
 
-        The contract now: the search still runs and still logs (user code does not
-        abort a batch mid-flight), and the RESULT is refused.
+        The contract now: the RESULT is refused. The default engine ends at the first
+        error; under ``solver="bb"`` the search still runs and still logs (user code
+        does not abort a batch mid-flight).
         """
         m, x, y = _simple_milp()
 
@@ -375,18 +377,19 @@ class TestCallbackExceptionHandling:
 
         with caplog.at_level(logging.WARNING, logger="discopt.solver"):
             with pytest.raises(FeasibilityCallbackError) as exc:
-                m.solve(lazy_constraints=bad_lazy, time_limit=30)
+                m.solve(lazy_constraints=bad_lazy, time_limit=30, **options)
         # The original error is chained, not replaced: the user needs it to debug.
         assert isinstance(exc.value.__cause__, ValueError)
         assert "intentional lazy error" in str(exc.value.__cause__)
         assert "lazy_constraints" in str(exc.value)
         # The soft-failure behaviour INSIDE the search is unchanged: still logged,
         # still per-node, so one bad node does not abort the batch.
-        assert any("Lazy constraint callback raised" in r.message for r in caplog.records), (
-            "the per-node warning must survive — it is how a user sees WHICH nodes failed"
-        )
+        assert not options or any(
+            "Lazy constraint callback raised" in r.message for r in caplog.records
+        ), "the per-node warning must survive — it is how a user sees WHICH nodes failed"
 
-    def test_incumbent_callback_exception_refuses_the_result(self, caplog):
+    @pytest.mark.parametrize("options", [{}, {"solver": "bb"}], ids=["default", "bb"])
+    def test_incumbent_callback_exception_refuses_the_result(self, caplog, options):
         """An incumbent callback that raises must not yield a certificate (#1436).
 
         Same correction as the lazy-constraint test above. A failed veto means the
@@ -402,11 +405,11 @@ class TestCallbackExceptionHandling:
 
         with caplog.at_level(logging.WARNING, logger="discopt.solver"):
             with pytest.raises(FeasibilityCallbackError) as exc:
-                m.solve(incumbent_callback=bad_inc, time_limit=30)
+                m.solve(incumbent_callback=bad_inc, time_limit=30, **options)
         assert isinstance(exc.value.__cause__, TypeError)
         assert "intentional incumbent error" in str(exc.value.__cause__)
         assert "incumbent_callback" in str(exc.value)
-        assert any("Incumbent callback raised" in r.message for r in caplog.records)
+        assert not options or any("Incumbent callback raised" in r.message for r in caplog.records)
 
 
 @pytest.mark.slow
@@ -1151,3 +1154,43 @@ class TestIssue748MilpMiqpCallbackDispatch:
         assert not res.gap_certified, (
             "a callback rejection is a non-rigorous fathom — it can never certify"
         )
+
+
+class TestTheCallbackGetsSolutions:
+    """In the Python tree of a nonconvex model a node's point solves a relaxation. Where it
+    broke the model's rows, ``incumbent_callback`` was asked about it all the same, and a
+    refusal fathomed the node, which cost the certificate."""
+
+    @staticmethod
+    def _solve(keep):
+        from discopt.validation.feasibility import verify_point
+
+        m = discopt.Model()
+        x = m.continuous("x", lb=0, ub=2)
+        y = m.continuous("y", lb=0, ub=2)
+        m.subject_to(x * y >= 1)
+        m.minimize(x + 2 * y)
+        asked = []
+
+        def callback(ctx, model, solution):
+            point = np.array([float(solution["x"]), float(solution["y"])])
+            asked.append((point.tolist(), verify_point(m, point).ok))
+            return keep(point)
+
+        r = m.solve(time_limit=30, incumbent_callback=callback)
+        # The crate leaves a model like this one to the Python tree, the subject of the test.
+        assert r.algorithm_route.startswith("spatial-bb"), r.algorithm_route
+        assert asked
+        return r, [point for point, ok in asked if not ok]
+
+    def test_no_point_that_breaks_a_row(self):
+        r, broken = self._solve(lambda point: True)
+        assert broken == []
+        assert r.status == "optimal"
+        assert r.objective == pytest.approx(2 * np.sqrt(2), rel=1e-4)
+
+    def test_nor_after_refusals(self):
+        r, broken = self._solve(lambda point: point[0] < 1.2)
+        assert broken == []
+        assert r.x is None or float(r.x["x"]) < 1.2
+        assert r.bound is None or r.bound <= 1.2 + 2 / 1.2 + 1e-6

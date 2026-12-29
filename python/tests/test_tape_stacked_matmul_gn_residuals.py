@@ -29,6 +29,7 @@ import numpy as np
 import pytest
 from discopt._nl_expr_compiler import UnsupportedForTape, compile_to_nl_array
 from discopt._tape_nlp_evaluator import TapeNLPEvaluator
+from discopt.modeling.core import MatMulExpression
 
 pytestmark = [pytest.mark.smoke]
 
@@ -84,8 +85,11 @@ def test_stacked_matmul_refuses_what_numpy_refuses(ls, rs):
     m = dm.Model("mm")
     a = m.continuous("a", shape=ls, lb=-1, ub=1)
     b = m.continuous("b", shape=rs, lb=-1, ub=1)
+    # The operator refuses the shapes before the tape sees them; the node does not.
+    with pytest.raises(ValueError, match="matmul"):
+        a @ b
     with pytest.raises(UnsupportedForTape):
-        compile_to_nl_array(a @ b, m)
+        compile_to_nl_array(MatMulExpression(a, b), m)
 
 
 def _array_residual_model():
