@@ -17,6 +17,7 @@
 //! `bound`, and an `x` that passed the check if there is one.
 
 use crate::bnb::feas_jump::feasibility_jump_rows;
+use crate::bnb::lp_dive::LpDive;
 use crate::bnb::neighborhoods;
 use crate::bnb::nonconvex_pump::nonconvex_pump;
 use crate::bnb::point_check::{declared_bounds, operands, CheckedPoint, PointCheck, Region};
@@ -100,7 +101,11 @@ const FIX_SWEEPS: usize = 3;
 const HUNT_AFTER: f64 = 0.25;
 const HUNT_AT: Duration = Duration::from_secs(10);
 const HUNT_MAX: Duration = Duration::from_secs(10);
+
 const HUNT_SHARE: f64 = 0.15;
+/// Part of the time left after it that the dive through the relaxation's linear programs has
+/// ([`LocalSearch::dive_relaxation`]).
+const DIVE_SHARE: f64 = 0.7;
 /// The second look, where the first and the search found none: when, in shares of the time
 /// limit, and its share of the time that is left then. Without a time limit there is none.
 const HUNT_AGAIN: f64 = 0.5;
@@ -472,6 +477,12 @@ pub struct Extra {
     /// more, and `lip` of MINLPLib loses its proof at 10 s (`docs/dev/performance-plan.md`,
     /// section 274).
     pub plunge: bool,
+    /// The search has a smaller model, with what follows from rows and bounds put in
+    /// ([`crate::presolve::shrink`], #2953). Read by the solver crate.
+    pub shrink: bool,
+    /// Where a model with integers has no point after the first look for one, a dive through
+    /// the relaxation's linear programs ([`crate::bnb::lp_dive`], #2953).
+    pub lp_dive: bool,
 }
 
 impl Default for Extra {
@@ -485,13 +496,15 @@ impl Default for Extra {
             log_space: false,
             near_points: true,
             plunge: false,
+            shrink: true,
+            lp_dive: true,
         }
     }
 }
 
 impl Extra {
     /// The names of the methods, as options of the solver crate.
-    pub const NAMES: [&'static str; 8] = [
+    pub const NAMES: [&'static str; 10] = [
         "pattern_bounds",
         "open_sides",
         "curvature",
@@ -500,6 +513,8 @@ impl Extra {
         "log_space",
         "near_points",
         "plunge",
+        "shrink",
+        "lp_dive",
     ];
 
     /// The switch of the method called `name`.
@@ -513,6 +528,8 @@ impl Extra {
             "log_space" => Some(&mut self.log_space),
             "near_points" => Some(&mut self.near_points),
             "plunge" => Some(&mut self.plunge),
+            "shrink" => Some(&mut self.shrink),
+            "lp_dive" => Some(&mut self.lp_dive),
             _ => None,
         }
     }
@@ -839,6 +856,8 @@ pub(super) struct LocalSearch<'a, S: LocalSolver + ?Sized = dyn LocalSolver + 'a
     cover: Option<Vec<usize>>,
     /// The assignments of the integers left to try, once asked for.
     assignments: Option<Vec<Vec<f64>>>,
+    /// The dive through the relaxation's linear programs, while it has something left to do.
+    relaxation: Option<(LpDive, Option<Log>)>,
 }
 
 /// The values to hold a variable at that is `v` in the relaxation, the best first: `v`, the
@@ -908,6 +927,7 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
             last: Vec::new(),
             cover: None,
             assignments: None,
+            relaxation: None,
         }
     }
 
@@ -1237,6 +1257,11 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
             self.many_starts(begun + time, points)
         };
         let found = found.or_else(|| {
+            let begun = Instant::now();
+            let left = self.deadline?.saturating_duration_since(begun);
+            self.dive_relaxation(begun + left.mul_f64(DIVE_SHARE), points)
+        });
+        let found = found.or_else(|| {
             let x = self.finder.as_ref()?.ask()?;
             (x.len() == self.lo.len()).then(|| points.offer(&x))?
         });
@@ -1365,6 +1390,27 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
     fn unfixed(&self) -> Vec<usize> {
         let free = |j: &usize| self.integer[*j] && self.lo[*j] < self.hi[*j];
         (0..self.lo.len()).filter(free).collect()
+    }
+
+    /// Goes on with the dive through the relaxation's linear programs ([`LpDive`]) until `end`.
+    fn dive_relaxation(&mut self, end: Instant, points: &mut Points) -> Option<f64> {
+        let (mut dive, log) = self.relaxation.take()?;
+        let found = dive.run(end, |x| {
+            // The assignment, and the relaxation's point to start from.
+            let whole = (0..self.lo.len()).filter(|&j| self.integer[j]);
+            let (l, u) = self.within(whole.map(|j| (j, x[j], x[j])).collect(), end)?;
+            let x: Vec<f64> = (0..l.len()).map(|j| x[j].clamp(l[j], u[j])).collect();
+            self.try_from(&x, (&l, &u), end, points)
+        });
+        if let Some(log) = &log {
+            let (did, end) = (&dive.did, if found.is_some() { "a" } else { "no" });
+            log.line(&format!(
+                "dive of the relaxation: {} nodes, {} assignments, {} refuted, {end} point",
+                did.nodes, did.assignments, did.refuted
+            ));
+        }
+        self.relaxation = Some((dive, log)).filter(|(d, _)| found.is_none() && !d.ended());
+        found
     }
 
     /// `x` with its integers, which are whole: as it is, or by a local solve for the rest.
@@ -2244,6 +2290,11 @@ fn search_spatial(
         let made = root_cuts::add(model, &mut build.spec, &lp, Some(limit));
         if let Some(log) = &opts.log {
             log.line(&format!("{made} cuts of the relaxation"));
+        }
+    }
+    if let Some(s) = search.as_mut() {
+        if incumbent.is_none() && opts.extra.lp_dive && s.integer.contains(&true) {
+            s.relaxation = Some((LpDive::new(build.spec.clone(), &lp), opts.log.clone()));
         }
     }
     told.columns(model, |names| build.spec.lifted(names));
@@ -3185,6 +3236,41 @@ mod tests {
                 search.improve_near(&vec![0.5; m.n_vars], false, None, &mut points);
                 assert_eq!(search.calls, calls, "{size}");
             }
+        }
+    }
+
+    /// The dive goes on where it stopped, its point is one of the model, and it is not asked
+    /// again once it has given one (#2953).
+    #[test]
+    fn the_dive_through_the_relaxation_finds_a_point() {
+        for name in ["../minlplib/ex1263", "../minlplib/ex1264"] {
+            let m = load(name);
+            let (lo, hi) = root_box(&m, None).unwrap();
+            let spec = build_spatial_spec(&m, &lo, &hi, None).unwrap().spec;
+            let mut points = Points {
+                tidy: None,
+                check: PointCheck::new(&m).unwrap(),
+                best: None,
+                count: 0,
+                sign: 1.0,
+                offset: 0.0,
+                first: None,
+                gap: (1e-4, 1e-6),
+            };
+            let mut worker = Worker::new(20, Duration::ZERO);
+            let mut search = LocalSearch::new(&m, &mut worker, (lo, hi), None);
+            search.relaxation = Some((LpDive::new(spec, &lp_options()), None));
+            // No time: nothing is lost, and nothing is found.
+            assert_eq!(search.dive_relaxation(Instant::now(), &mut points), None);
+            assert_eq!(
+                search.relaxation.as_ref().map(|(d, _)| d.did.nodes),
+                Some(0)
+            );
+            let end = Instant::now() + Duration::from_secs(60);
+            let found = search.dive_relaxation(end, &mut points);
+            assert!(found.is_some() && Instant::now() < end, "{name}");
+            assert_eq!(found, points.value(), "{name}");
+            assert!(search.relaxation.is_none(), "{name}");
         }
     }
 

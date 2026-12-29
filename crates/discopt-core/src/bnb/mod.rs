@@ -17,6 +17,7 @@ mod hull_cuts;
 pub mod in_tree_presolve;
 pub mod kernel_mip_cuts;
 pub mod linear_shift;
+mod lp_dive;
 pub mod mccormick_patch;
 pub mod milp_driver;
 pub mod milp_handle;

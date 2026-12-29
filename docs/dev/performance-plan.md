@@ -33076,3 +33076,34 @@ A loop that stands on one vertex at three of its refactorizations now ends there
 **What `deterministic` costs in root OBBT (not changed).** The phase has no work limit of its own there, only the time limit of the solve: 400 LPs and 90 s on `maxmineig2`, where the clocked phase stops after 9 s and the solve certifies in 18 s. The default route certifies the model in 8.5 s.
 
 **The pivot refusal on these LPs (not changed).** 16 of the probe LPs, one core: 14.5 s with `DISCOPT_LP_PRIMAL_PIVOT_REFUSAL` and 0.6 s without. It refuses 5.7 columns per pivot here, each at the price of a column solve and a pricing sweep, against 0.05 to 0.13 on the `crudeoil` models it was made for. An allowance (a loop may refuse 64 columns plus one per pivot, then goes on without the rule) gives 6.1 s and the same objectives. It was not kept in this change, which has no panel for it. Heavy refusing is not rare: in the 8 s panel `beuster` refuses 4.1 columns per pivot, `4stufen` 3.3, `bchoco06` 2.5 and `nvs22` 6.4.
+
+## 287. `gastrans582_*` solved: a dive through the relaxation, a root sweep that ran out of time, and the smaller model in the crate (2026-12-29, #2953)
+
+Section 285 left the 18 feasible `gastrans582_*` models without a point at 60 s: the bound is 0 from the start, and only the integers are missing. It asked for a cheaper way to the right ones. Three parts, all in the crates.
+
+**1. The smaller model (`shrink`, `crates/discopt-solver/src/shrink.rs`).** `Model.solve()` takes implied columns and rows out before the crate sees a model (`modeling/_presolve_apply.py`). The `discopt-solver` command, `solver="rust"` and oximo did not. They do now, with the same reduction (`presolve/shrink.rs`), and points are lifted back and checked on the given model. A smaller model found infeasible is not the answer: the given one is searched then, as in Python. `Model.solve()` passes `shrink=False`, for it has looked.
+
+**2. Root tightening (`bnb/root_tighten.rs`).** On these models it did next to nothing: 3 linear programs in 6 s, for every probe factorized from the start, and a sweep ended after 12 probes without a gain. The probes of a sweep differ in their cost alone, so they share one factorization now (`PersistentLp`), the next one is the side nearest the last point (Gleixner et al. 2017), and a sweep ends after a quarter of the probes without a gain, at least 12. On `gastrans582_cold13`: 325 programs in 2.3 s.
+
+**3. The dive (`lp_dive`, `bnb/lp_dive.rs`).** After `_lp_dive.py`: depth first through the node programs with the basis of the parent. The integers are fixed one by one near their value, up to 50 at a time where they are integral already, a refuted value is left out, and an assignment without a point is refuted by its own small tree of 60 nodes. The basis also goes to a box with another number of rows (`carried_basis`): a power's envelope has 3 to 6 rows by the signs of its box, and each change cost a solve from nothing.
+
+*Where it runs, measured.* The hypothesis was that it belongs before the tree, where the time is. **Falsified.** 103 models with integers that reach the tree without a point, 20 s, both arms in turn: 29 proved with the dive there and 38 without, 56 and 63 with a point, 5 bounds better and 24 worse. It runs after the first look during the search now, with 70% of the time left, and only where that look found nothing. On the 37 of those models that come so far (60 s): 9 proved against 5, 24 points against 20. It loses `crudeoil_lee1_08`. Half of the time for the dive and the rest for the second look was worse (6 proved, 16 points against 18).
+
+**Panel.** 395 models of MINLPLib (the 71 in the repo, the open ones of #2953 and a random sample), 30 s, one thread, `main` against the branch in turn, 3 at a time:
+
+| | `main` | branch |
+|---|---|---|
+| proved | 203 | 222 |
+| in the repo, of 71 | 61 | 61 |
+| `gastrans582`, of 20 | 0 | 13 |
+| with a point | 325 | 342 |
+| bound at the limit clearly better | 32 | 53 |
+| shifted geometric mean of the time | 6.63 s | 6.30 s |
+
+No proved value and no bound was off its reference. 20 proofs are new: 13 `gastrans582`, `crudeoil_lee1_06` and `_07`, `watercontamination0202`, `pooling_epa1`, `rsyn0840m04m`, `product2` and `emfl100_5_5`. One is lost, `ex1233` (2.7 s before). That was luck: with 12 values of `random_seed` each build proves it once in 15 s. Its bound stands at 0.6% while the tree splits columns that do not hold it, and this is open.
+
+At 60 s the branch solves all 18 feasible `gastrans582` models, in 12.1 s (`cool14`) to 47.7 s (`mild10_95`), with 1 to 8 nodes. The two `freezing27` models are infeasible (section 285), and that stays unproved.
+
+**Options.** `shrink = 0` and `lp_dive = 0` leave the parts out. The sweep has no switch: it does the same as before with more of its probes.
+
+*Commands.* `discopt-solver <model>.nl time_limit=30 threads=1`, for a build of each branch. The lists and logs stay in the scratchpad.

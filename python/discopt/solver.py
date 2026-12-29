@@ -47018,6 +47018,8 @@ def _ask_crate(
         options["switched"] = True
     if which in ("logic", "spatial"):
         options["others_follow"] = True
+    if which == "spatial":
+        options["shrink"] = False  # `_presolve_apply.try_solve` has looked for a smaller model
     if which in ("convex", "continuous"):
         share, most = _CRATE_PROOF_SHARE, _CRATE_PROOF_MAX_S
         if which == "continuous":  # little is left to do once it is proven

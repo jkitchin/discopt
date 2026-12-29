@@ -1649,6 +1649,8 @@ impl Model {
     /// | `log_space` | 0 | 1 searches sums of products of powers in the logarithms first |
     /// | `near_points` | 1 | 0 starts no local search because the relaxation's point is nearly feasible |
     /// | `plunge` | 0 | 1 goes on with a child of the last node while the gap is wide, in the spatial search |
+    /// | `shrink` | 1 | 0 searches a nonlinear model as it is, without fixed and implied columns and rows taken out first |
+    /// | `lp_dive` | 1 | 0 leaves out the dive through the relaxation's linear programs, for a model with integers that has no point after the first look for one |
     /// | `relaxation` | `off` | what a nonconvex model is tried with before the search, see below |
     /// | `nlp.NAME` | POUNCE's | the option `NAME` of the NLP solver, a number or a word |
     ///

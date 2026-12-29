@@ -2201,3 +2201,12 @@ models of the issue, and `main` against the branch on 288 nonconvex models of MI
 | the dual by a moved cost (`lp/simplex/refine.rs` `dual_by_nudged_cost`, called in `bnb/obbt_sweep.rs`; no switch) | A second candidate for the safe bound where the dual of an optimal LP proves nothing: the cost of an open basic column is moved by 1e-6 of the largest one. The bound is computed with the original cost, and holds for any dual. | A build without it: `st_qpc-m0` is open at the limit instead of proved in 3 nodes; in the repo the same 59 proved and 0.068. | **No flag**: a fallback that runs only where there is no bound otherwise. |
 
 The other two bound-changing parts of #2925 are under switches that had their rows before: `DISCOPT_KERNEL_MULTILINEAR_SPLIT`, `DISCOPT_KERNEL_HALF_OPEN_RANGE`, and `DISCOPT_RLT_LINEQ_FORMS` for the equality rows.
+
+### Rows added 2026-12-29 (#2953: `gastrans582`)
+
+Options of the crate, as above. The panel is `performance-plan.md` section 287: 395 models at 30 s, 222 proved against 203, no wrong value or bound.
+
+| option | what | evidence | state |
+|---|---|---|---|
+| `shrink` (`discopt-solver` `shrink.rs`, over `presolve/shrink.rs`) | A nonlinear model is searched without the columns and rows that follow from others. `Model.solve()` has done so before the crate. | The panel, together with the other two. `infeasible` is never read off the smaller model. Tests `a_smaller_model_has_the_listed_optimum_2953` and `points_go_to_the_smaller_model_and_back_2953`. | **Graduated, default ON** (2026-12-29); `shrink = 0` opts out. |
+| `lp_dive` (`bnb/lp_dive.rs`, `LocalSearch::dive_relaxation`) | A dive through the relaxation's linear programs where the first look for a point during the search found none. Changes points, not bounds. |  37 models without a point at that moment, 60 s: 9 proved against 5, 24 points against 20. Before the tree it was harmful (29 against 38 of 103). | **Graduated, default ON** (2026-12-29); `lp_dive = 0` opts out. |

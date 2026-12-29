@@ -418,6 +418,8 @@ const CURVATURE: Extra = Extra {
     log_space: false,
     near_points: true,
     plunge: false,
+    shrink: true,
+    lp_dive: true,
 };
 
 /// Rows that only the Hessian or the set they describe shows to be convex, with integers: the
@@ -707,4 +709,146 @@ fn rows_over_products_keep_the_listed_optimum() {
         solved >= 6 && empty >= 1 && fired >= 6,
         "{solved} {empty} {fired}"
     );
+}
+
+/// How often the search had a smaller model.
+fn smaller(m: &mut Model) -> Arc<Mutex<usize>> {
+    let times = Arc::new(Mutex::new(0));
+    let seen = times.clone();
+    m.set_log(Some(crate::Log::new(move |line: &str| {
+        *seen.lock().unwrap() += usize::from(line.starts_with("smaller model"));
+    })));
+    times
+}
+
+/// Integers, columns that rows make a multiple or a sum of them, a fixed column and rows that
+/// the box implies, in nonconvex rows and objectives: with the smaller model as without, the
+/// answer is the best of the list of all points.
+#[test]
+fn a_smaller_model_has_the_listed_optimum_2953() {
+    let mut r = Rng(41);
+    let (mut solved, mut empty, mut used) = (0, 0, 0);
+    for case in 0..60 {
+        let mut m = Model::new();
+        let x: [Var; 3] = vars(&mut m, Integer, -3.0, 3.0);
+        let kind = if case % 2 == 0 { Continuous } else { Integer };
+        let k: Vec<f64> = (0..6)
+            .map(|_| r.int(1, 3) * r.int(0, 1).mul_add(2.0, -1.0))
+            .collect();
+        let y: [Var; 3] = vars(&mut m, kind, -40.0, 40.0);
+        let held = m.add_var(Continuous, 1.5, 1.5).unwrap();
+        // A copy, a copy with a number, and a sum that is in no other row.
+        m.add_constraint(0.0, y[0] - k[0] * x[0], 0.0).unwrap();
+        m.add_constraint(k[1], 2.0 * y[1] - 2.0 * k[2] * x[1] + k[1], k[1])
+            .unwrap();
+        m.add_constraint(k[3], y[2] - k[4] * x[0] - k[5] * x[2], k[3])
+            .unwrap();
+        m.add_constraint(-INF, x[0] + x[1] + x[2], 9.0).unwrap();
+        m.add_constraint(-INF, y[0] + y[1], 500.0).unwrap();
+        let (a, b, c, d) = (r.int(-3, 3), r.int(-3, 3), r.int(1, 3), r.int(-3, 3));
+        let side = r.int(-14, 10);
+        m.add_constraint(-INF, a * y[0] * x[2] + b * y[1] * x[0] + held * x[2], side)
+            .unwrap();
+        let sense = [ObjectiveSense::Minimize, ObjectiveSense::Maximize][case % 2];
+        m.set_objective(sense, c * y[0] * y[1] - d * x[2].pow(2.0) + y[2] + held)
+            .unwrap();
+
+        let mut best: Option<f64> = None;
+        for i in 0..343 {
+            let x = [i % 7, i / 7 % 7, i / 49].map(|v| f64::from(v) - 3.0);
+            let y = [k[0] * x[0], k[2] * x[1], k[3] + k[4] * x[0] + k[5] * x[2]];
+            if a * y[0] * x[2] + b * y[1] * x[0] + 1.5 * x[2] > side {
+                continue;
+            }
+            let v = c * y[0] * y[1] - d * x[2] * x[2] + y[2] + 1.5;
+            best = Some(best.map_or(v, |b: f64| if case % 2 == 0 { b.min(v) } else { b.max(v) }));
+        }
+        let times = smaller(&mut m);
+        for own in both(&mut m, "shrink") {
+            match best {
+                None => assert_eq!(own.status, SolveStatus::Infeasible, "{case}"),
+                Some(v) => {
+                    assert_eq!(own.status, SolveStatus::Optimal, "{case}");
+                    let (found, bound) = (own.objective.unwrap(), own.bound.unwrap());
+                    assert!(
+                        (found - v).abs() <= 1e-3 * v.abs().max(1.0),
+                        "{case} {found} {v}"
+                    );
+                    assert!(
+                        (bound - v).abs() <= 1e-3 * v.abs().max(1.0),
+                        "{case} {bound} {v}"
+                    );
+                }
+            }
+        }
+        used += *times.lock().unwrap();
+        solved += usize::from(best.is_some());
+        empty += usize::from(best.is_none());
+    }
+    assert!(
+        solved > 30 && empty > 0 && used > 50,
+        "{solved} {empty} {used}"
+    );
+}
+
+/// The point of the smaller model is one of the given one, column by column, and a start for
+/// the given model is one for the smaller.
+#[test]
+fn points_go_to_the_smaller_model_and_back_2953() {
+    let mut m = Model::new();
+    let x: [Var; 2] = vars(&mut m, Continuous, 0.0, 4.0);
+    let y: [Var; 2] = vars(&mut m, Continuous, -20.0, 20.0);
+    m.add_constraint(1.0, y[0] - 3.0 * x[0], 1.0).unwrap();
+    m.add_constraint(0.0, y[1] + x[0] + 2.0 * x[1], 0.0)
+        .unwrap();
+    m.add_constraint(-INF, x[0] * x[1], 2.0).unwrap();
+    let cost = y[0] * x[1] - x[0].pow(2.0) + 0.5 * y[1];
+    m.set_objective(ObjectiveSense::Minimize, cost).unwrap();
+    let own = repr(&m);
+    let small = crate::shrink::Small::of(&own, None).expect("two columns fewer");
+    assert!(small.model.n_vars < own.n_vars);
+    let mut check = (
+        PointCheck::new(&own).unwrap(),
+        PointCheck::new(&small.model).unwrap(),
+    );
+    let mut points = 0;
+    for i in 0..=40 {
+        for j in 0..=40 {
+            let (a, b) = (0.1 * f64::from(i), 0.1 * f64::from(j));
+            let whole = [a, b, 1.0 + 3.0 * a, -a - 2.0 * b];
+            let part = small.part(&whole);
+            let (given, less) = (check.0.check(&whole), check.1.check(&part));
+            assert_eq!(given.is_ok(), less.is_ok(), "{whole:?} {given:?} {less:?}");
+            let (Ok(given), Ok(less)) = (given, less) else {
+                continue;
+            };
+            assert!((given.objective - less.objective).abs() < 1e-9);
+            for (v, w) in small.whole(&part).unwrap().iter().zip(whole) {
+                assert!((v - w).abs() < 1e-9, "{part:?} {whole:?}");
+            }
+            points += 1;
+        }
+    }
+    assert!(points > 300, "{points}");
+}
+
+/// A model whose factors do not add up in floating point is searched as it is.
+#[test]
+fn a_factor_that_would_be_rounded_keeps_its_model_2953() {
+    for (big, taken) in [(4.0, true), (2f64.powi(53), false)] {
+        let mut m = Model::new();
+        let [x, y] = vars(&mut m, Integer, 0.0, 3.0);
+        let z = m.add_var(Continuous, 0.0, 3.0).unwrap();
+        m.add_constraint(0.0, z - x, 0.0).unwrap();
+        m.add_constraint(0.0, big * x + x - big * y - z * 1.0, INF)
+            .unwrap();
+        m.set_objective(ObjectiveSense::Minimize, x * y - 2.0 * y)
+            .unwrap();
+        let times = smaller(&mut m);
+        let found = m.solve().unwrap();
+        assert_eq!(found.status, SolveStatus::Optimal);
+        // `big (x - y) + x - z >= 0` with `z = x`: `x >= y`, and `y (x - 2)` is least at 1, 1.
+        assert_eq!(found.objective.map(f64::round), Some(-1.0), "{big}");
+        assert_eq!(*times.lock().unwrap() > 0, taken, "{big}");
+    }
 }
