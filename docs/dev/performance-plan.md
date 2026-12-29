@@ -33128,7 +33128,7 @@ At 60 s the branch solves all 18 feasible `gastrans582` models, in 12.1 s (`cool
 | 60% of the time left | 16 | not run |
 | **as the first, only where there is an objective (kept)** | **14** | **18** (the step does not run) |
 
-The proved ones are all six `lee1`, `lee2_05` and `_06`, and all six `lee4`, in 6 to 42 s, each at its reference. `gastrans582` has no objective, so there is no bound to raise, and the step took 10 to 15 s of its 60. If the first turn does not end by itself, the next one comes after the tree has had four times as long.
+The proved ones are all six `lee1`, `lee2_05` and `_06`, and all six `lee4`, in 6 to 42 s, each at its reference. Some of them end near the limit: a second run, after `main` was merged, proves 13 (`lee4_09` and `_10` not, `lee2_07` too) and again all 18. `gastrans582` has no objective, so there is no bound to raise, and the step took 10 to 15 s of its 60. If the first turn does not end by itself, the next one comes after the tree has had four times as long.
 
 *Two things that did not help.* The MILP engine repairs a point that presolve's inverse leaves slightly outside a row by a linear program with the integers fixed: on the relaxation of `gastrans582_cool14` that took 36 s of 40 and failed. A way around it for callers that solve again from each point changed nothing on `crudeoil_lee`, and those models no longer come here, so the engine is as it was. And the successive linear programs at the assignments of the dive (section 287) found nothing more: 4 of 16 runs of `gastrans582` in other orders with them, 4 and 5 without, and one that fails can take 10 s.
 
