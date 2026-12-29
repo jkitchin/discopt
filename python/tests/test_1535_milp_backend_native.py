@@ -340,12 +340,21 @@ def test_branching_rule_refused_on_an_lp():
 # ── callbacks on a MILP without milp_backend ────────────────────────────
 
 
-def test_node_callback_on_a_default_milp_runs_the_engine(monkeypatch):
-    """Previously the HiGHS route returned with the callback never called. Since the
-    Python-MILP-tree retirement the callback is served by the Rust engine's batch
-    checkpoint (``_milp_node_callback_hook``), not by the Python tree."""
+@pytest.mark.parametrize(
+    "crate, route",
+    [
+        pytest.param("1", "rust-linear", marks=pytest.mark.requires_rust_solver),
+        ("0", "native-milp"),
+    ],
+)
+def test_node_callback_on_a_default_milp_runs_the_engine(monkeypatch, crate, route):
+    """Previously the HiGHS route returned with the callback never called. Now the Rust
+    crate's search calls it (#2610), and behind it the Rust engine's batch checkpoint
+    (``_milp_node_callback_hook``); never the Python tree."""
     monkeypatch.delenv("DISCOPT_LP_MILP_BACKEND", raising=False)
     highs = _spy(monkeypatch, "_solve_milp_highs")
+    if crate == "0":
+        monkeypatch.setenv("DISCOPT_LINEAR_CRATE", "0")
     seen = []
     ref = _tree_knapsack().solve()
     highs.clear()
@@ -356,7 +365,7 @@ def test_node_callback_on_a_default_milp_runs_the_engine(monkeypatch):
     assert seen
     counts = [c.node_count for c in seen]
     assert counts == sorted(counts) and counts[-1] <= res.node_count
-    assert res.algorithm_route.startswith("native-milp"), res.algorithm_route
+    assert res.algorithm_route.startswith(route), res.algorithm_route
     assert "route/python_milp_tree_entry" not in (res.solver_stats or {})
     assert res.objective == pytest.approx(ref.objective, abs=1e-6)
 

@@ -25,9 +25,9 @@ result degrades to `feasible`/`time_limit` with `gap_certified=False`.
 `Model.solve` offers the model to `crates/discopt-solver` (`_solve_by_crate` in
 `solver.py`) before every pre-solve phase and before `solve_model`. `solve_model` asks it
 too, for its direct callers, unless `Model.solve` already did for the same model
-(`_CRATE_ASKED`). The crate's answer is **final**: a model it leaves open (`feasible`,
-`time_limit`, `unknown`) returns that result, with no Python search after it. There are no
-per-class switches. `_crate_class_of` picks the classes to ask, in this order:
+(`_CRATE_ASKED`). A model it leaves open goes on to the
+Python routes it does not replace yet (`_crate_left_open`, below). There are no per-class
+switches. `_crate_class_of` picks the classes to ask, in this order:
 
 - `lp` (LP): `rust-lp: discopt-solver, simplex to a vertex`
 - `linear` (MILP): `rust-linear: discopt-solver MILP engine`
@@ -45,12 +45,14 @@ The crate steps aside (`_crate_declines`, `_crate_class_of`) when
 
 - an option outside `_CRATE_HONOURS` differs from its default. The crate honours
   `time_limit`, `gap_tolerance`, `abs_gap_tolerance`, `max_nodes`, `initial_point`,
-  `warm_start`, `debug`, `threads` and `sensitivity`. A `gdp_method` of
+  `warm_start`, `debug`, `threads`, `sensitivity` and `node_callback` (for the classes with a
+  tree, `_CRATE_TREES`: `linear`, `convex`, `logic`, `spatial`). A `gdp_method` of
   `_CRATE_GDP_METHODS` (`"big-m"`, `"hull"`, `"mbigm"`, `"auto"`) writes the rows of the
   `logic` class and changes nothing for a model without declared logic. Any other option
   (`deterministic`, whose tree the crate cannot make independent of the clock, `solver=`,
   `nlp_bb`, `decomposition`, any other `gdp_method`, `highs_options`, `milp_backend`, a
-  callback, `solution_pool`, a knob of the spatial tree, ...) belongs to a Python route;
+  callback other than `node_callback`, `solution_pool`, a knob of the spatial tree, ...)
+  belongs to a Python route;
 - a `SolverTuning` of the caller is in scope;
 - the model has no objective, a row lowered with `gdp_method="simplex"`, a complementarity
   pair kept native, or a node with no Rust form (`dm.custom`, `dm.external`). A model with a
@@ -63,6 +65,23 @@ up to four. A spatial search is serial.
 
 A test of the Python spatial tree forces it with the `python_routes` fixture
 (`python/tests/conftest.py`), which makes `_crate_declines` refuse every call.
+
+`node_callback` is a listener of the search, like the debugger (`discopt_core::debug`, `src/nodes.rs` of the
+crate), so the crate does the same with it as without. The crate often searches another form of the
+model. Whatever rewrites a model says how the form's points and bounds read for the one before
+(`debug::stands_for`), and a search of a model that nobody spoke for (a help to find a point, one case of the
+model) is not reported. **A new rewriting in the crate must register itself**: without it the callback hears
+nothing, and `nodes_tests.rs` fails if a search of the corpus models is not registered. With a callback `Model.solve` still
+leaves out the Shor certificate, presolve-apply and the recentring before the crate is asked. When the crate leaves a
+model open, the engine below calls the callback too, with `node_count` from the start and values in the sense
+of the model, as every engine gives them to it (`_tell_node_callback` for the two search loops in Python). Its time
+counts as the solve's: only a debugger holds the clock (`clock::holdable`).
+
+The result is checked like one of any other route: the point on the declared model, the bound
+against its objective. `_crate_left_open` says when the engines below go on: after `unknown`; after
+`feasible`, for a class other than `spatial`; and after a spatial search that ended before its time
+with a point and no bound. The point and bound of the crate are kept where they are the better ones.
+A spatial search that has both is not followed by a second one of the same kind.
 
 `solver="rust"` (`_solve_rust`, called from `solve_model`) runs the same crate on the whole model with no engine
 behind it; its route begins with `rust: discopt-solver`.

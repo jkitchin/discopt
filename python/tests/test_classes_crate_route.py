@@ -844,7 +844,6 @@ def test_a_condition_is_met_as_it_is_written():
         ("deterministic", True),
         ("lazy_constraints", lambda ctx, model: []),
         ("incumbent_callback", lambda ctx, model, sol: True),
-        ("node_callback", lambda ctx, model: None),
         ("cut_callback", lambda ctx, model: []),
         ("solution_pool", True),
         ("solution_pool_capacity", 5),
@@ -870,7 +869,7 @@ def test_an_option_the_crate_honours_is_passed_to_it(option, value):
 @pytest.mark.parametrize(
     "options",
     [
-        {"node_callback": lambda ctx, model: None},
+        {"cut_callback": lambda ctx, model: []},
         {"deterministic": True},
         {"tuning": SolverTuning()},
     ],
