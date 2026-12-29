@@ -107,6 +107,10 @@ struct Work<'a> {
     cuts: Vec<FixedRow>,
     lp: SimplexOptions,
     deadline: Option<Instant>,
+    /// The work it may take ([`crate::work::lu_tally`] from `tally`), the count that stands
+    /// in for the time under `clock::determine`.
+    work: Option<u64>,
+    tally: u64,
     done: Tightening,
     tail_lps: usize,
 }
@@ -115,7 +119,8 @@ type Bounds = (Vec<f64>, Vec<f64>);
 
 impl Work<'_> {
     fn late(&self) -> bool {
-        crate::clock::over(self.deadline)
+        let spent = || crate::work::lu_tally().wrapping_sub(self.tally);
+        crate::clock::over(self.deadline) || self.work.is_some_and(|w| spent() >= w)
     }
 
     /// Propagate; `false` when nothing is left.
@@ -321,6 +326,19 @@ pub fn tighten_root(
     lp: &SimplexOptions,
     deadline: Option<Instant>,
 ) -> Option<(Vec<f64>, Vec<f64>, Tightening)> {
+    tighten_root_within(spec, cutoff, lp, deadline, None)
+}
+
+/// [`tighten_root`] that also ends once it has done `work` units of the LU's work
+/// ([`crate::work::lu_tally`]): under `clock::determine` that count stands in for the share
+/// of the time, which a sweep of probes on a large model takes all of.
+pub fn tighten_root_within(
+    spec: &SpatialKernelSpec,
+    cutoff: Option<f64>,
+    lp: &SimplexOptions,
+    deadline: Option<Instant>,
+    work: Option<u64>,
+) -> Option<(Vec<f64>, Vec<f64>, Tightening)> {
     let columns = nonlinear_columns(spec);
     let cost = || (0..spec.n_cols).filter(|&j| spec.c[j] != 0.0);
     let mut work = Work {
@@ -338,6 +356,8 @@ pub fn tighten_root(
             ..lp.clone()
         },
         deadline,
+        work,
+        tally: crate::work::lu_tally(),
         done: Tightening::default(),
         tail_lps: 0,
     };
@@ -559,6 +579,39 @@ mod tests {
     /// ended after a dozen probes without a gain and left all sixty (#2953).
     #[test]
     fn a_sweep_goes_on_past_the_columns_that_nothing_holds_2953() {
+        let (free, n, spec) = held_by_rows();
+        let (lo, hi, did) =
+            tighten_root(&spec, None, &SimplexOptions::default(), None).expect("a gain");
+        assert!(did.lps > free, "{did:?}");
+        for j in 0..n {
+            let most = if j < free { 1.0 } else { 0.5 };
+            assert!(
+                lo[j] == 0.0 && (hi[j] - most).abs() < 1e-6,
+                "{j}: {}",
+                hi[j]
+            );
+        }
+        // Valid: 0.5 itself is a point of each.
+        assert!((free..n).all(|j| hi[j] >= 0.5), "{hi:?}");
+    }
+
+    /// A cap on the work ends the sweeps as the time does (#2972): with none left no probe
+    /// is solved, and with more than they take the bounds are those without one.
+    #[test]
+    fn a_cap_on_the_work_ends_the_sweeps() {
+        let (_, _, spec) = held_by_rows();
+        let lp = SimplexOptions::default();
+        let (lo, hi, did) = tighten_root(&spec, None, &lp, None).expect("a gain");
+        let none = tighten_root_within(&spec, None, &lp, None, Some(0));
+        assert!(none.is_none_or(|(_, _, d)| d.lps < did.lps), "{did:?}");
+        let (l, h, d) =
+            tighten_root_within(&spec, None, &lp, None, Some(u64::MAX)).expect("a gain");
+        assert_eq!((l, h, d.lps), (lo, hi, did.lps));
+    }
+
+    /// The model of the tests above: `free` squared variables that nothing holds, then
+    /// sixty that the rows hold to a half; and how many in all.
+    fn held_by_rows() -> (usize, usize, SpatialKernelSpec) {
         let (free, held) = (20, 60);
         let n = free + held;
         let (t, w) = (n, n + 1);
@@ -595,18 +648,6 @@ mod tests {
             obbt_candidates: vec![],
             obj_floor: None,
         };
-        let (lo, hi, did) =
-            tighten_root(&spec, None, &SimplexOptions::default(), None).expect("a gain");
-        assert!(did.lps > free, "{did:?}");
-        for j in 0..n {
-            let most = if j < free { 1.0 } else { 0.5 };
-            assert!(
-                lo[j] == 0.0 && (hi[j] - most).abs() < 1e-6,
-                "{j}: {}",
-                hi[j]
-            );
-        }
-        // Valid: 0.5 itself is a point of each.
-        assert!((free..n).all(|j| hi[j] >= 0.5), "{hi:?}");
+        (free, n, spec)
     }
 }

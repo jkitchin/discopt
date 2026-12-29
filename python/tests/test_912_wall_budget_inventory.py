@@ -729,7 +729,7 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
         "residual",
     ),
     # #2610: the same pass, with the same budget, where the Rust crate's search asks for a
-    # first point. Off with the crate under ``deterministic`` (``_crate_declines``).
+    # first point. Off under ``deterministic``, which the crate honours (#2610).
     (
         "solver.py",
         "deadline=time.perf_counter() + budget,",
