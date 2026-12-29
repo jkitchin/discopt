@@ -3,7 +3,7 @@
 
 use discopt_solver::ObjectiveSense::{Maximize, Minimize};
 use discopt_solver::VarType::Continuous;
-use discopt_solver::{Expr, Model, SolveStatus, Var};
+use discopt_solver::{Expr, Model, ModelFile, SolveStatus, Var};
 
 const INF: f64 = f64::INFINITY;
 
@@ -259,4 +259,19 @@ fn contradictory_rows_over_free_columns() {
     )
     .unwrap();
     assert_eq!(m.solve().unwrap().status, SolveStatus::Infeasible);
+}
+
+/// `membrane.nl` is a membrane on a mesh of 6 by 6, pressed onto a flat obstacle, that has to
+/// touch it in the middle, and the least thickness for that: at each of 36 places the gap or
+/// the force is 0. The least thickness that the bounds allow does it. A local solve on
+/// `gap * force <= 0` ended at 0.559, and a tree of one node with it (performance-plan §285).
+#[test]
+fn a_local_solve_finds_the_optimum_of_a_contact_problem() {
+    let text = include_str!("data/membrane.nl");
+    let mut m = ModelFile::from_nl(text).unwrap().model;
+    m.set_option("max_nodes", 1.0).unwrap();
+    let s = m.solve().unwrap();
+    assert_eq!(s.status, SolveStatus::Optimal);
+    let value = s.objective.unwrap();
+    assert!((value - 0.5).abs() < 1e-4, "{value}");
 }

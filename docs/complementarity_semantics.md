@@ -99,8 +99,13 @@ which says the same with no bound and no binary. The Rust solver reads it as the
 (`crates/discopt-core/src/bnb/complement.rs`): the relaxation has `f·g <= 0`, and a node
 whose point misses the row is split into `f <= 0` and `g <= 0`. A point is judged on the
 row, never on the product: `f·g <= 1e-6` holds at `f = g = 1e-3`, and a solver that
-accepts that point can certify a value better than the optimum. `DISCOPT_PAIR_BRANCHING=0`
-turns the reading off; the row stays, as the function it is.
+accepts that point can certify a value better than the optimum.
+
+The first points come from local solves with `f·g <= t` for `t = 1e-2, 1e-4, ...`, each from the point
+of the one before (Scholtes 2001), and then one with the smaller side of each pair fixed at 0.
+So `Model.solve()` starts as `solve_mpec(method="scholtes")` does, and ends on the row itself
+instead of within `t` of it. `DISCOPT_PAIR_BRANCHING=0` turns all of this off; the row stays,
+as the function it is.
 
 Only a declared complementarity is lowered this way. Any other disjunction without a finite
 big-M is refused as before.

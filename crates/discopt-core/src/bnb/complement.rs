@@ -13,7 +13,8 @@
 //!   ([`super::spatial_tree`]): there are finitely many of these splits, no bound on
 //!   a variable is needed, and at the end of a branch the row is exact;
 //! - a local solver gets the product, which has a slope at `x_i = x_j`
-//!   ([`as_products`]).
+//!   ([`as_products`]), first with room beside it, `x_i x_j <= t`, and at the end with the
+//!   smaller of the two at 0 ([`super::spatial_solve::LocalSolver::solve_with_room`]).
 //!
 //! **A point is still judged on the row itself.** `x_i x_j <= 1e-6` holds at
 //! `x_i = x_j = 1e-3`, a thousand tolerances from the row, and an objective found there is

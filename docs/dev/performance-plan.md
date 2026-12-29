@@ -33006,7 +33006,7 @@ A point is judged on `min(f, g)`, not on the product. `f = g = 1e-3` meets `f g 
 
 281 pairs of certificates of one model were compared and none disagree. Every point misses its complementarity by less than 1e-6.
 
-The other 40 are mostly the `-16` and `-32` meshes of the packing and incidence sets. 29 were refused before and the rest ended without a point. Now none is refused, 2 are certified (`tap-15`, `flp4-4`) and 16 have a point. `solve_mpec(method="scholtes")` has a point for 31, a better one on 13 of the 16 and a worse one on none, but it runs past the limit on 8. So for a point of a large model that local method is still the one to use.
+The other 40 are mostly the `-16` and `-32` meshes of the packing and incidence sets. 29 were refused before and the rest ended without a point. Now none is refused, 2 are certified (`tap-15`, `flp4-4`) and 16 have a point. `solve_mpec(method="scholtes")` has a point for 31, a better one on 13 of the 16 and a worse one on none, but it runs past the limit on 8. So for a point of a large model that local method is still the one to use. *Since section 285 the default solve finds most of these values itself, and its points meet `min(f, g) = 0` to 1e-6. Those of this method miss it by up to 1e-4, so small differences in value are slack: its 0.5978 for `pack-comp1p-8` is below the proven bound of 0.6.*
 
 The command line, which had read these models before, at 5 s, in one run of three arms:
 
@@ -33023,3 +33023,38 @@ None is lost. Of the 47 that both prove, `flp4-1`, `-2`, `-3` take 1.0, 1.7 and 
 *Random models.* 40 QPs with one to three relations over free columns, two-sided and one-sided, have the value of the best of their cases (`tests/complementarity.rs`).
 
 **What is left.** The `gnash` models (20 of the 46 open ones) have a point and no bound: their objective has `5000 x0 / (x0 + ... + x4)`, and the sum can be 0. SCIP does not prove them either. The `pack-rig` and `design-cent` models are open for SCIP too. A solve with an option that the Rust solver does not have, such as `gdp_method="hull"` or a callback, goes to the Python tree, which has no split of a pair: it has the row as a `min` and proves much less.
+
+## 285. Room for a complementarity row in the local solves (2026-12-28)
+
+The points of section 284 were poor on large models, and most of the 40 had none. The reason is the local solver: `x_i x_j <= 0` has no interior, so an interior-point method has no central path to follow.
+
+**Causes found:**
+
+- A local solve was stopped at 50 iterations, the least that a call has, while the product form was far from converged.
+- With `x_i x_j <= t`, `t = 1e-2` and then `1e-4`, each solve from the point of the last one, and then the smaller column of each pair at 0, `pack-comp1c-16` went from 0.945 to 0.623 and `incid-set2-16` from 0.056 to 0.0030.
+- Propagation gives columns of these models upper ends such as 3e20. The middle of that box is no start: POUNCE gave up after one iteration on `pack-rig1-32`.
+- At `t = 1e-4` both columns of a pair can be about 1e-2, and fixing the smaller one can leave no point. With less room the choice is clear for most pairs, not for all: on `pack-comp1c-8` no solve on all sides converged, down to `t = 1e-8`. With the clear pairs fixed (the smaller column at most a tenth of the other) and room only in the 6 others, those settled by themselves.
+
+**Change** (`spatial_solve.rs`, `LocalSearch::through_room`, `quick_point`; `LocalSolver::solve_with_room`). Before the search, a local solve of a model with pairs goes through `t = 1e-2, 1e-4, 1e-6, 1e-8` (Scholtes 2001), the last with the clear pairs fixed. From `1e-4` on it then fixes the smaller column of each pair at 0 and solves again, and stops when that converges. If none does, the solve of section 284 follows. It starts at the point of the box nearest 0, and columns that a given start leaves out begin at the middle of the part within 10 of 0. Each solve has at least 200 iterations and at most half of the time that the call has left, and a call has half of the time that is left, 60 s at most. The solves in the search are as before, and so is every model without a pair. Points are judged as before, on `min(x_i, x_j)`; no bound depends on any of this. `DISCOPT_PAIR_BRANCHING=0` turns it off with the rest.
+
+**What the first versions lost.**
+
+- They replaced the solve of section 284, and `ralphmod`, `pack-comp1p-16` and `pack-comp1p-32` had no point after 10 s where they had one before. (A prototype's -682.98 on `ralphmod` was luck: the same binary found nothing in 20 or 40 s.) So that short solve comes first now, from the caller's start and, if that gives nothing, from the middle of the box. What it takes is not held against the longer ones: counted as a fruitless call, it kept them from running at all.
+- They also went through the rooms at every node. A solve with room forgets where it starts: on a membrane of 3 by 3 the node's solve gave the first point again, 0.0005, and the one without room gives 0.0002. So room is for the solves before the search only.
+- `bard1`, stated with `Model.complementarity`, was proved optimal at 17.0003 for 17: within the gap, and far from what a local solve should give. `f >= 0` is a row of that model too, and with `f` fixed at 0 it has no interior. Its multiplier grew to 1e8, and POUNCE, which scales its error by the multipliers, stopped with an unscaled complementarity of 9.9e-5, just inside its default of 1e-4. A solve with a column of every pair at 0 now ends at 1e-6 (`PAIR_COMPL_TOL`). For all solves of these models it cost points on the largest ones, and the others are only starts. (Taken first for the product row `0 <= 0`; giving that one room changed nothing.)
+
+**Measured** on the command line, one thread, four at a time, the build of section 284 against this one, interleaved, nothing else on the machine.
+
+| | time | points before | points now | proved before | now |
+|---|---|---|---|---|---|
+| 127 smaller models | 10 s | 127 | 127 | 80 | 81 |
+| 40 large models | 10 s | 13 | 19 | 2 | 2 |
+| the 20 largest of them | 60 s | 2 | 17 | 0 | 1 |
+
+No point and no proof was lost, and no two proofs disagree. The points before come and go by one or two from run to run (13 or 14, and 2 or 3), those now did not. On the large models no value is worse. Of the 13 that had a point at 10 s, 9 have a better one, `pack-comp1c-16` 0.623 for 0.945 and `pack-rig1p-16` 0.826 for 1.583 among them. On the smaller ones 6 values are better (`pack-comp1p-8` 0.633 for 0.775) and one is worse, `water-net` (918 for 909).
+
+`Model.solve()` on the 40 large ones, 10 s: 16 had a point and 19 have one, none is lost or worse and 11 are better.
+
+The 183 `.nl` files of the repository, 5 s: 172 have a point in both builds, and no proof is lost. Four without a pair finished with other node counts (`ex1252`, `nous1`, `nvs23`, `tspn08`). That is the clock: with 30 s both builds give the same status, value, bound and node count, 4 runs of each.
+
+Against `solve_mpec(method="scholtes")` at 60 s, on the 20 largest: it has a point for 13, and this has one for all of these, 10 of them within 1e-3 of its value, and for 4 more. Two are clearly worse, `pack-comp2p-32` (0.971, 0.781) and `pack-comp1c-32` (0.910, 0.661), and more time does not settle it: alone on the machine for 150 s they end at 0.930 and 0.720. At 10 s two of the `-16` meshes are worse as well, `pack-comp1p-16` (0.893, 0.615) and `incid-set2-16` (0.056, 0.0030). The first is a matter of time: alone it reaches 0.617 in 10 s. `pack-rig2-32`, `pack-rig2c-32` and `pack-comp1-32` have no point with either method.

@@ -11,7 +11,7 @@
 use crate::kinks::{is_abs, lifted, pulls, Kink};
 use crate::lifted::{complete, Extra, Lifted, Use};
 use crate::linear::{balance, Held};
-use discopt_core::bnb::complement;
+use discopt_core::bnb::complement::{self, Pair};
 use discopt_core::bnb::elementary::Elementary;
 use discopt_core::bnb::point_check::takes_several;
 use discopt_core::bnb::spatial_build::Func;
@@ -54,6 +54,12 @@ const EQUALITY_WIDTH: f64 = 5e-7;
 /// from here.
 const NEAR_MU: f64 = 1e-4;
 
+/// The complementarity, before scaling, that a solve ends at where each complementarity row of
+/// the model has a column at 0: its point is an answer, others are starts for the next. POUNCE scales its error by the multipliers. Those of a row without an interior grow without
+/// end, as of `f >= 0` beside `f = 0`, the side of a row: there it reported success with 1e-4,
+/// its default, and an objective of 17.0003 for 17 (`bard1`).
+const PAIR_COMPL_TOL: f64 = 1e-6;
+
 /// A model prepared for POUNCE.
 pub struct PounceLocal {
     nlp: NlTnlp,
@@ -68,6 +74,10 @@ pub struct PounceLocal {
     options: Vec<(String, String)>,
     /// Whether the start of the run is nearly feasible.
     near_start: Cell<bool>,
+    /// What the next run adds to the upper sides of the rows `products`.
+    room: f64,
+    /// The complementarity rows, which are products here.
+    products: Vec<Pair>,
     /// The bounds of the added columns, where they have any.
     added: Option<(Vec<f64>, Vec<f64>)>,
     iterations: Cell<usize>,
@@ -172,6 +182,8 @@ pub(crate) fn check_options(options: &[(String, String)]) -> Result<(), OptionFa
         n_rows: 0,
         options: options.to_vec(),
         near_start: Cell::new(false),
+        room: 0.0,
+        products: vec![],
         added: None,
         iterations: Cell::new(0),
         last: RefCell::new(None),
@@ -202,6 +214,7 @@ impl PounceLocal {
     /// Translate `model`. `Err` names an expression that has no translation here. A
     /// complementarity row goes in as a product ([`complement::as_products`]).
     pub fn new(model: &ModelRepr) -> Result<Self, String> {
+        let pairs = complement::pairs(model);
         let products = complement::as_products(model);
         let model = products.as_ref().unwrap_or(model);
         let roots: Vec<ExprId> = std::iter::once(model.objective)
@@ -247,6 +260,8 @@ impl PounceLocal {
             n_rows: model.constraints.len(),
             options: Vec::new(),
             near_start: Cell::new(false),
+            room: 0.0,
+            products: pairs,
             added: None,
             iterations: Cell::new(0),
             last: RefCell::new(None),
@@ -318,6 +333,13 @@ impl LocalSolver for PounceLocal {
             l[self.n_vars..].copy_from_slice(below);
             u[self.n_vars..].copy_from_slice(above);
         }
+        if self.room > 0.0 {
+            let mut above = self.nlp.problem().g_u.clone();
+            for p in &self.products {
+                above[p.row] += self.room;
+            }
+            case.g_u = Some(above);
+        }
         let run = |case: &NlVariation| {
             self.run(case, effort)
                 .unwrap_or_else(|why| panic!("POUNCE rejected an option: {why}"))
@@ -329,7 +351,8 @@ impl LocalSolver for PounceLocal {
             // counted, and any point in it is one the model accepts.
             let (mut below, mut above) = {
                 let p = self.nlp.problem();
-                (p.g_l.clone(), p.g_u.clone())
+                let above = case.g_u.as_ref().unwrap_or(&p.g_u);
+                (p.g_l.clone(), above.clone())
             };
             for (l, u) in below.iter_mut().zip(&mut above).filter(|(l, u)| l == u) {
                 *l -= EQUALITY_WIDTH;
@@ -348,6 +371,19 @@ impl LocalSolver for PounceLocal {
             x.truncate(self.n_vars);
             x
         })
+    }
+
+    fn solve_with_room(
+        &mut self,
+        x0: &[f64],
+        (lo, hi): (&[f64], &[f64]),
+        room: f64,
+        effort: Effort,
+    ) -> Option<Vec<f64>> {
+        self.room = room;
+        let x = self.solve(x0, lo, hi, effort);
+        self.room = 0.0;
+        x
     }
 
     fn nearest(
@@ -407,6 +443,12 @@ impl LocalSolver for PounceLocal {
 }
 
 impl PounceLocal {
+    /// Whether the box of `case` has a column of each complementarity row at 0.
+    fn on_sides(&self, case: &NlVariation) -> bool {
+        let zero = |j: usize| case.x_u.as_ref().is_some_and(|u| u[j] <= 0.0);
+        !self.products.is_empty() && self.products.iter().all(|p| zero(p.i) || zero(p.j))
+    }
+
     /// `v` of the model's variables with `value` for each added column.
     fn widened(&self, v: &[f64], value: f64) -> Vec<f64> {
         let mut v: Vec<f64> = v.iter().map(|b| b.clamp(-OPEN, OPEN)).collect();
@@ -1088,6 +1130,10 @@ impl PounceLocal {
         for r in defaults {
             r.map_err(|e| e.message)?;
         }
+        if self.on_sides(case) {
+            let set = options.set_numeric_value("compl_inf_tol", PAIR_COMPL_TOL, true, true);
+            set.map_err(|e| e.message)?;
+        }
         if self.near_start.get() {
             let set = options.set_numeric_value("mu_init", NEAR_MU, true, true);
             set.map_err(|e| e.message)?;
@@ -1601,6 +1647,45 @@ mod tests {
         near(&[3.0, 4.0], &[0, 1], -9.0, [1.2, 1.6]);
         near(&[-3.0, 4.0], &[0, 1], -9.0, [-1.2, 1.6]);
         near(&[5.0], &[1], 0.5, [0.5, 3.75f64.sqrt()]);
+    }
+
+    /// `x_i x_j <= room` and `min(x_i, x_j) = 0`: the point of each nearest to (1, 1). The room
+    /// is only that of the call it is given to.
+    #[test]
+    fn a_complementarity_row_has_the_room_it_is_given() {
+        // min (x-1)^2 + (y-1)^2 with min(x, y) = 0 on [0, 4]^2.
+        let head = "g3 1 1 0\n 2 1 1 0 1\n 1 1\n 0 0\n 2 2 2\n 0 0 0 1\n 0 0 0 0 0\n 2 0\n 0 0\n \
+                    0 0 0 0 0\nC0\no11\n2\nv0\nv1\nO0 0\no0\no5\no0\nn-1\nv0\nn2\no5\no0\nn-1\nv1\n\
+                    n2\nr\n4 0\nb\n0 0 4\n0 0 4\nk1\n1\nJ0 2\n0 0\n1 0\n";
+        let mut local = PounceLocal::new(&parse_nl(head).unwrap()).unwrap();
+        let (lo, hi, time) = ([0.0; 2], [4.0; 2], Duration::from_secs(10));
+        let mut last = f64::INFINITY;
+        for room in [1e-2, 1e-4] {
+            let x = local.solve_with_room(&[1.0, 0.5], (&lo, &hi), room, time.into());
+            let x = x.unwrap();
+            assert!((x[0] * x[1] - room).abs() < 1e-7, "{x:?} {room}");
+            assert!(x[0] > 0.9 && x[1] < last, "{x:?}");
+            last = x[1];
+        }
+        let x = local.solve(&[1.0, 0.5], &lo, &hi, time.into()).unwrap();
+        assert!(x[0] * x[1] < 1e-7, "{x:?}");
+    }
+
+    /// POUNCE does not start with more equalities than columns, and the run that gives them a
+    /// width keeps the room.
+    #[test]
+    fn the_room_stays_where_equalities_get_a_width() {
+        // x = 0.2 and y = 0.1 by three rows, with min(x, y) = 0: the product is 0.02.
+        let nl = "g3 1 1 0\n 2 4 1 0 4\n 1 0\n 0 0\n 2 0 0\n 0 0 0 1\n 0 0 0 0 0\n 8 1\n 0 0\n \
+                  0 0 0 0 0\nC0\no11\n2\nv0\nv1\nC1\nn0\nC2\nn0\nC3\nn0\nO0 0\nn0\n\
+                  r\n4 0\n4 0.3\n4 0.1\n4 0.5\nb\n0 0 4\n0 0 4\nk1\n4\nJ0 2\n0 0\n1 0\n\
+                  J1 2\n0 1\n1 1\nJ2 2\n0 1\n1 -1\nJ3 2\n0 2\n1 1\nG0 1\n0 1\n";
+        let mut local = PounceLocal::new(&parse_nl(nl).unwrap()).unwrap();
+        for (room, there) in [(0.05, true), (0.005, false)] {
+            let time = Duration::from_secs(10);
+            local.solve_with_room(&[1.0; 2], (&[0.0; 2], &[4.0; 2]), room, time.into());
+            assert_eq!(local.reduced_costs().is_some(), there, "{room}");
+        }
     }
 
     /// A column in `m` rows leaves `4 m^2` bytes, which are counted where they could matter.

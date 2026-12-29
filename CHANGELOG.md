@@ -17,6 +17,10 @@ The release procedure that produces these entries is documented in
   models. The search now branches on which side is 0. At 10 s, `Model.solve()` with no options proves 81 of them and has a point
   for 126; SCIP proves 85 with products. `gdp` and `scholtes` of `discopt.mpec` take unbounded functions too, `sos1` still asks for a
   bound. `DISCOPT_PAIR_BRANCHING=0` turns the branching off.
+- **Good points for large complementarity models.** The default solve now looks for a point as `solve_mpec(method="scholtes")` does,
+  with room in each pair that shrinks, and ends exactly on one side of each. Of the 20 largest models
+  of the MacMPEC set, 17 have a point after 60 s where 2 had one; of 40 large ones, 19 after 10 s where 13 had one, and none is
+  worse. On two of the largest, `pack-comp2p-32` and `pack-comp1c-32`, `solve_mpec` still finds a better one.
 - **discopt as a solver of the Rust modeling library [oximo](https://crates.io/crates/oximo) (#2948).** The crate
   `crates/oximo-discopt` has oximo's `Solver`, `PersistentSolver` and `InfeasibilityDiagnosis` over the Rust
   solver, with nonlinear rows, SOS, cones, indicators, GDP, multipliers and solution pools. No Python is
