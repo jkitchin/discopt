@@ -397,9 +397,9 @@ class AndersonCutSeparator:
     same inequalities natively in Rust (#2157): on the monolithic Rust MILP engine
     (the default) at every fractional node; on the opt-in HiGHS route over repeated
     root LP solves, the violated rows then handed to HiGHS with the MILP. Any other
-    ``cut_callback`` -- including this object wrapped in a function -- still
-    moves the MILP onto discopt's spatial branch and bound, which calls it from
-    Python at every node.
+    ``cut_callback`` -- including this object wrapped in a function -- is called
+    from Python at the nodes of the Rust solver's search (#2610), which finds the
+    same optimum and is slower.
 
     Parameters
     ----------

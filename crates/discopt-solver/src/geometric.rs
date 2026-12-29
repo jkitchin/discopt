@@ -481,7 +481,7 @@ pub(crate) fn solve(
     };
     let part = (
         debug::within(crate::IN_LOGS),
-        debug::stands_for(&form, model, point, out),
+        debug::stands_for(&form, model, debug::Columns::Curved, point, out),
     );
     let mut found = match signed {
         true => solve_spatial_with(&form, &rest, Some(&mut own)).ok()?,

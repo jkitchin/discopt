@@ -11871,22 +11871,29 @@ class Model:
             no tree, and presolve or the root can settle other models: where the
             callback is not called for that, a warning says so.
         cut_callback : callable, optional
-            Cut callback, invoked at **every** node — spatial ones included,
-            unlike ``lazy_constraints``, which fires only at integer-feasible
-            nodes. Accepts ``(ctx, model)`` where ``ctx`` is a
-            :class:`~discopt.callbacks.NodeCutContext` carrying the node's BOX,
-            its relaxation solution and the incumbent, and returns a list of
-            :class:`~discopt.callbacks.CutResult` (possibly empty).
-            Runs on discopt's spatial branch and bound: a MILP with a cut
-            callback leaves the MILP engines, which have no cut
-            hook, and ``nlp_bb=True`` with a cut callback is refused.
+            Cut callback, invoked at each node whose relaxation a cut can still
+            help, spatial ones included, unlike ``lazy_constraints``, which fires
+            only at integer-feasible nodes. Accepts ``(ctx, model)`` where ``ctx``
+            is a :class:`~discopt.callbacks.NodeCutContext` carrying the node's
+            BOX, its relaxation solution and the incumbent, and returns a list of
+            :class:`~discopt.callbacks.CutResult` (possibly empty). Where they
+            move the relaxation solution it is called again for the same node, up
+            to 30 times at the root and 3 times below it.
+            The default solver and ``solver="rust"`` put the cuts into the node's
+            relaxation, so they raise its bound, also in a nonconvex model. A
+            linear or a convex model with a cut callback runs on the search that
+            can ask it, without some of the shortcuts of a plain solve; the
+            answer has the same proof. An LP, a continuous convex model and a
+            geometric program are solved without a tree. Where the callback is
+            not called for that, or because the model was settled first, a
+            warning says so. ``nlp_bb=True`` with a cut callback is refused.
 
             **Every returned cut is validated before it is accepted.** A cut the
             solver derives is a theorem; one you hand it is an assertion, and
             discopt applies its cut pool at every node — so an invalid cut
             removes the optimum from the whole tree and the solve can report a
             false ``optimal``. Each cut is therefore checked against the points
-            this solve has already verified feasible, and a violator raises
+            this solve verifies as feasible, before and after it, and a violator raises
             :class:`~discopt.callbacks.CutValidationError` rather than being
             quietly dropped. ``CutResult(scope="local")`` is refused outright:
             there is no subtree-scoped pool to hold such a cut. The gate is a
@@ -13395,6 +13402,7 @@ class Model:
                 node_callback=node_callback,
                 lazy_constraints=lazy_constraints,
                 incumbent_callback=incumbent_callback,
+                cut_callback=cut_callback,
             )
             if debug is not None:
                 _t_solve0 += debug.held - _held  # a pause takes no time of the solve

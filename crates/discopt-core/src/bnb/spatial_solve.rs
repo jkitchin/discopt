@@ -33,6 +33,7 @@ use crate::bnb::spatial_tree::{
     LnsHook, LnsHookCall, PlungeRule, PrimalHook, RegionFn, SpatialTreeConfig, TreeProgress,
     TreeStatus, WatchFn, NO_SIDE,
 };
+use crate::caller_cuts::Asking;
 use crate::clock::Instant;
 use crate::debug::{self, within};
 use crate::expr::{ConstraintSense, ExprId, ModelRepr, ObjectiveSense, VarType};
@@ -2523,6 +2524,7 @@ fn search_spatial(
             }
         }
     };
+    let asking = Asking::of(model).map(|a| a.valued(sign, offset));
     let tree = debug::tree();
     debug::takes_steering();
     let began = Instant::now();
@@ -2536,6 +2538,7 @@ fn search_spatial(
         Some(&mut watch as &mut WatchFn),
         record.as_mut(),
         Some(&mut region as &mut RegionFn),
+        asking.as_ref(),
     );
     drop(tree);
     if let Some(log) = opts.log.as_ref().filter(|_| endless.get()) {

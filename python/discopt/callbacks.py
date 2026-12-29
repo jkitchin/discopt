@@ -371,7 +371,8 @@ class NodeCutContext:
     Attributes
     ----------
     node_id : int
-        The B&B tree's id for this node.
+        The B&B tree's id for this node. The callback is called again for the same
+        node where the cuts it returned moved the relaxation solution.
     node_lb, node_ub : numpy.ndarray
         The node's variable box, flat, length ``model.num_variables``. A cut
         valid only on this box is a *local* cut — see :class:`CutResult.scope`,
@@ -407,15 +408,18 @@ class NodeCutContext:
 
 
 class CutCallback(Protocol):
-    """Protocol for a cut callback invoked at **every** node.
+    """Protocol for a cut callback invoked at **every** node that is still open.
 
     Unlike :class:`LazyConstraintCallback`, which runs only at integer-feasible
-    nodes, this runs at every node the search evaluates, spatial nodes included.
-    Return a list of :class:`CutResult` (possibly empty).
+    nodes, this runs at every node whose relaxation leaves something to cut off,
+    spatial nodes included. Return a list of :class:`CutResult` (possibly empty).
+    With the other feasibility callbacks a cut has to hold at every point that
+    they accept, and may cut off those they refuse.
 
     **Every returned cut is validated before it is accepted** (see
-    :func:`validate_cut_against_witnesses`); a cut that excludes a known feasible
-    point raises :class:`CutValidationError` and aborts the solve.
+    :func:`validate_cut_against_witnesses`), and so is every feasible point found
+    after it; a cut that excludes one raises :class:`CutValidationError` and aborts
+    the solve.
     """
 
     def __call__(
@@ -482,12 +486,17 @@ def validate_cut_against_witnesses(
         worst = max(worst, slack)
         n_checked += 1
         if slack > tol:
-            raise CutValidationError(
-                f"a {sense!r} cut with rhs={rhs!r} excludes a point this solve has "
-                f"already verified FEASIBLE (violation {slack:.3e} relative, "
-                f"tolerance {tol:.1e}). A global cut applies at every node, so "
-                "accepting this one would remove a feasible region from the whole "
-                "tree and the solve could return a false optimum. Fix the cut, or "
-                "return it only where it is valid."
-            )
+            raise CutValidationError(_excludes_a_feasible_point(sense, rhs, slack, tol))
     return n_checked, (worst if n_checked else float("-inf"))
+
+
+def _excludes_a_feasible_point(sense: str, rhs: float, slack: float, tol: float = 1e-6) -> str:
+    """The message of :class:`CutValidationError`."""
+    return (
+        f"a {sense!r} cut with rhs={rhs!r} excludes a point this solve has "
+        f"already verified FEASIBLE (violation {slack:.3e} relative, "
+        f"tolerance {tol:.1e}). A global cut applies at every node, so "
+        "accepting this one would remove a feasible region from the whole "
+        "tree and the solve could return a false optimum. Fix the cut, or "
+        "return it only where it is valid."
+    )

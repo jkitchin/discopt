@@ -14,8 +14,8 @@ use crate::bnb::convex_finish::Standing;
 use crate::bnb::convex_model::{ConvexModel, LinearRow, Proof, Scratch, Tangent};
 use crate::bnb::hull_cuts::{HullRow, Hulls};
 use crate::bnb::milp_driver::{
-    solve_milp_node_hooked, MilpDebugControl, MilpDebugHook, MilpDebugState, MilpLazyHook,
-    MilpLazyVerdict, MilpNodeHook, MilpNodeVerdict, MilpOptions, MilpStatus,
+    solve_milp_node_hooked, HookedNode, MilpDebugControl, MilpDebugHook, MilpDebugState,
+    MilpLazyHook, MilpLazyVerdict, MilpNodeHook, MilpNodeVerdict, MilpOptions, MilpStatus,
 };
 use crate::bnb::mode_cuts::Modes;
 use crate::bnb::point_check::PointCheck;
@@ -25,6 +25,7 @@ use crate::bnb::spatial_solve::{
     Solution, SolveMethod, SolveOptions, SolveStatus,
 };
 use crate::bnb::support_cuts::supports;
+use crate::caller_cuts::{self, Asking};
 use crate::clock::Instant;
 use crate::debug::{self, within};
 use crate::expr::{ConstraintRepr, ConstraintSense, ModelRepr, ObjectiveSense, VarType};
@@ -534,6 +535,7 @@ impl<'a> ProvenConvex<'a> {
             root_rounds: AtomicUsize::new(0),
             hulls: Hulls::find(&convex.rows, &convex.lo, &convex.hi, &convex.integer),
             modes: Modes::find(&convex),
+            asking: Asking::of(model).map(|a| a.valued(convex.sign, 0.0)),
             state: Mutex::new(State {
                 points,
                 search,
@@ -548,6 +550,7 @@ impl<'a> ProvenConvex<'a> {
                 starters: None,
                 hull_last: None,
                 hull_idle: 0,
+                caller: (0, None, 0),
                 known: HashMap::new(),
                 at_nodes: Vec::new(),
                 standing: Standing::default(),
@@ -589,6 +592,9 @@ pub(super) struct State<'a> {
     /// did not raise it.
     hull_last: Option<f64>,
     hull_idle: usize,
+    /// The rounds of the caller's rows on the relaxation, its value before the last one and
+    /// how many in a row did not raise it.
+    caller: (usize, Option<f64>, usize),
     pub(super) known: HashMap<CutKey, Vec<f64>>,
     /// Which of [`Self::cuts`] a fractional node of the search asked for, ascending.
     pub(super) at_nodes: Vec<usize>,
@@ -621,6 +627,8 @@ pub(super) struct Master<'c, 'a> {
     root_rounds: AtomicUsize,
     hulls: Hulls,
     modes: Modes,
+    /// Whom the relaxation and the tree ask for rows.
+    pub(super) asking: Option<Asking>,
     state: Mutex<State<'a>>,
 }
 
@@ -1299,6 +1307,10 @@ impl MilpLazyHook for Master<'_, '_> {
                 rows.extend(more.iter().map(|row| as_cut(row, c.lo.len())));
                 st.mode_rows.extend(more);
             }
+            // The caller sees the point that the terms leave.
+            if rows.is_empty() {
+                rows = self.caller_rows(st, x, c.offset + value);
+            }
             if rows.is_empty() {
                 return MilpLazyVerdict::Accept;
             }
@@ -1350,6 +1362,34 @@ impl MilpLazyHook for Master<'_, '_> {
     }
 }
 
+impl Master<'_, '_> {
+    /// The caller's rows at the point `x` of the relaxation, of the value `value`. They stay for
+    /// the tree.
+    fn caller_rows(&self, st: &mut State, x: &[f64], value: f64) -> Vec<GomoryCut> {
+        let Some(asking) = &self.asking else {
+            return Vec::new();
+        };
+        let (rounds, last, idle) = &mut st.caller;
+        let pays = last.is_none_or(|last| caller_cuts::pays(last, value, idle));
+        if *rounds >= caller_cuts::ROOT_ROUNDS || !pays || self.over() {
+            return Vec::new();
+        }
+        (*rounds, *last) = (*rounds + 1, Some(value));
+        let n = self.convex.lo.len();
+        let (lo, hi) = self.box_of(n);
+        let new = asking.rows(x, (&lo, &hi), value, 0);
+        let new = new.into_iter().map(|row| HullRow {
+            terms: row.cols.into_iter().zip(row.coeffs).collect(),
+            rhs: row.rhs,
+        });
+        // One that is there and still broken by a little.
+        let new: Vec<HullRow> = new.filter(|row| !st.hull_rows.contains(row)).collect();
+        let rows = new.iter().map(|row| as_cut(row, n)).collect();
+        st.hull_rows.extend(new);
+        rows
+    }
+}
+
 impl MilpNodeHook for Master<'_, '_> {
     fn separate_node(&self, x: &[f64]) -> MilpNodeVerdict {
         let st = &mut *self.lock();
@@ -1368,6 +1408,10 @@ impl MilpNodeHook for Master<'_, '_> {
 
     fn visit(&self, x: &[f64]) {
         self.look_for_point(x);
+    }
+
+    fn more_rows(&self, x: &[f64], at: &HookedNode<'_>) -> Vec<GomoryCut> {
+        (self.asking.as_ref()).map_or_else(Vec::new, |asking| asking.at_milp_node(x, at))
     }
 }
 

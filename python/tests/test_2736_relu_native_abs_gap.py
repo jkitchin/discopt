@@ -63,7 +63,7 @@ def test_highs_root_separation_keeps_native_cuts(atol, monkeypatch):
 
 
 def test_wrapped_callback_still_takes_the_ordinary_route():
-    net = _net([2, 4, 1], 0)
+    net = _net([3, 8, 8, 1], 0)  # a smaller one is settled before it needs a cut
     m, nn = _build(net, True)
 
     def cb(ctx, model):

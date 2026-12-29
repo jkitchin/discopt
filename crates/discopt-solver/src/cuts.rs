@@ -1,0 +1,462 @@
+//! Rows that a caller writes at the nodes of a solve (#2610): the `cut_callback` of Python.
+//!
+//! The caller is asked at each node whose relaxation has a point, and again after a round of
+//! rows moved that point. What he writes is his word: it has to hold at every solution of the
+//! model, and the bound of the solve is one only if it does. So it goes into the relaxation of
+//! that node, stays with those below it, and is kept to be written wherever else the search,
+//! or another search of the same solve, stands at a point that breaks it.
+//!
+//! His word is checked against the points that are known to be solutions, in both directions:
+//! each row against the points so far, and each new point against the rows so far. A row that
+//! leaves one out ends the solve ([`CutReport::excluded`]). No number of points proves a row,
+//! which is why the report says how many there were.
+//!
+//! See [`discopt_core::caller_cuts`] for the searches.
+
+use crate::nodes::{watch, Now, Watching};
+use crate::separate::CUT_TOL;
+use crate::{BuildRefusal, Row, Solution, SolveOptions, SolveStatus};
+use discopt_core::bnb::in_tree_presolve::one_per_scalar;
+use discopt_core::bnb::point_check::{CheckedPoint, PointCheck};
+use discopt_core::bnb::spatial_kernel::FixedRow;
+use discopt_core::caller_cuts::{self, Cutter, Cutting, Place};
+use discopt_core::clock::{self, Instant, Stoppable};
+use discopt_core::expr::ModelRepr;
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+/// The rows that are kept, those that were broken last, and the points they are checked
+/// against, the last ones.
+const KEPT_ROWS: usize = 5000;
+const KEPT_POINTS: usize = 64;
+/// Most rows that a node gets in a round, the ones that are broken most.
+const ROWS_PER_ROUND: usize = 200;
+/// A point passes the check with a small excess, and a row that every solution keeps can miss
+/// it by much more than that: with `x^2 <= 0` within 1e-6, `x <= 0` is 1e-3 away. So a row
+/// leaves a point out only if it misses it by more than this many times its excess.
+const MAGNIFIED: f64 = 1e4;
+
+/// Where a solve asks for rows, in the variables and the units of the model as given.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CutNode {
+    /// The number of the node. It is asked at again while rows move its point.
+    pub node: usize,
+    /// The optimal point of the node's relaxation, one value per scalar variable.
+    pub x: Vec<f64>,
+    /// Lower bounds of the node's box, `-inf` for none.
+    pub lower: Vec<f64>,
+    /// Upper bounds, `inf` for none.
+    pub upper: Vec<f64>,
+    /// What the relaxation says of the best value on that box, if anything.
+    pub node_bound: Option<f64>,
+    /// Nodes that are done with so far, of all the searches of the solve.
+    pub nodes: usize,
+    /// The best bound proved so far.
+    pub bound: Option<f64>,
+    /// The value of the best point so far.
+    pub best: Option<f64>,
+}
+
+/// A row that a caller wrote and a solution of the model that it leaves out.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Excluded {
+    /// The row.
+    pub row: Row,
+    /// The solution, one value per scalar variable.
+    pub x: Vec<f64>,
+    /// By how much it breaks the row, relative to the size of the row's terms there.
+    pub by: f64,
+}
+
+/// What became of the rows that a caller wrote.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CutReport {
+    /// How often he was asked.
+    pub asked: usize,
+    /// Rows that he wrote, each counted once.
+    pub rows: usize,
+    /// Comparisons of a row with a solution of the model.
+    pub checks: usize,
+    /// Rows that were never compared with one.
+    pub unchecked: usize,
+    /// That the model has no solution was proved without the rows as well
+    /// ([`CutsAtNodes::solve`]).
+    pub confirmed: bool,
+    /// The row that ended the solve. The answer is worth nothing then.
+    pub excluded: Option<Excluded>,
+}
+
+/// Writes rows for a node; none if he has none.
+pub type OnCut = Box<dyn FnMut(&CutNode) -> Vec<Row> + Send>;
+
+/// Ends what [`cut_at_nodes`] began.
+#[must_use = "the caller is asked only while this lives"]
+pub struct CutsAtNodes<'m> {
+    shared: Arc<Shared>,
+    _cutting: Cutting,
+    _current: Current,
+    _watching: Watching<'m>,
+    _stoppable: Stoppable,
+}
+
+impl CutsAtNodes<'_> {
+    /// `by`, a solve of the model with these options, and once more without the rows if it says
+    /// that there is no solution and no row was compared with one: a row with the wrong sign
+    /// leaves nothing over, and then no search finds the solution that shows it. The second try
+    /// takes at most twice the time of the first, or a second, of what is left. If it proves the
+    /// same or finds a point, its answer counts; if not, that of the first does, and is as good
+    /// as the rows are.
+    pub fn solve<T>(
+        &self,
+        opts: &SolveOptions,
+        solution: impl Fn(&T) -> &Solution,
+        by: impl Fn(&SolveOptions) -> Result<Option<T>, BuildRefusal>,
+    ) -> Result<Option<T>, BuildRefusal> {
+        let began = Instant::now();
+        let first = by(opts)?;
+        let empty = |t: &T| solution(t).status == SolveStatus::Infeasible;
+        let report = self.report();
+        if report.rows == 0 || report.checks > 0 || !first.as_ref().is_some_and(empty) {
+            return Ok(first);
+        }
+        let took = began.elapsed();
+        let left = opts.time_limit.map(|t| t.saturating_sub(took));
+        let most = (2 * took).max(Duration::from_secs(1));
+        let again = SolveOptions {
+            time_limit: Some(left.map_or(most, |t| t.min(most))),
+            ..opts.clone()
+        };
+        let _nobody = caller_cuts::cut_by(None);
+        let Some(second) = by(&again)? else {
+            return Ok(first);
+        };
+        let proves = empty(&second);
+        self.shared.lock().report.confirmed = proves;
+        let counts = proves || solution(&second).x.is_some();
+        Ok(if counts { Some(second) } else { first })
+    }
+
+    /// What became of the rows so far.
+    pub fn report(&self) -> CutReport {
+        let state = self.shared.lock();
+        let unchecked = state.rows.iter().filter(|r| r.checks == 0).count();
+        CutReport {
+            unchecked: state.gone_unchecked + unchecked,
+            ..state.report.clone()
+        }
+    }
+}
+
+/// Ask `f` for rows at the nodes of the solves of `model` with `opts` that start on this thread
+/// from now on, while the answer lives.
+///
+/// Every solution of the model has to keep a row: then nothing is lost, and what is proved
+/// holds. The coefficients are of the scalar variables of `model`, in their order. Solve with
+/// [`CutsAtNodes::solve`], and look at [`CutsAtNodes::report`] before the answer. A search that
+/// asks is the one that can: of a linear model or a convex one it is not the fastest there is
+/// without a caller. The solve of a linear program or of a convex model without integers has no
+/// nodes, and one that runs in logarithms ([`crate::Extra::log_space`]) does not ask.
+pub fn cut_at_nodes<'m>(
+    model: &'m ModelRepr,
+    opts: &SolveOptions,
+    f: impl FnMut(&CutNode) -> Vec<Row> + Send + 'static,
+) -> CutsAtNodes<'m> {
+    let own = one_per_scalar(model).and_then(Result::ok);
+    let own = own.unwrap_or_else(|| model.clone());
+    let ends = own.variables.iter().map(|v| (v.lb[0], v.ub[0]));
+    let shared = Arc::new(Shared(Mutex::new(State {
+        f: Box::new(f),
+        ends: ends.collect(),
+        model: own,
+        switched: opts.switched,
+        rows: Vec::new(),
+        known: HashSet::new(),
+        points: Vec::new(),
+        judged: false,
+        begun: 0,
+        most: 0,
+        nodes: 0,
+        bound: None,
+        best: None,
+        report: CutReport::default(),
+        gone_unchecked: 0,
+    })));
+    let hears = Arc::clone(&shared);
+    let watching = watch(model, opts, move |now| {
+        let state = &mut *hears.lock();
+        match now {
+            Now::Node(done) => {
+                (state.nodes, state.bound) = (done.nodes, done.bound);
+                if !state.judged {
+                    state.best = done.best;
+                }
+            }
+            Now::Point(p, nodes, bound) => {
+                (state.nodes, state.bound) = (*nodes, *bound);
+                if !state.judged {
+                    state.solution(p);
+                }
+            }
+        }
+        true
+    });
+    CutsAtNodes {
+        _cutting: caller_cuts::cut_by(Some(Arc::clone(&shared) as _)),
+        _current: Current(CURRENT.replace(Some(Arc::clone(&shared)))),
+        _watching: watching,
+        _stoppable: clock::stoppable(),
+        shared,
+    }
+}
+
+thread_local! {
+    static CURRENT: RefCell<Option<Arc<Shared>>> = const { RefCell::new(None) };
+}
+
+/// Brings back who was asked before.
+struct Current(Option<Arc<Shared>>);
+
+impl Drop for Current {
+    fn drop(&mut self) {
+        CURRENT.set(self.0.take());
+    }
+}
+
+/// Who is asked for rows on this thread, by a solve whose points someone else judges: from now
+/// on a point of the model is a solution only if [`Shared::accept`] says so.
+pub(crate) fn judged() -> Option<Arc<Shared>> {
+    let shared = CURRENT.with_borrow(Clone::clone)?;
+    {
+        let state = &mut *shared.lock();
+        (state.judged, state.best) = (true, None);
+        state.points.clear();
+    }
+    Some(shared)
+}
+
+pub(crate) struct Shared(Mutex<State>);
+
+struct State {
+    f: OnCut,
+    /// The model as given, with a variable for each scalar, and its box.
+    model: ModelRepr,
+    ends: Vec<(f64, f64)>,
+    switched: bool,
+    rows: Vec<Kept>,
+    known: HashSet<Vec<u64>>,
+    /// Solutions of the model.
+    points: Vec<CheckedPoint>,
+    judged: bool,
+    /// The number of the first node of the search in hand, and the greatest of any so far.
+    begun: usize,
+    most: usize,
+    nodes: usize,
+    bound: Option<f64>,
+    best: Option<f64>,
+    report: CutReport,
+    /// Rows that are not kept any more and were never checked.
+    gone_unchecked: usize,
+}
+
+/// `terms x <= rhs`, one side of a row.
+struct Kept {
+    terms: Vec<(usize, f64)>,
+    rhs: f64,
+    /// The row as it was written.
+    row: Row,
+    checks: usize,
+    /// The round in which a point broke it last.
+    used: usize,
+}
+
+impl Kept {
+    /// By how much `x` breaks it, relative to the size of its terms there, and that size.
+    fn over(&self, x: &[f64]) -> (f64, f64) {
+        let (mut sum, mut size) = (0.0, self.rhs.abs());
+        let mut terms = 0.0;
+        for &(j, a) in &self.terms {
+            sum += a * x[j];
+            terms += (a * x[j]).abs();
+            size = size.max(a.abs());
+        }
+        let size = Some(size.max(terms)).filter(|v| *v != 0.0).unwrap_or(1.0);
+        ((sum - self.rhs) / size, size)
+    }
+
+    /// By how much it leaves out `p`, a solution of the model.
+    fn leaves_out(&self, p: &CheckedPoint) -> Option<f64> {
+        let (by, size) = self.over(&p.x);
+        let largest = self.terms.iter().fold(0.0f64, |m, t| m.max(t.1.abs()));
+        let blurred = MAGNIFIED * p.excess * largest / size;
+        // Not a number is no row that holds.
+        (by.is_nan() || by > CUT_TOL.max(blurred)).then_some(by)
+    }
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether a row left out a solution: nothing that is found from now on counts.
+    pub(crate) fn is_over(&self) -> bool {
+        self.lock().report.excluded.is_some()
+    }
+
+    /// `x`, a point of the model, is a solution of the problem.
+    pub(crate) fn accept(&self, x: &[f64]) {
+        let state = &mut *self.lock();
+        let check = PointCheck::new(&state.model).ok();
+        let point = check.and_then(|c| c.switched(state.switched).check(x).ok());
+        if let Some(p) = point {
+            state.solution(&p);
+        }
+    }
+}
+
+impl State {
+    /// Take in a solution, which every row so far has to keep.
+    fn solution(&mut self, p: &CheckedPoint) {
+        self.best = Some(p.objective);
+        for k in 0..self.rows.len() {
+            self.compare(k, p);
+        }
+        if self.points.len() == KEPT_POINTS {
+            self.points.remove(0);
+        }
+        self.points.push(p.clone());
+    }
+
+    /// Row `k` with the solution `p`. One that is left out ends the solve.
+    fn compare(&mut self, k: usize, p: &CheckedPoint) {
+        self.report.checks += 1;
+        self.rows[k].checks += 1;
+        let by = self.rows[k].leaves_out(p);
+        if let (Some(by), None) = (by, &self.report.excluded) {
+            let row = self.rows[k].row.clone();
+            let x = p.x.clone();
+            self.report.excluded = Some(Excluded { row, x, by });
+            clock::stop();
+        }
+    }
+
+    /// Keep the sides of `row` that are new and check them.
+    fn write(&mut self, row: Row) {
+        let mut terms = row.terms.clone();
+        terms.sort_unstable_by_key(|t| t.0);
+        terms.dedup_by(|b, a| {
+            let same = a.0 == b.0;
+            if same {
+                a.1 += b.1;
+            }
+            same
+        });
+        terms.retain(|t| t.1 != 0.0);
+        let mut is_new = false;
+        for (sign, side) in [(-1.0, row.lower), (1.0, row.upper)] {
+            if side.is_infinite() {
+                continue;
+            }
+            let terms: Vec<(usize, f64)> = terms.iter().map(|&(j, a)| (j, sign * a)).collect();
+            let rhs = sign * side + 0.0;
+            let bits = terms.iter().flat_map(|&(j, a)| [j as u64, a.to_bits()]);
+            if !self.known.insert(bits.chain([rhs.to_bits()]).collect()) {
+                continue;
+            }
+            is_new = true;
+            self.rows.push(Kept {
+                terms,
+                rhs,
+                row: row.clone(),
+                checks: 0,
+                used: self.report.asked,
+            });
+            let k = self.rows.len() - 1;
+            for p in self.points.clone() {
+                self.compare(k, &p);
+            }
+        }
+        self.report.rows += usize::from(is_new);
+    }
+
+    /// Leave out the rows that no point broke for the longest time.
+    fn forget(&mut self) {
+        if self.rows.len() <= 2 * KEPT_ROWS {
+            return;
+        }
+        self.rows.sort_by_key(|r| std::cmp::Reverse(r.used));
+        let gone = self.rows.drain(KEPT_ROWS..);
+        self.gone_unchecked += gone.filter(|r| r.checks == 0).count();
+        // One of them may be written again.
+        self.known.clear();
+        for r in &self.rows {
+            let bits = r.terms.iter().flat_map(|&(j, a)| [j as u64, a.to_bits()]);
+            self.known.insert(bits.chain([r.rhs.to_bits()]).collect());
+        }
+    }
+}
+
+impl Cutter for Shared {
+    fn begins(&self) {
+        let state = &mut *self.lock();
+        state.begun = state.most;
+    }
+
+    fn rows(&self, place: &Place) -> Vec<FixedRow> {
+        let state = &mut *self.lock();
+        if state.report.excluded.is_some() || clock::raised() {
+            return Vec::new();
+        }
+        let node = state.begun + place.node;
+        state.most = state.most.max(node + 1);
+        // A form may leave a bound open that the model has, and a point a rounding past it.
+        let ends = || state.ends.iter();
+        let lower = place.lower.iter().zip(ends()).map(|(v, e)| v.max(e.0));
+        let upper = place.upper.iter().zip(ends()).map(|(v, e)| v.min(e.1));
+        let open = |v: f64| {
+            if v.abs() >= 1e20 {
+                v.signum() * f64::INFINITY
+            } else {
+                v
+            }
+        };
+        let lower: Vec<f64> = lower.map(open).collect();
+        let upper: Vec<f64> = upper.map(open).collect();
+        let x = place.x.iter().zip(lower.iter().zip(&upper));
+        let x: Vec<f64> = x.map(|(v, (l, u))| v.min(*u).max(*l)).collect();
+        let at = CutNode {
+            node,
+            x,
+            lower,
+            upper,
+            node_bound: place.bound,
+            nodes: state.nodes,
+            bound: state.bound,
+            best: state.best,
+        };
+        state.report.asked += 1;
+        for row in (state.f)(&at) {
+            state.write(row);
+        }
+        if state.report.excluded.is_some() {
+            return Vec::new();
+        }
+        let now = state.report.asked;
+        let mut broken: Vec<(f64, FixedRow)> = Vec::new();
+        for row in &mut state.rows {
+            let (by, _) = row.over(&at.x);
+            if by > CUT_TOL {
+                row.used = now;
+                let (cols, coeffs) = row.terms.iter().copied().unzip();
+                let rhs = row.rhs;
+                broken.push((by, FixedRow { cols, coeffs, rhs }));
+            }
+        }
+        state.forget();
+        broken.sort_by(|a, b| b.0.total_cmp(&a.0));
+        broken.truncate(ROWS_PER_ROUND);
+        broken.into_iter().map(|(_, row)| row).collect()
+    }
+}

@@ -929,7 +929,6 @@ def test_a_condition_is_met_as_it_is_written():
         ("gdp_method", "loa"),
         ("deterministic", True),
         ("sensitivity", True),
-        ("cut_callback", lambda ctx, model: []),
         ("solution_pool", True),
         ("solution_pool_capacity", 5),
         ("milp_backend", "highs"),
@@ -968,7 +967,6 @@ def test_a_setting_of_the_other_routes_names_them(monkeypatch, which, key):
 @pytest.mark.parametrize(
     "options",
     [
-        {"cut_callback": lambda ctx, model: []},
         {"deterministic": True},
         {"tuning": SolverTuning()},
     ],

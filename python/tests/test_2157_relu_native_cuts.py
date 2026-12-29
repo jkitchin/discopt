@@ -242,7 +242,7 @@ def test_rust_engine_route_separates_at_nodes(monkeypatch):
 
 
 def test_wrapped_separator_keeps_the_python_callback_route():
-    net = _net([2, 4, 1], 0)
+    net = _net([3, 8, 8, 1], 0)  # a smaller one is settled before it needs a cut
     ref, _ = _build(net, False)
     r0 = ref.solve(time_limit=60)
     m, nn = _build(net, True)

@@ -92,7 +92,8 @@ impl Master<'_, '_> {
     /// still give a tangent per node: a solve cuts only its last few.
     pub(super) fn gives_away(&self, nodes: usize, bound: f64) -> bool {
         let st = &mut *self.lock();
-        if !st.standing.asked {
+        // Only the tree asks a caller who writes rows.
+        if !st.standing.asked || self.asking.is_some() {
             return false;
         }
         if !bound.is_finite() {
@@ -121,11 +122,13 @@ impl Master<'_, '_> {
     /// Whether the plain solves come before any tree: every term is a function of one linear
     /// form over a finite range. A tangent then holds for that term at every combination of
     /// the others, and a grid of them leaves little to find. Not where a binary switches a
-    /// term off: the tree with its tangents ends those sooner.
+    /// term off: the tree with its tangents ends those sooner. Nor for a caller who writes rows
+    /// ([`crate::caller_cuts`]), whom only the tree asks.
     fn starts_plain(&self) -> bool {
         let c = self.convex;
         let st = &mut *self.lock();
-        !c.integer.is_empty()
+        self.asking.is_none()
+            && !c.integer.is_empty()
             && c.n_atoms() > 0
             && c.n_atoms() <= GRID_ROWS
             && (0..c.n_atoms())

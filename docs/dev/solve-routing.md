@@ -44,10 +44,12 @@ A class steps aside (`_crate_declines`) when
 
 - an option outside `_CRATE_HONOURS` (`time_limit`, `gap_tolerance`, `abs_gap_tolerance`,
   `max_nodes`, `initial_point`, `warm_start`, `debug`, `threads`) differs from its default: it belongs to
-  one of the engines below. That includes `solver=`, `deterministic`, a tuning and `cut_callback`. The
-  classes with a tree (`_CRATE_TREES`: `linear`, `convex`, `logic`, `spatial`) take the other three
-  callbacks, but `lazy_constraints` alone on a MILP goes to `_solve_milp_lazy_native`, which is on the same
-  engine and repairs the points it breaks. A
+  one of the engines below. That includes `solver=`, `deterministic` and a tuning. The
+  classes with a tree (`_CRATE_TREES`: `linear`, `convex`, `logic`, `spatial`) take the four
+  callbacks, but two of them go to a route of their own on a MILP, on the same engine:
+  `lazy_constraints` alone to `_solve_milp_lazy_native`, which repairs the points it breaks, and a
+  `cut_callback` alone that has a `native_milp_spec` (the ReLU separator, #2157) to
+  `_solve_milp_simplex(relu_cuts=...)`, which needs no Python at a node. A
   `gdp_method` of `_CRATE_GDP_METHODS` (`"big-m"`, `"hull"`, `"mbigm"`, `"auto"`) writes the rows of the
   `logic` class and changes nothing for a model without declared logic; any other names an engine below;
 - a `DISCOPT_*` variable of the engine that it stands in for is set, whatever its value (the
@@ -90,6 +92,25 @@ point keeps refuse it as well, as on every engine, but no bound better than its 
 (`Verdict::Doubt`).
 A callback that raises ends the solve with `FeasibilityCallbackError`. LPs and continuous convex models
 with one of the two go to Subtree A (#1500).
+
+`cut_callback` writes rows for the relaxations (`on_cut`, `src/cuts.rs` of the crate; the rounds at a node are
+`caller_cuts.rs` of discopt-core). A search asks at each open node, with the node's point and box in the
+columns of the model as given, and again while the rows move that point: at most 30 rounds at the root and 3
+below it. A row that the solve has is written again wherever a point breaks it, in each of its searches, so
+the caller is asked about a point that keeps all of them. The rows say something about every solution, so they also hold
+for a form of the model that keeps one best solution of each kind (`debug::stands_for`): the columns that
+the form took out are read back from the point. A search in the logarithms of the variables, and one that
+nobody spoke for, are not asked. A linear model with a cutter goes to the tree with node hooks, without
+the presolve in the design of HiGHS, and a convex one starts without the plain start. An empty callback
+leaves a nonconvex search as it is.
+
+No row can be proven. Each one is checked against the points that the solve has verified, and each new point
+against the rows (`CutReport`). A row that leaves one out ends the solve with `CutValidationError`. A model that is
+infeasible with rows and no such point is solved once more without them, for at most 1 s or twice the time so far,
+because a wrong row can also be what leaves no point (`CutsAtNodes::solve`). If that finds no point and
+proves nothing, a warning says that the answer rests on the rows. **With one of the two callbacks above a row may
+take a point that they would refuse**, so such a solve uses only methods that leave out no point from the
+start (`solve_judged`).
 
 The result is checked like one of any other route: the point on the declared model, the bound
 against its objective. `_crate_left_open` says when the engines below go on: after `unknown`; after
@@ -184,7 +205,8 @@ classify_problem(model)                                   [_relax/problem_classi
   │                                   most_fractional | least_fractional | strong), milp_cuts
   │        node_callback ─────────────► _solve_milp_simplex (HiGHS shows no nodes)
   │        lazy_constraints alone ────► LP branch-and-cut (_solve_milp_lazy_native; route "native-milp-lazy")
-  │        incumbent_callback / cut_callback (the first only where the Rust solver of §0
+  │        cut_callback with a native_milp_spec ► _solve_milp_simplex(relu_cuts=...) (#2157)
+  │        incumbent_callback / cut_callback (only where the Rust solver of §0
   │        steps aside), or any of the three with milp_backend="native"
   │                                   ► Subtree A (#748, #1535: no MILP engine screens them).
   │                                   nlp_bb=True + cut_callback raises.

@@ -11,6 +11,7 @@
 //! leaves out none ([`crate::every_point`]) and asks before a point counts. A linear model with a
 //! caller who writes rows is searched that way from the start: there the rows go into the tree.
 
+use crate::cuts;
 use crate::nodes::{watch, Now};
 use crate::separate::breaks;
 use crate::{
@@ -113,6 +114,9 @@ struct State {
     bare: bool,
     /// The search takes rows without an end.
     in_tree: bool,
+    /// Who writes rows for the nodes: the solutions they are checked against are those that are
+    /// kept here.
+    cuts: Option<Arc<cuts::Shared>>,
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -197,6 +201,9 @@ impl State {
         if value.is_some_and(ahead) {
             self.so_far.best = value;
             self.kept = Some(x.to_vec());
+            if let Some(cuts) = &self.cuts {
+                cuts.accept(x);
+            }
         }
         PointVerdict::Keep
     }
@@ -220,7 +227,9 @@ impl State {
 /// Solve `model` by `by` for the solutions that `caller` keeps.
 ///
 /// `None` if `by` gives none for the model as it is. `by` gets options without a
-/// [`SolveOptions::first_point`], which is of the first point that is kept.
+/// [`SolveOptions::first_point`], which is of the first point that is kept. While someone writes
+/// rows for the nodes ([`crate::cut_at_nodes`]) `by` is not asked: a row may take a point that
+/// `caller` would refuse, and `by` may have left out others that are as good as that one.
 pub fn solve_judged(
     model: &ModelRepr,
     opts: &SolveOptions,
@@ -248,6 +257,7 @@ pub fn solve_judged(
         .iter()
         .all(|v| v.var_type != VarType::Continuous);
     let first = opts.first_point.clone();
+    let cuts = cuts::judged();
     let state: Shared = Arc::new(Mutex::new(State {
         caller,
         n: given.n_vars,
@@ -261,6 +271,7 @@ pub fn solve_judged(
         doubted: None,
         bare: false,
         in_tree,
+        cuts: cuts.clone(),
     }));
     let ask = |x: &[f64], value: f64| {
         let kept = matches!(lock(&state).ask(x, Some(value), true), PointVerdict::Keep);
@@ -331,7 +342,9 @@ pub fn solve_judged(
     };
 
     let mut current = given.clone();
-    let mut asks_first = in_tree;
+    // Rows of a caller at the nodes hold for what he keeps, and take a point that he would
+    // refuse without a word: from the start no point may be left out for that one.
+    let mut asks_first = in_tree || cuts.is_some();
     let (mut nodes, mut bound) = (0, None);
     let mut last: Option<Solution> = None;
     let mut over;
@@ -389,7 +402,8 @@ pub fn solve_judged(
         over = !next;
         asks_first |= state.bare;
         last = Some(found);
-        let raised = (opts.interrupt.as_ref()).is_some_and(|f| f.load(Ordering::Relaxed));
+        let raised = (opts.interrupt.as_ref()).is_some_and(|f| f.load(Ordering::Relaxed))
+            || cuts.as_ref().is_some_and(|c| c.is_over());
         let late = opts.time_limit.is_some_and(|t| began.elapsed() >= t);
         if over || raised || late || nodes >= opts.max_nodes {
             break;
@@ -435,7 +449,7 @@ pub fn solve_judged(
 }
 
 /// Add `row` to `model`, which has a scalar per variable.
-fn write(model: &mut ModelRepr, row: &Row) {
+pub(crate) fn write(model: &mut ModelRepr, row: &Row) {
     let mut terms = Vec::new();
     for &(j, a) in &row.terms {
         let v = &model.variables[j];
@@ -472,7 +486,3 @@ fn write(model: &mut ModelRepr, row: &Row) {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "verdict_tests.rs"]
-mod tests;

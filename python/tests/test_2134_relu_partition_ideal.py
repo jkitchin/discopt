@@ -367,14 +367,14 @@ def test_separated_cuts_never_cut_a_feasible_point(sizes):
 
 
 def test_ideal_cuts_through_solve():
-    # big-M LP -0.300 vs MILP -0.083 on this instance: the cuts have work to do.
-    net = _net([2, 6, 1], 0)
+    # The solver's own root cuts leave this one open: the cuts have work to do.
+    net = _net([3, 8, 8, 1], 0)
     ref, _ = _build(net, "relu_bigm", {})
     r0 = ref.solve(time_limit=60)
     m, nn = _build(net, "relu_bigm", {"ideal_cuts": True})
 
-    # Wrapped, the separator is an ordinary Python callback and runs on the
-    # spatial tree, whose witness gate validates every cut. Passed bare, it is
+    # Wrapped, the separator is an ordinary Python callback of the Rust solver's
+    # search, which validates every cut against the points it verifies. Passed bare, it is
     # separated natively in Rust instead (#2157, test_2157_relu_native_cuts.py).
     def cb(ctx, model):
         return nn.cut_callback(ctx, model)
@@ -384,4 +384,6 @@ def test_ideal_cuts_through_solve():
     assert abs(float(r.objective) - float(r0.objective)) <= 1e-5
     assert nn.cut_callback.n_calls > 0
     assert nn.cut_callback.n_cuts > 0
-    assert r.solver_stats["cut_validation/cuts"] == nn.cut_callback.n_cuts
+    # A cut that the solve has already is not counted twice.
+    assert 0 < r.solver_stats["cut_validation/cuts"] <= nn.cut_callback.n_cuts
+    assert r.solver_stats["cut_validation/witness_checks"] > 0

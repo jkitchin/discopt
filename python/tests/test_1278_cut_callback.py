@@ -138,14 +138,13 @@ def test_a_callback_keeps_a_convex_miqp_off_the_engine_without_one(name):
 
 
 def test_an_accepted_cut_reaches_the_pool_the_node_relaxations_use():
-    """The proof that acceptance is not just bookkeeping.
+    """The proof that acceptance is not just bookkeeping, on the Python tree of ``solver="bb"``.
 
-    A bound comparison is the obvious test and is brittle here: this engine
-    already closes these models exactly at the root, so there is no headroom for a
-    valid cut to show up in ``root_bound`` (measured: -3.3333333333333885 with and
-    without the cut). What can be asserted without ambiguity is the structural
-    fact — the cut lands in ``_cut_pool``, which ``_AugmentedEvaluator`` applies at
-    every node, with the coefficients, sense and rhs the callback returned.
+    That tree gives the cut to the local solver and not to the relaxation, so no bound shows
+    it. What can be asserted is that the cut lands in ``_cut_pool``, which
+    ``_AugmentedEvaluator`` applies at every node, as the callback returned it. In the Rust
+    solver, where a default solve goes, the bound rises:
+    ``test_2610_cut_callback.py::test_a_cut_raises_the_bound_of_a_nonconvex_model``.
     """
     from discopt._relax.cutting_planes import CutPool
 
@@ -161,6 +160,7 @@ def test_an_accepted_cut_reaches_the_pool_the_node_relaxations_use():
     try:
         r = m.solve(
             time_limit=60,
+            solver="bb",
             cut_callback=lambda ctx, model: [
                 CutResult(terms=[(x, 1.0), (y, 1.0)], sense="<=", rhs=10.0 / 3.0)
             ],

@@ -36,6 +36,7 @@ use crate::bnb::spatial_propagate::{
 };
 use crate::bnb::spatial_solve::box_centre;
 use crate::bnb::uni_tangent_cuts::{collect_uni_atoms, UniAtom};
+use crate::caller_cuts::{self, Asking};
 use crate::clock::Instant;
 use crate::debug::{At, Fate, Look, Miss, Nothing, Progress, Raw, RawFate, RawRelaxed, Tap};
 use crate::lp::basis::Basis;
@@ -1367,13 +1368,15 @@ pub fn solve_spatial_tree_watched(
     value_fn: Option<&mut IncumbentValueFn<'_>>,
     watch: Option<&mut WatchFn<'_>>,
 ) -> SpatialTreeResult {
-    solve_spatial_tree_recorded(spec, config, opts, hook, None, value_fn, watch, None, None)
+    solve_spatial_tree_recorded(
+        spec, config, opts, hook, None, value_fn, watch, None, None, None,
+    )
 }
 
 /// [`solve_spatial_tree_watched`] that writes its splits and leaves to `record` (#2610). If
 /// that holds the leaves of an earlier search, the root is solved again, for its cuts and
 /// its basis, and then these leaves are open in place of its two children. `region` is
-/// asked before a box is split.
+/// asked before a box is split, and `asking` for rows at each node.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn solve_spatial_tree_recorded(
     spec: &SpatialKernelSpec,
@@ -1385,10 +1388,12 @@ pub(crate) fn solve_spatial_tree_recorded(
     watch: Option<&mut WatchFn<'_>>,
     record: Option<&mut Record>,
     region: Option<&mut RegionFn<'_>>,
+    asking: Option<&Asking>,
 ) -> SpatialTreeResult {
     let mut floor = FloorState::new(None, 0.0);
     solve_tree(
-        spec, config, opts, hook, value_fn, None, lns_hook, None, &mut floor, watch, record, region,
+        spec, config, opts, hook, value_fn, None, lns_hook, None, &mut floor, watch, record,
+        region, asking,
     )
 }
 
@@ -1476,7 +1481,7 @@ pub fn solve_spatial_tree_floored(
     let mut st = FloorState::new(floor_hook, first_after_s);
     let mut res = solve_tree(
         spec, config, opts, hook, value_fn, observer, lns_hook, box_proof, &mut st, None, None,
-        None,
+        None, None,
     );
     // Nothing better than both the floor and the incumbent exists.
     res.bound = res
@@ -1525,6 +1530,7 @@ fn solve_tree(
     mut watch: Option<&mut WatchFn<'_>>,
     mut record: Option<&mut Record>,
     mut region: Option<&mut RegionFn<'_>>,
+    asking: Option<&Asking>,
 ) -> SpatialTreeResult {
     let mut n_lns_hook_calls = 0usize;
     let mut n_lns_hook_improvements = 0usize;
@@ -2283,6 +2289,21 @@ fn solve_tree(
         };
         n_lp_solves += node.n_lp_solves;
         n_node_pivots += node.n_pivots;
+        // Not in the times above, which the search goes by: a caller who writes nothing
+        // leaves it as it is.
+        if let Some(asking) = asking {
+            node_cuts = caller_cut_loop(
+                spec,
+                (&lo, &hi),
+                config,
+                &node_opts,
+                (asking, node_count, parent_bound),
+                &mut node,
+                node_cuts,
+                (&mut n_lp_solves, &mut n_node_pivots),
+                tol_robust_here,
+            );
+        }
         n_warm_starts += usize::from(node.warm_started);
         n_warm_shape_mismatch += usize::from(node.warm_shape_mismatch);
         if let Some(obs) = observer.as_mut() {
@@ -5121,6 +5142,88 @@ fn mip_cut_loop(
     // Every LP solved here is over valid rows, so the best safe bound holds.
     node.bound = best_bound;
     kept
+}
+
+/// Add the rows that the caller writes for this node ([`caller_cuts`]).
+///
+/// They hold at every solution, so each LP here is a relaxation and the best safe bound of them
+/// counts. `node` and the returned cuts are those of the last LP that decided.
+#[allow(clippy::too_many_arguments)]
+fn caller_cut_loop(
+    spec: &SpatialKernelSpec,
+    (lo, hi): (&[f64], &[f64]),
+    config: &SpatialTreeConfig,
+    opts: &SimplexOptions,
+    (asking, number, inherited_bound): (&Asking, usize, f64),
+    node: &mut SpatialNodeResult,
+    inherited: NodeCuts,
+    (n_lp_solves, n_node_pivots): (&mut usize, &mut usize),
+    tol_robust: bool,
+) -> NodeCuts {
+    use crate::lp::basis::BASIC;
+    let rounds = match number {
+        1 => caller_cuts::ROOT_ROUNDS,
+        _ => caller_cuts::NODE_ROUNDS,
+    };
+    let mut best_bound = node.bound;
+    let mut cuts = inherited;
+    let mut idle = 0;
+    for _ in 0..rounds {
+        if node.status != LpStatus::Optimal || crate::clock::over(opts.deadline) {
+            break;
+        }
+        let bound = best_bound.max(inherited_bound);
+        let mut new = asking.rows(&node.x, (lo, hi), bound, number - 1);
+        // One that is there and still broken by a little.
+        new.retain(|r| !cuts.contains(r));
+        if new.is_empty() {
+            break;
+        }
+        let k = new.len();
+        let mut warm = node.basis.clone();
+        let n_total = warm.col_status.len();
+        warm.col_status.extend(std::iter::repeat_n(BASIC, k));
+        warm.basic_vars.extend(n_total..n_total + k);
+        let mut rows = cuts.rows.as_ref().clone();
+        let mut local = cuts.local.as_ref().clone();
+        local.extend(std::iter::repeat_n(false, k));
+        rows.extend(new);
+        let next = solve_spatial_node_tol(
+            spec,
+            lo,
+            hi,
+            false,
+            opts,
+            Some(&warm),
+            &rows,
+            config.node_lp_slack_retry,
+            tol_robust,
+        );
+        *n_lp_solves += next.n_lp_solves;
+        *n_node_pivots += next.n_pivots;
+        let decided = matches!(next.status, LpStatus::Optimal | LpStatus::Infeasible);
+        if !decided {
+            break;
+        }
+        cuts = NodeCuts::new(rows, local);
+        best_bound = best_bound.max(next.bound);
+        let before = node.obj;
+        // The first solve's record of what only it did, as in `separation_loop`.
+        let tightened = std::mem::take(&mut node.tightened);
+        let (ws, wm) = (node.warm_started, node.warm_shape_mismatch);
+        *node = next;
+        node.tightened = tightened;
+        node.warm_started = ws;
+        node.warm_shape_mismatch = wm;
+        if node.status == LpStatus::Infeasible {
+            return cuts;
+        }
+        if !caller_cuts::pays(before, node.obj, &mut idle) {
+            break;
+        }
+    }
+    node.bound = best_bound;
+    cuts
 }
 
 /// `b - A x` over the structural columns of `lp`.

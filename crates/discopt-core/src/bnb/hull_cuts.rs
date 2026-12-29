@@ -42,7 +42,7 @@ const FEAS_TOL: f64 = 1e-6;
 const INF: f64 = 1e20;
 
 /// `terms x <= rhs`, valid for every integer point.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct HullRow {
     pub terms: Vec<(usize, f64)>,
     pub rhs: f64,

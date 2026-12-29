@@ -1,0 +1,593 @@
+//! [`cut_at_nodes`](crate::cut_at_nodes) against the enumeration of small models.
+
+use crate::nodes_tests::whole;
+use crate::verdict_tests::{best, opts, rule, sign, Random};
+use crate::{
+    cut_at_nodes, solve, solve_judged, Caller, CutNode, CutReport, Expr, Model, Row, SolveOptions,
+    SolveStatus, Var, Verdict,
+};
+use discopt_core::bnb::point_check::PointCheck;
+use discopt_core::bnb::spatial_solve::Solution;
+use discopt_core::expr::{ModelRepr, ObjectiveSense, VarType};
+use std::sync::{Arc, Mutex};
+
+const INF: f64 = f64::INFINITY;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kind {
+    Linear,
+    /// Products of the integers.
+    Quadratic,
+    /// A sum of squares.
+    Convex,
+}
+
+const KINDS: [Kind; 3] = [Kind::Linear, Kind::Quadratic, Kind::Convex];
+
+/// Knapsack rows over ten or more 0/1 variables, large enough for a tree, and `y` in `[0, 2]` with a
+/// linear term.
+fn random(r: &mut Random, kind: Kind, with_y: bool) -> (ModelRepr, Vec<Vec<f64>>) {
+    let mut m = Model::new();
+    let (n, n_rows) = if kind == Kind::Linear {
+        (14, 5)
+    } else {
+        (10, 3)
+    };
+    let x: Vec<Var> = (0..n)
+        .map(|_| m.add_var(VarType::Integer, 0.0, 1.0).unwrap())
+        .collect();
+    let (kind_of_y, most) = match with_y {
+        true => (VarType::Continuous, 2.0),
+        false => (VarType::Integer, 0.0),
+    };
+    let y = m.add_var(kind_of_y, 0.0, most).unwrap();
+    let mut goal: Expr = x.iter().map(|&x| -r.within(5, 40) * x).sum();
+    goal += r.within(-9, 9) * y;
+    let mut rows = Vec::new();
+    for _ in 0..n_rows {
+        let a: Vec<f64> = (0..n).map(|_| r.within(5, 40)).collect();
+        let row: Expr = x.iter().zip(&a).map(|(&x, &a)| a * x).sum();
+        let most = (a.iter().sum::<f64>() * 0.45).floor() + 0.5;
+        let of_y = r.within(1, 9);
+        m.add_constraint(-INF, row + of_y * y, most).unwrap();
+        rows.push([a, vec![of_y, most]].concat());
+    }
+    match kind {
+        Kind::Linear => {}
+        Kind::Quadratic => {
+            for i in 0..10 {
+                goal += r.within(-15, 15) * x[i] * x[(i + 1 + r.below(8) as usize) % 10];
+            }
+        }
+        Kind::Convex => {
+            for k in 0..3 {
+                goal += (x[k] + x[k + 3] - r.within(0, 9) * x[k + 6] + y).pow(2.0);
+            }
+        }
+    }
+    let up = kind != Kind::Convex && r.below(2) == 0;
+    let (sense, goal) = match up {
+        true => (ObjectiveSense::Maximize, -1.0 * goal),
+        false => (ObjectiveSense::Minimize, goal),
+    };
+    m.set_objective(sense, goal).unwrap();
+    let m = whole(&m);
+    let all = corners(&m, &rows);
+    (m, all)
+}
+
+/// `solve` with a caller who writes the rows that `f` has for a node, and where he was asked.
+fn cut(
+    m: &ModelRepr,
+    opts: &SolveOptions,
+    mut f: impl FnMut(&CutNode) -> Vec<Row> + Send + 'static,
+) -> (Solution, CutReport, Vec<CutNode>) {
+    let seen: Arc<Mutex<Vec<CutNode>>> = Arc::default();
+    let to = Arc::clone(&seen);
+    let cutting = cut_at_nodes(m, opts, move |at| {
+        to.lock().unwrap().push(at.clone());
+        f(at)
+    });
+    let found = cutting.solve(opts, |s| s, |opts| solve(m, opts).map(Some));
+    let found = found.unwrap().unwrap();
+    let report = cutting.report();
+    drop(cutting);
+    let seen = std::mem::take(&mut *seen.lock().unwrap());
+    (found, report, seen)
+}
+
+/// For each choice of the integers the ends of what `y` may be, where a linear function is
+/// greatest at one of them, and the best `y`.
+fn corners(m: &ModelRepr, rows: &[Vec<f64>]) -> Vec<Vec<f64>> {
+    let mut check = PointCheck::new(m).unwrap();
+    let mut all = Vec::new();
+    let n = m.n_vars - 1;
+    for k in 0..1 << n {
+        let x: Vec<f64> = (0..n).map(|i| f64::from(k >> i & 1)).collect();
+        let left = |row: &Vec<f64>| row[n + 1] - x.iter().zip(row).map(|(x, a)| x * a).sum::<f64>();
+        let high = rows
+            .iter()
+            .map(|row| left(row) / row[n])
+            .fold(m.variables[n].ub[0], f64::min);
+        if high < 0.0 {
+            continue;
+        }
+        // The objective is quadratic in `y`.
+        let at = |y: f64| [&x[..], &[y]].concat();
+        let mut value = |y: f64| check.check(&at(y)).unwrap().objective;
+        let (v0, v1, v2) = (value(0.0), value(0.5 * high), value(high));
+        let (bend, slope) = (2.0 * (v0 - 2.0 * v1 + v2), 4.0 * v1 - 3.0 * v0 - v2);
+        all.extend([at(0.0), at(high)]);
+        let stands = -slope / (2.0 * bend);
+        if bend > 1e-6 && stands > 0.0 && stands < 1.0 {
+            all.push(at(stands * high));
+        }
+    }
+    all
+}
+
+/// A row that all of `points` keep and `x` breaks, if a few steps towards the point of their
+/// hull that is nearest to `x` lead to one.
+fn separates(points: &[Vec<f64>], x: &[f64]) -> Option<Row> {
+    let dot = |a: &[f64], b: &[f64]| -> f64 { a.iter().zip(b).map(|(a, b)| a * b).sum() };
+    let less = |a: &[f64], b: &[f64]| -> Vec<f64> { a.iter().zip(b).map(|(a, b)| a - b).collect() };
+    let mut near = points.first()?.clone();
+    for _ in 0..100 {
+        let a = less(x, &near);
+        let far = points.iter().map(|p| (dot(&a, p), p));
+        let (most, p) = far.max_by(|a, b| a.0.total_cmp(&b.0))?;
+        if dot(&a, x) > most + 1e-3 {
+            return Some(Row {
+                terms: a.iter().copied().enumerate().collect(),
+                lower: -INF,
+                upper: most,
+            });
+        }
+        let way = less(p, &near);
+        let step = (dot(&a, &way) / dot(&way, &way).max(1e-12)).clamp(0.0, 1.0);
+        near.iter_mut().zip(&way).for_each(|(v, w)| *v += step * w);
+    }
+    None
+}
+
+#[test]
+fn rows_that_hold_change_no_optimum_and_save_nodes() {
+    let (mut saved, mut cuts, mut asked) = ([0i64; 3], [0; 3], [0; 3]);
+    for (k, kind) in KINDS.into_iter().enumerate() {
+        for seed in 1..=30 {
+            let (m, all) = random(&mut Random(seed * 7919 + k as u64), kind, true);
+            let truth = best(&m, &all, |_| true).unwrap();
+            let own = SolveOptions {
+                threads: if seed % 3 == 0 { 4 } else { 1 },
+                ..opts()
+            };
+            let plain = cut(&m, &own, |_| Vec::new()).0;
+            let write = move |at: &CutNode| separates(&all, &at.x).into_iter().collect();
+            let (found, report, seen) = cut(&m, &own, write);
+            let what = format!("{kind:?} {seed} {truth:?} {found:?} {report:?}");
+            assert!(report.excluded.is_none(), "{what}");
+            assert_eq!(found.status, SolveStatus::Optimal, "{what}");
+            let miss = (found.objective.unwrap() - truth).abs();
+            assert!(miss <= 1e-6 * truth.abs().max(1.0), "{what}");
+            told_the_truth(&m, &seen, truth, &what);
+            assert_eq!(report.asked, seen.len());
+            saved[k] += plain.nodes as i64 - found.nodes as i64;
+            cuts[k] += report.rows;
+            asked[k] += report.asked;
+        }
+    }
+    println!("{KINDS:?}: {asked:?} asked, {cuts:?} rows, {saved:?} nodes saved");
+    assert!(cuts.iter().all(|c| *c > 50), "{cuts:?}");
+    assert!(saved.iter().all(|s| *s > 0), "{saved:?}");
+}
+
+/// What a caller is told of a node is true of the model as given.
+fn told_the_truth(m: &ModelRepr, seen: &[CutNode], v: f64, what: &str) {
+    let sign = sign(m);
+    let room = |v: f64| 1e-6 * v.abs().max(1.0);
+    let mut last = 0;
+    for at in seen {
+        assert!(at.nodes >= last, "{what}");
+        last = at.nodes;
+        assert_eq!(at.x.len(), m.n_vars);
+        for (j, v) in m.variables.iter().enumerate() {
+            assert!(v.lb[0] <= at.lower[j], "{what}: {at:?}");
+            assert!(at.lower[j] <= at.x[j] && at.x[j] <= at.upper[j], "{what}");
+            assert!(at.upper[j] <= v.ub[0], "{what}: {at:?}");
+        }
+        if let Some(b) = at.bound {
+            assert!(sign * b <= sign * v + room(v), "{what}: {at:?}");
+        }
+        if let Some(b) = at.best {
+            assert!(sign * b >= sign * v - room(v), "{what}: {at:?}");
+        }
+        if let (0, Some(b)) = (at.node, at.node_bound) {
+            assert!(sign * b <= sign * v + room(v), "{what}: {at:?}");
+        }
+    }
+}
+
+/// The most that `x + y` can be where `x y (x + y) <= 2` in `[0, 3]`: it is met at an end.
+fn most_of_two() -> f64 {
+    3.0 + ((35.0f64 / 3.0).sqrt() - 3.0) / 2.0
+}
+
+/// `x y (x + y) <= 2` in `[0, 3]` for the neighbours in a ring of nine. `shift` writes every
+/// other `x` as `shift - x'`.
+fn hyperbolas(shift: Option<f64>) -> ModelRepr {
+    let mut m = Model::new();
+    let x: Vec<Expr> = (0..9)
+        .map(|k| match shift.filter(|_| k % 2 == 1) {
+            Some(s) => s - m.add_var(VarType::Continuous, s - 3.0, s).unwrap(),
+            None => Expr::from(m.add_var(VarType::Continuous, 0.0, 3.0).unwrap()),
+        })
+        .collect();
+    for k in 0..9 {
+        let (a, b) = (x[k].clone(), x[(k + 1) % 9].clone());
+        m.add_constraint(-INF, a.clone() * b.clone() * (a + b), 2.0)
+            .unwrap();
+    }
+    let goal = (0..9)
+        .map(|k| (1.0 + 0.1 * k as f64) * x[k].clone())
+        .sum::<Expr>();
+    m.set_objective(ObjectiveSense::Maximize, goal).unwrap();
+    whole(&m)
+}
+
+/// `x + y <= ` [`most_of_two`] for the neighbours.
+fn facets(shift: Option<f64>) -> Vec<Row> {
+    let term = |k: usize| match shift.filter(|_| k % 2 == 1) {
+        Some(s) => (-1.0, s),
+        None => (1.0, 0.0),
+    };
+    (0..9)
+        .map(|k| {
+            let next = (k + 1) % 9;
+            let ((a, p), (b, q)) = (term(k), term(next));
+            Row {
+                terms: vec![(k, a), (next, b)],
+                lower: -INF,
+                upper: most_of_two() - p - q,
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn a_row_raises_the_bound_of_a_nonconvex_model() {
+    for shift in [None, Some(7.0)] {
+        let m = hyperbolas(shift);
+        let plain = solve(&m, &opts()).unwrap();
+        // One who has nothing to say changes nothing.
+        let (same, report, seen) = cut(&m, &opts(), |_| Vec::new());
+        assert!(report.asked > 10 && report.rows == 0, "{report:?}");
+        let all = |s: &Solution| {
+            (
+                s.status,
+                s.objective,
+                s.bound,
+                s.root_bound,
+                s.nodes,
+                s.x.clone(),
+            )
+        };
+        assert_eq!(all(&plain), all(&same));
+        told_the_truth(&m, &seen, plain.objective.unwrap(), "hyperbolas");
+
+        let rows = facets(shift);
+        let (found, report, seen) = cut(&m, &opts(), move |_| rows.clone());
+        println!("{shift:?}: {plain:?}\n{found:?}\n{report:?}");
+        assert_eq!(report.rows, 9, "a row is counted once");
+        assert!(report.checks > 0 && report.unchecked == 0 && report.excluded.is_none());
+        assert_eq!(found.status, SolveStatus::Optimal);
+        let miss = (found.objective.unwrap() - plain.objective.unwrap()).abs();
+        assert!(miss < 1e-5, "{found:?}");
+        assert!(found.root_bound.unwrap() < plain.root_bound.unwrap() - 0.1);
+        assert!(found.nodes < plain.nodes);
+        told_the_truth(&m, &seen, plain.objective.unwrap(), "hyperbolas");
+    }
+}
+
+#[test]
+fn a_row_that_leaves_out_a_solution_ends_the_solve() {
+    // Before and after a solution is known, and one of an integer model.
+    let m = hyperbolas(None);
+    let wrong = |upper| Row {
+        terms: (0..9).map(|j| (j, 1.0)).collect(),
+        lower: -INF,
+        upper,
+    };
+    for after in [0, 4, 9] {
+        let mut asked = 0;
+        let (_, report, _) = cut(&m, &opts(), move |_| {
+            asked += 1;
+            (asked > after).then(|| wrong(6.0)).into_iter().collect()
+        });
+        let out = report.excluded.as_ref().expect("the best sum is over 12");
+        assert_eq!(out.row, wrong(6.0));
+        assert!(out.x.iter().sum::<f64>() > 6.0 && out.by > 0.1, "{out:?}");
+        let mut check = PointCheck::new(&m).unwrap();
+        assert!(check.check(&out.x).is_ok());
+        assert_eq!(report.asked, after + 1, "nothing is asked any more");
+    }
+    let mut caught = 0;
+    for (k, kind) in KINDS.into_iter().enumerate() {
+        for seed in 1..=15 {
+            let (m, all) = random(&mut Random(seed * 7919 + k as u64), kind, true);
+            let truth = best(&m, &all, |_| true).unwrap();
+            // Half of the choices of the integers are gone.
+            let (found, report, _) = cut(&m, &opts(), |_| {
+                let terms = vec![(0, 1.0), (1, 1.0), (2, 1.0), (3, 1.0)];
+                let row = |lower, upper| Row {
+                    terms: terms.clone(),
+                    lower,
+                    upper,
+                };
+                vec![row(0.0, 1.0)]
+            });
+            let right = (found.objective).is_some_and(|v| (v - truth).abs() <= 1e-6 * truth.abs());
+            let out = report.excluded.as_ref();
+            assert!(right || out.is_some() || report.rows > 0, "{found:?}");
+            if let Some(out) = out {
+                let mut check = PointCheck::new(&m).unwrap();
+                assert!(check.check(&out.x).is_ok());
+                assert!(out.x[..4].iter().sum::<f64>() > 1.5);
+                caught += 1;
+            }
+        }
+    }
+    println!("{caught} caught");
+    assert!(caught > 5, "{caught}");
+}
+
+/// Ten or eleven 0/1 variables that are all alike.
+fn alike(kind: Kind) -> (ModelRepr, Vec<Vec<f64>>) {
+    let mut m = Model::new();
+    let x: Vec<Var> = (0..11)
+        .map(|_| m.add_var(VarType::Integer, 0.0, 1.0).unwrap())
+        .collect();
+    let all: Expr = x.iter().map(|&x| 1.0 * x).sum();
+    m.add_constraint(-INF, 3.0 * all.clone(), 20.0).unwrap();
+    let mut goal = -5.0 * all.clone();
+    match kind {
+        Kind::Linear => {}
+        Kind::Quadratic => {
+            for i in 0..11 {
+                (0..i).for_each(|j| goal += 0.7 * x[i] * x[j]);
+            }
+        }
+        Kind::Convex => goal += (all - 5.3).pow(2.0),
+    }
+    m.set_objective(ObjectiveSense::Minimize, goal).unwrap();
+    let m = whole(&m);
+    let mut check = PointCheck::new(&m).unwrap();
+    let points = (0..1 << 11).map(|k| (0..11).map(|i| f64::from(k >> i & 1)).collect());
+    let points = points
+        .filter(|x: &Vec<f64>| check.check(x).is_ok())
+        .collect();
+    (m, points)
+}
+
+#[test]
+fn a_solution_is_what_the_caller_keeps() {
+    let (mut refused, mut rows) = (0, 0);
+    for (k, kind) in KINDS.into_iter().enumerate() {
+        for seed in 1..=15 {
+            // Of points that are all as good the solve has to leave the one that is kept: the
+            // rows take the others without a word to the judge.
+            let (m, all) = match seed % 3 {
+                0 => alike(kind),
+                _ => random(&mut Random(seed * 104_729 + k as u64), kind, false),
+            };
+            let n = m.n_vars.min(10) + usize::from(kind == Kind::Linear);
+            let few = seed % 3 == 0;
+            let keeps = move |x: &[f64]| rule(seed, &x[..n]) && !(few && x[0] + 2.0 * x[1] != 2.0);
+            let truth = best(&m, &all, keeps).unwrap();
+            // Rows that hold for the points that are kept, not for all of the model.
+            let kept: Vec<_> = all.into_iter().filter(|x| keeps(x)).collect();
+            let cutting = cut_at_nodes(&m, &opts(), move |at| {
+                separates(&kept, &at.x).into_iter().collect()
+            });
+            let caller = Caller {
+                judge: Box::new(move |_, x| match keeps(x) {
+                    true => Verdict::Keep,
+                    false => Verdict::Refuse,
+                }),
+                writes_rows: false,
+                on_node: None,
+            };
+            let found = solve_judged(&m, &opts(), caller, |m, o| solve(m, o).map(Some));
+            let (found, report) = (found.unwrap().unwrap(), cutting.report());
+            let what = format!("{kind:?} {seed} {truth} {found:?} {report:?}");
+            assert!(report.excluded.is_none(), "{what}");
+            assert_eq!(found.solution.status, SolveStatus::Optimal, "{what}");
+            let miss = (found.solution.objective.unwrap() - truth).abs();
+            assert!(miss <= 1e-6 * truth.abs().max(1.0), "{what}");
+            refused += found.refused;
+            rows += report.rows;
+        }
+    }
+    println!("{refused} refused, {rows} rows");
+    assert!(refused > 100 && rows > 100, "{refused} {rows}");
+}
+
+#[test]
+fn a_row_reaches_a_search_that_has_other_columns() {
+    // The ring with `u = -2 x` for each of its variables, whose rows are written in `u`. The
+    // search is of a model without half of the columns.
+    let mut m = Model::new();
+    let x: Vec<Var> = (0..9)
+        .map(|_| m.add_var(VarType::Continuous, 0.0, 3.0).unwrap())
+        .collect();
+    let mut goal = Expr::from(0.0);
+    for k in 0..9 {
+        let u = m.add_var(VarType::Continuous, -INF, INF).unwrap();
+        m.add_constraint(0.0, u + 2.0 * x[k], 0.0).unwrap();
+        let (a, b) = (x[k], x[(k + 1) % 9]);
+        m.add_constraint(-INF, a * b * (a + b), 2.0).unwrap();
+        goal += (1.0 + 0.1 * k as f64) * x[k];
+    }
+    m.set_objective(ObjectiveSense::Maximize, goal).unwrap();
+    let m = whole(&m);
+    let plain = solve(&m, &opts()).unwrap();
+    let (found, report, seen) = cut(&m, &opts(), |_| {
+        let row = |k: usize| Row {
+            terms: vec![(9 + k, 1.0), (9 + (k + 1) % 9, 1.0)],
+            lower: -2.0 * most_of_two(),
+            upper: INF,
+        };
+        (0..9).map(row).collect()
+    });
+    println!("{plain:?}\n{found:?}\n{report:?}");
+    assert!(report.excluded.is_none() && report.checks > 0, "{report:?}");
+    let miss = (found.objective.unwrap() - plain.objective.unwrap()).abs();
+    assert!(miss < 1e-5, "{found:?}");
+    assert!(found.root_bound.unwrap() < plain.root_bound.unwrap() - 1.0);
+    told_the_truth(&m, &seen, plain.objective.unwrap(), "in other columns");
+    assert!(seen.len() > 5);
+    for at in &seen {
+        for k in 0..9 {
+            assert!((at.x[9 + k] + 2.0 * at.x[k]).abs() < 1e-6, "{at:?}");
+            // An interval turns with the sign.
+            assert!((at.lower[9 + k] + 2.0 * at.upper[k]).abs() < 1e-6, "{at:?}");
+        }
+    }
+}
+
+#[test]
+fn a_search_in_logarithms_asks_nobody() {
+    let mut m = Model::new();
+    let [x, y] = [0; 2].map(|_| m.add_var(VarType::Continuous, 0.5, 9.0).unwrap());
+    m.add_constraint(1.0, x * y, INF).unwrap();
+    m.add_constraint(-INF, x * x * y / 4.0 + 1.0 / y, 3.0)
+        .unwrap();
+    m.set_objective(ObjectiveSense::Minimize, x * y * y + 1.0 / x)
+        .unwrap();
+    let mut own = opts();
+    own.extra.log_space = true;
+    // A row that would leave out every solution if it were taken.
+    let wrong = |_: &CutNode| {
+        let terms = vec![(0, 1.0)];
+        vec![Row {
+            terms,
+            lower: -INF,
+            upper: 0.6,
+        }]
+    };
+    let (found, report, _) = cut(&whole(&m), &own, wrong);
+    let plain = solve(&whole(&m), &own).unwrap();
+    assert_eq!(report, CutReport::default(), "{found:?}");
+    assert_eq!(found.objective, plain.objective);
+}
+
+#[test]
+fn that_nothing_is_left_is_not_proved_by_rows_alone() {
+    let (mut caught, mut confirmed) = (0, 0);
+    for seed in 1..=12 {
+        // Two equalities that a search has to look for a point of. `shift` leaves none, by the
+        // parity of all of the coefficients.
+        for shift in [0.0, 1.0] {
+            let mut r = Random(seed * 6151);
+            let mut m = Model::new();
+            let x: Vec<Var> = (0..16)
+                .map(|_| m.add_var(VarType::Integer, 0.0, 1.0).unwrap())
+                .collect();
+            let point: Vec<f64> = (0..16).map(|_| r.within(0, 1)).collect();
+            for _ in 0..2 {
+                let a: Vec<f64> = (0..16).map(|_| 2.0 * r.within(150, 1500)).collect();
+                let side = a.iter().zip(&point).map(|(a, p)| a * p).sum::<f64>() + shift;
+                let row: Expr = x.iter().zip(&a).map(|(&x, &a)| a * x).sum();
+                m.add_constraint(side, row, side).unwrap();
+            }
+            let goal: Expr = x.iter().map(|&x| r.within(1, 9) * x).sum();
+            m.set_objective(ObjectiveSense::Maximize, goal).unwrap();
+            // More than there are.
+            let (found, report, _) = cut(&whole(&m), &opts(), |_| {
+                let terms = (0..16).map(|j| (j, 1.0)).collect();
+                vec![Row {
+                    terms,
+                    lower: 17.0,
+                    upper: INF,
+                }]
+            });
+            let what = format!("{seed} {shift} {found:?} {report:?}");
+            if shift == 1.0 {
+                assert_eq!(found.status, SolveStatus::Infeasible, "{what}");
+                assert!(report.rows == 0 || report.confirmed, "{what}");
+                confirmed += usize::from(report.confirmed);
+            } else if report.rows > 0 {
+                assert!(report.excluded.is_some(), "{what}");
+                caught += 1;
+            }
+        }
+    }
+    println!("{caught} caught, {confirmed} confirmed");
+    assert!(caught > 5, "{caught}");
+}
+
+/// The box is the same with all signs changed, and so is the model: half of it would do. The
+/// caller keeps the other half, and his rows say so before a point is refused.
+#[test]
+fn rows_for_what_is_kept_leave_the_other_half_of_a_box() {
+    let mut told = 0;
+    let n = 3;
+    for of in 0..n {
+        for side in [-1.0, 1.0] {
+            let mut m = Model::new();
+            let x: Vec<Var> = (0..n)
+                .map(|_| m.add_var(VarType::Continuous, -2.0, 2.0).unwrap())
+                .collect();
+            let mut goal = Expr::from(0.0);
+            for i in 0..n {
+                for j in 0..i {
+                    goal += (1.0 + 0.2 * (i * j) as f64) * x[i] * x[j];
+                }
+                goal -= 0.1 * (1.0 + i as f64) * x[i] * x[i];
+            }
+            m.add_constraint(1.0, x.iter().map(|x| *x * *x).sum::<Expr>(), 7.0)
+                .unwrap();
+            m.set_objective(ObjectiveSense::Minimize, goal).unwrap();
+            let m = whole(&m);
+            let rows = move || -> Vec<Row> {
+                let row = |j| Row {
+                    terms: vec![(j, side)],
+                    lower: 0.0,
+                    upper: INF,
+                };
+                vec![row(of)]
+            };
+            let truth = {
+                let mut full = m.clone();
+                let row = &rows()[0];
+                crate::verdict::write(&mut full, row);
+                solve(&full, &opts()).unwrap()
+            };
+            let first = Arc::new(Mutex::new(None));
+            let to = Arc::clone(&first);
+            let cutting = cut_at_nodes(&m, &opts(), move |at| {
+                to.lock().unwrap().get_or_insert_with(|| at.clone());
+                rows()
+            });
+            let caller = Caller {
+                judge: Box::new(move |_, x| match side * x[of] >= -1e-9 {
+                    true => Verdict::Keep,
+                    false => Verdict::Refuse,
+                }),
+                writes_rows: false,
+                on_node: None,
+            };
+            let found = solve_judged(&m, &opts(), caller, |m, o| solve(m, o).map(Some));
+            let found = found.unwrap().unwrap();
+            let report = cutting.report();
+            let what = format!("{of} {side} {:?} {found:?} {report:?}", truth.objective);
+            assert_eq!(found.solution.status, SolveStatus::Optimal, "{what}");
+            let miss = found.solution.objective.unwrap() - truth.objective.unwrap();
+            assert!(miss.abs() < 1e-5, "{what}");
+            told += report.rows;
+            let first = first.lock().unwrap().take().unwrap();
+            let both = |(l, u): (&f64, &f64)| *l < 0.0 && *u > 0.0;
+            assert!(first.lower.iter().zip(&first.upper).all(both), "{first:?}");
+        }
+    }
+    assert_eq!(told, 6);
+}
