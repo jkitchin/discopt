@@ -13,16 +13,18 @@
 //!
 //! See [`discopt_core::caller_cuts`] for the searches.
 
+use crate::cut_proofs;
 use crate::nodes::{watch, Now, Watching};
 use crate::separate::CUT_TOL;
 use crate::{BuildRefusal, Row, Solution, SolveOptions, SolveStatus};
 use discopt_core::bnb::in_tree_presolve::one_per_scalar;
-use discopt_core::bnb::point_check::{CheckedPoint, PointCheck};
+use discopt_core::bnb::point_check::{CheckedPoint, PointCheck, Settled};
 use discopt_core::bnb::spatial_kernel::FixedRow;
 use discopt_core::caller_cuts::{self, Cutter, Cutting, Place};
 use discopt_core::clock::{self, Instant, Stoppable};
+use discopt_core::debug;
 use discopt_core::expr::ModelRepr;
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -37,6 +39,10 @@ const ROWS_PER_ROUND: usize = 200;
 /// it by much more than that: with `x^2 <= 0` within 1e-6, `x <= 0` is 1e-3 away. So a row
 /// leaves a point out only if it misses it by more than this many times its excess.
 const MAGNIFIED: f64 = 1e4;
+/// The time for the look at the rows after a solve, as a part of what the solve took, and the
+/// least there is.
+const LOOK_SHARE: f64 = 0.25;
+const LEAST_LOOK: Duration = Duration::from_millis(500);
 
 /// Where a solve asks for rows, in the variables and the units of the model as given.
 #[derive(Clone, Debug, PartialEq)]
@@ -81,9 +87,12 @@ pub struct CutReport {
     pub checks: usize,
     /// Rows that were never compared with one.
     pub unchecked: usize,
-    /// That the model has no solution was proved without the rows as well
-    /// ([`CutsAtNodes::solve`]).
-    pub confirmed: bool,
+    /// Rows that a search was given and that the answer does not rest on: it was proved without
+    /// them that no better solution breaks one ([`CutsAtNodes::solve`]).
+    pub proved: usize,
+    /// The others that a search was given. The bound, or that there is no solution, is worth as
+    /// much as they are.
+    pub unproved: usize,
     /// The row that ended the solve. The answer is worth nothing then.
     pub excluded: Option<Excluded>,
 }
@@ -102,48 +111,72 @@ pub struct CutsAtNodes<'m> {
 }
 
 impl CutsAtNodes<'_> {
-    /// `by`, a solve of the model with these options, and once more without the rows if it says
-    /// that there is no solution and no row was compared with one: a row with the wrong sign
-    /// leaves nothing over, and then no search finds the solution that shows it. The second try
-    /// takes at most twice the time of the first, or a second, of what is left. If it proves the
-    /// same or finds a point, its answer counts; if not, that of the first does, and is as good
-    /// as the rows are.
+    /// `by`, a solve of the model with these options, and a look at what its answer owes to the
+    /// rows. For each row that a search was given it is asked whether a better solution than the
+    /// answer breaks it, by `other`, which solves another model for its solutions. A solution ends
+    /// the solve like one that a search finds, and none proves that the answer holds without the row
+    /// ([`CutReport::proved`]). This takes a quarter of the time of `by` or half a second at most,
+    /// and nothing past the time limit.
+    ///
+    /// If `by` says that there is no solution, it is asked once more without the rows before: a
+    /// row with the wrong sign leaves nothing over. If it proves the same then or finds a point,
+    /// that answer counts.
     pub fn solve<T>(
         &self,
         opts: &SolveOptions,
         solution: impl Fn(&T) -> &Solution,
         by: impl Fn(&SolveOptions) -> Result<Option<T>, BuildRefusal>,
+        other: impl Fn(&ModelRepr, &SolveOptions) -> Option<Solution>,
     ) -> Result<Option<T>, BuildRefusal> {
         let began = Instant::now();
-        let first = by(opts)?;
-        let empty = |t: &T| solution(t).status == SolveStatus::Infeasible;
-        let report = self.report();
-        if report.rows == 0 || report.checks > 0 || !first.as_ref().is_some_and(empty) {
-            return Ok(first);
-        }
+        let Some(first) = by(opts)? else {
+            return Ok(None);
+        };
         let took = began.elapsed();
-        let left = opts.time_limit.map(|t| t.saturating_sub(took));
-        let most = (2 * took).max(Duration::from_secs(1));
-        let again = SolveOptions {
-            time_limit: Some(left.map_or(most, |t| t.min(most))),
-            ..opts.clone()
-        };
+        let left =
+            || (opts.time_limit).map_or(Duration::MAX, |t| t.saturating_sub(began.elapsed()));
+        let report = self.report();
+        if report.unproved == 0 || report.excluded.is_some() {
+            return Ok(Some(first));
+        }
         let _nobody = caller_cuts::cut_by(None);
-        let Some(second) = by(&again)? else {
-            return Ok(first);
-        };
-        let proves = empty(&second);
-        self.shared.lock().report.confirmed = proves;
-        let counts = proves || solution(&second).x.is_some();
-        Ok(if counts { Some(second) } else { first })
+        let empty = |t: &T| solution(t).status == SolveStatus::Infeasible;
+        if empty(&first) {
+            let again = SolveOptions {
+                time_limit: Some(left().min((2 * took).max(Duration::from_secs(1)))),
+                ..opts.clone()
+            };
+            if let Some(second) = by(&again)? {
+                if empty(&second) || solution(&second).x.is_some() {
+                    self.shared.all_proved();
+                    return Ok(Some(second));
+                }
+            }
+        }
+        let _current = Current(CURRENT.replace(None));
+        let _unheard = debug::listen_to_none();
+        let most = left().min(took.mul_f64(LOOK_SHARE).max(LEAST_LOOK));
+        cut_proofs::prove(&self.shared, solution(&first), opts, most, other);
+        if let Some(log) = &opts.log {
+            let CutReport {
+                proved, unproved, ..
+            } = self.report();
+            let all = proved + unproved;
+            log.line(&format!(
+                "rows of the caller: the answer holds without {proved} of {all}"
+            ));
+        }
+        Ok(Some(first))
     }
 
     /// What became of the rows so far.
     pub fn report(&self) -> CutReport {
         let state = self.shared.lock();
-        let unchecked = state.rows.iter().filter(|r| r.checks == 0).count();
+        let count = |of: fn(&Kept) -> bool| state.rows.iter().filter(|r| of(r)).count();
         CutReport {
-            unchecked: state.gone_unchecked + unchecked,
+            unchecked: state.gone_unchecked + count(|r| r.checks == 0),
+            proved: count(|r| r.given && r.proved),
+            unproved: state.gone_given + count(|r| r.given && !r.proved),
             ..state.report.clone()
         }
     }
@@ -182,6 +215,7 @@ pub fn cut_at_nodes<'m>(
         best: None,
         report: CutReport::default(),
         gone_unchecked: 0,
+        gone_given: 0,
     })));
     let hears = Arc::clone(&shared);
     let watching = watch(model, opts, move |now| {
@@ -247,7 +281,7 @@ struct State {
     rows: Vec<Kept>,
     known: HashSet<Vec<u64>>,
     /// Solutions of the model.
-    points: Vec<CheckedPoint>,
+    points: Vec<Seen>,
     judged: bool,
     /// The number of the first node of the search in hand, and the greatest of any so far.
     begun: usize,
@@ -258,17 +292,56 @@ struct State {
     report: CutReport,
     /// Rows that are not kept any more and were never checked.
     gone_unchecked: usize,
+    /// Rows that are not kept any more and that a search was given.
+    gone_given: usize,
+}
+
+/// A solution of the model.
+struct Seen {
+    point: CheckedPoint,
+    /// What it stands for, once somebody asked.
+    settled: OnceCell<Option<Settled>>,
+}
+
+impl Seen {
+    fn new(p: &CheckedPoint) -> Self {
+        let (point, settled) = (p.clone(), OnceCell::new());
+        Seen { point, settled }
+    }
+
+    /// By how much `row` leaves it out, and a point that shows it. It may miss the rows of
+    /// `model` by a tolerance, and with that miss a row that every solution keeps by much more
+    /// where the solutions have no width: `(x - y)^2 <= 0` passes at `x - y = 1e-4`, and `x <= y`
+    /// holds. So what counts is the solution that is next to it.
+    fn is_left_out(&self, row: &Kept, m: &ModelRepr, switched: bool) -> Option<(f64, Vec<f64>)> {
+        let by = row.leaves_out(&self.point, 0.0)?;
+        if self.point.excess <= 0.0 {
+            return Some((by, self.point.x.clone()));
+        }
+        let settled = self.settled.get_or_init(|| {
+            let check = PointCheck::new(m).ok()?;
+            check.switched(switched).settled(&self.point)
+        });
+        match settled {
+            Some(s) => Some((row.leaves_out(&s.point, s.off)?, s.point.x.clone())),
+            None => Some((by, self.point.x.clone())),
+        }
+    }
 }
 
 /// `terms x <= rhs`, one side of a row.
-struct Kept {
-    terms: Vec<(usize, f64)>,
-    rhs: f64,
+#[derive(Clone)]
+pub(crate) struct Kept {
+    pub(crate) terms: Vec<(usize, f64)>,
+    pub(crate) rhs: f64,
     /// The row as it was written.
     row: Row,
     checks: usize,
     /// The round in which a point broke it last.
     used: usize,
+    /// Whether a search was given it, and whether its answer holds without it.
+    given: bool,
+    proved: bool,
 }
 
 impl Kept {
@@ -285,11 +358,12 @@ impl Kept {
         ((sum - self.rhs) / size, size)
     }
 
-    /// By how much it leaves out `p`, a solution of the model.
-    fn leaves_out(&self, p: &CheckedPoint) -> Option<f64> {
+    /// By how much it leaves out `p`, a solution of the model but for `off` in each column.
+    fn leaves_out(&self, p: &CheckedPoint, off: f64) -> Option<f64> {
         let (by, size) = self.over(&p.x);
         let largest = self.terms.iter().fold(0.0f64, |m, t| m.max(t.1.abs()));
-        let blurred = MAGNIFIED * p.excess * largest / size;
+        let sum: f64 = self.terms.iter().map(|t| t.1.abs()).sum();
+        let blurred = (MAGNIFIED * p.excess * largest).max(off * sum) / size;
         // Not a number is no row that holds.
         (by.is_nan() || by > CUT_TOL.max(blurred)).then_some(by)
     }
@@ -303,6 +377,37 @@ impl Shared {
     /// Whether a row left out a solution: nothing that is found from now on counts.
     pub(crate) fn is_over(&self) -> bool {
         self.lock().report.excluded.is_some()
+    }
+
+    /// The model as given, with a variable for each scalar.
+    pub(crate) fn model(&self) -> ModelRepr {
+        self.lock().model.clone()
+    }
+
+    /// The rows that a search was given and nobody has proved, by their numbers.
+    pub(crate) fn to_prove(&self) -> Vec<(usize, Kept)> {
+        let state = self.lock();
+        let rows = state.rows.iter().cloned().enumerate();
+        rows.filter(|(_, r)| r.given && !r.proved).collect()
+    }
+
+    /// The answer holds without any row, also those that are not kept any more.
+    pub(crate) fn all_proved(&self) {
+        let state = &mut *self.lock();
+        state.rows.iter_mut().for_each(|r| r.proved = true);
+        state.gone_given = 0;
+    }
+
+    /// The answer holds without row `k`.
+    pub(crate) fn is_proved(&self, k: usize) {
+        self.lock().rows[k].proved = true;
+    }
+
+    /// Whether row `k` leaves out `p`, a solution. That ends the solve.
+    pub(crate) fn is_wrong(&self, k: usize, p: &CheckedPoint) -> bool {
+        let state = &mut *self.lock();
+        state.compare(k, &Seen::new(p));
+        state.report.excluded.is_some()
     }
 
     /// `x`, a point of the model, is a solution of the problem.
@@ -320,23 +425,23 @@ impl State {
     /// Take in a solution, which every row so far has to keep.
     fn solution(&mut self, p: &CheckedPoint) {
         self.best = Some(p.objective);
+        let p = Seen::new(p);
         for k in 0..self.rows.len() {
-            self.compare(k, p);
+            self.compare(k, &p);
         }
         if self.points.len() == KEPT_POINTS {
             self.points.remove(0);
         }
-        self.points.push(p.clone());
+        self.points.push(p);
     }
 
     /// Row `k` with the solution `p`. One that is left out ends the solve.
-    fn compare(&mut self, k: usize, p: &CheckedPoint) {
+    fn compare(&mut self, k: usize, p: &Seen) {
         self.report.checks += 1;
         self.rows[k].checks += 1;
-        let by = self.rows[k].leaves_out(p);
-        if let (Some(by), None) = (by, &self.report.excluded) {
+        let out = p.is_left_out(&self.rows[k], &self.model, self.switched);
+        if let (Some((by, x)), None) = (out, &self.report.excluded) {
             let row = self.rows[k].row.clone();
-            let x = p.x.clone();
             self.report.excluded = Some(Excluded { row, x, by });
             clock::stop();
         }
@@ -372,11 +477,13 @@ impl State {
                 row: row.clone(),
                 checks: 0,
                 used: self.report.asked,
+                given: false,
+                proved: false,
             });
             let k = self.rows.len() - 1;
-            for p in self.points.clone() {
-                self.compare(k, &p);
-            }
+            let points = std::mem::take(&mut self.points);
+            points.iter().for_each(|p| self.compare(k, p));
+            self.points = points;
         }
         self.report.rows += usize::from(is_new);
     }
@@ -387,8 +494,10 @@ impl State {
             return;
         }
         self.rows.sort_by_key(|r| std::cmp::Reverse(r.used));
-        let gone = self.rows.drain(KEPT_ROWS..);
-        self.gone_unchecked += gone.filter(|r| r.checks == 0).count();
+        for r in self.rows.drain(KEPT_ROWS..) {
+            self.gone_unchecked += usize::from(r.checks == 0);
+            self.gone_given += usize::from(r.given);
+        }
         // One of them may be written again.
         self.known.clear();
         for r in &self.rows {
@@ -444,19 +553,20 @@ impl Cutter for Shared {
             return Vec::new();
         }
         let now = state.report.asked;
-        let mut broken: Vec<(f64, FixedRow)> = Vec::new();
-        for row in &mut state.rows {
+        let mut broken: Vec<(f64, usize, FixedRow)> = Vec::new();
+        for (k, row) in state.rows.iter_mut().enumerate() {
             let (by, _) = row.over(&at.x);
             if by > CUT_TOL {
                 row.used = now;
                 let (cols, coeffs) = row.terms.iter().copied().unzip();
                 let rhs = row.rhs;
-                broken.push((by, FixedRow { cols, coeffs, rhs }));
+                broken.push((by, k, FixedRow { cols, coeffs, rhs }));
             }
         }
-        state.forget();
         broken.sort_by(|a, b| b.0.total_cmp(&a.0));
         broken.truncate(ROWS_PER_ROUND);
-        broken.into_iter().map(|(_, row)| row).collect()
+        broken.iter().for_each(|b| state.rows[b.1].given = true);
+        state.forget();
+        broken.into_iter().map(|(_, _, row)| row).collect()
     }
 }

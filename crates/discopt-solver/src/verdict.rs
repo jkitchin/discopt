@@ -23,7 +23,9 @@ use discopt_core::bnb::point_check::PointCheck;
 use discopt_core::bnb::spatial_solve::{PointJudge, PointVerdict};
 use discopt_core::clock::{self, Instant};
 use discopt_core::debug::stands_as_it_is;
-use discopt_core::expr::{BinOp, ConstraintRepr, ConstraintSense, ExprNode, ModelRepr, VarType};
+use discopt_core::expr::{
+    BinOp, ConstraintRepr, ConstraintSense, ExprId, ExprNode, ModelRepr, VarType,
+};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -450,8 +452,27 @@ pub fn solve_judged(
 
 /// Add `row` to `model`, which has a scalar per variable.
 pub(crate) fn write(model: &mut ModelRepr, row: &Row) {
+    let body = sum_of(model, &row.terms, 0.0);
+    let sides = [
+        (ConstraintSense::Ge, row.lower),
+        (ConstraintSense::Le, row.upper),
+    ];
+    for (sense, rhs) in sides {
+        if rhs.is_finite() {
+            model.constraints.push(ConstraintRepr {
+                body,
+                sense,
+                rhs,
+                name: None,
+            });
+        }
+    }
+}
+
+/// `off` and the sum of `terms`, in the arena of `model`, which has a scalar per variable.
+pub(crate) fn sum_of(model: &mut ModelRepr, of: &[(usize, f64)], off: f64) -> ExprId {
     let mut terms = Vec::new();
-    for &(j, a) in &row.terms {
+    for &(j, a) in of {
         let v = &model.variables[j];
         let x = model.arena.add(ExprNode::Variable {
             name: v.name.clone(),
@@ -466,23 +487,12 @@ pub(crate) fn write(model: &mut ModelRepr, row: &Row) {
             right: x,
         }));
     }
-    let body = match terms[..] {
+    if off != 0.0 {
+        terms.push(model.arena.add(ExprNode::Constant(off)));
+    }
+    match terms[..] {
         [] => model.arena.add(ExprNode::Constant(0.0)),
         [one] => one,
         _ => model.arena.add(ExprNode::SumOver { terms }),
-    };
-    let sides = [
-        (ConstraintSense::Ge, row.lower),
-        (ConstraintSense::Le, row.upper),
-    ];
-    for (sense, rhs) in sides {
-        if rhs.is_finite() {
-            model.constraints.push(ConstraintRepr {
-                body,
-                sense,
-                rhs,
-                name: None,
-            });
-        }
     }
 }

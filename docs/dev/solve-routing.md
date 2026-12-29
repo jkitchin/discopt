@@ -104,11 +104,19 @@ nobody spoke for, are not asked. A linear model with a cutter goes to the tree w
 the presolve in the design of HiGHS, and a convex one starts without the plain start. An empty callback
 leaves a nonconvex search as it is.
 
-No row can be proven. Each one is checked against the points that the solve has verified, and each new point
-against the rows (`CutReport`). A row that leaves one out ends the solve with `CutValidationError`. A model that is
-infeasible with rows and no such point is solved once more without them, for at most 1 s or twice the time so far,
-because a wrong row can also be what leaves no point (`CutsAtNodes::solve`). If that finds no point and
-proves nothing, a warning says that the answer rests on the rows. **With one of the two callbacks above a row may
+A row is the caller's word. Each one is checked against the points that the solve has verified, and each new point
+against the rows (`CutReport`). A row that leaves one out ends the solve with `CutValidationError`. A point may miss a
+row of the model by a tolerance, so it is first moved onto the rows (`PointCheck::settled`): `(x - y)^2 <= 0` passes
+at `x - y = 1e-4`, which says nothing against `x <= y`.
+
+After the search the rows that a relaxation was given are looked at (`cut_proofs.rs`): is there a solution that
+breaks one and is better than the bound of the answer, by more than 1e-5 relative? Bound propagation is asked first,
+then the model for any better solution, and then the model once for each row. A solution ends the solve with the
+same error. None is a proof that the bound does not rest on the row (`CutReport::proved`,
+`solver_stats["cut_validation/proven"]`). This takes a quarter of the time of the search or half a second at most, and
+what is still open then is `unproven`. A model that is infeasible with rows is solved once more without them before
+that, for at most 1 s or twice the time so far. If rows are still open after both, a warning says that `infeasible`
+rests on them. **With one of the two callbacks above a row may
 take a point that they would refuse**, so such a solve uses only methods that leave out no point from the
 start (`solve_judged`).
 

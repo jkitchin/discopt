@@ -47539,21 +47539,26 @@ def _refuse_excluding_cut(cuts: Mapping[str, Any]) -> None:
 
 
 def _report_cuts(result: SolveResult, cuts: Mapping[str, Any]) -> None:
-    """The tally of the gate for ``cut_callback``, and a word where nothing was behind it."""
+    """The tally of the gate for ``cut_callback``, and a word where nothing was behind it.
+
+    ``proven`` counts the cuts that the answer does not rest on: no better solution breaks one.
+    ``unproven`` counts the others that a relaxation was given."""
     import warnings
 
     tally = {
         "cuts": cuts["rows"],
         "witness_checks": cuts["checks"],
         "unvalidated": cuts["unchecked"],
+        "proven": cuts["proved"],
+        "unproven": cuts["unproved"],
     }
     stats = {f"cut_validation/{key}": float(value) for key, value in tally.items() if value}
     result.solver_stats = {**(result.solver_stats or {}), **stats}
-    if result.status == "infeasible" and cuts["rows"] and not cuts["confirmed"]:
+    if result.status == "infeasible" and cuts["unproved"]:
         warnings.warn(
-            f"The model is infeasible with the {cuts['rows']} cut(s) of cut_callback. A short "
-            "solve without them found no feasible point to check them against and proved "
-            "nothing, so the answer is right only if every one of them is valid.",
+            f"The model is infeasible with the cuts of cut_callback. For {cuts['unproved']} of "
+            "them a short search neither found a feasible point that breaks it nor proved that "
+            "there is none, so the answer is right only if they are valid.",
             UserWarning,
             stacklevel=2,
         )

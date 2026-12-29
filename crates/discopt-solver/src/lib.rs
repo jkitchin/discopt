@@ -24,6 +24,7 @@ mod certificate;
 mod columns;
 mod complementarity;
 mod cones;
+mod cut_proofs;
 mod cuts;
 #[cfg(test)]
 mod cuts_tests;

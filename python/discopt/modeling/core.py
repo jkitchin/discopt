@@ -11959,9 +11959,17 @@ class Model:
             this solve verifies as feasible, before and after it, and a violator raises
             :class:`~discopt.callbacks.CutValidationError` rather than being
             quietly dropped. ``CutResult(scope="local")`` is refused outright:
-            there is no subtree-scoped pool to hold such a cut. The gate is a
-            filter, not a proof — ``SolveResult.solver_stats["cut_validation/*"]``
-            reports how many points it actually tested.
+            there is no subtree-scoped pool to hold such a cut.
+
+            After the search the default solver and ``solver="rust"`` look for a
+            solution that is better than the answer and breaks a cut, for a
+            quarter of the solve's time or half a second at most. One that is
+            found raises the same error. Where it is proved that there is none,
+            the answer does not rest on the cut, and
+            ``SolveResult.solver_stats["cut_validation/proven"]`` counts it.
+            ``["cut_validation/unproven"]`` counts the others that a relaxation
+            used: for these the ``optimal`` is worth as much as your word. With
+            ``solver="bb"`` there is no such look.
         solver : str, optional
             Optional backend selector.
 

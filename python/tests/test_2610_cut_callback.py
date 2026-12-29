@@ -143,6 +143,8 @@ def test_valid_cuts_keep_the_optimum_and_shrink_the_tree(which, options):
     stats = r.solver_stats
     assert 0 < stats["cut_validation/cuts"] <= len(rows)
     assert stats["cut_validation/witness_checks"] > 0
+    # The optimum stands without them.
+    assert stats["cut_validation/proven"] > 0 and "cut_validation/unproven" not in stats
     # What it is told is in the sense of the model, and true.
     sign = objective_sense_sign(m)
     root = min(ctx.node_id for ctx in seen)
@@ -206,6 +208,110 @@ def test_a_cut_that_excludes_a_solution_ends_the_solve(after, options):
         m.solve(time_limit=60, cut_callback=wrong, **options)
     assert "rhs=6.0" in str(caught.value) and "'<='" in str(caught.value)
     assert len(asked) == after + 1
+
+
+def _all_but(x, point):
+    """The cut that leaves out the 0/1 point ``point`` alone."""
+    terms = [(x[j], 1.0 - 2.0 * v) for j, v in enumerate(point)]
+    return CutResult(terms, ">=", 1.0 - float(np.sum(point)))
+
+
+def _slipped(kind: str):
+    """A model with ``x`` in ``{0, 1, 2}**5``, a cut that its best point breaks, and that point's
+    value. The search ends at a worse point and has met none that breaks the cut."""
+    m = dm.Model()
+    x = m.integer("x", 5, lb=0, ub=2)
+    points = np.array(list(itertools.product(range(3), repeat=5)), dtype=float)
+    if kind == "cubic":
+        rows, most = [[11, -6, 12, 3, 6], [12, 14, 6, 2, 12]], [25, 36]
+        c, cut = [-13, 12, 4, -3, -13], ([3, 1, 2, -2, -1], -4)
+        terms = [(-2, 1, 0, 4), (9, 2, 0, 4), (-9, 3, 0, 2), (-9, 1, 2, 0), (-3, 0, 2, 4)]
+        goal = dm.sum([q * x[i] * x[j] * x[k] for q, i, j, k in terms])
+        values = sum(q * points[:, i] * points[:, j] * points[:, k] for q, i, j, k in terms)
+        m.subject_to(x[0] * x[0] + x[2] * x[0] <= 4)
+        points_kept = points[:, 0] ** 2 + points[:, 2] * points[:, 0] <= 4
+    else:
+        rows, most = [[8, 14, 11, 4, 6], [12, -2, -3, 10, 7]], [34, 23]
+        c, cut = [-4, -13, 10, 3, 10], ([2, -3, 0, -2, -2], -4)
+        goal, values, points_kept = 0, 0, np.ones(len(points), bool)
+        for i, j in [(1, 0), (0, 1), (1, 0)]:
+            goal = goal + dm.exp(0.7 * x[i] - x[j]) + 2 * (x[i] - x[j]) ** 2
+            a, b = points[:, i], points[:, j]
+            values = values + np.exp(0.7 * a - b) + 2 * (a - b) ** 2
+    for row, b in zip(rows, most):
+        m.subject_to(dm.sum([w * x[j] for j, w in enumerate(row)]) <= b)
+        points_kept &= points @ row <= b
+    m.minimize(goal + dm.sum([w * x[j] for j, w in enumerate(c)]))
+    values = (values + points @ c)[points_kept]
+    left = values[points[points_kept] @ cut[0] <= cut[1]]
+    assert left.min() > values.min() + 1
+    row = [(x[j], float(a)) for j, a in enumerate(cut[0])]
+    return m, CutResult(row, "<=", float(cut[1])), values.min()
+
+
+@pytest.mark.smoke
+@OPTIONS
+@pytest.mark.parametrize("kind", ["cubic", "convex"])
+def test_a_wrong_cut_is_looked_for_where_no_solution_met_it(kind, options):
+    m, wrong, _ = _slipped(kind)
+    asked = []
+
+    def cut(ctx, model):
+        asked.append(ctx)
+        return [wrong]
+
+    with pytest.raises(CutValidationError, match="'<='"):
+        m.solve(time_limit=60, cut_callback=cut, **options)
+    assert asked
+
+
+def test_a_cut_is_right_for_who_keeps_no_better_point():
+    """The same cut, where the point that it leaves out is one that the caller refuses. The look at
+    the cuts asks as well, about points of the model and with their values."""
+    m, points, values = _knapsack(seed=2)
+    x = m._variables[0]
+    asked, seen = [], []
+
+    def cut(ctx, model):
+        asked.append(ctx)
+        return [_all_but(x, points[0])]
+
+    def keeps(ctx, model, solution):
+        seen.append((np.rint(solution["x"]), ctx.incumbent_obj))
+        return not np.array_equal(seen[-1][0], points[0])
+
+    r = m.solve(time_limit=60, cut_callback=cut, incumbent_callback=keeps)
+    assert asked and r.status == "optimal" and r.gap_certified
+    assert r.objective == pytest.approx(values[1], abs=1e-6)
+    known = {tuple(p): v for p, v in zip(points, values)}
+    assert seen and all(tuple(p) in known for p, _ in seen)
+    best = [v for _, v in seen if v is not None]
+    assert best and all(np.isclose(values, v).any() for v in best)
+    assert r.solver_stats["cut_validation/proven"] == 1
+    assert "cut_validation/unproven" not in r.solver_stats
+
+
+@pytest.mark.parametrize("power", [2, 4])
+def test_a_cut_that_holds_is_not_refused_for_the_tolerance_of_a_point(power):
+    """``(x - y)**power <= 0`` passes with ``x`` and ``y`` 1e-4 apart, and ``x <= y`` holds."""
+    checks = 0
+    for seed in range(5):
+        rng = np.random.default_rng(seed)
+        q, c = rng.integers(-9, 10, (4, 4)) / 4, rng.integers(-9, 10, 4) / 4
+        m = dm.Model()
+        x = m.continuous("x", 4, lb=-2, ub=2)
+        m.subject_to((x[0] - x[1]) ** power <= 0)
+        m.subject_to(dm.sum([x[j] ** 2 for j in range(4)]) <= 5)
+        goal = dm.sum([float(q[i, j]) * x[i] * x[j] for i in range(4) for j in range(i)])
+        m.minimize(goal + dm.sum([float(c[j]) * x[j] for j in range(4)]))
+
+        def both(ctx, model):
+            pairs = [(x[0], 1.0), (x[1], -1.0)]
+            return [CutResult(pairs, sense, 0.0) for sense in ("<=", ">=")]
+
+        r = m.solve(time_limit=60, cut_callback=both)
+        checks += (r.solver_stats or {}).get("cut_validation/witness_checks", 0)
+    assert checks > 0
 
 
 def test_every_sense_is_read_as_written():

@@ -88,7 +88,12 @@ fn cut(
         to.lock().unwrap().push(at.clone());
         f(at)
     });
-    let found = cutting.solve(opts, |s| s, |opts| solve(m, opts).map(Some));
+    let found = cutting.solve(
+        opts,
+        |s| s,
+        |opts| solve(m, opts).map(Some),
+        |m, opts| solve(m, opts).ok(),
+    );
     let found = found.unwrap().unwrap();
     let report = cutting.report();
     drop(cutting);
@@ -513,8 +518,8 @@ fn that_nothing_is_left_is_not_proved_by_rows_alone() {
             let what = format!("{seed} {shift} {found:?} {report:?}");
             if shift == 1.0 {
                 assert_eq!(found.status, SolveStatus::Infeasible, "{what}");
-                assert!(report.rows == 0 || report.confirmed, "{what}");
-                confirmed += usize::from(report.confirmed);
+                assert!(report.unproved == 0, "{what}");
+                confirmed += usize::from(report.proved > 0);
             } else if report.rows > 0 {
                 assert!(report.excluded.is_some(), "{what}");
                 caught += 1;
@@ -590,4 +595,114 @@ fn rows_for_what_is_kept_leave_the_other_half_of_a_box() {
         }
     }
     assert_eq!(told, 6);
+}
+
+/// A row that leaves out the optimum, where the search meets no solution that says so: it is
+/// looked for after the search, and an answer that stands without the rows says that it does.
+#[test]
+fn a_wrong_row_that_no_search_met_is_found_after_it() {
+    let (mut wrong, mut harmless, mut late) = (0, 0, 0);
+    for (k, kind) in KINDS.into_iter().enumerate() {
+        for seed in 1..=60 {
+            let mut r = Random(seed * 7907 + k as u64);
+            let (m, all) = random(&mut r, kind, seed % 2 == 0);
+            let truth = best(&m, &all, |_| true).unwrap();
+            // One without the best point, or with fewer of the others.
+            let mut check = PointCheck::new(&m).unwrap();
+            let is_best = |x: &&Vec<f64>| (check.check(x).unwrap().objective - truth).abs() < 1e-9;
+            let top = all.iter().find(is_best).unwrap().clone();
+            let terms: Vec<(usize, f64)> =
+                (0..m.n_vars - 1).map(|j| (j, r.within(-3, 3))).collect();
+            let at = |x: &[f64]| terms.iter().map(|&(j, a)| a * x[j]).sum::<f64>();
+            let upper = match seed % 3 {
+                0 => all.iter().map(|x| at(x)).fold(-INF, f64::max) - 1.0,
+                _ => at(&top) - 1.0,
+            };
+            let left = best(&m, &all, |x| at(x) <= upper);
+            let row = Row {
+                terms: terms.clone(),
+                lower: -INF,
+                upper,
+            };
+            let (found, report, seen) = cut(&m, &opts(), move |_| vec![row.clone()]);
+            if seen.is_empty() {
+                continue;
+            }
+            let what = format!("{kind:?} {seed} {truth} {left:?} {found:?} {report:?}");
+            if let Some(out) = &report.excluded {
+                assert!(PointCheck::new(&m).unwrap().check(&out.x).is_ok(), "{what}");
+                assert!(at(&out.x) > upper, "{what}");
+                wrong += 1;
+                // Every solution before it kept the row.
+                late += usize::from(report.checks > 1);
+                continue;
+            }
+            let miss = found.objective.map_or(INF, |v| (v - truth).abs());
+            assert!(miss <= 1e-6 * truth.abs().max(1.0), "{what}");
+            assert_eq!(report.unproved, 0, "{what}");
+            harmless += 1;
+        }
+    }
+    println!("{wrong} refused, {late} of them late, {harmless} harmless");
+    assert!(
+        wrong > 30 && late > 5 && harmless > 5,
+        "{wrong} {late} {harmless}"
+    );
+}
+
+/// `(x - y)^m <= 0` is `x = y`, but a point within the tolerance has `x` and `y` further apart.
+/// It does not show that `x <= y` is wrong, and that `x <= y - 0.2` is wrong is still seen.
+#[test]
+fn a_row_that_holds_is_not_refused_for_a_tolerance() {
+    let (mut compared, mut refused) = (0, 0);
+    for seed in 1..=12 {
+        for power in [2, 4] {
+            for by in [0.0, 0.2] {
+                let mut r = Random(seed * 104_729);
+                let mut m = Model::new();
+                let x: Vec<Var> = (0..4)
+                    .map(|_| m.add_var(VarType::Continuous, -2.0, 2.0).unwrap())
+                    .collect();
+                let mut goal = Expr::from(0.0);
+                for i in 0..4 {
+                    for j in 0..i {
+                        goal += r.within(-9, 9) / 4.0 * x[i] * x[j];
+                    }
+                    goal += r.within(-9, 9) / 4.0 * x[i];
+                }
+                let off = x[0] - x[1];
+                let square = off.clone() * off;
+                let row = match power {
+                    2 => square,
+                    _ => square.clone() * square,
+                };
+                m.add_constraint(-INF, row, 0.0).unwrap();
+                let ball: Expr = x.iter().map(|&x| x * x).sum();
+                m.add_constraint(-INF, ball, 5.0).unwrap();
+                m.set_objective(ObjectiveSense::Minimize, goal).unwrap();
+                let rows = move |_: &CutNode| -> Vec<Row> {
+                    let row = |sign: f64| Row {
+                        terms: vec![(0, sign), (1, -sign)],
+                        lower: -INF,
+                        upper: -by,
+                    };
+                    match by == 0.0 {
+                        true => vec![row(1.0), row(-1.0)],
+                        false => vec![row(1.0)],
+                    }
+                };
+                let (found, report, _) = cut(&whole(&m), &opts(), rows);
+                let what = format!("{seed} {power} {by} {found:?} {report:?}");
+                if by == 0.0 {
+                    assert!(report.excluded.is_none(), "{what}");
+                    compared += report.checks;
+                } else if report.rows > 0 {
+                    assert!(report.excluded.is_some() || report.unproved > 0, "{what}");
+                    refused += usize::from(report.excluded.is_some());
+                }
+            }
+        }
+    }
+    println!("{compared} comparisons, {refused} refused");
+    assert!(compared > 20 && refused > 10);
 }

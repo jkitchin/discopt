@@ -419,7 +419,9 @@ class CutCallback(Protocol):
     **Every returned cut is validated before it is accepted** (see
     :func:`validate_cut_against_witnesses`), and so is every feasible point found
     after it; a cut that excludes one raises :class:`CutValidationError` and aborts
-    the solve.
+    the solve. After the search the Rust solver also looks for a better solution that
+    breaks a cut; ``solver_stats["cut_validation/unproven"]`` counts the cuts for which
+    it neither found one nor proved that there is none.
     """
 
     def __call__(

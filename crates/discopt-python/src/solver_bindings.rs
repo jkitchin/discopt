@@ -8,6 +8,7 @@
 
 use crate::debug_bindings::{left, Bridge, Calls, Job};
 use crate::expr_bindings::PyModelRepr;
+use discopt_core::bnb::in_tree_presolve::one_per_scalar;
 use discopt_core::bnb::spatial_solve::root_box;
 use discopt_core::clock::Instant;
 use discopt_core::debug::stands_as_it_is;
@@ -214,8 +215,14 @@ impl Told {
                 let _watching =
                     (on_node.as_ref()).map(|f| watch_nodes(model, opts, tells(f, calls)));
                 let by = |opts: &SolveOptions| as_declared(model, open, opts, &by);
+                let other = |m: &ModelRepr, opts: &SolveOptions| {
+                    let open = without_default_bounds(m, opts.time_limit);
+                    let by = |m: &ModelRepr, o: &SolveOptions| solve(m, o).map(|s| Some((s, ())));
+                    let found = as_declared(m, &open, opts, by).ok()??;
+                    Some(found.0)
+                };
                 let found = match &cutting {
-                    Some(cutting) => cutting.solve(opts, |(s, ())| s, by),
+                    Some(cutting) => cutting.solve(opts, |(s, ())| s, by, other),
                     None => by(opts),
                 }?;
                 Ok(found.map(|(s, ())| (s, cutting.map(|c| c.report()))))
@@ -234,17 +241,41 @@ impl Told {
         };
         let how = |model: &ModelRepr, _: &ModelRepr, opts: &SolveOptions, calls: &Calls| {
             let cutting = (on_cut.as_ref()).map(|f| cut_at_nodes(model, opts, writes(f, calls)));
-            let by = |opts: &SolveOptions| {
+            let answers = Mutex::new(SoFar::default());
+            let solve_first = |opts: &SolveOptions| {
                 let caller = Caller {
                     judge: Box::new(asks(&on_point, calls)),
                     writes_rows: self.writes_rows,
                     on_node: (on_node.as_ref()).map(|f| Box::new(tells(f, calls)) as _),
                 };
-                solve_judged(model, opts, caller, &by)
+                let answer = solve_judged(model, opts, caller, &by)?;
+                if let (Some(a), Ok(mut now)) = (&answer, answers.lock()) {
+                    let s = &a.solution;
+                    (now.nodes, now.bound, now.best) = (s.nodes, s.bound, s.objective);
+                }
+                Ok(answer)
+            };
+            // He is asked about a point of the other model as one of this.
+            let other = |m: &ModelRepr, opts: &SolveOptions| {
+                let mut judge = asks(&on_point, calls);
+                let now = *answers.lock().ok()?;
+                let own = one_per_scalar(model).and_then(Result::ok);
+                let own = own.unwrap_or_else(|| model.clone());
+                let judge = move |_: &SoFar, x: &[f64]| {
+                    let value = Some(own.evaluate_objective(x));
+                    judge(&SoFar { value, ..now }, x)
+                };
+                let caller = Caller {
+                    judge: Box::new(judge),
+                    writes_rows: self.writes_rows,
+                    on_node: None,
+                };
+                let found = solve_judged(m, opts, caller, &by).ok()??;
+                (!found.left_out).then_some(found.solution)
             };
             let found = match &cutting {
-                Some(cutting) => cutting.solve(opts, |a| &a.solution, by),
-                None => by(opts),
+                Some(cutting) => cutting.solve(opts, |a| &a.solution, solve_first, other),
+                None => solve_first(opts),
             }?;
             let cuts = cutting.map(|c| c.report());
             Ok(found.map(|a| (a.solution, (a.refused, a.left_out, cuts))))
@@ -270,7 +301,8 @@ fn told_of(out: &Bound<'_, PyDict>, cuts: Option<CutReport>) -> PyResult<()> {
     own.set_item("rows", cuts.rows)?;
     own.set_item("checks", cuts.checks)?;
     own.set_item("unchecked", cuts.unchecked)?;
-    own.set_item("confirmed", cuts.confirmed)?;
+    own.set_item("proved", cuts.proved)?;
+    own.set_item("unproved", cuts.unproved)?;
     let excluded = cuts.excluded.map(|e| {
         let (columns, coefficients): (Vec<_>, Vec<_>) = e.row.terms.into_iter().unzip();
         let row = (columns, coefficients, e.row.lower, e.row.upper);

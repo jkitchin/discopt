@@ -422,14 +422,23 @@ struct Before {
     forms: Vec<Form>,
 }
 
-/// Ends what [`listen`] or [`listen_too`] began.
+/// Ends what [`listen`], [`listen_too`] or [`listen_to_none`] began.
 #[must_use = "it lasts only while this lives"]
 pub struct Listening(Option<Before>);
 
 /// Have `listener` alone hear of the searches that start on this thread from now on.
 pub fn listen(listener: Box<dyn Listener>) -> Listening {
+    instead(vec![listener])
+}
+
+/// Have nobody hear of the searches that start on this thread from now on.
+pub fn listen_to_none() -> Listening {
+    instead(Vec::new())
+}
+
+fn instead(listeners: Vec<Box<dyn Listener>>) -> Listening {
     Listening(Some(Before {
-        listeners: LISTENERS.replace(vec![listener]),
+        listeners: LISTENERS.replace(listeners),
         frames: FRAMES.take(),
         path: PATH.take(),
         forms: FORMS.take(),
