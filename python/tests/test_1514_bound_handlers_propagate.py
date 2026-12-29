@@ -72,6 +72,13 @@ def _transcendental() -> dm.Model:
 # ── removed: the callee declines by return value ────────────────────────────
 
 
+@pytest.fixture(autouse=True)
+def _python_routes(other_routes):
+    """Every handler here is on the Python routes; keep each solve there. A
+    ``deterministic=True`` solve goes to the Rust crate since #2972, and the crate
+    calls none of these Python functions."""
+
+
 def test_node_nonlinear_tightening_defect_propagates(monkeypatch):
     """``_apply_nonlinear_tightening_with_status`` (the per-node entry point) used to
     log the exception and return the box untightened."""

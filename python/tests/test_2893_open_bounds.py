@@ -398,13 +398,20 @@ def test_deterministic_takes_no_wall_clock_slice(monkeypatch):
 
     m = _median_model([(1.0, 2.0), (4.0, 6.0)], [10.0, 1.0])
     real, seen = sv._solve_continuous, []
-    monkeypatch.setattr(
-        sv,
-        "_solve_continuous",
-        lambda mdl, lim, *a, **k: seen.append(lim) or real(mdl, lim, *a, **k),
-    )
+
+    def spy(mdl, lim, *a, **k):
+        seen.append((lim, time.perf_counter() - start))
+        return real(mdl, lim, *a, **k)
+
+    monkeypatch.setattr(sv, "_solve_continuous", spy)
+    start = time.perf_counter()
     m.solve(time_limit=5, deterministic=True)
-    assert seen and seen[0] > 4.0
+    assert seen
+    lim, spent = seen[0]
+    # The whole remainder of the limit, not a share of it. Since #2972 the Rust crate is
+    # asked first under ``deterministic`` and declines this model after its convexity
+    # proof (~1.8 s here), so the remainder is what is left after that, not ~5 s.
+    assert lim >= 5.0 - spent - 0.05, (lim, spent)
 
 
 def test_incumbent_cutoff_box_keeps_the_points_at_least_as_good():

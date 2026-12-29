@@ -106,7 +106,10 @@ def _solve_with_invalid_root(monkeypatch, seed: int, sub: bool, **kw):
     ],
     ids=["nlp_bb", "spatial"],
 )
-def test_contradicted_tree_does_not_certify(monkeypatch, seed, sub, kw):
+def test_contradicted_tree_does_not_certify(monkeypatch, other_routes, seed, sub, kw):
+    # The guard and the injected bound are on the Python tree drivers. Since #2972 a
+    # ``deterministic=True`` solve goes to the Rust crate, whose spatial tree is not a
+    # ``TreeManager`` and has no hook for an injected root bound, so keep it here.
     r = _solve_with_invalid_root(monkeypatch, seed, sub, **kw)
     assert r.status != "optimal" and not r.gap_certified, (r.status, r.bound)
     assert r.bound is None
