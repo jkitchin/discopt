@@ -1197,11 +1197,11 @@ impl<'m> PointCheck<'m> {
         let Some(r) = self.open_near_a_pole(&p.x) else {
             return Ok(p);
         };
-        self.cleaned(&p).ok_or_else(|| self.left_open(r))
+        self.cleaned(&p).ok_or_else(|| self.left_open(r, &p.x))
     }
 
     /// Why a point is refused at root `r`, which is [open near a pole](Self::open_near_a_pole).
-    fn left_open(&self, r: usize) -> String {
+    fn left_open(&mut self, r: usize, x: &[f64]) -> String {
         let what = match r {
             0 => "the objective".to_string(),
             _ => match &self.model.constraints[r - 1].name {
@@ -1209,6 +1209,9 @@ impl<'m> PointCheck<'m> {
                 None => format!("constraint {}", r - 1),
             },
         };
+        if r > 0 && self.residual(r - 1, x).is_none() {
+            return format!("{what} has no value at the point");
+        }
         format!("{what} is near a pole, and what the rows are missed by decides its value")
     }
 
@@ -1227,7 +1230,7 @@ impl<'m> PointCheck<'m> {
         self.lb.copy_from_slice(lb);
         self.ub.copy_from_slice(ub);
         self.off = on.map_or(Vec::new(), |on| on.iter().map(|on| !on).collect());
-        let why = self.open_near_a_pole(x).map(|r| self.left_open(r));
+        let why = self.open_near_a_pole(x).map(|r| self.left_open(r, x));
         // They are for this call only: `check` judges by every row, in the box of the model.
         (self.lb, self.ub) = own;
         self.off.clear();

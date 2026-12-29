@@ -7,13 +7,23 @@ inside a disjunction and for a model with a Python function in it (section 292),
 route now proves that there is no solution.
 """
 
+from types import SimpleNamespace
+
 import discopt.modeling as dm
 import numpy as np
 import pytest
 from discopt._tape_nlp_evaluator import make_evaluator
 from discopt.modeling.core import FunctionCall
-from discopt.validation.feasibility import DeclaredLogic, verify_point
-from discopt.validation.poles import _UNKNOWN_FUNCTIONS, pole_check, undecided_near_a_pole
+from discopt.validation.feasibility import DeclaredLogic, declared_variables, verify_point
+from discopt.validation.poles import (
+    _UNKNOWN_FUNCTIONS,
+    JointRows,
+    NotJudged,
+    _not_judged,
+    joint_rows,
+    pole_check,
+    undecided_near_a_pole,
+)
 
 
 def _unit(m, names):
@@ -273,22 +283,149 @@ def test_a_traced_function_gives_no_certificate_at_a_pole():
     assert r.x is None and not r.gap_certified
 
 
-def test_an_older_extension_costs_this_check_only(monkeypatch):
-    """New Python on an old build, as in the browser check: the import error took every other
-    check of the point with it, and no certificate stood."""
-    import discopt._rust
-
-    monkeypatch.delattr(discopt._rust, "PoleCheck")
-    m = dm.Model("old build")
+def _away_from_the_pole():
+    m = dm.Model("no pole in the box")
     x, y = _unit(m, "xy")
     m.subject_to(x / (y + 0.5) >= 0.5)
     m.minimize(x + y**2)
-    with pytest.warns(RuntimeWarning, match="older than this package: rows near a pole"):
-        r = m.solve(time_limit=10)
-        right, wrong = (verify_point(m, np.array([v, 0.0])) for v in (0.25, 0.2))
+    return m
+
+
+def _no_crate_form(monkeypatch):
+    def of(_repr):
+        raise ValueError("no form")
+
+    monkeypatch.setattr("discopt._rust.PoleCheck", SimpleNamespace(of=of))
+
+
+def _old_extension(monkeypatch):
+    monkeypatch.delattr("discopt._rust.PoleCheck")
+
+
+without_the_check = pytest.mark.parametrize("without", [_old_extension, _no_crate_form])
+
+
+@without_the_check
+@pytest.mark.filterwarnings("ignore:The discopt extension is older")
+@pytest.mark.parametrize("logic", [False, True])
+def test_no_certificate_where_the_rows_cannot_be_judged_together(monkeypatch, without, logic):
+    """That the check is missing is not that there is nothing to check: the tree reports a point
+    of this model without a solution, and it was certified."""
+    without(monkeypatch)
+    m = dm.Model("covered")
+    x, y, z = _unit(m, "xyz")
+    t = m.continuous("t", lb=0, ub=3)
+    m.subject_to(t == x + y + z)
+    m.subject_to(z / t >= 2)
+    if logic:
+        m.if_then(m.binary("b"), [z <= t])
+    else:
+        m.subject_to(z <= t)
+    m.minimize(x + y)
+    r = m.solve(time_limit=10, solver="bb")
+    assert r.x is not None, "no point: this says nothing about its certificate"
+    assert r.status != "optimal" and not r.gap_certified
+    assert r.solver_stats["certificate/pole_check_unavailable"] == 1.0
+
+
+@without_the_check
+@pytest.mark.parametrize("options", [{}, {"solver": "bb"}])
+def test_a_model_that_stays_off_its_poles_needs_no_such_check(
+    monkeypatch, without, options, recwarn
+):
+    """New Python on an old build, as in the browser check: the import error once took every
+    other check of the point with it, and no certificate stood."""
+    without(monkeypatch)
+    m = _away_from_the_pole()
+    r = m.solve(time_limit=10, **options)
     assert r.status == "optimal" and r.gap_certified
     assert r.objective == pytest.approx(0.25, abs=1e-5)
-    assert right.ok and not wrong.ok
+    assert verify_point(m, np.array([0.25, 0.0])).ok
+    assert not verify_point(m, np.array([0.2, 0.0])).ok
+    assert not [w for w in recwarn if "older than this package" in str(w.message)]
+
+
+def test_rows_outside_the_logic_are_judged_where_no_disjunct_holds():
+    m, bad = _sum_with_weights()
+    x, y = m._variables[:2]
+    m.either_or([[x >= 0.5], [y >= 0.5]])
+    why = undecided_near_a_pole(
+        m, make_evaluator(m), np.array(bad), np.zeros(4), np.ones(4), DeclaredLogic(m)
+    )
+    assert why is not None and "near a pole" in why
+
+
+def test_verify_point_judges_with_the_columns_as_declared():
+    """They are frozen records and not the ones in the expressions. The crate had no form of that
+    model, and a check that was not built before the solve judged nothing."""
+    m, bad = _sum_with_weights()
+    v = verify_point(m, np.array(bad), evaluator=make_evaluator(m), variables=declared_variables(m))
+    assert not v.ok and "near a pole" in v.reason
+
+
+def test_columns_of_a_copy_are_those_at_the_same_place():
+    m, bad = _sum_with_weights()
+    other, _ = _sum_with_weights()
+    m._variables = list(other._variables)
+    m._constraints[0] = other._constraints[0]
+    check = joint_rows(m)
+    assert isinstance(check, JointRows)
+    assert "near a pole" in check.undecided(bad, np.zeros(4), np.ones(4))
+    assert check.undecided([0.0, 0.0, 0.5, 0.25], np.zeros(4), np.ones(4)) is None
+    m._variables = m._variables[:-1]
+    assert isinstance(joint_rows(m), NotJudged)
+
+
+def test_a_model_without_rows_keeps_its_certificate():
+    """There is no check from before the solve for it."""
+    m = dm.Model("no rows")
+    x = m.continuous("x", lb=-3, ub=3)
+    m.minimize(x + dm.log(x) ** 0)
+    r = m.solve(time_limit=30)
+    assert r.status == "optimal" and r.gap_certified
+    assert r.objective == pytest.approx(1.0, abs=1e-5)
+
+
+def test_an_older_extension_is_told_of_where_it_matters(monkeypatch):
+    _old_extension(monkeypatch)
+    with pytest.warns(RuntimeWarning, match="older than this package: rows near a pole"):
+        known = joint_rows(_sum_with_weights()[0])
+    assert isinstance(known, NotJudged)
+
+
+@pytest.mark.parametrize(
+    "body, near",
+    [
+        (lambda x, y: x / y, True),
+        (lambda x, y: x / (y + 1), False),
+        (lambda x, y: x / (y - 2), False),
+        (lambda x, y: x / (y - 0.5), True),
+        (lambda x, y: x / (y + 1e-3), True),
+        # A column that moves by 1e-9 doubles this one.
+        (lambda x, y: x / (1e9 * y + 0.5), True),
+        (lambda x, y: x * y**-2, True),
+        (lambda x, y: (x + 1) ** y, False),
+        (lambda x, y: x**y, True),
+        (lambda x, y: x * y**2, False),
+        (lambda x, y: dm.log(x) + y, True),
+        (lambda x, y: dm.log(x + 1) + y, False),
+        (lambda x, y: dm.log1p(x) + y, False),
+        (lambda x, y: dm.log1p(-x) + y, True),
+        (lambda x, y: dm.atanh(x) + y, True),
+        (lambda x, y: dm.atanh(0.5 * x) + y, False),
+        (lambda x, y: dm.exp(x) + dm.sqrt(y), False),
+    ],
+)
+@pytest.mark.parametrize("place", ["row", "objective"])
+def test_which_models_can_come_near_a_pole(body, near, place):
+    m = dm.Model("range")
+    x, y = _unit(m, "xy")
+    m.minimize(body(x, y) if place == "objective" else x)
+    if place == "row":
+        m.subject_to(body(x, y) <= 5)
+    assert _not_judged(m, (), "why") == (NotJudged("why") if near else None)
+    if near:  # the crate looks at each value that can be infinite, wherever its operand is
+        assert joint_rows(m) is not None
 
 
 def test_each_function_has_a_form_in_the_crate_or_stands_at_its_value():

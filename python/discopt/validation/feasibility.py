@@ -1957,11 +1957,11 @@ class DeclaredLogic:
             self._domain = DomainCheck(sub, [c.body for c in self._leaves], by_root=True)
 
         # The rows together near a pole, for the same reason built now.
-        self._joint = None
+        self.joint = None
         if self._leaves:
             from discopt.validation.poles import joint_rows
 
-            self._joint = joint_rows(model, self._leaves)
+            self.joint = joint_rows(model, self._leaves)
 
     def __bool__(self) -> bool:
         return bool(self._nodes)
@@ -2184,24 +2184,28 @@ class DeclaredLogic:
         decided is enough. Where that is so for none of the first :data:`_MOST_WAYS` choices the
         point is refused.
         """
-        if self._joint is None:
+        from discopt.validation.poles import JointRows
+
+        joint = self.joint
+        if not isinstance(joint, JointRows):
             return False, None
         x = np.array(x_flat, dtype=np.float64)
         switches = [n[1] for n in self._nodes if n[0] == "ind"]
         switches += [col for n in self._nodes if n[0] == "sel" for col, _v, _a in n[1]]
         x[switches] = np.rint(x[switches])
         row_map = self._evaluator.constraint_row_map()
-        first = self._joint.n_rows - row_map[-1][1]
+        first = joint.n_rows - row_map[-1][1]
         scores = self._leaf_scores(model, x)
         why: Optional[str] = None
         for way in itertools.islice(self._together(self._nodes, scores, x), _MOST_WAYS):
-            on = np.arange(self._joint.n_rows) < first
+            on = np.arange(joint.n_rows) < first
             for k in way:
                 on[first + row_map[k][0] : first + row_map[k][1]] = True
-            why = self._joint.undecided(x, lb, ub, on)
+            why = joint.undecided(x, lb, ub, on)
             if why is None:
-                break
-        return True, why
+                return True, None
+        # Without a choice that holds, the rows outside the logic are judged by themselves.
+        return why is not None, why
 
     def realised_evaluator(self, model, x_snapped, base_evaluator):
         """``base_evaluator``'s rows plus the logic rows that must hold at the point.

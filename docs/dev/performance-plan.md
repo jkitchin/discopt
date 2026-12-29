@@ -33366,11 +33366,18 @@ No two proofs disagree, 10 have another number of nodes (39,525 and 39,534 over 
 
 **A fault that the `.nl` panels did not show.** The first form of this lost 64 of the 107 random models of section 288 with a complementarity pair, and proved 147 where 212 were. The rows of a switch use shares such as `(b - 1) / t` that no row defines, since only `b = 1` matters to them. `pattern_bounds::tighten` (#2925) closes an open side that a column gains nothing from, took them for free columns, and put `(b - 1) / t` into `[-1e-6, 0]`. Every point with `b = 0` was then outside its bounds and refused, with the bound already at the optimum. The three reductions that see only the model, that one, `symmetry::halved` and `interchange::numbered`, now get the list of such columns (`Completion::with_loose`) and leave them alone. A new column that gets its value from outside the rows has to be on that list.
 
+**Where the points cannot be judged.** A check that is missing is not a model with nothing to check, and the first form of `poles.py` gave `None` for both. With an extension that has no `PoleCheck`, `solver="bb"` then certified 0 for `z / t >= 2`, `z <= t`, `t == x + y + z`, a model without a solution (review of #2977). There is now a third answer (`NotJudged`), for an older extension, a model that the crate has no form of, and an evaluator with other rows. If a divisor or the argument of a logarithm can come near its pole in the declared box, by intervals, the point stays and gets no certificate (`certificate/pole_check_unavailable`). A model that stays off its poles, as with `x / (y + 0.5)`, keeps its certificate. On this build none of the 184 `.nl` files of the repository is in that state.
+
+To say it aloud showed one more place: `verify_point(variables=...)` puts frozen records where the model has its columns, the crate had no form of that, and the point `z = 2e-15`, `t = 1e-15` passed. The records are now made columns, each for the one at its place in the expressions.
+
+**An integer beside a share that is not 0.** The rule moves the box of the integer from `c` to `c + 1`, and `c` can be the end `1.999999998` of `implied_bounds`, which has room: the 2 would then be cut off. The rule now takes whole `c` only. In 400 random models with an integer in a row through the pole, 304 of its 646 places are fractional, 240 of them by that room. In 1,500 such models the rule never met one at the end of a box, and no answer was wrong.
+
 **`optimal` and `infeasible` for one model.** Seed 66 is `optimal` at 0.5 with `DISCOPT_SHARE_COLUMNS=0` and `infeasible` now. Its rows leave `x0 = 0` only, where `z / x0^0.5` is `0 / 0`. The point has `x0 = 1.1e-11`, within the tolerance of the rows, and the model has no solution.
 
 **What is left.**
 
 - `solver="bb"`, the tree in Python, has none of the new rows. It ends open on these models, and no longer with a wrong answer.
+- The new rows have no switch of their own: `DISCOPT_SHARE_COLUMNS=0` leaves out the shares with them.
 - Rows that are not linear are not used at the pole. `z^2 <= t^2` with `z / t >= 2` ends open.
 - A function that stands at its value does not move. What a row is missed by is not followed through the function's argument.
 - A quotient over a pole inside a disjunct has no big-M, and that is refused by name, as before.

@@ -957,8 +957,11 @@ fn propagate_fixpoint_rounds(
                 (lo[r], hi[r]) = (lo[r].max(0.0), hi[r].min(0.0));
                 changed = true;
             }
-            // And where the other is not 0, an integer is not there.
-            if spec.integrality[x] && (lo[r] > 1e-9 || hi[r] < -1e-9) {
+            // And where the other is not 0, an integer is not there. It never is where `c` is
+            // none, as an end from `implied_bounds` with its room can be: `c + 1` would then
+            // cut off the integer next to `c`.
+            let whole = spec.integrality[x] && c.fract() == 0.0;
+            if whole && (lo[r] > 1e-9 || hi[r] < -1e-9) {
                 if lo[x] == c {
                     lo[x] = c + 1.0;
                     changed = true;
@@ -1277,6 +1280,21 @@ mod tests {
         assert_eq!(ends(-1.0, 0.0), Some((0.0, 0.0)));
         assert_eq!(ends(0.0, 0.5), Some((1.0, 1.0)));
         assert_eq!(ends(-1.0, 0.5), None);
+        // An end with room is no integer, and the one next to it stays: 2 here, from below and
+        // from above.
+        for (c, range) in [
+            (1.999999998, (1.999999998, 5.0)),
+            (2.000000002, (0.0, 2.000000002)),
+        ] {
+            spec.zeros = vec![(0, c, 1)];
+            let (mut lo, mut hi) = (vec![range.0, -2.0, 0.0], vec![range.1, -1.0, 1.0]);
+            assert!(propagate_spec_fixpoint(&spec, &mut lo, &mut hi, None, 10));
+            assert_eq!(
+                (lo[0], hi[0]),
+                (range.0.ceil().min(2.0), range.1.floor()),
+                "{c}"
+            );
+        }
     }
 
     #[test]

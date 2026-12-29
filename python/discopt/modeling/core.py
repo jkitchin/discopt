@@ -12888,11 +12888,17 @@ class Model:
             ``t = 1e-14``, in a model without a solution
             (:func:`~discopt.validation.poles.undecided_near_a_pole`). Such a point is
             no more ``feasible`` than ``optimal``.
+
+            A model that can come near a pole and whose rows cannot be judged together, as with
+            an extension older than this package, keeps its point without a certificate:
+            ``solver_stats["certificate/pole_check_unavailable"]``. That is none of
+            :data:`_ROUTE_REFUSAL_STATS`, which take the point away. Nothing after this
+            grants a certificate.
             """
             if not res.x:
                 return
             from discopt._relax.model_utils import flat_values
-            from discopt.validation.poles import undecided_near_a_pole
+            from discopt.validation.poles import not_judged_near_a_pole, undecided_near_a_pole
 
             if evaluator is None or declared is None:
                 if not _model_unchanged_since_entry():
@@ -12911,10 +12917,24 @@ class Model:
                 flat_values([d.ub for d in declared]),
                 logic,
             )
-            if why is None:
-                return
             import logging as _ulogging
 
+            if why is None:
+                why = not_judged_near_a_pole(self, evaluator, logic)
+                if why is None or not (res.status == "optimal" or res.gap_certified):
+                    return
+                _ulogging.getLogger("discopt.solver").warning(
+                    "the point with objective %s gets no certificate: the model can come near a "
+                    "pole, and its rows cannot be judged together there: %s",
+                    res.objective,
+                    why,
+                )
+                if res.status == "optimal":
+                    res.status = "feasible"
+                res.gap_certified = False
+                res.solver_stats = dict(res.solver_stats or {})
+                res.solver_stats["certificate/pole_check_unavailable"] = 1.0
+                return
             _ulogging.getLogger("discopt.solver").warning(
                 "the point with objective %s is refused: %s", res.objective, why
             )
