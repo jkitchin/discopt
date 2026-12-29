@@ -94,9 +94,11 @@ pub(crate) fn prove(
             open.push((k, row));
         }
     }
-    // No better solution at all breaks no row. For no solution at all, that was tried.
-    if !empty && !open.is_empty() && !is_over() {
-        let found = other(&base, &own(usize::MAX, most.mul_f64(WHOLE)));
+    // No better solution at all breaks no row, not even one that is not kept any more. For no
+    // solution at all, that was tried.
+    if !empty && (!open.is_empty() || shared.has_forgotten()) && !is_over() {
+        let share = if open.is_empty() { 1.0 } else { WHOLE };
+        let found = other(&base, &own(usize::MAX, most.mul_f64(share)));
         if found
             .as_ref()
             .is_some_and(|f| f.status == SolveStatus::Infeasible)

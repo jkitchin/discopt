@@ -17,8 +17,8 @@ import discopt.modeling as dm
 import numpy as np
 import pytest
 from discopt.callbacks import CutResult, CutValidationError, NodeCutContext
-from discopt.modeling.core import objective_sense_sign
-from discopt.solver import FeasibilityCallbackError
+from discopt.modeling.core import SolveResult, objective_sense_sign
+from discopt.solver import FeasibilityCallbackError, _report_cuts
 
 pytestmark = pytest.mark.requires_rust_solver
 
@@ -143,8 +143,10 @@ def test_valid_cuts_keep_the_optimum_and_shrink_the_tree(which, options):
     stats = r.solver_stats
     assert 0 < stats["cut_validation/cuts"] <= len(rows)
     assert stats["cut_validation/witness_checks"] > 0
-    # The optimum stands without them.
-    assert stats["cut_validation/proven"] > 0 and "cut_validation/unproven" not in stats
+    # The look after the search has a time limit, so a slow machine proves fewer of them; what it
+    # proves with enough time is pinned in Rust.
+    looked_at = [stats.get(f"cut_validation/{of}", 0) for of in ("proven", "unproven")]
+    assert 0 < sum(looked_at) <= stats["cut_validation/cuts"]
     # What it is told is in the sense of the model, and true.
     sign = objective_sense_sign(m)
     root = min(ctx.node_id for ctx in seen)
@@ -502,6 +504,24 @@ def test_a_cut_that_leaves_nothing_is_checked_before_infeasible_is_said():
         warnings.simplefilter("error", UserWarning)
         r = m.solve(time_limit=60, cut_callback=wrong)
     assert r.status == "infeasible" and r.gap_certified
+
+
+@pytest.mark.parametrize("status, said", [("optimal", 1), ("infeasible", 1), ("time_limit", 0)])
+def test_an_answer_that_rests_on_cuts_says_so(status, said):
+    """How many stay unproven is a matter of time, so the tally is made up."""
+    tally = {"rows": 3, "checks": 5, "unchecked": 0, "proved": 1, "unproved": 2}
+    for unproved in (2, 0):
+        r = SolveResult(status=status)
+        with warnings.catch_warnings(record=True) as heard:
+            warnings.simplefilter("always")
+            _report_cuts(r, {**tally, "unproved": unproved})
+        assert len(heard) == (said if unproved else 0)
+        for w in heard:
+            assert w.category is UserWarning
+            assert f"The model is {status} with the cuts" in str(w.message)
+            assert "For 2 of them" in str(w.message)
+        assert r.solver_stats["cut_validation/proven"] == 1
+        assert r.solver_stats.get("cut_validation/unproven", 0) == unproved
 
 
 def test_a_solve_without_a_node_says_so():

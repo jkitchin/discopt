@@ -11941,7 +11941,11 @@ class Model:
             BOX, its relaxation solution and the incumbent, and returns a list of
             :class:`~discopt.callbacks.CutResult` (possibly empty). Where they
             move the relaxation solution it is called again for the same node, up
-            to 30 times at the root and 3 times below it.
+            to 30 times at the root and 3 times below it, whichever tree the
+            Rust solver uses. A convex model first has up to 30 rounds on its
+            relaxation alone, before the tree and its root. At a node whose
+            relaxation solution is integer it is not called in a linear or a
+            convex model.
             The default solver and ``solver="rust"`` put the cuts into the node's
             relaxation, so they raise its bound, also in a nonconvex model. A
             linear or a convex model with a cut callback runs on the search that
@@ -11968,8 +11972,9 @@ class Model:
             the answer does not rest on the cut, and
             ``SolveResult.solver_stats["cut_validation/proven"]`` counts it.
             ``["cut_validation/unproven"]`` counts the others that a relaxation
-            used: for these the ``optimal`` is worth as much as your word. With
-            ``solver="bb"`` there is no such look.
+            used. An ``optimal`` or ``infeasible`` with any of these is worth as
+            much as your word, and a warning says so. With ``solver="bb"`` there
+            is no such look.
         solver : str, optional
             Optional backend selector.
 

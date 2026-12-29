@@ -10,6 +10,7 @@ use discopt_core::bnb::point_check::PointCheck;
 use discopt_core::bnb::spatial_solve::Solution;
 use discopt_core::expr::{ModelRepr, ObjectiveSense, VarType};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 const INF: f64 = f64::INFINITY;
 
@@ -76,18 +77,32 @@ fn random(r: &mut Random, kind: Kind, with_y: bool) -> (ModelRepr, Vec<Vec<f64>>
     (m, all)
 }
 
+/// For the look after a solve: what is proved does not depend on the machine then.
+const ENOUGH: Duration = Duration::from_secs(60);
+
 /// `solve` with a caller who writes the rows that `f` has for a node, and where he was asked.
 fn cut(
+    m: &ModelRepr,
+    opts: &SolveOptions,
+    f: impl FnMut(&CutNode) -> Vec<Row> + Send + 'static,
+) -> (Solution, CutReport, Vec<CutNode>) {
+    cut_within(ENOUGH, m, opts, f)
+}
+
+/// [`cut`] with `least` for the look after the solve.
+fn cut_within(
+    least: Duration,
     m: &ModelRepr,
     opts: &SolveOptions,
     mut f: impl FnMut(&CutNode) -> Vec<Row> + Send + 'static,
 ) -> (Solution, CutReport, Vec<CutNode>) {
     let seen: Arc<Mutex<Vec<CutNode>>> = Arc::default();
     let to = Arc::clone(&seen);
-    let cutting = cut_at_nodes(m, opts, move |at| {
+    let mut cutting = cut_at_nodes(m, opts, move |at| {
         to.lock().unwrap().push(at.clone());
         f(at)
     });
+    cutting.least = least;
     let found = cutting.solve(
         opts,
         |s| s,
@@ -654,6 +669,8 @@ fn a_wrong_row_that_no_search_met_is_found_after_it() {
 /// It does not show that `x <= y` is wrong, and that `x <= y - 0.2` is wrong is still seen.
 #[test]
 fn a_row_that_holds_is_not_refused_for_a_tolerance() {
+    // Nobody can prove a row that is broken by less than the tolerance.
+    let short = Duration::from_millis(500);
     let (mut compared, mut refused) = (0, 0);
     for seed in 1..=12 {
         for power in [2, 4] {
@@ -691,7 +708,7 @@ fn a_row_that_holds_is_not_refused_for_a_tolerance() {
                         false => vec![row(1.0)],
                     }
                 };
-                let (found, report, _) = cut(&whole(&m), &opts(), rows);
+                let (found, report, _) = cut_within(short, &whole(&m), &opts(), rows);
                 let what = format!("{seed} {power} {by} {found:?} {report:?}");
                 if by == 0.0 {
                     assert!(report.excluded.is_none(), "{what}");
@@ -705,4 +722,83 @@ fn a_row_that_holds_is_not_refused_for_a_tolerance() {
     }
     println!("{compared} comparisons, {refused} refused");
     assert!(compared > 20 && refused > 10);
+}
+
+/// Someone who writes rows may solve models himself to find them, the one that is solved as
+/// well, on the thread that asks him: that neither waits for the first solve nor asks him.
+#[test]
+fn he_who_writes_rows_may_solve_a_model_himself() {
+    let (done, waits) = std::sync::mpsc::channel();
+    let all = move || {
+        let r = &mut Random(9);
+        // One of each kind where he is asked.
+        let mut some = |kind| loop {
+            let (m, all) = random(r, kind, false);
+            let (found, report, _) = cut(&m, &opts(), |_| Vec::new());
+            if report.asked > 0 {
+                return (m, all, found.objective.unwrap());
+            }
+        };
+        let models = KINDS.map(&mut some);
+        for (m, all, value) in models.clone() {
+            let (his, points) = (models.clone(), all);
+            let (found, report, seen) = cut(&m, &opts(), move |at| {
+                for (m, _, value) in &his {
+                    let own = solve(m, &opts()).unwrap();
+                    assert!((own.objective.unwrap() - value).abs() < 1e-5, "{own:?}");
+                    // It counts as a part of a linear search on this thread, which asks nobody.
+                    let (own, report, seen) = cut(m, &opts(), |_| Vec::new());
+                    assert!((own.objective.unwrap() - value).abs() < 1e-5, "{own:?}");
+                    assert_eq!(report.asked, seen.len());
+                }
+                separates(&points, &at.x).into_iter().collect()
+            });
+            assert!(report.asked == seen.len() && report.rows > 0, "{report:?}");
+            assert!(report.excluded.is_none(), "{report:?}");
+            assert!((found.objective.unwrap() - value).abs() < 1e-5, "{found:?}");
+            done.send(report.asked).unwrap();
+        }
+    };
+    let solves = std::thread::spawn(all);
+    let limit = Duration::from_secs(120);
+    let asked: Vec<usize> = (0..3)
+        .map_while(|_| waits.recv_timeout(limit).ok())
+        .collect();
+    println!("{asked:?} asked");
+    assert_eq!(asked.len(), 3, "it hangs or failed after {asked:?}");
+    solves.join().unwrap();
+}
+
+/// A row that a search was given stays unproved when it is not kept any more.
+#[test]
+fn a_row_that_is_forgotten_is_not_proved() {
+    let m = hyperbolas(None);
+    let rounds = || {
+        let mut round = 0;
+        move |_: &CutNode| {
+            round += 1;
+            let loose = |k| Row {
+                terms: vec![(0, 1.0)],
+                lower: -INF,
+                upper: 4.0 + f64::from(k),
+            };
+            match round {
+                1 => facets(None),
+                2 => (0..20_001).map(loose).collect(),
+                _ => Vec::new(),
+            }
+        }
+    };
+    // Nobody looks for a solution that breaks one.
+    let cutting = cut_at_nodes(&m, &opts(), rounds());
+    let by = |opts: &SolveOptions| solve(&m, opts).map(Some);
+    let found = cutting.solve(&opts(), |s| s, by, |_, _| None).unwrap();
+    let report = cutting.report();
+    drop(cutting);
+    assert_eq!(found.unwrap().status, SolveStatus::Optimal);
+    assert_eq!((report.rows, report.proved), (9 + 20_001, 0));
+    assert_eq!(report.unproved, 9);
+    // That there is no better solution at all proves them as well.
+    let (_, report, _) = cut(&m, &opts(), rounds());
+    assert_eq!(report.unproved, 0, "{report:?}");
 }

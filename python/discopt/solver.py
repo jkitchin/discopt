@@ -47554,11 +47554,13 @@ def _report_cuts(result: SolveResult, cuts: Mapping[str, Any]) -> None:
     }
     stats = {f"cut_validation/{key}": float(value) for key, value in tally.items() if value}
     result.solver_stats = {**(result.solver_stats or {}), **stats}
-    if result.status == "infeasible" and cuts["unproved"]:
+    if result.status in ("optimal", "infeasible") and cuts["unproved"]:
+        what = "a better solution" if result.status == "optimal" else "a feasible point"
         warnings.warn(
-            f"The model is infeasible with the cuts of cut_callback. For {cuts['unproved']} of "
-            "them a short search neither found a feasible point that breaks it nor proved that "
-            "there is none, so the answer is right only if they are valid.",
+            f"The model is {result.status} with the cuts of cut_callback. For "
+            f"{cuts['unproved']} of them a short search neither found {what} that breaks it nor "
+            "proved that there is none, so the answer is right only if they are valid "
+            '(solver_stats["cut_validation/unproven"]).',
             UserWarning,
             stacklevel=2,
         )

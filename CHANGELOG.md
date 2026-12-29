@@ -190,16 +190,16 @@ The release procedure that produces these entries is documented in
   model (#2610).** It sent every model to the search in Python, where on a nonconvex one the cuts helped the local
   solves and not the bound. Now the Rust solver asks for cuts at each open node, for linear models, convex ones with
   integers, declared logic and nonconvex models, and puts them into the relaxation there. `solver="rust"` takes the
-  callback too; it refused it. Where a cut moved the relaxation solution the callback is asked again at the same
-  node. **Cuts are checked in both directions**: each against the feasible points known so far, and each new point
-  against the cuts so far. **After the search it looks for a better solution that breaks a cut**, for a quarter of the
-  solve's time or half a second at most. A wrong cut that no point had shown until then ends the solve with the
-  same `CutValidationError`, and `solver_stats["cut_validation/proven"]` and `["cut_validation/unproven"]` count the
-  cuts that the answer is proven not to rest on and the others. An `infeasible` that rests on cuts says so in a
-  warning. A valid cut is no longer refused because a point within the tolerances of a model without interior, such as
-  `(x - y)**2 <= 0`, breaks it. A solve that ends without calling it, or `node_callback`,
-  says so in a `UserWarning`, also for a geometric program or a convex model without integers. The ReLU separator of `discopt.ml` keeps its own
-  route on the same engine. `solver="bb"` still runs the older engines.
+  callback too; it refused it. Where a cut moved the relaxation solution the callback is asked again at the same node.
+  **Cuts are checked in both directions**: each against the feasible points known so far, and each new point against
+  the cuts so far. **After the search it looks for a better solution that breaks a cut**, for a quarter of the solve's
+  time or half a second at most. A wrong cut that no point had shown until then ends the solve with the same
+  `CutValidationError`, and `solver_stats["cut_validation/proven"]` and `["cut_validation/unproven"]` count the cuts
+  that the answer is proven not to rest on and the others. An `optimal` or `infeasible` that rests on cuts of the
+  second kind says so in a warning. A valid cut is no longer refused because a point within the tolerances of a model
+  without interior, such as `(x - y)**2 <= 0`, breaks it. A solve that ends without calling it, or `node_callback`,
+  says so in a `UserWarning`, also for a geometric program or a convex model without integers. The ReLU separator of
+  `discopt.ml` keeps its own route on the same engine. `solver="bb"` still runs the older engines.
 - **`incumbent_callback` and `lazy_constraints` no longer take a model away from the Rust solver (#2610).** They sent
   every nonlinear model, and with `incumbent_callback` every linear one, to the search in Python. Now the Rust solver
   asks them about each point that would be the best one, for linear models, convex ones with integers, declared logic

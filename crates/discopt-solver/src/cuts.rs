@@ -104,6 +104,8 @@ pub type OnCut = Box<dyn FnMut(&CutNode) -> Vec<Row> + Send>;
 #[must_use = "the caller is asked only while this lives"]
 pub struct CutsAtNodes<'m> {
     shared: Arc<Shared>,
+    /// [`LEAST_LOOK`]. A test of what is proved gives more, for a slow machine.
+    pub(crate) least: Duration,
     _cutting: Cutting,
     _current: Current,
     _watching: Watching<'m>,
@@ -143,7 +145,7 @@ impl CutsAtNodes<'_> {
         let empty = |t: &T| solution(t).status == SolveStatus::Infeasible;
         if empty(&first) {
             let again = SolveOptions {
-                time_limit: Some(left().min((2 * took).max(Duration::from_secs(1)))),
+                time_limit: Some(left().min(2 * took.max(self.least))),
                 ..opts.clone()
             };
             if let Some(second) = by(&again)? {
@@ -155,7 +157,7 @@ impl CutsAtNodes<'_> {
         }
         let _current = Current(CURRENT.replace(None));
         let _unheard = debug::listen_to_none();
-        let most = left().min(took.mul_f64(LOOK_SHARE).max(LEAST_LOOK));
+        let most = left().min(took.mul_f64(LOOK_SHARE).max(self.least));
         cut_proofs::prove(&self.shared, solution(&first), opts, most, other);
         if let Some(log) = &opts.log {
             let CutReport {
@@ -199,8 +201,7 @@ pub fn cut_at_nodes<'m>(
     let own = one_per_scalar(model).and_then(Result::ok);
     let own = own.unwrap_or_else(|| model.clone());
     let ends = own.variables.iter().map(|v| (v.lb[0], v.ub[0]));
-    let shared = Arc::new(Shared(Mutex::new(State {
-        f: Box::new(f),
+    let state = State {
         ends: ends.collect(),
         model: own,
         switched: opts.switched,
@@ -216,7 +217,11 @@ pub fn cut_at_nodes<'m>(
         report: CutReport::default(),
         gone_unchecked: 0,
         gone_given: 0,
-    })));
+    };
+    let shared = Arc::new(Shared {
+        caller: Mutex::new(Box::new(f)),
+        state: Mutex::new(state),
+    });
     let hears = Arc::clone(&shared);
     let watching = watch(model, opts, move |now| {
         let state = &mut *hears.lock();
@@ -237,6 +242,7 @@ pub fn cut_at_nodes<'m>(
         true
     });
     CutsAtNodes {
+        least: LEAST_LOOK,
         _cutting: caller_cuts::cut_by(Some(Arc::clone(&shared) as _)),
         _current: Current(CURRENT.replace(Some(Arc::clone(&shared)))),
         _watching: watching,
@@ -270,10 +276,13 @@ pub(crate) fn judged() -> Option<Arc<Shared>> {
     Some(shared)
 }
 
-pub(crate) struct Shared(Mutex<State>);
+pub(crate) struct Shared {
+    /// Never asked while `state` is locked: he may solve a model of his own on this thread.
+    caller: Mutex<OnCut>,
+    state: Mutex<State>,
+}
 
 struct State {
-    f: OnCut,
     /// The model as given, with a variable for each scalar, and its box.
     model: ModelRepr,
     ends: Vec<(f64, f64)>,
@@ -371,7 +380,17 @@ impl Kept {
 
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What the caller writes for `at`. A solve that he starts on this thread is his own: it asks
+    /// nobody here and is not told of.
+    fn ask(&self, at: &CutNode) -> Vec<Row> {
+        let _nobody = caller_cuts::cut_by(None);
+        let _current = Current(CURRENT.replace(None));
+        let _unheard = debug::listen_to_none();
+        let mut caller = self.caller.lock().unwrap_or_else(PoisonError::into_inner);
+        (*caller)(at)
     }
 
     /// Whether a row left out a solution: nothing that is found from now on counts.
@@ -389,6 +408,11 @@ impl Shared {
         let state = self.lock();
         let rows = state.rows.iter().cloned().enumerate();
         rows.filter(|(_, r)| r.given && !r.proved).collect()
+    }
+
+    /// Whether a search was given rows that are not kept any more.
+    pub(crate) fn has_forgotten(&self) -> bool {
+        self.lock().gone_given > 0
     }
 
     /// The answer holds without any row, also those that are not kept any more.
@@ -514,7 +538,8 @@ impl Cutter for Shared {
     }
 
     fn rows(&self, place: &Place) -> Vec<FixedRow> {
-        let state = &mut *self.lock();
+        let mut guard = self.lock();
+        let state = &mut *guard;
         if state.report.excluded.is_some() || clock::raised() {
             return Vec::new();
         }
@@ -546,7 +571,11 @@ impl Cutter for Shared {
             best: state.best,
         };
         state.report.asked += 1;
-        for row in (state.f)(&at) {
+        drop(guard);
+        let written = self.ask(&at);
+        let mut guard = self.lock();
+        let state = &mut *guard;
+        for row in written {
             state.write(row);
         }
         if state.report.excluded.is_some() {
