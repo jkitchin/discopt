@@ -1368,7 +1368,9 @@ pub fn solve_spatial_tree_watched(
     value_fn: Option<&mut IncumbentValueFn<'_>>,
     watch: Option<&mut WatchFn<'_>>,
 ) -> SpatialTreeResult {
-    solve_spatial_tree_recorded(spec, config, opts, hook, None, value_fn, watch, None, None)
+    solve_spatial_tree_recorded(
+        spec, config, opts, hook, None, value_fn, None, 0.0, watch, None, None,
+    )
 }
 
 /// [`solve_spatial_tree_watched`] that writes its splits and leaves to `record` (#2610). If
@@ -1383,14 +1385,18 @@ pub(crate) fn solve_spatial_tree_recorded(
     hook: Option<&mut PrimalHook<'_>>,
     lns_hook: Option<&mut LnsHook<'_>>,
     value_fn: Option<&mut IncumbentValueFn<'_>>,
+    floor_hook: Option<&mut FloorHook<'_>>,
+    floor_after_s: f64,
     watch: Option<&mut WatchFn<'_>>,
     record: Option<&mut Record>,
     region: Option<&mut RegionFn<'_>>,
 ) -> SpatialTreeResult {
-    let mut floor = FloorState::new(None, 0.0);
-    solve_tree(
+    let mut floor = FloorState::new(floor_hook, floor_after_s);
+    let mut res = solve_tree(
         spec, config, opts, hook, value_fn, None, lns_hook, None, &mut floor, watch, record, region,
-    )
+    );
+    res.bound = floor.under(&res);
+    res
 }
 
 /// A caller's exact emptiness proof for a node box (#2773), handed every column of
@@ -1456,6 +1462,13 @@ impl<'a, 'b> FloorState<'a, 'b> {
             n_calls: 0,
         }
     }
+
+    /// The bound of `res` with the floor: nothing better than both the floor and the
+    /// incumbent exists.
+    fn under(&self, res: &SpatialTreeResult) -> f64 {
+        let best = res.incumbent.unwrap_or(f64::INFINITY);
+        res.bound.max(self.floor.min(best))
+    }
 }
 
 /// [`solve_spatial_tree_proved`] with a [`FloorHook`] (#2894) whose first call comes
@@ -1479,10 +1492,7 @@ pub fn solve_spatial_tree_floored(
         spec, config, opts, hook, value_fn, observer, lns_hook, box_proof, &mut st, None, None,
         None,
     );
-    // Nothing better than both the floor and the incumbent exists.
-    res.bound = res
-        .bound
-        .max(st.floor.min(res.incumbent.unwrap_or(f64::INFINITY)));
+    res.bound = st.under(&res);
     (res, st.floor, st.n_calls)
 }
 
@@ -1864,7 +1874,8 @@ fn solve_tree(
             w(&TreeProgress {
                 node_count,
                 open_nodes: heap.len() + 1,
-                bound: global_lb_closed.min(parent_bound).min(frontier),
+                bound: (global_lb_closed.min(parent_bound).min(frontier))
+                    .max(fl.floor.min(incumbent.unwrap_or(f64::INFINITY))),
                 incumbent,
             })
         });

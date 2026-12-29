@@ -39,13 +39,12 @@
 "python/tests/test_1979_ex8_5_unbounded_root.py::test_ex8_5_3_gets_a_sound_bound_with_the_bundle": 42.33,
 "python/tests/test_1983_kernel_cutoff_obbt_slack.py::test_fallback_bound_that_closes_the_gap_certifies": 24.32,
 "python/tests/test_1983_kernel_cutoff_obbt_slack.py::test_slack_off_certifies_on_either_root_arm": 24.06,
-"python/tests/test_1990_multilinear_split.py::test_ex1252a_certifies_by_default": 41.5,
+"python/tests/test_1990_multilinear_split.py::test_ex1252a_certifies_by_default[0-native-spatial]": 41.5,
 "python/tests/test_2059_soc_outer.py::test_issue_2059_portfol_classical050_1_certifies": 137.14,
 "python/tests/test_2069_lazy_master_independent_confirm.py::test_clay0203_never_certifies_above_the_optimum": 119.69,
 "python/tests/test_disjunctive_config_bound.py::test_ex1252_pass_clears_stage2_gate": 64.3,
 "python/tests/test_disjunctive_config_bound.py::test_ex1252_spatial_recursion_clears_721_bar": 170.97,
 "python/tests/test_factorable_reform.py::test_r4_flag_on_unpins_pinned_product": 47.63,
 "python/tests/test_integer_multilinear_reform.py::test_ex1252_multilinear_reform_sound_and_lifts_bound": 200.03,
-"python/tests/test_integer_multilinear_reform.py::test_ex1252_short_budget_declines_reform_no_regression": 52.08,
-"python/tests/test_issue_1970_spatial_branching.py::test_nous1_certifies": 63.79
+"python/tests/test_issue_1970_spatial_branching.py::test_nous1_certifies[0]": 63.79
 }

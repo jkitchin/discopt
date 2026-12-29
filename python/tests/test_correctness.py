@@ -136,6 +136,18 @@ def _build_simple_minlp() -> Model:
     return example_simple_minlp()
 
 
+def _build_convex_fixed_nlp_minlp() -> dm.Model:
+    """A convex MINLP whose relaxation has ``b`` fractional, so its solve has to branch."""
+    m = dm.Model("convex_route_fixed_nlp")
+    x = m.continuous("x", lb=-3, ub=3)
+    z = m.continuous("z", lb=-3, ub=3)
+    b = m.binary("b")
+    m.minimize(x**2 + z**2 + 0.5 * b)
+    m.subject_to(x + z >= 1.5 - 2 * b)
+    m.subject_to(x * x + z * z <= 4)
+    return m
+
+
 def _spy_oa_nlp_solves(monkeypatch) -> dict:
     """Count OA's NLP solves as ``subnlp_calls`` defines them: the root relaxation
     (``relax``) and fixed-integer subproblems (``sub``).
@@ -983,8 +995,23 @@ class TestMINLP:
         )
         assert r.node_count >= 1, "MINLP should use branch-and-bound"
 
+    @pytest.mark.requires_rust_solver
+    def test_default_convex_solve_reports_its_work(self) -> None:
+        """#1269 on the default since #2610, the Rust solver: nodes, and local solves in
+        ``solver_stats``. ``subnlp_calls`` counts a heuristic of the Python routes and stays 0.
+        Measured 2026-12-28: 1 node and 3 local solves; 3 nodes and 2 on the other model."""
+        for model in (_build_simple_minlp(), _build_convex_fixed_nlp_minlp()):
+            r = model.solve()
+            assert r.status == "optimal"
+            assert r.algorithm_route.startswith("rust-convex"), r.algorithm_route
+            assert r.node_count >= 1
+            assert r.solver_stats["rust/local_calls"] >= 1
+
+    @pytest.mark.usefixtures("other_routes")
     def test_default_convex_route_reports_its_work(self, monkeypatch) -> None:
-        """#1269: the default solve is a MIP-NLP route that reports its work.
+        """#1269: the convex MIP-NLP route reports its work. It was the default when this
+        was written, and is what ``DISCOPT_CONVEX_CRATE=0`` and a model that the Rust solver
+        leaves open still take (#2610).
 
         Its work is reported as master MILP solves and NLP subproblems. The route
         was OA when this was written, which runs no tree: ``node_count`` is 0. Since
@@ -1014,18 +1041,13 @@ class TestMINLP:
         assert seen["relax"] + seen["sub"] >= 1, "the route solved no NLP at all"
         assert r.subnlp_calls == seen["sub"], (r.subnlp_calls, seen)
 
+    @pytest.mark.usefixtures("other_routes")
     def test_convex_route_counts_each_fixed_nlp_once(self, monkeypatch) -> None:
         """#2226 review: the count must match on a model that DOES pose fixed NLPs,
         or the comparison above only ever checks 0 == 0 (CLAUDE.md §6). The
         relaxation optimum here has ``b`` fractional, so the master poses fixed-integer
         NLPs (measured 2026-11-18: 3 subproblems, ``subnlp_calls == 3``)."""
-        m = dm.Model("convex_route_fixed_nlp")
-        x = m.continuous("x", lb=-3, ub=3)
-        z = m.continuous("z", lb=-3, ub=3)
-        b = m.binary("b")
-        m.minimize(x**2 + z**2 + 0.5 * b)
-        m.subject_to(x + z >= 1.5 - 2 * b)
-        m.subject_to(x * x + z * z <= 4)
+        m = _build_convex_fixed_nlp_minlp()
         seen = _spy_oa_nlp_solves(monkeypatch)
         r = m.solve()
         assert r.status == "optimal"

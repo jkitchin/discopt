@@ -47,7 +47,8 @@ pub fn is_rounded_py(py: Python<'_>, repr: &PyModelRepr) -> bool {
 /// progress, and `finder` without arguments if a spatial search has no point after a while;
 /// it returns one, or `None`.
 /// `switched` is for a model whose rows stand for conditions that an integer switches on, and
-/// `others_follow` for a caller with another method for a model that this one refuses.
+/// `others_follow` for a caller with another method for a model that this one refuses. Without
+/// `shrink` the model is searched as it is, for a caller that has made it smaller already.
 ///
 /// `debug` is a `discopt.debug._crate.Bridge`. The dict has what is left of its session in
 /// `debug` then.
@@ -67,7 +68,7 @@ pub fn is_rounded_py(py: Python<'_>, repr: &PyModelRepr) -> bool {
 /// open what a refusal says of other points with the same integers, or got a `None`. An
 /// exception is as in `on_node`.
 #[pyfunction]
-#[pyo3(signature = (repr, time_limit_s=None, rel_gap=1e-4, abs_gap=1e-6, max_nodes=None, threads=1, start=None, log=None, finder=None, switched=false, others_follow=false, debug=None, on_node=None, on_point=None, writes_rows=false))]
+#[pyo3(signature = (repr, time_limit_s=None, rel_gap=1e-4, abs_gap=1e-6, max_nodes=None, threads=1, start=None, log=None, finder=None, switched=false, others_follow=false, shrink=true, debug=None, on_node=None, on_point=None, writes_rows=false))]
 #[allow(clippy::too_many_arguments)]
 pub fn solve_model_py<'py>(
     py: Python<'py>,
@@ -82,12 +83,13 @@ pub fn solve_model_py<'py>(
     finder: Option<PyObject>,
     switched: bool,
     others_follow: bool,
+    shrink: bool,
     debug: Option<Bound<'py, PyAny>>,
     on_node: Option<PyObject>,
     on_point: Option<PyObject>,
     writes_rows: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let opts = SolveOptions {
+    let mut opts = SolveOptions {
         time_limit: time_limit_s.map(seconds).transpose()?.flatten(),
         rel_gap,
         abs_gap,
@@ -102,6 +104,7 @@ pub fn solve_model_py<'py>(
         others_follow,
         ..SolveOptions::default()
     };
+    opts.extra.shrink = shrink;
     let by = |model: &ModelRepr, opts: &SolveOptions| solve(model, opts).map(Some);
     let told = Told {
         on_node,

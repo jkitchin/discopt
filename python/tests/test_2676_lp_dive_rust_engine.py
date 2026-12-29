@@ -331,7 +331,11 @@ def test_persistent_lp_is_used_only_where_its_verdict_proves_nothing():
 
     The tangent-plane solve gives up on any status but ``optimal``, and takes only the
     weights of a combination from the LP: ``combined_bound`` is valid for any weights
-    (``test_2893_open_bounds.py::test_combined_bound_is_valid_for_any_weights``)."""
+    (``test_2893_open_bounds.py::test_combined_bound_is_valid_for_any_weights``).
+
+    The root sweep of the spatial tree (``root_tighten.rs``) gives up on any status but
+    ``optimal`` too, and a side moves only to what ``obbt_sweep::certified_probe`` proves
+    from the duals, the bound that the sweep without this engine has."""
     pkg = pathlib.Path(LD.__file__).resolve().parent
     files = [p for p in pkg.rglob("*.py") if "__pycache__" not in p.parts]
     users = set()
@@ -357,4 +361,5 @@ def test_persistent_lp_is_used_only_where_its_verdict_proves_nothing():
     rs = [p for p in crates.rglob("*.rs") if "target" not in p.parts]
     if rs:  # a source checkout
         users = {p.name for p in rs if "PersistentLp" in p.read_text(encoding="utf-8")}
-        assert users == {"persistent.rs", "mod.rs", "persistent_lp.rs", "lib.rs"}
+        engine = {"persistent.rs", "mod.rs", "persistent_lp.rs", "lib.rs"}
+        assert users == engine | {"root_tighten.rs"}

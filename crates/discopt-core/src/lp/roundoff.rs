@@ -7,6 +7,8 @@
 //! several times a plain sum, so callers estimate the plain sum's error first and only
 //! switch when it exceeds [`NEGLIGIBLE`]; below it their historical bits are kept.
 
+use crate::bnb::point_check::is_decimal;
+
 /// An absolute error no caller acts on: far below the `1e-9` the LP itself is solved to.
 pub(crate) const NEGLIGIBLE: f64 = 1e-10;
 
@@ -49,6 +51,123 @@ impl Sum {
         self.hi = h;
         self.lo = l;
     }
+}
+
+/// What a row's constant, or its factor of one column, is the sum of: products of two
+/// numbers each.
+#[derive(Clone, Copy)]
+pub(crate) struct Parts {
+    /// The sum as floating point has it, in the order the parts came in.
+    pub plain: f64,
+    pub exact: Sum,
+    /// Sum of the sizes of the parts,
+    pub size: f64,
+    /// and of those with a decimal number in them, whose last digit is a rounding.
+    pub decimals: f64,
+    /// A power of two that every part is a multiple of; 0 if a product was rounded.
+    unit: f64,
+    count: u32,
+}
+
+impl Default for Parts {
+    /// No parts.
+    fn default() -> Self {
+        Parts {
+            plain: 0.0,
+            exact: Sum::default(),
+            size: 0.0,
+            decimals: 0.0,
+            unit: f64::INFINITY,
+            count: 0,
+        }
+    }
+}
+
+impl Parts {
+    /// The one part `a * b`.
+    pub fn of(a: f64, b: f64) -> Self {
+        let mut parts = Parts::default();
+        parts.add(a, b);
+        parts
+    }
+
+    pub fn add(&mut self, a: f64, b: f64) {
+        let (p, lost) = two_prod(a, b);
+        if p == 0.0 && lost == 0.0 {
+            return;
+        }
+        self.plain += p;
+        self.exact.add_prod(a, b);
+        self.size += p.abs();
+        if is_decimal(a) || is_decimal(b) {
+            self.decimals += p.abs();
+        }
+        let unit = if lost == 0.0 { last_place(p) } else { 0.0 };
+        self.unit = self.unit.min(unit);
+        self.count += 1;
+    }
+
+    /// Most that floating point, adding the parts in any order, is off by.
+    pub fn rounds(&self) -> f64 {
+        const MANTISSA: f64 = (1u64 << 53) as f64;
+        if self.count < 2 || self.size < self.unit * MANTISSA {
+            0.0
+        } else {
+            f64::from(self.count) * f64::EPSILON * self.size
+        }
+    }
+
+    /// Whether that may be more than 1e-10 of the sum, as where large parts cancel.
+    pub fn cancels(&self) -> bool {
+        self.rounds() > NEGLIGIBLE * self.exact.hi.abs()
+    }
+
+    /// Whether the parts are exact and no number is their sum, as with `2^60 + 1`.
+    pub fn unwritable(&self) -> bool {
+        self.decimals == 0.0 && self.exact.lo != 0.0
+    }
+
+    /// The sum as a file has it: exact, but for the roundings of decimals.
+    pub fn written(&self) -> f64 {
+        if self.decimals == 0.0 {
+            self.exact.hi
+        } else {
+            self.plain
+        }
+    }
+
+    /// The sum as a factor of a column.
+    pub fn factor(&self) -> f64 {
+        if self.cancels() {
+            self.exact.hi
+        } else {
+            self.plain
+        }
+    }
+
+    /// The sum as a number of a row.
+    pub fn number(&self) -> f64 {
+        if self.rounds() > NEGLIGIBLE {
+            self.exact.hi
+        } else {
+            self.plain
+        }
+    }
+
+    /// What the decimal numbers leave open of the sum: a few roundings of each.
+    pub fn open(&self) -> f64 {
+        2.0 * f64::EPSILON * self.decimals
+    }
+}
+
+/// The largest power of two that `v` is a multiple of, or 0 for a subnormal.
+fn last_place(v: f64) -> f64 {
+    if !v.is_normal() {
+        return 0.0;
+    }
+    let bits = v.to_bits();
+    let exponent = ((bits >> 52) & 0x7ff) as i32 - 1075;
+    2f64.powi(exponent + (bits.trailing_zeros() as i32).min(52))
 }
 
 /// `*acc += a * b` in plain floats, returning a bound on the rounding this committed.
@@ -98,6 +217,44 @@ pub(crate) fn whole_bounds(l: &[f64], u: &[f64], is_int: &[bool]) -> (Vec<f64>, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parts_that_cancel_are_told_from_parts_that_do_not() {
+        let of = |parts: &[(f64, f64)]| {
+            let mut sum = Parts::default();
+            parts.iter().for_each(|&(a, b)| sum.add(a, b));
+            sum
+        };
+        let big = 2f64.powi(60);
+        // Added up from the left, 0.
+        let lost = of(&[(-2.0, 1.0), (big, 1.0), (-1.0, big)]);
+        assert_eq!(
+            (lost.plain, lost.factor(), lost.cancels()),
+            (0.0, -2.0, true)
+        );
+        // Whole numbers within 2^53, in any order.
+        let whole = of(&[(3e12 - 2.0, 1.0), (-3e12, 1.0)]);
+        assert_eq!((whole.factor(), whole.cancels()), (-2.0, false));
+        assert_eq!((whole.rounds(), whole.open()), (0.0, 0.0));
+        // Decimals that were to cancel are within what their last digits leave open.
+        let dust = of(&[(1.0, 1.0), (-0.95, 1.0), (-1.0, 0.05)]);
+        assert!(dust.factor() != 0.0 && dust.factor().abs() <= dust.open());
+        // One part, or parts of one sign, lose nothing that counts.
+        for kept in [of(&[(0.1, 0.3)]), of(&[(0.1, 1.0), (0.2, 1.0)])] {
+            assert!(!kept.cancels());
+            assert_eq!(kept.factor(), kept.plain);
+        }
+        // An exact zero is one.
+        assert!(!of(&[(7.0, 1.0), (-7.0, 1.0)]).cancels());
+        // Whole numbers whose sum is no number; one that is a number only at the end;
+        // decimals, which are rounded themselves.
+        let edge = 2f64.powi(53);
+        assert!(of(&[(big, 1.0), (1.0, 1.0)]).unwritable());
+        let late = of(&[(edge, 1.0), (1.0, 1.0), (1.0, 1.0)]);
+        assert_eq!((late.written(), late.unwritable()), (edge + 2.0, false));
+        let tenths = of(&[(0.1, 1.0), (0.2, 1.0)]);
+        assert_eq!((tenths.written(), tenths.unwritable()), (0.1 + 0.2, false));
+    }
 
     #[test]
     fn a_cancelling_sum_keeps_its_small_terms() {

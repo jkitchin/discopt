@@ -1102,6 +1102,9 @@ counters!(
     // the refused columns together could not move the objective.
     PrimalPivotRefusals,
     PrimalRefusedOptimal,
+    // `DISCOPT_LP_PRIMAL_CYCLE_STOP`: primal loops ended because they came back to one
+    // vertex again and again.
+    PrimalCycleStops,
     // #1008 R1: the warm dual's unstable- (near-zero-) pivot exit, split by which
     // way it went. `Recoveries` counts in-place refactorize+recompute+re-select,
     // which keeps the monotone dual loop alive; `Bails` counts the hand-off to the

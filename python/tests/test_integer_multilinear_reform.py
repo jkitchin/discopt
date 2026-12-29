@@ -14,6 +14,7 @@ identity (value-preserving), so it can only tighten — never invalidate — the
 bound. A separate slow test locks that it lifts ex1252 off its 5134 floor.
 """
 
+import itertools
 import math
 import os
 import time
@@ -225,48 +226,165 @@ def test_ex1252_multilinear_reform_sound_and_lifts_bound():
     )
 
 
+_STACK = (
+    "DISCOPT_INTEGER_MULTILINEAR_REFORM",
+    "DISCOPT_MULTILINEAR_COUPLING_RLT",
+    "DISCOPT_DISJUNCTIVE_CONFIG_BOUND",
+)
+
+
+def _set_stack(monkeypatch, on: bool) -> None:
+    """The flags of the reform, on the tree in Python in both arms: the flags alone send a
+    solve there, so an arm without them would be answered by another engine."""
+    monkeypatch.setenv("DISCOPT_SPATIAL_CRATE", "0")
+    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
+    for k in _STACK:
+        if on:
+            monkeypatch.setenv(k, "1")
+        else:
+            monkeypatch.delenv(k, raising=False)
+
+
 @pytest.mark.slow
 @pytest.mark.correctness
-def test_ex1252_short_budget_declines_reform_no_regression():
+def test_ex1252_short_budget_declines_reform_no_regression(monkeypatch):
     """Budget-aware adoption (#732 blocker b). On the gated-configuration class the
     reform's payoff (the disjunctive floor / deep spatial recursion) cannot engage
     at a short budget, so the exact-linearization is pure per-node-LP cost there:
     measured, ex1252@60 s flag-on collapsed the tree dual 9273 -> 0 and lost the
-    incumbent. The gate declines adoption below the payoff budget, so a short-budget
-    flag-on solve is byte-identical to flag-off. Fails-before: without the gate the
-    flag-on arm adopts the heavier reformed model and diverges (different relaxation
-    -> different bound and search).
+    incumbent. The gate declines adoption below the payoff budget (180 s), and the rest
+    of the solve then gets the model it gets without the flags.
 
-    A node limit (not a wall limit) makes the comparison deterministic; the 120 s
-    budget stays below the 180 s adoption threshold so the reform is declined."""
+    This looks at that model, where the test used to compare two solves of 70 s each, and
+    ``test_short_budget_solve_is_the_same_with_the_flags`` compares whole solves of a
+    smaller model. The comparison was failing for two reasons (measured 2026-12-28). The
+    arm without the flags is answered by the Rust solver since #2610. And the gate had
+    stopped: root presolve replaces the implied binaries of ex1252's products by the
+    declared ones they are equal to, which the reform did not count as indicators, so the
+    model grew from 44 to 92 columns at 120 s."""
+    import discopt._relax.disjunctive_config_bound as dcb
+    import discopt._relax.integer_product_reform as ipr
 
-    def _solve(flag_on):
-        keys = [
-            "DISCOPT_INTEGER_MULTILINEAR_REFORM",
-            "DISCOPT_MULTILINEAR_COUPLING_RLT",
-            "DISCOPT_DISJUNCTIVE_CONFIG_BOUND",
-        ]
-        for k in keys:
-            os.environ.pop(k, None)
-        if flag_on:
-            for k in keys:
-                os.environ[k] = "1"
-        try:
-            return dm.from_nl(str(_DATA / "ex1252.nl")).solve(time_limit=120, max_nodes=5)
-        finally:
-            for k in keys:
-                os.environ.pop(k, None)
+    class _Decided(BaseException):
+        """Ends the solve once the reform is adopted or declined."""
+
+    seen: list[int] = []
+
+    def _next_pass(model, *args, **kwargs):
+        seen.append(sum(v.size for v in model._variables))
+        raise _Decided
+
+    # What gets the model next: the integer-bilinear pass where the reform was declined, and
+    # the disjunctive bound where it was adopted with the budget for it.
+    monkeypatch.setattr(ipr, "has_nonconvex_integer_bilinear", _next_pass)
+    monkeypatch.setattr(dcb, "compute_disjunctive_config_bound", _next_pass)
+
+    def _columns(flag_on: bool, time_limit: float) -> int:
+        _set_stack(monkeypatch, flag_on)
+        n = len(seen)
+        with pytest.raises(_Decided):
+            dm.from_nl(str(_DATA / "ex1252.nl")).solve(time_limit=time_limit, max_nodes=5)
+        assert len(seen) == n + 1
+        return seen[-1]
+
+    plain = _columns(False, 120)
+    assert _columns(True, 120) == plain, "the reform was adopted at a short budget"
+    # The probe fired: with the budget for its payoff the reform is adopted.
+    assert _columns(True, 200) > plain
+
+
+def _pump_lines() -> dm.Model:
+    """Two lines of ``n`` pumps by ``s`` stages behind an on/off ``y``, as in ex1252: the
+    cost is ``(6 + c) * n * s * y`` with a cubic row for ``c``. Optimum 103.312."""
+    m = dm.Model("lines")
+    cost, flow = 0, 0
+    for i in range(2):
+        n, s = (m.integer(f"{k}{i}", lb=0, ub=3) for k in "ns")
+        y = m.binary(f"y{i}")
+        c = m.continuous(f"c{i}", lb=0, ub=80)
+        f = m.continuous(f"f{i}", lb=0, ub=1)
+        w = m.continuous(f"w{i}", lb=0.5, ub=1.5)
+        m.subject_to(c >= (20 + 10 * i) * w**3 - 6 * w * w * f + 3 * f * f * w)
+        m.subject_to(s * (w * w * (5 + i) - 3 * f * f) >= 8 * y)
+        for k in (n, s):
+            m.subject_to(k <= 3 * y)
+            m.subject_to(k >= y)
+        m.subject_to(f <= y)
+        cost, flow = cost + (6 + c) * n * s * y, flow + n * f
+    m.subject_to(flow >= 1.4)
+    m.minimize(cost)
+    return m
+
+
+@pytest.mark.correctness
+def test_short_budget_solve_is_the_same_with_the_flags(monkeypatch):
+    """The end-to-end half of the test above: with the reform declined the model is the
+    same, and so is the search under a node limit. With ``y`` not counted as an indicator
+    the reform was adopted at 100 s, and the arms ended at 53.7 and 18.6. About 3 s each."""
+
+    def _solve(flag_on: bool):
+        _set_stack(monkeypatch, flag_on)
+        return _pump_lines().solve(time_limit=100, max_nodes=5)
 
     off, on = _solve(False), _solve(True)
-    # Reform declined at this budget -> identical model -> identical node-limited
-    # search: same bound and same node count, deterministically.
-    assert off.bound is not None and on.bound is not None
-    assert abs(on.bound - off.bound) <= 1e-6, (
-        f"short-budget flag-on dual {on.bound} != flag-off {off.bound} — reform not declined"
-    )
-    assert on.node_count == off.node_count, (
-        f"short-budget flag-on nodes {on.node_count} != flag-off {off.node_count}"
-    )
+    assert off.node_count > 0 and off.bound is not None and on.bound is not None
+    assert "Python tree" in off.algorithm_route and "Python tree" in on.algorithm_route
+    assert abs(on.bound - off.bound) <= 1e-6, (on.bound, off.bound)
+    assert on.node_count == off.node_count, (on.node_count, off.node_count)
+    assert max(on.bound, off.bound) <= 103.31202089789848 + 1e-4
+
+
+@pytest.mark.correctness
+@pytest.mark.parametrize("declared", [True, False], ids=["declared", "implied"])
+def test_a_binary_beside_an_integer_is_a_factor_of_the_product(declared):
+    """``c * n * s * y`` is linearized whole, and ``y`` recorded as an indicator, for a
+    declared binary ``y`` as for an implied one. A declared one was taken for a second
+    continuous factor: ``c * n * s`` was linearized and its product with ``y`` was left."""
+    from discopt._relax.term_classifier import classify_nonlinear_terms
+
+    m = dm.Model("factor")
+    b = m.binary("b")
+    y = b if declared else m.continuous("y", lb=0, ub=1)
+    if not declared:
+        m.subject_to(y == b)
+    n, s = m.integer("n", lb=0, ub=3), m.integer("s", lb=0, ub=3)
+    c = m.continuous("c", lb=0, ub=80)
+    m.minimize(c * n * s * y - n - s - y)
+    m.subject_to(c + n + s >= 2)
+    off, size = _flat_offsets(m)
+    assert has_integer_multilinear_reformulation_work(m)
+    r = reformulate_integer_multilinear(m)
+    assert r._ipx_config_indicators == {off[y._index]}
+    left = classify_nonlinear_terms(r)
+    assert not (left.bilinear or left.trilinear or left.multilinear), left
+    r_off, _ = _flat_offsets(r)
+    checked = 0
+    for nv, sv, yv, cv in itertools.product(range(4), range(4), (0, 1), (0.0, 0.3, 80.0)):
+        x = np.zeros(size)
+        for var, val in ((n, nv), (s, sv), (y, yv), (b, yv), (c, cv)):
+            x[off[var._index]] = val
+        xf = extend_initial_point(r, x)
+        assert xf is not None
+        want = _eval(m._objective.expression, x, off)
+        assert _eval(r._objective.expression, xf, r_off) == pytest.approx(want, abs=1e-9)
+        # The rows of the linearization keep every such point.
+        for k in r._constraints[len(m._constraints) :]:
+            v = _eval(k.body, xf, r_off) - float(k.rhs)
+            assert (abs(v) if k.sense == "==" else v if k.sense == "<=" else -v) <= 1e-9
+            checked += 1
+    assert checked > 0
+
+
+@pytest.mark.correctness
+def test_a_product_with_binaries_only_is_left_alone():
+    """Without an integer factor a product is not this pass's, whatever its binaries."""
+    m = dm.Model("binaries")
+    y, z = m.binary("y"), m.binary("z")
+    c = m.continuous("c", lb=0, ub=80)
+    m.minimize(c * y * z - y - z)
+    m.subject_to(c >= 1)
+    assert not has_integer_multilinear_reformulation_work(m)
+    assert reformulate_integer_multilinear(m) is m
 
 
 @pytest.mark.correctness

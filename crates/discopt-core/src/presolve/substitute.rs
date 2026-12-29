@@ -121,11 +121,13 @@
 
 use std::collections::{HashMap, HashSet};
 
+use super::directed::{next_down, next_up};
 use super::polynomial::try_polynomial;
 use crate::expr::{
     BinOp, ConstraintRepr, ConstraintSense, ExprArena, ExprId, ExprNode, IndexSpec, ModelRepr, UnOp,
 };
 use crate::expr::{VarInfo, VarType};
+use crate::lp::roundoff::{finite_reach, Parts, Sum, NEGLIGIBLE};
 
 /// Smallest absolute pivot coefficient accepted for a substitution.
 pub const MIN_PIVOT_ABS: f64 = 1e-9;
@@ -150,12 +152,18 @@ const FEAS_TOL: f64 = 1e-9;
 /// Relative tolerance for accepting a multiplier, offset or fixed value as
 /// integral when the eliminated column is integer.
 const INTEGRAL_TOL: f64 = 1e-12;
-/// A kept row's merged coefficient on a surviving column is a cancellation
-/// residual, and is dropped, when it is at most this fraction of the summed
+/// A kept row's merged coefficient on a surviving column can be a cancellation
+/// residual, and be dropped, when it is at most this fraction of the summed
 /// magnitudes that produced it: SCIP drops an aggregated coefficient that
 /// `SCIPisZero` (`numerics/epsilon`, absolute 1e-9); this is the relative,
-/// round-off-sized form of the same rule.
+/// round-off-sized form of the same rule. It is one only if it is round-off, or
+/// moves the row by no more than [`RESIDUAL_ROOM`]: `3e12 - 2` less `3e12` is `-2`.
 const CANCEL_REL: f64 = 1e-12;
+/// Most that a dropped coefficient may move its row by when that is not round-off,
+/// below the absolute feasibility tolerance (1e-6) whatever the row's scale.
+const RESIDUAL_ROOM: f64 = 1e-7;
+/// Why a pass whose rows would have a factor that is no floating-point number is not made.
+const ROUNDED: &str = "a merged factor would be rounded";
 /// Largest factor, either way, by which an aggregation may rescale a column that occurs
 /// in a nonlinear term.
 const MAX_NONLINEAR_SCALE: f64 = 1e3;
@@ -413,23 +421,25 @@ pub fn substitute_variables_with(
 
         // Resolve the row into representative space, folding already-fixed
         // representatives into the constant.
-        let mut rterms: Vec<(usize, f64)> = Vec::with_capacity(2);
-        let mut lhs_const = row.constant;
+        let mut merged: Vec<(usize, Parts)> = Vec::with_capacity(2);
+        let mut lhs_const = Parts::of(row.constant, 1.0);
         let mut row_max = 0.0f64;
         for &(b, cb) in &row.terms {
             let (root, pc, po) = uf.find(b);
-            lhs_const += cb * po;
+            lhs_const.add(cb, po);
             let a = cb * pc;
             row_max = row_max.max(a.abs());
             if let Some(v) = uf.fixed[root] {
-                lhs_const += a * v;
-            } else if let Some(slot) = rterms.iter_mut().find(|(r, _)| *r == root) {
-                slot.1 += a;
+                lhs_const.add(a, v);
+            } else if let Some(slot) = merged.iter_mut().find(|(r, _)| *r == root) {
+                slot.1.add(cb, pc);
             } else {
-                rterms.push((root, a));
+                merged.push((root, Parts::of(cb, pc)));
             }
         }
-        let r = c.rhs - lhs_const;
+        let mut rterms: Vec<(usize, f64)> =
+            (merged.iter().map(|(root, p)| (*root, p.factor()))).collect();
+        let r = c.rhs - lhs_const.number();
         if !r.is_finite() || !row_max.is_finite() {
             stats.pivots_rejected += 1;
             continue;
@@ -686,7 +696,7 @@ pub fn substitute_variables_with(
          that its bounds do not fix"
     );
 
-    let (new_model, residuals_dropped, rows_cancelled) = rewrite_model(
+    let Some((new_model, residuals_dropped, rows_cancelled)) = rewrite_model(
         model,
         &records,
         &drop_rows,
@@ -695,7 +705,9 @@ pub fn substitute_variables_with(
         &lb,
         &ub,
         &HashMap::new(),
-    );
+    ) else {
+        return abort(model, stats, ROUNDED);
+    };
 
     stats.variables_eliminated = records.len();
     stats.equalities_dropped = drop_rows.len();
@@ -1089,16 +1101,23 @@ pub fn multiaggregate_singletons(model: &ModelRepr) -> (ModelRepr, SubstitutionS
         }
         // sum_j a_j·y_j = r − a_x·x, x ∈ [l, u].
         let (l, u) = (model.variables[x].lb[0], model.variables[x].ub[0]);
-        let at = |xv: f64| r - ax * xv;
+        let at = |xv: f64| (r - ax * xv, xv);
+        // A side that rounding moves by more than nothing is rounded away from the row.
+        let out = |(side, xv): (f64, f64), away: fn(f64) -> f64| {
+            let mut sum = Sum::new(r);
+            sum.add_prod(-ax, xv);
+            if ((side - sum.hi) - sum.lo).abs() <= NEGLIGIBLE {
+                side
+            } else {
+                away(sum.hi)
+            }
+        };
         let (lo, hi) = {
             let fl = l.is_finite() && l.abs() < INF_BOUND;
             let fu = u.is_finite() && u.abs() < INF_BOUND;
             let (pl, pu) = (fl.then(|| at(l)), fu.then(|| at(u)));
-            if ax > 0.0 {
-                (pu, pl)
-            } else {
-                (pl, pu)
-            }
+            let (lo, hi) = if ax > 0.0 { (pu, pl) } else { (pl, pu) };
+            (lo.map(|s| out(s, next_down)), hi.map(|s| out(s, next_up)))
         };
         let mut sides: Vec<(ConstraintSense, f64)> = Vec::with_capacity(2);
         match (lo, hi) {
@@ -1165,7 +1184,7 @@ pub fn multiaggregate_singletons(model: &ModelRepr) -> (ModelRepr, SubstitutionS
     }
     let lb: Vec<f64> = vec![f64::NEG_INFINITY; n_blocks];
     let ub: Vec<f64> = vec![f64::INFINITY; n_blocks];
-    let (new_model, residuals_dropped, rows_cancelled) = rewrite_model(
+    let Some((new_model, residuals_dropped, rows_cancelled)) = rewrite_model(
         model,
         &records,
         &HashSet::new(),
@@ -1174,7 +1193,9 @@ pub fn multiaggregate_singletons(model: &ModelRepr) -> (ModelRepr, SubstitutionS
         &lb,
         &ub,
         &range_rows,
-    );
+    ) else {
+        return abort(model, stats, ROUNDED);
+    };
     stats.variables_eliminated = records.len();
     stats.equalities_dropped = rows_dropped;
     stats.records = records;
@@ -1481,6 +1502,9 @@ fn first_leaf_of(model: &ModelRepr, block: usize) -> ExprId {
 // Single-pass rewrite
 // ─────────────────────────────────────────────────────────────
 
+/// The model without the columns of `records`, and how many residuals and rows went.
+///
+/// `None` where a merged factor cannot be written down ([`CleanRow::rounded`]).
 #[allow(clippy::too_many_arguments)]
 fn rewrite_model(
     model: &ModelRepr,
@@ -1491,7 +1515,7 @@ fn rewrite_model(
     lb: &[f64],
     ub: &[f64],
     range_rows: &HashMap<usize, RangeRow>,
-) -> (ModelRepr, usize, usize) {
+) -> Option<(ModelRepr, usize, usize)> {
     let old = &model.arena;
     let mut new = ExprArena::with_capacity(old.len());
     let mut map: Vec<Option<ExprId>> = vec![None; old.len()];
@@ -1604,7 +1628,11 @@ fn rewrite_model(
         if drop_rows.contains(&ci) {
             continue;
         }
-        if let Some(clean) = cancelled_row(model, c, &old_leaf_to_block, &defs, block_map) {
+        let clean = cancelled_row(model, c, &old_leaf_to_block, &defs, block_map, (lb, ub));
+        if let Some(clean) = clean {
+            if clean.rounded {
+                return None;
+            }
             residuals_dropped += clean.residuals;
             if clean.terms.is_empty() && clean.satisfied {
                 rows_cancelled += 1;
@@ -1656,18 +1684,15 @@ fn rewrite_model(
         variables.push(v);
     }
 
-    (
-        ModelRepr {
-            arena: rewriter.new,
-            objective,
-            objective_sense: model.objective_sense,
-            constraints,
-            variables,
-            n_vars: running,
-        },
-        residuals_dropped,
-        rows_cancelled,
-    )
+    let reduced = ModelRepr {
+        arena: rewriter.new,
+        objective,
+        objective_sense: model.objective_sense,
+        constraints,
+        variables,
+        n_vars: running,
+    };
+    Some((reduced, residuals_dropped, rows_cancelled))
 }
 
 /// A kept linear row resolved into surviving columns with its cancellation
@@ -1678,73 +1703,87 @@ struct CleanRow {
     residuals: usize,
     /// With no terms left: whether the constant relation `0 sense rhs` holds.
     satisfied: bool,
+    /// A factor of whole numbers is no floating-point number, and what rounding takes
+    /// from it may move the row: `2^53·x + y` at `y = x`. There is no such row to write.
+    rounded: bool,
 }
 
 /// Resolve a kept linear row through the eliminations. `None` when the row is
-/// not linear, or no merged coefficient is a cancellation residual and a term
+/// not linear, or its parts add up without a loss of digits and a term
 /// survives (the row is then rewritten as written). MINLPLib hda: a splitter `a = b + c` with
 /// `b = 0.95·a`, `c = 0.05·a` substituted became `(1 - 0.95 - 0.05)·a == 0`,
 /// i.e. `4.2e-17·a == 0`, which FBBT read, exactly, as `a = 0`, cutting off
-/// every feasible point. Dropping a residual only enlarges the reduced
-/// feasible set, so a bound stays valid; points are verified on the original.
+/// every feasible point. Such a residual is what the decimal numbers leave open
+/// ([`Parts::open`]), and is dropped; points are verified on the original.
+///
+/// `(3e12 - 2)·x - 3e12·y - 2·z <= -3.5` at `y = x` has the same ratio and is
+/// `-2·x - 2·z <= -3.5`: with the term dropped as one, `min z` was certified a
+/// unit too high. Hence the second condition, and a row whose parts cancel is
+/// written with their exact totals, for no reader adds them up without a loss.
 fn cancelled_row(
     model: &ModelRepr,
     c: &ConstraintRepr,
     leaf_to_block: &HashMap<ExprId, usize>,
     defs: &HashMap<usize, &SubstDef>,
     block_map: &[Option<usize>],
+    (lb, ub): (&[f64], &[f64]),
 ) -> Option<CleanRow> {
     let row = linear_row(model, c, leaf_to_block)?;
     if !row.terms.iter().any(|(b, _)| defs.contains_key(b)) {
         return None;
     }
-    let mut constant = row.constant;
-    let mut scale = constant.abs();
-    // survivor block -> (merged coefficient, summed |contributions|)
-    let mut acc: Vec<(usize, f64, f64)> = Vec::new();
-    let add = |b: usize, a: f64, acc: &mut Vec<(usize, f64, f64)>| {
-        if let Some(slot) = acc.iter_mut().find(|(k, _, _)| *k == b) {
-            slot.1 += a;
-            slot.2 += a.abs();
+    let mut constant = Parts::of(row.constant, 1.0);
+    // Survivor block -> its merged coefficient.
+    let mut acc: Vec<(usize, Parts)> = Vec::new();
+    let add = |b: usize, by: f64, a: f64, acc: &mut Vec<(usize, Parts)>| {
+        if let Some(slot) = acc.iter_mut().find(|(k, _)| *k == b) {
+            slot.1.add(by, a);
         } else {
-            acc.push((b, a, a.abs()));
+            acc.push((b, Parts::of(by, a)));
         }
     };
     for &(b, cb) in &row.terms {
         match defs.get(&b) {
-            None => add(b, cb, &mut acc),
-            Some(SubstDef::Fixed(v)) => {
-                constant += cb * v;
-                scale += (cb * v).abs();
-            }
+            None => add(b, cb, 1.0, &mut acc),
+            Some(SubstDef::Fixed(v)) => constant.add(cb, *v),
             Some(SubstDef::Affine {
                 source_block,
                 coeff,
                 offset,
             }) => {
-                add(*source_block, cb * coeff, &mut acc);
-                constant += cb * offset;
-                scale += (cb * offset).abs();
+                add(*source_block, cb, *coeff, &mut acc);
+                constant.add(cb, *offset);
             }
             Some(SubstDef::Linear { terms, offset }) => {
                 for &(s, a) in terms {
-                    add(s, cb * a, &mut acc);
+                    add(s, cb, a, &mut acc);
                 }
-                constant += cb * offset;
-                scale += (cb * offset).abs();
+                constant.add(cb, *offset);
             }
         }
     }
     let mut residuals = 0usize;
+    // Whether the parts lose digits when they are added up as written.
+    let mut lossy = constant.cancels();
+    let mut rounded = false;
     let mut terms: Vec<(usize, f64)> = Vec::with_capacity(acc.len());
-    for (b, a, mag) in acc {
+    for (b, parts) in acc {
+        let a = parts.factor();
+        lossy |= parts.cancels();
         if a == 0.0 {
             continue;
         }
-        if a.abs() <= CANCEL_REL * mag {
+        // Whether `by` times the column may be more than nothing on the box.
+        let matters = |by: f64| {
+            let v = &model.variables[b];
+            let reach = finite_reach(v.lb[0].max(lb[b]), v.ub[0].min(ub[b]));
+            by != 0.0 && reach.is_none_or(|r| by.abs() * r > RESIDUAL_ROOM)
+        };
+        if a.abs() <= CANCEL_REL * parts.size && (a.abs() <= parts.open() || !matters(a)) {
             residuals += 1;
             continue;
         }
+        rounded |= parts.unwritable() && matters(parts.exact.lo);
         // Survivors are renumbered by `block_map`; `linear_expr` takes old ids.
         debug_assert!(block_map[b].is_some(), "a resolved term must be a survivor");
         terms.push((b, a));
@@ -1752,11 +1791,11 @@ fn cancelled_row(
     // A row every term of which was fixed away is resolved too, residual or not:
     // left as `(1 - 1) == 0` it reaches the solver as a constant row (#2553: two
     // such rows made a GDP subproblem's infeasibility proof take 5 s, not 1 s).
-    if residuals == 0 && !terms.is_empty() {
+    if residuals == 0 && !lossy && !rounded && !terms.is_empty() {
         return None;
     }
-    let rhs = c.rhs - constant;
-    let tol = FEAS_TOL * (1.0 + scale.max(c.rhs.abs()));
+    let rhs = c.rhs - constant.number();
+    let tol = FEAS_TOL * (1.0 + constant.size.max(c.rhs.abs()));
     let satisfied = match c.sense {
         ConstraintSense::Eq => rhs.abs() <= tol,
         ConstraintSense::Le => rhs >= -tol,
@@ -1767,6 +1806,7 @@ fn cancelled_row(
         rhs,
         residuals,
         satisfied,
+        rounded,
     })
 }
 
@@ -2971,6 +3011,65 @@ mod tests {
             .filter_map(|c| linear_row(m, c, &l2b))
             .map(|r| r.terms.iter().map(|t| t.1).collect())
             .collect()
+    }
+
+    /// `a x + b y + c z <= rhs` with `y == x`, and the coefficients of the row that is left.
+    fn linked(parts: [f64; 3], rhs: f64, top: f64) -> (Vec<(usize, f64)>, f64, SubstitutionStats) {
+        let mut arena = ExprArena::new();
+        let xv = scalar_var(&mut arena, "x", 0);
+        let yv = scalar_var(&mut arena, "y", 1);
+        let zv = scalar_var(&mut arena, "z", 2);
+        let [a, b, c] = parts;
+        let sum = [(a, xv), (b, yv), (c, zv)];
+        let r1 = row(&mut arena, &sum, ConstraintSense::Le, rhs);
+        let r2 = row(
+            &mut arena,
+            &[(1.0, yv), (-1.0, xv)],
+            ConstraintSense::Eq,
+            0.0,
+        );
+        let m = ModelRepr {
+            objective: lin(&mut arena, &[(0.5, zv)]),
+            arena,
+            objective_sense: ObjectiveSense::Minimize,
+            constraints: vec![r1, r2],
+            variables: finalize(vec![
+                vinfo("x", 0.0, top, VarType::Integer),
+                vinfo("y", 0.0, top, VarType::Integer),
+                vinfo("z", -1.0, 3.0, VarType::Integer),
+            ]),
+            n_vars: 3,
+        };
+        let (red, st) = substitute_variables(&m);
+        let (l2b, _, _) = scalar_leaf_maps(&red);
+        let left = linear_row(&red, &red.constraints[0], &l2b).expect("a linear row");
+        (left.terms, red.constraints[0].rhs - left.constant, st)
+    }
+
+    #[test]
+    fn a_small_factor_that_large_ones_leave_is_no_residual() {
+        for big in [1e6, 3e12, 1e15, 2f64.powi(52)] {
+            // By 2, a part in 1e12 of the parts it comes from and less.
+            let (terms, rhs, st) = linked([big - 2.0, -big, -2.0], -3.5, 1.0);
+            assert_eq!(terms.iter().map(|t| t.1).collect::<Vec<_>>(), [-2.0, -2.0]);
+            assert_eq!((rhs, st.residuals_dropped), (-3.5, 0), "{big}");
+            assert_eq!(st.variables_eliminated, 1);
+        }
+        // `2999999999997.3` has its last digit at 5e-4: what is left is known to that.
+        let (terms, _, _) = linked([3e12 - 2.7, -3e12, -2.0], -3.5, 1.0);
+        assert!((terms[0].1 + 2.7).abs() < 1e-3, "{terms:?}");
+    }
+
+    #[test]
+    fn a_factor_that_cannot_be_written_stops_the_pass() {
+        // `(2^53 + 1) x`, which floating point has as `2^53 x`.
+        let big = 2f64.powi(53);
+        let (terms, _, st) = linked([big, 1.0, -2.0], 5.0, 3.0);
+        assert_eq!(st.aborted.as_deref(), Some(ROUNDED));
+        assert_eq!((terms.len(), st.variables_eliminated), (3, 0));
+        // Where the column stays at 0, nothing is lost.
+        let (_, _, st) = linked([big, 1.0, -2.0], 5.0, 0.0);
+        assert_eq!((st.aborted, st.variables_eliminated), (None, 1));
     }
 
     #[test]

@@ -1625,3 +1625,27 @@ root LP was not), so the comparison is decided at the root. Findings:
 
 Outcome: no change to the route. The trips (a) takes on in-house-engine duals (209 per
 arm against 46 on HiGHS) cost an NS gap each and nothing else.
+
+**2026-12-29 - `infeasible` on models with large terms.** HiGHS's MIP answers `kInfeasible`
+where every point of a feasible model has a row term of 1e10 or more: it holds rows to an
+absolute 1e-6, and such a term is rounded by more (highspy 1.16.1, presolve on and off; with
+all integers fixed its MIP says infeasible and its LP optimal). The #1634 and #1733 checks rerun
+the same MIP code and agree. `_large_term_infeasible_guard` declines the label when the
+relaxation has no point with all terms below `0.1 * 1e-6 / eps = 4.5e8`, after propagation with
+integer rounding. The guards now run on the coefficient-tightened re-solve as well, through
+`_infeasible_guards`: before, that solve gave the withdrawn label back.
+
+Random small models (1 to 3 integers, 2 to 4 continuous columns) against exact enumeration with
+rational LPs. "False" is a certified `infeasible` with an exact feasible point. 3,600 models with
+one column fixed at up to 1e8 and a factor of up to 3e6 on it:
+
+| `DISCOPT_LP_ENGINE` | false before -> after | correct `infeasible` before -> after |
+|---|---|---|
+| `highs` | 11 -> 0 | 2,480 -> 2,480 |
+| `auto` | 9 -> 0 | 2,485 -> 2,484 |
+| `rust` | 1 -> 0 | 2,485 -> 2,479 |
+
+A second family, `x = K z` with a binary `z` and `K` from 1e9 to 1e13, needs the integer rounding:
+without it 8 of 1,600 were still false on `highs`, with it none. The false label of the Rust
+engine came from `fbbt_row`: an implied slack of 1e21 was compared with the sentinel 1e20 of an open
+bound. The six labels that it no longer gives were found with such a comparison; they end `unknown`.

@@ -22,6 +22,7 @@ import os
 import numpy as np
 import pytest
 import scipy.sparse as sp
+from conftest import rerun_with_env
 from discopt.solvers import milp_simplex as MS
 
 _DATA = os.path.join(os.path.dirname(__file__), "data")
@@ -91,8 +92,15 @@ def test_one_sided_column_widens_by_its_own_bound():
 
 @pytest.mark.slow
 @pytest.mark.correctness
-def test_maxmineig2_certifies_within_tolerance(monkeypatch):
-    """The regression: no bound at all before; the oracle-consistent optimum now."""
+def test_maxmineig2_certifies_within_tolerance(monkeypatch, request):
+    """The regression: no bound at all before; the oracle-consistent optimum now.
+
+    The primal's pivot refusal (#2894) is pinned off, as in the other tests that are older
+    than it: with it the LPs of this route take about 25 times as long (it refuses six
+    columns per pivot here), and 17 rays are declined instead of 25."""
+    if rerun_with_env(request, {"DISCOPT_LP_PRIMAL_PIVOT_REFUSAL": "0"}):
+        return
+    from discopt._relax import obbt
     from discopt.modeling.core import from_nl
 
     monkeypatch.setenv("DISCOPT_FARKAS_ROBUST_MARGIN", "1")
@@ -100,12 +108,26 @@ def test_maxmineig2_certifies_within_tolerance(monkeypatch):
     # applies the same rule and solves maxmineig2 itself, so the Python node LPs
     # never run by default (that route: test_box_clip_exit_gate).
     monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
+    # Root OBBT tightens four columns, once. The rays are declined at the nodes, after it.
+    # Under ``deterministic`` OBBT has no clock of its own, and here it took the whole
+    # limit (400 LPs, 90 s): the relaxation is empty by 1e-8, so its LPs are as hard as
+    # LPs get. With four columns: 8 s, the same incumbent and the same 25 declines as
+    # with three full sweeps (measured 2026-12-28; docs/dev/performance-plan.md §289).
+    full_obbt, tightened = obbt.obbt_tighten_root, []
+
+    def _four_columns(*args, **kwargs):
+        res = full_obbt(*args, **{**kwargs, "rounds": 1, "top_k": 4})
+        tightened.append(res.n_tightened)
+        return res
+
+    monkeypatch.setattr(obbt, "obbt_tighten_root", _four_columns)
     MS.FARKAS_OUTCOMES.clear()
     m = from_nl(os.path.join(_DATA, "maxmineig2_box.nl"))
     r = m.solve(time_limit=120.0, max_nodes=50, deterministic=True)
     opt = 0.3955068972  # minlplib.solu
     # The probe fired: the root's exact-but-not-robust rays were declined.
     assert MS.FARKAS_OUTCOMES["declined_within_tolerance"] > 0
+    assert tightened and tightened[0] > 0
     assert r.status == "optimal"
     assert r.bound is not None and r.bound <= opt + 1e-6
     # Optimal to the solve's own certificate (default relative gap 1e-4), not

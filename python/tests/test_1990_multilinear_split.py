@@ -132,13 +132,26 @@ def test_solve_matches_and_routes(monkeypatch, flag):
 
 @pytest.mark.slow
 @pytest.mark.correctness
-def test_ex1252a_certifies_by_default(monkeypatch):
+@pytest.mark.parametrize(
+    ("crate", "route"),
+    [
+        pytest.param("1", "rust-spatial", marks=pytest.mark.requires_rust_solver),
+        ("0", "native-spatial"),
+    ],
+)
+def test_ex1252a_certifies_by_default(monkeypatch, crate, route):
     """#1990's Done criterion: ex1252a certifies at 120 s on the default path.
 
     Before: the Python tree, bound 19,389 (incumbent 131,124) at 120 s. After: the
     kernel on the split, with the integral-point primal step, about 20 s here.
+
+    The default is the Rust solver since #2610 (it splits the products as well), and the
+    kernel is what ``DISCOPT_SPATIAL_CRATE=0`` keeps. Measured 2026-12-28, one core: 2,195
+    nodes in 5.0 s, and 2,268 nodes in 20.3 s with 9 columns from the split.
     """
     import os
+
+    monkeypatch.setenv("DISCOPT_SPATIAL_CRATE", crate)
 
     for flag in (_FLAG, "DISCOPT_NATIVE_NLP_PRIMAL", "DISCOPT_HOOK_INTEGRAL_POINTS"):
         monkeypatch.delenv(flag, raising=False)
@@ -148,4 +161,6 @@ def test_ex1252a_certifies_by_default(monkeypatch):
     assert r.status == "optimal", (r.status, r.objective, r.bound)
     assert r.objective == pytest.approx(opt, rel=1e-4)
     assert r.bound <= opt * (1 + 1e-6)
-    assert r.algorithm_route.startswith("native-spatial")
+    assert route in r.algorithm_route, r.algorithm_route
+    if route == "native-spatial":  # the probe fired: the kernel got the split products
+        assert r.solver_stats["tree/multilinear_split_cols"] > 0
