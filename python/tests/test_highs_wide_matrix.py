@@ -24,7 +24,6 @@ from discopt.validation.feasibility import verify_point
 pytestmark = pytest.mark.requires_highs
 
 K = 93744523383.4917
-_RUNS = ("run_checked", "run_highs")
 
 
 def _model(k: float = K):
@@ -109,13 +108,13 @@ def test_a_refused_run_leaves_no_answer_behind():
     import highspy
     from discopt._optional_highs import last_refusal, run_checked, run_highs
 
-    for run in (run_checked, run_highs):
+    for run in (run_checked, lambda h: run_highs(h, mip=True)):
         h = _highs(k=10.0)
-        assert run(h, mip=True) == highspy.HighsStatus.kOk
+        assert run(h) == highspy.HighsStatus.kOk
         assert h.getModelStatus() == highspy.HighsModelStatus.kOptimal
         assert last_refusal(h) is None
         h.changeCoeff(0, 1, -K)
-        assert run(h, mip=True) == highspy.HighsStatus.kError
+        assert run(h) == highspy.HighsStatus.kError
         assert h.getModelStatus() == highspy.HighsModelStatus.kNotset
         assert not h.getInfo().valid
         assert "1e+15" in last_refusal(h)
@@ -168,9 +167,9 @@ def test_a_failed_run_gives_the_lazy_master_no_bound():
     assert res.bound is None and res.x is None
 
 
-def test_every_run_says_whether_its_model_has_integers():
-    """Where a model can have an integer column, ``run_checked`` and ``run_highs`` get ``mip``:
-    without it a new call would not look at the matrix."""
+def test_every_run_that_does_not_look_says_that_it_is_of_an_lp():
+    """``run_checked`` always looks at the matrix, ``run_highs`` where it is told ``mip=True``.
+    A module with integer columns has to tell it."""
     package = Path(discopt.__file__).parent
     checked, silent = 0, []
     for path in sorted(package.rglob("*.py")):
@@ -178,11 +177,11 @@ def test_every_run_says_whether_its_model_has_integers():
         if "kInteger" not in source or path.name == "_optional_highs.py":
             continue
         for node in ast.walk(ast.parse(source)):
-            if isinstance(node, ast.Call) and getattr(node.func, "id", "") in _RUNS:
+            if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "run_highs":
                 checked += 1
                 if [k.arg for k in node.keywords] != ["mip"]:
                     silent.append(f"{path.relative_to(package)}:{node.lineno}")
-    assert checked >= 10, f"found only {checked} runs"
+    assert checked >= 2, f"found only {checked} runs"
     assert not silent
 
 

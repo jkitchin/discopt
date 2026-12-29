@@ -3810,7 +3810,7 @@ def _run_abandonable(h: Any, stop: _CrossStop, limit: Optional[float]) -> tuple[
     def _run() -> None:
         before = _timing.snapshot()
         try:
-            box["status"] = run_checked(h, mip=True)
+            box["status"] = run_checked(h)
         except BaseException as err:  # re-raised in the caller's thread below
             box["err"] = err
         finally:
@@ -3824,7 +3824,7 @@ def _run_abandonable(h: Any, stop: _CrossStop, limit: Optional[float]) -> tuple[
     except RuntimeError:
         # No OS threads (Pyodide: "can't start new thread"): run it here, held to its own
         # limit only, as every run was before the wait could be bounded.
-        return True, run_checked(h, mip=True)
+        return True, run_checked(h)
     try:
         while not finished.wait(0.05):
             now = time.perf_counter()
@@ -5201,7 +5201,7 @@ def _solve_milp_std(
                 )
             )
     else:
-        run_st = run_checked(h, mip=True)
+        run_st = run_checked(h)
     # What HiGHS found. ``h`` still belongs to the run it was abandoned in, so nothing may
     # be read from it then: the last state it reported stands in (#2833).
     point: Optional[np.ndarray] = None

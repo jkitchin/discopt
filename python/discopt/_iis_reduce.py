@@ -683,7 +683,7 @@ def _highs_reduced(Ar, rl, rh, lo, hi, hd, left, stop_at, guard) -> bool | None:
             Ar.indices[s:e].astype(np.int32),
             Ar.data[s:e],
         )
-    run = run_checked(h, mip=True)  # #2221: the guard's exception, which highspy >= 1.16 swallows
+    run = run_checked(h)  # #2221: the guard's exception, which highspy >= 1.16 swallows
     if last_refusal(h) is not None:
         return None
     if run not in (highspy.HighsStatus.kOk, highspy.HighsStatus.kWarning):

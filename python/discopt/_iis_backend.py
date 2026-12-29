@@ -143,7 +143,7 @@ def pin_highs_threads(n: int) -> bool:
     lp.col_lower_ = np.zeros(1)
     lp.col_upper_ = np.ones(1)
     h.passModel(lp)
-    status = run_checked(h, mip=False)
+    status = run_checked(h)
     if status != highspy.HighsStatus.kOk:
         raise RuntimeError(
             f"could not size HiGHS's scheduler to {n} threads (run status {status}); "
@@ -332,7 +332,7 @@ class HighsBackend:
             h.setOptionValue("mip_max_nodes", int(max_nodes))
         self._stop = stop + GRACE_S
         try:
-            run_checked(h, mip=True)
+            run_checked(h)
         finally:
             self._stop = math.inf
             if max_nodes is not None:

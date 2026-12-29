@@ -1266,7 +1266,7 @@ def _cross_check_lazy_master(
 
         g.setCallback(wrap_callback(g, _stop_at_claim), None)
         g.startCallback(highspy.cb.HighsCallbackType.kCallbackMipInterrupt)
-    run_checked(g, mip=True)  # #2221: highspy >= 1.16 swallows a callback's exception
+    run_checked(g)  # #2221: highspy >= 1.16 swallows a callback's exception
     if not infeasible:
         g.stopCallback(highspy.cb.HighsCallbackType.kCallbackMipInterrupt)
         g.clearCallbacks()
@@ -2032,7 +2032,7 @@ def solve_milp_with_lazy_cuts(
             for key, val in (("solve_relaxation", True),):
                 if h.setOptionValue(key, val) != highspy.HighsStatus.kOk:
                     raise RuntimeError(f"HiGHS rejected option {key}={val!r}")
-            run_checked(h, mip=False)  # an LP
+            run_checked(h)
             if h.setOptionValue("solve_relaxation", False) != highspy.HighsStatus.kOk:
                 raise RuntimeError("HiGHS rejected option solve_relaxation=False")
             counts["mipnode_calls"] += 1
@@ -2098,7 +2098,7 @@ def solve_milp_with_lazy_cuts(
         pending.clear()
         if node_callback is not None:
             _lp_relaxation_rounds()
-        run_checked(h, mip=True)
+        run_checked(h)
 
         info = h.getInfo()
         nodes += int(info.mip_node_count)

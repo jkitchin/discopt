@@ -472,7 +472,7 @@ def checker_verdict(
             return "unknown", point  # the checker could not solve it either
         # The run status is not consulted, as the checker does not consult it: a
         # solve error leaves a model status that is neither infeasible nor a point.
-        run_checked(h, mip=True)
+        run_checked(h)
         status = h.getModelStatus()
         if status == highspy.HighsModelStatus.kInfeasible:
             return "infeasible", point
