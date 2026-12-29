@@ -56,8 +56,12 @@ pub fn is_rounded_py(py: Python<'_>, repr: &PyModelRepr) -> bool {
 /// nodes so far, the bound, the value of the best point (either may be `None`), the bound of
 /// the node and the point of its relaxation: all for the model of `repr`, whatever form of it
 /// is searched. An exception in it ends the solve and is raised here.
+///
+/// `deterministic` is the option of the same name of `discopt_solver::Model`: the path of
+/// the search no longer depends on the machine's speed, and `time_limit_s` alone is read
+/// from the clock.
 #[pyfunction]
-#[pyo3(signature = (repr, time_limit_s=None, rel_gap=1e-4, abs_gap=1e-6, max_nodes=None, threads=1, start=None, log=None, finder=None, switched=false, others_follow=false, debug=None, on_node=None))]
+#[pyo3(signature = (repr, time_limit_s=None, rel_gap=1e-4, abs_gap=1e-6, max_nodes=None, threads=1, start=None, log=None, finder=None, switched=false, others_follow=false, debug=None, on_node=None, deterministic=false))]
 #[allow(clippy::too_many_arguments)]
 pub fn solve_model_py<'py>(
     py: Python<'py>,
@@ -74,6 +78,7 @@ pub fn solve_model_py<'py>(
     others_follow: bool,
     debug: Option<Bound<'py, PyAny>>,
     on_node: Option<PyObject>,
+    deterministic: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let opts = SolveOptions {
         time_limit: time_limit_s.map(seconds).transpose()?.flatten(),
@@ -88,6 +93,7 @@ pub fn solve_model_py<'py>(
         finder: finder.map(points_from),
         switched,
         others_follow,
+        deterministic,
         ..SolveOptions::default()
     };
     let by = |model: &ModelRepr, opts: &SolveOptions| solve(model, opts).map(|s| Some((s, ())));
@@ -103,7 +109,7 @@ pub fn solve_model_py<'py>(
 /// [`solve_model_py`]. `log` is called with each line of the search's progress. `debug` and
 /// `on_node` are as there, and hear of nothing if the answer is `None`.
 #[pyfunction]
-#[pyo3(signature = (repr, time_limit_s=None, prove_time_s=None, rel_gap=1e-4, abs_gap=1e-6, max_nodes=None, threads=1, start=None, log=None, switched=false, debug=None, on_node=None))]
+#[pyo3(signature = (repr, time_limit_s=None, prove_time_s=None, rel_gap=1e-4, abs_gap=1e-6, max_nodes=None, threads=1, start=None, log=None, switched=false, debug=None, on_node=None, deterministic=false))]
 #[allow(clippy::too_many_arguments)]
 pub fn solve_if_convex_py<'py>(
     py: Python<'py>,
@@ -119,6 +125,7 @@ pub fn solve_if_convex_py<'py>(
     switched: bool,
     debug: Option<Bound<'py, PyAny>>,
     on_node: Option<PyObject>,
+    deterministic: bool,
 ) -> PyResult<Option<Bound<'py, PyDict>>> {
     let prove_time = prove_time_s.map(seconds).transpose()?.flatten();
     let opts = SolveOptions {
@@ -132,6 +139,7 @@ pub fn solve_if_convex_py<'py>(
             .transpose()?,
         log: log.map(lines_to),
         switched,
+        deterministic,
         ..SolveOptions::default()
     };
     let by = |model: &ModelRepr, opts: &SolveOptions| {
@@ -229,7 +237,7 @@ fn answered<'py, T: Send>(
 /// `from_duals` is `(rows, lower, upper, barrier)` of an earlier solve, to begin with.
 /// `debug` is as for [`solve_if_convex_py`].
 #[pyfunction]
-#[pyo3(signature = (repr, time_limit_s=None, prove_time_s=None, rel_gap=1e-4, abs_gap=1e-6, start=None, from_duals=None, log=None, debug=None))]
+#[pyo3(signature = (repr, time_limit_s=None, prove_time_s=None, rel_gap=1e-4, abs_gap=1e-6, start=None, from_duals=None, log=None, debug=None, deterministic=false))]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn solve_convex_once_py<'py>(
     py: Python<'py>,
@@ -242,6 +250,7 @@ pub fn solve_convex_once_py<'py>(
     from_duals: Option<(Vec<f64>, Vec<f64>, Vec<f64>, Option<f64>)>,
     log: Option<PyObject>,
     debug: Option<Bound<'py, PyAny>>,
+    deterministic: bool,
 ) -> PyResult<Option<Bound<'py, PyDict>>> {
     let prove_time = prove_time_s.map(seconds).transpose()?.flatten();
     let opts = SolveOptions {
@@ -252,6 +261,7 @@ pub fn solve_convex_once_py<'py>(
             .map(|s| s.as_slice().map(<[f64]>::to_vec))
             .transpose()?,
         log: log.map(lines_to),
+        deterministic,
         ..SolveOptions::default()
     };
     let from = from_duals.map(|(rows, lower, upper, barrier)| Duals {
@@ -310,7 +320,7 @@ pub fn solve_convex_once_py<'py>(
 /// reduced costs of the variables for the objective as it is minimised, empty without an
 /// optimal point; and `pivots`. `debug` is as for [`solve_if_convex_py`].
 #[pyfunction]
-#[pyo3(signature = (repr, time_limit_s=None, rel_gap=1e-4, abs_gap=1e-6, debug=None))]
+#[pyo3(signature = (repr, time_limit_s=None, rel_gap=1e-4, abs_gap=1e-6, debug=None, deterministic=false))]
 pub fn solve_lp_model_py<'py>(
     py: Python<'py>,
     repr: &PyModelRepr,
@@ -318,11 +328,13 @@ pub fn solve_lp_model_py<'py>(
     rel_gap: f64,
     abs_gap: f64,
     debug: Option<Bound<'py, PyAny>>,
+    deterministic: bool,
 ) -> PyResult<Option<Bound<'py, PyDict>>> {
     let opts = SolveOptions {
         time_limit: time_limit_s.map(seconds).transpose()?.flatten(),
         rel_gap,
         abs_gap,
+        deterministic,
         ..SolveOptions::default()
     };
     let by = |model: &ModelRepr, opts: &SolveOptions| {
@@ -343,7 +355,7 @@ pub fn solve_lp_model_py<'py>(
 /// `None` when it is not one; otherwise the dict of [`solve_model_py`]. `debug` is as for
 /// [`solve_if_convex_py`].
 #[pyfunction]
-#[pyo3(signature = (repr, time_limit_s=None, rel_gap=1e-4, abs_gap=1e-6, max_nodes=None, start=None, log=None, debug=None))]
+#[pyo3(signature = (repr, time_limit_s=None, rel_gap=1e-4, abs_gap=1e-6, max_nodes=None, start=None, log=None, debug=None, deterministic=false))]
 #[allow(clippy::too_many_arguments)]
 pub fn solve_geometric_py<'py>(
     py: Python<'py>,
@@ -355,6 +367,7 @@ pub fn solve_geometric_py<'py>(
     start: Option<PyReadonlyArray1<'py, f64>>,
     log: Option<PyObject>,
     debug: Option<Bound<'py, PyAny>>,
+    deterministic: bool,
 ) -> PyResult<Option<Bound<'py, PyDict>>> {
     let opts = SolveOptions {
         time_limit: time_limit_s.map(seconds).transpose()?.flatten(),
@@ -365,6 +378,7 @@ pub fn solve_geometric_py<'py>(
             .map(|s| s.as_slice().map(<[f64]>::to_vec))
             .transpose()?,
         log: log.map(lines_to),
+        deterministic,
         ..SolveOptions::default()
     };
     let by =

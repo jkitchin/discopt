@@ -154,6 +154,7 @@ const FIRST_MAX: Duration = Duration::from_secs(10);
 /// A model with an [`Operator`] is refused if the solve found its answers to contradict
 /// each other.
 pub fn solve(whole: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRefusal> {
+    let _determined = clock::determine(opts.deterministic, opts.time_limit);
     let started = Instant::now();
     let expanded = one_per_scalar(whole).transpose().map_err(|detail| {
         let kind = RefusalKind::Array;
@@ -230,6 +231,7 @@ fn convex_only(
     prove_time: Option<Duration>,
     how: Option<(&OaOptions, Option<&mut OaHook>)>,
 ) -> Result<Option<Solution>, BuildRefusal> {
+    let _determined = clock::determine(opts.deterministic, opts.time_limit);
     let started = Instant::now();
     let expanded = one_per_scalar(whole).transpose().map_err(|detail| {
         let kind = RefusalKind::Array;
@@ -255,6 +257,8 @@ fn convex_only(
     let model = summed.model.as_ref().unwrap_or(model);
     check_nesting(model)?;
     let deadline = opts.time_limit.and_then(|t| started.checked_add(t));
+    // How long the proof may take is a share (role 2).
+    let prove_time = prove_time.map(clock::budget);
     let prove_by = match (deadline, prove_time.and_then(|t| started.checked_add(t))) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
@@ -432,7 +436,9 @@ fn in_pattern_bounds(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution,
     let started = Instant::now();
     check_nesting(model)?;
     // Most of the time is for the search.
-    let deadline = opts.time_limit.and_then(|t| started.checked_add(t / 10));
+    let deadline = opts
+        .time_limit
+        .and_then(|t| started.checked_add(clock::budget(t / 10)));
     let part = within("bounds from whole rows");
     let tightened = pattern_bounds::tighten(model, deadline);
     drop(part);
@@ -500,7 +506,9 @@ fn closed_sides(model: &ModelRepr, opts: &SolveOptions) -> Option<PatternBounds>
         return None; // off, or done at the start for every model
     }
     let _part = within("open sides from whole rows");
-    let deadline = opts.time_limit.map(|t| Instant::now() + t / 10);
+    let deadline = opts
+        .time_limit
+        .map(|t| Instant::now() + clock::budget(t / 10));
     let (lo, hi) = root_box(model, deadline)?;
     let open = |v: f64| v.abs() >= 1e20; // the LP layer's infinity
     if !lo.iter().chain(&hi).any(|&v| open(v)) {
@@ -628,7 +636,7 @@ fn some_point(model: &ModelRepr, opts: &SolveOptions) -> Option<CheckedPoint> {
             rows.constraints[k].sense = ConstraintSense::Eq;
         }
     }
-    let time = opts.time_limit.map_or(SPARE_MAX, |t| SPARE_MAX.min(t / 20));
+    let time = clock::budget(opts.time_limit.map_or(SPARE_MAX, |t| SPARE_MAX.min(t / 20)));
     let started = Instant::now();
     let carriers = rewrite::one_sided(&mut rows, started.checked_add(time));
     for &(_, k) in &carriers {
@@ -752,7 +760,7 @@ fn with_product_rows(
     products: Vec<Product>,
     opts: &SolveOptions,
 ) -> Lowered {
-    let limit = (opts.time_limit).and_then(|t| Instant::now().checked_add(t / 7));
+    let limit = (opts.time_limit).and_then(|t| Instant::now().checked_add(clock::budget(t / 7)));
     // The columns were there before the tangents, and keep their places.
     let found = root_cuts::product_rows(lowered.model(), products, limit);
     let rows = match found {
@@ -790,7 +798,7 @@ fn with_tangents(
         let mut local = PounceLocal::new(model).ok()?;
         let (lo, hi) = proven.bounds();
         let left = deadline.map_or(FIRST_MAX, |d| d.saturating_duration_since(Instant::now()));
-        let time = FIRST_MAX.min(left / 4);
+        let time = clock::budget(FIRST_MAX.min(left / 4));
         let x = local.solve(&box_centre(lo, hi), lo, hi, time.into())?;
         // A poor point only gives a weak tangent.
         let x = (x.iter().zip(lo.iter().zip(hi))).map(|(x, (&l, &u))| x.max(l).min(u));
@@ -877,7 +885,7 @@ fn raced(
         });
         Some((gap, done))
     };
-    let slice = opts.time_limit.map_or(RACE_MAX, |t| RACE_MAX.min(t / 10));
+    let slice = clock::budget(opts.time_limit.map_or(RACE_MAX, |t| RACE_MAX.min(t / 10)));
     let first = run(false, Some(slice));
     if !first.is_some_and(|f| f.1) {
         let second = run(true, Some(slice));
@@ -1066,7 +1074,7 @@ fn search_as_is(
         if opts.extra.log_space {
             // Half of the time: the form is better for some models and worse for others.
             let mut half = remaining(opts, started);
-            half.time_limit = half.time_limit.map(|t| t / 2);
+            half.time_limit = half.time_limit.map(|t| clock::budget(t / 2));
             if let Some(first) = geometric::solve(model, true, &half, &mut local) {
                 if matches!(
                     first.status,
@@ -1138,7 +1146,9 @@ fn spatial(
     let _form = smaller.as_ref().map(|own| stands_as_it_is(own, model));
     let model = smaller.as_ref().unwrap_or(model);
     // The search needs the time more.
-    let share = opts.time_limit.and_then(|t| started.checked_add(t / 10));
+    let share = opts
+        .time_limit
+        .and_then(|t| started.checked_add(clock::budget(t / 10)));
     let half = symmetry::halved(model, share);
     let mut own = remaining(&opts, started);
     let Some(half) = half else {
@@ -1171,7 +1181,9 @@ fn as_convex(
         return None;
     }
     let mut rest = remaining(opts, started);
-    rest.time_limit = Some((rest.time_limit).map_or(FIRST_MAX, |t| FIRST_MAX.min(t / 4)));
+    rest.time_limit = Some(clock::budget(
+        (rest.time_limit).map_or(FIRST_MAX, |t| FIRST_MAX.min(t / 4)),
+    ));
     let part = within(FIRST_POINT);
     let first = first_point(model, &rest, local).ok();
     drop(part);

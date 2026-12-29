@@ -1637,6 +1637,7 @@ impl Model {
     /// | `abs_gap` | 1e-6 | absolute gap that is enough by itself |
     /// | `max_nodes` | infinite | nodes for one solve |
     /// | `threads` | 0 | threads of the tree search of a linear model, and of the MILPs a convex one is solved by; 0 is one per CPU, at most four |
+    /// | `deterministic` | 0 | 1 makes the path of a solve a function of the model and the options, not of the machine's speed, see below |
     /// | `random_seed` | 0 | any other whole number shuffles the order of variables and constraints |
     /// | `keep_search` | 1 | 0 starts every solve from nothing, see [`Model`] |
     /// | `disjunctions` | `big_m` | how disjunctions are written as rows, see below |
@@ -1673,6 +1674,14 @@ impl Model {
     /// search keeps the rows that the last two found to matter.
     ///
     /// Every other search runs on one thread whatever `threads` says. Set it to 1 when running many solves at once.
+    ///
+    /// With `deterministic` every share of the time a stage of the search is given (the
+    /// heuristics, the searches near the best point, the root's cuts and reductions, the
+    /// local solves) is replaced by the counts that stage stops at anyway: iterations, nodes,
+    /// rounds and the work of its factorizations. Only `time_limit` is still read from the
+    /// clock, and it stops the solve as it does without it. Every tree runs on one thread.
+    /// A solve then takes the same path on a slow machine or a loaded one, up to its time
+    /// limit; it may take longer than without, as a stage no longer gives up early.
     ///
     /// Random choices start from a fixed seed, so for a linear or convex model the same
     /// calls on a new model lead to the same solve, up to a time limit and with `threads`
@@ -1748,6 +1757,7 @@ impl Model {
             "max_nodes" if value == f64::INFINITY => o.max_nodes = usize::MAX,
             "max_nodes" => o.max_nodes = count(0.0)?,
             "threads" => o.threads = count(0.0)?,
+            "deterministic" => o.deterministic = on()?,
             "split_parts" if value == f64::INFINITY => self.most_parts = usize::MAX,
             "split_parts" => self.most_parts = count(1.0)?,
             "random_seed" => {

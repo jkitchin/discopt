@@ -13392,6 +13392,7 @@ class Model:
                 threads=threads,
                 gdp_method=kwargs.get("gdp_method"),
                 node_callback=node_callback,
+                deterministic=bool(deterministic),
             )
             if debug is not None:
                 _t_solve0 += debug.held - _held  # a pause takes no time of the solve

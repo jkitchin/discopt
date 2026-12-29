@@ -33,7 +33,7 @@ use crate::bnb::spatial_tree::{
     PlungeRule, PrimalHook, RegionFn, SpatialTreeConfig, TreeProgress, TreeStatus, WatchFn,
     NO_SIDE,
 };
-use crate::clock::Instant;
+use crate::clock::{budget, is_deterministic, stage_end, Instant};
 use crate::debug::{self, within};
 use crate::expr::{ConstraintSense, ExprId, ModelRepr, ObjectiveSense, VarType};
 use crate::lp::simplex::dual::{kernel_dse_exact_start, kernel_perturb_first_default};
@@ -425,6 +425,12 @@ pub struct SolveOptions {
     /// 17 nodes by how fast the machine was that moment.
     /// With a limit of the caller's it does, so its nodes can depend on the machine.
     pub trial: bool,
+    /// `solve(deterministic=True)`: the search is a function of the model and these options,
+    /// not of how fast the machine is. Every budget of a stage that a share of the time or a
+    /// number of seconds would set ends on a count of work instead ([`crate::clock::budget`]);
+    /// `time_limit` still ends the whole search on the clock, and only a search it ends can
+    /// differ from another. Searches are serial under it.
+    pub deterministic: bool,
     /// Rows of the model stand for a condition where an integer switches them on, and points
     /// are judged by the condition ([`PointCheck::switched`]).
     pub switched: bool,
@@ -524,6 +530,9 @@ const AUTO_THREADS: usize = 4;
 impl SolveOptions {
     /// The number that [`Self::threads`] stands for here.
     pub fn tree_threads(&self) -> usize {
+        if crate::clock::is_deterministic() {
+            return 1; // the order of a parallel tree depends on the machine
+        }
         match self.threads {
             0 => std::thread::available_parallelism().map_or(1, |n| n.get().min(AUTO_THREADS)),
             n => n,
@@ -546,6 +555,7 @@ impl Default for SolveOptions {
             log: None,
             local_options: Vec::new(),
             trial: false,
+            deterministic: false,
             switched: false,
             others_follow: false,
             extra: Extra::default(),
@@ -802,6 +812,9 @@ pub(super) struct LocalSearch<'a, S: LocalSolver + ?Sized = dyn LocalSolver + 'a
     integer: Vec<bool>,
     deadline: Option<Instant>,
     started: Instant,
+    /// The caller's time limit under [`crate::clock::determine`], whose shares then follow from
+    /// it rather than from when this began.
+    pub(super) limit: Option<Duration>,
     /// Time in all calls, and time and work in those since the last that improved.
     spent: Duration,
     fruitless: Duration,
@@ -885,6 +898,7 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
                 .collect(),
             deadline,
             started: Instant::now(),
+            limit: None,
             spent: Duration::ZERO,
             fruitless: Duration::ZERO,
             fruitless_work: 0,
@@ -942,16 +956,52 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
             let best = points.best.as_ref()?;
             return Some((points.value()?, best.x.clone()));
         }
-        let wait = self.deadline.map_or(HUNT_AT, |d| {
-            let whole = d.saturating_duration_since(self.started);
-            HUNT_AT.min(whole.mul_f64(HUNT_AFTER))
-        });
-        if self.started.elapsed() < wait {
+        let wait = self
+            .whole()
+            .map_or(HUNT_AT, |whole| HUNT_AT.min(whole.mul_f64(HUNT_AFTER)));
+        if self.elapsed() < wait {
             return None;
         }
         self.hunt(points)?;
         let best = points.best.as_ref()?;
         Some((points.value()?, best.x.clone()))
+    }
+
+    /// The time since this began: under [`crate::clock::determine`], the time its work would
+    /// take at [`SECOND`] units a second, so that what it decides by it is the same on every
+    /// run.
+    pub(super) fn elapsed(&self) -> Duration {
+        self.elapsed_at(Instant::now())
+    }
+
+    /// [`Self::elapsed`] as of `now`, which only the clock reads.
+    fn elapsed_at(&self, now: Instant) -> Duration {
+        match is_deterministic() {
+            true => work_time(self.work()),
+            false => now - self.started,
+        }
+    }
+
+    /// Now, and the work so far, for [`Self::since`].
+    fn mark(&self) -> (Instant, u64) {
+        (Instant::now(), self.work())
+    }
+
+    /// The time since `mark`, in the units of [`Self::elapsed`].
+    fn since(&self, (at, work): (Instant, u64)) -> Duration {
+        match is_deterministic() {
+            true => work_time(self.work().saturating_sub(work)),
+            false => at.elapsed(),
+        }
+    }
+
+    /// The caller's whole time: its limit under `determine`, else from when this began to
+    /// the deadline.
+    fn whole(&self) -> Option<Duration> {
+        match is_deterministic() {
+            true => self.limit,
+            false => (self.deadline).map(|d| d.saturating_duration_since(self.started)),
+        }
     }
 
     /// The work so far.
@@ -975,7 +1025,7 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
         let work = self.work();
         if work < NEAR_AFTER_WORK
             || self.near_work as f64 > share * work as f64
-            || self.near > self.started.elapsed().mul_f64(NEAR_TIME)
+            || self.near > self.elapsed().mul_f64(NEAR_TIME)
         {
             return None;
         }
@@ -986,13 +1036,13 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
     /// the time.
     pub(super) fn near_turn(&self, share: f64) -> Option<Instant> {
         let begun = Instant::now();
-        let elapsed = begun - self.started;
+        let elapsed = self.elapsed_at(begun);
         let turn = share / f64::from(1u32 << self.near_failed.min(5));
         if elapsed < NEAR_AFTER || self.near > elapsed.mul_f64(turn) {
             return None;
         }
         let left = (self.deadline).map_or(NEAR_MAX, |d| d.saturating_duration_since(begun));
-        Some(begun + NEAR_MAX.min(left.mul_f64(share)))
+        Some(stage_end(begun + NEAR_MAX.min(left.mul_f64(share))))
     }
 
     /// Account for a search near the best point that took `took`.
@@ -1022,11 +1072,10 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
         incumbent: f64,
         points: &mut Points,
     ) -> Option<(f64, Vec<f64>)> {
-        let begun = Instant::now();
+        let begun = self.mark();
         let (spent, before) = (self.spent, self.work());
-        let end = self
-            .deadline
-            .map_or(begun + NEAR_MAX, |d| d.min(begun + NEAR_MAX));
+        let end =
+            stage_end((self.deadline).map_or(begun.0 + NEAR_MAX, |d| d.min(begun.0 + NEAR_MAX)));
         let better = if !self.assignments(x).is_empty() {
             self.enumerate(x, end, NEAR_WORK, points)
         } else if self.integer.contains(&true) {
@@ -1036,7 +1085,7 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
             let (lo, hi) = (self.lo.clone(), self.hi.clone());
             self.try_from(&from, (&lo, &hi), end, points)
         };
-        let took = begun.elapsed();
+        let took = self.since(begun);
         self.spent = spent + took;
         let better = better.is_some_and(|v| v < incumbent);
         self.near_work += self.work().saturating_sub(before);
@@ -1213,19 +1262,18 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
     /// nothing: look further, for a share of the time. Ends at the first point.
     pub(super) fn hunt(&mut self, points: &mut Points) -> Option<f64> {
         self.hunted = true;
-        let begun = Instant::now();
+        let mark = self.mark();
+        let begun = mark.0;
         let time = self.deadline.map_or(HUNT_MAX, |d| {
             HUNT_MAX.min(d.saturating_duration_since(begun).mul_f64(HUNT_SHARE))
         });
+        // Under `determine` each step ends on its own count of rounds, starts or leaves.
+        let at = |share: f64| stage_end(begun + time.mul_f64(share));
         let found = if self.integer.contains(&true) {
             // All values if they are few, values the linear rows allow, then values
             // propagation through all rows does, each with a share of the time. The others
             // have what is left: before the dive they cost more points than they found.
-            let jump = begun + time.mul_f64(0.2);
-            let dive = begun + time.mul_f64(0.5);
-            let pump = begun + time.mul_f64(0.7);
-            let steps = begun + time.mul_f64(0.8);
-            let end = begun + time;
+            let (jump, dive, pump, steps, end) = (at(0.2), at(0.5), at(0.7), at(0.8), at(1.0));
             let x = (self.relaxed.clone()).unwrap_or_else(|| box_centre(&self.lo, &self.hi));
             self.enumerate(&x, jump, u64::MAX, points)
                 .or_else(|| self.jump(jump, end, points))
@@ -1234,14 +1282,14 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
                 .or_else(|| self.descend(steps, end, points))
                 .or_else(|| self.undercover(end, points))
         } else {
-            self.many_starts(begun + time, points)
+            self.many_starts(at(1.0), points)
         };
         let found = found.or_else(|| {
             let x = self.finder.as_ref()?.ask()?;
             (x.len() == self.lo.len()).then(|| points.offer(&x))?
         });
         // What it costs does not count against the calls during the search.
-        self.spent += begun.elapsed();
+        self.spent += self.since(mark);
         self.improvements += usize::from(found.is_some());
         found
     }
@@ -1249,11 +1297,12 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
     /// Half of the time is gone without a point: look once more, now for most of the rest.
     /// The pumps begin, which the dive of the first look often left no time.
     fn hunt_again(&mut self, points: &mut Points) -> Option<f64> {
-        let (begun, end) = (Instant::now(), self.deadline?);
-        let whole = end.saturating_duration_since(self.started);
+        let (mark, end) = (self.mark(), self.deadline?);
+        let begun = mark.0;
+        let whole = self.whole()?;
         if self.hunted_again
             || !self.integer.contains(&true)
-            || begun - self.started < whole.mul_f64(HUNT_AGAIN)
+            || self.elapsed_at(begun) < whole.mul_f64(HUNT_AGAIN)
         {
             return None;
         }
@@ -1261,13 +1310,14 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
         self.unit(); // not the choices of the first look
         let time = (end.saturating_duration_since(begun)).mul_f64(HUNT_AGAIN_SHARE);
         let (first, second) = (time.mul_f64(0.5), time.mul_f64(0.9));
-        let end = begun + time;
+        let (first, second) = (stage_end(begun + first), stage_end(begun + second));
+        let end = stage_end(begun + time);
         let found = self
-            .pump(begun + first, begun + first, points)
-            .or_else(|| self.nonconvex_pump(begun + second, end, points))
+            .pump(first, first, points)
+            .or_else(|| self.nonconvex_pump(second, end, points))
             .or_else(|| self.undercover(end, points))
             .or_else(|| self.dive(end, end, points));
-        self.spent += begun.elapsed();
+        self.spent += self.since(mark);
         self.improvements += usize::from(found.is_some());
         found
     }
@@ -1611,13 +1661,13 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
                 self.starts_within((&lo, &hi), end, FEW_STARTS_ITERATIONS, points)
             });
         }
-        let now = Instant::now();
+        let now = self.mark();
         let before = self.work();
         // Where the integers are fixed follows from this one, so it goes on past the
         // iterations that others stop at.
         let effort = Effort {
             iterations: Some(self.most_iterations()),
-            ..self.effort(now)?
+            ..self.effort(now.0)?
         };
         let (lo, hi) = (self.lo.clone(), self.hi.clone());
         let x = self.local((&x0, &lo, &hi), effort, false);
@@ -1648,7 +1698,7 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
             let left = d.saturating_duration_since(now);
             FEW_STARTS_MAX.min(left.mul_f64(FEW_STARTS_SHARE))
         });
-        now + time
+        stage_end(now + time)
     }
 
     /// Before the search: complete the caller's `start`, NaN where it says nothing.
@@ -1668,8 +1718,8 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
             }
         }
         if (0..x.len()).any(|j| self.integer[j] && !start[j].is_finite()) {
-            let (now, before) = (Instant::now(), self.work());
-            let effort = self.effort(now)?;
+            let (now, before) = (self.mark(), self.work());
+            let effort = self.effort(now.0)?;
             let found = self.local((&x, &lo, &hi), effort, false);
             self.calls += 1;
             self.charge(now, before, false);
@@ -1705,7 +1755,8 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
             .deadline
             .map_or(LOCAL_CALL_MAX, |d| d.saturating_duration_since(now));
         (!left.is_zero()).then_some(Effort {
-            time: left.min(LOCAL_CALL_MAX),
+            // Under `determine` the iterations below are the call's work.
+            time: budget(left.min(LOCAL_CALL_MAX)),
             iterations: Some(self.iterations.min(self.most_iterations())),
         })
     }
@@ -1726,8 +1777,8 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
     }
 
     /// Account for a call that began at `since`, when the work was `before`.
-    fn charge(&mut self, since: Instant, before: u64, improved: bool) {
-        let took = since.elapsed();
+    fn charge(&mut self, since: (Instant, u64), before: u64, improved: bool) {
+        let took = self.since(since);
         self.spent += took;
         if improved {
             self.improvements += 1;
@@ -1840,14 +1891,14 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
         if !x.iter().all(|v| v.is_finite()) {
             return None;
         }
-        let (now, before) = (Instant::now(), self.work());
-        let searched = (now - self.started).saturating_sub(self.spent);
+        let (now, before) = (self.mark(), self.work());
+        let searched = self.elapsed_at(now.0).saturating_sub(self.spent);
         if self.fruitless > LOCAL_FREE + searched.mul_f64(LOCAL_TIME_SHARE)
             || self.fruitless_work as f64 > self.free_work() as f64 + LOCAL_SHARE * before as f64
         {
             return None;
         }
-        let effort = self.effort(now)?;
+        let effort = self.effort(now.0)?;
         let near = of_a_node && points.check.miss(x) <= NEAR_TOL;
         let beats = |v: f64, best: Option<f64>| best.is_none_or(|b| v < b - 1e-12);
         let mut taken: Option<(f64, Vec<f64>)> = None;
@@ -1864,7 +1915,7 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
             return taken;
         }
         let from = taken.as_ref().map_or(x, |(_, x)| x);
-        let Some(x0) = self.fix_integers(from, now + effort.time.min(FIX_MAX)) else {
+        let Some(x0) = self.fix_integers(from, stage_end(now.0 + effort.time.min(FIX_MAX))) else {
             self.charge(now, before, taken.is_some());
             return taken;
         };
@@ -1894,11 +1945,17 @@ fn lp_options() -> SimplexOptions {
     }
 }
 
-/// Time the root tightening may take: a tenth of what is left.
+/// Time the root tightening may take: a tenth of what is left. Under
+/// [`crate::clock::determine`] it ends on its own sweeps.
 fn tightening_time(deadline: Option<Instant>) -> Duration {
-    deadline.map_or(TIGHTEN_MAX, |d| {
+    budget(deadline.map_or(TIGHTEN_MAX, |d| {
         (d.saturating_duration_since(Instant::now()) / 10).min(TIGHTEN_MAX)
-    })
+    }))
+}
+
+/// The time `work` would take at [`SECOND`] units a second.
+fn work_time(work: u64) -> Duration {
+    Duration::from_nanos(work.saturating_mul(1_000_000_000 / SECOND))
 }
 
 /// Rounds of tangent cuts on the Euclidean norms per node.
@@ -2043,6 +2100,7 @@ pub fn first_point(
     opts: &SolveOptions,
     local: &mut dyn LocalSolver,
 ) -> Result<Solution, BuildRefusal> {
+    let _determined = crate::clock::determine(opts.deterministic, opts.time_limit);
     let deadline = opts.time_limit.and_then(|t| Instant::now().checked_add(t));
     check_nesting(model)?;
     let mut check = PointCheck::new(model)
@@ -2071,6 +2129,7 @@ pub fn first_point(
     let mut counts = (0, 0, 0);
     if let Some(bounds) = bounds {
         let mut search = LocalSearch::new(model, local, bounds, deadline);
+        search.limit = crate::clock::limit();
         search.open(start, &mut points);
         if points.best.is_none() {
             search.hunt(&mut points);
@@ -2122,6 +2181,7 @@ fn search_spatial(
     local: Option<&mut dyn LocalSolver>,
     told: &debug::Scope,
 ) -> Result<Solution, BuildRefusal> {
+    let _determined = crate::clock::determine(opts.deterministic, opts.time_limit);
     let deadline = opts.time_limit.and_then(|t| Instant::now().checked_add(t));
     check_nesting(model)?;
     let refusal = |kind, detail| BuildRefusal { kind, detail };
@@ -2214,6 +2274,7 @@ fn search_spatial(
     let mut search =
         local.map(|solver| LocalSearch::new(model, solver, (lo.clone(), hi.clone()), deadline));
     if let Some(s) = search.as_mut() {
+        s.limit = crate::clock::limit();
         s.finder = opts.finder.clone();
         s.near_points = opts.extra.near_points;
     }
@@ -2272,7 +2333,7 @@ fn search_spatial(
         plunge_min_gap: PLUNGE_GAP,
         plunge_max_quot: PLUNGE_QUOT,
         lns_hook_every: NEAR_EVERY,
-        deterministic: opts.trial,
+        deterministic: opts.trial || is_deterministic(),
         ..default_tree_config(&build.spec)
     };
     let nodes = Cell::new(0);
