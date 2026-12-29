@@ -57,7 +57,7 @@ def _reject_all(counter):
 def test_non_enforcing_table_is_complete():
     from discopt.solver import _CALLBACK_ENFORCING_SOLVERS
 
-    assert _CALLBACK_ENFORCING_SOLVERS == frozenset({None, "bb"})
+    assert _CALLBACK_ENFORCING_SOLVERS == frozenset({None, "bb", "rust"})
 
 
 @pytest.mark.parametrize("solver", _NON_ENFORCING)

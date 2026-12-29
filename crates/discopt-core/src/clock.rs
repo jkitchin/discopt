@@ -142,7 +142,7 @@ pub fn over(deadline: Option<Instant>) -> bool {
 
 /// Whether the flag this thread watches is, or was, raised.
 pub fn raised() -> bool {
-    if SEEN.get() {
+    if SEEN.get() || stopped() {
         return true;
     }
     let up = FLAG.with_borrow(|f| f.as_ref().is_some_and(|f| f.load(Ordering::Relaxed)));
@@ -150,6 +150,40 @@ pub fn raised() -> bool {
         SEEN.set(true);
     }
     up
+}
+
+thread_local! {
+    /// Whether [`stop`] was called, `None` where nobody has said [`stoppable`].
+    static STOP: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// Ends what [`stoppable`] began.
+#[must_use = "a stop is heard only while this lives"]
+pub struct Stoppable(Option<bool>);
+
+/// Let what the searches of this thread call back end them with [`stop`]. It is apart from the
+/// flag of [`watch`], which is the caller's: that one is raised for good, and a search that is
+/// begun anew after a stop would take it back.
+pub fn stoppable() -> Stoppable {
+    Stoppable(STOP.replace(Some(false)))
+}
+
+impl Drop for Stoppable {
+    fn drop(&mut self) {
+        STOP.set(self.0);
+    }
+}
+
+/// End the searches that run on this thread, as a raised flag does.
+pub fn stop() {
+    if STOP.get().is_some() {
+        STOP.set(Some(true));
+    }
+}
+
+/// Whether [`stop`] was called.
+pub fn stopped() -> bool {
+    STOP.get() == Some(true)
 }
 
 /// The flag this thread watches and its [`Holdable`] time, for a thread it starts.

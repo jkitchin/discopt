@@ -24,7 +24,7 @@ import sys
 import threading
 import time
 import weakref
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Collection, Iterable, Iterator, Mapping
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -10924,11 +10924,11 @@ def _refuse_on_callback_failure() -> None:
     ) from first_exc
 
 
-#: The ``solver=`` selectors whose solve reaches the spatial branch-and-bound loop,
-#: the only engine that screens every incumbent through ``lazy_constraints`` /
-#: ``incumbent_callback`` (#740, #1365). Every other family is refused up front
+#: The ``solver=`` selectors whose solve reaches an engine that screens every incumbent
+#: through ``lazy_constraints`` / ``incumbent_callback``: the spatial branch-and-bound loop
+#: here (#740, #1365) and the Rust solver (#2610). Every other family is refused up front
 #: when either callback is set (#1500).
-_CALLBACK_ENFORCING_SOLVERS: frozenset = frozenset({None, "bb"})
+_CALLBACK_ENFORCING_SOLVERS: frozenset = frozenset({None, "bb", "rust"})
 
 #: The ``solver=`` selectors that read the rows of a linear or quadratic model in
 #: ``Model._constraints`` only, not those of ``add_linear_constraints`` in the builder.
@@ -10963,7 +10963,7 @@ def _refuse_unenforced_callbacks(route: str, names: list[str], why: str) -> None
         f"{' and '.join(names)} cannot be used with {route}: {why} It never calls "
         "the callback, so its answer would be for a relaxation of your model and "
         "could be a point the callback rejects. These callbacks are enforced by the "
-        "default spatial branch-and-bound (solver=None or solver='bb')."
+        "default solve and by solver='rust' and solver='bb'."
     )
 
 
@@ -10981,7 +10981,7 @@ _CALLBACK_ENFORCEMENT = _CallbackEnforcement()
 
 
 def _mark_callbacks_enforced() -> None:
-    """Called by the spatial B&B once its incumbent funnel honours the callbacks."""
+    """Called by an engine whose every incumbent goes through the callbacks."""
     _CALLBACK_ENFORCEMENT.enforced = True
 
 
@@ -11068,6 +11068,7 @@ def _invoke_pre_import_callbacks(
     from discopt.modeling.core import ObjectiveSense as _ObjectiveSense
 
     _cb_is_max = model._objective is not None and model._objective.sense == _ObjectiveSense.MAXIMIZE
+    _cb_sign = -1.0 if _cb_is_max else 1.0
     _cb_bound = _certified_callback_bound(
         stats.get("global_lower_bound"), tree_bound_valid, _cb_is_max
     )
@@ -11089,9 +11090,10 @@ def _invoke_pre_import_callbacks(
         if not sol_is_int_feas:
             continue
 
+        # In the sense of the model, like ``best_bound`` and in every other engine (#2610).
         ctx = CallbackContext(
             node_count=stats["total_nodes"],
-            incumbent_obj=inc_obj,
+            incumbent_obj=None if inc_obj is None else _cb_sign * inc_obj,
             best_bound=_cb_bound,
             # A2: the gap is only meaningful against a certified dual bound. When
             # ``best_bound`` is None (tainted tree / failure sentinel), the raw
@@ -11100,7 +11102,7 @@ def _invoke_pre_import_callbacks(
             gap=(stats.get("gap") if _cb_bound is not None else None),
             elapsed_time=elapsed,
             x_relaxation=result_sols[i].copy(),
-            node_bound=float(result_lbs[i]),
+            node_bound=_cb_sign * float(result_lbs[i]),
         )
 
         # --- Lazy constraints ---
@@ -11288,16 +11290,17 @@ def _screen_heuristic_incumbent(
     _cb_bound = _certified_callback_bound(
         stats.get("global_lower_bound"), tree_bound_valid, _cb_is_max
     )
+    _cb_sign = -1.0 if _cb_is_max else 1.0
     ctx = CallbackContext(
         node_count=stats["total_nodes"],
-        incumbent_obj=inc_obj,
+        incumbent_obj=None if inc_obj is None else _cb_sign * inc_obj,
         best_bound=_cb_bound,
         gap=(stats.get("gap") if _cb_bound is not None else None),
         elapsed_time=time.perf_counter() - t_start,
         x_relaxation=x.copy(),
         # A heuristic candidate carries no node relaxation bound; its own
-        # (internal-sense) objective is the honest value for the inspected point.
-        node_bound=float(obj),
+        # objective is the honest value for the inspected point.
+        node_bound=_cb_sign * float(obj),
     )
 
     # Only the user callback may fail softly; acting on its verdict is our code
@@ -23804,7 +23807,7 @@ def solve_model(
     gurobi_options = kwargs.pop("gurobi_options", None) if _solver == "gurobi" else None
     scip_options = kwargs.pop("scip_options", None) if _solver == "scip" else None
 
-    # --- #1500: feasibility callbacks are enforced by the spatial B&B only ---
+    # --- #1500: feasibility callbacks need an engine that screens its incumbents ---
     # Checked HERE, where the family is chosen, rather than inside each family:
     # ``amp`` and ``mip-nlp`` used to accept the callbacks with a "ignores options"
     # warning and then certify a point the callback rejects, and ``direct`` /
@@ -23986,6 +23989,8 @@ def solve_model(
             gdp_method=gdp_method,
             debug=_debug_current() if _debug_instruments_this_solve() else None,
             node_callback=node_callback,
+            lazy_constraints=lazy_constraints,
+            incumbent_callback=incumbent_callback,
         )
 
     # --- #1933: squared-form second-order cones to their norm form ---
@@ -39695,6 +39700,8 @@ _ROUTE_HONOURS: dict[str, frozenset[str]] = {
         "threads",
         "gdp_method",
         "node_callback",
+        "lazy_constraints",
+        "incumbent_callback",
     },
     "scip": _GIVEN_POINT | {"gap_tolerance", "abs_gap_tolerance", "max_nodes", "gdp_method"},
     "gurobi": frozenset(
@@ -46428,6 +46435,8 @@ def _solve_rust(
     gdp_method: str,
     debug: Optional["DebugSession"] = None,
     node_callback: Optional[Callable] = None,
+    lazy_constraints: Optional[Callable] = None,
+    incumbent_callback: Optional[Callable] = None,
 ) -> SolveResult:
     """Solve the whole model with the Python-free Rust solver (#2610): ``solver="rust"``.
 
@@ -46495,10 +46504,16 @@ def _solve_rust(
     nodes_told = [0]
     if node_callback is not None:
         options["on_node"] = _crate_node_hook(node_callback, work, t_start, nodes_told)
+    if _feasibility_callback_names(lazy_constraints, incumbent_callback):
+        options["on_point"] = _crate_point_hook(
+            lazy_constraints, incumbent_callback, work, t_start, {}
+        )
+        options["writes_rows"] = lazy_constraints is not None
+        _mark_callbacks_enforced()
     bridge = _debug_bridge(debug, work, options)
     repr_ = _rust.model_to_repr(work, getattr(work, "_builder", None))
     before = time.perf_counter() - t_start
-    with _debug_silenced():
+    with _debug_silenced(), _refusing_after_a_callback():
         raw = solve_model(repr_, **options)
     if bridge is not None:
         bridge.absorb(raw["debug"])
@@ -46657,8 +46672,9 @@ _CRATE_HONOURS = frozenset(
 #: every other value names an algorithm.
 _CRATE_GDP_METHODS = frozenset({"big-m", "hull", "mbigm", "auto"})
 
-#: The classes whose search is a tree, so that ``node_callback`` has nodes to see (#2610).
-#: The others end with one LP or one local solve.
+#: The classes whose search is a tree, so that ``node_callback`` has nodes to see (#2610) and
+#: ``incumbent_callback`` and ``lazy_constraints`` can send it on from a point. The others end
+#: with one LP or one local solve.
 _CRATE_TREES = frozenset({"linear", "convex", "logic", "spatial"})
 
 
@@ -46675,8 +46691,13 @@ def _crate_declines(which: str, options: Mapping[str, Any]) -> Optional[str]:
             continue
         if name == "gdp_method" and isinstance(value, str) and value in _CRATE_GDP_METHODS:
             continue
-        if name == "node_callback" and which in _CRATE_TREES:
+        if name in ("node_callback", "incumbent_callback") and which in _CRATE_TREES:
             continue
+        if name == "lazy_constraints" and which in _CRATE_TREES:
+            # Alone on a MILP it has a route of its own on the same engine, which also repairs
+            # the points it breaks (``_solve_milp_lazy_native``).
+            if which != "linear" or options.get("incumbent_callback") is not None:
+                continue
         default = params[name].default if name in params else False
         if isinstance(value, dict) and not value:
             continue  # an empty dict asks for nothing (#2732)
@@ -46841,7 +46862,10 @@ def _crate_left_open(result: SolveResult) -> bool:
     """Whether the other routes go on from ``result``, a crate's answer without a proof or
     a budget that ended it. After a spatial search only if it has no point or no bound: with
     both it would be a second search of the same kind for the same proof."""
-    if (result.solver_stats or {}).get("rust/class") == "spatial":
+    stats = result.solver_stats or {}
+    if stats.get("rust/left_out") and result.x is not None and result.bound is not None:
+        return False  # the Python tree leaves out the same: more points with these integers
+    if stats.get("rust/class") == "spatial":
         halfway = result.bound is None and result.x is not None
         return result.status == "unknown" or (halfway and result.status != "time_limit")
     return result.status in ("feasible", "unknown")
@@ -46862,6 +46886,8 @@ def _solve_by_crate(
     threads: Optional[int] = None,
     gdp_method: Optional[str] = None,
     node_callback: Optional[Callable] = None,
+    lazy_constraints: Optional[Callable] = None,
+    incumbent_callback: Optional[Callable] = None,
 ) -> Optional[SolveResult]:
     """Solve ``model`` with the Rust crate if it belongs to a class of ``takes``.
 
@@ -46895,8 +46921,15 @@ def _solve_by_crate(
         assert node_callback is not None
         return _crate_node_hook(node_callback, work, t0, told)
 
+    judged = bool(_feasibility_callback_names(lazy_constraints, incumbent_callback))
+    said: dict[bytes, Any] = {}
+
+    def on_point(work: Model) -> Any:
+        return _crate_point_hook(lazy_constraints, incumbent_callback, work, t0, said)
+
     for which in _crate_class_of(model, takes):
-        if which == "spatial":
+        # The routes of a convex MINLP do not ask a callback about its points.
+        if which == "spatial" and not (judged and not _is_pure_continuous(model)):
             prove = min(_CONVEX_LOOK_SHARE * left(), _CONVEX_LOOK_MAX_S)
             if not _plainly_nonconvex(model, prove) and _proved_convex_here(
                 model, prove, float(gap_tolerance), abs_gap_tol
@@ -46908,21 +46941,24 @@ def _solve_by_crate(
             find = functools.cache(functools.partial(_early_point, model, float(time_limit), left))
         held = 0.0 if debug is None else debug.held
         before = time.perf_counter() - t0
-        result = _ask_crate(
-            model,
-            which,
-            left,
-            float(gap_tolerance),
-            abs_gap_tol,
-            max_nodes,
-            start,
-            find,
-            warm_start,
-            debug,
-            asked_threads,
-            gdp_method or "big-m",
-            None if node_callback is None else on_node,
-        )
+        with _refusing_after_a_callback():
+            result = _ask_crate(
+                model,
+                which,
+                left,
+                float(gap_tolerance),
+                abs_gap_tol,
+                max_nodes,
+                start,
+                find,
+                warm_start,
+                debug,
+                asked_threads,
+                gdp_method or "big-m",
+                None if node_callback is None else on_node,
+                on_point if judged else None,
+                lazy_constraints is not None,
+            )
         if debug is not None:
             t0 += debug.held - held  # nobody pays for a pause
         if result is None:
@@ -46934,7 +46970,9 @@ def _solve_by_crate(
             if which == "linear" and np.any(np.abs(x_flat) >= _CRATE_OPEN_SIDE):
                 logger.debug("linear crate: the point stands on a side nobody wrote")
                 return None  # the default route proves such a model unbounded
-            _crate_multipliers(model, which, result, x_flat, left())
+            if not (result.solver_stats or {}).get("rust/refused_points"):
+                # Else the point is no optimum of the declared rows, and has no multipliers there.
+                _crate_multipliers(model, which, result, x_flat, left())
         # What a default solve says about the declared model (#1059), whichever route ran.
         raw_lb, raw_ub = flat_variable_bounds(model)
         if _format_bad_bound_entries(model, raw_lb, raw_ub):
@@ -47024,10 +47062,13 @@ def _ask_crate(
     threads: int = 1,
     gdp_method: str = "big-m",
     on_node: Optional[Callable[[Model], Any]] = None,
+    on_point: Optional[Callable[[Model], Any]] = None,
+    writes_rows: bool = False,
 ) -> Optional[SolveResult]:
     """The crate's judged answer for ``model`` as one of the class ``which``, or ``None``.
 
-    ``on_node`` gives the crate's argument of that name for the model it is asked about."""
+    ``on_node`` and ``on_point`` give the crate's arguments of these names for the model it is
+    asked about."""
     from discopt import _rust
     from discopt._repr_cache import readonly_model_repr
 
@@ -47080,6 +47121,9 @@ def _ask_crate(
         options["prove_time_s"] = min(share * seconds, most)
     if on_node is not None:
         options["on_node"] = on_node(work)
+    if on_point is not None:
+        options["on_point"] = on_point(work)
+        options["writes_rows"] = writes_rows
     bridge = _debug_bridge(debug, work, options)
     asked = time.perf_counter()
     try:
@@ -47120,6 +47164,10 @@ def _ask_crate(
         ledger.mark_feasible(asked + raw["first_point_s"])
     result.algorithm_route = kind.route
     result.solver_stats = {**(result.solver_stats or {}), "rust/class": which}
+    if on_point is not None:
+        result.solver_stats["rust/refused_points"] = float(raw["refused"])
+        if raw["left_out"]:
+            result.solver_stats["rust/left_out"] = 1.0
     # The other routes' words for the same endings and bounds.
     if result.termination == "optimal":
         result.termination = "gap"
@@ -47141,6 +47189,8 @@ def _ask_crate(
         every = _unpack_solution(work, np.asarray(raw["x"], dtype=np.float64))
         result.x = {**result.x, **{name: v for name, v in every.items() if name not in own}}
     if which == "logic" and result.x and raw["method"] in ("linear", "convex"):
+        if raw.get("refused"):
+            return result
         # Those of the rows it was solved on, which the caller's own rows are among.
         _crate_multipliers(work, raw["method"], result, np.asarray(raw["x"], float), left())
         for side in ("bound_duals_lower", "bound_duals_upper"):
@@ -47168,30 +47218,144 @@ def _ask_crate(
     return result
 
 
+def _crate_context(
+    t_start: float,
+    nodes: int,
+    bound: Optional[float],
+    best: Optional[float],
+    here: Optional[float],
+    x: np.ndarray,
+) -> Any:
+    """What a callback is told of the crate's search at ``x``, whose bound or value is ``here``."""
+    from discopt.callbacks import CallbackContext
+
+    gap = None
+    if bound is not None and best is not None:
+        gap = abs(best - bound) / max(1.0, abs(best))  # as ``TreeManager::gap``
+    return CallbackContext(
+        node_count=nodes,
+        incumbent_obj=best,
+        best_bound=bound,
+        gap=gap,
+        elapsed_time=time.perf_counter() - t_start,
+        x_relaxation=x,
+        node_bound=here,
+    )
+
+
+class _CallbackEndsSolve(Exception):
+    """What a feasibility callback did wrong, on its way out of the crate, whose own refusals
+    are a ``ValueError``."""
+
+
+@contextlib.contextmanager
+def _refusing_after_a_callback() -> Iterator[None]:
+    """Raise what :func:`_crate_point_hook` ended the crate's solve for: a callback that raised
+    refuses the result (#1436), as at the end of the other routes, and a malformed cut is an
+    error of its own."""
+    _reset_callback_failures()
+    try:
+        yield
+    except _CallbackEndsSolve as ended:
+        _refuse_on_callback_failure()
+        assert ended.__cause__ is not None
+        raise ended.__cause__ from None
+
+
+#: A row that a point misses by more than this, relative to its side, takes the point out. A
+#: little more than ``CUT_TOL`` of the crate, which would keep a point that breaks no row
+#: without a word to ``incumbent_callback``.
+_LAZY_ROW_TOL = 1.001e-6
+
+
+def _crate_point_hook(
+    lazy_constraints: Optional[Callable],
+    incumbent_callback: Optional[Callable],
+    model: Model,
+    t_start: float,
+    said: dict[bytes, Any],
+) -> Any:
+    """``on_point`` of the crate for the two feasibility callbacks: asked about each point of
+    ``model``, the one the crate was given, that would be the best one, on this thread.
+
+    ``said`` keeps the answers, so that a solve that goes from one class of the crate to the
+    next asks once about a point."""
+    from discopt.callbacks import callback_accepts, cut_result_to_dense
+
+    def rows_of(cuts: Any, x: np.ndarray) -> Any:
+        """The rows of ``cuts`` if ``x`` breaks one of them. If not, True where there are none
+        or ``x`` is on one of them, and else None: the caller refuses ``x``, and their rows
+        do not say why."""
+        rows, most = [], -math.inf
+        for cut in cuts or ():
+            coeffs, rhs, sense = cut_result_to_dense(cut, model)
+            rhs = float(rhs)
+            if not (np.all(np.isfinite(coeffs)) and math.isfinite(rhs)):
+                raise ValueError(f"lazy_constraints returned a cut that is not finite: {cut!r}")
+            above = float(coeffs @ x) - rhs
+            off = {"<=": above, ">=": -above, "==": abs(above)}[sense]
+            most = max(most, off / max(1.0, abs(rhs)))
+            at = np.flatnonzero(coeffs)
+            lower = None if sense == "<=" else rhs
+            upper = None if sense == ">=" else rhs
+            rows.append((at.tolist(), coeffs[at].tolist(), lower, upper))
+        if most > _LAZY_ROW_TOL:
+            return rows
+        return True if not rows or most > -1e-9 else None
+
+    def asked(name: str, call: Callable[[], Any]) -> Any:
+        try:
+            return call()
+        except Exception as e:
+            _record_callback_failure(name, e)
+            raise _CallbackEndsSolve(name) from e
+
+    def verdict(ctx: Any, x: np.ndarray) -> Any:
+        if lazy_constraints is not None:
+            cuts = asked("lazy_constraints", lambda: lazy_constraints(ctx, model))
+            try:
+                rows = rows_of(cuts, x)
+            except Exception as e:
+                raise _CallbackEndsSolve("a cut of lazy_constraints") from e
+            if rows is not True:
+                return rows
+        if incumbent_callback is None:
+            return True
+        return asked(
+            "incumbent_callback",
+            lambda: callback_accepts(
+                incumbent_callback(ctx, model, _unpack_solution(model, x.copy()))
+            ),
+        )
+
+    def on_point(
+        nodes: int,
+        bound: Optional[float],
+        best: Optional[float],
+        value: Optional[float],
+        x: np.ndarray,
+    ) -> Any:
+        key = x.tobytes()
+        if key not in said:
+            ctx = _crate_context(t_start, nodes, bound, best, value, x.copy())
+            said[key] = verdict(ctx, x)
+        return said[key]
+
+    return _timing.as_interpreted(on_point)
+
+
 def _crate_node_hook(node_callback: Callable, model: Model, t_start: float, told: list[int]) -> Any:
     """``on_node`` of the crate for ``node_callback``: called after each node, on this thread,
     with values, bounds and the point for ``model``, the one the crate was given.
 
     ``told[0]`` counts the calls. A callback that raises is logged and the search goes on, as
     on the other routes."""
-    from discopt.callbacks import CallbackContext
 
     def on_node(
         nodes: int, bound: Optional[float], best: Optional[float], node_bound: float, x: np.ndarray
     ) -> None:
         told[0] += 1
-        gap = None
-        if bound is not None and best is not None:
-            gap = abs(best - bound) / max(1.0, abs(best))  # as ``TreeManager::gap``
-        ctx = CallbackContext(
-            node_count=nodes,
-            incumbent_obj=best,
-            best_bound=bound,
-            gap=gap,
-            elapsed_time=time.perf_counter() - t_start,
-            x_relaxation=x,
-            node_bound=node_bound,
-        )
+        ctx = _crate_context(t_start, nodes, bound, best, node_bound, x)
         try:
             node_callback(ctx, model)
         except Exception as e:  # a user callback must not abort the solve
