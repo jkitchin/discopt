@@ -1251,7 +1251,9 @@ SPATIAL = [
     "minlplib_nl/oaer",
     "minlplib_nl/haverly",
     "minlplib/ex8_1_1",
-    "minlplib/nvs18",
+    # The Python spatial tree takes 4.6 s here (0.44 s on the native kernel it replaced,
+    # 0.18 s on the crate), 19.5 s on CI: past the fast lane's 15 s budget.
+    pytest.param("minlplib/nvs18", marks=[pytest.mark.slow, pytest.mark.correctness]),
 ]
 
 
