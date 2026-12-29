@@ -152,7 +152,7 @@ None of that is a clear gain for all models, so they stay off.
 |---|---|
 | Duals and reduced costs of LPs; multipliers of NLPs | `Model::multipliers` |
 | Lazy constraints | `Model::solve_with`: a round per batch of broken constraints, each a new solve |
-| Cut and node callbacks inside the tree | `Model::solve_separated` with a `Separator`: one tree for a linear model, rounds for any other. `set_log` reports the nodes |
+| Cut and node callbacks inside the tree | `Model::solve_separated` with a `Separator`: one tree for a linear model, rounds for any other. `cut_at_nodes` asks for rows at the nodes of every kind of tree and checks them against the points found. `set_log` reports the nodes |
 | Solution pool | `Model::solve_pool`: one solve per solution, for models with integers |
 | Infeasible subsystem (IIS) | `Model::infeasible_subsystem`, by deletion |
 | MPS, LP and `.nl` files | `ModelFile` |

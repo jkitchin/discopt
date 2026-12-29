@@ -154,7 +154,7 @@ def test_a_cut_callback_is_never_swallowed_by_the_kernel(arr, monkeypatch):
         return []
 
     with pytest.warns(UserWarning, match="cut_callback"):
-        r = _nonconvex(arr).solve(cut_callback=cut, time_limit=30)
+        r = _nonconvex(arr).solve(cut_callback=cut, time_limit=30, solver="bb")
     assert calls, "the cut_callback was never called"
     assert not (r.algorithm_route or "").startswith("native-spatial"), r.algorithm_route
     assert r.status == "optimal" and r.gap_certified

@@ -145,7 +145,6 @@ _DECLINED = {
     "partitions": 2,
     "skip_convex_check": True,
     "nlp_bb": True,
-    "cut_callback": lambda ctx, model: [],
     "gauss_newton": True,
     "tuning": SolverTuning(),
     "solver": "mip-nlp",
@@ -177,11 +176,14 @@ def test_every_option_of_model_solve_is_honoured_or_declined():
         "stream",
         "heuristics",
         # The debugger listens to the crate's search (#2933), and so do the callbacks
-        # (test_2610_node_callback.py, test_2610_feasibility_callbacks.py).
+        # (test_2610_node_callback.py, test_2610_feasibility_callbacks.py,
+        # test_2610_cut_callback.py).
         "debug",
         "node_callback",
         "lazy_constraints",
         "incumbent_callback",
+        "cut_callback",
+        "trust_cuts",  # judges the finished result, whichever route ran
         "self",
         "kwargs",
     }
@@ -193,7 +195,7 @@ def test_every_option_of_solve_model_declines_when_it_is_set():
     for name, p in inspect.signature(S.solve_model).parameters.items():
         if name in S._CRATE_HONOURS or p.default is inspect.Parameter.empty:
             continue
-        if name in ("node_callback", "lazy_constraints", "incumbent_callback"):
+        if name.endswith("_callback") or name == "lazy_constraints":
             continue  # the convex class has a tree to call them from
         other = (not p.default) if isinstance(p.default, bool) else "something else"
         assert S._crate_declines("convex", {name: p.default}) is None, name
@@ -216,7 +218,6 @@ def test_a_setting_of_the_other_routes_names_them(monkeypatch, key):
 @pytest.mark.parametrize(
     "options",
     [
-        {"cut_callback": lambda ctx, model: []},
         {"heuristics": {}},
         {"rens": False},
         {"tuning": SolverTuning()},

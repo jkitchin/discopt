@@ -38,6 +38,7 @@ use crate::bnb::spatial_tree::{
     SpatialTreeConfig, TreeProgress, TreeStatus, WatchFn, NO_SIDE,
 };
 use crate::bnb::{relaxation_milp, slp};
+use crate::caller_cuts::Asking;
 use crate::clock::{budget, is_deterministic, stage_end, Instant};
 use crate::debug::{self, within};
 use crate::expr::{ConstraintSense, ExprId, ModelRepr, ObjectiveSense, VarType};
@@ -1291,7 +1292,7 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
         let nodes = (self.nodes + self.part_nodes) as u64;
         let iterations = self.solver.iterations() as u64;
         crate::work::lu_tally().wrapping_sub(self.tally)
-            + nodes * (NODE + NODE_SIZE * self.size)
+            + nodes * node_work(self.size)
             + iterations * self.iteration()
     }
 
@@ -2459,8 +2460,14 @@ fn tightening_work() -> u64 {
     (time.as_secs_f64() * SECOND as f64) as u64
 }
 
+/// The work of a node of a model whose expressions have `size` nodes, apart from the
+/// factorizations of its LPs ([`crate::work::lu_tally`]).
+pub fn node_work(size: u64) -> u64 {
+    NODE + NODE_SIZE * size
+}
+
 /// The time `work` would take at [`SECOND`] units a second.
-fn work_time(work: u64) -> Duration {
+pub fn work_time(work: u64) -> Duration {
     Duration::from_nanos(work.saturating_mul(1_000_000_000 / SECOND))
 }
 
@@ -2939,6 +2946,7 @@ fn search_spatial(
             }
         }
     };
+    let asking = Asking::of(model).map(|a| a.valued(sign, offset));
     let mut solve_milp = |incumbent: Option<f64>, _: f64| -> FloorHookReply {
         let points = &mut *points.borrow_mut();
         let mut search = search.as_ref().map(|s| s.borrow_mut());
@@ -2996,6 +3004,7 @@ fn search_spatial(
         Some(&mut watch as &mut WatchFn),
         record.as_mut(),
         Some(&mut region as &mut RegionFn),
+        asking.as_ref(),
     );
     drop(tree);
     if let Some(log) = opts.log.as_ref().filter(|_| endless.get()) {
