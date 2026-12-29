@@ -53,7 +53,7 @@ fn a_slow_clock_leaves_a_deterministic_search_as_it_was() {
 
 /// With a time limit the shares of a stage are shares of it: under `deterministic` they
 /// become the time to the caller's deadline, and the stage ends on its counts. An hour is
-/// far more than any of these needs, at 40 times as slow as well.
+/// far more than any of these needs at 40 times as slow.
 #[test]
 fn a_slow_clock_leaves_a_deterministic_search_with_a_time_limit_as_it_was() {
     let mut compared = 0;
@@ -63,6 +63,30 @@ fn a_slow_clock_leaves_a_deterministic_search_with_a_time_limit_as_it_was() {
         let slow = solve(name, true, 40.0, Some(3600.0));
         assert_eq!(slow.0, SolveStatus::Optimal, "{name}");
         assert_eq!(slow, fast, "{name}");
+        compared += 1;
+    }
+    assert_eq!(compared, MODELS.len());
+}
+
+/// A choice made by how the time spent compares with the time left shows only when the slow
+/// solve spends a good part of its limit, and how slow a clock does that depends on the
+/// machine. So the clock is slowed until the solve takes about half the hour, by the wall
+/// time of the fast solve on this machine. Strong branching in the short trees near the best
+/// point was such a choice (#2610: tspn08's objective in its last bits, seen first at 40x on
+/// the slower CI runner; here at 1000x, i.e. 70% of the hour, and not at 200x).
+#[test]
+fn a_clock_that_spends_half_the_limit_leaves_a_deterministic_search_as_it_was() {
+    const LIMIT: f64 = 3600.0;
+    let mut compared = 0;
+    for name in MODELS {
+        let begun = std::time::Instant::now();
+        let fast = solve(name, true, 1.0, Some(LIMIT));
+        let wall = begun.elapsed().as_secs_f64().max(1e-3);
+        assert_eq!(fast.0, SolveStatus::Optimal, "{name}");
+        let slower = 0.5 * LIMIT / wall;
+        let slow = solve(name, true, slower, Some(LIMIT));
+        assert_eq!(slow.0, SolveStatus::Optimal, "{name} at {slower:.0}x");
+        assert_eq!(slow, fast, "{name} at {slower:.0}x");
         compared += 1;
     }
     assert_eq!(compared, MODELS.len());

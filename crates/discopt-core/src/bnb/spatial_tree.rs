@@ -2693,8 +2693,12 @@ fn solve_tree(
         if config.pseudocost_branching && frac_int.is_some() {
             let search_time = || t_tree_start.elapsed().saturating_sub(mip_cut_time);
             // Strong branching amortises only over a long tree: see
-            // `strong_branching_affordable`.
+            // `strong_branching_affordable`. Under `clock::determine` it is affordable in
+            // every tree, the short ones a search runs near its best point included, whose
+            // configs do not set `deterministic` (#2610: a clock 40x as slow changed
+            // tspn08's objective in its last bits through such a tree).
             let affordable = config.deterministic
+                || crate::clock::is_deterministic()
                 || deadline.is_none_or(|d| {
                     strong_branching_affordable(
                         search_time(),
