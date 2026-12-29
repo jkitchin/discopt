@@ -5610,7 +5610,11 @@ def _value_not_a_variable_message(node: Any) -> str:
 
 
 #: Route stats that mark an incumbent its exit gate refused (#1659, #1561).
-_ROUTE_REFUSAL_STATS = ("spatial/exit_gate_refused", "nlpbb/integral_incumbent_unverified")
+_ROUTE_REFUSAL_STATS = (
+    "spatial/exit_gate_refused",
+    "nlpbb/integral_incumbent_unverified",
+    "certificate/undecided_near_a_pole",
+)
 
 
 def _withdraw_refused_incumbent(result, time_limit, max_nodes) -> None:
@@ -12820,6 +12824,46 @@ class Model:
                     "to its domain in the model",
                 )
 
+        def _refuse_undecided_point(res: "SolveResult", evaluator=None, declared=None) -> None:
+            """Mark a point for :func:`_withdraw_refused_incumbent` where the rows say nothing.
+
+            Certified or not, and after the #1537 repair, which moves a point onto its rows.
+            Near a pole ``z / t >= 2`` can hold by what ``t == x + y + z`` is missed by, at
+            ``t = 1e-14``, in a model without a solution
+            (:func:`~discopt.validation.feasibility.undecided_near_a_pole`). Such a point is
+            no more ``feasible`` than ``optimal``.
+            """
+            if not res.x:
+                return
+            from discopt._relax.model_utils import flat_values
+            from discopt.validation.feasibility import undecided_near_a_pole
+
+            if evaluator is None or declared is None:
+                if not _model_unchanged_since_entry():
+                    return
+                from discopt._affine_evaluator import post_solve_evaluator
+
+                evaluator, declared = post_solve_evaluator(self), _declared_vars_entry
+            if not {d.name for d in declared} <= set(res.x):
+                return
+            why = undecided_near_a_pole(
+                self,
+                evaluator,
+                flat_values([res.x[d.name] for d in declared]),
+                flat_values([d.lb for d in declared]),
+                flat_values([d.ub for d in declared]),
+            )
+            if why is None:
+                return
+            import logging as _ulogging
+
+            _ulogging.getLogger("discopt.solver").warning(
+                "the point with objective %s is refused: %s", res.objective, why
+            )
+            res.gap_certified = False
+            res.solver_stats = dict(res.solver_stats or {})
+            res.solver_stats["certificate/undecided_near_a_pole"] = 1.0
+
         def _withhold_unverified_certificate(
             res: "SolveResult", evaluator=None, declared=None, logic=None
         ) -> None:
@@ -13555,6 +13599,7 @@ class Model:
                 # improves what is published (downgrade-only), and #1551 judges that.
                 _withhold_unverified_certificate(_ck_res)
                 _repair_published_incumbent(_ck_res)
+                _refuse_undecided_point(_ck_res)
                 # #2693: this early return bypasses ``solve_model``'s #1536
                 # choke point, so judge the published (repaired) pair here.
                 from discopt.solver import (
@@ -13572,6 +13617,7 @@ class Model:
                 self._withhold_default_box_certificate(_ck_res)
                 self._withhold_user_big_m_certificate(_ck_res, _ubm_snapshot)
                 self._withhold_conservative_ro_certificate(_ck_res)
+                _withdraw_refused_incumbent(_ck_res, time_limit, kwargs.get("max_nodes"))
                 return _ck_res
 
         from discopt._relax.deadline import deadline_scope
@@ -13659,6 +13705,10 @@ class Model:
 
                 _setup_clock.checkpoint("the domain check")
                 domain_check(self, _verify_snap[0])
+                # And the crate's check of the rows together near a pole.
+                from discopt.validation.feasibility import pole_check
+
+                pole_check(self, _verify_snap[0])
                 # #1561: the same columns, frozen, for the certificate backstop.
                 _verify_snap_vars = (
                     _declared_vars_entry
@@ -15032,8 +15082,10 @@ class Model:
                 _repair_published_incumbent(
                     result, _verify_snap[0], _verify_snap_vars, _verify_snap_logic
                 )
+                _refuse_undecided_point(result, _verify_snap[0], _verify_snap_vars)
             else:
                 _repair_published_incumbent(result)
+                _refuse_undecided_point(result)
             # #2584: after the repair, so the published point is the one judged.
             if _verify_snap is not None and _verify_snap_vars is not None:
                 _withhold_requested_feasibility_certificate(

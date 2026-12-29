@@ -2088,6 +2088,60 @@ fn variable_table(model: &ModelRepr) -> ModelRepr {
     }
 }
 
+/// The rows of a model near its poles, judged together
+/// (`discopt_core::bnb::point_check::PointCheck::undecided`).
+#[pyclass(name = "PoleCheck")]
+pub struct PyPoleCheck {
+    /// With one variable per scalar and one constraint per row.
+    model: ModelRepr,
+}
+
+#[pymethods]
+impl PyPoleCheck {
+    /// The check of `repr`, or `None` if no value in it can be infinite. Raises `ValueError`
+    /// naming what the check cannot evaluate.
+    #[staticmethod]
+    fn of(repr: &PyModelRepr) -> PyResult<Option<Self>> {
+        use discopt_core::bnb::{in_tree_presolve::one_per_scalar, point_check};
+        if !point_check::has_pole(&repr.inner) {
+            return Ok(None);
+        }
+        let refused = pyo3::exceptions::PyValueError::new_err;
+        let model = match one_per_scalar(&repr.inner) {
+            Some(expanded) => expanded.map_err(refused)?,
+            None => repr.inner.clone(),
+        };
+        point_check::PointCheck::new(&model).map_err(refused)?;
+        Ok(Some(PyPoleCheck { model }))
+    }
+
+    /// The number of rows, and of scalar variables.
+    #[getter]
+    fn shape(&self) -> (usize, usize) {
+        (self.model.constraints.len(), self.model.n_vars)
+    }
+
+    /// Why the rows that each hold at `x` within the tolerance say nothing together, or `None`:
+    /// what some are missed by decides the value of another one near a pole.
+    fn undecided(
+        &self,
+        x: numpy::PyReadonlyArray1<'_, f64>,
+        lb: numpy::PyReadonlyArray1<'_, f64>,
+        ub: numpy::PyReadonlyArray1<'_, f64>,
+    ) -> PyResult<Option<String>> {
+        let (x, lb, ub) = (x.as_slice()?, lb.as_slice()?, ub.as_slice()?);
+        let n = self.model.n_vars;
+        if [x.len(), lb.len(), ub.len()] != [n; 3] {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "a point and bounds of {n} columns are wanted"
+            )));
+        }
+        let mut check = discopt_core::bnb::point_check::PointCheck::new(&self.model)
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        Ok(check.undecided(x, lb, ub))
+    }
+}
+
 /// Postsolve payload for [`PyModelRepr::substitute`].
 ///
 /// Owns every intermediate model produced by the substitution sweeps so that a

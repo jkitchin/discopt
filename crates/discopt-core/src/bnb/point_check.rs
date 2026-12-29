@@ -43,6 +43,16 @@
 //! `3 x >= 1e6` has no point with `x <= 1e6 / 3` as rounded. Past `1e12`, where numbers are
 //! further apart than the distance above, a column may be off by half of what they are.
 //!
+//! Each row is judged by itself, and near a pole that is not enough. `t = x + y + z` holds within
+//! the tolerance at `x = y = 0`, `z = 2e-15` and `t = 1e-15`, and `z / t >= 2` holds as well,
+//! where no point of the model has `z > t`. A point is therefore also held to what the misses of
+//! the rows together leave open: where a quotient, a logarithm or a negative power is near its
+//! pole, and moving the columns by what another row is missed by would change the value of its
+//! row by more than `1e-4` of its largest term, or the row itself is missed by more and the
+//! others leave no room to repair it, the point is moved onto its rows
+//! ([`PointCheck::cleaned`]) and judged there. It fails if that is not reached
+//! ([`PointCheck::open_near_a_pole`]).
+//!
 //! The violation itself is that of the exact row, to 106 bits. `2^53 x + z - 2^53 y <= 0` holds
 //! in floating point at `x = y = z = 1`, where it is violated by 1.
 //!
@@ -79,6 +89,12 @@ const ROW_FLOOR: f64 = 1e-12;
 const ROUNDING_SAFETY: f64 = 4.0;
 /// Roundings of a function value, whose library is good to a few units in the last place.
 const FUNC_ROUNDINGS: f64 = 8.0;
+
+/// [`PointCheck::open_near_a_pole`]: how near to a pole its rule applies, as a distance in a
+/// column, and the share of a row's scale that may be left open there. Further
+/// away no move by [`DISTANCE_TOL`] changes a divisor by more than 1 %.
+const NEAR_POLE: f64 = 100.0 * DISTANCE_TOL;
+const LEFT_OPEN: f64 = 1e-4;
 
 /// [`PointCheck::cleaned`]: most rows it solves for at once (a dense system), and steps.
 const CLEAN_ROWS: usize = 400;
@@ -165,6 +181,8 @@ pub struct PointCheck<'m> {
     grad: Vec<f64>,
     /// The roots that hold a node without a value for some operands.
     partial: Vec<usize>,
+    /// The poles of each root that has one ([`pole_of`]).
+    poles: Vec<(usize, Vec<(ExprId, f64)>)>,
     /// Whether a root holds a function, a divisor or a power that is no polynomial.
     curved: Vec<bool>,
     /// By [`PointCheck::out_of_reach`].
@@ -267,6 +285,42 @@ fn is_partial(node: &ExprNode) -> bool {
         ),
         _ => false,
     }
+}
+
+/// The operand of `node` that makes its value infinite, and the size of that operand there, for
+/// a node that has such a pole: a quotient by an expression, a power that can be negative, a
+/// logarithm.
+fn pole_of(arena: &ExprArena, node: &ExprNode) -> Option<(ExprId, f64)> {
+    use MathFunc::*;
+    let fixed = |t: ExprId| match arena.get(t) {
+        ExprNode::Constant(v) => Some(*v),
+        ExprNode::ConstantArray(v, _) | ExprNode::Parameter { value: v, .. } => {
+            Some(v.iter().copied().fold(f64::INFINITY, f64::min))
+        }
+        _ => None,
+    };
+    match node {
+        ExprNode::BinaryOp { op, left, right } => match op {
+            BinOp::Div if fixed(*right).is_none() => Some((*right, 0.0)),
+            BinOp::Pow if fixed(*left).is_none() && fixed(*right).is_none_or(|p| p < 0.0) => {
+                Some((*left, 0.0))
+            }
+            _ => None,
+        },
+        ExprNode::FunctionCall { func, args } => match (func, &args[..]) {
+            (Log | Log2 | Log10, [t]) => Some((*t, 0.0)),
+            (Log1p | Atanh, [t]) => Some((*t, 1.0)),
+            (Centropy, [_, b]) => Some((*b, 0.0)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether a value in `model` can be infinite: without one, no point of it is
+/// [undecided](PointCheck::undecided). Of a model with arrays as well.
+pub fn has_pole(model: &ModelRepr) -> bool {
+    (0..model.arena.len()).any(|k| pole_of(&model.arena, model.arena.get(ExprId(k))).is_some())
 }
 
 /// Whether the node is a function, or a quotient or power that is no polynomial of its operands.
@@ -390,6 +444,11 @@ impl<'m> PointCheck<'m> {
         let is = |k: &usize| is_partial(model.arena.get(ExprId(*k)));
         let partial = (0..order.len()).filter(|&r| order[r].iter().any(is));
         let partial = partial.collect();
+        let of = |&k: &usize| pole_of(&model.arena, model.arena.get(ExprId(k)));
+        let poles = (order.iter().enumerate())
+            .map(|(r, all)| -> (usize, Vec<_>) { (r, all.iter().filter_map(of).collect()) })
+            .filter(|(_, all)| !all.is_empty())
+            .collect();
         let is = |k: &usize| is_curved(&model.arena, model.arena.get(ExprId(*k)));
         let curved = order.iter().map(|all| all.iter().any(is)).collect();
         Ok(PointCheck {
@@ -407,6 +466,7 @@ impl<'m> PointCheck<'m> {
             adj: vec![0.0; n_nodes],
             grad: vec![0.0; n],
             partial,
+            poles,
             curved,
             near: vec![EVERYTHING; n_nodes],
             counts: None,
@@ -684,8 +744,13 @@ impl<'m> PointCheck<'m> {
     /// Reverse sweep of root `r` after [`Self::value`]: returns the columns it
     /// reads, with the partials left in `self.grad`.
     fn gradient(&mut self, r: usize) -> Vec<usize> {
+        self.gradient_of(r, self.order[r].len())
+    }
+
+    /// [`Self::gradient`] of the last of the first `upto` nodes of root `r`.
+    fn gradient_of(&mut self, r: usize, upto: usize) -> Vec<usize> {
         let (val, adj, grad) = (&self.val, &mut self.adj, &mut self.grad);
-        let order = &self.order[r];
+        let order = &self.order[r][..upto];
         for &k in order {
             adj[k] = 0.0;
         }
@@ -1096,14 +1161,218 @@ impl<'m> PointCheck<'m> {
                 .all(|j| (boxed[j] - x[j]).abs() <= ABS_TOL + BOUND_REL_TOL * boxed[j].abs());
             if near {
                 if let Ok(p) = self.judge(&boxed) {
-                    return Ok(p);
+                    return self.settled(p);
                 }
                 if !self.has_value(boxed) {
                     return Err("a function has no value inside the bounds".into());
                 }
             }
         }
-        self.judge(x)
+        self.judge(x).and_then(|p| self.settled(p))
+    }
+
+    /// `p`, or the point next to it that keeps the rows, where what `p` misses them by decides
+    /// the value of a row near a pole. `Err` where there is none.
+    fn settled(&mut self, p: CheckedPoint) -> Result<CheckedPoint, String> {
+        let Some(r) = self.open_near_a_pole(&p.x) else {
+            return Ok(p);
+        };
+        self.cleaned(&p).ok_or_else(|| self.left_open(r))
+    }
+
+    /// Why a point is refused at root `r`, which is [open near a pole](Self::open_near_a_pole).
+    fn left_open(&self, r: usize) -> String {
+        let what = match r {
+            0 => "the objective".to_string(),
+            _ => match &self.model.constraints[r - 1].name {
+                Some(name) => format!("constraint {} ({name})", r - 1),
+                None => format!("constraint {}", r - 1),
+            },
+        };
+        format!("{what} is near a pole, and what the rows are missed by decides its value")
+    }
+
+    /// Why the rows of the model that each pass at `x` say nothing together, if so: what some of
+    /// them are missed by decides the value of another one near a pole. `x` is judged in the
+    /// box `lb..ub`, for a caller with a check of its own of each row and bound.
+    pub fn undecided(&mut self, x: &[f64], lb: &[f64], ub: &[f64]) -> Option<String> {
+        self.lb.copy_from_slice(lb);
+        self.ub.copy_from_slice(ub);
+        self.open_near_a_pole(x).map(|r| self.left_open(r))
+    }
+
+    /// How far a column is from where node `t` of root `r` has the size `pole`, by its steepest
+    /// slope and after [`Self::value`]. A divisor of 0.006 may be a mesh width, and nowhere
+    /// near 0.
+    fn distance_from_pole(&mut self, r: usize, t: ExprId, pole: f64) -> f64 {
+        let gap = (self.val[t.0].abs() - pole).abs();
+        if self.column[t.0].is_some() || gap == 0.0 {
+            return gap;
+        }
+        let upto = self.order[r].partition_point(|&k| k <= t.0);
+        let columns = self.gradient_of(r, upto);
+        let steepest = (columns.iter().map(|&j| self.grad[j].abs())).fold(0.0, f64::max);
+        gap / steepest // infinite where no column moves it
+    }
+
+    /// The size of the largest term that root `r` adds up, after [`Self::value`]. Not a slope
+    /// times its column, as in [`Self::allowance`]: next to the pole of `z / (y - 0.6)` that is
+    /// `1e15` for a quotient of 2.
+    fn largest_term(&self, r: usize) -> f64 {
+        let mut size = 0.0f64;
+        let mut stack: Vec<usize> = self.order[r].last().copied().into_iter().collect();
+        while let Some(k) = stack.pop() {
+            match self.model.arena.get(ExprId(k)) {
+                ExprNode::BinaryOp {
+                    op: BinOp::Add | BinOp::Sub,
+                    left,
+                    right,
+                } => stack.extend([left.0, right.0]),
+                ExprNode::UnaryOp {
+                    op: UnOp::Neg,
+                    operand,
+                } => stack.push(operand.0),
+                ExprNode::SumOver { terms } => stack.extend(terms.iter().map(|t| t.0)),
+                _ => size = size.max(self.val[k].abs()),
+            }
+        }
+        size
+    }
+
+    /// Whether one column can move by what repairs row `r - 1`, which is missed at `x`, and break
+    /// no bound and no other row. A move of `4e-9` repairs `ln z - ln(y - 3) >= 1` where it is
+    /// missed by 1, but breaks `z <= y - 3`.
+    fn has_room(&mut self, r: usize, x: &[f64], free: &[bool]) -> bool {
+        let Some(residual) = self.residual(r - 1, x) else {
+            return false;
+        };
+        let columns = self.gradient(r);
+        let mut steps: Vec<(usize, f64)> = (columns.into_iter())
+            .filter(|&j| free[j] && self.grad[j] != 0.0)
+            .map(|j| (j, -residual / self.grad[j]))
+            .filter(|&(j, by)| {
+                by.abs() <= DISTANCE_TOL && self.lb[j] <= x[j] + by && x[j] + by <= self.ub[j]
+            })
+            .collect();
+        for i in (0..self.model.constraints.len()).filter(|&i| i + 1 != r) {
+            if steps.is_empty() {
+                return false;
+            }
+            let sense = self.model.constraints[i].sense;
+            let Some(residual) = self.residual(i, x) else {
+                return false;
+            };
+            let columns = self.gradient(i + 1);
+            steps.retain(|&(j, by)| {
+                // The slope is that of an earlier row where the column is not in this one.
+                if columns.binary_search(&j).is_err() || self.grad[j] == 0.0 {
+                    return true;
+                }
+                let change = self.grad[j] * by;
+                match sense {
+                    ConstraintSense::Le => change <= (-residual).max(0.0),
+                    ConstraintSense::Ge => change >= (-residual).min(0.0),
+                    ConstraintSense::Eq => false,
+                }
+            });
+        }
+        !steps.is_empty()
+    }
+
+    /// The first root near a pole whose value changes by more than [`LEFT_OPEN`] of its scale
+    /// when a column of `x` moves by as much as the miss of another row, or of a bound, leaves
+    /// open: by the miss over the column's slope in that row. And a row near a pole that is
+    /// itself missed by more, where the other rows [leave it no room](Self::has_room).
+    fn open_near_a_pole(&mut self, x: &[f64]) -> Option<usize> {
+        let mut near: Vec<(usize, f64)> = Vec::new();
+        for at in 0..self.poles.len() {
+            let r = self.poles[at].0;
+            self.value(r, x);
+            let mut nearest = f64::INFINITY;
+            for k in 0..self.poles[at].1.len() {
+                let (t, pole) = self.poles[at].1[k];
+                nearest = nearest.min(self.distance_from_pole(r, t, pole));
+            }
+            if nearest <= NEAR_POLE {
+                near.push((r, nearest));
+            }
+        }
+        if near.is_empty() {
+            return None;
+        }
+        let free: Vec<bool> = (0..x.len())
+            .map(|j| !self.is_int[j] && self.lb[j] < self.ub[j])
+            .collect();
+        // Per column its largest move, the root it is from and the largest from another one.
+        // Root 0, the objective, is missed by nothing: it stands for the bounds.
+        let mut moves: Vec<(f64, usize, f64)> = (0..x.len())
+            .map(|j| ((self.lb[j] - x[j]).max(x[j] - self.ub[j]).max(0.0), 0, 0.0))
+            .collect();
+        let mut misses = vec![0.0; self.model.constraints.len()];
+        for i in 0..misses.len() {
+            let sense = self.model.constraints[i].sense;
+            let Some(residual) = self.residual(i, x) else {
+                return Some(i + 1);
+            };
+            let miss = match sense {
+                ConstraintSense::Le => residual,
+                ConstraintSense::Ge => -residual,
+                ConstraintSense::Eq => residual.abs(),
+            };
+            if miss <= 0.0 {
+                continue;
+            }
+            misses[i] = miss;
+            for j in self.gradient(i + 1) {
+                if !free[j] || self.grad[j] == 0.0 {
+                    continue;
+                }
+                // No row is missed by more than moves of this size repair.
+                let by = (miss / self.grad[j].abs()).min(DISTANCE_TOL);
+                let (most, _, second) = &mut moves[j];
+                if by > *most {
+                    moves[j] = (by, i + 1, *most);
+                } else {
+                    *second = second.max(by);
+                }
+            }
+        }
+        let mut moved = x.to_vec();
+        let open = near.into_iter().find(|&(r, nearest)| {
+            let at = self.value(r, x);
+            let rhs = r
+                .checked_sub(1)
+                .map_or(0.0, |i| self.model.constraints[i].rhs);
+            let columns = self.gradient(r);
+            let slopes: Vec<f64> = columns.iter().map(|&j| self.grad[j].abs()).collect();
+            let scale = self.largest_term(r).max(rhs.abs()).max(1.0);
+            if r > 0 && misses[r - 1] > LEFT_OPEN * scale && !self.has_room(r, x, &free) {
+                return true;
+            }
+            columns.into_iter().enumerate().any(|(k, j)| {
+                let (most, from, other) = moves[j];
+                let by = if from == r && r > 0 { other } else { most };
+                // The value there and not the slope: that of `t^0.8` at 0 is infinite, and a
+                // move by `1e-12` changes it by `3e-10`. No value is any value.
+                let (low, high) = (self.lb[j].min(x[j]), self.ub[j].max(x[j]));
+                // Not one look at a row per column for what is only rounding.
+                if by <= 1e-6 * nearest && slopes[k] * by <= 0.01 * LEFT_OPEN * scale {
+                    return false;
+                }
+                let open = [(x[j] - by).max(low), (x[j] + by).min(high)]
+                    .into_iter()
+                    .filter(|&v| v != x[j])
+                    .any(|v| {
+                        moved[j] = v;
+                        let change = (self.value(r, &moved) - at).abs();
+                        // Also where the change is not a number.
+                        !matches!(change.partial_cmp(&(LEFT_OPEN * scale)), Some(o) if o.is_le())
+                    });
+                moved[j] = x[j];
+                open
+            })
+        });
+        open.map(|(r, _)| r)
     }
 
     /// Whether the objective and every row have a value at `x`, with its integers rounded.
@@ -1163,6 +1432,8 @@ impl<'m> PointCheck<'m> {
     /// less than `p` does. `repair_point` would move such a point too, and it was published at
     /// another value than the one the search stopped at (`cstr_nt5_hull_0008`: 2e-5 of the
     /// objective, a gap of 1e-5).
+    ///
+    /// There is none where the point it comes to is [open](Self::open_near_a_pole) near a pole.
     ///
     /// There is none while the steps still gain. Next to a point where the slopes of its rows
     /// vanish or depend on each other, a miss of 3e-8 can be worth 4e-4 of the objective. The
@@ -1257,7 +1528,8 @@ impl<'m> PointCheck<'m> {
                 stride = stride.max(d.abs());
             }
         }
-        self.judge(&best?).ok()
+        let p = self.judge(&best?).ok()?;
+        self.open_near_a_pole(&p.x).is_none().then_some(p)
     }
 
     /// Whether `x` keeps row `i`, on one value per scalar variable. `Err` says how it fails.
@@ -2772,6 +3044,221 @@ mod tests {
         });
         let mut c = PointCheck::new(&logistic).unwrap();
         assert!(c.check(&[2.0, 0.0]).is_ok());
+    }
+
+    /// `body(x, y) <sense> rhs` and `x <= slope * y`, both variables in `[0, 1]`.
+    fn beside(
+        sense: ConstraintSense,
+        rhs: f64,
+        slope: f64,
+        with: ConstraintSense,
+        body: impl Fn(&mut ExprArena, ExprId, ExprId) -> ExprId,
+    ) -> ModelRepr {
+        let at = std::cell::Cell::new(None);
+        let both = |a: &mut ExprArena, x, y| {
+            at.set(Some((x, y)));
+            body(a, x, y)
+        };
+        let mut m = model(VarType::Continuous, [(0.0, 1.0); 2], sense, rhs, both);
+        let (x, y) = at.get().unwrap();
+        let k = m.arena.add(ExprNode::Constant(slope));
+        let ky = bin(&mut m.arena, BinOp::Mul, k, y);
+        m.constraints.push(ConstraintRepr {
+            body: bin(&mut m.arena, BinOp::Sub, x, ky),
+            sense: with,
+            rhs: 0.0,
+            name: Some("beside".into()),
+        });
+        m
+    }
+
+    /// `x <= y` misses `(2e-15, 1e-15)` by `1e-15`, and that is what `x / y >= 2` holds by. No
+    /// point of the model does. As a power, by logarithms and in the objective.
+    #[test]
+    fn the_rows_near_a_pole_are_judged_together() {
+        use ConstraintSense::{Eq, Ge, Le};
+        let power = |p: f64| {
+            move |a: &mut ExprArena, x: ExprId, y: ExprId| {
+                let k = a.add(ExprNode::Constant(p));
+                let of_y = bin(a, BinOp::Pow, y, k);
+                bin(a, BinOp::Mul, x, of_y)
+            }
+        };
+        let logs = |a: &mut ExprArena, x: ExprId, y: ExprId| {
+            let (u, v) = (call(a, MathFunc::Log, x), call(a, MathFunc::Log, y));
+            bin(a, BinOp::Sub, u, v)
+        };
+        let share = |a: &mut ExprArena, x, y| bin(a, BinOp::Div, x, y);
+        let whole = |a: &mut ExprArena, x, y| bin(a, BinOp::Add, x, y);
+        let models = [
+            beside(Ge, 2.0, 1.0, Le, share),
+            beside(Eq, 2.0, 1.0, Le, share),
+            beside(Ge, 2.0, 1.0, Eq, share),
+            beside(Ge, 2.0, 1.0, Le, power(-1.0)),
+            beside(Ge, 0.6, 1.0, Le, logs),
+        ];
+        for (k, m) in models.iter().enumerate() {
+            let mut c = PointCheck::new(m).unwrap();
+            for y in [1e-9, 1e-12, 1e-15, 1e-18] {
+                assert!(c.judge(&[2.0 * y, y]).is_ok(), "{k} {y}: each row holds");
+                let why = c.check(&[2.0 * y, y]).unwrap_err();
+                assert!(
+                    why.contains("constraint 0 is near a pole"),
+                    "{k} {y}: {why}"
+                );
+                let lone = c.undecided(&[2.0 * y, y], &[0.0; 2], &[1.0; 2]);
+                assert_eq!(lone, Some(why));
+            }
+        }
+        // `min -x / y` is -1 and not -2. The point moves onto the row.
+        let mut m = beside(Le, 9.0, 1.0, Le, whole);
+        let (x, y) = (ExprId(0), ExprId(1));
+        let quotient = share(&mut m.arena, x, y);
+        m.objective = m.arena.add(ExprNode::UnaryOp {
+            op: UnOp::Neg,
+            operand: quotient,
+        });
+        let p = PointCheck::new(&m).unwrap().check(&[2e-12, 1e-12]).unwrap();
+        assert!((p.objective + 1.0).abs() < 1e-9, "{}", p.objective);
+    }
+
+    /// A small divisor is no fault: the points of the model next to its pole pass as they are,
+    /// and one that has a point of the model beside it is moved there.
+    #[test]
+    fn a_point_near_a_pole_that_keeps_its_rows_passes() {
+        use ConstraintSense::{Eq, Ge, Le};
+        let share = |a: &mut ExprArena, x, y| bin(a, BinOp::Div, x, y);
+        let mut at = 0;
+        for k in 0..60 {
+            let y = 0.3f64.powi(k) * 0.7;
+            for (x, with) in [(0.75 * y, Le), (y, Le), (y, Eq)] {
+                let m = beside(Ge, 0.5, 1.0, with, share);
+                let p = PointCheck::new(&m).unwrap().check(&[x, y]).unwrap();
+                assert_eq!(p.x, [x, y]);
+                at += 1;
+            }
+        }
+        assert_eq!(at, 180);
+        // `x / y >= 0.5` holds for sure, but by how much is open: 1e-9 of 1e-7.
+        let m = beside(Ge, 0.5, 0.75, Eq, share);
+        let p = PointCheck::new(&m)
+            .unwrap()
+            .check(&[0.76e-7, 1e-7])
+            .unwrap();
+        assert!((p.x[0] / p.x[1] - 0.75).abs() < 1e-9, "{:?}", p.x);
+        // `y^0.8` has an infinite slope at 0, and `1e-13` more of `y` is nothing to it.
+        let root = |a: &mut ExprArena, x: ExprId, y: ExprId| {
+            let k = a.add(ExprNode::Constant(0.8));
+            let small = a.add(ExprNode::Constant(0.01));
+            let (up, down) = (bin(a, BinOp::Pow, y, k), bin(a, BinOp::Add, x, small));
+            bin(a, BinOp::Div, up, down)
+        };
+        let m = beside(Le, 3.0, 1.0, Eq, root);
+        assert!(PointCheck::new(&m).unwrap().check(&[1e-13, 0.0]).is_ok());
+    }
+
+    /// A divisor of 0.006 that is a mesh width is far from its pole: no column is within 0.1 of
+    /// it. As in `pack-comp1-8`, which was not proved while the size of the divisor counted.
+    #[test]
+    fn a_small_divisor_far_from_its_pole_is_like_any_other() {
+        use ConstraintSense::{Eq, Le};
+        for (width, y, far) in [
+            (1.0 / 16.0, 0.7, true),
+            (1.0 / 16.0, 0.6 + 1e-3, false),
+            (1.0, 0.6 + 1e-3, false),
+            (1e4, 0.6 + 1e-5, false),
+        ] {
+            // `x / (width * (y - 0.6))`, with `x == 0.02 * y` missed by 1e-4.
+            let share = |a: &mut ExprArena, x: ExprId, y: ExprId| {
+                let w = a.add(ExprNode::Constant(width));
+                let c = a.add(ExprNode::Constant(0.6));
+                let from = bin(a, BinOp::Sub, y, c);
+                let by = bin(a, BinOp::Mul, w, from);
+                bin(a, BinOp::Div, x, by)
+            };
+            let m = beside(Le, 1.0, 0.02, Eq, share);
+            let mut c = PointCheck::new(&m).unwrap();
+            let why = c.undecided(&[0.02 * y - 1e-4, y], &[0.0; 2], &[1.0; 2]);
+            assert_eq!(why.is_none(), far, "{width} {y}: {why:?}");
+        }
+    }
+
+    /// `x / (y - 0.6) >= 2` with `x <= y - 0.6`: the pole is not at 0, and the slope times `y`
+    /// is far larger than the quotient.
+    #[test]
+    fn a_pole_need_not_be_at_zero() {
+        use ConstraintSense::{Ge, Le};
+        let share = |a: &mut ExprArena, x: ExprId, y: ExprId| {
+            let c = a.add(ExprNode::Constant(0.6));
+            let by = bin(a, BinOp::Sub, y, c);
+            bin(a, BinOp::Div, x, by)
+        };
+        let mut m = beside(Ge, 2.0, 1.0, Le, share);
+        m.constraints[1].rhs = -0.6;
+        for k in 9..16 {
+            let y = 0.6 + 10f64.powi(-k);
+            let mut c = PointCheck::new(&m).unwrap();
+            assert!(
+                c.judge(&[2.0 * (y - 0.6), y]).is_ok(),
+                "{k}: each row holds"
+            );
+            let why = c.check(&[2.0 * (y - 0.6), y]).unwrap_err();
+            assert!(why.contains("constraint 0 is near a pole"), "{k}: {why}");
+        }
+        m.constraints[0].rhs = 0.5;
+        for k in 1..9 {
+            let y = 0.6 + 10f64.powi(-k);
+            let x = [0.75 * (y - 0.6), y];
+            assert_eq!(PointCheck::new(&m).unwrap().check(&x).unwrap().x, x);
+        }
+        // By logarithms, and the other way round: `x == y - 0.6`, and that row is missed by 1.
+        let logs = |a: &mut ExprArena, x: ExprId, y: ExprId| {
+            let c = a.add(ExprNode::Constant(0.6));
+            let by = bin(a, BinOp::Sub, y, c);
+            let (top, bottom) = (call(a, MathFunc::Log, x), call(a, MathFunc::Log, by));
+            bin(a, BinOp::Sub, top, bottom)
+        };
+        let mut m = beside(Ge, 1.0, 1.0, Le, logs);
+        m.constraints[1].rhs = -0.6;
+        let mut c = PointCheck::new(&m).unwrap();
+        for k in 7..10 {
+            let y = 0.6 + 10f64.powi(-k);
+            c.judge(&[y - 0.6, y]).expect("within a small move");
+            let why = c.check(&[y - 0.6, y]).unwrap_err();
+            assert!(why.contains("constraint 0 is near a pole"), "{k}: {why}");
+        }
+    }
+
+    /// `ln y <= -30` at `y = 1e-9` is missed by 9, and a move of `9e-9` repairs it where no
+    /// other row holds `y` back. A row without `y` does not, whatever it is.
+    #[test]
+    fn a_row_near_a_pole_with_room_to_repair_it_passes() {
+        use ConstraintSense::{Eq, Ge, Le};
+        let log = |a: &mut ExprArena, _: ExprId, y: ExprId| call(a, MathFunc::Log, y);
+        for (with, rhs, x, alone, holds) in [
+            (Eq, 0.5, 0.5, true, true),
+            (Eq, 0.0, 1e-9, false, false),
+            (Le, 0.0, 1e-9, false, false),
+            (Le, 0.5, 1e-9, false, true),
+            (Ge, 0.0, 1e-9, false, true),
+        ] {
+            let mut m = beside(Le, -30.0, 1.0, with, log);
+            m.constraints[1].rhs = rhs;
+            if alone {
+                let ExprNode::BinaryOp { left: x, .. } = *m.arena.get(m.constraints[1].body) else {
+                    unreachable!()
+                };
+                m.constraints[1].body = x;
+            }
+            // `y = 0` is the bound: 1e-9 leaves no room for 9e-9, and with one of -1 it does.
+            for low in [0.0, -1.0] {
+                m.variables[1].lb = vec![low];
+                let mut c = PointCheck::new(&m).unwrap();
+                let why = c.undecided(&[x, 1e-9], &[0.0, low], &[1.0; 2]);
+                let holds = holds && low < 0.0;
+                assert_eq!(why.is_none(), holds, "{with:?} {rhs} {low}: {why:?}");
+            }
+        }
     }
 
     /// One point left: it is judged, and refused for good only where it misses a row by more

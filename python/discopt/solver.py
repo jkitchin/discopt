@@ -52202,8 +52202,11 @@ def _build_post_solve_checks(model: Model, remaining: float) -> None:
         return
     from discopt._affine_evaluator import post_solve_evaluator
     from discopt.validation.domains import domain_check
+    from discopt.validation.feasibility import pole_check
 
-    domain_check(model, post_solve_evaluator(model))
+    evaluator = post_solve_evaluator(model)
+    domain_check(model, evaluator)
+    pole_check(model, evaluator)
 
 
 def _solve_milp_highs(

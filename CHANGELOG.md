@@ -227,6 +227,10 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **A model without a solution could be certified optimal next to a pole.** With `t == x + y + z` and `z / t >= 2`, a point with
+  `t = 1e-15` kept each row within its tolerance, and `z / t` was 2 only by what the first row was missed by. The same went for
+  logarithms and negative powers. Rows near a pole are now judged together, in the Rust solver, in `verify_point` and so on every
+  route. A small `t` that keeps its rows is accepted as before.
 - **An infeasible model over free variables could run to its time limit.** The second check of the proof was in floating point, where a
   variable without a bound needs an exact zero. Three contradictory equations under a convex objective take 3 nodes now.
 - **Models with declared logic and a shifted term, such as `(x - 1004)**2`, went to the slower earlier routes** instead of the Rust

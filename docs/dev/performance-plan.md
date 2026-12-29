@@ -33215,6 +33215,29 @@ Nothing that `main` proves is lost and no two proofs disagree. The 105 have the 
 
 Neither switch loses a proof on either list when it is on. The cut unit proves `portfl-i-1` to `4`, the shares the 20 `gnash` models. On the `.nl` files both are neutral: with and without the cut unit six models that are proved have another tree (`nvs23` 184 and 144 nodes, `ex1252` 1,953 and 1,941, `ex8_5_4` 729 and 713), and the one point fewer is `heatexch_gen1` at the clock. (157 and not 158 as above: `kall_circles_c8a` was proved at 4.8 s of the 5 there.) Against `minlplib.solu`, 492 bounds, none wrong. Each of the 514 points passes `verify_point` on the file as `from_nl` reads it; two complementarity files could not be checked that way.
 
-**A point near a pole, still open.** Shares take a sum with positive weights over variables with the lower bound 0. For any other `t` that a row defines, `z / t >= 2` with `z <= t` by the rows, which has no solution, is still answered with `t = 6e-14` and `z = 1e-13`: each row holds within its tolerance, the quotient of the point is 2.2, and that of the `t` its row gives is 1. The tree in Python and `DISCOPT_SHARE_COLUMNS=0` do the same for a sum that shares do take. It was so before the shares.
+**A point near a pole** (closed 2026-12-29). Shares take a sum with positive weights over variables with the lower bound 0. For any other `t` that a row defines, `z / t >= 2` with `z <= t` by the rows, which has no solution, was answered with `t = 6e-14` and `z = 1e-13`: each row holds within its tolerance, the quotient of the point is 2.2, and that of the `t` its row gives is 1. The tree in Python and `DISCOPT_SHARE_COLUMNS=0` did the same for a sum that shares do take. It was so before the shares.
+
+`PointCheck` now judges such rows together (`open_near_a_pole`, `point_check.rs`). It looks at each row, and the objective, with a column within 1e-2 of the pole of a divisor, a logarithm or a negative power. Each column is moved by what the other rows are missed by, over its slope there and at most 1e-4. If that changes the value of the row by more than 1e-4 of its largest term, the point is moved onto its rows and judged there, or refused. The same goes where the row itself is missed by more than that, and no column can repair it without breaking another row or a bound. `verify_point` asks the same code (`PoleCheck`), so every route has the rule, and a point that fails it after the repair is not returned as `feasible` either. No bound depends on any of this, so there is no switch.
+
+| | `main` | now |
+|---|---|---|
+| 14 small models near a pole, 3 routes each, 42 runs: certified and wrong | 20 | 0 |
+| the same, a point that is none; proofs that are right | 1; 15 | 0; 15 |
+| 320 random models with `DISCOPT_SHARE_COLUMNS=0`: wrong points | 13 | 0 |
+| the same, proved optimal; infeasible | 165; 8 | 165; 8 |
+| the same with shares, proved optimal; infeasible; wrong points | 211; 13; 0 | 212; 13; 0 |
+| 310 `.nl` files (183 and 127 above), 3 s, proved | 258 | 257 |
+| the same, with a point; wall | 299; 218 s | 299; 218 s |
+| 40 large MacMPEC models, 5 s, proved | 2 | 2 |
+
+The proof fewer is `tspn08`, at 2.99 s of the 3 on `main`; with 8 s both prove it, in 79 nodes and 4.3 s. Of the large models `pack-rig3-16` finds its point at about 5 s, in either build or in neither. No two proofs disagree, 328 bounds were held against `minlplib.solu` with none wrong, and the 514 points of both builds that could be read back pass the new `verify_point`.
+
+Three forms were wrong first:
+
+- *A divisor below 0.1 is not one near its pole.* In `pack-comp1-8` a divisor is `2 (x / 32 - 1/64)`, 0.006 at the solution, which is a mesh width: `x` is 0.1 away from the pole. The point at the optimum was refused and the proof lost. What counts is how far a column is from the pole.
+- *The scale of a row is not its slope times the column.* That is `1e12` for `z / (y - 0.6) = 2` at `y = 0.6 + 1e-12`, and any change was small by it. Poles away from 0 were still certified wrongly.
+- *A row missed by a lot is not wrong for that alone.* `ln u <= -30` at `u = 1e-9` is missed by 9, and a move of `1e-9` repairs it (#2942). `ln z - ln(y - 3) >= 1` is missed by 1 at `z = y - 3 = 6e-9`, and `z <= y - 3` allows no move that repairs it.
+
+What is left: a model that the crate has no form of (a Python callback in a row) and the rows inside a disjunct are judged one by one, as before. A model of this kind without a solution now mostly ends at its time limit, or `unknown`, and not as `infeasible`.
 
 **Models that recentring declines** are the caller's own solve now (`_UNRECENTRED_DEPTH`), and go to the Rust solver whatever their logic is. 79 models (those of `serialize_builder_cases.py`, the native GDPlib, 24 random disjunctive ones with an offset of 1e3 to 1e5), with `DISCOPT_RECENTRE_RATIO=1e-9` so that any offset asks for recentring: 26 were declined, all 26 are proved either way with the same values, 3.8 s against 16.1 s, and each point passes `verify_point`. The other 53 did not change.

@@ -2170,6 +2170,58 @@ def has_declared_logic(model) -> bool:
     return any(type(c) is not Constraint for c in model._constraints)
 
 
+#: The Rust crate's check of a model's rows together, kept on the evaluator of its rows.
+_POLE_CHECK = "_pole_check"
+
+
+def pole_check(model, evaluator):
+    """``model``'s ``PoleCheck`` (``crates/discopt-core/src/bnb/point_check.rs``), or ``None``.
+
+    ``None`` where no value of the model can be infinite, and where the crate cannot say: it
+    has no form of the model, or not the rows and columns ``evaluator`` has. The rows are then
+    judged one by one only.
+
+    Kept on the evaluator, as :func:`~discopt.validation.domains.domain_check` is.
+    ``Model.solve`` calls this when it snapshots the declared evaluator, so a presolve that
+    rewrites the model in place cannot change what is judged.
+    """
+    known = getattr(evaluator, _POLE_CHECK, False)
+    if known is not False:
+        return known
+    from discopt._affine_evaluator import AffineEvaluator
+
+    check = None
+    if not isinstance(evaluator, AffineEvaluator):
+        from discopt._repr_cache import readonly_model_repr, repr_in_model_space
+        from discopt._rust import PoleCheck
+
+        try:
+            rep = readonly_model_repr(model)
+            check = PoleCheck.of(rep) if repr_in_model_space(model, rep) else None
+        except Exception as exc:  # noqa: BLE001 - as `_arena_tape`: each node it lacks has its own
+            logger.debug("no pole check: %s: %s", type(exc).__name__, exc)
+        row_map = evaluator.constraint_row_map()
+        if check is not None and check.shape[0] != (row_map[-1][1] if row_map else 0):
+            logger.debug("no pole check: the evaluator has other rows than the model")
+            check = None
+    setattr(evaluator, _POLE_CHECK, check)
+    return check
+
+
+def undecided_near_a_pole(model, evaluator, x_flat, lb, ub) -> Optional[str]:
+    """Why the rows say nothing together at ``x_flat``, where each holds within its tolerance.
+
+    A quotient, a logarithm or a negative power near its pole turns the ``1e-15`` that another
+    row is missed by into any value. ``None`` if no row's value depends on that.
+    """
+    check = pole_check(model, evaluator)
+    if check is None or check.shape[1] != x_flat.size:
+        return None
+    x, lo, hi = (np.array(v, dtype=np.float64) for v in (x_flat, lb, ub))
+    why: Optional[str] = check.undecided(x, lo, hi)
+    return why
+
+
 def verify_point(
     model,
     x_flat,
@@ -2188,7 +2240,9 @@ def verify_point(
     condition is within tolerance. Any evaluator failure, shape mismatch or
     non-finite value yields ``ok=False`` — never an optimistic pass. So does a point
     outside the domain of a function in a row or the objective, even where an outer
-    ``maximum`` or ``sign`` hides the NaN (:mod:`~discopt.validation.domains`).
+    ``maximum`` or ``sign`` hides the NaN (:mod:`~discopt.validation.domains`), and a point
+    near a pole where what one row is missed by decides the value of another
+    (:func:`undecided_near_a_pole`).
 
     ``evaluator`` (#1561) supplies the rows instead of compiling them from
     ``model`` now. ``Model.solve`` passes the evaluator it snapshotted BEFORE the
@@ -2286,6 +2340,12 @@ def verify_point(
             return VerifyResult(
                 False, None, f"the argument of {outside[0].what} is outside its domain"
             )
+        # Each row holds by itself. Near a pole that is not enough: ``t == x + y + z`` missed
+        # by 1e-15 at ``t = 1e-15`` lets ``z / t`` be 2, where no point has ``z > t``.
+        if layout.lb.size == x_flat.size:
+            why = undecided_near_a_pole(model, evaluator, x_flat, layout.lb, layout.ub)
+            if why is not None:
+                return VerifyResult(False, None, why)
         if logic is None and has_declared_logic(model):
             if variables is not None:
                 raise ValueError(
