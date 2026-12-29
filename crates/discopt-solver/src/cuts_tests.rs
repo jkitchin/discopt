@@ -9,6 +9,7 @@ use crate::{
 use discopt_core::bnb::point_check::PointCheck;
 use discopt_core::bnb::spatial_solve::Solution;
 use discopt_core::expr::{ModelRepr, ObjectiveSense, VarType};
+use discopt_core::parallel::threads_available;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -759,6 +760,10 @@ fn he_who_writes_rows_may_solve_a_model_himself() {
             done.send(report.asked).unwrap();
         }
     };
+    if !threads_available() {
+        // Without threads a caller from Python is asked like this too. Here a hang is a hang.
+        return all();
+    }
     let solves = std::thread::spawn(all);
     let limit = Duration::from_secs(120);
     let asked: Vec<usize> = (0..3)
