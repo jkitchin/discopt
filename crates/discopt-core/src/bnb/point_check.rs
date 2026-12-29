@@ -1223,10 +1223,15 @@ impl<'m> PointCheck<'m> {
         ub: &[f64],
         on: Option<&[bool]>,
     ) -> Option<String> {
+        let own = (self.lb.clone(), self.ub.clone());
         self.lb.copy_from_slice(lb);
         self.ub.copy_from_slice(ub);
         self.off = on.map_or(Vec::new(), |on| on.iter().map(|on| !on).collect());
-        self.open_near_a_pole(x).map(|r| self.left_open(r))
+        let why = self.open_near_a_pole(x).map(|r| self.left_open(r));
+        // They are for this call only: `check` judges by every row, in the box of the model.
+        (self.lb, self.ub) = own;
+        self.off.clear();
+        why
     }
 
     fn is_off(&self, row: usize) -> bool {

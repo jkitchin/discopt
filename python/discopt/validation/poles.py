@@ -156,7 +156,9 @@ def _some_point(model) -> np.ndarray:
     from discopt._relax.model_utils import flat_values
 
     lb, ub = (flat_values([getattr(v, k) for v in model._variables]) for k in ("lb", "ub"))
-    return np.clip(np.clip(0.5 * (np.maximum(lb, -1.0) + np.minimum(ub, 1.0)), lb, ub), -1e6, 1e6)
+    middle = 0.5 * (np.maximum(lb, -1.0) + np.minimum(ub, 1.0))
+    point: np.ndarray = np.clip(np.clip(middle, lb, ub), -1e6, 1e6)
+    return point
 
 
 def pole_check(model, evaluator) -> Optional[JointRows]:

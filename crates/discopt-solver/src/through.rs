@@ -112,6 +112,9 @@ pub(crate) struct Rows<'a> {
     whole: Vec<bool>,
 }
 
+/// The terms by the place of their share, the sense and the side.
+type ShareRow = (Vec<(usize, f64)>, ConstraintSense, f64);
+
 /// The shares over one divisor, and what the rows say about them.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Shares {
@@ -121,7 +124,7 @@ pub(crate) struct Shares {
     /// How many of them stand over the divisor or are part of it. They come first.
     pub(crate) linked: usize,
     /// `sum k r <sense> side`, with `r` by its place in `at`.
-    pub(crate) rows: Vec<(Vec<(usize, f64)>, ConstraintSense, f64)>,
+    pub(crate) rows: Vec<ShareRow>,
 }
 
 impl Shares {
