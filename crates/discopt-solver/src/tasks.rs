@@ -630,7 +630,12 @@ fn sampled(model: &ModelRepr, opts: &SolveOptions, how: &How) -> Result<Solution
             (l[j], u[j]) = (x[j], x[j]);
         }
         calls += 1;
-        local.as_mut()?.solve(x, &l, &u, left.min(LOCAL_MAX).into())
+        local.as_mut()?.solve(
+            x,
+            &l,
+            &u,
+            discopt_core::clock::budget(left.min(LOCAL_MAX)).into(),
+        )
     };
     let interrupted =
         || (opts.interrupt.as_ref()).is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed));

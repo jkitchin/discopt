@@ -65,8 +65,12 @@ def test_native_seed_deterministic_without_role1_clock_runs():
     assert obj == pytest.approx(0.5)
 
 
-def test_root_multistart_deadline_is_absolute_in_deterministic_mode():
+def test_root_multistart_deadline_is_absolute_in_deterministic_mode(monkeypatch):
     import discopt._relax.primal_heuristics as ph
+
+    # The Python tree's multistart: the Rust crate honours ``deterministic`` (#2610) and
+    # would answer this solve itself.
+    monkeypatch.setenv("DISCOPT_SPATIAL_CRATE", "0")
 
     orig = ph.continuous_multistart
     calls: list = []

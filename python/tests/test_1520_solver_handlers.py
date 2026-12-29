@@ -106,6 +106,13 @@ class _TreeProxy:
 # ── removed ────────────────────────────────────────────────────────────────
 
 
+@pytest.fixture(autouse=True)
+def _python_routes(other_routes):
+    """Every handler here is on the Python routes; keep each solve there. A
+    ``deterministic=True`` solve goes to the Rust crate since #2972, and the crate
+    calls none of these Python functions."""
+
+
 def test_set_node_bounds_defect_fails_the_solve(monkeypatch):
     """The issue's named site: the Phase-2 child-box export used to log a failed
     ``set_node_bounds`` at DEBUG and branch on the unreduced box."""

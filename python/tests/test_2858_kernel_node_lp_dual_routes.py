@@ -49,6 +49,10 @@ print("@@" + json.dumps(dict(
 def _run(**flags: str) -> subprocess.CompletedProcess:
     env = {k: v for k, v in os.environ.items() if k not in (SLIVER, ROUTES)}
     env.update(flags, DISCOPT_PROFILE="1")
+    # The routes are the native kernel's; a ``deterministic=True`` solve goes to the
+    # Rust crate since #2972, so keep it on the Python routes.
+    for which in ("LP", "LINEAR", "CONVEX", "CONTINUOUS", "GEOMETRIC", "LOGIC", "SPATIAL"):
+        env[f"DISCOPT_{which}_CRATE"] = "0"
     return subprocess.run(
         [sys.executable, "-c", _CHILD], env=env, capture_output=True, text=True, timeout=200
     )

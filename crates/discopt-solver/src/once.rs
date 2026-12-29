@@ -53,6 +53,7 @@ pub fn solve_convex_once(
     prove_time: Option<Duration>,
     from: Option<&Duals>,
 ) -> Result<Option<OnePoint>, BuildRefusal> {
+    let _determined = discopt_core::clock::determine(opts.deterministic, opts.time_limit);
     let started = Instant::now();
     if (model.variables.iter()).any(|v| v.var_type != VarType::Continuous) {
         return Ok(None);
@@ -118,6 +119,7 @@ fn on_rows(
     check_nesting(model)?;
     let _watching = clock::watch(opts.interrupt.clone());
     let deadline = opts.time_limit.and_then(|t| started.checked_add(t));
+    let prove_time = prove_time.map(clock::budget); // a share (role 2)
     let prove_by = match (deadline, prove_time.and_then(|t| started.checked_add(t))) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
