@@ -15,7 +15,9 @@ rows of a model that it has a form of. Two kinds of model have more than that:
 
 from __future__ import annotations
 
+import importlib
 import logging
+import warnings
 from typing import Any, Callable, Optional, Sequence
 
 import numpy as np
@@ -54,11 +56,21 @@ class JointRows:
 def joint_rows(model, inside: Sequence[Any] = ()) -> Optional[JointRows]:
     """The algebraic rows of ``model`` and after them the rows ``inside`` its logic.
 
-    ``None`` where no value of them can be infinite, and where the crate cannot say.
+    ``None`` where no value of them can be infinite, and where the crate cannot say. With a
+    warning, for an extension older than this package: the checks of each row still run.
     """
     from discopt._repr_cache import readonly_model_repr, repr_in_model_space
-    from discopt._rust import PoleCheck
     from discopt.modeling.core import Constraint
+
+    PoleCheck = getattr(importlib.import_module("discopt._rust"), "PoleCheck", None)
+    if PoleCheck is None:
+        warnings.warn(
+            "The discopt extension is older than this package: rows near a pole are checked one "
+            "by one and not together. Rebuild it with `maturin develop --release`.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return None
 
     own = model
     if inside or any(type(c) is not Constraint for c in model._constraints):

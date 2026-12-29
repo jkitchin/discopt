@@ -273,6 +273,24 @@ def test_a_traced_function_gives_no_certificate_at_a_pole():
     assert r.x is None and not r.gap_certified
 
 
+def test_an_older_extension_costs_this_check_only(monkeypatch):
+    """New Python on an old build, as in the browser check: the import error took every other
+    check of the point with it, and no certificate stood."""
+    import discopt._rust
+
+    monkeypatch.delattr(discopt._rust, "PoleCheck")
+    m = dm.Model("old build")
+    x, y = _unit(m, "xy")
+    m.subject_to(x / (y + 0.5) >= 0.5)
+    m.minimize(x + y**2)
+    with pytest.warns(RuntimeWarning, match="older than this package: rows near a pole"):
+        r = m.solve(time_limit=10)
+        right, wrong = (verify_point(m, np.array([v, 0.0])) for v in (0.25, 0.2))
+    assert r.status == "optimal" and r.gap_certified
+    assert r.objective == pytest.approx(0.25, abs=1e-5)
+    assert right.ok and not wrong.ok
+
+
 def test_each_function_has_a_form_in_the_crate_or_stands_at_its_value():
     """Else a model with it is judged row by row, and nobody is told."""
     import inspect
