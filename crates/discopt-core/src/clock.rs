@@ -11,7 +11,7 @@
 //! A clock answers one of two questions (#912). The caller's time limit says when to stop
 //! (role 1). A share of it, or a number of seconds given to one stage, says how much work
 //! that stage does (role 2), and makes the answer a function of how fast the machine is that
-//! minute. Under [`determine`] every role-2 budget asks [`budget`] or [`budget_until`], which
+//! minute. Under [`determine`] every role-2 budget asks [`budget`] or [`stage_end`], which
 //! give the time to the role-1 deadline instead: each stage then ends on its own work cap,
 //! or at the caller's limit, and two runs that the limit does not stop do the same work.
 
@@ -219,7 +219,8 @@ impl Drop for Hastened {
 
 /// Make the solver's time on this thread, and on those it starts, run `times` as fast as the
 /// wall from now on: a machine that slow, for a test of what depends on the clock. A deadline
-/// comes as much sooner.
+/// comes as much sooner. A hook for tests, not an option of a search.
+#[doc(hidden)]
 pub fn hasten(times: f64) -> Hastened {
     assert!(times.is_finite() && times > 0.0, "time runs forward");
     Hastened(HASTE.replace(Some((std::time::Instant::now(), times))))
@@ -245,7 +246,7 @@ impl Drop for Determined {
 }
 
 /// Make the search on this thread, and on those it starts, deterministic when `on`, with
-/// `limit` the caller's own time (role 1), from now: [`budget`] and [`budget_until`] then give
+/// `limit` the caller's own time (role 1), from now: [`budget`] and [`stage_end`] then give
 /// the time to its end. A search that is deterministic already stays so, with the time it
 /// had: what a nested solve is given may be a share of it, and that share is role 2.
 pub fn determine(on: bool, limit: Option<Duration>) -> Determined {
@@ -269,11 +270,6 @@ pub fn is_deterministic() -> bool {
     ROLE1.get().is_some()
 }
 
-/// The caller's deadline of a deterministic search, `None` for none.
-fn role1() -> Option<Instant> {
-    ROLE1.get().and_then(|r| r.deadline)
-}
-
 /// The longest time a deterministic search without a deadline gives a stage: about 34 years,
 /// which no clock it is added to runs past.
 pub const UNLIMITED: Duration = Duration::from_secs(1 << 30);
@@ -290,31 +286,12 @@ pub fn budget(time: Duration) -> Duration {
     }
 }
 
-/// A role-2 deadline: `deadline`, or under [`determine`] the caller's own.
-pub fn budget_until(deadline: Option<Instant>) -> Option<Instant> {
-    match ROLE1.get() {
-        None => deadline,
-        Some(_) => role1(),
-    }
-}
-
 /// A role-2 end of a stage: `end`, or under [`determine`] the caller's deadline, and without
 /// one a time no search reaches ([`UNLIMITED`] from now).
 pub fn stage_end(end: Instant) -> Instant {
     match ROLE1.get() {
         None => end,
         Some(r) => r.deadline.unwrap_or_else(|| Instant::now() + UNLIMITED),
-    }
-}
-
-/// [`budget`] for a budget that may be missing: under [`determine`], `None` where the caller
-/// gave no deadline.
-pub fn budget_of(time: Option<Duration>) -> Option<Duration> {
-    match ROLE1.get() {
-        None => time,
-        Some(r) => r
-            .deadline
-            .map(|d| d.saturating_duration_since(Instant::now())),
     }
 }
 
@@ -388,6 +365,76 @@ impl Drop for Telling {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2610: a deterministic search keeps the caller's time through nested solves, and its
+    /// role-2 budgets are the time to that deadline.
+    #[test]
+    fn determine_nests_and_restores() {
+        let hour = Duration::from_secs(3600);
+        assert!(!is_deterministic() && limit().is_none());
+        assert_eq!(budget(Duration::from_secs(2)), Duration::from_secs(2));
+        let end = Instant::now() + Duration::from_secs(7);
+        assert_eq!(stage_end(end), end);
+        {
+            let _off = determine(false, Some(hour));
+            assert!(!is_deterministic(), "off is off");
+        }
+        {
+            let _outer = determine(true, Some(hour));
+            assert!(is_deterministic() && limit() == Some(hour));
+            let left = budget(Duration::from_secs(2));
+            assert!(left > hour - Duration::from_secs(60) && left <= hour);
+            assert!(stage_end(end) > end + Duration::from_secs(3000));
+            {
+                // A nested solve given a share of the time does not shorten the caller's.
+                let _inner = determine(true, Some(Duration::from_secs(1)));
+                assert_eq!(limit(), Some(hour));
+                let _off = determine(false, None);
+                assert_eq!(limit(), Some(hour));
+            }
+            assert_eq!(limit(), Some(hour));
+        }
+        assert!(!is_deterministic());
+        {
+            let _none = determine(true, None);
+            assert!(is_deterministic() && limit().is_none());
+            assert_eq!(budget(Duration::from_secs(2)), UNLIMITED);
+            let far = stage_end(end);
+            assert!(far.duration_since(end) > UNLIMITED - Duration::from_secs(60));
+        }
+        assert!(!is_deterministic());
+        assert_eq!(budget(Duration::from_secs(2)), Duration::from_secs(2));
+    }
+
+    /// #2610: [`hasten`] makes the solver's time run faster, here and on a thread started
+    /// here, which also searches deterministically when this one does.
+    #[test]
+    fn hasten_and_determine_reach_a_thread() {
+        let nap = Duration::from_millis(30);
+        let (start, wall) = (Instant::now(), std::time::Instant::now());
+        let fast = hasten(50.0);
+        std::thread::sleep(nap);
+        assert!(start.elapsed() >= nap * 40, "{:?}", start.elapsed());
+        let _det = determine(true, Some(Duration::from_secs(10)));
+        let same = watched();
+        let there = std::thread::spawn(move || {
+            let _same = same.watch();
+            let since = Instant::now();
+            std::thread::sleep(nap);
+            (since.elapsed(), is_deterministic(), limit())
+        });
+        let (gone, det, lim) = there.join().unwrap();
+        assert!(gone >= nap * 40, "{gone:?}");
+        assert!(det && lim == Some(Duration::from_secs(10)));
+        // A thread not given this one's time has its own.
+        let other = std::thread::spawn(is_deterministic).join().unwrap();
+        assert!(!other);
+        drop(fast);
+        let (since, wall2) = (Instant::now(), std::time::Instant::now());
+        std::thread::sleep(nap);
+        assert!(since.elapsed() < wall2.elapsed() + nap, "back to the wall");
+        assert!(wall.elapsed() >= nap * 2);
+    }
 
     #[test]
     fn held_time_does_not_pass() {

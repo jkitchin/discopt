@@ -4,7 +4,12 @@ use discopt_solver::{ModelFile, SolveStatus};
 
 /// What a solve of the corpus model `name` ends with: its status, nodes, and the bits of its
 /// value and bound, on a machine `slower` times as slow as this one.
-fn solve(name: &str, deterministic: bool, slower: f64) -> (SolveStatus, usize, u64, u64) {
+fn solve(
+    name: &str,
+    deterministic: bool,
+    slower: f64,
+    time_limit: Option<f64>,
+) -> (SolveStatus, usize, u64, u64) {
     let file = format!(
         "{}/../../python/tests/data/minlplib_nl/{name}.nl",
         env!("CARGO_MANIFEST_DIR")
@@ -13,25 +18,50 @@ fn solve(name: &str, deterministic: bool, slower: f64) -> (SolveStatus, usize, u
     m.set_option("threads", 1).unwrap();
     m.set_option("deterministic", f64::from(u8::from(deterministic)))
         .unwrap();
+    if let Some(t) = time_limit {
+        m.set_option("time_limit", t).unwrap();
+    }
     let _slow = discopt_core::clock::hasten(slower);
     let out = m.solve().unwrap();
     let bits = |v: Option<f64>| v.map_or(u64::MAX, f64::to_bits);
     (out.status, out.nodes, bits(out.objective), bits(out.bound))
 }
 
+/// The models of the tests below: two spatial ones, and a convex one with integer variables.
+/// Without `deterministic` a clock 40 times as slow changes the path of each (#2610,
+/// measured: clay0303hfsg 307 vs 335 nodes, nvs13 23 vs 15 with the hour's limit, tspn08's
+/// objective in its last bits); `fac2`, which no clock changed, was left out.
+const MODELS: [&str; 3] = ["nvs13", "tspn08", "clay0303hfsg"];
+
 /// nvs13 has a search near its best point that takes a share of the time spent, and on a
 /// loaded machine three solves explored 17, 23 and 17 nodes. With `deterministic` a machine 40
-/// times as slow takes the same path. Without it the slow clock changes the path, which shows
-/// that the clock is read where it matters.
+/// times as slow takes the same path.
 #[test]
 fn a_slow_clock_leaves_a_deterministic_search_as_it_was() {
     let mut compared = 0;
-    for name in ["nvs13", "tspn08"] {
-        let fast = solve(name, true, 1.0);
+    for name in MODELS {
+        let fast = solve(name, true, 1.0, None);
         assert_eq!(fast.0, SolveStatus::Optimal, "{name}");
-        assert_eq!(solve(name, true, 40.0), fast, "{name}");
-        assert_eq!(solve(name, true, 1.0), fast, "{name}");
+        assert_eq!(solve(name, true, 40.0, None), fast, "{name}");
+        assert_eq!(solve(name, true, 1.0, None), fast, "{name}");
         compared += 2;
     }
-    assert_eq!(compared, 4);
+    assert_eq!(compared, 2 * MODELS.len());
+}
+
+/// With a time limit the shares of a stage are shares of it: under `deterministic` they
+/// become the time to the caller's deadline, and the stage ends on its counts. An hour is
+/// far more than any of these needs, at 40 times as slow as well.
+#[test]
+fn a_slow_clock_leaves_a_deterministic_search_with_a_time_limit_as_it_was() {
+    let mut compared = 0;
+    for name in MODELS {
+        let fast = solve(name, true, 1.0, Some(3600.0));
+        assert_eq!(fast.0, SolveStatus::Optimal, "{name}");
+        let slow = solve(name, true, 40.0, Some(3600.0));
+        assert_eq!(slow.0, SolveStatus::Optimal, "{name}");
+        assert_eq!(slow, fast, "{name}");
+        compared += 1;
+    }
+    assert_eq!(compared, MODELS.len());
 }

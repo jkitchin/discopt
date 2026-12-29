@@ -530,7 +530,7 @@ const AUTO_THREADS: usize = 4;
 impl SolveOptions {
     /// The number that [`Self::threads`] stands for here.
     pub fn tree_threads(&self) -> usize {
-        if crate::clock::is_deterministic() {
+        if self.deterministic || crate::clock::is_deterministic() {
             return 1; // the order of a parallel tree depends on the machine
         }
         match self.threads {
@@ -984,11 +984,16 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
 
     /// Now, and the work so far, for [`Self::since`].
     fn mark(&self) -> (Instant, u64) {
-        (Instant::now(), self.work())
+        self.mark_at(Instant::now())
+    }
+
+    /// `now`, and the work so far, for [`Self::since`].
+    pub(super) fn mark_at(&self, now: Instant) -> (Instant, u64) {
+        (now, self.work())
     }
 
     /// The time since `mark`, in the units of [`Self::elapsed`].
-    fn since(&self, (at, work): (Instant, u64)) -> Duration {
+    pub(super) fn since(&self, (at, work): (Instant, u64)) -> Duration {
         match is_deterministic() {
             true => work_time(self.work().saturating_sub(work)),
             false => at.elapsed(),

@@ -1680,6 +1680,12 @@ impl Model {
     /// local solves) is replaced by the counts that stage stops at anyway: iterations, nodes,
     /// rounds and the work of its factorizations. Only `time_limit` is still read from the
     /// clock, and it stops the solve as it does without it. Every tree runs on one thread.
+    /// That covers the MILP engine's shares as well (central rounding, the pump, the
+    /// completion LP, symmetry detection, the noise probe) and the logic route's settling.
+    /// A stage with no count of its own (the logarithmic form of `log_space`, which then
+    /// takes all of the time) runs to the time limit; the reductions before the search
+    /// (rows over products, bounds from whole rows, the halving by symmetry, one-sided rows)
+    /// end on their rounds and sizes.
     /// A solve then takes the same path on a slow machine or a loaded one, up to its time
     /// limit; it may take longer than without, as a stage no longer gives up early.
     ///

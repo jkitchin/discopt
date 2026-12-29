@@ -46652,10 +46652,9 @@ _CRATE_HONOURS = frozenset(
         # The crate's option of that name: each share of the time a stage is given becomes
         # the counts it stops at, only the time limit is read from the clock, and every tree
         # is serial. Before it, three crate solves of nvs13 explored 17, 23 and 17 nodes; on
-        # the 62 in-repo models the crate proves in 30 s, solved 5 times each beside two busy
+        # the 62 in-repo models the crate proves in 60 s, solved 5 times each beside two busy
         # loops, 2 disagreed (nvs13 and tspn12), and none with it.
         "deterministic",
-        # deterministic marker
     }
 )
 

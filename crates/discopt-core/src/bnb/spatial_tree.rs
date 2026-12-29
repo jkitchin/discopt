@@ -4958,19 +4958,20 @@ const MIP_MIN_GAP_SHARE: f64 = 0.2;
 const MIP_MIN_REL_GAIN: f64 = 0.01;
 
 /// How long [`mip_cut_loop`] may run from `start`: [`MIP_TIME_SHARE`] of the time to the
-/// deadline, or all of it when the search is `deterministic`, and no end without a deadline.
+/// deadline; no end when the tree is `deterministic` (a `trial`, whose deadline is a slice,
+/// not the caller's) or has no deadline; and under [`crate::clock::determine`] the whole
+/// time to the deadline, which is then the caller's (role 1).
 fn mip_time_cap(
     deadline: Option<Instant>,
     start: Instant,
     deterministic: bool,
 ) -> Option<Duration> {
-    deadline.map(|d| {
-        let left = d.saturating_duration_since(start);
-        match deterministic {
-            true => left,
-            false => left.mul_f64(MIP_TIME_SHARE),
-        }
-    })
+    let left = deadline?.saturating_duration_since(start);
+    match (crate::clock::is_deterministic(), deterministic) {
+        (true, _) => Some(left),
+        (false, true) => None,
+        (false, false) => Some(left.mul_f64(MIP_TIME_SHARE)),
+    }
 }
 
 /// #2904: separate c-MIR cuts of the root LP ([`crate::bnb::kernel_mip_cuts`]).
@@ -5341,15 +5342,22 @@ mod tests {
     use crate::bnb::spatial_kernel::FixedRow;
 
     /// A deterministic cut loop gives up its share of the time, not the deadline (#2610):
-    /// without one it ran 113 s of a 10 s limit on MINLPLib watercontamination0202r.
+    /// without one it ran 113 s of a 10 s limit on MINLPLib watercontamination0202r. A
+    /// `trial` tree, whose deadline is a slice of a race, keeps no cap (as before #2610).
     #[test]
     fn a_deterministic_cut_loop_still_ends_at_the_deadline() {
         let start = Instant::now();
         let deadline = start + Duration::from_secs(10);
-        let cap = |det| mip_time_cap(Some(deadline), start, det);
-        assert_eq!(cap(true), Some(Duration::from_secs(10)));
+        let cap = |trial| mip_time_cap(Some(deadline), start, trial);
         assert_eq!(cap(false), Some(Duration::from_secs(1)));
-        assert_eq!(mip_time_cap(None, start, true), None);
+        assert_eq!(cap(true), None, "a trial has no cap");
+        {
+            let _det = crate::clock::determine(true, Some(Duration::from_secs(10)));
+            assert_eq!(cap(true), Some(Duration::from_secs(10)));
+            assert_eq!(cap(false), Some(Duration::from_secs(10)));
+            assert_eq!(mip_time_cap(None, start, true), None);
+        }
+        assert_eq!(mip_time_cap(None, start, false), None);
     }
 
     /// #2911: a pass pays once 128 more nodes fit in the time left, not 512. MINLPLib

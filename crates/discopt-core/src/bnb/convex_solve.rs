@@ -775,6 +775,8 @@ impl<'a> Master<'_, 'a> {
         if time.is_zero() {
             return None;
         }
+        // Under `determine` the solver's iterations are the call's work.
+        let time = crate::clock::budget(time);
         let (mut lo, mut hi) = (self.convex.lo[..n].to_vec(), self.convex.hi[..n].to_vec());
         let mut x0 = x[..n].to_vec();
         for &j in &self.convex.integer {
@@ -811,6 +813,8 @@ impl<'a> Master<'_, 'a> {
             return;
         };
         if let Some(best) = &st_ref.points.best {
+            // In the units of `near_turn`: under `determine`, the work done.
+            let mark = search.mark_at(now);
             let Some(end) = search.near_turn(NEAR_SHARE) else {
                 return;
             };
@@ -822,7 +826,8 @@ impl<'a> Master<'_, 'a> {
             st = self.lock();
             let better = st.points.value() < before;
             let search = st.search.as_mut().expect("it was there");
-            search.near_done(now.elapsed(), better);
+            let took = search.since(mark);
+            search.near_done(took, better);
         } else {
             let elapsed = self.spent(search);
             match st_ref.hunt_at {
