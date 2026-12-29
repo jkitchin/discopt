@@ -18,6 +18,7 @@
 //!   `lo = p` for a split point `p in [lo,hi]`), whose union is the parent — so no
 //!   feasible point is ever lost.
 
+use crate::bnb::complement::Complement;
 use crate::bnb::convex_quad_cuts::{
     detect_convex_quad_forms, separate_round, truncate_by_group, ConvexQuadForm,
 };
@@ -309,7 +310,7 @@ pub enum TreeStatus {
 /// 0.02735 it is 3.6e-3, and `_refuse_unclosed_published_pair` (#1536) withdrew
 /// the certificate the kernel had stopped on. The gap itself is offset-invariant.
 #[inline]
-fn gap_closed(bound: f64, inc: f64, config: &SpatialTreeConfig) -> bool {
+pub(crate) fn gap_closed(bound: f64, inc: f64, config: &SpatialTreeConfig) -> bool {
     // An unknown bound closes nothing. With `gap_tol = inf` every test below reads
     // `inf <= inf` on it, and a root holding an initial incumbent came back
     // `Optimal` after 0 nodes (#2610).
@@ -1367,7 +1368,9 @@ pub fn solve_spatial_tree_watched(
     value_fn: Option<&mut IncumbentValueFn<'_>>,
     watch: Option<&mut WatchFn<'_>>,
 ) -> SpatialTreeResult {
-    solve_spatial_tree_recorded(spec, config, opts, hook, None, value_fn, watch, None, None)
+    solve_spatial_tree_recorded(
+        spec, config, opts, hook, None, value_fn, None, 0.0, watch, None, None,
+    )
 }
 
 /// [`solve_spatial_tree_watched`] that writes its splits and leaves to `record` (#2610). If
@@ -1382,14 +1385,18 @@ pub(crate) fn solve_spatial_tree_recorded(
     hook: Option<&mut PrimalHook<'_>>,
     lns_hook: Option<&mut LnsHook<'_>>,
     value_fn: Option<&mut IncumbentValueFn<'_>>,
+    floor_hook: Option<&mut FloorHook<'_>>,
+    floor_after_s: f64,
     watch: Option<&mut WatchFn<'_>>,
     record: Option<&mut Record>,
     region: Option<&mut RegionFn<'_>>,
 ) -> SpatialTreeResult {
-    let mut floor = FloorState::new(None, 0.0);
-    solve_tree(
+    let mut floor = FloorState::new(floor_hook, floor_after_s);
+    let mut res = solve_tree(
         spec, config, opts, hook, value_fn, None, lns_hook, None, &mut floor, watch, record, region,
-    )
+    );
+    res.bound = floor.under(&res);
+    res
 }
 
 /// A caller's exact emptiness proof for a node box (#2773), handed every column of
@@ -1398,10 +1405,19 @@ pub(crate) fn solve_spatial_tree_recorded(
 /// the caller merely failed to find one. A `false` costs nothing but the call.
 pub type BoxProofFn<'a> = dyn FnMut(&[f64], &[f64]) -> bool + 'a;
 
-/// The caller's knowledge of a node box, given every column of the spec: the best value of
-/// the caller's model in it, infinity where it has no point, or `None` where neither is
-/// known.
-pub(crate) type RegionFn<'a> = dyn FnMut(&[f64], &[f64]) -> Option<f64> + 'a;
+/// The caller's knowledge of a node box, if it has any, given every column of the spec and a
+/// valid lower bound over the box.
+pub(crate) type RegionFn<'a> = dyn FnMut(&[f64], &[f64], f64) -> Option<Known> + 'a;
+
+/// What a [`RegionFn`] knows.
+pub(crate) enum Known {
+    /// The best value of the caller's model in the box, infinity where it has no point.
+    Value(f64),
+    /// Nothing but the bound, and that it is as much as the caller wants to know.
+    Enough,
+    /// An integer column to split first, and where: between two integers of the box.
+    Split(usize, f64),
+}
 
 /// What a [`FloorHook`] call returns (#2894).
 #[derive(Clone, Debug, Default)]
@@ -1446,6 +1462,13 @@ impl<'a, 'b> FloorState<'a, 'b> {
             n_calls: 0,
         }
     }
+
+    /// The bound of `res` with the floor: nothing better than both the floor and the
+    /// incumbent exists.
+    fn under(&self, res: &SpatialTreeResult) -> f64 {
+        let best = res.incumbent.unwrap_or(f64::INFINITY);
+        res.bound.max(self.floor.min(best))
+    }
 }
 
 /// [`solve_spatial_tree_proved`] with a [`FloorHook`] (#2894) whose first call comes
@@ -1469,10 +1492,7 @@ pub fn solve_spatial_tree_floored(
         spec, config, opts, hook, value_fn, observer, lns_hook, box_proof, &mut st, None, None,
         None,
     );
-    // Nothing better than both the floor and the incumbent exists.
-    res.bound = res
-        .bound
-        .max(st.floor.min(res.incumbent.unwrap_or(f64::INFINITY)));
+    res.bound = st.under(&res);
     (res, st.floor, st.n_calls)
 }
 
@@ -1605,6 +1625,30 @@ fn solve_tree(
     // their observation counts. Read only under `config.pseudocost_branching`.
     let mut pc_sum = [vec![0.0f64; spec.n_cols], vec![0.0f64; spec.n_cols]];
     let mut pc_cnt = [vec![0usize; spec.n_cols], vec![0usize; spec.n_cols]];
+    // The same for the columns of `spec.complements`, per unit of the value that goes to 0:
+    // sums and counts. Not with the integers', whose mean stands in for a side never seen.
+    let mut zero_gain = vec![
+        (0.0f64, 0usize);
+        if spec.complements.is_empty() {
+            0
+        } else {
+            spec.n_cols
+        }
+    ];
+    // The products that `spec.complements` has: the row judges those and not their gap.
+    let mut held_by_pair = vec![
+        None;
+        if spec.complements.is_empty() {
+            0
+        } else {
+            spec.n_cols
+        }
+    ];
+    for (k, p) in spec.complements.iter().enumerate() {
+        if let Some(w) = p.w {
+            held_by_pair[w] = Some(k);
+        }
+    }
     // #2847: what propagation closed after branching each column, per side.
     let use_inference =
         config.pseudocost_branching && config.run_propagation && config.inference_weight > 0.0;
@@ -1759,6 +1803,15 @@ fn solve_tree(
                 ends!(value);
             };
         }
+        // The box is done with, and nothing is proven of it but its bound.
+        macro_rules! enough {
+            ($bound:expr, $relaxed:expr, $lo:expr, $hi:expr) => {
+                global_lb_closed = global_lb_closed.min($bound);
+                ends!($bound);
+                closed_unproven = true;
+                closed!(RawFate::Is(Fate::Narrow), $bound, $relaxed, $lo, $hi);
+            };
+        }
         // The search ends here and leaves this node and the others open.
         macro_rules! stops {
             () => {
@@ -1821,7 +1874,8 @@ fn solve_tree(
             w(&TreeProgress {
                 node_count,
                 open_nodes: heap.len() + 1,
-                bound: global_lb_closed.min(parent_bound).min(frontier),
+                bound: (global_lb_closed.min(parent_bound).min(frontier))
+                    .max(fl.floor.min(incumbent.unwrap_or(f64::INFINITY))),
                 incumbent,
             })
         });
@@ -2172,6 +2226,7 @@ fn solve_tree(
                     &mut n_lp_solves,
                     &mut n_node_pivots,
                     tol_robust_here,
+                    incumbent,
                 );
                 node_cuts = sep.cuts;
                 n_cut_rounds += sep.rounds;
@@ -2444,7 +2499,12 @@ fn solve_tree(
                 closed!(RawFate::Is(Fate::Empty), f64::INFINITY, relaxed, lo, hi);
                 continue;
             }
-            if let Some(v) = region.as_mut().and_then(|f| f(&lo, &hi)) {
+            let known_of = region.as_mut().and_then(|f| f(&lo, &hi, parent_bound));
+            if let Some(Known::Enough) = known_of {
+                enough!(parent_bound, relaxed, lo, hi);
+                continue;
+            }
+            if let Some(Known::Value(v)) = known_of {
                 if node_count == 1 {
                     root_bound = v;
                     root_time_s = t_tree_start.elapsed().as_secs_f64();
@@ -2534,10 +2594,7 @@ fn solve_tree(
                     closed!(RawFate::Branched(j, at), parent_bound, relaxed, lo, hi);
                 }
                 None => {
-                    global_lb_closed = global_lb_closed.min(parent_bound);
-                    ends!(parent_bound);
-                    closed_unproven = true;
-                    closed!(RawFate::Is(Fate::Narrow), parent_bound, relaxed, lo, hi);
+                    enough!(parent_bound, relaxed, lo, hi);
                 }
             }
             continue;
@@ -2560,9 +2617,15 @@ fn solve_tree(
         };
         if let Some((col, up, dist)) = br {
             if node.bound.is_finite() && parent_bound.is_finite() && dist > 0.0 {
-                let d = usize::from(up);
-                pc_sum[d][col] += (node.bound - parent_bound).max(0.0) / dist;
-                pc_cnt[d][col] += 1;
+                let gain = (node.bound - parent_bound).max(0.0) / dist;
+                if spec.integrality[col] {
+                    let d = usize::from(up);
+                    pc_sum[d][col] += gain;
+                    pc_cnt[d][col] += 1;
+                } else {
+                    zero_gain[col].0 += gain;
+                    zero_gain[col].1 += 1;
+                }
             }
         }
         if let Some((col, up, dist)) = sbr {
@@ -2630,8 +2693,12 @@ fn solve_tree(
         if config.pseudocost_branching && frac_int.is_some() {
             let search_time = || t_tree_start.elapsed().saturating_sub(mip_cut_time);
             // Strong branching amortises only over a long tree: see
-            // `strong_branching_affordable`.
+            // `strong_branching_affordable`. Under `clock::determine` it is affordable in
+            // every tree, the short ones a search runs near its best point included, whose
+            // configs do not set `deterministic` (#2610: a clock 40x as slow changed
+            // tspn08's objective in its last bits through such a tree).
             let affordable = config.deterministic
+                || crate::clock::is_deterministic()
                 || deadline.is_none_or(|d| {
                     strong_branching_affordable(
                         search_time(),
@@ -2708,7 +2775,13 @@ fn solve_tree(
         // A held `UniTerm` (`uni_branch_gap`) outranks every term that is not.
         let mut worst_held = false;
         let mut branch_col: Option<usize> = None;
+        // The gap of the product of a complementarity row says nothing the row does not:
+        // at `x_i = 1e-9` and `x_j = 1e5` it is 1e-4, and no split of `x_j` would help.
+        let of_a_pair = |w: usize| held_by_pair.get(w).is_some_and(|k| k.is_some());
         for t in &spec.terms {
+            if of_a_pair(t.aux_col()) {
+                continue;
+            }
             let (gap, col) = term_gap_and_branch_col(t, x, &choice_width);
             worst_gap = worst_gap.max(gap);
             let score = choice_gap(gap, t.aux_col());
@@ -2718,6 +2791,9 @@ fn solve_tree(
             }
         }
         for t in &spec.blf_terms {
+            if of_a_pair(t.w) {
+                continue;
+            }
             let a_val = t.a_const + dot_form(&t.a_cols, &t.a_coeffs, x);
             let b_val = t.b_const + dot_form(&t.b_cols, &t.b_coeffs, x);
             let gap = (x[t.w] - a_val * b_val).abs();
@@ -2758,7 +2834,9 @@ fn solve_tree(
                 branch_col = best;
             }
         }
-        let terms_tight = worst_gap <= config.mccormick_tol;
+        let pair = pair_pick(spec, x, &hi, &zero_gain, config.mccormick_tol);
+        let missed_pair = pair.filter(|p| p.1 > config.mccormick_tol);
+        let terms_tight = worst_gap <= config.mccormick_tol && missed_pair.is_none();
 
         let mut accepted_lp_point = false;
         // #1938: the caller's pricer rejected this point (see below).
@@ -3109,11 +3187,19 @@ fn solve_tree(
         // What is left of the box may be known without a split, and splits of the lifted
         // columns alone need not end: where the model has no value (`log(x)` at `x = 0` with
         // other columns still open), or with one point left that the LP cannot place.
-        if let Some(v) = region.as_mut().and_then(|f| f(&lo, &hi)) {
-            decided!(v, lo);
-            closed!(known(v), v, relaxed, lo, hi);
-            continue;
-        }
+        let first_split = match region.as_mut().and_then(|f| f(&lo, &hi, bound)) {
+            Some(Known::Value(v)) => {
+                decided!(v, lo);
+                closed!(known(v), v, relaxed, lo, hi);
+                continue;
+            }
+            Some(Known::Enough) => {
+                enough!(bound, relaxed, lo, hi);
+                continue;
+            }
+            Some(Known::Split(j, at)) => Some((j, at)),
+            None => None,
+        };
         // #2610: the same where the LP takes the point and the caller does not.
         if rejected_lp_point && fixed_box_is_empty(spec, &lo, &hi, config.int_tol) {
             ends!(f64::INFINITY);
@@ -3132,9 +3218,45 @@ fn solve_tree(
             };
             width(c) >= least && width(c) > 0.0
         });
+        // One of the two columns of a complementarity row is 0: a side for each. A miss
+        // within the tolerance is only split where nothing else is left to split.
+        let nothing_else = || branch_col.is_none_or(|c| width(c) <= config.min_box_width);
+        let split_pair = pair.filter(|_| frac_int.or(near_int).is_none() && wish.is_none());
+        if let Some((p, _)) = split_pair.filter(|_| missed_pair.is_some() || nothing_else()) {
+            let (child_cuts, child_basis) = binding_cuts(
+                spec.n_cols,
+                &node_cuts,
+                node.basis,
+                config.warm_start_children,
+            );
+            let basis = child_basis.map(|b| Rc::new(FrontierBasis::pack(&b)));
+            let sides = (record.as_deref_mut()).map_or((0, 0), |r| r.split_pair(side, p.i, p.j));
+            let base = Rc::new(NodeBox {
+                lo: lo.clone(),
+                hi: hi.clone(),
+            });
+            for (col, side) in [(p.i, sides.0), (p.j, sides.1)] {
+                heap.push(QNode {
+                    pb: bound,
+                    base: base.clone(),
+                    fix: Some((col, true, 0.0)),
+                    br: Some((col, false, x[col])),
+                    sbr: None,
+                    basis: basis.clone(),
+                    parent: Some(node_count),
+                    cuts: child_cuts.clone(),
+                    side,
+                });
+            }
+            closed!(RawFate::Branched(p.i, 0.0), bound, relaxed, lo, hi);
+            continue;
+        }
         let pick = if let Some(c) = wish {
             int_frac = None;
             Some((c, column_split_point(spec, c, x, &lo, &hi, config)))
+        } else if first_split.is_some() {
+            int_frac = None;
+            first_split
         } else if let Some(j) = frac_int.or(near_int) {
             Some((j, x[j].floor() + 0.5)) // integer branch: <= floor, >= ceil
         } else if let Some(col) = branch_col.filter(|&c| width(c) > config.min_box_width) {
@@ -3178,10 +3300,7 @@ fn solve_tree(
         let Some((split_col, split_at)) = pick else {
             // No branchable column: close with the honest rigorous bound. The region
             // is NOT shown empty (its LP was feasible), only too narrow to split.
-            global_lb_closed = global_lb_closed.min(bound);
-            ends!(bound);
-            closed_unproven = true;
-            closed!(RawFate::Is(Fate::Narrow), bound, relaxed, lo, hi);
+            enough!(bound, relaxed, lo, hi);
             continue;
         };
 
@@ -3540,17 +3659,26 @@ fn widest_original_col(
     root_w: &[f64],
     min_box_width: f64,
 ) -> Option<usize> {
+    // A share is known once its variable and the sum are: it is split only where nothing
+    // else is left.
+    let share = |j: usize| spec.zeros.iter().any(|&(_, r)| r == j);
     let mut best: Option<(f64, usize)> = None;
+    let mut best_share: Option<(f64, usize)> = None;
     for j in 0..spec.n_orig {
         let wj = hi[j] - lo[j];
         if wj > min_box_width.max(1e-9) {
             let rw = wj / root_w[j];
-            if best.map(|(bw, _)| rw > bw).unwrap_or(true) {
-                best = Some((rw, j));
+            let wider = |best: Option<(f64, usize)>| best.is_none_or(|(bw, _)| rw > bw);
+            if wider(best) {
+                if !share(j) {
+                    best = Some((rw, j));
+                } else if wider(best_share) {
+                    best_share = Some((rw, j));
+                }
             }
         }
     }
-    best.map(|(_, j)| j)
+    best.or(best_share).map(|(_, j)| j)
 }
 
 /// The unfixed integer column whose value is farthest from an integer, among those
@@ -4300,6 +4428,49 @@ fn inference_init(
 /// (geometric mean of its two sides) are informative, and the inference score stays out.
 const INFORMATIVE_GAP_SHARE: f64 = 0.01;
 
+/// The complementarity row of `spec` to split at `x`, and by how much `x` misses it: of
+/// those missed by more than `tol` the one whose two sides are expected to raise the bound the
+/// most, by the product rule of [`pseudocost_ranking`], else the one missed by the most. `None`
+/// where `x` misses none that is still open in the box below `hi`.
+///
+/// `gain` has per column the gains seen when it went to 0, per unit of its value. A column
+/// without one takes their mean, or 1 before the first.
+fn pair_pick(
+    spec: &SpatialKernelSpec,
+    x: &[f64],
+    hi: &[f64],
+    gain: &[(f64, usize)],
+    tol: f64,
+) -> Option<(Complement, f64)> {
+    const EPS: f64 = 1e-6;
+    let missed = (spec.complements.iter()).filter(|p| p.open(hi) && p.miss(x) > 0.0);
+    let mut missed = missed.map(|p| (*p, p.miss(x))).peekable();
+    missed.peek()?;
+    let seen = gain.iter().filter(|g| g.1 > 0);
+    let (sum, n) = seen.fold((0.0, 0), |(s, n), g| (s + g.0 / g.1 as f64, n + 1));
+    let mean = if n > 0 { sum / n as f64 } else { 1.0 };
+    let side = |j: usize| {
+        let per_unit = match gain[j] {
+            (_, 0) => mean,
+            (sum, n) => sum / n as f64,
+        };
+        (x[j] * per_unit).max(EPS)
+    };
+    let score = |&(p, miss): &(Complement, f64)| match miss > tol {
+        true => (true, side(p.i) * side(p.j)),
+        false => (false, miss),
+    };
+    // Ties to the first.
+    missed.reduce(|a, b| {
+        let (own, other) = (score(&a), score(&b));
+        if (other.0, other.1) > (own.0, own.1) {
+            b
+        } else {
+            a
+        }
+    })
+}
+
 /// #1913: the fractional integer columns by decreasing pseudocost product score
 /// `max(f_down * pc_down, eps) * max(f_up * pc_up, eps)` (Achterberg, Koch & Martin
 /// 2005), ties to the lowest index. A side never observed takes the mean of the
@@ -4591,13 +4762,48 @@ const UNI_TAIL_MIN_GAIN: f64 = 1e-5;
 /// A flat cap stops a separable convex model mid-climb: MINLPLib gilbert's root bound was
 /// 417.4 after 30 rounds and 482.02, its optimum, after 187, for 1.3 s more. A cap
 /// that is only larger spends the root on rounds that have stopped paying.
-fn uni_tail_pays(objs: &[f64]) -> bool {
+fn uni_tail_pays(objs: &[f64], unit: f64) -> bool {
     let round = objs.len().saturating_sub(1);
     if round < UNI_TAIL_START {
         return true;
     }
     let now = objs[round];
-    now - objs[round - UNI_TAIL_WINDOW] > UNI_TAIL_MIN_GAIN * now.abs().max(1.0)
+    now - objs[round - UNI_TAIL_WINDOW] > unit * UNI_TAIL_MIN_GAIN * now.abs().max(1.0)
+}
+
+/// The accuracy of an objective of size 1, for which the thresholds of [`separation_loop`]
+/// were chosen: a cut has to be violated by 1e-6 and a round has to gain as much.
+const CUT_ACCURACY: f64 = 1e-4;
+/// The least [`cut_unit`]. Below it a cut would be violated by less than the LP's tolerance.
+const CUT_UNIT_LEAST: f64 = 1e-3;
+
+/// `DISCOPT_CUT_UNIT`: [`cut_unit`] is asked. Default ON, `0` opts out;
+/// `docs/dev/performance-plan.md`, section 288, has the measurement.
+fn cut_unit_enabled() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| match std::env::var("DISCOPT_CUT_UNIT") {
+        Err(_) => true,
+        Ok(v) => crate::bnb::spatial_build::not_zero("DISCOPT_CUT_UNIT", &v),
+    })
+}
+
+/// By how much smaller than usual a violation or a gain counts in [`separation_loop`]:
+/// the accuracy that `config` asks for, against [`CUT_ACCURACY`], at most 1. That is for an
+/// objective as large as `incumbent` or as its distance to `bound`, whichever is more.
+///
+/// The objective of MacMPEC portfl-i-1 is a sum of 86 squares and 1.5e-5 at its best point.
+/// With each square up to 1e-6 below its value the bound stayed at 8e-6 for good. An
+/// incumbent of 0 alone says nothing: the first of MINLPLib nvs24 is 0 with a bound of
+/// -1038, and 2.3 s went into cuts for an accuracy that nothing there needs. The unit only
+/// decides which valid cuts are worth their row.
+fn cut_unit(config: &SpatialTreeConfig, incumbent: Option<f64>, bound: f64) -> f64 {
+    let asked = config.rel_gap_tol.is_finite() && cut_unit_enabled();
+    let Some(inc) = incumbent.filter(|_| asked) else {
+        return 1.0;
+    };
+    let size = (inc + config.obj_offset).abs().max(inc - bound);
+    let accuracy = (config.rel_gap_tol * size).max(config.abs_gap_tol);
+    (accuracy / CUT_ACCURACY).clamp(CUT_UNIT_LEAST, 1.0)
 }
 
 /// #1962: run up to `rounds` separation rounds on a solved node. Each round adds
@@ -4609,8 +4815,8 @@ fn uni_tail_pays(objs: &[f64]) -> bool {
 /// `Infeasible`) with its `bound` raised to the best safe bound any round proved,
 /// and the returned cut list is exactly the cut block of that LP. Stops early when a
 /// round finds nothing violated, when the LP objective stalls, or when an LP decides
-/// nothing (that round's cuts are dropped). Returns the cuts and the counts in
-/// [`SeparationOut`].
+/// nothing (that round's cuts are dropped). `incumbent` scales what counts as violated and
+/// as a gain ([`cut_unit`]). Returns the cuts and the counts in [`SeparationOut`].
 #[allow(clippy::too_many_arguments)]
 fn separation_loop(
     spec: &SpatialKernelSpec,
@@ -4626,6 +4832,7 @@ fn separation_loop(
     n_lp_solves: &mut usize,
     n_node_pivots: &mut usize,
     tol_robust: bool,
+    incumbent: Option<f64>,
 ) -> SeparationOut {
     use crate::lp::basis::BASIC;
     let mut cuts: Vec<FixedRow> = inherited.rows.as_ref().clone();
@@ -4649,7 +4856,9 @@ fn separation_loop(
             break;
         }
         objs.push(node.obj);
-        if round < uni_rounds && !uni_tail_pays(&objs) {
+        let unit = cut_unit(config, incumbent, node.obj);
+        let least = 1e-6 * unit; // of a cut's violation, and of the round's gain
+        if round < uni_rounds && !uni_tail_pays(&objs, unit) {
             break;
         }
         if crate::clock::over(opts.deadline) {
@@ -4657,7 +4866,7 @@ fn separation_loop(
         }
         // Each cut with whether it is a univariate tangent.
         let new: Vec<(FixedRow, bool)> = if spec.norm_terms.is_empty() && uni_atoms.is_empty() {
-            separate_round(forms, &node.x, 1e-6, config.max_cuts_per_round)
+            separate_round(forms, &node.x, least, config.max_cuts_per_round)
                 .into_iter()
                 .map(|r| (r, false))
                 .collect()
@@ -4667,11 +4876,11 @@ fn separation_loop(
             let all: Vec<((FixedRow, bool), f64, Option<usize>)> = forms
                 .iter()
                 .filter_map(|f| {
-                    f.separate(&node.x, 1e-6)
+                    f.separate(&node.x, least)
                         .map(|(r, v)| ((r, false), v, Some(f.source)))
                 })
                 .chain(spec.norm_terms.iter().filter_map(|t| {
-                    t.separate(&node.x, &spec.global_lo, &spec.global_hi, 1e-6)
+                    t.separate(&node.x, &spec.global_lo, &spec.global_hi, least)
                         .map(|(r, v)| ((r, false), v, None))
                 }))
                 // The univariate tangents hold on this node's box (the children
@@ -4679,7 +4888,7 @@ fn separation_loop(
                 .chain(
                     uni_atoms
                         .iter()
-                        .filter_map(|a| a.separate(&node.x, lo, hi, 1e-6))
+                        .filter_map(|a| a.separate(&node.x, lo, hi, least))
                         .map(|(r, v)| ((r, true), v, None)),
                 )
                 .collect();
@@ -4713,7 +4922,7 @@ fn separation_loop(
         *n_node_pivots += next.n_pivots;
         match next.status {
             LpStatus::Optimal => {
-                let stalled = next.obj - node.obj <= 1e-6 * node.obj.abs().max(1.0);
+                let stalled = next.obj - node.obj <= least * node.obj.abs().max(1.0);
                 best_bound = best_bound.max(next.bound);
                 if stalled && round < uni_rounds {
                     // With the tangents on, a round that does not raise the LP
@@ -4945,7 +5154,9 @@ const MIP_MIN_GAIN: f64 = 1e-4;
 /// Pivots the loop may spend, as a multiple of the first root LP's rows and columns. A
 /// deterministic budget, so the search stays reproducible.
 const MIP_PIVOT_FACTOR: usize = 2;
-/// Share of the time left the loop may spend, unless the search is `deterministic`.
+/// Share of the time left the loop may spend, unless the search is `deterministic`: then it
+/// ends on its rounds and pivots, and on the deadline only (role 1). Without that end a
+/// deterministic MINLPLib watercontamination0202r spent 113 s of a 10 s limit here.
 const MIP_TIME_SHARE: f64 = 0.1;
 /// Share of the root gap (to the incumbent) the cuts must close to be kept. The rows cost
 /// every node LP and re-steer branching, and a root they barely move does not pay for that
@@ -4954,6 +5165,23 @@ const MIP_TIME_SHARE: f64 = 0.1;
 const MIP_MIN_GAP_SHARE: f64 = 0.2;
 /// The same without an incumbent, as a share of the root objective's size.
 const MIP_MIN_REL_GAIN: f64 = 0.01;
+
+/// How long [`mip_cut_loop`] may run from `start`: [`MIP_TIME_SHARE`] of the time to the
+/// deadline; no end when the tree is `deterministic` (a `trial`, whose deadline is a slice,
+/// not the caller's) or has no deadline; and under [`crate::clock::determine`] the whole
+/// time to the deadline, which is then the caller's (role 1).
+fn mip_time_cap(
+    deadline: Option<Instant>,
+    start: Instant,
+    deterministic: bool,
+) -> Option<Duration> {
+    let left = deadline?.saturating_duration_since(start);
+    match (crate::clock::is_deterministic(), deterministic) {
+        (true, _) => Some(left),
+        (false, true) => None,
+        (false, false) => Some(left.mul_f64(MIP_TIME_SHARE)),
+    }
+}
 
 /// #2904: separate c-MIR cuts of the root LP ([`crate::bnb::kernel_mip_cuts`]).
 ///
@@ -4985,10 +5213,7 @@ fn mip_cut_loop(
     strong_branch_probe::delay();
     let budget = MIP_PIVOT_FACTOR.saturating_mul(node.basis.col_status.len());
     let t_start = Instant::now();
-    let time_cap = opts
-        .deadline
-        .filter(|_| !config.deterministic)
-        .map(|d| d.saturating_duration_since(t_start).mul_f64(MIP_TIME_SHARE));
+    let time_cap = mip_time_cap(opts.deadline, t_start, config.deterministic);
     let mut spent = 0usize;
     let mut best_bound = node.bound;
     let before = (node.clone(), inherited.clone());
@@ -5325,6 +5550,25 @@ mod tests {
     use super::*;
     use crate::bnb::spatial_kernel::FixedRow;
 
+    /// A deterministic cut loop gives up its share of the time, not the deadline (#2610):
+    /// without one it ran 113 s of a 10 s limit on MINLPLib watercontamination0202r. A
+    /// `trial` tree, whose deadline is a slice of a race, keeps no cap (as before #2610).
+    #[test]
+    fn a_deterministic_cut_loop_still_ends_at_the_deadline() {
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(10);
+        let cap = |trial| mip_time_cap(Some(deadline), start, trial);
+        assert_eq!(cap(false), Some(Duration::from_secs(1)));
+        assert_eq!(cap(true), None, "a trial has no cap");
+        {
+            let _det = crate::clock::determine(true, Some(Duration::from_secs(10)));
+            assert_eq!(cap(true), Some(Duration::from_secs(10)));
+            assert_eq!(cap(false), Some(Duration::from_secs(10)));
+            assert_eq!(mip_time_cap(None, start, true), None);
+        }
+        assert_eq!(mip_time_cap(None, start, false), None);
+    }
+
     /// #2911: a pass pays once 128 more nodes fit in the time left, not 512. MINLPLib
     /// cecil_13 (30 s) averages about 0.1 s a node over its first nodes, primal hooks
     /// included, which the 512 test read as too few nodes to come.
@@ -5457,6 +5701,28 @@ mod tests {
         assert_eq!(root_width(-1.0, 9e19, inf), 9e19 + 1.0);
         assert_eq!(root_width(-1.0, 9e19, NO_SIDE), 1.0);
         assert_eq!(cut_off(1.0, -2.0, 9e19, NO_SIDE), (3.0, 3.0));
+    }
+
+    /// A share is split only where no other column is left.
+    #[test]
+    fn widest_original_col_leaves_shares_for_last() {
+        let mut spec = xy_min_spec();
+        let n = spec.n_orig;
+        assert!(n >= 2);
+        let root_w = vec![1.0; n];
+        let lo = vec![0.0; spec.n_cols];
+        let mut hi = vec![0.0; spec.n_cols];
+        (hi[0], hi[1]) = (0.25, 1.0);
+        let pick = |spec: &SpatialKernelSpec, hi: &[f64]| {
+            widest_original_col(spec, &lo, hi, &root_w, 1e-9)
+        };
+        assert_eq!(pick(&spec, &hi), Some(1));
+        spec.zeros = vec![(0, 1)];
+        assert_eq!(pick(&spec, &hi), Some(0));
+        hi[0] = 0.0;
+        assert_eq!(pick(&spec, &hi), Some(1));
+        hi[1] = 0.0;
+        assert_eq!(pick(&spec, &hi), None);
     }
 
     /// The root width of an open column is a finite proxy, so width ratios stay
@@ -5643,6 +5909,8 @@ mod tests {
             }],
             terms: vec![EnvTerm::Bilinear { i: 0, j: 1, w: 2 }],
             norm_terms: vec![],
+            complements: vec![],
+            zeros: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![0, 1],
@@ -5946,6 +6214,8 @@ mod tests {
             ],
             terms: vec![EnvTerm::Bilinear { i: 0, j: 1, w: 2 }],
             norm_terms: vec![],
+            complements: vec![],
+            zeros: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![0, 1],
@@ -6055,6 +6325,8 @@ mod tests {
             fixed_rows: vec![],
             terms: vec![],
             norm_terms: vec![],
+            complements: vec![],
+            zeros: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
@@ -6085,6 +6357,8 @@ mod tests {
             fixed_rows: vec![],
             terms: vec![],
             norm_terms: vec![],
+            complements: vec![],
+            zeros: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
@@ -6134,6 +6408,8 @@ mod tests {
             fixed_rows: vec![],
             terms: vec![],
             norm_terms: vec![],
+            complements: vec![],
+            zeros: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
@@ -6209,6 +6485,8 @@ mod tests {
                 .collect(),
             terms: vec![],
             norm_terms: vec![],
+            complements: vec![],
+            zeros: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
@@ -6257,6 +6535,8 @@ mod tests {
                 EnvTerm::Bilinear { i: 3, j: 4, w: 7 },
             ],
             norm_terms: vec![],
+            complements: vec![],
+            zeros: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
@@ -6468,6 +6748,8 @@ mod tests {
                 EnvTerm::Bilinear { i: 1, j: 2, w: 4 },
             ],
             norm_terms: vec![],
+            complements: vec![],
+            zeros: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
@@ -7041,6 +7323,8 @@ mod gap_criterion_tests {
             }],
             terms: vec![EnvTerm::Bilinear { i: 0, j: 1, w: 2 }],
             norm_terms: vec![],
+            complements: vec![],
+            zeros: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![0, 1],
@@ -7159,6 +7443,8 @@ mod gap_criterion_tests {
             ],
             terms: vec![EnvTerm::Bilinear { i: 3, j: 4, w: 5 }],
             norm_terms: vec![],
+            complements: vec![],
+            zeros: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
@@ -7584,6 +7870,8 @@ mod gap_criterion_tests {
                 },
             ],
             norm_terms: vec![],
+            complements: vec![],
+            zeros: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
@@ -7799,6 +8087,8 @@ mod gap_criterion_tests {
                 },
             ],
             norm_terms: vec![],
+            complements: vec![],
+            zeros: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
@@ -7839,6 +8129,8 @@ mod gap_criterion_tests {
                 },
             ],
             norm_terms: vec![],
+            complements: vec![],
+            zeros: vec![],
             uni_terms: vec![],
             blf_terms: vec![BlfTerm {
                 a_cols: vec![0],
@@ -7874,6 +8166,8 @@ mod gap_criterion_tests {
             fixed_rows: vec![],
             terms: vec![],
             norm_terms: vec![],
+            complements: vec![],
+            zeros: vec![],
             uni_terms: vec![],
             blf_terms: vec![BlfTerm {
                 a_cols: vec![0, 1],
@@ -8029,6 +8323,8 @@ mod gap_criterion_tests {
                 })
                 .collect(),
             norm_terms: vec![],
+            complements: vec![],
+            zeros: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],
@@ -8213,20 +8509,56 @@ mod gap_criterion_tests {
         );
     }
 
+    /// A violation counts as much as the accuracy asked for makes it worth.
+    #[test]
+    fn the_unit_of_a_cut_follows_the_accuracy() {
+        use super::{cut_unit, CUT_UNIT_LEAST};
+        let config = |rel, abs, offset| SpatialTreeConfig {
+            rel_gap_tol: rel,
+            abs_gap_tol: abs,
+            obj_offset: offset,
+            ..SpatialTreeConfig::default()
+        };
+        let own = config(1e-4, 1e-6, 0.0);
+        let cases = [
+            (1.0, 1.0, 1.0),
+            (-300.0, -300.0, 1.0),
+            (0.1, 0.05, 0.1),
+            (1.5e-5, 0.0, 0.01),
+            (0.0, 0.0, 0.01),
+            // A small value says nothing while much better ones are possible.
+            (0.0, -1000.0, 1.0),
+            (1.5e-5, -0.2, 0.200015),
+        ];
+        for (value, bound, unit) in cases {
+            let is = cut_unit(&own, Some(value), bound);
+            assert!((is - unit).abs() < 1e-12, "{value} {bound}: {is}");
+        }
+        // The value is the one the caller sees.
+        let shifted = config(1e-4, 1e-6, 7.0);
+        assert_eq!(cut_unit(&shifted, Some(-6.0), -6.0), 1.0);
+        let fine = config(1e-9, 0.0, 0.0);
+        assert_eq!(cut_unit(&fine, Some(1.0), 0.0), CUT_UNIT_LEAST);
+        // Without a point, or without a relative gap, as ever.
+        assert_eq!(cut_unit(&own, None, 0.0), 1.0);
+        let none = config(f64::INFINITY, 0.0, 0.0);
+        assert_eq!(cut_unit(&none, Some(0.0), 0.0), 1.0);
+    }
+
     /// #2893: the tail test never touches the first rounds, stops a flat tail and
     /// lets a climbing one run.
     #[test]
     fn uni_tail_runs_only_while_it_pays() {
         use super::{uni_tail_pays, UNI_TAIL_START};
         let flat = vec![100.0; UNI_TAIL_START + 1];
-        assert!(uni_tail_pays(&flat[..UNI_TAIL_START]));
-        assert!(!uni_tail_pays(&flat));
+        assert!(uni_tail_pays(&flat[..UNI_TAIL_START], 1.0));
+        assert!(!uni_tail_pays(&flat, 1.0));
         let climb = |step: f64| -> Vec<f64> { (0..60).map(|k| 100.0 + step * k as f64).collect() };
-        assert!(uni_tail_pays(&climb(1e-3)));
-        assert!(!uni_tail_pays(&climb(1e-5)));
+        assert!(uni_tail_pays(&climb(1e-3), 1.0));
+        assert!(!uni_tail_pays(&climb(1e-5), 1.0));
         // Near zero the gain is absolute.
         let small: Vec<f64> = (0..60).map(|k| -1e-3 + 1e-5 * k as f64).collect();
-        assert!(uni_tail_pays(&small));
+        assert!(uni_tail_pays(&small, 1.0));
     }
 
     /// `DISCOPT_KERNEL_UNI_TANGENT_CUTS`: tangents whose root rounds raise
@@ -8434,6 +8766,8 @@ mod local_cut_proof_tests {
                 },
             ],
             norm_terms: vec![],
+            complements: vec![],
+            zeros: vec![],
             uni_terms: vec![],
             blf_terms: vec![],
             obbt_candidates: vec![],

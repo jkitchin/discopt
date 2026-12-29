@@ -6,7 +6,13 @@
 (sparsify) off. The owner's resolution (2026-11-08): the issue is irrelevant once
 discopt's own engine solves that problem with no HiGHS at all. This test is that
 condition, in a fresh interpreter whose import system refuses ``highspy``: a plain
-``m.solve`` must take the native Rust MILP route and certify the known optimum.
+``m.solve`` must take a Rust MILP route and certify the known optimum.
+
+There are two such routes since #2610, and both are tested: the default is the MILP engine
+of ``crates/discopt-solver`` (``rust-linear``), and the driver behind ``native-milp`` is what
+runs when the crate gives no answer (the child is kept off the crate by
+``PYTHON_ROUTES_PRELUDE``).
+Measured 2026-12-28, highspy blocked, two at a time: both certified, in 15 s and 17 s.
 
 Measured 2026-11-08 (highspy blocked, 3 runs): ``optimal`` 450623.7692106857, certified,
 29.1-29.6 s, route ``native-milp ... (default; highspy is not installed)``. Since #2868
@@ -29,6 +35,7 @@ import textwrap
 from pathlib import Path
 
 import pytest
+from conftest import PYTHON_ROUTES_PRELUDE
 
 HERE = Path(__file__).parent
 UC_OPT = 450623.7692106868
@@ -66,9 +73,17 @@ def _uc_script(time_limit: float) -> str:
 
 @pytest.mark.slow
 @pytest.mark.correctness
-def test_the_1671_witness_is_certified_without_highs():
+@pytest.mark.parametrize(
+    ("crate", "route"),
+    [
+        pytest.param(True, "rust-linear", marks=pytest.mark.requires_rust_solver),
+        (False, "native-milp"),
+    ],
+)
+def test_the_1671_witness_is_certified_without_highs(crate, route):
+    script = _uc_script(120.0)
     p = subprocess.run(
-        [sys.executable, "-u", "-c", _uc_script(120.0)],
+        [sys.executable, "-u", "-c", script if crate else PYTHON_ROUTES_PRELUDE + script],
         capture_output=True,
         text=True,
         timeout=600,
@@ -92,6 +107,5 @@ def test_the_1671_witness_is_certified_without_highs():
     assert (obj_f - bound_f) / max(abs(obj_f), 1.0) <= 1e-4, (obj, bound)
     assert out["CERT"].split()[0] == "True" and out["CERT"].split()[2] == "False", out["CERT"]
     # Since #2868 (``auto`` is Rust first) the route no longer notes the missing
-    # ``highspy``: it reads ``native-milp ... (default)`` with or without it. That HiGHS
-    # took no part is the ``HIGHSPY False`` check above.
-    assert out["ROUTE"].startswith("native-milp"), out["ROUTE"]
+    # ``highspy``. That HiGHS took no part is the ``HIGHSPY False`` check above.
+    assert out["ROUTE"].startswith(route), out["ROUTE"]

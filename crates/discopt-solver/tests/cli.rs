@@ -143,6 +143,24 @@ fn the_manual_is_true() {
     assert_eq!((code, version.as_str()), (0, expected));
 }
 
+/// The settings in the manual are the options of `Model::set_option`, which takes them.
+#[test]
+fn the_manual_has_every_setting() {
+    let help = run(&["--help"]).1;
+    let table = include_str!("../src/model.rs");
+    let table = table.split("/// | name | default | |").nth(1).unwrap();
+    let rows = (table.lines().skip(1)).take_while(|l| l.trim_start().starts_with("/// |"));
+    let names: Vec<&str> = rows.filter_map(|l| l.split('`').nth(1)).collect();
+    assert!(names.len() > 15, "{names:?}");
+    for name in names {
+        // For a model built in a program: a file has no cases, and is solved once.
+        let program = ["keep_search", "disjunctions", "split_parts"].contains(&name);
+        let end = if name == "nlp.NAME" { ' ' } else { '=' };
+        let listed = help.contains(&format!("\n  {name}{end}"));
+        assert_eq!(listed, !program, "{name}");
+    }
+}
+
 #[test]
 fn mistakes_have_an_exit_code_and_a_reason() {
     let dir = Folder::new("mistakes");

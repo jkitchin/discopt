@@ -14,12 +14,12 @@ use discopt_core::debug::stands_as_it_is;
 use discopt_core::expr::{ModelRepr, VarInfo};
 use discopt_solver::debug::{Ended as Over, Report};
 use discopt_solver::{
-    is_rounded, solve, solve_convex_once, solve_geometric, solve_if_convex, solve_lp, watch_nodes,
-    BuildRefusal, Duals, FirstPoint, Log, NodeDone, OnePoint, PointFinder, Solution, SolveOptions,
-    SolveStatus, Vertex,
+    is_rounded, solve, solve_convex_once, solve_geometric, solve_if_convex, solve_judged, solve_lp,
+    watch_nodes, BuildRefusal, Caller, Duals, FirstPoint, Log, NodeDone, OnePoint, PointFinder,
+    Row, SoFar, Solution, SolveOptions, SolveStatus, Verdict, Vertex,
 };
 use numpy::{PyArray1, PyReadonlyArray1};
-use pyo3::exceptions::{PyKeyboardInterrupt, PyRuntimeError, PyValueError};
+use pyo3::exceptions::{PyIndexError, PyKeyboardInterrupt, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use std::borrow::Cow;
@@ -47,7 +47,8 @@ pub fn is_rounded_py(py: Python<'_>, repr: &PyModelRepr) -> bool {
 /// progress, and `finder` without arguments if a spatial search has no point after a while;
 /// it returns one, or `None`.
 /// `switched` is for a model whose rows stand for conditions that an integer switches on, and
-/// `others_follow` for a caller with another method for a model that this one refuses.
+/// `others_follow` for a caller with another method for a model that this one refuses. Without
+/// `shrink` the model is searched as it is, for a caller that has made it smaller already.
 ///
 /// `debug` is a `discopt.debug._crate.Bridge`. The dict has what is left of its session in
 /// `debug` then.
@@ -56,8 +57,22 @@ pub fn is_rounded_py(py: Python<'_>, repr: &PyModelRepr) -> bool {
 /// nodes so far, the bound, the value of the best point (either may be `None`), the bound of
 /// the node and the point of its relaxation: all for the model of `repr`, whatever form of it
 /// is searched. An exception in it ends the solve and is raised here.
+///
+/// `on_point` is asked about each point of the model that is better than those before it, with
+/// the nodes so far, the bound, the value of the best point that was kept, the value of this one
+/// (each of the three may be `None`) and the point. It returns `True` to keep it, `False` to
+/// refuse it, or rows `(columns, coefficients, lower, upper)` that every solution keeps, of which
+/// it breaks one; `writes_rows` says that it may do that. `None` refuses it as well, but then
+/// nothing better than its value is proven. The answer is then the best point that is kept, and
+/// the dict has `refused`, the number of the others, and `left_out`, whether the search left
+/// open what a refusal says of other points with the same integers, or got a `None`. An
+/// exception is as in `on_node`.
+///
+/// `deterministic` is the option of the same name of `discopt_solver::Model`: the path of
+/// the search no longer depends on the machine's speed, and `time_limit_s` alone is read
+/// from the clock.
 #[pyfunction]
-#[pyo3(signature = (repr, time_limit_s=None, rel_gap=1e-4, abs_gap=1e-6, max_nodes=None, threads=1, start=None, log=None, finder=None, switched=false, others_follow=false, debug=None, on_node=None))]
+#[pyo3(signature = (repr, time_limit_s=None, rel_gap=1e-4, abs_gap=1e-6, max_nodes=None, threads=1, start=None, log=None, finder=None, switched=false, others_follow=false, shrink=true, debug=None, on_node=None, on_point=None, writes_rows=false, deterministic=false))]
 #[allow(clippy::too_many_arguments)]
 pub fn solve_model_py<'py>(
     py: Python<'py>,
@@ -72,10 +87,14 @@ pub fn solve_model_py<'py>(
     finder: Option<PyObject>,
     switched: bool,
     others_follow: bool,
+    shrink: bool,
     debug: Option<Bound<'py, PyAny>>,
     on_node: Option<PyObject>,
+    on_point: Option<PyObject>,
+    writes_rows: bool,
+    deterministic: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let opts = SolveOptions {
+    let mut opts = SolveOptions {
         time_limit: time_limit_s.map(seconds).transpose()?.flatten(),
         rel_gap,
         abs_gap,
@@ -88,11 +107,17 @@ pub fn solve_model_py<'py>(
         finder: finder.map(points_from),
         switched,
         others_follow,
+        deterministic,
         ..SolveOptions::default()
     };
-    let by = |model: &ModelRepr, opts: &SolveOptions| solve(model, opts).map(|s| Some((s, ())));
-    let found = answered(py, repr, opts, debug, on_node, by)?;
-    let out = found.map(|(out, ())| out);
+    opts.extra.shrink = shrink;
+    let by = |model: &ModelRepr, opts: &SolveOptions| solve(model, opts).map(Some);
+    let told = Told {
+        on_node,
+        on_point,
+        writes_rows,
+    };
+    let out = told.answered(py, repr, opts, debug, by)?;
     out.ok_or_else(|| PyRuntimeError::new_err("the solve gave no answer"))
 }
 
@@ -100,10 +125,10 @@ pub fn solve_model_py<'py>(
 ///
 /// `None` when it is not proven so within `prove_time_s`, or when that is not the method
 /// for it (a linear model, products with 0/1 variables only); otherwise the dict of
-/// [`solve_model_py`]. `log` is called with each line of the search's progress. `debug` and
-/// `on_node` are as there, and hear of nothing if the answer is `None`.
+/// [`solve_model_py`]. `log` is called with each line of the search's progress. `debug`,
+/// `on_node` and `on_point` are as there, and hear of nothing if the answer is `None`.
 #[pyfunction]
-#[pyo3(signature = (repr, time_limit_s=None, prove_time_s=None, rel_gap=1e-4, abs_gap=1e-6, max_nodes=None, threads=1, start=None, log=None, switched=false, debug=None, on_node=None))]
+#[pyo3(signature = (repr, time_limit_s=None, prove_time_s=None, rel_gap=1e-4, abs_gap=1e-6, max_nodes=None, threads=1, start=None, log=None, switched=false, debug=None, on_node=None, on_point=None, writes_rows=false, deterministic=false))]
 #[allow(clippy::too_many_arguments)]
 pub fn solve_if_convex_py<'py>(
     py: Python<'py>,
@@ -119,6 +144,9 @@ pub fn solve_if_convex_py<'py>(
     switched: bool,
     debug: Option<Bound<'py, PyAny>>,
     on_node: Option<PyObject>,
+    on_point: Option<PyObject>,
+    writes_rows: bool,
+    deterministic: bool,
 ) -> PyResult<Option<Bound<'py, PyDict>>> {
     let prove_time = prove_time_s.map(seconds).transpose()?.flatten();
     let opts = SolveOptions {
@@ -132,24 +160,96 @@ pub fn solve_if_convex_py<'py>(
             .transpose()?,
         log: log.map(lines_to),
         switched,
+        deterministic,
         ..SolveOptions::default()
     };
-    let by = |model: &ModelRepr, opts: &SolveOptions| {
-        let found = solve_if_convex(model, opts, prove_time)?;
-        Ok(found.map(|s| (s, ())))
+    let by = |model: &ModelRepr, opts: &SolveOptions| solve_if_convex(model, opts, prove_time);
+    let told = Told {
+        on_node,
+        on_point,
+        writes_rows,
     };
-    Ok(answered(py, repr, opts, debug, on_node, by)?.map(|(out, ())| out))
+    told.answered(py, repr, opts, debug, by)
+}
+
+/// Who is called while a tree is searched: see [`solve_model_py`].
+struct Told {
+    on_node: Option<PyObject>,
+    on_point: Option<PyObject>,
+    writes_rows: bool,
+}
+
+impl Told {
+    /// [`answered`] for them.
+    fn answered<'py>(
+        self,
+        py: Python<'py>,
+        repr: &PyModelRepr,
+        opts: SolveOptions,
+        debug: Option<Bound<'py, PyAny>>,
+        by: impl Fn(&ModelRepr, &SolveOptions) -> Result<Option<Solution>, BuildRefusal> + Sync,
+    ) -> PyResult<Option<Bound<'py, PyDict>>> {
+        let by = |model: &ModelRepr, opts: &SolveOptions| Ok(by(model, opts)?.map(|s| (s, ())));
+        let on_node = self.on_node.map(Arc::new);
+        let Some(on_point) = self.on_point.map(Arc::new) else {
+            let how = |model: &ModelRepr, open: &ModelRepr, opts: &SolveOptions, calls: &Calls| {
+                let _watching =
+                    (on_node.as_ref()).map(|f| watch_nodes(model, opts, tells(f, calls)));
+                as_declared(model, open, opts, &by)
+            };
+            return Ok(answered(py, repr, opts, debug, how)?.map(|(out, ())| out));
+        };
+        let limit = opts.time_limit;
+        // Rows are added to the model as declared.
+        let by = |model: &ModelRepr, opts: &SolveOptions| {
+            let found = as_declared(model, &without_default_bounds(model, limit), opts, &by)?;
+            Ok(found.map(|(s, ())| s))
+        };
+        let how = |model: &ModelRepr, _: &ModelRepr, opts: &SolveOptions, calls: &Calls| {
+            let caller = Caller {
+                judge: Box::new(asks(&on_point, calls)),
+                writes_rows: self.writes_rows,
+                on_node: (on_node.as_ref()).map(|f| Box::new(tells(f, calls)) as _),
+            };
+            let found = solve_judged(model, opts, caller, &by)?;
+            Ok(found.map(|a| (a.solution, (a.refused, a.left_out))))
+        };
+        let Some((out, (refused, left_out))) = answered(py, repr, opts, debug, how)? else {
+            return Ok(None);
+        };
+        out.set_item("refused", refused)?;
+        out.set_item("left_out", left_out)?;
+        Ok(Some(out))
+    }
+}
+
+/// `by` for [`answered`], with nobody who is called while it runs.
+fn alone<T>(
+    by: impl Fn(&ModelRepr, &SolveOptions) -> Result<Option<(Solution, T)>, BuildRefusal> + Sync,
+) -> impl Fn(
+    &ModelRepr,
+    &ModelRepr,
+    &SolveOptions,
+    &Calls,
+) -> Result<Option<(Solution, T)>, BuildRefusal>
+       + Sync {
+    move |given, open, opts, _| as_declared(given, open, opts, &by)
 }
 
 /// The answer of `by` for the model of `repr` with `opts`, and what `by` has beside it, while
-/// `debug` listens and `on_node` is told of the nodes.
+/// `debug` listens. `by` gets that model and the same [`without_default_bounds`].
 fn answered<'py, T: Send>(
     py: Python<'py>,
     repr: &PyModelRepr,
     mut opts: SolveOptions,
     debug: Option<Bound<'py, PyAny>>,
-    on_node: Option<PyObject>,
-    by: impl Fn(&ModelRepr, &SolveOptions) -> Result<Option<(Solution, T)>, BuildRefusal> + Sync,
+    by: impl Fn(
+            &ModelRepr,
+            &ModelRepr,
+            &SolveOptions,
+            &Calls,
+        ) -> Result<Option<(Solution, T)>, BuildRefusal>
+        + Sync,
 ) -> PyResult<Option<(Bound<'py, PyDict>, T)>> {
     let (interrupt, first) = (Arc::new(AtomicBool::new(false)), FirstPoint::default());
     opts.interrupt = Some(interrupt.clone());
@@ -157,13 +257,9 @@ fn answered<'py, T: Send>(
     let given = repr.model();
     let limit = opts.time_limit;
     let called = Instant::now();
-    let by = |model: &ModelRepr, opts: &SolveOptions| as_declared(given, model, opts, &by);
-    let on_node = on_node.map(Arc::new);
     // With its times since `began`, on the clock of the search.
     let timed = |began: Instant, model: &ModelRepr, opts: &SolveOptions, calls: &Calls| {
-        let _watching = (on_node.as_ref()).map(|f| watch_nodes(given, opts, tells(f, calls)));
-        let _form = stands_as_it_is(model, given);
-        let Some((found, rest)) = by(model, opts)? else {
+        let Some((found, rest)) = by(given, model, opts, calls)? else {
             return Ok(None);
         };
         // A method that notes no point, such as an elimination, has its first one at its end.
@@ -229,7 +325,7 @@ fn answered<'py, T: Send>(
 /// `from_duals` is `(rows, lower, upper, barrier)` of an earlier solve, to begin with.
 /// `debug` is as for [`solve_if_convex_py`].
 #[pyfunction]
-#[pyo3(signature = (repr, time_limit_s=None, prove_time_s=None, rel_gap=1e-4, abs_gap=1e-6, start=None, from_duals=None, log=None, debug=None))]
+#[pyo3(signature = (repr, time_limit_s=None, prove_time_s=None, rel_gap=1e-4, abs_gap=1e-6, start=None, from_duals=None, log=None, debug=None, deterministic=false))]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn solve_convex_once_py<'py>(
     py: Python<'py>,
@@ -242,6 +338,7 @@ pub fn solve_convex_once_py<'py>(
     from_duals: Option<(Vec<f64>, Vec<f64>, Vec<f64>, Option<f64>)>,
     log: Option<PyObject>,
     debug: Option<Bound<'py, PyAny>>,
+    deterministic: bool,
 ) -> PyResult<Option<Bound<'py, PyDict>>> {
     let prove_time = prove_time_s.map(seconds).transpose()?.flatten();
     let opts = SolveOptions {
@@ -252,6 +349,7 @@ pub fn solve_convex_once_py<'py>(
             .map(|s| s.as_slice().map(<[f64]>::to_vec))
             .transpose()?,
         log: log.map(lines_to),
+        deterministic,
         ..SolveOptions::default()
     };
     let from = from_duals.map(|(rows, lower, upper, barrier)| Duals {
@@ -271,7 +369,7 @@ pub fn solve_convex_once_py<'py>(
             (solution, (run, at_domain_end))
         }))
     };
-    let Some((out, (run, at_domain_end))) = answered(py, repr, opts, debug, None, by)? else {
+    let Some((out, (run, at_domain_end))) = answered(py, repr, opts, debug, alone(by))? else {
         return Ok(None);
     };
     let kkt = PyDict::new(py);
@@ -310,7 +408,7 @@ pub fn solve_convex_once_py<'py>(
 /// reduced costs of the variables for the objective as it is minimised, empty without an
 /// optimal point; and `pivots`. `debug` is as for [`solve_if_convex_py`].
 #[pyfunction]
-#[pyo3(signature = (repr, time_limit_s=None, rel_gap=1e-4, abs_gap=1e-6, debug=None))]
+#[pyo3(signature = (repr, time_limit_s=None, rel_gap=1e-4, abs_gap=1e-6, debug=None, deterministic=false))]
 pub fn solve_lp_model_py<'py>(
     py: Python<'py>,
     repr: &PyModelRepr,
@@ -318,18 +416,20 @@ pub fn solve_lp_model_py<'py>(
     rel_gap: f64,
     abs_gap: f64,
     debug: Option<Bound<'py, PyAny>>,
+    deterministic: bool,
 ) -> PyResult<Option<Bound<'py, PyDict>>> {
     let opts = SolveOptions {
         time_limit: time_limit_s.map(seconds).transpose()?.flatten(),
         rel_gap,
         abs_gap,
+        deterministic,
         ..SolveOptions::default()
     };
     let by = |model: &ModelRepr, opts: &SolveOptions| {
         let beside = |v: Vertex| (v.solution, (v.rows, v.reduced, v.pivots));
         Ok(solve_lp(model, opts)?.map(beside))
     };
-    let Some((out, (rows, reduced, pivots))) = answered(py, repr, opts, debug, None, by)? else {
+    let Some((out, (rows, reduced, pivots))) = answered(py, repr, opts, debug, alone(by))? else {
         return Ok(None);
     };
     out.set_item("rows", PyArray1::from_vec(py, rows))?;
@@ -343,7 +443,7 @@ pub fn solve_lp_model_py<'py>(
 /// `None` when it is not one; otherwise the dict of [`solve_model_py`]. `debug` is as for
 /// [`solve_if_convex_py`].
 #[pyfunction]
-#[pyo3(signature = (repr, time_limit_s=None, rel_gap=1e-4, abs_gap=1e-6, max_nodes=None, start=None, log=None, debug=None))]
+#[pyo3(signature = (repr, time_limit_s=None, rel_gap=1e-4, abs_gap=1e-6, max_nodes=None, start=None, log=None, debug=None, deterministic=false))]
 #[allow(clippy::too_many_arguments)]
 pub fn solve_geometric_py<'py>(
     py: Python<'py>,
@@ -355,6 +455,7 @@ pub fn solve_geometric_py<'py>(
     start: Option<PyReadonlyArray1<'py, f64>>,
     log: Option<PyObject>,
     debug: Option<Bound<'py, PyAny>>,
+    deterministic: bool,
 ) -> PyResult<Option<Bound<'py, PyDict>>> {
     let opts = SolveOptions {
         time_limit: time_limit_s.map(seconds).transpose()?.flatten(),
@@ -365,11 +466,12 @@ pub fn solve_geometric_py<'py>(
             .map(|s| s.as_slice().map(<[f64]>::to_vec))
             .transpose()?,
         log: log.map(lines_to),
+        deterministic,
         ..SolveOptions::default()
     };
     let by =
         |model: &ModelRepr, opts: &SolveOptions| Ok(solve_geometric(model, opts)?.map(|s| (s, ())));
-    Ok(answered(py, repr, opts, debug, None, by)?.map(|(out, ())| out))
+    Ok(answered(py, repr, opts, debug, alone(by))?.map(|(out, ())| out))
 }
 
 /// Whether a polynomial of `repr` has a product that no box makes convex. `False` says
@@ -412,6 +514,47 @@ fn tells(f: &Arc<PyObject>, calls: &Calls) -> impl FnMut(&NodeDone) + 'static {
             let of = (node.nodes, node.bound, node.best, node.node_bound, x);
             f.call1(py, of).map(drop)
         });
+    }
+}
+
+/// Asks `f` on Python's side of `calls`, for [`solve_judged`].
+fn asks(f: &Arc<PyObject>, calls: &Calls) -> impl FnMut(&SoFar, &[f64]) -> Verdict + 'static {
+    /// Columns, coefficients and the two sides.
+    type Written = (Vec<usize>, Vec<f64>, Option<f64>, Option<f64>);
+    let (f, calls) = (f.clone(), calls.clone());
+    move |now, x| {
+        if calls.stop.load(Ordering::Relaxed) {
+            return Verdict::Refuse; // the solve ends, and nobody has seen `x`
+        }
+        let (f, now, x) = (f.clone(), *now, x.to_vec());
+        let n = x.len();
+        let said = calls.call(move |py| {
+            let x = PyArray1::from_vec(py, x);
+            let said = f.call1(py, (now.nodes, now.bound, now.best, now.value, x))?;
+            if said.is_none(py) {
+                return Ok(Verdict::Doubt);
+            }
+            if let Ok(keeps) = said.extract::<bool>(py) {
+                return Ok(match keeps {
+                    true => Verdict::Keep,
+                    false => Verdict::Refuse,
+                });
+            }
+            let mut rows = Vec::new();
+            for (columns, coefficients, lower, upper) in said.extract::<Vec<Written>>(py)? {
+                if columns.len() != coefficients.len() || columns.iter().any(|&j| j >= n) {
+                    // No `ValueError`, which says that the model is refused.
+                    return Err(PyIndexError::new_err("on_point: a row of other columns"));
+                }
+                rows.push(Row {
+                    terms: columns.into_iter().zip(coefficients).collect(),
+                    lower: lower.unwrap_or(f64::NEG_INFINITY),
+                    upper: upper.unwrap_or(f64::INFINITY),
+                });
+            }
+            Ok(Verdict::Rows(rows))
+        });
+        said.unwrap_or(Verdict::Refuse)
     }
 }
 
@@ -525,6 +668,7 @@ fn as_declared<T>(
     by: impl Fn(&ModelRepr, &SolveOptions) -> Result<Option<(Solution, T)>, BuildRefusal>,
 ) -> Result<Option<(Solution, T)>, BuildRefusal> {
     let began = Instant::now();
+    let _form = stands_as_it_is(open, given);
     let found = by(open, opts)?;
     let Some((answer, _)) = &found else {
         return Ok(None);

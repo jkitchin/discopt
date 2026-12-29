@@ -200,7 +200,7 @@ Re-derive the order when it matters; it moves. Grep the functions named here.
         `infeasible`).
       - Then the **native Rust spatial kernel** (`_try_native_spatial_kernel`, calling
         `_rust.solve_spatial_tree_py`), unless bypassed. `_native_kernel_bypass_reasons`
-        says why; for example, `solution_pool` or `incumbent_callback` force the Python tree.
+        says why; for example, `solution_pool` or `cut_callback` force the Python tree.
       - Otherwise the **Python spatial tree** over `PyTreeManager`.
 3. **Rust reached from Python:**
    - The Rust solver: `solve_model_py`, `solve_lp_model_py`, `solve_if_convex_py`,

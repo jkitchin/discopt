@@ -2203,6 +2203,13 @@ impl TreeManager {
             .map(|sol| (sol.as_slice(), self.incumbent_value))
     }
 
+    /// A part of the box leaves the search with nothing proved about it but `bound`, a valid
+    /// lower bound over it (#2610: the values of the integers that a caller refused a point
+    /// of, whose other points were not asked about). The global bound stays at or below it.
+    pub(crate) fn leave_open(&mut self, bound: f64) {
+        self.unresolved_floor = self.unresolved_floor.min(bound);
+    }
+
     /// Set a branch hint for a specific node.
     ///
     /// The next call to `process_evaluated` will use this variable index

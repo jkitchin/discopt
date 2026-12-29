@@ -21,7 +21,7 @@ use crate::bnb::mode_cuts::Modes;
 use crate::bnb::point_check::PointCheck;
 use crate::bnb::spatial_build::{BuildRefusal, RefusalKind};
 use crate::bnb::spatial_solve::{
-    box_centre, check_nesting, root_box, Extra, LocalSearch, LocalSolver, Monitor, Points,
+    box_centre, check_nesting, root_box, Extra, Judged, LocalSearch, LocalSolver, Monitor, Points,
     Solution, SolveMethod, SolveOptions, SolveStatus,
 };
 use crate::bnb::support_cuts::supports;
@@ -487,6 +487,7 @@ impl<'a> ProvenConvex<'a> {
             tidy: None,
             sign: convex.sign,
             offset: 0.0,
+            judge: opts.judge.clone().map(Judged::new),
             first: opts.first_point.clone(),
             gap: (opts.rel_gap, opts.abs_gap),
         };
@@ -495,6 +496,7 @@ impl<'a> ProvenConvex<'a> {
         let part = within("first points");
         let search = local.map(|solver| {
             let mut search = LocalSearch::new(model, solver, (lo.clone(), hi.clone()), deadline);
+            search.limit = crate::clock::limit();
             search.open(start, &mut points);
             centre = search.relaxed.clone();
             search
@@ -573,7 +575,8 @@ pub(super) struct State<'a> {
     /// Assignments whose NLP was solved.
     pub(super) solved: HashSet<Vec<i64>>,
     /// When the next search for a first point may start.
-    hunt_at: Option<Instant>,
+    /// When to hunt again, in the time of [`Master::spent`].
+    hunt_at: Option<Duration>,
     /// A point where the terms are smooth, for [`INWARD`].
     pub(super) interior: Vec<f64>,
     /// Every cut found, by atom; and what identifies it.
@@ -643,6 +646,15 @@ impl State<'_> {
 impl<'a> Master<'_, 'a> {
     pub(super) fn lock(&self) -> MutexGuard<'_, State<'a>> {
         self.state.lock().expect("a tangent separator panicked")
+    }
+
+    /// The time since the search began; under [`crate::clock::determine`] the work of the
+    /// local search instead, which a slower clock does not change.
+    fn spent<S: LocalSolver + ?Sized>(&self, search: &LocalSearch<'_, S>) -> Duration {
+        match crate::clock::is_deterministic() {
+            true => search.elapsed(),
+            false => self.started.elapsed(),
+        }
     }
 
     pub(super) fn left(&self) -> Duration {
@@ -764,6 +776,8 @@ impl<'a> Master<'_, 'a> {
         if time.is_zero() {
             return None;
         }
+        // Under `determine` the solver's iterations are the call's work.
+        let time = crate::clock::budget(time);
         let (mut lo, mut hi) = (self.convex.lo[..n].to_vec(), self.convex.hi[..n].to_vec());
         let mut x0 = x[..n].to_vec();
         for &j in &self.convex.integer {
@@ -800,6 +814,8 @@ impl<'a> Master<'_, 'a> {
             return;
         };
         if let Some(best) = &st_ref.points.best {
+            // In the units of `near_turn`: under `determine`, the work done.
+            let mark = search.mark_at(now);
             let Some(end) = search.near_turn(NEAR_SHARE) else {
                 return;
             };
@@ -811,16 +827,19 @@ impl<'a> Master<'_, 'a> {
             st = self.lock();
             let better = st.points.value() < before;
             let search = st.search.as_mut().expect("it was there");
-            search.near_done(now.elapsed(), better);
+            let took = search.since(mark);
+            search.near_done(took, better);
         } else {
-            let elapsed = self.started.elapsed();
+            let elapsed = self.spent(search);
             match st_ref.hunt_at {
                 None if elapsed < HUNT_AFTER => return,
-                Some(at) if now < at => return,
+                Some(at) if elapsed < at => return,
                 _ => {}
             }
             let first = st_ref.hunt_at.is_none();
-            let end = now + elapsed.max(HUNT_LEAST).min(self.left().mul_f64(HUNT_SHARE));
+            let end = crate::clock::stage_end(
+                now + elapsed.max(HUNT_LEAST).min(self.left().mul_f64(HUNT_SHARE)),
+            );
             drop(st);
             self.hunt(&Tree::Hunt(end, from), end);
             st = self.lock();
@@ -830,7 +849,8 @@ impl<'a> Master<'_, 'a> {
                     s.hunt(&mut st.points);
                 });
             }
-            st.hunt_at = Some(Instant::now() + self.started.elapsed() / 2);
+            let spent = st.search.as_ref().map_or(elapsed, |s| self.spent(s));
+            st.hunt_at = Some(spent + spent / 2);
         }
         // What another thread found is told of here.
         st.points.note();
@@ -1092,7 +1112,8 @@ impl<'a> Master<'_, 'a> {
         let kept = modes.into_iter().enumerate();
         let kept = kept.filter(|(i, row)| *i < first || binds(row));
         st.hull_rows.extend(kept.map(|(_, row)| row));
-        let time = (self.deadline).map(|_| Instant::now() + self.left().mul_f64(SUPPORT_SHARE));
+        let time = (self.deadline)
+            .map(|_| crate::clock::stage_end(Instant::now() + self.left().mul_f64(SUPPORT_SHARE)));
         let base = st.interior.clone();
         st.hull_rows.extend(supports(self.convex, &base, time));
         st.known.clear();
@@ -1176,7 +1197,10 @@ impl<'a> Master<'_, 'a> {
         let time = match tree {
             Tree::Relaxation => self
                 .deadline
-                .map(|_| ROOT_SHARE * self.left().as_secs_f64()),
+                .map(|_| match crate::clock::is_deterministic() {
+                    true => crate::clock::budget(self.left()).as_secs_f64(),
+                    false => ROOT_SHARE * self.left().as_secs_f64(),
+                }),
             Tree::Search => self.deadline.map(|_| self.left().as_secs_f64()),
             Tree::Hunt(end, _) | Tree::Near(_, _, end, _) => until(end),
         };
@@ -1452,7 +1476,9 @@ pub(super) fn milp_options(
         objective_cutoff: None,
         node_hook_rounds: 0,
         node_hook_cut_cap: 0,
-        root_cut_time_s: Some(time_limit_s.map_or(15.0, |t| (0.25 * t).clamp(0.5, 15.0))),
+        // A share of the time (role 2): a deterministic root ends on its round counts.
+        root_cut_time_s: (!crate::clock::is_deterministic())
+            .then(|| time_limit_s.map_or(15.0, |t| (0.25 * t).clamp(0.5, 15.0))),
         root_cut_noinc_time_s: None,
         convex_terms: None,
         root_cut_prune: true,

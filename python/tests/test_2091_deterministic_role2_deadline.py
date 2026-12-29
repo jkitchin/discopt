@@ -21,6 +21,9 @@ import pytest
 pytestmark = pytest.mark.smoke
 
 
+# The Python tree's multistart: the Rust crate honours ``deterministic`` (#2610) and would
+# answer this solve itself.
+@pytest.mark.usefixtures("python_routes")
 def test_root_multistart_deadline_is_absolute_in_deterministic_mode():
     import discopt._relax.primal_heuristics as ph
 

@@ -350,7 +350,8 @@ class TestCallbackExceptionHandling:
         # Solver should still produce a result
         assert result.status in ("optimal", "feasible", "infeasible", "node_limit")
 
-    def test_lazy_callback_exception_refuses_the_result(self, caplog):
+    @pytest.mark.parametrize("options", [{}, {"solver": "bb"}], ids=["default", "bb"])
+    def test_lazy_callback_exception_refuses_the_result(self, caplog, options):
         """A lazy constraint callback that raises must not yield a certificate (#1436).
 
         This test previously asserted ``status in ("optimal", "feasible",
@@ -363,8 +364,9 @@ class TestCallbackExceptionHandling:
         ``status="optimal"``, ``objective=-6.0``, ``gap_certified=True`` at
         ``x = y = 3`` — a point the callback itself excludes.
 
-        The contract now: the search still runs and still logs (user code does not
-        abort a batch mid-flight), and the RESULT is refused.
+        The contract now: the RESULT is refused. The default engine ends at the first
+        error; under ``solver="bb"`` the search still runs and still logs (user code
+        does not abort a batch mid-flight).
         """
         m, x, y = _simple_milp()
 
@@ -375,18 +377,19 @@ class TestCallbackExceptionHandling:
 
         with caplog.at_level(logging.WARNING, logger="discopt.solver"):
             with pytest.raises(FeasibilityCallbackError) as exc:
-                m.solve(lazy_constraints=bad_lazy, time_limit=30)
+                m.solve(lazy_constraints=bad_lazy, time_limit=30, **options)
         # The original error is chained, not replaced: the user needs it to debug.
         assert isinstance(exc.value.__cause__, ValueError)
         assert "intentional lazy error" in str(exc.value.__cause__)
         assert "lazy_constraints" in str(exc.value)
         # The soft-failure behaviour INSIDE the search is unchanged: still logged,
         # still per-node, so one bad node does not abort the batch.
-        assert any("Lazy constraint callback raised" in r.message for r in caplog.records), (
-            "the per-node warning must survive — it is how a user sees WHICH nodes failed"
-        )
+        assert not options or any(
+            "Lazy constraint callback raised" in r.message for r in caplog.records
+        ), "the per-node warning must survive — it is how a user sees WHICH nodes failed"
 
-    def test_incumbent_callback_exception_refuses_the_result(self, caplog):
+    @pytest.mark.parametrize("options", [{}, {"solver": "bb"}], ids=["default", "bb"])
+    def test_incumbent_callback_exception_refuses_the_result(self, caplog, options):
         """An incumbent callback that raises must not yield a certificate (#1436).
 
         Same correction as the lazy-constraint test above. A failed veto means the
@@ -402,11 +405,11 @@ class TestCallbackExceptionHandling:
 
         with caplog.at_level(logging.WARNING, logger="discopt.solver"):
             with pytest.raises(FeasibilityCallbackError) as exc:
-                m.solve(incumbent_callback=bad_inc, time_limit=30)
+                m.solve(incumbent_callback=bad_inc, time_limit=30, **options)
         assert isinstance(exc.value.__cause__, TypeError)
         assert "intentional incumbent error" in str(exc.value.__cause__)
         assert "incumbent_callback" in str(exc.value)
-        assert any("Incumbent callback raised" in r.message for r in caplog.records)
+        assert not options or any("Incumbent callback raised" in r.message for r in caplog.records)
 
 
 @pytest.mark.slow
@@ -793,6 +796,80 @@ class TestCertifiedCallbackBound:
         assert _certified_callback_bound(None, True, False) is None
 
 
+class TestFeasibilityCallbacksOfAMaximum:
+    """The review of #2971: the search in Python tells ``incumbent_callback`` and
+    ``lazy_constraints`` of a maximum in the sense of the model, as the Rust solver does. Two
+    functions ask them, for the points of nodes and for those of heuristics."""
+
+    ASK = ("_invoke_pre_import_callbacks", "_screen_heuristic_incumbent")
+
+    @staticmethod
+    def _maximum(seed):
+        """An indefinite quadratic maximum in integers, whose values are all far above 0."""
+        import discopt.modeling as dm
+
+        rng = np.random.default_rng(seed)
+        q, c = rng.integers(-6, 7, (5, 5)), rng.integers(1, 9, 5)
+
+        def goal(v):
+            squares = sum(int(q[i, j]) * v[i] * v[j] for i in range(5) for j in range(i, 5))
+            return 200 + sum(int(c[i]) * v[i] for i in range(5)) + squares
+
+        m = dm.Model()
+        x = m.integer("x", 5, lb=0, ub=3)
+        m.subject_to(dm.sum([x[i] for i in range(5)]) <= 8)
+        m.maximize(goal(x))
+        return m, goal
+
+    @pytest.mark.parametrize("name", ["incumbent_callback", "lazy_constraints"])
+    def test_values_have_the_sign_of_the_objective(self, monkeypatch, name):
+        from discopt import solver
+
+        # Else the products are written as rows, and that model has a route of its own.
+        monkeypatch.setenv("DISCOPT_MILP_LAZY_NATIVE", "0")
+        told = {ask: [] for ask in self.ASK}
+        asking = []
+
+        def noting(ask):
+            real = getattr(solver, ask)
+
+            def noted(*args, **kwargs):
+                asking.append(ask)
+                try:
+                    return real(*args, **kwargs)
+                finally:
+                    asking.pop()
+
+            monkeypatch.setattr(solver, ask, noted)
+
+        for ask in self.ASK:
+            noting(ask)
+        for seed in (1, 5):
+            m, goal = self._maximum(seed)
+            here = []
+
+            def keep(ctx, *_, here=here):
+                here.append((asking[-1], ctx))
+                return True if name == "incumbent_callback" else []
+
+            r = m.solve(solver="bb", time_limit=60, **{name: keep})
+            assert r.status == "optimal"
+            for ask, ctx in here:
+                value = float(goal(ctx.x_relaxation))
+                assert value > 100
+                if ask == "_screen_heuristic_incumbent":
+                    assert ctx.node_bound == pytest.approx(value, abs=1e-3)
+                else:  # what the relaxation of its node allows
+                    assert ctx.node_bound >= value - 1e-3
+                if ctx.incumbent_obj is not None:
+                    assert 100 < ctx.incumbent_obj <= r.objective + 1e-3
+                if ctx.best_bound is not None:
+                    assert ctx.best_bound >= r.objective - 1e-3
+                told[ask].append(ctx)
+        for ask, seen in told.items():
+            assert any(ctx.incumbent_obj is not None for ctx in seen), ask
+
+
 class TestCallbackBoundSoundness:
     """A1 regression: the callback's ``best_bound`` is a *certified* global dual
     bound. It must (1) be on the correct side of the objective for the sense and
@@ -1077,3 +1154,43 @@ class TestIssue748MilpMiqpCallbackDispatch:
         assert not res.gap_certified, (
             "a callback rejection is a non-rigorous fathom — it can never certify"
         )
+
+
+class TestTheCallbackGetsSolutions:
+    """In the Python tree of a nonconvex model a node's point solves a relaxation. Where it
+    broke the model's rows, ``incumbent_callback`` was asked about it all the same, and a
+    refusal fathomed the node, which cost the certificate."""
+
+    @staticmethod
+    def _solve(keep):
+        from discopt.validation.feasibility import verify_point
+
+        m = discopt.Model()
+        x = m.continuous("x", lb=0, ub=2)
+        y = m.continuous("y", lb=0, ub=2)
+        m.subject_to(x * y >= 1)
+        m.minimize(x + 2 * y)
+        asked = []
+
+        def callback(ctx, model, solution):
+            point = np.array([float(solution["x"]), float(solution["y"])])
+            asked.append((point.tolist(), verify_point(m, point).ok))
+            return keep(point)
+
+        r = m.solve(time_limit=30, incumbent_callback=callback)
+        # The crate leaves a model like this one to the Python tree, the subject of the test.
+        assert r.algorithm_route.startswith("spatial-bb"), r.algorithm_route
+        assert asked
+        return r, [point for point, ok in asked if not ok]
+
+    def test_no_point_that_breaks_a_row(self):
+        r, broken = self._solve(lambda point: True)
+        assert broken == []
+        assert r.status == "optimal"
+        assert r.objective == pytest.approx(2 * np.sqrt(2), rel=1e-4)
+
+    def test_nor_after_refusals(self):
+        r, broken = self._solve(lambda point: point[0] < 1.2)
+        assert broken == []
+        assert r.x is None or float(r.x["x"]) < 1.2
+        assert r.bound is None or r.bound <= 1.2 + 2 / 1.2 + 1e-6

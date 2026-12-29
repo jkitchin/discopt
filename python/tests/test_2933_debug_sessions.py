@@ -15,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
+from conftest import PYTHON_ROUTES_PRELUDE
 from discopt.debug import READ_ONLY, STEERING, sessions
 from discopt.debug.sessions import SessionError, Sessions
 
@@ -199,11 +200,9 @@ def test_only_the_person_who_starts_the_server_lets_it_steer(server):
     assert STEERING in sessions.GUIDE and "--allow-steer" in sessions.GUIDE
 
 
-def test_the_python_engine_is_served_too(server, monkeypatch):
-    # The solve runs in a child process. DISCOPT_DETERMINISTIC is the environment's way to
-    # step the Rust solver aside (it has no clock-free tree), so the Python routes answer.
-    monkeypatch.setenv("DISCOPT_DETERMINISTIC", "1")
-    start = server.start(source=OPEN, time_limit=30)
+def test_the_python_engine_is_served_too(server):
+    # The solve runs in a child process, kept on the Python routes by the prelude.
+    start = server.start(source=PYTHON_ROUTES_PRELUDE + OPEN, time_limit=30)
     assert start["state"] == "paused" and start["engine"] == "python", start
     sid = start["session_id"]
     assert server.command(sid, "print bound")["ok"]
@@ -226,11 +225,9 @@ def test_a_solve_without_a_tree_waits_at_its_end(server, monkeypatch):
     assert server.close(sid)["result"]["status"] == "optimal"
 
 
-def test_a_route_that_tells_nothing_ends_at_once(server, monkeypatch):
-    # The solve runs in a child process. DISCOPT_DETERMINISTIC is the environment's way to
-    # step the Rust solver aside (it has no clock-free tree), so the Python routes answer.
-    monkeypatch.setenv("DISCOPT_DETERMINISTIC", "1")
-    start = server.start(source=LP)
+def test_a_route_that_tells_nothing_ends_at_once(server):
+    # The solve runs in a child process, kept on the Python routes by the prelude.
+    start = server.start(source=PYTHON_ROUTES_PRELUDE + LP)
     assert start["state"] == "finished" and "no search tree" in start["note"], start
     assert start["result"]["status"] == "optimal"
     with pytest.raises(SessionError, match="has finished"):

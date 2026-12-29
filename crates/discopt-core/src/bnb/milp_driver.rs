@@ -469,6 +469,19 @@ pub enum MilpLazyVerdict {
     /// structural column; trailing columns are implicitly zero) that cuts this
     /// point off. Never empty — an empty separation is [`Self::Accept`].
     Reject(Vec<GomoryCut>),
+    /// The point is none of the problem, and no row says so: its judge is a caller who only
+    /// looks at points (the `incumbent_callback` of Python, #2610). `whole` says that no other
+    /// point with the same values of the integer columns is one either, as in a model whose
+    /// variables are all integer.
+    ///
+    /// At a node the driver takes these values out of the search: by a row where they are all
+    /// at an end of the box, else by a split. Without `whole` the bound of the node is kept for
+    /// what else there is with them ([`TreeManager::leave_open`]): the result is then no proof
+    /// past that bound. A candidate of a heuristic is only dropped.
+    Refuse {
+        /// See above.
+        whole: bool,
+    },
     /// The separator itself failed (e.g. the Python callable raised). The
     /// search stops and the result is reported uncertified. A failed separator
     /// must never be treated as "no cut" — that silently drops a constraint
@@ -3515,6 +3528,61 @@ fn violates_staged_rows(x: &[f64], rows: &[GomoryCut]) -> bool {
     violates_rows_by(x, rows, 1e-9)
 }
 
+/// Most rows of [`TakeOut::Row`] in one search. Each has an entry in every integer column.
+const REFUSAL_ROWS: usize = 200;
+
+/// How the values of the integers at a refused point leave the search.
+#[derive(Debug)]
+enum TakeOut {
+    /// A row that only they break, valid over the whole box.
+    Row(GomoryCut),
+    /// A split of this column of the node at this value between two integers. The point is on
+    /// one side, in a smaller box.
+    Split(usize, f64),
+    /// The node has no other values.
+    Nothing,
+}
+
+/// For [`MilpLazyVerdict::Refuse`]: `x` is a point of the node box `own` of the search over
+/// `root`, and `made` rows were written before.
+fn take_out(
+    x: &[f64],
+    is_int: &[bool],
+    own: (&[f64], &[f64]),
+    root: (&[f64], &[f64]),
+    cost: &[f64],
+    made: usize,
+) -> TakeOut {
+    let open = |j: &usize| own.1[*j] - own.0[*j] > 0.5;
+    let integer = || (0..is_int.len()).filter(|&j| is_int[j]);
+    // The column that the bound feels most, the first of them.
+    let better = |a: usize, b: usize| if cost[b].abs() > cost[a].abs() { b } else { a };
+    let Some(j) = integer().filter(open).reduce(better) else {
+        return TakeOut::Nothing;
+    };
+    // `x_j` leaves its end for at least one of the columns.
+    let mut row = GomoryCut {
+        coeffs: vec![0.0; is_int.len()],
+        rhs: 1.0,
+    };
+    let at_ends = made < REFUSAL_ROWS
+        && integer().all(|j| {
+            let (l, u) = (root.0[j], root.1[j]);
+            let (low, high) = (x[j] == l, x[j] == u);
+            if low != high {
+                let sign = if low { 1.0 } else { -1.0 };
+                row.coeffs[j] = sign;
+                row.rhs += sign * x[j];
+            }
+            low || high
+        });
+    if at_ends {
+        return TakeOut::Row(row);
+    }
+    let up = x[j] < own.1[j] - 0.5;
+    TakeOut::Split(j, if up { x[j] + 0.5 } else { x[j] - 0.5 })
+}
+
 /// #2494: does `x` violate a lazy row already FOLDED into the working LP? These rows
 /// are in the node LP, which meets them only to its primal tolerance (1e-7), so they
 /// are held at the driver's own row-verification scale ([`ROW_VERIFY_TOL`], the one
@@ -4715,9 +4783,12 @@ fn try_central_rounding(
     }
     let _t = crate::profile::Timer::new(crate::profile::Phase::CentralRounding);
     crate::profile::incr(crate::profile::Ctr::CentralRoundingRuns);
-    let local = deadline.map(|d| {
-        let left = d.saturating_duration_since(crate::clock::Instant::now());
-        crate::clock::Instant::now() + left.mul_f64(CENTRAL_ROUNDING_TIME_SHARE)
+    let local = deadline.map(|d| match crate::clock::is_deterministic() {
+        true => d, // a share (role 2): under `determine` it ends on its iterations
+        false => {
+            let left = d.saturating_duration_since(crate::clock::Instant::now());
+            crate::clock::Instant::now() + left.mul_f64(CENTRAL_ROUNDING_TIME_SHARE)
+        }
     });
     let center = crate::lp::analytic_center::analytic_center(
         &base.csc,
@@ -4868,9 +4939,12 @@ fn try_feasibility_pump(
     seed: u64,
 ) -> Option<(Vec<f64>, f64)> {
     crate::profile::incr(crate::profile::Ctr::FeasPumpRuns);
-    let local = deadline.map(|d| {
-        let left = d.saturating_duration_since(crate::clock::Instant::now());
-        crate::clock::Instant::now() + left.mul_f64(FEASIBILITY_PUMP_TIME_SHARE)
+    let local = deadline.map(|d| match crate::clock::is_deterministic() {
+        true => d, // a share (role 2): under `determine` it ends on its rounds
+        false => {
+            let left = d.saturating_duration_since(crate::clock::Instant::now());
+            crate::clock::Instant::now() + left.mul_f64(FEASIBILITY_PUMP_TIME_SHARE)
+        }
     });
     let feastol = opts.simplex.tol.max(1e-6);
     let ints: Vec<usize> = (0..ns).filter(|&j| is_int[j]).collect();
@@ -5179,7 +5253,10 @@ fn fix_and_complete(
         if left.is_zero() {
             return Err(FixFail::NoTime);
         }
-        simplex.deadline = Some(crate::clock::Instant::now() + left.mul_f64(0.25));
+        simplex.deadline = Some(match crate::clock::is_deterministic() {
+            true => d, // a share (role 2): under `determine` the LP ends on its iterations
+            false => crate::clock::Instant::now() + left.mul_f64(0.25),
+        });
     }
     // HiGHS `tryRoundedPoint`: the completion LP gets `max(10000, 2 *
     // firstrootlpiters)` iterations and, when fewer than a fifth of the columns are
@@ -8686,6 +8763,10 @@ fn solve_milp_node_hooked_at(
 /// fewer automorphisms; it never adds an unverified one.
 fn symmetry_detection_budget(time_limit_s: Option<f64>) -> std::time::Duration {
     let cap = SYMMETRY_DETECTION_CAP;
+    if crate::clock::is_deterministic() {
+        // A cap (role 2): under `determine` detection ends on its tries and rounds.
+        return crate::clock::budget(cap);
+    }
     match time_limit_s {
         Some(t) if t.is_finite() && t >= 0.0 => cap.min(std::time::Duration::from_secs_f64(t)),
         _ => cap,
@@ -8805,7 +8886,8 @@ fn solve_milp_node_search_sym(
             [dc, dl, du, db],
             [is_int, implied.clone()],
             want,
-            (SYMMETRY_DETECTION_CAP, solve_end),
+            // A cap (role 2), read here: the detection may run on a thread of the tree.
+            (crate::clock::budget(SYMMETRY_DETECTION_CAP), solve_end),
         )
     };
     if !lex && !orb && !choose {
@@ -11831,9 +11913,12 @@ fn probed_box(
 ) -> Option<(Vec<f64>, Vec<f64>)> {
     let (col_ptr, row_idx, vals) = csc.raw();
     let t0 = crate::clock::Instant::now();
+    // A share (role 2): under `determine` the probe ends on its count of probes.
     let late = || {
-        opts.time_limit_s
-            .is_some_and(|t| t0.elapsed().as_secs_f64() >= NOISE_PROBE_TIME_SHARE * t)
+        !crate::clock::is_deterministic()
+            && opts
+                .time_limit_s
+                .is_some_and(|t| t0.elapsed().as_secs_f64() >= NOISE_PROBE_TIME_SHARE * t)
     };
     let first = fbbt_rows(csc, m, n, l, u, b, is_int, opts.simplex.tol);
     if first.infeasible {
@@ -12488,6 +12573,8 @@ fn solve_milp_node_search(
     let mut lazy_heur_skipped_events: usize = 0;
     let mut lazy_early_incumbents: usize = 0;
     let lazy_bound_prune = lazy.is_some() && lazy_bound_prune_enabled();
+    // Rows that take a choice of the integers out ([`MilpLazyVerdict::Refuse`]).
+    let mut refusal_rows: usize = 0;
 
     // --- Fractional-node separation state (only live when `node` is Some) ---
     // Rows the node separator produced, awaiting the next batch-boundary fold.
@@ -12588,6 +12675,7 @@ fn solve_milp_node_search(
                             MilpLazyVerdict::Reject(cuts) => {
                                 let _ = stage_lazy_cuts!(cuts);
                             }
+                            MilpLazyVerdict::Refuse { .. } => {}
                             MilpLazyVerdict::Failed => {
                                 lazy_failed = true;
                             }
@@ -12644,6 +12732,7 @@ fn solve_milp_node_search(
                                 let _ = stage_lazy_cuts!(cuts);
                                 offer_lazy_candidate!(h);
                             }
+                            MilpLazyVerdict::Refuse { .. } => {}
                             MilpLazyVerdict::Failed => {
                                 lazy_failed = true;
                             }
@@ -12777,6 +12866,7 @@ fn solve_milp_node_search(
                         offer_lazy_candidate!(h);
                         false
                     }
+                    MilpLazyVerdict::Refuse { .. } => false,
                     MilpLazyVerdict::Failed => {
                         lazy_failed = true;
                         false
@@ -15711,6 +15801,7 @@ fn solve_milp_node_search(
                             offer_lazy_candidate!(h);
                             false
                         }
+                        MilpLazyVerdict::Refuse { .. } => false,
                         MilpLazyVerdict::Failed => {
                             lazy_failed = true;
                             false
@@ -15977,6 +16068,39 @@ fn solve_milp_node_search(
                             out.result.is_feasible = false;
                             out.point_value = f64::NAN;
                             tm.set_branch_hint(id, j);
+                        }
+                        MilpLazyVerdict::Refuse { whole } => {
+                            let own = (&batch.lb[k][..], &batch.ub[k][..]);
+                            let root = (&l_w[..ns], &u_w[..ns]);
+                            let bound = out.result.lower_bound;
+                            match take_out(&realised, &is_int, own, root, &c_w, refusal_rows) {
+                                TakeOut::Row(row) => {
+                                    refusal_rows += 1;
+                                    if !whole {
+                                        tm.leave_open(bound);
+                                    }
+                                    let _ = stage_lazy_cuts!([row]);
+                                    lazy_requeue_events += 1;
+                                    tm.requeue_node(id);
+                                    continue;
+                                }
+                                TakeOut::Split(j, at) => {
+                                    // The tree splits where the value is no integer.
+                                    out.result.solution[j] = at;
+                                    out.result.is_feasible = false;
+                                    out.point_value = f64::NAN;
+                                    tm.set_branch_hint(id, j);
+                                }
+                                TakeOut::Nothing => {
+                                    // The node is these values, and they are done with.
+                                    if !whole {
+                                        tm.leave_open(bound);
+                                    }
+                                    out.result.is_feasible = false;
+                                    out.result.certified_infeasible = true;
+                                    out.point_value = f64::NAN;
+                                }
+                            }
                         }
                         MilpLazyVerdict::Reject(cuts) => {
                             let _ = stage_lazy_cuts!(cuts);

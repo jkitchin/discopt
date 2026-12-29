@@ -6,6 +6,7 @@
 //! and guaranteed memory locality for tree-walking passes.
 
 use crate::clock::{past, Instant};
+use crate::lp::roundoff::add_prod_err;
 use std::fmt;
 
 // ─────────────────────────────────────────────────────────────
@@ -1486,8 +1487,12 @@ impl ExprArena {
         // Drop exact zeros once, at the end. Pruning inside the accumulation
         // loop would re-scan the whole accumulator per term and reintroduce
         // the quadratic behaviour this function exists to remove.
+        let before = out.n_terms();
         out.linear.retain(|_, v| *v != 0.0);
         out.quadratic.retain(|_, v| *v != 0.0);
+        if out.lost > 0.0 && out.n_terms() < before {
+            out.lost = f64::INFINITY;
+        }
 
         // Refuse a non-finite coefficient rather than emit one. `scaled(0.0)`
         // collapses `0 * x` to the constant 0, which differs from `evaluate`'s
@@ -1569,8 +1574,8 @@ impl ExprArena {
                 acc.linear.reserve(terms.len());
                 for t in terms {
                     let (j, coef, cst) = self.flat_linear_term(*t, offsets)?;
-                    acc.constant += cst * 1.0;
-                    *acc.linear.entry(j).or_insert(0.0) += coef * 1.0;
+                    acc.lost_constant += add_prod_err(&mut acc.constant, cst, 1.0);
+                    acc.lost += add_prod_err(acc.linear.entry(j).or_insert(0.0), coef, 1.0);
                     acc.deg = 1;
                 }
                 Some(acc)
@@ -3404,14 +3409,60 @@ mod tests {
         assert_eq!(checked, 7);
     }
 
+    /// Like terms are added up in floating point, and the form knows where that loses
+    /// digits that a row needs.
+    #[test]
+    fn a_form_knows_whether_it_kept_its_digits() {
+        let mut arena = ExprArena::new();
+        let x = arena.add(ExprNode::Variable {
+            name: "x".into(),
+            index: 0,
+            size: 1,
+            shape: vec![],
+        });
+        let mut sum = |parts: &[f64], constants: &[f64]| {
+            let mut terms: Vec<ExprId> = Vec::new();
+            for &c in parts {
+                let k = arena.add(ExprNode::Constant(c));
+                terms.push(arena.add(ExprNode::BinaryOp {
+                    op: BinOp::Mul,
+                    left: k,
+                    right: x,
+                }));
+            }
+            terms.extend(constants.iter().map(|&c| arena.add(ExprNode::Constant(c))));
+            let all = terms.into_iter().reduce(|left, right| {
+                arena.add(ExprNode::BinaryOp {
+                    op: BinOp::Add,
+                    left,
+                    right,
+                })
+            });
+            arena.quadratic_form(all.unwrap(), 100).unwrap()
+        };
+        let big = 2f64.powi(60);
+        let lost = sum(&[-2.0, big, -big], &[]);
+        assert!(lost.linear.is_empty(), "the premise: it is read as 0");
+        assert!(!lost.keeps_its_digits(1.0));
+        assert!(!sum(&[-2.0, big, 3.0 - big], &[]).keeps_its_digits(1.0));
+        assert!(!sum(&[1.0], &[0.5, big, -big]).keeps_its_digits(1.0));
+        // One more than 2^53: a column that goes to 3 is off by 3, one at 0 by nothing.
+        let rounded = sum(&[2f64.powi(53), 1.0], &[]);
+        assert!(!rounded.keeps_its_digits(3.0) && rounded.keeps_its_digits(0.0));
+        // Decimals, whole numbers, and terms that go for good.
+        for kept in [&[0.1, 0.2][..], &[3e12 - 2.0, -3e12], &[7.0, -7.0], &[1.0]] {
+            assert!(sum(kept, &[0.1, 0.7]).keeps_its_digits(f64::INFINITY));
+        }
+    }
+
     /// The two short ways of [`QuadForm::add_product`] give the sums of the long one.
     #[test]
     fn adding_a_product_is_adding_what_mul_gives() {
         let affine = |constant: f64, terms: &[(usize, f64)]| QuadForm {
             constant,
             linear: terms.iter().copied().collect(),
-            quadratic: Coefficients::default(),
             deg: 1,
+            ..Default::default()
         };
         let mut forms: Vec<QuadForm> = [0.0, -0.0, 1.0, -2.5, f64::INFINITY, f64::NAN]
             .into_iter()
@@ -4344,6 +4395,11 @@ pub struct QuadForm {
     /// consistent with [`ExprArena::max_degree`], which likewise counts a term
     /// whose coefficient happens to cancel to zero.
     deg: usize,
+    /// Most that adding up its like terms in floating point has put any coefficient off by,
+    /// infinite where one came out as 0 for it.
+    lost: f64,
+    /// The same for the constant.
+    lost_constant: f64,
 }
 
 impl QuadForm {
@@ -4360,10 +4416,9 @@ impl QuadForm {
         let mut linear = Coefficients::default();
         linear.insert(i, 1.0);
         Self {
-            constant: 0.0,
             linear,
-            quadratic: Coefficients::default(),
             deg: 1,
+            ..Default::default()
         }
     }
 
@@ -4403,15 +4458,40 @@ impl QuadForm {
             linear: self.linear.iter().map(|(k, v)| (*k, v * s)).collect(),
             quadratic: self.quadratic.iter().map(|(k, v)| (*k, v * s)).collect(),
             deg: self.deg,
+            lost: self.lost * s.abs(),
+            lost_constant: self.lost_constant * s.abs(),
         }
+    }
+
+    /// Whether adding up its like terms in floating point has left the form what it is, but
+    /// for what no row notices: 1e-7 for a column that goes as far as `reach`, and 1e-9 of
+    /// the smallest coefficient. `2^60 x + 2 x - 2^60 x` is 0 as it is added up.
+    pub fn keeps_its_digits(&self, reach: f64) -> bool {
+        const ROW: f64 = 1e-7;
+        const LEAST: f64 = 1e-9;
+        /// Farthest that a column without a bound is taken to go.
+        const FAR: f64 = 1e6;
+        let sizes = self.linear.values().chain(self.quadratic.values());
+        let least = sizes.fold(f64::INFINITY, |m, v| m.min(v.abs()));
+        self.lost_constant <= ROW
+            && (self.lost == 0.0
+                || (self.lost * reach.min(FAR) <= ROW && self.lost <= LEAST * least))
+    }
+
+    /// The size of the largest number in it.
+    fn most(&self) -> f64 {
+        let sizes = self.linear.values().chain(self.quadratic.values());
+        sizes.fold(self.constant.abs(), |m, v| m.max(v.abs()))
     }
 
     /// `self += other * s`, in place.
     pub fn add_assign_scaled(&mut self, other: &Self, s: f64) {
-        self.constant += other.constant * s;
+        self.lost_constant += other.lost_constant * s.abs();
+        self.lost_constant += add_prod_err(&mut self.constant, other.constant, s);
         if s == 0.0 {
             return;
         }
+        self.lost += other.lost * s.abs();
         // Room for all of `other` first: keys that arrive in the order of their hashes
         // would pile up in a table that is still small.
         let missing = |have: usize, more: usize| more.saturating_sub(have);
@@ -4420,10 +4500,10 @@ impl QuadForm {
         let quadratic = missing(self.quadratic.len(), other.quadratic.len());
         self.quadratic.reserve(quadratic);
         for (k, v) in &other.linear {
-            *self.linear.entry(*k).or_insert(0.0) += v * s;
+            self.lost += add_prod_err(self.linear.entry(*k).or_insert(0.0), *v, s);
         }
         for (k, v) in &other.quadratic {
-            *self.quadratic.entry(*k).or_insert(0.0) += v * s;
+            self.lost += add_prod_err(self.quadratic.entry(*k).or_insert(0.0), *v, s);
         }
         self.deg = self.deg.max(other.deg);
     }
@@ -4435,27 +4515,39 @@ impl QuadForm {
         }
         let mut out = Self::constant(self.constant * other.constant);
         out.deg = self.deg + other.deg;
+        let mut lost = 0.0;
+        let mut add = |to: &mut f64, a: f64, b: f64| lost += add_prod_err(to, a, b);
         // constant x (linear, quadratic), both directions.
         for (i, a) in &self.linear {
-            *out.linear.entry(*i).or_insert(0.0) += a * other.constant;
+            add(out.linear.entry(*i).or_insert(0.0), *a, other.constant);
         }
         for (i, b) in &other.linear {
-            *out.linear.entry(*i).or_insert(0.0) += b * self.constant;
+            add(out.linear.entry(*i).or_insert(0.0), *b, self.constant);
         }
         for (k, a) in &self.quadratic {
-            *out.quadratic.entry(*k).or_insert(0.0) += a * other.constant;
+            add(out.quadratic.entry(*k).or_insert(0.0), *a, other.constant);
         }
         for (k, b) in &other.quadratic {
-            *out.quadratic.entry(*k).or_insert(0.0) += b * self.constant;
+            add(out.quadratic.entry(*k).or_insert(0.0), *b, self.constant);
         }
         // linear x linear -> quadratic. Degree 3 and 4 products are excluded
         // by the guard above, so there is nothing else to form.
         for (i, a) in &self.linear {
             for (j, b) in &other.linear {
                 let key = if i <= j { (*i, *j) } else { (*j, *i) };
-                *out.quadratic.entry(key).or_insert(0.0) += a * b;
+                add(out.quadratic.entry(key).or_insert(0.0), *a, *b);
             }
         }
+        // What the factors have lost already counts with the size of the other one.
+        for (f, g) in [(self, other), (other, self)] {
+            let before = f.lost.max(f.lost_constant);
+            if before > 0.0 {
+                let more = before * g.most();
+                out.lost_constant += more;
+                lost += more;
+            }
+        }
+        out.lost = lost;
         Some(out)
     }
 
@@ -4479,8 +4571,9 @@ impl QuadForm {
             if variable && f.deg == 1 && g.deg == 1 && g.constant == 0.0 {
                 for (&i, v) in &g.linear {
                     let key = if i <= j { (i, j) } else { (j, i) };
-                    *self.quadratic.entry(key).or_insert(0.0) += v;
+                    self.lost += add_prod_err(self.quadratic.entry(key).or_insert(0.0), *v, 1.0);
                 }
+                self.lost += g.lost;
                 self.deg = 2;
                 return Some(());
             }

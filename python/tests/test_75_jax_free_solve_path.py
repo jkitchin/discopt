@@ -24,6 +24,7 @@ import sys
 import textwrap
 
 import pytest
+from conftest import PYTHON_ROUTES_PRELUDE
 
 pytest.importorskip("pounce")
 
@@ -34,8 +35,10 @@ pytest.importorskip("pounce")
 TAPE_ENV: dict = {}
 # The Rust crate (#2610) takes the nonconvex models by default and has no JAX arm, so an
 # opt-out is asked for on the route that reads it.
-# The Python routes in a child process: deterministic= steps the crate aside.
-PYTHON_ROUTE = {"DISCOPT_DETERMINISTIC": "1"}
+# The Python routes in a child process: ``_run`` reads this key and puts
+# ``PYTHON_ROUTES_PRELUDE`` in front of the script (no switch of the environment steps the
+# crate aside since #2972 made it honour ``deterministic``).
+PYTHON_ROUTE = {"_PYTHON_ROUTES": "1"}
 JAX_ENV = {"DISCOPT_NLP_EVAL": "jax", "DISCOPT_SEPGRAD": "jax", **PYTHON_ROUTE}
 
 # The plan asks for "a set spanning all 10 ProblemClass values". The original
@@ -143,6 +146,8 @@ def _run(body: str, env_extra: dict) -> dict:
     env = dict(os.environ)
     env.update(env_extra)
     src = SCRIPT.format(body=textwrap.dedent(body).strip())
+    if env.pop("_PYTHON_ROUTES", None) == "1":
+        src = PYTHON_ROUTES_PRELUDE + src
     out = subprocess.run(
         [sys.executable, "-c", src], capture_output=True, text=True, env=env, timeout=600
     )

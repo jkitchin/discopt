@@ -841,9 +841,6 @@ def test_a_condition_is_met_as_it_is_written():
         ("gdp_method", "simplex"),
         ("gdp_method", "binary_multiplication"),
         ("gdp_method", "loa"),
-        ("deterministic", True),
-        ("lazy_constraints", lambda ctx, model: []),
-        ("incumbent_callback", lambda ctx, model, sol: True),
         ("cut_callback", lambda ctx, model: []),
         ("solution_pool", True),
         ("solution_pool_capacity", 5),
@@ -860,7 +857,17 @@ def test_an_option_the_crate_lacks_keeps_the_other_routes(option, value):
     assert S._crate_declines({"time_limit": 5.0, "max_nodes": 7}) is None
 
 
-@pytest.mark.parametrize("option, value", [("threads", 2), ("sensitivity", True)])
+@pytest.mark.parametrize(
+    "option, value",
+    [
+        ("threads", 2),
+        ("sensitivity", True),
+        ("deterministic", True),
+        # Asked only of the classes in ``_CRATE_TREES`` (``_solve_by_crate``).
+        ("lazy_constraints", lambda ctx, model: []),
+        ("incumbent_callback", lambda ctx, model, sol: True),
+    ],
+)
 def test_an_option_the_crate_honours_is_passed_to_it(option, value):
     assert S._crate_declines({option: value, "time_limit": 5.0}) is None
 
@@ -870,7 +877,6 @@ def test_an_option_the_crate_honours_is_passed_to_it(option, value):
     "options",
     [
         {"cut_callback": lambda ctx, model: []},
-        {"deterministic": True},
         {"tuning": SolverTuning()},
     ],
     ids=lambda o: next(iter(o)),
@@ -878,6 +884,16 @@ def test_an_option_the_crate_honours_is_passed_to_it(option, value):
 def test_such_a_solve_does_not_ask_the_crate(crate, build, options):
     r = build().solve(time_limit=30, **options)
     assert crate == [] and not of_the_crate(r)
+    assert r.objective == pytest.approx({_milp: -12.0, _nonconvex: -9.0}[build], abs=1e-4)
+
+
+@needs_crate
+@pytest.mark.parametrize("build", [_milp, _nonconvex])
+def test_a_deterministic_solve_is_the_crate_s(crate, build):
+    """#2610: the crate honours ``deterministic``, so such a solve stays on it."""
+    assert S._crate_declines({"deterministic": True}) is None
+    r = build().solve(time_limit=30, deterministic=True)
+    assert crate and of_the_crate(r)
     assert r.objective == pytest.approx({_milp: -12.0, _nonconvex: -9.0}[build], abs=1e-4)
 
 

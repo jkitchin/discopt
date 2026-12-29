@@ -920,7 +920,8 @@ fn by_lp(model: &ModelRepr, terms: &[(usize, f64)], deadline: Option<Instant>) -
     w.model.objective_sense = ObjectiveSense::Maximize;
     let left = deadline.map_or(LP_TIME, |d| d.saturating_duration_since(Instant::now()));
     let opts = SolveOptions {
-        time_limit: Some(left.min(LP_TIME)),
+        // A cap (role 2): under `determine` the LP ends on its pivots.
+        time_limit: Some(discopt_core::clock::budget(left.min(LP_TIME))),
         ..SolveOptions::default()
     };
     let bound = crate::solve(&w.model, &opts).ok().and_then(|s| s.bound);

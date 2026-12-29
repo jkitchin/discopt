@@ -387,6 +387,15 @@ fn fbbt_row(
                 new_hi = (new_hi + slack).floor();
             }
         }
+        // A bound past the sentinel on a side that is open says nothing: compared with
+        // `hi = INF` as if that were a number, it proved the box empty. The slack of
+        // `1e8 x <= 1` at `x = -1e13` is 1e21.
+        if new_lo >= INF && hi[k] >= INF {
+            new_lo = -INF;
+        }
+        if new_hi <= -INF && lo[k] <= -INF {
+            new_hi = INF;
+        }
         if new_lo > lo[k] + tol {
             lo[k] = new_lo;
             changed = true;
@@ -418,6 +427,31 @@ fn fbbt_row(
 
 #[cfg(test)]
 mod tests {
+
+    /// The slack of `1e8 x0 <= 1` at `x0 = -1e13` is 1e21, past the sentinel for "no
+    /// bound": the box is not empty, and the slack stays open. A slack that has a bound
+    /// is still cut by the same row.
+    #[test]
+    fn an_open_column_takes_a_value_past_the_sentinel() {
+        use super::super::sparse::SparseCols;
+        for sign in [1.0, -1.0] {
+            let sp = SparseCols::from_dense(&[sign * 1e8, sign], 1, 2);
+            let run = |hi: f64| {
+                let (lo, up) = ([-1e13, 0.0], [-1e13, hi]);
+                tighten_bounds_csc(&sp, 1, 2, &lo, &up, &[sign], &[false; 2], 1e-9)
+            };
+            let open = run(INF);
+            assert!(!open.infeasible);
+            assert_eq!((open.l[1], open.u[1]), (0.0, INF));
+            assert!(run(1e19).infeasible);
+            // The same slack below zero: `1e8 x0 - s = 1` with `s <= 0`.
+            let sp = SparseCols::from_dense(&[sign * 1e8, -sign], 1, 2);
+            let (lo, up) = ([-1e13, -INF], [-1e13, 0.0]);
+            let r = tighten_bounds_csc(&sp, 1, 2, &lo, &up, &[sign], &[false; 2], 1e-9);
+            assert!(!r.infeasible);
+            assert_eq!((r.l[1], r.u[1]), (-INF, 0.0));
+        }
+    }
 
     /// p0548 (2026-12-07): an integer bound derived through a tiny coefficient keeps
     /// every value whose row residual is within the feasibility tolerance. The row

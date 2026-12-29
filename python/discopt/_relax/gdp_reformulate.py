@@ -677,6 +677,10 @@ def _reformulate_gdp_body(
             if _bm:
                 _warn_user_m_ignored(c, method)
             new_model._constraints.extend(new_cons)
+        elif isinstance(c, _DisjunctiveConstraint) and _needs_pair_row(
+            c, new_model, lp_data if auto_advice.get(ci, method) == "mbigm" else None
+        ):
+            new_model._constraints.append(_pair_row(c))
         elif isinstance(c, _DisjunctiveConstraint):
             # A per-disjunction ``method`` override (set e.g. by Model.if_else)
             # takes precedence over the solver-wide method / auto advice.
@@ -1344,6 +1348,57 @@ def _big_m_unavailable(constraint: Constraint, model: Model) -> bool:
     if constraint.sense in ("<=", "==") and not ok(hi):
         return True
     return constraint.sense in (">=", "==") and not ok(lo)
+
+
+def _needs_pair_row(dc: _DisjunctiveConstraint, model: Model, lp_data: Optional[tuple]) -> bool:
+    """Is ``dc`` a complementarity's ``(f == 0) or (g == 0)`` with a side that has no
+    finite big-M? Then :func:`_pair_row` is its lowering, whatever the method.
+
+    Where both sides have a big-M the selector binary stays: that is the encoding the
+    results so far are from. A side with a restricted domain is left to the lowering, which
+    refuses it with the reason.
+    """
+    if not dc._complementarity or dc._indicator_vars is not None or dc.big_m is not None:
+        return False
+    rows = [item for disjunct in dc.disjuncts for item in disjunct]
+    if any(_domain_gap(row.body, model) is not None for row in rows):
+        return False
+
+    def switched(row: Constraint) -> bool:
+        if not _big_m_unavailable(row, model):
+            return True
+        if lp_data is None:
+            return False
+        try:  # ``mbigm`` may find the bound in the other rows
+            return bool(np.isfinite(_compute_big_m_lp(row, model, lp_data)))
+        except ValueError:
+            return False
+
+    return not all(switched(row) for row in rows)
+
+
+def _pair_row(dc: _DisjunctiveConstraint) -> Constraint:
+    """``min(f, g) == 0`` for a complementarity's ``(f == 0) or (g == 0)``.
+
+    The rows ``f >= 0`` and ``g >= 0`` are in the model, so the two say the same. The row
+    needs no bound, and the Rust solver splits a node on its sides.
+    """
+    from discopt.modeling.core import minimum
+
+    def side(row: Constraint) -> Expression:
+        body = row.body  # ``operand - 0``, as ``operand == 0`` builds it
+        if isinstance(body, BinaryOp) and body.op == "-" and isinstance(body.right, Constant):
+            if not np.any(body.right.value):
+                return body.left
+        return body
+
+    ((f,), (g,)) = dc.disjuncts
+    return Constraint(
+        body=minimum(side(f), side(g)),
+        sense="==",
+        rhs=0.0,
+        name=f"_gdp_{dc.name}_min" if dc.name else None,
+    )
 
 
 #: The closed domain of each :data:`_RESTRICTED_DOMAINS` function's argument: a

@@ -61,7 +61,7 @@ def test_script_with_json_is_rejected():
 
 @pytest.mark.smoke
 @pytest.mark.skipif(not _TINY_NL.exists(), reason="minlplib_nl test corpus absent")
-def test_cli_runs_scripted_repl_solve(tmp_path, monkeypatch):
+def test_cli_runs_scripted_repl_solve(tmp_path, request):
     # What this test debugs is the spatial B&B tree, so it has to be given one.
     # ``st_miqp3`` is a convex MIQP, and since #1066 the convex auto-route
     # certifies it inside the routed master without opening a single node --
@@ -69,9 +69,9 @@ def test_cli_runs_scripted_repl_solve(tmp_path, monkeypatch):
     # fires and the scripted REPL never starts. That is a better solve, not a
     # worse one; it just leaves this test with no subject. Pin the path whose
     # tree the debugger exists to inspect rather than trusting a model to keep
-    # being slow enough to have one: DISCOPT_DETERMINISTIC=1 steps the Rust crate aside
-    # for the Python spatial tree (the crate has no clock-free mode).
-    monkeypatch.setenv("DISCOPT_DETERMINISTIC", "1")
+    # being slow enough to have one: ``python_routes`` keeps the solve on the Python
+    # spatial tree.
+    request.getfixturevalue("python_routes")
     script = tmp_path / "cmds.pdbg"
     script.write_text("info\nbreak if nodes>=1\ncontinue\nprint bound\ncontinue\n")
     err = io.StringIO()

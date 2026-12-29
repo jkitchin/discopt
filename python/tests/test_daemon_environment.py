@@ -96,42 +96,45 @@ def test_a_server_stamps_its_own_environment(monkeypatch, sock):
 _NL_MODEL = """
 import discopt.modeling as dm, sys
 m = dm.Model("p")
-x = m.continuous("x", lb=-2, ub=3)
-y = m.continuous("y", lb=-2, ub=3)
-m.minimize(x * y + dm.sin(3 * x))
-m.subject_to(x + y >= 0.5)
+x = m.continuous("x", lb=0, ub=3)
+y = m.continuous("y", lb=0, ub=3)
+m.subject_to(x + 2 * y <= 4)
+m.maximize(x + y)
 m.to_nl(sys.argv[1])
 """
 
 
+@pytest.mark.requires_highs
 def test_a_running_daemon_solves_with_the_clients_flags(monkeypatch, sock):
     """The regression: a daemon spawned without the flag, then a client with
-    ``DISCOPT_DETERMINISTIC=1``, which steps the Rust crate aside for the Python tree. The
+    ``DISCOPT_LP_ENGINE=highs``, which sends an LP to HiGHS instead of the Rust solver. The
     reply must come from a daemon (not the in-process fallback) and show the route the
-    flag asks for."""
+    flag asks for. (The flag was ``DISCOPT_SPATIAL_CRATE=0``, since removed, and then
+    ``DISCOPT_DETERMINISTIC=1``, which the crate honours since #2972.)"""
     from discopt import daemon
 
     nl = sock.parent / "p.nl"
     subprocess.run([sys.executable, "-c", _NL_MODEL, str(nl)], check=True, timeout=120)
     monkeypatch.setenv("DISCOPT_SOLVE_SOCKET", str(sock))
-    monkeypatch.delenv("DISCOPT_DETERMINISTIC", raising=False)
+    for name in ("DISCOPT_LP_ENGINE", "DISCOPT_LP_BACKEND", "DISCOPT_LP_MILP_BACKEND"):
+        monkeypatch.delenv(name, raising=False)
     routes = {}
     try:
-        for flag in (None, "1"):
+        for flag in (None, "highs"):
             if flag is not None:
-                monkeypatch.setenv("DISCOPT_DETERMINISTIC", flag)
+                monkeypatch.setenv("DISCOPT_LP_ENGINE", flag)
             reply = daemon.solve_via_daemon(str(nl), {"time_limit": 30.0}, socket_path=sock)
             assert reply is not None and reply.get("ok"), reply  # served by a daemon
             res = reply["result"]
             assert res["status"] == "optimal"
-            assert res["objective"] == pytest.approx(-5.720585, abs=1e-5)
+            assert res["objective"] == pytest.approx(3.5, abs=1e-6)
             routes[flag] = res["algorithm_route"]
             assert core.ping(sock)["version"] == core.current_version()
     finally:
         daemon.stop_daemon(sock)
     assert len(routes) == 2
-    assert routes[None].startswith("rust-spatial")  # the crate, by default
-    assert not routes["1"].startswith("rust-spatial")  # the flag was honoured
+    assert routes[None].startswith("rust-lp"), routes  # the crate, by default
+    assert routes["highs"].startswith("highs-lp"), routes  # the flag was honoured
 
 
 # ── a stale request is refused, and the client respawns ──────────────────────

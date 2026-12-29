@@ -30,11 +30,15 @@ def _chain_model() -> dm.Model:
 
 @pytest.mark.slow
 @pytest.mark.correctness
-def test_nous1_certifies(monkeypatch):
+@pytest.mark.requires_rust_solver
+def test_nous1_certifies():
     """The issue's probe: OFF ends at the time limit (bound ~1.21 after ~64k nodes
-    at 120 s); ON (the default) certifies in ~12k nodes, ~33 s on a dev machine."""
+    at 120 s); ON (the default) certifies in ~12k nodes, ~33 s on a dev machine.
+
+    The default is the Rust solver since #2610, which answers it. Measured 2026-12-28,
+    one core: 3,080 nodes in 8.8 s."""
     r = dm.from_nl(str(NOUS1)).solve(time_limit=150, gap_tolerance=1e-4)
-    assert r.solver_stats["tree/spatial_score_picks"] > 0
+    assert "rust-spatial" in r.algorithm_route, r.algorithm_route
     assert r.bound <= NOUS1_OPT + 1e-6
     assert r.status == "optimal" and r.gap_certified
     assert r.objective == pytest.approx(NOUS1_OPT, rel=1e-4)

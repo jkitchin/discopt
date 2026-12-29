@@ -45,14 +45,16 @@ The crate steps aside (`_crate_declines`, `_crate_class_of`) when
 
 - an option outside `_CRATE_HONOURS` differs from its default. The crate honours
   `time_limit`, `gap_tolerance`, `abs_gap_tolerance`, `max_nodes`, `initial_point`,
-  `warm_start`, `debug`, `threads`, `sensitivity` and `node_callback` (for the classes with a
-  tree, `_CRATE_TREES`: `linear`, `convex`, `logic`, `spatial`). A `gdp_method` of
-  `_CRATE_GDP_METHODS` (`"big-m"`, `"hull"`, `"mbigm"`, `"auto"`) writes the rows of the
-  `logic` class and changes nothing for a model without declared logic. Any other option
-  (`deterministic`, whose tree the crate cannot make independent of the clock, `solver=`,
-  `nlp_bb`, `decomposition`, any other `gdp_method`, `highs_options`, `milp_backend`, a
-  callback other than `node_callback`, `solution_pool`, a knob of the spatial tree, ...)
-  belongs to a Python route;
+  `warm_start`, `debug`, `threads`, `deterministic` (the crate's own option of that name:
+  every share of the time becomes a count, and every tree is serial), `sensitivity`, and
+  `node_callback`, `incumbent_callback` and `lazy_constraints` (for the classes with a tree,
+  `_CRATE_TREES`: `linear`, `convex`, `logic`, `spatial`; `lazy_constraints` alone on a MILP
+  goes to `_solve_milp_lazy_native`, which is on the same engine and repairs the points it
+  breaks). A `gdp_method` of `_CRATE_GDP_METHODS` (`"big-m"`, `"hull"`, `"mbigm"`, `"auto"`)
+  writes the rows of the `logic` class and changes nothing for a model without declared
+  logic. Any other option (`solver=`, `nlp_bb`, `decomposition`, any other `gdp_method`,
+  `highs_options`, `milp_backend`, `cut_callback`, `solution_pool`, a knob of the spatial
+  tree, ...) belongs to a Python route;
 - a `SolverTuning` of the caller is in scope;
 - the model has no objective, a row lowered with `gdp_method="simplex"`, a complementarity
   pair kept native, or a node with no Rust form (`dm.custom`, `dm.external`). A model with a
@@ -76,6 +78,27 @@ leaves out the Shor certificate, presolve-apply and the recentring before the cr
 model open, the engine below calls the callback too, with `node_count` from the start and values in the sense
 of the model, as every engine gives them to it (`_tell_node_callback` for the two search loops in Python). Its time
 counts as the solve's: only a debugger holds the clock (`clock::holdable`).
+
+`incumbent_callback` and `lazy_constraints` say which points are solutions (`on_point`, `src/verdict.rs` of the
+crate). The search begins as it is without them, and they are asked about each point that would be the best
+one, so a callback that keeps every point leaves the search as it is. After a row the model has one more
+constraint, and the search begins anew from the best point that was kept, with its bound. After a refusal
+without a row that would not do: the crate leaves out points that are as good as another one (symmetries,
+bounds from the objective alone, points found beside the search), and the other one was just refused. From
+then on it uses only methods that leave out no point (`every_point` in `src/lib.rs`), and they ask before a point
+counts (`SolveOptions::judge`). **A new method of the crate that may drop an equally good solution must not be
+called from there.** A linear model with rows is searched that way from the start: the rows go into the tree.
+The MILP engine takes the refused values of the integers out by a row or a split (`take_out` in `milp_driver.rs`).
+If the model has continuous variables, others of their values were not asked about: the bound stays open at
+that node, and the result is `feasible` unless a point as good is kept (`rust/left_out`). The spatial tree
+splits the integers of a refused point first, and gives that choice of them a few nodes more before it
+closes it so (`Judged` in `spatial_solve.rs`): what the caller has against a point is often in its integers, and
+no split of the other variables would end then. The Python tree leaves out the same or more, so it is not
+asked after that. `solver_stats["rust/refused_points"]` counts the refusals. Rows of `lazy_constraints` that the
+point keeps refuse it as well, as on every engine, but no bound better than its value is proven then
+(`Verdict::Doubt`).
+A callback that raises ends the solve with `FeasibilityCallbackError`. LPs and continuous convex models
+with one of the two go to Subtree A (#1500).
 
 The result is checked like one of any other route: the point on the declared model, the bound
 against its objective. `_crate_left_open` says when the engines below go on: after `unknown`; after
@@ -164,7 +187,8 @@ classify_problem(model)                                   [_relax/problem_classi
   │                                   most_fractional | least_fractional | strong), milp_cuts
   │        node_callback ─────────────► _solve_milp_simplex (HiGHS shows no nodes)
   │        lazy_constraints alone ────► LP branch-and-cut (_solve_milp_lazy_native; route "native-milp-lazy")
-  │        incumbent_callback / cut_callback, or any of the three with milp_backend="native"
+  │        incumbent_callback / cut_callback (the first only where the Rust solver of §0
+  │        steps aside), or any of the three with milp_backend="native"
   │                                   ► Subtree A (#748, #1535: no MILP engine screens them).
   │                                   nlp_bb=True + cut_callback raises.
   │

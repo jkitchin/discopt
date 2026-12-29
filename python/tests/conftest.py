@@ -59,6 +59,15 @@ def python_routes(monkeypatch):
     monkeypatch.setattr(_solver, "_crate_declines", lambda options: "a test of the Python routes")
 
 
+#: ``python_routes`` for a solve in a child process: source to put in front of its script.
+#: ``deterministic`` no longer steps the crate aside (#2972), and no switch of the
+#: environment does.
+PYTHON_ROUTES_PRELUDE = (
+    "import discopt.solver as _S\n"
+    "_S._crate_declines = lambda options: 'a test of the Python routes'\n"
+)
+
+
 @pytest.fixture
 def heterogeneous_array_bounds():
     """Shared fixture for the X-2 "variable block treated as a scalar" class (#413).

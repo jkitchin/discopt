@@ -11,8 +11,10 @@ verified on the declared model either way.
 
 from __future__ import annotations
 
+import ast
 import json
 import os
+import pathlib
 import subprocess
 import sys
 import time
@@ -316,3 +318,48 @@ def test_concurrent_dive_declines_without_threads(monkeypatch):
     monkeypatch.setattr(LD.threading.Thread, "start", refuse)
     monkeypatch.setenv("DISCOPT_LP_DIVE_PROCESS", "0")
     assert solver._start_concurrent_lp_dive(_model(), 20.0, time.perf_counter()) is None
+
+
+def test_persistent_lp_is_used_only_where_its_verdict_proves_nothing():
+    """``PersistentLp``'s ``infeasible`` skips the exact Farkas check, so it may steer a
+    heuristic but never fathom a node or certify a model. A new user must take its
+    verdicts from another entry, or give this one a certificate first.
+
+    The Dantzig-Wolfe master does the latter: its ``infeasible`` only supplies a ray, and a
+    node is closed when the safe Lagrangian bound at that ray is positive
+    (``test_2793_dantzig_wolfe.py::test_a_false_infeasible_master_certifies_nothing``).
+
+    The tangent-plane solve gives up on any status but ``optimal``, and takes only the
+    weights of a combination from the LP: ``combined_bound`` is valid for any weights
+    (``test_2893_open_bounds.py::test_combined_bound_is_valid_for_any_weights``).
+
+    The root sweep of the spatial tree (``root_tighten.rs``) gives up on any status but
+    ``optimal`` too, and a side moves only to what ``obbt_sweep::certified_probe`` proves
+    from the duals, the bound that the sweep without this engine has."""
+    pkg = pathlib.Path(LD.__file__).resolve().parent
+    files = [p for p in pkg.rglob("*.py") if "__pycache__" not in p.parts]
+    users = set()
+    for path in files:
+        source = path.read_text(encoding="utf-8")
+        if "PersistentLp" not in source:  # parsing all files neared the CI time budget
+            continue
+        for node in ast.walk(ast.parse(source)):
+            names = [getattr(node, "id", None), getattr(node, "attr", None)]
+            if isinstance(node, ast.ImportFrom):
+                names += [a.name for a in node.names]
+            if isinstance(node, ast.Constant):  # getattr(_rust, "PersistentLp")
+                names.append(node.value)
+            if any(isinstance(n, str) and n == "PersistentLp" for n in names):
+                users.add(path.relative_to(pkg).as_posix())
+    assert len(files) > 100
+    assert users == {
+        "_lp_dive.py",
+        "decomposition/dantzig_wolfe/master.py",
+        "solvers/convex_cutting_plane.py",
+    }, users
+    crates = pkg.parents[1] / "crates"
+    rs = [p for p in crates.rglob("*.rs") if "target" not in p.parts]
+    if rs:  # a source checkout
+        users = {p.name for p in rs if "PersistentLp" in p.read_text(encoding="utf-8")}
+        engine = {"persistent.rs", "mod.rs", "persistent_lp.rs", "lib.rs"}
+        assert users == engine | {"root_tighten.rs"}

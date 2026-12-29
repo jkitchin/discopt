@@ -7,6 +7,13 @@
 //! [`Instant`] is the solver's own time: it stands still while a debugger [`hold`]s the
 //! search (#2933). A search weighs its work against the time it took, so time spent at a
 //! prompt would otherwise make it another search.
+//!
+//! A clock answers one of two questions (#912). The caller's time limit says when to stop
+//! (role 1). A share of it, or a number of seconds given to one stage, says how much work
+//! that stage does (role 2), and makes the answer a function of how fast the machine is that
+//! minute. Under [`determine`] every role-2 budget asks [`budget`] or [`stage_end`], which
+//! give the time to the role-1 deadline instead: each stage then ends on its own work cap,
+//! or at the caller's limit, and two runs that the limit does not stop do the same work.
 
 use std::cell::{Cell, RefCell};
 use std::ops::{Add, AddAssign, Sub};
@@ -17,6 +24,10 @@ use std::time::Duration;
 thread_local! {
     /// Nanoseconds for which this solve was held, shared by its threads.
     static HELD: RefCell<Option<Arc<AtomicU64>>> = const { RefCell::new(None) };
+    /// [`hasten`]: since when, and how many times faster than the wall, time runs here.
+    static HASTE: Cell<Option<(std::time::Instant, f64)>> = const { Cell::new(None) };
+    /// [`determine`]: the caller's time, or `None` where the search is not deterministic.
+    static ROLE1: Cell<Option<Role1>> = const { Cell::new(None) };
 }
 
 fn held() -> Duration {
@@ -33,7 +44,11 @@ pub struct Instant(std::time::Instant);
 impl Instant {
     /// This moment.
     pub fn now() -> Self {
-        let now = std::time::Instant::now();
+        let mut now = std::time::Instant::now();
+        if let Some((since, times)) = HASTE.get() {
+            let gone = now.saturating_duration_since(since).mul_f64(times);
+            now = since.checked_add(gone).unwrap_or(now);
+        }
         Instant(now.checked_sub(held()).unwrap_or(now))
     }
 
@@ -142,7 +157,7 @@ pub fn over(deadline: Option<Instant>) -> bool {
 
 /// Whether the flag this thread watches is, or was, raised.
 pub fn raised() -> bool {
-    if SEEN.get() {
+    if SEEN.get() || stopped() {
         return true;
     }
     let up = FLAG.with_borrow(|f| f.as_ref().is_some_and(|f| f.load(Ordering::Relaxed)));
@@ -152,22 +167,171 @@ pub fn raised() -> bool {
     up
 }
 
-/// The flag this thread watches and its [`Holdable`] time, for a thread it starts.
+thread_local! {
+    /// Whether [`stop`] was called, `None` where nobody has said [`stoppable`]. Shared by the
+    /// threads of a solve.
+    static STOP: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+
+/// Ends what [`stoppable`] began.
+#[must_use = "a stop is heard only while this lives"]
+pub struct Stoppable(Option<Arc<AtomicBool>>);
+
+/// Let what the searches of this thread, and of those it starts, call back end them with
+/// [`stop`]. It is apart from the flag of [`watch`], which is the caller's: that one is raised for good, and a search that is
+/// begun anew after a stop would take it back.
+pub fn stoppable() -> Stoppable {
+    Stoppable(STOP.replace(Some(Arc::default())))
+}
+
+impl Drop for Stoppable {
+    fn drop(&mut self) {
+        STOP.set(self.0.take());
+    }
+}
+
+/// End the searches that are [`stoppable`] here, as a raised flag does.
+pub fn stop() {
+    STOP.with_borrow(|s| {
+        if let Some(s) = s {
+            s.store(true, Ordering::Relaxed);
+        }
+    });
+}
+
+/// Whether [`stop`] was called.
+pub fn stopped() -> bool {
+    STOP.with_borrow(|s| s.as_ref().is_some_and(|s| s.load(Ordering::Relaxed)))
+}
+
+/// The flag this thread watches, its [`Holdable`] time, whether it is [`stopped`], how fast
+/// its time runs ([`hasten`]) and whether the search is deterministic ([`determine`]), for a
+/// thread it starts.
 #[derive(Clone, Debug)]
-pub struct Watched(Option<Arc<AtomicBool>>, Option<Arc<AtomicU64>>);
+pub struct Watched {
+    flag: Option<Arc<AtomicBool>>,
+    held: Option<Arc<AtomicU64>>,
+    stop: Option<Arc<AtomicBool>>,
+    haste: Option<(std::time::Instant, f64)>,
+    role1: Option<Role1>,
+}
 
 /// What a thread started here has to [`Watched::watch`].
 pub fn watched() -> Watched {
-    Watched(
-        FLAG.with_borrow(Clone::clone),
-        HELD.with_borrow(Clone::clone),
-    )
+    Watched {
+        flag: FLAG.with_borrow(Clone::clone),
+        held: HELD.with_borrow(Clone::clone),
+        stop: STOP.with_borrow(Clone::clone),
+        haste: HASTE.get(),
+        role1: ROLE1.get(),
+    }
 }
 
+/// Ends what [`Watched::watch`] began: the time of the thread as it was before.
+#[must_use = "the time is shared only while this lives"]
+pub struct Timed(
+    #[allow(dead_code)] Holdable,
+    #[allow(dead_code)] Hastened,
+    #[allow(dead_code)] Determined,
+);
+
 impl Watched {
-    /// [`watch`] the same flag on this thread, in the same time.
-    pub fn watch(self) -> (Watch, Holdable) {
-        (watch(self.0), Holdable(HELD.replace(self.1)))
+    /// [`watch`] the same flag on this thread, in the same time and with the same [`stop`].
+    pub fn watch(self) -> (Watch, Timed, Stoppable) {
+        let time = Timed(
+            Holdable(HELD.replace(self.held)),
+            Hastened(HASTE.replace(self.haste)),
+            Determined(ROLE1.replace(self.role1)),
+        );
+        (watch(self.flag), time, Stoppable(STOP.replace(self.stop)))
+    }
+}
+
+/// Ends what [`hasten`] began.
+#[must_use = "time runs faster only while this lives"]
+pub struct Hastened(Option<(std::time::Instant, f64)>);
+
+impl Drop for Hastened {
+    fn drop(&mut self) {
+        HASTE.set(self.0.take());
+    }
+}
+
+/// Make the solver's time on this thread, and on those it starts, run `times` as fast as the
+/// wall from now on: a machine that slow, for a test of what depends on the clock. A deadline
+/// comes as much sooner. A hook for tests, not an option of a search.
+#[doc(hidden)]
+pub fn hasten(times: f64) -> Hastened {
+    assert!(times.is_finite() && times > 0.0, "time runs forward");
+    Hastened(HASTE.replace(Some((std::time::Instant::now(), times))))
+}
+
+/// The caller's own time of a deterministic search (role 1).
+#[derive(Clone, Copy, Debug)]
+struct Role1 {
+    /// When it ends, `None` for never.
+    deadline: Option<Instant>,
+    /// How long it is.
+    limit: Option<Duration>,
+}
+
+/// Ends what [`determine`] began.
+#[must_use = "the search is deterministic only while this lives"]
+pub struct Determined(Option<Role1>);
+
+impl Drop for Determined {
+    fn drop(&mut self) {
+        ROLE1.set(self.0.take());
+    }
+}
+
+/// Make the search on this thread, and on those it starts, deterministic when `on`, with
+/// `limit` the caller's own time (role 1), from now: [`budget`] and [`stage_end`] then give
+/// the time to its end. A search that is deterministic already stays so, with the time it
+/// had: what a nested solve is given may be a share of it, and that share is role 2.
+pub fn determine(on: bool, limit: Option<Duration>) -> Determined {
+    let was = ROLE1.get();
+    let deadline = limit.and_then(|t| Instant::now().checked_add(t));
+    Determined(match was {
+        Some(_) => ROLE1.replace(was),
+        None if on => ROLE1.replace(Some(Role1 { deadline, limit })),
+        None => ROLE1.replace(None),
+    })
+}
+
+/// The caller's time limit of a deterministic search, `None` without one or where the search
+/// is not deterministic.
+pub fn limit() -> Option<Duration> {
+    ROLE1.get().and_then(|r| r.limit)
+}
+
+/// Whether the search here is deterministic ([`determine`]).
+pub fn is_deterministic() -> bool {
+    ROLE1.get().is_some()
+}
+
+/// The longest time a deterministic search without a deadline gives a stage: about 34 years,
+/// which no clock it is added to runs past.
+pub const UNLIMITED: Duration = Duration::from_secs(1 << 30);
+
+/// A role-2 budget of `time`: that time, or under [`determine`] the time left to the
+/// caller's deadline ([`UNLIMITED`] without one). The stage then ends on its own work cap.
+pub fn budget(time: Duration) -> Duration {
+    match ROLE1.get() {
+        None => time,
+        Some(r) => match r.deadline {
+            None => UNLIMITED,
+            Some(d) => d.saturating_duration_since(Instant::now()),
+        },
+    }
+}
+
+/// A role-2 end of a stage: `end`, or under [`determine`] the caller's deadline, and without
+/// one a time no search reaches ([`UNLIMITED`] from now).
+pub fn stage_end(end: Instant) -> Instant {
+    match ROLE1.get() {
+        None => end,
+        Some(r) => r.deadline.unwrap_or_else(|| Instant::now() + UNLIMITED),
     }
 }
 
@@ -242,6 +406,76 @@ impl Drop for Telling {
 mod tests {
     use super::*;
 
+    /// #2610: a deterministic search keeps the caller's time through nested solves, and its
+    /// role-2 budgets are the time to that deadline.
+    #[test]
+    fn determine_nests_and_restores() {
+        let hour = Duration::from_secs(3600);
+        assert!(!is_deterministic() && limit().is_none());
+        assert_eq!(budget(Duration::from_secs(2)), Duration::from_secs(2));
+        let end = Instant::now() + Duration::from_secs(7);
+        assert_eq!(stage_end(end), end);
+        {
+            let _off = determine(false, Some(hour));
+            assert!(!is_deterministic(), "off is off");
+        }
+        {
+            let _outer = determine(true, Some(hour));
+            assert!(is_deterministic() && limit() == Some(hour));
+            let left = budget(Duration::from_secs(2));
+            assert!(left > hour - Duration::from_secs(60) && left <= hour);
+            assert!(stage_end(end) > end + Duration::from_secs(3000));
+            {
+                // A nested solve given a share of the time does not shorten the caller's.
+                let _inner = determine(true, Some(Duration::from_secs(1)));
+                assert_eq!(limit(), Some(hour));
+                let _off = determine(false, None);
+                assert_eq!(limit(), Some(hour));
+            }
+            assert_eq!(limit(), Some(hour));
+        }
+        assert!(!is_deterministic());
+        {
+            let _none = determine(true, None);
+            assert!(is_deterministic() && limit().is_none());
+            assert_eq!(budget(Duration::from_secs(2)), UNLIMITED);
+            let far = stage_end(end);
+            assert!(far.duration_since(end) > UNLIMITED - Duration::from_secs(60));
+        }
+        assert!(!is_deterministic());
+        assert_eq!(budget(Duration::from_secs(2)), Duration::from_secs(2));
+    }
+
+    /// #2610: [`hasten`] makes the solver's time run faster, here and on a thread started
+    /// here, which also searches deterministically when this one does.
+    #[test]
+    fn hasten_and_determine_reach_a_thread() {
+        let nap = Duration::from_millis(30);
+        let (start, wall) = (Instant::now(), std::time::Instant::now());
+        let fast = hasten(50.0);
+        std::thread::sleep(nap);
+        assert!(start.elapsed() >= nap * 40, "{:?}", start.elapsed());
+        let _det = determine(true, Some(Duration::from_secs(10)));
+        let same = watched();
+        let there = std::thread::spawn(move || {
+            let _same = same.watch();
+            let since = Instant::now();
+            std::thread::sleep(nap);
+            (since.elapsed(), is_deterministic(), limit())
+        });
+        let (gone, det, lim) = there.join().unwrap();
+        assert!(gone >= nap * 40, "{gone:?}");
+        assert!(det && lim == Some(Duration::from_secs(10)));
+        // A thread not given this one's time has its own.
+        let other = std::thread::spawn(is_deterministic).join().unwrap();
+        assert!(!other);
+        drop(fast);
+        let (since, wall2) = (Instant::now(), std::time::Instant::now());
+        std::thread::sleep(nap);
+        assert!(since.elapsed() < wall2.elapsed() + nap, "back to the wall");
+        assert!(wall.elapsed() >= nap * 2);
+    }
+
     #[test]
     fn held_time_does_not_pass() {
         let nap = Duration::from_millis(40);
@@ -284,5 +518,38 @@ mod tests {
         assert!(std::thread::spawn(move || !past(far)).join().unwrap());
         drop(outer);
         assert!(!past(far) && !over(None) && over(Some(Instant::now())));
+    }
+
+    #[test]
+    fn a_stop_is_heard_by_all_threads_of_a_solve() {
+        stop(); // nobody is stoppable here
+        assert!(!stopped() && !over(None));
+        let whole = stoppable();
+        let (first, second) = (watched(), watched());
+        let there = std::thread::spawn(move || {
+            let _same = first.watch();
+            let before = over(None);
+            stop();
+            (before, over(None))
+        });
+        assert_eq!(there.join().unwrap(), (false, true));
+        assert!(
+            stopped() && over(None),
+            "a thread that it started has stopped it"
+        );
+        let there = std::thread::spawn(move || {
+            let same = second.watch();
+            let heard = over(None);
+            drop(same);
+            (heard, over(None))
+        });
+        assert_eq!(there.join().unwrap(), (true, false));
+        {
+            let _anew = stoppable();
+            assert!(!over(None), "the next search begins anew");
+        }
+        assert!(over(None));
+        drop(whole);
+        assert!(!over(None));
     }
 }

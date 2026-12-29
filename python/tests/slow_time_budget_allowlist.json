@@ -46,6 +46,5 @@
 "python/tests/test_disjunctive_config_bound.py::test_ex1252_spatial_recursion_clears_721_bar": 170.97,
 "python/tests/test_factorable_reform.py::test_r4_flag_on_unpins_pinned_product": 47.63,
 "python/tests/test_integer_multilinear_reform.py::test_ex1252_multilinear_reform_sound_and_lifts_bound": 200.03,
-"python/tests/test_integer_multilinear_reform.py::test_ex1252_short_budget_declines_reform_no_regression": 52.08,
 "python/tests/test_issue_1970_spatial_branching.py::test_nous1_certifies": 63.79
 }

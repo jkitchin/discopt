@@ -60,6 +60,7 @@ use crate::expr::{
 };
 use crate::lp::roundoff::{two_prod, two_sum, Sum};
 use crate::presolve::fbbt::{forward_propagate_counted, reduce_count_table, FwdScratch, Interval};
+use std::sync::Arc;
 
 /// The LP layer's infinity.
 const LP_INF: f64 = 1e20;
@@ -94,6 +95,52 @@ pub struct CheckedPoint {
     pub excess: f64,
 }
 
+/// How to work out columns of a model that others determine: of a point with one value per
+/// column, the same point with those at the values that the others give them.
+///
+/// A share `r = x / t` is a column with a row `r t = x`. At `t = 1e-7` that row holds within the
+/// tolerances for every `r`, and at `t = 0` exactly, where the model that `r` was written for has
+/// no value.
+#[derive(Clone)]
+pub struct Completion {
+    by: Arc<Completes>,
+    zeros: Vec<(usize, usize)>,
+}
+
+type Completes = dyn Fn(&[f64]) -> Vec<f64> + Send + Sync;
+
+impl Completion {
+    /// By `f`, whose answers are as long as what it gets. NaN where a column has no value:
+    /// such a point is none of the model.
+    pub fn new(f: impl Fn(&[f64]) -> Vec<f64> + Send + Sync + 'static) -> Self {
+        Completion {
+            by: Arc::new(f),
+            zeros: Vec::new(),
+        }
+    }
+
+    /// With the pairs `(x, r)` of columns, neither of them negative, for which `r` is 0
+    /// wherever `x` is. The rows need not say so: `r t = x` leaves `r` free at `t = 0`.
+    pub fn with_zeros(self, zeros: Vec<(usize, usize)>) -> Self {
+        Completion { zeros, ..self }
+    }
+
+    /// By [`Self::with_zeros`].
+    pub fn zeros(&self) -> &[(usize, usize)] {
+        &self.zeros
+    }
+
+    fn of(&self, x: &[f64]) -> Vec<f64> {
+        (self.by)(x)
+    }
+}
+
+impl std::fmt::Debug for Completion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Completion")
+    }
+}
+
 /// Judges points of one model. Holds the scratch space, so checking many points
 /// allocates only the answers.
 pub struct PointCheck<'m> {
@@ -103,6 +150,8 @@ pub struct PointCheck<'m> {
     is_int: Vec<bool>,
     /// By [`PointCheck::switched`].
     switched: bool,
+    /// By [`PointCheck::completed`].
+    completion: Option<Completion>,
     /// Arena ids each root reads, ascending: the arena stores operands before
     /// their operators, so this is an evaluation order. Entry 0 is the objective.
     order: Vec<Vec<usize>>,
@@ -349,6 +398,7 @@ impl<'m> PointCheck<'m> {
             ub,
             is_int,
             switched: false,
+            completion: None,
             order,
             column,
             val: vec![0.0; n_nodes],
@@ -371,6 +421,12 @@ impl<'m> PointCheck<'m> {
     /// without.
     pub fn switched(mut self, on: bool) -> Self {
         self.switched = on;
+        self
+    }
+
+    /// Judge each point with the columns that `by` gives it.
+    pub fn completed(mut self, by: Option<Completion>) -> Self {
+        self.completion = by;
         self
     }
 
@@ -402,7 +458,7 @@ impl<'m> PointCheck<'m> {
     }
 
     /// The box `lo..hi` with the integers' ends whole.
-    fn ends(&self, lo: &[f64], hi: &[f64]) -> Vec<(f64, f64)> {
+    pub(super) fn ends(&self, lo: &[f64], hi: &[f64]) -> Vec<(f64, f64)> {
         // An integer's own box may stop short of it by a rounding.
         let ends = |j: usize| match self.is_int[j] {
             true => ((lo[j] - INT_TOL).ceil(), (hi[j] + INT_TOL).floor()),
@@ -1252,6 +1308,14 @@ impl<'m> PointCheck<'m> {
             return Err(format!("the point has {} of {n} values", x.len()));
         }
         let mut x = x[..n].to_vec();
+        if let Some(completion) = &self.completion {
+            for (v, _) in x.iter_mut().zip(&self.is_int).filter(|e| *e.1) {
+                if (*v - v.round()).abs() <= INT_TOL {
+                    *v = v.round();
+                }
+            }
+            x = completion.of(&x);
+        }
         let mut excess = 0.0f64;
         for (j, v) in x.iter_mut().enumerate() {
             let (l, u) = (self.lb[j], self.ub[j]);
