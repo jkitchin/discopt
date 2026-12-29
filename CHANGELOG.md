@@ -172,6 +172,21 @@ The release procedure that produces these entries is documented in
 
 ### Changed
 
+- **`node_callback` no longer takes a model away from the Rust solver (#2610).** It sent the model to the older
+  engines: a nonconvex one to the search in Python, a linear one to the MILP engine without its presolve. Now it
+  watches the Rust solver's own search, for linear models, convex ones with integers, declared logic and
+  nonconvex models, and also with `solver="rust"`, which refused it. That search is the same with the callback as
+  without. A few steps before it, such as taking out columns, are still left out with a callback. It is called after each
+  node instead of each batch, and what it gets is for the model as declared, whatever form of it is searched. **For a
+  maximum, `node_callback` now gets `incumbent_obj` and `node_bound` with the sign of the objective on every engine**, like
+  `best_bound`; the searches in Python gave them with the opposite sign. A `UserWarning` says so if a solve ends without a node to report. `solver="bb"`
+  still runs the older engines.
+- **`threads` and `gdp_method` no longer take a model away from the Rust solver (#2610).** `solve(threads=2)`,
+  and `gdp_method="hull"`, `"mbigm"` or `"auto"`, sent the model to the older engines, which do not read
+  `threads` at all. Now the Rust solver takes both: `threads` above 1 is the number of threads of its search of
+  a linear model and of the linear problems under a convex one, and `gdp_method` writes the rows of declared
+  logic. Without them nothing changes. A `threads` that is not a whole number of at least 0 is a `ValueError`;
+  it was ignored. `solver="bb"` still runs the older engines.
 - **More models with an "objective constraint" are solved as convex (#2921).** `min z` with `z == g(x)` and
   `g` convex was already read as `z >= g(x)`. That now also works when the objective uses several such
   variables, and when presolve has given them bounds the equality implies anyway. MINLPLib
@@ -199,6 +214,12 @@ The release procedure that produces these entries is documented in
   and 1.3 s where they took 7.9 s and 38 s, with the same optimum. `DISCOPT_LP_PRIMAL_CYCLE_STOP=0` gives the old behaviour.
 - **`DISCOPT_INTEGER_MULTILINEAR_REFORM`** (off by default) read a declared binary in `c*n*s*y` as a continuous factor, so it left the
   product with `y` as it was, and it was adopted in solves too short for it. It treats declared and implied binaries alike now.
+- **A linear model with more than 1,000 integer columns in one row could end without a point (#2610).** `min sum(x)` over
+  `sum(x) >= 1` with 1,001 binaries used up any time limit, and with 5,000 it ran for 36 s at a limit of 15 s: presolve
+  scanned the row for every pair of columns to see that a domination tightens nothing. It reads that off the sums of the
+  row now, with the same reductions, and takes 0.1 s for 5,000 columns. The pass also keeps to the time limit.
+- **A long row inside a disjunct, or a long logical formula, crashed a default solve** with a `RecursionError`:
+  the lowering for the Rust solver ran ahead of the guard for deep expressions (#1808, #2610).
 - **Convex models over variables without bounds lost their proof.** With `log`, `sqrt`, a power, `exp` or an entropy of a sum of
   such variables the optimum was found and reported as `feasible`, or the solve ran to the limit. Of 300 random models of
   this kind `Model.solve()` proves 299 in 1 s each, 189 before. A row such as `log(E) <= c` or `sqrt(E) <= c`, which is proved

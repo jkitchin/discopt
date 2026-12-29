@@ -65,14 +65,21 @@ class CallbackContext:
     elapsed_time : float
         Wall-clock seconds since solve started.
     x_relaxation : numpy.ndarray or None
-        Current node's relaxation solution (flat vector). Every route reports
+        Current node's relaxation solution (flat vector), in the variables of the
+        declared model. Every route reports
         one; the native MILP tree does not call the callback for a batch whose
         nodes produced none (all infeasible, unsettled, or stopped once their
         LP's dual objective proved them worse than the incumbent). The type
         keeps ``None`` for compatibility.
     node_bound : float or None
-        Current node's lower bound from the relaxation; present whenever
-        ``x_relaxation`` is.
+        Current node's bound from the relaxation; present whenever ``x_relaxation``
+        is.
+
+    In a ``node_callback`` every value has the sense of the model, whichever engine
+    calls it. A solve can go on in a second engine, which counts its nodes from the
+    start. ``lazy_constraints`` and ``incumbent_callback`` get ``incumbent_obj`` and
+    ``node_bound`` from the Python spatial tree in its own sense, a minimization: with
+    the opposite sign for a MAXIMIZE. ``best_bound`` has the sense of the model there too.
     """
 
     node_count: int
@@ -371,7 +378,8 @@ class NodeCutContext:
         would normally be asked to cut off.
     node_bound : float
         The node's relaxation objective, in the solver's INTERNAL (minimize)
-        sense — the same convention :attr:`CallbackContext.node_bound` uses, so
+        sense — as :attr:`CallbackContext.node_bound` in ``lazy_constraints`` and
+        ``incumbent_callback``, but not in ``node_callback`` — so
         a maximize model reports the negated value. ``incumbent_obj`` and
         ``best_bound`` are in the model's own sense.
     incumbent_obj : float or None

@@ -625,7 +625,7 @@ impl<'a> Refiner<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{Expr, Model, SolveStatus, Var};
 
@@ -651,7 +651,7 @@ mod tests {
     /// Nodes to three clusters that are alike: what is kept of the edges, less the squared
     /// sizes. The first 18 variables say which node is where. With `free`, some of the edges
     /// have no lower bound, though that matters to none.
-    fn clusters(free: bool, more: &dyn Fn(&mut Model, &[Var]) -> Expr) -> Model {
+    pub(crate) fn clusters(free: bool, more: &dyn Fn(&mut Model, &[Var]) -> Expr) -> Model {
         nodes(free, more).0
     }
 
@@ -686,7 +686,7 @@ mod tests {
         (m, x)
     }
 
-    fn plain(_: &mut Model, _: &[Var]) -> Expr {
+    pub(crate) fn plain(_: &mut Model, _: &[Var]) -> Expr {
         Expr::from(0.0)
     }
 

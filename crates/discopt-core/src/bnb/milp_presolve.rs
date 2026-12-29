@@ -110,6 +110,11 @@ const SMALL_MATRIX_VALUE: f64 = 1e-9;
 /// The integrality slack of the pairwise domination tightening
 /// ([`Work::dominated_pairs_loop`]).
 const DOM_INT_SLACK: f64 = 1e-6;
+/// Row entries that one [`Work::dominated_pairs`] pass goes over for the pairs that only the
+/// rounding of a scan decides ([`Work::worst_move_bound`]); after that they are left alone,
+/// which gives up a tightening and is sound. About 0.3 s; the pairs of one row of 200 columns
+/// stay below it. Lower in tests, above what a small random model needs.
+const DOM_TOSS_UPS: usize = if cfg!(test) { 1_000_000 } else { 25_000_000 };
 /// How far all dominations together may move a side of a row out, relative to `1 + |side|`: a
 /// tenth of the driver's row acceptance tolerance (`ROW_VERIFY_TOL`).
 const DOM_RELAX_BUDGET: f64 = 5e-7;
@@ -990,6 +995,17 @@ struct DomAct {
     /// The most that fixing one column at a finite bound moves the finite part of an
     /// activity: the largest `cmax - cmin` over the finite terms.
     swing: Vec<f64>,
+    /// Sum of `max(|cmin|, |cmax|)` over all terms and the largest of them, infinite with an
+    /// infinite term: the magnitudes [`Work::worst_move_safe`] takes its margin from.
+    mag: Vec<f64>,
+    top: Vec<f64>,
+    /// Every term is a whole number and so is every partial sum: what is read off the sums is
+    /// then what a scan of the row gives, bit for bit.
+    whole: Vec<bool>,
+    /// Whether a domination can relax the row ([`DomAct::relaxable`]), once asked for.
+    near: Vec<std::cell::Cell<Option<bool>>>,
+    /// Row entries counted toward [`DOM_TOSS_UPS`].
+    toss_ups: std::cell::Cell<usize>,
     /// A column repeated in the row: the residual's skip-every-entry rule then differs
     /// from one subtraction, so the pre-check declines.
     dup: Vec<bool>,
@@ -1000,6 +1016,9 @@ struct DomAct {
 }
 
 impl DomAct {
+    /// Sums of whole numbers below this are exact, with a factor of four to spare.
+    const EXACT: f64 = (1u64 << 51) as f64;
+
     fn new(w: &Work) -> Self {
         let m = w.rows.len();
         let mut a = DomAct {
@@ -1010,6 +1029,11 @@ impl DomAct {
             abs: vec![0.0; m],
             amax: vec![0.0; m],
             swing: vec![0.0; m],
+            mag: vec![0.0; m],
+            top: vec![0.0; m],
+            whole: vec![false; m],
+            near: vec![std::cell::Cell::new(None); m],
+            toss_ups: std::cell::Cell::new(0),
             dup: vec![false; m],
             fcoef: vec![f64::NAN; m],
             stamp: vec![usize::MAX; w.n],
@@ -1036,6 +1060,7 @@ impl DomAct {
         let (mut mni, mut mxi) = (0u32, 0u32);
         let mut dup = false;
         let mut swing = 0.0f64;
+        let (mut mag, mut top, mut whole) = (0.0f64, 0.0f64, true);
         for (&k, &a) in w.rows[r].0.iter().zip(&w.rows[r].1) {
             if self.stamp[k] == r {
                 dup = true;
@@ -1057,6 +1082,12 @@ impl DomAct {
             if cmin.is_finite() && cmax.is_finite() {
                 swing = swing.max(cmax - cmin);
             }
+            let t = cmin.abs().max(cmax.abs());
+            mag += t;
+            top = top.max(t);
+            // The fractional part of an infinite term is NaN.
+            whole &= (cmin.fract() == 0.0 || !cmin.is_finite())
+                && (cmax.fract() == 0.0 || !cmax.is_finite());
         }
         // `stamp` is keyed by row: clear it so a later rebuild of the same row sees no
         // stale mark.
@@ -1071,6 +1102,31 @@ impl DomAct {
         self.amax[r] = w.rows[r].1.iter().fold(0.0f64, |m, v| m.max(v.abs()));
         self.dup[r] = dup;
         self.swing[r] = swing;
+        self.mag[r] = mag;
+        self.top[r] = top;
+        // Three times the sum bounds every value on the way: a column's term taken out and
+        // another's put in at a bound.
+        self.whole[r] = whole && ab < Self::EXACT;
+    }
+
+    /// Whether a domination could relax row `r`: two of its coefficients, or one and the zero
+    /// of a column outside it, differ in size by no more than the tolerance and are not equal
+    /// ([`Work::dom_row_ok`]). The pass changes no coefficient, so it is found once.
+    fn relaxable(&self, w: &Work, r: usize) -> bool {
+        self.near[r].get().unwrap_or_else(|| {
+            let vals = &w.rows[r].1;
+            let near = if vals.iter().all(|a| a.abs() == vals[0].abs()) {
+                vals.first().is_some_and(|a| a.abs() <= DomIndex::EPS)
+            } else {
+                let mut a: Vec<f64> = vals.iter().map(|a| a.abs()).collect();
+                a.sort_unstable_by(f64::total_cmp);
+                // Twice the tolerance, for the rounding of the difference.
+                a[0] <= DomIndex::EPS
+                    || (a.windows(2)).any(|p| p[0] != p[1] && p[1] - p[0] <= 2.0 * DomIndex::EPS)
+            };
+            self.near[r].set(Some(near));
+            near
+        })
     }
 
     /// Rebuild the rows of column `c` after its bounds changed.
@@ -4954,7 +5010,11 @@ impl Work {
             let side = (if lo_r.is_finite() { lo_r.abs() } else { 0.0 })
                 + (if up_r.is_finite() { up_r.abs() } else { 0.0 });
             let len = self.rows[r].0.len() as f64;
-            let e = 4.0 * (len + 8.0) * f64::EPSILON * (scale + side) / a.abs();
+            let e = if act.whole[r] {
+                0.0
+            } else {
+                4.0 * (len + 8.0) * f64::EPSILON * (scale + side) / a.abs()
+            };
             if !(smn.is_finite() && smx.is_finite() && e.is_finite()) {
                 return None;
             }
@@ -4986,6 +5046,143 @@ impl Work {
             }
         }
         Some(((il, iu), (wl, wu), err))
+    }
+
+    /// Whether [`Self::worst_move_safe`] is sure to refuse to move `x_col` to `v`. With
+    /// `f = Some(x)` the other column is fixed at `x`, its coefficients in `act.fcoef`; with
+    /// `None` the answer holds for every other column, fixed at any finite bound, and for
+    /// rows that its domination has relaxed. `false` when unsure.
+    ///
+    /// That test keeps a margin of `4 (len + 2) eps` times the magnitude of the row for the
+    /// error of its sums, so a move that a row allows with nothing to spare (`x_k` to 0 in
+    /// `sum x >= 1` with `x_j = 1`) is refused, after a scan of the row. In a long row that
+    /// was the outcome of every pair: `min sum x` over `sum x >= 1` with 1,001 binaries spent
+    /// any time limit here (#2610). The sums differ from the scan's by at most `(len + 4) eps`
+    /// times the magnitude; twice that is allowed here, which the margin still covers.
+    fn worst_move_refused(
+        &self,
+        act: &DomAct,
+        idx: &DomIndex,
+        col: usize,
+        v: f64,
+        f: Option<(usize, f64)>,
+    ) -> bool {
+        idx.colvals[col].iter().any(|&(r, a)| {
+            if !self.row_alive[r] || act.dup[r] || !act.mag[r].is_finite() {
+                return false;
+            }
+            let term = |a: f64, c: usize| {
+                let (cmin, cmax) = DomAct::contrib(a, self.l[c], self.u[c]);
+                (cmin, cmax, cmin.abs().max(cmax.abs()))
+            };
+            let av = a * v;
+            let (cmin, cmax, own) = term(a, col);
+            // The ends of the activity of the others nearest to allowing the move, the least
+            // magnitude they can have, and the most that entered a sum.
+            let (mut mn, mut mx) = (act.mn[r] - cmin, act.mx[r] - cmax);
+            let mut mag = act.mag[r] - own;
+            let mut most = act.mag[r] + av.abs();
+            match f {
+                Some((f, x)) => {
+                    let af = act.fcoef[r];
+                    if !af.is_nan() {
+                        let (cmin, cmax, m) = term(af, f);
+                        let t = af * x;
+                        mn += t - cmin;
+                        mx += t - cmax;
+                        mag += t.abs() - m;
+                        most += t.abs();
+                    }
+                }
+                None => {
+                    mn += act.swing[r];
+                    mx -= act.swing[r];
+                    mag -= act.top[r];
+                    most += 2.0 * act.top[r];
+                }
+            }
+            let len = self.rows[r].0.len() as f64;
+            let err = 2.0 * (len + 8.0) * f64::EPSILON * most;
+            let mag = av.abs() + (mag - err).max(0.0);
+            let refused = |act_v: f64, side: f64| {
+                let margin = 4.0 * f64::EPSILON * (len + 2.0) * (mag + side.abs());
+                let out = if f.is_none() && self.lo[r] != self.up[r] && act.relaxable(self, r) {
+                    2.0 * DOM_RELAX_BUDGET * (1.0 + side.abs())
+                } else {
+                    0.0
+                };
+                act_v + margin - err > side + out
+            };
+            (self.up[r].is_finite() && refused(av + mx, self.up[r]))
+                || (self.lo[r].is_finite() && refused(-(av + mn), -self.lo[r]))
+        })
+    }
+
+    /// The bound that [`Self::worst_move_safe`] can still let through when the worst case
+    /// gives at most `w`, for an integer column `col` moved to its `s`-upper side: `w` rounded
+    /// down (with a slack, toward applying), or less when that move is sure to be refused.
+    /// `least` is a lower bound on what the scan finds for `w`.
+    fn worst_move_bound(
+        &self,
+        act: &DomAct,
+        idx: &DomIndex,
+        (col, s): (usize, f64),
+        (w, least): (f64, f64),
+        f: Option<(usize, f64)>,
+    ) -> f64 {
+        if !self.is_int[col] || !w.is_finite() {
+            return w;
+        }
+        let v = (w + DOM_INT_SLACK * (1.0 + w.abs())).floor();
+        let refused = self.worst_move_refused(act, idx, col, s * v, f);
+        debug_assert!(!(refused && f.is_some() && self.worst_move_safe(col, s * v, f)));
+        if !refused {
+            return v;
+        }
+        if least.floor() >= v {
+            // The scan finds `v` and no other value.
+            return -INF;
+        }
+        // The rounding of the scan decides between `v` and less.
+        if f.is_some() {
+            let seen = act.toss_ups.get();
+            if seen > DOM_TOSS_UPS {
+                return -INF;
+            }
+            let entries = idx.colvals[col].iter().map(|&(r, _)| self.rows[r].0.len());
+            act.toss_ups.set(seen + entries.sum::<usize>());
+        }
+        v - 1.0
+    }
+
+    /// [`Self::worst_move_bound`] with column `f` fixed at `x`, for a worst case `w` within `e`
+    /// of what the scan finds.
+    fn worst_move_bound_with(
+        &self,
+        act: &mut DomAct,
+        idx: &DomIndex,
+        (col, s): (usize, f64),
+        (w, e): (f64, f64),
+        (f, x): (usize, f64),
+    ) -> f64 {
+        // `col_range_approx_rows` leaves out the rows where the coefficient is noise, and the
+        // scan does not: it can then find less.
+        let noise = |&(r, a): &(usize, f64)| {
+            a.abs() <= SMALL_MATRIX_VALUE || a.abs() <= NOISE_REL * act.amax[r]
+        };
+        let least = if idx.colvals[col].iter().any(noise) {
+            -INF
+        } else {
+            w - e
+        };
+        for &(r, a) in &idx.colvals[f] {
+            act.fcoef[r] = a;
+        }
+        let out = self.worst_move_bound(act, idx, (col, s), (w + e, least), Some((f, x)));
+        for &(r, _) in &idx.colvals[f] {
+            act.fcoef[r] = f64::NAN;
+        }
+        out
     }
 
     /// Whether a domination by `sj x_j` can do no more than tighten a bound: its `sj`-upper
@@ -5029,12 +5226,29 @@ impl Work {
     fn dom_movable(&self, act: &DomAct, idx: &DomIndex, c: usize) -> [bool; 2] {
         let (mut il, mut iu, mut wl, mut wu) = (-INF, INF, -INF, INF);
         let mut out = 0.0f64;
+        // By direction (down, up): whether the worst case is a whole number in every row that
+        // limits it, whatever the other column is. The row that decides is then met with
+        // nothing to spare, and `worst_move_safe` refuses.
+        let mut fits = [self.is_int[c]; 2];
         for &(r, a) in &idx.colvals[c] {
             if !self.row_alive[r] {
                 continue;
             }
             if act.dup[r] {
                 return [true; 2];
+            }
+            // The magnitude without `c` and another column, which the margin is taken from.
+            let own = self.l[c].abs().max(self.u[c].abs());
+            let some = act.mag[r] > act.top[r] + own;
+            for (down, side) in [(a > 0.0, self.lo[r]), (a < 0.0, self.up[r])] {
+                if side.is_finite() {
+                    fits[usize::from(!down)] &= a.abs() == 1.0
+                        && act.whole[r]
+                        && side.fract() == 0.0
+                        && side.abs() < DomAct::EXACT
+                        && (side != 0.0 || some)
+                        && (self.lo[r] == self.up[r] || !act.relaxable(self, r));
+                }
             }
             // As in `col_range_approx_rows`.
             if a.abs() <= SMALL_MATRIX_VALUE || a.abs() <= NOISE_REL * act.amax[r] {
@@ -5097,14 +5311,9 @@ impl Work {
         // The value the bound is taken to, as for `j` in `dom_tighten_possible`.
         let can = |s: f64, implied: f64, worst: f64, end: f64| {
             let mut nb = implied + out;
-            if s * self.c[c] <= 0.0 {
-                let w = worst + out;
-                let w = if self.is_int[c] && w.is_finite() {
-                    (w + DOM_INT_SLACK * (1.0 + w.abs())).floor()
-                } else {
-                    w
-                };
-                nb = nb.max(w);
+            if s * self.c[c] <= 0.0 && !(worst.is_finite() && fits[usize::from(s > 0.0)]) {
+                let w = (worst + out, -INF);
+                nb = nb.max(self.worst_move_bound(act, idx, (c, s), w, None));
             }
             self.side_bound(c, s, nb.min(end), DOM_INT_SLACK).is_some()
         };
@@ -5127,15 +5336,10 @@ impl Work {
         let possible = (|| {
             // Tighten j away from J.
             let ((il, iu), (wl, wu), e) = self.col_range_approx(act, idx, j, k, kstar)?;
-            let (il, iu, wl, wu) = (il + e, iu - e, wl - e, wu + e);
-            let mut nb = if sj > 0.0 { il } else { -iu };
+            let mut nb = if sj > 0.0 { il + e } else { e - iu };
             if sj * self.c[j] <= 0.0 {
                 let w = if sj > 0.0 { wu } else { -wl };
-                let w = if self.is_int[j] && w.is_finite() {
-                    (w + INT_SLACK * (1.0 + w.abs())).floor()
-                } else {
-                    w
-                };
+                let w = self.worst_move_bound_with(act, idx, (j, sj), (w, e), (k, kstar));
                 if w > nb {
                     nb = w;
                 }
@@ -5147,15 +5351,11 @@ impl Work {
             // Tighten k away from K. The exact step runs after j's, which changes only
             // `j`'s bounds: `k`'s range substitutes `j`, so it reads none of them.
             let ((il, iu), (wl, wu), e) = self.col_range_approx(act, idx, k, j, jstar)?;
-            let (il, iu, wl, wu) = (il + e, iu - e, wl - e, wu + e);
-            let mut nb = if sk > 0.0 { iu } else { -il };
+            let mut nb = if sk > 0.0 { iu - e } else { -il - e };
             if sk * self.c[k] >= 0.0 {
-                let w = if sk > 0.0 { wl } else { -wu };
-                let w = if self.is_int[k] && w.is_finite() {
-                    (w - INT_SLACK * (1.0 + w.abs())).ceil()
-                } else {
-                    w
-                };
+                // Its `-sk`-upper side, as for `j`.
+                let w = if sk > 0.0 { -wl } else { wu };
+                let w = -self.worst_move_bound_with(act, idx, (k, -sk), (w, e), (j, jstar));
                 if w < nb {
                     nb = w;
                 }
@@ -5170,44 +5370,12 @@ impl Work {
         // Debug builds (every `cargo test`) check the claim: a `false` must match the
         // exact computation applying nothing on either side.
         debug_assert!(
-            possible || {
-                let exact_j = {
-                    let (il, iu) = self.col_range(j, Some((k, kstar)), false);
-                    let mut nb = if sj > 0.0 { il } else { -iu };
-                    if sj * self.c[j] <= 0.0 {
-                        let (wl, wu) = self.col_range(j, Some((k, kstar)), true);
-                        let w = if sj > 0.0 { wu } else { -wl };
-                        let w = if self.is_int[j] && w.is_finite() {
-                            (w + INT_SLACK * (1.0 + w.abs())).floor()
-                        } else {
-                            w
-                        };
-                        if w > nb {
-                            nb = w;
-                        }
-                    }
-                    self.side_bound(j, sj, nb.min(sj * jstar), INT_SLACK)
-                        .is_some()
+            possible || act.toss_ups.get() > DOM_TOSS_UPS || {
+                let applies = |c: usize, s: f64, end: f64, other: (usize, f64)| {
+                    let nb = self.dom_new_bound(c, s, end, other);
+                    self.side_bound(c, s, nb, INT_SLACK).is_some()
                 };
-                let exact_k = {
-                    let (il, iu) = self.col_range(k, Some((j, jstar)), false);
-                    let mut nb = if sk > 0.0 { iu } else { -il };
-                    if sk * self.c[k] >= 0.0 {
-                        let (wl, wu) = self.col_range(k, Some((j, jstar)), true);
-                        let w = if sk > 0.0 { wl } else { -wu };
-                        let w = if self.is_int[k] && w.is_finite() {
-                            (w - INT_SLACK * (1.0 + w.abs())).ceil()
-                        } else {
-                            w
-                        };
-                        if w < nb {
-                            nb = w;
-                        }
-                    }
-                    self.side_bound(k, -sk, -nb.max(sk * kstar), INT_SLACK)
-                        .is_some()
-                };
-                !exact_j && !exact_k
+                !applies(j, sj, jstar, (k, kstar)) && !applies(k, -sk, kstar, (j, jstar))
             }
         );
         possible
@@ -5489,6 +5657,9 @@ impl Work {
         let mut moves = DomMoves::new(self);
         let mut last = (0usize, 0usize);
         let mut changed = false;
+        // Pairs looked at and row entries scanned for them since the clock was last read.
+        const CLOCK_WORK: usize = 1 << 16;
+        let mut work = 0usize;
         for j in 0..self.n {
             // Between columns every applied tightening is complete. This rule is the
             // one measured past a deadline: 28 s of one pass on n2seq36q (each column's
@@ -5525,6 +5696,14 @@ impl Work {
             let mut quiet: Option<[bool; 2]> = None;
             let mut at = 0;
             while at < len {
+                // Between pairs, too, every applied tightening is complete.
+                if work > CLOCK_WORK {
+                    work = 0;
+                    if self.out_of_time() {
+                        return changed;
+                    }
+                }
+                work += 1;
                 if *dirty {
                     // The previous kept reduction changed the bounds of its pair: no cached
                     // range survives it, and the activities of their rows are rebuilt.
@@ -5737,57 +5916,13 @@ impl Work {
                             continue;
                         }
                     }
+                    work += idx.colvals[j].len().max(1) * len;
                     // Tighten j away from J (its sj-lower side).
-                    let (il, iu) = self.col_range(j, Some((k, kstar)), false);
-                    let mut nb = if sj > 0.0 { il } else { -iu };
-                    if sj * self.c[j] <= 0.0 {
-                        let (wl, wu) = self.col_range(j, Some((k, kstar)), true);
-                        let w = if sj > 0.0 { wu } else { -wl };
-                        // The value x_j can be raised to: for an integer column the
-                        // integer at or below it, with no slack (#2758: `floor(w + 1e-6
-                        // (1 + |w|))` took `w = 1 - 2^-19` to 1, a value the row forbids,
-                        // and fixed away the optimum), and only if every row is proven to
-                        // hold there under its worst residual, so round-off in `w` cannot
-                        // claim a value the rows forbid.
-                        let w = if self.is_int[j] && w.is_finite() {
-                            let v = w.floor();
-                            if self.worst_move_safe(j, sj * v, Some((k, kstar))) {
-                                v
-                            } else {
-                                -INF
-                            }
-                        } else {
-                            w
-                        };
-                        if w > nb {
-                            nb = w;
-                        }
-                    }
-                    let nb = nb.min(sj * jstar);
+                    let nb = self.dom_new_bound(j, sj, jstar, (k, kstar));
                     let jfix = self.set_side_bound(j, sj, nb, INT_SLACK);
                     // Tighten k away from K (its sk-upper side).
-                    let (il, iu) = self.col_range(k, Some((j, jstar)), false);
-                    let mut nb = if sk > 0.0 { iu } else { -il };
-                    if sk * self.c[k] >= 0.0 {
-                        let (wl, wu) = self.col_range(k, Some((j, jstar)), true);
-                        let w = if sk > 0.0 { wl } else { -wu };
-                        // Mirror of the j side (#2758): no slack, and proven per row.
-                        let w = if self.is_int[k] && w.is_finite() {
-                            let v = w.ceil();
-                            if self.worst_move_safe(k, sk * v, Some((j, jstar))) {
-                                v
-                            } else {
-                                INF
-                            }
-                        } else {
-                            w
-                        };
-                        if w < nb {
-                            nb = w;
-                        }
-                    }
-                    let nb = nb.max(sk * kstar);
-                    let kfix = self.set_side_bound_upper(k, sk, nb, INT_SLACK);
+                    let nb = self.dom_new_bound(k, -sk, kstar, (j, jstar));
+                    let kfix = self.set_side_bound(k, -sk, nb, INT_SLACK);
                     if jfix || kfix {
                         self.stats.dominated_pairs += 1;
                         if !relax.is_empty() {
@@ -5806,6 +5941,34 @@ impl Work {
             }
         }
         changed
+    }
+
+    /// The value that `s x_c` (`s` in `{1, -1}`) can be raised to, at most `s end`, in the step
+    /// of a domination that takes `x_c` away from the bound opposite to `end`, with the other
+    /// column fixed at a bound: `other = (column, value)`.
+    fn dom_new_bound(&self, c: usize, s: f64, end: f64, other: (usize, f64)) -> f64 {
+        let (il, iu) = self.col_range(c, Some(other), false);
+        let mut nb = if s > 0.0 { il } else { -iu };
+        if s * self.c[c] <= 0.0 {
+            let (wl, wu) = self.col_range(c, Some(other), true);
+            let w = if s > 0.0 { wu } else { -wl };
+            // For an integer column the integer at or below it, with no slack (#2758:
+            // `floor(w + 1e-6 (1 + |w|))` took `w = 1 - 2^-19` to 1, a value the row forbids,
+            // and fixed away the optimum), and only if every row is proven to hold there under
+            // its worst residual, so round-off in `w` cannot claim a value the rows forbid.
+            let w = if self.is_int[c] && w.is_finite() {
+                let v = w.floor();
+                if self.worst_move_safe(c, s * v, Some(other)) {
+                    v
+                } else {
+                    -INF
+                }
+            } else {
+                w
+            };
+            nb = nb.max(w);
+        }
+        nb.min(s * end)
     }
 
     /// `s x_j >= nb` (`s` in `{1, -1}`): applied to an integer column (rounded with the
@@ -5851,11 +6014,6 @@ impl Work {
             up = v.max(lo);
         }
         Some((lo, up))
-    }
-
-    /// `s x_k <= nb`: the mirror of `set_side_bound`.
-    fn set_side_bound_upper(&mut self, k: usize, s: f64, nb: f64, slack: f64) -> bool {
-        self.set_side_bound(k, -s, -nb, slack)
     }
 
     /// Parallel columns (HiGHS `detectParallelRowsAndCols`, column part): when column
@@ -10119,6 +10277,152 @@ mod tests {
             left_out > 10_000 && reduced > 1_000 && relaxed > 10,
             "{left_out} left out, {reduced} reduced, {relaxed} with a relaxed row"
         );
+    }
+
+    /// The same on rows that a move just meets, which the margin of `worst_move_safe` refuses:
+    /// whole and fractional coefficients, near misses that relax the row and give the move
+    /// room, a second row that leaves room, and integer columns with more than two values.
+    #[test]
+    fn a_move_with_nothing_to_spare_changes_no_reduction() {
+        let mut g = Lcg(0x2610);
+        let (mut reduced, mut relaxed, mut idle) = (0u64, 0u64, 0u64);
+        DOM_GATE_COUNTS.with(|c| c.set((0, 0)));
+        DOM_MOVE_SKIPS.with(|c| c.set(0));
+        for model in 0..2_000 {
+            let n = g.int(4, 40) as usize;
+            let base = [1.0, 1.0, 3.0, 0.1, 0.3, 1.0 / 3.0, 7e5][g.below(7) as usize];
+            let top = [1.0, 1.0, 1.0, 5.0][g.below(4) as usize];
+            let near = g.below(4) == 0;
+            let u: Vec<f64> = (0..n)
+                .map(|_| if g.below(20) == 0 { INF } else { top })
+                .collect();
+            let is_int: Vec<bool> = (0..n).map(|_| g.below(12) > 0).collect();
+            let c: Vec<f64> = (0..n).map(|_| g.int(0, 2) as f64).collect();
+            let m = g.int(1, 3) as usize;
+            let (mut rows, mut lo, mut up) = (Vec::new(), Vec::new(), Vec::new());
+            for _ in 0..m {
+                let sign = if g.below(4) == 0 { -1.0 } else { 1.0 };
+                let cols: Vec<usize> = (0..n).filter(|_| g.below(8) > 0).collect();
+                let vals: Vec<f64> = (cols.iter())
+                    .map(|_| match g.below(12) {
+                        0 if near => sign * (base + 5e-10),
+                        1 => 2.0 * sign * base,
+                        _ => sign * base,
+                    })
+                    .collect();
+                // Met by a few columns at their upper bound, or by all but a few.
+                let few = g.int(1, 3) as f64 * top * base;
+                let all = vals.iter().map(|v| v.abs() * top).sum::<f64>();
+                let side = sign * if g.below(2) == 0 { few } else { all - few };
+                let covers = (g.below(2) == 0) == (sign > 0.0);
+                lo.push(if covers { side } else { -INF });
+                up.push(if covers { INF } else { side });
+                rows.push((cols, vals));
+            }
+            let f = RowForm {
+                n,
+                rows,
+                lo,
+                up,
+                c,
+                l: vec![0.0; n],
+                u,
+                is_int,
+            };
+            let run = |off: bool| {
+                DOM_GATE_OFF.with(|o| o.set(off));
+                let mut w = Work::new(&f, 1e-9);
+                w.domcol_fix_on = model % 2 == 0;
+                w.dominated_pairs();
+                DOM_GATE_OFF.with(|o| o.set(false));
+                let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                (
+                    [bits(&w.l), bits(&w.u), bits(&w.lo), bits(&w.up)],
+                    w.stats.dominated_pairs,
+                    w.stats.dominated_pairs_relaxed,
+                    w.infeasible,
+                )
+            };
+            let (with, without) = (run(false), run(true));
+            assert_eq!(with, without, "another reduction on {f:?}");
+            reduced += u64::from(without.1 > 0);
+            relaxed += u64::from(without.2 > 0);
+            idle += u64::from(without.1 == 0);
+        }
+        let (skipped, passed) = DOM_GATE_COUNTS.with(std::cell::Cell::get);
+        assert!(
+            reduced > 500 && relaxed > 20 && idle > 20 && skipped > 1_000 && passed > 1_000,
+            "{reduced} reduced, {relaxed} with a relaxed row, {idle} not, {skipped} pairs \
+             settled by the sums, {passed} not"
+        );
+    }
+
+    /// `min c x` over one row of `n` columns, all at most `top`.
+    fn one_long_row(n: usize, a: f64, top: f64, sides: (f64, f64), cost: fn(usize) -> f64) -> Work {
+        let f = RowForm {
+            n,
+            rows: vec![((0..n).collect(), vec![a; n])],
+            lo: vec![sides.0],
+            up: vec![sides.1],
+            c: (0..n).map(cost).collect(),
+            l: vec![0.0; n],
+            u: vec![top; n],
+            is_int: vec![true; n],
+        };
+        Work::new(&f, 1e-9)
+    }
+
+    /// `min sum x` over `sum x >= 1` with 1,001 binaries used up any time limit: each pair of
+    /// columns is a domination, and that it tightens nothing took a scan of the row to see.
+    /// Counted, so that the test does not depend on the machine.
+    #[test]
+    fn a_long_row_that_a_move_just_meets_is_not_scanned_for_every_pair() {
+        const N: usize = 3_000;
+        let n = N as f64;
+        for (a, top, sides, cost) in [
+            (1.0, 1.0, (1.0, INF), (|_| 1.0) as fn(usize) -> f64),
+            (1.0, 1.0, (1.0, INF), |j| 1.0 + (j % 7) as f64),
+            (1.0, 1.0, (-INF, n - 1.0), |_| -1.0),
+            (1.0, 5.0, (5.0, INF), |_| 1.0),
+            (0.1, 1.0, (0.1, INF), |_| 1.0),
+        ] {
+            let mut w = one_long_row(N, a, top, sides, cost);
+            DOM_GATE_COUNTS.with(|c| c.set((0, 0)));
+            w.dominated_pairs();
+            // Not one pair was formed: no column can move, whatever the other one is.
+            let formed = DOM_GATE_COUNTS.with(std::cell::Cell::get);
+            assert_eq!(formed, (0, 0), "row {sides:?} of {a} x up to {top}");
+        }
+        // Here the rounding of each scan decides, and only so many are made.
+        const M: usize = 250;
+        let mut w = one_long_row(M, 0.1, 5.0, (0.5, INF), |_| 1.0);
+        DOM_GATE_COUNTS.with(|c| c.set((0, 0)));
+        w.dominated_pairs();
+        let (left, scanned) = DOM_GATE_COUNTS.with(std::cell::Cell::get);
+        assert!(
+            left > 0 && scanned > 0,
+            "{left} pairs left, {scanned} scanned"
+        );
+        assert!(
+            scanned <= (DOM_TOSS_UPS / M) as u64 + 2,
+            "{scanned} pairs scanned"
+        );
+    }
+
+    /// The pass reads the clock between the pairs of one column, not only between columns: a
+    /// column of a row of 200,000 is 200,000 pairs. Without the pre-check every pair is a scan
+    /// of the row, so one column alone is minutes.
+    #[test]
+    fn the_domination_pass_reads_the_clock_within_a_column() {
+        let mut w = one_long_row(200_000, 1.0, 1.0, (1.0, INF), |_| 1.0);
+        let begun = crate::clock::Instant::now();
+        w.deadline = Some(begun + std::time::Duration::from_millis(50));
+        DOM_GATE_OFF.with(|o| o.set(true));
+        w.dominated_pairs();
+        DOM_GATE_OFF.with(|o| o.set(false));
+        let took = begun.elapsed().as_secs_f64();
+        assert!(w.stats.deadline_stopped && !w.infeasible);
+        assert!(took < 10.0, "{took} s");
     }
 
     /// Whether the rows keep a column within its bounds is the same from the row sums as from

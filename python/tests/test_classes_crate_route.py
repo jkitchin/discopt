@@ -924,12 +924,13 @@ def test_a_condition_is_met_as_it_is_written():
 @pytest.mark.parametrize(
     "option, value",
     [
-        ("threads", 2),
+        ("gdp_method", "simplex"),
+        ("gdp_method", "binary_multiplication"),
+        ("gdp_method", "loa"),
         ("deterministic", True),
         ("sensitivity", True),
         ("lazy_constraints", lambda ctx, model: []),
         ("incumbent_callback", lambda ctx, model, sol: True),
-        ("node_callback", lambda ctx, model: None),
         ("cut_callback", lambda ctx, model: []),
         ("solution_pool", True),
         ("solution_pool_capacity", 5),
@@ -969,7 +970,7 @@ def test_a_setting_of_the_other_routes_names_them(monkeypatch, which, key):
 @pytest.mark.parametrize(
     "options",
     [
-        {"node_callback": lambda ctx, model: None},
+        {"cut_callback": lambda ctx, model: []},
         {"deterministic": True},
         {"tuning": SolverTuning()},
     ],
@@ -1108,6 +1109,127 @@ def test_the_crate_searches_with_the_threads_of_the_milp_engine(crate, monkeypat
     monkeypatch.setattr(_rust, entry, spy)
     assert build().solve(time_limit=30).gap_certified
     assert kept == [3] and [c for c, _ in crate] == [which]
+
+
+@pytest.fixture
+def threads_of(monkeypatch):
+    """The ``threads`` that each call of the extension got, ``None`` where it got none."""
+    kept: list = []
+    for entry in {kind.entry for kind in S._CRATE_CLASSES.values()}:
+
+        def spy(repr_, *args, _real=getattr(_rust, entry), **options):
+            kept.append(options.get("threads"))
+            return _real(repr_, *args, **options)
+
+        monkeypatch.setattr(_rust, entry, spy)
+    return kept
+
+
+@needs_crate
+@pytest.mark.parametrize("asked, passed", [(2, 2), (3.0, 3), (1, 7), (0, 7)])
+@pytest.mark.parametrize("build, which", [(_milp, "linear"), (_convex, "convex")])
+def test_the_crate_searches_with_the_threads_asked_for(
+    crate, threads_of, monkeypatch, build, which, asked, passed
+):
+    """``threads=2`` sent the model to the older routes, which do not read it. 1 is the
+    default, so it leaves the number to the engine as 0 does."""
+    monkeypatch.setenv(flag_of(which), "1")
+    monkeypatch.setattr(S, "_milp_tree_threads", lambda: 7)
+    r = build().solve(time_limit=30, threads=asked)
+    assert r.gap_certified and of_the_crate(r)
+    assert threads_of == [passed] and crate == [(which, "optimal")]
+
+
+@needs_crate
+@pytest.mark.parametrize("build", [_nonconvex, _geometric, _an_lp])
+def test_a_serial_search_is_the_same_with_threads(crate, build):
+    """A class without a parallel tree keeps its route and its answer."""
+    one, two = (build().solve(time_limit=30, threads=n) for n in (1, 2))
+    assert one.gap_certified and of_the_crate(two)
+    assert (two.status, two.objective, two.bound, two.node_count, two.algorithm_route) == (
+        one.status,
+        one.objective,
+        one.bound,
+        one.node_count,
+        one.algorithm_route,
+    )
+    assert crate[: len(crate) // 2] == crate[len(crate) // 2 :] != []
+
+
+@needs_crate
+def test_the_presolved_twin_gets_the_threads(crate, threads_of):
+    m = Model("twin")
+    x, k = m.integer("x", shape=(3,), lb=0, ub=9), m.continuous("k", lb=0, ub=50)
+    m.subject_to(k == 2 * x[0] + 1)
+    m.subject_to(3 * x[0] + 5 * x[1] + 7 * x[2] >= 31.5)
+    m.minimize(k + 3 * x[1] + 4 * x[2])
+    r = m.solve(time_limit=30, threads=2)
+    assert r.gap_certified and of_the_crate(r)
+    assert threads_of == [2] and len(crate) == 1
+
+
+@needs_crate
+@pytest.mark.parametrize("value", [-1, 1.5, "two"])
+def test_a_number_of_threads_that_is_none_is_refused(value):
+    with pytest.raises(ValueError, match="threads must be a whole number"):
+        _milp().solve(threads=value)
+
+
+@needs_crate
+@pytest.mark.parametrize("method", ["big-m", "hull", "mbigm", "auto"])
+@pytest.mark.parametrize("kind", list(_LOGIC))
+def test_the_crate_solves_the_rows_of_the_gdp_method_asked_for(crate, monkeypatch, kind, method):
+    """``gdp_method="hull"`` sent the model to the older routes for a lowering that the
+    crate can take as well."""
+    from discopt import transformations
+
+    used = []
+    real = transformations.Transformation.apply
+
+    def spy(self, model, **options):
+        if self.name == "gdp":
+            used.append(options.get("method"))
+        return real(self, model, **options)
+
+    monkeypatch.setattr(transformations.Transformation, "apply", spy)
+    build, optimum = _LOGIC[kind]
+    m = Model(kind)
+    x, y = (m.continuous(name, lb=0, ub=4) for name in "xy")
+    build(m, x, y)
+    r = m.solve(time_limit=30, gdp_method=method)
+    assert r.gap_certified and r.objective == pytest.approx(optimum, abs=2e-4)
+    assert crate == [("logic", "optimal")] and of_the_crate(r)
+    point = np.concatenate([np.ravel(r.x[v.name]) for v in m._variables])
+    assert verify_point(m, point).ok
+    assert set(used) <= {method} and (used or kind == "pair")
+
+
+@needs_crate
+def test_the_hull_gives_the_crate_other_rows_than_big_m():
+    """The method reaches the lowering: the hull has a copy of the variables per disjunct."""
+    columns = {}
+    for method in ("big-m", "hull"):
+        m = Model("either")
+        x, y = (m.continuous(name, lb=0, ub=4) for name in "xy")
+        _either(m, x, y)
+        r = m.solve(time_limit=30, gdp_method=method)
+        assert r.gap_certified and of_the_crate(r)
+        columns[method] = len(r.x)
+    assert columns["hull"] > columns["big-m"]
+
+
+@needs_crate
+@pytest.mark.parametrize("method", ["big-m", "hull"])
+def test_a_long_row_inside_a_disjunct_is_lowered(crate, method):
+    """The lowering recurses per level of a row, and ran without the guard for deep ones:
+    ``RecursionError``. pytest has a limit of 3000 frames."""
+    m = Model("long")
+    x = m.continuous("x", shape=(3,), lb=0, ub=1)
+    row = functools.reduce(lambda total, i: total + x[i % 3], range(1, 6000), x[0])
+    m.either_or([[row <= 100], [x[0] >= 0.5]])
+    m.minimize(-x[0] - x[1])
+    r = m.solve(time_limit=60, gdp_method=method)
+    assert crate == [("logic", "optimal")] and r.objective == pytest.approx(-2.0, abs=1e-6)
 
 
 @pytest.mark.parametrize("which", ["linear", "convex", "spatial"])

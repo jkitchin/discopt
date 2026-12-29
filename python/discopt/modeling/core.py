@@ -11669,7 +11669,11 @@ class Model:
             search; the key is absent when neither did (a ``time_limit`` /
             ``node_limit`` stop, or an exhausted tree).
         threads : int, default 1
-            Number of CPU threads for Rust components.
+            Threads of the tree search of a linear model, and of the MILPs that a convex
+            model with integers is solved by. The default leaves the number to the solver:
+            one per CPU, at most four (``DISCOPT_MILP_THREADS``). The search of a nonconvex
+            model has one thread. The tree is the same on every run with one number and
+            differs between two.
         llm : bool, default False
             Enable LLM explanation of results.
         sensitivity : bool, default False
@@ -11856,11 +11860,15 @@ class Model:
             that node's bound; otherwise it reports ``feasible`` with the
             node's bound kept in ``bound`` (#1964).
         node_callback : callable, optional
-            Node callback. Called after each batch of nodes is processed.
-            Should accept ``(ctx, model)``; the return value is ignored. A MILP with a
-            node callback runs on the in-house MILP engine and never on HiGHS
+            Node callback. Should accept ``(ctx, model)``; the return value is ignored.
+            It watches the search of the default solver without changing it, and is
+            called after each node whose relaxation has a point; the other engines call
+            it after each batch of nodes. The time it takes counts against
+            ``time_limit``, so with a slow callback the search gets less far. Values
+            and bounds have the sense of the model. A MILP with a node callback never runs on HiGHS
             (which exposes no nodes), so the callback sees real nodes. An LP has
-            no tree; the callback is not called and a warning says so.
+            no tree, and presolve or the root can settle other models: where the
+            callback is not called for that, a warning says so.
         cut_callback : callable, optional
             Cut callback, invoked at **every** node — spatial ones included,
             unlike ``lazy_constraints``, which fires only at integer-feasible
@@ -13381,6 +13389,9 @@ class Model:
                 initial_point=_x0_flat,
                 warm_start=_warm_start_state,
                 debug=debug,
+                threads=threads,
+                gdp_method=kwargs.get("gdp_method"),
+                node_callback=node_callback,
             )
             if debug is not None:
                 _t_solve0 += debug.held - _held  # a pause takes no time of the solve

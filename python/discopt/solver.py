@@ -10584,6 +10584,49 @@ def _yield_keeps_node_open(
     return True
 
 
+def _tell_node_callback(
+    node_callback: Callable,
+    model: Model,
+    tree: Any,
+    lbs: np.ndarray,
+    sols: np.ndarray,
+    tree_bound_valid: bool,
+    t_start: float,
+) -> None:
+    """Call ``node_callback`` for a batch of the Python search loops (spatial and NLP-BB).
+
+    The node reported is the one of the batch with the lowest bound. The tree minimizes, so
+    the values of a MAXIMIZE are turned back here: they have the sense of the model, as those
+    of the Rust routes have, and a solve that goes on here from one of them does not change
+    the sign halfway (review of #2970). A callback that raises is logged and the search goes on."""
+    from discopt.callbacks import CallbackContext
+    from discopt.modeling.core import objective_sense_sign
+
+    try:
+        sign = objective_sense_sign(model)
+        stats = tree.stats()
+        found = tree.incumbent()
+        best = None if found is None or found[1] >= _SENTINEL_THRESHOLD else sign * float(found[1])
+        bound = _certified_callback_bound(
+            stats.get("global_lower_bound"), tree_bound_valid, sign < 0
+        )
+        i = min(range(len(lbs)), key=lbs.__getitem__)
+        ctx = CallbackContext(
+            node_count=stats["total_nodes"],
+            incumbent_obj=best,
+            best_bound=bound,
+            # A2: no certified bound -> no meaningful gap (the raw gap was derived from the
+            # same non-bound). See the pre-import site.
+            gap=(stats.get("gap") if bound is not None else None),
+            elapsed_time=time.perf_counter() - t_start,
+            x_relaxation=sols[i].copy(),
+            node_bound=sign * float(lbs[i]),
+        )
+        node_callback(ctx, model)
+    except Exception as e:  # a user callback must not abort the solve
+        logger.warning("Node callback raised an exception: %s", e)
+
+
 def _certified_callback_bound(
     global_lower_bound: Optional[float],
     tree_bound_valid: bool,
@@ -22638,7 +22681,9 @@ def solve_model(
         ``(UB-LB)/max(|UB|,|LB|,1e-10)`` is itself large, so the absolute arm
         is the one that binds.
     threads : int, default 1
-        Number of CPU threads (reserved for future use).
+        Threads of the tree search of ``solver="rust"`` and ``solver="gurobi"``. The engines
+        of this function do not read it: their MILP engine takes ``DISCOPT_MILP_THREADS``.
+        :meth:`Model.solve` passes a number above 1 to the Rust solver that it asks first.
     deterministic : bool, default False
         Make the search a function of the model rather than of machine speed, by
         rendering every **role-2** wall budget inert (see
@@ -23914,10 +23959,10 @@ def solve_model(
     # --- #2610: the Python-free solver, crates/discopt-solver ---
     # Same place as SCIP and for the same reason: it does its own reformulation.
     if _solver == "rust":
-        if node_callback is not None or cut_callback is not None:
+        if cut_callback is not None:
             raise ValueError(
-                "solver='rust' runs its whole search in Rust; node_callback/cut_callback "
-                "need the default solver."
+                "solver='rust' runs its whole search in Rust; cut_callback needs the "
+                "default solver."
             )
         if decomposition is not None:
             raise ValueError(
@@ -23940,6 +23985,7 @@ def solve_model(
             initial_point=initial_point,
             gdp_method=gdp_method,
             debug=_debug_current() if _debug_instruments_this_solve() else None,
+            node_callback=node_callback,
         )
 
     # --- #1933: squared-form second-order cones to their norm form ---
@@ -33644,41 +33690,15 @@ def solve_model(
 
         # --- Node callback: notify user after each batch ---
         if node_callback is not None:
-            try:
-                stats_snap = tree.stats()
-                incumbent_info_cb = tree.incumbent()
-                inc_obj_cb = None
-                if incumbent_info_cb is not None:
-                    _, inc_obj_cb = incumbent_info_cb
-                    if inc_obj_cb >= _SENTINEL_THRESHOLD:
-                        inc_obj_cb = None
-                best_idx = 0
-                for i in range(n_batch):
-                    if result_lbs[i] < result_lbs[best_idx]:
-                        best_idx = i
-                from discopt.callbacks import CallbackContext
-                from discopt.modeling.core import ObjectiveSense as _ObjSense
-
-                _cb_is_max = (
-                    model._objective is not None and model._objective.sense == _ObjSense.MAXIMIZE
-                )
-                _cb_bound = _certified_callback_bound(
-                    stats_snap.get("global_lower_bound"), _gap_certified, _cb_is_max
-                )
-                ctx = CallbackContext(
-                    node_count=stats_snap["total_nodes"],
-                    incumbent_obj=inc_obj_cb,
-                    best_bound=_cb_bound,
-                    # A2: no certified bound -> no meaningful gap (the raw gap was
-                    # derived from the same non-bound). See the pre-import site.
-                    gap=(stats_snap.get("gap") if _cb_bound is not None else None),
-                    elapsed_time=time.perf_counter() - t_start,
-                    x_relaxation=result_sols[best_idx].copy(),
-                    node_bound=float(result_lbs[best_idx]),
-                )
-                node_callback(ctx, model)
-            except Exception as e:
-                logger.warning("Node callback raised an exception: %s", e)
+            _tell_node_callback(
+                node_callback,
+                model,
+                tree,
+                result_lbs[:n_batch],
+                result_sols[:n_batch],
+                _gap_certified,
+                t_start,
+            )
 
         # Root-node certification snapshot (cert:T0.1). After the root batch has
         # been processed but before the first branch, the tree's global lower
@@ -39668,7 +39688,14 @@ _DECOMPOSITION = frozenset(
 _ROUTE_HONOURS: dict[str, frozenset[str]] = {
     "pounce": _POUNCE_ROUTE_HONOURED | {"gauss_newton", "tuning"},
     "rust": _GIVEN_POINT
-    | {"gap_tolerance", "abs_gap_tolerance", "max_nodes", "threads", "gdp_method"},
+    | {
+        "gap_tolerance",
+        "abs_gap_tolerance",
+        "max_nodes",
+        "threads",
+        "gdp_method",
+        "node_callback",
+    },
     "scip": _GIVEN_POINT | {"gap_tolerance", "abs_gap_tolerance", "max_nodes", "gdp_method"},
     "gurobi": frozenset(
         {
@@ -41814,41 +41841,15 @@ def _solve_nlp_bb(
 
         # --- Node callback ---
         if node_callback is not None:
-            try:
-                stats_snap = tree.stats()
-                incumbent_info_cb = tree.incumbent()
-                inc_obj_cb = None
-                if incumbent_info_cb is not None:
-                    _, inc_obj_cb = incumbent_info_cb
-                    if inc_obj_cb >= _SENTINEL_THRESHOLD:
-                        inc_obj_cb = None
-                best_idx = 0
-                for i in range(n_batch):
-                    if result_lbs[i] < result_lbs[best_idx]:
-                        best_idx = i
-                from discopt.callbacks import CallbackContext
-                from discopt.modeling.core import ObjectiveSense as _ObjSense
-
-                _cb_is_max = (
-                    model._objective is not None and model._objective.sense == _ObjSense.MAXIMIZE
-                )
-                _cb_bound = _certified_callback_bound(
-                    stats_snap.get("global_lower_bound"), _gap_certified, _cb_is_max
-                )
-                ctx = CallbackContext(
-                    node_count=stats_snap["total_nodes"],
-                    incumbent_obj=inc_obj_cb,
-                    best_bound=_cb_bound,
-                    # A2: no certified bound -> no meaningful gap (the raw gap was
-                    # derived from the same non-bound). See the pre-import site.
-                    gap=(stats_snap.get("gap") if _cb_bound is not None else None),
-                    elapsed_time=time.perf_counter() - t_start,
-                    x_relaxation=result_sols[best_idx].copy(),
-                    node_bound=float(result_lbs[best_idx]),
-                )
-                node_callback(ctx, model)
-            except Exception as e:
-                logger.warning("Node callback raised an exception: %s", e)
+            _tell_node_callback(
+                node_callback,
+                model,
+                tree,
+                result_lbs[:n_batch],
+                result_sols[:n_batch],
+                _gap_certified,
+                t_start,
+            )
 
         # --- LNS primal-improvement layer (RINS + local branching) ---
         # Runs at non-root nodes when an incumbent exists and the gap is still
@@ -46426,6 +46427,7 @@ def _solve_rust(
     initial_point: Optional[np.ndarray],
     gdp_method: str,
     debug: Optional["DebugSession"] = None,
+    node_callback: Optional[Callable] = None,
 ) -> SolveResult:
     """Solve the whole model with the Python-free Rust solver (#2610): ``solver="rust"``.
 
@@ -46451,7 +46453,7 @@ def _solve_rust(
             "solver='rust' needs the extension built with it: "
             "maturin develop --release --features solver (Rust 1.89 or newer)."
         )
-    if gdp_method not in ("big-m", "hull", "mbigm", "auto"):
+    if gdp_method not in _CRATE_GDP_METHODS:
         raise ValueError(
             f"gdp_method={gdp_method!r} is not available with solver='rust'; pass 'big-m', "
             "'hull', 'mbigm' or 'auto'."
@@ -46490,6 +46492,9 @@ def _solve_rust(
         start=start,
         switched=work is not model or bool(model._complementarities),
     )
+    nodes_told = [0]
+    if node_callback is not None:
+        options["on_node"] = _crate_node_hook(node_callback, work, t_start, nodes_told)
     bridge = _debug_bridge(debug, work, options)
     repr_ = _rust.model_to_repr(work, getattr(work, "_builder", None))
     before = time.perf_counter() - t_start
@@ -46500,6 +46505,8 @@ def _solve_rust(
         t_start += raw["debug"]["held"]
     result = _rust_result(model, raw, wall_time=time.perf_counter() - t_start, start=start)
     _crate_root(model, raw, result, before)
+    if node_callback is not None:
+        _warn_no_node_told(nodes_told)
     return result
 
 
@@ -46639,8 +46646,20 @@ _CRATE_HONOURS = frozenset(
         "warm_start",
         # A debugger shows the solve that runs without it (#2933).
         "debug",
+        # Threads of the MILP engine's tree, alone and under a convex or a linearized
+        # model. Every other search of the crate is serial, and no route behind it reads this.
+        "threads",
     }
 )
+
+#: The values of ``gdp_method`` that write declared logic as ordinary rows the crate can take.
+#: ``"simplex"`` and ``"binary_multiplication"`` write products for the routes behind it, and
+#: every other value names an algorithm.
+_CRATE_GDP_METHODS = frozenset({"big-m", "hull", "mbigm", "auto"})
+
+#: The classes whose search is a tree, so that ``node_callback`` has nodes to see (#2610).
+#: The others end with one LP or one local solve.
+_CRATE_TREES = frozenset({"linear", "convex", "logic", "spatial"})
 
 
 def _crate_declines(which: str, options: Mapping[str, Any]) -> Optional[str]:
@@ -46653,6 +46672,10 @@ def _crate_declines(which: str, options: Mapping[str, Any]) -> Optional[str]:
     params = inspect.signature(solve_model).parameters
     for name, value in options.items():
         if name in _CRATE_HONOURS or value is None:
+            continue
+        if name == "gdp_method" and isinstance(value, str) and value in _CRATE_GDP_METHODS:
+            continue
+        if name == "node_callback" and which in _CRATE_TREES:
             continue
         default = params[name].default if name in params else False
         if isinstance(value, dict) and not value:
@@ -46836,15 +46859,23 @@ def _solve_by_crate(
     initial_point: Optional[np.ndarray],
     warm_start: Optional[dict] = None,
     debug: Optional["DebugSession"] = None,
+    threads: Optional[int] = None,
+    gdp_method: Optional[str] = None,
+    node_callback: Optional[Callable] = None,
 ) -> Optional[SolveResult]:
     """Solve ``model`` with the Rust crate if it belongs to a class of ``takes``.
 
     ``None`` leaves the model to the other routes: it is in no such class, the extension
     has no crate, or the crate refuses it or fails. The answer is judged by
     :func:`_rust_result`; for the caller see :func:`_crate_left_open`.
+
+    ``threads`` above 1 is the number the crate's MILP engine takes. 1 is the default of
+    ``Model.solve``, so it asks for nothing: the engine takes :func:`_milp_tree_threads`, as
+    it does for 0. ``gdp_method`` is one of :data:`_CRATE_GDP_METHODS`.
     """
     from discopt import _rust
 
+    asked_threads = 1 if threads is None else _whole_option("threads", threads)
     takes = [which for which in takes if hasattr(_rust, _CRATE_CLASSES[which].entry)]
     if not takes:
         return None
@@ -46857,6 +46888,12 @@ def _solve_by_crate(
 
     def left() -> float:
         return max(0.0, float(time_limit) - (time.perf_counter() - t0))
+
+    told = [0]
+
+    def on_node(work: Model) -> Any:
+        assert node_callback is not None
+        return _crate_node_hook(node_callback, work, t0, told)
 
     for which in _crate_class_of(model, takes):
         if which == "spatial":
@@ -46882,6 +46919,9 @@ def _solve_by_crate(
             find,
             warm_start,
             debug,
+            asked_threads,
+            gdp_method or "big-m",
+            None if node_callback is None else on_node,
         )
         if debug is not None:
             t0 += debug.held - held  # nobody pays for a pause
@@ -46900,6 +46940,8 @@ def _solve_by_crate(
         if _format_bad_bound_entries(model, raw_lb, raw_ub):
             _check_finite_bounds(model, _declared_box_check(model))
         _check_model_scaling(model)
+        if node_callback is not None and not _crate_left_open(result):
+            _warn_no_node_told(told)
         result.wall_time = time.perf_counter() - t0
         return result
     return None
@@ -46933,9 +46975,10 @@ def _early_point(
     return None if seed is None else np.asarray(seed.x, dtype=np.float64).tolist()
 
 
-def _logic_as_rows(model: Model) -> Optional[Model]:
+def _logic_as_rows(model: Model, method: str = "big-m") -> Optional[Model]:
     """``model`` with its declared logic as ordinary rows, its own columns first.
 
+    ``method`` is the ``gdp_method`` that writes them.
     ``None`` where that cannot be: the routes that lower it themselves say why. A defect of
     the lowering (``RuntimeError``) is raised, as it is there: they call the same one.
     """
@@ -46945,7 +46988,11 @@ def _logic_as_rows(model: Model) -> Optional[Model]:
     if not has_declared_logic(model):
         return model  # a complementarity is lowered where it is declared
     try:
-        work = _get_transformation("gdp").apply(model, method="big-m")
+        # Ahead of ``solve_model``'s ``_scoped_deep_recursion``, and the lowering recurses
+        # once per level of a row: a disjunct with a long sum ended in a ``RecursionError``.
+        work = _run_deep_if_needed(
+            model, lambda: _get_transformation("gdp").apply(model, method=method)
+        )
     except (NotImplementedError, TypeError, ValueError) as exc:
         logger.debug("logic crate: no rows for the declared logic (%s)", exc)
         return None
@@ -46974,8 +47021,13 @@ def _ask_crate(
     find: Optional[Callable[[], Optional[list[float]]]] = None,
     warm_start: Optional[dict] = None,
     debug: Optional["DebugSession"] = None,
+    threads: int = 1,
+    gdp_method: str = "big-m",
+    on_node: Optional[Callable[[Model], Any]] = None,
 ) -> Optional[SolveResult]:
-    """The crate's judged answer for ``model`` as one of the class ``which``, or ``None``."""
+    """The crate's judged answer for ``model`` as one of the class ``which``, or ``None``.
+
+    ``on_node`` gives the crate's argument of that name for the model it is asked about."""
     from discopt import _rust
     from discopt._repr_cache import readonly_model_repr
 
@@ -46983,7 +47035,7 @@ def _ask_crate(
     t0 = time.perf_counter()
     work = model
     if which == "logic":
-        rows = _logic_as_rows(model)
+        rows = _logic_as_rows(model, gdp_method)
         if rows is None:
             return None
         work = rows
@@ -47012,8 +47064,11 @@ def _ask_crate(
     elif which == "continuous":
         del options["max_nodes"]  # one local solve
         options["from_duals"] = _crate_start_duals(model, warm_start)
-    elif which not in ("geometric", "spatial"):  # a spatial search is serial
-        options["threads"] = _milp_tree_threads()
+    elif which == "spatial":
+        if threads > 1:  # the search is serial, but products may be written out as a MILP
+            options["threads"] = threads
+    elif which != "geometric":
+        options["threads"] = threads if threads > 1 else _milp_tree_threads()
     if which == "logic":
         options["switched"] = True
     if which in ("logic", "spatial"):
@@ -47025,6 +47080,8 @@ def _ask_crate(
         if which == "continuous":  # little is left to do once it is proven
             share, most = _CONVEX_LOOK_SHARE, _CONVEX_LOOK_MAX_S
         options["prove_time_s"] = min(share * seconds, most)
+    if on_node is not None:
+        options["on_node"] = on_node(work)
     bridge = _debug_bridge(debug, work, options)
     asked = time.perf_counter()
     try:
@@ -47111,6 +47168,51 @@ def _ask_crate(
     else:
         _setup_clock.disarm()  # an answer, a point or a bound to check and report
     return result
+
+
+def _crate_node_hook(node_callback: Callable, model: Model, t_start: float, told: list[int]) -> Any:
+    """``on_node`` of the crate for ``node_callback``: called after each node, on this thread,
+    with values, bounds and the point for ``model``, the one the crate was given.
+
+    ``told[0]`` counts the calls. A callback that raises is logged and the search goes on, as
+    on the other routes."""
+    from discopt.callbacks import CallbackContext
+
+    def on_node(
+        nodes: int, bound: Optional[float], best: Optional[float], node_bound: float, x: np.ndarray
+    ) -> None:
+        told[0] += 1
+        gap = None
+        if bound is not None and best is not None:
+            gap = abs(best - bound) / max(1.0, abs(best))  # as ``TreeManager::gap``
+        ctx = CallbackContext(
+            node_count=nodes,
+            incumbent_obj=best,
+            best_bound=bound,
+            gap=gap,
+            elapsed_time=time.perf_counter() - t_start,
+            x_relaxation=x,
+            node_bound=node_bound,
+        )
+        try:
+            node_callback(ctx, model)
+        except Exception as e:  # a user callback must not abort the solve
+            logger.warning("Node callback raised an exception: %s", e)
+
+    return _timing.as_interpreted(on_node)
+
+
+def _warn_no_node_told(told: list[int]) -> None:
+    """Say that a ``node_callback`` was not called, as an LP's solve does (#1535)."""
+    import warnings
+
+    if told[0] == 0:
+        warnings.warn(
+            "node_callback not called: the model was solved before a node of the "
+            "branch-and-bound tree had a relaxation to report.",
+            UserWarning,
+            stacklevel=2,
+        )
 
 
 def _debug_bridge(debug: Optional["DebugSession"], model: Model, options: dict[str, Any]) -> Any:

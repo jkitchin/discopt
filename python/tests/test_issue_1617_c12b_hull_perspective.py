@@ -216,6 +216,7 @@ def _solve(monkeypatch, flag, method="hull", **box):
     return build_synthesis_nl(**box).solve(gdp_method=method, time_limit=600)
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_hull_root_bound_is_the_perspective_relaxation(monkeypatch):
     r = _solve(monkeypatch, "1")
     assert r.status == "optimal"

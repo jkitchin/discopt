@@ -231,9 +231,9 @@ def test_a_python_function_is_refused():
 
 
 @built
-def test_callbacks_are_refused():
+def test_a_cut_callback_is_refused():
     with pytest.raises(ValueError, match="solver='rust'"):
-        _nonconvex().solve(solver="rust", node_callback=lambda *a: None)
+        _nonconvex().solve(solver="rust", cut_callback=lambda *a: [])
 
 
 @built
