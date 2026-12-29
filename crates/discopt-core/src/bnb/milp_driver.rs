@@ -596,6 +596,44 @@ pub trait MilpNodeHook: Sync {
     /// a hook that looks for incumbents ([`MilpLazyHook::incumbent_candidate`]) does it
     /// here.
     fn visit(&self, _x: &[f64]) {}
+
+    /// Rows of the same kind that count against neither [`MilpOptions::node_hook_rounds`] nor
+    /// [`MilpOptions::node_hook_cut_cap`], asked for at the same points after
+    /// [`Self::separate_node`]: those of someone else, whom the hook speaks for
+    /// ([`crate::caller_cuts`]). It has to end by itself, by [`HookedNode::round`].
+    fn more_rows(&self, _x: &[f64], _at: &HookedNode<'_>) -> Vec<GomoryCut> {
+        Vec::new()
+    }
+}
+
+/// The node that [`MilpNodeHook::more_rows`] is asked at.
+#[derive(Debug, Clone, Copy)]
+pub struct HookedNode<'a> {
+    /// Its number in the search.
+    pub number: usize,
+    /// Whether it is the first one.
+    pub is_root: bool,
+    /// How often it was solved again with new rows so far.
+    pub round: usize,
+    /// Its box, by structural column.
+    pub lower: &'a [f64],
+    /// See `lower`.
+    pub upper: &'a [f64],
+    /// A lower bound of the search's objective over it.
+    pub bound: f64,
+}
+
+/// A hook without [`MilpNodeHook::more_rows`], for a search with another objective.
+struct Unasked<'a>(&'a dyn MilpNodeHook);
+
+impl MilpNodeHook for Unasked<'_> {
+    fn separate_node(&self, x: &[f64]) -> MilpNodeVerdict {
+        self.0.separate_node(x)
+    }
+
+    fn visit(&self, x: &[f64]) {
+        self.0.visit(x);
+    }
 }
 
 /// An external per-node **lower-bound** source (Python-MILP-tree retirement: the
@@ -4783,9 +4821,12 @@ fn try_central_rounding(
     }
     let _t = crate::profile::Timer::new(crate::profile::Phase::CentralRounding);
     crate::profile::incr(crate::profile::Ctr::CentralRoundingRuns);
-    let local = deadline.map(|d| {
-        let left = d.saturating_duration_since(crate::clock::Instant::now());
-        crate::clock::Instant::now() + left.mul_f64(CENTRAL_ROUNDING_TIME_SHARE)
+    let local = deadline.map(|d| match crate::clock::is_deterministic() {
+        true => d, // a share (role 2): under `determine` it ends on its iterations
+        false => {
+            let left = d.saturating_duration_since(crate::clock::Instant::now());
+            crate::clock::Instant::now() + left.mul_f64(CENTRAL_ROUNDING_TIME_SHARE)
+        }
     });
     let center = crate::lp::analytic_center::analytic_center(
         &base.csc,
@@ -4936,9 +4977,12 @@ fn try_feasibility_pump(
     seed: u64,
 ) -> Option<(Vec<f64>, f64)> {
     crate::profile::incr(crate::profile::Ctr::FeasPumpRuns);
-    let local = deadline.map(|d| {
-        let left = d.saturating_duration_since(crate::clock::Instant::now());
-        crate::clock::Instant::now() + left.mul_f64(FEASIBILITY_PUMP_TIME_SHARE)
+    let local = deadline.map(|d| match crate::clock::is_deterministic() {
+        true => d, // a share (role 2): under `determine` it ends on its rounds
+        false => {
+            let left = d.saturating_duration_since(crate::clock::Instant::now());
+            crate::clock::Instant::now() + left.mul_f64(FEASIBILITY_PUMP_TIME_SHARE)
+        }
     });
     let feastol = opts.simplex.tol.max(1e-6);
     let ints: Vec<usize> = (0..ns).filter(|&j| is_int[j]).collect();
@@ -5247,7 +5291,10 @@ fn fix_and_complete(
         if left.is_zero() {
             return Err(FixFail::NoTime);
         }
-        simplex.deadline = Some(crate::clock::Instant::now() + left.mul_f64(0.25));
+        simplex.deadline = Some(match crate::clock::is_deterministic() {
+            true => d, // a share (role 2): under `determine` the LP ends on its iterations
+            false => crate::clock::Instant::now() + left.mul_f64(0.25),
+        });
     }
     // HiGHS `tryRoundedPoint`: the completion LP gets `max(10000, 2 *
     // firstrootlpiters)` iterations and, when fewer than a fifth of the columns are
@@ -6009,9 +6056,13 @@ fn try_rens_highs(
     if left <= 0.0 {
         return None;
     }
+    // A share of the time left, at most a second (role 2): under `clock::determine` the
+    // caller's deadline, and the dive ends on its own counts (a fixing step per free
+    // integer, the simplex's `max_iter`). #2610: on a clock 10000 times as slow the second
+    // ended clay0303hfsg's dives early and changed its value in the last bits.
     let dive_window = |now: crate::clock::Instant| {
         let left = deadline.map_or(10.0, |d| d.saturating_duration_since(now).as_secs_f64());
-        now + std::time::Duration::from_secs_f64((0.1 * left).min(1.0))
+        crate::clock::stage_end(now + std::time::Duration::from_secs_f64((0.1 * left).min(1.0)))
     };
     let mut dive_deadline = dive_window(t0);
     crate::profile::incr(crate::profile::Ctr::SubMipRensRun);
@@ -8754,6 +8805,10 @@ fn solve_milp_node_hooked_at(
 /// fewer automorphisms; it never adds an unverified one.
 fn symmetry_detection_budget(time_limit_s: Option<f64>) -> std::time::Duration {
     let cap = SYMMETRY_DETECTION_CAP;
+    if crate::clock::is_deterministic() {
+        // A cap (role 2): under `determine` detection ends on its tries and rounds.
+        return crate::clock::budget(cap);
+    }
     match time_limit_s {
         Some(t) if t.is_finite() && t >= 0.0 => cap.min(std::time::Duration::from_secs_f64(t)),
         _ => cap,
@@ -8873,7 +8928,8 @@ fn solve_milp_node_search_sym(
             [dc, dl, du, db],
             [is_int, implied.clone()],
             want,
-            (SYMMETRY_DETECTION_CAP, solve_end),
+            // A cap (role 2), read here: the detection may run on a thread of the tree.
+            (crate::clock::budget(SYMMETRY_DETECTION_CAP), solve_end),
         )
     };
     if !lex && !orb && !choose {
@@ -8986,6 +9042,9 @@ fn settle_unbounded(
             o.max_nodes = o.max_nodes.min(UNBOUNDED_SETTLE_MAX_NODES);
             // #2770: a zero-objective feasibility search, not the caller's: no pool entries.
             let _no_pool = incumbent_pool::Suspend::enter();
+            // Who is asked for rows would be told of bounds on that objective.
+            let unasked = node.map(Unasked);
+            let node = unasked.as_ref().map(|h| h as &dyn MilpNodeHook);
             let feas = solve_milp_node_search(csc, m, n, &zero, l, u, b, 0.0, &o, None, lazy, node);
             match feas.status {
                 MilpStatus::Optimal | MilpStatus::Feasible => MilpStatus::Unbounded,
@@ -11899,9 +11958,12 @@ fn probed_box(
 ) -> Option<(Vec<f64>, Vec<f64>)> {
     let (col_ptr, row_idx, vals) = csc.raw();
     let t0 = crate::clock::Instant::now();
+    // A share (role 2): under `determine` the probe ends on its count of probes.
     let late = || {
-        opts.time_limit_s
-            .is_some_and(|t| t0.elapsed().as_secs_f64() >= NOISE_PROBE_TIME_SHARE * t)
+        !crate::clock::is_deterministic()
+            && opts
+                .time_limit_s
+                .is_some_and(|t| t0.elapsed().as_secs_f64() >= NOISE_PROBE_TIME_SHARE * t)
     };
     let first = fbbt_rows(csc, m, n, l, u, b, is_int, opts.simplex.tol);
     if first.infeasible {
@@ -15254,12 +15316,13 @@ fn solve_milp_node_search(
                         d.saturating_duration_since(crate::clock::Instant::now())
                             .as_secs_f64()
                     });
-                    Some(
+                    // Role 2: under `clock::determine` the caller's deadline (#2610).
+                    Some(crate::clock::stage_end(
                         crate::clock::Instant::now()
                             + std::time::Duration::from_secs_f64(
                                 (left * ROOT_DIVE_SHARE).min(ROOT_DIVE_MAX_S),
                             ),
-                    )
+                    ))
                 } else {
                     None
                 },
@@ -15894,6 +15957,7 @@ fn solve_milp_node_search(
                 if node_result_usable && !integral && !prunable {
                     h.visit(&out.result.solution);
                 }
+                let mut fresh = 0;
                 if node_result_usable
                     && !integral
                     && !prunable
@@ -15903,43 +15967,50 @@ fn solve_milp_node_search(
                     node_calls += 1;
                     match h.separate_node(&out.result.solution) {
                         MilpNodeVerdict::None => {}
-                        MilpNodeVerdict::Cuts(cuts) => {
-                            let fresh = stage_node_cuts!(cuts);
-                            if fresh > 0 {
-                                // Re-open the node so it re-solves against the
-                                // tightened matrix (the rows fold in at this
-                                // batch's boundary). Its stored basis was saved
-                                // above, so the re-solve warm-starts through the
-                                // dual simplex once the cut rows are appended.
-                                //
-                                // Discarding this evaluation costs nothing in
-                                // soundness: the node keeps its parent-inherited
-                                // bound, which is valid over its box, and the
-                                // re-solve can only sharpen it.
-                                node_rounds.insert(id, rounds + 1);
-                                // Keep the bound this evaluation proved before
-                                // re-opening. `requeue_node` alone would leave
-                                // the node on its parent-inherited bound, and the
-                                // frontier minimum is what the driver reports as
-                                // the dual bound — so discarding a valid, tighter
-                                // node bound shows up directly as a weaker
-                                // certificate at the time limit (`clay0303hfsg`:
-                                // 1700.0 -> 3.98e-12). Sound: the node's LP
-                                // optimum over its own box is a valid lower bound
-                                // for that box, and the cuts just staged can only
-                                // tighten it further.
-                                tm.raise_node_bound(id, out.result.lower_bound);
-                                tm.requeue_node(id);
-                                continue;
-                            }
-                            // Every row was already in the relaxation, so a
-                            // re-solve would return this same point. Import the
-                            // result and let the node branch.
-                        }
-                        MilpNodeVerdict::Failed => {
-                            node_failed = true;
+                        MilpNodeVerdict::Cuts(cuts) => fresh = stage_node_cuts!(cuts),
+                        MilpNodeVerdict::Failed => node_failed = true,
+                    }
+                }
+                if node_result_usable && !integral && !prunable && !node_failed {
+                    let at = HookedNode {
+                        number: id.0,
+                        is_root: tm.node_depth(id) == Some(0),
+                        round: rounds as usize,
+                        lower: &batch.lb[k],
+                        upper: &batch.ub[k],
+                        bound: out.result.lower_bound,
+                    };
+                    for cut in h.more_rows(&out.result.solution, &at) {
+                        if lazy_sigs.insert(cut_signature(&cut)) {
+                            node_pending.push(cut);
+                            fresh += 1;
                         }
                     }
+                }
+                // With no fresh row every one was already in the relaxation, so a
+                // re-solve would return this same point. Import the result and let the
+                // node branch.
+                if fresh > 0 {
+                    // Re-open the node so it re-solves against the tightened matrix (the
+                    // rows fold in at this batch's boundary). Its stored basis was saved
+                    // above, so the re-solve warm-starts through the dual simplex once the
+                    // cut rows are appended.
+                    //
+                    // Discarding this evaluation costs nothing in soundness: the node keeps
+                    // its parent-inherited bound, which is valid over its box, and the
+                    // re-solve can only sharpen it.
+                    node_rounds.insert(id, rounds + 1);
+                    // Keep the bound this evaluation proved before re-opening.
+                    // `requeue_node` alone would leave the node on its parent-inherited
+                    // bound, and the frontier minimum is what the driver reports as the dual
+                    // bound -- so discarding a valid, tighter node bound shows up directly as
+                    // a weaker certificate at the time limit (`clay0303hfsg`: 1700.0 ->
+                    // 3.98e-12). Sound: the node's LP optimum over its own box is a valid
+                    // lower bound for that box, and the cuts just staged can only tighten it
+                    // further.
+                    tm.raise_node_bound(id, out.result.lower_bound);
+                    tm.requeue_node(id);
+                    continue;
                 }
             }
             // #2669: an integral vertex whose node LP bound already meets the
@@ -20112,7 +20183,9 @@ fn try_dive_repair(
         });
         let share = ROOT_DIVE_SHARE;
         let cap = ROOT_DIVE_MAX_S;
-        now + std::time::Duration::from_secs_f64((left * share).min(cap))
+        // Role 2: under `clock::determine` the caller's deadline, and the dive ends on its
+        // steps and the LP's iterations (#2610: a clock 10000 times as slow cut it short).
+        crate::clock::stage_end(now + std::time::Duration::from_secs_f64((left * share).min(cap)))
     });
     let mut dive_simplex = match dive_deadline {
         Some(d) => {

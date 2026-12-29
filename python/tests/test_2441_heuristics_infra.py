@@ -254,6 +254,7 @@ class TestSolveSwitches:
         with pytest.raises(ValueError):
             SolverTuning(heur_rins="sometimes")
 
+    @pytest.mark.usefixtures("other_routes")  # the switch reaches the Python heuristics
     def test_switch_off_stops_the_heuristic_in_a_solve(self):
         """gkocis runs ``subnlp`` in its solve; switched off it does not run, and
         the solve's certified answer is unchanged (a heuristic only offers points)."""

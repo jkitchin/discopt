@@ -288,6 +288,7 @@ impl Benders<'_> {
         let time = run.deadline.map_or(SLOPES, |d| {
             SLOPES.min(d.saturating_duration_since(Instant::now()))
         });
+        let time = discopt_core::clock::budget(time); // under `determine`, the solves' own caps
         let count = block.shared.len();
         let fixed = part(self.model, block, &As::At(x), violations).finish();
         let p = slopes(fixed, y, count, time);

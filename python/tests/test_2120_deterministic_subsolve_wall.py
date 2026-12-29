@@ -67,7 +67,11 @@ def _install_stall(monkeypatch, factor: float) -> dict:
     return seen
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_deterministic_solve_is_invariant_to_a_stalled_subsolve_clock(monkeypatch):
+    # The stall reaches the Python routes' POUNCE calls only. Since #2972 a
+    # ``deterministic=True`` solve goes to the Rust crate, whose slowed-clock twin is
+    # ``crates/discopt-solver/tests/deterministic.rs``.
     """A 1000x stall relative to every POUNCE cap leaves the answer bit-identical."""
     ref = _dispersion().solve(**_CAP)
     seen = _install_stall(monkeypatch, _STALL)

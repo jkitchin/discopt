@@ -60,6 +60,7 @@ def test_deterministic_is_handed_to_the_kernel(monkeypatch):
     assert all("deterministic" not in c for c in free)
 
 
+@pytest.mark.usefixtures("other_routes")
 def test_reliability_pass_does_not_read_the_clock_under_deterministic(monkeypatch):
     spec = _capture_main_calls(monkeypatch, deterministic=True)[0]
     for k in (*_TIMING_KEYS, "max_nodes", "deterministic"):

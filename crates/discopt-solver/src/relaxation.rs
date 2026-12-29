@@ -174,6 +174,7 @@ pub fn solve_relaxation(
     opts: &SolveOptions,
     how: &RelaxationOptions,
 ) -> Result<Solution, BuildRefusal> {
+    let _determined = clock::determine(opts.deterministic, opts.time_limit);
     let expanded = one_per_scalar(model).transpose().map_err(|detail| {
         let kind = RefusalKind::Array;
         BuildRefusal { kind, detail }
@@ -199,6 +200,8 @@ pub(crate) fn solve_after(
     opts: &SolveOptions,
     first: First,
 ) -> Result<Solution, BuildRefusal> {
+    // Before the shares below, which are role 2 under it.
+    let _determined = clock::determine(opts.deterministic, opts.time_limit);
     let how = match first {
         First::Off => return crate::solve(model, opts),
         First::Shor => RelaxationOptions::default(),
@@ -210,7 +213,7 @@ pub(crate) fn solve_after(
         },
     };
     let started = Instant::now();
-    let share = |t: Duration| t / SHARE;
+    let share = |t: Duration| clock::budget(t / SHARE);
     let mut own = opts.clone();
     own.time_limit = opts.time_limit.map(share);
     // A model that cannot be read is refused, by its reason, in the search.
@@ -610,7 +613,10 @@ fn settled(
     let all: Option<Vec<Row>> = read.rows.iter().cloned().collect();
     if let (Some(own), true, true) = (all, small, read.objective.is_some()) {
         // The rest is for the local solve.
-        let share = deadline.map(|d| d - left().unwrap_or_default() / SHARE);
+        let share = deadline.map(|d| match clock::is_deterministic() {
+            true => d,
+            false => d - left().unwrap_or_default() / SHARE,
+        });
         let left = || share.map(|d| d.saturating_duration_since(Instant::now()));
         let mut found = relaxed(&read, own, how, &mut known, &left);
         if found.infeasible && out.x.is_none() {
@@ -655,7 +661,9 @@ fn settled(
             }
             s
         });
-        own.time_limit = Some(left().map_or(LOCAL_MAX, |t| LOCAL_MAX.min(t)));
+        own.time_limit = Some(clock::budget(
+            left().map_or(LOCAL_MAX, |t| LOCAL_MAX.min(t)),
+        ));
         let found = first_point(model, &own, &mut local)?;
         out.local_calls = found.local_calls;
         if let Some(x) = found.x {
@@ -682,7 +690,7 @@ fn settled(
             if clock::over(deadline) {
                 break;
             }
-            let time = left().map_or(LOCAL_MAX, |t| LOCAL_MAX.min(t));
+            let time = clock::budget(left().map_or(LOCAL_MAX, |t| LOCAL_MAX.min(t)));
             out.local_calls += 1;
             let Some((x, k)) = local.solve_dual(&from, lo, hi, time) else {
                 continue;

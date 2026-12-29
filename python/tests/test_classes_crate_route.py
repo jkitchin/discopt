@@ -927,9 +927,7 @@ def test_a_condition_is_met_as_it_is_written():
         ("gdp_method", "simplex"),
         ("gdp_method", "binary_multiplication"),
         ("gdp_method", "loa"),
-        ("deterministic", True),
         ("sensitivity", True),
-        ("cut_callback", lambda ctx, model: []),
         ("solution_pool", True),
         ("solution_pool_capacity", 5),
         ("milp_backend", "highs"),
@@ -968,8 +966,6 @@ def test_a_setting_of_the_other_routes_names_them(monkeypatch, which, key):
 @pytest.mark.parametrize(
     "options",
     [
-        {"cut_callback": lambda ctx, model: []},
-        {"deterministic": True},
         {"tuning": SolverTuning()},
     ],
     ids=lambda o: next(iter(o)),
@@ -977,6 +973,16 @@ def test_a_setting_of_the_other_routes_names_them(monkeypatch, which, key):
 def test_such_a_solve_does_not_ask_the_crate(crate, build, options):
     r = build().solve(time_limit=30, **options)
     assert crate == [] and not of_the_crate(r)
+    assert r.objective == pytest.approx({_milp: -12.0, _nonconvex: -9.0}[build], abs=1e-4)
+
+
+@needs_crate
+@pytest.mark.parametrize("build", [_milp, _nonconvex])
+def test_a_deterministic_solve_is_the_crate_s(crate, build):
+    """#2610: the crate honours ``deterministic``, so such a solve stays on it."""
+    assert S._crate_declines("spatial", {"deterministic": True}) is None
+    r = build().solve(time_limit=30, deterministic=True)
+    assert crate and of_the_crate(r)
     assert r.objective == pytest.approx({_milp: -12.0, _nonconvex: -9.0}[build], abs=1e-4)
 
 

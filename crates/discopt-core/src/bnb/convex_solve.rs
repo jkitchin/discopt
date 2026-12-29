@@ -14,8 +14,8 @@ use crate::bnb::convex_finish::Standing;
 use crate::bnb::convex_model::{ConvexModel, LinearRow, Proof, Scratch, Tangent};
 use crate::bnb::hull_cuts::{HullRow, Hulls};
 use crate::bnb::milp_driver::{
-    solve_milp_node_hooked, MilpDebugControl, MilpDebugHook, MilpDebugState, MilpLazyHook,
-    MilpLazyVerdict, MilpNodeHook, MilpNodeVerdict, MilpOptions, MilpStatus,
+    solve_milp_node_hooked, HookedNode, MilpDebugControl, MilpDebugHook, MilpDebugState,
+    MilpLazyHook, MilpLazyVerdict, MilpNodeHook, MilpNodeVerdict, MilpOptions, MilpStatus,
 };
 use crate::bnb::mode_cuts::Modes;
 use crate::bnb::point_check::PointCheck;
@@ -25,6 +25,7 @@ use crate::bnb::spatial_solve::{
     Solution, SolveMethod, SolveOptions, SolveStatus,
 };
 use crate::bnb::support_cuts::supports;
+use crate::caller_cuts::{self, Asking};
 use crate::clock::Instant;
 use crate::debug::{self, within};
 use crate::expr::{ConstraintRepr, ConstraintSense, ModelRepr, ObjectiveSense, VarType};
@@ -496,6 +497,7 @@ impl<'a> ProvenConvex<'a> {
         let part = within("first points");
         let search = local.map(|solver| {
             let mut search = LocalSearch::new(model, solver, (lo.clone(), hi.clone()), deadline);
+            search.limit = crate::clock::limit();
             search.open(start, &mut points);
             centre = search.relaxed.clone();
             search
@@ -534,6 +536,7 @@ impl<'a> ProvenConvex<'a> {
             root_rounds: AtomicUsize::new(0),
             hulls: Hulls::find(&convex.rows, &convex.lo, &convex.hi, &convex.integer),
             modes: Modes::find(&convex),
+            asking: Asking::of(model).map(|a| a.valued(convex.sign, 0.0)),
             state: Mutex::new(State {
                 points,
                 search,
@@ -548,6 +551,7 @@ impl<'a> ProvenConvex<'a> {
                 starters: None,
                 hull_last: None,
                 hull_idle: 0,
+                caller: (0, None, 0),
                 known: HashMap::new(),
                 at_nodes: Vec::new(),
                 standing: Standing::default(),
@@ -574,7 +578,8 @@ pub(super) struct State<'a> {
     /// Assignments whose NLP was solved.
     pub(super) solved: HashSet<Vec<i64>>,
     /// When the next search for a first point may start.
-    hunt_at: Option<Instant>,
+    /// When to hunt again, in the time of [`Master::spent`].
+    hunt_at: Option<Duration>,
     /// A point where the terms are smooth, for [`INWARD`].
     pub(super) interior: Vec<f64>,
     /// Every cut found, by atom; and what identifies it.
@@ -589,6 +594,9 @@ pub(super) struct State<'a> {
     /// did not raise it.
     hull_last: Option<f64>,
     hull_idle: usize,
+    /// The rounds of the caller's rows on the relaxation, its value before the last one and
+    /// how many in a row did not raise it.
+    caller: (usize, Option<f64>, usize),
     pub(super) known: HashMap<CutKey, Vec<f64>>,
     /// Which of [`Self::cuts`] a fractional node of the search asked for, ascending.
     pub(super) at_nodes: Vec<usize>,
@@ -621,6 +629,8 @@ pub(super) struct Master<'c, 'a> {
     root_rounds: AtomicUsize,
     hulls: Hulls,
     modes: Modes,
+    /// Whom the relaxation and the tree ask for rows.
+    pub(super) asking: Option<Asking>,
     state: Mutex<State<'a>>,
 }
 
@@ -644,6 +654,15 @@ impl State<'_> {
 impl<'a> Master<'_, 'a> {
     pub(super) fn lock(&self) -> MutexGuard<'_, State<'a>> {
         self.state.lock().expect("a tangent separator panicked")
+    }
+
+    /// The time since the search began; under [`crate::clock::determine`] the work of the
+    /// local search instead, which a slower clock does not change.
+    fn spent<S: LocalSolver + ?Sized>(&self, search: &LocalSearch<'_, S>) -> Duration {
+        match crate::clock::is_deterministic() {
+            true => search.elapsed(),
+            false => self.started.elapsed(),
+        }
     }
 
     pub(super) fn left(&self) -> Duration {
@@ -765,6 +784,8 @@ impl<'a> Master<'_, 'a> {
         if time.is_zero() {
             return None;
         }
+        // Under `determine` the solver's iterations are the call's work.
+        let time = crate::clock::budget(time);
         let (mut lo, mut hi) = (self.convex.lo[..n].to_vec(), self.convex.hi[..n].to_vec());
         let mut x0 = x[..n].to_vec();
         for &j in &self.convex.integer {
@@ -801,6 +822,8 @@ impl<'a> Master<'_, 'a> {
             return;
         };
         if let Some(best) = &st_ref.points.best {
+            // In the units of `near_turn`: under `determine`, the work done.
+            let mark = search.mark_at(now);
             let Some(end) = search.near_turn(NEAR_SHARE) else {
                 return;
             };
@@ -812,16 +835,19 @@ impl<'a> Master<'_, 'a> {
             st = self.lock();
             let better = st.points.value() < before;
             let search = st.search.as_mut().expect("it was there");
-            search.near_done(now.elapsed(), better);
+            let took = search.since(mark);
+            search.near_done(took, better);
         } else {
-            let elapsed = self.started.elapsed();
+            let elapsed = self.spent(search);
             match st_ref.hunt_at {
                 None if elapsed < HUNT_AFTER => return,
-                Some(at) if now < at => return,
+                Some(at) if elapsed < at => return,
                 _ => {}
             }
             let first = st_ref.hunt_at.is_none();
-            let end = now + elapsed.max(HUNT_LEAST).min(self.left().mul_f64(HUNT_SHARE));
+            let end = crate::clock::stage_end(
+                now + elapsed.max(HUNT_LEAST).min(self.left().mul_f64(HUNT_SHARE)),
+            );
             drop(st);
             self.hunt(&Tree::Hunt(end, from), end);
             st = self.lock();
@@ -831,7 +857,8 @@ impl<'a> Master<'_, 'a> {
                     s.hunt(&mut st.points);
                 });
             }
-            st.hunt_at = Some(Instant::now() + self.started.elapsed() / 2);
+            let spent = st.search.as_ref().map_or(elapsed, |s| self.spent(s));
+            st.hunt_at = Some(spent + spent / 2);
         }
         // What another thread found is told of here.
         st.points.note();
@@ -1094,7 +1121,8 @@ impl<'a> Master<'_, 'a> {
         let kept = modes.into_iter().enumerate();
         let kept = kept.filter(|(i, row)| *i < first || binds(row));
         st.hull_rows.extend(kept.map(|(_, row)| row));
-        let time = (self.deadline).map(|_| Instant::now() + self.left().mul_f64(SUPPORT_SHARE));
+        let time = (self.deadline)
+            .map(|_| crate::clock::stage_end(Instant::now() + self.left().mul_f64(SUPPORT_SHARE)));
         let base = st.interior.clone();
         st.hull_rows.extend(supports(self.convex, &base, time));
         st.known.clear();
@@ -1178,7 +1206,10 @@ impl<'a> Master<'_, 'a> {
         let time = match tree {
             Tree::Relaxation => self
                 .deadline
-                .map(|_| ROOT_SHARE * self.left().as_secs_f64()),
+                .map(|_| match crate::clock::is_deterministic() {
+                    true => crate::clock::budget(self.left()).as_secs_f64(),
+                    false => ROOT_SHARE * self.left().as_secs_f64(),
+                }),
             Tree::Search => self.deadline.map(|_| self.left().as_secs_f64()),
             Tree::Hunt(end, _) | Tree::Near(_, _, end, _) => until(end),
         };
@@ -1300,6 +1331,10 @@ impl MilpLazyHook for Master<'_, '_> {
                 rows.extend(more.iter().map(|row| as_cut(row, c.lo.len())));
                 st.mode_rows.extend(more);
             }
+            // The caller sees the point that the terms leave.
+            if rows.is_empty() {
+                rows = self.caller_rows(st, x, c.offset + value);
+            }
             if rows.is_empty() {
                 return MilpLazyVerdict::Accept;
             }
@@ -1351,6 +1386,34 @@ impl MilpLazyHook for Master<'_, '_> {
     }
 }
 
+impl Master<'_, '_> {
+    /// The caller's rows at the point `x` of the relaxation, of the value `value`. They stay for
+    /// the tree.
+    fn caller_rows(&self, st: &mut State, x: &[f64], value: f64) -> Vec<GomoryCut> {
+        let Some(asking) = &self.asking else {
+            return Vec::new();
+        };
+        let (rounds, last, idle) = &mut st.caller;
+        let pays = last.is_none_or(|last| caller_cuts::pays(last, value, idle));
+        if *rounds >= caller_cuts::ROOT_ROUNDS || !pays || self.over() {
+            return Vec::new();
+        }
+        (*rounds, *last) = (*rounds + 1, Some(value));
+        let n = self.convex.lo.len();
+        let (lo, hi) = self.box_of(n);
+        let new = asking.rows(x, (&lo, &hi), value, 0);
+        let new = new.into_iter().map(|row| HullRow {
+            terms: row.cols.into_iter().zip(row.coeffs).collect(),
+            rhs: row.rhs,
+        });
+        // One that is there and still broken by a little.
+        let new: Vec<HullRow> = new.filter(|row| !st.hull_rows.contains(row)).collect();
+        let rows = new.iter().map(|row| as_cut(row, n)).collect();
+        st.hull_rows.extend(new);
+        rows
+    }
+}
+
 impl MilpNodeHook for Master<'_, '_> {
     fn separate_node(&self, x: &[f64]) -> MilpNodeVerdict {
         let st = &mut *self.lock();
@@ -1369,6 +1432,10 @@ impl MilpNodeHook for Master<'_, '_> {
 
     fn visit(&self, x: &[f64]) {
         self.look_for_point(x);
+    }
+
+    fn more_rows(&self, x: &[f64], at: &HookedNode<'_>) -> Vec<GomoryCut> {
+        (self.asking.as_ref()).map_or_else(Vec::new, |asking| asking.at_milp_node(x, at))
     }
 }
 
@@ -1454,7 +1521,9 @@ pub(super) fn milp_options(
         objective_cutoff: None,
         node_hook_rounds: 0,
         node_hook_cut_cap: 0,
-        root_cut_time_s: Some(time_limit_s.map_or(15.0, |t| (0.25 * t).clamp(0.5, 15.0))),
+        // A share of the time (role 2): a deterministic root ends on its round counts.
+        root_cut_time_s: (!crate::clock::is_deterministic())
+            .then(|| time_limit_s.map_or(15.0, |t| (0.25 * t).clamp(0.5, 15.0))),
         root_cut_noinc_time_s: None,
         convex_terms: None,
         root_cut_prune: true,

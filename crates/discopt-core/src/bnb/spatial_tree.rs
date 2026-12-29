@@ -37,6 +37,7 @@ use crate::bnb::spatial_propagate::{
 };
 use crate::bnb::spatial_solve::box_centre;
 use crate::bnb::uni_tangent_cuts::{collect_uni_atoms, UniAtom};
+use crate::caller_cuts::{self, Asking};
 use crate::clock::Instant;
 use crate::debug::{At, Fate, Look, Miss, Nothing, Progress, Raw, RawFate, RawRelaxed, Tap};
 use crate::lp::basis::Basis;
@@ -1430,14 +1431,14 @@ pub fn solve_spatial_tree_watched(
     watch: Option<&mut WatchFn<'_>>,
 ) -> SpatialTreeResult {
     solve_spatial_tree_recorded(
-        spec, config, opts, hook, None, value_fn, None, 0.0, watch, None, None,
+        spec, config, opts, hook, None, value_fn, None, 0.0, watch, None, None, None,
     )
 }
 
 /// [`solve_spatial_tree_watched`] that writes its splits and leaves to `record` (#2610). If
 /// that holds the leaves of an earlier search, the root is solved again, for its cuts and
 /// its basis, and then these leaves are open in place of its two children. `region` is
-/// asked before a box is split.
+/// asked before a box is split, and `asking` for rows at each node.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn solve_spatial_tree_recorded(
     spec: &SpatialKernelSpec,
@@ -1451,10 +1452,12 @@ pub(crate) fn solve_spatial_tree_recorded(
     watch: Option<&mut WatchFn<'_>>,
     record: Option<&mut Record>,
     region: Option<&mut RegionFn<'_>>,
+    asking: Option<&Asking>,
 ) -> SpatialTreeResult {
     let mut floor = FloorState::new(floor_hook, floor_after_s);
     let mut res = solve_tree(
-        spec, config, opts, hook, value_fn, None, lns_hook, None, &mut floor, watch, record, region,
+        spec, config, opts, hook, value_fn, None, lns_hook, None, &mut floor, watch, record,
+        region, asking,
     );
     res.bound = floor.under(&res);
     withdraw_contradicted(&mut res);
@@ -1552,7 +1555,7 @@ pub fn solve_spatial_tree_floored(
     let mut st = FloorState::new(floor_hook, first_after_s);
     let mut res = solve_tree(
         spec, config, opts, hook, value_fn, observer, lns_hook, box_proof, &mut st, None, None,
-        None,
+        None, None,
     );
     res.bound = st.under(&res);
     withdraw_contradicted(&mut res);
@@ -1599,6 +1602,7 @@ fn solve_tree(
     mut watch: Option<&mut WatchFn<'_>>,
     mut record: Option<&mut Record>,
     mut region: Option<&mut RegionFn<'_>>,
+    asking: Option<&Asking>,
 ) -> SpatialTreeResult {
     let mut n_lns_hook_calls = 0usize;
     let mut n_lns_hook_improvements = 0usize;
@@ -2398,6 +2402,21 @@ fn solve_tree(
         };
         n_lp_solves += node.n_lp_solves;
         n_node_pivots += node.n_pivots;
+        // Not in the times above, which the search goes by: a caller who writes nothing
+        // leaves it as it is.
+        if let Some(asking) = asking {
+            node_cuts = caller_cut_loop(
+                spec,
+                (&lo, &hi),
+                config,
+                &node_opts,
+                (asking, node_count, parent_bound),
+                &mut node,
+                node_cuts,
+                (&mut n_lp_solves, &mut n_node_pivots),
+                tol_robust_here,
+            );
+        }
         n_warm_starts += usize::from(node.warm_started);
         n_warm_shape_mismatch += usize::from(node.warm_shape_mismatch);
         if let Some(obs) = observer.as_mut() {
@@ -2775,8 +2794,12 @@ fn solve_tree(
         if config.pseudocost_branching && frac_int.is_some() {
             let search_time = || t_tree_start.elapsed().saturating_sub(mip_cut_time);
             // Strong branching amortises only over a long tree: see
-            // `strong_branching_affordable`.
+            // `strong_branching_affordable`. Under `clock::determine` it is affordable in
+            // every tree, the short ones a search runs near its best point included, whose
+            // configs do not set `deterministic` (#2610: a clock 40x as slow changed
+            // tspn08's objective in its last bits through such a tree).
             let affordable = config.deterministic
+                || crate::clock::is_deterministic()
                 || deadline.is_none_or(|d| {
                     strong_branching_affordable(
                         search_time(),
@@ -5282,7 +5305,9 @@ const MIP_MIN_GAIN: f64 = 1e-4;
 /// Pivots the loop may spend, as a multiple of the first root LP's rows and columns. A
 /// deterministic budget, so the search stays reproducible.
 const MIP_PIVOT_FACTOR: usize = 2;
-/// Share of the time left the loop may spend, unless the search is `deterministic`.
+/// Share of the time left the loop may spend, unless the search is `deterministic`: then it
+/// ends on its rounds and pivots, and on the deadline only (role 1). Without that end a
+/// deterministic MINLPLib watercontamination0202r spent 113 s of a 10 s limit here.
 const MIP_TIME_SHARE: f64 = 0.1;
 /// Share of the root gap (to the incumbent) the cuts must close to be kept. The rows cost
 /// every node LP and re-steer branching, and a root they barely move does not pay for that
@@ -5291,6 +5316,23 @@ const MIP_TIME_SHARE: f64 = 0.1;
 const MIP_MIN_GAP_SHARE: f64 = 0.2;
 /// The same without an incumbent, as a share of the root objective's size.
 const MIP_MIN_REL_GAIN: f64 = 0.01;
+
+/// How long [`mip_cut_loop`] may run from `start`: [`MIP_TIME_SHARE`] of the time to the
+/// deadline; no end when the tree is `deterministic` (a `trial`, whose deadline is a slice,
+/// not the caller's) or has no deadline; and under [`crate::clock::determine`] the whole
+/// time to the deadline, which is then the caller's (role 1).
+fn mip_time_cap(
+    deadline: Option<Instant>,
+    start: Instant,
+    deterministic: bool,
+) -> Option<Duration> {
+    let left = deadline?.saturating_duration_since(start);
+    match (crate::clock::is_deterministic(), deterministic) {
+        (true, _) => Some(left),
+        (false, true) => None,
+        (false, false) => Some(left.mul_f64(MIP_TIME_SHARE)),
+    }
+}
 
 /// #2904: separate c-MIR cuts of the root LP ([`crate::bnb::kernel_mip_cuts`]).
 ///
@@ -5322,10 +5364,7 @@ fn mip_cut_loop(
     strong_branch_probe::delay();
     let budget = MIP_PIVOT_FACTOR.saturating_mul(node.basis.col_status.len());
     let t_start = Instant::now();
-    let time_cap = opts
-        .deadline
-        .filter(|_| !config.deterministic)
-        .map(|d| d.saturating_duration_since(t_start).mul_f64(MIP_TIME_SHARE));
+    let time_cap = mip_time_cap(opts.deadline, t_start, config.deterministic);
     let mut spent = 0usize;
     let mut best_bound = node.bound;
     let before = (node.clone(), inherited.clone());
@@ -5430,6 +5469,88 @@ fn mip_cut_loop(
     // Every LP solved here is over valid rows, so the best safe bound holds.
     node.bound = best_bound;
     kept
+}
+
+/// Add the rows that the caller writes for this node ([`caller_cuts`]).
+///
+/// They hold at every solution, so each LP here is a relaxation and the best safe bound of them
+/// counts. `node` and the returned cuts are those of the last LP that decided.
+#[allow(clippy::too_many_arguments)]
+fn caller_cut_loop(
+    spec: &SpatialKernelSpec,
+    (lo, hi): (&[f64], &[f64]),
+    config: &SpatialTreeConfig,
+    opts: &SimplexOptions,
+    (asking, number, inherited_bound): (&Asking, usize, f64),
+    node: &mut SpatialNodeResult,
+    inherited: NodeCuts,
+    (n_lp_solves, n_node_pivots): (&mut usize, &mut usize),
+    tol_robust: bool,
+) -> NodeCuts {
+    use crate::lp::basis::BASIC;
+    let rounds = match number {
+        1 => caller_cuts::ROOT_ROUNDS,
+        _ => caller_cuts::NODE_ROUNDS,
+    };
+    let mut best_bound = node.bound;
+    let mut cuts = inherited;
+    let mut idle = 0;
+    for _ in 0..rounds {
+        if node.status != LpStatus::Optimal || crate::clock::over(opts.deadline) {
+            break;
+        }
+        let bound = best_bound.max(inherited_bound);
+        let mut new = asking.rows(&node.x, (lo, hi), bound, number - 1);
+        // One that is there and still broken by a little.
+        new.retain(|r| !cuts.contains(r));
+        if new.is_empty() {
+            break;
+        }
+        let k = new.len();
+        let mut warm = node.basis.clone();
+        let n_total = warm.col_status.len();
+        warm.col_status.extend(std::iter::repeat_n(BASIC, k));
+        warm.basic_vars.extend(n_total..n_total + k);
+        let mut rows = cuts.rows.as_ref().clone();
+        let mut local = cuts.local.as_ref().clone();
+        local.extend(std::iter::repeat_n(false, k));
+        rows.extend(new);
+        let next = solve_spatial_node_tol(
+            spec,
+            lo,
+            hi,
+            false,
+            opts,
+            Some(&warm),
+            &rows,
+            config.node_lp_slack_retry,
+            tol_robust,
+        );
+        *n_lp_solves += next.n_lp_solves;
+        *n_node_pivots += next.n_pivots;
+        let decided = matches!(next.status, LpStatus::Optimal | LpStatus::Infeasible);
+        if !decided {
+            break;
+        }
+        cuts = NodeCuts::new(rows, local);
+        best_bound = best_bound.max(next.bound);
+        let before = node.obj;
+        // The first solve's record of what only it did, as in `separation_loop`.
+        let tightened = std::mem::take(&mut node.tightened);
+        let (ws, wm) = (node.warm_started, node.warm_shape_mismatch);
+        *node = next;
+        node.tightened = tightened;
+        node.warm_started = ws;
+        node.warm_shape_mismatch = wm;
+        if node.status == LpStatus::Infeasible {
+            return cuts;
+        }
+        if !caller_cuts::pays(before, node.obj, &mut idle) {
+            break;
+        }
+    }
+    node.bound = best_bound;
+    cuts
 }
 
 /// `b - A x` over the structural columns of `lp`.
@@ -5661,6 +5782,25 @@ fn open_split_point(p: f64, lo: f64, hi: f64) -> f64 {
 mod tests {
     use super::*;
     use crate::bnb::spatial_kernel::FixedRow;
+
+    /// A deterministic cut loop gives up its share of the time, not the deadline (#2610):
+    /// without one it ran 113 s of a 10 s limit on MINLPLib watercontamination0202r. A
+    /// `trial` tree, whose deadline is a slice of a race, keeps no cap (as before #2610).
+    #[test]
+    fn a_deterministic_cut_loop_still_ends_at_the_deadline() {
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(10);
+        let cap = |trial| mip_time_cap(Some(deadline), start, trial);
+        assert_eq!(cap(false), Some(Duration::from_secs(1)));
+        assert_eq!(cap(true), None, "a trial has no cap");
+        {
+            let _det = crate::clock::determine(true, Some(Duration::from_secs(10)));
+            assert_eq!(cap(true), Some(Duration::from_secs(10)));
+            assert_eq!(cap(false), Some(Duration::from_secs(10)));
+            assert_eq!(mip_time_cap(None, start, true), None);
+        }
+        assert_eq!(mip_time_cap(None, start, false), None);
+    }
 
     /// #2911: a pass pays once 128 more nodes fit in the time left, not 512. MINLPLib
     /// cecil_13 (30 s) averages about 0.1 s a node over its first nodes, primal hooks

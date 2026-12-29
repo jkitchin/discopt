@@ -45,6 +45,7 @@ import numpy as np
 # nonlinear bound tightening) are imported lazily at their nonlinear-path call
 # sites, so a pure LP/MILP/MIQP solve never pays JAX/XLA cold-start.
 from discopt import _heuristic_ledger, _setup_clock, _timing
+from discopt._cut_trust import note_unproven_cuts, withholds_what_rests_on_unproven_cuts
 from discopt._relax import _fallback
 from discopt._relax._numeric import EFFECTIVE_INF, row_bound_excess
 from discopt._relax.model_utils import flat_variable_bounds
@@ -22584,6 +22585,7 @@ def _carries_kernel_bound(fn: _F) -> _F:
 
 @_starts_solve_model_clock
 @_runs_solve_result_checks
+@withholds_what_rests_on_unproven_cuts
 @_solve_leaves_model_unchanged
 @_refusing_on_callback_failure
 @_scoped_fallback_warnings
@@ -22666,6 +22668,8 @@ def solve_model(
     highs_options: Optional[dict[str, Any]] = None,
     # #1620 B-04: user scaling for ``solver="pounce"``'s NLP arm.
     pounce_scaling: Optional[dict[str, Any]] = None,
+    # Whether the caller vouches for the cuts of ``cut_callback``; read by the decorator.
+    trust_cuts: bool = False,
     # #917: extra wall-clock seconds this solve may take *only if* it holds an
     # incumbent when ``time_limit`` expires. Set by ``Model.solve`` to the #844
     # fallback reserve it withheld, so a primary that found a primal reclaims the
@@ -22840,6 +22844,10 @@ def solve_model(
         on a model the route sends to the convex LP/QP engine, and on any other
         ``solver``, passing it raises ``ValueError``, as does combining it with
         a different ``nlp_scaling_method`` in ``pounce_options``.
+    trust_cuts : bool, default False
+        Your word that every feasible point satisfies every cut of
+        ``cut_callback``. Without it a result that rests on cuts that were not
+        proved valid certifies nothing (see :meth:`Model.solve`).
     ipopt_options : dict, optional
         Options passed to the NLP engine: POUNCE (the default ``nlp_solver``)
         or cyipopt (``nlp_solver="ipopt"``).
@@ -23989,11 +23997,6 @@ def solve_model(
     # --- #2610: the Python-free solver, crates/discopt-solver ---
     # Same place as SCIP and for the same reason: it does its own reformulation.
     if _solver == "rust":
-        if cut_callback is not None:
-            raise ValueError(
-                "solver='rust' runs its whole search in Rust; cut_callback needs the "
-                "default solver."
-            )
         if decomposition is not None:
             raise ValueError(
                 f"decomposition={decomposition!r} and solver='rust' name different "
@@ -24018,6 +24021,7 @@ def solve_model(
             node_callback=node_callback,
             lazy_constraints=lazy_constraints,
             incumbent_callback=incumbent_callback,
+            cut_callback=cut_callback,
         )
 
     # --- #1933: squared-form second-order cones to their norm form ---
@@ -24989,6 +24993,7 @@ def solve_model(
                 # the budget to the routes below, and its point is kept for
                 # ``Model.solve`` to verify and offer to their result.
                 if gp_result.gap_certified or gp_result.status == "time_limit":
+                    _warn_not_called(cut_callback=[0] if cut_callback is not None else None)
                     return gp_result
                 logger.info(
                     "GP fast path ended %s without a certificate; continuing to the other routes",
@@ -26814,6 +26819,14 @@ def solve_model(
             " and ".join(_feasibility_callbacks),
         )
     _pure_continuous_force_spatial = _callbacks_force_bb and _pure_continuous
+
+    def _without_a_tree(res: SolveResult) -> SolveResult:
+        _warn_not_called(
+            node_callback=[0] if node_callback is not None else None,
+            cut_callback=[0] if cut_callback is not None else None,
+        )
+        return res
+
     if problem_class is not None:
         if problem_class == ProblemClass.LP and not _callbacks_force_bb:
             _lp_unused = [
@@ -26868,8 +26881,8 @@ def solve_model(
             if _pure_continuous:
                 if _pure_continuous_convexity_known and _pure_continuous_is_convex:
                     _declare_route("convex-qp: discopt convex QP solve")
-                    return _solve_qp(
-                        model, t_start, time_limit, prefer_pounce=nlp_solver == "pounce"
+                    return _without_a_tree(
+                        _solve_qp(model, t_start, time_limit, prefer_pounce=nlp_solver == "pounce")
                     )
                 _pure_continuous_force_spatial = True
             else:
@@ -27142,6 +27155,8 @@ def solve_model(
                 _record = getattr(cut_callback, "record_native_counts", None)
                 if callable(_record):
                     _record(_n_calls, _n_cuts)
+                # They hold for the neurons that the callback names.
+                note_unproven_cuts(cut_callback, _n_cuts)
                 if _relu_res is not None:
                     _relu_res.solver_stats = {
                         **(_relu_res.solver_stats or {}),
@@ -27322,7 +27337,7 @@ def solve_model(
             abs_gap_tol=abs_gap_tolerance,
         )
         if smooth is not None:
-            return smooth
+            return _without_a_tree(smooth)
         _withheld: list = []
 
         def _single_nlp(limit: float) -> SolveResult:
@@ -27374,14 +27389,14 @@ def solve_model(
                     abs_gap_tolerance,
                 )
                 if by_tangents is not None:
-                    return by_tangents
+                    return _without_a_tree(by_tangents)
                 if _so_far >= 0.9 * _nlp_slice:  # the slice, not the NLP, ended it
                     result = _single_nlp(time_limit)
         else:
             result = _single_nlp(time_limit)
         result.convex_fast_path = True
         if result.status == "optimal":
-            return result
+            return _without_a_tree(result)
         polished = _convex_polish_resolve(
             model,
             result,
@@ -27394,13 +27409,13 @@ def solve_model(
             abs_gap_tol=abs_gap_tolerance,
         )
         if polished is not None:
-            return polished
+            return _without_a_tree(polished)
         if _has_norm and not _slices:
             by_tangents = _convex_tangent_resolve(
                 model, result, time_limit, t_start, gap_tolerance, abs_gap_tolerance
             )
             if by_tangents is not None:
-                return by_tangents
+                return _without_a_tree(by_tangents)
         # The convex NLP may fail to certify for two reasons handled here.
         from discopt._relax.factorable_reform import has_clearable_denominator
 
@@ -27507,7 +27522,7 @@ def solve_model(
             # Nothing clearable, the model is smooth, and the NLP left a verified
             # point or stopped on a limit: return the NLP result unchanged (no
             # regression).
-            return result
+            return _without_a_tree(result)
 
     # --- Pure continuous: one local NLP, only when the caller asked for it ---
     # #2600: only ``skip_convex_check=True`` takes this route. A classifier that
@@ -27593,7 +27608,7 @@ def solve_model(
                     UserWarning,
                     stacklevel=3,
                 )
-            return _withhold_local_optimality_certificate(_cont_result)
+            return _without_a_tree(_withhold_local_optimality_certificate(_cont_result))
         logger.info(
             "Local NLP (skip_convex_check=True) returned error; "
             "falling back to spatial Branch-and-Bound (issue #266)"
@@ -39719,6 +39734,7 @@ _SETTLED_BEFORE_ROUTES = frozenset(
         "gdp_options",  # refused when the ``gdp_method`` does not read them
         "structure_cuts",  # ``True`` is refused, and ``False`` is what every route does
         "highs_options",  # named by ``_scoped_highs_options``
+        "trust_cuts",  # judges the finished result (``_cut_trust``)
     }
 )
 _GIVEN_POINT = frozenset({"initial_point", "warm_start"})
@@ -39750,6 +39766,7 @@ _ROUTE_HONOURS: dict[str, frozenset[str]] = {
         "node_callback",
         "lazy_constraints",
         "incumbent_callback",
+        "cut_callback",
     },
     "scip": _GIVEN_POINT | {"gap_tolerance", "abs_gap_tolerance", "max_nodes", "gdp_method"},
     "gurobi": frozenset(
@@ -46491,6 +46508,7 @@ def _solve_rust(
     node_callback: Optional[Callable] = None,
     lazy_constraints: Optional[Callable] = None,
     incumbent_callback: Optional[Callable] = None,
+    cut_callback: Optional[Callable] = None,
 ) -> SolveResult:
     """Solve the whole model with the Python-free Rust solver (#2610): ``solver="rust"``.
 
@@ -46564,6 +46582,9 @@ def _solve_rust(
         )
         options["writes_rows"] = lazy_constraints is not None
         _mark_callbacks_enforced()
+    cuts_asked = [0]
+    if cut_callback is not None:
+        options["on_cut"] = _crate_cut_hook(cut_callback, work, t_start, cuts_asked)
     bridge = _debug_bridge(debug, work, options)
     repr_ = _rust.model_to_repr(work, getattr(work, "_builder", None))
     before = time.perf_counter() - t_start
@@ -46572,10 +46593,17 @@ def _solve_rust(
     if bridge is not None:
         bridge.absorb(raw["debug"])
         t_start += raw["debug"]["held"]
+    if cut_callback is not None:
+        _refuse_excluding_cut(raw["cuts"])
     result = _rust_result(model, raw, wall_time=time.perf_counter() - t_start, start=start)
     _crate_root(model, raw, result, before)
-    if node_callback is not None:
-        _warn_no_node_told(nodes_told)
+    if cut_callback is not None:
+        _report_cuts(result, raw["cuts"])
+        _note_cuts_of(result, cut_callback)
+    _warn_not_called(
+        node_callback=nodes_told if node_callback is not None else None,
+        cut_callback=cuts_asked if cut_callback is not None else None,
+    )
     return result
 
 
@@ -46718,6 +46746,12 @@ _CRATE_HONOURS = frozenset(
         # Threads of the MILP engine's tree, alone and under a convex or a linearized
         # model. Every other search of the crate is serial, and no route behind it reads this.
         "threads",
+        # The crate's option of that name: each share of the time a stage is given becomes
+        # the counts it stops at, only the time limit is read from the clock, and every tree
+        # is serial. Before it, three crate solves of nvs13 explored 17, 23 and 17 nodes; on
+        # the 62 in-repo models the crate proves in 60 s, solved 5 times each beside two busy
+        # loops, 2 disagreed (nvs13 and tspn12), and none with it.
+        "deterministic",
     }
 )
 
@@ -46726,9 +46760,9 @@ _CRATE_HONOURS = frozenset(
 #: every other value names an algorithm.
 _CRATE_GDP_METHODS = frozenset({"big-m", "hull", "mbigm", "auto"})
 
-#: The classes whose search is a tree, so that ``node_callback`` has nodes to see (#2610) and
-#: ``incumbent_callback`` and ``lazy_constraints`` can send it on from a point. The others end
-#: with one LP or one local solve.
+#: The classes whose search is a tree, so that ``node_callback`` has nodes to see (#2610),
+#: ``cut_callback`` has some to cut at, and ``incumbent_callback`` and ``lazy_constraints`` can
+#: send it on from a point. The others end with one LP or one local solve.
 _CRATE_TREES = frozenset({"linear", "convex", "logic", "spatial"})
 
 
@@ -46750,7 +46784,16 @@ def _crate_declines(which: str, options: Mapping[str, Any]) -> Optional[str]:
         if name == "lazy_constraints" and which in _CRATE_TREES:
             # Alone on a MILP it has a route of its own on the same engine, which also repairs
             # the points it breaks (``_solve_milp_lazy_native``).
-            if which != "linear" or options.get("incumbent_callback") is not None:
+            with_it = (options.get("incumbent_callback"), options.get("cut_callback"))
+            if which != "linear" or any(other is not None for other in with_it):
+                continue
+        if name == "cut_callback" and which in _CRATE_TREES:
+            # A separator that the Rust MILP engine has built in (``native_milp_spec``, #2157)
+            # runs there without a call of Python at each node, if it is alone.
+            others = ("node_callback", "incumbent_callback", "lazy_constraints")
+            alone = all(options.get(other) is None for other in others)
+            built_in = alone and callable(getattr(value, "native_milp_spec", None))
+            if which != "linear" or not built_in:
                 continue
         default = params[name].default if name in params else False
         if isinstance(value, dict) and not value:
@@ -46758,8 +46801,6 @@ def _crate_declines(which: str, options: Mapping[str, Any]) -> Optional[str]:
         if value is default or (isinstance(value, (bool, int, float, str)) and value == default):
             continue
         return f"option {name}"
-    if _deterministic_active():
-        return "deterministic"
     if _solver_tuning_is_set():
         return "a tuning in scope"
     for key, value in os.environ.items():
@@ -46942,6 +46983,8 @@ def _solve_by_crate(
     node_callback: Optional[Callable] = None,
     lazy_constraints: Optional[Callable] = None,
     incumbent_callback: Optional[Callable] = None,
+    cut_callback: Optional[Callable] = None,
+    deterministic: bool = False,
 ) -> Optional[SolveResult]:
     """Solve ``model`` with the Rust crate if it belongs to a class of ``takes``.
 
@@ -46952,9 +46995,15 @@ def _solve_by_crate(
     ``threads`` above 1 is the number the crate's MILP engine takes. 1 is the default of
     ``Model.solve``, so it asks for nothing: the engine takes :func:`_milp_tree_threads`, as
     it does for 0. ``gdp_method`` is one of :data:`_CRATE_GDP_METHODS`.
+
+    ``deterministic`` (or a scope with it on) is the crate's option of that name. The
+    shares of the time this function gives (the look for convexity, the proof) are then the
+    whole time left, and no Python heuristic is offered to the search: their ends were read
+    from the clock.
     """
     from discopt import _rust
 
+    deterministic = bool(deterministic or _deterministic_active())
     asked_threads = 1 if threads is None else _whole_option("threads", threads)
     takes = [which for which in takes if hasattr(_rust, _CRATE_CLASSES[which].entry)]
     if not takes:
@@ -46981,16 +47030,27 @@ def _solve_by_crate(
     def on_point(work: Model) -> Any:
         return _crate_point_hook(lazy_constraints, incumbent_callback, work, t0, said)
 
+    cuts_asked = [0]
+
+    def on_cut(work: Model) -> Any:
+        assert cut_callback is not None
+        return _crate_cut_hook(cut_callback, work, t0, cuts_asked)
+
+    steers = judged or cut_callback is not None
     for which in _crate_class_of(model, takes):
-        # The routes of a convex MINLP do not ask a callback about its points.
-        if which == "spatial" and not (judged and not _is_pure_continuous(model)):
-            prove = min(_CONVEX_LOOK_SHARE * left(), _CONVEX_LOOK_MAX_S)
+        if which == "convex" and judged and cut_callback is not None:
+            continue  # with both the crate has one search for every nonlinear model
+        # The routes of a convex MINLP ask no callback about its points or for cuts.
+        if which == "spatial" and not (steers and not _is_pure_continuous(model)):
+            prove = left()
+            if not deterministic:
+                prove = min(_CONVEX_LOOK_SHARE * prove, _CONVEX_LOOK_MAX_S)
             if not _plainly_nonconvex(model, prove) and _proved_convex_here(
                 model, prove, float(gap_tolerance), abs_gap_tol
             ):
                 return None  # a convex model has routes of its own, with multipliers
         find = None
-        if which == "spatial" and start is None and warm_start is None:
+        if which == "spatial" and start is None and warm_start is None and not deterministic:
             # Once: the crate may search in turns.
             find = functools.cache(functools.partial(_early_point, model, float(time_limit), left))
         held = 0.0 if debug is None else debug.held
@@ -47012,6 +47072,8 @@ def _solve_by_crate(
                 None if node_callback is None else on_node,
                 on_point if judged else None,
                 lazy_constraints is not None,
+                None if cut_callback is None else on_cut,
+                deterministic,
             )
         if debug is not None:
             t0 += debug.held - held  # nobody pays for a pause
@@ -47032,8 +47094,13 @@ def _solve_by_crate(
         if _format_bad_bound_entries(model, raw_lb, raw_ub):
             _check_finite_bounds(model, _declared_box_check(model))
         _check_model_scaling(model)
-        if node_callback is not None and not _crate_left_open(result):
-            _warn_no_node_told(told)
+        if cut_callback is not None:
+            _note_cuts_of(result, cut_callback)
+        if not _crate_left_open(result):
+            _warn_not_called(
+                node_callback=told if node_callback is not None else None,
+                cut_callback=cuts_asked if cut_callback is not None else None,
+            )
         result.wall_time = time.perf_counter() - t0
         return result
     return None
@@ -47118,11 +47185,14 @@ def _ask_crate(
     on_node: Optional[Callable[[Model], Any]] = None,
     on_point: Optional[Callable[[Model], Any]] = None,
     writes_rows: bool = False,
+    on_cut: Optional[Callable[[Model], Any]] = None,
+    deterministic: bool = False,
 ) -> Optional[SolveResult]:
     """The crate's judged answer for ``model`` as one of the class ``which``, or ``None``.
 
-    ``on_node`` and ``on_point`` give the crate's arguments of these names for the model it is
-    asked about."""
+    ``on_node``, ``on_point`` and ``on_cut`` give the crate's arguments of these names for the
+    model it is asked about. ``deterministic`` is the crate's option of that name, with one
+    thread for every tree."""
     from discopt import _rust
     from discopt._repr_cache import readonly_model_repr
 
@@ -47153,6 +47223,8 @@ def _ask_crate(
     )
     if find is not None:
         options["finder"] = _timing.as_interpreted(find)
+    if deterministic:
+        options["deterministic"] = True
     if which == "lp":
         for name in ("max_nodes", "start", "log"):
             del options[name]  # there is no search, and the simplex starts by itself
@@ -47164,6 +47236,8 @@ def _ask_crate(
             options["threads"] = threads
     elif which != "geometric":
         options["threads"] = threads if threads > 1 else _milp_tree_threads()
+    if deterministic and "threads" in options:
+        options["threads"] = 1  # the crate makes every tree serial anyway
     if which == "logic":
         options["switched"] = True
     if which in ("logic", "spatial"):
@@ -47174,12 +47248,14 @@ def _ask_crate(
         share, most = _CRATE_PROOF_SHARE, _CRATE_PROOF_MAX_S
         if which == "continuous":  # little is left to do once it is proven
             share, most = _CONVEX_LOOK_SHARE, _CONVEX_LOOK_MAX_S
-        options["prove_time_s"] = min(share * seconds, most)
+        options["prove_time_s"] = seconds if deterministic else min(share * seconds, most)
     if on_node is not None:
         options["on_node"] = on_node(work)
     if on_point is not None:
         options["on_point"] = on_point(work)
         options["writes_rows"] = writes_rows
+    if on_cut is not None:
+        options["on_cut"] = on_cut(work)
     bridge = _debug_bridge(debug, work, options)
     asked = time.perf_counter()
     try:
@@ -47204,6 +47280,8 @@ def _ask_crate(
         bridge.absorb(raw["debug"])
     if raw is None:
         return None  # not proven convex
+    if on_cut is not None:
+        _refuse_excluding_cut(raw["cuts"])
     native_s = time.perf_counter() - called - held
     began = t0
     t0 += held
@@ -47220,6 +47298,8 @@ def _ask_crate(
         ledger.mark_feasible(asked + raw["first_point_s"])
     result.algorithm_route = kind.route
     result.solver_stats = {**(result.solver_stats or {}), "rust/class": which}
+    if on_cut is not None:
+        _report_cuts(result, raw["cuts"])
     if on_point is not None:
         result.solver_stats["rust/refused_points"] = float(raw["refused"])
         if raw["left_out"]:
@@ -47300,8 +47380,8 @@ def _crate_context(
 
 
 class _CallbackEndsSolve(Exception):
-    """What a feasibility callback did wrong, on its way out of the crate, whose own refusals
-    are a ``ValueError``."""
+    """What a callback that steers the search did wrong, on its way out of the crate, whose own
+    refusals are a ``ValueError``."""
 
 
 @contextlib.contextmanager
@@ -47324,6 +47404,24 @@ def _refusing_after_a_callback() -> Iterator[None]:
 _LAZY_ROW_TOL = 1.001e-6
 
 
+#: Columns, coefficients and the lower and upper side of a row, as the crate reads it.
+_CrateRow = tuple[list[int], list[float], Optional[float], Optional[float]]
+
+
+def _crate_row(cut: Any, model: Model, name: str) -> _CrateRow:
+    """``cut``, which the callback ``name`` returned, as a row over the columns of ``model``."""
+    from discopt.callbacks import cut_result_to_dense
+
+    coeffs, rhs, sense = cut_result_to_dense(cut, model)
+    rhs = float(rhs)
+    if not (np.all(np.isfinite(coeffs)) and math.isfinite(rhs)):
+        raise ValueError(f"{name} returned a cut that is not finite: {cut!r}")
+    at = np.flatnonzero(coeffs)
+    lower = None if sense == "<=" else rhs
+    upper = None if sense == ">=" else rhs
+    return at.tolist(), coeffs[at].tolist(), lower, upper
+
+
 def _crate_point_hook(
     lazy_constraints: Optional[Callable],
     incumbent_callback: Optional[Callable],
@@ -47336,7 +47434,7 @@ def _crate_point_hook(
 
     ``said`` keeps the answers, so that a solve that goes from one class of the crate to the
     next asks once about a point."""
-    from discopt.callbacks import callback_accepts, cut_result_to_dense
+    from discopt.callbacks import callback_accepts
 
     def rows_of(cuts: Any, x: np.ndarray) -> Any:
         """The rows of ``cuts`` if ``x`` breaks one of them. If not, True where there are none
@@ -47344,17 +47442,17 @@ def _crate_point_hook(
         do not say why."""
         rows, most = [], -math.inf
         for cut in cuts or ():
-            coeffs, rhs, sense = cut_result_to_dense(cut, model)
-            rhs = float(rhs)
-            if not (np.all(np.isfinite(coeffs)) and math.isfinite(rhs)):
-                raise ValueError(f"lazy_constraints returned a cut that is not finite: {cut!r}")
-            above = float(coeffs @ x) - rhs
-            off = {"<=": above, ">=": -above, "==": abs(above)}[sense]
-            most = max(most, off / max(1.0, abs(rhs)))
-            at = np.flatnonzero(coeffs)
-            lower = None if sense == "<=" else rhs
-            upper = None if sense == ">=" else rhs
-            rows.append((at.tolist(), coeffs[at].tolist(), lower, upper))
+            row = _crate_row(cut, model, "lazy_constraints")
+            at, coeffs, lower, upper = row
+            value = float(np.asarray(coeffs) @ x[at])
+            off = max(
+                -math.inf if upper is None else value - upper,
+                -math.inf if lower is None else lower - value,
+            )
+            side = upper if lower is None else lower
+            assert side is not None
+            most = max(most, off / max(1.0, abs(side)))
+            rows.append(row)
         if most > _LAZY_ROW_TOL:
             return rows
         return True if not rows or most > -1e-9 else None
@@ -47420,17 +47518,104 @@ def _crate_node_hook(node_callback: Callable, model: Model, t_start: float, told
     return _timing.as_interpreted(on_node)
 
 
-def _warn_no_node_told(told: list[int]) -> None:
-    """Say that a ``node_callback`` was not called, as an LP's solve does (#1535)."""
+def _crate_cut_hook(cut_callback: Callable, model: Model, t_start: float, asked: list[int]) -> Any:
+    """``on_cut`` of the crate for ``cut_callback``: called at the nodes of its search, on this
+    thread, with the node's box and point for ``model``, the one the crate was given.
+
+    ``asked[0]`` counts the calls. A callback that raises is logged and the search goes on
+    without a cut (INT-1, #413); a cut that is none ends the solve with its error."""
+    from discopt.callbacks import NodeCutContext
+    from discopt.modeling.core import objective_sense_sign
+
+    sign = objective_sense_sign(model)
+
+    def on_cut(
+        node: int,
+        x: np.ndarray,
+        lower: np.ndarray,
+        upper: np.ndarray,
+        node_bound: Optional[float],
+        nodes: int,
+        bound: Optional[float],
+        best: Optional[float],
+    ) -> list[_CrateRow]:
+        asked[0] += 1
+        ctx = NodeCutContext(
+            node_id=node,
+            node_lb=lower,
+            node_ub=upper,
+            x_relaxation=x,
+            node_bound=-math.inf if node_bound is None else sign * node_bound,
+            incumbent_obj=best,
+            best_bound=bound,
+            node_count=nodes,
+            elapsed_time=time.perf_counter() - t_start,
+        )
+        try:
+            cuts = cut_callback(ctx, model)
+        except Exception as exc:  # user code; logged, never silent
+            logger.warning("Cut callback raised %s: %s", type(exc).__name__, exc)
+            return []
+        try:
+            return [_crate_row(cut, model, "cut_callback") for cut in cuts or ()]
+        except Exception as e:
+            raise _CallbackEndsSolve("a cut of cut_callback") from e
+
+    return _timing.as_interpreted(on_cut)
+
+
+def _refuse_excluding_cut(cuts: Mapping[str, Any]) -> None:
+    """Raise if the crate found a solution that a row of ``cut_callback`` leaves out: the
+    search was one of another model."""
+    from discopt.callbacks import CutValidationError, _excludes_a_feasible_point
+
+    if cuts["excluded"] is None:
+        return
+    x, by, (columns, coefficients, lower, upper) = cuts["excluded"]
+    sense = "==" if lower == upper else "<=" if math.isinf(lower) else ">="
+    terms = " + ".join(f"{a:g}*x[{j}]" for j, a in list(zip(columns, coefficients))[:8])
+    more = " + ..." if len(columns) > 8 else ""
+    logger.info("The cut %s%s excludes the point %s", terms, more, x)
+    rhs = upper if math.isinf(lower) else lower
+    raise CutValidationError(_excludes_a_feasible_point(sense, rhs, by))
+
+
+def _report_cuts(result: SolveResult, cuts: Mapping[str, Any]) -> None:
+    """The tally of the gate for ``cut_callback``.
+
+    ``proven`` counts the cuts that the answer does not rest on: no better solution breaks one.
+    ``unproven`` counts the others that a relaxation was given. What the solve may claim with
+    those is settled at its end (:mod:`discopt._cut_trust`)."""
+    tally = {
+        "cuts": cuts["rows"],
+        "witness_checks": cuts["checks"],
+        "unvalidated": cuts["unchecked"],
+        "proven": cuts["proved"],
+        "unproven": cuts["unproved"],
+    }
+    stats = {f"cut_validation/{key}": float(value) for key, value in tally.items() if value}
+    result.solver_stats = {**(result.solver_stats or {}), **stats}
+
+
+def _note_cuts_of(result: SolveResult, cut_callback: Callable) -> None:
+    """Count the unproven cuts of ``result``, an answer of the crate that the solve uses."""
+    unproven = (result.solver_stats or {}).get("cut_validation/unproven", 0)
+    note_unproven_cuts(cut_callback, int(unproven))
+
+
+def _warn_not_called(**counts: Optional[list[int]]) -> None:
+    """Say of each callback with a count of 0 that it was not called, as an LP's solve does
+    (#1535)."""
     import warnings
 
-    if told[0] == 0:
-        warnings.warn(
-            "node_callback not called: the model was solved before a node of the "
-            "branch-and-bound tree had a relaxation to report.",
-            UserWarning,
-            stacklevel=2,
-        )
+    for name, count in counts.items():
+        if count is not None and count[0] == 0:
+            warnings.warn(
+                f"{name} not called: the model was solved before a node of the "
+                "branch-and-bound tree had a relaxation to report.",
+                UserWarning,
+                stacklevel=2,
+            )
 
 
 def _debug_bridge(debug: Optional["DebugSession"], model: Model, options: dict[str, Any]) -> Any:
@@ -55874,6 +56059,9 @@ def _invoke_node_cut_callback(
                 tally["unvalidated"] = tally.get("unvalidated", 0) + 1
             coeffs, rhs, sense = cut_result_to_dense(cut, model)
             _cut_pool.add(LinearCut(coeffs=coeffs, rhs=rhs, sense=sense))
+            # Nothing here looks for a proof, so the solve rests on the caller's word.
+            tally["unproven"] = tally.get("unproven", 0) + 1
+            note_unproven_cuts(cut_callback, 1)
             accepted += 1
     return accepted
 

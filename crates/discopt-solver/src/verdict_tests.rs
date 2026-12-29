@@ -12,17 +12,17 @@ use std::time::Duration;
 
 const INF: f64 = f64::INFINITY;
 
-struct Random(u64);
+pub(crate) struct Random(pub(crate) u64);
 
 impl Random {
-    fn below(&mut self, n: u64) -> u64 {
+    pub(crate) fn below(&mut self, n: u64) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         (self.0 >> 11) % n
     }
 
-    fn within(&mut self, low: i64, high: i64) -> f64 {
+    pub(crate) fn within(&mut self, low: i64, high: i64) -> f64 {
         (low + self.below((high - low + 1) as u64) as i64) as f64
     }
 }
@@ -125,7 +125,7 @@ fn points(m: &ModelRepr, n: usize) -> Vec<Vec<f64>> {
 }
 
 /// A rule that no row says and that has nothing to do with the objective.
-fn rule(seed: u64, x: &[f64]) -> bool {
+pub(crate) fn rule(seed: u64, x: &[f64]) -> bool {
     let mix = |h: u64, v: &f64| (h ^ (*v as i64 + 7) as u64).wrapping_mul(0x100_0000_01b3);
     let h = x
         .iter()
@@ -133,7 +133,7 @@ fn rule(seed: u64, x: &[f64]) -> bool {
     (h >> 23) % 5 < 2
 }
 
-fn opts() -> SolveOptions {
+pub(crate) fn opts() -> SolveOptions {
     SolveOptions {
         rel_gap: 1e-9,
         time_limit: Some(Duration::from_secs(60)),
@@ -169,7 +169,7 @@ fn judged(
 }
 
 /// The best value among those of `all` that `m` accepts and `keeps` holds for.
-fn best(m: &ModelRepr, all: &[Vec<f64>], keeps: impl Fn(&[f64]) -> bool) -> Option<f64> {
+pub(crate) fn best(m: &ModelRepr, all: &[Vec<f64>], keeps: impl Fn(&[f64]) -> bool) -> Option<f64> {
     let mut check = PointCheck::new(m).unwrap();
     let sign = sign(m);
     (all.iter())
@@ -179,7 +179,7 @@ fn best(m: &ModelRepr, all: &[Vec<f64>], keeps: impl Fn(&[f64]) -> bool) -> Opti
         .map(|v| sign * v)
 }
 
-fn sign(m: &ModelRepr) -> f64 {
+pub(crate) fn sign(m: &ModelRepr) -> f64 {
     match m.objective_sense {
         ObjectiveSense::Minimize => 1.0,
         ObjectiveSense::Maximize => -1.0,
@@ -567,7 +567,8 @@ fn rows_that_are_written_later_count_like_those_of_the_model() {
                 })
                 .collect();
             let mut full = m.clone();
-            rows.iter().for_each(|row| super::write(&mut full, row));
+            rows.iter()
+                .for_each(|row| crate::verdict::write(&mut full, row));
             let plain = solve(&full, &opts()).unwrap();
             // With a rule on top in every other one.
             let ruled = seed % 2 == 0 && seed % 3 != 0;

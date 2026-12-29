@@ -92,7 +92,8 @@ impl Master<'_, '_> {
     /// still give a tangent per node: a solve cuts only its last few.
     pub(super) fn gives_away(&self, nodes: usize, bound: f64) -> bool {
         let st = &mut *self.lock();
-        if !st.standing.asked {
+        // Only the tree asks a caller who writes rows.
+        if !st.standing.asked || self.asking.is_some() {
             return false;
         }
         if !bound.is_finite() {
@@ -121,11 +122,13 @@ impl Master<'_, '_> {
     /// Whether the plain solves come before any tree: every term is a function of one linear
     /// form over a finite range. A tangent then holds for that term at every combination of
     /// the others, and a grid of them leaves little to find. Not where a binary switches a
-    /// term off: the tree with its tangents ends those sooner.
+    /// term off: the tree with its tangents ends those sooner. Nor for a caller who writes rows
+    /// ([`crate::caller_cuts`]), whom only the tree asks.
     fn starts_plain(&self) -> bool {
         let c = self.convex;
         let st = &mut *self.lock();
-        !c.integer.is_empty()
+        self.asking.is_none()
+            && !c.integer.is_empty()
             && c.n_atoms() > 0
             && c.n_atoms() <= GRID_ROWS
             && (0..c.n_atoms())
@@ -158,7 +161,8 @@ impl Master<'_, '_> {
         let share = (self.deadline).map(|_| self.left().mul_f64(share));
         let limits = Limits {
             nodes: opts.max_nodes,
-            end: share.map(|t| Instant::now() + t),
+            // A share (role 2): under `determine` the rounds end on their nodes and repeats.
+            end: share.map(|t| crate::clock::stage_end(Instant::now() + t)),
         };
         let found = self.rounds(opts, f64::NEG_INFINITY, 0, &limits);
         self.lock().forget(grid);
@@ -196,7 +200,10 @@ impl Master<'_, '_> {
             let end = limits.end?;
             Some(end.saturating_duration_since(Instant::now()))
         };
-        let reserve = left().unwrap_or(Duration::ZERO).mul_f64(RESERVE);
+        let reserve = match crate::clock::is_deterministic() {
+            true => Duration::ZERO, // a share (role 2); the deadline is the caller's
+            false => left().unwrap_or(Duration::ZERO).mul_f64(RESERVE),
+        };
         let (terms, all) = match self.convex.engine_terms() {
             Some((terms, all)) => (Some(Arc::new(terms)), all),
             None => (None, false),

@@ -8,6 +8,7 @@
 //! After `_relax/spatial_presolve.py` (#2406), which reads the kernel's arrays.
 
 use crate::rewrite::{moved, summands};
+use discopt_core::bnb::convex_terms::{ColMap, NONE};
 use discopt_core::bnb::point_check::operands;
 use discopt_core::expr::{
     ConstraintRepr, ConstraintSense, ExprArena, ExprId, ExprNode, ModelRepr, VarType,
@@ -48,6 +49,20 @@ impl Shrunk {
             }
         }
         out
+    }
+
+    /// The columns of the whole model from those that are left.
+    pub(crate) fn columns(&self) -> Vec<ColMap> {
+        let mut place = vec![NONE; self.is.len()];
+        (self.left.iter().enumerate()).for_each(|(k, &j)| place[j] = k);
+        let at = |col, scale, off| ColMap { col, scale, off };
+        (self.is.iter().enumerate())
+            .map(|(j, is)| match *is {
+                Is::Itself => at(place[j], 1.0, 0.0),
+                Is::Number(v) => at(NONE, 0.0, v),
+                Is::Times(k, i) => at(place[i], k, 0.0),
+            })
+            .collect()
     }
 
     /// What is left of a point of the whole model.

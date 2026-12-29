@@ -171,6 +171,10 @@ print("RESULT " + json.dumps({{
 def _solve_nvs08(flag: str | None) -> dict:
     # #2894's pivot rule avoids the refusal the clean-up repairs; see ``_run``.
     env = dict(os.environ, DISCOPT_PROFILE="1", DISCOPT_LP_PRIMAL_PIVOT_REFUSAL="0")
+    # The refusal is the Python tree's node LP. Since #2972 a ``deterministic=True``
+    # solve goes to the Rust crate, which certifies nvs08 with no refusal to repair.
+    for which in ("LP", "LINEAR", "CONVEX", "CONTINUOUS", "GEOMETRIC", "LOGIC", "SPATIAL"):
+        env[f"DISCOPT_{which}_CRATE"] = "0"
     env.pop("DISCOPT_LP_PRIMAL_DUAL_CLEANUP", None)
     if flag is not None:
         env["DISCOPT_LP_PRIMAL_DUAL_CLEANUP"] = flag
