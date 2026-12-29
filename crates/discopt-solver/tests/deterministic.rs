@@ -56,26 +56,28 @@ fn a_slow_clock_leaves_a_deterministic_search_as_it_was() {
 /// by how the time spent compares with the time left shows only when the slow solve spends a
 /// good part of its limit, and how slow a clock does that depends on the machine (CI's
 /// runner is about ten times as slow as a dev machine on tspn10). So the clock is slowed until
-/// the solve takes about half the hour, by the wall time of the fast solve on this machine.
+/// the solve takes about half the limit, by the wall time of the fast solve on this machine. The
+/// limit is an hour, and ten for tspn10: unoptimized it took 198 s and 215 s on two of CI's
+/// runners, and half an hour is less than ten times that.
 /// Strong branching in the short trees near the best point was such a choice (#2610: tspn08's
 /// objective in its last bits, seen first at 40x on CI; on a dev machine at 1000x, i.e. 70% of
 /// the hour, and not at 200x).
 #[test]
 fn a_slow_clock_leaves_a_deterministic_search_with_a_time_limit_as_it_was() {
-    const LIMIT: f64 = 3600.0;
     let mut compared = 0;
     for name in MODELS {
+        let limit = if name == "tspn10" { 36_000.0 } else { 3600.0 };
         let begun = std::time::Instant::now();
-        let fast = solve(name, true, 1.0, Some(LIMIT));
+        let fast = solve(name, true, 1.0, Some(limit));
         let wall = begun.elapsed().as_secs_f64().max(1e-3);
         assert_eq!(fast.0, SolveStatus::Optimal, "{name}");
-        let slower = 0.5 * LIMIT / wall;
+        let slower = 0.5 * limit / wall;
         // A clock this slow is the test; one hardly slower than this one would not be.
         assert!(
             slower >= 10.0,
-            "{name}: the fast solve took {wall:.0} s of {LIMIT} s"
+            "{name}: the fast solve took {wall:.0} s of {limit} s"
         );
-        let slow = solve(name, true, slower, Some(LIMIT));
+        let slow = solve(name, true, slower, Some(limit));
         assert_eq!(slow.0, SolveStatus::Optimal, "{name} at {slower:.0}x");
         assert_eq!(slow, fast, "{name} at {slower:.0}x");
         compared += 1;
