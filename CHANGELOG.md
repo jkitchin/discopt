@@ -240,8 +240,8 @@ The release procedure that produces these entries is documented in
   loop took 50,000 pivots over 14 vertices; it now stops when it keeps coming back to one of them. Two such programs take 0.8 s
   and 1.3 s where they took 7.9 s and 38 s, with the same optimum. `DISCOPT_LP_PRIMAL_CYCLE_STOP=0` gives the old behaviour.
 - **Linear programs in which every column left has a tiny pivot.** The primal simplex factorized the basis again, and looked at all
-  of these columns again, for each pivot. One factorization serves them now. The disjunctive bound of `ex1252` takes 13,000
-  where it took 171,000, and about 25% less time.
+  of these columns again, for each pivot. One factorization serves three of them now. The disjunctive bound of `ex1252` takes
+  69,000 where it took 171,000, and about 25% less time.
 - **A badly scaled integer QP ended `Model.solve()` with a `RuntimeError`.** The search in Python took a point that is integral only
   within the tolerance for the end of a node, and found no true one beside it, as under `x <= 1e7*z`. It now splits such a node, and
   one that it cannot split leaves the result without a proof. Of 600 random models 6 crashed, and none does now.
@@ -253,6 +253,9 @@ The release procedure that produces these entries is documented in
 - **A solve no longer depends on a pause of the machine at its start.** Two of the steps that look for a first point ended after half
   a second by the clock, so a machine that stood still for that long found another point, or none. They now end after a fixed
   amount of work.
+- **A node bound of the Python tree is never below what the box of the node proves.** The bound of an LP is rounded to the safe
+  side, by more the worse its duals are, and was reported also where the box alone gives a higher one (`DISCOPT_NODE_BOX_FLOOR=0`
+  opts out).
 - **A constant of 2**53 and more in a constraint.** With `x = y = 1`, `2**53*x + 3*y + z <= 2**53` became `z <= -4` in the presolve of
   the Rust solver, for `2**53 + 3` was rounded before the right-hand side was taken off. It is `z <= -3`.
 - **Large like terms that cancel no longer take a small one with them.** Terms that become alike only when a column is

@@ -444,6 +444,13 @@ fn primal_skip_fixed() -> bool {
 /// (`DISCOPT_LP_PRIMAL_PIVOT_REFUSAL`).
 const PIVOT_REFUSAL_REL: f64 = 1e-6;
 
+/// How many updates a factor may have had where a refused column enters without a new one. Each
+/// takes a pivot below [`PIVOT_REFUSAL_REL`], which the next solves are divided by. Without a
+/// limit an LP of `hda` took 139 s for 0.9 s, and 4 of 24 orders of its rows and columns were
+/// solved in 6 s; with 3 or 10 it is 16, as with a factor for each. 3 changes fewer answers
+/// (`docs/dev/performance-plan.md` §292).
+const JUDGED_UPDATES: usize = 3;
+
 /// Whether the primal refuses an entering column whose pivot is negligible against its
 /// own column (`DISCOPT_LP_PRIMAL_PIVOT_REFUSAL`, read once; **default ON**, `=0`
 /// restores the old rule; #2894).
@@ -457,8 +464,8 @@ const PIVOT_REFUSAL_REL: f64 = 1e-6;
 /// With the rule on, such a column is set aside until the next refactorization and
 /// pricing enters another one, as HiGHS does with a bad basis change (`HEkk`'s taboo
 /// columns). When only refused columns are left, the basis is refactorized (the entry may
-/// be update drift), once until the next regular refactorization: with one for each such
-/// pivot, 6,849 LPs of `ex1252` took 170,616 of them, now 12,845
+/// be update drift), but not again within [`JUDGED_UPDATES`] updates of it: with one for each
+/// such pivot, 6,849 LPs of `ex1252` took 170,616 of them, now 68,741
 /// (`docs/dev/performance-plan.md` §292). If the box says that all of them together cannot
 /// move the objective by more than [`subtol_impact_floor`], the vertex is optimal by the
 /// #1595 standard; otherwise the best of them enters, as it did before the rule.
@@ -4132,8 +4139,8 @@ impl<'a> Simplex<'a> {
         let mut refused: Vec<usize> = Vec::new();
         let mut is_refused = vec![false; if refuse_pivots { self.na } else { 0 }];
         let mut take_any = false;
-        // Whether a factor was made for the refused ones since the last regular
-        // refactorization, and they were refused on it too: another one would tell nothing.
+        // Whether the refused ones were refused on the fresh factor too. Another one tells
+        // little for the next `JUDGED_UPDATES` updates.
         let mut judged = false;
         let mut visits =
             VertexVisits::new(cycle_stop_forced_for_test().unwrap_or_else(primal_cycle_stop));
@@ -4240,7 +4247,7 @@ impl<'a> Simplex<'a> {
             }
             // Only refused columns are left (exact prices: `use_incr` is false here).
             if enter.is_none() && !refused.is_empty() {
-                if updates > 0 && !judged {
+                if updates > 0 && !(judged && updates < JUDGED_UPDATES) {
                     // The small entries may be update drift: look again on a fresh
                     // factor, where the same columns are refused again if they are not.
                     crate::profile::incr(crate::profile::Ctr::Refactorizations);
@@ -5424,10 +5431,10 @@ mod tests {
         assert!(s.iters >= 1);
     }
 
-    /// Where only refused columns are left and all of them matter, one factor is made to look
-    /// at them again, and not one for each pivot.
+    /// Where only refused columns are left and all of them matter, a factor is made to look at
+    /// them again, but not one for each pivot, and not one for all of them either.
     #[test]
-    fn primal_makes_one_factor_for_the_refused_columns() {
+    fn primal_makes_few_factors_for_the_refused_columns() {
         use crate::lp::basis::Basis;
         use crate::profile::{counter, reset, set_enabled, test_guard, Ctr};
         // Column k as `x1` of `tiny_pivot_lp`, in two rows of its own.
@@ -5470,8 +5477,12 @@ mod tests {
         assert_eq!(s.status, super::LpStatus::Optimal);
         assert!((s.obj + 0.15 * n as f64).abs() < 1e-6, "obj {}", s.obj);
         assert!(refused >= n as u64, "{refused} refusals");
-        // One for each of the 30 pivots before.
-        assert!(factors <= 3, "{factors} refactorizations");
+        // One for each of the 30 pivots before, and one in all without the limit.
+        let most = n.div_ceil(super::JUDGED_UPDATES) as u64;
+        assert!(
+            (most / 2..=most + 1).contains(&factors),
+            "{factors} refactorizations"
+        );
     }
 
     /// #2894: a refused column that cannot move the objective by `subtol_impact_floor`
@@ -5622,7 +5633,7 @@ mod tests {
             (on.status, on.obj.to_bits()),
             (off.status, off.obj.to_bits())
         );
-        // 70,802 units against 22,061,930: without the stop the loops run to `max_iter`.
+        // 71,246 units against 22,062,374: without the stop the loops run to `max_iter`.
         assert!(w_on > 0 && w_off > 100 * w_on, "work {w_on} vs {w_off}");
     }
 

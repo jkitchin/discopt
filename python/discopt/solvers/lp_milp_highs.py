@@ -3643,9 +3643,11 @@ def _large_term_infeasible_guard(
     3,600 small models with a column fixed at up to 1e8 and a factor of up to 3e6 on it:
     11 false ``infeasible``, each with a term above 1e10 at every point of the relaxation.
 
-    HiGHS could place every point where the declared box allows no larger term than
-    :data:`_RESOLVED_TERM`, so the label stands there, and where bound propagation with
-    integer rounding empties the box, which needs no HiGHS. Else it stands only if the
+    HiGHS could place every point where no term in the box can be larger than
+    :data:`_RESOLVED_TERM`, so the label stands there. The box is the declared one or that
+    after bound propagation with integer rounding, which holds every point too: a column that
+    a row defines is often declared free. Where that box is empty the label needs no HiGHS.
+    Else it stands only if the
     in-house engine proves the model empty too: its nodes end by a Farkas ray that holds
     with every row relaxed by its tolerance. Without that proof in its time the label is
     declined. An LP over the small terms alone cannot replace it: the relaxation can have
@@ -3664,7 +3666,12 @@ def _large_term_infeasible_guard(
     np.maximum.at(factor, np.repeat(np.arange(sf.n), np.diff(sf.A.indptr)), np.abs(sf.A.data))
     reach = np.full(sf.n, INF)
     np.divide(_RESOLVED_TERM, factor, out=reach, where=factor > 0.0)
-    if (np.maximum(np.abs(sf.xl), np.abs(sf.xu)) <= reach).all():
+    used = factor > 0.0
+
+    def all_small(lo: np.ndarray, hi: np.ndarray) -> bool:
+        return bool((np.maximum(np.abs(lo), np.abs(hi)) <= reach)[used].all())
+
+    if all_small(sf.xl, sf.xu):
         return out
     lo, hi = _propagated_box(
         sf,
@@ -3672,7 +3679,7 @@ def _large_term_infeasible_guard(
         np.where(sf.xu >= INF, np.inf, sf.xu),
         integers=sf.int_idx,
     )
-    if (lo > hi).any():
+    if (lo > hi).any() or all_small(lo, hi):
         return out
     left = max(_OWN_PROOF_LEAST, _OWN_PROOF_TIMES * out.wall_time)
     if time_limit is not None:

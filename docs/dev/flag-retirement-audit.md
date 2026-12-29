@@ -2225,3 +2225,9 @@ An option of the crate, as above. The measurements are in `performance-plan.md` 
 | option | what | evidence | state |
 |---|---|---|---|
 | `relaxation_milp` (`bnb/relaxation_milp.rs`, `bnb/slp.rs`) | The relaxation with its integers, solved as a MILP once the first look for a point is due, where there is an objective: a floor for the bound, and points near its own by successive linear programs. | 24 `crudeoil_lee` at 60 s: 14 and 13 proved in two runs, against 3. 148 other models that get that far, 60 s: 34 proved and 130 with a point in both arms, no wrong value or bound, no certificate lost. Tests `the_bound_is_below_the_optimum` and `the_milp_of_the_relaxation_finds_points`. | **Graduated, default ON** (2026-12-29); `relaxation_milp = 0` opts out. |
+
+### Rows added 2026-12-29 (a node bound below that of its box)
+
+| flag | what | evidence | state |
+|---|---|---|---|
+| `DISCOPT_NODE_BOX_FLOOR` (`_relax/mccormick_lp.py` `solve_at_node`; `SolverTuning.node_box_floor`; counter `box_floor` in `BOUND_PROVENANCE`) | A node of the Python tree reports the objective's bound over the box of its columns where the certified bound of its LP is below that. | `performance-plan.md` section 293: 875 boxes of 177 models, none looser, 47 raised, no violation at 46,140 points and 441 LPs. 74 models on the Python tree, 8 s: 53 proved in both arms, 1,108 and 1,114 nodes. | **Graduated, default ON** (2026-12-29): neutral, and what the pivot rule of section 292 needs; `=0` opts out. |
