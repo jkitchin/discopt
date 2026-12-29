@@ -1083,9 +1083,12 @@ fn periodic(canon: &Canon<'_>, roots: &[NodeId], whole: &[bool]) -> Vec<(usize, 
 }
 
 /// Bounds of `model`, every variable one column, by the rules of this module between
-/// rounds of propagation. `Ok(None)` when the time is up before anything is known.
+/// rounds of propagation. `Ok(None)` when the time is up before anything is known. No open side
+/// of the columns `loose` is closed for being of no use
+/// ([`crate::bnb::point_check::Completion::with_loose`]).
 pub fn tighten(
     model: &ModelRepr,
+    loose: &[usize],
     deadline: Option<Instant>,
 ) -> Result<Option<PatternBounds>, BuildRefusal> {
     if model.variables.iter().any(|v| v.size != 1) {
@@ -1176,7 +1179,7 @@ pub fn tighten(
             quad: None,
         }
     };
-    // Variables that a term outside the polynomials reads.
+    // Variables that a term outside the polynomials reads, or whose value is given elsewhere.
     let hidden: BTreeSet<usize> = {
         let rests = rows.iter().chain([&goal]).flat_map(|r| &r.rest);
         (read_by(&canon, rests.map(|t| t.1)).into_iter())
@@ -1184,6 +1187,7 @@ pub fn tighten(
                 Node::Var(j) => Some(j),
                 _ => None,
             })
+            .chain(loose.iter().copied())
             .collect()
     };
     // Rows by the variables that are in a product or have several powers.

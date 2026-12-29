@@ -952,10 +952,20 @@ fn propagate_fixpoint_rounds(
             }
         }
         // 4b. columns that are 0 wherever another is.
-        for &(x, r) in &spec.zeros {
-            if hi[x] <= 0.0 && hi[r] > 0.0 {
-                hi[r] = 0.0;
+        for &(x, c, r) in &spec.zeros {
+            if lo[x] >= c && hi[x] <= c && (lo[r] < 0.0 || hi[r] > 0.0) {
+                (lo[r], hi[r]) = (lo[r].max(0.0), hi[r].min(0.0));
                 changed = true;
+            }
+            // And where the other is not 0, an integer is not there.
+            if spec.integrality[x] && (lo[r] > 1e-9 || hi[r] < -1e-9) {
+                if lo[x] == c {
+                    lo[x] = c + 1.0;
+                    changed = true;
+                } else if hi[x] == c {
+                    hi[x] = c - 1.0;
+                    changed = true;
+                }
             }
         }
         // 5. integer rounding.
@@ -1234,7 +1244,7 @@ mod tests {
     #[test]
     fn a_column_is_zero_where_another_is() {
         let mut spec = empty_spec(3);
-        spec.zeros = vec![(0, 1)];
+        spec.zeros = vec![(0, 0.0, 1)];
         let ends = |spec: &SpatialKernelSpec, first: f64| {
             let (mut lo, mut hi) = (vec![0.0; 3], vec![first, 0.5, 1.0]);
             propagate_spec_fixpoint(spec, &mut lo, &mut hi, None, 10).then_some(hi)
@@ -1248,6 +1258,25 @@ mod tests {
         }];
         assert_eq!(ends(&spec, 0.0), None);
         assert!(ends(&spec, 1.0).is_some());
+        // At another value, and for a column below 0.
+        spec.zeros = vec![(0, 1.0, 1)];
+        spec.fixed_rows = vec![];
+        for (first, second) in [(1.0, 0.0), (0.0, -2.0)] {
+            let (mut lo, mut hi) = (vec![first, -2.0, 0.0], vec![1.0, 0.0, 1.0]);
+            assert!(propagate_spec_fixpoint(&spec, &mut lo, &mut hi, None, 10));
+            assert_eq!(lo, vec![first, second, 0.0]);
+        }
+        // The other way round for an integer: `r <= -1` leaves it not at 1, nor `r >= 1` at 0.
+        spec.integrality[0] = true;
+        spec.zeros = vec![(0, 1.0, 1), (0, 0.0, 2)];
+        let ends = |second: f64, third: f64| {
+            let (mut lo, mut hi) = (vec![0.0, -2.0, third], vec![1.0, second, 1.0]);
+            propagate_spec_fixpoint(&spec, &mut lo, &mut hi, None, 10).then_some((lo[0], hi[0]))
+        };
+        assert_eq!(ends(0.0, 0.0), Some((0.0, 1.0)));
+        assert_eq!(ends(-1.0, 0.0), Some((0.0, 0.0)));
+        assert_eq!(ends(0.0, 0.5), Some((1.0, 1.0)));
+        assert_eq!(ends(-1.0, 0.5), None);
     }
 
     #[test]

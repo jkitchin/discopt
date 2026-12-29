@@ -12878,19 +12878,21 @@ class Model:
                     "to its domain in the model",
                 )
 
-        def _refuse_undecided_point(res: "SolveResult", evaluator=None, declared=None) -> None:
+        def _refuse_undecided_point(
+            res: "SolveResult", evaluator=None, declared=None, logic=None
+        ) -> None:
             """Mark a point for :func:`_withdraw_refused_incumbent` where the rows say nothing.
 
             Certified or not, and after the #1537 repair, which moves a point onto its rows.
             Near a pole ``z / t >= 2`` can hold by what ``t == x + y + z`` is missed by, at
             ``t = 1e-14``, in a model without a solution
-            (:func:`~discopt.validation.feasibility.undecided_near_a_pole`). Such a point is
+            (:func:`~discopt.validation.poles.undecided_near_a_pole`). Such a point is
             no more ``feasible`` than ``optimal``.
             """
             if not res.x:
                 return
             from discopt._relax.model_utils import flat_values
-            from discopt.validation.feasibility import undecided_near_a_pole
+            from discopt.validation.poles import undecided_near_a_pole
 
             if evaluator is None or declared is None:
                 if not _model_unchanged_since_entry():
@@ -12898,6 +12900,7 @@ class Model:
                 from discopt._affine_evaluator import post_solve_evaluator
 
                 evaluator, declared = post_solve_evaluator(self), _declared_vars_entry
+                logic = _declared_logic_now()
             if not {d.name for d in declared} <= set(res.x):
                 return
             why = undecided_near_a_pole(
@@ -12906,6 +12909,7 @@ class Model:
                 flat_values([res.x[d.name] for d in declared]),
                 flat_values([d.lb for d in declared]),
                 flat_values([d.ub for d in declared]),
+                logic,
             )
             if why is None:
                 return
@@ -13760,7 +13764,7 @@ class Model:
                 _setup_clock.checkpoint("the domain check")
                 domain_check(self, _verify_snap[0])
                 # And the crate's check of the rows together near a pole.
-                from discopt.validation.feasibility import pole_check
+                from discopt.validation.poles import pole_check
 
                 pole_check(self, _verify_snap[0])
                 # #1561: the same columns, frozen, for the certificate backstop.
@@ -15136,7 +15140,9 @@ class Model:
                 _repair_published_incumbent(
                     result, _verify_snap[0], _verify_snap_vars, _verify_snap_logic
                 )
-                _refuse_undecided_point(result, _verify_snap[0], _verify_snap_vars)
+                _refuse_undecided_point(
+                    result, _verify_snap[0], _verify_snap_vars, _verify_snap_logic
+                )
             else:
                 _repair_published_incumbent(result)
                 _refuse_undecided_point(result)

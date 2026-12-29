@@ -130,6 +130,7 @@ rejected before.
 
 from __future__ import annotations
 
+import itertools
 import logging
 import math
 from dataclasses import dataclass
@@ -1824,6 +1825,10 @@ class _StackedRows:
         return self._base.evaluate_gradient(x)
 
 
+#: Most choices of disjuncts that :meth:`DeclaredLogic.undecided` tries.
+_MOST_WAYS = 64
+
+
 class DeclaredLogic:
     """The declared disjunctive, indicator, SOS and logical constraints (#1659).
 
@@ -1950,6 +1955,13 @@ class DeclaredLogic:
             from discopt.validation.domains import DomainCheck
 
             self._domain = DomainCheck(sub, [c.body for c in self._leaves], by_root=True)
+
+        # The rows together near a pole, for the same reason built now.
+        self._joint = None
+        if self._leaves:
+            from discopt.validation.poles import joint_rows
+
+            self._joint = joint_rows(model, self._leaves)
 
     def __bool__(self) -> bool:
         return bool(self._nodes)
@@ -2144,6 +2156,53 @@ class DeclaredLogic:
                     return VerifyResult(False, None, f"logical constraint {label!r} is false")
         return VerifyResult(True)
 
+    def _ways(self, node, scores, x) -> list[tuple[int, ...]]:
+        """The sets of leaves by which ``node`` holds at ``x``, at most :data:`_MOST_WAYS`."""
+        kind = node[0]
+        if kind == "leaf":
+            return [(node[1],)] if scores[node[1]] <= 1.0 else []
+        if kind == "any":
+            each = itertools.chain.from_iterable(self._ways(n, scores, x) for n in node[1])
+        elif kind == "ind":
+            return self._ways(node[3], scores, x) if float(x[node[1]]) == node[2] else [()]
+        elif kind in ("all", "sel"):
+            parts = node[1] if kind == "all" else [a for c, v, a in node[1] if float(x[c]) == v]
+            each = self._together(parts, scores, x)
+        else:
+            return [()]  # SOS and formulas have no rows
+        return list(itertools.islice(each, _MOST_WAYS))
+
+    def _together(self, nodes, scores, x):
+        every = itertools.product(*(self._ways(n, scores, x) for n in nodes))
+        return (tuple(itertools.chain.from_iterable(way)) for way in every)
+
+    def undecided(self, model, x_flat, lb, ub) -> tuple[bool, Optional[str]]:
+        """Whether the logic's rows can be judged with the others near a pole
+        (:mod:`~discopt.validation.poles`), and why they say nothing together at ``x_flat``.
+
+        A disjunction may hold by more than one disjunct, and one with which the rows are
+        decided is enough. Where that is so for none of the first :data:`_MOST_WAYS` choices the
+        point is refused.
+        """
+        if self._joint is None:
+            return False, None
+        x = np.array(x_flat, dtype=np.float64)
+        switches = [n[1] for n in self._nodes if n[0] == "ind"]
+        switches += [col for n in self._nodes if n[0] == "sel" for col, _v, _a in n[1]]
+        x[switches] = np.rint(x[switches])
+        row_map = self._evaluator.constraint_row_map()
+        first = self._joint.n_rows - row_map[-1][1]
+        scores = self._leaf_scores(model, x)
+        why: Optional[str] = None
+        for way in itertools.islice(self._together(self._nodes, scores, x), _MOST_WAYS):
+            on = np.arange(self._joint.n_rows) < first
+            for k in way:
+                on[first + row_map[k][0] : first + row_map[k][1]] = True
+            why = self._joint.undecided(x, lb, ub, on)
+            if why is None:
+                break
+        return True, why
+
     def realised_evaluator(self, model, x_snapped, base_evaluator):
         """``base_evaluator``'s rows plus the logic rows that must hold at the point.
 
@@ -2170,58 +2229,6 @@ def has_declared_logic(model) -> bool:
     return any(type(c) is not Constraint for c in model._constraints)
 
 
-#: The Rust crate's check of a model's rows together, kept on the evaluator of its rows.
-_POLE_CHECK = "_pole_check"
-
-
-def pole_check(model, evaluator):
-    """``model``'s ``PoleCheck`` (``crates/discopt-core/src/bnb/point_check.rs``), or ``None``.
-
-    ``None`` where no value of the model can be infinite, and where the crate cannot say: it
-    has no form of the model, or not the rows and columns ``evaluator`` has. The rows are then
-    judged one by one only.
-
-    Kept on the evaluator, as :func:`~discopt.validation.domains.domain_check` is.
-    ``Model.solve`` calls this when it snapshots the declared evaluator, so a presolve that
-    rewrites the model in place cannot change what is judged.
-    """
-    known = getattr(evaluator, _POLE_CHECK, False)
-    if known is not False:
-        return known
-    from discopt._affine_evaluator import AffineEvaluator
-
-    check = None
-    if not isinstance(evaluator, AffineEvaluator):
-        from discopt._repr_cache import readonly_model_repr, repr_in_model_space
-        from discopt._rust import PoleCheck
-
-        try:
-            rep = readonly_model_repr(model)
-            check = PoleCheck.of(rep) if repr_in_model_space(model, rep) else None
-        except Exception as exc:  # noqa: BLE001 - as `_arena_tape`: each node it lacks has its own
-            logger.debug("no pole check: %s: %s", type(exc).__name__, exc)
-        row_map = evaluator.constraint_row_map()
-        if check is not None and check.shape[0] != (row_map[-1][1] if row_map else 0):
-            logger.debug("no pole check: the evaluator has other rows than the model")
-            check = None
-    setattr(evaluator, _POLE_CHECK, check)
-    return check
-
-
-def undecided_near_a_pole(model, evaluator, x_flat, lb, ub) -> Optional[str]:
-    """Why the rows say nothing together at ``x_flat``, where each holds within its tolerance.
-
-    A quotient, a logarithm or a negative power near its pole turns the ``1e-15`` that another
-    row is missed by into any value. ``None`` if no row's value depends on that.
-    """
-    check = pole_check(model, evaluator)
-    if check is None or check.shape[1] != x_flat.size:
-        return None
-    x, lo, hi = (np.array(v, dtype=np.float64) for v in (x_flat, lb, ub))
-    why: Optional[str] = check.undecided(x, lo, hi)
-    return why
-
-
 def verify_point(
     model,
     x_flat,
@@ -2242,7 +2249,7 @@ def verify_point(
     outside the domain of a function in a row or the objective, even where an outer
     ``maximum`` or ``sign`` hides the NaN (:mod:`~discopt.validation.domains`), and a point
     near a pole where what one row is missed by decides the value of another
-    (:func:`undecided_near_a_pole`).
+    (:mod:`~discopt.validation.poles`).
 
     ``evaluator`` (#1561) supplies the rows instead of compiling them from
     ``model`` now. ``Model.solve`` passes the evaluator it snapshotted BEFORE the
@@ -2340,12 +2347,6 @@ def verify_point(
             return VerifyResult(
                 False, None, f"the argument of {outside[0].what} is outside its domain"
             )
-        # Each row holds by itself. Near a pole that is not enough: ``t == x + y + z`` missed
-        # by 1e-15 at ``t = 1e-15`` lets ``z / t`` be 2, where no point has ``z > t``.
-        if layout.lb.size == x_flat.size:
-            why = undecided_near_a_pole(model, evaluator, x_flat, layout.lb, layout.ub)
-            if why is not None:
-                return VerifyResult(False, None, why)
         if logic is None and has_declared_logic(model):
             if variables is not None:
                 raise ValueError(
@@ -2357,6 +2358,14 @@ def verify_point(
             res = logic.check(model, x_flat)
             if not res.ok:
                 return res
+        # Each row holds by itself. Near a pole that is not enough: ``t == x + y + z`` missed
+        # by 1e-15 at ``t = 1e-15`` lets ``z / t`` be 2, where no point has ``z > t``.
+        if layout.lb.size == x_flat.size:
+            from discopt.validation.poles import undecided_near_a_pole
+
+            why = undecided_near_a_pole(model, evaluator, x_flat, layout.lb, layout.ub, logic)
+            if why is not None:
+                return VerifyResult(False, None, why)
         if not with_objective:
             return VerifyResult(True)
         obj_min = float(evaluator.evaluate_objective(x_flat))

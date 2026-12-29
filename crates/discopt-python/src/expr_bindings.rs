@@ -2141,12 +2141,15 @@ impl PyPoleCheck {
     }
 
     /// Why the rows that each hold at `x` within the tolerance say nothing together, or `None`:
-    /// what some are missed by decides the value of another one near a pole.
+    /// what some are missed by decides the value of another one near a pole. Only the rows that
+    /// have `True` in `on` count, or all without it.
+    #[pyo3(signature = (x, lb, ub, on=None))]
     fn undecided(
         &self,
         x: numpy::PyReadonlyArray1<'_, f64>,
         lb: numpy::PyReadonlyArray1<'_, f64>,
         ub: numpy::PyReadonlyArray1<'_, f64>,
+        on: Option<numpy::PyReadonlyArray1<'_, bool>>,
     ) -> PyResult<Option<String>> {
         let (x, lb, ub) = (x.as_slice()?, lb.as_slice()?, ub.as_slice()?);
         let n = self.model.n_vars;
@@ -2155,9 +2158,16 @@ impl PyPoleCheck {
                 "a point and bounds of {n} columns are wanted"
             )));
         }
+        let on = on.as_ref().map(|on| on.as_slice()).transpose()?;
+        let rows = self.model.constraints.len();
+        if on.is_some_and(|on| on.len() != rows) {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "a flag for each of {rows} rows is wanted"
+            )));
+        }
         let mut check = discopt_core::bnb::point_check::PointCheck::new(&self.model)
             .map_err(pyo3::exceptions::PyValueError::new_err)?;
-        Ok(check.undecided(x, lb, ub))
+        Ok(check.undecided(x, lb, ub, on))
     }
 }
 

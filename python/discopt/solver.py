@@ -52245,7 +52245,7 @@ def _build_post_solve_checks(model: Model, remaining: float) -> None:
         return
     from discopt._affine_evaluator import post_solve_evaluator
     from discopt.validation.domains import domain_check
-    from discopt.validation.feasibility import pole_check
+    from discopt.validation.poles import pole_check
 
     evaluator = post_solve_evaluator(model)
     domain_check(model, evaluator)

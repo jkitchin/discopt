@@ -102,9 +102,15 @@ impl Numbered {
     }
 }
 
-/// `model` with its interchangeable blocks in one order, `None` if none are found.
-pub(crate) fn numbered(model: &ModelRepr, deadline: Option<Instant>) -> Option<Numbered> {
+/// `model` with its interchangeable blocks in one order, `None` if none are found. The columns
+/// `loose` stay as they are ([`discopt_core::bnb::point_check::Completion::with_loose`]).
+pub(crate) fn numbered(
+    model: &ModelRepr,
+    loose: &[usize],
+    deadline: Option<Instant>,
+) -> Option<Numbered> {
     let mut read = Read::of(model, deadline)?;
+    loose.iter().for_each(|&j| read.pinned[j] = true);
     let moved = read.dominated();
     let groups = read.groups(deadline);
     if groups.is_empty() {
@@ -723,7 +729,7 @@ pub(crate) mod tests {
     fn every_partition_keeps_a_numbering() {
         for free in [false, true] {
             let m = repr(&clusters(free, &plain));
-            let own = numbered(&m, None).expect("three clusters");
+            let own = numbered(&m, &[], None).expect("three clusters");
             assert_eq!((own.clusters(), own.fixed), (vec![3], 3));
             let open = (0..8 * K).filter(|i| free && i % 8 % 3 == (3 - i / 8) % 3);
             assert_eq!(own.moved, open.count());
@@ -768,7 +774,7 @@ pub(crate) mod tests {
         ];
         for (case, (more, fixed)) in more.into_iter().enumerate() {
             let m = repr(&clusters(false, &more));
-            let own = numbered(&m, None);
+            let own = numbered(&m, &[], None);
             assert_eq!(own.as_ref().map_or(0, |o| o.fixed), fixed, "{case}");
             let Some(own) = own else { continue };
             let cost = |a: &[usize; N]| {
@@ -857,6 +863,6 @@ pub(crate) mod tests {
     #[test]
     fn without_time_nothing_is_found() {
         let m = repr(&clusters(false, &plain));
-        assert!(numbered(&m, Some(Instant::now())).is_none());
+        assert!(numbered(&m, &[], Some(Instant::now())).is_none());
     }
 }

@@ -230,7 +230,9 @@ The release procedure that produces these entries is documented in
 - **A model without a solution could be certified optimal next to a pole.** With `t == x + y + z` and `z / t >= 2`, a point with
   `t = 1e-15` kept each row within its tolerance, and `z / t` was 2 only by what the first row was missed by. The same went for
   logarithms and negative powers. Rows near a pole are now judged together, in the Rust solver, in `verify_point` and so on every
-  route. A small `t` that keeps its rows is accepted as before.
+  route, also inside a disjunction or an indicator constraint and in a model with a Python function (`dm.custom`, `dm.external`).
+  A small `t` that keeps its rows is accepted as before. The default route now proves such a model `infeasible`, where linear
+  rows say so, and proves `max z/t` with `z <= t` to be 1.
 - **The 18 feasible `gastrans582` models are solved (#2953).** The Rust solver found no point for them in 60 s. It now dives
   through the linear programs of the relaxation where its first look finds none (`lp_dive=0` leaves it out), and the root
   bounds are tightened with one factorization for all probes, some hundred of them in the time that three took. The

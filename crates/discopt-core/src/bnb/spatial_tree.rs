@@ -3180,6 +3180,10 @@ fn solve_tree(
         } else {
             None
         };
+        let near_int = near_int.or_else(|| match frac_int {
+            None => switch_of_a_share(spec, x, &lo, &hi, config.mccormick_tol),
+            Some(_) => None,
+        });
         // What is left of the box may be known without a split, and splits of the lifted
         // columns alone need not end: where the model has no value (`log(x)` at `x = 0` with
         // other columns still open), or with one point left that the LP cannot place.
@@ -3657,7 +3661,7 @@ fn widest_original_col(
 ) -> Option<usize> {
     // A share is known once its variable and the sum are: it is split only where nothing
     // else is left.
-    let share = |j: usize| spec.zeros.iter().any(|&(_, r)| r == j);
+    let share = |j: usize| spec.zeros.iter().any(|&(_, _, r)| r == j);
     let mut best: Option<(f64, usize)> = None;
     let mut best_share: Option<(f64, usize)> = None;
     for j in 0..spec.n_orig {
@@ -3694,6 +3698,25 @@ fn near_integral_col(spec: &SpatialKernelSpec, x: &[f64], lo: &[f64], hi: &[f64]
         }
     }
     best
+}
+
+/// The unfixed integer column that `x` has at the value where a share ([`SpatialKernelSpec::zeros`])
+/// is 0, with the share farthest from it. No row and no term says that the share is 0 there, so
+/// that a split at another column leaves both children this point.
+fn switch_of_a_share(
+    spec: &SpatialKernelSpec,
+    x: &[f64],
+    lo: &[f64],
+    hi: &[f64],
+    tol: f64,
+) -> Option<usize> {
+    (spec.zeros.iter())
+        .filter(|&&(j, c, r)| {
+            let open = spec.integrality[j] && hi[j] - lo[j] >= 0.5;
+            open && x[j].round() == c && x[r].abs() > tol
+        })
+        .max_by(|a, b| x[a.2].abs().total_cmp(&x[b.2].abs()))
+        .map(|z| z.0)
 }
 
 /// Whether a row proves that `[lo, hi]`, with every integer column fixed, holds no point.
@@ -5678,12 +5701,34 @@ mod tests {
             widest_original_col(spec, &lo, hi, &root_w, 1e-9)
         };
         assert_eq!(pick(&spec, &hi), Some(1));
-        spec.zeros = vec![(0, 1)];
+        spec.zeros = vec![(0, 0.0, 1)];
         assert_eq!(pick(&spec, &hi), Some(0));
         hi[0] = 0.0;
         assert_eq!(pick(&spec, &hi), Some(1));
         hi[1] = 0.0;
         assert_eq!(pick(&spec, &hi), None);
+    }
+
+    /// `r <= -1` is a row and `r` is 0 where the integer `b` is 1. The LP has a point there, and
+    /// only a split at `b` shows that none of the model has `b = 1`.
+    #[test]
+    fn an_integer_with_a_share_that_is_not_zero_is_split() {
+        let mut spec = xy_min_spec();
+        let n = spec.n_cols;
+        spec.integrality[0] = true;
+        spec.zeros = vec![(0, 1.0, 1)];
+        let (lo, mut hi) = (vec![0.0; n], vec![1.0; n]);
+        let mut x = vec![0.0; n];
+        let pick = |x: &[f64], hi: &[f64]| switch_of_a_share(&spec, x, &lo, hi, 1e-6);
+        (x[0], x[1]) = (1.0, -3.0);
+        assert_eq!(pick(&x, &hi), Some(0));
+        x[1] = 1e-9;
+        assert_eq!(pick(&x, &hi), None);
+        (x[0], x[1]) = (0.0, -3.0);
+        assert_eq!(pick(&x, &hi), None);
+        x[0] = 1.0;
+        hi[0] = 0.0;
+        assert_eq!(pick(&x, &hi), None);
     }
 
     /// The root width of an open column is a finite proxy, so width ratios stay

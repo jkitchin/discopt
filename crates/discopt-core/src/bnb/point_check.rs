@@ -120,8 +120,12 @@ pub struct CheckedPoint {
 #[derive(Clone)]
 pub struct Completion {
     by: Arc<Completes>,
-    zeros: Vec<(usize, usize)>,
+    zeros: Vec<Zero>,
+    loose: Vec<usize>,
 }
+
+/// The column `.2` is 0 wherever the column `.0` has the value `.1`.
+pub type Zero = (usize, f64, usize);
 
 type Completes = dyn Fn(&[f64]) -> Vec<f64> + Send + Sync;
 
@@ -132,18 +136,31 @@ impl Completion {
         Completion {
             by: Arc::new(f),
             zeros: Vec::new(),
+            loose: Vec::new(),
         }
     }
 
-    /// With the pairs `(x, r)` of columns, neither of them negative, for which `r` is 0
-    /// wherever `x` is. The rows need not say so: `r t = x` leaves `r` free at `t = 0`.
-    pub fn with_zeros(self, zeros: Vec<(usize, usize)>) -> Self {
+    /// With the columns `(x, c, r)` for which `r` is 0 wherever `x` is `c`. The rows need not say
+    /// so: `r t = x - c` leaves `r` free at `t = 0`.
+    pub fn with_zeros(self, zeros: Vec<Zero>) -> Self {
         Completion { zeros, ..self }
     }
 
     /// By [`Self::with_zeros`].
-    pub fn zeros(&self) -> &[(usize, usize)] {
+    pub fn zeros(&self) -> &[Zero] {
         &self.zeros
+    }
+
+    /// With the columns whose value no row of the model gives. By its rows such a column is free,
+    /// and a reduction that moves it where that costs nothing takes its values away: every point
+    /// is then refused.
+    pub fn with_loose(self, loose: Vec<usize>) -> Self {
+        Completion { loose, ..self }
+    }
+
+    /// By [`Self::with_loose`].
+    pub fn loose(&self) -> &[usize] {
+        &self.loose
     }
 
     fn of(&self, x: &[f64]) -> Vec<f64> {
@@ -166,6 +183,8 @@ pub struct PointCheck<'m> {
     is_int: Vec<bool>,
     /// By [`PointCheck::switched`].
     switched: bool,
+    /// The rows that do not count in [`PointCheck::undecided`]. Empty for none.
+    off: Vec<bool>,
     /// By [`PointCheck::completed`].
     completion: Option<Completion>,
     /// Arena ids each root reads, ascending: the arena stores operands before
@@ -457,6 +476,7 @@ impl<'m> PointCheck<'m> {
             ub,
             is_int,
             switched: false,
+            off: Vec::new(),
             completion: None,
             order,
             column,
@@ -1194,11 +1214,23 @@ impl<'m> PointCheck<'m> {
 
     /// Why the rows of the model that each pass at `x` say nothing together, if so: what some of
     /// them are missed by decides the value of another one near a pole. `x` is judged in the
-    /// box `lb..ub`, for a caller with a check of its own of each row and bound.
-    pub fn undecided(&mut self, x: &[f64], lb: &[f64], ub: &[f64]) -> Option<String> {
+    /// box `lb..ub`, for a caller with a check of its own of each row and bound. `on`: the rows
+    /// that count, as the rows of a disjunct that is not chosen do not.
+    pub fn undecided(
+        &mut self,
+        x: &[f64],
+        lb: &[f64],
+        ub: &[f64],
+        on: Option<&[bool]>,
+    ) -> Option<String> {
         self.lb.copy_from_slice(lb);
         self.ub.copy_from_slice(ub);
+        self.off = on.map_or(Vec::new(), |on| on.iter().map(|on| !on).collect());
         self.open_near_a_pole(x).map(|r| self.left_open(r))
+    }
+
+    fn is_off(&self, row: usize) -> bool {
+        self.off.get(row).is_some_and(|off| *off)
     }
 
     /// How far a column is from where node `t` of root `r` has the size `pole`, by its steepest
@@ -1255,6 +1287,9 @@ impl<'m> PointCheck<'m> {
             })
             .collect();
         for i in (0..self.model.constraints.len()).filter(|&i| i + 1 != r) {
+            if self.is_off(i) {
+                continue;
+            }
             if steps.is_empty() {
                 return false;
             }
@@ -1287,6 +1322,9 @@ impl<'m> PointCheck<'m> {
         let mut near: Vec<(usize, f64)> = Vec::new();
         for at in 0..self.poles.len() {
             let r = self.poles[at].0;
+            if r > 0 && self.is_off(r - 1) {
+                continue;
+            }
             self.value(r, x);
             let mut nearest = f64::INFINITY;
             for k in 0..self.poles[at].1.len() {
@@ -1310,6 +1348,9 @@ impl<'m> PointCheck<'m> {
             .collect();
         let mut misses = vec![0.0; self.model.constraints.len()];
         for i in 0..misses.len() {
+            if self.is_off(i) {
+                continue;
+            }
             let sense = self.model.constraints[i].sense;
             let Some(residual) = self.residual(i, x) else {
                 return Some(i + 1);
@@ -3106,8 +3147,12 @@ mod tests {
                     why.contains("constraint 0 is near a pole"),
                     "{k} {y}: {why}"
                 );
-                let lone = c.undecided(&[2.0 * y, y], &[0.0; 2], &[1.0; 2]);
-                assert_eq!(lone, Some(why));
+                let mut lone = |on| c.undecided(&[2.0 * y, y], &[0.0; 2], &[1.0; 2], on);
+                assert_eq!(lone(None), Some(why.clone()));
+                assert_eq!(lone(Some(&[true, true])), Some(why));
+                // Without the other row, or without its own, nothing is left open.
+                assert_eq!(lone(Some(&[true, false])), None);
+                assert_eq!(lone(Some(&[false, true])), None);
             }
         }
         // `min -x / y` is -1 and not -2. The point moves onto the row.
@@ -3178,7 +3223,7 @@ mod tests {
             };
             let m = beside(Le, 1.0, 0.02, Eq, share);
             let mut c = PointCheck::new(&m).unwrap();
-            let why = c.undecided(&[0.02 * y - 1e-4, y], &[0.0; 2], &[1.0; 2]);
+            let why = c.undecided(&[0.02 * y - 1e-4, y], &[0.0; 2], &[1.0; 2], None);
             assert_eq!(why.is_none(), far, "{width} {y}: {why:?}");
         }
     }
@@ -3254,7 +3299,7 @@ mod tests {
             for low in [0.0, -1.0] {
                 m.variables[1].lb = vec![low];
                 let mut c = PointCheck::new(&m).unwrap();
-                let why = c.undecided(&[x, 1e-9], &[0.0, low], &[1.0; 2]);
+                let why = c.undecided(&[x, 1e-9], &[0.0, low], &[1.0; 2], None);
                 let holds = holds && low < 0.0;
                 assert_eq!(why.is_none(), holds, "{with:?} {rhs} {low}: {why:?}");
             }
