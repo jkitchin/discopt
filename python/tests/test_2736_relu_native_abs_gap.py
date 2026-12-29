@@ -69,7 +69,7 @@ def test_wrapped_callback_still_takes_the_ordinary_route():
     def cb(ctx, model):
         return nn.cut_callback(ctx, model)
 
-    r = m.solve(time_limit=120, cut_callback=cb, abs_gap_tolerance=1e-8)
+    r = m.solve(time_limit=120, cut_callback=cb, abs_gap_tolerance=1e-8, trust_cuts=True)
     assert r.status == "optimal"
     assert "native-relu-cuts" not in (r.algorithm_route or "")
     assert nn.cut_callback.n_calls > 0

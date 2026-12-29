@@ -45,6 +45,7 @@ import numpy as np
 # nonlinear bound tightening) are imported lazily at their nonlinear-path call
 # sites, so a pure LP/MILP/MIQP solve never pays JAX/XLA cold-start.
 from discopt import _heuristic_ledger, _setup_clock, _timing
+from discopt._cut_trust import note_unproven_cuts, withholds_what_rests_on_unproven_cuts
 from discopt._relax import _fallback
 from discopt._relax._numeric import EFFECTIVE_INF, row_bound_excess
 from discopt._relax.model_utils import flat_variable_bounds
@@ -22576,6 +22577,7 @@ def _carries_kernel_bound(fn: _F) -> _F:
 
 @_starts_solve_model_clock
 @_runs_solve_result_checks
+@withholds_what_rests_on_unproven_cuts
 @_solve_leaves_model_unchanged
 @_refusing_on_callback_failure
 @_scoped_fallback_warnings
@@ -22658,6 +22660,8 @@ def solve_model(
     highs_options: Optional[dict[str, Any]] = None,
     # #1620 B-04: user scaling for ``solver="pounce"``'s NLP arm.
     pounce_scaling: Optional[dict[str, Any]] = None,
+    # Whether the caller vouches for the cuts of ``cut_callback``; read by the decorator.
+    trust_cuts: bool = False,
     # #917: extra wall-clock seconds this solve may take *only if* it holds an
     # incumbent when ``time_limit`` expires. Set by ``Model.solve`` to the #844
     # fallback reserve it withheld, so a primary that found a primal reclaims the
@@ -22832,6 +22836,10 @@ def solve_model(
         on a model the route sends to the convex LP/QP engine, and on any other
         ``solver``, passing it raises ``ValueError``, as does combining it with
         a different ``nlp_scaling_method`` in ``pounce_options``.
+    trust_cuts : bool, default False
+        Your word that every feasible point satisfies every cut of
+        ``cut_callback``. Without it a result that rests on cuts that were not
+        proved valid certifies nothing (see :meth:`Model.solve`).
     ipopt_options : dict, optional
         Options passed to the NLP engine: POUNCE (the default ``nlp_solver``)
         or cyipopt (``nlp_solver="ipopt"``).
@@ -27139,6 +27147,8 @@ def solve_model(
                 _record = getattr(cut_callback, "record_native_counts", None)
                 if callable(_record):
                     _record(_n_calls, _n_cuts)
+                # They hold for the neurons that the callback names.
+                note_unproven_cuts(cut_callback, _n_cuts)
                 if _relu_res is not None:
                     _relu_res.solver_stats = {
                         **(_relu_res.solver_stats or {}),
@@ -39716,6 +39726,7 @@ _SETTLED_BEFORE_ROUTES = frozenset(
         "gdp_options",  # refused when the ``gdp_method`` does not read them
         "structure_cuts",  # ``True`` is refused, and ``False`` is what every route does
         "highs_options",  # named by ``_scoped_highs_options``
+        "trust_cuts",  # judges the finished result (``_cut_trust``)
     }
 )
 _GIVEN_POINT = frozenset({"initial_point", "warm_start"})
@@ -46580,6 +46591,7 @@ def _solve_rust(
     _crate_root(model, raw, result, before)
     if cut_callback is not None:
         _report_cuts(result, raw["cuts"])
+        _note_cuts_of(result, cut_callback)
     _warn_not_called(
         node_callback=nodes_told if node_callback is not None else None,
         cut_callback=cuts_asked if cut_callback is not None else None,
@@ -47060,6 +47072,8 @@ def _solve_by_crate(
         if _format_bad_bound_entries(model, raw_lb, raw_ub):
             _check_finite_bounds(model, _declared_box_check(model))
         _check_model_scaling(model)
+        if cut_callback is not None:
+            _note_cuts_of(result, cut_callback)
         if not _crate_left_open(result):
             _warn_not_called(
                 node_callback=told if node_callback is not None else None,
@@ -47539,12 +47553,11 @@ def _refuse_excluding_cut(cuts: Mapping[str, Any]) -> None:
 
 
 def _report_cuts(result: SolveResult, cuts: Mapping[str, Any]) -> None:
-    """The tally of the gate for ``cut_callback``, and a word where nothing was behind it.
+    """The tally of the gate for ``cut_callback``.
 
     ``proven`` counts the cuts that the answer does not rest on: no better solution breaks one.
-    ``unproven`` counts the others that a relaxation was given."""
-    import warnings
-
+    ``unproven`` counts the others that a relaxation was given. What the solve may claim with
+    those is settled at its end (:mod:`discopt._cut_trust`)."""
     tally = {
         "cuts": cuts["rows"],
         "witness_checks": cuts["checks"],
@@ -47554,16 +47567,12 @@ def _report_cuts(result: SolveResult, cuts: Mapping[str, Any]) -> None:
     }
     stats = {f"cut_validation/{key}": float(value) for key, value in tally.items() if value}
     result.solver_stats = {**(result.solver_stats or {}), **stats}
-    if result.status in ("optimal", "infeasible") and cuts["unproved"]:
-        what = "a better solution" if result.status == "optimal" else "a feasible point"
-        warnings.warn(
-            f"The model is {result.status} with the cuts of cut_callback. For "
-            f"{cuts['unproved']} of them a short search neither found {what} that breaks it nor "
-            "proved that there is none, so the answer is right only if they are valid "
-            '(solver_stats["cut_validation/unproven"]).',
-            UserWarning,
-            stacklevel=2,
-        )
+
+
+def _note_cuts_of(result: SolveResult, cut_callback: Callable) -> None:
+    """Count the unproven cuts of ``result``, an answer of the crate that the solve uses."""
+    unproven = (result.solver_stats or {}).get("cut_validation/unproven", 0)
+    note_unproven_cuts(cut_callback, int(unproven))
 
 
 def _warn_not_called(**counts: Optional[list[int]]) -> None:
@@ -56011,6 +56020,9 @@ def _invoke_node_cut_callback(
                 tally["unvalidated"] = tally.get("unvalidated", 0) + 1
             coeffs, rhs, sense = cut_result_to_dense(cut, model)
             _cut_pool.add(LinearCut(coeffs=coeffs, rhs=rhs, sense=sense))
+            # Nothing here looks for a proof, so the solve rests on the caller's word.
+            tally["unproven"] = tally.get("unproven", 0) + 1
+            note_unproven_cuts(cut_callback, 1)
             accepted += 1
     return accepted
 

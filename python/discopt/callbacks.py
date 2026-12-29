@@ -421,8 +421,9 @@ class CutCallback(Protocol):
     after it; a cut that excludes one raises :class:`CutValidationError` and aborts
     the solve. After the search the Rust solver also looks for a better solution that
     breaks a cut; ``solver_stats["cut_validation/unproven"]`` counts the cuts for which
-    it neither found one nor proved that there is none, and a ``UserWarning`` says that
-    the answer rests on them.
+    it neither found one nor proved that there is none. A result that rests on such cuts
+    certifies nothing (``feasible`` and not ``optimal``), and a ``UserWarning`` says so.
+    ``Model.solve(trust_cuts=True)`` is the caller's word that the cuts are valid.
     """
 
     def __call__(

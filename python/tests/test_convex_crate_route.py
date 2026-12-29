@@ -182,6 +182,7 @@ def test_every_option_of_model_solve_is_honoured_or_declined():
         "lazy_constraints",
         "incumbent_callback",
         "cut_callback",
+        "trust_cuts",  # judges the finished result, whichever route ran
         "self",
         "kwargs",
     }

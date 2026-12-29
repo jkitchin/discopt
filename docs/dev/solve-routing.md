@@ -116,10 +116,17 @@ same error. None is a proof that the bound does not rest on the row (`CutReport:
 `solver_stats["cut_validation/proven"]`). This takes a quarter of the time of the search or half a second at most, and
 what is still open then is `unproven`, as is a row that is not kept any more (`KEPT_ROWS`) unless there is no better
 solution at all. A model that is infeasible with rows is solved once more without them before
-that, for at most 1 s or twice the time so far. If rows are still open after all that, a warning says that `optimal` or
-`infeasible` rests on them. **With one of the two callbacks above a row may
+that, for at most 1 s or twice the time so far. **With one of the two callbacks above a row may
 take a point that they would refuse**, so such a solve uses only methods that leave out no point from the
 start (`solve_judged`).
+
+**If a row is still open, the solve certifies nothing** (`discopt/_cut_trust.py`): `optimal` becomes `feasible`,
+`infeasible` becomes `unknown`, `gap_certified` and `bound_valid` are off, `root_bound` goes, and a warning says so.
+`Model.solve(trust_cuts=True)` is the caller's word for the rows and keeps the result. This is settled once, on the
+finished result at the entry that the caller called, since later steps close gaps and carry the crate's bound to
+the engines below. The count of open rows goes with the callback through all of them (`note_unproven_cuts`). The
+Python tree of `solver="bb"` looks for no proof, so each of its cuts is open. The ReLU separator says
+`cuts_are_theorems` of itself and needs no word; an object of the caller's with a `native_milp_spec` does.
 
 The result is checked like one of any other route: the point on the declared model, the bound
 against its objective. `_crate_left_open` says when the engines below go on: after `unknown`; after

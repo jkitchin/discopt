@@ -63,6 +63,7 @@ from typing import (
 
 import numpy as np
 
+from discopt._cut_trust import withholds_what_rests_on_unproven_cuts
 from discopt._early_primal import seed_scope as _early_seed_scope
 from discopt._heuristic_ledger import publishes_heuristic_stats as _publishes_heuristic_stats
 from discopt._setup_clock import poll as _poll_setup_clock
@@ -6040,6 +6041,9 @@ class SolveResult:
                            not carry a bound (see ``__post_init__``).
         =================  ==================================================
 
+        False with every status if the search used cuts of a ``cut_callback``
+        that were not proved valid, unless the solve had ``trust_cuts=True``.
+
         The convex fast path (``convex_fast_path=True``) reports
         ``bound = objective`` with ``bound_source="convex_proof"``: valid
         because the convexity proof is rigorous, which is the same premise that
@@ -11658,6 +11662,7 @@ class Model:
     @_solve_under_raised_gc_threshold
     @_publishes_heuristic_stats
     @_runs_solve_result_checks
+    @withholds_what_rests_on_unproven_cuts
     @_counts_solve_depth
     @_takes_debugger
     @_stops_setup_at_deadline
@@ -11688,6 +11693,7 @@ class Model:
         tuning: Optional["SolverTuning"] = None,
         debug: Any = None,
         heuristics: Optional[dict] = None,
+        trust_cuts: bool = False,
         **kwargs,
     ) -> Union[SolveResult, Iterator["SolveUpdate"]]:
         r"""
@@ -11972,9 +11978,20 @@ class Model:
             the answer does not rest on the cut, and
             ``SolveResult.solver_stats["cut_validation/proven"]`` counts it.
             ``["cut_validation/unproven"]`` counts the others that a relaxation
-            used. An ``optimal`` or ``infeasible`` with any of these is worth as
-            much as your word, and a warning says so. With ``solver="bb"`` there
-            is no such look.
+            used. With any of these the result certifies nothing, unless
+            ``trust_cuts=True``. How many are proved in that time depends on the
+            speed of the machine. ``solver="bb"`` has no such look, so there
+            every cut stays unproven.
+        trust_cuts : bool, default False
+            Your word that every feasible point of the model satisfies every cut
+            of ``cut_callback``. Without it, cuts that were not proved valid take
+            the certificate from the result: ``optimal`` becomes ``feasible``
+            with the same solution, ``infeasible`` becomes ``unknown``,
+            ``gap_certified`` and ``bound_valid`` are ``False``, ``root_bound``
+            is ``None``, and a warning says so. Pass ``True`` for cuts that you
+            have derived and know to hold; a cut that excludes a verified point
+            still raises. The cuts of ``NNFormulation(..., ideal_cuts=True)`` are
+            discopt's own and need no word of yours.
         solver : str, optional
             Optional backend selector.
 

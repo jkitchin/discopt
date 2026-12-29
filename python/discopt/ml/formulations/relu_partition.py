@@ -410,6 +410,9 @@ class AndersonCutSeparator:
         relative to ``max(1, |rhs|)``.
     """
 
+    #: The solve needs no ``trust_cuts=True`` for them (``discopt._cut_trust``).
+    cuts_are_theorems = True
+
     def __init__(self, layers: Sequence[ReluLayerRecord], tol: float = 1e-6) -> None:
         self._layers = list(layers)
         self._tol = float(tol)

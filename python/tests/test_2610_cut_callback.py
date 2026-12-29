@@ -4,6 +4,9 @@ A cut is the caller's word that every feasible point keeps it. With cuts that do
 that of the enumeration and the tree is smaller; one that leaves out a point the solve has
 verified ends it with ``CutValidationError``. The gate itself is pinned in Rust
 (``cuts_tests.rs``); this is the way from Python and back.
+
+How many cuts the look after the search proves is a matter of time, and with one that stays
+unproven a result certifies nothing. A test of a certificate therefore says ``trust_cuts=True``.
 """
 
 from __future__ import annotations
@@ -14,11 +17,12 @@ import logging
 import warnings
 
 import discopt.modeling as dm
+import discopt.solver as S
 import numpy as np
 import pytest
 from discopt.callbacks import CutResult, CutValidationError, NodeCutContext
-from discopt.modeling.core import SolveResult, objective_sense_sign
-from discopt.solver import FeasibilityCallbackError, _report_cuts
+from discopt.modeling.core import objective_sense_sign
+from discopt.solver import FeasibilityCallbackError
 
 pytestmark = pytest.mark.requires_rust_solver
 
@@ -132,7 +136,7 @@ def test_valid_cuts_keep_the_optimum_and_shrink_the_tree(which, options):
         x = m._variables[0]
         return [CutResult([(x[j], a) for j, a in enumerate(found[0])], "<=", found[1])]
 
-    r = m.solve(time_limit=60, cut_callback=cut, **options)
+    r = m.solve(time_limit=60, cut_callback=cut, trust_cuts=True, **options)
     assert "discopt-solver" in r.algorithm_route
     assert r.status == "optimal" and r.gap_certified
     assert r.objective == pytest.approx(values[0], abs=1e-6)
@@ -183,7 +187,7 @@ def test_a_cut_raises_the_bound_of_a_nonconvex_model(sense, options):
         plain.node_count,
     )
     cuts = lambda ctx, model: [_facet(x, i) for i in range(9)]  # noqa: E731
-    r = m.solve(time_limit=60, cut_callback=cuts, **options)
+    r = m.solve(time_limit=60, cut_callback=cuts, trust_cuts=True, **options)
     assert plain.status == r.status == "optimal"
     assert r.objective == pytest.approx(plain.objective, abs=1e-5)
     sign = objective_sense_sign(m)
@@ -387,7 +391,7 @@ def test_with_the_other_callbacks():
             return []
         return [CutResult(terms=[(x[j], 1.0) for j in range(12)], sense="<=", rhs=4.0)]
 
-    r = m.solve(time_limit=60, cut_callback=cut, incumbent_callback=screen)
+    r = m.solve(time_limit=60, cut_callback=cut, incumbent_callback=screen, trust_cuts=True)
     assert r.status == "optimal" and "discopt-solver" in r.algorithm_route
     assert r.objective == pytest.approx(truth, abs=1e-6)
     assert r.solver_stats["cut_validation/witness_checks"] > 0
@@ -400,6 +404,7 @@ def test_with_the_other_callbacks():
         cut_callback=cut,
         lazy_constraints=lazy,
         node_callback=lambda ctx, model: nodes.append(ctx.node_count),
+        trust_cuts=True,
     )
     assert "discopt-solver" in r.algorithm_route and nodes
     assert r.status == "optimal" and r.objective == pytest.approx(few, abs=1e-6)
@@ -436,7 +441,7 @@ def test_declared_logic_is_cut_in_the_columns_of_the_model():
         seen.append(ctx.x_relaxation)
         return [CutResult([(x[i], 1.0) for i in range(n)], "<=", 3.3 * n)]
 
-    r = m.solve(time_limit=60, cut_callback=cut)
+    r = m.solve(time_limit=60, cut_callback=cut, trust_cuts=True)
     assert seen and "discopt-solver" in r.algorithm_route
     assert plain.status == r.status == "optimal"
     assert r.objective == pytest.approx(plain.objective, abs=1e-5)
@@ -466,7 +471,7 @@ def test_a_callback_may_solve_a_model_of_its_own():
                 cuts.append(CutResult([(x[int(j)], 1.0) for j in cover], "<=", len(cover) - 1.0))
         return cuts
 
-    r = m.solve(time_limit=60, cut_callback=cut)
+    r = m.solve(time_limit=60, cut_callback=cut, trust_cuts=True)
     assert r.status == "optimal" and r.objective == pytest.approx(values[0], abs=1e-6)
     assert "discopt-solver" in r.algorithm_route
     assert min(inner) < 1 - 1e-6 and r.solver_stats["cut_validation/cuts"] > 0
@@ -506,22 +511,160 @@ def test_a_cut_that_leaves_nothing_is_checked_before_infeasible_is_said():
     assert r.status == "infeasible" and r.gap_certified
 
 
-@pytest.mark.parametrize("status, said", [("optimal", 1), ("infeasible", 1), ("time_limit", 0)])
-def test_an_answer_that_rests_on_cuts_says_so(status, said):
-    """How many stay unproven is a matter of time, so the tally is made up."""
-    tally = {"rows": 3, "checks": 5, "unchecked": 0, "proved": 1, "unproved": 2}
-    for unproved in (2, 0):
-        r = SolveResult(status=status)
-        with warnings.catch_warnings(record=True) as heard:
-            warnings.simplefilter("always")
-            _report_cuts(r, {**tally, "unproved": unproved})
-        assert len(heard) == (said if unproved else 0)
-        for w in heard:
-            assert w.category is UserWarning
-            assert f"The model is {status} with the cuts" in str(w.message)
-            assert "For 2 of them" in str(w.message)
-        assert r.solver_stats["cut_validation/proven"] == 1
-        assert r.solver_stats.get("cut_validation/unproven", 0) == unproved
+@pytest.fixture(params=["proven", "unproven"])
+def looked(request, monkeypatch):
+    """What the look at the cuts ends with. How far it gets is a matter of time, so its tally is
+    made up."""
+    real, seen = S._report_cuts, []
+
+    def report(result, cuts):
+        seen.append(cuts["rows"])
+        ends = {"proved": 0, "unproved": 0}
+        ends["proved" if request.param == "proven" else "unproved"] = cuts["rows"]
+        real(result, {**cuts, **ends})
+
+    monkeypatch.setattr(S, "_report_cuts", report)
+    yield request.param
+    assert any(seen)
+
+
+def _facets(options):
+    """:func:`_ring` with cuts that hold, solved with ``options``, and the warnings."""
+    m, x = _ring()
+    with warnings.catch_warnings(record=True) as heard:
+        warnings.simplefilter("always")
+        r = m.solve(
+            time_limit=60,
+            cut_callback=lambda ctx, model: [_facet(x, i) for i in range(9)],
+            **options,
+        )
+    return r, [str(w.message) for w in heard if "cut_callback" in str(w.message)]
+
+
+@pytest.mark.smoke
+@OPTIONS
+def test_an_optimum_that_rests_on_unproven_cuts_is_not_certified(looked, options):
+    r, said = _facets(options)
+    trusted, quiet = _facets({"trust_cuts": True, **options})
+    assert trusted.status == "optimal" and trusted.gap_certified and trusted.bound_valid
+    assert trusted.root_bound is not None and quiet == []
+    # The solve is the same one, whatever is said of it.
+    assert (r.objective, r.bound, r.gap) == (trusted.objective, trusted.bound, trusted.gap)
+    assert np.array_equal(r.x["x"], trusted.x["x"])
+    if looked == "proven":
+        assert r.status == "optimal" and r.gap_certified and r.bound_valid
+        assert r.root_bound == trusted.root_bound and said == []
+        assert "certificate/unproven_cuts" not in r.solver_stats
+        return
+    assert (r.status, r.gap_certified, r.bound_valid) == ("feasible", False, False)
+    assert r.root_bound is r.root_gap is r.bound_source is None
+    assert r.solver_stats["certificate/unproven_cuts"] == 9
+    assert r.solver_stats["cut_validation/unproven"] == 9
+    assert len(said) == 1 and "9 cuts of cut_callback are not proved valid" in said[0]
+    assert "'feasible' and not 'optimal'" in said[0] and "trust_cuts=True" in said[0]
+
+
+@OPTIONS
+def test_a_bound_that_rests_on_unproven_cuts_says_so(looked, options):
+    """A search that ends early has a bound, and it stood without a word on the cuts. That
+    ``bound_valid`` goes is pinned on the Python tree (``test_1278_cut_callback.py``)."""
+    r, said = _facets({"max_nodes": 3, **options})
+    trusted, quiet = _facets({"max_nodes": 3, "trust_cuts": True, **options})
+    assert trusted.status == r.status == "node_limit"
+    assert trusted.bound == r.bound is not None
+    assert trusted.root_bound is not None and quiet == []
+    assert not r.gap_certified
+    if looked == "proven":
+        assert r.root_bound == trusted.root_bound and said == []
+        return
+    assert r.root_bound is None and not r.bound_valid
+    assert len(said) == 1 and "so the bound is not certified" in said[0]
+
+
+def test_infeasible_that_rests_on_unproven_cuts_is_unknown(looked):
+    m, x = _equalities(1)
+
+    def wrong(ctx, model):
+        return [CutResult([(x[j], 1.0) for j in range(16)], ">=", 17.0)]
+
+    trusted = m.solve(time_limit=60, cut_callback=wrong, trust_cuts=True)
+    assert trusted.status == "infeasible" and trusted.gap_certified
+    if looked == "proven":
+        r = m.solve(time_limit=60, cut_callback=wrong)
+        assert r.status == "infeasible" and r.gap_certified
+        return
+    with pytest.warns(UserWarning, match="'unknown' and not 'infeasible'"):
+        r = m.solve(time_limit=60, cut_callback=wrong)
+    assert (r.status, r.gap_certified, r.bound, r.x) == ("unknown", False, None, None)
+    assert r.infeasibility_certificate is None
+
+
+def test_the_cuts_count_where_another_engine_goes_on(looked, monkeypatch):
+    """The other engine takes over the bound of the search that had the cuts, and gets none."""
+    taken = []
+
+    def left_open(result):
+        taken.append(result.status)
+        return True
+
+    monkeypatch.setattr(S, "_crate_left_open", left_open)
+    m, x = _ring()
+
+    def cut(ctx, model):
+        return [] if taken else [_facet(x, i) for i in range(9)]
+
+    r = m.solve(time_limit=20, max_nodes=30, cut_callback=cut)
+    assert set(taken) == {"optimal"} and "discopt-solver" not in r.algorithm_route
+    assert r.bound is not None and r.bound_valid is (looked == "proven")
+    assert ("certificate/unproven_cuts" in r.solver_stats) is (looked == "unproven")
+
+
+def test_a_solve_in_a_callback_answers_for_its_own_cuts(looked):
+    """Neither word nor doubt goes from one to the other."""
+    inner = []
+
+    def outer(trust_inner):
+        def cut(ctx, model):
+            if not inner:
+                m, x = _ring()
+                cuts = [_facet(x, i) for i in range(9)]
+                r = m.solve(
+                    time_limit=60,
+                    solver="rust",
+                    cut_callback=lambda ctx, model: cuts,
+                    trust_cuts=trust_inner,
+                )
+                inner.append(r.status)
+            return [] if trust_inner is False else [_facet(y, i) for i in range(9)]
+
+        inner.clear()
+        return cut
+
+    sure = "optimal" if looked == "proven" else "feasible"
+    m, y = _ring()
+    r = m.solve(time_limit=60, cut_callback=outer(False))
+    assert (r.status, inner) == ("optimal", [sure])
+    m, y = _ring()
+    r = m.solve(time_limit=60, cut_callback=outer(True))
+    assert (r.status, inner) == (sure, ["optimal"])
+
+
+def test_a_direct_call_of_the_solver_judges_too(looked):
+    m, x = _ring()
+
+    def cut(ctx, model):
+        return [_facet(x, i) for i in range(9)]
+
+    r = S.solve_model(m, time_limit=60, solver="rust", cut_callback=cut)
+    assert (r.status == "optimal", r.gap_certified) == ((looked == "proven"),) * 2
+    r = S.solve_model(m, time_limit=60, solver="rust", cut_callback=cut, trust_cuts=True)
+    assert r.status == "optimal" and r.gap_certified
+
+
+def test_trust_is_a_yes_or_a_no():
+    m, x = _ring()
+    with pytest.raises(TypeError, match="trust_cuts must be True or False"):
+        m.solve(cut_callback=lambda ctx, model: [], trust_cuts="no")
 
 
 def test_a_solve_without_a_node_says_so():

@@ -379,7 +379,7 @@ def test_ideal_cuts_through_solve():
     def cb(ctx, model):
         return nn.cut_callback(ctx, model)
 
-    r = m.solve(time_limit=120, cut_callback=cb)
+    r = m.solve(time_limit=120, cut_callback=cb, trust_cuts=True)
     assert r.status == "optimal"
     assert abs(float(r.objective) - float(r0.objective)) <= 1e-5
     assert nn.cut_callback.n_calls > 0
