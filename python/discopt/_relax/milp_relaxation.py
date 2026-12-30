@@ -2874,7 +2874,9 @@ def _append_tangents(milp: "MilpRelaxationModel", n_orig: int, cuts: list) -> No
         milp._obj_offset = 0.0
         milp._objective_bound_valid = True
         if milp._integrality is not None:
-            milp._integrality = np.append(milp._integrality, 0)
+            # int32 flags; keep the int64 ``np.append`` gave before numpy 2.6 warned
+            # that it would keep int32 for a Python int scalar.
+            milp._integrality = np.concatenate((milp._integrality, [0]), axis=None, dtype=np.int64)
     new = sp.csr_matrix(block)
     if milp._A_ub is None or milp._b_ub is None:
         milp._A_ub, milp._b_ub = new, np.asarray(rhs)

@@ -269,6 +269,14 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **No numpy 2.6 `FutureWarning` from `np.append` on int32 data.** The separable
+  epigraph's pooled tangent rows (`A.indices`, CSR int32) and the MILP relaxation's
+  integrality flags, when an objective-tangent column is added, appended a Python int to
+  an int32 array. numpy 2.6 warns that the result, int64 today, will become int32,
+  which would overflow past 2**31 columns. Both now concatenate with an explicit int64
+  dtype, the dtype they had, so results are unchanged. It showed as 126 warnings in one
+  `solve(nlp_bb=True)` (the nlp_bb and tutorial_solver_selection notebooks).
+
 - **`nlp_solver="ipm"` and `"sparse_ipm"` now do exactly what `"pounce"` does, and warn.** The two names were rewritten to
   `"pounce"` only deep in `solve_model`, after the check that sends a model to the Rust solver had read them as a non-default
   option. A mixed-integer model under `"ipm"` therefore ran the Python tree, and the LP/QP routes' choice of engine differed. The
