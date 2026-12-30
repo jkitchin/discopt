@@ -249,6 +249,12 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **`nlp_solver="ipm"` and `"sparse_ipm"` now do exactly what `"pounce"` does, and warn.** The two names were rewritten to
+  `"pounce"` only deep in `solve_model`, after the check that sends a model to the Rust solver had read them as a non-default
+  option. A mixed-integer model under `"ipm"` therefore ran the Python tree, and the LP/QP routes' choice of engine differed. The
+  names now become `"pounce"` where `Model.solve` and `solve_model` are entered, with a `FutureWarning`: the JAX interior-point
+  method they named is retired. Route, status and objective are now those of `"pounce"`; on a small MINLP the objective moved in its
+  last digit (`-6.2434535465051875` to `-6.243453546505186`) because the Rust solver now runs it. `solver="pounce"` now accepts them.
 - **A model without a solution could be certified optimal next to a pole.** With `t == x + y + z` and `z / t >= 2`, a point with
   `t = 1e-15` kept each row within its tolerance, and `z / t` was 2 only by what the first row was missed by. The same went for
   logarithms and negative powers. Rows near a pole are now judged together, in the Rust solver, in `verify_point` and so on every
