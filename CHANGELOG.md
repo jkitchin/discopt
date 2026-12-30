@@ -269,6 +269,16 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **The convex route of the Rust solver reports the optimum of its integers, not a point of its MILP.** A point of the
+  outer-approximation master that kept every term to the tolerance could end the search as it was: within the gap, so
+  the certificate held, but where the tangents meet. `min sum (x_i - i)^2 + sum z_i` with `x_i <= 5 z_i` and
+  `sum z <= 2` (the POUNCE tutorial) was `optimal` at 3.0000028 with `x = (0, 1.9985, 2.9993)`; it is now 3 at
+  `x = (0, 2, 3)`. Before the answer, the NLP with the best point's integers fixed is solved once, if that choice had
+  none. Of 30 random models of that class, 16 were more than 1e-7 from the optimum (up to 4.2e-6) and none is now.
+  Bounds and node counts are unchanged. The solve runs on the time that is left, and why a search stopped
+  (`time_limit`, `node_limit`) is decided before it, so only a closed gap turns into `optimal`. A checked point below
+  the convex route's bound by more than the tolerances now withdraws the bound and the certificate (#1296), as the
+  spatial route does.
 - **The missing-bound warning no longer calls a nonlinear disjunctive model linear.** `gdp_method="ldsda"` on a model whose
   disjuncts hold `exp`, squares and quotients returned `feasible` with no bound and warned "The model is linear, so no relaxation
   envelope is involved". The test for a linear model read only the ordinary rows, not those inside a disjunction or an indicator
