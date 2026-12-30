@@ -269,6 +269,27 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **No numpy 2.6 `FutureWarning` from `np.append` on int32 data.** The separable
+  epigraph's pooled tangent rows (`A.indices`, CSR int32) and the MILP relaxation's
+  integrality flags, when an objective-tangent column is added, appended a Python int to
+  an int32 array. numpy 2.6 warns that the result, int64 today, will become int32,
+  which would overflow past 2**31 columns. Both now concatenate with an explicit int64
+  dtype, the dtype they had, so results are unchanged. It showed as 126 warnings in one
+  `solve(nlp_bb=True)` (the nlp_bb and tutorial_solver_selection notebooks).
+
+- **`nlp_solver="ipm"` and `"sparse_ipm"` now do exactly what `"pounce"` does, and warn.** The two names were rewritten to
+  `"pounce"` only deep in `solve_model`, after the check that sends a model to the Rust solver had read them as a non-default
+  option. A mixed-integer model under `"ipm"` therefore ran the Python tree, and the LP/QP routes' choice of engine differed. The
+  names now become `"pounce"` where `Model.solve` and `solve_model` are entered, with a `FutureWarning`: the JAX interior-point
+  method they named is retired. Route, status and objective are now those of `"pounce"`; on a small MINLP the objective moved in its
+  last digit (`-6.2434535465051875` to `-6.243453546505186`) because the Rust solver now runs it. `solver="pounce"` now accepts them.
+- **More large nonconvex models have a solution at the time limit (#2981).** On a blending model with 792 variables the default solve
+  had a good bound and no solution after 180 s. Each local solve was stopped by its budget at 61 iterations, where it needs 400 to
+  500, and the next one began somewhere else. One that is stopped now goes on where it stood, before the search and in turns with
+  it, until it ends. That model has a solution within 2.2% of the bound at time limits of 45 s and up. Of 85 continuous nonconvex models,
+  78 of them MINLPLib's without a solution after 12 s, 24 have one after 30 s where 14 had. Where a local solve does not end in
+  the time limit, the bound at the limit is up to 0.4% looser; so it is for the largest pooling models of MINLPLib, which still have no
+  solution after 30 s. Models with integers are solved as before.
 - **What the comparison of this version with 0.18.0 on MINLPLib found.**
   - The default solve again gives a point where the search ends without one. 0.18.0 looked for a point first; since the Rust solver is
     the default, the look came last, and on large models never. It now goes before the search once the set-up took more than 5% of the limit.
@@ -296,19 +317,6 @@ The release procedure that produces these entries is documented in
   ones were. The root of `hda` took 17 s and gave no bound; it has one after 8 s, of -6969 at 25 s where 0.18.0 had -50542.
 - **A multiplier on a bound that you did not declare is 0.** Convex models solved by the Rust solver reported some 1e-10 for a variable
   without bounds, which fails a check of complementary slackness against the solver's own infinity of 1e20.
-- **`nlp_solver="ipm"` and `"sparse_ipm"` now do exactly what `"pounce"` does, and warn.** The two names were rewritten to
-  `"pounce"` only deep in `solve_model`, after the check that sends a model to the Rust solver had read them as a non-default
-  option. A mixed-integer model under `"ipm"` therefore ran the Python tree, and the LP/QP routes' choice of engine differed. The
-  names now become `"pounce"` where `Model.solve` and `solve_model` are entered, with a `FutureWarning`: the JAX interior-point
-  method they named is retired. Route, status and objective are now those of `"pounce"`; on a small MINLP the objective moved in its
-  last digit (`-6.2434535465051875` to `-6.243453546505186`) because the Rust solver now runs it. `solver="pounce"` now accepts them.
-- **More large nonconvex models have a solution at the time limit (#2981).** On a blending model with 792 variables the default solve
-  had a good bound and no solution after 180 s. Each local solve was stopped by its budget at 61 iterations, where it needs 400 to
-  500, and the next one began somewhere else. One that is stopped now goes on where it stood, before the search and in turns with
-  it, until it ends. That model has a solution within 2.2% of the bound at time limits of 45 s and up. Of 85 continuous nonconvex models,
-  78 of them MINLPLib's without a solution after 12 s, 24 have one after 30 s where 14 had. Where a local solve does not end in
-  the time limit, the bound at the limit is up to 0.4% looser; so it is for the largest pooling models of MINLPLib, which still have no
-  solution after 30 s. Models with integers are solved as before.
 - **A model without a solution could be certified optimal next to a pole.** With `t == x + y + z` and `z / t >= 2`, a point with
   `t = 1e-15` kept each row within its tolerance, and `z / t` was 2 only by what the first row was missed by. The same went for
   logarithms and negative powers. Rows near a pole are now judged together, in the Rust solver, in `verify_point` and so on every
