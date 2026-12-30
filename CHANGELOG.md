@@ -275,7 +275,10 @@ The release procedure that produces these entries is documented in
   `sum z <= 2` (the POUNCE tutorial) was `optimal` at 3.0000028 with `x = (0, 1.9985, 2.9993)`; it is now 3 at
   `x = (0, 2, 3)`. Before the answer, the NLP with the best point's integers fixed is solved once, if that choice had
   none. Of 30 random models of that class, 16 were more than 1e-7 from the optimum (up to 4.2e-6) and none is now.
-  Bounds and node counts are unchanged.
+  Bounds and node counts are unchanged. The solve runs on the time that is left, and why a search stopped
+  (`time_limit`, `node_limit`) is decided before it, so only a closed gap turns into `optimal`. A checked point below
+  the convex route's bound by more than the tolerances now withdraws the bound and the certificate (#1296), as the
+  spatial route does.
 - **`nlp_solver="ipm"` and `"sparse_ipm"` now do exactly what `"pounce"` does, and warn.** The two names were rewritten to
   `"pounce"` only deep in `solve_model`, after the check that sends a model to the Rust solver had read them as a non-default
   option. A mixed-integer model under `"ipm"` therefore ran the Python tree, and the LP/QP routes' choice of engine differed. The

@@ -1011,19 +1011,9 @@ impl<'a> Master<'_, 'a> {
                 infeasible = search(&mut bound, &mut root, &mut nodes);
             }
         }
-        let mut st = self.lock();
-        if !infeasible {
-            self.polish(&mut st);
-        }
-        if bound.is_finite() && !infeasible {
-            st.points.settle(|v| self.closed(v, bound));
-        }
-        let value = st.points.value();
-        let status = if value.is_some_and(|v| bound.is_finite() && self.closed(v, bound)) {
-            SolveStatus::Optimal
-        } else if infeasible && value.is_none() {
-            SolveStatus::Infeasible
-        } else if self.interrupted.load(Ordering::Relaxed) {
+        // Why the search stopped, if not at a closed gap, is decided before the polish: its
+        // solve takes time, and running out of it there is not why the search ended.
+        let stopped = if self.interrupted.load(Ordering::Relaxed) {
             SolveStatus::Interrupted
         } else if self.left().is_zero() {
             SolveStatus::TimeLimit
@@ -1032,9 +1022,41 @@ impl<'a> Master<'_, 'a> {
         } else {
             SolveStatus::Unresolved
         };
-        let known = !infeasible && bound.is_finite();
+        let mut st = self.lock();
+        if !infeasible {
+            self.polish(&mut st);
+        }
+        // #1296: a checked point below the bound by more than the tolerances proves the bound
+        // wrong. The search proves nothing then.
+        let contradicted = !infeasible
+            && bound.is_finite()
+            && (st.points.value()).is_some_and(|v| bound - v > self.tolerance(v) + VIOLATION);
+        if contradicted {
+            if let Some(log) = &self.opts.log {
+                log.line(
+                    "WARNING: a point of the model lies below a bound the search proved for it; \
+                     the search proves nothing (#1296)",
+                );
+            }
+        }
+        if bound.is_finite() && !infeasible && !contradicted {
+            st.points.settle(|v| self.closed(v, bound));
+        }
+        let value = st.points.value();
+        let status = if contradicted {
+            stopped // no better than a point's
+        } else if value.is_some_and(|v| bound.is_finite() && self.closed(v, bound)) {
+            SolveStatus::Optimal
+        } else if infeasible && value.is_none() {
+            SolveStatus::Infeasible
+        } else {
+            stopped
+        };
+        let known = !infeasible && bound.is_finite() && !contradicted;
         let root = root.filter(|_| known);
-        self.answer(&mut st, status, known.then_some(bound), root, nodes)
+        let mut answer = self.answer(&mut st, status, known.then_some(bound), root, nodes);
+        answer.bound_contradicted = contradicted;
+        answer
     }
 
     /// A bound from the multipliers of the first local solve ([`ConvexModel::dual_bound`]),

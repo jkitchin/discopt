@@ -77,3 +77,30 @@ def test_random_indicator_models_report_the_exact_optimum(seed):
     targets = rng.uniform(0.5, 4.5, n)
     costs = rng.uniform(0.1, 3.0, n)
     _check(targets, costs, int(rng.integers(1, n)))
+
+
+@pytest.mark.parametrize("time_limit", [0.0, 1e-3, 1e-2, 5e-2])
+def test_polish_keeps_to_a_nearly_spent_time_limit(time_limit):
+    """The polish solves an NLP, so it runs on the time that is left, and why the search
+    stopped is decided before it: a run that ran out of time says ``time_limit``, and only a
+    closed gap says ``optimal``. Measured on the tutorial model: 0 and 1e-3 s end before any
+    engine with ``time_limit``; 1e-2 s ends in the convex route with ``time_limit`` or, when
+    the master's point closes the gap first, ``optimal`` without time to polish; 5e-2 s ends
+    at 3 (load-dependent, so each case admits both)."""
+    import time
+
+    m = _indicator_model([1.0, 2.0, 3.0], [1.0, 1.0, 1.0], 2)
+    began = time.perf_counter()
+    r = m.solve(time_limit=time_limit, deterministic=True)
+    wall = time.perf_counter() - began
+    # The slack covers the model's set-up on a loaded machine, not the search.
+    assert wall <= time_limit + 5.0, wall
+    assert r.status in ("time_limit", "optimal"), (r.status, r.algorithm_route)
+    if r.status == "optimal":
+        # With no time left the polish is skipped: the point is the master's, inside the gap
+        # (measured at 1e-2 s: 3.0000028), and still never below the optimum.
+        assert r.bound is not None and r.bound <= r.objective + 1e-9
+        assert r.objective - r.bound <= 1e-4 * max(1.0, abs(r.objective))
+        assert 3.0 - 1e-9 <= r.objective <= 3.0 + 1e-4, r.objective
+    if time_limit == 0.0:
+        assert r.status == "time_limit"
