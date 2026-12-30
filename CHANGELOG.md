@@ -186,6 +186,21 @@ The release procedure that produces these entries is documented in
 
 ### Changed
 
+- **Retired heuristic keys raise.** `heuristics={"linear_shift_repair" | "nlp_diving" |
+  "mpec" | "objective_diving": ...}` and their `DISCOPT_HEUR_*` env flags were accepted
+  and did nothing: the first three switched heuristics of the native kernel's seed
+  stage, which went with the deleted automatic Python routes (cc69dab7c), and no solve
+  ever read `objective_diving`. Under the CLAUDE.md §5 "Retired" state the keys, their
+  `SolverTuning.heur_*` fields and the seed entry points (`linear_shift_candidate`,
+  `nlp_diving_candidates`, `mpec_candidates`, `undercover_candidates`,
+  `nonconvex_pump_candidates`, `startpoint_scope`) are deleted. Passing a retired key
+  (any value), or setting its env flag to anything but the opt-out, raises `ValueError`
+  naming the key and why (`solver_tuning.RETIRED_HEURISTIC_KEYS`). The env opt-out
+  (`0`/`off`/`false`) asks for what is now always so; it emits a `FutureWarning`
+  and the solve goes on. The standalone `discopt.heuristics`
+  functions of the same names are unchanged, and the `undercover` and
+  `nonconvex_pump` keys stay live (the heuristics-first phase runs them).
+
 - **Behaviour change: with a `cut_callback`, `optimal` can now come back as `feasible`, and `infeasible` as `unknown`.
   Pass the new `trust_cuts=True` to `Model.solve` to keep the old status (#2610).** A wrong cut can remove the optimum,
   and no check against known points rules that out, yet the result claimed a proof. Now a solve certifies nothing that

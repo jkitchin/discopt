@@ -34,9 +34,12 @@ fails is reported ``not_found`` with the verifier's reason, never ``found``. No
 function here changes the model: bounds a heuristic tightens while it runs are
 restored before it returns.
 
-Inside :meth:`Model.solve` the same heuristics are switched with
+Inside :meth:`Model.solve` the heuristics a solve runs are switched with
 ``heuristics={key: False | True | "auto"}`` (keys: :data:`SOLVE_KEYS`) and
-reported in ``result.solver_stats["heuristics"]``.
+reported in ``result.solver_stats["heuristics"]``. Not every function here runs
+inside a solve: ``linear_shift_repair``, ``nlp_diving``, ``mpec`` and
+``objective_diving`` are standalone only, and their solve keys are retired
+(:data:`discopt.solver_tuning.RETIRED_HEURISTIC_KEYS`; passing one raises).
 """
 
 from __future__ import annotations

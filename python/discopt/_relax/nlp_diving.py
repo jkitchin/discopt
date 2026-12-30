@@ -73,7 +73,6 @@ from typing import Any, Callable, Optional
 import numpy as np
 import scipy.sparse as sp
 
-from discopt._heuristic_ledger import attributed
 from discopt._openmp_guard import OpenMPRuntimeConflictError
 from discopt.modeling.core import Model
 
@@ -900,58 +899,3 @@ class _ProbingLP:
         self.basis = (cs, bv)
         x = np.asarray(x_full, dtype=np.float64)[: self.n]
         return x, float(obj)
-
-
-@attributed("nlp_diving", declined=list)
-def nlp_diving_candidates(
-    evaluator,
-    x: np.ndarray,
-    *,
-    model: Model,
-    lift=None,
-    backend=None,
-    time_budget: Optional[float] = None,
-    deadline: Optional[float] = None,
-    nlp_options: Optional[dict] = None,
-) -> list[np.ndarray]:
-    """In-solve NLP dive (#2441 item 4): candidate points, unverified.
-
-    ``x`` is the NLP relaxation's solution; ``evaluator`` and ``model`` are the
-    source model's. ``lift=(lift_evaluator, lift_x)`` is for a solve on a
-    factorable lift whose first ``len(x)`` columns are the source model: each
-    candidate's aux columns are recomputed from their defining rows, and one whose
-    completion fails is dropped (as for the nonconvex pump). Inside a solve it runs
-    only when the ``nlp_diving`` heuristic is on (ON by default since its §5 panel);
-    the caller verifies.
-
-    It stops at ``deadline`` (the solve's) or after ``time_budget`` seconds,
-    whichever is first. Its work is bounded by counts as well: SCIP's NLP iteration
-    budget (:data:`MAX_NLP_ITERATIONS`) and depth rule.
-    """
-    from discopt._relax.primal_heuristics import complete_dependent_columns
-
-    stop = math.inf if deadline is None else float(deadline)
-    if time_budget is not None:
-        stop = min(stop, time.perf_counter() + max(1e-3, float(time_budget)))
-    cands = list(
-        nlp_diving(
-            model,
-            stop,
-            evaluator=evaluator,
-            backend=backend,
-            nlp_options=nlp_options,
-            x_start=x,
-        )
-    )
-    if lift is None:
-        return cands
-    lift_ev, lift_x = lift
-    lifted = []
-    for cand in cands:
-        full = np.asarray(lift_x, dtype=np.float64)[: lift_ev.n_variables].copy()
-        n = cand.shape[0]
-        full[:n] = cand
-        pt = complete_dependent_columns(lift_ev, full, np.arange(full.shape[0]) >= n)
-        if pt is not None:
-            lifted.append(pt)
-    return lifted

@@ -366,21 +366,19 @@ def test_unknown_option_raises():
 # --------------------------------------------------------------------------- solve
 
 
-def test_default_on():
-    from discopt.solver_tuning import DEFAULT_OFF_HEURISTICS, SolverTuning
+def test_solve_key_is_retired():
+    """The in-solve entry point went with the native kernel's seed stage, its only
+    caller; the key raises rather than being accepted and ignored."""
+    from discopt.solver_tuning import RETIRED_HEURISTIC_KEYS, SolverTuning
 
-    assert "nlp_diving" not in DEFAULT_OFF_HEURISTICS
-    assert SolverTuning().heuristic_runs("nlp_diving")
-
-
-def test_off_opts_out():
-    r = _corpus("tspn05").solve(time_limit=30, heuristics={"nlp_diving": False})
-    assert "nlp_diving" not in (r.solver_stats or {}).get("heuristics", {})
+    assert "nlp_diving" in RETIRED_HEURISTIC_KEYS
+    with pytest.raises(ValueError, match="nlp_diving.*retired"):
+        SolverTuning().with_heuristics({"nlp_diving": False})
 
 
 def test_registered():
     assert "nlp_diving" in heuristics.available()
-    assert "nlp_diving" in heuristics.SOLVE_KEYS
+    assert "nlp_diving" not in heuristics.SOLVE_KEYS
 
 
 @pytest.mark.parametrize("name", ["flay03m", "syn05hfsg", "nvs03"])
