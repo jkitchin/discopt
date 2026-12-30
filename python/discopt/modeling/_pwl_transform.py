@@ -441,23 +441,16 @@ def _up(x: float) -> float:
     return float(np.nextafter(x, np.inf))
 
 
-#: Smallest coefficient magnitude emitted in a band row. The rounding-sized
-#: sample errors (~1e-16) are below what LP backends keep -- HiGHS drops
-#: ``|a_ij| <= 1e-12``, which would *tighten* the row to zero. Moving such a
-#: coefficient outward to this magnitude only loosens the relaxation.
+#: A sample or a band below this is rounding: ``_Univariate.point`` takes such a sample
+#: for 0, and the band variable's box is at least this wide on either side of 0.
 _COEF_FLOOR = 1e-11
 
-
-def _loosen_up(x: float) -> float:
-    """Round an upper-bound coefficient up, away from the drop zone near zero."""
-    x = _up(x)
-    return max(x, _COEF_FLOOR) if -_COEF_FLOOR < x < _COEF_FLOOR else x
-
-
-def _loosen_down(x: float) -> float:
-    """Round a lower-bound coefficient down, away from the drop zone near zero."""
-    x = _down(x)
-    return min(x, -_COEF_FLOOR) if -_COEF_FLOOR < x < _COEF_FLOOR else x
+#: Largest ratio between two coefficients of a band or taper row (#3002): a tenth of the
+#: 1e9 above which ``solver._check_model_scaling`` reports a row. A row whose
+#: coefficients span more hides a violation behind the solver's feasibility tolerance,
+#: and an LP backend may drop the small one (HiGHS does at 1e-12), which would *tighten*
+#: the row. :func:`_bound_band` moves such a coefficient into the row's constant.
+_MAX_COEF_RATIO = 1e8
 
 
 @dataclass
@@ -506,14 +499,14 @@ def _segment_band(
         e_hi = min(e_hi, _up(ua + max(0.0, ka)), _up(ub_ + max(0.0, kb)))
         e_lo = max(e_lo, _down(la + min(0.0, ja)), _down(lb_ + min(0.0, jb)))
         taper = (
-            _loosen_up(ua),
-            _loosen_up(ka),
-            _loosen_up(ub_),
-            _loosen_up(kb),
-            _loosen_down(la),
-            _loosen_down(ja),
-            _loosen_down(lb_),
-            _loosen_down(jb),
+            _up(ua),
+            _up(ka),
+            _up(ub_),
+            _up(kb),
+            _down(la),
+            _down(ja),
+            _down(lb_),
+            _down(jb),
         )
     if not (math.isfinite(e_lo) and math.isfinite(e_hi)):
         return None
@@ -564,12 +557,38 @@ def _check_band(u: _Univariate, a: float, b: float, va: float, vb: float, bd: _S
 # ---------------------------------------------------------------------------
 
 
+def _bound_band(add, d, terms, floor: float, upper: bool, name: str) -> None:
+    """Add ``d <= sum c * v`` (``upper``) or ``d >= sum c * v`` for ``v`` in ``[0, 1]``.
+
+    A coefficient smaller than ``floor`` leaves its variable and joins the constant at the
+    outer end of ``c * v``, which is ``max(c, 0)`` for an upper row and ``min(c, 0)`` for
+    a lower one. That only loosens the row, by less than ``floor``, and by nothing where
+    the coefficient is the rounding error of a sample (~1e-16) and ``v = 1``. With no
+    coefficient left the row says no more than the box of ``d`` and is not written.
+    """
+    outer, step = (max, _up) if upper else (min, _down)
+    kept = [(c, v) for c, v in terms if abs(c) >= floor]
+    if not kept:
+        return
+    const = 0.0
+    for c, _ in terms:
+        if abs(c) < floor and outer(c, 0.0) != 0.0:
+            const = step(const + c)
+    rhs = kept[0][0] * kept[0][1]
+    for c, v in kept[1:]:
+        rhs = rhs + c * v
+    if const != 0.0:
+        rhs = rhs + const
+    add(d <= rhs if upper else d >= rhs, name=name)
+
+
 def _lower_outer(model, leaf, w, bps, samples, bands, prefix) -> None:
     """Disaggregated convex combination plus the per-segment error band.
 
     With ``z_i = 1`` the segment weights satisfy ``x - a = h*wr_i`` and
     ``b - x = h*wl_i``, so the tapers are linear rows in ``(wl_i, wr_i, z_i)``;
-    with ``z_i = 0`` every term vanishes and ``d_i = 0``.
+    with ``z_i = 0`` every term vanishes but for a constant :func:`_bound_band` leaves,
+    and ``d_i = 0`` up to :data:`_COEF_FLOOR` or that constant.
     """
     from discopt.modeling._piecewise import _lin, _value_reference
 
@@ -578,8 +597,8 @@ def _lower_outer(model, leaf, w, bps, samples, bands, prefix) -> None:
     wl = model.continuous(f"{prefix}_wl", shape=(s,), lb=0.0, ub=1.0)
     wr = model.continuous(f"{prefix}_wr", shape=(s,), lb=0.0, ub=1.0)
     z = model.binary(f"{prefix}_z", shape=(s,))
-    d_lb = np.array([min(-_COEF_FLOOR, _loosen_down(bd.lo)) for bd in bands])
-    d_ub = np.array([max(_COEF_FLOOR, _loosen_up(bd.hi)) for bd in bands])
+    d_lb = np.array([min(-_COEF_FLOOR, _down(bd.lo)) for bd in bands])
+    d_ub = np.array([max(_COEF_FLOOR, _up(bd.hi)) for bd in bands])
     d = model.continuous(f"{prefix}_d", shape=(s,), lb=d_lb, ub=d_ub)
     zs = [z[i] for i in range(s)]
     for i in range(s):
@@ -605,14 +624,20 @@ def _lower_outer(model, leaf, w, bps, samples, bands, prefix) -> None:
         name=f"{prefix}_w",
     )
     for i, bd in enumerate(bands):
-        add(d[i] <= _loosen_up(bd.hi) * zs[i], name=f"{prefix}_band{i}_hi")
-        add(d[i] >= _loosen_down(bd.lo) * zs[i], name=f"{prefix}_band{i}_lo")
+        hi, lo = _up(bd.hi), _down(bd.lo)
+        # One floor for all rows of the segment: they share the columns of its weights.
+        size = max(1.0, abs(hi), abs(lo), *(abs(c) for c in bd.taper or ()))
+        floor = size / _MAX_COEF_RATIO
+        row = f"{prefix}_band{i}"
+        _bound_band(add, d[i], [(hi, zs[i])], floor, True, f"{row}_hi")
+        _bound_band(add, d[i], [(lo, zs[i])], floor, False, f"{row}_lo")
         if bd.taper is not None:
             ua, ka, ub_, kb, la, ja, lb_, jb = bd.taper
-            add(d[i] <= ua * zs[i] + ka * wr[i], name=f"{prefix}_taper{i}_a_hi")
-            add(d[i] <= ub_ * zs[i] + kb * wl[i], name=f"{prefix}_taper{i}_b_hi")
-            add(d[i] >= la * zs[i] + ja * wr[i], name=f"{prefix}_taper{i}_a_lo")
-            add(d[i] >= lb_ * zs[i] + jb * wl[i], name=f"{prefix}_taper{i}_b_lo")
+            row = f"{prefix}_taper{i}"
+            _bound_band(add, d[i], [(ua, zs[i]), (ka, wr[i])], floor, True, f"{row}_a_hi")
+            _bound_band(add, d[i], [(ub_, zs[i]), (kb, wl[i])], floor, True, f"{row}_b_hi")
+            _bound_band(add, d[i], [(la, zs[i]), (ja, wr[i])], floor, False, f"{row}_a_lo")
+            _bound_band(add, d[i], [(lb_, zs[i]), (jb, wl[i])], floor, False, f"{row}_b_lo")
 
 
 # ---------------------------------------------------------------------------
