@@ -53,7 +53,13 @@ def test_solve_continuous_completes_a_short_start_on_the_lift(caplog):
     from discopt._relax.factorable_reform import factorable_reformulate
     from discopt.solver import _solve_continuous
 
-    m, _ = _rosenbrock()
+    # Rosenbrock multiplied out: the lift of its ``y * x**2`` cross term appends the
+    # column this test needs. The square form ``(x1 - x0**2)**2`` is kept whole by
+    # ``DISCOPT_LIFT_EVEN_SUM_POWERS`` (#2994), so the pass leaves it at 2 columns.
+    # Multiplied out it is the model the pass built from the square before #2994.
+    m = dm.Model("rb")
+    x = m.continuous("x", shape=(2,), lb=-5, ub=5)
+    m.minimize((1 - x[0]) ** 2 + 100 * x[1] ** 2 - 200 * x[1] * x[0] ** 2 + 100 * x[0] ** 4)
     lifted = factorable_reformulate(m)
     n_lifted = sum(int(v.size) for v in lifted._variables)
     assert n_lifted == 3  # the probe fired: the lift really appended a column

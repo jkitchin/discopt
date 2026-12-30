@@ -1275,6 +1275,15 @@ def _lift_even_sum_powers_enabled() -> bool:
     arms 14,304 -> 5,862 (``rbrock`` 8,375 -> 3, ``mathopt1`` 47 -> 3). A model
     with no such term takes the unchanged code path. ``=0`` restores the old
     distribution. Recorded in ``docs/dev/flag-retirement-audit.md``.
+
+    The flag has two effects, and they reach different models. (1) *The skip*:
+    a model whose only factorable work was such a term is no longer reformulated
+    at all (``rbrock``, ``mathopt1``, ``mathopt2``, ``mathopt4``, ``prob09``, the
+    2-variable Rosenbrock); the gains above on ``rbrock`` and ``mathopt1`` come
+    from this. (2) *The lift*: a model with other work is reformulated with
+    ``t == g`` (of the panel, only ``nvs16``). The cost of the skip: the
+    incremental node engine declines on the unreformulated square, whose even
+    power of a sum is an opaque aux column (``IncrementalMcCormickLP``).
     """
     import os
 
