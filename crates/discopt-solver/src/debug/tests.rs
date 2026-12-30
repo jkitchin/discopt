@@ -77,6 +77,22 @@ fn talk(
     (out, heard)
 }
 
+/// For a test that compares two solves of a model bit for bit: the path of a solve becomes a
+/// function of the model and its options. Without `deterministic` the searches near the best
+/// point and the root's stages end on shares of the wall time, so a solve that the machine
+/// pauses takes another path (documented at `Model::set_option`). On macOS CI nvs05 at 3 nodes
+/// ended at 5.470934108235147 in one run and 5.470934110719307 in the other (#2988's run
+/// 52785523968). Measured locally beside 16 busy loops, 30 runs each, without it:
+/// `an_injected_point_counts` failed 8 times, `a_guide_is_asked_at_every_checkpoint` 5,
+/// `looking_changes_nothing` 4 and `a_node_is_found_again_by_solving_again` 2; with it, none.
+/// Stopping the solver's clock (`clock::hasten(0.0)`) was not enough: 8 failures among the
+/// four in 30 runs, and `threads` = 1 on top of it changed nothing measurable (2 vs 3 in 25).
+/// Under `deterministic` the relaxation's MILP and the dive after a look are left out, so these
+/// tests no longer cover them.
+fn same_path(m: &mut Model) {
+    m.set_option("deterministic", 1).unwrap();
+}
+
 fn plain(d: Debug) -> Debug {
     d
 }
@@ -224,6 +240,7 @@ fn looking_changes_nothing() {
                 name => load(name),
             };
             m.set_option("max_nodes", nodes).unwrap();
+            same_path(&mut m);
             m
         };
         let without = fresh().solve().unwrap();
@@ -534,11 +551,13 @@ fn an_injected_point_counts() {
     // Many points, none of which the search has at its first node.
     let mut m = load("nvs05");
     m.set_option("max_nodes", 3).unwrap();
+    same_path(&mut m);
     let plain_out = m.solve().unwrap();
     let best = plain_out.objective.unwrap();
     // A worse point changes nothing.
     let mut m = load("nvs05");
     m.set_option("max_nodes", 3).unwrap();
+    same_path(&mut m);
     let (out, heard) = talk(&mut m, &["inject x2=6 x3=1"], Debug::steer);
     let a = answer(&heard, "inject x2=6 x3=1");
     assert_eq!(a["data"]["accepted"], false, "{a}");
@@ -581,6 +600,7 @@ fn an_injected_point_counts() {
 fn a_node_is_found_again_by_solving_again() {
     let mut m = load("nvs05");
     m.set_option("max_nodes", 60).unwrap();
+    same_path(&mut m);
     let says = [
         "continue",
         "goto 17",
@@ -822,11 +842,13 @@ impl Guide for Asker {
 fn a_guide_is_asked_at_every_checkpoint() {
     let mut m = load("nvs05");
     m.set_option("max_nodes", 12).unwrap();
+    same_path(&mut m);
     let alone = m.solve().unwrap();
     let report = Arc::<Mutex<Report>>::default();
     let run = |ends, asks| {
         let mut m = load("nvs05");
         m.set_option("max_nodes", 12).unwrap();
+        same_path(&mut m);
         let stands = Rc::<RefCell<Vec<_>>>::default();
         let guide = Asker {
             stands: stands.clone(),

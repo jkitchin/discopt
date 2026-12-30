@@ -498,7 +498,7 @@ impl<'a> ProvenConvex<'a> {
         let search = local.map(|solver| {
             let mut search = LocalSearch::new(model, solver, (lo.clone(), hi.clone()), deadline);
             search.limit = crate::clock::limit();
-            search.open(start, &mut points);
+            search.open(start, None, &mut points);
             centre = search.relaxed.clone();
             search
         });
