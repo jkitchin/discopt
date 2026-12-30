@@ -43,8 +43,12 @@ pub struct ObjFloor {
     pub offset: f64,
     /// `(column, coefficients of q in increasing powers)`.
     pub terms: Vec<(usize, Vec<f64>)>,
+    /// The terms that are no polynomial, as lifted columns with the range of their factor:
+    /// each counts with the least of its column's box, which the node keeps.
+    pub columns: Vec<(usize, Iv)>,
 }
 
+/// Lower and upper end of an interval.
 type Iv = (f64, f64);
 
 fn imul(a: Iv, b: Iv) -> Iv {
@@ -237,26 +241,39 @@ impl ObjFloor {
             constant,
             offset,
             terms,
+            columns: Vec::new(),
         })
     }
 
     /// Rigorous lower bound on the kernel's internal objective over the box, or
     /// `-inf` when the minorant is unbounded below there.
     pub fn bound(&self, lo: &[f64], hi: &[f64]) -> f64 {
-        let mut total = self.constant;
-        for (col, cs) in &self.terms {
-            // The LP layer's infinity is the sentinel 1e20 (CLAUDE.md): a side at
-            // or past it is open, never a finite endpoint the tail can hide behind.
-            let l = if lo[*col] <= -LP_INF {
+        // The LP layer's infinity is the sentinel 1e20 (CLAUDE.md): a side at
+        // or past it is open, never a finite endpoint the tail can hide behind.
+        let side = |col: usize| {
+            let l = if lo[col] <= -LP_INF {
                 f64::NEG_INFINITY
             } else {
-                lo[*col]
+                lo[col]
             };
-            let h = if hi[*col] >= LP_INF {
+            let h = if hi[col] >= LP_INF {
                 f64::INFINITY
             } else {
-                hi[*col]
+                hi[col]
             };
+            (l, h)
+        };
+        let mut total = self.constant;
+        // First, as they cost less: one without a lower end leaves no floor.
+        for &(col, c) in &self.columns {
+            let least = imul(c, side(col)).0;
+            if least == f64::NEG_INFINITY {
+                return least;
+            }
+            total = add_down(total, least).min(f64::MAX);
+        }
+        for (col, cs) in &self.terms {
+            let (l, h) = side(*col);
             let m = univariate_min(cs, l, h);
             if m.is_nan() || m == f64::NEG_INFINITY {
                 return f64::NEG_INFINITY;
@@ -294,6 +311,7 @@ mod tests {
                 (0, vec![0.0, 0.0, 1.5, 0.0, -1.05, 0.0, 1.0 / 6.0]),
                 (1, vec![0.0, 0.0, 0.5]),
             ],
+            columns: vec![],
         }
     }
 
@@ -320,6 +338,7 @@ mod tests {
             constant: 0.0,
             offset: 0.0,
             terms: vec![(0, vec![-1.7e308, 0.0, 1.0])],
+            columns: vec![],
         };
         let b = f.bound(&[1.4e154], &[1e20]);
         assert!(b < f64::MAX, "{b}");
@@ -342,6 +361,7 @@ mod tests {
             constant: 0.0,
             offset: 0.0,
             terms: vec![(0, vec![0.0, 0.0, -1.0])],
+            columns: vec![],
         };
         assert_eq!(g.bound(&[1.3e172], &[1e20]), f64::NEG_INFINITY);
         // A finite box still gives the ordinary bound.
@@ -373,6 +393,7 @@ mod tests {
             constant: 0.0,
             offset: 0.0,
             terms: vec![(0, vec![0.0, 0.0, 0.0, -1.0])],
+            columns: vec![],
         };
         assert_eq!(f.bound(&[0.0], &[1e20]), f64::NEG_INFINITY);
     }

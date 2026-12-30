@@ -11477,6 +11477,28 @@ def _row_duals_admissible(
     )
 
 
+def _without_bound_residue(
+    model: Model, x_flat: np.ndarray, lower: np.ndarray, upper: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """The multipliers ``lower`` and ``upper`` of the bounds of ``model`` at ``x_flat``, with
+    the residue of the method on a bound that does not hold the point set to 0.
+
+    An interior point leaves 4e-10 on the bound of a variable declared without one, which is
+    1e20 away: 4e10 off complementary slackness. Only the stationarity of its own column has
+    the multiplier in it, so taking out one within that tolerance keeps the rest of the KKT
+    system. A larger one is no residue, and is left.
+    """
+    lb, ub = flat_variable_bounds(model)
+    kept = []
+    for dual, away in ((lower, x_flat - lb), (upper, ub - x_flat)):
+        dual = np.asarray(dual, dtype=np.float64)
+        slack = np.zeros_like(dual)  # 0 times an infinite distance is no violation
+        np.multiply(np.abs(dual), np.abs(away), out=slack, where=dual != 0.0)
+        idle = (slack > _DECLARED_DUAL_CS_TOL) & (np.abs(dual) <= _DECLARED_DUAL_STAT_TOL)
+        kept.append(np.where(idle, 0.0, dual))
+    return kept[0], kept[1]
+
+
 def _duals_against_declared_box(
     *,
     model: Model,
@@ -47703,9 +47725,11 @@ def _crate_single_solve(model: Model, raw: Mapping[str, Any], result: SolveResul
         part = np.asarray(raw["rows"][at : at + size], dtype=np.float64)
         duals[name] = part if size > 1 else part.reshape(())
         at += size
+    x_flat = np.asarray(raw["x"], dtype=np.float64)
+    lower, upper = _without_bound_residue(model, x_flat, raw["lower"], raw["upper"])
     result.constraint_duals = duals or None
-    result.bound_duals_lower = _unpack_bound_duals(model, raw["lower"])
-    result.bound_duals_upper = _unpack_bound_duals(model, raw["upper"])
+    result.bound_duals_lower = _unpack_bound_duals(model, lower)
+    result.bound_duals_upper = _unpack_bound_duals(model, upper)
     if raw["at_domain_end"] is not None:
         # The multiplier is of ``x >= 2`` for a ``log(x - 2)``, which the model has nowhere.
         logger.warning(
@@ -47747,9 +47771,13 @@ def _crate_vertex(model: Model, raw: Mapping[str, Any], result: SolveResult) -> 
         duals[name] = part.reshape(shape if size > 1 else ())
         at += size
     reduced = np.asarray(raw["reduced"], dtype=np.float64)
+    x_flat = np.asarray(raw["x"], dtype=np.float64)
+    lower, upper = _without_bound_residue(
+        model, x_flat, np.maximum(reduced, 0.0), np.maximum(-reduced, 0.0)
+    )
     result.constraint_duals = duals or None
-    result.bound_duals_lower = _unpack_bound_duals(model, np.maximum(reduced, 0.0))
-    result.bound_duals_upper = _unpack_bound_duals(model, np.maximum(-reduced, 0.0))
+    result.bound_duals_lower = _unpack_bound_duals(model, lower)
+    result.bound_duals_upper = _unpack_bound_duals(model, upper)
     result.convex_fast_path = True
     result.bound_source = "lp_dual"
     result.root_bound = result.root_gap = result.root_time = None

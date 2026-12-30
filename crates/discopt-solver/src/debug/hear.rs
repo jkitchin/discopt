@@ -129,37 +129,55 @@ pub(crate) fn form(model: &ModelRepr) -> Form {
 }
 
 /// The terms of a sum, with their factors: `2 x - (y + 3)` is `2 x`, `-1 y` and `-1 3`.
-fn summands(arena: &ExprArena, id: ExprId, by: f64, out: &mut Vec<(f64, ExprId)>) {
+///
+/// With a list of its own and not one call a node: a sum can be as deep as it is long.
+fn summands(arena: &ExprArena, root: ExprId) -> Vec<(f64, ExprId)> {
     let number = |id| match arena.get(id) {
         ExprNode::Constant(v) => Some(*v),
         _ => None,
     };
-    match arena.get(id) {
-        ExprNode::BinaryOp { op, left, right } => match op {
-            BinOp::Add | BinOp::Sub => {
-                summands(arena, *left, by, out);
+    let mut out = Vec::new();
+    let mut left_over = vec![(1.0, root)];
+    while let Some((by, id)) = left_over.pop() {
+        match arena.get(id) {
+            ExprNode::BinaryOp {
+                op: op @ (BinOp::Add | BinOp::Sub),
+                left,
+                right,
+            } => {
                 let sign = if *op == BinOp::Add { 1.0 } else { -1.0 };
-                return summands(arena, *right, sign * by, out);
+                left_over.extend([(sign * by, *right), (by, *left)]);
+                continue;
             }
-            BinOp::Mul => {
-                for (a, b) in [(*left, *right), (*right, *left)] {
-                    if let Some(v) = number(a) {
-                        return summands(arena, b, v * by, out);
-                    }
+            ExprNode::BinaryOp {
+                op: BinOp::Mul,
+                left,
+                right,
+            } => {
+                let factor = [(*left, *right), (*right, *left)]
+                    .into_iter()
+                    .find_map(|(a, b)| Some((number(a)? * by, b)));
+                if let Some(term) = factor {
+                    left_over.push(term);
+                    continue;
                 }
             }
+            ExprNode::UnaryOp {
+                op: UnOp::Neg,
+                operand,
+            } => {
+                left_over.push((-by, *operand));
+                continue;
+            }
+            ExprNode::SumOver { terms } => {
+                left_over.extend(terms.iter().rev().map(|&t| (by, t)));
+                continue;
+            }
             _ => {}
-        },
-        ExprNode::UnaryOp {
-            op: UnOp::Neg,
-            operand,
-        } => return summands(arena, *operand, -by, out),
-        ExprNode::SumOver { terms } => {
-            return terms.iter().for_each(|&t| summands(arena, t, by, out));
         }
-        _ => {}
+        out.push((by, id));
     }
-    out.push((by, id));
+    out
 }
 
 /// The `t` of `t log(t)`, which intervals alone leave without a lower end where `t` can be 0.
@@ -211,8 +229,7 @@ fn parts(model: &ModelRepr, lo: &[f64], hi: &[f64]) -> Vec<Part> {
         .take(model.n_vars)
         .map(|(&l, &h)| Interval::new(l, h))
         .collect();
-    let mut terms = Vec::new();
-    summands(&model.arena, model.objective, 1.0, &mut terms);
+    let terms = summands(&model.arena, model.objective);
     if terms.len() > 20 * PARTS {
         return Vec::new();
     }

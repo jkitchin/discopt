@@ -307,69 +307,63 @@ fn walk_linear(
     out: &mut Vec<(ExprId, f64)>,
     work: &mut PolyWork,
 ) -> Result<bool, PolyStop> {
-    work.linear(1)?;
-    match arena.get(id) {
-        ExprNode::Constant(_) => Ok(true),
-        _ if is_linear_leaf(arena, id) => {
-            work.linear(1)?;
-            out.push((id, sign));
-            Ok(true)
-        }
-        ExprNode::UnaryOp {
-            op: UnOp::Neg,
-            operand,
-        } => walk_linear(arena, *operand, -sign, out, work),
-        ExprNode::BinaryOp {
-            op: BinOp::Add,
-            left,
-            right,
-        } => Ok(walk_linear(arena, *left, sign, out, work)?
-            && walk_linear(arena, *right, sign, out, work)?),
-        ExprNode::BinaryOp {
-            op: BinOp::Sub,
-            left,
-            right,
-        } => Ok(walk_linear(arena, *left, sign, out, work)?
-            && walk_linear(arena, *right, -sign, out, work)?),
-        ExprNode::BinaryOp {
-            op: BinOp::Mul,
-            left,
-            right,
-        } => {
-            // General walk: expand each side (a constant: 1 visit; a leaf: 1
-            // visit + 1 push), then price the product, nl*nr + nl + nr + 1 = 2
-            // linear units with one side monomial-free, then emit
-            // `sign * c * 1.0` (or `sign * 1.0 * c`), which is `sign * c`.
-            // Either order charges 1, 1, 1 (the two visits and the push) then 2.
-            let (c, leaf) = match (arena.get(*left), arena.get(*right)) {
-                (ExprNode::Constant(c), _) if is_linear_leaf(arena, *right) => (*c, *right),
-                (_, ExprNode::Constant(c)) if is_linear_leaf(arena, *left) => (*c, *left),
-                _ => return Ok(false),
-            };
-            work.linear(1)?;
-            work.linear(1)?;
-            work.linear(1)?;
-            work.linear(2)?;
-            // `0.0 + 1.0 * c` is the sub-polynomial's constant; a zero (either
-            // sign) emits nothing, as `multiply_into`'s `!= 0.0` test.
-            if c != 0.0 {
-                out.push((leaf, sign * c));
+    // Depth first from a list: a sum can be as deep as it is long.
+    let mut left_over = vec![(id, sign)];
+    while let Some((id, sign)) = left_over.pop() {
+        work.linear(1)?;
+        match arena.get(id) {
+            ExprNode::Constant(_) => {}
+            _ if is_linear_leaf(arena, id) => {
+                work.linear(1)?;
+                out.push((id, sign));
             }
-            Ok(true)
-        }
-        ExprNode::Sum { operand, axis } if axis.is_none() => {
-            walk_linear(arena, *operand, sign, out, work)
-        }
-        ExprNode::SumOver { terms } => {
-            for t in terms {
-                if !walk_linear(arena, *t, sign, out, work)? {
-                    return Ok(false);
+            ExprNode::UnaryOp {
+                op: UnOp::Neg,
+                operand,
+            } => left_over.push((*operand, -sign)),
+            ExprNode::BinaryOp {
+                op: BinOp::Add,
+                left,
+                right,
+            } => left_over.extend([(*right, sign), (*left, sign)]),
+            ExprNode::BinaryOp {
+                op: BinOp::Sub,
+                left,
+                right,
+            } => left_over.extend([(*right, -sign), (*left, sign)]),
+            ExprNode::BinaryOp {
+                op: BinOp::Mul,
+                left,
+                right,
+            } => {
+                // General walk: expand each side (a constant: 1 visit; a leaf: 1
+                // visit + 1 push), then price the product, nl*nr + nl + nr + 1 = 2
+                // linear units with one side monomial-free, then emit
+                // `sign * c * 1.0` (or `sign * 1.0 * c`), which is `sign * c`.
+                // Either order charges 1, 1, 1 (the two visits and the push) then 2.
+                let (c, leaf) = match (arena.get(*left), arena.get(*right)) {
+                    (ExprNode::Constant(c), _) if is_linear_leaf(arena, *right) => (*c, *right),
+                    (_, ExprNode::Constant(c)) if is_linear_leaf(arena, *left) => (*c, *left),
+                    _ => return Ok(false),
+                };
+                work.linear(1)?;
+                work.linear(1)?;
+                work.linear(1)?;
+                work.linear(2)?;
+                // `0.0 + 1.0 * c` is the sub-polynomial's constant; a zero (either
+                // sign) emits nothing, as `multiply_into`'s `!= 0.0` test.
+                if c != 0.0 {
+                    out.push((leaf, sign * c));
                 }
             }
-            Ok(true)
+            ExprNode::Sum { operand, axis } if axis.is_none() => left_over.push((*operand, sign)),
+            ExprNode::SumOver { terms } => {
+                left_over.extend(terms.iter().rev().map(|&t| (t, sign)));
+            }
+            _ => return Ok(false),
         }
-        _ => Ok(false),
     }
+    Ok(true)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -455,113 +449,100 @@ fn walk_into_polynomial(
 ) -> Result<(), PolyStop> {
     // One unit per node visit: a DAG whose shared subtrees are re-walked as a
     // tree is exponential in its arena size even when it pushes no monomials.
-    work.linear(1)?;
-    match arena.get(id) {
-        ExprNode::Constant(v) => {
-            out.constant += sign * *v;
-            Ok(())
-        }
-        ExprNode::Parameter { value, shape, .. } => {
-            if shape.is_empty() || (shape.len() == 1 && shape[0] == 1) {
-                out.constant += sign * not_poly(value.first().copied())?;
-                Ok(())
-            } else {
-                Err(PolyStop::NotPolynomial)
+    //
+    // The terms of a sum come from a list, as in [`walk_linear`].
+    let mut left_over = vec![(id, sign)];
+    while let Some((id, sign)) = left_over.pop() {
+        work.linear(1)?;
+        match arena.get(id) {
+            ExprNode::Constant(v) => {
+                out.constant += sign * *v;
             }
-        }
-        ExprNode::ConstantArray(data, shape) => {
-            if data.len() == 1 && shape.iter().all(|&d| d == 1) {
-                out.constant += sign * data[0];
-                Ok(())
-            } else {
-                Err(PolyStop::NotPolynomial)
+            ExprNode::Parameter { value, shape, .. } => {
+                if shape.is_empty() || (shape.len() == 1 && shape[0] == 1) {
+                    out.constant += sign * not_poly(value.first().copied())?;
+                } else {
+                    return Err(PolyStop::NotPolynomial);
+                }
             }
-        }
-        ExprNode::Variable { size, .. } if *size == 1 => {
-            work.linear(1)?;
-            out.monomials.push(Monomial {
-                coeff: sign,
-                factors: vec![(id, 1)],
-            });
-            Ok(())
-        }
-        ExprNode::Index { base, .. } => match arena.get(*base) {
-            ExprNode::Variable { .. } => {
+            ExprNode::ConstantArray(data, shape) => {
+                if data.len() == 1 && shape.iter().all(|&d| d == 1) {
+                    out.constant += sign * data[0];
+                } else {
+                    return Err(PolyStop::NotPolynomial);
+                }
+            }
+            ExprNode::Variable { size, .. } if *size == 1 => {
                 work.linear(1)?;
                 out.monomials.push(Monomial {
                     coeff: sign,
                     factors: vec![(id, 1)],
                 });
-                Ok(())
             }
-            _ => Err(PolyStop::NotPolynomial),
-        },
-        ExprNode::UnaryOp { op, operand } => match op {
-            UnOp::Neg => walk_into_polynomial(arena, *operand, -sign, out, work),
-            UnOp::Abs => Err(PolyStop::NotPolynomial),
-        },
-        ExprNode::BinaryOp { op, left, right } => match op {
-            BinOp::Add => {
-                walk_into_polynomial(arena, *left, sign, out, work)?;
-                walk_into_polynomial(arena, *right, sign, out, work)
-            }
-            BinOp::Sub => {
-                walk_into_polynomial(arena, *left, sign, out, work)?;
-                walk_into_polynomial(arena, *right, -sign, out, work)
-            }
-            BinOp::Mul => {
-                let lp = try_polynomial_work(arena, *left, work)?;
-                let rp = try_polynomial_work(arena, *right, work)?;
-                work.product(&lp, &rp)?;
-                multiply_into(out, sign, &lp, &rp);
-                Ok(())
-            }
-            BinOp::Div => {
-                // Polynomial only if the denominator is a numeric constant.
-                let denom = not_poly(constant_value(arena, *right))?;
-                if denom == 0.0 {
-                    return Err(PolyStop::NotPolynomial);
+            ExprNode::Index { base, .. } => match arena.get(*base) {
+                ExprNode::Variable { .. } => {
+                    work.linear(1)?;
+                    out.monomials.push(Monomial {
+                        coeff: sign,
+                        factors: vec![(id, 1)],
+                    });
                 }
-                let p = try_polynomial_work(arena, *left, work)?;
-                work.linear(p.monomials.len() as u64)?;
-                add_scaled(out, sign / denom, &p);
-                Ok(())
+                _ => return Err(PolyStop::NotPolynomial),
+            },
+            ExprNode::UnaryOp { op, operand } => match op {
+                UnOp::Neg => left_over.push((*operand, -sign)),
+                UnOp::Abs => return Err(PolyStop::NotPolynomial),
+            },
+            ExprNode::BinaryOp { op, left, right } => match op {
+                BinOp::Add => left_over.extend([(*right, sign), (*left, sign)]),
+                BinOp::Sub => left_over.extend([(*right, -sign), (*left, sign)]),
+                BinOp::Mul => {
+                    let lp = try_polynomial_work(arena, *left, work)?;
+                    let rp = try_polynomial_work(arena, *right, work)?;
+                    work.product(&lp, &rp)?;
+                    multiply_into(out, sign, &lp, &rp);
+                }
+                BinOp::Div => {
+                    // Polynomial only if the denominator is a numeric constant.
+                    let denom = not_poly(constant_value(arena, *right))?;
+                    if denom == 0.0 {
+                        return Err(PolyStop::NotPolynomial);
+                    }
+                    let p = try_polynomial_work(arena, *left, work)?;
+                    work.linear(p.monomials.len() as u64)?;
+                    add_scaled(out, sign / denom, &p);
+                }
+                BinOp::Pow => {
+                    let exp = not_poly(constant_value(arena, *right))?;
+                    let exp_int = exp.round() as i64;
+                    // Exact only (#2191 class): a near-integer exponent is not a polynomial.
+                    if exp != exp_int as f64 || exp_int < 0 {
+                        return Err(PolyStop::NotPolynomial);
+                    }
+                    if exp_int == 0 {
+                        out.constant += sign * 1.0;
+                        continue;
+                    }
+                    let base_poly = try_polynomial_work(arena, *left, work)?;
+                    let powered = power_polynomial(&base_poly, exp_int as u32, work)?;
+                    // The copy is priced in the currency that created it.
+                    let n = powered.monomials.len() as u64;
+                    if exp_int == 1 {
+                        work.linear(n)?;
+                    } else {
+                        work.expansion(n)?;
+                    }
+                    add_scaled(out, sign, &powered);
+                }
+            },
+            ExprNode::Sum { operand, axis } if axis.is_none() => left_over.push((*operand, sign)),
+            ExprNode::SumOver { terms } => {
+                left_over.extend(terms.iter().rev().map(|&t| (t, sign)));
             }
-            BinOp::Pow => {
-                let exp = not_poly(constant_value(arena, *right))?;
-                let exp_int = exp.round() as i64;
-                // Exact only (#2191 class): a near-integer exponent is not a polynomial.
-                if exp != exp_int as f64 || exp_int < 0 {
-                    return Err(PolyStop::NotPolynomial);
-                }
-                if exp_int == 0 {
-                    out.constant += sign * 1.0;
-                    return Ok(());
-                }
-                let base_poly = try_polynomial_work(arena, *left, work)?;
-                let powered = power_polynomial(&base_poly, exp_int as u32, work)?;
-                // The copy is priced in the currency that created it.
-                let n = powered.monomials.len() as u64;
-                if exp_int == 1 {
-                    work.linear(n)?;
-                } else {
-                    work.expansion(n)?;
-                }
-                add_scaled(out, sign, &powered);
-                Ok(())
-            }
-        },
-        ExprNode::Sum { operand, axis } if axis.is_none() => {
-            walk_into_polynomial(arena, *operand, sign, out, work)
+            _ => return Err(PolyStop::NotPolynomial),
         }
-        ExprNode::SumOver { terms } => {
-            for t in terms {
-                walk_into_polynomial(arena, *t, sign, out, work)?;
-            }
-            Ok(())
-        }
-        _ => Err(PolyStop::NotPolynomial),
     }
+    Ok(())
 }
 
 fn constant_value(arena: &ExprArena, id: ExprId) -> Option<f64> {

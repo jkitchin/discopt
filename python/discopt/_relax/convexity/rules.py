@@ -62,8 +62,9 @@ import hashlib
 import logging
 import os
 import sys
+import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from fractions import Fraction
 from typing import Any, Optional, TypeVar, cast
@@ -2201,9 +2202,51 @@ def _recursion_headroom_need(model: Model) -> int:
     # fail; the old handler could only hide a defect (and under-counting here turns
     # it into an unexplained RecursionError later).
     size += sum(int(np.size(v.lb)) for v in model._variables)
-    if size <= _DEEP_RECURSION_SIZE_GATE:
-        return 0
-    return min(2000 + 60 * size, _DEEP_RECURSION_LIMIT_CAP)
+    # A body added up term by term is as deep as it is long, however few the columns: a sum
+    # of 2,000 products of five variables raised RecursionError here. Same gate and headroom
+    # as the solve's own (``solver._scoped_deep_recursion``).
+    from discopt import solver
+    from discopt._relax.factorable_reform import _max_expr_node_count
+
+    depth = _max_expr_node_count(model)
+    need = 0
+    if depth > solver._DEEP_SOLVE_DEPTH_GATE:
+        need = min(4000 + 8 * depth, _DEEP_RECURSION_LIMIT_CAP)
+    if size > _DEEP_RECURSION_SIZE_GATE:
+        need = max(need, min(2000 + 60 * size, _DEEP_RECURSION_LIMIT_CAP))
+    return need
+
+
+class _OwnStack(threading.local):
+    """The recursion limit a thread had when :func:`raised_recursion_limit` raised it: what
+    its stack was made for. ``None`` where the limit and the stack belong together."""
+
+    limit: int | None = None
+
+
+_OWN_STACK = _OwnStack()
+
+
+@contextlib.contextmanager
+def raised_recursion_limit(depth_need: int) -> Iterator[None]:
+    """Let Python functions recurse to ``depth_need`` on this very thread.
+
+    Python-to-Python calls use no C stack, so a walker written in Python needs only the
+    limit, and the caller's thread is where Ctrl-C arrives and a debugger is attached. A
+    walker in Rust needs the stack too: within this block :func:`_run_with_deep_recursion`
+    still judges by the limit there was before, and starts its thread as without it.
+    """
+    old, own = sys.getrecursionlimit(), _OWN_STACK.limit
+    if depth_need <= old:
+        yield
+        return
+    _OWN_STACK.limit = old if own is None else own
+    sys.setrecursionlimit(depth_need)
+    try:
+        yield
+    finally:
+        sys.setrecursionlimit(old)
+        _OWN_STACK.limit = own
 
 
 def _run_with_deep_recursion(
@@ -2231,9 +2274,8 @@ def _run_with_deep_recursion(
     inline path raises ``RecursionError`` rather than crashing.
     """
     import contextvars
-    import threading
 
-    current = sys.getrecursionlimit()
+    current = sys.getrecursionlimit() if _OWN_STACK.limit is None else _OWN_STACK.limit
     if depth_need <= current:
         return fn()
 

@@ -1552,9 +1552,10 @@ class TestComplementarity:
 
         # Not a gap of 1e-6: the bound is valid for every point that meets the rows to a
         # tolerance (1e-8 in the kernel, #2826), and x**2 == 0 held to eps leaves
-        # |x| <= sqrt(eps), where the objective is 4 * sqrt(eps) lower. The bound ends at
-        # 3.99970, 7.6e-5 below the optimum, however long the search is.
-        r = m.solve(time_limit=30.0, gap_tolerance=1e-4)
+        # |x| <= sqrt(eps), where the objective is 4 * sqrt(eps) lower. Here it is held by
+        # three rows in a chain (f == x**2, f <= 9 b, b == 0), so x**2 <= 3.2e-8, and the
+        # bound ends at 3.99928, 1.8e-4 of the optimum below it, however long the search is.
+        r = m.solve(time_limit=30.0, gap_tolerance=5e-4)
         assert r.status == "optimal" and r.gap_certified
         assert 4.0 - 1e-3 <= r.bound <= 4.0 + 1e-6
         assert r.objective == pytest.approx(4.0, abs=1e-2)

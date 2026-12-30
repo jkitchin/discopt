@@ -853,3 +853,22 @@ fn a_factor_that_would_be_rounded_keeps_its_model_2953() {
         assert_eq!(*times.lock().unwrap() > 0, taken, "{big}");
     }
 }
+
+/// Of a variable without bounds a node's relaxation may say nothing. Its other values, with the
+/// best point's in that place, are tried before a local solve from where it happens to be.
+#[test]
+fn the_best_point_fills_in_what_the_relaxation_leaves_open() {
+    let mut m = Model::new();
+    let [x, y] = vars(&mut m, Continuous, -INF, INF);
+    let z = m.add_var(Continuous, 1.0, INF).unwrap();
+    m.set_objective(
+        ObjectiveSense::Minimize,
+        x * x.exp() + y.cos() + z.pow(3.0) - z.pow(2.0),
+    )
+    .unwrap();
+    let found = m.solve().unwrap();
+    assert_eq!(found.status, SolveStatus::Optimal);
+    let best = -(-1f64).exp() - 1.0;
+    assert!((found.objective.unwrap() - best).abs() < 1e-7, "{found:?}");
+    assert!(found.nodes <= 5, "{} nodes", found.nodes); // 23 without this
+}

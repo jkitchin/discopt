@@ -2231,3 +2231,9 @@ An option of the crate, as above. The measurements are in `performance-plan.md` 
 | flag | what | evidence | state |
 |---|---|---|---|
 | `DISCOPT_NODE_BOX_FLOOR` (`_relax/mccormick_lp.py` `solve_at_node`; `SolverTuning.node_box_floor`; counter `box_floor` in `BOUND_PROVENANCE`) | A node of the Python tree reports the objective's bound over the box of its columns where the certified bound of its LP is below that. | `performance-plan.md` section 293: 874 boxes of 177 models, none looser, 43 raised, no violation at 45,960 points and 440 LPs. 74 models on the Python tree, 8 s: 53 proved in both arms, 1,101 and 1,108 nodes. | **Graduated, default ON** (2026-12-29): neutral, and what the pivot rule of section 292 needs; `=0` opts out. |
+
+### Rows added 2026-12-30 (terms over variables without a bound)
+
+| flag | what | evidence | state |
+|---|---|---|---|
+| `DISCOPT_OPEN_SIDE_TERMS` (`crates/discopt-core/src/bnb/spatial_build.rs` `open_side_terms`; `obj_floor.rs` `ObjFloor::columns`) | In the Rust spatial tree `s^k e^(a s + b)` has its own range, and an objective with other terms beside a polynomial has the floor of the polynomial plus the ranges of the other terms' columns. Only where a variable is open. `=0`: the product of the factors' ranges, and no floor. Bound-changing. Tests `a_power_times_an_exponential_has_its_own_range`, `a_power_times_an_exponential_is_found_as_it_is_written`, `the_objective_floor_takes_other_terms_by_their_columns`, `test_variables_without_bounds.py`. | `performance-plan.md` section 294. 1,037 MINLPLib models, on and off: 2 bounds changed by it, both for the better, none past its reference. 24 small models with open sides: 15 proved before and 22 after. | **Graduated, default ON** (2026-12-30); `=0` opts out. |

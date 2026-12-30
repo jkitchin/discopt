@@ -33359,3 +33359,34 @@ A full round now reports the larger of the two (`DISCOPT_NODE_BOX_FLOOR`, defaul
 *Sound.* 177 `.nl` files of the repository, each on its root box and up to four random ones, 874 boxes: no bound looser, no status changed, 43 raised, all but that of `bchoco06` by rounding. The bound of the box, built without the rows, held at each of 45,960 points, and built with them it was never above the optimum of its LP (440 LPs). With the rows it can be above the objective at a point of the box that is not feasible: an equality of `4stufen` fixes a column.
 
 *Neutral.* 74 models at 8 s on the Python tree, with the crate and the kernel off: 53 proofs and 68 points in both arms, all points verified, 1,101 and 1,108 nodes and 85.8 and 85.5 s on the proved ones. On 12 of these the last digits of the bound went up. The rounding goes on the bound alone: a first version also gave it to the test that decides whether the separable bound becomes a row, and on `hda` that one extra row led the simplex to another vertex. It is ON as what §292 needs: a bound must not depend on which optimal basis the simplex ends in by more than the rounding.
+
+## 294. The slow tests that no CI lane runs: seventeen real failures (2026-12-30)
+
+`slow and not correctness` runs in no lane of CI. On `main` (`91a3ce3fd`) 46 of its tests failed. 29 of them expect something that was changed on purpose. The other 17 were run on `main`, where 16 fail, and on 0.18.0, where 5 do. All pass now. Three of them were outdated after all (`test_1009`, whose budget of 0.05 s had become longer than its LP, a gap below what an MPCC in three rows can reach, and `ackley_2`, whose optimum is the first point tried). The others had five causes.
+
+**1. One call per term of a sum (regression of 2026-12-27, unreleased).** The Rust walks of an expression called themselves at each node, and a sum written with `+` is as deep as it is long. While these walks ran on a thread with a large stack that was hidden. Now they are loops, in FBBT, OBBT, the polynomial reader, the gradients and the geometric route. In Python the recursion limit is raised for the whole of `Model.solve` and not for `solve_model` alone, as the presolve and the convexity proof before it raised `RecursionError` at 1,000 terms, which their callers took for "nothing known". The depth is found once, so two later phases of the set-up no longer walk the model; the walk itself polls the clock of #2921.
+
+**2. A multiplier on a bound nobody declared.** The interior point method gives one of 1e-10 on a bound at 1e20. It is 0 now where the model has no bound.
+
+**3. Objectives over variables without bounds (`DISCOPT_OPEN_SIDE_TERMS`, default ON, `=0` opts out).** `x e^x` was the product of `[-inf, inf]` and `[0, inf]`, so without a range, and the floor of a polynomial (`obj_floor.rs`) counted only where the objective was the polynomial alone. `s^k e^(a s + b)` now has its own range, from the stationary point, rounded outward, and the other terms join the floor by the ranges of their columns.
+
+**4. The best point beside an open variable (no switch).** No row ties `x` to the column of `x e^x`, so at a node's optimum `x` can be -3e7, and the local solve from there ends at once. The variables with both bounds are now also taken from the relaxation's point alone, and the others from the best point. It adds points and changes no bound. The model of the test takes 1 node for 23.
+
+**5. The first LP (`DUAL_ROUTES_RETRY_TOL`).** The root LP of `hda` ended `numerical` on every route at 1e-9: the only pivot left for an infeasibility of 4e-9 is 1.4e-9. The later LPs of a tree have been solved again at 1e-7 for long, the first was not. It takes 46 ms at 1e-7. The bound is certified from the duals either way, so the tolerance decides only which basis it is read off. `hda` at 25 s: no bound before, -6968.8 now, -50541.8 with 0.18.0 (best point -5964.5).
+
+*Panels*, one thread, `deterministic=1`, before against after:
+
+| | models | identical | proved |
+|---|---|---|---|
+| everything, 2 s: 74 in the repository and 240 random below 20 kB | 314 | 250 | 221 and 224 |
+| the retry alone, 6 s: 20 to 600 kB | 110 | 82 | 26 and 26 |
+| `DISCOPT_OPEN_SIDE_TERMS`, 3 nodes: below 60 kB | 1,037 | 891 | 288 and 291 |
+| the best point alone, 4 s: models with open and closed variables | 165 | 132 | 73 and 73 |
+
+What differs in the tables is where the clock cut a solve, but for this. The switch changes two bounds, both for the better: `least` (-1e-12 to 0, the optimum) and `pricing050`. The retry gives `portfol_shortfall100_04` a bound where it had none, and moves the values of `ex1244` and `tspn10` in the 11th and 14th digit. Two points that the last panel had only in one arm are the same in both in four repetitions. No bound or value is past its reference in `minlplib.solu` (4,539 checks in the first three panels). The time where both prove is 50.7 and 50.6 s in the first, 53.4 and 52.7 s in the last.
+
+*24 small models over open variables, 6 s:* 0.18.0 proves 18, `main` 15, and this 22. `divn` is open in all three. **A regression that stays:** `min z^3 - 4 z^2 - y` with `0 <= y <= z` was proved by 0.18.0 in 15 nodes and has no bound here. The floor of the polynomial takes `y` by its range, which is open; what it needs is `y <= z` inside the polynomial's floor.
+
+**A wrong reference in a test.** `undecided_retry_never_certifies_a_wrong_value` compared bounds with an incumbent that was better than the optimum by its feasibility tolerance (-8.625001246). The optimum is -8.625 (`x0 = -1`, `x1 = x2 = 7/4`, multiplier 9/2), and the test compares with that now, to 1e-9 where it was 1e-6.
+
+**A row rewritten for its right-hand side (review of [#2978](https://github.com/jkitchin/discopt/pull/2978)).** The presolve now also rewrites a row whose constants lose digits only once the right-hand side is taken off. Counted on 700 random models of MINLPLib below 300 kB: of 34,085 rows 285 are rewritten for another reason and none for this one. So it costs nothing there.

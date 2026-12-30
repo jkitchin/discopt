@@ -254,11 +254,11 @@ fn convex_only(
         BuildRefusal { kind, detail }
     })?;
     let model = expanded.as_ref().unwrap_or(whole);
+    let folded = (check_nesting(model).is_err()).then(|| rewrite::chains_as_sums(model));
+    let model = folded.as_ref().unwrap_or(model);
     if linear::is_linear(model) {
         return Ok(None);
     }
-    let folded = (check_nesting(model).is_err()).then(|| rewrite::chains_as_sums(model));
-    let model = folded.as_ref().unwrap_or(model);
     let _written_out = stands_as_it_is(model, whole);
     let summed = exact_sums(model);
     if let Some((own, numbers)) = summed.inexact.then(|| with_columns(model)).flatten() {

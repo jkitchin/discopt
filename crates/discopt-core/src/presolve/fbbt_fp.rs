@@ -49,6 +49,7 @@ use super::fbbt::{
     forward_propagate_counted, reduce_count_table, row_output_bound, rows_refute,
     snap_integral_interval, FwdScratch, Growth, Interval, FEAS_TOL,
 };
+use crate::expand::operands;
 use crate::expr::{ExprArena, ExprId, ExprNode, ModelRepr, VarType};
 
 /// Per-pass statistics from watch-list FBBT.
@@ -292,35 +293,15 @@ fn fbbt_fixed_point_with(
 /// Indexed accesses (`ExprNode::Index { base, .. }`) contribute
 /// the base variable's block index; the watcher map is per-block,
 /// not per-element.
+///
+/// The walk has a list of its own: a sum can be as deep as it is long.
 pub(crate) fn collect_variable_indices(arena: &ExprArena, root: ExprId, out: &mut Vec<usize>) {
-    walk(arena, root, out);
-}
-
-fn walk(arena: &ExprArena, id: ExprId, out: &mut Vec<usize>) {
-    match arena.get(id) {
-        ExprNode::Variable { index, .. } => out.push(*index),
-        ExprNode::Index { base, .. } => walk(arena, *base, out),
-        ExprNode::UnaryOp { operand, .. } => walk(arena, *operand, out),
-        ExprNode::BinaryOp { left, right, .. } => {
-            walk(arena, *left, out);
-            walk(arena, *right, out);
+    let mut left = vec![root];
+    while let Some(id) = left.pop() {
+        if let ExprNode::Variable { index, .. } = arena.get(id) {
+            out.push(*index);
         }
-        ExprNode::FunctionCall { args, .. } => {
-            for a in args {
-                walk(arena, *a, out);
-            }
-        }
-        ExprNode::MatMul { left, right } => {
-            walk(arena, *left, out);
-            walk(arena, *right, out);
-        }
-        ExprNode::Sum { operand, .. } => walk(arena, *operand, out),
-        ExprNode::SumOver { terms } => {
-            for t in terms {
-                walk(arena, *t, out);
-            }
-        }
-        ExprNode::Constant(_) | ExprNode::Parameter { .. } | ExprNode::ConstantArray(_, _) => {}
+        left.extend(operands(arena.get(id)).into_iter().rev());
     }
 }
 

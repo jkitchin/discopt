@@ -1227,7 +1227,9 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
         incumbent: Option<f64>,
         points: &mut Points,
     ) -> Option<(f64, Vec<f64>)> {
-        let found = self.improve_near(x, self.near_points, incumbent, points);
+        let found = self
+            .beside_best(x, points)
+            .or_else(|| self.improve_near(x, self.near_points, incumbent, points));
         if found.is_some() {
             return found;
         }
@@ -1248,6 +1250,29 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
         self.hunt(points)?;
         let best = points.best.as_ref()?;
         Some((points.value()?, best.x.clone()))
+    }
+
+    /// The best point with the variables that have both bounds as in `x`, a point of a node's
+    /// relaxation, if that is better, and what a local solve makes of it.
+    ///
+    /// Of a variable without one of its bounds `x` may say nothing: `x e^x` is a column of the
+    /// relaxation that no row ties to `x`, so there `x` is any number. A local solve from
+    /// `x = -3e7` ended at once, and the optimum of `x e^x + cos y` was found after 23 nodes.
+    fn beside_best(&mut self, x: &[f64], points: &mut Points) -> Option<(f64, Vec<f64>)> {
+        let before = points.value()?;
+        let mut mixed = points.best.as_ref()?.x.clone();
+        let closed = |j: usize| self.lo[j].is_finite() && self.hi[j].is_finite();
+        let (closed, open): (Vec<usize>, Vec<usize>) = (0..mixed.len()).partition(|&j| closed(j));
+        if open.is_empty() || closed.iter().all(|&j| mixed[j] == x[j]) {
+            return None;
+        }
+        closed.into_iter().for_each(|j| mixed[j] = x[j]);
+        let value = points.offer(&mixed)?;
+        if value >= before - 1e-12 {
+            return None;
+        }
+        let better = self.improve_near(&mixed, self.near_points, Some(value), points);
+        better.or_else(|| Some((points.value()?, points.best.as_ref()?.x.clone())))
     }
 
     /// The time since this began: under [`crate::clock::determine`], the time its work would

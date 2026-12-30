@@ -612,12 +612,17 @@ def test_opaque_custom_body_beats_the_local_only_path():
     default path is a single local NLP with no global search. On a multimodal
     objective that leaves real value on the table — and here it is recovered in a
     few dozen evaluations rather than a few thousand.
+
+    Not on Ackley's function, whose optimum is the origin: the default path tries that
+    point before anything else, and no search is better than the exact optimum. Here it
+    ends in a local optimum of 30, for a global one of 3.
     """
-    tf = tfs.get("ackley_2")
+    tf = tfs.get("goldstein_price")
     default = tfs.build_model(tf)[0].solve(time_limit=120.0)
+    assert default.objective > tf.fstar + 10.0, "the local path is to end in a local optimum"
     got = _solve(tf, max_evals=60, **_FAST)
-    assert got.objective <= default.objective + 1e-9, (
-        f"surrogate ({got.objective}) must not lose to the local-only path ({default.objective})"
+    assert got.objective < default.objective - 10.0, (
+        f"surrogate ({got.objective}) must beat the local-only path ({default.objective})"
     )
 
 

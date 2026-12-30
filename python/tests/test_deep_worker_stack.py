@@ -169,3 +169,59 @@ def test_deep_solve_native_time_is_carried_back_once(monkeypatch):
     assert res.rust_time > 0.5  # the simplex ran (and was measured)
     assert caller.get("rust", 0.0) <= wall
     assert caller.get("rust", 0.0) == pytest.approx(res.rust_time, rel=1e-6, abs=1e-6)
+
+
+_LONG_SUMS = """
+import sys, warnings
+import discopt.modeling as dm
+warnings.simplefilter("error")
+n = 5000
+def total(term):
+    e = 0
+    for i in range(n):
+        e = e + term(i)
+    return e
+def convex(m, x, b):
+    m.subject_to(total(lambda i: dm.exp(x[i % 5]) / n) <= 4.0); m.minimize(-x[0] - x[1])
+def quotients(m, x, b):
+    m.subject_to(total(lambda i: x[i % 5] / x[(i + 1) % 5] / n) <= 1.2); m.minimize(-x[0] * x[1])
+def cubic(m, x, b):
+    m.minimize(total(lambda i: (i % 7 - 3) * (b[i % 5] * b[(i + 1) % 5] * b[(i + 2) % 5])))
+def squares(m, x, b):
+    m.minimize(total(lambda i: (x[i % 5] - 1) ** 2)); m.subject_to(x[0] + x[1] >= 3)
+m = dm.Model("long")
+x = [m.continuous(f"x{i}", lb=0.5, ub=2.0) for i in range(5)]
+b = [m.binary(f"b{i}") for i in range(5)]
+globals()[sys.argv[1]](m, x, b)
+r = m.solve(time_limit=30)
+print("RESULT", r.status, r.objective, r.algorithm_route)
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="ulimit")
+@pytest.mark.requires_rust_solver
+@pytest.mark.parametrize(
+    "shape, value, route",
+    [
+        ("convex", -4.0, "rust-convex"),
+        ("quotients", -4.0, "rust-spatial"),
+        ("cubic", -5.0, "rust-spatial"),
+        ("squares", 500.0, "rust-convex"),
+    ],
+)
+def test_a_sum_of_thousands_of_terms_needs_little_stack(shape, value, route):
+    """A sum written with ``+`` is as deep as it is long. The Rust walks over it went one
+    call deeper per term, so 5,000 terms ended the process on a small stack, and a convex
+    model lost its route. Here the main thread has 1 MB and each Rust thread 256 KB."""
+    env = dict(os.environ, RUST_MIN_STACK=str(256 * 1024))
+    run = subprocess.run(
+        ["sh", "-c", 'ulimit -s 1024 && exec "$0" -c "$1" "$2"', sys.executable, _LONG_SUMS, shape],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=env,
+    )
+    assert run.returncode == 0, run.stderr[-2000:]
+    status, objective, *by = run.stdout.split("RESULT")[1].split()
+    assert status == "optimal" and " ".join(by).startswith(route), run.stdout
+    assert abs(float(objective) - value) <= 1e-4 * abs(value)

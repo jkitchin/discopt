@@ -249,6 +249,18 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **Objectives over variables without bounds.** Since the Rust solver is the default, `min x*exp(x) + cos(y) + z**3 - z**2`
+  over free `x` and `y` ran to its limit without a bound, and so did many objectives that add an exponential, a sine or a logarithm to a
+  polynomial. `x**k * exp(a*x + b)` now has its exact range, and the polynomial's least value counts beside the other terms. Of 24
+  small models of the kind 22 are proved, where 0.18.0 proved 18. `DISCOPT_OPEN_SIDE_TERMS=0` gives the old bounds. The best point's
+  value of an open variable is also tried with the rest of a relaxation's point, which finds the optimum above at the first node.
+- **Sums of thousands of terms written with `+` could end the process** in a segmentation fault where the stack is small, as in a thread, or cost
+  a convex model its fast route. The Rust code went one call deeper for each term. 5,000 terms now work on a stack of 1 MB, and
+  50,000 on the usual 8 MB.
+- **The first linear program of a search is solved again at a looser tolerance when the dual simplex breaks down on it**, as the later
+  ones were. The root of `hda` took 17 s and gave no bound; it has one after 8 s, of -6969 at 25 s where 0.18.0 had -50542.
+- **A multiplier on a bound that you did not declare is 0.** Convex models solved by the Rust solver reported some 1e-10 for a variable
+  without bounds, which fails a check of complementary slackness against the solver's own infinity of 1e20.
 - **`bound_valid` is `True` for the bound of a solve that a limit ended (#1244).** The Rust solver, the default for most
   models, gives a bound only where it proved one, but the result said so at `optimal` only: at `time_limit`, `node_limit` and
   `feasible` it had the bound with `bound_valid=False`, against its documentation. The bound itself was right. What reads the
@@ -277,7 +289,8 @@ The release procedure that produces these entries is documented in
 - **HiGHS 1.16.1 can crash the Python process.** Its MIP solver scales a row with a wide range of coefficients to entries of 1e15 and
   more, and then ends in a segmentation fault or in a false `infeasible`. discopt checks the scaled matrix first and ends such a solve
   with an error that names the cause. This concerns HiGHS where it is chosen, and the masters that run on
-  it, not the default engine. A master whose second solve, without presolve, is the one refused gets it from discopt's own engine,
+  it, not the default engine, and not an LP relaxation, which nothing scales so. A master whose second solve, without presolve, is the
+  one refused gets it from discopt's own engine,
   and keeps its proof. Of 5,600 random models 31 crashed; all are caught, and 50 others are refused too.
 - **A solve no longer depends on a pause of the machine at its start.** Two of the steps that look for a first point ended after half
   a second by the clock, so a machine that stood still for that long found another point, or none. They now end after a fixed
@@ -294,7 +307,8 @@ The release procedure that produces these entries is documented in
   is. The `.nl` writers lost such a term too, also where the sum is written in one row.
 - **A feasible model with terms of 1e10 and more was certified `infeasible`.** HiGHS holds the rows of a mixed-integer model to an
   absolute 1e-6, less than the rounding of such terms, so it refuses each point and answers that there is none. Its answer
-  now counts only where no term can be that large, or where discopt's own engine proves it too. The Rust engine took a slack past 1e20 for a contradiction.
+  now counts only where no term can be that large, or where discopt's own engine proves it too, which can take 10 s, or three
+  times what HiGHS took, within `time_limit`. The Rust engine took a slack past 1e20 for a contradiction.
   Of 3,600 random models with such terms 11 were wrong with HiGHS, 8 of them on the default route too; none is now, nor of 5,000 others.
 - **MPS, LP and GAMS files had 15 digits of each number**, so `0.1 + 0.2` came back as `0.3`, and an MPS file fixed a
   variable whose bounds are close for their size: `[1000000, 1000005]` became `1000000`. They have all digits now, and the

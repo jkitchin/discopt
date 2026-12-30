@@ -8101,7 +8101,11 @@ mod gap_criterion_tests {
         };
         let reference = solve_spatial_tree(&spec, &base, &SimplexOptions::default());
         assert_eq!(reference.status, TreeStatus::Optimal, "{reference:?}");
-        let opt = reference.incumbent.expect("the control run certifies");
+        // At `x0 = -1, x1 = x2 = 7/4`, on the row with multiplier 9/2. The incumbent of a run
+        // may be better than that, by what a point may miss the row.
+        let opt = -8.625;
+        let control = reference.incumbent.expect("the control run certifies");
+        assert!((control - opt).abs() <= 1e-5, "{control}");
         let cfg = SpatialTreeConfig {
             undecided_unpropagated_retry: true,
             ..base
@@ -8115,7 +8119,7 @@ mod gap_criterion_tests {
             };
             let res = solve_spatial_tree(&spec, &cfg, &opts);
             assert!(
-                res.bound <= opt + 1e-6,
+                res.bound <= opt + 1e-9,
                 "max_iter={max_iter}: bound {} above the optimum {opt}",
                 res.bound
             );

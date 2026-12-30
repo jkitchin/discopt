@@ -1505,6 +1505,32 @@ def _deep_model_call(fn):
     return wrapper
 
 
+def _raises_recursion_limit(fn):
+    """Raise the recursion limit for ``Model.solve`` of a model with a deep expression.
+
+    ``solve_model`` has had a thread with room for it since #271. What runs before it does
+    not, and that has grown to whole routes: the presolve route, and the convexity proof
+    that opens the Rust solver's. Each of their walkers raised ``RecursionError`` on a sum
+    of 1,000 terms, which its caller took for "nothing known". Same gate and headroom.
+
+    Inside :func:`_stops_setup_at_deadline`: finding the depth walks the whole model.
+    """
+
+    @_functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        from discopt._relax.convexity.rules import raised_recursion_limit
+        from discopt._relax.factorable_reform import _max_expr_node_count
+        from discopt.solver import _DEEP_SOLVE_DEPTH_GATE
+
+        depth = _max_expr_node_count(self)
+        if depth <= _DEEP_SOLVE_DEPTH_GATE:
+            return fn(self, *args, **kwargs)
+        with raised_recursion_limit(min(4000 + 8 * depth, 1_000_000)):
+            return fn(self, *args, **kwargs)
+
+    return wrapper
+
+
 def _expr_template(node):
     """The composite class whose ``__repr__`` template ``node`` uses, else None.
 
@@ -11666,6 +11692,7 @@ class Model:
     @_counts_solve_depth
     @_takes_debugger
     @_stops_setup_at_deadline
+    @_raises_recursion_limit
     @_solve_leaves_model_unchanged
     def solve(
         self,

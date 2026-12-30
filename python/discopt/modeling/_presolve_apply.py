@@ -61,6 +61,7 @@ Default ON (``DISCOPT_PRESOLVE_APPLY=0`` opts out); see :func:`apply_enabled`.
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 import time
@@ -219,6 +220,22 @@ def _substituted_convex(
     return (reduced_repr, chain, reduced) if _proven_convex(reduced, budget) else None
 
 
+def _reduction(
+    model: "Model", pristine: Any, deadline: float, deterministic: bool
+) -> tuple[Any, Any, dict[str, Any], Optional["Model"]]:
+    """``(reduced repr, chain, what the full pass counted, reduced model)``, the last ``None``
+    where it is not built yet."""
+    left = max(0.0, deadline - time.perf_counter())
+    convex = _substituted_convex(model, pristine, left, deterministic)
+    if convex is not None:
+        reduced_repr, chain, reduced = convex
+        return reduced_repr, chain, {"infeasible": False}, reduced
+    left = max(0.0, deadline - time.perf_counter())
+    build_budget = _role2_build_budget(_BUILD_SHARE * left, left, deterministic)
+    reduced_repr, chain, shrunk = pristine.shrink(time_limit=build_budget)
+    return reduced_repr, chain, shrunk, None
+
+
 def try_solve(
     model: "Model", solve_args: dict[str, Any], deadline: float
 ) -> "Optional[SolveResult]":
@@ -231,6 +248,7 @@ def try_solve(
     """
     from discopt._repr_cache import rounds_a_factor
     from discopt.modeling.core import SolveResult, _withhold_mapped_point, model_from_repr
+    from discopt.solver import _run_deep_if_needed
     from discopt.validation.feasibility import verify_point
 
     # ``presolve=False`` asks for the model as written: this route is a presolve.
@@ -255,17 +273,12 @@ def try_solve(
     if not pristine.is_scalar_dag():
         logger.info("%s: not reducing %r (it uses whole arrays)", FLAG, model.name)
         return None
-    left = max(0.0, deadline - time.perf_counter())
     deterministic = _deterministic(solve_args)
-    reduced: Optional["Model"] = None
-    shrunk: dict[str, Any] = {"infeasible": False}
-    convex = _substituted_convex(model, pristine, left, deterministic)
-    if convex is not None:
-        reduced_repr, chain, reduced = convex
-    else:
-        left = max(0.0, deadline - time.perf_counter())
-        build_budget = _role2_build_budget(_BUILD_SHARE * left, left, deterministic)
-        reduced_repr, chain, shrunk = pristine.shrink(time_limit=build_budget)
+    # The walks of the presolve take one call of Rust for each level of nesting (a sum is one
+    # level, however long), and nothing stops them at the end of a stack.
+    reduced_repr, chain, shrunk, reduced = _run_deep_if_needed(
+        model, functools.partial(_reduction, model, pristine, deadline, deterministic)
+    )
     if chain.refused is not None:
         logger.info("%s: not reducing %r (%s)", FLAG, model.name, chain.refused)
         return None
@@ -305,7 +318,7 @@ def try_solve(
     rows_before, rows_after = int(pristine.n_constraints), int(reduced_repr.n_constraints)
     # Neither repr is read again: release them before the solve, whose peak memory
     # they would otherwise add to (acopf_caseactivsg25k_qcqp was killed at 4.5 GB).
-    del pristine, reduced_repr, convex
+    del pristine, reduced_repr
     n_red = int(sum(int(v.size) for v in reduced._variables))
     build_s = time.perf_counter() - t0
     logger.info(

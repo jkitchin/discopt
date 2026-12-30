@@ -168,17 +168,20 @@ def test_what_the_crate_found_is_not_lost(found, monkeypatch):
         assert r.wall_time == pytest.approx(r.rust_time + r.python_time)
 
 
-#: The phases that walk every row, by whether the Rust crate is asked first.
+#: The phases that walk every row, and which of its walks, by whether the Rust crate is asked
+#: first. The second one of the set-up finds the depth of the expressions. The later phases
+#: that need it have it from there, and walk nothing: the look at the model for the crate and
+#: the declared-box check.
 _WALKS = {
-    "1": ["the set-up", "validating the model", "the look at the model for the Rust crate"],
-    "0": ["building the point check", "the domain check", "the declared-box check"],
+    "1": [("the set-up", 0), ("the set-up", 1), ("validating the model", 0)],
+    "0": [("building the point check", 0), ("the domain check", 0)],
 }
 
 
 @pytest.mark.smoke
 @pytest.mark.requires_rust_solver
-@pytest.mark.parametrize("crate, phase", [(c, p) for c, walks in _WALKS.items() for p in walks])
-def test_a_walk_stops_in_the_middle(crate, phase, monkeypatch):
+@pytest.mark.parametrize("crate, phase, nth", [(c, *w) for c, ws in _WALKS.items() for w in ws])
+def test_a_walk_stops_in_the_middle(crate, phase, nth, monkeypatch):
     """Each walk looks at the clock at least once a row, so a large model does not have to
     reach the end of one. Counted, not timed: the same on any machine."""
     monkeypatch.setenv("DISCOPT_SPATIAL_CRATE", crate)
@@ -187,17 +190,17 @@ def test_a_walk_stops_in_the_middle(crate, phase, monkeypatch):
     rows = 60
     for name in _POINTS_BEFORE["the search"]:
         monkeypatch.setattr(*name, lambda *a, **k: None)
-    looks = 0
+    looks, last = 0, nth * rows + rows // 2
 
     def now():
         nonlocal looks
         looks += _setup_clock._CLOCK.get().phase == phase
-        return np.inf if looks == rows // 2 else -np.inf
+        return np.inf if looks == last else -np.inf
 
     monkeypatch.setattr(_setup_clock, "FREE_WORK", -1)
     monkeypatch.setattr(_setup_clock, "time", types.SimpleNamespace(perf_counter=now))
     r = _chain(rows).solve(time_limit=5)
-    assert looks == rows // 2, "it did not look, or went on after the deadline"
+    assert looks == last, "it did not look, or went on after the deadline"
     assert r.status == "time_limit" and r.x is None and r.bound is None
     assert phase in r.algorithm_route
 
