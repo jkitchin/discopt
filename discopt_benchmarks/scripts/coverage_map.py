@@ -137,20 +137,21 @@ def run(args: argparse.Namespace) -> dict:
     except Exception as e:
         errs["heur"] = str(e)
 
-    # #2441 item 3: the nonconvex feasibility pump lives in its own module and
-    # the solver imports ``nonconvex_pump_candidates`` from it at call time, so
-    # patching the module attribute counts every call.
+    # #2441 item 3: the nonconvex feasibility pump lives in its own module; the
+    # heuristics-first phase runs it through ``discopt.heuristics.nonconvex_pump``,
+    # which imports ``nonconvex_pump`` from that module at call time, so patching the
+    # module attribute counts every call.
     c.setdefault("ncpump_calls", 0)
     try:
         import discopt._relax.nonconvex_pump as ncp
 
-        _orig_ncp = ncp.nonconvex_pump_candidates
+        _orig_ncp = ncp.nonconvex_pump
 
         def w_ncp(*a, **k):
             c["ncpump_calls"] += 1
             return _orig_ncp(*a, **k)
 
-        ncp.nonconvex_pump_candidates = w_ncp
+        ncp.nonconvex_pump = w_ncp
     except Exception as e:
         errs["ncpump"] = str(e)
 

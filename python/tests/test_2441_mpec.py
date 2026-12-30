@@ -454,16 +454,19 @@ def test_incumbent_sets_the_cutoff():
 # --------------------------------------------------------------------------- solve
 
 
-def test_default_on():
-    from discopt.solver_tuning import DEFAULT_OFF_HEURISTICS, SolverTuning
+def test_solve_key_is_retired():
+    """The in-solve entry point went with the native kernel's seed stage, its only
+    caller; the key raises rather than being accepted and ignored."""
+    from discopt.solver_tuning import RETIRED_HEURISTIC_KEYS, SolverTuning
 
-    assert "mpec" not in DEFAULT_OFF_HEURISTICS
-    assert SolverTuning().heuristic_runs("mpec")
+    assert "mpec" in RETIRED_HEURISTIC_KEYS
+    with pytest.raises(ValueError, match="mpec.*retired"):
+        SolverTuning().with_heuristics({"mpec": False})
 
 
 def test_registered():
     assert "mpec" in heuristics.available()
-    assert "mpec" in heuristics.SOLVE_KEYS
+    assert "mpec" not in heuristics.SOLVE_KEYS
 
 
 def test_the_subnlp_refutation_stays_inside_the_time_left(monkeypatch):

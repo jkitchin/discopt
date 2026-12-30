@@ -75,7 +75,6 @@ from typing import Any, Callable, Optional
 import numpy as np
 import scipy.sparse as sp
 
-from discopt._heuristic_ledger import attributed
 from discopt.modeling.core import Model
 
 logger = logging.getLogger(__name__)
@@ -644,62 +643,3 @@ def nonconvex_pump(
         st.trace.append((d1, d2, event))
         prev = d2
     st.stop = "iteration limit"
-
-
-@attributed("nonconvex_pump", declined=list)
-def nonconvex_pump_candidates(
-    evaluator,
-    x: np.ndarray,
-    *,
-    model: Model,
-    lift=None,
-    backend=None,
-    time_budget: Optional[float] = None,
-    deadline: Optional[float] = None,
-    nlp_options: Optional[dict] = None,
-) -> list[np.ndarray]:
-    """In-solve pump (#2441 item 3): candidate points, unverified.
-
-    ``x`` is the first NLP point (the relaxation solution); ``evaluator`` and
-    ``model`` are the source model's. ``lift=(lift_evaluator, lift_x)`` is for a
-    solve on a factorable lift whose first ``len(x)`` columns are the source model:
-    each candidate's aux columns are recomputed from their defining rows, and a
-    candidate whose completion fails is dropped (as in
-    :func:`~discopt._relax.undercover.undercover_candidates`). Inside a solve it
-    runs only when the ``nonconvex_pump`` heuristic is on (the default since its §5
-    panel; ``off`` opts out); the caller verifies.
-
-    It stops at ``deadline`` (the solve's) or after ``time_budget`` seconds,
-    whichever is first. Under ``deterministic=True`` the solver's slice
-    (``_role2_budget``) is the time left in the root's budget, not ``None``, so the
-    clock can still end the pump early; what makes its work machine-independent is
-    that :data:`MAX_ITERATIONS` and :data:`MILP_PROJECTION_MAX_NODES` bound it by
-    counts.
-    """
-    from discopt._relax.primal_heuristics import complete_dependent_columns
-
-    stop = math.inf if deadline is None else float(deadline)
-    if time_budget is not None:
-        stop = min(stop, time.perf_counter() + max(1e-3, float(time_budget)))
-    cands = list(
-        nonconvex_pump(
-            model,
-            stop,
-            evaluator=evaluator,
-            backend=backend,
-            nlp_options=nlp_options,
-            x_start=x,
-        )
-    )
-    if lift is None:
-        return cands
-    lift_ev, lift_x = lift
-    lifted = []
-    for cand in cands:
-        full = np.asarray(lift_x, dtype=np.float64)[: lift_ev.n_variables].copy()
-        n = cand.shape[0]
-        full[:n] = cand
-        pt = complete_dependent_columns(lift_ev, full, np.arange(full.shape[0]) >= n)
-        if pt is not None:
-            lifted.append(pt)
-    return lifted
