@@ -111,8 +111,8 @@ pub(super) fn add(spec: &mut SpatialKernelSpec, at: &[f64]) -> usize {
             let b = (side(spec.global_lo[i]), side(spec.global_hi[i]));
             let mut q = vec![0.0; MAX_POWER + 1];
             part.iter().for_each(|&(_, p, a)| q[p] = a);
-            // Two columns of one power would each need their own coefficient.
-            let same = part.iter().any(|&(_, p, a)| q[p] != a);
+            // `q` has room for one column of a power.
+            let same = (part.iter().enumerate()).any(|(k, e)| part[..k].iter().any(|o| o.1 == e.1));
             if part.len() < 2 || same || termwise_convex(&q, b) || made.len() >= MAX_ROWS {
                 continue;
             }
@@ -229,6 +229,38 @@ mod tests {
             }
         }
         assert!(rows > 150 && touched > 9 * rows / 10, "{touched} of {rows}");
+    }
+
+    /// Two columns of `x^2` in one row, with equal coefficients too: `q` would count one of
+    /// them, and the row then cuts points off, by 74 at worst here.
+    #[test]
+    fn a_power_with_two_columns_gets_no_row() {
+        for (first, second) in [(-4.0, -4.0), (-4.0, 1.0)] {
+            let mut s = spec(&[0.0, 0.0, first, 1.0], (0.0, 10.0));
+            let (w, square) = (s.n_cols, s.terms[0]);
+            let EnvTerm::Monomial { p: 2, hold_big, .. } = square else {
+                panic!("{square:?} is no square");
+            };
+            (s.n_cols, s.c) = (w + 1, [&s.c[..], &[second]].concat());
+            s.integrality.push(false);
+            s.global_lo.push(-1e20);
+            s.global_hi.push(1e20);
+            s.terms.push(EnvTerm::Monomial {
+                i: 0,
+                s: w,
+                p: 2,
+                hold_big,
+            });
+            add(&mut s, &[1.0]);
+            for row in &s.fixed_rows {
+                for k in 0..=1000 {
+                    let x = f64::from(k) / 100.0;
+                    let (r, size) = residual(row, &s, x);
+                    assert!(r <= 1e-14 * size, "{first} {second} at {x}: {r}");
+                }
+            }
+            assert!(s.fixed_rows.is_empty());
+        }
     }
 
     /// Powers that are convex on the box have their own tangents, and a single power that is

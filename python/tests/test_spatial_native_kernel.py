@@ -108,6 +108,26 @@ def test_native_kernel_zero_time_limit_is_honest(build, of_box, opt):
     assert res["bound"] < opt
 
 
+def test_native_kernel_zero_time_over_an_open_box_has_no_bound():
+    """The other half of the test above: where the box gives the objective no end, a search
+    without a node knows nothing. The kernel says so with the end that stands for an
+    undeclared bound (9.999e19), and ``Model.solve`` with ``None``."""
+
+    def build():
+        m = Model()
+        x = m.continuous("x", lb=0)
+        y = m.continuous("y", lb=1, ub=2)
+        m.minimize(x * y - 3 * x)
+        m.subject_to(x + y <= 9)
+        return m
+
+    res = solve_with_native_kernel(build(), time_limit_s=0.0)
+    assert res["status"] == "time_limit" and res["node_count"] == 0
+    assert res["incumbent"] is None and res["bound"] <= -2 * 9.999e19
+    r = build().solve(time_limit=0.0)
+    assert r.bound is None and not r.gap_certified and r.status != "optimal"
+
+
 def test_binding_budget_spellings_are_explicit():
     """#788: the four budget spellings, pinned at the boundary. ``None`` and ``+inf``
     both mean "no cap"; ``0.0`` means an EXHAUSTED budget and must stop before node 0

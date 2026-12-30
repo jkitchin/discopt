@@ -75,3 +75,23 @@ def test_an_objective_over_open_variables_has_a_bound(build):
     assert r.status == "optimal" and r.gap_certified
     assert r.bound <= best + 1e-6 and abs(r.objective - best) <= 1e-4
     assert r.node_count <= 5
+
+
+@pytest.mark.parametrize("solver", [None, "rust"])
+@pytest.mark.parametrize("scale", [0.1, 0.3, 0.5, 3.0])
+def test_a_scale_in_the_power_stays_out_of_the_range(scale, solver):
+    """``(c x)^4 e^(-(c x)^2)`` is ``c^4`` times a column, and the column had the range of the
+    whole product: with ``c < 1`` that cuts the optimum off (review of #2993, where the first
+    of these models was "optimal" at 0)."""
+    checked = 0
+    for end in (1.0, 10.0):
+        m = dm.Model("scaled")
+        x = m.continuous("x", lb=-end, ub=end)
+        m.minimize(-((scale * x) ** 4) * dm.exp(-((scale * x) ** 2)))
+        top = min((scale * end) ** 2, 2.0)  # `t^2 e^-t` is largest at `t = 2`
+        best = -(top**2) * math.exp(-top)
+        r = m.solve(time_limit=30) if solver is None else m.solve(time_limit=30, solver=solver)
+        assert r.status == "optimal" and r.gap_certified
+        assert r.bound <= best + 1e-9 and abs(r.objective - best) <= 1e-6
+        checked += 1
+    assert checked == 2

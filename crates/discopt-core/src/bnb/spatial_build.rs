@@ -1720,6 +1720,8 @@ impl Lift<'_, '_> {
         // Positive integer powers of one variable collect in `vars`, their scales in
         // `scale`; the rest stay factors. A quotient keeps every factor.
         let mut scale = 1.0;
+        // What `scale` stands for, which it is rounded from.
+        let mut taken: Iv = (1.0, 1.0);
         let mut vars: Vec<(usize, i32)> = Vec::new();
         let mut parts: Vec<(Form, Iv)> = Vec::with_capacity(factors.len());
         let mut general = Vec::new();
@@ -1743,6 +1745,7 @@ impl Lift<'_, '_> {
             match (f.terms[..].as_ref(), int_exp(e)) {
                 (&[(j, c)], Some(n)) if f.cst == 0.0 && j < self.n_orig => {
                     scale *= c.powi(n);
+                    taken = iv_mul(taken, iv_power((c, c), f64::from(n)));
                     match vars.iter_mut().find(|v| v.0 == j) {
                         Some(v) => v.1 += n,
                         None => vars.push((j, n)),
@@ -1782,8 +1785,14 @@ impl Lift<'_, '_> {
             // `w` is the product without its scale, which the form carries.
             let whole = parts.iter().map(|p| p.1).reduce(iv_mul);
             let (lo, hi) = whole.expect("a product has factors");
-            // `scale` is of a variable, so what is left of the two factors is `s^k e^(a s + b)`.
-            let own = self.power_exp(factors).map_or(EVERYTHING, |found| found.1);
+            // The range of the whole product, over what was taken out of `w`. How the product
+            // is read (`power_times_exp`) says nothing on where its scale went: the range of
+            // `(c x)^4 e^(-(c x)^2)` was once the box of `x^4 e^(-(c x)^2)`, and cut the
+            // optimum off for `c < 1`.
+            let own = match self.power_exp(factors) {
+                Some((c, own)) => iv_mul(iv_mul(c, own), iv_power(taken, -1.0)),
+                None => EVERYTHING,
+            };
             (self.lo[w], self.hi[w]) = (lo.max(own.0), hi.min(own.1));
         }
         self.fold(w, parts)?;
@@ -4233,6 +4242,90 @@ mod tests {
             let least = floor.bound(&spec.spec.global_lo, &spec.spec.global_hi);
             assert!(near(least, lo) || lo.is_infinite(), "form {k}: {least}");
         }
+    }
+
+    /// `(c x)^p e^(a (d x)^m + b)` in all the ways its scales can be written: at points of the
+    /// box each lifted column has its value in its box, each row holds, and the cost is the
+    /// objective. The box of a column that holds the product without `c^p` was that of the
+    /// product, so `min -(0.1 x)^4 e^(-(0.1 x)^2)` had the "optimum" 0 and not -1/e.
+    #[test]
+    fn a_scaled_power_times_an_exponential_is_in_the_box_of_its_column() {
+        let scales = [0.1, 0.3, 0.5, 1.0, 3.0, -0.1, -0.7, -2.0, 1e-3, 40.0];
+        let (mut checked, mut products) = (0, 0);
+        for (case, &c) in scales.iter().cycle().take(1200).enumerate() {
+            let d = match case % 4 {
+                0 | 1 => c, // the base of the power and of the exponent are one node
+                2 => -c,
+                _ => scales[(case / 7) % scales.len()],
+            };
+            let p = [1.0, 2.0, 3.0, 4.0, 6.0][(case / 3) % 5];
+            let m = [1.0, 2.0, 3.0][(case / 11) % 3];
+            let a = [-1.0, 0.5, -0.02, 1.0][(case / 13) % 4];
+            let shift = [0.0, 0.0, 1.5][(case / 17) % 3];
+            let mut e = E::new();
+            let (kc, kd, ka, kb) = (e.c(c), e.c(d), e.c(a), e.c(shift));
+            let base = e.mul(kc, X);
+            let inner = e.mul(kd, X);
+            let inner = e.pow(inner, m);
+            let up = e.mul(ka, inner);
+            let up = e.add(up, kb);
+            let (f, q) = (e.call(MathFunc::Exp, up), e.pow(base, p));
+            let node = if case % 2 == 0 {
+                e.mul(q, f)
+            } else {
+                e.mul(f, q)
+            };
+            let node = if case % 5 == 0 { e.neg(node) } else { node };
+            let model = e.model(node, &[]);
+            let ends = [
+                (-2.0, 3.0),
+                (-1.0, 1.0),
+                (0.0, 2.0),
+                (-10.0, 10.0),
+                (0.5, 4.0),
+            ];
+            let b = ends[(case / 19) % 5];
+            let (lo, hi) = ([b.0, -2.0, -2.0], [b.1, 3.0, 3.0]);
+            let Ok(built) = build_spatial_spec(&model, &lo, &hi, None) else {
+                continue; // a value past the largest number of the kernel
+            };
+            let s = &built.spec;
+            products += usize::from(!s.blf_terms.is_empty() || !s.terms.is_empty());
+            for i in 0..=40 {
+                let x = [b.0 + (b.1 - b.0) * f64::from(i) / 40.0, 0.5, 0.5];
+                if a * (d * x[0]).powf(m) + shift > 600.0 {
+                    continue; // past the largest number
+                }
+                let z = lift(s, &x);
+                let what = || format!("({c} x)^{p} e^({a} ({d} x)^{m} + {shift}) at {}", x[0]);
+                for (j, &v) in z.iter().enumerate() {
+                    let slack = 1e-9 * v.abs() + 1e-300;
+                    let (l, h) = (s.global_lo[j], s.global_hi[j]);
+                    let l = if l <= -LP_INF { f64::NEG_INFINITY } else { l };
+                    let h = if h >= LP_INF { f64::INFINITY } else { h };
+                    assert!(
+                        l - slack <= v && v <= h + slack,
+                        "{}: {v:e} {l:e} {h:e} column {j}",
+                        what()
+                    );
+                }
+                for r in &s.fixed_rows {
+                    let terms = r.cols.iter().zip(&r.coeffs).map(|(&j, k)| k * z[j]);
+                    let (act, size) =
+                        terms.fold((0.0, r.rhs.abs()), |(s, m), t: f64| (s + t, m + t.abs()));
+                    assert!(act <= r.rhs + 1e-9 * size, "{}: {act} {}", what(), r.rhs);
+                }
+                let cost: f64 = s.c.iter().zip(&z).map(|(c, z)| c * z).sum::<f64>() + built.offset;
+                let true_cost = model.evaluate_objective(&x);
+                assert!(
+                    (cost - true_cost).abs() <= 1e-9 * true_cost.abs() + 1e-300,
+                    "{}: {cost} {true_cost}",
+                    what()
+                );
+                checked += 1;
+            }
+        }
+        assert!(products > 1000 && checked > 40_000, "{products} {checked}");
     }
 
     /// The range of `x`, `-x`, `x^2` or `-x^2` over all `x`.

@@ -1552,9 +1552,11 @@ class TestComplementarity:
 
         # Not a gap of 1e-6: the bound is valid for every point that meets the rows to a
         # tolerance (1e-8 in the kernel, #2826), and x**2 == 0 held to eps leaves
-        # |x| <= sqrt(eps), where the objective is 4 * sqrt(eps) lower. Here it is held by
-        # three rows in a chain (f == x**2, f <= 9 b, b == 0), so x**2 <= 3.2e-8, and the
-        # bound ends at 3.99928, 1.8e-4 of the optimum below it, however long the search is.
+        # |x| <= sqrt(eps), where the objective is 4 * sqrt(eps) lower. Here three rows in a
+        # chain hold it (f == x**2, f <= 9 b, b == 0), so x**2 <= 3.2e-8. The search has such a
+        # point first (3.99964) and closes to 9e-5 of it, with the bound 3.99928. The point is
+        # then moved onto the rows (#1537), to 4.0, and the bound is 1.8e-4 away from that: at
+        # 1e-4 the certificate is taken back and the status is "feasible". 0.18.0 had 3.99978.
         r = m.solve(time_limit=30.0, gap_tolerance=5e-4)
         assert r.status == "optimal" and r.gap_certified
         assert 4.0 - 1e-3 <= r.bound <= 4.0 + 1e-6
