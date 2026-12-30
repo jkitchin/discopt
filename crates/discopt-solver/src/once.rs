@@ -228,6 +228,7 @@ fn on_rows(
         root_at: Some(Instant::now()),
         infeasible_how: None,
         refuted: None,
+        bound_contradicted: false,
     };
     as_given(&mut solution, given, &summed, opts);
     if let Some(detail) = discopt_core::operator::fault(model) {

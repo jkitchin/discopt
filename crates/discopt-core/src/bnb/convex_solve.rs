@@ -1075,6 +1075,7 @@ impl<'a> Master<'_, 'a> {
             root_at: root.map(|(_, at)| at),
             infeasible_how: None,
             refuted: None,
+            bound_contradicted: false,
         }
     }
 

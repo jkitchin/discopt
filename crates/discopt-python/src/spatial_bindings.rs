@@ -776,6 +776,7 @@ pub fn solve_spatial_tree_py<'py>(
     out.set_item("n_slack_retry_decided", res.n_slack_retry_decided)?;
     // #2092: the search stopped on the frontier memory budget.
     out.set_item("frontier_capped", res.frontier_capped)?;
+    out.set_item("bound_contradicted", res.bound_contradicted)?;
     // #2142: learned dual-proof counters (all zero with the flag off).
     let dp = &res.dual_proof;
     let dpd = PyDict::new(py);
