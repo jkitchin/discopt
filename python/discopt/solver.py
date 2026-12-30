@@ -17033,8 +17033,9 @@ def solve_model(
           HiGHS and not by POUNCE.
 
         Other values: ``"ipopt"`` (cyipopt for the NLP node/continuous solves),
-        ``"ipm"`` / ``"sparse_ipm"`` (back-compat aliases that resolve to
-        POUNCE; the JAX IPM they named is retired), and ``"simplex"``, which
+        ``"ipm"`` / ``"sparse_ipm"`` (deprecated aliases of ``"pounce"``: the JAX
+        IPM they named is retired; they warn with a ``FutureWarning`` and then
+        behave exactly as ``"pounce"``, routing included), and ``"simplex"``, which
         sends a pure MILP to the monolithic Rust warm-started-simplex MILP
         engine. That is the default engine since #2868; naming it here also rules
         out HiGHS under ``DISCOPT_LP_ENGINE=highs``. The simplex method solves no
@@ -17325,6 +17326,10 @@ def solve_model(
     # A ``solver=`` route names the options it ignores from them
     # (:func:`_options_ignored_by`).
     _ipx_entry_args = dict(locals())
+    # A retired alias of ``"pounce"`` is ``"pounce"`` from here on, in the snapshot too, so
+    # the crate, the option-ignoring check, the race's re-entry (which then does not warn
+    # again) and every route below see the same call as with "pounce".
+    nlp_solver = _ipx_entry_args["nlp_solver"] = _resolve_nlp_solver_alias(nlp_solver)
     # #2723: the clock ``_starts_solve_model_clock`` started at entry (read after
     # the line above, which must capture only the arguments).
     _solve_entry_t0 = _SOLVE_MODEL_ENTRY_T0.get()
@@ -20753,11 +20758,8 @@ def solve_model(
 
     if nlp_solver in ("pounce", "simplex"):
         # ``"simplex"`` names the LP/MILP engine, so an NLP still goes to POUNCE.
+        # ``"ipm"``/``"sparse_ipm"`` were resolved to ``"pounce"`` at entry.
         logger.info("Using POUNCE (pure-Rust Ipopt port)")
-    elif nlp_solver in ("sparse_ipm", "ipm"):
-        # The JAX IPM (and its sparse variant) was retired; these names are
-        # back-compat aliases that resolve to POUNCE on the NLP/MINLP path.
-        logger.info("Using POUNCE (pure-Rust Ipopt port; %r is a deprecated alias)", nlp_solver)
     else:
         logger.info("Using Ipopt (via cyipopt)")
 
@@ -21431,16 +21433,11 @@ def solve_model(
                 _n_materialized,
             )
 
-    # The pure-JAX interior-point method ("ipm") and its sparse variant
-    # ("sparse_ipm") are retired as NLP solvers. From here on (the NLP/MINLP
-    # path only) route them to POUNCE, the pure-Rust Ipopt port. MILP/MIQP/LP/QP
-    # already returned above with the original nlp_solver, so their HiGHS-vs-
-    # POUNCE routing (gated by _pounce_only == "pounce") is unaffected. JAX
-    # remains the autodiff substrate (McCormick relaxations + differentiable
-    # layers). "ipm" is the historical default, so this resolution is silent.
-    # "simplex" is here for another reason: it names the engine of a pure MILP and
-    # no NLP backend, so a nonlinear model still needs the default one.
-    if nlp_solver in ("ipm", "sparse_ipm", "simplex"):
+    # "simplex" names the engine of a pure MILP and no NLP backend, so from here on
+    # (the NLP/MINLP path only) a nonlinear model needs the default one. The retired
+    # aliases "ipm"/"sparse_ipm" no longer reach this point: they are resolved to
+    # "pounce" at the entry of ``solve_model`` (``_resolve_nlp_solver_alias``).
+    if nlp_solver == "simplex":
         nlp_solver = "pounce"
 
     # --- Convex NLP fast path: skip B&B for convex continuous problems ---
@@ -29065,6 +29062,35 @@ def solve_model(
     )
 
 
+#: The retired pure-JAX interior-point names. Each is a back-compat alias of ``"pounce"``.
+_RETIRED_NLP_SOLVER_ALIASES = frozenset({"ipm", "sparse_ipm"})
+
+
+def _resolve_nlp_solver_alias(nlp_solver: Any) -> Any:
+    """``"pounce"`` for a retired alias of it, with a ``FutureWarning``; else ``nlp_solver``.
+
+    ``"ipm"`` and ``"sparse_ipm"`` named the pure-JAX interior-point method, which is
+    retired. They were rewritten to ``"pounce"`` only on the NLP/MINLP path of
+    ``solve_model``, after the Rust crate had already been passed over for the call
+    (``_crate_declines`` read the alias as a non-default option), so a model solved
+    with ``"ipm"`` took a different route than the same model with ``"pounce"``. The
+    entry points (``Model.solve`` and ``solve_model``) resolve it here, first, so the
+    alias is ``"pounce"`` for every decision after it.
+    """
+    if not isinstance(nlp_solver, str) or nlp_solver not in _RETIRED_NLP_SOLVER_ALIASES:
+        return nlp_solver
+    import warnings
+
+    warnings.warn(
+        f"nlp_solver={nlp_solver!r} is deprecated: the pure-JAX interior-point method it "
+        "named is retired, and it runs POUNCE (the pure-Rust Ipopt port), exactly as "
+        "nlp_solver='pounce' does. Pass nlp_solver='pounce' (the default) instead.",
+        FutureWarning,
+        skip_file_prefixes=(os.path.dirname(__file__) + os.sep,),
+    )
+    return "pounce"
+
+
 def _default_nlp_solver() -> str:
     """Resolve the default KKT-valid NLP backend.
 
@@ -34040,8 +34066,8 @@ def _solve_pounce_route(
         "it is a single local interior-point solve with no hook that screens candidate points.",
     )
     if nlp_solver != "pounce":
-        # #1533 review: ``"ipm"``/``"sparse_ipm"`` were accepted and then replaced by
-        # ``"pounce"`` -- an accepted value with no effect. Only one value is honoured.
+        # #1533 review: only one value is honoured. The deprecated aliases
+        # ``"ipm"``/``"sparse_ipm"`` arrive here already resolved to ``"pounce"``.
         raise ValueError(
             f"solver='pounce' always runs POUNCE's interior-point methods, but "
             f"nlp_solver={nlp_solver!r} was passed. Drop nlp_solver, or drop "

@@ -33,7 +33,8 @@ OPTIONS = {
     "strategy": "depth_first",
     "max_nodes": 5000,
     "ipopt_options": {"tol": 1e-7},
-    "nlp_solver": "ipm",
+    # Not "ipm": that is an alias of the default "pounce", resolved at entry.
+    "nlp_solver": "simplex",
     "sparse": True,
     "cutting_planes": True,
     "psd_cuts": True,

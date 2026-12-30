@@ -236,6 +236,7 @@ def test_recognizer_declines_non_polynomial_rows_with_the_documented_type():
     ``sqrt(...)`` row (nvs01), which the solver's catch-all read as "recognizer
     skipped". It is now the recognizer's typed decline -- same outcome, visible
     type -- so the solver can absorb exactly it."""
+    pytest.importorskip("sympy")  # the recognizer's optional dependency
     import sympy as sp
 
     cr._ensure_sympy()
@@ -248,6 +249,7 @@ def test_recognizer_declines_non_polynomial_rows_with_the_documented_type():
 def test_recognizer_precheck_skips_non_algebraic_rows():
     """A disjunctive/logical row has no ``sense``; the precheck raised
     AttributeError on every such model and the solver swallowed it."""
+    pytest.importorskip("sympy")  # the recognizer's optional dependency
 
     class _Row:
         pass
@@ -284,6 +286,7 @@ class _UnknownNode:
 def test_recognizer_translator_refuses_with_the_documented_type():
     """An unsupported node used to raise a bare ``TypeError`` -- the very type a
     real defect raises, so the solver could only absorb it with a catch-all."""
+    pytest.importorskip("sympy")  # the recognizer's optional dependency
     cr._ensure_sympy()
     with pytest.raises(SymbolicTranslationError, match="node type _UnknownNode"):
         cr._to_sympy(_UnknownNode(), {})
