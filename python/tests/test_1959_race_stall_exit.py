@@ -93,7 +93,9 @@ def _dense_qp(n, seed):
 def test_dense_qp_race_ends_its_lift_slice_on_the_stall_and_certifies(monkeypatch):
     """#1940's dense integer QP, n=15 seed 0. The lift slice's engine stalls with
     no incumbent; the slice must end there, and the un-lifted arm certifies the
-    same optimum as before."""
+    same optimum as before. The race is the Python route's, so that route is named
+    (``test_1940_lift_race.py`` has the default on this model)."""
+    monkeypatch.setenv("DISCOPT_SPATIAL_CRATE", "0")
     monkeypatch.delenv("DISCOPT_IPX_CHEAP_FIRST", raising=False)
     monkeypatch.delenv("DISCOPT_IPX_RACE", raising=False)
     slices = []

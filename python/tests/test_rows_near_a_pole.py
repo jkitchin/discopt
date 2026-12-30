@@ -3,7 +3,7 @@
 ``t == x + y + z`` holds within the tolerance at ``z = 2e-15, t = 1e-15``, and there
 ``z / t`` is 2. No point of the model has ``z > t``, yet every route certified such a point as
 the optimum of a model without a solution (performance-plan section 288). The same goes for a row
-inside a disjunction and for a model with a Python function in it (section 292), and the default
+inside a disjunction and for a model with a Python function in it (section 294), and the default
 route now proves that there is no solution.
 """
 

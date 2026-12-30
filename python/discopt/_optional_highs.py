@@ -20,11 +20,14 @@ aliases of it.
 from __future__ import annotations
 
 import importlib.util
+import logging
 import sys
 from types import ModuleType
 from typing import Any, Callable
 
 from discopt import _timing
+
+logger = logging.getLogger(__name__)
 
 HIGHS_EXTRA = "discopt[highs]"
 INSTALL_HINT = f"pip install '{HIGHS_EXTRA}'"
@@ -68,6 +71,104 @@ def require_highspy(feature: str = "this HiGHS-backed feature") -> ModuleType:
         raise missing_highs_error(feature) from err
     mod: ModuleType = highspy
     return mod
+
+
+# ---------------------------------------------------------------------------
+# A model HiGHS's MIP solver crashes on
+# ---------------------------------------------------------------------------
+#: HiGHS's default ``large_matrix_value``: its LP solver takes no entry this large.
+_LARGE_MATRIX_VALUE = 1e15
+#: Ratio of the largest to the smallest entry below which :func:`mip_refusal` does not look.
+#: Of 4,200 random models with 3e12 or less between their entries none crashed.
+_WIDE_MATRIX = 1e9
+#: Attribute on a ``highspy.Highs`` instance with the reason its last run was refused.
+_REFUSAL_ATTR = "_discopt_refusal"
+
+
+def mip_refusal(h: Any) -> str | None:
+    """Why the MIP solver of HiGHS must not get the model of ``h``, or ``None``.
+
+    HiGHS scales each row with a continuous column so that the largest of its continuous
+    entries is near 1 (``HPresolve::scaleMIP``, also without presolve). An entry of an integer
+    column can pass 1e15 by that. ``HighsLpRelaxation::loadModel`` does not look whether its LP
+    solver took the matrix, and the search goes on with an empty LP: highspy 1.16.1 then reads
+    past the end of its solution and ends the process (``HighsPrimalHeuristics::RENS``,
+    ``HighsLpRelaxation::removeWorkerSpecificRows``), or calls the model infeasible. No option
+    prevents it. Seven variables are enough, with entries of 1e9.
+
+    So the scaled matrix is looked at first: after a presolve on a copy, or as given where
+    presolve is off. A model whose entries are within ``_WIDE_MATRIX`` costs one pass over
+    them.
+    """
+    import numpy as np
+
+    hs = require_highspy("the check of a MIP matrix")
+    lp = h.getLp()
+    is_integer = np.array([t != hs.HighsVarType.kContinuous for t in lp.integrality_], dtype=bool)
+    if not is_integer.any():
+        return None
+    value = np.abs(np.asarray(lp.a_matrix_.value_, dtype=np.float64))
+    value = value[value > 0.0]
+    if not value.size or value.max() < _WIDE_MATRIX * value.min():
+        return None
+    if h.getOptionValue("presolve")[1] != "off":
+        probe = hs.Highs()
+        probe.passOptions(h.getOptions())
+        probe.setOptionValue("output_flag", False)
+        probe.passModel(h.getModel())
+        with _timing.charge("highs"):
+            probe.presolve()
+        value = np.abs(np.asarray(probe.getPresolvedLp().a_matrix_.value_, dtype=np.float64))
+        widest = float(value.max()) if value.size else 0.0
+    else:
+        widest = _widest_scaled_entry(lp.a_matrix_, is_integer, hs)
+    if widest < _LARGE_MATRIX_VALUE:
+        return None
+    return (
+        f"HiGHS would scale the matrix of this MIP to an entry of {widest:.3g}, which its LP "
+        f"solver refuses (from {_LARGE_MATRIX_VALUE:g}) and its MIP solver crashes on; bring the "
+        "coefficients of each constraint closer together"
+    )
+
+
+def _widest_scaled_entry(matrix: Any, is_integer: Any, hs: ModuleType) -> float:
+    """The largest entry of an integer column in ``matrix`` after ``HPresolve::scaleMIP``.
+
+    An entry of a continuous column ends near 1: its column is scaled after the rows."""
+    import numpy as np
+    import scipy.sparse as sp
+
+    form = sp.csc_matrix if matrix.format_ == hs.MatrixFormat.kColwise else sp.csr_matrix
+    start = np.asarray(matrix.start_, dtype=np.int64)
+    parts = (np.asarray(matrix.value_), np.asarray(matrix.index_, dtype=np.int64), start)
+    entries = form(parts, shape=(matrix.num_row_, matrix.num_col_)).tocoo()
+    size = np.abs(entries.data)
+    integer = is_integer[entries.col]
+    largest = np.zeros(matrix.num_row_)
+    np.maximum.at(largest, entries.row[~integer], size[~integer])
+    scale = np.ones(matrix.num_row_)
+    mixed = largest > 0.0
+    scale[mixed] = np.exp2(np.round(-np.log2(largest[mixed])))
+    scaled = (size * scale[entries.row])[integer]
+    return float(scaled.max()) if scaled.size else 0.0
+
+
+def _refused(h: Any) -> bool:
+    """Whether :func:`mip_refusal` stops the run of ``h``. ``h`` then has no answer at all,
+    not that of an earlier run."""
+    why = mip_refusal(h)
+    setattr(h, _REFUSAL_ATTR, why)
+    if why is None:
+        return False
+    logger.warning(why)
+    h.clearSolver()
+    return True
+
+
+def last_refusal(h: Any) -> str | None:
+    """Why the last run of ``h`` did not take place, or ``None`` if it did."""
+    why: str | None = getattr(h, _REFUSAL_ATTR, None)
+    return why
 
 
 # ---------------------------------------------------------------------------
@@ -127,7 +228,11 @@ def run_checked(h: Any) -> Any:
     Returns ``run``'s :class:`HighsStatus`.
 
     The run is charged to the ``highs`` timing bucket (#2766), like :func:`run_highs`.
+
+    ``kError`` without a run for a model of :func:`mip_refusal`.
     """
+    if _refused(h):
+        return require_highspy("a HiGHS run").HighsStatus.kError
     errors = getattr(h, _CALLBACK_ERRORS_ATTR, None)
     if errors is not None:
         errors.clear()
@@ -157,12 +262,15 @@ def run_checked(h: Any) -> Any:
 # ``test_2766_highs_time_charged.py`` fails on a bare call.
 
 
-def run_highs(h: Any) -> Any:
+def run_highs(h: Any, *, mip: bool = False) -> Any:
     """``h.run()`` charged to the ``highs`` timing bucket; returns its ``HighsStatus``.
 
     For a run that takes no Python callback. A run with a :func:`wrap_callback`
-    callback uses :func:`run_checked`, which is charged the same way.
+    callback uses :func:`run_checked`, which is charged the same way. ``mip=True`` for a model
+    with integer columns: a model of :func:`mip_refusal` gets ``kError`` without a run.
     """
+    if mip and _refused(h):
+        return require_highspy("a HiGHS run").HighsStatus.kError
     with _timing.charge("highs"):
         return h.run()
 

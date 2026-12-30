@@ -10,14 +10,13 @@ For each release, fill in:
 - `vX.Y.Z` -- the target version
 - `vA.B.C` -- the previous released version
 
-The next planned release is **`v0.17.0`** (minor bump on top of `v0.16.0`: new
-public API -- `estimate_parameters(method="trf")` (#2619) and black-box `dm.custom` least
-squares in `estimate` (#2609) -- changed defaults (the exact Boolean elimination route,
-#2642; SCIP's locks heuristic, #2643; projected hull rows, #2594; shared-service cuts,
-#2606; univariate tangent cuts in the native kernel, #2629; root FBBT before the primal
-phases, #2635; convexity-unknown continuous models on spatial B&B, #2604), the
-`pounce-solver>=0.22` dependency floor (#2623, #2640), and correctness fixes for false
-certificates and bounds (#2573, #2574, #2579, #2585, #2593, #2598, #2624, #2627, #2639)).
+The next planned release is **`v0.19.0`** (minor bump on top of `v0.18.0`: new
+public API -- `Model.solve(solver="rust")` and the `discopt-solver` crate (#2610), the
+debugger for it (#2933), the oximo backend (#2948), and complementarity without bounds on
+its sides (#2974) -- changed defaults (most models are solved by the Rust crate, #2610 and
+#2914), and correctness fixes for false certificates and bounds (#2927, #2942, #2943,
+#2973)). The `[Unreleased]` section of `CHANGELOG.md` has the full list.
+
 ---
 
 ## 1. Pre-flight

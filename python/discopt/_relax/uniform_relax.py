@@ -6771,6 +6771,7 @@ def build_uniform_relaxation(
     # finite floor is no reason to decline a route that regenerates rows per node.
     obj_bound_refusal: Optional[str] = None
     obj_box_lb = obj_offset
+    obj_box_size = abs(obj_offset)
     for j, coef in obj_lin.coeffs.items():
         edge = ctx.col_lb[j] if coef > 0 else ctx.col_ub[j]
         contrib = coef * edge
@@ -6781,6 +6782,7 @@ def build_uniform_relaxation(
             obj_box_lb = -math.inf
         else:
             obj_box_lb += contrib
+            obj_box_size += abs(contrib)
     if not math.isfinite(obj_box_lb):
         obj_bound_valid = False
         obj_bound_refusal = obj_bound_refusal or "inf_floor"
@@ -6881,7 +6883,10 @@ def build_uniform_relaxation(
     # stays finite even when a free non-cost column drives the clamped LP to a
     # spurious "unbounded"). The node solver falls back to it to report a sound
     # bound instead of declining. ``None`` when no finite floor exists.
-    milp._objective_floor = obj_box_lb if math.isfinite(obj_box_lb) else None
+    # Outward by twice the most that rounding can move a sum of these products. Only here: the
+    # tests above decide which rows the LP has, and they are no bounds.
+    _floor_rounding = (len(obj_lin.coeffs) + 1) * 2.0**-52 * obj_box_size
+    milp._objective_floor = obj_box_lb - _floor_rounding if math.isfinite(obj_box_lb) else None
     milp._objective_bound_refusal = obj_bound_refusal
     # Issue #694 anytime-build provenance (informational; the LP is sound either
     # way). ``_build_truncated`` is True when the constraint loop stopped early on

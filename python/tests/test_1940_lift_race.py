@@ -463,7 +463,11 @@ def _dense_qp(n, seed):
 def test_the_race_declines_a_lift_that_loses(monkeypatch):
     """The #1940 dense integer QP, n=15 seed 0: the spatial route certifies in
     ~3 s, the lift in ~25 s. The race must hand the answer to the un-lifted arm
-    and certify the same optimum."""
+    and certify the same optimum.
+
+    The race is the Python route's: by default the Rust solver takes the whole model
+    (0.5 s), so the route is named here."""
+    monkeypatch.setenv("DISCOPT_SPATIAL_CRATE", "0")
     monkeypatch.delenv("DISCOPT_IPX_CHEAP_FIRST", raising=False)
     monkeypatch.delenv("DISCOPT_IPX_RACE", raising=False)
     arms = []
@@ -480,3 +484,9 @@ def test_the_race_declines_a_lift_that_loses(monkeypatch):
     assert r.bound <= r.objective + 1e-6 * abs(r.objective)
     assert "unlifted" in arms, f"the un-lifted arm never ran: {arms}"
     assert not math.isnan(r.wall_time)
+
+    monkeypatch.delenv("DISCOPT_SPATIAL_CRATE")
+    r = _dense_qp(15, 0).solve(time_limit=60.0)
+    assert r.status == "optimal" and r.gap_certified
+    assert r.objective == pytest.approx(-1060.5575443498, rel=1e-6)
+    assert "discopt-solver" in r.algorithm_route

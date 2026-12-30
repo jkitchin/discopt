@@ -2965,6 +2965,17 @@ class MccormickLPRelaxer:
                         _abs = np.asarray(_abs, dtype=np.float64)
                         if _abs.shape[0] >= self._n_orig:
                             _out.rc_absum = _abs[: self._n_orig]
+        # The bound of the LP is rounded to the safe side, by more the worse its duals are, and
+        # can end below what the box alone proves, the bound of a round cut short above. Last:
+        # the marginals belong to the bound of their own LP.
+        _box = getattr(milp, "_objective_floor", None)
+        if (
+            _tuning().node_box_floor
+            and milp._objective_bound_valid
+            and _box is not None
+            and _box > bound
+        ):
+            _out.lower_bound = float(_box)
         return _out
 
     def _has_unbounded_nonlinear_col(self, milp) -> bool:
