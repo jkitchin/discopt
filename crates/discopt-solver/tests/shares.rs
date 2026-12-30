@@ -125,6 +125,128 @@ fn a_share_is_zero_where_its_variable_is() {
     assert_eq!(solve(0.6).status, SolveStatus::Infeasible);
 }
 
+/// No box next to the pole settles these: a point there misses a row by less than any
+/// tolerance. Over the shares there is nothing left of the pole.
+#[test]
+fn rows_through_the_pole_have_no_solution() {
+    type Rows = fn(&mut Model, &[Var]);
+    let unit = |lo: [f64; 3], rows: Rows| {
+        let mut m = Model::new();
+        let x: Vec<Var> = (lo.iter())
+            .map(|&lo| m.add_var(Continuous, lo, lo + 1.0).unwrap())
+            .collect();
+        rows(&mut m, &x);
+        m.set_objective(Minimize, x[0] + x[1] + x[2]).unwrap();
+        few_nodes(m)
+    };
+    let none: [([f64; 3], Rows); 7] = [
+        // z / t >= 2 with z <= t, and with x + z <= t.
+        ([0.0; 3], |m, x| {
+            m.add_constraint(2.0, x[0] / x[1], INF).unwrap();
+            m.add_constraint(-INF, x[0] - x[1], 0.0).unwrap();
+        }),
+        ([0.0; 3], |m, x| {
+            m.add_constraint(2.0, x[0] / x[1], INF).unwrap();
+            m.add_constraint(-INF, x[0] + x[2] - x[1], 0.0).unwrap();
+        }),
+        // By a power of the domain, with no lower end for the divisor.
+        ([0.0, -0.5, 0.0], |m, x| {
+            let body = x[0] * x[1].pow(-1.5) * x[1].pow(0.5);
+            m.add_constraint(2.0, body, INF).unwrap();
+            m.add_constraint(-INF, x[0] - x[1], 0.0).unwrap();
+        }),
+        // By logarithms.
+        ([0.0; 3], |m, x| {
+            m.add_constraint(1.0, x[0].log() - x[1].log(), INF).unwrap();
+            m.add_constraint(-INF, x[0] - x[1], 0.0).unwrap();
+        }),
+        // The pole is at 1/2, and the divisor may be below 0 throughout.
+        ([0.0, 0.5, 0.0], |m, x| {
+            m.add_constraint(2.0, x[0] / (x[1] - 0.5), INF).unwrap();
+            m.add_constraint(-INF, x[0] - x[1], -0.5).unwrap();
+        }),
+        ([0.0, 0.5, 0.0], |m, x| {
+            m.add_constraint(-INF, x[0] / (0.5 - x[1]), -2.0).unwrap();
+            m.add_constraint(-INF, x[0] - x[1], -0.5).unwrap();
+        }),
+        // A row between the terms of a sum.
+        ([0.0; 3], |m, x| {
+            m.add_constraint(0.6, x[0] / (x[0] + x[1]), INF).unwrap();
+            m.add_constraint(-INF, x[0] - x[1], 0.0).unwrap();
+        }),
+    ];
+    for (k, (lo, rows)) in none.into_iter().enumerate() {
+        let s = unit(lo, rows);
+        assert_eq!(s.status, SolveStatus::Infeasible, "{k}: {s:?}");
+    }
+    // The least value of x / t is 1 + (what the row leaves), at any t.
+    let mut m = Model::new();
+    let x = m.add_var(Continuous, 0.0, 1.0).unwrap();
+    let t = m.add_var(Continuous, 0.0, 1.0).unwrap();
+    m.add_constraint(-INF, x - 0.75 * t, 0.0).unwrap();
+    m.set_objective(Minimize, -x / t).unwrap();
+    let s = few_nodes(m);
+    assert_eq!(s.status, SolveStatus::Optimal, "{s:?}");
+    assert!((s.objective.unwrap() + 0.75).abs() < 1e-6, "{s:?}");
+}
+
+/// A row that a 0/1 variable turns off says nothing about the shares there.
+/// `x2 = 0` or `x1 + x2 / 2 = 1`, by a switch `b`. The rows get the shares `b / t` and
+/// `(b - 1) / t`, which no row ties to `b`. A bound that is of no use to the rows closed the second
+/// one at 0, and each point with `b = 0`, where it is `-1 / t`, was refused.
+#[test]
+fn a_share_that_no_row_defines_keeps_its_values() {
+    let mut m = Model::new();
+    let [x0, x1, x2] = [0; 3].map(|_| m.add_var(Continuous, 0.0, 1.0).unwrap());
+    let b = m.add_var(Integer, 0.0, 1.0).unwrap();
+    m.add_constraint(-INF, x2 - b, 0.0).unwrap();
+    m.add_constraint(-INF, 1.01 * b - x1 - 0.5 * x2, 0.01)
+        .unwrap();
+    m.add_constraint(-INF, x1 + 0.5 * x2, 1.0).unwrap();
+    let t = x0 + x1 + 0.5 * x2;
+    m.add_constraint(0.3, x0 / t.clone(), INF).unwrap();
+    let rest = 0.5 * x0 + x1 + 0.25 * x2;
+    m.set_objective(Minimize, rest - 3.0 * x0 / t.powf(0.5))
+        .unwrap();
+    let s = few_nodes(m);
+    assert_eq!(s.status, SolveStatus::Optimal, "{s:?}");
+    assert!((s.objective.unwrap() + 2.5).abs() < 1e-3, "{s:?}");
+}
+
+#[test]
+fn a_row_with_a_switch_holds_where_it_is_on() {
+    // One of `z <= t` and `2 z <= t`, by a quotient and by logarithms.
+    for logs in [false, true] {
+        let mut m = Model::new();
+        let z = m.add_var(Continuous, 0.0, 1.0).unwrap();
+        let t = m.add_var(Continuous, 0.0, 1.0).unwrap();
+        let b = m.add_var(Integer, 0.0, 1.0).unwrap();
+        m.add_constraint(-INF, z - t + b, 1.0).unwrap();
+        m.add_constraint(-INF, 2.0 * z - t - 2.0 * b, 0.0).unwrap();
+        let body = if logs { z.log() - t.log() } else { z / t };
+        m.add_constraint(if logs { 1.0 } else { 2.0 }, body, INF)
+            .unwrap();
+        m.set_objective(Minimize, z + t).unwrap();
+        let s = few_nodes(m);
+        assert_eq!(s.status, SolveStatus::Infeasible, "{logs}: {s:?}");
+    }
+    let solve = |cost: f64, off: f64| {
+        let mut m = Model::new();
+        let z = m.add_var(Continuous, 0.0, 1.0).unwrap();
+        let t = m.add_var(Continuous, 0.0, 1.0).unwrap();
+        let b = m.add_var(Integer, 0.0, off).unwrap();
+        m.add_constraint(2.0, z / t, INF).unwrap();
+        m.add_constraint(-INF, z - t - b, 0.0).unwrap();
+        m.set_objective(Minimize, cost * b - t).unwrap();
+        few_nodes(m)
+    };
+    assert_eq!(solve(1.0, 0.0).status, SolveStatus::Infeasible);
+    let s = solve(1.0, 1.0);
+    assert_eq!(s.status, SolveStatus::Optimal, "{s:?}");
+    // b = 1, z = 1, t = 1/2.
+    assert!((s.objective.unwrap() - 0.5).abs() < 1e-5, "{s:?}");
+}
+
 #[test]
 fn a_market_is_solved() {
     for (n, e) in [(4, 1.0), (4, 10.0 / 11.0), (3, 2.0 / 3.0)] {

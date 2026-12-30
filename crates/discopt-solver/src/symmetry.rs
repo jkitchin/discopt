@@ -114,15 +114,20 @@ fn opposite(sense: ConstraintSense) -> ConstraintSense {
 }
 
 /// `model` with its box halved once per independent change of sign.
-/// `None` when there is none, or `deadline` passes first.
-pub(crate) fn halved(model: &ModelRepr, deadline: Option<Instant>) -> Option<Halved> {
+/// `None` when there is none, or `deadline` passes first. The columns `loose` keep their sign
+/// ([`discopt_core::bnb::point_check::Completion::with_loose`]).
+pub(crate) fn halved(
+    model: &ModelRepr,
+    loose: &[usize],
+    deadline: Option<Instant>,
+) -> Option<Halved> {
     let n = model.n_vars;
     if n > MAX_VARS || model.variables.iter().any(|v| v.size != 1) {
         return None;
     }
     let free = |j: usize| {
         let v = &model.variables[j];
-        v.lb[0] == -v.ub[0] && v.ub[0] > 0.0
+        v.lb[0] == -v.ub[0] && v.ub[0] > 0.0 && !loose.contains(&j)
     };
     if !(0..n).any(free) {
         return None;
@@ -245,7 +250,7 @@ mod tests {
             }
         }
         m.set_objective(ObjectiveSense::Maximize, 1.0 * t).unwrap();
-        let h = halved(&repr(&m), None).expect("two flips");
+        let h = halved(&repr(&m), &[], None).expect("two flips");
         let sets: Vec<&Vec<usize>> = h.flips.iter().map(|f| &f.1).collect();
         assert_eq!(sets.len(), 2);
         assert!(sets.iter().all(|s| s.len() == 3), "{sets:?}");
@@ -267,7 +272,7 @@ mod tests {
         let now = Instant::now();
         assert!(split(&model, model.objective, &mut work).is_none());
         assert!(spent(work));
-        assert!(halved(&model, Some(now)).is_none());
+        assert!(halved(&model, &[], Some(now)).is_none());
     }
 
     /// The two sides of `|x + y| <= 1`, written either way round.
@@ -287,7 +292,11 @@ mod tests {
                 .unwrap();
             m.set_objective(ObjectiveSense::Minimize, x[0] * x[1])
                 .unwrap();
-            assert_eq!(halved(&repr(&m), None).is_some(), paired, "{turn} {side}");
+            assert_eq!(
+                halved(&repr(&m), &[], None).is_some(),
+                paired,
+                "{turn} {side}"
+            );
         }
     }
 
@@ -324,7 +333,7 @@ mod tests {
             m.add_constraint(low, row, high).unwrap();
             m.add_constraint(f64::NEG_INFINITY, other, 2.0).unwrap();
             let base = repr(&m);
-            let Some(h) = halved(&base, None) else {
+            let Some(h) = halved(&base, &[], None) else {
                 continue;
             };
             taken += 1;
@@ -369,7 +378,7 @@ mod tests {
             ..SolveOptions::default()
         };
         let base = repr(&m);
-        assert_eq!(halved(&base, None).unwrap().flips.len(), 1);
+        assert_eq!(halved(&base, &[], None).unwrap().flips.len(), 1);
         let s = crate::solve(&base, &opts).unwrap();
         assert_eq!(s.status, SolveStatus::Optimal);
         assert!((s.objective.unwrap() - 3.9).abs() < 1e-3, "{s:?}");

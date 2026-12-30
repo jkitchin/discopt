@@ -75,6 +75,7 @@ mod surrogate;
 mod symmetry;
 mod tables;
 mod tasks;
+mod through;
 mod valid;
 mod verdict;
 #[cfg(test)]
@@ -403,7 +404,7 @@ fn in_order(
     deadline: Option<Instant>,
     local: &mut PounceLocal,
 ) -> Result<Solution, BuildRefusal> {
-    let Some(own) = interchange::numbered(model, look_until).map(Arc::new) else {
+    let Some(own) = interchange::numbered(model, loose(opts), look_until).map(Arc::new) else {
         return proven.solve(opts, Some(local), deadline);
     };
     let Ok(Some(smaller)) = prove_convex_with(&own.model, opts.extra, look_until) else {
@@ -456,7 +457,7 @@ fn in_pattern_bounds(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution,
         .time_limit
         .and_then(|t| started.checked_add(clock::budget(t / 10)));
     let part = within("bounds from whole rows");
-    let tightened = pattern_bounds::tighten(model, deadline);
+    let tightened = pattern_bounds::tighten(model, loose(opts), deadline);
     drop(part);
     let found = match tightened {
         Ok(Some(found)) => found,
@@ -511,6 +512,11 @@ fn on_box(model: &ModelRepr, found: &PatternBounds, start: &mut Option<Vec<f64>>
     own
 }
 
+/// By [`discopt_core::bnb::point_check::Completion::loose`].
+fn loose(opts: &SolveOptions) -> &[usize] {
+    opts.completion.as_ref().map_or(&[], |c| c.loose())
+}
+
 /// The bounds [`pattern_bounds`] has for a model that propagation leaves with an open side,
 /// if they close one (#2925). A term over an open variable has no relaxation on that side,
 /// and one such side is enough to leave the root, and every node below it, without a bound.
@@ -527,11 +533,13 @@ fn closed_sides(model: &ModelRepr, opts: &SolveOptions) -> Option<PatternBounds>
         .map(|t| Instant::now() + clock::budget(t / 10));
     let (lo, hi) = root_box(model, deadline)?;
     let open = |v: f64| v.abs() >= 1e20; // the LP layer's infinity
-    if !lo.iter().chain(&hi).any(|&v| open(v)) {
+    let loose = loose(opts);
+    let counts = |j: usize, v: f64| open(v) && !loose.contains(&j);
+    if !(0..lo.len()).any(|j| counts(j, lo[j]) || counts(j, hi[j])) {
         return None;
     }
     // An expression this has no rule for is no news here: the search may have one.
-    let found = pattern_bounds::tighten(model, deadline).ok()??;
+    let found = pattern_bounds::tighten(model, loose, deadline).ok()??;
     let closed = (lo.iter().zip(&found.lo).chain(hi.iter().zip(&found.hi)))
         .filter(|(&was, &is)| open(was) && !open(is))
         .count();
@@ -1284,7 +1292,7 @@ fn spatial(
     let share = opts
         .time_limit
         .and_then(|t| started.checked_add(clock::budget(t / 10)));
-    let half = symmetry::halved(model, share);
+    let half = symmetry::halved(model, loose(&opts), share);
     let mut own = remaining(&opts, started);
     let Some(half) = half else {
         return solve_spatial_with(model, &own, Some(local));

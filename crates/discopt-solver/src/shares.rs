@@ -18,20 +18,27 @@
 //! outside the box the terms stay: they have a relaxation as they are. So does `x_i^2 / t`, which
 //! is convex. At `t = 0` the model as given has no value, so each of its points has shares.
 //!
+//! Any other divisor that is linear, 0 in the box and never below (or never above) has shares
+//! where linear rows go through its pole with what stands over it, and these rows hold for the
+//! shares too ([`crate::through`]). So do those of a sum. A sum of logarithms whose factors add up
+//! to 0, `ln z - ln t`, is one of shares likewise. The relative entropy `z ln(z / t)` stays: it is
+//! convex.
+//!
 //! `DISCOPT_SHARE_COLUMNS=0` leaves all of them as they are ([`enabled`]).
 
 use crate::logic::implied_bounds;
 use crate::model::{add_column, scaled, sum_of, VarData};
-use crate::poly::{exact, Poly};
+use crate::poly::exact;
 use crate::rewrite::moved;
+use crate::through::{plain, Line, Rows, Shares};
 use discopt_core::bnb::point_check::operands;
 use discopt_core::clock::Instant;
 use discopt_core::expr::{
-    BinOp, ConstraintRepr, ConstraintSense, ExprId, ExprNode, ModelRepr, UnOp, VarType,
+    BinOp, ConstraintRepr, ConstraintSense, ExprId, ExprNode, MathFunc, ModelRepr, UnOp, VarType,
 };
 use num_rational::BigRational;
-use num_traits::{One, Signed, ToPrimitive, Zero};
-use std::collections::HashMap;
+use num_traits::{One, Signed, Zero};
+use std::collections::{HashMap, HashSet};
 
 /// Most columns added to a model.
 const MOST: usize = 200;
@@ -52,8 +59,8 @@ pub(crate) fn enabled() -> bool {
     }
 }
 
-/// A sum with a pole at 0 in the box.
-#[derive(Clone, Debug, PartialEq)]
+/// A sum with a pole at 0 in the box, or another divisor with one.
+#[derive(Clone, Debug, Default)]
 struct Total {
     /// The variables of the sum with their coefficients.
     terms: Vec<(usize, f64)>,
@@ -62,7 +69,52 @@ struct Total {
     whole: f64,
     /// The variable that is the sum, where the model has one.
     column: Option<usize>,
+    /// The divisor, where it is not such a sum.
+    line: Option<Line>,
+    /// Whether `line` is minus what the model divides by.
+    minus: bool,
+    /// Its shares by the rows through the pole. Those of a sum have the terms first.
+    through: Shares,
 }
+
+impl Total {
+    fn same(&self, o: &Total) -> bool {
+        (&self.terms, self.whole, self.column) == (&o.terms, o.whole, o.column)
+            && (&self.line, self.minus) == (&o.line, o.minus)
+    }
+
+    /// The columns that it adds to a model.
+    fn added(&self) -> usize {
+        let shares = self.through.at.len().max(self.terms.len());
+        shares + usize::from(self.column.is_none())
+    }
+}
+
+/// `sum c_i ln(e_i)` in the objective (`root` 0) or a row, with `c_i` that add up to 0.
+struct Ratio {
+    root: usize,
+    /// What else is added up there.
+    rest: Vec<(f64, ExprId)>,
+    func: MathFunc,
+    /// `c_i` and `e_i`, but for the one that is the divisor.
+    parts: Vec<(f64, ExprId)>,
+    total: usize,
+}
+
+/// What [`as_shares`] makes of a model.
+pub(crate) struct Shared {
+    pub(crate) model: ModelRepr,
+    /// What each column after the given ones stands for, a node of the new arena, whose first
+    /// nodes are those of the given model.
+    pub(crate) stands: Vec<ExprId>,
+    /// By [`discopt_core::bnb::point_check::Completion::with_zeros`].
+    pub(crate) zeros: Vec<ShareZero>,
+    /// By [`discopt_core::bnb::point_check::Completion::with_loose`]: the shares without a row
+    /// `r t = x - c`.
+    pub(crate) loose: Vec<usize>,
+}
+
+type ShareZero = discopt_core::bnb::point_check::Zero;
 
 /// One factor of a product: a node, and whether it is divided by.
 type Factor = (ExprId, bool);
@@ -75,86 +127,30 @@ struct Columns {
     share: HashMap<usize, ExprId>,
 }
 
-/// `model` with the shares that it has a use for, and what each column after its own stands for,
-/// a node of the new arena, whose first nodes are those of `model`. `None` where nothing changes.
-pub(crate) fn as_shares(
-    model: &ModelRepr,
-    deadline: Option<Instant>,
-) -> Option<(ModelRepr, Vec<ExprId>)> {
+/// `model` with the shares that it has a use for. `None` where nothing changes.
+pub(crate) fn as_shares(model: &ModelRepr, deadline: Option<Instant>) -> Option<Shared> {
     if !enabled() || model.variables.iter().any(|v| v.size != 1) {
         return None;
     }
     let live = reached(model);
-    let mut poles: Vec<ExprId> = (0..model.arena.len())
+    let poles: Vec<(ExprId, bool)> = (0..model.arena.len())
         .filter(|&k| live[k])
         .filter_map(|k| pole(model, ExprId(k)))
         .collect();
-    poles.sort_by_key(|id| id.0);
-    poles.dedup();
-    if poles.is_empty() {
+    let logs = roots(model).any(|id| !logarithms(model, id).1.is_empty());
+    if poles.is_empty() && !logs {
         return None;
     }
     let bounds = implied_bounds(model, deadline);
-    // Each different sum once, and which of them a node is.
-    let mut totals: Vec<Total> = Vec::new();
-    let mut of: HashMap<usize, usize> = HashMap::new();
-    for id in poles {
-        let Some(t) = total(model, id, &bounds) else {
-            continue;
-        };
-        let at = totals.iter().position(|o| *o == t).unwrap_or_else(|| {
-            totals.push(t);
-            totals.len() - 1
-        });
-        of.insert(id.0, at);
-    }
-    let mut powers = vec![Vec::new(); totals.len()];
-    for k in (0..model.arena.len()).filter(|&k| live[k]) {
-        if let Some((base, p)) = power(model, ExprId(k)) {
-            if let Some(&t) = of.get(&base.0) {
-                powers[t].push(p);
-            }
-        }
-    }
-    let look = Look {
-        model,
-        totals,
-        of,
-        powers,
-    };
-    let mut used = vec![false; look.totals.len()];
-    for k in (0..model.arena.len()).filter(|&k| live[k]) {
-        for (t, _) in look.steps(ExprId(k)).unwrap_or_default() {
-            used[t] = true;
-        }
-    }
-    let added = |t: &Total| t.terms.len() + usize::from(t.column.is_none());
-    let more = (look.totals.iter().zip(&used)).filter(|(_, &u)| u);
-    if !used.contains(&true) || more.map(|(t, _)| added(t)).sum::<usize>() > MOST {
-        return None;
-    }
-    let mut out = model.clone();
-    let mut stands = Vec::new();
-    let columns: Vec<Option<Columns>> = (look.totals.iter().zip(&used))
-        .map(|(t, &u)| u.then(|| add(&mut out, t, &mut stands)))
-        .collect();
-    let mut at: Vec<ExprId> = (0..model.arena.len()).map(ExprId).collect();
-    for k in (0..model.arena.len()).filter(|&k| live[k]) {
-        if let Some(new) = look.written(ExprId(k), &columns, &at, &mut out) {
-            at[k] = new;
-            continue;
-        }
-        let node = model.arena.get(ExprId(k));
-        let moves = |id: &ExprId| at[id.0] != *id;
-        if operands(node).unwrap_or_default().iter().any(moves) {
-            at[k] = out.arena.add(moved(node.clone(), &at));
-        }
-    }
-    out.objective = at[model.objective.0];
-    for (new, old) in out.constraints.iter_mut().zip(&model.constraints) {
-        new.body = at[old.body.0];
-    }
-    Some((out, stands))
+    let rows = Rows::of(model, &bounds);
+    // The rows through a pole can bring in more columns than there may be.
+    let look = Look::of(model, &live, &poles, &bounds, Some(&rows));
+    look.or_else(|| Look::of(model, &live, &poles, &bounds, None))
+        .map(|l| l.shared(&live, &bounds))
+}
+
+fn roots(model: &ModelRepr) -> impl Iterator<Item = ExprId> + '_ {
+    std::iter::once(model.objective).chain(model.constraints.iter().map(|c| c.body))
 }
 
 /// The nodes that the objective and the rows read.
@@ -196,8 +192,10 @@ fn power(model: &ModelRepr, id: ExprId) -> Option<(ExprId, f64)> {
     }
 }
 
-/// What the node `id` divides by, without its power.
-fn pole(model: &ModelRepr, id: ExprId) -> Option<ExprId> {
+/// What the node `id` divides by, without its power, and whether that has a value for no
+/// number below 0.
+fn pole(model: &ModelRepr, id: ExprId) -> Option<(ExprId, bool)> {
+    let above = |p: f64| p.fract() != 0.0;
     if let ExprNode::BinaryOp {
         op: BinOp::Div,
         right,
@@ -205,34 +203,66 @@ fn pole(model: &ModelRepr, id: ExprId) -> Option<ExprId> {
     } = model.arena.get(id)
     {
         return Some(match power(model, *right) {
-            Some((base, p)) if p > 0.0 => base,
-            _ => *right,
+            Some((base, p)) if p > 0.0 => (base, above(p)),
+            _ => (*right, false),
         });
     }
-    power(model, id).filter(|(_, p)| *p < 0.0).map(|(b, _)| b)
+    let (base, p) = power(model, id).filter(|(_, p)| *p < 0.0)?;
+    Some((base, above(p)))
 }
 
 /// The variables and coefficients of the linear `id`, and its constant.
 fn linear(model: &ModelRepr, id: ExprId) -> Option<(Vec<(usize, BigRational)>, BigRational)> {
-    if !model.arena.is_linear(id) {
-        return None;
-    }
-    let plain = |j| Poly::line(j, BigRational::one(), BigRational::zero());
-    let (mut terms, mut constant) = (Vec::new(), BigRational::zero());
-    for (m, c) in Poly::of(model, id, &plain)?.0 {
-        match m.as_slice() {
-            [] => constant = c,
-            [(j, 1)] => terms.push((*j, c)),
-            _ => return None,
-        }
-    }
-    terms.sort_by_key(|(j, _)| *j);
-    Some((terms, constant))
+    Line::of(model, id).map(|l| (l.terms, l.constant))
 }
 
-/// `v` as a number, if it is one.
-fn plain(v: &BigRational) -> Option<f64> {
-    v.to_f64().filter(|&f| exact(f).as_ref() == Some(v))
+/// What `id` adds up, with its factors.
+fn addends(model: &ModelRepr, id: ExprId) -> Vec<(BigRational, ExprId)> {
+    let mut out = Vec::new();
+    let mut stack = vec![(BigRational::one(), id)];
+    while let Some((k, id)) = stack.pop() {
+        match model.arena.get(id) {
+            ExprNode::BinaryOp { op, left, right } => {
+                let by = |id: &ExprId| number(model, *id).and_then(exact);
+                match (op, by(left), by(right)) {
+                    (BinOp::Add, ..) => stack.extend([(k.clone(), *right), (k, *left)]),
+                    (BinOp::Sub, ..) => stack.extend([(-k.clone(), *right), (k, *left)]),
+                    (BinOp::Mul, Some(c), _) => stack.push((k * c, *right)),
+                    (BinOp::Mul, _, Some(c)) => stack.push((k * c, *left)),
+                    _ => out.push((k, id)),
+                }
+            }
+            ExprNode::UnaryOp {
+                op: UnOp::Neg,
+                operand,
+            } => stack.push((-k, *operand)),
+            ExprNode::SumOver { terms } => {
+                stack.extend(terms.iter().rev().map(|&t| (k.clone(), t)));
+            }
+            _ => out.push((k, id)),
+        }
+    }
+    out
+}
+
+/// What `id` adds up, and the logarithms in it by their places there, where they are two or
+/// more with linear arguments.
+type Logarithm = (usize, MathFunc, ExprId);
+fn logarithms(model: &ModelRepr, id: ExprId) -> (Vec<(BigRational, ExprId)>, Vec<Logarithm>) {
+    let all = addends(model, id);
+    let mut logs = Vec::new();
+    for (place, (_, id)) in all.iter().enumerate() {
+        if let ExprNode::FunctionCall { func, args } = model.arena.get(*id) {
+            let log = matches!(func, MathFunc::Log | MathFunc::Log2 | MathFunc::Log10);
+            if log && args.len() == 1 && model.arena.is_linear(args[0]) {
+                logs.push((place, *func, args[0]));
+            }
+        }
+    }
+    if logs.len() < 2 {
+        logs.clear();
+    }
+    (all, logs)
 }
 
 /// The sum that `id` is, if it has two terms or more, none of them negative and all 0 somewhere
@@ -267,6 +297,7 @@ fn total(model: &ModelRepr, id: ExprId, bounds: &[(f64, f64)]) -> Option<Total> 
                     terms: written(&rest)?,
                     whole: plain(&own.abs())?,
                     column: Some(t),
+                    ..Total::default()
                 })
             });
     }
@@ -277,8 +308,35 @@ fn total(model: &ModelRepr, id: ExprId, bounds: &[(f64, f64)]) -> Option<Total> 
     Some(Total {
         terms: written(&terms)?,
         whole: 1.0,
-        column: None,
+        ..Total::default()
     })
+}
+
+/// The divisor `id` that is no sum as of [`total`]. `above`: it has a value for no number below 0.
+fn divisor(model: &ModelRepr, id: ExprId, above: bool, rows: &Rows<'_>) -> Option<Total> {
+    let own = Line::of(model, id).filter(|l| !l.terms.is_empty())?;
+    for minus in [false, true] {
+        let line = match minus {
+            true => own.times(&-BigRational::one()),
+            false => own.clone(),
+        };
+        match rows.least(&line) {
+            Some(v) if v.is_positive() => return None,
+            Some(v) if v.is_zero() => {}
+            _ if above && !minus => {}
+            _ => continue,
+        }
+        plain(&line.constant)?;
+        let alone = line.constant.is_zero() && line.terms.len() == 1 && line.terms[0].1.is_one();
+        return Some(Total {
+            whole: 1.0,
+            column: alone.then(|| line.terms[0].0),
+            line: Some(line),
+            minus,
+            ..Total::default()
+        });
+    }
+    None
 }
 
 /// Whether a row is `terms >= r` or `terms == r` with `r > 0`, or a multiple of it.
@@ -341,9 +399,195 @@ struct Look<'a> {
     of: HashMap<usize, usize>,
     /// The powers of each sum that the model has.
     powers: Vec<Vec<f64>>,
+    /// The `z / t` of a `z ln(z / t)`.
+    entropies: HashSet<usize>,
+    ratios: Vec<Ratio>,
+    used: Vec<bool>,
 }
 
-impl Look<'_> {
+impl<'a> Look<'a> {
+    /// The sums of `model`, and with its `rows` the other divisors. `None` without any, or with
+    /// too many columns.
+    fn of(
+        model: &'a ModelRepr,
+        live: &[bool],
+        poles: &[(ExprId, bool)],
+        bounds: &[(f64, f64)],
+        rows: Option<&Rows<'_>>,
+    ) -> Option<Look<'a>> {
+        // Each different sum once, and which of them a node is.
+        let mut totals: Vec<Total> = Vec::new();
+        let mut of: HashMap<usize, usize> = HashMap::new();
+        let mut poles = poles.to_vec();
+        poles.sort_by_key(|(id, above)| (id.0, !above));
+        poles.dedup_by_key(|(id, _)| *id);
+        for (id, above) in poles {
+            let other = || divisor(model, id, above, rows?);
+            let Some(t) = total(model, id, bounds).or_else(other) else {
+                continue;
+            };
+            of.insert(id.0, known(&mut totals, t));
+        }
+        let mut look = Look {
+            model,
+            totals,
+            of,
+            powers: Vec::new(),
+            entropies: HashSet::new(),
+            ratios: Vec::new(),
+            used: Vec::new(),
+        };
+        if let Some(rows) = rows {
+            look.with_rows(live, rows);
+        }
+        look.powers = vec![Vec::new(); look.totals.len()];
+        look.used = vec![false; look.totals.len()];
+        let nodes = || (0..model.arena.len()).filter(|&k| live[k]).map(ExprId);
+        for id in nodes() {
+            if let Some((base, p)) = power(model, id) {
+                if let Some(&t) = look.of.get(&base.0) {
+                    look.powers[t].push(p);
+                }
+            }
+        }
+        for id in nodes() {
+            for (t, _) in look.steps(id).unwrap_or_default() {
+                look.used[t] = true;
+            }
+        }
+        for r in &look.ratios {
+            look.used[r.total] = true;
+        }
+        let used = look.totals.iter().zip(&look.used).filter(|(_, &u)| u);
+        let more = used.map(|(t, _)| t.added()).sum::<usize>();
+        (look.used.contains(&true) && more <= MOST).then_some(look)
+    }
+
+    /// Find the shares that the rows through each pole speak of.
+    fn with_rows(&mut self, live: &[bool], rows: &Rows<'_>) {
+        let model = self.model;
+        // What stands over each divisor.
+        let mut above: Vec<Vec<Line>> = vec![Vec::new(); self.totals.len()];
+        for id in (0..model.arena.len()).filter(|&k| live[k]).map(ExprId) {
+            let Some((_, parts)) = factors(model, id) else {
+                continue;
+            };
+            self.find_entropy(&parts);
+            let mut left: HashMap<usize, f64> = HashMap::new();
+            for (t, p) in parts.iter().filter_map(|&f| self.power(f)) {
+                *left.entry(t).or_default() += p;
+            }
+            for (t, _) in left
+                .into_iter()
+                .filter(|(t, p)| *p < 0.0 && self.is_other(*t))
+            {
+                let over = |f: &&Factor| !f.1 && self.of.get(&f.0 .0) != Some(&t);
+                let lines = parts
+                    .iter()
+                    .filter(over)
+                    .filter_map(|f| Line::of(model, f.0));
+                above[t].extend(lines.filter(|l| !l.terms.is_empty()));
+            }
+        }
+        for (root, id) in roots(model).enumerate() {
+            if let Some((ratio, t, lines)) = ratio(model, root, id, rows) {
+                let total = known(&mut self.totals, t);
+                above.resize(self.totals.len(), Vec::new());
+                above[total].extend(lines);
+                self.ratios.push(Ratio { total, ..ratio });
+            }
+        }
+        for (t, above) in self.totals.iter_mut().zip(above) {
+            let placed: Vec<usize> = t.terms.iter().map(|(j, _)| *j).collect();
+            let line = t.line.as_ref().filter(|_| t.column.is_none());
+            t.through = rows
+                .shares(t.column, line, &above, &placed)
+                .unwrap_or_default();
+        }
+        let totals = &self.totals;
+        self.ratios.retain(|r| {
+            let holds = |e: &ExprId| {
+                let through = &totals[r.total].through;
+                Line::of(model, *e).is_some_and(|l| through.holds(&l))
+            };
+            r.parts.iter().all(|(_, e)| holds(e))
+        });
+    }
+
+    /// Whether `t` is no sum of nonnegative terms.
+    fn is_other(&self, t: usize) -> bool {
+        self.totals[t].line.is_some()
+    }
+
+    /// Keep the quotient of a relative entropy among `parts`, the factors of a product.
+    fn find_entropy(&mut self, parts: &[Factor]) {
+        for (id, _) in parts.iter().filter(|f| !f.1) {
+            let ExprNode::FunctionCall { func, args } = self.model.arena.get(*id) else {
+                continue;
+            };
+            let log = matches!(func, MathFunc::Log | MathFunc::Log2 | MathFunc::Log10);
+            let Some((_, inner)) = args.first().and_then(|a| factors(self.model, *a)) else {
+                continue;
+            };
+            let line = |f: &Factor| Line::of(self.model, f.0).filter(|l| !l.terms.is_empty());
+            let over: Vec<Line> = inner.iter().filter(|f| !f.1).filter_map(line).collect();
+            let both = parts.iter().filter(|f| !f.1).filter_map(line);
+            if log && both.into_iter().any(|l| over.contains(&l)) {
+                self.entropies.insert(args[0].0);
+            }
+        }
+    }
+
+    /// The model over the shares.
+    fn shared(&self, live: &[bool], bounds: &[(f64, f64)]) -> Shared {
+        let model = self.model;
+        let mut out = Shared {
+            model: model.clone(),
+            stands: Vec::new(),
+            zeros: Vec::new(),
+            loose: Vec::new(),
+        };
+        let columns: Vec<Option<Columns>> = (self.totals.iter().zip(&self.used))
+            .map(|(t, &u)| u.then(|| add(&mut out, t, bounds)))
+            .collect();
+        let new = &mut out.model;
+        let mut at: Vec<ExprId> = (0..model.arena.len()).map(ExprId).collect();
+        for k in (0..model.arena.len()).filter(|&k| live[k]) {
+            if let Some(other) = self.written(ExprId(k), &columns, &at, new) {
+                at[k] = other;
+                continue;
+            }
+            let node = model.arena.get(ExprId(k));
+            let moves = |id: &ExprId| at[id.0] != *id;
+            if operands(node).unwrap_or_default().iter().any(moves) {
+                at[k] = new.arena.add(moved(node.clone(), &at));
+            }
+        }
+        new.objective = at[model.objective.0];
+        for (new, old) in new.constraints.iter_mut().zip(&model.constraints) {
+            new.body = at[old.body.0];
+        }
+        for r in &self.ratios {
+            let shares = columns[r.total].as_ref().expect("in use");
+            let mut terms = Vec::new();
+            for &(k, id) in &r.rest {
+                terms.push(scaled(&mut new.arena, k, at[id.0]));
+            }
+            for &(k, id) in &r.parts {
+                let args = vec![self.share(id, shares, new).expect("it holds")];
+                let func = r.func;
+                let log = new.arena.add(ExprNode::FunctionCall { func, args });
+                terms.push(scaled(&mut new.arena, k, log));
+            }
+            let body = sum_of(&mut new.arena, terms);
+            match r.root {
+                0 => new.objective = body,
+                k => new.constraints[k - 1].body = body,
+            }
+        }
+        out
+    }
+
     /// `p`, or the power of the sum `t` that the model has and that is `p` but for rounding:
     /// `-1.9090909090909092 + 1` is not its -0.9090909090909091, and each power has a column
     /// and a relaxation of its own.
@@ -363,8 +607,15 @@ impl Look<'_> {
         let (_, parts) = factors(self.model, id)?;
         let mut out: Vec<(usize, Factor)> = Vec::new();
         for t in 0..self.totals.len() {
+            if self.is_other(t) && self.entropies.contains(&id.0) {
+                continue;
+            }
             let powers = parts.iter().filter_map(|&f| self.power(f));
             let powers = powers.filter(|(own, _)| *own == t);
+            let whole = powers.clone().all(|(_, p)| p.fract() == 0.0);
+            if self.totals[t].minus && !whole {
+                continue;
+            }
             let mut left = powers.fold(0.0, |s, (_, p)| s + p);
             for &f in &parts {
                 if left >= 0.0 {
@@ -390,6 +641,10 @@ impl Look<'_> {
         if under || self.of.get(&id.0) == Some(&t) {
             return false;
         }
+        if self.is_other(t) {
+            let through = &self.totals[t].through;
+            return Line::of(self.model, id).is_some_and(|l| through.holds(&l));
+        }
         match self.model.arena.get(id) {
             ExprNode::Variable { index, .. } => own(*index),
             ExprNode::Constant(_) => false,
@@ -409,7 +664,10 @@ impl Look<'_> {
         at: &[ExprId],
         out: &mut ModelRepr,
     ) -> Option<ExprId> {
-        let own = |id: ExprId| columns[*self.of.get(&id.0)?].as_ref();
+        let own = |id: ExprId| {
+            let &t = self.of.get(&id.0)?;
+            columns[t].as_ref().filter(|_| !self.totals[t].minus)
+        };
         // A power of a sum, or a division by one, without a term of it.
         if let Some((base, _)) = power(self.model, id) {
             let left = own(base)?.total;
@@ -431,7 +689,7 @@ impl Look<'_> {
             let (op, left, right) = (BinOp::Div, at[left.0], own(right)?.total);
             return Some(out.arena.add(ExprNode::BinaryOp { op, left, right }));
         }
-        let (minus, parts) = factors(self.model, id)?;
+        let (mut minus, parts) = factors(self.model, id)?;
         // The power that is left of each sum that gives a share.
         let mut left: Vec<Option<f64>> = vec![None; self.totals.len()];
         for (t, _) in &steps {
@@ -443,6 +701,7 @@ impl Look<'_> {
                 above.push(self.share(f.0, columns[*t].as_ref()?, out)?);
             } else if let Some((t, p)) = self.power(f).filter(|(t, _)| left[*t].is_some()) {
                 left[t] = Some(left[t]? + p);
+                minus ^= self.totals[t].minus && p % 2.0 != 0.0;
             } else if f.1 {
                 below.push(at[f.0 .0]);
             } else {
@@ -489,8 +748,85 @@ impl Look<'_> {
     }
 }
 
-/// The columns and rows of `t`; `stands` gets what the columns stand for.
-fn add(out: &mut ModelRepr, t: &Total, stands: &mut Vec<ExprId>) -> Columns {
+/// The place of `t` in `totals`, where it is put if it is not there.
+fn known(totals: &mut Vec<Total>, t: Total) -> usize {
+    totals.iter().position(|o| o.same(&t)).unwrap_or_else(|| {
+        totals.push(t);
+        totals.len() - 1
+    })
+}
+
+/// The logarithms of `root`, whose body is `id`, that are some of shares, with their divisor
+/// and what stands over it.
+fn ratio(
+    model: &ModelRepr,
+    root: usize,
+    id: ExprId,
+    rows: &Rows<'_>,
+) -> Option<(Ratio, Total, Vec<Line>)> {
+    let (all, logs) = logarithms(model, id);
+    let zero = |of: &[Logarithm]| {
+        of.iter()
+            .map(|l| &all[l.0].0)
+            .sum::<BigRational>()
+            .is_zero()
+    };
+    let mut groups = Vec::new();
+    for (k, a) in logs.iter().enumerate() {
+        let own: Vec<Logarithm> = logs[k..].iter().filter(|b| b.1 == a.1).copied().collect();
+        if logs[..k].iter().all(|b| b.1 != a.1) && zero(&own) {
+            groups.push(own);
+        }
+        let other = |b: &&Logarithm| b.1 == a.1 && zero(&[*a, **b]);
+        groups.extend(logs[k + 1..].iter().filter(other).map(|b| vec![*a, *b]));
+    }
+    for group in groups {
+        for (at, &(_, func, base)) in group.iter().enumerate() {
+            let Some(t) = divisor(model, base, true, rows) else {
+                continue;
+            };
+            let others = || {
+                group
+                    .iter()
+                    .enumerate()
+                    .filter(|(k, _)| *k != at)
+                    .map(|(_, l)| l)
+            };
+            let above: Option<Vec<Line>> = others().map(|l| Line::of(model, l.2)).collect();
+            let above = above?;
+            let line = t.line.as_ref().filter(|_| t.column.is_none());
+            let Some(through) = rows.shares(t.column, line, &above, &[]) else {
+                continue;
+            };
+            if !above.iter().all(|l| through.holds(l)) {
+                continue;
+            }
+            let own = |place: usize| group.iter().any(|l| l.0 == place);
+            let rest = (all.iter().enumerate()).filter(|(k, _)| !own(*k));
+            let rest: Option<Vec<_>> = rest.map(|(_, (k, id))| Some((plain(k)?, *id))).collect();
+            let parts: Option<Vec<_>> =
+                others().map(|l| Some((plain(&all[l.0].0)?, l.2))).collect();
+            let ratio = Ratio {
+                root,
+                rest: rest?,
+                func,
+                parts: parts?,
+                total: 0,
+            };
+            return Some((ratio, t, above));
+        }
+    }
+    None
+}
+
+/// The columns and rows of `t`.
+fn add(shared: &mut Shared, t: &Total, bounds: &[(f64, f64)]) -> Columns {
+    let Shared {
+        model: out,
+        stands,
+        zeros,
+        loose,
+    } = shared;
     let node = |out: &mut ModelRepr, index: usize| {
         let (name, size, shape) = (out.variables[index].name.clone(), 1, vec![]);
         out.arena.add(ExprNode::Variable {
@@ -500,60 +836,114 @@ fn add(out: &mut ModelRepr, t: &Total, stands: &mut Vec<ExprId>) -> Columns {
             shape,
         })
     };
-    let column = |out: &mut ModelRepr, name: &str, upper: f64| {
+    let column = |out: &mut ModelRepr, name: &str, (lower, upper): (f64, f64)| {
         let v = VarData {
             kind: VarType::Continuous,
-            lower: 0.0,
+            lower,
             upper,
         };
         let name = format!("{name}_{}", out.variables.len());
         out.n_vars += 1;
         add_column(&mut out.arena, &mut out.variables, name, v)
     };
-    let row = |out: &mut ModelRepr, terms: Vec<ExprId>, rhs: f64, name: &str| {
+    let row = |out: &mut ModelRepr, terms: Vec<ExprId>, sense, rhs: f64, name: &str| {
         let body = sum_of(&mut out.arena, terms);
         out.constraints.push(ConstraintRepr {
             body,
-            sense: ConstraintSense::Eq,
+            sense,
             rhs,
             name: Some(name.into()),
         });
     };
-    let parts: Vec<ExprId> = t.terms.iter().map(|&(j, _)| node(out, j)).collect();
-    let weighed = |out: &mut ModelRepr, of: &[ExprId]| -> Vec<ExprId> {
-        let each = of.iter().zip(&t.terms);
+    let eq = ConstraintSense::Eq;
+    // The terms of a sum, or of another divisor.
+    let (base, constant): (Vec<(usize, f64)>, f64) = match &t.line {
+        None => (t.terms.clone(), 0.0),
+        Some(l) => {
+            let number = |v: &BigRational| plain(v).expect("by `divisor` and `Rows::shares`");
+            let terms = l.terms.iter().map(|(j, k)| (*j, number(k)));
+            (terms.collect(), number(&l.constant))
+        }
+    };
+    let weighed = |out: &mut ModelRepr, of: &[ExprId], by: &[(usize, f64)]| -> Vec<ExprId> {
+        let each = of.iter().zip(by);
         each.map(|(&id, &(_, k))| scaled(&mut out.arena, k, id))
             .collect()
     };
     let total = match t.column {
         Some(j) => node(out, j),
         None => {
-            let mut terms = weighed(out, &parts);
-            stands.push(sum_of(&mut out.arena, terms.clone()));
-            let total = column(out, "total", f64::INFINITY);
+            let parts: Vec<ExprId> = base.iter().map(|&(j, _)| node(out, j)).collect();
+            let mut terms = weighed(out, &parts, &base);
+            let mut whole = terms.clone();
+            if constant != 0.0 {
+                whole.push(out.arena.add(ExprNode::Constant(constant)));
+            }
+            stands.push(sum_of(&mut out.arena, whole));
+            let total = column(out, "total", (0.0, f64::INFINITY));
             terms.push(scaled(&mut out.arena, -1.0, total));
-            row(out, terms, 0.0, "total");
+            row(out, terms, eq, -constant, "total");
             total
         }
     };
     let mut shares = Vec::new();
-    for (&x, &(_, k)) in parts.iter().zip(&t.terms) {
-        let (op, left, right) = (BinOp::Div, x, total);
+    // A row `r t = x - c` for those that the model divides, and the rows below for all.
+    let mut place = |out: &mut ModelRepr, j: usize, c: f64, range: (f64, f64), linked: bool| {
+        let x = node(out, j);
+        let left = match c {
+            0.0 => x,
+            _ => {
+                let less = out.arena.add(ExprNode::Constant(-c));
+                sum_of(&mut out.arena, vec![x, less])
+            }
+        };
+        let (op, right) = (BinOp::Div, total);
         stands.push(out.arena.add(ExprNode::BinaryOp { op, left, right }));
-        let share = column(out, "share", (t.whole / k).next_up());
-        let (op, left) = (BinOp::Mul, share);
-        let product = out.arena.add(ExprNode::BinaryOp { op, left, right });
-        let minus = scaled(&mut out.arena, -1.0, x);
-        row(out, vec![product, minus], 0.0, "share");
+        zeros.push((j, c, out.variables.len()));
+        let share = column(out, "share", range);
+        if linked {
+            let (op, left) = (BinOp::Mul, share);
+            let product = out.arena.add(ExprNode::BinaryOp { op, left, right });
+            let minus = scaled(&mut out.arena, -1.0, x);
+            row(out, vec![product, minus], eq, -c, "share");
+        } else {
+            loose.push(out.variables.len() - 1);
+        }
         shares.push(share);
+    };
+    for &(j, k) in &t.terms {
+        place(out, j, 0.0, (0.0, (t.whole / k).next_up()), true);
     }
-    let terms = weighed(out, &shares);
-    row(out, terms, t.whole, "shares");
-    let share = (t.terms.iter().zip(shares)).map(|(&(j, _), s)| (j, s));
-    Columns {
-        total,
-        share: share.collect(),
+    let through = &t.through;
+    for (s, &(j, c)) in through.at.iter().enumerate().skip(t.terms.len()) {
+        place(out, j, c, through.range(s, bounds), s < through.linked);
     }
+    if !t.terms.is_empty() {
+        let terms = weighed(out, &shares, &t.terms);
+        row(out, terms, eq, t.whole, "shares");
+    }
+    for (terms, sense, side) in &through.rows {
+        // The row that makes the column the sum is there.
+        let all = terms.len() == t.terms.len() && terms.iter().all(|(s, _)| *s < t.terms.len());
+        if all && t.column.is_some() && *sense == eq && *side != 0.0 {
+            continue;
+        }
+        let of: Vec<ExprId> = terms.iter().map(|(s, _)| shares[*s]).collect();
+        let terms = weighed(out, &of, terms);
+        row(out, terms, *sense, *side, "shares");
+    }
+    let by = match through.at.is_empty() {
+        true => t.terms.iter().map(|(j, _)| *j).collect(),
+        false => through.at[..through.linked]
+            .iter()
+            .map(|(j, _)| *j)
+            .collect::<Vec<_>>(),
+    };
+    let mut share = HashMap::new();
+    for (j, s) in by.into_iter().zip(shares) {
+        share.entry(j).or_insert(s);
+    }
+    Columns { total, share }
 }
 
 #[cfg(test)]
@@ -588,7 +978,11 @@ mod tests {
 
     /// Each point of `before` with its shares is a point of `after`, with the same values.
     fn keeps_points(before: &ModelRepr, state: &mut u64) -> ModelRepr {
-        let (after, stands) = as_shares(before, None).expect("shares");
+        let Shared {
+            model: after,
+            stands,
+            ..
+        } = as_shares(before, None).expect("shares");
         assert_eq!(after.n_vars, before.n_vars + stands.len());
         let near = |a: f64, b: f64| (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.0);
         for _ in 0..200 {
@@ -628,7 +1022,7 @@ mod tests {
         let live = reached(m);
         (0..live.len())
             .filter(|&k| live[k])
-            .filter_map(|k| linear(m, pole(m, ExprId(k))?))
+            .filter_map(|k| linear(m, pole(m, ExprId(k))?.0))
             .any(|(terms, constant)| terms.len() > 1 && constant.is_zero())
     }
 
@@ -658,6 +1052,121 @@ mod tests {
         keeps_points(&model(3, INF, bodies[0]), &mut state);
     }
 
+    /// Random linear rows, integers and divisors: every point of a grid that is one of the
+    /// model, by arithmetic without rounding, keeps all rows and ranges over the shares and has
+    /// the same value.
+    #[test]
+    fn no_point_is_lost_to_a_row_through_the_pole() {
+        let mut state = 292;
+        let (mut with_rows, mut switched, mut logs, mut compared) = (0, 0, 0, 0u64);
+        for round in 0..400 {
+            let number = |state: &mut u64| [-2.0, -1.0, -0.5, 0.0, 0.5, 1.0, 2.0][dice(state, 7)];
+            let mut m = Model::new();
+            let mut ends = Vec::new();
+            for j in 0..4 {
+                let whole = j == 3 && dice(&mut state, 2) == 0;
+                let lo = match whole {
+                    true => -(dice(&mut state, 2) as f64),
+                    false => [0.0, 0.0, 0.5, -1.0][dice(&mut state, 4)],
+                };
+                let hi = lo + if whole { 1.0 } else { 2.0 };
+                let kind = if whole { VarType::Integer } else { Continuous };
+                ends.push((m.add_var(kind, lo, hi).unwrap(), lo, hi, whole));
+            }
+            let x: Vec<Var> = ends.iter().map(|e| e.0).collect();
+            let line = |by: &[f64]| {
+                (by.iter().zip(&x)).fold(Expr::from(0.0), |s, (&k, &x)| match k {
+                    0.0 => s,
+                    _ => s + k * x,
+                })
+            };
+            let at = |by: &[f64], p: &[f64]| by.iter().zip(p).map(|(k, x)| k * x).sum::<f64>();
+            // The pole is where the first column, or a sum, is at its least.
+            let corner: Vec<f64> = (ends.iter())
+                .map(|&(_, lo, hi, _)| if dice(&mut state, 3) == 0 { hi } else { lo })
+                .collect();
+            let mut base = vec![1.0, 0.0, 0.0, 0.0];
+            if dice(&mut state, 3) == 0 {
+                base[1] = number(&mut state);
+            }
+            let least: f64 = (base.iter().zip(&ends))
+                .map(|(k, e)| (k * e.1).min(k * e.2))
+                .sum();
+            let t = || line(&base) - least;
+            for _ in 0..1 + dice(&mut state, 3) {
+                let by: Vec<f64> = (0..4).map(|_| number(&mut state)).collect();
+                // Most of them go through a corner.
+                let mut side = at(&by, &corner);
+                side += [0.0, 0.0, 0.0, 0.5, -0.5][dice(&mut state, 5)];
+                let (lo, hi) = [(-INF, side), (side, INF), (side, side)][dice(&mut state, 3)];
+                m.add_constraint(lo, line(&by), hi).unwrap();
+            }
+            let mut over = vec![0.0, 0.0, 1.0, 0.0];
+            over[1 + 2 * dice(&mut state, 2)] = number(&mut state);
+            let shift = -at(&over, &corner);
+            let by_log = round % 3 == 0;
+            let body = match by_log {
+                true => (line(&over) + shift).log() - t().log() + x[1],
+                false => (line(&over) + shift) * t().pow(-1.0) + x[1],
+            };
+            m.set_objective(Minimize, body).unwrap();
+            let before = repr(&m);
+            let Some(Shared {
+                model: after,
+                stands,
+                ..
+            }) = as_shares(&before, None)
+            else {
+                continue;
+            };
+            with_rows += 1;
+            logs += usize::from(by_log);
+            switched += usize::from(ends[3].3 && stands.len() > 2);
+            let steps = |j: usize| if ends[j].3 { 2 } else { 9 };
+            let size = |j: usize| if ends[j].3 { 1.0 } else { 0.25 };
+            for k in 0..(0..4).map(steps).product::<usize>() {
+                let (mut k, mut p) = (k, Vec::new());
+                for j in 0..4 {
+                    p.push(ends[j].1 + size(j) * (k % steps(j)) as f64);
+                    k /= steps(j);
+                }
+                let value = before.evaluate_objective(&p);
+                let kept = |c: &ConstraintRepr| {
+                    let v = before.evaluate_expr(c.body, &p);
+                    match c.sense {
+                        ConstraintSense::Le => v <= c.rhs,
+                        ConstraintSense::Ge => v >= c.rhs,
+                        ConstraintSense::Eq => v == c.rhs,
+                    }
+                };
+                if !value.is_finite() || !before.constraints.iter().all(kept) {
+                    continue;
+                }
+                for &id in &stands {
+                    p.push(after.evaluate_expr(id, &p));
+                }
+                let near = |a: f64, b: f64| (a - b).abs() <= 1e-9 * a.abs().max(1.0);
+                let other = after.evaluate_objective(&p);
+                assert!(near(value, other), "{value} {other} at {p:?}: {before:?}");
+                for (v, &x) in after.variables.iter().zip(&p) {
+                    assert!(v.lb[0] <= x && x <= v.ub[0], "{x} of {v:?} at {p:?}");
+                }
+                for c in &after.constraints {
+                    let v = after.evaluate_expr(c.body, &p);
+                    let fine = match c.sense {
+                        ConstraintSense::Le => v <= c.rhs + 1e-9,
+                        ConstraintSense::Ge => v >= c.rhs - 1e-9,
+                        ConstraintSense::Eq => near(v, c.rhs),
+                    };
+                    assert!(fine, "{c:?} is {v} at {p:?}: {before:?}");
+                    compared += 1;
+                }
+            }
+        }
+        println!("{with_rows} models, {switched} switched, {logs} logs, {compared} rows");
+        assert!(with_rows > 60 && switched > 10 && logs > 10 && compared > 100_000);
+    }
+
     /// A variable that a row makes the sum gives its own column.
     #[test]
     fn a_sum_may_have_a_variable() {
@@ -674,7 +1183,11 @@ mod tests {
             m.set_objective(Minimize, x[0] / t + 3.0 * x[1] * t.pow(-1.5))
                 .unwrap();
             let before = repr(&m);
-            let (after, stands) = as_shares(&before, None).expect("shares");
+            let Shared {
+                model: after,
+                stands,
+                ..
+            } = as_shares(&before, None).expect("shares");
             assert_eq!(stands.len(), 2, "no column for the sum");
             assert_eq!(after.constraints.len(), before.constraints.len() + 3);
             if sign > 0.0 {
@@ -692,7 +1205,7 @@ mod tests {
             t().pow(-p) - x[0] * t().pow(-p - 1.0)
         });
         assert_ne!(-p - 1.0 + 1.0, -p);
-        let (after, _) = as_shares(&m, None).expect("shares");
+        let after = as_shares(&m, None).expect("shares").model;
         let live = reached(&after);
         let powers = (0..live.len()).filter(|&k| live[k]);
         let powers: Vec<f64> = powers
