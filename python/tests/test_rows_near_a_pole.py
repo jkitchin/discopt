@@ -319,6 +319,13 @@ def test_no_certificate_where_the_rows_cannot_be_judged_together(monkeypatch, wi
     m.subject_to(z / t >= 2)
     if logic:
         m.if_then(m.binary("b"), [z <= t])
+        # The root's LOA proposer (#2143) solves its NLP relaxation with its own options, not
+        # `pounce_options`: here it ran to POUNCE's 3,000-iteration default, 3.3-4.3 s of one
+        # solve, and the arm took 15.3 s of the 15 s budget on CI (#2996's run 52803758137).
+        # The point and its missing certificate come from the tree either way. Measured
+        # 2026-12-30 at load 85-100, 3 interleaved reps: CPU 7.1-9.6 s with the proposer,
+        # 4.2-4.9 s without; 3 nodes, a point, uncertified, the check unavailable in all six.
+        monkeypatch.setenv("DISCOPT_GDP_LOA_PROPOSER", "0")
     else:
         m.subject_to(z <= t)
     m.minimize(x + y)
@@ -326,7 +333,7 @@ def test_no_certificate_where_the_rows_cannot_be_judged_together(monkeypatch, wi
     # a point: on a loaded CI runner the logic arm stopped at 29-31 nodes with none. Its time
     # went to local solves of this infeasible model near its pole: three of 15 ran to POUNCE's
     # 3,000-iteration default (1.7-2.0 s each), and the node NLP's alternative starts. A work
-    # budget instead: a 300-iteration cap on each local solve, a node budget, and a
+    # budget instead: a 300-iteration cap on each local solve of the tree, a node budget, and a
     # deterministic search. Measured 2026-12-30 (load 8): every arm ends on its own at 3
     # nodes with a point, uncertified, the check unavailable; logic 3.0-3.3 s, without 0.9-1.1
     # s, 3 of 3 reps each way of missing the check. Unbudgeted it took 9-12.6 s (load 18-39).
