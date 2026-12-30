@@ -338,7 +338,9 @@ def test_local_infeasibility_is_local_infeasible_not_error():
     assert res.bound is None and not res.gap_certified
 
 
-@pytest.mark.parametrize("nlp_solver", ["ipm", "sparse_ipm", "ipopt"])
+# "ipm"/"sparse_ipm" are deprecated aliases of "pounce" and accepted with it
+# (test_ipm_alias_is_pounce.py).
+@pytest.mark.parametrize("nlp_solver", ["ipopt"])
 def test_other_nlp_solver_values_are_refused(nlp_solver):
     with pytest.raises(ValueError, match="nlp_solver"):
         _lp().solve(solver="pounce", nlp_solver=nlp_solver)
