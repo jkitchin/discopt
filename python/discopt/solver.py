@@ -29058,7 +29058,7 @@ def _resolve_nlp_solver_alias(nlp_solver: Any) -> Any:
         "named is retired, and it runs POUNCE (the pure-Rust Ipopt port), exactly as "
         "nlp_solver='pounce' does. Pass nlp_solver='pounce' (the default) instead.",
         FutureWarning,
-        skip_file_prefixes=(os.path.dirname(__file__),),
+        skip_file_prefixes=(os.path.dirname(__file__) + os.sep,),
     )
     return "pounce"
 
