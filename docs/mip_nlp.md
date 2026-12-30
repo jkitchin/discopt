@@ -437,8 +437,8 @@ rows.
 
 - `nlp_solver` controls fixed-integer NLP subproblems. POUNCE is the default
   backend, with cyipopt used where configured. The `"ipm"` selector is a
-  back-compat alias that resolves to POUNCE on this path; the pure-JAX IPM it
-  used to name has been retired.
+  deprecated alias of `"pounce"`, resolved with a `FutureWarning` where the solve
+  is entered; the pure-JAX IPM it used to name has been retired.
 - `milp_solver` controls MILP masters where a method exposes that option.
   The accepted values are `auto` (simplex-first, then POUNCE), `pounce`,
   `simplex`, `gurobi` and `highs`; anything else raises `ValueError`. `highs`

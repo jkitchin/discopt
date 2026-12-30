@@ -62,7 +62,7 @@ result = m.solve(
 - `crates/discopt-core/src/bnb/` - the searches: `spatial_solve.rs` (nonconvex), `convex_solve.rs` (convex MINLP), `milp_driver.rs` (MILP); `tree_manager.rs` is the tree of the Python search.
 - `python/discopt/solver.py` - `_crate_class_of` and `_crate_declines` decide what goes to the Rust solver; `solve_model` holds the older routes.
 - `python/discopt/solvers/nlp_ipopt.py`, `qp_pounce.py`, `lp_simplex.py` — NLP/QP/LP backends (the QP path is POUNCE-only and HiGHS-free, #359; the default per-node LP engine is the in-house Rust simplex).
-- `python/discopt/solvers/nlp_pounce.py`, `lp_pounce.py`, `qp_pounce.py` — the POUNCE NLP/LP/QP backends. The pure-JAX IPM modules (`_relax/ipm.py`, `lp_ipm.py`, `qp_ipm.py`) are retired; `nlp_solver="ipm"`/`"sparse_ipm"` are back-compat aliases that silently resolve to POUNCE.
+- `python/discopt/solvers/nlp_pounce.py`, `lp_pounce.py`, `qp_pounce.py` — the POUNCE NLP/LP/QP backends. The pure-JAX IPM modules (`_relax/ipm.py`, `lp_ipm.py`, `qp_ipm.py`) are retired; `nlp_solver="ipm"`/`"sparse_ipm"` are deprecated aliases of `"pounce"`: `Model.solve`/`solve_model` resolve them at entry with a `FutureWarning`, so they route exactly as `"pounce"` does.
 - `crates/discopt-core/src/presolve/` — Rust FBBT/OBBT/probing/simplify.
 
 ### Path selection
