@@ -4269,6 +4269,33 @@ mod tests {
         }
     }
 
+    /// The same in the whole search, at its first node. The local solver never has a point, so
+    /// this does not depend on what one finds on the machine at hand.
+    #[test]
+    fn a_pooling_model_is_solved_from_that_point() {
+        struct Never(usize);
+        impl LocalSolver for Never {
+            fn solve(&mut self, _: &[f64], _: &[f64], _: &[f64], _: Effort) -> Option<Vec<f64>> {
+                self.0 += 1;
+                None
+            }
+        }
+        let m = load("haverly");
+        let opts = SolveOptions {
+            max_nodes: 1,
+            ..SolveOptions::default()
+        };
+        let mut local = Never(0);
+        let s = solve_spatial_with(&m, &opts, Some(&mut local)).unwrap();
+        assert!(local.0 > 0);
+        let best = s.objective.unwrap();
+        assert!((best.abs() - 400.0).abs() < 1e-3, "{best}");
+        assert!(PointCheck::new(&m).unwrap().check(&s.x.unwrap()).is_ok());
+        // Without a local solver there is no such look, and the first node has no point.
+        let s = solve_spatial(&m, &opts).unwrap();
+        assert!(s.x.is_none(), "{:?}", s.objective);
+    }
+
     /// The first look is half as long as what went before it: 10 s after 20 of 40 here, for a
     /// solve that takes 8 more. A share of the time that is left would end it after 3.
     #[test]
