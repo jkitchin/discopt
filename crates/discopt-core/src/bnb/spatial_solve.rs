@@ -615,6 +615,10 @@ pub struct SolveOptions {
     /// Rows of the model stand for a condition where an integer switches them on, and points
     /// are judged by the condition ([`PointCheck::switched`]).
     pub switched: bool,
+    /// A point counts where the steps onto its rows bring it although they still gain
+    /// ([`PointCheck::on_the_way`]). For a search after one that ended on a point whose value
+    /// the move takes away (#2999).
+    pub on_the_way: bool,
     /// Columns that others determine. The spatial search judges its points with these at the
     /// values that this gives them. For [`Self::start`] and [`Self::finder`] too.
     pub completion: Option<Completion>,
@@ -760,6 +764,7 @@ impl Default for SolveOptions {
             trial: false,
             deterministic: false,
             switched: false,
+            on_the_way: false,
             completion: None,
             others_follow: false,
             extra: Extra::default(),
@@ -2967,7 +2972,9 @@ fn search_spatial(
     check_nesting(model)?;
     let refusal = |kind, detail| BuildRefusal { kind, detail };
     let check = PointCheck::new(model).map_err(|detail| refusal(RefusalKind::Function, detail))?;
-    let mut check = (check.switched(opts.switched)).completed(opts.completion.clone());
+    let mut check = (check.switched(opts.switched))
+        .on_the_way(opts.on_the_way)
+        .completed(opts.completion.clone());
     let start = opts.start.as_deref();
     if start.is_some_and(|s| s.len() != model.n_vars) {
         let detail = "the start has not one value per variable".into();

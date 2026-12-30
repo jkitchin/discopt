@@ -1562,18 +1562,39 @@ class TestComplementarity:
         # tolerance (1e-8 in the kernel, #2826), and x**2 == 0 held to eps leaves
         # |x| <= sqrt(eps), where the objective is 4 * sqrt(eps) lower. Three rows in a
         # chain hold it here (f == x**2, f <= 9 b, b == 0), so x**2 <= 3.2e-8.
-        # 5e-4 stands in for the default gap until #2999 is repaired, see the test below.
+        # A gap of 5e-4 holds that error, and the first search is enough. The default gap,
+        # which does not, is the test below.
         r = self._nonlinear_mpcc(5e-4)
         assert r.status == "optimal" and r.gap_certified
 
-    @pytest.mark.slow
-    @pytest.mark.xfail(strict=True, reason="#2999: the repair of the point outruns the bound")
     def test_nonlinear_mpcc_at_the_default_gap(self):
-        # The search closes to 9e-5 of 3.99964, a point that uses the tolerance of its rows.
-        # The repair of #1537 moves it to 4.0, and the bound of 3.99928 is 1.8e-4 below that,
-        # so the certificate is withdrawn. 0.18.0 proved it with a bound of 3.99978.
+        # #2999: the first search closes to 9e-5 of 3.99964, a point that uses the tolerance of
+        # its rows. The repair of #1537 moves it to 4.0, and the bound of 3.99928 is 1.8e-4
+        # below that, so the certificate was withdrawn. The search now goes on from the point
+        # on its rows.
         r = self._nonlinear_mpcc(1e-4)
         assert r.status == "optimal" and r.gap_certified
+        assert r.objective == pytest.approx(4.0, abs=1e-6)
+
+    @pytest.mark.parametrize("sense", ["minimize", "maximize"])
+    def test_the_same_rows_with_a_binary_at_the_default_gap(self, sense):
+        # #2999 by another entry: this one is proved convex, and has its own way to the solver.
+        m = dm.Model("rows")
+        x = m.continuous("x", lb=-3, ub=3)
+        y = m.continuous("y", lb=0, ub=3)
+        b = m.binary("b")
+        m.subject_to(x**2 <= 9 * b)
+        m.subject_to(y <= 3 * (1 - b))
+        cost = (x - 2) ** 2 + (y - 2) ** 2
+        if sense == "minimize":
+            m.minimize(cost)
+        else:
+            m.maximize(-cost)
+        r = m.solve(time_limit=30.0)
+        sign = 1.0 if sense == "minimize" else -1.0
+        assert r.status == "optimal" and r.gap_certified
+        assert sign * r.objective == pytest.approx(4.0, abs=1e-4)
+        assert 4.0 - 5e-4 <= sign * r.bound <= 4.0 + 1e-6
 
     @pytest.mark.usefixtures("no_shor_step")
     def test_disjunctive_encoding_explores_no_more_nodes_than_bilinear(self):
