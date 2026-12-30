@@ -282,7 +282,7 @@ def test_only_a_point_that_is_taken_steers():
 
 def _searched(name):
     """A model and its objective that takes the default solve 21 nodes. The one before it was
-    proved by its tightened box, without a node (performance-plan section 298): the commands of
+    proved by its tightened box, without a node (performance-plan section 299): the commands of
     these tests then reach no search."""
     m = do.Model(name)
     x = m.continuous("x", lb=0.1, ub=4.0)

@@ -25,7 +25,7 @@ const MAX_POWER: usize = 16;
 const MAX_ROWS: usize = 200;
 
 /// `DISCOPT_POLY_CUTS`: add the rows of [`add`] to the root relaxation. Default ON; `0` opts
-/// out, for a comparison (performance-plan section 299).
+/// out, for a comparison (performance-plan section 300).
 fn enabled() -> bool {
     static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *F.get_or_init(|| match std::env::var("DISCOPT_POLY_CUTS") {

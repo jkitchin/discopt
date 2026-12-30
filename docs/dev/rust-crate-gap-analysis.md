@@ -113,7 +113,7 @@ MINLPLib and, for `curvature` and `root_cuts`, 80 of its convex families. No pro
 
 | Option | Models proved, off to on | What changed |
 |---|---|---|
-| `pattern_bounds` | 21 to 21 of 46 | ball_mk4_05, _10 and _15 proven infeasible at once, open at 10 s without (without the option too since 2026-12-30, performance-plan section 299) |
+| `pattern_bounds` | 21 to 21 of 46 | ball_mk4_05, _10 and _15 proven infeasible at once, open at 10 s without (without the option too since 2026-12-30, performance-plan section 300) |
 | `curvature` | 21 to 21 of 46, 38 to 37 of 80 | nothing: no model of these needs it, and smallinvDAXr4b050-055 went from 8 s over the limit |
 | `root_cuts` | 21 to 21 of 46, 38 to 39 of 80 | hybriddynamic_varcc 859 to 651 nodes; on graph partitioning one model won, one lost, as in Python (§167) |
 | `log_space` | 21 to 22 of 46 | tln6 |

@@ -33542,7 +33542,7 @@ It takes milliseconds, and the point is poor: 31 to 96% from the reference.
 
 *Commands.* `discopt-solver <model>.nl time_limit=60 threads=1`; SCIP through `pyscipopt` 6.4.0 with `limits/gap=1e-4`. Prototypes and logs stay in the scratchpad.
 
-## 297. The slow tests that no CI lane runs: seventeen real failures (2026-12-30)
+## 298. The slow tests that no CI lane runs: seventeen real failures (2026-12-30)
 
 `slow and not correctness` runs in no lane of CI. On `main` (`91a3ce3fd`) 46 of its tests failed. 29 of them expect something that was changed on purpose. The other 17 were run on `main`, where 16 fail, and on 0.18.0, where 5 do. All pass now. Three of them were outdated after all (`test_1009`, whose budget of 0.05 s had become longer than its LP, a gap below what an MPCC in three rows can reach, and `ackley_2`, whose optimum is the first point tried). The others had five causes.
 
@@ -33569,7 +33569,7 @@ What differs in the tables is where the clock cut a solve, but for this. The swi
 
 *24 small models over open variables, 6 s:* 0.18.0 proves 18, `main` 15, and this 22. `divn` is open in all three. **A regression that stays:** `min z^3 - 4 z^2 - y` with `0 <= y <= z` was proved by 0.18.0 in 15 nodes and has no bound here. The floor of the polynomial takes `y` by its range, which is open; what it needs is `y <= z` inside the polynomial's floor.
 
-**Correction: the first version of `DISCOPT_OPEN_SIDE_TERMS` gave false certificates** (found in the review of [#2993](https://github.com/jkitchin/discopt/pull/2993), before the merge). `(c x)^4 e^(-(c x)^2)` is lifted as `c^4 w`, and `w` got the range of the whole product: too narrow by `c^4` where `c < 1`. `min -(0.1 x)^4 e^(-(0.1 x)^2)` was "optimal" at 0 instead of `-1/e`, because the search now begins with the bound of the box (section 298). `w` has the range of the product over what was taken out of it now, rounded outward.
+**Correction: the first version of `DISCOPT_OPEN_SIDE_TERMS` gave false certificates** (found in the review of [#2993](https://github.com/jkitchin/discopt/pull/2993), before the merge). `(c x)^4 e^(-(c x)^2)` is lifted as `c^4 w`, and `w` got the range of the whole product: too narrow by `c^4` where `c < 1`. `min -(0.1 x)^4 e^(-(0.1 x)^2)` was "optimal" at 0 instead of `-1/e`, because the search now begins with the bound of the box (section 299). `w` has the range of the product over what was taken out of it now, rounded outward.
 
 The panels could not see it. On the 59 of their models that have an exponential, the wrong line and the right one give the same bounds (3 nodes). The tests looked at the range of the whole product and not at the box of the column. What looks there now:
 
@@ -33585,7 +33585,7 @@ The panel of the switch alone, repeated with the correction (1,038 models below 
 
 **A row rewritten for its right-hand side (review of [#2978](https://github.com/jkitchin/discopt/pull/2978)).** The presolve now also rewrites a row whose constants lose digits only once the right-hand side is taken off. Counted on 700 random models of MINLPLib below 300 kB: of 34,085 rows 285 are rewritten for another reason and none for this one. So it costs nothing there.
 
-## 298. This branch against 0.18.0 on MINLPLib, and what 0.18.0 did better (2026-12-30)
+## 299. This branch against 0.18.0 on MINLPLib, and what 0.18.0 did better (2026-12-30)
 
 All 1,609 models through `Model.solve()`, 10 s, one thread each, 4 at a time and the two versions in turns (`5564e0364` with `main` merged, against the released wheel).
 
@@ -33621,15 +33621,15 @@ All 1,609 models through `Model.solve()`, 10 s, one thread each, 4 at a time and
 
 **The slow lanes on this branch (`3cbfd1a52`).** 65 of 2,089 slow tests fail. On `main` (`01b992112`) 53 of them fail too, for the same reasons: they assert that a Python route or one of its counters ran, or pin its node counts, and [#2968](https://github.com/jkitchin/discopt/pull/2968) removed those routes. None shows a wrong value or bound. 11 are time measurements and pass alone on this branch. One was caused by point 3: `test_1009` cuts the first LP and asserts that no bound comes of it, and the box now has one of 0. The products of that test have no lower bound of their own any more, so the assertion is unchanged and judges the LP alone.
 
-## 299. The proofs that only 0.18.0 had (2026-12-30)
+## 300. The proofs that only 0.18.0 had (2026-12-30)
 
-Section 298 left `alkylation` and `ex7_2_1` to 0.18.0. `ex7_2_1` is proved now, `alkylation` is not.
+Section 299 left `alkylation` and `ex7_2_1` to 0.18.0. `ex7_2_1` is proved now, `alkylation` is not.
 
 **1. The gap of a term of one argument goes to the columns with a width (`DISCOPT_UNI_WIDTH_SHARE`, default ON, `=0` opts out).** `spatial_score_pick` shared the gap of `f(a x + b y)` evenly between `x` and `y`. Where `x` has next to no width left the gap comes from `y`, and splitting `x` does not close it: seen in the debugger, on a model where `x` was split down to a width of 1e-9. Now each column gets the share that its width has in the argument, as held terms and products of forms have had since #2472. `ex6_2_6` takes 3,309 nodes, where 30,691 did not prove it.
 
 **2. Sweeps of the root tightening: 50 at most, not 4 (no switch).** A sweep is followed by another while it takes 10% off the widths. On `ex7_2_1` the first four took 30, 31, 42 and 47%, and then it was cut off. After 14 the model is proved without a branch. The share of the time still ends them.
 
-**3. Rows under a polynomial of one variable (`DISCOPT_POLY_CUTS`, default ON, `=0` opts out; `poly_cuts.rs`).** The regression of section 297, `min z^3 - 4 z^2 - y` with `0 <= y <= z`. The relaxation bounds each power alone, and `-4 z^2` has no bound over an open box. `q(z) >= s z + m` has one for each slope `s`, with `m` the least value of `q(z) - s z`, rounded down. At the slope where `q` meets its envelope the first LP proves the optimum.
+**3. Rows under a polynomial of one variable (`DISCOPT_POLY_CUTS`, default ON, `=0` opts out; `poly_cuts.rs`).** The regression of section 298, `min z^3 - 4 z^2 - y` with `0 <= y <= z`. The relaxation bounds each power alone, and `-4 z^2` has no bound over an open box. `q(z) >= s z + m` has one for each slope `s`, with `m` the least value of `q(z) - s z`, rounded down. At the slope where `q` meets its envelope the first LP proves the optimum.
 
 **4. A row that no integer point keeps, before the search (no switch).** `ball_mk4_05`, `_10` and `_15`: `pattern_bounds` had the proof, and the search on the box as it is did not ask for it. `refuted_on_integers` asks for it alone, for a twentieth of the limit at most, also where the model is proved convex.
 
@@ -33641,7 +33641,7 @@ Section 298 left `alkylation` and `ex7_2_1` to 0.18.0. `ex7_2_1` is proved now, 
 |---|---|---|
 | `ex7_2_1` | 71 nodes, 1.4 s | 1 node, 0.4 s |
 | `ex6_2_6` | 15,317 nodes, 3.9 s | 3,309 nodes, 2.0 s |
-| the polynomial of section 297 | 15 nodes, 1.2 s | 1 node, 0.1 s |
+| the polynomial of section 298 | 15 nodes, 1.2 s | 1 node, 0.1 s |
 | `ball_mk4_05`, `_10`, `_15` | no node, 0.1 s | no node, 0.1 s |
 | `alkylation` | 47 nodes, 0.9 s | open, 35,343 nodes |
 | `parallel` | 1,301 nodes, 10.0 s | open, 807 nodes |

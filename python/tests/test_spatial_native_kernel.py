@@ -98,7 +98,7 @@ def test_native_kernel_zero_time_limit_is_honest(build, of_box, opt):
     """#788: an already-expired budget stops before the root node and never returns
     a false ``optimal`` status. The untouched root frontier has the least value of the
     objective over the root box as its bound (``DISCOPT_BOX_FLOOR``, performance-plan
-    section 298): rigorous, if weak, and nothing better, since no LP was solved."""
+    section 299): rigorous, if weak, and nothing better, since no LP was solved."""
     res = solve_with_native_kernel(build(), time_limit_s=0.0)
     assert res is not None
     assert res["status"] == "time_limit"

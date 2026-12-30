@@ -2694,7 +2694,7 @@ pub fn work_time(work: u64) -> Duration {
 }
 
 /// `DISCOPT_UNI_WIDTH_SHARE`: [`SpatialTreeConfig::uni_width_share`] of the search. Default ON; `0` opts
-/// out, for a comparison (performance-plan section 299).
+/// out, for a comparison (performance-plan section 300).
 fn uni_width_share_enabled() -> bool {
     static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *F.get_or_init(|| match std::env::var("DISCOPT_UNI_WIDTH_SHARE") {
