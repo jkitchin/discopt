@@ -37,7 +37,7 @@ use crate::bnb::spatial_tree::{
     IncumbentPrice, Known, LnsHook, LnsHookCall, PlungeRule, PrimalHook, RegionFn,
     SpatialTreeConfig, TreeProgress, TreeStatus, WatchFn, NO_SIDE,
 };
-use crate::bnb::{relaxation_milp, slp};
+use crate::bnb::{relaxation_milp, sides, slp};
 use crate::caller_cuts::Asking;
 use crate::clock::{budget, is_deterministic, stage_end, Instant};
 use crate::debug::{self, within};
@@ -119,6 +119,10 @@ const HUNT_SHARE: f64 = 0.15;
 /// before the search is worth more: with this share a pooling model ended at 5,430 where the
 /// later looks alone gave 4,242 (#2981).
 const FIRST_SHARE: f64 = 0.1;
+/// And of [`LocalSearch::by_sides`], before that. The second is for its first point: on the
+/// largest pooling models that is one linear program of 2 s, with half of 30 s left.
+const SIDES_SHARE: f64 = 0.2;
+const SIDES_FIRST: f64 = 0.4;
 /// How long it goes on during the search, against the time since the last look for a point. Of
 /// nine large pooling models the same two had a point after 60 s with 1 as with this; the bounds
 /// were up to 0.4% looser than without any of it, and up to 0.2% with this.
@@ -1273,11 +1277,17 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
 
     /// Before the search: from the caller's `start`, if the model did not accept it as
     /// it is, and from the middle of the box. Returns the better internal value.
-    pub(super) fn open(&mut self, start: Option<&[f64]>, points: &mut Points) -> Option<f64> {
+    /// `spec` is the lifted model, for the first points that come from linear programs.
+    pub(super) fn open(
+        &mut self,
+        start: Option<&[f64]>,
+        spec: Option<&SpatialKernelSpec>,
+        points: &mut Points,
+    ) -> Option<f64> {
         let quick = self.quick_point(start, points);
         self.room = !self.pairs.is_empty();
         let given = start.and_then(|s| self.complete_start(s, points));
-        let first = self.first_point(points);
+        let first = self.first_point(spec, points);
         self.room = false;
         [quick, given, first].into_iter().flatten().reduce(f64::min)
     }
@@ -1650,6 +1660,23 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
             });
         }
         best
+    }
+
+    /// Before the search: no local solve has a point yet, so look for one by linear programs,
+    /// where the products of the model have two sides ([`sides::search`]).
+    fn by_sides(&mut self, spec: &SpatialKernelSpec, points: &mut Points) -> Option<f64> {
+        let mark = self.mark();
+        let left = (self.whole()).map(|whole| whole.saturating_sub(self.elapsed_at(mark.0)));
+        let share = |s: f64| left.map_or(HUNT_MAX, |left| HUNT_MAX.min(left.mul_f64(s)));
+        let time = share(SIDES_SHARE);
+        let ends = [share(SIDES_FIRST), time].map(|t| stage_end(mark.0 + t));
+        let over = || crate::clock::past(ends[1]) || self.since(mark) >= time;
+        let n = self.lo.len();
+        let mut judge = |x: &[f64]| points.offer(&x[..n]);
+        let found = sides::search(spec, &lp_options(), ends, &over, &mut judge);
+        self.spent += self.since(mark);
+        self.improvements += usize::from(found.is_some());
+        found
     }
 
     /// Before the search: the first local solve was stopped without a point, so go on with it.
@@ -2151,7 +2178,11 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
     }
 
     /// Before the search: solve with the integers free, then from that point.
-    fn first_point(&mut self, points: &mut Points) -> Option<f64> {
+    fn first_point(
+        &mut self,
+        spec: Option<&SpatialKernelSpec>,
+        points: &mut Points,
+    ) -> Option<f64> {
         let x0 = self.middle(0.0);
         if !self.integer.contains(&true) {
             let found = self.improve_near(&x0, false, None, points).map(|(v, _)| v);
@@ -2162,7 +2193,8 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
                 self.starts_within((&lo, &hi), end, self.few_starts(), points)
             });
             // These are short, and where one of them has a point the search can begin.
-            return found.or_else(|| self.first_turn(points));
+            return (found.or_else(|| self.by_sides(spec?, points)))
+                .or_else(|| self.first_turn(points));
         }
         let now = self.mark();
         let before = self.work();
@@ -2841,7 +2873,7 @@ pub fn first_point(
     if let Some(bounds) = bounds {
         let mut search = LocalSearch::new(model, local, bounds, deadline);
         search.limit = crate::clock::limit();
-        search.open(start, &mut points);
+        search.open(start, None, &mut points);
         if points.best.is_none() {
             search.hunt(&mut points);
         }
@@ -3002,7 +3034,8 @@ fn search_spatial(
     // The search before has looked where this would.
     if let Some(s) = search.as_mut().filter(|_| !goes_on) {
         let _part = within("first points");
-        let found = s.open(start.filter(|_| !accepted), &mut points.borrow_mut());
+        let start = start.filter(|_| !accepted);
+        let found = s.open(start, Some(&build.spec), &mut points.borrow_mut());
         incumbent = found.map_or(incumbent, |v| Some(incumbent.map_or(v, |h| h.min(v))));
     }
     let part = within("root tightening");
@@ -4202,11 +4235,37 @@ mod tests {
             let mut search = LocalSearch::new(&m, &mut solver, bounds, None);
             search.limit = crate::clock::limit();
             search.size = 30_000;
-            search.open(None, &mut points);
+            search.open(None, None, &mut points);
             assert_eq!(points.best.is_some(), found, "{need}");
             assert!(search.solver.resumed > 0, "{need}");
             // One that has not ended is kept for the search.
             assert_eq!(search.unfinished.is_none(), found, "{need}");
+        }
+    }
+
+    /// Where no local solve has a point before the search, linear programs find one of a model
+    /// whose products have two sides. A model with a point from them is not looked at.
+    #[test]
+    fn a_pooling_model_has_a_first_point_without_a_local_solve() {
+        let m = load("haverly");
+        let bounds = root_box(&m, None).unwrap();
+        let build = build_spatial_spec(&m, &bounds.0, &bounds.1, None).unwrap();
+        for (answer, spec, found) in [
+            (vec![1e6; m.n_vars], Some(&build.spec), Some(400.0)),
+            (vec![1e6; m.n_vars], None, None),
+            (vec![0.0; m.n_vars], Some(&build.spec), Some(0.0)),
+        ] {
+            let _determined = crate::clock::determine(true, Some(Duration::from_secs(600)));
+            let mut points = no_points(&m);
+            (points.sign, points.offset) = (build.sense_sign, build.offset);
+            let mut solver = Stoppable::new(1, answer, false);
+            let mut search = LocalSearch::new(&m, &mut solver, bounds.clone(), None);
+            search.limit = crate::clock::limit();
+            let value = search.open(None, spec, &mut points);
+            assert_eq!(value.is_some(), found.is_some());
+            let best = points.best.map(|p| p.objective.abs());
+            let near = |v: f64| (v - best.unwrap_or(f64::NAN)).abs() < 1e-3;
+            assert!(found.map_or(best.is_none(), near), "{best:?} {found:?}");
         }
     }
 
@@ -4301,7 +4360,7 @@ mod tests {
             let mut worker = Worker::new(20, Duration::from_millis(pause));
             let mut search = LocalSearch::new(&m, &mut worker, root_box(&m, None).unwrap(), None);
             search.size = size;
-            assert!(search.first_point(&mut points).is_none());
+            assert!(search.first_point(None, &mut points).is_none());
             worker.asked.len()
         };
         assert_eq!(run(0, 100), 1 + FEW_STARTS_ITERATIONS / 20);
@@ -4348,7 +4407,7 @@ mod tests {
                 first: None,
                 gap: (1e-4, 1e-6),
             };
-            search.first_point(&mut points);
+            search.first_point(None, &mut points);
             assert_eq!(worker.asked[0], first);
         }
     }
@@ -4543,7 +4602,7 @@ mod tests {
                 (Duration::ZERO, 0)
             );
             assert_eq!(search.calls, starts);
-            search.open(None, &mut points);
+            search.open(None, None, &mut points);
             // In the search a solve starts where it is told to.
             let last = search.solver.asked.len();
             search.improve_near(&[0.25, 0.5], false, None, &mut points);
