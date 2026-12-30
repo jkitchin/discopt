@@ -98,12 +98,15 @@ class TestLPBackendSeam:
         assert simplex_calls == [True]
         assert pounce_calls == []  # simplex succeeded; POUNCE never consulted
 
+    @pytest.mark.usefixtures("python_routes")
     def test_ipm_alias_routes_to_simplex(self, monkeypatch):
-        # The "ipm" back-compat alias still names the simplex route; since #1454
-        # that is also the default, so this pins the alias rather than a choice.
+        # The deprecated "ipm" alias is "pounce" (with a FutureWarning), whose Python LP
+        # route is simplex-first since #1454. Like the "pounce" tests here it needs
+        # ``python_routes``: the alias now reaches the crate exactly as "pounce" does.
         simplex_calls = _spy(monkeypatch, "_solve_lp_simplex")
         pounce_calls = _spy(monkeypatch, "_solve_lp_pounce")
-        res = _build_lp().solve(nlp_solver="ipm", time_limit=30)
+        with pytest.warns(FutureWarning, match="nlp_solver='ipm' is deprecated"):
+            res = _build_lp().solve(nlp_solver="ipm", time_limit=30)
         assert res.status == "optimal"
         assert abs(res.objective - 12.0) < 1e-5
         assert simplex_calls == [True]
@@ -127,12 +130,13 @@ class TestLPBackendSeam:
         assert abs(res.objective - 12.0) < 1e-5
         assert simplex_calls == [True]
 
+    @pytest.mark.usefixtures("python_routes")
     def test_fallback_to_pounce_when_simplex_unavailable(self, monkeypatch):
-        # In the simplex-first ("ipm") route, a missing simplex falls back to
-        # POUNCE (not the JAX IPM).
+        # In the simplex-first Python LP route, a missing simplex falls back to
+        # POUNCE (not the retired JAX IPM).
         monkeypatch.setattr(S, "_solve_lp_simplex", lambda *a, **k: None)
         pounce_calls = _spy(monkeypatch, "_solve_lp_pounce")
-        res = _build_lp().solve(nlp_solver="ipm", time_limit=30)
+        res = _build_lp().solve(nlp_solver="pounce", time_limit=30)
         assert res.status == "optimal"
         assert abs(res.objective - 12.0) < 1e-5
         assert pounce_calls == [True]
