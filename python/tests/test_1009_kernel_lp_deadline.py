@@ -32,6 +32,7 @@ from __future__ import annotations
 import time
 
 import discopt.modeling as dm
+import numpy as np
 import pytest
 from discopt._relax.spatial_producer import build_spatial_kernel_spec
 
@@ -160,8 +161,17 @@ def test_an_interrupted_node_lp_contributes_no_bound_and_no_fathom():
     The core's `an_interrupted_node_lp_is_undecided_never_fathomed` pins the same
     contract with a deadline that expired before pivot 0; this one cuts a real LP in
     flight, across the PyO3 boundary.
+
+    The products have no lower bound of their own, though their rows give them one. With
+    it the box alone says that their sum is at least 0, which the tree reports before any
+    LP (``DISCOPT_BOX_FLOOR``) and which would hide what a cut LP added.
     """
     spec = _spec(_dense_bilinear(_N_CUT))
+    lo = np.array(spec["global_lo"], dtype=np.float64)
+    lo[np.asarray(spec["c"]) > 0.0] = -1e20
+    spec["global_lo"] = lo
+    whole, _ = _solve(spec, time_limit_s=None, max_nodes=1)
+    assert whole["bound"] > float("-inf"), "the LP has no bound to lose"
     budget = 0.2 * min(_one_node_lp_cost(spec) for _ in range(3))
     res, wall = _solve(spec, time_limit_s=budget, max_nodes=10**9)
 
