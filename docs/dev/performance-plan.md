@@ -33486,7 +33486,7 @@ New are `gancns`, `rocket400` and `arki0010` at their references, `glider50`, `a
 
 **What is left.**
 
-- None of the 27 `pooling_spp*` models has a point after 30 s, in either build. A local solve of theirs does not end in that time; with turns twice as long `sppa0tp` and `sppa0pq` had one in one run and `sppa0pq` alone in another. These two have one after 60 s now. Section 296 has a cheaper way to a point.
+- None of the 27 `pooling_spp*` models has a point after 30 s, in either build. A local solve of theirs does not end in that time; with turns twice as long `sppa0tp` and `sppa0pq` had one in one run and `sppa0pq` alone in another. These two have one after 60 s now. Section 296 has a cheaper way to a point, and section 297 has it built: all 27 have one after 30 s.
 - The rows of the issue that follow from others are still in the model. Leaving them out for the local solves was not tried.
 - Models with integers begin a new local solve for each assignment, as before.
 
@@ -33496,7 +33496,7 @@ New are `gancns`, `rocket400` and `arki0010` at their references, `glider50`, `a
 
 ## 296. A first point of a pooling model by linear programs with the proportions held: measured, not built (2026-12-30, #2981)
 
-**Status: stopped before it was finished, for the release.** Nothing of it is in the code. An unfinished version in Rust ran, and has no tests and no panel. What is here is enough to begin again.
+**Status: finished in section 297.** This section is as it was when the work stopped, before it was finished: nothing of it was in the code then. An unfinished version in Rust ran, and has no tests and no panel. What is here is enough to begin again.
 
 **SCIP does not solve the 27 `pooling_spp*` models of MINLPLib either, but it has points where we have none.** SCIP 10.0.1 and `discopt-solver` (96212bc), 60 s, one thread, 4 at a time: neither proves one. MINLPLib has 24 of the 27 open for every solver.
 
@@ -33541,3 +33541,47 @@ It takes milliseconds, and the point is poor: 31 to 96% from the reference.
 4. Tests, the replay of section 295 (models it does not reach must not change), and the panel of 85 models there against `main`. Kill criterion: no more points on `pooling_spp*` at 30 s than `main`, or a point lost elsewhere.
 
 *Commands.* `discopt-solver <model>.nl time_limit=60 threads=1`; SCIP through `pyscipopt` 6.4.0 with `limits/gap=1e-4`. Prototypes and logs stay in the scratchpad.
+
+## 297. A first point of a pooling model by linear programs: built (2026-12-30, #2981)
+
+`bnb/sides.rs`, called by `LocalSearch::by_sides`. It is what section 296 describes, for a model without integers on which no local solve before the tree has a point.
+
+**The search.**
+
+1. *Two sides.* The columns that are multiplied are coloured so that the factors of each product differ. A ring of three has no colouring, and the search declines. In each component the side with more rows over its own columns alone comes first: the proportions, which sum to 1.
+2. *A first point.* The linear rows alone are solved, without the products. Then one side is held at that point, which leaves a linear program. If neither side gives a point the search ends there. This part has 40% of the time that is left, 10 s at most, and all of it together 20%.
+3. *Steps*, from the point of the relaxation on the whole box, or of the rows alone where that takes more than half the time. The products are at their tangents, in a trust region, with a penalty on what the rows miss. After each step the side is held again, and the best point is kept. It ends when eight steps together gain less than 1e-4.
+
+Every point is judged on the model like that of any heuristic, and no bound comes from it. Under `deterministic` its end is counted in work.
+
+**The 27 `pooling_spp*` models**, `discopt-solver`, 30 s, one thread, 4 at a time, the arms in turn. `main` is 85c04a9 (its solver is that of b3d9274); it ran in turn with the build before the last two changes below, which had 24 points, the same as now but on `b5tp`; the final one ran after it.
+
+| of 27 | `main` | now | SCIP 10.0.1 after **60** s (section 296) |
+|---|---|---|---|
+| with a point | 2 | 27 | 16 |
+| within 1% of the reference; 5%; 10% | 0; 0; 2 | 4; 7; 9 | 2; 4; 4 |
+
+- After 30 s it is ahead of SCIP after 60 s on 25 of the 27. SCIP is ahead on `a5pq` (0.7% for 9.9%) and, by 0.1%, on `b0pq`.
+- Of the 24 with a bound in both builds, 11 are tighter, 13 equal and none looser. The tree has a point to prune with, and 5,384 nodes in all for 3,033.
+- *Weak*: the nine `stp` models (3.8 to 88%), and the largest, on which there is time for one or two steps. An `stp` model has the products of its `pq` and of its `tp` form (658 on `a0stp`, 329 on each of the others), so the search holds the proportions of the sources and those of the products (62 and 54), which leaves little free.
+
+**What was tried on the way.**
+
+- *A cliff at 20% of the time for the first linear program.* The three `c3` models had no point with it, and one after 2 s with 22%. 13.6 of the 30 s are gone there before the search, and the engine gives its first attempt, with perturbed costs, half of what it is given (`cost_perturbed_warm_solve`): 1.5 s for a program of 1.9 s. So the first point has its own limit.
+- *Ending a search at a point that nearly keeps the rows* (steps as short as what is missing). It gave points on `tanks4` and two plants where neither side can be held. All of these have a better one from the local solve of section 295, so it is not in the code.
+- *Falsified: a trust region that is too wide.* The region left out columns whose slope was 0 at the first point, such as a proportion in a pool without flow. With all of them in it, 26 of 27 models end with the same value, and `b5tp` at 17.6% for 29.3%. The full region is what is in the code.
+- *A row of held columns alone* was handed to the presolve, which called it infeasible for the last digits of the held values. It is checked here, to 1e-6.
+
+**Through `Model.solve`**, 30 s, eight of the 27 (`a0stp`, `a5pq`, `a9tp`, `b0pq`, `b2pq`, `b2tp`, `c0tp`, `c3pq`): `main` has nothing on three and a point of value 0, with all flows 0, on five. Now seven have one with a profit, the same as above on four, and poorer on the larger ones because the analysis in Python comes first (4, 7 and 9 s of the time on `a5pq`, `a9tp` and `b2tp`). `c3pq` has none.
+
+**Elsewhere.** The models are the other 414 continuous nonconvex ones of MINLPLib.
+
+- 34 come to this search within 12 s. On 33 it has no point and costs up to 0.28 s (`truck`), and up to 0.01 s on 29, because there are no two sides or neither can be held. On `pooling_bental5stp` it has the optimum, -3,500, in 0.05 s. The others do not come to it: a local solve has a point first, or they are solved, or they are still in the root after 12 s.
+- 61 models at 30 s, the 51 others of section 295 on which `main` had no point after 12 s and the ones of the 34: 26 have a point for 24. New are `gancns` and `arki0010`, and `powerflow0057r` lost one. None of the three is due to this: over four more runs each, both builds have `gancns` and `arki0010` in some runs, and neither has `powerflow0057r` in any. No bound is past its reference but the one of `emfl050_5_5` in both builds (section 295).
+- Under `deterministic`, 361 models, a limit on the nodes and 10 s: 357 end with the same status, value, bound and nodes to the last digit. The other four ended by the clock beside a compiler, and are the same with 60 s and nothing beside them. So the rewriting of `slp.rs`, whose tangents this shares, changes nothing.
+
+*Tests.* `bnb/sides.rs`: the sides of two pools, a ring, every model of the repository with a side held is linear, Haverly's pooling problem at 400 and twice the same, and the best point is kept wherever a linear program has no answer or the time ends (52 ends; the first version lost it). `a_pooling_model_has_a_first_point_without_a_local_solve` (`spatial_solve.rs`) is for the call, and `a_pooling_model_is_solved_from_that_point` for the whole search at its first node. In both the local solver never has a point. A first version of the second was a generated model through `Model.solve`, and it went with the machine: a stopped local solve left a point of 200.9 on macOS (arm64), with a bound of 3,849, and this search was not reached.
+
+**What is left.** The `stp` models: with one of their two kinds of proportions held, the other follows from the flows, but not as a linear program of the model as it is. And a model that has a point from a local solve is not looked at, however poor the point is: of six generated ones with 8 to 12 pools at 120 s, two kept a first point at 6 and 7% of the bound that way, and so did a third on macOS at 5%. To look there as well would change the search of many more models, so it needs a panel of its own.
+
+*Commands.* `discopt-solver <model>.nl time_limit=30 threads=1`. Lists and logs stay in the scratchpad.

@@ -35,102 +35,164 @@ const EDGE: f64 = 1e-9;
 const INF: f64 = 1e20;
 
 /// `w = value + slopes (x - x0)`, the tangent of a term at `x0`.
-struct Tangent {
-    w: usize,
-    value: f64,
-    slopes: Vec<(usize, f64)>,
+pub(super) struct Tangent {
+    pub(super) w: usize,
+    pub(super) value: f64,
+    pub(super) slopes: Vec<(usize, f64)>,
+}
+
+/// A term by its place in its list.
+#[derive(Clone, Copy)]
+pub(super) enum Which {
+    Fixed(usize),
+    Product(usize),
+    Atom(usize),
+    Norm(usize),
+}
+
+impl Which {
+    pub(super) fn all(spec: &SpatialKernelSpec) -> impl Iterator<Item = Which> {
+        (0..spec.terms.len())
+            .map(Which::Fixed)
+            .chain((0..spec.blf_terms.len()).map(Which::Product))
+            .chain((0..spec.uni_terms.len()).map(Which::Atom))
+            .chain((0..spec.norm_terms.len()).map(Which::Norm))
+    }
+
+    /// The column of its value.
+    pub(super) fn column(self, spec: &SpatialKernelSpec) -> usize {
+        match self {
+            Which::Fixed(k) => spec.terms[k].aux_col(),
+            Which::Product(k) => spec.blf_terms[k].w,
+            Which::Atom(k) => spec.uni_terms[k].w,
+            Which::Norm(k) => spec.norm_terms[k].w,
+        }
+    }
+
+    /// The columns it is a function of.
+    pub(super) fn reads(self, spec: &SpatialKernelSpec) -> Vec<usize> {
+        match self {
+            Which::Fixed(k) => match spec.terms[k] {
+                EnvTerm::Bilinear { i, j, .. } => vec![i, j],
+                EnvTerm::Monomial { i: x, .. }
+                | EnvTerm::AffineSquare { j: x, .. }
+                | EnvTerm::Sqrt { x, .. }
+                | EnvTerm::AffinePow { x, .. }
+                | EnvTerm::AffineAbs { x, .. } => vec![x],
+            },
+            Which::Product(k) => {
+                let t = &spec.blf_terms[k];
+                t.a_cols.iter().chain(&t.b_cols).copied().collect()
+            }
+            Which::Atom(k) => spec.uni_terms[k].cols.clone(),
+            Which::Norm(k) => (spec.norm_terms[k].forms.iter())
+                .flat_map(|(cols, _, _)| cols.iter().copied())
+                .collect(),
+        }
+    }
+
+    /// Its tangent at `x`; `None` where it has no value or slope.
+    pub(super) fn tangent(self, spec: &SpatialKernelSpec, x: &[f64]) -> Option<Tangent> {
+        let form = |cols: &[usize], coeffs: &[f64], cst: f64| {
+            cst + cols.iter().zip(coeffs).map(|(&j, a)| a * x[j]).sum::<f64>()
+        };
+        let scaled = |cols: &[usize], coeffs: &[f64], by: f64| -> Vec<(usize, f64)> {
+            cols.iter().zip(coeffs).map(|(&j, a)| (j, a * by)).collect()
+        };
+        let t = match self {
+            Which::Fixed(k) => {
+                let (value, slopes) = fixed(&spec.terms[k], x);
+                Tangent {
+                    w: spec.terms[k].aux_col(),
+                    value,
+                    slopes,
+                }
+            }
+            Which::Product(k) => {
+                let t = &spec.blf_terms[k];
+                let a = form(&t.a_cols, &t.a_coeffs, t.a_const);
+                let b = form(&t.b_cols, &t.b_coeffs, t.b_const);
+                let mut slopes = scaled(&t.a_cols, &t.a_coeffs, b);
+                slopes.extend(scaled(&t.b_cols, &t.b_coeffs, a));
+                Tangent {
+                    w: t.w,
+                    value: a * b,
+                    slopes,
+                }
+            }
+            Which::Atom(k) => {
+                let t = &spec.uni_terms[k];
+                let at = t.arg(x);
+                // Beside the edge of its domain where it has no slope there.
+                let near = [at, at + EDGE, at - EDGE].map(|t_near| t.atom.fp(t_near));
+                let s = near.into_iter().find(|v| v.is_finite())?;
+                Tangent {
+                    w: t.w,
+                    value: t.true_value(x)?,
+                    slopes: scaled(&t.cols, &t.coeffs, s),
+                }
+            }
+            Which::Norm(k) => {
+                let t = &spec.norm_terms[k];
+                let value = t.true_value(x)?;
+                let mut slopes = Vec::new();
+                for (cols, coeffs, cst) in &t.forms {
+                    let by = form(cols, coeffs, *cst) / value.max(EDGE);
+                    slopes.extend(scaled(cols, coeffs, by));
+                }
+                Tangent {
+                    w: t.w,
+                    value,
+                    slopes,
+                }
+            }
+        };
+        let fine = t.value.is_finite() && t.slopes.iter().all(|s| s.1.is_finite());
+        fine.then_some(t)
+    }
+}
+
+/// The value and the slopes of a term of fixed width.
+fn fixed(t: &EnvTerm, x: &[f64]) -> (f64, Vec<(usize, f64)>) {
+    match *t {
+        EnvTerm::Bilinear { i, j, .. } => (x[i] * x[j], vec![(i, x[j]), (j, x[i])]),
+        EnvTerm::Monomial { i, p, .. } => {
+            (x[i].powi(p), vec![(i, f64::from(p) * x[i].powi(p - 1))])
+        }
+        EnvTerm::AffineSquare { j, coeff, cst, .. } => {
+            let t = coeff * x[j] + cst;
+            (t * t, vec![(j, 2.0 * t * coeff)])
+        }
+        EnvTerm::Sqrt {
+            x: j, coeff, cst, ..
+        } => {
+            let t = (coeff * x[j] + cst).max(0.0);
+            (t.sqrt(), vec![(j, 0.5 * coeff / t.max(EDGE).sqrt())])
+        }
+        EnvTerm::AffinePow {
+            x: j,
+            coeff,
+            cst,
+            p,
+            ..
+        } => {
+            let t = coeff * x[j] + cst;
+            let at = |t: f64| p * t.powf(p - 1.0);
+            let slope = if at(t).is_finite() { at(t) } else { at(EDGE) };
+            (t.powf(p), vec![(j, coeff * slope)])
+        }
+        EnvTerm::AffineAbs {
+            x: j, coeff, cst, ..
+        } => {
+            let t = coeff * x[j] + cst;
+            (t.abs(), vec![(j, if t < 0.0 { -coeff } else { coeff })])
+        }
+    }
 }
 
 /// The tangents of all terms at `x`; `None` where one has no value or slope.
 fn tangents(spec: &SpatialKernelSpec, x: &[f64]) -> Option<Vec<Tangent>> {
-    let mut all = Vec::new();
-    for t in &spec.terms {
-        let (value, slopes) = match *t {
-            EnvTerm::Bilinear { i, j, .. } => (x[i] * x[j], vec![(i, x[j]), (j, x[i])]),
-            EnvTerm::Monomial { i, p, .. } => {
-                (x[i].powi(p), vec![(i, f64::from(p) * x[i].powi(p - 1))])
-            }
-            EnvTerm::AffineSquare { j, coeff, cst, .. } => {
-                let t = coeff * x[j] + cst;
-                (t * t, vec![(j, 2.0 * t * coeff)])
-            }
-            EnvTerm::Sqrt {
-                x: j, coeff, cst, ..
-            } => {
-                let t = (coeff * x[j] + cst).max(0.0);
-                (t.sqrt(), vec![(j, 0.5 * coeff / t.max(EDGE).sqrt())])
-            }
-            EnvTerm::AffinePow {
-                x: j,
-                coeff,
-                cst,
-                p,
-                ..
-            } => {
-                let t = coeff * x[j] + cst;
-                let at = |t: f64| p * t.powf(p - 1.0);
-                let slope = if at(t).is_finite() { at(t) } else { at(EDGE) };
-                (t.powf(p), vec![(j, coeff * slope)])
-            }
-            EnvTerm::AffineAbs {
-                x: j, coeff, cst, ..
-            } => {
-                let t = coeff * x[j] + cst;
-                (t.abs(), vec![(j, if t < 0.0 { -coeff } else { coeff })])
-            }
-        };
-        all.push(Tangent {
-            w: t.aux_col(),
-            value,
-            slopes,
-        });
-    }
-    let form = |cols: &[usize], coeffs: &[f64], cst: f64| {
-        cst + cols.iter().zip(coeffs).map(|(&j, a)| a * x[j]).sum::<f64>()
-    };
-    let scaled = |cols: &[usize], coeffs: &[f64], by: f64| -> Vec<(usize, f64)> {
-        cols.iter().zip(coeffs).map(|(&j, a)| (j, a * by)).collect()
-    };
-    for t in &spec.blf_terms {
-        let a = form(&t.a_cols, &t.a_coeffs, t.a_const);
-        let b = form(&t.b_cols, &t.b_coeffs, t.b_const);
-        let mut slopes = scaled(&t.a_cols, &t.a_coeffs, b);
-        slopes.extend(scaled(&t.b_cols, &t.b_coeffs, a));
-        all.push(Tangent {
-            w: t.w,
-            value: a * b,
-            slopes,
-        });
-    }
-    for t in &spec.uni_terms {
-        let at = t.arg(x);
-        // Beside the edge of its domain where it has no slope there.
-        let near = [at, at + EDGE, at - EDGE].map(|t_near| t.atom.fp(t_near));
-        let s = near.into_iter().find(|v| v.is_finite())?;
-        all.push(Tangent {
-            w: t.w,
-            value: t.true_value(x)?,
-            slopes: scaled(&t.cols, &t.coeffs, s),
-        });
-    }
-    for t in &spec.norm_terms {
-        let value = t.true_value(x)?;
-        let mut slopes = Vec::new();
-        for (cols, coeffs, cst) in &t.forms {
-            slopes.extend(scaled(
-                cols,
-                coeffs,
-                form(cols, coeffs, *cst) / value.max(EDGE),
-            ));
-        }
-        all.push(Tangent {
-            w: t.w,
-            value,
-            slopes,
-        });
-    }
-    let fine = |t: &Tangent| t.value.is_finite() && t.slopes.iter().all(|s| s.1.is_finite());
-    all.iter().all(fine).then_some(all)
+    Which::all(spec).map(|t| t.tangent(spec, x)).collect()
 }
 
 /// The linear program of one step, and what it needs of the ones before.
