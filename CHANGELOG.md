@@ -51,8 +51,8 @@ The release procedure that produces these entries is documented in
   variables. In a `.nl` file it also reads complementarity constraints and SOS sets. Anything else is
   refused with a named reason. Every point it reports passed a check against the model itself. It accepts
   1,545 of the 1,546 MINLPLib models tried. Of the first 1,285 it could read it proved 546 in 5 to 10 s,
-  and 36 of 212 further ones in 6 s, none wrong. It needs Rust 1.89. The Python package has it and uses it for two classes of models
-  by default, or for any with `solver="rust"` (below).
+  and 36 of 212 further ones in 6 s, none wrong. It needs Rust 1.89. The Python package has it and uses it for most models
+    by default, or for any with `solver="rust"` (below).
   - *Three methods.* A linear model goes to the MILP engine. A model proven convex becomes a MILP that
     is refined with tangent cuts, as `Model.solve()` does. Any other goes to spatial branch and bound,
     with POUNCE, called directly from Rust, finding feasible points.
