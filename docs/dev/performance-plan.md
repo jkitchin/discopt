@@ -33567,7 +33567,7 @@ Every point is judged on the model like that of any heuristic, and no bound come
 
 **What was tried on the way.**
 
-- *A cliff at 20% of the time for the first linear program.* The three `c3` models had no point with it, and one after 2 s with 22%. Half of the 30 s are gone there before the search, and the engine gives its first attempt, with perturbed costs, half of what it is given (`cost_perturbed_warm_solve`): 1.5 s for a program of 1.9 s. So the first point has its own limit.
+- *A cliff at 20% of the time for the first linear program.* The three `c3` models had no point with it, and one after 2 s with 22%. 13.6 of the 30 s are gone there before the search, and the engine gives its first attempt, with perturbed costs, half of what it is given (`cost_perturbed_warm_solve`): 1.5 s for a program of 1.9 s. So the first point has its own limit.
 - *Ending a search at a point that nearly keeps the rows* (steps as short as what is missing). It gave points on `tanks4` and two plants where neither side can be held. All of these have a better one from the local solve of section 295, so it is not in the code.
 - *Falsified: a trust region that is too wide.* The region left out columns whose slope was 0 at the first point, such as a proportion in a pool without flow. With all of them in it, 26 of 27 models end with the same value, and `b5tp` at 17.6% for 29.3%. The full region is what is in the code.
 - *A row of held columns alone* was handed to the presolve, which called it infeasible for the last digits of the held values. It is checked here, to 1e-6.
