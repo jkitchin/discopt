@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -246,6 +247,40 @@ def test_a_wrong_model_is_said_and_a_crash_is_survived(server):
         server.start(path="a.nl", source="b")
     with pytest.raises(SessionError):
         sessions.seconds(float("nan"))
+
+
+def test_a_session_that_died_has_its_last_words(server, monkeypatch):
+    """Two threads read the child. The one of its answers said that it had died before the other
+    one had read why, so ``stderr_tail`` had the exit code alone now and then."""
+    keep = sessions._Session._keep_log
+
+    def late(self):
+        self._process.wait()
+        time.sleep(0.5)
+        keep(self)
+
+    monkeypatch.setattr(sessions._Session, "_keep_log", late)
+    words = "import os, sys; sys.stderr.write('last words\\n'); sys.stderr.flush(); os._exit(7)"
+    dead = server.start(source=words)
+    assert dead["state"] == "died"
+    said = dead["stderr_tail"].splitlines()
+    assert "last words" in said and "code 7" in said[-1], said
+
+
+@pytest.mark.skipif(os.name != "posix", reason="needs the program sleep")
+def test_a_process_left_behind_does_not_hold_up_the_news(server, monkeypatch):
+    """What the child started has its stderr too, and may run on."""
+    monkeypatch.setattr(sessions, "STARTUP_S", 30.0)  # by then ``start`` answers anyway
+    left = (
+        "import os, subprocess, sys\n"
+        "p = subprocess.Popen(['sleep', '100'], stdin=subprocess.DEVNULL)\n"
+        "print(p.pid, file=sys.stderr, flush=True)\n"
+        "os._exit(7)"
+    )
+    dead = server.start(source=left)
+    assert dead["state"] == "died" and "code 7" in dead["stderr_tail"], dead
+    pid = next(int(line) for line in dead["stderr_tail"].splitlines() if line.isdigit())
+    os.kill(pid, signal.SIGKILL)
 
 
 def test_there_is_a_limit_on_sessions(server, monkeypatch):
