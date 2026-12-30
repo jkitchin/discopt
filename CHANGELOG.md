@@ -259,6 +259,11 @@ The release procedure that produces these entries is documented in
   - The time limit holds in more of the set-up: the look for a proof of convexity (up to 68 s with a limit of 10), the check of a point
     near a pole (35 s on `elec200`), two rules of the presolve (`arki0021`, 58 s), and the clean-up of the final point, which took 115 s
     on `parabol_p`.
+  - Models that only 0.18.0 proved in 10 s are proved again: `ex7_2_1`, `ex6_2_6`, `ball_mk4_05`, `_10` and `_15`, and
+    `min z**3 - 4*z**2 - y` with `0 <= y <= z`. The search now splits the variable of a sum that the gap comes from
+    (`DISCOPT_UNI_WIDTH_SHARE=0` gives the old choice), bounds a polynomial of one variable as a whole (`DISCOPT_POLY_CUTS=0`),
+    tightens the root as long as that pays, and asks first whether a row can hold on integers. `alkylation`, `parallel` and
+    `pooling_bental5stp` are still not proved within 10 s, where 0.18.0 proves them.
 - **Objectives over variables without bounds.** Since the Rust solver is the default, `min x*exp(x) + cos(y) + z**3 - z**2`
   over free `x` and `y` ran to its limit without a bound, and so did many objectives that add an exponential, a sine or a logarithm to a
   polynomial. `x**k * exp(a*x + b)` now has its exact range, and the polynomial's least value counts beside the other terms. Of 24

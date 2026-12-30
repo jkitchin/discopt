@@ -38,7 +38,7 @@ use crate::bnb::spatial_tree::{
     IncumbentPrice, Known, LnsHook, LnsHookCall, PlungeRule, PrimalHook, RegionFn,
     SpatialTreeConfig, TreeProgress, TreeStatus, WatchFn, NO_SIDE,
 };
-use crate::bnb::{relaxation_milp, slp};
+use crate::bnb::{poly_cuts, relaxation_milp, slp};
 use crate::caller_cuts::Asking;
 use crate::clock::{budget, is_deterministic, stage_end, Instant};
 use crate::debug::{self, within};
@@ -2515,6 +2515,16 @@ pub fn work_time(work: u64) -> Duration {
     Duration::from_nanos(work.saturating_mul(1_000_000_000 / SECOND))
 }
 
+/// `DISCOPT_UNI_WIDTH_SHARE`: [`SpatialTreeConfig::uni_width_share`] of the search. Default ON; `0` opts
+/// out, for a comparison (performance-plan section 297).
+fn uni_width_share_enabled() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| match std::env::var("DISCOPT_UNI_WIDTH_SHARE") {
+        Err(_) => true,
+        Ok(v) => super::spatial_build::not_zero("DISCOPT_UNI_WIDTH_SHARE", &v),
+    })
+}
+
 /// Rounds of tangent cuts on the Euclidean norms per node.
 pub const NORM_CUT_ROUNDS: usize = 5;
 
@@ -2538,6 +2548,7 @@ pub fn default_tree_config(spec: &SpatialKernelSpec) -> SpatialTreeConfig {
         mip_cut_rounds_root: 40,
         int_fix_probe: true,
         spatial_score: true,
+        uni_width_share: uni_width_share_enabled(),
         spatial_pscost_weight: 0.9,
         spatial_midpull: 0.75,
         no_side: NO_SIDE,
@@ -2854,6 +2865,11 @@ fn search_spatial(
         incumbent = found.map_or(incumbent, |v| Some(incumbent.map_or(v, |h| h.min(v))));
     }
     let part = within("root tightening");
+    let meet = |spec: &mut SpatialKernelSpec| {
+        let best = points.borrow().best.as_ref().map(|p| p.x.clone());
+        poly_cuts::add(spec, &best.unwrap_or_else(|| box_centre(&lo, &hi)));
+    };
+    meet(&mut build.spec);
     let limit = Instant::now() + tightening_time(deadline);
     let work = is_deterministic().then(tightening_work);
     // No point of the box is worth more: the tree says so before its first LP.
@@ -2869,6 +2885,7 @@ fn search_spatial(
             if (tight.sense_sign, tight.offset) == (sign, offset) {
                 attach_form_row_ranges(&mut tight.spec);
                 tight.spec.zeros = zeros.to_vec();
+                meet(&mut tight.spec);
                 build = tight;
             }
         }

@@ -238,6 +238,22 @@ def test_solve_restores_the_box_and_agrees(monkeypatch, flag):
         assert r.objective == pytest.approx(70.0, abs=1e-3)
 
 
+@pytest.mark.parametrize("proved", [False, True])
+def test_a_model_proved_convex_is_left_alone(monkeypatch, proved):
+    """The look before the crate writes rows as cones, which the quick one here does not:
+    its answer stands (59 bounds of MINLPLib ``ndcc12persp`` were closed for nothing)."""
+    import discopt.solver as solver
+
+    def look(*_args, on_convex=None, **_kwargs):
+        if proved:
+            on_convex()
+
+    monkeypatch.setattr(solver, "_solve_by_crate", look)
+    before = ofb.OPEN_FACTOR_STATS["calls"]
+    _switch_cost_model().solve(time_limit=60, max_nodes=1)
+    assert (ofb.OPEN_FACTOR_STATS["calls"] - before == 0) == proved
+
+
 def test_flag_refuses_garbage(monkeypatch):
     monkeypatch.setenv("DISCOPT_OPEN_FACTOR_BOUNDS", "maybe")
     with pytest.raises(ValueError, match="DISCOPT_OPEN_FACTOR_BOUNDS"):

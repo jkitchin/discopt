@@ -33497,3 +33497,46 @@ All 1,609 models through `Model.solve()`, 10 s, one thread each, 4 at a time and
 **Tests that had stopped testing.** The debugger tests of `test_debug_adversarial.py` ran on a model that the first version of point 3 proved without a node. Two failed; the two on `hint` and `inject` still passed, and reached no search. All now use a model of 21 nodes, and those two assert that they were at a node. With it the trace of a maximization showed that its helper took the values for those of a minimization, which nine equal digits had hidden.
 
 **The slow lanes on this branch (`3cbfd1a52`).** 65 of 2,089 slow tests fail. On `main` (`01b992112`) 53 of them fail too, for the same reasons: they assert that a Python route or one of its counters ran, or pin its node counts, and [#2968](https://github.com/jkitchin/discopt/pull/2968) removed those routes. None shows a wrong value or bound. 11 are time measurements and pass alone on this branch. One was caused by point 3: `test_1009` cuts the first LP and asserts that no bound comes of it, and the box now has one of 0. The products of that test have no lower bound of their own any more, so the assertion is unchanged and judges the LP alone.
+
+## 297. The proofs that only 0.18.0 had (2026-12-30)
+
+Section 296 left `alkylation` and `ex7_2_1` to 0.18.0. `ex7_2_1` is proved now, `alkylation` is not.
+
+**1. The gap of a term of one argument goes to the columns with a width (`DISCOPT_UNI_WIDTH_SHARE`, default ON, `=0` opts out).** `spatial_score_pick` shared the gap of `f(a x + b y)` evenly between `x` and `y`. Where `x` has next to no width left the gap comes from `y`, and splitting `x` does not close it: seen in the debugger, on a model where `x` was split down to a width of 1e-9. Now each column gets the share that its width has in the argument, as held terms and products of forms have had since #2472. `ex6_2_6` takes 3,309 nodes, where 30,691 did not prove it.
+
+**2. Sweeps of the root tightening: 50 at most, not 4 (no switch).** A sweep is followed by another while it takes 10% off the widths. On `ex7_2_1` the first four took 30, 31, 42 and 47%, and then it was cut off. After 14 the model is proved without a branch. The share of the time still ends them.
+
+**3. Rows under a polynomial of one variable (`DISCOPT_POLY_CUTS`, default ON, `=0` opts out; `poly_cuts.rs`).** The regression of section 295, `min z^3 - 4 z^2 - y` with `0 <= y <= z`. The relaxation bounds each power alone, and `-4 z^2` has no bound over an open box. `q(z) >= s z + m` has one for each slope `s`, with `m` the least value of `q(z) - s z`, rounded down. At the slope where `q` meets its envelope the first LP proves the optimum.
+
+**4. A row that no integer point keeps, before the search (no switch).** `ball_mk4_05`, `_10` and `_15`: `pattern_bounds` had the proof, and the search on the box as it is did not ask for it. `refuted_on_integers` asks for it alone, for a twentieth of the limit at most, also where the model is proved convex.
+
+**5. A model proved convex keeps its open columns (Python).** `close_open_factors` leaves convex models alone, but its own quick look does not write rows as cones. On `ndcc12persp` it closed 59 bounds in 1 s, and the search was another one than in 0.18.0. It is not asked now where the look before the crate has proved convexity.
+
+*Through `Model.solve()`, 10 s, one run each. All were open on this branch before:*
+
+| | 0.18.0 | now |
+|---|---|---|
+| `ex7_2_1` | 71 nodes, 1.4 s | 1 node, 0.4 s |
+| `ex6_2_6` | 15,317 nodes, 3.9 s | 3,309 nodes, 2.0 s |
+| the polynomial of section 295 | 15 nodes, 1.2 s | 1 node, 0.1 s |
+| `ball_mk4_05`, `_10`, `_15` | no node, 0.1 s | no node, 0.1 s |
+| `alkylation` | 47 nodes, 0.9 s | open, 35,343 nodes |
+| `parallel` | 1,301 nodes, 10.0 s | open, 807 nodes |
+| `pooling_bental5stp` | 1,314 nodes, 5.4 s | open |
+
+*Panel*, points 1 to 4 together against the committed state (`165aa2deb`), 374 other models of the spatial search through the command, 5 s, one thread, `deterministic=1`, the two builds in turns, three at a time on four cores (load 3.4 to 4):
+
+| | proved | nodes and time on the 203 that both prove | with a point |
+|---|---|---|---|
+| before | 205 | 101,308 and 193.6 s | 346 |
+| after | 204 | 98,832 and 190.3 s | 346 |
+
+Won is `sfacloc2_2_90`, lost are `csched1` and `pooling_adhya4stp`, all three in the last 0.25 s of the limit; the two lost ones take the same nodes in both builds. Of the models that stay open in both, the gap is better on 14 and worse on 8. No value is past its reference (345 checks). The panel ran on the models as the files have them; through `Model.solve()` only the models above and `ex1243` and `ex1244` were run.
+
+*Falsified: gaps in the units of the model's rows.* `|w - f(x)|` is added up over lifted columns `w` that are liters in one row and dollars in the next. Weighing each gap by what it moves in the rows that read its column, through at most eight nested columns, and leaving out columns with less than 1% of the largest gap, proves `alkylation` in 319 nodes, and nothing else tried does. It is harmful elsewhere. On 16 models of a market with a leader and followers (`shares.rs`, `market(n, e)`, at most 200 nodes each) it takes 1,091 nodes against 662, one of them 1,500 without a proof against 85, and `a_market_is_solved` fails. `ex1233` and `hhfair` had a worse bound in each run (`ex1233` at 20 s: 144,450 against 154,141, best point 155,011). The parts apart: without the nesting `alkylation` is not proved, without the 1% it takes 943 nodes, and neither helps the markets. On 374 models it was level, 199 proved with and without. Removed, with its switch.
+
+*Tried and left out.* Undercover for a model without integers (the cover fixed at a node's LP point, the rest one LP): no point on any of 8 models, four of them pooling, because the values of the cover do not go together. A second round of local starts at half of the time: a point in 1 of 6 runs of `pooling_bental5stp`.
+
+*Still open.* `alkylation`: see above. `parallel`: 0.18.0 proves it in 9.5 to 10 s, here it takes 11.1 s with a limit above that. `pooling_bental5stp`: the bound is the optimum from the first LP on, and a point needs a local solve of about 1,000 iterations, since the model has more rows than free variables. That is 2 to 3 s, the most a call may take, so the command proves it in 6 to 9 s and `Model.solve()` at 10 s does not (`deterministic=True` does, in 5 to 7 s). `ndcc12persp` takes 15 s in both versions. The 57 models with a point only in 0.18.0 at 10 s were not looked at again.
+
+**Tests that lost their search.** Five tests use a model for its long search or for its missing bound, and the search is short now or has a bound: `root_cuts_change_no_answer`, the one on edited spatial models, one on the debugger, and two of `test_1278_cut_callback.py`. No answer was wrong in any. They have harder models or more cases now, and every count that they ask for is as high as it was or higher.

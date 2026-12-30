@@ -291,6 +291,82 @@ fn an_open_side_that_never_pays_is_closed() {
     assert!((plain - own).abs() < 1e-3, "{plain} {own}");
 }
 
+/// `sum (100 x^2 - 98 x) - 4 (x0 x1 + x2 x3 + ..) <= side` over integers: each pair is -49 at
+/// `(0.5, 0.5)`, and never negative on integers.
+fn pairs(n: usize, side: f64) -> Model {
+    let mut m = Model::new();
+    let x: Vec<Var> = (0..n)
+        .map(|_| m.add_var(Integer, -100.0, INF).unwrap())
+        .collect();
+    let squares = sum(x.iter().map(|&x| 100.0 * x.pow(2.0) - 98.0 * x));
+    let cross = sum(x.chunks(2).map(|p| 4.0 * p[0] * p[1]));
+    m.add_constraint(-INF, squares - cross, side).unwrap();
+    m.set_objective(ObjectiveSense::Minimize, sum(x.iter().map(|&x| 1.0 * x)))
+        .unwrap();
+    m
+}
+
+/// A row that no integer point keeps is seen without a search, which would have to refute
+/// every corner around the middle.
+#[test]
+fn a_row_without_an_integer_point_needs_no_search() {
+    let none = pairs(30, -1.0).solve().unwrap();
+    assert_eq!((none.status, none.nodes), (SolveStatus::Infeasible, 0));
+    // The row is convex, and the search for convex models asks for the same proof first.
+    let alone = crate::solve_if_convex(&repr(&pairs(30, -1.0)), &Default::default(), None);
+    let alone = alone.unwrap().expect("a convex model");
+    assert_eq!((alone.status, alone.nodes), (SolveStatus::Infeasible, 0));
+    // Every point with all its pairs at (0, 0) or (1, 1) keeps this one.
+    let some = pairs(6, 0.0).solve().unwrap();
+    assert_eq!(some.status, SolveStatus::Optimal);
+    assert!(some.objective.unwrap().abs() < 1e-6, "{some:?}");
+}
+
+/// The proof against all of a lattice.
+#[test]
+fn a_refuted_row_has_no_integer_point() {
+    let mut r = Rng(23);
+    let (mut refuted, mut plain, mut kept) = (0, 0, 0);
+    for case in 0..300 {
+        let mut m = Model::new();
+        let x: [Var; 3] = vars(&mut m, Integer, -5.0, 5.0);
+        let q: Vec<f64> = (0..9).map(|_| r.int(-3, 3)).collect();
+        let lines = (0..2 + case % 2).map(|i| {
+            let line = sum((0..3).map(|j| q[3 * i + j] * x[j]));
+            line.pow(2.0)
+        });
+        let own = sum(x.map(|x| x.pow(2.0) + 0.5 * r.int(-9, 9) * x));
+        let (body, side) = (sum(lines) + own, 0.25 * r.int(-24, 8));
+        match case % 3 {
+            0 => m.add_constraint(-side, -1.0 * body, INF).unwrap(),
+            _ => m.add_constraint(-INF, body, side).unwrap(),
+        };
+        let model = repr(&m);
+        let row = &model.constraints[0];
+        let mut points = 0;
+        for k in 0..11 * 11 * 11 {
+            let at = [k % 11, k / 11 % 11, k / 121].map(|i| f64::from(i) - 5.0);
+            let v = model.arena.evaluate(row.body, &at);
+            points += usize::from(match case % 3 {
+                0 => v >= row.rhs,
+                _ => v <= row.rhs,
+            });
+        }
+        match pattern_bounds::refuted_on_integers(&model, None).unwrap() {
+            Some(_) => {
+                assert_eq!(points, 0, "{case}");
+                refuted += 1;
+            }
+            None if points > 0 => kept += 1,
+            None => plain += 1,
+        }
+    }
+    assert!(
+        refuted > 40 && kept > 40 && plain < refuted / 4,
+        "{refuted} {plain} {kept}"
+    );
+}
+
 /// The answer is the same with the option, on models with every kind of row.
 #[test]
 fn pattern_bounds_change_no_answer() {
@@ -566,7 +642,8 @@ fn split_terms_change_no_answer() {
 fn root_cuts_change_no_answer() {
     let mut r = Rng(41);
     let (mut solved, mut cut) = (0, 0);
-    for _ in 0..12 {
+    // Tightening proves most of them at the root, before there is a cut to make.
+    for _ in 0..24 {
         let mut m = Model::new();
         let [p, q]: [Var; 2] = vars(&mut m, Continuous, 1.0, 9.0);
         let [s, t]: [Var; 2] = vars(&mut m, Continuous, -90.0, 90.0);
@@ -587,7 +664,7 @@ fn root_cuts_change_no_answer() {
         m.solve().unwrap();
         cut += usize::from(*lines.lock().unwrap() > 0);
     }
-    assert!(solved >= 7 && cut >= 5, "{solved} {cut}");
+    assert!(solved >= 14 && cut >= 5, "{solved} {cut}");
 }
 
 /// A convex quadratic over binaries is solved as a MILP with a column per product, and with the

@@ -337,6 +337,10 @@ fn if_convex(
         if !outer && as_milp(model, prove_by).is_some() {
             return Ok(None);
         }
+        if let Some(mut answer) = (!outer).then(|| no_integer_point(model, opts)).flatten() {
+            answer.method = SolveMethod::Convex;
+            return Ok(Some(answer));
+        }
         return solve(proven, model, opts, how).map(Some);
     }
     if outer && is_empty(model, prove_by) {
@@ -445,6 +449,26 @@ fn in_order(
         }
     }
     Ok(found)
+}
+
+/// The answer for a model with a row that no integer point keeps
+/// ([`pattern_bounds::refuted_on_integers`]).
+fn no_integer_point(model: &ModelRepr, opts: &SolveOptions) -> Option<Solution> {
+    let _part = within("rows over integers");
+    let deadline = opts
+        .time_limit
+        .map(|t| Instant::now() + clock::budget(t / 20));
+    // An expression this has no rule for is no news here: the search may have one.
+    let row = pattern_bounds::refuted_on_integers(model, deadline).ok()??;
+    let mut answer = unstarted(model, opts);
+    if answer.x.is_some() {
+        return None; // a start within the tolerances says otherwise
+    }
+    if let Some(log) = &opts.log {
+        log.line(&format!("no integer point keeps row {row}"));
+    }
+    answer.status = SolveStatus::Infeasible;
+    Some(answer)
 }
 
 /// The search on the box that [`pattern_bounds`] leaves. An optimal point of the smaller box
@@ -752,7 +776,12 @@ fn search_methods(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, Bu
             None if opts.extra.pattern_bounds => {
                 return in_pattern_bounds(model, &remaining(opts, started))
             }
-            None => return search_nonlinear(model, &remaining(opts, started)),
+            None => {
+                return match no_integer_point(model, opts) {
+                    Some(answer) => Ok(answer),
+                    None => search_nonlinear(model, &remaining(opts, started)),
+                }
+            }
         },
     };
     if first.status != SolveStatus::Unresolved {

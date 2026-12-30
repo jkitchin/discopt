@@ -628,6 +628,13 @@ pub struct SpatialTreeConfig {
     /// order only: every child pair still covers its parent box. Off (the default)
     /// is the tree before it, bit for bit.
     pub blf_width_share: bool,
+    /// The same share for the violation score of a term of one argument: its gap goes to the
+    /// argument's columns by `|coeff| * width`. Shared evenly, `1 / (x + y)` had `x` split down
+    /// to a width of 1e-9 while the gap came from `y`. Branching order only, so no bound moves.
+    /// `false` here (the struct default); [`default_tree_config`] has it on.
+    ///
+    /// [`default_tree_config`]: crate::bnb::spatial_solve::default_tree_config
+    pub uni_width_share: bool,
     /// #2472 (`DISCOPT_KERNEL_FORM_ROW_RANGE`): clip an affine-form product or
     /// square's operand interval to the range a fixed row places on that same
     /// linear form ([`crate::bnb::spatial_kernel::attach_form_row_ranges`]). The
@@ -779,6 +786,7 @@ impl Default for SpatialTreeConfig {
             node_lp_slack_retry: false,
             held_width_share: false,
             blf_width_share: false,
+            uni_width_share: false,
             form_row_range: false,
             dual_proof_propagation: false,
         }
@@ -4303,9 +4311,9 @@ fn spatial_score_pick(
     (spc_sum, spc_cnt): (&[Vec<f64>; 2], &[Vec<usize>; 2]),
 ) -> Option<usize> {
     let mut viol = vec![0.0f64; spec.n_cols];
-    // #2472: blf gaps shared by operand reach (`blf_width_share`), merged into
+    // #2472: gaps shared by operand reach (`blf_width_share`, `uni_width_share`), merged into
     // `viol` once `add`, which holds it, is done.
-    let mut blf_viol = vec![0.0f64; spec.n_cols];
+    let mut by_reach = vec![0.0f64; spec.n_cols];
     let mut add = |cols: &mut dyn Iterator<Item = usize>, gap: f64, aux: usize| {
         let gap = if config.scale_free_branching {
             gap / root_w[aux]
@@ -4359,7 +4367,7 @@ fn spatial_score_pick(
                         gap
                     };
                     for (&c, r) in split.iter().zip(reach) {
-                        blf_viol[c] += g * r / total;
+                        by_reach[c] += g * r / total;
                     }
                     continue;
                 }
@@ -4376,41 +4384,42 @@ fn spatial_score_pick(
             let mut cols = t.cols.clone();
             cols.sort_unstable();
             cols.dedup();
+            let g = if config.scale_free_branching {
+                gap / root_w[t.w]
+            } else {
+                gap
+            };
+            let split: Vec<usize> = cols
+                .iter()
+                .copied()
+                .filter(|&c| hi[c] - lo[c] > config.min_box_width)
+                .collect();
+            // #2472: each column's share of the argument's width, if that has one.
+            let reach: Vec<f64> = split
+                .iter()
+                .map(|&c| held_operand_reach(t, c, lo, hi))
+                .collect();
+            let total: f64 = reach.iter().sum();
+            let known = total.is_finite() && total > 0.0;
             if held {
-                let g = if config.scale_free_branching {
-                    gap / root_w[t.w]
-                } else {
-                    gap
-                };
-                let split: Vec<usize> = cols
-                    .iter()
-                    .copied()
-                    .filter(|&c| hi[c] - lo[c] > config.min_box_width)
-                    .collect();
-                if config.held_width_share {
-                    // #2472: each column's share of the argument's width.
-                    let reach: Vec<f64> = split
-                        .iter()
-                        .map(|&c| held_operand_reach(t, c, lo, hi))
-                        .collect();
-                    let total: f64 = reach.iter().sum();
-                    if total.is_finite() && total > 0.0 {
-                        for (&c, r) in split.iter().zip(reach) {
-                            held_viol[c] += g * r / total;
-                        }
-                        add(&mut cols.into_iter(), gap, t.w);
-                        continue;
-                    }
-                }
-                let share = g / split.len().max(1) as f64;
-                for c in split {
-                    held_viol[c] += share;
+                let even = g / split.len().max(1) as f64;
+                for (&c, r) in split.iter().zip(&reach) {
+                    held_viol[c] += match config.held_width_share && known {
+                        true => g * r / total,
+                        false => even,
+                    };
                 }
             }
-            add(&mut cols.into_iter(), gap, t.w);
+            if config.uni_width_share && known {
+                for (&c, r) in split.iter().zip(&reach) {
+                    by_reach[c] += g * r / total;
+                }
+            } else {
+                add(&mut cols.into_iter(), gap, t.w);
+            }
         }
     }
-    for (v, b) in viol.iter_mut().zip(&blf_viol) {
+    for (v, b) in viol.iter_mut().zip(&by_reach) {
         *v += b;
     }
     let cands: Vec<usize> = (0..spec.n_cols).filter(|&c| viol[c] > 0.0).collect();
@@ -6913,6 +6922,39 @@ mod tests {
             assert!(res.bound <= best + 1e-9);
             assert_eq!(res.n_pseudocost_picks > 0, on);
         }
+    }
+
+    /// `1 / (x0 + x1)` with next to no width left in `x0`: its gap is one of `x1`.
+    #[test]
+    fn a_gap_belongs_to_the_columns_with_a_width() {
+        let mut spec = xy_min_spec();
+        (spec.n_cols, spec.n_orig) = (3, 2);
+        spec.c = vec![0.0, 0.0, 1.0];
+        spec.integrality = vec![false; 3];
+        spec.global_lo = vec![1.5, 1.0, 0.0];
+        spec.global_hi = vec![1.5 + 1e-6, 140.0, 1.0];
+        spec.fixed_rows = vec![];
+        spec.terms = vec![];
+        spec.uni_terms = vec![UniTerm {
+            cols: vec![0, 1],
+            coeffs: vec![1.0, 1.0],
+            cst: 0.0,
+            w: 2,
+            atom: mc::Univariate::Pow(-1.0),
+            branch_through: false,
+        }];
+        let x = [1.5, 60.0, 0.1];
+        let (lo, hi) = (spec.global_lo.clone(), spec.global_hi.clone());
+        let (sum, count) = ([vec![1.0; 3], vec![1.0; 3]], [vec![0; 3], vec![0; 3]]);
+        let pick = |on: bool| {
+            let cfg = SpatialTreeConfig {
+                spatial_score: true,
+                uni_width_share: on,
+                ..SpatialTreeConfig::default()
+            };
+            spatial_score_pick(&spec, &x, (&lo, &hi), &[1.0; 3], &cfg, (&sum, &count))
+        };
+        assert_eq!((pick(false), pick(true)), (Some(0), Some(1)));
     }
 
     /// #1970: the score sums each column's share of every violated term's gap, so

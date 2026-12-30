@@ -40886,6 +40886,7 @@ def _solve_by_crate(
     cut_callback: Optional[Callable] = None,
     spent: float = 0.0,
     keep: Optional[Callable[["EarlySeed"], None]] = None,
+    on_convex: Optional[Callable[[], None]] = None,
 ) -> Optional[SolveResult]:
     """Solve ``model`` with the Rust crate if it belongs to one of its classes.
 
@@ -40914,6 +40915,9 @@ def _solve_by_crate(
     the spatial search and not by it (:data:`_EARLY_POINT_AFTER`), and ``keep`` is told: the
     caller has it to report if the solve ends without a point or with a worse one. The search
     does not hear of it unless it asks, so its nodes are the same.
+
+    ``on_convex`` is called where ``None`` is the answer because the model is convex: the
+    proof then need not be made again.
     """
     from discopt import _rust
 
@@ -41003,6 +41007,8 @@ def _solve_by_crate(
             if not _plainly_nonconvex(model, prove) and _proved_convex_here(
                 model, prove, float(gap_tolerance), abs_gap_tol
             ):
+                if on_convex is not None:
+                    on_convex()
                 return None
         held = 0.0 if debug is None else debug.held
         before = time.perf_counter() - t0

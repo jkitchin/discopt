@@ -13302,6 +13302,8 @@ class Model:
         #: The verified point of the early pass, whoever asked for it: adopted below where the
         #: solve ends without a point or with a worse one.
         _early_seeds: list = []
+        #: ``[True]`` if the look before the Rust crate proved the model convex.
+        _convex_already: list = []
         #: A crate answer with no proof and a budget left (``_crate_left_open``): the Python
         #: routes it does not replace yet go on, and its checked point and bound are merged
         #: into their result below.
@@ -13348,6 +13350,7 @@ class Model:
                 cut_callback=cut_callback,
                 spent=_spent,
                 keep=_early_seeds.append,
+                on_convex=lambda: _convex_already.append(True),
             )
             if debug is not None:
                 _t_solve0 += debug.held - _held  # a pause takes no time of the solve
@@ -13547,10 +13550,13 @@ class Model:
         # searches and the relaxation, which decline or stay weak on an open factor.
         # The box is restored on exit and the result is judged on the declared model.
         # Not with callbacks (their condition on a column shows in no row) or a
-        # caller's start (which may lie past such a bound).
+        # caller's start (which may lie past such a bound). Nor for a model proved convex
+        # above: the pass leaves those alone, but its own quick look does not write rows as
+        # cones and closed 59 bounds of ``ndcc12persp`` in 1 s of its 10.
         _setup_clock.checkpoint("the declared-box check")
         if (
             _crate_res is None
+            and not _convex_already
             and _x0_flat is None
             and _warm_start_state is None
             and solver is None
