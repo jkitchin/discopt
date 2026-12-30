@@ -21,7 +21,7 @@ Model.solve()  -->  Python orchestrator  -->  Rust solver (crates/discopt-solver
                     other engines, for an option that asks for one, a model
                     the Rust solver cannot represent, or one it leaves open:
                       LP/MILP engine, HiGHS, MIP-NLP family, NLP-BB,
-                      native spatial kernel, spatial B&B in Python, AMP, ...
+                      spatial B&B in Python, AMP, ...
 ```
 
 **Rust solver** (`crates/discopt-solver`): the whole solve of an LP, MILP, NLP or MINLP without Python. `Model.solve()` asks it first ({ref}`choosing-the-engine`), and it is a command of its own for model files, {doc}`discopt-solver <discopt_solver>`. {doc}`Its debugger <debugger>` shows what holds a slow solve back.
