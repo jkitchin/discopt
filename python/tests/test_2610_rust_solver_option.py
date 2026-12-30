@@ -273,8 +273,10 @@ def test_statuses(status, with_point, without):
         assert r.bound is None and r.gap is None
     else:
         assert r.objective == pytest.approx(4.0)
+    assert r.bound_valid == (r.bound is not None)  # the crate has none that it did not prove
     r = _read(status, None, bound)
     assert (r.status, r.x, r.gap_certified) == (without, None, False)
+    assert (r.bound, r.bound_valid) == (bound, bound is not None)
 
 
 @pytest.mark.parametrize("status", ["optimal", "time_limit", "unbounded"])
