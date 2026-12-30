@@ -103,25 +103,6 @@ def test_wide_clean_up_rescues_warm_entry_refusals():
     _sound(on)
 
 
-def test_unrecognized_flag_value_is_refused():
-    # The flag is read by the LPs of the Rust solver's incumbent-cutoff OBBT; since #2649
-    # that pass is skipped when the seed already closes the gap, as it does here, so
-    # keep it running to reach the read. The solve is the default one (deterministic=
-    # steps the Rust solver aside), whose engine panics on the value; Model.solve then
-    # says so and goes on with the Python routes, so the process itself ends well.
-    env = dict(
-        os.environ,
-        DISCOPT_LP_PRIMAL_DUAL_CLEANUP_WIDE="maybe",
-        DISCOPT_LP_ENGINE="rust",
-        DISCOPT_KERNEL_CUTOFF_OBBT_GAP_GATE="0",
-    )
-    probe = (
-        "import discopt.modeling as dm\n"
-        f"m = dm.from_nl({NL!r})\n"
-        "m.solve(time_limit=30, max_nodes=1)\n"
-    )
-    cp = subprocess.run(
-        [sys.executable, "-c", probe], capture_output=True, text=True, env=env, timeout=300
-    )
-    assert 'DISCOPT_LP_PRIMAL_DUAL_CLEANUP_WIDE="maybe" is not a recognized value' in cp.stderr
-    assert "the Rust solver panicked" in cp.stderr
+# The refusal of an unrecognized value is tested on the parser itself, in Rust:
+# ``primal_dual_cleanup_wide_parse_table`` in ``crates/discopt-core/src/lp/simplex/primal.rs``.
+# A whole solve stopped reaching the read once the native spatial kernel was removed (#2968).

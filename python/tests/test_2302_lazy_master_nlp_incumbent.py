@@ -201,10 +201,6 @@ def test_gate_sizing_master_prunes_on_the_nlp_incumbent(monkeypatch, request):
     if rerun_with_env(request, LP_DEVEX):
         return
     monkeypatch.delenv("DISCOPT_OA_MASTER_NLP_INCUMBENT", raising=False)
-    # #2892: with a column per term of the separable rows, the rounds before the tree find
-    # the optimum, so the tree has no NLP incumbent to adopt (as in
-    # ``test_gate_sizing_on_the_default_pricing``).
-    monkeypatch.setenv("DISCOPT_OA_SEPARABLE_ROWS", "0")
     r = _gate_sizing().solve(**_ROUTE)
     assert r.status == "optimal" and r.gap_certified
     assert math.exp(r.objective) == pytest.approx(106.26, abs=5e-3)

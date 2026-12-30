@@ -5653,6 +5653,37 @@ mod tests {
         assert!(std::panic::catch_unwind(|| super::parse_primal_dual_cleanup("yes")).is_err());
     }
 
+    /// `DISCOPT_LP_PRIMAL_DUAL_CLEANUP_WIDE` graduated default ON (2026-12-01); `=0` opts
+    /// out and a value outside the table panics with the flag's name, so a typo is never
+    /// read as either. This replaces the whole-solve probe of `test_cleanup_wide.py`,
+    /// whose solve stopped reaching the read once the native spatial kernel was removed.
+    #[test]
+    fn primal_dual_cleanup_wide_parse_table() {
+        for on in ["", " ", "1", "true", "on"] {
+            assert!(
+                super::parse_primal_dual_cleanup_wide(on),
+                "{on:?} must mean ON"
+            );
+        }
+        for off in ["0", "false", "off", " 0 "] {
+            assert!(
+                !super::parse_primal_dual_cleanup_wide(off),
+                "{off:?} must mean OFF"
+            );
+        }
+        let err = std::panic::catch_unwind(|| super::parse_primal_dual_cleanup_wide("maybe"))
+            .expect_err("an unrecognized value must be refused");
+        let msg = err
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| err.downcast_ref::<&str>().map(|s| s.to_string()))
+            .expect("a panic message");
+        assert!(
+            msg.contains("DISCOPT_LP_PRIMAL_DUAL_CLEANUP_WIDE=\"maybe\" is not a recognized value"),
+            "{msg}"
+        );
+    }
+
     /// PR #2196 review item 2: the logical-dual rescue's value audit accepts a dual
     /// that certifies the verified objective, and refuses one that does not, an open
     /// side the dual needs, or a value below the dual bound's tolerance window.
