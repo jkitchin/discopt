@@ -172,7 +172,7 @@ def test_two_dimensional_block_slot_expressions(flag_on):
 
 @pytest.mark.smoke
 @pytest.mark.parametrize("kind", ["scalar", "array", "vector"])
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_implied_fixing_reaches_the_tree(flag_on, kind):
     m = _bottling(kind)
     r = m.solve()

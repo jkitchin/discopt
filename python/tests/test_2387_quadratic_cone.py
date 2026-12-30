@@ -258,37 +258,9 @@ def test_reduction_is_used_only_when_the_sheet_needs_it():
     assert rewrite_squared_soc_rows(_ndcc(extra_F_row=True))[1] == []
 
 
-def test_reduced_solve_matches_spatial_bb_and_withholds_duals(monkeypatch):
-    on = _ndcc().solve(time_limit=60)
-    assert on.status == "optimal"
-    assert "spatial" not in (on.algorithm_route or "")
-    assert on.constraint_duals is None  # the reduced row's multiplier is not the caller's
-    monkeypatch.setenv("DISCOPT_QUAD_CONE_DETECT", "0")
-    off = _ndcc().solve(time_limit=60)
-    assert off.status == "optimal"
-    assert on.objective == pytest.approx(off.objective, rel=1e-6, abs=1e-6)
-
-
 # --------------------------------------------------------------------------- #
 # 5. Duals.
 # --------------------------------------------------------------------------- #
-
-
-def test_duals_satisfy_the_original_rows_kkt():
-    r = _cone(True).solve()
-    assert r.status == "optimal" and "convex" in (r.algorithm_route or "")
-    x0, x1 = (float(v) for v in r.x["x"])
-    u, v = float(r.x["u"]), float(r.x["v"])
-    lg = float(r.constraint_duals["cone"])
-    lh = float(r.constraint_duals["link"])
-    grad_f = np.array([-1.0, -2.0, 1.0, 1.0])
-    grad_g = np.array([2 * x0, 2 * x1, -v, -u])  # x0**2 + x1**2 - u v <= 0
-    grad_h = np.array([0.0, 0.0, 1.0, -1.0])  # u - v >= 0
-    res = grad_f + lg * grad_g - lh * grad_h
-    assert lg > 0
-    # x1 sits at its upper bound 3: that component carries the bound multiplier.
-    assert x1 == pytest.approx(3.0, abs=1e-6) and res[1] < 0
-    np.testing.assert_allclose(res[[0, 2, 3]], 0.0, atol=1e-6)
 
 
 def test_flag_default_reads_on():
@@ -483,17 +455,7 @@ def test_an_explicit_written_form_engine_gets_the_rows_as_written(monkeypatch):
     assert not _saw(seen, m)  # the detector was never consulted on it
 
 
-@pytest.mark.usefixtures("other_routes")
-def test_the_auto_gp_fast_path_keeps_its_model(monkeypatch):
-    seen = _count_pregate(monkeypatch)
-    m = _hyperbolic()
-    r = m.solve(time_limit=20.0)
-    assert r.status == "optimal" and r.objective == pytest.approx(2.0, abs=1e-5)
-    assert not _saw(seen, m)
-    assert "gp" in (r.algorithm_route or "").lower()
-
-
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_skip_convex_check_keeps_the_generic_detector_off(monkeypatch):
     """The detector is a convexity proof; ``skip_convex_check=True`` asks for none."""
     m = dm.Model("hyp_mi")

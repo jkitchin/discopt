@@ -35,9 +35,7 @@ Three differences are worth knowing before you compare numbers with a desktop ru
 is made apart from the releases. Where that build does not have the Rust solver that
 a local install asks first, a model goes to the engines behind it
 ({ref}`choosing-the-engine`): the in-house simplex and MILP engine, branch and bound
-on convex NLPs, or the spatial search. The page also sets
-`DISCOPT_CONVEX_MINLP_ROUTE=0`, which leaves out one route for convex models with
-integers. Each engine proves its own certificate, so the answers agree, but node
+on convex NLPs, or the spatial search. Each engine proves its own certificate, so the answers agree, but node
 counts and times differ. `print(result.algorithm_route)` names the one that ran.
 
 **There is no HiGHS.** `highspy` has no WebAssembly build. A local install uses it

@@ -55,7 +55,7 @@ def test_stack_rule_floor_per_node_and_ceiling():
     assert f(10**9) == 512 * MIB
 
 
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_wide_lp_worker_gets_a_depth_sized_stack(monkeypatch):
     m = _wide_lp(20_000, 40)
     depth = _max_expr_node_count(m)
@@ -111,6 +111,10 @@ _CAPPED = textwrap.dedent(
     import resource, sys, threading
     sys.path.insert(0, {tests!r})
     from test_deep_worker_stack import _wide_lp
+    import discopt.solver as _solver
+    # The python_routes fixture, in this process: the worker measured is the Python
+    # LP route's, which the crate's final answer would otherwise skip.
+    _solver._crate_declines = lambda options: "a test of the Python routes"
     m = _wide_lp(20_000, 40)
     size = next(int(l.split()[1]) for l in open("/proc/self/status") if l.startswith("VmSize"))
     cap = (size + 384 * 1024) * 1024  # 384 MiB of address space over the built model
@@ -147,6 +151,7 @@ def test_deep_solve_runs_under_an_address_space_cap():
     assert int(workers) > 0
 
 
+@pytest.mark.usefixtures("python_routes")
 def test_deep_solve_native_time_is_carried_back_once(monkeypatch):
     """The solve's deep worker is the thread ``_run_with_deep_recursion`` starts, which
     carries its timing back (#2750). A second carry-back in ``_scoped_deep_recursion``

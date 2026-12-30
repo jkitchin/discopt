@@ -37,6 +37,7 @@ def _model():
     return m
 
 
+@pytest.mark.usefixtures("python_routes")
 @pytest.mark.smoke
 @pytest.mark.parametrize("flags_on", [True, False])
 def test_engine_gets_the_stall_extension_and_open_default_box(monkeypatch, flags_on):

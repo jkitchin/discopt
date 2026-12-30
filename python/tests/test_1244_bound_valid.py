@@ -585,13 +585,17 @@ def test_a_valid_bound_never_crosses_the_recorded_optimum(name, regime):
 
 @pytest.mark.slow
 @pytest.mark.correctness
-def test_the_table_actually_covered_budget_limited_exits():
+def test_the_table_actually_covered_budget_limited_exits(python_routes):
     """Prove the sweep above is not vacuous (CLAUDE.md §6).
 
     A table whose every row certifies would assert nothing about the case the
     issue is really about — a bound reported at a budget stop. Count the
     regimes that produced a non-``optimal`` status carrying a valid bound, and
     fail if none did.
+
+    On the Python tree: the Rust solver, which answers a default solve, reports
+    the bound of a budget stop without claiming it valid, so its rows of the
+    sweep skip (measured 2026-12-27: 0 of 16 at ``max_nodes=3``).
     """
     from discopt.modeling import from_nl
 

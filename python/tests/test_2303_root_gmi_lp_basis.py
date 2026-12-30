@@ -19,6 +19,8 @@ from discopt.solvers import _root_cuts as RC
 from discopt.solvers.lp_milp_highs import StdForm
 from discopt.solvers.lp_std_engine import RustEngine
 
+pytestmark = pytest.mark.usefixtures("python_routes")
+
 
 def _small_ip_lp():
     # max x0 + x1 s.t. 2 x0 + 2 x1 <= 3, x0 - x1 <= 0.5, x >= 0 (standard form with
@@ -130,7 +132,6 @@ def _synthesis_gdp() -> dm.Model:
 
 
 def test_synthesis_gdp_root_stage_reads_the_simplex_basis(monkeypatch):
-    monkeypatch.setenv("DISCOPT_CONVEX_KERNEL", "0")
     monkeypatch.delenv("DISCOPT_NLPBB_ROOT_CUTS_ENGINE", raising=False)
     monkeypatch.setenv("DISCOPT_NLPBB_ROOT_GMI_LP_BASIS", "1")  # a default-OFF opt-in
     got = {}
@@ -142,7 +143,7 @@ def test_synthesis_gdp_root_stage_reads_the_simplex_basis(monkeypatch):
 
     monkeypatch.setattr(RC, "generate_root_cuts", spy)
     before = dict(RC.GMI_BASIS_STATS)
-    r = _synthesis_gdp().solve(gdp_method="big-m")
+    r = _synthesis_gdp().solve(gdp_method="big-m", nlp_bb=True)
     assert r.status == "optimal" and r.gap_certified
     assert r.objective == pytest.approx(487.7362, abs=1e-3)
     assert "r" in got, "the root-cut stage never ran (CLAUDE.md §6)"

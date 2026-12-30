@@ -257,6 +257,7 @@ impl<'m> Search<'m> {
             root_at: None,
             infeasible_how: None,
             refuted: None,
+            bound_contradicted: false,
             solutions: self.points,
         })
     }

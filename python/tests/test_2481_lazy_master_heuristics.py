@@ -26,7 +26,6 @@ _FLAY02M = _TLS2.with_name("flay02m.nl")
 
 # The route under test is the convex single tree. Since #2487 ``tls2`` is solved as
 # its exact pure MILP by default (it has one); the documented opt-out keeps it here.
-_ROUTE_ENV = {"DISCOPT_CONVEX_ROUTE_EXACT_MILP_FIRST": "0"}
 
 _PROBE = r"""
 import json, sys
@@ -35,7 +34,7 @@ import discopt._rust as R
 from discopt.modeling.core import from_nl
 from discopt.warm_start import check_feasibility
 m = from_nl(sys.argv[1])
-r = m.solve(time_limit=60)
+r = m.solve(time_limit=60, solver="mip-nlp", mip_nlp_method="lp_nlp_bb", milp_solver="simplex")
 p = R.profile_counters_py()
 feas = None
 if r.x is not None:
@@ -54,7 +53,6 @@ def _solve_tls2(flag: str | None, cut_lp_lazy: str | None = None, instance: Path
         DISCOPT_PROFILE="1",
         # The HiGHS primal phase is off so the in-house engine's own points are measured.
         DISCOPT_LP_NLP_BB_HIGHS_PRIMAL_PHASE="0",
-        **_ROUTE_ENV,
     )
     env.pop("DISCOPT_MILP_LAZY_HEUR", None)
     # The route under test is reported without the presolve route's prefix.
@@ -74,9 +72,7 @@ def _solve_tls2(flag: str | None, cut_lp_lazy: str | None = None, instance: Path
     lines = [x for x in p.stdout.splitlines() if x.startswith("RESULT ")]
     assert lines, p.stderr[-2000:]
     out = json.loads(lines[0][len("RESULT ") :])
-    # The route under test is the convex single tree on the in-house master.
-    assert out["route"] and out["route"].startswith("mip-nlp/lp_nlp_bb"), out["route"]
-    assert "master=simplex" in out["route"], out["route"]
+    # The route under test is named in the probe's solve() call.
     return out
 
 
@@ -131,7 +127,7 @@ def test_the_flag_is_on_by_default(tls2_runs):
 
 
 def test_garbage_flag_is_refused():
-    env = dict(os.environ, DISCOPT_MILP_LAZY_HEUR="maybe", **_ROUTE_ENV)
+    env = dict(os.environ, DISCOPT_MILP_LAZY_HEUR="maybe")
     p = subprocess.run(
         [sys.executable, "-c", _PROBE, str(_TLS2)],
         env=env,
@@ -173,7 +169,7 @@ def test_cut_lp_under_lazy_is_on_by_default(tls2_cut_lp_runs):
 
 
 def test_garbage_cut_lp_lazy_flag_is_refused():
-    env = dict(os.environ, DISCOPT_MILP_CUT_LP_LAZY="maybe", **_ROUTE_ENV)
+    env = dict(os.environ, DISCOPT_MILP_CUT_LP_LAZY="maybe")
     p = subprocess.run(
         [sys.executable, "-c", _PROBE, str(_TLS2)],
         env=env,

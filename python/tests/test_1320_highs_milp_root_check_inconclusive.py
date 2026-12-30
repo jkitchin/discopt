@@ -29,6 +29,8 @@ import pytest
 from discopt.solvers import lp_milp_highs
 from discopt.solvers.lp_milp_highs import HighsOutcome, StdForm, solve_milp_std
 
+pytestmark = pytest.mark.usefixtures("python_routes")
+
 
 @pytest.fixture(autouse=True)
 def _highs_milp_route(monkeypatch):

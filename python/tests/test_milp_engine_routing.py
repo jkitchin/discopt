@@ -111,7 +111,7 @@ def test_root_full_slice_refuses_garbage(monkeypatch, bad):
         _milp_root_cut_budget(20.0)
 
 
-def test_default_solve_reaches_the_engine(monkeypatch):
+def test_default_solve_reaches_the_engine(monkeypatch, python_routes):
     """The routing change itself: with no ``nlp_solver`` argument at all, the
     engine is consulted. Before the change it was not."""
     import discopt.solver as sv

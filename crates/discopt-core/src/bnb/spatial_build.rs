@@ -2735,7 +2735,7 @@ fn poles_share() -> bool {
 /// beside a polynomial has the floor of the polynomial plus the ranges of their columns
 /// ([`objective_floor`]). Default ON, `0` gives the product of the ranges and no floor:
 /// `min x e^x` and `min e^x + x^4 - x^2 / 2` over all `x` then have no bound at any node.
-/// Performance-plan section 294 has the measurement.
+/// Performance-plan section 295 has the measurement.
 fn open_side_terms() -> bool {
     static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *F.get_or_init(|| match std::env::var("DISCOPT_OPEN_SIDE_TERMS") {

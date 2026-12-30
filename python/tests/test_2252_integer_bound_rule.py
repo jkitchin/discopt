@@ -28,6 +28,8 @@ from discopt.modeling.core import (
 )
 from discopt.validation.feasibility import verify_point
 
+pytestmark = pytest.mark.usefixtures("python_routes")
+
 # --- the rule itself ---------------------------------------------------------
 
 
@@ -302,6 +304,8 @@ _ROW_CASES = [
     ("highs_milp", _y_fixed_linear(lambda x: x), 0.0, 2.0, 2.0),
 ]
 
+_OA_BUILDS = [c[1] for c in _ROW_CASES if c[0].startswith("oa_")]
+
 
 @pytest.mark.parametrize(
     ("build", "lb", "x_star", "f_star"),
@@ -313,7 +317,11 @@ def test_integer_point_off_a_row_by_a_sliver_is_not_the_answer(build, lb, x_star
     # The premise: x = 1 is refused by the arbiter, x* is accepted.
     assert not verify_point(m, [1.0] + extra).ok
     assert verify_point(m, [x_star] + extra).ok
-    r = m.solve(time_limit=30)
+    # The oa_* cases ran the automatic convex-MINLP (OA) route on main; it was removed
+    # with the duplicate Python routes, so they name the same route explicitly.
+    oa = build in _OA_BUILDS
+    kw = {"solver": "mip-nlp", "mip_nlp_method": "lp_nlp_bb"} if oa else {}
+    r = m.solve(time_limit=30, **kw)
     assert r.status == "optimal" and r.gap_certified, (r.status, r.algorithm_route)
     xv = float(np.ravel(r.x["x"])[0])
     assert xv == x_star, (xv, r.algorithm_route)
@@ -473,7 +481,7 @@ def _lift_objective_cases():
 @pytest.mark.parametrize(
     "build", [c[1] for c in _lift_objective_cases()], ids=[c[0] for c in _lift_objective_cases()]
 )
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_lift_reports_the_objective_its_point_attains(build, race, monkeypatch):
     import discopt.solver as S
 
@@ -534,18 +542,14 @@ def test_spatial_bb_reports_the_objective_its_point_attains(seed, monkeypatch):
     assert r.bound <= r.objective + 1e-6
 
 
-@pytest.mark.parametrize("seed", range(8))
-@pytest.mark.usefixtures("other_routes")
-def test_native_kernel_reports_the_objective_its_point_attains(seed):
-    """#2352's contract on the native kernel (#2420): it reported its relaxation
-    reading mapped to model units, f(x) only to rounding (seeds 3 and 7: 5.6e-14 and
-    -6.6e-14 off)."""
-    m = _spatial_family(seed)
+@pytest.mark.parametrize(
+    "case",
+    [c for c in _ROW_CASES if c[0] in ("oa_sqrt_xx", "oa_log_xx", "oa_linear_xx")],
+    ids=lambda c: c[0],
+)
+def test_default_path_certifies_the_convex_rows(case, monkeypatch):
+    monkeypatch.undo()  # off the module's python_routes: this is the default path
+    m, _ = _row_model(case[1], case[2])
     r = m.solve(time_limit=30)
-    assert r.algorithm_route.startswith("native-spatial"), r.algorithm_route
     assert r.status == "optimal" and r.gap_certified, (r.status, r.algorithm_route)
-    flat = [float(np.ravel(r.x[v.name])[0]) for v in m._variables]
-    v = verify_point(m, flat, with_objective=True)
-    assert v.ok, v.reason
-    assert r.objective == v.objective, (r.objective, v.objective)
-    assert r.bound <= r.objective + 1e-6
+    assert r.objective == pytest.approx(case[4], abs=1e-9)

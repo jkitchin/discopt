@@ -123,7 +123,6 @@ def _refuse_first_terminal_verdict(monkeypatch):
 
 
 def _solve(monkeypatch, fallback):
-    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
     monkeypatch.setenv("DISCOPT_INCUMBENT_REPAIR", "0")
     monkeypatch.setenv("DISCOPT_EXIT_VERIFIED_FALLBACK", fallback)
     seen = _refuse_first_terminal_verdict(monkeypatch)
@@ -134,6 +133,7 @@ def _solve(monkeypatch, fallback):
     return r, seen
 
 
+@pytest.mark.usefixtures("python_routes")
 @pytest.mark.smoke
 def test_refused_final_incumbent_falls_back_to_an_exit_verified_one(monkeypatch):
     r, seen = _solve(monkeypatch, "1")
@@ -152,6 +152,7 @@ def test_refused_final_incumbent_falls_back_to_an_exit_verified_one(monkeypatch)
     assert not r.gap_certified and r.status != "optimal", (r.status, r.gap_certified)
 
 
+@pytest.mark.usefixtures("python_routes")
 @pytest.mark.smoke
 def test_fallback_opt_out_restores_the_withdrawal(monkeypatch):
     r, _ = _solve(monkeypatch, "0")
@@ -162,7 +163,7 @@ def test_fallback_opt_out_restores_the_withdrawal(monkeypatch):
 
 
 @pytest.mark.smoke
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_a_cutoff_emptied_root_is_not_an_infeasibility_proof(monkeypatch):
     """#2548 review: ``node_infeasible_mask`` also holds incumbent-CUTOFF fathoms. A
     warm start that the 1e-4 arbiter accepts (row ``x*y >= 4`` short by 2e-5) but the
@@ -175,7 +176,6 @@ def test_a_cutoff_emptied_root_is_not_an_infeasibility_proof(monkeypatch):
 
     from discopt.solvers import SolveStatus
 
-    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
     monkeypatch.setenv("DISCOPT_INCUMBENT_REPAIR", "0")
     # FBBT proves x >= 2 and y >= 1, so this model is a geometric program and the
     # #2589 GP route would solve it exactly before the spatial exit gate is reached.

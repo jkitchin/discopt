@@ -71,6 +71,7 @@ def _spy(monkeypatch):
     return calls
 
 
+@pytest.mark.usefixtures("python_routes")
 def test_proven_convex_model_starts_no_dive(monkeypatch):
     import discopt.solver as S
 
@@ -84,6 +85,7 @@ def test_proven_convex_model_starts_no_dive(monkeypatch):
     assert calls == [], calls
 
 
+@pytest.mark.usefixtures("python_routes")
 def test_opt_out_restores_the_dive(monkeypatch):
     """``DISCOPT_HEUR_FIRST_CONVEX_SKIP=0`` runs the phase and the dive beside it."""
     import discopt.solver as S
@@ -97,6 +99,7 @@ def test_opt_out_restores_the_dive(monkeypatch):
     assert calls and calls[0] == "concurrent", calls
 
 
+@pytest.mark.usefixtures("python_routes")
 def test_nonconvex_model_still_starts_the_dive(monkeypatch):
     import discopt.solver as S
 
@@ -108,6 +111,7 @@ def test_nonconvex_model_still_starts_the_dive(monkeypatch):
     assert calls and calls[0] == "concurrent", calls
 
 
+@pytest.mark.usefixtures("python_routes")
 def test_convex_proof_is_asked_once_per_solve(monkeypatch):
     """The phase does not repeat the proof ``Model.solve`` already asked for."""
     import discopt.solver as S

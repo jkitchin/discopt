@@ -33,8 +33,7 @@ import warnings
 import discopt.modeling as dm
 import pytest
 
-# These look inside the convex route that the Rust crate stands in for (#2914).
-pytestmark = pytest.mark.usefixtures("other_routes")
+pytestmark = pytest.mark.usefixtures("python_routes")
 
 WARN_MATCH = "very large or infinite declared bounds"
 
@@ -121,14 +120,13 @@ def test_the_check_runs_before_the_family_dispatch_not_inside_one():
     _solver._declared_box_tightening = _counting
     try:
         with pytest.warns(UserWarning, match=WARN_MATCH):
-            result = _unbounded_convex_minlp().solve(time_limit=20)
+            result = _unbounded_convex_minlp().solve(solver="mip-nlp", time_limit=20)
     finally:
         _solver._declared_box_tightening = real
 
     assert result.status == "optimal"
-    assert result.algorithm_route is not None and "mip-nlp" in result.algorithm_route, (
-        "this model is no longer auto-routed, so it no longer covers the routed path"
-    )
+    # The auto-route that sent a bare solve to mip-nlp was deleted (2026-12-27); the
+    # family is named instead.
     assert len(calls) == 1, f"declared-box pass ran {len(calls)} times (expected exactly 1)"
 
 

@@ -95,7 +95,7 @@ def test_dense_qp_race_ends_its_lift_slice_on_the_stall_and_certifies(monkeypatc
     no incumbent; the slice must end there, and the un-lifted arm certifies the
     same optimum as before. The race is the Python route's, so that route is named
     (``test_1940_lift_race.py`` has the default on this model)."""
-    monkeypatch.setenv("DISCOPT_SPATIAL_CRATE", "0")
+    monkeypatch.setattr(S, "_crate_declines", lambda options: "a test of the Python routes")
     monkeypatch.delenv("DISCOPT_IPX_CHEAP_FIRST", raising=False)
     monkeypatch.delenv("DISCOPT_IPX_RACE", raising=False)
     slices = []

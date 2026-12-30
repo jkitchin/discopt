@@ -181,7 +181,6 @@ def test_no_time_limit(solver, build, limit):
 
 @rust_solver
 def test_no_time_limit_stays_on_the_crate(monkeypatch):
-    monkeypatch.setenv("DISCOPT_SPATIAL_CRATE", "1")
     m, best = _nonconvex()
     result = m.solve(time_limit=math.inf)
     _certified(result, best)
@@ -703,7 +702,6 @@ def test_the_rust_solver_takes_functions_of_an_array(of, value, n):
 @pytest.mark.parametrize("shape", [(1, 1), (1,)])
 def test_the_presolve_replaces_a_variable_of_one_element(shape, monkeypatch):
     # The substitution left an index into a number, and the solve ended in an IndexError.
-    monkeypatch.setenv("DISCOPT_SPATIAL_CRATE", "0")
     m = dm.Model("fixed")
     x = m.integer("x", shape=(2,), lb=-1, ub=2)
     y = m.integer("y", shape=shape, lb=-1, ub=2)
@@ -874,7 +872,7 @@ def test_a_model_of_the_simplex_lowering_keeps_its_route():
     m.minimize(x**2)
     low = get("gdp").apply(m, method="simplex")
     assert low._simplex_lowerings
-    assert _crate_class_of(low, {"linear", "continuous", "spatial"}) == ()
+    assert _crate_class_of(low) == ()
     with pytest.raises(ValueError, match="simplex"):
         low.solve(solver="rust")
 

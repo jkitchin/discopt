@@ -98,7 +98,7 @@ def test_support_point_incumbent_must_be_as_feasible_as_the_backend_point():
     _assert_certified_and_sound(_solve("nlp_cvx_103_013", "rows1e-4"), _EXACT["nlp_cvx_103_013"])
 
 
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_active_row_multipliers_certify_an_unbounded_feasible_set():
     """002_011 shifted by 1e3: all six rows inactive, feasible set unbounded (FBBT
     cannot help), and a ~1e-8 multiplier on a row with slack ~1e3 costs 6e-5."""
@@ -227,7 +227,7 @@ def test_qp_reduced_costs_at_follow_the_highs_convention():
     assert _qp_reduced_costs_at(x, Q, c, A_ub, A_eq, None) is None
 
 
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_qp_route_refreshes_reduced_costs_after_adopting_a_better_point(monkeypatch):
     """When the certificate adopts a better point than the backend's, the published
     bound duals must describe that point, not the one the backend returned."""
@@ -269,7 +269,7 @@ def test_qp_route_refreshes_reduced_costs_after_adopting_a_better_point(monkeypa
     np.testing.assert_allclose(r.x["x"], 0.75)
 
 
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_certificate_shape_errors_are_raised(monkeypatch):
     """A shape mismatch inside the certificate is a bug, not "no certificate": it
     must reach the caller instead of being swallowed by the route's fallback."""

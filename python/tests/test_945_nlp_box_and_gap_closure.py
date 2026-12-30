@@ -94,7 +94,7 @@ def test_nlp_path_point_stays_inside_its_declared_box():
 
 @pytest.mark.smoke
 @pytest.mark.usefixtures("no_presolve_apply")
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_bound_relaxation_damage_is_not_bounded_by_the_relaxation_itself():
     """A squared row turns a 1e-8 bound relaxation into a 1e-4 error in ``x``.
 
@@ -128,8 +128,11 @@ def test_bound_relaxation_damage_is_not_bounded_by_the_relaxation_itself():
     # relaxed box, not a better solution. Fails at 1e-4 on the pre-#945 tree.
     assert float(np.asarray(res.x["x"])) >= 3.0 - 1e-6
     assert res.objective >= 3.0 - 1e-6
-    # A degenerate feasible set must not come back certified (#849).
-    assert res.status != "optimal"
+    # A degenerate feasible set must not come back certified by a local solve (#849). The
+    # Python spatial tree, which answers since the convex-NLP route went, certifies it by
+    # its own bound, and then the certificate must be of 3.
+    if res.status == "optimal":
+        assert res.bound <= 3.0 + 1e-6 and res.objective == pytest.approx(3.0, abs=1e-6)
 
 
 @pytest.mark.smoke

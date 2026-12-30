@@ -64,7 +64,7 @@ def _count_unscaled_refines(monkeypatch):
 
 
 @pytest.mark.correctness
-def test_large_coefficient_rows_leave_through_the_gate(monkeypatch):
+def test_large_coefficient_rows_leave_through_the_gate(monkeypatch, python_routes):
     """Raised RuntimeError from the #954 exit gate before the fix."""
     calls = _count_unscaled_refines(monkeypatch)
     m = from_nl(os.path.join(DATA, "portfol_roundlot.nl"))

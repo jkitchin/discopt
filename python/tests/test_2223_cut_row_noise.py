@@ -136,20 +136,21 @@ def test_clay0303hfsg_certifies_on_the_route(monkeypatch):
 @pytest.mark.parametrize(
     ("crate", "expected"),
     [
-        pytest.param("1", "rust-convex", marks=pytest.mark.requires_rust_solver),
-        ("0", "lp_nlp_bb"),
+        pytest.param(True, "rust-convex", marks=pytest.mark.requires_rust_solver),
+        (False, "lp_nlp_bb"),
     ],
 )
-def test_clay0303hfsg_certifies_on_the_default_route(monkeypatch, crate, expected):
+def test_clay0303hfsg_certifies_on_the_default_route(monkeypatch, request, crate, expected):
     """The route without a flag of its own (support-point probe skipped on integer
     slices, #2391) still certifies clay0303hfsg's optimum without the noise mask firing.
 
-    The default is the Rust solver since #2610; ``DISCOPT_CONVEX_CRATE=0`` keeps the MIP-NLP
+    The default is the Rust solver since #2610; ``python_routes`` keeps the MIP-NLP
     route with the in-house master, which this file is about. Measured 2026-12-28, one
     core: 205 nodes in 4.8 s, and 200 nodes in 7.3 s."""
     from discopt.modeling import from_nl
 
-    monkeypatch.setenv("DISCOPT_CONVEX_CRATE", crate)
+    if not crate:
+        request.getfixturevalue("python_routes")
 
     monkeypatch.delenv("DISCOPT_OA_SUPPORT_INTEGER_SLICE", raising=False)
     monkeypatch.delenv("DISCOPT_OA_MASTER_RELAX_CUT_NOISE", raising=False)

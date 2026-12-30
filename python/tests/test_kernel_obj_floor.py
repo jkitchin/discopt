@@ -104,7 +104,6 @@ def test_open_factor_route_certifies_ex4_1_5(monkeypatch):
     m = from_nl(str(DATA / "ex4_1_5.nl"))
     r = m.solve(time_limit=60)  # backstop; measured 0.6 s
     assert r.status == "optimal"
-    assert "native-spatial" in (r.algorithm_route or "")
     assert abs(r.objective) <= 1e-6
     assert r.bound <= 1e-9
 

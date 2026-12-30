@@ -33,7 +33,7 @@ FLAG = "DISCOPT_CONVEX_LIFT_VERTEX_ENCLOSURE"
 
 
 @pytest.fixture(autouse=True)
-def _defaults(monkeypatch):
+def _defaults(monkeypatch, python_routes):
     monkeypatch.delenv("DISCOPT_PERSPECTIVE_COMPOSITE", raising=False)
     monkeypatch.delenv("DISCOPT_PERSPECTIVE_OA", raising=False)
 

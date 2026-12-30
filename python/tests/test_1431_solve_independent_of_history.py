@@ -75,18 +75,10 @@ def test_1431_portfol_unaffected_by_two_prior_ball_solves():
 
     Before the fix the second arm returned ``time_limit`` with no incumbent.
     """
-    prev = os.environ.get("DISCOPT_CONVEX_KERNEL")
-    os.environ["DISCOPT_CONVEX_KERNEL"] = "0"
-    try:
-        alone = _solve_portfol()
-        for _ in range(2):
-            dm.from_nl(str(BALL)).solve(time_limit=8.0)
-        after = _solve_portfol()
-    finally:
-        if prev is None:
-            os.environ.pop("DISCOPT_CONVEX_KERNEL", None)
-        else:
-            os.environ["DISCOPT_CONVEX_KERNEL"] = prev
+    alone = _solve_portfol()
+    for _ in range(2):
+        dm.from_nl(str(BALL)).solve(time_limit=8.0)
+    after = _solve_portfol()
 
     # Assert the probe fired (CLAUDE.md §6): a run that found nothing even when
     # solved alone would make the comparison below vacuous.

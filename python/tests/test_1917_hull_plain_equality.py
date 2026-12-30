@@ -26,10 +26,7 @@ and neither dominates. What stays pinned here:
 
 from __future__ import annotations
 
-import sys
-
 import discopt.modeling as dm
-import numpy as np
 import pytest
 from discopt._relax.gdp_reformulate import _is_linear, reformulate_gdp
 from gdp_differential import Shape, run_shape
@@ -145,72 +142,3 @@ def test_hull_solve_agrees_with_big_m():
 
 class _ReachedProducer(Exception):
     """Raised by the spy at the first producer call: the route is decided there."""
-
-
-def _cstr_hull_first_kernel_spec(monkeypatch):
-    """Solve GDPlib cstr under hull up to the solver's FIRST native-kernel spec build
-    and return that spec (``None`` = declined). The solve stops there: what happens
-    after is the kernel's search (or the Python tree's), not the routing under test.
-
-    The time limit is only a backstop. It used to be 5 s, which on this model ends
-    the solve before the producer is ever asked (measured 2026-11-04: no call at
-    5 s), so the strict xfail this replaced passed on the missing call as well as
-    on the decline.
-    """
-    pytest.importorskip("pyomo")
-    cstr = pytest.importorskip("gdplib.cstr")
-    import discopt._relax.spatial_producer as sp
-    import discopt.solver as solver
-    from discopt.pyomo.gdp import convert_pyomo_gdp
-
-    orig = sp.build_spatial_kernel_spec
-    specs = []
-
-    def spy(*a, **k):
-        # Only the routing build counts. Other callers (the ``lp_dive`` heuristic
-        # has built a spec for its node LPs on disjunctive models since #2633, and
-        # its guard swallows exceptions) are passed through untouched; raising in
-        # them made the helper see two builds.
-        if sys._getframe(1).f_code.co_name != "_try_native_spatial_kernel":
-            return orig(*a, **k)
-        specs.append(orig(*a, **k))
-        raise _ReachedProducer
-
-    monkeypatch.setattr(sp, "build_spatial_kernel_spec", spy)
-    for name in dir(solver):
-        if getattr(solver, name, None) is orig:
-            monkeypatch.setattr(solver, name, spy)
-    model = convert_pyomo_gdp(cstr.build_model()).model
-    with pytest.raises(_ReachedProducer):
-        model.solve(gdp_method="hull", time_limit=300)
-    assert len(specs) == 1
-    return specs[0]
-
-
-@pytest.mark.slow  # ~13 s locally (presolve before the producer); ~3x that on CI
-@pytest.mark.usefixtures("other_routes")
-def test_cstr_hull_reaches_the_native_kernel(monkeypatch):
-    """#2142, the DEFAULT path: the homogenized hull (``DISCOPT_HULL_EXACT_PERSPECTIVE``,
-    default ON since performance-plan section 116) gives the kernel a division-free
-    spec -- no ``AffinePow`` (``yc**-1``) terms, and every finite global bound within
-    1e4 (the eps-perspective's lifted bounds reach 1e27, section 114)."""
-    monkeypatch.delenv("DISCOPT_HULL_EXACT_PERSPECTIVE", raising=False)
-    spec = _cstr_hull_first_kernel_spec(monkeypatch)
-    assert spec is not None, "the native kernel declined cstr under hull"
-    assert int((spec["term_kind"] == 4).sum()) == 0
-    lo, hi = np.asarray(spec["global_lo"]), np.asarray(spec["global_hi"])
-    fin = np.concatenate([lo[np.isfinite(lo)], hi[np.isfinite(hi)]])
-    assert float(np.max(np.abs(fin))) <= 1e4
-
-
-@pytest.mark.slow
-@pytest.mark.usefixtures("other_routes")
-def test_cstr_eps_hull_reaches_the_native_kernel(monkeypatch):
-    """#2142, the ``=0`` opt-out: on the real box the eps-perspective's ``yc**-1``
-    chains reach ``_BIG`` and ``_emit_mccormick`` drops 44 rows the probe box keeps;
-    the producer holds placeholders for them and hands the ``yc**-1`` atoms to the
-    kernel as ``AffinePow`` terms, so the spec is accepted."""
-    monkeypatch.setenv("DISCOPT_HULL_EXACT_PERSPECTIVE", "0")
-    spec = _cstr_hull_first_kernel_spec(monkeypatch)
-    assert spec is not None, "the native kernel declined cstr under hull"
-    assert int((spec["term_kind"] == 4).sum()) == 20

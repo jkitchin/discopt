@@ -536,16 +536,17 @@ def test_tree_step_offers_only_verified_improvements(monkeypatch):
         assert src == "alns" and obj < inc_obj
 
 
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_on_runs_inside_the_native_solve_and_is_attributed(monkeypatch):
-    # tspn08 solves on the native kernel in ~100 nodes; ALNS's 25 waiting nodes
-    # are dropped so its node-20 slot fires.
+    # The Python tree (the native kernel this measured is gone) certifies tspn05 in 21
+    # nodes and ~3 s; ALNS's 25 waiting nodes are dropped so its node-20 slot fires
+    # (1 call, measured three times). tspn08 took 15 s here and 48 s on CI.
     monkeypatch.setattr(lns, "ALNS_WAITINGNODES", 0)
-    r = _corpus("tspn08").solve(time_limit=60)  # ALNS is on by default
+    r = _corpus("tspn05").solve(time_limit=60)  # ALNS is on by default
     h = (r.solver_stats or {}).get("heuristics", {}).get("alns")
     assert h is not None and h["calls"] >= 1, r.solver_stats.get("heuristics")
     assert r.status == "optimal"
-    assert r.objective == pytest.approx(290.5668539266471, rel=1e-6)
+    assert r.objective == pytest.approx(191.2552078, rel=1e-6)  # minlplib.solu =best=
 
 
 def test_dins_off_by_default_and_the_opt_out_holds():

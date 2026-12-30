@@ -13,10 +13,8 @@ forbids, and it is the reason ``_recover_nlp_duals_at_incumbent`` exists: pin th
 integer columns at the incumbent and re-solve the resulting convex NLP for its
 multipliers, exactly as ``_solve_nlp_bb`` already does at its own exit.
 
-These tests fail before that recovery (``constraint_duals is None``) and pass
-after. The ROUTE_ENV=0 arm is the control: it pins the value the routed arm has
-to reproduce, so a recovery that returned *some* dict rather than the *right*
-one would still fail here.
+The auto-route was deleted on 2026-12-27 (the Rust solver answers these models); the
+test now pins the known row dual of the default solve, and the recovery's own guards.
 """
 
 from __future__ import annotations
@@ -24,11 +22,6 @@ from __future__ import annotations
 import discopt.modeling as dm
 import numpy as np
 import pytest
-
-# These look inside the convex route that the Rust crate stands in for (#2914).
-pytestmark = pytest.mark.usefixtures("other_routes")
-
-ROUTE_ENV = "DISCOPT_CONVEX_MINLP_ROUTE"
 
 
 def _miqp_with_a_known_dual():
@@ -64,39 +57,18 @@ def _scalar(name, duals):
     return float(v[0])
 
 
-@pytest.mark.parametrize("build", [_miqp_with_a_known_dual, _convex_exp_minlp])
-def test_the_routed_solve_still_reports_constraint_duals(build, monkeypatch):
-    """Route ON must report the same row dual that route OFF reports."""
-    monkeypatch.setenv(ROUTE_ENV, "0")
-    off = build().solve(time_limit=30)
-    monkeypatch.setenv(ROUTE_ENV, "1")
-    on = build().solve(time_limit=30)
-
-    assert off.status == "optimal"
-    assert on.status == "optimal"
-    assert off.constraint_duals is not None, "control arm has no duals; nothing to compare"
-    assert on.constraint_duals is not None, (
-        "the routed solve dropped constraint_duals that the default path returns"
-    )
-    assert _scalar("c1", on.constraint_duals) == pytest.approx(
-        _scalar("c1", off.constraint_duals), abs=1e-3
-    )
-
-
-def test_the_route_actually_ran_on_these_models():
-    """§6: without this the test above passes vacuously if the route declines.
-
-    ``algorithm_route`` is populated only by the auto-route, so its presence is
-    proof the routed arm went through the MIP-NLP family rather than quietly
-    landing back on the default path that always had duals.
-    """
-    checked = 0
-    for build in (_miqp_with_a_known_dual, _convex_exp_minlp):
-        r = build().solve(time_limit=30)
-        assert r.algorithm_route is not None, f"{build.__name__} was not routed"
-        assert "mip-nlp" in r.algorithm_route
-        checked += 1
-    assert checked == 2
+@pytest.mark.parametrize(
+    "build, dual",
+    [(_miqp_with_a_known_dual, 3.0), (_convex_exp_minlp, float(np.e))],
+)
+def test_a_default_solve_reports_the_row_dual(build, dual):
+    """The default solve (the Rust solver's convex class since 2026-12-27, which
+    recovers the multipliers at its incumbent) reports the dual of ``c1``: 3 for the
+    MIQP (see its builder) and e for ``exp(x) + 3y`` at ``x = 1, y = 0``."""
+    res = build().solve(time_limit=30)
+    assert res.status == "optimal"
+    assert res.constraint_duals is not None, "the default solve dropped constraint_duals"
+    assert _scalar("c1", res.constraint_duals) == pytest.approx(dual, abs=1e-3)
 
 
 def test_recovery_refuses_a_point_of_the_wrong_width():

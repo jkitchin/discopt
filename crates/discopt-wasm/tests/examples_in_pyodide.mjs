@@ -93,7 +93,7 @@ try {
 // failed here on a route the page never takes.
 const worker = readFileSync(join(WEB, 'worker.js'), 'utf8');
 const envLines = worker.match(/^os\.environ\["DISCOPT_[A-Z_]+"\] = "[^"]*"$/gm) || [];
-if (envLines.length < 2) fail(`found ${envLines.length} os.environ lines in worker.js, expected >= 2`);
+if (envLines.length < 1) fail(`found ${envLines.length} os.environ lines in worker.js, expected >= 1`);
 console.log('worker env: ' + envLines.join('; '));
 await pyodide.runPythonAsync('import os\n' + envLines.join('\n') + '\n');
 

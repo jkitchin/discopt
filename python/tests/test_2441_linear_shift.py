@@ -312,52 +312,21 @@ def _only(key_on: bool) -> dict:
     return out
 
 
-class TestInSolve:
-    def test_root_seed_comes_from_the_shift(self):
-        """Regression fixture (deterministic, no tree nodes): with every other
-        switchable heuristic off, the native kernel's seed stage has no point
-        without the shift and one with it, attributed to ``linear_shift_repair``.
-        Before #2441 item 1 the key did not exist (``ValueError``)."""
-        off = _rounding_model().solve(max_nodes=0, deterministic=True, heuristics=_only(False))
-        on = _rounding_model().solve(max_nodes=0, deterministic=True, heuristics=_only(True))
-        assert off.objective is None
-        assert on.objective is not None
-        fresh = _rounding_model()
-        flat = np.concatenate([np.ravel(on.x[v.name]) for v in fresh._variables])
-        assert verify_point(fresh, flat).ok
-        h = on.solver_stats["heuristics"]
-        assert h["incumbent_source"] == "linear_shift_repair"
-        assert h["linear_shift_repair"]["calls"] == 1
-        assert h["linear_shift_repair"]["improvements"] == 1
-        # The certificate invariant: a node-limited bound never passes the
-        # incumbent (the certified optimum is 9.38238, both arms).
-        assert on.bound <= on.objective + 1e-9
-
-    def test_auto_runs_it_and_off_opts_out(self):
-        """Graduated default ON (CLAUDE.md §5 panel, #2441 item 1): an ``"auto"``
-        solve runs it once at the seed; ``False`` and the env opt-out never do."""
-        r = _rounding_model().solve(max_nodes=0, deterministic=True)
-        assert r.solver_stats["heuristics"]["linear_shift_repair"]["calls"] == 1
-        r = _rounding_model().solve(
-            max_nodes=0, deterministic=True, heuristics={"linear_shift_repair": False}
-        )
-        assert "linear_shift_repair" not in r.solver_stats["heuristics"]
-
+class TestDefaultOffMechanism:
     def test_default_off_mechanism(self, monkeypatch):
         """``DEFAULT_OFF_HEURISTICS`` ships empty (items 1 and 2 graduated); a
         member's ``"auto"`` declines and ``"on"`` runs, so the next new heuristic
-        can start off."""
+        can start off. (The in-solve tests of the shift went with the native
+        kernel's seed stage, its only caller inside a solve.)"""
         from discopt import solver_tuning
 
         monkeypatch.setattr(
             solver_tuning, "DEFAULT_OFF_HEURISTICS", frozenset({"linear_shift_repair"})
         )
-        r = _rounding_model().solve(max_nodes=0, deterministic=True)
-        assert "linear_shift_repair" not in r.solver_stats["heuristics"]
-        r = _rounding_model().solve(
-            max_nodes=0, deterministic=True, heuristics={"linear_shift_repair": True}
-        )
-        assert r.solver_stats["heuristics"]["linear_shift_repair"]["calls"] == 1
+        tuning = solver_tuning.SolverTuning()
+        assert not tuning.heuristic_runs("linear_shift_repair")
+        on = tuning.with_heuristics({"linear_shift_repair": True})
+        assert on.heuristic_runs("linear_shift_repair")
 
 
 class TestCompleteDependentColumns:
@@ -396,24 +365,3 @@ class TestCompleteDependentColumns:
         assert (
             ph.complete_dependent_columns(ev, np.array([1.0, 0.0]), np.array([False, True])) is None
         )
-
-
-def test_a_shifted_row_lands_inside_its_bound_not_on_it():
-    """The kernel closes a row exactly at its bound; rounding then leaves it a few
-    ulp outside, above ``repair_point``'s noise floor, and the post-solve repair
-    rewrote the published incumbent (``ex14_1_9`` rows x1e-3: +1.8e-14). The polish
-    pass lands it inside, so the shift's seed is published as found."""
-    import os
-
-    from _invariance import rescale_rows
-
-    nl = os.path.join(os.path.dirname(__file__), "data", "minlplib_nl", "ex14_1_9.nl")
-    r = rescale_rows(dm.from_nl(nl), 1e-3).solve(
-        # Undercover off: it is a later seed candidate that can win the incumbent;
-        # this test isolates the shift's point.
-        time_limit=20,
-        heuristics={"linear_shift_repair": True, "undercover": False},
-    )
-    stats = r.solver_stats or {}
-    assert stats["heuristics"]["incumbent_source"] == "linear_shift_repair"
-    assert "certificate/incumbent_repaired" not in stats

@@ -82,47 +82,14 @@ def test_kernel_cut_loop_tightens_root_and_keeps_the_optimum():
     assert on["node_count"] <= off["node_count"]
 
 
-@pytest.mark.usefixtures("other_routes")
-def test_flags_reach_the_kernel_and_opt_out(monkeypatch):
-    """``Model.solve`` passes both flags through; ``=0`` turns each off. Both are on
-    by default (graduated in #1962)."""
-    monkeypatch.setenv("DISCOPT_KERNEL_CONVEX_CUTS", "0")
-    monkeypatch.setenv("DISCOPT_KERNEL_INT_PROBE", "0")
-    r0 = _iqp_model(integer=False).solve(time_limit=60)
-    s0 = r0.solver_stats or {}
-    assert s0.get("tree/nodes") is not None, "solve did not take the native kernel"
-    assert s0.get("tree/cut_forms") == 0.0 and s0.get("tree/cut_rounds") == 0.0
-    assert s0.get("tree/int_probes") == 0.0
-
-    monkeypatch.delenv("DISCOPT_KERNEL_CONVEX_CUTS", raising=False)
-    monkeypatch.delenv("DISCOPT_KERNEL_INT_PROBE", raising=False)
-    r1 = _iqp_model(integer=False).solve(time_limit=60)
-    s1 = r1.solver_stats or {}
-    assert s1.get("tree/nodes") is not None, "solve did not take the native kernel"
-    assert s1.get("tree/cut_forms", 0.0) >= 1.0
-    assert s1.get("tree/cut_rounds", 0.0) > 0.0
-    assert r0.status == r1.status == "optimal"
-    assert r1.objective == pytest.approx(r0.objective, abs=1e-5)
-    for r in (r0, r1):
-        assert r.bound <= r.objective + 1e-6
-
-
 @pytest.mark.slow
 @pytest.mark.correctness
 @pytest.mark.parametrize("name,opt", [("nvs23", -1125.2), ("nvs24", -1033.2)])
-@pytest.mark.parametrize("route", ["default", "kernel"])
-def test_nvs_certifies_with_cuts_and_probe(request, monkeypatch, route, name, opt):
+def test_nvs_certifies_with_cuts_and_probe(name, opt):
     """The issue's targets: before #1962 nvs23 ended at the node limit
     (bound -1254.8) and nvs24 at the time limit (-1614.6). With the separator and
-    the probe each certifies in a few hundred nodes. The default route is the Rust
-    crate since #2610; the kernel is asked for by name."""
-    if route == "kernel":
-        request.getfixturevalue("other_routes")
-    monkeypatch.delenv("DISCOPT_KERNEL_CONVEX_CUTS", raising=False)
-    monkeypatch.delenv("DISCOPT_KERNEL_INT_PROBE", raising=False)
+    the probe each certifies in a few hundred nodes, on the Rust crate (#2610)."""
     r = dm.from_nl(str(DATA / f"{name}.nl")).solve(time_limit=120)
     assert r.status == "optimal", (r.status, r.objective, r.bound, r.node_count)
     assert r.objective == pytest.approx(opt, abs=1e-4)
     assert r.bound <= opt + 1e-6
-    if route == "kernel":
-        assert (r.solver_stats or {}).get("tree/cut_rounds", 0.0) > 0.0

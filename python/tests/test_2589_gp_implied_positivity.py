@@ -84,22 +84,6 @@ def test_implied_copy_is_a_gp_with_proved_positive_bounds(monkeypatch):
     assert _lbs(m) == declared
 
 
-@pytest.mark.usefixtures("other_routes")
-def test_auto_solve_routes_to_gp_and_certifies_the_optimum(monkeypatch):
-    monkeypatch.delenv(FLAG, raising=False)
-    m = _implied_gp()
-    declared = _lbs(m)
-    r = m.solve(time_limit=60)
-    assert r.algorithm_route.startswith("gp: ")
-    assert "[#2589 implied positivity]" in r.algorithm_route
-    assert r.status == "optimal" and r.gap_certified
-    assert r.objective == pytest.approx(OPT, rel=1e-6)
-    assert r._model is m
-    assert float(r.value(m._variables[1])) == pytest.approx(120.0, rel=1e-5)
-    assert float(r.value(m._variables[2])) == pytest.approx(5.0, rel=1e-5)
-    assert _lbs(m) == declared
-
-
 def test_explicit_gp_solver_accepts_implied_positivity(monkeypatch):
     monkeypatch.delenv(FLAG, raising=False)
     r = _implied_gp().solve(solver="gp")
@@ -155,17 +139,6 @@ def _declared_gp_with_large_offset():
 # box): 2 sqrt(1.5e6). For y < 20/3 the row binds, x y = 1000, and the objective
 # 1000 + 1e4/y is above 2500.
 OPT150 = 2.0 * math.sqrt(150.0 * 1e4)
-
-
-@pytest.mark.usefixtures("other_routes")
-def test_declared_gp_with_offset_is_not_recentred_away_from_the_gp_route():
-    assert classify_gp(_declared_gp_with_large_offset()) is not None
-    r = _declared_gp_with_large_offset().solve(solver="gp")
-    assert r.status == "optimal"
-    assert r.objective == pytest.approx(OPT150, rel=1e-6)
-    r = _declared_gp_with_large_offset().solve(time_limit=60)
-    assert r.algorithm_route.startswith("gp: ")
-    assert r.objective == pytest.approx(OPT150, rel=1e-6)
 
 
 @pytest.mark.requires_rust_solver

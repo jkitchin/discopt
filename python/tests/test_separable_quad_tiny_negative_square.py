@@ -13,7 +13,6 @@ handed the kernel that seed.
 from __future__ import annotations
 
 import discopt.modeling as dm
-import discopt.solver as S
 import numpy as np
 import pytest
 from discopt._relax import nonlinear_bound_tightening as nbt
@@ -63,18 +62,3 @@ def test_rule_does_not_cut_the_feasible_y():
     rule = nbt.SeparableQuadraticUpperBoundRule()
     lo, hi, _ = nbt.tighten_nonlinear_bounds(_model(), lb, ub, rules=(rule,))
     assert hi[1] >= 2.6, hi  # (x, y) = (2e6, 2.6) is feasible
-
-
-def test_seeded_with_a_suboptimal_point_the_solve_certifies_the_optimum(monkeypatch):
-    pt = np.array([-999999.9969103, 1.4, 6.57097028])  # feasible, objective 1.41
-
-    def seed(model, lb, ub, sign, off, n_orig, *a, **k):
-        ok, obj = S._native_kernel_verify_point(model, pt[:n_orig], source=k.get("source"))
-        assert ok
-        return sign * float(obj) - off, pt[:n_orig].copy()
-
-    monkeypatch.setattr(S, "_native_kernel_seed", seed)
-    monkeypatch.setenv("DISCOPT_KERNEL_PROBE_HOOK", "0")
-    r = _model().solve(time_limit=30)
-    assert r.objective == pytest.approx(2.58, abs=1e-4), (r.status, r.objective)
-    assert r.bound >= 2.58 - 1e-4

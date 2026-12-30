@@ -409,12 +409,14 @@ def test_ineq_kernel_solve_certifies_the_same_optimum(monkeypatch):
 
 @pytest.mark.correctness
 @pytest.mark.parametrize("case", [1, 2, 3])
-def test_default_relaxation_closes_haverly_at_the_root(monkeypatch, case):
-    """Graduation regression (#1944): the default lineq rows close Haverly's root.
+def test_default_relaxation_closes_haverly_at_the_root(monkeypatch, case, python_routes):
+    """Graduation regression (#1944): the default lineq rows tighten Haverly's tree.
 
     Haverly's q-formulation with the composition rows ``sum_l q_l = 1`` times each
-    flow is the pq-formulation, whose LP closes these instances. Measured before
-    the graduation: 59 / 125 / 67 nodes. The optimum must be unchanged.
+    flow is the pq-formulation. On the native spatial kernel (removed with the
+    duplicate Python routes) its LP closed all three at the root. On the Python tree
+    the rows close case 1 at the root and never cost a node: measured 3 -> 1, 7 -> 3
+    and 3 -> 3 nodes. The optimum must be unchanged.
     """
     import os
     import sys
@@ -429,10 +431,11 @@ def test_default_relaxation_closes_haverly_at_the_root(monkeypatch, case):
         monkeypatch.setenv("DISCOPT_RLT_LINEQ", flag)
         r = pool18.build_pool(pool18.haverly(case), "q")[0].solve(time_limit=60)
         assert r.status == "optimal" and r.gap_certified, (flag, r.status)
-        assert r.algorithm_route.startswith("native-spatial"), r.algorithm_route
+        assert r.algorithm_route.startswith("spatial-bb"), r.algorithm_route
         out[flag] = r
-    assert out["1"].node_count == 1, out["1"].node_count
-    assert out["0"].node_count > 1, out["0"].node_count
+    assert out["1"].node_count <= out["0"].node_count, (out["1"].node_count, out["0"].node_count)
+    if case == 1:
+        assert out["1"].node_count == 1 < out["0"].node_count, out["0"].node_count
     ref = out["0"].objective
     assert abs(out["1"].objective - ref) <= 1e-6 * (1.0 + abs(ref))
 

@@ -28,7 +28,6 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 import numpy as np
@@ -152,77 +151,9 @@ def test_may_fire_tracks_the_default_caps(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_polish_does_not_import_jax():
-    code = (
-        "import sys, numpy as np, logging; logging.disable(logging.CRITICAL)\n"
-        "from discopt.modeling.core import Model\n"
-        "from discopt.solver import _native_exit_primal_polish\n"
-        "m = Model('t'); xs = [m.integer(f'x{i}', lb=0, ub=4) for i in range(5)]\n"
-        "m.subject_to(sum(xs) <= 3); m.minimize(-(xs[0] * xs[1] * xs[2]) + 0.1 * sum(xs))\n"
-        "assert 'jax' not in sys.modules, 'precondition: jax loaded before the polish'\n"
-        "out = _native_exit_primal_polish(m, np.zeros(5), 0.0, -10.0, 5, None)\n"
-        "assert out is not None and abs(out[1] + 0.7) < 1e-9, out\n"
-        "print('JAX_LOADED', 'jax' in sys.modules)\n"
-    )
-    env = {k: v for k, v in os.environ.items() if k != "DISCOPT_NLP_EVAL"}
-    p = subprocess.run(
-        [sys.executable, "-c", code], capture_output=True, text=True, cwd="/", env=env
-    )
-    assert p.returncode == 0, p.stderr[-2000:]
-    assert "JAX_LOADED False" in p.stdout, p.stdout
-
-
 # ---------------------------------------------------------------------------
 # Budget plumbing on a clock-limited kernel exit
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.usefixtures("other_routes")
-def test_clock_limited_kernel_exit_leaves_the_polish_a_live_deadline(monkeypatch):
-    """Drive the real nvs13 solve through the native kernel, then make the kernel
-    behave like a clock-limited exit: hold the call until its own full deadline
-    (base time limit + the extension it was granted) and report ``time_limit``.
-    Before #1870 the polish was called with the stale base deadline -- already in
-    the past -- and could enumerate nothing."""
-    import discopt.modeling as dm
-    from discopt import _rust
-    from discopt import solver as S
-
-    seen: dict = {}
-    real_kernel = _rust.solve_spatial_tree_py
-
-    def clock_limited_kernel(**kw):
-        t_in = time.perf_counter()
-        res = real_kernel(**kw)
-        full = float(kw.get("time_limit_s") or 0.0) + float(
-            kw.get("incumbent_time_extension_s") or 0.0
-        )
-        seen["kernel_ext"] = kw.get("incumbent_time_extension_s")
-        while time.perf_counter() < t_in + full:
-            time.sleep(0.01)
-        res["status"] = "time_limit"
-        return res
-
-    real_polish = S._native_exit_primal_polish
-
-    def recording_polish(model, x_flat, obj_val, bound_val, n_orig, deadline, source=None):
-        seen["slack"] = None if deadline is None else deadline - time.perf_counter()
-        return real_polish(model, x_flat, obj_val, bound_val, n_orig, deadline, source=source)
-
-    monkeypatch.setattr(_rust, "solve_spatial_tree_py", clock_limited_kernel)
-    monkeypatch.setattr(S, "_native_exit_primal_polish", recording_polish)
-    # Under load nvs13's seed can find no point; the kernel then runs as a capped
-    # #2421 trial, and a forced ``time_limit`` exit of a trial goes to the Python tree
-    # (the trial hand-off). This test is about the kernel exit's polish deadline.
-    monkeypatch.setattr(S, "_kernel_seed_gate_enabled", lambda: False)
-
-    r = dm.from_nl(str(NVS13)).solve(time_limit=12.0)
-    assert (r.algorithm_route or "").startswith("native-spatial"), r.algorithm_route
-    assert "slack" in seen, "the polish never ran -- the probe measured nothing"
-    reserve = (r.solver_stats or {}).get("budget/polish_reserve_s")
-    assert reserve is not None and reserve > 0.0, r.solver_stats
-    # The polish starts with (most of) the withheld slice still ahead of it.
-    assert seen["slack"] is not None and seen["slack"] > 0.5 * reserve, (seen, reserve)
 
 
 def test_continuous_solve_with_duals_does_not_import_jax():

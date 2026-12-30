@@ -115,15 +115,12 @@ _PROPAGATE_KEYS = {
 }  # fmt: skip
 
 
-@pytest.mark.usefixtures("other_routes")
-def test_kernel_certifies_the_squared_distance_model(monkeypatch):
-    """Default (flag ON): the native kernel certifies d* = 0.25 (measured 27 nodes).
-    With ``=0`` the model stays on the Python tree (measured uncertified after 9991
-    nodes / 30 s), so no OFF solve is run here."""
-    monkeypatch.delenv(FLAG, raising=False)
+def test_default_path_certifies_the_squared_distance_model():
+    """The default path (the ``discopt-solver`` crate) certifies d* = 0.25. Before the
+    duplicate Python routes were removed this ran the native kernel under the flag
+    (measured 27 nodes); the Python tree alone ends uncertified (9991 nodes / 30 s)."""
     # 30 s is a backstop over the ~0.1 s measured, not the quality bar.
     r = _spread().solve(time_limit=30)
-    assert (r.algorithm_route or "").startswith("native-spatial"), r.algorithm_route
     assert r.status == "optimal" and r.gap_certified, (r.status, r.algorithm_route)
     assert r.objective == pytest.approx(0.25, abs=1e-6)
     # Maximization: the certified bound is an upper bound on d* = 0.25.

@@ -184,7 +184,7 @@ def test_a_child_that_fails_is_reported_not_swallowed(monkeypatch, caplog):
     assert _gone(d)
 
 
-def test_solve_takes_the_process_dives_point(monkeypatch):
+def test_solve_takes_the_process_dives_point(monkeypatch, python_routes):
     """End to end: with the phase finding nothing, ``Model.solve`` gets its point from
     the dive process and its own bounds are untouched."""
     started = []

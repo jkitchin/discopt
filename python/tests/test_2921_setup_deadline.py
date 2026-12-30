@@ -59,7 +59,6 @@ PHASES = [
     "the presolve route",
     "the recentring check",
     "recording the declared model",
-    "the convex kernel",
     "building the point check",
     "the domain check",
     "the declared-box check",
@@ -84,7 +83,7 @@ _POINTS_BEFORE = {
 
 @pytest.mark.smoke
 @pytest.mark.parametrize("phase", PHASES)
-def test_expiry_in_any_phase_ends_the_solve_without_an_engine(phase, monkeypatch, other_routes):
+def test_expiry_in_any_phase_ends_the_solve_without_an_engine(phase, monkeypatch, python_routes):
     m = _chain(4)
     rows = [(id(c), c.sense) for c in m._constraints]
     bounds = [(v.lb.copy(), v.ub.copy()) for v in m._variables]
@@ -101,11 +100,13 @@ def test_expiry_in_any_phase_ends_the_solve_without_an_engine(phase, monkeypatch
     assert rows == [(id(c), c.sense) for c in m._constraints]
     for v, (lo, hi) in zip(m._variables, bounds, strict=True):
         assert np.array_equal(v.lb, lo) and np.array_equal(v.ub, hi)
+    # On any route: the default one takes 0.03 s, the Python tree 2.5 s (15 s on CI).
+    monkeypatch.undo()
     assert m.solve(time_limit=30).x is not None
 
 
 @pytest.mark.smoke
-def test_the_phases_are_the_ones_a_solve_goes_through(monkeypatch, other_routes):
+def test_the_phases_are_the_ones_a_solve_goes_through(monkeypatch, python_routes):
     seen: set = set()
     for name in _POINTS_BEFORE["the search"]:
         monkeypatch.setattr(*name, lambda *a, **k: None)
@@ -168,6 +169,14 @@ def test_what_the_crate_found_is_not_lost(found, monkeypatch):
         assert r.wall_time == pytest.approx(r.rust_time + r.python_time)
 
 
+def _crate_or_python_tree(crate, monkeypatch):
+    """``"1"``: the default (the Rust crate is asked); ``"0"``: it steps aside."""
+    if crate == "0":
+        monkeypatch.setattr(
+            _solver, "_crate_declines", lambda options: "a test of the Python routes"
+        )
+
+
 #: The phases that walk every row, and which of its walks, by whether the Rust crate is asked
 #: first. The second one of the set-up finds the depth of the expressions. The later phases
 #: that need it have it from there, and walk nothing: the look at the model for the crate and
@@ -184,9 +193,7 @@ _WALKS = {
 def test_a_walk_stops_in_the_middle(crate, phase, nth, monkeypatch):
     """Each walk looks at the clock at least once a row, so a large model does not have to
     reach the end of one. Counted, not timed: the same on any machine."""
-    monkeypatch.setenv("DISCOPT_SPATIAL_CRATE", crate)
-    for other in ("CONTINUOUS", "GEOMETRIC"):  # they would answer before the walk
-        monkeypatch.setenv(f"DISCOPT_{other}_CRATE", "0")
+    _crate_or_python_tree(crate, monkeypatch)
     rows = 60
     for name in _POINTS_BEFORE["the search"]:
         monkeypatch.setattr(*name, lambda *a, **k: None)
@@ -209,7 +216,7 @@ def test_a_walk_stops_in_the_middle(crate, phase, nth, monkeypatch):
 def test_a_large_model_stops_soon_after_its_limit(crate, monkeypatch):
     """Against the same solve with the clock off, which walks the whole model. The limit is
     over before anything could be found, however fast the machine is."""
-    monkeypatch.setenv("DISCOPT_SPATIAL_CRATE", crate)
+    _crate_or_python_tree(crate, monkeypatch)
     models = [_chain(8000) for _ in range(6)]
     took = {"off": np.inf, "on": np.inf}
     for i, m in enumerate(models):
@@ -243,7 +250,7 @@ def test_a_small_model_is_never_stopped(monkeypatch):
 
 @pytest.mark.smoke
 @pytest.mark.parametrize("phase", ["validating the model", "the search"])
-def test_the_limit_binds_under_deterministic_too(phase, monkeypatch, other_routes):
+def test_the_limit_binds_under_deterministic_too(phase, monkeypatch, python_routes):
     """It is the caller's ``time_limit``, which that mode keeps (#1371); the shares of it
     that size a step are what the mode drops."""
     _expire_at(monkeypatch, phase)

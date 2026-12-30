@@ -55,7 +55,7 @@ class TestQPBackendSeam:
         with pytest.raises(ModuleNotFoundError):
             importlib.import_module("discopt.solvers.qp_highs")
 
-    @pytest.mark.usefixtures("other_routes")
+    @pytest.mark.usefixtures("python_routes")
     def test_default_routes_to_pounce(self, monkeypatch):
         # POUNCE is the universal default QP engine.
         pounce_calls = _spy(monkeypatch, "_solve_qp_pounce")
@@ -73,7 +73,7 @@ class TestQPBackendSeam:
         assert abs(res.objective - 0.5) < 1e-4
         assert pounce_calls == [True]
 
-    @pytest.mark.usefixtures("other_routes")
+    @pytest.mark.usefixtures("python_routes")
     def test_pounce_request_routes_to_pounce(self, monkeypatch):
         pounce_calls = _spy(monkeypatch, "_solve_qp_pounce")
         res = _build_qp().solve(nlp_solver="pounce", time_limit=30)

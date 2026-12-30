@@ -323,7 +323,7 @@ def test_guards_keep_the_legacy_rule(monkeypatch, env, solve_kw):
 
 
 @pytest.mark.smoke
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_the_race_runs_on_an_adopted_instance(monkeypatch):
     """§6: the guard test above must not pass because the race never runs at all."""
     monkeypatch.delenv("DISCOPT_IPX_RACE", raising=False)
@@ -399,7 +399,7 @@ def _race_arms(monkeypatch):
     "name,premise_required",
     [(n, True) for n in _LIFT_WIDE_MARGIN] + [(n, False) for n in _LIFT_AT_THE_CLIFF],
 )
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_bound_neutral_where_the_lift_certifies_in_its_slice(name, premise_required, monkeypatch):
     """Where the lift certifies inside its first slice, the race must return
     exactly the legacy answer: same certified objective, same tree.
@@ -467,7 +467,8 @@ def test_the_race_declines_a_lift_that_loses(monkeypatch):
 
     The race is the Python route's: by default the Rust solver takes the whole model
     (0.5 s), so the route is named here."""
-    monkeypatch.setenv("DISCOPT_SPATIAL_CRATE", "0")
+    real_declines = S._crate_declines
+    monkeypatch.setattr(S, "_crate_declines", lambda options: "a test of the Python routes")
     monkeypatch.delenv("DISCOPT_IPX_CHEAP_FIRST", raising=False)
     monkeypatch.delenv("DISCOPT_IPX_RACE", raising=False)
     arms = []
@@ -485,7 +486,7 @@ def test_the_race_declines_a_lift_that_loses(monkeypatch):
     assert "unlifted" in arms, f"the un-lifted arm never ran: {arms}"
     assert not math.isnan(r.wall_time)
 
-    monkeypatch.delenv("DISCOPT_SPATIAL_CRATE")
+    monkeypatch.setattr(S, "_crate_declines", real_declines)
     r = _dense_qp(15, 0).solve(time_limit=60.0)
     assert r.status == "optimal" and r.gap_certified
     assert r.objective == pytest.approx(-1060.5575443498, rel=1e-6)

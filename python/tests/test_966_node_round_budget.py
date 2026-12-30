@@ -401,9 +401,9 @@ def test_hess_gate_multistart_site_differential(monkeypatch):
         raise RuntimeError("test: relaxer disabled to force the multistart site")
 
     monkeypatch.setattr(mc_mod2.MccormickLPRelaxer, "__init__", _no_relaxer)
-    # The native Rust spatial kernel (#764) would solve this model without ever
-    # entering the Python node loop under test — force the Python route.
-    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
+    # The Rust solver would answer this model without ever entering the Python node
+    # loop under test — force the Python route.
+    monkeypatch.setattr(solver_mod, "_crate_declines", lambda options: "the Python tree")
 
     def _minlp():
         # Mixed-integer + nonconvex so the solve routes through the spatial

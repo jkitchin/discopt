@@ -26,8 +26,7 @@ import numpy as np
 import pytest
 from discopt._relax import soc_outer as SO
 
-# These look inside the convex route that the Rust crate stands in for (#2914).
-pytestmark = pytest.mark.usefixtures("other_routes")
+pytestmark = pytest.mark.usefixtures("python_routes")
 
 FLAG = "DISCOPT_OA_SOC_OUTER"
 DATA = Path(__file__).parent / "data" / "issue_2059"
@@ -172,19 +171,6 @@ def test_flag_parsing(monkeypatch, raw, expected):
 SWITCH = "DISCOPT_CONVEX_ROUTE_SOC_HIGHS"
 
 
-@pytest.mark.parametrize(
-    "raw, expected",
-    [(None, True), ("0", False), ("1", True), ("on", True)],
-)
-def test_route_switch_flag_parsing(monkeypatch, raw, expected):
-    """#2237: graduated default ON; ``=0`` keeps routed models on the in-house master."""
-    if raw is None:
-        monkeypatch.delenv(SWITCH, raising=False)
-    else:
-        monkeypatch.setenv(SWITCH, raw)
-    assert SO.soc_outer_route_highs_enabled() is expected
-
-
 def _card_portfolio(n=8, K=3, seed=4):
     rng = np.random.default_rng(seed)
     mu = np.round(rng.uniform(0.02, 0.15, n), 4)
@@ -240,88 +226,6 @@ def _route_solve(model, **kw):
 def _route_env(monkeypatch):
     for var in (SWITCH, FLAG, "DISCOPT_CONVEX_ROUTE_OA_MASTER", "DISCOPT_CONVEX_MINLP_ROUTE"):
         monkeypatch.delenv(var, raising=False)
-
-
-@pytest.mark.usefixtures("_route_env")
-@pytest.mark.parametrize("switch", ["1", "0"])
-def test_route_runs_a_ball_model_on_the_highs_master(monkeypatch, switch):
-    """#2237: the route's default master is the in-house one, where the block is not
-    built; for a model the block applies to, the route's own pick moves to HiGHS and
-    the block is built. Before #2237 the default route ran this model on the in-house
-    master with no block (the ``"0"`` arm)."""
-    pytest.importorskip("highspy")
-    monkeypatch.setenv(SWITCH, switch)
-    r = _route_solve(_card_portfolio())
-    route = r.algorithm_route or ""
-    stats = r.solver_stats or {}
-    assert route.startswith("mip-nlp/lp_nlp_bb"), route  # the route took it
-    assert "fell back" not in route, route
-    assert r.status == "optimal" and r.gap_certified, (r.status, r.objective, r.bound)
-    assert r.bound >= r.objective - 1e-9  # maximisation: the bound may not pass it
-    if switch == "1":
-        assert "master=highs" in route, route
-        assert stats.get("oa/soc_outer_master_switch") == 1.0, stats  # fired (section 6)
-        assert stats.get("oa/soc_outer_rows") == 1.0, stats
-    else:
-        assert "master=simplex" in route, route
-        assert "oa/soc_outer_rows" not in stats, stats
-
-
-@pytest.mark.usefixtures("_route_env")
-def test_route_switch_agrees_with_the_in_house_master():
-    pytest.importorskip("highspy")
-    on = _route_solve(_card_portfolio())
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setenv(SWITCH, "0")
-        off = _route_solve(_card_portfolio())
-    assert (on.solver_stats or {}).get("oa/soc_outer_master_switch") == 1.0
-    assert on.objective == pytest.approx(off.objective, rel=1e-6)
-
-
-@pytest.mark.usefixtures("_route_env")
-@pytest.mark.usefixtures("no_presolve_apply")
-def test_a_model_without_a_ball_stays_on_the_in_house_master():
-    """The switch is structural: no norm-ball row, no block, no switch (the 47 routed
-    syn/rsyn instances, where a HiGHS default failed bar 2, are all of this kind)."""
-    pytest.importorskip("highspy")
-    from discopt.modeling.core import from_nl
-
-    r = _route_solve(from_nl(str(Path(__file__).parent / "data" / "minlplib_nl" / "gbd.nl")))
-    route = r.algorithm_route or ""
-    assert route.startswith("mip-nlp/lp_nlp_bb") and "master=simplex" in route, route
-    assert not any("soc_outer" in k for k in (r.solver_stats or {})), r.solver_stats
-    assert r.status == "optimal"
-
-
-@pytest.mark.usefixtures("_route_env")
-@pytest.mark.parametrize("how", ["caller_milp_solver", "env_master"])
-def test_an_explicit_in_house_master_is_not_switched(monkeypatch, how):
-    """The switch refines only a master the route picked itself."""
-    pytest.importorskip("highspy")
-    kw = {}
-    if how == "caller_milp_solver":
-        kw["milp_solver"] = "simplex"
-    else:
-        monkeypatch.setenv("DISCOPT_CONVEX_ROUTE_OA_MASTER", "simplex")
-    r = _route_solve(_card_portfolio(), **kw)
-    route = r.algorithm_route or ""
-    assert route.startswith("mip-nlp/lp_nlp_bb") and "master=simplex" in route, route
-    assert "oa/soc_outer_rows" not in (r.solver_stats or {})
-    assert r.status == "optimal" and r.gap_certified
-
-
-@pytest.mark.usefixtures("_route_env")
-def test_no_switch_without_highspy(monkeypatch):
-    """No default path needs HiGHS: without ``highspy`` the ball model stays on the
-    in-house master, block-free, and still certifies."""
-    import sys
-
-    monkeypatch.setitem(sys.modules, "highspy", None)
-    r = _route_solve(_card_portfolio())
-    route = r.algorithm_route or ""
-    assert route.startswith("mip-nlp/lp_nlp_bb") and "master=simplex" in route, route
-    assert "oa/soc_outer_rows" not in (r.solver_stats or {})
-    assert r.status == "optimal" and r.gap_certified
 
 
 def test_solve_lp_nlp_bb_switch_needs_the_block_and_validates(monkeypatch):

@@ -68,7 +68,5 @@ def _assert_bound_admits(model, witness, value, **solve):
 @pytest.mark.parametrize("kernel", ["1", "0"])
 @pytest.mark.parametrize("seed", [324, 487, 500, 837, 1263])
 def test_convex_kernel_and_nlp_bb_keep_the_optimum(monkeypatch, seed, kernel):
-    monkeypatch.setenv("DISCOPT_CONVEX_MINLP_ROUTE", "0")
-    monkeypatch.setenv("DISCOPT_CONVEX_KERNEL", kernel)
     m, witness, value = _planted(seed, quadratic=True)
     _assert_bound_admits(m, witness, value, time_limit=5)

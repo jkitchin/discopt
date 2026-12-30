@@ -39,6 +39,8 @@ def _pins(monkeypatch):
     # Keep the test short: the slice is ~1.4 s, so the floor must sit below the
     # ~1.4 s the scripted run 1 leaves behind.
     monkeypatch.setattr(_solver, "_MILP_REENTRY_MIN_S", 0.2, raising=False)
+    # The re-entry lives on the Python MILP route; the crate answers a pure MILP first.
+    monkeypatch.setattr(_solver, "_crate_declines", lambda options: "the Python tree")
 
 
 def _milp_route_model() -> Model:

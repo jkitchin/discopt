@@ -30,6 +30,8 @@ from discopt._relax import node_reduce as nr
 from discopt._relax import problem_classifier as pc
 from discopt._relax import term_classifier as tc
 
+pytestmark = pytest.mark.usefixtures("python_routes")
+
 
 class _Boom(RuntimeError):
     """The injected defect; a distinct type so an assertion cannot match by luck."""
@@ -107,7 +109,7 @@ class _TreeProxy:
 
 
 @pytest.fixture(autouse=True)
-def _python_routes(other_routes):
+def _python_routes(python_routes):
     """Every handler here is on the Python routes; keep each solve there. A
     ``deterministic=True`` solve goes to the Rust crate since #2972, and the crate
     calls none of these Python functions."""
@@ -166,21 +168,6 @@ def test_milp_root_lp_bound_still_computed():
     assert res.root_bound is not None and np.isfinite(res.root_bound)
 
 
-def test_native_spatial_kernel_defect_fails_the_solve(monkeypatch):
-    """A raise from the native kernel used to reroute the solve to the Python tree
-    silently; ``build_spatial_kernel_spec`` returning ``None`` is the decline."""
-    calls: list[int] = []
-
-    def _fake(**_k):
-        calls.append(1)
-        raise _Boom("kernel")
-
-    monkeypatch.setattr(rust, "solve_spatial_tree_py", _fake)
-    with pytest.raises(_Boom, match="kernel"):
-        _bilinear().solve(time_limit=30, deterministic=True)
-    assert calls, "the native spatial kernel was never reached"
-
-
 def test_problem_classification_defect_fails_the_solve(monkeypatch):
     calls: list[int] = []
     monkeypatch.setattr(
@@ -190,23 +177,6 @@ def test_problem_classification_defect_fails_the_solve(monkeypatch):
     )
     with pytest.raises(_Boom, match="classify"):
         _bilinear().solve(time_limit=30, deterministic=True)
-    assert calls
-
-
-def test_convex_minlp_route_classification_defect_propagates(monkeypatch):
-    calls: list[int] = []
-    monkeypatch.setattr(
-        pc,
-        "classify_problem",
-        _raise_from("_convex_minlp_auto_route", pc.classify_problem, calls, "route"),
-    )
-    m = dm.Model("route_1520")
-    x = m.continuous("x", lb=0.0, ub=4.0)
-    b = m.binary("b")
-    m.minimize((x - 1.5) ** 2 + b)
-    m.subject_to(x <= 3 * b + 0.5)
-    with pytest.raises(_Boom, match="route"):
-        solver._convex_minlp_auto_route(m)
     assert calls
 
 

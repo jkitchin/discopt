@@ -18,8 +18,6 @@ from discopt import debug
 from discopt.debug.engine import Control
 from discopt.debug.session import DebugSession
 
-KERNEL = "DISCOPT_NATIVE_SPATIAL_KERNEL"
-
 
 class _Count:
     def __init__(self):
@@ -38,32 +36,6 @@ def _ncnlp():
     y = m.continuous("y", lb=-3, ub=3)
     m.minimize(x**4 - 3 * x**2 + y**2 + x * y)
     return m
-
-
-@pytest.mark.usefixtures("other_routes")
-def test_plain_solve_still_takes_the_kernel(monkeypatch):
-    """The model is on the kernel's route, so the debug test below exercises the fix."""
-    monkeypatch.delenv(KERNEL, raising=False)
-    r = _ncnlp().solve()
-    assert r.status == "optimal"
-    assert "native-spatial" in (r.algorithm_route or ""), r.algorithm_route
-
-
-@pytest.mark.usefixtures("other_routes")
-def test_attached_debugger_sees_checkpoints_on_kernel_route(monkeypatch):
-    monkeypatch.delenv(KERNEL, raising=False)
-    plain = _ncnlp().solve()
-    c = _Count()
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        r = _ncnlp().solve(debug=DebugSession(c))
-    assert c.n > 0, "debugger never called"
-    assert {"iter_start", "terminated"} <= c.kinds, c.kinds
-    # The route change is announced (#1678), since node counts differ from a plain solve.
-    assert any("debug" in str(w.message) and "native" in str(w.message) for w in caught)
-    assert "Python tree" in (r.algorithm_route or ""), r.algorithm_route
-    assert r.status == plain.status == "optimal"
-    assert r.objective == pytest.approx(plain.objective, abs=1e-6)
 
 
 def test_instruments_this_solve_only_at_the_outermost_solve():
@@ -111,10 +83,10 @@ def test_attached_debugger_skips_highs_on_a_pure_milp(monkeypatch):
     assert r.objective == pytest.approx(plain.objective, abs=1e-6)
 
 
-def test_route_without_a_tree_warns_instead_of_staying_silent(monkeypatch):
+@pytest.mark.usefixtures("python_routes")
+def test_route_without_a_tree_warns_instead_of_staying_silent():
     """The LP route in Python has no tree to step through; the session sees nothing, and is
     told so. (That of the Rust solver pauses at its end, #2933.)"""
-    monkeypatch.setenv("DISCOPT_LP_CRATE", "0")
     m = dm.Model("lp")
     x = m.continuous("x", lb=0, ub=4)
     y = m.continuous("y", lb=0, ub=4)

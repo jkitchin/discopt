@@ -313,16 +313,6 @@ def test_a_model_without_integers_has_none_to_branch_on_first(monkeypatch):
     assert solver._branch_priority_integer_vars(m) == frozenset()
 
 
-def test_the_early_look_at_convexity_has_a_limit():
-    from discopt import solver
-
-    m = dm.Model("m")
-    x = [m.continuous(f"x{i}", lb=-1, ub=1) for i in range(60)]
-    m.minimize(dm.sum([a * b for a, b in itertools.combinations(x, 2)]))
-    assert solver._plainly_nonconvex(m, 60.0) is True
-    assert solver._plainly_nonconvex(m, 0.0) is False  # not decided
-
-
 # ---------------------------------------------------------------- the MIP-NLP methods
 
 

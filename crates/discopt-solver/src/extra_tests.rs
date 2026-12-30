@@ -30,7 +30,9 @@ fn repr(m: &Model) -> ModelRepr {
 }
 
 fn bounds(m: &Model) -> PatternBounds {
-    pattern_bounds::tighten(&repr(m), None).unwrap().unwrap()
+    pattern_bounds::tighten(&repr(m), &[], None)
+        .unwrap()
+        .unwrap()
 }
 
 fn vars<const N: usize>(m: &mut Model, kind: VarType, low: f64, high: f64) -> [Var; N] {

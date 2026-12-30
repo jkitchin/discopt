@@ -16,7 +16,12 @@ import pytest
 from discopt.validation import feasibility
 from discopt.validation.feasibility import verify_point
 
-OLD_ROUTES = ("DISCOPT_LINEAR_CRATE", "DISCOPT_CONVEX_CRATE", "DISCOPT_SPATIAL_CRATE")
+
+def _old_routes(monkeypatch):
+    """The Python routes, which the crate's classes used to yield to."""
+    from discopt import solver
+
+    monkeypatch.setattr(solver, "_crate_declines", lambda options: "the Python tree")
 
 
 def _model(coefs, ubs, rhs, kind="linear", equality=False):
@@ -220,8 +225,8 @@ def test_a_withheld_point_is_reported_whoever_refused_it(refused_inside):
 def test_no_route_certifies_a_corner_that_misses_its_row(
     coefs, ubs, rhs, kind, old_routes, monkeypatch
 ):
-    for name in OLD_ROUTES if old_routes else ():
-        monkeypatch.setenv(name, "0")
+    if old_routes:
+        _old_routes(monkeypatch)
     m, _ = _model(coefs, ubs, rhs, kind)
     r = m.solve(time_limit=30)
     assert r.status in ("feasible", "unknown", "infeasible"), r.status
@@ -232,8 +237,8 @@ def test_no_route_certifies_a_corner_that_misses_its_row(
 @pytest.mark.parametrize("kind", KINDS)
 @pytest.mark.parametrize("coefs, ubs, rhs", MET)
 def test_a_corner_met_as_written_is_still_certified(coefs, ubs, rhs, kind, old_routes, monkeypatch):
-    for name in OLD_ROUTES if old_routes else ():
-        monkeypatch.setenv(name, "0")
+    if old_routes:
+        _old_routes(monkeypatch)
     m, x = _model(coefs, ubs, rhs, kind)
     r = m.solve(time_limit=30)
     assert r.status == "optimal" and r.gap_certified

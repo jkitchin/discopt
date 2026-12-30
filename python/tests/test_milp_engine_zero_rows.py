@@ -13,6 +13,7 @@ import discopt.modeling as dm
 import pytest
 
 
+@pytest.mark.usefixtures("python_routes")
 @pytest.mark.smoke
 @pytest.mark.parametrize("sense", ["min", "max"])
 def test_a_constraint_free_milp_is_solved_by_the_engine(monkeypatch, sense):

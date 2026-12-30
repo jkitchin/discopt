@@ -97,7 +97,7 @@ def test_affine_evaluator_does_not_decompose_builder_rows():
     assert decomposed == []
 
 
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_affine_evaluator_is_built_inside_the_budget(monkeypatch):
     """Built before ``solve_model`` starts (charged to ``time_limit``), not after it."""
     import discopt._affine_evaluator as AE
@@ -131,7 +131,6 @@ def test_pre_work_is_reported_in_wall_time(monkeypatch):
     ``rust_time + python_time == wall_time`` partition holds."""
     import discopt._relax.factorable_reform as FR
 
-    monkeypatch.setenv("DISCOPT_CONVEX_KERNEL", "0")
     calls = []
     orig = FR._max_expr_node_count
 

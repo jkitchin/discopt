@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import discopt.modeling as dm
 import numpy as np
-import pytest
 from discopt._relax.spatial_producer import solve_with_native_kernel
 
 # The issue's model and its optimum (Python tree, 5 nodes; kernel with the split, 1).
@@ -68,32 +67,3 @@ def test_split_closes_the_issue_models_root():
     assert OPT - b["on"][0] <= 1e-4 * OPT, b
     assert OPT - b["off"][1] > 1e-2 * OPT, b
     assert len(b) == 2
-
-
-@pytest.mark.usefixtures("other_routes")
-def test_flag_reaches_the_kernel_by_default(monkeypatch):
-    """``Model.solve`` passes the flag through: on by default (graduated in #2651)
-    it registers one form per square and certifies, where the issue's default solve
-    did not return."""
-    monkeypatch.delenv("DISCOPT_KERNEL_CONVEX_CUT_SPLIT", raising=False)
-    r1 = _issue_model().solve(nlp_solver="pounce", time_limit=60)
-    s1 = r1.solver_stats or {}
-    assert s1.get("tree/nodes") is not None, "solve did not take the native kernel"
-    assert s1.get("tree/cut_forms") == 100.0
-    assert r1.status == "optimal" and r1.gap_certified, (r1.status, r1.bound)
-    assert r1.objective == pytest.approx(OPT, abs=1e-6)
-    assert r1.bound <= OPT + 1e-6
-
-
-def test_flag_opts_out(monkeypatch):
-    """``=0`` keeps the single whole-form separator. Its own test: with the default arm
-    in one call it came to 15 s on a slow CI runner, the fast lane's whole budget."""
-    monkeypatch.setenv("DISCOPT_KERNEL_CONVEX_CUT_SPLIT", "0")
-    # A node budget, not a wall clock: with `time_limit=2` a coverage-traced CI
-    # runner ran out of the 2 s and returned without the kernel's stats
-    # (`certificate/repair_declined: deadline`). The time limit is a backstop.
-    r0 = _issue_model().solve(nlp_solver="pounce", max_nodes=5, deterministic=True, time_limit=120)
-    s0 = r0.solver_stats or {}
-    assert s0.get("tree/nodes") is not None, "solve did not take the native kernel"
-    assert s0.get("tree/cut_forms") == 1.0
-    assert r0.bound <= OPT + 1e-6

@@ -236,8 +236,9 @@ _STACK = (
 def _set_stack(monkeypatch, on: bool) -> None:
     """The flags of the reform, on the tree in Python in both arms: the flags alone send a
     solve there, so an arm without them would be answered by another engine."""
-    monkeypatch.setenv("DISCOPT_SPATIAL_CRATE", "0")
-    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
+    import discopt.solver as _solver
+
+    monkeypatch.setattr(_solver, "_crate_declines", lambda options: "a test of the Python tree")
     for k in _STACK:
         if on:
             monkeypatch.setenv(k, "1")

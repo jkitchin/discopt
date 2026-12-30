@@ -27,7 +27,11 @@ INSTANCE = Path(__file__).parent / "data" / "issue_2362" / "2122_p2.mps.gz"
 _SCRIPT = """
 import json, sys
 import discopt.modeling as dm
+import discopt.solver as S
 from discopt._rust import profile_counters_py, profile_reset_py
+# The monolithic Rust MILP engine behind the Python route, which these counters come from
+# (the python_routes fixture, in the child process).
+S._crate_declines = lambda options: "a test of the Python routes"
 m = dm.from_mps(sys.argv[1])
 profile_reset_py()
 r = m.solve(time_limit=60.0, gap_tolerance=1e-4)

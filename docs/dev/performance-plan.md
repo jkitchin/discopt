@@ -33215,7 +33215,30 @@ Nothing that `main` proves is lost and no two proofs disagree. The 105 have the 
 
 Neither switch loses a proof on either list when it is on. The cut unit proves `portfl-i-1` to `4`, the shares the 20 `gnash` models. On the `.nl` files both are neutral: with and without the cut unit six models that are proved have another tree (`nvs23` 184 and 144 nodes, `ex1252` 1,953 and 1,941, `ex8_5_4` 729 and 713), and the one point fewer is `heatexch_gen1` at the clock. (157 and not 158 as above: `kall_circles_c8a` was proved at 4.8 s of the 5 there.) Against `minlplib.solu`, 492 bounds, none wrong. Each of the 514 points passes `verify_point` on the file as `from_nl` reads it; two complementarity files could not be checked that way.
 
-**A point near a pole, still open.** Shares take a sum with positive weights over variables with the lower bound 0. For any other `t` that a row defines, `z / t >= 2` with `z <= t` by the rows, which has no solution, is still answered with `t = 6e-14` and `z = 1e-13`: each row holds within its tolerance, the quotient of the point is 2.2, and that of the `t` its row gives is 1. The tree in Python and `DISCOPT_SHARE_COLUMNS=0` do the same for a sum that shares do take. It was so before the shares.
+**A point near a pole** (closed 2026-12-29). Shares take a sum with positive weights over variables with the lower bound 0. For any other `t` that a row defines, `z / t >= 2` with `z <= t` by the rows, which has no solution, was answered with `t = 6e-14` and `z = 1e-13`: each row holds within its tolerance, the quotient of the point is 2.2, and that of the `t` its row gives is 1. The tree in Python and `DISCOPT_SHARE_COLUMNS=0` did the same for a sum that shares do take. It was so before the shares.
+
+`PointCheck` now judges such rows together (`open_near_a_pole`, `point_check.rs`). It looks at each row, and the objective, with a column within 1e-2 of the pole of a divisor, a logarithm or a negative power. Each column is moved by what the other rows are missed by, over its slope there and at most 1e-4. If that changes the value of the row by more than 1e-4 of its largest term, the point is moved onto its rows and judged there, or refused. The same goes where the row itself is missed by more than that, and no column can repair it without breaking another row or a bound. `verify_point` asks the same code (`PoleCheck`), so every route has the rule, and a point that fails it after the repair is not returned as `feasible` either. No bound depends on any of this, so there is no switch.
+
+| | `main` | now |
+|---|---|---|
+| 14 small models near a pole, 3 routes each, 42 runs: certified and wrong | 20 | 0 |
+| the same, a point that is none; proofs that are right | 1; 15 | 0; 15 |
+| 320 random models with `DISCOPT_SHARE_COLUMNS=0`: wrong points | 13 | 0 |
+| the same, proved optimal; infeasible | 165; 8 | 165; 8 |
+| the same with shares, proved optimal; infeasible; wrong points | 211; 13; 0 | 212; 13; 0 |
+| 310 `.nl` files (183 and 127 above), 3 s, proved | 258 | 257 |
+| the same, with a point; wall | 299; 218 s | 299; 218 s |
+| 40 large MacMPEC models, 5 s, proved | 2 | 2 |
+
+The proof fewer is `tspn08`, at 2.99 s of the 3 on `main`; with 8 s both prove it, in 79 nodes and 4.3 s. Of the large models `pack-rig3-16` finds its point at about 5 s, in either build or in neither. No two proofs disagree, 328 bounds were held against `minlplib.solu` with none wrong, and the 514 points of both builds that could be read back pass the new `verify_point`.
+
+Three forms were wrong first:
+
+- *A divisor below 0.1 is not one near its pole.* In `pack-comp1-8` a divisor is `2 (x / 32 - 1/64)`, 0.006 at the solution, which is a mesh width: `x` is 0.1 away from the pole. The point at the optimum was refused and the proof lost. What counts is how far a column is from the pole.
+- *The scale of a row is not its slope times the column.* That is `1e12` for `z / (y - 0.6) = 2` at `y = 0.6 + 1e-12`, and any change was small by it. Poles away from 0 were still certified wrongly.
+- *A row missed by a lot is not wrong for that alone.* `ln u <= -30` at `u = 1e-9` is missed by 9, and a move of `1e-9` repairs it (#2942). `ln z - ln(y - 3) >= 1` is missed by 1 at `z = y - 3 = 6e-9`, and `z <= y - 3` allows no move that repairs it.
+
+What was left here, models with a Python function, rows inside a disjunct and the missing proofs, is section 294.
 
 **Models that recentring declines** are the caller's own solve now (`_UNRECENTRED_DEPTH`), and go to the Rust solver whatever their logic is. 79 models (those of `serialize_builder_cases.py`, the native GDPlib, 24 random disjunctive ones with an offset of 1e3 to 1e5), with `DISCOPT_RECENTRE_RATIO=1e-9` so that any offset asks for recentring: 26 were declined, all 26 are proved either way with the same values, 3.8 s against 16.1 s, and each point passes `verify_point`. The other 53 did not change.
 
@@ -33360,7 +33383,55 @@ A full round now reports the larger of the two (`DISCOPT_NODE_BOX_FLOOR`, defaul
 
 *Neutral.* 74 models at 8 s on the Python tree, with the crate and the kernel off: 53 proofs and 68 points in both arms, all points verified, 1,101 and 1,108 nodes and 85.8 and 85.5 s on the proved ones. On 12 of these the last digits of the bound went up. The rounding goes on the bound alone: a first version also gave it to the test that decides whether the separable bound becomes a row, and on `hda` that one extra row led the simplex to another vertex. It is ON as what §292 needs: a bound must not depend on which optimal basis the simplex ends in by more than the rounding.
 
-## 294. The slow tests that no CI lane runs: seventeen real failures (2026-12-30)
+## 294. Rows through a pole: a proof that there is no solution, and the points inside logic and beside callbacks (2026-12-29)
+
+Section 288 refused the points that rows near a pole let through one by one. Two things were left: such a model ended at its time limit and not as `infeasible`, and rows inside a disjunct, or in a model with a Python function, were still judged one by one.
+
+**The proof** (`crates/discopt-solver/src/through.rs`, part of `DISCOPT_SHARE_COLUMNS`). `z / t >= 2` with `z <= t` has no solution, but each box `0 <= z, t <= 1e-9` has points that miss a row by less than any tolerance, and no split of a box ends that. Let `c` be a point with `t = 0`, and `r_j = (x_j - c_j) / t`. A linear row `a (x - c) + b t <= 0` is `a r + b <= 0` for `t > 0`, with nothing of the pole left: `r >= 2` and `r <= 1`. A row counts if it holds with equality at `c`, or is broken there; one that is loose there says nothing next to the pole and is left out. The divisor may be any linear one that is 0 in the box and never below (or never above), and `ln z - ln t` is `ln r`. An integer column has a place per row, so a big-M row becomes `r - 1 + M s <= 0` with `s = (b - 1) / t`, and the search knows that `s` is 0 where `b` is 1 (`Completion::with_zeros`): it fixes one by the other in both directions and splits such a `b` before anything continuous. All coefficients are exact, and a row with one that is no floating point number is left out.
+
+**The points** (`python/discopt/validation/poles.py`). `DeclaredLogic` asks `PoleCheck` about the algebraic rows together with the rows of the disjuncts that are chosen, for up to 64 ways to choose; one that leaves nothing open is enough. A Python function, a spectral norm, `atan2` and `signpower`, which the crate has no form of, stand as a column at the value they have at the point.
+
+| | before | now |
+|---|---|---|
+| 8 small models without a solution, `discopt-solver`, 2 s: proved `infeasible` | 1 | 8, no node |
+| `max z / t` with `z <= t`; with `t == y + z` | open after 6,277 nodes; proved in 6,278 | proved in 1 node; in 1 |
+| 7 models with logic, 4 routes each: certified and wrong; other points that are none | 3; 1 | 0; 0 |
+| 8 models with callbacks, the routes that take them: certified and wrong; models with a point that is none | 2; 6 | 0; 0 |
+
+The two with callbacks were `optimal` for a model without a solution, by `dm.custom` on the route that certifies globally.
+
+*Random models* (150, `z t^-q` or `ln z - ln t` with one to three rows aimed at a corner where `t = 0`, half with a switch, a third with a disjunction; 1 s, default route). Points that keep each row exactly try to beat the bound or to refute `infeasible`: 106 models have one. With shares 126 are proved, without them 120: 8 more and 2 fewer. The two (seeds 101 and 127) stay open at 10 s too, the second with the right point and the bound -5.1 for -4, so this is a cost of the form and not of the clock. No answer is wrong in either, nor in the first 40 with `solver="bb"`. The 320 random models of section 288: 212 optimal and 13 infeasible, as before, and 605 checks with none wrong.
+
+*Panels*, against the commit before (`f9e4cac`), the two in turn, 4 models at a time:
+
+| | before | now |
+|---|---|---|
+| 310 `.nl` files of section 288, 3 s: proved, with a point, wall | 256, 300, 214 s | 256, 300, 215 s |
+| 40 large MacMPEC models, 5 s: proved, with a point, wall | 2, 16, 195 s | 2, 16, 196 s |
+
+No two proofs disagree, 10 have another number of nodes (39,525 and 39,534 over all), and 328 bounds held against `minlplib.solu` have none wrong. These files have few such rows: the panels say that nothing is lost, the small and the random models what is gained.
+
+*Property test.* `no_point_is_lost_to_a_row_through_the_pole` (`shares.rs`) builds 220 random models with shares and holds 669,061 new rows against exact points. With loose rows let through it fails at once.
+
+**A fault that the `.nl` panels did not show.** The first form of this lost 64 of the 107 random models of section 288 with a complementarity pair, and proved 147 where 212 were. The rows of a switch use shares such as `(b - 1) / t` that no row defines, since only `b = 1` matters to them. `pattern_bounds::tighten` (#2925) closes an open side that a column gains nothing from, took them for free columns, and put `(b - 1) / t` into `[-1e-6, 0]`. Every point with `b = 0` was then outside its bounds and refused, with the bound already at the optimum. The three reductions that see only the model, that one, `symmetry::halved` and `interchange::numbered`, now get the list of such columns (`Completion::with_loose`) and leave them alone. A new column that gets its value from outside the rows has to be on that list.
+
+**Where the points cannot be judged.** A check that is missing is not a model with nothing to check, and the first form of `poles.py` gave `None` for both. With an extension that has no `PoleCheck`, `solver="bb"` then certified 0 for `z / t >= 2`, `z <= t`, `t == x + y + z`, a model without a solution (review of #2977). There is now a third answer (`NotJudged`), for an older extension, a model that the crate has no form of, and an evaluator with other rows. If a divisor or the argument of a logarithm can come near its pole in the declared box, by intervals, the point stays and gets no certificate (`certificate/pole_check_unavailable`). A model that stays off its poles, as with `x / (y + 0.5)`, keeps its certificate. On this build none of the 184 `.nl` files of the repository is in that state.
+
+To say it aloud showed one more place: `verify_point(variables=...)` puts frozen records where the model has its columns, the crate had no form of that, and the point `z = 2e-15`, `t = 1e-15` passed. The records are now made columns, each for the one at its place in the expressions.
+
+**An integer beside a share that is not 0.** The rule moves the box of the integer from `c` to `c + 1`, and `c` can be the end `1.999999998` of `implied_bounds`, which has room: the 2 would then be cut off. The rule now takes whole `c` only. In 400 random models with an integer in a row through the pole, 304 of its 646 places are fractional, 240 of them by that room. In 1,500 such models the rule never met one at the end of a box, and no answer was wrong.
+
+**`optimal` and `infeasible` for one model.** Seed 66 is `optimal` at 0.5 with `DISCOPT_SHARE_COLUMNS=0` and `infeasible` now. Its rows leave `x0 = 0` only, where `z / x0^0.5` is `0 / 0`. The point has `x0 = 1.1e-11`, within the tolerance of the rows, and the model has no solution.
+
+**What is left.**
+
+- `solver="bb"`, the tree in Python, has none of the new rows. It ends open on these models, and no longer with a wrong answer.
+- The new rows have no switch of their own: `DISCOPT_SHARE_COLUMNS=0` leaves out the shares with them.
+- Rows that are not linear are not used at the pole. `z^2 <= t^2` with `z / t >= 2` ends open.
+- A function that stands at its value does not move. What a row is missed by is not followed through the function's argument.
+- A quotient over a pole inside a disjunct has no big-M, and that is refused by name, as before.
+
+## 295. The slow tests that no CI lane runs: seventeen real failures (2026-12-30)
 
 `slow and not correctness` runs in no lane of CI. On `main` (`91a3ce3fd`) 46 of its tests failed. 29 of them expect something that was changed on purpose. The other 17 were run on `main`, where 16 fail, and on 0.18.0, where 5 do. All pass now. Three of them were outdated after all (`test_1009`, whose budget of 0.05 s had become longer than its LP, a gap below what an MPCC in three rows can reach, and `ackley_2`, whose optimum is the first point tried). The others had five causes.
 

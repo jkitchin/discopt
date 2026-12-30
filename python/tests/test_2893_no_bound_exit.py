@@ -12,11 +12,11 @@ import pytest
 
 
 @pytest.mark.parametrize("maximize", [False, True])
+@pytest.mark.usefixtures("python_routes")
 def test_exit_without_a_bound_reports_the_interval_bound(monkeypatch, maximize):
     # oil's situation: the node LP is over the size cap, the root fallback proves
     # nothing, and the nodes are past the deadline when their interval bound is due.
     # alphaBB is off because it only runs up to 50 variables.
-    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
     monkeypatch.setattr(mccormick_lp, "_lp_lift_too_large", lambda *a: True)
     monkeypatch.setattr(solver, "_root_relaxation_lower_bound", lambda *a, **k: None)
     monkeypatch.setattr(solver, "_interval_bound_past_deadline", lambda *a: True)

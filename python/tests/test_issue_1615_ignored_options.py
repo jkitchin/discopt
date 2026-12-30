@@ -26,9 +26,7 @@ import re
 import warnings
 
 import discopt.modeling as dm
-import discopt.solver as solver_mod
 import pytest
-from discopt import SolverTuning
 
 
 def _haverly():
@@ -46,77 +44,6 @@ def _haverly():
     m.subject_to(p * y + 2 * cY <= 1.5 * (y + cY))
     m.maximize(9 * (x + cX) + 15 * (y + cY) - 6 * fA - 16 * fB - 10 * fC)
     return m
-
-
-@pytest.fixture
-def kernel_calls(monkeypatch):
-    """Record native-kernel hand-offs; decline them so the Python engine solves."""
-    calls: list[int] = []
-
-    def _fake(*args, **kwargs):
-        calls.append(1)
-        return None
-
-    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "1")
-    monkeypatch.setattr(solver_mod, "_try_native_spatial_kernel", _fake)
-    return calls
-
-
-def test_default_solve_reaches_native_kernel(kernel_calls):
-    """Control arm: proves the probe fires, so the routed-off tests mean something."""
-    r = _haverly().solve(time_limit=60)
-    assert kernel_calls, "default solve never consulted the native kernel"
-    assert r.objective == pytest.approx(400.0, abs=1e-3)
-
-
-def test_explicit_tuning_routes_off_native_kernel(kernel_calls):
-    r = _haverly().solve(time_limit=60, tuning=SolverTuning(root_fixpoint=False))
-    assert kernel_calls == []
-    assert r.objective == pytest.approx(400.0, abs=1e-3)
-
-
-@pytest.mark.parametrize(
-    "kw",
-    [
-        {"rlt": True},
-        {"rlt": False},
-        {"strategy": "depth_first"},
-        {"presolve": False},
-        {"in_tree_presolve_stride": 0},
-        {"obbt_at_root": False},
-    ],
-)
-def test_kernel_ignored_levers_route_to_python_engine(kernel_calls, kw):
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        r = _haverly().solve(time_limit=60, **kw)
-    assert kernel_calls == [], f"{kw} still handed the solve to the native kernel"
-    assert r.objective == pytest.approx(400.0, abs=1e-3)
-
-
-def test_kernel_lever_defaults_are_not_flagged():
-    assert (
-        solver_mod._native_kernel_ignored_levers(
-            strategy="best_first",
-            rlt="auto",
-            presolve=True,
-            in_tree_presolve_stride=1,
-            kwargs={},
-        )
-        == []
-    )
-
-
-def test_nlp_backend_requests_are_levers():
-    """#2420: an explicit Ipopt request is not read by the kernel's in-tree NLP; the
-    default backend names are not levers. #2584: neither are POUNCE options, which
-    the kernel route passes to every NLP solve it makes (#2421)."""
-    base = dict(strategy="best_first", rlt="auto", presolve=True, in_tree_presolve_stride=1)
-    lev = solver_mod._native_kernel_ignored_levers
-    for name in ("pounce", "ipm", "sparse_ipm", "simplex"):
-        assert lev(**base, kwargs={}, nlp_solver=name) == [], name
-    assert lev(**base, kwargs={}, nlp_solver="ipopt") == ["nlp_solver"]
-    assert lev(**base, kwargs={}, nlp_solver="cyipopt") == ["nlp_solver"]
 
 
 def test_mu_init_honoured_under_warm_start():
@@ -172,6 +99,7 @@ def test_hull_on_add_disjunction_is_honoured():
     assert r.root_bound == pytest.approx(9.0, abs=1e-4)
 
 
+@pytest.mark.usefixtures("python_routes")
 def test_bigm_on_add_disjunction_is_unchanged(monkeypatch):
     # Control: plain big-M on the same blocks keeps its weaker root bound. The
     # bound pretransformation (default ON since #1917) is pinned off: it turns
@@ -295,25 +223,6 @@ def test_hull_on_either_or_is_silent_and_takes_effect():
     assert r.root_bound == pytest.approx(9.0, abs=1e-4)
 
 
-@pytest.mark.usefixtures("other_routes")
-def test_convex_kernel_not_attempted_for_non_bigm_gdp(monkeypatch):
-    import discopt.solvers._convex_kernel as ck
-
-    calls: list[str] = []
-    real = ck.try_convex_solve
-
-    def _spy(*args, **kwargs):
-        calls.append("called")
-        return real(*args, **kwargs)
-
-    monkeypatch.setattr(ck, "try_convex_solve", _spy)
-    _twobox("either_or").solve()
-    assert calls, "control: the default solve never consulted the convex kernel"
-    calls.clear()
-    _twobox("either_or").solve(gdp_method="hull")
-    assert calls == []
-
-
 def _small_qp():
     m = dm.Model("qp")
     x = m.continuous("x", lb=-5, ub=5)
@@ -402,7 +311,6 @@ def test_skip_convex_check_docstring_states_local_solve():
 
 
 def _kernel_gap_solve(monkeypatch, **kw):
-    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "1")
     with warnings.catch_warnings(record=True) as rec:
         warnings.simplefilter("always")
         r = _haverly().solve(time_limit=60, **kw)
@@ -410,58 +318,6 @@ def _kernel_gap_solve(monkeypatch, **kw):
     route = re.sub(r"^\[presolve-apply [^\]]*\] ", "", r.algorithm_route)
     assert route.startswith("native-spatial"), r.algorithm_route
     return r, [w for w in rec if "gap_tolerance" in str(w.message)]
-
-
-def test_kernel_loose_relative_gap_is_honoured(monkeypatch):
-    """D-12: a gap_tolerance looser than the default stops the kernel on the RELATIVE gap.
-
-    It used to be applied absolutely, so 0.2 explored the same 233 nodes as 1e-4.
-    """
-    # Needs a tree. Since #1944 the default lineq RLT rows close Haverly's root.
-    monkeypatch.setenv("DISCOPT_RLT_LINEQ", "0")
-    # Since #2896 so do the distributed products.
-    monkeypatch.setenv("DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS", "0")
-    tight, _ = _kernel_gap_solve(monkeypatch)
-    loose, warned = _kernel_gap_solve(monkeypatch, gap_tolerance=0.2)
-    assert warned == []
-    assert loose.node_count < tight.node_count, (loose.node_count, tight.node_count)
-    # Haverly maximizes: the bound sits above the incumbent, by at most 20%.
-    assert loose.status == "optimal" and loose.gap_certified
-    assert loose.bound is not None and loose.objective is not None
-    assert loose.bound >= 400.0 - 1e-6  # still a valid bound on the optimum 400
-    gap = (loose.bound - loose.objective) / max(abs(loose.bound), abs(loose.objective))
-    assert 0.0 <= gap <= 0.2
-    assert loose.solver_stats["gap_criterion"] == "relative"
-
-
-def test_kernel_loose_gap_never_closes_without_a_bound(monkeypatch):
-    """The lifted absolute arm must stay finite: ``inf`` closed at node 0 with no bound."""
-    r, _ = _kernel_gap_solve(monkeypatch, gap_tolerance=0.5)
-    assert r.bound is not None and r.node_count > 0
-
-
-def test_kernel_default_gap_is_silent(monkeypatch):
-    # #1871: with no ``abs_gap_tolerance`` named, the kernel stops on the documented
-    # criterion (absolute 1e-6 OR relative 1e-4). Which arm the final gap lands in
-    # is host-dependent (relative here, absolute on CI), so the label may be either;
-    # what must hold is the documented criterion on the published pair.
-    r, warned = _kernel_gap_solve(monkeypatch)
-    assert warned == []
-    assert r.status == "optimal" and r.gap_certified
-    assert r.solver_stats["gap_criterion"] in ("absolute", "relative")
-    gap = abs(r.bound - r.objective)
-    assert gap <= 1e-6 or gap <= 1e-4 * max(abs(r.bound), abs(r.objective))
-
-
-def test_kernel_absolute_arm_opt_out_is_silent(monkeypatch):
-    # ``DISCOPT_KERNEL_DOCUMENTED_GAP=0`` restores the pre-#1871 absolute arm. The
-    # #1871 cutoff box is pinned off too: it changes the search, and the label
-    # records where the final gap lands (1.8e-8 with both off, 5.3e-5 with the box).
-    monkeypatch.setenv("DISCOPT_KERNEL_DOCUMENTED_GAP", "0")
-    monkeypatch.setenv("DISCOPT_KERNEL_CUTOFF_OBBT", "0")
-    r, warned = _kernel_gap_solve(monkeypatch)
-    assert warned == []
-    assert r.status == "optimal" and r.solver_stats["gap_criterion"] == "absolute"
 
 
 # --- B-01a: sensitivity/gradient off the JAX path ---------------------------

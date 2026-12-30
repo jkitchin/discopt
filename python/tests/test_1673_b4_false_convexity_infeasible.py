@@ -100,20 +100,6 @@ def test_lp_nlp_bb_does_not_report_infeasible_beside_an_incumbent(monkeypatch):
     assert not r.gap_certified
 
 
-def test_the_default_route_falls_back_on_a_misclassified_model(monkeypatch):
-    """Defence in depth: even with the false certificate, the route's uncertified
-    exit hands the model to the default path, which certifies the optimum."""
-    m = _build()
-    _misclassify(monkeypatch, m)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        r = m.solve(time_limit=30, gap_tolerance=1e-4)
-    assert r.algorithm_route.startswith("mip-nlp/lp_nlp_bb"), r.algorithm_route
-    assert "fell back" in r.algorithm_route, r.algorithm_route
-    assert r.status == "optimal", (r.status, r.objective, r.bound)
-    assert r.objective == pytest.approx(_OPT, abs=1e-4)
-
-
 def test_the_support_probe_refutes_the_false_certificate(monkeypatch):
     """#2021: ``DISCOPT_OA_SUPPORT_CUTS`` seeded the misclassified master with
     tangents of ``-x2**2`` until it "converged": ``optimal`` 9620.58 with a bound

@@ -2,9 +2,9 @@
 //!
 //! Built with the `solver` feature, which every maturin build turns on; it is a feature
 //! because that crate links POUNCE, which needs a newer Rust than the rest of the
-//! extension. `Model.solve(solver="rust")` calls it, and so does a default `Model.solve()`
-//! for linear, convex and nonconvex models with integers and nonconvex ones without
-//! (`DISCOPT_LINEAR_CRATE`, `DISCOPT_CONVEX_CRATE`, `DISCOPT_SPATIAL_CRATE`).
+//! extension. `Model.solve(solver="rust")` calls it, and so does every default
+//! `Model.solve()` and `solve_model` call that uses no Python-only feature; the crate's
+//! answer is final.
 
 use crate::debug_bindings::{left, Bridge, Calls, Job};
 use crate::expr_bindings::PyModelRepr;
@@ -908,6 +908,7 @@ fn as_dict<'py>(py: Python<'py>, s: Solution, times: &Times) -> PyResult<Bound<'
     out.set_item("root_bound", s.root_bound)?;
     out.set_item("infeasible_how", s.infeasible_how)?;
     out.set_item("refuted", s.refuted.map(|m| m.name()))?;
+    out.set_item("bound_contradicted", s.bound_contradicted)?;
     out.set_item("nodes", s.nodes)?;
     out.set_item("local_calls", s.local_calls)?;
     out.set_item("rejected_points", s.rejected_points)?;

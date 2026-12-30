@@ -48,12 +48,6 @@ def test_lp_nlp_bb_certifies_its_proof():
     assert r.status == "infeasible" and r.gap_certified
 
 
-def test_the_default_route_carries_the_certificate():
-    r = _quiet(_disk().solve, time_limit=30)
-    assert r.algorithm_route.startswith("mip-nlp/lp_nlp_bb")
-    assert r.status == "infeasible" and r.gap_certified
-
-
 def test_equality_relaxation_is_not_a_certificate():
     r = _quiet(solve_lp_nlp_bb, _disk(), time_limit=30, equality_relaxation=True)
     assert not r.gap_certified

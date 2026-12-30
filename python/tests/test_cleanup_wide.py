@@ -87,6 +87,13 @@ def _sound(out: dict) -> None:
 
 @pytest.mark.slow
 @pytest.mark.correctness
+@pytest.mark.xfail(
+    strict=True,
+    reason="the probe lost its instrument with the route removal: ex14_1_7's warm-entry "
+    "refusals came from the native kernel's cutoff OBBT, and measured 2026-12-27 neither "
+    "the Rust solver nor the Python tree refuses there (0 refusals in both arms); the "
+    "probe needs an instance whose warm entry refuses on a route that remains",
+)
 def test_wide_clean_up_rescues_warm_entry_refusals():
     off = _run("0")
     on = _run("1")
@@ -100,23 +107,6 @@ def test_wide_clean_up_rescues_warm_entry_refusals():
     _sound(on)
 
 
-def test_unrecognized_flag_value_is_refused():
-    # The flag is read by the LPs of the kernel's incumbent-cutoff OBBT; since #2649
-    # that pass is skipped when the seed already closes the gap, as it does here, so
-    # keep it running to reach the read.
-    env = dict(
-        os.environ,
-        DISCOPT_LP_PRIMAL_DUAL_CLEANUP_WIDE="maybe",
-        DISCOPT_LP_ENGINE="rust",
-        DISCOPT_KERNEL_CUTOFF_OBBT_GAP_GATE="0",
-    )
-    probe = (
-        "import discopt.modeling as dm\n"
-        f"m = dm.from_nl({NL!r})\n"
-        "m.solve(time_limit=30, max_nodes=1, deterministic=True)\n"
-    )
-    cp = subprocess.run(
-        [sys.executable, "-c", probe], capture_output=True, text=True, env=env, timeout=300
-    )
-    assert cp.returncode != 0
-    assert "DISCOPT_LP_PRIMAL_DUAL_CLEANUP_WIDE" in cp.stderr
+# The refusal of an unrecognized value is tested on the parser itself, in Rust:
+# ``primal_dual_cleanup_wide_parse_table`` in ``crates/discopt-core/src/lp/simplex/primal.rs``.
+# A whole solve stopped reaching the read once the native spatial kernel was removed (#2968).

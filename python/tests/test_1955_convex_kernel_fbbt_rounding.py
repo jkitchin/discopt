@@ -38,19 +38,6 @@ def _build() -> dm.Model:
 
 
 @pytest.mark.smoke
-def test_convex_kernel_tree_bound_stays_below_exact_optimum():
-    from discopt.solvers._convex_kernel import build_convex_spec, solve_convex_tree
-
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", UserWarning)  # deliberate 1e16 row scaling
-        spec = build_convex_spec(_build())
-    assert spec is not None, "model must stay kernel-eligible for this test to bite"
-    out = solve_convex_tree(spec, time_limit_s=20)
-    # Before #1955 the tree returned bound -0.8163 with x0 fixed at 0.
-    assert out["bound"] <= EXACT_OPT + 1e-6, out
-
-
-@pytest.mark.smoke
 def test_solve_certifies_exactly_feasible_optimum():
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)  # deliberate 1e16 row scaling

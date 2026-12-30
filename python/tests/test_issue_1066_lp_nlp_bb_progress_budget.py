@@ -30,7 +30,6 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-from discopt.solver import _route_progress_guard_options, _RouteProgressGuard
 from discopt.solvers import SolveStatus
 
 highspy = pytest.importorskip("highspy", reason="the HiGHS master is an opt-in extra")
@@ -216,35 +215,6 @@ def _toy_convex_minlp():
 # --------------------------------------------------------------------------
 # The route wiring: the guard now installs on ``lp_nlp_bb`` too.
 # --------------------------------------------------------------------------
-
-
-@pytest.mark.smoke
-def test_the_guard_installs_on_the_single_tree_method_it_now_routes_to():
-    options, guard = _route_progress_guard_options(None, method_key="lp_nlp_bb", time_limit=60.0)
-    assert isinstance(guard, _RouteProgressGuard)
-    assert options is not None
-    assert options["termination_hook"] is guard
-    # OA needs a soft master deadline to get its hook called at all; the single
-    # tree checks in at each restart, and there is no separate master to deadline.
-    # Passing one would be a kwarg ``solve_lp_nlp_bb`` refuses.
-    assert "master_checkin_deadline" not in options
-
-
-@pytest.mark.smoke
-def test_the_guard_still_declines_for_a_method_that_cannot_call_it():
-    options, guard = _route_progress_guard_options(None, method_key="ecp", time_limit=60.0)
-    assert guard is None
-    assert options is None
-
-
-@pytest.mark.smoke
-def test_the_route_never_installs_its_own_hook_over_the_callers():
-    mine = object()
-    options, guard = _route_progress_guard_options(
-        {"termination_hook": mine}, method_key="lp_nlp_bb", time_limit=60.0
-    )
-    assert guard is None
-    assert options is not None and options["termination_hook"] is mine
 
 
 @pytest.fixture
@@ -530,7 +500,7 @@ def test_the_single_tree_stops_when_its_own_bound_certifies_the_incumbent():
     # whether highspy happened to be installed. The whole module already
     # ``importorskip``s highspy, so pinning it here changes no coverage.
     res = _separator_outlives_the_certificate().solve(
-        time_limit=60, mip_nlp_method="lp_nlp_bb", milp_solver="highs"
+        time_limit=60, solver="mip-nlp", mip_nlp_method="lp_nlp_bb", milp_solver="highs"
     )
     stats = res.mip_nlp_trace["summary"]["callback_stats"]
 
@@ -570,7 +540,9 @@ def test_the_early_exit_stays_out_of_the_way_when_the_separator_finishes_first(m
     here is a model the separator finishes first, which is the bare master.
     """
     monkeypatch.setenv("DISCOPT_HIGHS_MASTER_LP_CUTS", "0")
-    res = _toy_convex_minlp().solve(time_limit=30, mip_nlp_method="lp_nlp_bb", milp_solver="highs")
+    res = _toy_convex_minlp().solve(
+        time_limit=30, solver="mip-nlp", mip_nlp_method="lp_nlp_bb", milp_solver="highs"
+    )
     stats = res.mip_nlp_trace["summary"]["callback_stats"]
     assert stats["dual_bound_observations"] > 0
     assert stats["converged_early"] is False, "nothing should have been cut short"

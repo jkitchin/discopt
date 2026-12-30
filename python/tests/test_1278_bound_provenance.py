@@ -57,6 +57,12 @@ TAGS = {"ns_safe_bound", "milp_dual", "trusted_backend", "trusted_vertex", "decl
 RIGOROUS = {"ns_safe_bound", "milp_dual"}
 
 
+#: The tally is kept by the Python relaxation (``mccormick_lp._certify``), which certifies the
+#: nodes of the Python spatial tree. A default solve is answered by the Rust solver, which
+#: does not feed it (measured: the tally stays empty), so every test here runs that tree.
+pytestmark = pytest.mark.usefixtures("python_routes")
+
+
 def _nonconvex_model():
     m = dm.Model("prov")
     x = m.continuous("x", lb=0.0, ub=2.0)
@@ -92,7 +98,7 @@ def test_the_tally_reaches_solver_stats_as_a_per_solve_delta():
 
 
 def test_the_default_path_certifies_from_the_safe_bound_not_from_trust():
-    """The claim F rests on: on the default in-house simplex the bound is an NS
+    """The claim F rests on: on the Python tree's in-house simplex the bound is an NS
     safe bound, which is valid for ANY dual vector, so a drifted basis can only
     loosen it — never lift it above the optimum."""
     reset_bound_provenance()

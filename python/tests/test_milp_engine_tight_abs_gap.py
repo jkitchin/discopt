@@ -28,6 +28,7 @@ def _near_zero_milp():
     return m
 
 
+@pytest.mark.usefixtures("python_routes")
 @pytest.mark.smoke
 @pytest.mark.parametrize("abs_tol", [1e-9, 1e-12])
 def test_tight_abs_gap_stays_on_the_engine_and_is_honoured(monkeypatch, abs_tol):
@@ -49,6 +50,7 @@ def test_tight_abs_gap_stays_on_the_engine_and_is_honoured(monkeypatch, abs_tol)
     assert _gap_values_converged(r.objective, r.bound, 1e-4, abs_tol), (r.objective, r.bound)
 
 
+@pytest.mark.usefixtures("python_routes")
 @pytest.mark.smoke
 def test_a_looser_abs_gap_keeps_the_floored_denominator(monkeypatch):
     monkeypatch.setenv("DISCOPT_LP_MILP_BACKEND", "rust")

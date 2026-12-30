@@ -203,16 +203,3 @@ def test_kernel_certifies_the_small_model(monkeypatch):
     assert res["incumbent"] == pytest.approx(SMALL_OPT, abs=1e-5)
     assert res["bound"] <= SMALL_OPT + 1e-6
     assert res["bound"] == pytest.approx(SMALL_OPT, abs=1e-4)
-
-
-def test_solve_routes_to_the_kernel_and_agrees(monkeypatch):
-    """End to end: ``Model.solve`` gives the same certified optimum on either arm."""
-    out = {}
-    for arm in ("0", "1"):
-        monkeypatch.setenv(FLAG, arm)
-        r = _small().solve(time_limit=60)
-        assert r.status == "optimal", (arm, r.status)
-        out[arm] = r
-        assert r.objective == pytest.approx(SMALL_OPT, abs=1e-5)
-    assert out["0"].algorithm_route.startswith("spatial-bb")
-    assert out["1"].algorithm_route.startswith("native-spatial")

@@ -119,7 +119,6 @@ class TestOnRealInstances:
             pytest.skip(f"{nl} not in the in-repo corpus")
         # The crossing is reached through the auto-route (OA); without the flag
         # this exercises the default spatial path and proves nothing (§6).
-        monkeypatch.setenv("DISCOPT_CONVEX_MINLP_ROUTE", "1")
         model = from_nl(str(nl))
         with caplog.at_level(logging.WARNING, logger="discopt.solvers.oa"):
             result = model.solve(time_limit=60)
@@ -143,7 +142,6 @@ class TestOnRealInstances:
         nl = Path("python/tests/data/minlplib_nl/alan.nl")
         if not nl.exists():
             pytest.skip(f"{nl} not in the in-repo corpus")
-        monkeypatch.setenv("DISCOPT_CONVEX_MINLP_ROUTE", "1")
         model = from_nl(str(nl))
         result = model.solve(time_limit=60)
         assert result.objective == pytest.approx(2.925, abs=1e-6)

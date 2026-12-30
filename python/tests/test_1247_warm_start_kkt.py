@@ -91,7 +91,6 @@ def test_kkt_reported_on_the_single_nlp_route():
     assert r.kkt["barrier_parameter"] > 0.0, r.kkt
 
 
-@pytest.mark.usefixtures("other_routes")
 def test_kkt_error_is_pounces_final_kkt_error(monkeypatch):
     """Acceptance criterion 2: the reported number is POUNCE's, not a re-derivation."""
     captured: list[dict] = []
@@ -104,7 +103,7 @@ def test_kkt_error_is_pounces_final_kkt_error(monkeypatch):
     monkeypatch.setattr(nlp_pounce, "_kkt_from_info", capturing)
 
     m, _b = _restricted_equilibrium()
-    r = m.solve(time_limit=30)
+    r = m.solve(solver="pounce", time_limit=30)
     assert captured, "the probe never saw a POUNCE info dict"
     info = captured[-1]
     assert r.kkt["kkt_error"] == float(info["final_kkt_error"])
@@ -124,20 +123,19 @@ def test_kkt_is_absent_on_a_branch_and_bound_route():
     m.minimize(x * y - x - y)
     m.subject_to(x + y <= 1.5)
     r = m.solve(time_limit=30)
-    assert r.status == "optimal", r.status
+    assert r.status == "optimal", (r.status, r.algorithm_route)
     assert r.kkt is None
 
 
 # --------------------------------------------------------------------------- #
 # The warm start itself
 # --------------------------------------------------------------------------- #
-@pytest.mark.usefixtures("other_routes")
 def test_warm_start_beats_a_primal_only_start_after_a_small_change(monkeypatch):
     """Acceptance criterion 1: fewer POUNCE iterations than ``initial_solution``,
     with the same optimum."""
     m, (b0, b1) = _restricted_equilibrium()
-    base = m.solve(time_limit=30)
-    assert base.status == "optimal"
+    base = m.solve(solver="pounce", time_limit=30)
+    assert base.status == "local_optimal"
 
     b0.value = 1.01  # a 1% move in the element amounts
     b1.value = 2.02
@@ -145,18 +143,20 @@ def test_warm_start_beats_a_primal_only_start_after_a_small_change(monkeypatch):
     iters = _iteration_recorder(monkeypatch)
 
     del iters[:]
-    cold = m.solve(time_limit=30)
+    cold = m.solve(solver="pounce", time_limit=30)
     n_cold = iters[-1]
 
     del iters[:]
-    primal = m.solve(time_limit=30, initial_solution={v: base.x[v.name] for v in m._variables})
+    primal = m.solve(
+        solver="pounce", time_limit=30, initial_solution={v: base.x[v.name] for v in m._variables}
+    )
     n_primal = iters[-1]
 
     del iters[:]
-    warm = m.solve(time_limit=30, warm_start=base)
+    warm = m.solve(solver="pounce", time_limit=30, warm_start=base)
     n_warm = iters[-1]
 
-    assert cold.status == primal.status == warm.status == "optimal"
+    assert cold.status == primal.status == warm.status == "local_optimal"
     assert warm.objective == pytest.approx(cold.objective, abs=1e-7)
     assert primal.objective == pytest.approx(cold.objective, abs=1e-7)
     # The dual information has to buy something over the point alone, which is
@@ -164,7 +164,6 @@ def test_warm_start_beats_a_primal_only_start_after_a_small_change(monkeypatch):
     assert n_warm < n_primal <= n_cold, (n_cold, n_primal, n_warm)
 
 
-@pytest.mark.usefixtures("other_routes")
 def test_warm_start_forwards_the_duals_and_the_barrier_parameter(monkeypatch):
     """The state POUNCE receives is the previous solve's, not a re-derivation."""
     seen: list[object] = []
@@ -177,10 +176,10 @@ def test_warm_start_forwards_the_duals_and_the_barrier_parameter(monkeypatch):
     monkeypatch.setattr(nlp_pounce, "solve_nlp", recording)
 
     m, (b0, _b1) = _restricted_equilibrium()
-    base = m.solve(time_limit=30)
+    base = m.solve(solver="pounce", time_limit=30)
     b0.value = 1.01
     del seen[:]
-    m.solve(time_limit=30, warm_start=base)
+    m.solve(solver="pounce", time_limit=30, warm_start=base)
 
     states = [s for s in seen if s is not None]
     assert states, "no warm start reached the NLP backend"

@@ -171,7 +171,9 @@ def _break_highs_master(monkeypatch):
 
 
 @pytest.mark.requires_highs
-def test_explicit_highs_master_failure_is_not_answered_by_the_in_house_master(monkeypatch):
+def test_explicit_highs_master_failure_is_not_answered_by_the_in_house_master(
+    monkeypatch, python_routes
+):
     """``=highs`` means "HiGHS, and tell me when it fails": no in-house re-run; the
     #1059 fallback to the default path still answers soundly."""
     monkeypatch.setenv(MASTER_ENV, "highs")

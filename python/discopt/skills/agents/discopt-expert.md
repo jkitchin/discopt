@@ -21,10 +21,7 @@ repository's rules.
     do not read it top to bottom.
   - Line numbers drift; cite `path:symbol`.
 - **Trust the gate, not the comment.** A feature's default is what its gate function returns,
-  not what a nearby comment says. For example, the comment above the convex-kernel call in
-  `Model.solve` still calls it "default-OFF", while `_convex_kernel.py`'s gate reads
-  `DISCOPT_CONVEX_KERNEL` with default `"1"` (default-ON since #1346). Grep the flag and read
-  the function that consumes it.
+  not what a nearby comment says. Grep the flag and read the function that consumes it.
 - **Find a checkout at the right version.**
   - Use the current repository if it is discopt (it has `python/discopt/solver.py`).
   - Otherwise run `python -c "import discopt; print(discopt.__version__, discopt.__file__)"`
@@ -227,11 +224,11 @@ Re-derive the order when it matters; it moves. Grep the functions named here.
   - `_declare_route` sets it, and `_stamp_layer_timing` fills it only if nothing else did.
   - Its prefix points at the arm. The Rust solver: `rust-lp:`, `rust-linear:`,
     `rust-convex:`, `rust-logic:`, `rust-geometric:`, `rust-spatial:` (`_CRATE_CLASSES`), and
-    `rust:` for `solver="rust"`. Decided before any search: `presolve:`, `none:`. The older
-    routes: `native-spatial:`, `spatial-bb:`, `nlp-bb:`, `convex-nlp:`,
+    `rust:` for `solver="rust"`. Decided before any search: `presolve:`, `none:`. The Python
+    routes (run only when the Rust solver steps aside): `spatial-bb:`, `nlp-bb:`,
     `local-nlp:`, `convex-qp:`, `miqp-bb:`, `native-lp:`, `native-milp:`,
-    `amp:`, `gdpopt-loa:`, `benders:`, `lagrangian:`, `dantzig_wolfe:`, `scip:`, `gp-minlp:`, the HiGHS and
-    POUNCE routes, and the convex kernel's `_ROUTE`.
+    `amp:`, `gdpopt-loa:`, `benders:`, `lagrangian:`, `dantzig_wolfe:`, `scip:`, `gp-minlp:`, and the HiGHS and
+    POUNCE routes.
   - Grep the prefix to land on the arm.
 - **`gap_certified`** on the spatial path starts `True`. It is cleared at every taint site
   (sentinel bounds, an unresolved bound, a `feasible` exit, the exit gate) and re-earned only
@@ -279,9 +276,9 @@ Re-derive the order when it matters; it moves. Grep the functions named here.
 5. **Check the reported point:** `validation.examiner.examine(result, model)`, or
    `verify_point` directly.
 6. **Isolate a route:**
-   - `solver="rust"` pins the Rust solver, `solver="bb"` keeps to the older routes, and
-     `DISCOPT_<CLASS>_CRATE=0` (`_crate_classes_on`) takes one class away from it. Within the
-     older routes: `nlp_bb=`, `skip_convex_check=True` (one local solve, no bound), `solver=...`.
+   - `solver="rust"` pins the Rust solver, and `solver="bb"` keeps to the Python routes. The
+     Rust solver's answer is final, also when it leaves the model open. Within the
+     Python routes: `nlp_bb=`, `skip_convex_check=True` (one local solve, no bound), `solver=...`.
    - Use the route's `DISCOPT_*` opt-out, or a `SolverTuning` field; the flag lists are in
      `docs/dev/flag-retirement-audit.md`.
    - One run that flips the outcome locates the mechanism.

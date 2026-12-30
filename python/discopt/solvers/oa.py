@@ -8832,11 +8832,12 @@ def solve_lp_nlp_bb(
     OA keys have no meaning in a single tree and are not invented: this method has
     no ``iteration``.
 
-    ``soc_outer_master="highs"`` (#2237, set by the convex-MINLP route under
-    ``DISCOPT_CONVEX_ROUTE_SOC_HIGHS``) runs the master on HiGHS instead of the
-    in-house driver when, and only when, the #2059 norm-ball block is built for this
-    model and ``highspy`` imports; the trace's ``milp_backend`` names the master that
-    ran. ``None`` (the default) leaves ``milp_solver``'s choice alone.
+    ``soc_outer_master="highs"`` (#2237; the convex-MINLP auto-route that set it
+    was deleted 2026-12-27, a caller of ``solver="mip-nlp"`` may) runs the master on
+    HiGHS instead of the in-house driver when, and only when, the #2059 norm-ball
+    block is built for this model and ``highspy`` imports; the trace's ``milp_backend``
+    names the master that ran. ``None`` (the default) leaves ``milp_solver``'s choice
+    alone.
     """
     if soc_outer_master not in (None, "highs"):
         raise ValueError(f"soc_outer_master={soc_outer_master!r}: expected None or 'highs'")

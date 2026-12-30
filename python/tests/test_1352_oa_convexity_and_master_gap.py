@@ -26,6 +26,8 @@ import pytest
 from discopt._relax.convexity import classify_oa_cut_convexity
 from discopt.solvers._gap import GAP_ABS_TOL, master_gap_tolerance
 
+pytestmark = pytest.mark.usefixtures("python_routes")
+
 N = 8
 MU = np.array([0.12, 0.10, 0.07, 0.03, 0.15, 0.08, 0.11, 0.06])
 _L = np.diag([0.10, 0.08, 0.06, 0.04, 0.12, 0.07, 0.09, 0.05])
@@ -190,38 +192,6 @@ def test_explicit_oa_certifies_issue_model_within_contract(monkeypatch):
     legacy = solve_oa(_portfolio(3, "dm.sum"), time_limit=60)
     assert legacy.status != "optimal"
     assert legacy.bound is None or legacy.bound <= TRUE_OPT_K3 + 1e-9
-
-
-def test_router_sends_certificate_only_objective_to_bnb(monkeypatch):
-    """The router gate: a model whose objective is convex only by the numerical
-    certificate goes straight to B&B, not through an OA attempt that falls back.
-    The opt-out restores the OA route, which then certifies at the root."""
-    from discopt.solver import _convex_minlp_auto_route
-
-    monkeypatch.delenv("DISCOPT_OA_CONVEXITY_CERTIFICATE", raising=False)
-    monkeypatch.delenv("DISCOPT_CONVEX_ROUTE_SYNTACTIC_OBJECTIVE", raising=False)
-    monkeypatch.delenv("DISCOPT_CONVEX_MINLP_ROUTE", raising=False)
-    model = _portfolio(3, "dm.sum")
-    route, reason, _ = _convex_minlp_auto_route(model)
-    assert route is None
-    assert "numerical certificate" in reason
-    # A syntactically convex objective of the same model class is still routed.
-    assert _convex_minlp_auto_route(_portfolio(3, "sumsq"))[0] is not None
-
-    r = model.solve(time_limit=60)
-    assert r.status == "optimal"
-    assert "oa" not in (r.algorithm_route or "").lower()
-    assert r.bound <= TRUE_OPT_K3 + 1e-9
-    assert abs(r.objective - TRUE_OPT_K3) <= GAP_ABS_TOL + 1e-4 * TRUE_OPT_K3
-
-    monkeypatch.setenv("DISCOPT_CONVEX_ROUTE_SYNTACTIC_OBJECTIVE", "0")
-    assert _convex_minlp_auto_route(_portfolio(3, "dm.sum"))[0] is not None
-    r = _portfolio(3, "dm.sum").solve(time_limit=60)
-    assert r.status == "optimal"
-    # Certified on the route itself (any method: the gate is what is tested here).
-    assert (r.algorithm_route or "").startswith("mip-nlp/"), r.algorithm_route
-    assert "fell back" not in (r.algorithm_route or "")
-    assert r.bound <= TRUE_OPT_K3 + 1e-9
 
 
 # ── (c) fixed-NLP scale-aware tolerance ──────────────────────────────────────────

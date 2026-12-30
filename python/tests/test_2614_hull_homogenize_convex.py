@@ -88,17 +88,19 @@ def test_flag_is_default_on(monkeypatch):
     [52, pytest.param(114, marks=[pytest.mark.slow, pytest.mark.correctness])],  # 114: ~27 s
 )
 def test_default_hull_certifies_battery_seed(monkeypatch, seed):
-    """The default path (no flag set). Seed 52: with ``=0`` the hull search hits the
-    node budget (1,170 nodes and a 60 s time limit on the panel, bound -2.5705 against
-    the optimum -2.53219); by default it certifies in 7 nodes. Seed 114 is the
-    certification the flag once lost (29 nodes either way on the panel)."""
+    """The default path (no flag set), the Rust crate's logic route. Seed 52: with ``=0``
+    the hull search ran out of time (2,475 nodes in 120 s; 1,170 nodes and 60 s on the
+    Python tree's panel, bound -2.5705 against the optimum -2.53219); by default it
+    certifies in 7 nodes and 0.3 s. Seed 114 is the certification the flag once lost
+    (16 nodes ON, 45 OFF on the crate). ``deterministic=True`` would decline the crate
+    and measure the Python tree (25 nodes, 32 s on CI)."""
     import test_1858_disjunct_rhs as T
 
     monkeypatch.delenv(FLAG, raising=False)
     m = T._battery_model(seed, raw=False)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        r = m.solve(gdp_method="hull", max_nodes=60, deterministic=True, time_limit=120)
+        r = m.solve(gdp_method="hull", max_nodes=60, time_limit=120)
     assert r.status == "optimal", (r.status, r.node_count, r.bound)
 
 
@@ -117,21 +119,6 @@ def test_flag_on_homogenizes_a_lowering_that_is_not_convex(monkeypatch, name):
     assert "/" not in str(row.body) and "sqrt" not in str(row.body), row.body
     assert G._HULL_CONVEX_STATS["homogenize"] == before["homogenize"] + 1
     assert G._HULL_CONVEX_STATS["convex_rows"] == before["convex_rows"] + 1
-
-
-@pytest.mark.usefixtures("other_routes")
-def test_flag_on_keeps_a_convex_lowering_and_its_route(monkeypatch):
-    monkeypatch.setenv(FLAG, "1")
-    before = dict(G._HULL_CONVEX_STATS)
-    (row,) = _nonlinear_rows(reformulate_gdp(_model("two_linear"), "hull"))
-    assert "/" in str(row.body)
-    assert G._HULL_CONVEX_STATS["kept_convex"] == before["kept_convex"] + 1
-    assert G._HULL_CONVEX_STATS["convex_rows"] == before["convex_rows"]
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        r = _model("two_linear").solve(gdp_method="hull", time_limit=60)
-    assert r.status == "optimal"
-    assert "nlp-bb" in (r.algorithm_route or ""), r.algorithm_route
 
 
 @pytest.mark.parametrize("name", KERNEL)

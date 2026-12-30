@@ -109,6 +109,7 @@ fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m
     )?)?;
     m.add_class::<expr_bindings::PyModelRepr>()?;
+    m.add_class::<expr_bindings::PyPoleCheck>()?;
     m.add_class::<expr_bindings::PySubstitutionChain>()?;
     m.add_class::<expr_bindings::PyModelBuilder>()?;
     m.add_function(wrap_pyfunction!(expr_bindings::model_to_repr, m)?)?;

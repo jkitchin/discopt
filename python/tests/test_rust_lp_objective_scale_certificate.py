@@ -127,7 +127,7 @@ def test_the_reported_objective_is_at_least_attainable(C, monkeypatch):
     )
 
 
-def test_the_lp_route_leads_with_the_exact_engine(monkeypatch):
+def test_the_lp_route_leads_with_the_exact_engine(monkeypatch, python_routes):
     """The root cause, pinned directly rather than only through its symptom.
 
     ``_solve_lp`` is documented as simplex-first; a flag computed from a

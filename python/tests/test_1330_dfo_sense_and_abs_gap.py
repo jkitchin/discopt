@@ -22,6 +22,8 @@ import discopt.modeling as dm
 import numpy as np
 import pytest
 
+pytestmark = pytest.mark.usefixtures("python_routes")
+
 
 def _concave_max(name="i1330_max"):
     """``max -(x-1)^2 + 5`` on [0, 4]: optimum ``+5`` at ``x = 1``."""
@@ -168,71 +170,3 @@ def _native_scope_model(name="i1330_native"):
     m.subject_to(xs[0] * xs[1] + xs[2] * xs[3] >= 6.0)
     m.minimize(sum(xs))
     return m
-
-
-@pytest.mark.usefixtures("no_shor_step")
-@pytest.mark.correctness
-@pytest.mark.parametrize("documented", ["1", "0"])
-def test_native_spatial_kernel_declares_an_abs_gap_it_declines_to_loosen(documented, monkeypatch):
-    """``min(gap_tolerance, abs_gap_tolerance)`` drops a looser absolute arm.
-
-    Under the legacy ``DISCOPT_KERNEL_DOCUMENTED_GAP=0`` mapping the kernel declines
-    to loosen, and must say so: the caller asked for 1e6 and got the 1e-4 default,
-    exploring exactly as many nodes as with no tolerance at all. With the
-    documented criterion (the default; #2731 extends it to looser requests) the
-    looser arm is honoured, so nothing is declined and nothing is warned.
-    """
-    import discopt.solver as solver_mod
-
-    monkeypatch.setenv("DISCOPT_KERNEL_DOCUMENTED_GAP", documented)
-
-    used_native = []
-    original = solver_mod._try_native_spatial_kernel
-
-    def _spy(*args, **kwargs):
-        result = original(*args, **kwargs)
-        used_native.append(result is not None)
-        return result
-
-    solver_mod._try_native_spatial_kernel = _spy
-    try:
-        with warnings.catch_warnings(record=True) as w:
-            warnings.simplefilter("always")
-            _native_scope_model("i1330_native_loose").solve(abs_gap_tolerance=1e6)
-        loose = _abs_gap_warnings(w)
-
-        with warnings.catch_warnings(record=True) as w:
-            warnings.simplefilter("always")
-            _native_scope_model("i1330_native_tight").solve(abs_gap_tolerance=1e-9)
-        tight = _abs_gap_warnings(w)
-
-        with warnings.catch_warnings(record=True) as w:
-            warnings.simplefilter("always")
-            _native_scope_model("i1330_native_unset").solve()
-        unset = _abs_gap_warnings(w)
-    finally:
-        solver_mod._try_native_spatial_kernel = original
-
-    assert used_native and all(used_native), (
-        "the model must reach the native kernel or this test proves nothing"
-    )
-    if documented == "0":
-        assert loose, "a LOOSER abs_gap_tolerance was dropped silently"
-    else:
-        assert not loose, "the documented criterion honours a LOOSER request (#2731)"
-    assert not tight, "a TIGHTER abs_gap_tolerance is honoured, so it must not warn"
-    assert not unset, "an unset abs_gap_tolerance must not warn"
-
-
-@pytest.mark.unit
-def test_not_loosened_helper_fires_only_on_a_loosening():
-    from discopt.solver import _warn_abs_gap_not_loosened
-
-    fired = 0
-    for abs_tol, expect in ((None, False), (1e-9, False), (1e-4, False), (1e6, True)):
-        with warnings.catch_warnings(record=True) as w:
-            warnings.simplefilter("always")
-            _warn_abs_gap_not_loosened(abs_tol, 1e-4)
-        assert bool(w) is expect, f"abs_gap_tolerance={abs_tol!r} warned={bool(w)}"
-        fired += 1
-    assert fired == 4

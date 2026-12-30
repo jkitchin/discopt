@@ -25,6 +25,8 @@ import discopt._relax.mccormick_lp as mlp
 import pytest
 from discopt.modeling.core import from_nl
 
+pytestmark = pytest.mark.usefixtures("python_routes")
+
 DATA = os.path.join(os.path.dirname(__file__), "data", "minlplib_nl")
 PKG = Path(mlp.__file__).resolve().parents[1]
 
@@ -71,7 +73,6 @@ def test_every_solve_at_node_call_passes_solve_deadline():
 def test_root_probe_is_capped_at_the_solve_end(monkeypatch, deterministic):
     """End to end on ``ex7_3_1``, which runs the root probe and the node loop."""
     # The #2610 open-box kernel route solves this model before either runs.
-    monkeypatch.setenv("DISCOPT_KERNEL_SUBLEVEL_BOX", "0")
     real = mlp.MccormickLPRelaxer.solve_at_node
     calls: list[tuple[int, float | None]] = []
 
