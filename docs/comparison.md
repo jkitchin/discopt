@@ -132,7 +132,7 @@ Python modeling API  /  discopt-solver command (.nl, .lp, .mps)
     │
     └──→ engines behind it, for options and models it does not take
              ├──→ numpy relaxation layer (McCormick / alphaBB / RLT)
-             ├──→ native spatial kernel, spatial B&B in Python
+             ├──→ spatial B&B in Python
              ├──→ MIP-NLP decomposition, AMP, NLP-BB
              └──→ HiGHS (LP/MILP fallback)
 ```
