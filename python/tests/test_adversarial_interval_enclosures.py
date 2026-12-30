@@ -41,7 +41,7 @@ def _solve(m):
 
 
 @pytest.mark.parametrize("rhs", [-709.0, -720.0])
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_log_below_min_positive_is_feasible(rhs):
     m = dm.Model()
     x = m.continuous("x", lb=0, ub=1)
@@ -150,8 +150,10 @@ def _engines_of_a_rosenbrock_solve(monkeypatch):
         built.append((self.ok, self.decline_reason))
 
     monkeypatch.setattr(Engine, "__init__", recorded)
-    for route in ("DISCOPT_SPATIAL_CRATE", "DISCOPT_CONVEX_CRATE", "DISCOPT_NATIVE_SPATIAL_KERNEL"):
-        monkeypatch.setenv(route, "0")
+    # The incremental engine is built by the Python spatial tree; keep the solve there.
+    import discopt.solver as _solver
+
+    monkeypatch.setattr(_solver, "_crate_declines", lambda options: "a test of the Python tree")
     m = dm.Model("rosenbrock")
     x = m.continuous("x", lb=-10, ub=5)
     y = m.continuous("y", lb=-10, ub=10)

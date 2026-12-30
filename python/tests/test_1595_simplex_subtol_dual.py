@@ -235,20 +235,6 @@ def _psig40r():
     return from_nl(str(path))
 
 
-def test_convex_kernel_reports_no_false_bound_when_its_root_is_unbounded():
-    import discopt.solvers._convex_kernel as ck
-
-    spec = ck.build_convex_spec(_psig40r())
-    assert spec is not None, "psig40r no longer routes to the convex kernel"
-    r = ck.solve_convex_tree(spec, time_limit_s=3.0)
-    b = r["bound"]
-    assert b is None or b <= PSIG40R_OPT + 1e-6 * (1 + abs(PSIG40R_OPT)), r
-    assert r["status"] != "optimal", r
-    # The root's NS bound declines, so the tree stops after the root instead of
-    # spending the whole budget on a tree that cannot certify.
-    assert r["node_count"] <= 1, r
-
-
 def test_psig40r_still_certifies_through_the_default_path():
     res = _psig40r().solve(time_limit=30)
     assert res.gap_certified, (res.status, res.objective, res.bound)

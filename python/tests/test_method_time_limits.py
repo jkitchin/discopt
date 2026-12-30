@@ -359,7 +359,7 @@ def test_the_qp_engine_gets_the_time_that_is_left(monkeypatch):
     [{}, {"solver": "mip-nlp", "mip_nlp_options": {"mip_nlp_profile": "shot"}}],
     ids=["default", "shot"],
 )
-def test_a_convex_qp_is_solved_under_the_limit(monkeypatch, options, other_routes):
+def test_a_convex_qp_is_solved_under_the_limit(monkeypatch, options, python_routes):
     from discopt.solvers import qp_pounce
 
     given, real = [], qp_pounce.solve_qp

@@ -30,7 +30,7 @@ def _route(r):
 
 
 @pytest.mark.parametrize("atol", [None, 1e-3, 1e-6, 1e-10, 0.0])
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_requested_abs_gap_is_reached(atol):
     r = _solve(**({} if atol is None else {"abs_gap_tolerance": atol}))
     _route(r)

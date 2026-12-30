@@ -21,7 +21,6 @@ import itertools
 import math
 import os
 import sys
-import warnings
 
 import discopt.transformations as dt
 import numpy as np
@@ -34,13 +33,7 @@ from discopt.validation.feasibility import verify_point
 sys.path.insert(0, os.path.dirname(__file__))
 import serialize_builder_cases as cases  # noqa: E402
 
-pytestmark = pytest.mark.smoke
-
-FLAG = "DISCOPT_KERNEL_UNDECIDED_RETRY"
-# #2202's slack-basis re-solve also decides this sliver LP (at the first solve, before
-# this retry is reached), so the solve-level tests below turn it off to pin THIS
-# mechanism; ``test_2202_node_lp_slack_retry.py`` covers the two together.
-SLACK_FLAG = "DISCOPT_NODE_LP_SLACK_RETRY"
+pytestmark = [pytest.mark.smoke, pytest.mark.usefixtures("python_routes")]
 
 
 def _lowered():
@@ -84,59 +77,6 @@ def _root(model, box, incumbent, retry):
         time_limit_s=10.0,
         undecided_unpropagated_retry=retry,
     )
-
-
-def test_the_lowered_either_or_certifies_with_the_retry(monkeypatch, request):
-    # #2430: with the kernel presolve on, this sliver is removed at the root (1 node)
-    # and neither retry is reached; it is pinned off to test THIS mechanism.
-    monkeypatch.setenv("DISCOPT_KERNEL_PRESOLVE", "0")
-    # #2441 item 2: undercover's seed is the optimum, so the root certifies
-    # with no node LP and neither retry is reached; pinned off for the same reason.
-    monkeypatch.setenv("DISCOPT_HEUR_UNDERCOVER", "0")
-    if rerun_with_lp_rescue_off(request):  # #2212: the engine decides it by itself now
-        return
-    monkeypatch.delenv(FLAG, raising=False)  # the default
-    monkeypatch.setenv(SLACK_FLAG, "0")
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        r = _lowered().solve(time_limit=30)
-    assert r.status == "optimal" and r.gap_certified, (r.status, r.node_count, r.bound)
-    assert abs(r.objective - 5.0) <= 1e-6
-    assert r.bound <= 5.0 + 1e-6
-    stats = r.solver_stats or {}
-    assert stats.get("tree/prop_retry_decided", 0) >= 1, stats  # the retry fired (§6)
-
-
-def test_the_retry_is_on_by_default_and_zero_opts_out(monkeypatch):
-    from discopt.solver import _kernel_undecided_retry_enabled
-
-    monkeypatch.delenv(FLAG, raising=False)
-    assert _kernel_undecided_retry_enabled()
-    monkeypatch.setenv(FLAG, "0")
-    assert not _kernel_undecided_retry_enabled()
-
-
-def test_the_opt_out_is_the_tree_before_the_retry(monkeypatch, request):
-    """``=0`` reproduces the stall (the legacy path stays intact) and reports 0."""
-    # #2430: with the kernel presolve on, this sliver is removed at the root (1 node)
-    # and neither retry is reached; it is pinned off to test THIS mechanism.
-    monkeypatch.setenv("DISCOPT_KERNEL_PRESOLVE", "0")
-    # #2441 item 2: undercover's seed is the optimum, so the root certifies
-    # with no node LP and neither retry is reached; pinned off for the same reason.
-    monkeypatch.setenv("DISCOPT_HEUR_UNDERCOVER", "0")
-    # #2491: the heuristics-first phase's ``feasibility_nlp`` finds the optimum
-    # (4.99999988) and certifies the root whenever the phase finishes inside the 3 s
-    # solve, which depends on machine speed (CI: 1 node); pinned off likewise.
-    monkeypatch.setenv("DISCOPT_HEUR_FIRST", "0")
-    if rerun_with_lp_rescue_off(request):
-        return
-    monkeypatch.setenv(FLAG, "0")
-    monkeypatch.setenv(SLACK_FLAG, "0")
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        r = _lowered().solve(time_limit=3)
-    assert r.status != "optimal", (r.status, r.node_count)
-    assert (r.solver_stats or {}).get("tree/prop_retries") == 0.0
 
 
 def test_differential_bound_on_fixed_boxes(request):

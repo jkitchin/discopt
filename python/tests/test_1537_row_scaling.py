@@ -52,14 +52,6 @@ from discopt.modeling.core import Constraint
 pytestmark = pytest.mark.usefixtures("no_shor_step")
 
 
-@pytest.fixture(autouse=True)
-def _pin_highs_oa_master(monkeypatch):
-    """These tests cover the HiGHS OA master, an opt-out since highs-parity D3 flipped
-    the default to the in-house master (2026-11-07). Pin it, as a test that sets the
-    variable itself still overrides."""
-    monkeypatch.setenv("DISCOPT_CONVEX_ROUTE_OA_MASTER", "highs")
-
-
 def _pinned_model(scale: float):
     m = dm.Model("pin")
     x = m.continuous("x", lb=0.0, ub=10.0)
@@ -204,6 +196,11 @@ def _per_row_scaled(name: str, span: float):
     return new
 
 
+#: The convex single tree on the HiGHS master, named explicitly: the automatic
+#: convex-MINLP route that used to pick it is gone (the Rust solver answers instead).
+_HIGHS_MASTER = dict(solver="mip-nlp", mip_nlp_method="lp_nlp_bb", milp_solver="highs")
+
+
 def test_row_scaled_m3_certifies_on_the_highs_master(monkeypatch):
     """m3 with rows scaled in 10^[-6,6]. An OA-master column for a variable in a row
     scaled by ~1e5 and one scaled by ~1e-6 holds a 1e-11 ratio. HiGHS (the routed
@@ -211,9 +208,7 @@ def test_row_scaled_m3_certifies_on_the_highs_master(monkeypatch):
     (``milp_highs._fit_rows_to_window``), so the route certifies, with no bound
     above the optimum. The retired in-house master lost this certificate
     (performance-plan §25.13)."""
-    monkeypatch.setenv("DISCOPT_CONVEX_ROUTE_OA_MASTER", "highs")
-    res = _per_row_scaled("m3.nl", 6.0).solve(time_limit=5)
-    assert "master=highs" in (res.algorithm_route or ""), res.algorithm_route
+    res = _per_row_scaled("m3.nl", 6.0).solve(time_limit=5, **_HIGHS_MASTER)
     assert res.gap_certified, (res.status, res.bound, res.algorithm_route)
     # minlplib.solu: m3 =opt= 37.8 (minimize). Certified, never above it.
     assert res.bound <= 37.8 + 1e-6, res.bound
@@ -287,12 +282,11 @@ def test_row_equilibrated_fixed_nlp_converges_and_certifies_flay03m(monkeypatch)
     HiGHS stops at its own ``mip_rel_gap`` with bound 48.98962 (gap 3.6e-6, 393
     nodes, 0.28 s vs 333 nodes, 0.49 s), certified and below the optimum, but outside
     this 1e-6 pin, which reads the tree that runs past that gap."""
-    monkeypatch.setenv("DISCOPT_CONVEX_ROUTE_OA_MASTER", "highs")
     monkeypatch.setenv("DISCOPT_HIGHS_MASTER_LP_CUTS", "0")
     monkeypatch.setenv("DISCOPT_HIGHS_MASTER_NO_SUBMIP", "0")
     monkeypatch.setenv("DISCOPT_OA_NLP_ROW_EQUILIBRATE", "1")
     seen = _fixed_nlp_statuses(monkeypatch)
-    res = _per_row_scaled("flay03m.nl", 6.0).solve(time_limit=30)
+    res = _per_row_scaled("flay03m.nl", 6.0).solve(time_limit=30, **_HIGHS_MASTER)
     route = res.algorithm_route or ""
     why = (res.status, res.gap_certified, res.bound, res.objective, route, seen)
     assert seen, "no fixed-integer NLP was solved"  # anti-vacuity (CLAUDE.md §6)

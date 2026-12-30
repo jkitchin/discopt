@@ -2874,7 +2874,7 @@ def continuous_multistart(
             point. The native-kernel seed passes its root-bound stop rule
             (#2421), so a start that attains the root bound is not followed by
             the rest of the starts.
-        stall_floor_s: Wall-clock stall stop (#2430, ``DISCOPT_KERNEL_SEED_STALL``).
+        stall_floor_s: Wall-clock stall stop (#2430; its caller was the native-kernel seed).
             ``None`` (the default) runs every start the deadline allows. Otherwise,
             once a verified point is held, no new start begins after
             ``t_imp + max(stall_floor_s, t_imp - t_enter)``, where ``t_enter`` is when

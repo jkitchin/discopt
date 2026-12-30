@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import discopt._relax.primal_heuristics as ph
 import discopt.modeling as dm
-import discopt.solver as S
 import numpy as np
 import pytest
 from discopt.solvers import NLPResult, SolveStatus
@@ -109,89 +108,4 @@ def test_every_start_runs_by_default():
     assert n == 30 and stats == {}
 
 
-def test_the_seed_and_the_flag(monkeypatch):
-    seen: list = []
-    monkeypatch.setattr(
-        ph, "continuous_multistart", lambda *a, **k: seen.append(k.get("exhausted_stop"))
-    )
-    for flag, want in (("1", True), ("0", False)):
-        monkeypatch.setenv(EXHAUSTED, flag)
-        seen.clear()
-        list(
-            S._native_kernel_seed_candidates(
-                _model(), np.zeros(1), np.ones(1), 1, float("inf"), held=[None]
-            )
-        )
-        assert seen == [want]
-
-
 # --- the in-tree hook --------------------------------------------------------------
-
-
-@pytest.fixture
-def hook_run(monkeypatch):
-    """``run(script, gap)``: drive the hook on a fake clock. ``script[i]`` is the
-    ``(seconds, objective or None)`` of the ``i``-th NLP that actually runs, ``gap``
-    the tree's seconds before each call. Returns ``(NLPs run, hook.counts)``."""
-    # Every point of this model is feasible, and #2894 takes such a point without an NLP.
-    monkeypatch.setenv("DISCOPT_NATIVE_HOOK_NEAR", "0")
-    clock = [100.0]
-    monkeypatch.setattr(S.time, "perf_counter", lambda: clock[0])
-
-    def run(script, gap, n_calls):
-        ran: list = []
-
-        def repair(*a, **k):
-            wall, obj = script[len(ran)]
-            ran.append(wall)
-            clock[0] += wall
-            return None if obj is None else (np.zeros(1), obj)
-
-        monkeypatch.setattr(S, "_native_kernel_repair_point", repair)
-        hook = S._native_kernel_primal_hook(_model(), None, 1.0, 0.0, 1, None)
-        best = None
-        for _ in range(n_calls):
-            clock[0] += gap
-            got = hook(np.zeros(1), best)
-            if got is not None:
-                best = got[0]
-        return len(ran), hook.counts
-
-    return run
-
-
-def test_capped_fruitless_calls_are_rate_limited(hook_run):
-    # The second 1 s failure exceeds the 1.5 s free amount; at 0.1 s of tree per call
-    # the allowance (0.1 per tree second) does not catch up in 10 calls.
-    ran, counts = hook_run([(1.0, None)] * 10, gap=0.1, n_calls=10)
-    assert ran == 2
-    assert counts["calls"] == 10 and counts["declined"] == 8
-
-
-def test_a_growing_tree_earns_the_hook_another_call(hook_run):
-    # After two failures 2.0 <= 1.5 + 0.1 * tree needs 5 s of tree since the first
-    # call: the third call has 4 s and is declined, the fourth has 6 s and runs.
-    ran, counts = hook_run([(1.0, None)] * 10, gap=2.0, n_calls=4)
-    assert ran == 3 and counts["declined"] == 1
-
-
-def test_cheap_fruitless_calls_keep_the_schedule(hook_run):
-    ran, counts = hook_run([(0.01, None)] * 20, gap=0.001, n_calls=20)
-    assert ran == 20 and counts["declined"] == 0
-
-
-def test_an_improvement_clears_the_account(hook_run):
-    # Without the reset the 2.0 s of failures before the last call would decline it.
-    script = [(1.0, None), (0.9, 5.0), (1.0, None), (0.9, 4.0)]
-    ran, counts = hook_run(script, gap=0.001, n_calls=4)
-    assert ran == 4 and counts["declined"] == 0 and counts["verified"] == 2
-
-
-def test_the_opt_out_and_deterministic_keep_every_call(hook_run, monkeypatch):
-    monkeypatch.setenv(YIELD, "0")
-    assert hook_run([(1.0, None)] * 6, gap=0.1, n_calls=6)[0] == 6
-    monkeypatch.delenv(YIELD)
-    assert hook_run([(1.0, None)] * 6, gap=0.1, n_calls=6)[0] == 2
-    det = S._tuning().__class__(deterministic=True)
-    monkeypatch.setattr(S, "_tuning", lambda: det)
-    assert hook_run([(1.0, None)] * 6, gap=0.1, n_calls=6)[0] == 6

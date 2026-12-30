@@ -100,7 +100,7 @@ def test_solve_milp_does_not_certify_past_the_witness():
     assert res.status == SolveStatus.ITERATION_LIMIT and res.bound is None
 
 
-def test_model_solve_on_the_rust_backend_is_uncertified(monkeypatch):
+def test_model_solve_on_the_rust_backend_is_uncertified(monkeypatch, python_routes):
     monkeypatch.setenv("DISCOPT_LP_MILP_BACKEND", "rust")
     A, b = _rows()  # noqa: N806
     m = Model("i1296")

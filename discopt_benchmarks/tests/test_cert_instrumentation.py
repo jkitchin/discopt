@@ -197,9 +197,11 @@ def test_reduction_separation_timers_present_and_bounded(monkeypatch):
     if nl is None:
         pytest.skip(f"{_SPATIAL_INSTANCE}.nl not vendored")
     # The reduce/ and separate/ timers are the Python spatial tree's instrumentation.
-    # Since #764 gear runs on the native Rust kernel (1 node, 0.29 s, measured
+    # Since #764 gear runs on the Rust solver (1 node, 0.29 s, measured
     # 2026-12-09), which emits neither, so pin the tree whose timers this test is about.
-    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
+    import discopt.solver as _solver
+
+    monkeypatch.setattr(_solver, "_crate_declines", lambda options: "the Python tree's timers")
     result = dm.from_nl(nl).solve(time_limit=30, gap_tolerance=1e-4, max_nodes=100_000)
 
     stats = result.solver_stats

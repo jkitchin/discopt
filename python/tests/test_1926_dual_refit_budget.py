@@ -15,6 +15,8 @@ import pytest
 import scipy.sparse as sp
 from discopt._dual_recovery import REFIT_LSMR_MAXITER, REFIT_MAX_TRF_ITER, recover_multipliers
 
+pytestmark = pytest.mark.usefixtures("python_routes")
+
 
 def _problem(n=40, m=30, seed=0):
     rng = np.random.default_rng(seed)
@@ -82,7 +84,6 @@ def test_a_large_sparse_refit_runs_under_the_iteration_caps(monkeypatch):
     assert kw["max_iter"] == REFIT_MAX_TRF_ITER
 
 
-@pytest.mark.usefixtures("other_routes")
 def test_the_continuous_solve_hands_the_refit_its_deadline(monkeypatch):
     import warnings
 
@@ -105,7 +106,9 @@ def test_the_continuous_solve_hands_the_refit_its_deadline(monkeypatch):
     t0 = time.perf_counter()
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        r = m.solve(time_limit=30)
+        # The convex certificate that runs the refit is reached through AMP's
+        # continuous solve since the automatic continuous route was deleted.
+        r = m.solve(time_limit=30, solver="amp")
     assert r.status == "optimal"
     assert seen, "the declared-box dual check never ran"
     assert all(d is not None and t0 < d <= t0 + 31 for d in seen), seen

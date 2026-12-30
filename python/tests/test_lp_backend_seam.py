@@ -86,7 +86,7 @@ class TestLPBackendSeam:
         # so pin the opt-out that keeps this seam reachable.
         monkeypatch.setenv("DISCOPT_LP_MILP_BACKEND", "rust")
 
-    def test_default_routes_to_the_exact_simplex(self, monkeypatch):
+    def test_default_routes_to_the_exact_simplex(self, monkeypatch, python_routes):
         # #1454: the EXACT engine leads for a pure LP. This assertion was the
         # reverse until an IPM answering every LP was measured certifying
         # objectives up to 7.5e-5 wrong (see the module docstring).
@@ -109,7 +109,9 @@ class TestLPBackendSeam:
         assert simplex_calls == [True]
         assert pounce_calls == []  # simplex succeeded; POUNCE never consulted
 
-    def test_an_explicit_pounce_request_still_gets_the_exact_engine_for_an_lp(self, monkeypatch):
+    def test_an_explicit_pounce_request_still_gets_the_exact_engine_for_an_lp(
+        self, monkeypatch, python_routes
+    ):
         """#1454: ``nlp_solver="pounce"`` no longer reorders the LP path.
 
         POUNCE stays the NLP engine everywhere it is the right one; what it may

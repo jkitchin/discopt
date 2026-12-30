@@ -355,33 +355,6 @@ def test_every_column_fixed_with_a_row_left_over(flag_on):
     assert r.status == "optimal" and r.objective == 3.0 and r.bound == 3.0
 
 
-@pytest.mark.usefixtures("no_shor_step")
-def test_the_nested_solve_keeps_an_explicit_tuning(flag_on, monkeypatch):
-    """The nested solve compared ``tuning=`` with itself and dropped it, so the solve
-    went to the native kernel, which does not read it."""
-    import discopt.solver as S
-    from discopt import SolverTuning
-
-    seen = []
-    real = S._native_kernel_bypass_reasons
-
-    def spy(*a, **k):
-        seen.append(real(*a, **k))
-        return seen[-1]
-
-    monkeypatch.setattr(S, "_native_kernel_bypass_reasons", spy)
-    m = dm.Model("tuned")
-    x = m.continuous("x", lb=-2.0, ub=2.0)
-    y = m.continuous("y", lb=-2.0, ub=2.0)
-    z = m.continuous("z", lb=-9.0, ub=9.0)
-    m.subject_to(z == x + 2.0 * y)
-    m.subject_to(x * y >= 0.5)
-    m.minimize(x * y - x + z)
-    r = m.solve(time_limit=30, tuning=SolverTuning(root_fixpoint=False))
-    assert str(r.algorithm_route).startswith(PREFIX)
-    assert seen and all("tuning" in s for s in seen)
-
-
 @pytest.mark.parametrize("sense", ["min", "max"])
 @pytest.mark.parametrize("integer", [False, True])
 def test_the_result_reports_what_the_plain_solve_reports(monkeypatch, sense, integer):

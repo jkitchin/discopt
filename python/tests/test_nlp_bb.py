@@ -110,40 +110,6 @@ class TestNlpBbConvex:
         m.subject_to(x + y >= 1)
         return m
 
-    def test_auto_selects_for_convex(self, monkeypatch):
-        """With the #1059 route OFF, convex nonlinear MINLPs auto-select NLP-BB.
-
-        This test's premise changed rather than broke. Auto-selection for a
-        convexity-certified MINLP is now the #1059 route, which sends the model
-        to the MIP-NLP family -- that IS the graduated default, so asserting
-        ``nlp_bb is True`` on a bare ``.solve()`` would now be asserting the
-        policy #1059 replaced. The NLP-BB auto-select is still live and still
-        reachable through the documented opt-out, which is what this pins;
-        :meth:`test_the_route_takes_precedence_by_default` pins the other side,
-        so neither policy can silently disappear.
-        """
-        monkeypatch.setenv("DISCOPT_CONVEX_MINLP_ROUTE", "0")
-        result = self._convex_exp_model().solve()
-
-        assert result.nlp_bb is True
-        assert result.status == "optimal"
-
-    @pytest.mark.usefixtures("other_routes")
-    def test_the_route_takes_precedence_by_default(self):
-        """The other side of the pair: by default the #1059 route wins.
-
-        Same model, no opt-out. It must reach the same optimum by the routed
-        path -- and it must say so, so the change of engine is visible in the
-        result rather than only in a log line.
-        """
-        result = self._convex_exp_model().solve()
-
-        assert result.status == "optimal"
-        assert result.nlp_bb is False
-        assert result.algorithm_route is not None
-        assert "mip-nlp" in result.algorithm_route
-        assert result.objective == pytest.approx(np.e, rel=1e-4)
-
     @pytest.mark.slow
     def test_matches_spatial_bb(self):
         """NLP-BB and spatial B&B should find the same optimum."""

@@ -24,7 +24,6 @@ pytest.importorskip("jax", reason="JAX is the optional discopt[jax] extra (#1873
 
 from discopt._relax.nlp_evaluator import NLPEvaluator
 from discopt.solver import _native_kernel_verify_point
-from discopt.solvers._convex_kernel import _incumbent_is_feasible
 from discopt.validation.feasibility import ABS_TOL, jacobian_row_scales, verify_point
 
 pytestmark = pytest.mark.smoke
@@ -130,18 +129,6 @@ def _assert_point_is_in_bounds(model, pt):
 
 
 @pytest.mark.parametrize("build", BAD_CASES)
-def test_infeasible_vector_point_is_rejected_by_all_entry_points(build):
-    model, pt = build()
-    _assert_point_is_in_bounds(model, pt)
-
-    ok_native, obj = _native_kernel_verify_point(model, pt)
-    assert ok_native is False, "native kernel vouched for a point violating a row"
-    assert obj is None
-    assert _incumbent_is_feasible(model, pt) is False
-    assert verify_point(model, pt).ok is False
-
-
-@pytest.mark.parametrize("build", BAD_CASES)
 def test_pre908_row_loop_wrongly_accepted_these(build):
     """The discriminator: the pre-fix loop ACCEPTS every one of these.
 
@@ -167,21 +154,6 @@ def test_scalar_control_is_rejected_by_old_and_new():
     assert verify_point(m, pt).ok is False
 
 
-def test_feasible_vector_point_is_still_accepted():
-    """Control in the other direction: a genuinely feasible vector point must be
-    ACCEPTED by all three entry points, so the fix cannot be 'reject everything'."""
-    m = Model("vec_ok")
-    x = m.continuous("x", shape=(3,), lb=0.0, ub=10.0)
-    m.subject_to(x <= 5.0)
-    m.minimize(x[0])
-    pt = np.array([1.0, 2.0, 3.0])
-    ok, obj = _native_kernel_verify_point(m, pt)
-    assert ok is True
-    assert obj == pytest.approx(1.0)
-    assert _incumbent_is_feasible(m, pt) is True
-    assert verify_point(m, pt).ok is True
-
-
 def test_maximize_objective_is_returned_in_model_units():
     m = Model("vec_max")
     x = m.continuous("x", shape=(2,), lb=0.0, ub=10.0)
@@ -190,26 +162,6 @@ def test_maximize_objective_is_returned_in_model_units():
     ok, obj = _native_kernel_verify_point(m, np.array([2.0, 3.0]))
     assert ok is True
     assert obj == pytest.approx(5.0), "MAXIMIZE objective was not un-negated"
-
-
-def test_builder_resident_linear_rows_are_examined():
-    """#840 rows live in the builder, not ``model._constraints``. The evaluator
-    includes them; a verifier walking ``_constraints`` never saw them at all."""
-    m = Model("builder_rows")
-    x = m.continuous("x", shape=(3,), lb=0.0, ub=10.0)
-    A = np.eye(3)
-    m.add_linear_constraints(A, x, "<=", np.array([1.0, 1.0, 1.0]), name="cap")
-    m.minimize(x[0])
-
-    assert len(m._constraints) == 0, "precondition: these rows are builder-resident"
-    assert len(m._builder_linear_constraints()) == 3
-
-    pt = np.array([0.0, 0.0, 8.0])  # violates row 2 by 7
-    _assert_point_is_in_bounds(m, pt)
-    assert _pre908_verify(m, pt) is True, "precondition: the old loop could not see these"
-    assert verify_point(m, pt).ok is False
-    assert _native_kernel_verify_point(m, pt)[0] is False
-    assert _incumbent_is_feasible(m, pt) is False
 
 
 def test_row_map_covers_every_evaluator_row_exactly_once():

@@ -74,7 +74,7 @@ def _solve_and_capture(m, caplog):
 
 
 @pytest.mark.parametrize("kind", ["recip", "ratio", "recip_max", "excluded_by_constraint"])
-def test_pole_solve_is_uncertified_and_names_the_pole(kind, caplog, monkeypatch):
+def test_pole_solve_is_uncertified_and_names_the_pole(kind, caplog, monkeypatch, python_routes):
     # The default exit (``DISCOPT_POLE_BRANCHING`` was retired, #1493).
     # Trivial points off (#2436): on ``excluded_by_constraint`` the lower-bound point
     # x = -5 is feasible, its cutoff 1/x <= -0.2 confines x to [-5, -1], and the solve

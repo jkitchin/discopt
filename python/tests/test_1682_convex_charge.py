@@ -148,6 +148,11 @@ def test_flag_off_keeps_refusal(monkeypatch):
         assert scope.total == 0.0
 
 
+# The charge is taken by the Python convex-QP route. A default solve is answered by the
+# Rust solver, which has no charge and ends this model at its time limit (bound 0.136
+# against 6.58, measured 2026-12-27): the loss is recorded as the strict xfail of the
+# expanded square in test_classes_crate_route.py. This test keeps the Python route.
+@pytest.mark.usefixtures("python_routes")
 @pytest.mark.parametrize("maximize", [False, True])
 @pytest.mark.parametrize("box", [(-10.0, 10.0), (-0.3, 0.2)])
 def test_charged_solve_certifies_with_a_valid_bound(monkeypatch, maximize, box):

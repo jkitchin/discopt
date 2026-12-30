@@ -23,7 +23,7 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
-def _pin_python_route(monkeypatch):
+def _pin_python_route(monkeypatch, python_routes):
     # #2421: DISCOPT_KERNEL_LINFORM_UNI lets the native kernel take this module's
     # exp/log vehicle models; the assertions here belong to the route they were
     # measured on.

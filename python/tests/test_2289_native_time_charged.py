@@ -31,7 +31,7 @@ import pytest
 from discopt import _timing
 from discopt.modeling.core import from_nl
 
-pytestmark = pytest.mark.usefixtures("no_shor_step")
+pytestmark = [pytest.mark.usefixtures("no_shor_step"), pytest.mark.usefixtures("python_routes")]
 
 CORPUS = Path(__file__).parent / "data" / "minlplib_nl"
 
@@ -45,7 +45,7 @@ CALLBACK_FREE = (
 )
 
 
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_native_lp_time_is_charged_to_rust(monkeypatch):
     spent = {"calls": 0, "seconds": 0.0}
 
@@ -177,7 +177,7 @@ def _gap_milp():
     return m
 
 
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_every_native_solve_is_charged_and_every_callback_is_wrapped(monkeypatch):
     """Structural form of the guard, with no timing in it, so it cannot flake.
 
@@ -189,8 +189,8 @@ def test_every_native_solve_is_charged_and_every_callback_is_wrapped(monkeypatch
     callback-free entry points; this one covers the callback-taking ones too.
 
     The solves are picked so that every callback-taking call site runs at least
-    once, and the test asserts that each one did: ``dispatch`` reaches the native
-    spatial kernel with its ``primal_hook`` and ``incumbent_value``; ``gbd`` reaches
+    once, and the test asserts that each one did (the native spatial kernel's
+    ``dispatch`` arm left with the kernel producer); ``gbd`` on LP/NLP-BB reaches
     the lazy MILP with its separator, ``debug_hook`` and ``node_callback``; the GAP
     MILP on the Rust engine reaches ``solve_milp_csc_py`` with a user
     ``node_callback`` (passed as ``debug_hook``) and the Lagrangian
@@ -218,15 +218,17 @@ def test_every_native_solve_is_charged_and_every_callback_is_wrapped(monkeypatch
     for name in NATIVE_SOLVES:
         monkeypatch.setattr(_rust, name, _spy(name, getattr(_rust, name)))
 
-    for inst in ("dispatch", "gbd", "nvs05"):
-        from_nl(str(CORPUS / f"{inst}.nl")).solve(time_limit=3.0)
+    from_nl(str(CORPUS / "nvs05.nl")).solve(time_limit=3.0)
+    # The lazy MILP is the LP/NLP-BB master; the automatic route to it was deleted.
+    from_nl(str(CORPUS / "gbd.nl")).solve(
+        time_limit=3.0, solver="mip-nlp", mip_nlp_method="lp_nlp_bb"
+    )
     monkeypatch.setenv("DISCOPT_LP_ENGINE", "rust")  # a pure MILP goes to HiGHS otherwise
     _gap_milp().solve(time_limit=30, lagrangian_bound=True, node_callback=lambda ctx, m: None)
 
     assert not violations, "\n".join(sorted(set(violations)))
     expected = {
         "solve_lp_warm_csc_py": set(),
-        "solve_spatial_tree_py": {"primal_hook", "incumbent_value"},
         "solve_milp_lazy_csc_py": {11, "debug_hook", "node_callback"},
         "solve_milp_csc_py": {"debug_hook", "node_bound_hook"},
     }

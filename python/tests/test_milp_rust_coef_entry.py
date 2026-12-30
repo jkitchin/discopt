@@ -28,6 +28,7 @@ def _bigm(M: float) -> dm.Model:  # noqa: N803
     return m
 
 
+@pytest.mark.usefixtures("python_routes")
 @pytest.mark.smoke
 @pytest.mark.parametrize("M", [1e11, 1e12, 1e15])
 def test_big_m_is_certified_on_the_rust_route_with_entry_tightening(monkeypatch, M):  # noqa: N803
@@ -57,6 +58,7 @@ def test_the_engines_own_probe_certifies_it_without_entry_tightening(monkeypatch
     assert -7.0 - 1e-3 <= r.bound <= -7.0 + 1e-6
 
 
+@pytest.mark.usefixtures("python_routes")
 @pytest.mark.smoke
 def test_without_either_tightening_the_engine_reports_it_uncertified(monkeypatch):
     """With both tightenings off (this flag and #2897's) the engine's certificate

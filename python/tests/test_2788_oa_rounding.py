@@ -200,9 +200,8 @@ def test_the_published_root_bound_is_a_dual_value_not_the_lp_vertex():
 @pytest.mark.parametrize("route", ["default", "nlp-bb"])
 @pytest.mark.parametrize("gaps", [{}, {"gap_tolerance": 1e-4, "abs_gap_tolerance": 1e-6}])
 def test_the_solve_recovers_the_optimum_with_no_bound_past_it(monkeypatch, minimize, route, gaps):
-    if route == "nlp-bb":
-        monkeypatch.setenv("DISCOPT_CONVEX_MINLP_ROUTE", "0")
-    r = _model(minimize).solve(threads=1, time_limit=10, **gaps)
+    extra = {"nlp_bb": True} if route == "nlp-bb" else {}
+    r = _model(minimize).solve(threads=1, time_limit=10, **gaps, **extra)
     sign = -1.0 if minimize else 1.0
     assert sign * r.objective == pytest.approx(2.0, abs=1e-5)
     if r.bound is not None and r.bound_valid:

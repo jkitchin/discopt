@@ -312,7 +312,9 @@ def test_nonconvex_nlpbb_records_the_exact_incumbent_value(monkeypatch, on):
     m.minimize(G * y - (z - 0.5) ** 2)  # concave in z: nonconvex
     m.subject_to(y + z <= 4)
     r = m.solve(time_limit=10, nlp_bb=True, deterministic=True, max_nodes=8)
-    assert shifted and len(trees) == 1, (shifted, trees)  # rule 6: the shift fired
+    # rule 6: the shift fired. trees[0] is the NLP-BB tree; RENS's sub-solve inside it
+    # builds a spatial tree of its own (on main it ran on the removed native kernel).
+    assert shifted and trees, (shifted, trees)
     x_inc, v_inc = trees[0].incumbent()
     x_inc = np.asarray(x_inc, dtype=np.float64)
     exact = G * x_inc[0] - (x_inc[1] - 0.5) ** 2

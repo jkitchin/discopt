@@ -162,16 +162,13 @@ async function installDiscopt() {
   // MILP numbers this page prints come from the Rust simplex, so they are not a
   // measurement of the HiGHS route a desktop install takes by default.
   //
-  // `DISCOPT_CONVEX_MINLP_ROUTE=0` is the matching move for the convex-MINLP
-  // route: its OA master is always HiGHS (the in-house master was retired,
-  // performance-plan §25.13) and, like the LP/MILP route, raises
-  // `HighsUnavailable` rather than probing for highspy. With the route off, a
-  // convex MINLP takes the default spatial branch-and-bound path.
+  // This page also set `DISCOPT_CONVEX_MINLP_ROUTE=0` until that route was
+  // deleted (2026-12-27): a convex MINLP now goes to the Rust solver, or, where
+  // the build lacks it, to the spatial branch and bound.
   await pyodide.runPythonAsync(`
 import os
 
 os.environ["DISCOPT_LP_MILP_BACKEND"] = "rust"
-os.environ["DISCOPT_CONVEX_MINLP_ROUTE"] = "0"
 `);
 
   // Fail loudly and immediately if the deps-false gamble was wrong, rather than

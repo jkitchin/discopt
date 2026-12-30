@@ -126,7 +126,7 @@ def host_speed_ratio(
     1.12 s → 49.6 s), `fac2` (39 → 39, 2.77 → 38.9) and `cvxnonsep_psig30` (89 → 89,
     0.41 → 8.5) all clear the equal-node filter carrying a 14-44x inflation that is
     not the box. Worse, the route's price is a *fraction of the wall-clock budget*
-    (`_CONVEX_ROUTE_BUDGET_FRACTION`), i.e. the same number of seconds on a fast box
+    (`_CONVEX_ROUTE_BUDGET_FRACTION`, since deleted with the route), i.e. the same number of seconds on a fast box
     and a slow one, so a row routed on **both** sides compresses the ratio toward 1
     instead of inflating it. Either way the row measures the router, not the
     machine, and is excluded — which is what `algorithm_route` (added by #1134 to

@@ -29,12 +29,6 @@ ON) did it a third time: on ``6979d52b0`` retry off certifies ``optimal`` at bou
 -3.30e-7 with 0 retries. Of the ten kernel and LP flags added since 2026-12-21, it is the
 only one whose ``=0`` restores the premise (measured 2026-12-23: ``node_limit`` at
 -2.34e-6), so it is pinned off too.
-
-A node's coefficients too small to matter are left out since 2026-12-24
-(``DISCOPT_KERNEL_DROP_TINY_COEFFS``, default ON), a fourth time: on ``8205332`` both arms
-certify at -3.30e-7 with 0 retries. Of the ``DISCOPT_KERNEL_*`` flags it is the only one
-whose ``=0`` restores the premise (measured 2026-12-28, each alone: ``node_limit`` at
--2.34e-6), so it is pinned off as well.
 """
 
 from __future__ import annotations
@@ -71,10 +65,6 @@ def _solve(retry: str) -> dict:
         DISCOPT_NODE_LP_DUAL_RETRY=retry,
         DISCOPT_LP_DUAL_DSE="0",
         DISCOPT_PROFILE="1",
-        DISCOPT_KERNEL_UNI_TANGENT_CUTS="0",  # see the module docstring
-        DISCOPT_KERNEL_CONVEX_CUT_SPLIT="0",  # likewise
-        DISCOPT_KERNEL_PROPAGATION_ROBUST="0",  # likewise
-        DISCOPT_KERNEL_DROP_TINY_COEFFS="0",  # likewise
     )
     env.pop("DISCOPT_LU_ENGINE", None)  # the default LU, hfactor
     out = subprocess.run(

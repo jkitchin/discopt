@@ -18,6 +18,8 @@ from discopt import _heuristic_ledger as ledger
 from discopt import _rust, heuristics
 from discopt.solver_tuning import HEURISTIC_KEYS, SolverTuning
 
+pytestmark = pytest.mark.usefixtures("python_routes")
+
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 NL = os.path.join(REPO, "python", "tests", "data", "minlplib_nl")
 
@@ -254,7 +256,7 @@ class TestSolveSwitches:
         with pytest.raises(ValueError):
             SolverTuning(heur_rins="sometimes")
 
-    @pytest.mark.usefixtures("other_routes")  # the switch reaches the Python heuristics
+    @pytest.mark.usefixtures("python_routes")  # the switch reaches the Python heuristics
     def test_switch_off_stops_the_heuristic_in_a_solve(self):
         """gkocis runs ``subnlp`` in its solve; switched off it does not run, and
         the solve's certified answer is unchanged (a heuristic only offers points)."""

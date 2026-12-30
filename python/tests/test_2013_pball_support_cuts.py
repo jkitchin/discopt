@@ -176,20 +176,3 @@ def test_support_cuts_are_counted_in_solver_stats(monkeypatch):
     added = on.mip_nlp_trace["summary"]["cut_source_counts"]["support"]
     assert added == _expected_points(2)
     assert (on.solver_stats or {}).get("oa/support_cuts") == float(added)
-
-
-@pytest.mark.smoke
-def test_the_pair_is_on_by_default(monkeypatch):
-    """#2021: graduated with ``DISCOPT_CONVEX_ROUTE_FALLBACK_RESERVE`` on the 60 s
-    panel (performance-plan section 103.8); ``=0`` opts each out."""
-    from discopt.solver import _convex_route_fallback_reserve_enabled
-    from discopt.solvers.oa import _oa_support_cuts_enabled
-
-    monkeypatch.delenv("DISCOPT_OA_SUPPORT_CUTS", raising=False)
-    monkeypatch.delenv("DISCOPT_CONVEX_ROUTE_FALLBACK_RESERVE", raising=False)
-    assert _oa_support_cuts_enabled()
-    assert _convex_route_fallback_reserve_enabled()
-    monkeypatch.setenv("DISCOPT_OA_SUPPORT_CUTS", "0")
-    monkeypatch.setenv("DISCOPT_CONVEX_ROUTE_FALLBACK_RESERVE", "0")
-    assert not _oa_support_cuts_enabled()
-    assert not _convex_route_fallback_reserve_enabled()

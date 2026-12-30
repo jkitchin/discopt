@@ -253,7 +253,6 @@ class TestSolveSimple:
         assert result.node_count >= 0
 
     def test_own_branch_and_bound_counts_at_least_the_root(self, monkeypatch):
-        monkeypatch.setenv("DISCOPT_CONVEX_MINLP_ROUTE", "0")
         r = example_simple_minlp().solve()
         assert "branch and bound" in (r.algorithm_route or ""), r.algorithm_route
         assert r.node_count >= 1

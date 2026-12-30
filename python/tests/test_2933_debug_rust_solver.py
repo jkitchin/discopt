@@ -24,6 +24,7 @@ import discopt.modeling as dm
 import numpy as np
 import pytest
 from discopt import debug
+from discopt import solver as _solver
 from discopt.debug import _crate
 from discopt.debug.engine import Control
 from discopt.debug.jsonproto import JsonFrontend
@@ -249,7 +250,7 @@ def test_one_local_solve_that_proves_nothing_is_not_shown(monkeypatch, tmp_path)
 
 def test_an_attached_debugger_without_a_tree_is_told_so(monkeypatch):
     """As for ``debug=`` (#2042): the LP route in Python has nothing to step through."""
-    monkeypatch.setenv("DISCOPT_LP_CRATE", "0")
+    monkeypatch.setattr(_solver, "_crate_declines", lambda options: "the Python tree")
     m = dm.Model("lp")
     x = m.continuous("x", lb=0, ub=4)
     m.maximize(x)
@@ -292,43 +293,6 @@ def _no_lower_end():
     x, y = m.continuous("x"), m.continuous("y")
     m.minimize((x**2 - 1) ** 2 + (x * y - 2) ** 2 + 0.1 * y)
     return m
-
-
-def test_a_route_that_goes_on_is_the_one_without_a_debugger(tmp_path, monkeypatch):
-    """The Rust solver gives up on this model at a node limit, with no bound, and the native
-    kernel goes on. That one gives way to a debugger that is attached: the solve then ended
-    on the Python tree, with another answer than without the debugger."""
-    # Most of the time went to its local solves, on the route that goes on. Its own flag
-    # would take the model away from the Rust solver, and with it what is tested here.
-    from discopt._relax import consensus_multistart
-
-    asked = []
-    monkeypatch.setattr(
-        consensus_multistart,
-        "consensus_multistart_candidates",
-        lambda *args, **kw: asked.append(1) or [],
-    )
-
-    def solved(**kw):
-        with warnings.catch_warnings(record=True) as told:
-            warnings.simplefilter("always")
-            result = _no_lower_end().solve(max_nodes=40, **kw)
-        return result, [str(w.message) for w in told if "debug" in str(w.message)]
-
-    alone, silent = solved()
-    assert alone.algorithm_route.startswith("native-spatial") and not silent
-    trace = tmp_path / "t.jsonl"
-    seen, told = solved(debug=debug.record(trace))
-    assert _facts(seen) == _facts(alone)
-    assert len(told) == 1 and "'node_limit'" in told[0] and seen.algorithm_route in told[0]
-    assert debug.Trace(trace).summary["nodes"] == 40
-    # The same with a session that is attached, which stays so for the next solve.
-    session = debug.record(tmp_path / "u.jsonl")
-    with debug.attach(session):
-        attached, told = solved()
-        assert debug.current() is session
-    assert _facts(attached) == _facts(alone) and len(told) == 1
-    assert len(asked) >= 3, "the heuristic is called by another name now"
 
 
 def test_a_pause_takes_no_time_of_the_solve():
@@ -458,8 +422,10 @@ def _shape(value):
 
 @pytest.mark.parametrize("crate", ["1", "0"])
 def test_a_recorded_client_is_served_by_both_engines(crate, monkeypatch):
-    for which in ("SPATIAL", "CONTINUOUS"):
-        monkeypatch.setenv(f"DISCOPT_{which}_CRATE", crate)
+    if crate == "0":
+        monkeypatch.setattr(
+            _solver, "_crate_declines", lambda options: "a test of the Python routes"
+        )
     program = Program(*(json.dumps({"cmd": c, "id": k}) for k, c in enumerate(SESSION)))
     r = _ncnlp().solve(debug=program.session())
     assert r.status == "optimal"
@@ -512,8 +478,10 @@ def test_only_a_person_lets_a_program_steer():
 
 @pytest.mark.parametrize("crate", ["1", "0"])
 def test_a_steered_search_says_so_and_keeps_its_proof(crate, monkeypatch):
-    for which in ("SPATIAL", "CONTINUOUS"):
-        monkeypatch.setenv(f"DISCOPT_{which}_CRATE", crate)
+    if crate == "0":
+        monkeypatch.setattr(
+            _solver, "_crate_declines", lambda options: "a test of the Python routes"
+        )
     plain = _ncnlp().solve()
     program = Program("step", "stepi", "stepi", "print nodes", "hint 1 1", "inject 0", "continue")
     session = program.session(allow_steer=True)
@@ -589,8 +557,7 @@ def test_a_trace_that_is_not_written_is_said(tmp_path, monkeypatch):
         _ncnlp().solve(debug=debug.record(tmp_path / "no-such" / "t.jsonl"))
     assert __file__ in [w.filename for w in caught]
     # Another route writes none.
-    monkeypatch.setenv("DISCOPT_SPATIAL_CRATE", "0")
-    monkeypatch.setenv("DISCOPT_CONTINUOUS_CRATE", "0")
+    monkeypatch.setattr(_solver, "_crate_declines", lambda options: "the Python tree")
     with pytest.warns(UserWarning, match="only the Rust solver writes one"):
         _ncnlp().solve(debug=debug.record(tmp_path / "t.jsonl"))
     assert not (tmp_path / "t.jsonl").exists()

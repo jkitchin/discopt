@@ -472,10 +472,24 @@ def test_a_small_divisor_is_no_fault():
     m.subject_to(t >= 1e-7)
     m.subject_to(z / t >= 0.5)
     m.minimize(1e6 * (t + z))
-    for options in ({}, {"solver": "bb"}):
-        r = m.solve(time_limit=10, **options)
-        assert r.status == "optimal" and r.gap_certified
-        assert r.objective == pytest.approx(0.15, rel=1e-3)
+    r = m.solve(time_limit=10)
+    assert r.status == "optimal" and r.gap_certified
+    assert r.objective == pytest.approx(0.15, rel=1e-3)
+
+    # Before #2968, solver="bb" reached the native spatial kernel, which certified this
+    # model (main e17207edc: "native-spatial", optimal, bound 0.15). With the kernel
+    # removed it is the Python tree, whose incumbent sits next to the pole; the #2977
+    # check rightly refuses to certify it. What the tree promises here is soundness.
+    r = m.solve(time_limit=10, solver="bb")
+    checks = 0
+    assert r.status != "optimal" and not r.gap_certified, (r.status, r.gap_certified)
+    checks += 1
+    assert r.bound is not None and r.bound <= 0.15 + 1e-6 * (1.0 + 0.15), r.bound
+    checks += 1
+    assert r.x is not None, "no point: nothing to verify"
+    assert verify_point(m, [float(r.x["z"]), float(r.x["t"])]).ok, r.x
+    checks += 1
+    assert checks == 3
 
 
 def test_the_check_is_built_only_where_a_value_can_be_infinite():

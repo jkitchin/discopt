@@ -161,7 +161,7 @@ _CASES = [
 
 
 @pytest.mark.parametrize("name, offset", _CASES)
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_translated_real_instance_keeps_its_certificate(name, offset, route_spy):
     base = from_nl(str(_path(name)))
     ref = base.solve(time_limit=60)
@@ -184,6 +184,8 @@ def test_translated_real_instance_keeps_its_certificate(name, offset, route_spy)
 _ON_CASES = [case for case in _CASES if case != ("st_testgr3.nl", 1e3)]
 
 
+# The recentring pass is the Python presolve's; the Python tree is where it is measured.
+@pytest.mark.usefixtures("python_routes")
 @pytest.mark.parametrize("name, offset", _ON_CASES)
 def test_translated_real_instance_certifies_under_recentring(name, offset, monkeypatch):
     """The same 27 translated instances with recentring ON (the default): the

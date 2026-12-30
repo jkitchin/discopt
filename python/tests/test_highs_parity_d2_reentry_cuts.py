@@ -8,13 +8,25 @@ the root, but it was called without it, so it separated with the binding's singl
 flag is default-OFF until its §5 panel passes, so the OFF arm must keep the legacy call.
 
 The first call's status is forced to ``feasible`` so the re-entry fires
-deterministically, as in ``test_1323_abs_gap_routes``.
+deterministically (the method of the removed ``test_1323_abs_gap_routes``).
 """
 
+import discopt.modeling as dm
 import numpy as np
 import pytest
 from discopt.solver import _milp_root_cut_budget, solve_model
-from test_1323_abs_gap_routes import _knapsackish
+
+
+def _knapsackish(n=12, seed=7):
+    """A small correlated knapsack: integral, solvable, and MILP-routed."""
+    rng = np.random.default_rng(seed)
+    m = dm.Model("i1323_milp")
+    y = m.binary("y", shape=(n,))
+    w = rng.integers(3, 40, size=n).astype(float)
+    p = w + 5.0
+    m.subject_to(dm.sum(w[i] * y[i] for i in range(n)) <= float(w.sum()) * 0.5)
+    m.maximize(dm.sum(p[i] * y[i] for i in range(n)))
+    return m
 
 
 def _bb_calls(monkeypatch, flag: str | None) -> list[dict]:

@@ -60,7 +60,9 @@ def python_node_loop(monkeypatch):
     kernel — that is the graduation panel's job (``issue764_*_panel.py``), and
     conflating the two is what would make this test vacuous.
     """
-    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
+    from discopt import solver
+
+    monkeypatch.setattr(solver, "_crate_declines", lambda options: "the Python tree")
 
 
 @pytest.mark.unit

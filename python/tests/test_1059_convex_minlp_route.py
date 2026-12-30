@@ -111,7 +111,7 @@ class TestRouteGates:
         assert method == "lp_nlp_bb" and opts == {"milp_solver": "simplex"}, reason
         assert "master=simplex" in reason
 
-    def test_simplex_master_certifies_the_same_optimum(self, monkeypatch):
+    def test_simplex_master_certifies_the_same_optimum(self, monkeypatch, python_routes):
         """End to end: the routed solve on the in-house master reaches the HiGHS
         master's certified optimum."""
         monkeypatch.setenv(ROUTE_ENV, "1")
@@ -240,7 +240,7 @@ class TestRouteDispatch:
 
     @pytest.mark.requires_highs
     @pytest.mark.usefixtures("no_presolve_apply")
-    def test_auto_route_is_recorded_on_the_result(self, monkeypatch):
+    def test_auto_route_is_recorded_on_the_result(self, monkeypatch, python_routes):
         """The routing decision must be visible, not silent."""
         monkeypatch.setenv(ROUTE_ENV, "1")
         m = _load("gbd")
@@ -249,7 +249,7 @@ class TestRouteDispatch:
         assert result.algorithm_route.startswith("mip-nlp/lp_nlp_bb:"), result.algorithm_route
 
     @pytest.mark.usefixtures("no_presolve_apply")
-    def test_route_off_leaves_the_field_unset(self, monkeypatch):
+    def test_route_off_leaves_the_field_unset(self, monkeypatch, python_routes):
         """The opt-out must restore the pre-graduation behaviour exactly."""
         monkeypatch.setenv(ROUTE_ENV, "0")
         m = _load("gbd")
@@ -281,7 +281,7 @@ class TestRoutedMasterEngine:
         return calls
 
     @pytest.mark.usefixtures("no_presolve_apply")
-    def test_default_solve_runs_the_master_on_highs(self, monkeypatch):
+    def test_default_solve_runs_the_master_on_highs(self, monkeypatch, python_routes):
         monkeypatch.setenv(ROUTE_ENV, "1")
         monkeypatch.setenv(MASTER_ENV, "highs")
         calls = self._count_highs_calls(monkeypatch)

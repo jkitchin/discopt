@@ -160,7 +160,7 @@ def test_an_infeasible_gdp_is_certified_infeasible(node_time_limit):
     assert r.status == "infeasible" and r.gap_certified and r.x is None
 
 
-@pytest.mark.usefixtures("other_routes")  # the crate refutes the root itself
+@pytest.mark.usefixtures("python_routes")  # the crate refutes the root itself
 def test_children_the_logic_refutes_are_never_solved():
     """``y0 & y1`` over an exactly-one disjunction: undecided at the root (nothing
     assigned), refuted in both children. The proof of infeasibility is the

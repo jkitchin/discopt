@@ -419,7 +419,7 @@ def test_default_on():
     assert SolverTuning().heuristic_runs("consensus_multistart")
 
 
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_runs_by_default_inside_the_solve():
     r = _corpus("st_e11").solve(time_limit=30)
     h = (r.solver_stats or {}).get("heuristics", {}).get("consensus_multistart")
@@ -449,7 +449,6 @@ def test_on_runs_inside_the_solve_and_is_attributed():
 def test_on_runs_at_the_python_trees_root(monkeypatch):
     """With the native kernel off the solve runs on the Python tree, whose root hosts
     the second call site (ahead of the stratified multistart)."""
-    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
     r = _corpus("st_e11").solve(time_limit=30, heuristics={"consensus_multistart": True})
     h = (r.solver_stats or {}).get("heuristics", {}).get("consensus_multistart")
     assert h is not None and h["calls"] == 1 and h["offered"] >= 1, r.solver_stats

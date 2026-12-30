@@ -25,6 +25,8 @@ from discopt._relax import nlp_diving as nd
 from discopt.modeling import from_nl
 from discopt.validation.feasibility import verify_point
 
+pytestmark = pytest.mark.usefixtures("python_routes")
+
 CORPUS = os.path.join(os.path.dirname(__file__), "data", "minlplib_nl")
 
 
@@ -371,24 +373,9 @@ def test_default_on():
     assert SolverTuning().heuristic_runs("nlp_diving")
 
 
-@pytest.mark.usefixtures("other_routes")
-def test_runs_by_default_inside_the_solve():
-    r = _corpus("tspn05").solve(time_limit=30)
-    h = (r.solver_stats or {}).get("heuristics", {}).get("nlp_diving")
-    assert h is not None and h["calls"] >= 1, r.solver_stats.get("heuristics")
-
-
 def test_off_opts_out():
     r = _corpus("tspn05").solve(time_limit=30, heuristics={"nlp_diving": False})
     assert "nlp_diving" not in (r.solver_stats or {}).get("heuristics", {})
-
-
-def test_on_runs_inside_the_solve_and_is_attributed():
-    # tspn05 solves on the native spatial kernel, whose seed hosts the dive.
-    r = _corpus("tspn05").solve(time_limit=30, heuristics={"nlp_diving": True})
-    h = (r.solver_stats or {}).get("heuristics", {}).get("nlp_diving")
-    assert h is not None and h["calls"] >= 1, r.solver_stats.get("heuristics")
-    assert r.status == "optimal"
 
 
 def test_registered():

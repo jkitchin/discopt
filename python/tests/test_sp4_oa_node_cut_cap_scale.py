@@ -87,8 +87,8 @@ def test_route_records_the_budget_and_certifies(monkeypatch, flag):
     monkeypatch.delenv("DISCOPT_OA_NODE_CUT_CAP", raising=False)
     monkeypatch.setenv("DISCOPT_OA_NODE_CUT_CAP_SCALE", flag)
     m = _facility_model(4, 20)
-    r = m.solve(time_limit=60)
-    assert "lp_nlp_bb" in str(r.algorithm_route)
+    # The automatic convex-MINLP route is gone; the OA tree runs when asked for.
+    r = m.solve(time_limit=60, solver="mip-nlp", mip_nlp_method="lp_nlp_bb")
     stats = r.solver_stats or {}
     objects = stats.get("oa/node_cut_objects")
     cap = stats.get("oa/node_cut_cap")
@@ -110,7 +110,7 @@ def test_flag_on_and_off_certify_the_same_optimum(monkeypatch):
     for flag in ("0", "1"):
         monkeypatch.setenv("DISCOPT_OA_NODE_CUT_CAP_SCALE", flag)
         m = _facility_model(4, 20, seed=1)
-        r = m.solve(time_limit=60)
+        r = m.solve(time_limit=60, solver="mip-nlp", mip_nlp_method="lp_nlp_bb")
         assert r.status == "optimal" and r.gap_certified
         assert r.bound <= r.objective + 1e-6
         x = np.concatenate([np.ravel(np.asarray(r.x[v.name], float)) for v in m._variables])

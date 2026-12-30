@@ -43,7 +43,7 @@ CASES = [
 
 
 @pytest.mark.parametrize("case", CASES, ids=[c[0] for c in CASES])
-def test_pole_excluded_by_constraint_keeps_the_unresolved_exit(case, monkeypatch):
+def test_pole_excluded_by_constraint_keeps_the_unresolved_exit(case, monkeypatch, python_routes):
     # #2436: with the trivial points on, ``min 1/x`` starts from x = -3 (obj -1/3), and
     # the cutoff FBBT ``1/x <= -1/3`` moves the box to [-3, -1], away from the pole:
     # the solve then certifies the true optimum (see the test below) and never reaches

@@ -15,7 +15,6 @@ import discopt.modeling as dm
 import discopt.solver as solver_mod
 import numpy as np
 import pytest
-from discopt.modeling.core import solve_entry_box
 
 
 def _rsoc() -> dm.Model:
@@ -27,28 +26,6 @@ def _rsoc() -> dm.Model:
     m.subject_to(x**2 / z <= y)
     m.subject_to(x**2 + y**2 <= -z + 1)
     return m
-
-
-@pytest.mark.usefixtures("other_routes")
-def test_entry_box_is_the_declared_box_during_the_solve(monkeypatch):
-    m = _rsoc()
-    seen = []
-    real = solver_mod._solve_continuous
-
-    def spy(model, *a, **k):
-        seen.append((solve_entry_box(model), [float(v.ub) for v in model._variables]))
-        return real(model, *a, **k)
-
-    monkeypatch.setattr(solver_mod, "_solve_continuous", spy)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        m.solve()
-    assert seen, "the continuous route never ran"
-    box, working_ub = seen[0]
-    assert box is not None
-    np.testing.assert_array_equal(box[1], [9.999e19, 9.999e19, 9.999e19])
-    assert working_ub[0] < 1e3  # the working box really was tightened in place
-    assert solve_entry_box(m) is None  # nothing leaks past the solve
 
 
 def test_bound_duals_satisfy_cs_against_the_declared_box():

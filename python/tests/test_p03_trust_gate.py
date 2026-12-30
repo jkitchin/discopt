@@ -152,7 +152,10 @@ class TestSerialNodeRetry:
 # Caller side: decertification
 # ---------------------------------------------------------------------------
 def _convex_minlp():
-    """Convex MINLP (exp keeps it out of the MIQP class) routed to _solve_nlp_bb.
+    """Convex MINLP (exp keeps it out of the MIQP class), solved with ``nlp_bb=True``.
+
+    ``nlp_bb=True`` routes it to _solve_nlp_bb; the automatic pick of that route for a
+    convex MINLP was removed with the duplicate Python routes.
 
     Optimum x=1, y=2 -> exp(0.5)+0 ~ 1.6487.
     """
@@ -170,7 +173,7 @@ _OPT = 1.6487212707
 class TestCallerDecertifies:
     def test_control_normal_solve_certifies(self):
         """Without interference the convex MINLP certifies optimality."""
-        r = _convex_minlp().solve(nlp_solver="ipm", time_limit=60, batch_size=8)
+        r = _convex_minlp().solve(nlp_bb=True, nlp_solver="ipm", time_limit=60, batch_size=8)
         assert r.status == "optimal"
         assert r.gap_certified is True
         assert abs(r.objective - _OPT) < 1e-3
@@ -209,7 +212,7 @@ class TestCallerDecertifies:
         """
         monkeypatch.delenv("DISCOPT_CONVEX_STALL_ABSTAIN", raising=False)
         self._untrust_first_batch_node(monkeypatch)
-        r = _convex_minlp().solve(nlp_solver="pounce", time_limit=60, batch_size=8)
+        r = _convex_minlp().solve(nlp_bb=True, nlp_solver="pounce", time_limit=60, batch_size=8)
 
         assert r.gap_certified is True
         assert abs(r.objective - _OPT) < 1e-2
@@ -227,7 +230,7 @@ class TestCallerDecertifies:
         """
         monkeypatch.setenv("DISCOPT_CONVEX_STALL_ABSTAIN", "0")
         self._untrust_first_batch_node(monkeypatch)
-        r = _convex_minlp().solve(nlp_solver="pounce", time_limit=60, batch_size=8)
+        r = _convex_minlp().solve(nlp_bb=True, nlp_solver="pounce", time_limit=60, batch_size=8)
 
         assert r.gap_certified is False
         assert r.status == "feasible"
@@ -246,5 +249,5 @@ class TestCallerDecertifies:
 
         monkeypatch.setattr(S, "_solve_node_nlp", wrap)
         # batch_size=1 forces the serial node path (n_batch == 1).
-        r = _convex_minlp().solve(nlp_solver="ipm", time_limit=60, batch_size=1)
+        r = _convex_minlp().solve(nlp_bb=True, nlp_solver="ipm", time_limit=60, batch_size=1)
         assert r.gap_certified is False

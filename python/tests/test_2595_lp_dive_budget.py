@@ -223,7 +223,7 @@ def test_lift_certificate_is_asked_only_after_a_single_aux_relaxation(monkeypatc
     assert all(asked), asked
 
 
-def test_concurrent_dive_runs_on_a_clone_and_its_point_is_verified(monkeypatch):
+def test_concurrent_dive_runs_on_a_clone_and_its_point_is_verified(monkeypatch, python_routes):
     """With the dive on, ``Model.solve`` starts it beside the phase on a clone; when
     the phase finds nothing, the dive's point is re-verified on the model and the
     model's own bounds are untouched."""
@@ -254,7 +254,7 @@ def test_concurrent_dive_runs_on_a_clone_and_its_point_is_verified(monkeypatch):
         np.testing.assert_array_equal(ub0, np.asarray(v.ub))
 
 
-def test_concurrent_dive_is_cancelled_when_the_phase_finds_a_point(monkeypatch):
+def test_concurrent_dive_is_cancelled_when_the_phase_finds_a_point(monkeypatch, python_routes):
     import discopt.solver as S
 
     cancelled = []

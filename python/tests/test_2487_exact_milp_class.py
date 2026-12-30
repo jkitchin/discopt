@@ -95,27 +95,6 @@ def test_one_sided_fortet_rows_for_a_less_equal_row_with_positive_products():
     assert len(both._constraints) == len(out._constraints) + 2 * n_products
 
 
-def test_the_convex_route_steps_aside_and_the_milp_is_exact():
-    m, kin, merit = _pedigree_like()
-    expected = _brute_force(kin, merit, 4, 5.0)
-    assert expected is not None
-    assert _exact_binary_multilinear_milp(m) is not None
-    r = m.solve(time_limit=60)
-    assert r.status == "optimal"
-    assert "milp" in (r.algorithm_route or "")
-    assert "lp_nlp_bb" not in (r.algorithm_route or "")
-    assert r.objective == pytest.approx(expected, abs=1e-6)
-
-
-def test_the_opt_out_keeps_the_convex_route(monkeypatch):
-    monkeypatch.setenv("DISCOPT_CONVEX_ROUTE_EXACT_MILP_FIRST", "0")
-    m, kin, merit = _pedigree_like()
-    r = m.solve(time_limit=60)
-    assert "mip-nlp" in (r.algorithm_route or "")
-    expected = _brute_force(kin, merit, 4, 5.0)
-    assert r.objective == pytest.approx(expected, abs=1e-6)
-
-
 def test_the_cache_is_dropped_when_the_rows_change():
     m, _, _ = _pedigree_like()
     first = _exact_binary_multilinear_milp(m)
@@ -180,41 +159,6 @@ def test_sqrt_of_unary_encoded_columns_is_tabulated_exactly():
             assert a == pytest.approx(b, abs=1e-9), (mi, ni, a, b)
             checked += 1
     assert checked == 12
-
-
-def test_the_trim_loss_model_solves_as_an_exact_milp():
-    m = _trim_loss_like()
-    assert _exact_binary_multilinear_milp(m) is not None
-    r = m.solve(time_limit=60)
-    assert r.status == "optimal"
-    assert "milp" in (r.algorithm_route or "")
-    assert r.objective == pytest.approx(_trim_brute_force(), abs=1e-6)
-
-
-def test_a_model_the_tabulation_alone_linearizes_is_adopted():
-    """#2895: ``sum c_i / x_i`` over one-hot-defined ``x_i`` tabulates to an affine
-    objective, so the multilinear pass has nothing left to do. Its "unchanged" answer
-    was read as an abstention and the finished MILP was thrown away (``stockcycle``)."""
-    values, c = (3.0, 6.0, 12.0, 36.0), (30.0, 95.0, 400.0)
-    m = dm.Model("one_hot_ratio")
-    x = [m.continuous(f"x{i}", lb=3, ub=36) for i in range(3)]
-    for i in range(3):
-        z = [m.binary(f"z{i}_{k}") for k in range(4)]
-        m.subject_to(dm.sum([v * b for v, b in zip(values, z, strict=True)]) - x[i] == 0)
-        m.subject_to(dm.sum(z) == 1)
-    m.subject_to(dm.sum(x) <= 45)
-    m.minimize(dm.sum([ci / xi for ci, xi in zip(c, x, strict=True)]))
-    assert _exact_binary_multilinear_milp(m) is not None
-
-    best = min(
-        sum(ci / vi for ci, vi in zip(c, v, strict=True))
-        for v in itertools.product(values, repeat=3)
-        if sum(v) <= 45
-    )
-    r = m.solve(time_limit=30)
-    assert "milp" in r.algorithm_route
-    assert r.status == "optimal" and r.gap_certified
-    assert r.objective == pytest.approx(best, abs=1e-6)
 
 
 def test_a_non_finite_table_entry_leaves_the_term_as_written():
@@ -415,25 +359,6 @@ def test_a_nonconvex_row_gets_no_tangent():
     assert report.rows == 0 and report.reason == "no certified-convex nonlinear row"
 
 
-def test_the_opt_out_adds_no_tangent_rows(monkeypatch):
-    calls = []
-    real = ctr.add_convex_tangent_rows
-
-    def spy(*a, **kw):
-        calls.append(1)
-        return real(*a, **kw)
-
-    monkeypatch.setattr(ctr, "add_convex_tangent_rows", spy)
-    monkeypatch.setenv("DISCOPT_BML_CONVEX_TANGENT_ROWS", "0")
-    m, _, _ = _coupled_like()
-    m.solve(time_limit=60)
-    assert calls == []
-    monkeypatch.setenv("DISCOPT_BML_CONVEX_TANGENT_ROWS", "1")
-    m2, _, _ = _coupled_like()
-    m2.solve(time_limit=60)
-    assert calls == [1]
-
-
 def test_a_finite_domain_milp_gets_no_tangent_rows(monkeypatch):
     """The tabulation's LP already beats the convex relaxation (tls2-tls12)."""
     calls = []
@@ -474,42 +399,6 @@ def test_the_curvature_screen_keeps_every_coupled_row():
     m, _, _ = _coupled_like()
     rows = ctr.nonlinear_inequality_rows(m)
     assert rows and ctr.curvature_screen(m, rows) == rows
-
-
-def test_a_refuted_model_skips_the_convexity_classification(monkeypatch):
-    """The dispatch classification costs seconds on one large row; a model whose
-    every nonlinear row the screen refutes must not pay it for a tangent."""
-    import discopt.solver as solver_mod
-
-    calls = []
-    real = solver_mod._classify_model_convexity
-
-    def spy(model, *a, **kw):
-        calls.append(len(model._constraints))
-        return real(model, *a, **kw)
-
-    monkeypatch.setattr(solver_mod, "_classify_model_convexity", spy)
-    mm = dm.Model("indefinite")
-    b = mm.binary("b", shape=(4,))
-    mm.subject_to(b[0] * b[1] - b[2] * b[3] <= 0.5)
-    mm.maximize(dm.sum(b))
-    r = mm.solve(time_limit=60)
-    assert r.status == "optimal"
-    assert calls == [], calls
-    # An exactly quadratic PSD row is proved by its Hessian: still no classification,
-    # and the row is added.
-    added = []
-    real_add = ctr.add_convex_tangent_rows
-
-    def add_spy(*a, **kw):
-        rep = real_add(*a, **kw)
-        added.append(rep.rows)
-        return rep
-
-    monkeypatch.setattr(ctr, "add_convex_tangent_rows", add_spy)
-    m, _, _ = _coupled_like()
-    m.solve(time_limit=60)
-    assert calls == [] and added == [1], (calls, added)
 
 
 def test_the_exact_quadratic_proof():

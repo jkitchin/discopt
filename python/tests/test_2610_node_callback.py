@@ -195,16 +195,29 @@ def test_a_solve_without_a_node_says_so(options):
         _milp().solve(node_callback=lambda ctx, _: None, **options)
 
 
-def test_only_a_class_with_a_tree_takes_it():
-    call = {"node_callback": lambda ctx, model: None}
-    for which in S._CRATE_CLASSES:
-        declined = S._crate_declines(which, call)
-        assert (declined is None) == (which in S._CRATE_TREES), which
-        assert declined in (None, "option node_callback")
+def test_only_a_class_with_a_tree_takes_it(monkeypatch):
+    """The option passes ``_crate_declines``; ``_solve_by_crate`` asks only a class with a tree."""
+    assert S._crate_declines({"node_callback": lambda ctx, model: None}) is None
+    asked = []
+    ask = S._ask_crate
+
+    def spy(model, which, *args, **kwargs):
+        asked.append(which)
+        return ask(model, which, *args, **kwargs)
+
+    monkeypatch.setattr(S, "_ask_crate", spy)
+    m = dm.Model()
+    x = m.continuous("x", shape=(2,), lb=0.0, ub=4.0)
+    m.subject_to(x[0] + x[1] <= 3.0)
+    m.maximize(x[0] + 2.0 * x[1])
+    seen = []
+    r = m.solve(node_callback=lambda ctx, _: seen.append(ctx))
+    assert "lp" not in asked and r.status == "optimal"
+    _milp().solve(node_callback=lambda ctx, _: seen.append(ctx))
+    assert "linear" in asked and seen
 
 
-def test_the_switch_still_names_the_other_routes(monkeypatch):
-    monkeypatch.setenv("DISCOPT_LINEAR_CRATE", "0")
+def test_the_python_routes_still_call_it(python_routes):
     seen = []
     r = _milp().solve(node_callback=lambda ctx, _: seen.append(ctx))
     assert r.algorithm_route.startswith("native-milp") and seen
@@ -255,21 +268,27 @@ def _has_the_sense_of(seen, objective):
 
 
 @pytest.mark.parametrize(
-    "build, route",
-    [(_milp, "native-milp"), (_concave_maximum, "nlp-bb"), (_array, "spatial-bb")],
+    "build, route, options",
+    [
+        (_milp, "native-milp", {}),
+        # A convex MINLP reaches NLP-BB only when asked: its automatic pick is deleted.
+        (_concave_maximum, "nlp-bb", {"nlp_bb": True}),
+        (_array, "spatial-bb", {}),
+    ],
     ids=["linear", "convex", "spatial"],
 )
-def test_the_engines_behind_the_crate_give_the_sense_of_the_model_too(monkeypatch, build, route):
-    for which in ("LINEAR", "CONVEX", "SPATIAL"):
-        monkeypatch.setenv(f"DISCOPT_{which}_CRATE", "0")
+def test_the_engines_behind_the_crate_give_the_sense_of_the_model_too(
+    python_routes, build, route, options
+):
     seen = []
-    r = build().solve(time_limit=120, node_callback=lambda ctx, model: seen.append(ctx))
+    r = build().solve(time_limit=120, node_callback=lambda ctx, model: seen.append(ctx), **options)
     assert r.algorithm_route.startswith(route) and r.status == "optimal"
     _has_the_sense_of(seen, r.objective)
 
 
 def test_the_sign_stays_when_another_engine_goes_on(monkeypatch):
-    """The review of #2970: the crate leaves a maximum open and NLP-BB calls the same callback."""
+    """The review of #2970: the crate leaves a maximum open and the Python spatial tree, the
+    engine that goes on from it, calls the same callback."""
     seen, from_the_crate = [], []
     ask = S._ask_crate
 
@@ -281,7 +300,7 @@ def test_the_sign_stays_when_another_engine_goes_on(monkeypatch):
     monkeypatch.setattr(S, "_ask_crate", left_open)
     monkeypatch.setattr(S, "_crate_left_open", lambda result: True)
     r = _concave_maximum().solve(time_limit=120, node_callback=lambda ctx, model: seen.append(ctx))
-    assert "nlp-bb" in r.algorithm_route and r.status == "optimal"
+    assert "spatial-bb" in r.algorithm_route and r.status == "optimal"
     told = from_the_crate[-1]
     assert 0 < told < len(seen)  # both engines called it
     _has_the_sense_of(seen[:told], r.objective)

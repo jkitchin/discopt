@@ -856,7 +856,10 @@ def test_chaos_command_storm_keeps_certificate():
 def test_debugger_on_the_continuous_path(crate, monkeypatch):
     """A convex continuous model needs no tree. The Rust solver tells the debugger of its end
     (#2933); the Python route has nothing to fire, and must not crash the solve."""
-    monkeypatch.setenv("DISCOPT_CONTINUOUS_CRATE", crate)
+    if crate == "0":
+        from discopt import solver as _solver
+
+        monkeypatch.setattr(_solver, "_crate_declines", lambda options: "the Python tree")
     m = do.Model("adv2_cont")
     x = m.continuous("x", lb=0.0, ub=3.0)
     m.minimize((x - 1.0) ** 2)

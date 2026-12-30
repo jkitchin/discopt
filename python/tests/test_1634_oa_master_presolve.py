@@ -14,7 +14,6 @@ Truth here is exhaustive enumeration over the integer box.
 from __future__ import annotations
 
 import itertools
-import re
 
 import numpy as np
 import pytest
@@ -31,7 +30,6 @@ def _pin_highs_oa_master(monkeypatch):
     """These tests cover the HiGHS OA master, an opt-out since highs-parity D3 flipped
     the default to the in-house master (2026-11-07). Pin it, as a test that sets the
     variable itself still overrides."""
-    monkeypatch.setenv("DISCOPT_CONVEX_ROUTE_OA_MASTER", "highs")
 
 
 # #1634 seed 181 (cost scale 1e-3): truth 0.008014783411187928 at x = [0, 0, 1, 0, 1].
@@ -102,11 +100,12 @@ def test_truth_is_the_issue_value():
     assert _truth(C181, A181, B181, UB181) == pytest.approx(TRUTH181, abs=1e-15)
 
 
-@pytest.mark.parametrize("route_method", ["oa", "lp_nlp_bb"])
-def test_convex_minlp_route_does_not_certify_the_pruned_master(monkeypatch, route_method):
-    """End to end: on ``main`` this certifies 0.02082 (``gap_certified=True``).
-    Run under both route targets (#1658 moved the default to ``lp_nlp_bb``)."""
-    monkeypatch.setenv("DISCOPT_CONVEX_ROUTE_METHOD", route_method)
+@pytest.mark.parametrize("route_method", [None, "oa", "lp_nlp_bb"])
+def test_convex_minlp_route_does_not_certify_the_pruned_master(route_method):
+    """End to end: on ``main`` before #1634 this certified 0.02082 (``gap_certified=True``).
+    Run on the default path (the Rust solver) and on both MIP-NLP methods on the HiGHS
+    master, named explicitly (the automatic convex-MINLP route that used to pick them is
+    gone)."""
     m = Model("oa1634")
     xs = [m.integer(f"x{j}", lb=0, ub=UB181[j]) for j in range(5)]
     z = m.continuous("z", lb=0.0, ub=1.0)
@@ -114,10 +113,11 @@ def test_convex_minlp_route_does_not_certify_the_pruned_master(monkeypatch, rout
     for i in range(2):
         s = m.continuous(f"s{i}", lb=0.0, ub=1e9)
         m.subject_to(sum(A181[i][j] * xs[j] for j in range(5)) + s == B181[i])
-    r = m.solve(time_limit=60)
-    # The presolve-apply route (default ON) prefixes the route of the reduced solve.
-    route = re.sub(r"^\[presolve-apply [^\]]*\] ", "", str(r.algorithm_route))
-    assert route.startswith(f"mip-nlp/{route_method}:") and "master=highs" in route, route
+    kw = {}
+    if route_method is not None:
+        pytest.importorskip("highspy")
+        kw = dict(solver="mip-nlp", mip_nlp_method=route_method, milp_solver="highs")
+    r = m.solve(time_limit=60, **kw)
     assert r.bound is not None
     assert r.bound <= TRUTH181 + YARD, (r.bound, TRUTH181)
     if r.gap_certified:

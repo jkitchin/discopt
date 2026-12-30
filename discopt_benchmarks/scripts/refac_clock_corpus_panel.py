@@ -14,8 +14,8 @@ corpus. Rows are appended as they finish; rerunning the command resumes.
 
 ``perturb`` is the per-instance control for path variance: both arms are solved at the
 same randomly drawn shifts (1e-12 to 1e-8). ``--kind objective`` multiplies the objective
-by ``1 + shift`` (any route); ``--kind cutoff`` adds it to the cutoff that the native
-kernel's root box is tightened with (#1871). None of the shifts matters to the answer, so
+by ``1 + shift`` (any route). (A ``cutoff`` kind shifted the Python native-kernel entry's
+cutoff box; it went with that entry.) None of the shifts matters to the answer, so
 the certified rates over them are what the arms can be compared on, where one solve per
 arm cannot.
 
@@ -56,7 +56,6 @@ COUNTERS = ("DualRefacCap", "RefacCap", "DualRefacClock", "RefacClock", "DualPiv
 def child(nl: str, tl: float, kind: str | None, shift: float) -> None:
     import discopt._rust as _rust
     import discopt.modeling.core as core
-    import discopt.solver as solver
 
     with open(_rust.__file__, "rb") as f:
         assert FLAG.encode() in f.read(), f"build under test lacks {FLAG}: {_rust.__file__}"
@@ -71,15 +70,7 @@ def child(nl: str, tl: float, kind: str | None, shift: float) -> None:
 
     subprocess.Popen.__init__ = counting_init  # type: ignore[method-assign]
     fired = [0]
-    if kind == "cutoff":
-        box = solver._kernel_cutoff_obbt_box
-
-        def shifted(model, lb, ub, cutoff, deadline):
-            fired[0] += 1
-            return box(model, lb, ub, cutoff + shift, deadline)
-
-        solver._kernel_cutoff_obbt_box = shifted
-    elif kind == "objective":
+    if kind == "objective":
         parse = core.from_nl
 
         def scaled(path):
@@ -296,7 +287,7 @@ def main() -> int:
     z.set_defaults(fn=cmd_report)
     c = sub.add_parser("perturb")
     c.add_argument("--names", required=True)
-    c.add_argument("--kind", choices=("objective", "cutoff"), default="objective")
+    c.add_argument("--kind", choices=("objective",), default="objective")
     c.add_argument("--shifts", type=int, default=14)
     c.add_argument("--seed", type=int, default=2792)
     c.set_defaults(fn=cmd_perturb)

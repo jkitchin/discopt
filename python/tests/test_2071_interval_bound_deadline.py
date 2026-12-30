@@ -31,6 +31,7 @@ def _nonconvex_model(n=60):
     return m
 
 
+@pytest.mark.usefixtures("python_routes")
 def test_interval_bound_not_started_past_deadline(monkeypatch):
     """The deadline falls inside a batch's enclosure loop; the rest of the batch is skipped.
 
@@ -51,7 +52,6 @@ def test_interval_bound_not_started_past_deadline(monkeypatch):
     """
     pytest.importorskip("pounce")
     # The batch interval-bound loop lives on the Python spatial tree.
-    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
     time_limit = 8.0
     orig_bound = S._compute_interval_bound
     orig_guard = S._interval_bound_past_deadline

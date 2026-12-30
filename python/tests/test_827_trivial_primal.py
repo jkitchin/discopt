@@ -33,7 +33,6 @@ BENCH = Path(os.path.expanduser("~/Dropbox/projects/discopt-minlp-benchmark/minl
 )
 def test_827_ball_mk2_spatial_tree_finds_the_origin(monkeypatch):
     """The spatial tree certifies the origin (objective 0) with no seed."""
-    monkeypatch.setenv("DISCOPT_CONVEX_KERNEL", "0")
     r = dm.from_nl(str(BENCH / "ball_mk2_30.nl")).solve(
         time_limit=8.0, deterministic=True, nlp_bb=False
     )

@@ -17,7 +17,6 @@ import logging
 
 import discopt.modeling as dm
 import pytest
-from discopt.solver import _convex_minlp_auto_route
 from discopt.solvers.oa import _decompose_model, _oa_rows
 
 OPT = {2: 0.5, 3: 1.5, 4: 2.5}
@@ -84,17 +83,6 @@ def test_default_solve_certifies_the_optimum(n, spelling):
     s = float(r.x["s"])
     assert abs(s - round(s)) <= 1e-6
     assert all(vi >= max(s, 1.0) - 1e-6 for vi in v)
-
-
-def test_nonsmooth_minlp_is_not_auto_routed():
-    method, reason, _ = _convex_minlp_auto_route(_max_model(3))
-    assert method is None
-    assert "nonsmooth" in reason
-
-
-def test_smooth_convex_minlp_is_still_auto_routed():
-    method, reason, _ = _convex_minlp_auto_route(_vector_convex_minlp())
-    assert method is not None, reason
 
 
 def test_oa_rows_are_per_evaluator_row():

@@ -206,9 +206,8 @@ def test_fo7_route_bound_survives_the_merge(monkeypatch):
     # Since #2470, DISCOPT_CONVEX_ROUTE_SIMPLEX_HOLD (default ON) keeps fo7's route on
     # its in-house master for the whole budget: no hand-over, so no merge. The merge is
     # what this test is about, so take the opt-out that still reaches it. The default
-    # arm (route keeps its budget, bound sound) is
-    # test_2432_single_tree_trend.py::test_fo7_route_keeps_its_budget_and_stays_sound.
-    monkeypatch.setenv("DISCOPT_CONVEX_ROUTE_SIMPLEX_HOLD", "0")
+    # arm (route keeps its budget, bound sound) was test_2432_single_tree_trend.py,
+    # deleted with the automatic convex-MINLP route.
     # Since #2895 the route ends a slow tree with plain MILP rounds, which certify fo7
     # in 27 s, so there is no hand-over either.
     monkeypatch.setenv("DISCOPT_LP_NLP_BB_PLAIN_FINISH", "0")

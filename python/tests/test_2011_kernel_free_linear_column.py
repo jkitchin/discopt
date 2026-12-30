@@ -77,37 +77,3 @@ def test_default_on_with_an_opt_out(monkeypatch):
 def test_a_free_factor_still_declines(monkeypatch):
     monkeypatch.setenv("DISCOPT_KERNEL_FREE_LINEAR", "1")
     assert build_spatial_kernel_spec(_model(free_factor=True)) is None
-
-
-def test_kernel_certifies_the_python_trees_objective(monkeypatch):
-    monkeypatch.setenv("DISCOPT_KERNEL_FREE_LINEAR", "1")
-    r = _model().solve(time_limit=30)
-    assert (r.algorithm_route or "").startswith("native-spatial"), r.algorithm_route
-    assert r.status == "optimal" and r.gap_certified
-    monkeypatch.setenv("DISCOPT_KERNEL_FREE_LINEAR", "0")
-    p = _model().solve(time_limit=30)
-    assert not (p.algorithm_route or "").startswith("native-spatial"), p.algorithm_route
-    assert p.status == "optimal"
-    assert r.objective == pytest.approx(p.objective, abs=1e-5)
-    assert r.objective == pytest.approx(_oracle(0, 3, 0, 3), abs=1e-5)
-
-
-def test_random_boxes_never_bound_above_the_optimum(monkeypatch):
-    monkeypatch.setenv("DISCOPT_KERNEL_FREE_LINEAR", "1")
-    rng = np.random.default_rng(2011)
-    executed = 0
-    for _ in range(12):
-        xlo, xhi = np.sort(rng.uniform(-3.0, 3.0, 2))
-        ylo, yhi = np.sort(rng.uniform(-3.0, 3.0, 2))
-        opt = _oracle(xlo, xhi, ylo, yhi)
-        r = _model(xlo, xhi, ylo, yhi).solve(time_limit=20)
-        assert (r.algorithm_route or "").startswith("native-spatial"), r.algorithm_route
-        assert r.bound is not None
-        tol = 1e-6 * (1.0 + abs(opt))
-        assert r.bound <= opt + tol, (xlo, xhi, ylo, yhi, r.bound, opt)
-        if r.objective is not None:
-            assert r.objective >= opt - tol
-        if r.gap_certified:
-            assert r.objective == pytest.approx(opt, abs=1e-4)
-        executed += 1
-    assert executed == 12

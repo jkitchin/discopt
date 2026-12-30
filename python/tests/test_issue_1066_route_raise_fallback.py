@@ -15,7 +15,6 @@ spend the rest of the budget on the default path. An EXPLICIT
 """
 
 import discopt.modeling as dm
-import discopt.solver as solver_mod
 import discopt.solvers.mip_nlp as mip_nlp_mod
 import pytest
 
@@ -31,43 +30,8 @@ def _convex_minlp():
     return m
 
 
-def _routed(model, monkeypatch):
-    """Confirm the router actually picks a MIP-NLP method for this model."""
-    monkeypatch.setenv("DISCOPT_CONVEX_MINLP_ROUTE", "1")
-    method, reason, _opts = solver_mod._convex_minlp_auto_route(model)
-    return method, reason
-
-
 class _Boom(RuntimeError):
     pass
-
-
-def test_auto_routed_raise_falls_back_to_the_default_path(monkeypatch):
-    model = _convex_minlp()
-    method, reason = _routed(model, monkeypatch)
-    # Anti-vacuity (CLAUDE.md §6): if the router declines this model the rest of
-    # the test exercises nothing at all.
-    assert method is not None, f"router declined the fixture: {reason}"
-
-    calls = []
-
-    def _raising(*args, **kwargs):
-        calls.append(1)
-        raise _Boom("HiGHS rejected the master model")
-
-    monkeypatch.setattr(mip_nlp_mod, "solve_mip_nlp", _raising)
-
-    result = model.solve(time_limit=30.0, gap_tolerance=1e-4)
-
-    assert calls, "the routed solve never ran, so nothing raised"
-    assert result is not None
-    assert result.status == "optimal", result.status
-    # The fallback is recorded, not silent -- the whole point of #1059's
-    # ``algorithm_route`` field.
-    assert result.algorithm_route is not None
-    assert "_Boom" in result.algorithm_route or "raised" in result.algorithm_route
-    # y=0 admits x=3 (x >= 1.5 binds loosely), so the optimum is 0.0.
-    assert result.objective == pytest.approx(0.0, abs=1e-4)
 
 
 def test_explicit_mip_nlp_still_raises(monkeypatch):

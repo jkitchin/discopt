@@ -459,67 +459,6 @@ def test_sqrt_argument_kept_in_its_domain():
         assert min(a * lo + c, a * hi + c) >= 0.0, (x_lo, a * lo + c)
 
 
-def test_hook_points_are_not_expanded():
-    """``_kernel_presolve_main``'s result map: a kernel LP point is expanded; the point
-    the primal hook returned (a model point, with the value the kernel adopted it
-    at) is passed through unchanged."""
-    import discopt.solver as S
-
-    spec = make_spec(
-        [0, 0, 0],
-        [5, 5, 2],
-        [("eq", {0: 1.0, 1: -1.0}, 0.0), ({0: 1.0, 2: 1.0}, 3.0)],
-        c=[0.0, -1.0, -1.0],
-    )
-    model_point = [1.25, 1.25, 1.75]
-
-    def hook(x, incumbent):
-        return (-3.0, model_point)
-
-    kw = {"incumbent_value": lambda x, lp: float(lp), "primal_hook": hook}
-    reduced, expand_result = S._kernel_presolve_main(spec, kw)
-    assert expand_result is not None and reduced is not spec
-    assert reduced["n_cols"] == 2  # x0 eliminated and compacted away (#2430)
-    lp_point = np.array([2.5, 0.5, 9.0])  # one envelope column past n_cols
-    assert kw["primal_hook"](lp_point, None) == (-3.0, model_point)
-    # an LP incumbent: x0 restored from its representative, the tail untouched
-    np.testing.assert_allclose(
-        expand_result({"incumbent": -3.0 + 1.0, "incumbent_x": lp_point}), [2.5, 2.5, 0.5, 9.0]
-    )
-    # the hook's incumbent: returned as it is
-    assert expand_result({"incumbent": -3.0, "incumbent_x": model_point}) is model_point
-
-
-def test_a_rejected_hook_value_does_not_tag_an_lp_incumbent():
-    """#2446 review: the kernel adopts a hook point only when it improves the
-    incumbent by more than 1e-12. A value it rejects must not be recorded, or an LP
-    incumbent with the same value would be returned unexpanded."""
-    import discopt.solver as S
-
-    spec = make_spec(
-        [0, 0, 0],
-        [5, 5, 2],
-        [("eq", {0: 1.0, 1: -1.0}, 0.0), ({0: 1.0, 2: 1.0}, 3.0)],
-        c=[0.0, -1.0, -1.0],
-    )
-
-    def hook(x, incumbent):
-        return (-2.0, [1.0, 1.0, 1.0])
-
-    kw = {"incumbent_value": lambda x, lp: float(lp), "primal_hook": hook}
-    _reduced, expand_result = S._kernel_presolve_main(spec, kw)
-    lp_point = np.array([2.5, 0.5, 9.0])
-    # not an improvement on -2.0 (equal) or on -3.0 (worse): the kernel keeps its own
-    kw["primal_hook"](lp_point, -2.0)
-    kw["primal_hook"](lp_point, -3.0)
-    np.testing.assert_allclose(
-        expand_result({"incumbent": -2.0, "incumbent_x": lp_point}), [2.5, 2.5, 0.5, 9.0]
-    )
-    # an improvement is recorded, as before
-    kw["primal_hook"](lp_point, -1.0)
-    assert expand_result({"incumbent": -2.0, "incumbent_x": [1.0, 1.0, 1.0]}) == [1.0, 1.0, 1.0]
-
-
 # --- (e) differential: planted points and kernel optima -----------------------------------
 
 
@@ -661,46 +600,6 @@ def test_e_cstr_homog_spec_reduces():
 
 
 # --- solver integration ---------------------------------------------------------------------
-
-
-@pytest.mark.usefixtures("no_presolve_apply")
-def test_solver_flag_routes_main_call_through_presolve(monkeypatch):
-    """With ``DISCOPT_KERNEL_PRESOLVE=1`` a kernel-routed solve with a doubleton
-    reaches the presolve, and returns the OFF arm's certified optimum."""
-    import discopt.modeling as dm
-    import discopt.solver as S
-
-    def build():
-        m = dm.Model("presolve_route")
-        x = m.continuous("x", lb=-3, ub=3)
-        y = m.continuous("y", lb=-3, ub=3)
-        z = m.continuous("z", lb=-3, ub=3)
-        m.subject_to(z == 2 * y + 1)
-        m.subject_to(x * y + z * z >= 1.5)
-        m.subject_to(x + y <= 2)
-        # The pair the presolve merges. It is in the model rather than left to a box
-        # OBBT happens to pinch to a point: that held only while the seed was exact to
-        # 1e-15, and #2858's node LP route ends 4e-13 away.
-        p = m.continuous("p", lb=-9, ub=9)
-        q = m.continuous("q", lb=-9, ub=9)
-        m.subject_to(p == q)
-        m.subject_to(p + x >= 1)
-        m.subject_to(q + y <= 3)
-        m.minimize(x * z - y)
-        return m
-
-    monkeypatch.setenv("DISCOPT_KERNEL_PRESOLVE", "0")
-    off = build().solve(time_limit=60)
-    monkeypatch.setenv("DISCOPT_KERNEL_PRESOLVE", "1")
-    S.KERNEL_PRESOLVE_STATS.clear()
-    on = build().solve(time_limit=60)
-    assert S.KERNEL_PRESOLVE_STATS["calls"] >= 1, "the kernel was never reached"
-    assert S.KERNEL_PRESOLVE_STATS["applied"] >= 1
-    assert S.KERNEL_PRESOLVE_STATS["eliminated"] >= 1
-    assert off.status == on.status == "optimal"
-    assert on.objective == pytest.approx(off.objective, abs=1e-5)
-    # x = 3, y = -2, z = -3
-    assert on.objective == pytest.approx(-7.0, abs=1e-5)
 
 
 # --- #2430: compaction, newer spec fields, declines --------------------------------------
@@ -889,41 +788,6 @@ def test_univariate_output_is_never_eliminated():
     assert red["uni_meta"][0] == ri(info, 2)
 
 
-def test_solver_flag_on_lifted_trilinears_reaches_the_same_optimum(monkeypatch):
-    """#2430's class: trilinear products split into model-level products, which the
-    kernel lifts again, so each split column is tied to its lifted copy by an
-    equality pair (orth_d3m6: 223 such pairs, 446 rows). With the flag the copies are
-    merged and compacted away, and the solve certifies the OFF arm's optimum."""
-    import discopt.modeling as dm
-    import discopt.solver as S
-
-    def build():
-        m = dm.Model("lifted_trilinear")
-        x = [m.continuous(f"x{i}", lb=-1, ub=1) for i in range(5)]
-        m.subject_to(x[0] == 1)
-        m.subject_to(x[1] ** 2 + x[2] ** 2 + x[3] ** 2 == 1)
-        m.subject_to(x[0] * x[1] * x[4] >= -0.3)
-        m.subject_to(x[2] * x[3] * x[4] <= 0.2)
-        m.minimize(x[1] * x[2] * x[3] + 0.5 * x[4] + x[0] * x[2])
-        return m
-
-    # The fixture's lifted pairs are the subject: the presolve-apply route would fix
-    # ``x0`` first and leave fewer of them, so the model is solved as written.
-    monkeypatch.setenv("DISCOPT_PRESOLVE_APPLY", "0")
-    monkeypatch.setenv("DISCOPT_KERNEL_PRESOLVE", "0")
-    off = build().solve(time_limit=60)
-    monkeypatch.setenv("DISCOPT_KERNEL_PRESOLVE", "1")
-    S.KERNEL_PRESOLVE_STATS.clear()
-    on = build().solve(time_limit=60)
-    assert "native-spatial" in on.algorithm_route, on.algorithm_route
-    assert S.KERNEL_PRESOLVE_STATS["applied"] == 1
-    assert S.KERNEL_PRESOLVE_STATS["removed"] >= 8
-    assert off.status == on.status == "optimal"
-    assert on.objective == pytest.approx(off.objective, abs=1e-5)
-    assert on.objective == pytest.approx(-1.5, abs=1e-5)
-    assert on.bound <= on.objective + 1e-6
-
-
 # --- (f) slow: the cstr entry --------------------------------------------------------------
 
 #: The entry run takes ~300 s (20,000 kernel nodes), five times the slow lane's 60 s
@@ -957,36 +821,6 @@ def test_f_cstr_homog_presolved_beats_bigm_line_at_20k():
     bound = float(line.split("bound=")[1].split()[0])
     status = line.split("status=")[1].split()[0]
     assert status == "optimal" or bound > 2.7875, line
-
-
-def test_solver_flag_on_a_univariate_atom_instance_reaches_the_same_optimum(monkeypatch):
-    """#2430: ex1225 reaches the kernel with univariate atoms, which the presolve now
-    carries (it declined such specs before). ON and OFF certify the same optimum."""
-    import discopt.solver as S
-    from discopt.modeling.core import from_nl
-
-    path = Path(__file__).parent / "data" / "minlplib_nl" / "ex1225.nl"
-    monkeypatch.setenv("DISCOPT_KERNEL_PRESOLVE", "0")
-    off = from_nl(str(path)).solve(time_limit=60)
-    monkeypatch.setenv("DISCOPT_KERNEL_PRESOLVE", "1")
-    S.KERNEL_PRESOLVE_STATS.clear()
-    on = from_nl(str(path)).solve(time_limit=60)
-    assert "native-spatial" in on.algorithm_route, on.algorithm_route
-    assert S.KERNEL_PRESOLVE_STATS["applied"] == 1
-    assert S.KERNEL_PRESOLVE_STATS["removed"] >= 1
-    assert off.status == on.status == "optimal"
-    assert on.objective == pytest.approx(off.objective, abs=1e-6)
-    assert on.objective == pytest.approx(31.0, abs=1e-4)  # MINLPLib optimum
-
-
-def test_kernel_presolve_is_on_by_default_with_an_opt_out(monkeypatch):
-    """#2430 graduated the presolve (performance-plan section 127); ``=0`` opts out."""
-    from discopt.solver_tuning import SolverTuning
-
-    monkeypatch.delenv("DISCOPT_KERNEL_PRESOLVE", raising=False)
-    assert SolverTuning().kernel_presolve is True
-    monkeypatch.setenv("DISCOPT_KERNEL_PRESOLVE", "0")
-    assert SolverTuning().kernel_presolve is False
 
 
 # --- #2446 review: substitutions and fixings round outward -------------------------------

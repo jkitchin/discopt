@@ -201,7 +201,6 @@ def test_no_dual_bound_of_the_default_box_without_a_point(monkeypatch, route):
     """An unbounded convex MIQP (#1699) must not publish a bound the size of the
     invented box: ``-1.9998e20`` was measured on the convex-MINLP route, and the
     true infimum is ``-inf``."""
-    monkeypatch.setenv("DISCOPT_CONVEX_MINLP_ROUTE", route)
     m = dm.Model("unb_miqp")
     x = m.continuous("x", lb=0)
     y = m.continuous("y", lb=0)

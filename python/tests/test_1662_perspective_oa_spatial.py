@@ -32,7 +32,7 @@ FLAG = "DISCOPT_PERSPECTIVE_OA"
 
 
 @pytest.fixture(autouse=True)
-def _composite_off(monkeypatch):
+def _composite_off(monkeypatch, python_routes):
     # The route-switching rule must stay OFF: these tests are about the scope.
     monkeypatch.delenv("DISCOPT_PERSPECTIVE_COMPOSITE", raising=False)
 

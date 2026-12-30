@@ -17,7 +17,7 @@ auto-spawn with in-process fallback -- is generic and lives here.
 file and options, not the client's environment, so the handshake ``version`` is
 :func:`current_version`: the source fingerprint plus a digest of the variables that
 configure a solve (:data:`_SOLVE_ENV_PREFIXES`). A client whose solver flags differ
-from the running daemon's (``DISCOPT_SPATIAL_CRATE=0``, say) evicts it and spawns
+from the running daemon's (``DISCOPT_LP_ENGINE=highs``, say) evicts it and spawns
 one with its own, exactly as a client built from edited source does. Before this
 the daemon solved with whatever flags its first client had, and a flag A/B run
 through it measured nothing.

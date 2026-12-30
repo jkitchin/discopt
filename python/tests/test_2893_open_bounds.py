@@ -194,7 +194,7 @@ def _median_model(points, weights):
     return m
 
 
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_optimum_at_a_kink_with_open_columns_is_certified_by_tangents(monkeypatch):
     """The NLP's failure at the kink is forced, so the tangent solve must certify."""
     from discopt import solver as sv
@@ -220,7 +220,7 @@ def test_optimum_at_a_kink_with_open_columns_is_certified_by_tangents(monkeypatc
     assert r.bound <= optimum + 1e-9
 
 
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_a_norm_model_gives_the_nlp_a_slice_that_its_certificate_obeys(monkeypatch):
     """``emfl100_3_3``: the NLP took 0.7 s and its certificate's exact repair 22 s, because
     only the solve's own deadline stopped it. The slice must reach that deadline, and a
@@ -304,7 +304,7 @@ def test_bound_never_passes_the_cutoff_its_box_was_cut_with():
     assert solve_convex_by_tangents(*args, deadline=1e18, cutoff=-1.5) is None
 
 
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_norm_slices_opt_out_gives_the_nlp_the_whole_budget(monkeypatch):
     from discopt import solver as sv
 
@@ -508,39 +508,6 @@ def test_reciprocal_atoms_leave_other_quotients(make):
     m.minimize(x)
     e = make(x)
     assert _rewrite(e, m) is e
-
-
-def _sigmoid_net(seed):
-    """Two hidden layers of ``tanh`` written ``1 - 2/(exp(2a) + 1)``, as in ``ann_*_exp``."""
-    r = np.random.default_rng(seed)
-    m = Model("net")
-    v = [m.continuous(f"x{i}", lb=-1, ub=1) for i in range(2)]
-    for k in range(2):
-        out = []
-        for j in range(3):
-            a = m.continuous(f"a{k}_{j}", lb=-50, ub=50)
-            z = m.continuous(f"z{k}_{j}", lb=-1, ub=1)
-            w = r.uniform(-2, 2, len(v))
-            m.subject_to(a == float(r.uniform(-1, 1)) + sum(float(c) * t for c, t in zip(w, v)))
-            m.subject_to(z == 1 - 2 / (dm.exp(2 * a) + 1))
-            out.append(z)
-        v = out
-    m.minimize(sum(float(c) * t for c, t in zip(r.uniform(-1, 1, 3), v)))
-    return m
-
-
-@pytest.mark.usefixtures("other_routes")
-def test_sigmoid_network_needs_few_nodes(monkeypatch):
-    """791 nodes with the quotients cleared, 157 as ``tanh`` atoms, 21 when a bound on an
-    atom's value is also carried back to its argument (``DISCOPT_KERNEL_UNI_REVERSE``)."""
-    monkeypatch.setenv("DISCOPT_RECIPROCAL_ATOMS", "0")
-    old = _sigmoid_net(0).solve(time_limit=60, max_nodes=200)
-    monkeypatch.delenv("DISCOPT_RECIPROCAL_ATOMS")
-    new = _sigmoid_net(0).solve(time_limit=60)
-    assert new.status == "optimal" and not old.gap_certified
-    for r in (old, new):
-        assert r.bound <= min(old.objective, new.objective) + 1e-6
-    assert new.node_count <= 60 < 200 <= old.node_count
 
 
 def test_a_row_with_a_variable_quotient_keeps_no_reciprocal_atom():

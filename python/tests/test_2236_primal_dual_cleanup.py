@@ -24,6 +24,7 @@ import subprocess
 import sys
 
 import pytest
+from conftest import PYTHON_ROUTES_PRELUDE
 
 HERE = os.path.dirname(__file__)
 
@@ -172,14 +173,13 @@ def _solve_nvs08(flag: str | None) -> dict:
     # #2894's pivot rule avoids the refusal the clean-up repairs; see ``_run``.
     env = dict(os.environ, DISCOPT_PROFILE="1", DISCOPT_LP_PRIMAL_PIVOT_REFUSAL="0")
     # The refusal is the Python tree's node LP. Since #2972 a ``deterministic=True``
-    # solve goes to the Rust crate, which certifies nvs08 with no refusal to repair.
-    for which in ("LP", "LINEAR", "CONVEX", "CONTINUOUS", "GEOMETRIC", "LOGIC", "SPATIAL"):
-        env[f"DISCOPT_{which}_CRATE"] = "0"
+    # solve goes to the Rust crate, which certifies nvs08 with no refusal to repair, so
+    # the child declines the crate (``PYTHON_ROUTES_PRELUDE``).
     env.pop("DISCOPT_LP_PRIMAL_DUAL_CLEANUP", None)
     if flag is not None:
         env["DISCOPT_LP_PRIMAL_DUAL_CLEANUP"] = flag
     cp = subprocess.run(
-        [sys.executable, "-c", _SOLVE.format(path=_NVS08)],
+        [sys.executable, "-c", PYTHON_ROUTES_PRELUDE + _SOLVE.format(path=_NVS08)],
         capture_output=True,
         text=True,
         env=env,

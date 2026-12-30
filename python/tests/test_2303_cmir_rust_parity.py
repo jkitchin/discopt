@@ -17,6 +17,8 @@ import pytest
 from discopt._relax import cmir_cuts as C
 from discopt._rust import cmir_rows_py
 
+pytestmark = pytest.mark.usefixtures("python_routes")
+
 DATA = Path(__file__).parent / "data" / "minlplib_nl"
 
 
@@ -86,8 +88,6 @@ def test_a_real_root_cut_stage_gets_the_reference_rows(monkeypatch):
     import discopt.solvers._root_cuts as RC
     from discopt.modeling.core import from_nl
 
-    monkeypatch.setenv("DISCOPT_CONVEX_KERNEL", "0")
-    monkeypatch.setenv("DISCOPT_CONVEX_MINLP_ROUTE", "0")
     counts = {"rows": 0, "cuts": 0, "stage": 0}
     real_rows = R.cmir_rows_py
 
@@ -108,7 +108,7 @@ def test_a_real_root_cut_stage_gets_the_reference_rows(monkeypatch):
 
     monkeypatch.setattr(R, "cmir_rows_py", checked)
     monkeypatch.setattr(RC, "generate_root_cuts", stage)
-    r = from_nl(str(DATA / "flay02m.nl")).solve(time_limit=60)
+    r = from_nl(str(DATA / "flay02m.nl")).solve(time_limit=60, nlp_bb=True)
     assert counts["stage"] >= 1, "the root-cut stage never ran"
     assert counts["rows"] > 1000 and counts["cuts"] > 0, counts
     assert r.status == "optimal" and r.gap_certified

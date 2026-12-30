@@ -16,13 +16,10 @@ not depend on machine speed.
 from __future__ import annotations
 
 import os
-import time
 from pathlib import Path
 
 import discopt
 import discopt.modeling as dm
-import discopt.solver as S
-import pytest
 
 
 def _spread():
@@ -40,29 +37,3 @@ def test_loaded_code_is_this_tree():
     assert os.path.realpath(discopt.__file__).startswith(
         os.path.realpath(Path(__file__).parents[1] / "discopt")
     )
-
-
-@pytest.mark.smoke
-@pytest.mark.usefixtures("other_routes")
-def test_a_seed_that_spends_its_budget_leaves_the_bound_reserve(monkeypatch):
-    seen: list[float] = []
-    real_seed = S._native_kernel_seed
-
-    def slow_seed(model, lb, ub, sign, off, n_orig, outer_deadline=None, source=None, **kw):
-        seen.append(float(outer_deadline))
-        while time.perf_counter() < outer_deadline:
-            time.sleep(0.01)
-        return real_seed(model, lb, ub, sign, off, n_orig, outer_deadline, source=source, **kw)
-
-    monkeypatch.setattr(S, "_native_kernel_seed", slow_seed)
-    t0 = time.perf_counter()
-    # The 3 s budget is what the test is about: the reserve is min(3, 0.3 * 3) = 0.9 s.
-    r = _spread().solve(time_limit=3.0)
-    # The probe fired (CLAUDE.md section 6): the kernel route ran the patched seed.
-    assert seen, "the native kernel seed never ran"
-    assert (r.algorithm_route or "").startswith("native-spatial"), r.algorithm_route
-    # The seed's deadline stops short of the outer one by part of the reserve.
-    assert seen[0] < t0 + 3.0 - 0.2, seen[0] - t0
-    # Maximize: a finite dual bound at or above d* = 0.25.
-    assert r.bound is not None, (r.status, r.node_count)
-    assert r.bound >= 0.25 - 1e-6

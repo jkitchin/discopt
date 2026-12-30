@@ -71,21 +71,7 @@ def test_scan_answer_unchanged_with_time_to_spare(scan):
     assert scan(m, time.perf_counter() + 3600.0) == scan(m)
 
 
-def test_route_declines_when_the_scan_runs_out():
-    m = _product_model()
-    m._solve_deadline = time.perf_counter() - 1.0
-    method, reason, opts = solver._convex_minlp_auto_route(m)
-    assert method is None and opts == {}
-    assert "time limit ran out in the nonsmooth-node scan" in reason
-
-
-def test_full_budget_probe_answers_no_when_the_scan_runs_out():
-    m = _product_model()
-    assert solver._exact_milp_full_budget(m, None)
-    assert not solver._exact_milp_full_budget(m, time.perf_counter() - 1.0)
-
-
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_unfinished_scan_adopts_nothing_and_the_solve_stands(monkeypatch):
     """The reformulation block reads an unfinished scan as "no reform", not a crash."""
     calls = []

@@ -2568,6 +2568,12 @@ def _solve_amp_impl(
                     result.error,
                 )
         except Exception as exc:
+            from discopt.solver import _CertificateShapeError
+
+            if isinstance(exc, _CertificateShapeError):
+                # A defect in the certificate's inputs, not "no certificate": the
+                # default route raised it and so does this one (#1605).
+                raise
             logger.debug("AMP: convex delegation check failed: %s", exc)
 
     def _from_minimization_space(value: float) -> float:
