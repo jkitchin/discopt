@@ -4072,6 +4072,23 @@ def _interval_bound_past_deadline(iteration, deadline):
     return iteration >= 1 and time.perf_counter() >= deadline
 
 
+def _sentinel_fathom_enclosure_enabled() -> bool:
+    """``DISCOPT_SENTINEL_FATHOM_ENCLOSURE`` (default ``"1"``; ``"0"`` opts out).
+
+    A node whose relaxation and NLP both fail on an unbranchable box is fathomed
+    non-rigorously (C-1), and its POP-TIME bound is kept as a floor of the reported
+    global bound. That bound was proved at the parent, over a box the root fixpoint
+    may since have collapsed to a point, so it can sit far below anything the box
+    holds and block a correct certificate (p10_case1 under #2994: floor -663.68,
+    box of width <= 4e-8 at the optimum -644.616). The outward-rounded interval
+    enclosure of the objective over the node's own box is an equally valid lower
+    bound on that box, so the floor takes the larger of the two -- the same rule
+    #1510 applies to tight fathoms (``raise_tight_fathom_floor``), and the same
+    #2071 deadline guard. ``=0`` restores the pop-time floor alone.
+    """
+    return os.environ.get("DISCOPT_SENTINEL_FATHOM_ENCLOSURE", "1") != "0"
+
+
 def _compute_interval_bound(model, node_lb, node_ub, negate):
     """Sound interval-arithmetic lower bound on the objective over a node box.
 
@@ -25640,12 +25657,23 @@ def solve_model(
                         tree.node_lower_bounds(np.asarray(result_ids, dtype=np.int64)),
                         dtype=np.float64,
                     )
-                _taint_floor_internal = min(_taint_floor_internal, float(_taint_pop_lbs[i]))
+                # #2994: the box's own interval enclosure is an equally valid
+                # floor; keep the larger (see ``_sentinel_fathom_enclosure_enabled``).
+                _floor_i = float(_taint_pop_lbs[i])
+                if _sentinel_fathom_enclosure_enabled() and not _interval_bound_past_deadline(
+                    iteration, _deadline
+                ):
+                    _floor_i = max(
+                        _floor_i,
+                        _compute_interval_bound(model, batch_lb[i], batch_ub[i], _obj_negate),
+                    )
+                _taint_floor_internal = min(_taint_floor_internal, _floor_i)
                 logger.debug(
                     "Non-rigorous sentinel fathom at node %d (iteration %d): "
-                    "pop-time bound %.6g kept as a floor of the reported global bound",
+                    "floor %.6g (pop-time bound %.6g) kept under the reported global bound",
                     int(result_ids[i]),
                     iteration,
+                    _floor_i,
                     float(_taint_pop_lbs[i]),
                 )
 
