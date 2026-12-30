@@ -1015,6 +1015,13 @@ pub struct SpatialTreeResult {
 ///
 /// A region closed before a later incumbent inside it is found is looked at only through the
 /// last: the tree keeps no closed box.
+///
+/// Only a value that is the objective of a point is compared. Without an
+/// [`IncumbentValueFn`] the tree takes a relaxation point at its `cᵀx`, which lies below the
+/// objective at the point by up to the terms' composed slack, and can lie below the optimum
+/// itself: on an `ex4_1_5`-like model (optimum 0) with the objective floor, `cᵀx = -1.16e-6`
+/// at a point the floor's valid bound `1.06e-7` covers. Such a value is not compared. The
+/// crate's `spatial_solve` always prices its points, so there every value is compared.
 #[inline]
 pub(crate) fn beats(v: f64, bound: f64) -> bool {
     bound.is_finite() && v < bound - 1e-6 * (1.0 + v.abs())
@@ -1737,9 +1744,14 @@ fn solve_tree(
     let mut incumbent_x: Vec<f64> = Vec::new();
     // #1296: set once a bound is contradicted (see `beats`), never cleared. `whole` is the
     // incumbent's value while `incumbent_x` is a point of a node's own relaxation, every
-    // lifted column with it, which can be placed in a box.
+    // lifted column with it, which can be placed in a box. `rough` is the incumbent's value
+    // while it is a relaxation's `cᵀx` that no caller priced: that lies below the objective
+    // at the point by as much as the terms' composed slack (see [`IncumbentValueFn`]), so it
+    // shows no bound wrong. Every other value is the objective of a point (a caller's or the
+    // pricer's), or the best of a decided box.
     let mut contradicted = false;
     let mut whole: Option<f64> = None;
+    let mut rough: Option<f64> = None;
     // #917: the live deadline, which the incumbent-conditional extension below may
     // push out ONCE. Kept local because `config` is `Copy` and shared.
     let mut deadline = config.deadline;
@@ -1957,7 +1969,8 @@ fn solve_tree(
             // remains an honest certificate even though the gap is still open.
             let frontier = heap.iter().map(|n| n.pb).fold(f64::INFINITY, f64::min);
             let gb = global_lb_closed.min(frontier).min(parent_bound);
-            contradicted |= incumbent.is_some_and(|v| beats(v, gb.max(fl.floor)));
+            contradicted |=
+                incumbent.is_some_and(|v| rough != Some(v) && beats(v, gb.max(fl.floor)));
             stops!();
             return SpatialTreeResult {
                 status: TreeStatus::TimeLimit,
@@ -2066,7 +2079,8 @@ fn solve_tree(
             // min defensively.
             let frontier = heap.iter().map(|n| n.pb).fold(f64::INFINITY, f64::min);
             let gb = global_lb_closed.min(frontier).min(parent_bound);
-            contradicted |= incumbent.is_some_and(|v| beats(v, gb.max(fl.floor)));
+            contradicted |=
+                incumbent.is_some_and(|v| rough != Some(v) && beats(v, gb.max(fl.floor)));
             stops!();
             return SpatialTreeResult {
                 status: TreeStatus::NodeLimit,
@@ -2966,8 +2980,9 @@ fn solve_tree(
                                 let frontier =
                                     heap.iter().map(|n| n.pb).fold(f64::INFINITY, f64::min);
                                 let gb = global_lb_closed.min(frontier).min(bound);
-                                contradicted |=
-                                    incumbent.is_some_and(|v| beats(v, gb.max(fl.floor)));
+                                contradicted |= incumbent.is_some_and(|v| {
+                                    rough != Some(v) && beats(v, gb.max(fl.floor))
+                                });
                                 stops!();
                                 return SpatialTreeResult {
                                     status: TreeStatus::Declined,
@@ -3027,8 +3042,12 @@ fn solve_tree(
                         incumbent = Some(obj);
                         incumbent_x = x[..spec.n_cols].to_vec();
                         accepted_lp_point = true;
-                        whole = Some(obj);
-                        contradicted |= beats(obj, bound);
+                        if value_fn.is_some() {
+                            whole = Some(obj);
+                            contradicted |= beats(obj, bound);
+                        } else {
+                            rough = Some(obj);
+                        }
                     }
                 }
             }
@@ -3129,8 +3148,12 @@ fn solve_tree(
                                     incumbent = Some(obj);
                                     incumbent_x = px[..spec.n_cols].to_vec();
                                     accepted_lp_point = true;
-                                    whole = Some(obj);
-                                    contradicted |= beats(obj, bound);
+                                    if value_fn.is_some() {
+                                        whole = Some(obj);
+                                        contradicted |= beats(obj, bound);
+                                    } else {
+                                        rough = Some(obj);
+                                    }
                                     n_int_probe_improvements += 1;
                                 }
                             }
@@ -3474,7 +3497,7 @@ fn solve_tree(
     match incumbent {
         Some(inc) => {
             // #1296: before the bound is clamped to the incumbent, which would hide it.
-            contradicted |= beats(inc, global_lb_closed.max(fl.floor));
+            contradicted |= rough != Some(inc) && beats(inc, global_lb_closed.max(fl.floor));
             let bound = global_lb_closed.min(inc);
             let status = if gap_closed(bound.max(fl.floor), inc, config) {
                 TreeStatus::Optimal
@@ -6477,9 +6500,11 @@ mod tests {
     }
 
     /// #1296: the root's bound raised above the optimum (2) of `xy_min_spec` is seen, whether
-    /// the point below it is the tree's own or only the value a caller seeded. The search then
-    /// keeps its point and proves nothing. (`spatial_solve`'s test raises the bounds of the
-    /// nodes below the root, which this one-node search has none of.)
+    /// the point below it is the tree's own, priced, or only the value a caller seeded. The
+    /// search then keeps its point and proves nothing. (`spatial_solve`'s test raises the
+    /// bounds of the nodes below the root, which this one-node search has none of.)
+    ///
+    /// An unpriced point's `cᵀx` is no objective value (see [`beats`]) and is not compared.
     #[test]
     fn a_point_below_a_bound_of_its_region_withdraws_the_bounds_1296() {
         let spec = xy_min_spec();
@@ -6497,9 +6522,21 @@ mod tests {
             ..cfg
         };
         let mut asserted = 0usize;
+        let raise = || wrong_bound::arm(|n, bound, _| if n == 1 { bound.max(2.5) } else { bound });
+        raise();
+        let rough = solve_spatial_tree(&spec, &cfg, &SimplexOptions::default());
+        assert!(wrong_bound::disarm() > 0);
+        assert!(!rough.bound_contradicted, "an unpriced cᵀx was compared");
         for (what, cfg) in [("own point", cfg), ("seeded value", seeded)] {
-            wrong_bound::arm(|node, bound, _| if node == 1 { bound.max(2.5) } else { bound });
-            let res = solve_spatial_tree(&spec, &cfg, &SimplexOptions::default());
+            raise();
+            let mut price = |_: &[f64], lp: f64| IncumbentPrice::Value(lp);
+            let res = solve_spatial_tree_with_hooks(
+                &spec,
+                &cfg,
+                &SimplexOptions::default(),
+                None,
+                Some(&mut price),
+            );
             assert!(wrong_bound::disarm() > 0, "{what}: no bound was raised");
             assert!(res.bound_contradicted, "{what}");
             assert_ne!(res.status, TreeStatus::Optimal, "{what}");
