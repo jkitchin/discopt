@@ -206,6 +206,9 @@ impl CutsAtNodes<'_> {
     /// If `by` says that there is no solution, it is asked once more without the rows before: a
     /// row with the wrong sign leaves nothing over. If it proves the same then or finds a point,
     /// that answer counts.
+    ///
+    /// The point of an answer is compared with the rows like one that a search tells of. It can
+    /// come from beside the search, which with a wrong row may have found the model empty.
     pub fn solve<T>(
         &self,
         opts: &SolveOptions,
@@ -218,6 +221,8 @@ impl CutsAtNodes<'_> {
         let Some(first) = by(opts)? else {
             return Ok(None);
         };
+        let compare = |t: &T| solution(t).x.iter().for_each(|x| self.shared.accept(x));
+        compare(&first);
         spent.count(solution(&first).nodes);
         let took = spent.time();
         let node = took / u32::try_from(solution(&first).nodes.max(1)).unwrap_or(u32::MAX);
@@ -237,6 +242,7 @@ impl CutsAtNodes<'_> {
                 ..opts.clone()
             };
             if let Some(second) = by(&again)? {
+                compare(&second);
                 if empty(&second) || solution(&second).x.is_some() {
                     self.shared.all_proved();
                     return Ok(Some(second));
@@ -369,6 +375,13 @@ pub(crate) fn judged() -> Option<Arc<Shared>> {
         state.points.clear();
     }
     Some(shared)
+}
+
+/// Whether a search on this thread was given rows of a caller that nobody has proved. What it
+/// says of the model is then worth as much as they are.
+pub(crate) fn rest_on_rows() -> bool {
+    let shared = CURRENT.with_borrow(Clone::clone);
+    shared.is_some_and(|s| s.has_forgotten() || !s.to_prove().is_empty())
 }
 
 pub(crate) struct Shared {

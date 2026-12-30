@@ -649,7 +649,8 @@ fn fall_back(s: &mut Solution, p: CheckedPoint, opts: &SolveOptions) {
 
 /// Take back that the model is infeasible, if `s` says so, as `p` is a point of it. Then
 /// nothing is known of a bound. A point that needs no tolerance shows a wrong proof: a defect
-/// of the method, which a debug build does not survive.
+/// of the method, which a debug build does not survive, or of the rows that a caller wrote for
+/// the nodes, which [`cuts::CutsAtNodes::solve`] finds out.
 pub(crate) fn withdraw_infeasible(s: &mut Solution, p: &CheckedPoint, opts: &SolveOptions) {
     if s.status != SolveStatus::Infeasible {
         return;
@@ -662,7 +663,7 @@ pub(crate) fn withdraw_infeasible(s: &mut Solution, p: &CheckedPoint, opts: &Sol
     if let Some(log) = &opts.log {
         log.line(&what);
     }
-    debug_assert!(off > 0.0, "{what}");
+    debug_assert!(off > 0.0 || cuts::rest_on_rows(), "{what}");
     s.status = SolveStatus::Unresolved;
     s.refuted = Some(s.method);
     (s.bound, s.root_bound, s.infeasible_how) = (None, None, None);

@@ -3833,6 +3833,11 @@ impl<'a> Simplex<'a> {
     /// Whether the `refused` entering columns (`primal_pivot_refusal`) together can move
     /// the objective by at most [`subtol_impact_floor`]: `Σ |d_j|·(u_j − l_j)`, which
     /// weak duality makes a bound on what every pivot on them could still gain.
+    ///
+    /// The factor may have a few updates in it (`JUDGED_UPDATES`). That is enough here: weak
+    /// duality holds for any `y`, `d_j` is computed from the costs and the matrix at that `y` and
+    /// not updated, and pricing found no other column to enter at the same `y`. An error in `y`
+    /// moves the answer from "optimal" to one more pivot or back, within the floor.
     fn refused_cannot_matter(
         &self,
         refused: &[usize],
