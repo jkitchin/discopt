@@ -87,13 +87,13 @@ def test_opt_out_keeps_presolved_repr(monkeypatch):
 
 def _solve(monkeypatch, flag):
     monkeypatch.setenv("DISCOPT_NODE_SPACE_REPR", flag)
-    # The Python spatial loop, where in-tree presolve runs per node; the native
-    # kernel takes this model by default (and, since #2584, with pounce_options too).
+    # The Python spatial loop, where in-tree presolve runs per node; the crate takes this
+    # model by default, also under ``deterministic`` since #2972 (``python_routes``).
     return _issue_model().solve(time_limit=60.0, max_nodes=200, deterministic=True)
 
 
 @pytest.mark.requires_highs
-@pytest.mark.usefixtures("no_presolve_apply")
+@pytest.mark.usefixtures("no_presolve_apply", "python_routes")
 def test_in_tree_fbbt_runs_on_the_spatial_loop(monkeypatch):
     """The regression: every node box was refused before the fix."""
     res_off = _solve(monkeypatch, "0")

@@ -86,7 +86,9 @@ def test_rust_engine_certifies_the_highs_optimum(name, cuts, monkeypatch):
     if cuts:
         assert "native-relu-cuts" in route, r.algorithm_route
     else:
-        assert "rust milp engine" in route, r.algorithm_route
+        # Since #2972 ``deterministic`` no longer steps the crate aside, and its MILP
+        # engine takes the model ("rust-linear: discopt-solver MILP engine").
+        assert "milp engine" in route and "rust" in route, r.algorithm_route
 
     checks = 0
     assert r.status == "optimal", (r.status, r.objective, r.bound, r.gap)
